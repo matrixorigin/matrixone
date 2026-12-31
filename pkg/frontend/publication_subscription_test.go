@@ -52,8 +52,7 @@ func mockPublicationTargetRows(bh *backgroundExecTest, ids ...int32) {
 
 func TestLockPublicationTargetAccounts(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 7)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	require.NoError(t, lockPublicationTargetAccounts(ctx, bh, nil, false))
 	const query = "select account_id from mo_catalog.mo_account where account_id in (3,8) for share"
 	targets := map[int32]*pubsub.AccountInfo{8: {Id: 8}, 3: {Id: 3}}
@@ -73,39 +72,93 @@ func TestIsUserDatabaseType(t *testing.T) {
 	require.False(t, isUserDatabaseType("unknown"))
 }
 
+func newPublicationSession(ctrl *gomock.Controller) (context.Context, *Session) {
+	ses := newSes(ctrl)
+	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
+	pu.SV.SetDefaultValues()
+	setPu("", pu)
+	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
+	return defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID), ses
+}
+
+func publicationAccountsResults(ctrl *gomock.Controller) []interface{} {
+	er := mock_frontend.NewMockExecResult(ctrl)
+	er.EXPECT().GetRowCount().Return(uint64(2)).AnyTimes()
+	er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("open", nil).AnyTimes()
+	er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(3)).Return(uint64(1), nil).AnyTimes()
+	er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(4)).Return(true, nil).AnyTimes()
+
+	er.EXPECT().GetInt64(gomock.Any(), uint64(1), uint64(0)).Return(int64(1), nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(1)).Return("acc1", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(2)).Return("open", nil).AnyTimes()
+	er.EXPECT().GetUint64(gomock.Any(), uint64(1), uint64(3)).Return(uint64(1), nil).AnyTimes()
+	er.EXPECT().ColumnIsNull(gomock.Any(), uint64(1), uint64(4)).Return(true, nil).AnyTimes()
+	return []interface{}{er}
+}
+
+func publicationDbResults(ctrl *gomock.Controller) []interface{} {
+	er := mock_frontend.NewMockExecResult(ctrl)
+	er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+	er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(0)).Return(uint64(0), nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return(catalog.SystemDBTypeDataBranch, nil).AnyTimes()
+	return []interface{}{er}
+}
+
+func publicationTblResults(ctrl *gomock.Controller) []interface{} {
+	er := mock_frontend.NewMockExecResult(ctrl)
+	er.EXPECT().GetRowCount().Return(uint64(2)).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(0)).Return("t1", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(0)).Return("t2", nil).AnyTimes()
+	return []interface{}{er}
+}
+
+func publicationCheckColResults(ctrl *gomock.Controller) []interface{} {
+	er := mock_frontend.NewMockExecResult(ctrl)
+	er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+	return []interface{}{er}
+}
+
+func publicationPubInfoResults(ctrl *gomock.Controller) []interface{} {
+	er := mock_frontend.NewMockExecResult(ctrl)
+	er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+	// This catalog has account_name but predates query publication scope.
+	er.EXPECT().GetColumnCount().Return(uint64(12))
+	er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(3)).Return("db1", nil).AnyTimes()
+	er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(4)).Return(uint64(0), nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(5)).Return("*", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(6)).Return("*", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(7)).Return("", nil).AnyTimes()
+	er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(8)).Return(true, nil).AnyTimes()
+	er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(9)).Return(uint64(0), nil).AnyTimes()
+	er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(10)).Return(uint64(0), nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(11)).Return("", nil).AnyTimes()
+	return []interface{}{er}
+}
+
+func publicationSubInfoResults(ctrl *gomock.Controller) []interface{} {
+	er := mock_frontend.NewMockExecResult(ctrl)
+	er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+	er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(1), nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("acc1", nil).AnyTimes()
+	er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(2)).Return(true, nil).AnyTimes()
+	er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(3)).Return(true, nil).AnyTimes()
+	er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(4)).Return(int64(0), nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(5)).Return("sys", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(6)).Return("pub1", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(7)).Return("db1", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(8)).Return("*", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(9)).Return("", nil).AnyTimes()
+	er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(10)).Return("", nil).AnyTimes()
+	er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(11)).Return(int64(0), nil).AnyTimes()
+	return []interface{}{er}
+}
+
 func Test_doCreatePublication(t *testing.T) {
-	mockedAccountsResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(2)).AnyTimes()
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("open", nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(3)).Return(uint64(1), nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(4)).Return(true, nil).AnyTimes()
-
-		er.EXPECT().GetInt64(gomock.Any(), uint64(1), uint64(0)).Return(int64(1), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(1)).Return("acc1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(2)).Return("open", nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(1), uint64(3)).Return(uint64(1), nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(1), uint64(4)).Return(true, nil).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedDbResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(0)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return(catalog.SystemDBTypeDataBranch, nil).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedTblResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(2)).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(0)).Return("t1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(0)).Return("t2", nil).AnyTimes()
-		return []interface{}{er}
-	}
 
 	mockedSubInfoResults := func(ctrl *gomock.Controller) []interface{} {
 		er := mock_frontend.NewMockExecResult(ctrl)
@@ -130,14 +183,14 @@ func Test_doCreatePublication(t *testing.T) {
 		bh.EXPECT().Service().Return("").AnyTimes()
 		// get all accounts
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedAccountsResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationAccountsResults(ctrl))
 		bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForRestoreStringRows([]string{"account_id"}, [][]interface{}{{int64(1)}})})
 		// get db id and type
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedDbResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationDbResults(ctrl))
 		// show tables
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedTblResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationTblResults(ctrl))
 		// insert into mo_pubs
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		// getSubInfosFromPub
@@ -306,104 +359,13 @@ func Test_showTablesFromDbQuotesDatabaseName(t *testing.T) {
 }
 
 func Test_doAlterPublication(t *testing.T) {
-	mockedAccountsResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(2)).AnyTimes()
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("open", nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(3)).Return(uint64(1), nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(4)).Return(true, nil).AnyTimes()
-
-		er.EXPECT().GetInt64(gomock.Any(), uint64(1), uint64(0)).Return(int64(1), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(1)).Return("acc1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(2)).Return("open", nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(1), uint64(3)).Return(uint64(1), nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(1), uint64(4)).Return(true, nil).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedCheckColResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedPubInfoResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		// This catalog has account_name but predates query publication scope.
-		er.EXPECT().GetColumnCount().Return(uint64(12))
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(3)).Return("db1", nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(4)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(5)).Return("*", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(6)).Return("*", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(7)).Return("", nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(8)).Return(true, nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(9)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(10)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(11)).Return("", nil).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedDbResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(0)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return(catalog.SystemDBTypeDataBranch, nil).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedTblResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(2)).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(0)).Return("t1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(0)).Return("t2", nil).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedSubInfoResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(1), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("acc1", nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(2)).Return(true, nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(3)).Return(true, nil).AnyTimes()
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(4)).Return(int64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(5)).Return("sys", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(6)).Return("pub1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(7)).Return("db1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(8)).Return("*", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(9)).Return("", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(10)).Return("", nil).AnyTimes()
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(11)).Return(int64(0), nil).AnyTimes()
-		return []interface{}{er}
-	}
 
 	convey.Convey("check alter publication", t, func() {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
 		bh := mock_frontend.NewMockBackgroundExec(ctrl)
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
@@ -418,23 +380,23 @@ func Test_doAlterPublication(t *testing.T) {
 		bh.EXPECT().Exec(gomock.Any(), "rollback;").Return(nil).AnyTimes()
 		// get all accounts
 		bh.EXPECT().Exec(gomock.Any(), getAccountIdNamesSql).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedAccountsResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationAccountsResults(ctrl))
 		// check col exists
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedCheckColResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationCheckColResults(ctrl))
 		// get pub info
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedPubInfoResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationPubInfoResults(ctrl))
 		bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForRestoreStringRows([]string{"account_id"}, [][]interface{}{{int64(1)}})})
 		// get db id and type
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedDbResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationDbResults(ctrl))
 		// show tables
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedTblResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationTblResults(ctrl))
 		// getSubInfosFromPub
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedSubInfoResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationSubInfoResults(ctrl))
 		// updateMoSubs
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
@@ -449,70 +411,13 @@ func Test_doAlterPublication(t *testing.T) {
 }
 
 func Test_doAlterPublication2(t *testing.T) {
-	mockedAccountsResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(2)).AnyTimes()
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("open", nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(3)).Return(uint64(1), nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(4)).Return(true, nil).AnyTimes()
-
-		er.EXPECT().GetInt64(gomock.Any(), uint64(1), uint64(0)).Return(int64(1), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(1)).Return("acc1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(1), uint64(2)).Return("open", nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(1), uint64(3)).Return(uint64(1), nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(1), uint64(4)).Return(true, nil).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedCheckColResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedPubInfoResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		// This catalog has account_name but predates query publication scope.
-		er.EXPECT().GetColumnCount().Return(uint64(12))
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(3)).Return("db1", nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(4)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(5)).Return("*", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(6)).Return("*", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(7)).Return("", nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(8)).Return(true, nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(9)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(10)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(11)).Return("", nil).AnyTimes()
-		return []interface{}{er}
-	}
 
 	convey.Convey("check alter publication", t, func() {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
 		bh := mock_frontend.NewMockBackgroundExec(ctrl)
 		bh.EXPECT().Service().Return("").AnyTimes()
@@ -527,13 +432,13 @@ func Test_doAlterPublication2(t *testing.T) {
 		bh.EXPECT().Exec(gomock.Any(), "rollback;").Return(nil).AnyTimes()
 		// get all accounts
 		bh.EXPECT().Exec(gomock.Any(), getAccountIdNamesSql).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedAccountsResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationAccountsResults(ctrl))
 		// check col exists
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedCheckColResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationCheckColResults(ctrl))
 		// get pub info
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedPubInfoResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationPubInfoResults(ctrl))
 		bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForRestoreStringRows([]string{"account_id"}, [][]interface{}{{int64(1)}})})
 		// get db id and type
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
@@ -680,8 +585,7 @@ func TestDoAlterPublicationDataBranchIdentity(t *testing.T) {
 			if databaseType == "" {
 				databaseType = catalog.SystemDBTypeDataBranch
 			}
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 			t.Cleanup(bhStub.Reset)
 
@@ -808,49 +712,6 @@ func TestDoAlterPublicationDataBranchIdentity(t *testing.T) {
 }
 
 func Test_doDropPublication(t *testing.T) {
-	mockedCheckColResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedPubInfoResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		// This catalog has account_name but predates query publication scope.
-		er.EXPECT().GetColumnCount().Return(uint64(12))
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(3)).Return("db1", nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(4)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(5)).Return("*", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(6)).Return("*", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(7)).Return("", nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(8)).Return(true, nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(9)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(10)).Return(uint64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(11)).Return("", nil).AnyTimes()
-		return []interface{}{er}
-	}
-
-	mockedSubInfoResults := func(ctrl *gomock.Controller) []interface{} {
-		er := mock_frontend.NewMockExecResult(ctrl)
-		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(1), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("acc1", nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(2)).Return(true, nil).AnyTimes()
-		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(3)).Return(true, nil).AnyTimes()
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(4)).Return(int64(0), nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(5)).Return("sys", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(6)).Return("pub1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(7)).Return("db1", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(8)).Return("*", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(9)).Return("", nil).AnyTimes()
-		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(10)).Return("", nil).AnyTimes()
-		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(11)).Return(int64(0), nil).AnyTimes()
-		return []interface{}{er}
-	}
 
 	convey.Convey("check drop publication", t, func() {
 		ctrl := gomock.NewController(t)
@@ -868,13 +729,13 @@ func Test_doDropPublication(t *testing.T) {
 		bh.EXPECT().ClearExecResultSet().Return().AnyTimes()
 		// check col exists
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedCheckColResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationCheckColResults(ctrl))
 		// get pub info
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedPubInfoResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationPubInfoResults(ctrl))
 		// getSubInfosFromPub
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedSubInfoResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(publicationSubInfoResults(ctrl))
 		// deleteMoSubs
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
@@ -1216,53 +1077,31 @@ func Test_extractSubInfosFromExecResultOld(t *testing.T) {
 	require.Error(t, err)
 }
 
+const testSubscriptionID = "550e8400-e29b-41d4-a716-446655440000"
+
+func stubSubscriptionCount(ctrl *gomock.Controller, count int64) func() {
+	row := mock_frontend.NewMockExecResult(ctrl)
+	row.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+	row.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(count, nil).AnyTimes()
+	bh := mock_frontend.NewMockBackgroundExec(ctrl)
+	bh.EXPECT().Close().AnyTimes()
+	bh.EXPECT().ClearExecResultSet().AnyTimes()
+	bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	bh.EXPECT().GetExecResultSet().Return([]interface{}{row})
+	return gostub.StubFunc(&NewBackgroundExec, bh).Reset
+}
+
 func Test_doDropCcprSubscription(t *testing.T) {
 	convey.Convey("drop ccpr subscription - subscription exists", t, func() {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
+		defer stubSubscriptionCount(ctrl, 1)()
 
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
-
-		// Mock count result (subscription exists)
-		mockedCountResult := func(ctrl *gomock.Controller) []interface{} {
-			er := mock_frontend.NewMockExecResult(ctrl)
-			er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-			er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(1), nil).AnyTimes()
-			return []interface{}{er}
-		}
-
-		bh := mock_frontend.NewMockBackgroundExec(ctrl)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		bh.EXPECT().Close().Return().AnyTimes()
-		bh.EXPECT().ClearExecResultSet().Return().AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "begin;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "commit;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "rollback;").Return(nil).AnyTimes()
-		// check subscription exists
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedCountResult(ctrl))
-		// update drop_at
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-
-		dcs := tree.NewDropCcprSubscription(false, "550e8400-e29b-41d4-a716-446655440000")
+		dcs := tree.NewDropCcprSubscription(false, testSubscriptionID)
 		err := doDropCcprSubscription(ctx, ses, dcs)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -1271,46 +1110,12 @@ func Test_doDropCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
+		defer stubSubscriptionCount(ctrl, 0)()
 
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
-
-		// Mock count result (subscription not exists)
-		mockedCountResult := func(ctrl *gomock.Controller) []interface{} {
-			er := mock_frontend.NewMockExecResult(ctrl)
-			er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-			er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
-			return []interface{}{er}
-		}
-
-		bh := mock_frontend.NewMockBackgroundExec(ctrl)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		bh.EXPECT().Close().Return().AnyTimes()
-		bh.EXPECT().ClearExecResultSet().Return().AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "begin;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "commit;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "rollback;").Return(nil).AnyTimes()
-		// check subscription exists
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedCountResult(ctrl))
-
-		dcs := tree.NewDropCcprSubscription(false, "550e8400-e29b-41d4-a716-446655440000")
+		dcs := tree.NewDropCcprSubscription(false, testSubscriptionID)
 		err := doDropCcprSubscription(ctx, ses, dcs)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -1319,46 +1124,12 @@ func Test_doDropCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
+		defer stubSubscriptionCount(ctrl, 0)()
 
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
-
-		// Mock count result (subscription not exists)
-		mockedCountResult := func(ctrl *gomock.Controller) []interface{} {
-			er := mock_frontend.NewMockExecResult(ctrl)
-			er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-			er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
-			return []interface{}{er}
-		}
-
-		bh := mock_frontend.NewMockBackgroundExec(ctrl)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		bh.EXPECT().Close().Return().AnyTimes()
-		bh.EXPECT().ClearExecResultSet().Return().AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "begin;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "commit;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "rollback;").Return(nil).AnyTimes()
-		// check subscription exists
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedCountResult(ctrl))
-
-		dcs := tree.NewDropCcprSubscription(true, "550e8400-e29b-41d4-a716-446655440000")
+		dcs := tree.NewDropCcprSubscription(true, testSubscriptionID)
 		err := doDropCcprSubscription(ctx, ses, dcs)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -1369,48 +1140,12 @@ func Test_doResumeCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
+		defer stubSubscriptionCount(ctrl, 1)()
 
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
-
-		// Mock count result (subscription exists)
-		mockedCountResult := func(ctrl *gomock.Controller) []interface{} {
-			er := mock_frontend.NewMockExecResult(ctrl)
-			er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-			er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(1), nil).AnyTimes()
-			return []interface{}{er}
-		}
-
-		bh := mock_frontend.NewMockBackgroundExec(ctrl)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		bh.EXPECT().Close().Return().AnyTimes()
-		bh.EXPECT().ClearExecResultSet().Return().AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "begin;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "commit;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "rollback;").Return(nil).AnyTimes()
-		// check subscription exists
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedCountResult(ctrl))
-		// update state
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-
-		rcs := tree.NewResumeCcprSubscription("550e8400-e29b-41d4-a716-446655440000")
+		rcs := tree.NewResumeCcprSubscription(testSubscriptionID)
 		err := doResumeCcprSubscription(ctx, ses, rcs)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -1419,46 +1154,12 @@ func Test_doResumeCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
+		defer stubSubscriptionCount(ctrl, 0)()
 
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
-
-		// Mock count result (subscription not exists)
-		mockedCountResult := func(ctrl *gomock.Controller) []interface{} {
-			er := mock_frontend.NewMockExecResult(ctrl)
-			er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-			er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
-			return []interface{}{er}
-		}
-
-		bh := mock_frontend.NewMockBackgroundExec(ctrl)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		bh.EXPECT().Close().Return().AnyTimes()
-		bh.EXPECT().ClearExecResultSet().Return().AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "begin;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "commit;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "rollback;").Return(nil).AnyTimes()
-		// check subscription exists
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedCountResult(ctrl))
-
-		rcs := tree.NewResumeCcprSubscription("550e8400-e29b-41d4-a716-446655440000")
+		rcs := tree.NewResumeCcprSubscription(testSubscriptionID)
 		err := doResumeCcprSubscription(ctx, ses, rcs)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -1469,48 +1170,12 @@ func Test_doPauseCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
+		defer stubSubscriptionCount(ctrl, 1)()
 
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
-
-		// Mock count result (subscription exists)
-		mockedCountResult := func(ctrl *gomock.Controller) []interface{} {
-			er := mock_frontend.NewMockExecResult(ctrl)
-			er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-			er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(1), nil).AnyTimes()
-			return []interface{}{er}
-		}
-
-		bh := mock_frontend.NewMockBackgroundExec(ctrl)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		bh.EXPECT().Close().Return().AnyTimes()
-		bh.EXPECT().ClearExecResultSet().Return().AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "begin;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "commit;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "rollback;").Return(nil).AnyTimes()
-		// check subscription exists
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedCountResult(ctrl))
-		// update state
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-
-		pcs := tree.NewPauseCcprSubscription("550e8400-e29b-41d4-a716-446655440000")
+		pcs := tree.NewPauseCcprSubscription(testSubscriptionID)
 		err := doPauseCcprSubscription(ctx, ses, pcs)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -1519,46 +1184,12 @@ func Test_doPauseCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
+		defer stubSubscriptionCount(ctrl, 0)()
 
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
-
-		// Mock count result (subscription not exists)
-		mockedCountResult := func(ctrl *gomock.Controller) []interface{} {
-			er := mock_frontend.NewMockExecResult(ctrl)
-			er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-			er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
-			return []interface{}{er}
-		}
-
-		bh := mock_frontend.NewMockBackgroundExec(ctrl)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		bh.EXPECT().Close().Return().AnyTimes()
-		bh.EXPECT().ClearExecResultSet().Return().AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "begin;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "commit;").Return(nil).AnyTimes()
-		bh.EXPECT().Exec(gomock.Any(), "rollback;").Return(nil).AnyTimes()
-		// check subscription exists
-		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return(mockedCountResult(ctrl))
-
-		pcs := tree.NewPauseCcprSubscription("550e8400-e29b-41d4-a716-446655440000")
+		pcs := tree.NewPauseCcprSubscription(testSubscriptionID)
 		err := doPauseCcprSubscription(ctx, ses, pcs)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -1655,23 +1286,8 @@ func Test_doShowCcprSubscriptions(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
 		// Mock ccpr subscriptions result
 		// SQL: SELECT task_id, db_name, table_name, sync_level, state, error_message, watermark
@@ -1720,23 +1336,8 @@ func Test_doShowPublicationCoverage(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
 		mockedCheckColResults := func(ctrl *gomock.Controller) []interface{} {
 			er := mock_frontend.NewMockExecResult(ctrl)
@@ -2004,23 +1605,8 @@ func Test_doCreateSubscription_InvalidUri(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
 		bh := mock_frontend.NewMockBackgroundExec(ctrl)
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
@@ -2101,23 +1687,8 @@ func Test_doCreateSubscription_TableLevelMissingTableName(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
 		mockedDataKeyResult := func(ctrl *gomock.Controller) []interface{} {
 			er := mock_frontend.NewMockExecResult(ctrl)
@@ -2158,23 +1729,8 @@ func Test_doCreateSubscription_NoDataKey(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(ctrl)
-		ses.tenant = tenant
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
+		ctx, ses := newPublicationSession(ctrl)
+		defer ses.Close()
 
 		mockedEmptyResult := func(ctrl *gomock.Controller) []interface{} {
 			er := mock_frontend.NewMockExecResult(ctrl)

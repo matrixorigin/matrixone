@@ -110,8 +110,7 @@ func TestMergeFkDepsDeduplicatesSources(t *testing.T) {
 
 func TestFkTablesTopoSortUsesSchemaWhenCatalogRowsAreMissing(t *testing.T) {
 	const dbName = "legacy"
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result["select db_name, table_name, refer_db_name, refer_table_name "+
 		"from mo_catalog.mo_foreign_keys where db_name = 'legacy'"] = newMrsForPitrRecord(nil)
 
@@ -180,8 +179,7 @@ func TestHistoricalRestoreTopoSortUsesSchemaWhenCatalogRowsAreMissing(t *testing
 	)
 
 	t.Run("pitr", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[catalogSQL] = newMrsForPitrRecord(nil)
 
 		sorted, err := fkTablesTopoSortInPitrRestore(
@@ -197,8 +195,7 @@ func TestHistoricalRestoreTopoSortUsesSchemaWhenCatalogRowsAreMissing(t *testing
 	})
 
 	t.Run("dropped account timestamp restore", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[catalogSQL] = newMrsForPitrRecord(nil)
 
 		sorted, err := fkTablesTopoSortWithTS(
@@ -260,8 +257,7 @@ func TestCollectRestoreSourceTableInfos(t *testing.T) {
 }
 
 func TestResolveSnapshotDatabaseID(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	const sysSQL = "select dat_id from mo_catalog.mo_database where datname = 'shared' and account_id = 0;"
 	const tenantSQL = "select dat_id from mo_catalog.mo_database where datname = 'shared' and account_id = 42;"
 	bh.sql2result[sysSQL] = newMrsForCheckDatabase([][]interface{}{{uint64(101)}})
@@ -293,8 +289,7 @@ func TestShowDatabasesAtTSDoesNotResolveSnapshotMetadata(t *testing.T) {
 		accountID  = uint32(42)
 	)
 	sql := fmt.Sprintf("show databases {MO_TS = %d}", snapshotTS)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[sql] = newMrsForSqlForShowDatabases([][]interface{}{
 		{"db1"},
 		{"db2"},
@@ -310,8 +305,7 @@ func TestShowDatabasesAtTSDoesNotResolveSnapshotMetadata(t *testing.T) {
 func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 	convey.Convey("snapshot bulk restore skips external table", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		const (
 			snapshotName = "sp_ext"
 			dbName       = "db1"
@@ -341,8 +335,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 
 	convey.Convey("snapshot table restore rejects explicit external table", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		const (
 			snapshotName = "sp_ext"
 			dbName       = "db1"
@@ -365,8 +358,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 
 	convey.Convey("restore from TS bulk path skips external table", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		const (
 			dbName      = "db1"
 			snapshotTs  = int64(100)
@@ -398,8 +390,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 func TestRestorePitrExternalTable(t *testing.T) {
 	convey.Convey("PITR bulk restore skips external table", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		const (
 			pitrName = "pitr_ext"
 			dbName   = "db1"
@@ -430,8 +421,7 @@ func TestRestorePitrExternalTable(t *testing.T) {
 
 	convey.Convey("PITR table restore rejects explicit external table", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		const (
 			pitrName = "pitr_ext"
 			dbName   = "db1"
@@ -458,8 +448,7 @@ func TestRestoreExternalTableDefensiveCloneGuards(t *testing.T) {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
 		tblInfo := &tableInfo{dbName: "db1", tblName: "hive_ext", relKind: catalog.SystemExternalRel}
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		err := recreateTable(ctx, "", bh, "sp_ext", tblInfo, uint32(sysAccountID), uint32(sysAccountID), 100)
 		convey.So(err, convey.ShouldNotBeNil)
 		convey.So(err.Error(), convey.ShouldContainSubstring, "external table db1.hive_ext cannot be restored from snapshot")
@@ -512,8 +501,7 @@ func TestBuildTableInfoListSQLEscapesLiterals(t *testing.T) {
 
 func TestGetTableInfosFromTSSkipsStaleTableMetadata(t *testing.T) {
 	ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	const (
 		dbName      = "acc_test02"
@@ -549,8 +537,7 @@ func TestGetTableInfosFromTSSkipsStaleTableMetadata(t *testing.T) {
 
 func TestGetTableInfosFromTSReturnsCreateTableErrors(t *testing.T) {
 	ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	const (
 		dbName      = "acc_test02"
@@ -616,8 +603,7 @@ func TestHistoricalTableInventoryReadsViewDefinitionWithoutShow(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := defines.AttachAccountId(t.Context(), accountID)
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			sqlMode := "NO_BACKSLASH_ESCAPES"
 			metadata, err := json.Marshal(plan.ViewData{Stmt: viewSQL, SQLMode: &sqlMode, SecurityType: "INVOKER"})
 			require.NoError(t, err)
@@ -742,8 +728,7 @@ func TestViewRestoreUsesPersistedParserSQLModeWithoutRewritingSQL(t *testing.T) 
 			}
 			freeStatements(stmts)
 
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			require.NoError(t, executeViewCreateSQLForRestore(context.Background(), bh, tblInfo))
 			require.Equal(t, test.create, bh.currentSql)
 			require.Equal(t, test.wantMode, bh.parserSQLMode)
@@ -968,34 +953,9 @@ func TestRestoreSQLQuotesEmbeddedBackticks(t *testing.T) {
 
 func Test_fkTablesTopoSortWithTS(t *testing.T) {
 	convey.Convey("fkTablesTopoSortWithTS ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, bh := env.ctx, env.bh
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
 
@@ -1019,34 +979,9 @@ func Test_fkTablesTopoSortWithTS(t *testing.T) {
 
 func Test_getFkDepsWithTS(t *testing.T) {
 	convey.Convey("getFkDepsWithTS ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, bh := env.ctx, env.bh
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
 
@@ -1099,34 +1034,9 @@ func Test_getFkDepsWithTS(t *testing.T) {
 
 func Test_restoreAccountUsingClusterSnapshotToNew(t *testing.T) {
 	convey.Convey("restoreAccountUsingClusterSnapshotToNew ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
 
@@ -1335,34 +1245,12 @@ func newMrsEmpty() *MysqlResultSet {
 
 func Test_handleGetSnapshotTs(t *testing.T) {
 	convey.Convey("handleGetSnapshotTs success case", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "test_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -1403,34 +1291,12 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 	})
 
 	convey.Convey("handleGetSnapshotTs snapshot not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "test_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -1464,34 +1330,12 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 	})
 
 	convey.Convey("handleGetSnapshotTs publication permission denied", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "unauthorized_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "unauthorized_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -1522,34 +1366,12 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 	})
 
 	convey.Convey("handleGetSnapshotTs publication not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "test_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -1579,34 +1401,12 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 
 func Test_handleGetDatabases(t *testing.T) {
 	convey.Convey("handleGetDatabases success case", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "test_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -1650,34 +1450,12 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases snapshot not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "test_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -1711,34 +1489,12 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases permission denied", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "unauthorized_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "unauthorized_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -1769,34 +1525,12 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases empty database list", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "test_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -1840,34 +1574,12 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases publication not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "test_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -1900,8 +1612,7 @@ func Test_getAccountFromPublication(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 		pu.SV.SetDefaultValues()
@@ -1927,8 +1638,7 @@ func Test_getAccountFromPublication(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 		pu.SV.SetDefaultValues()
@@ -1951,8 +1661,7 @@ func Test_getAccountFromPublication(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 		pu.SV.SetDefaultValues()
@@ -1978,8 +1687,7 @@ func Test_getAccountFromPublication(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 		pu.SV.SetDefaultValues()
@@ -2038,34 +1746,12 @@ func newMrsForMoIndexes(records [][]interface{}) *MysqlResultSet {
 // Test_handleGetMoIndexes_GoodPath tests the good path of handleGetMoIndexes
 func Test_handleGetMoIndexes_GoodPath(t *testing.T) {
 	convey.Convey("handleGetMoIndexes good path - with snapshot", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "test_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -2113,34 +1799,12 @@ func Test_handleGetMoIndexes_GoodPath(t *testing.T) {
 	})
 
 	convey.Convey("handleGetMoIndexes good path - without snapshot (use current timestamp)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "test_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -2184,34 +1848,12 @@ func Test_handleGetMoIndexes_GoodPath(t *testing.T) {
 // Test_handleInternalGetDdl_GoodPath tests the good path of handleInternalGetDdl
 func Test_handleInternalGetDdl_GoodPath(t *testing.T) {
 	convey.Convey("handleInternalGetDdl good path", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_tenant",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      1,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh, ctrl := env.ctx, env.ses, env.bh, env.ctrl
+		tenant := ses.GetTenantInfo()
+		tenant.Tenant = "test_tenant"
+		tenant.TenantID = 1
 		ses.mrs = &MysqlResultSet{}
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(1))
@@ -2379,8 +2021,7 @@ func TestDataBranchAuditFkDepsEscapesQuotedNames(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[tc.sql] = result
 
 			got, err := tc.run(bh)
@@ -2453,8 +2094,7 @@ func TestValidateRestoreTableTargetMatrix(t *testing.T) {
 					t.Run(fmt.Sprintf("%s/%s/account-%d/rows-%d", db.name, table.name, account, rows), func(t *testing.T) {
 						ctx := defines.AttachAccountId(context.Background(), 999)
 						sql := "select db_name, table_name from mo_catalog.mo_foreign_keys where refer_db_name = " + db.literal + " and refer_table_name = " + table.literal
-						bh := &backgroundExecTest{}
-						bh.init()
+						bh := newBackgroundExecTest()
 						wantErr := errors.New("FK catalog read failed")
 						if rows < 0 {
 							bh.sql2err[sql] = wantErr
