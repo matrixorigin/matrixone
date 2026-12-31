@@ -50,6 +50,7 @@ type FmtCtx struct {
 	stringLiteralPositions        *[]StringLiteralPosition
 	parameterCount                *int
 	caseExpressions               *[]*CaseExpr
+	visitQueryAlias               func(SelectStatement, *AliasClause)
 	visitFunction                 func(*FuncExpr)
 	// compactArgLists joins expression-list items with "," instead of ", ".
 	// It is for single-expression diagnostic text where the reader (a human or
@@ -57,6 +58,15 @@ type FmtCtx struct {
 	// persistence rendering must NOT use it, because its output is re-parsed
 	// and compared canonically.
 	compactArgLists bool
+}
+
+// VisitQueryAliases visits the output boundaries of derived tables and CTEs,
+// including those inside expressions. The callback receives the source query
+// and the alias that supplies its optional column list.
+func VisitQueryAliases(node NodeFormatter, visit func(SelectStatement, *AliasClause)) {
+	ctx := NewFmtCtx(dialect.MYSQL)
+	ctx.visitQueryAlias = visit
+	node.Format(ctx)
 }
 
 // VisitFunctionCalls walks calls in the original syntax, including nested

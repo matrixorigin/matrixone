@@ -103,6 +103,52 @@ select v, id from tmp;
 3  ¦  50
 drop temporary table tmp;
 drop sequence renamed;
+create sequence nested_s start with 60;
+create view implicit_v as select d.`nextval(nested_s)` as n from (select nextval('nested_s')) as d;
+create view explicit_v as select d.x as n from (select nextval('nested_s') as x) as d;
+select * from implicit_v;
+➤ n[12,65535,0]  𝄀
+60
+select * from explicit_v;
+➤ n[12,65535,0]  𝄀
+61
+alter table nested_s rename to nested_new;
+create sequence nested_s start with 900;
+select * from explicit_v;
+➤ n[12,65535,0]  𝄀
+62
+select * from implicit_v;
+➤ n[12,65535,0]  𝄀
+63
+select last_seq_num, is_called from nested_s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+900  ¦  0
+drop view implicit_v;
+drop view explicit_v;
+drop sequence nested_new;
+drop sequence nested_s;
+create sequence sample_s start with 70;
+create table sample_t (i int);
+insert into sample_t values (1);
+create view sample_v as select sample(i, nextval('sample_s'), 1 rows) from sample_t;
+create view sample_inner_v as select d.`nextval(sample_s)` as n from (select sample(i, nextval('sample_s'), 1 rows) from sample_t) d;
+select i, `nextval(sample_s)` from sample_v;
+➤ i[4,32,0]  ¦  nextval(sample_s)[12,65535,0]  𝄀
+1  ¦  70
+select * from sample_inner_v;
+➤ n[12,65535,0]  𝄀
+71
+alter table sample_s rename to sample_new;
+select i, `nextval(sample_s)` from sample_v;
+➤ i[4,32,0]  ¦  nextval(sample_s)[12,65535,0]  𝄀
+1  ¦  72
+select * from sample_inner_v;
+➤ n[12,65535,0]  𝄀
+73
+drop view sample_inner_v;
+drop view sample_v;
+drop table sample_t;
+drop sequence sample_new;
 drop database seq_dep;
 create view seq_dep_peer.stale as select nextval('gone') as n;
 Unknown database seq_dep

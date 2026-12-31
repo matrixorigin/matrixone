@@ -105,3 +105,71 @@ func TestRenameSequenceReferences(t *testing.T) {
 		require.Contains(t, s, "se''q")
 	}
 }
+
+func TestRenameSequenceReferencesNestedHeadings(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, sql, alias string
+	}{
+		{"derived", "select d.`nextval(s)` as n from (select nextval('s')) as d", "nextval(s)"},
+		{"cte", "with d as (select nextval('s')) select d.`nextval(s)` as n from d", "nextval(s)"},
+		{"union", "select d.`nextval(s)` as n from (select nextval('s') union all select 'x') d", "nextval(s)"},
+		{"explicit", "select d.x as n from (select nextval('s') as x) d", "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(ViewData{Stmt: "create view v as " + tc.sql, DefaultDatabase: "db"})
+			require.NoError(t, err)
+			def := &planpb.TableDef{
+				ViewSql: &planpb.ViewDef{View: string(payload)},
+				Cols:    []*planpb.ColDef{{Name: "n"}},
+			}
+			for _, name := range []string{"s2", "s3"} {
+				changed, err := RenameSequenceReferences(ctx, def, 1, func(string) bool { return true }, name)
+				require.NoError(t, err)
+				require.True(t, changed)
+				var data ViewData
+				require.NoError(t, json.Unmarshal([]byte(def.ViewSql.View), &data))
+				for _, sql := range []string{data.Stmt, data.Definition} {
+					require.Contains(t, sql, "nextval('"+name+"') as `"+tc.alias+"`")
+					require.Contains(t, sql, "`d`.`"+tc.alias+"` as `n`")
+				}
+			}
+		})
+	}
+}
+
+func TestRenameSequenceReferencesSampleHeadings(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, sql, want string
+	}{
+		{"view", "select sample(i, nextval('s'), 1 rows) from t", "view `v` (`i`, `nextval(s)`)"},
+		{"derived", "select d.`nextval(s)` as n from (select sample(i, nextval('s'), 1 rows) from t) d", "as `d`(`i`, `nextval(s)`)"},
+		{"cte", "with d as (select sample(i, nextval('s'), 1 rows) from t) select d.`nextval(s)` as n from d", "with `d`(`i`, `nextval(s)`)"},
+		{"single", "select d.`nextval(s)` as n from (select sample(nextval('s'), 1 rows) from t) d", "1 rows) as `nextval(s)`"},
+		{"named", "select d.x as n from (select sample(i, nextval('s'), 1 rows) from t) d(k,x)", "as `d`(`k`, `x`)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(ViewData{Stmt: "create view v as " + tc.sql, DefaultDatabase: "db"})
+			require.NoError(t, err)
+			def := &planpb.TableDef{ViewSql: &planpb.ViewDef{View: string(payload)}, Cols: []*planpb.ColDef{{Name: "n"}}}
+			if tc.name == "view" {
+				def.Cols = []*planpb.ColDef{{Name: "i"}, {Name: "nextval(s)"}}
+			}
+			for _, name := range []string{"s2", "s3"} {
+				changed, err := RenameSequenceReferences(ctx, def, 1, func(string) bool { return true }, name)
+				require.NoError(t, err)
+				require.True(t, changed)
+				var data ViewData
+				require.NoError(t, json.Unmarshal([]byte(def.ViewSql.View), &data))
+				require.Contains(t, data.Stmt, tc.want)
+				for _, sql := range []string{data.Stmt, data.Definition} {
+					require.Contains(t, sql, "nextval('"+name+"')")
+					if tc.name != "named" {
+						require.Contains(t, sql, "`nextval(s)`")
+					}
+				}
+			}
+		})
+	}
+}

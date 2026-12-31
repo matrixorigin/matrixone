@@ -85,6 +85,40 @@ select v, id from tmp;
 drop temporary table tmp;
 drop sequence renamed;
 
+-- The outer query consumes the inner projection's implicit name.
+-- Compare it with an explicit alias and reuse the old sequence name.
+create sequence nested_s start with 60;
+create view implicit_v as select d.`nextval(nested_s)` as n from (select nextval('nested_s')) as d;
+create view explicit_v as select d.x as n from (select nextval('nested_s') as x) as d;
+select * from implicit_v;
+select * from explicit_v;
+alter table nested_s rename to nested_new;
+create sequence nested_s start with 900;
+select * from explicit_v;
+select * from implicit_v;
+select last_seq_num, is_called from nested_s;
+drop view implicit_v;
+drop view explicit_v;
+drop sequence nested_new;
+drop sequence nested_s;
+
+-- A multi-column SAMPLE cannot have a projection alias. Its outputs
+-- still need stable names, both in the view and in a derived table.
+create sequence sample_s start with 70;
+create table sample_t (i int);
+insert into sample_t values (1);
+create view sample_v as select sample(i, nextval('sample_s'), 1 rows) from sample_t;
+create view sample_inner_v as select d.`nextval(sample_s)` as n from (select sample(i, nextval('sample_s'), 1 rows) from sample_t) d;
+select i, `nextval(sample_s)` from sample_v;
+select * from sample_inner_v;
+alter table sample_s rename to sample_new;
+select i, `nextval(sample_s)` from sample_v;
+select * from sample_inner_v;
+drop view sample_inner_v;
+drop view sample_v;
+drop table sample_t;
+drop sequence sample_new;
+
 -- The other session drops the selected database. A qualified view still
 -- has a valid target schema. Reject a reference to the missing source.
 -- @session:id=3{

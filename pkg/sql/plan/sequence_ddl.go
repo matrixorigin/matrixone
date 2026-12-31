@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -166,7 +167,7 @@ func RenameSequenceReferences(ctx context.Context, def *planpb.TableDef, lower i
 	}
 	if view := def.GetViewSql(); view != nil {
 		err := visitSequenceView(ctx, view.View, lower, func(data *ViewData, stmt *tree.CreateView, mode string) error {
-			if !rewrite(stmt.AsSource) {
+			if !rewriteSequenceViewCalls(stmt, rewrite) {
 				return nil
 			}
 			// An unaliased expression's old heading is part of the public
@@ -178,7 +179,15 @@ func RenameSequenceReferences(ctx context.Context, def *planpb.TableDef, lower i
 						headings = append(headings, col.GetOriginCaseName())
 					}
 				}
-				stmt.AsSource = viewSelectWithStableOutputHeadings(stmt.AsSource, headings)
+				clause := viewTopLevelSelectClause(stmt.AsSource.Select)
+				if selectClauseHasSampleExpr(clause) && len(clause.Exprs) != len(headings) {
+					// A multi-column SAMPLE cannot take an AS alias.
+					for _, heading := range headings {
+						stmt.ColNames = append(stmt.ColNames, tree.Identifier(heading))
+					}
+				} else {
+					stmt.AsSource = viewSelectWithStableOutputHeadings(stmt.AsSource, headings)
+				}
 			}
 			data.Stmt = formatStableViewSQL(stmt, mode)
 			data.Definition = formatViewSQL(tree.WithViewColumnNames(stmt.AsSource, stmt.ColNames), mode, tree.WithViewDefinition())
@@ -211,6 +220,77 @@ func RenameSequenceReferences(ctx context.Context, def *planpb.TableDef, lower i
 		changed = true
 	}
 	return changed, nil
+}
+
+// An outer query can refer to the implicit name of a derived column,
+// e.g. d.`nextval(s)`. Capture each exposed projection before the rewrite.
+// For a set operation only the leftmost SELECT supplies output names.
+func rewriteSequenceViewCalls(stmt *tree.CreateView, rewrite func(tree.NodeFormatter) bool) bool {
+	type projection struct {
+		clause   *tree.SelectClause
+		alias    *tree.AliasClause
+		headings tree.IdentifierList
+	}
+	var outputs []projection
+	tree.VisitQueryAliases(stmt.AsSource, func(query tree.SelectStatement, alias *tree.AliasClause) {
+		if len(alias.Cols) != 0 {
+			return
+		}
+		clause := viewTopLevelSelectClause(query)
+		if clause == nil {
+			return
+		}
+		outputs = append(outputs, projection{clause, alias, sequenceProjectionHeadings(clause.Exprs)})
+	})
+	if !rewrite(stmt.AsSource) {
+		return false
+	}
+	for _, output := range outputs {
+		exprs := output.clause.Exprs
+		current := sequenceProjectionHeadings(exprs)
+		if slices.Equal(current, output.headings) {
+			continue
+		}
+		if len(exprs) != len(current) {
+			// Multi-column SAMPLE has no per-column AS syntax. Name its
+			// outputs at the derived table or CTE without changing its scope.
+			output.alias.Cols = output.headings
+			continue
+		}
+		for i, name := range output.headings {
+			if name != current[i] {
+				exprs[i].As = tree.NewCStr(string(name), 1)
+			}
+		}
+	}
+	return true
+}
+
+func sequenceProjectionHeadings(exprs tree.SelectExprs) tree.IdentifierList {
+	names := make(tree.IdentifierList, 0, len(exprs))
+	add := func(expr tree.Expr) {
+		heading, _ := implicitSelectHeading(expr)
+		names = append(names, tree.Identifier(heading))
+	}
+	for _, item := range exprs {
+		if item.As != nil && !item.As.Empty() {
+			names = append(names, tree.Identifier(item.As.Origin()))
+		} else if sample, ok := item.Expr.(*tree.SampleExpr); ok {
+			columns, star := sample.GetColumns()
+			if star {
+				// Legacy SAMPLE(*) has no expression children. Keep the
+				// following items aligned without manufacturing a name.
+				names = append(names, "")
+				continue
+			}
+			for _, column := range columns {
+				add(column)
+			}
+		} else {
+			add(item.Expr)
+		}
+	}
+	return names
 }
 
 func rewriteDefaultSequenceSQL(ctx context.Context, d *planpb.Default, lower int64, rewrite func(tree.NodeFormatter) bool) error {
