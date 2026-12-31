@@ -57,9 +57,14 @@ func filteredSearch(
 }
 
 // FilteredSearch64 uses the same membership and exact-search selection as
-// FilteredSearchUnsafeWithMembership, with wide slots for native integer scores.
+// FilteredSearchUnsafeWithMembership, with double scores. Floating IP returns -dot, byte IP returns 1-dot.
 func FilteredSearch64(index *usearch.Index, query unsafe.Pointer, limit uint, f docfilter.MembershipFilter, exact bool) ([]usearch.Key, []float64, error) {
-	return searchInto(index, query, limit, f, exact, true, xcall.UsearchFilteredSearch64, metric.CheckFiniteDists64)
+	// Match the active SQL reduction before native top-k discards any keys.
+	// Never widen the per-round budget to repair a rounded cutoff.
+	search := func(s *xcall.UsearchSearch, q unsafe.Pointer, keys []uint64, scores []float64) (int, error) {
+		return xcall.UsearchFilteredSearch64(s, q, keys, scores, metric.L2Float64SIMD())
+	}
+	return searchInto(index, query, limit, f, exact, true, search, metric.CheckFiniteDists64)
 }
 
 func searchInto[D float32 | float64](
@@ -67,8 +72,8 @@ func searchInto[D float32 | float64](
 	searchFn func(*xcall.UsearchSearch, unsafe.Pointer, []uint64, []D) (int, error),
 	check func([]D, string) error,
 ) (keys []usearch.Key, distances []D, err error) {
-	handle := unsafe.Pointer(index.GetHandle())
-	if handle == nil {
+	search := newSearch(index)
+	if search.Index == nil {
 		panic("index is uninitialized")
 	}
 
@@ -90,12 +95,8 @@ func searchInto[D float32 | float64](
 	keys = make([]usearch.Key, limit)
 	distances = make([]D, limit)
 	conf := index.GetConfig()
-	search := xcall.UsearchSearch{
-		Index:      handle,
-		Filter:     membership.Handle,
-		QueryKind:  int64(conf.Quantization.CValue()),
-		FilterKind: int64(membership.Kind),
-	}
+	search.Filter = membership.Handle
+	search.FilterKind = int64(membership.Kind)
 	if exact {
 		search.Exact = 1
 		if allowByKeys && byKeys(membership, conf) {
@@ -134,4 +135,25 @@ func byKeys(membership docfilter.CMembership, conf usearch.IndexConfig) bool {
 	default:
 		return false
 	}
+}
+
+func newSearch(index *usearch.Index) xcall.UsearchSearch {
+	return xcall.UsearchSearch{
+		Index:     unsafe.Pointer(index.GetHandle()),
+		QueryKind: int64(index.GetConfig().Quantization.CValue()),
+	}
+}
+
+// GetVector reads the stored candidate without a float32 conversion.
+func GetVector[T float32 | float64 | ~uint16](index *usearch.Index, key usearch.Key, dst []T) error {
+	if index == nil {
+		return moerr.NewInternalErrorNoCtx("usearch index is nil")
+	}
+	if len(dst) == 0 || uint(len(dst)) != index.GetConfig().Dimensions {
+		return moerr.NewInternalErrorNoCtx("usearch dimension not match")
+	}
+	search := newSearch(index)
+	err := xcall.UsearchGet(&search, key, dst)
+	runtime.KeepAlive(index)
+	return err
 }

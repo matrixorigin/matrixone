@@ -389,6 +389,12 @@ func (g *VectorIndexGovernor) makeRoom(sqlproc *sqlexec.SqlProcess, key string, 
 	// Claim a place in line BEFORE reclaiming, so a load that starts while this one is still
 	// evicting cannot read the arena as empty and slip past the sole-occupant bypass.
 	self, release := g.reserve(key, account, incoming, entry.deviceResidency())
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			release()
+		}
+	}()
 	// Tell the algorithm what is already promised, so its own load-time memory gate does not
 	// hand the same free bytes to two loads at once. Done here, between Preload and Load,
 	// because that is where the arrival's place in line is known.
@@ -407,15 +413,14 @@ func (g *VectorIndexGovernor) makeRoom(sqlproc *sqlexec.SqlProcess, key string, 
 	// The check is deliberately AFTER the reclaim: a cache merely full of cold entries admits
 	// the newcomer normally. Only genuine overload -- nothing idle left to give -- refuses.
 	if over := g.overBudget(account, tenant, sys, key, incoming, self); over != nil {
-		release()
 		return nil, over
 	}
 	// And the same question per GPU. The arena check above is an aggregate across every card,
 	// which a SINGLE_GPU index pinned to devices[0] can satisfy while that one card is full.
 	if over := g.enforceDevicePlacement(entry.deviceResidency(), key, self); over != nil {
-		release()
 		return nil, over
 	}
+	handedOff = true
 	return release, nil
 }
 

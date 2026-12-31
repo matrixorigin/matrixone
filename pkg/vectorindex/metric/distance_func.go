@@ -25,6 +25,10 @@ func L2Distance[T types.RealNumbers](v1, v2 []T) (T, error) {
 	return L2DistanceUnrolled(v1, v2)
 }
 
+// L2Float64SIMD reports whether float64 L2 uses the architecture's SIMD
+// reduction for full blocks. Native candidate selection must use the same order.
+func L2Float64SIMD() bool { return false }
+
 func L2DistanceSq[T types.RealNumbers](p, q []T) (T, error) {
 	return L2DistanceSqUnrolled(p, q)
 }
