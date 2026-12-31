@@ -45,6 +45,7 @@ func TestHiveCatalogUpgradeFromV409(t *testing.T) {
 	source, _ := readRecoveryCatalog(t, ctx, cn, v4_0_9.Handler.Metadata())
 	require.Equal(t, versions.StateReady, source.State)
 	db := recoverySQLClient(t, cn)
+	defer db.Close() // closed below, before the restart
 	_, err = db.ExecContext(ctx, "create account hive_upgrade_test admin_name 'root' identified by '111'")
 	require.NoError(t, err)
 	var account uint32
@@ -68,11 +69,13 @@ func TestHiveCatalogUpgradeFromV409(t *testing.T) {
 		require.NoError(t, err)
 		// SQL opens before all accounts are upgraded. A login upgrades its account.
 		for _, user := range []string{"dump", "hive_upgrade_test#root"} {
-			db := recoverySQLClientWithUser(t, cn, user)
-			var n int
-			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_hive_catalogs").Scan(&n))
-			require.Zero(t, n)
-			require.NoError(t, db.Close())
+			func() {
+				db := recoverySQLClientWithUser(t, cn, user)
+				defer func() { require.NoError(t, db.Close()) }()
+				var n int
+				require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_hive_catalogs").Scan(&n))
+				require.Zero(t, n)
+			}()
 		}
 		target, steps := readRecoveryCatalog(t, ctx, cn, v4_0_10.Handler.Metadata())
 		for target.State != versions.StateReady {
