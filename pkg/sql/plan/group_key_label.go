@@ -121,7 +121,14 @@ func (builder *QueryBuilder) groupLabels(agg, scan *plan.Node, pk int32, input f
 			f.Args[0].GetLit().GetSval() == "year" && types.T(f.Args[1].Typ.Id) == types.T_date {
 			g = f.Args[1]
 		}
-		ndv := getExprNdv(g, builder)
+		// getExprNdv can price a function by just its first argument.
+		// For x-y that can underestimate the new join build by the
+		// cardinality of y. Require a column estimate for this key.
+		if g.GetCol() == nil {
+			return nil
+		}
+		col := *g.GetCol() // Stats lookup can fill in a missing name.
+		ndv := builder.getColNdv(&col)
 		if !finitePositive(ndv) {
 			return nil
 		}

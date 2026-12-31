@@ -225,3 +225,20 @@ func TestGroupLabelTPCH(t *testing.T) {
 		require.Equal(t, lateGroupFetchPlanText(control), lateGroupFetchPlanText(q))
 	}
 }
+
+// With 25 nations, 5 regions and 1.5M orders the input has 187.5M
+// rows. Grouping by region adds only five values per nation. Pricing a
+// difference by its first argument alone would give the same estimate,
+// even though the order keys produce at least 1.5M values per nation.
+func TestGroupLabelOtherKeyCardinality(t *testing.T) {
+	for _, key := range []string{"r_regionkey", "r_regionkey - o_orderkey", "o_orderkey"} {
+		sql := "select n_name, min(o_orderkey) from nation cross join region cross join orders group by n_name, " + key
+		q := lateGroupFetchTPCHPlan(t, sql, 1, "joinOrdering=1")
+		control := lateGroupFetchTPCHPlan(t, sql, 1, "joinOrdering=1,lateGroupFetch=1")
+		if key == "r_regionkey" {
+			require.NotEqual(t, lateGroupFetchPlanText(control), lateGroupFetchPlanText(q), key)
+		} else {
+			require.Equal(t, lateGroupFetchPlanText(control), lateGroupFetchPlanText(q), key)
+		}
+	}
+}
