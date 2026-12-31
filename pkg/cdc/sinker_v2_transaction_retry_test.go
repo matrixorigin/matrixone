@@ -31,8 +31,11 @@ import (
 	gomysql "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	mysql "github.com/matrixorigin/mysql"
@@ -49,6 +52,8 @@ type abortedTarget struct {
 	wholeRollback      bool
 	failed             bool
 	bCalls, commits    int
+	commitReply        func() error
+	rejectCommit       error
 }
 
 func (s *abortedTarget) rows() map[int]bool {
@@ -118,11 +123,18 @@ func (x abortedTargetTx) Commit() error {
 	s.Lock()
 	defer s.Unlock()
 	s.commits++
+	if err := s.rejectCommit; err != nil {
+		s.active, s.pending, s.rejectCommit = false, nil, nil
+		return err
+	}
 	if s.active {
 		s.committed = s.pending
 	}
 	s.active = false
 	s.pending = nil
+	if s.commitReply != nil {
+		return s.commitReply()
+	}
 	return nil
 }
 func (x abortedTargetTx) Rollback() error {
@@ -132,6 +144,66 @@ func (x abortedTargetTx) Rollback() error {
 	s.active = false
 	s.pending = nil
 	return nil
+}
+
+func TestMysqlSinkerCommitReplyDuringPause(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		from types.TS
+		err  error
+	}{
+		{"confirmed", types.BuildTS(10, 0), nil},
+		{"lost_reply", types.BuildTS(10, 0), moerr.NewInternalErrorNoCtx("commit reply lost")},
+		{"snapshot_canceled_reply", types.TS{}, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			committed, reply := make(chan struct{}), make(chan struct{})
+			state := &abortedTarget{committed: map[int]bool{}, commitReply: func() error {
+				close(committed)
+				select {
+				case <-reply:
+					return tc.err
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}}
+			ar := NewCdcActiveRoutine()
+			sink := NewMysqlSinker2(&Executor{conn: sql.OpenDB(abortedTargetConnector{state})},
+				1, "task", &DbTableInfo{SourceDbName: "src", SourceTblName: "t"}, nil, nil, ar)
+			go sink.Run(ctx, ar)
+			defer sink.Close()
+			updater := newMockWatermarkUpdater()
+			tm := NewTransactionManager(sink, updater, &WatermarkKey{AccountId: 1, TaskId: "task", DBName: "src", TableName: "t"})
+			from, to := tc.from, types.BuildTS(20, 0)
+			_, err := updater.GetOrAddCommitted(ctx, tm.watermarkKey, &from)
+			require.NoError(t, err)
+			require.NoError(t, tm.BeginTransaction(ctx, from, to))
+			result := make(chan error, 1)
+			go func() { result <- tm.CommitTransaction(ctx) }()
+			select {
+			case <-committed:
+			case <-ctx.Done():
+				t.Fatal("COMMIT did not reach the driver")
+			}
+			// The target committed, but the consumer is still inside CommitTx.
+			ar.ClosePause()
+			go sink.Close()
+			<-sink.closeCh
+			close(reply)
+			commitErr := <-result
+			require.ErrorIs(t, commitErr, tc.err)
+			require.Equal(t, 1, state.commits)
+			got, err := updater.GetFromCache(ctx, tm.watermarkKey)
+			require.NoError(t, err)
+			if tc.err == nil {
+				require.Equal(t, to, got)
+			} else {
+				require.Equal(t, from, got, "an ambiguous commit must be replayable")
+			}
+		})
+	}
 }
 
 func TestMysqlSinkerTransactionErrorReplaysWholeRange(t *testing.T) {
@@ -183,7 +255,7 @@ func TestMysqlSinkerTransactionErrorReplaysWholeRange(t *testing.T) {
 					go func() { defer close(done); sinker.Run(ctx, ar) }()
 					t.Cleanup(func() { sinker.Close(); cancel(); <-done })
 					updater := newMockWatermarkUpdater()
-					tm := NewTransactionManager(sinker, updater, 1, "task", "src", "t")
+					tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task", DBName: "src", TableName: "t"})
 					from, to := types.BuildTS(10, 0), types.BuildTS(20, 0)
 					updater.watermarks[updater.keyString(tm.watermarkKey)] = from
 					send := func() {
@@ -268,10 +340,12 @@ func TestTableChangeStreamCountsRowsBeforeSinkOwnershipTransfer(t *testing.T) {
 }
 
 func TestTableChangeStreamDeadlockAutomaticallyReplaysRange(t *testing.T) {
-	state := &abortedTarget{
-		committed: map[int]bool{}, wholeRollback: true,
-		cause: &mysql.MySQLError{Number: 20701, Message: "deadlock detected"},
-	}
+	t.Run("replay", func(t *testing.T) { testDeadlockReplay(t, false) })
+	t.Run("empty_snapshot", func(t *testing.T) { testDeadlockReplay(t, true) })
+}
+
+func newReplayStream(t *testing.T, state *abortedTarget, from types.TS) (*tableStreamHarness, *watermarkUpdaterStub, *ActiveRoutine) {
+	t.Helper()
 	db := sql.OpenDB(abortedTargetConnector{state})
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	updater := newWatermarkUpdaterStub()
@@ -280,7 +354,7 @@ func TestTableChangeStreamDeadlockAutomaticallyReplaysRange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(h.Context(), 5*time.Second)
 	t.Cleanup(cancel)
 	h.ctx = ctx
-	from := types.BuildTS(10, 0)
+	h.stream.dataProcessor.initSnapshotSplitTxn = false
 	updater.watermarks[updater.keyString(h.stream.watermarkKey)] = from
 	executor := &Executor{conn: db, retryTimes: 1, retryDuration: time.Minute}
 	executor.initRetryPolicy()
@@ -306,9 +380,169 @@ func TestTableChangeStreamDeadlockAutomaticallyReplaysRange(t *testing.T) {
 		h.Cancel() // Commit is the observable completion condition, not a sleep.
 		return nil
 	})
+	return h, updater, ar
+}
+
+func TestInitialSnapshotLostCommitReply(t *testing.T) {
+	state := &abortedTarget{committed: map[int]bool{}}
+	state.commitReply = func() error {
+		if state.commits == 1 {
+			return mysql.ErrInvalidConn
+		}
+		return nil
+	}
+	h, updater, ar := newReplayStream(t, state, types.TS{})
+	reads := 0
+	h.SetGetSnapshotTS(func(client.TxnOperator) timestamp.Timestamp {
+		return timestamp.Timestamp{PhysicalTime: 100 + int64(reads)}
+	})
+	h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
+		require.True(t, start.IsEmpty())
+		require.Equal(t, types.BuildTS(100, 0), end, "a lost reply must replay the same snapshot")
+		reads++
+		return newImmediateChangesHandle([]changeBatch{
+			{insert: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Snapshot},
+		}), nil
+	})
+	require.NoError(t, h.RunStream(ar))
+	require.Equal(t, map[int]bool{1: true}, state.rows())
+	require.Equal(t, 2, state.commits)
+	require.Equal(t, 2, reads)
+	require.EqualValues(t, 1, updater.updateCalls.Load())
+	got, err := updater.GetFromCache(t.Context(), h.stream.watermarkKey)
+	require.NoError(t, err)
+	require.Equal(t, types.BuildTS(100, 0), got)
+	require.Zero(t, h.MP().CurrNB())
+}
+
+func TestTakeoverReplaysInitialSnapshotThenDelete(t *testing.T) {
+	for _, mode := range []struct {
+		name  string
+		split bool
+	}{{"atomic", false}, {"split", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			// The old owner wrote key 1 at T=100 and died before checkpointing.
+			// A fresh snapshot at 200 would be empty and leave that key behind.
+			state := &abortedTarget{committed: map[int]bool{1: true}}
+			h, updater, ar := newReplayStream(t, state, types.TS{})
+			h.stream.dataProcessor.initSnapshotSplitTxn = mode.split
+			h.stream.frequency = time.Millisecond
+			pinned, current := types.BuildTS(100, 0), types.BuildTS(200, 0)
+			updater.testSnapshotStore.end = pinned
+			h.SetGetSnapshotTS(func(client.TxnOperator) timestamp.Timestamp { return current.ToTimestamp() })
+			var snapshot types.TS
+			h.SetGetRelation(func(_ context.Context, _ engine.Engine, op client.TxnOperator, _ uint64) (string, string, engine.Relation, error) {
+				snapshot = types.TimestampToTS(op.SnapshotTS())
+				return "", "", nil, nil
+			})
+			h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
+				require.Equal(t, end, snapshot)
+				if start.IsEmpty() {
+					require.Equal(t, pinned, end)
+					return newImmediateChangesHandle([]changeBatch{{
+						insert: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Snapshot,
+					}}), nil
+				}
+				require.Equal(t, pinned, start)
+				require.Equal(t, current, end)
+				return newImmediateChangesHandle([]changeBatch{{
+					delete: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Tail_done,
+				}}), nil
+			})
+			updater.withUpdateError(func(n int) error {
+				if n == 2 {
+					h.Cancel()
+				}
+				return nil
+			})
+			require.NoError(t, h.RunStream(ar))
+			require.Empty(t, state.rows())
+			got, err := updater.GetFromCache(t.Context(), h.stream.watermarkKey)
+			require.NoError(t, err)
+			require.Equal(t, current, got)
+			require.Zero(t, h.MP().CurrNB())
+		})
+	}
+}
+
+func TestIncrementalLostCommitReplyReplaysDelete(t *testing.T) {
+	state := &abortedTarget{committed: map[int]bool{}}
+	state.commitReply = func() error {
+		if state.commits == 1 {
+			return mysql.ErrInvalidConn
+		}
+		return nil
+	}
+	from := types.BuildTS(10, 0)
+	h, updater, ar := newReplayStream(t, state, from)
+	reads := 0
+	h.SetGetSnapshotTS(func(client.TxnOperator) timestamp.Timestamp {
+		return timestamp.Timestamp{PhysicalTime: 100 + int64(reads)}
+	})
+	h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
+		require.Equal(t, from, start)
+		reads++
+		change := changeBatch{hint: engine.ChangesHandle_Tail_done}
+		if reads == 1 {
+			change.insert = createTestBatch(t, h.MP(), end, []int32{1})
+		} else {
+			require.Equal(t, map[int]bool{1: true}, state.rows())
+			require.Zero(t, updater.updateCalls.Load())
+			change.delete = createTestBatch(t, h.MP(), end, []int32{1})
+		}
+		return newImmediateChangesHandle([]changeBatch{change}), nil
+	})
+	require.NoError(t, h.RunStream(ar))
+	require.Equal(t, 2, state.commits)
+	require.Empty(t, state.rows())
+	got, err := updater.GetFromCache(t.Context(), h.stream.watermarkKey)
+	require.NoError(t, err)
+	require.Equal(t, types.BuildTS(101, 0), got)
+	require.EqualValues(t, 1, updater.updateCalls.Load())
+	require.Zero(t, h.MP().CurrNB())
+}
+
+func TestInitialSnapshotCommitRejected(t *testing.T) {
+	// A confirmed abort and a lost reply use the same replay boundary.
+	state := &abortedTarget{committed: map[int]bool{}, rejectCommit: &mysql.MySQLError{Number: 1213}}
+	h, updater, ar := newReplayStream(t, state, types.TS{})
+	h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
+		require.True(t, start.IsEmpty())
+		require.Empty(t, state.rows())
+		return newImmediateChangesHandle([]changeBatch{
+			{insert: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Snapshot},
+		}), nil
+	})
+	require.NoError(t, h.RunStream(ar))
+	require.Equal(t, 2, state.commits)
+	require.Equal(t, map[int]bool{1: true}, state.rows())
+	require.EqualValues(t, 1, updater.updateCalls.Load())
+	require.Zero(t, h.MP().CurrNB())
+}
+
+func testDeadlockReplay(t *testing.T, emptyRetry bool) {
+	state := &abortedTarget{
+		committed: map[int]bool{}, wholeRollback: true,
+		cause: &mysql.MySQLError{Number: 20701, Message: "deadlock detected"},
+	}
+	from := types.BuildTS(10, 0)
+	if emptyRetry {
+		from = types.TS{}
+	}
+	h, updater, ar := newReplayStream(t, state, from)
+	collections := 0
+	if emptyRetry {
+		h.SetGetSnapshotTS(func(client.TxnOperator) timestamp.Timestamp {
+			return timestamp.Timestamp{PhysicalTime: 100 + int64(collections)}
+		})
+	}
 	h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
 		require.Equal(t, from, start, "failed range must be collected again from its original watermark")
 		require.Empty(t, state.rows(), "no partial target commit before replay")
+		collections++
+		if emptyRetry && collections > 1 {
+			return newImmediateChangesHandle(nil), nil
+		}
 		return newImmediateChangesHandle([]changeBatch{
 			{insert: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Snapshot},
 			{insert: createTestBatch(t, h.MP(), end, []int32{2}), hint: engine.ChangesHandle_Snapshot},
@@ -317,9 +551,14 @@ func TestTableChangeStreamDeadlockAutomaticallyReplaysRange(t *testing.T) {
 	h.RunStream(ar)
 	calls := h.CollectCallsSnapshot()
 	require.Len(t, calls, 2, "the running reader must recover without manual restart")
-	require.Equal(t, calls[0], calls[1])
-	require.Equal(t, map[int]bool{1: true, 2: true}, state.rows())
-	require.EqualValues(t, 4, h.stream.progressTracker.totalRowsProcessed.Load())
+	if emptyRetry {
+		require.Empty(t, state.rows())
+		require.Zero(t, state.commits, "empty retry must advance by heartbeat, not COMMIT")
+	} else {
+		require.Equal(t, calls[0], calls[1])
+		require.Equal(t, map[int]bool{1: true, 2: true}, state.rows())
+		require.EqualValues(t, 4, h.stream.progressTracker.totalRowsProcessed.Load())
+	}
 	require.EqualValues(t, 1, updater.updateCalls.Load())
 	watermark, err := updater.GetFromCache(context.Background(), h.stream.watermarkKey)
 	require.NoError(t, err)
@@ -462,10 +701,15 @@ func testTableChangeStreamBeginErrorOverMySQL(t *testing.T, hint engine.ChangesH
 
 			updater.withUpdateError(func(int) error { cancel(); return nil })
 			keys := []int32{1, 2}
+			var replayErr error
 			collections := 0
 			h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
 				require.Equal(t, from, start, "replay must start at the unadvanced checkpoint")
 				collections++
+				if collections == 2 {
+					// Observe the actual wire error before the replay clears it.
+					replayErr = h.stream.lastError
+				}
 				if collections > 1 && hint == engine.ChangesHandle_Snapshot {
 					// A fresh snapshot omits row 1 after an intervening delete.
 					keys = []int32{2}
@@ -481,9 +725,19 @@ func testTableChangeStreamBeginErrorOverMySQL(t *testing.T, hint engine.ChangesH
 			for _, call := range calls {
 				require.Equal(t, calls[0], call)
 			}
+			if tc.commits {
+				require.NoError(t, streamErr)
+				for _, msg := range updater.errMsgs {
+					require.Empty(t, msg, "cleanup must not persist a recovered BEGIN error")
+				}
+			}
 			if tc.beginCode != 0 {
+				observed := streamErr
+				if tc.commits {
+					observed = replayErr
+				}
 				var wire *mysql.MySQLError
-				require.ErrorAs(t, streamErr, &wire)
+				require.ErrorAs(t, observed, &wire)
 				require.Equal(t, tc.beginCode, wire.Number)
 			}
 
@@ -534,6 +788,99 @@ func requireTableDetectorRejectsStreamError(t *testing.T, updater *watermarkUpda
 	})
 	// The task detector evaluates the persisted watermark error in this form.
 	require.False(t, ShouldRetry(ParseErrorMetadata(FormatErrorMetadata(meta))))
+}
+
+type pauseAfterSnapshotBatch struct {
+	engine.ChangesHandle
+	pause func()
+}
+
+func (h *pauseAfterSnapshotBatch) Next(ctx context.Context, mp *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
+	ins, del, hint, err := h.ChangesHandle.Next(ctx, mp)
+	if ins == nil && err == nil {
+		h.pause()
+	}
+	return ins, del, hint, err
+}
+
+// Pause exactly after the processor preflight, before the consumer can
+// accept the first batch. The real sink owns and frees the rejected batch.
+type pauseAtSnapshotEntry struct {
+	*mysqlSinker2
+	pause func()
+}
+
+func (s *pauseAtSnapshotEntry) Sink(ctx context.Context, data *DecoderOutput) {
+	if data.checkpointBat != nil {
+		s.pause()
+	}
+	s.mysqlSinker2.Sink(ctx, data)
+}
+
+func TestSplitSnapshotPauseBeforeDelivery(t *testing.T) {
+	state := &abortedTarget{committed: map[int]bool{}}
+	h, updater, ar := newReplayStream(t, state, types.TS{})
+	h.stream.dataProcessor.initSnapshotSplitTxn = true
+	sink := h.stream.sinker.(*mysqlSinker2)
+	entered := false
+	h.stream.dataProcessor.sinker = &pauseAtSnapshotEntry{sink, func() {
+		entered = true
+		require.NoError(t, sink.Error())
+		ar.ClosePause()
+		select {
+		case <-sink.closeCh:
+		case <-h.Context().Done():
+			t.Fatal("consumer did not stop on pause")
+		}
+	}}
+	h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
+		return newImmediateChangesHandle([]changeBatch{
+			{insert: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Snapshot},
+		}), nil
+	})
+	err := h.RunStream(ar)
+	require.True(t, entered)
+	require.True(t, err == nil || IsPauseOrCancelError(err.Error()), "%v", err)
+	require.Empty(t, state.rows())
+	require.True(t, updater.lastErrorContext.IsPauseOrCancel || len(updater.errMsgs) == 0)
+	require.Zero(t, updater.updateCalls.Load())
+	require.Zero(t, h.MP().CurrNB())
+}
+
+func TestInitialSnapshotReservationFailurePrecedesDelivery(t *testing.T) {
+	state := &abortedTarget{committed: map[int]bool{}}
+	h, updater, ar := newReplayStream(t, state, types.TS{})
+	updater.testSnapshotStore.err = moerr.NewInternalError(t.Context(), "reservation failed")
+	h.SetCollectFactory(func(types.TS, types.TS) (engine.ChangesHandle, error) {
+		t.Fatal("collected a snapshot without a durable boundary")
+		return nil, nil
+	})
+	require.ErrorIs(t, h.RunStream(ar), updater.testSnapshotStore.err)
+	require.Empty(t, state.rows())
+	require.Zero(t, updater.updateCalls.Load())
+}
+
+func TestSplitSnapshotPauseAfterStandaloneCommit(t *testing.T) {
+	state := &abortedTarget{committed: map[int]bool{}}
+	h, updater, ar := newReplayStream(t, state, types.TS{})
+	h.stream.dataProcessor.initSnapshotSplitTxn = true
+	h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
+		return &pauseAfterSnapshotBatch{
+			ChangesHandle: newImmediateChangesHandle([]changeBatch{
+				{insert: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Snapshot},
+			}),
+			pause: func() {
+				h.stream.sinker.SendDummy() // wait for the standalone write before pausing
+				require.Equal(t, map[int]bool{1: true}, state.rows())
+				ar.ClosePause()
+			},
+		}, nil
+	})
+	err := h.RunStream(ar)
+	require.True(t, err == nil || IsPauseOrCancelError(err.Error()), "%v", err)
+	require.True(t, updater.lastErrorContext.IsPauseOrCancel)
+	require.Zero(t, updater.updateCalls.Load())
+	require.Zero(t, h.MP().CurrNB())
 }
 
 func TestTableChangeStreamSplitSnapshotBusyStopsWithUnadvancedWatermark(t *testing.T) {

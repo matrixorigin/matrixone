@@ -36,7 +36,7 @@ func TestDataProcessor_ProcessChange_EmptySnapshot(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },

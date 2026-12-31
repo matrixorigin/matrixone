@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"go.uber.org/zap"
 )
@@ -117,14 +116,6 @@ func GetCDCShowOutputResultSet() *MysqlResultSet {
 		rs.AddColumn(column)
 	}
 	return &rs
-}
-
-func TransformStdTimeString(tsStr string) (string, error) {
-	ts, err := timestamp.ParseTimestamp(tsStr)
-	if err != nil {
-		return "", err
-	}
-	return ts.ToStdTime().In(time.Local).String(), nil
 }
 
 func ExecuteAndGetRowsAffected(
@@ -280,48 +271,47 @@ var initAesKeyBySqlExecutor = func(
 	executor taskservice.SqlExecutor,
 	accountId uint32,
 	service string,
-) (err error) {
-	if len(cdc.AesKey) > 0 {
-		return nil
-	}
+) error {
+	return cdc.EnsureAesKey(func() (string, error) {
+		var (
+			encryptedKey string
+			cnt          int64
+			err          error
+		)
+		querySql := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(accountId), cdc.InitKeyId)
 
-	var (
-		encryptedKey string
-		cnt          int64
-	)
-	querySql := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(accountId), cdc.InitKeyId)
+		if cnt, err = ForeachQueriedRow(
+			ctx,
+			executor,
+			querySql,
+			func(ctx context.Context, rows *sql.Rows) (bool, error) {
+				if cnt > 0 {
+					return false, nil
+				}
+				if err2 := rows.Scan(&encryptedKey); err2 != nil {
+					return false, err2
+				}
+				cnt++
+				return true, nil
+			},
+		); err != nil {
+			return "", err
+		} else if cnt == 0 {
+			return "", moerr.NewInternalError(ctx, "no data key")
+		}
 
-	if cnt, err = ForeachQueriedRow(
-		ctx,
-		executor,
-		querySql,
-		func(ctx context.Context, rows *sql.Rows) (bool, error) {
-			if cnt > 0 {
-				return false, nil
-			}
-			if err2 := rows.Scan(&encryptedKey); err2 != nil {
-				return false, err2
-			}
-			cnt++
-			return true, nil
-		},
-	); err != nil {
-		return
-	} else if cnt == 0 {
-		return moerr.NewInternalError(ctx, "no data key")
-	}
-
-	cdc.AesKey, err = cdc.AesCFBDecodeWithKey(
-		ctx,
-		encryptedKey,
-		[]byte(getGlobalPuWrapper(service).SV.KeyEncryptionKey),
-	)
-	logutil.Debug(
-		"cdc.frontend.util.decrypt_key",
-		zap.String("encrypted-key", encryptedKey),
-		zap.Error(err),
-	)
-	return
+		key, err := cdc.AesCFBDecodeWithKey(
+			ctx,
+			encryptedKey,
+			[]byte(getGlobalPuWrapper(service).SV.KeyEncryptionKey),
+		)
+		logutil.Debug(
+			"cdc.frontend.util.decrypt_key",
+			zap.String("encrypted-key", encryptedKey),
+			zap.Error(err),
+		)
+		return key, err
+	})
 }
 
 func CDCStrToTime(tsStr string, tz *time.Location) (ts time.Time, err error) {

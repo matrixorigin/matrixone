@@ -47,37 +47,11 @@ type TransactionManager struct {
 
 	// Current transaction tracker
 	tracker *TransactionTracker
-
-	// Logging context
-	accountId uint64
-	taskId    string
-	dbName    string
-	tableName string
 }
 
-// NewTransactionManager creates a new transaction manager
-func NewTransactionManager(
-	sinker Sinker,
-	watermarkUpdater WatermarkUpdater,
-	accountId uint64,
-	taskId string,
-	dbName string,
-	tableName string,
-) *TransactionManager {
-	return &TransactionManager{
-		sinker:           sinker,
-		watermarkUpdater: watermarkUpdater,
-		watermarkKey: &WatermarkKey{
-			AccountId: accountId,
-			TaskId:    taskId,
-			DBName:    dbName,
-			TableName: tableName,
-		},
-		accountId: accountId,
-		taskId:    taskId,
-		dbName:    dbName,
-		tableName: tableName,
-	}
+// NewTransactionManager shares the stream's immutable checkpoint identity.
+func NewTransactionManager(sinker Sinker, updater WatermarkUpdater, key *WatermarkKey) *TransactionManager {
+	return &TransactionManager{sinker: sinker, watermarkUpdater: updater, watermarkKey: key}
 }
 
 // BeginTransaction starts a new transaction
@@ -88,29 +62,14 @@ func (tm *TransactionManager) BeginTransaction(ctx context.Context, fromTs, toTs
 	if tm.tracker != nil && tm.tracker.NeedsRollback() {
 		logutil.Warn(
 			"cdc.txn_manager.begin_with_unfinished",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
+			zap.String("task-id", tm.watermarkKey.TaskId),
+			zap.Uint64("account-id", tm.watermarkKey.AccountId),
+			zap.String("db", tm.watermarkKey.DBName),
+			zap.String("table", tm.watermarkKey.TableName),
 		)
 		// Rollback previous transaction first
 		if err := tm.rollbackLocked(ctx); err != nil {
 			return err
-		}
-	}
-
-	// If tracker exists and is already rolled back
-	if tm.tracker != nil && tm.tracker.IsCompleted() {
-		existingFromTs := tm.tracker.GetFromTs()
-		existingToTs := tm.tracker.GetToTs()
-		if existingFromTs.Equal(&fromTs) && existingToTs.Equal(&toTs) {
-			// Same data range, already rolled back - this should not happen in normal flow
-			// as processTailDone should check IsCompleted() before calling BeginTransaction
-			// But if it does happen, clear tracker to allow retry
-			tm.tracker = nil
-		} else {
-			// Different data range - clear old tracker
-			tm.tracker = nil
 		}
 	}
 
@@ -126,10 +85,10 @@ func (tm *TransactionManager) BeginTransaction(ctx context.Context, fromTs, toTs
 	if err := tm.sinker.Error(); err != nil {
 		logutil.Error(
 			"cdc.txn_manager.send_begin_failed",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
+			zap.String("task-id", tm.watermarkKey.TaskId),
+			zap.Uint64("account-id", tm.watermarkKey.AccountId),
+			zap.String("db", tm.watermarkKey.DBName),
+			zap.String("table", tm.watermarkKey.TableName),
 			zap.Error(err),
 		)
 		return err
@@ -140,10 +99,10 @@ func (tm *TransactionManager) BeginTransaction(ctx context.Context, fromTs, toTs
 
 	logutil.Debug(
 		"cdc.txn_manager.begin_success",
-		zap.String("task-id", tm.taskId),
-		zap.Uint64("account-id", tm.accountId),
-		zap.String("db", tm.dbName),
-		zap.String("table", tm.tableName),
+		zap.String("task-id", tm.watermarkKey.TaskId),
+		zap.Uint64("account-id", tm.watermarkKey.AccountId),
+		zap.String("db", tm.watermarkKey.DBName),
+		zap.String("table", tm.watermarkKey.TableName),
 		zap.String("from-ts", fromTs.ToString()),
 		zap.String("to-ts", toTs.ToString()),
 	)
@@ -151,103 +110,79 @@ func (tm *TransactionManager) BeginTransaction(ctx context.Context, fromTs, toTs
 	return nil
 }
 
-// CommitTransaction commits the current transaction
-// Key steps (ORDER MATTERS):
-// 1. Send COMMIT to sinker
-// 2. Update watermark (persistent proof)
-// 3. Mark tracker as committed (memory state)
+// bufferProgress is shared by committed transactions and rounds without a
+// transaction. A successful buffer operation is not a durable checkpoint.
+func (tm *TransactionManager) bufferProgress(ctx context.Context, end *types.TS) error {
+	return tm.watermarkUpdater.UpdateWatermarkOnly(ctx, tm.watermarkKey, end)
+}
+
+// CommitTransaction consumes the transaction once the sink confirms COMMIT.
+// A subsequent checkpoint failure cannot be repaired with ROLLBACK.
 func (tm *TransactionManager) CommitTransaction(ctx context.Context) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	if tm.tracker == nil {
-		logutil.Warn(
-			"cdc.txn_manager.commit_without_tracker",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-		)
+	if !tm.tracker.isActive() {
 		return nil
 	}
 
-	if !tm.tracker.hasBegin {
-		logutil.Warn(
-			"cdc.txn_manager.commit_without_begin",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-		)
-		return nil
-	}
-
-	toTs := tm.tracker.GetToTs()
+	fromTs, toTs := tm.tracker.GetFromTs(), tm.tracker.GetToTs()
 
 	logutil.Debug(
 		"cdc.txn_manager.commit_start",
-		zap.String("task-id", tm.taskId),
-		zap.String("db", tm.dbName),
-		zap.String("table", tm.tableName),
-		zap.String("from-ts", tm.tracker.GetFromTs().ToString()),
+		zap.String("task-id", tm.watermarkKey.TaskId),
+		zap.String("db", tm.watermarkKey.DBName),
+		zap.String("table", tm.watermarkKey.TableName),
+		zap.String("from-ts", fromTs.ToString()),
 		zap.String("to-ts", toTs.ToString()),
 	)
 
-	// Step 1: Send COMMIT to sinker
-	tm.sinker.SendCommit()
-	// Send dummy to ensure COMMIT is sent
-	tm.sinker.SendDummy()
-
-	// Check for errors
-	if err := tm.sinker.Error(); err != nil {
+	// The async sink confirms this COMMIT, not the sink's later close state.
+	var err error
+	if sink, ok := tm.sinker.(interface {
+		commitAndWait(context.Context) commitResult
+	}); ok {
+		result := sink.commitAndWait(ctx)
+		err = result.err
+		if err != nil && result.attempted {
+			// The driver consumed this Tx. A subsequent ROLLBACK cannot
+			// resolve the outcome and may block behind a stopped consumer.
+			tm.tracker = nil
+			tm.sinker.ClearError()
+		}
+	} else {
+		tm.sinker.SendCommit()
+		tm.sinker.SendDummy()
+		err = tm.sinker.Error()
+	}
+	if err != nil {
 		logutil.Error(
 			"cdc.txn_manager.send_commit_failed",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
+			zap.String("task-id", tm.watermarkKey.TaskId),
+			zap.Uint64("account-id", tm.watermarkKey.AccountId),
+			zap.String("db", tm.watermarkKey.DBName),
+			zap.String("table", tm.watermarkKey.TableName),
 			zap.String("to-ts", toTs.ToString()),
 			zap.Error(err),
 		)
 		return err
 	}
 
-	// Step 2: Update watermark (persistent proof of success)
-	// This MUST happen BEFORE marking tracker as committed
-	if err := tm.watermarkUpdater.UpdateWatermarkOnly(
-		ctx,
-		tm.watermarkKey,
-		&toTs,
-	); err != nil {
-		logutil.Error(
-			"cdc.txn_manager.update_watermark_failed",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-			zap.String("to-ts", toTs.ToString()),
-			zap.Error(err),
-		)
-		// Note: UpdateWatermarkOnly always returns nil (eventual consistency)
-		// But we log it anyway for monitoring
+	tracker := tm.tracker
+	tm.tracker = nil
+	tracker.MarkCommit()
+	if err := tm.bufferProgress(ctx, &toTs); err != nil {
+		return err
 	}
-
-	// Step 3: Mark tracker as committed (memory state sync)
-	tm.tracker.MarkCommit()
-	tm.tracker.MarkWatermarkUpdated()
+	tracker.MarkWatermarkUpdated()
 
 	logutil.Debug(
 		"cdc.txn_manager.commit_success",
-		zap.String("task-id", tm.taskId),
-		zap.Uint64("account-id", tm.accountId),
-		zap.String("db", tm.dbName),
-		zap.String("table", tm.tableName),
+		zap.String("task-id", tm.watermarkKey.TaskId),
+		zap.Uint64("account-id", tm.watermarkKey.AccountId),
+		zap.String("db", tm.watermarkKey.DBName),
+		zap.String("table", tm.watermarkKey.TableName),
 		zap.String("to-ts", toTs.ToString()),
 	)
-
-	// Step 4: Clean up tracker to allow next transaction to begin
-	// This is critical: without cleanup, processTailDone will see tracker.hasBegin == true
-	// and won't call BeginTransaction again
-	tm.tracker = nil
 
 	return nil
 }
@@ -256,83 +191,7 @@ func (tm *TransactionManager) CommitTransaction(ctx context.Context) error {
 func (tm *TransactionManager) RollbackTransaction(ctx context.Context) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	if tm.tracker == nil {
-		logutil.Warn(
-			"cdc.txn_manager.rollback_without_tracker",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-		)
-		return nil
-	}
-
-	if !tm.tracker.hasBegin {
-		logutil.Debug(
-			"cdc.txn_manager.rollback_without_begin",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-		)
-		return nil
-	}
-
-	if tm.tracker.hasRolledBack {
-		logutil.Debug(
-			"cdc.txn_manager.already_rolled_back",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-		)
-		return nil
-	}
-
-	// Clear any previous errors before rollback
-	tm.sinker.ClearError()
-
-	// Send ROLLBACK to sinker
-	tm.sinker.SendRollback()
-	// Send dummy to ensure ROLLBACK is sent
-	tm.sinker.SendDummy()
-
-	// Check for errors
-	if err := tm.sinker.Error(); err != nil {
-		logutil.Error(
-			"cdc.txn_manager.send_rollback_failed",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-			zap.Error(err),
-		)
-		// Mark as rolled back even if it failed
-		// to avoid infinite retry loops
-		tm.tracker.MarkRollback()
-		// Keep tracker to ensure EnsureCleanup is idempotent
-		// BeginTransaction will clear it when starting a new transaction
-		return err
-	}
-
-	// Mark tracker as rolled back
-	tm.tracker.MarkRollback()
-
-	// Keep tracker instead of setting to nil
-	// Reason: This ensures EnsureCleanup is idempotent - if called again,
-	// it will see hasRolledBack == true and won't trigger another rollback.
-	// BeginTransaction will clear the tracker when starting a new transaction
-	// (either for retry of same data or new data range).
-
-	logutil.Debug(
-		"cdc.txn_manager.rollback_success",
-		zap.String("task-id", tm.taskId),
-		zap.Uint64("account-id", tm.accountId),
-		zap.String("db", tm.dbName),
-		zap.String("table", tm.tableName),
-	)
-
-	return nil
+	return tm.rollbackLocked(ctx)
 }
 
 // EnsureCleanup ensures proper transaction cleanup
@@ -350,10 +209,10 @@ func (tm *TransactionManager) EnsureCleanup(ctx context.Context) error {
 	if tm.tracker.NeedsRollback() {
 		logutil.Warn(
 			"cdc.txn_manager.ensure_cleanup_tracker_needs_rollback",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
+			zap.String("task-id", tm.watermarkKey.TaskId),
+			zap.Uint64("account-id", tm.watermarkKey.AccountId),
+			zap.String("db", tm.watermarkKey.DBName),
+			zap.String("table", tm.watermarkKey.TableName),
 		)
 		return tm.rollbackLocked(ctx)
 	}
@@ -366,10 +225,10 @@ func (tm *TransactionManager) EnsureCleanup(ctx context.Context) error {
 		// Even if GetFromCache fails, use tracker state
 		logutil.Warn(
 			"cdc.txn_manager.ensure_cleanup_get_from_cache_failed",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
+			zap.String("task-id", tm.watermarkKey.TaskId),
+			zap.Uint64("account-id", tm.watermarkKey.AccountId),
+			zap.String("db", tm.watermarkKey.DBName),
+			zap.String("table", tm.watermarkKey.TableName),
 			zap.Error(err),
 		)
 		// Fallback to tracker state
@@ -383,10 +242,10 @@ func (tm *TransactionManager) EnsureCleanup(ctx context.Context) error {
 	if !current.Equal(&toTs) && tm.tracker.hasBegin {
 		logutil.Error(
 			"cdc.txn_manager.ensure_cleanup_watermark_mismatch",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
+			zap.String("task-id", tm.watermarkKey.TaskId),
+			zap.Uint64("account-id", tm.watermarkKey.AccountId),
+			zap.String("db", tm.watermarkKey.DBName),
+			zap.String("table", tm.watermarkKey.TableName),
 			zap.String("expected", toTs.ToString()),
 			zap.String("actual", current.ToString()),
 		)
@@ -418,10 +277,10 @@ func (tm *TransactionManager) rollbackLocked(ctx context.Context) error {
 	if tm.tracker == nil {
 		logutil.Warn(
 			"cdc.txn_manager.rollback_without_tracker",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
+			zap.String("task-id", tm.watermarkKey.TaskId),
+			zap.Uint64("account-id", tm.watermarkKey.AccountId),
+			zap.String("db", tm.watermarkKey.DBName),
+			zap.String("table", tm.watermarkKey.TableName),
 		)
 		return nil
 	}
@@ -429,10 +288,10 @@ func (tm *TransactionManager) rollbackLocked(ctx context.Context) error {
 	if !tm.tracker.hasBegin {
 		logutil.Debug(
 			"cdc.txn_manager.rollback_without_begin",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
+			zap.String("task-id", tm.watermarkKey.TaskId),
+			zap.Uint64("account-id", tm.watermarkKey.AccountId),
+			zap.String("db", tm.watermarkKey.DBName),
+			zap.String("table", tm.watermarkKey.TableName),
 		)
 		return nil
 	}
@@ -440,10 +299,10 @@ func (tm *TransactionManager) rollbackLocked(ctx context.Context) error {
 	if tm.tracker.hasRolledBack {
 		logutil.Debug(
 			"cdc.txn_manager.already_rolled_back",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
+			zap.String("task-id", tm.watermarkKey.TaskId),
+			zap.Uint64("account-id", tm.watermarkKey.AccountId),
+			zap.String("db", tm.watermarkKey.DBName),
+			zap.String("table", tm.watermarkKey.TableName),
 		)
 		return nil
 	}
@@ -460,10 +319,10 @@ func (tm *TransactionManager) rollbackLocked(ctx context.Context) error {
 	if err := tm.sinker.Error(); err != nil {
 		logutil.Error(
 			"cdc.txn_manager.send_rollback_failed",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
+			zap.String("task-id", tm.watermarkKey.TaskId),
+			zap.Uint64("account-id", tm.watermarkKey.AccountId),
+			zap.String("db", tm.watermarkKey.DBName),
+			zap.String("table", tm.watermarkKey.TableName),
 			zap.Error(err),
 		)
 		// Mark as rolled back even if it failed
@@ -485,10 +344,10 @@ func (tm *TransactionManager) rollbackLocked(ctx context.Context) error {
 
 	logutil.Debug(
 		"cdc.txn_manager.rollback_success",
-		zap.String("task-id", tm.taskId),
-		zap.Uint64("account-id", tm.accountId),
-		zap.String("db", tm.dbName),
-		zap.String("table", tm.tableName),
+		zap.String("task-id", tm.watermarkKey.TaskId),
+		zap.Uint64("account-id", tm.watermarkKey.AccountId),
+		zap.String("db", tm.watermarkKey.DBName),
+		zap.String("table", tm.watermarkKey.TableName),
 	)
 
 	return nil

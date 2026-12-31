@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -241,23 +242,9 @@ var NewTableChangeStream = func(
 	}
 	opts.fillDefaults()
 
-	// Create watermark key
-	watermarkKey := &WatermarkKey{
-		AccountId: accountId,
-		TaskId:    taskId,
-		DBName:    tableInfo.SourceDbName,
-		TableName: tableInfo.SourceTblName,
-	}
-
-	// Create transaction manager
-	txnManager := NewTransactionManager(
-		sinker,
-		watermarkUpdater,
-		accountId,
-		taskId,
-		tableInfo.SourceDbName,
-		tableInfo.SourceTblName,
-	)
+	key := tableInfo.WatermarkKey(accountId, taskId)
+	watermarkKey := &key
+	txnManager := NewTransactionManager(sinker, watermarkUpdater, watermarkKey)
 
 	// Calculate column indices
 	// batch columns layout:
@@ -440,6 +427,11 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 			s.cancelRun()
 			return
 		case <-s.tick.C:
+			// A ready tick can win the select after cancellation. Do not admit another round.
+			if streamCtx.Err() != nil {
+				s.cancelRun()
+				return
+			}
 			logutil.Debug(
 				"cdc.table_stream.tick",
 				zap.String("table", s.tableInfo.String()),
@@ -473,12 +465,12 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 			// However, preserve retryable state if error is a pause/cancel control signal
 			s.stateMu.Lock()
 			if s.cleanupRollbackErr != nil {
-				// Mark as non-retryable unless it's a pause/cancel control signal
-				if !IsPauseOrCancelError(err.Error()) {
+				// Mark as non-retryable unless it's a pause/cancel/lease-loss control signal
+				if !isStreamControlError(err) {
 					s.retryable = false
 				}
 			}
-			if s.retryCount > s.maxRetryCount && s.lastErrorType == targetBeginBusyErrorType {
+			if s.retryCount > s.maxRetryCount && (s.lastErrorType == targetBeginBusyErrorType || isHistoryReadError(err)) {
 				// Persist exhaustion as terminal so the table detector cannot
 				// reset this retry budget by creating a replacement reader.
 				s.retryable = false
@@ -516,8 +508,8 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 				// Ensure cleanup is called before stopping (processWithTxn's defer should have already called it,
 				// but we call it again here to be safe, especially for the case where retryCount > maxRetryCount)
 				// This ensures sinker errors are cleared even if we stop due to exceeding max retry count.
-				// Skip cleanup for control signals (pause/cancel) — the stream is shutting down intentionally.
-				if !IsPauseOrCancelError(err.Error()) {
+				// Skip cleanup for control signals (pause/cancel/lease-loss) — the stream is shutting down intentionally.
+				if !isStreamControlError(err) {
 					_ = s.txnManager.EnsureCleanup(streamCtx)
 				}
 
@@ -544,6 +536,10 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					v2.CdcTableStreamRetryCounter.WithLabelValues(tableLabel, errType, "failed").Inc()
 				}
 				return
+			}
+
+			if isHistoryReadError(err) {
+				s.sinker.Reset()
 			}
 
 			// If BEGIN failed before the tracker became active, cleanup had
@@ -581,6 +577,9 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 		s.retryCount = 0
 		s.lastErrorType = ""
 		s.nextRetryDelay = 0
+		// cleanup persists lastError. A recovered attempt must not be
+		// reported again when a later pause stops an otherwise healthy stream.
+		s.lastError = nil
 		s.originalError = nil  // Clear original error on success
 		s.originalErrType = "" // Clear original error type on success
 		s.stateMu.Unlock()
@@ -658,7 +657,7 @@ func (s *TableChangeStream) cleanup(ctx context.Context) {
 	if lastError != nil {
 		errorCtx := &ErrorContext{
 			IsRetryable:     retryable,
-			IsPauseOrCancel: IsPauseOrCancelError(lastError.Error()),
+			IsPauseOrCancel: isStreamControlError(lastError),
 		}
 
 		if err := s.watermarkUpdater.UpdateWatermarkErrMsg(ctx, s.watermarkKey, lastError.Error(), errorCtx); err != nil {
@@ -802,19 +801,11 @@ func (s *TableChangeStream) processOneRound(ctx context.Context, ar *ActiveRouti
 	cleanupRollbackErr := s.cleanupRollbackErr
 	s.stateMu.Unlock()
 
-	// Handle StaleRead error
-	if moerr.IsMoErrCode(err, moerr.ErrStaleRead) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-		recoveryErr := s.handleStaleRead(ctx, txnOp)
-		// If recovery succeeded (nil), mark as retryable and continue
-		if recoveryErr == nil {
-			// Recovery succeeded - mark as retryable for scheduler to retry
-			s.stateMu.Lock()
-			s.retryable = true
-			s.stateMu.Unlock()
-			return nil // Swallow error, continue processing
-		}
-		// Recovery failed - return error (will be marked non-retryable in determineRetryable)
-		return recoveryErr
+	// A newer snapshot cannot replay intervening deletes. Leave the checkpoint
+	// intact and let the normal retry loop reopen the same change interval.
+	if isHistoryReadError(err) && !s.noFull && !s.startTs.IsEmpty() {
+		return moerr.NewInternalErrorf(ctx, "CDC tableChangeStream %s stale read with startTs %s set, cannot recover: %v",
+			s.tableInfo.String(), s.startTs.ToString(), err)
 	}
 
 	// If cleanup failed with rollback error, mark as non-retryable but return original error
@@ -822,8 +813,8 @@ func (s *TableChangeStream) processOneRound(ctx context.Context, ar *ActiveRouti
 	// However, preserve retryable state if error is a pause/cancel control signal
 	if cleanupRollbackErr != nil {
 		s.stateMu.Lock()
-		// Mark as non-retryable unless it's a pause/cancel control signal
-		if err == nil || !IsPauseOrCancelError(err.Error()) {
+		// Mark as non-retryable unless it's a pause/cancel/lease-loss control signal
+		if err == nil || !isStreamControlError(err) {
 			s.retryable = false
 		}
 		s.stateMu.Unlock()
@@ -874,7 +865,7 @@ func (s *TableChangeStream) updateErrorState(err error) {
 	// If retryable is already true (e.g., from successful StaleRead recovery),
 	// and new error is a control signal (pause/cancel), preserve the retryable state.
 	// This ensures that successful recovery states are not overwritten by control signals.
-	if s.retryable && IsPauseOrCancelError(err.Error()) {
+	if s.retryable && isStreamControlError(err) {
 		// Preserve retryable = true, but still update lastError
 		s.lastError = err
 		return
@@ -985,12 +976,8 @@ func (s *TableChangeStream) determineRetryable(err error) bool {
 		return false
 	}
 
-	// StaleRead/FileNotFound errors are retryable if recovery is possible
-	if moerr.IsMoErrCode(err, moerr.ErrStaleRead) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-		// If startTs is set and noFull is false, StaleRead is fatal (handled in handleStaleRead)
-		// If handleStaleRead returns nil, recovery succeeded (retryable)
-		// If handleStaleRead returns error, recovery failed (non-retryable)
-		return false // Will be updated in handleStaleRead, but default to false for safety
+	if isHistoryReadError(err) {
+		return true
 	}
 
 	// Table relation errors (table truncated, etc.) are retryable
@@ -1076,6 +1063,7 @@ func (s *TableChangeStream) classifyErrorType(err error) string {
 		moerr.IsMoErrCode(err, moerr.ErrClientClosed) ||
 		moerr.IsMoErrCode(err, moerr.ErrBackendClosed) ||
 		moerr.IsMoErrCode(err, moerr.ErrServiceUnavailable) ||
+		errors.Is(err, taskservice.ErrTaskLeaseUnverified) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		strings.Contains(errMsg, "connection") ||
 		strings.Contains(errMsg, "timeout") ||
@@ -1092,7 +1080,7 @@ func (s *TableChangeStream) classifyErrorType(err error) string {
 	}
 
 	// StaleRead/FileNotFound errors - fast retry (usually resolves quickly)
-	if moerr.IsMoErrCode(err, moerr.ErrStaleRead) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+	if isHistoryReadError(err) {
 		return "stale_read"
 	}
 
@@ -1187,14 +1175,7 @@ func (s *TableChangeStream) processWithTxn(
 	packer *types.Packer,
 	ar *ActiveRoutine,
 ) (err error) {
-	// Get relation
 	s.progressTracker.SetState("reading")
-	_, _, rel, err := GetRelationById(ctx, s.cnEngine, txnOp, s.tableInfo.SourceTblId)
-	if err != nil {
-		// Table may have been truncated - retryable will be determined in processOneRound
-		return err
-	}
-
 	// Get time range
 	fromTs, err := s.watermarkUpdater.GetFromCache(ctx, s.watermarkKey)
 	if err != nil {
@@ -1216,22 +1197,13 @@ func (s *TableChangeStream) processWithTxn(
 		return nil // Graceful end
 	}
 
-	toTs := types.TimestampToTS(GetSnapshotTS(txnOp))
+	snapshot := types.TimestampToTS(GetSnapshotTS(txnOp))
+	toTs := snapshot
 	tsCapped := false
 	if !s.endTs.IsEmpty() && toTs.GT(&s.endTs) {
 		toTs = s.endTs
 		tsCapped = true
 	}
-
-	// Consolidated debug log for time range (avoid excessive INFO logging in hot path)
-	logutil.Debug(
-		"cdc.table_stream.time_range",
-		zap.String("table", s.tableInfo.String()),
-		zap.String("from-ts", fromTs.ToString()),
-		zap.String("to-ts", toTs.ToString()),
-		zap.String("end-ts", s.endTs.ToString()),
-		zap.Bool("ts-capped", tsCapped),
-	)
 
 	if !toTs.GT(&fromTs) {
 		logutil.Info(
@@ -1242,6 +1214,32 @@ func (s *TableChangeStream) processWithTxn(
 			zap.Bool("to-ts-gt-from-ts", toTs.GT(&fromTs)),
 		)
 		return s.handleSnapshotNoProgress(ctx, fromTs, toTs)
+	}
+
+	if fromTs.IsEmpty() {
+		// A newer full scan has no tombstones for rows delivered by a
+		// previous attempt. Read the same snapshot until it is acknowledged.
+		toTs, err = s.watermarkUpdater.BeginSnapshot(ctx, s.watermarkKey, s.tableInfo.SourceTblId, toTs)
+		if err != nil {
+			return err
+		}
+		if toTs.LT(&snapshot) {
+			txnOp = txnOp.CloneSnapshotOp(toTs.ToTimestamp())
+		}
+	}
+	// Consolidated debug log for time range (avoid excessive INFO logging in hot path)
+	logutil.Debug(
+		"cdc.table_stream.time_range",
+		zap.String("table", s.tableInfo.String()),
+		zap.String("from-ts", fromTs.ToString()),
+		zap.String("to-ts", toTs.ToString()),
+		zap.String("end-ts", s.endTs.ToString()),
+		zap.Bool("ts-capped", tsCapped),
+	)
+
+	_, _, rel, err := GetRelationById(ctx, s.cnEngine, txnOp, s.tableInfo.SourceTblId)
+	if err != nil {
+		return err
 	}
 
 	s.resetWatermarkStallState()
@@ -1291,10 +1289,9 @@ func (s *TableChangeStream) processWithTxn(
 	s.dataProcessor.SetTransactionRange(fromTs, toTs)
 	defer s.dataProcessor.Cleanup()
 
-	// Ensure cleanup on any error
 	defer func() {
 		if err != nil || ctx.Err() != nil {
-			if err != nil && IsPauseOrCancelError(err.Error()) {
+			if isStreamControlError(err) {
 				return // Skip cleanup for control signals; caller handles shutdown
 			}
 			if cleanupErr := s.txnManager.EnsureCleanup(ctx); cleanupErr != nil {
@@ -1366,13 +1363,13 @@ func (s *TableChangeStream) processWithTxn(
 			return err
 		}
 
-		// FIX: Check pause before processing NoMoreData
-		// NoMoreData triggers commit which updates watermark
-		// If pause signal arrived after last select but before commit,
-		// we must catch it here to prevent watermark update during pause
-		// This fixes the race condition that caused 1144 rows loss in production
+		// Some collectors signal EOF on cancellation. Never treat it as
+		// successful completion of a partially consumed snapshot.
 		if changeData.Type == ChangeTypeNoMoreData {
 			select {
+			case <-ctx.Done():
+				s.progressTracker.EndRound(false, ctx.Err())
+				return ctx.Err()
 			case <-ar.Pause:
 				logutil.Info(
 					"cdc.table_stream.pause_before_final_commit",
@@ -1530,57 +1527,8 @@ func (s *TableChangeStream) onWatermarkAdvanced() {
 	).Set(float64(now.Unix()))
 }
 
-// handleStaleRead handles StaleRead error by resetting watermark
-// Returns error with retryable flag determined by recoverability
-func (s *TableChangeStream) handleStaleRead(ctx context.Context, txnOp client.TxnOperator) error {
-	// If startTs is set and noFull is false, StaleRead is fatal (non-retryable)
-	if !s.noFull && !s.startTs.IsEmpty() {
-		return moerr.NewInternalErrorf(
-			ctx,
-			"CDC tableChangeStream %s stale read with startTs %s set, cannot recover",
-			s.tableInfo.String(),
-			s.startTs.ToString(),
-		)
-	}
-
-	// Reset sinker
-	s.sinker.Reset()
-
-	// Determine reset watermark
-	watermark := s.startTs
-	if s.noFull && txnOp != nil {
-		watermark = types.TimestampToTS(txnOp.SnapshotTS())
-	}
-
-	// Update watermark
-	if err := s.watermarkUpdater.UpdateWatermarkOnly(ctx, s.watermarkKey, &watermark); err != nil {
-		logutil.Error(
-			"cdc.table_stream.update_watermark_only_failed",
-			zap.String("table", s.tableInfo.String()),
-			zap.String("watermark", watermark.ToString()),
-			zap.Error(err),
-		)
-		// Recovery failed - non-retryable
-		return moerr.NewInternalErrorf(
-			ctx,
-			"CDC tableChangeStream %s stale read recovery failed to update watermark: %v",
-			s.tableInfo.String(),
-			err,
-		)
-	}
-
-	logutil.Info(
-		"cdc.table_stream.reset_watermark_on_stale_read",
-		zap.String("table", s.tableInfo.String()),
-		zap.String("watermark", watermark.ToString()),
-	)
-
-	// Force next interval
-	s.forceNextInterval(DefaultFrequency)
-
-	// Recovery succeeded - return nil to swallow error
-	// retryable will be set to true in processOneRound
-	return nil
+func isHistoryReadError(err error) bool {
+	return moerr.IsMoErrCode(err, moerr.ErrStaleRead) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound)
 }
 
 // GetRetryable returns the retryable flag in a thread-safe way

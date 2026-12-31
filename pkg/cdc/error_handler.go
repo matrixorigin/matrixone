@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cdc/retry"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
 )
 
 var cdcBackendRetryClassifier = retry.MultiClassifier{
@@ -38,8 +39,11 @@ func ClassifyRetryableError(err error) (retryable, classified bool) {
 	if err == nil {
 		return false, true
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, taskservice.ErrTaskLeaseLost) {
 		return false, true
+	}
+	if errors.Is(err, taskservice.ErrTaskLeaseUnverified) {
+		return true, true
 	}
 	switch cdcBackendErrorCode(err) {
 	case moerr.ErrClientClosed, moerr.ErrStreamClosed,
@@ -120,6 +124,17 @@ func IsPauseOrCancelError(errMsg string) bool {
 	return strings.Contains(errMsg, "paused") ||
 		strings.Contains(errMsg, "cancelled") ||
 		strings.Contains(errMsg, "context canceled")
+}
+
+func isStreamControlError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// A canceled metadata RPC is a failed verification, not a user pause.
+	if errors.Is(err, taskservice.ErrTaskLeaseUnverified) {
+		return false
+	}
+	return errors.Is(err, taskservice.ErrTaskLeaseLost) || IsPauseOrCancelError(err.Error())
 }
 
 // ParseErrorMetadata parses error message to metadata

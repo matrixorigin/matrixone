@@ -198,6 +198,7 @@ func (s *recordingSinker) ClearError() {
 
 // mockWatermarkUpdater for testing
 type mockWatermarkUpdater struct {
+	testSnapshotStore
 	watermarks      map[string]types.TS
 	updateCalled    bool
 	getFromCacheErr error
@@ -260,15 +261,15 @@ func TestNewTransactionManager(t *testing.T) {
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
 
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	assert.NotNil(t, tm)
 	assert.Equal(t, sinker, tm.sinker)
 	assert.Equal(t, updater, tm.watermarkUpdater)
-	assert.Equal(t, uint64(1), tm.accountId)
-	assert.Equal(t, "task1", tm.taskId)
-	assert.Equal(t, "db1", tm.dbName)
-	assert.Equal(t, "table1", tm.tableName)
+	assert.Equal(t, uint64(1), tm.watermarkKey.AccountId)
+	assert.Equal(t, "task1", tm.watermarkKey.TaskId)
+	assert.Equal(t, "db1", tm.watermarkKey.DBName)
+	assert.Equal(t, "table1", tm.watermarkKey.TableName)
 	assert.Nil(t, tm.tracker)
 }
 
@@ -276,7 +277,7 @@ func TestTransactionManager_BeginTransaction(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -296,7 +297,7 @@ func TestTransactionManager_BeginTransaction_WithError(t *testing.T) {
 	sinker := &mockSinker{}
 	sinker.err = moerr.NewInternalError(ctx, "test error")
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -314,7 +315,7 @@ func TestTransactionManager_BeginTransaction_RollsBackUnfinished(t *testing.T) {
 	ctx := context.Background()
 	sinker := newRecordingSinker()
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	oldFrom := types.TS{}
 	oldTo := (&oldFrom).Next()
@@ -339,7 +340,7 @@ func TestTransactionManager_CommitTransaction(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -376,7 +377,7 @@ func TestClosedSinkCannotAdvanceWatermark(t *testing.T) {
 	sink.Close()
 
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sink, updater, 1, "task", "db", "tbl")
+	tm := NewTransactionManager(sink, updater, &WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "tbl"})
 	from := types.TS{}
 	to := (&from).Next()
 	tm.tracker = NewTransactionTracker(from, to)
@@ -389,7 +390,7 @@ func TestClosedSinkCannotAdvanceWatermark(t *testing.T) {
 func TestClosedSinkCannotAcknowledgeCommitWithoutBarrier(t *testing.T) {
 	sink := NewMysqlSinker2(nil, 1, "task", &DbTableInfo{SourceDbName: "db", SourceTblName: "tbl"}, nil, nil, NewCdcActiveRoutine())
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sink, updater, 1, "task", "db", "tbl")
+	tm := NewTransactionManager(sink, updater, &WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "tbl"})
 	from := types.TS{}
 	to := (&from).Next()
 	tm.tracker = NewTransactionTracker(from, to)
@@ -405,8 +406,8 @@ func TestClosedSinkCannotAcknowledgeCommitWithoutBarrier(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("sink did not receive the commit")
 	}
-	// With no consumer left for the dummy barrier, Close must wake the sender
-	// and make the incomplete confirmation visible to the transaction owner.
+	// Receiving a command isn't confirmation: discarding it must release
+	// the waiter without acknowledging a transaction that never executed.
 	sink.Close()
 	select {
 	case err := <-done:
@@ -415,6 +416,61 @@ func TestClosedSinkCannotAcknowledgeCommitWithoutBarrier(t *testing.T) {
 		t.Fatal("commit did not finish after the sink closed")
 	}
 	require.False(t, updater.updateCalled)
+}
+
+func TestCommitRequiresExecutedTransaction(t *testing.T) {
+	for _, mode := range []string{"paused_before_send", "prior_error", "no_transaction"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ar := NewCdcActiveRoutine()
+			sink := NewMysqlSinker2(nil, 1, "task", &DbTableInfo{}, nil, nil, ar)
+			defer sink.Close()
+			prior := moerr.NewInternalErrorNoCtx("write failed")
+			if mode == "paused_before_send" {
+				ar.ClosePause()
+			} else {
+				if mode == "prior_error" {
+					sink.SetError(prior)
+				}
+				go sink.Run(ctx, ar)
+			}
+			updater := newMockWatermarkUpdater()
+			tm := NewTransactionManager(sink, updater, &WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "tbl"})
+			tm.tracker = NewTransactionTracker(types.TS{}, types.BuildTS(1, 0))
+			tm.tracker.MarkBegin()
+			err := tm.CommitTransaction(ctx)
+			switch mode {
+			case "paused_before_send":
+				require.ErrorIs(t, err, context.Canceled)
+			case "prior_error":
+				require.ErrorIs(t, err, prior)
+			case "no_transaction":
+				require.ErrorContains(t, err, "without an active transaction")
+			}
+			require.False(t, updater.updateCalled)
+			require.True(t, tm.tracker.NeedsRollback())
+		})
+	}
+}
+
+func TestSinkExitReleasesTransactionBarriers(t *testing.T) {
+	ar := NewCdcActiveRoutine()
+	sink := NewMysqlSinker2(nil, 1, "task", &DbTableInfo{}, nil, nil, ar)
+	defer sink.Close()
+	ar.ClosePause()
+	sink.Run(t.Context(), ar) // No consumer remains to receive ROLLBACK or DUMMY.
+	tm := NewTransactionManager(sink, newMockWatermarkUpdater(), &WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "tbl"})
+	tm.tracker = NewTransactionTracker(types.TS{}, types.BuildTS(1, 0))
+	tm.tracker.MarkBegin()
+	done := make(chan error, 1)
+	go func() { done <- tm.RollbackTransaction(t.Context()) }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("rollback still waiting after consumer exit")
+	}
 }
 
 func TestClosedSinkPreservesFirstError(t *testing.T) {
@@ -431,7 +487,7 @@ func TestTransactionManager_CommitTransaction_WithoutBegin(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	// Commit without begin should not error
 	err := tm.CommitTransaction(ctx)
@@ -444,7 +500,7 @@ func TestTransactionManager_CommitTransaction_WithError(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -469,7 +525,7 @@ func TestTransactionManager_EnsureCleanup_AfterCommitFailure(t *testing.T) {
 	ctx := context.Background()
 	sinker := newRecordingSinker()
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -502,7 +558,7 @@ func TestTransactionManager_RollbackTransaction(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -529,7 +585,7 @@ func TestTransactionManager_RollbackTransaction_WithoutBegin(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	// Rollback without begin should not error
 	err := tm.RollbackTransaction(ctx)
@@ -542,7 +598,7 @@ func TestTransactionManager_RollbackTransaction_WithError(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -566,7 +622,7 @@ func TestTransactionManager_EnsureCleanup_NoRollbackNeeded(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -592,7 +648,7 @@ func TestTransactionManager_EnsureCleanup_RollbackNeeded(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -616,7 +672,7 @@ func TestTransactionManager_EnsureCleanup_GetFromCacheFails(t *testing.T) {
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
 	updater.getFromCacheErr = moerr.NewInternalError(ctx, "cache error")
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -639,7 +695,7 @@ func TestTransactionManager_EnsureCleanup_WatermarkMismatch(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -669,7 +725,7 @@ func TestTransactionManager_EnsureCleanup_WatermarkMismatch_Idempotent(t *testin
 	ctx := context.Background()
 	sinker := newRecordingSinker()
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -694,7 +750,7 @@ func TestTransactionManager_Reset(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -716,7 +772,7 @@ func TestTransactionManager_BeginTransaction_Concurrent(t *testing.T) {
 	ctx := context.Background()
 	sinker := newRecordingSinker()
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs1 := (&fromTs).Next()
@@ -783,7 +839,7 @@ func TestTransactionManager_EnsureCleanup_Concurrent(t *testing.T) {
 	ctx := context.Background()
 	sinker := newRecordingSinker()
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -833,7 +889,7 @@ func TestTransactionManager_BeginTransaction_NeedsRollback_RollbackFailure(t *te
 	ctx := context.Background()
 	sinker := newRecordingSinker()
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs1 := (&fromTs).Next()
@@ -871,7 +927,7 @@ func TestTransactionManager_WatermarkMismatch_RollbackFailure(t *testing.T) {
 	ctx := context.Background()
 	sinker := newRecordingSinker()
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -911,7 +967,7 @@ func TestTransactionManager_GetFromCacheFails_NeedsRollback_RollbackFailure(t *t
 	ctx := context.Background()
 	sinker := newRecordingSinker()
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -947,7 +1003,7 @@ func TestTransactionManager_EnsureCleanup_WatermarkMismatch_Concurrent(t *testin
 	ctx := context.Background()
 	sinker := newRecordingSinker()
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs := (&fromTs).Next()
@@ -1021,7 +1077,7 @@ func TestTransactionManager_SlowSinker_NoDeadlock(t *testing.T) {
 		releaseBegin:    make(chan struct{}),
 	}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.TS{}
 	toTs1 := (&fromTs).Next()

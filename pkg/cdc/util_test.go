@@ -17,14 +17,12 @@ package cdc
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"fmt"
 	"math"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -832,26 +831,33 @@ func Test_floatArrayToString(t *testing.T) {
 	}
 }
 
-func Test_openDbConn(t *testing.T) {
-	stub := gostub.Stub(&tryConn, func(_ context.Context, _ *mysql.Config) (*sql.DB, error) {
-		return nil, nil
-	})
-	defer stub.Reset()
-
-	conn, err := OpenDbConn(t.Context(), "user", "password", "host", 1234, CDCDefaultSendSqlTimeout)
-	assert.Nil(t, err)
-	assert.Nil(t, conn)
-}
-
-func Test_openDbConnFailed(t *testing.T) {
-	stub := gostub.Stub(&tryConn, func(_ context.Context, _ *mysql.Config) (*sql.DB, error) {
-		return nil, moerr.NewInternalErrorNoCtx("")
-	})
-	defer stub.Reset()
-
-	conn, err := OpenDbConn(t.Context(), "user", "password", "host", 1234, CDCDefaultSendSqlTimeout)
-	assert.Error(t, err)
-	assert.Nil(t, conn)
+func TestOpenDbConn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"connected", nil},
+		{"lease_lost", taskservice.ErrTaskLeaseLost},
+		{"lease_unverified", taskservice.ErrTaskLeaseUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := startFakeMySQLServer(t)
+			host, port := server.addr(t)
+			ctx := taskservice.WithTaskLease(t.Context(), &controlledLease{err: tc.err})
+			db, err := OpenDbConn(ctx, "user", "password", host, port, "2s")
+			if db != nil {
+				defer db.Close()
+			}
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+				require.Nil(t, db)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, db)
+			require.Equal(t, 1, db.Stats().Idle, "the initial ping must populate the pool")
+		})
+	}
 }
 
 func TestOpenDbConnCancellationStopsRetry(t *testing.T) {
@@ -916,23 +922,6 @@ func Test_makeMysqlConfig(t *testing.T) {
 	assert.Equal(t, 10*time.Minute, cfg.WriteTimeout)
 	assert.True(t, cfg.MultiStatements)
 	assert.True(t, cfg.AllowNativePasswords)
-}
-
-func Test_tryConn(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-	mock.ExpectPing()
-
-	stub := gostub.Stub(&openDbWithConnector, func(_ driver.Connector) *sql.DB {
-		return db
-	})
-	defer stub.Reset()
-
-	cfg, err := makeMysqlConfig("user", "password", "host", 1234, CDCDefaultSendSqlTimeout)
-	require.NoError(t, err)
-	got, err := tryConn(t.Context(), cfg)
-	assert.NoError(t, err)
-	assert.Equal(t, db, got)
 }
 
 func TestGetTxnOp(t *testing.T) {

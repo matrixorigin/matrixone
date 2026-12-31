@@ -85,17 +85,13 @@ func ParseSelectByPKs(inputSql string) (result ParseResult, err error) {
 	//     result.pkFilters: [[1, "test"]]
 	//  2. "SELECT col2, col3 FROM db1.t1 WHERE (col1 = 1 AND col2 = 'test') OR (col1 = 2 AND col2 = 'test2')";
 	//     result.pkFilters: [[1, "test"], [2, "test2"]]
-	pkFiltersRe := regexp.MustCompile(`WHERE \(([^)]+)\)(?: OR \(([^)]+)\))*`)
-	matches = pkFiltersRe.FindStringSubmatch(inputSql)
-	if len(matches) < 2 {
-		return result, moerr.NewInternalErrorNoCtxf("invalid select by pk sql: %s, matches: %v", inputSql, matches)
+	pkFiltersRe := regexp.MustCompile(`(?:WHERE|OR) \(([^)]+)\)`)
+	filters := pkFiltersRe.FindAllStringSubmatch(inputSql, -1)
+	if len(filters) == 0 {
+		return result, moerr.NewInternalErrorNoCtxf("invalid select by pk sql: %s", inputSql)
 	}
-
-	for i := 1; i < len(matches); i++ {
-		if matches[i] == "" {
-			continue
-		}
-		pkFilters := strings.Split(strings.TrimSpace(matches[i]), " AND ")
+	for _, filter := range filters {
+		pkFilters := strings.Split(strings.TrimSpace(filter[1]), " AND ")
 		row := make([]string, 0, len(pkFilters))
 		for _, filter := range pkFilters {
 			filterParts := strings.Split(strings.TrimSpace(filter), " = ")
@@ -260,6 +256,9 @@ func ParseInsert(inputSql string) (result ParseResult, err error) {
 		return result, moerr.NewInternalErrorNoCtxf("no values found in sql: %s", inputSql)
 	}
 
+	// INSERT ... SELECT projects the leading VALUES columns. Trailing
+	// columns used only to join a second table are not inserted.
+	project := strings.Contains(inputSql[:valuesIndex], "SELECT ")
 	result.rows = make([][]string, 0, len(allMatches))
 	for _, match := range allMatches {
 		if len(match) != 2 {
@@ -269,6 +268,9 @@ func ParseInsert(inputSql string) (result ParseResult, err error) {
 		row := make([]string, 0, len(values))
 		for _, value := range values {
 			row = append(row, trimQuote(strings.TrimSpace(value)))
+		}
+		if n := len(result.projectionColumns); project && n > 0 && n < len(row) {
+			row = row[:n]
 		}
 		result.rows = append(result.rows, row)
 	}
@@ -359,13 +361,21 @@ func (m *mockSQLExecutor) executeSelect(selectSql string) ie.InternalExecResult 
 	columnIds := make([]int, 0, len(selectResult.projectionColumns))
 	columnIdMap := m.columnIds[key]
 	for _, column := range selectResult.projectionColumns {
-		columnIds = append(columnIds, columnIdMap[column])
+		if column == "reserved2" { // Joined task in the in-memory fixture.
+			columnIds = append(columnIds, -1)
+		} else {
+			columnIds = append(columnIds, columnIdMap[column])
+		}
 	}
 	retData := make([][]any, 0, len(rows))
 	for _, row := range rows {
 		retRow := make([]any, 0, len(columnIds))
 		for _, columnId := range columnIds {
-			retRow = append(retRow, row[columnId])
+			if columnId < 0 {
+				retRow = append(retRow, "")
+			} else {
+				retRow = append(retRow, row[columnId])
+			}
 		}
 		retData = append(retData, retRow)
 	}
@@ -538,7 +548,7 @@ func (m *mockSQLExecutor) Delete(
 // only supports:
 //  1. when there is no primary key, the columns should be the same as the full columns
 //  2. when there is primary key, the columns should include all the primary key columns
-//     and all the pks in the tuples should be found in the table
+//     and all the pks should exist, except for checkpoint upserts
 //  3. remove this constraint when nulls are supported in the future: TODO
 func (m *mockSQLExecutor) Insert(
 	dbName string,
@@ -585,9 +595,6 @@ func (m *mockSQLExecutor) Insert(
 			insertMode = 1
 		}
 	} else {
-		if len(columns) != len(fullColumns) {
-			return moerr.NewInternalErrorNoCtxf("columns length mismatch: %d != %d", len(columns), len(fullColumns))
-		}
 		if hasPK {
 			insertMode = 2
 		} else {
@@ -623,7 +630,7 @@ func (m *mockSQLExecutor) Insert(
 		for _, tuple := range tuples {
 			row := make([]string, len(fullColumns))
 			for i, cell := range tuple {
-				row[columnsIdMap[i]] = cell
+				row[columnIds[columns[i]]] = cell
 			}
 		}
 	case 2:
@@ -642,7 +649,7 @@ func (m *mockSQLExecutor) Insert(
 			newPKs = append(newPKs, pkValue)
 			row := make([]string, len(fullColumns))
 			for i, cell := range tuple {
-				row[columnsIdMap[i]] = cell
+				row[columnIds[columns[i]]] = cell
 			}
 			newRows = append(newRows, row)
 		}
@@ -666,10 +673,15 @@ func (m *mockSQLExecutor) Insert(
 				pkValues = append(pkValues, tuple[id])
 			}
 			pkValue := strings.Join(pkValues, ",")
-			// if the pkValue is not found, skip update
 			offset, ok := pkIndex[pkValue]
 			if !ok {
-				continue
+				// Checkpoint upserts can create the first watermark.
+				if tableName != "mo_cdc_watermark" || !slices.Contains(columns, "watermark") {
+					continue
+				}
+				offset = len(tableData)
+				pkIndex[pkValue] = offset
+				tableData = append(tableData, make([]string, len(fullColumns)))
 			}
 			oldRow := tableData[offset]
 			// Only update columns that are present in the input tuple

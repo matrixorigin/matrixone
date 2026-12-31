@@ -60,7 +60,7 @@ func TestTransactionManager_CommitTransaction_UsesLatestToTs(t *testing.T) {
 	ctx := context.Background()
 	sinker := &mockSinker{}
 	updater := newMockWatermarkUpdater()
-	tm := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	fromTs := types.BuildTS(100, 1)
 	toTs1 := types.BuildTS(200, 1)
@@ -160,7 +160,7 @@ func TestPauseResumeRaceCondition_DataLoss(t *testing.T) {
 		pausedTasks: make(map[string]time.Time),
 	}
 
-	tm := NewTransactionManager(sinker, updater, 1, "race-test", "db1", "table1")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "race-test", DBName: "db1", TableName: "table1"})
 
 	// Test scenario: Insert 5000 rows, pause during commit, check data consistency
 	fromTs := types.BuildTS(100, 1)
@@ -302,6 +302,7 @@ func (s *raceTestSinker) SendRollback() {
 
 // raceTestWatermarkUpdater tracks watermark updates and pause state
 type raceTestWatermarkUpdater struct {
+	testSnapshotStore
 	mu                      sync.Mutex
 	watermarks              map[string]types.TS
 	updateLog               []watermarkUpdate
@@ -441,7 +442,7 @@ func TestPauseResumeRaceCondition_Integration(t *testing.T) {
 	}
 
 	// Create real transaction manager
-	tm := NewTransactionManager(sinker, updater, 1, "integration-test", "test_db", "test_table")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "integration-test", DBName: "test_db", TableName: "test_table"})
 
 	// Setup watermark tracking hook
 	commitStartedChan := make(chan struct{}, 1)
@@ -632,6 +633,7 @@ func (s *integrationTestSinker) getCommitCount() int {
 
 // integrationTestWatermarkUpdater is a real updater with pause tracking
 type integrationTestWatermarkUpdater struct {
+	testSnapshotStore
 	mu               sync.Mutex
 	watermarks       map[string]types.TS
 	updateHistory    []watermarkUpdateEvent
@@ -930,6 +932,7 @@ func TestPauseRestartPauseCycle(t *testing.T) {
 // ============================================================================
 
 type lifecycleTestWatermarkUpdater struct {
+	testSnapshotStore
 	mu          sync.Mutex
 	watermarks  map[string]types.TS
 	pausedTasks map[string]time.Time
@@ -1043,7 +1046,7 @@ func TestPauseBeforeFinalCommit_NoDataLoss(t *testing.T) {
 		pausedTasks:   make(map[string]time.Time),
 	}
 
-	tm := NewTransactionManager(sinker, updater, 1, "pause-before-commit-test", "test_db", "test_table")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "pause-before-commit-test", DBName: "test_db", TableName: "test_table"})
 
 	fromTs := types.BuildTS(1000, 1)
 	toTs := types.BuildTS(2000, 1)
@@ -1084,7 +1087,7 @@ func TestCancelBeforeFinalCommit_NoDataLoss(t *testing.T) {
 		pausedTasks:   make(map[string]time.Time),
 	}
 
-	tm := NewTransactionManager(sinker, updater, 1, "cancel-before-commit-test", "test_db", "test_table")
+	tm := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "cancel-before-commit-test", DBName: "test_db", TableName: "test_table"})
 
 	fromTs := types.BuildTS(1000, 1)
 	toTs := types.BuildTS(2000, 1)

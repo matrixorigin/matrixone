@@ -181,20 +181,17 @@ func (dp *DataProcessor) processSnapshot(ctx context.Context, data *ChangeData) 
 	}
 
 	// Begin transaction if needed (unless initSnapshotSplitTxn is set)
-	tracker := dp.txnManager.GetTracker()
-	if tracker == nil || !tracker.hasBegin || tracker.IsCompleted() {
-		if !dp.initSnapshotSplitTxn {
-			if err := dp.txnManager.BeginTransaction(ctx, dp.fromTs, dp.toTs); err != nil {
-				logutil.Error(
-					"cdc.data_processor.begin_transaction_failed",
-					zap.String("task-id", dp.taskId),
-					zap.String("db", dp.dbName),
-					zap.String("table", dp.tableName),
-					zap.Error(err),
-				)
-				data.Clean(dp.mp)
-				return err
-			}
+	if !dp.initSnapshotSplitTxn && !dp.txnManager.GetTracker().isActive() {
+		if err := dp.txnManager.BeginTransaction(ctx, dp.fromTs, dp.toTs); err != nil {
+			logutil.Error(
+				"cdc.data_processor.begin_transaction_failed",
+				zap.String("task-id", dp.taskId),
+				zap.String("db", dp.dbName),
+				zap.String("table", dp.tableName),
+				zap.Error(err),
+			)
+			data.Clean(dp.mp)
+			return err
 		}
 	}
 
@@ -299,7 +296,7 @@ func (dp *DataProcessor) processTailDone(ctx context.Context, data *ChangeData) 
 
 	// Begin transaction if not already begun
 	tracker := dp.txnManager.GetTracker()
-	if tracker == nil || !tracker.hasBegin || tracker.IsCompleted() {
+	if !tracker.isActive() {
 		if err := dp.txnManager.BeginTransaction(ctx, dp.fromTs, dp.toTs); err != nil {
 			return err
 		}
@@ -378,7 +375,7 @@ func (dp *DataProcessor) processNoMoreData(ctx context.Context) error {
 
 	// Commit transaction if one is active
 	tracker := dp.txnManager.GetTracker()
-	if tracker != nil && tracker.hasBegin {
+	if tracker.isActive() {
 		tracker.UpdateToTs(dp.toTs)
 		logutil.Debug(
 			"cdc.data_processor.no_more_data_committing",
@@ -425,21 +422,8 @@ func (dp *DataProcessor) processNoMoreData(ctx context.Context) error {
 			zap.String("to-ts", dp.toTs.ToString()),
 		)
 
-		if err := dp.txnManager.watermarkUpdater.UpdateWatermarkOnly(
-			ctx,
-			dp.txnManager.watermarkKey,
-			&dp.toTs,
-		); err != nil {
-			logutil.Error(
-				"cdc.data_processor.no_more_data_update_watermark_failed",
-				zap.String("task-id", dp.taskId),
-				zap.Uint64("account-id", dp.accountId),
-				zap.String("db", dp.dbName),
-				zap.String("table", dp.tableName),
-				zap.String("to-ts", dp.toTs.ToString()),
-				zap.Error(err),
-			)
-			// Note: UpdateWatermarkOnly always returns nil, but we log it anyway
+		if err := dp.txnManager.bufferProgress(ctx, &dp.toTs); err != nil {
+			return err
 		}
 	}
 

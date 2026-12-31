@@ -459,11 +459,10 @@ func TestHandleCommit_Comprehensive(t *testing.T) {
 		mock.ExpectCommit().WillReturnError(commitErr)
 		err = sinker.handleCommit(ctx)
 
-		// Should return error, state transitions: ACTIVE -> ROLLED_BACK
-		// Note: On commit failure, state is set to ROLLED_BACK but NOT to IDLE
-		// This is different from successful commit which goes ACTIVE -> COMMITTED -> IDLE
-		assert.Error(t, err)
-		assert.Equal(t, v2TxnStateRolledBack, sinker.GetTxnState())
+		// The Tx is consumed, but its remote outcome is not known.
+		assert.ErrorIs(t, err, commitErr)
+		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
+		assert.False(t, executor.HasActiveTx())
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -857,16 +856,13 @@ func TestTransactionLifecycle_RealWorldScenarios(t *testing.T) {
 		mock.ExpectCommit().WillReturnError(moerr.NewInternalErrorNoCtx("commit failed"))
 		err = sinker.handleCommit(ctx)
 		assert.Error(t, err)
-		// On commit failure, state is set to ROLLED_BACK (not IDLE)
-		assert.Equal(t, v2TxnStateRolledBack, sinker.GetTxnState())
+		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
 
-		// Rollback from ROLLED_BACK state (idempotent - returns immediately without DB call)
+		// Cleanup cannot roll back a consumed transaction.
 		err = sinker.handleRollback(ctx)
 		assert.NoError(t, err)
-		// Rollback from non-ACTIVE state is idempotent, state remains ROLLED_BACK
-		assert.Equal(t, v2TxnStateRolledBack, sinker.GetTxnState())
+		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
 
-		// Retry: Begin again (handleBegin will reset ROLLED_BACK to IDLE, then begin)
 		mock.ExpectBegin()
 		err = sinker.handleBegin(ctx)
 		assert.NoError(t, err)
