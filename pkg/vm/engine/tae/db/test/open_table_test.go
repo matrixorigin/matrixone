@@ -166,6 +166,71 @@ func TestOpenTable(t *testing.T) {
 	require.False(t, system.UnloadTable(columns))
 }
 
+// A table that is loaded after a GC of the catalog has the same objects as one
+// that the GC cleaned, wherever the checkpoints have the drops.
+func TestLoadTableAfterCatalogGC(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, entries := newCleanTables(t, tae, 1)
+	table := entries[0]
+	tae.BindSchema(table.GetLastestSchema(false))
+	require.NoError(t, tae.DeleteAll(true))
+	tae.CompactBlocks(false) // drops objects
+	tae.ForceCheckpoint()
+	tae.ForceCheckpoint()
+
+	type row struct {
+		objectType   int8
+		stats        objectio.ObjectStats
+		create, drop types.TS
+	}
+	var rows []row
+	require.NoError(t, logtail.VisitTableInCheckpoints(ctx, tae.BGCheckpointRunner.FinishedCheckpoints(), table.ID, tae.Opts.Fs,
+		func(objectType int8, stats objectio.ObjectStats, create, drop types.TS) {
+			rows = append(rows, row{objectType, stats, create, drop})
+		}))
+	require.True(t, slices.ContainsFunc(rows, func(r row) bool { return !r.drop.IsEmpty() }))
+	separate := make([]row, 0, 2*len(rows)) // all creations, then all drops
+	for _, r := range rows {
+		separate = append(separate, row{r.objectType, r.stats, r.create, types.TS{}})
+	}
+	for _, r := range rows {
+		if !r.drop.IsEmpty() {
+			separate = append(separate, r)
+		}
+	}
+	reversed := slices.Clone(separate)
+	slices.Reverse(reversed)
+
+	load := func(rows []row) string {
+		txn, err := tae.StartTxn(nil)
+		require.NoError(t, err)
+		defer txn.Rollback(ctx)
+		loader := &catalog.TableLoader{Scan: tables.ScanSysTableByKey,
+			Objects: func(_ context.Context, _ uint64, visit func(int8, objectio.ObjectStats, types.TS, types.TS)) error {
+				for _, r := range rows {
+					visit(r.objectType, r.stats, r.create, r.drop)
+				}
+				return nil
+			}}
+		entry, err := loader.Load(ctx, txn, db, 0, "t0", table.ID)
+		require.NoError(t, err)
+		_, objects := describeTable(t, entry)
+		return fmt.Sprint(objects)
+	}
+	_, before := describeTable(t, table)
+	require.Equal(t, fmt.Sprint(before), load(rows))
+	require.Equal(t, fmt.Sprint(before), load(separate))
+
+	tae.Catalog.GCByTS(ctx, tae.TxnMgr.Now())
+	_, after := describeTable(t, table)
+	require.NotEqual(t, before, after)
+	for _, order := range [][]row{rows, separate, reversed} {
+		require.Equal(t, fmt.Sprint(after), load(order))
+	}
+}
+
 // A transaction that is older than the load must not use a newer schema.
 func TestOpenTableWithOldSnapshot(t *testing.T) {
 	ctx := context.Background()
