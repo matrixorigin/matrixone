@@ -50,7 +50,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
-| 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
+| 5.3 | Full run: 10,000 accounts, 10M tables, 31M relations | | done; limits not met yet: 7.2, 7.7, 7.8 |
 | 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | done |
 | **6** | **SQL ready within 1 s of a restart, and memory that grew with use** (before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
@@ -59,18 +59,21 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
 | 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | merged |
 | 6.7 | A restart reads only what it needs: 2.5 s with 1M tables | #37003 | merged |
-| 6.8 | The lock service keeps nothing for an account without locks | #37052 | in review |
-| 6.9 | A CN forgets the counters of idle tables without a primary key | #37052 | in review |
-| 6.10 | TN: opening a table finds its rows in memory with the primary key index, not with a scan of all catalog blocks in memory | #37052 | in review |
-| 6.11 | A restart does not search the last checkpoint for tables that the log creates | #37052 | in review |
-| 6.12 | The table statistics job opens tables in the order of the catalog, so the TN reads each catalog block once | #37052 | in review |
-| 6.13 | TN: a database frees the maps of its tables when the tables are unloaded | #37052 | in review |
+| 6.8 | The lock service keeps nothing for an account without locks | #37052 | merged |
+| 6.9 | A CN forgets the counters of idle tables without a primary key | #37052 | merged |
+| 6.10 | TN: opening a table finds its rows in memory with the primary key index, not with a scan of all catalog blocks in memory | #37052 | merged |
+| 6.11 | A restart does not search the last checkpoint for tables that the log creates | #37052 | merged |
+| 6.12 | The table statistics job opens tables in the order of the catalog, so the TN reads each catalog block once | #37052 | merged |
+| 6.13 | TN: a database frees the maps of its tables when the tables are unloaded | #37052 | merged |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
-| 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
+| 7.1 | TN (was 6.4): the resident memory is about four times the live heap. Done: opening a table leaves out objects that were dropped before the last catalog GC, and objects on disk use less memory. Peak of the full run: 4.9 to 5.2 GiB instead of 5.9 to 6.7. Open: free memory in libc | | in progress |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
 | 7.3 | Small objects: fragmentation of the heap, and 23% of the CPU of a busy CN for garbage collection | | open |
 | 7.4 | TN: a load that fills many small tables is faster than the flush of their rows | | open |
 | 7.5 | CN: the counter of a visible `AUTO_INCREMENT` column stays, about 1 KB per table that the CN created or inserted into. To drop it, a CN must first give back the values that it reserved | | open |
+| 7.6 | A scan of the tables of all accounts uses all cores if the catalog is large. `SHOW ACCOUNTS` with 31M relations: 9 s instead of 38 s, so the storage usage job stays within its minute | | in review |
+| 7.7 | SQL ready within 1 s of a restart, with 31M relations | | open |
+| 7.8 | A cold open stays within its limit while the table statistics job opens changed tables. Done: the job works in small batches with pauses, and the TN allocates nothing for catalog blocks that it skips. Open: about half of the runs are still over the limit, by 2 to 14 ms | | in review |
 
 Update this table in every PR that belongs to the plan. After each phase, run a short stress test. Bugs that it finds are fixed in `main` and in `4.2-dev`. A phase may be split further when it starts.
 
@@ -556,6 +559,54 @@ Result: 25 rounds with the same seed on `main` and on the branch of 3.8. In each
 | Data files 2 minutes after everything was dropped | 529 | 604 |
 
 Both log a few reads of missing files. They are deleted checkpoints that GC visits again, and no query sees them.
+
+**Full scale: 10M tables**
+
+10,000 accounts of 10 databases with 100 tables, each with two secondary indexes: 31.1M relations, 100 GB in 6.3M files. 1,000 sessions on two CNs, with a pause of 1 s between the rounds. TN, CNs, log service, proxy and clients share one machine with 24 cores and 64 GB. The run with 100 accounts has the same image, sessions and flags. One run each, after a cold restart.
+
+| | 10,000 accounts, 60 s | 100 accounts, 60 s | 10,000 accounts, 5 min | 100 accounts, 5 min | Limit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Errors and wrong results | 0 | 0 | 0 | 0 | 0 |
+| Connect, p50 / p99 | 24 / 48 ms | 8 / 35 ms | 29 / 137 ms | 10 / 33 ms | |
+| Connect + first query on a new account, p50 / p99 | 41 / 70 ms | 33 / 61 ms | 45 / 216 ms | 30 / 48 ms | p99 500 ms |
+| A cold first select adds, p50 / p99 | 7.7 / 23.5 ms | 3.3 / 17.8 ms | 6.6 / 40.7 ms | 3.2 / 11.7 ms | 10 / 50 ms |
+| Warm select by key, p50 / p99 | 1.3 / 5.3 ms | 1.1 / 4.4 ms | 1.3 / 8.7 ms | 1.1 / 5.4 ms | |
+| Warm insert, p50 / p99 | 3.4 / 14 ms | 6.7 / 18 ms | 8.4 / 31 ms | 7.7 / 23 ms | |
+| Statements per second (limited by the pause) | 576 | 576 | 912 | 914 | |
+| Live heap before, TN / CN1 / CN2 | 298 / 170 / 223 MiB | 337 / 82 / 160 MiB | 496 / 178 / 225 MiB | 302 / 87 / 121 MiB | |
+| Live heap after, TN / CN1 / CN2 | 443 / 557 / 728 MiB | 177 / 221 / 226 MiB | 1,142 / 943 / 1,419 MiB | 554 / 432 / 522 MiB | |
+| Peak RSS, TN / CN1 / CN2 | 1.8 / 3.9 / 3.6 GiB | 1.5 / 1.6 / 1.6 GiB | 3.8 / 5.3 / 6.2 GiB | 2.4 / 3.5 / 3.6 GiB | |
+
+What passes, and what does not:
+
+- *Errors, connect and warm queries*: pass.
+- *Cold open*: not reliably met. The table above shows 40.7 ms, but the table statistics job opened tables only in the last minute of that run. See below (7.8).
+- *Memory*: nothing grows with the number of tables that exist, and the servers together fit on the machine. But the CNs do need more than with 100 accounts, so "memory matches the run with 1% of the accounts" is not met. In CN2, 320 MB of the difference is the catalog cache, which stays within its budget of 640 MB; with 100 accounts there is less to cache. 340 MB is the list of the statistics job, which still had the tables that the load had changed (7.2).
+- *Restart*: not met (7.7). With a finished checkpoint, the TN opens in 1.3 s after the start of its container, and SQL is ready 0.9 to 2.0 s after all containers are up. With 13,000 changed tables in the log it took 5 to 6 s, and in one of three restarts one CN took 18 s. After the later runs with the statistics job, with 13,900 changed tables and 70,000 transactions in the log, it took 11 to 12 s, of which the TN needed about 10 s for the log. Almost all of it is to open the tables. The rows of each table are in other blocks of `mo_tables` and `mo_columns`, and to read one row, whole columns of 8,192 rows are decompressed. That is half of the CPU time of the TN, which used 18 cores. A longer read-ahead of the log did not help, and neither did reading the checkpoints in parallel.
+
+The load created up to 600 tables per second with their indexes, and 422 on average over the last 6.4M tables. The TN then has all tables open that changed since the last checkpoint, about 100,000, and its RSS was 12 to 16 GB (7.1).
+
+**The table statistics job** (7.8). After a restart the job makes a list of the tables that changed, 1M after this load, and then opens them on the TN. It opened about 1,000 per second, without regard for the queries. The list takes minutes, so the first runs measured mostly the time before. Later runs start the load when the job starts to open tables. All runs have 10,000 accounts and 1,000 sessions for 5 minutes, and no errors.
+
+| | Job as before | Job with pauses | And no allocation for skipped blocks | And less memory for objects (7.1) |
+| --- | ---: | ---: | ---: | ---: |
+| Runs | 2 | 2 | 2 | 2 |
+| Job active | 3.4 to 4.5 min | whole run | whole run | whole run |
+| A cold first select adds, p50 | 9.0, 8.5 ms | 7.3, 7.7 ms | 7.5, 7.7 ms | 7.7, 7.5 ms |
+| A cold first select adds, p99 (limit 50 ms) | 70, 66 ms | 51.5, 56.8 ms | 46.3, 64.4 ms | 47.9, 51.6 ms |
+| Cold first select, p95 | 48, 52 ms | 34, 33 ms | 30, 26 ms | 28, 30 ms |
+| Peak RSS of the TN | not compared | 5.3 to 5.7 GiB | 5.9 to 6.7 GiB | 4.9 to 5.2 GiB |
+
+The job now handles about 270 tables per second under this load, so 1M tables take about an hour. A query that waits for the statistics is not slowed down. The run with 64.4 ms had one select of 852 ms. The TN wrote a global checkpoint for 16.5 s in that run, which is the likely cause, but this is not proven.
+
+**Scans of the whole catalog** (7.6). The planner assumed 1,000 rows for each catalog table, so a scan of all 31M rows of `mo_tables` ran on one core. The storage usage job runs `SHOW ACCOUNTS`, which has two such scans, with a limit of one minute, and failed when the CN was busy. Now the planner uses the statistics of `mo_tables` and `mo_columns` if no filter limits the scan to at most 100 accounts or tables, and the table has at least 1M rows. All other queries on the catalog have the same plans as before.
+
+| 31.1M relations, idle cluster | Before | After |
+| --- | ---: | ---: |
+| `SHOW ACCOUNTS` | 38 to 40 s | 9 to 12 s |
+| Count of the tables of each account | 12 s | 1.6 s |
+
+GC does not run after a CN was killed or crashed, until an operator confirms that its old process is gone (#36125). In a load this shows as files that stay.
 
 **1M tables**
 

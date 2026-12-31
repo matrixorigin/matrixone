@@ -2630,6 +2630,21 @@ func TestNewS3NoDefaultCredential(t *testing.T) {
 	assert.True(t, strings.Contains(err.Error(), "no valid credentials"))
 }
 
+func loggedMergeWait(ctx context.Context) bool {
+	waiterLogger := ctx.Value(EventLoggerKey).(*eventLogger)
+	waiterLogger.mu.Lock()
+	defer waiterLogger.mu.Unlock()
+	if waiterLogger.events == nil {
+		return false
+	}
+	for _, ev := range *waiterLogger.events {
+		if ev.ev == str_ioMerger_Merge_wait {
+			return true
+		}
+	}
+	return false
+}
+
 func TestS3FSIOMerger(t *testing.T) {
 	ctx := context.Background()
 
@@ -2738,16 +2753,8 @@ func TestS3FSIOMerger(t *testing.T) {
 
 	waiterCtx := WithEventLogger(readCtx)
 	startRead(waiterCtx)
-	waiterLogger := waiterCtx.Value(EventLoggerKey).(*eventLogger)
 	require.Eventually(t, func() bool {
-		waiterLogger.mu.Lock()
-		defer waiterLogger.mu.Unlock()
-		for _, ev := range *waiterLogger.events {
-			if ev.ev == str_ioMerger_Merge_wait {
-				return true
-			}
-		}
-		return false
+		return loggedMergeWait(waiterCtx)
 	}, 5*time.Second, time.Millisecond)
 
 	releaseUpdate()
@@ -6376,7 +6383,10 @@ func TestMemoryCacheCallbackCanDeleteItsObject(t *testing.T) {
 			fs, err = NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
 				DiskCapacity:   ptrTo[toml.ByteSize](0),
 				MemoryCapacity: ptrTo[toml.ByteSize](64 << 20),
-				CacheCallbacks: CacheCallbacks{PostSet: []CacheCallbackFunc{callback}},
+				CacheCallbacks: CacheCallbacks{
+					PostSet:   []CacheCallbackFunc{callback},
+					PostEvict: []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) {}},
+				},
 			}, nil, false, false)
 			require.NoError(t, err)
 			defer fs.Close(ctx)
@@ -6908,12 +6918,14 @@ func TestReadSeveralStreamEntries(t *testing.T) {
 			var r1, r2 io.ReadCloser
 			var w bytes.Buffer
 			var first [1]byte
-			require.NoError(t, fs.Read(ctx, &IOVector{FilePath: name, Policy: policy, Entries: []IOEntry{
+			vector := IOVector{FilePath: name, Policy: policy, Entries: []IOEntry{
 				{Size: 1, Data: first[:]},
 				{Offset: 1, Size: 100, ReadCloserForRead: &r1},
 				{Offset: 101, Size: 100, WriterForRead: &w},
 				{Offset: 201, Size: 100, ReadCloserForRead: &r2},
-			}}))
+			}}
+			require.NoError(t, fs.Read(ctx, &vector))
+			defer vector.Release()
 			require.Equal(t, data[:1], first[:])
 			require.Equal(t, data[101:201], w.Bytes())
 			for i, r := range []io.ReadCloser{r1, r2} {

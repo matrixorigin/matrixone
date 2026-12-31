@@ -494,7 +494,7 @@ func (tableScan *TableScan) preparePredicateFirst(member *engine.ReaderMembershi
 			return nil, 0, false
 		}
 		kept, count, ok := tableScan.ctr.parkedExact.SelectRows(bat.Vecs, n)
-		if !ok || count > n/4 {
+		if !ok || !probe.probe.PreferSelected(keys, count) {
 			cooldown = 15
 			return nil, 0, false
 		}

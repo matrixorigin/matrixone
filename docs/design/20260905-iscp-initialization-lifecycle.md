@@ -95,7 +95,7 @@ false-success decision after a transaction failed.
 | admitted iteration | worker and its LSN | status CAS loses, final status commits, or worker is canceled |
 | initialization effects | InitSQL transaction | transaction commits both effects and `Running`, otherwise rolls back both |
 | ordinary consumer effects | consumer transaction | consumer watermark/status CAS commits |
-| maintenance reservation | watermark flush transaction | commit publishes; any statement/commit error restores guarded local reservations |
+| idle progress | one watermark transaction per job | a successful commit publishes progress to the same active job generation |
 | running consumer resources | registered runtime handle | unregister after consume/init returns |
 | executor generation | taskservice active routine | cancellation drains workers before a successor is published |
 
@@ -143,12 +143,17 @@ An ordinary iteration first changes the durable status to `Running` while
 advancing its LSN, then executes consumers. Consumer effects and their final
 watermark update remain in the consumer transaction.
 
-A maintenance flush is not an iteration and has no authority to initialize. It
-uses `JSON_SET(job_status, '$.LSN', ..., '$.Stage', max(...))`, guarded by job ID,
-non-terminal state, and expected LSN. The local entry remains `Pending` until
-logtail replay observes the commit. A transaction failure restores only the
-reservation that still has the same job generation, LSN, state, and flushed
-watermark, so a delayed rollback cannot overwrite newer replay.
+A maintenance flush updates only the watermark and `$.LSN` of an active,
+completed job. It checks the job ID and expected LSN. A missing LSN in a
+legacy status object matches only an expected zero. The update preserves
+the stored stage, lifecycle version, diagnostics and other fields.
+
+Each job uses a separate transaction with `FastFail` on lock contention.
+A statement or commit failure leaves that job's progress unchanged and the
+flush continues with its siblings. A zero-row update defers further idle
+writes for that version until catalog refresh. After a successful one-row
+commit, the same active generation enters `Pending` with the new LSN and
+persisted watermark until logtail replay confirms completion.
 
 ### 4.3 CAS and cleanup errors
 
@@ -267,8 +272,9 @@ retained until the normal job-drop/GC lifecycle removes it.
   unchanged.
 - A normal full status update adds bounded JSON stage and lifecycle-version
   extraction/comparison.
-- A maintenance flush remains one conditional update per eligible job in the
-  existing shared transaction and avoids serializing/deserializing status in Go.
+- A maintenance flush executes one conditional update and one transaction per
+  eligible job. Jobs run sequentially under the existing flush deadline. The
+  table lock covers candidate collection and state checks, outside SQL and commit.
 - Startup adds one O(number of ISCP jobs) catalog predicate evaluation. It
   allocates no job-sized Go collection and is bounded by the existing five-minute
   transaction context. It runs once per executor generation, outside query and
@@ -320,7 +326,7 @@ Deterministic unit tests must prove:
 - pure and wrapped CAS losses stop immediately, while cleanup causes remain
   observable and transient failures retry;
 - shared iterations validate all members before local progress;
-- partial/failed maintenance transactions restore only their own reservations;
+- a failed maintenance transaction leaves healthy sibling commits intact;
 - replay, lease-check, repair, and GC commit failures are surfaced rather than
   converted into false success;
 - legacy ambiguity (`LSN=0`, advanced LSN, and retry/error fields) and every
