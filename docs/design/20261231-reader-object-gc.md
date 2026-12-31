@@ -1,6 +1,6 @@
 # Reclaiming objects while transactions remain open
 
-Review revision 2. Scope is main, #37109 and the protection added in #36125.
+Review revision 3. Scope is main, #37109 and the protection added in #36125.
 The targeted failure modes are whole-window deferral for a confirmed reader
 and avoidable loss of the final drain during an orderly termination.
 We keep the original rule for an unconfirmed process.
@@ -92,3 +92,21 @@ lease renewal incurs work during ordinary traffic and risks expiry on a
 temporary partition. The selected design reuses the object interval test
 used by MO snapshots, with separate inclusive bounds and no durable snapshot
 records. It retains the existing coordinator and generation assumptions.
+
+## RC advancement within a statement
+
+A lock conflict can advance the operator while a child still reads batches
+at the previous timestamp. The automatic probe must include those old
+points even if the latest timestamp moved past E. Under the existing snapshot
+write lock, keep the first superseded point inline. Retain up to 16 prior
+points per operator. For further moves track the smallest omitted timestamp
+and fall back to deferral if it overlaps the checkpoint. The first assignment
+needs no allocation. The existing next-statement callback boundary can
+forget earlier points once the prior statement is quiescent. Without this
+boundary keep them until operator removal. Clear history on generation reuse.
+Only the automatic point report needs the history. Legacy minimum-only
+callers keep the existing current-snapshot contract. A native CN with
+applied logtail behind E must reject a point probe before collection since
+it may still admit new readers at or before E. The existing contract for
+snapshot admission in flight and externally supplied snapshots still applies.
+Check intermediate points, lag, overflow, reset and concurrent updates.
