@@ -424,26 +424,22 @@ func directedRoundDecimal128(name string, up bool, ivecs []*vector.Vector, resul
 	return opUnaryFixedToFixedWithErrorCheck(ivecs, result, proc, length, round)
 }
 
-func ceilDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {
-	if digits > 65 {
-		digits = 65
-	}
-	if digits < -65 {
-		digits = -65
-	}
-	return x.Ceil(scale, int32(digits), isConst)
-}
-
 func CeilDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	scale := ivecs[0].GetType().Scale
+	var target int32
 	if len(ivecs) > 1 {
 		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-65 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal256", "ceil(decimal256(65,%v),%v)", scale, digit[0])
+		if len(digit) > 0 {
+			if digit[0] <= int64(scale)-65 {
+				return moerr.NewOutOfRangef(proc.Ctx, "decimal256", "ceil(decimal256(65,%v),%v)", scale, digit[0])
+			}
+			// Positions at or above the input scale preserve the coefficient.
+			target = int32(min(digit[0], int64(scale)))
 		}
 	}
-	cb := func(x types.Decimal256, digits int64) types.Decimal256 {
-		return ceilDecimal256(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
+	rescale := result.GetResultVector().GetType().Scale != scale
+	cb := func(x types.Decimal256, _ int64) types.Decimal256 {
+		return x.Ceil(scale, target, rescale)
 	}
 	return generalMathMulti("ceil", ivecs, result, proc, length, cb)
 }
@@ -570,26 +566,22 @@ func FloorDecimal128(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 	return directedRoundDecimal128("floor", false, ivecs, result, proc, length)
 }
 
-func floorDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {
-	if digits > 65 {
-		digits = 65
-	}
-	if digits < -65 {
-		digits = -65
-	}
-	return x.Floor(scale, int32(digits), isConst)
-}
-
 func FloorDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	scale := ivecs[0].GetType().Scale
+	var target int32
 	if len(ivecs) > 1 {
 		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-65 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal256", "floor(decimal256(65,%v),%v)", scale, digit[0])
+		if len(digit) > 0 {
+			if digit[0] <= int64(scale)-65 {
+				return moerr.NewOutOfRangef(proc.Ctx, "decimal256", "floor(decimal256(65,%v),%v)", scale, digit[0])
+			}
+			// Positions at or above the input scale preserve the coefficient.
+			target = int32(min(digit[0], int64(scale)))
 		}
 	}
-	cb := func(x types.Decimal256, digits int64) types.Decimal256 {
-		return floorDecimal256(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
+	rescale := result.GetResultVector().GetType().Scale != scale
+	cb := func(x types.Decimal256, _ int64) types.Decimal256 {
+		return x.Floor(scale, target, rescale)
 	}
 
 	return generalMathMulti("floor", ivecs, result, proc, length, cb)
@@ -1234,8 +1226,8 @@ func roundDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool
 	if digits > 39 {
 		digits = 39
 	}
-	if digits < -38 {
-		digits = -38
+	if digits < -39 {
+		digits = -39
 	}
 	return x.Round(scale, int32(digits), isConst)
 }

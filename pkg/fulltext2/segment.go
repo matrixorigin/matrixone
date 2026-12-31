@@ -364,6 +364,7 @@ func (p *termPostings) materializePositions() [][]int32 {
 // dict is keyed by the actual indexed term STRING and kept sorted so one
 // structure serves both O(log n) lookup and prefix enumeration (`word*`).
 type Segment struct {
+	trace     *queryTrace // set only on a query-local view
 	Id        string
 	N         int64   // number of documents (= len(pks))
 	PkType    int32   // types.T of the source primary key (output decode + membership)
