@@ -144,6 +144,8 @@ func (jobEntry *JobEntry) update(
 			jobEntry.state = ISCPJobState_Error
 			return nil
 		}
+		// Replay owns this version now. Delayed worker cleanup must not undo it.
+		jobEntry.reservation = nil
 		jobEntry.currentLSN = jobStatus.LSN
 		jobEntry.persistedWatermark = watermark
 		// Catalog status writes can carry an older durable boundary than

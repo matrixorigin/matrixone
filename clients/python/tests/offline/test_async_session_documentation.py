@@ -13,11 +13,14 @@
 # limitations under the License.
 
 import ast
+import inspect
 import re
 import textwrap
 from pathlib import Path
 
 import pytest
+
+from matrixone import AsyncClient, Client
 
 DOC_ROOT = Path(__file__).parents[2]
 ASYNC_SESSION_DOCS = [
@@ -126,3 +129,74 @@ def test_same_session_gather_is_rejected_by_the_documentation_contract():
 
     assert len(calls) == 2
     assert not any(_directly_awaited(call, parents) for call in calls)
+
+
+def _definition_prefix(code):
+    """Execute imports and model definitions without connecting to a server."""
+    selected = _collect_definitions(ast.parse(textwrap.dedent(code)).body)
+    return ast.Module(body=selected, type_ignores=[])
+
+
+def _collect_definitions(nodes):
+    """Collect a code example's imports and model declarations, including async examples."""
+    selected = []
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            selected.append(node)
+        elif isinstance(node, ast.ClassDef):
+            selected.append(node)
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == 'Base' for target in node.targets
+        ):
+            selected.append(node)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            selected.extend(_collect_definitions(node.body))
+    return selected
+
+
+def _assert_definitions_execute(code, label):
+    prefix = _definition_prefix(code)
+    assert prefix.body, f'{label} should contain imports and ORM definitions'
+    namespace = {}
+    exec(compile(ast.fix_missing_locations(prefix), label, 'exec'), namespace)
+    return namespace
+
+
+def test_quickstart_orm_definitions_execute():
+    section = _async_usage_section(Path('docs/quickstart.rst'), (DOC_ROOT / 'docs/quickstart.rst').read_text())
+    blocks = _python_examples(Path('docs/quickstart.rst'), section)
+    namespace = _assert_definitions_execute(blocks[0], 'docs/quickstart.rst async example')
+
+    assert namespace['Product'].__tablename__ == 'products'
+    assert {'id', 'name', 'price', 'category'} <= set(namespace['Product'].__table__.columns.keys())
+
+
+def test_readme_user_orm_definitions_execute():
+    content = (DOC_ROOT / 'README_USER.md').read_text()
+    section = re.search(r'^### SQLAlchemy ORM Integration\s*$([\s\S]*?)(?=^### |\Z)', content, re.MULTILINE).group(1)
+    namespace = _assert_definitions_execute(
+        re.search(r'^```python\s*$([\s\S]*?)^```\s*$', section, re.MULTILINE).group(1),
+        'README_USER.md ORM example',
+    )
+    async_section = _async_usage_section(Path('README_USER.md'), content)
+    async_code = _python_examples(Path('README_USER.md'), async_section)[0]
+    async_tree = ast.parse(async_code)
+    assert any(
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == 'User'
+        and node.attr == 'status'
+        for node in ast.walk(async_tree)
+    )
+    assert 'status' in namespace['User'].__table__.columns
+
+
+@pytest.mark.parametrize('client_class', [Client, AsyncClient], ids=['sync', 'async'])
+def test_execute_docstring_orm_definitions_execute(client_class):
+    method = client_class.execute if client_class is Client else client_class._execute
+    code = inspect.getdoc(method).split('Usage Examples::', 1)[1].split('\nImportant Notes:', 1)[0]
+    namespace = _assert_definitions_execute(code, f'{client_class.__name__}.execute docstring')
+
+    assert {'User', 'Order'} <= set(namespace)
+    assert {'id', 'name', 'email', 'age', 'status'} <= set(namespace['User'].__table__.columns.keys())
+    assert {'id', 'user_id', 'amount'} <= set(namespace['Order'].__table__.columns.keys())

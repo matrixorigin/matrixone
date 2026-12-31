@@ -22,7 +22,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
 | 3.7 | Count the tables of an account before reading them | #37000 | merged |
-| 3.8 | `SHOW TABLES`, `SHOW COLUMNS` and similar queries read only the rows of their account | #37003 | in review |
+| 3.8 | `SHOW TABLES`, `SHOW COLUMNS` and similar queries read only the rows of their account | #37003 | merged |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | #36633 | merged |
 | 4.2 | Work that walks all tables stops doing so | | |
@@ -46,6 +46,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | merged |
 | 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #37000 | merged |
 | 4.9.5 | A CN asks once for a table that was dropped | #37000 | merged |
+| 4.9.6 | Create tables faster: the duplicate check copies no key columns, and background tasks look only at tasks of their table | #37039 | in review |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
@@ -57,7 +58,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
 | 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
 | 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | merged |
-| 6.7 | A restart reads only what it needs: 2.5 s with 1M tables | #37003 | in review |
+| 6.7 | A restart reads only what it needs: 2.5 s with 1M tables | #37003 | merged |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |

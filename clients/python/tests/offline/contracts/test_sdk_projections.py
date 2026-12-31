@@ -498,3 +498,27 @@ async def test_declared_projection_names_and_explicit_aliases(client, asynchrono
         row = await query.first() if asynchronous else query.first()
         assert (row.key, row.label, row.alias) == (1, 'red', 'red')
         assert not hasattr(row, 'id') and not hasattr(row, 'text')
+
+
+def test_legacy_query_decodes_temporal_columns_after_nulls(client):
+    from datetime import date, datetime, time
+
+    class Event(declarative_base()):
+        __tablename__ = 'events'
+        id = sa.Column(sa.Integer, primary_key=True)
+        event_day = sa.Column(sa.Date)
+        start_time = sa.Column(sa.Time)
+        recorded_at = sa.Column(sa.DateTime)
+
+    # SQLite returns text to the untyped cursor used by Query.
+    client.execute(
+        "CREATE VIEW events AS "
+        "SELECT 1 AS id, NULL AS event_day, NULL AS start_time, NULL AS recorded_at "
+        "UNION ALL SELECT 2, '2024-02-29', '00:00:00.000001', '2024-02-29 23:59:59.123456'"
+    )
+    empty, event = Query(Event, client).order_by('id').all()
+    assert not sa.inspect(empty).unloaded
+    assert (empty.event_day, empty.start_time, empty.recorded_at) == (None, None, None)
+    assert event.event_day == date(2024, 2, 29)
+    assert event.start_time == time(0, 0, 0, 1)
+    assert event.recorded_at == datetime(2024, 2, 29, 23, 59, 59, 123456)

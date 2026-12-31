@@ -30,6 +30,8 @@ func TestISCPLogUpdateResultSQLRejectsStageRegression(t *testing.T) {
 	require.Contains(t, sql, "JSON_EXTRACT(job_status, '$.LSN') = '4'")
 	require.Contains(t, sql, "CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(job_status, '$.Stage')), '0') AS SIGNED) <= 1")
 	require.Contains(t, sql, "AND (3 = 4 OR")
+	require.Contains(t, sql, "AND drop_at IS NULL")
+	require.Contains(t, sql, "AND job_state = 2")
 	require.Contains(t, sql, "GREATEST(CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(job_status, '$.Stage')), '0') AS SIGNED), 1)")
 	require.Contains(t, sql, "GREATEST(CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(job_status, '$.LifecycleVersion')), '0') AS UNSIGNED), 1)")
 }
