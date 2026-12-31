@@ -6226,7 +6226,7 @@ func absInt64Within(value, limit int64) bool {
 // The scan performs no input-length allocation, even for a
 // max_allowed_packet-sized value.
 func PreparedDecimalRuntimeTypes(value string) (normalized, visible types.Type, ok bool) {
-	normalized, visible, _, ok = preparedDecimalRuntimeDomains(value, false)
+	normalized, visible, _, ok = parseDecimalLiteral(value, decimalWireTypes)
 	return normalized, visible, ok
 }
 
@@ -6237,12 +6237,20 @@ func PreparedDecimalRuntimeTypes(value string) (normalized, visible types.Type, 
 // trailing zeroes are represented by the target type's scale instead of by
 // an oversized coefficient.
 func PreparedDecimalRuntimeDomains(value string) (normalized, visible types.Type, canonical string, ok bool) {
-	return preparedDecimalRuntimeDomains(value, true)
+	return parseDecimalLiteral(value, decimalWireValue)
 }
 
-func preparedDecimalRuntimeDomains(
+type decimalParseMode uint8
+
+const (
+	decimalWireTypes decimalParseMode = iota
+	decimalWireValue
+	decimalForComparison
+)
+
+func parseDecimalLiteral(
 	value string,
-	materialize bool,
+	mode decimalParseMode,
 ) (normalized, visible types.Type, canonical string, ok bool) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -6303,6 +6311,11 @@ func preparedDecimalRuntimeDomains(
 	}
 	coefficientDigits := digitCount - leadingZeros
 	if coefficientDigits == 0 {
+		// The entire token, including the exponent, is valid. Comparison
+		// needs no digits for zero, regardless of its wire display scale.
+		if mode == decimalForComparison {
+			return types.New(types.T_decimal64, 0, 0), types.Type{}, "0", true
+		}
 		// Zero is representable independently of a positive exponent. Only the
 		// effective negative scale can exceed Decimal256.
 		var scale int64
@@ -6325,7 +6338,7 @@ func preparedDecimalRuntimeDomains(
 			return types.Type{}, types.Type{}, "", false
 		}
 		canonical := ""
-		if materialize {
+		if mode == decimalWireValue {
 			canonical = "0"
 		}
 		return types.New(types.T_decimal64, 1, 0), visible, canonical, true
@@ -6356,7 +6369,7 @@ func preparedDecimalRuntimeDomains(
 		// normalization or materializing the unbounded visible spelling.
 		visible = normalized
 	}
-	if !materialize {
+	if mode == decimalWireTypes {
 		return normalized, visible, "", true
 	}
 	var canonicalBuilder strings.Builder
@@ -6607,61 +6620,6 @@ func exprContainsPreparedPosition(expr *plan.Expr, position int) bool {
 	if list := expr.GetList(); list != nil {
 		for _, item := range list.List {
 			if exprContainsPreparedPosition(item, position) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// preparedPlanHasStaticDecimalPeer reports whether a marker participates in a
-// function whose other operand contains a real DECIMAL expression. An integer
-// column may cause the frontend to tentatively classify a text packet as a
-// possible DECIMAL candidate, but that must not suppress the COM_STMT
-// text-to-DOUBLE comparison path (for example, an indexed `id = ?` filter).
-func preparedPlanHasStaticDecimalPeer(preparePlan *Plan, position int) bool {
-	found := false
-	_ = plan.VisitExpressionsInOwner(preparePlan, func(expr *plan.Expr) error {
-		if found {
-			return nil
-		}
-		fn := expr.GetF()
-		if fn == nil {
-			return nil
-		}
-		for _, arg := range fn.Args {
-			if !exprContainsPreparedPosition(arg, position) {
-				continue
-			}
-			for _, peer := range fn.Args {
-				if peer != arg && exprHasStaticDecimalOperand(peer, position) {
-					found = true
-					return nil
-				}
-			}
-		}
-		return nil
-	})
-	return found
-}
-
-func exprHasStaticDecimalOperand(expr *plan.Expr, position int) bool {
-	if expr == nil || exprContainsPreparedPosition(expr, position) {
-		return false
-	}
-	if types.T(expr.Typ.Id).IsDecimal() {
-		return true
-	}
-	if fn := expr.GetF(); fn != nil {
-		for _, arg := range fn.Args {
-			if exprHasStaticDecimalOperand(arg, position) {
-				return true
-			}
-		}
-	}
-	if list := expr.GetList(); list != nil {
-		for _, item := range list.List {
-			if exprHasStaticDecimalOperand(item, position) {
 				return true
 			}
 		}
@@ -7265,14 +7223,11 @@ func replaceParamValsWithSelection(
 			if param.EnableNumericPrefix && numericPrefixPositions[i] {
 				paramRule.numericPrefixParamPositions[i] = true
 				paramRule.numericPrefixParamKinds[i] = ParamValueKind(param)
-				// The numeric-prefix capability is the stronger execute-time
-				// contract only when this position is selected by the
-				// decimal-aware common-type path. Do not also route that marker
-				// through the generic COM_STMT text-vs-numeric DOUBLE fallback;
-				// the two conversions have different result domains (notably for
-				// nested COALESCE). Marker-to-marker comparisons keep the DOUBLE
-				// path because they have no exact numeric peer.
-				if numericPrefixPositions[i] && preparedPlanHasStaticDecimalPeer(plan0, i) {
+				// A text comparison uses DOUBLE unless this marker has a
+				// decimal peer in its own expression. Check the same contexts
+				// as specialization, including comparisons nested under CASE.
+				if paramRule.numericComparisonTextParamPositions[i] &&
+					preparedPlanNeedsNumericPrefix(plan0, map[int]types.StringConversionKind{i: types.StringConversionString}) {
 					delete(paramRule.numericComparisonTextParamPositions, i)
 				}
 			}

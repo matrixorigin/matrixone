@@ -105,10 +105,20 @@ func HandleSyncLogTailReq(
 	req api.SyncLogTailReq,
 	canRetry bool,
 ) (resp api.SyncLogTailResp, closeCB func(), err error) {
-	db, err := c.GetDatabaseByID(req.Table.DbId)
+	if req.Table.Described && c.HasUnloadedTables() && !c.IsTableOpen(req.Table.DbId, req.Table.TbId) {
+		// A table with changes that are not in a finished checkpoint is open. So
+		// the checkpoints have everything, also if the table is opened now: later
+		// changes commit after the end of the request and are published.
+		start := types.BuildTS(req.CnHave.PhysicalTime, req.CnHave.LogicalTime)
+		end := types.BuildTS(req.CnWant.PhysicalTime, req.CnWant.LogicalTime)
+		resp.CkpLocation, _, err = ckpClient.CollectCheckpointsInRange(ctx, start, end)
+		return
+	}
+	db, err := c.OpenDatabase(ctx, req.Table.DbId)
 	if err != nil {
 		return
 	}
+	defer db.Unpin()
 	// The response is read from the newest state, so there is no older snapshot.
 	table, err := c.OpenTable(ctx, db, db.GetTenantID(), req.Table.TbName, req.Table.TbId, types.TS{})
 	if err != nil {

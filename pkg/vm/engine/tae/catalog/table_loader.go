@@ -130,6 +130,25 @@ func tableKeyPrefix(account uint32, names ...string) []byte {
 	return bytes.Clone(packer.Bytes())
 }
 
+// ID returns the ID of the table with the name in the snapshot of txn, or ExpectedEOB.
+func (l *TableLoader) ID(ctx context.Context, txn txnif.AsyncTxn, db *DBEntry, account uint32, name string) (id uint64, err error) {
+	tables, err := l.systemTable(db.catalog, pkgcatalog.MO_TABLES_ID)
+	if err != nil {
+		return 0, err
+	}
+	if err = l.Scan(ctx, tables, txn, pkgcatalog.SystemRelAttr_CPKey, tableKeyPrefix(account, db.GetName(), name),
+		func(rows *batch.BatchWithDeletes, row int) error {
+			id = replayFixed[uint64](replayBatch{rows, tables.GetLastestSchema(false)}, pkgcatalog.SystemRelAttr_ID, row)
+			return nil
+		}); err != nil {
+		return 0, err
+	}
+	if id == 0 {
+		return 0, moerr.GetOkExpectedEOB()
+	}
+	return id, nil
+}
+
 // Version returns the schema version of the table in the snapshot of txn, or
 // ExpectedEOB.
 func (l *TableLoader) Version(

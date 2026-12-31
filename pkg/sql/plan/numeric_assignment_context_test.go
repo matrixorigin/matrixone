@@ -1365,6 +1365,18 @@ func TestPreparedNumericContextHandlesMergedJoinStarColumns(t *testing.T) {
 		paramCount int
 	}{
 		{
+			name: "using follows left output order",
+			sql: "insert into constraint_test.emp (empno, sal) select * " +
+				"from (select 1 as a, ? + ? as v) x join (select 2 as v, 1 as a) y using (v, a)",
+			want: types.T_decimal64,
+		},
+		{
+			name: "using follows right output order",
+			sql: "insert into constraint_test.emp (empno, sal) select * " +
+				"from (select 2 as v, 1 as a) x right join (select 1 as a, ? + ? as v) y using (v, a)",
+			want: types.T_decimal64,
+		},
+		{
 			name: "using join unqualified star",
 			sql: "insert into constraint_test.emp (empno, sal) select * " +
 				"from (select 1 as a) x join (select 1 as a, ? + ? as v) y using (a)",

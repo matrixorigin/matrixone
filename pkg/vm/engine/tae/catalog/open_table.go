@@ -26,6 +26,7 @@ import (
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 // TableSource reads the definition and the objects of tables from storage.
@@ -35,8 +36,17 @@ type TableSource interface {
 	LoadTable(ctx context.Context, db *DBEntry, account uint32, name string, id uint64) (*TableEntry, error)
 	// TableVersion returns the schema version of a table in a snapshot.
 	TableVersion(ctx context.Context, db *DBEntry, account uint32, name string, id uint64, snapshot types.TS) (uint32, error)
+	// TableID returns the ID of the table with the name, or ExpectedEOB.
+	TableID(ctx context.Context, db *DBEntry, account uint32, name string) (uint64, error)
 	// TableIDs returns the IDs of all tables.
 	TableIDs(ctx context.Context) (*roaring64.Bitmap, error)
+	// LoadDatabase builds the entry of a database and does not add it to the
+	// catalog. A database that does not exist is ExpectedEOB.
+	LoadDatabase(ctx context.Context, id uint64) (*DBEntry, error)
+	// DatabaseID returns the ID of the database with the name, or ExpectedEOB.
+	DatabaseID(ctx context.Context, account uint32, name string) (uint64, error)
+	// Databases returns the IDs of all databases with their accounts.
+	Databases(ctx context.Context) (map[uint64]uint32, error)
 }
 
 type tableOpener struct {
@@ -47,12 +57,38 @@ type tableOpener struct {
 	unloading sync.RWMutex
 	unloaded  atomic.Bool
 
+	// dmlPrepares has the latestKnownDMLPrepare of unloaded tables, the only
+	// value of an entry that is not in a checkpoint. Tables share the slots, so
+	// it can be too late. Then a reset of AUTO_INCREMENT retries once more.
+	dmlPrepares struct {
+		sync.Mutex
+		slots [4096]types.TS
+	}
+
 	// A load serves all callers that wait for it, so no caller owns it. It
 	// belongs to the catalog, and ends when it is done or in StopLoading.
 	ctx     context.Context
 	stop    context.CancelCauseFunc
 	mu      sync.Mutex // orders running.Add before running.Wait
 	running sync.WaitGroup
+}
+
+func (o *tableOpener) rememberDML(table *TableEntry) {
+	ts := table.GetLatestKnownDMLPrepare()
+	o.dmlPrepares.Lock()
+	defer o.dmlPrepares.Unlock()
+	if slot := &o.dmlPrepares.slots[table.ID%uint64(len(o.dmlPrepares.slots))]; slot.LT(&ts) {
+		*slot = ts
+	}
+}
+
+func (o *tableOpener) recallDML(table *TableEntry) {
+	o.dmlPrepares.Lock()
+	ts := o.dmlPrepares.slots[table.ID%uint64(len(o.dmlPrepares.slots))]
+	o.dmlPrepares.Unlock()
+	if !ts.IsEmpty() {
+		table.RecordKnownDMLPrepare(ts)
+	}
 }
 
 // ErrCatalogClosed is returned for tables that are not open after StopLoading.
@@ -95,28 +131,18 @@ func (o *tableOpener) load(f func(ctx context.Context) error) error {
 	return err
 }
 
-// unloadedTable is the number of pins of an entry that is not in the catalog
-// any more. Such an entry cannot be pinned again.
-const unloadedTable = -1
-
-// tryPin keeps the entry in the catalog until Unpin. It returns false if the
-// entry was unloaded.
-func (entry *TableEntry) tryPin() bool {
-	for {
-		pins := entry.pins.Load()
-		if pins == unloadedTable {
-			return false
-		}
-		if entry.pins.CompareAndSwap(pins, pins+1) {
-			return true
-		}
+// loadOnce runs f as work of the catalog, once for all callers that use the same
+// key at the same time. It returns the cause of ctx if ctx ends first.
+func (o *tableOpener) loadOnce(ctx context.Context, key string, f func(ctx context.Context) error) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
-}
-
-// Unpin releases one pin.
-func (entry *TableEntry) Unpin() {
-	if entry.pins.Add(-1) < 0 {
-		panic("table " + strconv.FormatUint(entry.ID, 10) + " is unpinned more often than pinned")
+	load := o.loads.DoChan(key, func() (any, error) { return nil, o.load(f) })
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case result := <-load:
+		return result.Err
 	}
 }
 
@@ -134,7 +160,7 @@ func (e *DBEntry) PinTable(id uint64) (*TableEntry, error) {
 }
 
 // OpenTable returns the entry of a table with a pin, and loads it if it is not
-// in the catalog. The name only makes the load faster and can be empty.
+// in the catalog. The caller must have a pin of the database. The name only makes the load faster and can be empty.
 //
 // A loaded entry has only the newest schema. If the snapshot is older than the
 // load, OpenTable checks that the schema is the same in that snapshot, and
@@ -160,29 +186,26 @@ func (catalog *Catalog) OpenTable(
 		if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) || catalog.opener.source == nil {
 			return nil, err
 		}
-		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
-		}
-		load := catalog.opener.loads.DoChan(strconv.FormatUint(id, 10), func() (any, error) {
-			if table, err := db.PinTable(id); err == nil {
-				table.Unpin()
-				return nil, nil
+		if err = catalog.opener.loadOnce(ctx, strconv.FormatUint(id, 10), func(ctx context.Context) error {
+			if _, err := db.GetTableEntryByID(id); err == nil {
+				return nil
 			}
-			return nil, catalog.opener.load(func(ctx context.Context) error {
-				table, err := catalog.opener.source.LoadTable(ctx, db, account, name, id)
-				if err != nil {
-					return err
-				}
-				return db.publishLoadedTable(table)
-			})
-		})
-		select {
-		case <-ctx.Done():
-			return nil, context.Cause(ctx)
-		case result := <-load:
-			if result.Err != nil {
-				return nil, result.Err
+			// The load can go on after its callers have released their pins.
+			if !db.tryPin() {
+				return moerr.NewInternalErrorf(ctx, "database %d was unloaded", db.ID)
 			}
+			defer db.Unpin()
+			table, err := catalog.opener.source.LoadTable(ctx, db, account, name, id)
+			if err != nil {
+				return err
+			}
+			// The entry is there already if a try to unload it was given up.
+			if err = db.publishLoadedTable(table); moerr.IsMoErrCode(err, moerr.OkExpectedDup) {
+				return nil
+			}
+			return err
+		}); err != nil {
+			return nil, err
 		}
 	}
 }
@@ -220,6 +243,7 @@ func (entry *TableEntry) oldestSchema() (schema *Schema) {
 }
 
 func (e *DBEntry) publishLoadedTable(table *TableEntry) error {
+	e.catalog.opener.recallDML(table)
 	e.Lock()
 	err := e.AddEntryLocked(table, nil, true)
 	e.Unlock()
@@ -239,18 +263,19 @@ func (catalog *Catalog) KeepTables() (release func()) {
 	return catalog.opener.unloading.RUnlock
 }
 
-// HasUnloadedTables tells if tables were unloaded since the start. Then a visit
-// of the catalog does not see all tables.
+// HasUnloadedTables tells if tables or databases were unloaded since the start.
+// Then a visit of the catalog does not see all tables.
 func (catalog *Catalog) HasUnloadedTables() bool {
 	return catalog.opener.unloaded.Load()
 }
 
-// TableLookup tells which tables exist, open or not. It is for work on many
-// tables: it reads the IDs of all tables once, when the first one is not open.
-// It must be used only for tables that were created before it.
+// TableLookup tells which tables and databases exist, open or not. It is for work
+// on many of them: it reads the IDs of all once, when the first one is not open.
+// It must be used only for those that were created before it.
 type TableLookup struct {
-	catalog *Catalog
-	ids     *roaring64.Bitmap
+	catalog   *Catalog
+	ids       *roaring64.Bitmap
+	databases map[uint64]uint32
 }
 
 func (catalog *Catalog) NewTableLookup() *TableLookup {
@@ -259,12 +284,17 @@ func (catalog *Catalog) NewTableLookup() *TableLookup {
 
 // Get returns the entry of the table if it is open. An open table may be dropped.
 // If it is not open, exists tells if there is such a table.
-func (l *TableLookup) Get(ctx context.Context, db *DBEntry, id uint64) (table *TableEntry, exists bool, err error) {
-	if table, err = db.GetTableEntryByID(id); err == nil {
-		return table, true, nil
-	}
-	if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+func (l *TableLookup) Get(ctx context.Context, dbID, id uint64) (table *TableEntry, exists bool, err error) {
+	if _, exists, err = l.Account(ctx, dbID); err != nil || !exists {
 		return nil, false, err
+	}
+	if db, err := l.catalog.GetDatabaseByID(dbID); err == nil {
+		if table, err = db.GetTableEntryByID(id); err == nil {
+			return table, true, nil
+		}
+		if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			return nil, false, err
+		}
 	}
 	// Without unloading, all tables are open.
 	if !l.catalog.HasUnloadedTables() {
@@ -278,23 +308,145 @@ func (l *TableLookup) Get(ctx context.Context, db *DBEntry, id uint64) (table *T
 	return nil, l.ids.Contains(id), nil
 }
 
+// Account returns the account of a database. An open database may be dropped.
+func (l *TableLookup) Account(ctx context.Context, dbID uint64) (account uint32, exists bool, err error) {
+	if db, err := l.catalog.GetDatabaseByID(dbID); err == nil {
+		return db.GetTenantID(), true, nil
+	}
+	if !l.catalog.HasUnloadedTables() {
+		return 0, false, nil
+	}
+	if l.databases == nil {
+		if l.databases, err = l.catalog.opener.source.Databases(ctx); err != nil {
+			return 0, false, err
+		}
+	}
+	account, exists = l.databases[dbID]
+	return account, exists, nil
+}
+
+// IsTableOpen tells if the catalog has the entry of the table. It does not load it.
+func (catalog *Catalog) IsTableOpen(databaseID, id uint64) bool {
+	db, err := catalog.GetDatabaseByID(databaseID)
+	if err != nil {
+		return false
+	}
+	_, err = db.GetTableEntryByID(id)
+	return err == nil
+}
+
+// OpenTableByName is OpenTable for a table that is known by its name.
+func (catalog *Catalog) OpenTableByName(
+	ctx context.Context, db *DBEntry, account uint32, name string, snapshot types.TS,
+) (*TableEntry, error) {
+	if catalog.opener.source == nil {
+		return nil, moerr.GetOkExpectedEOB()
+	}
+	id, err := catalog.opener.source.TableID(ctx, db, account, name)
+	if err != nil {
+		return nil, err
+	}
+	return catalog.OpenTable(ctx, db, account, name, id, snapshot)
+}
+
+// CanUnload is false for tables that are pinned or always open, and for tables
+// with changes that are not in mo_tables.
+func (entry *TableEntry) CanUnload() bool {
+	if entry.db.isSys && entry.ID <= pkgcatalog.MO_RESERVED_MAX || entry.pins.Load() != 0 {
+		return false
+	}
+	entry.RLock()
+	defer entry.RUnlock()
+	return entry.GetLatestNodeLocked().IsCommitted() && !entry.HasDropCommittedLocked()
+}
+
+// MergeIdle tells if the merge scheduler checked the table after its last change.
+func (entry *TableEntry) MergeIdle() bool { return entry.mergeIdle.Load() }
+
+// UnloadStats is the result of UnloadTables.
+type UnloadStats struct {
+	Unloaded, Freed int
+	Changed         int // not unloaded: changes that are not in a checkpoint
+	Unchecked       int // not unloaded: the merge scheduler must check them first
+}
+
+// UnloadTables removes entries of the candidates from the catalog, but not the
+// tables, until their estimated memory is at least size. Not all candidates can be
+// unloaded. The caller must have cleared the used mark of the candidates before
+// this call.
+//
+// changed is called once and returns all tables with a change that is not in a
+// finished checkpoint, or nil if that is not known. A transaction has a pin until
+// its change is in the logtail. So a change that this tree misses belongs to a
+// transaction that still has its pin, or that has set the used mark since.
+func (catalog *Catalog) UnloadTables(candidates []*TableEntry, size int, changed func() *model.Tree) (stats UnloadStats) {
+	opener, notifier := &catalog.opener, catalog.getMergeNotifier()
+	if !opener.unloading.TryLock() {
+		return
+	}
+	defer opener.unloading.Unlock()
+	tree := changed()
+	if tree == nil {
+		return
+	}
+	for _, table := range candidates {
+		if stats.Freed >= size {
+			break
+		}
+		if tree.HasTable(table.ID) || !table.CanUnload() || table.hasUnresolvedDML() {
+			stats.Changed++
+			continue
+		}
+		if notifier != nil && !table.mergeIdle.Load() {
+			// It has changes that were not checked for merges.
+			notifier.OnTableNeedsCheck(ToMergeTable(table))
+			stats.Unchecked++
+			continue
+		}
+		tableSize := table.MemorySize()
+		if table.db.unloadTable(table, func() bool {
+			return !table.used.Load() && (notifier == nil || table.mergeIdle.Load())
+		}) {
+			stats.Unloaded++
+			stats.Freed += tableSize
+		}
+	}
+	return
+}
+
 // UnloadTable removes the entry of a table from the catalog, but not the table.
 // It returns false if the table is pinned or always open. The caller must know
 // that everything in the entry is also in finished checkpoints.
 func (e *DBEntry) UnloadTable(table *TableEntry) bool {
+	e.catalog.opener.unloading.Lock()
+	defer e.catalog.opener.unloading.Unlock()
+	return e.unloadTable(table, func() bool { return true })
+}
+
+// unloadTable asks ok when no one can take a pin any more.
+func (e *DBEntry) unloadTable(table *TableEntry, ok func() bool) bool {
 	if e.isSys && table.ID <= pkgcatalog.MO_RESERVED_MAX {
 		return false
 	}
-	e.catalog.opener.unloading.Lock()
-	defer e.catalog.opener.unloading.Unlock()
-	e.Lock()
-	defer e.Unlock()
-	node := e.entries[table.ID]
-	if node == nil || node.GetPayload() != table || !table.pins.CompareAndSwap(0, unloadedTable) {
-		return false
+	removed := func() bool {
+		e.Lock()
+		defer e.Unlock()
+		node := e.entries[table.ID]
+		if node == nil || node.GetPayload() != table || !ok() || !table.pins.CompareAndSwap(0, unloadedEntry) {
+			return false
+		}
+		if !ok() {
+			table.pins.Store(0)
+			return false
+		}
+		e.catalog.opener.rememberDML(table)
+		// Set this first: who does not find the entry must know that it may exist.
+		e.catalog.opener.unloaded.Store(true)
+		e.removeEntryLocked(table, node)
+		return true
+	}()
+	if notifier := e.catalog.getMergeNotifier(); removed && notifier != nil {
+		notifier.OnUnloadTable(ToMergeTable(table))
 	}
-	// Set this first: who does not find the entry must know that it may exist.
-	e.catalog.opener.unloaded.Store(true)
-	e.removeEntryLocked(table, node)
-	return true
+	return removed
 }

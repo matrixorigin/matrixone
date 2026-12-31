@@ -33,10 +33,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 )
 
-// moTablesRow is a create or a drop of the table with this ID at this time.
+// moTablesRow is a create or a drop of the table with this ID at this time. A drop
+// has the row that it deletes.
 type moTablesRow struct {
 	tid uint64
 	ts  int64
+	row types.Rowid
 }
 
 // moTablesObject is an appendable object of mo_tables.
@@ -51,6 +53,14 @@ type moTablesTest struct {
 	fs fileservice.FileService
 	mp *mpool.MPool
 	sm *SnapshotMeta
+	// live has the tables that are not dropped at the end of the last checkpoint.
+	live []liveTable
+}
+
+// deleteOf returns the delete of a row of a data object.
+func (o moTablesObject) deleteOf(row uint32, tid uint64, ts int64) moTablesRow {
+	block := objectio.NewBlockidWithObjectID(o.stats.ObjectName().ObjectId(), 0)
+	return moTablesRow{tid: tid, ts: ts, row: types.NewRowid(&block, row)}
 }
 
 func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow) moTablesObject {
@@ -78,7 +88,7 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 			var value any
 			switch {
 			case kind == ckputil.ObjectType_Tombstone && i == 0:
-				value = types.Rowid{}
+				value = row.row
 			case kind == ckputil.ObjectType_Tombstone, i == catalog.MO_TABLES_CPKEY_IDX:
 				value = packer.Bytes()
 			case i == catalog.MO_TABLES_REL_ID_IDX:
@@ -139,12 +149,27 @@ func (m *moTablesTest) scan(start, end int64, objects ...moTablesObject) {
 }
 
 // protected tells if GC keeps the files of the table for a snapshot of its account.
-func (m *moTablesTest) protected(tid uint64, snapshot int64) bool {
-	snapshots := NewSnapshotInfo()
+// Like a GC run, it forgets the dropped tables that nothing protects.
+func (m *moTablesTest) protected(end int64, tid uint64, snapshot int64) bool {
+	snapshots, calls := NewSnapshotInfo(), 0
 	snapshots.account[1] = []types.TS{types.BuildTS(snapshot, 0)}
-	require.NoError(m.t, m.sm.MergeTableInfo(snapshots, NewPitrInfo()))
-	tables, _ := m.sm.AccountToTableSnapshots(snapshots, NewPitrInfo())
-	return len(tables[tid]) > 0
+	tables := m.sm.TableSnapshots(snapshots, NewPitrInfo(), scanOf(m.t, &calls, m.live...))
+	found, _, err := tables.Get(m.t.Context(), 100, tid)
+	require.NoError(m.t, err)
+	require.NoError(m.t, tables.PruneDroppedTables(m.t.Context(), types.BuildTS(end, 0)))
+	return len(found) > 0
+}
+
+func (m *moTablesTest) dropAt(tid uint64) types.TS {
+	ts, _ := m.sm.GetTableDropAt(tid)
+	return ts
+}
+
+func (m *moTablesTest) setLive(tids ...uint64) {
+	m.live = nil
+	for _, tid := range tids {
+		m.live = append(m.live, liveTable{id: tid, db: 100, account: 1, name: fmt.Sprintf("t%d", tid)})
+	}
 }
 
 func newMoTablesTest(t *testing.T) *moTablesTest {
@@ -156,64 +181,72 @@ func newMoTablesTest(t *testing.T) *moTablesTest {
 
 // The objects of mo_tables are flushed late: they are open for the whole second
 // checkpoint, so only the first and the third have them. GC must know in time which
-// tables were created and dropped. Otherwise it deletes files of a table that a
-// snapshot has.
+// tables were dropped. Otherwise it deletes files of a table that a snapshot has.
 func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
-	m := newMoTablesTest(t)
-	objects := []moTablesObject{
-		m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{1001, 5}, moTablesRow{1002, 13}, moTablesRow{1003, 14}, moTablesRow{1004, 24}),
-		m.object(ckputil.ObjectType_Tombstone, 8, 25, moTablesRow{1009, 8}, moTablesRow{1002, 17}, moTablesRow{1001, 18}, moTablesRow{1004, 25}),
-	}
-	dropAt := func(tid uint64) types.TS {
-		require.Contains(t, m.sm.tableIDIndex, tid)
-		return m.sm.tableIDIndex[tid].deleteAt
-	}
-	m.scan(1, 10, objects...)
-	// The later drops do not count yet: a snapshot of that time is not known.
-	require.Equal(t, types.TS{}, dropAt(1001))
-	require.True(t, m.protected(1001, 9))
+	for _, restart := range []bool{false, true} {
+		m := newMoTablesTest(t)
+		data := m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{tid: 1001, ts: 5}, moTablesRow{tid: 1002, ts: 13}, moTablesRow{tid: 1003, ts: 14})
+		objects := []moTablesObject{data, m.object(ckputil.ObjectType_Tombstone, 8, 25, data.deleteOf(1, 1002, 17), data.deleteOf(0, 1001, 18))}
+		scan := func(start, end int64) {
+			m.scan(start, end, objects...)
+			if restart {
+				file := fmt.Sprintf("gc/tables%d", end)
+				_, err := m.sm.SaveTableInfo(file, m.fs)
+				require.NoError(t, err)
+				m.sm = NewSnapshotMeta()
+				require.NoError(t, m.sm.ReadTableInfo(t.Context(), file, m.fs))
+			}
+		}
+		scan(1, 10)
+		m.setLive(1001)
+		// The later drops are kept: a snapshot of that time is not known yet.
+		require.True(t, m.protected(10, 1001, 9))
+		require.Equal(t, types.BuildTS(18, 0), m.dropAt(1001))
 
-	m.scan(11, 20, objects...)
-	require.Equal(t, types.BuildTS(18, 0), dropAt(1001))
-	require.Equal(t, types.BuildTS(17, 0), dropAt(1002))
-	require.Equal(t, types.TS{}, dropAt(1003))
-	require.True(t, m.protected(1001, 15))
-	require.True(t, m.protected(1002, 15))
-	require.True(t, m.protected(1003, 15))
-	// After the snapshot is dropped, only the live tables are left.
-	require.False(t, m.protected(1002, 19))
-	require.NotContains(t, m.sm.tableIDIndex, uint64(1001))
-	require.NotContains(t, m.sm.tableIDIndex, uint64(1002))
+		scan(11, 20)
+		m.setLive(1003)
+		require.True(t, m.protected(20, 1001, 15))
+		require.True(t, m.protected(20, 1002, 15))
+		require.True(t, m.protected(20, 1003, 15))
+		require.Equal(t, types.BuildTS(18, 0), m.dropAt(1001))
+		require.Equal(t, types.BuildTS(17, 0), m.dropAt(1002))
+		// After the snapshot is dropped, only the live table is left.
+		m.protected(20, 1002, 19)
+		require.False(t, m.protected(20, 1001, 19))
+		require.False(t, m.protected(20, 1002, 19))
+		require.True(t, m.protected(20, 1003, 19))
 
-	// The objects are in the third checkpoint, but no row counts twice.
-	m.scan(21, 30, objects...)
-	require.NotContains(t, m.sm.tableIDIndex, uint64(1001))
-	require.NotContains(t, m.sm.tableIDIndex, uint64(1002))
-	require.Equal(t, types.TS{}, dropAt(1003))
-	// A tombstone at the time an object is dropped was only moved by the flush.
-	require.Equal(t, types.TS{}, dropAt(1004))
-	require.Empty(t, m.sm.openObjects)
-	require.Empty(t, m.sm.laterDrops)
+		// The objects are in the third checkpoint, but no row counts twice.
+		scan(21, 30)
+		m.protected(30, 1003, 26)
+		require.Empty(t, m.sm.tableIDIndex)
+	}
 }
 
-// If GC restarts while the objects are open, it may keep the files of a dropped
-// table, but it must not take a live table as dropped.
-func TestTablesOfOpenObjectAfterRestart(t *testing.T) {
+// ALTER deletes the row of a table and writes a new one. If the new row was in an
+// earlier checkpoint than the delete, or if a flush moved the delete, the table looks
+// dropped. But it is live, and a table of snapshots must keep its objects.
+func TestLiveTableThatLooksDropped(t *testing.T) {
 	m := newMoTablesTest(t)
-	objects := []moTablesObject{
-		m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{1001, 5}, moTablesRow{1002, 13}, moTablesRow{1003, 24}),
-		m.object(ckputil.ObjectType_Tombstone, 8, 25, moTablesRow{1009, 8}, moTablesRow{1002, 17}),
-	}
-	m.scan(1, 10, objects...)
-	const file = "gc/tables"
-	_, err := m.sm.SaveTableInfo(file, m.fs)
-	require.NoError(t, err)
-	m.sm = NewSnapshotMeta()
-	require.NoError(t, m.sm.ReadTableInfo(t.Context(), file, m.fs))
-	m.scan(11, 20, objects...)
-	require.True(t, m.protected(1002, 15))
-	m.scan(21, 30, objects...)
-	for _, tid := range []uint64{1001, 1002, 1003} {
-		require.True(t, m.protected(tid, 26), tid)
-	}
+	m.sm.snapshotTableIDs[1002] = struct{}{}
+	m.sm.objects[1002] = map[objectio.Segmentid]*objectInfo{{}: {}}
+	data := m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{tid: 1001, ts: 5}, moTablesRow{tid: 1002, ts: 6},
+		moTablesRow{tid: 1001, ts: 12}, moTablesRow{tid: 1002, ts: 12})
+	drops := m.object(ckputil.ObjectType_Tombstone, 11, 25, data.deleteOf(0, 1001, 12), data.deleteOf(1, 1002, 12), data.deleteOf(1, 1002, 13))
+	m.setLive(1001, 1002)
+	m.scan(1, 10, data, drops)
+	m.scan(11, 20, data, drops)
+	require.Equal(t, types.BuildTS(12, 0), m.dropAt(1001))
+	require.Equal(t, types.BuildTS(13, 0), m.dropAt(1002))
+
+	// Also without any snapshot.
+	calls := 0
+	require.NoError(t, m.sm.TableSnapshots(NewSnapshotInfo(), NewPitrInfo(), scanOf(t, &calls, m.live...)).
+		PruneDroppedTables(t.Context(), types.BuildTS(20, 0)))
+	require.Equal(t, 1, calls)
+	require.NotContains(t, m.sm.tableIDIndex, uint64(1001))
+	require.Contains(t, m.sm.tableIDIndex, uint64(1002))
+	require.Equal(t, types.TS{}, m.dropAt(1002))
+	require.Contains(t, m.sm.objects, uint64(1002))
+	require.True(t, m.protected(20, 1001, 19))
 }

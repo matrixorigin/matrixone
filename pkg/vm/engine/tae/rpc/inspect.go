@@ -544,9 +544,6 @@ type storageUsageHistoryArg struct {
 		tStart, tEnd time.Time
 		accounts     map[uint64]struct{}
 	}
-
-	transfer        bool
-	eliminateErrors bool
 }
 
 func (c *storageUsageHistoryArg) PrepareCommand() *cobra.Command {
@@ -560,8 +557,6 @@ func (c *storageUsageHistoryArg) PrepareCommand() *cobra.Command {
 	storageUsageCmd.Flags().StringP("trace", "t", "", "format: -time time range or -acc account id list")
 	// storage usage details in ckp
 	storageUsageCmd.Flags().StringP("detail", "d", "", "format: accId{.dbName{.tableName}}")
-	storageUsageCmd.Flags().StringP("transfer", "f", "", "format: *")
-	storageUsageCmd.Flags().StringP("eliminate_errors", "e", "", "format: *")
 	return storageUsageCmd
 }
 
@@ -594,24 +589,6 @@ func (c *storageUsageHistoryArg) FromCommand(cmd *cobra.Command) (err error) {
 		}{tStart: start, tEnd: end, accounts: accs}
 	}
 
-	expr, _ = cmd.Flags().GetString("transfer")
-	if expr != "" {
-		if expr == "*" {
-			c.transfer = true
-		} else {
-			return moerr.NewInvalidArgNoCtx(expr, "`storage_usage -f *` expected")
-		}
-	}
-
-	expr, _ = cmd.Flags().GetString("eliminate_errors")
-	if expr != "" {
-		if expr == "*" {
-			c.eliminateErrors = true
-		} else {
-			return moerr.NewInvalidArgNoCtx(expr, "`storage_usage -e *` expected")
-		}
-	}
-
 	return nil
 }
 
@@ -620,10 +597,6 @@ func (c *storageUsageHistoryArg) Run() (err error) {
 		return storageUsageDetails(c)
 	} else if c.trace != nil {
 		return storageTrace(c)
-	} else if c.transfer {
-		return storageUsageTransfer(c)
-	} else if c.eliminateErrors {
-		return storageUsageEliminateErrors(c)
 	}
 	return moerr.NewInvalidArgNoCtx("", c.ctx.args)
 }
@@ -1092,28 +1065,6 @@ func storageTrace(c *storageUsageHistoryArg) (err error) {
 	b.WriteString("\n")
 
 	c.ctx.resp.Payload = b.Bytes()
-
-	return nil
-}
-
-func storageUsageTransfer(c *storageUsageHistoryArg) (err error) {
-	cnt, size, err := logtail.CorrectUsageWrongPlacement(c.ctx.db.Catalog)
-	if err != nil {
-		return err
-	}
-
-	c.ctx.out.Write([]byte(fmt.Sprintf("transferred %d tbl, %f mb; ", cnt, size)))
-	return
-}
-
-func storageUsageEliminateErrors(c *storageUsageHistoryArg) (err error) {
-	entries := c.ctx.db.BGCheckpointRunner.GetAllCheckpoints()
-	if len(entries) == 0 {
-		return moerr.NewNotSupportedNoCtx("please execute this cmd after at least one checkpoint has been generated")
-	}
-	// end := entries[len(entries)-1].GetEnd()
-	// cnt := logtail.EliminateErrorsOnCache(c.ctx.db.Catalog, end)
-	// c.ctx.out.Write([]byte(fmt.Sprintf("%d tables backed to the track. ", cnt)))
 
 	return nil
 }

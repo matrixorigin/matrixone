@@ -1559,10 +1559,8 @@ func (builder *QueryBuilder) validateModernUpdateParentRowClosure(
 		if parentCol == nil {
 			return moerr.NewInternalError(builder.GetContext(), "invalid parent foreign key action columns")
 		}
-		if parentCol.Typ.Id != childCol.Typ.Id ||
-			parentCol.Typ.Width != childCol.Typ.Width ||
-			parentCol.Typ.Scale != childCol.Typ.Scale ||
-			parentCol.Typ.Enumvalues != childCol.Typ.Enumvalues {
+		if !sameUpdateCascadePhysicalType(parentCol.Typ, childCol.Typ) &&
+			!canCastUpdateCascadeVarcharWidth(parentCol.Typ, childCol.Typ) {
 			return builder.newUnsupportedUpdateParentRowClosureError()
 		}
 	}
@@ -1575,6 +1573,44 @@ func (builder *QueryBuilder) validateModernUpdateParentRowClosure(
 		}
 	}
 	return nil
+}
+
+// Keep the original exact physical-type gate for unaffected FK domains.
+func sameUpdateCascadePhysicalType(parent, child plan.Type) bool {
+	return parent.Id == child.Id && parent.Width == child.Width &&
+		parent.Scale == child.Scale && parent.Enumvalues == child.Enumvalues
+}
+
+// A declared VARCHAR domain may be stored as a short RuneX column or as
+// VARCHAR. Use the declared domain for the admission check while assigning
+// into the actual child storage type. Only a width/storage change within the
+// same character domain is admitted; other FK type mismatches remain guarded.
+func canCastUpdateCascadeVarcharWidth(parent, child plan.Type) bool {
+	if sameUpdateCascadePhysicalType(parent, child) || parent.Enumvalues != child.Enumvalues ||
+		parent.Charset != child.Charset || parent.CollationVersion != child.CollationVersion {
+		return false
+	}
+	for _, typ := range []plan.Type{parent, child} {
+		oid := types.T(typ.Id)
+		if oid != types.T_varchar && !oid.IsRune() {
+			return false
+		}
+		if oid.IsRune() && (oid.RuneLen() != int(typ.Width) || typ.Scale != types.RuneKindVarchar) {
+			return false
+		}
+	}
+	p, err := types.TypeFromPlan(parent)
+	if err != nil {
+		return false
+	}
+	c, err := types.TypeFromPlan(child)
+	if err != nil {
+		return false
+	}
+	p, c = p.DeclaredType(), c.DeclaredType()
+	return p.Oid == types.T_varchar && c.Oid == types.T_varchar &&
+		p.Width > 0 && c.Width > 0 && p.Width <= types.MaxVarcharLen && c.Width <= types.MaxVarcharLen &&
+		p.Scale == c.Scale
 }
 
 func (builder *QueryBuilder) recomputeForeignKeyFunctionalColumns(
@@ -1690,9 +1726,9 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 			NodeType: plan.Node_FILTER, Children: []int32{parentNodeID}, FilterList: []*plan.Expr{filter},
 		}, bindCtx)
 	}
-	parentColIDToName := make(map[uint64]string, len(parentTableDef.Cols))
+	parentCols := make(map[uint64]*plan.ColDef, len(parentTableDef.Cols))
 	for _, col := range parentTableDef.Cols {
-		parentColIDToName[col.ColId] = col.Name
+		parentCols[col.ColId] = col
 	}
 
 	uniqueReference, err := updateParentReferenceIsUnique(
@@ -1719,7 +1755,11 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 	joinPreds := make([]*plan.Expr, len(affectedFK.fk.Cols))
 	newChildExprs := make(map[int32]*plan.Expr, len(affectedFK.fk.Cols))
 	for i, childColID := range affectedFK.fk.Cols {
-		parentColName := parentColIDToName[affectedFK.fk.ForeignCols[i]]
+		parentCol := parentCols[affectedFK.fk.ForeignCols[i]]
+		if parentCol == nil {
+			return moerr.NewInternalError(builder.GetContext(), "invalid parent foreign key action columns")
+		}
+		parentColName := parentCol.Name
 		oldParentPos := oldColName2Idx[parentAlias+"."+parentColName]
 		newParentPos := oldParentPos
 		if pos, ok := newColName2Idx[parentAlias+"."+parentColName]; ok {
@@ -1750,7 +1790,20 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 
 		switch affectedFK.fk.OnUpdate {
 		case plan.ForeignKeyDef_CASCADE:
-			newChildExprs[childPos] = GetColExpr(childTableDef.Cols[childPos].Typ, sourceTag, newParentPos)
+			childType := childTableDef.Cols[childPos].Typ
+			parentType := parentCol.Typ
+			if canCastUpdateCascadeVarcharWidth(parentType, childType) {
+				// Reference the actual parent image, not a ColRef relabeled
+				// as the child type. A strict conversion prevents narrowing
+				// from silently truncating a key, even in non-strict SQL mode.
+				parentValue := GetColExpr(parentNode.ProjectList[newParentPos].Typ, sourceTag, newParentPos)
+				newChildExprs[childPos], err = forceAssignmentCastExprWithName(builder.GetContext(), parentValue, childType, "cast_strict")
+				if err != nil {
+					return err
+				}
+			} else {
+				newChildExprs[childPos] = GetColExpr(childType, sourceTag, newParentPos)
+			}
 		case plan.ForeignKeyDef_SET_NULL:
 			col := childTableDef.Cols[childPos]
 			if col.Default != nil && !col.Default.NullAbility {
