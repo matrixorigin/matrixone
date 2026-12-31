@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lookupjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/productl2"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
@@ -218,6 +219,8 @@ type Scope struct {
 	DataSource *Source
 	// PreScopes contains children of this scope will inherit and execute.
 	PreScopes []*Scope
+	// A local full build requested only if the recursive lookup switches.
+	lookupBuild *lookupjoin.LookupJoin
 	// LazyPreScopes makes a UNION ALL merge scope start its branch scopes in
 	// order. The union operator activates the next branch only after the current
 	// branch receiver is exhausted, so an outer LIMIT can leave later branches
@@ -452,6 +455,8 @@ type Compile struct {
 	materializedSinkScanNodes map[int32][]int32
 	sequencePublications      map[int32]bool
 	joinRequirements          *joinRequirements
+	replaceSource             *materialized.Source
+	replaceInput              *replaceInput
 	materializedSources       map[int32]*materialized.Source
 	// productL2IgnoredOf holds, by product_l2 join node, how it treats the rows its IVF-FLAT index
 	// cannot store.

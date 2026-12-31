@@ -41,7 +41,6 @@ import (
 	"testing"
 
 	commonruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -49,90 +48,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
-	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
 )
-
-// issue26796TableSpec names one fixture table registered as created in the
-// transaction.
-type issue26796TableSpec struct {
-	id   uint64
-	name string
-}
-
-// newIssue26796TxnWithTables is the single-table fixture extended to
-// registered tables: write-time primary-key resolution needs each table
-// registered in tableOps the way the fixture registers its one table.
-func newIssue26796TxnWithTables(t testing.TB, specs ...issue26796TableSpec) (*Transaction, *fileservice.Pool[*types.Packer]) {
-	t.Helper()
-	packerPool := fileservice.NewPool(
-		4,
-		func() *types.Packer { return types.NewPacker() },
-		func(packer *types.Packer) { packer.Reset() },
-		func(packer *types.Packer) { packer.Close() },
-	)
-	proc := testutil.NewProc(t)
-	txn := &Transaction{
-		proc:            proc,
-		engine:          &Engine{packerPool: packerPool},
-		tableOps:        newTableOps(),
-		databaseOps:     newDbOps(),
-		deletedBlocks:   &deletedBlocks{},
-		batchSelectList: make(map[*batch.Batch][]int64),
-	}
-	op := newWriteTxnOperatorForTest(t, txn)
-	txn.op = op
-
-	db := &txnDatabase{
-		op:           op,
-		databaseId:   issue26796DBID,
-		databaseName: issue26796DB,
-	}
-	txn.databaseOps.addCreateDatabase(genDatabaseKey(1, issue26796DB), 0, db)
-	for _, spec := range specs {
-		txn.tableOps.addCreateTable(
-			genTableKey(1, spec.name, issue26796DBID, issue26796DB),
-			0,
-			&txnTable{
-				accountId: 1,
-				tableId:   spec.id,
-				tableName: spec.name,
-				db:        db,
-				tableDef:  issue26796TableDef(),
-			},
-		)
-	}
-	return txn, packerPool
-}
-
-// issue26796InsertBatchInto appends one multi-row insert entry for a named
-// fixture table; values mirror the primary keys.
-func issue26796InsertBatchInto(
-	t *testing.T,
-	txn *Transaction,
-	tableID uint64,
-	tableName string,
-	pks ...int64,
-) {
-	t.Helper()
-	bat := batch.NewWithSize(2)
-	batAttrs := []string{issue26796PKName, "value"}
-	bat.SetVector(0, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
-	bat.SetVector(1, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
-	for _, pk := range pks {
-		require.NoError(t, vector.AppendFixed(bat.GetVector(0), pk, false, txn.proc.Mp()))
-		require.NoError(t, vector.AppendFixed(bat.GetVector(1), pk, false, txn.proc.Mp()))
-	}
-	bat.SetRowCount(len(pks))
-	_, err := txn.WriteBatch(
-		INSERT, "", 1, issue26796DBID, tableID,
-		issue26796DB, tableName, bat, batAttrs, DNStore{},
-	)
-	require.NoError(t, err)
-}
 
 // TestIssue26796TeardownClearsKeyIndexesWithDebugAccounting proves that
 // transaction teardown — commit finalization and rollback — invalidates each

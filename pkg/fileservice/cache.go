@@ -337,6 +337,10 @@ func ServiceMetricScope(serviceType, nodeUUID string) string {
 	return serviceType + "/" + nodeUUID
 }
 
+// CacheCallbacks are short-lived notifications. Callbacks must not call
+// into the file service or its caches, or wait for other I/O. Queue work
+// elsewhere. Data is borrowed for the duration of each callback. A concurrent
+// replacement may return before its PostSet runs and is skipped if superseded.
 type CacheCallbacks struct {
 	PostGet   []CacheCallbackFunc
 	PostSet   []CacheCallbackFunc

@@ -54,7 +54,7 @@ type baseObject struct {
 	*sync.RWMutex
 	rt         *dbutils.Runtime
 	meta       atomic.Pointer[catalog.ObjectEntry]
-	appendMVCC *updates.AppendMVCCHandle
+	appendMVCC *updates.AppendMVCCHandle // nil if the object is not appendable
 	impl       data.Object
 
 	node atomic.Pointer[Node]
@@ -66,11 +66,21 @@ func newBaseObject(
 	rt *dbutils.Runtime,
 ) *baseObject {
 	obj := &baseObject{
-		impl:       impl,
-		rt:         rt,
-		appendMVCC: updates.NewAppendMVCCHandle(meta),
+		impl: impl,
+		rt:   rt,
 	}
 	obj.meta.Store(meta)
+	if rt != nil && rt.Scheduler != nil {
+		meta.SetAppendMaxBookmarkScheduler(func(fn func() error) error {
+			_, err := rt.Scheduler.ScheduleScopedFn(nil, tasks.IOTask, meta.AsCommonID(), fn)
+			return err
+		})
+	}
+	return obj
+}
+
+func (obj *baseObject) initAppendMVCC(meta *catalog.ObjectEntry) {
+	obj.appendMVCC = updates.NewAppendMVCCHandle(meta)
 	obj.appendMVCC.SetAppendListener(
 		obj.OnApplyAppend)
 	obj.appendMVCC.SetAppendMaxListener(func(max types.TS) {
@@ -81,14 +91,7 @@ func newBaseObject(
 			meta.MarkAppendMaxSealedWaiting()
 		}
 	})
-	if rt != nil && rt.Scheduler != nil {
-		meta.SetAppendMaxBookmarkScheduler(func(fn func() error) error {
-			_, err := rt.Scheduler.ScheduleScopedFn(nil, tasks.IOTask, meta.AsCommonID(), fn)
-			return err
-		})
-	}
 	obj.RWMutex = obj.appendMVCC.RWMutex
-	return obj
 }
 
 func (obj *baseObject) GetMutex() *sync.RWMutex { return obj.RWMutex }
@@ -173,7 +176,7 @@ func isUnwrittenAppendable(meta *catalog.ObjectEntry) bool {
 
 func (obj *baseObject) GetMeta() any { return obj.meta.Load() }
 func (obj *baseObject) CheckFlushTaskRetry(startts types.TS) bool {
-	if obj.meta.Load().HasDropCommitted() {
+	if obj.appendMVCC == nil || obj.meta.Load().HasDropCommitted() {
 		return false
 	}
 	obj.RLock()

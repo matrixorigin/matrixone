@@ -420,6 +420,8 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 
 			if ctr.mp == nil {
 				err = ctr.emptyProbe(hashJoin, proc, &result)
+			} else if ctr.exactKeySet != nil {
+				err = ctr.probeExactKeySet(hashJoin, proc, ctr.exactKeySet, &result)
 			} else {
 				err = ctr.probe(hashJoin, proc, &result)
 			}
@@ -584,6 +586,12 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.cleanAsofIndexes(proc)
 	ctr.cleanAsofBuildLeftState(proc)
 	ctr.mp = dep.JoinMap()
+	ctr.exactKeySet = nil
+	if ctr.mp != nil {
+		if set, ok := ctr.mp.Membership().(*docfilter.CbitmapFilter); ok && hashJoin.probesExactKeyOnly() {
+			ctr.exactKeySet = set
+		}
+	}
 	ctr.naListHasRow = dep.ListHasRow()
 
 	// Pre-compute per-query flags for the probe loop.

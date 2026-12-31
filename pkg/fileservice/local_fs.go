@@ -1044,12 +1044,8 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		return err
 	}
 	defer release()
-	errs := make([]error, 0, len(nativePaths))
-	for _, nativePath := range nativePaths {
-		errs = append(errs, removeLocalFile(nativePath))
-	}
-
-	err = invalidateFileCaches(ctx, filePaths, l.diskCache, l.memCache, release, errors.Join(errs...))
+	err = removeLocalFiles(nativePaths...)
+	err = invalidateFileCaches(ctx, filePaths, l.diskCache, l.memCache, release, err)
 	if l.remoteCache != nil {
 		err = errors.Join(err, l.remoteCache.DeletePaths(ctx, filePaths))
 	}

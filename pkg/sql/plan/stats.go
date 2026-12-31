@@ -3016,16 +3016,21 @@ func antiJoinLeftKeysArePrimaryKey(
 			leftKeyCols = append(leftKeyCols, second.ColPos)
 		}
 	}
-	for _, name := range left.TableDef.Pkey.Names {
-		pkCol := left.TableDef.Name2ColIndex[name]
-		matched := false
-		for _, keyCol := range leftKeyCols {
-			if keyCol == pkCol {
-				matched = true
-				break
+	// DML joins can compare the complete encoded PK directly. A single
+	// candidate then matches at most one stored row, just as when all
+	// key components are compared separately.
+	pk := left.TableDef.Pkey
+	if len(pk.Names) > 1 && pk.PkeyColName == catalog.CPrimaryKeyColName {
+		if pos, ok := left.TableDef.Name2ColIndex[pk.PkeyColName]; ok &&
+			pos >= 0 && int(pos) < len(left.TableDef.Cols) && slices.Contains(leftKeyCols, pos) {
+			col := left.TableDef.Cols[pos]
+			if col != nil && col.Hidden && col.Name == pk.PkeyColName && rawVarcharEqualityDomain(col.Typ) {
+				return true
 			}
 		}
-		if !matched {
+	}
+	for _, name := range pk.Names {
+		if !slices.Contains(leftKeyCols, left.TableDef.Name2ColIndex[name]) {
 			return false
 		}
 	}
@@ -3325,7 +3330,8 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 	if builder.skipStats {
 		return DefaultStats()
 	}
-	if InternalTable(node.TableDef) {
+	internal := InternalTable(node.TableDef)
+	if internal && !scansCatalogOfAllAccounts(node) {
 		return DefaultStats()
 	}
 
@@ -3338,6 +3344,9 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 		builder.compCtx, node.ObjRef, node.TableDef, scanSnapshot)
 	if err != nil {
 		s = nil
+	}
+	if internal && (s == nil || s.TableCnt < largeCatalogRows) {
+		return DefaultStats()
 	}
 
 	hint := 0
@@ -3411,6 +3420,51 @@ func forceScanNodeStatsTP(nodeID int32, builder *QueryBuilder) {
 		stats.BlockNum = 16
 	}
 	stats.Selectivity = safeSelectivityRatio(stats.Outcnt, stats.TableCnt)
+}
+
+// A scan of a catalog table with fewer rows is planned with default statistics.
+const largeCatalogRows = 1_000_000
+
+// scansCatalogOfAllAccounts returns whether a scan reads the tables or columns of
+// all accounts, or of many. With many tables one core is too slow for that. Other
+// queries on the catalog need no statistics: they read the few blocks of an account.
+func scansCatalogOfAllAccounts(node *plan.Node) bool {
+	if id := node.TableDef.TblId; id != catalog.MO_TABLES_ID && id != catalog.MO_COLUMNS_ID {
+		return false
+	}
+	for _, filter := range node.FilterList {
+		// Only these select a few values. A range can have all accounts.
+		fn := filter.GetF()
+		if fn == nil || len(fn.Args) != 2 {
+			continue
+		}
+		name := fn.GetFunc().GetObjName()
+		if name != "=" && name != "in" && name != "prefix_eq" && name != "prefix_in" {
+			continue
+		}
+		col, value := fn.Args[0].GetCol(), fn.Args[1]
+		if col == nil && name == "=" {
+			col, value = fn.Args[1].GetCol(), fn.Args[0]
+		}
+		if col == nil || int(col.ColPos) >= len(node.TableDef.Cols) || exprHasColRef(value) {
+			continue
+		}
+		column := node.TableDef.Cols[col.ColPos].Name
+		// The planner makes a prefix of the composite key from complete values, the
+		// account first. A prefix of any other column can match many tables.
+		if strings.HasPrefix(name, "prefix_") && column != catalog.CPrimaryKeyColName {
+			continue
+		}
+		switch column {
+		case catalog.SystemRelAttr_AccID, catalog.CPrimaryKeyColName,
+			catalog.SystemRelAttr_ID, catalog.SystemColAttr_RelID, catalog.SystemColAttr_UniqName:
+			// Constant lists are folded to vectors.
+			if max(len(value.GetList().GetList()), int(value.GetVec().GetLen())) <= 100 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func InternalTable(tableDef *TableDef) bool {
@@ -3861,6 +3915,12 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 				return
 			}
 		}
+	}
+	// The payload and the winner scan consume the same streaming sink.
+	// The payload must build first, regardless of join costs or hints.
+	if node.JoinType == plan.Node_SEMI && builder.qry.Nodes[node.Children[1]].ExtraOptions == ReplaceWinnerScan {
+		node.IsRightJoin = true
+		return
 	}
 	// A predeclared runtime-filter pair is a physical dependency: child 1 must
 	// build and publish before child 0 may probe. Reversing the children turns

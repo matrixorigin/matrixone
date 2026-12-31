@@ -33,6 +33,7 @@ type Filter struct {
 	IsEnd                    bool
 	IsAssert                 bool
 	OwnsConstantCastWarnings bool
+	OnRowsRemoved            func(*process.Process, int)
 
 	vm.OperatorBase
 }

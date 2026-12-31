@@ -62,6 +62,18 @@ func TestPromoteRuneArguments(t *testing.T) {
 	require.NoError(t, err)
 	isCastTo(out[0], types.T_varchar, 4)
 
+	// Rebinding an assignment promotes the source and keeps the storage target.
+	target, ok := types.NewRuneType(4, true, types.CharsetUTF8)
+	require.True(t, ok)
+	assignment, err := forceAssignmentCastExpr(ctx, r, target.PlanType())
+	require.NoError(t, err)
+	name, args := funcArgs(t, assignment)
+	out, err = promoteRuneArguments(ctx, name, args)
+	require.NoError(t, err)
+	isCastTo(out[0], types.T_char, 2)
+	require.NotNil(t, out[1].GetT())
+	require.Equal(t, target.PlanType(), out[1].Typ)
+
 	// native functions keep RuneX, whatever the other operands are
 	for _, name := range []string{"max", "count", "serial", "isnull"} {
 		args := []*Expr{r, typedExpr(types.T_int64)}
