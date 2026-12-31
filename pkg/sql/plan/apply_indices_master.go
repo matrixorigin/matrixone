@@ -189,12 +189,15 @@ func makeIndexTblScan(builder *QueryBuilder, bindCtx *BindContext, filterExp *pl
 		if err := arg1AsColValuesVec.UnmarshalBinary(args[1].GetVec().GetData()); err != nil {
 			return -1, -1
 		}
+		defer arg1AsColValuesVec.Free(nil)
 		inExprListLen := arg1AsColValuesVec.Length()
+		if inExprListLen == 0 || arg1AsColValuesVec.AllNull() {
+			return -1, -1
+		}
 
 		// b. const vector "0"
 		mp := mpool.MustNewZero()
 		defer mpool.DeleteMPool(mp)
-		defer arg1AsColValuesVec.Free(mp)
 		arg0AsColNameVec, err := vector.NewConstBytes(nameVecType, []byte(getColSeqFromColDef(colDefs[args[0].GetCol().GetColPos()])), inExprListLen, mp)
 		if err != nil {
 			return -1, -1
@@ -217,6 +220,11 @@ func makeIndexTblScan(builder *QueryBuilder, bindCtx *BindContext, filterExp *pl
 		arg1ForPrefixInVec := vector.NewVec(nameVecType, mp)
 		defer arg1ForPrefixInVec.Free(mp)
 		for i := 0; i < inExprListLen; i++ {
+			// A SQL NULL cannot satisfy IN, but its encoded key could take
+			// a place in the candidate limit before the original filter runs.
+			if arg1AsColValuesVec.IsNull(uint64(i)) {
+				continue
+			}
 			if err := vector.AppendBytes(arg1ForPrefixInVec, ps[i].Bytes(), false, mp); err != nil {
 				return -1, -1
 			}

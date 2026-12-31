@@ -63,4 +63,25 @@ select id, a from t where a in ('z','a') order by id;
 select id, a from t where a in ('q', NULL) order by id;
 select id, a from t_ctl where a in ('q', NULL) order by id;
 
+-- A NULL index key must not consume the candidate limit before the base
+-- predicate runs. Only id 2 matches, so a query without ORDER BY is decisive.
+create table t_limit (id int primary key, a varchar(10), index ix using master (a));
+create table t_limit_ctl (id int primary key, a varchar(10));
+insert into t_limit values (1, NULL), (2, 'a');
+insert into t_limit_ctl values (1, NULL), (2, 'a');
+select id from t_limit where a in ('a', NULL) limit 1;
+select id from t_limit ignore index (ix) where a in ('a', NULL) limit 1;
+select id from t_limit_ctl where a in ('a', NULL) limit 1;
+select id from t_limit where a in ('a', NULL);
+select id from t_limit where a in (NULL, 'a', 'a', NULL) limit 1;
+select id from t_limit where a in (NULL, NULL) limit 1;
+select id from t_limit where a in ('a', NULL) limit 0;
+select id from t_limit where a in ('a', NULL) limit 1 offset 1;
+
+-- An empty string is a real member and remains eligible for indexed lookup.
+insert into t_limit values (3, '');
+insert into t_limit_ctl values (3, '');
+select id from t_limit where a in ('', NULL) limit 1;
+select id from t_limit_ctl where a in ('', NULL) limit 1;
+
 drop database master_null_in_prune;

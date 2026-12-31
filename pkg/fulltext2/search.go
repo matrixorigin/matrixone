@@ -122,6 +122,7 @@ func (s *Segment) matchPhraseUntil(slots []phraseSlot, stop func() bool) ([]docT
 // directory entry and one decoded doc-ID block. A caller can cache a decoded
 // position list on the cursor or lend it a buffer for a single verification.
 type phraseCursor struct {
+	trace       *queryTrace
 	tp          *termPostings
 	loaded      *loadedPhraseCursor
 	buf         *phraseBuf
@@ -214,6 +215,7 @@ func (s *Segment) newPhraseCursorIn(term string, dst *loadedPhraseCursor) *phras
 		c = &loaded.cursor
 		c.loaded, c.df = loaded, directory.df
 	}
+	c.trace = s.trace
 	c.buf, c.curDocBlk, c.curPosBlk = getPhraseBuf(), -1, -1
 	c.curPosIdx = -1
 	return c
@@ -253,6 +255,7 @@ func (c *phraseCursor) ensureDocBlock(b int) {
 		block := &c.loaded.block
 		c.blen = decodeBlockDocs(block.docs, block.prevDoc, c.buf.docs[:c.blockLen(b)])
 	}
+	c.trace.visit(c.blen, b-c.curDocBlk-1)
 	c.curDocBlk = b
 }
 
@@ -315,6 +318,7 @@ func (c *phraseCursor) positionsInto(buf **phrasePositionBuf) []int32 {
 	if c.loaded != nil {
 		maxTokens = c.loaded.maxDocLen
 	}
+	before := len(c.posData)
 	scratch := *buf
 	if cap(scratch.pos) != 0 && maxTokens > 0 && singleByteDocPosition(c.posData) {
 		scratch.pos = scratch.pos[:1]
@@ -323,6 +327,7 @@ func (c *phraseCursor) positionsInto(buf **phrasePositionBuf) []int32 {
 	} else {
 		scratch.pos, c.posData = decodeDocPositionsBounded(c.posData, scratch.pos, maxTokens)
 	}
+	c.trace.decoded(before - len(c.posData))
 	c.nextPosSlot = slot + 1
 	return scratch.pos
 }
@@ -359,6 +364,7 @@ func (c *phraseCursor) skipTo(target int64) {
 			return
 		}
 	}
+	c.trace.visit(0, blockCount-c.curDocBlk-1)
 	c.idx = c.df
 }
 
