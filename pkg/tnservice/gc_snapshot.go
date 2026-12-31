@@ -16,7 +16,7 @@ package tnservice
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"slices"
 	"time"
 
@@ -84,8 +84,8 @@ func (s *store) collectGCReaders(ctx context.Context, readers *gcReaders) error 
 			return moerr.NewInternalErrorf(ctx, "incomplete GC reader identity for CN %q", cn.UUID)
 		}
 		if err := s.probeGCReader(ctx, cn, readers); err != nil {
-			return fmt.Errorf("GC probe of CN %s generation %d at %s: %w",
-				cn.UUID, cn.ViewMetadataAdmissionGeneration, cn.QueryAddress, err)
+			return errors.Join(moerr.NewInternalErrorf(ctx, "GC probe of CN %s generation %d at %s failed",
+				cn.UUID, cn.ViewMetadataAdmissionGeneration, cn.QueryAddress), err)
 		}
 	}
 	return ctx.Err()

@@ -965,31 +965,48 @@ func (client *txnClient) GCSnapshots(end timestamp.Timestamp, limit int) (
 ) {
 	complete = limit > 0
 	var seen map[types.TS]struct{}
-	collect := func(op *txnOperator) bool {
-		ts := op.snapshotTSForGC()
+	add := func(ts timestamp.Timestamp) {
 		if ts.IsEmpty() {
-			return true
+			return
 		}
 		if minimum.IsEmpty() || ts.Less(minimum) {
 			minimum = ts
 		}
 		if !complete || ts.Greater(end) {
-			return true
+			return
 		}
 		key := types.TimestampToTS(ts)
 		if _, ok := seen[key]; ok {
-			return true
+			return
 		}
 		if len(seen) == limit {
 			complete = false
 			points = nil
-			return true
+			return
 		}
 		if seen == nil {
 			seen = make(map[types.TS]struct{})
 		}
 		seen[key] = struct{}{}
 		points = append(points, key.ToTimestamp())
+	}
+	collect := func(op *txnOperator) bool {
+		current, prior := op.snapshotsForGC()
+		add(current)
+		if limit > 0 && !prior.first.IsEmpty() {
+			add(prior.first.ToTimestamp())
+			for _, ts := range prior.extra {
+				add(ts.ToTimestamp())
+			}
+			if !prior.omitted.IsEmpty() {
+				omitted := prior.omitted.ToTimestamp()
+				if omitted.LessEq(end) {
+					complete = false
+					points = nil
+				}
+				add(omitted)
+			}
+		}
 		return true
 	}
 	// Queue first. A concurrent promotion may be counted twice, never
