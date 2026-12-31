@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	iscpmeta "github.com/matrixorigin/matrixone/pkg/iscp/metadata"
 )
 
 const (
@@ -1109,11 +1110,13 @@ func (b cdcSQLBuilder) ISCPLogUpdateResultSQL(
 	expectPrevLSN uint64,
 ) string {
 	return b.ISCPLogUpdateIterationSQL(accountID, tableID, jobName, jobID, &newWatermark,
-		jobStatus, jobStage, jobLifecycleVersion, jobState, expectPrevLSN, false)
+		jobStatus, jobStage, jobLifecycleVersion, jobState, expectPrevLSN, true)
 }
 
 // ISCPLogUpdateIterationSQL preserves the durable watermark when no progress
-// is supplied. A terminal writer may also require a still-active catalog row.
+// is supplied. Only InitSQL completing its own retirement can skip the active
+// row check. Output must still belong to the running iteration: REBUILD can
+// retire a job and abandoned-job repair can clear Running without changing LSN.
 func (b cdcSQLBuilder) ISCPLogUpdateIterationSQL(
 	accountID uint32, tableID uint64, jobName string, jobID uint64,
 	watermark *types.TS, jobStatus string, jobStage int8, jobLifecycleVersion uint64,
@@ -1122,8 +1125,8 @@ func (b cdcSQLBuilder) ISCPLogUpdateIterationSQL(
 	var watermarkAssignment, activePredicate string
 	if watermark != nil {
 		watermarkAssignment = "watermark = '" + watermark.ToString() + "',"
-	}
-	if requireActive {
+		activePredicate = fmt.Sprintf(" AND drop_at IS NULL AND job_state = %d", iscpmeta.StateRunning)
+	} else if requireActive {
 		activePredicate = " AND drop_at IS NULL"
 	}
 	return fmt.Sprintf(
@@ -1168,7 +1171,7 @@ func (b cdcSQLBuilder) ISCPLogAdvanceWatermarkSQL(
 			"AND table_id = %d "+
 			"AND job_name = '%s'"+
 			"AND job_id = %d "+
-			"AND job_state != 4 "+
+			"AND drop_at IS NULL AND job_state = %d "+
 			"AND JSON_EXTRACT(job_status, '$.LSN') = '%d'",
 		jobState,
 		newWatermark.ToString(),
@@ -1178,6 +1181,7 @@ func (b cdcSQLBuilder) ISCPLogAdvanceWatermarkSQL(
 		tableID,
 		escapeSQLString(jobName),
 		jobID,
+		iscpmeta.StateCompleted,
 		expectPrevLSN,
 	)
 }

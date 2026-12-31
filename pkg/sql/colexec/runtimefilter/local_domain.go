@@ -543,12 +543,23 @@ func (p *LocalDomainSource) Complete(pass bool) time.Duration {
 		// The filter was sized from the planner's estimate before any key
 		// arrived; fit it to the keys added, so probes touch less memory.
 		start := time.Now()
-		d.bloom.Shrink(d.buildRows.Load())
+		rows := d.buildRows.Load()
+		keys := min(1, float64(rows)/d.maxProbeNDV)
+		fit := rows
+		// At 10 bits per key about 1% of absent keys pass. For a domain
+		// covering less than half that, false positives can dominate the
+		// rows a reader copies. Aim for 12.5 bits per key when the existing
+		// allocation permits it. At most 64K keys, rounded up to a power of
+		// two in blocks, keeps even the larger filter within 128 KiB.
+		// Keep the usual size for a planned bitmap's trial.
+		if !d.bitmap.planned && rows <= 1<<16 && keys < 0.005 {
+			fit += rows / 4
+		}
+		d.bloom.Shrink(fit)
 		// More keys than the filter was sized for leave it passing absent
 		// keys too: the domain passes its keys plus that share of the rest.
 		// It must still pass under maxPass, as AddVector requires of the
 		// keys alone.
-		keys := min(1, float64(d.buildRows.Load())/d.maxProbeNDV)
 		fpr := d.bloom.FalsePositiveRate()
 		d.buildTime.Add(int64(time.Since(start)))
 		if keys+fpr*(1-keys) >= d.maxPass {

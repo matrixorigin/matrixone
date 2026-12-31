@@ -627,19 +627,25 @@ mo_session.close()
 
 ### SQLAlchemy ORM Integration
 
-The SDK provides seamless SQLAlchemy integration:
+`client.execute(select(User))` returns a `ResultSet` with one `User` per row.
+Unpack each row to access the model's attributes. Run this example in a
+test database where the `users` table does not yet exist.
 
 ```python
 from matrixone import Client
-from matrixone.orm import Base, Column, Integer, String, select, insert, update
+from matrixone.orm import declarative_base
+from sqlalchemy import Column, Integer, String, insert, select
 
 # Define ORM models
+Base = declarative_base()
+
 class User(Base):
     __tablename__ = 'users'
     id = Column(Integer, primary_key=True)
     name = Column(String(100))
     email = Column(String(255))
     age = Column(Integer)
+    status = Column(String(20))
 
 client = Client()
 client.connect(database='test')
@@ -653,7 +659,7 @@ client.execute(stmt)
 
 stmt = select(User).where(User.age > 25)
 result = client.execute(stmt)
-for user in result.scalars():
+for (user,) in result:
     print(f"{user.name}: {user.email}")
 
 client.disconnect()
@@ -689,7 +695,7 @@ async def main():
         
         # Operations in one session are sequential and share this transaction.
         user_result = await session.execute(select(User))
-        order_result = await session.execute(select(Order))
+        minor_users = await session.execute(select(User).where(User.status == 'minor'))
         # Commits automatically
     
     await client.disconnect()
