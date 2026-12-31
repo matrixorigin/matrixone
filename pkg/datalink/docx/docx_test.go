@@ -295,3 +295,69 @@ func TestBoundedWordComments(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestBoundedWordOversizedMarkup(t *testing.T) {
+	zipDoc := func(xmlBody string) []byte {
+		var compressed bytes.Buffer
+		z := zip.NewWriter(&compressed)
+		w, err := z.Create("word/document.xml")
+		require.NoError(t, err)
+		_, err = io.WriteString(w, xmlBody)
+		require.NoError(t, err)
+		require.NoError(t, z.Close())
+		return compressed.Bytes()
+	}
+
+	// Compressed DOCX with oversized in-tag whitespace (>64 MiB uncompressed,
+	// tiny compressed zip and tiny extracted text) must not consume text budget.
+	bigSpaces := strings.Repeat(" ", (64<<20)+1)
+	spaces := strings.Repeat(" ", 1<<20)
+	spacedDoc := zipDoc("<?xml" + spaces + `version="1.0"` + spaces + `encoding="UTF-8"?>` +
+		"<p" + bigSpaces + "><r><t>x</t></r></p" + spaces + ">")
+	require.Less(t, len(spacedDoc), 1<<18)
+	got, err := GetPlainTextLimited(spacedDoc, 2)
+	require.NoError(t, err)
+	require.Equal(t, "x\n", string(got))
+	_, err = GetPlainTextLimited(spacedDoc, 1)
+	require.ErrorContains(t, err, "Data too long for blob")
+
+	// Oversized attribute value, many attributes, non-ASCII attr, leading-zero
+	// numeric entity, self-closing tag, PI and directive still stay within budget.
+	bigAttr := strings.Repeat("a", 1<<18)
+	manyAttrs := strings.Repeat(` a="1"`, 8000)
+	markupDoc := zipDoc(`<?mso-app ` + bigAttr + `?>` +
+		`<!DOCTYPE doc [<!ELEMENT p (#PCDATA)><!-- ` + bigAttr + ` -->]>` +
+		`<doc><p big="` + bigAttr + `" 名="&#00000065;"` + manyAttrs + `><r><t>&#000000120;</t></r></p><p big="` + bigAttr + `" /></doc>`)
+	got, err = GetPlainTextLimited(markupDoc, 3)
+	require.NoError(t, err)
+	require.Equal(t, "x\n\n", string(got))
+	_, err = GetPlainTextLimited(markupDoc, 2)
+	require.ErrorContains(t, err, "Data too long for blob")
+
+	// Malformed XML inside oversized markup must still fail validation.
+	for _, bad := range []string{
+		"<" + spaces + "p><r><t>x</t></r></p>",
+		"<p" + spaces + "/ ><r><t>x</t></r></p>",
+		"</p" + spaces + "bad>",
+		`<p big="` + bigAttr + `<"><r><t>x</t></r></p>`,
+		`<p big="` + bigAttr + `&bogus;"><r><t>x</t></r></p>`,
+		`<p big="` + bigAttr + "\x00" + `"><r><t>x</t></r></p>`,
+		`<p big="` + bigAttr + "\xff" + `"><r><t>x</t></r></p>`,
+		`<p big="` + bigAttr,
+		`<p` + manyAttrs + ` badattr><r><t>x</t></r></p>`,
+		`<p` + manyAttrs + ` 1bad="1"><r><t>x</t></r></p>`,
+		`<p` + manyAttrs + ` a:b:c="1"><r><t>x</t></r></p>`,
+		`<p><r><t>&` + bigAttr + `;</t></r></p>`,
+		`<p><r><t>` + strings.Repeat("\x80", 40000) + `</t></r></p>`,
+		`<?xml version="1.0" encoding="ISO-8859-1"?><p><r><t>x</t></r></p>`,
+		`<?123 ` + bigAttr + `?><p><r><t>x</t></r></p>`,
+		`<?mso-app ` + bigAttr,
+		`<!DOCTYPE doc [` + bigAttr,
+		`<!-bad>`,
+		`<![bad>`,
+		`<p><r><t>x</t></r></p><unclosed`,
+	} {
+		_, err := readText(strings.NewReader(bad), 16)
+		require.Error(t, err, bad[:min(len(bad), 40)])
+	}
+}

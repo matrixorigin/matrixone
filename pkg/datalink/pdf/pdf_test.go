@@ -15,9 +15,12 @@
 package pdf
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	pdftotext "github.com/cpegeric/pdftotext-go"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -27,6 +30,9 @@ import (
 func reset(exists bool) {
 	pdftotext_extract = pdftotext.Extract
 	pdftotext_check_version = pdftotext.CheckPopplerVersion
+	pdftotext_command = func(ctx context.Context) *exec.Cmd {
+		return exec.CommandContext(ctx, "pdftotext", "-tsv", "-", "-")
+	}
 	PDFTOTEXT_EXISTS = exists
 }
 
@@ -174,4 +180,77 @@ func TestTSVEmptyWords(t *testing.T) {
 		_, err = readTSV(strings.NewReader(tsv), 3)
 		require.ErrorContains(t, err, "Data too long for blob")
 	}
+}
+
+func TestPDFToTextHelperProcess(t *testing.T) {
+	mode := os.Getenv("MO_PDFTOTEXT_HELPER_MODE")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "partial-block":
+		_, _ = os.Stdout.WriteString("header\n5 1 0 0")
+		ready := os.NewFile(3, "ready")
+		_, _ = ready.Write([]byte{'R'})
+		_ = ready.Close()
+		time.Sleep(30 * time.Second)
+	case "partial-exit":
+		_, _ = os.Stdout.WriteString("header\n5 1 0 0")
+	case "overflow-block":
+		_, _ = os.Stdout.WriteString("header\n5 1 0 0 0 0 1 2 3 4 100 toolongword\n")
+		time.Sleep(30 * time.Second)
+	}
+	os.Exit(0)
+}
+
+func TestGetPlainTextLimitedCancelPartialRow(t *testing.T) {
+	defer reset(PDFTOTEXT_EXISTS)
+	PDFTOTEXT_EXISTS = true
+
+	// Parent cancellation killing Poppler mid-row must return parent ctx error,
+	// not a permanent "invalid pdftotext row" classification.
+	parentCtx, cancelParent := context.WithCancel(t.Context())
+	defer cancelParent()
+	rPipe, wPipe, err := os.Pipe()
+	require.NoError(t, err)
+	defer rPipe.Close()
+
+	pdftotext_command = func(ctx context.Context) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPDFToTextHelperProcess$")
+		cmd.Env = append(os.Environ(), "MO_PDFTOTEXT_HELPER_MODE=partial-block")
+		cmd.ExtraFiles = []*os.File{wPipe}
+		return cmd
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var b [1]byte
+		if _, err := rPipe.Read(b[:]); err == nil {
+			cancelParent()
+		}
+	}()
+	_, err = GetPlainTextLimited(parentCtx, []byte("%PDF-1.4"), 64)
+	_ = wPipe.Close()
+	<-done
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Without parent cancellation, a genuine truncated TSV row must keep its
+	// permanent extraction error.
+	pdftotext_command = func(ctx context.Context) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPDFToTextHelperProcess$")
+		cmd.Env = append(os.Environ(), "MO_PDFTOTEXT_HELPER_MODE=partial-exit")
+		return cmd
+	}
+	_, err = GetPlainTextLimited(t.Context(), []byte("%PDF-1.4"), 64)
+	require.ErrorContains(t, err, "invalid pdftotext row")
+
+	// When only the child is canceled because output exceeded limit, return the
+	// blob limit error rather than context.Canceled.
+	pdftotext_command = func(ctx context.Context) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPDFToTextHelperProcess$")
+		cmd.Env = append(os.Environ(), "MO_PDFTOTEXT_HELPER_MODE=overflow-block")
+		return cmd
+	}
+	_, err = GetPlainTextLimited(t.Context(), []byte("%PDF-1.4"), 4)
+	require.ErrorContains(t, err, "Data too long for blob")
 }

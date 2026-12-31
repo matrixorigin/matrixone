@@ -170,50 +170,91 @@ func GetPlainTextLimited(data []byte, limit int) ([]byte, error) {
 	return nil, nil
 }
 
-// xml.Decoder buffers a complete token. Split long character data at safe
-// boundaries with an empty comment, and split long CDATA and comments into
-// adjacent sections. The decoder still validates the XML and expands entities.
-type wordXMLInput struct {
-	*bufio.Reader
-	pending                      string
-	offset                       int64
-	remaining                    int
-	chunk                        int
-	data, cdata, comment, entity bool
-	prev                         byte
+const (
+	wordXMLChunkBytes     = 32 << 10
+	maxWordXMLMarkupBytes = 4 << 20
+	maxWordXMLDepth       = 16 << 10
+)
+
+type entityGuard struct {
+	active bool
+	length int
 }
 
-func (r *wordXMLInput) token(d *xml.Decoder, limit int) (xml.Token, error) {
-	// After ordinary character data the decoder may already hold the '<'.
-	prefix, comment := "<![CDATA[", "<!--"
-	if d.InputOffset() < r.offset {
-		prefix, comment = prefix[1:], comment[1:]
+func (g *entityGuard) step(b byte) error {
+	if b == '&' {
+		*g = entityGuard{active: true}
+	} else if !g.active || b == ';' || b == '<' {
+		g.active = false
+	} else if g.length++; g.length > 64 {
+		return moerr.NewInternalErrorNoCtx("invalid XML character entity")
 	}
-	r.cdata, r.comment = r.pending == "<![CDATA[", r.pending == "<!--"
-	r.data = false
+	return nil
+}
+
+type tokenState struct {
+	chunk, attrChunk, markupBytes, piLen             int
+	skipPrefix                                       uint8
+	data, cdata, comment, startTag, xmlDecl, pi, dir bool
+	entity                                           entityGuard
+	quote, prev                                      byte
+}
+
+// xml.Decoder buffers a complete token. Split long character data, CDATA and
+// comments into bounded chunks, collapse in-tag whitespace, and stream oversized
+// attribute values, processing instructions and directives so markup never
+// consumes the extracted-text budget or exhausts decoder memory.
+type wordXMLInput struct {
+	*bufio.Reader
+	pending string
+	offset  int64
+	tokenState
+}
+
+func (r *wordXMLInput) token(d *xml.Decoder) (xml.Token, error) {
+	haveLT := d.InputOffset() < r.offset
+	r.tokenState = tokenState{cdata: r.pending == "<![CDATA[", comment: r.pending == "<!--"}
 	if r.pending == "" {
-		b, _ := r.Peek(len(prefix))
-		r.cdata = string(b) == prefix
-		r.comment = bytes.HasPrefix(b, []byte(comment))
-		r.data = d.InputOffset() == r.offset && len(b) != 0 && b[0] != '<'
+		b, _ := r.Peek(9)
+		if !haveLT && len(b) != 0 && b[0] != '<' {
+			r.data = true
+		} else if len(b) != 0 || haveLT {
+			rest := b
+			if !haveLT && len(b) != 0 && b[0] == '<' {
+				rest = b[1:]
+			}
+			if bytes.HasPrefix(rest, []byte("![CDATA[")) {
+				r.cdata = true
+			} else if bytes.HasPrefix(rest, []byte("!--")) {
+				r.comment = true
+			} else if len(rest) >= 2 && rest[0] == '!' && rest[1] != '-' && rest[1] != '[' {
+				r.dir, r.skipPrefix = true, 2
+			} else if len(rest) >= 1 && rest[0] == '?' {
+				if len(rest) >= 5 && string(rest[:4]) == "?xml" && rest[4] < utf8.RuneSelf && !isXMLNameByte(rest[4]) {
+					r.xmlDecl = true
+				} else {
+					r.pi, r.skipPrefix = true, 1
+				}
+			} else if len(rest) >= 1 && rest[0] != '/' && rest[0] != '!' {
+				r.startTag = true
+			}
+			if !haveLT && r.skipPrefix > 0 {
+				r.skipPrefix++
+			}
+		}
 	}
-	r.remaining = max(limit+1, 64<<10)
-	r.chunk, r.prev, r.entity = 0, 0, false
 	return d.Token()
 }
 
-// Never split a character, CRLF pair, entity or the CDATA terminator.
 func (r *wordXMLInput) canSplit() bool {
 	if r.comment {
-		// Keep "--" and its following byte together so that the decoder
-		// checks the terminator and rejects malformed comments.
 		return r.prev != '-'
 	}
-	if r.entity || (!r.data && !r.cdata) {
+	if r.entity.active || (!r.data && !r.cdata) {
 		return false
 	}
 	next, _ := r.Peek(2)
-	if len(next) == 0 || !utf8.RuneStart(next[0]) {
+	if len(next) == 0 || (!utf8.RuneStart(next[0]) && r.chunk < wordXMLChunkBytes+4) {
 		return false
 	}
 	if r.prev == ']' {
@@ -222,37 +263,194 @@ func (r *wordXMLInput) canSplit() bool {
 	return r.prev != '\r' || next[0] != '\n'
 }
 
+func (r *wordXMLInput) emit(b byte) (byte, error) { r.offset++; return b, nil }
+
 func (r *wordXMLInput) ReadByte() (byte, error) {
-	if r.remaining == 0 {
-		return 0, moerr.NewInternalErrorNoCtx("Data too long for blob")
-	}
-	r.remaining--
-	if r.pending == "" && r.chunk >= 32<<10 && r.canSplit() {
-		switch {
-		case r.comment:
+	if r.pending == "" && r.chunk >= wordXMLChunkBytes && r.canSplit() {
+		r.pending = "<!---->"
+		if r.comment {
 			r.pending = "--><!--"
-		case r.cdata:
+		} else if r.cdata {
 			r.pending = "]]><![CDATA["
-		default:
-			r.pending = "<!---->"
 		}
 	}
 	if r.pending != "" {
 		b := r.pending[0]
 		r.pending = r.pending[1:]
-		r.offset++
-		return b, nil
+		return r.emit(b)
 	}
-	b, err := r.Reader.ReadByte()
-	if err == nil {
-		r.offset++
-		r.chunk++
-		r.prev = b
-		if r.data && (b == '&' || b == ';') {
-			r.entity = b == '&'
+	if r.dir && r.skipPrefix == 0 {
+		r.dir = false
+		if err := skipDirective(r.Reader); err != nil {
+			return 0, err
+		}
+		return r.emit('>')
+	}
+	if r.startTag && r.quote != 0 && r.attrChunk >= wordXMLChunkBytes && !r.entity.active {
+		if nxt, _ := r.Peek(1); len(nxt) == 0 || utf8.RuneStart(nxt[0]) || r.attrChunk >= wordXMLChunkBytes+4 {
+			if err := validateAttrTail(r.Reader, r.quote); err != nil {
+				return 0, err
+			}
+			q := r.quote
+			r.quote = 0
+			return r.emit(q)
 		}
 	}
-	return b, err
+	b, err := r.Reader.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	if r.skipPrefix > 0 {
+		r.skipPrefix--
+		return r.emit(b)
+	}
+	if r.pi {
+		if b >= utf8.RuneSelf || isXMLNameByte(b) {
+			r.piLen++
+		} else if r.pi = false; r.piLen > 0 {
+			for b0, cur := b, byte(0); ; b0 = cur {
+				if cur, err = r.Reader.ReadByte(); err != nil {
+					return 0, err
+				}
+				if b0 == '?' && cur == '>' {
+					r.pending = ">"
+					return r.emit('?')
+				}
+			}
+		}
+	}
+	if r.data || r.cdata || r.comment {
+		if r.data {
+			if err = r.entity.step(b); err != nil {
+				return 0, err
+			}
+		}
+		r.chunk, r.prev = r.chunk+1, b
+		return r.emit(b)
+	}
+	if r.quote == 0 && (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+		if err = skipXMLSpaces(r.Reader); err != nil {
+			return 0, err
+		}
+		return r.emit(' ')
+	}
+	if r.startTag || r.xmlDecl {
+		if r.quote != 0 && b == r.quote {
+			r.quote, r.entity = 0, entityGuard{}
+		} else if r.quote != 0 && r.startTag {
+			if err = r.entity.step(b); err != nil {
+				return 0, err
+			}
+			r.attrChunk++
+		} else if r.quote == 0 && (b == '"' || b == '\'') {
+			r.quote, r.attrChunk, r.entity = b, 0, entityGuard{}
+		}
+	}
+	if r.markupBytes++; r.markupBytes > maxWordXMLMarkupBytes {
+		return 0, moerr.NewInternalErrorNoCtx("word xml markup too large")
+	}
+	return r.emit(b)
+}
+
+func isXMLNameByte(c byte) bool {
+	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '_' || c == ':' || c == '.' || c == '-'
+}
+
+func skipXMLSpaces(r *bufio.Reader) error {
+	for {
+		if r.Buffered() == 0 {
+			if b, err := r.Peek(1); len(b) == 0 {
+				if err == io.EOF {
+					return nil
+				}
+				return err
+			}
+		}
+		buf, _ := r.Peek(r.Buffered())
+		n := len(buf) - len(bytes.TrimLeft(buf, " \t\r\n"))
+		if n == 0 {
+			return nil
+		}
+		if _, err := r.Discard(n); err != nil || n < len(buf) {
+			return err
+		}
+	}
+}
+
+func skipDirective(r *bufio.Reader) error {
+	for q, depth := byte(0), 0; ; {
+		b, err := r.ReadByte()
+		if err != nil || (q == 0 && b == '>' && depth == 0) {
+			return err
+		}
+	handleB:
+		switch {
+		case q != 0:
+			if b == q {
+				q = 0
+			}
+		case b == '\'' || b == '"':
+			q = b
+		case b == '>':
+			depth--
+		case b == '<':
+			for i := 0; i < 3; i++ {
+				if b, err = r.ReadByte(); err != nil {
+					return err
+				}
+				if b != "!--"[i] {
+					depth++
+					goto handleB
+				}
+			}
+			for b0, b1 := byte(0), byte(0); ; b0, b1 = b1, b {
+				if b, err = r.ReadByte(); err != nil {
+					return err
+				}
+				if b0 == '-' && b1 == '-' && b == '>' {
+					break
+				}
+			}
+		}
+	}
+}
+
+func validateAttrTail(r *bufio.Reader, q byte) error {
+	var buf bytes.Buffer
+	var g entityGuard
+	hdr := []byte{'<', 'x', ' ', 'a', '=', q}
+	buf.Write(hdr)
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			if err == io.EOF {
+				return moerr.NewInternalErrorNoCtx("unexpected EOF in XML attribute")
+			}
+			return err
+		}
+		if b != q {
+			if err = g.step(b); err != nil {
+				return err
+			}
+			if buf.WriteByte(b); g.active || buf.Len() < wordXMLChunkBytes {
+				continue
+			}
+			if nxt, _ := r.Peek(1); len(nxt) != 0 && !utf8.RuneStart(nxt[0]) && buf.Len() < wordXMLChunkBytes+4 {
+				continue
+			}
+		}
+		if buf.Len() > len(hdr) {
+			buf.Write([]byte{q, '/', '>'})
+			if _, err = xml.NewDecoder(&buf).Token(); err != nil {
+				return err
+			}
+			buf.Reset()
+			buf.Write(hdr)
+		}
+		if b == q {
+			return nil
+		}
+	}
 }
 
 func readText(r io.Reader, limit int) ([]byte, error) {
@@ -262,7 +460,7 @@ func readText(r io.Reader, limit int) ([]byte, error) {
 	var depth, paragraph, row, text int
 	var first bool
 	for {
-		tok, err := src.token(d, limit)
+		tok, err := src.token(d)
 		if err != nil {
 			if err == io.EOF {
 				return out.Bytes(), nil
@@ -273,6 +471,9 @@ func readText(r io.Reader, limit int) ([]byte, error) {
 		switch t := tok.(type) {
 		case xml.StartElement:
 			depth++
+			if depth > maxWordXMLDepth {
+				return nil, moerr.NewInternalErrorNoCtx("word xml nesting too deep")
+			}
 			switch {
 			case paragraph == 0 && t.Name.Local == "p":
 				paragraph = depth

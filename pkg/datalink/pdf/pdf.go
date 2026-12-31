@@ -34,6 +34,9 @@ var PDFTOTEXT_EXISTS bool = false
 // stub function for UT
 var pdftotext_extract = pdftotext.Extract
 var pdftotext_check_version = pdftotext.CheckPopplerVersion
+var pdftotext_command = func(ctx context.Context) *exec.Cmd {
+	return exec.CommandContext(ctx, "pdftotext", "-tsv", "-", "-")
+}
 
 func init() {
 	PDFTOTEXT_EXISTS = check_pdftotext()
@@ -72,7 +75,7 @@ func GetPlainText(data []byte) ([]byte, error) {
 }
 
 func GetPlainTextFromDslipakPdf(data []byte) ([]byte, error) {
-	return readPages(data, -1)
+	return readPages(context.Background(), data, -1)
 }
 
 // Keep potential interior whitespace up to the limit. Extra trailing space
@@ -108,7 +111,10 @@ func (t *limitedText) bytes() []byte {
 	return bytes.TrimSpace(t.buf.Bytes())
 }
 
-func readPages(data []byte, limit int) ([]byte, error) {
+func readPages(ctx context.Context, data []byte, limit int) ([]byte, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	var buf limitedText
 	pdfr, err := gopdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
@@ -117,6 +123,9 @@ func readPages(data []byte, limit int) ([]byte, error) {
 
 	npage := pdfr.NumPage()
 	for i := 1; i <= npage; i++ {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 
 		p := pdfr.Page(i)
 		texts := p.Content().Text
@@ -140,11 +149,12 @@ func readPages(data []byte, limit int) ([]byte, error) {
 // retains all output, rows and pages before returning the first byte of text.
 func GetPlainTextLimited(ctx context.Context, data []byte, limit int) ([]byte, error) {
 	if !PDFTOTEXT_EXISTS {
-		return readPages(data, limit)
+		return readPages(ctx, data, limit)
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	parentCtx := ctx
+	childCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "pdftotext", "-tsv", "-", "-")
+	cmd := pdftotext_command(childCtx)
 	cmd.Stdin = bytes.NewReader(data)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -159,13 +169,16 @@ func GetPlainTextLimited(ctx context.Context, data []byte, limit int) ([]byte, e
 	}
 	waitErr := cmd.Wait()
 	if err != nil {
+		if parentCtx.Err() != nil {
+			return nil, parentCtx.Err()
+		}
 		return nil, err
 	}
 	if waitErr != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if parentCtx.Err() != nil {
+			return nil, parentCtx.Err()
 		}
-		return nil, moerr.NewInternalErrorf(ctx, "error executing pdftotext binary: %v", waitErr)
+		return nil, moerr.NewInternalErrorf(parentCtx, "error executing pdftotext binary: %v", waitErr)
 	}
 	return out, nil
 }
