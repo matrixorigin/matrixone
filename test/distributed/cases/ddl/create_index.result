@@ -118,7 +118,7 @@ create index x3 on t12(a(100));
 create unique index x4 on t12(a(100));
 show create table t12;
 Table    Create Table
-t12    CREATE TABLE `t12` (\n  `a` text DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `x3` (`a`(100)),\n  UNIQUE KEY `x4` (`a`(100))\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t12    CREATE TABLE `t12` (\n  `a` text DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `x3` (`a`(100)),\n  UNIQUE KEY `x4` (`a`(100))\n) DEFAULT CHARACTER SET utf8mb4
 insert into t12 values ('alpha',1),('beta',2);
 select * from t12 where a = 'alpha';
 a    b

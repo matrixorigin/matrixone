@@ -80,7 +80,7 @@ func (builder *QueryBuilder) fullGroupByDependencyAllows(ctx *BindContext, tag, 
 		}
 		for col, typ := range proof.relation.columns {
 			colType := typ
-			if filterListHasSingleValueEqualityOnCol(ctx.whereFilters, col[0], col[1], &colType) {
+			if ctx.filterListHasSingleValueEqualityOnCol(ctx.whereFilters, col[0], col[1], &colType) {
 				seeds = append(seeds, col)
 			}
 		}

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -47,7 +48,12 @@ const (
 	txnBasedMetadataCacheKey = "partitionservice.metadata.%d"
 )
 
+// PredicateRestorer adapts persisted predicates to the live partition order.
+// The binder lives above storage in the dependency graph.
+type PredicateRestorer func(ctx context.Context, method partition.PartitionMethod, previous, current *plan.Expr) (*plan.Expr, error)
+
 type storage struct {
+	restorePredicate  PredicateRestorer
 	sid               string
 	exec              executor.SQLExecutor
 	eng               engine.Engine
@@ -67,12 +73,14 @@ func NewStorage(
 	exec executor.SQLExecutor,
 	eng engine.Engine,
 	validateGenerated func(context.Context, *plan.TableDef, *tree.CreateTable) error,
+	restorePredicate PredicateRestorer,
 ) PartitionStorage {
 	s := &storage{
 		sid:               sid,
 		exec:              exec,
 		eng:               eng,
 		validateGenerated: validateGenerated,
+		restorePredicate:  restorePredicate,
 	}
 	return s
 }
@@ -213,10 +221,10 @@ func (s *storage) GetMetadata(
 					found = true
 					for i := 0; i < rows; i++ {
 						v := []byte(executor.GetStringRows(cols[5])[i])
-						expr := &plan.Expr{}
-						err = expr.Unmarshal(v)
+						var expr, shifted *plan.Expr
+						expr, shifted, err = s.decodePredicate(ctx, &metadata, v)
 						if err != nil {
-							panic(err)
+							return false
 						}
 						metadata.Partitions = append(
 							metadata.Partitions,
@@ -228,7 +236,7 @@ func (s *storage) GetMetadata(
 								Position:           executor.GetFixedRows[uint32](cols[3])[i],
 								ExprStr:            executor.GetStringRows(cols[4])[i],
 								Expr:               expr,
-								ExprWithRowID:      getExprWithRowID(v),
+								ExprWithRowID:      shifted,
 							},
 						)
 					}
@@ -237,6 +245,9 @@ func (s *storage) GetMetadata(
 			)
 			res.Close()
 
+			if err != nil {
+				return err
+			}
 			if n != uint32(len(metadata.Partitions)) {
 				panic(
 					fmt.Sprintf("partition count not match, expect %d, got %d",
@@ -249,7 +260,7 @@ func (s *storage) GetMetadata(
 		},
 		opts,
 	)
-	if found && txnOp != nil {
+	if err == nil && found && txnOp != nil {
 		txnOp.Set(key, metadata)
 	}
 	return metadata, found, err
@@ -720,12 +731,9 @@ func (s *storage) Rename(
 		func(txn executor.TxnExecutor) error {
 			for _, p := range metadata.Partitions {
 				txn.Use(metadata.DatabaseName)
+				dest := GetPartitionTableName(newName, p.Name)
 				res, err := txn.Exec(
-					fmt.Sprintf(
-						"rename table `%s` to `%s`",
-						p.PartitionTableName,
-						GetPartitionTableName(newName, p.Name),
-					),
+					"rename table "+sqlquote.Ident(p.PartitionTableName)+" to "+sqlquote.Ident(dest),
 					executor.StatementOption{}.
 						WithIgnoreForeignKey().
 						WithIgnorePublish(),
@@ -737,10 +745,10 @@ func (s *storage) Rename(
 
 				txn.Use(catalog.MO_CATALOG)
 				res, err = txn.Exec(
-					fmt.Sprintf("update %s set partition_table_name = '%s' where partition_table_name = '%s' and primary_table_id = %d",
+					fmt.Sprintf("update %s set partition_table_name = %s where partition_table_name = %s and primary_table_id = %d",
 						catalog.MOPartitionTables,
-						GetPartitionTableName(newName, p.Name),
-						p.PartitionTableName,
+						sqlquote.String(dest),
+						sqlquote.String(p.PartitionTableName),
 						metadata.TableID,
 					),
 					executor.StatementOption{},
@@ -751,9 +759,9 @@ func (s *storage) Rename(
 				res.Close()
 
 				res, err = txn.Exec(
-					fmt.Sprintf("update %s set table_name = '%s' where table_id = %d",
+					fmt.Sprintf("update %s set table_name = %s where table_id = %d",
 						catalog.MOPartitionMetadata,
-						newName,
+						sqlquote.String(newName),
 						metadata.TableID,
 					),
 					executor.StatementOption{},
@@ -860,7 +868,7 @@ func (s *storage) DropPartitions(
 		for i, mp := range metadata.Partitions {
 			if p == mp.Name {
 				metadata.Partitions = append(metadata.Partitions[:i], metadata.Partitions[i+1:]...)
-				whereCause += fmt.Sprintf("'%s',", p)
+				whereCause += sqlquote.String(p) + ","
 				tables = append(tables, mp.PartitionTableName)
 				found = true
 				break
@@ -917,10 +925,7 @@ func (s *storage) DropPartitions(
 			txn.Use(metadata.DatabaseName)
 			for _, name := range tables {
 				res, err = txn.Exec(
-					fmt.Sprintf(
-						"drop table `%s`",
-						name,
-					),
+					"drop table "+sqlquote.Ident(name),
 					executor.StatementOption{}.
 						WithIgnoreForeignKey().
 						WithIgnorePublish(),
@@ -964,18 +969,27 @@ func (s *storage) TruncatePartitions(
 		opts = opts.WithDisableIncrStatement()
 	}
 
-	tables := make([]string, 0, len(partitions))
-	for _, p := range partitions {
-		found := false
-		for _, mp := range metadata.Partitions {
-			if p == mp.Name {
-				tables = append(tables, mp.PartitionTableName)
-				found = true
-				break
-			}
+	// Resolve the complete list before replacing any physical table. A
+	// repeated name (including case variants) refers to the same partition.
+	byName := make(map[string]string, len(metadata.Partitions))
+	for _, part := range metadata.Partitions {
+		key := sqlcompat.ToLower(part.Name)
+		if _, exists := byName[key]; exists {
+			// Never select an arbitrary table from ambiguous legacy metadata.
+			return moerr.NewSameNamePartition(ctx, part.Name)
 		}
-		if !found {
-			return moerr.NewInvalidInput(ctx, fmt.Sprintf("partition %s not found", p))
+		byName[key] = part.PartitionTableName
+	}
+	tables := make([]string, 0, len(partitions))
+	seen := make(map[string]struct{}, len(partitions))
+	for _, name := range partitions {
+		table, ok := byName[sqlcompat.ToLower(name)]
+		if !ok {
+			return moerr.NewErrUnknownPartition(ctx, name, def.Name)
+		}
+		if _, duplicate := seen[table]; !duplicate {
+			seen[table] = struct{}{}
+			tables = append(tables, table)
 		}
 	}
 
@@ -985,10 +999,7 @@ func (s *storage) TruncatePartitions(
 			for _, name := range tables {
 				txn.Use(metadata.DatabaseName)
 				res, err := txn.Exec(
-					fmt.Sprintf(
-						"truncate table `%s`",
-						name,
-					),
+					"truncate table "+sqlquote.Ident(name),
 					executor.StatementOption{}.
 						WithIgnoreForeignKey().
 						WithIgnorePublish(),
@@ -1009,10 +1020,10 @@ func (s *storage) TruncatePartitions(
 
 				txn.Use(catalog.MO_CATALOG)
 				res, err = txn.Exec(
-					fmt.Sprintf("update %s set partition_id = %d where partition_table_name = '%s' and primary_table_id = %d",
+					fmt.Sprintf("update %s set partition_id = %d where partition_table_name = %s and primary_table_id = %d",
 						catalog.MOPartitionTables,
 						id,
-						name,
+						sqlquote.String(name),
 						metadata.TableID,
 					),
 					executor.StatementOption{},
@@ -1080,10 +1091,7 @@ func (s *storage) Delete(
 			txn.Use(metadata.DatabaseName)
 			for _, p := range metadata.Partitions {
 				res, err = txn.Exec(
-					fmt.Sprintf(
-						"drop table `%s`",
-						p.PartitionTableName,
-					),
+					"drop table "+sqlquote.Ident(p.PartitionTableName),
 					executor.StatementOption{}.
 						WithIgnorePublish().
 						WithIgnoreForeignKey(),
@@ -1205,9 +1213,9 @@ func (s *storage) getTableIDByTableNameAndDatabaseName(
 ) (uint64, error) {
 	txn.Use(catalog.MO_CATALOG)
 
-	sql := fmt.Sprintf("select rel_id from mo_catalog.mo_tables where relname = '%s' and reldatabase = '%s'",
-		tableName,
-		databaseName,
+	sql := fmt.Sprintf("select rel_id from mo_catalog.mo_tables where relname = %s and reldatabase = %s",
+		sqlquote.String(tableName),
+		sqlquote.String(databaseName),
 	)
 	res, err := txn.Exec(
 		sql,
@@ -1234,14 +1242,19 @@ func (s *storage) createPartitionMetadata(
 ) error {
 	txn.Use(catalog.MO_CATALOG)
 
-	sql := getInsertMetadataSQL(
-		metadata,
-	)
-
-	res, err := txn.Exec(
-		sql,
-		executor.StatementOption{},
-	)
+	// A partition expression can contain SQL literals, including JSON paths.
+	// Bind its formatted text as data just like the per-partition predicates.
+	sql := fmt.Sprintf(`insert into %s.%s
+        (table_id, table_name, database_name, partition_method, partition_description, partition_count)
+        values (?, ?, ?, ?, ?, ?)`, catalog.MO_CATALOG, catalog.MOPartitionMetadata)
+	res, err := txn.Exec(sql, executor.StatementOption{}.WithParams([]string{
+		strconv.FormatUint(metadata.TableID, 10),
+		metadata.TableName,
+		metadata.DatabaseName,
+		metadata.Method.String(),
+		metadata.Description,
+		strconv.Itoa(len(metadata.Partitions)),
+	}))
 	if err != nil {
 		return err
 	}
@@ -1709,37 +1722,30 @@ func getPartitionTableCreateSQL(
 	return stmt.ReplaySQL()
 }
 
-func getInsertMetadataSQL(
-	metadata partition.PartitionMetadata,
-) string {
-	return fmt.Sprintf(`
-		insert into %s.%s 
-			(
-				table_id,
-				table_name,
-				database_name,
-				partition_method,
-				partition_description,
-				partition_count
-			)
-		values
-			(
-				%d, 
-				'%s', 
-				'%s',
-				'%s', 
-				'%s',
-				 %d
-			)`,
-		catalog.MO_CATALOG,
-		catalog.MOPartitionMetadata,
-		metadata.TableID,
-		metadata.TableName,
-		metadata.DatabaseName,
-		metadata.Method.String(),
-		metadata.Description,
-		len(metadata.Partitions),
-	)
+func (s *storage) decodePredicate(ctx context.Context, meta *partition.PartitionMetadata, data []byte) (*plan.Expr, *plan.Expr, error) {
+	expr := &plan.Expr{}
+	if err := expr.Unmarshal(data); err != nil {
+		return nil, nil, err
+	}
+	if s.restorePredicate != nil && (meta.Method == partition.PartitionMethod_List || meta.Method == partition.PartitionMethod_Range) {
+		var prev *plan.Expr
+		if n := len(meta.Partitions); n > 0 {
+			prev = meta.Partitions[n-1].Expr
+		}
+		restored, err := s.restorePredicate(ctx, meta.Method, prev, expr)
+		if err != nil {
+			return nil, nil, err
+		}
+		if restored != expr {
+			// Both row layouts must use the same repaired predicate.
+			expr = restored
+			data, err = expr.Marshal()
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return expr, getExprWithRowID(data), nil
 }
 
 func getExprWithRowID(v []byte) *plan.Expr {

@@ -3698,7 +3698,7 @@ func TestInsertAddsCheckConstraintFilter(t *testing.T) {
 				continue
 			}
 			for _, expr := range node.FilterList {
-				if expr.GetF() != nil && expr.GetF().GetFunc().GetObjName() == "coalesce" {
+				if expr.GetF() != nil && expr.GetF().GetFunc().GetObjName() == "_check_constraint_assert" {
 					found = true
 				}
 			}
@@ -4225,7 +4225,7 @@ func TestCheckConstraintWithChildForeignKey(t *testing.T) {
 
 	t.Run("insert ignore", func(t *testing.T) {
 		query := build("INSERT IGNORE INTO emp (empno, deptno) VALUES (1, 10)")
-		assertPlanShape(t, query, "coalesce")
+		assertPlanShape(t, query, "_check_constraint_assert")
 	})
 }
 
@@ -7103,6 +7103,7 @@ func Test_limitUint64(t *testing.T) {
 
 func TestDeleteTruncateLookupErrors(t *testing.T) {
 	ctx := NewMockCompilerContext2(gomock.NewController(t))
+	ctx.EXPECT().GetProcess().Return(nil).AnyTimes()
 	failure := moerr.NewInternalError(t.Context(), "lookup failed")
 	ctx.EXPECT().GetAccountId().Return(uint32(0), failure)
 	allowed, err := canDeleteRewriteToTruncate(ctx, &TableDef{TableType: catalog.SystemClusterRel}, &ObjectRef{})
@@ -7557,4 +7558,17 @@ func TestInsertRowAliasValidation(t *testing.T) {
 			require.ErrorContains(t, err, tc.want)
 		})
 	}
+}
+
+func TestSkipLockedLimitProjection(t *testing.T) {
+	for _, q := range []string{
+		"select count(*) from nation limit 1 for update skip locked",
+		"select distinct n_regionkey from nation limit 2 for update skip locked",
+		"select n_regionkey from nation group by n_regionkey limit 2 for update skip locked",
+	} {
+		_, err := runOneStmt(NewMockOptimizer(false), t, q)
+		require.Error(t, err, q)
+	}
+	_, err := runOneStmt(NewMockOptimizer(false), t, "select n_nationkey from nation order by n_nationkey limit 1 for update skip locked")
+	require.NoError(t, err)
 }

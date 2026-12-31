@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/cachegen"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
 
@@ -75,10 +77,12 @@ type Fulltext2Search struct {
 	emptyGeneration bool
 
 	// Generation captured at Load (same txn snapshot as the loaded data) for the cache's
-	// cross-CN freshness check (IsStale, called off the housekeeping goroutine): loadedTs =
-	// MAX(metadata.timestamp) (REBUILD/MERGE), loadedTailMin/loadedTail = MIN/MAX(tag=1 CdcTail chunk_id)
-	// (replacement/append). cnUUID/accountID are the durable handles to re-query in the background.
-	// genValid is false when capture failed / no resolver (unit tests) → IsStale is a no-op.
+	// cross-CN freshness check (IsStale, called off the housekeeping goroutine without
+	// holding VectorIndexSearch.Mutex): loadedTs = MAX(metadata.timestamp) (REBUILD/MERGE),
+	// loadedTailMin/loadedTail = MIN/MAX(tag=1 CdcTail chunk_id) (replacement/append).
+	// cnUUID/accountID are the durable handles to re-query in the background. genMu
+	// synchronizes concurrent IsStale reads against Load reuse writes.
+	genMu          sync.RWMutex
 	cnUUID         string
 	accountID      uint32
 	loadedTs       int64
@@ -214,15 +218,28 @@ func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) (err error) {
 	// captured generation matches the loaded snapshot exactly. On any capture failure genValid
 	// stays false and IsStale reports the entry as uncheckable-hence-stale (evict + reload to
 	// retry capture) rather than pinning it in cache forever — see IsStale.
-	s.cnUUID = sqlproc.GetService()
-	s.genValid = false
+	cnUUID := sqlproc.GetService()
+	var (
+		accountID     uint32
+		loadedTs      int64
+		loadedTailMin int64
+		loadedTail    int64
+		genValid      bool
+	)
 	if acc, e := sqlproc.GetAccountID(); e == nil && generationReady {
-		s.accountID = acc
 		// Retain exactly the generation used for reuse and assembly. If capture
 		// failed, the uncached load remains usable but uncheckable; IsStale evicts
 		// it instead of assigning a later observation to an older loaded snapshot.
-		s.loadedTs, s.loadedTailMin, s.loadedTail, s.genValid = baseGeneration, observedMin, appliedTail, true
+		accountID, loadedTs, loadedTailMin, loadedTail, genValid = acc, baseGeneration, observedMin, appliedTail, true
 	}
+	s.genMu.Lock()
+	s.cnUUID = cnUUID
+	s.accountID = accountID
+	s.loadedTs = loadedTs
+	s.loadedTailMin = loadedTailMin
+	s.loadedTail = loadedTail
+	s.genValid = genValid
+	s.genMu.Unlock()
 
 	return nil
 }
@@ -295,28 +312,34 @@ func (s *Fulltext2Search) FinishLoadObservation() {
 // goroutine (NOT the search path), so it opens its own short auto-commit txn via the durable
 // cnUUID/accountID captured at load.
 //
-// On a query ERROR it returns (true, err): the most likely cause is the index tables were
-// dropped/rebuilt out from under us (DROP INDEX, restore), so the dead entry must be
-// reclaimed — the next search reloads, or fails cleanly if the index is truly gone. The err
-// is surfaced only for logging. (A no-op reload for a genuinely-transient blip is cheaper
-// than pinning a possibly-dead entry until TTL.) No captured generation (capture failed at load,
-// or no service to re-query) ⇒ (true, nil): the entry cannot self-check freshness, so evict it to
-// force a reload that retries capture. Returning (false, nil) would pin a hot entry — whose TTL
-// keeps sliding on every search — in cache indefinitely, serving pre-CDC/rebuild data forever;
-// the bounded reload (one per freshness sweep) self-heals the moment capture succeeds.
+// On a query ERROR it honors the StaleChecker contract: return (true, err) ONLY when
+// cachegen.IsIndexRelationGone proves the hidden index table was dropped (ErrNoSuchTable);
+// transient RPC, catalog, timeout, or executor errors return (false, err) so a brief TN
+// failover or timeout cannot trigger a CN-wide cache reload storm. No captured generation
+// (capture failed at load, or no service to re-query) ⇒ (true, nil): the entry cannot
+// self-check freshness, so evict it to force a reload that retries capture.
 func (s *Fulltext2Search) IsStale() (bool, error) {
-	if !s.genValid || s.cnUUID == "" {
+	s.genMu.RLock()
+	genValid := s.genValid
+	cnUUID := s.cnUUID
+	accountID := s.accountID
+	loadedTs := s.loadedTs
+	loadedTailMin := s.loadedTailMin
+	loadedTail := s.loadedTail
+	s.genMu.RUnlock()
+
+	if !genValid || cnUUID == "" {
 		return true, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	ts, first, tail, err := QueryGeneration(ctx, s.cnUUID, s.accountID, s.cfg)
+	ts, first, tail, err := QueryGeneration(ctx, cnUUID, accountID, s.cfg)
 	if err != nil {
-		return true, err
+		return cachegen.IsIndexRelationGone(ctx, err), err
 	}
-	stale := ts != s.loadedTs || first != s.loadedTailMin || tail != s.loadedTail
+	stale := ts != loadedTs || first != loadedTailMin || tail != loadedTail
 	logutil.Debugf("[ft2-isstale] index=%s loadedGen=(ts=%d,tail=%d..%d) curGen=(ts=%d,tail=%d..%d) stale=%v",
-		s.cfg.IndexTable, s.loadedTs, s.loadedTailMin, s.loadedTail, ts, first, tail, stale)
+		s.cfg.IndexTable, loadedTs, loadedTailMin, loadedTail, ts, first, tail, stale)
 	return stale, nil
 }
 
@@ -371,15 +394,15 @@ func (s *Fulltext2Search) prepare(proc *sqlexec.SqlProcess, query any, rt vector
 }
 
 // runTopK dispatches the bounded top-k search (ranked bag-of-words vs positional query).
-func (s *Fulltext2Search) runTopK(q Fulltext2Query, k int, pf *prefilter) ([]Result, error) {
+func (s *Fulltext2Search) runTopK(idx *Index, q Fulltext2Query, k int, pf *prefilter) ([]Result, error) {
 	var (
 		results []Result
 		err     error
 	)
 	if q.BagOfWords {
-		results, err = s.idx.SearchBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, k, pf)
+		results, err = idx.SearchBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, k, pf)
 	} else {
-		results, err = s.idx.SearchQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, k, pf)
+		results, err = idx.SearchQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, k, pf)
 	}
 	if err != nil || pf == nil || pf.scoreRange == nil {
 		return results, err
@@ -407,6 +430,8 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 		return []any{}, []float64{}, nil
 	}
 
+	searchIdx := s.idx.withDone(rt.EmitDone)
+
 	// No-LIMIT streaming path: when the caller passes an Emit callback (the TVF does this
 	// only for a query with no pushed LIMIT), yield every matching doc in bounded batches —
 	// no top-K heap, no materialization. Results are handed off through Emit, so return empty
@@ -416,9 +441,9 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 		wantInclude := len(rt.RequestedIncludeColumns) > 0
 		var serr error
 		if q.BagOfWords {
-			serr = s.idx.StreamBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
+			serr = searchIdx.StreamBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
 		} else {
-			serr = s.idx.StreamQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
+			serr = searchIdx.StreamQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
 		}
 		if serr != nil {
 			return nil, nil, serr
@@ -426,7 +451,7 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 		return []any{}, []float64{}, nil
 	}
 
-	results, err := s.runTopK(q, k, pf)
+	results, err := s.runTopK(searchIdx, q, k, pf)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -468,7 +493,7 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 		return nil
 	}
 
-	results, err := s.runTopK(q, k, pf)
+	results, err := s.runTopK(s.idx.withDone(rt.EmitDone), q, k, pf)
 	if err != nil {
 		return err
 	}

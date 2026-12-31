@@ -72,7 +72,7 @@ func admissionOperator(t *testing.T, proc *process.Process) (*UpdateUnique, *mpo
 	require.NoError(t, err)
 	account, err := registry.Open(1 << 30)
 	require.NoError(t, err)
-	op := &UpdateUnique{RowID: 0, Active: 1, Keys: []Key{{2, 3, 4, 5}, {6, 7, 8, 9}}}
+	op := &UpdateUnique{RowID: 0, Active: 1, Keys: []Key{{Original: 2, Current: 3, Proposed: 4, SnapshotHit: 5}, {Original: 6, Current: 7, Proposed: 8, SnapshotHit: 9}}}
 	require.NoError(t, op.SetAllocationAccount(account))
 	t.Cleanup(func() {
 		op.Free(proc, false, nil)

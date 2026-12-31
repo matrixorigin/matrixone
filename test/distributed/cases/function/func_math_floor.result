@@ -191,3 +191,33 @@ a    b    floor(b, 2)
 13    20.89123    20.89
 14    23.40123    23.40
 15    123.45678    123.45
+drop table t1;
+create table directed_src (a decimal(16,15));
+insert into directed_src values (1.25),(-1.25);
+create table directed_dst (lo decimal(24,0), hi decimal(24,0));
+prepare directed from 'insert into directed_dst select floor(a,?),ceil(a,?) from directed_src';
+set @digits = -2;
+execute directed using @digits,@digits;
+select lo,hi from directed_dst order by lo;
+lo    hi
+-100    0
+0    100
+delete from directed_dst;
+set @digits = -3;
+execute directed using @digits,@digits;
+select lo,hi from directed_dst order by lo;
+lo    hi
+-1000    0
+0    1000
+deallocate prepare directed;
+drop table directed_dst, directed_src;
+create table directed_wide (a decimal(45,5));
+insert into directed_wide values (-1.25),(1.25);
+prepare wide from 'select floor(a,?) as lo,ceiling(a,?) as hi from directed_wide order by a';
+set @digits = -64;
+execute wide using @digits,@digits;
+lo    hi
+-10000000000000000000000000000000000000000000000000000000000000000.00000    0.00000
+0.00000    10000000000000000000000000000000000000000000000000000000000000000.00000
+deallocate prepare wide;
+drop table directed_wide;

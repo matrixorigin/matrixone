@@ -109,6 +109,7 @@ type dmlPlanCtx struct {
 	rowIdPos               int
 	updateColPosMap        map[string]int
 	checkMode              updateCheckMode
+	warningOrdinal         int32 // one-based position in the shared selected-row source
 	allDelTableIDs         map[uint64]struct{}
 	allDelTables           map[FkReferKey]struct{}
 	fkRechecks             []*plan.ForeignKeyDef
@@ -3733,6 +3734,16 @@ func makePreUpdateDeletePlan(
 			},
 		}
 	}
+	warningOrdinalPos := -1
+	if delCtx.warningOrdinal != 0 {
+		sourcePos := delCtx.warningOrdinal - 1
+		if sourcePos < 0 || int(sourcePos) >= len(lastNode.ProjectList) {
+			return -1, moerr.NewInternalErrorNoCtx("invalid legacy UPDATE warning ordinal")
+		}
+		warningOrdinalPos = len(projectProjection)
+		projectProjection = append(projectProjection, GetColExpr(lastNode.ProjectList[sourcePos].Typ, 0, sourcePos))
+	}
+
 	projectNode := &Node{
 		NodeType:    plan.Node_PROJECT,
 		Children:    []int32{lastNodeId},
@@ -3776,8 +3787,12 @@ func makePreUpdateDeletePlan(
 			}
 		}
 		offset := len(delCtx.tableDef.Cols)
-		aggList := make([]*Expr, delCtx.updateColLength)
-		for i := 0; i < delCtx.updateColLength; i++ {
+		aggCount := delCtx.updateColLength
+		if warningOrdinalPos >= 0 {
+			aggCount++
+		}
+		aggList := make([]*Expr, aggCount)
+		for i := 0; i < aggCount; i++ {
 			pos := offset + i
 			e := lastNode.ProjectList[pos]
 			name := ""
@@ -3865,6 +3880,10 @@ func makePreUpdateDeletePlan(
 	// Apply CHECK after dedup and the outer-join row-id guard, before any write.
 	if delCtx.updateColLength > 0 && delCtx.checkMode != skipUpdateCheck && len(delCtx.tableDef.Checks) > 0 {
 		var err error
+		var ordinal *Expr
+		if warningOrdinalPos >= 0 {
+			ordinal = GetColExpr(plan.Type{Id: int32(types.T_int64)}, rowTag, int32(warningOrdinalPos))
+		}
 		lastNodeId, err = appendCheckConstraintPlanWithColLookup(
 			builder, bindCtx, delCtx.tableDef, lastNodeId, rowTag,
 			func(name string, tablePos int32) (int32, bool) {
@@ -3872,10 +3891,18 @@ func makePreUpdateDeletePlan(
 					return int32(pos), true
 				}
 				return tablePos, true
-			}, delCtx.checkMode == filterUpdateCheck)
+			}, delCtx.checkMode == filterUpdateCheck, ordinal)
 		if err != nil {
 			return -1, err
 		}
+	}
+
+	if warningOrdinalPos >= 0 {
+		// The existing legacy writer consumes only the OLD and SET slots.
+		// The ordinal has served its last consumer at the CHECK filter.
+		project := getProjectionByLastNode(builder, lastNodeId)[:warningOrdinalPos]
+		lastNodeId = builder.appendNode(&Node{NodeType: plan.Node_PROJECT, Children: []int32{lastNodeId}, ProjectList: project}, bindCtx)
+		delCtx.warningOrdinal = 0
 	}
 
 	// Bind Datalink admission to the same final row as CHECK. REPLACE

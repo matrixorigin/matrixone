@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -76,8 +77,9 @@ type TableConfig struct {
 // compaction). Production points them at the real executor; tests swap them for fakes
 // that return synthetic result batches, optionally dispatching by SQL text.
 var (
-	runSql          = sqlexec.RunSql
-	runStreamingSql = sqlexec.RunStreamingSql
+	runSql           = sqlexec.RunSql
+	runStreamingSql  = sqlexec.RunStreamingSql
+	runSqlAutoCommit = sqlexec.RunSqlAutoCommit
 )
 
 // SubIndexId is the index_id for the i-th tag=0 base sub-index of a build
@@ -218,6 +220,42 @@ func readMetadata(sqlproc *sqlexec.SqlProcess, cfg TableConfig, id string) (chec
 // memory), never silently OOMs.
 const estBytesPerDocHeap = 256
 
+// availHeapBudget returns 80% of memTotal minus current Go heap usage without
+// signed int64 multiplication overflow even if memTotal is near MaxUint64.
+func availHeapBudget(memTotal uint64, goHeap int) int64 {
+	budget := memTotal / 10 * 8
+	if budget > math.MaxInt64 {
+		budget = math.MaxInt64
+	}
+	if goHeap < 0 {
+		goHeap = 0
+	}
+	return int64(budget) - int64(goHeap)
+}
+
+func checkBaseLoadBudgetWithMem(ctx context.Context, cfg TableConfig, ndoc int64, memTotal uint64, goHeap int) error {
+	avail := availHeapBudget(memTotal, goHeap)
+	// Compare before multiplying: an overflowing or negative doc count must
+	// never wrap below avail and admit a doomed load.
+	if ndoc < 0 || (ndoc > 0 && (avail <= 0 || ndoc > avail/estBytesPerDocHeap)) {
+		var needMB int64
+		if ndoc > 0 {
+			if ndoc > math.MaxInt64/estBytesPerDocHeap {
+				needMB = math.MaxInt64 >> 20
+			} else {
+				needMB = (ndoc * estBytesPerDocHeap) >> 20
+			}
+		}
+		return moerr.NewInternalError(ctx, fmt.Sprintf(
+			"fulltext2 index %s.%s needs ~%d MB of heap for %d docs' metadata but only ~%d MB is free "+
+				"(MemoryTotal*0.8 - Go heap). If the index has many deleted rows, MERGE "+
+				"(ALTER TABLE ... ALTER REINDEX ... MERGE) reclaims them and may bring it under budget; "+
+				"otherwise the live index is too large for this CN — add memory",
+			cfg.DbName, cfg.IndexTable, needMB, ndoc, avail>>20))
+	}
+	return nil
+}
+
 // checkBaseLoadBudget fails fast if loading every tag=0 base's per-doc metadata into
 // the Go heap would blow the CN memory budget — the base analogue of
 // checkTailLoadBudget (which guards the tail). It gates on SUM(nrow) (doc count), NOT
@@ -242,17 +280,7 @@ func checkBaseLoadBudget(sqlproc *sqlexec.SqlProcess, cfg TableConfig) error {
 		}
 		ndoc = vector.GetFixedAtNoTypeCheck[int64](bat.Vecs[0], 0)
 	}
-	need := ndoc * estBytesPerDocHeap
-	avail := int64(system.MemoryTotal())*8/10 - int64(system.MemoryGolang())
-	if need > avail {
-		return moerr.NewInternalError(sqlproc.GetContext(), fmt.Sprintf(
-			"fulltext2 index %s.%s needs ~%d MB of heap for %d docs' metadata but only ~%d MB is free "+
-				"(MemoryTotal*0.8 - Go heap). If the index has many deleted rows, MERGE "+
-				"(ALTER TABLE ... ALTER REINDEX ... MERGE) reclaims them and may bring it under budget; "+
-				"otherwise the live index is too large for this CN — add memory",
-			cfg.DbName, cfg.IndexTable, need>>20, ndoc, avail>>20))
-	}
-	return nil
+	return checkBaseLoadBudgetWithMem(sqlproc.GetContext(), cfg, ndoc, system.MemoryTotal(), system.MemoryGolang())
 }
 
 // LoadAllBases loads every tag=0 base sub-index listed in the metadata table.
@@ -622,7 +650,7 @@ func checkTailLoadBudgetAfter(sqlproc *sqlexec.SqlProcess, cfg TableConfig, afte
 	// the SUM passes. Conservative (may reject a borderline load that would just fit); a
 	// clear "compact/add memory" error beats a node-killing OOM.
 	const tailLoadPeakFactor = 3
-	avail := int64(system.MemoryTotal()/10*8) - int64(system.MemoryGolang())
+	avail := availHeapBudget(system.MemoryTotal(), system.MemoryGolang())
 	// Compare before multiplying: an overflowing estimate must never admit a load.
 	if need < 0 || (need > 0 && (avail <= 0 || need > avail/tailLoadPeakFactor)) {
 		return moerr.NewInternalError(sqlproc.GetContext(), fmt.Sprintf(
@@ -723,6 +751,7 @@ func loadTailSegmentsAfter(sqlproc *sqlexec.SqlProcess, cfg TableConfig, after i
 				return nil, nil, 0, derr
 			}
 			seg.Recency = f.ChunkId
+			seg.isTail = true
 			segs = append(segs, seg)
 		case nDeletes > 0:
 			recs, derr := DecodeDeleteLog(records)
@@ -993,12 +1022,12 @@ func QueryGeneration(ctx context.Context, cnUUID string, accountID uint32, cfg T
 		}
 	}()
 	tsSQL, tailSQL := StaleGenSqls(cfg)
-	res, err := sqlexec.RunSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tsSQL)
+	res, err := runSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tsSQL)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	ts = consumeScalarInt64(res)
-	res, err = sqlexec.RunSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tailSQL)
+	res, err = runSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tailSQL)
 	if err != nil {
 		return 0, 0, 0, err
 	}

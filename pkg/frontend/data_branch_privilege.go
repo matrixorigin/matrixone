@@ -722,7 +722,8 @@ func validateDataBranchDeleteDatabaseTarget(
 
 func branchDeleteDatabaseTableIDsSQL(accId uint32, dbName string) string {
 	whereClause := buildTableInfoListWhereClause(dbName, "", accId)
-	// The common filter already excludes sequences and internal tables.
+	// Match the 4.2 database clone inventory before checking base tables.
+	whereClause += fmt.Sprintf(" and relkind != %s", quoteSQLStringLiteral(catalog.SystemSequenceRel))
 	whereClause += fmt.Sprintf(" and relkind != %s", quoteSQLStringLiteral(catalog.SystemViewRel))
 	return fmt.Sprintf(
 		"select rel_id, relname from %s.%s where %s",

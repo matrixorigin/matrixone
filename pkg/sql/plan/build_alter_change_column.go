@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -35,6 +34,7 @@ func ChangeColumn(
 	alterPlan *plan.AlterTable,
 	spec *tree.AlterTableChangeColumnClause,
 	alterCtx *AlterTableContext,
+	pendingIndexes ...*plan.IndexDef,
 ) error {
 	tableDef := alterPlan.CopyTableDef
 
@@ -83,7 +83,7 @@ func ChangeColumn(
 	}
 
 	err := updateNewColumnInTableDef(
-		cctx, tableDef, oCol, specNewColumn, spec.Position, true,
+		cctx, tableDef, oCol, specNewColumn, spec.Position, nil, true, pendingIndexes,
 	)
 	if err != nil {
 		return err
@@ -117,6 +117,7 @@ func buildColumnAndConstraint(
 	specNewColumn *tree.ColumnTableDef,
 	colType plan.Type,
 	deferGenerated bool,
+	pendingIndexes []*plan.IndexDef,
 ) (*ColDef, error) {
 	newColName := specNewColumn.Name.ColName()
 	newColNameOrigin := specNewColumn.Name.ColNameOrigin()
@@ -185,13 +186,7 @@ func buildColumnAndConstraint(
 				},
 			}
 
-			constrNames := map[string]bool{}
-			// Check not empty constraint name whether is duplicated.
-			for _, idx := range targetTableDef.Indexes {
-				nameLower := sqlcompat.ToLower(idx.IndexName)
-				constrNames[nameLower] = true
-			}
-			// set empty constraint names(index and unique index)
+			constrNames := alterIndexNames(targetTableDef.Indexes, pendingIndexes)
 			setEmptyUniqueIndexName(constrNames, uniqueIndex)
 
 			indexDef, err := checkAddColumWithUniqueKey(ctx.GetContext(), targetTableDef, uniqueIndex)
@@ -225,7 +220,8 @@ func buildColumnAndConstraint(
 				return nil, err
 			}
 			if !deferGenerated {
-				generatedCol.Expr, err = bindGeneratedExpr(attribute.Expr, colType, targetTableDef.Cols, ctx.GetContext())
+				inputs, bindCtx := freshSchemaColumns(ctx.GetContext(), targetTableDef, targetTableDef.Cols, nil)
+				generatedCol.Expr, err = bindGeneratedExpr(attribute.Expr, colType, inputs, bindCtx)
 				if err != nil {
 					return nil, err
 				}

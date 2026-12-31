@@ -267,6 +267,58 @@ func TestTrackLoadFilesDeletesOnlyRolledBackGeneration(t *testing.T) {
 	require.False(t, txn.engine.cloneTxnCache.IsSharedFile(txnOp.Txn().ID, first))
 }
 
+func TestLoadRollbackOwnershipAtPrepare(t *testing.T) {
+	for _, failPrepare := range []bool{false, true} {
+		t.Run(map[bool]string{false: "prepared", true: "prepare failed"}[failPrepare], func(t *testing.T) {
+			ctx := t.Context()
+			fs := newCleanFS(t)
+			defer fs.Close(ctx)
+			op, closeFn := client.NewTestTxnOperator(ctx)
+			defer closeFn()
+			colexec.NewServer("")
+			proc := testutil.NewProc(t)
+			txn := &Transaction{
+				proc:            proc,
+				engine:          &Engine{cloneTxnCache: newCloneTxnCache(), fs: fs},
+				op:              op,
+				deletedBlocks:   &deletedBlocks{offsets: map[uint64]map[types.Blockid][]int64{}},
+				batchSelectList: make(map[*batch.Batch][]int64),
+			}
+			op.AddWorkspace(txn)
+			txn.SetCloneTxn(1)
+			stats := mockStatsList(t, 1)
+			name := stats[0].ObjectName().String()
+			require.NoError(t, writeObjectToFS(ctx, fs, name))
+			txn.TrackLoadFiles(name)
+			store := catalogCreateTNStoreForTest()
+			if failPrepare {
+				store.Shards = nil
+			}
+			txn.appendWorkspaceEntryLocked(Entry{
+				typ: INSERT, tableId: 42, fileName: name, tnStore: store,
+				bat: cloneObjectStatsBatchForTest(t, proc.Mp(), stats...),
+			})
+			reqs, err := txn.Commit(ctx)
+			if failPrepare {
+				require.ErrorContains(t, err, "no reported shard")
+			} else {
+				require.NoError(t, err)
+				require.Len(t, reqs, 1)
+			}
+			// A failed TN commit rolls back the prepared workspace after unlock.
+			// Another LOAD can already have adopted the same name at this point.
+			require.NoError(t, txn.Rollback(ctx))
+			_, err = fs.StatFile(ctx, name)
+			if failPrepare {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+			} else {
+				require.NoError(t, err)
+			}
+			require.False(t, txn.engine.cloneTxnCache.IsSharedFile(op.Txn().ID, name))
+		})
+	}
+}
+
 func TestLoadFileCleanupFailureDoesNotAbortTransactionTeardown(t *testing.T) {
 	const cleanupTimeout = 20 * time.Millisecond
 	for _, tc := range []struct {
@@ -449,6 +501,25 @@ func TestCloneTxnIntermediateGCKeepsTxnLocalSharedObjects(t *testing.T) {
 	require.NoError(t, txn.GCObjsByIdxRange(0, 0))
 	require.True(t, objectExistsInFS(ctx, fs, committedSourceName))
 	require.True(t, objectExistsInFS(ctx, fs, txnLocalName))
+}
+
+func TestEngineClosePreservesRollbackProtection(t *testing.T) {
+	op, release := client.NewTestTxnOperator(context.Background())
+	defer release()
+	pool, err := ants.NewPool(1)
+	require.NoError(t, err)
+	e := &Engine{cloneTxnCache: newCloneTxnCache(), gcPool: pool}
+	txn := &Transaction{engine: e, op: op}
+	txn.SetCloneTxn(1)
+	e.cloneTxnCache.AddSharedFile(op.Txn().ID, "committed")
+
+	// A replay rollback can overlap shutdown. A committed source must never
+	// reach the delete pool, even after that pool stops accepting work.
+	done := make(chan error, 1)
+	go func() { done <- gcFiles(txn, cloneGCTxnRollback, "committed") }()
+	require.NoError(t, e.Close())
+	require.NoError(t, <-done)
+	require.NoError(t, gcFiles(txn, cloneGCTxnRollback, "committed"))
 }
 
 func TestCloneTxnRollbackGCDeletesTxnLocalSharedObjects(t *testing.T) {

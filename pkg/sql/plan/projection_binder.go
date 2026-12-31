@@ -135,7 +135,7 @@ func (b *ProjectionBinder) bindGroupedProjection(colPos int32) (*plan.Expr, erro
 		raw.Typ.EnumCollation = 0
 		return raw, nil
 	}
-	if raw, ok, err := storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, value); err != nil || ok {
+	if raw, ok, err := b.builder.storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, value); err != nil || ok {
 		return raw, err
 	}
 	return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())

@@ -34,8 +34,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -46,10 +48,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/predefine"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -1221,13 +1225,8 @@ func (d *dynamicCtx) forceUpdateQuery(
 	} else {
 		to = types.TimestampToTS(d.de.LatestLogtailAppliedTime())
 
-		for i := range tbls {
-			tbl, ok := buildTablePairFromCache(d.de, accs[i], dbs[i], tbls[i], to, false)
-			if !ok {
-				continue
-			}
-
-			pairs = append(pairs, tbl)
+		if pairs, err = buildTablePairs(ctx, d.de, accs, dbs, tbls, to, false); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1693,14 +1692,24 @@ type alphaError struct {
 	err   error
 }
 
-func buildTablePairFromCache(
-	eng engine.Engine,
+// findStatsTable returns the version of a table in an acquired account that the
+// statistics of a snapshot describe, or nil.
+func findStatsTable(cc *cache.CatalogCache, pin cache.AccountPin, accId, dbId, tblId uint64, snapshot types.TS) *cache.TableItem {
+	item := cc.GetTableByIdAndTime(uint32(accId), dbId, tblId, snapshot.ToTimestamp())
+	if item == nil && !cc.CanServeAccount(pin, snapshot) {
+		// The account was loaded with a later version of the table. It serves as
+		// well: only the names, the kind and the key position are used.
+		item = cc.GetTableById(uint32(accId), dbId, tblId)
+	}
+	return item
+}
+
+func buildTablePairFromItem(
+	item *cache.TableItem,
 	accId, dbId, tblId uint64,
 	snapshot types.TS,
 	onlyUpdateTS bool,
 ) (tbl tablePair, ok bool) {
-
-	item := eng.(*Engine).GetLatestCatalogCache().GetTableByIdAndTime(uint32(accId), dbId, tblId, snapshot.ToTimestamp())
 	if item == nil || item.IsDeleted() {
 		// account, db, tbl may delete already
 		// the `update_time` not change anymore
@@ -1723,6 +1732,146 @@ func buildTablePairFromCache(
 	tbl.onlyUpdateTS = onlyUpdateTS
 
 	return tbl, true
+}
+
+// buildTablePairs leaves out the tables that do not exist or have no statistics.
+// The tables may belong to accounts that nobody uses. Those accounts are not
+// loaded into the catalog cache for this. Their tables are read together.
+func buildTablePairs(
+	ctx context.Context,
+	eng engine.Engine,
+	accs, dbs, tbls []uint64,
+	snapshot types.TS,
+	onlyUpdateTS bool,
+) (pairs []tablePair, err error) {
+	de := eng.(*Engine)
+	cc := de.GetLatestCatalogCache()
+	found := make([]tablePair, len(tbls)) // in the order of tbls
+	resolve := func(i int, item *cache.TableItem) {
+		found[i], _ = buildTablePairFromItem(item, accs[i], dbs[i], tbls[i], snapshot, onlyUpdateTS)
+	}
+	var missing []int
+	for i := range tbls {
+		pin, ok := cc.TryAcquireAccount(uint32(accs[i]))
+		if !ok && uint32(accs[i]) == catalog.System_Account {
+			// In use all the time, and it has built-in tables.
+			if cc, pin, err = de.acquireCatalog(ctx, catalog.System_Account); err != nil {
+				return nil, err
+			}
+			ok = true
+		}
+		if !ok {
+			missing = append(missing, i)
+			continue
+		}
+		item := findStatsTable(cc, pin, accs[i], dbs[i], tbls[i], snapshot)
+		if item == nil && pin.Partial() {
+			missing = append(missing, i)
+		} else {
+			resolve(i, item)
+		}
+		pin.Release()
+	}
+	if len(missing) > 0 {
+		id := func(i int) statsTableID { return statsTableID{accs[i], tbls[i]} }
+		if err = de.readStatsTables(ctx, missing, id, func(i int, item *cache.TableItem) {
+			if item != nil && (dbs[i] == 0 || item.DatabaseId == dbs[i]) {
+				resolve(i, item)
+			}
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return slices.DeleteFunc(found, func(tbl tablePair) bool { return !tbl.valid }), nil
+}
+
+type statsTableID struct{ account, table uint64 }
+
+const (
+	statsTablesPerRead = 1024
+
+	readStatsTablesSQL = "select account_id, rel_id, reldatabase_id, reldatabase, relname, relkind" +
+		" from `mo_catalog`.`mo_tables` where account_id in (%s) and rel_id in (%s)"
+	readStatsKeysSQL = "select account_id, att_relname_id, attr_seqnum" +
+		" from `mo_catalog`.`mo_columns` where account_id in (%s) and att_relname_id in (%s) and att_constraint_type = 'p'"
+)
+
+// readStatsTables reads from the catalog tables what buildTablePairFromItem
+// needs, and passes it to resolve for each index, or nil if the table does not
+// exist. All tables are read at one snapshot, but only the metadata of one
+// chunk is in memory.
+func (e *Engine) readStatsTables(ctx context.Context, indexes []int, id func(int) statsTableID, resolve func(int, *cache.TableItem)) (err error) {
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	op, err := e.newCatalogReadTxn(ctx, e.LatestLogtailAppliedTime())
+	if err != nil {
+		return err
+	}
+	defer func() { finishReplayTransaction(ctx, e.Hints().CommitOrRollbackTimeout, op, err) }()
+	return resolveStatsTables(indexes, id, func(accounts, tables []uint64) (map[statsTableID]*cache.TableItem, error) {
+		return readStatsTableChunk(ctx, op, accounts, tables)
+	}, resolve)
+}
+
+func resolveStatsTables(
+	indexes []int,
+	id func(int) statsTableID,
+	read func(accounts, tables []uint64) (map[statsTableID]*cache.TableItem, error),
+	resolve func(int, *cache.TableItem),
+) error {
+	for chunk := range slices.Chunk(indexes, statsTablesPerRead) {
+		accounts, tables := make([]uint64, len(chunk)), make([]uint64, len(chunk))
+		for n, i := range chunk {
+			accounts[n], tables[n] = id(i).account, id(i).table
+		}
+		slices.Sort(accounts)
+		found, err := read(slices.Compact(accounts), tables)
+		if err != nil {
+			return err
+		}
+		for _, i := range chunk {
+			resolve(i, found[id(i)])
+		}
+	}
+	return nil
+}
+
+func readStatsTableChunk(ctx context.Context, op client.TxnOperator, accounts, tables []uint64) (map[statsTableID]*cache.TableItem, error) {
+	accountList, releaseAccounts := intsJoin(accounts, ",")
+	defer releaseAccounts()
+	tableList, releaseTables := intsJoin(tables, ",")
+	defer releaseTables()
+	read := func(format string, add func(id statsTableID, bat *batch.Batch, row int)) error {
+		result, err := execReadSql(ctx, op, fmt.Sprintf(format, accountList, tableList), true)
+		if err != nil {
+			return err
+		}
+		defer result.Close()
+		for _, bat := range result.Batches {
+			accounts := vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[0])
+			tables := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1])
+			for row := range bat.RowCount() {
+				add(statsTableID{uint64(accounts[row]), tables[row]}, bat, row)
+			}
+		}
+		return nil
+	}
+	found := make(map[statsTableID]*cache.TableItem, len(tables))
+	if err := read(readStatsTablesSQL, func(id statsTableID, bat *batch.Batch, row int) {
+		found[id] = &cache.TableItem{
+			AccountId: uint32(id.account), Id: id.table, PrimarySeqnum: -1,
+			DatabaseId:   vector.GetFixedAtNoTypeCheck[uint64](bat.Vecs[2], row),
+			DatabaseName: bat.Vecs[3].GetStringAt(row),
+			Name:         bat.Vecs[4].GetStringAt(row),
+			Kind:         bat.Vecs[5].GetStringAt(row),
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return found, read(readStatsKeysSQL, func(id statsTableID, bat *batch.Batch, row int) {
+		if item := found[id]; item != nil {
+			item.PrimarySeqnum = int(vector.GetFixedAtNoTypeCheck[uint16](bat.Vecs[2], row))
+		}
+	})
 }
 
 func (tp *tablePair) String() string {
@@ -1788,6 +1937,19 @@ func (d *dynamicCtx) cleanTableStock() {
 	d.tableStock.tbls = d.tableStock.tbls[:0]
 }
 
+// snapshotTableStock returns the pending table pairs in an invocation-owned
+// backing array. alphaTask mutates its input after the collector lock is
+// released; neither concurrent stock cleanup nor appends may alias that input.
+func (d *dynamicCtx) snapshotTableStock() []tablePair {
+	d.Lock()
+	defer d.Unlock()
+
+	tbls := make([]tablePair, len(d.tableStock.tbls))
+	copy(tbls, d.tableStock.tbls)
+
+	return tbls
+}
+
 func (d *dynamicCtx) tableStatsExecutor(
 	ctx context.Context,
 	service string,
@@ -1832,15 +1994,7 @@ func (d *dynamicCtx) tableStatsExecutor(
 				return err
 			}
 
-			d.Lock()
-			tbls := d.tableStock.tbls[:]
-			d.Unlock()
-
-			if timeout, err = d.alphaTask(
-				newCtx, service,
-				tbls,
-				"main routine",
-			); err != nil {
+			if timeout, err = d.runStatsCollectionRound(newCtx, service); err != nil {
 				logutil.Info(logHeader,
 					zap.String("source", "table stats top executor"),
 					zap.String("exit by alpha err", err.Error()))
@@ -1865,6 +2019,14 @@ func (d *dynamicCtx) tableStatsExecutor(
 			d.cleanTableStock()
 		}
 	}
+}
+
+// runStatsCollectionRound is the executor handoff to an exclusive alpha round.
+func (d *dynamicCtx) runStatsCollectionRound(
+	ctx context.Context,
+	service string,
+) (timeout bool, err error) {
+	return d.alphaTask(ctx, service, d.snapshotTableStock(), "main routine")
 }
 
 func (d *dynamicCtx) prepare(
@@ -1948,6 +2110,8 @@ func (d *dynamicCtx) callAlphaWithRetry(
 	return nil
 }
 
+// alphaTask mutates tbls and its elements; callers give it exclusive ownership
+// for the lifetime of the invocation (including all submitted workers).
 func (d *dynamicCtx) alphaTask(
 	ctx context.Context,
 	service string,
@@ -2281,9 +2445,11 @@ func (d *dynamicCtx) gamaInsertNewTables(
 	}
 
 	var val any
-	var accId, dbId, tblId uint64
-	snapshot := eng.LatestLogtailAppliedTime()
-	for i := range sqlRet.RowCount() {
+	rows := sqlRet.RowCount()
+	accIds := make([]uint64, 0, rows)
+	dbIds := make([]uint64, 0, rows)
+	tblIds := make([]uint64, 0, rows)
+	for i := range rows {
 		if val, err = sqlRet.Value(ctx, i, 5); err != nil {
 			return
 		}
@@ -2295,25 +2461,21 @@ func (d *dynamicCtx) gamaInsertNewTables(
 		if val, err = sqlRet.Value(ctx, i, 0); err != nil {
 			return
 		}
-		accId = uint64(val.(uint32))
+		accId := uint64(val.(uint32))
 
 		if val, err = sqlRet.Value(ctx, i, 2); err != nil {
 			return
 		}
-		dbId = val.(uint64)
+		dbId := val.(uint64)
 
 		if val, err = sqlRet.Value(ctx, i, 4); err != nil {
 			return
 		}
-		tblId = val.(uint64)
-
-		if tp, ok := buildTablePairFromCache(
-			eng, accId, dbId, tblId,
-			types.TimestampToTS(snapshot), false); !ok {
-			continue
-		} else {
-			pairs = append(pairs, tp)
-		}
+		accIds, dbIds, tblIds = append(accIds, accId), append(dbIds, dbId), append(tblIds, val.(uint64))
+	}
+	if pairs, err = buildTablePairs(ctx, eng, accIds, dbIds, tblIds,
+		types.TimestampToTS(eng.LatestLogtailAppliedTime()), false); err != nil {
+		return
 	}
 
 	if len(pairs) == 0 {
@@ -2433,21 +2595,6 @@ func (d *dynamicCtx) gamaUpdateForgotten(
 			zap.Error(err))
 	}()
 
-	idsToPairs := func(accIds, dbIds, tblIds []uint64, to types.TS) []tablePair {
-		tbls := make([]tablePair, 0, 1)
-
-		for i := range tblIds {
-			tbl, ok := buildTablePairFromCache(de, accIds[i], dbIds[i], tblIds[i], to, false)
-			if !ok {
-				continue
-			}
-
-			tbls = append(tbls, tbl)
-		}
-
-		return tbls
-	}
-
 	retrieveIds := func(sql string) ([]uint64, []uint64, []uint64, error) {
 		var (
 			accIds []uint64
@@ -2486,7 +2633,9 @@ func (d *dynamicCtx) gamaUpdateForgotten(
 			return err
 		}
 
-		tbls = idsToPairs(accIds, dbIds, tblIds, types.TimestampToTS(snapshot))
+		if tbls, err = buildTablePairs(ctx, de, accIds, dbIds, tblIds, types.TimestampToTS(snapshot), false); err != nil {
+			return err
+		}
 
 		nullStatsCnt = len(tbls)
 
@@ -3088,7 +3237,7 @@ func getChangedTableList(
 
 	// Keep input positions for tables that bypass TN and resolve them at
 	// the same snapshot as the response, preserving order and duplicates.
-	var nullTSRows []int
+	var nullTSAcc, nullTSDB, nullTSTbl []uint64
 
 	whichTN := func(string) ([]uint64, error) { return nil, nil }
 	payload := func(tnShardID uint64, parameter string, proc *process.Process) ([]byte, error) {
@@ -3098,7 +3247,9 @@ func getChangedTableList(
 		} else {
 			for i := range tbls {
 				if ts[i].IsEmpty() {
-					nullTSRows = append(nullTSRows, i)
+					nullTSAcc = append(nullTSAcc, accs[i])
+					nullTSDB = append(nullTSDB, dbs[i])
+					nullTSTbl = append(nullTSTbl, tbls[i])
 				} else {
 					req.AccIds = append(req.AccIds, accs[i])
 					req.DatabaseIds = append(req.DatabaseIds, dbs[i])
@@ -3180,17 +3331,19 @@ func getChangedTableList(
 		return
 	}
 
-	appendTable := func(acc, db, id uint64) {
-		if tp, ok := buildTablePairFromCache(de, acc, db, id, *to, false); ok {
-			*pairs = append(*pairs, tp)
-		}
+	found, err := buildTablePairs(ctx, de, nullTSAcc, nullTSDB, nullTSTbl, *to, false)
+	if err != nil {
+		return err
 	}
-	for _, i := range nullTSRows {
-		appendTable(accs[i], dbs[i], tbls[i])
+	*pairs = append(*pairs, found...)
+
+	// a table in the response means there exists updates,
+	// need calculate the size/rows...
+	if found, err = buildTablePairs(ctx, de, resp.AccIds, resp.DatabaseIds, resp.TableIds, *to, false); err != nil {
+		return err
 	}
-	for i := range resp.AccIds {
-		appendTable(resp.AccIds[i], resp.DatabaseIds[i], resp.TableIds[i])
-	}
+	*pairs = append(*pairs, found...)
+
 	return
 }
 

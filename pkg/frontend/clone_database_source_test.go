@@ -71,6 +71,8 @@ func TestCollectCloneDatabaseSourceReusesFKDefinitions(t *testing.T) {
 			bh.sql2result[buildTableInfoListSQL(database, "", timestamp.Timestamp{PhysicalTime: ts}, 7)] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
 				{"child", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
 				{"parent", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
+				// RESTORE also lists sequences but CLONE must not load or copy them.
+				{"seq", "BASE TABLE", catalog.SystemSequenceRel, ""},
 			})
 			for table, ddl := range map[string]string{
 				"parent": "create table source_db.parent (id int primary key)",
@@ -91,6 +93,7 @@ func TestCollectCloneDatabaseSourceReusesFKDefinitions(t *testing.T) {
 				return source
 			}
 			source := collect(t)
+			require.Len(t, source.srcTblInfos, 2)
 			require.Len(t, bh.executedSQLs, 4)
 			parent := slices.Index(source.sortedFkTbls, genKey(database, "parent"))
 			child := slices.Index(source.sortedFkTbls, genKey(database, "child"))

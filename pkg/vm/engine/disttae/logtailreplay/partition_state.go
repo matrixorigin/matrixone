@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/bits"
 	"runtime/trace"
 	"slices"
 	"strings"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/tidwall/btree"
 
@@ -189,8 +191,10 @@ func (p *PartitionState) handleDataObjectEntry(
 		p.lastFlushTimestamp = commitTS
 	}
 
-	if objEntry.Size() == 0 || (objEntry.GetAppendable() && objEntry.DeleteTime.IsEmpty()) {
-		// CN doesn't consume the create event of appendable object
+	// A checkpoint creation row can already describe a flushed appendable
+	// object even if its drop belongs to a later checkpoint. The live
+	// logtail handlers below still filter appendable creation events.
+	if objEntry.Size() == 0 {
 		return
 	}
 
@@ -312,7 +316,8 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 	if commitTS.GT(&p.lastFlushTimestamp) {
 		p.lastFlushTimestamp = commitTS
 	}
-	if objEntry.Size() == 0 || (objEntry.GetAppendable() && objEntry.DeleteTime.IsEmpty()) {
+	// Persisted appendable tombstones follow the same rule as data objects.
+	if objEntry.Size() == 0 {
 		return
 	}
 
@@ -342,7 +347,7 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 	}
 
 	// for appendable object, gc rows when delete object
-	if !objEntry.GetAppendable() {
+	if !objEntry.GetAppendable() || objEntry.DeleteTime.IsEmpty() {
 		return
 	}
 
@@ -1881,7 +1886,7 @@ func (it *tombstoneBlockIterator) objectVisible(id *types.Objectid) bool {
 	return it.visible
 }
 
-func (it *tombstoneBlockIterator) loadNextBlock() bool {
+func (it *tombstoneBlockIterator) loadNextBlock(ctx context.Context) bool {
 	// Release previous block
 	if it.release != nil {
 		it.release()
@@ -1895,9 +1900,17 @@ func (it *tombstoneBlockIterator) loadNextBlock() bool {
 	blk := it.blocks[it.blockIdx]
 	it.blockIdx++
 
+	// The merge consumes the data immediately after the metadata. For small
+	// objects let a cold metadata GET fill the same disk cache that ReadDeletes
+	// would otherwise populate with a second GET. Do not preload large objects
+	// just to obtain a head, or change the policy of subsequent blocks.
+	if size := it.obj.Size(); it.blockIdx == 1 && size > 0 && size <= 4<<20 {
+		ctx = objectio.WithFullObjectRead(ctx, *it.obj.ObjectShortName())
+	}
+
 	cnCreated := it.obj.GetCNCreated()
 	if _, it.release, it.err = ioutil.ReadDeletes(
-		it.ctx, blk.MetaLoc[:], it.fs, cnCreated, it.persistedDel, nil,
+		ctx, blk.MetaLoc[:], it.fs, cnCreated, it.persistedDel, nil,
 	); it.err != nil {
 		return false
 	}
@@ -1918,6 +1931,10 @@ func (it *tombstoneBlockIterator) loadNextBlock() bool {
 }
 
 func (it *tombstoneBlockIterator) next() bool {
+	return it.nextWithContext(it.ctx)
+}
+
+func (it *tombstoneBlockIterator) nextWithContext(ctx context.Context) bool {
 	if it.inMemRows != nil {
 		for it.rowIdx < len(it.inMemRows) {
 			if it.objectVisible(it.inMemRows[it.rowIdx].BorrowObjectID()) {
@@ -1950,7 +1967,7 @@ func (it *tombstoneBlockIterator) next() bool {
 			return true
 		}
 
-		if !it.loadNextBlock() {
+		if !it.loadNextBlock(ctx) {
 			return false
 		}
 	}
@@ -1991,6 +2008,132 @@ func (h *minHeap) Pop() interface{} {
 	return x
 }
 
+// Keep the ordinary eight readers per large merge. Share the extra I/O
+// parallelism across all high fan-out counts on this CN, without queueing
+// callers for permits or multiplying the extra load by concurrent queries.
+var extraTombstoneReaders = make(chan struct{}, 24)
+
+// Find the first visible row in each stream. Each worker owns one iterator at
+// a time and writes only its own slot. Exhausted streams release their blocks
+// immediately, so a slow read need not hold up the next batch of objects.
+func loadTombstoneHeads(ctx context.Context, streams []*tombstoneBlockIterator) (minHeap, error) {
+	heads := make(minHeap, len(streams), len(streams)+1)
+	load := func(ctx context.Context, i int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		it := streams[i]
+		if it.nextWithContext(ctx) {
+			heads[i] = heapItem{rowId: it.current(), iter: it}
+		}
+		return it.err
+	}
+	compact := func() minHeap {
+		return slices.DeleteFunc(heads, func(item heapItem) bool { return item.iter == nil })
+	}
+	if len(streams) < 4 {
+		// Keep tiny merges on the caller, without spawning I/O workers.
+		for i := range streams {
+			if err := load(ctx, i); err != nil {
+				return nil, err
+			}
+		}
+		return compact(), nil
+	}
+	readers := min(8, len(streams))
+	group, readCtx := errgroup.WithContext(ctx)
+	var next atomic.Int64
+	read := func() error {
+		for {
+			i := int(next.Add(1)) - 1
+			if i >= len(streams) {
+				return readCtx.Err()
+			}
+			if err := load(readCtx, i); err != nil {
+				return err
+			}
+		}
+	}
+	for range readers {
+		group.Go(read)
+	}
+	// Reserve at least four streams per reader before expanding the pool.
+extra:
+	for i := readers; i < min(len(streams)/4, readers+cap(extraTombstoneReaders)); i++ {
+		select {
+		case extraTombstoneReaders <- struct{}{}:
+			group.Go(func() error {
+				defer func() { <-extraTombstoneReaders }()
+				return read()
+			})
+		default:
+			break extra
+		}
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	return compact(), nil
+}
+
+// A visible tombstone object can outlive all the data objects it targets
+// after a rewrite. Only prune when its entire RowID interval is disjoint
+// from this snapshot. TN files still need their commit column validated.
+type tombstoneTargets struct {
+	state    *PartitionState
+	snapshot types.TS
+	visible  []types.Objectid
+}
+
+func (t *tombstoneTargets) mayOverlap(obj *objectio.ObjectEntry) bool {
+	if !obj.GetCNCreated() || obj.GetAppendable() {
+		return true
+	}
+	zm := obj.SortKeyZoneMap()
+	if !zm.IsInited() || zm.GetType() != types.T_Rowid || zm.MaxTruncated() ||
+		len(zm.GetMinBuf()) != types.RowidSize || len(zm.GetMaxBuf()) != types.RowidSize {
+		return true
+	}
+	lo, hi := types.Rowid(zm.GetMinBuf()), types.Rowid(zm.GetMaxBuf())
+	if hi.LT(&lo) {
+		return true
+	}
+	first, last := lo.BorrowObjectID(), hi.BorrowObjectID()
+	if first.EQ(last) {
+		return t.state.IsDataObjectVisible(first, t.snapshot)
+	}
+
+	// The name index uses byte order, but RowIDs compare the file offset
+	// numerically. Build the matching order once, only for multi-object ranges.
+	if t.visible == nil {
+		t.visible = make([]types.Objectid, 0, t.state.dataObjectsNameIndex.Len())
+		iter := t.state.dataObjectsNameIndex.Iter()
+		for ok := iter.First(); ok; ok = iter.Next() {
+			entry := iter.Item()
+			if entry.Visible(t.snapshot) {
+				t.visible = append(t.visible, *entry.ObjectName().ObjectId())
+			}
+		}
+		iter.Release()
+		slices.SortFunc(t.visible, compareObjectIDs)
+	}
+	i, _ := slices.BinarySearchFunc(t.visible, *first, compareObjectIDs)
+	if i < len(t.visible) && t.visible[i].LE(last) {
+		return true
+	}
+	// A CN can persist deletes before the appendable data is flushed.
+	// Any in-memory candidate suffices; next checks its actual visibility.
+	if t.state.rows.Len() == 0 {
+		return false
+	}
+	rows := t.state.rows.Iter()
+	defer rows.Release()
+	pivot := &RowEntry{BlockID: objectio.NewBlockidWithObjectID(first, 0), Time: types.MaxTs()}
+	return rows.Seek(pivot) && rows.Item().BlockID.Object().LE(last)
+}
+
+func compareObjectIDs(a, b types.Objectid) int { return a.Compare(&b) }
+
 // countTombstoneStatsWithMerge uses streaming merge-based deduplication for large datasets
 func (p *PartitionState) countTombstoneStatsWithMerge(
 	ctx context.Context,
@@ -2012,7 +2155,14 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 		}
 	}()
 
+	targets := tombstoneTargets{state: p, snapshot: snapshot}
 	for _, obj := range objects {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		if !targets.mayOverlap(&obj) {
+			continue
+		}
 		cnCreated := obj.GetCNCreated()
 		isAppendable := obj.GetAppendable()
 		needCheckCommitTs := !cnCreated || isAppendable
@@ -2049,15 +2199,14 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 			p:            p,
 		}
 
-		if it.next() {
-			iterators = append(iterators, it)
-		} else if it.err != nil {
-			releaseIterator(it)
-			return stats, it.err
-		}
+		iterators = append(iterators, it)
+	}
+	h, err := loadTombstoneHeads(ctx, iterators)
+	if err != nil {
+		return stats, err
 	}
 
-	// The heap deduplicates adjacent RowIDs. HandleRowsDelete indexes by
+	// The heap merges sorted RowID streams. HandleRowsDelete indexes by
 	// tombstone object and descending version, so sort the memory stream by
 	// deleted RowID first. The partition owns these entries for the entire read.
 	if n := p.inMemTombstoneRowIdIndex.Len(); n != 0 {
@@ -2073,45 +2222,74 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 		slices.SortFunc(rows, (*types.Rowid).Compare)
 		it := &tombstoneBlockIterator{inMemRows: rows, snapshot: snapshot, p: p}
 		if it.next() {
-			iterators = append(iterators, it)
+			h = append(h, heapItem{rowId: it.current(), iter: it})
 		}
-	}
-
-	h := make(minHeap, 0, len(iterators))
-	for _, it := range iterators {
-		h = append(h, heapItem{rowId: it.current(), iter: it})
 	}
 	heap.Init(&h)
 
-	var lastRowId types.Rowid
-	var lastRowIdSet bool
-
+	// RowID order is (block ID, numeric row offset). Once all streams
+	// have passed a window, no duplicate can arrive for it.
+	var window tombstoneWindow
 	for h.Len() > 0 {
-		item := h[0]
-		rowId := item.rowId
-
-		if !lastRowIdSet || !rowId.EQ(&lastRowId) {
-			stats.Rows++
-			lastRowId = rowId
-			lastRowIdSet = true
+		it := h[0].iter
+		window.add(&h[0].rowId)
+		it.advance()
+		if it.inMemRows == nil && !it.commitTSs.IsPresent() && it.rowIdx < len(it.rowIds) {
+			// next checked visibility for the head. Only batch more rows
+			// from the same object when there is no per-row timestamp.
+			last := &it.rowIds[len(it.rowIds)-1]
+			if *last.BorrowObjectID() == it.lastObject && h.beforeOtherHeads(last) {
+				// The whole sorted tail precedes the other streams. This
+				// also avoids a heap fix per block for sparse deletes.
+				for ; it.rowIdx < len(it.rowIds); it.rowIdx++ {
+					window.add(&it.rowIds[it.rowIdx])
+				}
+			} else {
+				// Even interleaved streams can drain the current word.
+				for it.rowIdx < len(it.rowIds) && window.contains(&it.rowIds[it.rowIdx]) {
+					window.seen |= 1 << (it.rowIds[it.rowIdx].GetRowOffset() % 64)
+					it.advance()
+				}
+			}
 		}
-
-		item.iter.advance()
-		if item.iter.next() {
-			// Replace the minimum in place. Avoid boxing two heap items and
-			// rebalancing twice for every visible row in a large DELETE.
-			h[0].rowId = item.iter.current()
+		if it.next() {
+			h[0].rowId = it.current()
 			heap.Fix(&h, 0)
 		} else {
 			heap.Pop(&h)
-			if item.iter.err != nil {
-				return stats, item.iter.err
+			if it.err != nil {
+				return stats, it.err
 			}
 		}
 	}
-
-	// In-memory tombstones are already included in the heap merge above
+	stats.Rows += window.count + uint64(bits.OnesCount64(window.seen))
 	return stats, nil
+}
+
+// The smallest element other than the root must be one of its children.
+func (h minHeap) beforeOtherHeads(row *types.Rowid) bool {
+	return (len(h) < 2 || row.LT(&h[1].rowId)) && (len(h) < 3 || row.LT(&h[2].rowId))
+}
+
+type tombstoneWindow struct {
+	block types.Blockid
+	page  uint32
+	seen  uint64
+	count uint64
+}
+
+func (w *tombstoneWindow) contains(row *types.Rowid) bool {
+	return row.GetRowOffset()/64 == w.page && row.CloneBlockID() == w.block
+}
+
+func (w *tombstoneWindow) add(row *types.Rowid) {
+	if !w.contains(row) {
+		w.count += uint64(bits.OnesCount64(w.seen))
+		w.block = row.CloneBlockID()
+		w.page = row.GetRowOffset() / 64
+		w.seen = 0
+	}
+	w.seen |= 1 << (row.GetRowOffset() % 64)
 }
 
 // TableStats contains comprehensive table statistics including row counts, sizes, and object counts.

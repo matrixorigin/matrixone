@@ -642,6 +642,8 @@ func TestPreparedDDLNeedsCatalogRefresh(t *testing.T) {
 		{sql: "create database sub from pub publication p", expected: true},
 		{sql: "drop database db", expected: true},
 		{sql: "create table dst clone src", expected: true},
+		{sql: "alter table t add partition (partition p1 values in (null))", expected: true},
+		{sql: "alter table t add partition (partition p2 values less than (10))", expected: true},
 		{sql: "alter table t add column c int", expected: false},
 		{sql: "alter table t rename to u", expected: false},
 		{sql: "alter table a.t rename to u", expected: false},

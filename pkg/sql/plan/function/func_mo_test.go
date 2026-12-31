@@ -56,7 +56,7 @@ func TestCastIndexToValueDisplaysEnumErrorMemberAsEmptyString(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	testCase := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b,"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a,b,"}, nil),
 			NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{0, 1, 3}, nil),
 		},
 		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "a", ""}, nil),
@@ -812,4 +812,21 @@ func TestFramedEnumIndexedBatch(t *testing.T) {
 	ok, info := check.Run()
 	require.True(t, ok, info)
 	require.False(t, shouldIndexEnumDomain(types.EnumMembers{"a,b,c,d,e", "f,g,h,i"}, 64))
+}
+
+func TestTableColumnExtremaPrecision(t *testing.T) {
+	// Adjacent doubles can have the same float32 representation.
+	for _, v := range []float64{1.00000001, math.Nextafter(1, 2), -1.00000002, math.SmallestNonzeroFloat64, math.MaxFloat64} {
+		got, err := strconv.ParseFloat(getValueInStr(v, 0), 64)
+		require.NoError(t, err)
+		require.Equal(t, v, got)
+	}
+	require.Equal(t, "1.1", getValueInStr(float32(1.1), 0))
+
+	dt := types.DatetimeFromClock(2024, 1, 1, 12, 0, 0, 1)
+	tm := types.TimeFromClock(true, 0, 0, 0, 123000)
+	require.Equal(t, "2024-01-01 12:00:00.000001", getValueInStr(dt, 6))
+	require.Equal(t, "-00:00:00.123", getValueInStr(tm, 3))
+	require.Equal(t, "0000-00-00 00:00:00.000", getValueInStr(types.ZeroDatetime, 3))
+	require.Equal(t, "0000-00-00 00:00:00", getValueInStr(types.ZeroDatetime, 0))
 }

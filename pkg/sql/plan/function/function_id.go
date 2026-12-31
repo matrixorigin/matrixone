@@ -872,8 +872,10 @@ const (
 	JSON_SEARCH           = 669
 	MO_DATABASE_COLLATION = 670
 	// Planner-only scale calculation for mixed-scale decimal division.
-	DECIMAL_DIV_SCALE   = 671
-	FUNCTION_END_NUMBER = 672
+	DECIMAL_DIV_SCALE    = 671
+	JSON_NUMERIC_COMPARE = 672
+	JSON_NUMERIC_KEY     = 673
+	FUNCTION_END_NUMBER  = 674
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1176,6 +1178,8 @@ var functionIdRegister = map[string]int32{
 	"json_quote":                     JSON_QUOTE,
 	"json_unquote":                   JSON_UNQUOTE,
 	JsonOrderingParamFunctionName:    INTERNAL_JSON_ORDERING_PARAM,
+	JSONNumericCompareName:           JSON_NUMERIC_COMPARE,
+	JSONNumericKeyName:               JSON_NUMERIC_KEY,
 	"json_row":                       JSON_ROW,
 	"json_set":                       JSON_SET,
 	"json_insert":                    JSON_INSERT,

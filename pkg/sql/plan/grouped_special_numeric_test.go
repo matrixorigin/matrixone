@@ -325,7 +325,7 @@ func TestGroupedNumericCorrelatedProvenance(t *testing.T) {
 	corr := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: 10, ColPos: 0, Depth: 2}}}
 
 	require.Equal(t, outerType, leaf.mysqlSpecialNumericTypeForExpr(corr))
-	recovered, changed, err := storedMySQLSpecialNumericExpr(context.Background(), leaf, corr)
+	recovered, changed, err := new(QueryBuilder).storedMySQLSpecialNumericExpr(context.Background(), leaf, corr)
 	require.NoError(t, err)
 	require.True(t, changed)
 	foundCorr := false
@@ -444,6 +444,75 @@ func TestGroupedNumericSubqueryKeepsHiddenProjection(t *testing.T) {
 	require.Same(t, display, originalResults[0])
 }
 
+// A single result can compare one SET by bitmap and another by label.
+// The hidden sort key and the input projections must survive both choices.
+func TestSubquerySetComparisonDomainsByPosition(t *testing.T) {
+	setType := planpb.Type{Id: int32(types.T_uint64), Enumvalues: "20,10,ABC"}
+	raw := GetColExpr(setType, 5, 0)
+	display, err := makeEnumOrSetDisplayValue(context.Background(), raw)
+	require.NoError(t, err)
+	number := MakePlan2Int64ConstExprWithType(1)
+	text := makePlan2StringConstExprWithType("20")
+	for _, tc := range []struct {
+		name    string
+		items   []*Expr
+		visible int
+	}{
+		{"label first", []*Expr{text, number}, 0},
+		{"label last", []*Expr{number, text}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const orderTag = 12
+			original := []*Expr{GetColExpr(setType, orderTag, 2), GetColExpr(setType, orderTag, 3), number}
+			subCtx := &BindContext{
+				projects:                        []*Expr{display, display, raw, raw},
+				results:                         append([]*Expr(nil), original...),
+				mysqlSpecialRawProjectPositions: map[int32]int32{0: 2, 1: 3},
+			}
+			node := &planpb.Node{NodeType: planpb.Node_PROJECT, ProjectList: original}
+			builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false), false, false)
+			builder.qry.Nodes = []*planpb.Node{node}
+			builder.ctxByNode = []*BindContext{subCtx}
+			binder := &baseBinder{sysCtx: context.Background(), builder: builder, ctx: &BindContext{}}
+			sub := &Expr{Expr: &planpb.Expr_Sub{Sub: &planpb.SubqueryRef{NodeId: 0, RowSize: 2}}}
+			left := &Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: tc.items}}}
+			got, err := binder.useStoredMySQLSpecialTypesForSubqueryComparison(left, sub, "=")
+			require.NoError(t, err)
+			require.Same(t, left, got)
+			for _, slots := range [][]*Expr{node.ProjectList, subCtx.results} {
+				label := slots[tc.visible]
+				require.Equal(t, display.Typ.Id, label.Typ.Id)
+				require.Equal(t, int32(orderTag), label.GetCol().RelPos)
+				require.Equal(t, int32(tc.visible), label.GetCol().ColPos)
+				require.Same(t, original[1-tc.visible], slots[1-tc.visible])
+				require.Same(t, number, slots[2])
+			}
+			require.Equal(t, int32(tc.visible+2), original[tc.visible].GetCol().ColPos)
+		})
+	}
+}
+
+func TestSubqueryMaterializedSetLabel(t *testing.T) {
+	domain := planpb.Type{Id: int32(types.T_uint64), Enumvalues: "3,1,"}
+	display, err := makeEnumOrSetDisplayValue(context.Background(), GetColExpr(domain, 5, 0))
+	require.NoError(t, err)
+	ctx := &BindContext{projects: []*Expr{display, display}}
+	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false), false, false)
+	visible := GetColExpr(display.Typ, 12, 1)
+	member, err := builder.materializedSetBitmap(visible, domain)
+	require.NoError(t, err)
+	label := ctx.visibleMemberResult(member, 1)
+	require.NotNil(t, label)
+	require.Equal(t, visible.GetCol(), label.GetCol())
+	require.Equal(t, display.Typ.Id, label.Typ.Id)
+	require.Nil(t, ctx.visibleMemberResult(member, 0))
+
+	domain.Enumvalues = "1,3,"
+	other, err := builder.materializedSetBitmap(visible, domain)
+	require.NoError(t, err)
+	require.Nil(t, ctx.visibleMemberResult(other, 1))
+}
+
 func TestReleasedEnumDefaultReplay(t *testing.T) {
 	// att_default written by the v4.2.9 binary for ENUM('a',...,'j')
 	// DEFAULT '010'. Its actual result on that binary is ordinal 8.
@@ -492,4 +561,51 @@ func TestReleasedEnumDefaultReplay(t *testing.T) {
 			require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[types.Enum](out)[0])
 		})
 	}
+}
+
+func TestCompoundMySQLSpecialNumericOrder(t *testing.T) {
+	for _, tc := range []struct {
+		query, fn string
+		want      bool
+	}{
+		{"select e as x from enum_order_t union all select null order by x+0", moEnumDisplayToIndexFun, false},
+		{"select null as x union all select s from enum_order_t order by x+0", moSetCastValueToIndexFun, false},
+		{"select e from enum_order_t union all select null order by cast(e as signed)", moEnumDisplayToIndexFun, false},
+		{"select e from enum_order_t union all select null order by cast(e as bit(16)) desc limit 1", moEnumDisplayToIndexFun, false},
+		{"select e from enum_order_t union all select null order by cast(e as char)+0", moEnumDisplayToIndexFun, false},
+		{"select e from enum_order_t union all select null order by length(e)", moEnumDisplayToIndexFun, false},
+		{"select cast(e as char) as x from enum_order_t union all select null order by x+0", moEnumDisplayToIndexFun, false},
+		{"select e from enum_order_t union all select e from enum_order_t order by e+0", moEnumDisplayToIndexFun, false},
+		{"select e from enum_order_t union distinct select null order by e+0", moEnumDisplayToIndexFun, true},
+		{"select s from enum_order_t union distinct select null order by s+0", moSetCastValueToIndexFun, true},
+		// In a quantified subquery the bare NULL leaves the display as VARCHAR.
+		{"select 'a' in (select s from set_empty_member_t union all select null order by s+s desc limit 1)", "concat", true},
+		{"select 'same' in (select e from enum_duplicate_t union all select null order by e+e desc limit 1)", "concat", true},
+		{"select 'red' in (select s from enum_order_t union all select null order by s+s desc limit 1)", "concat", true},
+		{"select 'red' = any (select e from enum_order_t union all select null order by e+e desc limit 1)", "concat", true},
+		{"select ('a','red') in (select a.s x,b.s y from set_empty_member_t a cross join enum_order_t b union all select null,null order by x+y desc limit 1)", "concat", true},
+		{"select 'red' in (select s from enum_order_t union all select null order by s+0 desc limit 1)", moSetCastValueToIndexFun, false},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, tc.query)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, len(groupedNumericFunctions(p, tc.fn)) > 0)
+		})
+	}
+}
+
+func TestCompoundOrderReusesStoredValues(t *testing.T) {
+	p, err := runOneStmt(newMySQLSpecialOrderMock(), t,
+		"select e,s from enum_order_t union all select null,null order by e+0,s+0,e*2")
+	require.NoError(t, err)
+	for _, n := range p.GetQuery().Nodes {
+		if n.NodeType == planpb.Node_UNION_ALL {
+			require.Len(t, n.ProjectList, 4)
+			require.Equal(t, types.T_enum, types.T(n.ProjectList[2].Typ.Id))
+			require.Equal(t, types.T_uint64, types.T(n.ProjectList[3].Typ.Id))
+			require.Empty(t, n.ProjectList[3].Typ.Enumvalues)
+			return
+		}
+	}
+	t.Fatal("missing UNION ALL")
 }

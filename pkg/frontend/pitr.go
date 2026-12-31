@@ -1064,6 +1064,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 				nil,
 				isClusterRestore,
 				isNeedToCleanToDatabase,
+				nil,
 			)
 			if rtnErr != nil {
 				return rtnErr
@@ -1614,6 +1615,14 @@ func reCreateTableWithPitr(
 		return
 	}
 
+	if isSequence(tblInfo) {
+		accountID, err := defines.GetAccountId(ctx)
+		if err != nil {
+			return err
+		}
+		return restoreSequence(ctx, bh, tblInfo, ts, accountID, accountID)
+	}
+
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to drop table: '%v',", pitrName, tblInfo.tblName))
 	if err = dropQueryPublicationRestoreTable(ctx, bh, tblInfo.dbName, tblInfo.tblName, dropTableIfExistsSQL("", tblInfo.tblName)); err != nil {
 		return
@@ -1669,6 +1678,17 @@ func getTableInfoWithPitr(
 		pitrName,
 		tableInfos,
 		func(tblInfo *tableInfo) (string, error) {
+			if isSequence(tblInfo) {
+				return getCreateSequenceSQL(
+					ctx,
+					timestamp.Timestamp{PhysicalTime: ts},
+					tblInfo.dbName,
+					tblInfo.tblName,
+					func(queryCtx context.Context, sql string, colIndices ...uint64) ([][]string, error) {
+						return getStringColsList(queryCtx, bh, sql, colIndices...)
+					},
+				)
+			}
 			return getCreateTableSqlWithTs(ctx, bh, ts, tblInfo.dbName, tblInfo.tblName)
 		},
 	)

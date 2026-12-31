@@ -28,6 +28,14 @@ select median(b),median(c) from t1 group by a order by a;
 insert into t1 values (2,null,null);
 select median(b),median(c) from t1 group by a order by a;
 
+-- Finite even medians must survive CTAS and stay within the group bounds.
+insert into t1(a,c) values (3,1.2e308),(3,1.4e308),(4,-1.4e308),(4,-1.2e308),(5,1.2e308),(5,1.2e308),(5,null);
+drop table if exists median_finite;
+create table median_finite as select a, median(c) as m, min(c)/2+max(c)/2 as expected from t1 where a >= 3 group by a;
+select a, m = expected as ok from median_finite order by a;
+drop table median_finite;
+select a from t1 where a >= 3 group by a having median(c) > max(c) or median(c) < min(c) order by a;
+
 drop table if exists t1;
 create table t1 (a int,b decimal(10,2),c decimal(34,10));
 insert into t1 values (1,null,null);

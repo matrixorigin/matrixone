@@ -958,3 +958,116 @@ func TestCDCStatementBuilder_LargeValues(t *testing.T) {
 		assert.Greater(t, len(sql), 10000)
 	})
 }
+
+func TestCompositeDeleteDecimalScale(t *testing.T) {
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeInt32(1)
+	d, err := types.ParseDecimal128("9007199254740992.01", 20, 2)
+	require.NoError(t, err)
+	packer.EncodeDecimal128(d)
+
+	builder := CDCStatementBuilder{
+		isMO:       true,
+		pkColNames: []string{"id", "d"},
+		pkColTypes: []*types.Type{{Oid: types.T_int32}, {Oid: types.T_decimal128, Width: 20, Scale: 2}},
+	}
+	row, err := builder.formatDeleteRow(context.Background(), packer.GetBuf())
+	require.NoError(t, err)
+	require.Equal(t, "id=1 and d=cast('9007199254740992.01' as decimal(20,2))", string(row))
+}
+
+func TestCompositeDeleteNativeLiterals(t *testing.T) {
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeDecimal64(1234)
+	packer.EncodeDatetime(types.DatetimeFromClock(2026, 1, 2, 3, 4, 5, 678900))
+	packer.EncodeTime(types.TimeFromClock(true, 12, 34, 56, 987000))
+	packer.EncodeUuid(types.Uuid{15: 1})
+
+	builder := CDCStatementBuilder{pkColTypes: []*types.Type{
+		{Oid: types.T_decimal64, Width: 12, Scale: 3}, {Oid: types.T_datetime, Scale: 4},
+		{Oid: types.T_time, Scale: 2}, {Oid: types.T_uuid},
+	}}
+	row, err := builder.formatDeleteRow(t.Context(), packer.GetBuf())
+	require.NoError(t, err)
+	require.Equal(t, "(cast('1.234' as decimal(12,3)),'2026-01-02 03:04:05.6789','-12:34:56.98','00000000-0000-0000-0000-000000000001')", string(row))
+}
+
+func TestCompositeDeleteTimestampRequiresSinkTimeZone(t *testing.T) {
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeInt32(1)
+	packer.EncodeTimestamp(types.FromClockUTC(2026, 3, 4, 8, 0, 0, 0))
+	builder := CDCStatementBuilder{pkColTypes: []*types.Type{{Oid: types.T_int32}, {Oid: types.T_timestamp}}}
+	row, err := builder.formatDeleteRow(t.Context(), packer.GetBuf())
+	require.ErrorContains(t, err, "sink time zone")
+	require.Empty(t, row)
+}
+
+func TestCompositeDeleteLegacyDecimalAndDecimal256(t *testing.T) {
+	packer := types.NewPacker()
+	defer packer.Close()
+	// A pre-upgrade DECIMAL(1,0) can hold 10. Casting it back to DECIMAL(1,0) clamps it to 9.
+	packer.EncodeDecimal64(10)
+	d, err := types.ParseDecimal256("12345678901234567890123456789012345678.99", 40, 2)
+	require.NoError(t, err)
+	packer.EncodeDecimal256(d)
+	digits := strings.Repeat("9", 38)
+	subunit, err := types.ParseDecimal128("-."+digits, 38, 38)
+	require.NoError(t, err)
+	packer.EncodeDecimal128(subunit)
+	builder := CDCStatementBuilder{pkColTypes: []*types.Type{
+		{Oid: types.T_decimal64, Width: 1}, {Oid: types.T_decimal256, Width: 40, Scale: 2},
+		{Oid: types.T_decimal128, Width: 38, Scale: 38},
+	}}
+	row, err := builder.formatDeleteRow(t.Context(), packer.GetBuf())
+	require.NoError(t, err)
+	require.Equal(t, "(cast('10' as decimal(2,0)),cast('12345678901234567890123456789012345678.99' as decimal(40,2)),-."+digits+")", string(row))
+}
+
+func TestCompositeDeleteLegacyDecimal256Scale(t *testing.T) {
+	d, err := (types.Decimal256{B0_63: 100000}).Scale(60)
+	require.NoError(t, err)
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeInt32(1)
+	packer.EncodeDecimal256(d)
+	builder := CDCStatementBuilder{isMO: true, pkColNames: []string{"id", "d"},
+		pkColTypes: []*types.Type{{Oid: types.T_int32}, {Oid: types.T_decimal256, Width: 65, Scale: 60}}}
+	row, err := builder.formatDeleteRow(t.Context(), packer.GetBuf())
+	require.NoError(t, err)
+	require.Equal(t, "id=1 and d=cast('100000' as decimal(65,0))", string(row))
+}
+
+func TestStatementBuilderRejectsOversizedRowAfterSplit(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	def := &plan.TableDef{
+		Cols: []*plan.ColDef{{Name: "k", Typ: plan.Type{Id: int32(types.T_varchar)}}},
+		Pkey: &plan.PrimaryKeyDef{Names: []string{"k"}}, Name2ColIndex: map[string]int32{"k": 0},
+	}
+	builder, err := NewCDCStatementBuilder("db", "t", def, 128, false)
+	require.NoError(t, err)
+	bat := batch.New([]string{"k", "ts"})
+	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+	bat.Vecs[1] = vector.NewVec(types.T_TS.ToType())
+	from, to := types.BuildTS(1, 0), types.BuildTS(2, 0)
+	for i, key := range []string{"a", strings.Repeat("z", 128)} {
+		require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(key), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(1, uint32(i)), false, mp))
+	}
+	bat.SetRowCount(2)
+	atm := NewAtomicBatch(mp)
+	defer atm.Close()
+	packer := types.NewPacker()
+	defer packer.Close()
+	atm.Append(packer, bat, 1, 0)
+
+	statements, err := builder.BuildInsertSQL(t.Context(), bat, from, to)
+	assert.ErrorContains(t, err, "single row too large")
+	assert.Empty(t, statements)
+	statements, err = builder.BuildDeleteSQL(t.Context(), atm, from, to)
+	assert.ErrorContains(t, err, "single row too large")
+	assert.Empty(t, statements)
+}

@@ -19,6 +19,7 @@ package cagra
 import (
 	"context"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -44,7 +45,9 @@ type CagraSearch[B, Q cuvs.VectorType] struct {
 
 	// Generation captured at Load for the cross-CN cache freshness check (IsStale): a
 	// REBUILD/MERGE bumps MAX(metadata.timestamp); a CDC append bumps the (CdcTailId,tag=1)
-	// tail chunk_id. cnUUID/accountID re-query in the background. genValid=false ⇒ no-op.
+	// tail chunk_id. cnUUID/accountID re-query in the background. genValid=false ⇒ IsStale
+	// evicts to retry capture.
+	genMu      sync.RWMutex
 	cnUUID     string
 	accountID  uint32
 	loadedTs   int64
@@ -203,12 +206,25 @@ func (s *CagraSearch[B, Q]) Load(sqlproc *sqlexec.SqlProcess) (err error) {
 	// Capture the generation + durable handles for IsStale (same txn as the load). On capture
 	// failure genValid stays false and IsStale reports the entry as uncheckable-hence-stale
 	// (evict + reload to retry capture) rather than pinning it forever — see IsStale.
-	s.cnUUID = sqlproc.GetService()
+	cnUUID := sqlproc.GetService()
+	var (
+		accountID  uint32
+		loadedTs   int64
+		loadedTail int64
+		genValid   bool
+	)
 	if acc, e := sqlproc.GetAccountID(); e == nil {
 		if ts, tail, e2 := cachegen.LoadCdcGeneration(sqlproc, s.Tblcfg); e2 == nil {
-			s.accountID, s.loadedTs, s.loadedTail, s.genValid = acc, ts, tail, true
+			accountID, loadedTs, loadedTail, genValid = acc, ts, tail, true
 		}
 	}
+	s.genMu.Lock()
+	s.cnUUID = cnUUID
+	s.accountID = accountID
+	s.loadedTs = loadedTs
+	s.loadedTail = loadedTail
+	s.genValid = genValid
+	s.genMu.Unlock()
 	loaded = true
 	return nil
 }
@@ -216,21 +232,29 @@ func (s *CagraSearch[B, Q]) Load(sqlproc *sqlexec.SqlProcess) (err error) {
 // IsStale reports whether the loaded index has fallen behind the persisted one (REBUILD bumps
 // the metadata timestamp; a CDC append bumps the tag=1 tail chunk_id), for the VectorIndexCache
 // cross-CN freshness check. Runs on the housekeeping goroutine via a background auto-commit txn.
-// A query error ⇒ (true, err): the index was likely dropped/rebuilt, reclaim the dead entry.
-// No captured generation (capture failed at load, or no service to re-query) ⇒ (true, nil): the
-// entry cannot self-check freshness, so evict it to force a reload that retries capture, rather
-// than pinning a hot entry (whose TTL keeps sliding on every search) to serve stale data forever.
+// A query error returns (true, err) ONLY when cachegen.IsIndexRelationGone confirms the hidden
+// index table was dropped (ErrNoSuchTable); transient errors return (false, err) so a brief
+// TN/catalog blip cannot trigger a CN-wide GPU VRAM reload storm. No captured generation
+// (capture failed at load, or no service to re-query) ⇒ (true, nil): evict to retry capture.
 func (s *CagraSearch[B, Q]) IsStale() (bool, error) {
-	if !s.genValid || s.cnUUID == "" {
+	s.genMu.RLock()
+	genValid := s.genValid
+	cnUUID := s.cnUUID
+	accountID := s.accountID
+	loadedTs := s.loadedTs
+	loadedTail := s.loadedTail
+	s.genMu.RUnlock()
+
+	if !genValid || cnUUID == "" {
 		return true, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	ts, tail, err := cachegen.QueryCdcGeneration(ctx, s.cnUUID, s.accountID, s.Tblcfg)
+	ts, tail, err := cachegen.QueryCdcGeneration(ctx, cnUUID, accountID, s.Tblcfg)
 	if err != nil {
-		return true, err
+		return cachegen.IsIndexRelationGone(ctx, err), err
 	}
-	return ts != s.loadedTs || tail != s.loadedTail, nil
+	return ts != loadedTs || tail != loadedTail, nil
 }
 
 // loadCdcTail loads the tag=1 event-log rows persisted by CDC under the

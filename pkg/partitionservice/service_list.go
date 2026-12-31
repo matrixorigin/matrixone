@@ -31,6 +31,7 @@ func (s *Service) getMetadataByListType(
 		dialect.MYSQL,
 		tree.WithQuoteIdentifier(),
 		tree.WithSingleQuoteString(),
+		tree.WithReplayableComparisonOps(),
 	)
 
 	method.Format(ctx)

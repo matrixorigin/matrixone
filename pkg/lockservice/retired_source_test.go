@@ -368,7 +368,7 @@ func TestRetiredSourceAuthorization(t *testing.T) {
 // Use a real remote lock and allocator RPC. Control only the liveness observation
 // and the age of the heartbeat, without waiting for production timeouts.
 func TestRetiredSourceWaiterRecovery(t *testing.T) {
-	runLockServiceTests(t, []string{"source", "owner"}, func(a *lockTableAllocator, nodes []*service) {
+	runLockServiceTestsWithAdjustConfig(t, []string{"source", "owner"}, 10*time.Second, func(a *lockTableAllocator, nodes []*service) {
 		source, owner := nodes[0], nodes[1]
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -386,6 +386,11 @@ func TestRetiredSourceWaiterRecovery(t *testing.T) {
 		h := owner.activeTxnHolder.(*mapBasedTxnHolder)
 		entry := h.peekTxn(id)
 		require.NotNil(t, entry.txn)
+		// The owner sends the lock reply before releasing the transaction
+		// mutex. Synchronize with that release before recovery uses TryLock.
+		entry.txn.Lock()
+		entry.txn.Unlock()
+
 		sid := source.serviceID
 		require.Equal(t, sid, entry.remoteService)
 		sb := a.getServiceBinds(sid)
@@ -464,6 +469,10 @@ func TestRetiredSourceWaiterRecovery(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, invalid)
 		a.FinishCommit(sid, next)
+	}, func(c *Config) {
+		// This test controls source retirement and heartbeat age explicitly.
+		c.KeepBindDuration.Duration = time.Hour
+		c.KeepRemoteLockDuration.Duration = time.Hour
 	})
 }
 

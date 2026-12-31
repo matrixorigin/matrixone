@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vectorize/momath"
 )
 
 var MedianSupportedType = []types.T{
@@ -651,7 +652,7 @@ func medianNumericVals[T numeric](vals []T) float64 {
 	}
 	v1 := selectKthNumeric(vals, rows>>1-1)
 	v2 := selectKthNumeric(vals, rows>>1)
-	return (float64(v1) + float64(v2)) / 2
+	return momath.FloatMidpoint(float64(v1), float64(v2))
 }
 
 func medianDecimal64Vals(vals []types.Decimal64) (types.Decimal128, error) {

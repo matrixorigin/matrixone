@@ -308,6 +308,7 @@ type HashBuild struct {
 	OnDuplicateAction         plan.Node_OnDuplicateAction
 	DedupColName              string
 	DedupColTypes             []plan.Type
+	WarningOrdinal            int32
 	DedupDeleteMarkerColIdx   int32
 	DedupDeleteKeepColIdxList []int32
 

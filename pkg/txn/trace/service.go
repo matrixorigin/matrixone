@@ -102,16 +102,17 @@ func WithLoadToS3(
 }
 
 type service struct {
-	cn         string
-	client     client.TxnClient
-	clock      clock.Clock
-	executor   executor.SQLExecutor
-	stopper    *stopper.Stopper
-	txnC       chan event
-	entryC     chan event
-	txnActionC chan event
-	statementC chan event
-	txnErrorC  chan string
+	cn          string
+	client      client.TxnClient
+	clock       clock.Clock
+	executor    executor.SQLExecutor
+	stopper     *stopper.Stopper
+	eventsReady chan struct{}
+	txnC        chan event
+	entryC      chan event
+	txnActionC  chan event
+	statementC  chan event
+	txnErrorC   chan string
 
 	loadC  chan loadAction
 	dir    string
@@ -156,15 +157,16 @@ func NewService(
 	}
 
 	s := &service{
-		stopper:   stopper.NewStopper("txn-trace"),
-		cn:        cn,
-		client:    client,
-		clock:     clock,
-		executor:  executor,
-		dir:       dataDir,
-		logger:    runtime.ServiceRuntime(cn).Logger().Named("txn-trace"),
-		loadC:     make(chan loadAction, 4),
-		txnErrorC: make(chan string, stRuntime.NumCPU()*10),
+		stopper:     stopper.NewStopper("txn-trace"),
+		eventsReady: make(chan struct{}),
+		cn:          cn,
+		client:      client,
+		clock:       clock,
+		executor:    executor,
+		dir:         dataDir,
+		logger:      runtime.ServiceRuntime(cn).Logger().Named("txn-trace"),
+		loadC:       make(chan loadAction, 4),
+		txnErrorC:   make(chan string, stRuntime.NumCPU()*10),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -183,24 +185,23 @@ func NewService(
 		s.options.writeFunc = s.writeToMO
 	}
 
-	s.entryC = make(chan event, s.options.bufferSize)
-	s.txnC = make(chan event, s.options.bufferSize)
-	s.txnActionC = make(chan event, s.options.bufferSize)
-	s.statementC = make(chan event, s.options.bufferSize)
-
-	if err := s.stopper.RunTask(s.handleTxnEvents); err != nil {
-		panic(err)
+	if s.atomic.txnEventEnabled.Load() {
+		s.initEventQueues()
 	}
-	if err := s.stopper.RunTask(s.handleTxnActionEvents); err != nil {
-		panic(err)
-	}
-	if err := s.stopper.RunTask(s.handleDataEvents); err != nil {
-		panic(err)
+	for _, handle := range []func(context.Context){
+		s.handleTxnEvents, s.handleTxnActionEvents, s.handleDataEvents, s.handleStatements,
+	} {
+		if err := s.stopper.RunTask(func(ctx context.Context) {
+			select {
+			case <-ctx.Done():
+			case <-s.eventsReady:
+				handle(ctx)
+			}
+		}); err != nil {
+			panic(err)
+		}
 	}
 	if err := s.stopper.RunTask(s.handleLoad); err != nil {
-		panic(err)
-	}
-	if err := s.stopper.RunTask(s.handleStatements); err != nil {
 		panic(err)
 	}
 	if err := s.stopper.RunTask(s.watch); err != nil {
@@ -210,6 +211,20 @@ func NewService(
 		panic(err)
 	}
 	return s, nil
+}
+
+// Only the constructor and then the single feature watcher publish queues.
+// A feature can emit events to multiple queues. Keep all of them across
+// disable/re-enable so in-flight events retain their original consumers.
+func (s *service) initEventQueues() {
+	if s.txnC != nil {
+		return
+	}
+	s.entryC = make(chan event, s.options.bufferSize)
+	s.txnC = make(chan event, s.options.bufferSize)
+	s.txnActionC = make(chan event, s.options.bufferSize)
+	s.statementC = make(chan event, s.options.bufferSize)
+	close(s.eventsReady)
 }
 
 func (s *service) EnableFlush() {
@@ -274,8 +289,10 @@ func (s *service) DecodeHexComplexPK(hexPK string) (string, error) {
 func (s *service) Close() {
 	s.stopper.Stop()
 	s.atomic.closed.Store(true)
-	close(s.entryC)
-	close(s.txnC)
+	if s.txnC != nil {
+		close(s.entryC)
+		close(s.txnC)
+	}
 	close(s.loadC)
 }
 
@@ -493,6 +510,8 @@ func (s *service) watch(ctx context.Context) {
 			for i, feature := range features {
 				enable := states[i] == StateEnable
 				if enable {
+					// Publish all four queues before any enabled flag becomes visible.
+					s.initEventQueues()
 					needRefresh = true
 				}
 				switch feature {

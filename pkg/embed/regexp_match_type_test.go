@@ -551,8 +551,8 @@ func TestRegexpMatchTypeAndCapturesOverMySQLProtocol(t *testing.T) {
 				SELECT
 					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '(?=[\\s\\S])^\\nx', 'm'),
 					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '(?=[\\s\\S])^\\nx', 'mu'),
-					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CHAR(10), '^b'), 'm'),
-					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CHAR(10), '^b'), 'mu'),
+					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CONVERT(CHAR(10) USING utf8mb4), '^b'), 'm'),
+					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CONVERT(CHAR(10) USING utf8mb4), '^b'), 'mu'),
 					REGEXP_LIKE('$z', '[[:alpha:]$](?=z)', 'm'),
 					REGEXP_LIKE('$z', '[[:alpha:]$](?=z)', 'mu')
 			`).Scan(&r2ExemptM, &r2ExemptMU, &r2XCommentM, &r2XCommentMU, &r2PosixM, &r2PosixMU))
@@ -572,13 +572,13 @@ func TestRegexpMatchTypeAndCapturesOverMySQLProtocol(t *testing.T) {
 				err := conn.QueryRowContext(ctx, q).Scan(&dummy)
 				require.Error(t, err, q)
 				require.Contains(t, err.Error(), "missing closing ]", q)
-				require.NotContains(t, err.Error(), "Index out of bounds", q)
+				require.NotContains(t, err.Error(), "Incorrect parameters in the call to native function 'regexp_substr'", q)
 			}
 			// Legacy 4-arg control retains range-first error precedence.
 			var dummy any
 			err := conn.QueryRowContext(ctx, "SELECT REGEXP_SUBSTR('abc', '[', 0, 1)").Scan(&dummy)
 			require.Error(t, err)
-			require.Contains(t, err.Error(), "Index out of bounds")
+			require.Contains(t, err.Error(), "Incorrect parameters in the call to native function 'regexp_substr'")
 		})
 
 		t.Run("r4_exact_31125_classifier_and_escape_parity", func(t *testing.T) {

@@ -12,6 +12,14 @@ select id from docs where file_id=2 and l2_distance(v,'[0,0]')<=1.41421355 order
 select id from docs where file_id=2 and l2_distance(v,'[0,0]')<1.4142135 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
 select id from docs where file_id=1 and l2_distance(v,'[0,0]')<=3 order by l2_distance(v,'[10,0]') limit 2 by rank with option 'mode=pre';
 select id from docs where file_id=1 order by l2_distance(v,'[180,0]') limit 1 by rank with option 'mode=pre';
+prepare inline_pre from "select id, l2_distance(v,cast(? as vecf32(2))) as d from docs where file_id=2 and l2_distance(v,cast(? as vecf32(2))) <= ? order by d limit 1 by rank with option 'mode=pre'";
+set @z='[0,0]', @nz='[-0,0]', @radius=1.41421355;
+execute inline_pre using @z, @nz, @radius;
+deallocate prepare inline_pre;
+select id from docs where file_id=1 and if(id=181,true,l2_distance(v,'[0,0]')<=3) order by l2_distance(v,'[0,0]') limit 2 offset 0 by rank with option 'mode=pre';
+select id, l2_distance(v,'[0,0]') as d from docs where file_id=1 and if(id=181,true,l2_distance(v,'[0,0]')<=3) order by l2_distance(v,'[0,0]') limit 2 offset 0 by rank with option 'mode=pre';
+select id from docs where file_id=1 and if(id=181,true,l2_distance(v,'[0,0]')<=3) order by l2_distance(v,'[0,0]') limit 2 offset 1 by rank with option 'mode=pre';
+select id, l2_distance(v,'[0,0]') as d from docs where file_id=1 and if(id=181,true,l2_distance(v,'[0,0]')<=3) order by l2_distance(v,'[0,0]') limit 2 offset 1 by rank with option 'mode=pre';
 create index idx_pk_file on docs(id,file_id);
 select id from docs where id=1 and l2_distance(v,'[0,0]')<=3 order by l2_distance(v,'[0,0]') limit 5 by rank with option 'mode=pre';
 -- Train two separated lists. Among the four file_id=7 rows, id=2 has
@@ -119,4 +127,27 @@ order by d limit 4 by rank with option 'mode=pre';
 select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7
 and l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) <= 1.41421355
 order by d limit 4 by rank with option 'mode=pre';
+-- #36519. Reuse the same PRE plan across the SQL F32 boundary.
+prepare bounded_pre from "select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7 and l2_distance(v,cast(concat('[-0',repeat(',0',255),']') as vecf32(256))) <= ? order by d limit 4 by rank with option 'mode=pre'";
+set @radius=1.41421353;
+execute bounded_pre using @radius;
+set @radius=1.41421355;
+execute bounded_pre using @radius;
+set @radius=1.4142135381698608;
+execute bounded_pre using @radius;
+deallocate prepare bounded_pre;
+-- Swapping only the WHERE arguments must preserve the projected score.
+prepare bounded_pre from "select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7 and l2_distance(cast(concat('[0',repeat(',0',255),']') as vecf32(256)),v) <= ? order by d limit 4 by rank with option 'mode=pre'";
+execute bounded_pre using @radius;
+deallocate prepare bounded_pre;
+prepare bounded_pre from "select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7 and l2_distance(cast(concat('[0',repeat(',0',255),']') as vecf32(256)),v) between 0e0 and ? order by d limit 4 by rank with option 'mode=pre'";
+execute bounded_pre using @radius;
+deallocate prepare bounded_pre;
+prepare bounded_pre from "select id, file_id, l2_distance(v,cast(? as vecf32(256))) as d from covered_docs where file_id=7 and l2_distance(cast(? as vecf32(256)),v) between 0e0 and ? order by d limit 4 by rank with option 'mode=pre'";
+set @origin=concat('[0',repeat(',0',255),']'), @other=concat('[1',repeat(',0',255),']');
+execute bounded_pre using @origin, @origin, @radius;
+execute bounded_pre using @origin, @other, @radius;
+set @negative_zero=concat('[-0',repeat(',0',255),']');
+execute bounded_pre using @origin, @negative_zero, @radius;
+deallocate prepare bounded_pre;
 drop database ivf_pre_l2_bound;

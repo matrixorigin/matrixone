@@ -860,7 +860,7 @@ func TestAlterTableVarcharLengthBumped(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
-			ok, err := isInplaceModifyColumn(ctx, tt.clause, tt.tableDef)
+			ok, err := isInplaceModifyColumn(ctx, tt.clause, tt.tableDef, nil)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("isVarcharLengthBumped() error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -918,6 +918,29 @@ func TestAlterTableInplaceColumnCollation(t *testing.T) {
 	}
 }
 
+func TestInplaceModifyInheritsTextMatcher(t *testing.T) {
+	const ddl = "create table inherit_t(id int primary key, v varchar(10) collate utf8mb4_bin, k varchar(10) collate utf8mb4_bin unique) collate utf8mb4_general_ci"
+	mock := NewMockOptimizer(true)
+	src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91509)
+	src.TableDef.Createsql = ddl
+
+	built, err := runOneStmt(mock, t, "alter table inherit_t modify v varchar(10), algorithm=inplace")
+	require.NoError(t, err)
+	alter := built.GetDdl().GetAlterTable()
+	require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+	require.Empty(t, alter.CreateTmpTableSql)
+	target := alter.CopyTableDef
+	col := FindColumn(target.Cols, "v")
+	require.Equal(t, types.EnumCollationGeneralCI, col.Typ.EnumEncoding)
+	require.Zero(t, col.Typ.Scale)
+	require.Contains(t, showColumnCollationSQL(t.Context(), target), "when 'v' then 'utf8mb4_general_ci'")
+	require.EqualValues(t, types.UTF8MB4BinColumnScale, FindColumn(src.TableDef.Cols, "v").Typ.Scale)
+
+	// The same transition on a UNIQUE column must rebuild its key.
+	_, err = runOneStmt(mock, t, "alter table inherit_t modify k varchar(10), algorithm=inplace")
+	require.ErrorContains(t, err, "requires ALGORITHM=COPY")
+}
+
 func TestAlterTableInplaceModifyGeneratedColumnDependency(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	const ddl = "CREATE TABLE t (c VARCHAR(10) COLLATE utf8mb4_unicode_ci, g VARCHAR(10) AS (c) STORED)"
@@ -966,10 +989,10 @@ func TestAlterTableAlgorithmValidation(t *testing.T) {
 		runTestShouldPass(mock, t, sqls, false, false)
 	})
 
-	t.Run("INPLACE-eligible operations reject ALGORITHM=COPY", func(t *testing.T) {
+	t.Run("INPLACE-eligible ADD INDEX accepts ALGORITHM=COPY", func(t *testing.T) {
 		_, err := buildSingleStmt(mock, t,
 			`ALTER TABLE t1 ALGORITHM=COPY, ADD INDEX idx_a(a);`)
-		assert.ErrorContains(t, err, "unsupported alter option in copy mode")
+		require.NoError(t, err)
 	})
 
 	t.Run("COPY with LOCK=NONE", func(t *testing.T) {
@@ -1004,12 +1027,12 @@ func TestAlterTableAlgorithmValidation(t *testing.T) {
 		runTestShouldPass(mock, t, sqls, false, false)
 	})
 
-	t.Run("repeated ALGORITHM hints on INPLACE operation, last hint COPY rejected", func(t *testing.T) {
+	t.Run("repeated ALGORITHM hints on INPLACE operation, last hint COPY accepted", func(t *testing.T) {
 		// ALGORITHM=INPLACE then ALGORITHM=COPY on ADD INDEX: last hint (COPY)
-		// routes through buildAlterTableCopy which does not support ADD INDEX.
+		// routes through buildAlterTableCopy.
 		_, err := buildSingleStmt(mock, t,
 			`ALTER TABLE t1 ALGORITHM=INPLACE, ALGORITHM=COPY, ADD INDEX idx_a(a);`)
-		assert.ErrorContains(t, err, "unsupported alter option in copy mode")
+		require.NoError(t, err)
 	})
 
 	t.Run("repeated ALGORITHM hints on COPY-required operation, non-COPY rejected", func(t *testing.T) {
@@ -1031,6 +1054,90 @@ func TestAlterTableAlgorithmValidation(t *testing.T) {
 		}
 		runTestShouldPass(mock, t, sqls, false, false)
 	})
+}
+
+func addedIndexForTest(t *testing.T, alter *plan.AlterTable) *plan.AlterTableAddIndex {
+	t.Helper()
+	for _, action := range alter.Actions {
+		if added := action.GetAddIndex(); added != nil {
+			return added
+		}
+	}
+	t.Fatal("missing ADD INDEX action")
+	return nil
+}
+
+func TestAlterAddedIndexIncludeRename(t *testing.T) {
+	const ddl = "create table inc_t(id bigint primary key, body varchar(8), v vecf32(3), tag int, priority int, other_col int) collate utf8mb4_bin"
+	const prefix = "alter table inc_t modify body varchar(16), "
+	const rename = "rename column tag to label"
+	const fulltext = "add fulltext2 ft(body) include(priority, label)"
+	const vector = "add index ix using ivfflat(v) lists=1 op_type 'vector_l2_ops' include(priority, label)"
+	build := func(t *testing.T, clauses string) (*Plan, error) {
+		t.Helper()
+		mock := NewMockOptimizer(true)
+		defaults := mock.ctxt
+		mock.ctxt.ResolveVariableFunc = (&fulltext2SessionVarCompilerContext{&defaults}).ResolveVariable
+		src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91508)
+		src.TableDef.Createsql = ddl
+		return runOneStmt(mock, t, prefix+clauses)
+	}
+	for _, tc := range []struct {
+		name, clauses, included string
+		algorithm               plan.AlterTable_AlgorithmType
+	}{
+		{"fulltext", rename + ", " + fulltext, "label", plan.AlterTable_COPY},
+		{"index first", fulltext + ", " + rename, "label", plan.AlterTable_COPY},
+		{"explicit copy", rename + ", " + fulltext + ", algorithm=copy", "label", plan.AlterTable_COPY},
+		{"vector", rename + ", " + vector, "label", plan.AlterTable_COPY},
+		{"unrelated", "rename column other_col to note, add fulltext2 ft(body) include(priority, tag)", "tag", plan.AlterTable_INPLACE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			built, err := build(t, tc.clauses)
+			require.NoError(t, err)
+			alter := built.GetDdl().GetAlterTable()
+			require.Equal(t, tc.algorithm, alter.AlgorithmType)
+			indexes := addedIndexForTest(t, alter).GetIndexInfo().GetTableDef().GetIndexes()
+			require.NotEmpty(t, indexes)
+			for _, idx := range indexes {
+				require.Equal(t, []string{"priority", tc.included}, idx.IncludedColumns)
+			}
+		})
+	}
+	t.Run("obsolete name", func(t *testing.T) {
+		_, err := build(t, rename+", add fulltext2 ft(body) include(tag)")
+		require.ErrorContains(t, err, "INCLUDE column 'tag' is not exist")
+	})
+}
+
+func TestAlterAddedIndexLocator(t *testing.T) {
+	const ddl = "create table locator_t(k int, id int primary key, other_col int)"
+	const rename = "rename column id to new_id"
+	const add = "add index ix(k)"
+	for _, tc := range []struct {
+		name, clauses, locator string
+		algorithm              plan.AlterTable_AlgorithmType
+	}{
+		{"rename first", rename + ", " + add, "new_id", plan.AlterTable_COPY},
+		{"index first", add + ", " + rename, "new_id", plan.AlterTable_COPY},
+		{"explicit copy", rename + ", " + add + ", algorithm=copy", "new_id", plan.AlterTable_COPY},
+		{"unrelated rename", "rename column other_col to v, " + add, "id", plan.AlterTable_INPLACE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91507)
+			src.TableDef.Createsql = ddl
+			built, err := runOneStmt(mock, t, "alter table locator_t "+tc.clauses)
+			require.NoError(t, err)
+			alter := built.GetDdl().GetAlterTable()
+			added := addedIndexForTest(t, alter)
+			assert.Equal(t, tc.locator, added.OriginTablePrimaryKey)
+			indexes := added.GetIndexInfo().GetTableDef().GetIndexes()
+			require.Len(t, indexes, 1)
+			assert.Equal(t, []string{"k", catalog.CreateAlias(tc.locator)}, indexes[0].Parts)
+			require.Equal(t, tc.algorithm, alter.AlgorithmType)
+		})
+	}
 }
 
 func TestAlterPrimaryKeyImpactPersistsAcrossClauses(t *testing.T) {
@@ -1233,18 +1340,20 @@ func TestStoredGeneratedIndexCopy(t *testing.T) {
 	require.Contains(t, alter.CreateTmpTableSql, "by_bill")
 	require.False(t, alter.Options.SkipIndexesCopy["by_bill"])
 	require.Len(t, source.Indexes, 1)
-	for _, suffix := range []string{"OLD_V(bill)", "by_bill(v)", "by_bill((bill+1))"} {
+	for _, suffix := range []string{"OLD_V(bill)", "by_bill((bill+1))"} {
 		_, err = buildSingleStmt(mock, t, prefix+suffix)
 		require.Error(t, err, suffix)
 	}
 	for _, sql := range []string{
 		"alter table a add bill int, add index by_bill(bill)",
-		"alter table a add bill int generated always as (doubled+1) virtual, add index by_bill(bill)",
 		prefix + "by_bill(bill, v)",
+		prefix + "by_bill(v)",
 	} {
 		_, err = buildSingleStmt(mock, t, sql)
-		require.ErrorContains(t, err, "unsupported alter option in copy mode", sql)
+		require.NoError(t, err, sql)
 	}
+	_, err = buildSingleStmt(mock, t, "alter table a add bill int generated always as (doubled+1) virtual, add index by_bill(bill)")
+	require.NoError(t, err)
 	_, err = buildSingleStmt(mock, t, "alter table a drop column v")
 	require.ErrorContains(t, err, "depends on it")
 	require.Equal(t, uint16(3108), err.(interface{ MySQLCode() uint16 }).MySQLCode())

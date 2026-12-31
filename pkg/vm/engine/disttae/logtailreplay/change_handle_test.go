@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/tidwall/btree"
@@ -2733,6 +2734,85 @@ func TestResolveVisibleObjectsByDeleteChain_AppendableDeletedBeforeEnd(t *testin
 	require.NoError(t, err)
 	require.Len(t, resolved, 1)
 	require.Equal(t, successor.ObjectShortName().ShortString(), resolved[0].ObjectShortName().ShortString())
+}
+
+func TestPartitionStateRangeRetiredAppendableWithoutSuccessor(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	fs := testutil.NewSharedFS()
+	start, end := types.BuildTS(100, 0), types.BuildTS(120, 0)
+	writer := ioutil.ConstructWriter(0, []uint16{
+		0, objectio.SEQNUM_ROWID, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT,
+	}, -1, false, false, fs)
+	writer.SetAppendable()
+	src := batch.NewWithSchema(false, nil, []types.Type{
+		types.T_int32.ToType(), types.T_Rowid.ToType(), types.T_TS.ToType(), types.T_bool.ToType(),
+	})
+	defer src.Clean(mp)
+	del := batch.NewWithSchema(false, nil, []types.Type{
+		types.T_Rowid.ToType(), types.T_TS.ToType(), types.T_int32.ToType(),
+	})
+	defer del.Clean(mp)
+	state := NewPartitionState("", true, 42, false)
+	state.UpdateDuration(types.TS{}, types.MaxTs())
+	deleteTS := end.Prev()
+	for i, commit := range []types.TS{start.Prev(), start, start.Next()} {
+		row := types.NewRowIDWithObjectIDBlkNumAndRowID(*writer.GetName().ObjectId(), 0, uint32(i))
+		aborted := i == 2
+		require.NoError(t, vector.AppendFixed(src.Vecs[0], int32(i), false, mp))
+		require.NoError(t, vector.AppendFixed(src.Vecs[1], row, false, mp))
+		require.NoError(t, vector.AppendFixed(src.Vecs[2], commit, false, mp))
+		require.NoError(t, vector.AppendFixed(src.Vecs[3], aborted, false, mp))
+		if !aborted {
+			require.NoError(t, vector.AppendFixed(del.Vecs[0], row, false, mp))
+			require.NoError(t, vector.AppendFixed(del.Vecs[1], deleteTS, false, mp))
+			require.NoError(t, vector.AppendFixed(del.Vecs[2], int32(i), false, mp))
+			state.rows.Set(&RowEntry{BlockID: row.CloneBlockID(), RowID: row, Time: deleteTS,
+				ID: int64(i + 1), Deleted: true, Batch: del, Offset: int64(i)})
+		}
+	}
+	src.SetRowCount(3)
+	del.SetRowCount(2)
+	_, err := writer.WriteBatch(src)
+	require.NoError(t, err)
+	_, _, err = writer.Sync(t.Context())
+	require.NoError(t, err)
+	obj := objectio.ObjectEntry{ObjectStats: writer.GetObjectStats(objectio.WithAppendable()),
+		CreateTime: start.Prev(), DeleteTime: end}
+	state.dataObjectsNameIndex.Set(obj)
+
+	// The flush retired the object with no surviving rows. Only key 0
+	// existed before the window, so only its deletion should be emitted.
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"bounded", engine.WithChangeRangeLimit(t.Context(), engine.ChangeRangeLimit{MaxInMemoryBytes: 1 << 20})},
+		{"unbounded", t.Context()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := NewChangesHandlerWithPartitionStateRange(tc.ctx, state, start, end,
+				false, objectio.BlockMaxRows, 0, mp, fs)
+			require.NoError(t, err)
+			defer h.Close()
+			data, tomb, _, err := h.Next(tc.ctx, mp)
+			require.NoError(t, err)
+			require.Nil(t, data)
+			require.NotNil(t, tomb)
+			defer tomb.Clean(mp)
+			require.Equal(t, []int32{0}, vector.MustFixedColWithTypeCheck[int32](tomb.Vecs[0]))
+			require.Equal(t, []types.TS{deleteTS}, vector.MustFixedColWithTypeCheck[types.TS](tomb.Vecs[1]))
+			data, tomb, _, err = h.Next(tc.ctx, mp)
+			require.NoError(t, err)
+			require.Nil(t, data)
+			require.Nil(t, tomb)
+		})
+	}
+	require.NoError(t, fs.Delete(t.Context(), obj.ObjectName().String()))
+	h, err := NewChangesHandlerWithPartitionStateRange(t.Context(), state, start, end,
+		false, objectio.BlockMaxRows, 0, mp, fs)
+	require.Nil(t, h)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
 }
 
 func TestResolveVisibleObjectsByDeleteChain_OrphanSweep(t *testing.T) {

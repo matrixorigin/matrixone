@@ -275,6 +275,7 @@ type ViewData struct {
 	DefaultDatabase         string
 	SQLMode                 *string `json:"sql_mode,omitempty"`
 	SecurityType            string  `json:"security_type,omitempty"`
+	NaturalJoinStarOrder    bool    `json:"natural_join_star_order,omitempty"`
 	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
 	// Absent on released views. Only newly authored views opt in.
 	IntegerCastDiagnostics bool `json:"integer_cast_diagnostics,omitempty"`
@@ -284,6 +285,7 @@ type ViewData struct {
 // These switches belong to a single view body. A nested view supplies its own.
 type viewBindingMode struct {
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
 }
@@ -312,8 +314,8 @@ type QueryBuilder struct {
 
 	// A write admitted by its row-local shape cannot fall back to a UDF.
 	roleRuleRowLocalWrite bool
-	// Legacy UPDATE and DELETE bind their input as a SELECT until the
-	// write operators are attached. It is still a write for scan reuse.
+	// Legacy DML can optimize its input as a SELECT before attaching
+	// the write operators. Its conversions still run under write rules.
 	legacyDMLSource bool
 	// A statement's string literals use the connection collation at bind time.
 	connectionCollation           uint8
@@ -592,6 +594,8 @@ type BindContext struct {
 	// The generated plan consumes the provenance by materializing an ordinary
 	// numeric sort expression, so this metadata never crosses the plan wire.
 	mysqlSpecialOrderTypes map[int32]*plan.Type
+	// compoundOrderInputTag identifies the set output while binding its ORDER BY.
+	compoundOrderInputTag int32
 
 	//cteByName saves all cte definitions in the current stmt
 	cteByName map[string]*CTERef
@@ -674,8 +678,6 @@ type BindContext struct {
 	numericTableProjectionAmbiguous map[string][]bool
 	numericCteByName                map[string]*tree.CTE
 
-	timeAsts []tree.Expr
-
 	aliasMap       map[string]*aliasItem
 	aliasFrequency map[string]int
 	outerAliasRefs int // uses of this SELECT's aliases by nested queries
@@ -688,6 +690,9 @@ type BindContext struct {
 	// subqueries are being flattened. It is cleared/replaced with the
 	// flattened filters once the walk is complete.
 	whereFilters []*plan.Expr
+	// Original bare-marker equalities keyed by the specialized WHERE expression.
+	// Local to this bind, never retained in the executable plan.
+	logicalEqualities map[*Expr]*Expr
 	// outerUsingCols maps an unqualified column name to the ordered list of
 	// leaf tables whose values must be COALESCEd to produce the merged value.
 	// Only populated when the column has been merged through at least one

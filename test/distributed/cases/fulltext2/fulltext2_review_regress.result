@@ -54,4 +54,11 @@ execute pb1 using @q;
 ➤ id[-5,64,0]  𝄀
 2
 deallocate prepare pb1;
+select id from b1 where match(body) against('((((fox))))' in boolean mode) order by id;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select id from b1 where match(body) against('(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((fox)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))' in boolean mode);
+invalid input: fulltext2 boolean query nesting depth exceeds limit 64
 drop database ft2_review;

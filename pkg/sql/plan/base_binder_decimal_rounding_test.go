@@ -151,9 +151,14 @@ func TestDecimalRoundingUnknownDigitsMetadata(t *testing.T) {
 				if digits.GetLit() != nil {
 					width = input.Width
 				}
+				family := input.Oid
+				if digits.GetP() != nil && (tc.name == "ceil" || tc.name == "ceiling" || tc.name == "floor") {
+					family, width = types.T_decimal256, 40
+				}
 				require.Equal(t, width, got.Typ.Width)
 				require.Equal(t, input.Scale, got.Typ.Scale)
-				require.Equal(t, int32(input.Oid), got.Typ.Id)
+				require.Equal(t, int32(family), got.Typ.Id)
+				require.Equal(t, int32(input.Oid), got.GetF().Args[0].Typ.Id)
 			}
 		})
 	}
@@ -390,6 +395,10 @@ func TestDecimalRoundingConstantExpressionAndSQLMetadata(t *testing.T) {
 		{"round_38_2_cast_null_bool", "select round(" + max38Carry + ", cast(null as bool))", false, types.T_decimal128, 38, 2},
 		{"round_38_2_cast_u64_signed", "select round(" + max38Carry + ", cast(18446744073709551614 as signed))", false, types.T_decimal128, 38, 0},
 		{"round_38_2_failing_fold_fallback", "select round(cast(1.23 as decimal(3,2)), cast('abc' as decimal(3,0)))", false, types.T_decimal64, 4, 2},
+		{"floor_16_15_param", "select floor(cast(-1.25 as decimal(16,15)), ?)", true, types.T_decimal128, 33, 15},
+		{"ceil_38_30_param", "select ceil(cast(1.25 as decimal(38,30)), cast(? as signed))", true, types.T_decimal256, 68, 30},
+		{"ceiling_16_0_param", "select ceiling(cast(1 as decimal(16,0)), ?)", true, types.T_decimal64, 18, 0},
+		{"floor_16_15_literal", "select floor(cast(-1.25 as decimal(16,15)), -3)", true, types.T_decimal64, 4, 0},
 		{"round_3_2_param_nonconst", "select round(cast(9.99 as decimal(3,2)), ?)", true, types.T_decimal64, 4, 2},
 		{"round_3_2_case_const_false", "select round(cast(9.99 as decimal(3,2)), case when true then false else true end)", false, types.T_decimal64, 2, 0},
 		{"round_3_2_case_nonconst_param", "select round(cast(9.99 as decimal(3,2)), case when ? = 1 then false else true end)", true, types.T_decimal64, 4, 2},
@@ -562,6 +571,8 @@ func TestDecimalRoundingConstantExpressionAndSQLMetadata(t *testing.T) {
 		}{
 			{"truncate_76_38_param", "truncate", types.New(types.T_decimal256, 76, 38), param, 76, 38},
 			{"round_76_38_param", "round", types.New(types.T_decimal256, 76, 38), param, 76, 38},
+			{"ceil_sql_45_5_param", "ceil", types.New(types.T_decimal256, 45, 5), param, 70, 5},
+			{"floor_sql_65_12_param", "floor", types.New(types.T_decimal256, 65, 12), param, 76, 12},
 			{"ceil_76_38_param", "ceil", types.New(types.T_decimal256, 76, 38), param, 76, 38},
 			{"truncate_76_38_const_30", "truncate", types.New(types.T_decimal256, 76, 38), makePlan2Int64ConstExprWithType(30), 68, 30},
 			{"round_70_35_param", "round", types.New(types.T_decimal256, 70, 35), param, 71, 35},

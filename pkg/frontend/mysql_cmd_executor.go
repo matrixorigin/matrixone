@@ -184,6 +184,7 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	// set StatementID
 	var stmID uuid.UUID
 	var statement tree.Statement = nil
+	envStmt = redactUserSQLForLogging(ses, envStmt)
 	text := envStmt
 	if cw != nil {
 		copy(stmID[:], cw.GetUUID())
@@ -327,6 +328,13 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	ses.SetTStmt(stm)
 
 	return ctx, nil
+}
+
+func redactUserSQLForLogging(ses *Session, text string) string {
+	if !mysql.ContainsIdentified(text) {
+		return text
+	}
+	return mysql.RedactAccountPasswords(text, mysql.ParseSQLModeFlags(sessionSQLModeForParser(ses)))
 }
 
 func redactStatementTextForLogging(statement tree.Statement, text string) string {
@@ -1125,6 +1133,13 @@ func doSetVar(
 		defer func() { execCtx.setVariables = previous }()
 	}
 	evaluate := func(assign *tree.VarAssignmentExpr, pending *setValue) error {
+		// System SET accepts bare values such as character_set_results=utf8.
+		// A user variable RHS instead resolves a bare name as a column.
+		if !assign.System && !assign.SetNames {
+			if col, ok := assign.Value.(*tree.UnresolvedName); ok && col.NumParts == 1 {
+				return moerr.NewBadFieldError(execCtx.reqCtx, col.ColNameOrigin(), "field list")
+			}
+		}
 		_, useDefault := assign.Value.(*tree.DefaultVal)
 		pending.useDefault = useDefault
 		if assign.SetNames {
@@ -2149,8 +2164,7 @@ func doExplainStmt(reqCtx context.Context, ses *Session, stmt *tree.ExplainStmt,
 	if err != nil {
 		return err
 	}
-	//get query optimizer and execute Optimize
-	exPlan, err := buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement)
+	exPlan, err := buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt)
 	if err != nil {
 		return err
 	}
@@ -2656,6 +2670,12 @@ func createPrepareStmtInSession(
 			return nil, err
 		}
 	}
+	// MySQL rejects preparing user DDL with ER_UNSUPPORTED_PS. PDO uses
+	// this specific diagnostic to retry the statement via the text protocol.
+	switch saveStmt.(type) {
+	case *tree.CreateUser, *tree.AlterUser:
+		return nil, moerr.NewUnsupportedPS(execCtx.reqCtx)
+	}
 	if isTableMaintenanceStmt(saveStmt) {
 		return nil, moerr.NewUnsupportedPS(execCtx.reqCtx)
 	}
@@ -2678,7 +2698,13 @@ func createPrepareStmtInSession(
 	var protected *publishedViewAttempt
 	var manifestChanged bool
 	protocolVersion := currentProtocolVersion(executionProc)
+	var keys plan2.PreparedIntegerEqualities
 	err := execCtx.withRootSQL(originSQL, sqlMode, func() (err error) {
+		if parsed, ok := stmt.(*tree.PrepareStmt); ok {
+			previous := execCtx.reqCtx
+			execCtx.reqCtx = plan2.WithPreparedIntegerEqualities(previous, parsed.Parameters, nil, &keys)
+			defer func() { execCtx.reqCtx = previous }()
+		}
 		preparePlan, protected, manifestChanged, err = tryBuildPublishedViewPrepare(execCtx, executionSes, stmt)
 		if err != nil {
 			return err
@@ -2774,6 +2800,7 @@ func createPrepareStmtInSession(
 	}
 	if parsed, ok := stmt.(*tree.PrepareStmt); ok {
 		prepareStmt.parameters = parsed.Parameters
+		prepareStmt.integerEqualities = keys
 	}
 	if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
 		prepareStmt.userVariableTypes = append([]userVariableTypeDependency(nil), cw.userVarTypes...)
@@ -3071,6 +3098,35 @@ func handleAlterAccountConfig(ses FeSession, execCtx *ExecCtx, st *tree.AlterDat
 	return doAlterAccountConfig(execCtx.reqCtx, ses.(*Session), st)
 }
 
+// applyUserDDL validates the entire user list before changing any accounts.
+// These spellings select the existing password path. Report a translation
+// only if the DDL succeeded, and never claim support for a new wire plugin.
+func applyUserDDL(ctx context.Context, ses *Session, users []*tree.User, apply func() error) error {
+	var aliases []string
+	for _, u := range users {
+		auth := u.AuthOption
+		if auth == nil || auth.Plugin == nil {
+			continue
+		}
+		switch plugin := strings.ToLower(*auth.Plugin); plugin {
+		case AuthNativePassword:
+		case "caching_sha2_password", "sha256_password":
+			aliases = append(aliases, plugin)
+		default:
+			err := moerr.NewNotSupported(ctx, "authentication plugin in IDENTIFIED WITH")
+			return moerr.WithMySQLDiagnostic(err, moerr.ER_PLUGIN_IS_NOT_LOADED, moerr.MySQLDefaultSqlState)
+		}
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	for _, plugin := range aliases {
+		ses.AppendWarningDiagnostic(moerr.ER_WARN_LEGACY_SYNTAX_CONVERTED,
+			fmt.Sprintf("Authentication plugin '%s' was translated to '%s' for this statement", plugin, AuthNativePassword))
+	}
+	return nil
+}
+
 // handleCreateUser creates the user for the tenant
 func handleCreateUser(ses FeSession, execCtx *ExecCtx, st *tree.CreateUser) error {
 	tenant := ses.GetTenantInfo()
@@ -3104,8 +3160,10 @@ func handleCreateUser(ses FeSession, execCtx *ExecCtx, st *tree.CreateUser) erro
 		cu.Users = append(cu.Users, &v)
 	}
 
-	//step1 : create the user
-	return InitUser(execCtx.reqCtx, ses.(*Session), tenant, cu)
+	session := ses.(*Session)
+	return applyUserDDL(execCtx.reqCtx, session, st.Users, func() error {
+		return InitUser(execCtx.reqCtx, session, tenant, cu)
+	})
 }
 
 // handleDropUser drops the user for the tenant
@@ -3143,7 +3201,10 @@ func handleAlterUser(ses FeSession, execCtx *ExecCtx, st *tree.AlterUser) error 
 		}
 		au.Users = append(au.Users, u)
 	}
-	return doAlterUser(execCtx.reqCtx, ses.(*Session), au)
+	session := ses.(*Session)
+	return applyUserDDL(execCtx.reqCtx, session, st.Users, func() error {
+		return doAlterUser(execCtx.reqCtx, session, au)
+	})
 }
 
 // handleCreateRole creates the new role
@@ -3744,7 +3805,7 @@ func buildPlanWithPrepareMode(
 	stmt tree.Statement,
 	forcePrepare bool,
 ) (*plan2.Plan, error) {
-	return buildPlanWithPrepareOptions(reqCtx, ses, ctx, stmt, forcePrepare, forcePrepare)
+	return buildPlanWithPrepareOptions(reqCtx, ses, ctx, stmt, forcePrepare, forcePrepare, nil)
 }
 
 func buildPlanWithPrepareOptions(
@@ -3754,6 +3815,7 @@ func buildPlanWithPrepareOptions(
 	stmt tree.Statement,
 	forcePrepare bool,
 	normalizeParams bool,
+	explainSelect *tree.Select,
 ) (ret *plan2.Plan, err error) {
 	// Prepared SHOW rebuilding refreshes admission. Admit that exact statement
 	// before planning, so neither a stale decision nor a legacy plan is reused.
@@ -3826,7 +3888,13 @@ func buildPlanWithPrepareOptions(
 			*tree.ShowDatabases, *tree.ShowTables, *tree.ShowSequences, *tree.ShowColumns, *tree.ShowColumnNumber,
 			*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex,
 			*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
-			optimized, err := plan2.NewBaseOptimizer(ctx).Optimize(stmt, isPrepareStmt)
+			opt := plan2.NewBaseOptimizer(ctx)
+			var optimized *plan2.Query
+			if explainSelect != nil {
+				optimized, err = opt.OptimizeExplainSelect(explainSelect, isPrepareStmt)
+			} else {
+				optimized, err = opt.Optimize(stmt, isPrepareStmt)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -3932,8 +4000,14 @@ var buildPlanWithAuthorization = func(reqCtx context.Context, ses FeSession, ctx
 	planContext := ctx.GetContext()
 	stats := statistic.StatsInfoFromContext(planContext)
 
-	// Step 1: Call buildPlan to construct the execution plan
-	plan, err := buildPlan(reqCtx, ses, ctx, stmt)
+	var explainSelect *tree.Select
+	if explain, ok := stmt.(*tree.ExplainStmt); ok {
+		// Authorize the inner SELECT before checking whether its plan can
+		// be shown. EXPLAIN EXECUTE still builds and authorizes EXECUTE.
+		stmt = explain.Statement
+		explainSelect, _ = stmt.(*tree.Select)
+	}
+	plan, err := buildPlanWithPrepareOptions(reqCtx, ses, ctx, stmt, false, false, explainSelect)
 	if err != nil {
 		return nil, err
 	}

@@ -15,11 +15,19 @@
 package logtail
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -78,10 +86,14 @@ func TestSnapshotInfo(t *testing.T) {
 
 // TestAccountToTableSnapshots tests the core logic of snapshot distribution
 func TestAccountToTableSnapshots(t *testing.T) {
-	t.Run("BranchHistoryRetainsTenantSnapshots", func(t *testing.T) {
+	t.Run("SharedCatalogHistoryRetainsTenantSnapshots", func(t *testing.T) {
 		const originTableID = uint64(5001)
 		const tenantTableID = uint64(5002)
 		const metadataTableID = uint64(5003)
+		const accountTableID = uint64(5004)
+		const indexTableID = uint64(5005)
+		const otherTableID = uint64(5006)
+		protected := []uint64{originTableID, metadataTableID, accountTableID, indexTableID}
 		accountAt := types.BuildTS(1000, 0)
 		tableAt := types.BuildTS(2000, 0)
 		snapshots := NewSnapshotInfo()
@@ -101,25 +113,34 @@ func TestAccountToTableSnapshots(t *testing.T) {
 		meta := &SnapshotMeta{tableIDIndex: map[uint64]*tableInfo{
 			originTableID:   catalogInfo(originTableID, catalog.MO_BRANCH_ORIGIN),
 			metadataTableID: catalogInfo(metadataTableID, catalog.MO_BRANCH_METADATA),
+			accountTableID:  catalogInfo(accountTableID, "mo_account"),
+			indexTableID:    catalogInfo(indexTableID, catalog.UniqueIndexTableNamePrefix+"42"),
+			otherTableID:    catalogInfo(otherTableID, "mo_account_extra"),
 			tenantTableID:   {tid: tenantTableID, dbID: 42, accountID: 7},
 		}}
 		meta.tables = map[uint32]map[uint64]*tableInfo{catalog.System_Account: {
+			accountTableID:  meta.tableIDIndex[accountTableID],
+			indexTableID:    meta.tableIDIndex[indexTableID],
+			otherTableID:    meta.tableIDIndex[otherTableID],
 			originTableID:   meta.tableIDIndex[originTableID],
 			metadataTableID: meta.tableIDIndex[metadataTableID],
 		}}
 		pitr := NewPitrInfo()
 		require.NoError(t, meta.MergeTableInfo(snapshots, pitr))
 		tableSnapshots, _ := meta.AccountToTableSnapshots(snapshots, pitr)
-		for _, id := range []uint64{originTableID, metadataTableID} {
+		require.NotContains(t, meta.tableIDIndex, otherTableID)
+		for _, id := range protected {
 			require.Equal(t, []types.TS{accountAt, tableAt}, tableSnapshots[id], "table %d", id)
 		}
 		pitr.account[7] = []types.TS{accountAt}
 		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), pitr))
-		require.Contains(t, meta.tableIDIndex, originTableID)
-		require.Contains(t, meta.tableIDIndex, metadataTableID)
+		for _, id := range protected {
+			require.Contains(t, meta.tableIDIndex, id)
+		}
 		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
-		require.NotContains(t, meta.tableIDIndex, originTableID)
-		require.NotContains(t, meta.tableIDIndex, metadataTableID)
+		for _, id := range protected {
+			require.NotContains(t, meta.tableIDIndex, id)
+		}
 	})
 
 	// Create a mock SnapshotMeta
@@ -460,4 +481,212 @@ func TestPitrCompatibility(t *testing.T) {
 		assert.False(t, pitr.IsEmpty())
 		assert.Equal(t, ts, pitr.GetTS(0, 0, 0))
 	})
+}
+
+type snapshotColumnFaultFS struct {
+	fileservice.FileService
+	path   string
+	offset int64
+	fail   func() error
+}
+
+func (fs *snapshotColumnFaultFS) Read(ctx context.Context, v *fileservice.IOVector) error {
+	if v.FilePath == fs.path {
+		for _, entry := range v.Entries {
+			if entry.Offset == fs.offset {
+				return fs.fail()
+			}
+		}
+	}
+	return fs.FileService.Read(ctx, v)
+}
+
+func TestSnapshotMetaDroppedAccountCatalog(t *testing.T) {
+	ctx := context.Background()
+	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	const owner uint32 = 42
+	ts := types.BuildTS(20, 0)
+	drop := types.BuildTS(30, 1)
+	// Use real objects so column selection, old layouts and mixed sources
+	// exercise the same path as a checkpoint scan.
+	write := func(name, kind string, level types.Enum, target uint64) objectio.ObjectStats {
+		t.Helper()
+		cols := []uint16{ColSName, ColTS, ColLevel, ColObjId}
+		if kind != "" {
+			cols = append(cols, ColKind)
+		}
+		b := batch.NewWithSize(len(cols))
+		defer b.Clean(mp)
+		for i, col := range cols {
+			typ := types.T_varchar.ToType()
+			if int(col) < len(snapshotSchemaTypes) {
+				typ = snapshotSchemaTypes[col]
+			}
+			b.Vecs[i] = vector.NewVec(typ)
+		}
+		require.NoError(t, vector.AppendBytes(b.Vecs[0], []byte(name), false, mp))
+		require.NoError(t, vector.AppendFixed(b.Vecs[1], ts.Physical(), false, mp))
+		require.NoError(t, vector.AppendFixed(b.Vecs[2], level, false, mp))
+		require.NoError(t, vector.AppendFixed(b.Vecs[3], target, false, mp))
+		if kind != "" {
+			require.NoError(t, vector.AppendBytes(b.Vecs[4], []byte(kind), false, mp))
+		}
+		b.SetRowCount(1)
+		writer := ioutil.ConstructWriter(0, cols, -1, false, false, fs)
+		_, err := writer.WriteBatch(b)
+		require.NoError(t, err)
+		_, _, err = writer.Sync(ctx)
+		require.NoError(t, err)
+		return writer.GetObjectStats()
+	}
+	ordinary := write("same", "user", SnapshotTypeAccount, uint64(owner))
+	add := func(sm *SnapshotMeta, id uint64, obj objectio.ObjectStats) {
+		if sm.objects[id] == nil {
+			sm.objects[id] = make(map[objectio.Segmentid]*objectInfo)
+		}
+		sm.objects[id][obj.ObjectName().SegmentId()] = &objectInfo{stats: obj}
+	}
+	makeMeta := func() *SnapshotMeta {
+		sm := NewSnapshotMeta()
+		sm.tables[owner] = make(map[uint64]*tableInfo)
+		for i, name := range []string{catalog.MO_SNAPSHOTS, catalog.MO_USER, "mo_role"} {
+			id := uint64(i + 100)
+			table := &tableInfo{
+				tid: id, dbID: catalog.MO_CATALOG_ID, accountID: owner,
+				createAt: types.BuildTS(10, 0), deleteAt: drop,
+				pk: (types.Tuple{owner, catalog.MO_CATALOG, name}).ErrString(nil),
+			}
+			sm.tables[owner][id] = table
+			sm.tableIDIndex[id] = table
+		}
+		sm.snapshotTableIDs[100] = struct{}{}
+		add(sm, 100, ordinary)
+		return sm
+	}
+	scan := func(t *testing.T, sm *SnapshotMeta) *SnapshotInfo {
+		t.Helper()
+		result, err := sm.GetSnapshot(ctx, "test", fs, mp)
+		require.NoError(t, err)
+		return result
+	}
+
+	t.Run("dropped", func(t *testing.T) {
+		sm := makeMeta()
+		require.Empty(t, scan(t, sm).account)
+	})
+	t.Run("catalog read failure", func(t *testing.T) {
+		sm := makeMeta()
+		sm.tableIDIndex[200] = &tableInfo{tid: 200, accountID: catalog.System_Account}
+		add(sm, 200, write("retained", "user", SnapshotTypeAccount, 77))
+		loc := ordinary.ObjectLocation()
+		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+		require.NoError(t, err)
+		block := meta.MustDataMeta().GetBlockMeta(0)
+		readErr := errors.New("snapshot column unavailable")
+		fault := &snapshotColumnFaultFS{
+			FileService: fs, path: ordinary.ObjectName().String(),
+			fail: func() error { return readErr },
+		}
+		for _, col := range []uint16{ColSName, ColKind} {
+			fault.offset = int64(block.ColumnMeta(col).Location().Offset())
+			result, err := sm.GetSnapshot(ctx, "test", fault, mp)
+			require.NoError(t, err)
+			require.Equal(t, []types.TS{ts}, result.account[owner])
+			require.Equal(t, []types.TS{ts}, result.account[77])
+		}
+		// A required column must still abort the scan without partial results.
+		fault.offset = int64(block.ColumnMeta(ColTS).Location().Offset())
+		result, err := sm.GetSnapshot(ctx, "test", fault, mp)
+		require.ErrorIs(t, err, readErr)
+		require.Nil(t, result)
+
+		canceled, cancel := context.WithCancel(ctx)
+		defer cancel()
+		fault.offset = int64(block.ColumnMeta(ColKind).Location().Offset())
+		fault.fail = func() error {
+			cancel()
+			return readErr
+		}
+		result, err = sm.GetSnapshot(canceled, "test", fault, mp)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, result)
+
+		result = scan(t, sm)
+		require.Empty(t, result.account[owner])
+		require.Equal(t, []types.TS{ts}, result.account[77])
+	})
+	t.Run("backup before drop", func(t *testing.T) {
+		result, err := makeMeta().GetSnapshot(ctx, "test", fs, mp, ts)
+		require.NoError(t, err)
+		require.Equal(t, []types.TS{ts}, result.cluster)
+		require.Equal(t, []types.TS{ts}, result.account[owner])
+	})
+	t.Run("pending tombstone", func(t *testing.T) {
+		sm := makeMeta()
+		id := objectio.NewObjectid()
+		tombstone := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+		sm.tombstones[100] = map[objectio.Segmentid]*objectInfo{
+			tombstone.ObjectName().SegmentId(): {stats: *tombstone},
+		}
+		require.Equal(t, []types.TS{ts}, scan(t, sm).account[owner])
+	})
+	t.Run("sys same name target and timestamp", func(t *testing.T) {
+		sm := makeMeta()
+		sm.tableIDIndex[200] = &tableInfo{tid: 200, accountID: catalog.System_Account}
+		add(sm, 200, ordinary)
+		require.Equal(t, []types.TS{ts}, scan(t, sm).account[owner])
+	})
+	for name, change := range map[string]func(*SnapshotMeta){
+		"live":              func(sm *SnapshotMeta) { sm.tableIDIndex[100].deleteAt = types.TS{} },
+		"unknown owner":     func(sm *SnapshotMeta) { delete(sm.tableIDIndex, 100) },
+		"missing principal": func(sm *SnapshotMeta) { delete(sm.tables[owner], 102) },
+		"unknown creation":  func(sm *SnapshotMeta) { sm.tableIDIndex[101].createAt = types.TS{} },
+		"different commit":  func(sm *SnapshotMeta) { sm.tableIDIndex[101].deleteAt = types.BuildTS(30, 2) },
+		"outside lifetime":  func(sm *SnapshotMeta) { sm.tableIDIndex[100].createAt = types.BuildTS(21, 0) },
+		"after drop": func(sm *SnapshotMeta) {
+			for _, table := range sm.tables[owner] {
+				table.deleteAt = types.BuildTS(15, 0)
+			}
+		},
+		"replacement": func(sm *SnapshotMeta) {
+			replacement := *sm.tableIDIndex[100]
+			replacement.tid, replacement.deleteAt = 103, types.TS{}
+			sm.tables[owner][103] = &replacement
+			sm.tableIDIndex[103] = &replacement
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sm := makeMeta()
+			change(sm)
+			require.Equal(t, []types.TS{ts}, scan(t, sm).account[owner])
+		})
+	}
+	for _, tc := range []struct {
+		name, kind string
+		level      types.Enum
+		target     uint64
+	}{
+		{"legacy", "", SnapshotTypeAccount, 42},
+		{"ccpr_task_1", "user", SnapshotTypeAccount, 42},
+		{"unknown", "other", SnapshotTypeAccount, 42},
+		{"different", "user", SnapshotTypeAccount, 43},
+		{"branch", "branch", SnapshotTypeTable, 555},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := makeMeta()
+			add(sm, 100, write(tc.name, tc.kind, tc.level, tc.target))
+			result := scan(t, sm)
+			require.NotEmpty(t, result.account[owner])
+			if tc.level == SnapshotTypeTable {
+				require.Equal(t, []types.TS{ts}, result.tables[tc.target])
+			} else if tc.target != uint64(owner) {
+				require.Equal(t, []types.TS{ts}, result.account[uint32(tc.target)])
+			} else {
+				require.Len(t, result.account[owner], 2)
+			}
+		})
+	}
 }

@@ -215,6 +215,8 @@ func (c *sqlUdfMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) (*fu
 	switch name {
 	case "f_identity":
 		return &function.Udf{Body: "$1", Language: string(tree.SQL)}, nil
+	case "f_constant_query":
+		return &function.Udf{Body: "select 3", Language: string(tree.SQL)}, nil
 	case "f_discard":
 		return &function.Udf{Body: "1", Language: string(tree.SQL)}, nil
 	case "f_lookup":
@@ -1101,6 +1103,133 @@ func TestBuildPlan_DatetimeTimestampComparisonIsZonemappable(t *testing.T) {
 	require.True(t, ExprIsZonemappable(compilerCtx.GetContext(), scan.FilterList[0]))
 }
 
+func TestJSONExtractTextComparison(t *testing.T) {
+	ctx := t.Context()
+	doc := &Expr{Typ: Type{Id: int32(types.T_json)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0}}}
+	extract, err := BindFuncExprImplByPlanExpr(ctx, "json_extract", []*Expr{doc, makePlan2StringConstExprWithType("$.a")})
+	require.NoError(t, err)
+	text, err := BindFuncExprImplByPlanExpr(ctx, "json_unquote", []*Expr{extract})
+	require.NoError(t, err)
+	num := &Expr{Typ: Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1}}}
+	param := &Expr{Typ: Type{Id: int32(types.T_text)}, Expr: &plan.Expr_P{P: &plan.ParamRef{}}}
+	for _, op := range []string{"=", "<>", "<", "<=", ">", ">=", "<=>"} {
+		for _, pos := range []int{0, 1} {
+			args := make([]*Expr, 2)
+			args[pos], args[1-pos] = text, num
+			cmp, err := BindFuncExprImplByPlanExpr(ctx, op, args)
+			require.NoError(t, err)
+			for i, key := range cmp.GetF().GetArgs() {
+				require.Equal(t, int32(types.T_float64), key.Typ.Id)
+				require.Equal(t, args[i], key.GetF().GetArgs()[0])
+			}
+			args[1-pos] = param
+			cmp, err = BindFuncExprImplByPlanExpr(ctx, op, args)
+			require.NoError(t, err)
+			call := cmp.GetF().GetArgs()[pos].GetF()
+			require.Equal(t, function.JSONNumericCompareName, call.GetFunc().GetObjName())
+			require.NotNil(t, call.Args[1].GetP())
+		}
+	}
+	// BIT is numeric for SQL text, but does not become a typed JSON number.
+	bit := &Expr{Typ: Type{Id: int32(types.T_bit), Width: 64}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 2}}}
+	for _, args := range [][]*Expr{{bit, text}, {text, bit}} {
+		keys, err := bindJSONNumericComparison(ctx, "=", args)
+		require.NoError(t, err)
+		for _, key := range keys {
+			require.Equal(t, int32(types.T_float64), key.Typ.Id)
+		}
+	}
+	for _, args := range [][]*Expr{{bit, doc}, {doc, bit}} {
+		keys, err := bindJSONNumericComparison(ctx, "=", args)
+		require.NoError(t, err)
+		require.Equal(t, args, keys)
+	}
+	b := &baseBinder{sysCtx: ctx}
+	v := &Expr{Typ: num.Typ, Expr: &plan.Expr_V{V: &plan.VarRef{Name: "v"}}}
+	str := makePlan2StringConstExprWithType("01")
+	for _, op := range []string{"=", "<", "<=>"} {
+		for _, args := range [][]*Expr{{text, v}, {v, text}} {
+			require.NoError(t, b.bindOrdinaryVariableStringComparison(op, args))
+			cmp, err := BindFuncExprImplByPlanExpr(ctx, op, args)
+			require.NoError(t, err)
+			for _, key := range cmp.GetF().GetArgs() {
+				require.Equal(t, int32(types.T_float64), key.Typ.Id)
+			}
+		}
+		ordinary := []*Expr{str, v}
+		require.NoError(t, b.bindOrdinaryVariableStringComparison(op, ordinary))
+		require.Equal(t, int32(types.T_text), ordinary[1].Typ.Id)
+	}
+	for _, args := range [][]*Expr{{text, str}, {str, num}, {num, str}} {
+		got, err := bindJSONNumericComparison(ctx, "=", args)
+		require.NoError(t, err)
+		require.Equal(t, args, got)
+	}
+}
+
+func TestJSONExtractTextRangeDomain(t *testing.T) {
+	for _, tc := range []struct {
+		subject string
+		lower   string
+		upper   string
+	}{
+		{"id", "lo", "v->>'$.x'"},
+		{"id", "bin", "v->>'$.x'"},
+		{"id", "v->>'$.x'", "bin"},
+		{"id", "v->>'$.x'", "lo"},
+		{"id", "e", "json_unquote(json_extract(v, '$.x'))"},
+		{"e", "v->>'$.x'", "id"},
+		{"v->>'$.x'", "id", "s"},
+		{"id", "true", "(v->>'$.x')"},
+		{"id", "?", "v->>'$.x'"},
+		{"'9007199254740993'", "lo", "v->>'$.x'"},
+		{"?", "lo", "v->>'$.x'"},
+		{"lo", "v->>'$.x'", "v->>'$.x'"},
+	} {
+		for _, op := range []string{"between", "not between"} {
+			mock := newMySQLSpecialOrderMock()
+			table := mock.ctxt.tables["enum_order_t"]
+			table.Cols = append(table.Cols,
+				&plan.ColDef{Name: "lo", Typ: Type{Id: int32(types.T_bit), Width: 1}},
+				&plan.ColDef{Name: "bin", Typ: Type{Id: int32(types.T_varbinary), Width: 8}},
+			)
+			sql := fmt.Sprintf("select %s %s %s and %s from enum_order_t", tc.subject, op, tc.lower, tc.upper)
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err, sql)
+			p, err := BuildPlan(mock.CurrentContext(), stmt, tc.lower == "?" || tc.subject == "?")
+			stmt.Free()
+			require.NoError(t, err, sql)
+			ranges := groupedNumericFunctions(p, function.JSONNumericCompareName)
+			require.Len(t, ranges, 1, sql)
+			require.Len(t, ranges[0].GetF().Args, 3, sql)
+			for i, operand := range []string{tc.subject, tc.lower, tc.upper} {
+				if operand == "e" || operand == "s" {
+					require.Equal(t, int32(types.T_float64), ranges[0].GetF().Args[i].Typ.Id, sql)
+				}
+			}
+			require.Empty(t, groupedNumericFunctions(p, function.JSONNumericKeyName), sql)
+		}
+	}
+}
+
+func TestJSONExtractTextRangeCollation(t *testing.T) {
+	for _, op := range []string{"between", "not between"} {
+		for _, tc := range []struct{ upper, fn string }{
+			{"'a'", function.JSONNumericCompareName},
+			{"'a' collate utf8mb4_general_ci", "_enum_general_ci_compare"},
+			{"'a' collate utf8mb4_bin", "_collation_utf8_bin_compare"},
+		} {
+			sql := "select v->>'$.a' " + op + " ? and " + tc.upper + " from enum_order_t"
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err, sql)
+			p, err := BuildPlan(newMySQLSpecialOrderMock().CurrentContext(), stmt, true)
+			stmt.Free()
+			require.NoError(t, err, sql)
+			require.Len(t, groupedNumericFunctions(p, tc.fn), 1, sql)
+		}
+	}
+}
+
 func TestBindFuncExprImplByPlanExpr_JsonOrderingWithDynamicParam(t *testing.T) {
 	ctx := context.Background()
 
@@ -1120,59 +1249,30 @@ func TestBindFuncExprImplByPlanExpr_JsonOrderingWithDynamicParam(t *testing.T) {
 			},
 		}
 	}
-	requireExactJSONParam := func(t *testing.T, expr *plan.Expr) *plan.Expr {
-		t.Helper()
-		require.Equal(t, int32(types.T_json), expr.Typ.Id)
-		normalize := expr.GetF()
-		require.NotNil(t, normalize)
-		require.Equal(t, function.JsonOrderingParamFunctionName, normalize.GetFunc().GetObjName())
-		require.Len(t, normalize.GetArgs(), 1)
-		return normalize.GetArgs()[0]
+	// Keep the original parameter in the expression: its actual type is
+	// available at execution, not at prepare time.
+	for _, op := range []string{"=", "<>", "<", "<=", ">", ">=", "<=>"} {
+		for _, pos := range []int{0, 1} {
+			args := make([]*plan.Expr, 2)
+			args[pos], args[1-pos] = makeJsonExpr(), makeParamExpr(0)
+			expr, err := BindFuncExprImplByPlanExpr(ctx, op, args)
+			require.NoError(t, err, op)
+			require.Equal(t, int32(types.T_bool), expr.Typ.Id)
+			operands := expr.GetF().GetArgs()
+			require.Len(t, operands, 2)
+			cmp := operands[pos].GetF()
+			require.Equal(t, function.JSONNumericCompareName, cmp.GetFunc().GetObjName())
+			require.Len(t, cmp.Args, 3)
+			require.NotNil(t, cmp.Args[0].GetCol())
+			require.Equal(t, int32(types.T_text), cmp.Args[1].Typ.Id)
+			require.NotNil(t, cmp.Args[1].GetP())
+			require.Equal(t, int64(0), operands[1-pos].GetLit().GetI64Val())
+		}
 	}
-
-	t.Run("json on left", func(t *testing.T) {
-		param := makeParamExpr(0)
-		result, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{makeJsonExpr(), param})
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_bool), result.Typ.Id)
-
-		args := result.GetF().Args
-		require.Len(t, args, 2)
-		require.Equal(t, int32(types.T_json), args[0].Typ.Id)
-		require.NotNil(t, args[0].GetCol())
-		paramArg := requireExactJSONParam(t, args[1])
-		require.Equal(t, int32(types.T_text), paramArg.Typ.Id)
-		require.NotNil(t, paramArg.GetP())
-	})
-
-	t.Run("json on right", func(t *testing.T) {
-		param := makeParamExpr(0)
-		result, err := BindFuncExprImplByPlanExpr(ctx, "<=", []*plan.Expr{param, makeJsonExpr()})
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_bool), result.Typ.Id)
-
-		args := result.GetF().Args
-		require.Len(t, args, 2)
-		paramArg := requireExactJSONParam(t, args[0])
-		require.Equal(t, int32(types.T_text), paramArg.Typ.Id)
-		require.NotNil(t, paramArg.GetP())
-		require.Equal(t, int32(types.T_json), args[1].Typ.Id)
-		require.NotNil(t, args[1].GetCol())
-	})
 
 	t.Run("string literal remains rejected", func(t *testing.T) {
 		_, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{makeJsonExpr(), makePlan2StringConstExprWithType("1")})
 		require.Error(t, err)
-	})
-
-	t.Run("non-binary ordering comparison is ignored", func(t *testing.T) {
-		err := adjustJsonOrderingDynamicParamType(ctx, ">", []*plan.Expr{makeJsonExpr()})
-		require.NoError(t, err)
-	})
-
-	t.Run("non-ordering comparison is ignored", func(t *testing.T) {
-		err := adjustJsonOrderingDynamicParamType(ctx, "=", []*plan.Expr{makeJsonExpr(), makeParamExpr(0)})
-		require.NoError(t, err)
 	})
 }
 
@@ -1419,4 +1519,185 @@ func TestBindUnixTimestampPrecision(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestJSONNumericJoinKeys(t *testing.T) {
+	doc := GetColExpr(plan.Type{Id: int32(types.T_json)}, 1, 0)
+	for _, typ := range []types.T{types.T_int64, types.T_uint64, types.T_float32, types.T_float64, types.T_decimal128} {
+		num := GetColExpr(plan.Type{Id: int32(typ)}, 2, 0)
+		for _, args := range [][]*Expr{{doc, num}, {num, doc}} {
+			eq, err := BindFuncExprImplByPlanExpr(context.Background(), "=", args)
+			require.NoError(t, err)
+			// An expression spanning both tables here would force a loop join.
+			for i, key := range eq.GetF().Args {
+				require.Equal(t, args[i].GetCol().RelPos, key.GetF().Args[0].GetCol().RelPos)
+				if typ.IsInteger() {
+					require.Equal(t, int32(types.T_decimal128), key.Typ.Id)
+					require.Equal(t, int32(20), key.Typ.Width)
+				} else {
+					require.Equal(t, function.JSONNumericKeyName, key.GetF().GetFunc().GetObjName())
+					require.Equal(t, int64(typ), key.GetF().Args[1].GetLit().GetI64Val())
+				}
+			}
+		}
+	}
+}
+
+func TestSQLUDFArgumentDemand(t *testing.T) {
+	const arg = "(select r_regionkey from region)"
+	for _, tc := range []struct {
+		name, sql string
+		execute   bool
+	}{
+		{"expression", "select f_keep_second(" + arg + ", 1)", true},
+		{"query", "select f_constant_query(" + arg + ")", true},
+		{"nested", "select f_discard(f_identity(" + arg + "))", true},
+		{"predicate", "select exists(select 1 from nation where f_discard(" + arg + ") = 1)", true},
+		{"exists", "select exists(select f_keep_second(" + arg + ", 1) from nation)", false},
+		{"exists query", "select exists(select f_constant_query(" + arg + ") from nation)", false},
+		{"exists referenced", "select exists(select f_identity(" + arg + ") from nation)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true)}
+			q, err := NewBaseOptimizer(ctx).Optimize(stmt, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.execute, queryHasReachableTable(q, "region"))
+			if !tc.execute {
+				require.True(t, slices.ContainsFunc(q.Nodes, func(n *plan.Node) bool {
+					return IsZeroScalarPrivilegeCarrier(n) && n.GetObjRef().GetObjName() == "region"
+				}), "discarded argument still requires SELECT on region")
+			}
+		})
+	}
+}
+
+func TestIfNullScalarSubqueryDatetimeScale(t *testing.T) {
+	const sql = "select ifnull((select cast(null as datetime(0))), cast('2024-01-02 03:04:05.123456' as datetime(6)))"
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	q, err := NewBaseOptimizer(NewMockCompilerContext(true)).Optimize(stmt, false)
+	require.NoError(t, err)
+	result := q.Nodes[q.Steps[0]].ProjectList[0]
+	require.Equal(t, int32(types.T_datetime), result.Typ.Id)
+	require.Equal(t, int32(6), result.Typ.Scale)
+}
+
+func TestIfNullScalarSubqueryTimeScale(t *testing.T) {
+	for _, scale := range []int32{0, 6} {
+		sql := fmt.Sprintf("select ifnull((select cast(null as time(0))), cast('03:04:05.123456' as time(%d)))", scale)
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		q, err := NewBaseOptimizer(NewMockCompilerContext(true)).Optimize(stmt, false)
+		require.NoError(t, err)
+		result := q.Nodes[q.Steps[0]].ProjectList[0]
+		require.Equal(t, int32(types.T_time), result.Typ.Id)
+		require.Equal(t, scale, result.Typ.Scale)
+	}
+}
+
+func TestSQLUDFGuardParameterReset(t *testing.T) {
+	b := &baseBinder{sysCtx: t.Context()}
+	param := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_text)},
+		Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
+	}
+	arg, err := BindFuncExprImplByPlanExpr(t.Context(), "abs", []*plan.Expr{makePlan2Int64ConstExprWithType(-2)})
+	require.NoError(t, err)
+	guarded, err := b.evaluateUnusedSQLUDFArgs([]*plan.Expr{arg, param}, map[string]*plan.Expr{"p": param}, param)
+	require.NoError(t, err)
+	rule := NewResetParamRefRule(t.Context(), []*plan.Expr{makePlan2StringConstExprWithType("1", true)})
+	got, err := rule.ApplyExpr(guarded)
+	require.NoError(t, err)
+	require.Equal(t, function.SQLUDFGuardID, got.GetF().GetFunc().GetObj())
+	require.True(t, sqlUDFGuardBody(got).GetLit().GetIsBin())
+}
+
+func TestJSONJoinKeyProjection(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	for _, sql := range []string{"create table docs(j json, id int)", "create table nums(k int, z int, f float(8,2), s varchar(20), g json)"} {
+		created, err := buildSingleStmt(mock, t, sql)
+		require.NoError(t, err)
+		registerCopyTestTable(mock, created.GetDdl().GetCreateTable().TableDef)
+	}
+	for _, tc := range []struct {
+		sql                string
+		jsonKeys, hashKeys int
+	}{
+		{"select count(*) from docs join nums on j->>'$.x'=k", 1, 1},
+		{"select count(*) from nums join docs on k=j->>'$.x'", 1, 1},
+		{"select count(*) from docs left join nums on j->>'$.x'=k", 1, 1},
+		{"select k from nums left join docs on k=j->>'$.x' limit 1", 1, 1},
+		{"select j,k from docs join nums on k=j->>'$.x' limit 1 offset 1", 1, 1},
+		{"select count(*) from (select j from docs order by id limit 4 offset 1) d join (select k from nums limit 2) n on j->>'$.x'=k", 1, 1},
+		{"select k from docs join nums on id>k and k=j->>'$.x'", 1, 1},
+		{"select k from docs join nums on k=j->>'$.x' and id>z+1", 1, 1},
+		{"select k from docs left join nums on id-z>1 and k=j->>'$.x'", 1, 1},
+		{"select k from docs join nums on k=j->>'$.x' and id>k+rand()", 1, 1},
+		{"select count(*) from docs join nums on k=j->>'$.x' where k>0 limit 1", 1, 1},
+		{"select count(*) from docs join nums on k=j->>'$.x' group by k limit 1", 1, 1},
+		{"select count(*) from docs join nums on k=j->>'$.x' and j->>'$.y'>0", 1, 1},
+		{"select count(*) from docs join nums on k=j->>'$.x' and z=j->>'$.y'", 2, 2},
+		{"select j,g from nums left join docs on j->>'$.x'=k and g->>'$.y'=id", 2, 2},
+		{"select count(*) from docs join nums on k=j->>'$.x' and id%11=z%11", 1, 2},
+		{"select count(*) from docs join nums on k+z=j->>'$.x'", 1, 1},
+		{"select count(*) from docs join nums on j->>'$.x'=case when k%2=0 then z else k end", 1, 1},
+		{"select count(*) from docs join nums on j->>'$.x'=f", 1, 1},
+		{"select j from docs join nums on j->>'$.x'=coalesce(k,id)", 0, 0},
+		{"select count(*) from docs join nums on j->>'$.x'=cast(s as signed)", 0, 0},
+		{"select count(*) from docs join nums on j->>'$.x'=k+rand()", 0, 0},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			built, err := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			q := built.GetQuery()
+			n := q.Nodes[q.Steps[0]]
+			for len(n.Children) == 1 {
+				n = q.Nodes[n.Children[0]]
+			}
+			require.Equal(t, plan.Node_JOIN, n.NodeType)
+			var hashKeys, jsonKeys int
+			for _, cond := range n.OnList {
+				if HashJoinKeySide(cond) >= 0 {
+					hashKeys++
+				}
+			}
+			for _, id := range n.Children {
+				for _, expr := range q.Nodes[id].ProjectList {
+					if expr.GetF().GetFunc().GetObjName() == function.JSONNumericKeyName {
+						jsonKeys++
+					}
+				}
+			}
+			require.Equal(t, tc.hashKeys, hashKeys)
+			require.Equal(t, tc.jsonKeys, jsonKeys)
+			if tc.jsonKeys > 0 {
+				require.Empty(t, n.RuntimeFilterBuildList)
+				require.Positive(t, q.WarningExpressionCount)
+			}
+		})
+	}
+
+	// A key over an already joined input must still connect the join graph.
+	built, err := buildSingleStmt(mock, t, "select j from nums a join nums b on a.k=b.z join docs on j->>'$.x'=a.z")
+	require.NoError(t, err)
+	q := built.GetQuery()
+	joins := 0
+	var visit func(int32)
+	visit = func(id int32) {
+		n := q.Nodes[id]
+		if n.NodeType == plan.Node_JOIN {
+			joins++
+			require.True(t, IsEquiJoin2(n.OnList))
+		}
+		for _, child := range n.Children {
+			visit(child)
+		}
+	}
+	visit(q.Steps[0])
+	require.Equal(t, 2, joins)
 }

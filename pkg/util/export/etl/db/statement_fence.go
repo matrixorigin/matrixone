@@ -41,7 +41,7 @@ func statementFenceShard(id string) uint32 {
 // visibility. A live batch is attempted once and handed to CSV on any error.
 // All writers and recovery workers must participate. Drain legacy writers and
 // their in-flight transactions before relying on this protocol after upgrade.
-func lockStatementBatch(ctx context.Context, tx *sql.Tx, first []string, replay bool) error {
+func lockStatementBatch(ctx context.Context, tx *sql.Tx, first []string, replay bool, originalFirstID ...string) error {
 	if len(first) <= 16 || first[0] == "" {
 		return moerr.NewInvalidInput(ctx, "invalid statement_info first row")
 	}
@@ -49,7 +49,11 @@ func lockStatementBatch(ctx context.Context, tx *sql.Tx, first []string, replay 
 	if replay {
 		mode = "replay"
 	}
-	query := fmt.Sprintf("SELECT mo_ctl('cn','STATEMENTEXPORTLOCK','%d:%s')", statementFenceShard(first[0]), mode)
+	id := first[0]
+	if len(originalFirstID) > 0 && originalFirstID[0] != "" {
+		id = originalFirstID[0]
+	}
+	query := fmt.Sprintf("SELECT mo_ctl('cn','STATEMENTEXPORTLOCK','%d:%s')", statementFenceShard(id), mode)
 	var result string
 	return tx.QueryRowContext(ctx, query).Scan(&result)
 }

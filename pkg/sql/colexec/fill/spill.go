@@ -576,7 +576,7 @@ func (ctr *container) collectSpill(ap *Fill, proc *process.Process, analyzer pro
 	}
 }
 
-func (s *fillSpill) replayNext(ctr *container, ap *Fill, proc *process.Process) (*batch.Batch, error) {
+func (s *fillSpill) replayNext(ap *Fill, proc *process.Process) (*batch.Batch, error) {
 	if s.replay != nil {
 		// The batch returned by the previous Call had its internal marker columns
 		// stripped. Reusing it for a wider spilled record would make batch
@@ -604,7 +604,7 @@ func (s *fillSpill) replayNext(ctr *container, ap *Fill, proc *process.Process) 
 			s.safeRows -= rows
 			s.replay = bat
 			if ap.FillType == plan.Node_LINEAR {
-				if err = s.finishLinearBatch(ctr, ap, proc, bat); err != nil {
+				if err = s.finishLinearBatch(ap, proc, bat); err != nil {
 					return nil, err
 				}
 			}
@@ -634,7 +634,7 @@ func (s *fillSpill) replayNext(ctr *container, ap *Fill, proc *process.Process) 
 		s.safeRows = 0
 		s.replay = prefix
 		if ap.FillType == plan.Node_LINEAR {
-			if err = s.finishLinearBatch(ctr, ap, proc, prefix); err != nil {
+			if err = s.finishLinearBatch(ap, proc, prefix); err != nil {
 				return nil, err
 			}
 		}
@@ -712,7 +712,7 @@ func (ctr *container) finishSpillReplay(
 	return nil
 }
 
-func (s *fillSpill) finishLinearBatch(ctr *container, ap *Fill, proc *process.Process, bat *batch.Batch) error {
+func (s *fillSpill) finishLinearBatch(ap *Fill, proc *process.Process, bat *batch.Batch) error {
 	for row := 0; row < bat.RowCount(); row++ {
 		if len(ap.PartitionColIdx) > 0 {
 			wasSet := s.forwardPart.set
@@ -732,24 +732,10 @@ func (s *fillSpill) finishLinearBatch(ctr *container, ap *Fill, proc *process.Pr
 				bat.Vecs[col].GetNulls().Add(uint64(row))
 				continue
 			}
-			leftBatch := batch.NewWithSize(col + 1)
-			leftBatch.SetVector(int32(col), s.linearLeft[col])
-			leftBatch.SetRowCount(1)
-			rightBatch := batch.NewWithSize(col + 1)
-			rightBatch.SetVector(int32(col), bat.Vecs[col])
-			rightBatch.SetRowCount(bat.RowCount())
-			value, owned, err := linearFillValue(ctr, proc, col, leftBatch, 0, rightBatch, row)
-			if err != nil {
+			// The backward pass stored the right endpoint in this cell.
+			right := linearCell{bat.Vecs[col], row}
+			if err := setLinearMidpoint(right, linearCell{s.linearLeft[col], 0}, right); err != nil {
 				return err
-			}
-			if err = setValue(bat.Vecs[col], value, row, 0, proc); err != nil {
-				if owned {
-					value.Free(proc.Mp())
-				}
-				return err
-			}
-			if owned {
-				value.Free(proc.Mp())
 			}
 		}
 	}

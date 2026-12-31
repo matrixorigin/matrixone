@@ -15,6 +15,8 @@
 package cache
 
 import (
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,4 +59,49 @@ func TestStaleCheckIntervalRearmsLiveTicker(t *testing.T) {
 		_, ok := c.IndexMap.Load("warm")
 		return !ok
 	}, 5*time.Second, 20*time.Millisecond)
+}
+
+type configurableStaleProbe struct {
+	MockSearch
+	stale     atomic.Bool
+	err       error
+	destroyed atomic.Int32
+}
+
+func (p *configurableStaleProbe) IsStale() (bool, error) {
+	return p.stale.Load(), p.err
+}
+
+func (p *configurableStaleProbe) Destroy() {
+	p.destroyed.Add(1)
+}
+
+func TestCheckStaleTransientErrorKeepsCachedEntry(t *testing.T) {
+	c := NewVectorIndexCache()
+	defer c.Destroy()
+
+	transientProbe := &configurableStaleProbe{err: errors.New("rpc timeout")}
+	transientProbe.stale.Store(false)
+	transientEntry := newVectorIndexSearch(transientProbe)
+	require.NoError(t, transientEntry.Load(nil))
+	c.IndexMap.Store("transient", transientEntry)
+
+	droppedProbe := &configurableStaleProbe{err: errors.New("no such table")}
+	droppedProbe.stale.Store(true)
+	droppedEntry := newVectorIndexSearch(droppedProbe)
+	require.NoError(t, droppedEntry.Load(nil))
+	c.IndexMap.Store("dropped", droppedEntry)
+
+	c.checkStale()
+	require.False(t, transientEntry.stale.Load(), "transient IsStale error must not mark entry stale")
+	require.True(t, droppedEntry.stale.Load(), "dropped relation IsStale error must mark entry stale")
+
+	c.HouseKeeping()
+	_, ok := c.IndexMap.Load("transient")
+	require.True(t, ok, "transient IsStale error must keep cached entry alive across HouseKeeping")
+	require.Equal(t, int32(0), transientProbe.destroyed.Load())
+
+	_, ok = c.IndexMap.Load("dropped")
+	require.False(t, ok, "dropped relation must be evicted on HouseKeeping")
+	require.Equal(t, int32(1), droppedProbe.destroyed.Load())
 }

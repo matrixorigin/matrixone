@@ -329,7 +329,9 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		childNullResultRejected := nullResultRejected && nullPropagatesThroughDeepScalarConsumer(exprImpl.F.Func)
 		functionID, _ := function.DecodeOverloadID(exprImpl.F.Func.Obj)
 		for i, arg := range exprImpl.F.Args {
-			conditional := i > 0 && hasSelectiveArgs(functionID)
+			// A SQL UDF guard is always true. Both arguments inherit the
+			// caller's demand. Replaying the guard could repeat side effects.
+			conditional := i > 0 && hasSelectiveArgs(functionID) && exprImpl.F.Func.Obj != function.SQLUDFGuardID
 			childSelective := selective || conditional
 			childDemand := demand
 			// Even a plain scalar can raise a cardinality error. Its demand
@@ -3417,9 +3419,29 @@ func (builder *QueryBuilder) pullupThroughProj(ctx *BindContext, node *plan.Node
 		}
 	}
 
+	id, _ := function.DecodeOverloadID(expr.GetF().GetFunc().GetObj())
 	children := scalarExprChildren(expr)
 	for i, arg := range children {
-		children[i] = builder.pullupThroughProj(ctx, node, tag, arg)
+		if i > 0 && hasSelectiveArgs(id) {
+			children[i] = builder.pullupBranchInputs(ctx, node, tag, arg)
+		} else {
+			children[i] = builder.pullupThroughProj(ctx, node, tag, arg)
+		}
+	}
+
+	return expr
+}
+
+// Project maximal safe inner expressions once per inner row. Descend through
+// guarded operations without moving them out of the branch that selects them.
+func (builder *QueryBuilder) pullupBranchInputs(ctx *BindContext, node *plan.Node, tag int32, expr *plan.Expr) *plan.Expr {
+	if expr.GetCol() != nil || (expr.GetF() != nil && !hasCorrCol(expr) &&
+		exprHasColRef(expr) && scalarPredicateSafe(expr, false)) {
+		return builder.pullupThroughProj(ctx, node, tag, expr)
+	}
+	children := scalarExprChildren(expr)
+	for i, arg := range children {
+		children[i] = builder.pullupBranchInputs(ctx, node, tag, arg)
 	}
 
 	return expr

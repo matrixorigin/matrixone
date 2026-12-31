@@ -55,6 +55,17 @@ select median(b),median(c) from t1 group by a order by a;
 ➤ median(b)[8,54,0]  ¦  median(c)[8,54,0]  𝄀
 1.6500000953674316  ¦  1.6500000000000001  𝄀
 2.75  ¦  2.75
+insert into t1(a,c) values (3,1.2e308),(3,1.4e308),(4,-1.4e308),(4,-1.2e308),(5,1.2e308),(5,1.2e308),(5,null);
+drop table if exists median_finite;
+create table median_finite as select a, median(c) as m, min(c)/2+max(c)/2 as expected from t1 where a >= 3 group by a;
+select a, m = expected as ok from median_finite order by a;
+➤ a[4,32,0]  ¦  ok[-7,1,0]  𝄀
+3  ¦  1  𝄀
+4  ¦  1  𝄀
+5  ¦  1
+drop table median_finite;
+select a from t1 where a >= 3 group by a having median(c) > max(c) or median(c) < min(c) order by a;
+➤ a[4,32,0]  𝄀
 drop table if exists t1;
 create table t1 (a int,b decimal(10,2),c decimal(34,10));
 insert into t1 values (1,null,null);

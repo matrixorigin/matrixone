@@ -202,8 +202,8 @@ func TestRepeatedUpdateRoleBindsOuterColumnsAtEveryDepth(t *testing.T) {
 
 func TestUpdateUniqueContextSurvivesPlanCopyAndWire(t *testing.T) {
 	original := &planpb.Node{NodeType: planpb.Node_UPDATE_UNIQUE, UpdateUniqueCtx: &planpb.UpdateUniqueCtx{
-		RowId: 1, Active: 2,
-		Keys:   []planpb.UpdateUniqueKey{{Original: 3, Current: 4, Proposed: 5, SnapshotHit: 6}},
+		RowId: 1, Active: 2, WarningOrdinal: 11,
+		Keys:   []planpb.UpdateUniqueKey{{Original: 3, Current: 4, Proposed: 5, SnapshotHit: 6, WarningName: "pk", WarningTypes: []planpb.Type{{Id: int32(types.T_int32)}}}},
 		Values: []planpb.UpdateUniqueValue{{Current: 8, Proposed: 9}},
 		Checks: []planpb.UpdateUniqueCheck{{Column: 10, Name: "v", NotNull: true}},
 	}, UpdateCountCtx: &planpb.UpdateCountCtx{Column: 7}}

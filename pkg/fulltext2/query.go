@@ -376,7 +376,7 @@ func (idx *Index) SearchQuery(pattern []byte, boolean bool, parser string, algo 
 	if err != nil {
 		return nil, err
 	}
-	return idx.SearchPhrase(slots, algo, k, filter), nil
+	return idx.searchPhrase(slots, algo, k, filter)
 }
 
 // SearchBagOfWords is the IN BM25 MODE path: it tokenizes the whole pattern and runs a
@@ -396,26 +396,35 @@ func (idx *Index) SearchBagOfWords(pattern []byte, parser string, algo ScoreAlgo
 	return idx.SearchBoolean(q, algo, k, filter)
 }
 
-// buildBagOfWordsQuery tokenizes pattern into a pure disjunction of DISTINCT single
-// terms (SHOULD clauseTerm). Dedup avoids two cursors on one term's postings; the
-// disjunction of single-term SHOULD clauses is exactly what disjunctiveTerms routes to
-// searchWAND.
+// buildBagOfWordsQuery tokenizes pattern into a pure disjunction of DISTINCT SHOULD
+// clauses. Regular tokens become clauseTerm (routed to searchWAND via disjunctiveTerms);
+// 1–2 char CJK runs under ngram/json carry star=true because no full trigram exists and
+// become clausePrefix so IN BM25 MODE recalls docs whose indexed trigrams share that prefix.
 func buildBagOfWordsQuery(pattern, parser string) (BoolQuery, error) {
 	slots, err := phraseSlots(pattern, parser)
 	if err != nil {
 		return BoolQuery{}, err
 	}
+	type slotKey struct {
+		term string
+		star bool
+	}
 	var q BoolQuery
-	seen := make(map[string]struct{}, len(slots))
+	seen := make(map[slotKey]struct{}, len(slots))
 	for _, s := range slots {
 		if s.term == "" {
 			continue
 		}
-		if _, ok := seen[s.term]; ok {
+		k := slotKey{term: s.term, star: s.star}
+		if _, ok := seen[k]; ok {
 			continue
 		}
-		seen[s.term] = struct{}{}
-		q.should = append(q.should, clause{kind: clauseTerm, terms: []string{s.term}, weight: 1.0})
+		seen[k] = struct{}{}
+		kind := clauseTerm
+		if s.star {
+			kind = clausePrefix
+		}
+		q.should = append(q.should, clause{kind: kind, terms: []string{s.term}, weight: 1.0})
 	}
 	return q, nil
 }
@@ -552,7 +561,11 @@ func tokenizePhraseSlots(tok tokenizer.Tokenizer, text []byte) []phraseSlot {
 // OR-group of its ngrams (which would over-match any doc sharing a single ngram).
 func buildBooleanQuery(query, parser string) (BoolQuery, error) {
 	var q BoolQuery
-	for _, rc := range scanBoolean(query) {
+	raws, err := scanBoolean(query)
+	if err != nil {
+		return q, err
+	}
+	for _, rc := range raws {
 		c, ok, err := rawToClauseParser(rc, parser)
 		if err != nil {
 			return q, err

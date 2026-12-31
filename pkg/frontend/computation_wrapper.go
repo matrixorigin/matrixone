@@ -941,7 +941,8 @@ func initExecuteStmtParamWithResolverInSession(
 
 	currentTempTableVersion := owner.GetTempTableVersion()
 	currentDDLVersion := owner.getDDLVersion()
-	change := prepareStmt.tempTableVersion != currentTempTableVersion ||
+	refreshExplain := preparedExplainNeedsSubscriptionRefresh(prepareStmt.PrepareStmt, preparePlan.GetSchemas())
+	change := refreshExplain || prepareStmt.tempTableVersion != currentTempTableVersion ||
 		prepareStmt.ddlVersion != currentDDLVersion
 	var preparedMetadataTS timestamp.Timestamp
 	if catalogCache != nil {
@@ -955,7 +956,7 @@ func initExecuteStmtParamWithResolverInSession(
 		change = true
 	}
 	for _, obj := range preparePlan.GetSchemas() {
-		if mustRebindPublishedView {
+		if mustRebindPublishedView || refreshExplain {
 			// A fresh bind checks the current authorization snapshot.
 			break
 		}
@@ -1029,26 +1030,43 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged || timeZoneChanged
 
 	var rebuiltColDefData [][]byte
-	// QUERY publications already rebind on every execute. Bound arguments
-	// allow the planner to prove a parameter conversion independently of rows.
-	publicationParamCount := len(preparePlan.ParamTypes)
-	bindPublicationParams := publicationParamCount > 0 && len(preparePlan.Plan.GetQuery().GetQueryPublicationReferences()) != 0
-	if bindPublicationParams {
-		if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, publicationParamCount); err != nil {
-			return nil, nil, nil, originSQL, false, err
+	// Bind before planning only when the plan can depend on the arguments.
+	// A schema change can introduce a new integer comparison.
+	paramCount := len(preparePlan.ParamTypes)
+	bindPublicationParams := paramCount > 0 && len(preparePlan.Plan.GetQuery().GetQueryPublicationReferences()) != 0
+	var keyParams *process.Process
+	var bindErr error
+	boundEarly := bindPublicationParams || len(prepareStmt.integerEqualities) != 0 ||
+		(change && prepareStmt.parameters != nil && paramCount > 0)
+	if boundEarly {
+		bindErr = bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, paramCount)
+		if bindErr == nil {
+			keyParams = cwft.proc
+			needRebuild = needRebuild || prepareStmt.integerEqualities.Changed(keyParams)
+		} else if !needRebuild || bindPublicationParams {
+			return nil, nil, nil, originSQL, false, bindErr
 		}
 	}
 
 	// Rebuild the plan when its dependencies change. Folds and index probes
 	// may contain TIMESTAMP values interpreted in the prepare-time zone.
 	if needRebuild {
+		// Releasing a stale Compile can clear its shared process. Keep this
+		// execution's bindings alive across the old and new compile lifetimes.
+		if keyParams != nil {
+			defer keyParams.BorrowPrepareParams()()
+		}
 		var manifestChanged bool
 		planningStmt := *prepareStmt
 		if variableTypesChanged {
 			planningStmt.userVariableTypes = variableTypes
 		}
+		var keys plan2.PreparedIntegerEqualities
 		newPlan, err := rebuildPreparePlan(execCtx, executionSes, &planningStmt,
 			func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan.Plan, error) {
+				previousContext := compiler.GetContext()
+				compiler.SetContext(plan2.WithPreparedIntegerEqualities(previousContext, prepareStmt.parameters, keyParams, &keys))
+				defer compiler.SetContext(previousContext)
 				if bindPublicationParams {
 					previous := compiler.GetContext()
 					compiler.SetContext(plan2.WithQueryPublicationPrepareParams(previous, cwft.proc))
@@ -1095,6 +1113,7 @@ func initExecuteStmtParamWithResolverInSession(
 
 		preparePlan = newPreparePlan
 		prepareStmt.PreparePlan = newPlan
+		prepareStmt.integerEqualities = keys
 		if variableTypesChanged {
 			prepareStmt.userVariableTypes = variableTypes
 		}
@@ -1189,8 +1208,12 @@ func initExecuteStmtParamWithResolverInSession(
 			}
 		}
 	}
-	if bindPublicationParams {
-		if len(preparePlan.ParamTypes) != publicationParamCount {
+	if boundEarly {
+		// Keep the normal metadata-rebuild lifecycle even if binding failed.
+		if bindErr != nil {
+			return nil, nil, nil, originSQL, false, bindErr
+		}
+		if len(preparePlan.ParamTypes) != paramCount {
 			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
 		}
 	} else if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, len(preparePlan.ParamTypes)); err != nil {
@@ -1334,6 +1357,12 @@ func preparedDDLNeedsCatalogRefresh(stmt tree.Statement) bool {
 	case *tree.CreatePitr, *tree.DropDatabase, *tree.CloneTable:
 		return true
 	case *tree.AlterTable:
+		// LIST and RANGE additions bind predicates against live partition
+		// rows. Another session can change them without changing the parent
+		// table schema version between PREPARE and EXECUTE.
+		if _, ok := ddl.PartitionOption.(*tree.AlterPartitionAddPartitionClause); ok {
+			return true
+		}
 		for _, opt := range ddl.Options {
 			if rename, ok := opt.(*tree.AlterOptionTableName); ok && rename.Name != nil && rename.Name.GetDBName() != "" {
 				return true
@@ -1354,6 +1383,24 @@ func preparedShowNeedsCatalogRefresh(stmt tree.Statement) bool {
 	default:
 		return false
 	}
+}
+
+// A prepared EXPLAIN may have a named subscription view as a dependency
+// without recording the publication membership used to bind its definition.
+// Check membership again even when the view's own catalog version is unchanged.
+func preparedExplainNeedsSubscriptionRefresh(stmt tree.Statement, schemas []*plan.ObjectRef) bool {
+	switch stmt.(type) {
+	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+		if _, ok := authorizationStatement(stmt).(*tree.Select); !ok {
+			return false
+		}
+		for _, schema := range schemas {
+			if schema.GetSubscriptionName() != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func preparedParamValues(proc *process.Process) ([]any, error) {
@@ -1658,13 +1705,15 @@ func buildPlanForCompileRetry(
 		if warningContext == nil {
 			warningContext = ctx
 		}
+		warningContext = plan2.WithPreparedIntegerEqualities(warningContext, prepared.parameters, ses.GetProc(), nil)
+		stmt = plan2.PreparedStatementForBinding(warningContext, stmt)
 		compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(
 			warningContext, plan2.JSONMergeWarningInternalReprepare))
 		defer compilerContext.SetContext(currentContext)
 	}
 	// No permission verification is required when retry execute buildPlan.
 	retryPlan, err := buildPlanWithPrepareOptions(
-		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare)
+		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare, nil)
 	if err != nil {
 		return nil, err
 	}

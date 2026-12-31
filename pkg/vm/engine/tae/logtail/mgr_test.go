@@ -23,8 +23,10 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/sm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -724,4 +726,36 @@ func TestOrderedCollectAndPublish_SyncSubmit(t *testing.T) {
 		},
 	)
 	require.Equal(t, []int{0, 1, 2}, publishOrder)
+}
+
+// The receiver must be able to distinguish identical object commands produced
+// by DML and by a dedicated maintenance transaction, including across the wire.
+func TestLogtailPhysicalOnly(t *testing.T) {
+	for _, tc := range []struct {
+		source txnif.CompactionSource
+		mixed  bool
+		want   bool
+	}{
+		{txnif.NoCompaction, false, false},
+		{txnif.CNCompaction, false, false},
+		{txnif.TNCompaction, false, true},
+		{txnif.TNCompaction, true, false},
+	} {
+		b := NewTxnLogtailRespBuilder(nil)
+		b.txn = &txnbase.Txn{TxnCtx: txnbase.NewEmptyTxnCtx()}
+		b.txn.GetMemo().Compaction = tc.source
+		b.currTableID = 42
+		b.batches[tombstoneObjectInfoBatch] = containers.MockBatch([]types.Type{types.T_int64.ToType()}, 1, 0, nil)
+		if tc.mixed {
+			b.batches[dataInsBatch] = containers.MockBatch([]types.Type{types.T_int64.ToType()}, 1, 0, nil)
+		}
+		b.BuildResp()
+		data, err := (*b.logtails)[0].Marshal()
+		b.Close()
+		require.NoError(t, err)
+		var got logtail.TableLogtail
+		require.NoError(t, got.Unmarshal(data))
+		require.Equal(t, api.Entry_TombstoneObject, got.Commands[0].EntryType)
+		require.Equal(t, tc.want, got.PhysicalOnly, "source %d, mixed %t", tc.source, tc.mixed)
+	}
 }

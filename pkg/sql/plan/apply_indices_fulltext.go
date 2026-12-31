@@ -175,28 +175,14 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 		// create sort node with order by score DESC
 
 		var orderByScore []*OrderBySpec
-		for _, id := range filter_node_ids {
-			ftnode := builder.qry.Nodes[id]
-			orderByScore = append(orderByScore, &OrderBySpec{
-				Expr: &Expr{
-					Typ: ftnode.TableDef.Cols[1].Typ, // score column
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: ftnode.BindingTags[0],
-							ColPos: 1, // score column
-						},
-					},
-				},
-				Flag: plan.OrderBySpec_DESC,
-			})
-		}
-
-		for i, id := range proj_node_ids {
-			if _, ok := eqmap[int32(i)]; ok {
-				// duplicate fulltext_match() found and skip it
-				continue
+		seen := make(map[int32]struct{}, len(filter_node_ids)+len(proj_node_ids)+len(served))
+		appendOrderByScore := func(id int32) {
+			if id < 0 {
+				return
 			}
-
+			if _, ok := seen[id]; ok {
+				return
+			}
 			ftnode := builder.qry.Nodes[id]
 			orderByScore = append(orderByScore, &OrderBySpec{
 				Expr: &Expr{
@@ -210,15 +196,13 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 				},
 				Flag: plan.OrderBySpec_DESC,
 			})
-		}
-		seen := make(map[int32]struct{}, len(orderByScore))
-		for _, id := range filter_node_ids {
 			seen[id] = struct{}{}
 		}
-		for i, id := range proj_node_ids {
-			if _, ok := eqmap[int32(i)]; !ok {
-				seen[id] = struct{}{}
-			}
+		for _, id := range filter_node_ids {
+			appendOrderByScore(id)
+		}
+		for _, id := range proj_node_ids {
+			appendOrderByScore(id)
 		}
 		for _, s := range served {
 			if s.nodeID < 0 {
@@ -374,22 +358,23 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 
 	indexDefs = append(indexDefs, filter_indexDefs...)
 
-	// Check Equal fulltext_match function
-	ret_proj_node_ids_map := make(map[int32]int32)
-
-	proj_offset := len(filterids)
+	// Map each bare projection to its score stream so repeated MATCH expressions
+	// (whether matching a WHERE predicate or another projection) share one stream
+	// instead of overwriting a single stream->projection slot.
+	projStreams := make([]int, len(projids))
 	for i, id := range projids {
-
-		eqfid, ok := eqmap[int32(i)]
-		if ok {
-			// equivalent filter found
-			ret_proj_node_ids_map[eqfid] = int32(i)
-		} else {
-			// proj filter not match with filter list so add to ft_filters
-			// and append the corresponding ret_proj_node_ids position
-			ftlen := len(ft_filters)
-			ret_proj_node_ids_map[int32(ftlen)] = int32(i)
-			ft_filters = append(ft_filters, projNode.ProjectList[id])
+		if eqfid, ok := eqmap[int32(i)]; ok {
+			projStreams[i] = int(eqfid)
+			continue
+		}
+		match := projNode.ProjectList[id]
+		stream := len(filterids)
+		for stream < len(ft_filters) && !builder.equalsFullTextMatchFunc(match.GetF(), ft_filters[stream].GetF()) {
+			stream++
+		}
+		projStreams[i] = stream
+		if stream == len(ft_filters) {
+			ft_filters = append(ft_filters, match)
 			indexDefs = append(indexDefs, proj_indexDefs[i])
 		}
 	}
@@ -397,7 +382,6 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 	// Wrapped-only MATCHes have no bare projection/filter slot to map back to. Add their
 	// own FT2 streams after the ordinary filter/projection streams and resolve wrapped scalar
 	// expressions by the served function arguments below.
-	extraStart := len(ft_filters)
 	ft_filters = append(ft_filters, wrappedExprs...)
 	indexDefs = append(indexDefs, wrapped_indexDefs...)
 	served := make([]fulltextServedMatch, len(ft_filters))
@@ -423,15 +407,10 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 	}
 	scanNode.FilterList = keptFilters
 
-	// fulltext2 INCLUDE/pk prefilter pushdown: when the driving index is a fulltext2 index
-	// WITH INCLUDE columns, peel the WHERE predicates on those INCLUDE columns (and the pk)
-	// out of scanNode.FilterList into the ivfpq-aligned predicate JSON, which fulltext2_search
-	// evaluates against the stored per-doc values inside the WAND walk (bounding the pushed
-	// LIMIT to the filtered set). Reusing buildFilterPredicateJSON keeps this correctness-safe:
-	// it peels only NUMERIC + pk predicates exactly and leaves varchar/others residual (so a
-	// collation-sensitive string filter stays on the existing scan path — no wrong results).
-	// Removing the peeled predicates lets the pre-filter second-scan below be skipped when no
-	// residual filter remains.
+	// FULLTEXT2 evaluates pushed INCLUDE/PK predicates on index-time values.
+	// Keep all filters on the base scan to recheck live rows during CDC lag.
+	// Only residual filters require a second scan or block candidate limits.
+	residualFilters := scanNode.FilterList
 	var ft2PredsJSON string
 	if len(indexDefs) > 0 && catalog.IsFullText2IndexAlgo(indexDefs[0].IndexAlgo) {
 		if incCols := indexDefIncludedColumnsBestEffort(indexDefs[0]); len(incCols) > 0 {
@@ -439,7 +418,10 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 			preds, serialized, residual, perr := buildFilterPredicateJSON(scanNode.FilterList, scanNode, incCols, pkColName, true)
 			if perr == nil && len(serialized) > 0 {
 				ft2PredsJSON = preds
-				scanNode.FilterList = residual
+				residualFilters = residual
+				if guard := builder.projectSpecialGuards[nodeID]; guard != nil && guard.fulltextPage != nil {
+					guard.fulltextPushedFilters = serialized
+				}
 			}
 		}
 	}
@@ -449,7 +431,7 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 	// documents that belong to the final top page, so leave those inputs
 	// unbounded until a joint top-k implementation exists.
 	limitExpr := builder.buildFullTextCandidateLimit(
-		scanNode, wrappedMatchFilters, ft_filters, paginationLimit, paginationOffset)
+		residualFilters, wrappedMatchFilters, ft_filters, paginationLimit, paginationOffset)
 
 	// buildFullTextIndexScan
 	var last_node_id int32
@@ -567,26 +549,8 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 			}
 		}
 		served[i].nodeID = curr_ftnode_id
-		// save the created fulltext node to either filter or projection
-		// check equal fulltext_match() and return node id to correct project position
-		if i >= extraStart {
-			// Wrapped-only stream: no bare output slot to map.
-		} else if i < proj_offset {
-			v, ok := ret_proj_node_ids_map[int32(i)]
-			if ok {
-				// equal fulltext_match() in proj and filter
-				ret_proj_node_ids[v] = curr_ftnode_id
-			}
+		if i < len(filterids) {
 			ret_filter_node_ids[i] = curr_ftnode_id
-		} else {
-			v, ok := ret_proj_node_ids_map[int32(i)]
-			if ok {
-				// remaining fulltext_match() should have its position from reverse_eqmap too
-				ret_proj_node_ids[v] = curr_ftnode_id
-
-			} else {
-				return -1, nil, nil, nil, moerr.NewInternalError(builder.GetContext(), "Invalid ret_proj_node_ids_map")
-			}
 		}
 
 		curr_ftnode := builder.qry.Nodes[curr_ftnode_id]
@@ -637,10 +601,13 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 
 	}
 
-	// Determine join structure based on whether scanNode still has non-fulltext filters.
-	// When filters remain, use pre-filter pushdown (nested JOIN + runtime filter)
+	for i, stream := range projStreams {
+		ret_proj_node_ids[i] = served[stream].nodeID
+	}
+
+	// When residual filters remain, use pre-filter pushdown (nested JOIN + runtime filter)
 	// to reduce the number of doc_ids that fulltext_index_scan must process.
-	pushdownEnabled := len(scanNode.FilterList) > 0
+	pushdownEnabled := len(residualFilters) > 0
 	if pushdownEnabled && types.T(pkType.Id).IsInteger() &&
 		!localProtocolEnablesSortedMembershipFilter(
 			builder.compCtx.GetProcess().GetService()) {
@@ -951,9 +918,9 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 // projection, a PK lookup. Only that lookup can stand between us and the TVF.
 // As with implicit LIMIT, a stale index entry removed by the lookup may leave
 // a short page until the fulltext cache refreshes.
-func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node) {
+func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node, pushedFilters []*plan.Expr) {
 	if builder.sqlCalcFoundRows || builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT ||
-		len(scan.FilterList) != 0 || len(sort.FilterList) != 0 || sort.RankOption != nil ||
+		len(sort.FilterList) != 0 || sort.RankOption != nil ||
 		len(sort.OrderBy) != 1 || sort.OrderBy[0].GetFlag() != plan.OrderBySpec_DESC {
 		return
 	}
@@ -965,7 +932,15 @@ func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node) {
 		return
 	}
 	clearPath := func(n *plan.Node) bool {
-		return n.Limit == nil && n.Offset == nil && n.RankOption == nil && len(n.FilterList) == 0
+		if n.Limit != nil || n.Offset != nil || n.RankOption != nil {
+			return false
+		}
+		// Only the original PK lookup may recheck the exact predicates
+		// already evaluated by the search. Any other filter needs all rows.
+		if n == scan {
+			return slices.Equal(n.FilterList, pushedFilters)
+		}
+		return len(n.FilterList) == 0
 	}
 	inner := builder.qry.Nodes[project.Children[0]]
 	if !clearPath(project) || !clearPath(inner) || inner.NodeType != plan.Node_SORT ||
@@ -1055,13 +1030,13 @@ func fulltext2StableTopKScore(args []*plan.Expr) bool {
 }
 
 func (builder *QueryBuilder) buildFullTextCandidateLimit(
-	scanNode *plan.Node,
+	residualFilters []*plan.Expr,
 	wrappedMatchFilters []*plan.Expr,
 	fullTextFilters []*plan.Expr,
 	paginationLimit *plan.Expr,
 	paginationOffset *plan.Expr,
 ) *plan.Expr {
-	if builder.sqlCalcFoundRows || scanNode == nil || len(scanNode.FilterList) != 0 ||
+	if builder.sqlCalcFoundRows || len(residualFilters) != 0 ||
 		len(wrappedMatchFilters) != 0 || len(fullTextFilters) != 1 {
 		return nil
 	}

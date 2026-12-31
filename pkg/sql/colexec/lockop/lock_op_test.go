@@ -865,97 +865,7 @@ func TestLockWithRetryStopsForFencedTxnWithoutConfirmedLock(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
 }
 
-func TestLockWithRetryRetriesBindChangedInExplicitUserTxnBeforeLockHeld(t *testing.T) {
-	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureNormal)
-
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	lockSvc := mock_lock.NewMockLockService(ctrl)
-	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-
-	oldWait := defaultWaitTimeOnRetryLock
-	defaultWaitTimeOnRetryLock = 50 * time.Millisecond
-	defer func() {
-		defaultWaitTimeOnRetryLock = oldWait
-	}()
-
-	ctx := context.Background()
-	expected := lock.Result{HasConflict: true}
-
-	gomock.InOrder(
-		lockSvc.EXPECT().
-			Lock(ctx, uint64(1), gomock.Nil(), []byte("txn1"), lock.LockOptions{}).
-			Return(lock.Result{}, moerr.NewLockTableBindChangedNoCtx()),
-		txnOp.EXPECT().HasLockTable(uint64(1)).Return(false),
-		lockSvc.EXPECT().
-			Lock(retryContextMatcher{ctx}, uint64(1), gomock.Nil(), []byte("txn1"), lock.LockOptions{}).
-			Return(expected, nil),
-	)
-
-	result, err := lockWithRetry(
-		ctx,
-		lockSvc,
-		1,
-		nil,
-		[]byte("txn1"),
-		lock.LockOptions{},
-		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
-	)
-	require.NoError(t, err)
-	require.Equal(t, expected, result)
-}
-
-func TestLockWithRetryRetriesBindChangedInBeginTxnBeforeLockHeld(t *testing.T) {
-	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureNormal)
-
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	lockSvc := mock_lock.NewMockLockService(ctrl)
-	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-
-	oldWait := defaultWaitTimeOnRetryLock
-	defaultWaitTimeOnRetryLock = 50 * time.Millisecond
-	defer func() {
-		defaultWaitTimeOnRetryLock = oldWait
-	}()
-
-	ctx := context.Background()
-	expected := lock.Result{HasConflict: true}
-
-	gomock.InOrder(
-		lockSvc.EXPECT().
-			Lock(ctx, uint64(1), gomock.Nil(), []byte("txn1"), lock.LockOptions{}).
-			Return(lock.Result{}, moerr.NewLockTableBindChangedNoCtx()),
-		txnOp.EXPECT().HasLockTable(uint64(1)).Return(false),
-		lockSvc.EXPECT().
-			Lock(retryContextMatcher{ctx}, uint64(1), gomock.Nil(), []byte("txn1"), lock.LockOptions{}).
-			Return(expected, nil),
-	)
-
-	result, err := lockWithRetry(
-		ctx,
-		lockSvc,
-		1,
-		nil,
-		[]byte("txn1"),
-		lock.LockOptions{},
-		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
-	)
-	require.NoError(t, err)
-	require.Equal(t, expected, result)
-}
-
-func TestLockWithRetryRetriesBindChangedInAutocommitTxn(t *testing.T) {
+func TestLockWithRetryRetriesBindChangedBeforeLockHeld(t *testing.T) {
 	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureNormal)
 
 	ctrl := gomock.NewController(t)
@@ -2477,5 +2387,25 @@ func TestSkipLockedRetainsAvailableRows(t *testing.T) {
 		require.Equal(t, 1, result.Batch.RowCount())
 		require.Equal(t, 1, result.Batch.GetVector(1).Length())
 		require.Equal(t, []int32{2}, vector.MustFixedColWithTypeCheck[int32](result.Batch.GetVector(0)))
+	}, client.WithEnableRefreshExpression())
+}
+
+func TestSkipLockedLimitReturnsPendingRetry(t *testing.T) {
+	runLockNonBlockingOpTest(t, []uint64{10}, [][]int32{{1, 2}}, func(proc *process.Process, arg *LockOp) {
+		limit := uint64(1)
+		arg.SkipLocked = true
+		arg.SkipLimit = &limit
+		arg.targets[0].requireExactRows = true
+		require.NoError(t, arg.Prepare(proc))
+		arg.ctr.hasNewVersionInRange = testFunc
+		arg.ctr.retryError = moerr.NewTxnNeedRetryNoCtx()
+		arg.GetChildren(0).(*colexec.MockOperator).WithEndOfDataCallback(func() {
+			t.Error("fetched beyond the accepted row budget during retry")
+		})
+		result, err := vm.Exec(arg, proc)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+		require.Nil(t, result.Batch)
+		require.Equal(t, limit, arg.ctr.accepted)
+		require.Equal(t, int64(2), arg.ctr.lockCount)
 	}, client.WithEnableRefreshExpression())
 }

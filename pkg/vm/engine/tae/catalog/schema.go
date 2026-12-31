@@ -100,36 +100,49 @@ func (def *ColDef) IsCompositeColumn() bool { return def.Name == pkgcatalog.CPri
 
 type SortKey struct {
 	Defs      []*ColDef
-	search    map[int]int
+	firstIdx  int
+	extraIdx  map[int]struct{}
 	isPrimary bool
 }
 
 func NewSortKey() *SortKey {
-	return &SortKey{
-		Defs:   make([]*ColDef, 0),
-		search: make(map[int]int),
-	}
+	return &SortKey{Defs: make([]*ColDef, 0)}
 }
 
 func (cpk *SortKey) AddDef(def *ColDef) (ok bool) {
-	_, found := cpk.search[def.Idx]
-	if found {
+	if cpk.HasColumn(def.Idx) {
 		return false
+	}
+	// Finalize uses exactly one sort column, including for composite PKs.
+	// Remember the original index independently of subsequent sorting.
+	if len(cpk.Defs) == 0 {
+		cpk.firstIdx = def.Idx
+	} else {
+		if cpk.extraIdx == nil {
+			cpk.extraIdx = make(map[int]struct{})
+		}
+		cpk.extraIdx[def.Idx] = struct{}{}
 	}
 	if def.IsPrimary() {
 		cpk.isPrimary = true
 	}
 	cpk.Defs = append(cpk.Defs, def)
 	slices.SortFunc(cpk.Defs, func(a, b *ColDef) int { return cmp.Compare(a.SortIdx, b.SortIdx) })
-	cpk.search[def.Idx] = int(def.SortIdx)
 	return true
 }
 
-func (cpk *SortKey) IsPrimary() bool                { return cpk.isPrimary }
-func (cpk *SortKey) Size() int                      { return len(cpk.Defs) }
-func (cpk *SortKey) GetDef(pos int) *ColDef         { return cpk.Defs[pos] }
-func (cpk *SortKey) HasColumn(idx int) (found bool) { _, found = cpk.search[idx]; return }
-func (cpk *SortKey) GetSingleIdx() int              { return cpk.Defs[0].Idx }
+func (cpk *SortKey) HasColumn(idx int) bool {
+	if len(cpk.Defs) != 0 && idx == cpk.firstIdx {
+		return true
+	}
+	_, ok := cpk.extraIdx[idx]
+	return ok
+}
+
+func (cpk *SortKey) IsPrimary() bool        { return cpk.isPrimary }
+func (cpk *SortKey) Size() int              { return len(cpk.Defs) }
+func (cpk *SortKey) GetDef(pos int) *ColDef { return cpk.Defs[pos] }
+func (cpk *SortKey) GetSingleIdx() int      { return cpk.Defs[0].Idx }
 
 type Schema struct {
 	Version        uint32

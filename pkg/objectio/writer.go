@@ -194,7 +194,6 @@ func (a *WriteArena) FreeBuffers() {
 type objectWriterV1 struct {
 	sync.RWMutex
 	arena             *WriteArena
-	lz4c              lz4.Compressor
 	schemaVer         uint32
 	seqnums           *Seqnums
 	object            *Object
@@ -824,12 +823,13 @@ func (w *objectWriterV1) writeOwnedBufferWithCompress(offset uint32, source *own
 	// Owned serialization buffers cannot overlap the independently allocated arena.
 	if w.arena != nil && compressBlockBound >= 0 && compressBlockBound <= len(w.arena.data)-w.arena.usedOffset {
 		out := w.arena.data[w.arena.usedOffset : w.arena.usedOffset+compressBlockBound]
-		n, err := w.lz4c.CompressBlock(buf, out)
+		// The shared codec pools its scratch table, not the arena output.
+		compressed, err := compress.Compress(buf, out, compress.Lz4)
 		if err != nil {
 			return nil, extent, err
 		}
-		data = w.arena.Alloc(n)
-		extent = NewExtent(compress.Lz4, offset, uint32(n), uint32(dataLen))
+		data = w.arena.Alloc(len(compressed))
+		extent = NewExtent(compress.Lz4, offset, uint32(len(compressed)), uint32(dataLen))
 		return data, extent, nil
 	}
 	return w.writeWithCompressScratch(offset, buf, compressBlockBound)
@@ -846,17 +846,17 @@ func (w *objectWriterV1) writeWithCompressScratch(offset uint32, buf []byte, com
 		}
 		compressBuf = w.compressBuf[:compressBlockBound]
 	}
-	n, err := w.lz4c.CompressBlock(buf, compressBuf)
+	compressed, err := compress.Compress(buf, compressBuf, compress.Lz4)
 	if err != nil {
 		return
 	}
-	length := uint32(n)
+	length := uint32(len(compressed))
 	if w.arena != nil {
 		data = w.arena.Alloc(int(length))
 	} else {
 		data = make([]byte, length)
 	}
-	copy(data, compressBuf[:length])
+	copy(data, compressed)
 	extent = NewExtent(compress.Lz4, offset, length, uint32(dataLen))
 	return
 }

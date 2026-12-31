@@ -22,6 +22,10 @@ select * from generate_series(-9223372036854775805, -9223372036854775807) g;
 select * from generate_series(-9223372036854775805, -9223372036854775807,-2) g;
 select * from generate_series(-9223372036854775805, cast(-9223372036854775808 as bigint),-2) g;
 
+# A step past the last BIGINT must not wrap back into the series.
+select * from generate_series(0, -9223372036854775808, -9223372036854775808) g limit 4;
+select * from generate_series(-9000000000000000000, 9000000000000000000, 9000000000000000000) g limit 4;
+
 # Test datetime
 select * from generate_series('2020-02-28 00:00:00','2021-03-01 00:01:00', '1 year') g;
 select * from generate_series('2020-02-29 00:00:00','2021-03-01 00:01:00', '1 year') g;
@@ -54,7 +58,7 @@ select * from generate_series(5) g;
 # Test split
 create table t(a int, b text);
 insert into t select result, repeat('foobarzoo', 500) t from generate_series(1, 200000) t;
-select count(*) as ttl from t;
+select count(*) as ttl, min(a) as min_value, max(a) as max_value, count(distinct a) as unique_values from t;
 drop table t;
 
 # Test cross apply

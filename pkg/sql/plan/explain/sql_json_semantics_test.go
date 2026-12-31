@@ -316,8 +316,8 @@ func TestSQLJSONPlannerFillRoles(t *testing.T) {
 			require.Contains(t, node.Expressions[1], "fill_target[0]=min(")
 			require.NotContains(t, strings.Join(node.Expressions, "\n"), "max(", "pruned aggregates are not fill targets")
 			if mode == "linear" {
-				require.Len(t, fill.FillVal, 1)
-				require.Contains(t, node.Expressions[2], "fill_value[0]=")
+				require.Empty(t, fill.FillVal)
+				require.Len(t, node.Expressions, 2)
 			}
 			if strings.HasPrefix(mode, "value") {
 				require.Contains(t, node.Expressions[2], "fill_value[0]=")

@@ -508,6 +508,9 @@ func (r *router) connect(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if accountHealth {
+		defer r.health.endConnect(r.health.beginConnect(cn))
+	}
 	// Creates a server connection.
 	sc, err := newServerConnContext(
 		ctx, cn, r.rebalancer, r.connectTimeout, r.sessionAllocator,
@@ -521,7 +524,7 @@ func (r *router) connect(
 		// their old semantics instead of being globally reclassified as
 		// "busy".
 		if accountHealth && isTimeoutErr(err) {
-			r.health.reportFailure(cn.uuid, cn.addr)
+			r.health.reportFailure(cn)
 		}
 		return nil, nil, err
 	}
@@ -530,7 +533,7 @@ func (r *router) connect(
 	if r.test {
 		sc.register(r.rebalancer.connManager, t)
 		if accountHealth {
-			r.health.reportSuccess(cn.uuid, cn.addr)
+			r.health.reportSuccess(cn)
 		}
 		// The second value should be recognized OK packet.
 		return sc, makeOKPacket(8), nil
@@ -564,7 +567,7 @@ func (r *router) connect(
 		if accountHealth && isTimeoutErr(err) {
 			// A handshake timeout (most commonly an overloaded CN stuck on
 			// login/session creation) marks the CN temporarily unhealthy.
-			r.health.reportFailure(cn.uuid, cn.addr)
+			r.health.reportFailure(cn)
 		}
 		return nil, nil, err
 	}
@@ -573,7 +576,7 @@ func (r *router) connect(
 	if accountHealth {
 		// The Route-selected CN accepted a new session: close its breaker if
 		// it was open.
-		r.health.reportSuccess(cn.uuid, cn.addr)
+		r.health.reportSuccess(cn)
 	}
 
 	return sc, packetToBytes(resp), nil

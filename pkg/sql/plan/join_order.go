@@ -92,7 +92,7 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 		node.Children[i] = builder.pushdownSemiAntiJoins(childID)
 	}
 
-	if node.NodeType != plan.Node_JOIN || (node.JoinType != plan.Node_SEMI && node.JoinType != plan.Node_ANTI) {
+	if node.NodeType != plan.Node_JOIN || (node.JoinType != plan.Node_SEMI && node.JoinType != plan.Node_ANTI) || node.WarningOrdinal != nil {
 		return nodeID
 	}
 
@@ -207,8 +207,8 @@ func (builder *QueryBuilder) IsEquiJoin(node *plan.Node) bool {
 	return false
 }
 
-// A hash key runs once per input row. A sensitive comparison must remain
-// a residual on candidate pairs, even when another equality supplies a key.
+// A hash key can be evaluated or replayed independently of the other input.
+// Expressions with observable evaluation counts must stay out of the key.
 func repeatableEquality(expr *plan.Expr) bool {
 	f := expr.GetF()
 	return len(f.GetArgs()) == 2 && IsEqualFunc(f.Func.GetObj()) && !evaluationCountMatters(expr)
@@ -958,4 +958,122 @@ func (builder *QueryBuilder) enumerateTags(nodeID int32) []int32 {
 	}
 
 	return tags
+}
+
+// In MySQL reads, a fixed path on a JSON column can only warn on
+// numeric conversion. Writes can turn the same warning into an error.
+func (builder *QueryBuilder) jsonReadColumn(expr *Expr) *plan.ColRef {
+	doc := jsonTextColumn(expr)
+	if doc == nil {
+		return nil
+	}
+	q := builder.qry
+	if q.StmtType != plan.Query_SELECT || builder.legacyDMLSource || builder.isForUpdate || len(q.Steps) != 1 ||
+		q.Nodes[q.Steps[0]].ExtraOptions == PublishedViewStreamOption ||
+		function.CompatibilityModeFromProcess(builder.compCtx.GetProcess()) != function.SQLCompatibilityMySQL {
+		return nil
+	}
+	return doc
+}
+
+func (builder *QueryBuilder) jsonJoinOperand(cond *Expr) (*plan.ColRef, int) {
+	f := cond.GetF()
+	if len(f.GetArgs()) != 2 || !IsEqualFunc(f.Func.GetObj()) {
+		return nil, 0
+	}
+	for i, arg := range f.Args {
+		doc := builder.jsonReadColumn(arg)
+		if doc == nil {
+			continue
+		}
+		other := f.Args[1-i]
+		peer := HasColExpr(other, -1)
+		if peer >= 0 && peer != doc.RelPos && other.Typ.Id == arg.Typ.Id && !evaluationCountMatters(other) {
+			return doc, i
+		}
+	}
+	return nil, 0
+}
+
+// Project all numeric JSON keys together on each input. Column pruning
+// has assigned physical slots, so the hash join and any spill replay see
+// ordinary columns. No expressions are re-evaluated on matching pairs.
+func (builder *QueryBuilder) projectJSONJoinKeys(join *Node) {
+	if (join.JoinType != plan.Node_INNER && join.JoinType != plan.Node_LEFT) ||
+		len(join.Children) != 2 || join.Stats.GetHashmapStats().GetShuffle() || len(join.RuntimeFilterBuildList) != 0 {
+		return
+	}
+
+	var projections [2][]*Expr
+	var refs map[[2]int32]int
+	for _, cond := range join.OnList {
+		doc, i := builder.jsonJoinOperand(cond)
+		if doc == nil {
+			continue
+		}
+		if refs == nil {
+			refs = make(map[[2]int32]int)
+			for _, pred := range join.OnList {
+				increaseRefCnt(pred, 1, refs)
+			}
+			for _, output := range join.ProjectList {
+				increaseRefCnt(output, 1, refs)
+			}
+		}
+		side, slot := doc.RelPos, doc.ColPos
+		if projections[side] == nil {
+			cols := builder.qry.Nodes[join.Children[side]].ProjectList
+			projections[side] = make([]*Expr, len(cols), len(cols)+1)
+			for j, col := range cols {
+				projections[side][j] = GetColExpr(col.Typ, 0, int32(j))
+			}
+		}
+
+		// A projection reads the original input. The last key using a
+		// document can reuse its slot unless an output or residual needs it.
+		ref := [2]int32{side, slot}
+		refs[ref]--
+		args := cond.GetF().Args
+		key := args[i]
+		doc.RelPos = 0
+		if refs[ref] == 0 {
+			projections[side][slot] = key
+		} else {
+			slot = int32(len(projections[side]))
+			projections[side] = append(projections[side], key)
+		}
+		args[i] = GetColExpr(key.Typ, side, slot)
+	}
+
+	for side, projection := range projections {
+		if projection == nil {
+			continue
+		}
+		join.Children[side] = builder.appendNode(&Node{
+			NodeType:    plan.Node_PROJECT,
+			Children:    []int32{join.Children[side]},
+			ProjectList: projection,
+		}, nil)
+		builder.qry.WarningExpressionCount = max(builder.qry.WarningExpressionCount, 1)
+	}
+}
+
+func jsonTextColumn(key *Expr) *plan.ColRef {
+	f := key.GetF()
+	if f.GetFunc().GetObjName() != function.JSONNumericKeyName || key.Typ.Id != int32(types.T_float64) ||
+		len(f.Args) != 1 || !isUnquotedJSONExtract(f.Args[0]) {
+		return nil
+	}
+	args := f.Args[0].GetF().Args[0].GetF().Args
+	if len(args) != 2 || args[0].Typ.Id != int32(types.T_json) || args[0].GetCol() == nil {
+		return nil
+	}
+	path := args[1].GetLit()
+	if path == nil || path.Isnull {
+		return nil
+	}
+	if _, err := types.ParseStringToPath(path.GetSval()); err != nil {
+		return nil
+	}
+	return args[0].GetCol()
 }

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -1166,6 +1167,10 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	defer func() { c.foundRowsOwnerNode, c.plainOffsetNode = nil, nil }()
 	var err error
 	c.compiledRightSingleNodes = nil
+	defer func() {
+		ReleaseScopes(c.coordinatorBroadcastBuilds)
+		c.coordinatorBroadcastBuilds = nil
+	}()
 	var streams plan2.PublishedViewStreams
 	if c.publishedView != nil {
 		streams = c.publishedView.streams
@@ -1179,10 +1184,20 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		v2.TxnStatementCompileQueryHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	if err := c.sizePublishedViewScans(qry); err != nil {
+	fullPublishedViewScanSizes, err := c.sizePublishedViewScans(qry)
+	if err == nil {
+		c.execType = vectorQueryExecType(plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry)
+	}
+	if err != nil || c.execType == plan2.ExecTypeAP_MULTICN {
+		// A multi-CN statement can exclude the coordinator. Leave all scan
+		// placement inputs at their original sizes for that execution.
+		for _, size := range fullPublishedViewScanSizes {
+			size.stats.BlockNum = size.blockNum
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
-	c.execType = vectorQueryExecType(plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry)
 
 	c.cnList, err = c.scheduleQueryWorkers()
 	if err != nil {
@@ -1309,14 +1324,14 @@ func (c *Compile) isAdaptiveVectorSearch(qry *plan.Query) bool {
 
 func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Scope, error) {
 	if qry.Nodes[step].NodeType == plan.Node_SINK {
-		return ss, nil
+		return c.attachCoordinatorBroadcastBuilds(ss), nil
 	}
 
 	switch qry.StmtType {
 	case plan.Query_DELETE, plan.Query_INSERT, plan.Query_UPDATE, plan.Query_MERGE:
 		if !qry.HasReturning || qry.ReturningStep < 0 || int(qry.ReturningStep) >= len(qry.Steps) || qry.Steps[qry.ReturningStep] != step {
 			updateScopesLastFlag(ss)
-			return ss, nil
+			return c.attachCoordinatorBroadcastBuilds(ss), nil
 		}
 		fallthrough
 	default:
@@ -1340,7 +1355,7 @@ func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Sco
 				WithBlock(c.needBlock).
 				WithAdaptive(isAdaptive),
 		)
-		return []*Scope{rs}, nil
+		return c.attachCoordinatorBroadcastBuilds([]*Scope{rs}), nil
 	}
 }
 
@@ -3842,19 +3857,65 @@ func (c *Compile) generateSeriesParallel(proc *process.Process, node *plan.Node,
 		return true, 0, nil, nil
 	}
 
-	temp := (end - start + 1) / int64(parallelSize)
-	for i := 0; i < parallelSize; i++ {
-		tempEnd := start + temp - 1
-		if i == parallelSize-1 {
-			tempEnd = end
-		}
+	offset, ok := generateSeriesOffsets(start, end, step, parallelSize)
+	if !ok {
+		return false, 0, nil, nil
+	}
+	return true, step, offset, nil
+}
 
-		arr := [2]int64{start, tempEnd}
-		offset = append(offset, arr)
-		start = tempEnd + 1
+// Partition by sequence index so every worker starts on the same progression.
+// Unsigned distances also cover ranges that cross the signed integer boundary.
+func generateSeriesOffsets(start, end, step int64, parallelSize int) ([][2]int64, bool) {
+	if parallelSize <= 0 || step == 0 ||
+		(step > 0 && start > end) || (step < 0 && start < end) {
+		return nil, false
 	}
 
-	return true, step, offset, nil
+	var distance, stepMagnitude uint64
+	if step > 0 {
+		distance = uint64(end) - uint64(start)
+		stepMagnitude = uint64(step)
+	} else {
+		distance = uint64(start) - uint64(end)
+		stepMagnitude = uint64(-(step + 1)) + 1
+	}
+	lastIndex := distance / stepMagnitude
+	if lastIndex == math.MaxUint64 {
+		// Keep the only cardinality that cannot fit in uint64 on the serial path.
+		return nil, false
+	}
+	count := lastIndex + 1
+	shardCount := uint64(parallelSize)
+	if count < shardCount {
+		return nil, false
+	}
+
+	baseSize := count / shardCount
+	extra := count % shardCount
+	offsets := make([][2]int64, 0, parallelSize)
+	var firstIndex uint64
+	for shard := uint64(0); shard < shardCount; shard++ {
+		size := baseSize
+		if shard < extra {
+			size++
+		}
+		lastIndex := firstIndex + size - 1
+		offsets = append(offsets, [2]int64{
+			generateSeriesValueAt(start, step, stepMagnitude, firstIndex),
+			generateSeriesValueAt(start, step, stepMagnitude, lastIndex),
+		})
+		firstIndex = lastIndex + 1
+	}
+	return offsets, true
+}
+
+func generateSeriesValueAt(start, step int64, stepMagnitude, index uint64) int64 {
+	delta := index * stepMagnitude
+	if step > 0 {
+		return int64(uint64(start) + delta)
+	}
+	return int64(uint64(start) - delta)
 }
 
 func (c *Compile) compileSingleTableFunction(node *plan.Node) ([]*Scope, error) {
@@ -3872,39 +3933,38 @@ func (c *Compile) compileSingleTableFunction(node *plan.Node) ([]*Scope, error) 
 	return ss, nil
 }
 
-func (c *Compile) compileGenerateSeriesParallel(node *plan.Node, ss []*Scope, parallelSize int, canOpt bool, offset [][2]int64, step int64) ([]*Scope, error) {
-	currentFirstFlag := c.anal.isFirst
-	startOffset := 0
-	for i := 0; i < len(c.cnList); i++ {
-		ds := newScope(Merge)
-		currMcpu := min(c.cnList[i].Mcpu, parallelSize)
-		op := constructTableFunction(node, c.pn.GetQuery())
-		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-
-		if currMcpu > 1 {
-			ds.Magic = Remote
-		}
-
-		op.CanOpt = canOpt
-		op.GenerateSeriesCtrNumState(offset[0][0], offset[len(offset)-1][1], step, offset[0][0])
-		op.OffsetTotal = append(op.OffsetTotal, offset[startOffset:startOffset+currMcpu]...)
-
-		ds.NodeInfo = getEngineNode(c)
-		ds.DataSource = &Source{isConst: true, node: node}
-
-		ds.NodeInfo = engine.Node{Addr: c.addr, Mcpu: currMcpu}
-		ds.Proc = c.proc.NewNoContextChildProc(0)
-		parallelSize -= currMcpu
-		ds.IsTbFunc = true
-		ss = append(ss, ds)
-
-		ds.setRootOperator(op)
-		if parallelSize == 0 {
+func (c *Compile) compileGenerateSeriesParallel(node *plan.Node, ss []*Scope, offsets [][2]int64, step int64) []*Scope {
+	for _, cn := range c.cnList {
+		if len(offsets) == 0 {
 			break
 		}
+		width := min(cn.Mcpu, len(offsets))
+		if width <= 0 {
+			continue
+		}
+		part := offsets[:width:width]
+		offsets = offsets[width:]
+
+		op := constructTableFunction(node, c.pn.GetQuery())
+		op.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+		op.CanOpt = true
+		op.OffsetTotal = part
+		// A single-worker scope executes this operator without duplicating it.
+		op.GenerateSeriesCtrNumState(part[0][0], part[width-1][1], step, part[0][0])
+
+		ds := newScope(Merge)
+		if width > 1 {
+			ds.Magic = Remote
+		}
+		ds.DataSource = &Source{isConst: true, node: node}
+		ds.NodeInfo = engine.Node{Addr: c.addr, Mcpu: width}
+		ds.Proc = c.proc.NewNoContextChildProc(0)
+		ds.IsTbFunc = true
+		ds.setRootOperator(op)
+		ss = append(ss, ds)
 	}
 	c.anal.isFirst = false
-	return ss, nil
+	return ss
 }
 
 func shouldDispatchIvfSearchMultiCN(
@@ -4012,7 +4072,7 @@ func (c *Compile) compileTableFunction(node *plan.Node, ss []*Scope) ([]*Scope, 
 			if parallelSize == 1 || !canOpt {
 				return c.compileSingleTableFunction(node)
 			}
-			return c.compileGenerateSeriesParallel(node, ss, parallelSize, canOpt, offset, step)
+			return c.compileGenerateSeriesParallel(node, ss, offset, step), nil
 		case ivfflatplan.IVFFLATSearchFuncName:
 			return c.compileIvfSearchParallel(node)
 		default:
@@ -4771,7 +4831,8 @@ func (c *Compile) compileUnionAll(node *plan.Node, ss []*Scope, children []*Scop
 }
 
 func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) []*Scope {
-	if node.Stats.HashmapStats.Shuffle && (nodeHasCoordinatorOnlyFunction(node) || scopesContainWindow(probeScopes, buildScopes)) {
+	orderedIgnoreDedup := node.JoinType == plan.Node_DEDUP && !node.IsRightJoin && node.OnDuplicateAction == plan.Node_IGNORE && node.WarningOrdinal != nil
+	if node.Stats.HashmapStats.Shuffle && (nodeHasCoordinatorOnlyFunction(node) || !orderedIgnoreDedup && scopesContainWindow(probeScopes, buildScopes)) {
 		probeScopes = c.singleCoordinatorInput(probeScopes)
 		buildScopes = c.singleCoordinatorInput(buildScopes)
 		node.Stats.HashmapStats.Shuffle = false
@@ -4805,6 +4866,21 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 
 func (c *Compile) compileShuffleJoin(node, left, right *plan.Node, leftscopes, rightscopes []*Scope) []*Scope {
 	stageNodes, hasLocalDependency := c.shuffleJoinStageNodes(leftscopes, rightscopes)
+	if scopesContainWindow(leftscopes, rightscopes) {
+		// Numbering remains serial on the coordinator. Dispatch its numbered
+		// batches into independent hash buckets, each with its own spill engine.
+		// Local receivers must include the coordinator even when it is not a
+		// scheduled query worker; never move the Window itself to a remote CN.
+		coordinator := c.materializeScheduledWorker(c.currentCNWorker())
+		found := false
+		for _, stageNode := range stageNodes {
+			found = found || sameExecutionNode(stageNode, coordinator)
+		}
+		if !found {
+			stageNodes = append(stageNodes, coordinator)
+		}
+		hasLocalDependency = true
+	}
 	if !hasLocalDependency &&
 		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&
 		sameExecutionNode(leftscopes[0].NodeInfo, rightscopes[0].NodeInfo) &&
@@ -5188,60 +5264,34 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 }
 
 func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildScopes []*Scope) []*Scope {
-	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
-		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
-		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
-	}
-
 	if len(rs) == 1 { // broadcast join on single cn
+		if !c.IsSingleScope(buildScopes) {
+			buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
+			buildScopes = []*Scope{c.newMergeScope(buildScopes)}
+		}
+		c.placeSingleProbeBroadcastBuild(rs[0], buildScopes[0])
 		buildScopes[0].setRootOperator(constructJoinBuildOperator(c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu)))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs
 	}
 
-	buildScopeAttached := false
-	for i := range rs {
-		if sameExecutionNode(rs[i].NodeInfo, buildScopes[0].NodeInfo) {
-			rs[i].PreScopes = append(rs[i].PreScopes, buildScopes[0])
-			buildScopeAttached = true
-			break
+	host, build := c.multiProbeBroadcastBuild(rs, buildScopes)
+	if host != nil {
+		host.PreScopes = append(host.PreScopes, build)
+	}
+
+	groups := c.groupBroadcastProbeScopesByCN(rs, c.queryWorkerStageNodes())
+	buildOpScopes := make([]*Scope, 0, len(groups))
+	for _, group := range groups {
+		// Each parallel probe releases a reference to the CN-local JoinMap.
+		var consumers int32
+		for _, probe := range group {
+			consumers += int32(probe.NodeInfo.Mcpu)
 		}
-	}
-	if !buildScopeAttached {
-		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
-	}
 
-	stageNodes := c.queryWorkerStageNodes()
-	buildOpScopes := make([]*Scope, 0, len(stageNodes))
-	probeScopeGroups := c.groupBroadcastProbeScopesByCN(rs, stageNodes)
-
-	if len(rs) > len(stageNodes) || hasMultiScopeGroup(probeScopeGroups) { // probe side is shuffle scopes
-		for _, tmp := range probeScopeGroups {
-			bs := newScope(Remote)
-			bs.NodeInfo = scopeNodeWithMcpu(tmp[0].NodeInfo, 1)
-			bs.Proc = c.proc.NewNoContextChildProc(0)
-			edge := process.NewPipelineEdge(10, 0)
-			bs.Proc.Reg.MergeReceivers = append(bs.Proc.Reg.MergeReceivers, edge)
-
-			mergeOp := merge.NewArgument()
-			c.hasMergeOp = true
-			mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
-			bs.setRootOperator(mergeOp)
-			bs.setRootOperator(constructJoinBuildOperator(c, tmp[0].RootOp, int32(len(tmp))))
-			tmp[0].PreScopes = append(tmp[0].PreScopes, bs)
-			buildOpScopes = append(buildOpScopes, bs)
-		}
-		dispatchArg := constructDispatch(0, buildOpScopes, buildScopes[0], node, false)
-		dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
-		buildScopes[0].setRootOperator(dispatchArg)
-		return rs
-	}
-
-	//broadcast join on multi CN
-
-	for i := range rs {
+		first := group[0]
 		bs := newScope(Remote)
-		bs.NodeInfo = scopeNodeWithMcpu(rs[i].NodeInfo, 1)
+		bs.NodeInfo = scopeNodeWithMcpu(first.NodeInfo, 1)
 		bs.Proc = c.proc.NewNoContextChildProc(0)
 		edge := process.NewPipelineEdge(10, 0)
 		bs.Proc.Reg.MergeReceivers = append(bs.Proc.Reg.MergeReceivers, edge)
@@ -5250,14 +5300,18 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		c.hasMergeOp = true
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		bs.setRootOperator(mergeOp)
-		bs.setRootOperator(constructJoinBuildOperator(c, rs[i].RootOp, int32(rs[i].NodeInfo.Mcpu)))
-		rs[i].PreScopes = append(rs[i].PreScopes, bs)
+		bs.setRootOperator(constructJoinBuildOperator(c, first.RootOp, consumers))
+		first.PreScopes = append(first.PreScopes, bs)
 		buildOpScopes = append(buildOpScopes, bs)
 	}
 
-	dispatchArg := constructDispatch(0, buildOpScopes, buildScopes[0], node, false)
+	dispatchArg := constructDispatch(0, buildOpScopes, build, node, false)
 	dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	buildScopes[0].setRootOperator(dispatchArg)
+	build.setRootOperator(dispatchArg)
+	if host == nil {
+		build.IsEnd = true
+		c.coordinatorBroadcastBuilds = append(c.coordinatorBroadcastBuilds, build)
+	}
 	return rs
 }
 
@@ -5294,15 +5348,6 @@ func (c *Compile) groupBroadcastProbeScopesByCN(rs []*Scope, stageNodes engine.N
 	}
 
 	return groups
-}
-
-func hasMultiScopeGroup(groups [][]*Scope) bool {
-	for _, group := range groups {
-		if len(group) > 1 {
-			return true
-		}
-	}
-	return false
 }
 
 func (c *Compile) compileApply(node, right *plan.Node, rs []*Scope) []*Scope {
@@ -6278,6 +6323,7 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 		keys[i] = updateunique.Key{
 			Original: int(key.Original), Current: int(key.Current),
 			Proposed: int(key.Proposed), SnapshotHit: int(key.SnapshotHit),
+			WarningName: key.WarningName, WarningTypes: key.WarningTypes,
 		}
 	}
 	values := make([]updateunique.Value, len(ctx.Values))
@@ -6298,6 +6344,7 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 	for _, scope := range ss {
 		op := &updateunique.UpdateUnique{
 			RowID: int(ctx.RowId), Active: int(ctx.Active), KeepLast: ctx.KeepLast, MatchStart: int(ctx.MatchStart), Keys: keys, Values: values, Checks: checks,
+			WarningOrdinal:     ctx.WarningOrdinal,
 			RejectZeroTemporal: rejectZeroTemporal,
 			SpillConfig: materialized.SpillConfig{
 				FileFactory: func(ctx context.Context, name string) (*os.File, error) {
@@ -6531,7 +6578,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// the lock operator on the coordinator where that context is available.
 	if !c.IsTpQuery() || len(ss) > 1 || len(c.pn.GetQuery().Steps) > 1 ||
 		((publisherSnapshotCheck || skipLocked || noWait) && (ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr))) ||
-		(noWait && ss[0].NodeInfo.Mcpu > 1) {
+		((noWait || (skipLocked && node.Limit != nil)) && ss[0].NodeInfo.Mcpu > 1) {
 		rs := c.newMergeScope(ss)
 		ss = []*Scope{rs}
 	}
@@ -6542,6 +6589,13 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 		return nil, err
 	}
 	lockOpArg.SkipLocked = skipLocked
+	if skipLocked && node.Limit != nil {
+		limit, ok := node.Limit.GetLit().GetValue().(*plan.Literal_U64Val)
+		if !ok {
+			return nil, moerr.NewNotSupported(c.proc.Ctx, "SKIP LOCKED needs a literal row limit")
+		}
+		lockOpArg.SkipLimit = &limit.U64Val
+	}
 	lockOpArg.NoWait = noWait
 	lockOpArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	ss[0].doSetRootOperator(lockOpArg)
@@ -6722,13 +6776,21 @@ func (c *Compile) newDeleteMergeScope(arg *deletion.Deletion, ss []*Scope, node 
 }
 
 func (c *Compile) newEmptyMergeScope() *Scope {
+	return newEmptyMergeScopeOnNode(toEngineNode(c.currentCNWorker()))
+}
+
+func newEmptyMergeScopeOnNode(node engine.Node) *Scope {
 	rs := newScope(Merge)
-	rs.NodeInfo = scopeNodeWithMcpu(toEngineNode(c.currentCNWorker()), 1) //merge scope is single parallel by default
+	rs.NodeInfo = scopeNodeWithMcpu(node, 1)
 	return rs
 }
 
 func (c *Compile) newMergeScope(ss []*Scope) *Scope {
-	rs := c.newEmptyMergeScope()
+	return c.newMergeScopeOnNode(ss, toEngineNode(c.currentCNWorker()))
+}
+
+func (c *Compile) newMergeScopeOnNode(ss []*Scope, node engine.Node) *Scope {
+	rs := newEmptyMergeScopeOnNode(node)
 	ss = c.groupRemoteRunDependenciesByCNIfNeeded(ss, rs.NodeInfo)
 	rs.PreScopes = ss
 

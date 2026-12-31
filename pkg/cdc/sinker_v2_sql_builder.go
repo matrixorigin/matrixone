@@ -250,21 +250,18 @@ func (b *CDCStatementBuilder) buildInsertSQL(
 		neededSpace += len(suffix)
 
 		if len(currentSQL)+neededSpace > int(b.maxSQLSize) {
-			// Finish current SQL
-			if !firstRow {
-				currentSQL = append(currentSQL, suffix...)
-				sqls = append(sqls, currentSQL)
-
-				// Start new SQL
-				currentSQL = make([]byte, v2SQLBufReserved, b.maxSQLSize)
-				currentSQL = append(currentSQL, prefix...)
-				firstRow = true
-			} else {
-				// Single row too large!
+			if v2SQLBufReserved+len(prefix)+len(rowSQL)+len(suffix) > int(b.maxSQLSize) {
 				return nil, moerr.NewInternalError(ctx,
 					fmt.Sprintf("single row too large for max SQL size: row=%d bytes, max=%d bytes",
 						len(rowSQL), b.maxSQLSize))
 			}
+			currentSQL = append(currentSQL, suffix...)
+			sqls = append(sqls, currentSQL)
+
+			// Start new SQL
+			currentSQL = make([]byte, v2SQLBufReserved, b.maxSQLSize)
+			currentSQL = append(currentSQL, prefix...)
+			firstRow = true
 		}
 
 		// Append row to current SQL
@@ -358,20 +355,17 @@ func (b *CDCStatementBuilder) BuildDeleteSQL(
 		neededSpace += len(suffix)
 
 		if len(currentSQL)+neededSpace > int(b.maxSQLSize) {
-			// Finish current SQL
-			if !firstRow {
-				currentSQL = append(currentSQL, suffix...)
-				sqls = append(sqls, currentSQL)
-
-				// Start new SQL
-				currentSQL = make([]byte, v2SQLBufReserved, b.maxSQLSize)
-				currentSQL = append(currentSQL, prefix...)
-				firstRow = true
-			} else {
-				// Single row too large!
+			if v2SQLBufReserved+len(prefix)+len(rowSQL)+len(suffix) > int(b.maxSQLSize) {
 				return nil, moerr.NewInternalError(ctx,
 					"single row too large for max SQL size")
 			}
+			currentSQL = append(currentSQL, suffix...)
+			sqls = append(sqls, currentSQL)
+
+			// Start new SQL
+			currentSQL = make([]byte, v2SQLBufReserved, b.maxSQLSize)
+			currentSQL = append(currentSQL, prefix...)
+			firstRow = true
 		}
 
 		// Append row to current SQL

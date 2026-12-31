@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/cnservice/cnclient"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -131,7 +132,7 @@ type Config struct {
 
 	Engine struct {
 		SchemaCache struct {
-			// nil uses the default; explicit zero disables schema compaction.
+			// Zero disables eviction and schema compaction, not on-demand loading.
 			MemoryBudget *toml.ByteSize `toml:"memory-budget"`
 		} `toml:"catalog-schema-cache"`
 		Type EngineType `toml:"type"`
@@ -698,6 +699,7 @@ type service struct {
 	shardService           shardservice.ShardService
 	partitionService       partitionservice.PartitionService
 	sqlExecutor            executor.SQLExecutor
+	tableDetector          *cdc.TableDetector
 	sessionMgr             *queryservice.SessionManager
 	// queryService is used to handle query request from other CN service.
 	queryService queryservice.QueryService

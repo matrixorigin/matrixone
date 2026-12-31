@@ -110,6 +110,9 @@ func TestPartitionManagementMySQLErrors(t *testing.T) {
 		{NewErrAddPartitionNoNewPartition(t.Context()), 1514, "At least one partition must be added"},
 		{NewErrCoalesceOnlyOnHashPartition(t.Context()), 1509, "COALESCE PARTITION can only be used on HASH/KEY partitions"},
 		{NewErrCoalescePartitionNoPartition(t.Context()), 1515, "At least one partition must be coalesced"},
+		{NewErrUnknownPartition(t.Context(), "gone", "t"), 1735, "Unknown partition 'gone' in table 't'"},
+		{NewErrPartitionRequiresValues(t.Context(), "LIST", "IN"), 1479, "Syntax error: LIST PARTITIONING requires definition of VALUES IN for each partition"},
+		{NewErrPartitionWrongValues(t.Context(), "RANGE", "LESS THAN"), 1480, "Only RANGE PARTITIONING can use VALUES LESS THAN in partition definition"},
 		{NewErrDropLastPartition(t.Context()), 1508, "Cannot remove all partitions, use DROP TABLE instead"},
 	} {
 		require.Equal(t, tc.code, tc.err.MySQLCode())

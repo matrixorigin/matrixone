@@ -253,12 +253,20 @@ func doCreatePublication(ctx context.Context, ses *Session, cp *tree.CreatePubli
 	return createPublication(ctx, bh, cp)
 }
 
+type publicationCreateMode uint8
+
+const (
+	publicationCreateSQL publicationCreateMode = iota
+	publicationRestoreAccount
+	publicationRestoreCluster
+)
+
 // createPublication creates a publication, bh should be in a transaction
 func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication) error {
-	return createPublicationWithTableSelection(ctx, bh, cp, cp.Query == nil && len(cp.Table) == 0, false, nil)
+	return createPublicationWithTableSelection(ctx, bh, cp, cp.Query == nil && len(cp.Table) == 0, publicationCreateSQL, nil)
 }
 
-func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables, publisherDBOnly bool, replay *pubsub.QueryPublicationDefinition) (err error) {
+func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, mode publicationCreateMode, replay *pubsub.QueryPublicationDefinition) (err error) {
 	var (
 		sql             string
 		dbId            uint64
@@ -353,7 +361,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		}
 
 		targetAccountIDs := make([]uint32, 0, len(cp.AccountsSet.SetAccounts))
-		if !publisherDBOnly && !cp.AccountsSet.All {
+		if mode != publicationRestoreAccount && !cp.AccountsSet.All {
 			for _, accName := range cp.AccountsSet.SetAccounts {
 				if accInfo, ok := accNameInfoMap[string(accName)]; ok {
 					targetAccountIDs = append(targetAccountIDs, uint32(accInfo.Id))
@@ -386,7 +394,9 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 			err = moerr.NewInternalErrorf(ctx, "account level publication (DATABASE *) cannot specify tables")
 			return
 		}
-		if tablesStr, err = resolvePubTablesStr(ctx, bh, dbName, dbId, cp.Table, publisherDBOnly); err != nil {
+		// Both restore paths validate the rebuilt catalog. Cluster replay
+		// still needs the database lookup for cross-account data branches.
+		if tablesStr, err = resolvePubTablesStr(ctx, bh, dbName, dbId, cp.Table, mode != publicationCreateSQL); err != nil {
 			return
 		}
 	}

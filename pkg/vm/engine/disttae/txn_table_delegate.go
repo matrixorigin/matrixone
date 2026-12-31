@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/shard"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -976,6 +977,52 @@ func (tbl *txnTableDelegate) MergeObjects(
 	return &entry, nil
 }
 
+const maxLocalDataObjectIndexEntries = 4096
+
+// VisitLocalDataObjectStats visits the visible data objects in an already
+// subscribed local partition. Placement callers must fall back if the
+// snapshot is unavailable, or if the metadata walk would exceed its budget.
+func (tbl *txnTableDelegate) VisitLocalDataObjectStats(
+	ctx context.Context, snapshot timestamp.Timestamp, limit int, visit func(objectio.ObjectStats) bool,
+) bool {
+	if ctx.Err() != nil || tbl.combined.is || tbl.shard.is || snapshot.IsEmpty() ||
+		!snapshot.Equal(tbl.origin.db.op.SnapshotTS()) {
+		return false
+	}
+	t := tbl.origin
+	ps, subscribed, _, pending := t.eng.(*Engine).PushClient().getSubscribedSnapshotForPKCheck(
+		ctx, uint64(t.accountId), t.db.databaseId, t.tableId,
+	)
+	if !subscribed {
+		return false
+	}
+	if ready, _ := canServeTableSnapshotWithPending(ps, snapshot, pending); !ready {
+		return false
+	}
+	// The immutable state's index length includes invisible entries that
+	// NewObjectsIter may skip internally. Bound that work as well.
+	if ps.ApproxDataObjectsNum() > maxLocalDataObjectIndexEntries || ps.ApproxInMemRows() > limit {
+		return false
+	}
+	ts := types.TimestampToTS(snapshot)
+	rows := ps.NewRowsIter(ts, nil, false)
+	defer rows.Close()
+	if rows.Next() {
+		return false
+	}
+	objects, err := ps.NewObjectsIter(ts, true, false)
+	if err != nil {
+		return false
+	}
+	defer objects.Close()
+	for n := 0; ctx.Err() == nil && objects.Next(); n++ {
+		if n >= limit || !visit(objects.Entry().ObjectStats) {
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
 func (tbl *txnTableDelegate) GetNonAppendableObjectStats(ctx context.Context) ([]objectio.ObjectStats, error) {
 	if tbl.combined.is {
 		return tbl.combined.tbl.GetNonAppendableObjectStats(ctx)
@@ -1131,6 +1178,19 @@ func (tbl *txnTableDelegate) UpdateConstraint(
 
 func (tbl *txnTableDelegate) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
 	return tbl.origin.RenameAsReplacement(ctx, source)
+}
+
+// GetPhysicalWriteTableIDs returns the table IDs whose active workspace
+// entries belong to this relation. Combined current relations may route DML
+// to physical members rather than the logical root.
+func (tbl *txnTableDelegate) GetPhysicalWriteTableIDs(ctx context.Context) ([]uint64, error) {
+	if tbl == nil || tbl.origin == nil {
+		return nil, moerr.NewInternalError(ctx, "cannot establish physical write table membership: missing relation")
+	}
+	if tbl.combined.is {
+		return tbl.combined.tbl.physicalWriteTableIDs(ctx, tbl.origin.GetDBID(ctx), tbl.origin.GetTableID(ctx))
+	}
+	return tbl.origin.GetPhysicalWriteTableIDs(ctx)
 }
 
 func (tbl *txnTableDelegate) GetTableID(

@@ -321,6 +321,7 @@ type PrepareStmt struct {
 	remapDb               map[string]string
 	defaultDatabase       string
 	userVariableTypes     []userVariableTypeDependency
+	integerEqualities     plan2.PreparedIntegerEqualities
 
 	params              *vector.Vector
 	getFromSendLongData map[int]struct{}
@@ -711,6 +712,7 @@ func (prepareStmt *PrepareStmt) Close() {
 	prepareStmt.closeCursor()
 	prepareStmt.authorization = nil
 	prepareStmt.userVariableTypes = nil
+	prepareStmt.integerEqualities = nil
 	if prepareStmt.params != nil {
 		prepareStmt.params.Free(prepareStmt.proc.Mp())
 	}

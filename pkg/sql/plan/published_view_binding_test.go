@@ -43,6 +43,7 @@ type publishedViewBindingFixture struct {
 	context                       context.Context
 	afterOpen                     func(*ObjectRef, *TableDef)
 	localBase                     *TableDef
+	optimizerHints                string
 }
 
 func newPublishedViewBindingFixture(t *testing.T) *publishedViewBindingFixture {
@@ -124,6 +125,13 @@ func (f *publishedViewBindingFixture) Stats(ref *ObjectRef, snap *Snapshot) (*st
 	return f.CompilerContext.Stats(ref, snap)
 }
 
+func (f *publishedViewBindingFixture) ResolveVariable(name string, system, global bool) (interface{}, error) {
+	if name == "optimizer_hints" && f.optimizerHints != "" {
+		return f.optimizerHints, nil
+	}
+	return f.CompilerContext.ResolveVariable(name, system, global)
+}
+
 func (f *publishedViewBindingFixture) SetViews(views []string) { f.views = views }
 
 func (f *publishedViewBindingFixture) access(parent string) PublishedViewBindingAccess {
@@ -163,6 +171,136 @@ func (f *publishedViewBindingFixture) buildWithPrepareMode(sql string, paired, p
 		}
 		return bind(PublishedViewBindingMapping{Subscriber: 5, AliasID: 71, Publication: "pub"}, f.access(name))
 	})
+}
+
+func TestPublishedViewIntegerKeyBlockRange(t *testing.T) {
+	for _, tc := range []struct {
+		name, where, join, extra, hints string
+		wantTable, leftKey              string
+		repeat, prepare                 bool
+	}{
+		{name: "reordered left key", where: "v.left_key <= 7", wantTable: "base"},
+		{name: "dotted key with same-name suffix", where: "v.left_key <= 7", wantTable: "base", leftKey: "p.k"},
+		{name: "reversed comparison on right key", where: "7 > v.right_key", wantTable: "dim"},
+		{name: "only one repeated occurrence", where: "v.left_key >= 7", wantTable: "base", repeat: true},
+		{name: "non-key slot", where: "v.payload < 7"},
+		{name: "non-integer comparison", where: "v.left_key < 7.5"},
+		{name: "implicit string conversion", where: "v.left_key < '7'"},
+		{name: "parameter", where: "v.left_key < ?", prepare: true},
+		{name: "disabled", where: "v.left_key < 7", hints: "blockFilter=2"},
+		{name: "outer join", where: "v.left_key < 7", join: "left join"},
+		{name: "partial join condition", where: "v.left_key < 7", extra: " and b.secret + d.secret < 7"},
+		{name: "partial sibling filter", where: "v.left_key < 7", extra: " and d.secret + 1 < 7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPublishedViewBindingFixture(t)
+			f.optimizerHints = tc.hints
+			f.defs["dim"] = CloneTableDefForPlan(f.defs["base"], true)
+			f.defs["dim"].Name, f.defs["dim"].TblId, f.defs["dim"].LogicalId = "dim", 44, 104
+			f.defs["dim"].Cols = []*ColDef{f.col("k"), f.col("ok"), f.col("secret")}
+			for _, name := range []string{"base", "dim"} {
+				def := f.defs[name]
+				def.Cols[0].Primary = true
+				def.Pkey = &pb.PrimaryKeyDef{PkeyColName: "k", Names: []string{"k"}}
+			}
+			leftKey := tc.leftKey
+			if leftKey == "" {
+				leftKey = "k"
+			} else {
+				def := f.defs["base"]
+				def.Cols[0].Name = leftKey
+				def.Pkey.PkeyColName, def.Pkey.Names[0] = leftKey, leftKey
+				def.Cols = append(def.Cols, f.col("k"))
+			}
+			join := tc.join
+			if join == "" {
+				join = "join"
+			}
+			f.view("inner_v", 42, "src", "create view inner_v as select b.\x60"+leftKey+"\x60 as lk, d.k as rk, b.secret as val from base b "+
+				join+" dim d on b.ok = d.ok"+tc.extra+" where b.ok < 100", "lk")
+			f.defs["inner_v"].Cols = append(f.defs["inner_v"].Cols, f.col("rk"), f.col("val"))
+			f.view("middle_v", 45, "src", "create view middle_v as select rk, val, lk from inner_v", "rk")
+			f.defs["middle_v"].Cols = append(f.defs["middle_v"].Cols, f.col("val"), f.col("lk"))
+			f.view("v", 41, "src", "create view v as select val as payload, lk as left_key, rk as right_key from middle_v", "payload")
+			f.defs["v"].Cols = append(f.defs["v"].Cols, f.col("left_key"), f.col("right_key"))
+			from := "sub.v v"
+			if tc.repeat {
+				from += " cross join sub.v other"
+			}
+			sql := "select count(*), sum(v.payload) from " + from + " where " + tc.where
+			bound, err := f.buildWithPrepareMode(sql, true, tc.prepare)
+			require.NoError(t, err)
+			require.NotContains(t, f.stats, "base")
+			require.NotContains(t, f.stats, "dim")
+			q := bound.Plan.GetQuery()
+			streams, err := ValidatePublishedViewStreams(f.GetContext(), q, bound.Requirements)
+			require.NoError(t, err)
+			wantOccurrences := 1
+			if tc.repeat {
+				wantOccurrences = 2
+			}
+			require.Len(t, bound.Requirements, 5*wantOccurrences)
+			require.Len(t, streams.LiveScans, 2*wantOccurrences)
+
+			var consumer *Node
+			var predicate *Expr
+			for _, n := range q.Nodes {
+				if n.NodeType == pb.Node_FILTER && len(n.FilterList) == 1 && len(n.Children) == 1 {
+					if _, live := streams.LiveConsumers[n.Children[0]]; live {
+						require.Nil(t, predicate)
+						consumer, predicate = q.Nodes[n.Children[0]], n.FilterList[0]
+					}
+				}
+			}
+			require.NotNil(t, predicate, "exact subscriber filter must remain")
+			var filtered []string
+			for _, id := range streams.LiveScans {
+				scan := q.Nodes[id]
+				if len(scan.BlockFilterList) == 0 {
+					continue
+				}
+				filtered = append(filtered, scan.TableDef.Name)
+				require.Len(t, scan.BlockFilterList, 1)
+				rangeExpr := scan.BlockFilterList[0]
+				require.Equal(t, predicate.GetF().GetFunc(), rangeExpr.GetF().GetFunc())
+				require.Len(t, rangeExpr.GetF().GetArgs(), 2)
+				for _, leaf := range bound.Requirements {
+					if leaf.Node == id {
+						root := leaf
+						for root.Parent >= 0 {
+							root = bound.Requirements[root.Parent]
+						}
+						require.Same(t, consumer, q.Nodes[root.Consumer], "the range belongs to the filtered occurrence")
+					}
+				}
+				var key *pb.ColRef
+				for _, arg := range rangeExpr.GetF().Args {
+					if ref := arg.GetCol(); ref != nil {
+						require.Nil(t, key)
+						key = ref
+					} else {
+						require.Equal(t, int64(7), arg.GetLit().GetI64Val())
+					}
+				}
+				require.NotNil(t, key)
+				require.Equal(t, int32(0), key.RelPos)
+				wantKey := "k"
+				if scan.TableDef.Name == "base" {
+					wantKey = leftKey
+				}
+				require.Equal(t, wantKey, scan.TableDef.Cols[key.ColPos].Name)
+				require.Equal(t, wantKey, ColRefColumnName(key))
+				for _, rowFilter := range scan.FilterList {
+					require.NotEqual(t, rangeExpr, rowFilter, "subscriber predicate must stay outside the definition")
+				}
+			}
+			if tc.wantTable != "" {
+				require.Equal(t, []string{tc.wantTable}, filtered)
+			} else {
+				require.Empty(t, filtered)
+			}
+		})
+	}
 }
 
 type mixedPublicationBindingFixture struct {

@@ -322,7 +322,7 @@ func TestRepartitionResizeReplay(t *testing.T) {
 				txn := &visibilityReplayTxn{}
 				exec := &visibilityReplayTxnExecutor{t: t, txn: txn, tableID: source.TblId, invisible: []string{"ix"}}
 				store := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: exec},
-					visibilityReplayEngine{t: t, txn: txn, def: source}, sqlplan.ValidatePartitionGeneratedDeclarations)
+					visibilityReplayEngine{t: t, txn: txn, def: source}, sqlplan.ValidatePartitionGeneratedDeclarations, sqlplan.RestorePartitionPredicate)
 				require.NoError(t, store.Redefine(ctx, source.TblId, options, txn))
 				require.Len(t, exec.statements, 5)
 				require.Contains(t, exec.statements[0], "mo_catalog.mo_indexes")
@@ -362,7 +362,7 @@ func TestRepartitionResizeReplay(t *testing.T) {
 					children[string(child.Table.ObjectName)] = true
 				}
 				physical := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: exec},
-					visibilityReplayEngine{t: t, txn: txn, def: def}, sqlplan.ValidatePartitionGeneratedDeclarations)
+					visibilityReplayEngine{t: t, txn: txn, def: def}, sqlplan.ValidatePartitionGeneratedDeclarations, sqlplan.RestorePartitionPredicate)
 				service := partitionservice.NewService(partitionservice.Config{}, physical)
 				require.NoError(t, service.Create(ctx, def.TblId, fresh, txn))
 				require.Len(t, children, int(action.count))
@@ -429,7 +429,7 @@ func TestRepartitionReconcilesCatalogIndexes(t *testing.T) {
 					txn := &visibilityReplayTxn{}
 					txExec := &visibilityReplayTxnExecutor{t: t, txn: txn, tableID: source.TblId, invisible: tc.invisible}
 					storage := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: txExec},
-						visibilityReplayEngine{t: t, txn: txn, def: source}, nil)
+						visibilityReplayEngine{t: t, txn: txn, def: source}, nil, sqlplan.RestorePartitionPredicate)
 					options := parse(base + tc.live + suffix + "4").PartitionOption
 					err := storage.Redefine(ctx, source.TblId, options, txn)
 					if tc.corrupt {
@@ -613,7 +613,7 @@ func TestRepartitionReleasedUnixTime(t *testing.T) {
 					created++
 				}
 				store := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: tx},
-					visibilityReplayEngine{t: t, txn: txn, def: source}, sqlplan.ValidatePartitionGeneratedDeclarations)
+					visibilityReplayEngine{t: t, txn: txn, def: source}, sqlplan.ValidatePartitionGeneratedDeclarations, sqlplan.RestorePartitionPredicate)
 				require.NoError(t, store.Redefine(ctx, source.TblId, parse(sql+"4").PartitionOption, txn))
 				require.Equal(t, 1, created)
 				require.Contains(t, tx.statements[1], "select `id`, `raw value`, `g` from `src`")

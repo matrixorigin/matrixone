@@ -72,6 +72,19 @@ select * from saved;
 ➤ n[4,32,0]  ¦  v[12,-1,0]  𝄀
 1  ¦  ABC
 begin;
+delete from picked where (cast(id as char),7)=(select distinct s,7 from members where id=1);
+select id from picked order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+20
+rollback;
+select id from picked where (2,cast(id as char)) in (select distinct s,s from members where id=1);
+➤ id[4,32,0]  𝄀
+1
+select id from picked where (cast(id as char),7)=(select s,7 from members order by id limit 1);
+➤ id[4,32,0]  𝄀
+1
+begin;
 update picked set mark=1 where id=(select e from members where id=1);
 select id from picked where mark=1;
 ➤ id[4,32,0]  𝄀
@@ -129,6 +142,9 @@ select (select e from members where id<3)+0 as too_many;
 Subquery returns more than 1 row
 create table ambiguous(id int primary key, e enum('20','10',''), s set('3','1',''));
 insert into ambiguous values (1,1,1),(2,2,2);
+select id from ambiguous where (cast(id as char),2)=(select distinct s,s from ambiguous where id=2 limit 1);
+➤ id[4,32,0]  𝄀
+1
 select (select e from ambiguous order by id limit 1 offset 1)+0 as ordered_num,
 (select distinct s from ambiguous where id=1)+0 as distinct_set_num,
 (select s from ambiguous where id=1 group by s)+0 as grouped_set_num,

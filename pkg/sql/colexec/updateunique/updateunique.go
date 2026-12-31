@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -35,6 +36,8 @@ import (
 // key can match multiple stored rows. Both include participating owners.
 type Key struct {
 	Original, Current, Proposed, SnapshotHit int
+	WarningName                              string
+	WarningTypes                             []plan.Type
 }
 
 // Value identifies one current/proposed value pair selected by admission.
@@ -67,6 +70,7 @@ type UpdateUnique struct {
 	RowID, Active      int
 	KeepLast           bool
 	MatchStart         int
+	WarningOrdinal     int32
 	Keys               []Key
 	Values             []Value
 	Checks             []Check
@@ -542,7 +546,7 @@ func (op *UpdateUnique) decideBatch(proc *process.Process, bat *batch.Batch) err
 				}
 			}
 			var err error
-			accepted, err = acceptUpdateKeys(proc.Mp(), candidates)
+			accepted, err = op.acceptKeys(proc, candidates, bat, row)
 			if err != nil {
 				return err
 			}
@@ -552,6 +556,18 @@ func (op *UpdateUnique) decideBatch(proc *process.Process, bat *batch.Batch) err
 		}
 	}
 	return op.validateChecks(proc, bat, op.ctr.decisions, offset)
+}
+
+func (op *UpdateUnique) acceptKeys(proc *process.Process, candidates []updateKeyCandidate, bat *batch.Batch, row int) (bool, error) {
+	warnings := proc.GetWarningDiagnosticBatch()
+	if warnings == nil || proc.Base == nil || !proc.GetStmtProfile().GetStatementIgnore() {
+		return acceptUpdateKeys(proc.Mp(), candidates)
+	}
+	return acceptUpdateKeysWithWarning(proc.Mp(), candidates, func(i int) {
+		key := op.Keys[i]
+		candidate := candidates[i]
+		colexec.RecordDuplicateWarning(warnings, candidate.proposed, candidate.row, key.WarningName, key.WarningTypes, colexec.WarningRowOrdinal(bat, row, op.WarningOrdinal)...)
+	})
 }
 
 func (op *UpdateUnique) validateChecks(proc *process.Process, bat *batch.Batch, accepted *vector.Vector, offset int) error {
@@ -656,7 +672,7 @@ func (op *UpdateUnique) admitInserts(proc *process.Process, bat *batch.Batch) (*
 		for i := range candidates {
 			candidates[i].row = row
 		}
-		ok, err := acceptUpdateKeys(proc.Mp(), candidates)
+		ok, err := op.acceptKeys(proc, candidates, bat, row)
 		if err != nil {
 			return nil, err
 		}

@@ -206,3 +206,13 @@ func newTestListColumnsOption(
 		),
 	)
 }
+
+func TestListPartitionRegexpBoundReplay(t *testing.T) {
+	stmt := getCreateTableStatement(t, "create table t(a int) partition by list(a) (partition p0 values in (case when 'a' regexp 'a' then 1 else 2 end))")
+	defer stmt.Free()
+	s := getExpr(stmt.PartitionOption.Partitions[0])
+	require.NotContains(t, s, "reg_match")
+	replay := getCreateTableStatement(t, "create table t(a int) partition by list(a) (partition p0 "+s+")")
+	defer replay.Free()
+	require.Equal(t, s, getExpr(replay.PartitionOption.Partitions[0]))
+}

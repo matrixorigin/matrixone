@@ -1068,3 +1068,18 @@ func TestFoundRowsRequestBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestSetUserVariableBareColumn37004(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 37004)
+	scalarSQL(t, ses, wire, "set @a=9")
+	for _, sql := range []string{"set @b=badcol", "set @a=5,@b=badcol", "set @b=`badcol`"} {
+		_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadFieldError), "%s: %v", sql, err)
+		requireScalarText(t, scalarSQL(t, ses, wire, "select @a=9 and @b is null"), "1")
+	}
+	scalarSQL(t, ses, wire, "set @a=5,@b='badcol'")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @a=5 and @b='badcol'"), "1")
+	scalarSQL(t, ses, wire, "set character_set_results=utf8mb4")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @@character_set_results"), "utf8mb4")
+}

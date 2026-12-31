@@ -65,6 +65,39 @@ func collectVisibleObjectMarkers(list *ObjectList) []byte {
 	return markers
 }
 
+func TestObjectListIndependentFirstWrites(t *testing.T) {
+	untouched := NewObjectList(true)
+	lists := make([]*ObjectList, 16)
+	for i := range lists {
+		lists[i] = NewObjectList(false)
+		require.Nil(t, lists[i].objectID_index)
+		require.Same(t, untouched.loadTrees(), lists[i].loadTrees())
+	}
+	old := lists[0].loadTree().Iter()
+	defer old.Release()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, list := range lists {
+		entry := makeObjectListOrderTestEntry(byte(i+1), ObjectListGroupAppendableCreate, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			list.Set(entry)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	require.False(t, old.First())
+	require.Empty(t, collectVisibleObjectMarkers(untouched))
+	require.Zero(t, untouched.loadTree().Len())
+	for i, list := range lists {
+		require.Len(t, list.objectID_index, 1)
+		require.Equal(t, 1, list.loadTree().Len())
+		require.Equal(t, []byte{byte(i + 1)}, collectVisibleObjectMarkers(list))
+	}
+}
+
 func TestObjectListOrder(t *testing.T) {
 	list := NewObjectList(false)
 	entries := []*ObjectEntry{

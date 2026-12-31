@@ -238,5 +238,5 @@ func replayAccountPublication(ctx context.Context, sid string, bh BackgroundExec
 
 	stmt := publicationStatementForReplay(&replay)
 	defer stmt.Free()
-	return createPublicationWithTableSelection(ctx, bh, stmt, allTables, true, nil)
+	return createPublicationWithTableSelection(ctx, bh, stmt, allTables, publicationRestoreAccount, nil)
 }
