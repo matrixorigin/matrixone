@@ -1156,33 +1156,20 @@ func (b cdcSQLBuilder) ISCPLogAdvanceWatermarkSQL(
 	jobName string,
 	jobID uint64,
 	newWatermark types.TS,
-	nextLSN uint64,
-	jobStage int8,
-	jobState int8,
 	expectPrevLSN uint64,
 ) string {
+	const lsn = "JSON_EXTRACT(job_status, '$.LSN')"
+	matches := fmt.Sprintf("%s = '%d'", lsn, expectPrevLSN)
+	// Legacy status objects without an LSN decode to zero in JobStatus.
+	if expectPrevLSN == 0 {
+		matches = "(" + matches + " OR " + lsn + " IS NULL)"
+	}
 	return fmt.Sprintf(
-		"UPDATE mo_catalog.mo_iscp_log SET "+
-			"job_state = %d, "+
-			"watermark = '%s', "+
-			"job_status = JSON_SET(job_status, '$.LSN', %d, '$.Stage', "+
-			"GREATEST(CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(job_status, '$.Stage')), '0') AS SIGNED), %d)) "+
-			"WHERE account_id = %d "+
-			"AND table_id = %d "+
-			"AND job_name = '%s'"+
-			"AND job_id = %d "+
-			"AND drop_at IS NULL AND job_state = %d "+
-			"AND JSON_EXTRACT(job_status, '$.LSN') = '%d'",
-		jobState,
-		newWatermark.ToString(),
-		nextLSN,
-		jobStage,
-		accountID,
-		tableID,
-		escapeSQLString(jobName),
-		jobID,
-		iscpmeta.StateCompleted,
-		expectPrevLSN,
+		"UPDATE mo_catalog.mo_iscp_log SET watermark = '%s', job_status = JSON_SET(job_status, '$.LSN', %d) "+
+			"WHERE account_id = %d AND table_id = %d AND job_name = '%s' AND job_id = %d "+
+			"AND job_state = %d AND drop_at IS NULL AND %s",
+		newWatermark.ToString(), expectPrevLSN+1, accountID, tableID, escapeSQLString(jobName), jobID,
+		iscpmeta.StateCompleted, matches,
 	)
 }
 

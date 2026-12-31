@@ -412,7 +412,7 @@ var (
 
 	// FSDiskCacheDownloadReadCounter counts the reads of objects being downloaded to the
 	// disk cache, by how each was served: from bytes already written, after waiting
-	// for them, or by a read of its own after the download stopped without them.
+	// for them, or by a read of its own after the download stopped or the wait expired.
 	FSDiskCacheDownloadReadCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "mo",
@@ -420,9 +420,10 @@ var (
 			Name:      "disk_cache_download_read_total",
 			Help:      "Total number of reads of objects being downloaded to the disk cache, by outcome",
 		}, []string{"type"})
-	FSDiskCacheDownloadReadWrittenCounter = FSDiskCacheDownloadReadCounter.WithLabelValues("written")
-	FSDiskCacheDownloadReadWaitedCounter  = FSDiskCacheDownloadReadCounter.WithLabelValues("waited")
-	FSDiskCacheDownloadReadStoppedCounter = FSDiskCacheDownloadReadCounter.WithLabelValues("stopped")
+	FSDiskCacheDownloadReadWrittenCounter  = FSDiskCacheDownloadReadCounter.WithLabelValues("written")
+	FSDiskCacheDownloadReadWaitedCounter   = FSDiskCacheDownloadReadCounter.WithLabelValues("waited")
+	FSDiskCacheDownloadReadStoppedCounter  = FSDiskCacheDownloadReadCounter.WithLabelValues("stopped")
+	FSDiskCacheDownloadReadTimedOutCounter = FSDiskCacheDownloadReadCounter.WithLabelValues("timed-out")
 
 	// FSPrefetchReadCounter counts the reads that download whole objects themselves: no
 	// prefetch had the object, or a prefetch worker took it and had not started its
