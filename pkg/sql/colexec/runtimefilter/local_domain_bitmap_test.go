@@ -811,6 +811,7 @@ func TestLocalDomainProbeSize(t *testing.T) {
 func TestLocalDomainPreferSelected(t *testing.T) {
 	const n = 1027 // both limits round down
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	for _, tc := range []struct {
 		name              string
 		bytes, run, limit int
@@ -838,6 +839,46 @@ func TestLocalDomainPreferSelected(t *testing.T) {
 			defer keys.Free(mp)
 			require.True(t, probe.PreferSelected(keys, tc.limit))
 			require.False(t, probe.PreferSelected(keys, tc.limit+1))
+		})
+	}
+}
+
+func TestLocalDomainPreferSelectedBorrowedNulls(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	bloom, ok := bloomfilter.NewBlockedFilter(1 << 20)
+	require.True(t, ok)
+	defer bloom.Free()
+	require.EqualValues(t, 2<<20, bloom.Bytes())
+	probe := &LocalDomainProbe{bloom: bloom, bloomForGood: true}
+
+	// A NULL beyond the sample still gives the reader a full read-only bitmap.
+	const n = 8192
+	for _, runs := range []int{512, 513} {
+		t.Run(fmt.Sprint(runs), func(t *testing.T) {
+			input := make([]int64, n)
+			for i := range input {
+				input[i] = int64(i / 2)
+			}
+			if runs == 513 {
+				input[1023]++
+			}
+			src := testutil.MakeInt64Vector(input, []uint64{n - 1}, mp)
+			defer src.Free(mp)
+			data, err := src.MarshalBinary()
+			require.NoError(t, err)
+			var keys vector.Vector
+			require.NoError(t, keys.UnmarshalBinary(data))
+			defer keys.Free(mp)
+			require.True(t, keys.IsReadOnly())
+			require.True(t, keys.IsNull(n-1))
+
+			var selected bool
+			allocs := testing.AllocsPerRun(100, func() {
+				selected = probe.PreferSelected(&keys, n/4+1)
+			})
+			require.Equal(t, runs == 513, selected)
+			require.Zero(t, allocs)
 		})
 	}
 }
