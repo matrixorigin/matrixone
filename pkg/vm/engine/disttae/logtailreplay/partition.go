@@ -82,14 +82,15 @@ type TruncateCollector struct {
 	mu    sync.Mutex
 }
 
-// TruncateBatchSize bounds the number of partition records in one GC log entry.
-const TruncateBatchSize = 100
-
-// NewTruncateCollector creates a new TruncateCollector.
 func NewTruncateCollector() *TruncateCollector {
-	return &TruncateCollector{
-		infos: make([]TruncateInfo, 0, TruncateBatchSize),
-	}
+	return new(TruncateCollector)
+}
+
+// Reset reuses the current GC pass's buffer after all readers have finished.
+func (c *TruncateCollector) Reset() {
+	c.mu.Lock()
+	c.infos = c.infos[:0]
+	c.mu.Unlock()
 }
 
 // Add adds a truncate info to the collector
@@ -99,21 +100,11 @@ func (c *TruncateCollector) Add(info TruncateInfo) {
 	c.infos = append(c.infos, info)
 }
 
-// GetAll returns all collected truncate infos
+// GetAll returns a view valid until Reset.
 func (c *TruncateCollector) GetAll() []TruncateInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.infos
-}
-
-func (c *TruncateCollector) MarshalLogArray(enc zapcore.ArrayEncoder) error {
-	infos := c.GetAll()
-	for i := range infos {
-		if err := enc.AppendArray(&infos[i]); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func NewPartition(

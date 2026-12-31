@@ -217,10 +217,10 @@ func TestTruncateLogRows(t *testing.T) {
 	row := infos[0]
 	require.NotEqual(t, row.PrevState, row.NewState)
 	enc := zapcore.NewMapObjectEncoder()
-	require.NoError(t, enc.AddArray("items", collector))
-	require.Equal(t, []any{[]any{
+	require.NoError(t, enc.AddArray("row", &row))
+	require.Equal(t, []any{
 		ids[1], p.TableInfo.Name, row.PrevState, row.NewState, int64(row.Duration), start.ToString(),
-	}}, enc.Fields["items"])
+	}, enc.Fields["row"])
 }
 
 func TestPartitionTruncatePreservesPublishedSnapshots(t *testing.T) {

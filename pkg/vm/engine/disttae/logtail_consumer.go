@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/address"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	taeLogtail "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail/service"
@@ -1421,13 +1422,15 @@ func (c *PushClient) doGCPartitionState(ctx context.Context, e *Engine) {
 	start := time.Now()
 	parts := e.partitionsForGC()
 	ts := types.BuildTS(time.Now().Add(-gcPartitionStateTimer).UnixNano(), 0)
-	report := logutil.GetGlobalLogger().Core().Enabled(zap.InfoLevel)
+	logger := logutil.GetGlobalLogger()
+	var collector *logtailreplay.TruncateCollector
+	var maxBytes int
+	if logger.Core().Enabled(zap.InfoLevel) {
+		collector = logtailreplay.NewTruncateCollector()
+		maxBytes = motrace.GetTracerProvider().MaxLogMessageSize
+	}
 	failed, published := 0, 0
-	for group := range slices.Chunk(parts, logtailreplay.TruncateBatchSize) {
-		var collector *logtailreplay.TruncateCollector
-		if report {
-			collector = logtailreplay.NewTruncateCollector()
-		}
+	for group := range slices.Chunk(parts, truncateBatchSize) {
 		for _, item := range group {
 			if err := item.part.Truncate(ctx, item.ids, ts, collector); err != nil {
 				// A cancelled GC can fail every remaining partition.
@@ -1439,16 +1442,13 @@ func (c *PushClient) doGCPartitionState(ctx context.Context, e *Engine) {
 			}
 		}
 		if collector != nil {
-			count := len(collector.GetAll())
-			if count > 0 {
-				published += count
-				logutil.Info("partition.state.truncate", zap.Int("count", count),
-					zap.String("columns", "ID,Name,PrevState,NewState,DurationNs,NewStart"),
-					zap.Array("items", collector))
-			}
+			rows := collector.GetAll()
+			published += len(rows)
+			logTruncations(logger, rows, maxBytes)
+			collector.Reset()
 		}
 	}
-	if report {
+	if collector != nil {
 		logutil.Info("partition.state.gc", zap.String("cutoff", ts.ToString()),
 			zap.Int("partitions", len(parts)), zap.Int("published", published),
 			zap.Int("pending", len(parts)-published-failed), zap.Int("failed", failed),
