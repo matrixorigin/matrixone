@@ -9480,12 +9480,8 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_varchar, types.T_int64, types.T_date},
 				retType: func(parameters []types.Type) types.Type {
-					// Return DATETIME type to match MySQL behavior
-					// MySQL behavior: DATE input + date unit → DATE output, DATE input + time unit → DATETIME output
-					// Since retType cannot know the runtime unit at compile time, return DATETIME conservatively
-					// At runtime, TimestampAddDate will use TempSetType appropriately:
-					// - For time units: DATETIME with scale 0 (HOUR/MINUTE/SECOND) or 6 (MICROSECOND)
-					// - For date units: DATETIME with scale 0, but formatted as DATE when time is 00:00:00
+					// A dynamic unit can promote a DATE input to DATETIME.
+					// TimestampAddDate narrows calendar-only batches to DATE.
 					return types.T_datetime.ToType()
 				},
 				newOp: func() executeLogicOfOverload {

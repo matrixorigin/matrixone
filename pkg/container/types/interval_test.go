@@ -21,66 +21,28 @@ import (
 )
 
 func TestIntervalType(t *testing.T) {
-	var it IntervalType
-	var err error
-	it, err = IntervalTypeOf("Microsecond")
-	require.Equal(t, it, MicroSecond, "type failed, us")
-	require.Equal(t, err, nil, "type failed, us")
-
-	it, err = IntervalTypeOf("second")
-	require.Equal(t, it, Second, "type failed, s")
-	require.Equal(t, err, nil, "type failed, s")
-
-	it, err = IntervalTypeOf("MiNuTe")
-	require.Equal(t, it, Minute, "type failed, m")
-	require.Equal(t, err, nil, "type failed, m")
-
-	it, err = IntervalTypeOf("HOUR")
-	require.Equal(t, it, Hour, "type failed, h")
-	require.Equal(t, err, nil, "type failed, h")
-
-	it, err = IntervalTypeOf("daY")
-	require.Equal(t, it, Day, "type failed, d")
-	require.Equal(t, err, nil, "type failed, d")
-
-	it, err = IntervalTypeOf("month")
-	require.Equal(t, it, Month, "type failed, mn")
-	require.Equal(t, err, nil, "type failed, mn")
-
-	it, err = IntervalTypeOf("quarter")
-	require.Equal(t, it, Quarter, "type failed, q")
-	require.Equal(t, err, nil, "type failed, q")
-
-	it, err = IntervalTypeOf("year")
-	require.Equal(t, it, Year, "type failed, y")
-	require.Equal(t, err, nil, "type failed, y")
-
-	it, err = IntervalTypeOf("Second_Microsecond")
-	require.Equal(t, it, Second_MicroSecond, "type failed, s_us")
-	require.Equal(t, err, nil, "type failed, s_us")
-
-	it, err = IntervalTypeOf("Hour_Minute")
-	require.Equal(t, it, Hour_Minute, "type failed, h_m")
-	require.Equal(t, err, nil, "type failed, h_m")
-
-	_, err = IntervalTypeOf("Invalid_interval_type")
-	require.NotEqual(t, err, nil, "type failed, invalid_internal_type")
-
-	_, err = IntervalTypeOf("IntervalTypeMax")
-	require.NotEqual(t, err, nil, "type failed, invalid_internal_type")
-
-	_, err = IntervalTypeOf("YEAR_DAY")
-	require.NotEqual(t, err, nil, "type failed, y_d")
-
-	// Parser should resolve this
-	_, err = IntervalTypeOf("DAYS")
-	require.NotEqual(t, err, nil, "type failed, days")
-
-	_, err = IntervalTypeOf("hour__second")
-	require.NotEqual(t, err, nil, "type failed, h__s")
-
-	_, err = IntervalTypeOf("day minute")
-	require.NotEqual(t, err, nil, "type failed, d m")
+	for _, tc := range []struct {
+		name string
+		want IntervalType
+	}{
+		{"Microsecond", MicroSecond}, {"second", Second}, {"MiNuTe", Minute},
+		{"HOUR", Hour}, {"daY", Day}, {"week", Week}, {"month", Month},
+		{"quarter", Quarter}, {"year", Year}, {"Second_Microsecond", Second_MicroSecond},
+		{"minute_microsecond", Minute_MicroSecond}, {"minute_second", Minute_Second},
+		{"hour_microsecond", Hour_MicroSecond}, {"hour_second", Hour_Second},
+		{"Hour_Minute", Hour_Minute}, {"day_microsecond", Day_MicroSecond},
+		{"day_second", Day_Second}, {"day_minute", Day_Minute},
+		{"day_hour", Day_Hour}, {"year_month", Year_Month},
+	} {
+		got, err := IntervalTypeOf(tc.name)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, tc.want, got, tc.name)
+	}
+	for _, name := range []string{"Invalid_interval_type", "IntervalTypeMax", "YEAR_DAY", "DAYS", "hour__second", "day minute", ""} {
+		got, err := IntervalTypeOf(name)
+		require.ErrorContains(t, err, "invalid interval type '"+name+"'")
+		require.Equal(t, IntervalTypeMax, got)
+	}
 }
 
 func TestConv(t *testing.T) {
