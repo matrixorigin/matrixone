@@ -112,8 +112,20 @@ prepare wait_reb_one from @wait_reb_one_sql;
 execute wait_reb_one;
 deallocate prepare wait_reb_one;
 select id from reb_one where id = 1;
+set @reb_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'reb_one');
+set @old_job = (select job_id from mo_catalog.mo_iscp_log where table_id = @reb_id and job_name = 'index_ftidx' and drop_at is null);
 alter table reb_one alter reindex ftidx fulltext2 force_sync;
 select id from reb_one where id = 1;
 select count(*) from reb_one where match(body) against('single');
+
+-- #36842: the replacement job must publish new tail rows after REBUILD.
+select count(*) as active_successor from mo_catalog.mo_iscp_log where table_id = @reb_id and job_name = 'index_ftidx' and job_id = @old_job + 1 and drop_at is null;
+update reb_one set body = 'successor' where id = 1;
+set @wait_successor_sql = concat('select count(*) > 0 as successor_ready from `', database(), '`.`', @reb_one_ft2, '` where index_id = ''cdc_tail'' and tag = 1');
+prepare wait_successor from @wait_successor_sql;
+-- @wait_expect(2, 120)
+execute wait_successor;
+deallocate prepare wait_successor;
+select count(*) from reb_one where match(body) against('successor');
 
 drop database ft2_bugfix;
