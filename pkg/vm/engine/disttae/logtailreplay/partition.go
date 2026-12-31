@@ -268,18 +268,19 @@ func (p *Partition) Truncate(
 		return nil
 	}
 
-	state := curState.Copy()
+	// Keep publishing a new revision even when nothing expires. Truncation
+	// copies only the indexes it changes. Other writers use a full Copy.
+	state := *curState
+	state.checkpoints = nil
 
 	var inst time.Time
 	if collector != nil {
 		inst = time.Now()
 	}
-	if updated := state.truncate(ids, ts); !updated {
-		return
-	}
+	state.truncate(ids, ts)
 	state.RecordContentChange(ts)
 
-	if !p.state.CompareAndSwap(curState, state) {
+	if !p.state.CompareAndSwap(curState, &state) {
 		panic("concurrent mutation")
 	}
 
@@ -288,7 +289,7 @@ func (p *Partition) Truncate(
 			ID:        p.TableInfo.ID,
 			Name:      p.TableInfo.Name,
 			PrevState: fmt.Sprintf("%p", curState),
-			NewState:  fmt.Sprintf("%p", state),
+			NewState:  fmt.Sprintf("%p", &state),
 			Duration:  time.Since(inst),
 			NewStart:  state.start.ToString(),
 		})

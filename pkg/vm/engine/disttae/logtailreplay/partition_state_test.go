@@ -87,6 +87,11 @@ func TestTruncate(t *testing.T) {
 
 	partition.truncate([2]uint64{0, 0}, types.BuildTS(4, 0))
 	assert.Equal(t, 1, partition.dataObjectTSIndex.Len())
+
+	// The inclusive upper bound also applies when Next cannot advance.
+	addObject(partition, types.BuildTS(5, 0), types.MaxTs())
+	partition.truncate([2]uint64{0, 0}, types.MaxTs())
+	assert.Equal(t, 1, partition.dataObjectTSIndex.Len())
 }
 
 func addObject(p *PartitionState, create, delete types.TS) {

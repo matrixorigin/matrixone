@@ -161,3 +161,49 @@ func TestPartitionTruncateWithPendingCheckpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestPartitionTruncatePreservesPublishedSnapshots(t *testing.T) {
+	p := NewPartition("", nil, 0, 1, 42, nil)
+	ids := [2]uint64{1, 42}
+	created, dropped := types.BuildTS(1, 0), types.BuildTS(3, 0)
+	s, publish := p.MutateState()
+	s.UpdateDuration(created, types.MaxTs())
+	addObject(s, created, dropped)
+	id := objectio.NewObjectid()
+	tomb := objectio.ObjectEntry{
+		ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, true, false),
+		CreateTime:  created, DeleteTime: dropped,
+	}
+	s.tombstoneObjectsNameIndex.Set(tomb)
+	s.tombstoneObjectDTSIndex.Set(tomb)
+	publish()
+
+	// Readers can retain either snapshot through a later GC and logtail.
+	before := p.Snapshot()
+	require.NoError(t, p.Truncate(t.Context(), ids, created, nil))
+	quiet := p.Snapshot()
+	require.NoError(t, p.Truncate(t.Context(), ids, dropped, nil))
+	after := p.Snapshot()
+	s, publish = p.MutateState()
+	s.rows.Set(&RowEntry{Time: dropped.Next()})
+	publish()
+
+	for i, snapshot := range []*PartitionState{before, quiet, after} {
+		version, _ := snapshot.ContentVersion()
+		require.Equal(t, uint64(i), version)
+		require.Zero(t, snapshot.rows.Len())
+	}
+	for _, snapshot := range []*PartitionState{before, quiet} {
+		require.Equal(t, created, snapshot.GetStart())
+		require.Equal(t, 2, snapshot.dataObjectTSIndex.Len())
+		require.Equal(t, 1, snapshot.dataObjectsNameIndex.Len())
+		require.Equal(t, 1, snapshot.tombstoneObjectsNameIndex.Len())
+		require.Equal(t, 1, snapshot.tombstoneObjectDTSIndex.Len())
+	}
+	require.Equal(t, dropped.Next(), after.GetStart())
+	require.Zero(t, after.dataObjectTSIndex.Len())
+	require.Zero(t, after.dataObjectsNameIndex.Len())
+	require.Zero(t, after.tombstoneObjectsNameIndex.Len())
+	require.Zero(t, after.tombstoneObjectDTSIndex.Len())
+	require.Equal(t, 1, p.Snapshot().rows.Len())
+}
