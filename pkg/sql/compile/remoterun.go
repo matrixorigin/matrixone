@@ -711,6 +711,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			RuntimeFilterSpec:  t.RuntimeFilterSpec,
 		}
 	case *preinsert.PreInsert:
+		if t.ValidatePartition {
+			return ctxId, nil, moerr.NewInternalErrorNoCtx("partition validation must run on the transaction coordinator")
+		}
 		if size := t.TableDef.GetAutoIdCache(); size != 0 {
 			if proc == nil {
 				return ctxId, nil, moerr.NewNotSupportedNoCtx("AUTO_ID_CACHE remote execution requires a process")
@@ -930,6 +933,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 		in.ProjectionGroupingFlags = t.GroupingFlags
 		in.ProjectionGroupingSetCount = int32(t.GroupingSetCount)
 	case *filter.Filter:
+		if t.OnRowsRemoved != nil {
+			return -1, nil, moerr.NewInternalError(proc.Ctx, "row-counting filter must run on the coordinator")
+		}
 		in.Filters = t.FilterExprs
 		in.RuntimeFilters = t.RuntimeFilterExprs
 		in.FilterIsAssert = t.IsAssert

@@ -67,6 +67,43 @@ SELECT REGEXP_INSTR('abc', 'a*', 1, 2, 0) AS after_nonempty,
        HEX(REGEXP_REPLACE('abc', 'a*', 'X', 1, 0)) AS replace_zero_width,
        HEX(REGEXP_REPLACE('', '^$', 'X')) AS empty_subject;
 
+# SUBSTR and REPLACE can search from the boundary after the last character.
+SELECT REGEXP_SUBSTR('ab', '.', 2) AS ascii_last,
+       REGEXP_REPLACE('ab', '.', 'X', 2) AS ascii_last_replaced,
+       REGEXP_SUBSTR('你好', '.', 2) AS text_last,
+       REGEXP_REPLACE('你好', '.', 'X', 2) AS text_last_replaced;
+SELECT REGEXP_SUBSTR('ab', '.', 3) IS NULL AS ascii_end_no_match,
+       REGEXP_REPLACE('ab', '.', 'X', 3) AS ascii_end_unchanged,
+       REGEXP_SUBSTR('你好', '.', 3) IS NULL AS text_end_no_match,
+       REGEXP_REPLACE('你好', '.', 'X', 3) AS text_end_unchanged;
+SELECT CHAR_LENGTH(REGEXP_SUBSTR('ab', '$', 3)) AS end_match_length,
+       REGEXP_SUBSTR('ab', '^', 3) IS NULL AS no_new_start_anchor,
+       REGEXP_REPLACE('ab', '$', 'X', 3, 0) AS end_appended_once,
+       REGEXP_REPLACE('ab', '^', 'X', 3) AS start_anchor_keeps_subject;
+SELECT CHAR_LENGTH(REGEXP_SUBSTR('ab', '(?<=b)$', 3)) AS lookbehind_length,
+       REGEXP_REPLACE('ab', '(?<=b)$', '<$0>', 3) AS lookbehind_template,
+       REGEXP_REPLACE('ab', '(?<=b)$', 'X', 3, 2) AS no_second_match;
+SELECT REGEXP_SUBSTR('你好', '.', 4);
+SELECT REGEXP_REPLACE('你好', '.', 'X', 4);
+SELECT REGEXP_INSTR('ab', '.', 2, 1, 1) AS return_end_position;
+SELECT REGEXP_INSTR('ab', '$', 3);
+
+# Rebinding a search position after an error must allow reuse of the statement.
+PREPARE regexp_end_position FROM
+    'SELECT REGEXP_SUBSTR(''ab'', ''.'', ?) AS matched_text, REGEXP_REPLACE(''ab'', ''.'', ''X'', ?) AS replaced_text';
+SET @regexp_end_pos = 2;
+EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
+SET @regexp_end_pos = 3;
+EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
+SET @regexp_end_pos = NULL;
+EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
+SET @regexp_end_pos = 4;
+EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
+SET @regexp_end_pos = 2;
+EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
+DEALLOCATE PREPARE regexp_end_position;
+SET @regexp_end_pos = NULL;
+
 # A trailing \Q quotes through pattern end; position wrappers must not
 # accidentally quote the wrapper's generated capture boundary.
 SELECT REGEXP_REPLACE('a.a.', '(a)\\Q.', '$1', 1, 0) AS quoted_all,

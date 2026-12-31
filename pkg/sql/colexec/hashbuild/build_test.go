@@ -44,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -845,6 +846,174 @@ func TestHashBuildRuntimeFilterLimitFailsOpenWithoutLosingJoinKeys(
 	tc.marg.Reset(tc.proc, false, nil)
 	tc.proc.Free()
 	require.Zero(t, tc.proc.Mp().CurrNB())
+}
+
+func TestHashBuildRuntimeFilterReuseSkipsNullGroups(t *testing.T) {
+	type generation struct {
+		name   string
+		keys   []int32
+		nulls  []uint64
+		filter []int32
+	}
+
+	distinct := make([]int32, hashmap.UnitLimit)
+	for i := range distinct {
+		distinct[i] = int32(i + 1)
+	}
+	acrossUnits := make([]int32, hashmap.UnitLimit+2)
+	for i := range acrossUnits {
+		acrossUnits[i] = 2
+	}
+	acrossUnits[0], acrossUnits[hashmap.UnitLimit], acrossUnits[hashmap.UnitLimit+1] = -1, -1, 9
+
+	first := generation{name: "first", keys: []int32{2, 9}, filter: []int32{2, 9}}
+	leading := generation{name: "leading null", keys: []int32{2, 9}, nulls: []uint64{0}, filter: []int32{9}}
+	for _, scenario := range []struct {
+		name        string
+		typ         types.Type
+		generations []generation
+	}{
+		{"reuse", types.T_int32.ToType(), []generation{
+			first, leading,
+			{name: "repeat leading null", keys: leading.keys, nulls: leading.nulls, filter: leading.filter},
+			{name: "restore", keys: first.keys, filter: first.filter},
+		}},
+		{"fresh leading null", types.T_int32.ToType(), []generation{leading}},
+		{"all null and recover", types.T_int32.ToType(), []generation{
+			first,
+			{name: "all null", keys: []int32{2, 9}, nulls: []uint64{0, 1}},
+			{name: "duplicate after null", keys: []int32{7, 7}, filter: []int32{7}},
+		}},
+		{"middle and trailing nulls", types.T_int32.ToType(), []generation{
+			{name: "distinct", keys: []int32{2, 9, 5, 6}, filter: []int32{2, 9, 5, 6}},
+			{name: "middle null", keys: []int32{2, 9, 5, 5}, nulls: []uint64{1}, filter: []int32{2, 5}},
+			{name: "restore distinct", keys: []int32{2, 9, 5, 6}, filter: []int32{2, 9, 5, 6}},
+			{name: "trailing null", keys: []int32{2, 5, 5, 6}, nulls: []uint64{3}, filter: []int32{2, 5}},
+		}},
+		{"varchar reuse", types.T_varchar.ToType(), []generation{first, leading}},
+		{"unit boundary", types.T_int32.ToType(), []generation{
+			{name: "distinct first unit", keys: distinct, filter: distinct},
+			{name: "null in each unit", keys: acrossUnits, nulls: []uint64{0, hashmap.UnitLimit}, filter: []int32{2, 9}},
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			typ := scenario.typ
+			tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+			pool := tc.proc.Mp()
+			t.Cleanup(func() {
+				tc.arg.Free(tc.proc, false, nil)
+				tc.proc.Free()
+				require.Zero(t, pool.CurrNB())
+			})
+			tc.arg.NeedBatches = true
+			tc.arg.NeedAllocateSels = true
+			tc.arg.RuntimeFilterSpec = rawRuntimeFilterSpec(tc.arg.JoinMapTag+1, 2*hashmap.UnitLimit, typ)
+
+			stringKeys := func(keys []int32) []string {
+				result := make([]string, len(keys))
+				for i, key := range keys {
+					result[i] = fmt.Sprint(key)
+				}
+				return result
+			}
+			makeKeys := func(keys []int32, nulls []uint64) *vector.Vector {
+				if typ.Oid == types.T_varchar {
+					return testutil.MakeVarcharVector(stringKeys(keys), nulls, pool)
+				}
+				return testutil.MakeInt32Vector(keys, nulls, pool)
+			}
+
+			var cached hashmap.Iterator
+			for _, run := range scenario.generations {
+				t.Run(run.name, func(t *testing.T) {
+					board := tc.proc.GetMessageBoard()
+					board.BeforeRunonce()
+					defer func() { tc.proc.SetMessageBoard(board.Reset()) }()
+					input := batch.NewWithSize(1)
+					input.Vecs[0] = makeKeys(run.keys, run.nulls)
+					input.SetRowCount(len(run.keys))
+					mock := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+					defer mock.Free(tc.proc, false, nil)
+					tc.arg.SetChildren([]vm.Operator{mock})
+					defer tc.arg.Reset(tc.proc, false, nil)
+					require.NoError(t, tc.arg.Prepare(tc.proc))
+					result, err := vm.Exec(tc.arg, tc.proc)
+					require.NoError(t, err)
+					require.Equal(t, vm.ExecStop, result.Status)
+
+					builder := &tc.arg.ctr.hashmapBuilder
+					iter := builder.cachedIntIterator
+					if typ.Oid == types.T_varchar {
+						iter = builder.cachedStrIterator
+					}
+					require.NotNil(t, iter)
+					if cached != nil {
+						require.Same(t, cached, iter)
+					}
+					cached = iter
+
+					// Verify the actual hash table independently of the optional filter.
+					receiver := message.NewMessageReceiver([]int32{tc.arg.JoinMapTag}, message.AddrBroadCastOnCurrentCN(), board)
+					msgs, done, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
+					require.NoError(t, err)
+					require.False(t, done)
+					require.Len(t, msgs, 1)
+					join := msgs[0].(message.JoinMapMsg).Result
+					require.True(t, join.IsSuccess())
+					joinMap := join.JoinMap()
+					require.NotNil(t, joinMap)
+					defer joinMap.Free()
+					require.Equal(t, int64(len(run.keys)), joinMap.GetRowCount())
+					require.Equal(t, uint64(len(run.filter)), joinMap.GetGroupCount())
+					if len(run.filter) > 0 {
+						key := run.filter[len(run.filter)-1]
+						probe := makeKeys([]int32{key}, nil)
+						defer probe.Free(pool)
+						probeIterator := joinMap.NewIterator()
+						defer hashmap.IteratorClearOwner(probeIterator)
+						groups, weights, err := probeIterator.Find(0, 1, []*vector.Vector{probe})
+						require.NoError(t, err)
+						require.Equal(t, []int64{1}, weights)
+						require.NotZero(t, groups[0])
+						var rows []int32
+						for i, value := range run.keys {
+							if value == key && !input.Vecs[0].GetNulls().Contains(uint64(i)) {
+								rows = append(rows, int32(i))
+							}
+						}
+						if joinMap.HashOnUnique() {
+							require.Equal(t, []int32{int32(groups[0] - 1)}, rows)
+						} else {
+							require.Equal(t, rows, joinMap.GetSels(groups[0]-1))
+						}
+					}
+
+					receiver = message.NewMessageReceiver([]int32{tc.arg.RuntimeFilterSpec.Tag}, message.AddrBroadCastOnCurrentCN(), board)
+					msgs, done, err = receiver.ReceiveMessage(false, tc.proc.Ctx)
+					require.NoError(t, err)
+					require.False(t, done)
+					require.Len(t, msgs, 1)
+					filter := msgs[0].(message.RuntimeFilterMessage)
+					if len(run.filter) == 0 {
+						require.Equal(t, int32(message.RuntimeFilter_DROP), filter.Typ)
+						require.Zero(t, filter.Card)
+						require.Empty(t, filter.Data)
+						return
+					}
+					require.Equal(t, int32(message.RuntimeFilter_IN), filter.Typ)
+					keys := vector.NewVec(types.T_any.ToType(), pool)
+					defer keys.Free(pool)
+					require.NoError(t, keys.UnmarshalBinary(filter.Data))
+					assert.Equal(t, int32(len(run.filter)), filter.Card)
+					if typ.Oid == types.T_varchar {
+						assert.ElementsMatch(t, stringKeys(run.filter), vector.InefficientMustStrCol(keys))
+					} else {
+						assert.ElementsMatch(t, run.filter, vector.MustFixedColNoTypeCheck[int32](keys))
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestRuntimeFilterDeduplicatesFanoutBeforeApplyingLimit(t *testing.T) {

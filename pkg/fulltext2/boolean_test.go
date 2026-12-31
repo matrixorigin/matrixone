@@ -147,7 +147,8 @@ func TestBooleanGroupsLoaded(t *testing.T) {
 
 // TestScanBoolean checks the top-level clause scanner directly.
 func TestScanBoolean(t *testing.T) {
-	got := scanBoolean(`+quick -"lazy dog" fox*`)
+	got, err := scanBoolean(`+quick -"lazy dog" fox*`)
+	require.NoError(t, err)
 	require.Len(t, got, 3)
 	require.Equal(t, rawClause{prefix: '+', text: "quick"}, got[0])
 	require.Equal(t, rawClause{prefix: '-', quoted: true, text: "lazy dog"}, got[1])
@@ -156,7 +157,8 @@ func TestScanBoolean(t *testing.T) {
 
 // TestScanBooleanGroups: nested groups and weight prefixes scan correctly.
 func TestScanBooleanGroups(t *testing.T) {
-	got := scanBoolean(`>quick +(lazy dog) ~jumps`)
+	got, err := scanBoolean(`>quick +(lazy dog) ~jumps`)
+	require.NoError(t, err)
 	require.Len(t, got, 3)
 	require.Equal(t, byte('>'), got[0].prefix)
 	require.Equal(t, "quick", got[0].text)

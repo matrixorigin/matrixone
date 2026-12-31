@@ -16,7 +16,11 @@
 
 package bloomfilter
 
-import "simd/archsimd"
+import (
+	"simd/archsimd"
+
+	"github.com/matrixorigin/matrixone/pkg/common/util"
+)
 
 const blockedFilterMinRunBatch = 16
 
@@ -78,9 +82,29 @@ func blockedFilterExpandRuns(run []uint16, found, out []uint8) {
 	blockedFilterExpandRunsScalar(run, found, out)
 }
 
-// blockedFilterTestKeys hashes and checks each key in one pass. A filter always
-// has a block; the check for none spares the loop a bounds check per key.
+// Test short inputs and tails with the original one-key loop. A compacted
+// batch can have far fewer keys than input rows. In tests with a 32 MiB filter,
+// grouping four probes could still cost more at 32 keys with run expansion.
+// Allow two more groups before switching.
+const blockedFilterMinFourKeys = 40
+
 func blockedFilterTestKeys[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
+	if len(keys) >= blockedFilterMinFourKeys && len(blocks) != 0 {
+		result = result[:len(keys)]
+		n := len(keys) &^ 3
+		data := (*byte)(util.UnsafePointer(&keys[0]))
+		blockedFilterTestFour(&blocks[0], uint64(len(blocks)-1), data, util.UnsafeSizeOf[T](), &result[0], n)
+		if n == len(keys) {
+			return
+		}
+		keys, result = keys[n:], result[n:]
+	}
+	blockedFilterTestSingles(blocks, keys, result)
+}
+
+// blockedFilterTestSingles hashes and checks each key in one pass. A filter
+// always has a block; the check for none spares the loop a bounds check per key.
+func blockedFilterTestSingles[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
 	result = result[:len(keys)]
 	if len(blocks) == 0 {
 		clear(result)
@@ -97,6 +121,12 @@ func blockedFilterTestKeys[T blockedFilterInt](blocks [][8]uint32, keys []T, res
 		result[i] = blockedFilterTestBlock(&blocks[(h>>32)&mask], uint32(h), saltLo, saltHi, one, down)
 	}
 }
+
+// blockedFilterTestFour reads n signed keys and writes n membership bytes.
+// n is a positive multiple of four. The mask is the block count minus one.
+//
+//go:noescape
+func blockedFilterTestFour(blocks *[8]uint32, mask uint64, keys *byte, width uintptr, result *uint8, n int)
 
 func blockedFilterTestBlock(b *[8]uint32, h32 uint32, saltLo, saltHi, one archsimd.Uint32x4, down archsimd.Int32x4) uint8 {
 	hv := archsimd.BroadcastUint32x4(h32)

@@ -350,33 +350,58 @@ func IsRowDeletedByLocation(
 	if data.RowCount() == 0 {
 		return
 	}
-	rowids := vector.MustFixedColNoTypeCheck[types.Rowid](data.Vecs[0])
-	idx := sort.Search(len(rowids), func(i int) bool {
-		return rowids[i].GE(row)
-	})
+	deletes, err := NewTombstoneLookup(&data, createdByCN)
+	if err != nil {
+		return false, err
+	}
+	return deletes.IsDeleted(row, snapshotTS), nil
+}
+
+// TombstoneLookup borrows a sorted ReadDeletes batch (without the PK column)
+// until the caller releases it. Only CN tombstones omit commit timestamps.
+type TombstoneLookup struct {
+	rows   []types.Rowid
+	commit TombstoneCommitTSColumn
+	abort  TombstoneAbortColumn
+}
+
+func NewTombstoneLookup(data *batch.Batch, createdByCN bool) (TombstoneLookup, error) {
+	t := TombstoneLookup{rows: vector.MustFixedColWithTypeCheck[types.Rowid](data.Vecs[0])}
 	if createdByCN {
-		deleted = (idx < len(rowids)) && (rowids[idx].EQ(row))
-	} else {
-		tss, err := ValidateTombstoneCommitTSColumn(len(rowids), data.Vecs[1])
-		if err != nil {
-			return false, err
+		return t, nil
+	}
+	var err error
+	t.commit, err = ValidateTombstoneCommitTSColumn(len(t.rows), data.Vecs[1])
+	if err != nil {
+		return TombstoneLookup{}, err
+	}
+	t.abort, err = ValidateTombstoneAbortColumn(len(t.rows), data.Vecs[2])
+	if err != nil {
+		return TombstoneLookup{}, err
+	}
+	return t, nil
+}
+
+// IsDeleted seeks the full RowID. Multiple versions can share that ID,
+// so an aborted or future delete cannot rule out a visible one.
+func (t *TombstoneLookup) IsDeleted(row *types.Rowid, snapshotTS *types.TS) bool {
+	if len(t.rows) == 0 || row.LT(&t.rows[0]) || t.rows[len(t.rows)-1].LT(row) {
+		return false
+	}
+	start := sort.Search(len(t.rows), func(i int) bool { return t.rows[i].GE(row) })
+	for i := start; i < len(t.rows) && t.rows[i] == *row; i++ {
+		if !t.commit.IsPresent() {
+			return true
 		}
-		aborts, err := ValidateTombstoneAbortColumn(len(rowids), data.Vecs[2])
-		if err != nil {
-			return false, err
+		if t.abort.IsPresent() && t.abort.IsAborted(i) {
+			continue
 		}
-		for i := idx; i < len(rowids); i++ {
-			if !rowids[i].EQ(row) {
-				break
-			}
-			commitTS := tss.At(i)
-			if (!aborts.IsPresent() || !aborts.IsAborted(i)) && commitTS.LE(snapshotTS) {
-				deleted = true
-				break
-			}
+		ts := t.commit.At(i)
+		if ts.LE(snapshotTS) {
+			return true
 		}
 	}
-	return
+	return false
 }
 
 func FillBlockDeleteMask(

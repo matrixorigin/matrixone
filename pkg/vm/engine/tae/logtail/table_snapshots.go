@@ -18,6 +18,7 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -159,10 +160,36 @@ type TableSnapshots struct {
 	// all snapshots, and the lowest bound of all PITRs, protect system tables.
 	all     []types.TS
 	minPitr types.TS
+	// Active transaction snapshots are private to this pass. Get and snapshot
+	// storage accounting must only see durable snapshots and PITR.
+	active []types.TS
 	// byDatabase has the snapshots of single tables. They protect all tables in
 	// the same database.
 	byDatabase map[uint64][]types.TS
 	found      map[uint64]tableProtection // tables that were looked up
+}
+
+// SetActiveSnapshots borrows the sorted reader points for this GC pass.
+// The caller must keep them immutable for the lifetime of the lookup.
+func (t *TableSnapshots) SetActiveSnapshots(points []types.TS) {
+	t.active = points
+}
+
+func (t *TableSnapshots) HasActiveSnapshots() bool {
+	return len(t.active) != 0
+}
+
+// ActiveSnapshotRefers includes both endpoints: a transaction reading just
+// before its exclusive snapshot may still need an object dropped at that TS.
+func (t *TableSnapshots) ActiveSnapshotRefers(create, drop types.TS) bool {
+	if !t.HasActiveSnapshots() {
+		return false
+	}
+	if !create.Valid() || !drop.Valid() || (!drop.IsEmpty() && drop.LT(&create)) {
+		return true
+	}
+	i := sort.Search(len(t.active), func(i int) bool { return t.active[i].GE(&create) })
+	return i < len(t.active) && (drop.IsEmpty() || t.active[i].LE(&drop))
 }
 
 type tableProtection struct {
@@ -457,6 +484,9 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 				} else {
 					sm.removeTableLocked(table)
 				}
+				continue
+			}
+			if t.ActiveSnapshotRefers(table.createAt, table.deleteAt) {
 				continue
 			}
 			snapshots, ts := slices.Concat(

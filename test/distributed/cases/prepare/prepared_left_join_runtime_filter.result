@@ -1,0 +1,159 @@
+DROP DATABASE IF EXISTS prepared_left_join_runtime_filter;
+CREATE DATABASE prepared_left_join_runtime_filter;
+USE prepared_left_join_runtime_filter;
+CREATE TABLE a(i INT PRIMARY KEY, k INT, v INT);
+CREATE TABLE b(j INT PRIMARY KEY, l INT);
+CREATE TABLE c(m INT);
+CREATE TABLE dest(i INT,j INT,m INT);
+INSERT INTO a VALUES (1,1,0),(5,2,0);
+INSERT INTO b VALUES (2,1),(9,2);
+INSERT INTO c VALUES (5),(6),(9);
+PREPARE st FROM 'SELECT a.i,b.j,c.m FROM a LEFT JOIN b ON a.k=b.l AND b.j>? LEFT JOIN c ON b.j=c.m ORDER BY a.i';
+SET @x=0;
+EXECUTE st USING @x;
+➤ i[4,32,0]  ¦  j[4,32,0]  ¦  m[4,32,0]  𝄀
+1  ¦  2  ¦  null  𝄀
+5  ¦  9  ¦  9
+SET @x=3;
+EXECUTE st USING @x;
+➤ i[4,32,0]  ¦  j[4,32,0]  ¦  m[4,32,0]  𝄀
+1  ¦  null  ¦  null  𝄀
+5  ¦  9  ¦  9
+SET @x=3;
+EXECUTE st USING @x;
+➤ i[4,32,0]  ¦  j[4,32,0]  ¦  m[4,32,0]  𝄀
+1  ¦  null  ¦  null  𝄀
+5  ¦  9  ¦  9
+SET @x=0;
+EXECUTE st USING @x;
+➤ i[4,32,0]  ¦  j[4,32,0]  ¦  m[4,32,0]  𝄀
+1  ¦  2  ¦  null  𝄀
+5  ¦  9  ¦  9
+SET @x=9;
+EXECUTE st USING @x;
+➤ i[4,32,0]  ¦  j[4,32,0]  ¦  m[4,32,0]  𝄀
+1  ¦  null  ¦  null  𝄀
+5  ¦  null  ¦  null
+SET @x=3;
+EXECUTE st USING @x;
+➤ i[4,32,0]  ¦  j[4,32,0]  ¦  m[4,32,0]  𝄀
+1  ¦  null  ¦  null  𝄀
+5  ¦  9  ¦  9
+DEALLOCATE PREPARE st;
+SELECT a.i,b.j,c.m FROM a LEFT JOIN b ON a.k=b.l AND b.j>3 LEFT JOIN c ON b.j=c.m ORDER BY a.i;
+➤ i[4,32,0]  ¦  j[4,32,0]  ¦  m[4,32,0]  𝄀
+1  ¦  null  ¦  null  𝄀
+5  ¦  9  ¦  9
+PREPARE st FROM 'SELECT a.i,b.j,c.m FROM a LEFT JOIN b ON a.k=b.l AND b.j>? LEFT JOIN c ON b.j=c.m ORDER BY a.i';
+SET @x=3;
+EXECUTE st USING @x;
+➤ i[4,32,0]  ¦  j[4,32,0]  ¦  m[4,32,0]  𝄀
+1  ¦  null  ¦  null  𝄀
+5  ¦  9  ¦  9
+DEALLOCATE PREPARE st;
+PREPARE st FROM 'SELECT COUNT(c.m) FROM a LEFT JOIN b ON a.k=b.l AND b.j>? LEFT JOIN c ON b.j=c.m';
+SET @x=0;
+EXECUTE st USING @x;
+➤ COUNT(c.m)[-5,64,0]  𝄀
+1
+SET @x=3;
+EXECUTE st USING @x;
+➤ COUNT(c.m)[-5,64,0]  𝄀
+1
+SET @x=3;
+EXECUTE st USING @x;
+➤ COUNT(c.m)[-5,64,0]  𝄀
+1
+SET @x=0;
+EXECUTE st USING @x;
+➤ COUNT(c.m)[-5,64,0]  𝄀
+1
+SET @x=9;
+EXECUTE st USING @x;
+➤ COUNT(c.m)[-5,64,0]  𝄀
+0
+SET @x=3;
+EXECUTE st USING @x;
+➤ COUNT(c.m)[-5,64,0]  𝄀
+1
+DEALLOCATE PREPARE st;
+PREPARE st FROM 'INSERT INTO dest SELECT a.i,b.j,c.m FROM a LEFT JOIN b ON a.k=b.l AND b.j>? LEFT JOIN c ON b.j=c.m WHERE c.m IS NULL';
+BEGIN;
+SET @x=0;
+EXECUTE st USING @x;
+SELECT ROW_COUNT();
+➤ ROW_COUNT()[-5,64,0]  𝄀
+1
+ROLLBACK;
+USE prepared_left_join_runtime_filter;
+SELECT * FROM a ORDER BY i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+5  ¦  2  ¦  0
+SELECT * FROM dest ORDER BY i;
+➤ i[4,32,0]  ¦  j[4,32,0]  ¦  m[4,32,0]
+BEGIN;
+SET @x=3;
+EXECUTE st USING @x;
+SELECT ROW_COUNT();
+➤ ROW_COUNT()[-5,64,0]  𝄀
+1
+COMMIT;
+DEALLOCATE PREPARE st;
+USE prepared_left_join_runtime_filter;
+SELECT * FROM dest ORDER BY i;
+➤ i[4,32,0]  ¦  j[4,32,0]  ¦  m[4,32,0]  𝄀
+1  ¦  null  ¦  null
+PREPARE st FROM 'UPDATE a LEFT JOIN b ON a.k=b.l AND b.j>? LEFT JOIN c ON b.j=c.m SET a.v=a.v+1 WHERE c.m IS NULL';
+BEGIN;
+SET @x=0;
+EXECUTE st USING @x;
+SELECT ROW_COUNT();
+➤ ROW_COUNT()[-5,64,0]  𝄀
+1
+ROLLBACK;
+USE prepared_left_join_runtime_filter;
+SELECT * FROM a ORDER BY i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+5  ¦  2  ¦  0
+BEGIN;
+SET @x=3;
+EXECUTE st USING @x;
+SELECT ROW_COUNT();
+➤ ROW_COUNT()[-5,64,0]  𝄀
+1
+COMMIT;
+DEALLOCATE PREPARE st;
+USE prepared_left_join_runtime_filter;
+SELECT * FROM a ORDER BY i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+5  ¦  2  ¦  0
+UPDATE a SET v=0 WHERE i=1;
+PREPARE st FROM 'DELETE a FROM a LEFT JOIN b ON a.k=b.l AND b.j>? LEFT JOIN c ON b.j=c.m WHERE c.m IS NULL';
+BEGIN;
+SET @x=0;
+EXECUTE st USING @x;
+SELECT ROW_COUNT();
+➤ ROW_COUNT()[-5,64,0]  𝄀
+1
+ROLLBACK;
+USE prepared_left_join_runtime_filter;
+SELECT * FROM a ORDER BY i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+5  ¦  2  ¦  0
+BEGIN;
+SET @x=3;
+EXECUTE st USING @x;
+SELECT ROW_COUNT();
+➤ ROW_COUNT()[-5,64,0]  𝄀
+1
+COMMIT;
+DEALLOCATE PREPARE st;
+USE prepared_left_join_runtime_filter;
+SELECT * FROM a ORDER BY i;
+➤ i[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+5  ¦  2  ¦  0
+DROP DATABASE prepared_left_join_runtime_filter;

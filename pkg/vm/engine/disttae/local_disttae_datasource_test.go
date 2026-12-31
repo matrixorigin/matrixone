@@ -47,6 +47,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
 
 type fixedObjectIter struct {
@@ -1570,5 +1571,31 @@ func TestSingleBlockLocalScanSkipsColumnPrefetch(t *testing.T) {
 			require.False(t, ls.rc.prefetch.InitializedForTest(), "confirmed single-block scan must never initialize prefetch state")
 			require.Empty(t, fs.requests())
 		})
+	}
+}
+
+func TestTombstoneProbeRange(t *testing.T) {
+	var block types.Blockid
+	id := func(offset uint32) types.Rowid { return types.NewRowid(&block, offset) }
+	lo, hi := id(255), id(256)
+	zm := index.BuildZM(types.T_Rowid, lo[:])
+	index.UpdateZM(zm, hi[:])
+	for _, tc := range []struct {
+		rows       []types.Rowid
+		start, end int
+	}{
+		{nil, 0, 0},
+		{[]types.Rowid{id(1), lo, lo, hi, hi, id(900)}, 1, 5},
+		{[]types.Rowid{id(254), id(257)}, 1, 1},
+		{[]types.Rowid{id(300), hi, id(1), lo}, 1, 4},
+		{[]types.Rowid{id(300), id(1)}, 0, 0},
+	} {
+		sorted := slices.IsSortedFunc(tc.rows, types.RowidAscCompare)
+		start, end := tombstoneProbeRange(tc.rows, sorted, zm)
+		require.Equal(t, tc.start, start)
+		require.Equal(t, tc.end, end)
+		start, end = tombstoneProbeRange(tc.rows, sorted, nil)
+		require.Zero(t, start)
+		require.Equal(t, len(tc.rows), end)
 	}
 }
