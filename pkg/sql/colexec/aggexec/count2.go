@@ -217,6 +217,8 @@ const (
 	// countMinRows is the batch size from which the loops that count four
 	// rows at a time pay for their setup.
 	countMinRows = 16
+	// countUnroll is the number of rows one step of countManyChunks takes.
+	countUnroll = 4
 )
 
 // countTables are four local count tables that take the rows in turn.
@@ -232,7 +234,8 @@ type countTables [4][countTableSlots]uint16
 // rows at a time and keeps what repeats out of the state: a run of one group
 // in a register, and the rows of a state of few groups, which repeat within
 // a few rows whatever their order, in local tables. A state in several chunks
-// goes through countManyChunks.
+// goes through countManyChunks, unless the batch is too short for one step of
+// its loop: finding the chunks would then cost more than the loop saves.
 func (ae *aggExec) countRows(groups []uint64) {
 	if len(ae.state) == 1 && len(groups) >= countMinRows {
 		vals := chunkArr[int64](ae.state[0].vecs[0])[:ae.state[0].length]
@@ -243,7 +246,7 @@ func (ae *aggExec) countRows(groups []uint64) {
 		}
 		return
 	}
-	if n := len(ae.state); n > 1 {
+	if n := len(ae.state); len(groups) >= countUnroll && n > 1 {
 		last := &ae.state[n-1]
 		if len(ae.countChunks) != n || ae.countChunks[n-1] != countChunkAddr(last) {
 			ae.refreshCountChunks()
@@ -307,7 +310,7 @@ func (ae *aggExec) refreshCountChunks() {
 func countManyChunks(chunks []*int64, total uint64, groups []uint64) {
 	base := &chunks[0]
 	i := 0
-	for ; i+4 <= len(groups); i += 4 {
+	for ; i+countUnroll <= len(groups); i += countUnroll {
 		a, b, c, d := groups[i]-1, groups[i+1]-1, groups[i+2]-1, groups[i+3]-1
 		if a < total {
 			*countAddr(base, a)++

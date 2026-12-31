@@ -17,6 +17,7 @@ package aggexec
 import (
 	"bytes"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -85,8 +86,15 @@ func TestCountManyChunksWhileGrowing(t *testing.T) {
 						want[groups[i]-1]++
 					}
 				}
+				cached := slices.Clone(exec.countChunks)
 				require.NoError(t, exec.BatchFill(0, groups, nil))
-				requireCountChunks(t, exec, true)
+				if rows < countUnroll {
+					// A short fill neither uses nor refreshes the addresses,
+					// also right after the state grew.
+					require.Equal(t, cached, exec.countChunks)
+				} else {
+					requireCountChunks(t, exec, true)
+				}
 			}
 			requireCounts(t, exec, want)
 		}
@@ -182,14 +190,19 @@ func TestCountManyChunksRejectsUnknownGroup(t *testing.T) {
 	require.NoError(t, err)
 	defer exec.Free()
 	require.NoError(t, exec.GroupGrow(AggBatchSize+3))
-	for at := range 5 {
-		groups := []uint64{1, 1, 1, 1, 1}
-		groups[at] = AggBatchSize + 4
-		require.Panics(t, func() { _ = exec.BatchFill(0, groups, nil) })
-		requireCountChunks(t, exec.(*groupAggExec), true)
+	for rows := 1; rows <= countUnroll+1; rows++ {
+		for at := range rows {
+			groups := []uint64{1, 1, 1, 1, 1}[:rows]
+			groups[at] = AggBatchSize + 4
+			require.Panics(t, func() { _ = exec.BatchFill(0, groups, nil) })
+			requireCountChunks(t, exec.(*groupAggExec), rows >= countUnroll)
+		}
 	}
 }
 
+// TestCountManyChunksRejectsShortChunk: a chunk before the last that is not
+// full leaves group ids without a counter. No fill may write there, and one
+// that uses the chunk addresses counts nothing at all.
 func TestCountManyChunksRejectsShortChunk(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -199,8 +212,12 @@ func TestCountManyChunksRejectsShortChunk(t *testing.T) {
 	require.NoError(t, exec.GroupGrow(1))
 	require.Len(t, exec.state, 2)
 	require.PanicsWithValue(t, "incomplete COUNT chunk before last chunk", func() {
-		_ = exec.BatchFill(0, []uint64{1, 2}, nil)
+		_ = exec.BatchFill(0, []uint64{1, 1, 1, 2}, nil)
 	})
+	for i := range exec.state {
+		require.Zero(t, chunkArr[int64](exec.state[i].vecs[0])[0])
+	}
+	require.Panics(t, func() { _ = exec.BatchFill(0, []uint64{2}, nil) })
 	for i := range exec.state {
 		require.Zero(t, chunkArr[int64](exec.state[i].vecs[0])[0])
 	}
