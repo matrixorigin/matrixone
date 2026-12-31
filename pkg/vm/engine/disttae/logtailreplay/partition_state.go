@@ -239,7 +239,7 @@ func (p *PartitionState) handleDataObjectEntry(
 		if blkCnt != 1 {
 			panic("logic error")
 		}
-		blkID := objectio.NewBlockidWithObjectID(objID, 0)
+		blkID := types.NewBlockidWithObjectID(objID, 0)
 		pivot := &RowEntry{
 			// aobj has only one blk
 			BlockID: blkID,
@@ -352,8 +352,9 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 	var tbIter = p.inMemTombstoneRowIdIndex.Copy().Iter()
 	defer tbIter.Release()
 
+	objID := *objEntry.ObjectName().ObjectId()
 	for ok := tbIter.Seek(&PrimaryIndexEntry{
-		Bytes: objEntry.ObjectName().ObjectId()[:],
+		Bytes: objID[:],
 		Time:  types.MaxTs(),
 	}); ok; ok = tbIter.Next() {
 		if truncatePoint.LT(&tbIter.Item().Time) {
@@ -361,7 +362,7 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 		}
 
 		current := types.Objectid(tbIter.Item().Bytes)
-		if !objEntry.ObjectName().ObjectId().EQ(&current) {
+		if !objID.EQ(&current) {
 			break
 		}
 
@@ -524,7 +525,7 @@ func (p *PartitionState) HandleDataObjectList(
 			trunctPoint := startTSCol[idx]
 			blkCnt := objEntry.ObjectStats.BlkCnt()
 			for i := uint32(0); i < blkCnt; i++ {
-				blkID := objectio.NewBlockidWithObjectID(objID, uint16(i))
+				blkID := types.NewBlockidWithObjectID(objID, uint16(i))
 				pivot := &RowEntry{
 					BlockID: blkID,
 				}
@@ -640,8 +641,9 @@ func (p *PartitionState) HandleTombstoneObjectList(
 
 		var deletedRow *RowEntry
 
+		objID := *objEntry.ObjectName().ObjectId()
 		for ok := tbIter.Seek(&PrimaryIndexEntry{
-			Bytes: objEntry.ObjectName().ObjectId()[:],
+			Bytes: objID[:],
 			Time:  types.MaxTs(),
 		}); ok; ok = tbIter.Next() {
 			if truncatePoint.LT(&tbIter.Item().Time) {
@@ -649,7 +651,7 @@ func (p *PartitionState) HandleTombstoneObjectList(
 			}
 
 			current := types.Objectid(tbIter.Item().Bytes)
-			if !objEntry.ObjectName().ObjectId().EQ(&current) {
+			if !objID.EQ(&current) {
 				break
 			}
 

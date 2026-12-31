@@ -15,7 +15,6 @@
 package logtailreplay
 
 import (
-	"bytes"
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -352,18 +351,8 @@ func (p *PartitionState) getChangedObjsBetween(
 }
 
 func (p *PartitionState) BlockPersisted(blockID *types.Blockid) bool {
-	iter := p.dataObjectsNameIndex.Iter()
-	defer iter.Release()
-
-	pivot := objectio.ObjectEntry{}
-	objectio.SetObjectStatsShortName(&pivot.ObjectStats, objectio.ShortName(blockID))
-	if ok := iter.Seek(pivot); ok {
-		e := iter.Item()
-		if bytes.Equal(e.ObjectShortName()[:], objectio.ShortName(blockID)[:]) {
-			return true
-		}
-	}
-	return false
+	_, ok := p.GetObject(*objectio.ShortName(blockID))
+	return ok
 }
 
 func (p *PartitionState) CollectObjectsBetween(
@@ -422,18 +411,10 @@ func (p *PartitionState) CollectObjectsBetween(
 }
 
 func (p *PartitionState) GetObject(name objectio.ObjectNameShort) (objectio.ObjectEntry, bool) {
-	iter := p.dataObjectsNameIndex.Iter()
-	defer iter.Release()
-
-	pivot := objectio.ObjectEntry{}
-	objectio.SetObjectStatsShortName(&pivot.ObjectStats, &name)
-	if ok := iter.Seek(pivot); ok {
-		e := iter.Item()
-		if bytes.Equal(e.ObjectShortName()[:], name[:]) {
-			return iter.Item(), true
-		}
-	}
-	return objectio.ObjectEntry{}, false
+	// ObjectNameIndexLess compares the short name alone.
+	var key objectio.ObjectEntry
+	objectio.SetObjectStatsShortName(&key.ObjectStats, &name)
+	return p.dataObjectsNameIndex.Get(key)
 }
 
 func (p *PartitionState) CollectTombstoneObjects(

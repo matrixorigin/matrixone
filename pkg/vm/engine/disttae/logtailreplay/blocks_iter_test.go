@@ -31,6 +31,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBlockPersistedUsesExactObjectName(t *testing.T) {
+	state := NewPartitionState("", false, 1, false)
+	id := objectio.NewObjectid()
+	block := types.NewBlockidWithObjectID(&id, 17)
+	require.False(t, state.BlockPersisted(&block))
+
+	entry := objectio.ObjectEntry{
+		ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, false, false),
+		CreateTime:  types.BuildTS(2, 0),
+		DeleteTime:  types.BuildTS(3, 0),
+	}
+	state.dataObjectsNameIndex.Set(entry)
+	require.True(t, state.BlockPersisted(&block))
+	got, ok := state.GetObject(*objectio.ShortName(&block))
+	require.True(t, ok)
+	require.Equal(t, entry, got)
+
+	other := id.Copy(id.Offset() + 1)
+	missing := types.NewBlockidWithObjectID(&other, 17)
+	require.False(t, state.BlockPersisted(&missing))
+}
+
 func TestPartitionState_CollectObjectsBetweenInProgress(t *testing.T) {
 	pState := NewPartitionState("", false, 0x3fff, false)
 
