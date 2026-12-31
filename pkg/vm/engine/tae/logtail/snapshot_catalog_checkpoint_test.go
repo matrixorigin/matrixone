@@ -791,14 +791,16 @@ func BenchmarkSnapshotCatalogScan(b *testing.B) {
 	}
 }
 
+type multiItemCatalogEntry struct {
+	kind         int8
+	stats        objectio.ObjectStats
+	create, drop types.TS
+}
+
 type multiItemCatalogReader struct {
 	t     *testing.T
-	items []struct {
-		kind         int8
-		stats        objectio.ObjectStats
-		create, drop types.TS
-	}
-	done bool
+	items []multiItemCatalogEntry
+	done  bool
 }
 
 func (r *multiItemCatalogReader) Reset(context.Context) { r.done = false }
@@ -815,6 +817,54 @@ func (r *multiItemCatalogReader) Read(_ context.Context, b *batch.Batch, mp *mpo
 		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_PhysicalAddr_Idx], types.Rowid{}, false, mp))
 	}
 	return false, nil
+}
+
+// Caller retains ownership of b and cleans it in its own lexical scope.
+func writeTestFlushedCatalogBatch(
+	t *testing.T, ctx context.Context, fs fileservice.FileService,
+	b *batch.Batch, tombstone bool, sortKey int,
+) objectio.ObjectStats {
+	t.Helper()
+	seq := make([]uint16, len(b.Vecs))
+	for i := range seq {
+		seq[i] = uint16(i)
+	}
+	w := ioutil.ConstructWriter(0, seq, sortKey, sortKey >= 0, tombstone, fs)
+	_, err := w.WriteBatch(b)
+	require.NoError(t, err)
+	_, _, err = w.Sync(ctx)
+	require.NoError(t, err)
+	if tombstone {
+		return w.GetObjectStats(objectio.WithCNCreated())
+	}
+	return w.GetObjectStats()
+}
+
+// Caller retains ownership of b; the temporary commit vector is owned here.
+func writeTestAppendableCatalogBatch(
+	t *testing.T, ctx context.Context, fs fileservice.FileService, mp *mpool.MPool,
+	b *batch.Batch, tombstone bool, commits []int64,
+) objectio.ObjectStats {
+	t.Helper()
+	seq := make([]uint16, len(b.Vecs), len(b.Vecs)+1)
+	for i := range b.Vecs {
+		seq[i] = uint16(i)
+	}
+	commit := vector.NewVec(objectio.TSType)
+	defer commit.Free(mp)
+	for _, n := range commits {
+		require.NoError(t, vector.AppendFixed(commit, types.BuildTS(n, 0), false, mp))
+	}
+	seq = append(seq, objectio.SEQNUM_COMMITTS)
+	view := *b
+	view.Vecs = append(slices.Clone(b.Vecs), commit)
+	w := ioutil.ConstructWriter(0, seq, -1, false, tombstone, fs)
+	w.SetAppendable()
+	_, err := w.WriteBatch(&view)
+	require.NoError(t, err)
+	_, _, err = w.Sync(ctx)
+	require.NoError(t, err)
+	return w.GetObjectStats(objectio.WithAppendable())
 }
 
 func TestMergeTableInfoPreservesReferencedParentOwnership(t *testing.T) {
@@ -859,22 +909,6 @@ func TestMergeTableInfoPreservesReferencedParentOwnership(t *testing.T) {
 	}
 
 	// 2. End-to-end compacted restore producing split deleteAt (B2=20, I2=30) + Save/LoadScanMeta round-trip.
-	writeFlushed := func(b *batch.Batch, tombstone bool, sortKey int) objectio.ObjectStats {
-		defer b.Clean(mp)
-		seq := make([]uint16, len(b.Vecs))
-		for i := range seq {
-			seq[i] = uint16(i)
-		}
-		w := ioutil.ConstructWriter(0, seq, sortKey, sortKey >= 0, tombstone, fs)
-		_, err := w.WriteBatch(b)
-		require.NoError(t, err)
-		_, _, err = w.Sync(ctx)
-		require.NoError(t, err)
-		if tombstone {
-			return w.GetObjectStats(objectio.WithCNCreated())
-		}
-		return w.GetObjectStats()
-	}
 	makeRow := func(tid, logical, parent, flag uint64, name string) *batch.Batch {
 		var extra []byte
 		if parent != 0 || flag != 0 {
@@ -890,39 +924,34 @@ func TestMergeTableInfoPreservesReferencedParentOwnership(t *testing.T) {
 		return b
 	}
 
-	b2Stats := writeFlushed(makeRow(200, 100, 0, 0, "t"), false, -1)
+	b2Row := makeRow(200, 100, 0, 0, "t")
+	defer b2Row.Clean(mp)
+	b2Stats := writeTestFlushedCatalogBatch(t, ctx, fs, b2Row, false, -1)
+
 	i2Row := makeRow(300, 300, 200, features.IndexTable, "__mo_index_unique_300")
+	defer i2Row.Clean(mp)
 	i2PK := append([]byte(nil), i2Row.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0)...)
-	i2Stats := writeFlushed(i2Row, false, -1)
+	i2Stats := writeTestFlushedCatalogBatch(t, ctx, fs, i2Row, false, -1)
 
 	tomb := batch.NewWithSize(2)
+	defer tomb.Clean(mp)
 	tomb.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
 	tomb.Vecs[1] = vector.NewVec(catalog.MoTablesTypes[catalog.MO_TABLES_CPKEY_IDX])
 	blkID := i2Stats.ConstructBlockId(0)
 	require.NoError(t, vector.AppendFixed(tomb.Vecs[0], types.NewRowid(&blkID, 0), false, mp))
 	require.NoError(t, vector.AppendBytes(tomb.Vecs[1], i2PK, false, mp))
 	tomb.SetRowCount(1)
-	tombStats := writeFlushed(tomb, true, 0)
+	tombStats := writeTestFlushedCatalogBatch(t, ctx, fs, tomb, true, 0)
 
 	sm := NewSnapshotMeta()
-	reader := &multiItemCatalogReader{t: t}
-	reader.items = append(reader.items,
-		struct {
-			kind         int8
-			stats        objectio.ObjectStats
-			create, drop types.TS
-		}{ckputil.ObjectType_Data, b2Stats, ts(10), ts(20)},
-		struct {
-			kind         int8
-			stats        objectio.ObjectStats
-			create, drop types.TS
-		}{ckputil.ObjectType_Data, i2Stats, ts(12), types.TS{}},
-		struct {
-			kind         int8
-			stats        objectio.ObjectStats
-			create, drop types.TS
-		}{ckputil.ObjectType_Tombstone, tombStats, ts(20), types.TS{}},
-	)
+	reader := &multiItemCatalogReader{
+		t: t,
+		items: []multiItemCatalogEntry{
+			{ckputil.ObjectType_Data, b2Stats, ts(10), ts(20)},
+			{ckputil.ObjectType_Data, i2Stats, ts(12), types.TS{}},
+			{ckputil.ObjectType_Tombstone, tombStats, ts(20), types.TS{}},
+		},
+	}
 	require.NoError(t, sm.UpdateCompacted(ctx, fs, &CKPReader{mp: mp, ckpDataReader: reader}, ts(0), ts(30), "compacted-split"))
 	snaps := NewSnapshotInfo()
 	pitr := NewPitrInfo()
@@ -951,26 +980,6 @@ func TestSnapshotMetaSharedCheckpointBoundary(t *testing.T) {
 	defer packer.Close()
 	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
 
-	writeAppendable := func(b *batch.Batch, tombstone bool, commits []int64) objectio.ObjectStats {
-		defer b.Clean(mp)
-		seq := make([]uint16, len(b.Vecs))
-		for i := range seq {
-			seq[i] = uint16(i)
-		}
-		commit := vector.NewVec(objectio.TSType)
-		b.Vecs = append(b.Vecs, commit)
-		for _, n := range commits {
-			require.NoError(t, vector.AppendFixed(commit, ts(n), false, mp))
-		}
-		seq = append(seq, objectio.SEQNUM_COMMITTS)
-		w := ioutil.ConstructWriter(0, seq, -1, false, tombstone, fs)
-		w.SetAppendable()
-		_, err := w.WriteBatch(b)
-		require.NoError(t, err)
-		_, _, err = w.Sync(ctx)
-		require.NoError(t, err)
-		return w.GetObjectStats(objectio.WithAppendable())
-	}
 	makeRow := func(tid uint64, name string) *batch.Batch {
 		b, err := catalog.GenCreateTableTuple(catalog.Table{
 			DatabaseId: 50, TableId: tid, DatabaseName: "db", TableName: name,
@@ -980,19 +989,21 @@ func TestSnapshotMetaSharedCheckpointBoundary(t *testing.T) {
 	}
 
 	d1 := makeRow(101, "foo")
+	defer d1.Clean(mp)
 	t2 := makeRow(102, "foo")
+	defer t2.Clean(mp)
 	t99 := makeRow(199, "bar")
+	defer t99.Clean(mp)
 	fooPK := append([]byte(nil), d1.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0)...)
 	barPK := append([]byte(nil), t99.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0)...)
 	_, err := d1.AppendWithCopy(ctx, mp, t2)
 	require.NoError(t, err)
-	t2.Clean(mp)
 	_, err = d1.AppendWithCopy(ctx, mp, t99)
 	require.NoError(t, err)
-	t99.Clean(mp)
-	d1Stats := writeAppendable(d1, false, []int64{5, 10, 6})
+	d1Stats := writeTestAppendableCatalogBatch(t, ctx, fs, mp, d1, false, []int64{5, 10, 6})
 
 	m1 := batch.NewWithSize(2)
+	defer m1.Clean(mp)
 	m1.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
 	m1.Vecs[1] = vector.NewVec(catalog.MoTablesTypes[catalog.MO_TABLES_CPKEY_IDX])
 	require.NoError(t, vector.AppendFixed(m1.Vecs[0], types.Rowid{}, false, mp))
@@ -1000,24 +1011,18 @@ func TestSnapshotMetaSharedCheckpointBoundary(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(m1.Vecs[0], types.Rowid{}, false, mp))
 	require.NoError(t, vector.AppendBytes(m1.Vecs[1], barPK, false, mp))
 	m1.SetRowCount(2)
-	m1Stats := writeAppendable(m1, true, []int64{10, 15})
+	m1Stats := writeTestAppendableCatalogBatch(t, ctx, fs, mp, m1, true, []int64{10, 15})
 
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restart_%v", restart), func(t *testing.T) {
 			sm := NewSnapshotMeta()
-			r1 := &multiItemCatalogReader{t: t}
-			r1.items = append(r1.items,
-				struct {
-					kind         int8
-					stats        objectio.ObjectStats
-					create, drop types.TS
-				}{ckputil.ObjectType_Data, d1Stats, ts(5), types.TS{}},
-				struct {
-					kind         int8
-					stats        objectio.ObjectStats
-					create, drop types.TS
-				}{ckputil.ObjectType_Tombstone, m1Stats, ts(10), types.TS{}},
-			)
+			r1 := &multiItemCatalogReader{
+				t: t,
+				items: []multiItemCatalogEntry{
+					{ckputil.ObjectType_Data, d1Stats, ts(5), types.TS{}},
+					{ckputil.ObjectType_Tombstone, m1Stats, ts(10), types.TS{}},
+				},
+			}
 			require.NoError(t, sm.ApplyScan(false, func(next *SnapshotMeta) error {
 				return next.Update(ctx, fs, &CKPReader{mp: mp, ckpDataReader: r1}, ts(0), ts(10), "c1")
 			}))
@@ -1058,42 +1063,6 @@ func TestUpdateCompactedFlushedTombstoneAndUnflushedAlter(t *testing.T) {
 	defer packer.Close()
 	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
 
-	writeAppendable := func(b *batch.Batch, commits []int64) objectio.ObjectStats {
-		defer b.Clean(mp)
-		seq := make([]uint16, len(b.Vecs))
-		for i := range seq {
-			seq[i] = uint16(i)
-		}
-		commit := vector.NewVec(objectio.TSType)
-		b.Vecs = append(b.Vecs, commit)
-		for _, n := range commits {
-			require.NoError(t, vector.AppendFixed(commit, ts(n), false, mp))
-		}
-		seq = append(seq, objectio.SEQNUM_COMMITTS)
-		w := ioutil.ConstructWriter(0, seq, -1, false, false, fs)
-		w.SetAppendable()
-		_, err := w.WriteBatch(b)
-		require.NoError(t, err)
-		_, _, err = w.Sync(ctx)
-		require.NoError(t, err)
-		return w.GetObjectStats(objectio.WithAppendable())
-	}
-	writeFlushed := func(b *batch.Batch, tombstone bool, sortKey int) objectio.ObjectStats {
-		defer b.Clean(mp)
-		seq := make([]uint16, len(b.Vecs))
-		for i := range seq {
-			seq[i] = uint16(i)
-		}
-		w := ioutil.ConstructWriter(0, seq, sortKey, sortKey >= 0, tombstone, fs)
-		_, err := w.WriteBatch(b)
-		require.NoError(t, err)
-		_, _, err = w.Sync(ctx)
-		require.NoError(t, err)
-		if tombstone {
-			return w.GetObjectStats(objectio.WithCNCreated())
-		}
-		return w.GetObjectStats()
-	}
 	makeRow := func(tid uint64, name string) *batch.Batch {
 		b, err := catalog.GenCreateTableTuple(catalog.Table{
 			DatabaseId: 50, TableId: tid, DatabaseName: "db", TableName: name,
@@ -1104,17 +1073,26 @@ func TestUpdateCompactedFlushedTombstoneAndUnflushedAlter(t *testing.T) {
 
 	// Table 200: created in retired appendable A1@20, flushed to B2, deleted by flushed tombstone -> must stay retired!
 	a1 := makeRow(200, "dropped_tbl")
+	defer a1.Clean(mp)
 	pk200 := append([]byte(nil), a1.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0)...)
-	a1Stats := writeAppendable(a1, []int64{20})
-	b2Stats := writeFlushed(makeRow(200, "dropped_tbl"), false, -1)
+	a1Stats := writeTestAppendableCatalogBatch(t, ctx, fs, mp, a1, false, []int64{20})
+
+	b2 := makeRow(200, "dropped_tbl")
+	defer b2.Clean(mp)
+	b2Stats := writeTestFlushedCatalogBatch(t, ctx, fs, b2, false, -1)
 
 	// Table 300: old version in flushed B3 masked by flushed tombstone, NEW renamed version in LIVE appendable A2@25 -> must stay live!
 	b3 := makeRow(300, "old_name")
+	defer b3.Clean(mp)
 	pk300 := append([]byte(nil), b3.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0)...)
-	b3Stats := writeFlushed(b3, false, -1)
-	a2Stats := writeAppendable(makeRow(300, "new_name"), []int64{25})
+	b3Stats := writeTestFlushedCatalogBatch(t, ctx, fs, b3, false, -1)
+
+	a2 := makeRow(300, "new_name")
+	defer a2.Clean(mp)
+	a2Stats := writeTestAppendableCatalogBatch(t, ctx, fs, mp, a2, false, []int64{25})
 
 	tomb := batch.NewWithSize(2)
+	defer tomb.Clean(mp)
 	tomb.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
 	tomb.Vecs[1] = vector.NewVec(catalog.MoTablesTypes[catalog.MO_TABLES_CPKEY_IDX])
 	blk2 := b2Stats.ConstructBlockId(0)
@@ -1124,37 +1102,19 @@ func TestUpdateCompactedFlushedTombstoneAndUnflushedAlter(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(tomb.Vecs[0], types.NewRowid(&blk3, 0), false, mp))
 	require.NoError(t, vector.AppendBytes(tomb.Vecs[1], pk300, false, mp))
 	tomb.SetRowCount(2)
-	tombStats := writeFlushed(tomb, true, 0)
+	tombStats := writeTestFlushedCatalogBatch(t, ctx, fs, tomb, true, 0)
 
 	sm := NewSnapshotMeta()
-	reader := &multiItemCatalogReader{t: t}
-	reader.items = append(reader.items,
-		struct {
-			kind         int8
-			stats        objectio.ObjectStats
-			create, drop types.TS
-		}{ckputil.ObjectType_Data, a1Stats, ts(20), ts(22)},
-		struct {
-			kind         int8
-			stats        objectio.ObjectStats
-			create, drop types.TS
-		}{ckputil.ObjectType_Data, b2Stats, ts(22), types.TS{}},
-		struct {
-			kind         int8
-			stats        objectio.ObjectStats
-			create, drop types.TS
-		}{ckputil.ObjectType_Data, b3Stats, ts(12), types.TS{}},
-		struct {
-			kind         int8
-			stats        objectio.ObjectStats
-			create, drop types.TS
-		}{ckputil.ObjectType_Data, a2Stats, ts(25), types.TS{}},
-		struct {
-			kind         int8
-			stats        objectio.ObjectStats
-			create, drop types.TS
-		}{ckputil.ObjectType_Tombstone, tombStats, ts(25), types.TS{}},
-	)
+	reader := &multiItemCatalogReader{
+		t: t,
+		items: []multiItemCatalogEntry{
+			{ckputil.ObjectType_Data, a1Stats, ts(20), ts(22)},
+			{ckputil.ObjectType_Data, b2Stats, ts(22), types.TS{}},
+			{ckputil.ObjectType_Data, b3Stats, ts(12), types.TS{}},
+			{ckputil.ObjectType_Data, a2Stats, ts(25), types.TS{}},
+			{ckputil.ObjectType_Tombstone, tombStats, ts(25), types.TS{}},
+		},
+	}
 	require.NoError(t, sm.UpdateCompacted(ctx, fs, &CKPReader{mp: mp, ckpDataReader: reader}, ts(0), ts(30), "compacted-reconcile"))
 
 	// Table 200 must remain retired with exact createAt=20, deleteAt=30, and not own the live name.
