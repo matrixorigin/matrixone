@@ -29,6 +29,7 @@ import (
 func protectHistoricalTableListing(ctx context.Context, schema, table, definition string, snapshot *Snapshot, stmt *tree.Select) error {
 	if !IsSnapshotValid(snapshot) || !strings.EqualFold(schema, "information_schema") || !strings.EqualFold(table, "tables") ||
 		sysview.InformationSchemaViewDefinitionMatches(definition, sysview.InformationSchemaTablesCurrentDDL) ||
+		sysview.InformationSchemaViewDefinitionMatches(definition, sysview.InformationSchemaTablesPreCommentValueDDL) ||
 		sysview.InformationSchemaViewDefinitionMatches(definition, sysview.InformationSchemaTablesPreQueryPublicationDDL) {
 		return nil
 	}

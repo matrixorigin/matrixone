@@ -114,6 +114,12 @@ func (idx *MutIndex) ForeachRowsByKeys(
 	return vector.ForeachRaw(keys, 0, keys.Length(), op)
 }
 
+// SearchPrefix calls visit with the rows of all keys that start with prefix. It
+// does not perform MVCC filtering.
+func (idx *MutIndex) SearchPrefix(prefix []byte, visit func(rows []uint32)) {
+	idx.art.SearchPrefix(prefix, visit)
+}
+
 func (idx *MutIndex) String() string {
 	return idx.art.String()
 }

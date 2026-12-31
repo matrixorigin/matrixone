@@ -109,8 +109,8 @@ from information_schema.tables
 where table_schema = 'table_dump_load_bvt' and table_name in ('schema_src', 'schema_dst')
 order by table_name;
 table_name    comment_bytes
-schema_dst    706174685C62696E272773
-schema_src    706174685C62696E272773
+schema_dst    706174685C62696E2773
+schema_src    706174685C62696E2773
 insert into schema_dst(id,n) values (1,2);
 select hex(label) as default_bytes from schema_dst;
 default_bytes
@@ -433,7 +433,7 @@ id    n
 select hex(table_comment) as comment_bytes from information_schema.tables
 where table_schema = 'table_dump_load_bvt' and table_name = 'restored_anon';
 comment_bytes
-615C62272763
+615C622763
 insert into restored_anon values (2,5);
 insert into restored_anon values (-1,4);
 constraint violation: Check constraint 'restored_anon_chk_1' is violated

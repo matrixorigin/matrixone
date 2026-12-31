@@ -374,6 +374,9 @@ type Segment struct {
 	// live. Same semantics as bm25's WandModel.Recency (chunk_id for a tag=1
 	// tail delta, metadata.recency for a tag=0 base).
 	Recency int64
+	// Only a persisted base can lose a recency tie to a CDC update or
+	// delete. An equal-recency reinsertion in the tail stays live.
+	isStoredBase bool
 
 	// pks is the BUILD-side ord->pk slice (set while building an in-memory segment).
 	// On a LOADED segment it is nil: instead of materializing N boxed `any` pks (~24 B
