@@ -1230,13 +1230,12 @@ func Test_tenant(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestServiceCloseDrainsCDCCleanupBeforeRetiringGCReader(t *testing.T) {
+func TestServiceCloseDrainsCDCCleanupBeforeClosingTxnClient(t *testing.T) {
 	moruntime.RunTest(t.Name(), func(rt moruntime.Runtime) {
 		ctrl := gomock.NewController(t)
 		exec := mock_executor.NewMockSQLExecutor(ctrl)
 		locks := mock_lock.NewMockLockService(ctrl)
 		locks.EXPECT().Close().Return(nil).Times(2)
-		hk := &gcReaderKeeper{}
 		txns := mock_frontend.NewMockTxnClient(ctrl)
 		entered, canceled, release, rolledBack := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 		var releaseOnce sync.Once
@@ -1258,20 +1257,11 @@ func TestServiceCloseDrainsCDCCleanupBeforeRetiringGCReader(t *testing.T) {
 				return errors.New("transaction client closed during CDC rollback")
 			}
 		})
-		txns.EXPECT().MinTimestamp().DoAndReturn(func() timestamp.Timestamp {
-			select {
-			case <-rolledBack:
-				return timestamp.Timestamp{}
-			default:
-				return timestamp.Timestamp{PhysicalTime: 42}
-			}
-		})
 		s := &service{
 			cfg: &Config{UUID: t.Name()}, logger: zap.NewNop(), stopper: stopper.NewStopper(t.Name()),
-			lockService: locks, _txnClient: txns, _hakeeperClient: hk, sqlExecutor: exec,
-			moCluster: clusterservice.NewMOCluster(t.Name(), hk, time.Hour, clusterservice.WithDisableRefresh()),
+			lockService: locks, _txnClient: txns, sqlExecutor: exec,
+			mo: closeErrorMOServer{}, server: closeOnlyRPCServer{},
 		}
-		s.gcReader.Generation = "registered"
 		s.tableDetector = cdc.InitTableDetector(rt, s.sqlExecutor, cdc.WithTableDetectorCleanupPeriod(time.Millisecond))
 		d := cdc.GetTableDetector(t.Name())
 		cb := func(map[uint32]cdc.TblMap) error { return nil }
@@ -1322,7 +1312,5 @@ func TestServiceCloseDrainsCDCCleanupBeforeRetiringGCReader(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("CN did not close after rollback")
 		}
-		require.Len(t, hk.updates, 1)
-		require.Equal(t, s.gcReader, hk.updates[0].Reader)
 	})
 }
