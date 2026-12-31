@@ -25,14 +25,23 @@ import (
 
 type objectsIter struct {
 	onlyVisible bool
+	positioned  bool // Seek has already positioned the iterator on the first candidate.
 	ts          types.TS
 	iter        btree.IterG[objectio.ObjectEntry]
 }
 
 var _ objectio.ObjectIter = new(objectsIter)
 
+func (b *objectsIter) advance() bool {
+	if b.positioned {
+		b.positioned = false
+		return true
+	}
+	return b.iter.Next()
+}
+
 func (b *objectsIter) Next() bool {
-	for b.iter.Next() {
+	for b.advance() {
 		entry := b.iter.Item()
 		if b.onlyVisible && !entry.Visible(b.ts) {
 			// not visible
@@ -48,6 +57,7 @@ func (b *objectsIter) Entry() objectio.ObjectEntry {
 }
 
 func (b *objectsIter) Close() error {
+	b.positioned = false
 	b.iter.Release()
 	return nil
 }
@@ -79,24 +89,13 @@ func (p *PartitionState) newTombstoneObjectsIter(
 	snapshot types.TS,
 	onlyVisible bool) *objectsIter {
 
-	iter := p.tombstoneObjectDTSIndex.Iter()
-	if onlyVisible {
-		pivot := objectio.ObjectEntry{
-			DeleteTime: snapshot,
-		}
-
-		iter.Seek(pivot)
-		if !iter.Prev() && p.tombstoneObjectDTSIndex.Len() > 0 {
-			// reset iter only when seeked to the first item
-			iter.Release()
-			iter = p.tombstoneObjectDTSIndex.Iter()
-		}
-	}
-
 	ret := &objectsIter{
 		onlyVisible: onlyVisible,
 		ts:          snapshot,
-		iter:        iter,
+		iter:        p.tombstoneObjectDTSIndex.Iter(),
+	}
+	if onlyVisible {
+		ret.positioned = ret.iter.Seek(objectio.ObjectEntry{DeleteTime: snapshot})
 	}
 	return ret
 }
@@ -114,7 +113,7 @@ func (p *PartitionState) VisitVisibleTombstoneObjects(
 	}
 	iter := p.newTombstoneObjectsIter(snapshot, true)
 	defer iter.Close()
-	for iter.iter.Next() {
+	for iter.advance() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -185,25 +184,24 @@ func (p *PartitionState) NewDirtyBlocksIter() BlocksIter {
 //  2. lastFlushTimestamp > from
 //  3. it boils down to PKPersistedBetween, where dataobjects are empty and tombstones are ignored
 func (p *PartitionState) HasTombstoneChanged(from, to types.TS) (exist bool) {
-	if p.tombstoneObjectDTSIndex.Len() == 0 {
+	tree := p.tombstoneObjectDTSIndex.tree
+	if tree == nil {
 		return false
 	}
-	iter := p.tombstoneObjectDTSIndex.Iter()
-	defer iter.Release()
 
-	// Created after from
-	if iter.Seek(objectio.ObjectEntry{CreateTime: from}) {
-		return true
+	// The index sorts live objects last, in creation order. Each search
+	// needs only the first entry at or above its lower bound.
+	tree.Ascend(objectio.ObjectEntry{CreateTime: from}, func(objectio.ObjectEntry) bool {
+		exist = true
+		return false
+	})
+	if !exist {
+		tree.Ascend(objectio.ObjectEntry{DeleteTime: from}, func(item objectio.ObjectEntry) bool {
+			exist = !item.DeleteTime.IsEmpty()
+			return false
+		})
 	}
-
-	iter.First()
-	// Deleted after from
-	ok := iter.Seek(objectio.ObjectEntry{DeleteTime: from})
-	if ok {
-		item := iter.Item()
-		return !item.DeleteTime.IsEmpty()
-	}
-	return false
+	return exist
 }
 
 // GetChangedTombstoneObjsBetween returns tombstone objects whose CreateTime >= from or DeleteTime >= from.

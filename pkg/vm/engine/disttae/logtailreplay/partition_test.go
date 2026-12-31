@@ -67,6 +67,39 @@ func BenchmarkConcurrentPartitionConsumeCheckpoint(b *testing.B) {
 
 }
 
+func TestPartitionIndexSnapshots(t *testing.T) {
+	p := NewPartition("", nil, 0, 1, 42, nil)
+	empty := p.Snapshot()
+	row := &RowEntry{Time: types.BuildTS(2, 0)}
+	it := empty.rows.Iter()
+	defer it.Release()
+	require.False(t, it.Seek(row))
+	require.False(t, it.First())
+	require.False(t, it.Last())
+	require.False(t, it.Prev())
+	require.False(t, it.Next())
+
+	draft, publish := p.MutateState()
+	draft.rows.Delete(row)
+	require.Nil(t, draft.rows.tree)
+	draft.rows.Set(row)
+	publish()
+	full := p.Snapshot()
+	require.Nil(t, empty.rows.tree)
+
+	draft, publish = p.MutateState()
+	draft.rows.Delete(row)
+	publish()
+	cleared := p.Snapshot()
+	require.Nil(t, cleared.rows.tree)
+	draft, _ = p.MutateState()
+	require.Nil(t, draft.rows.tree)
+	draft.rows.Set(row)
+	require.Zero(t, cleared.ApproxInMemRows())
+	require.Equal(t, 1, full.ApproxInMemRows())
+	require.Same(t, cleared, p.Snapshot(), "discarding a draft must leave the published state unchanged")
+}
+
 func TestPartitionContentPublication(t *testing.T) {
 	p := NewPartition("", nil, 0, 0, 42, nil)
 	original := p.Snapshot()

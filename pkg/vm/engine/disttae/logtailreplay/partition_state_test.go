@@ -23,8 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tidwall/btree"
-
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -1378,7 +1376,6 @@ func TestCollectTombstoneStats_CrossObjectAndInMemoryDuplicates(t *testing.T) {
 	fs := testutil.NewSharedFS()
 
 	state := NewPartitionState("", false, 42, false)
-	state.inMemTombstoneRowIdIndex = btree.NewBTreeG[*PrimaryIndexEntry]((*PrimaryIndexEntry).Less)
 
 	// Create data object
 	dataObjID := objectio.NewObjectid()
@@ -3566,9 +3563,9 @@ func TestCheckpointDurableAppendableObjectReplay(t *testing.T) {
 			require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
 			require.NoError(t, objectio.SetObjectStatsRowCnt(stats, 1))
 			entry := objectio.ObjectEntry{ObjectStats: *stats, CreateTime: types.BuildTS(1, 0)}
-			index := state.dataObjectsNameIndex
+			index := &state.dataObjectsNameIndex
 			if tombstone {
-				index = state.tombstoneObjectsNameIndex
+				index = &state.tombstoneObjectsNameIndex
 			}
 			require.NoError(t, state.HandleObjectEntry(t.Context(), nil, entry, tombstone))
 			require.Equal(t, 0, index.Len(), "zero-sized creation has no durable rows")
@@ -3604,6 +3601,7 @@ func TestCheckpointDurableAppendableObjectReplay(t *testing.T) {
 			loaded, ok := index.Get(entry)
 			require.True(t, ok)
 			require.True(t, loaded.Visible(types.BuildTS(2, 0)))
+			before := state.Copy()
 			deleted := entry
 			deleted.DeleteTime = types.BuildTS(3, 0)
 			require.NoError(t, state.HandleObjectEntry(t.Context(), nil, deleted, tombstone))
@@ -3613,6 +3611,13 @@ func TestCheckpointDurableAppendableObjectReplay(t *testing.T) {
 			require.Equal(t, deleted.DeleteTime, loaded.DeleteTime, "lazy checkpoint cannot resurrect a deleted object")
 			require.True(t, loaded.Visible(types.BuildTS(2, 0)))
 			require.False(t, loaded.Visible(types.BuildTS(4, 0)))
+			if tombstone {
+				require.Equal(t, 1, state.tombstoneObjectDTSIndex.Len())
+				_, ok = state.tombstoneObjectDTSIndex.Get(deleted)
+				require.True(t, ok)
+				_, ok = before.tombstoneObjectDTSIndex.Get(entry)
+				require.True(t, ok, "the earlier snapshot must keep the live key")
+			}
 		})
 	}
 }

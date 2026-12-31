@@ -27,11 +27,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/tidwall/btree"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
-
-	"github.com/tidwall/btree"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -40,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	txnTrace "github.com/matrixorigin/matrixone/pkg/txn/trace"
@@ -58,16 +57,13 @@ const (
 
 type PartitionState struct {
 	service string
+	tid     uint64
 
-	// also modify the Copy method if adding fields
-	tid uint64
-
-	// data
-	// Published entries are immutable; clone an existing entry before modifying it.
-	rows *btree.BTreeG[*RowEntry]
+	// Published entries are immutable. Copy must fork each writable index.
+	rows rowIndex
 
 	checkpoints []string
-	//current partitionState can serve snapshot read only if start <= ts <= end
+	// This state can serve snapshot reads only if start <= ts <= end.
 	start types.TS
 	end   types.TS
 	// appliedTo is the latest logtail timestamp that has been fully applied
@@ -81,16 +77,14 @@ type PartitionState struct {
 	contentRevision uint64
 	contentUpper    types.TS
 
-	// index
+	dataObjectsNameIndex      objectNameIndex
+	tombstoneObjectsNameIndex objectNameIndex
 
-	dataObjectsNameIndex      *btree.BTreeG[objectio.ObjectEntry]
-	tombstoneObjectsNameIndex *btree.BTreeG[objectio.ObjectEntry]
+	rowPrimaryKeyIndex       primaryKeyIndex
+	inMemTombstoneRowIdIndex primaryKeyIndex
 
-	rowPrimaryKeyIndex       *btree.BTreeG[*PrimaryIndexEntry]
-	inMemTombstoneRowIdIndex *btree.BTreeG[*PrimaryIndexEntry]
-
-	dataObjectTSIndex       *btree.BTreeG[ObjectIndexByTSEntry]
-	tombstoneObjectDTSIndex *btree.BTreeG[objectio.ObjectEntry]
+	dataObjectTSIndex       objectTimeIndex
+	tombstoneObjectDTSIndex tombstoneTimeIndex
 
 	prefetch bool
 	// noData indicates whether to retain data batch
@@ -233,7 +227,7 @@ func (p *PartitionState) handleDataObjectEntry(
 	// for appendable object, gc rows when delete object
 	if objEntry.GetAppendable() && !objEntry.DeleteTime.IsEmpty() {
 		var numDeleted int64
-		iter := p.rows.Copy().Iter()
+		iter := p.rows.snapshotIter()
 		objID := objEntry.ObjectStats.ObjectName().ObjectId()
 		blkCnt := objEntry.ObjectStats.BlkCnt()
 		if blkCnt != 1 {
@@ -333,13 +327,7 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 	}
 
 	p.tombstoneObjectsNameIndex.Set(objEntry)
-	{ // update or set DTSIndex for objEntry
-		tmpObj := objEntry
-		tmpObj.DeleteTime = types.TS{}
-		// if already exists, delete it first
-		p.tombstoneObjectDTSIndex.Delete(tmpObj)
-		p.tombstoneObjectDTSIndex.Set(objEntry)
-	}
+	p.tombstoneObjectDTSIndex.Set(objEntry)
 
 	// for appendable object, gc rows when delete object
 	if !objEntry.GetAppendable() || objEntry.DeleteTime.IsEmpty() {
@@ -349,7 +337,7 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 	truncatePoint := objEntry.DeleteTime
 
 	var deletedRow *RowEntry
-	var tbIter = p.inMemTombstoneRowIdIndex.Copy().Iter()
+	tbIter := p.inMemTombstoneRowIdIndex.snapshotIter()
 	defer tbIter.Release()
 
 	objID := *objEntry.ObjectName().ObjectId()
@@ -520,7 +508,7 @@ func (p *PartitionState) HandleDataObjectList(
 		// outside the non-appendable groups avoids copying and seeking the row
 		// tree once per persisted object.
 		if objEntry.GetAppendable() {
-			iter := p.rows.Copy().Iter()
+			iter := p.rows.snapshotIter()
 			objID := objEntry.ObjectStats.ObjectName().ObjectId()
 			trunctPoint := startTSCol[idx]
 			blkCnt := objEntry.ObjectStats.BlkCnt()
@@ -591,7 +579,7 @@ func (p *PartitionState) HandleTombstoneObjectList(
 	defer vec.Free(pool)
 	commitTSCol := vector.MustFixedColWithTypeCheck[types.TS](vec)
 
-	var tbIter = p.inMemTombstoneRowIdIndex.Copy().Iter()
+	tbIter := p.inMemTombstoneRowIdIndex.snapshotIter()
 	defer tbIter.Release()
 
 	for idx := 0; idx < statsVec.Length(); idx++ {
@@ -624,13 +612,7 @@ func (p *PartitionState) HandleTombstoneObjectList(
 		}
 
 		p.tombstoneObjectsNameIndex.Set(objEntry)
-		{ // update or set DTSIndex for objEntry
-			tmpObj := objEntry
-			tmpObj.DeleteTime = types.TS{}
-			// if already exists, delete it first
-			p.tombstoneObjectDTSIndex.Delete(tmpObj)
-			p.tombstoneObjectDTSIndex.Set(objEntry)
-		}
+		p.tombstoneObjectDTSIndex.Set(objEntry)
 
 		// for appendable object, gc rows when delete object
 		if !objEntry.GetAppendable() {
@@ -682,13 +664,25 @@ func (p *PartitionState) HandleTombstoneObjectList(
 	})
 }
 
+// A replay of the same physical version must preserve its ID and any
+// existing delete marker without changing an entry held by an older snapshot.
+func replayRow(rows *btree.BTreeG[*RowEntry], id types.Rowid, ts types.TS) *RowEntry {
+	entry := &RowEntry{BlockID: id.CloneBlockID(), RowID: id, Time: ts}
+	if previous, ok := rows.Get(entry); ok {
+		*entry = *previous
+	} else {
+		entry.ID = atomic.AddInt64(&nextRowEntryID, 1)
+	}
+	return entry
+}
+
 func (p *PartitionState) HandleRowsDelete(
 	ctx context.Context,
 	input *api.Batch,
 	packer *types.Packer,
 	_ *mpool.MPool,
 ) {
-	ctx, task := trace.NewTask(ctx, "PartitionState.HandleRowsDelete")
+	_, task := trace.NewTask(ctx, "PartitionState.HandleRowsDelete")
 	defer task.End()
 
 	batch, err := batch.ProtoBatchToBatch(input)
@@ -708,25 +702,13 @@ func (p *PartitionState) HandleRowsDelete(
 		)
 	}
 
-	numDeletes := int64(0)
+	if len(rowIDVector) == 0 {
+		return
+	}
+	rows := p.rows.forWrite()
+	tombstones := p.inMemTombstoneRowIdIndex.forWrite()
 	for i, rowID := range rowIDVector {
-		blockID := rowID.CloneBlockID()
-		pivot := &RowEntry{
-			BlockID: blockID,
-			RowID:   rowID,
-			Time:    timeVector[i],
-		}
-		entry, ok := p.rows.Get(pivot)
-		if ok {
-			copy := *entry
-			entry = &copy
-		}
-		if !ok {
-			entry = pivot
-			entry.ID = atomic.AddInt64(&nextRowEntryID, 1)
-			numDeletes++
-		}
-
+		entry := replayRow(rows, rowID, timeVector[i])
 		entry.Deleted = true
 		if i < len(primaryKeys) {
 			entry.PrimaryIndexBytes = primaryKeys[i]
@@ -735,17 +717,14 @@ func (p *PartitionState) HandleRowsDelete(
 			entry.Batch = batch
 			entry.Offset = int64(i)
 		}
-		p.rows.Set(entry)
-
-		//handle memory deletes for non-appendable block.
-		//p.dirtyBlocks.Set(blockID)
+		rows.Set(entry)
 
 		// primary key
 		if i < len(primaryKeys) && len(primaryKeys[i]) > 0 {
 			pe := &PrimaryIndexEntry{
 				Bytes:      primaryKeys[i],
 				RowEntryID: entry.ID,
-				BlockID:    blockID,
+				BlockID:    entry.BlockID,
 				RowID:      rowID,
 				Time:       entry.Time,
 				Deleted:    entry.Deleted,
@@ -763,11 +742,8 @@ func (p *PartitionState) HandleRowsDelete(
 			Deleted:    entry.Deleted,
 		}
 
-		p.inMemTombstoneRowIdIndex.Set(&index)
+		tombstones.Set(&index)
 	}
-
-	perfcounter.Update(ctx, func(c *perfcounter.CounterSet) {
-	})
 }
 
 func (p *PartitionState) HandleRowsInsert(
@@ -779,7 +755,7 @@ func (p *PartitionState) HandleRowsInsert(
 ) (
 	primaryKeys [][]byte,
 ) {
-	ctx, task := trace.NewTask(ctx, "PartitionState.HandleRowsInsert")
+	_, task := trace.NewTask(ctx, "PartitionState.HandleRowsInsert")
 	defer task.End()
 
 	batch, err := batch.ProtoBatchToBatch(input)
@@ -793,75 +769,42 @@ func (p *PartitionState) HandleRowsInsert(
 		packer,
 	)
 
-	var numInserted int64
+	if len(rowIDVector) == 0 {
+		return primaryKeys
+	}
+	rows := p.rows.forWrite()
+	primary := p.rowPrimaryKeyIndex.forWrite()
 	for i, rowID := range rowIDVector {
-		blockID := rowID.CloneBlockID()
-		pivot := &RowEntry{
-			BlockID: blockID,
-			RowID:   rowID,
-			Time:    timeVector[i],
-		}
-		entry, ok := p.rows.Get(pivot)
-		if ok {
-			copy := *entry
-			entry = &copy
-		}
-		if !ok {
-			entry = pivot
-			entry.ID = atomic.AddInt64(&nextRowEntryID, 1)
-			numInserted++
-		}
-
+		entry := replayRow(rows, rowID, timeVector[i])
 		if !p.noData {
 			entry.Batch = batch
 			entry.Offset = int64(i)
 		}
 		entry.PrimaryIndexBytes = primaryKeys[i]
-		p.rows.Set(entry)
+		rows.Set(entry)
 
-		{
-			pe := &PrimaryIndexEntry{
-				Bytes:      primaryKeys[i],
-				RowEntryID: entry.ID,
-				BlockID:    blockID,
-				RowID:      rowID,
-				Time:       entry.Time,
-				Deleted:    entry.Deleted,
-			}
-			p.rowPrimaryKeyIndex.Set(pe)
-		}
+		primary.Set(&PrimaryIndexEntry{
+			Bytes:      primaryKeys[i],
+			RowEntryID: entry.ID,
+			BlockID:    entry.BlockID,
+			RowID:      rowID,
+			Time:       entry.Time,
+			Deleted:    entry.Deleted,
+		})
 	}
-
-	perfcounter.Update(ctx, func(c *perfcounter.CounterSet) {
-	})
-
-	return
+	return primaryKeys
 }
 
 func (p *PartitionState) Copy() *PartitionState {
-	state := PartitionState{
-		service:                   p.service,
-		tid:                       p.tid,
-		rows:                      p.rows.Copy(),
-		dataObjectsNameIndex:      p.dataObjectsNameIndex.Copy(),
-		tombstoneObjectsNameIndex: p.tombstoneObjectsNameIndex.Copy(),
-		rowPrimaryKeyIndex:        p.rowPrimaryKeyIndex.Copy(),
-		inMemTombstoneRowIdIndex:  p.inMemTombstoneRowIdIndex.Copy(),
-		noData:                    p.noData,
-		dataObjectTSIndex:         p.dataObjectTSIndex.Copy(),
-		tombstoneObjectDTSIndex:   p.tombstoneObjectDTSIndex.Copy(),
-		lastFlushTimestamp:        p.lastFlushTimestamp,
-		start:                     p.start,
-		end:                       p.end,
-		appliedTo:                 p.appliedTo,
-		contentRevision:           p.contentRevision,
-		contentUpper:              p.contentUpper,
-		prefetch:                  p.prefetch,
-	}
-	if len(p.checkpoints) > 0 {
-		state.checkpoints = make([]string, len(p.checkpoints))
-		copy(state.checkpoints, p.checkpoints)
-	}
+	state := *p
+	state.checkpoints = append([]string(nil), p.checkpoints...)
+	state.rows.fork()
+	state.dataObjectsNameIndex.fork()
+	state.tombstoneObjectsNameIndex.fork()
+	state.rowPrimaryKeyIndex.fork()
+	state.inMemTombstoneRowIdIndex.fork()
+	state.dataObjectTSIndex.fork()
+	state.tombstoneObjectDTSIndex.fork()
 	return &state
 }
 
@@ -901,24 +844,12 @@ func NewPartitionState(
 	tid uint64,
 	prefetch bool,
 ) *PartitionState {
-	opts := btree.Options{
-		Degree:  32, // may good for heap alloc
-		NoLocks: true,
-	}
-
 	ps := &PartitionState{
-		service:                   service,
-		tid:                       tid,
-		noData:                    noData,
-		rows:                      btree.NewBTreeGOptions((*RowEntry).Less, opts),
-		dataObjectsNameIndex:      btree.NewBTreeGOptions(objectio.ObjectEntry.ObjectNameIndexLess, opts),
-		tombstoneObjectsNameIndex: btree.NewBTreeGOptions(objectio.ObjectEntry.ObjectNameIndexLess, opts),
-		rowPrimaryKeyIndex:        btree.NewBTreeGOptions((*PrimaryIndexEntry).Less, opts),
-		inMemTombstoneRowIdIndex:  btree.NewBTreeGOptions((*PrimaryIndexEntry).Less, opts),
-		dataObjectTSIndex:         btree.NewBTreeGOptions(ObjectIndexByTSEntry.Less, opts),
-		tombstoneObjectDTSIndex:   btree.NewBTreeGOptions(objectio.ObjectEntry.ObjectDTSIndexLess, opts),
-		start:                     types.MaxTs(),
-		prefetch:                  prefetch,
+		service:  service,
+		tid:      tid,
+		noData:   noData,
+		start:    types.MaxTs(),
+		prefetch: prefetch,
 	}
 	if entry := logutil.GetGlobalLogger().Check(zap.InfoLevel, "partition.state.created"); entry != nil {
 		entry.Write(zap.Uint64("table-id", tid), zap.String("service", service), zap.String("addr", fmt.Sprintf("%p", ps)))
@@ -1003,8 +934,8 @@ func (p *PartitionState) truncateTombstoneObjects(ts types.TS, files *gcObjectLo
 			return false
 		}
 		if p.tombstoneObjectDTSIndex == source {
-			p.tombstoneObjectDTSIndex = source.Copy()
-			p.tombstoneObjectsNameIndex = p.tombstoneObjectsNameIndex.Copy()
+			p.tombstoneObjectDTSIndex.fork()
+			p.tombstoneObjectsNameIndex.fork()
 		}
 		p.tombstoneObjectsNameIndex.Delete(entry)
 		p.tombstoneObjectDTSIndex.Delete(entry)
@@ -1037,7 +968,7 @@ func (p *PartitionState) truncateDataObjectTimes(ts types.TS, files *gcObjectLog
 		return
 	}
 
-	p.dataObjectTSIndex = source.Copy()
+	p.dataObjectTSIndex.fork()
 	for ok := iter.Seek(pivot) || iter.Last(); ok; ok = iter.Prev() {
 		entry := iter.Item()
 		if _, ok := deleted[entry.ShortObjName]; ok && entry.Time.LE(&ts) {
@@ -1053,7 +984,7 @@ func (p *PartitionState) truncateDataObjectNames(ts types.TS, files *gcObjectLog
 			return true
 		}
 		if p.dataObjectsNameIndex == source {
-			p.dataObjectsNameIndex = source.Copy()
+			p.dataObjectsNameIndex.fork()
 		}
 		p.dataObjectsNameIndex.Delete(entry)
 		p.recordTruncatedDelete(entry.DeleteTime)
