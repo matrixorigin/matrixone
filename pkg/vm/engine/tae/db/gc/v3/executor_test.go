@@ -400,16 +400,16 @@ func TestActiveSnapshotsAcrossGCWindows(t *testing.T) {
 		require.NoError(t, job.Execute(ctx))
 		candidates, retained := job.Result()
 		defer candidates.Free(mp)
-		var names []string
-		for i := range candidates.Length() {
-			names = append(names, string(candidates.GetBytesAt(i)))
+		names := make([]string, candidates.Length())
+		for i := range names {
+			names[i] = string(candidates.GetBytesAt(i))
 		}
 		return names, retained
 	}
 	names := func(ids ...byte) []string {
-		var result []string
-		for _, id := range ids {
-			result = append(result, stats(id).ObjectName().String())
+		result := make([]string, len(ids))
+		for i, id := range ids {
+			result[i] = stats(id).ObjectName().String()
 		}
 		return result
 	}
