@@ -1,9 +1,10 @@
 """Cold upgrade of JSON Schema expressions (#36458).
 
 Use an empty, isolated database instance and PyMySQL. Set MO_TEST_PASSWORD.
-Run "python3 json_schema_upgrade.py seed --port PORT" with the legacy
-gojsonschema service (v4.2.9 or pre-change main). Stop it cleanly, start
-the candidate on the same storage, then run the command with "verify".
+Run "python3 json_schema_upgrade.py seed --port PORT" on the published
+predecessor (v4.2.9). Stop it cleanly, start the candidate on the same
+storage, then run the command with "verify". Record the release tag and
+both binary revisions. Pre-change main only covers development snapshots.
 """
 
 import argparse

@@ -260,7 +260,13 @@ Released MatrixOne `v4.2.9` already ships `JSON_SCHEMA_VALID` and `JSON_SCHEMA_V
    - Audit existing rows with `SELECT pk FROM t WHERE NOT JSON_SCHEMA_VALID(...)`. Repair constraint violations and reassign source columns to recompute generated values before rebuilding any affected indexes. See `docs/cn/mysql-compatibility-exceptions.md`.
    - Pre-upgrade stopped backup remains the rollback path if legacy `gojsonschema` semantics are required (restoring it discards post-upgrade writes).
    - No per-feature `MORPCVersion` gate is added (per `upgrade-compatibility.md`: CN/TN/LogService upgrade together after shutdown).
-4. **Verification**. Run `python3 test/manual/issue36458/json_schema_upgrade.py seed --port PORT` against an isolated legacy service. Restart on the same storage with the new binary and run the `verify` phase. The fixture compares stored flags and reports with virtual columns and a view, exercises old and new writes against the persisted `CHECK`, and checks index scans before recomputation, after `UPDATE` and after rebuilding the index.
+4. **Stopped upgrade verification**. Run `python3 test/manual/issue36458/json_schema_upgrade.py seed --port PORT` on an isolated service built from the published predecessor tag. Stop the service cleanly, start the candidate on the same storage and run the script with `verify`. Record both binary revisions. Seeding on pre-change `main` only tests development snapshots.
+
+   The fixture passed from `v4.2.9` (`6c05e42f9f660a207077b050b8ec285ccf3f8103`, catalog `4.0.6` offset 5) to `c571e4b069a60626592443ab510aff14de00d85a` (catalog `4.0.10` offset 3). Both catalogs reached ready state.
+
+   - For rows 1–3, the stored and virtual flags stayed `(1, 1, 1)` while direct calls and the view returned `(0, 0, 1)`. The saved and freshly evaluated reports matched their respective flags.
+   - The existing `CHECK` rejected both an insert and an update with `1.0`. A valid guard allowed row 4, whose enum comparison produced 0.
+   - Forced index scans matched the saved flags before and after recomputation and after rebuilding the index. A second candidate start on the same storage confirmed `(0, 0, 1, 0)` for all four rows, including the view and index lookups.
 
 ---
 
