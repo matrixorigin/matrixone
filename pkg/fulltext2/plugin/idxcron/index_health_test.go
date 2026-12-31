@@ -71,6 +71,10 @@ func TestEmptyGenerationMaintenance(t *testing.T) {
 	}
 
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
 	chunks, bytes := int64(1), int64(44)
 	cfg := fulltext2.TableConfig{DbName: "db", IndexTable: "chunks", MetadataTable: "frames"}
 	rt.SetGlobalVariables(runtime.InternalSQLExecutor, executor.NewMemExecutor(func(sql string) (executor.Result, error) {
