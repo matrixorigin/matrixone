@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 func validatePublicDateCastReplay(ctx CompilerContext, def *plan.TableDef, sqlMode string) error {
@@ -228,44 +229,47 @@ func canReplayDefaultDateCasts(ctx CompilerContext, def *plan.TableDef, col *pla
 	if visit.dateCasts == 0 {
 		return true
 	}
-	if cast, ok := unwrapParenExpr(ast).(*tree.CastExpr); ok && isPublicDateCast(cast) &&
-		d.Expr != nil && d.Expr.Typ.Id == int32(types.T_date) && d.Expr.GetLit() != nil {
-		if text, ok := unwrapParenExpr(cast.Expr).(*tree.NumVal); ok && text.ValType == tree.P_char {
-			candidate, err := types.ParseExplicitDateCast(text.String())
-			saved := d.Expr.GetLit()
-			if err != nil {
-				return saved.Isnull
-			}
-			// Six-zero text acquired a mode-dependent value. A folded
-			// legacy NULL cannot describe both ordinary CREATE modes.
-			if candidate == types.ZeroDate {
-				return stableDateCastText(text.String())
-			}
-			value, ok := saved.Value.(*plan.Literal_Dateval)
-			return !saved.Isnull && ok && value.Dateval == int32(candidate)
+	// Bind in the destination column's domain. A numeric token may reach
+	// CAST as text, and a nested CAST may produce a non-text DATE input.
+	binder := NewDefaultBinderWithColumns(bindCtx, col.Typ, def.Cols)
+	binder.suppressDefaultValueBindType = isAttributedDecimalPlanType(col.Typ)
+	source, err := binder.bindPersistedExpr(unwrapParenExpr(ast), 0, false)
+	if err != nil {
+		return false
+	}
+	sensitive, compactZero := false, false
+	_ = plan.VisitExprTree(source, func(node *plan.Expr) error {
+		if isTextDateCast(node, function.CompactDateCastOverload) {
+			input := node.GetF().Args[0]
+			text, ok := publicDefaultDateText(input)
+			sensitive = sensitive || !ok || !stableDateCastText(text)
+			compactZero = compactZero || publicDefaultCompactZero(input, text)
+		}
+		return nil
+	})
+	if compactZero {
+		return false
+	}
+	if !sensitive {
+		return true
+	}
+	if isTextDateCast(source, function.CompactDateCastOverload) && d.Expr != nil && d.Expr.GetLit() != nil {
+		if text, ok := publicDefaultDateText(source.GetF().Args[0]); ok {
+			return matchesPublicDateDefault(text, d.Expr)
 		}
 	}
 
+	// An executable tree can prove equivalence without evaluating a default
+	// or reading a variable from the SHOW session.
+	if d.Expr != nil && d.Expr.GetLit() == nil {
+		assigned, err := makePlan2AssignmentCastExprForColumn(bindCtx, source, col.Typ, col.GetOriginCaseName())
+		if err == nil && sameTableDumpBoundExpression(d.Expr, assigned) {
+			return true
+		}
+	}
 	probe := publicDateCastSyntax{}
 	if _, ok := ast.Accept(&probe); !ok {
 		return false
-	}
-	if !probe.dateSensitive {
-		return true
-	}
-
-	// A current executable expression can prove equivalence even when
-	// it contains a volatile sibling. Binding alone does not fold it.
-	binder := NewDefaultBinderWithColumns(bindCtx, col.Typ, def.Cols)
-	binder.suppressDefaultValueBindType = isAttributedDecimalPlanType(col.Typ)
-	if d.Expr != nil && d.Expr.GetLit() == nil {
-		bound, err := binder.bindPersistedExpr(unwrapParenExpr(ast), 0, false)
-		if err == nil {
-			assigned, err := makePlan2AssignmentCastExprForColumn(bindCtx, bound, col.Typ, col.GetOriginCaseName())
-			if err == nil && sameTableDumpBoundExpression(d.Expr, assigned) {
-				return true
-			}
-		}
 	}
 	if probe.unsafeToFold || ctx == nil || ctx.GetProcess() == nil {
 		return false
@@ -283,6 +287,81 @@ func canReplayDefaultDateCasts(ctx CompilerContext, def *plan.TableDef, col *pla
 			&tree.AttributeDefault{Expr: ast},
 		},
 	}
-	bound, err := buildDefaultExprWithColumns(bindCtx, column, col.Typ, proc, def.Cols)
-	return err == nil && sameTableDumpBoundExpression(d.Expr, bound.Expr)
+	resolve := proc.GetResolveVariableFunc()
+	for _, mode := range []string{"STRICT_TRANS_TABLES", "STRICT_TRANS_TABLES,NO_ZERO_DATE"} {
+		proc.GetSessionInfo().SqlMode = mode
+		proc.SetResolveVariableFunc(func(name string, system, global bool) (any, error) {
+			if system && !global && strings.EqualFold(name, "sql_mode") {
+				return mode, nil
+			}
+			return resolve(name, system, global)
+		})
+		bound, err := buildDefaultExprWithColumns(bindCtx, column, col.Typ, proc, def.Cols)
+		if err != nil || !sameTableDumpBoundExpression(d.Expr, bound.Expr) {
+			return false
+		}
+	}
+	return true
+}
+
+// Recognize literal text and the exact decimal spelling of an INT64 literal
+// pre-coerced to VARCHAR by DefaultBinder. No runtime conversion is evaluated.
+func publicDefaultDateText(expr *plan.Expr) (string, bool) {
+	if value, ok := expr.GetLit().GetValue().(*plan.Literal_Sval); ok {
+		return value.Sval, true
+	}
+	if expr.Typ.Id != int32(types.T_varchar) || !isCastOverload(expr, 0) {
+		return "", false
+	}
+	arg := expr.GetF().Args[0]
+	if arg.GetLit().GetIsnull() {
+		return "", false
+	}
+	value, ok := arg.GetLit().GetValue().(*plan.Literal_I64Val)
+	if !ok {
+		return "", false
+	}
+	text := strconv.FormatInt(value.I64Val, 10)
+	return text, int32(len(text)) <= expr.Typ.Width
+}
+
+// A six-zero input acquires a value only in some SQL modes. Detect literal
+// concatenation before an executable-tree match can hide that difference.
+func publicDefaultCompactZero(input *plan.Expr, text string) bool {
+	if strings.TrimSpace(text) == "000000" {
+		return true
+	}
+	fn := input.GetF()
+	id, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
+	if id != function.CONCAT {
+		return false
+	}
+	var length int
+	for _, arg := range fn.Args {
+		part, ok := publicDefaultDateText(arg)
+		if !ok || strings.Trim(part, "0") != "" {
+			return false
+		}
+		length += len(part)
+	}
+	return length == 6
+}
+
+func matchesPublicDateDefault(text string, saved *plan.Expr) bool {
+	candidate, err := types.ParseExplicitDateCast(text)
+	lit := saved.GetLit()
+	if err != nil {
+		return lit.Isnull
+	}
+	if lit.Isnull || candidate == types.ZeroDate {
+		return false
+	}
+	switch value := lit.Value.(type) {
+	case *plan.Literal_Dateval:
+		return saved.Typ.Id == int32(types.T_date) && value.Dateval == int32(candidate)
+	case *plan.Literal_Sval:
+		return saved.Typ.Id == int32(types.T_varchar) && value.Sval == candidate.String()
+	default:
+		return false
+	}
 }

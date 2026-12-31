@@ -989,7 +989,7 @@ func GetFunctionByNameWithOverload(
 		return FuncGetResult{}, moerr.NewInvalidInputf(ctx, "function overload %s.%d not found", name, overloadID)
 	}
 	if r.fid == CAST && overloadID == TextTimeCastOverload &&
-		(len(args) != 2 || args[1].Oid != types.T_time || !isTemporalTextSource(args[0].Oid)) {
+		(len(args) != 2 || args[1].Oid != types.T_time || !TextTimeCastSource(args[0].Oid)) {
 		return FuncGetResult{}, moerr.NewInvalidInputf(ctx, "invalid text TIME cast signature %v", args)
 	}
 	if r.fid == CAST && overloadID == CompactDateCastOverload &&

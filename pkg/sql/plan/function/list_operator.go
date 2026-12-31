@@ -2372,7 +2372,7 @@ var supportedOperators = []FuncNew{
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			// cast-operator should check param types strictly
 			if len(inputs) == 2 {
-				if isTemporalTextSource(inputs[0].Oid) && inputs[1].Oid == types.T_time {
+				if TextTimeCastSource(inputs[0].Oid) && inputs[1].Oid == types.T_time {
 					return newCheckResultWithSuccess(int(TextTimeCastOverload))
 				}
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {

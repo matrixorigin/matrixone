@@ -986,6 +986,11 @@ const ExactDecimalCastOverload int32 = 11
 // TextTimeCastOverload keeps saved CAST(0) bindings on duration semantics.
 const TextTimeCastOverload int32 = 12
 
+// TextTimeCastSource reports whether the binder uses the text-to-TIME overload.
+func TextTimeCastSource(source types.T) bool {
+	return isTemporalTextSource(source)
+}
+
 // CompactDateCastOverload is a new persisted identity for explicit text-to-DATE
 // casts. Keep CAST.0 unchanged for released generated columns and defaults.
 const CompactDateCastOverload int32 = 14

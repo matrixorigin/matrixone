@@ -65,6 +65,7 @@ func publicDateReplayRoundTrip(t *testing.T, ctx CompilerContext, def *plan.Tabl
 		defer stmt.Free()
 	}
 	require.NotEmpty(t, sql)
+	t.Logf("standalone SQL with-context=%t hex=%x", withContext, sql)
 	return tableDumpDDLCreate(t, ctx, sql)
 }
 
@@ -77,6 +78,10 @@ func TestPublicDateCastReplayCurrent(t *testing.T) {
 		{"direct ordinary", "create table t (id int primary key,d date default (cast('19990101' as date)))", false},
 		{"direct invalid", "create table t (id int primary key,d date default (cast('010229' as date)))", false},
 		{"literal text", "create table t (id int primary key,d varchar(60) default 'cast(''990101'' as date)')", false},
+		{"varchar coerced integer", "create table t (id int primary key,d varchar(20) default (cast(990101 as date)))", false},
+		{"varchar ordinary integer", "create table t (id int primary key,d varchar(20) default (cast(19990101 as date)))", false},
+		{"datetime source", "create table t (id int primary key,d date default (cast(cast('1999-01-01 00:00:00' as datetime) as date)))", false},
+		{"variables", "create table t (id int primary key,v varchar(64) default @@time_zone,w varchar(64) default (@@time_zone),z varchar(64) default '@@time_zone')", false},
 		{"nested year", "create table t (id int primary key,d int default (year(cast('990101' as date))))", true},
 		{"nested compact", "create table t (id int primary key,d date default (cast(concat('99','0101') as date)))", true},
 		{"ordinary nested", "create table t (id int primary key,d int default (year(cast('1999-01-01' as date))))", false},
@@ -131,6 +136,9 @@ func TestPublicDateCastReplayLegacyBinding(t *testing.T) {
 		{"trimmed DEFAULT", "create table t (d date default (cast(' 990101 ' as date)))", "default for column d"},
 		{"nested DEFAULT", "create table t (d int default (year(cast('990101' as date))))", "default for column d"},
 		{"partially folded", "create table t (v varchar(12),d varchar(24) default (concat(v,cast('990101' as date))))", "default for column d"},
+		{"varchar coerced integer", "create table t (d varchar(20) default (cast(990101 as date)))", "default for column d"},
+		{"variable sibling", "create table t (d varchar(64) default (concat(@@time_zone,cast('990101' as date))))", "default for column d"},
+		{"nested compact zero", "create table t (d date default (cast(concat('00','0000') as date)))", "default for column d"},
 		{"mixed defaults", "create table t (p date default (cast('1999-01-01' as date)), d date default (cast('990101' as date)))", "default for column d"},
 		{"zero default", "create table t (d date default (cast('000000' as date)))", "default for column d"},
 	} {
@@ -165,4 +173,26 @@ func TestPublicDateCastReplayCheckFromCreateSQL(t *testing.T) {
 	def.Createsql = ddl
 	def.Checks = []*plan.CheckDef{nil, {OriginSql: "cast(v as date) is null"}}
 	requirePublicDateReplayRejection(t, ctx, def, "CHECK constraint #2")
+}
+
+func TestPublicDateCastReplayNestedZeroModes(t *testing.T) {
+	for _, mode := range []string{"STRICT_TRANS_TABLES", "STRICT_TRANS_TABLES,NO_ZERO_DATE"} {
+		t.Run(mode, func(t *testing.T) {
+			compiler := newTestCompiler(t, false)
+			proc := compiler.GetProcess()
+			proc.GetSessionInfo().SqlMode = mode
+			resolve := proc.GetResolveVariableFunc()
+			proc.SetResolveVariableFunc(func(name string, system, global bool) (any, error) {
+				if name == "sql_mode" && system && !global {
+					return mode, nil
+				}
+				if resolve != nil {
+					return resolve(name, system, global)
+				}
+				return nil, nil
+			})
+			def := tableDumpDDLCreate(t, compiler, "create table t (d date default (cast(concat('00','0000') as date)))")
+			requirePublicDateReplayRejection(t, compiler, def, "default for column d")
+		})
+	}
 }

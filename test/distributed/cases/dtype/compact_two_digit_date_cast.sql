@@ -73,5 +73,29 @@ insert into date_check_replay values (3, '990101');
 update date_check_replay set v = '1999-01-01' where id = 1;
 select * from date_check_replay order by id;
 
+-- The destination type controls the actual source domain inside CAST.
+create table date_default_domains (id int primary key,
+    compact_value varchar(20) default (cast(990101 as date)),
+    ordinary_value varchar(20) default (cast(19990101 as date)),
+    temporal_value date default (cast(cast('1999-01-01 00:00:00' as datetime) as date)));
+show create table date_default_domains;
+insert into date_default_domains (id) values (1);
+insert into date_default_domains values (2, default, default, default);
+select * from date_default_domains order by id;
+
+-- Standalone default text preserves variables for the writing session.
+set @saved_time_zone = @@session.time_zone;
+create table date_default_variables (id int primary key,
+    v varchar(64) default @@time_zone,
+    w varchar(64) default (@@time_zone),
+    z varchar(64) default '@@time_zone');
+show create table date_default_variables;
+set session time_zone = '+08:00';
+insert into date_default_variables (id) values (1);
+set session time_zone = '+03:00';
+insert into date_default_variables values (2, default, default, default);
+select * from date_default_variables order by id;
+set session time_zone = @saved_time_zone;
+
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
