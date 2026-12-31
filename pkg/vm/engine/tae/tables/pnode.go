@@ -45,6 +45,15 @@ func isScanNoCopy(ctx context.Context) bool {
 	return v
 }
 
+type scanFlushedRowsKey struct{}
+
+// WithFlushedRows makes ScanInMemory of an object return its rows also if a
+// flush has already replaced them by a file. A logtail that ends before the
+// commit of the flush needs them. A flush must not get them.
+func WithFlushedRows(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scanFlushedRowsKey{}, true)
+}
+
 var _ NodeT = (*persistedNode)(nil)
 
 type persistedNode struct {

@@ -65,7 +65,7 @@ func TestBackupRetentionUsesPersistedGCRemainingObjects(t *testing.T) {
 	require.Contains(t, retention.retained, *name.Short())
 	retained := &objectio.BackupObject{Location: stats.ObjectLocation(), TableID: 2,
 		CrateTS: create, DropTS: drop, NeedCopy: true}
-	require.Contains(t, selectBackupObjects([]*objectio.BackupObject{retained}, restore, nil, nil, retention), name.String())
+	require.Contains(t, selectBackupObjects([]*objectio.BackupObject{retained}, restore, retention), name.String())
 	for _, test := range []struct {
 		name         string
 		create, drop types.TS
@@ -83,7 +83,7 @@ func TestBackupRetentionUsesPersistedGCRemainingObjects(t *testing.T) {
 			obj := &objectio.BackupObject{Location: objectio.BuildLocation(name,
 				objectio.NewExtent(0, 0, 1, 1), 1, 0), TableID: 2,
 				CrateTS: test.create, DropTS: test.drop, NeedCopy: true}
-			_, found := selectBackupObjects([]*objectio.BackupObject{obj}, restore, nil, nil, retention)[name.String()]
+			_, found := selectBackupObjects([]*objectio.BackupObject{obj}, restore, retention)[name.String()]
 			require.Equal(t, test.keep, found)
 		})
 	}

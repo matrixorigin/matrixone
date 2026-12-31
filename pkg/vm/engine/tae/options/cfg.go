@@ -68,6 +68,7 @@ type GCCfg struct {
 	CacheSize         int           `toml:"cache-size"`
 	GCMergeCount      int           `toml:"gc-merge-count"`
 	GCScanCount       int           `toml:"gc-scan-count"`
+	GCAccountPaging   bool          `toml:"gc-account-paging"`
 	GCestimateRows    int           `toml:"gc-estimate-rows"`
 	GCProbility       float64       `toml:"gc-probility"`
 	GCDeleteTimeout   time.Duration `toml:"gc-delete-timeout"`

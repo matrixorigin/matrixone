@@ -182,11 +182,16 @@ func (r *objectReaderV1) ReadSubBlock(
 	}
 	meta, _ := metaHeader.SubMeta(blk)
 	ioVecs = make([]fileservice.IOVector, 0, meta.BlockCount())
-	for i := uint32(0); i < meta.BlockCount(); i++ {
-		var ioVec fileservice.IOVector
-		ioVec, err = ReadOneBlockWithMeta(ctx, &meta, r.name, meta.BlockHeader().StartID()+uint16(i), idxs, typs, m, r.fs, columnCacheConstructorFactory, fileservice.Policy(0))
+	start := meta.BlockHeader().StartID()
+	for i := range meta.BlockCount() {
+		ioVec, err := ReadOneBlockWithMeta(ctx, &meta, r.name, start+uint16(i),
+			idxs, typs, m, r.fs, columnCacheConstructorFactory, r.dataReadPolicy)
 		if err != nil {
-			return
+			// The caller gets nothing to release, so drop the blocks read before.
+			for j := range ioVecs {
+				ReleaseIOVector(&ioVecs[j])
+			}
+			return nil, err
 		}
 		ioVecs = append(ioVecs, ioVec)
 	}
@@ -206,11 +211,7 @@ func (r *objectReaderV1) ReadOneSubBlock(
 		return
 	}
 	meta, _ := metaHeader.SubMeta(dataType)
-	ioVec, err = ReadOneBlockWithMeta(ctx, &meta, r.name, blk, idxs, typs, m, r.fs, columnCacheConstructorFactory, fileservice.Policy(0))
-	if err != nil {
-		return
-	}
-	return
+	return ReadOneBlockWithMeta(ctx, &meta, r.name, blk, idxs, typs, m, r.fs, columnCacheConstructorFactory, r.dataReadPolicy)
 }
 
 func (r *objectReaderV1) ReadAll(
@@ -288,6 +289,7 @@ func (r *objectReaderV1) ReadMultiSubBlocks(
 	ioVec = &fileservice.IOVector{
 		FilePath: r.name,
 		Entries:  make([]fileservice.IOEntry, 0),
+		Policy:   r.dataReadPolicy,
 	}
 	for _, opt := range opts {
 		meta, _ := metaHeader.SubMeta(opt.DataType)
