@@ -100,6 +100,43 @@ visible row to establish which values occur under a key. A runtime filter
 from another join may reject a candidate that still matters to both tests.
 The shared scan applies that filter only after the group is complete.
 
+### Projecting a prefix test before a local shuffle
+
+In TPC-H Q14 the only use of the part type above the join is
+`SUM(CASE WHEN p_type LIKE 'PROMO%' THEN ... ELSE ... END)`. The probe
+scan can evaluate the predicate after applying the join's build-key filter.
+The shuffle and join then carry a nullable boolean. The join still emits
+every match, including duplicates. The aggregate keeps the original
+`CASE`, its treatment of NULL and all decimal arithmetic.
+
+[The compiler](../../pkg/sql/compile/local_runtime_filter_domain.go) makes
+this choice after scheduling. A logical filter alone gives no assurance
+that the workers can install it. A direct, single-step SELECT needs one
+local CN, a message board and one valid join-build domain targeting the
+probe scan of a shuffled inner equijoin. A distributed shuffle or a
+prepared plan keeps the string. The compiler copies the scan, join and
+aggregate for this compilation and rechecks the domain. The copies share
+the original analysis counters. A retry starts from the original plan.
+
+[The projection rule](../../pkg/sql/plan/probe_prefix.go) checks that the
+string has a single use at each step, including hidden references. It
+accepts the evaluator's `general_ci` VARCHAR prefix path with a nonempty
+ASCII literal prefix, one trailing `%` and no other wildcard or escape.
+This matters because a row that fails the join can still reach the
+projection. Evaluating the prefix on such a row cannot introduce a
+data-dependent error.
+
+The rule estimates surviving probe rows from the build cardinality and
+probe key distinct count. It moves the test only if that estimate fits
+within the estimated join output. If the runtime filter passes every
+row through, the scan can evaluate more prefixes than expected. The exact
+join still decides which rows contribute to the sum.
+
+In the single-CN SF100 comparison for [#36924](https://github.com/matrixorigin/matrixone/pull/36924),
+Q14 shuffle output fell from 339.41 to 172.58 MiB and mean elapsed time
+from 367.11 to 301.03 ms across four paired starts. Those savings depend
+on placement and filter selectivity.
+
 ## One domain, one physical filter
 
 Each execution generation owns one split-block Bloom filter (`BlockedFilter`)
@@ -146,6 +183,35 @@ positives and publish membership. Shrinking keeps the original allocation.
 An incomplete producer calls `Complete(true)` to switch the domain to PASS.
 Producers discard pending hashes on PASS or after close. Repeated completion
 does no work.
+
+### Sizing a small, selective Bloom filter
+
+At ten bits per key, about 1% of absent keys can pass the Bloom filter.
+When the build covers less than 0.5% of the estimated distinct probe
+keys, false positives can outnumber true matches. Each extra candidate
+can cost the reader a row copy and the join another lookup.
+
+[PR #36945](https://github.com/matrixorigin/matrixone/pull/36945) lets
+the last producer retain more active blocks in this case. The build must
+have at most 65,536 rows and no planned bitmap trial. For sizing only,
+`LocalDomainSource.Complete` adds a quarter of the observed row count,
+rounded down, to the argument of `Shrink`. This targets 12.5 bits per key
+when the existing allocation permits it. The profitability check still
+uses the actual build count and the resulting false-positive rate.
+
+Block counts round up to powers of two. The larger target may round to
+the same size, as in TPC-H Q17, where both 20,031 and 25,038 fit in
+32 KiB. When the target crosses a boundary, the filter can retain twice
+as many active blocks, up to 128 KiB. Probes can touch more cache lines.
+The backing array and peak reservation stay unchanged.
+`TestLocalDomainSelectiveFilterFit` covers the thresholds, bitmap trials
+and the original allocation limit.
+
+In the single-CN SF100 comparison, Q19 was the only query with a change
+in active bytes. Its 48,185 build keys used 128 KiB instead of 64 KiB.
+Of 600,037,902 probes, 1,606,166 passed, down from 6,621,171. The exact
+join still checks every candidate. Mean Q19 time across four paired
+starts fell from 257.35 to 228.92 ms.
 
 ### Probing repeated join keys
 

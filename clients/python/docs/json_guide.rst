@@ -149,11 +149,12 @@ Cast JSON values to SQL types for numeric operations:
 Boolean Handling
 ~~~~~~~~~~~~~~~~
 
-Work with JSON boolean values naturally:
+Use Python ``True`` and ``False`` to match JSON booleans. The Python strings
+``'true'`` and ``'false'`` match JSON strings.
 
 .. code-block:: python
 
-   # Use Python True/False directly (recommended)
+   # Match {"active": true} as in the Laptop example
    active_products = client.query(Product).filter(
        Product.specifications['active'] == True
    ).all()
@@ -162,9 +163,9 @@ Work with JSON boolean values naturally:
        Product.specifications['active'] == False
    ).all()
 
-   # Or use string literals
-   verified = client.query(Product).filter(
-       Product.specifications['verified'] == 'true'
+   # Match {"active": "true"} when the flag is stored as text
+   products_with_text_flag = client.query(Product).filter(
+       Product.specifications['active'] == 'true'
    ).all()
 
    # Use .asbool for explicit boolean conversion
@@ -364,15 +365,11 @@ Best Practices
 
 3. **Boolean Comparisons**
    
-   Use Python booleans directly:
+   For a boolean field, compare the JSON path directly with a Python boolean.
 
    .. code-block:: python
 
-      # ✅ Recommended: Python boolean
       Product.specifications['active'] == True
-      
-      # ✅ Also works: String
-      Product.specifications['active'] == 'true'
 
 4. **Batch Inserts**
    
@@ -504,18 +501,14 @@ Common Issues
 
 .. code-block:: python
 
-   # May not work consistently
-   Product.specifications['active'] == 1
+   # This looks for the JSON string "true".
+   Product.specifications['active'] == 'true'
 
-**Solution**: Use Python boolean or explicit string:
+**Solution**: For a document containing ``{"active": true}``, use Python ``True``.
 
 .. code-block:: python
 
-   # ✅ Use Python boolean
    Product.specifications['active'] == True
-   
-   # ✅ Or explicit string
-   Product.specifications['active'] == 'true'
 
 Performance Considerations
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

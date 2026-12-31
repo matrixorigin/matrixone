@@ -1207,6 +1207,12 @@ func (x Decimal128) Div128Trunc(y Decimal128) (Decimal128, error) {
 	return x.div128TruncWithContext(defaultParseContext, y)
 }
 
+// Div128TruncQuoRem divides unsigned coefficient magnitudes and returns
+// the exact quotient and remainder. Signed callers restore the sign.
+func (x Decimal128) Div128TruncQuoRem(y Decimal128) (Decimal128, Decimal128, error) {
+	return x.div128TruncQuoRemWithContext(defaultParseContext, y)
+}
+
 // Div256 rounds unsigned coefficient magnitudes half up using the shared owner.
 func (x Decimal256) Div256(y Decimal256) (Decimal256, error) {
 	quotient, remainder, err := x.div256TruncQuoRem(y)

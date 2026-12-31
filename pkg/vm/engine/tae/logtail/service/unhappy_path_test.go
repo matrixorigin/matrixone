@@ -231,7 +231,8 @@ func TestDisconnectedCatalogPullReleasesWorkerForReconnect(t *testing.T) {
 	}
 	require.NotNil(t, receiveCapturedLogtailResponse(t, newTransport).GetSubscribeResponse())
 	require.Zero(t, oldSession.Active())
-	require.Equal(t, 1, newSession.Active())
+	// The session counts the table just after it sent the response.
+	require.Eventually(t, func() bool { return newSession.Active() == 1 }, 10*time.Second, time.Millisecond)
 }
 
 func TestAbandonedSubscriptionPullReleasesLateCallback(t *testing.T) {
