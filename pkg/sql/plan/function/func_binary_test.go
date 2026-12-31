@@ -3188,7 +3188,7 @@ var dateFormatScenarios = []dateFormatScenario{
 	{name: "all_tokens", format: `%b %M %m %c %D %d %e %j %k %h %i %p %r %T %s %f %U %u %V %v %a %W %w %X %x %Y %y %%`, pairs: [4]dateFormatPair{
 		{"2010-01-07 23:12:34.12345", `Jan January 01 1 7th 07 7 007 23 11 12 PM 11:12:34 PM 23:12:34 34 123450 01 01 01 01 Thu Thursday 4 2010 2010 2010 10 %`},
 		{"2012-12-21 23:12:34.123456", "Dec December 12 12 21st 21 21 356 23 11 12 PM 11:12:34 PM 23:12:34 34 123456 51 51 51 51 Fri Friday 5 2012 2012 2012 12 %"},
-		{"0001-01-01 00:00:00.123456", `Jan January 01 1 1st 01 1 001 0 12 00 AM 12:00:00 AM 00:00:00 00 123456 00 00 53 01 Mon Monday 1 0000 0001 0001 01 %`},
+		{"0001-01-01 00:00:00.123456", `Jan January 01 1 1st 01 1 001 0 12 00 AM 12:00:00 AM 00:00:00 00 123456 00 01 53 01 Mon Monday 1 0000 0001 0001 01 %`},
 		{"2016-09-3 00:59:59.123456", `Sep September 09 9 3rd 03 3 247 0 12 59 AM 12:59:59 AM 00:59:59 59 123456 35 35 35 35 Sat Saturday 6 2016 2016 2016 16 %`},
 	}},
 	{name: "comma_datetime", format: `%Y,%m,%d %H:%i:%s`, pairs: [4]dateFormatPair{

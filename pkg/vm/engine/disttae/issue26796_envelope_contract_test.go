@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -684,7 +685,7 @@ func TestIssue26796MembershipFilterGatesExactProbePath(t *testing.T) {
 
 	newTxn := func(t *testing.T) (*Transaction, *fileservice.Pool[*types.Packer]) {
 		t.Helper()
-		txn, pool := newIssue26796TxnWithTable(t, issue26796SecTable, issue26796SecTableID, tableDef())
+		txn, pool := newIssue26796TxnWithTable(t, issue26796SecTable, issue26796SecTableID, tableDef(), timestamp.Timestamp{})
 		insert(t, txn, 1, 11, 101)
 		insert(t, txn, 2, 22, 102)
 		insert(t, txn, 3, 33, 103)

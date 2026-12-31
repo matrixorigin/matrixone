@@ -1310,6 +1310,18 @@ func validateBoundWriteLayout(bound, published *catalog.Schema) error {
 	return moerr.NewTxnNeedRetryWithDefChangedNoCtx()
 }
 
+// isLosslessVarlenaWidening reports whether actual is a strict lossless width
+// widening of expected produced by CN in-place ReplaceDef (which updates CN
+// catalog width without sending ReplaceDef to TN).
+func isLosslessVarlenaWidening(expected, actual types.Type) bool {
+	return actual.Oid == expected.Oid &&
+		expected.Oid.IsVarlenaWidthIncrease(expected.Width, actual.Width) &&
+		actual.Size == expected.Size &&
+		actual.Scale == expected.Scale &&
+		actual.Charset == expected.Charset &&
+		actual.CollationVersion == expected.CollationVersion
+}
+
 // RPC validates the declared names against the bound schema. Validate the
 // physical batch here before positional dedup or append consumes any vector.
 func validateAppendBatchSchema(schema *catalog.Schema, data *batch.BatchWithDeletes) error {
@@ -1319,7 +1331,8 @@ func validateAppendBatchSchema(schema *catalog.Schema, data *batch.BatchWithDele
 	rows := data.Length()
 	for i, vec := range data.Vecs {
 		col := schema.ColDefs[i]
-		if vec == nil || batch.IsPlaceholder(vec) || vec.Length() != rows || !col.Type.Eq(*vec.GetType()) {
+		if vec == nil || batch.IsPlaceholder(vec) || vec.Length() != rows ||
+			(!col.Type.Eq(*vec.GetType()) && !isLosslessVarlenaWidening(col.Type, *vec.GetType())) {
 			return moerr.NewInvalidInputNoCtxf("invalid append batch column %q at position %d", col.Name, i)
 		}
 	}
@@ -1329,6 +1342,11 @@ func validateAppendBatchSchema(schema *catalog.Schema, data *batch.BatchWithDele
 		}
 	}
 	return nil
+}
+
+func (tbl *txnTable) hasDataWrites() bool {
+	space := tbl.dataTable.tableSpace
+	return space != nil && (space.node != nil || len(space.stats) > 0)
 }
 
 func (tbl *txnTable) AddDataFiles(ctx context.Context, stats *vector.Vector) (err error) {
@@ -1491,6 +1509,9 @@ func (tbl *txnTable) UpdateObjectStats(
 }
 
 func (tbl *txnTable) AlterTable(ctx context.Context, req *apipb.AlterTableReq) error {
+	if req.Kind == apipb.AlterKind_AddColumn && req.GetAddColumn().GetColumn().GetSeqnum() != 0 && tbl.hasDataWrites() {
+		return moerr.NewNotSupportedNoCtx("ADD COLUMN after uncommitted writes in the same transaction requires ALGORITHM=COPY")
+	}
 	switch req.Kind {
 	case apipb.AlterKind_UpdateConstraint,
 		apipb.AlterKind_UpdateComment,

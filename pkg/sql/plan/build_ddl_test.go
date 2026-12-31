@@ -2236,6 +2236,7 @@ func TestGenViewTableDefPersistsExpandedStarForMultiStatementRootSQL(t *testing.
 	var viewData ViewData
 	require.NoError(t, json.Unmarshal([]byte(tableDef.GetViewSql().GetView()), &viewData))
 	require.Contains(t, viewData.Stmt, "; select 1")
+	require.NotContains(t, viewData.Stmt, "*")
 	require.NotContains(t, viewData.Definition, "*")
 	require.Contains(t, viewData.Definition, "`nation`.`n_nationkey`")
 }

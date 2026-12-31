@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -258,4 +259,30 @@ func resetChildren(arg *Projection, m *mpool.MPool) *colexec.MockOperator {
 	arg.Children = nil
 	arg.AppendChild(op)
 	return op
+}
+
+func TestProjectionSiblingStandalone(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	baseline := proc.Mp().CurrNB()
+	t.Cleanup(func() { require.Equal(t, baseline, proc.Mp().CurrNB()) })
+	arg := NewArgument()
+	defer arg.Release()
+	defer arg.Free(proc, false, nil)
+	input := batch.NewWithSize(1)
+	input.Vecs[0] = testutil.MakeVarcharVector([]string{"a", "abcd"}, nil, proc.Mp())
+	input.SetRowCount(2)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+	defer child.Free(proc, false, nil)
+	arg.AppendChild(child)
+	length, err := function.GetFunctionByName(proc.Ctx, "length", []types.Type{types.T_varchar.ToType()})
+	require.NoError(t, err)
+	for range 2 {
+		arg.ProjectList = append(arg.ProjectList, plan.NewFunctionExpr(length.GetReturnType().PlanType(), &plan.ObjectRef{Obj: length.GetEncodedOverloadID(), ObjName: "length"}, []*plan.Expr{makeProjectionCol(0, types.T_varchar)}))
+	}
+	require.NoError(t, arg.Prepare(proc))
+	defer arg.Reset(proc, false, nil)
+	result, err := vm.Exec(arg, proc)
+	require.NoError(t, err)
+	require.Same(t, result.Batch.Vecs[0], result.Batch.Vecs[1])
+	require.Equal(t, []int64{1, 4}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0]))
 }

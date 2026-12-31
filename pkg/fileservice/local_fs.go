@@ -174,14 +174,7 @@ func newLocalFS(
 // never rejects valid DISK-V2 data; a false negative (e.g. an unframed cache
 // file scanned first) just falls back to the object-header magic guard on read.
 func (l *LocalFS) checkNotCRCFramed() error {
-	var first string
-	_ = filepath.WalkDir(l.rootPath, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		first = p
-		return filepath.SkipAll
-	})
+	first := anyFile(l.rootPath)
 	if first == "" {
 		return nil // empty dir: fresh deploy
 	}
@@ -207,6 +200,31 @@ func (l *LocalFS) checkNotCRCFramed() error {
 				"(e.g. the etc/v1 launch configs)", l.rootPath)
 	}
 	return nil
+}
+
+// anyFile returns the path of a file under dir, or "" if there is none. It does
+// not list the whole directory, which can have millions of files.
+func anyFile(dir string) string {
+	d, err := os.Open(dir)
+	if err != nil {
+		return ""
+	}
+	defer d.Close()
+	for {
+		entries, err := d.ReadDir(16)
+		for _, entry := range entries {
+			path := filepath.Join(dir, entry.Name())
+			if entry.IsDir() {
+				path = anyFile(path)
+			}
+			if path != "" {
+				return path
+			}
+		}
+		if err != nil {
+			return ""
+		}
+	}
 }
 
 // newChecksumOSFile wraps a *os.File for read/write, honoring l.noChecksum to

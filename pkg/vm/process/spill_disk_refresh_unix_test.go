@@ -32,17 +32,36 @@ type spillRefreshTestFS struct {
 	root func() string
 }
 
+// Record the actual Statfs result. RootPath alone only proves an attempt,
+// and a second Statfs could observe a different amount of free space.
+func observeSpillDiskSample(proc *Process, available *atomic.Uint64) func() uint64 {
+	return func() uint64 {
+		free := proc.automaticSpillDiskAvailable()
+		available.Store(free)
+		return free
+	}
+}
+
+func requireSampledSpillCaps(t *testing.T, g *ExecutionResourceGeneration, free, explicit uint64) {
+	t.Helper()
+	require.Equal(t, free > 0, g.budget.spillDiskAutomatic)
+	wantCN := automaticSpillDiskCap(free)
+	wantQuery := wantCN
+	if free == 0 {
+		wantCN = defaultSpillCap(g.budget.AggregateCap())
+		wantQuery = defaultSpillCap(g.Cap())
+	}
+	if explicit > 0 {
+		wantQuery = explicit
+	}
+	require.Equal(t, max(wantCN, explicit), g.budget.SpillDiskCap())
+	require.Equal(t, wantQuery, g.SpillDiskCap())
+}
+
 func TestMemoryOnlyBudgetPromotesBeforeSpill(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		t.Run(map[bool]string{false: "automatic", true: "explicit"}[explicit], func(t *testing.T) {
-			const service = "__process_local_cn__"
-			previous, present := executionResourceCNBudgets.LoadAndDelete(service)
-			t.Cleanup(func() {
-				executionResourceCNBudgets.Delete(service)
-				if present {
-					executionResourceCNBudgets.Store(service, previous)
-				}
-			})
+			service := isolateSpillLedger(t)
 			path := t.TempDir()
 			local, err := fileservice.NewLocalFS(context.Background(), defines.LocalFileServiceName, path, fileservice.DisabledCacheConfig, nil)
 			require.NoError(t, err)
@@ -59,6 +78,11 @@ func TestMemoryOnlyBudgetPromotesBeforeSpill(t *testing.T) {
 			require.Zero(t, samples.Load(), "memory admission must not inspect the spill filesystem")
 			memory, err := admit(256)
 			require.NoError(t, err)
+			defer func() {
+				require.True(t, memory.Release())
+				require.Zero(t, proc.Base.executionResourceBudget.Used())
+				require.Zero(t, proc.Base.executionResourceBudget.budget.AggregateUsed())
+			}()
 			generation := proc.Base.executionResourceBudget
 			require.NotNil(t, generation)
 			t.Cleanup(generation.budget.Close)
@@ -68,6 +92,8 @@ func TestMemoryOnlyBudgetPromotesBeforeSpill(t *testing.T) {
 
 			child := &Process{Base: &BaseProcess{}}
 			require.Error(t, child.BorrowViewSchemaResources(proc, generation), "unpromoted memory authority cannot be shared as a full budget")
+			var available atomic.Uint64
+			sample := observeSpillDiskSample(proc, &available)
 			const readers = 8
 			results := make(chan *ExecutionResourceGeneration, readers)
 			errors := make(chan error, readers)
@@ -76,7 +102,7 @@ func TestMemoryOnlyBudgetPromotesBeforeSpill(t *testing.T) {
 				done.Add(1)
 				go func() {
 					defer done.Done()
-					current, e := proc.GetExecutionResourceBudget()
+					current, e := proc.getExecutionResourceBudget(sample)
 					results <- current
 					errors <- e
 				}()
@@ -88,19 +114,18 @@ func TestMemoryOnlyBudgetPromotesBeforeSpill(t *testing.T) {
 			}
 			require.Equal(t, int32(1), samples.Load(), "promotion must sample once for the generation")
 			require.True(t, generation.spillDiskInitialized.Load())
-			require.Positive(t, generation.SpillDiskCap())
-			if explicit {
-				require.Equal(t, uint64(lim.SpillSize), generation.SpillDiskCap())
-			}
+			shared, ok := executionResourceCNBudgets.Load(service)
+			require.True(t, ok)
+			require.Same(t, shared, generation.budget)
+			requireSampledSpillCaps(t, generation, available.Load(), uint64(lim.SpillSize))
 			require.NoError(t, child.BorrowViewSchemaResources(proc, generation))
 			borrowed, err := child.GetExecutionResourceBudget()
 			require.NoError(t, err)
 			require.Same(t, generation, borrowed)
-			disk, err := generation.ReserveSpillDisk(1)
-			require.NoError(t, err)
-			disk.Release()
-			memory.Release()
-			require.Zero(t, generation.Used())
+			requireSpillByteAdmission(t, borrowed)
+			require.Equal(t, int32(1), samples.Load())
+			require.Equal(t, uint64(256), generation.Used())
+			require.Equal(t, uint64(256), generation.budget.AggregateUsed())
 		})
 	}
 }
@@ -232,20 +257,15 @@ func TestMemoryOnlyBudgetPromotionPreservesInvalidatedSpillSample(t *testing.T) 
 func (fs *spillRefreshTestFS) RootPath() string { return fs.root() }
 
 func TestGetExecutionResourceBudgetSamplesSharedSpillLedger(t *testing.T) {
-	const service = "__process_local_cn__"
-	previous, present := executionResourceCNBudgets.LoadAndDelete(service)
-	t.Cleanup(func() {
-		executionResourceCNBudgets.Delete(service)
-		if present {
-			executionResourceCNBudgets.Store(service, previous)
-		}
-	})
+	service := isolateSpillLedger(t)
 	path := t.TempDir()
 	local, err := fileservice.NewLocalFS(context.Background(), defines.LocalFileServiceName, path, fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { local.Close(context.Background()) })
 	var shared *ExecutionResourceBudget
+	samples := 0
 	fs := &spillRefreshTestFS{FileService: local, root: func() string {
+		samples++
 		// The filesystem must be sampled after resolving the winning ledger,
 		// even for the first process on this CN.
 		value, ok := executionResourceCNBudgets.Load(service)
@@ -254,18 +274,23 @@ func TestGetExecutionResourceBudgetSamplesSharedSpillLedger(t *testing.T) {
 		return path
 	}}
 	first := &Process{Base: &BaseProcess{FileService: fs, Lim: Limitation{Size: 2 << 20}}}
-	firstGeneration, err := first.GetExecutionResourceBudget()
+	var available atomic.Uint64
+	firstGeneration, err := first.getExecutionResourceBudget(observeSpillDiskSample(first, &available))
 	require.NoError(t, err)
-	t.Cleanup(shared.Close)
+	t.Cleanup(firstGeneration.budget.Close)
 	t.Cleanup(firstGeneration.Close)
+	require.Equal(t, 1, samples)
 	require.Same(t, shared, firstGeneration.budget)
-	require.True(t, shared.spillDiskAutomatic)
-	require.Positive(t, firstGeneration.SpillDiskCap())
+	requireSampledSpillCaps(t, firstGeneration, available.Load(), 0)
+	requireSpillByteAdmission(t, firstGeneration)
+	require.Zero(t, firstGeneration.Used())
+	require.Zero(t, shared.AggregateUsed())
 
 	// A real GetExecutionResourceBudget refresh must validate the ledger around
 	// Statfs, not capture an already-sampled value in its callback. The explicit
 	// cap reset during RootPath must survive that in-flight automatic refresh.
 	fs.root = func() string {
+		samples++
 		require.NoError(t, shared.SetSpillCaps(4096, 0))
 		return path
 	}
@@ -273,6 +298,7 @@ func TestGetExecutionResourceBudgetSamplesSharedSpillLedger(t *testing.T) {
 	secondGeneration, err := second.GetExecutionResourceBudget()
 	require.NoError(t, err)
 	t.Cleanup(secondGeneration.Close)
+	require.Equal(t, 2, samples)
 	require.Same(t, shared, secondGeneration.budget)
 	require.Equal(t, uint64(4096), shared.SpillDiskCap())
 	require.Equal(t, uint64(4096), secondGeneration.SpillDiskCap())

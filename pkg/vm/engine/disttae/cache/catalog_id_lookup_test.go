@@ -303,12 +303,21 @@ func TestTableIDIndexReplacedVersion(t *testing.T) {
 func BenchmarkGetTableByID(b *testing.B) {
 	for _, tables := range []int{1000, 100000} {
 		cc := NewCatalog()
+		names := make([]string, tables)
 		for i := range tables {
-			cc.setTableItem(&TableItem{AccountId: 1, DatabaseId: 10, Name: fmt.Sprintf("t%08d", i),
+			names[i] = fmt.Sprintf("t%08d", i)
+			cc.setTableItem(&TableItem{AccountId: 1, DatabaseId: 10, Name: names[i],
 				Id: uint64(i + 1000), Ts: timestamp.Timestamp{PhysicalTime: 1}}, false)
 		}
 		ts := timestamp.Timestamp{PhysicalTime: 100}
 		for name, lookup := range map[string]func(uint64) *TableItem{
+			"name": func(id uint64) *TableItem {
+				item := &TableItem{AccountId: 1, DatabaseId: 10, Name: names[id-1000], Ts: ts}
+				if !cc.GetTable(item) {
+					return nil
+				}
+				return item
+			},
 			"index": func(id uint64) *TableItem { return cc.GetTableByIdAndTime(1, 0, id, ts) },
 			"scan":  func(id uint64) *TableItem { return scanTableByIDForTest(cc, 1, 0, id, ts) },
 		} {

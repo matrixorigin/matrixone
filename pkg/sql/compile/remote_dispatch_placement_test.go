@@ -15,14 +15,20 @@
 package compile
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -187,4 +193,105 @@ func TestNormalizeRemoteDispatchReceiverAddresses(t *testing.T) {
 	})
 
 	normalizeRemoteDispatchReceiverAddresses(nil, placementTestCN1)
+}
+
+func TestRemoteMergeConnectorPlacement(t *testing.T) {
+	nodes := engine.Nodes{{Addr: placementTestCN1, Id: "cn1"}, {Addr: placementTestCN2, Id: "cn2"}}
+	c := newCompileForShuffleJoinTest(t, nodes)
+	t.Cleanup(c.proc.Free)
+	scan := newScope(Remote)
+	scan.NodeInfo = scopeNodeWithMcpu(nodes[1], 2)
+	scan.Proc = c.proc.NewNoContextChildProc(0)
+	scan.setRootOperator(table_scan.NewArgument())
+	inner := c.newMergeScope([]*Scope{scan})
+	root := c.newMergeScope([]*Scope{inner})
+	t.Cleanup(root.release)
+	data, err := encodeRemoteScope(root, c.proc)
+	require.NoError(t, err)
+	decode := func(t *testing.T) *Scope {
+		restored, err := decodeScope(data, c.proc, true, nil)
+		require.NoError(t, err)
+		t.Cleanup(restored.release)
+		normalizeRemoteDispatchReceiverAddresses(restored, placementTestCN2)
+		return restored.PreScopes[0]
+	}
+	for _, fail := range []bool{false, true} {
+		name := "data"
+		if fail {
+			name = "error"
+		}
+		t.Run(name, func(t *testing.T) {
+			merged := decode(t)
+			reg := merged.Proc.Reg.MergeReceivers[0]
+			merged.PreScopes[0].Proc.BuildPipelineContext(t.Context())
+			defer merged.PreScopes[0].Proc.Cancel(nil)
+			_, workers := newParallelScope(merged.PreScopes[0])
+			require.Len(t, workers, 2)
+			first := workers[0].RootOp.(*connector.Connector)
+			second := workers[1].RootOp.(*connector.Connector)
+			require.Same(t, reg, first.Reg)
+			require.Same(t, reg, second.Reg)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			receiver := process.InitPipelineSignalReceiver(ctx, merged.Proc.Reg.MergeReceivers)
+			first.Reset(workers[0].Proc, false, nil)
+			select {
+			case <-reg.Done():
+				t.Fatal("first worker closed the shared edge")
+			default:
+			}
+			if fail {
+				cause := errors.New("second worker failed")
+				second.Reset(workers[1].Proc, true, cause)
+				_, err := receiver.GetNextBatch(nil)
+				require.ErrorIs(t, err, cause)
+				return
+			}
+			row := batch.NewWithSize(0)
+			row.SetRowCount(1)
+			require.True(t, second.Reg.SendDataDirect(ctx, row, nil))
+			second.Reset(workers[1].Proc, false, nil)
+			got, err := receiver.GetNextBatch(nil)
+			require.NoError(t, err)
+			require.Same(t, row, got)
+			got, err = receiver.GetNextBatch(nil)
+			require.NoError(t, err)
+			require.Nil(t, got)
+		})
+	}
+	require.Equal(t, 1, inner.Proc.Reg.MergeReceivers[0].NilBatchCnt)
+}
+
+func TestRemoteMergeConnectorBoundaries(t *testing.T) {
+	c := newCompileForShuffleJoinTest(t, engine.Nodes{{Addr: placementTestCN1}})
+	t.Cleanup(c.proc.Free)
+	root := newPlacementTestScope(c.proc, Merge, placementTestCN1, 0)
+	t.Cleanup(root.release)
+	addInput := func(addr string, dop, initial int, op vm.Operator) *process.WaitRegister {
+		input := newPlacementTestScope(c.proc, Remote, addr, 0)
+		input.NodeInfo.Mcpu = dop
+		input.RootOp = op
+		reg := process.NewPipelineEdge(dop, initial)
+		input.setRootOperator(connector.NewArgument().WithReg(reg))
+		root.PreScopes = append(root.PreScopes, input)
+		root.Proc.Reg.MergeReceivers = append(root.Proc.Reg.MergeReceivers, reg)
+		return reg
+	}
+	remote := addInput(placementTestCN1, 2, 2, table_scan.NewArgument())
+	single := addInput(placementTestCN2, 1, 1, table_scan.NewArgument())
+	ordered := addInput(placementTestCN2, 2, 1, table_scan.NewArgument())
+	ordered.OrderedStream = true
+	serial := addInput(placementTestCN2, 2, 1, merge.NewArgument())
+	a := newPlacementTestScope(c.proc, Remote, placementTestCN2, 0)
+	a.RootOp = table_scan.NewArgument()
+	b := newPlacementTestScope(c.proc, Remote, placementTestCN2, 0)
+	b.RootOp = table_scan.NewArgument()
+	shared := c.newMergeScopeByCN([]*Scope{a, b}, engine.Node{Addr: placementTestCN2})
+	root.PreScopes = append(root.PreScopes, shared)
+	normalizeRemoteDispatchReceiverAddresses(root, placementTestCN2)
+	require.Equal(t, 1, remote.NilBatchCnt)
+	require.Equal(t, 1, single.NilBatchCnt)
+	require.Equal(t, 1, ordered.NilBatchCnt)
+	require.Equal(t, 1, serial.NilBatchCnt)
+	require.Equal(t, 2, shared.Proc.Reg.MergeReceivers[0].NilBatchCnt)
 }
