@@ -99,7 +99,7 @@ func timestampPairDatetimeToTime(value types.Datetime) (types.Time, bool) {
 	return types.Time(timeOfDay).TruncateToScale(6), false
 }
 
-func isTimestampPairCompactDatetime(text string) bool {
+func isCompactDatetimeText(text string) bool {
 	if len(text) < 14 {
 		return false
 	}
@@ -195,7 +195,7 @@ func newTimestampPairTimeReader(vec *vector.Vector, proc *process.Process) (time
 			if text == "" {
 				return 0, true
 			}
-			if isTimestampPairCompactDatetime(text) {
+			if isCompactDatetimeText(text) {
 				datetime, err := types.ParseDatetime(text, 6)
 				if err == nil {
 					return timestampPairDatetimeToTime(datetime)

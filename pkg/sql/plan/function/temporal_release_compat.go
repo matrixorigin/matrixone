@@ -27,6 +27,14 @@ import (
 // Keep those executors available for DEFAULT/ON UPDATE and generated/check
 // expressions. New SQL binds appended overloads; compatibility costs stay off
 // the new execution path, and reading metadata never rewrites shared catalog state.
+func legacyImplicitCast(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if isTemporalTextSource(args[0].GetType().Oid) && result.GetResultVector().GetType().Oid == types.T_time {
+		return strToTime(proc, vector.GenerateFunctionStrParameter(args[0]),
+			vector.MustFunctionResult[types.Time](result), length, castModeLegacyTime)
+	}
+	return NewCast(args, result, proc, length)
+}
+
 func legacyExtract(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if !ivecs[0].IsConst() {
 		return moerr.NewInternalError(proc.Ctx, "invalid input for extract")

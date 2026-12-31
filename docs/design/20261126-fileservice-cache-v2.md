@@ -573,9 +573,39 @@ its leader's caller code ends with its own context.
   bf8b28a928, a `Read` served whole by the memory cache (4 KiB entries, 256 objects or one,
   1 to 12 CPUs, 6 runs each, Apple M2 Max) took about 1% longer. A slow read delays only
   the completion of deletes of its own object. Memory-cache callbacks (`PostSet`,
-  `PostEvict`) run under per-key callback locks, as on main: a callback that deletes an
-  object whose removal notifies under the lock it holds waits for itself. No caller in
-  the repository sets these callbacks. Not taken: `Delete` waiting for the reads (a cache
+  `PostEvict`) are serialized per exact key only while that key is active. With no
+  `PostSet`, insertion returns immediately and never waits for an eviction callback.
+  With both callbacks, waiting for an earlier notification during insertion
+  would let a nested read wait on the very I/O merge whose leader is publishing
+  the value. This also affects followers that joined before the cache update.
+  Instead, 256 shards track active keys. The owner runs callbacks outside the
+  shard lock. A concurrent insertion records only its sequence and returns,
+  leaving the leader free to complete the merge. At handoff the owner retains
+  the replacement under the cache index lock only if that sequence is current.
+  It releases that reference after notification. This lookup does not affect
+  admission or eviction priority. Superseded values cannot build up a backlog.
+  Removing the generation being announced marks it for eviction after the
+  last set callback, unless the key has since been replaced. The initial
+  notification borrows the caller's reference. Eviction-only removals retain
+  synchronous backpressure. The last owner clears the state and wakes any
+  waiters, including during panic or `Goexit`.
+  Callbacks must be short and must not call back into the file service or
+  its caches. The self-delete and nested-read tests defend against specific
+  cycles, not arbitrary reentrancy (for example, recursively removing the
+  same key from an eviction-only callback can still wait on itself).
+  `CacheConfig.SetRemoteCacheCallback` does nothing unless `RemoteCacheEnabled` is true
+  and `KeyRouterFactory` is non-nil. When enabled, it initializes the key router once and
+  appends two routing callbacks: `PostSet` queues `gossip.Operation_Set`, and `PostEvict`
+  queues `gossip.Operation_Delete`; neither callback reads the file service. `KeyRouter`
+  appends these notices to a local queue and the gossip worker forwards them later, so the
+  route is an asynchronous hint rather than an ordering or durability guarantee. A full
+  queue can drop a notice; a stale route, miss, error, or timeout only loses the remote-cache
+  shortcut and the reader falls back to storage. A nil router returned by the factory queues
+  nothing. `createFileServiceWithCreator` in `cmd/mo-service/config.go` and
+  `createFileService` in `pkg/embed/config.go` invoke this setup for every configured file
+  service before constructing it. These built-in callbacks do not recursively mutate the
+  local cache.
+  Not taken: `Delete` waiting for the reads (a cache
   callback that deletes the same object would wait for the read that runs it; reviewed
   2026-12-04), and a generation check under the memory cache's own lock (a change to
   s3fifo's insert path; reviewed 2026-12-04).

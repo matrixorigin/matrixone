@@ -36,4 +36,32 @@ select id from t order by id;
 ➤ id[4,32,0]  𝄀
 1  𝄀
 7
+set session completion_type = 'CHAIN';
+begin;
+insert into t values (8);
+commit;
+insert into t values (9);
+rollback;
+insert into t values (10);
+use txn_chain;
+select id from t where id >= 8 order by id;
+➤ id[4,32,0]  𝄀
+8
+rollback and no chain;
+insert into t values (11);
+rollback work and no chain;
+select id from t where id >= 8 order by id;
+➤ id[4,32,0]  𝄀
+8  𝄀
+11
+set session completion_type = 'RELEASE';
+begin;
+commit work and chain no release;
+insert into t values (12);
+rollback work no release;
+set session completion_type = 'NO_CHAIN';
+select id from t where id >= 8 order by id;
+➤ id[4,32,0]  𝄀
+8  𝄀
+11
 drop database txn_chain;

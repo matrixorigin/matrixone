@@ -564,28 +564,38 @@ func tableDumpHasLegacyDecimalPrecision(expr *planpb.Expr) bool {
 // row-local NULL synthesis contract; only such trees need the intermediate
 // post-8dd candidate era.
 func tableDumpHasTimeStringConversion(expr *planpb.Expr) bool {
+	return tableDumpTimeBinding(expr, false)
+}
+
+func tableDumpTimeBinding(expr *planpb.Expr, legacyOnly bool) bool {
 	if expr == nil {
 		return false
 	}
 	if f := expr.GetF(); f != nil {
-		if fid, oid := function.DecodeOverloadID(f.Func.Obj); fid == function.TIME && oid >= 5 && oid <= 8 {
+		fid, oid := function.DecodeOverloadID(f.Func.Obj)
+		if fid == function.TIME && (oid >= 5 && oid <= 8 || !legacyOnly && oid >= 11 && oid <= 14) {
+			return true
+		}
+		if legacyOnly && fid == function.CAST && oid == 0 && types.T(expr.Typ.Id) == types.T_time &&
+			len(f.Args) == 2 && f.Args[0] != nil && types.T(f.Args[0].Typ.Id).IsMySQLString() &&
+			!shortTimeLiteral(f.Args[0]) {
 			return true
 		}
 		for _, arg := range f.Args {
-			if tableDumpHasTimeStringConversion(arg) {
+			if tableDumpTimeBinding(arg, legacyOnly) {
 				return true
 			}
 		}
 	}
 	if entry := expr.GetList(); entry != nil {
 		for _, arg := range entry.List {
-			if tableDumpHasTimeStringConversion(arg) {
+			if tableDumpTimeBinding(arg, legacyOnly) {
 				return true
 			}
 		}
 	}
 	if lit := expr.GetLit(); lit != nil {
-		return tableDumpHasTimeStringConversion(lit.Src)
+		return tableDumpTimeBinding(lit.Src, legacyOnly)
 	}
 	return false
 }
@@ -649,6 +659,10 @@ func tableDumpReconstructReleasedJSONTypeMetadata(expr *planpb.Expr) *planpb.Exp
 
 func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tableDumpExpression, ast tree.Expr, increment int64, mode tableDumpBindingMode, session *tableDumpDefaultSession) (*planpb.Expr, error) {
 	bindCtx := function.WithDivPrecisionIncrement(ctx.GetContext(), int32(increment))
+	// Reconstruct the stored expression without rewriting its overload IDs.
+	if tableDumpTimeBinding(item.expr, true) {
+		bindCtx = function.WithLegacyTimeDuration(bindCtx)
+	}
 	if session.mixedBitInteger != nil {
 		bindCtx = function.WithMixedBitIntegerBindingProbe(bindCtx, session.mixedBitInteger)
 	}

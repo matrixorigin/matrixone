@@ -91,6 +91,57 @@ CTE input fell from 256,229,846 to 34,893,298 rows and output fell from
 4,586,571 to 561,340 rows. Both executions returned the same distance
 histogram.
 
+## When a distance histogram can skip the inner group
+
+A distance histogram counts how many keys first appear at each depth.
+For example, the [prepared histogram test](../../test/distributed/cases/recursive_cte/recursive_cte_analyze_rows.sql)
+uses this query with duplicate seeds and a graph that ends after two hops.
+
+```sql
+CREATE TABLE seeds(src BIGINT, start_id BIGINT);
+INSERT INTO seeds VALUES (1, 1), (1, 1);
+INSERT INTO seeds VALUES (NULL, 1), (NULL, 1);
+CREATE TABLE paths(a BIGINT, b BIGINT);
+INSERT INTO paths VALUES (1, 2), (1, 3), (1, NULL), (2, 3),
+                         (2, 3), (2, NULL), (NULL, 4);
+
+WITH RECURSIVE r(s, v, d) AS (
+    SELECT src, start_id, 0 FROM seeds
+    UNION
+    SELECT s, b, d + 1 FROM r JOIN paths ON a = v WHERE d < 4
+)
+SELECT hops, COUNT(*) AS vertices
+FROM (SELECT MIN(d) AS hops FROM r GROUP BY s, v) f
+GROUP BY hops ORDER BY hops;
+```
+
+With first visits enabled, each `(s, v)` group contains exactly one row,
+even when a key column is NULL. Its depth is already the minimum. Grouping
+by `v` alone would combine sources that can reach the same vertex at
+different depths, so that query still needs the inner group.
+
+[RecursiveMinimumBound](../../pkg/sql/plan/recursive_first_visit.go)
+requires the inner group to read the CTE directly, group by the complete
+key in input order and project only the minimum of the last column.
+The input and group result then have the same layout. The compiler can
+project the depth directly into the outer `COUNT(*)`, which consumes all
+rows before returning any counts. The rule accepts only the literal 1 used by
+`COUNT(*)` in the plan. For a computed argument, changing batch boundaries
+could change which side effects occur before an error.
+
+The [compiler](../../pkg/sql/compile/compile.go) skips the group only in
+a single coordinator scope with no shuffle or partial results. It keeps
+the group during preparation and in reusable TP pipelines. Each `EXECUTE`
+rebuilds the recursive AP scopes and checks the current limit with the
+same [predicate](../../pkg/sql/colexec/mergecte/mergecte.go) as `MergeCTE`.
+
+Prefix the `WITH` query with `EXPLAIN PHYPLAN` to check which groups run.
+With `cte_max_recursion_depth = 4`, only the outer count needs a group.
+At 2 the graph still fits, but the query bound of 4 exceeds the limit.
+Whole-row deduplication retains visits to vertex 3 at depths 1 and 2,
+so the inner group must run too. Both plans return two keys at depth 0
+and six at depth 1.
+
 ## Checking dense pairs in a recursive CTE
 
 When the key is a pair of integers such as `(source, vertex)`,
