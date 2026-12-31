@@ -95,43 +95,14 @@ func constructPublicCreateTableSQL(
 		sqlMode = *parserSQLModeFromContext(ctx)
 		sourceSubscription = ctx.GetQueryingSubscription()
 	}
-	for _, col := range tableDef.Cols {
-		if gen := col.GetGeneratedCol(); gen != nil && !canReplayGeneratedDateCasts(gen, sqlMode) {
-			return "", nil, moerr.NewNotSupportedNoCtxf(
-				"cannot emit CREATE TABLE for generated column %s: SQL cannot preserve the legacy text-to-DATE cast", col.Name)
-		}
+	if err := validatePublicDateCastReplay(ctx, tableDef, sqlMode); err != nil {
+		return "", nil, err
 	}
 	return constructCreateTableSQL(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, true,
 		sourceSubscription,
 		false, sqlMode, nil, fkParents, dbDefaultRef,
 	)
-}
-
-func canReplayGeneratedDateCasts(gen *plan.GeneratedCol, sqlMode string) bool {
-	// CAST.0 also implements implicit assignment. Released trees have no
-	// syntax markers, so check for DATE casts in the original SQL only when
-	// a text-to-DATE CAST.0 could have come from explicit syntax.
-	var unmarked, legacy bool
-	marked := 0
-	_ = plan.VisitExprTree(gen.Expr, func(node *plan.Expr) error {
-		if node.Typ.Id == int32(types.T_date) && node.GetF().GetSyntaxExplicitCast() {
-			marked++
-			legacy = legacy || isTextDateCast(node, 0)
-		} else {
-			unmarked = unmarked || isTextDateCast(node, 0)
-		}
-		return nil
-	})
-	if legacy || !unmarked {
-		return !legacy
-	}
-	stmt, _, visit, err := parseTableDumpExpression(context.Background(), gen.OriginString, sqlMode)
-	if err != nil {
-		return false
-	}
-	defer stmt.Free()
-	return visit.dateCasts == marked
 }
 
 func createTableIndexVisible(indexDef *plan.IndexDef) bool {

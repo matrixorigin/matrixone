@@ -56,5 +56,22 @@ select cast(cast(990101 as decimal(6,0)) as timestamp);
 select cast(cast(990101 as decimal(6,0)) as date);
 select cast(cast(990101 as decimal(6,0)) as time);
 
+-- A newly authored default and CHECK keep their current DATE bindings.
+create table date_default_replay (id int primary key,
+    d date default (cast('990101' as date)),
+    plain date default (cast('1999-01-01' as date)));
+show create table date_default_replay;
+insert into date_default_replay (id) values (1);
+insert into date_default_replay values (2, default, default);
+select * from date_default_replay order by id;
+
+create table date_check_replay (id int primary key, v varchar(12),
+    constraint ck_date_null check (cast(v as date) is null));
+show create table date_check_replay;
+insert into date_check_replay values (1, null), (2, '010229');
+insert into date_check_replay values (3, '990101');
+update date_check_replay set v = '1999-01-01' where id = 1;
+select * from date_check_replay order by id;
+
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
