@@ -392,3 +392,50 @@ func TestBoundedWordOversizedMarkup(t *testing.T) {
 		require.Error(t, err, bad[:min(len(bad), 40)])
 	}
 }
+
+func TestBoundedWordNestedMarkup(t *testing.T) {
+	// Nested xmlns declarations, nested long element names, nested long
+	// namespace prefixes, decoder free-list staircase pinning, and excessive
+	// attributes on one element must all fail under bounded memory.
+	bigName := strings.Repeat("a", 512<<10)
+	manyXMLNS := strings.Repeat(` xmlns=""`, 30000)
+	nestedXMLNS := strings.Repeat("<p"+manyXMLNS+">", 3) + "<r><t>x</t></r>" + strings.Repeat("</p>", 3)
+	nestedNames := strings.Repeat("<"+bigName+">", 10) + "<p><r><t>x</t></r></p>" + strings.Repeat("</"+bigName+">", 10)
+	nestedPrefix := `<doc xmlns:` + bigName + `="">` +
+		strings.Repeat("<"+bigName+":e>", 10) + "<p><r><t>x</t></r></p>" +
+		strings.Repeat("</"+bigName+":e>", 10) + "</doc>"
+	var staircase strings.Builder
+	staircase.WriteString(strings.Repeat("<a>", 10))
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&staircase, "<%s%d/></a>", bigName, i)
+	}
+	staircase.WriteString("<p><r><t>x</t></r></p>")
+	excessAttrs := "<p" + strings.Repeat(` a=""`, 100000) + "><r><t>x</t></r></p>"
+
+	for _, tc := range []struct {
+		name string
+		xml  string
+	}{
+		{"nested_xmlns", nestedXMLNS},
+		{"nested_long_names", nestedNames},
+		{"nested_long_prefix", nestedPrefix},
+		{"freelist_staircase", staircase.String()},
+		{"excess_single_tag_attrs", excessAttrs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := readText(strings.NewReader(tc.xml), 16)
+			require.ErrorContains(t, err, "word xml markup too large")
+		})
+	}
+
+	// Sequential siblings reuse decoder stack slots and stay within budget.
+	siblingNames := "<doc>" + strings.Repeat("<"+bigName+"/>", 10) + "<p><r><t>x</t></r></p></doc>"
+	got, err := readText(strings.NewReader(siblingNames), 2)
+	require.NoError(t, err)
+	require.Equal(t, "x\n", string(got))
+
+	siblingXMLNS := "<doc>" + strings.Repeat("<e"+strings.Repeat(` xmlns=""`, 10000)+"/>", 10) + "<p><r><t>x</t></r></p></doc>"
+	got, err = readText(strings.NewReader(siblingXMLNS), 2)
+	require.NoError(t, err)
+	require.Equal(t, "x\n", string(got))
+}
