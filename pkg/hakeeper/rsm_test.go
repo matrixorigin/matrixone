@@ -484,7 +484,6 @@ func TestClusterDetailsQuery(t *testing.T) {
 	v, err := tsm.Lookup(&ClusterDetailsQuery{})
 	require.NoError(t, err)
 	expected := &pb.ClusterDetails{
-		GCReaders: &pb.GCReaderRegistry{},
 		TNStores: []pb.TNStore{
 			{
 				UUID:           "uuid3",

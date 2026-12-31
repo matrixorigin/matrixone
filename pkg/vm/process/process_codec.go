@@ -217,11 +217,12 @@ func (c *codecService) Decode(
 	ctx context.Context,
 	value pipeline.ProcessInfo,
 ) (*Process, error) {
-	sessionInfo, err := ConvertToProcessSessionInfo(value.SessionInfo)
+	txnOp, err := c.txnClient.NewWithSnapshot(ctx, value.Snapshot)
 	if err != nil {
 		return nil, err
 	}
-	txnOp, release, err := c.txnClient.NewWithSnapshot(ctx, value.Snapshot)
+
+	sessionInfo, err := ConvertToProcessSessionInfo(value.SessionInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +244,6 @@ func (c *codecService) Decode(
 		nil,
 	)
 	proc.Base.LockService = c.lockService
-	proc.releaseSnapshot = release
 	proc.Base.PartitionService = c.partitionService
 	proc.Base.UnixTime = value.UnixTime
 	proc.Base.Id = value.Id

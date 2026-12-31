@@ -941,7 +941,7 @@ func TestSpeedupAbortAllTxn(t *testing.T) {
 	taskservice.DebugCtlTaskFramework(true)
 	defer taskservice.DebugCtlTaskFramework(false)
 
-	// Hold the only user transaction slot through logtail reconnection.
+	// active will commit failed
 	go func() {
 		defer wg.Done()
 
@@ -991,7 +991,7 @@ func TestSpeedupAbortAllTxn(t *testing.T) {
 		errC <- err
 	}()
 
-	// Queue a second user transaction before triggering the disconnect.
+	// wait active txn will canceled
 	go func() {
 		defer wg.Done()
 
@@ -1004,7 +1004,7 @@ func TestSpeedupAbortAllTxn(t *testing.T) {
 
 		tc := cn.GetTxnClient()
 		var notifyActive sync.Once
-		waiter, err := tc.New(
+		_, err := tc.New(
 			ctx,
 			timestamp.Timestamp{},
 			client.WithUserTxn(),
@@ -1016,9 +1016,6 @@ func TestSpeedupAbortAllTxn(t *testing.T) {
 				},
 			),
 		)
-		if err == nil {
-			err = waiter.Rollback(ctx)
-		}
 		errC <- err
 	}()
 

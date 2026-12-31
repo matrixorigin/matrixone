@@ -268,10 +268,6 @@ func (proc *Process) Free() {
 		proc.Base.cteMemoryBudget = nil
 	}
 	proc.Base.cteMemoryBudgetMu.Unlock()
-	if proc.releaseSnapshot != nil {
-		proc.releaseSnapshot()
-		proc.releaseSnapshot = nil
-	}
 	proc.setPrepareParams(nil, nil, false)
 }
 

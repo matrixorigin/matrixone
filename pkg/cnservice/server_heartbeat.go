@@ -29,6 +29,11 @@ import (
 )
 
 func (s *service) startCNStoreHeartbeat() error {
+	if s._hakeeperClient == nil {
+		if _, err := s.getHAKeeperClient(); err != nil {
+			return err
+		}
+	}
 	return s.stopper.RunNamedTask("cnservice-heartbeat", s.heartbeatTask)
 }
 
@@ -82,7 +87,6 @@ func (s *service) heartbeat(ctx context.Context) {
 		Role:                s.metadata.Role,
 		TaskServiceCreated:  s.GetTaskRunner() != nil,
 		QueryAddress:        s.queryServiceServiceAddr(),
-		GCGeneration:        s.gcReader.Generation,
 		InitWorkState:       s.cfg.InitWorkState,
 		ConfigData:          s.config.GetData(),
 		Resource: logservicepb.Resource{
