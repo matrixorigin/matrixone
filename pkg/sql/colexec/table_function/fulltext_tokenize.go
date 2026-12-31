@@ -145,7 +145,8 @@ func (u *tokenizeState) start(tf *TableFunction, proc *process.Process, nthRow i
 	vlen := len(tf.ctr.argVecs)
 
 	idVec := tf.ctr.argVecs[0]
-	if idVec.IsConstNull() {
+	// A constant NULL from an outer query has no value to read.
+	if idVec.IsConst() && len(idVec.GetData()) == 0 {
 		return moerr.NewInvalidInput(proc.Ctx, "fulltext_index_tokenize document id cannot be NULL")
 	}
 	id := vector.GetAny(idVec, nthRow, true)
