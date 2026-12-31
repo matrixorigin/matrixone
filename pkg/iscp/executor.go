@@ -593,19 +593,9 @@ func (exec *ISCPTaskExecutor) run(ctx context.Context, worker Worker) {
 						go exec.Cancel()
 						break
 					}
-					err = worker.Submit(iter)
-					if err != nil {
+					if err = table.submitIteration(worker, iter); err != nil {
 						logutil.Error("ISCP-Task submit iteration failed", zap.Error(err))
 						continue
-					}
-					// Admission is the linearization point. The worker now owns the
-					// iteration, so hide it from the next candidate scan.
-					if err = table.markIterationPending(iter); err != nil {
-						logutil.Error("ISCP-Task mark admitted iteration failed", zap.Error(err))
-						// The accepted iteration cannot be retracted safely. Cancel this
-						// generation; the next Start repairs and rebuilds its state.
-						go exec.Cancel()
-						return
 					}
 					if objectio.WaitInjected(objectio.FJ_ISCPCancelAfterSubmit) {
 						logutil.Infof("ISCP-Task cancel fault wait %s", objectio.FJ_ISCPCancelAfterSubmit)
