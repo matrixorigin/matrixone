@@ -121,8 +121,8 @@ func TestUnnestArgumentsOfEachBatch(t *testing.T) {
 			batches: []unnestInput{
 				{2, constArg(nil), constArg("$.a"), constArg(true)},
 				{2, columnArg(nil, doc), constArg("$.b"), constArg(false)},
-				{1, constArg(nil), constArg(nil), constArg(nil)},
-				{2, columnArg(nil, doc), columnArg(nil, "$.a"), constArg(false)},
+				{1, constArg(nil), constArg("$.a"), constArg(nil)},
+				{2, columnArg(nil, doc), columnArg("$.b", "$.a"), constArg(false)},
 			},
 			want: [][]any{nil, nil, nil, {"2", "3"}, nil, nil, {"1"}},
 		},
@@ -138,6 +138,11 @@ func TestUnnestArgumentsOfEachBatch(t *testing.T) {
 		{
 			name:    "constant NULL path",
 			batches: []unnestInput{{1, constArg(doc), constArg(nil), constArg(false)}},
+			wantErr: "second argument can't be NULL",
+		},
+		{
+			name:    "constant NULL document and path",
+			batches: []unnestInput{{1, constArg(nil), constArg(nil), constArg(false)}},
 			wantErr: "second argument can't be NULL",
 		},
 		{

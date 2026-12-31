@@ -77,7 +77,6 @@ type unnestState struct {
 	path       bytejson.Path
 	pathStr    string
 	pathParsed bool
-	pathNull   bool
 	outer      bool
 
 	called bool
@@ -186,7 +185,7 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 
 	// Every input batch starts at row 0 and brings its own arguments.
 	if nthRow == 0 || !u.constArgs {
-		if err = u.readPathAndOuter(tf.ctr.argVecs[1], tf.ctr.argVecs[2], nthRow); err != nil {
+		if err = u.readPathAndOuter(proc, tf.ctr.argVecs[1], tf.ctr.argVecs[2], nthRow); err != nil {
 			return err
 		}
 	}
@@ -198,14 +197,10 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 		u.batch.Vecs[i].SetClass(vector.FLAT)
 	}
 
-	// A NULL document has no rows, also when its path is NULL.
+	// A NULL document has no rows.
 	if u.docNull || jsonVec.GetNulls().Contains(uint64(nthRow)) {
 		return nil
 	}
-	if u.pathNull {
-		return moerr.NewInvalidInput(proc.Ctx, "unnest: second argument can't be NULL")
-	}
-
 	switch jsonVec.GetType().Oid {
 	case types.T_json:
 		err = handle(u.batch, jsonVec, nthRow, &u.path, u.outer, &u.param, tf, proc, parseJson)
@@ -218,18 +213,18 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 }
 
 // readPathAndOuter sets the path and the outer flag for nthRow.
-func (u *unnestState) readPathAndOuter(pathVec, outerVec *vector.Vector, nthRow int) error {
-	u.pathNull = pathVec.IsNull(uint64(nthRow))
-	if !u.pathNull {
-		str := pathVec.UnsafeGetStringAt(nthRow)
-		if !u.pathParsed || str != u.pathStr {
-			str = strings.Clone(str)
-			path, err := types.ParseStringToPath(str)
-			if err != nil {
-				return err
-			}
-			u.path, u.pathStr, u.pathParsed = path, str, true
+func (u *unnestState) readPathAndOuter(proc *process.Process, pathVec, outerVec *vector.Vector, nthRow int) error {
+	if pathVec.IsNull(uint64(nthRow)) {
+		return moerr.NewInvalidInput(proc.Ctx, "unnest: second argument can't be NULL")
+	}
+	str := pathVec.UnsafeGetStringAt(nthRow)
+	if !u.pathParsed || str != u.pathStr {
+		str = strings.Clone(str)
+		path, err := types.ParseStringToPath(str)
+		if err != nil {
+			return err
 		}
+		u.path, u.pathStr, u.pathParsed = path, str, true
 	}
 
 	// A NULL flag is not true.
