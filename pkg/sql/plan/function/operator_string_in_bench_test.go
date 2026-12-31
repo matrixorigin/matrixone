@@ -63,6 +63,7 @@ func BenchmarkStringMembership(b *testing.B) {
 		{"probe100", varchar, codes[:7], []string{strings.Repeat("a", 100), strings.Repeat("b", 100)}, 8192, 0},
 		{"char", char, codes[:7], mixed, 8192, 0},
 		{"char_padded", char, codes[:7], padded, 8192, 0},
+		{"char_area", char, codes[:7], []string{"13" + strings.Repeat(" ", 28), "99" + strings.Repeat(" ", 28)}, 8192, 0},
 		{"nulls10", varchar, codes[:7], mixed, 8192, 10},
 		{"rows63", varchar, codes[:7], mixed, 63, 0},
 		{"rows64", varchar, codes[:7], mixed, 64, 0},

@@ -362,6 +362,14 @@ func shortStringKey(word uint64, n uint8) uint64 {
 	return word << ((8 * (maxShortStringLen - n)) & 63)
 }
 
+// packShortString builds the key of a string that is not in a descriptor.
+func packShortString[T string | []byte](value T) uint64 {
+	var word [8]byte
+	word[0] = byte(len(value))
+	copy(word[1:], value)
+	return shortStringKey(binary.LittleEndian.Uint64(word[:]), word[0])
+}
+
 // newShortStringSet looks for a multiplier that gives every member a slot of
 // its own. It returns nil if a member is too long or no multiplier fits.
 func newShortStringSet(members map[string]bool) *shortStringSet {
@@ -371,10 +379,7 @@ func newShortStringSet(members map[string]bool) *shortStringSet {
 		if len(member) > maxShortStringLen {
 			return nil
 		}
-		var word [8]byte
-		word[0] = byte(len(member))
-		copy(word[1:], member)
-		keys = append(keys, shortStringKey(binary.LittleEndian.Uint64(word[:]), word[0]))
+		keys = append(keys, packShortString(member))
 	}
 	set := &shortStringSet{multiplier: 0x9e3779b97f4a7c15}
 next:
@@ -428,34 +433,63 @@ func (op *opOperatorStrIn) probeShortSet(probe, result *vector.Vector, length in
 	}
 	values, area := vector.MustVarlenaRawData(probe)
 	output := vector.MustFixedColWithTypeCheck[bool](result)[:length]
-	set, padSpace := op.set, op.padSpace
-	for i := range values[:length] {
-		value := &values[i]
+	if op.padSpace {
+		op.set.probePadded(values[:length], area, probeNulls, output, negate)
+	} else {
+		op.set.probeExact(values[:length], output, negate)
+	}
+	return nil
+}
+
+// probeExact compares every byte. A value in the area is longer than any
+// member, so its length alone decides and the area is not read.
+func (s *shortStringSet) probeExact(values []types.Varlena, output []bool, negate bool) {
+	output = output[:len(values)]
+	for i := range values {
 		// The first word is the length byte and up to seven bytes of the value.
 		// Reading it is safe for a NULL row too: it does not touch the area.
-		word := binary.LittleEndian.Uint64(value[:8])
+		word := binary.LittleEndian.Uint64(values[i][:8])
 		n := uint8(word)
-		if padSpace && n <= types.VarlenaInlineSize {
-			for n > 0 && value[n] == ' ' {
-				n--
-			}
-			word = word&^0xff | uint64(n)
-		}
 		if n > maxShortStringLen {
-			// No member is this long, but a value in the area may still be short
-			// once it is trimmed.
-			found := false
-			if n > types.VarlenaInlineSize && !probeNulls.Contains(uint64(i)) {
-				key := op.keyBytes(value.GetByteSlice(area))
-				found = len(key) <= maxShortStringLen && op.containsKey(key)
-			}
-			output[i] = found != negate
+			output[i] = negate
 			continue
 		}
 		key := shortStringKey(word, n)
-		output[i] = (*set.slot(key) == key) != negate
+		output[i] = (*s.slot(key) == key) != negate
 	}
-	return nil
+}
+
+// probePadded ignores trailing spaces, which can make a value of any stored
+// length as short as a member.
+func (s *shortStringSet) probePadded(values []types.Varlena, area []byte, probeNulls *nulls.Nulls, output []bool, negate bool) {
+	output = output[:len(values)]
+	for i := range values {
+		value := &values[i]
+		word := binary.LittleEndian.Uint64(value[:8])
+		n := uint8(word)
+		if n <= types.VarlenaInlineSize {
+			for n > 0 && value[n] == ' ' {
+				n--
+			}
+			if n > maxShortStringLen {
+				output[i] = negate
+				continue
+			}
+			key := shortStringKey(word&^0xff|uint64(n), n)
+			output[i] = (*s.slot(key) == key) != negate
+			continue
+		}
+		// The descriptor of a NULL row may point anywhere.
+		found := false
+		if !probeNulls.Contains(uint64(i)) {
+			trimmed := bytes.TrimRight(value.GetByteSlice(area), " ")
+			if len(trimmed) <= maxShortStringLen {
+				key := packShortString(trimmed)
+				found = *s.slot(key) == key
+			}
+		}
+		output[i] = found != negate
+	}
 }
 
 // An integer list is a bounded exact bitmap when it is sorted and dense, a
