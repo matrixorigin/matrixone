@@ -2043,6 +2043,152 @@ func TestAlterTableInplaceDropIndexUsesParentOwnedDelete(t *testing.T) {
 	}
 }
 
+func TestValidateSequenceReferences(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+	meta := txn.TxnMeta{Mode: txn.TxnMode_Pessimistic, Isolation: txn.TxnIsolation_RC}
+	op.EXPECT().Txn().DoAndReturn(func() txn.TxnMeta { return meta }).AnyTimes()
+	proc.Base.TxnOperator = op
+	eng := newStubEngine()
+	db := newStubDatabase("owner")
+	eng.dbs["owner"] = db
+	for _, name := range []string{"a", "z"} {
+		db.rels[name] = &stubRelation{tableDef: &plan2.TableDef{TableType: catalog.SystemSequenceRel}}
+	}
+	db.rels["ordinary"] = newStubRelation("ordinary")
+	c := &Compile{e: eng, proc: proc}
+	var locks []string
+	stubs := gostub.New()
+	defer stubs.Reset()
+	stubs.Stub(&lockMoDatabase, func(_ *Compile, database string, mode lock.LockMode) error {
+		require.Equal(t, lock.LockMode_Shared, mode)
+		locks = append(locks, database)
+		return nil
+	})
+	stubs.Stub(&lockMoTable, func(_ *Compile, database, name string, mode lock.LockMode) error {
+		require.Equal(t, lock.LockMode_Shared, mode)
+		locks = append(locks, database+"."+name)
+		return nil
+	})
+	col := func(name string) *plan2.ColDef {
+		return &plan2.ColDef{Default: &plan2.Default{Expr: &plan2.Expr{Expr: &plan2.Expr_F{F: &plan2.Function{
+			Func: &plan2.ObjectRef{Obj: planfunction.EncodeOverloadID(planfunction.NEXTVAL, 0)},
+			Args: []*plan2.Expr{plan.MakePlan2StringConstExprWithType(name)},
+		}}}}}
+	}
+	def := &plan2.TableDef{Cols: []*plan2.ColDef{col("Z"), col("a"), col("z")}}
+	require.NoError(t, c.validateSequenceReferences("owner", def))
+	require.Equal(t, []string{"owner.a", "owner.z"}, locks)
+
+	locks = nil
+	view := &plan2.TableDef{ViewSql: &plan2.ViewDef{View: `{"DefaultDatabase":"owner","Stmt":"create view peer.v as select nextval('A') n"}`}}
+	require.NoError(t, c.validateSequenceReferences("peer", view))
+	require.Equal(t, []string{"owner", "owner.a"}, locks)
+
+	// Another session can drop the selected database while the target
+	// schema of a qualified view still exists.
+	eng.dbErr = moerr.GetOkExpectedEOB()
+	err := c.validateSequenceReferences("peer", view)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadDB), err)
+	require.Contains(t, err.Error(), "owner")
+	eng.dbErr = moerr.NewInternalErrorNoCtx("catalog read failed")
+	require.ErrorIs(t, c.validateSequenceReferences("peer", view), eng.dbErr)
+	eng.dbErr = nil
+
+	for _, name := range []string{"ordinary", "missing"} {
+		err := c.validateSequenceReferences("owner", &plan2.TableDef{Cols: []*plan2.ColDef{col(name)}})
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchSequence), err)
+	}
+	locks = nil
+	meta.Mode = txn.TxnMode_Optimistic
+	require.True(t, moerr.IsMoErrCode(c.validateSequenceReferences("owner", def), moerr.ErrNotSupported))
+	require.NoError(t, c.validateSequenceReferences("owner", &plan2.TableDef{}))
+	proc.GetSessionInfo().IsRestore = true
+	require.NoError(t, c.validateSequenceReferences("no_db_yet", def))
+	require.Empty(t, locks)
+}
+
+func TestSequenceDependencyFixedSnapshot(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	proc := testutil.NewProcess(t)
+	proc.Ctx = defines.AttachAccountId(proc.Ctx, 0)
+	op := mock_frontend.NewMockTxnOperator(ctrl)
+	proc.Base.TxnOperator = op
+	snapshot := timestamp.Timestamp{PhysicalTime: 10}
+	op.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic, Isolation: txn.TxnIsolation_SI, SnapshotTS: snapshot}).AnyTimes()
+	op.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
+	op.EXPECT().CreateTS().Return(timestamp.Timestamp{}).AnyTimes()
+	op.EXPECT().AddWaitLock(gomock.Any(), gomock.Any(), gomock.Any()).Return(uint64(1)).AnyTimes()
+	op.EXPECT().RemoveWaitLock(uint64(1)).AnyTimes()
+	op.EXPECT().AddLockTable(gomock.Any()).Return(nil).AnyTimes()
+	eng := newStubEngine()
+	eng.dbs[catalog.MO_CATALOG].rels[catalog.MO_TABLES].tableID = catalog.MO_TABLES_ID
+	eng.dbs["db"] = newStubDatabase("db")
+	eng.dbs["db"].rels["s"] = &stubRelation{tableDef: &plan2.TableDef{TableType: catalog.SystemSequenceRel}}
+	c := &Compile{proc: proc, e: eng}
+	watermark := snapshot.Next()
+	var modes []lock.LockMode
+	proc.Base.LockService = lifecycleAdmissionLockService{lockFn: func(table uint64, opts lock.LockOptions) (lock.Result, error) {
+		require.Equal(t, uint64(catalog.MO_TABLES_ID), table)
+		modes = append(modes, opts.Mode)
+		return lock.Result{LockedOn: lock.LockTable{Table: table, Valid: true}, Timestamp: watermark}, nil
+	}}
+	// No conflicting waiter is needed. A DROP or CREATE may already have
+	// committed while this transaction was using an older catalog snapshot.
+	view := &plan2.TableDef{ViewSql: &plan2.ViewDef{View: `{"DefaultDatabase":"db","Stmt":"create view v as select nextval('s') n"}`}}
+	require.True(t, moerr.IsMoErrCode(c.validateSequenceReferences("db", view), moerr.ErrTxnWWConflict))
+	require.True(t, moerr.IsMoErrCode(c.updateSequenceDependents("db", "s", ""), moerr.ErrTxnWWConflict))
+	watermark = snapshot
+	require.NoError(t, c.validateSequenceReferences("db", view))
+	require.Equal(t, []lock.LockMode{lock.LockMode_Shared, lock.LockMode_Exclusive, lock.LockMode_Shared}, modes)
+}
+
+func TestSequenceDependentRejectsStaleOwnership(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	eng := newStubEngine()
+	db := newStubDatabase("db")
+	eng.dbs["db"] = db
+	db.rels["t"] = &stubRelation{tableDef: &plan2.TableDef{TblId: 42, Version: 3}}
+	c := &Compile{proc: proc, e: eng}
+	stubs := gostub.New()
+	defer stubs.Reset()
+	stubs.Stub(&lockMoDatabase, func(*Compile, string, lock.LockMode) error { return nil })
+	stubs.Stub(&lockMoTable, func(*Compile, string, string, lock.LockMode) error { return nil })
+	ref := sequenceDependent{id: 42, database: "db", name: "t", version: 2, ownership: &viewCatalogOwnership{owner: 7}}
+	checkRetry := func() {
+		t.Helper()
+		err := c.rewriteSequenceDependent(0, ref, nil, "renamed")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), err)
+	}
+	checkRetry()
+	delete(db.rels, "t")
+	checkRetry()
+	eng.dbErr = moerr.GetOkExpectedEOB()
+	checkRetry()
+}
+
+func TestSequenceDependentOwnershipScope(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), 12)
+	proc := testutil.NewProcess(t)
+	proc.Ctx = ctx
+	proc.ReplaceTopCtx(ctx)
+	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOp(gomock.NewController(t))
+	c := NewCompile("test", "db", "rename table s to s2", "", "", newStubEngine(), proc, nil, false, nil, time.Now())
+	lookupErr := errors.New("ownership lookup failed")
+	for _, kind := range []string{catalog.SystemTemporaryTable, catalog.SystemOrdinaryRel, catalog.SystemViewRel} {
+		installDropDDLExecutor(t, proc,
+			executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+				require.Equal(t, kind == catalog.SystemTemporaryTable, defines.HasTemporaryTableAccess(proc.Ctx))
+				require.Contains(t, sql, "account_id=12 and rel_id=42 and relkind='"+kind+"'")
+				return executor.Result{}, lookupErr
+			}),
+		)
+		_, err := c.sequenceDependentOwnership(12, &plan2.TableDef{TblId: 42, TableType: kind})
+		require.ErrorIs(t, err, lookupErr)
+		require.Same(t, ctx, proc.Ctx)
+	}
+}
+
 func TestDropSequenceCleansLogicalObjectPrivileges(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 	proc := testutil.NewProcess(t)
@@ -2051,8 +2197,7 @@ func TestDropSequenceCleansLogicalObjectPrivileges(t *testing.T) {
 	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOp(gomock.NewController(t))
 	proc.Base.TxnOperator.(*mock_frontend.MockTxnOperator).EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 123})
 	var sqls []string
-	moruntime.ServiceRuntime(proc.GetService()).SetGlobalVariables(
-		moruntime.InternalSQLExecutor,
+	installDropDDLExecutor(t, proc,
 		executor.NewMemExecutor(func(sql string) (executor.Result, error) {
 			sqls = append(sqls, sql)
 			return executor.Result{}, nil
@@ -2077,7 +2222,10 @@ func TestDropSequenceCleansLogicalObjectPrivileges(t *testing.T) {
 	c.pn = s.Plan
 
 	require.NoError(t, s.DropSequence(c))
-	require.Len(t, sqls, 2)
+	require.Len(t, sqls, 4)
+	require.Contains(t, sqls[0], "mo_catalog.mo_columns")
+	require.Contains(t, sqls[1], "mo_catalog.mo_tables")
+	sqls = sqls[2:]
 	require.Contains(t, sqls[0], "pitr_status = 0")
 	require.Contains(t, sqls[0], "obj_id in (101,77)")
 	require.Equal(t, "delete from mo_catalog.mo_role_privs where obj_id = 77;", sqls[1])

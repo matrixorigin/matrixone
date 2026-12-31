@@ -106,7 +106,11 @@ func (idx *Index) prefixMustWorkers(uniqueCount int) int {
 	return min(workers, max(1, int(prefixBitmapBudget/maxBitmapBytes)/uniqueCount))
 }
 
-func (idx *Index) searchSinglePrefixMust(q BoolQuery, algo ScoreAlgo, k int, filter *prefilter) []Result {
+func (idx *Index) searchSinglePrefixMust(q BoolQuery, algo ScoreAlgo, k int, filter *prefilter) ([]Result, error) {
+	stop := idx.stopFn()
+	if stop != nil && stop() {
+		return nil, errStreamStopped
+	}
 	prefixes := make([]string, 0, len(q.must))
 	clauseUnique := make([]int, len(q.must))
 	uniqueIndex := make(map[string]int)
@@ -126,15 +130,24 @@ func (idx *Index) searchSinglePrefixMust(q BoolQuery, algo ScoreAlgo, k int, fil
 	top := &phraseTopK{k: int(min(int64(k), idx.globalN)), algo: algo, avg: idx.globalAvgDocLen}
 	if workers <= 1 {
 		for si := range idx.segments {
-			idx.scanSinglePrefixMust(si, prefixes, counts, top, filter, top.offer)
+			if stop != nil && stop() {
+				return nil, errStreamStopped
+			}
+			idx.scanSinglePrefixMust(si, prefixes, counts, top, filter, stop, top.offer)
 		}
 	} else {
 		idx.collectPhraseParallel(top, workers, func(w, si int, state *phraseWorker) {
-			idx.scanSinglePrefixMust(si, prefixes, counts[w*n:(w+1)*n], &state.local, filter, state.offer)
+			if stop != nil && stop() {
+				return
+			}
+			idx.scanSinglePrefixMust(si, prefixes, counts[w*n:(w+1)*n], &state.local, filter, stop, state.offer)
 		})
 	}
+	if stop != nil && stop() {
+		return nil, errStreamStopped
+	}
 	if len(top.hits) == 0 {
-		return nil
+		return nil, nil
 	}
 	for i, count := range counts[n:] {
 		counts[i%n] += count
@@ -152,10 +165,13 @@ func (idx *Index) searchSinglePrefixMust(q BoolQuery, algo ScoreAlgo, k int, fil
 			score += float32(c.weight * float32(idf2[clauseUnique[i]]*factor))
 		}
 		return score
-	})
+	}), nil
 }
 
-func (idx *Index) scanSinglePrefixMust(si int, prefixes []string, counts []int, top *phraseTopK, filter *prefilter, offer func(phraseCandidate)) {
+func (idx *Index) scanSinglePrefixMust(si int, prefixes []string, counts []int, top *phraseTopK, filter *prefilter, stop func() bool, offer func(phraseCandidate)) {
+	if stop != nil && stop() {
+		return
+	}
 	seg, live := idx.segments[si], idx.liveOrd[si]
 	allow := mkAllow(seg, filter)
 	emit := func(ord int64) {
@@ -172,19 +188,28 @@ func (idx *Index) scanSinglePrefixMust(si int, prefixes []string, counts []int, 
 	cursors := small[:0]
 	allWide := true
 	for _, prefix := range prefixes {
-		it := seg.newDAATPrefixPresenceIter(prefix)
+		if stop != nil && stop() {
+			return
+		}
+		it := seg.newDAATPrefixPresenceIterUntil(prefix, stop)
+		if stop != nil && stop() {
+			return
+		}
 		it.skipTo(0)
 		allWide = allWide && it.wide != nil
 		cursors = append(cursors, it)
 	}
 	if allWide {
-		scanWidePrefixMust(cursors, counts, live, emit)
+		scanWidePrefixMust(cursors, counts, live, stop, emit)
 		return
 	}
 
 	// Count each live presence while merging the streams. An exhausted prefix
 	// rules out more intersections here, but the others still feed global DF.
-	for {
+	for iter := 0; ; iter++ {
+		if stop != nil && iter&255 == 0 && stop() {
+			return
+		}
 		doc := int64(daatEOF)
 		for i := range cursors {
 			doc = min(doc, cursors[i].ord)
@@ -209,7 +234,7 @@ func (idx *Index) scanSinglePrefixMust(si int, prefixes []string, counts []int, 
 	}
 }
 
-func scanWidePrefixMust(cursors []daatPrefixPresenceIter, counts []int, live docBitset, emit func(int64)) {
+func scanWidePrefixMust(cursors []daatPrefixPresenceIter, counts []int, live docBitset, stop func() bool, emit func(int64)) {
 	for i := range cursors {
 		if cursors[i].wide.df == 0 {
 			// In particular a failed dictionary scan may leave a nil bitmap.
@@ -225,6 +250,9 @@ func scanWidePrefixMust(cursors []daatPrefixPresenceIter, counts []int, live doc
 		}
 	}
 	for w, word := range cursors[0].wide.docs {
+		if stop != nil && w&3 == 0 && stop() {
+			return
+		}
 		if live != nil {
 			word &= live[w]
 			counts[0] += bits.OnesCount64(word)

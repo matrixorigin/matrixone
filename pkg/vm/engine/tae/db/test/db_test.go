@@ -2815,6 +2815,53 @@ func TestLogtailOfRelationWithoutPrimaryKey(t *testing.T) {
 	require.Nil(t, closeCB)
 }
 
+func TestSubscriptionLogtailRowBoundary(t *testing.T) {
+	ctx := t.Context()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	schema := catalog.MockSchemaAll(4, 1)
+	data := testutils.MockSchemaBatch(schema, 4)
+	defer data.Close()
+	db, rel := testutil.CreateRelation(t, tae.DB, "db", schema, true)
+	table := api.TableID{DbId: db.GetID(), TbId: rel.ID()}
+	reader := logtail.NewLogtailer(ctx, new(dummyCpkGetter), tae.LogtailMgr, tae.Catalog)
+
+	batches := data.Split(2)
+	appendBatch := func(i int) types.TS {
+		t.Helper()
+		txn, rel := testutil.GetRelation(t, 0, tae.DB, "db", schema.Name)
+		require.NoError(t, rel.Append(ctx, batches[i]))
+		require.NoError(t, txn.Commit(ctx))
+		return txn.GetPrepareTS()
+	}
+	rows := func(from, to types.TS) int {
+		t.Helper()
+		tail, release, err := reader.TableLogtail(ctx, table, from.ToTimestamp(), to.ToTimestamp())
+		if release != nil {
+			defer release()
+		}
+		require.NoError(t, err)
+		count := 0
+		for _, cmd := range tail.Commands {
+			if cmd.EntryType == api.Entry_Insert {
+				bat, err := batch.ViewBinary(cmd.Bat.Bytes())
+				require.NoError(t, err)
+				count += bat.Vecs[0].Length()
+			}
+		}
+		return count
+	}
+
+	// Put the first batch exactly on the cut between the two phases.
+	a := appendBatch(0)
+	require.Equal(t, 2, rows(types.TS{}, a))
+	b := appendBatch(1)
+	require.Equal(t, 2, rows(a, b))
+	require.Zero(t, rows(a, a))
+	require.Equal(t, 2, rows(b.Prev(), b))
+	require.Equal(t, 4, rows(types.TS{}, b))
+}
+
 func TestSegDelLogtail(t *testing.T) {
 	ctx := context.Background()
 
