@@ -2336,7 +2336,6 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	// update tbl properties and reconstruct supplement TableDef
 	var hasReplaceDef bool
-	renameColMap := make(map[string]string)
 	for _, req := range reqs {
 		switch req.GetKind() {
 		case api.AlterKind_AddPartition:
@@ -2390,7 +2389,6 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		case api.AlterKind_RenameColumn:
 			hasReplaceDef = true
 			re := req.GetRenameCol()
-			renameColMap[re.OldName] = re.NewName
 			if re.Checks != nil {
 				tbl.extraInfo.Checks = api.CloneExtra(&api.SchemaExtra{Checks: re.Checks}).Checks
 			}
@@ -2507,7 +2505,18 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		// 3. adjust writes for the table
 		txn.Lock()
 		defer txn.Unlock()
-		return txn.transferWorkspaceWritesForAlterLocked(tbl.tableId, tbl.tableName, renameColMap)
+		return txn.transferWorkspaceWritesForAlterLocked(tbl.tableId, tbl.tableName, composeAlterColumnRenames(reqs))
+	}
+	if tbl.tableName != oldTableName && (tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel) &&
+		tbl.partitioned == 0 && !catalog.IsSystemTable(tbl.tableId) {
+		accountID, databaseID, tableID := tbl.accountId, tbl.db.databaseId, tbl.tableId
+		newTableName := tbl.tableName
+		txn.Lock()
+		txn.renameWorkspaceWritesLocked(accountID, databaseID, tableID, oldTableName, newTableName)
+		txn.restoreTxnTableFunc = append(txn.restoreTxnTableFunc, func() {
+			txn.renameWorkspaceWritesLocked(accountID, databaseID, tableID, newTableName, oldTableName)
+		})
+		txn.Unlock()
 	}
 
 	return nil

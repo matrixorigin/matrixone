@@ -18,14 +18,20 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -318,14 +324,56 @@ func TestBuildPartitionUpdateTargetsKeepsPhysicalTargetsIndependent(t *testing.T
 	require.NotSame(t, contexts[1], targets[1].contexts[0])
 }
 
-func TestPartitionWriterIDsSeparateAliasesOfSamePhysicalTable(t *testing.T) {
-	first := &partitionUpdateTarget{writerIDs: make(map[uint64]uint64)}
-	second := &partitionUpdateTarget{writerIDs: make(map[uint64]uint64)}
+func TestPartitionWriterIDsSeparateAliasesAndPhases(t *testing.T) {
+	first := &partitionUpdateTarget{writerIDs: make(map[partitionWriterKey]uint64)}
+	second := &partitionUpdateTarget{writerIDs: make(map[partitionWriterKey]uint64)}
 	op := &PartitionMultiUpdate{}
+	contexts := []*MultiUpdateCtx{{
+		ObjRef: &plan.ObjectRef{}, TableDef: &plan.TableDef{},
+		InsertCols: []int{0}, DeleteCols: []int{1, 2},
+	}}
+	deletes := clonePartitionPhaseContexts(contexts, true)
+	inserts := clonePartitionPhaseContexts(contexts, false)
+	id := op.writerID(first, 100, deletes)
+	require.Equal(t, id, op.writerID(first, 100, clonePartitionPhaseContexts(contexts, true)))
+	require.NotEqual(t, id, op.writerID(second, 100, deletes))
+	require.NotEqual(t, id, op.writerID(first, 101, deletes))
+	require.NotEqual(t, id, op.writerID(first, 100, inserts))
+	require.NotEqual(t, id, op.writerID(first, 100, contexts))
+}
 
-	firstID := op.writerID(first, 100)
-	require.Equal(t, firstID, op.writerID(first, 100))
-	require.NotEqual(t, firstID, op.writerID(second, 100))
+func TestPartitionS3FlushSkipsEmptyWriters(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	// A partition with only unmatched inserts has an empty delete phase.
+	// Empty output must neither discard preceding records nor hide later ones.
+	writers := []*s3WriterDelegate{
+		{takeAffectedRows: func() uint64 { return 2 }},
+		{},
+		{takeAffectedRows: func() uint64 { return 3 }},
+	}
+	defer func() {
+		for _, writer := range writers {
+			if writer.outputBat != nil {
+				writer.outputBat.Clean(proc.Mp())
+			}
+		}
+	}()
+	op := &MultiUpdate{}
+	op.ctr.state = vm.Eval
+	next := 0
+	op.getFlushableS3WriterFunc = func() *s3WriterDelegate {
+		if next == len(writers) {
+			return nil
+		}
+		next++
+		return writers[next-1]
+	}
+	result, err := op.update_s3(proc, process.NewAnalyzer(0, false, false, "partition-flush"))
+	require.NoError(t, err)
+	require.NotNil(t, result.Batch)
+	require.Equal(t, []uint64{2, 3}, vector.MustFixedColWithTypeCheck[uint64](result.Batch.Vecs[2]))
+	require.Equal(t, vm.End, op.ctr.state)
 }
 
 func TestNewPartitionMultiUpdateFrom(t *testing.T) {
@@ -357,7 +405,7 @@ func TestPartitionMultiUpdateSetRejectZeroTemporalUpdatesWriters(t *testing.T) {
 
 func TestPartitionMultiUpdateResetReleasesWriters(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	target := &partitionUpdateTarget{writerIDs: map[uint64]uint64{10: 1}}
+	target := &partitionUpdateTarget{writerIDs: map[partitionWriterKey]uint64{{tableID: 10, action: actionDelete}: 1}}
 	op := &PartitionMultiUpdate{
 		raw:          &MultiUpdate{},
 		targets:      []*partitionUpdateTarget{target},
@@ -599,4 +647,51 @@ func TestMultiUpdateCtxClonePartitionCols(t *testing.T) {
 	require.NotSame(t, original.TableDef, cloned.TableDef)
 	cloned.ObjRef.ObjName = "modified"
 	require.Equal(t, "t1", original.ObjRef.ObjName, "original ObjRef should be unchanged")
+}
+
+func TestPartitionWriteErrorReleasesSplits(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	mp := proc.Mp()
+	input := batch.NewWithSize(2)
+	defer input.Clean(mp)
+	for i := range input.Vecs {
+		input.Vecs[i] = vector.NewVec(types.T_bool.ToType(), mp)
+		require.NoError(t, vector.AppendFixed(input.Vecs[i], i == 0, false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[i], i != 0, false, mp))
+	}
+	input.SetRowCount(2)
+	// Each boolean mask selects one row. Fail before visiting partition 2.
+	route := partitionRoute{column: -1}
+	for i := range input.Vecs {
+		route.meta.Partitions = append(route.meta.Partitions, partition.Partition{
+			PartitionID: uint64(i + 1),
+			Expr: &plan.Expr{Typ: plan.Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_Col{
+				Col: &plan.ColRef{ColPos: int32(i)},
+			}},
+		})
+	}
+	eng := mock_frontend.NewMockEngine(gomock.NewController(t))
+	eng.EXPECT().GetRelationById(gomock.Any(), gomock.Any(), uint64(1)).Return("", "", nil, assert.AnError)
+	op := PartitionMultiUpdate{raw: &MultiUpdate{Engine: eng}}
+	before := mp.CurrNB()
+	err := op.writePartitionPhases(proc, &partitionUpdateTarget{}, route, input, []*MultiUpdateCtx{{}})
+	require.ErrorIs(t, err, assert.AnError)
+	require.Equal(t, before, mp.CurrNB())
+	require.Equal(t, []bool{true, false}, vector.MustFixedColNoTypeCheck[bool](input.Vecs[0]))
+}
+
+func TestIdenticalPartitionKeys(t *testing.T) {
+	mp := testutil.NewProcess(t).Mp()
+	b := batch.NewWithSize(6)
+	defer b.Clean(mp)
+	for i := range 4 {
+		b.Vecs[i] = testutil.NewInt32Vector(3, types.T_int32.ToType(), mp, false, nil, []int32{0, 1, 2})
+	}
+	b.Vecs[4] = testutil.NewInt32Vector(3, types.T_int32.ToType(), mp, false, nil, []int32{0, 1, 3})
+	b.Vecs[5] = testutil.NewInt32Vector(3, types.T_int32.ToType(), mp, false, []bool{true, false, false}, []int32{0, 1, 2})
+	b.SetRowCount(3)
+	require.True(t, identicalPartitionKeys(b, []int{0, 2}))
+	require.True(t, identicalPartitionKeys(b, []int{0, 1, 2, 3}))
+	require.False(t, identicalPartitionKeys(b, []int{0, 1, 2, 4}))
+	require.False(t, identicalPartitionKeys(b, []int{0, 5}))
 }

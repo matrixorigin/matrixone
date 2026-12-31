@@ -178,8 +178,17 @@ func storeBlock(tb testing.TB, fs fileservice.FileService, input *batch.Batch) o
 // domainOnlyScan is a scan without filters whose key is tested against the
 // domain {0, ..., members-1}.
 func domainOnlyScan(tb testing.TB, proc *process.Process, columns, members int) (*TableScan, *runtimefilter.LocalDomain) {
+	return domainScanWithKeySet(tb, proc, columns, members, false)
+}
+
+func domainScanWithKeySet(tb testing.TB, proc *process.Process, columns, members int, exact bool) (*TableScan, *runtimefilter.LocalDomain) {
 	ndv := max(1e6, float64(members)*100)
 	domain, _ := runtimefilter.NewLocalDomain(types.T_int32, int64(max(members, 1000)), 1, 1, ndv)
+	if exact {
+		require.LessOrEqual(tb, members, int(runtimefilter.LocalDomainBatchRows))
+		domain.PlanBitmap()
+		domain.PlanExactKeySet()
+	}
 	source, err := domain.Begin(proc, 0, 1)
 	require.NoError(tb, err)
 	keys := vector.NewVec(types.T_int32.ToType(), proc.Mp())
@@ -188,6 +197,15 @@ func domainOnlyScan(tb testing.TB, proc *process.Process, columns, members int) 
 		require.NoError(tb, vector.AppendFixed(keys, int32(i), false, proc.Mp()))
 		if keys.Length() == runtimefilter.LocalDomainBatchRows || i+1 == members {
 			require.NoError(tb, source.AddVector(proc.Ctx, keys, keys.Length()))
+			if exact {
+				b := batch.NewWithSize(1)
+				b.Vecs[0] = keys
+				b.SetRowCount(members)
+				set, err := source.TryExactKeySet(proc.Ctx, []*batch.Batch{b}, 0)
+				require.NoError(tb, err)
+				require.NotNil(tb, set)
+				set.Free()
+			}
 			keys.CleanOnlyData()
 		}
 	}

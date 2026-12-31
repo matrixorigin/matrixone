@@ -62,13 +62,29 @@ func NewBeginTransaction(m TransactionModes) *BeginTransaction {
 	return &BeginTransaction{Modes: m}
 }
 
+// CompletionType retains both clauses independently. An omitted clause
+// inherits completion_type at execution, while an explicit NO overrides it.
 type CompletionType int
 
 const (
-	COMPLETION_TYPE_NO_CHAIN CompletionType = iota
-	COMPLETION_TYPE_CHAIN
+	COMPLETION_TYPE_CHAIN CompletionType = 1 << iota
 	COMPLETION_TYPE_RELEASE
+	COMPLETION_TYPE_NO_CHAIN
+	COMPLETION_TYPE_NO_RELEASE
 )
+
+func (t CompletionType) Format(ctx *FmtCtx) {
+	if t&COMPLETION_TYPE_CHAIN != 0 {
+		ctx.WriteString(" and chain")
+	} else if t&COMPLETION_TYPE_NO_CHAIN != 0 {
+		ctx.WriteString(" and no chain")
+	}
+	if t&COMPLETION_TYPE_RELEASE != 0 {
+		ctx.WriteString(" release")
+	} else if t&COMPLETION_TYPE_NO_RELEASE != 0 {
+		ctx.WriteString(" no release")
+	}
+}
 
 // Commit statement
 type CommitTransaction struct {
@@ -78,6 +94,7 @@ type CommitTransaction struct {
 
 func (node *CommitTransaction) Format(ctx *FmtCtx) {
 	ctx.WriteString("commit")
+	node.Type.Format(ctx)
 }
 
 func (node *CommitTransaction) GetStatementType() string { return "Commit" }
@@ -95,6 +112,7 @@ type RollbackTransaction struct {
 
 func (node *RollbackTransaction) Format(ctx *FmtCtx) {
 	ctx.WriteString("rollback")
+	node.Type.Format(ctx)
 }
 
 func (node *RollbackTransaction) GetStatementType() string { return "Rollback" }

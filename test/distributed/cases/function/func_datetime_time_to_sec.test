@@ -1,6 +1,13 @@
 # Basic test case from requirements
 SELECT TIME_TO_SEC('22:23:00') AS result1;
 
+# Compact datetime text with and without fractional seconds
+SELECT CAST(TIME('20240229123456.789000') AS CHAR) AS direct_time,
+       CAST(TIME(CAST('20240229123456.789000' AS DATETIME(6))) AS CHAR) AS datetime_time,
+       TIME_TO_SEC('20240229123456.789000') AS seconds_in_day;
+SELECT CAST(TIME('20240229123456') AS CHAR) AS direct_time,
+       TIME_TO_SEC('20240229123456') AS seconds_in_day;
+
 # Additional test cases
 # Basic conversions
 SELECT TIME_TO_SEC('22:23:00') AS test1;  # 80280 (22*3600 + 23*60 + 0)

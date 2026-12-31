@@ -559,7 +559,7 @@ func (target *deleteSetNullTarget) buildUpdate(
 			update.updateColPosMap[col.Name] = pos
 			projection = append(projection, value)
 		}
-		if col.Name != catalog.Row_ID && col.Name != catalog.CPrimaryKeyColName {
+		if !isLegacyUpdateExcludedHiddenCol(col) {
 			update.insertColPos = append(update.insertColPos, pos)
 		}
 	}
@@ -847,7 +847,7 @@ func appendRecomputeGeneratedColumnsProject(
 func rebuildInsertColPos(table *TableDef, updateColPosMap map[string]int) []int {
 	insertColPos := make([]int, 0, len(table.Cols))
 	for i, col := range table.Cols {
-		if col.Name == catalog.Row_ID || col.Name == catalog.CPrimaryKeyColName {
+		if isLegacyUpdateExcludedHiddenCol(col) {
 			continue
 		}
 		if pos, ok := updateColPosMap[col.Name]; ok {

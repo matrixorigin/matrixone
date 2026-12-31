@@ -353,12 +353,13 @@ func ScanSysTableByKey(
 			if err := ctx.Err(); err != nil {
 				return context.Cause(ctx)
 			}
+			if keyIdx >= 0 && !mayMatch(blkOffset) {
+				continue
+			}
+			// The ID is on the heap, so not for the blocks that are skipped.
 			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
 			from, to := 0, math.MaxInt
 			if keyIdx >= 0 {
-				if !mayMatch(blkOffset) {
-					continue
-				}
 				// Read the other columns only if the key is there.
 				sorted := schema.ColDefs[keyIdx].IsSortKey() && obj.IsSorted()
 				var err error

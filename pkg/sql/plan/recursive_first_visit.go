@@ -250,3 +250,74 @@ func firstVisitMinimum(q *plan.Query, n *plan.Node, publication, depth int32) bo
 	col := input(fn.Args[0])
 	return col != nil && col.ColPos == depth
 }
+
+// RecursiveMinimumBound returns the required recursion limit for replacing
+// a grouped MIN with its projection. FindRecursiveFirstVisit proves that the
+// only reader sees each key once, including keys with NULL components. In
+// [key..., depth] order the reader then has exactly the layout of the group
+// result. Keep the outer count as a blocking consumer of the entire stream.
+func RecursiveMinimumBound(q *plan.Query, agg *plan.Node) int64 {
+	const (
+		feedbackStep    = 2
+		publicationStep = 3
+		resultStep      = 4
+	)
+	if len(q.GetSteps()) != resultStep+1 || agg.GetNodeType() != plan.Node_AGG ||
+		len(agg.Children) != 1 || len(agg.GroupBy) == 0 || len(agg.AggList) != 1 ||
+		!IsBuiltinFunction(agg.AggList[0].GetF(), function.MIN) ||
+		!firstVisitPlain(agg) || len(agg.GroupByHashKey) != 0 || len(agg.ExtraOptions) != 0 ||
+		agg.GetStats().GetHashmapStats().GetShuffle() || len(agg.ProjectList) != 1 {
+		return 0
+	}
+	for _, active := range agg.GroupingFlag {
+		if !active {
+			return 0
+		}
+	}
+	scan := q.Nodes[agg.Children[0]]
+	depth := int32(len(agg.GroupBy))
+	out := agg.ProjectList[0].GetCol()
+	if !firstVisitReader(scan, plan.Node_SINK_SCAN, publicationStep) || len(scan.ExtraOptions) != 0 ||
+		!firstVisitIdentity(scan, int(depth)+1) ||
+		out == nil || out.RelPos != -2 || out.ColPos != depth {
+		return 0
+	}
+	feedback := q.Nodes[q.Steps[feedbackStep]]
+	if len(feedback.Children) != 1 {
+		return 0
+	}
+	cte := q.Nodes[feedback.Children[0]]
+	if cte.NodeType != plan.Node_RECURSIVE_CTE {
+		return 0
+	}
+	keys, bound := FindRecursiveFirstVisit(q, cte)
+	if bound == 0 || len(keys) != len(agg.GroupBy) {
+		return 0
+	}
+	for i, key := range keys {
+		c := agg.GroupBy[i].GetCol()
+		if key != int32(i) || c == nil || c.RelPos != 0 || c.ColPos != key {
+			return 0
+		}
+	}
+
+	parent := q.Nodes[q.Steps[resultStep]]
+	for len(parent.Children) == 1 && q.Nodes[parent.Children[0]] != agg {
+		parent = q.Nodes[parent.Children[0]]
+	}
+	if len(parent.Children) != 1 || parent.NodeType != plan.Node_AGG || len(parent.AggList) != 1 ||
+		!IsBuiltinFunction(parent.AggList[0].GetF(), function.STARCOUNT) || len(parent.GroupBy) != 1 {
+		return 0
+	}
+	// STARCOUNT can also take an arbitrary expression. Streaming changes
+	// input batch boundaries, which can change the effects of evaluating
+	// such an argument before an error in another row.
+	if _, ok := countOfLiteralOne(parent.AggList[0]); !ok {
+		return 0
+	}
+	group := parent.GroupBy[0].GetCol()
+	if group == nil || group.RelPos != 0 || group.ColPos != 0 {
+		return 0
+	}
+	return bound
+}

@@ -54,7 +54,7 @@ type baseObject struct {
 	*sync.RWMutex
 	rt         *dbutils.Runtime
 	meta       atomic.Pointer[catalog.ObjectEntry]
-	appendMVCC *updates.AppendMVCCHandle
+	appendMVCC *updates.AppendMVCCHandle // nil if the object is not appendable
 	impl       data.Object
 
 	node atomic.Pointer[Node]
@@ -66,11 +66,21 @@ func newBaseObject(
 	rt *dbutils.Runtime,
 ) *baseObject {
 	obj := &baseObject{
-		impl:       impl,
-		rt:         rt,
-		appendMVCC: updates.NewAppendMVCCHandle(meta),
+		impl: impl,
+		rt:   rt,
 	}
 	obj.meta.Store(meta)
+	if rt != nil && rt.Scheduler != nil {
+		meta.SetAppendMaxBookmarkScheduler(func(fn func() error) error {
+			_, err := rt.Scheduler.ScheduleScopedFn(nil, tasks.IOTask, meta.AsCommonID(), fn)
+			return err
+		})
+	}
+	return obj
+}
+
+func (obj *baseObject) initAppendMVCC(meta *catalog.ObjectEntry) {
+	obj.appendMVCC = updates.NewAppendMVCCHandle(meta)
 	obj.appendMVCC.SetAppendListener(
 		obj.OnApplyAppend)
 	obj.appendMVCC.SetAppendMaxListener(func(max types.TS) {
@@ -81,14 +91,7 @@ func newBaseObject(
 			meta.MarkAppendMaxSealedWaiting()
 		}
 	})
-	if rt != nil && rt.Scheduler != nil {
-		meta.SetAppendMaxBookmarkScheduler(func(fn func() error) error {
-			_, err := rt.Scheduler.ScheduleScopedFn(nil, tasks.IOTask, meta.AsCommonID(), fn)
-			return err
-		})
-	}
 	obj.RWMutex = obj.appendMVCC.RWMutex
-	return obj
 }
 
 func (obj *baseObject) GetMutex() *sync.RWMutex { return obj.RWMutex }
@@ -173,7 +176,7 @@ func isUnwrittenAppendable(meta *catalog.ObjectEntry) bool {
 
 func (obj *baseObject) GetMeta() any { return obj.meta.Load() }
 func (obj *baseObject) CheckFlushTaskRetry(startts types.TS) bool {
-	if obj.meta.Load().HasDropCommitted() {
+	if obj.appendMVCC == nil || obj.meta.Load().HasDropCommitted() {
 		return false
 	}
 	obj.RLock()
@@ -684,10 +687,96 @@ func (obj *baseObject) ScanInMemory(
 	node := obj.PinNode()
 	defer node.Unref()
 	if node.IsPersisted() {
-		return nil
+		if preservePhysicalRows(ctx) {
+			// For a flush, which has nothing to do if the rows are in a file.
+			return nil
+		}
+		return obj.collectFlushedRows(ctx, batches, start, end, mp)
 	}
 	mnode := node.MustMNode()
 	return mnode.getDataWindowOnWriteSchema(ctx, batches, start, end, mp)
+}
+
+// collectFlushedRows adds the rows committed in [start, end] to batches, as the
+// memory node does, from the file that replaced it. A flush replaces the node
+// when it commits, but a reader whose range ends before that does not see the
+// objects made by the flush, so it needs the rows of this one.
+func (obj *baseObject) collectFlushedRows(
+	ctx context.Context,
+	batches map[uint32]*batch.BatchWithDeletes,
+	start, end types.TS,
+	mp *mpool.MPool,
+) error {
+	meta := obj.meta.Load()
+	if !meta.IsAppendable() {
+		return nil
+	}
+	schema := meta.GetSchema()
+	colIdxes := make([]int, 0, len(schema.ColDefs)+2)
+	for i := range schema.ColDefs {
+		colIdxes = append(colIdxes, i)
+	}
+	commitTSPos, abortPos := len(colIdxes), len(colIdxes)+1
+	colIdxes = append(colIdxes, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT)
+
+	id := meta.AsCommonID()
+	for blk := 0; blk < meta.BlockCnt(); blk++ {
+		id.SetBlockOffset(uint16(blk))
+		location, err := obj.buildMetalocation(uint16(blk))
+		if err != nil {
+			return err
+		}
+		// With the end as the timestamp, the deletes are the rows that are
+		// committed later or rolled back.
+		vecs, deletes, _, err := LoadPersistedColumnData(
+			ctx, schema, obj.rt, id, colIdxes, location, mp, &end, true)
+		if err != nil {
+			return err
+		}
+		rows := batch.NewBatchWithDeletes(len(vecs))
+		rows.SetDeletes(deletes)
+		for _, vec := range vecs {
+			rows.AddVector(vec)
+		}
+		for row, ts := range vector.MustFixedColWithTypeCheck[types.TS](vecs[commitTSPos]) {
+			if ts.LT(&start) {
+				rows.Delete(row, mp)
+			}
+		}
+		rows.Compact()
+		if rows.Length() == 0 {
+			rows.Close()
+			continue
+		}
+		// A column that is not in the file, because it was added later, is a
+		// constant. The rows of other objects cannot be appended to that.
+		for i, vec := range rows.Vecs {
+			if !vec.IsConst() {
+				continue
+			}
+			flat := vector.NewVec(*vec.GetType(), mp)
+			if err = flat.UnionBatch(vec, 0, vec.Length(), nil, mp); err != nil {
+				vector.ReleaseVector(flat)
+				rows.Close()
+				return err
+			}
+			vector.ReleaseVector(vec)
+			rows.Vecs[i] = flat
+		}
+		// No row that is left was rolled back. So the abort flags are only for
+		// the layout, which has to be that of the rows already in the batch.
+		dest, ok := batches[schema.Version]
+		if !ok || len(dest.Vecs) == abortPos {
+			vector.ReleaseVector(rows.Vecs[abortPos])
+			rows.Vecs = rows.Vecs[:abortPos]
+		}
+		if !ok {
+			batches[schema.Version] = rows
+			continue
+		}
+		dest.Extend(rows)
+	}
+	return nil
 }
 
 func (obj *baseObject) CollectObjectTombstoneInRange(

@@ -256,7 +256,9 @@ func (update *MultiUpdate) update_s3(proc *process.Process, analyzer process.Ana
 				return vm.CancelResult, err
 			}
 			if writer.outputBat.RowCount() == 0 {
-				return vm.CancelResult, err
+				// An unmatched insert can leave a partition's delete
+				// writer empty. Other writers still own pending results.
+				continue
 			}
 			if out == nil {
 				out = writer.outputBat
