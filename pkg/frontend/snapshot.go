@@ -997,6 +997,15 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	var restoreAccount uint32
 	var toAccountId uint32
 	var retiredMongoDBAccountIDs []uint32
+	if len(stmt.ToAccountName) != 0 && ses.GetTenantInfo().IsSysTenant() {
+		// The snapshot can have catalog tables that the target account only gets by
+		// its upgrade. The restore reports a target that does not exist.
+		if id, lookupErr := getAccountId(ctx, bh, string(stmt.ToAccountName)); lookupErr == nil {
+			if err = ses.rm.baseService.CheckTenantUpgrade(ctx, int64(id)); err != nil {
+				return stats, err
+			}
+		}
+	}
 	// restore as a txn
 	if err = bh.Exec(ctx, "begin;"); err != nil {
 		return stats, err

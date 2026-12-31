@@ -112,7 +112,7 @@ func crossingPendingInSteps(steps []versions.VersionUpgrade) bool {
 }
 
 func (s *service) UpgradeStatus() (bool, error) {
-	if s.upgrade.finalVersionCompleted.Load() {
+	if s.upgrade.finalVersionCompleted.Load() || s.upgrade.sqlReady.Load() {
 		return true, nil
 	}
 	if failure := s.upgrade.failure.Load(); failure != nil {
@@ -653,6 +653,9 @@ func (s *service) asyncUpgradeTask(ctx context.Context) {
 			if err == nil && completed {
 				s.upgrade.finalVersionCompleted.Store(true)
 				return
+			}
+			if err == nil {
+				err = s.openOnlineUpgrade(ctx)
 			}
 			var terminal *terminalUpgradeError
 			if errors.As(err, &terminal) {
