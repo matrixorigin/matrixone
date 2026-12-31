@@ -1,6 +1,6 @@
 # Reclaiming objects while transactions remain open
 
-Review revision 3. Scope is main, #37109 and the protection added in #36125.
+Review revision 4. Scope is main, #37109, #37125 and the protection added in #36125.
 The targeted failure modes are whole-window deferral for a confirmed reader
 and avoidable loss of the final drain during an orderly termination.
 We keep the original rule for an unconfirmed process.
@@ -26,22 +26,52 @@ guards. This change does not allow arbitrary backdated admission.
   CN returns its usual minimum and the complete set of distinct assigned
   snapshots through E, from the same scan. No new transaction RPC, lease,
   timer, wall clock, session tracking or per-object pin registry.
-* Include assigned admission waiters. Inspect the queue before scanning
+* Scan live statement admissions, then assigned admission waiters, then
   active shards, pinning each generation during the snapshot read. Make
-  queued-to-active publication continuous for this scan. Keep the
-  uncontended creation and close paths free of new synchronization.
+  queued-to-active publication continuous for this scan.
   Ignore unassigned snapshots as in the existing minimum calculation.
 * Bound each CN report at 4096 distinct old timestamps and the TN collection
-  at 65536 before deduplication. An incomplete report with an affected
-  minimum, including overflow or a minimum-only peer, defers the pass just
-  as before. No partial set authorizes deletion. Validate identity, generation,
+  at 65536 before deduplication. Any incomplete report, including overflow
+  or a minimum-only peer, defers the pass even if its minimum is empty
+  or newer than E. Validate identity, generation,
   timestamps, bound and minimum agreement before accepting a report. Copy
   values before returning pooled RPC storage. Old TNs and manual GC still
-  use the existing minimum. Mixed deployments can roll back independently.
+  use the minimum. Upgrade CNs before the TN to avoid unnecessary deferrals.
 * Check all current, draining and retained generations. Empty membership,
   legacy fences, failed probes or invalid reports prevent deletion and
   watermark advancement. Include the expected identity in probe errors.
   No new HAKeeper state, command, durable format or settings.
+
+## Statement admissions and publication
+
+An authorization statement can hold A between independent reads while its
+data transaction stays at T. With T=10 and A=15, a version created at 11
+and removed at 19 needs protection even if no transaction currently uses
+15. Register each statement admission on its CN before returning it. Keep
+it through data claim, retries and intermediate reader completion. The
+statement owner calls End on all terminal paths. An admission grants no
+new read after cancellation. Keep it protected until End. An already
+published transaction then protects itself through close. Scan admissions
+first so transfer to a queue or active operator cannot leave a gap.
+
+Use a sharded local registry with independent ownership for equal times.
+The scan reads only immutable timestamps under one shard lock at a time.
+It never takes the token lock. No waiting for logtail or rate limiting
+under a shard lock. The cost is local insert and removal per admission,
+and a scan of live admissions during GC. No renewals or extra RPCs.
+
+The native waiter advances monotonically. Require proof of applied logtail
+through E before sampling. Recheck the native applied timestamp under the
+publication lock for each newly selected admission or ordinary transaction
+view. If a probe passed that lock first, the exclusive view must be after E.
+If publication won, the probe observes the view or its successor owner.
+Never refresh an already-issued A, an explicit historical view or a remote
+coordinator's snapshot. Protocols without progress proof must defer.
+
+Verify first publication, claim and reuse, duplicate times, cancellation,
+concurrent End and handoff, overflow and mixed deployments. Compare the
+same two-CN object lifetimes before and after the change. Measure statement
+admission and ordinary transaction costs separately.
 
 ## GC and lifetime
 
