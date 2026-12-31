@@ -66,7 +66,23 @@ func TestHiveCatalogUpgradeFromV409(t *testing.T) {
 		require.NoError(t, err)
 		cn, err = c.GetCNService(0)
 		require.NoError(t, err)
+		// SQL opens before all accounts are upgraded. A login upgrades its account.
+		for _, user := range []string{"dump", "hive_upgrade_test#root"} {
+			db := recoverySQLClientWithUser(t, cn, user)
+			var n int
+			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_hive_catalogs").Scan(&n))
+			require.Zero(t, n)
+			require.NoError(t, db.Close())
+		}
 		target, steps := readRecoveryCatalog(t, ctx, cn, v4_0_10.Handler.Metadata())
+		for target.State != versions.StateReady {
+			select {
+			case <-ctx.Done():
+				require.FailNow(t, "the accounts are not upgraded", "%v", ctx.Err())
+			case <-time.After(100 * time.Millisecond):
+			}
+			target, steps = readRecoveryCatalog(t, ctx, cn, v4_0_10.Handler.Metadata())
+		}
 		require.Equal(t, versions.StateReady, target.State)
 		require.Len(t, steps, 1)
 		require.Equal(t, source.Version, steps[0].FromVersion)
@@ -76,13 +92,6 @@ func TestHiveCatalogUpgradeFromV409(t *testing.T) {
 			routeID = steps[0].ID
 		} else {
 			require.Equal(t, routeID, steps[0].ID)
-		}
-		for _, user := range []string{"dump", "hive_upgrade_test#root"} {
-			db := recoverySQLClientWithUser(t, cn, user)
-			var n int
-			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_hive_catalogs").Scan(&n))
-			require.Zero(t, n)
-			require.NoError(t, db.Close())
 		}
 		require.NoError(t, c.Stop())
 	}
