@@ -359,12 +359,16 @@ type stopDuringDiscoveryStorage struct {
 	TaskStorage
 	once    sync.Once
 	entered chan struct{}
+	release chan struct{} // Closed by cleanup, so a missed cancel cannot block the join.
 }
 
 func (s *stopDuringDiscoveryStorage) holdUntilStop(ctx context.Context) {
 	s.once.Do(func() {
 		close(s.entered)
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-s.release:
+		}
 	})
 }
 
@@ -380,6 +384,19 @@ func (s *stopDuringDiscoveryStorage) QuerySQLTask(ctx context.Context, conds ...
 	return values, err
 }
 
+// joinWithin runs a stop or close that joins scheduler goroutines and reports
+// whether it returned before the deadline.
+func joinWithin(timeout time.Duration, join func()) bool {
+	done := make(chan struct{})
+	go func() { join(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
 func TestSchedulerStopDuringOverdueDiscovery(t *testing.T) {
 	old := fetchInterval
 	fetchInterval = time.Hour
@@ -391,9 +408,17 @@ func TestSchedulerStopDuringOverdueDiscovery(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			mem := NewMemTaskStorage().(*memTaskStorage)
-			storage := &stopDuringDiscoveryStorage{TaskStorage: mem, entered: make(chan struct{})}
+			storage := &stopDuringDiscoveryStorage{TaskStorage: mem, entered: make(chan struct{}), release: make(chan struct{})}
 			s := NewTaskService(runtime.DefaultRuntime(), storage).(*taskService)
-			defer func() { require.NoError(t, s.Close()) }()
+			t.Cleanup(func() {
+				close(storage.release)
+				var closeErr error
+				if !joinWithin(10*time.Second, func() { closeErr = s.Close() }) {
+					t.Error("scheduler fixture did not join")
+					return
+				}
+				require.NoError(t, closeErr)
+			})
 
 			overdue := time.Now().Add(-time.Minute).UnixMilli()
 			stop := s.StopScheduleCronTask
@@ -424,7 +449,7 @@ func TestSchedulerStopDuringOverdueDiscovery(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("discovery did not query storage")
 			}
-			stop()
+			require.True(t, joinWithin(10*time.Second, stop), "scheduler did not stop during discovery")
 			values, err := mem.QueryAsyncTask(t.Context())
 			require.NoError(t, err)
 			require.Empty(t, values, "a stopping scheduler must not trigger the task")
@@ -435,7 +460,7 @@ func TestSchedulerStopDuringOverdueDiscovery(t *testing.T) {
 				values, err := mem.QueryAsyncTask(t.Context())
 				return err == nil && len(values) == 1
 			}, 10*time.Second, 10*time.Millisecond)
-			stop()
+			require.True(t, joinWithin(10*time.Second, stop), "restarted scheduler did not stop")
 		})
 	}
 }
