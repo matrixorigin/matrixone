@@ -1084,6 +1084,20 @@ func (builder *QueryBuilder) fullTextCandidateLimitRule(
 	return true, true
 }
 
+// boundedFulltextCandidateLimit builds LIMIT+OFFSET for fulltext search pushdown,
+// declining when the literal sum exceeds math.MaxInt32 so deep pagination falls back
+// to unbounded streaming instead of silently clamping at MaxInt32.
+func boundedFulltextCandidateLimit(limit, offset *plan.Expr) (*plan.Expr, bool) {
+	bound, ok := buildCandidateLimit(limit, offset)
+	if !ok {
+		return nil, false
+	}
+	if lit, isLit := getLiteralUint64(bound); isLit && lit > math.MaxInt32 {
+		return nil, false
+	}
+	return bound, true
+}
+
 // candidateLimitForRule returns the LIMIT+OFFSET bound for a fulltext search admitted by
 // fullTextCandidateLimitRule, or nil when the rule or the LIMIT expression declines.
 func candidateLimitForRule(ok, literalOnly bool, limit, offset *plan.Expr) *plan.Expr {
@@ -1095,7 +1109,7 @@ func candidateLimitForRule(ok, literalOnly bool, limit, offset *plan.Expr) *plan
 			return nil
 		}
 	}
-	bound, _ := buildCandidateLimit(limit, offset)
+	bound, _ := boundedFulltextCandidateLimit(limit, offset)
 	return bound
 }
 
@@ -1268,8 +1282,15 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 	ftnode.TableDef.Cols[0].Typ.Scale = pkType.Scale
 
 	// Register the TVF's output column names for EXPLAIN/name resolution.
+	// Covered INCLUDE coldefs carry slot-bound internal attr names (__mo_ft_include_<j>)
+	// on TableDef.Cols to prevent collisions with __mo_ft_doc_id/__mo_ft_score, while
+	// EXPLAIN displays the user-facing INCLUDE column names.
 	for colPos, colDef := range ftnode.TableDef.Cols {
-		builder.nameByColRef[[2]int32{ftTag, int32(colPos)}] = "mo_fulltext_alias_0." + colDef.Name
+		displayName := colDef.Name
+		if colPos >= 2 && colPos-2 < len(idxdef.IncludedColumns) {
+			displayName = idxdef.IncludedColumns[colPos-2]
+		}
+		builder.nameByColRef[[2]int32{ftTag, int32(colPos)}] = "mo_fulltext_alias_0." + displayName
 	}
 
 	// Keep the default score-DESC SORT unless an ancestor explicit order makes it
@@ -1379,7 +1400,7 @@ func (builder *QueryBuilder) coveredFulltext2ScoreLimit(nodeID int32, projNode, 
 			return nil
 		}
 	}
-	bound, ok := buildCandidateLimit(limit, offset)
+	bound, ok := boundedFulltextCandidateLimit(limit, offset)
 	if !ok {
 		return nil
 	}
@@ -1395,7 +1416,7 @@ func (builder *QueryBuilder) pushCoveredFulltext2ScoreLimitFromSort(sortNode *pl
 		len(sortNode.Children) != 1 || len(sortNode.OrderBy) == 0 || len(sortNode.FilterList) != 0 {
 		return
 	}
-	bound, ok := buildCandidateLimit(sortNode.Limit, sortNode.Offset)
+	bound, ok := boundedFulltextCandidateLimit(sortNode.Limit, sortNode.Offset)
 	if !ok || !fulltext2ScoreOnlyOrder(sortNode.OrderBy) {
 		return
 	}

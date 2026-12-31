@@ -17,6 +17,7 @@ package search
 import (
 	"context"
 	"encoding/binary"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -207,6 +208,57 @@ func TestInitMapsOutputsByName(t *testing.T) {
 		{vecIdx: 2, segPos: -1, name: "unknown"},
 	}, u.includeOut)
 	require.Equal(t, []string{"prio", "unknown"}, u.includeNames)
+
+	// Slot-bound INCLUDE attributes bind unambiguously even when user columns are
+	// literally named __mo_ft_score, __mo_ft_doc_id, __mo_ft_include_0, or U+017F lookalikes.
+	u2 := &reader{proc: proc}
+	u2.opts.Config = `{"index":"__idx","include_columns":["__mo_ft_score","__mo_ft_doc_id","__mo_ft_include_0","__mo_ft_\u017fcore"]}`
+	slotAttrs := []string{
+		ft2plan.IncludeOutputAttr(0),
+		catalog.FullText2Search_OutCol_Score,
+		ft2plan.IncludeOutputAttr(1),
+		ft2plan.IncludeOutputAttr(2),
+		ft2plan.IncludeOutputAttr(3),
+	}
+	require.NoError(t, u2.init(slotAttrs))
+	require.Equal(t, -1, u2.pkVecIdx, "pruned doc_id must stay -1 despite INCLUDE column named __mo_ft_doc_id")
+	require.Equal(t, 1, u2.scoreVecIdx)
+	require.Equal(t, []includeOut{
+		{vecIdx: 0, segPos: 0, name: "__mo_ft_score"},
+		{vecIdx: 2, segPos: 1, name: "__mo_ft_doc_id"},
+		{vecIdx: 3, segPos: 2, name: "__mo_ft_include_0"},
+		{vecIdx: 4, segPos: 3, name: "__mo_ft_\u017fcore"},
+	}, u2.includeOut)
+	require.Equal(t, []string{"__mo_ft_score", "__mo_ft_doc_id", "__mo_ft_include_0", "__mo_ft_\u017fcore"}, u2.includeNames)
+
+	// Out-of-range slot fails explicitly instead of misbinding.
+	uBad := &reader{proc: proc}
+	uBad.opts.Config = `{"index":"__idx","include_columns":["prio"]}`
+	require.ErrorContains(t, uBad.init([]string{ft2plan.IncludeOutputAttr(1)}), "out of range")
+
+	// Legacy raw-name fallback must not fold U+017F onto __mo_ft_score.
+	uFold := &reader{proc: proc}
+	uFold.opts.Config = `{"index":"__idx","include_columns":["__mo_ft_\u017fcore"]}`
+	require.NoError(t, uFold.init([]string{"__mo_ft_\u017fcore"}))
+	require.Equal(t, -1, uFold.scoreVecIdx)
+	require.Equal(t, []includeOut{{vecIdx: 0, segPos: 0, name: "__mo_ft_\u017fcore"}}, uFold.includeOut)
+}
+
+func TestNewReaderFallsBackToStreamingAboveMaxInt32(t *testing.T) {
+	proc := testutil.NewProc(t)
+	algoOpts, err := ft2plan.EncodeScanOptions(ft2plan.ScanOptions{Config: `{}`})
+	require.NoError(t, err)
+	spec := &plan.IndexSearchScan{AlgoOptions: algoOpts}
+
+	r, err := Hooks{}.NewReader(proc, spec, searchplugin.Request{ResultLimit: uint64(math.MaxInt32) + 1})
+	require.NoError(t, err)
+	rd := r.(*reader)
+	require.Zero(t, rd.limit)
+	require.Zero(t, rd.plannedLimit)
+
+	rOk, err := Hooks{}.NewReader(proc, spec, searchplugin.Request{ResultLimit: uint64(math.MaxInt32)})
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.MaxInt32), rOk.(*reader).limit)
 }
 
 func TestApplyMembership(t *testing.T) {

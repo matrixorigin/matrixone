@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func wsTokenize(s string) []WordPos {
+func wsTokenize(s string) ([]WordPos, error) {
 	fields := strings.Fields(s)
 	out := make([]WordPos, 0, len(fields))
 	i := 0
@@ -34,7 +34,7 @@ func wsTokenize(s string) []WordPos {
 		out = append(out, WordPos{Word: f, Pos: int32(pos)})
 		i = pos + len(f)
 	}
-	return out
+	return out, nil
 }
 
 func TestCdcCodecRoundTrip(t *testing.T) {

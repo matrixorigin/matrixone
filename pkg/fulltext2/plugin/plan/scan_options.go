@@ -15,9 +15,37 @@
 package plan
 
 import (
+	"strconv"
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
+
+const includeOutputAttrPrefix = "__mo_ft_include_"
+
+// IncludeOutputAttr returns the unambiguous slot-bound scan attribute name for
+// covered INCLUDE column index slot (0-based in TableConfig.IncludeColumns).
+func IncludeOutputAttr(slot int) string {
+	return includeOutputAttrPrefix + strconv.Itoa(slot)
+}
+
+// ParseIncludeOutputAttr parses an attribute name produced by IncludeOutputAttr
+// and returns its 0-based slot index in TableConfig.IncludeColumns.
+func ParseIncludeOutputAttr(attr string) (int, bool) {
+	if !strings.HasPrefix(attr, includeOutputAttrPrefix) {
+		return -1, false
+	}
+	raw := attr[len(includeOutputAttrPrefix):]
+	if raw == "" {
+		return -1, false
+	}
+	slot, err := strconv.Atoi(raw)
+	if err != nil || slot < 0 || strconv.Itoa(slot) != raw {
+		return -1, false
+	}
+	return slot, true
+}
 
 // ScanOptions are the static fulltext2 settings an IndexSearchScan carries in
 // algo_options.

@@ -17,6 +17,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os/exec"
 	"strconv"
@@ -95,7 +96,7 @@ func (t *limitedText) write(s string, limit int) error {
 			n = 0
 		}
 		if len(strings.TrimRightFunc(s, unicode.IsSpace)) > n {
-			return moerr.NewInternalErrorNoCtx("Data too long for blob")
+			return moerr.NewDataTruncatedNoCtx("blob", "Data too long for blob")
 		}
 		for n > 0 && !utf8.RuneStart(s[n]) {
 			n--
@@ -178,6 +179,10 @@ func GetPlainTextLimited(ctx context.Context, data []byte, limit int) ([]byte, e
 		if parentCtx.Err() != nil {
 			return nil, parentCtx.Err()
 		}
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() > 0 && exitErr.ExitCode() < 126 {
+			return nil, moerr.NewInvalidInputf(parentCtx, "error executing pdftotext binary: %v", waitErr)
+		}
 		return nil, moerr.NewInternalErrorf(parentCtx, "error executing pdftotext binary: %v", waitErr)
 	}
 	return out, nil
@@ -192,7 +197,7 @@ func readTSV(r io.Reader, limit int) ([]byte, error) {
 	for scanner.Scan() {
 		fields := bytes.Fields(scanner.Bytes())
 		if len(fields) < 11 {
-			return nil, moerr.NewInternalErrorNoCtx("invalid pdftotext row")
+			return nil, moerr.NewInvalidInputNoCtx("invalid pdftotext row")
 		}
 		n, err := strconv.Atoi(string(fields[1]))
 		if err != nil {
