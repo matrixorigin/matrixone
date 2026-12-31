@@ -15,6 +15,7 @@
 package fulltext2
 
 import (
+	"bytes"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -59,8 +60,8 @@ func NLTreeStringWithPosition(query string) (string, error) {
 //   - default / ngram : SimpleTokenizer — whole words for Latin, sliding
 //     3-grams for CJK (the classic build-side ngram tokenizer).
 //   - gojieba         : dictionary word segmentation (CJK + Latin) via jieba.
-//   - json / json_value: json values are flattened to text, then tokenized as
-//     ngram; the query pattern is plain text (also ngram).
+//   - json: ngram over flattened values.
+//   - json_value: exact whole values, with explicit Boolean prefix support.
 const (
 	ParserDefault   = "default"
 	ParserNgram     = "ngram"
@@ -191,20 +192,49 @@ func IsJSONValueParser(parser string) bool {
 	return normalizeParser(parser) == ParserJSONValue
 }
 
-// flattenBJLines joins a parsed json document's leaf values with NEWLINES (not
-// spaces): the json_value parser keeps each whole value as a separable atomic token,
-// so a '\n' separator lets JSONValueTokenize recover the values (a space join would
-// fuse values and lose the boundaries — and values may themselves contain spaces).
+// CREATE and CDC join columns with LF. Escape LF and the escape character
+// within each leaf, only for this transient text. The segment stores the
+// original bytes, so existing terms need no versioning or query conversion.
+var (
+	escapeJSONValue   = strings.NewReplacer("\\", "\\\\", "\n", "\\n")
+	unescapeJSONValue = strings.NewReplacer("\\\\", "\\", "\\n", "\n")
+)
+
 func flattenBJLines(bj bytejson.ByteJson) []byte {
 	var b strings.Builder
-	for tk := range bj.TokenizeValue(false) {
-		n := int(tk.TokenBytes[0])
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.Write(tk.TokenBytes[1 : 1+n])
-	}
+	appendJSONValueLines(&b, bj)
 	return []byte(b.String())
+}
+
+// Visit the same leaves as TokenizeValue(false), but read strings directly:
+// bytejson.Token's fixed buffer can truncate a value in the middle of a rune.
+func appendJSONValueLines(b *strings.Builder, bj bytejson.ByteJson) {
+	var value string
+	switch bj.Type {
+	case bytejson.TpCodeObject:
+		for i := 0; i < bj.GetElemCnt(); i++ {
+			appendJSONValueLines(b, bj.GetObjectVal(i))
+		}
+		return
+	case bytejson.TpCodeArray:
+		for i := 0; i < bj.GetElemCnt(); i++ {
+			appendJSONValueLines(b, bj.GetArrayElem(i))
+		}
+		return
+	case bytejson.TpCodeString:
+		value = string(bj.GetString())
+		if strings.ContainsAny(value, "\\\n") {
+			value = escapeJSONValue.Replace(value)
+		}
+	case bytejson.TpCodeInt64, bytejson.TpCodeUint64, bytejson.TpCodeFloat64:
+		value = bj.String()
+	default:
+		return
+	}
+	if b.Len() > 0 {
+		b.WriteByte('\n')
+	}
+	b.WriteString(value)
 }
 
 // FlattenJSONLines is FlattenJSON for the json_value parser: leaf values joined by
@@ -240,21 +270,20 @@ func FlattenJSONValueColumn(v any) ([]byte, error) {
 	}
 }
 
-// JSONValueTokenize splits '\n'-joined json values into whole (word, byte-position)
-// tokens — the json_value parser's atomic-value tokenization: no ngram, no
-// case-folding, punctuation kept, so `red..blue--brown` and `中文學習教材` each index
-// as ONE token that a query matches exactly (classic fulltext json_value parity).
+// JSONValueTokenize recovers whole values from FlattenJSONLines. Count byte
+// positions in the original values, without the temporary escape bytes.
 func JSONValueTokenize(text []byte) []WordPos {
 	var words []WordPos
-	for i := 0; i < len(text); {
-		j := i
-		for j < len(text) && text[j] != '\n' {
-			j++
+	var pos int32
+	for line := range bytes.SplitSeq(text, []byte{'\n'}) {
+		word := string(line)
+		if strings.Contains(word, "\\") {
+			word = unescapeJSONValue.Replace(word)
 		}
-		if j > i {
-			words = append(words, WordPos{Word: string(text[i:j]), Pos: int32(i)})
+		if word != "" {
+			words = append(words, WordPos{Word: word, Pos: pos})
 		}
-		i = j + 1
+		pos += int32(len(word)) + 1
 	}
 	return words
 }

@@ -90,4 +90,33 @@ select id from js_null where match(left_doc, right_doc) against('+leftboth +righ
 select id from js_null where match(left_doc, right_doc) against('literalcontrol' in boolean mode) order by id;
 select id from js_null where match(left_doc, right_doc) against('null' in boolean mode) order by id;
 
+-- An embedded LF belongs to its leaf. Shared 127-byte prefixes must not collide.
+set @p127 = repeat('a', 127);
+set @p128 = concat(@p127, 'b');
+set @p200 = concat(@p127, repeat('c', 73));
+set @utf = concat(repeat('a', 126), '中');
+set @prefix = concat(@p127, 'c*');
+set @lf = concat('red', cast(unhex('0a') as varchar(1)), 'blue');
+drop table if exists leaves;
+create table leaves(id bigint primary key, doc json);
+insert into leaves values
+(1,'["x\\ny"]'),(2,'["x","y"]'),(3,'["red\\u000ablue"]'),
+(4,json_array(@p127)),(5,json_array(@p128)),(6,json_array(@p200)),(7,json_array(@utf));
+create fulltext2 index ft_leaf on leaves(doc) with parser json_value;
+prepare leaf_query from 'select id from leaves where match(doc) against(? in boolean mode) order by id';
+set @x = 'x';
+execute leaf_query using @x;
+execute leaf_query using @lf;
+set @red = 'red';
+execute leaf_query using @red;
+set @blue = 'blue';
+execute leaf_query using @blue;
+execute leaf_query using @p127;
+execute leaf_query using @p128;
+execute leaf_query using @p200;
+execute leaf_query using @utf;
+execute leaf_query using @prefix;
+deallocate prepare leaf_query;
+drop table if exists leaves;
+
 drop database fulltext2_jsonvalue;

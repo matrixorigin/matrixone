@@ -1,0 +1,159 @@
+drop database if exists ft2_leaf_cdc;
+create database ft2_leaf_cdc;
+use ft2_leaf_cdc;
+set experimental_fulltext2_index = 1;
+set @p127 = repeat('a', 127);
+set @p128 = concat(@p127, 'b');
+set @p200 = concat(@p127, repeat('c', 73));
+set @utf = concat(repeat('a', 126), '中');
+set @prefix = concat(@p127, 'c*');
+set @lf = concat('red', cast(unhex('0a') as varchar(1)), 'blue');
+drop table if exists leaves;
+create table leaves(id bigint primary key, doc json);
+insert into leaves values
+(1,'["x\\ny"]'),(2,'["x","y"]'),(3,'["red\\u000ablue"]'),
+(4,json_array(@p127)),(5,json_array(@p128)),(6,json_array(@p200)),(7,json_array(@utf));
+drop table if exists docs;
+create table docs(id bigint primary key, doc json, replacement json);
+insert into docs select id + 10, '["obsolete"]', doc from leaves;
+create fulltext2 index ft on docs(doc) with parser json_value;
+set @storage = (select index_table_name from mo_catalog.mo_indexes where name = 'ft' and algo_table_type = 'ftv2_index' and table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'docs') limit 1);
+insert into docs select id, doc, null from leaves;
+set @tail = concat('select coalesce(max(chunk_id), -1) from `ft2_leaf_cdc`.`', @storage, '` where index_id = ''cdc_tail'' and tag = 1');
+set @wait_sql = concat('select (', @tail, ') > ', -1, ' as ready');
+prepare wait_tail from @wait_sql;
+execute wait_tail;
+➤ ready[-7,1,0]  𝄀
+1
+deallocate prepare wait_tail;
+set @capture = concat('set @before_update = (', @tail, ')');
+prepare capture_tail from @capture;
+execute capture_tail;
+deallocate prepare capture_tail;
+update docs set doc = replacement where id > 10;
+set @wait_sql = concat('select (', @tail, ') > ', @before_update, ' as ready');
+prepare wait_tail from @wait_sql;
+execute wait_tail;
+➤ ready[-7,1,0]  𝄀
+1
+deallocate prepare wait_tail;
+select id from docs where match(doc) against('obsolete' in boolean mode) order by id;
+id
+prepare leaf_query from 'select id from docs where match(doc) against(? in boolean mode) order by id';
+set @x = 'x';
+execute leaf_query using @x;
+➤ id[-5,64,0]  𝄀
+2  𝄀
+12
+execute leaf_query using @lf;
+➤ id[-5,64,0]  𝄀
+3  𝄀
+13
+set @red = 'red';
+execute leaf_query using @red;
+➤ id[-5,64,0]
+set @blue = 'blue';
+execute leaf_query using @blue;
+➤ id[-5,64,0]
+execute leaf_query using @p127;
+➤ id[-5,64,0]  𝄀
+4  𝄀
+14
+execute leaf_query using @p128;
+➤ id[-5,64,0]  𝄀
+5  𝄀
+15
+execute leaf_query using @p200;
+➤ id[-5,64,0]  𝄀
+6  𝄀
+16
+execute leaf_query using @utf;
+➤ id[-5,64,0]  𝄀
+7  𝄀
+17
+execute leaf_query using @prefix;
+➤ id[-5,64,0]  𝄀
+6  𝄀
+16
+deallocate prepare leaf_query;
+alter table docs alter reindex ft fulltext2 merge force_sync;
+select id from docs where match(doc) against('obsolete' in boolean mode) order by id;
+id
+prepare leaf_query from 'select id from docs where match(doc) against(? in boolean mode) order by id';
+set @x = 'x';
+execute leaf_query using @x;
+➤ id[-5,64,0]  𝄀
+2  𝄀
+12
+execute leaf_query using @lf;
+➤ id[-5,64,0]  𝄀
+3  𝄀
+13
+set @red = 'red';
+execute leaf_query using @red;
+➤ id[-5,64,0]
+set @blue = 'blue';
+execute leaf_query using @blue;
+➤ id[-5,64,0]
+execute leaf_query using @p127;
+➤ id[-5,64,0]  𝄀
+4  𝄀
+14
+execute leaf_query using @p128;
+➤ id[-5,64,0]  𝄀
+5  𝄀
+15
+execute leaf_query using @p200;
+➤ id[-5,64,0]  𝄀
+6  𝄀
+16
+execute leaf_query using @utf;
+➤ id[-5,64,0]  𝄀
+7  𝄀
+17
+execute leaf_query using @prefix;
+➤ id[-5,64,0]  𝄀
+6  𝄀
+16
+deallocate prepare leaf_query;
+alter table docs alter reindex ft fulltext2 force_sync;
+select id from docs where match(doc) against('obsolete' in boolean mode) order by id;
+id
+prepare leaf_query from 'select id from docs where match(doc) against(? in boolean mode) order by id';
+set @x = 'x';
+execute leaf_query using @x;
+➤ id[-5,64,0]  𝄀
+2  𝄀
+12
+execute leaf_query using @lf;
+➤ id[-5,64,0]  𝄀
+3  𝄀
+13
+set @red = 'red';
+execute leaf_query using @red;
+➤ id[-5,64,0]
+set @blue = 'blue';
+execute leaf_query using @blue;
+➤ id[-5,64,0]
+execute leaf_query using @p127;
+➤ id[-5,64,0]  𝄀
+4  𝄀
+14
+execute leaf_query using @p128;
+➤ id[-5,64,0]  𝄀
+5  𝄀
+15
+execute leaf_query using @p200;
+➤ id[-5,64,0]  𝄀
+6  𝄀
+16
+execute leaf_query using @utf;
+➤ id[-5,64,0]  𝄀
+7  𝄀
+17
+execute leaf_query using @prefix;
+➤ id[-5,64,0]  𝄀
+6  𝄀
+16
+deallocate prepare leaf_query;
+drop database if exists ft2_leaf_cdc;

@@ -15,8 +15,10 @@
 package iscp
 
 import (
+	"bytes"
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -499,4 +501,81 @@ func TestNewFulltext2SqlWriter(t *testing.T) {
 	}
 	_, err = NewFulltext2SqlWriter("fulltext2", JobID{}, info, tabledef, bad)
 	require.ErrorContains(t, err, "no source column")
+}
+
+func TestFulltext2WriterJSONValueBoundaries(t *testing.T) {
+	const parser = fulltext2.ParserJSONValue
+	p := strings.Repeat("a", 127)
+	long := p + strings.Repeat("c", 73)
+	utf := p[:126] + "中"
+	w := newFT2Writer(parser)
+	w.textPos = []int32{1, 2}
+	w.textTypes = []int32{int32(types.T_json), int32(types.T_varchar)}
+	bj, err := bytejson.ParseFromString(`["x\ny","` + long + `"]`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, w.Insert(ctx, []any{int64(1), bj, `["` + utf + `"]`}))
+	require.NoError(t, w.Insert(ctx, []any{int64(2), nil, `["x","y","` + p + `"]`}))
+	insert := writerCdc(t, w)
+	w.Reset()
+	require.NoError(t, w.Upsert(ctx, []any{int64(2), bj, `["` + p + `b"]`}))
+	update := writerCdc(t, w)
+
+	// The old writer stored short leaves verbatim. Mix those postings with
+	// actual serialized CDC frames, then reconstruct them as MERGE does.
+	pkType := int32(types.T_int64)
+	base := fulltext2.NewBuilder("legacy", pkType)
+	require.NoError(t, base.Add("x", 0, int64(3)))
+	require.NoError(t, base.Add(`x\ny`, 2, int64(3)))
+	seg, err := base.Finish()
+	require.NoError(t, err)
+	blob, err := seg.Serialize()
+	require.NoError(t, err)
+	legacy, err := fulltext2.Deserialize(seg.Id, bytes.NewReader(blob))
+	require.NoError(t, err)
+	t.Cleanup(legacy.Free)
+	search := func(idx *fulltext2.Index, pattern string, want ...any) {
+		t.Helper()
+		got, err := idx.SearchQuery([]byte(pattern), true, parser, fulltext2.BM25, 100, nil)
+		require.NoError(t, err)
+		var ids []any
+		for _, hit := range got {
+			ids = append(ids, hit.Pk)
+		}
+		require.ElementsMatch(t, want, ids, "pattern=%q", pattern)
+	}
+	tails := writerTailSegments(t, parser, insert, update)
+	require.Len(t, tails, 3)
+	for _, seg := range tails {
+		t.Cleanup(seg.Free)
+	}
+	initial := fulltext2.NewIndex([]*fulltext2.Segment{legacy, tails[0], tails[1]}, nil)
+	search(initial, "x", int64(2), int64(3))
+	search(initial, "x\ny", int64(1))
+	search(initial, p, int64(2))
+	search(initial, long, int64(1))
+	search(initial, utf, int64(1))
+
+	check := func(idx *fulltext2.Index) {
+		t.Helper()
+		search(idx, "x", int64(3))
+		search(idx, `x\ny`, int64(3))
+		search(idx, "y")
+		search(idx, "x\ny", int64(1), int64(2))
+		search(idx, p)
+		search(idx, p+"b", int64(2))
+		search(idx, long, int64(1), int64(2))
+		search(idx, p+"c*", int64(1), int64(2))
+		search(idx, utf, int64(1))
+	}
+	updated := fulltext2.NewIndex(append([]*fulltext2.Segment{legacy}, tails...), nil)
+	check(updated)
+	var docs []fulltext2.TokenizedDoc
+	for doc, err := range updated.ReconstructLiveDocs(false) {
+		require.NoError(t, err)
+		docs = append(docs, doc)
+	}
+	merged, err := fulltext2.BuildSegmentFromTokenized("merged", pkType, docs)
+	require.NoError(t, err)
+	check(fulltext2.NewIndex([]*fulltext2.Segment{merged}, nil))
 }

@@ -16,6 +16,7 @@ package fulltext2
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -76,4 +77,68 @@ func TestJSONValueExactMatch(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = loaded.dict.Close() })
 	t.Run("loaded-side", func(t *testing.T) { run(t, NewIndex([]*Segment{loaded}, nil)) })
+}
+
+func TestJSONValueLeafBoundaries(t *testing.T) {
+	p := strings.Repeat("a", 127)
+	long := p + strings.Repeat("c", 73)
+	utf := p[:126] + "中"
+	docs := []Doc{
+		{int64(1), []byte(`{"a":"x\ny"}`)},
+		{int64(2), []byte(`{"x":["x","y"]}`)},
+		{int64(3), []byte(`["red\u000ablue"]`)},
+		{int64(4), []byte(`"` + p + `"`)},
+		{int64(5), []byte(`"` + p + `b"`)},
+		{int64(6), []byte(`"` + long + `"`)},
+		{int64(7), []byte(`"` + utf + `"`)},
+		{int64(8), []byte(`["x\\ny"]`)},
+	}
+	check := func(t *testing.T, idx *Index) {
+		t.Helper()
+		for _, tc := range []struct {
+			query string
+			want  []any
+		}{
+			{"x", []any{int64(2)}}, {"y", []any{int64(2)}},
+			{"x\ny", []any{int64(1)}}, {`x\ny`, []any{int64(8)}},
+			{"red\nblue", []any{int64(3)}}, {"red", nil}, {"blue", nil},
+			{p, []any{int64(4)}}, {p + "b", []any{int64(5)}},
+			{long, []any{int64(6)}}, {utf, []any{int64(7)}},
+			{p + "c", nil}, {"ccc", nil},
+		} {
+			for _, boolean := range []bool{false, true} {
+				got, err := idx.SearchQuery([]byte(tc.query), boolean, ParserJSONValue, BM25, 100, nil)
+				require.NoError(t, err)
+				require.ElementsMatch(t, tc.want, resultIDs(got), "query=%q boolean=%t", tc.query, boolean)
+			}
+		}
+		for pattern, want := range map[string][]any{
+			p + "*": {int64(4), int64(5), int64(6)}, p + "c*": {int64(6)},
+			"red*": {int64(3)}, "blue*": nil, "\"red\nblue\"": {int64(3)},
+		} {
+			got, err := idx.SearchQuery([]byte(pattern), true, ParserJSONValue, BM25, 100, nil)
+			require.NoError(t, err)
+			require.ElementsMatch(t, want, resultIDs(got), "pattern=%q", pattern)
+		}
+	}
+	pkType := int32(types.T_int64)
+	seg, err := BuildSegmentFromDocsParser("source", pkType, docs, ParserJSONValue)
+	require.NoError(t, err)
+	t.Run("build", func(t *testing.T) { check(t, NewIndex([]*Segment{seg}, nil)) })
+	blob, err := seg.Serialize()
+	require.NoError(t, err)
+	loaded, err := Deserialize(seg.Id, bytes.NewReader(blob))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = loaded.dict.Close() })
+	t.Run("loaded", func(t *testing.T) { check(t, NewIndex([]*Segment{loaded}, nil)) })
+}
+
+func TestJSONValueLeafPositions(t *testing.T) {
+	// Positions count original bytes, including literal backslashes and line
+	// feeds. Ignore keys, empty strings and literals, preserving numeric terms.
+	lines, err := FlattenJSONLines([]byte(`{"ignored":["a\nb","\\n","",true,false,null,42,-7,1.5,"\n","end"]}`), false)
+	require.NoError(t, err)
+	require.Equal(t, []WordPos{
+		{"a\nb", 0}, {`\n`, 4}, {"42", 8}, {"-7", 11}, {"1.5", 14}, {"\n", 18}, {"end", 20},
+	}, JSONValueTokenize(lines))
 }
