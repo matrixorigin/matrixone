@@ -19,10 +19,15 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2/tokenfilter"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/indexfile"
@@ -114,8 +119,8 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 						client.WithTxnIsolation(txn.TxnIsolation_RC),
 					}
 				}
-				err = runTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), time.Hour, nil, nil,
-					func(sqlproc *sqlexec.SqlProcess, cbdata any) (err error) {
+				err = c.runFulltext2Txn(ctx, r, w, len(segs) > 0,
+					func(sqlproc *sqlexec.SqlProcess) (err error) {
 						startChunk, err := fulltext2.NextTailChunkId(sqlproc, w.cfg)
 						if err != nil {
 							return err
@@ -183,4 +188,133 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 			}
 		}
 	}
+}
+
+// A cold lock table starts at the service clock, which can be ahead of the
+// applied logtail even without concurrent DDL. After rollback, catch up once
+// and open a new transaction without rebuilding the spooled CDC frames.
+// Never replay the write callback or a commit with an uncertain outcome.
+func (c *IndexConsumer) runFulltext2Txn(ctx context.Context, r DataRetriever, w *Fulltext2SqlWriter, hasFrames bool, write func(*sqlexec.SqlProcess) error, opts ...client.TxnOption) error {
+	// The worker context may have no deadline. Share one flush budget across
+	// both attempts and the logtail wait between them.
+	const flushTimeout = time.Hour
+	ctx, cancel := context.WithTimeout(ctx, flushTimeout)
+	defer cancel()
+
+	var retryAt timestamp.Timestamp
+	flush := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return runTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), flushTimeout, nil, nil, func(proc *sqlexec.SqlProcess, _ any) error {
+			// Ignored-only batches do not allocate or persist any tail frames.
+			if hasFrames {
+				ts, err := c.lockFulltext2Tables(proc, w)
+				if err != nil {
+					retryAt = ts
+					return err
+				}
+			}
+			return write(proc)
+		}, opts...)
+	}
+	err := flush()
+	if err == nil || retryAt.IsEmpty() {
+		return err
+	}
+	// RunTxnWithSqlContext joins the callback error with any rollback failure.
+	if joined, ok := err.(interface{ Unwrap() []error }); ok && len(joined.Unwrap()) > 1 {
+		return err
+	}
+	if _, err := c.cnTxnClient.WaitLogTailAppliedAt(ctx, retryAt); err != nil {
+		return err
+	}
+	return flush()
+}
+
+// lockFulltext2Tables takes the same hidden table locks as ALTER in
+// TableDef.Indexes order before FULLTEXT2 allocates a tail chunk ID. A newer
+// commit cannot be read on the current snapshot, even if MERGE released its
+// locks before we arrived. Abort the whole flush so ISCP can retry it.
+func (c *IndexConsumer) lockFulltext2Tables(sqlproc *sqlexec.SqlProcess, w *Fulltext2SqlWriter) (timestamp.Timestamp, error) {
+	ctx := sqlproc.GetContext()
+	txnOp := sqlproc.SqlCtx.Txn()
+	if txnOp == nil {
+		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "iscp fulltext2 output transaction missing")
+	}
+	txn := txnOp.Txn()
+	if !txn.IsPessimistic() {
+		return timestamp.Timestamp{}, nil
+	}
+	// The runtime is registered by CN UUID. TxnMeta.LockService also
+	// contains the service start time and identifies the specific instance.
+	rt := runtime.ServiceRuntime(c.cnUUID)
+	if rt == nil {
+		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "iscp fulltext2 CN runtime unavailable")
+	}
+	v, _ := rt.GetGlobalVariables(runtime.LockService)
+	ls, ok := v.(lockservice.LockService)
+	if !ok || ls == nil || ls.GetServiceID() != txn.LockService {
+		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "iscp fulltext2 lock service unavailable or changed")
+	}
+
+	// Both FULLTEXT2 hidden tables (storage: __mo_cpkey_col, metadata: index_id)
+	// have T_varchar primary keys; match lockop's table-lock range key encoding.
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeStringType([]byte{})
+	minKey := packer.Bytes()
+	packer.Reset()
+	packer.EncodeStringTypeMax()
+	maxKey := packer.Bytes()
+	rows := [][]byte{minKey, maxKey}
+
+	opts := lock.LockOptions{
+		Granularity: lock.Granularity_Range,
+		Mode:        lock.LockMode_Exclusive,
+		Policy:      lock.WaitPolicy_Wait,
+		SnapShotTs:  txnOp.CreateTS(),
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		opts.LockWaitDeadline = dl.UnixNano()
+	}
+	var latest timestamp.Timestamp
+	var changed uint64
+	db, err := c.cnEngine.Database(ctx, w.cfg.DbName, txnOp)
+	if err != nil {
+		return timestamp.Timestamp{}, err
+	}
+	names := [2]string{w.cfg.IndexTable, w.cfg.MetadataTable}
+	if w.metadataFirst {
+		names[0], names[1] = names[1], names[0]
+	}
+	for _, name := range names {
+		rel, err := db.Relation(ctx, name, nil)
+		if err != nil {
+			return timestamp.Timestamp{}, err
+		}
+		id := rel.GetTableID(ctx)
+		if id == 0 {
+			return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "iscp fulltext2 missing output table ID")
+		}
+		if txnOp.LockSkipped(id, opts.Mode) {
+			continue
+		}
+		result, err := ls.Lock(ctx, id, rows, txn.ID, opts)
+		if err != nil {
+			return timestamp.Timestamp{}, err
+		}
+		if err := txnOp.AddLockTable(result.LockedOn); err != nil {
+			return timestamp.Timestamp{}, err
+		}
+		if latest.Less(result.Timestamp) {
+			latest, changed = result.Timestamp, id
+		}
+	}
+	// SnapshotTS is exclusive, even when MERGE released its lock just
+	// before our request and the lock service reports no wait.
+	if !latest.IsEmpty() && txn.SnapshotTS.LessEq(latest) {
+		return latest, moerr.NewTxnWWConflict(ctx, changed, "iscp fulltext2 output table changed concurrently")
+	}
+	return timestamp.Timestamp{}, nil
 }
