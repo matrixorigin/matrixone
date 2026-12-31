@@ -128,9 +128,6 @@ func CnServerMessageHandler(
 		return nil
 	}
 	defer receiver.releaseWarningBudget()
-	if release := receiver.procBuildHelper.releaseSnapshot; release != nil {
-		defer release()
-	}
 
 	finishNegotiated := false
 	if receiver.supportsFinishAck() {
@@ -816,14 +813,13 @@ type cnInformation struct {
 
 // information to rebuild a process.
 type processHelper struct {
-	id              string
-	lim             process.Limitation
-	unixTime        int64
-	accountId       uint32
-	txnOperator     client.TxnOperator
-	releaseSnapshot func()
-	txnClient       client.TxnClient
-	sessionInfo     process.SessionInfo
+	id          string
+	lim         process.Limitation
+	unixTime    int64
+	accountId   uint32
+	txnOperator client.TxnOperator
+	txnClient   client.TxnClient
+	sessionInfo process.SessionInfo
 	//analysisNodeList []int32
 	StmtId                 uuid.UUID
 	statementRuntimeIgnore bool
@@ -1303,6 +1299,10 @@ func generateProcessHelper(ctx context.Context, data []byte, cli client.TxnClien
 			"incomplete remote allocation lifecycle metadata",
 		)
 	}
+	result.txnOperator, err = cli.NewWithSnapshot(ctx, procInfo.Snapshot)
+	if err != nil {
+		return processHelper{}, err
+	}
 	result.sessionInfo, err = process.ConvertToProcessSessionInfo(procInfo.SessionInfo)
 	if err != nil {
 		return processHelper{}, err
@@ -1315,10 +1315,6 @@ func generateProcessHelper(ctx context.Context, data []byte, cli client.TxnClien
 		// txnId, ignore. more in txnOperator.
 	}
 
-	result.txnOperator, result.releaseSnapshot, err = cli.NewWithSnapshot(ctx, procInfo.Snapshot)
-	if err != nil {
-		return processHelper{}, err
-	}
 	return result, nil
 }
 
