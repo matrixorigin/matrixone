@@ -17,6 +17,7 @@ package hashbuild
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -38,16 +39,18 @@ func newLookupBuild(t testing.TB, limit uint64) (*HashBuild, *process.Process) {
 	require.NoError(t, err)
 	account, err := reg.Open(limit)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _, err := reg.CompleteTerminal(account)
+		require.NoError(t, err)
+		require.Zero(t, proc.Mp().CurrNB())
+	})
 	op := &HashBuild{NeedHashMap: true, NeedAllocateSels: true, NeedBatches: true}
 	require.NoError(t, op.SetAllocationAccount(account))
 	hb := &op.ctr.hashmapBuilder
 	t.Cleanup(func() {
 		hb.Free(proc)
-		require.Zero(t, account.Snapshot().Used)
 		require.NoError(t, op.ClearAllocationAccount(account))
-		_, _, err := reg.CompleteTerminal(account)
-		require.NoError(t, err)
-		require.Zero(t, proc.Mp().CurrNB())
+		require.Zero(t, account.Snapshot().Used)
 	})
 	typ := types.T_int64.ToType()
 	require.NoError(t, hb.Prepare([]*plan.Expr{newExpr(0, typ)}, -1, -1, nil, proc))
@@ -55,20 +58,38 @@ func newLookupBuild(t testing.TB, limit uint64) (*HashBuild, *process.Process) {
 	return op, proc
 }
 
+func copyLookupRunBatch(t testing.TB, hb *HashmapBuilder, proc *process.Process, keys []int64, nullRow int, encoded bool) {
+	t.Helper()
+	mp := proc.Mp()
+	input := batch.NewWithSize(1)
+	defer input.Clean(mp)
+	typ := types.T_int64.ToType()
+	dst := vector.NewVec(typ, mp)
+	input.SetVector(0, dst)
+	src := dst
+	if encoded {
+		src = vector.NewVec(typ, mp)
+		defer src.Free(mp)
+	}
+	require.NoError(t, vector.AppendFixedList(src, keys, nil, mp))
+	if nullRow >= 0 {
+		src.GetNulls().Add(uint64(nullRow))
+	}
+	if encoded {
+		ok, err := vector.EncodeDict(dst, src, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.True(t, dst.IsDict())
+	}
+	input.SetRowCount(len(keys))
+	require.NoError(t, hb.CopyBuildBatch(input, proc))
+}
+
 func lookupRunInput(t testing.TB, keys []int64, nullRow int, limit uint64) (*HashBuild, *process.Process) {
 	t.Helper()
 	op, proc := newLookupBuild(t, limit)
 	hb := &op.ctr.hashmapBuilder
-	input := batch.NewWithSize(1)
-	defer input.Clean(proc.Mp())
-	v := vector.NewVec(types.T_int64.ToType(), proc.Mp())
-	input.SetVector(0, v)
-	require.NoError(t, vector.AppendFixedList(v, keys, nil, proc.Mp()))
-	if nullRow >= 0 {
-		v.GetNulls().Add(uint64(nullRow))
-	}
-	input.SetRowCount(len(keys))
-	require.NoError(t, hb.CopyBuildBatch(input, proc))
+	copyLookupRunBatch(t, hb, proc, keys, nullRow, false)
 	hb.InputBatchRowCount = len(keys)
 	return op, proc
 }
@@ -80,27 +101,9 @@ func publishLookupMap(t *testing.T, keys []int64, encoded, full bool) *message.J
 	op.JoinMapTag, op.JoinMapRefCnt = 1, 1
 	proc.SetMessageBoard(message.NewMessageBoard())
 	hb := &op.ctr.hashmapBuilder
-	mp := proc.Mp()
-	typ := types.T_int64.ToType()
 	for start := 0; start < len(keys); start += colexec.DefaultBatchSize {
 		rows := keys[start:min(start+colexec.DefaultBatchSize, len(keys))]
-		input := batch.NewWithSize(1)
-		v := vector.NewVec(typ, mp)
-		input.SetVector(0, v)
-		require.NoError(t, vector.AppendFixedList(v, rows, nil, mp))
-		if encoded {
-			dict := vector.NewVec(typ, mp)
-			ok, err := vector.EncodeDict(dict, v, mp)
-			require.NoError(t, err)
-			require.True(t, ok)
-			require.True(t, dict.IsDict())
-			v.Free(mp)
-			input.SetVector(0, dict)
-		}
-		input.SetRowCount(len(rows))
-		err := hb.CopyBuildBatch(input, proc)
-		input.Clean(mp)
-		require.NoError(t, err)
+		copyLookupRunBatch(t, hb, proc, rows, -1, encoded)
 	}
 	// Both CloneTo (whole batches) and appendBatchRange (tail)
 	// copy the logical rows into flat destinations via UnionBatch.
@@ -111,12 +114,16 @@ func publishLookupMap(t *testing.T, keys []int64, encoded, full bool) *message.J
 	hb.InputBatchRowCount = hb.Batches.RowCount()
 	require.NoError(t, hb.BuildHashmap(false, true, false, proc))
 	require.NoError(t, op.sendJoinMap(proc))
-	result, err := message.ReceiveJoinMapResult(op.JoinMapTag, false, 0, proc.GetMessageBoard(), proc.Ctx)
+	ctx, cancel := context.WithTimeout(proc.Ctx, time.Minute)
+	defer cancel()
+	result, err := message.ReceiveJoinMapResult(op.JoinMapTag, false, 0, proc.GetMessageBoard(), ctx)
+	jm := result.JoinMap()
+	if jm != nil {
+		t.Cleanup(jm.Free)
+	}
 	require.NoError(t, err)
 	require.True(t, result.IsSuccess())
-	jm := result.JoinMap()
 	require.NotNil(t, jm)
-	t.Cleanup(jm.Free)
 	return jm
 }
 
@@ -195,9 +202,11 @@ func TestLookupRuns(t *testing.T) {
 			hb := &op.ctr.hashmapBuilder
 			require.NoError(t, hb.BuildHashmap(false, true, false, proc))
 			jm := hb.GetJoinMap(proc.Mp())
+			if jm != nil {
+				jm.IncRef(1)
+				defer jm.Free()
+			}
 			require.NotNil(t, jm)
-			jm.IncRef(1)
-			defer jm.Free()
 			hb.Reset(proc, false)
 			require.False(t, hb.fullLookup)
 			require.Equal(t, uint64(len(want)), jm.GetGroupCount())
