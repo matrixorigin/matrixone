@@ -813,77 +813,10 @@ func ivfQuotedIdentifierOrigin(name string) string {
 }
 
 func ivfLiteralToAST(lit *plan.Literal, typ plan.Type, timeZone *time.Location) (tree.Expr, error) {
-	if lit == nil || lit.Isnull {
-		return tree.NewNumVal("", "", false, tree.P_null), nil
+	if expr := planLiteralToAST(lit, typ, timeZone); expr != nil {
+		return expr, nil
 	}
-	if timeZone == nil {
-		timeZone = time.UTC
-	}
-
-	switch v := lit.Value.(type) {
-	case *plan.Literal_I8Val:
-		val := int64(int8(v.I8Val))
-		return tree.NewNumVal(val, fmt.Sprintf("%d", val), false, tree.P_int64), nil
-	case *plan.Literal_I16Val:
-		val := int64(int16(v.I16Val))
-		return tree.NewNumVal(val, fmt.Sprintf("%d", val), false, tree.P_int64), nil
-	case *plan.Literal_I32Val:
-		val := int64(v.I32Val)
-		return tree.NewNumVal(val, fmt.Sprintf("%d", val), false, tree.P_int64), nil
-	case *plan.Literal_I64Val:
-		return tree.NewNumVal(v.I64Val, fmt.Sprintf("%d", v.I64Val), false, tree.P_int64), nil
-	case *plan.Literal_U8Val:
-		val := uint64(uint8(v.U8Val))
-		return tree.NewNumVal(val, fmt.Sprintf("%d", val), false, tree.P_uint64), nil
-	case *plan.Literal_U16Val:
-		val := uint64(uint16(v.U16Val))
-		return tree.NewNumVal(val, fmt.Sprintf("%d", val), false, tree.P_uint64), nil
-	case *plan.Literal_U32Val:
-		val := uint64(v.U32Val)
-		return tree.NewNumVal(val, fmt.Sprintf("%d", val), false, tree.P_uint64), nil
-	case *plan.Literal_U64Val:
-		return tree.NewNumVal(v.U64Val, fmt.Sprintf("%d", v.U64Val), false, tree.P_uint64), nil
-	case *plan.Literal_Fval:
-		val := float64(v.Fval)
-		return tree.NewNumVal(val, fmt.Sprintf("%g", val), false, tree.P_float64), nil
-	case *plan.Literal_Dval:
-		return tree.NewNumVal(v.Dval, fmt.Sprintf("%g", v.Dval), false, tree.P_float64), nil
-	case *plan.Literal_Sval:
-		return tree.NewNumVal(v.Sval, v.Sval, false, tree.P_char), nil
-	case *plan.Literal_Bval:
-		return tree.NewNumVal(v.Bval, "", false, tree.P_bool), nil
-	case *plan.Literal_Dateval:
-		str := types.Date(v.Dateval).String()
-		return tree.NewNumVal(str, str, false, tree.P_char), nil
-	case *plan.Literal_Timeval:
-		str := types.Time(v.Timeval).String2(typ.Scale)
-		return tree.NewNumVal(str, str, false, tree.P_char), nil
-	case *plan.Literal_Datetimeval:
-		str := types.Datetime(v.Datetimeval).String2(typ.Scale)
-		return tree.NewNumVal(str, str, false, tree.P_char), nil
-	case *plan.Literal_Timestampval:
-		str := types.Timestamp(v.Timestampval).String2(timeZone, typ.Scale)
-		return tree.NewNumVal(str, str, false, tree.P_char), nil
-	case *plan.Literal_Decimal64Val:
-		str := types.Decimal64(v.Decimal64Val.A).Format(typ.Scale)
-		return tree.NewNumVal(str, str, false, tree.P_decimal), nil
-	case *plan.Literal_Decimal128Val:
-		str := types.Decimal128{
-			B0_63:   uint64(v.Decimal128Val.A),
-			B64_127: uint64(v.Decimal128Val.B),
-		}.Format(typ.Scale)
-		return tree.NewNumVal(str, str, false, tree.P_decimal), nil
-	case *plan.Literal_Jsonval:
-		str := string(v.Jsonval)
-		return tree.NewNumVal(str, str, false, tree.P_char), nil
-	case *plan.Literal_EnumVal:
-		val := uint64(v.EnumVal)
-		return tree.NewNumVal(val, fmt.Sprintf("%d", val), false, tree.P_uint64), nil
-	case *plan.Literal_VecVal:
-		return tree.NewNumVal(v.VecVal, v.VecVal, false, tree.P_char), nil
-	default:
-		return nil, moerr.NewNotSupportedNoCtx("unsupported ivf filter literal")
-	}
+	return nil, moerr.NewNotSupportedNoCtx("unsupported ivf filter literal")
 }
 
 func ivfPlanTypeToTreeType(typ plan.Type) (*tree.T, error) {

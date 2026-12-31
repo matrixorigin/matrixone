@@ -1,7 +1,11 @@
 create function sql_sum (a int, b int) returns int language sql as '$1 + $2';
 select sql_sum(1, 1) as ret;
+create or replace function sql_sum (a int, b int) returns int language sql as '$1 - $2';
+select sql_sum(3, 2) as ret;
 drop function sql_sum(int, int);
 create function drop_if_exists (p_id int) returns int language sql as '$1';
+create or replace function drop_if_exists (p_id int) returns int language sql as '$1 + 1';
+select drop_if_exists(2) as ret;
 drop function if exists drop_if_exists(p_id int);
 drop function if exists drop_if_exists(p_id int);
 drop database if exists udf_db1;

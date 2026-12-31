@@ -11,6 +11,11 @@ select id from t where 1=doc->'$.a' order by id;
 select id from t where doc->'$.a'>1 order by id;
 select id from t where (doc->'$.a'=1) is null order by id;
 select id from t where json_extract(doc,'$.a')<=>1 order by id;
+select id from t where doc->'$.a'='1' order by id;
+select id from t where '1'<=>doc->'$.a' order by id;
+create view v_json_text as select id from t where doc->'$.a'='1';
+select id from v_json_text order by id;
+drop view v_json_text;
 prepare p from 'select id from t where json_extract(doc,''$.a'')=? order by id';
 set @v=1;
 execute p using @v;
@@ -19,6 +24,19 @@ execute p using @v;
 set @v=1.5;
 execute p using @v;
 deallocate prepare p;
+
+-- The last row shares only a 65535-character prefix. Compare the actual
+-- matching IDs and join pairs, since truncation preserves both counts.
+create table wide_strings(id int primary key, doc json, v longtext);
+insert into wide_strings values (1,json_object('k',repeat('a',65535)),repeat('a',65535)),(2,json_object('k',concat(repeat('a',65535),'b')),concat(repeat('a',65535),'b')),(3,json_object('k',repeat('a',65535)),concat(repeat('a',65535),'b'));
+select id from wide_strings where doc->'$.k'=v order by id;
+select id from wide_strings where v=doc->'$.k' order by id;
+select a.id as doc_id,b.id as peer_id from wide_strings a join wide_strings b on a.doc->'$.k'=b.v where a.id<=2 order by a.id,b.id;
+prepare wide_p from 'select id from wide_strings where doc->''$.k''=? order by id';
+set @v=concat(repeat('a',65535),'b');
+execute wide_p using @v;
+deallocate prepare wide_p;
+
 create table n(k bigint);
 insert into n values (1),(1),(2),(9007199254740993);
 insert into t(id,doc) values (10,'{"a":9007199254740992}'),(11,'{"a":9007199254740993}');

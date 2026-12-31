@@ -15,11 +15,14 @@
 package function
 
 import (
+	"context"
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -387,4 +390,37 @@ func TestGetPaths_NonConst(t *testing.T) {
 	// Row 1: paths[2:4]
 	result = op.getPaths(1)
 	require.Equal(t, []*bytejson.Path{p2, p3}, result)
+}
+
+func TestJSONStringScalar(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	// JSON-looking bytes, embedded NUL, quotes and backslashes are data.
+	values := []string{"1", "null", "[1]", "", "a\x00b", `"a\b"`,
+		strings.Repeat("x", 127), strings.Repeat("y", 128), "short", ""}
+	nulls := make([]bool, len(values))
+	nulls[len(values)-1] = true
+	encoded := make([]string, len(values))
+	for i, s := range values {
+		doc, err := bytejson.CreateByteJSON(s)
+		require.NoError(t, err)
+		data, err := doc.Marshal()
+		require.NoError(t, err)
+		encoded[i] = string(data)
+	}
+	input := NewFunctionTestInput(types.T_varchar.ToType(), values, nulls)
+	want := NewFunctionTestResult(types.T_json.ToType(), false, encoded, nulls)
+	tc := NewFunctionTestCase(proc, []FunctionTestInput{input}, want, jsonStringScalar)
+	ok, info := tc.RunAndFree()
+	require.True(t, ok, info)
+}
+
+func TestJSONStringScalarOverloads(t *testing.T) {
+	for slot, oid := range []types.T{types.T_varchar, types.T_text, types.T_char} {
+		resolved, err := GetFunctionByName(context.Background(), JSONStringScalarName, []types.Type{oid.ToType()})
+		require.NoError(t, err)
+		require.Equal(t, int32(slot), resolved.overloadId)
+		_, cast := resolved.ShouldDoImplicitTypeCast()
+		require.False(t, cast, "unexpected cast for %s", oid)
+	}
 }

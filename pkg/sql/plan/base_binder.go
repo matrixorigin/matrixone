@@ -300,7 +300,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		if useExplicitCastOverload(b.GetContext(), exprImpl.Type) {
 			castCtx := b.GetContext()
-			if b.builder != nil && b.builder.legacyIntegerCast {
+			if b.builder != nil && b.builder.viewBindingMode.LegacyIntegerCast {
 				castCtx = context.WithValue(castCtx, legacyIntegerCastBindingKey{}, true)
 			}
 			expr, err = appendExplicitCastBeforeExpr(castCtx, expr, typ)
@@ -5691,6 +5691,12 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		}
 		fallthrough
 	case "<=>", "!=":
+		if name == "=" || name == "<=>" || name == "<>" || name == "!=" {
+			args, err = bindJSONStringEquality(ctx, args)
+			if err != nil {
+				return nil, err
+			}
+		}
 		args, err = bindJSONNumericComparison(ctx, name, args)
 		if err != nil {
 			return nil, err
@@ -6185,7 +6191,7 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	legacyEpoch := false
 	if name == "unix_timestamp" || name == "from_unixtime" {
 		legacyEpoch, _ = ctx.Value(legacyEpochBindingKey{}).(bool)
-		legacyEpoch = legacyEpoch || (builder != nil && builder.legacyEpoch)
+		legacyEpoch = legacyEpoch || (builder != nil && builder.viewBindingMode.LegacyEpoch)
 	}
 	if legacyEpoch {
 		fGet, err = function.GetLegacyEpochFunction(ctx, name, argsType)
@@ -7445,6 +7451,31 @@ func allTimeOrCharacterString(args []*Expr) bool {
 
 func isCharacterStringLiteral(expr *Expr) bool {
 	return isCharacterStringType(expr.Typ.Id) && expr.GetLit() != nil
+}
+
+// A character peer is a JSON string scalar, even when its contents parse
+// as a document. Keep join keys separate and leave markers to the runtime
+// comparator, which knows whether a binding is numeric or textual.
+func bindJSONStringEquality(ctx context.Context, args []*Expr) ([]*Expr, error) {
+	if len(args) != 2 {
+		return args, nil
+	}
+	for i, peer := range args {
+		if args[1-i].Typ.Id != int32(types.T_json) || !isCharacterStringType(peer.Typ.Id) || isDirectDynamicParam(peer) {
+			continue
+		}
+		if ctx.Value(legacyJSONStringEqualityKey{}) != nil {
+			return args, nil
+		}
+		key, err := BindFuncExprImplByPlanExpr(ctx, function.JSONStringScalarName, []*Expr{peer})
+		if err != nil {
+			return nil, err
+		}
+		out := []*Expr{args[0], args[1]}
+		out[i] = key
+		return out, nil
+	}
+	return args, nil
 }
 
 func isCharacterStringLiteralOrDirectParam(expr *Expr) bool {

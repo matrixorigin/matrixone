@@ -11570,11 +11570,13 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 
 	if len(typeList) == 0 {
 		argsCondition = "is null"
-	} else if len(typeList) == 1 {
-		argsCondition = fmt.Sprintf(`= '"%v"'`, typeList[0])
 	} else {
-		typesJson, _ := json.Marshal(typeList)
-		argsCondition = fmt.Sprintf(`= '%v'`, string(typesJson))
+		// The wildcard path returns an array even for a single argument.
+		typesJSON, err := json.Marshal(typeList)
+		if err != nil {
+			return err
+		}
+		argsCondition = "= cast(" + sqlquote.String(string(typesJSON)) + " as json)"
 	}
 
 	// validate duplicate function declaration

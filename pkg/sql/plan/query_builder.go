@@ -11570,14 +11570,7 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	savedIsForUpdate := builder.isForUpdate
 	builder.isForUpdate = false
 	savedMode := builder.viewBindingMode
-	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
-	// flag and expect the released left-then-right non-common expansion order.
-	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
-	builder.legacyNaturalJoinStar = !viewData.NaturalJoinStarOrder
-	builder.legacyIntegerCast = !viewData.IntegerCastDiagnostics
-	// Missing on v4.2.9. Bind the entire SELECT in the saved mode, including
-	// filters and joins whose results cannot be recovered by a projection cast.
-	builder.legacyEpoch = !viewData.FreshEpochSemantics
+	builder.viewBindingMode = viewData.BindingMode()
 	defer func() {
 		builder.isForUpdate = savedIsForUpdate
 		builder.viewBindingMode = savedMode
@@ -12877,7 +12870,7 @@ func legacyNaturalJoinColumns(left, right *BindContext) []string {
 // underlying bindings: a nested USING/NATURAL join has already merged and
 // reordered its common columns. RIGHT JOIN treats its preserved operand first.
 func (builder *QueryBuilder) naturalJoinUsingColumns(left, right *BindContext, joinType plan.Node_JoinType) ([]string, error) {
-	if builder.legacyNaturalJoinStar {
+	if builder.viewBindingMode.LegacyNaturalJoinStar {
 		// 4.2 rebinds stored view SQL. Preserve ordinal aliases on older views.
 		return legacyNaturalJoinColumns(left, right), nil
 	}
@@ -12986,7 +12979,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		return 0, err
 	}
 	if ctx.bindingTree != nil {
-		ctx.bindingTree.rightJoinUsingStar = !builder.legacyRightJoinUsingStar && rightJoinUsingStar(tbl)
+		ctx.bindingTree.rightJoinUsingStar = !builder.viewBindingMode.LegacyRightJoinUsingStar && rightJoinUsingStar(tbl)
 	}
 
 	node := &plan.Node{
@@ -13278,7 +13271,13 @@ func (builder *QueryBuilder) GetContext() context.Context {
 	if builder == nil {
 		return context.TODO()
 	}
-	return function.WithNoUnsignedSubtraction(builder.compCtx.GetContext(), builder.noUnsignedSubtraction)
+	ctx := function.WithNoUnsignedSubtraction(builder.compCtx.GetContext(), builder.noUnsignedSubtraction)
+	// Lowered comparisons (for example, IN list elements) can bind without
+	// a QueryBuilder. Give them the same rule as saved table expressions.
+	if builder.viewBindingMode.LegacyJSONStringEquality {
+		ctx = context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
+	}
+	return ctx
 }
 
 // parseRankOption parses rank options from a map of option key-value pairs.

@@ -726,6 +726,20 @@ var supportedStringBuiltIns = []FuncNew{
 		}, fixedOverload(3, []types.T{types.T_float32}, types.T_float64, jsonScaledFloatKey)},
 	},
 
+	{
+		functionId: JSON_STRING_SCALAR,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		// Preserve VARCHAR slot 0. A cast to VARCHAR would truncate TEXT
+		// before the encoder sees the complete comparison key.
+		Overloads: []overload{
+			jsonStringScalarOverload(0, types.T_varchar),
+			jsonStringScalarOverload(1, types.T_text),
+			jsonStringScalarOverload(2, types.T_char),
+		},
+	},
+
 	// internal normalization for prepared JSON ordering parameters
 	{
 		functionId: INTERNAL_JSON_ORDERING_PARAM,
@@ -10684,6 +10698,15 @@ func MoCtl(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *pr
 
 func FaultInject(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) (err error) {
 	return fj.FaultInject(ivecs, result, proc, length)
+}
+
+func jsonStringScalarOverload(id int, arg types.T) overload {
+	return overload{
+		overloadId: id,
+		args:       []types.T{arg},
+		retType:    func([]types.Type) types.Type { return types.T_json.ToType() },
+		newOp:      func() executeLogicOfOverload { return jsonStringScalar },
+	}
 }
 
 func quoteOverload(id int, arg types.T, fn executeLogicOfOverload) overload {
