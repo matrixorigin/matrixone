@@ -1,6 +1,6 @@
 # Reclaiming objects while transactions remain open
 
-Review revision 1. Scope is main, #37109 and the protection added in #36125.
+Review revision 2. Scope is main, #37109 and the protection added in #36125.
 The targeted failure modes are whole-window deferral for a confirmed reader
 and avoidable loss of the final drain during an orderly termination.
 We keep the original rule for an unconfirmed process.
@@ -82,3 +82,13 @@ errors and file deletion counts during rollout. A high count of genuinely
 old snapshots may defer a pass, and a reader may retain unrelated objects
 visible at its snapshot. No table access prediction or hard crash recovery
 by timeout is attempted.
+
+## Decision for this implementation PR
+
+The current minimum safely defers the whole pass. Protecting just that
+point would miss versions needed by other readers. A continuous PITR range
+from the oldest point would retain all subsequent versions. Per-transaction
+lease renewal incurs work during ordinary traffic and risks expiry on a
+temporary partition. The selected design reuses the object interval test
+used by MO snapshots, with separate inclusive bounds and no durable snapshot
+records. It retains the existing coordinator and generation assumptions.
