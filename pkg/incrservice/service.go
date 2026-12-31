@@ -35,8 +35,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
 
+// idleCacheSweeps is the number of sweeps without a use after which a cache goes.
+const idleCacheSweeps = 10
+
 var (
 	lazyDeleteInterval                    = time.Second * 10
+	idleCacheSweepInterval                = time.Minute
 	errCommittedTableCacheBuildSuperseded = moerr.NewInternalErrorNoCtx("committed table cache build superseded")
 )
 
@@ -162,6 +166,9 @@ func NewIncrService(
 	s.mu.createdResets = make(map[privateResetKey]incrTableCache)
 	s.mu.creates = make(map[privateResetKey]*createCallback, 1024)
 	if err := s.stopper.RunTask(s.destroyTables); err != nil {
+		panic(err)
+	}
+	if err := s.stopper.RunTask(s.dropIdleCaches); err != nil {
 		panic(err)
 	}
 	return s
@@ -1336,6 +1343,42 @@ func (s *service) destroyTables(ctx context.Context) {
 				cancel()
 			}
 		}
+	}
+}
+
+// dropIdleCaches forgets the caches of tables that nobody inserts into, as there
+// can be millions. The next insert builds the cache again.
+func (s *service) dropIdleCaches(ctx context.Context) {
+	ticker := time.NewTicker(idleCacheSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.sweepIdleCaches()
+		}
+	}
+}
+
+func (s *service) sweepIdleCaches() {
+	s.mu.Lock()
+	var idle []*tableCache
+	for id, cache := range s.mu.tables {
+		c, ok := cache.(*tableCache)
+		if !ok || s.mu.pendingCommits[id] != nil || s.mu.generationBuilds[id] > 0 ||
+			!c.sweepIdle() {
+			continue
+		}
+		delete(s.mu.tables, id)
+		idle = append(idle, c)
+	}
+	s.mu.Unlock()
+	for _, c := range idle {
+		c.retire()
+	}
+	if len(idle) > 0 {
+		s.logger.Info("incrservice.idle.caches.dropped", zap.Int("count", len(idle)))
 	}
 }
 

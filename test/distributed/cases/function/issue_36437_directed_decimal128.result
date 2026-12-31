@@ -1,0 +1,42 @@
+select floor(cast('1.25' as decimal(38,30)),-9) as floor_zero, ceil(cast('-1.25' as decimal(38,30)),-9) as ceil_zero;
+➤ floor_zero[3,10,0]  ¦  ceil_zero[3,10,0]  𝄀
+0  ¦  0
+select floor(cast('1.25' as decimal(39,30)),-9) as floor_zero, ceil(cast('-1.25' as decimal(39,30)),-9) as ceil_zero;
+➤ floor_zero[3,10,0]  ¦  ceil_zero[3,10,0]  𝄀
+0  ¦  0
+select floor(cast('-1.25' as decimal(38,30)),-9) as floor_quantum, ceiling(cast('1.25' as decimal(38,30)),-9) as ceil_quantum;
+➤ floor_quantum[3,10,0]  ¦  ceil_quantum[3,10,0]  𝄀
+-1000000000  ¦  1000000000
+select floor(cast('-0.01' as decimal(38,38))) as floor_unit, ceil(cast('0.01' as decimal(38,38))) as ceil_unit;
+➤ floor_unit[3,1,0]  ¦  ceil_unit[3,1,0]  𝄀
+-1  ¦  1
+select floor(cast('-1.25' as decimal(38,30)),-37) as last_floor, ceil(cast('1.25' as decimal(38,30)),-37) as last_ceil;
+➤ last_floor[3,38,0]  ¦  last_ceil[3,38,0]  𝄀
+-10000000000000000000000000000000000000  ¦  10000000000000000000000000000000000000
+select ceil(cast('1.25' as decimal(38,30)),-38) as ceil_overflow;
+Data truncation: data out of range: data type decimal128, ceil(decimal128(38,30),-38)
+select floor(cast(null as decimal(38,30)),-38) as floor_null;
+➤ floor_null[3,38,0]  𝄀
+null
+drop table if exists t_issue_36437;
+create table t_issue_36437 (id int primary key, v decimal(38,30), d bigint);
+insert into t_issue_36437 values (1,1.25,-39),(2,null,0),(3,-1.25,0),(4,0,0);
+select floor(v,-9) as f, ceil(v,-9) as c from t_issue_36437 order by id;
+➤ f[3,10,0]  ¦  c[3,10,0]  𝄀
+0  ¦  1000000000  𝄀
+null  ¦  null  𝄀
+-1000000000  ¦  0  𝄀
+0  ¦  0
+select cast(case when id = 3 then 0 else floor(v,-38) end as char) as selected_floor from t_issue_36437 order by id;
+➤ selected_floor[12,65535,0]  𝄀
+0  𝄀
+null  𝄀
+0  𝄀
+0
+select floor(v,-38) as floor_overflow from t_issue_36437;
+Data truncation: data out of range: data type decimal128, floor(decimal128(38,30),-38)
+select floor(v,d) as varying_digits from t_issue_36437;
+invalid argument the second argument of the floor, bad value not const
+select ceil(v,null) as null_digits from t_issue_36437;
+invalid argument the second argument of the ceil, bad value not const
+drop table t_issue_36437;

@@ -169,6 +169,10 @@ func newFixture(t *testing.T, rounds [][][]int64) *fixture {
 		require.NoError(t, vec.UnmarshalBinary(key.GetF().Args[1].GetVec().Data))
 		keys := append([]int64{}, vector.MustFixedColNoTypeCheck[int64](vec)...)
 		f.opened = append(f.opened, keys)
+		if f.op.NonLeading && (f.op.ScannedBlocks()+5)*unsortedBlockFraction > f.op.TableBlocks {
+			scan.RuntimeFilterExprs = []*plan.Expr{key}
+			return 0, nil
+		}
 		var found []int64
 		for _, k := range keys {
 			if k < 100 {
@@ -425,6 +429,167 @@ func TestLookupJoinReturnsOpenError(t *testing.T) {
 	got, err := f.run(t, proc)
 	require.NoError(t, err)
 	require.Equal(t, [][]int64{{10}, nil}, got)
+	f.reset(proc, nil)
+}
+
+// Model the separately started build using the fixture's full reader.
+func (f *fixture) enableNonLeading(proc *process.Process) {
+	f.op.NonLeading = true
+	f.op.StartFullBuild = func() error {
+		op := f.op
+		if _, err := op.Open(proc, op.scan, nil); err != nil {
+			return err
+		}
+		if err := prepareAgain(op.scan, proc); err != nil {
+			return err
+		}
+		op.build.JoinMapTag = op.FullBuildTag()
+		if op.ctr.rounds > 0 {
+			if err := prepareAgain(op.build, proc); err != nil {
+				return err
+			}
+		}
+		_, err := vm.ChildrenCall(op.build, proc, op.OpAnalyzer)
+		return err
+	}
+}
+
+// Each filtered reader in the fixture covers five blocks. An over-budget
+// range must be declined before reading, with the remaining input probed
+// against the unfiltered table.
+func TestNonLeadingRecursiveLookup(t *testing.T) {
+	hub := slices.Repeat([]int64{3}, maxUnsortedRows+1)
+	for _, tc := range []struct {
+		name   string
+		blocks int
+		quota  int64
+		rounds [][][]int64
+		opened [][]int64
+		want   [][]int64
+	}{
+		{name: "no space for an extra copy", blocks: 800, quota: 1, rounds: [][][]int64{{{1}, {3}}, {{4}}},
+			opened: [][]int64{{1}, {3}, {4}}, want: [][]int64{{10, 30}, {40}}},
+		{name: "null batch between matches", blocks: 800, quota: 8, rounds: [][][]int64{{{1}, {nullKey}, {3, 2}}, {{4}}},
+			opened: [][]int64{{1}, {2, 3}, {4}}, want: [][]int64{{10, 30, 20}, {40}}},
+		{name: "unselective first key", blocks: 32, rounds: [][][]int64{{{1, 1, nullKey}}, {{2}}},
+			opened: [][]int64{{1}, nil}, want: [][]int64{{10, 10}, {20}}},
+		{name: "budget exceeded in second round", blocks: 72, rounds: [][][]int64{{{1}}, {{3}, {2, 2}}, {{4}}},
+			opened: [][]int64{{1}, {3}, nil}, want: [][]int64{{10}, {30, 20, 20}, {40}}},
+		{name: "exhausted budget and no further input", blocks: 80, rounds: [][][]int64{{{1}}, {{2}}, {}},
+			opened: [][]int64{{1}, {2}}, want: [][]int64{{10}, {20}, nil}},
+		{name: "deep chain", blocks: 800, rounds: [][][]int64{{{1}}, {{2}}, {{3}}, {{4}}, {{5}}, {{6}}},
+			opened: [][]int64{{1}, {2}, {3}, {4}, nil}, want: [][]int64{{10}, {20}, {30}, {40}, {50}, {60}}},
+		{name: "hub across batches", blocks: 800, rounds: [][][]int64{{{1}, hub, {4}}, {{5}}},
+			opened: [][]int64{{1}, nil}, want: [][]int64{append(append([]int64{10}, slices.Repeat([]int64{30}, len(hub))...), 40), {50}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			proc.SetMessageBoard(message.NewMessageBoard())
+			f := newFixture(t, tc.rounds)
+			f.enableNonLeading(proc)
+			if tc.quota > 0 {
+				proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return tc.quota, nil })
+			}
+			f.op.TableRows, f.op.TableBlocks = 1<<20, tc.blocks
+
+			for range 2 {
+				got, err := f.run(t, proc)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+				require.Equal(t, tc.opened, f.opened)
+				f.reset(proc, nil)
+				proc.SetMessageBoard(proc.GetMessageBoard().Reset())
+			}
+			_ = vm.HandleAllOp(f.op, func(_, op vm.Operator) error {
+				op.Free(proc, false, nil)
+				return nil
+			})
+			proc.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func TestNonLeadingSplitFrontier(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	proc.SetMessageBoard(message.NewMessageBoard())
+	vertex := newFixture(t, [][][]int64{{{1}, {2}, {1}, {101}, {3}, {4}}, {{5}, {6}}})
+	vertex.op.PrimaryKey = true
+	vertex.op.TableRows, vertex.op.TableBlocks = 1<<20, 800
+	edge := newFixture(t, nil)
+	edge.enableNonLeading(proc)
+	edge.op.TableRows, edge.op.TableBlocks = 1<<20, 800
+	edge.op.input.SetChildren([]vm.Operator{vertex.op})
+	edge.op.joinMapTag = 8
+	edge.op.setJoinMapTag(8)
+	got, err := edge.run(t, proc)
+	require.NoError(t, err)
+	require.Equal(t, [][]int64{{10, 20, 10, 30, 40}, {50, 60}}, got)
+	require.Equal(t, [][]int64{{1, 2, 3, 4, 101}, {5, 6}}, edge.opened)
+	edge.reset(proc, nil)
+}
+
+// A result can reach MergeCTE before the join asks for the next batch.
+// Its quota must still be available while the first probe is outstanding.
+func TestNonLeadingSharedCTEBudget(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	proc.SetMessageBoard(message.NewMessageBoard())
+	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return int64(24), nil })
+	budget := proc.GetCTEMemoryBudget()
+	seed, err := budget.Reserve(proc.Ctx, 16)
+	require.NoError(t, err)
+	defer seed.Release()
+	f := newFixture(t, [][][]int64{{{1}}})
+	f.enableNonLeading(proc)
+	f.op.TableRows, f.op.TableBlocks = 1<<20, 800
+	require.NoError(t, vm.Prepare(f.op, proc))
+	defer f.reset(proc, nil)
+	result, err := vm.Exec(f.op, proc)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Batch.RowCount())
+	require.Equal(t, [][]int64{{1}}, f.opened)
+	output, err := budget.Reserve(proc.Ctx, 8)
+	require.NoError(t, err)
+	output.Release()
+}
+
+func TestNonLeadingLookupReopenError(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	defer proc.Free()
+	proc.SetMessageBoard(message.NewMessageBoard())
+	f := newFixture(t, [][][]int64{{{3, 4}}})
+	f.enableNonLeading(proc)
+	f.op.TableRows, f.op.TableBlocks = 1<<20, 32
+	open := f.op.Open
+	var declined bool
+	f.op.Open = func(proc *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
+		if key == nil {
+			require.True(t, declined)
+			require.Nil(t, scan.Reader)
+			require.Empty(t, scan.RuntimeFilterExprs)
+			return 0, context.Canceled
+		}
+		n, err := open(proc, scan, key)
+		require.NoError(t, err)
+		require.Nil(t, scan.Reader)
+		require.Len(t, scan.RuntimeFilterExprs, 1)
+		declined = true
+		return n, nil
+	}
+	_, err := f.run(t, proc)
+	require.ErrorIs(t, err, context.Canceled)
+	f.reset(proc, err)
+	_, used, _ := proc.GetCTEMemoryBudget().Snapshot()
+	require.Zero(t, used)
+	f.op.Open = open
+	proc.SetMessageBoard(proc.GetMessageBoard().Reset())
+	got, err := f.run(t, proc)
+	require.NoError(t, err)
+	require.Equal(t, [][]int64{{30, 40}}, got)
 	f.reset(proc, nil)
 }
 
