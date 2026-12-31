@@ -4858,8 +4858,16 @@ func TestNewCompileTxnOffsetForInternalSql(t *testing.T) {
 }
 
 func TestCompileODKUPreInsertSingleInputStream(t *testing.T) {
-	for _, tracked := range []bool{false, true} {
-		t.Run(fmt.Sprint(tracked), func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tracked bool
+		options string
+	}{
+		{name: "ordinary"},
+		{name: "ordered ODKU", tracked: true},
+		{name: "REPLACE partition validation", options: plan2.ValidatePartitionOption},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			c := NewMockCompile(t)
 			c.addr = "local-cn:6001"
 			c.anal = &AnalyzeModule{qry: &plan.Query{}}
@@ -4871,12 +4879,12 @@ func TestCompileODKUPreInsertSingleInputStream(t *testing.T) {
 				input.setRootOperator(projection.NewArgument())
 				inputs = append(inputs, input)
 			}
-			node := &plan.Node{PreInsertCtx: &plan.PreInsertCtx{
-				Ref: &plan.ObjectRef{}, TableDef: &plan.TableDef{}, TrackOdkuResult: tracked}}
+			node := &plan.Node{ExtraOptions: tc.options, PreInsertCtx: &plan.PreInsertCtx{
+				Ref: &plan.ObjectRef{}, TableDef: &plan.TableDef{}, TrackOdkuResult: tc.tracked}}
 			out, err := c.compilePreInsert(nil, node, inputs)
 			require.NoError(t, err)
 			t.Cleanup(func() { ReleaseScopes(out) })
-			if tracked {
+			if tc.tracked || tc.options != "" {
 				require.Len(t, out, 1)
 				require.Equal(t, 1, out[0].NodeInfo.Mcpu)
 				require.Len(t, out[0].PreScopes, 2)
@@ -4948,6 +4956,422 @@ func TestCompileODKUSourceOrderBoundaries(t *testing.T) {
 	require.Same(t, ordered[0], result[0])
 	require.Equal(t, vm.PreInsertUnique, result[0].RootOp.OpType())
 	require.Same(t, sorted, result[0].RootOp.GetOperatorBase().GetChildren(0))
+}
+
+func TestReplaceBatchKeys(t *testing.T) {
+	sink := &plan.Node{
+		ObjRef: &plan.ObjectRef{SchemaName: "db"},
+		TableDef: &plan.TableDef{
+			Name:          "branch",
+			Cols:          []*plan.ColDef{{Name: "i", ColId: 9}, {Name: "u", ColId: 4}, {Name: "p", ColId: 7}},
+			Name2ColIndex: map[string]int32{"i": 0, "u": 1, "p": 2},
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: "i"},
+			Indexes:       []*plan.IndexDef{{Unique: true, Parts: []string{"u"}}},
+			Fkeys:         []*plan.ForeignKeyDef{{Cols: []uint64{7}, ForeignCols: []uint64{9}}},
+		},
+		ProjectList: make([]*plan.Expr, 3),
+	}
+	refs, err := newReplaceReferences(sink)
+	require.NoError(t, err)
+	keys := refs.batchKeys
+	require.Equal(t, []replaceBatchKey{{pos: 0, children: []replaceDependent{{table: "`db`.`branch`", column: "`p`", input: 2}}}, {pos: 1}}, keys)
+
+	mp := mpool.MustNewZero()
+	typ := types.T_int64.ToType()
+	for _, tc := range []struct {
+		name              string
+		i, u, p           []int64
+		uNull             []bool
+		replay, displaces bool
+		victims, lookup   string
+	}{
+		{
+			name: "earlier parent", i: []int64{2, 3}, u: []int64{10, 20}, p: []int64{1, 2}, lookup: "1",
+			victims: "v.`i` between 2 and 3 or v.`u` between 10 and 20",
+		},
+		{
+			name: "only supplied parents", i: []int64{2, 3}, u: []int64{10, 20}, p: []int64{2, 2},
+			victims: "v.`i` between 2 and 3 or v.`u` between 10 and 20",
+		},
+		{
+			name: "later parent", replay: true, i: []int64{2, 3}, u: []int64{10, 20}, p: []int64{3, 1},
+			victims: "v.`i` between 2 and 3 or v.`u` between 10 and 20",
+		},
+		{
+			name: "duplicate unique", replay: true, i: []int64{2, 3}, u: []int64{10, 10}, p: []int64{1, 2},
+			victims: "v.`i` between 2 and 3 or v.`u` between 10 and 10",
+		},
+		{
+			name: "stable parent", displaces: true, i: []int64{2, 3}, u: []int64{10, 10}, p: []int64{1, 1}, lookup: "1",
+			victims: "v.`i` between 2 and 3 or v.`u` between 10 and 10",
+		},
+		{
+			name: "parent in input", i: []int64{2, 3}, u: []int64{20, 10}, p: []int64{2, 2},
+			victims: "v.`i` between 2 and 3 or v.`u` between 10 and 20",
+		},
+		{
+			name: "displaced child", displaces: true, i: []int64{2, 3}, u: []int64{10, 10}, p: []int64{0, 1}, lookup: "0,1",
+			victims: "v.`i` between 2 and 3 or v.`u` between 10 and 10",
+		},
+		{
+			name: "duplicate primary key", displaces: true, i: []int64{2, 2}, u: []int64{10, 20}, p: []int64{0, 1}, lookup: "0,1",
+			victims: "v.`i` between 2 and 2 or v.`u` between 10 and 20",
+		},
+		{
+			name: "descending parents with outside children", i: []int64{3, 2}, u: []int64{10, 20}, p: []int64{1, 1}, lookup: "1",
+			victims: "v.`i` between 2 and 3 or v.`u` between 10 and 20",
+		},
+		{
+			name: "children above parent range", i: []int64{2, 3}, u: []int64{10, 20}, p: []int64{4, 5}, lookup: "4,5",
+			victims: "v.`i` between 2 and 3 or v.`u` between 10 and 20",
+		},
+		{
+			name: "null unique key", i: []int64{2, 3}, u: []int64{0, 0}, p: []int64{1, 1}, lookup: "1",
+			uNull:   []bool{true, true},
+			victims: "v.`i` between 2 and 3",
+		},
+		{
+			name: "leading null unique key", i: []int64{2, 3}, u: []int64{0, 11}, p: []int64{1, 1}, lookup: "1",
+			uNull:   []bool{true, false},
+			victims: "v.`i` between 2 and 3 or v.`u` between 11 and 11",
+		},
+		{
+			name: "trailing null unique key", i: []int64{2, 3}, u: []int64{10, 0}, p: []int64{1, 1}, lookup: "1",
+			uNull:   []bool{false, true},
+			victims: "v.`i` between 2 and 3 or v.`u` between 10 and 10",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := batch.NewWithTypes([]types.Type{typ, typ, typ}, mp)
+			defer rows.Clean(mp)
+			for i, values := range [][]int64{tc.i, tc.u, tc.p} {
+				var nulls []bool
+				if i == 1 {
+					nulls = tc.uNull
+				}
+				require.NoError(t, vector.AppendFixedList(rows.Vecs[i], values, nulls, mp))
+			}
+			rows.SetRowCount(2)
+			resolved, err := refs.resolveBatch(rows)
+			require.NoError(t, err)
+			if tc.replay {
+				require.Nil(t, resolved)
+				return
+			}
+			require.NotNil(t, resolved)
+			require.Empty(t, resolved.survivors)
+			checks := resolved.guards
+			if tc.displaces {
+				require.Len(t, checks, 2)
+				require.Contains(t, checks[0], "c.`p` between 2 and ")
+				checks = checks[1:]
+			}
+			require.Len(t, checks, 1)
+			require.Contains(t, checks[0], tc.victims)
+			require.Contains(t, checks[0], "c.`p` is not null or v.`i` between ")
+			if tc.lookup == "" {
+				require.Empty(t, resolved.checks)
+			} else {
+				require.Len(t, resolved.checks, 1)
+				require.Contains(t, resolved.checks[0], "in ("+tc.lookup+")")
+			}
+		})
+	}
+
+	rows := batch.NewWithTypes([]types.Type{typ, typ}, mp)
+	defer rows.Clean(mp)
+	require.NoError(t, vector.AppendFixedList(rows.Vecs[0], []int64{0, 11}, []bool{true, false}, mp))
+	require.NoError(t, vector.AppendFixedList(rows.Vecs[1], []int64{11, 0}, []bool{false, true}, mp))
+	rows.SetRowCount(2)
+	refs.batchKeys = []replaceBatchKey{{pos: 0, children: []replaceDependent{{input: 1}}}}
+	resolved, err := refs.resolveBatch(rows)
+	require.NoError(t, err)
+	require.Nil(t, resolved, "a child cannot use a parent offered by a later row")
+}
+
+func TestReplaceBatchLifetimes(t *testing.T) {
+	refs := &replaceReferences{
+		target: "`t`", cascadeOnly: true,
+		cols: []*plan.ColDef{{Name: "i"}, {Name: "u"}, {Name: "p"}},
+		batchKeys: []replaceBatchKey{
+			{pos: 0, children: []replaceDependent{{table: "`t`", column: "`p`", input: 2}}},
+			{pos: 1},
+		},
+	}
+	mp := mpool.MustNewZero()
+	typ := types.T_int64.ToType()
+	// Use zero only in the parent column to denote SQL NULL.
+	batchOf := func(data ...[3]int64) *batch.Batch {
+		t.Helper()
+		b := batch.NewWithTypes([]types.Type{typ, typ, typ}, mp)
+		t.Cleanup(func() { b.Clean(mp) })
+		for _, row := range data {
+			for i, v := range row {
+				require.NoError(t, vector.AppendFixed(b.Vecs[i], v, i == 2 && v == 0, mp))
+			}
+		}
+		b.SetRowCount(len(data))
+		return b
+	}
+	parent, child, grandchild := [3]int64{1, 10, 0}, [3]int64{2, 20, 1}, [3]int64{3, 30, 2}
+	for _, tc := range []struct {
+		name    string
+		input   [][3]int64
+		live    []int64
+		omitted uint64
+		replay  bool
+	}{
+		{name: "descending siblings", input: [][3]int64{parent, {3, 30, 1}, child}},
+		{name: "cascade before unique match", input: [][3]int64{parent, child, grandchild, {1, 20, 0}}, live: []int64{3}, omitted: 4},
+		{name: "child primary match before parent unique match", input: [][3]int64{parent, child, {2, 10, 0}}},
+		{name: "self reference and reinsertion", input: [][3]int64{{1, 10, 1}, child, parent, child}, live: []int64{2, 3}, omitted: 3},
+		{name: "parent already cascaded", input: [][3]int64{parent, child, parent, grandchild}, replay: true},
+		{name: "late parent", input: [][3]int64{child, parent}, replay: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved, err := refs.resolveBatch(batchOf(tc.input...))
+			require.NoError(t, err)
+			if tc.replay {
+				require.Nil(t, resolved)
+				return
+			}
+			require.NotNil(t, resolved)
+			require.Empty(t, resolved.checks)
+			require.Equal(t, tc.live, resolved.survivors)
+			require.Equal(t, tc.omitted, resolved.omitted)
+			require.NotEmpty(t, resolved.stored)
+		})
+	}
+
+	// Physical order, including the boundary between result batches,
+	// cannot decide whether a stored match is a direct delete.
+	stored := []*batch.Batch{batchOf(grandchild), batchOf(parent, child)}
+	for _, tc := range []struct {
+		input     [][3]int64
+		survivors []int64
+		indirect  uint64
+		replay    bool
+	}{
+		{input: [][3]int64{parent, child, grandchild}, indirect: 2},
+		{input: [][3]int64{{2, 10, 0}, {3, 30, 2}, parent}, indirect: 1},
+		{input: [][3]int64{{3, 30, 0}, {2, 20, 0}, parent}},
+		{input: [][3]int64{parent, child, grandchild, parent}, survivors: []int64{3}, replay: true},
+		{input: [][3]int64{parent, child}, replay: true},
+	} {
+		indirect, ok := refs.storedCascades(batchOf(tc.input...), tc.survivors, stored)
+		require.Equal(t, !tc.replay, ok, tc.input)
+		if ok {
+			require.Equal(t, tc.indirect, indirect, tc.input)
+		}
+	}
+	_, ok := refs.storedCascades(batchOf(parent, child), nil, []*batch.Batch{batchOf(child)})
+	require.False(t, ok, "a missing stored parent could be an orphan")
+	refs.cascadeOnly = false
+	resolved, err := refs.resolveBatch(batchOf(parent, child, parent))
+	require.NoError(t, err)
+	require.Nil(t, resolved, "a live SET NULL or RESTRICT action requires ordered execution")
+}
+
+func TestReplaceExternalChildDependencies(t *testing.T) {
+	parent := &plan.TableDef{
+		Name: "p", TblId: 1, RefChildTbls: []uint64{2},
+		Cols:          []*plan.ColDef{{Name: "id", ColId: 7}},
+		Name2ColIndex: map[string]int32{"id": 0},
+		Pkey:          &plan.PrimaryKeyDef{PkeyColName: "id"},
+	}
+	sink := &plan.Node{ObjRef: &plan.ObjectRef{SchemaName: "db"}, TableDef: parent, ProjectList: make([]*plan.Expr, 1)}
+	child := &plan.TableDef{
+		Name: "c", TblId: 2, Cols: []*plan.ColDef{{Name: "pid", ColId: 9}},
+		Fkeys: []*plan.ForeignKeyDef{{ForeignTbl: 1, Cols: []uint64{9}, ForeignCols: []uint64{7}, OnDelete: plan.ForeignKeyDef_CASCADE}},
+	}
+	mp := mpool.MustNewZero()
+	check := func(ids ...int64) *replaceBatchPlan {
+		t.Helper()
+		refs, err := newReplaceReferences(sink)
+		require.NoError(t, err)
+		require.NoError(t, refs.addChildTable(parent, child, "`db`.`c`"))
+		require.Empty(t, refs.keys)
+		rows := batch.NewWithTypes([]types.Type{types.T_int64.ToType()}, mp)
+		defer rows.Clean(mp)
+		require.NoError(t, vector.AppendFixedList(rows.Vecs[0], ids, nil, mp))
+		rows.SetRowCount(len(ids))
+		resolved, err := refs.resolveBatch(rows)
+		require.NoError(t, err)
+		require.NotNil(t, resolved)
+		return resolved
+	}
+	// An independent leaf has one action per existing parent. Displacing
+	// an offered parent also requires ruling out a pre-existing orphan.
+	require.Empty(t, check(1, 2).guards)
+	queries := check(3, 3).guards
+	require.Len(t, queries, 1)
+	require.Contains(t, queries[0], "c.`pid` between 3 and 3 and not exists")
+	require.Contains(t, queries[0], "v.`id` = c.`pid`")
+
+	// A second edge can change what the next parent action observes.
+	child.Fkeys = append(child.Fkeys, &plan.ForeignKeyDef{
+		ForeignTbl: 1, Cols: []uint64{9}, ForeignCols: []uint64{7}, OnDelete: plan.ForeignKeyDef_RESTRICT,
+	})
+	resolved := check(2, 6)
+	require.Len(t, resolved.guards, 2)
+	require.Contains(t, resolved.guards[0], "select v.`id` from `db`.`p` v join `db`.`c` c")
+	candidate := func(id int64) *batch.Batch {
+		b := batch.NewWithTypes([]types.Type{types.T_int64.ToType()}, mp)
+		t.Cleanup(func() { b.Clean(mp) })
+		require.NoError(t, vector.AppendFixed(b.Vecs[0], id, false, mp))
+		b.SetRowCount(1)
+		return b
+	}
+	gap, hit := candidate(3), candidate(6)
+	require.False(t, resolved.blocked([]*batch.Batch{gap, gap}, 2))
+	require.True(t, resolved.blocked([]*batch.Batch{gap, hit}, 2))
+	require.True(t, resolved.blocked([]*batch.Batch{gap, gap, gap}, 2), "truncated result")
+	require.True(t, check(2, 2).blocked([]*batch.Batch{gap}, 2), "displacement needs ordered actions")
+}
+
+func TestReplaceActionStream(t *testing.T) {
+	id := plan.Type{Id: int32(types.T_Rowid)}
+	actions := &plan.Node{NodeType: plan.Node_SINK, ExtraOptions: plan2.ReplaceFKActions,
+		ProjectList: []*plan.Expr{plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0), plan2.GetColExpr(id, 0, 1)}}
+	scan := &plan.Node{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{2}, ProjectList: []*plan.Expr{plan2.GetColExpr(id, 0, 1)}}
+	main := &plan.Node{NodeType: plan.Node_MULTI_UPDATE, Children: []int32{4}, UpdateCtxList: []*plan.UpdateCtx{{DeleteCols: []plan.ColRef{{ColPos: 0}}}}}
+	q := &plan.Query{StmtType: plan.Query_INSERT, HasForeignKeyAction: true, Steps: []int32{0, 1, 2, 3, 5},
+		Nodes: []*plan.Node{{NodeType: plan.Node_SINK, ExtraOptions: plan2.ReplaceFKInput}, actions, {NodeType: plan.Node_SINK}, {NodeType: plan.Node_DELETE}, scan, main}}
+	step, col, ok := replaceActionStream(q)
+	require.True(t, ok)
+	require.Equal(t, 1, step)
+	require.Equal(t, int32(1), col)
+
+	// Intermediate lookup steps (e.g. multi-key + upstream FK) shift actionStep past fkStep+1.
+	qMulti := &plan.Query{StmtType: plan.Query_INSERT, HasForeignKeyAction: true, Steps: []int32{0, 6, 1, 2, 3, 5},
+		Nodes: []*plan.Node{{NodeType: plan.Node_SINK, ExtraOptions: plan2.ReplaceFKInput}, actions, {NodeType: plan.Node_SINK}, {NodeType: plan.Node_DELETE},
+			{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{3}, ProjectList: []*plan.Expr{plan2.GetColExpr(id, 0, 1)}}, main, {NodeType: plan.Node_SINK}}}
+	step, col, ok = replaceActionStream(qMulti)
+	require.True(t, ok)
+	require.Equal(t, 2, step)
+	require.Equal(t, int32(1), col)
+
+	scan.SourceStep[0] = 3
+	_, _, ok = replaceActionStream(q)
+	require.False(t, ok, "keep intermediate writer dependencies")
+	scan.SourceStep[0] = 2
+	scan.ProjectList[0].GetCol().ColPos = 0
+	_, _, ok = replaceActionStream(q)
+	require.False(t, ok, "never infer a miss from a nullable payload")
+}
+
+func TestReplaceIndependentDeletes(t *testing.T) {
+	parent := &plan.TableDef{
+		Name: "parent", TblId: 1, RefChildTbls: []uint64{2, 3},
+		Cols:          []*plan.ColDef{{Name: "k", ColId: 7, Typ: plan.Type{Id: int32(types.T_varchar)}}, {Name: "u", ColId: 8, Typ: plan.Type{Id: int32(types.T_int64)}}},
+		Name2ColIndex: map[string]int32{"k": 0, "u": 1},
+		Pkey:          &plan.PrimaryKeyDef{PkeyColName: "k"},
+		Indexes:       []*plan.IndexDef{{Unique: true, Parts: []string{"u"}}},
+	}
+	sink := &plan.Node{ObjRef: &plan.ObjectRef{SchemaName: "db"}, TableDef: parent, ProjectList: make([]*plan.Expr, 2)}
+	child := func(id uint64, action plan.ForeignKeyDef_RefAction) *plan.TableDef {
+		return &plan.TableDef{TblId: id, Cols: []*plan.ColDef{{Name: "p", ColId: 9, Typ: parent.Cols[0].Typ}},
+			Fkeys: []*plan.ForeignKeyDef{{ForeignTbl: 1, Cols: []uint64{9}, ForeignCols: []uint64{7}, OnDelete: action}}}
+	}
+	a, b := child(2, plan.ForeignKeyDef_CASCADE), child(3, plan.ForeignKeyDef_RESTRICT)
+
+	// Separate leaf CASCADE + RESTRICT children are mutually independent.
+	refs, err := newReplaceReferences(sink)
+	require.NoError(t, err)
+	require.NoError(t, refs.addChildTable(parent, a, "`a`"))
+	require.NoError(t, refs.addChildTable(parent, b, "`b`"))
+	require.True(t, refs.independentDeletes)
+	require.Len(t, refs.dependencyChecks, 2)
+
+	// Read-only RESTRICT remains independent even with grandchildren and upstream FKs.
+	b.RefChildTbls = []uint64{99}
+	parent.Fkeys = []*plan.ForeignKeyDef{{ForeignTbl: 4, Cols: []uint64{8}, ForeignCols: []uint64{10}}}
+	refs, err = newReplaceReferences(sink)
+	require.NoError(t, err)
+	require.NoError(t, refs.addChildTable(parent, b, "`b`"))
+	require.True(t, refs.independentDeletes)
+	require.Contains(t, refs.dependencyChecks[0], "not exists")
+
+	// A mutating child with an upstream parent FK cannot commute stored deletes.
+	require.NoError(t, refs.addChildTable(parent, a, "`a`"))
+	require.False(t, refs.independentDeletes)
+	parent.Fkeys = nil
+	b.RefChildTbls = nil
+
+	// A single shared child with CASCADE + RESTRICT interacts regardless of order.
+	a.Fkeys = append(a.Fkeys, b.Fkeys[0])
+	for _, tables := range [][]*plan.TableDef{{a, b}, {b, a}} {
+		refs, err := newReplaceReferences(sink)
+		require.NoError(t, err)
+		for _, tbl := range tables {
+			require.NoError(t, refs.addChildTable(parent, tbl, "`child`"))
+		}
+		require.False(t, refs.independentDeletes)
+	}
+}
+
+func TestReplaceChildCheckKeepsAssignedTimePrecision(t *testing.T) {
+	mp := mpool.MustNewZero()
+	typ := types.New(types.T_time, 0, 6)
+	rows := batch.NewWithTypes([]types.Type{typ}, mp)
+	defer rows.Clean(mp)
+	tm, err := types.ParseTime("12:12:01.000001", typ.Scale)
+	require.NoError(t, err)
+	require.NoError(t, vector.AppendFixed(rows.Vecs[0], tm, false, mp))
+	rows.SetRowCount(1)
+
+	refs := replaceReferences{target: "`t`", cols: []*plan.ColDef{{Name: "p"}, {Name: "u"}}}
+	key := replaceReference{children: []int{0}, parents: []int{1}}
+	query, err := refs.childCheck(key, rows, 0)
+	require.NoError(t, err)
+	require.Contains(t, query, "`u` = cast('12:12:01.000001' as time(6))")
+}
+
+func TestReplaceSelfFKReferencePrefix(t *testing.T) {
+	sink := &plan.Node{
+		ObjRef: &plan.ObjectRef{SchemaName: "db"},
+		TableDef: &plan.TableDef{
+			Name: "branch",
+			Cols: []*plan.ColDef{{Name: "i", ColId: 42}, {Name: "a", ColId: 7}, {Name: "b", ColId: 9}},
+			Fkeys: []*plan.ForeignKeyDef{
+				{ForeignTbl: 23, Cols: []uint64{42}},
+				{Cols: []uint64{9, 7}, ForeignCols: []uint64{42, 7}},
+			},
+		},
+		ProjectList: make([]*plan.Expr, 3),
+	}
+	refs, err := newReplaceReferences(sink)
+	require.NoError(t, err)
+	mp := mpool.MustNewZero()
+	typ := types.T_int32.ToType()
+	rows := batch.NewWithTypes([]types.Type{typ, typ, typ}, mp)
+	defer rows.Clean(mp)
+	for i, missing := range [][]bool{{false, false, false}, {true, false, false}, {false, true, false}} {
+		require.NoError(t, vector.AppendFixedList(rows.Vecs[i], []int32{1, 2, 3}, missing, mp))
+	}
+	rows.SetRowCount(3)
+
+	// A previous batch proved the table has no participating child.
+	// Either NULL component exempts the first two rows. Row 3 invalidates
+	// that proof for the following batch.
+	refs.workspaceClear = true
+	prefixEnd, err := refs.bulkPrefix(nil, rows)
+	require.NoError(t, err)
+	require.Equal(t, 2, prefixEnd)
+	require.False(t, refs.workspaceClear)
+
+	check := func(row int) string {
+		query, err := refs.childCheck(refs.keys[0], rows, row)
+		require.NoError(t, err)
+		return query
+	}
+	require.Empty(t, check(0))
+	require.Empty(t, check(1))
+	require.Contains(t, check(2), "`i` = 3 and `a` = 3")
+
+	sink.ProjectList = sink.ProjectList[:2]
+	_, err = newReplaceReferences(sink)
+	require.Error(t, err)
 }
 
 // A hash build that merges several pipelines reads all of them before any

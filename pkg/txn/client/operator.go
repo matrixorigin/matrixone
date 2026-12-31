@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	commonruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -276,7 +277,8 @@ type txnOperator struct {
 	// Published snapshot writes hold both mu and snapshotMu. GC reads
 	// under snapshotMu alone so it never waits for logtail or RPCs under mu.
 	// Never acquire another lock while holding snapshotMu.
-	snapshotMu sync.Mutex
+	snapshotMu     sync.Mutex
+	priorSnapshots statementSnapshots
 
 	mu struct {
 		sync.RWMutex
@@ -746,6 +748,7 @@ func (tc *txnOperator) initWithRunSQLGate(
 	defer tc.mu.Unlock()
 
 	tc.initReset(sealRunSQL)
+	tc.priorSnapshots = statementSnapshots{}
 	tc.initProtectedFields(sealRunSQL)
 	tc.generation.Add(1)
 	tc.catalogReadRevision.Add(1)
@@ -957,22 +960,49 @@ func (tc *txnOperator) SnapshotTS() timestamp.Timestamp {
 	return tc.mu.txn.SnapshotTS
 }
 
-// The caller holds the active shard read lock, excluding removal and restart.
-func (tc *txnOperator) snapshotTSForGC() timestamp.Timestamp {
+// A lock conflict can advance RC while a child continues to consume
+// batches at an earlier snapshot. Keep the common single move inline.
+// Additional points are append-only until the next statement takes over.
+const maxPriorSnapshots = 16
+
+type statementSnapshots struct {
+	first   types.TS
+	extra   []types.TS
+	omitted types.TS
+}
+
+func (s *statementSnapshots) remember(point types.TS) {
+	switch {
+	case s.first.IsEmpty():
+		s.first = point
+	case len(s.extra) < maxPriorSnapshots-1:
+		s.extra = append(s.extra, point)
+	case s.omitted.IsEmpty() || point.LT(&s.omitted):
+		s.omitted = point
+	}
+}
+
+// The caller holds the queue or active shard lock, excluding removal and
+// restart. A copied slice prefix remains immutable after the lock is released.
+func (tc *txnOperator) snapshotsForGC() (timestamp.Timestamp, statementSnapshots) {
 	tc.snapshotMu.Lock()
 	defer tc.snapshotMu.Unlock()
-	return tc.mu.txn.SnapshotTS
+	return tc.mu.txn.SnapshotTS, tc.priorSnapshots
 }
 
 func (tc *txnOperator) SetSnapshotTS(ts timestamp.Timestamp) {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
-	tc.setSnapshotTSLocked(ts)
+	tc.setSnapshotTSLocked(ts, nil)
 }
 
-func (tc *txnOperator) setSnapshotTSLocked(ts timestamp.Timestamp) {
+func (tc *txnOperator) setSnapshotTSLocked(ts timestamp.Timestamp, waiter TimestampWaiter) {
 	tc.catalogReadRevision.Add(1)
 	tc.snapshotMu.Lock()
+	ts = snapshotAtPublication(ts, waiter)
+	if prev := tc.mu.txn.SnapshotTS; !prev.IsEmpty() && !prev.Equal(ts) {
+		tc.priorSnapshots.remember(types.TimestampToTS(prev))
+	}
 	tc.mu.txn.SnapshotTS = ts
 	tc.snapshotMu.Unlock()
 }
@@ -1050,7 +1080,7 @@ func (tc *txnOperator) updateSnapshot(
 	if err != nil {
 		return err
 	}
-	tc.setSnapshotTSLocked(next)
+	tc.setSnapshotTSLocked(next, tc.timestampWaiter)
 	return nil
 }
 
@@ -1096,7 +1126,7 @@ func (tc *txnOperator) ApplySnapshot(data []byte) error {
 		}
 	}
 	if tc.mu.txn.SnapshotTS.Less(snapshot.Txn.SnapshotTS) {
-		tc.setSnapshotTSLocked(snapshot.Txn.SnapshotTS)
+		tc.setSnapshotTSLocked(snapshot.Txn.SnapshotTS, nil)
 	}
 	if snapshot.Txn.RequireAutoIncrEpochFenceCommit {
 		tc.mu.txn.RequireAutoIncrEpochFenceCommit = true
