@@ -1357,7 +1357,7 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 	require.NoError(t, err)
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
-	require.Len(t, fixtures, 4)
+	require.Len(t, fixtures, 20)
 	withCastWarningConn(t, func(ctx context.Context, cn ServiceOperator, dbName string, conn *sql.Conn, wire *castWarningWireConn) {
 		exec := func(t *testing.T, sql string) {
 			t.Helper()
@@ -1375,11 +1375,21 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 				{"c5a-explicit-error", "e ENUM('1','2147483648')", "INT", "CAST(CAST(e AS JSON) AS INT)", "", "'2147483648'", "2147483648", "", "1"},
 				{"c5b", "`order` BIGINT", "TINYINT UNSIGNED", "`order`", "order", "300", "300", "255", "1"},
 				{"c5b-plus", "`order` BIGINT", "TINYINT UNSIGNED", "`order` + 1", "(order + 1)", "300", "300", "255", "2"},
+				{"c6a", "x BIGINT", "TINYINT(1)", "CAST(x AS TINYINT(1))", "cast(x as tinyint(1))", "300", "300", "", "1"},
+				{"c6a-fresh", "x BIGINT", "TINYINT(1)", "CAST(x AS TINYINT(1))", "", "300", "300", "", "1"},
+				{"c6a-nested", "x BIGINT", "TINYINT(4)", "CAST(x AS TINYINT(1))", "", "300", "300", "", "1"},
+				{"c6a_assign", "x BIGINT", "TINYINT(1)", "x", "x", "300", "300", "127", "1"},
+				{"c6b", "`order total` BIGINT", "TINYINT UNSIGNED", "`order total`", "order total", "300", "300", "255", "1"},
+				{"c6b_plus", "`order total` BIGINT", "TINYINT UNSIGNED", "`order total` + 1", "(order total + 1)", "300", "300", "255", "2"},
+				{"c6b_cast", "`order total` BIGINT", "BIGINT UNSIGNED", "CAST(`order total` AS UNSIGNED INT)", "cast(order total as int unsigned)", "-1", "-1", "", "1"},
+				{"c6b_literal", "`order total` BIGINT", "TINYINT UNSIGNED", "IF('order total' = 'order total', `order total`, 0)", "IF('order total' = 'order total', order total, 0)", "300", "300", "255", "1"},
+				{"c6b_punct", "`order-total` BIGINT", "TINYINT UNSIGNED", "`order-total` + 1", "(order-total + 1)", "300", "300", "255", "2"},
+				{"c6b_tick", "`order``total` BIGINT", "TINYINT UNSIGNED", "`order``total` + 1", "(order`total + 1)", "300", "300", "255", "2"},
 			} {
 				t.Run(storage+"/"+tc.name, func(t *testing.T) {
-					column := strings.Fields(tc.source)[0]
+					column := tc.source[:strings.LastIndexByte(tc.source, ' ')]
 					var ordinary *mysql.MySQLError
-					if tc.name == "c5a-explicit-error" {
+					if tc.name == "c5a-explicit-error" || tc.name == "c6a" || tc.name == "c6a-fresh" || tc.name == "c6a-nested" || tc.name == "c6b_cast" {
 						exec(t, "CREATE TABLE ordinary_source ("+tc.source+")")
 						defer exec(t, "DROP TABLE ordinary_source")
 						exec(t, "INSERT INTO ordinary_source VALUES ("+tc.input+")")
@@ -1397,6 +1407,8 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 						key := strings.ToLower(storage) + "_order"
 						if tc.name == "c5b-plus" {
 							key = strings.ToLower(storage) + "_plus"
+						} else if strings.HasPrefix(tc.name, "c6") {
+							key = strings.ToLower(storage) + "_" + tc.name
 						}
 						fixture = fixtures[key]
 						require.NotEmpty(t, fixture)
@@ -1508,6 +1520,8 @@ func createStoredLegacyGeneratedTable(t *testing.T, ctx context.Context, cn Serv
 	require.Equal(t, col.GeneratedCol.IsStored, gen.IsStored)
 	require.Equal(t, function.EncodeOverloadID(function.CAST, 0), gen.Expr.GetF().GetFunc().GetObj())
 	require.Equal(t, col.GeneratedCol.Expr.Typ.Id, gen.Expr.Typ.Id)
+	// Preserve the release column display width along with the generated expression.
+	col.Typ.Width = gen.Expr.Typ.Width
 	col.GeneratedCol = gen
 	cols := engine.PlanColsToExeCols(table.Cols)
 	defs, _, err := engine.PlanDefsToExeDefs(table)

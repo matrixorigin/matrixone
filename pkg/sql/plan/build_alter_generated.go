@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"sync"
 
@@ -325,6 +326,18 @@ func generatedColumnOriginCandidate(ctx context.Context, col *ColDef, cols []*Co
 	if matches(origin) {
 		return origin, true
 	}
+	// Existing replay deliberately falls back for parseable but different
+	// expressions, such as a legacy column name "a-b" parsed as subtraction.
+	// Complete-name recovery repairs lexical loss; preserve that fallback
+	// when the archive already has valid expression syntax.
+	if stmt, _, err := parseGeneratedColumnOrigin(ctx, origin, gen.IsStored); err == nil {
+		stmt.Free()
+		for name := range names {
+			if !mysql.IsKeyword(name) {
+				delete(names, name)
+			}
+		}
+	}
 	candidate, literals := quoteGeneratedKeywordTokens(origin, names)
 	if candidate != origin && matches(candidate) {
 		return candidate, true
@@ -349,23 +362,81 @@ func quoteGeneratedKeywordTokens(origin string, names map[string]string) (string
 	type token struct {
 		kind, start, end int
 		word             string
+		replacement      string
 	}
+	// The old formatter removed identifier delimiters even when the name
+	// contained whitespace, operators or a backtick. Match the complete
+	// bound name before interpreting its remaining bytes as SQL tokens.
+	var complexNames []string
+	for name := range names {
+		for i := 0; i < len(name); i++ {
+			if !generatedIdentifierWordByte(name[i]) || name[i] >= 0x80 {
+				complexNames = append(complexNames, name)
+				break
+			}
+		}
+	}
+	sort.Slice(complexNames, func(i, j int) bool {
+		return len(complexNames[i]) > len(complexNames[j])
+	})
 	scanner := mysql.NewScanner(dialect.MYSQL, origin)
 	defer mysql.PutScanner(scanner)
 	var tokens []token
 	for {
 		kind, word := scanner.ScanWithComments()
-		if kind <= 0 || kind == mysql.EofChar() || kind == mysql.LEX_ERROR {
+		if kind <= 0 || kind == mysql.EofChar() {
 			break
 		}
-		if kind != mysql.COMMENT {
-			tokens = append(tokens, token{kind, scanner.Pos - len(word), scanner.Pos, word})
+		if kind == mysql.COMMENT {
+			continue
 		}
+		offset := len(origin) - len(strings.TrimLeft(origin[scanner.PrePos:], " \t\r\n"))
+		var replacement string
+		var prev int
+		if len(tokens) > 0 {
+			prev = tokens[len(tokens)-1].kind
+		}
+		// The lexer has already consumed any quoted identifier or literal
+		// in its entirety. A recovered name must start outside those tokens
+		// and cannot consume a CAST type or COLLATE name.
+		switch kind {
+		case mysql.STRING, mysql.QUOTE_ID, mysql.HEXNUM, mysql.BIT_LITERAL:
+		default:
+			if prev != mysql.AS && prev != mysql.COLLATE && prev != mysql.TYPECAST {
+				for _, name := range complexNames {
+					end := offset + len(names[name])
+					if end < scanner.Pos || end > len(origin) ||
+						offset > 0 && generatedIdentifierWordByte(origin[offset-1]) ||
+						end < len(origin) && generatedIdentifierWordByte(origin[end]) ||
+						sqlcompat.ToLower(origin[offset:end]) != name {
+						continue
+					}
+					replacement = sqlquote.Ident(names[name])
+					scanner.Pos = end
+					kind = mysql.QUOTE_ID
+					break
+				}
+			}
+		}
+		if replacement != "" {
+			tokens = append(tokens, token{kind: kind, start: offset, end: scanner.Pos, replacement: replacement})
+			continue
+		}
+		if kind == mysql.LEX_ERROR {
+			break
+		}
+		tokens = append(tokens, token{kind: kind, start: scanner.Pos - len(word), end: scanner.Pos, word: word})
 	}
 	var sql strings.Builder
 	start := 0
 	literals := false
 	for i, tok := range tokens {
+		if tok.replacement != "" {
+			sql.WriteString(origin[start:tok.start])
+			sql.WriteString(tok.replacement)
+			start = tok.end
+			continue
+		}
 		// Quoted identifiers and strings end at their closing delimiter.
 		if tok.start < start || origin[tok.start:tok.end] != tok.word {
 			continue
@@ -405,6 +476,13 @@ func quoteGeneratedKeywordTokens(origin string, names map[string]string) (string
 	}
 	sql.WriteString(origin[start:])
 	return sql.String(), literals
+}
+
+// Use byte boundaries so a recovered name cannot match part of a word,
+// including a non-ASCII identifier.
+func generatedIdentifierWordByte(c byte) bool {
+	return c >= 0x80 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '_' || c == '$'
 }
 
 // Recognize the keywords used by the expression grammar itself. The initial

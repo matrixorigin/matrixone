@@ -1508,16 +1508,20 @@ func matchesGeneratedCastChain(ctx context.Context, ast tree.Expr, bound *Expr) 
 	}
 }
 
-// The archive renders SIGNED/UNSIGNED INT and INTEGER as the corresponding
-// column type, losing the original LONGLONG width. Consider that alternative
-// only for those aliases and only with the original binding's overload.
+// Integer CAST provenance depends on the storage type and overload. Display
+// widths are release-dependent (notably signed TINYINT(1)). The archive also
+// renders SIGNED/UNSIGNED INT and INTEGER as the corresponding column type,
+// losing the original LONGLONG width.
 func matchesGeneratedCastType(ctx context.Context, ast tree.ResolvableTypeReference, bound Type, overload int32) bool {
 	target, err := getTypeFromAst(ctx, ast)
 	if err != nil {
 		return false
 	}
-	if isSameColumnType(target, bound) {
-		return !types.T(target.Id).IsInteger() || (overload == 1) == useExplicitCastOverload(ctx, ast)
+	if !types.T(target.Id).IsInteger() {
+		return isSameColumnType(target, bound)
+	}
+	if target.Id == bound.Id {
+		return (overload == 1) == useExplicitCastOverload(ctx, ast)
 	}
 	typ, ok := ast.(*tree.T)
 	if !ok || typ.InternalType.Oid != uint32(defines.MYSQL_TYPE_LONG) ||
@@ -1530,7 +1534,7 @@ func matchesGeneratedCastType(ctx context.Context, ast tree.ResolvableTypeRefere
 		wide.InternalType.Oid = uint32(defines.MYSQL_TYPE_LONGLONG)
 		wide.InternalType.Width = 64
 		target, err = getTypeFromAst(ctx, &wide)
-		return err == nil && isSameColumnType(target, bound) &&
+		return err == nil && target.Id == bound.Id &&
 			(overload == 1) == useExplicitCastOverload(ctx, &wide)
 	default:
 		return false
@@ -1556,7 +1560,13 @@ func (builder *QueryBuilder) applyGeneratedColumnAssignmentCast(expr *plan.Expr,
 		return expr
 	}
 	funcName := assignmentCastFunctionName(expr.Typ, isIgnore, builder.compCtx.GetProcess())
-	assignmentCast, err := forceCastExprWithName(builder.GetContext(), f.Args[0], expr.Typ, funcName)
+	// Preserve a proven width-only integer assignment. Runtime type equality
+	// ignores integer display widths and would otherwise elide this wrapper.
+	cast := forceCastExprWithName
+	if types.T(expr.Typ.Id).IsInteger() && f.Args[0].Typ.Id == expr.Typ.Id {
+		cast = makePlan2CastExprWithName
+	}
+	assignmentCast, err := cast(builder.GetContext(), f.Args[0], expr.Typ, funcName)
 	if err != nil {
 		return expr
 	}

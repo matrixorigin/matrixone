@@ -506,7 +506,7 @@ func TestIntegerAssignment15345GeneratedReservedArchiveBinding(t *testing.T) {
 	require.NoError(t, err)
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
-	require.Len(t, fixtures, 4)
+	require.Len(t, fixtures, 20)
 	for _, storage := range []string{"STORED", "VIRTUAL"} {
 		for _, tc := range []struct{ name, expression, archive string }{
 			{"c5b", "`order`", "order"},
@@ -587,6 +587,122 @@ func TestIntegerAssignment15345GeneratedReservedArchiveBinding(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestIntegerAssignment15345GeneratedReleaseProvenance(t *testing.T) {
+	data, err := os.ReadFile("testdata/integer_assignment_15345_v429.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	for _, storage := range []string{"STORED", "VIRTUAL"} {
+		for _, tc := range []struct {
+			name, source, target, expression, archive string
+			assignment                                bool
+			width                                     int32
+		}{
+			{"c6a", "x BIGINT", "TINYINT(1)", "CAST(x AS TINYINT(1))", "cast(x as tinyint(1))", false, 8},
+			{"c6a_assign", "x BIGINT", "TINYINT(1)", "x", "x", true, 8},
+			{"c6b", "`order total` BIGINT", "TINYINT UNSIGNED", "`order total`", "order total", true, 8},
+			{"c6b_plus", "`order total` BIGINT", "TINYINT UNSIGNED", "`order total` + 1", "(order total + 1)", true, 8},
+			{"c6b_cast", "`order total` BIGINT", "BIGINT UNSIGNED", "CAST(`order total` AS UNSIGNED INT)", "cast(order total as int unsigned)", false, 64},
+			{"c6b_literal", "`order total` BIGINT", "TINYINT UNSIGNED", "IF('order total' = 'order total', `order total`, 0)", "IF('order total' = 'order total', order total, 0)", true, 8},
+			{"c6b_punct", "`order-total` BIGINT", "TINYINT UNSIGNED", "`order-total` + 1", "(order-total + 1)", true, 8},
+			{"c6b_tick", "`order``total` BIGINT", "TINYINT UNSIGNED", "`order``total` + 1", "(order`total + 1)", true, 8},
+		} {
+			t.Run(storage+"/"+tc.name, func(t *testing.T) {
+				mock := NewMockOptimizer(false)
+				ddl, err := buildSingleStmt(mock, t, "CREATE TABLE released_archive (id INT PRIMARY KEY, "+tc.source+", g "+tc.target+" AS ("+tc.expression+") "+storage+")")
+				require.NoError(t, err)
+				table := ddl.GetDdl().GetCreateTable().TableDef
+				col := FindColumn(table.Cols, "g")
+				var released planpb.GeneratedCol
+				fixture := fixtures[strings.ToLower(storage)+"_"+tc.name]
+				require.NotEmpty(t, fixture)
+				require.NoError(t, released.Unmarshal(fixture))
+				require.Equal(t, tc.archive, released.OriginString)
+				require.Equal(t, storage == "STORED", released.IsStored)
+				require.Equal(t, tc.width, released.Expr.Typ.Width)
+				require.Equal(t, function.EncodeOverloadID(function.CAST, 0), released.Expr.GetF().GetFunc().GetObj())
+				require.False(t, released.Expr.GetF().GetSyntaxExplicitCast())
+				col.Typ.Width = tc.width
+				col.GeneratedCol = &released
+				archived := DeepCopyGeneratedCol(col.GeneratedCol)
+				for _, ignore := range []bool{false, true} {
+					name := "cast_assign"
+					if ignore {
+						name = "cast_ignore"
+					}
+					t.Run(name, func(t *testing.T) {
+						got := generatedArchiveInsertProjection(t, mock, table, col, ignore)
+						if tc.assignment {
+							require.Equal(t, name, got.GetF().GetFunc().GetObjName())
+							require.Equal(t, archived.Expr.GetF().Args[0], got.GetF().Args[0])
+							require.Equal(t, "g", got.GetF().Args[2].GetLit().GetSval())
+						} else {
+							require.Equal(t, archived.Expr, got)
+						}
+						require.Equal(t, archived, col.GeneratedCol)
+					})
+				}
+			})
+		}
+		t.Run(storage+"/fresh", func(t *testing.T) {
+			checkGeneratedArchiveAssignment(t, storage, "TINYINT(1)", "CAST(x AS TINYINT(1))", false)
+		})
+		t.Run(storage+"/nested_width", func(t *testing.T) {
+			checkGeneratedArchiveAssignment(t, storage, "TINYINT(4)", "CAST(x AS TINYINT(1))", true)
+		})
+	}
+}
+
+func TestIntegerAssignment15345GeneratedCastTypeSpellings(t *testing.T) {
+	for _, spelling := range []string{
+		"TINYINT(1)", "TINYINT(4)", "SMALLINT(5)", "MEDIUMINT(8)", "INT(11)", "INTEGER(11)", "BIGINT(20)",
+		"TINYINT(1) UNSIGNED", "SMALLINT(5) UNSIGNED", "MEDIUMINT(8) UNSIGNED", "INT(11) UNSIGNED", "INTEGER(11) UNSIGNED", "BIGINT(20) UNSIGNED",
+		"INT1", "INT2", "INT3", "INT4", "INT8", "SIGNED", "UNSIGNED", "SIGNED INT", "UNSIGNED INT", "SIGNED INTEGER", "UNSIGNED INTEGER", "BOOL", "BOOLEAN", "BIT(4)",
+	} {
+		t.Run(spelling, func(t *testing.T) {
+			stmt, spec, err := parseGeneratedColumnOrigin(t.Context(), "CAST(x AS "+spelling+")", true)
+			require.NoError(t, err)
+			defer stmt.Free()
+			cast := unwrapParenExpr(extractGeneratedAttr(spec).Expr).(*tree.CastExpr)
+			target, err := getTypeFromAst(t.Context(), cast.Type)
+			require.NoError(t, err)
+			var overload int32
+			if useExplicitCastOverload(t.Context(), cast.Type) {
+				overload = 1
+			}
+			require.True(t, matchesGeneratedCastType(t.Context(), cast.Type, target, overload))
+			if types.T(target.Id).IsInteger() {
+				target.Width++
+				require.True(t, matchesGeneratedCastType(t.Context(), cast.Type, target, overload))
+				require.False(t, matchesGeneratedCastType(t.Context(), cast.Type, target, 1-overload))
+			} else {
+				target.Width++
+				require.False(t, matchesGeneratedCastType(t.Context(), cast.Type, target, overload))
+			}
+		})
+	}
+}
+
+func TestIntegerAssignment15345GeneratedArchiveNameRecovery(t *testing.T) {
+	names := map[string]string{"order": "order", "order total": "order total", "order total due": "order total due", "order-total": "order-total", "order`total": "order`total"}
+	for _, tc := range []struct{ origin, want string }{
+		{"order total", "`order total`"},
+		{"(order total + 1)", "(`order total` + 1)"},
+		{"cast(order total as int unsigned)", "cast(`order total` as int unsigned)"},
+		{"order total due + order total", "`order total due` + `order total`"},
+		{"order-total + order`total", "`order-total` + `order``total`"},
+		{"if('order total' = 'order total', order total, 0)", "if('order total' = 'order total', `order total`, 0)"},
+		{"`order total` + `order``total`", "`order total` + `order``total`"},
+		{"border_total + order_total", "border_total + order_total"},
+		{"cast(x as int unsigned)", "cast(x as int unsigned)"},
+	} {
+		t.Run(tc.origin, func(t *testing.T) {
+			got, _ := quoteGeneratedKeywordTokens(tc.origin, names)
+			require.Equal(t, tc.want, got)
+		})
 	}
 }
 
