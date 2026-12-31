@@ -30,6 +30,7 @@ import (
 	"net"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -207,6 +208,15 @@ func TestConnCountsPartialWriteFacts(t *testing.T) {
 	assert.Equal(t, int64(1), ses.GetFlushPacketCnt())
 }
 
+// An in-memory write can finish within a single clock tick. Advance the
+// synctest clock only while the underlying connection is writing.
+type timedWriteConn struct{ net.Conn }
+
+func (c timedWriteConn) Write(buf []byte) (int, error) {
+	time.Sleep(time.Millisecond)
+	return c.Conn.Write(buf)
+}
+
 func TestConnMeasuresOnlyPhysicalOutputWrite(t *testing.T) {
 	underlying := &partialWriteConn{limit: 5}
 	sv, err := getSystemVariables("test/system_vars_config.toml")
@@ -216,37 +226,43 @@ func TestConnMeasuresOnlyPhysicalOutputWrite(t *testing.T) {
 	assert.NoError(t, err)
 	defer conn.Close()
 
-	tracker := new(responseOutputWaitTracker)
-	conn.setResponseOutputWaitTracker(tracker)
-	counter := new(perfcounter.CounterSet)
-	err = conn.withOutputCounter(counter, func() error {
-		return conn.WriteToConn([]byte("physical-write"))
+	synctest.Test(t, func(t *testing.T) {
+		conn.conn = timedWriteConn{conn.conn}
+		tracker := new(responseOutputWaitTracker)
+		conn.setResponseOutputWaitTracker(tracker)
+		counter := new(perfcounter.CounterSet)
+		err := conn.withOutputCounter(counter, func() error {
+			return conn.WriteToConn([]byte("physical-write"))
+		})
+		assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		assert.Equal(t, time.Millisecond.Nanoseconds(), counter.ProtocolOutputWaitNS.Load())
+		assert.Equal(t, counter.ProtocolOutputWaitNS.Load(), tracker.totalNS.Load())
+		assert.Equal(t, tracker.totalNS.Load(), tracker.operatorNS.Load())
+		assert.Nil(t, conn.outputCounter.Load())
+		assert.Same(t, tracker, conn.responseOutputWait.Load())
+		conn.setResponseOutputWaitTracker(nil)
 	})
-	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	assert.Positive(t, counter.ProtocolOutputWaitNS.Load())
-	assert.Equal(t, counter.ProtocolOutputWaitNS.Load(), tracker.totalNS.Load())
-	assert.Equal(t, tracker.totalNS.Load(), tracker.operatorNS.Load())
-	assert.Nil(t, conn.outputCounter.Load())
-	assert.Same(t, tracker, conn.responseOutputWait.Load())
-	conn.setResponseOutputWaitTracker(nil)
 }
 
 func TestConnMeasuresDelayedBufferedFlush(t *testing.T) {
 	underlying, conn := newTestConn(t, NewLeakCheckAllocator())
 	defer conn.Close()
 
-	tracker := new(responseOutputWaitTracker)
-	conn.setResponseOutputWaitTracker(tracker)
-	assert.NoError(t, conn.BeginPacket())
-	assert.NoError(t, conn.Append([]byte("buffered")...))
-	assert.NoError(t, conn.FinishedPacket())
-	assert.Empty(t, underlying.data)
-	assert.Zero(t, tracker.totalNS.Load())
+	synctest.Test(t, func(t *testing.T) {
+		conn.conn = timedWriteConn{conn.conn}
+		tracker := new(responseOutputWaitTracker)
+		conn.setResponseOutputWaitTracker(tracker)
+		assert.NoError(t, conn.BeginPacket())
+		assert.NoError(t, conn.Append([]byte("buffered")...))
+		assert.NoError(t, conn.FinishedPacket())
+		assert.Empty(t, underlying.data)
+		assert.Zero(t, tracker.totalNS.Load())
 
-	assert.NoError(t, conn.Flush())
-	assert.NotEmpty(t, underlying.data)
-	assert.Positive(t, tracker.totalNS.Load())
-	assert.Zero(t, tracker.operatorNS.Load())
+		assert.NoError(t, conn.Flush())
+		assert.NotEmpty(t, underlying.data)
+		assert.Equal(t, time.Millisecond.Nanoseconds(), tracker.totalNS.Load())
+		assert.Zero(t, tracker.operatorNS.Load())
+	})
 }
 
 func TestMySQLProtocolRead(t *testing.T) {

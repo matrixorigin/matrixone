@@ -523,15 +523,10 @@ func Test_initUser(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		ses := newSes(ctrl)
 
@@ -746,256 +741,76 @@ func Test_determineCreateAccount(t *testing.T) {
 		convey.So(ok, convey.ShouldBeTrue)
 	})
 
-	convey.Convey("sys account all can create account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateAccount{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.SetTenantInfo(&TenantInfo{
-			Tenant:        sysAccountName,
-			User:          "mocadmin",
-			DefaultRole:   "mocadmin_role",
-			TenantID:      sysAccountID,
-			UserID:        2,
-			DefaultRoleID: 2,
-		})
-
-		sql2result := map[string]ExecResult{
-			getSqlForActiveRolesForAuthorization(&TenantInfo{User: "mocadmin", UserID: 2, DefaultRoleID: 2}, false): newMrsForRoleIdOfUserId([][]interface{}{{2, false}}),
-			getSqlForRoleIdOfUserId(2): newMrsForRoleIdOfUserId([][]interface{}{
-				{2, false},
-			}),
-			getSqlForCheckRoleHasAccountLevelForStarWithSysScope(2, PrivilegeTypeCreateAccount, true): newMrsForCheckRoleHasPrivilege([][]interface{}{
-				{PrivilegeTypeAccountAll, false},
-			}),
-		}
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("sys account all can alter account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.AlterAccount{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.SetTenantInfo(&TenantInfo{
-			Tenant:        sysAccountName,
-			User:          "mocadmin",
-			DefaultRole:   "mocadmin_role",
-			TenantID:      sysAccountID,
-			UserID:        2,
-			DefaultRoleID: 2,
-		})
-
-		sql2result := map[string]ExecResult{
-			getSqlForActiveRolesForAuthorization(&TenantInfo{User: "mocadmin", UserID: 2, DefaultRoleID: 2}, false): newMrsForRoleIdOfUserId([][]interface{}{{2, false}}),
-			getSqlForRoleIdOfUserId(2): newMrsForRoleIdOfUserId([][]interface{}{
-				{2, false},
-			}),
-			getSqlForCheckRoleHasAccountLevelForStarWithSysScope(2, PrivilegeTypeAlterAccount, true): newMrsForCheckRoleHasPrivilege([][]interface{}{
-				{PrivilegeTypeAccountAll, false},
-			}),
-		}
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("non sys account all cannot create account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateAccount{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.SetTenantInfo(&TenantInfo{
-			Tenant:        "acc1",
-			User:          "admin",
-			DefaultRole:   accountAdminRoleName,
-			TenantID:      1001,
-			UserID:        2,
-			DefaultRoleID: accountAdminRoleID,
-		})
-
-		sql2result := map[string]ExecResult{
-			getSqlForActiveRolesForAuthorization(&TenantInfo{User: "admin", UserID: 2, DefaultRoleID: 2}, true): newMrsForRoleIdOfUserId([][]interface{}{{2, false}}),
-			getSqlForRoleIdOfUserId(2): newMrsForRoleIdOfUserId([][]interface{}{
-				{accountAdminRoleID, false},
-			}),
-			getSqlForCheckRoleHasAccountLevelForStar(int64(accountAdminRoleID), PrivilegeTypeCreateAccount): newMrsForCheckRoleHasPrivilege([][]interface{}{}),
-			getSqlForInheritedRoleIdOfRoleId(int64(accountAdminRoleID)):                                     newMrsForInheritedRoleIdOfRoleId([][]interface{}{}),
-		}
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
-
-	convey.Convey("non sys account all cannot alter account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.AlterAccount{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.SetTenantInfo(&TenantInfo{
-			Tenant:        "acc1",
-			User:          "admin",
-			DefaultRole:   accountAdminRoleName,
-			TenantID:      1001,
-			UserID:        2,
-			DefaultRoleID: accountAdminRoleID,
-		})
-
-		sql2result := map[string]ExecResult{
-			getSqlForActiveRolesForAuthorization(&TenantInfo{User: "admin", UserID: 2, DefaultRoleID: 2}, true): newMrsForRoleIdOfUserId([][]interface{}{{2, false}}),
-			getSqlForRoleIdOfUserId(2): newMrsForRoleIdOfUserId([][]interface{}{
-				{accountAdminRoleID, false},
-			}),
-			getSqlForCheckRoleHasAccountLevelForStar(int64(accountAdminRoleID), PrivilegeTypeAlterAccount): newMrsForCheckRoleHasPrivilege([][]interface{}{}),
-			getSqlForInheritedRoleIdOfRoleId(int64(accountAdminRoleID)):                                    newMrsForInheritedRoleIdOfRoleId([][]interface{}{}),
-		}
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
-
-	convey.Convey("non sys account all cannot drop account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropAccount{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.SetTenantInfo(&TenantInfo{
-			Tenant:        "acc1",
-			User:          "admin",
-			DefaultRole:   accountAdminRoleName,
-			TenantID:      1001,
-			UserID:        2,
-			DefaultRoleID: accountAdminRoleID,
-		})
-
-		sql2result := map[string]ExecResult{
-			getSqlForActiveRolesForAuthorization(&TenantInfo{User: "admin", UserID: 2, DefaultRoleID: 2}, true): newMrsForRoleIdOfUserId([][]interface{}{{2, false}}),
-			getSqlForRoleIdOfUserId(2): newMrsForRoleIdOfUserId([][]interface{}{
-				{accountAdminRoleID, false},
-			}),
-			getSqlForCheckRoleHasAccountLevelForStar(int64(accountAdminRoleID), PrivilegeTypeDropAccount): newMrsForCheckRoleHasPrivilege([][]interface{}{}),
-			getSqlForInheritedRoleIdOfRoleId(int64(accountAdminRoleID)):                                   newMrsForInheritedRoleIdOfRoleId([][]interface{}{}),
-		}
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
-
-	convey.Convey("sys account all can drop account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropAccount{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.SetTenantInfo(&TenantInfo{
-			Tenant:        sysAccountName,
-			User:          "mocadmin",
-			DefaultRole:   "mocadmin_role",
-			TenantID:      sysAccountID,
-			UserID:        2,
-			DefaultRoleID: 2,
-		})
-
-		sql2result := map[string]ExecResult{
-			getSqlForActiveRolesForAuthorization(&TenantInfo{User: "mocadmin", UserID: 2, DefaultRoleID: 2}, false): newMrsForRoleIdOfUserId([][]interface{}{{2, false}}),
-			getSqlForRoleIdOfUserId(2): newMrsForRoleIdOfUserId([][]interface{}{
-				{2, false},
-			}),
-			getSqlForCheckRoleHasAccountLevelForStarWithSysScope(2, PrivilegeTypeDropAccount, true): newMrsForCheckRoleHasPrivilege([][]interface{}{
-				{PrivilegeTypeAccountAll, false},
-			}),
-		}
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("sys account all can upgrade account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.UpgradeStatement{
+	for _, tc := range []struct {
+		name      string
+		stmt      tree.Statement
+		privilege PrivilegeType
+		system    bool
+	}{
+		{"sys account all can create account", &tree.CreateAccount{}, PrivilegeTypeCreateAccount, true},
+		{"sys account all can alter account", &tree.AlterAccount{}, PrivilegeTypeAlterAccount, true},
+		{"non sys account all cannot create account", &tree.CreateAccount{}, PrivilegeTypeCreateAccount, false},
+		{"non sys account all cannot alter account", &tree.AlterAccount{}, PrivilegeTypeAlterAccount, false},
+		{"non sys account all cannot drop account", &tree.DropAccount{}, PrivilegeTypeDropAccount, false},
+		{"sys account all can drop account", &tree.DropAccount{}, PrivilegeTypeDropAccount, true},
+		{"sys account all can upgrade account", &tree.UpgradeStatement{
 			Target: &tree.Target{AccountName: "acc1"},
-		}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.SetTenantInfo(&TenantInfo{
-			Tenant:        sysAccountName,
-			User:          "mocadmin",
-			DefaultRole:   "mocadmin_role",
-			TenantID:      sysAccountID,
-			UserID:        2,
-			DefaultRoleID: 2,
+		}, PrivilegeTypeUpgradeAccount, true},
+		{"non sys account all cannot upgrade account", &tree.UpgradeStatement{
+			Target: &tree.Target{AccountName: "acc1"},
+		}, PrivilegeTypeUpgradeAccount, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newSes(ctrl)
+			defer ses.Close()
+			var results map[string]ExecResult
+			if tc.system {
+				ses.SetTenantInfo(&TenantInfo{
+					Tenant:        sysAccountName,
+					User:          "mocadmin",
+					DefaultRole:   "mocadmin_role",
+					TenantID:      sysAccountID,
+					UserID:        2,
+					DefaultRoleID: 2,
+				})
+
+				results = map[string]ExecResult{
+					getSqlForActiveRolesForAuthorization(&TenantInfo{User: "mocadmin", UserID: 2, DefaultRoleID: 2}, false): newMrsForRoleIdOfUserId([][]interface{}{{2, false}}),
+					getSqlForRoleIdOfUserId(2): newMrsForRoleIdOfUserId([][]interface{}{
+						{2, false},
+					}),
+					getSqlForCheckRoleHasAccountLevelForStarWithSysScope(2, tc.privilege, true): newMrsForCheckRoleHasPrivilege([][]interface{}{
+						{PrivilegeTypeAccountAll, false},
+					}),
+				}
+			} else {
+				ses.SetTenantInfo(&TenantInfo{
+					Tenant:        "acc1",
+					User:          "admin",
+					DefaultRole:   accountAdminRoleName,
+					TenantID:      1001,
+					UserID:        2,
+					DefaultRoleID: accountAdminRoleID,
+				})
+
+				results = map[string]ExecResult{
+					getSqlForActiveRolesForAuthorization(&TenantInfo{User: "admin", UserID: 2, DefaultRoleID: 2}, true): newMrsForRoleIdOfUserId([][]interface{}{{2, false}}),
+					getSqlForRoleIdOfUserId(2): newMrsForRoleIdOfUserId([][]interface{}{
+						{accountAdminRoleID, false},
+					}),
+					getSqlForCheckRoleHasAccountLevelForStar(int64(accountAdminRoleID), tc.privilege): newMrsForCheckRoleHasPrivilege([][]interface{}{}),
+					getSqlForInheritedRoleIdOfRoleId(int64(accountAdminRoleID)):                       newMrsForInheritedRoleIdOfRoleId([][]interface{}{}),
+				}
+
+			}
+			defer gostub.StubFunc(&NewBackgroundExec, newBh(ctrl, results)).Reset()
+			priv := determinePrivilegeSetOfStatement(tc.stmt)
+			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, tc.stmt, priv)
+			require.NoError(t, err)
+			require.Equal(t, tc.system, ok)
 		})
-
-		sql2result := map[string]ExecResult{
-			getSqlForActiveRolesForAuthorization(&TenantInfo{User: "mocadmin", UserID: 2, DefaultRoleID: 2}, false): newMrsForRoleIdOfUserId([][]interface{}{{2, false}}),
-			getSqlForRoleIdOfUserId(2): newMrsForRoleIdOfUserId([][]interface{}{
-				{2, false},
-			}),
-			getSqlForCheckRoleHasAccountLevelForStarWithSysScope(2, PrivilegeTypeUpgradeAccount, true): newMrsForCheckRoleHasPrivilege([][]interface{}{
-				{PrivilegeTypeAccountAll, false},
-			}),
-		}
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
+	}
 
 	convey.Convey("sys account all cannot upgrade all accounts", t, func() {
 		ctrl := gomock.NewController(t)
@@ -1016,43 +831,6 @@ func Test_determineCreateAccount(t *testing.T) {
 		})
 
 		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
-
-	convey.Convey("non sys account all cannot upgrade account", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.UpgradeStatement{
-			Target: &tree.Target{AccountName: "acc1"},
-		}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.SetTenantInfo(&TenantInfo{
-			Tenant:        "acc1",
-			User:          "admin",
-			DefaultRole:   accountAdminRoleName,
-			TenantID:      1001,
-			UserID:        2,
-			DefaultRoleID: accountAdminRoleID,
-		})
-
-		sql2result := map[string]ExecResult{
-			getSqlForActiveRolesForAuthorization(&TenantInfo{User: "admin", UserID: 2, DefaultRoleID: 2}, true): newMrsForRoleIdOfUserId([][]interface{}{{2, false}}),
-			getSqlForRoleIdOfUserId(2): newMrsForRoleIdOfUserId([][]interface{}{
-				{accountAdminRoleID, false},
-			}),
-			getSqlForCheckRoleHasAccountLevelForStar(int64(accountAdminRoleID), PrivilegeTypeUpgradeAccount): newMrsForCheckRoleHasPrivilege([][]interface{}{}),
-			getSqlForInheritedRoleIdOfRoleId(int64(accountAdminRoleID)):                                      newMrsForInheritedRoleIdOfRoleId([][]interface{}{}),
-		}
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, priv)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(ok, convey.ShouldBeFalse)
 	})
@@ -1092,541 +870,93 @@ func Test_determineCreateAccount(t *testing.T) {
 	})
 }
 
+// Exercise a direct grant, a grant inherited through another role, and
+// a two-hop chain in which none of the roles has the requested privilege.
+func checkStatementGrants(t *testing.T, stmt tree.Statement, direct, specific PrivilegeType) {
+	t.Helper()
+	for _, tc := range []struct {
+		name        string
+		roles       []int
+		grantedRole int
+		want        bool
+	}{
+		{"direct", []int{0}, 0, true},
+		{"inherited", []int{0, 1}, 1, true},
+		{"denied", []int{0, 1, 2}, -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newSes(ctrl)
+			defer ses.Close()
+			priv := determinePrivilegeSetOfStatement(stmt)
+			require.NotEmpty(t, priv.entries)
+			require.Equal(t, specific, priv.entries[0].privilegeId)
+			granted := specific
+			if tc.grantedRole == 0 {
+				granted = direct
+			}
+
+			rows := make([][][][]interface{}, len(tc.roles))
+			grants := make([][][]interface{}, len(tc.roles))
+			for i, role := range tc.roles {
+				rows[i] = make([][][]interface{}, len(priv.entries))
+				for j, entry := range priv.entries {
+					if role == tc.grantedRole && entry.privilegeId == granted {
+						rows[i][j] = [][]interface{}{{role, true}}
+					}
+				}
+				if i+1 < len(tc.roles) {
+					grants[i] = [][]interface{}{{tc.roles[i+1], true}}
+				}
+			}
+			results := makeSql2ExecResult2(0, [][]interface{}{{0, false}}, tc.roles, priv.entries, rows, tc.roles, grants, nil, nil)
+			if priv.objType == objectTypeDatabase {
+				mockDatabaseGrants(t, results, priv.entries, tc.roles, tc.grantedRole, specific)
+			}
+			defer gostub.StubFunc(&NewBackgroundExec, newBh(ctrl, results)).Reset()
+			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, ok)
+		})
+	}
+}
+
+// Table DDL also looks up the specific privilege at each database level.
+func mockDatabaseGrants(t *testing.T, results map[string]ExecResult, entries []privilegeEntry,
+	roles []int, grantedRole int, specific PrivilegeType,
+) {
+	t.Helper()
+	for _, entry := range entries {
+		levels, err := getPrivilegeLevelsOfObjectType(t.Context(), entry.objType)
+		require.NoError(t, err)
+		for _, level := range levels {
+			for _, role := range roles {
+				sql, err := getSqlForPrivilege(t.Context(), int64(role), entry, level)
+				require.NoError(t, err)
+				var grantedRows [][]interface{}
+				if role == grantedRole && entry.privilegeId == specific {
+					grantedRows = [][]interface{}{{role, true}}
+				}
+				results[sql] = newMrsForWithGrantOptionPrivilege(grantedRows)
+			}
+		}
+	}
+}
+
 func Test_determineCreateUser(t *testing.T) {
-	convey.Convey("create user succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//without privilege create user, all
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{
-			{0, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create user succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create user, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege create user
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create user fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create user, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege create user, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege create user, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkStatementGrants(t, &tree.CreateUser{}, PrivilegeTypeAccountAll, PrivilegeTypeCreateUser)
 }
 
 func Test_determineDropUser(t *testing.T) {
-	convey.Convey("drop/alter user succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege drop user
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		//without privilege all
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter user succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop user, all, account/user ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege drop user
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter user fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropUser{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop user, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege drop user, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege drop user, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkStatementGrants(t, &tree.DropUser{}, PrivilegeTypeDropUser, PrivilegeTypeDropUser)
 }
 
 func Test_determineCreateRole(t *testing.T) {
-	convey.Convey("create role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege create role
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create role succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create role, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege create role
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create role fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create role, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege create role, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege create role, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkStatementGrants(t, &tree.CreateRole{}, PrivilegeTypeCreateRole, PrivilegeTypeCreateRole)
 }
 
 func Test_determineDropRole(t *testing.T) {
-	convey.Convey("drop/alter role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege drop role
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter role succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege drop role
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter role fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkStatementGrants(t, &tree.DropRole{}, PrivilegeTypeDropRole, PrivilegeTypeDropRole)
 }
 
 func Test_determineGrantRole(t *testing.T) {
@@ -1714,544 +1044,71 @@ func Test_determineGrantRole(t *testing.T) {
 		convey.So(ok, convey.ShouldBeTrue)
 	})
 
-	convey.Convey("grant role succ 3 (mo_role_grant + with_grant_option)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		roleNames := []string{
-			"r1",
-			"r2",
-			"r3",
-		}
-
-		g := &tree.Grant{
-			Typ: tree.GrantTypeRole,
-		}
-		gr := &g.GrantRole
-		for _, name := range roleNames {
-			gr.Roles = append(gr.Roles, &tree.Role{UserName: name})
-		}
-		priv := determinePrivilegeSetOfStatement(g)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 5, 6, 7}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege manage grants, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege manage grants
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[3][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[3][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[4][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[4][1] = [][]interface{}{}
-
-		//grant role 1,5,6,7 to role 0
-		roleIdsInMoRoleGrant := []int{0, 1, 5, 6, 7}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-			{5, true},
-			{6, true},
-			{7, true},
-		}
-		rowsOfMoRoleGrant[1] = [][]interface{}{}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-		rowsOfMoRoleGrant[3] = [][]interface{}{}
-		rowsOfMoRoleGrant[4] = [][]interface{}{}
-
-		grantedIds := []int{0, 1, 5, 6, 7}
-		granteeRows := make([][][]interface{}, len(grantedIds))
-		granteeRows[0] = [][]interface{}{}
-		granteeRows[1] = [][]interface{}{}
-		granteeRows[2] = [][]interface{}{
-			{0},
-		}
-		granteeRows[3] = [][]interface{}{
-			{0},
-		}
-		granteeRows[4] = [][]interface{}{
-			{0},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant,
-			roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs,
-			roleIdsInMoRoleGrant, rowsOfMoRoleGrant,
-			grantedIds, granteeRows)
-
-		//fill mo_role
-		rowsOfMoRole := make([][][]interface{}, len(roleNames))
-		rowsOfMoRole[0] = [][]interface{}{
-			{5},
-		}
-		rowsOfMoRole[1] = [][]interface{}{
-			{6},
-		}
-		rowsOfMoRole[2] = [][]interface{}{
-			{7},
-		}
-		makeRowsOfMoRole(sql2result, roleNames, rowsOfMoRole)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, g, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("grant role succ 4 (mo_user_grant + with_grant_option)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		roleNames := []string{
-			"r1",
-			"r2",
-			"r3",
-		}
-
-		g := &tree.Grant{
-			Typ: tree.GrantTypeRole,
-		}
-		gr := &g.GrantRole
-		for _, name := range roleNames {
-			gr.Roles = append(gr.Roles, &tree.Role{UserName: name})
-		}
-		priv := determinePrivilegeSetOfStatement(g)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-			{5, true},
-			{6, true},
-			{7, true},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 5, 6, 7}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege manage grants, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege manage grants
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[3][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[3][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[4][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[4][1] = [][]interface{}{}
-
-		//grant role 1,5,6,7 to role 0
-		roleIdsInMoRoleGrant := []int{0, 1, 5, 6, 7}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRoleGrant[1] = [][]interface{}{}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-		rowsOfMoRoleGrant[3] = [][]interface{}{}
-		rowsOfMoRoleGrant[4] = [][]interface{}{}
-
-		grantedIds := []int{0, 1, 5, 6, 7}
-		granteeRows := make([][][]interface{}, len(grantedIds))
-		granteeRows[0] = [][]interface{}{}
-		granteeRows[1] = [][]interface{}{}
-		granteeRows[2] = [][]interface{}{
-			{0},
-		}
-		granteeRows[3] = [][]interface{}{
-			{0},
-		}
-		granteeRows[4] = [][]interface{}{
-			{0},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant,
-			roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs,
-			roleIdsInMoRoleGrant, rowsOfMoRoleGrant,
-			grantedIds, granteeRows)
-
-		//fill mo_role
-		rowsOfMoRole := make([][][]interface{}, len(roleNames))
-		rowsOfMoRole[0] = [][]interface{}{
-			{5},
-		}
-		rowsOfMoRole[1] = [][]interface{}{
-			{6},
-		}
-		rowsOfMoRole[2] = [][]interface{}{
-			{7},
-		}
-		makeRowsOfMoRole(sql2result, roleNames, rowsOfMoRole)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, g, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("grant role fail 1 (mo_user_grant + with_grant_option)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		roleNames := []string{
-			"r1",
-			"r2",
-			"r3",
-		}
-
-		g := &tree.Grant{
-			Typ: tree.GrantTypeRole,
-		}
-		gr := &g.GrantRole
-		for _, name := range roleNames {
-			gr.Roles = append(gr.Roles, &tree.Role{UserName: name})
-		}
-		priv := determinePrivilegeSetOfStatement(g)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-			{5, true},
-			{6, false},
-			{7, true},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 5, 6, 7}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege manage grants, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege manage grants
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[3][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[3][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[4][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[4][1] = [][]interface{}{}
-
-		//grant role 1,5,6,7 to role 0
-		roleIdsInMoRoleGrant := []int{0, 1, 5, 6, 7}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRoleGrant[1] = [][]interface{}{}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-		rowsOfMoRoleGrant[3] = [][]interface{}{}
-		rowsOfMoRoleGrant[4] = [][]interface{}{}
-
-		grantedIds := []int{0, 1, 5, 6, 7}
-		granteeRows := make([][][]interface{}, len(grantedIds))
-		granteeRows[0] = [][]interface{}{}
-		granteeRows[1] = [][]interface{}{}
-		granteeRows[2] = [][]interface{}{
-			{0},
-		}
-		granteeRows[3] = [][]interface{}{}
-		granteeRows[4] = [][]interface{}{
-			{0},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant,
-			roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs,
-			roleIdsInMoRoleGrant, rowsOfMoRoleGrant, grantedIds, granteeRows)
-
-		//fill mo_role
-		rowsOfMoRole := make([][][]interface{}, len(roleNames))
-		rowsOfMoRole[0] = [][]interface{}{
-			{5},
-		}
-		rowsOfMoRole[1] = [][]interface{}{
-			{6},
-		}
-		rowsOfMoRole[2] = [][]interface{}{
-			{7},
-		}
-		makeRowsOfMoRole(sql2result, roleNames, rowsOfMoRole)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, g, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
-
-	convey.Convey("grant role fail 2 (mo_role_grant + with_grant_option)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		roleNames := []string{
-			"r1",
-			"r2",
-			"r3",
-		}
-
-		g := &tree.Grant{
-			Typ: tree.GrantTypeRole,
-		}
-		gr := &g.GrantRole
-		for _, name := range roleNames {
-			gr.Roles = append(gr.Roles, &tree.Role{UserName: name})
-		}
-		priv := determinePrivilegeSetOfStatement(g)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 5, 6, 7}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege manage grants, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege manage grants
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[3][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[3][1] = [][]interface{}{}
-
-		rowsOfMoRolePrivs[4][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[4][1] = [][]interface{}{}
-
-		//grant role 1,5,6,7 to role 0
-		roleIdsInMoRoleGrant := []int{0, 1, 5, 6, 7}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-			{5, true},
-			{6, false},
-			{7, true},
-		}
-		rowsOfMoRoleGrant[1] = [][]interface{}{}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-		rowsOfMoRoleGrant[3] = [][]interface{}{}
-		rowsOfMoRoleGrant[4] = [][]interface{}{}
-
-		grantedIds := []int{0, 1, 5, 6, 7}
-		granteeRows := make([][][]interface{}, len(grantedIds))
-		granteeRows[0] = [][]interface{}{}
-		granteeRows[1] = [][]interface{}{}
-		granteeRows[2] = [][]interface{}{
-			{0},
-		}
-		granteeRows[3] = [][]interface{}{
-			{0},
-		}
-		granteeRows[4] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant,
-			roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs,
-			roleIdsInMoRoleGrant, rowsOfMoRoleGrant,
-			grantedIds, granteeRows)
-
-		//fill mo_role
-		rowsOfMoRole := make([][][]interface{}, len(roleNames))
-		rowsOfMoRole[0] = [][]interface{}{
-			{5},
-		}
-		rowsOfMoRole[1] = [][]interface{}{
-			{6},
-		}
-		rowsOfMoRole[2] = [][]interface{}{
-			{7},
-		}
-		makeRowsOfMoRole(sql2result, roleNames, rowsOfMoRole)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, g, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	// Roles 5, 6 and 7 correspond to r1, r2 and r3. A grant option
+	// can come from the user or from role 0.
+	for _, tc := range []struct {
+		name                   string
+		userGrants, roleGrants [][]interface{}
+		withGrantOption        []int
+		want                   bool
+	}{
+		{"all inherited", [][]interface{}{{0, false}}, [][]interface{}{{1, true}, {5, true}, {6, true}, {7, true}}, []int{5, 6, 7}, true},
+		{"all direct", [][]interface{}{{0, false}, {5, true}, {6, true}, {7, true}}, [][]interface{}{{1, true}}, []int{5, 6, 7}, true},
+		{"missing direct option", [][]interface{}{{0, false}, {5, true}, {6, false}, {7, true}}, [][]interface{}{{1, true}}, []int{5, 7}, false},
+		{"missing inherited option", [][]interface{}{{0, false}}, [][]interface{}{{1, true}, {5, true}, {6, false}, {7, true}}, []int{5, 6}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newSes(ctrl)
+			defer ses.Close()
+			stmt := &tree.Grant{Typ: tree.GrantTypeRole}
+			names := []string{"r1", "r2", "r3"}
+			for _, name := range names {
+				stmt.GrantRole.Roles = append(stmt.GrantRole.Roles, &tree.Role{UserName: name})
+			}
+			priv := determinePrivilegeSetOfStatement(stmt)
+			roles := []int{0, 1, 5, 6, 7}
+			empty := make([][][][]interface{}, len(roles))
+			grants := make([][][]interface{}, len(roles))
+			grantees := make([][][]interface{}, len(roles))
+			grants[0] = tc.roleGrants
+			for i, id := range roles {
+				empty[i] = make([][][]interface{}, len(priv.entries))
+				for _, granted := range tc.withGrantOption {
+					if id == granted {
+						grantees[i] = [][]interface{}{{0}}
+					}
+				}
+			}
+			results := makeSql2ExecResult2(0, tc.userGrants, roles, priv.entries, empty, roles, grants, roles, grantees)
+			makeRowsOfMoRole(results, names, [][][]interface{}{{{5}}, {{6}}, {{7}}})
+			defer gostub.StubFunc(&NewBackgroundExec, newBh(ctrl, results)).Reset()
+			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, priv)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, ok)
+		})
+	}
 }
 
 func Test_determineRevokeRole(t *testing.T) {
-	convey.Convey("revoke role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+	checkStatementGrants(t, &tree.RevokeRole{}, PrivilegeTypeManageGrants, PrivilegeTypeManageGrants)
+}
 
-		stmt := &tree.RevokeRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
+func grantStatement(obj tree.ObjectType, privilege tree.PrivilegeType, level tree.PrivilegeLevel) *tree.GrantPrivilege {
+	return &tree.GrantPrivilege{
+		Privileges: []*tree.Privilege{{Type: privilege}},
+		ObjType:    obj,
+		Level:      &level,
+	}
+}
 
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege manage grants
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
+func newGrantSession(ctrl *gomock.Controller) *Session {
+	ses := newSes(ctrl)
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant: "xxx", User: "xxx", DefaultRole: "xxx",
+		TenantID: 1001, UserID: 1001, DefaultRoleID: 1001,
 	})
-
-	convey.Convey("revoke role succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.RevokeRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege manage grants, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege manage grants
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("revoke role fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.RevokeRole{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege drop role, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	return ses
 }
 
 func Test_determineGrantPrivilege(t *testing.T) {
@@ -2304,11 +1161,8 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmts := []*tree.GrantPrivilege{
 			{
@@ -2368,15 +1222,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		for _, stmt := range stmts {
-			ses := newSes(ctrl)
-			ses.tenant = &TenantInfo{
-				Tenant:        "xxx",
-				User:          "xxx",
-				DefaultRole:   "xxx",
-				TenantID:      1001,
-				UserID:        1001,
-				DefaultRoleID: 1001,
-			}
+			ses := newGrantSession(ctrl)
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
 			bh.init()
@@ -2481,11 +1327,8 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmts := []*tree.GrantPrivilege{
 			{
@@ -2545,15 +1388,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		for _, stmt := range stmts {
-			ses := newSes(ctrl)
-			ses.tenant = &TenantInfo{
-				Tenant:        "xxx",
-				User:          "xxx",
-				DefaultRole:   "xxx",
-				TenantID:      1001,
-				UserID:        1001,
-				DefaultRoleID: 1001,
-			}
+			ses := newGrantSession(ctrl)
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
 			bh.init()
@@ -2678,33 +1513,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR,
-				DbName: "db",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR, DbName: "db"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
 
@@ -2734,34 +1550,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "t1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "t1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -2799,32 +1595,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -2854,32 +1632,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -2909,33 +1669,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR,
-				DbName: "db1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR, DbName: "db1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
 
@@ -2969,34 +1710,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db1",
-				TabName: "t1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db1", TabName: "t1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3038,34 +1759,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_VIEW, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "v1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3115,34 +1816,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v2",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_VIEW, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "v2"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3192,34 +1873,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v3",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_VIEW, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "v3"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3269,32 +1930,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_VIEW, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3321,34 +1964,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_VIEW, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "v1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3396,34 +2019,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_VIEW, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "v1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3483,34 +2086,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "missing_t",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "missing_t"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3547,34 +2130,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "missing_t",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "missing_t"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3618,34 +2181,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_VIEW, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "v1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3695,33 +2238,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_CREATE_TABLE},
-			},
-			ObjType: tree.OBJECT_TYPE_DATABASE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_TABLE,
-				TabName: "db1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_DATABASE, tree.PRIVILEGE_TYPE_STATIC_CREATE_TABLE,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_TABLE, TabName: "db1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3754,33 +2278,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_CREATE_TABLE},
-			},
-			ObjType: tree.OBJECT_TYPE_DATABASE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_TABLE,
-				TabName: "db1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_DATABASE, tree.PRIVILEGE_TYPE_STATIC_CREATE_TABLE,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_TABLE, TabName: "db1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3823,32 +2328,14 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_DROP_TABLE},
-			},
-			ObjType: tree.OBJECT_TYPE_DATABASE,
-			Level: &tree.PrivilegeLevel{
-				Level: tree.PRIVILEGE_LEVEL_TYPE_STAR,
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_DATABASE, tree.PRIVILEGE_TYPE_STATIC_DROP_TABLE,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-		ses.tenant = &TenantInfo{
-			Tenant:        "xxx",
-			User:          "xxx",
-			DefaultRole:   "xxx",
-			TenantID:      1001,
-			UserID:        1001,
-			DefaultRoleID: 1001,
-		}
+		ses := newGrantSession(ctrl)
 		ctx := ses.GetTxnHandler().GetTxnCtx()
 		bh.init()
 		makeRowsOfMoUserGrant(bh.sql2result, 1001, [][]interface{}{{1001, false}}, "xxx")
@@ -3878,21 +2365,11 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_DROP_TABLE},
-			},
-			ObjType: tree.OBJECT_TYPE_DATABASE,
-			Level: &tree.PrivilegeLevel{
-				Level: tree.PRIVILEGE_LEVEL_TYPE_STAR,
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_DATABASE, tree.PRIVILEGE_TYPE_STATIC_DROP_TABLE,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
 		ses := newSes(ctrl)
@@ -3941,23 +2418,11 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "t1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "t1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
 		ses := newSes(ctrl)
@@ -4017,23 +2482,11 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v1",
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_VIEW, tree.PRIVILEGE_TYPE_STATIC_SELECT,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "db", TabName: "v1"})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
 		ses := newSes(ctrl)
@@ -4105,21 +2558,11 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_DROP_DATABASE},
-			},
-			ObjType: tree.OBJECT_TYPE_ACCOUNT,
-			Level: &tree.PrivilegeLevel{
-				Level: tree.PRIVILEGE_LEVEL_TYPE_STAR,
-			},
-		}
+		stmt := grantStatement(tree.OBJECT_TYPE_ACCOUNT, tree.PRIVILEGE_TYPE_STATIC_DROP_DATABASE,
+			tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR})
 
 		priv := determinePrivilegeSetOfStatement(stmt)
 		ses := newSes(ctrl)
@@ -4158,11 +2601,8 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmts := []*tree.GrantPrivilege{
 			{
@@ -4199,15 +2639,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 
 		var privType PrivilegeType
 		for _, stmt := range stmts {
-			ses := newSes(ctrl)
-			ses.tenant = &TenantInfo{
-				Tenant:        "xxx",
-				User:          "xxx",
-				DefaultRole:   "xxx",
-				TenantID:      1001,
-				UserID:        1001,
-				DefaultRoleID: 1001,
-			}
+			ses := newGrantSession(ctrl)
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
 			bh.init()
@@ -4240,11 +2672,8 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmts := []*tree.GrantPrivilege{
 			{
@@ -4280,15 +2709,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		for _, stmt := range stmts {
-			ses := newSes(ctrl)
-			ses.tenant = &TenantInfo{
-				Tenant:        "xxx",
-				User:          "xxx",
-				DefaultRole:   "xxx",
-				TenantID:      1001,
-				UserID:        1001,
-				DefaultRoleID: 1001,
-			}
+			ses := newGrantSession(ctrl)
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
 			bh.init()
@@ -4332,11 +2753,8 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmts := []*tree.GrantPrivilege{
 			{
@@ -4352,15 +2770,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		for _, stmt := range stmts {
-			ses := newSes(ctrl)
-			ses.tenant = &TenantInfo{
-				Tenant:        "xxx",
-				User:          "xxx",
-				DefaultRole:   "xxx",
-				TenantID:      1001,
-				UserID:        1001,
-				DefaultRoleID: 1001,
-			}
+			ses := newGrantSession(ctrl)
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
 			bh.init()
@@ -4393,11 +2803,8 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmts := []*tree.GrantPrivilege{
 			{
@@ -4413,15 +2820,7 @@ func Test_determineGrantPrivilege(t *testing.T) {
 		}
 
 		for _, stmt := range stmts {
-			ses := newSes(ctrl)
-			ses.tenant = &TenantInfo{
-				Tenant:        "xxx",
-				User:          "xxx",
-				DefaultRole:   "xxx",
-				TenantID:      1001,
-				UserID:        1001,
-				DefaultRoleID: 1001,
-			}
+			ses := newGrantSession(ctrl)
 			ses.SetDatabaseName("db")
 			//TODO: make sql2result
 			bh.init()
@@ -4557,137 +2956,7 @@ func TestBackUpStatementPrivilege(t *testing.T) {
 }
 
 func Test_determineCreateDatabase(t *testing.T) {
-	convey.Convey("create database succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//without privilege create database, all
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{
-			{0, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create database succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create database, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege create database
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("create database fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create database, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege create database, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege create database, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkStatementGrants(t, &tree.CreateDatabase{}, PrivilegeTypeAccountAll, PrivilegeTypeCreateDatabase)
 }
 
 func TestCreateDatabaseOwnerRoleFollowsActiveInheritedRoleRoot(t *testing.T) {
@@ -4748,626 +3017,21 @@ func TestCreateDatabaseOwnerRoleFollowsActiveInheritedRoleRoot(t *testing.T) {
 }
 
 func Test_determineDropDatabase(t *testing.T) {
-	convey.Convey("drop/alter database succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege drop database
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		//without privilege all
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter database succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop database, all, account/user ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege drop database
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("drop/alter database fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropDatabase{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop database, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege drop database, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege drop database, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkStatementGrants(t, &tree.DropDatabase{}, PrivilegeTypeDropDatabase, PrivilegeTypeDropDatabase)
 }
 
 func Test_determineShowDatabase(t *testing.T) {
-	convey.Convey("show database succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.ShowDatabases{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege show databases
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		//without privilege all
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("show database succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.ShowDatabases{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege show databases, all, account/user ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege show databases
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("show database fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.ShowDatabases{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkStatementGrants(t, &tree.ShowDatabases{}, PrivilegeTypeShowDatabases, PrivilegeTypeShowDatabases)
 }
 
 func Test_determineUseDatabase(t *testing.T) {
-	convey.Convey("use database succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.Use{
-			Name: tree.NewCStr("db", 1),
-		}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege show databases
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		//without privilege all
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("use database succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.Use{
-			Name: tree.NewCStr("db", 1),
-		}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege show databases, all, account/user ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege show databases
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-	convey.Convey("use database fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.Use{
-			Name: tree.NewCStr("db", 1),
-		}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege show databases, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkStatementGrants(t, &tree.Use{
+		Name: tree.NewCStr("db", 1),
+	}, PrivilegeTypeConnect, PrivilegeTypeConnect)
 }
 
 func Test_determineCreateTable(t *testing.T) {
-	convey.Convey("create table succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateTable{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//without privilege create table, all
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{
-			{0, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		var rows [][]interface{}
-		roles := []int{0}
-		for _, entry := range priv.entries {
-			pls, err := getPrivilegeLevelsOfObjectType(context.TODO(), entry.objType)
-			convey.So(err, convey.ShouldBeNil)
-			for _, pl := range pls {
-				for _, roleId := range roles {
-					sql, err := getSqlForPrivilege(context.TODO(), int64(roleId), entry, pl)
-					convey.So(err, convey.ShouldBeNil)
-					if entry.privilegeId == PrivilegeTypeCreateTable {
-						rows = [][]interface{}{
-							{0, true},
-						}
-					} else {
-						rows = [][]interface{}{}
-					}
-					sql2result[sql] = newMrsForWithGrantOptionPrivilege(rows)
-				}
-			}
-		}
-
-		sql := getSqlForInheritedRoleIdOfRoleId(0)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("create table succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateTable{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create table, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege create table
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		var rows [][]interface{}
-		roles := []int{0, 1}
-		for _, entry := range priv.entries {
-			pls, err := getPrivilegeLevelsOfObjectType(context.TODO(), entry.objType)
-			convey.So(err, convey.ShouldBeNil)
-			for _, pl := range pls {
-				for _, roleId := range roles {
-					sql, err := getSqlForPrivilege(context.TODO(), int64(roleId), entry, pl)
-					convey.So(err, convey.ShouldBeNil)
-					if roleId == 1 && entry.privilegeId == PrivilegeTypeCreateTable {
-						rows = [][]interface{}{
-							{1, true},
-						}
-					} else {
-						rows = [][]interface{}{}
-					}
-					sql2result[sql] = newMrsForWithGrantOptionPrivilege(rows)
-				}
-			}
-		}
-
-		sql := getSqlForInheritedRoleIdOfRoleId(0)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{
-			{1, true},
-		})
-		sql = getSqlForInheritedRoleIdOfRoleId(1)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("create table fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.CreateTable{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege create table, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege create table, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege create table, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		var rows [][]interface{}
-		roles := []int{0, 1, 2}
-		for _, entry := range priv.entries {
-			pls, err := getPrivilegeLevelsOfObjectType(context.TODO(), entry.objType)
-			convey.So(err, convey.ShouldBeNil)
-			for _, pl := range pls {
-				for _, roleId := range roles {
-					sql, err := getSqlForPrivilege(context.TODO(), int64(roleId), entry, pl)
-					convey.So(err, convey.ShouldBeNil)
-					rows = [][]interface{}{}
-					sql2result[sql] = newMrsForWithGrantOptionPrivilege(rows)
-				}
-			}
-		}
-
-		sql := getSqlForInheritedRoleIdOfRoleId(0)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{
-			{1, true},
-		})
-		sql = getSqlForInheritedRoleIdOfRoleId(1)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{
-			{2, true},
-		})
-		sql = getSqlForInheritedRoleIdOfRoleId(2)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkStatementGrants(t, &tree.CreateTable{}, PrivilegeTypeDatabaseAll, PrivilegeTypeCreateTable)
 }
 
 func TestCreateTableOwnerRoleFollowsPrivilegeRole(t *testing.T) {
@@ -5542,217 +3206,7 @@ func TestCreateTableOwnerRoleFollowsPrivilegeRole(t *testing.T) {
 }
 
 func Test_determineDropTable(t *testing.T) {
-	convey.Convey("drop/alter table succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropTable{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//with privilege drop table
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{
-			{0, true},
-		}
-		//without privilege all
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, nil, nil, nil, nil)
-
-		var rows [][]interface{}
-		roles := []int{0}
-		for _, entry := range priv.entries {
-			pls, err := getPrivilegeLevelsOfObjectType(context.TODO(), entry.objType)
-			convey.So(err, convey.ShouldBeNil)
-			for _, pl := range pls {
-				for _, roleId := range roles {
-					sql, err := getSqlForPrivilege(context.TODO(), int64(roleId), entry, pl)
-					convey.So(err, convey.ShouldBeNil)
-					if entry.privilegeId == PrivilegeTypeDropTable {
-						rows = [][]interface{}{
-							{0, true},
-						}
-					} else {
-						rows = [][]interface{}{}
-					}
-					sql2result[sql] = newMrsForWithGrantOptionPrivilege(rows)
-				}
-			}
-		}
-
-		sql := getSqlForInheritedRoleIdOfRoleId(0)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
-
-		bh := newBh(ctrl, sql2result)
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("drop/alter table succ 2", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropTable{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop table, all, account/user ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 with privilege drop table
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{
-			{1, true},
-		}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//grant role 1 to role 0
-		roleIdsInMoRoleGrant := []int{0}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		var rows [][]interface{}
-		roles := []int{0, 1}
-		for _, entry := range priv.entries {
-			pls, err := getPrivilegeLevelsOfObjectType(context.TODO(), entry.objType)
-			convey.So(err, convey.ShouldBeNil)
-			for _, pl := range pls {
-				for _, roleId := range roles {
-					sql, err := getSqlForPrivilege(context.TODO(), int64(roleId), entry, pl)
-					convey.So(err, convey.ShouldBeNil)
-					if roleId == 1 && entry.privilegeId == PrivilegeTypeDropTable {
-						rows = [][]interface{}{
-							{1, true},
-						}
-					} else {
-						rows = [][]interface{}{}
-					}
-					sql2result[sql] = newMrsForWithGrantOptionPrivilege(rows)
-				}
-			}
-		}
-
-		sql := getSqlForInheritedRoleIdOfRoleId(0)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{
-			{1, true},
-		})
-		sql = getSqlForInheritedRoleIdOfRoleId(1)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("drop/alter table fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		stmt := &tree.DropTable{}
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newSes(ctrl)
-
-		rowsOfMoUserGrant := [][]interface{}{
-			{0, false},
-		}
-		roleIdsInMoRolePrivs := []int{0, 1, 2}
-		rowsOfMoRolePrivs := make([][][][]interface{}, len(roleIdsInMoRolePrivs))
-		for i := 0; i < len(roleIdsInMoRolePrivs); i++ {
-			rowsOfMoRolePrivs[i] = make([][][]interface{}, len(priv.entries))
-		}
-
-		//role 0 without privilege drop table, all, ownership
-		rowsOfMoRolePrivs[0][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[0][1] = [][]interface{}{}
-
-		//role 1 without privilege drop table, all, ownership
-		rowsOfMoRolePrivs[1][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[1][1] = [][]interface{}{}
-
-		//role 2 without privilege drop table, all, ownership
-		rowsOfMoRolePrivs[2][0] = [][]interface{}{}
-		rowsOfMoRolePrivs[2][1] = [][]interface{}{}
-
-		roleIdsInMoRoleGrant := []int{0, 1, 2}
-		rowsOfMoRoleGrant := make([][][]interface{}, len(roleIdsInMoRoleGrant))
-		//grant role 1 to role 0
-		rowsOfMoRoleGrant[0] = [][]interface{}{
-			{1, true},
-		}
-		//grant role 2 to role 1
-		rowsOfMoRoleGrant[1] = [][]interface{}{
-			{2, true},
-		}
-		rowsOfMoRoleGrant[2] = [][]interface{}{}
-
-		sql2result := makeSql2ExecResult2(0, rowsOfMoUserGrant, roleIdsInMoRolePrivs, priv.entries, rowsOfMoRolePrivs, roleIdsInMoRoleGrant, rowsOfMoRoleGrant, nil, nil)
-
-		var rows [][]interface{}
-		roles := []int{0, 1, 2}
-		for _, entry := range priv.entries {
-			pls, err := getPrivilegeLevelsOfObjectType(context.TODO(), entry.objType)
-			convey.So(err, convey.ShouldBeNil)
-			for _, pl := range pls {
-				for _, roleId := range roles {
-					sql, err := getSqlForPrivilege(context.TODO(), int64(roleId), entry, pl)
-					convey.So(err, convey.ShouldBeNil)
-					rows = [][]interface{}{}
-					sql2result[sql] = newMrsForWithGrantOptionPrivilege(rows)
-				}
-			}
-		}
-
-		sql := getSqlForInheritedRoleIdOfRoleId(0)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{
-			{1, true},
-		})
-		sql = getSqlForInheritedRoleIdOfRoleId(1)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{
-			{2, true},
-		})
-		sql = getSqlForInheritedRoleIdOfRoleId(2)
-		sql2result[sql] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{})
-
-		bh := newBh(ctrl, sql2result)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ses.GetTxnHandler().GetTxnCtx(), ses, nil, priv)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
+	checkStatementGrants(t, &tree.DropTable{}, PrivilegeTypeDropTable, PrivilegeTypeDropTable)
 }
 
 func Test_getDbNameForPrivilege(t *testing.T) {
@@ -7215,1149 +4669,176 @@ func addTablePrivilegeResultsForRole(
 	}
 }
 
+func (bh *backgroundExecTest) mockRoleLookup(t *testing.T, name string, rows [][]interface{}) {
+	t.Helper()
+	sql, err := getSqlForRoleIdOfRole(context.TODO(), name)
+	require.NoError(t, err)
+	bh.sql2result[sql] = newMrsForRoleIdOfRole(rows)
+}
+
+func (bh *backgroundExecTest) mockUserLookup(t *testing.T, name string, rows [][]interface{}) {
+	t.Helper()
+	sql, err := getSqlForPasswordOfUser(context.TODO(), name)
+	require.NoError(t, err)
+	bh.sql2result[sql] = newMrsForPasswordOfUser(rows)
+}
+
 func Test_doGrantRole(t *testing.T) {
-	convey.Convey("grant role to role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "r4"},
-				{Username: "r5"},
-				{Username: "r6"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to roles
-		for i, user := range stmt.Users {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i + len(stmt.Roles)},
-			})
-
-			bh.sql2result[sql] = mrs
-		}
-
-		//has "ro roles", need init mo_role_grant (assume empty)
-		sql := getSqlForGetAllStuffRoleGrantFormat()
-		mrs := newMrsForGetAllStuffRoleGrant([][]interface{}{})
-
-		bh.sql2result[sql] = mrs
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				toId = toId + len(stmt.Roles)
-				sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-				mrs = newMrsForCheckRoleGrant([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			}
-		}
-
-		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("grant role to user succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "u4"},
-				{Username: "u5"},
-				{Username: "u6"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to empty roles,
-		//init to users
-		for i, user := range stmt.Users {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{})
-
-			bh.sql2result[sql] = mrs
-
-			sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-			mrs = newMrsForPasswordOfUser([][]interface{}{
-				{i, "111", i},
-			})
-			bh.sql2result[sql] = mrs
-
-			sql, _ = getSqlForRoleOfUser(context.TODO(), int64(i), moAdminRoleName)
-			bh.sql2result[sql] = newMrsForRoleOfUser([][]interface{}{})
-		}
-
-		//has "ro roles", need init mo_role_grant (assume empty)
-		sql := getSqlForGetAllStuffRoleGrantFormat()
-		mrs := newMrsForGetAllStuffRoleGrant([][]interface{}{})
-
-		bh.sql2result[sql] = mrs
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-				mrs = newMrsForCheckRoleGrant([][]interface{}{})
-				bh.sql2result[sql] = mrs
-
-				sql = getSqlForCheckUserGrant(int64(fromId), int64(toId))
-				mrs = newMrsForCheckUserGrant([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			}
-		}
-
-		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("grant role to role+user succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "u4"},
-				{Username: "u5"},
-				{Username: "u6"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to 2 roles,
-		//init to 1 users
-		for i, user := range stmt.Users {
-			if i < 2 { //roles
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{
-					{i + len(stmt.Roles)},
-				})
-
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-				mrs = newMrsForPasswordOfUser([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			} else { //users
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{})
-
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-				mrs = newMrsForPasswordOfUser([][]interface{}{
-					{i, "111", i},
-				})
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForRoleOfUser(context.TODO(), int64(i), moAdminRoleName)
-				bh.sql2result[sql] = newMrsForRoleOfUser([][]interface{}{})
-			}
-
-		}
-
-		//has "ro roles", need init mo_role_grant (assume empty)
-		sql := getSqlForGetAllStuffRoleGrantFormat()
-		mrs := newMrsForGetAllStuffRoleGrant([][]interface{}{})
-
-		bh.sql2result[sql] = mrs
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				if toId < 2 { //roles
-					toId = toId + len(stmt.Roles)
-					sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckRoleGrant([][]interface{}{})
-					bh.sql2result[sql] = mrs
-
-					sql = getSqlForCheckUserGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckUserGrant([][]interface{}{})
-					bh.sql2result[sql] = mrs
-				} else { //users
-					sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckRoleGrant([][]interface{}{})
-					bh.sql2result[sql] = mrs
-
-					sql = getSqlForCheckUserGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckUserGrant([][]interface{}{})
-					bh.sql2result[sql] = mrs
+	roles := []string{"r1", "r2", "r3"}
+	roleTargets := []string{"r4", "r5", "r6"}
+	userTargets := []string{"u4", "u5", "u6"}
+	chain := [][]interface{}{{0, 1, true}, {1, 2, true}, {3, 4, true}}
+	for _, tc := range []struct {
+		name                     string
+		from, toRoles, toUsers   []string
+		grants                   [][]interface{}
+		grantOption              bool
+		missingRole, missingUser bool
+		wantErr                  bool
+	}{
+		{name: "roles", from: roles, toRoles: roleTargets},
+		{name: "users", from: roles, toUsers: userTargets},
+		{name: "mixed", from: roles, toRoles: []string{"u4", "u5"}, toUsers: []string{"u6"}},
+		{name: "insert", from: roles, toRoles: []string{"u4", "u5"}, toUsers: []string{"u6"}, grants: chain},
+		{name: "update", from: roles, toRoles: []string{"u4", "u5"}, toUsers: []string{"u6"}, grants: chain, grantOption: true},
+		{name: "direct cycle", from: []string{"r1"}, toRoles: []string{"r1"}, wantErr: true},
+		{name: "indirect cycle", from: roles, toRoles: []string{"r4", "r5"}, toUsers: []string{"u6"},
+			grants: [][]interface{}{{1, 0, true}, {2, 1, true}, {3, 2, true}, {4, 2, true}}, grantOption: true, wantErr: true},
+		{name: "missing role", from: roles, toRoles: roleTargets, missingRole: true, wantErr: true},
+		{name: "missing user", from: roles, toUsers: userTargets, missingUser: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh, reset := stubBackgroundExec()
+			defer reset()
+			ses := newSes(gomock.NewController(t))
+			defer ses.Close()
+			bh.mockTransaction()
+			stmt := &tree.GrantRole{GrantOption: tc.grantOption}
+			for i, name := range tc.from {
+				stmt.Roles = append(stmt.Roles, &tree.Role{UserName: name})
+				var rows [][]interface{}
+				if !tc.missingRole {
+					rows = [][]interface{}{{i}}
 				}
-
+				bh.mockRoleLookup(t, name, rows)
 			}
-		}
-
-		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("grant role to role+user 2 (insert) succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "u4"},
-				{Username: "u5"},
-				{Username: "u6"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to 2 roles,
-		//init to 1 users
-		for i, user := range stmt.Users {
-			if i < 2 { //roles
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{
-					{i + len(stmt.Roles)},
-				})
-
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-				mrs = newMrsForPasswordOfUser([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			} else { //users
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{})
-
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-				mrs = newMrsForPasswordOfUser([][]interface{}{
-					{i, "111", i},
-				})
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForRoleOfUser(context.TODO(), int64(i), moAdminRoleName)
-				bh.sql2result[sql] = newMrsForRoleOfUser([][]interface{}{})
+			for i, name := range tc.toRoles {
+				stmt.Users = append(stmt.Users, &tree.User{Username: name})
+				bh.mockRoleLookup(t, name, [][]interface{}{{i + len(tc.from)}})
+				if len(tc.toUsers) > 0 {
+					bh.mockUserLookup(t, name, nil)
+				}
 			}
-
-		}
-
-		//has "ro roles", need init mo_role_grant (assume empty)
-		sql := getSqlForGetAllStuffRoleGrantFormat()
-		mrs := newMrsForGetAllStuffRoleGrant([][]interface{}{
-			{0, 1, true},
-			{1, 2, true},
-			{3, 4, true},
+			for _, name := range tc.toUsers {
+				id := len(stmt.Users)
+				stmt.Users = append(stmt.Users, &tree.User{Username: name})
+				bh.mockRoleLookup(t, name, nil)
+				var rows [][]interface{}
+				if !tc.missingUser {
+					rows = [][]interface{}{{id, "111", id}}
+					sql, err := getSqlForRoleOfUser(context.TODO(), int64(id), moAdminRoleName)
+					require.NoError(t, err)
+					bh.sql2result[sql] = newMrsForRoleOfUser(nil)
+				}
+				bh.mockUserLookup(t, name, rows)
+			}
+			bh.sql2result[getSqlForGetAllStuffRoleGrantFormat()] = newMrsForGetAllStuffRoleGrant(tc.grants)
+			for from := range stmt.Roles {
+				for i := range stmt.Users {
+					to := i
+					isRole := i < len(tc.toRoles)
+					if isRole {
+						to += len(stmt.Roles)
+					}
+					var rows [][]interface{}
+					if tc.grantOption {
+						rows = [][]interface{}{{from, to, false}}
+					}
+					if isRole {
+						sql := getSqlForCheckRoleGrant(int64(from), int64(to))
+						bh.sql2result[sql] = newMrsForCheckRoleGrant(rows)
+					} else {
+						sql := getSqlForCheckUserGrant(int64(from), int64(to))
+						bh.sql2result[sql] = newMrsForCheckUserGrant(rows)
+					}
+				}
+			}
+			err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
 		})
-
-		bh.sql2result[sql] = mrs
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				if toId < 2 { //roles
-					toId = toId + len(stmt.Roles)
-					sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckRoleGrant([][]interface{}{})
-					bh.sql2result[sql] = mrs
-
-					sql = getSqlForCheckUserGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckUserGrant([][]interface{}{})
-					bh.sql2result[sql] = mrs
-				} else { //users
-					sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckRoleGrant([][]interface{}{})
-					bh.sql2result[sql] = mrs
-
-					sql = getSqlForCheckUserGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckUserGrant([][]interface{}{})
-					bh.sql2result[sql] = mrs
-				}
-			}
-		}
-
-		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("grant role to role+user 3 (update) succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "u4"},
-				{Username: "u5"},
-				{Username: "u6"},
-			},
-			GrantOption: true,
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to 2 roles,
-		//init to 1 users
-		for i, user := range stmt.Users {
-			if i < 2 { //roles
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{
-					{i + len(stmt.Roles)},
-				})
-
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-				mrs = newMrsForPasswordOfUser([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			} else { //users
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{})
-
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-				mrs = newMrsForPasswordOfUser([][]interface{}{
-					{i, "111", i},
-				})
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForRoleOfUser(context.TODO(), int64(i), moAdminRoleName)
-				bh.sql2result[sql] = newMrsForRoleOfUser([][]interface{}{})
-			}
-
-		}
-
-		//has "ro roles", need init mo_role_grant (assume empty)
-		sql := getSqlForGetAllStuffRoleGrantFormat()
-		mrs := newMrsForGetAllStuffRoleGrant([][]interface{}{
-			{0, 1, true},
-			{1, 2, true},
-			{3, 4, true},
-		})
-
-		bh.sql2result[sql] = mrs
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				if toId < 2 { //roles
-					toId = toId + len(stmt.Roles)
-					sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckRoleGrant([][]interface{}{
-						{fromId, toId, false},
-					})
-					bh.sql2result[sql] = mrs
-
-					//sql = getSqlForCheckUserGrant(int64(fromId), int64(toId))
-					//mrs = newMrsForCheckUserGrant([][]interface{}{})
-					//bh.sql2result[sql] = mrs
-				} else { //users
-					//sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-					//mrs = newMrsForCheckRoleGrant([][]interface{}{})
-					//bh.sql2result[sql] = mrs
-
-					sql = getSqlForCheckUserGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckUserGrant([][]interface{}{
-						{fromId, toId, false},
-					})
-					bh.sql2result[sql] = mrs
-				}
-
-			}
-		}
-
-		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("grant role to role fail direct loop", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-			},
-			Users: []*tree.User{
-				{Username: "r1"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to roles
-		for i, user := range stmt.Users {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i + len(stmt.Roles)},
-			})
-
-			bh.sql2result[sql] = mrs
-		}
-
-		//has "ro roles", need init mo_role_grant (assume empty)
-		sql := getSqlForGetAllStuffRoleGrantFormat()
-		mrs := newMrsForGetAllStuffRoleGrant([][]interface{}{})
-
-		bh.sql2result[sql] = mrs
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				toId = toId + len(stmt.Roles)
-				sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-				mrs = newMrsForCheckRoleGrant([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			}
-		}
-
-		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeError)
-	})
-
-	convey.Convey("grant role to role+user fail indirect loop", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "r4"},
-				{Username: "r5"},
-				{Username: "u6"},
-			},
-			GrantOption: true,
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to 2 roles,
-		//init to 1 users
-		for i, user := range stmt.Users {
-			if i < 2 { //roles
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{
-					{i + len(stmt.Roles)},
-				})
-
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-				mrs = newMrsForPasswordOfUser([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			} else { //users
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{})
-
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-				mrs = newMrsForPasswordOfUser([][]interface{}{
-					{i, "111", i},
-				})
-				bh.sql2result[sql] = mrs
-
-				sql, _ = getSqlForRoleOfUser(context.TODO(), int64(i), moAdminRoleName)
-				bh.sql2result[sql] = newMrsForRoleOfUser([][]interface{}{})
-			}
-
-		}
-
-		//has "ro roles", need init mo_role_grant (assume empty)
-		sql := getSqlForGetAllStuffRoleGrantFormat()
-		mrs := newMrsForGetAllStuffRoleGrant([][]interface{}{
-			{1, 0, true},
-			{2, 1, true},
-			{3, 2, true},
-			{4, 2, true},
-		})
-
-		bh.sql2result[sql] = mrs
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				if toId < 2 { //roles
-					toId = toId + len(stmt.Roles)
-					sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckRoleGrant([][]interface{}{
-						{fromId, toId, false},
-					})
-					bh.sql2result[sql] = mrs
-
-					//sql = getSqlForCheckUserGrant(int64(fromId), int64(toId))
-					//mrs = newMrsForCheckUserGrant([][]interface{}{})
-					//bh.sql2result[sql] = mrs
-				} else { //users
-					//sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-					//mrs = newMrsForCheckRoleGrant([][]interface{}{})
-					//bh.sql2result[sql] = mrs
-
-					sql = getSqlForCheckUserGrant(int64(fromId), int64(toId))
-					mrs = newMrsForCheckUserGrant([][]interface{}{
-						{fromId, toId, false},
-					})
-					bh.sql2result[sql] = mrs
-				}
-
-			}
-		}
-
-		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeError)
-	})
-
-	convey.Convey("grant role to role fail no role", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "r4"},
-				{Username: "r5"},
-				{Username: "r6"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for _, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to roles
-		for i, user := range stmt.Users {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i + len(stmt.Roles)},
-			})
-
-			bh.sql2result[sql] = mrs
-		}
-
-		//has "ro roles", need init mo_role_grant (assume empty)
-		sql := getSqlForGetAllStuffRoleGrantFormat()
-		mrs := newMrsForGetAllStuffRoleGrant([][]interface{}{})
-
-		bh.sql2result[sql] = mrs
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				toId = toId + len(stmt.Roles)
-				sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-				mrs = newMrsForCheckRoleGrant([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			}
-		}
-
-		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeError)
-	})
-
-	convey.Convey("grant role to user fail no user", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "u4"},
-				{Username: "u5"},
-				{Username: "u6"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to empty roles,
-		//init to users
-		for _, user := range stmt.Users {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{})
-
-			bh.sql2result[sql] = mrs
-
-			sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-			mrs = newMrsForPasswordOfUser([][]interface{}{})
-			bh.sql2result[sql] = mrs
-		}
-
-		//has "ro roles", need init mo_role_grant (assume empty)
-		sql := getSqlForGetAllStuffRoleGrantFormat()
-		mrs := newMrsForGetAllStuffRoleGrant([][]interface{}{})
-
-		bh.sql2result[sql] = mrs
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				sql = getSqlForCheckRoleGrant(int64(fromId), int64(toId))
-				mrs = newMrsForCheckRoleGrant([][]interface{}{})
-				bh.sql2result[sql] = mrs
-
-				sql = getSqlForCheckUserGrant(int64(fromId), int64(toId))
-				mrs = newMrsForCheckUserGrant([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			}
-		}
-
-		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeError)
-	})
+	}
 }
 
 func Test_doRevokeRole(t *testing.T) {
-	convey.Convey("revoke role from role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.RevokeRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "r4"},
-				{Username: "r5"},
-				{Username: "r6"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to roles
-		for i, user := range stmt.Users {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i + len(stmt.Roles)},
-			})
-
-			bh.sql2result[sql] = mrs
-		}
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				toId = toId + len(stmt.Roles)
-				sql := getSqlForDeleteRoleGrant(int64(fromId), int64(toId))
-				bh.sql2result[sql] = nil
+	roles := []string{"r4", "r5", "r6"}
+	for _, tc := range []struct {
+		name            string
+		targets         []string
+		users, ifExists bool
+		missing         string
+		invalidLookup   bool
+		wantErr         string
+	}{
+		{name: "roles", targets: roles},
+		{name: "roles with if exists", targets: roles, ifExists: true},
+		{name: "missing role", targets: roles, missing: "r1", wantErr: "there is no role r1"},
+		{name: "invalid role lookup", targets: []string{"u1", "u2", "u3"}, users: true, missing: "u2",
+			invalidLookup: true, wantErr: "it is not the type of result set"},
+		{name: "missing user", targets: []string{"u1", "u2", "u3"}, users: true, missing: "u2", wantErr: "there is no role or user u2"},
+		{name: "users", targets: []string{"u4", "u5", "u6"}, users: true},
+		// IF EXISTS applies to the grantee after FROM. The granted role must exist.
+		{name: "missing role with if exists", targets: roles, missing: "r1", ifExists: true, wantErr: "there is no role r1"},
+		{name: "missing user with if exists", targets: []string{"u1", "u2", "u3"}, users: true, missing: "u2", ifExists: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh, reset := stubBackgroundExec()
+			defer reset()
+			ses := newSes(gomock.NewController(t))
+			defer ses.Close()
+			bh.mockTransaction()
+			stmt := &tree.RevokeRole{IfExists: tc.ifExists}
+			for id, name := range []string{"r1", "r2", "r3"} {
+				stmt.Roles = append(stmt.Roles, &tree.Role{UserName: name})
+				var rows [][]interface{}
+				if tc.missing != name {
+					rows = [][]interface{}{{id}}
+				}
+				bh.mockRoleLookup(t, name, rows)
 			}
-		}
-
-		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("revoke role from role succ (if exists = true, miss role before FROM)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.RevokeRole{
-			IfExists: true,
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "r4"},
-				{Username: "r5"},
-				{Username: "r6"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		var mrs *MysqlResultSet
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs = newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to roles
-		for i, user := range stmt.Users {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i + len(stmt.Roles)},
-			})
-
-			bh.sql2result[sql] = mrs
-		}
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				toId = toId + len(stmt.Roles)
-				sql := getSqlForDeleteRoleGrant(int64(fromId), int64(toId))
-				bh.sql2result[sql] = nil
+			for i, name := range tc.targets {
+				stmt.Users = append(stmt.Users, &tree.User{Username: name})
+				id := i + len(stmt.Roles)
+				if !tc.users {
+					bh.mockRoleLookup(t, name, [][]interface{}{{id}})
+					continue
+				}
+				if !tc.invalidLookup {
+					bh.mockRoleLookup(t, name, nil)
+					id = i
+				}
+				var rows [][]interface{}
+				if tc.missing != name {
+					rows = [][]interface{}{{id}}
+				}
+				bh.mockUserLookup(t, name, rows)
 			}
-		}
-
-		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("revoke role from role fail (if exists = false,miss role before FROM)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.RevokeRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "r4"},
-				{Username: "r5"},
-				{Username: "r6"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		var mrs *MysqlResultSet
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			if i == 0 {
-				mrs = newMrsForRoleIdOfRole([][]interface{}{})
+			err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
 			} else {
-				mrs = newMrsForRoleIdOfRole([][]interface{}{
-					{i},
-				})
+				require.NoError(t, err)
 			}
-
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to roles
-		for i, user := range stmt.Users {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i + len(stmt.Roles)},
-			})
-
-			bh.sql2result[sql] = mrs
-		}
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				toId = toId + len(stmt.Roles)
-				sql := getSqlForDeleteRoleGrant(int64(fromId), int64(toId))
-				bh.sql2result[sql] = nil
-			}
-		}
-
-		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeError)
-	})
-
-	convey.Convey("revoke role from user fail (if exists = false,miss role after FROM)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.RevokeRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "u1"},
-				{Username: "u2"},
-				{Username: "u3"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		var mrs *MysqlResultSet
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs = newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to roles
-		for i, user := range stmt.Users {
-			//sql := sql, _ := getSqlForRoleIdOfRole(context.TODO(),user.Username)
-			//mrs = newMrsForRoleIdOfRole([][]interface{}{})
-
-			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
-			//miss u2
-			if i == 1 {
-				mrs = newMrsForPasswordOfUser([][]interface{}{})
-			} else {
-				mrs = newMrsForPasswordOfUser([][]interface{}{
-					{i + len(stmt.Roles)},
-				})
-			}
-
-			bh.sql2result[sql] = mrs
-		}
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				toId = toId + len(stmt.Roles)
-				sql := getSqlForDeleteUserGrant(int64(fromId), int64(toId))
-				bh.sql2result[sql] = nil
-			}
-		}
-
-		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeError)
-	})
-
-	convey.Convey("revoke role from user succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.RevokeRole{
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-				{UserName: "r2"},
-				{UserName: "r3"},
-			},
-			Users: []*tree.User{
-				{Username: "u4"},
-				{Username: "u5"},
-				{Username: "u6"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		//init to roles
-		for i, user := range stmt.Users {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), user.Username)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{})
-
-			bh.sql2result[sql] = mrs
-
-			sql, _ = getSqlForPasswordOfUser(context.TODO(), user.Username)
-			mrs = newMrsForPasswordOfUser([][]interface{}{
-				{i},
-			})
-
-			bh.sql2result[sql] = mrs
-		}
-
-		//loop on from ... to
-		for fromId := range stmt.Roles {
-			for toId := range stmt.Users {
-				toId = toId + len(stmt.Roles)
-				sql := getSqlForDeleteRoleGrant(int64(fromId), int64(toId))
-				bh.sql2result[sql] = nil
-			}
-		}
-
-		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-	})
+		})
+	}
 }
 
 func TestDirectTableGrantTargets(t *testing.T) {
 	ctx := t.Context()
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	name := &tree.Role{UserName: "reporting"}
 	roleSQL, err := getSqlForRoleIdOfRole(ctx, name.UserName)
 	require.NoError(t, err)
@@ -8401,8 +4882,7 @@ func TestDirectTableGrantTargets(t *testing.T) {
 func TestDirectTableGrantUnsupportedOptions(t *testing.T) {
 	ses := newSes(gomock.NewController(t))
 	ctx := ses.GetTxnHandler().GetTxnCtx()
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result["select user_id from mo_catalog.mo_user where user_name = 'reader' and user_host = 'localhost'"] = newMrsForRoleIdOfRole([][]interface{}{{7}})
 	host := "localhost"
 	grant := &tree.GrantPrivilege{
@@ -8419,915 +4899,96 @@ func TestDirectTableGrantUnsupportedOptions(t *testing.T) {
 	require.ErrorContains(t, doRevokePrivilege(ctx, ses, revoke, bh), "column-level direct user revokes")
 }
 
-func Test_doGrantPrivilege(t *testing.T) {
-	convey.Convey("grant account, role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_CREATE_DATABASE},
-			},
-			ObjType: tree.OBJECT_TYPE_ACCOUNT,
-			Level:   &tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR},
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-			},
+func testPrivilegeChanges(t *testing.T,
+	run func(context.Context, FeSession, *tree.GrantPrivilege, BackgroundExec) error,
+) {
+	t.Helper()
+	relationLevels := func(name string) []tree.PrivilegeLevel {
+		return []tree.PrivilegeLevel{
+			{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR},
+			{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR},
+			{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR, DbName: "d"},
+			{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "d", TabName: name},
+			{Level: tree.PRIVILEGE_LEVEL_TYPE_TABLE, TabName: name},
 		}
+	}
+	for _, tc := range []struct {
+		name      string
+		object    tree.ObjectType
+		privilege tree.PrivilegeType
+		levels    []tree.PrivilegeLevel
+	}{
+		{"account", tree.OBJECT_TYPE_ACCOUNT, tree.PRIVILEGE_TYPE_STATIC_CREATE_DATABASE, []tree.PrivilegeLevel{{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR}}},
+		{"database", tree.OBJECT_TYPE_DATABASE, tree.PRIVILEGE_TYPE_STATIC_SHOW_TABLES, []tree.PrivilegeLevel{
+			{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR},
+			{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR},
+			{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE, DbName: "d"},
+			{Level: tree.PRIVILEGE_LEVEL_TYPE_TABLE, TabName: "d"},
+		}},
+		{"table", tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_TYPE_STATIC_SELECT, relationLevels("t")},
+		{"view", tree.OBJECT_TYPE_VIEW, tree.PRIVILEGE_TYPE_STATIC_SELECT, relationLevels("v")},
+	} {
+		for _, level := range tc.levels {
+			t.Run(fmt.Sprintf("%s/%v", tc.name, level.Level), func(t *testing.T) {
+				bh, reset := stubBackgroundExec()
+				defer reset()
+				ses := newSes(gomock.NewController(t))
+				defer ses.Close()
+				bh.mockTransaction()
 
-		ses := newSes(ctrl)
+				bh.mockRoleLookup(t, "r1", [][]interface{}{{0}})
+				ctx := t.Context()
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
+				isRelation := tc.object == tree.OBJECT_TYPE_TABLE || tc.object == tree.OBJECT_TYPE_VIEW
+				if isRelation {
+					ctx = defines.AttachAccountId(ctx, sysAccountID)
+					ses.SetDatabaseName("d")
+				}
+				switch {
+				case isRelation && level.TabName != "":
+					lookup := getSqlForCheckDatabaseTable
+					if tc.object == tree.OBJECT_TYPE_VIEW {
+						lookup = getSqlForCheckDatabaseView
+					}
+					sql, err := lookup(ctx, "d", level.TabName)
+					require.NoError(t, err)
+					bh.sql2result[sql] = newMrsForCheckDatabaseTable([][]interface{}{{0}})
+				case isRelation && level.Level != tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
+					tc.object == tree.OBJECT_TYPE_DATABASE && (level.DbName != "" || level.TabName != ""):
+					sql, err := getSqlForCheckDatabase(ctx, "d")
+					require.NoError(t, err)
+					bh.sql2result[sql] = newMrsForCheckDatabase([][]interface{}{{0}})
+				}
+				obj, err := convertAstObjectTypeToObjectType(ctx, tc.object)
+				require.NoError(t, err)
+				id := int64(objectIDAll)
+				if tc.object != tree.OBJECT_TYPE_ACCOUNT {
+					_, id, err = checkPrivilegeObjectTypeAndPrivilegeLevel(ctx, ses, bh, tc.object, level)
+					require.NoError(t, err)
+				}
+				priv, err := convertAstPrivilegeTypeToPrivilegeType(ctx, tc.privilege, tc.object)
+				require.NoError(t, err)
+				sql := getSqlForCheckRoleHasPrivilege(0, obj, id, int64(priv))
+				bh.sql2result[sql] = newMrsForCheckRoleHasPrivilege(nil)
+				stmt := &tree.GrantPrivilege{
+					Privileges: []*tree.Privilege{{Type: tc.privilege}},
+					ObjType:    tc.object, Level: &level, Roles: []*tree.Role{{UserName: "r1"}},
+				}
+				require.NoError(t, run(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, bh))
 			})
-			bh.sql2result[sql] = mrs
 		}
+	}
+}
 
-		for _, p := range stmt.Privileges {
-			privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), p.Type, tree.OBJECT_TYPE_ACCOUNT)
-			convey.So(err, convey.ShouldBeNil)
-			for j := range stmt.Roles {
-				sql := getSqlForCheckRoleHasPrivilege(int64(j), objectTypeAccount, objectIDAll, int64(privType))
-				mrs := newMrsForCheckRoleHasPrivilege([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			}
-		}
-
-		err := doGrantPrivilege(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, bh)
-		convey.So(err, convey.ShouldBeNil)
-	})
-	convey.Convey("grant database, role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmts := []*tree.GrantPrivilege{
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SHOW_TABLES},
-				},
-				ObjType: tree.OBJECT_TYPE_DATABASE,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SHOW_TABLES},
-				},
-				ObjType: tree.OBJECT_TYPE_DATABASE,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SHOW_TABLES},
-				},
-				ObjType: tree.OBJECT_TYPE_DATABASE,
-				Level: &tree.PrivilegeLevel{
-					Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE,
-					DbName: "d",
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SHOW_TABLES},
-				},
-				ObjType: tree.OBJECT_TYPE_DATABASE,
-				Level: &tree.PrivilegeLevel{
-					Level:   tree.PRIVILEGE_LEVEL_TYPE_TABLE,
-					TabName: "d",
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-		}
-
-		for _, stmt := range stmts {
-
-			ses := newSes(ctrl)
-
-			//no result set
-			bh.sql2result["begin;"] = nil
-			bh.sql2result["commit;"] = nil
-			bh.sql2result["rollback;"] = nil
-
-			//init from roles
-			for i, role := range stmt.Roles {
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{
-					{i},
-				})
-				bh.sql2result[sql] = mrs
-			}
-
-			objType, err := convertAstObjectTypeToObjectType(context.TODO(), stmt.ObjType)
-			convey.So(err, convey.ShouldBeNil)
-
-			if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE {
-				sql, _ := getSqlForCheckDatabase(context.TODO(), stmt.Level.DbName)
-				mrs := newMrsForCheckDatabase([][]interface{}{
-					{0},
-				})
-				bh.sql2result[sql] = mrs
-			} else if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_TABLE {
-				sql, _ := getSqlForCheckDatabase(context.TODO(), stmt.Level.TabName)
-				mrs := newMrsForCheckDatabase([][]interface{}{
-					{0},
-				})
-				bh.sql2result[sql] = mrs
-			}
-
-			_, objId, err := checkPrivilegeObjectTypeAndPrivilegeLevel(context.TODO(), ses, bh, stmt.ObjType, *stmt.Level)
-			convey.So(err, convey.ShouldBeNil)
-
-			for _, p := range stmt.Privileges {
-				privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), p.Type, stmt.ObjType)
-				convey.So(err, convey.ShouldBeNil)
-				for j := range stmt.Roles {
-					sql := getSqlForCheckRoleHasPrivilege(int64(j), objType, objId, int64(privType))
-					mrs := newMrsForCheckRoleHasPrivilege([][]interface{}{})
-					bh.sql2result[sql] = mrs
-				}
-			}
-
-			err = doGrantPrivilege(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, bh)
-			convey.So(err, convey.ShouldBeNil)
-		}
-	})
-	convey.Convey("grant table, role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		dbName := "d"
-		tableName := "t"
-		stmts := []*tree.GrantPrivilege{
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_TABLE,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_TABLE,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_TABLE,
-				Level: &tree.PrivilegeLevel{
-					Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR,
-					DbName: dbName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_TABLE,
-				Level: &tree.PrivilegeLevel{
-					Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-					DbName:  dbName,
-					TabName: tableName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_TABLE,
-				Level: &tree.PrivilegeLevel{
-					Level:   tree.PRIVILEGE_LEVEL_TYPE_TABLE,
-					TabName: tableName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-		}
-
-		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-
-		for _, stmt := range stmts {
-
-			ses := newSes(ctrl)
-			ses.SetDatabaseName("d")
-
-			//no result set
-			bh.sql2result["begin;"] = nil
-			bh.sql2result["commit;"] = nil
-			bh.sql2result["rollback;"] = nil
-
-			//init from roles
-			for i, role := range stmt.Roles {
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{
-					{i},
-				})
-				bh.sql2result[sql] = mrs
-			}
-
-			objType, err := convertAstObjectTypeToObjectType(context.TODO(), stmt.ObjType)
-			convey.So(err, convey.ShouldBeNil)
-
-			if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_STAR ||
-				stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR {
-				sql, _ := getSqlForCheckDatabase(context.TODO(), dbName)
-				mrs := newMrsForCheckDatabase([][]interface{}{
-					{0},
-				})
-				bh.sql2result[sql] = mrs
-			} else if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_TABLE ||
-				stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE {
-				if stmt.ObjType == tree.OBJECT_TYPE_VIEW {
-					sql, _ := getSqlForCheckDatabaseView(ctx, dbName, tableName)
-					mrs := newMrsForCheckDatabaseTable([][]interface{}{
-						{0},
-					})
-					bh.sql2result[sql] = mrs
-				} else {
-					sql, _ := getSqlForCheckDatabaseTable(ctx, dbName, tableName)
-					mrs := newMrsForCheckDatabaseTable([][]interface{}{
-						{0},
-					})
-					bh.sql2result[sql] = mrs
-				}
-			}
-
-			_, objId, err := checkPrivilegeObjectTypeAndPrivilegeLevel(ctx, ses, bh, stmt.ObjType, *stmt.Level)
-			convey.So(err, convey.ShouldBeNil)
-
-			for _, p := range stmt.Privileges {
-				privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), p.Type, stmt.ObjType)
-				convey.So(err, convey.ShouldBeNil)
-				for j := range stmt.Roles {
-					sql := getSqlForCheckRoleHasPrivilege(int64(j), objType, objId, int64(privType))
-					mrs := newMrsForCheckRoleHasPrivilege([][]interface{}{})
-					bh.sql2result[sql] = mrs
-				}
-			}
-
-			err = doGrantPrivilege(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, bh)
-			convey.So(err, convey.ShouldBeNil)
-		}
-	})
-	convey.Convey("grant view, role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		dbName := "d"
-		tableName := "v"
-		stmts := []*tree.GrantPrivilege{
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_VIEW,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_VIEW,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_VIEW,
-				Level: &tree.PrivilegeLevel{
-					Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR,
-					DbName: dbName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_VIEW,
-				Level: &tree.PrivilegeLevel{
-					Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-					DbName:  dbName,
-					TabName: tableName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_VIEW,
-				Level: &tree.PrivilegeLevel{
-					Level:   tree.PRIVILEGE_LEVEL_TYPE_TABLE,
-					TabName: tableName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-		}
-
-		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-
-		for _, stmt := range stmts {
-
-			ses := newSes(ctrl)
-			ses.SetDatabaseName("d")
-
-			//no result set
-			bh.sql2result["begin;"] = nil
-			bh.sql2result["commit;"] = nil
-			bh.sql2result["rollback;"] = nil
-
-			//init from roles
-			for i, role := range stmt.Roles {
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{
-					{i},
-				})
-				bh.sql2result[sql] = mrs
-			}
-
-			objType, err := convertAstObjectTypeToObjectType(context.TODO(), stmt.ObjType)
-			convey.So(err, convey.ShouldBeNil)
-
-			if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_STAR ||
-				stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR {
-				sql, _ := getSqlForCheckDatabase(context.TODO(), dbName)
-				mrs := newMrsForCheckDatabase([][]interface{}{
-					{0},
-				})
-				bh.sql2result[sql] = mrs
-			} else if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_TABLE ||
-				stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE {
-				if stmt.ObjType == tree.OBJECT_TYPE_VIEW {
-					sql, _ := getSqlForCheckDatabaseView(ctx, dbName, tableName)
-					mrs := newMrsForCheckDatabaseTable([][]interface{}{
-						{0},
-					})
-					bh.sql2result[sql] = mrs
-				} else {
-					sql, _ := getSqlForCheckDatabaseTable(ctx, dbName, tableName)
-					mrs := newMrsForCheckDatabaseTable([][]interface{}{
-						{0},
-					})
-					bh.sql2result[sql] = mrs
-				}
-			}
-
-			_, objId, err := checkPrivilegeObjectTypeAndPrivilegeLevel(ctx, ses, bh, stmt.ObjType, *stmt.Level)
-			convey.So(err, convey.ShouldBeNil)
-
-			for _, p := range stmt.Privileges {
-				privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), p.Type, stmt.ObjType)
-				convey.So(err, convey.ShouldBeNil)
-				for j := range stmt.Roles {
-					sql := getSqlForCheckRoleHasPrivilege(int64(j), objType, objId, int64(privType))
-					mrs := newMrsForCheckRoleHasPrivilege([][]interface{}{})
-					bh.sql2result[sql] = mrs
-				}
-			}
-
-			err = doGrantPrivilege(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, bh)
-			convey.So(err, convey.ShouldBeNil)
-		}
-	})
+func Test_doGrantPrivilege(t *testing.T) {
+	testPrivilegeChanges(t, doGrantPrivilege)
 }
 
 func Test_doRevokePrivilege(t *testing.T) {
-	convey.Convey("revoke account, role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmt := &tree.RevokePrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_CREATE_DATABASE},
-			},
-			ObjType: tree.OBJECT_TYPE_ACCOUNT,
-			Level:   &tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_STAR},
-			Roles: []*tree.Role{
-				{UserName: "r1"},
-			},
-		}
-
-		ses := newSes(ctrl)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		//init from roles
-		for i, role := range stmt.Roles {
-			sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-			mrs := newMrsForRoleIdOfRole([][]interface{}{
-				{i},
-			})
-			bh.sql2result[sql] = mrs
-		}
-
-		for _, p := range stmt.Privileges {
-			privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), p.Type, tree.OBJECT_TYPE_ACCOUNT)
-			convey.So(err, convey.ShouldBeNil)
-			for j := range stmt.Roles {
-				sql := getSqlForCheckRoleHasPrivilege(int64(j), objectTypeAccount, objectIDAll, int64(privType))
-				mrs := newMrsForCheckRoleHasPrivilege([][]interface{}{})
-				bh.sql2result[sql] = mrs
-			}
-		}
-
-		err := doRevokePrivilege(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, bh)
-		convey.So(err, convey.ShouldBeNil)
-	})
-	convey.Convey("revoke database, role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		stmts := []*tree.RevokePrivilege{
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SHOW_TABLES},
-				},
-				ObjType: tree.OBJECT_TYPE_DATABASE,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SHOW_TABLES},
-				},
-				ObjType: tree.OBJECT_TYPE_DATABASE,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SHOW_TABLES},
-				},
-				ObjType: tree.OBJECT_TYPE_DATABASE,
-				Level: &tree.PrivilegeLevel{
-					Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE,
-					DbName: "d",
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SHOW_TABLES},
-				},
-				ObjType: tree.OBJECT_TYPE_DATABASE,
-				Level: &tree.PrivilegeLevel{
-					Level:   tree.PRIVILEGE_LEVEL_TYPE_TABLE,
-					TabName: "d",
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-		}
-
-		for _, stmt := range stmts {
-
-			ses := newSes(ctrl)
-
-			//no result set
-			bh.sql2result["begin;"] = nil
-			bh.sql2result["commit;"] = nil
-			bh.sql2result["rollback;"] = nil
-
-			//init from roles
-			for i, role := range stmt.Roles {
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{
-					{i},
-				})
-				bh.sql2result[sql] = mrs
-			}
-
-			objType, err := convertAstObjectTypeToObjectType(context.TODO(), stmt.ObjType)
-			convey.So(err, convey.ShouldBeNil)
-
-			if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE {
-				sql, _ := getSqlForCheckDatabase(context.TODO(), stmt.Level.DbName)
-				mrs := newMrsForCheckDatabase([][]interface{}{
-					{0},
-				})
-				bh.sql2result[sql] = mrs
-			} else if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_TABLE {
-				sql, _ := getSqlForCheckDatabase(context.TODO(), stmt.Level.TabName)
-				mrs := newMrsForCheckDatabase([][]interface{}{
-					{0},
-				})
-				bh.sql2result[sql] = mrs
-			}
-
-			_, objId, err := checkPrivilegeObjectTypeAndPrivilegeLevel(context.TODO(), ses, bh, stmt.ObjType, *stmt.Level)
-			convey.So(err, convey.ShouldBeNil)
-
-			for _, p := range stmt.Privileges {
-				privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), p.Type, stmt.ObjType)
-				convey.So(err, convey.ShouldBeNil)
-				for j := range stmt.Roles {
-					sql := getSqlForCheckRoleHasPrivilege(int64(j), objType, objId, int64(privType))
-					mrs := newMrsForCheckRoleHasPrivilege([][]interface{}{})
-					bh.sql2result[sql] = mrs
-				}
-			}
-
-			err = doRevokePrivilege(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, bh)
-			convey.So(err, convey.ShouldBeNil)
-		}
-	})
-	convey.Convey("revoke table, role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		dbName := "d"
-		tableName := "t"
-		stmts := []*tree.RevokePrivilege{
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_TABLE,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_TABLE,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_TABLE,
-				Level: &tree.PrivilegeLevel{
-					Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR,
-					DbName: dbName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_TABLE,
-				Level: &tree.PrivilegeLevel{
-					Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-					DbName:  dbName,
-					TabName: tableName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_TABLE,
-				Level: &tree.PrivilegeLevel{
-					Level:   tree.PRIVILEGE_LEVEL_TYPE_TABLE,
-					TabName: tableName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-		}
-
-		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-
-		for _, stmt := range stmts {
-
-			ses := newSes(ctrl)
-			ses.SetDatabaseName("d")
-
-			//no result set
-			bh.sql2result["begin;"] = nil
-			bh.sql2result["commit;"] = nil
-			bh.sql2result["rollback;"] = nil
-
-			//init from roles
-			for i, role := range stmt.Roles {
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{
-					{i},
-				})
-				bh.sql2result[sql] = mrs
-			}
-
-			objType, err := convertAstObjectTypeToObjectType(context.TODO(), stmt.ObjType)
-			convey.So(err, convey.ShouldBeNil)
-
-			if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_STAR ||
-				stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR {
-				sql, _ := getSqlForCheckDatabase(context.TODO(), dbName)
-				mrs := newMrsForCheckDatabase([][]interface{}{
-					{0},
-				})
-				bh.sql2result[sql] = mrs
-			} else if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_TABLE ||
-				stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE {
-				if stmt.ObjType == tree.OBJECT_TYPE_VIEW {
-					sql, _ := getSqlForCheckDatabaseView(ctx, dbName, tableName)
-					mrs := newMrsForCheckDatabaseTable([][]interface{}{
-						{0},
-					})
-					bh.sql2result[sql] = mrs
-				} else {
-					sql, _ := getSqlForCheckDatabaseTable(ctx, dbName, tableName)
-					mrs := newMrsForCheckDatabaseTable([][]interface{}{
-						{0},
-					})
-					bh.sql2result[sql] = mrs
-				}
-			}
-
-			_, objId, err := checkPrivilegeObjectTypeAndPrivilegeLevel(ctx, ses, bh, stmt.ObjType, *stmt.Level)
-			convey.So(err, convey.ShouldBeNil)
-
-			for _, p := range stmt.Privileges {
-				privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), p.Type, stmt.ObjType)
-				convey.So(err, convey.ShouldBeNil)
-				for j := range stmt.Roles {
-					sql := getSqlForCheckRoleHasPrivilege(int64(j), objType, objId, int64(privType))
-					mrs := newMrsForCheckRoleHasPrivilege([][]interface{}{})
-					bh.sql2result[sql] = mrs
-				}
-			}
-
-			err = doRevokePrivilege(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, bh)
-			convey.So(err, convey.ShouldBeNil)
-		}
-	})
-	convey.Convey("revoke view, role succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		dbName := "d"
-		tableName := "v"
-		stmts := []*tree.RevokePrivilege{
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_VIEW,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_VIEW,
-				Level: &tree.PrivilegeLevel{
-					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_VIEW,
-				Level: &tree.PrivilegeLevel{
-					Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR,
-					DbName: dbName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_VIEW,
-				Level: &tree.PrivilegeLevel{
-					Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-					DbName:  dbName,
-					TabName: tableName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-			{
-				Privileges: []*tree.Privilege{
-					{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-				},
-				ObjType: tree.OBJECT_TYPE_VIEW,
-				Level: &tree.PrivilegeLevel{
-					Level:   tree.PRIVILEGE_LEVEL_TYPE_TABLE,
-					TabName: tableName,
-				},
-				Roles: []*tree.Role{
-					{UserName: "r1"},
-				},
-			},
-		}
-
-		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
-
-		for _, stmt := range stmts {
-
-			ses := newSes(ctrl)
-			ses.SetDatabaseName("d")
-
-			//no result set
-			bh.sql2result["begin;"] = nil
-			bh.sql2result["commit;"] = nil
-			bh.sql2result["rollback;"] = nil
-
-			//init from roles
-			for i, role := range stmt.Roles {
-				sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
-				mrs := newMrsForRoleIdOfRole([][]interface{}{
-					{i},
-				})
-				bh.sql2result[sql] = mrs
-			}
-
-			objType, err := convertAstObjectTypeToObjectType(context.TODO(), stmt.ObjType)
-			convey.So(err, convey.ShouldBeNil)
-
-			if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_STAR ||
-				stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR {
-				sql, _ := getSqlForCheckDatabase(context.TODO(), dbName)
-				mrs := newMrsForCheckDatabase([][]interface{}{
-					{0},
-				})
-				bh.sql2result[sql] = mrs
-			} else if stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_TABLE ||
-				stmt.Level.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE {
-				if stmt.ObjType == tree.OBJECT_TYPE_VIEW {
-					sql, _ := getSqlForCheckDatabaseView(ctx, dbName, tableName)
-					mrs := newMrsForCheckDatabaseTable([][]interface{}{
-						{0},
-					})
-					bh.sql2result[sql] = mrs
-				} else {
-					sql, _ := getSqlForCheckDatabaseTable(ctx, dbName, tableName)
-					mrs := newMrsForCheckDatabaseTable([][]interface{}{
-						{0},
-					})
-					bh.sql2result[sql] = mrs
-				}
-			}
-
-			_, objId, err := checkPrivilegeObjectTypeAndPrivilegeLevel(ctx, ses, bh, stmt.ObjType, *stmt.Level)
-			convey.So(err, convey.ShouldBeNil)
-
-			for _, p := range stmt.Privileges {
-				privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), p.Type, stmt.ObjType)
-				convey.So(err, convey.ShouldBeNil)
-				for j := range stmt.Roles {
-					sql := getSqlForCheckRoleHasPrivilege(int64(j), objType, objId, int64(privType))
-					mrs := newMrsForCheckRoleHasPrivilege([][]interface{}{})
-					bh.sql2result[sql] = mrs
-				}
-			}
-
-			err = doRevokePrivilege(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, bh)
-			convey.So(err, convey.ShouldBeNil)
-		}
+	testPrivilegeChanges(t, func(ctx context.Context, ses FeSession, grant *tree.GrantPrivilege, bh BackgroundExec) error {
+		return doRevokePrivilege(ctx, ses, &tree.RevokePrivilege{
+			Privileges: grant.Privileges, ObjType: grant.ObjType, Level: grant.Level, Roles: grant.Roles,
+		}, bh)
 	})
 }
 
@@ -9342,10 +5003,8 @@ func Test_doDropFunctionWithDB(t *testing.T) {
 
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
 
-		bh := &backgroundExecTest{}
-		bh.init()
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.DropDatabase{
 			Name: tree.Identifier("abc"),
@@ -9404,10 +5063,8 @@ func Test_doDropFunctionIfExists(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-	defer bhStub.Reset()
+	bh, reset := stubBackgroundExec()
+	defer reset()
 
 	ses := newSes(ctrl)
 	ctx := ses.GetTxnHandler().GetTxnCtx()
@@ -9457,10 +5114,8 @@ func Test_doDropFunctionIfExistsWithDifferentOverload(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 
-			bh := &backgroundExecTest{}
-			bh.init()
-			bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-			defer bhStub.Reset()
+			bh, reset := stubBackgroundExec()
+			defer reset()
 
 			ses := newSes(ctrl)
 			ctx := ses.GetTxnHandler().GetTxnCtx()
@@ -9503,11 +5158,8 @@ func Test_doDropRole(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.DropRole{
 			Roles: []*tree.Role{
@@ -9519,10 +5171,7 @@ func Test_doDropRole(t *testing.T) {
 
 		ses := newSes(ctrl)
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		//init from roles
 		for i, role := range stmt.Roles {
@@ -9547,11 +5196,8 @@ func Test_doDropRole(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.DropRole{
 			IfExists: true,
@@ -9564,10 +5210,7 @@ func Test_doDropRole(t *testing.T) {
 
 		ses := newSes(ctrl)
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		var mrs *MysqlResultSet
 		//init from roles
@@ -9598,11 +5241,8 @@ func Test_doDropRole(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.DropRole{
 			IfExists: false,
@@ -9615,10 +5255,7 @@ func Test_doDropRole(t *testing.T) {
 
 		ses := newSes(ctrl)
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		var mrs *MysqlResultSet
 		//init from roles
@@ -9652,11 +5289,8 @@ func Test_doDropUser(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.DropUser{
 			Users: []*tree.User{
@@ -9668,10 +5302,7 @@ func Test_doDropUser(t *testing.T) {
 
 		ses := newSes(ctrl)
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
@@ -9700,11 +5331,8 @@ func Test_doDropUser(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.DropUser{
 			IfExists: true,
@@ -9717,10 +5345,7 @@ func Test_doDropUser(t *testing.T) {
 
 		ses := newSes(ctrl)
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		var mrs *MysqlResultSet
 		//init from roles
@@ -9755,11 +5380,8 @@ func Test_doDropUser(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.DropUser{
 			IfExists: false,
@@ -9772,10 +5394,7 @@ func Test_doDropUser(t *testing.T) {
 
 		ses := newSes(ctrl)
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		var mrs *MysqlResultSet
 		//init from roles
@@ -9826,11 +5445,8 @@ func Test_doInterpretCall(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 		call := &tree.CallStmt{
 			Name: tree.NewProcedureName("test_if_hit_elseif_first_elseif", tree.ObjectNamePrefix{}),
 		}
@@ -9850,10 +5466,7 @@ func Test_doInterpretCall(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, err := getSqlForSpBody(ses.GetTxnHandler().GetConnCtx(), string(call.Name.Name.ObjectName), ses.GetDatabaseName())
 		convey.So(err, convey.ShouldBeNil)
@@ -9868,11 +5481,8 @@ func Test_doInterpretCall(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 		call := &tree.CallStmt{
 			Name: tree.NewProcedureName("test_if_hit_elseif_first_elseif", tree.ObjectNamePrefix{}),
 		}
@@ -9890,10 +5500,7 @@ func Test_doInterpretCall(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, err := getSqlForSpBody(ses.GetTxnHandler().GetConnCtx(), string(call.Name.Name.ObjectName), ses.GetDatabaseName())
 		convey.So(err, convey.ShouldBeNil)
@@ -9920,11 +5527,8 @@ func Test_doInterpretCall(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 		call := &tree.CallStmt{
 			Name: tree.NewProcedureName("test_if_hit_elseif_first_elseif", tree.ObjectNamePrefix{}),
 		}
@@ -9943,10 +5547,7 @@ func Test_doInterpretCall(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, err := getSqlForSpBody(ses.GetTxnHandler().GetConnCtx(), string(call.Name.Name.ObjectName), ses.GetDatabaseName())
 		convey.So(err, convey.ShouldBeNil)
@@ -10043,10 +5644,8 @@ func TestInitProcedurePersistsCreationSQLMode(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-	defer bhStub.Reset()
+	bh, reset := stubBackgroundExec()
+	defer reset()
 
 	cp := &tree.CreateProcedure{
 		Name: tree.NewProcedureName("procedure_sql_mode", tree.ObjectNamePrefix{}),
@@ -10076,10 +5675,8 @@ func TestInitProcedurePersistsDeclaredArgumentType(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-	defer bhStub.Reset()
+	bh, reset := stubBackgroundExec()
+	defer reset()
 
 	stmt, err := parsers.ParseOne(
 		context.Background(),
@@ -10118,11 +5715,8 @@ func Test_initProcedure(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 		cp := &tree.CreateProcedure{
 			Name: tree.NewProcedureName("test_if_hit_elseif_first_elseif", tree.ObjectNamePrefix{}),
 			Args: nil,
@@ -10131,10 +5725,7 @@ func Test_initProcedure(t *testing.T) {
 
 		ses := newSes(ctrl)
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		err := InitProcedure(ses.GetTxnHandler().GetConnCtx(), ses, ses.GetTenantInfo(), cp)
 		convey.So(err, convey.ShouldNotBeNil)
@@ -10144,11 +5735,8 @@ func Test_initProcedure(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 		cp := &tree.CreateProcedure{
 			Name: tree.NewProcedureName("test_if_hit_elseif_first_elseif", tree.ObjectNamePrefix{}),
 			Args: nil,
@@ -10158,10 +5746,7 @@ func Test_initProcedure(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("test_procedure")
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql := getSqlForCheckProcedureExistence(string(cp.Name.Name.ObjectName), ses.GetDatabaseName())
 		mrs := newMrsForPasswordOfUser([][]interface{}{})
@@ -10177,11 +5762,8 @@ func TestDoSwitchRoleSecondaryRoleAllInvalidatesRuleCache(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		ses := newSes(ctrl)
 		tenant := &TenantInfo{
@@ -10195,9 +5777,7 @@ func TestDoSwitchRoleSecondaryRoleAllInvalidatesRuleCache(t *testing.T) {
 		ses.SetTenantInfo(tenant)
 		ses.ruleCache = &roleRuleCache{first: map[string]string{"db1.t1": "select a from db1.t1"}}
 
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 		bh.sql2result[getSqlForAuthorizationUser(tenant)] = newMrsForRoleIdOfUserId([][]interface{}{{int64(tenant.UserID)}})
 
 		err := doSwitchRole(ses.GetTxnHandler().GetTxnCtx(), ses, &tree.SetRole{
@@ -10219,11 +5799,8 @@ func TestDoSwitchRoleSecondaryRoleAllInvalidatesRuleCache(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		ses := newSes(ctrl)
 		tenant := &TenantInfo{
@@ -10236,9 +5813,7 @@ func TestDoSwitchRoleSecondaryRoleAllInvalidatesRuleCache(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 		bh.sql2err[getSqlForAuthorizationUser(tenant)] = fmt.Errorf("identity read failed")
 
 		err := doSwitchRole(ses.GetTxnHandler().GetTxnCtx(), ses, &tree.SetRole{
@@ -10266,8 +5841,7 @@ func TestDoSwitchRoleSecondaryRoleNoneInvalidatesRuleCache(t *testing.T) {
 		}
 		tenant.SetUseSecondaryRole(true)
 		ses.SetTenantInfo(tenant)
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[getSqlForAuthorizationUser(tenant)] = newMrsForRoleIdOfUserId([][]interface{}{{int64(tenant.UserID)}})
 		stub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer stub.Reset()
@@ -10292,11 +5866,8 @@ func TestDoSwitchRolePrimaryRoleInvalidatesRuleCache(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		ses := newSes(ctrl)
 		tenant := &TenantInfo{
@@ -10312,9 +5883,7 @@ func TestDoSwitchRolePrimaryRoleInvalidatesRuleCache(t *testing.T) {
 		ses.ruleCache = &roleRuleCache{first: map[string]string{"db1.t1": "select a from db1.t1"}}
 
 		bh.sql2result[getSqlForAuthorizationUser(tenant)] = newMrsForRoleIdOfUserId([][]interface{}{{int64(tenant.UserID)}})
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		roleSQL, err := getSqlForRoleIdOfRole(context.Background(), "role2")
 		convey.So(err, convey.ShouldBeNil)
@@ -10343,16 +5912,10 @@ func TestGetSessionSysVar(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		ses := newSes(ctrl)
 
@@ -10380,13 +5943,9 @@ func TestGetSessionSysVar_MapMissFallsBackToDefault(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh, reset := stubBackgroundExec()
+		defer reset()
+		bh.mockTransaction()
 
 		ses := newSes(ctrl)
 
@@ -10410,16 +5969,10 @@ func TestSetSessionSysVar(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		ses0 := newSes(ctrl)
 		ses1 := newSes(ctrl)
@@ -10462,16 +6015,10 @@ func TestGetGlobalSysVar(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		ses := newSes(ctrl)
 
@@ -10491,16 +6038,10 @@ func TestSetGlobalSysVar(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 		sql := getSqlForGetSysVarWithAccount(sysAccountID, "autocommit")
 		mrs := newMrsForSystemVariableNameOfAccount([][]interface{}{})
 		bh.sql2result[sql] = mrs
@@ -10598,11 +6139,8 @@ func Test_doAlterUser(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterUser{
 			Users: []*tree.User{
@@ -10621,10 +6159,7 @@ func Test_doAlterUser(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
@@ -10657,11 +6192,8 @@ func Test_doAlterUser(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterUser{
 			Users: []*tree.User{
@@ -10679,10 +6211,7 @@ func Test_doAlterUser(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
@@ -10717,11 +6246,8 @@ func Test_doAlterUser(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterUser{
 			Users: []*tree.User{
@@ -10741,10 +6267,7 @@ func Test_doAlterUser(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
@@ -10771,11 +6294,8 @@ func Test_doAlterUser(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterUser{
 			Users: []*tree.User{
@@ -10792,10 +6312,7 @@ func Test_doAlterUser(t *testing.T) {
 		rm, _ := NewRoutineManager(ctx, "")
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
@@ -10840,11 +6357,8 @@ func Test_doAlterAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterAccount{
 			Name: boxExprStr("acc"),
@@ -10868,10 +6382,7 @@ func Test_doAlterAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(context.TODO(), mustUnboxExprStr(stmt.Name))
 		mrs := newMrsForCheckTenant([][]interface{}{
@@ -10895,11 +6406,8 @@ func Test_doAlterAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterAccount{
 			Name: boxExprStr("acc"),
@@ -10923,10 +6431,7 @@ func Test_doAlterAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(context.TODO(), mustUnboxExprStr(stmt.Name))
 		mrs := newMrsForCheckTenant([][]interface{}{
@@ -10950,11 +6455,8 @@ func Test_doAlterAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterAccount{
 			Name: boxExprStr("acc"),
@@ -10978,10 +6480,7 @@ func Test_doAlterAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(context.TODO(), mustUnboxExprStr(stmt.Name))
 		bh.sql2result[sql] = nil
@@ -11000,11 +6499,8 @@ func Test_doAlterAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterAccount{
 			IfExists: true,
@@ -11029,10 +6525,7 @@ func Test_doAlterAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(context.TODO(), mustUnboxExprStr(stmt.Name))
 		mrs := newMrsForCheckTenant([][]interface{}{})
@@ -11052,11 +6545,8 @@ func Test_doAlterAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterAccount{
 			IfExists: true,
@@ -11081,10 +6571,7 @@ func Test_doAlterAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(context.TODO(), mustUnboxExprStr(stmt.Name))
 		mrs := newMrsForCheckTenant([][]interface{}{
@@ -11108,11 +6595,8 @@ func Test_doAlterAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterAccount{
 			IfExists: true,
@@ -11129,10 +6613,7 @@ func Test_doAlterAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(context.TODO(), mustUnboxExprStr(stmt.Name))
 		bh.sql2result[sql] = nil
@@ -11151,11 +6632,8 @@ func Test_doAlterAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterAccount{
 			IfExists: true,
@@ -11184,10 +6662,7 @@ func Test_doAlterAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(context.TODO(), mustUnboxExprStr(stmt.Name))
 		bh.sql2result[sql] = nil
@@ -11205,11 +6680,8 @@ func Test_doAlterAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterAccount{
 			Name: boxExprStr("acc"),
@@ -11229,10 +6701,7 @@ func Test_doAlterAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(context.TODO(), mustUnboxExprStr(stmt.Name))
 		mrs := newMrsForCheckTenant([][]interface{}{
@@ -11254,11 +6723,8 @@ func Test_doAlterAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterAccount{
 			Name: boxExprStr("acc"),
@@ -11278,10 +6744,7 @@ func Test_doAlterAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(context.TODO(), mustUnboxExprStr(stmt.Name))
 		mrs := newMrsForCheckTenant([][]interface{}{
@@ -11303,11 +6766,8 @@ func Test_doAlterAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.AlterAccount{
 			Name: boxExprStr("sys"),
@@ -11327,10 +6787,7 @@ func Test_doAlterAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(context.TODO(), mustUnboxExprStr(stmt.Name))
 		bh.sql2result[sql] = nil
@@ -11347,33 +6804,11 @@ func Test_doAlterAccount(t *testing.T) {
 }
 
 func newMrsForShowTables(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col2 := &MysqlColumn{}
-	col2.SetName("table")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col2)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("table", defines.MYSQL_TYPE_VARCHAR))
 }
 
 func newMrsForShowDatabases(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col := &MysqlColumn{}
-	col.SetName("Database")
-	col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("Database", defines.MYSQL_TYPE_VARCHAR))
 }
 
 func Test_doDropAccount(t *testing.T) {
@@ -11381,11 +6816,8 @@ func Test_doDropAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.DropAccount{
 			Name: boxExprStr("acc"),
@@ -11402,10 +6834,7 @@ func Test_doDropAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(ctx, "acc")
 		mrs := newMrsForGetAllAccounts([][]interface{}{
@@ -11446,11 +6875,8 @@ func Test_doDropAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.DropAccount{
 			IfExists: true,
@@ -11467,10 +6893,7 @@ func Test_doDropAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(ctx, "acc")
 		bh.sql2result[sql] = newMrsForGetAllAccounts([][]interface{}{})
@@ -11494,11 +6917,8 @@ func Test_doDropAccount(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		bh, reset := stubBackgroundExec()
+		defer reset()
 
 		stmt := &tree.DropAccount{
 			Name: boxExprStr("acc"),
@@ -11514,10 +6934,7 @@ func Test_doDropAccount(t *testing.T) {
 		rm := newTestRoutineManager(t, ctx)
 		ses.rm = rm
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql := getAccountIdNamesSql + " for update"
 		bh.sql2result[sql] = newMrsForGetAllAccounts([][]interface{}{})
@@ -11562,9 +6979,7 @@ func Test_doDropAccount_InTransaction(t *testing.T) {
 			ses.rm = rm
 
 			// Setup SQL results
-			bh.sql2result["begin;"] = nil
-			bh.sql2result["commit;"] = nil
-			bh.sql2result["rollback;"] = nil
+			bh.mockTransaction()
 
 			sql, _ := getSqlForLockMoAccountNameFormat(ctx, "test_acc")
 			bh.sql2result[sql] = nil
@@ -11913,8 +7328,7 @@ func TestGetObjectOwnerRoleNameSkipsDeletedOwnerRole(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 
 			bh.sql2result[tc.ownerSQL] = newMrsForOwner([][]interface{}{{int64(100)}})
 			bh.sql2result[getSqlForRoleNameOfRoleId(100)] = newMrsForRoleName([][]interface{}{})
@@ -11928,8 +7342,7 @@ func TestGetObjectOwnerRoleNameSkipsDeletedOwnerRole(t *testing.T) {
 
 func TestGetObjectOwnerRoleNameReturnsExistingOwnerRole(t *testing.T) {
 	ctx := context.TODO()
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	ownerSQL := getSqlForGetOwnerOfTable("db1", "t1")
 	bh.sql2result[ownerSQL] = newMrsForOwner([][]interface{}{{int64(100)}})
@@ -12043,6 +7456,57 @@ type backgroundExecTest struct {
 	executionDatabaseTypes         []string
 }
 
+func newBackgroundExecTest() *backgroundExecTest {
+	bh := &backgroundExecTest{}
+	bh.init()
+	return bh
+}
+
+func stubBackgroundExec() (*backgroundExecTest, func()) {
+	bh := newBackgroundExecTest()
+	stub := gostub.StubFunc(&NewBackgroundExec, bh)
+	return bh, stub.Reset
+}
+
+func (bt *backgroundExecTest) mockTransaction() {
+	bt.sql2result["begin;"] = nil
+	bt.sql2result["commit;"] = nil
+	bt.sql2result["rollback;"] = nil
+}
+
+// The background executor stub is global. Restore it when the current
+// Convey block exits, before another block in the same test runs.
+type catalogTest struct {
+	ctx   context.Context
+	ses   *Session
+	bh    *backgroundExecTest
+	ctrl  *gomock.Controller
+	reset func()
+}
+
+func newCatalogTest(t *testing.T) *catalogTest {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
+	pu.SV.SetDefaultValues()
+	pu.SV.KillRountinesInterval = 0
+	setPu("", pu)
+	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
+	rm, err := NewRoutineManager(ctx, "")
+	require.NoError(t, err)
+	ses.rm = rm
+	bh, reset := stubBackgroundExec()
+	return &catalogTest{ctx: ctx, ses: ses, bh: bh, ctrl: ctrl, reset: reset}
+}
+
+func (env *catalogTest) close() {
+	defer env.ctrl.Finish()
+	defer env.ses.Close()
+	defer env.ses.rm.cancelCtx()
+	env.reset()
+}
+
 func (bt *backgroundExecTest) ExecStmt(ctx context.Context, statement tree.Statement) error {
 	//TODO implement me
 	panic("implement me")
@@ -12128,229 +7592,87 @@ func (bt *backgroundExecTest) SetRestore(b bool) {
 
 var _ BackgroundExec = &backgroundExecTest{}
 
-func newMrsForSqlForShowDatabases(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
+func testColumn(name string, typ defines.MysqlType) *MysqlColumn {
+	col := &MysqlColumn{}
+	col.SetName(name)
+	col.SetColumnType(typ)
+	return col
+}
 
-	col1 := &MysqlColumn{}
-	col1.SetName("Database")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mrs.AddColumn(col1)
-
+func testResultSet(rows [][]interface{}, columns ...Column) *MysqlResultSet {
+	mrs := &MysqlResultSet{Columns: columns}
 	for _, row := range rows {
 		mrs.AddRow(row)
 	}
-
 	return mrs
+}
+
+func newMrsForSqlForShowDatabases(rows [][]interface{}) *MysqlResultSet {
+	return testResultSet(rows, testColumn("Database", defines.MYSQL_TYPE_VARCHAR))
 }
 
 func newMrsForSqlForCheckUserHasRole(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("user_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("role_id")
-	col2.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("user_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("role_id", defines.MYSQL_TYPE_LONGLONG),
+	)
 }
 
 func newMrsForRoleIdOfRole(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("role_id", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func newMrsForRoleName(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_name")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("role_name", defines.MYSQL_TYPE_VARCHAR))
 }
 
 func newMrsForOwner(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("owner")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("owner", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func newMrsForRoleIdOfUserId(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("with_grant_option")
-	col2.SetColumnType(defines.MYSQL_TYPE_BOOL)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("role_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("with_grant_option", defines.MYSQL_TYPE_BOOL),
+	)
 }
 
 func newMrsForCheckRoleHasPrivilege(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("with_grant_option")
-	col2.SetColumnType(defines.MYSQL_TYPE_BOOL)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("role_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("with_grant_option", defines.MYSQL_TYPE_BOOL),
+	)
 }
 
 func newMrsForInheritedRoleIdOfRoleId(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("granted_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("with_grant_option")
-	col2.SetColumnType(defines.MYSQL_TYPE_BOOL)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("granted_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("with_grant_option", defines.MYSQL_TYPE_BOOL),
+	)
 }
 
 func newMrsForGetAllStuffRoleGrant(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("granted_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("grantee_id")
-	col2.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col3 := &MysqlColumn{}
-	col3.SetName("with_grant_option")
-	col3.SetColumnType(defines.MYSQL_TYPE_BOOL)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("granted_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("grantee_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("with_grant_option", defines.MYSQL_TYPE_BOOL),
+	)
 }
 
 func newMrsForCheckRoleGrant(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("granted_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("grantee_id")
-	col2.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col3 := &MysqlColumn{}
-	col3.SetName("with_grant_option")
-	col3.SetColumnType(defines.MYSQL_TYPE_BOOL)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("granted_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("grantee_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("with_grant_option", defines.MYSQL_TYPE_BOOL),
+	)
 }
 
 func newMrsForPasswordOfUser(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("user_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("authentication_string")
-	col2.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col3 := &MysqlColumn{}
-	col3.SetName("default_role")
-	col3.SetColumnType(defines.MYSQL_TYPE_BOOL)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("user_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("authentication_string", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("default_role", defines.MYSQL_TYPE_BOOL),
+	)
 }
 
 func newMrsForStoredProcedure(rows [][]interface{}) *MysqlResultSet {
@@ -12368,56 +7690,18 @@ func newMrsForStoredProcedure(rows [][]interface{}) *MysqlResultSet {
 }
 
 func newMrsForFeatureRegistry(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("enabled")
-	col1.SetColumnType(defines.MYSQL_TYPE_TINY)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("scope_spec")
-	col2.SetColumnType(defines.MYSQL_TYPE_TEXT)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("enabled", defines.MYSQL_TYPE_TINY),
+		testColumn("scope_spec", defines.MYSQL_TYPE_TEXT),
+	)
 }
 
 func newMrsForFeatureLimit(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("quota")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("quota", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func newMrsForSnapshotCount(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("count")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("count", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func mockSnapshotQuotaResult(
@@ -12463,149 +7747,37 @@ func mockSnapshotQuotaResult(
 }
 
 func newMrsForPitrRecord(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("pitr_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_UUID)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("pitr_name")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	// bigint unsigned
-	col3 := &MysqlColumn{}
-	col3.SetName("create_account")
-	col3.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col4 := &MysqlColumn{}
-	col4.SetName("create_time")
-	col4.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-
-	// modified_time
-	col5 := &MysqlColumn{}
-	col5.SetName("modified_time")
-	col5.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-
-	// level varchar(10)
-	col6 := &MysqlColumn{}
-	col6.SetName("level")
-	col6.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	// account_id bigint unsigned
-	col7 := &MysqlColumn{}
-	col7.SetName("account_id")
-	col7.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	// account name
-	col8 := &MysqlColumn{}
-	col8.SetName("account_name")
-	col8.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	// db_name
-	col9 := &MysqlColumn{}
-	col9.SetName("db_name")
-	col9.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	// table_name
-	col10 := &MysqlColumn{}
-	col10.SetName("table_name")
-	col10.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	// object_id
-	col11 := &MysqlColumn{}
-	col11.SetName("object_id")
-	col11.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	// pitr length
-	// tiny int unsigned
-	col12 := &MysqlColumn{}
-	col12.SetName("pitr_length")
-	col12.SetColumnType(defines.MYSQL_TYPE_TINY)
-
-	// pitr uint
-	// varchar
-	col13 := &MysqlColumn{}
-	col13.SetName("pitr_uint")
-	col13.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-	mrs.AddColumn(col4)
-	mrs.AddColumn(col5)
-	mrs.AddColumn(col6)
-	mrs.AddColumn(col7)
-	mrs.AddColumn(col8)
-	mrs.AddColumn(col9)
-	mrs.AddColumn(col10)
-	mrs.AddColumn(col11)
-	mrs.AddColumn(col12)
-	mrs.AddColumn(col13)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("pitr_id", defines.MYSQL_TYPE_UUID),
+		testColumn("pitr_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("create_account", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("create_time", defines.MYSQL_TYPE_TIMESTAMP),
+		testColumn("modified_time", defines.MYSQL_TYPE_TIMESTAMP),
+		testColumn("level", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("account_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("account_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("db_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("table_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("object_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("pitr_length", defines.MYSQL_TYPE_TINY),
+		testColumn("pitr_uint", defines.MYSQL_TYPE_VARCHAR),
+	)
 }
 
 func newMrsForCheckUserGrant(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("user_id")
-	col2.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col3 := &MysqlColumn{}
-	col3.SetName("with_grant_option")
-	col3.SetColumnType(defines.MYSQL_TYPE_BOOL)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("role_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("user_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("with_grant_option", defines.MYSQL_TYPE_BOOL),
+	)
 }
 
 func newMrsForRoleOfUser(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("role_id", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func newMrsForCheckDatabase(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("dat_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("dat_id", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func newMrsForCheckUdfArgs(rows [][]interface{}) *MysqlResultSet {
@@ -12625,190 +7797,56 @@ func newMrsForCheckUdfArgs(rows [][]interface{}) *MysqlResultSet {
 }
 
 func newMrsForCheckDatabaseTable(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("rel_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("rel_id", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func newMrsForGetAllAccounts(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("account_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("account_name")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col3 := &MysqlColumn{}
-	col3.SetName("status")
-	col3.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col4 := &MysqlColumn{}
-	col4.SetName("version")
-	col4.SetColumnType(defines.MYSQL_TYPE_LONG)
-
-	col5 := &MysqlColumn{}
-	col5.SetName("suspended_time")
-	col5.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-	mrs.AddColumn(col4)
-	mrs.AddColumn(col5)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("account_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("account_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("status", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("version", defines.MYSQL_TYPE_LONG),
+		testColumn("suspended_time", defines.MYSQL_TYPE_VARCHAR),
+	)
 }
 
 func newMrsForSqlForGetPubs(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("pub_name")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	col2 := &MysqlColumn{}
-	col2.SetName("database_name")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	col3 := &MysqlColumn{}
-	col3.SetName("database_id")
-	col3.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-	col4 := &MysqlColumn{}
-	col4.SetName("table_list")
-	col4.SetColumnType(defines.MYSQL_TYPE_TEXT)
-	col5 := &MysqlColumn{}
-	col5.SetName("account_list")
-	col5.SetColumnType(defines.MYSQL_TYPE_TEXT)
-	col6 := &MysqlColumn{}
-	col6.SetName("created_time")
-	col6.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-	col7 := &MysqlColumn{}
-	col7.SetName("update_time")
-	col7.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-	col8 := &MysqlColumn{}
-	col8.SetName("owner")
-	col8.SetColumnType(defines.MYSQL_TYPE_LONG)
-	col9 := &MysqlColumn{}
-	col9.SetName("creator")
-	col9.SetColumnType(defines.MYSQL_TYPE_LONG)
-	col10 := &MysqlColumn{}
-	col10.SetName("account_list")
-	col10.SetColumnType(defines.MYSQL_TYPE_TEXT)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-	mrs.AddColumn(col4)
-	mrs.AddColumn(col5)
-	mrs.AddColumn(col6)
-	mrs.AddColumn(col7)
-	mrs.AddColumn(col8)
-	mrs.AddColumn(col9)
-	mrs.AddColumn(col10)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("pub_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("database_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("database_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("table_list", defines.MYSQL_TYPE_TEXT),
+		testColumn("account_list", defines.MYSQL_TYPE_TEXT),
+		testColumn("created_time", defines.MYSQL_TYPE_TIMESTAMP),
+		testColumn("update_time", defines.MYSQL_TYPE_TIMESTAMP),
+		testColumn("owner", defines.MYSQL_TYPE_LONG),
+		testColumn("creator", defines.MYSQL_TYPE_LONG),
+		testColumn("account_list", defines.MYSQL_TYPE_TEXT),
+	)
 }
 
 func newMrsForSqlForGetSubs(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("sub_account_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONG)
-	col2 := &MysqlColumn{}
-	col2.SetName("sub_name")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	col3 := &MysqlColumn{}
-	col3.SetName("sub_time")
-	col3.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-	col4 := &MysqlColumn{}
-	col4.SetName("pub_account_name")
-	col4.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	col5 := &MysqlColumn{}
-	col5.SetName("pub_name")
-	col5.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	col6 := &MysqlColumn{}
-	col6.SetName("pub_database")
-	col6.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	col7 := &MysqlColumn{}
-	col7.SetName("pub_tables")
-	col7.SetColumnType(defines.MYSQL_TYPE_TEXT)
-	col8 := &MysqlColumn{}
-	col8.SetName("pub_time")
-	col8.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-	col9 := &MysqlColumn{}
-	col9.SetName("pub_comment")
-	col9.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-	col10 := &MysqlColumn{}
-	col10.SetName("status")
-	col10.SetColumnType(defines.MYSQL_TYPE_TINY)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-	mrs.AddColumn(col4)
-	mrs.AddColumn(col5)
-	mrs.AddColumn(col6)
-	mrs.AddColumn(col7)
-	mrs.AddColumn(col8)
-	mrs.AddColumn(col9)
-	mrs.AddColumn(col10)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("sub_account_id", defines.MYSQL_TYPE_LONG),
+		testColumn("sub_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("sub_time", defines.MYSQL_TYPE_TIMESTAMP),
+		testColumn("pub_account_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("pub_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("pub_database", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("pub_tables", defines.MYSQL_TYPE_TEXT),
+		testColumn("pub_time", defines.MYSQL_TYPE_TIMESTAMP),
+		testColumn("pub_comment", defines.MYSQL_TYPE_TIMESTAMP),
+		testColumn("status", defines.MYSQL_TYPE_TINY),
+	)
 }
 
 func newMrsForCheckTenant(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("account_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("account_name")
-	col2.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col3 := &MysqlColumn{}
-	col3.SetName("status")
-	col3.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	col4 := &MysqlColumn{}
-	col4.SetName("version")
-	col4.SetColumnType(defines.MYSQL_TYPE_LONG)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-	mrs.AddColumn(col4)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("account_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("account_name", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("status", defines.MYSQL_TYPE_VARCHAR),
+		testColumn("version", defines.MYSQL_TYPE_LONG),
+	)
 }
 
 func makeRowsOfMoRole(sql2result map[string]ExecResult, roleNames []string, rows [][][]interface{}) {
@@ -12865,72 +7903,22 @@ func makeRowsOfMoRoleGrant(sql2result map[string]ExecResult, roleIds []int, rows
 }
 
 func newMrsForWithGrantOptionPrivilege(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("privilege_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("with_grant_option")
-	col2.SetColumnType(defines.MYSQL_TYPE_BOOL)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows,
+		testColumn("privilege_id", defines.MYSQL_TYPE_LONGLONG),
+		testColumn("with_grant_option", defines.MYSQL_TYPE_BOOL),
+	)
 }
 
 func newMrsForRoleWGO(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("grantee_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("grantee_id", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func newMrsForPrivilegeWGO(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("role_id", defines.MYSQL_TYPE_LONGLONG))
 }
 
 func newMrsForSystemVariableNameOfAccount(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("variable_name")
-	col1.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return testResultSet(rows, testColumn("variable_name", defines.MYSQL_TYPE_VARCHAR))
 }
 
 func makeRowsOfWithGrantOptionPrivilege(sql2result map[string]ExecResult, sql string, rows [][]interface{}) {
@@ -13234,35 +8222,9 @@ func TestGetUserPart(t *testing.T) {
 
 func TestCheckRoleWhetherTableOwner(t *testing.T) {
 	convey.Convey("checkRoleWhetherTableOwner success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ses, bh := env.ses, env.bh
 
 		sql := getSqlForGetOwnerOfTable("db1", "t1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -13275,36 +8237,11 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 	})
 
 	convey.Convey("checkRoleWhetherTableOwner success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:              sysAccountName,
-			User:                rootName,
-			DefaultRole:         moAdminRoleName,
-			TenantID:            sysAccountID,
-			UserID:              rootID,
-			DefaultRoleID:       moAdminRoleID,
-			useAllSecondaryRole: true,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ses, bh := env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.useAllSecondaryRole = true
 
 		sql := getSqlForGetOwnerOfTable("db1", "t1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -13324,35 +8261,9 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 	})
 
 	convey.Convey("checkRoleWhetherTableOwner fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ses, bh := env.ses, env.bh
 
 		sql := getSqlForGetOwnerOfTable("db1", "t1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -13368,35 +8279,9 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 
 func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 	convey.Convey("checkRoleWhetherDatabaseOwner success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ses, bh := env.ses, env.bh
 
 		sql := getSqlForGetOwnerOfDatabase("db1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -13410,36 +8295,11 @@ func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 	})
 
 	convey.Convey("checkRoleWhetherDatabaseOwner success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:              sysAccountName,
-			User:                rootName,
-			DefaultRole:         moAdminRoleName,
-			TenantID:            sysAccountID,
-			UserID:              rootID,
-			DefaultRoleID:       moAdminRoleID,
-			useAllSecondaryRole: true,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ses, bh := env.ses, env.bh
+		tenant := ses.GetTenantInfo()
+		tenant.useAllSecondaryRole = true
 
 		sql := getSqlForGetOwnerOfDatabase("db1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -13459,35 +8319,9 @@ func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 	})
 
 	convey.Convey("checkRoleWhetherDatabaseOwner fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ses, bh := env.ses, env.bh
 
 		sql := getSqlForGetOwnerOfDatabase("db1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -13646,8 +8480,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	roleID := int64(1001)
 
 	t.Run("non table privilege falls back to unscoped query", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sql := getSqlForCheckRoleHasPrivilegeWGODependsOnPrivType(PrivilegeTypeCreateDatabase)
 		bh.sql2result[sql] = newMrsForPrivilegeWGO([][]interface{}{{roleID}})
 
@@ -13664,8 +8497,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("database privilege uses database scoped grant option", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkDbSQL, err := getSqlForCheckDatabase(ctx, "db1")
 		require.NoError(t, err)
 		bh.sql2result[checkDbSQL] = newMrsForCheckDatabase([][]interface{}{{10001}})
@@ -13699,8 +8531,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("database privilege ignores other database grant option and unscoped fallback", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkDbSQL, err := getSqlForCheckDatabase(ctx, "db1")
 		require.NoError(t, err)
 		bh.sql2result[checkDbSQL] = newMrsForCheckDatabase([][]interface{}{{10001}})
@@ -13743,8 +8574,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("database privilege is covered by global database grant option", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkDbSQL, err := getSqlForCheckDatabase(ctx, "db1")
 		require.NoError(t, err)
 		bh.sql2result[checkDbSQL] = newMrsForCheckDatabase([][]interface{}{{10001}})
@@ -13779,8 +8609,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("missing database checks only global database grant option", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkDbSQL, err := getSqlForCheckDatabase(ctx, "missing_db")
 		require.NoError(t, err)
 		bh.sql2result[checkDbSQL] = newMrsForCheckDatabase([][]interface{}{})
@@ -13815,8 +8644,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("database star privilege uses database global star and star star grant option", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		globalSQL := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndExactLevel(
 			int64(PrivilegeTypeCreateTable), int64(PrivilegeTypeDatabaseAll), int64(PrivilegeTypeDatabaseOwnership),
 			objectTypeDatabase, objectIDAll, privilegeLevelStar)
@@ -13841,8 +8669,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("database star star privilege uses database global star and star star grant option", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		globalSQL := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndExactLevel(
 			int64(PrivilegeTypeCreateTable), int64(PrivilegeTypeDatabaseAll), int64(PrivilegeTypeDatabaseOwnership),
 			objectTypeDatabase, objectIDAll, privilegeLevelStar)
@@ -13867,8 +8694,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("database ownership uses exact scoped ownership grant option", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkDbSQL, err := getSqlForCheckDatabase(ctx, "db1")
 		require.NoError(t, err)
 		bh.sql2result[checkDbSQL] = newMrsForCheckDatabase([][]interface{}{{10001}})
@@ -13899,8 +8725,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("database scoped privilege rejects unsupported database star level", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		roleSet, err := getRoleSetThatPrivilegeGrantedToWGOScoped(
 			ctx,
@@ -13918,8 +8743,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("view legacy exact ignores missing view", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkViewSQL, err := getSqlForCheckDatabaseView(ctx, "db1", "missing_v")
 		require.NoError(t, err)
 		bh.sql2result[checkViewSQL] = newMrsForCheckDatabaseTable([][]interface{}{})
@@ -13940,8 +8764,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("table ownership uses object scoped ownership query", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sql := getSqlForCheckRoleHasPrivilegeWGOWithObj(int64(PrivilegeTypeTableOwnership), objectTypeTable, 10001)
 		bh.sql2result[sql] = newMrsForPrivilegeWGO([][]interface{}{{roleID}})
 
@@ -13952,8 +8775,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("table ownership uses object type scoped ownership query", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sql := getSqlForCheckRoleHasPrivilegeWGOWithObjType(int64(PrivilegeTypeTableOwnership), objectTypeView)
 		bh.sql2result[sql] = newMrsForPrivilegeWGO([][]interface{}{{roleID}})
 
@@ -13964,8 +8786,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("unsupported scoped privilege falls back to unscoped WGO sql", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sql := getSqlForCheckRoleHasPrivilegeWGODependsOnPrivType(PrivilegeTypeCreateDatabase)
 		bh.sql2result[sql] = newMrsForPrivilegeWGO([][]interface{}{{roleID}})
 
@@ -13976,8 +8797,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("unsupported object type scoped privilege falls back to unscoped WGO sql", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sql := getSqlForCheckRoleHasPrivilegeWGODependsOnPrivType(PrivilegeTypeCreateDatabase)
 		bh.sql2result[sql] = newMrsForPrivilegeWGO([][]interface{}{{roleID}})
 
@@ -13988,8 +8808,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("object scoped exec error is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sql := getSqlForCheckRoleHasPrivilegeWGOWithObj(int64(PrivilegeTypeTableOwnership), objectTypeTable, 10001)
 		bh.sql2err[sql] = moerr.NewInternalError(ctx, "object scoped WGO failed")
 
@@ -14000,8 +8819,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("object scoped row decode error is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sql := getSqlForCheckRoleHasPrivilegeWGOWithObj(int64(PrivilegeTypeTableOwnership), objectTypeTable, 10001)
 		bh.sql2result[sql] = newMrsForPrivilegeWGO([][]interface{}{{"bad-role-id"}})
 
@@ -14012,8 +8830,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("object type scoped exec error is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sql := getSqlForCheckRoleHasPrivilegeWGOWithObjType(int64(PrivilegeTypeTableOwnership), objectTypeTable)
 		bh.sql2err[sql] = moerr.NewInternalError(ctx, "object type scoped WGO failed")
 
@@ -14024,8 +8841,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("object type scoped get result error is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sql := getSqlForCheckRoleHasPrivilegeWGOWithObjType(int64(PrivilegeTypeTableOwnership), objectTypeTable)
 
 		roleSet, err := getRoleSetThatPrivilegeGrantedToWGOWithObjType(
@@ -14036,8 +8852,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 	})
 
 	t.Run("object type scoped row decode error is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		sql := getSqlForCheckRoleHasPrivilegeWGOWithObjType(int64(PrivilegeTypeTableOwnership), objectTypeTable)
 		bh.sql2result[sql] = newMrsForPrivilegeWGO([][]interface{}{{"bad-role-id"}})
 
@@ -14054,8 +8869,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("db")
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkTableSQL, err := getSqlForCheckDatabaseTable(ctx, "db", "missing_table")
 		require.NoError(t, err)
 		bh.sql2result[checkTableSQL] = newMrsForCheckDatabaseTable([][]interface{}{})
@@ -14102,8 +8916,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("db")
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkTableSQL, err := getSqlForCheckDatabaseTable(ctx, "db", "missing_table")
 		require.NoError(t, err)
 		bh.sql2result[checkTableSQL] = newMrsForCheckDatabaseTable([][]interface{}{})
@@ -14153,8 +8966,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("db")
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkTableSQL, err := getSqlForCheckDatabaseTable(ctx, "missing_db", "missing_table")
 		require.NoError(t, err)
 		bh.sql2result[checkTableSQL] = newMrsForCheckDatabaseTable([][]interface{}{})
@@ -14196,8 +9008,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("db")
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkTableSQL, err := getSqlForCheckDatabaseTable(ctx, "db", "t1")
 		require.NoError(t, err)
 		bh.sql2err[checkTableSQL] = moerr.NewInternalError(ctx, "resolve table failed")
@@ -14229,8 +9040,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("db")
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		checkViewSQL, err := getSqlForCheckDatabaseView(ctx, "db", "v")
 		require.NoError(t, err)
@@ -14265,8 +9075,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("db")
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		checkViewSQL, err := getSqlForCheckDatabaseView(ctx, "db", "v")
 		require.NoError(t, err)
@@ -14317,8 +9126,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("db")
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		checkDbSQL, err := getSqlForCheckDatabase(ctx, "db")
 		require.NoError(t, err)
@@ -14352,8 +9160,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("db")
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		checkDbSQL, err := getSqlForCheckDatabase(ctx, "db")
 		require.NoError(t, err)
@@ -14391,8 +9198,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("db")
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		checkTableSQL, err := getSqlForCheckDatabaseTable(ctx, "db", "t1")
 		require.NoError(t, err)
@@ -14434,8 +9240,7 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 		ses := newSes(ctrl)
 		ses.SetDatabaseName("db")
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		checkTableSQL, err := getSqlForCheckDatabaseTable(ctx, "db", "t1")
 		require.NoError(t, err)
@@ -14491,35 +9296,9 @@ func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
 
 func TestDoAlterDatabaseConfig(t *testing.T) {
 	convey.Convey("doAlterDatabaseConfig success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
 
 		ad := &tree.AlterDataBaseConfig{
 			AccountName:    sysAccountName,
@@ -14528,10 +9307,7 @@ func TestDoAlterDatabaseConfig(t *testing.T) {
 			UpdateConfig:   "0.7",
 		}
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckDatabaseWithOwner(ctx, ad.DbName, int64(ses.GetTenantInfo().GetTenantID()))
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -14548,35 +9324,9 @@ func TestDoAlterDatabaseConfig(t *testing.T) {
 	})
 
 	convey.Convey("doAlterDatabaseConfig fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
 
 		ad := &tree.AlterDataBaseConfig{
 			AccountName:    sysAccountName,
@@ -14585,10 +9335,7 @@ func TestDoAlterDatabaseConfig(t *testing.T) {
 			UpdateConfig:   "0.7",
 		}
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckDatabaseWithOwner(ctx, ad.DbName, int64(ses.GetTenantInfo().GetTenantID()))
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -14607,35 +9354,9 @@ func TestDoAlterDatabaseConfig(t *testing.T) {
 
 func TestDoAlterAccountConfig(t *testing.T) {
 	convey.Convey("doAlterAccountConfig success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
 
 		ad := &tree.AlterDataBaseConfig{
 			AccountName:    sysAccountName,
@@ -14643,10 +9364,7 @@ func TestDoAlterAccountConfig(t *testing.T) {
 			UpdateConfig:   "0.7",
 		}
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckTenant(ctx, ad.AccountName)
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -14665,44 +9383,16 @@ func TestDoAlterAccountConfig(t *testing.T) {
 
 func TestInsertRecordToMoMysqlCompatibilityMode(t *testing.T) {
 	convey.Convey("insertRecordToMoMysqlCompatibilityMode success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
 
 		stmt := &tree.CreateDatabase{
 			Name: tree.Identifier("abc"),
 		}
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql := fmt.Sprintf(initMoMysqlCompatibilityModeFormat, tenant.TenantID, tenant.GetTenant(), "abc", "", "", false)
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -14717,44 +9407,15 @@ func TestInsertRecordToMoMysqlCompatibilityMode(t *testing.T) {
 
 func TestDeleteRecordToMoMysqlCompatbilityMode(t *testing.T) {
 	convey.Convey("insertRecordToMoMysqlCompatibilityMode success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
 
 		stmt := &tree.DropDatabase{
 			Name: tree.Identifier("abc"),
 		}
 
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql := getSqlForDeleteMysqlCompatbilityMode("abc")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -14769,40 +9430,11 @@ func TestDeleteRecordToMoMysqlCompatbilityMode(t *testing.T) {
 
 func TestGetVersionCompatibility(t *testing.T) {
 	convey.Convey("getVersionCompatibility success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
 
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql := getSqlForGetSystemVariableValueWithDatabase("db1", "version_compatibility")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -14817,40 +9449,11 @@ func TestGetVersionCompatibility(t *testing.T) {
 
 func TestCheckStageExistOrNot(t *testing.T) {
 	convey.Convey("checkStageExistOrNot success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, bh := env.ctx, env.bh
 
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -14864,40 +9467,11 @@ func TestCheckStageExistOrNot(t *testing.T) {
 	})
 
 	convey.Convey("checkStageExistOrNot success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, bh := env.ctx, env.bh
 
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
 		mrs := newMrsForPasswordOfUser([][]interface{}{})
@@ -14940,910 +9514,122 @@ func TestFormatCredentials(t *testing.T) {
 	})
 }
 
+func (env *catalogTest) mockStage(t *testing.T, exists, nonAdmin bool) {
+	t.Helper()
+	if nonAdmin {
+		tenant := env.ses.GetTenantInfo()
+		tenant.Tenant = "test_account"
+		tenant.DefaultRole = "test_role"
+	}
+	env.bh.mockTransaction()
+	sql, err := getSqlForCheckStage(env.ctx, "my_stage_test")
+	require.NoError(t, err)
+	var rows [][]interface{}
+	if exists {
+		rows = [][]interface{}{{0, 0}}
+	}
+	env.bh.sql2result[sql] = newMrsForPasswordOfUser(rows)
+}
+
 func TestDoDropStage(t *testing.T) {
-	convey.Convey("doDropStage success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm := newTestRoutineManager(t, ctx)
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ds := &tree.DropStage{
-			IfNotExists: false,
-			Name:        tree.Identifier("my_stage_test"),
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{
-			{0, 0},
+	for _, tc := range []struct {
+		name                      string
+		stmt                      tree.DropStage
+		exists, nonAdmin, wantErr bool
+	}{
+		{name: "existing", exists: true},
+		{name: "if exists", stmt: tree.DropStage{IfNotExists: true}, exists: true},
+		{name: "missing", wantErr: true},
+		{name: "not admin", stmt: tree.DropStage{IfNotExists: true}, exists: true, nonAdmin: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCatalogTest(t)
+			defer env.close()
+			env.mockStage(t, tc.exists, tc.nonAdmin)
+			tc.stmt.Name = "my_stage_test"
+			env.bh.sql2result[getSqlForDropStage(string(tc.stmt.Name))] = newMrsForPasswordOfUser(nil)
+			err := doDropStage(env.ctx, env.ses, &tc.stmt)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
 		})
-		bh.sql2result[sql] = mrs
-
-		sql = getSqlForDropStage(string(ds.Name))
-		mrs = newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doDropStage(ctx, ses, ds)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("doDropStage success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm := newTestRoutineManager(t, ctx)
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ds := &tree.DropStage{
-			IfNotExists: true,
-			Name:        tree.Identifier("my_stage_test"),
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{
-			{0, 0},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql = getSqlForDropStage(string(ds.Name))
-		mrs = newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doDropStage(ctx, ses, ds)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("doDropStage fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm := newTestRoutineManager(t, ctx)
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ds := &tree.DropStage{
-			IfNotExists: false,
-			Name:        tree.Identifier("my_stage_test"),
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = getSqlForDropStage(string(ds.Name))
-		mrs = newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doDropStage(ctx, ses, ds)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
-
-	convey.Convey("doDropStage fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm := newTestRoutineManager(t, ctx)
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_account",
-			User:          rootName,
-			DefaultRole:   "test_role",
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ds := &tree.DropStage{
-			IfNotExists: true,
-			Name:        tree.Identifier("my_stage_test"),
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{
-			{0, 0},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql = getSqlForDropStage(string(ds.Name))
-		mrs = newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doDropStage(ctx, ses, ds)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
+	}
 }
 
 func TestDoCreateStage(t *testing.T) {
-	convey.Convey("doCreateStage success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		cs := &tree.CreateStage{
-			IfNotExists: false,
-			Name:        tree.Identifier("my_stage_test"),
-			Url:         "s3://load/files/",
-			Credentials: tree.StageCredentials{
-				Exist: false,
-			},
-			Status: tree.StageStatus{
-				Exist: false,
-			},
-			Comment: tree.StageComment{
-				Exist: false,
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doCreateStage(ctx, ses, cs)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("doCreateStage fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		cs := &tree.CreateStage{
-			IfNotExists: false,
-			Name:        tree.Identifier("my_stage_test"),
-			Url:         "s3://load/files/",
-			Credentials: tree.StageCredentials{
-				Exist: false,
-			},
-			Status: tree.StageStatus{
-				Exist: false,
-			},
-			Comment: tree.StageComment{
-				Exist: false,
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{
-			{0, 0},
-		})
-		bh.sql2result[sql] = mrs
-
-		err := doCreateStage(ctx, ses, cs)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
-
-	convey.Convey("doCreateStage success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		cs := &tree.CreateStage{
+	for _, tc := range []struct {
+		name                      string
+		stmt                      tree.CreateStage
+		exists, nonAdmin, wantErr bool
+	}{
+		{name: "new", stmt: tree.CreateStage{Url: "s3://load/files/"}},
+		{name: "already exists", stmt: tree.CreateStage{Url: "s3://load/files/"}, exists: true, wantErr: true},
+		{name: "file URL", stmt: tree.CreateStage{
 			IfNotExists: true,
-			Name:        tree.Identifier("my_stage_test"),
 			Url:         "file:///load/files/",
-			Credentials: tree.StageCredentials{
-				Exist: false,
-			},
-			Status: tree.StageStatus{
-				Exist: false,
-			},
-			Comment: tree.StageComment{
-				Exist: false,
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doCreateStage(ctx, ses, cs)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("doCreateStage success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		cs := &tree.CreateStage{
-			IfNotExists: false,
-			Name:        tree.Identifier("my_stage_test"),
+		}},
+		{name: "credentials and status", stmt: tree.CreateStage{
 			Url:         "s3://load/files/",
-			Credentials: tree.StageCredentials{
-				Exist:       true,
-				Credentials: []string{"AWS_KEY_ID", "1a2b3c", "AWS_SECRET_KEY", "4x5y6z"},
-			},
-			Status: tree.StageStatus{
-				Exist:  true,
-				Option: tree.StageStatusEnabled,
-			},
-			Comment: tree.StageComment{
-				Exist: false,
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doCreateStage(ctx, ses, cs)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("doCreateStage fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_account",
-			User:          rootName,
-			DefaultRole:   "test_role",
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		cs := &tree.CreateStage{
-			IfNotExists: false,
-			Name:        tree.Identifier("my_stage_test"),
-			Url:         "s3://load/files/",
-			Credentials: tree.StageCredentials{
-				Exist: false,
-			},
-			Status: tree.StageStatus{
-				Exist: false,
-			},
-			Comment: tree.StageComment{
-				Exist: false,
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doCreateStage(ctx, ses, cs)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
+			Credentials: tree.StageCredentials{Exist: true, Credentials: []string{"AWS_KEY_ID", "1a2b3c", "AWS_SECRET_KEY", "4x5y6z"}},
+			Status:      tree.StageStatus{Exist: true, Option: tree.StageStatusEnabled},
+		}},
+		{name: "not admin", stmt: tree.CreateStage{Url: "s3://load/files/"}, nonAdmin: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCatalogTest(t)
+			defer env.close()
+			env.mockStage(t, tc.exists, tc.nonAdmin)
+			tc.stmt.Name = "my_stage_test"
+			err := doCreateStage(env.ctx, env.ses, &tc.stmt)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestDoAlterStage(t *testing.T) {
-	convey.Convey("doAlterStage combined options success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		as := &tree.AlterStage{
-			IfNotExists: false,
-			Name:        tree.Identifier("my_stage_test"),
-			UrlOption: tree.StageUrl{
-				Exist: true,
-				Url:   "s3://load/files/",
-			},
-			CredentialsOption: tree.StageCredentials{
-				Exist:       true,
-				Credentials: []string{"AWS_SECRET_KEY", "quoted'value"},
-			},
-			StatusOption: tree.StageStatus{
-				Exist:  true,
-				Option: tree.StageStatusEnabled,
-			},
-			Comment: tree.StageComment{
-				Exist:   true,
-				Comment: "quoted'comment",
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{
-			{0, 0},
-		})
-		bh.sql2result[sql] = mrs
-
-		err := doAlterStage(ctx, ses, as)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("doAlterStage success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		as := &tree.AlterStage{
-			IfNotExists: false,
-			Name:        tree.Identifier("my_stage_test"),
-			UrlOption: tree.StageUrl{
-				Exist: false,
-			},
-			CredentialsOption: tree.StageCredentials{
-				Exist:       true,
-				Credentials: []string{"AWS_KEY_ID", "1a2b3c", "AWS_SECRET_KEY", "4x5y6z"},
-			},
-			StatusOption: tree.StageStatus{
-				Exist: false,
-			},
-			Comment: tree.StageComment{
-				Exist: false,
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{
-			{0, 0},
-		})
-		bh.sql2result[sql] = mrs
-
-		err := doAlterStage(ctx, ses, as)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("doAlterStage success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		as := &tree.AlterStage{
+	for _, tc := range []struct {
+		name                      string
+		stmt                      tree.AlterStage
+		exists, nonAdmin, wantErr bool
+	}{
+		{name: "combined options", stmt: tree.AlterStage{
+			UrlOption:         tree.StageUrl{Exist: true, Url: "s3://load/files/"},
+			CredentialsOption: tree.StageCredentials{Exist: true, Credentials: []string{"AWS_SECRET_KEY", "quoted'value"}},
+			StatusOption:      tree.StageStatus{Exist: true, Option: tree.StageStatusEnabled},
+			Comment:           tree.StageComment{Exist: true, Comment: "quoted'comment"},
+		}, exists: true},
+		{name: "credentials", stmt: tree.AlterStage{CredentialsOption: tree.StageCredentials{Exist: true, Credentials: []string{"AWS_KEY_ID", "1a2b3c", "AWS_SECRET_KEY", "4x5y6z"}}}, exists: true},
+		{name: "missing with if exists", stmt: tree.AlterStage{
 			IfNotExists: true,
-			Name:        tree.Identifier("my_stage_test"),
-			UrlOption: tree.StageUrl{
-				Exist: true,
-				Url:   "s3://load/files/",
-			},
-			CredentialsOption: tree.StageCredentials{
-				Exist: false,
-			},
-			StatusOption: tree.StageStatus{
-				Exist: false,
-			},
-			Comment: tree.StageComment{
-				Exist: false,
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doAlterStage(ctx, ses, as)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("doAlterStage fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		as := &tree.AlterStage{
-			IfNotExists: false,
-			Name:        tree.Identifier("my_stage_test"),
-			UrlOption: tree.StageUrl{
-				Exist: true,
-				Url:   "s3://load/files/",
-			},
-			CredentialsOption: tree.StageCredentials{
-				Exist: false,
-			},
-			StatusOption: tree.StageStatus{
-				Exist: false,
-			},
-			Comment: tree.StageComment{
-				Exist: false,
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doAlterStage(ctx, ses, as)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
-
-	convey.Convey("doAlterStage IF EXISTS missing combined options is a no-op", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		as := &tree.AlterStage{
-			IfNotExists: true,
-			Name:        tree.Identifier("my_stage_test"),
-			UrlOption: tree.StageUrl{
-				Exist: true,
-				Url:   "s3://load/files/",
-			},
-			CredentialsOption: tree.StageCredentials{
-				Exist:       true,
-				Credentials: []string{"AWS_KEY_ID", "1a2b3c", "AWS_SECRET_KEY", "4x5y6z"},
-			},
-			StatusOption: tree.StageStatus{
-				Exist: false,
-			},
-			Comment: tree.StageComment{
-				Exist: false,
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doAlterStage(ctx, ses, as)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("doAlterStage fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_account",
-			User:          rootName,
-			DefaultRole:   "test_role",
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		as := &tree.AlterStage{
-			IfNotExists: false,
-			Name:        tree.Identifier("my_stage_test"),
-			UrlOption: tree.StageUrl{
-				Exist: false,
-			},
-			CredentialsOption: tree.StageCredentials{
-				Exist:       true,
-				Credentials: []string{"AWS_KEY_ID", "1a2b3c", "AWS_SECRET_KEY", "4x5y6z"},
-			},
-			StatusOption: tree.StageStatus{
-				Exist: false,
-			},
-			Comment: tree.StageComment{
-				Exist: false,
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckStage(ctx, "my_stage_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{
-			{0, 0},
+			UrlOption:   tree.StageUrl{Exist: true, Url: "s3://load/files/"},
+		}},
+		{name: "missing", stmt: tree.AlterStage{UrlOption: tree.StageUrl{Exist: true, Url: "s3://load/files/"}}, wantErr: true},
+		{name: "missing with multiple options", stmt: tree.AlterStage{
+			IfNotExists:       true,
+			UrlOption:         tree.StageUrl{Exist: true, Url: "s3://load/files/"},
+			CredentialsOption: tree.StageCredentials{Exist: true, Credentials: []string{"AWS_KEY_ID", "1a2b3c", "AWS_SECRET_KEY", "4x5y6z"}},
+		}},
+		{name: "not admin", stmt: tree.AlterStage{CredentialsOption: tree.StageCredentials{Exist: true, Credentials: []string{"AWS_KEY_ID", "1a2b3c", "AWS_SECRET_KEY", "4x5y6z"}}}, exists: true, nonAdmin: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCatalogTest(t)
+			defer env.close()
+			env.mockStage(t, tc.exists, tc.nonAdmin)
+			tc.stmt.Name = "my_stage_test"
+			err := doAlterStage(env.ctx, env.ses, &tc.stmt)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
 		})
-		bh.sql2result[sql] = mrs
-
-		err := doAlterStage(ctx, ses, as)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
-
+	}
 }
 
 func TestGetLabelPart(t *testing.T) {
@@ -15977,41 +9763,11 @@ func TestUpload(t *testing.T) {
 
 func TestCheckSnapshotExistOrNot(t *testing.T) {
 	convey.Convey("checkSnapshotExistOrNot success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, bh := env.ctx, env.bh
 
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		setPu("", pu)
-
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
@@ -16025,40 +9781,11 @@ func TestCheckSnapshotExistOrNot(t *testing.T) {
 	})
 
 	convey.Convey("checkSnapshotExistOrNot success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, bh := env.ctx, env.bh
 
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
 		mrs := newMrsForPasswordOfUser([][]interface{}{})
@@ -16071,238 +9798,48 @@ func TestCheckSnapshotExistOrNot(t *testing.T) {
 }
 
 func TestDoDropSnapshot(t *testing.T) {
-	convey.Convey("doDropSnapshot success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-		registerEmptyHistoricalLineageResults(bh)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ds := &tree.DropSnapShot{
-			IfExists: false,
-			Name:     tree.Identifier("snapshot_test"),
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{
-			{0, 0},
+	for _, tc := range []struct {
+		name                                 string
+		ifExists, missing, nonAdmin, wantErr bool
+	}{
+		{name: "existing"},
+		{name: "existing with if exists", ifExists: true},
+		{name: "missing", missing: true, wantErr: true},
+		{name: "not admin", ifExists: true, nonAdmin: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCatalogTest(t)
+			defer env.close()
+			ctx, ses, bh := env.ctx, env.ses, env.bh
+			if tc.nonAdmin {
+				tenant := ses.GetTenantInfo()
+				tenant.Tenant = "test_account"
+				tenant.DefaultRole = "test_role"
+			}
+			const name = "snapshot_test"
+			bh.mockTransaction()
+			sql, err := getSqlForCheckSnapshot(ctx, name)
+			require.NoError(t, err)
+			var rows [][]interface{}
+			if !tc.missing {
+				rows = [][]interface{}{{0, 0}}
+			}
+			bh.sql2result[sql] = newMrsForPasswordOfUser(rows)
+			if !tc.missing && !tc.nonAdmin {
+				registerEmptyHistoricalLineageResults(bh)
+				sql = fmt.Sprintf("select kind from mo_catalog.mo_snapshots where sname = '%s' order by snapshot_id limit 1", name)
+				bh.sql2result[sql] = newMrsForPasswordOfUser(nil)
+			}
+			bh.sql2result[getSqlForDropSnapshot(name)] = newMrsForPasswordOfUser(nil)
+			err = doDropSnapshot(ctx, ses, &tree.DropSnapShot{Name: name, IfExists: tc.ifExists})
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, bh.executedSQLs, historicalAlterLineageMetadataSQL())
 		})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf(
-			"select kind from mo_catalog.mo_snapshots where sname = '%s' order by snapshot_id limit 1",
-			string(ds.Name),
-		)
-		bh.sql2result[sql] = newMrsForPasswordOfUser([][]interface{}{})
-
-		sql = getSqlForDropSnapshot(string(ds.Name))
-		mrs = newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doDropSnapshot(ctx, ses, ds)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(bh.executedSQLs, convey.ShouldContain, historicalAlterLineageMetadataSQL())
-	})
-
-	convey.Convey("doDropSnapshot success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-		registerEmptyHistoricalLineageResults(bh)
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ds := &tree.DropSnapShot{
-			IfExists: true,
-			Name:     tree.Identifier("snapshot_test"),
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{
-			{0, 0},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf(
-			"select kind from mo_catalog.mo_snapshots where sname = '%s' order by snapshot_id limit 1",
-			string(ds.Name),
-		)
-		bh.sql2result[sql] = newMrsForPasswordOfUser([][]interface{}{})
-
-		sql = getSqlForDropSnapshot(string(ds.Name))
-		mrs = newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doDropSnapshot(ctx, ses, ds)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	convey.Convey("doDropSnapshot fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ds := &tree.DropSnapShot{
-			IfExists: false,
-			Name:     tree.Identifier("snapshot_test"),
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = getSqlForDropSnapshot(string(ds.Name))
-		mrs = newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doDropSnapshot(ctx, ses, ds)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
-
-	convey.Convey("doDropSnapshot fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_account",
-			User:          rootName,
-			DefaultRole:   "test_role",
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ds := &tree.DropSnapShot{
-			IfExists: true,
-			Name:     tree.Identifier("snapshot_test"),
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{
-			{0, 0},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql = getSqlForDropSnapshot(string(ds.Name))
-		mrs = newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doDropSnapshot(ctx, ses, ds)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
+	}
 }
 
 func TestDoCreateSnapshot(t *testing.T) {
@@ -16311,518 +9848,74 @@ func TestDoCreateSnapshot(t *testing.T) {
 	moruntime.SetupServiceBasedRuntime("", moruntime.DefaultRuntime())
 	t.Cleanup(func() { moruntime.SetupServiceBasedRuntime("", previous) })
 
-	convey.Convey("doCreateSnapshot success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
-		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		timeStamp, _ := timestamp.ParseTimestamp("2021-01-01 00:00:00")
-		txnOperator.EXPECT().SnapshotTS().Return(timeStamp).AnyTimes()
-		// process.
-		ses.proc = testutil.NewProc(t)
-		ses.proc.Base.TxnOperator = txnOperator
-		cs := &tree.CreateSnapShot{
-			IfNotExists: false,
-			Name:        tree.Identifier("snapshot_test"),
-			Object: tree.ObjectInfo{
-				SLevel: tree.SnapshotLevelType{
-					Level: tree.SNAPSHOTLEVELCLUSTER,
-				},
-				ObjName: "",
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doCreateSnapshot(ctx, ses, cs)
-		convey.So(err, convey.ShouldBeNil)
-
-		commitErr := errors.New("snapshot commit conflict")
-		bh.sql2err["commit;"] = commitErr
-		err = doCreateSnapshot(ctx, ses, cs)
-		convey.So(err, convey.ShouldEqual, commitErr)
-	})
-
-	// non-system tenant can't create cluster level snapshot
-	convey.Convey("doCreateSnapshot fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_account",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
-		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		timeStamp, _ := timestamp.ParseTimestamp("2021-01-01 00:00:00")
-		txnOperator.EXPECT().SnapshotTS().Return(timeStamp).AnyTimes()
-		// process.
-		ses.proc = testutil.NewProc(t)
-		ses.proc.Base.TxnOperator = txnOperator
-		cs := &tree.CreateSnapShot{
-			IfNotExists: false,
-			Name:        tree.Identifier("snapshot_test"),
-			Object: tree.ObjectInfo{
-				SLevel: tree.SnapshotLevelType{
-					Level: tree.SNAPSHOTLEVELCLUSTER,
-				},
-				ObjName: "",
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		err := doCreateSnapshot(ctx, ses, cs)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
-
-	// system tenant create account level snapshot for other tenant
-	convey.Convey("doCreateSnapshot success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
-		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		timeStamp, _ := timestamp.ParseTimestamp("2021-01-01 00:00:00")
-		txnOperator.EXPECT().SnapshotTS().Return(timeStamp).AnyTimes()
-		// process.
-		ses.proc = testutil.NewProc(t)
-		ses.proc.Base.TxnOperator = txnOperator
-		cs := &tree.CreateSnapShot{
-			IfNotExists: false,
-			Name:        tree.Identifier("snapshot_test"),
-			Object: tree.ObjectInfo{
-				SLevel: tree.SnapshotLevelType{
-					Level: tree.SNAPSHOTLEVELACCOUNT,
-				},
-				ObjName: "acc1",
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql2, _ := getSqlForCheckTenant(ctx, "acc1")
-		mrs2 := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql2] = mrs2
-
-		quotaErr := mockSnapshotQuotaResult(bh, tenant.Tenant, tenant.TenantID, tree.SNAPSHOTLEVELACCOUNT.String())
-		convey.So(quotaErr, convey.ShouldBeNil)
-
-		err := doCreateSnapshot(ctx, ses, cs)
-		convey.So(err, convey.ShouldBeNil)
-	})
-
-	// non-system tenant can't create acccount level snapshot for other tenant
-	convey.Convey("doCreateSnapshot fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_account",
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
-		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		timeStamp, _ := timestamp.ParseTimestamp("2021-01-01 00:00:00")
-		txnOperator.EXPECT().SnapshotTS().Return(timeStamp).AnyTimes()
-		// process.
-		ses.proc = testutil.NewProc(t)
-		ses.proc.Base.TxnOperator = txnOperator
-		cs := &tree.CreateSnapShot{
-			IfNotExists: false,
-			Name:        tree.Identifier("snapshot_test"),
-			Object: tree.ObjectInfo{
-				SLevel: tree.SnapshotLevelType{
-					Level: tree.SNAPSHOTLEVELACCOUNT,
-				},
-				ObjName: "acc1",
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql2, _ := getSqlForCheckTenant(ctx, "acc1")
-		mrs2 := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql2] = mrs2
-
-		quotaErr := mockSnapshotQuotaResult(bh, tenant.Tenant, tenant.TenantID, tree.SNAPSHOTLEVELACCOUNT.String())
-		convey.So(quotaErr, convey.ShouldBeNil)
-
-		err := doCreateSnapshot(ctx, ses, cs)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
-
-	// no-admin user can't create acccount level snapshot for himself tenant
-	convey.Convey("doCreateSnapshot fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        "test_account",
-			User:          rootName,
-			DefaultRole:   "test_role",
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
-		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		timeStamp, _ := timestamp.ParseTimestamp("2021-01-01 00:00:00")
-		txnOperator.EXPECT().SnapshotTS().Return(timeStamp).AnyTimes()
-		// process.
-		ses.proc = testutil.NewProc(t)
-		ses.proc.Base.TxnOperator = txnOperator
-		cs := &tree.CreateSnapShot{
-			IfNotExists: false,
-			Name:        tree.Identifier("snapshot_test"),
-			Object: tree.ObjectInfo{
-				SLevel: tree.SnapshotLevelType{
-					Level: tree.SNAPSHOTLEVELACCOUNT,
-				},
-				ObjName: "test_account",
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql2, _ := getSqlForCheckTenant(ctx, "acc1")
-		mrs2 := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql2] = mrs2
-
-		quotaErr := mockSnapshotQuotaResult(bh, tenant.Tenant, tenant.TenantID, tree.SNAPSHOTLEVELACCOUNT.String())
-		convey.So(quotaErr, convey.ShouldBeNil)
-
-		err := doCreateSnapshot(ctx, ses, cs)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
-
-	// system tenant  create account level snapshot for other tenant
-	// but the snapshot name already exists
-	convey.Convey("doCreateSnapshot fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
-		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		timeStamp, _ := timestamp.ParseTimestamp("2021-01-01 00:00:00")
-		txnOperator.EXPECT().SnapshotTS().Return(timeStamp).AnyTimes()
-		// process.
-		ses.proc = testutil.NewProc(t)
-		ses.proc.Base.TxnOperator = txnOperator
-		cs := &tree.CreateSnapShot{
-			IfNotExists: false,
-			Name:        tree.Identifier("snapshot_test"),
-			Object: tree.ObjectInfo{
-				SLevel: tree.SnapshotLevelType{
-					Level: tree.SNAPSHOTLEVELACCOUNT,
-				},
-				ObjName: "acc1",
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql] = mrs
-
-		sql2, _ := getSqlForCheckTenant(ctx, "acc1")
-		mrs2 := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql2] = mrs2
-
-		quotaErr := mockSnapshotQuotaResult(bh, tenant.Tenant, tenant.TenantID, tree.SNAPSHOTLEVELACCOUNT.String())
-		convey.So(quotaErr, convey.ShouldBeNil)
-
-		err := doCreateSnapshot(ctx, ses, cs)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
-
-	// system tenant  create account level snapshot for other tenant
-	// but the account not exists
-	convey.Convey("doCreateSnapshot fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
-		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		timeStamp, _ := timestamp.ParseTimestamp("2021-01-01 00:00:00")
-		txnOperator.EXPECT().SnapshotTS().Return(timeStamp).AnyTimes()
-		// process.
-		ses.proc = testutil.NewProc(t)
-		ses.proc.Base.TxnOperator = txnOperator
-		cs := &tree.CreateSnapShot{
-			IfNotExists: false,
-			Name:        tree.Identifier("snapshot_test"),
-			Object: tree.ObjectInfo{
-				SLevel: tree.SnapshotLevelType{
-					Level: tree.SNAPSHOTLEVELACCOUNT,
-				},
-				ObjName: "acc1",
-			},
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, _ := getSqlForCheckSnapshot(ctx, "snapshot_test")
-		mrs := newMrsForPasswordOfUser([][]interface{}{{}})
-		bh.sql2result[sql] = mrs
-
-		sql2, _ := getSqlForCheckTenant(ctx, "acc1")
-		mrs2 := newMrsForPasswordOfUser([][]interface{}{{1}})
-		bh.sql2result[sql2] = mrs2
-
-		quotaErr := mockSnapshotQuotaResult(bh, tenant.Tenant, tenant.TenantID, tree.SNAPSHOTLEVELACCOUNT.String())
-		convey.So(quotaErr, convey.ShouldBeNil)
-
-		err := doCreateSnapshot(ctx, ses, cs)
-		convey.So(err, convey.ShouldNotBeNil)
-	})
+	for _, tc := range []struct {
+		name         string
+		level        tree.SnapshotLevel
+		target       tree.Identifier
+		tenant, role string
+		rows         [][]interface{}
+		wantErr      bool
+	}{
+		{name: "cluster", level: tree.SNAPSHOTLEVELCLUSTER},
+		{name: "cluster from tenant", level: tree.SNAPSHOTLEVELCLUSTER, tenant: "test_account", wantErr: true},
+		{name: "account", level: tree.SNAPSHOTLEVELACCOUNT, target: "acc1"},
+		{name: "another tenant", level: tree.SNAPSHOTLEVELACCOUNT, target: "acc1", tenant: "test_account", wantErr: true},
+		{name: "not admin", level: tree.SNAPSHOTLEVELACCOUNT, target: "test_account", tenant: "test_account", role: "test_role", wantErr: true},
+		{name: "existing snapshot", level: tree.SNAPSHOTLEVELACCOUNT, target: "acc1", rows: [][]interface{}{{1}}, wantErr: true},
+		{name: "empty snapshot row", level: tree.SNAPSHOTLEVELACCOUNT, target: "acc1", rows: [][]interface{}{{}}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCatalogTest(t)
+			defer env.close()
+			ctx, ses, bh := env.ctx, env.ses, env.bh
+			tenant := ses.GetTenantInfo()
+			if tc.tenant != "" {
+				tenant.Tenant = tc.tenant
+			}
+			if tc.role != "" {
+				tenant.DefaultRole = tc.role
+			}
+			op := mock_frontend.NewMockTxnOperator(env.ctrl)
+			op.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+			ses.proc = testutil.NewProc(t)
+			ses.proc.Base.TxnOperator = op
+			stmt := &tree.CreateSnapShot{
+				Name:   "snapshot_test",
+				Object: tree.ObjectInfo{SLevel: tree.SnapshotLevelType{Level: tc.level}, ObjName: tc.target},
+			}
+			bh.mockTransaction()
+			sql, err := getSqlForCheckSnapshot(ctx, string(stmt.Name))
+			require.NoError(t, err)
+			bh.sql2result[sql] = newMrsForPasswordOfUser(tc.rows)
+			if tc.level == tree.SNAPSHOTLEVELACCOUNT {
+				sql, err = getSqlForCheckTenant(ctx, "acc1")
+				require.NoError(t, err)
+				bh.sql2result[sql] = newMrsForPasswordOfUser([][]interface{}{{1}})
+				require.NoError(t, mockSnapshotQuotaResult(bh, tenant.Tenant, tenant.TenantID, tc.level.String()))
+			}
+			err = doCreateSnapshot(ctx, ses, stmt)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			if tc.level == tree.SNAPSHOTLEVELCLUSTER {
+				commitErr := errors.New("snapshot commit conflict")
+				bh.sql2err["commit;"] = commitErr
+				require.Equal(t, commitErr, doCreateSnapshot(ctx, ses, stmt))
+			}
+		})
+	}
 }
 
 func TestCheckTimeStampValid(t *testing.T) {
 	convey.Convey("checkTimeStampValid success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
 
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql := getSqlForCheckSnapshotTs(1713235646865937000)
 		mrs := newMrsForPasswordOfUser([][]interface{}{})
@@ -16834,40 +9927,11 @@ func TestCheckTimeStampValid(t *testing.T) {
 	})
 
 	convey.Convey("checkTimeStampValid success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
 
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
+		bh.mockTransaction()
 
 		sql := getSqlForCheckSnapshotTs(1713235646865937000)
 		mrs := newMrsForPasswordOfUser([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
@@ -16886,35 +9950,10 @@ func Test_getSqlForCheckDupPitrFormat(t *testing.T) {
 
 func Test_checkPitrDup(t *testing.T) {
 	convey.Convey("checkPitrDup false", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
 
 		stmt := &tree.CreatePitr{
 			Level: tree.PITRLEVELACCOUNT,
@@ -16930,35 +9969,10 @@ func Test_checkPitrDup(t *testing.T) {
 	})
 
 	convey.Convey("checkPitrDup true", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
+		env := newCatalogTest(t)
+		defer env.close()
+		ctx, ses, bh := env.ctx, env.ses, env.bh
+		tenant := ses.GetTenantInfo()
 		stmt := &tree.CreatePitr{
 			Level: tree.PITRLEVELACCOUNT,
 		}
@@ -17052,8 +10066,7 @@ func Test_determineUserHasPrivilegeSet(t *testing.T) {
 		setPu("", pu)
 		ctx := defines.AttachAccountId(context.WithValue(context.Background(), config.ParameterUnitKey, pu), sysAccountID)
 		ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: rootName, DefaultRole: moAdminRoleName, TenantID: sysAccountID, UserID: rootID, DefaultRoleID: moAdminRoleID})
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		stub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer stub.Reset()
 		// No identity row exists, even though the old cache claims success.
@@ -17079,11 +10092,8 @@ func Test_determineUserCanGrantRolesToOthers(t *testing.T) {
 		ses := newTestSession(t, ctrl)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
+		_, reset := stubBackgroundExec()
+		defer reset()
 
 		lasStub := gostub.Stub(&loadActiveRolesForAuthorization, func(ctx context.Context, bh BackgroundExec, ses *Session, roleSetOfCurrentUser *btree.Set[int64]) error {
 			return moerr.NewInternalErrorNoCtx("")
@@ -17263,8 +10273,7 @@ func TestCopyTablePrivileges(t *testing.T) {
 		dstSQL, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, "dst_db", "dst_tbl", 1001, timestamp.Timestamp{})
 		require.NoError(t, err)
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[srcSQL] = newMrsForCheckDatabaseTable(srcRows)
 		bh.sql2result[dstSQL] = newMrsForCheckDatabaseTable(dstRows)
 		bh.sql2result[copyTablePrivilegesSelectSQLForTest(srcID, timestamp.Timestamp{})] = newMrsForCopyTablePrivileges(privRows)
@@ -17462,8 +10471,7 @@ func TestCloneTargetTableExists(t *testing.T) {
 	ctx := context.WithValue(context.Background(), defines.TenantIDKey{}, uint32(1001))
 
 	t.Run("returns true when target table exists", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkSQL, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, "dst_db", "dst_tbl", 1001, timestamp.Timestamp{})
 		require.NoError(t, err)
 		bh.sql2result[checkSQL] = newMrsForCheckDatabaseTable([][]interface{}{{int64(10002)}})
@@ -17474,8 +10482,7 @@ func TestCloneTargetTableExists(t *testing.T) {
 	})
 
 	t.Run("returns false when target table does not exist", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkSQL, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, "dst_db", "dst_tbl", 1001, timestamp.Timestamp{})
 		require.NoError(t, err)
 		bh.sql2result[checkSQL] = newMrsForCheckDatabaseTable(nil)
@@ -17486,8 +10493,7 @@ func TestCloneTargetTableExists(t *testing.T) {
 	})
 
 	t.Run("returns catalog lookup error", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		checkSQL, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, "dst_db", "dst_tbl", 1001, timestamp.Timestamp{})
 		require.NoError(t, err)
 		bh.sql2err[checkSQL] = fmt.Errorf("catalog lookup failed")

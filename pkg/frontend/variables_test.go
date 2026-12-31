@@ -25,33 +25,59 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
-func TestEventSchedulerDefaultDisabled(t *testing.T) {
-	convey.Convey("event_scheduler default should be DISABLED", t, func() {
-		sv, ok := gSysVarsDefs["event_scheduler"]
-		convey.So(ok, convey.ShouldBeTrue)
-		convey.So(sv.Default, convey.ShouldEqual, "DISABLED")
-		// DISABLED must be a valid enum value so the default is convertible.
-		got, err := sv.Type.Convert(sv.Default)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(got, convey.ShouldEqual, "DISABLED")
-	})
+func TestSystemVariableDefinitions(t *testing.T) {
+	for name, def := range gSysVarsDefs {
+		require.Equal(t, name, def.GetName())
+		_, err := def.Type.Convert(def.Default)
+		require.NoError(t, err, "default for %s", name)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		scope         Scope
+		dynamic, hint bool
+		want          any
+	}{
+		{"port", ScopeGlobal, false, false, int64(6001)},
+		{"event_scheduler", ScopeGlobal, true, false, "DISABLED"},
+		{"lock_wait_timeout", ScopeBoth, true, true, defaultLockWaitTimeoutSeconds},
+		{"group_concat_max_len", ScopeBoth, true, true, int64(1024)},
+		{"sql_select_limit", ScopeBoth, true, false, ^uint64(0)},
+		{"long_query_time", ScopeBoth, true, false, float64(10)},
+		{"time_zone", ScopeBoth, true, true, "SYSTEM"},
+		{"query_max_workers", ScopeSession, true, true, int64(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def, ok := gSysVarsDefs[tc.name]
+			require.True(t, ok)
+			require.Equal(t, tc.scope, def.Scope)
+			require.Equal(t, tc.dynamic, def.Dynamic)
+			require.Equal(t, tc.hint, def.SetVarHintApplies)
+			require.Equal(t, tc.want, def.Default)
+			got, err := def.Type.Convert(def.Default)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
-func TestLockWaitTimeoutDefaultIsBounded(t *testing.T) {
-	convey.Convey("lock_wait_timeout default should fail fast", t, func() {
-		sv, ok := gSysVarsDefs["lock_wait_timeout"]
-		convey.So(ok, convey.ShouldBeTrue)
-		convey.So(sv.Default, convey.ShouldEqual, defaultLockWaitTimeoutSeconds)
-
-		got, err := sv.Type.Convert(sv.Default)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(got, convey.ShouldEqual, defaultLockWaitTimeoutSeconds)
-	})
+func TestSystemVariableTypeNames(t *testing.T) {
+	for _, name := range []string{"keep_files_on_create", "transferred"} {
+		require.Equal(t, InitSystemVariableBoolType(name), gSysVarsDefs[name].Type)
+	}
+	for _, name := range []string{"query_alloc_block_size", "table_open_cache"} {
+		typ, ok := gSysVarsDefs[name].Type.(SystemVariableIntType)
+		require.True(t, ok, name)
+		require.Equal(t, name, typ.name)
+	}
+	const shared = "shared_memory_base_name"
+	require.Equal(t, InitSystemVariableStringType(shared), gSysVarsDefs[shared].Type)
 }
 
 func TestInnoDBLockWaitTimeoutAlias(t *testing.T) {
@@ -199,18 +225,6 @@ func TestSetNumericBooleanAndDefault(t *testing.T) {
 	}
 }
 
-func TestGroupConcatMaxLenDefault(t *testing.T) {
-	convey.Convey("group_concat_max_len should use the MySQL default", t, func() {
-		sv, ok := gSysVarsDefs["group_concat_max_len"]
-		convey.So(ok, convey.ShouldBeTrue)
-		convey.So(sv.Default, convey.ShouldEqual, int64(1024))
-
-		got, err := sv.Type.Convert(sv.Default)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(got, convey.ShouldEqual, int64(1024))
-	})
-}
-
 func TestCTEMaxMemoryBytesDefinition(t *testing.T) {
 	sv, ok := gSysVarsDefs["cte_max_memory_bytes"]
 	assert.True(t, ok)
@@ -232,255 +246,92 @@ func TestCTEMaxMemoryBytesDefinition(t *testing.T) {
 }
 
 func TestScope(t *testing.T) {
-	convey.Convey("test scope", t, func() {
-		wanted := make(map[Scope]string)
-		for i := ScopeGlobal; i <= ScopeBoth; i++ {
-			wanted[i] = i.String()
-		}
-
-		convey.So(wanted[ScopeBoth], convey.ShouldEqual, ScopeBoth.String())
-	})
+	require.Equal(t, "GLOBAL", ScopeGlobal.String())
+	require.Equal(t, "SESSION", ScopeSession.String())
+	require.Equal(t, "GLOBAL, SESSION", ScopeBoth.String())
+	require.Equal(t, "UNKNOWN_SYSTEM_SCOPE", Scope(-1).String())
 }
 
 func TestSystemVariable(t *testing.T) {
-	convey.Convey("all", t, func() {
-		bt := SystemVariableBoolType{}
-		it := SystemVariableIntType{}
-		ut := SystemVariableUintType{}
-		dt := SystemVariableDoubleType{}
-		et := SystemVariableEnumType{}
-		sett := SystemVariableSetType{}
-		st := SystemVariableStringType{}
-		nt := SystemVariableNullType{}
-		svs := []SystemVariableType{
-			bt,
-			it,
-			ut,
-			dt,
-			et,
-			sett,
-			st,
-			nt,
-		}
+	for _, tc := range []struct {
+		typ   SystemVariableType
+		name  string
+		oid   types.T
+		mysql defines.MysqlType
+		zero  any
+	}{
+		{SystemVariableBoolType{}, "BOOL", types.T_bool, defines.MYSQL_TYPE_BOOL, int8(0)},
+		{SystemVariableIntType{}, "INT", types.T_int64, defines.MYSQL_TYPE_LONGLONG, int64(0)},
+		{SystemVariableUintType{}, "UINT", types.T_uint64, defines.MYSQL_TYPE_LONGLONG, uint64(0)},
+		{SystemVariableDoubleType{}, "DOUBLE", types.T_float64, defines.MYSQL_TYPE_DOUBLE, float64(0)},
+		{SystemVariableEnumType{}, "ENUM", types.T_varchar, defines.MYSQL_TYPE_VARCHAR, ""},
+		{InitSystemVariableSetType("modes", "A", "B"), "SET('A','B')", types.T_any, defines.MYSQL_TYPE_SET, ""},
+		{SystemVariableStringType{}, "STRING", types.T_varchar, defines.MYSQL_TYPE_VARCHAR, ""},
+		{SystemVariableNullType{}, "NULL", types.T_any, defines.MYSQL_TYPE_NULL, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.name, tc.typ.String())
+			require.Equal(t, tc.oid, tc.typ.Type())
+			require.Equal(t, tc.mysql, tc.typ.MysqlType())
+			require.Equal(t, tc.zero, tc.typ.Zero())
+		})
+	}
 
-		for _, sv := range svs {
-			_ = fmt.Sprintln(sv.String(), sv.Type(), sv.MysqlType(), sv.Zero())
-		}
-
-		btrt, err := nt.Convert(nil)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(btrt, convey.ShouldBeNil)
-
-		_, err = nt.Convert("string")
-		convey.So(err, convey.ShouldNotBeNil)
-
-		_, err = bt.Convert(0)
-		convey.So(err, convey.ShouldBeNil)
-
-		_, err = bt.Convert(1)
-		convey.So(err, convey.ShouldBeNil)
-
-	})
+	nt := SystemVariableNullType{}
+	value, err := nt.Convert(nil)
+	require.NoError(t, err)
+	require.Nil(t, value)
+	_, err = nt.Convert("string")
+	require.Error(t, err)
 }
 
 func Test_valueIsBoolTrue(t *testing.T) {
-	type args struct {
-		value interface{}
-	}
-	dumpWantErr := func(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
-		return false
-	}
-	tests := []struct {
-		name    string
-		args    args
-		want    bool
-		wantErr assert.ErrorAssertionFunc
+	for _, tc := range []struct {
+		name  string
+		value any
+		want  bool
 	}{
-		{
-			name: "bool/true",
-			args: args{
-				value: true,
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "bool/false",
-			args: args{
-				value: false,
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "int/1",
-			args: args{
-				value: 1,
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "int/0",
-			args: args{
-				value: 0,
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "int8/1",
-			args: args{
-				value: int8(1),
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "int8/0",
-			args: args{
-				value: int8(0),
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "int16/1",
-			args: args{
-				value: int16(1),
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "int16/0",
-			args: args{
-				value: int16(0),
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "int32/1",
-			args: args{
-				value: int32(1),
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "int32/0",
-			args: args{
-				value: int32(0),
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "int64/1",
-			args: args{
-				value: int64(1),
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "int64/0",
-			args: args{
-				value: int64(0),
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "uint8/1",
-			args: args{
-				value: uint8(1),
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "uint8/0",
-			args: args{
-				value: uint8(0),
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "uint16/1",
-			args: args{
-				value: uint16(1),
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "uint16/0",
-			args: args{
-				value: uint16(0),
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "uint32/1",
-			args: args{
-				value: uint32(1),
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "uint32/0",
-			args: args{
-				value: uint32(0),
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "uint64/1",
-			args: args{
-				value: uint64(1),
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "uint64/0",
-			args: args{
-				value: uint64(0),
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "string/on",
-			args: args{
-				value: "ON",
-			},
-			want:    true,
-			wantErr: dumpWantErr,
-		},
-		{
-			name: "string/off",
-			args: args{
-				value: "OFF",
-			},
-			want:    false,
-			wantErr: dumpWantErr,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := valueIsBoolTrue(tt.args.value)
-			if !tt.wantErr(t, err, fmt.Sprintf("valueIsBoolTrue(%v)", tt.args.value)) {
-				return
-			}
-			assert.Equalf(t, tt.want, got, "valueIsBoolTrue(%v)", tt.args.value)
+		{"bool/true", true, true},
+		{"bool/false", false, false},
+		{"int/1", 1, true},
+		{"int/0", 0, false},
+		{"int8/1", int8(1), true},
+		{"int8/0", int8(0), false},
+		{"int16/1", int16(1), true},
+		{"int16/0", int16(0), false},
+		{"int32/1", int32(1), true},
+		{"int32/0", int32(0), false},
+		{"int64/1", int64(1), true},
+		{"int64/0", int64(0), false},
+		{"uint/1", uint(1), true},
+		{"uint/0", uint(0), false},
+		{"uint16/1", uint16(1), true},
+		{"uint16/0", uint16(0), false},
+		{"uint32/1", uint32(1), true},
+		{"uint32/0", uint32(0), false},
+		{"uint64/1", uint64(1), true},
+		{"uint64/0", uint64(0), false},
+		{"string/on", "ON", true},
+		{"string/off", "OFF", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := valueIsBoolTrue(tc.value)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
 		})
+	}
+
+	// IsTrue accepts uint8 directly. The conversion used by valueIsBoolTrue rejects it.
+	for _, v := range []uint8{0, 1} {
+		t.Run(fmt.Sprintf("uint8/%d", v), func(t *testing.T) {
+			require.Equal(t, v == 1, SystemVariableBoolType{}.IsTrue(v))
+			_, err := valueIsBoolTrue(v)
+			require.ErrorIs(t, err, errorConvertToBoolFailed)
+		})
+	}
+	for _, v := range []any{2, -1, 1.5, "invalid"} {
+		_, err := valueIsBoolTrue(v)
+		require.ErrorIs(t, err, errorConvertToBoolFailed, "input %v", v)
 	}
 }
 
