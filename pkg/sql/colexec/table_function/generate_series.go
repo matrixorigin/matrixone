@@ -54,18 +54,24 @@ type generateSeriesArg struct {
 }
 
 func getInt64Value(proc *process.Process, vec *vector.Vector, nth int, nullOK bool, errMsg string) (int64, bool, error) {
-	if vec.IsNull(uint64(nth)) {
+	// Vector.IsNull, inlined because this runs for every input row: a constant
+	// NULL may have no data and no bit in its null bitmap.
+	row, constant := nth, vec.IsConst()
+	if constant {
+		row = 0
+	}
+	if vec.GetNulls().Contains(uint64(row)) || constant && len(vec.GetData()) == 0 {
 		if nullOK {
 			return 0, false, nil
-		} else {
-			return 0, false, moerr.NewInvalidInputf(proc.Ctx, "the value of %s can't be NULL", errMsg)
 		}
+		return 0, false, moerr.NewInvalidInputf(proc.Ctx, "the value of %s can't be NULL", errMsg)
 	}
-	if vec.GetType().Oid == types.T_int32 {
-		return int64(vector.GetFixedAtNoTypeCheck[int32](vec, nth)), true, nil
-	} else if vec.GetType().Oid == types.T_int64 {
-		return vector.GetFixedAtNoTypeCheck[int64](vec, nth), true, nil
-	} else {
+	switch vec.GetType().Oid {
+	case types.T_int32:
+		return int64(vector.GetFixedAtNoTypeCheck[int32](vec, row)), true, nil
+	case types.T_int64:
+		return vector.GetFixedAtNoTypeCheck[int64](vec, row), true, nil
+	default:
 		return 0, false, moerr.NewInvalidInputf(proc.Ctx, "the type of %s must be int32 or int64", errMsg)
 	}
 }
@@ -228,10 +234,9 @@ func (g *generateSeriesArg) start(tf *TableFunction, proc *process.Process, nthR
 		return moerr.NewNotSupportedf(proc.Ctx, "generate_series not support type %s", resTyp.Oid.String())
 	}
 
+	// call cleans the batch before it fills it.
 	if g.batch == nil {
 		g.batch = tf.createResultBatch(proc.Mp())
-	} else {
-		g.batch.CleanOnlyData()
 	}
 
 	return nil

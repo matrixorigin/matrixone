@@ -168,6 +168,10 @@ func (st *genRandomState) start(tf *TableFunction, proc *process.Process, nthRow
 		if err != nil {
 			return err
 		}
+		// Int63n panics on such a maximum. Without rows it is never called.
+		if st.iMax <= 0 && st.total > 0 {
+			return moerr.NewInvalidInput(proc.Ctx, "gen_random iMax must be positive")
+		}
 	} else {
 		if st.method == rMethodInt64N {
 			return moerr.NewInvalidInput(proc.Ctx, "int64n must have a max value")

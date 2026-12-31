@@ -42,6 +42,8 @@ func TestTableFunctionNullArguments(t *testing.T) {
 		rets     []types.Type
 		wantErr  string
 		wantRows int
+		// The function takes this argument only as a constant.
+		constantOnly bool
 	}{
 		{
 			name:     "generate_series only argument",
@@ -114,6 +116,17 @@ func TestTableFunctionNullArguments(t *testing.T) {
 			wantErr:  "gen_random iMax can't be NULL",
 		},
 		{
+			name:     "generate_random_int64 seed without a positive max",
+			newState: func() tvfState { return &genRandomState{genInt64: true} },
+			args:     []any{number(3), int64Type, "int64n", number(0)},
+			wantErr:  "gen_random iMax must be positive",
+		},
+		{
+			name:     "generate_random_int64 no rows without a positive max",
+			newState: func() tvfState { return &genRandomState{genInt64: true} },
+			args:     []any{number(0), int64Type, "int64n", number(0)},
+		},
+		{
 			name:     "unnest json",
 			newState: func() tvfState { return new(unnestState) },
 			args:     []any{jsonType, "$", true},
@@ -126,6 +139,22 @@ func TestTableFunctionNullArguments(t *testing.T) {
 			args:     []any{varcharType, "$", false},
 			attrs:    []string{"value"},
 			rets:     []types.Type{jsonType},
+		},
+		{
+			name:         "unnest path",
+			newState:     func() tvfState { return new(unnestState) },
+			args:         []any{"[1]", varcharType, false},
+			wantErr:      "invalid json path",
+			constantOnly: true,
+		},
+		{
+			name:         "unnest outer",
+			newState:     func() tvfState { return new(unnestState) },
+			args:         []any{"[1]", "$", types.T_bool.ToType()},
+			attrs:        []string{"value"},
+			rets:         []types.Type{jsonType},
+			wantRows:     1,
+			constantOnly: true,
 		},
 		{
 			name:     "load_file_chunks file",
@@ -146,6 +175,9 @@ func TestTableFunctionNullArguments(t *testing.T) {
 		},
 	} {
 		for _, constant := range []bool{false, true} {
+			if tc.constantOnly && !constant {
+				continue
+			}
 			name := tc.name + "/flat"
 			if constant {
 				name = tc.name + "/constant"

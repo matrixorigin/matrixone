@@ -169,11 +169,17 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 			return moerr.NewInvalidInput(proc.Ctx, "unnest: second and third arguments must be scalar")
 		}
 
-		if u.path, err = types.ParseStringToPath(pathVec.UnsafeGetStringAt(0)); err != nil {
+		// A NULL path is an invalid empty path, and a NULL outer flag is false.
+		// A constant NULL has no value to read.
+		var path string
+		if !pathVec.IsNull(0) {
+			path = pathVec.UnsafeGetStringAt(0)
+		}
+		if u.path, err = types.ParseStringToPath(path); err != nil {
 			return err
 		}
 
-		u.outer = vector.MustFixedColWithTypeCheck[bool](outerVec)[0]
+		u.outer = !outerVec.IsNull(0) && vector.MustFixedColWithTypeCheck[bool](outerVec)[0]
 		u.batch = tf.createResultBatch(proc.Mp())
 		u.inited = true
 	}

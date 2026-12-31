@@ -208,8 +208,13 @@ select count(*) as n from (select cast(null as int) as k) o cross apply generate
 select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(3, o.k) g;
 select count(*) as n from (select cast(null as varchar) as k) o cross apply generate_random_int64(3, 42, o.k) g;
 select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(3, 42, 'int64n', o.k) g;
+select i64 from generate_random_int64(3, 42, 'int64n', 0) g;
+select i64 from generate_random_int64(0, 42, 'int64n', 0) g;
+select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(3, o.k, 'int64n', -1) g;
 select u.value from (select cast(null as json) as k) o cross apply unnest(o.k) u;
 select u.value from (select cast(null as varchar) as k) o cross apply unnest(o.k) u;
 select u.value from (select cast(null as json) as k) o outer apply unnest(o.k) u;
+select u.value from (select cast(null as varchar) as k) o cross apply unnest('[1]', o.k) u;
+select u.value from (select cast(null as bool) as k) o cross apply unnest('[1]', '$', o.k) u;
 select g.chunk_id from (select cast(null as varchar) as k) o cross apply load_file_chunks(o.k, 10) g;
 select g.chunk_id from (select cast(null as int) as k) o cross apply load_file_chunks('file:///unused', o.k) g;
