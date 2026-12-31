@@ -151,7 +151,7 @@ type testReplayCommitter struct {
 	err error
 }
 
-func (c testReplayCommitter) Commit(context.Context) error {
+func (c testReplayCommitter) CommitReplay(context.Context) error {
 	return c.err
 }
 

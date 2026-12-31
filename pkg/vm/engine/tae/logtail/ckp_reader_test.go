@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
@@ -629,6 +630,52 @@ func TestReadMetaPreservesSharedStats(t *testing.T) {
 		require.ElementsMatch(t, want, got)
 		require.Zero(t, mp.CurrNB())
 	}
+}
+
+// After CacheCheckpointMeta, a table needs no read of the file, also if other
+// values that were used several times filled the cache. The statistics
+// that many tables share are dictionary-coded in the cache.
+func TestCacheCheckpointMeta(t *testing.T) {
+	ranges := make([]ckputil.TableRange, 1024)
+	for i := range ranges {
+		ranges[i] = checkpointMetaRange(uint64(i/2+1), ckputil.ObjectType_Data, i%2)
+	}
+	fs, loc, mp := makeCheckpointMetaFixture(t, ranges)
+	ctx := t.Context()
+	mp2 := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp2)
+	for i := range 40 { // 40 indexes of about 1 MiB in a cache of 32 MiB
+		other := make([]ckputil.TableRange, 8192)
+		for j := range other {
+			other[j] = checkpointMetaRange(uint64(j+1), ckputil.ObjectType_Data, i*8192+j)
+		}
+		otherLoc := writeCheckpointMetaFixture(t, fs, mp2, other)
+		for range 3 {
+			_, release, err := readMetaBatch(ctx, otherLoc, fs)
+			require.NoError(t, err)
+			release()
+		}
+	}
+	cached, err := CacheCheckpointMeta(ctx, loc, fs)
+	require.NoError(t, err)
+	require.True(t, cached)
+	var counters perfcounter.CounterSet
+	ctx = perfcounter.WithCounterSet(ctx, &counters)
+	for _, tid := range []uint64{1, 300, 512} {
+		data, tombstone, err := readMetaWithTableID(ctx, loc, tid, mp, fs)
+		require.NoError(t, err)
+		require.Equal(t, ranges[2*tid-2:2*tid], data)
+		require.Empty(t, tombstone)
+	}
+	memory := &counters.FileService.Cache.Memory
+	require.Positive(t, memory.Read.Load())
+	require.Equal(t, memory.Read.Load(), memory.Hit.Load())
+
+	require.NoError(t, fs.Delete(ctx, loc.Name().String()))
+	fs.FlushCache(ctx)
+	cached, err = CacheCheckpointMeta(ctx, loc, fs)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+	require.False(t, cached)
 }
 
 func TestReadMetaWithTableIDSelectedRanges(t *testing.T) {
