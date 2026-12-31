@@ -173,3 +173,32 @@ func Test_updatePubTableList(t *testing.T) {
 	err := updatePubTableList(context.Background(), nil, "information_schema", "t1")
 	require.NoError(t, err)
 }
+
+func TestPreservesRestorePublicationForExactObject(t *testing.T) {
+	const account uint32 = 7
+	const database, table = "app", "orders"
+	for _, kind := range []string{catalog.SystemOrdinaryRel, catalog.SystemViewRel} {
+		t.Run(kind, func(t *testing.T) {
+			ordinary := defines.AttachAccountId(t.Context(), account)
+			replacement := WithRestorePublicationReplacement(t.Context(), account, database, table, kind)
+			for _, tc := range []struct {
+				name                  string
+				ctx                   context.Context
+				database, table, kind string
+				want                  bool
+			}{
+				{"matching DROP", defines.AttachAccountId(replacement, account), database, table, kind, true},
+				{"normal DROP", ordinary, database, table, kind, false},
+				{"missing account", replacement, database, table, kind, false},
+				{"different account", defines.AttachAccountId(replacement, account+1), database, table, kind, false},
+				{"different database", defines.AttachAccountId(replacement, account), "other", table, kind, false},
+				{"different table", defines.AttachAccountId(replacement, account), database, "other", kind, false},
+				{"different kind", defines.AttachAccountId(replacement, account), database, table, catalog.SystemExternalRel, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					require.Equal(t, tc.want, preservesRestorePublication(tc.ctx, tc.database, tc.table, tc.kind))
+				})
+			}
+		})
+	}
+}

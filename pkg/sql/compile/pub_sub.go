@@ -129,6 +129,28 @@ func dropSubscription(ctx context.Context, c *Compile, dbName string) error {
 	return c.runSqlWithAccountIdAndOptions(sql, sysAccountId, executor.StatementOption{}.WithDisableLog())
 }
 
+type restorePublicationReplacementKey struct{}
+
+type restorePublicationReplacement struct {
+	account               uint32
+	database, table, kind string
+}
+
+// WithRestorePublicationReplacement keeps publication lists intact while this
+// restore transaction replaces the specified current object.
+func WithRestorePublicationReplacement(ctx context.Context, account uint32, database, table, kind string) context.Context {
+	return context.WithValue(ctx, restorePublicationReplacementKey{}, restorePublicationReplacement{account, database, table, kind})
+}
+
+func preservesRestorePublication(ctx context.Context, database, table, kind string) bool {
+	target, ok := ctx.Value(restorePublicationReplacementKey{}).(restorePublicationReplacement)
+	if !ok || database != target.database || table != target.table || kind != target.kind {
+		return false
+	}
+	account, err := defines.GetAccountId(ctx)
+	return err == nil && account == target.account
+}
+
 func updatePubTableList(ctx context.Context, c *Compile, dbName, dropTblName string) error {
 	// skip system databases
 	if slices.Contains(sysDatabases, dbName) {
