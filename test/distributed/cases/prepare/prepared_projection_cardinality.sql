@@ -74,4 +74,17 @@ EXECUTE capture_labels USING @projection_value, @upgrade_id, @projection_value;
 SELECT task_id, label FROM saved_events ORDER BY task_id;
 DEALLOCATE PREPARE capture_labels;
 
+-- The first execution broadcasts one value. NULL makes the same expression
+-- read a distinct fallback from each row on the next execution.
+CREATE TABLE fallback_rows(id INT PRIMARY KEY, d INT, hit INT);
+INSERT INTO fallback_rows VALUES (1, 7, 0), (2, 8, 0);
+PREPARE fill_hits FROM 'UPDATE fallback_rows SET hit = COALESCE(?, d)';
+SET @p = 19;
+EXECUTE fill_hits USING @p;
+SELECT hit FROM fallback_rows ORDER BY id;
+SET @p = NULL;
+EXECUTE fill_hits USING @p;
+SELECT hit FROM fallback_rows ORDER BY id;
+DEALLOCATE PREPARE fill_hits;
+
 DROP DATABASE prepared_projection_cardinality;
