@@ -16,6 +16,7 @@ package aggexec
 
 import (
 	"math/bits"
+	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -230,7 +231,8 @@ type countTables [4][countTableSlots]uint16
 // than rows of different groups. A state in one chunk therefore counts four
 // rows at a time and keeps what repeats out of the state: a run of one group
 // in a register, and the rows of a state of few groups, which repeat within
-// a few rows whatever their order, in local tables.
+// a few rows whatever their order, in local tables. A state in several chunks
+// goes through countManyChunks.
 func (ae *aggExec) countRows(groups []uint64) {
 	if len(ae.state) == 1 && len(groups) >= countMinRows {
 		vals := chunkArr[int64](ae.state[0].vecs[0])[:ae.state[0].length]
@@ -239,6 +241,14 @@ func (ae *aggExec) countRows(groups []uint64) {
 		} else {
 			countManyGroups(vals, groups)
 		}
+		return
+	}
+	if n := len(ae.state); n > 1 {
+		last := &ae.state[n-1]
+		if len(ae.countChunks) != n || ae.countChunks[n-1] != countChunkAddr(last) {
+			ae.refreshCountChunks()
+		}
+		countManyChunks(ae.countChunks, uint64(n-1)<<aggBatchSizeShift+uint64(last.length), groups)
 		return
 	}
 	lastX := -1
@@ -254,6 +264,92 @@ func (ae *aggExec) countRows(groups []uint64) {
 			vals = chunkArr[int64](ae.state[x].vecs[0])
 		}
 		vals[g&aggBatchSizeMask]++
+	}
+}
+
+// countChunkAddr is the address of the counts of a chunk.
+func countChunkAddr(st *aggState) unsafe.Pointer {
+	return unsafe.Pointer(unsafe.SliceData(chunkArr[int64](st.vecs[0])))
+}
+
+// refreshCountChunks brings ae.countChunks up to date after ae.state got
+// more chunks, or its last chunk moved. Only the last chunk grows, so the
+// chunks before the one that was the last are where they were. Free and Flush
+// drop the addresses with the chunks.
+//
+//go:noinline
+func (ae *aggExec) refreshCountChunks() {
+	known := len(ae.countChunks) - 1
+	if known < 0 || known >= len(ae.state) {
+		known = 0
+	}
+	ae.countChunks = ae.countChunks[:known]
+	for i := known; i < len(ae.state); i++ {
+		st := &ae.state[i]
+		if i < len(ae.state)-1 && (st.length != AggBatchSize ||
+			st.vecs[0].Length() != AggBatchSize || st.vecs[0].Capacity() < AggBatchSize) {
+			panic("incomplete COUNT chunk before last chunk")
+		}
+		ae.countChunks = append(ae.countChunks, countChunkAddr(st))
+	}
+}
+
+// countManyChunks adds one to the count of each matched group of a state of
+// total groups in several chunks, all but the last of them full.
+//
+// The counts of a large state are not in the cache. What makes them cheap is
+// that the core loads many of them at once, and how many depends on how short
+// the loop is: its window holds a fixed number of instructions and loads. A
+// row therefore reads its group id, the address of its chunk and the count,
+// nothing else, and one compare finds both the unmatched row, whose id wraps
+// around, and an id out of range.
+func countManyChunks(chunks []unsafe.Pointer, total uint64, groups []uint64) {
+	base := unsafe.Pointer(unsafe.SliceData(chunks))
+	i := 0
+	for ; i+4 <= len(groups); i += 4 {
+		a, b, c, d := groups[i]-1, groups[i+1]-1, groups[i+2]-1, groups[i+3]-1
+		if a < total {
+			*countAddr(base, a)++
+		} else {
+			checkUnmatched(a)
+		}
+		if b < total {
+			*countAddr(base, b)++
+		} else {
+			checkUnmatched(b)
+		}
+		if c < total {
+			*countAddr(base, c)++
+		} else {
+			checkUnmatched(c)
+		}
+		if d < total {
+			*countAddr(base, d)++
+		} else {
+			checkUnmatched(d)
+		}
+	}
+	for _, group := range groups[i:] {
+		if g := group - 1; g < total {
+			*countAddr(base, g)++
+		} else {
+			checkUnmatched(g)
+		}
+	}
+}
+
+// countAddr is the address of the count of the zero-based group g, which must
+// be in range; chunks points to the addresses of the chunks.
+func countAddr(chunks unsafe.Pointer, g uint64) *int64 {
+	chunk := *(*unsafe.Pointer)(unsafe.Add(chunks, (g>>aggBatchSizeShift)*8))
+	return (*int64)(unsafe.Add(chunk, (g&aggBatchSizeMask)*8))
+}
+
+// checkUnmatched panics unless g, a zero-based group out of range, is that of
+// a row without a group.
+func checkUnmatched(g uint64) {
+	if g+1 != GroupNotMatched {
+		panic("aggregate group out of range")
 	}
 }
 

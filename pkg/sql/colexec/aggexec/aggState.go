@@ -20,6 +20,7 @@ import (
 	"fmt"
 	io "io"
 	"math"
+	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
@@ -1938,7 +1939,10 @@ type aggExec struct {
 	mp     *mpool.MPool
 	baseMP *mpool.MPool
 	aggInfo
-	chunkSize  int
+	chunkSize int
+	// In a multi-chunk COUNT, each chunk before the last is full and
+	// stays in place. Clear countChunks before freeing or replacing
+	// chunks, as Free and Flush do.
 	state      []aggState
 	standby    []aggState
 	allocation *AllocationAccount
@@ -1951,6 +1955,10 @@ type aggExec struct {
 	// write, reused, and freed with the executor.
 	wireScratch *vector.Vector
 	wireView    aggState
+	// countChunks caches COUNT vector addresses for countRows. Only the
+	// last chunk may move as state grows. Replacing or freeing earlier
+	// chunks must invalidate the cache first (see Free and Flush).
+	countChunks []unsafe.Pointer
 	// mayHoldNarrow is set while a chunk may store narrow sums.
 	mayHoldNarrow bool
 	// objectScratch is the scratch buffer of an Object column's kernels
@@ -2553,6 +2561,7 @@ func (ag *aggState) size() int64 {
 
 func (ae *aggExec) Free() {
 	ae.distinctFixedAdmission = nil
+	ae.countChunks = nil
 	for _, st := range ae.state {
 		st.free(ae.mp)
 	}
