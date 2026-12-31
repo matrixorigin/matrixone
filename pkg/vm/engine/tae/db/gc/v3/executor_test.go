@@ -434,9 +434,15 @@ func TestActiveSnapshotsAcrossGCWindows(t *testing.T) {
 	tables.SetActiveSnapshots([]types.TS{ts(36)})
 	buffer := MakeGCWindowBuffer(mpool.MB)
 	defer buffer.Close(mp)
+	var submitted []string
 	files, _, err := window.ExecuteGlobalCheckpointBasedGC(ctx, ckp, tables, nil,
-		&gcTableExistenceRunner{}, nil, buffer, mpool.MB, 64, 0.000001, mp, fs)
+		&gcTableExistenceRunner{}, nil, buffer, mpool.MB, 64, 0.000001, mp, fs,
+		func(batch []string) error {
+			submitted = append(submitted, batch...)
+			return nil
+		})
 	require.NoError(t, err)
+	require.ElementsMatch(t, files, submitted)
 	// The open lifetime of 4 and the conflicting drops of 8 are still
 	// protected while there is any reader at or after their creation.
 	require.ElementsMatch(t, names(1, 2), files)
