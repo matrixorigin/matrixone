@@ -759,7 +759,9 @@ func TestStreamProducerPanicRecoveryAndTerminalProtocol(t *testing.T) {
 	// Producer panics inside background goroutine; Read must recover it as an error,
 	// close streamCh, and Close must not hang.
 	attrs := []string{catalog.FullText2Search_OutCol_DocId, catalog.FullText2Search_OutCol_Score}
-	_, err = r.Read(context.Background(), attrs, nil, mp, pkScoreBatch(mp))
+	out := pkScoreBatch(mp)
+	t.Cleanup(func() { out.Clean(mp) })
+	_, err = r.Read(context.Background(), attrs, nil, mp, out)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "synthetic stream producer panic")
 	require.NoError(t, r.Close())
@@ -791,7 +793,9 @@ func TestStreamNormalEOFCancelsDerivedContext(t *testing.T) {
 	defer func() { require.NoError(t, r.Close()) }()
 
 	attrs := []string{catalog.FullText2Search_OutCol_DocId, catalog.FullText2Search_OutCol_Score}
-	eof, err := r.Read(context.Background(), attrs, nil, mp, pkScoreBatch(mp))
+	out := pkScoreBatch(mp)
+	t.Cleanup(func() { out.Clean(mp) })
+	eof, err := r.Read(context.Background(), attrs, nil, mp, out)
 	require.NoError(t, err)
 	require.True(t, eof)
 	require.NotNil(t, capturedDone)
@@ -812,11 +816,20 @@ func TestTopKWiresEmitDoneAndClearsOutOnError(t *testing.T) {
 	key := "__test_ft2_topk_emitdone_key"
 
 	var gotDone <-chan struct{}
+	var incCol *vectorindex.ColumnBuffer
 	stub := &stubCachedSearch{
 		searchIntoFn: func(_ *sqlexec.SqlProcess, _ any, rt vectorindex.RuntimeConfig, out *vectorindex.SearchOutput) error {
 			gotDone = rt.EmitDone
 			out.Keys = int64ColumnBuffer(1, 2)
-			out.Dists = []float32{1.0, 0.5}
+			out.Dists = make([]float32, 2, 8)
+			out.Dists[0], out.Dists[1] = 1.0, 0.5
+			incCol = &vectorindex.ColumnBuffer{
+				Type:  types.T_int64,
+				Data:  make([]byte, 8, 64),
+				Nulls: make([]bool, 1, 8),
+				N:     1,
+			}
+			out.Include = []*vectorindex.ColumnBuffer{incCol}
 			return context.Canceled
 		},
 	}
@@ -833,8 +846,18 @@ func TestTopKWiresEmitDoneAndClearsOutOnError(t *testing.T) {
 	defer func() { require.NoError(t, r.Close()) }()
 
 	attrs := []string{catalog.FullText2Search_OutCol_DocId, catalog.FullText2Search_OutCol_Score}
-	_, err = r.Read(context.Background(), attrs, nil, mp, pkScoreBatch(mp))
+	out := pkScoreBatch(mp)
+	t.Cleanup(func() { out.Clean(mp) })
+	// Pre-fill reusable output batch to verify Read clears stale rows on start() error.
+	require.NoError(t, vector.AppendFixed[int64](out.Vecs[0], 99, false, mp))
+	require.NoError(t, vector.AppendFixed[float32](out.Vecs[1], 1.25, false, mp))
+	out.SetRowCount(1)
+
+	_, err = r.Read(context.Background(), attrs, nil, mp, out)
 	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, out.RowCount(), "Read error must clear stale output batch rows")
+	require.Zero(t, out.Vecs[0].Length())
+	require.Zero(t, out.Vecs[1].Length())
 	require.NotNil(t, gotDone, "Top-K RuntimeConfig must propagate proc.Ctx.Done() via EmitDone")
 	cancel()
 	select {
@@ -845,6 +868,13 @@ func TestTopKWiresEmitDoneAndClearsOutOnError(t *testing.T) {
 	u := r.(*reader)
 	require.Zero(t, u.out.Keys.N, "Top-K error must reset u.out.Keys")
 	require.Empty(t, u.out.Dists, "Top-K error must reset u.out.Dists")
+	require.Equal(t, 8, cap(u.out.Dists), "Top-K error must preserve u.out.Dists capacity")
+	require.Empty(t, u.out.Include, "Top-K error must reset u.out.Include")
+	require.Equal(t, 1, cap(u.out.Include), "Top-K error must preserve u.out.Include capacity")
+	require.NotNil(t, incCol)
+	require.Zero(t, incCol.N, "Top-K error must reset retained Include ColumnBuffer")
+	require.Empty(t, incCol.Data)
+	require.Equal(t, 64, cap(incCol.Data))
 }
 
 func TestProbeTailProducerPanicRecoveryAndFullErrChDoesNotDeadlock(t *testing.T) {
@@ -859,7 +889,9 @@ func TestProbeTailProducerPanicRecoveryAndFullErrChDoesNotDeadlock(t *testing.T)
 		}
 		u := probeTailReader(proc)
 		defer func() { require.NoError(t, u.Close()) }()
-		_, err := u.emitProbeTail(mp, pkScoreBatch(mp))
+		out := pkScoreBatch(mp)
+		t.Cleanup(func() { out.Clean(mp) })
+		_, err := u.emitProbeTail(mp, out)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "synthetic probe tail panic")
 	})
@@ -876,7 +908,9 @@ func TestProbeTailProducerPanicRecoveryAndFullErrChDoesNotDeadlock(t *testing.T)
 			panic("panic after errCh already full")
 		}
 		u := probeTailReader(proc)
-		_, err := u.emitProbeTail(mp, pkScoreBatch(mp))
+		out := pkScoreBatch(mp)
+		t.Cleanup(func() { out.Clean(mp) })
+		_, err := u.emitProbeTail(mp, out)
 		require.Error(t, err)
 		require.NoError(t, u.Close())
 	})

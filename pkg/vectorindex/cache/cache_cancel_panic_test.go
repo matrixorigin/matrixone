@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
@@ -50,6 +51,11 @@ type gatedLoadAlgo struct {
 	panicInvalidate bool
 	panicDestroy    bool
 	panicIsStale    bool
+	preloadErr      error
+	loadErr         error
+	searchIntoErr   error
+	searchIntoDirty bool
+	searchErr       error
 	staleResult     bool
 	staleErr        error
 
@@ -70,7 +76,7 @@ func (a *gatedLoadAlgo) Preload(*sqlexec.SqlProcess) error {
 	if a.panicPreload {
 		panic("synthetic preload panic")
 	}
-	return nil
+	return a.preloadErr
 }
 
 func (a *gatedLoadAlgo) Load(*sqlexec.SqlProcess) error {
@@ -84,7 +90,7 @@ func (a *gatedLoadAlgo) Load(*sqlexec.SqlProcess) error {
 	if a.panicLoad {
 		panic("synthetic load panic")
 	}
-	return nil
+	return a.loadErr
 }
 
 func (a *gatedLoadAlgo) GetIndexSize() (int64, int64) {
@@ -124,6 +130,9 @@ func (a *gatedLoadAlgo) Search(*sqlexec.SqlProcess, any, vectorindex.RuntimeConf
 	if a.searchRelease != nil {
 		<-a.searchRelease
 	}
+	if a.searchErr != nil {
+		return []int64{42}, []float64{1.0}, a.searchErr
+	}
 	return []int64{42}, []float64{1.0}, nil
 }
 
@@ -131,7 +140,7 @@ func (a *gatedLoadAlgo) SearchFloat32(*sqlexec.SqlProcess, any, vectorindex.Runt
 	return nil
 }
 
-func (a *gatedLoadAlgo) SearchInto(*sqlexec.SqlProcess, any, vectorindex.RuntimeConfig, *vectorindex.SearchOutput) error {
+func (a *gatedLoadAlgo) SearchInto(_ *sqlexec.SqlProcess, _ any, _ vectorindex.RuntimeConfig, out *vectorindex.SearchOutput) error {
 	a.searches.Add(1)
 	if a.searchStarted != nil {
 		a.searchOnce.Do(func() { close(a.searchStarted) })
@@ -139,7 +148,21 @@ func (a *gatedLoadAlgo) SearchInto(*sqlexec.SqlProcess, any, vectorindex.Runtime
 	if a.searchRelease != nil {
 		<-a.searchRelease
 	}
-	return nil
+	if a.searchIntoDirty && out != nil {
+		if out.Keys != nil {
+			out.Keys.Data = append(out.Keys.Data, 1, 2, 3, 4, 5, 6, 7, 8)
+			out.Keys.N++
+		}
+		out.Dists = append(out.Dists, 3.14)
+		for _, col := range out.Include {
+			if col != nil {
+				col.Data = append(col.Data, 1, 2, 3, 4, 5, 6, 7, 8)
+				col.Nulls = append(col.Nulls, false)
+				col.N++
+			}
+		}
+	}
+	return a.searchIntoErr
 }
 
 func (a *gatedLoadAlgo) Destroy() {
@@ -205,8 +228,7 @@ func TestCacheCancelAfterLoadRetiresOnlyEmptyGeneration(t *testing.T) {
 					err = c.SearchInto(sp, "k", algo, nil, rt, &vectorindex.SearchOutput{})
 				case "Read":
 					err = c.Read(sp, "k", algo, func(VectorIndexSearchIf) error {
-						t.Fatal("cancelled read reached its callback")
-						return nil
+						return errors.New("cancelled read reached its callback")
 					})
 				}
 				require.ErrorIs(t, err, context.Canceled)
@@ -476,6 +498,13 @@ func TestAcquireReadLockNoABBADeadlockWithEvictIdleEntry(t *testing.T) {
 	afterIdleClaim = nil
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
+	errCh := make(chan error, 1)
+	recordErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func(id int) {
@@ -487,11 +516,15 @@ func TestAcquireReadLockNoABBADeadlockWithEvictIdleEntry(t *testing.T) {
 				default:
 				}
 				if id%2 == 0 {
-					_, _, serr := c.Search(ctxSqlProc(context.Background()), "stress", &gatedLoadAlgo{}, nil, vectorindex.RuntimeConfig{})
-					require.NoError(t, serr)
+					if _, _, serr := c.Search(ctxSqlProc(context.Background()), "stress", &gatedLoadAlgo{}, nil, vectorindex.RuntimeConfig{}); serr != nil {
+						recordErr(serr)
+						return
+					}
 				} else {
-					serr := c.SearchInto(ctxSqlProc(context.Background()), "stress", &gatedLoadAlgo{}, nil, vectorindex.RuntimeConfig{}, &vectorindex.SearchOutput{})
-					require.NoError(t, serr)
+					if serr := c.SearchInto(ctxSqlProc(context.Background()), "stress", &gatedLoadAlgo{}, nil, vectorindex.RuntimeConfig{}, &vectorindex.SearchOutput{}); serr != nil {
+						recordErr(serr)
+						return
+					}
 				}
 			}
 		}(i)
@@ -519,6 +552,11 @@ func TestAcquireReadLockNoABBADeadlockWithEvictIdleEntry(t *testing.T) {
 	case <-stressDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("stress loop deadlocked between Search/SearchInto and RemoveIdle")
+	}
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	default:
 	}
 }
 
@@ -887,4 +925,117 @@ func TestCheckStaleTransientErrorsDoNotTriggerReloadStorm(t *testing.T) {
 	for i := 2; i < n; i++ {
 		require.Zero(t, algos[i].destroys.Load())
 	}
+}
+
+func TestCacheSearchIntoClearsOutputAndPreservesCapacityOnError(t *testing.T) {
+	makeDirtyOut := func() (*vectorindex.SearchOutput, *vectorindex.ColumnBuffer) {
+		incCol := &vectorindex.ColumnBuffer{
+			Type:  types.T_int64,
+			Data:  make([]byte, 8, 64),
+			Nulls: make([]bool, 1, 8),
+			N:     1,
+		}
+		incSlice := make([]*vectorindex.ColumnBuffer, 1, 2)
+		incSlice[0] = incCol
+		dists := make([]float32, 1, 16)
+		dists[0] = 9.5
+		return &vectorindex.SearchOutput{
+			Keys:    &vectorindex.ColumnBuffer{Type: types.T_int64, Data: make([]byte, 8, 64), Nulls: make([]bool, 1, 8), N: 1},
+			Dists:   dists,
+			Include: incSlice,
+		}, incCol
+	}
+	assertClearedWithCap := func(t *testing.T, out *vectorindex.SearchOutput, incCol *vectorindex.ColumnBuffer) {
+		t.Helper()
+		require.Zero(t, out.Keys.N)
+		require.Empty(t, out.Keys.Data)
+		require.Equal(t, 64, cap(out.Keys.Data))
+		require.Empty(t, out.Keys.Nulls)
+		require.Equal(t, 8, cap(out.Keys.Nulls))
+		require.Empty(t, out.Dists)
+		require.Equal(t, 16, cap(out.Dists))
+		require.Empty(t, out.Include)
+		require.Equal(t, 2, cap(out.Include))
+		require.Zero(t, incCol.N)
+		require.Empty(t, incCol.Data)
+		require.Equal(t, 64, cap(incCol.Data))
+		require.Empty(t, incCol.Nulls)
+		require.Equal(t, 8, cap(incCol.Nulls))
+	}
+
+	t.Run("pre_cancelled_ctx_and_emit_done", func(t *testing.T) {
+		c := NewVectorIndexCache()
+		t.Cleanup(func() { c.Destroy() })
+
+		dlCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		out, inc := makeDirtyOut()
+		err := c.SearchInto(ctxSqlProc(dlCtx), "k_dl", &gatedLoadAlgo{}, nil, vectorindex.RuntimeConfig{}, out)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assertClearedWithCap(t, out, inc)
+
+		closed := make(chan struct{})
+		close(closed)
+		out, inc = makeDirtyOut()
+		err = c.SearchInto(ctxSqlProc(context.Background()), "k_done", &gatedLoadAlgo{}, nil, vectorindex.RuntimeConfig{EmitDone: closed}, out)
+		require.ErrorIs(t, err, context.Canceled)
+		assertClearedWithCap(t, out, inc)
+	})
+
+	t.Run("preload_and_load_errors", func(t *testing.T) {
+		c := NewVectorIndexCache()
+		t.Cleanup(func() { c.Destroy() })
+
+		preloadErr := errors.New("synthetic preload failure")
+		out, inc := makeDirtyOut()
+		err := c.SearchInto(ctxSqlProc(context.Background()), "k_preload", &gatedLoadAlgo{preloadErr: preloadErr}, nil, vectorindex.RuntimeConfig{}, out)
+		require.ErrorIs(t, err, preloadErr)
+		assertClearedWithCap(t, out, inc)
+
+		loadErr := errors.New("synthetic load failure")
+		out, inc = makeDirtyOut()
+		err = c.SearchInto(ctxSqlProc(context.Background()), "k_load", &gatedLoadAlgo{loadErr: loadErr}, nil, vectorindex.RuntimeConfig{}, out)
+		require.ErrorIs(t, err, loadErr)
+		assertClearedWithCap(t, out, inc)
+	})
+
+	t.Run("algo_search_into_partial_write_error_and_direct_entry_error", func(t *testing.T) {
+		c := NewVectorIndexCache()
+		t.Cleanup(func() { c.Destroy() })
+
+		searchErr := errors.New("synthetic algo searchInto failure")
+		out, inc := makeDirtyOut()
+		err := c.SearchInto(ctxSqlProc(context.Background()), "k_algo", &gatedLoadAlgo{
+			searchIntoDirty: true,
+			searchIntoErr:   searchErr,
+		}, nil, vectorindex.RuntimeConfig{}, out)
+		require.ErrorIs(t, err, searchErr)
+		assertClearedWithCap(t, out, inc)
+
+		// Direct VectorIndexSearch.SearchInto and Search error exits.
+		entry := newVectorIndexSearch(&gatedLoadAlgo{
+			searchIntoDirty: true,
+			searchIntoErr:   searchErr,
+			searchErr:       searchErr,
+		})
+		require.NoError(t, entry.Load(nil))
+		t.Cleanup(func() { entry.Destroy() })
+
+		out, inc = makeDirtyOut()
+		err = entry.SearchInto(ctxSqlProc(context.Background()), nil, vectorindex.RuntimeConfig{}, out)
+		require.ErrorIs(t, err, searchErr)
+		assertClearedWithCap(t, out, inc)
+
+		dlCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		out, inc = makeDirtyOut()
+		err = entry.SearchInto(ctxSqlProc(dlCtx), nil, vectorindex.RuntimeConfig{}, out)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assertClearedWithCap(t, out, inc)
+
+		keys, dists, err := entry.Search(ctxSqlProc(context.Background()), nil, nil, vectorindex.RuntimeConfig{})
+		require.ErrorIs(t, err, searchErr)
+		require.Nil(t, keys)
+		require.Nil(t, dists)
+	})
 }

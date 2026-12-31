@@ -331,20 +331,37 @@ func TestFulltext2SearchPreservesCtxErrAndClearsOutOnCancel(t *testing.T) {
 	dlProc.Ctx = dlCtx
 	dlSp := sqlexec.NewSqlProcess(dlProc)
 
-	// Pre-fill reusable SearchOutput with stale rows to verify SearchInto clears it on cancel.
-	out := &vectorindex.SearchOutput{
-		Keys:  &vectorindex.ColumnBuffer{Type: types.T_int64, Data: make([]byte, 8), N: 1},
-		Dists: []float32{9.9},
-		Include: []*vectorindex.ColumnBuffer{
-			{Type: types.T_int64, Data: make([]byte, 8), N: 1},
-		},
+	// Pre-fill reusable SearchOutput with stale rows and retained capacity to verify
+	// SearchInto clears logical output while preserving reusable capacity and original error.
+	incCol := &vectorindex.ColumnBuffer{
+		Type:  types.T_int64,
+		Data:  make([]byte, 8, 64),
+		Nulls: make([]bool, 1, 8),
+		N:     1,
 	}
+	out := &vectorindex.SearchOutput{
+		Keys:    &vectorindex.ColumnBuffer{Type: types.T_int64, Data: make([]byte, 8, 64), Nulls: make([]bool, 1, 8), N: 1},
+		Dists:   make([]float32, 1, 16),
+		Include: []*vectorindex.ColumnBuffer{incCol},
+	}
+	out.Dists[0] = 9.9
 	err := s.SearchInto(dlSp, Fulltext2Query{Pattern: []byte("fox"), Boolean: true, Algo: BM25},
 		vectorindex.RuntimeConfig{Limit: 10, EmitDone: dlCtx.Done()}, out)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Zero(t, out.Keys.N, "cancelled SearchInto must clear stale Keys")
+	require.Empty(t, out.Keys.Data)
+	require.Equal(t, 64, cap(out.Keys.Data), "cancelled SearchInto must preserve Keys capacity")
+	require.Empty(t, out.Keys.Nulls)
+	require.Equal(t, 8, cap(out.Keys.Nulls), "cancelled SearchInto must preserve Keys Nulls capacity")
 	require.Empty(t, out.Dists, "cancelled SearchInto must clear stale Dists")
+	require.Equal(t, 16, cap(out.Dists), "cancelled SearchInto must preserve Dists capacity")
 	require.Empty(t, out.Include, "cancelled SearchInto must clear stale Include")
+	require.Equal(t, 1, cap(out.Include), "cancelled SearchInto must preserve Include slice capacity")
+	require.Zero(t, incCol.N, "cancelled SearchInto must reset retained Include ColumnBuffer")
+	require.Empty(t, incCol.Data)
+	require.Equal(t, 64, cap(incCol.Data), "cancelled SearchInto must preserve Include ColumnBuffer capacity")
+	require.Empty(t, incCol.Nulls)
+	require.Equal(t, 8, cap(incCol.Nulls))
 
 	_, _, err = s.Search(dlSp, Fulltext2Query{Pattern: []byte("fox"), Boolean: true, Algo: BM25},
 		vectorindex.RuntimeConfig{Limit: 10, EmitDone: dlCtx.Done()})
@@ -367,6 +384,90 @@ func TestFulltext2SearchPreservesCtxErrAndClearsOutOnCancel(t *testing.T) {
 			EmitDone: cCtx.Done(),
 		})
 	require.ErrorIs(t, err, context.Canceled)
+
+	// 3. prepare() failure exits (unloaded, invalid payload, invalid include preds, empty-index
+	//    invalid BOOLEAN / cancellation) must also clear logical output while preserving capacity
+	//    and the original error.
+	assertClearedWithCap := func(t *testing.T, out *vectorindex.SearchOutput, inc *vectorindex.ColumnBuffer) {
+		t.Helper()
+		require.Zero(t, out.Keys.N)
+		require.Empty(t, out.Keys.Data)
+		require.Equal(t, 64, cap(out.Keys.Data))
+		require.Empty(t, out.Dists)
+		require.Equal(t, 16, cap(out.Dists))
+		require.Empty(t, out.Include)
+		require.Equal(t, 2, cap(out.Include))
+		require.Zero(t, inc.N)
+		require.Empty(t, inc.Data)
+		require.Equal(t, 64, cap(inc.Data))
+		require.Empty(t, inc.Nulls)
+		require.Equal(t, 8, cap(inc.Nulls))
+	}
+	makeDirtyOut := func() (*vectorindex.SearchOutput, *vectorindex.ColumnBuffer) {
+		inc := &vectorindex.ColumnBuffer{
+			Type:  types.T_int64,
+			Data:  make([]byte, 8, 64),
+			Nulls: make([]bool, 1, 8),
+			N:     1,
+		}
+		incSlice := make([]*vectorindex.ColumnBuffer, 1, 2)
+		incSlice[0] = inc
+		dists := make([]float32, 1, 16)
+		dists[0] = 7.5
+		return &vectorindex.SearchOutput{
+			Keys:    &vectorindex.ColumnBuffer{Type: types.T_int64, Data: make([]byte, 8, 64), N: 1},
+			Dists:   dists,
+			Include: incSlice,
+		}, inc
+	}
+
+	t.Run("prepare_unloaded_clears_out", func(t *testing.T) {
+		dirty, inc := makeDirtyOut()
+		unloaded := NewFulltext2Search(TableConfig{IndexTable: "__unloaded"})
+		err := unloaded.SearchInto(newSearchProc(t), Fulltext2Query{Pattern: []byte("fox")}, vectorindex.RuntimeConfig{Limit: 10}, dirty)
+		require.ErrorContains(t, err, "not loaded")
+		assertClearedWithCap(t, dirty, inc)
+	})
+
+	t.Run("prepare_invalid_payload_clears_out", func(t *testing.T) {
+		dirty, inc := makeDirtyOut()
+		err := s.SearchInto(newSearchProc(t), "bad payload", vectorindex.RuntimeConfig{Limit: 10}, dirty)
+		require.ErrorContains(t, err, "invalid query payload")
+		assertClearedWithCap(t, dirty, inc)
+	})
+
+	t.Run("prepare_invalid_include_preds_clears_out", func(t *testing.T) {
+		dirty, inc := makeDirtyOut()
+		err := s.SearchInto(newSearchProc(t), Fulltext2Query{Pattern: []byte("fox"), IncludePredsJSON: []byte("{bad")}, vectorindex.RuntimeConfig{Limit: 10}, dirty)
+		require.Error(t, err)
+		assertClearedWithCap(t, dirty, inc)
+	})
+
+	t.Run("prepare_empty_index_invalid_boolean_clears_out", func(t *testing.T) {
+		dirty, inc := makeDirtyOut()
+		emptyS := NewFulltext2Search(TableConfig{IndexTable: "__empty", Parser: ParserDefault})
+		emptyS.idx = NewIndex(nil, nil)
+		emptyS.loaded = true
+		deep := make([]byte, MaxBooleanNestingDepth+1)
+		for i := range deep {
+			deep[i] = '('
+		}
+		err := emptyS.SearchInto(newSearchProc(t), Fulltext2Query{Pattern: deep, Boolean: true}, vectorindex.RuntimeConfig{Limit: 10}, dirty)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+		assertClearedWithCap(t, dirty, inc)
+	})
+
+	t.Run("fill_include_error_clears_partial_out_and_preserves_cap", func(t *testing.T) {
+		dirty, inc := makeDirtyOut()
+		incS := &Fulltext2Search{idx: incIdx(t), loaded: true, cfg: TableConfig{IndexTable: "__inc", Parser: ParserDefault}}
+		// Force encodePk failure in fillInclude after out.Keys/out.Dists and column 0 are partially populated.
+		incS.idx.segments[0].includeTypes[1] = int32(types.T_any)
+		err := incS.SearchInto(newSearchProc(t), Fulltext2Query{Pattern: []byte("x"), Algo: BM25},
+			vectorindex.RuntimeConfig{Limit: 10, RequestedIncludeColumns: []string{"status", "prio"}}, dirty)
+		require.Error(t, err)
+		assertClearedWithCap(t, dirty, inc)
+	})
 }
 
 func TestLoadAllBasesPanicFreesMappedSegments(t *testing.T) {
@@ -378,6 +479,7 @@ func TestLoadAllBasesPanicFreesMappedSegments(t *testing.T) {
 	csum1 := indexfile.Checksum(raw1)
 
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	prevRun := runSql
 	t.Cleanup(func() { runSql = prevRun })
 	call := 0
@@ -388,8 +490,14 @@ func TestLoadAllBasesPanicFreesMappedSegments(t *testing.T) {
 			// SELECT index_id FROM metadata -> two base ids.
 			bat := batch.NewWithSize(1)
 			bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
-			require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte("base-1"), false, mp))
-			require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte("base-2"), false, mp))
+			if err := vector.AppendBytes(bat.Vecs[0], []byte("base-1"), false, mp); err != nil {
+				bat.Clean(mp)
+				return executor.Result{}, err
+			}
+			if err := vector.AppendBytes(bat.Vecs[0], []byte("base-2"), false, mp); err != nil {
+				bat.Clean(mp)
+				return executor.Result{}, err
+			}
 			bat.SetRowCount(2)
 			return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
 		case 2:
@@ -398,9 +506,18 @@ func TestLoadAllBasesPanicFreesMappedSegments(t *testing.T) {
 			bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
 			bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
 			bat.Vecs[2] = vector.NewVec(types.T_int64.ToType(), mp)
-			require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(csum1), false, mp))
-			require.NoError(t, vector.AppendFixed[int64](bat.Vecs[1], int64(len(raw1)), false, mp))
-			require.NoError(t, vector.AppendFixed[int64](bat.Vecs[2], int64(100), false, mp))
+			if err := vector.AppendBytes(bat.Vecs[0], []byte(csum1), false, mp); err != nil {
+				bat.Clean(mp)
+				return executor.Result{}, err
+			}
+			if err := vector.AppendFixed[int64](bat.Vecs[1], int64(len(raw1)), false, mp); err != nil {
+				bat.Clean(mp)
+				return executor.Result{}, err
+			}
+			if err := vector.AppendFixed[int64](bat.Vecs[2], int64(100), false, mp); err != nil {
+				bat.Clean(mp)
+				return executor.Result{}, err
+			}
 			bat.SetRowCount(1)
 			return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
 		default:
@@ -440,8 +557,25 @@ func TestEmptyIndexCancellationConsistency(t *testing.T) {
 	s.idx = NewIndex(nil, nil)
 	s.loaded = true
 
-	err = s.SearchInto(sp, Fulltext2Query{Pattern: []byte("alpha"), Boolean: true}, vectorindex.RuntimeConfig{Limit: 10, EmitDone: dlCtx.Done()}, &vectorindex.SearchOutput{})
+	incCol := &vectorindex.ColumnBuffer{Type: types.T_int64, Data: make([]byte, 8, 32), Nulls: make([]bool, 1, 4), N: 1}
+	out := &vectorindex.SearchOutput{
+		Keys:    &vectorindex.ColumnBuffer{Type: types.T_int64, Data: make([]byte, 8, 32), N: 1},
+		Dists:   make([]float32, 1, 8),
+		Include: []*vectorindex.ColumnBuffer{incCol},
+	}
+	out.Dists[0] = 4.2
+	err = s.SearchInto(sp, Fulltext2Query{Pattern: []byte("alpha"), Boolean: true}, vectorindex.RuntimeConfig{Limit: 10, EmitDone: dlCtx.Done()}, out)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, out.Keys.N)
+	require.Empty(t, out.Keys.Data)
+	require.Equal(t, 32, cap(out.Keys.Data))
+	require.Empty(t, out.Dists)
+	require.Equal(t, 8, cap(out.Dists))
+	require.Empty(t, out.Include)
+	require.Equal(t, 1, cap(out.Include))
+	require.Zero(t, incCol.N)
+	require.Empty(t, incCol.Data)
+	require.Equal(t, 32, cap(incCol.Data))
 
 	_, _, err = s.Search(sp, Fulltext2Query{Pattern: []byte("alpha"), Boolean: true}, vectorindex.RuntimeConfig{Limit: 10, EmitDone: dlCtx.Done()})
 	require.ErrorIs(t, err, context.DeadlineExceeded)

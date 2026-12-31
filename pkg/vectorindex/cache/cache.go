@@ -993,6 +993,22 @@ func (s *VectorIndexSearch) Search(sqlproc *sqlexec.SqlProcess, newalgo VectorIn
 	})
 }
 
+func clearSearchOutput(out *vectorindex.SearchOutput) {
+	if out == nil {
+		return
+	}
+	if out.Keys != nil {
+		out.Keys.Reset()
+	}
+	out.Dists = out.Dists[:0]
+	for _, col := range out.Include {
+		if col != nil {
+			col.Reset()
+		}
+	}
+	out.Include = out.Include[:0]
+}
+
 func (s *VectorIndexSearch) read(ctx context.Context, rt vectorindex.RuntimeConfig, read func(VectorIndexSearchIf) (any, []float64, error)) (keys any, distances []float64, err error) {
 	if err = s.acquireReadLock(ctx, rt.EmitDone); err != nil {
 		return nil, nil, err
@@ -1014,12 +1030,21 @@ func (s *VectorIndexSearch) read(ctx context.Context, rt vectorindex.RuntimeConf
 	if rt.EmptyGeneration != nil {
 		*rt.EmptyGeneration = algoEmptyGeneration(s)
 	}
-	return keys, distances, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return keys, distances, nil
 }
 
 // SearchInto mirrors Search but routes to the box-free SearchInto (caller-owned out
 // SearchResult). Same shared-read-lock / status discipline.
 func (s *VectorIndexSearch) SearchInto(sqlproc *sqlexec.SqlProcess, query any, rt vectorindex.RuntimeConfig, out *vectorindex.SearchOutput) error {
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			clearSearchOutput(out)
+		}
+	}()
 	if err := s.acquireReadLock(searchCtx(sqlproc), rt.EmitDone); err != nil {
 		return err
 	}
@@ -1033,7 +1058,11 @@ func (s *VectorIndexSearch) SearchInto(sqlproc *sqlexec.SqlProcess, query any, r
 	if rt.EmptyGeneration != nil {
 		*rt.EmptyGeneration = algoEmptyGeneration(s)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	succeeded = true
+	return nil
 }
 
 // implementation of VectorIndexCache
@@ -1828,6 +1857,12 @@ func (c *VectorIndexCache) useUncached(sqlproc *sqlexec.SqlProcess, key string, 
 // Same LoadOrStore / retryable-load discipline as Search.
 func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf,
 	query any, rt vectorindex.RuntimeConfig, out *vectorindex.SearchOutput) error {
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			clearSearchOutput(out)
+		}
+	}()
 	var emptyGen bool
 	rt.EmptyGeneration = &emptyGen
 	for {
@@ -1872,6 +1907,7 @@ func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, n
 		// Do not retain a vector-less generation; see Search. out already holds the (empty)
 		// result and is caller-owned, so the teardown frees nothing it references.
 		c.retireEmptyGeneration(key, algo, loaded, emptyGen)
+		succeeded = true
 		return nil
 	}
 }

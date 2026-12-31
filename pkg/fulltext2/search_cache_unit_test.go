@@ -424,12 +424,16 @@ func TestFulltext2IsStaleQueryError(t *testing.T) {
 
 func TestFulltext2IsStaleClassificationAndGenReset(t *testing.T) {
 	mp := mpool.MustNewZero()
-	int64Res := func(v int64) executor.Result {
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	int64Res := func(v int64) (executor.Result, error) {
 		bat := batch.NewWithSize(1)
 		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
-		require.NoError(t, vector.AppendFixed[int64](bat.Vecs[0], v, false, mp))
+		if err := vector.AppendFixed[int64](bat.Vecs[0], v, false, mp); err != nil {
+			bat.Clean(mp)
+			return executor.Result{}, err
+		}
 		bat.SetRowCount(1)
-		return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}
+		return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
 	}
 
 	orig := runSqlAutoCommit
@@ -453,9 +457,9 @@ func TestFulltext2IsStaleClassificationAndGenReset(t *testing.T) {
 		runSqlAutoCommit = func(context.Context, string, uint32, string, string) (executor.Result, error) {
 			call++
 			if call%2 == 1 {
-				return int64Res(qTs), nil
+				return int64Res(qTs)
 			}
-			return int64Res(qTail), nil
+			return int64Res(qTail)
 		}
 
 		qTs, qTail = 100, 5
@@ -515,7 +519,7 @@ func TestFulltext2IsStaleClassificationAndGenReset(t *testing.T) {
 		runSqlAutoCommit = func(context.Context, string, uint32, string, string) (executor.Result, error) {
 			call++
 			if call == 1 {
-				return int64Res(100), nil
+				return int64Res(100)
 			}
 			return executor.Result{}, errors.Join(moerr.NewRPCTimeoutNoCtx(), nil)
 		}
@@ -544,8 +548,9 @@ func TestFulltext2IsStaleClassificationAndGenReset(t *testing.T) {
 
 	t.Run("is_stale_concurrent_with_destroy_is_race_free", func(t *testing.T) {
 		runSqlAutoCommit = func(context.Context, string, uint32, string, string) (executor.Result, error) {
-			return int64Res(100), nil
+			return int64Res(100)
 		}
+		errCh := make(chan error, 32)
 		for range 32 {
 			s := makeSearch()
 			var wg sync.WaitGroup
@@ -554,7 +559,12 @@ func TestFulltext2IsStaleClassificationAndGenReset(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				_, _ = s.IsStale()
+				if _, err := s.IsStale(); err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+				}
 			}()
 			go func() {
 				defer wg.Done()
@@ -568,6 +578,11 @@ func TestFulltext2IsStaleClassificationAndGenReset(t *testing.T) {
 			}()
 			close(start)
 			wg.Wait()
+		}
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+		default:
 		}
 	})
 }

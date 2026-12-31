@@ -128,6 +128,15 @@ func (s *Fulltext2Search) queryIndex(rt vectorindex.RuntimeConfig) *Index {
 	return &idx
 }
 
+func resolveEmitDone(proc *sqlexec.SqlProcess, rt vectorindex.RuntimeConfig) vectorindex.RuntimeConfig {
+	if rt.EmitDone == nil && proc != nil && (proc.Proc != nil || proc.SqlCtx != nil) {
+		if ctx := proc.GetContext(); ctx != nil {
+			rt.EmitDone = ctx.Done()
+		}
+	}
+	return rt
+}
+
 var _ veccache.VectorIndexSearchIf = (*Fulltext2Search)(nil)
 
 // NewFulltext2Search returns an unloaded search handle; the cache calls Load before
@@ -491,6 +500,7 @@ func translateStopErr(proc *sqlexec.SqlProcess, err error) error {
 // box-free SearchInto instead; this []any form is the streaming (Emit) path and the legacy
 // non-covered return.
 func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectorindex.RuntimeConfig) (keys any, distances []float64, err error) {
+	rt = resolveEmitDone(proc, rt)
 	q, k, pf, free, empty, err := s.prepare(proc, query, rt)
 	defer free()
 	if err != nil {
@@ -535,6 +545,29 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 	return keysOut, dist, nil
 }
 
+func clearIncludeBuffers(out *vectorindex.SearchOutput) {
+	if out == nil {
+		return
+	}
+	for _, col := range out.Include {
+		if col != nil {
+			col.Reset()
+		}
+	}
+	out.Include = out.Include[:0]
+}
+
+func clearSearchOutput(out *vectorindex.SearchOutput) {
+	if out == nil {
+		return
+	}
+	if out.Keys != nil {
+		out.Keys.Reset()
+	}
+	out.Dists = out.Dists[:0]
+	clearIncludeBuffers(out)
+}
+
 // SearchInto is the box-free LIMIT-path twin of Search: it fills the caller-owned out
 // SearchOutput (pk column, scores, covered INCLUDE columns) instead of returning boxed []any
 // keys — so a warm query allocates nothing for its results (the TVF pools out and Resets it
@@ -545,6 +578,13 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 	if out == nil {
 		return moerr.NewInternalError(proc.GetContext(), "fulltext2 SearchInto: nil out")
 	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			clearSearchOutput(out)
+		}
+	}()
+	rt = resolveEmitDone(proc, rt)
 	q, k, pf, free, empty, err := s.prepare(proc, query, rt)
 	defer free()
 	if err != nil {
@@ -560,15 +600,13 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 	out.Keys.Type = types.T(pkType)
 	out.Dists = out.Dists[:0]
 	if empty {
-		out.Include = out.Include[:0]
+		clearIncludeBuffers(out)
+		succeeded = true
 		return nil
 	}
 
 	results, err := s.runTopK(q, k, pf, rt)
 	if err != nil {
-		out.Keys.Reset()
-		out.Dists = out.Dists[:0]
-		out.Include = out.Include[:0]
 		return translateStopErr(proc, err)
 	}
 	// pk column (box-free re-encode of each already-materialized boxed pk) + scores.
@@ -581,11 +619,9 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 		out.Dists = append(out.Dists, results[i].Score)
 	}
 	if err := s.fillInclude(rt, results, out); err != nil {
-		out.Keys.Reset()
-		out.Dists = out.Dists[:0]
-		out.Include = out.Include[:0]
 		return err
 	}
+	succeeded = true
 	return nil
 }
 
@@ -602,7 +638,7 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 // is the transport map + the reflection AppendAny.
 func (s *Fulltext2Search) fillInclude(rt vectorindex.RuntimeConfig, results []Result, out *vectorindex.SearchOutput) error {
 	if len(rt.RequestedIncludeColumns) == 0 {
-		out.Include = out.Include[:0]
+		clearIncludeBuffers(out)
 		return nil
 	}
 	it := s.idx.includeTypes()

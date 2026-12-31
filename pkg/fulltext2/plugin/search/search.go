@@ -264,6 +264,22 @@ func (*reader) GetOrderBy() []*plan.OrderBySpec      { return nil }
 func (*reader) SetIndexParam(*plan.IndexReaderParam) {}
 func (*reader) SetFilterZM(objectio.ZoneMap)         {}
 
+func clearSearchOutput(out *vectorindex.SearchOutput) {
+	if out == nil {
+		return
+	}
+	if out.Keys != nil {
+		out.Keys.Reset()
+	}
+	out.Dists = out.Dists[:0]
+	for _, col := range out.Include {
+		if col != nil {
+			col.Reset()
+		}
+	}
+	out.Include = out.Include[:0]
+}
+
 // Read emits the next batch of the search result into out; it returns true at
 // the end of the result.
 func (u *reader) Read(_ context.Context, attrs []string, _ *plan.Expr, mp *mpool.MPool, out *batch.Batch) (bool, error) {
@@ -272,18 +288,25 @@ func (u *reader) Read(_ context.Context, attrs []string, _ *plan.Expr, mp *mpool
 	}
 	if !u.inited {
 		if err := u.init(attrs); err != nil {
+			if out != nil {
+				out.CleanOnlyData()
+			}
 			return false, err
 		}
 	}
 	if !u.started {
 		u.started = true
 		if err := u.start(); err != nil {
+			if out != nil {
+				out.CleanOnlyData()
+			}
 			return false, err
 		}
 	}
 	out.CleanOnlyData()
 	n, err := u.next(mp, out)
 	if err != nil {
+		out.CleanOnlyData()
 		return false, err
 	}
 	if n == 0 {
@@ -719,7 +742,13 @@ func (u *reader) applyMembership() error {
 }
 
 // start runs the query.
-func (u *reader) start() (err error) {
+func (u *reader) start() error {
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			clearSearchOutput(u.out)
+		}
+	}()
 	proc := u.proc
 	u.offset = 0
 	u.limit = u.plannedLimit
@@ -854,6 +883,7 @@ func (u *reader) start() (err error) {
 				return err
 			})
 		}()
+		succeeded = true
 		return nil
 	}
 
@@ -878,13 +908,9 @@ func (u *reader) start() (err error) {
 		rt.SearchedBuildTS = &u.tailSearchedBuildTS // captured under the cache lock during the search
 	}
 	if err := veccache.Cache.SearchInto(sp, cacheKey, newsearch, q, rt, u.out); err != nil {
-		if u.out.Keys != nil {
-			u.out.Keys.Reset()
-		}
-		u.out.Dists = u.out.Dists[:0]
-		u.out.Include = u.out.Include[:0]
 		return err
 	}
+	succeeded = true
 	return nil
 }
 
