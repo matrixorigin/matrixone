@@ -321,11 +321,23 @@ func applyAlterCopyPrimaryRebind(
 	if alterCtx == nil || len(alterCtx.pendingPrimaryRebind) == 0 {
 		return nil
 	}
+	return applyAlterCopyKeyRebind(cctx, copyTableDef, alterCtx, "PRIMARY", alterCtx.pendingPrimaryRebind)
+}
+
+// Use the existing referenced-key selection owner for both PRIMARY and
+// UNIQUE retirements. Keep the COPY's stored self-FK and catalog row atomic.
+func applyAlterCopyKeyRebind(
+	cctx CompilerContext,
+	copyTableDef *TableDef,
+	alterCtx *AlterTableContext,
+	name string,
+	columns []string,
+) error {
 	if len(copyTableDef.RefChildTbls) == 0 {
 		return nil
 	}
 	rebinds, err := resolveForeignKeyBoundIndexDrops(
-		cctx, copyTableDef, "PRIMARY", alterCtx.pendingPrimaryRebind, true, copyTableDef, nil)
+		cctx, copyTableDef, name, columns, true, copyTableDef, nil)
 	if err != nil {
 		return err
 	}
@@ -348,8 +360,10 @@ func applyAlterCopyPrimaryRebind(
 				}
 			}
 		}
-		alterCtx.UpdateSqls = append(alterCtx.UpdateSqls, GetSqlForUpdateFkReferencedIndex(
-			rebind.childDatabase, rebind.childTable, rebind.constraintName, rebind.newIndexName))
+		sql := GetSqlForUpdateFkReferencedIndex(rebind.childDatabase, rebind.childTable, rebind.constraintName, rebind.newIndexName)
+		if !slices.Contains(alterCtx.UpdateSqls, sql) {
+			alterCtx.UpdateSqls = append(alterCtx.UpdateSqls, sql)
+		}
 	}
 	return nil
 }

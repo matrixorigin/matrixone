@@ -64,7 +64,7 @@ func Test_getSqlForAccountInfo(t *testing.T) {
 				"WITH db_counts AS (",
 				"COUNT(DISTINCT md.dat_id) AS db_count",
 				"tbl_counts AS (",
-				"COUNT(DISTINCT mt.rel_id) AS tbl_count",
+				"COUNT(*) AS tbl_count",
 				"JOIN db_counts ON ma.account_id = db_counts.account_id",
 				"JOIN tbl_counts ON ma.account_id = tbl_counts.account_id",
 			},
