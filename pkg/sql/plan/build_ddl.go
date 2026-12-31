@@ -3159,6 +3159,7 @@ func buildCreateTable(
 				// CLONE have no user-supplied column or key declarations, so
 				// the private CREATE can carry existing auto-increment tails.
 				if cloneStmt != nil || partitionLike || restoreReplay {
+					replay.retainForeignKeyLayout = true
 					replay.allowedAutoIncrementTails = autoIncrementTailColumns(tableDef)
 				}
 				if cloneStmt != nil || partitionLike {
@@ -7705,12 +7706,12 @@ type foreignKeyBoundIndexRebind struct {
 	newIndexName   string
 }
 
-// foreignKeyReferencedIndexCovered reports whether the parent currently has a
-// real PRIMARY/UNIQUE key under the given name that covers the foreign key's
-// referenced columns. A bare name match proves nothing: a table without a
-// declared primary key still carries a fake physical primary, and a dropped
-// index's name can be recreated on unrelated columns.
-func foreignKeyReferencedIndexCovered(parentTableDef *TableDef, name string, referredColumns []string) bool {
+// foreignKeyRecordedIndexCovered confirms the identity of an existing
+// recorded PRIMARY/UNIQUE binding. Historical prefix parts are retained here;
+// selecting a different binding always uses full-part eligibility. A bare name
+// match proves nothing: a fake physical primary or recreated index on unrelated
+// columns must not be mistaken for the recorded key.
+func foreignKeyRecordedIndexCovered(parentTableDef *TableDef, name string, referredColumns []string) bool {
 	if parentTableDef == nil || name == "" || len(referredColumns) == 0 {
 		return false
 	}
@@ -7806,7 +7807,7 @@ func resolveForeignKeyBoundIndexDrops(
 				continue
 			}
 			if fk.ReferencedIndexName != droppedIndexName {
-				if !foreignKeyReferencedIndexCovered(parentTableDef, fk.ReferencedIndexName, referredColumns) {
+				if !foreignKeyRecordedIndexCovered(parentTableDef, fk.ReferencedIndexName, referredColumns) {
 					// The recorded binding names a key this parent no longer
 					// has: catalog binding updates applied by an earlier
 					// rebind may not be visible in this resolved child yet.
@@ -9245,6 +9246,9 @@ type FkData struct {
 	// columns. During an asynchronous same-version offset upgrade, legacy SQL
 	// remains valid against both the old and partially upgraded table layouts.
 	catalogLayout foreignKeyCatalogLayout
+	// preserveHistoricalPrefix is set only for an already authored layout
+	// being physically reconstructed. New bindings must use full key parts.
+	preserveHistoricalPrefix bool
 }
 
 // getForeignKeyData prepares the foreign key data.
@@ -9295,6 +9299,7 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 		name2ColDef[colDef.Name] = colDef
 	}
 	gctx := ctx.GetContext()
+	fkData.preserveHistoricalPrefix = trustedForeignKeyLayoutRebuild(gctx)
 	// SET NULL writes the child key directly. Check before resolving the
 	// parent, including when foreign_key_checks=0 defers binding.
 	// Physical reconstruction can carry an already existing layout.
@@ -9335,6 +9340,16 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	}
 	for i, part := range refer.KeyParts {
 		fkData.ColsReferred.Cols[i] = part.ColName.ColName()
+	}
+
+	// Restore the specific binding only for a retained, planner-owned
+	// schema. Expression replay alone (including ordinary CREATE LIKE) does
+	// not authorize a newly selected historical prefix key.
+	if replay := ddlReplayForTable(gctx, tableDef.Name); replay != nil && replay.retainForeignKeyLayout {
+		if existing := retainedReplayForeignKey(replay.target, fkData.Def.Name, fkData.Cols.Cols); existing != nil {
+			fkData.preserveHistoricalPrefix = true
+			fkData.Def.ReferencedIndexName = existing.ReferencedIndexName
+		}
 	}
 
 	// get foreign table & their columns
@@ -9426,6 +9441,32 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	return &fkData, nil
 }
 
+// retainedReplayForeignKey matches the planner-owned constraint being replayed
+// by name and ordered child-column identity. Unrelated new declarations do not
+// inherit the compatibility exception from the table's expression replay.
+func retainedReplayForeignKey(target *TableDef, name string, columns []string) *plan.ForeignKeyDef {
+	if target == nil || name == "" || len(columns) == 0 {
+		return nil
+	}
+	for _, existing := range target.Fkeys {
+		if existing == nil || !strings.EqualFold(existing.Name, name) || len(existing.Cols) != len(columns) {
+			continue
+		}
+		match := true
+		for i, id := range existing.Cols {
+			col := FindColumnByColId(target.Cols, id)
+			if col == nil || !strings.EqualFold(col.Name, columns[i]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return existing
+		}
+	}
+	return nil
+}
+
 func foreignKeyActionOrigin(option tree.ReferenceOptionType) plan.ForeignKeyDef_RefActionOrigin {
 	if option == tree.REFERENCE_OPTION_INVALID {
 		return plan.ForeignKeyDef_ACTION_ORIGIN_DEFAULT
@@ -9443,12 +9484,36 @@ type foreignKeyReferencedKey struct {
 // leading prefix of a PRIMARY/UNIQUE key. PRIMARY wins ties; otherwise the
 // lexicographically first named UNIQUE key wins.
 func selectForeignKeyReferencedIndex(parentTableDef *TableDef, referredColumns []string, preferred ...string) (string, bool) {
+	return selectForeignKeyReferencedIndexWithPolicy(parentTableDef, referredColumns, false, preferred...)
+}
+
+// An ordered leading set of columns is not the same thing as an index on
+// only the first N characters/bytes of a referenced column. Only the parts
+// used by the FK must be full-length; unrelated trailing parts do not
+// disqualify an otherwise eligible leading key.
+func foreignKeyFullReferencedParts(index *IndexDef, referredColumns []string) bool {
+	if !foreignKeyReferencedColumnsMatch(index.Parts, referredColumns) {
+		return false
+	}
+	prefixes, err := catalog.IndexPrefixLengthsFromParamsWithError(index.IndexAlgoParams)
+	if err != nil {
+		return false
+	}
+	for _, column := range referredColumns {
+		if prefixes[column] > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func selectForeignKeyReferencedIndexWithPolicy(parentTableDef *TableDef, referredColumns []string, preserveHistoricalPrefix bool, preferred ...string) (string, bool) {
 	keys := make([]foreignKeyReferencedKey, 0, len(parentTableDef.Indexes)+1)
 	if parentTableDef.Pkey != nil {
 		keys = append(keys, foreignKeyReferencedKey{name: "PRIMARY", columns: parentTableDef.Pkey.Names})
 	}
 	for _, index := range parentTableDef.Indexes {
-		if index.Unique {
+		if index.Unique && (preserveHistoricalPrefix || foreignKeyFullReferencedParts(index, referredColumns)) {
 			keys = append(keys, foreignKeyReferencedKey{name: index.IndexName, columns: index.Parts})
 		}
 	}
@@ -9484,7 +9549,9 @@ func ForeignKeyReferencedIndexMatches(parent *plan.TableDef, columns []uint64, n
 		}
 		names[i] = col.Name
 	}
-	_, matched := selectForeignKeyReferencedIndex(parent, names, name)
+	// This checks a named historical key on physical reconstruction, not
+	// eligibility for selecting a new binding.
+	_, matched := selectForeignKeyReferencedIndexWithPolicy(parent, names, true, name)
 	return matched
 }
 
@@ -9507,7 +9574,7 @@ func HealedForeignKeyReferencedIndex(parent *plan.TableDef, columns []uint64, na
 		}
 		names[i] = col.Name
 	}
-	if _, matched := selectForeignKeyReferencedIndex(parent, names, name); matched {
+	if _, matched := selectForeignKeyReferencedIndexWithPolicy(parent, names, true, name); matched {
 		return name, false, true
 	}
 	healed, matched := selectForeignKeyReferencedIndex(parent, names)
@@ -9826,7 +9893,20 @@ func checkForeignKeyColumns(ctx context.Context, fkData *FkData, parentTableDef 
 		return err
 	}
 
-	indexName, matched := selectForeignKeyReferencedIndex(parentTableDef, fkData.ColsReferred.Cols)
+	var indexName string
+	var matched bool
+	// An existing recorded key can be retained while physically rebuilding a
+	// table, but an alternative selected after it disappears must be eligible.
+	if fkData.preserveHistoricalPrefix {
+		if name := fkData.Def.ReferencedIndexName; name != "" {
+			indexName, matched = selectForeignKeyReferencedIndexWithPolicy(parentTableDef, fkData.ColsReferred.Cols, true, name)
+		} else {
+			indexName, matched = selectForeignKeyReferencedIndexWithPolicy(parentTableDef, fkData.ColsReferred.Cols, true)
+		}
+	}
+	if !matched {
+		indexName, matched = selectForeignKeyReferencedIndex(parentTableDef, fkData.ColsReferred.Cols)
+	}
 	if !matched {
 		return moerr.NewInternalError(ctx, "failed to add the foreign key constraint")
 	}
@@ -9913,6 +9993,15 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 			OnDeleteOrigin:      convertIntoReferActionOrigin(fkDefs[0].OnDeleteOrigin),
 			OnUpdateOrigin:      convertIntoReferActionOrigin(fkDefs[0].OnUpdateOrigin),
 		},
+	}
+	fkData.preserveHistoricalPrefix = trustedForeignKeyLayoutRebuild(ctx)
+	if name := fkData.Def.ReferencedIndexName; name != "" {
+		for _, existing := range childTableDef.Fkeys {
+			if existing != nil && existing.Name == constraintName && existing.ReferencedIndexName == name {
+				fkData.preserveHistoricalPrefix = true
+				break
+			}
+		}
 	}
 	// 2. fill fkdata
 	fkData.Cols = &plan.FkColName{
