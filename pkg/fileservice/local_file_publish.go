@@ -107,7 +107,7 @@ func ensureLocalDir(path string) error {
 // removeLocalFiles removes the files that exist. It goes on after an error. Each
 // directory is synced once, after the last of its files.
 func removeLocalFiles(paths ...string) error {
-	var errs []error
+	errs := make([]error, 0, 2)
 	dirs := make(map[string]struct{}, 1)
 	for _, path := range paths {
 		if err := os.Remove(path); err == nil {
