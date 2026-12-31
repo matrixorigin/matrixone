@@ -897,21 +897,16 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		span.End()
 	}()
 
-	var attempted int
-	var err error
+	nativePaths := make([]string, 0, len(filePaths))
 	for _, filePath := range filePaths {
-		var path Path
-		path, err = ParsePathAtService(filePath, l.name)
+		path, err := ParsePathAtService(filePath, l.name)
 		if err != nil {
-			break
+			return err
 		}
-		// Unlink may succeed before a directory sync fails.
-		attempted++
-		if err = removeLocalFile(l.toNativeFilePath(path.File)); err != nil {
-			break
-		}
+		nativePaths = append(nativePaths, l.toNativeFilePath(path.File))
 	}
-	return invalidateFileCaches(ctx, filePaths[:attempted], l.diskCache, l.memCache, err)
+	err := removeLocalFiles(nativePaths...)
+	return invalidateFileCaches(ctx, filePaths, l.diskCache, l.memCache, err)
 }
 
 var _ ReaderWriterFileService = new(LocalFS)
