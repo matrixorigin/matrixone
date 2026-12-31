@@ -97,6 +97,17 @@ func newColumnCache(
 	if err := checkAutoIDCacheProtocol(ctx, sid, col.CacheSize); err != nil {
 		return nil, err
 	}
+	// Match the existing demand-only allocator mode for narrow default
+	// columns: reserving a large range can make the durable high-water
+	// mark unrepresentable even when a single row has been generated.
+	// An explicitly configured per-table cache retains its documented
+	// allocation policy.
+	if col.demandOnly() {
+		cfg.CountPerAllocate = 1
+		cfg.LowCapacity = 0
+		cfg.demandOnly = true
+		cfg.defaultAllocation = false
+	}
 	item := &columnCache{
 		logger:    getLogger(sid).Named("incrservice"),
 		col:       col,
@@ -740,6 +751,15 @@ func insertAutoValues[T constraints.Integer](
 
 	vs := vector.MustFixedColWithTypeCheck[T](vec)
 	lastInsertValue := uint64(0)
+
+	if col.col.defaultNarrowDemand() && autoCount > 0 {
+		// A small integer must not keep a speculative range. Plan the entire
+		// statement against the locked durable offset so interleaved manual
+		// IDs advance the series in row order without losing preceding IDs.
+		last, err := insertNarrowDemandValues(ctx, tableID, vs[:rows], vec.GetNulls(), uint64(max), col, outOfRangeError, txnOp, options)
+		applied = err == nil
+		return last, err
+	}
 
 	// A cold demand-only cache has no constructor reservation. Materialize the
 	// actual mixed-batch demand before displacing ranges for explicit IDs, so an

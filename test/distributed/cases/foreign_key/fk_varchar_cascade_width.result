@@ -1,0 +1,130 @@
+drop database if exists fk_varchar_cascade_width;
+create database fk_varchar_cascade_width;
+use fk_varchar_cascade_width;
+set @saved_mode=@@session.sql_mode;
+set session sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION';
+create table p(k varchar(8) primary key);
+create table c(i int primary key,k varchar(8), key ix(k),
+constraint fk foreign key(k) references p(k) on update cascade on delete cascade);
+insert into p values('abc'),('def');
+insert into c values(1,'abc'),(2,'abc'),(3,'def');
+begin;
+update p set k='xyz' where k='abc';
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,8,0]  𝄀
+1  ¦  xyz  𝄀
+2  ¦  xyz  𝄀
+3  ¦  def
+rollback;
+alter table c modify k varchar(16);
+update p set k='你好世界' where k='abc';
+select k from p order by k;
+➤ k[12,8,0]  𝄀
+def  𝄀
+你好世界
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,16,0]  𝄀
+1  ¦  你好世界  𝄀
+2  ¦  你好世界  𝄀
+3  ¦  def
+select i from c force index(ix) where k='你好世界' order by i;
+➤ i[4,32,0]  𝄀
+1  𝄀
+2
+delete from p where k='你好世界';
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,16,0]  𝄀
+3  ¦  def
+drop table c;
+drop table p;
+create table p(k varchar(16) primary key);
+create table c(i int primary key,k varchar(4), key ix(k),
+constraint fk foreign key(k) references p(k) on update cascade);
+insert into p values('a'),('b'),('free');
+insert into c values(1,'a'),(2,'b');
+update p set k='你好世界' where k='a';
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,4,0]  𝄀
+1  ¦  你好世界  𝄀
+2  ¦  b
+update p set k=case when k='b' then 'ok' else 'overwidth' end where k in('你好世界','b');
+internal error: Can't cast column from VARCHAR type to VARCHAR type because of one or more values in that column. Src length 9 is larger than Dest length 4
+select k from p order by k;
+➤ k[12,16,0]  𝄀
+b  𝄀
+free  𝄀
+你好世界
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,4,0]  𝄀
+1  ¦  你好世界  𝄀
+2  ¦  b
+set session sql_mode='NO_ENGINE_SUBSTITUTION';
+update p set k='abcde' where k='b';
+internal error: Can't cast column from VARCHAR type to VARCHAR type because of one or more values in that column. Src length 5 is larger than Dest length 4
+select k from p order by k;
+➤ k[12,16,0]  𝄀
+b  𝄀
+free  𝄀
+你好世界
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,4,0]  𝄀
+1  ¦  你好世界  𝄀
+2  ¦  b
+update p set k='nochild' where k='free';
+select k from p order by k;
+➤ k[12,16,0]  𝄀
+b  𝄀
+nochild  𝄀
+你好世界
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,4,0]  𝄀
+1  ¦  你好世界  𝄀
+2  ¦  b
+update p set k='four' where k='b';
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,4,0]  𝄀
+1  ¦  你好世界  𝄀
+2  ¦  four
+drop table c;
+drop table p;
+set @saved_short_mode=@@session.map_short_char_type;
+set session map_short_char_type=1;
+create table p(k varchar(2) primary key);
+create table c(i int primary key,k varchar(4),key ix(k),constraint fk foreign key(k) references p(k) on update cascade);
+insert into p values('ab'),('xy');
+insert into c values(1,'ab'),(2,'xy');
+update p set k='你好' where k='ab';
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,4,0]  𝄀
+1  ¦  你好  𝄀
+2  ¦  xy
+drop table c;
+drop table p;
+set session map_short_char_type=0;
+create table p(k varchar(8) primary key);
+set session map_short_char_type=1;
+create table c(i int primary key,k varchar(2),key ix(k),constraint fk foreign key(k) references p(k) on update cascade);
+insert into p values('ab'),('abcd');
+insert into c values(1,'ab');
+update p set k='abcde' where k='abcd';
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,2,0]  𝄀
+1  ¦  ab
+update p set k='你好世界' where k='ab';
+internal error: Can't cast column from VARCHAR type to VARCHAR type because of one or more values in that column. Src length 4 is larger than Dest length 2
+select k from p order by k;
+➤ k[12,8,0]  𝄀
+ab  𝄀
+abcde
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,2,0]  𝄀
+1  ¦  ab
+update p set k='你a' where k='ab';
+select i,k from c order by i;
+➤ i[4,32,0]  ¦  k[12,2,0]  𝄀
+1  ¦  你a
+drop table c;
+drop table p;
+set session map_short_char_type=@saved_short_mode;
+set session sql_mode=@saved_mode;
+drop database fk_varchar_cascade_width;

@@ -592,6 +592,12 @@ func ExecuteIterationWithRuntime(
 		preLSN,
 	)
 	if err != nil {
+		// A lost CAS aborts the whole claim, including live siblings. No
+		// commit was attempted, even if rollback itself also returned an
+		// error. Preserve both causes and do not depend on another write.
+		if errors.Is(err, errISCPStatusCASLost) {
+			iterCtx.rollbackPending()
+		}
 		return
 	}
 
@@ -1255,7 +1261,7 @@ func FlushStatus(
 	prevLSN uint64,
 ) (err error) {
 	return flushStatus(ctx, cnUUID, txn, tenantId, tableID, jobName, jobID, jobStatus,
-		watermark, state, prevLSN, state != ISCPJobState_Running)
+		watermark, state, prevLSN, true)
 }
 
 func flushStatus(

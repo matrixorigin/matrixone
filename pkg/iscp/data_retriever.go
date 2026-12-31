@@ -16,7 +16,6 @@ package iscp
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
@@ -205,11 +204,6 @@ func (r *DataRetrieverImpl) UpdateWatermark(ctx context.Context,
 		ISCPJobState_Completed,
 		r.status.LSN,
 	)
-	if r.atomicSnapshot {
-		// Abandoned-job repair can clear Running before the next owner
-		// advances the LSN. Neither a repaired nor a retired job may commit.
-		updateWatermarkSQL += fmt.Sprintf(" AND drop_at IS NULL AND job_state = %d", ISCPJobState_Running)
-	}
 	res, err := ExecWithResult(ctxWithSysAccount, updateWatermarkSQL, cnUUID, txn)
 	if err != nil {
 		return err

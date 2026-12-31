@@ -3459,6 +3459,9 @@ func (tbl *txnTable) getLatestPartitionState(ctx context.Context) (*logtailrepla
 	ps, err := eng.PushClient().toSubscribeTable(ctx, uint64(tbl.accountId), tbl.tableId, tbl.tableName,
 		tbl.db.databaseId, tbl.db.databaseName, &pending)
 	if err != nil {
+		if tbl.db.op.IsSnapOp() && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			return ps, false, err // dropped after the snapshot
+		}
 		logutil.Error("Txn-Table-ToSubscribeTable-Failed",
 			zap.String("db-name", tbl.db.databaseName), zap.Uint64("db-id", tbl.db.databaseId),
 			zap.String("tbl-name", tbl.tableName), zap.Uint64("tbl-id", tbl.tableId),

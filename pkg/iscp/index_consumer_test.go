@@ -920,7 +920,10 @@ func TestDataRetrieverUpdateWatermarkTailUsesExecWithResult(t *testing.T) {
 	require.NoError(t, retriever.UpdateWatermark(ctx, "cn", nil))
 	require.Equal(t, uint64(11), status.LSN)
 	require.Contains(t, execSQL, "UPDATE mo_catalog.mo_iscp_log")
-	require.Contains(t, execSQL, "job")
+	require.Contains(t, execSQL, "job_id = 9")
+	require.Contains(t, execSQL, "JSON_EXTRACT(job_status, '$.LSN') = '11'")
+	require.Contains(t, execSQL, "AND drop_at IS NULL")
+	require.Contains(t, execSQL, "AND job_state = 2")
 }
 
 func TestDataRetrieverUpdateWatermarkTailRejectsLostCAS(t *testing.T) {

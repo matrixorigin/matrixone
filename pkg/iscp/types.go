@@ -96,6 +96,7 @@ type DataRetriever interface {
 */
 
 type IterationContext struct {
+	reservation  *iterationReservation
 	accountID    uint32
 	tableID      uint64
 	sourceTables []TableInfo
@@ -223,6 +224,7 @@ type JobEntry struct {
 	stage              int8
 	dropAt             types.Timestamp
 	currentLSN         uint64
+	reservation        *iterationReservation
 	// consumerType selects both batch-layout compatibility and watermark flush
 	// policy; the trigger-only jobSpec does not retain the consumer projection.
 	consumerType ConsumerType

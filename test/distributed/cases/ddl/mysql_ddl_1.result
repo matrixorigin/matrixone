@@ -60,7 +60,13 @@ SET TIME_ZONE='SYSTEM';
 select @@TIME_ZONE;
 @@TIME_ZONE
 SYSTEM
+SET @saved_cs_client = 'before';
 SET @saved_cs_client = xxx;
+Unknown column 'xxx' in 'field list'
+select @saved_cs_client;
+@saved_cs_client
+before
+SET @saved_cs_client = 'xxx';
 select @saved_cs_client;
 @saved_cs_client
 xxx

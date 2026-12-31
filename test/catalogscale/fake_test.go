@@ -277,7 +277,20 @@ func TestCreateAndRun(t *testing.T) {
 	db.requireSeedsOnly(t)
 
 	db.before = nil
-	require.NoError(t, db.command("run"))
+	require.NoError(t, db.command("run", "-think", "1us", "-slow", "1ns"))
+}
+
+func TestSomeTablesHaveNoRows(t *testing.T) {
+	db := newFakeDatabase()
+	require.NoError(t, db.command("create", "-filled-tables", "2"))
+	require.Len(t, db.accounts["scale000001"], 2*5)
+	for name, rows := range db.accounts["scale000001"] {
+		filled := strings.HasSuffix(name, ".t00000") || strings.HasSuffix(name, ".t00001")
+		require.Equal(t, filled, len(rows) == 4, name)
+	}
+	require.NoError(t, db.command("run", "-filled-tables", "2"))
+	// The run must expect the same.
+	require.ErrorContains(t, db.command("run"), "operations failed")
 }
 
 func TestCreateFails(t *testing.T) {
@@ -330,7 +343,7 @@ func TestArguments(t *testing.T) {
 	require.ErrorContains(t, run(nil, db.environment()), "usage")
 	require.ErrorContains(t, db.command("drop"), "usage")
 	require.NoError(t, db.command("run", "-h"))
-	for _, args := range [][]string{{"-indexes", "3"}, {"-accounts", "0"}, {"-no-such-flag"}, {"extra"}, {"-process", "cn"}} {
+	for _, args := range [][]string{{"-indexes", "3"}, {"-accounts", "0"}, {"-filled-tables", "6"}, {"-think", "-1s"}, {"-no-such-flag"}, {"extra"}, {"-process", "cn"}} {
 		require.Error(t, db.command("run", args...), args)
 	}
 	require.Zero(t, db.logins)
