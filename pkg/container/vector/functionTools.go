@@ -833,6 +833,10 @@ func (fr *FunctionResult[T]) AppendBytesWithWriter(size int, writer func([]byte)
 
 func (fr *FunctionResult[T]) AppendBytes(val []byte, isnull bool) error {
 	if !isnull {
+		if len(val) <= types.VarlenaInlineSize && !types.IsUnicodeCollation(fr.vec.typ.Charset) &&
+			fr.vec.appendInline(val, fr.mp) {
+			return nil
+		}
 		if err := fr.validateText(val); err != nil {
 			return err
 		}
