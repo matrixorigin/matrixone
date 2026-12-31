@@ -7598,10 +7598,21 @@ func SubStringWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	lens := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2])
 	uniformBinary := isBinaryStringVector(ivecs[0], result.ArgumentIsBin(0))
 
+	// Constant bounds are read once per batch.
+	var s, l int64
+	var null2, null3 bool
+	constBounds := ivecs[1].IsConst() && ivecs[2].IsConst()
+	if constBounds {
+		s, null2 = starts.GetValue(0)
+		l, null3 = lens.GetValue(0)
+	}
+
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null1 := vs.GetStrValue(i)
-		s, null2 := starts.GetValue(i)
-		l, null3 := lens.GetValue(i)
+		if !constBounds {
+			s, null2 = starts.GetValue(i)
+			l, null3 = lens.GetValue(i)
+		}
 		if null1 || null2 || null3 {
 			if err = rs.AppendBytes(nil, true); err != nil {
 				return err
@@ -7619,7 +7630,18 @@ func SubStringWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrap
 func substringByDomain(value []byte, start, length int64, withLength, binary bool) []byte {
 	// Every ASCII code point occupies one byte. Avoid materializing runes and
 	// re-encoding text that can use the existing byte-offset bounds unchanged.
-	if binary || isASCIIBytes(functionUtil.QuickBytesToStr(value)) {
+	// Characters counted from the front do not depend on what follows the last
+	// one wanted, so only the bytes up to there have to be ASCII.
+	ascii := value
+	if total := int64(len(value)); start > 0 && withLength && start <= total {
+		if length <= 0 {
+			return value[:0]
+		}
+		if length <= total-start {
+			ascii = value[:start-1+length]
+		}
+	}
+	if binary || isASCIIBytes(functionUtil.QuickBytesToStr(ascii)) {
 		left, right := substringBounds(len(value), start, length, withLength)
 		return value[left:right]
 	}
