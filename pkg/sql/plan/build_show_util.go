@@ -22,10 +22,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -41,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // ConstructCreateTableSQL renders replay DDL with the catalog's stored defaults.
@@ -271,9 +274,16 @@ func constructCreateTableSQLWithAutoIncrement(
 		display string
 		rewrite string
 	}, 0)
+	catalogCtx := context.Background()
+	if ctx != nil {
+		catalogCtx = ctx.GetContext()
+	}
 	var checkDefs []string
 	if includeChecks {
-		checkDefs = constructCheckDefs(tableDef, legacySchemaHash)
+		checkDefs, err = constructCheckDefs(catalogCtx, tableDef, legacySchemaHash, inheritGenerated)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	var mongoEnvelope sqlmongodb.CreateSQLEnvelope
 	mongoColumns := make(map[string]sqlmongodb.ColumnMapping)
@@ -311,10 +321,6 @@ func constructCreateTableSQLWithAutoIncrement(
 		createStr = fmt.Sprintf("CREATE TABLE %s (", dbTblName)
 	}
 
-	catalogCtx := context.Background()
-	if ctx != nil {
-		catalogCtx = ctx.GetContext()
-	}
 	restoreSkeleton := inheritGenerated && catalogCtx.Value(restoreTableMetadataKey{}) != nil
 	rowCount := 0
 	var pkDefs []string
@@ -418,6 +424,12 @@ func constructCreateTableSQLWithAutoIncrement(
 				generatedSQL = "NULL"
 			} else if !legacySchemaHash {
 				generatedSQL, verified = generatedColumnOrigin(catalogCtx, col, tableDef.Cols)
+				if !inheritGenerated {
+					generatedSQL, err = standaloneSchemaExprSQL(catalogCtx, tableDef, col, col.GeneratedCol.Expr, generatedSQL)
+					if err != nil {
+						return "", nil, err
+					}
+				}
 				if inheritGenerated && !verified {
 					generatedSQL = "NULL"
 				} else {
@@ -459,17 +471,11 @@ func constructCreateTableSQLWithAutoIncrement(
 					}
 				}
 			} else if len(col.Default.OriginString) > 0 {
-				defaultSQL := strings.TrimSpace(col.Default.OriginString)
+				var defaultSQL string
 				if legacySchemaHash {
 					defaultSQL = formatDefaultExpr(col.Default.OriginString)
-				} else if noBackslashEscapes && strings.Contains(defaultSQL, "\\") {
-					defaultSQL, err = formatExprWithoutBackslashEscapes(defaultSQL)
-					if err != nil {
-						return "", nil, err
-					}
-				}
-				if !legacySchemaHash {
-					defaultSQL, err = renderReleasedEnumDefault(col, defaultSQL, noBackslashEscapes)
+				} else {
+					defaultSQL, err = replayDefaultSQL(catalogCtx, ctx, col, noBackslashEscapes)
 					if err != nil {
 						return "", nil, err
 					}
@@ -1208,12 +1214,72 @@ func extractTopLevelCheckDefs(tableDef *plan.TableDef) []string {
 	return checks
 }
 
-func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string {
+// Standalone CREATE has no saved binding. For generated columns and CHECKs,
+// make the released JSON-to-text comparison explicit only if the original
+// spelling no longer binds to the stored expression.
+func standaloneSchemaExprSQL(ctx context.Context, table *TableDef, col *ColDef, saved *Expr, origin string) (string, error) {
+	// Hold unrelated catalog bindings (e.g. the JSON CAST overload) fixed
+	// when checking that the new comparison rule reproduces the saved plan.
+	ctx, legacyJSON := schemaExprBindings(ctx, saved)
+	if !legacyJSON {
+		return origin, nil
+	}
+	matches := func(sql string) bool {
+		if col == nil {
+			check, err := bindCheckExpr(ctx, table, sql, -1)
+			return err == nil && generatedOriginExprEqual(ctx, saved, check)
+		}
+		gen, err := bindGeneratedColumnOrigin(ctx, sql, col, table.Cols, col.GeneratedCol.IsStored)
+		return err == nil && generatedOriginExprEqual(ctx, saved, gen.Expr)
+	}
+	if matches(origin) {
+		return origin, nil
+	}
+	stmt, err := mysql.ParseOne(ctx, "select "+origin, 1)
+	if err != nil {
+		return "", err
+	}
+	defer stmt.Free()
+	ast := schemaSelectExpr(stmt)
+	if ast == nil {
+		return "", moerr.NewInvalidInput(ctx, "invalid schema expression")
+	}
+	colNames := make([]string, len(table.Cols))
+	colTypes := make([]plan.Type, len(table.Cols))
+	for i, c := range table.Cols {
+		if col == nil && c.Name == catalog.Row_ID {
+			continue
+		}
+		colNames[i] = c.Name
+		colTypes[i] = c.Typ
+		colTypes[i].Table = ""
+		colTypes[i].NotNullable = false
+	}
+	binder := NewGeneratedColBinder(context.WithValue(ctx, legacyJSONStringEqualityKey{}, true), colNames, colTypes)
+	if col == nil {
+		binder.enableCanonicalNameConstValueCast()
+	}
+	ast = rewriteLegacyJSONStringComparisons(ast, func(expr tree.Expr) (*Expr, error) {
+		return binder.bindSchemaExpr(expr, false)
+	})
+	var sql string
+	if col == nil {
+		sql = formatCheckConstraintExpr(ast, tree.WithReplayableComparisonOps())
+	} else {
+		sql = formatReplayableGeneratedColumnExpr(ast)
+	}
+	if !matches(sql) {
+		return "", moerr.NewInvalidInputf(ctx, "cannot preserve JSON comparison in table %s", table.Name)
+	}
+	return sql, nil
+}
+
+func constructCheckDefs(ctx context.Context, tableDef *plan.TableDef, legacySchemaHash, inherit bool) ([]string, error) {
 	if tableDef == nil || tableDef.TableType == catalog.SystemExternalRel {
-		return nil
+		return nil, nil
 	}
 	if len(tableDef.Checks) == 0 {
-		return extractTopLevelCheckDefs(tableDef)
+		return extractTopLevelCheckDefs(tableDef), nil
 	}
 
 	checks := make([]string, 0, len(tableDef.Checks))
@@ -1221,20 +1287,26 @@ func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string
 		if check == nil || check.OriginSql == "" {
 			continue
 		}
-		name := sqlquote.Ident(check.Name)
+		name, origin := sqlquote.Ident(check.Name), check.OriginSql
 		if legacySchemaHash {
 			name = "`" + formatStr(check.Name) + "`"
+		} else if !inherit {
+			var err error
+			origin, err = standaloneSchemaExprSQL(ctx, tableDef, nil, check.Check, origin)
+			if err != nil {
+				return nil, err
+			}
 		}
-		clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, check.OriginSql)
+		clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, origin)
 		if !tableDef.CheckEnforced(check.Name) {
 			clause += " NOT ENFORCED"
 		}
 		checks = append(checks, clause)
 	}
 	if len(checks) == 0 {
-		return extractTopLevelCheckDefs(tableDef)
+		return extractTopLevelCheckDefs(tableDef), nil
 	}
-	return checks
+	return checks, nil
 }
 
 // SHOW CREATE, LIKE and ALTER COPY all replay this clause. A count alone
@@ -1574,10 +1646,142 @@ func formatDDLString(value string, noBackslashEscapes bool) string {
 	return formatStrLit(value)
 }
 
+func replayDefaultSQL(ctx context.Context, compiler CompilerContext, col *ColDef, noBackslashEscapes bool) (string, error) {
+	// Restore the assignment before checking its input. Catalog expressions
+	// use ordinary escaping, regardless of the reader's SQL mode.
+	origin, err := renderReleasedEnumDefault(col, strings.TrimSpace(col.Default.OriginString))
+	if err != nil {
+		return "", err
+	}
+	sql, err := standaloneDefaultExprSQL(ctx, compiler, col, origin)
+	if err != nil {
+		return "", err
+	}
+	if noBackslashEscapes && strings.Contains(sql, "\\") {
+		return formatExprWithoutBackslashEscapes(sql, tree.WithReplayableComparisonOps())
+	}
+	return sql, nil
+}
+
+// Defaults retain the result of constant folding. Find affected comparisons
+// before folding, then verify the entire reconstructed assignment against
+// the saved expression, including any parts still evaluated at insert time.
+func standaloneDefaultExprSQL(ctx context.Context, compiler CompilerContext, col *ColDef, origin string) (string, error) {
+	saved := col.Default.Expr
+	if saved == nil || !strings.Contains(origin, "(") || exprHasJSONStringScalar(saved) {
+		return origin, nil
+	}
+	// DEFAULT has no column inputs. Only calls and casts can produce JSON,
+	// and equality can also be implicit in IN, simple CASE and NULLIF.
+	if !strings.ContainsAny(origin, "=<>") && !containsKeywordOutsideQuotes(origin, "IN") &&
+		!containsKeywordOutsideQuotes(origin, "CASE") && !containsKeywordOutsideQuotes(origin, "NULLIF") {
+		return origin, nil
+	}
+	stmt, err := mysql.ParseOne(ctx, "select "+origin, 1)
+	if err != nil {
+		return origin, nil
+	}
+	defer stmt.Free()
+	ast := schemaSelectExpr(stmt)
+	if ast == nil {
+		return origin, nil
+	}
+	ctx, _ = schemaExprBindings(ctx, saved)
+
+	var proc *process.Process
+	if compiler != nil {
+		proc = compiler.GetProcess()
+	}
+	offline := proc == nil
+	if offline {
+		// CDC and publication DDL have no destination session. Verify in UTC.
+		mp := mpool.MustNew("default-replay")
+		defer mpool.DeleteMPool(mp)
+		proc = process.NewTopProcess(ctx, mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		defer proc.Free()
+		proc.GetSessionInfo().TimeZone = time.UTC
+	} else {
+		proc = proc.NewNoContextChildProc(0)
+		proc.Ctx = ctx
+	}
+	// Use the same assignment and folding rules as CREATE, without
+	// evaluating dynamic parts or changing the caller's binding context.
+	matches := func(expr tree.Expr) bool {
+		def := &tree.ColumnTableDef{
+			Name:       tree.NewUnresolvedColName(col.Name),
+			Attributes: []tree.ColumnAttribute{&tree.AttributeDefault{Expr: expr}},
+		}
+		rebound, err := buildDefaultExpr(def, col.Typ, proc)
+		return err == nil && generatedOriginExprEqual(ctx, saved, rebound.Expr)
+	}
+	// Fresh session defaults match immediately without probing legacy rules.
+	if !offline && matches(ast) {
+		return origin, nil
+	}
+	legacy := context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
+	binder := NewDefaultBinder(legacy, nil, nil, storedExprType(col.Typ), nil)
+	released, err := binder.BindExpr(unwrapParenExpr(ast), 0, false)
+	if err != nil {
+		return origin, nil
+	}
+	_, legacyJSON := schemaExprBindings(ctx, released)
+	if !legacyJSON {
+		return origin, nil
+	}
+
+	matchesSQL := func(sql string) bool {
+		replay, err := mysql.ParseOne(ctx, "select "+sql, 1)
+		if err != nil {
+			return false
+		}
+		defer replay.Free()
+		expr := schemaSelectExpr(replay)
+		return expr != nil && matches(expr)
+	}
+	// A TIMESTAMP is an instant. Without a destination session a wall
+	// time has no unambiguous meaning. Keep all six fractional digits.
+	ts, isTimestamp := saved.GetLit().GetValue().(*plan.Literal_Timestampval)
+	if offline && isTimestamp && saved.GetLit().Src == nil && types.Timestamp(ts.Timestampval) != types.ZeroTimestamp {
+		epoch, err := types.Timestamp(ts.Timestampval).UnixToDecimal64()
+		if err != nil {
+			return "", err
+		}
+		sql := "(from_unixtime(cast('" + epoch.Format(6) + "' as decimal(20,6))))"
+		if !matchesSQL(sql) {
+			return "", moerr.NewInvalidInputf(ctx, "cannot preserve timestamp default for column %s", col.Name)
+		}
+		return sql, nil
+	}
+	candidate := origin
+	if !offline || !matches(ast) {
+		ast = rewriteLegacyJSONStringComparisons(ast, func(expr tree.Expr) (*Expr, error) {
+			return binder.BindExpr(expr, 0, false)
+		})
+		candidate = generatedExprSQL(ast, tree.WithReplayableComparisonOps())
+		if !matchesSQL(candidate) {
+			candidate = ""
+		}
+	}
+	// Other folds can also depend on the creation session. Prefer
+	// saved constants when exporting to an unknown session, and when
+	// explicit casts alone cannot reproduce the stored expression.
+	if offline || candidate == "" {
+		recovery := schemaExprRecovery{foldedLiteralZone: proc.GetSessionInfo().TimeZone}
+		sql := generatedExprSQL(recovery.rewrite(ast, saved), tree.WithReplayableComparisonOps())
+		if matchesSQL(sql) {
+			return sql, nil
+		}
+	}
+	if candidate == "" {
+		return "", moerr.NewInvalidInputf(ctx, "cannot preserve JSON comparison in default for column %s", col.Name)
+	}
+	return candidate, nil
+}
+
 // renderReleasedEnumDefault makes a 4.2.9 persisted assignment replayable.
 // Literal defaults can be written as ordinals; dynamic defaults must retain
 // the released conversion because their value is not known at DDL time.
-func renderReleasedEnumDefault(col *plan.ColDef, origin string, noBackslashEscapes bool) (string, error) {
+func renderReleasedEnumDefault(col *plan.ColDef, origin string) (string, error) {
 	if col.Typ.Id != int32(types.T_enum) || col.Default == nil || col.Default.Expr == nil {
 		return origin, nil
 	}
@@ -1623,7 +1827,7 @@ func renderReleasedEnumDefault(col *plan.ColDef, origin string, noBackslashEscap
 			}
 		}
 	}
-	args := formatDDLString(payload.Sval, noBackslashEscapes) + ", " + origin
+	args := formatStrLit(payload.Sval) + ", " + origin
 	if len(f.Args) == 3 {
 		args += ", " + strconv.FormatInt(encoding, 10)
 	}

@@ -217,6 +217,19 @@ func opBinaryBytesBytesToFixedNullSafe(
 	return nil
 }
 
+// Unlike JSON numbers, strings only compare equal within their own type.
+func equalJSONString(doc bytejson.ByteJson, value []byte) bool {
+	return doc.Type == bytejson.TpCodeString && bytes.Equal(doc.GetString(), value)
+}
+
+func equalJSONBytes(a, b []byte) bool {
+	left, right := types.DecodeJson(a), types.DecodeJson(b)
+	if right.Type == bytejson.TpCodeString {
+		return equalJSONString(left, right.GetString())
+	}
+	return left.Type != bytejson.TpCodeString && bytejson.CompareByteJson(left, right) == 0
+}
+
 func compareJsonBytes(left, right []byte) int {
 	return bytejson.CompareByteJson(types.DecodeJson(left), types.DecodeJson(right))
 }
@@ -321,9 +334,7 @@ func nullSafeEqualFn(parameters []*vector.Vector, result vector.FunctionResultWr
 			return a == b
 		}, selectList)
 	case types.T_json:
-		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, func(a, b []byte) bool {
-			return compareJsonBytes(a, b) == 0
-		}, selectList)
+		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, equalJSONBytes, selectList)
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary,
 		types.T_datalink, types.T_geometry, types.T_geometry32:
 		return opBinaryBytesBytesToFixedNullSafe(parameters, rs, proc, length, bytes.Equal, selectList)
@@ -482,9 +493,7 @@ func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			return a == b
 		}, selectList)
 	case types.T_json:
-		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return compareJsonBytes(a, b) == 0
-		}, selectList)
+		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, equalJSONBytes, selectList)
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
 		if parameters[0].GetArea() == nil && parameters[1].GetArea() == nil && (selectList == nil) {
 			return compareVarlenaEqual(parameters, rs, proc, length, selectList)
@@ -1233,7 +1242,7 @@ func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		}, selectList)
 	case types.T_json:
 		return opBinaryBytesBytesToFixed[bool](parameters, rs, proc, length, func(a, b []byte) bool {
-			return compareJsonBytes(a, b) != 0
+			return !equalJSONBytes(a, b)
 		}, selectList)
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink:
 		return opBinaryStrStrToFixed[bool](parameters, rs, proc, length, func(a, b string) bool {

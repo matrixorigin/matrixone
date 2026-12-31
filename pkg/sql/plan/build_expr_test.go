@@ -908,7 +908,7 @@ func TestJSONComparisonsCastBothOperandsToCommonType(t *testing.T) {
 		want types.T
 	}{
 		{name: "numeric", sql: "select cast('3' as json) > 1", want: types.T_int64},
-		{name: "string", sql: "select cast('\"active\"' as json) = 'active'", want: types.T_varchar},
+		{name: "string", sql: "select cast('\"active\"' as json) = 'active'", want: types.T_json},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(false)

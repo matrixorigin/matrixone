@@ -1780,13 +1780,10 @@ func propagateDeferredRestoreViews(order []string, dependents map[string][]strin
 
 type restoreViewCompilerContext struct {
 	*TxnCompilerContext
-	lowerCaseTableNames      int64
-	legacyRightJoinUsingStar bool
-	legacyNaturalJoinStar    bool
-	legacyIntegerCast        bool
-	legacyEpoch              bool
-	dependencySnapshot       *plan.Snapshot
-	resolveSubscription      func(string) (*plan.SubscriptionMeta, error)
+	lowerCaseTableNames int64
+	bindingMode         plan.ViewBindingMode
+	dependencySnapshot  *plan.Snapshot
+	resolveSubscription func(string) (*plan.SubscriptionMeta, error)
 }
 
 func (c restoreViewCompilerContext) Resolve(db, table string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
@@ -1811,20 +1808,8 @@ func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
 	return c.lowerCaseTableNames
 }
 
-func (c restoreViewCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
-	return c.legacyRightJoinUsingStar
-}
-
-func (c restoreViewCompilerContext) GetRestoreViewLegacyNaturalJoinStar() bool {
-	return c.legacyNaturalJoinStar
-}
-
-func (c restoreViewCompilerContext) GetRestoreViewLegacyIntegerCast() bool {
-	return c.legacyIntegerCast
-}
-
-func (c restoreViewCompilerContext) GetRestoreViewLegacyEpoch() bool {
-	return c.legacyEpoch
+func (c restoreViewCompilerContext) GetRestoreViewBindingMode() plan.ViewBindingMode {
+	return c.bindingMode
 }
 
 func collectRestoreViewDependencies(
@@ -1845,14 +1830,11 @@ func collectRestoreViewDependencies(
 		if stmt, ok := stmts[0].(*tree.CreateView); ok {
 			settings := viewEntry.viewCreationSettings()
 			binding := restoreViewCompilerContext{
-				TxnCompilerContext:       compCtx,
-				lowerCaseTableNames:      lowerCaseTableNames,
-				legacyRightJoinUsingStar: settings.legacyRightJoinUsingStar,
-				legacyNaturalJoinStar:    settings.legacyNaturalJoinStar,
-				legacyIntegerCast:        settings.legacyIntegerCast,
-				legacyEpoch:              settings.legacyEpoch,
-				dependencySnapshot:       snapshot,
-				resolveSubscription:      resolveSubscription,
+				TxnCompilerContext:  compCtx,
+				lowerCaseTableNames: lowerCaseTableNames,
+				bindingMode:         settings.bindingMode,
+				dependencySnapshot:  snapshot,
+				resolveSubscription: resolveSubscription,
 			}
 			return plan.CollectRestoreViewDependencies(binding, stmt, snapshot, resolveSubscription)
 		}
@@ -2478,13 +2460,10 @@ const legacyViewParserSQLModeForRestore = "PIPES_AS_CONCAT"
 type restoreViewCreationKey struct{}
 
 type restoreViewCreationSettings struct {
-	defaultDatabase          string
-	parserSQLMode            string
-	securityType             string
-	legacyRightJoinUsingStar bool
-	legacyNaturalJoinStar    bool
-	legacyIntegerCast        bool
-	legacyEpoch              bool
+	defaultDatabase string
+	parserSQLMode   string
+	securityType    string
+	bindingMode     plan.ViewBindingMode
 }
 
 func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
@@ -2492,13 +2471,10 @@ func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
 		return *tblInfo.viewCreation
 	}
 	return restoreViewCreationSettings{
-		defaultDatabase:          tblInfo.dbName,
-		parserSQLMode:            legacyViewParserSQLModeForRestore,
-		securityType:             viewSecurityDefiner,
-		legacyRightJoinUsingStar: true,
-		legacyNaturalJoinStar:    true,
-		legacyIntegerCast:        true,
-		legacyEpoch:              true,
+		defaultDatabase: tblInfo.dbName,
+		parserSQLMode:   legacyViewParserSQLModeForRestore,
+		securityType:    viewSecurityDefiner,
+		bindingMode:     (plan.ViewData{}).BindingMode(),
 	}
 }
 
@@ -2528,10 +2504,7 @@ func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
 			return moerr.NewInternalErrorf(ctx, "invalid stored security type %q for view %s.%s", data.SecurityType, tblInfo.dbName, tblInfo.tblName)
 		}
 	}
-	settings.legacyRightJoinUsingStar = !data.RightJoinUsingStarOrder
-	settings.legacyNaturalJoinStar = !data.NaturalJoinStarOrder
-	settings.legacyIntegerCast = !data.IntegerCastDiagnostics
-	settings.legacyEpoch = !data.FreshEpochSemantics
+	settings.bindingMode = data.BindingMode()
 	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
 	// a SQL string literal, which can consume escapes before we reparse it.
 	tblInfo.createSql = data.Stmt

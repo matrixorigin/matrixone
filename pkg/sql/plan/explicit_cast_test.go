@@ -162,7 +162,7 @@ func TestLegacyIntegerCastSchemaRebindAndViewProvenance(t *testing.T) {
 	createViewStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, freshDDL, 1)
 	require.NoError(t, err)
 	defer createViewStmt.Free()
-	viewBuildCtx := &restoreViewOrderMockCompilerContext{MockCompilerContext: cc, rootSQL: freshDDL}
+	viewBuildCtx := &restoreViewMockCompilerContext{MockCompilerContext: cc, rootSQL: freshDDL}
 	freshPlan, err := BuildPlan(viewBuildCtx, createViewStmt, false)
 	require.NoError(t, err)
 	freshDef := freshPlan.GetDdl().GetCreateView().GetTableDef()
@@ -209,10 +209,10 @@ func TestLegacyIntegerCastSchemaRebindAndViewProvenance(t *testing.T) {
 	require.NoError(t, err)
 	defer restoreStmt.Free()
 	for _, legacy := range []bool{true, false} {
-		rctx := &restoreViewIntegerCastMockCompilerContext{
+		rctx := &restoreViewMockCompilerContext{
 			MockCompilerContext: cc,
 			rootSQL:             restoreDDL,
-			legacyIntegerCast:   legacy,
+			mode:                ViewBindingMode{LegacyIntegerCast: legacy},
 		}
 		rebuiltPlan, err := BuildPlan(rctx, restoreStmt, false)
 		require.NoError(t, err)
@@ -229,18 +229,4 @@ func TestLegacyIntegerCastSchemaRebindAndViewProvenance(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, deps, wantDep)
 	}
-}
-
-type restoreViewIntegerCastMockCompilerContext struct {
-	*MockCompilerContext
-	rootSQL           string
-	legacyIntegerCast bool
-}
-
-func (c *restoreViewIntegerCastMockCompilerContext) GetRootSql() string {
-	return c.rootSQL
-}
-
-func (c *restoreViewIntegerCastMockCompilerContext) GetRestoreViewLegacyIntegerCast() bool {
-	return c.legacyIntegerCast
 }

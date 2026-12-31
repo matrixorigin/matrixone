@@ -278,22 +278,37 @@ type ViewData struct {
 	NaturalJoinStarOrder    bool    `json:"natural_join_star_order,omitempty"`
 	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
 	// Absent on released views. Only newly authored views opt in.
-	IntegerCastDiagnostics bool `json:"integer_cast_diagnostics,omitempty"`
-	FreshEpochSemantics    bool `json:"fresh_epoch_semantics,omitempty"`
+	IntegerCastDiagnostics   bool `json:"integer_cast_diagnostics,omitempty"`
+	FreshEpochSemantics      bool `json:"fresh_epoch_semantics,omitempty"`
+	JSONStringScalarEquality bool `json:"json_string_scalar_equality,omitempty"`
 }
 
-// These switches belong to a single view body. A nested view supplies its own.
-type viewBindingMode struct {
-	legacyRightJoinUsingStar bool
-	legacyNaturalJoinStar    bool
-	legacyIntegerCast        bool
-	legacyEpoch              bool
+// ViewBindingMode applies to one view body, including filters and joins.
+// Its zero value is for newly authored SQL. Restore carries the saved mode
+// through both dependency discovery and execution of CREATE VIEW.
+type ViewBindingMode struct {
+	LegacyRightJoinUsingStar bool
+	LegacyNaturalJoinStar    bool
+	LegacyIntegerCast        bool
+	LegacyEpoch              bool
+	LegacyJSONStringEquality bool
+}
+
+// BindingMode preserves the semantics of views that predate each opt-in.
+func (v ViewData) BindingMode() ViewBindingMode {
+	return ViewBindingMode{
+		LegacyRightJoinUsingStar: !v.RightJoinUsingStarOrder,
+		LegacyNaturalJoinStar:    !v.NaturalJoinStarOrder,
+		LegacyIntegerCast:        !v.IntegerCastDiagnostics,
+		LegacyEpoch:              !v.FreshEpochSemantics,
+		LegacyJSONStringEquality: !v.JSONStringScalarEquality,
+	}
 }
 
 type QueryBuilder struct {
-	viewDependencySnapshot         *Snapshot
-	resolveRestoreViewSubscription func(string) (*SubscriptionMeta, error)
-	viewBindingMode
+	viewDependencySnapshot           *Snapshot
+	resolveRestoreViewSubscription   func(string) (*SubscriptionMeta, error)
+	viewBindingMode                  ViewBindingMode
 	activeViews                      map[string]struct{}
 	queryPublication                 *queryPublicationBinding
 	queryPublicationOutputs          map[int32][]*plan.QueryPublicationResultColumn

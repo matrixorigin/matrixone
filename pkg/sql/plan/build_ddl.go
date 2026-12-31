@@ -77,20 +77,11 @@ func getViewSecurityTypeFromContext(ctx CompilerContext) string {
 	return "DEFINER"
 }
 
-func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
-	if provider, ok := ctx.(interface{ GetRestoreViewLegacyEpoch() bool }); ok {
-		mode.legacyEpoch = provider.GetRestoreViewLegacyEpoch()
+func restoreViewBindingMode(ctx CompilerContext) ViewBindingMode {
+	if provider, ok := ctx.(interface{ GetRestoreViewBindingMode() ViewBindingMode }); ok {
+		return provider.GetRestoreViewBindingMode()
 	}
-	if provider, ok := ctx.(interface{ GetRestoreViewLegacyIntegerCast() bool }); ok {
-		mode.legacyIntegerCast = provider.GetRestoreViewLegacyIntegerCast()
-	}
-	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
-		mode.legacyRightJoinUsingStar = provider.GetRestoreViewLegacyRightJoinUsingStar()
-	}
-	if provider, ok := ctx.(interface{ GetRestoreViewLegacyNaturalJoinStar() bool }); ok {
-		mode.legacyNaturalJoinStar = provider.GetRestoreViewLegacyNaturalJoinStar()
-	}
-	return mode
+	return ViewBindingMode{}
 }
 
 func parserSQLModeFromContext(ctx CompilerContext) *string {
@@ -308,14 +299,15 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 	}
 
 	viewData, err := json.Marshal(ViewData{
-		Stmt:                    viewSql,
-		DefaultDatabase:         ctx.DefaultDatabase(),
-		SQLMode:                 sqlMode,
-		SecurityType:            getViewSecurityTypeFromContext(ctx),
-		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
-		NaturalJoinStarOrder:    !mode.legacyNaturalJoinStar,
-		IntegerCastDiagnostics:  !mode.legacyIntegerCast,
-		FreshEpochSemantics:     !mode.legacyEpoch,
+		Stmt:                     viewSql,
+		DefaultDatabase:          ctx.DefaultDatabase(),
+		SQLMode:                  sqlMode,
+		SecurityType:             getViewSecurityTypeFromContext(ctx),
+		RightJoinUsingStarOrder:  !mode.LegacyRightJoinUsingStar,
+		NaturalJoinStarOrder:     !mode.LegacyNaturalJoinStar,
+		IntegerCastDiagnostics:   !mode.LegacyIntegerCast,
+		FreshEpochSemantics:      !mode.LegacyEpoch,
+		JSONStringScalarEquality: !mode.LegacyJSONStringEquality,
 	})
 	if err != nil {
 		return nil, err
