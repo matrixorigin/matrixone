@@ -45,15 +45,43 @@ func TestBareScalarHavingScope(t *testing.T) {
 	}
 }
 
+func TestGroupedScalarHavingNativeZeros(t *testing.T) {
+	for _, tc := range []struct {
+		typ  plan.Type
+		want any
+	}{
+		{plan.Type{Id: int32(types.T_int8), Width: 8}, &plan.Literal_I8Val{}},
+		{plan.Type{Id: int32(types.T_int16), Width: 16}, &plan.Literal_I16Val{}},
+		{plan.Type{Id: int32(types.T_int32), Width: 32}, &plan.Literal_I32Val{}},
+		{plan.Type{Id: int32(types.T_int64), Width: 64}, &plan.Literal_I64Val{}},
+		{plan.Type{Id: int32(types.T_uint8), Width: 8}, &plan.Literal_U8Val{}},
+		{plan.Type{Id: int32(types.T_uint16), Width: 16}, &plan.Literal_U16Val{}},
+		{plan.Type{Id: int32(types.T_uint32), Width: 32}, &plan.Literal_U32Val{}},
+		{plan.Type{Id: int32(types.T_uint64), Width: 64, NumericAttributes: types.NumericAttributeUnsigned}, &plan.Literal_U64Val{}},
+		{plan.Type{Id: int32(types.T_float32), Width: 10, Scale: 4}, &plan.Literal_Fval{}},
+		{plan.Type{Id: int32(types.T_float64), Width: 20, Scale: 8}, &plan.Literal_Dval{}},
+		{plan.Type{Id: int32(types.T_decimal64), Width: 9, Scale: 4}, &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{}}},
+		{plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 10, NumericAttributes: types.NumericAttributeUnsigned}, &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{}}},
+	} {
+		t.Run(types.T(tc.typ.Id).String(), func(t *testing.T) {
+			zero, err := groupedScalarHavingZero(context.Background(), tc.typ)
+			require.NoError(t, err)
+			require.NotNil(t, zero)
+			wantType := tc.typ
+			wantType.NotNullable = true
+			require.Equal(t, wantType, zero.Typ)
+			lit := zero.GetLit()
+			require.NotNil(t, lit)
+			require.False(t, lit.Isnull)
+			// Typed oneof equality also checks the value and nested decimal carrier.
+			require.Equal(t, tc.want, lit.Value)
+		})
+	}
+}
+
 func TestGroupedScalarHavingNumericDomain(t *testing.T) {
 	ctx := context.Background()
 	unsigned := plan.Type{Id: int32(types.T_uint64), Width: 64}
-	zero, err := groupedScalarHavingZero(ctx, unsigned)
-	require.NoError(t, err)
-	require.NotNil(t, zero)
-	require.Equal(t, unsigned.Id, zero.Typ.Id)
-	require.Equal(t, uint64(0), zero.GetLit().GetU64Val())
-
 	unsignedWithEnum := unsigned
 	unsignedWithEnum.Enumvalues = "one,two"
 	unsignedWithCollation := unsigned
@@ -64,7 +92,7 @@ func TestGroupedScalarHavingNumericDomain(t *testing.T) {
 		{Id: int32(types.T_enum)},
 		{Id: int32(types.T_varchar)},
 	} {
-		zero, err = groupedScalarHavingZero(ctx, typ)
+		zero, err := groupedScalarHavingZero(ctx, typ)
 		require.NoError(t, err)
 		require.Nil(t, zero)
 	}

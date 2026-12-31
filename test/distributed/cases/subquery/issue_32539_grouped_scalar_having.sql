@@ -48,6 +48,35 @@ select g.k from grouped_rows g group by g.k
 having (select s.d256 from scalar_rows s where s.k = g.k) <> cast(0 as decimal(39,10))
 order by g.k;
 
+-- Fractional floats/decimals must not round to zero and the unsigned domain
+-- extends beyond BIGINT SIGNED. The zero, NULL and missing groups stay filtered.
+create table native_scalar_rows (k int not null, f float, d double, u bigint unsigned, dec64 decimal(9,4));
+insert into native_scalar_rows values (1,1e-6,1e-12,9223372036854775809,0.0001),(2,-1e-6,-1e-12,1,-0.0001),(3,0,0,0,0),(4,null,null,null,null);
+select g.k from grouped_rows g group by g.k
+having (select s.f from native_scalar_rows s where s.k = g.k)
+order by g.k;
+select g.k from grouped_rows g group by g.k
+having (select s.f from native_scalar_rows s where s.k = g.k) <> 0e0
+order by g.k;
+select g.k from grouped_rows g group by g.k
+having (select s.d from native_scalar_rows s where s.k = g.k)
+order by g.k;
+select g.k from grouped_rows g group by g.k
+having (select s.d from native_scalar_rows s where s.k = g.k) <> 0e0
+order by g.k;
+select g.k from grouped_rows g group by g.k
+having (select s.u from native_scalar_rows s where s.k = g.k)
+order by g.k;
+select g.k from grouped_rows g group by g.k
+having (select s.u from native_scalar_rows s where s.k = g.k) <> cast(0 as unsigned)
+order by g.k;
+select g.k from grouped_rows g group by g.k
+having (select s.dec64 from native_scalar_rows s where s.k = g.k)
+order by g.k;
+select g.k from grouped_rows g group by g.k
+having (select s.dec64 from native_scalar_rows s where s.k = g.k) <> cast(0 as decimal(9,4))
+order by g.k;
+
 -- A zero-valued duplicate must still count toward the scalar cardinality error.
 insert into scalar_rows values (1,0,0,0);
 select g.k from grouped_rows g group by g.k
