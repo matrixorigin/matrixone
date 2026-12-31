@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -186,4 +187,64 @@ func TestValidateTombstoneAbortColumn(t *testing.T) {
 	_, err = ValidateTombstoneAbortColumn(3, empty)
 	require.Error(t, err)
 	empty.Free(mp)
+}
+
+func TestTombstoneLookup(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	data := batch.NewWithTypes([]types.Type{objectio.RowidType, objectio.TSType, types.T_bool.ToType()}, mp)
+	defer data.Clean(mp)
+	var first, second types.Blockid
+	second[0] = 1
+	id := func(n uint32) types.Rowid { return types.NewRowid(&first, n) }
+	other := types.NewRowid(&second, 1)
+	// The same row can occur several times. Neither an aborted nor a
+	// future version decides visibility of the rest of the equal range.
+	for _, d := range []struct {
+		row     types.Rowid
+		ts      int64
+		aborted bool
+	}{
+		{id(1), 1, true}, {id(1), 7, false}, {id(1), 5, false},
+		{id(255), 6, false}, {id(256), 4, true},
+		{id(65536), 1, false}, {other, 8, false},
+	} {
+		require.NoError(t, vector.AppendFixed(data.Vecs[0], d.row, false, mp))
+		require.NoError(t, vector.AppendFixed(data.Vecs[1], types.BuildTS(d.ts, 0), false, mp))
+		require.NoError(t, vector.AppendFixed(data.Vecs[2], d.aborted, false, mp))
+	}
+	data.SetRowCount(data.Vecs[0].Length())
+	tn, err := NewTombstoneLookup(data, false)
+	require.NoError(t, err)
+	cn, err := NewTombstoneLookup(&batch.Batch{Vecs: data.Vecs[:1]}, true)
+	require.NoError(t, err)
+	snapshot := types.BuildTS(5, 0)
+	for _, tc := range []struct {
+		row    types.Rowid
+		tn, cn bool
+	}{
+		{other, false, true}, {id(0), false, false}, {id(1), true, true},
+		{id(2), false, false}, {id(256), false, true}, {id(255), false, true},
+		{id(65536), true, true}, {types.NewRowid(&second, 2), false, false},
+	} {
+		require.Equal(t, tc.tn, tn.IsDeleted(&tc.row, &snapshot))
+		require.Equal(t, tc.cn, cn.IsDeleted(&tc.row, &snapshot))
+	}
+}
+
+func BenchmarkTombstoneLookup(b *testing.B) {
+	var block types.Blockid
+	rows := make([]types.Rowid, objectio.BlockMaxRows)
+	for i := range rows {
+		rows[i] = types.NewRowid(&block, uint32(2*i))
+	}
+	lookup := TombstoneLookup{rows: rows}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		row := types.NewRowid(&block, uint32(i%(2*len(rows))))
+		if lookup.IsDeleted(&row, nil) != (i%2 == 0) {
+			b.Fatal("unexpected tombstone match")
+		}
+	}
 }

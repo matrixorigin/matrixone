@@ -198,7 +198,7 @@ type container struct {
 
 	skipProbe bool
 
-	// probeLeftUnique: a LEFT or left SINGLE join whose result columns all
+	// probeLeftUnique: a LEFT, FULL or left SINGLE join whose result columns all
 	// come from the probe or the build side (left_unique.go). With distinct
 	// build keys and no other condition, each probe row gives one output row.
 	probeLeftUnique bool

@@ -940,7 +940,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	}
 	promotionErr := c.strictWriteGroupConcatCutError(warnings, promoteGroupConcatCut)
 	if promotionErr == nil {
-		promotionErr = runC.unknownLabelError(c.proc.Ctx)
+		queryResult.AffectRows, promotionErr = runC.statementAffectedRows(c.proc.Ctx)
 	}
 	if promotionErr != nil {
 		err = joinAllocationLifecycleErrors(promotionErr, finishAllocationAttempt())
@@ -948,7 +948,6 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		finishCurrentAttempt(false)
 		return nil, err
 	}
-	queryResult.AffectRows = runC.getAffectedRows()
 	queryResult.CreatedTable = runC.createdTable
 	if c.uid != "mo_logger" &&
 		strings.Contains(strings.ToLower(c.sql), "insert") &&
