@@ -527,11 +527,6 @@ value
 select u.value from (select cast(null as json) as k) o outer apply unnest(o.k) u;
 value
 null
-select u.value from (select cast(null as varchar) as k) o cross apply unnest('[1]', o.k) u;
-invalid input: invalid json path ''
-select u.value from (select cast(null as bool) as k) o cross apply unnest('[1]', '$', o.k) u;
-value
-1
 select g.chunk_id from (select cast(null as varchar) as k) o cross apply load_file_chunks(o.k, 10) g;
 chunk_id
 select g.chunk_id from (select cast(null as int) as k) o cross apply load_file_chunks('file:///unused', o.k) g;

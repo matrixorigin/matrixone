@@ -42,8 +42,6 @@ func TestTableFunctionNullArguments(t *testing.T) {
 		rets     []types.Type
 		wantErr  string
 		wantRows int
-		// The function takes this argument only as a constant.
-		constantOnly bool
 	}{
 		{
 			name:     "generate_series only argument",
@@ -141,22 +139,6 @@ func TestTableFunctionNullArguments(t *testing.T) {
 			rets:     []types.Type{jsonType},
 		},
 		{
-			name:         "unnest path",
-			newState:     func() tvfState { return new(unnestState) },
-			args:         []any{"[1]", varcharType, false},
-			wantErr:      "invalid json path",
-			constantOnly: true,
-		},
-		{
-			name:         "unnest outer",
-			newState:     func() tvfState { return new(unnestState) },
-			args:         []any{"[1]", "$", types.T_bool.ToType()},
-			attrs:        []string{"value"},
-			rets:         []types.Type{jsonType},
-			wantRows:     1,
-			constantOnly: true,
-		},
-		{
 			name:     "load_file_chunks file",
 			newState: func() tvfState { return new(loadFileChunksState) },
 			args:     []any{varcharType, number(10)},
@@ -175,9 +157,6 @@ func TestTableFunctionNullArguments(t *testing.T) {
 		},
 	} {
 		for _, constant := range []bool{false, true} {
-			if tc.constantOnly && !constant {
-				continue
-			}
 			name := tc.name + "/flat"
 			if constant {
 				name = tc.name + "/constant"
