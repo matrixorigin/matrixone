@@ -957,7 +957,7 @@ func (tc *txnOperator) SnapshotTS() timestamp.Timestamp {
 	return tc.mu.txn.SnapshotTS
 }
 
-// The caller holds the active shard read lock, excluding removal and restart.
+// The caller holds the queue or active shard lock, excluding removal and restart.
 func (tc *txnOperator) snapshotTSForGC() timestamp.Timestamp {
 	tc.snapshotMu.Lock()
 	defer tc.snapshotMu.Unlock()

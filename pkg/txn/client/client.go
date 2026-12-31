@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -344,13 +345,17 @@ func (client *txnClient) isClosed() bool {
 
 // addActiveTxn adds a transaction to the sharded map.
 func (client *txnClient) addActiveTxn(op *txnOperator) {
+	client.publishActiveTxn(op)
+	client.addToLeakCheck(op)
+}
+
+func (client *txnClient) publishActiveTxn(op *txnOperator) {
 	key := string(op.reset.txnID)
 	shard := client.getActiveTxnShard(key)
 	shard.Lock()
 	shard.txns[key] = op
 	shard.Unlock()
 	client.atomic.activeTxnCount.Add(1)
-	client.addToLeakCheck(op)
 }
 
 // markTxnAbortedIfObserved is the creator-side half of the abort handshake. If
@@ -948,19 +953,54 @@ func (client *txnClient) withCloseContext(ctx context.Context) (context.Context,
 }
 
 func (client *txnClient) MinTimestamp() timestamp.Timestamp {
-	var min timestamp.Timestamp
-	// Pin each generation during its read. A collected pointer could already
-	// be undergoing RestartTxn by the time we read its snapshot.
-	client.forEachActiveTxn(func(op *txnOperator) bool {
-		// openTxn publishes the operator before snapshot admission. An
-		// unassigned snapshot must not erase another reader's minimum.
+	minimum, _, _ := client.GCSnapshots(timestamp.Timestamp{}, 0)
+	return minimum
+}
+
+// GCSnapshots samples the minimum and all distinct assigned snapshots through
+// end in one pass. An overflow still returns the real minimum, never a prefix
+// that could be mistaken for a complete list.
+func (client *txnClient) GCSnapshots(end timestamp.Timestamp, limit int) (
+	minimum timestamp.Timestamp, points []timestamp.Timestamp, complete bool,
+) {
+	complete = limit > 0
+	var seen map[types.TS]struct{}
+	collect := func(op *txnOperator) bool {
 		ts := op.snapshotTSForGC()
-		if !ts.IsEmpty() && (min.IsEmpty() || ts.Less(min)) {
-			min = ts
+		if ts.IsEmpty() {
+			return true
 		}
+		if minimum.IsEmpty() || ts.Less(minimum) {
+			minimum = ts
+		}
+		if !complete || ts.Greater(end) {
+			return true
+		}
+		key := types.TimestampToTS(ts)
+		if _, ok := seen[key]; ok {
+			return true
+		}
+		if len(seen) == limit {
+			complete = false
+			points = nil
+			return true
+		}
+		if seen == nil {
+			seen = make(map[types.TS]struct{})
+		}
+		seen[key] = struct{}{}
+		points = append(points, key.ToTimestamp())
 		return true
-	})
-	return min
+	}
+	// Queue first. A concurrent promotion may be counted twice, never
+	// missed. Each owner pins the operator generation during the read.
+	client.mu.RLock()
+	for op := client.mu.waitActiveTxns.head; op != nil; op = op.reset.waiter.next {
+		collect(op)
+	}
+	client.mu.RUnlock()
+	client.forEachActiveTxn(collect)
+	return
 }
 
 func (client *txnClient) WaitLogTailAppliedAt(
@@ -1325,7 +1365,7 @@ func (client *txnClient) closeTxn(ctx context.Context, txnOp TxnOperator, event 
 		}
 		toActivate := client.releaseUserTxnLocked()
 
-		v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load() + int64(len(toActivate))))
+		v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load()))
 		v2.TxnWaitActiveQueueSizeGauge.Set(float64(client.mu.waitActiveTxns.size))
 		client.mu.Unlock()
 
@@ -1357,7 +1397,7 @@ func (client *txnClient) closeTxn(ctx context.Context, txnOp TxnOperator, event 
 func (client *txnClient) releaseUnknownCommitAdmission() {
 	client.mu.Lock()
 	toActivate := client.releaseUserTxnLocked()
-	v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load() + int64(len(toActivate))))
+	v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load()))
 	v2.TxnWaitActiveQueueSizeGauge.Set(float64(client.mu.waitActiveTxns.size))
 	client.mu.Unlock()
 
@@ -1399,13 +1439,20 @@ func (client *txnClient) promoteWaitActiveTxnsLocked() []*txnOperator {
 	// the canceled creator cannot return until active publication.
 	newCanAdded := client.maxActiveTxn - client.mu.users
 	toActivate := client.claimWaitActiveOpsLocked(newCanAdded)
+	// Readers assigned a snapshot while waiting must be visible in either
+	// the queue or the shard, including between claim and notification.
+	// Only promotion nests the shard lock under mu. Leak checking and
+	// waiter callbacks stay outside both locks.
+	for _, op := range toActivate {
+		client.publishActiveTxn(op)
+	}
 	client.mu.users += len(toActivate)
 	return toActivate
 }
 
 func (client *txnClient) activateWaitActiveTxns(ops []*txnOperator) {
 	for _, op := range ops {
-		client.addActiveTxn(op)
+		client.addToLeakCheck(op)
 		op.notifyActive()
 	}
 }
@@ -1631,7 +1678,7 @@ func (client *txnClient) clearAbortBarrierLocked(barrier chan struct{}) []*txnOp
 		return nil
 	}
 	toActivate := client.promoteWaitActiveTxnsLocked()
-	v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load() + int64(len(toActivate))))
+	v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load()))
 	v2.TxnWaitActiveQueueSizeGauge.Set(float64(client.mu.waitActiveTxns.size))
 	return toActivate
 }
