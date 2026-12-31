@@ -194,16 +194,32 @@ func (s *Segment) forEachPrefixPosting(prefix string, fn func(string, *termPosti
 // The term bytes are valid only during fn. If stop returns true, the walk
 // returns errStreamStopped.
 func (s *Segment) forEachPrefixSourceUntil(prefix string, stop func() bool, fn func([]byte, termSource)) error {
+	return s.forEachPrefixSourceIndexedUntil(prefix, stop, func(_ int, t []byte, src termSource) bool {
+		fn(t, src)
+		return true
+	})
+}
+
+// forEachPrefixSourceIndexedUntil is forEachPrefixSourceUntil with the zero-based
+// dictionary entry index of each term in this segment's prefix scan (counting every
+// FST entry in deterministic order so indices align 1-to-1 with globalStats.prefixDFs
+// even when directory validation skips a corrupt entry). Returning false from fn stops
+// iteration early without error.
+func (s *Segment) forEachPrefixSourceIndexedUntil(prefix string, stop func() bool, fn func(int, []byte, termSource) bool) error {
 	if stop != nil && stop() {
 		return errStreamStopped
 	}
 	if s.dict == nil {
+		idx := 0
 		for _, term := range s.PrefixRange(prefix) {
 			if stop != nil && stop() {
 				return errStreamStopped
 			}
 			if tp, ok := s.terms[term]; ok {
-				fn(util.UnsafeStringToBytes(term), sourceOf(tp))
+				if !fn(idx, util.UnsafeStringToBytes(term), sourceOf(tp)) {
+					return nil
+				}
+				idx++
 			}
 		}
 		return nil
@@ -213,14 +229,18 @@ func (s *Segment) forEachPrefixSourceUntil(prefix string, stop func() bool, fn f
 		return err
 	}
 	defer func() { _ = it.Close() }()
+	idx := 0
 	for {
 		if stop != nil && stop() {
 			return errStreamStopped
 		}
 		term, off := it.Current()
 		if dir, valid := s.validatedPhraseDirectoryAt(off); valid {
-			fn(term, termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen})
+			if !fn(idx, term, termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}) {
+				return nil
+			}
 		}
+		idx++
 		if stop != nil && stop() {
 			return errStreamStopped
 		}

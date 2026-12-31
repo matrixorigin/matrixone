@@ -16,10 +16,13 @@ package fulltext2
 
 import (
 	"bytes"
-	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -181,16 +184,26 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, single, parallel)
 	}
-	require.Empty(t, gs.dfCache, "long prefix expansion must not populate exact-term dfCache")
-	require.Len(t, gs.prefixDfCache, 16)
-	require.LessOrEqual(t, len(gs.prefixDfCache), maxPrefixDFCacheEntries)
+	require.Empty(t, gs.dfCache, "prefix expansion must not populate exact-term dfCache")
+	require.Len(t, gs.prefixDFs, 1)
+	entry := gs.prefixDFs["x"]
+	require.NotNil(t, entry)
+	require.True(t, entry.done)
+	require.Len(t, entry.dfs, 4)
+	for i := range entry.dfs {
+		segDFs := &entry.dfs[i]
+		require.Equal(t, 4, segDFs.len())
+		for j := 0; j < segDFs.len(); j++ {
+			require.Equal(t, uint32(1), segDFs.at(j))
+		}
+	}
 
 	t.Run("long_leaves_beyond_raw_1mib_stay_memoized", func(t *testing.T) {
 		var segs []*Segment
 		const (
 			numSegs    = 4
 			docsPerSeg = 8
-			leafLen    = 64 << 10 // 32 unique leaves = 2 MiB raw keys > 1 MiB budget
+			leafLen    = 64 << 10 // 32 unique leaves = 2 MiB raw keys > 1 MiB
 		)
 		for i := 0; i < numSegs; i++ {
 			b := NewBuilder("cap-"+strconv.Itoa(i), int32(types.T_int64))
@@ -215,9 +228,14 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		}
 		require.Len(t, got, numSegs*docsPerSeg)
 		require.Empty(t, capGS.dfCache, "long prefix expansion must stay separated from exact-term dfCache")
-		// Digest keys retain zero raw leaf bytes, so all 32 64 KiB leaves fit easily (~2 KiB).
-		require.Len(t, capGS.prefixDfCache, numSegs*docsPerSeg)
-		require.LessOrEqual(t, len(capGS.prefixDfCache), maxPrefixDFCacheEntries)
+		// S-way merge stores only uint32 counts per segment (32 * 4B = 128B, zero raw leaf bytes retained).
+		capEntry := capGS.prefixDFs["p"]
+		require.NotNil(t, capEntry)
+		require.True(t, capEntry.done)
+		require.Len(t, capEntry.dfs, numSegs)
+		for i := range capEntry.dfs {
+			require.Equal(t, docsPerSeg, capEntry.dfs[i].len())
+		}
 
 		capIdx.threadsSearch = 1
 		single, err := capIdx.SearchBoolean(q, BM25, numSegs*docsPerSeg, nil)
@@ -232,10 +250,10 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		}
 	})
 
-	t.Run("long_prefix_entry_cap_enforced", func(t *testing.T) {
+	t.Run("long_prefix_beyond_16384_zero_rescan", func(t *testing.T) {
 		const (
-			numSegs   = 2
-			termCount = maxPrefixDFCacheEntries + 64
+			numSegs   = 8
+			termCount = 20_000 // > former 16,384 entry cap
 		)
 		prefix := strings.Repeat("q", maxTermBytes-5)
 		terms := make([]string, termCount)
@@ -244,7 +262,7 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		}
 		segs := make([]*Segment, 0, numSegs)
 		for si := 0; si < numSegs; si++ {
-			b := NewBuilder("ecap-"+strconv.Itoa(si), int32(types.T_int64))
+			b := NewBuilder("long20k-"+strconv.Itoa(si), int32(types.T_int64))
 			for i, term := range terms {
 				pk := int64(si*1024 + (i % 1024) + 1)
 				require.NoError(t, b.Add(term, int32(i/1024), pk))
@@ -261,16 +279,43 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, hits0, 10)
 		require.Empty(t, capGS.dfCache)
-		require.Len(t, capGS.prefixDfCache, maxPrefixDFCacheEntries)
-		// Over-cap terms must still compute exact live DF without growing prefixDfCache.
-		require.Equal(t, numSegs, capGS.dfBytes([]byte(terms[termCount-1])))
-		require.Len(t, capGS.prefixDfCache, maxPrefixDFCacheEntries)
+		longEntry := capGS.prefixDFs["qq"]
+		require.NotNil(t, longEntry)
+		require.True(t, longEntry.done)
+		require.Len(t, longEntry.dfs, numSegs)
+		for i := range longEntry.dfs {
+			segDFs := &longEntry.dfs[i]
+			require.Equal(t, termCount, segDFs.len())
+			require.Equal(t, uint32(numSegs), segDFs.at(0))
+			require.Equal(t, uint32(numSegs), segDFs.at(prefixDFChunkSize-1))
+			require.Equal(t, uint32(numSegs), segDFs.at(prefixDFChunkSize))
+			require.Equal(t, uint32(numSegs), segDFs.at(termCount-1))
+		}
+
+		// Detaching capGS.idx proves segments 1..7 reuse precomputed prefixDFs with zero cross-segment rescans.
+		savedIdx := capGS.idx
+		capGS.idx = nil
+		defer func() { capGS.idx = savedIdx }()
+		for _, s := range segs[1:] {
+			hits, err := s.SearchBoolean(q, BM25, 10, nil, capGS)
+			require.NoError(t, err)
+			require.Len(t, hits, 10)
+		}
+
+		capGS.idx = savedIdx
+		capIdx.threadsSearch = 1
+		single, err := capIdx.SearchBoolean(q, BM25, 10, nil)
+		require.NoError(t, err)
+		capIdx.threadsSearch = 4
+		parallel, err := capIdx.SearchBoolean(q, BM25, 10, nil)
+		require.NoError(t, err)
+		require.Equal(t, single, parallel)
 	})
 
 	t.Run("short_broad_prefix_unbounded_zero_rescan", func(t *testing.T) {
 		const (
 			numSegs   = 8
-			termCount = maxPrefixDFCacheEntries + 2000 // > old 1 MiB (~14.7k short-term) budget
+			termCount = 20_000
 		)
 		terms := make([]string, termCount)
 		for i := range terms {
@@ -294,10 +339,19 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		hits0, err := segs[0].SearchBoolean(q, BM25, 10, nil, shortGS)
 		require.NoError(t, err)
 		require.Len(t, hits0, 10)
-		require.Len(t, shortGS.dfCache, termCount)
-		require.Nil(t, shortGS.prefixDfCache)
+		require.Empty(t, shortGS.dfCache)
+		shortEntry := shortGS.prefixDFs["a"]
+		require.NotNil(t, shortEntry)
+		require.True(t, shortEntry.done)
+		require.Len(t, shortEntry.dfs, numSegs)
+		for i := range shortEntry.dfs {
+			segDFs := &shortEntry.dfs[i]
+			require.Equal(t, termCount, segDFs.len())
+			require.Equal(t, uint32(numSegs), segDFs.at(0))
+			require.Equal(t, uint32(numSegs), segDFs.at(termCount-1))
+		}
 
-		// Detaching shortGS.idx proves segments 1..7 hit dfCache with zero cross-segment rescans.
+		// Detaching shortGS.idx proves segments 1..7 reuse precomputed prefixDFs with zero cross-segment rescans.
 		savedIdx := shortGS.idx
 		shortGS.idx = nil
 		defer func() { shortGS.idx = savedIdx }()
@@ -340,12 +394,17 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, hits0, 1)
 		require.Empty(t, repGS.dfCache)
-		require.Equal(t, map[[sha256.Size]byte]int{
-			sha256.Sum256([]byte(long128)): numSegs,
-			sha256.Sum256([]byte(long4k)):  numSegs,
-		}, repGS.prefixDfCache)
+		repEntry := repGS.prefixDFs["r"]
+		require.NotNil(t, repEntry)
+		require.True(t, repEntry.done)
+		for i := range repEntry.dfs {
+			segDFs := &repEntry.dfs[i]
+			require.Equal(t, 2, segDFs.len())
+			require.Equal(t, uint32(numSegs), segDFs.at(0))
+			require.Equal(t, uint32(numSegs), segDFs.at(1))
+		}
 
-		// Detaching repGS.idx proves segments 1..7 and dfUntil hit prefixDfCache with zero cross-segment scans.
+		// Detaching repGS.idx proves segments 1..7 hit prefixDFs with zero cross-segment scans.
 		savedIdx := repGS.idx
 		repGS.idx = nil
 		defer func() { repGS.idx = savedIdx }()
@@ -355,10 +414,196 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 			require.Len(t, hits, 1)
 			require.Equal(t, hits0[0].Score, hits[0].Score)
 		}
+		repGS.idx = savedIdx
 		df, ok := repGS.dfUntil(long4k, nil)
 		require.True(t, ok)
 		require.Equal(t, numSegs, df)
 		require.Equal(t, map[string]int{long4k: numSegs}, repGS.dfCache)
+	})
+
+	t.Run("mixed_loaded_inmem_dirty_corrupt_stream_and_concurrent_oracle", func(t *testing.T) {
+		sharedShort := "m_shared"
+		sharedLong := strings.Repeat("m", 160) + "_shared"
+		onlySeg0 := strings.Repeat("m", 180) + "_seg0"
+		onlySeg2 := strings.Repeat("m", 200) + "_seg2"
+		supersededOnly := strings.Repeat("m", 150) + "_dead"
+
+		// seg0 (loaded, will become dirty via pk=1 update in seg2 and pk=2 delete)
+		b0 := NewBuilder("mix-0", int32(types.T_int64))
+		require.NoError(t, b0.Add(sharedShort, 0, int64(1)))
+		require.NoError(t, b0.Add(supersededOnly, 1, int64(1)))
+		require.NoError(t, b0.Add(sharedLong, 0, int64(2)))
+		require.NoError(t, b0.Add(onlySeg0, 0, int64(3)))
+		require.NoError(t, b0.Add(sharedLong, 1, int64(3)))
+		seg0 := loadedSeg(t, b0)
+
+		// seg1 (loaded, clean, shares some terms + distinct lengths)
+		b1 := NewBuilder("mix-1", int32(types.T_int64))
+		require.NoError(t, b1.Add(sharedShort, 0, int64(4)))
+		require.NoError(t, b1.Add(sharedLong, 1, int64(4)))
+		require.NoError(t, b1.Add("pad1", 2, int64(4)))
+		require.NoError(t, b1.Add(sharedLong, 0, int64(5)))
+		seg1 := loadedSeg(t, b1)
+
+		// seg2 (in-memory, updates pk=1 and adds pk=6)
+		b2 := NewBuilder("mix-2", int32(types.T_int64))
+		require.NoError(t, b2.Add(sharedShort, 0, int64(1)))
+		require.NoError(t, b2.Add(onlySeg2, 1, int64(1)))
+		require.NoError(t, b2.Add(sharedLong, 0, int64(6)))
+		require.NoError(t, b2.Add("pad2", 1, int64(6)))
+		require.NoError(t, b2.Add("pad3", 2, int64(6)))
+		seg2, err := b2.Finish()
+		require.NoError(t, err)
+		defer seg2.Free()
+
+		// seg3 (loaded, clean, no matching "m*" terms at all)
+		b3 := NewBuilder("mix-3", int32(types.T_int64))
+		require.NoError(t, b3.Add("zzz_other", 0, int64(7)))
+		seg3 := loadedSeg(t, b3)
+
+		// Delete pk=2 (recency 5 > seg0.Recency=1); seg2 (recency 3) supersedes pk=1 in seg0 ->
+		// seg0 is dirty loaded, seg1/seg3 clean loaded, seg2 clean in-mem.
+		seg0.Recency, seg1.Recency, seg2.Recency, seg3.Recency = 1, 2, 3, 4
+		mixIdx := NewIndex([]*Segment{seg0, seg1, seg2, seg3}, map[any]int64{int64(2): 5})
+		defer mixIdx.Free()
+		require.NotNil(t, mixIdx.liveOrd[0], "seg0 must be dirty (pk=1 superseded, pk=2 deleted)")
+		require.Nil(t, mixIdx.liveOrd[1])
+		require.Nil(t, mixIdx.liveOrd[2])
+		require.Nil(t, mixIdx.liveOrd[3])
+		q, err := buildBooleanQuery("m*", ParserJSONValue)
+		require.NoError(t, err)
+
+		// Reference oracle: compute exact scores per segment via sumLiveDF directly (no prefixDFs).
+		refGS := mixIdx.newGlobalStats()
+		wantByPk := make(map[int64]float32)
+		for si, seg := range mixIdx.segments {
+			best := make(map[int64]float32)
+			var docs [BlockSize]int64
+			var tfs [BlockSize]uint8
+			err := seg.forEachPrefixSourceUntil("m", nil, func(term []byte, src termSource) {
+				df, ok := refGS.sumLiveDF(string(term), nil)
+				require.True(t, ok)
+				idf2 := idfSquared(refGS.n, df)
+				src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+					for i, ord := range d {
+						sc := seg.scoreTerm(BM25, float64(f[i]), idf2, ord, refGS.avgdl(seg))
+						if cur, seen := best[ord]; !seen || sc > cur {
+							best[ord] = sc
+						}
+					}
+					return true
+				})
+			})
+			require.NoError(t, err)
+			for ord, sc := range best {
+				if mixIdx.isLive(si, ord) {
+					wantByPk[seg.pk(ord).(int64)] = sc
+				}
+			}
+		}
+
+		// SearchBoolean (serial & parallel) must match oracle scores bit-for-bit.
+		for _, threads := range []int{1, 4} {
+			mixIdx.threadsSearch = threads
+			got, err := mixIdx.SearchBoolean(q, BM25, 20, nil)
+			require.NoError(t, err)
+			require.Len(t, got, len(wantByPk))
+			for _, hit := range got {
+				pk := hit.Pk.(int64)
+				want, ok := wantByPk[pk]
+				require.True(t, ok, "unexpected pk %d", pk)
+				require.Equal(t, math.Float32bits(want), math.Float32bits(hit.Score),
+					"threads=%d pk=%d score mismatch", threads, pk)
+			}
+		}
+
+		// StreamQuery (no-LIMIT streaming path) must match oracle scores bit-for-bit.
+		streamed := make(map[int64]float32)
+		err = mixIdx.StreamQuery([]byte("m*"), true, ParserJSONValue, BM25, nil, false, func(out *vectorindex.SearchOutput) error {
+			for i := 0; i < out.Keys.N; i++ {
+				pk := int64(binary.LittleEndian.Uint64(out.Keys.Data[i*8:]))
+				streamed[pk] = out.Dists[i]
+			}
+			PutColumnBuffer(out.Keys)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, streamed, len(wantByPk))
+		for pk, want := range wantByPk {
+			require.Equal(t, math.Float32bits(want), math.Float32bits(streamed[pk]),
+				"stream pk=%d score mismatch", pk)
+		}
+
+		// Concurrent callers sharing one globalStats must be race-free and bit-identical.
+		sharedGS := mixIdx.newGlobalStats()
+		var wg sync.WaitGroup
+		for _, seg := range mixIdx.segments {
+			seg := seg
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				hits, err := seg.SearchBoolean(q, BM25, 20, nil, sharedGS)
+				require.NoError(t, err)
+				for _, hit := range hits {
+					pk := hit.Pk.(int64)
+					if want, live := wantByPk[pk]; live {
+						require.Equal(t, math.Float32bits(want), math.Float32bits(hit.Score))
+					}
+				}
+			}()
+		}
+		wg.Wait()
+
+		// Out-of-index segment falls back cleanly without pinning >maxTermBytes keys in dfCache.
+		extB := NewBuilder("ext", int32(types.T_int64))
+		require.NoError(t, extB.Add(sharedLong, 0, int64(99)))
+		extSeg := loadedSeg(t, extB)
+		defer extSeg.Free()
+		extGS := mixIdx.newGlobalStats()
+		extHits, err := extSeg.SearchBoolean(q, BM25, 10, nil, extGS)
+		require.NoError(t, err)
+		require.Len(t, extHits, 1)
+		require.Empty(t, extGS.dfCache)
+		require.Empty(t, extGS.prefixDFs)
+
+		// Corrupt FST directory entry in one loaded segment must not shift prefixDFs alignment
+		// for subsequent valid terms in that segment.
+		cb0 := NewBuilder("corrupt-0", int32(types.T_int64))
+		require.NoError(t, cb0.Add("ka_valid", 0, int64(1)))
+		require.NoError(t, cb0.Add("kb_corrupt", 0, int64(2)))
+		require.NoError(t, cb0.Add("kc_valid", 0, int64(3)))
+		cseg0 := loadedSeg(t, cb0)
+		cb1 := NewBuilder("corrupt-1", int32(types.T_int64))
+		require.NoError(t, cb1.Add("ka_valid", 0, int64(4)))
+		require.NoError(t, cb1.Add("kc_valid", 0, int64(5)))
+		cseg1 := loadedSeg(t, cb1)
+		// Corrupt kb_corrupt's directory block metadata while leaving its header DF readable.
+		off, ok, err := cseg0.dict.get("kb_corrupt")
+		require.NoError(t, err)
+		require.True(t, ok)
+		rankingCopy := append([]byte(nil), cseg0.ranking...)
+		// Corrupt only kb_corrupt's nblk byte (off+1) so readTermDirectory rejects it
+		// while leaving its header DF (off+0) and adjacent kc_valid intact.
+		rankingCopy[int(off)+1] = 0
+		cseg0.ranking = rankingCopy
+		_, stillValid := cseg0.validatedPhraseDirectoryAt(off)
+		require.False(t, stillValid, "kb_corrupt must fail directory validation")
+
+		cIdx := NewIndex([]*Segment{cseg0, cseg1}, nil)
+		defer cIdx.Free()
+		cq, err := buildBooleanQuery("k*", ParserDefault)
+		require.NoError(t, err)
+		cHits, err := cIdx.SearchBoolean(cq, BM25, 10, nil)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []any{int64(1), int64(3), int64(4), int64(5)}, resultIDs(cHits))
+		// kc_valid occurs in both segments (global DF=2), same as ka_valid -> scores must be equal.
+		scoreByPk := make(map[int64]float32, len(cHits))
+		for _, h := range cHits {
+			scoreByPk[h.Pk.(int64)] = h.Score
+		}
+		require.Equal(t, math.Float32bits(scoreByPk[1]), math.Float32bits(scoreByPk[3]),
+			"kc_valid after skipped corrupt entry must receive aligned global DF=2")
+		require.Equal(t, math.Float32bits(scoreByPk[1]), math.Float32bits(scoreByPk[5]))
 	})
 
 	t.Run("single_segment_live_skips_prefix_cache", func(t *testing.T) {
@@ -379,7 +624,7 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, localHits, globalHits)
 		require.Empty(t, gs.dfCache)
-		require.Nil(t, gs.prefixDfCache)
+		require.Nil(t, gs.prefixDFs)
 	})
 
 	t.Run("canceled_prefix_does_not_pollute_cache", func(t *testing.T) {
@@ -387,8 +632,18 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		cancelGS.stop = func() bool { return true }
 		require.Zero(t, cancelGS.dfBytes([]byte("short")))
 		require.Zero(t, cancelGS.dfBytes([]byte(strings.Repeat("x", 4096)+"1")))
+		_, err := segments[0].SearchBoolean(query, BM25, 16, nil, cancelGS)
+		require.ErrorIs(t, err, errStreamStopped)
 		require.Empty(t, cancelGS.dfCache)
-		require.Empty(t, cancelGS.prefixDfCache)
+		require.Empty(t, cancelGS.prefixDFs)
+
+		// Mid-merge cancellation must abort cleanly and remove the unfinished entry.
+		midGS := idx.newGlobalStats()
+		var checks atomic.Int32
+		midGS.stop = func() bool { return checks.Add(1) >= 8 }
+		_, err = segments[0].SearchBoolean(query, BM25, 16, nil, midGS)
+		require.ErrorIs(t, err, errStreamStopped)
+		require.Empty(t, midGS.prefixDFs)
 	})
 }
 
@@ -428,7 +683,7 @@ func TestGlobalStatsMemoizesLongExplicitTerms(t *testing.T) {
 			// Cache miss: 1 entry check + numSegs loop checks + 1 post-loop check.
 			require.Equal(t, numSegs+2, stopChecks)
 			require.Equal(t, map[string]int{term: numSegs}, gs.dfCache)
-			require.Nil(t, gs.prefixDfCache)
+			require.Nil(t, gs.prefixDFs)
 
 			// Subsequent lookups across the remaining segments must hit dfCache with 0 segment visits.
 			for i := 1; i < numSegs; i++ {
@@ -844,4 +1099,25 @@ func BenchmarkBroadPrefixMultiSegment(b *testing.B) {
 		}
 		b.StopTimer()
 	})
+
+	long128Prefix := strings.Repeat("p", maxTermBytes-5)
+	long128Terms := make([]string, 40_000)
+	for i := range long128Terms {
+		long128Terms[i] = fmt.Sprintf("%s%06d", long128Prefix, i) // 128 bytes > maxTermBytes
+	}
+	for _, numSegs := range []int{8, 16} {
+		b.Run(fmt.Sprintf("long_json_value_%dseg_40k_128b", numSegs), func(b *testing.B) {
+			idx := buildLoaded(b, numSegs, 1000, long128Terms)
+			defer idx.Free()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				hits, err := idx.SearchBoolean(longQuery, BM25, 10, nil)
+				if err != nil || len(hits) != 10 {
+					b.Fatalf("unexpected result: len=%d err=%v", len(hits), err)
+				}
+			}
+			b.StopTimer()
+		})
+	}
 }

@@ -822,16 +822,45 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 	}
 	m, seen := getMaxScratch(s.numDocs())
 	defer putMaxScratch(m, seen)
-	var docs [BlockSize]int64
-	var tfs [BlockSize]uint8
-	stopped := false
-	err := s.forEachPrefixSourceUntil(c.terms[0], stop, func(t []byte, src termSource) {
+	var (
+		docs           [BlockSize]int64
+		tfs            [BlockSize]uint8
+		dfs            *prefixDFVec
+		hasPrecomputed bool
+		dfsResolved    bool
+		mergeErr       error
+		stopped        bool
+	)
+	singleLive := gs != nil && gs.idx != nil && len(gs.idx.segments) == 1 &&
+		gs.idx.segments[0] == s && gs.idx.liveOrd[0] == nil
+	err := s.forEachPrefixSourceIndexedUntil(c.terms[0], stop, func(entryIdx int, t []byte, src termSource) bool {
 		var idf2 float64
 		if scored {
-			idf2 = gs.idfForDFBytes(s, t, src.df)
-			if stop != nil && stop() {
-				stopped = true
-				return
+			if gs == nil {
+				idf2 = idfSquared(s.N, src.df)
+			} else if singleLive {
+				if stop != nil && stop() {
+					stopped = true
+					return false
+				}
+				idf2 = idfSquared(gs.n, src.df)
+			} else {
+				if !dfsResolved {
+					dfs, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(c.terms[0], s, stop)
+					dfsResolved = true
+					if mergeErr != nil {
+						return false
+					}
+				}
+				if hasPrecomputed && entryIdx < dfs.len() {
+					idf2 = idfSquared(gs.n, int(dfs.at(entryIdx)))
+				} else {
+					idf2 = gs.idfForDFBytes(s, t, src.df)
+				}
+				if stop != nil && stop() {
+					stopped = true
+					return false
+				}
 			}
 		}
 		src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
@@ -852,7 +881,11 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 			}
 			return true
 		})
+		return !stopped
 	})
+	if mergeErr != nil {
+		return mergeErr
+	}
 	if err != nil {
 		return err
 	}
