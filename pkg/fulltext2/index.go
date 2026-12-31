@@ -17,6 +17,7 @@ package fulltext2
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"iter"
 	"math"
@@ -27,6 +28,7 @@ import (
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2/tokenfilter"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -326,13 +328,18 @@ func (idx *Index) SearchText(query []byte, tok tokenizer.Tokenizer, algo ScoreAl
 	return idx.SearchPhrase(slots, algo, k, filter), nil
 }
 
-// maxPrefixDFCacheBytes bounds memory retained by dictionary-expanded prefix DF
-// memoization per query, so a broad prefix scan over long json_value leaves
-// cannot pin unbounded dictionary keys until query end. Explicit query-owned
-// terms are always memoized in dfCache since the query already retains them.
+// maxPrefixDFCacheBytes bounds memory retained by dictionary-expanded long-key
+// (> maxTermBytes) prefix DF memoization per query, so a broad prefix scan over
+// long json_value leaves cannot pin unbounded dictionary keys until query end.
+// Short keys (<= maxTermBytes) and explicit query-owned terms stay in dfCache
+// (matching base behavior and avoiding O(S^2) rescans on broad short-term
+// prefixes). Long prefix-expanded keys are keyed by SHA-256 digest so raw leaf
+// payloads are never retained and up to maxPrefixDFCacheEntries distinct long
+// leaves remain memoized within the 1 MiB budget.
 const (
-	maxPrefixDFCacheBytes      = 1 << 20 // 1 MiB
-	prefixDFCacheEntryOverhead = 64
+	maxPrefixDFCacheBytes   = 1 << 20 // 1 MiB
+	prefixDFCacheEntryBytes = 64      // [32]byte digest + int + map bucket overhead
+	maxPrefixDFCacheEntries = maxPrefixDFCacheBytes / prefixDFCacheEntryBytes
 )
 
 // globalStats carries the corpus-global scoring inputs (N, average doc length, and
@@ -362,8 +369,7 @@ type globalStats struct {
 	// phraseDf is still computed at most once (the lock is held across the compute).
 	mu            sync.Mutex
 	dfCache       map[string]int
-	prefixDfCache map[string]int
-	prefixDfBytes int
+	prefixDfCache map[[sha256.Size]byte]int
 	// phraseDfCache memoizes only the corpus-global phrase COUNT per phrase (an int),
 	// never the per-segment hit slices — see phraseDf. Retaining the slices would defeat
 	// the no-LIMIT streaming O(one segment) bound: a low-selectivity phrase over many
@@ -487,8 +493,8 @@ func (gs *globalStats) dfUntil(term string, stop func() bool) (int, bool) {
 	if d, ok := gs.dfCache[term]; ok {
 		return d, true
 	}
-	if gs.prefixDfCache != nil {
-		if d, ok := gs.prefixDfCache[term]; ok {
+	if len(term) > maxTermBytes && gs.prefixDfCache != nil {
+		if d, ok := gs.prefixDfCache[sha256.Sum256(util.UnsafeStringToBytes(term))]; ok {
 			if gs.dfCache == nil {
 				gs.dfCache = make(map[string]int)
 			}
@@ -517,11 +523,37 @@ func (gs *globalStats) idfFor(seg *Segment, term string, pl *termPostings) float
 }
 
 // dfBytes is df for a dictionary-expanded prefix term held as bytes.
-// Exact query-owned terms live in dfCache; prefix-expanded terms are memoized
-// separately under a per-query byte budget so broad prefix scans over long
-// json_value leaves cannot retain unbounded dictionary memory.
+// Keys <= maxTermBytes and explicit query-owned terms live in dfCache (matching
+// base unbounded memoization for ordinary tokens so broad prefixes never degrade
+// to O(S^2) rescans). Longer prefix-expanded keys (> maxTermBytes, e.g. long
+// json_value leaves) are memoized in prefixDfCache by SHA-256 digest under a
+// per-query entry cap so raw leaf strings are never retained across the query.
 func (gs *globalStats) dfBytes(term []byte) int {
 	stop := gs.stopFn()
+	if stop != nil && stop() {
+		return 0
+	}
+	if len(term) <= maxTermBytes {
+		gs.mu.Lock()
+		defer gs.mu.Unlock()
+		if stop != nil && stop() {
+			return 0
+		}
+		if d, ok := gs.dfCache[string(term)]; ok {
+			return d
+		}
+		key := string(term)
+		d, ok := gs.sumLiveDF(key, stop)
+		if !ok {
+			return 0
+		}
+		if gs.dfCache == nil {
+			gs.dfCache = make(map[string]int)
+		}
+		gs.dfCache[key] = d
+		return d
+	}
+	digest := sha256.Sum256(term)
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 	if stop != nil && stop() {
@@ -531,7 +563,7 @@ func (gs *globalStats) dfBytes(term []byte) int {
 		return d
 	}
 	if gs.prefixDfCache != nil {
-		if d, ok := gs.prefixDfCache[string(term)]; ok {
+		if d, ok := gs.prefixDfCache[digest]; ok {
 			return d
 		}
 	}
@@ -540,13 +572,11 @@ func (gs *globalStats) dfBytes(term []byte) int {
 	if !ok {
 		return 0
 	}
-	entryBytes := len(key) + prefixDFCacheEntryOverhead
-	if gs.prefixDfBytes+entryBytes <= maxPrefixDFCacheBytes {
+	if len(gs.prefixDfCache) < maxPrefixDFCacheEntries {
 		if gs.prefixDfCache == nil {
-			gs.prefixDfCache = make(map[string]int)
+			gs.prefixDfCache = make(map[[sha256.Size]byte]int)
 		}
-		gs.prefixDfCache[key] = d
-		gs.prefixDfBytes += entryBytes
+		gs.prefixDfCache[digest] = d
 	}
 	return d
 }
@@ -555,6 +585,12 @@ func (gs *globalStats) dfBytes(term []byte) int {
 func (gs *globalStats) idfForDFBytes(seg *Segment, term []byte, df int) float64 {
 	if gs == nil {
 		return idfSquared(seg.N, df)
+	}
+	if gs.idx != nil && len(gs.idx.segments) == 1 && gs.idx.segments[0] == seg && gs.idx.liveOrd[0] == nil {
+		if stop := gs.stopFn(); stop != nil && stop() {
+			return 0
+		}
+		return idfSquared(gs.n, df)
 	}
 	return idfSquared(gs.n, gs.dfBytes(term))
 }

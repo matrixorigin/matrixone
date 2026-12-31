@@ -16,6 +16,8 @@ package fulltext2
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -179,15 +181,16 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, single, parallel)
 	}
-	require.Empty(t, gs.dfCache, "prefix expansion must not populate exact-term dfCache")
-	require.LessOrEqual(t, gs.prefixDfBytes, maxPrefixDFCacheBytes)
+	require.Empty(t, gs.dfCache, "long prefix expansion must not populate exact-term dfCache")
+	require.Len(t, gs.prefixDfCache, 16)
+	require.LessOrEqual(t, len(gs.prefixDfCache), maxPrefixDFCacheEntries)
 
-	t.Run("over_budget_cap", func(t *testing.T) {
+	t.Run("long_leaves_beyond_raw_1mib_stay_memoized", func(t *testing.T) {
 		var segs []*Segment
 		const (
 			numSegs    = 4
 			docsPerSeg = 8
-			leafLen    = 64 << 10 // 32 unique leaves = 2 MiB > 1 MiB default prefix DF cache budget
+			leafLen    = 64 << 10 // 32 unique leaves = 2 MiB raw keys > 1 MiB budget
 		)
 		for i := 0; i < numSegs; i++ {
 			b := NewBuilder("cap-"+strconv.Itoa(i), int32(types.T_int64))
@@ -211,15 +214,10 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 			got = append(got, hits...)
 		}
 		require.Len(t, got, numSegs*docsPerSeg)
-		require.Empty(t, capGS.dfCache, "prefix expansion must stay separated from exact-term dfCache")
-		require.LessOrEqual(t, capGS.prefixDfBytes, maxPrefixDFCacheBytes)
-		require.Less(t, len(capGS.prefixDfCache), numSegs*docsPerSeg, "prefix DF cache must stop inserting once budget is full")
-		retained := 0
-		for term := range capGS.prefixDfCache {
-			retained += len(term) + prefixDFCacheEntryOverhead
-		}
-		require.Equal(t, capGS.prefixDfBytes, retained)
-		require.LessOrEqual(t, retained, maxPrefixDFCacheBytes)
+		require.Empty(t, capGS.dfCache, "long prefix expansion must stay separated from exact-term dfCache")
+		// Digest keys retain zero raw leaf bytes, so all 32 64 KiB leaves fit easily (~2 KiB).
+		require.Len(t, capGS.prefixDfCache, numSegs*docsPerSeg)
+		require.LessOrEqual(t, len(capGS.prefixDfCache), maxPrefixDFCacheEntries)
 
 		capIdx.threadsSearch = 1
 		single, err := capIdx.SearchBoolean(q, BM25, numSegs*docsPerSeg, nil)
@@ -234,7 +232,93 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		}
 	})
 
-	t.Run("repeated_prefix_term_memoized_within_budget", func(t *testing.T) {
+	t.Run("long_prefix_entry_cap_enforced", func(t *testing.T) {
+		const (
+			numSegs   = 2
+			termCount = maxPrefixDFCacheEntries + 64
+		)
+		prefix := strings.Repeat("q", maxTermBytes-5)
+		terms := make([]string, termCount)
+		for i := range terms {
+			terms[i] = fmt.Sprintf("%s%06d", prefix, i) // 128 bytes > maxTermBytes
+		}
+		segs := make([]*Segment, 0, numSegs)
+		for si := 0; si < numSegs; si++ {
+			b := NewBuilder("ecap-"+strconv.Itoa(si), int32(types.T_int64))
+			for i, term := range terms {
+				pk := int64(si*1024 + (i % 1024) + 1)
+				require.NoError(t, b.Add(term, int32(i/1024), pk))
+			}
+			segs = append(segs, loadedSeg(t, b))
+		}
+		capIdx := NewIndex(segs, nil)
+		defer capIdx.Free()
+		q, err := buildBooleanQuery("qq*", ParserJSONValue)
+		require.NoError(t, err)
+
+		capGS := capIdx.newGlobalStats()
+		hits0, err := segs[0].SearchBoolean(q, BM25, 10, nil, capGS)
+		require.NoError(t, err)
+		require.Len(t, hits0, 10)
+		require.Empty(t, capGS.dfCache)
+		require.Len(t, capGS.prefixDfCache, maxPrefixDFCacheEntries)
+		// Over-cap terms must still compute exact live DF without growing prefixDfCache.
+		require.Equal(t, numSegs, capGS.dfBytes([]byte(terms[termCount-1])))
+		require.Len(t, capGS.prefixDfCache, maxPrefixDFCacheEntries)
+	})
+
+	t.Run("short_broad_prefix_unbounded_zero_rescan", func(t *testing.T) {
+		const (
+			numSegs   = 8
+			termCount = maxPrefixDFCacheEntries + 2000 // > old 1 MiB (~14.7k short-term) budget
+		)
+		terms := make([]string, termCount)
+		for i := range terms {
+			terms[i] = fmt.Sprintf("a%05d", i)
+		}
+		segs := make([]*Segment, 0, numSegs)
+		for si := 0; si < numSegs; si++ {
+			b := NewBuilder("short-"+strconv.Itoa(si), int32(types.T_int64))
+			for i, term := range terms {
+				pk := int64(si*1000 + (i % 1000) + 1)
+				require.NoError(t, b.Add(term, int32(i/1000), pk))
+			}
+			segs = append(segs, loadedSeg(t, b))
+		}
+		shortIdx := NewIndex(segs, nil)
+		defer shortIdx.Free()
+		q, err := buildBooleanQuery("a*", ParserDefault)
+		require.NoError(t, err)
+
+		shortGS := shortIdx.newGlobalStats()
+		hits0, err := segs[0].SearchBoolean(q, BM25, 10, nil, shortGS)
+		require.NoError(t, err)
+		require.Len(t, hits0, 10)
+		require.Len(t, shortGS.dfCache, termCount)
+		require.Nil(t, shortGS.prefixDfCache)
+
+		// Detaching shortGS.idx proves segments 1..7 hit dfCache with zero cross-segment rescans.
+		savedIdx := shortGS.idx
+		shortGS.idx = nil
+		defer func() { shortGS.idx = savedIdx }()
+		for _, s := range segs[1:] {
+			hits, err := s.SearchBoolean(q, BM25, 10, nil, shortGS)
+			require.NoError(t, err)
+			require.Len(t, hits, 10)
+		}
+
+		shortGS.idx = savedIdx
+		shortIdx.threadsSearch = 1
+		single, err := shortIdx.SearchBoolean(q, BM25, 10, nil)
+		require.NoError(t, err)
+		shortIdx.threadsSearch = 4
+		parallel, err := shortIdx.SearchBoolean(q, BM25, 10, nil)
+		require.NoError(t, err)
+		require.Equal(t, single, parallel)
+		require.Len(t, single, 10)
+	})
+
+	t.Run("repeated_long_prefix_term_memoized_and_shared_with_dfUntil", func(t *testing.T) {
 		const numSegs = 8
 		long128 := strings.Repeat("r", maxTermBytes+1)
 		long4k := strings.Repeat("r", 4096) + "tail"
@@ -256,9 +340,12 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, hits0, 1)
 		require.Empty(t, repGS.dfCache)
-		require.Equal(t, map[string]int{long128: numSegs, long4k: numSegs}, repGS.prefixDfCache)
+		require.Equal(t, map[[sha256.Size]byte]int{
+			sha256.Sum256([]byte(long128)): numSegs,
+			sha256.Sum256([]byte(long4k)):  numSegs,
+		}, repGS.prefixDfCache)
 
-		// Detaching repGS.idx proves segments 1..7 hit prefixDfCache with zero cross-segment scans.
+		// Detaching repGS.idx proves segments 1..7 and dfUntil hit prefixDfCache with zero cross-segment scans.
 		savedIdx := repGS.idx
 		repGS.idx = nil
 		defer func() { repGS.idx = savedIdx }()
@@ -268,15 +355,40 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 			require.Len(t, hits, 1)
 			require.Equal(t, hits0[0].Score, hits[0].Score)
 		}
+		df, ok := repGS.dfUntil(long4k, nil)
+		require.True(t, ok)
+		require.Equal(t, numSegs, df)
+		require.Equal(t, map[string]int{long4k: numSegs}, repGS.dfCache)
+	})
+
+	t.Run("single_segment_live_skips_prefix_cache", func(t *testing.T) {
+		b := NewBuilder("one", int32(types.T_int64))
+		require.NoError(t, b.Add("rshort", 0, int64(1)))
+		require.NoError(t, b.Add(strings.Repeat("r", 4096), 1, int64(1)))
+		require.NoError(t, b.Add("other", 0, int64(2)))
+		seg := loadedSeg(t, b)
+		oneIdx := NewIndex([]*Segment{seg}, nil)
+		defer oneIdx.Free()
+		q, err := buildBooleanQuery("r*", ParserJSONValue)
+		require.NoError(t, err)
+
+		localHits, err := seg.SearchBoolean(q, BM25, 10, nil, nil)
+		require.NoError(t, err)
+		gs := oneIdx.newGlobalStats()
+		globalHits, err := seg.SearchBoolean(q, BM25, 10, nil, gs)
+		require.NoError(t, err)
+		require.Equal(t, localHits, globalHits)
+		require.Empty(t, gs.dfCache)
+		require.Nil(t, gs.prefixDfCache)
 	})
 
 	t.Run("canceled_prefix_does_not_pollute_cache", func(t *testing.T) {
 		cancelGS := idx.newGlobalStats()
 		cancelGS.stop = func() bool { return true }
+		require.Zero(t, cancelGS.dfBytes([]byte("short")))
 		require.Zero(t, cancelGS.dfBytes([]byte(strings.Repeat("x", 4096)+"1")))
 		require.Empty(t, cancelGS.dfCache)
 		require.Empty(t, cancelGS.prefixDfCache)
-		require.Zero(t, cancelGS.prefixDfBytes)
 	})
 }
 
@@ -654,4 +766,82 @@ func TestJSONValueLargeLeafRoundTrip(t *testing.T) {
 	reloaded := NewIndex([]*Segment{loadedSeg(t, merged)}, nil)
 	defer reloaded.Free()
 	check(reloaded)
+}
+
+func BenchmarkBroadPrefixMultiSegment(b *testing.B) {
+	buildLoaded := func(b *testing.B, numSegs, docsPerSeg int, terms []string) *Index {
+		b.Helper()
+		segs := make([]*Segment, 0, numSegs)
+		for si := 0; si < numSegs; si++ {
+			builder := NewBuilder("bench-"+strconv.Itoa(si), int32(types.T_int64))
+			for i, term := range terms {
+				pk := int64(si*docsPerSeg + (i % docsPerSeg) + 1)
+				if err := builder.Add(term, int32(i/docsPerSeg), pk); err != nil {
+					b.Fatal(err)
+				}
+			}
+			seg, err := builder.Finish()
+			if err != nil {
+				b.Fatal(err)
+			}
+			blob, err := seg.Serialize()
+			seg.Free()
+			if err != nil {
+				b.Fatal(err)
+			}
+			loaded, err := Deserialize("bench-"+strconv.Itoa(si), bytes.NewReader(blob))
+			if err != nil {
+				b.Fatal(err)
+			}
+			segs = append(segs, loaded)
+		}
+		return NewIndex(segs, nil)
+	}
+
+	shortTerms := make([]string, 40_000)
+	for i := range shortTerms {
+		shortTerms[i] = fmt.Sprintf("a%05d", i)
+	}
+	shortQuery, err := buildBooleanQuery("a*", ParserDefault)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, numSegs := range []int{8, 16} {
+		b.Run(fmt.Sprintf("short_%dseg_40k", numSegs), func(b *testing.B) {
+			idx := buildLoaded(b, numSegs, 1000, shortTerms)
+			defer idx.Free()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				hits, err := idx.SearchBoolean(shortQuery, BM25, 10, nil)
+				if err != nil || len(hits) != 10 {
+					b.Fatalf("unexpected result: len=%d err=%v", len(hits), err)
+				}
+			}
+			b.StopTimer()
+		})
+	}
+
+	longPrefix := strings.Repeat("p", 4090)
+	longTerms := make([]string, 512)
+	for i := range longTerms {
+		longTerms[i] = fmt.Sprintf("%s%06d", longPrefix, i) // 4096 bytes each; 512 = 2 MiB raw
+	}
+	longQuery, err := buildBooleanQuery("p*", ParserJSONValue)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("long_json_value_8seg_512x4k", func(b *testing.B) {
+		idx := buildLoaded(b, 8, 64, longTerms)
+		defer idx.Free()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			hits, err := idx.SearchBoolean(longQuery, BM25, 10, nil)
+			if err != nil || len(hits) != 10 {
+				b.Fatalf("unexpected result: len=%d err=%v", len(hits), err)
+			}
+		}
+		b.StopTimer()
+	})
 }
