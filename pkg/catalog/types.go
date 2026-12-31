@@ -1033,6 +1033,15 @@ var (
 	// MoTablesInCatalogQueryFormat reads an account's tables in mo_catalog.
 	MoTablesInCatalogQueryFormat = MoTablesAccountQueryFormat + fmt.Sprintf(" and %s = '%s'", SystemRelAttr_DBName, MO_CATALOG)
 
+	// MoTablesNotInCatalogQueryFormat reads the other tables of an account.
+	MoTablesNotInCatalogQueryFormat = MoTablesAccountQueryFormat + fmt.Sprintf(" and %s <> '%s'", SystemRelAttr_DBName, MO_CATALOG)
+
+	// MoTablesIDsAccountQueryFormat reads the same rows as
+	// MoTablesAccountQueryFormat, but only the IDs.
+	MoTablesIDsAccountQueryFormat = fmt.Sprintf(
+		"select %s from `%s`.`%s` where %s = %%d and %s > %d",
+		SystemRelAttr_ID, MO_CATALOG, MO_TABLES, SystemRelAttr_AccID, SystemRelAttr_ID, MO_RESERVED_MAX)
+
 	MoTablesNameByIdQueryFormat = fmt.Sprintf(
 		"select %s, %s, %s from `%s`.`%s` where %s = %%d and %s = %%d",
 		SystemRelAttr_DBID, SystemRelAttr_DBName, SystemRelAttr_Name, MO_CATALOG, MO_TABLES, SystemRelAttr_AccID, SystemRelAttr_ID)
@@ -1093,6 +1102,9 @@ var (
 
 	// MoColumnsInCatalogQueryFormat reads the columns of an account's tables in mo_catalog.
 	MoColumnsInCatalogQueryFormat = MoColumnsAccountQueryFormat + fmt.Sprintf(" and %s = '%s'", SystemColAttr_DBName, MO_CATALOG)
+
+	// MoColumnsNotInCatalogQueryFormat reads the columns of the other tables.
+	MoColumnsNotInCatalogQueryFormat = MoColumnsAccountQueryFormat + fmt.Sprintf(" and %s <> '%s'", SystemColAttr_DBName, MO_CATALOG)
 
 	MoColumnsTableQueryFormat = fmt.Sprintf(
 		"select %s from `%s`.`%s` where %s = %%d and %s = %%s and %s = %%s",

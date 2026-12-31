@@ -319,9 +319,7 @@ func (reader *CKPReader) ReadMeta(
 			)
 			// TODO new reader
 		} else {
-			reader.ckpDataObjectStats, err = readMeta(
-				ctx, reader.location, reader.mp, reader.fs,
-			)
+			reader.ckpDataObjectStats, err = readMeta(ctx, reader.location, reader.fs)
 			reader.ckpDataReader = newObjectReader(
 				ctx,
 				reader.ckpDataObjectStats,
@@ -437,39 +435,30 @@ func readMetaForV12WithTableID(
 	return
 }
 
+// readMetaBatch borrows the range index until release. Keep dictionary-coded
+// stats encoded: flattening a file's stats once per range can exceed 2 GiB.
 func readMetaBatch(
 	ctx context.Context,
 	location objectio.Location,
-	mp *mpool.MPool,
 	fs fileservice.FileService,
-) (metaBatch *batch.Batch, release func(), err error) {
-	bat := batch.NewWithVectors(len(ckputil.MetaAttrs))
-	if _, release, _, err = ioutil.LoadColumnsData(
-		ctx,
-		ckputil.MetaSeqnums,
-		ckputil.MetaTypes,
-		fs,
-		location,
-		bat,
-		mp,
-		0,
-	); err != nil {
-		return
+) (*batch.Batch, func(), error) {
+	vecs, release, err := ioutil.BorrowColumns(ctx, ckputil.MetaSeqnums, ckputil.MetaTypes, fs, location, 0)
+	if err != nil {
+		return nil, nil, err
 	}
-	metaBatch = bat
-	return
+	bat := &batch.Batch{Vecs: vecs}
+	bat.SetRowCount(vecs[0].Length())
+	return bat, release, nil
 }
 
 func readMeta(
 	ctx context.Context,
 	location objectio.Location,
-	mp *mpool.MPool,
 	fs fileservice.FileService,
-) (objects []objectio.ObjectStats, err error) {
-	var metaBatch *batch.Batch
-	var release func()
-	if metaBatch, release, err = readMetaBatch(ctx, location, mp, fs); err != nil {
-		return
+) ([]objectio.ObjectStats, error) {
+	metaBatch, release, err := readMetaBatch(ctx, location, fs)
+	if err != nil {
+		return nil, err
 	}
 	defer release()
 	return ckputil.ScanObjectStats(metaBatch), nil
@@ -835,9 +824,40 @@ func (reader *CKPReader) ConsumeCheckpointWithTableID(
 		}
 	} else {
 		return consumeCheckpointWithTableID(
-			ctx, forEachObject, reader.dataRanges, reader.tombstoneRanges, reader.tid, reader.mp, reader.fs,
+			ctx, forEachObject, reader.dataRanges, reader.tombstoneRanges, reader.tid, reader.fs,
 		)
 	}
+}
+
+// VisitTableInCheckpoints visits the objects of one table, oldest checkpoint
+// first. An object can be visited several times: when it is created, when it is
+// dropped, and in checkpoints that repeat it.
+func VisitTableInCheckpoints(
+	ctx context.Context,
+	checkpoints []CheckpointLocation,
+	tableID uint64,
+	fs fileservice.FileService,
+	visit func(objectType int8, stats objectio.ObjectStats, create, drop types.TS),
+) error {
+	for _, ckp := range checkpoints {
+		reader := NewCKPReaderWithTableID_V2(ckp.Version, ckp.Location, tableID, engine.CheckpointAllocator, fs)
+		if err := reader.ReadMeta(ctx); err != nil {
+			return err
+		}
+		if err := reader.ConsumeCheckpointWithTableID(ctx, func(
+			_ context.Context, _ fileservice.FileService, object objectio.ObjectEntry, isTombstone bool,
+		) error {
+			objectType := ckputil.ObjectType_Data
+			if isTombstone {
+				objectType = ckputil.ObjectType_Tombstone
+			}
+			visit(objectType, object.ObjectStats, object.CreateTime, object.DeleteTime)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func consumeCheckpointWithTableID(
@@ -845,11 +865,10 @@ func consumeCheckpointWithTableID(
 	forEachObject func(ctx context.Context, fs fileservice.FileService, obj objectio.ObjectEntry, isTombstone bool) (err error),
 	dataRanges, tombstoneRanges []ckputil.TableRange,
 	tableID uint64,
-	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) (err error) {
 	if len(dataRanges) != 0 {
-		iter := ckputil.NewObjectIter(ctx, dataRanges, mp, fs)
+		iter := ckputil.NewObjectIter(ctx, dataRanges, fs)
 		defer iter.Close()
 		for {
 			ok, err := iter.Next()
@@ -866,7 +885,7 @@ func consumeCheckpointWithTableID(
 		}
 	}
 	if tombstoneRanges != nil {
-		iter := ckputil.NewObjectIter(ctx, tombstoneRanges, mp, fs)
+		iter := ckputil.NewObjectIter(ctx, tombstoneRanges, fs)
 		defer iter.Close()
 		for {
 			ok, err := iter.Next()

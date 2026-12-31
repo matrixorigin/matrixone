@@ -409,7 +409,9 @@ func isSupportedShuffleJoinKeyType(typ int32) bool {
 	}
 }
 
-func shuffleJoinCandidateSurvivesRecheck(node *plan.Node, ndv float64) bool {
+// ShuffleJoinCandidateSurvivesRecheck is the existing per-key admission check.
+// The caller must construct a complete join strategy before calling it.
+func ShuffleJoinCandidateSurvivesRecheck(node *plan.Node, ndv float64) bool {
 	hashmapStats := node.Stats.HashmapStats
 	if hashmapStats.ShuffleType == plan.ShuffleType_Hash && hashmapStats.HashmapSize < threshHoldForHashShuffle {
 		return false
@@ -481,7 +483,7 @@ func planShuffleJoinCandidate(
 			}
 		}
 	}
-	return candidateHashmapStats, shuffleJoinCandidateSurvivesRecheck(&candidateNode, condition.Ndv)
+	return candidateHashmapStats, ShuffleJoinCandidateSurvivesRecheck(&candidateNode, condition.Ndv)
 }
 
 // selectShuffleJoinCondition prefers a condition that can reuse the probe's
@@ -715,7 +717,7 @@ func determineShuffleForJoinWithColRefMode(node *plan.Node, builder *QueryBuilde
 
 	//recheck shuffle plan
 	if node.Stats.HashmapStats.Shuffle {
-		if !shuffleJoinCandidateSurvivesRecheck(node, node.OnList[idx].Ndv) {
+		if !ShuffleJoinCandidateSurvivesRecheck(node, node.OnList[idx].Ndv) {
 			node.Stats.HashmapStats.Shuffle = false
 		}
 

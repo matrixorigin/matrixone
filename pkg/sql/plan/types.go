@@ -416,6 +416,8 @@ type QueryBuilder struct {
 	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
 	// It is allocated by the first GRAPH_TABLE the statement binds.
 	graphBudget *graphPlanBudget
+	// A single unfiltered shortest-path search feeding a result aggregate.
+	graphArrival *graphArrival
 	// graphScans holds the table references a GRAPH_TABLE generated for its
 	// base tables. A graph is declared over persistent tables, so such a
 	// reference never binds to a session temporary table of the same name.
@@ -1129,6 +1131,10 @@ type BindContext struct {
 	physicalMySQLSpecialRefs map[*tree.UnresolvedName]struct{}
 	// Only the generated write projection can address policy-pruned columns.
 	dmlPhysicalRefs map[*tree.UnresolvedName]struct{}
+
+	// Owned by the synthetic SELECT of a joined UPDATE, never a subquery.
+	joinedUpdate *joinedUpdateProjection
+
 	// Tags whose rows can be NULL-extended by a join in this query block.
 	nullExtendedTags map[int32]bool
 	// The grouping/window rewrite owns this exact generated source. Neither

@@ -76,8 +76,11 @@ type GCCfg struct {
 }
 
 type CatalogCfg struct {
-	GCInterval time.Duration
-	DisableGC  bool
+	// OpenTablesBudget is the estimated memory of open tables, in bytes, above
+	// which tables that are not used are unloaded.
+	OpenTablesBudget int
+	GCInterval       time.Duration
+	DisableGC        bool
 }
 
 type SchedulerCfg struct {

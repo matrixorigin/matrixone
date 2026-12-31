@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -223,6 +224,15 @@ func getDeclaredColumnTypeFromAst(
 	replay *persistedDDLReplay,
 ) (plan.Type, error) {
 	astType, isVarchar := column.Type.(*tree.T)
+	if astType != nil && astType.InternalType.Zerofill && !isTableDumpV1IntegerZerofillReplay(ctx) {
+		switch defines.MysqlType(astType.InternalType.Oid) {
+		// MEDIUMINT/INT3 already supports ZEROFILL's unsigned 24-bit
+		// domain. Keep that existing DDL contract.
+		case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT,
+			defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_LONGLONG:
+			return plan.Type{}, moerr.NewNotSupportedf(ctx, "ZEROFILL for integer column '%s'; use UNSIGNED if zero padding is not needed", column.Name.ColNameOrigin())
+		}
+	}
 	isVarchar = isVarchar && strings.EqualFold(astType.InternalType.FamilyString, "varchar")
 	internal := defines.IsInternalExecutor(ctx)
 	parseType := column.Type
@@ -1416,7 +1426,7 @@ func buildDefaultExprWithColumnsForceDomain(
 	// default on replay. Only the original AST can tell the two apart.
 	originString := signedNumericDefaultOrigin(originExpr)
 	if originString == "" {
-		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifierIf(mysql.IdentifierNeedsQuoting))
 		fmtCtx.PrintExpr(originExpr, originExpr, false)
 		originString = fmtCtx.String()
 	}
@@ -1641,7 +1651,7 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 		return nil, err
 	}
 
-	fmtOpts := []tree.FmtCtxOption{tree.WithSingleQuoteString()}
+	fmtOpts := []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifierIf(mysql.IdentifierNeedsQuoting)}
 	if astContainsDefaultFunc(genAttr.Expr) {
 		fmtOpts = append(fmtOpts, tree.WithQuoteIdentifier())
 	}
@@ -1765,12 +1775,43 @@ func isTemporalBigIntAssignmentWrapper(expr *plan.Expr) bool {
 		len(f.Args) == 2 && f.Args[0] != nil && isTemporalBigIntAssignment(f.Args[0].Typ, expr.Typ)
 }
 
+// Compare syntax independently of binding. Quote every identifier so a
+// column named `x-y` cannot match subtraction, even after constant folding.
+func generatedOperandSQL(ctx context.Context, sql string) (string, bool) {
+	stmt, expr, _, err := parseTableDumpExpression(ctx, sql, "")
+	if err != nil {
+		return "", false
+	}
+	defer stmt.Free()
+	return tree.StringWithOpts(unwrapParenExpr(expr), dialect.MYSQL,
+		tree.WithQuoteIdentifier(), tree.WithSingleQuoteString()), true
+}
+
+// generatedReferences resolves each occurrence in traversal order. The parsed
+// SQL comparison owns explicit casts, literals and operators. Rebinding may
+// insert alignment casts or select different overloads without changing references.
+func generatedReferences(expr *plan.Expr, cols []*ColDef) ([]string, bool) {
+	var names []string
+	valid := true
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		if col := node.GetCol(); col != nil {
+			if col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(cols) || cols[col.ColPos] == nil {
+				valid = false
+				return nil
+			}
+			names = append(names, cols[col.ColPos].Name)
+		}
+		return nil
+	})
+	return names, valid
+}
+
 // MODIFY and COPY's internal CREATE can bind the same generated SQL again.
 // Keep the catalog's assignment semantics while using the freshly bound
 // operand, whose column positions or input types may have changed.
-func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, bound *plan.GeneratedCol) error {
+func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, bound *plan.GeneratedCol, src, dst []*ColDef) error {
 	if !isTemporalBigIntAssignmentWrapper(bound.GetExpr()) ||
-		source.GetOriginString() == "" || source.OriginString != bound.OriginString ||
+		source.GetOriginString() == "" ||
 		source.IsStored != bound.IsStored {
 		return nil
 	}
@@ -1779,6 +1820,18 @@ func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, boun
 		len(old.Args) != 2 || old.Args[0] == nil ||
 		!isTemporalBigIntAssignment(old.Args[0].Typ, source.Expr.Typ) {
 		return nil
+	}
+	if source.OriginString != bound.OriginString {
+		before, ok := generatedOperandSQL(ctx, source.OriginString)
+		after, valid := generatedOperandSQL(ctx, bound.OriginString)
+		if !ok || !valid || before != after {
+			return nil
+		}
+		oldRefs, oldOK := generatedReferences(old.Args[0], src)
+		newRefs, newOK := generatedReferences(bound.Expr.GetF().Args[0], dst)
+		if !oldOK || !newOK || len(oldRefs) == 0 || !slices.Equal(oldRefs, newRefs) {
+			return nil
+		}
 	}
 	expr, err := makePlan2CastExpr(ctx, bound.Expr.GetF().Args[0], bound.Expr.Typ)
 	if err != nil {

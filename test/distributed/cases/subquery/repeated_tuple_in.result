@@ -24,6 +24,14 @@ null  ¦  2  ¦  0  ¦  1  𝄀
 1  ¦  null  ¦  null  ¦  null  𝄀
 1  ¦  1  ¦  1  ¦  0  𝄀
 1  ¦  2  ¦  0  ¦  1
+select x, y, (x,y,y,x) in (select x,x,y,y from l where x is null) as hit,
+(x,y,y,x) not in (select x,x,y,y from l where x is null) as miss
+from l order by x, y;
+➤ x[4,32,0]  ¦  y[4,32,0]  ¦  hit[-6,8,0]  ¦  miss[-6,8,0]  𝄀
+null  ¦  2  ¦  null  ¦  null  𝄀
+1  ¦  null  ¦  0  ¦  1  𝄀
+1  ¦  1  ¦  0  ¦  1  𝄀
+1  ¦  2  ¦  0  ¦  1
 select x, y, (x,y) in (select k,k from r) as hit
 from l where not exists (select k from r where x = k and y = k)
 order by x, y;

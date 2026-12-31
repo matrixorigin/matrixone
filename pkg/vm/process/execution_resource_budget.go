@@ -382,29 +382,20 @@ func defaultSpillCap(memoryCap uint64) uint64 {
 
 func automaticSpillDiskCap(available uint64) uint64 {
 	const (
-		maxSpill        = uint64(1 << 40)
-		minimumHeadroom = uint64(16 << 30)
+		emergencyHeadroom = 512 << 20
+		minAutomaticSpill = 64 << 20
+		targetHeadroom    = 16 << 30
+		maxSpill          = 1 << 40
 	)
-	if available == 0 {
+	// LOCAL also serves storage, logs and temporary work. Scale the 16 GiB
+	// reserve down to half the available space on small volumes, keeping
+	// an emergency margin and declining sub-chunk automatic spill budgets.
+	// Large volumes still reserve at least a quarter.
+	headroom := max(emergencyHeadroom, min(targetHeadroom, available/2), available/4)
+	if available <= headroom || available-headroom < minAutomaticSpill {
 		return 0
 	}
-	// Spill shares the LOCAL filesystem with storage, logs, and temporary work.
-	// Preserve both an absolute emergency margin and one quarter of currently
-	// available storage. Reserving half of every filesystem strands hundreds of
-	// GiB on large volumes and rejects finite analytical queries even though
-	// ample recovery space remains.
-	headroom := available / 4
-	if headroom < minimumHeadroom {
-		headroom = minimumHeadroom
-	}
-	if available <= headroom {
-		return 1
-	}
-	cap := available - headroom
-	if cap > maxSpill {
-		cap = maxSpill
-	}
-	return cap
+	return min(available-headroom, maxSpill)
 }
 
 func configuredSpillFDCap(memoryCap uint64) uint64 {
@@ -2179,7 +2170,7 @@ func ResolveExecutionMemoryCeiling(in ExecutionMemoryCeilingInputs) (ExecutionMe
 // process in this BaseProcess. Different top-level processes on the same CN
 // charge a shared aggregate budget.
 func (proc *Process) GetExecutionResourceBudget() (*ExecutionResourceGeneration, error) {
-	return proc.getExecutionResourceBudget(true)
+	return proc.getExecutionResourceBudget(proc.automaticSpillDiskAvailable)
 }
 
 // ExecutionAllocationBudget exposes the memory authority needed to open a
@@ -2195,7 +2186,7 @@ type ExecutionAllocationBudget interface {
 // inspecting the spill filesystem. Spill-capable operators can promote the
 // same generation through GetExecutionResourceBudget.
 func (proc *Process) GetExecutionAllocationBudget() (ExecutionAllocationBudget, error) {
-	generation, err := proc.getExecutionResourceBudget(false)
+	generation, err := proc.getExecutionResourceBudget(nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2219,14 +2210,43 @@ func (proc *Process) ExecutionResourceSnapshot() ExecutionResourceGenerationSnap
 // sample the spill filesystem. A later full-budget request promotes the same
 // generation before returning it to a spill-capable caller.
 func (proc *Process) GetExecutionTransientMemoryAdmission() (func(uint64) (*ExecutionTransientMemoryReservation, error), error) {
-	generation, err := proc.getExecutionResourceBudget(false)
+	generation, err := proc.getExecutionResourceBudget(nil)
 	if err != nil {
 		return nil, err
 	}
 	return generation.ReserveTransientMemory, nil
 }
 
-func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResourceGeneration, error) {
+// ExecutionQueryCapHint resolves the configured local query ceiling without
+// opening a generation or reserving resources. It is not a memory grant or a
+// guarantee of available memory on this or another CN.
+func (proc *Process) ExecutionQueryCapHint() (uint64, error) {
+	if proc == nil || proc.Base == nil {
+		return 0, &ExecutionResourceError{Kind: ExecutionResourceErrorInvalid, Message: "nil process for execution resource budget"}
+	}
+	ceiling, err := ResolveExecutionMemoryCeiling(proc.executionMemoryCeilingInputs())
+	return ceiling.QueryCap, err
+}
+
+func (proc *Process) executionMemoryCeilingInputs() ExecutionMemoryCeilingInputs {
+	inputs := executionResourceProcessMemoryInputs
+	inputs.GlobalMpoolCap, inputs.ProcessLimitationSize, inputs.FileCacheHint = 0, 0, 0
+	if cap := mpool.GlobalCap(); cap > 0 && cap < mpool.PB {
+		inputs.GlobalMpoolCap = uint64(cap)
+	}
+	if proc.Base.Lim.Size > 0 {
+		inputs.ProcessLimitationSize = uint64(proc.Base.Lim.Size)
+	}
+	if hint := fileservice.GlobalMemoryCacheSizeHint.Load(); hint > 0 {
+		inputs.FileCacheHint = uint64(hint)
+	}
+	return inputs
+}
+
+// A nil sampler requests memory authority only. A spill-capable caller samples
+// the winning CN ledger once, either at open or on the first promotion.
+func (proc *Process) getExecutionResourceBudget(sampleSpill func() uint64) (*ExecutionResourceGeneration, error) {
+	withSpill := sampleSpill != nil
 	if proc == nil || proc.Base == nil {
 		return nil, &ExecutionResourceError{Kind: ExecutionResourceErrorInvalid, Message: "nil process for execution resource budget"}
 	}
@@ -2234,29 +2254,14 @@ func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResou
 	defer proc.Base.executionResourceBudgetMu.Unlock()
 	if proc.Base.executionResourceBudget != nil {
 		if withSpill && !proc.Base.executionResourceBudget.spillDiskInitialized.Load() {
-			if err := proc.initializeGenerationSpillBudget(proc.Base.executionResourceBudget); err != nil {
+			if err := proc.initializeGenerationSpillBudget(proc.Base.executionResourceBudget, sampleSpill); err != nil {
 				return nil, err
 			}
 		}
 		return proc.Base.executionResourceBudget, nil
 	}
 
-	globalCap := uint64(0)
-	if cap := mpool.GlobalCap(); cap > 0 && cap < mpool.PB {
-		globalCap = uint64(cap)
-	}
-	queryLimit := uint64(0)
-	if proc.Base.Lim.Size > 0 {
-		queryLimit = uint64(proc.Base.Lim.Size)
-	}
-	fileCacheHint := uint64(0)
-	if hint := fileservice.GlobalMemoryCacheSizeHint.Load(); hint > 0 {
-		fileCacheHint = uint64(hint)
-	}
-	initialInputs := executionResourceProcessMemoryInputs
-	initialInputs.GlobalMpoolCap = globalCap
-	initialInputs.FileCacheHint = fileCacheHint
-	initialInputs.ProcessLimitationSize = queryLimit
+	initialInputs := proc.executionMemoryCeilingInputs()
 	ceiling, err := ResolveExecutionMemoryCeiling(initialInputs)
 	if err != nil {
 		return nil, err
@@ -2296,7 +2301,7 @@ func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResou
 	// Resolve the winning CN ledger before sampling. In particular, a losing
 	// LoadOrStore candidate must not publish a sample taken for its empty ledger.
 	if withSpill {
-		if err = aggregate.refreshAutomaticSpillDiskCap(proc.automaticSpillDiskAvailable); err != nil {
+		if err = aggregate.refreshAutomaticSpillDiskCap(sampleSpill); err != nil {
 			return nil, err
 		}
 	}
@@ -2336,12 +2341,12 @@ func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResou
 // initializeGenerationSpillBudget is called with the owning BaseProcess lock.
 // A memory-only generation is never shared across separately locked bases and
 // cannot issue spill reservations before this promotion.
-func (proc *Process) initializeGenerationSpillBudget(generation *ExecutionResourceGeneration) error {
+func (proc *Process) initializeGenerationSpillBudget(generation *ExecutionResourceGeneration, sampleSpill func() uint64) error {
 	if generation.Closed() {
 		return &ExecutionResourceError{Kind: ExecutionResourceErrorClosed, Message: ErrExecutionResourceClosed.Error()}
 	}
 	budget := generation.budget
-	if err := budget.refreshAutomaticSpillDiskCap(proc.automaticSpillDiskAvailable); err != nil {
+	if err := budget.refreshAutomaticSpillDiskCap(sampleSpill); err != nil {
 		return err
 	}
 	configured := uint64(0)
@@ -2421,7 +2426,7 @@ func (proc *Process) automaticSpillDiskAvailable() uint64 {
 // generation has no spill capacity: every spill reservation against it is
 // refused.
 func (proc *Process) OpenIndependentMemoryGeneration() (*ExecutionResourceGeneration, error) {
-	parent, err := proc.getExecutionResourceBudget(false)
+	parent, err := proc.getExecutionResourceBudget(nil)
 	if err != nil {
 		return nil, err
 	}

@@ -364,7 +364,9 @@ func (r *CsvReader) skipInitialLine() bool {
 // parseJSONLineFragment resolves a CSV field against the file's pending JSON.
 // A false result with no error means the record needs another CSV field.
 func (r *CsvReader) parseJSONLineFragment(ctx context.Context, raw string) (parsedJSONLine, bool, error) {
+	line := r.plh.csvReader.RecordLine()
 	if len(r.pending.data) != 0 {
+		line = r.pending.startLine
 		if err := r.pending.append(raw, r.plh.csvReader.MaxRecordSize()); err != nil {
 			return parsedJSONLine{}, false, err
 		}
@@ -377,6 +379,8 @@ func (r *CsvReader) parseJSONLineFragment(ctx context.Context, raw string) (pars
 	param := r.param
 	record, err := parseJSONLine(ctx, param, raw, param.Attrs, param.Cols, param.Extern.JsonData)
 	if err == nil {
+		// Parallel conversion can run after the parser has advanced.
+		record.startLine = line
 		r.pending = jsonLinePending{}
 		return record, true, nil
 	}
@@ -384,6 +388,7 @@ func (r *CsvReader) parseJSONLineFragment(ctx context.Context, raw string) (pars
 		return parsedJSONLine{}, false, err
 	}
 	if len(r.pending.data) == 0 {
+		r.pending.startLine = line
 		if err := r.pending.append(raw, r.plh.csvReader.MaxRecordSize()); err != nil {
 			return parsedJSONLine{}, false, err
 		}
@@ -424,6 +429,7 @@ func (r *CsvReader) transJson2Lines(ctx context.Context, str string, attrs []pla
 // using the same column metadata supplied at parse time. A caller discarding
 // the record frees node itself.
 type parsedJSONLine struct {
+	startLine    int64
 	raw          string
 	node         bytejson.Node
 	object       bool
@@ -505,13 +511,29 @@ func (record parsedJSONLine) mapFields(ctx context.Context, param *ExternalParam
 	return record.mapArray(ctx, param, attrs, cols)
 }
 
+func isJSONLineLoad(param *ExternalParam) bool {
+	return param != nil && param.KafkaScan == nil && param.Extern != nil &&
+		param.Extern.ExternType == int32(pbplan.ExternType_LOAD)
+}
+
+func (record parsedJSONLine) location(param *ExternalParam) string {
+	// IGNORE prescans and byte-range workers can start partway through a
+	// file. The parser only knows the physical lines in the range it read.
+	if len(param.FileOffset) > 0 && param.FileOffset[0] > 0 {
+		return fmt.Sprintf("line %d of the input range starting at byte %d", record.startLine, param.FileOffset[0])
+	}
+	return fmt.Sprintf("line %d", record.startLine)
+}
+
 func (record parsedJSONLine) mapObject(ctx context.Context, param *ExternalParam, attrs []plan.ExternAttr, cols []*plan.ColDef) ([]csvparser.Field, error) {
 	g, ok := record.node.V.(*bytejson.Group)
 	if !ok || !g.Obj {
 		return nil, moerr.NewInvalidInput(ctx, "not a object")
 	}
 	kafkaJSON := param != nil && param.KafkaScan != nil
-	if len(g.Keys) < record.requiredKeys {
+	// A LOAD needs the actual missing name, even if unrelated keys happen
+	// to bring the object up to the expected size.
+	if len(g.Keys) < record.requiredKeys && !isJSONLineLoad(param) {
 		if kafkaJSON {
 			return nil, moerr.NewInvalidInput(ctx, "kafka json object has fewer fields than input columns")
 		}
@@ -525,6 +547,10 @@ func (record parsedJSONLine) mapObject(ctx context.Context, param *ExternalParam
 		}
 		ki := slices.Index(g.Keys, attr.ColName)
 		if ki < 0 {
+			if isJSONLineLoad(param) {
+				return nil, moerr.NewWrongValueCountOnRowf(ctx,
+					"JSON object starting at %s is missing column %q", record.location(param), attr.ColName)
+			}
 			return nil, moerr.NewInvalidInputf(ctx, "the attr %s is not in json", attr.ColName)
 		}
 
@@ -583,6 +609,17 @@ func (record parsedJSONLine) mapArray(ctx context.Context, param *ExternalParam,
 	// successful row -- rejected without error mode, accepted with it.
 	realCnt := getRealAttrCnt(attrs, cols)
 	if len(g.Values) < realCnt {
+		if isJSONLineLoad(param) {
+			for _, attr := range attrs {
+				if int(attr.ColFieldIndex) == len(g.Values) {
+					return nil, moerr.NewWrongValueCountOnRowf(ctx,
+						"JSON array starting at %s is missing column %q at position %d",
+						record.location(param), attr.ColName, len(g.Values)+1)
+				}
+			}
+			return nil, moerr.NewWrongValueCountOnRowf(ctx,
+				"JSON array starting at %s has %d values, expected %d", record.location(param), len(g.Values), realCnt)
+		}
 		return nil, moerr.NewInternalError(ctx, ColumnCntLargerErrorInfo)
 	}
 	res := make([]csvparser.Field, 0, len(attrs))

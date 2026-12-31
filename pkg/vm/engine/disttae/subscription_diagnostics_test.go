@@ -359,8 +359,8 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 				require.Equal(t, Subscribed, c.subscribed.m[diagnosticCold+2].state)
 				require.Contains(t, events[0].entry.Message, "tbl: 100]")
 				retryAt := c.subscribed.m[diagnosticCold].lastTs.Load()
-				require.GreaterOrEqual(t, retryAt, started.Add(-unsubscribeTimer+unsubscribeProcessTicker).UnixNano())
-				require.LessOrEqual(t, retryAt, time.Now().Add(-unsubscribeTimer+unsubscribeProcessTicker).UnixNano())
+				require.GreaterOrEqual(t, retryAt, started.Add(-defaultUnsubscribeIdleTime+unsubscribeProcessTicker).UnixNano())
+				require.LessOrEqual(t, retryAt, time.Now().Add(-defaultUnsubscribeIdleTime+unsubscribeProcessTicker).UnixNano())
 			}
 		})
 	}
@@ -377,12 +377,12 @@ func TestSubscriptionStartDiagnostics(t *testing.T) {
 		{"checkpoint retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
 			state, err := c.replayObservedCheckpoint(ctx, 0, diagnosticCold, "cold", diagnosticDB, "db", nil)
 			if err == nil && state == Unsubscribed {
-				state, _, err = c.toSubIfUnsubscribedAttempt(ctx, diagnosticDB, diagnosticCold)
+				state, _, err = c.toSubIfUnsubscribedAttempt(ctx, 0, diagnosticDB, diagnosticCold)
 			}
 			return state, err
 		}},
 		{"retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
-			state, _, _, err := c.trySubscribe(ctx, diagnosticDB, diagnosticCold)
+			state, _, _, err := c.trySubscribe(ctx, 0, diagnosticDB, diagnosticCold, nil)
 			return state, err
 		}},
 	}

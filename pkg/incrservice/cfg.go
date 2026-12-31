@@ -38,7 +38,7 @@ type Config struct {
 	// LowCapacity when the remaining number of ids is less than this value, the current cn
 	// node will initiate asynchronous task assignment in advance
 	LowCapacity int `toml:"low-capacity"`
-	// demandOnly is set by AUTO_ID_CACHE=1, never by the service TOML defaults.
+	// demandOnly is set by AUTO_ID_CACHE=1 or a default narrow user column.
 	demandOnly bool
 	// defaultAllocation distinguishes the service default from an explicitly
 	// configured reservation of the same numeric size.

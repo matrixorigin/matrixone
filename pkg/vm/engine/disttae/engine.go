@@ -521,6 +521,9 @@ func (e *Engine) Create(ctx context.Context, name string, op client.TxnOperator)
 		op:           op,
 		databaseId:   databaseId,
 		databaseName: name,
+		// Database() returns this entry until commit. A view created
+		// in this transaction must already see a subscription as such.
+		databaseType: typ,
 	})
 	return nil
 }
@@ -638,6 +641,7 @@ func (e *Engine) Database(
 				zap.String("cache-start", catalog.GetStartTS().ToString()),
 				zap.String("txn", op.Txn().DebugString()),
 			)
+			v2.CatalogCacheReadStorageCounter.Inc()
 			// read batch from storage
 			if item, err = e.loadDatabaseFromStorage(ctx, accountId, name, op); err != nil {
 				logutil.Error(
@@ -815,6 +819,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 			)
 		} else if !complete {
 			// not found in cache, try storage
+			v2.CatalogCacheReadStorageCounter.Inc()
 			logutil.Info(
 				"engine.relation.load.from.storage",
 				zap.String("txn", op.Txn().DebugString()),

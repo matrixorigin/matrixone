@@ -136,6 +136,32 @@ func TestDecimalInt64ChunkMultiplyInPlace(t *testing.T) {
 	}
 }
 
+func TestDecimalInt64MulDictChunk(t *testing.T) {
+	var table [256]int64
+	table[0], table[1], table[255] = 2, 0, -1
+	for _, n := range []int{0, 1, 2, 3, 4, 5, 254, 255, 256} {
+		x, codes := make([]int64, n), make([]uint8, n)
+		want := make([]int64, n)
+		for i := range x {
+			x[i] = int64(i*43 - 137)
+			codes[i] = []uint8{0, 1, 255}[i%3]
+			want[i] = x[i] * table[codes[i]]
+		}
+		require.Zero(t, DecimalInt64MulDictChunk(x, &table, codes, x))
+		require.Equal(t, want, x)
+	}
+	// A single overflow in any lane or tail invalidates the whole chunk.
+	x := make([]int64, 11)
+	codes := make([]uint8, len(x))
+	for i := range x {
+		x[i], codes[i] = math.MinInt64, 255
+		require.NotZero(t, DecimalInt64MulDictChunk(x, &table, codes, x), "negative overflow row %d", i)
+		x[i], codes[i] = math.MaxInt64, 0
+		require.NotZero(t, DecimalInt64MulDictChunk(x, &table, codes, x), "positive overflow row %d", i)
+		x[i] = 0
+	}
+}
+
 func BenchmarkDecimalInt64ChunkMultiply(b *testing.B) {
 	var x, y, dst [256]int64
 	for i := range x {

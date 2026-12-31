@@ -1390,6 +1390,9 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				extra.IndexTables = newIndexes
 			}
 		case *plan.AlterTable_Action_AddFk:
+			if err := checkLiveRelationSchemaEvolvedAddFkAllowed(c.proc.Ctx, rel, oTableDef); err != nil {
+				return err
+			}
 			hasUpdateConstraints = true
 			oTableDef.Fkeys = append(oTableDef.Fkeys, nil)
 			copy(oTableDef.Fkeys[addedForeignKeyCount+1:], oTableDef.Fkeys[addedForeignKeyCount:])
@@ -2795,31 +2798,9 @@ func (c *Compile) populateCreatedTable(qry *plan.CreateTable, isTemp bool, dbNam
 		// so internal SQL stays on one CN and can see uncommitted table metadata.
 		c.setHaveDDL(true)
 		statementOption := executor.StatementOption{}.WithDisableLog()
-		numericPrefixPlan := false
-		numericPrefixPositions := make(map[int]bool)
-		if c.pn.GetDdl().GetQuery() != nil {
-			scanErr := plan.VisitExpressionsInOwner(c.pn.GetDdl().GetQuery(), func(expr *plan.Expr) error {
-				return plan.VisitExprTree(expr, func(candidate *plan.Expr) error {
-					fn := candidate.GetF()
-					if fn == nil || fn.Func.GetObjName() != "cast" || candidate.Typ.Charset != 255 {
-						return nil
-					}
-					numericPrefixPlan = true
-					return plan.VisitExprTree(candidate, func(source *plan.Expr) error {
-						if param := source.GetP(); param != nil && param.Pos >= 0 {
-							numericPrefixPositions[int(param.Pos)] = true
-						}
-						return nil
-					})
-				})
-			})
-			if scanErr != nil {
-				return scanErr
-			}
-		}
-		if !numericPrefixPlan {
-			clear(numericPrefixPositions)
-		}
+		// The follow-up INSERT binds the original parameters again. A numeric
+		// cast belongs to one use of a marker, while another use (e.g. the
+		// return value of NULLIF) may need the complete string.
 		params := c.proc.GetPrepareParams()
 		transportCount := 0
 		if params != nil {
@@ -2838,11 +2819,6 @@ func (c *Compile) populateCreatedTable(qry *plan.CreateTable, isTemp bool, dbNam
 				nulls[i] = params.IsNull(uint64(i))
 				if !nulls[i] {
 					values[i] = string(params.GetRawBytesAt(i))
-					if numericPrefixPositions[i] {
-						if prefix, ok := function.GetNumericStringPrefix(values[i]); ok {
-							values[i] = prefix
-						}
-					}
 				}
 			}
 			statementOption = statementOption.WithParamsAndNulls(values, nulls)
@@ -2853,9 +2829,6 @@ func (c *Compile) populateCreatedTable(qry *plan.CreateTable, isTemp bool, dbNam
 					if !ok {
 						return moerr.NewInternalErrorf(c.proc.Ctx,
 							"CTAS prepared parameter %d has no semantic value", i)
-					}
-					if numericPrefixPositions[i] && !nulls[i] {
-						param.Value = values[i]
 					}
 					semantic[i] = param
 				}
@@ -5648,6 +5621,28 @@ func WithRestoreCloneReceipt(ctx context.Context, receipt *RestoreCloneReceipt) 
 	return context.WithValue(ctx, restoreCloneReceiptKey{}, receipt)
 }
 
+func checkLiveRelationSchemaEvolvedAddFkAllowed(
+	ctx context.Context,
+	rel engine.Relation,
+	tableDef *plan.TableDef,
+) error {
+	if !isRelationSchemaEvolved(ctx, rel, tableDef) {
+		return nil
+	}
+	name := ""
+	if tableDef != nil {
+		name = tableDef.Name
+	}
+	if name == "" && rel != nil {
+		name = rel.GetTableName()
+	}
+	return moerr.NewNotSupportedf(
+		ctx,
+		"adding foreign key in-place on schema-evolved table %q is not supported in v1 (run ALTER TABLE %s ALGORITHM=COPY first)",
+		name, name,
+	)
+}
+
 func checkLiveRelationSchemaEvolvedAddIndexAllowed(
 	ctx context.Context,
 	rel engine.Relation,
@@ -5729,11 +5724,14 @@ func (s *Scope) TableClone(c *Compile) error {
 		originalCtx := c.proc.Ctx
 		prevAdjustExtra := c.adjustTableExtraFunc
 		var nextAdjustExtra func(*api.SchemaExtra) error
-		if srcDef := clonePlan.GetSrcTableDef(); srcDef != nil && features.IsSchemaEvolved(srcDef.GetFeatureFlag()) {
-			srcNextSeq, seqErr := resolveCloneSourceNextColSeqnum(c, clonePlan)
+		if srcDef := clonePlan.GetSrcTableDef(); srcDef != nil &&
+			(features.IsSchemaEvolved(srcDef.GetFeatureFlag()) || plan2.HasSparseColumnSequence(srcDef)) {
+			srcNextSeq := plan2.NextColumnSequence(srcDef)
+			resolvedSeq, seqErr := resolveCloneSourceNextColSeqnum(c, clonePlan)
 			if seqErr != nil {
 				return seqErr
 			}
+			srcNextSeq = max(srcNextSeq, resolvedSeq)
 			if srcNextSeq > 0 {
 				nextAdjustExtra = func(extra *api.SchemaExtra) error {
 					if prevAdjustExtra != nil {

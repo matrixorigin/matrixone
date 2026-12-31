@@ -35,10 +35,12 @@ import (
 type restoreBranchHistoryKey struct{}
 
 type restoreBranchHistory struct {
-	dag      *databranchutils.DataBranchDAG
-	session  FeSession
-	snapshot types.TS
-	tables   []restoredBranchTable
+	branchDatabase string
+	lockedLineage  map[uint64][]databranchutils.DataBranchMetadata
+	dag            *databranchutils.DataBranchDAG
+	session        FeSession
+	snapshot       types.TS
+	tables         []restoredBranchTable
 }
 
 func withRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapshotTS int64) (context.Context, error) {

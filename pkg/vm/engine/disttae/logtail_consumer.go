@@ -15,11 +15,13 @@
 package disttae
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math/rand"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,8 +68,13 @@ const (
 	maxCheckRangeTableSubscribeSucceed  = int(maxTimeToCheckTableSubscribeSucceed / periodToCheckTableSubscribeSucceed)
 
 	// unsubscribe process related constants.
-	// unsubscribe process scan the table every 20 minutes, and unsubscribe table which was unused for 1 hour.
-	unsubscribeTimer = 1 * time.Hour
+	// A table that was unused for the configured time is unsubscribed. If the
+	// tables need more memory than the budget, the least recently used ones are
+	// unsubscribed after subscriptionMinIdle.
+	defaultUnsubscribeIdleTime = 1 * time.Hour
+	subscriptionMinIdle        = 30 * time.Second
+	// accessTimePrecision limits how often a query writes the access time.
+	accessTimePrecision = 10 * time.Second
 
 	// gc blocks and BlockIndexByTSEntry in partition state
 	gcPartitionStateTimer = 1 * time.Hour
@@ -93,19 +100,20 @@ const (
 	Unsubscribing
 	Unsubscribed
 	SubRspTableNotExist
+	subscriptionFailed // only visible to waiters on a detached attempt
 
 	FakeLogtailServerAddress = "fake address for ut"
 )
 
 var (
-	unsubscribeProcessTicker = 20 * time.Minute
+	unsubscribeProcessTicker = 20 * time.Second
 	gcPartitionStateTicker   = 20 * time.Minute
 	gcSnapshotTicker         = 20 * time.Minute // snapshot GC interval
 
 	defaultGetLogTailAddrTimeoutDuration = time.Minute * 10
 	defaultServerTimeout                 = time.Minute * 10
 	defaultDialServerTimeout             = time.Second * 3
-	defaultDialServerInterval            = time.Second
+	defaultDialServerInterval            = 20 * time.Millisecond
 
 	eventLogtailReadBarrierReconnectRetry = logutil.Event{
 		Name:    "disttae.logtail.read_barrier.reconnect_retry",
@@ -486,6 +494,7 @@ func (c *PushClient) init(
 
 	c.receivedLogTailTime.initLogTailTimestamp(timestampWaiter)
 	c.subscribed.m = make(map[uint64]*subEntry)
+	c.subscribed.missing = nil
 
 	if !c.initialized {
 		c.connector = newConnector(c, e)
@@ -638,21 +647,6 @@ func canServeTableSnapshotWithPending(
 	return true, false
 }
 
-func (c *PushClient) skipSubIfSubscribed(
-	ctx context.Context,
-	acctId uint64,
-	tableID uint64,
-	dbID uint64,
-	accessTime *int64,
-) (bool, *logtailreplay.PartitionState, bool) {
-
-	//if table has been subscribed, return quickly.
-	if ps, ok, _, pending := c.isSubscribedWithPendingAccessTime(ctx, acctId, dbID, tableID, accessTime); ok {
-		return true, ps, pending
-	}
-	return false, nil, false
-}
-
 func (c *PushClient) toSubscribeTable(
 	ctx context.Context,
 	accId uint64,
@@ -663,6 +657,19 @@ func (c *PushClient) toSubscribeTable(
 	pendingOut ...*bool,
 ) (ps *logtailreplay.PartitionState, err error) {
 	return c.toSubscribeTableWithAccessTime(ctx, accId, tableID, tableName, dbID, dbName, nil, pendingOut...)
+}
+
+// subscribeForJob returns the state of a table for a background job. It is not a
+// use of the table and never changes its access time, so a subscription that only
+// a job needed ends at the next sweep.
+func (c *PushClient) subscribeForJob(
+	ctx context.Context,
+	accId, tableID uint64,
+	tableName string,
+	dbID uint64,
+	dbName string,
+) (*logtailreplay.PartitionState, error) {
+	return c.subscribeTable(ctx, accId, tableID, tableName, dbID, dbName, false, nil, nil)
 }
 
 // accessTime is a caller-local idle-GC bookkeeping sample shared only across
@@ -680,7 +687,21 @@ func (c *PushClient) toSubscribeTableWithAccessTime(
 	if len(pendingOut) > 0 {
 		pending = pendingOut[0]
 	}
+	return c.subscribeTable(ctx, accId, tableID, tableName, dbID, dbName, true, accessTime, pending)
+}
 
+// subscribeTable subscribes a table if needed and returns its state. isUse is
+// false for a background job, which must not change the access time.
+func (c *PushClient) subscribeTable(
+	ctx context.Context,
+	accId, tableID uint64,
+	tableName string,
+	dbID uint64,
+	dbName string,
+	isUse bool,
+	accessTime *int64,
+	pending *bool,
+) (ps *logtailreplay.PartitionState, err error) {
 	var (
 		skip           bool
 		state          SubscribeState
@@ -695,11 +716,14 @@ func (c *PushClient) toSubscribeTableWithAccessTime(
 			moerr.NewInternalErrorNoCtx("injected subscribe table err")
 	}
 
-	if skip, ps, initialPending = c.skipSubIfSubscribed(ctx, accId, tableID, dbID, accessTime); skip {
+	if ps, skip, _, initialPending = c.subscribedSnapshot(ctx, accId, dbID, tableID, isUse, accessTime); skip {
 		if pending != nil {
 			*pending = initialPending
 		}
 		return ps, nil
+	}
+	if c.isDropped(accId, dbID, tableID) {
+		return nil, moerr.NewNoSuchTable(ctx, fmt.Sprintf("%s(%d)", dbName, dbID), fmt.Sprintf("%s(%d)", tableName, tableID))
 	}
 	if accessTime != nil {
 		// Cold/waiting paths sample their own current time below. The next warm
@@ -709,11 +733,15 @@ func (c *PushClient) toSubscribeTableWithAccessTime(
 	var attempt *subEntry
 	state = Unsubscribed
 	for {
+		if isUse && attempt != nil {
+			// The subscription may belong to a job, and must outlive its sweep.
+			attempt.touch(time.Now().UnixNano())
+		}
 		switch state {
 		case Unsubscribed:
-			state, attempt, err = c.toSubIfUnsubscribedAttempt(ctx, dbID, tableID)
+			state, attempt, err = c.toSubIfUnsubscribedAttempt(ctx, accId, dbID, tableID)
 		case Subscribing, Unsubscribing:
-			state, attempt, err = c.waitForSubscriptionChange(ctx, dbID, tableID, state, attempt)
+			state, attempt, err = c.waitForSubscriptionChange(ctx, accId, dbID, tableID, state, attempt)
 		case SubRspReceived:
 			state, err = c.replayObservedCheckpoint(ctx, accId, tableID, tableName, dbID, dbName, attempt)
 			if state != Subscribed && state != Unsubscribing {
@@ -722,10 +750,10 @@ func (c *PushClient) toSubscribeTableWithAccessTime(
 				state = Unsubscribed
 			}
 		case SubRspTableNotExist:
-			c.subscribed.clearObservedTable(tableID, attempt)
+			c.subscribed.clearMissingTable(tableID, attempt)
 			return nil, moerr.NewNoSuchTable(ctx, fmt.Sprintf("%s(%d)", dbName, dbID), fmt.Sprintf("%s(%d)", tableName, tableID))
 		case Subscribed:
-			ps, _, _, initialPending = c.isSubscribedWithPending(ctx, accId, dbID, tableID)
+			ps, _, _, initialPending = c.subscribedSnapshot(ctx, accId, dbID, tableID, isUse, nil)
 			if ps == nil {
 				// Reconnect can replace the entry before the snapshot.
 				state = Unsubscribed
@@ -944,9 +972,28 @@ func (c *PushClient) receiveOneLogtail(ctx context.Context, e *Engine) error {
 			c.subscribed.setTableSubNotExist(
 				errRsp.GetTable().GetDbId(),
 				errRsp.GetTable().GetTbId())
+		} else if table := errRsp.GetTable(); table != nil {
+			c.failPendingSubscription(resp.client, table.DbId, table.TbId)
+			logutil.Error("logtail.consumer.subscription.failed",
+				zap.Uint64("db-id", table.DbId), zap.Uint64("tbl-id", table.TbId),
+				zap.Uint32("code", status.GetCode()), zap.String("message", status.GetMessage()))
 		}
 	}
 	return nil
+}
+
+// A failed pull has no checkpoint to replay or unsubscribe. Detach it so
+// the next request can start immediately. Existing waiters keep the pointer
+// to this attempt and must see its failure even if a retry has already begun.
+func (c *PushClient) failPendingSubscription(peer *service.LogtailClient, dbID, tableID uint64) {
+	s := &c.subscribed
+	s.rw.Lock()
+	defer s.rw.Unlock()
+	ent := s.m[tableID]
+	if ent != nil && ent.dbID == dbID && ent.state == Subscribing && c.subscriber.client() == peer {
+		ent.state = subscriptionFailed
+		delete(s.m, tableID)
+	}
 }
 
 func (c *PushClient) receiveLogtails(ctx context.Context, e *Engine) {
@@ -1393,7 +1440,7 @@ func (c *PushClient) sendUnsubscribe(ctx context.Context, job unsubJob, backoff 
 		ent.unsubscribe = nil
 		if backoff {
 			// Make the entry eligible on the next GC tick.
-			ent.lastTs.Store(time.Now().Add(-unsubscribeTimer + unsubscribeProcessTicker).UnixNano())
+			ent.lastTs.Store(time.Now().Add(-c.eng.unsubscribeIdleTime() + unsubscribeProcessTicker).UnixNano())
 		}
 	}
 	c.subscribed.rw.Unlock()
@@ -1405,10 +1452,58 @@ func (c *PushClient) sendUnsubscribe(ctx context.Context, job unsubJob, backoff 
 	return err
 }
 
-func (c *PushClient) doGCUnusedTable(ctx context.Context) {
-	cutoff := time.Now().Add(-unsubscribeTimer).UnixNano()
+// memoryCutoff returns the access time up to which tables must be unsubscribed
+// to come back to 7/8 of the budget, or 0 if the tables fit into it. Tables that
+// were used just now stay, even if they need more than the budget.
+func (c *PushClient) memoryCutoff(budget int) int64 {
+	type table struct{ lastTs, size int64 }
+	c.subscribed.rw.RLock()
+	tables := make([]table, 0, len(c.subscribed.m))
+	ids := make([][2]uint64, 0, len(c.subscribed.m))
+	for id, ent := range c.subscribed.m {
+		tables = append(tables, table{lastTs: ent.lastTs.Load()})
+		ids = append(ids, [2]uint64{ent.dbID, id})
+	}
+	c.subscribed.rw.RUnlock()
 
-	// Phase 1: read phase, collect candidates
+	parts := make([]*logtailreplay.Partition, len(ids))
+	c.eng.RLock()
+	for i, id := range ids {
+		parts[i] = c.eng.partitions[id]
+	}
+	c.eng.RUnlock()
+
+	total := int64(0)
+	for i, part := range parts {
+		if part != nil {
+			tables[i].size = int64(part.Snapshot().ApproxMemory())
+			total += tables[i].size
+		}
+	}
+	v2.SubscribedTablesGauge.Set(float64(len(tables)))
+	v2.SubscribedTablesBytesGauge.Set(float64(total))
+	if budget <= 0 || total <= int64(budget) {
+		return 0
+	}
+
+	slices.SortFunc(tables, func(a, b table) int { return cmp.Compare(a.lastTs, b.lastTs) })
+	newest := time.Now().Add(-subscriptionMinIdle).UnixNano()
+	cutoff := int64(0)
+	for _, t := range tables {
+		if total <= int64(budget)/8*7 || t.lastTs > newest {
+			break
+		}
+		cutoff = t.lastTs
+		total -= t.size
+	}
+	return cutoff
+}
+
+func (c *PushClient) doGCUnusedTable(ctx context.Context) {
+	cutoff := max(
+		time.Now().Add(-c.eng.unsubscribeIdleTime()).UnixNano(),
+		c.memoryCutoff(c.eng.config.openTablesBudget))
+
 	var toClean []unsubJob
 
 	c.subscribed.rw.RLock()
@@ -1424,21 +1519,34 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 	}
 	c.subscribed.rw.RUnlock()
 
-	if len(toClean) == 0 {
-		return
+	// The TN handles all requests of this CN in their order, also subscriptions,
+	// and sends the responses between the changes of all tables. So many requests
+	// at once would stop every transaction of this CN.
+	toClean = toClean[:min(len(toClean), maxUnsubscribes)]
+	for chunk := range slices.Chunk(toClean, unsubscribeChunk) {
+		if len(chunk) < len(toClean) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(unsubscribeChunkInterval):
+			}
+		}
+		c.unsubscribeUnused(ctx, chunk, cutoff)
 	}
+}
 
-	// Phase 2: write phase, re-check and mark
-	jobs := toClean[:0]
+// unsubscribeUnused unsubscribes the candidates that were not used since the
+// cutoff. Only they are marked, so nobody waits for a request that is not sent.
+func (c *PushClient) unsubscribeUnused(ctx context.Context, candidates []unsubJob, cutoff int64) {
+	jobs := make([]unsubJob, 0, len(candidates))
 	c.subscribed.rw.Lock()
-	for _, job := range toClean {
+	for _, job := range candidates {
 		ent, ok := c.subscribed.m[job.tableID]
 		if !ok || ent != job.entry || ent.state != job.state {
 			continue // state changed
 		}
-		// Re-check timestamp: table may have been accessed between Phase 1 and Phase 2
 		if ent.lastTs.Load() > cutoff {
-			continue // recently accessed, skip
+			continue // used since it was found
 		}
 		jobs = append(jobs, c.beginUnsubscribeLocked(job.tableID, ent))
 	}
@@ -1516,6 +1624,14 @@ func (c *PushClient) TryGC(ctx context.Context) {
 	c.doGCUnusedTable(ctx)
 }
 
+// A sweep unsubscribes at most 2,000 tables per second, and ends before the next
+// one starts. That one takes the rest.
+const (
+	maxUnsubscribes          = 32000
+	unsubscribeChunk         = 32
+	unsubscribeChunkInterval = 16 * time.Millisecond
+)
+
 // subscribedTable used to record table subscribed status.
 // only if m[table T] = true, T has been subscribed.
 type subscribedTable struct {
@@ -1524,7 +1640,13 @@ type subscribedTable struct {
 
 	// value is table's subscription entry with atomic timestamp.
 	m map[uint64]*subEntry
+
+	// missing has tables that the TN did not find since the last connect. Queries
+	// of old snapshots ask for dropped tables several times each.
+	missing map[uint64]struct{}
 }
+
+const maxMissingTables = 16384
 
 // subEntry holds subscription state with atomic timestamp for lock-free updates.
 type subEntry struct {
@@ -1532,8 +1654,19 @@ type subEntry struct {
 	state          SubscribeState
 	retrySubscribe bool                // protected by subscribedTable.rw
 	unsubscribe    *unsubscribeRequest // protected by subscribedTable.rw
-	lastTs         atomic.Int64        // UnixNano, for GC to check if table is still in use
-	pendingTo      atomic.Pointer[timestamp.Timestamp]
+	// lastTs is the UnixNano of the last use by a query, or 0 if no query used
+	// the table. Background jobs, and the changes of state that they can cause,
+	// must not write it. System tables, which are never unsubscribed, start with
+	// the time of their subscription.
+	lastTs    atomic.Int64
+	pendingTo atomic.Pointer[timestamp.Timestamp]
+}
+
+// touch records a use by a query.
+func (e *subEntry) touch(now int64) {
+	if now-e.lastTs.Load() > int64(accessTimePrecision) {
+		e.lastTs.Store(now)
+	}
 }
 
 func (s *subscribedTable) markRetrySubscribeEntry(dbID, tableID uint64, expected *subEntry) {
@@ -1572,9 +1705,7 @@ func (c *PushClient) getSubscribedSnapshotAndPending(
 	}
 
 	now := time.Now().UnixNano()
-	if now-ent.lastTs.Load() > int64(time.Minute) {
-		ent.lastTs.Store(now)
-	}
+	ent.touch(now)
 	pending := ent.pendingTo.Load() != nil
 	ps := c.eng.GetOrCreateLatestPart(ctx, accId, dbId, tId).Snapshot()
 	s.rw.RUnlock()
@@ -1601,7 +1732,17 @@ func (c *PushClient) isSubscribedWithPendingAccessTime(
 	accId, dbId, tId uint64,
 	accessTime *int64,
 ) (*logtailreplay.PartitionState, bool, SubscribeState, bool) {
+	return c.subscribedSnapshot(ctx, accId, dbId, tId, true, accessTime)
+}
 
+// subscribedSnapshot returns the state of a subscribed table, and records the
+// access time if isUse is set.
+func (c *PushClient) subscribedSnapshot(
+	ctx context.Context,
+	accId, dbId, tId uint64,
+	isUse bool,
+	accessTime *int64,
+) (*logtailreplay.PartitionState, bool, SubscribeState, bool) {
 	s := &c.subscribed
 
 	// Single critical section under RLock to avoid creating partitions
@@ -1619,18 +1760,18 @@ func (c *PushClient) isSubscribedWithPendingAccessTime(
 	}
 	// Update timestamp (with sampling) while holding the read lock to keep
 	// state consistent with the partition creation below.
-	var now int64
-	if accessTime != nil {
-		now = *accessTime
-	}
-	if now == 0 {
-		now = time.Now().UnixNano()
+	if isUse {
+		var now int64
 		if accessTime != nil {
-			*accessTime = now
+			now = *accessTime
 		}
-	}
-	if now-ent.lastTs.Load() > int64(time.Minute) {
-		ent.lastTs.Store(now)
+		if now == 0 {
+			now = time.Now().UnixNano()
+			if accessTime != nil {
+				*accessTime = now
+			}
+		}
+		ent.touch(now)
 	}
 	pending := ent.pendingTo.Load() != nil
 	ps := c.eng.GetOrCreateLatestPart(ctx, accId, dbId, tId).Snapshot()
@@ -1666,9 +1807,7 @@ func (c *PushClient) getSubscribedSnapshotForPKCheck(
 	}
 
 	now := time.Now().UnixNano()
-	if now-ent.lastTs.Load() > int64(time.Minute) {
-		ent.lastTs.Store(now)
-	}
+	ent.touch(now)
 	pending := ent.pendingTo.Load() != nil
 	ps := c.eng.GetOrCreateLatestPart(ctx, accId, dbId, tId).Snapshot()
 	if !c.receivedLogTailTime.ready.Load() {
@@ -1679,9 +1818,9 @@ func (c *PushClient) getSubscribedSnapshotForPKCheck(
 	return ps, true, Subscribed, pending
 }
 
-func (c *PushClient) toSubIfUnsubscribedAttempt(ctx context.Context, dbID, tableID uint64) (SubscribeState, *subEntry, error) {
+func (c *PushClient) toSubIfUnsubscribedAttempt(ctx context.Context, accID, dbID, tableID uint64) (SubscribeState, *subEntry, error) {
 	for {
-		ready, state, ent, err := c.pollSubscriptionChange(ctx, dbID, tableID, Unsubscribed)
+		ready, state, ent, err := c.pollSubscriptionChange(ctx, accID, dbID, tableID, Unsubscribed, nil)
 		if ready {
 			return state, ent, err
 		}
@@ -1695,8 +1834,11 @@ func (c *PushClient) toSubIfUnsubscribedAttempt(ctx context.Context, dbID, table
 // trySubscribe returns the current attempt or starts one on the ready client.
 // Only the creator sends. Other callers can observe Subscribing and wait
 // without blocking unrelated tables behind the transport queue.
-func (c *PushClient) trySubscribe(ctx context.Context, dbID, tableID uint64) (state SubscribeState, ent *subEntry, created bool, err error) {
-	if state, ent := c.subscribed.pollEntry(tableID); ent != nil {
+func (c *PushClient) trySubscribe(ctx context.Context, accID, dbID, tableID uint64, attempt *subEntry) (state SubscribeState, ent *subEntry, created bool, err error) {
+	if state, ent := c.subscribed.pollEntry(tableID, attempt); state == subscriptionFailed {
+		return InvalidSubState, nil, false, moerr.NewInternalErrorf(ctx,
+			"TN failed to collect logtail for database %d table %d", dbID, tableID)
+	} else if ent != nil {
 		return state, ent, false, nil
 	}
 	c.subscribed.rw.Lock()
@@ -1714,7 +1856,7 @@ func (c *PushClient) trySubscribe(ctx context.Context, dbID, tableID uint64) (st
 	peer := c.subscriber.client()
 	c.subscribed.rw.Unlock()
 
-	if err := c.subscriber.sendSubscribeOnClient(ctx, peer, api.TableID{DbId: dbID, TbId: tableID}); err != nil {
+	if err := c.subscriber.sendSubscribeOnClient(ctx, peer, c.describeTable(accID, dbID, tableID)); err != nil {
 		c.subscribed.rw.Lock()
 		if c.subscribed.m[tableID] == ent && ent.state == Subscribing {
 			delete(c.subscribed.m, tableID)
@@ -1723,6 +1865,27 @@ func (c *PushClient) trySubscribe(ctx context.Context, dbID, tableID uint64) (st
 		return Unsubscribed, nil, false, err
 	}
 	return Subscribing, ent, true, nil
+}
+
+// describeTable returns the ID of a table for a subscription, with what the TN
+// needs to answer without opening the table, if the catalog cache has it.
+func (c *PushClient) describeTable(accID, dbID, tableID uint64) api.TableID {
+	id := api.TableID{DbId: dbID, TbId: tableID}
+	if c.eng == nil {
+		return id
+	}
+	cc := c.eng.GetLatestCatalogCache()
+	if cc == nil {
+		return id
+	}
+	item := cc.GetTableById(uint32(accID), dbID, tableID)
+	if item == nil || item.PrimarySeqnum < 0 || catalog.IsCatalogOnlyRelation(item.Kind) {
+		return id
+	}
+	id.AccId, id.DbName, id.TbName = item.AccountId, item.DatabaseName, item.Name
+	id.PrimarySeqnum = uint32(item.PrimarySeqnum)
+	id.Described = true
+	return id
 }
 
 func (s *subscribedTable) isSubscribed(dbId, tblId uint64) bool {
@@ -1870,7 +2033,6 @@ func (c *PushClient) replaySubscriptionCheckpoint(
 			}
 			ent.state = Subscribed
 			ent.retrySubscribe = false
-			ent.lastTs.Store(time.Now().UnixNano())
 			c.subscribed.rw.Unlock()
 			return Subscribed, nil, nil
 		}
@@ -1885,7 +2047,7 @@ func (c *PushClient) replaySubscriptionCheckpoint(
 }
 
 func (c *PushClient) waitForSubscriptionChange(
-	ctx context.Context, dbID, tableID uint64, waiting SubscribeState, attempt *subEntry,
+	ctx context.Context, accID, dbID, tableID uint64, waiting SubscribeState, attempt *subEntry,
 ) (_ SubscribeState, _ *subEntry, retErr error) {
 	// Until a successful handoff, a failed wait belongs to the original
 	// subscription. An unsubscribe waiter never owns its replacement.
@@ -1902,7 +2064,7 @@ func (c *PushClient) waitForSubscriptionChange(
 		case <-ctx.Done():
 			return InvalidSubState, nil, ctx.Err()
 		case <-ticker.C:
-			changed, state, current, err := c.pollSubscriptionChange(ctx, dbID, tableID, waiting)
+			changed, state, current, err := c.pollSubscriptionChange(ctx, accID, dbID, tableID, waiting, attempt)
 			if changed {
 				return state, current, err
 			}
@@ -1918,9 +2080,12 @@ func (c *PushClient) waitForSubscriptionChange(
 // Polling runs every millisecond. A queued writer prevents new readers,
 // including the logtail dispatcher and apply workers, from entering.
 // Copy the state under RLock; the pointer is only an attempt identity.
-func (s *subscribedTable) pollEntry(tableID uint64) (SubscribeState, *subEntry) {
+func (s *subscribedTable) pollEntry(tableID uint64, attempt *subEntry) (SubscribeState, *subEntry) {
 	s.rw.RLock()
 	defer s.rw.RUnlock()
+	if attempt != nil && attempt.state == subscriptionFailed {
+		return subscriptionFailed, nil
+	}
 	if ent := s.m[tableID]; ent != nil {
 		return ent.state, ent
 	}
@@ -1928,15 +2093,15 @@ func (s *subscribedTable) pollEntry(tableID uint64) (SubscribeState, *subEntry) 
 }
 
 func (c *PushClient) pollSubscriptionChange(
-	ctx context.Context, dbID, tableID uint64, waiting SubscribeState,
+	ctx context.Context, accID, dbID, tableID uint64, waiting SubscribeState, attempt *subEntry,
 ) (bool, SubscribeState, *subEntry, error) {
-	state, ent, created, err := c.trySubscribe(ctx, dbID, tableID)
+	state, ent, created, err := c.trySubscribe(ctx, accID, dbID, tableID, attempt)
 	if err != nil || created {
 		// A successful enqueue binds this caller to its own request even if
 		// cancellation raced the send. Its next wait handles cancellation.
 		return true, state, ent, err
 	}
-	if ent == nil || state == waiting {
+	if ent == nil || (state == waiting && ent == attempt) {
 		return false, state, ent, nil
 	}
 	// The map lookup can block behind a writer. Check cancellation before
@@ -2005,12 +2170,29 @@ func (s *subscribedTable) setTableSubNotExist(dbId, tblId uint64) {
 	)
 }
 
-func (s *subscribedTable) clearObservedTable(tableID uint64, expected *subEntry) {
+func (s *subscribedTable) clearMissingTable(tableID uint64, expected *subEntry) {
 	s.rw.Lock()
 	defer s.rw.Unlock()
 	if s.m[tableID] == expected {
 		delete(s.m, tableID)
+		if s.missing == nil || len(s.missing) >= maxMissingTables {
+			s.missing = make(map[uint64]struct{})
+		}
+		s.missing[tableID] = struct{}{}
 	}
+}
+
+// isDropped tells if the TN did not find the table, and the catalog cache does
+// not have it either. The ID of a dropped table is not used again.
+func (c *PushClient) isDropped(accID, dbID, tableID uint64) bool {
+	c.subscribed.rw.RLock()
+	_, missing := c.subscribed.missing[tableID]
+	c.subscribed.rw.RUnlock()
+	if !missing || c.eng == nil {
+		return false
+	}
+	cc := c.eng.GetLatestCatalogCache()
+	return cc != nil && cc.GetTableById(uint32(accID), dbID, tableID) == nil
 }
 
 func (s *subscribedTable) setTableSubscribed(dbId, tblId uint64) {
@@ -2044,7 +2226,6 @@ func (s *subscribedTable) setTableSubRspReceived(dbId, tblId uint64) {
 			// The response belongs to the pending attempt. Keep its identity so
 			// a waiting caller can mark only this attempt on cancellation.
 			previous.state = SubRspReceived
-			previous.lastTs.Store(time.Now().UnixNano())
 			return s.eng.service
 		}
 		ent := &subEntry{
@@ -2053,8 +2234,8 @@ func (s *subscribedTable) setTableSubRspReceived(dbId, tblId uint64) {
 		}
 		if previous != nil && previous.dbID == dbId {
 			ent.retrySubscribe = previous.retrySubscribe
+			ent.lastTs.Store(previous.lastTs.Load())
 		}
-		ent.lastTs.Store(time.Now().UnixNano())
 		s.m[tblId] = ent
 		return s.eng.service
 	}()
@@ -2585,6 +2766,7 @@ func waitServerReady(ctx context.Context, addr string) error {
 	ticker := time.NewTicker(defaultDialServerInterval)
 	defer ticker.Stop()
 	dialer := net.Dialer{Timeout: defaultDialServerTimeout}
+	logged := time.Now()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2606,7 +2788,10 @@ func waitServerReady(ctx context.Context, addr string) error {
 			}
 			panic(fmt.Sprintf("could not connect to logtail server for %s", defaultServerTimeout))
 		case <-ticker.C:
-			logutil.Warn("logtail.consumer.wait.server.ready", zap.String("addr", addr))
+			if time.Since(logged) >= time.Second {
+				logged = time.Now()
+				logutil.Warn("logtail.consumer.wait.server.ready", zap.String("addr", addr))
+			}
 		}
 	}
 }

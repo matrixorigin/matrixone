@@ -748,7 +748,19 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			_ = startPreScope(0)
 		}
 	} else {
-		for i := range s.PreScopes {
+		for i, pre := range s.PreScopes {
+			if lookup := pre.lookupBuild; lookup != nil {
+				// The probe runs on this goroutine. Start and count this
+				// branch using the same protocol as the eager builds.
+				lookup.StartFullBuild = func() error { return startPreScope(i) }
+				defer func() {
+					lookup.StartFullBuild = nil
+					if !claimedPreScopes[i] {
+						cleanUnstartedScopeTree(pre, process.ErrPipelineStopped, c.isPrepare, nil)
+					}
+				}()
+				continue
+			}
 			_ = startPreScope(i)
 		}
 	}
@@ -1292,7 +1304,7 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 	}
 
 	s.ScopeAnalyzer.Stop()
-	setContextForParallelScope(parallelScope, s.Proc.Ctx, s.Proc.Cancel)
+	c.setContextForParallelScope(parallelScope, s.Proc.Ctx, s.Proc.Cancel)
 	err = parallelScope.MergeRun(c)
 	return err
 }

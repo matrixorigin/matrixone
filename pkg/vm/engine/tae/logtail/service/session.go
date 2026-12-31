@@ -53,6 +53,7 @@ const (
 type tableSubscription struct {
 	state      TableState
 	generation uint64
+	tableID    uint64
 }
 
 var (
@@ -621,6 +622,7 @@ func (ss *Session) RegisterWithGeneration(id TableID, table api.TableID) (bool, 
 	ss.tables[id] = tableSubscription{
 		state:      TableOnSubscription,
 		generation: ss.nextGeneration,
+		tableID:    table.TbId,
 	}
 	return false, ss.nextGeneration
 }
@@ -792,6 +794,31 @@ func (ss *Session) CompleteSubscription(
 	entry.state = TableSubscribed
 	ss.tables[id] = entry
 	return true, nil
+}
+
+// Failure responses carry only a table ID. Admit the response and retire
+// the matching generation under the same lock as CompleteSubscription so
+// a delayed error cannot be delivered to a replacement subscription.
+func (ss *Session) failSubscription(
+	id TableID, generation uint64, table api.TableID, code uint16, message string,
+) error {
+	ss.mu.Lock()
+	entry, ok := ss.tables[id]
+	if !ok || entry.state != TableOnSubscription || entry.generation != generation {
+		ss.mu.Unlock()
+		return nil
+	}
+	delete(ss.tables, id)
+	resp := ss.responses.Acquire()
+	resp.Response = newErrorResponse(table, code, message)
+	// The pull deadline may already have expired. Queue admission is
+	// nonblocking and the transport session still governs shutdown.
+	err := ss.enqueueResponse(ss.sessionCtx, resp, false)
+	ss.mu.Unlock()
+	if err != nil {
+		ss.rejectResponse(resp, err)
+	}
+	return err
 }
 
 // SendErrorResponse sends an error response without waiting for queue capacity.
@@ -1010,6 +1037,14 @@ func (ss *Session) Tables() map[TableID]TableState {
 		tables[k] = v.state
 	}
 	return tables
+}
+
+func (ss *Session) addTableIDs(ids map[uint64]struct{}) {
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
+	for _, entry := range ss.tables {
+		ids[entry.tableID] = struct{}{}
+	}
 }
 
 func (ss *Session) TableCount() int {

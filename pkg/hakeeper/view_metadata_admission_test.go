@@ -1413,3 +1413,35 @@ func TestViewMetadataAdmissionDeletionPrunesHistoricalMembership(t *testing.T) {
 	require.Empty(t, recovered.state.ViewMetadataAdmissionCNTargetTicks)
 	require.Empty(t, recovered.state.ViewMetadataAdmissionProxyTargetTicks)
 }
+
+// A proxy that was replaced must be known to be gone before the next one routes.
+// It is, at once, if it withdrew.
+func TestProxyAdmissionAfterWithdrawal(t *testing.T) {
+	for _, withdraw := range []bool{false, true} {
+		t.Run(fmt.Sprintf("withdraw=%v", withdraw), func(t *testing.T) {
+			rsm := NewStateMachine(0, 1).(*stateMachine)
+			rsm.state.ViewMetadataAdmissionEnabled = true
+			rsm.state.ViewMetadataAdmissionEpoch = 1
+			rsm.state.ViewMetadataCatalogFencedEpoch = 1
+			heartbeat := func(generation, epoch uint64, supported bool) *pb.ViewMetadataAdmission {
+				return updateViewMetadataProxy(t, rsm, pb.ProxyHeartbeat{
+					UUID:                            "proxy-1",
+					ViewMetadataAdmissionSupported:  supported,
+					ViewMetadataAdmissionGeneration: generation,
+					ViewMetadataObservedEpoch:       epoch,
+				}).ViewMetadataAdmission
+			}
+			require.True(t, heartbeat(20, 1, true).Ready)
+			if withdraw {
+				require.Nil(t, heartbeat(20, 1, false))
+				require.False(t, rsm.state.ProxyState.Stores["proxy-1"].ViewMetadataAdmissionReady)
+				require.Empty(t, rsm.handleClusterDetailsQuery(Config{}).ProxyStores)
+			}
+			require.False(t, heartbeat(21, 0, true).Ready)
+			require.Equal(t, withdraw, heartbeat(21, 1, true).Ready)
+			// A late withdrawal does not affect the new proxy.
+			heartbeat(20, 1, false)
+			require.Equal(t, withdraw, heartbeat(21, 1, true).Ready)
+		})
+	}
+}

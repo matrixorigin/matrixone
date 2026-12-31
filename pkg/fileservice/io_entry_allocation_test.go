@@ -369,6 +369,8 @@ func TestS3FSRawOutputAcrossCacheRetries(t *testing.T) {
 	warm := request()
 	require.NoError(t, fs.Read(ctx, &warm))
 	warm.Release()
+	// A range fill can still be feeding the publisher when Read returns.
+	waitFillsIdle(t, fs.diskCache)
 	fs.diskCache.Flush(ctx)
 	require.ErrorIs(t, fs.Read(ctx, &v), fault)
 	require.Same(t, fs.diskCache, v.Entries[0].fromCache)

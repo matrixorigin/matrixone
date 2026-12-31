@@ -1547,6 +1547,12 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
+				if inputs[0].Oid == types.T_enum && inputs[1].Oid == types.T_enum {
+					// In MySQL numeric context, two ENUM fields add their
+					// ordinals as DOUBLE, not as labels or uint16 values.
+					double := types.T_float64.ToType()
+					return newCheckResultWithCast(0, []types.Type{double, double})
+				}
 				if operands, _, mixed, ok := resolveIntegerAddMulExecution(numericOpAdd, inputs[0], inputs[1]); ok {
 					overload := 0
 					if mixed {
@@ -2366,6 +2372,9 @@ var supportedOperators = []FuncNew{
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			// cast-operator should check param types strictly
 			if len(inputs) == 2 {
+				if isTemporalTextSource(inputs[0].Oid) && inputs[1].Oid == types.T_time {
+					return newCheckResultWithSuccess(int(TextTimeCastOverload))
+				}
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {
 					return newCheckResultWithSuccess(0)
 				}
@@ -2379,7 +2388,7 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				eval: NewCast,
+				eval: legacyImplicitCast,
 			},
 			{
 				overloadId: 1,
@@ -2452,6 +2461,11 @@ var supportedOperators = []FuncNew{
 				overloadId: int(ExactDecimalCastOverload),
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				eval:       exactDecimalAggregateCast,
+			},
+			{
+				overloadId: int(TextTimeCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				eval:       NewCast,
 			},
 		},
 	},

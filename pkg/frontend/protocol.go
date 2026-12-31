@@ -81,6 +81,7 @@ type Response struct {
 	affectedRows, lastInsertId uint64
 	warnings                   uint16
 	isIssue3482                bool
+	releaseConnection          bool
 	loadLocalFile              string
 }
 
@@ -352,6 +353,11 @@ func (mp *MysqlProtocolImpl) SendResponse(ctx context.Context, resp *Response) e
 	defer mp.m.Unlock()
 	switch resp.category {
 	case OkResponse:
+		if resp.releaseConnection && mp.tcpConn.bufferLength == 0 {
+			// Input and output share the fixed buffer. RELEASE ends the read
+			// loop, so discard any read-ahead before appending the final OK.
+			mp.tcpConn.fixBuf.ResetIndices()
+		}
 		s, ok := resp.data.(string)
 		if !ok {
 			return mp.sendOKPacket(resp.affectedRows, resp.lastInsertId, status, resp.warnings, "")

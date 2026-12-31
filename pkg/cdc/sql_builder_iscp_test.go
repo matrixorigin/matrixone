@@ -30,6 +30,8 @@ func TestISCPLogUpdateResultSQLRejectsStageRegression(t *testing.T) {
 	require.Contains(t, sql, "JSON_EXTRACT(job_status, '$.LSN') = '4'")
 	require.Contains(t, sql, "CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(job_status, '$.Stage')), '0') AS SIGNED) <= 1")
 	require.Contains(t, sql, "AND (3 = 4 OR")
+	require.Contains(t, sql, "AND drop_at IS NULL")
+	require.Contains(t, sql, "AND job_state = 2")
 	require.Contains(t, sql, "GREATEST(CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(job_status, '$.Stage')), '0') AS SIGNED), 1)")
 	require.Contains(t, sql, "GREATEST(CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(job_status, '$.LifecycleVersion')), '0') AS UNSIGNED), 1)")
 }
@@ -56,14 +58,20 @@ func TestISCPLogUpdateResultSQLPreservesDurableLifecycleVersion(t *testing.T) {
 		"GREATEST(CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(job_status, '$.LifecycleVersion')), '0') AS UNSIGNED), 0)")
 }
 
-func TestISCPLogAdvanceWatermarkSQLCarriesMonotonicStage(t *testing.T) {
-	sql := CDCSQLBuilder.ISCPLogAdvanceWatermarkSQL(
-		1, 2, "job", 3, types.BuildTS(4, 0), 5, 1, 3, 4,
-	)
-
-	require.Contains(t, sql, "JSON_SET(job_status, '$.LSN', 5, '$.Stage'")
-	require.Contains(t, sql, "GREATEST(CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(job_status, '$.Stage')), '0') AS SIGNED), 1)")
-	require.Contains(t, sql, "JSON_EXTRACT(job_status, '$.LSN') = '4'")
+func TestISCPLogAdvanceWatermarkSQLPreservesStatusAndChecksGeneration(t *testing.T) {
+	for _, prev := range []uint64{0, 4} {
+		sql := CDCSQLBuilder.ISCPLogAdvanceWatermarkSQL(1, 2, "job", 3, types.BuildTS(4, 0), prev)
+		require.Contains(t, sql, "WHERE account_id = 1 AND table_id = 2 AND job_name = 'job' AND job_id = 3 AND job_state = 3 AND drop_at IS NULL AND ")
+		require.NotContains(t, sql, "$.Stage")
+		if prev == 0 {
+			require.Contains(t, sql, "JSON_SET(job_status, '$.LSN', 1)")
+			require.Contains(t, sql, "AND (JSON_EXTRACT(job_status, '$.LSN') = '0' OR JSON_EXTRACT(job_status, '$.LSN') IS NULL)")
+		} else {
+			require.Contains(t, sql, "JSON_SET(job_status, '$.LSN', 5)")
+			require.Contains(t, sql, "AND JSON_EXTRACT(job_status, '$.LSN') = '4'")
+			require.NotContains(t, sql, "JSON_EXTRACT(job_status, '$.LSN') IS NULL")
+		}
+	}
 }
 
 func TestISCPLogSQLBuildersEscapeStringLiterals(t *testing.T) {
@@ -90,7 +98,7 @@ func TestISCPLogSQLBuildersEscapeStringLiterals(t *testing.T) {
 	require.Contains(t, updateSQL, `job_name = 'job_''name\\path'`)
 
 	advanceSQL := CDCSQLBuilder.ISCPLogAdvanceWatermarkSQL(
-		1, 2, jobName, 3, watermark, 5, 1, 1, 4,
+		1, 2, jobName, 3, watermark, 4,
 	)
 	require.Contains(t, advanceSQL, `job_name = 'job_''name\\path'`)
 

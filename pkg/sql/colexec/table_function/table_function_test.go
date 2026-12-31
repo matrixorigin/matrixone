@@ -419,12 +419,15 @@ func TestPreparePreservesOptimizedGenerateSeriesState(t *testing.T) {
 	}
 	arg.GenerateSeriesCtrNumState(1, 3, 1, 1)
 
-	require.NoError(t, arg.Prepare(proc))
-	result, err := arg.Call(proc)
-	require.NoError(t, err)
-	require.NotNil(t, result.Batch)
-	require.Equal(t, 3, result.Batch.RowCount())
-	arg.Free(proc, false, nil)
+	defer arg.Free(proc, false, nil)
+	for range 2 {
+		require.NoError(t, arg.Prepare(proc))
+		result, err := arg.Call(proc)
+		require.NoError(t, err)
+		require.NotNil(t, result.Batch)
+		require.Equal(t, 3, result.Batch.RowCount())
+		arg.Reset(proc, false, nil)
+	}
 }
 
 func TestSourceTableFunctionResetAfterStartError(t *testing.T) {
