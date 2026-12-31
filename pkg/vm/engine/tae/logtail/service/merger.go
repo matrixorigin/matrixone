@@ -16,81 +16,30 @@ package service
 
 import (
 	"fmt"
+	"slices"
 
-	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
-	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 )
 
-const (
-	ckpLocationDivider = ';'
-)
-
-// logtailMerger is the merger tool to merge multiple
-// LogtailPhase instances.
-type logtailMerger struct {
-	logtails []*LogtailPhase
-}
-
-func newLogtailMerger(l ...*LogtailPhase) *logtailMerger {
-	var lm logtailMerger
-	lm.logtails = append(lm.logtails, l...)
-	return &lm
-}
-
-// Merge merges all instances and return one logtail.TableLogtail
-// and a callback function.
-func (m *logtailMerger) Merge() (logtail.TableLogtail, func()) {
-	var tableID api.TableID
-	var entryCount int
-	var ts timestamp.Timestamp
-	for _, t := range m.logtails {
-		entryCount += len(t.tail.Commands)
-
-		// check the table ID.
-		if tableID.TbId == 0 {
-			tableID = *t.tail.Table
-		} else if tableID.TbId != t.tail.Table.TbId {
-			panic(fmt.Sprintf("cannot merge logtails with different table: %d, %d",
-				tableID.TbId, t.tail.Table.TbId))
-		}
-
-		// get the max timestamp.
-		if ts.Less(*t.tail.Ts) {
-			ts = *t.tail.Ts
-		}
+// mergeLogtailPhases combines an initial snapshot with its catch-up phase.
+func mergeLogtailPhases(first, second *LogtailPhase) (logtail.TableLogtail, func()) {
+	if first.tail.Table.TbId != second.tail.Table.TbId {
+		panic(fmt.Sprintf("cannot merge logtails with different table: %d, %d", first.tail.Table.TbId, second.tail.Table.TbId))
+	}
+	if second.tail.CkpLocation != "" {
+		// TableLogtail already rebuilt the base through the phase boundary.
+		// Replaying the first phase would also replay its covered commands.
+		releaseLogtailPhase(first)
+		return second.tail, second.closeCB
 	}
 
-	// create the callbacks.
-	callbacks := make([]func(), 0, entryCount)
-	// create a new table logtail with the entry number.
-	tail := logtail.TableLogtail{
-		Ts:       &ts,
-		Table:    &tableID,
-		Commands: make([]api.Entry, 0, entryCount),
-	}
-	for _, t := range m.logtails {
-		ckpLocLen := len(tail.CkpLocation)
-		if ckpLocLen > 0 &&
-			tail.CkpLocation[ckpLocLen-1] != ckpLocationDivider {
-			tail.CkpLocation += string(ckpLocationDivider)
-		}
-		tail.CkpLocation += t.tail.CkpLocation
-		tail.Commands = append(tail.Commands, t.tail.Commands...)
-		callbacks = append(callbacks, t.closeCB)
-	}
-
-	// remove the last ';'
-	ckpLocLen := len(tail.CkpLocation)
-	if ckpLocLen > 0 &&
-		tail.CkpLocation[ckpLocLen-1] == ckpLocationDivider {
-		tail.CkpLocation = tail.CkpLocation[:ckpLocLen-1]
+	tail := first.tail
+	tail.Ts = second.tail.Ts
+	if len(second.tail.Commands) > 0 {
+		tail.Commands = slices.Concat(first.tail.Commands, second.tail.Commands)
 	}
 	return tail, func() {
-		for _, cb := range callbacks {
-			if cb != nil {
-				cb()
-			}
-		}
+		releaseLogtailPhase(first)
+		releaseLogtailPhase(second)
 	}
 }
