@@ -792,6 +792,10 @@ func (c *PushClient) toSubscribeTable(
 				if pending != nil {
 					*pending = initialPending
 				}
+				if entry := logutil.GetGlobalLogger().Check(zap.InfoLevel, logTag+"-subscribe-ok"); entry != nil {
+					entry.Write(zap.Uint64("table-id", tableID), zap.String("table-name", tableName),
+						zap.Uint64("db-id", dbID), zap.String("ps", fmt.Sprintf("%p", ps)))
+				}
 				return
 			}
 
@@ -1417,26 +1421,39 @@ func (c *PushClient) doGCPartitionState(ctx context.Context, e *Engine) {
 	start := time.Now()
 	parts := e.partitionsForGC()
 	ts := types.BuildTS(time.Now().Add(-gcPartitionStateTimer).UnixNano(), 0)
-	debug := logutil.GetGlobalLogger().Core().Enabled(zap.DebugLevel)
-	failed := 0
-	// Bound diagnostic memory even when a CN has millions of subscriptions.
-	for group := range slices.Chunk(parts, 100) {
+	report := logutil.GetGlobalLogger().Core().Enabled(zap.InfoLevel)
+	failed, published := 0, 0
+	for group := range slices.Chunk(parts, logtailreplay.TruncateBatchSize) {
 		var collector *logtailreplay.TruncateCollector
-		if debug {
+		if report {
 			collector = logtailreplay.NewTruncateCollector()
 		}
 		for _, item := range group {
 			if err := item.part.Truncate(ctx, item.ids, ts, collector); err != nil {
+				// A cancelled GC can fail every remaining partition.
+				if failed == 0 {
+					logutil.Warn("partition.state.gc.failed", zap.Uint64("db-id", item.ids[0]),
+						zap.Uint64("table-id", item.ids[1]), zap.Error(err))
+				}
 				failed++
 			}
 		}
 		if collector != nil {
-			if infos := collector.GetAll(); len(infos) > 0 {
-				logutil.Debug("partition.state.truncate", zap.Int("count", len(infos)), zap.Any("items", infos))
+			count := len(collector.GetAll())
+			if count > 0 {
+				published += count
+				logutil.Info("partition.state.truncate", zap.Int("count", count),
+					zap.String("columns", "ID,Name,PrevState,NewState,DurationNs,NewStart"),
+					zap.Array("items", collector))
 			}
 		}
 	}
-	logutil.Info("partition.state.gc", zap.Int("partitions", len(parts)), zap.Int("failed", failed), zap.Duration("duration", time.Since(start)))
+	if report {
+		logutil.Info("partition.state.gc", zap.String("cutoff", ts.ToString()),
+			zap.Int("partitions", len(parts)), zap.Int("published", published),
+			zap.Int("pending", len(parts)-published-failed), zap.Int("failed", failed),
+			zap.Duration("duration", time.Since(start)))
+	}
 	e.catalog.Load().GC(ts.ToTimestamp())
 }
 
@@ -1787,7 +1804,6 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 	dbName string,
 ) (state SubscribeState, retErr error) {
 
-	var ready *logtailreplay.PartitionState
 	c.subscribed.rw.Lock()
 	if c.checkpointReplay == nil {
 		c.checkpointReplay = make(chan struct{}, 1)
@@ -1806,15 +1822,6 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 				c.subscribed.markRetrySubscribeEntry(dbID, tableID, expected)
 			}
 			<-gate
-			// One replay can satisfy many waiters. Report the transition once,
-			// after releasing both the subscription lock and the replay slot.
-			if ready != nil {
-				logutil.Info(logTag+"-subscribe-ok",
-					zap.Uint64("table-id", tableID),
-					zap.String("table-name", tableName),
-					zap.Uint64("db-id", dbID),
-					zap.String("ps", fmt.Sprintf("%p", ready)))
-			}
 		}()
 	case <-ctx.Done():
 		c.subscribed.markRetrySubscribeEntry(dbID, tableID, expected)
@@ -1874,9 +1881,6 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 				c.subscribed.nextIncarnation++
 				ent.incarnation = c.subscribed.nextIncarnation
 				ent.partition = part
-			}
-			if ent.state == SubRspReceived {
-				ready = part.Snapshot()
 			}
 			ent.state = Subscribed
 			ent.retrySubscribe = false

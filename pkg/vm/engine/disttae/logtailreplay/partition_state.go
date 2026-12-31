@@ -925,7 +925,7 @@ func NewPartitionState(
 		start:                     types.MaxTs(),
 		prefetch:                  prefetch,
 	}
-	if entry := logutil.GetGlobalLogger().Check(zap.DebugLevel, "partition.state.created"); entry != nil {
+	if entry := logutil.GetGlobalLogger().Check(zap.InfoLevel, "partition.state.created"); entry != nil {
 		entry.Write(zap.Uint64("table-id", tid), zap.String("service", service), zap.String("addr", fmt.Sprintf("%p", ps)))
 	}
 	return ps
@@ -947,21 +947,61 @@ func (p *PartitionState) truncate(ids [2]uint64, ts types.TS) {
 		return
 	}
 
-	debug := logutil.GetGlobalLogger().Core().Enabled(zap.DebugLevel)
+	var files *gcObjectLog
+	if logutil.GetGlobalLogger().Core().Enabled(zap.InfoLevel) {
+		files = &gcObjectLog{ids: ids, cutoff: ts, state: p}
+	}
 	if p.tombstoneObjectDTSIndex.Len() > 0 {
-		p.truncateTombstoneObjects(ids, ts, debug)
+		p.truncateTombstoneObjects(ts, files)
 	}
 	if p.dataObjectTSIndex.Len() > 0 {
-		p.truncateDataObjectTimes(ids, ts, debug)
+		p.truncateDataObjectTimes(ts, files)
 	}
 	// The name index has its own delete timestamps. Check it independently.
 	if p.dataObjectsNameIndex.Len() > 0 {
-		p.truncateDataObjectNames(ids, ts, debug)
+		p.truncateDataObjectNames(ts, files)
+	}
+	if files != nil {
+		files.flush()
 	}
 }
 
-func (p *PartitionState) truncateTombstoneObjects(ids [2]uint64, ts types.TS, debug bool) {
-	var gcLog strings.Builder
+// A table can lose more files than fit in one log line. Keep the three
+// indexes distinct and emit full chunks synchronously, without sampling.
+type gcObjectLog struct {
+	ids                     [2]uint64
+	cutoff                  types.TS
+	state                   *PartitionState
+	tombstones, data, names strings.Builder
+}
+
+func (l *gcObjectLog) add(list *strings.Builder, name string) {
+	if list.Len() != 0 {
+		list.WriteByte(',')
+	}
+	list.WriteString(name)
+	if l.tombstones.Len()+l.data.Len()+l.names.Len() >= 4096 {
+		l.flush()
+	}
+}
+
+func (l *gcObjectLog) flush() {
+	if l.tombstones.Len()+l.data.Len()+l.names.Len() == 0 {
+		return
+	}
+	logutil.Info("partition.state.gc.objects",
+		zap.String("db.tbl", fmt.Sprintf("%d.%d", l.ids[0], l.ids[1])),
+		zap.String("ts", l.cutoff.ToString()),
+		zap.String("ps", fmt.Sprintf("%p", l.state)),
+		zap.String("tombstones", l.tombstones.String()),
+		zap.String("data", l.data.String()),
+		zap.String("names", l.names.String()))
+	l.tombstones.Reset()
+	l.data.Reset()
+	l.names.Reset()
+}
+
+func (p *PartitionState) truncateTombstoneObjects(ts types.TS, files *gcObjectLog) {
 	source := p.tombstoneObjectDTSIndex
 	source.Scan(func(entry objectio.ObjectEntry) bool {
 		if entry.DeleteTime.IsEmpty() || entry.DeleteTime.GT(&ts) {
@@ -974,29 +1014,19 @@ func (p *PartitionState) truncateTombstoneObjects(ids [2]uint64, ts types.TS, de
 		p.tombstoneObjectsNameIndex.Delete(entry)
 		p.tombstoneObjectDTSIndex.Delete(entry)
 		p.recordTruncatedDelete(entry.DeleteTime)
-		if debug {
-			gcLog.WriteString(entry.ObjectName().String())
-			gcLog.WriteString("; ")
+		if files != nil {
+			files.add(&files.tombstones, entry.ObjectName().String())
 		}
 		return true
 	})
-
-	if gcLog.Len() > 0 {
-		logutil.Debug(
-			"partition.state.gc.tombstone.index",
-			zap.String("db.tbl", fmt.Sprintf("%d.%d", ids[0], ids[1])),
-			zap.String("ts", ts.ToString()),
-			zap.String("files", gcLog.String()))
-	}
 }
 
-func (p *PartitionState) truncateDataObjectTimes(ids [2]uint64, ts types.TS, debug bool) {
+func (p *PartitionState) truncateDataObjectTimes(ts types.TS, files *gcObjectLog) {
 	source := p.dataObjectTSIndex
 	iter := source.Iter()
 	defer iter.Release()
 	pivot := ObjectIndexByTSEntry{Time: ts.Next()}
 	deleted := make(map[objectio.ObjectNameShort]struct{})
-	var gcLog strings.Builder
 	for ok := iter.Seek(pivot) || iter.Last(); ok; ok = iter.Prev() {
 		entry := iter.Item()
 		if !entry.IsDelete || entry.Time.GT(&ts) {
@@ -1004,11 +1034,8 @@ func (p *PartitionState) truncateDataObjectTimes(ids [2]uint64, ts types.TS, deb
 		}
 		deleted[entry.ShortObjName] = struct{}{}
 		p.recordTruncatedDelete(entry.Time)
-		if debug {
-			if gcLog.Len() > 0 {
-				gcLog.WriteString(", ")
-			}
-			gcLog.WriteString(entry.ShortObjName.ShortString())
+		if files != nil {
+			files.add(&files.data, entry.ShortObjName.ShortString())
 		}
 	}
 	if len(deleted) == 0 {
@@ -1022,19 +1049,9 @@ func (p *PartitionState) truncateDataObjectTimes(ids [2]uint64, ts types.TS, deb
 			p.dataObjectTSIndex.Delete(entry)
 		}
 	}
-	if gcLog.Len() > 0 {
-		logutil.Debug(
-			"partition.state.gc.data.object",
-			zap.String("ts", ts.ToString()),
-			zap.String("db.tbl", fmt.Sprintf("%d.%d", ids[0], ids[1])),
-			zap.String("files", gcLog.String()),
-			zap.String("ps", fmt.Sprintf("%p", p)),
-		)
-	}
 }
 
-func (p *PartitionState) truncateDataObjectNames(ids [2]uint64, ts types.TS, debug bool) {
-	var gcLog strings.Builder
+func (p *PartitionState) truncateDataObjectNames(ts types.TS, files *gcObjectLog) {
 	source := p.dataObjectsNameIndex
 	source.Scan(func(entry objectio.ObjectEntry) bool {
 		if entry.DeleteTime.IsEmpty() || entry.DeleteTime.GT(&ts) {
@@ -1045,23 +1062,11 @@ func (p *PartitionState) truncateDataObjectNames(ids [2]uint64, ts types.TS, deb
 		}
 		p.dataObjectsNameIndex.Delete(entry)
 		p.recordTruncatedDelete(entry.DeleteTime)
-		if debug {
-			if gcLog.Len() > 0 {
-				gcLog.WriteString(", ")
-			}
-			gcLog.WriteString(entry.ObjectShortName().ShortString())
+		if files != nil {
+			files.add(&files.names, entry.ObjectShortName().ShortString())
 		}
 		return true
 	})
-	if gcLog.Len() > 0 {
-		logutil.Debug(
-			"partition.state.gc.name.index",
-			zap.String("ts", ts.ToString()),
-			zap.String("db.tbl", fmt.Sprintf("%d.%d", ids[0], ids[1])),
-			zap.String("files", gcLog.String()),
-			zap.String("ps", fmt.Sprintf("%p", p)),
-		)
-	}
 }
 
 func (p *PartitionState) PKExistInMemBetween(

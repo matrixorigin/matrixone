@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.uber.org/zap/zapcore"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -58,6 +60,17 @@ type TruncateInfo struct {
 	NewStart  string
 }
 
+// MarshalLogArray writes one row in the column order recorded by the GC batch.
+func (t *TruncateInfo) MarshalLogArray(enc zapcore.ArrayEncoder) error {
+	enc.AppendUint64(t.ID)
+	enc.AppendString(t.Name)
+	enc.AppendString(t.PrevState)
+	enc.AppendString(t.NewState)
+	enc.AppendInt64(int64(t.Duration))
+	enc.AppendString(t.NewStart)
+	return nil
+}
+
 func (t *TruncateInfo) String() string {
 	return fmt.Sprintf("[id=%d,name=%s,prev-state=%s,new-state=%s,duration=%v,new-start=%s]",
 		t.ID, t.Name, t.PrevState, t.NewState, t.Duration, t.NewStart)
@@ -69,10 +82,13 @@ type TruncateCollector struct {
 	mu    sync.Mutex
 }
 
-// NewTruncateCollector creates a new TruncateCollector
+// TruncateBatchSize bounds the number of partition records in one GC log entry.
+const TruncateBatchSize = 100
+
+// NewTruncateCollector creates a new TruncateCollector.
 func NewTruncateCollector() *TruncateCollector {
 	return &TruncateCollector{
-		infos: make([]TruncateInfo, 0),
+		infos: make([]TruncateInfo, 0, TruncateBatchSize),
 	}
 }
 
@@ -88,6 +104,16 @@ func (c *TruncateCollector) GetAll() []TruncateInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.infos
+}
+
+func (c *TruncateCollector) MarshalLogArray(enc zapcore.ArrayEncoder) error {
+	infos := c.GetAll()
+	for i := range infos {
+		if err := enc.AppendArray(&infos[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func NewPartition(
@@ -286,7 +312,7 @@ func (p *Partition) Truncate(
 
 	if collector != nil {
 		collector.Add(TruncateInfo{
-			ID:        p.TableInfo.ID,
+			ID:        ids[1],
 			Name:      p.TableInfo.Name,
 			PrevState: fmt.Sprintf("%p", curState),
 			NewState:  fmt.Sprintf("%p", &state),

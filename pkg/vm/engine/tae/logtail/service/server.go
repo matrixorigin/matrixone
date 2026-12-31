@@ -614,7 +614,7 @@ func (s *LogtailServer) logtailPullWorker(ctx context.Context) {
 // and will release it after this function returns via the deferred release in the spawned goroutine.
 func (s *LogtailServer) pullLogtailsPhase1(ctx context.Context, sub subscription) {
 	v2.LogTailSubscriptionCounter.Inc()
-	sub.session.logger.Info("handle subscription asynchronously", zap.String("table", string(sub.tableID)))
+	s.logger.Info("handle subscription asynchronously", zap.Any("table", sub.req.Table))
 
 	start := time.Now()
 	// Get logtail of phase1. The 'from' time is zero and the 'to' time is the

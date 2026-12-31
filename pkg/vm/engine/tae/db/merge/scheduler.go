@@ -1046,16 +1046,6 @@ func (a *MergeScheduler) finishVacuum(scan *vacuumScan) {
 	a.vacuumInFlight.CompareAndSwap(scan, nil)
 }
 
-// Routine scans are per table. Keep work and errors visible at INFO, and
-// check the level before formatting table names and statistics.
-func checkGatherLog(event string, report bool) *zapcore.CheckedEntry {
-	level := zap.DebugLevel
-	if report {
-		level = zap.InfoLevel
-	}
-	return logutil.GetGlobalLogger().Check(level, event)
-}
-
 func (a *MergeScheduler) ioVacuumCheck(scan *vacuumScan) {
 	result := vacuumResult{scan: scan}
 	// One producer, one buffered result: never block the I/O loop waiting for
@@ -1074,15 +1064,13 @@ func (a *MergeScheduler) ioVacuumCheck(scan *vacuumScan) {
 
 	result.tasks = GatherCompactTasks(scan.ctx, stats)
 	result.mergeTombstone = stats.DelVacuumPercent > 0.5
-	if entry := checkGatherLog("MergeExecutorEvent-VacuumCheck", len(result.tasks) > 0 || result.mergeTombstone); entry != nil {
-		entry.Write(
-			zap.String("table", scan.table.GetNameDesc()),
-			zap.String("tombstone", fmt.Sprintf("%.2g", stats.DelVacuumPercent)),
-			zap.String("data", fmt.Sprintf("%.2g", stats.DataVacuumPercent)),
-			zap.Duration("max-age", stats.MaxCreateAgo.Round(time.Second)),
-			zap.Int("compact-threshold", stats.DataVacuumScoreToCompact),
-			zap.Int("compact-tasks", len(result.tasks)))
-	}
+	logutil.Info("MergeExecutorEvent-VacuumCheck",
+		zap.String("table", scan.table.GetNameDesc()),
+		zap.String("tombstone", fmt.Sprintf("%.2g", stats.DelVacuumPercent)),
+		zap.String("data", fmt.Sprintf("%.2g", stats.DataVacuumPercent)),
+		zap.Duration("max-age", stats.MaxCreateAgo.Round(time.Second)),
+		zap.Int("compact-threshold", stats.DataVacuumScoreToCompact),
+		zap.Int("compact-tasks", len(result.tasks)))
 }
 
 func (a *MergeScheduler) handleVacuumResult(generation *mergeSchedulerGeneration, result vacuumResult) {
@@ -2136,9 +2124,9 @@ func (p *launchPad) InitWithTrigger(trigger *MMsgTaskTrigger, lastMergeTime time
 
 	// Skip merge for tables created by publication
 	if p.table.IsFromPublication() {
-		if entry := logutil.GetGlobalLogger().Check(zap.DebugLevel, "MergeScheduler: skipping merge for publication table"); entry != nil {
-			entry.Write(zap.String("table", p.table.GetNameDesc()), zap.Uint64("table_id", p.table.ID()))
-		}
+		logutil.Info("MergeScheduler: skipping merge for publication table",
+			zap.String("table", p.table.GetNameDesc()),
+			zap.Uint64("table_id", p.table.ID()))
 		return
 	}
 
@@ -2189,15 +2177,13 @@ func (p *launchPad) gatherLnTasks(ctx context.Context,
 			continue
 		}
 		overlapTasks, err := GatherOverlapMergeTasks(ctx, p.leveledObjects[i], lnOpts, int8(i))
-		if entry := checkGatherLog("MergeExecutorEvent-LnGather", len(overlapTasks) > 0 || err != nil); entry != nil {
-			entry.Write(
-				zap.String("table", p.table.GetNameDesc()),
-				zap.Int("level", i),
-				zap.Int("objCount", len(p.leveledObjects[i])),
-				zap.Int("tasks", len(overlapTasks)),
-				zap.Error(err),
-			)
-		}
+		logutil.Info("MergeExecutorEvent-LnGather",
+			zap.String("table", p.table.GetNameDesc()),
+			zap.Int("level", i),
+			zap.Int("objCount", len(p.leveledObjects[i])),
+			zap.Int("tasks", len(overlapTasks)),
+			zap.Error(err),
+		)
 		if err == nil {
 			p.revisedResults = append(p.revisedResults,
 				controlTaskMemInPlace(overlapTasks, rc, 2)...)
@@ -2205,22 +2191,69 @@ func (p *launchPad) gatherLnTasks(ctx context.Context,
 	}
 }
 
-func (p *launchPad) gatherL0Tasks(ctx context.Context,
-	l0Opts *LayerZeroOpts,
-	rc rscthrottler.RSCThrottler,
-) {
-	l0Tasks := GatherLayerZeroMergeTasks(ctx, p.leveledObjects[0], p.lastMergeTime, l0Opts)
-	if entry := checkGatherLog("MergeExecutorEvent-L0Gather", len(l0Tasks) > 0); entry != nil {
-		entry.Write(
-			zap.String("table", p.table.GetNameDesc()),
-			zap.Int("l0count", len(p.leveledObjects[0])),
-			zap.Duration("ago", p.lastMergeTime),
-			zap.Int("tolerance", l0Opts.CalcTolerance(p.lastMergeTime)),
-			zap.Int("tasks", len(l0Tasks)),
-		)
+// One record covers the table scan and the L0 decision. Record candidates
+// before admission control, which may compact the task slice in place.
+type gatherStats struct {
+	table      string
+	age        time.Duration
+	tombstones int
+	levels     [MAX_LV_COUNT]int
+	checkL0    bool
+	tolerance  int
+	tasks      int
+}
+
+func (s *gatherStats) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	enc.AddString("table", s.table)
+	enc.AddInt("tombstone", s.tombstones)
+	if s.tasks > 0 {
+		// Keep the L0Gather fields used to track selected work.
+		enc.AddDuration("ago", s.age)
+		enc.AddInt("l0count", s.levels[0])
+		enc.AddInt("tasks", s.tasks)
+	} else {
+		enc.AddDuration("lastMerge", s.age)
+		if s.checkL0 || s.levels[0] > 0 {
+			enc.AddInt("lv0", s.levels[0])
+		}
+		if s.checkL0 {
+			enc.AddInt("l0-tasks", 0)
+		}
 	}
-	p.revisedResults = append(p.revisedResults,
-		controlTaskMemInPlace(l0Tasks, rc, 2)...)
+	if s.checkL0 {
+		enc.AddInt("tolerance", s.tolerance)
+	}
+	for level := 1; level < len(s.levels); level++ {
+		if count := s.levels[level]; count > 0 {
+			enc.AddInt(fmt.Sprintf("lv%d", level), count)
+		}
+	}
+	return nil
+}
+
+func (p *launchPad) logGather(l0 *LayerZeroOpts, tasks int) {
+	event := "MergeExecutorEvent-GatherStats"
+	if tasks > 0 {
+		event = "MergeExecutorEvent-L0Gather"
+	}
+	entry := logutil.GetGlobalLogger().Check(zap.InfoLevel, event)
+	if entry == nil {
+		return
+	}
+	stats := gatherStats{
+		table:      p.table.GetNameDesc(),
+		age:        p.lastMergeTime,
+		tombstones: len(p.tombstoneStats),
+		checkL0:    l0 != nil,
+		tasks:      tasks,
+	}
+	for i := range p.leveledObjects {
+		stats.levels[i] = len(p.leveledObjects[i])
+	}
+	if l0 != nil {
+		stats.tolerance = l0.CalcTolerance(p.lastMergeTime)
+	}
+	entry.Write(zap.Inline(&stats))
 }
 
 func (p *launchPad) gatherByTrigger(ctx context.Context,
@@ -2230,24 +2263,14 @@ func (p *launchPad) gatherByTrigger(ctx context.Context,
 ) []mergeTask {
 	p.Reset()
 	p.InitWithTrigger(trigger, lastMergeTime)
-	if entry := logutil.GetGlobalLogger().Check(zap.DebugLevel, "MergeExecutorEvent-GatherStats"); entry != nil {
-		fields := []zap.Field{
-			zap.String("table", trigger.table.GetNameDesc()),
-			zap.Duration("lastMerge", p.lastMergeTime),
-			zap.Int("tombstone", len(p.tombstoneStats)),
-		}
-		for lv := range p.leveledObjects {
-			if len(p.leveledObjects[lv]) > 0 {
-				fields = append(fields,
-					zap.Int(fmt.Sprintf("lv%d", lv), len(p.leveledObjects[lv])),
-				)
-			}
-		}
-		entry.Write(fields...)
-	}
 	// L0 admission requires at least two objects, even with a custom policy.
+	var l0Tasks []mergeTask
 	if trigger.l0 != nil && len(p.leveledObjects[0]) >= 2 {
-		p.gatherL0Tasks(ctx, trigger.l0, rc)
+		l0Tasks = GatherLayerZeroMergeTasks(ctx, p.leveledObjects[0], p.lastMergeTime, trigger.l0)
+	}
+	p.logGather(trigger.l0, len(l0Tasks))
+	if len(l0Tasks) > 0 {
+		p.revisedResults = append(p.revisedResults, controlTaskMemInPlace(l0Tasks, rc, 2)...)
 	}
 	if trigger.ln != nil {
 		p.gatherLnTasks(ctx, trigger.ln, trigger.startlv, trigger.endlv, rc)

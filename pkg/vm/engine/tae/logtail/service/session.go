@@ -783,9 +783,7 @@ func (ss *Session) SendErrorResponse(
 func (ss *Session) SendSubscriptionResponse(
 	sendCtx context.Context, tail logtail.TableLogtail, closeCB func(),
 ) error {
-	// Encode the table metadata and watermark directly. zap.Any uses the
-	// generated protobuf String methods, formatting both as text first.
-	ss.logger.Info("send subscription response", zap.Reflect("table", tail.Table), zap.Reflect("To", tail.Ts))
+	ss.logger.Info("send subscription response", zap.Stringer("table", tail.Table), zap.Stringer("To", tail.Ts))
 	// Snapshot progress shares the incremental admission frontier: a delayed
 	// read barrier must not enqueue an older update after this subscription.
 	to := *tail.Ts
@@ -810,8 +808,7 @@ func (ss *Session) SendSubscriptionResponse(
 func (ss *Session) SendUnsubscriptionResponse(
 	sendCtx context.Context, table api.TableID,
 ) error {
-	ss.logger.Info("send unsubscription response",
-		zap.Uint64("db-id", table.DbId), zap.Uint64("table-id", table.TbId))
+	ss.logger.Info("send unsubscription response", zap.Any("table", table))
 
 	resp := ss.responses.Acquire()
 	resp.Response = newUnsubscriptionResponse(table)

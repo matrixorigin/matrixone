@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 )
 
 func BenchmarkPartitonConsumeCheckpoint(b *testing.B) {
@@ -160,6 +161,33 @@ func TestPartitionTruncateWithPendingCheckpoint(t *testing.T) {
 			require.False(t, ok, "GC must resume after checkpoint replay")
 		})
 	}
+}
+
+func TestTruncateLogRows(t *testing.T) {
+	ctx := t.Context()
+	collector := NewTruncateCollector()
+	ids := [2]uint64{1, 42}
+	p := NewPartition("", nil, 0, ids[0], ids[1], nil)
+	p.TableInfo.Name = "table,新\n"
+	start := types.BuildTS(5, 2)
+	p.Snapshot().UpdateDuration(start, types.MaxTs())
+	require.NoError(t, p.Truncate(ctx, ids, start.Next(), collector))
+	s, publish := p.MutateState()
+	s.AppendCheckpoint("pending", p)
+	publish()
+	require.NoError(t, p.Truncate(ctx, ids, start.Next(), collector))
+
+	// Only the first call published a new state. Its ID is available even
+	// before the first logtail has filled in the table metadata.
+	infos := collector.GetAll()
+	require.Len(t, infos, 1)
+	row := infos[0]
+	require.NotEqual(t, row.PrevState, row.NewState)
+	enc := zapcore.NewMapObjectEncoder()
+	require.NoError(t, enc.AddArray("items", collector))
+	require.Equal(t, []any{[]any{
+		ids[1], p.TableInfo.Name, row.PrevState, row.NewState, int64(row.Duration), start.ToString(),
+	}}, enc.Fields["items"])
 }
 
 func TestPartitionTruncatePreservesPublishedSnapshots(t *testing.T) {
