@@ -128,7 +128,8 @@ each new connection:
    decoded.
 
 The TN logs each accepted connection with its address, whether it uses TLS, and
-the subject of the certificate. It logs refused connections with the reason.
+the subject of the certificate. It logs refused connections with the reason, at a
+limited rate.
 
 ### Client
 
@@ -161,8 +162,8 @@ logs an error and keeps the old ones. Open connections are not interrupted.
    and restart it. It now accepts plain and TLS connections from everywhere.
 3. On each CN outside the trusted networks, set the certificate files and restart
    it. It now uses TLS.
-4. Look for accepted plain connections in the log of the TN. They should come
-   only from the networks to be trusted.
+4. Look for `rpc connection accepted` with `"tls": false` in the log of the TN.
+   These should come only from the networks to be trusted.
 5. Set `trusted-networks` to its final value and restart the TN.
 
 The TN must come before the CNs, because a CN with certificate files does not
@@ -187,8 +188,8 @@ connect to a TN without them.
 - **The log service can be a client of the TN.** Its data sync module, if used,
   opens plain transaction connections. The addresses of the log nodes must then
   be trusted.
-- **There is no revocation list.** Use short lifetimes. If a key is stolen, replace the
-  CA as   described in [Replacing the CA](#replacing-the-ca).
+- **There is no revocation list.** Use short lifetimes. If a key is stolen, replace
+  the CA as described in [Replacing the CA](#replacing-the-ca).
 - **TLS says which role a node has, not what it may do.** A CN with a valid
   certificate can do everything that a CN can do today.
 
@@ -223,7 +224,8 @@ If the section is missing, none of this code runs for a connection.
    closed after the time limit.
 4. Files that change: new certificate, new CA, and files that do not match.
 5. A cluster in which the TN trusts no address and the CN has a certificate: DDL,
-   writes, reads and locks work. A CN without a certificate cannot join.
+   writes, reads and locks work, and each port of the TN closes plain
+   connections.
 6. TPC-H and a write test, with plain and with TLS connections, to measure the
    cost.
 
@@ -411,4 +413,6 @@ The reason is in the log of the CN or the TN:
 | `certificate has expired or is not yet valid` | expired, or the clock of a node is wrong |
 | `incompatible key usage` | `serverAuth` or `clientAuth` is missing |
 | `first record does not look like a TLS handshake` | the TN has no certificate files, or an old version |
-| the TN refuses a plain connection | the CN has no certificate files, and its address is not trusted |
+| `bad certificate` (on the CN) | the TN refused the certificate; its log has the reason |
+| `plain connection from an address that is not in trusted-networks` (on the TN) | the CN has no certificate files, or its address is missing in the list |
+| `TLS connection, but this node has no certificate files` | set the three files on this node |
