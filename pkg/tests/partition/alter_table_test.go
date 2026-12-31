@@ -351,6 +351,9 @@ func TestAlterPartitionTableRename(t *testing.T) {
 				cn, err := c.GetCNService(0)
 				require.NoError(t, err)
 				db := fmt.Sprintf("alter_partition_rename_%d", i)
+				// The cluster outlives this test, so drop the database even when an
+				// assertion below stops the test.
+				defer testutils.ExecSQL(t, "", cn, fmt.Sprintf("drop database if exists %s", db))
 				testutils.CreateTestDatabase(t, db, cn)
 
 				from := fmt.Sprintf("rename_from_%d", i)
