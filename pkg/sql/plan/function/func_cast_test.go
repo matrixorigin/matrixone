@@ -51,6 +51,7 @@ func TestRoundedTinyIntBounds(t *testing.T) {
 
 func TestStringToFloatDefaultCompatibilityUsesNumericPrefix(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	for _, tt := range []struct {
 		input string
@@ -68,53 +69,42 @@ func TestStringToFloatDefaultCompatibilityUsesNumericPrefix(t *testing.T) {
 		{input: "2020-01-01", want: 2020},
 	} {
 		t.Run(tt.input, func(t *testing.T) {
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{tt.input}, nil),
-					NewFunctionTestInput(types.T_float64.ToType(), []float64{}, nil),
-				},
-				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{tt.want}, nil), NewCast)
-			succeed, info := tc.Run()
-			require.True(t, succeed, info)
+			requireFunction(t, proc, NewCast, wantColumn(types.T_float64, []float64{tt.want}),
+				varcharCol(tt.input),
+				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, nil))
 		})
 	}
 }
 
 func TestStringToFloatMatrixOneNativeRejectsIncompleteTokens(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	proc.GetSessionInfo().MatrixOneNativeMode = true
 
 	for _, input := range []string{
 		"1abc", "abc", "", "   ", "  -2.5foo", ".5xyz", "1e2foo", "1eabc", "-0suffix", "1e10000",
 	} {
 		t.Run(input, func(t *testing.T) {
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{input}, nil),
-					NewFunctionTestInput(types.T_float64.ToType(), []float64{}, nil),
-				},
-				NewFunctionTestResult(types.T_float64.ToType(), true, nil, nil), NewCast)
-			succeed, info := tc.Run()
-			require.True(t, succeed, info)
+			requireFunction(t, proc, NewCast,
+				NewFunctionTestResult(types.T_float64.ToType(), true, nil, nil),
+				varcharCol(input),
+				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, nil))
 		})
 	}
 }
 
 func TestStringToFloat32DefaultCompatibilityRange(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"1e100", "-1e100", "1e-100", "-1e-100"}, nil),
-			NewFunctionTestInput(types.T_float32.ToType(), []float32{}, nil),
-		},
-		NewFunctionTestResult(types.T_float32.ToType(), false,
-			[]float32{math.MaxFloat32, -math.MaxFloat32, 0, float32(math.Copysign(0, -1))}, nil), NewCast)
-	succeed, info := tc.Run()
-	require.True(t, succeed, info)
+	defer proc.Free()
+	requireFunction(t, proc, NewCast,
+		wantColumn(types.T_float32, []float32{math.MaxFloat32, -math.MaxFloat32, 0, float32(math.Copysign(0, -1))}),
+		varcharCol("1e100", "-1e100", "1e-100", "-1e-100"),
+		NewFunctionTestInput(types.T_float32.ToType(), []float32{}, nil))
 }
 
 func TestCastEnumToNumericTypes(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	source := []types.Enum{1, 3, 0}
 	nulls := []bool{false, false, true}
 
@@ -139,22 +129,16 @@ func TestCastEnumToNumericTypes(t *testing.T) {
 		{"decimal256", types.New(types.T_decimal256, 65, 0), []types.Decimal256{}, []types.Decimal256{{B0_63: 1}, {B0_63: 3}, {}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_enum.ToType(), source, nulls),
-					NewFunctionTestInput(tc.target, tc.zero, nil),
-				},
-				NewFunctionTestResult(tc.target, false, tc.want, nulls),
-				NewCast,
-			)
-			succeed, info := testCase.Run()
-			require.True(t, succeed, info)
+			requireFunction(t, proc, NewCast, NewFunctionTestResult(tc.target, false, tc.want, nulls),
+				NewFunctionTestInput(types.T_enum.ToType(), source, nulls),
+				NewFunctionTestInput(tc.target, tc.zero, nil))
 		})
 	}
 }
 
 func TestCastEnumToNarrowIntegerChecksOverflow(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range []struct {
 		name      string
 		target    types.Type
@@ -173,45 +157,40 @@ func TestCastEnumToNarrowIntegerChecksOverflow(t *testing.T) {
 		{"int16 overflow", types.T_int16.ToType(), []int16{}, []types.Enum{1, 32768}, nil, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_enum.ToType(), tc.input, tc.nulls),
-					NewFunctionTestInput(tc.target, tc.zero, nil),
-				},
+			requireFunction(t, proc, NewCast,
 				NewFunctionTestResult(tc.target, tc.wantError, tc.want, tc.nulls),
-				NewCast,
-			)
-			succeed, info := testCase.Run()
-			require.True(t, succeed, info)
+				NewFunctionTestInput(types.T_enum.ToType(), tc.input, tc.nulls),
+				NewFunctionTestInput(tc.target, tc.zero, nil))
 		})
 	}
 }
 
 func TestSignedIntegerToBit64PreservesBitPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	bit64 := types.New(types.T_bit, 64, 0)
 
 	for _, tc := range []struct {
 		name  string
 		input FunctionTestInput
 	}{
-		{"int8", NewFunctionTestInput(types.T_int8.ToType(), []int8{-1}, nil)},
-		{"int16", NewFunctionTestInput(types.T_int16.ToType(), []int16{-1}, nil)},
-		{"int32", NewFunctionTestInput(types.T_int32.ToType(), []int32{-1}, nil)},
-		{"int64", NewFunctionTestInput(types.T_int64.ToType(), []int64{-1}, nil)},
+		{"int8", inputColumn(types.T_int8, []int8{-1})},
+		{"int16", inputColumn(types.T_int16, []int16{-1})},
+		{"int32", inputColumn(types.T_int32, []int32{-1})},
+		{"int64", int64Col(-1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{tc.input, NewFunctionTestInput(bit64, []uint64{}, nil)},
-				NewFunctionTestResult(bit64, false, []uint64{math.MaxUint64}, nil), NewCast)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, info)
+			requireFunction(t, proc, NewCast,
+				NewFunctionTestResult(bit64, false, []uint64{math.MaxUint64}, nil),
+				tc.input,
+				NewFunctionTestInput(bit64, []uint64{}, nil))
 		})
 	}
 }
 
 func TestPreparedTypedTextToBit(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	bit64 := types.New(types.T_bit, 64, 0)
 	bit63 := types.New(types.T_bit, 63, 0)
 	bit3 := types.New(types.T_bit, 3, 0)
@@ -232,6 +211,7 @@ func TestPreparedTypedTextToBit(t *testing.T) {
 					NewFunctionTestInput(bitType, []uint64{}, nil),
 				},
 				NewFunctionTestResult(bitType, wantError, want, nil), NewCast)
+			defer tcc.Free()
 			tcc.parameters[0].SetPrepareParamKind(kind)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, info)
@@ -261,10 +241,11 @@ func TestPreparedTypedTextToBit(t *testing.T) {
 			bitType := types.New(types.T_bit, width, 0)
 			tcc := NewFunctionTestCase(proc,
 				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "1"}, []bool{true, false}),
+					inputColumn(types.T_varchar, []string{"", "1"}, 0),
 					NewFunctionTestInput(bitType, []uint64{}, nil),
 				},
 				NewFunctionTestResult(bitType, false, []uint64{0, 1}, []bool{true, false}), NewCast)
+			defer tcc.Free()
 			tcc.parameters[0].SetPrepareParamKind(vector.PrepareParamInteger)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, info)
@@ -282,6 +263,7 @@ func TestPreparedTypedTextToBit(t *testing.T) {
 
 func TestInsertIgnoreCastsSpecialValues(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	proc.SetStmtProfile(&process.StmtProfile{})
 	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
 	bit3 := types.New(types.T_bit, 3, 0)
@@ -291,24 +273,23 @@ func TestInsertIgnoreCastsSpecialValues(t *testing.T) {
 	runBitCast := func(name string, input FunctionTestInput, target types.Type, want uint64) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{input, NewFunctionTestInput(target, []uint64{}, nil)},
-				NewFunctionTestResult(target, false, []uint64{want}, nil), NewCast)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, info)
+			requireFunction(t, proc, NewCast,
+				NewFunctionTestResult(target, false, []uint64{want}, nil),
+				input,
+				NewFunctionTestInput(target, []uint64{}, nil))
 		})
 	}
 
-	runBitCast("int8 saturates", NewFunctionTestInput(types.T_int8.ToType(), []int8{31}, nil), bit4, 15)
-	runBitCast("int16 saturates", NewFunctionTestInput(types.T_int16.ToType(), []int16{31}, nil), bit4, 15)
-	runBitCast("int32 saturates", NewFunctionTestInput(types.T_int32.ToType(), []int32{31}, nil), bit4, 15)
-	runBitCast("int64 saturates", NewFunctionTestInput(types.T_int64.ToType(), []int64{31}, nil), bit4, 15)
-	runBitCast("uint8 saturates", NewFunctionTestInput(types.T_uint8.ToType(), []uint8{31}, nil), bit4, 15)
-	runBitCast("uint16 saturates", NewFunctionTestInput(types.T_uint16.ToType(), []uint16{31}, nil), bit4, 15)
-	runBitCast("uint32 saturates", NewFunctionTestInput(types.T_uint32.ToType(), []uint32{31}, nil), bit4, 15)
-	runBitCast("uint64 saturates", NewFunctionTestInput(types.T_uint64.ToType(), []uint64{31}, nil), bit4, 15)
-	runBitCast("float32 saturates", NewFunctionTestInput(types.T_float32.ToType(), []float32{31}, nil), bit4, 15)
-	runBitCast("float64 bit64 upper bound saturates", NewFunctionTestInput(types.T_float64.ToType(), []float64{math.Exp2(64)}, nil), bit64, math.MaxUint64)
+	runBitCast("int8 saturates", inputColumn(types.T_int8, []int8{31}), bit4, 15)
+	runBitCast("int16 saturates", inputColumn(types.T_int16, []int16{31}), bit4, 15)
+	runBitCast("int32 saturates", inputColumn(types.T_int32, []int32{31}), bit4, 15)
+	runBitCast("int64 saturates", int64Col(31), bit4, 15)
+	runBitCast("uint8 saturates", inputColumn(types.T_uint8, []uint8{31}), bit4, 15)
+	runBitCast("uint16 saturates", inputColumn(types.T_uint16, []uint16{31}), bit4, 15)
+	runBitCast("uint32 saturates", inputColumn(types.T_uint32, []uint32{31}), bit4, 15)
+	runBitCast("uint64 saturates", inputColumn(types.T_uint64, []uint64{31}), bit4, 15)
+	runBitCast("float32 saturates", inputColumn(types.T_float32, []float32{31}), bit4, 15)
+	runBitCast("float64 bit64 upper bound saturates", inputColumn(types.T_float64, []float64{math.Exp2(64)}), bit64, math.MaxUint64)
 	runBitCast("decimal64 saturates", NewFunctionTestInput(types.New(types.T_decimal64, 10, 0), []types.Decimal64{31}, nil), bit4, 15)
 	runBitCast("decimal128 saturates", NewFunctionTestInput(types.New(types.T_decimal128, 20, 0), []types.Decimal128{{B0_63: 31}}, nil), bit4, 15)
 	runBitCast("decimal256 saturates", NewFunctionTestInput(types.New(types.T_decimal256, 40, 0), []types.Decimal256{{B0_63: 31}}, nil), bit4, 15)
@@ -321,10 +302,11 @@ func TestInsertIgnoreCastsSpecialValues(t *testing.T) {
 	) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
-			input := NewFunctionTestInput(types.T_varchar.ToType(), []string{value}, nil)
+			input := varcharCol(value)
 			tcc := NewFunctionTestCase(proc,
 				[]FunctionTestInput{input, NewFunctionTestInput(bit3, []uint64{}, nil)},
 				NewFunctionTestResult(bit3, false, []uint64{want}, nil), NewCast)
+			defer tcc.Free()
 			tcc.parameters[0].SetPrepareParamKind(kind)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, info)
@@ -355,8 +337,8 @@ func TestInsertIgnoreCastsSpecialValues(t *testing.T) {
 		})
 	}
 
-	runYearCast("integer invalid year becomes zero", NewFunctionTestInput(types.T_int64.ToType(), []int64{2156}, nil))
-	runYearCast("string invalid year becomes zero", NewFunctionTestInput(types.T_varchar.ToType(), []string{"2156"}, nil))
+	runYearCast("integer invalid year becomes zero", int64Col(2156))
+	runYearCast("string invalid year becomes zero", varcharCol("2156"))
 	runYearCast("decimal64 invalid year becomes zero", NewFunctionTestInput(types.New(types.T_decimal64, 10, 0), []types.Decimal64{2156}, nil))
 	runYearCast("decimal128 invalid year becomes zero", NewFunctionTestInput(types.New(types.T_decimal128, 20, 0), []types.Decimal128{{B0_63: 2156}}, nil))
 	runYearCast("decimal256 invalid year becomes zero", NewFunctionTestInput(types.New(types.T_decimal256, 40, 0), []types.Decimal256{{B0_63: 2156}}, nil))
@@ -438,129 +420,72 @@ func TestStringToFloatSkipsInactiveInvalidRows(t *testing.T) {
 }
 
 func TestCastSignedStringNumericSign(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	testCases := []tcTemp{
-		{
-			info: "signed string cast applies leading sign after parsing numeric body",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"+0x10", "-0x10", "  +0012 "}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{16, -16, 12}, nil),
-		},
-	}
-
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	runFunctionCases(t, NewCast, []functionCase{
+		newFunctionCase("signed string cast applies leading sign after parsing numeric body",
+			wantColumn(types.T_int64, []int64{16, -16, 12}),
+			varcharCol("+0x10", "-0x10", "  +0012 "),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)),
+	})
 }
 
 func TestCastUnsignedStringNumericSign(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	testCases := []tcTemp{
-		{
-			info: "unsigned string cast allows signed zero and applies plus sign to numeric body",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"-0", "-000", "+000", "  +0012 ", "+0x10", "-0x0"}, nil),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{0, 0, 0, 12, 16, 0}, nil),
-		},
-	}
-
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	runFunctionCases(t, NewCast, []functionCase{
+		newFunctionCase("unsigned string cast allows signed zero and applies plus sign to numeric body",
+			wantColumn(types.T_uint64, []uint64{0, 0, 0, 12, 16, 0}),
+			varcharCol("-0", "-000", "+000", "  +0012 ", "+0x10", "-0x0"),
+			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, nil)),
+	})
 }
 
 func TestCastDecimal64StringNumericSign(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	decimalScale2Type := types.New(types.T_decimal64, 6, 2)
 	decimalScale0Type := types.New(types.T_decimal64, 6, 0)
 
-	testCases := []tcTemp{
-		{
-			info: "decimal64 string cast applies leading sign after parsing decimal body",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"+000", "+0012", "  +0012 "}, nil),
-				NewFunctionTestInput(decimalScale2Type, []types.Decimal64{}, nil),
-			},
-			expect: NewFunctionTestResult(decimalScale2Type, false,
+	testCases := []functionCase{
+		newFunctionCase("decimal64 string cast applies leading sign after parsing decimal body",
+			NewFunctionTestResult(decimalScale2Type, false,
 				[]types.Decimal64{0, 1200, 1200}, nil),
-		},
-		{
-			info: "decimal64 string cast applies leading sign after parsing hex numeric body",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"+0x10", "-0x10"}, nil),
-				NewFunctionTestInput(decimalScale0Type, []types.Decimal64{}, nil),
-			},
-			expect: NewFunctionTestResult(decimalScale0Type, false,
+			varcharCol("+000", "+0012", "  +0012 "),
+			NewFunctionTestInput(decimalScale2Type, []types.Decimal64{}, nil)),
+		newFunctionCase("decimal64 string cast applies leading sign after parsing hex numeric body",
+			NewFunctionTestResult(decimalScale0Type, false,
 				[]types.Decimal64{16, types.Decimal64(16).Minus()}, nil),
-		},
+			varcharCol("+0x10", "-0x10"),
+			NewFunctionTestInput(decimalScale0Type, []types.Decimal64{}, nil)),
 	}
 
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		tc.check(t, proc, NewCast)
 	}
 }
 
 func TestCastStringNumericRadixPrefixes(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	decimalScale2Type := types.New(types.T_decimal64, 6, 2)
 
-	testCases := []tcTemp{
-		{
-			info: "signed string cast parses binary, octal, hex, and decimal prefixes",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"0b1010", "+0B1010", "-0b1010", "0o17", "+0O17", "-0o17", "0x123", "+0X123", "-0x123", "0123"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{10, 10, -10, 15, 15, -15, 291, 291, -291, 123}, nil),
-		},
-		{
-			info: "unsigned string cast allows negative zero but rejects negative nonzero values",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"+0b1010", "-0b0", "+0o17", "-0o0", "+0x123", "-0x0", "0123"}, nil),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{10, 0, 15, 0, 291, 0, 123}, nil),
-		},
-		{
-			info: "decimal string cast parses radix prefixes and applies the final sign",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"+0b1010", "-0b1010", "+0o17", "-0o17", "+0x123", "-0x123", "+0123", "-0123"}, nil),
-				NewFunctionTestInput(decimalScale2Type, []types.Decimal64{}, nil),
-			},
-			expect: NewFunctionTestResult(decimalScale2Type, false,
+	testCases := []functionCase{
+		newFunctionCase("signed string cast parses binary, octal, hex, and decimal prefixes",
+			wantColumn(types.T_int64, []int64{10, 10, -10, 15, 15, -15, 291, 291, -291, 123}),
+			varcharCol("0b1010", "+0B1010", "-0b1010", "0o17", "+0O17", "-0o17", "0x123", "+0X123", "-0x123", "0123"),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)),
+		newFunctionCase("unsigned string cast allows negative zero but rejects negative nonzero values",
+			wantColumn(types.T_uint64, []uint64{10, 0, 15, 0, 291, 0, 123}),
+			varcharCol("+0b1010", "-0b0", "+0o17", "-0o0", "+0x123", "-0x0", "0123"),
+			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, nil)),
+		newFunctionCase("decimal string cast parses radix prefixes and applies the final sign",
+			NewFunctionTestResult(decimalScale2Type, false,
 				[]types.Decimal64{1000, types.Decimal64(1000).Minus(), 1500, types.Decimal64(1500).Minus(), 29100, types.Decimal64(29100).Minus(), 12300, types.Decimal64(12300).Minus()}, nil),
-		},
+			varcharCol("+0b1010", "-0b1010", "+0o17", "-0o17", "+0x123", "-0x123", "+0123", "-0123"),
+			NewFunctionTestInput(decimalScale2Type, []types.Decimal64{}, nil)),
 	}
 
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		tc.check(t, proc, NewCast)
 	}
 }
 
@@ -662,6 +587,7 @@ func TestBinaryToFloatConversion(t *testing.T) {
 
 func Test_CastToDecimal256(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	decimal256Type := types.New(types.T_decimal256, 65, 30)
 	expectedFromString, err := types.ParseDecimal256("12345678901234567890123456789012345.123456789012345678901234567890", 65, 30)
 	require.NoError(t, err)
@@ -669,103 +595,64 @@ func Test_CastToDecimal256(t *testing.T) {
 	expectedFromInt, err = expectedFromInt.Scale(30)
 	require.NoError(t, err)
 
-	testCases := []tcTemp{
-		{
-			info: "cast string to decimal256",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"12345678901234567890123456789012345.123456789012345678901234567890"}, []bool{false}),
-				NewFunctionTestInput(decimal256Type, []types.Decimal256{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(decimal256Type, false,
-				[]types.Decimal256{expectedFromString}, []bool{false}),
-		},
-		{
-			info: "cast int64 to decimal256",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{42}, []bool{false}),
-				NewFunctionTestInput(decimal256Type, []types.Decimal256{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(decimal256Type, false,
-				[]types.Decimal256{expectedFromInt}, []bool{false}),
-		},
+	testCases := []functionCase{
+		newFunctionCase("cast string to decimal256",
+			NewFunctionTestResult(decimal256Type, false, []types.Decimal256{expectedFromString}, nil),
+			varcharCol("12345678901234567890123456789012345.123456789012345678901234567890"),
+			NewFunctionTestInput(decimal256Type, []types.Decimal256{}, nil)),
+		newFunctionCase("cast int64 to decimal256",
+			NewFunctionTestResult(decimal256Type, false, []types.Decimal256{expectedFromInt}, nil),
+			int64Col(42),
+			NewFunctionTestInput(decimal256Type, []types.Decimal256{}, nil)),
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.info, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, tc.info, info)
+			tc.check(t, proc, NewCast)
 		})
 	}
 }
 
 func Test_CastFromDecimal256(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	decimal256Type := types.New(types.T_decimal256, 65, 2)
 	value, err := types.ParseDecimal256("42.00", 65, 2)
 	require.NoError(t, err)
 
-	testCases := []tcTemp{
-		{
-			info: "cast decimal256 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(decimal256Type, []types.Decimal256{value}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{42}, []bool{false}),
-		},
-		{
-			info: "cast decimal256 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(decimal256Type, []types.Decimal256{value}, []bool{false}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{42}, []bool{false}),
-		},
-		{
-			info: "cast decimal256 to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(decimal256Type, []types.Decimal256{value}, []bool{false}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{42}, []bool{false}),
-		},
+	testCases := []functionCase{
+		newFunctionCase("cast decimal256 to int64", wantColumn(types.T_int64, []int64{42}),
+			NewFunctionTestInput(decimal256Type, []types.Decimal256{value}, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{})),
+		newFunctionCase("cast decimal256 to uint64", wantColumn(types.T_uint64, []uint64{42}),
+			NewFunctionTestInput(decimal256Type, []types.Decimal256{value}, nil),
+			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{})),
+		newFunctionCase("cast decimal256 to bit", wantColumn(types.T_bit, []uint64{42}),
+			NewFunctionTestInput(decimal256Type, []types.Decimal256{value}, nil),
+			NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{})),
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.info, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, tc.info, info)
+			tc.check(t, proc, NewCast)
 		})
 	}
 }
 
 func TestStAsWKBAndGeomFromWKB(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	pointWKB := string(encodeGeometryPayload("POINT(1 2)", 0, false))
 	lineWKB := string(encodeGeometryPayload("LINESTRING(0 0,1 1)", 0, false))
 
 	// ST_AsWKB(geometry) -> standard WKB blob equal to the stored WKB.
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(1 2)"}, []bool{false})},
-		NewFunctionTestResult(types.T_blob.ToType(), false, []string{pointWKB}, []bool{false}),
-		StAsWKB)
-	ok, info := tc.Run()
-	require.True(t, ok, info)
+	requireFunction(t, proc, StAsWKB, wantColumn(types.T_blob, []string{pointWKB}), geometryCol("POINT(1 2)"))
 
 	// ST_GeomFromWKB(wkb) -> geometry rendering as the original WKT.
-	tc2 := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{lineWKB}, []bool{false})},
-		NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"LINESTRING(0 0,1 1)"}, []bool{false}),
-		StGeomFromWKB)
-	ok2, info2 := tc2.Run()
-	require.True(t, ok2, info2)
+	requireFunction(t, proc, StGeomFromWKB,
+		wantColumn(types.T_geometry, []string{"LINESTRING(0 0,1 1)"}),
+		varcharCol(lineWKB))
 }
 
 func TestGeometry32EncodeDecode(t *testing.T) {
@@ -787,42 +674,29 @@ func TestGeometry32EncodeDecode(t *testing.T) {
 
 func Test_CastGeometry32(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// A geometry32 (float32 WKB) source value.
 	pointF32 := string(encodeGeometryPayloadFloat32("POINT(5 6)"))
 
-	testCases := []tcTemp{
-		{
-			info: "cast varchar to geometry32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"POINT(1 2)"}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry32.ToType(), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_geometry32.ToType(), false, []string{"POINT(1 2)"}, []bool{false}),
-		},
-		{
-			info: "cast geometry to geometry32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{"LINESTRING(0 0,1 1)"}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry32.ToType(), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_geometry32.ToType(), false, []string{"LINESTRING(0 0,1 1)"}, []bool{false}),
-		},
-		{
-			info: "cast geometry32 to geometry (float32 WKB source)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry32.ToType(), []string{pointF32}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"POINT(5 6)"}, []bool{false}),
-		},
+	testCases := []functionCase{
+		newFunctionCase("cast varchar to geometry32",
+			wantColumn(types.T_geometry32, []string{"POINT(1 2)"}),
+			varcharCol("POINT(1 2)"),
+			NewFunctionTestInput(types.T_geometry32.ToType(), []string{}, []bool{})),
+		newFunctionCase("cast geometry to geometry32",
+			wantColumn(types.T_geometry32, []string{"LINESTRING(0 0,1 1)"}),
+			geometryCol("LINESTRING(0 0,1 1)"),
+			NewFunctionTestInput(types.T_geometry32.ToType(), []string{}, []bool{})),
+		newFunctionCase("cast geometry32 to geometry (float32 WKB source)",
+			wantColumn(types.T_geometry, []string{"POINT(5 6)"}),
+			inputColumn(types.T_geometry32, []string{pointF32}),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{}, []bool{})),
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.info, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, tc.info, info)
+			tc.check(t, proc, NewCast)
 		})
 	}
 }
@@ -832,6 +706,7 @@ func Test_CastGeometry32(t *testing.T) {
 // 21 bytes as float64 WKB.
 func Test_CastGeometryPrecisionBothWays(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	pointF32 := string(encodeGeometryPayloadFloat32("POINT(5 6)"))    // float32 WKB
 	pointF64 := string(encodeGeometryPayload("POINT(5 6)", 0, false)) // float64 WKB
@@ -840,10 +715,11 @@ func Test_CastGeometryPrecisionBothWays(t *testing.T) {
 		t.Helper()
 		tc := NewFunctionTestCase(proc,
 			[]FunctionTestInput{
-				NewFunctionTestInput(srcType, []string{src}, []bool{false}),
-				NewFunctionTestInput(dstType, []string{}, []bool{}),
+				NewFunctionTestInput(srcType, []string{src}, nil),
+				NewFunctionTestInput(dstType, []string{}, nil),
 			},
-			NewFunctionTestResult(dstType, false, []string{"POINT(5 6)"}, []bool{false}), NewCast)
+			NewFunctionTestResult(dstType, false, []string{"POINT(5 6)"}, nil), NewCast)
+		defer tc.Free()
 		ok, info := tc.Run()
 		require.True(t, ok, info)
 		return len(tc.GetResultVectorDirectly().GetBytesAt(0))
@@ -863,31 +739,22 @@ func Test_CastGeometryPrecisionBothWays(t *testing.T) {
 
 func Test_CastVarcharToGeometry(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
-	testCases := []tcTemp{
-		{
-			info: "cast varchar to geometry",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"POINT(1 1)"}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"POINT(1 1)"}, []bool{false}),
-		},
-		{
-			info: "cast geometry to geometry",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{"POINT(2 2)"}, []bool{false}),
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"POINT(2 2)"}, []bool{false}),
-		},
+	testCases := []functionCase{
+		newFunctionCase("cast varchar to geometry",
+			wantColumn(types.T_geometry, []string{"POINT(1 1)"}),
+			varcharCol("POINT(1 1)"),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{}, []bool{})),
+		newFunctionCase("cast geometry to geometry",
+			wantColumn(types.T_geometry, []string{"POINT(2 2)"}),
+			geometryCol("POINT(2 2)"),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{}, []bool{})),
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.info, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, tc.info, info)
+			tc.check(t, proc, NewCast)
 		})
 	}
 
@@ -932,24 +799,19 @@ func Test_CastVarcharToGeometry(t *testing.T) {
 	})
 }
 
-func castCase[T any](name string, from, to types.Type, input any, want []T, nulls []bool) tcTemp {
-	return tcTemp{
-		info: name,
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(from, input, nulls),
-			NewFunctionTestInput(to, []T{}, nil),
-		},
-		expect: NewFunctionTestResult(to, false, want, nulls),
-	}
+func castCase[T any](name string, from, to types.Type, input any, want []T, nulls []bool) functionCase {
+	return newFunctionCase(name, NewFunctionTestResult(to, false, want, nulls),
+		NewFunctionTestInput(from, input, nulls),
+		NewFunctionTestInput(to, []T{}, nil))
 }
 
 // Use explicit destination values so the conversion under test never computes its own oracle.
-func numericCastCases[T types.Ints | types.UInts | types.Floats](oid types.T) []tcTemp {
+func numericCastCases[T types.Ints | types.UInts | types.Floats](oid types.T) []functionCase {
 	from := oid.ToType()
 	prefix := "nullable " + strings.TrimPrefix(oid.OidString(), "T_") + " to "
 	input := []T{125, 126, 0}
 	nulls := []bool{false, false, true}
-	cases := []tcTemp{
+	cases := []functionCase{
 		castCase(prefix+"int8", from, types.T_int8.ToType(), input, []int8{125, 126, 0}, nulls),
 		castCase(prefix+"int16", from, types.T_int16.ToType(), input, []int16{125, 126, 0}, nulls),
 		castCase(prefix+"int32", from, types.T_int32.ToType(), input, []int32{125, 126, 0}, nulls),
@@ -970,7 +832,7 @@ func numericCastCases[T types.Ints | types.UInts | types.Floats](oid types.T) []
 	return cases
 }
 
-func initCastTestCase(t testing.TB) []tcTemp {
+func initCastTestCase(t testing.TB) []functionCase {
 	t.Helper()
 	date1, err := types.ParseDateCast("2004-04-03")
 	require.NoError(t, err)
@@ -979,7 +841,7 @@ func initCastTestCase(t testing.TB) []tcTemp {
 	ts, err := types.ParseTimestamp(time.Local, "2020-08-23 11:52:21", 6)
 	require.NoError(t, err)
 
-	cases := []tcTemp{
+	cases := []functionCase{
 		castCase("int8 to int8", types.T_int8.ToType(), types.T_int8.ToType(),
 			[]int8{-23}, []int8{-23}, []bool{false}),
 		castCase("int16 to int16", types.T_int16.ToType(), types.T_int16.ToType(),
@@ -1008,34 +870,22 @@ func initCastTestCase(t testing.TB) []tcTemp {
 			[]types.Timestamp{66122026122739712}, []types.Timestamp{66122026123000000}, []bool{false}),
 		castCase("time rounds to whole seconds", types.T_time.ToType(), types.T_time.ToType(),
 			[]types.Time{661220261227}, []types.Time{661220000000}, []bool{false}),
-		{
-			info: "vecf32 to vecf32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{{1, 2, 3}}, []bool{false}),
-				NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{{}}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_array_float32.ToType(), false, [][]float32{{1, 2, 3}}, []bool{false}),
-		},
-		{
-			info: "vecf64 to vecf64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{{1, 2, 3}}, []bool{false}),
-				NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{{}}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_array_float64.ToType(), false, [][]float64{{1, 2, 3}}, []bool{false}),
-		},
+		newFunctionCase("vecf32 to vecf32",
+			wantColumn(types.T_array_float32, [][]float32{{1, 2, 3}}),
+			inputColumn(types.T_array_float32, [][]float32{{1, 2, 3}}),
+			inputColumn(types.T_array_float32, [][]float32{{}})),
+		newFunctionCase("vecf64 to vecf64",
+			wantColumn(types.T_array_float64, [][]float64{{1, 2, 3}}),
+			inputColumn(types.T_array_float64, [][]float64{{1, 2, 3}}),
+			inputColumn(types.T_array_float64, [][]float64{{}})),
 		castCase("bit to bit", types.T_bit.ToType(), types.T_bit.ToType(),
 			[]uint64{23}, []uint64{23}, []bool{false}),
 		castCase("int64 to char truncates to width", types.T_int64.ToType(), types.New(types.T_char, 3, 0),
 			[]int64{12345}, []string{"123"}, []bool{false}),
-		{
-			info: "uint64 overflows bit(5)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.New(types.T_bit, 5, 0), []uint64{}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), true, []uint64{}, []bool{}),
-		},
+		newFunctionCase("uint64 overflows bit(5)",
+			NewFunctionTestResult(types.T_bit.ToType(), true, []uint64{}, nil),
+			inputColumn(types.T_uint64, []uint64{125, 126, 0}, 2),
+			NewFunctionTestInput(types.New(types.T_bit, 5, 0), []uint64{}, nil)),
 		castCase("uint64 to char truncates to width", types.T_uint64.ToType(), types.New(types.T_char, 3, 0),
 			[]uint64{12345}, []string{"123"}, []bool{false}),
 		castCase("float32 to str type", types.T_float32.ToType(), types.T_char.ToType(),
@@ -1084,14 +934,10 @@ func initCastTestCase(t testing.TB) []tcTemp {
 			[]string{"15", "ab"}, []uint64{12597, 24930}, []bool{false, false}),
 		castCase("decimal64 to decimal128", types.New(types.T_decimal64, 10, 0), types.New(types.T_decimal128, 20, 0),
 			[]types.Decimal64{types.Decimal64(333333000)}, []types.Decimal128{{B0_63: 333333000, B64_127: 0}}, nil),
-		{
-			info: "decimal64(10,5) to decimal64(10, 4)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.New(types.T_decimal64, 10, 5), []types.Decimal64{types.Decimal64(33333300)}, nil),
-				NewFunctionTestInput(types.New(types.T_decimal64, 10, 4), []types.Decimal64{0}, nil),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_decimal64, 10, 4), false, []types.Decimal64{types.Decimal64(3333330)}, nil),
-		},
+		newFunctionCase("decimal64(10,5) to decimal64(10, 4)",
+			NewFunctionTestResult(types.New(types.T_decimal64, 10, 4), false, []types.Decimal64{types.Decimal64(3333330)}, nil),
+			NewFunctionTestInput(types.New(types.T_decimal64, 10, 5), []types.Decimal64{types.Decimal64(33333300)}, nil),
+			NewFunctionTestInput(types.New(types.T_decimal64, 10, 4), []types.Decimal64{0}, nil)),
 		castCase("decimal64(10,5) to decimal128(20, 5)", types.New(types.T_decimal64, 10, 5), types.New(types.T_decimal128, 20, 5),
 			[]types.Decimal64{types.Decimal64(333333000)}, []types.Decimal128{{B0_63: 333333000, B64_127: 0}}, nil),
 		castCase("decimal128(20,5) to decimal128(20, 4)", types.New(types.T_decimal128, 20, 5), types.New(types.T_decimal128, 20, 4),
@@ -1112,14 +958,10 @@ func initCastTestCase(t testing.TB) []tcTemp {
 			[][]float32{{1, 2, 3}, {4, 5, 6}}, [][]float64{{1, 2, 3}, {4, 5, 6}}, []bool{false, false}),
 		castCase("vecf64 type to vecf32", types.T_array_float64.ToType(), types.T_array_float32.ToType(),
 			[][]float64{{1, 2, 3}, {4, 5, 6}}, [][]float32{{1, 2, 3}, {4, 5, 6}}, []bool{false, false}),
-		{
-			info: "bit overflows int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 256, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), true, []int8{}, []bool{}),
-		},
+		newFunctionCase("bit overflows int8",
+			NewFunctionTestResult(types.T_int8.ToType(), true, []int8{}, nil),
+			inputColumn(types.T_bit, []uint64{125, 256, 0}, 2),
+			NewFunctionTestInput(types.T_int8.ToType(), []int8{}, nil)),
 	}
 	return slices.Concat(cases,
 		numericCastCases[int8](types.T_int8),
@@ -1698,6 +1540,7 @@ func Test_CastVarcharToGeometryRejectTooManyPoints(t *testing.T) {
 
 func TestCastNumericToDecimal256Dispatcher(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	toType := types.New(types.T_decimal256, 65, 4)
 	var zero types.Decimal256
 	toDecimal256 := func(s string) types.Decimal256 {
@@ -1707,42 +1550,36 @@ func TestCastNumericToDecimal256Dispatcher(t *testing.T) {
 	}
 	run := func(name string, input FunctionTestInput, expected types.Decimal256) {
 		t.Run(name, func(t *testing.T) {
-			tc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					input,
-					NewFunctionTestInput(toType, []types.Decimal256{}, nil),
-				},
+			requireFunction(t, proc, NewCast,
 				NewFunctionTestResult(toType, false, []types.Decimal256{expected, zero}, []bool{false, true}),
-				NewCast,
-			)
-			ok, info := tc.Run()
-			require.True(t, ok, info)
+				input,
+				NewFunctionTestInput(toType, []types.Decimal256{}, nil))
 		})
 	}
 
-	run("bit", NewFunctionTestInput(types.T_bit.ToType(), []uint64{42, 0}, []bool{false, true}),
+	run("bit", inputColumn(types.T_bit, []uint64{42, 0}, 1),
 		toDecimal256("42.0000"))
-	run("int8", NewFunctionTestInput(types.T_int8.ToType(), []int8{-12, 0}, []bool{false, true}),
+	run("int8", inputColumn(types.T_int8, []int8{-12, 0}, 1),
 		toDecimal256("-12.0000"))
-	run("int16", NewFunctionTestInput(types.T_int16.ToType(), []int16{-1234, 0}, []bool{false, true}),
+	run("int16", inputColumn(types.T_int16, []int16{-1234, 0}, 1),
 		toDecimal256("-1234.0000"))
-	run("int32", NewFunctionTestInput(types.T_int32.ToType(), []int32{-123456, 0}, []bool{false, true}),
+	run("int32", inputColumn(types.T_int32, []int32{-123456, 0}, 1),
 		toDecimal256("-123456.0000"))
-	run("int64", NewFunctionTestInput(types.T_int64.ToType(), []int64{-1234567890123, 0}, []bool{false, true}),
+	run("int64", inputColumn(types.T_int64, []int64{-1234567890123, 0}, 1),
 		toDecimal256("-1234567890123.0000"))
-	run("uint8", NewFunctionTestInput(types.T_uint8.ToType(), []uint8{12, 0}, []bool{false, true}),
+	run("uint8", inputColumn(types.T_uint8, []uint8{12, 0}, 1),
 		toDecimal256("12.0000"))
-	run("uint16", NewFunctionTestInput(types.T_uint16.ToType(), []uint16{1234, 0}, []bool{false, true}),
+	run("uint16", inputColumn(types.T_uint16, []uint16{1234, 0}, 1),
 		toDecimal256("1234.0000"))
-	run("uint32", NewFunctionTestInput(types.T_uint32.ToType(), []uint32{123456, 0}, []bool{false, true}),
+	run("uint32", inputColumn(types.T_uint32, []uint32{123456, 0}, 1),
 		toDecimal256("123456.0000"))
-	run("uint64", NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1234567890123, 0}, []bool{false, true}),
+	run("uint64", inputColumn(types.T_uint64, []uint64{1234567890123, 0}, 1),
 		toDecimal256("1234567890123.0000"))
 }
 
 func TestCastFloatToDecimal256Dispatcher(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	toType := types.New(types.T_decimal256, 65, 4)
 	var zero types.Decimal256
 	toDecimal256 := func(s string) types.Decimal256 {
@@ -1752,23 +1589,16 @@ func TestCastFloatToDecimal256Dispatcher(t *testing.T) {
 	}
 	run := func(name string, input FunctionTestInput, expected types.Decimal256) {
 		t.Run(name, func(t *testing.T) {
-			tc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					input,
-					NewFunctionTestInput(toType, []types.Decimal256{}, nil),
-				},
+			requireFunction(t, proc, NewCast,
 				NewFunctionTestResult(toType, false, []types.Decimal256{expected, zero}, []bool{false, true}),
-				NewCast,
-			)
-			ok, info := tc.Run()
-			require.True(t, ok, info)
+				input,
+				NewFunctionTestInput(toType, []types.Decimal256{}, nil))
 		})
 	}
 
-	run("float32", NewFunctionTestInput(types.T_float32.ToType(), []float32{1.25, 0}, []bool{false, true}),
+	run("float32", inputColumn(types.T_float32, []float32{1.25, 0}, 1),
 		toDecimal256("1.2500"))
-	run("float64", NewFunctionTestInput(types.T_float64.ToType(), []float64{-2.5, 0}, []bool{false, true}),
+	run("float64", inputColumn(types.T_float64, []float64{-2.5, 0}, 1),
 		toDecimal256("-2.5000"))
 }
 
@@ -1803,6 +1633,7 @@ func TestDecimal64ToDecimal256Scalar(t *testing.T) {
 
 func TestCastDecimalToDecimal256Dispatcher(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	var zero types.Decimal256
 
 	decimal64Type := types.New(types.T_decimal64, 18, 2)
@@ -1817,18 +1648,11 @@ func TestCastDecimalToDecimal256Dispatcher(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("decimal64", func(t *testing.T) {
-		tc := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(decimal64Type, []types.Decimal64{d64Positive, d64Negative, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(decimal64ToType, []types.Decimal256{}, nil),
-			},
+		requireFunction(t, proc, NewCast,
 			NewFunctionTestResult(decimal64ToType, false,
 				[]types.Decimal256{d64ExpectedPositive, d64ExpectedNegative, zero}, []bool{false, false, true}),
-			NewCast,
-		)
-		ok, info := tc.Run()
-		require.True(t, ok, info)
+			NewFunctionTestInput(decimal64Type, []types.Decimal64{d64Positive, d64Negative, 0}, []bool{false, false, true}),
+			NewFunctionTestInput(decimal64ToType, []types.Decimal256{}, nil))
 	})
 
 	decimal128Type := types.New(types.T_decimal128, 38, 3)
@@ -1843,19 +1667,12 @@ func TestCastDecimalToDecimal256Dispatcher(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("decimal128", func(t *testing.T) {
-		tc := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(decimal128Type,
-					[]types.Decimal128{d128Positive, d128Negative, {}}, []bool{false, false, true}),
-				NewFunctionTestInput(decimal128ToType, []types.Decimal256{}, nil),
-			},
+		requireFunction(t, proc, NewCast,
 			NewFunctionTestResult(decimal128ToType, false,
 				[]types.Decimal256{d128ExpectedPositive, d128ExpectedNegative, zero}, []bool{false, false, true}),
-			NewCast,
-		)
-		ok, info := tc.Run()
-		require.True(t, ok, info)
+			NewFunctionTestInput(decimal128Type,
+				[]types.Decimal128{d128Positive, d128Negative, {}}, []bool{false, false, true}),
+			NewFunctionTestInput(decimal128ToType, []types.Decimal256{}, nil))
 	})
 }
 
@@ -2083,6 +1900,7 @@ func TestDecimal256ToOthersDispatcher(t *testing.T) {
 
 func TestCastJsonToNumeric(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// run runs one JSON->numeric cast test. jsonTexts are JSON literal strings (e.g. "1", "\"a\""); toType is target type.
 	run := func(t *testing.T, name string, jsonTexts []string, nulls []bool, toType types.Type, expectAny any, expectNulls []bool, wantErr bool) {
@@ -2093,16 +1911,10 @@ func TestCastJsonToNumeric(t *testing.T) {
 		encoded := makeJSONEncodedFromText(t, jsonTexts, nulls)
 		inputs := []FunctionTestInput{
 			NewFunctionTestInput(types.T_json.ToType(), encoded, nulls),
-			NewFunctionTestInput(toType, emptySliceForCastTarget(toType.Oid), []bool{}),
+			NewFunctionTestInput(toType, emptySliceForCastTarget(toType.Oid), nil),
 		}
 		expect := NewFunctionTestResult(toType, wantErr, expectAny, expectNulls)
-		fcTC := NewFunctionTestCase(proc, inputs, expect, NewCast)
-		succeed, info := fcTC.Run()
-		if wantErr {
-			require.True(t, succeed, "case %s: expected cast to fail with error, but: %s", name, info)
-			return
-		}
-		require.True(t, succeed, "case %s: %s", name, info)
+		newFunctionCase(name, expect, inputs...).check(t, proc, NewCast)
 	}
 
 	t.Run("json_number_to_int64", func(t *testing.T) {
@@ -2297,18 +2109,15 @@ func TestCastJsonToNumeric(t *testing.T) {
 
 func TestCastJsonToJson(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	jsonTexts := []string{`{"a":1}`, `[1,true,{"b":"x"}]`, `null`}
 	nulls := []bool{false, false, false}
 	encoded := makeJSONEncodedFromText(t, jsonTexts, nulls)
 
-	inputs := []FunctionTestInput{
+	requireFunction(t, proc, NewCast,
+		NewFunctionTestResult(types.T_json.ToType(), false, encoded, []bool{false, false, false}),
 		NewFunctionTestInput(types.T_json.ToType(), encoded, nulls),
-		NewFunctionTestInput(types.T_json.ToType(), []string{}, []bool{}),
-	}
-	expect := NewFunctionTestResult(types.T_json.ToType(), false, encoded, []bool{false, false, false})
-	fcTC := NewFunctionTestCase(proc, inputs, expect, NewCast)
-	succeed, info := fcTC.Run()
-	require.True(t, succeed, info)
+		NewFunctionTestInput(types.T_json.ToType(), []string{}, []bool{}))
 }
 
 func TestCastJsonToJsonOverloadResolution(t *testing.T) {
@@ -2353,18 +2162,14 @@ func encodeJSONCastValue(t *testing.T, value bytejson.ByteJson) string {
 
 func TestCastToJSONPreservesSourceCategories(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	jsonType := types.T_json.ToType()
 
 	run := func(t *testing.T, sourceType types.Type, values any, nulls []bool, expected []string) {
 		t.Helper()
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(sourceType, values, nulls),
-				NewFunctionTestInput(jsonType, []string{}, nil),
-			},
-			NewFunctionTestResult(jsonType, false, expected, nulls), NewCast)
-		ok, info := tc.Run()
-		require.True(t, ok, info)
+		requireFunction(t, proc, NewCast, NewFunctionTestResult(jsonType, false, expected, nulls),
+			NewFunctionTestInput(sourceType, values, nulls),
+			NewFunctionTestInput(jsonType, []string{}, nil))
 	}
 
 	t.Run("text parses a JSON document", func(t *testing.T) {
@@ -2404,29 +2209,21 @@ func TestCastToJSONPreservesSourceCategories(t *testing.T) {
 			makeJSONEncodedFromText(t, []string{`{"type":"Point","coordinates":[1,1]}`}, nil))
 	})
 	t.Run("invalid geometry returns its decode error", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_geometry.ToType(), []string{"not geometry"}, nil),
-				NewFunctionTestInput(jsonType, []string{}, nil),
-			},
-			NewFunctionTestResult(jsonType, true, nil, nil), NewCast)
-		ok, info := tc.Run()
-		require.True(t, ok, info)
+		requireFunction(t, proc, NewCast, NewFunctionTestResult(jsonType, true, nil, nil),
+			geometryCol("not geometry"),
+			NewFunctionTestInput(jsonType, []string{}, nil))
 	})
 }
 
 func TestExplicitCastToJSONUsesSameDispatcher(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	input := `{"long":"abcdefghijklmnopqrstuvwxyz0123456789"}`
 	expected := makeJSONEncodedFromText(t, []string{input}, nil)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{input}, nil),
-			NewFunctionTestInput(types.T_json.ToType(), []string{}, nil),
-		},
-		NewFunctionTestResult(types.T_json.ToType(), false, expected, nil), NewExplicitCast)
-	ok, info := tc.Run()
-	require.True(t, ok, info)
+	requireFunction(t, proc, NewExplicitCast,
+		NewFunctionTestResult(types.T_json.ToType(), false, expected, nil),
+		varcharCol(input),
+		NewFunctionTestInput(types.T_json.ToType(), []string{}, nil))
 }
 
 func mustCreateJSON(t *testing.T, value any) bytejson.ByteJson {
@@ -2438,26 +2235,23 @@ func mustCreateJSON(t *testing.T, value any) bytejson.ByteJson {
 
 func TestCastToJSONRejectsNonFiniteFloatAndSkipsInactiveRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	jsonType := types.T_json.ToType()
 
 	t.Run("non-finite float fails", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{math.Inf(1)}, nil),
-				NewFunctionTestInput(jsonType, []string{}, nil),
-			},
-			NewFunctionTestResult(jsonType, true, nil, nil), NewCast)
-		ok, info := tc.Run()
-		require.True(t, ok, info)
+		requireFunction(t, proc, NewCast, NewFunctionTestResult(jsonType, true, nil, nil),
+			inputColumn(types.T_float64, []float64{math.Inf(1)}),
+			NewFunctionTestInput(jsonType, []string{}, nil))
 	})
 
 	t.Run("inactive invalid JSON is not evaluated", func(t *testing.T) {
 		tc := NewFunctionTestCase(proc,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`1`, `not json`}, nil),
+				varcharCol(`1`, `not json`),
 				NewFunctionTestInput(jsonType, []string{}, nil),
 			},
 			NewFunctionTestResult(jsonType, false, nil, nil), NewCast)
+		defer tc.Free()
 		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
 		err := tc.fn(tc.parameters, tc.result, proc, tc.fnLength, &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}})
 		require.NoError(t, err)
@@ -2516,6 +2310,7 @@ func TestBitToJSONRestoresDeclaredWidth(t *testing.T) {
 // i.e. JSON strings lose their outer double-quotes (MySQL-compatible behavior).
 func TestCastJsonToVarchar(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	jsonTexts := []string{`"active"`, `42`, `true`, `null`, `[1,2,3]`, `{"k":"v"}`}
 	// After unquote: JSON strings lose outer quotes; other types keep their JSON text representation.
@@ -2524,14 +2319,9 @@ func TestCastJsonToVarchar(t *testing.T) {
 	encoded := makeJSONEncodedFromText(t, jsonTexts, nulls)
 
 	toType := types.New(types.T_varchar, 256, 0)
-	inputs := []FunctionTestInput{
+	requireFunction(t, proc, NewCast, NewFunctionTestResult(toType, false, expected, nulls),
 		NewFunctionTestInput(types.T_json.ToType(), encoded, nulls),
-		NewFunctionTestInput(toType, []string{}, []bool{}),
-	}
-	expect := NewFunctionTestResult(toType, false, expected, nulls)
-	fcTC := NewFunctionTestCase(proc, inputs, expect, NewCast)
-	succeed, info := fcTC.Run()
-	require.True(t, succeed, info)
+		NewFunctionTestInput(toType, []string{}, nil))
 }
 
 // emptySliceForCastTarget returns an empty slice of the right type for the second (target type) cast parameter.
@@ -2570,113 +2360,85 @@ func emptySliceForCastTarget(oid types.T) any {
 // paths added in the decimal-perf PR.
 func TestDecimal64ToDecimal128FastPaths(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Negative decimal64 value (sign extension matters).
 	neg100 := types.Decimal64(^uint64(99)) // -100
 
-	cases := []tcTemp{
-		{
-			info: "d64→d128 same-scale with nulls",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 18, 2),
-					[]types.Decimal64{100, 200, 300, 400},
-					[]bool{false, true, false, true}),
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 38, 2),
-					[]types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(
+	cases := []functionCase{
+		newFunctionCase("d64→d128 same-scale with nulls",
+			NewFunctionTestResult(
 				types.New(types.T_decimal128, 38, 2), false,
 				[]types.Decimal128{{B0_63: 100}, {}, {B0_63: 300}, {}},
 				[]bool{false, true, false, true}),
-		},
-		{
-			info: "d64→d128 same-scale negative values with nulls",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 18, 4),
-					[]types.Decimal64{neg100, 50},
-					[]bool{false, false}),
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 38, 4),
-					[]types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(
+			NewFunctionTestInput(
+				types.New(types.T_decimal64, 18, 2),
+				[]types.Decimal64{100, 200, 300, 400},
+				[]bool{false, true, false, true}),
+			NewFunctionTestInput(
+				types.New(types.T_decimal128, 38, 2),
+				[]types.Decimal128{}, nil)),
+		newFunctionCase("d64→d128 same-scale negative values with nulls",
+			NewFunctionTestResult(
 				types.New(types.T_decimal128, 38, 4), false,
 				[]types.Decimal128{{B0_63: ^uint64(99), B64_127: ^uint64(0)}, {B0_63: 50}},
 				nil),
-		},
-		{
-			info: "d64→d128 diff-scale no nulls",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 18, 2),
-					[]types.Decimal64{12345},
-					nil),
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 38, 4),
-					[]types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(
+			NewFunctionTestInput(types.New(types.T_decimal64, 18, 4), []types.Decimal64{neg100, 50}, nil),
+			NewFunctionTestInput(
+				types.New(types.T_decimal128, 38, 4),
+				[]types.Decimal128{}, nil)),
+		newFunctionCase("d64→d128 diff-scale no nulls",
+			NewFunctionTestResult(
 				types.New(types.T_decimal128, 38, 4), false,
 				[]types.Decimal128{{B0_63: 1234500}},
 				nil),
-		},
-		{
-			info: "d64→d128 diff-scale with nulls",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 18, 2),
-					[]types.Decimal64{12345, 67890},
-					[]bool{true, false}),
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 38, 4),
-					[]types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(
+			NewFunctionTestInput(
+				types.New(types.T_decimal64, 18, 2),
+				[]types.Decimal64{12345},
+				nil),
+			NewFunctionTestInput(
+				types.New(types.T_decimal128, 38, 4),
+				[]types.Decimal128{}, nil)),
+		newFunctionCase("d64→d128 diff-scale with nulls",
+			NewFunctionTestResult(
 				types.New(types.T_decimal128, 38, 4), false,
 				[]types.Decimal128{{}, {B0_63: 6789000}},
 				[]bool{true, false}),
-		},
-		{
-			info: "d64→d128 narrowing width",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 18, 4),
-					[]types.Decimal64{123456789},
-					nil),
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 10, 4),
-					[]types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(
+			NewFunctionTestInput(
+				types.New(types.T_decimal64, 18, 2),
+				[]types.Decimal64{12345, 67890},
+				[]bool{true, false}),
+			NewFunctionTestInput(
+				types.New(types.T_decimal128, 38, 4),
+				[]types.Decimal128{}, nil)),
+		newFunctionCase("d64→d128 narrowing width",
+			NewFunctionTestResult(
 				types.New(types.T_decimal128, 10, 4), false,
 				[]types.Decimal128{{B0_63: 123456789}},
 				nil),
-		},
-		{
-			info: "d64→d128 narrowing width with nulls",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 18, 4),
-					[]types.Decimal64{123456789, 987654321},
-					[]bool{false, true}),
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 10, 4),
-					[]types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(
+			NewFunctionTestInput(
+				types.New(types.T_decimal64, 18, 4),
+				[]types.Decimal64{123456789},
+				nil),
+			NewFunctionTestInput(
+				types.New(types.T_decimal128, 10, 4),
+				[]types.Decimal128{}, nil)),
+		newFunctionCase("d64→d128 narrowing width with nulls",
+			NewFunctionTestResult(
 				types.New(types.T_decimal128, 10, 4), false,
 				[]types.Decimal128{{B0_63: 123456789}, {}},
 				[]bool{false, true}),
-		},
+			NewFunctionTestInput(
+				types.New(types.T_decimal64, 18, 4),
+				[]types.Decimal64{123456789, 987654321},
+				[]bool{false, true}),
+			NewFunctionTestInput(
+				types.New(types.T_decimal128, 10, 4),
+				[]types.Decimal128{}, nil)),
 	}
 
 	for _, tc := range cases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		tc.check(t, proc, NewCast)
 	}
 }
 

@@ -15,6 +15,7 @@
 package function
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -45,20 +46,91 @@ func (fc *FunctionTestCase) RunAndFree() (bool, string) {
 	return fc.Run()
 }
 
-func runFunctionCases(t *testing.T, fn fEvalFn, cases []tcTemp) {
+type functionCase struct {
+	info   string
+	inputs []FunctionTestInput
+	expect FunctionTestResult
+}
+
+func newFunctionCase(name string, want FunctionTestResult, inputs ...FunctionTestInput) functionCase {
+	return functionCase{info: name, inputs: inputs, expect: want}
+}
+
+// Column helpers take zero-based NULL row indexes. Keep parameterized types
+// (e.g. DECIMAL with a non-default scale) on the full constructors.
+func columnNulls(size int, rows []int) []bool {
+	if len(rows) == 0 {
+		return nil
+	}
+	mask := make([]bool, size)
+	for _, row := range rows {
+		mask[row] = true
+	}
+	return mask
+}
+
+func inputColumn[T any](oid types.T, values []T, nullRows ...int) FunctionTestInput {
+	return NewFunctionTestInput(oid.ToType(), values, columnNulls(len(values), nullRows))
+}
+
+func constColumn[T any](oid types.T, values []T, nullRows ...int) FunctionTestInput {
+	return NewFunctionTestConstInput(oid.ToType(), values, columnNulls(len(values), nullRows))
+}
+
+func constValue[T any](oid types.T, value T) FunctionTestInput {
+	return constColumn(oid, []T{value})
+}
+
+func wantColumn[T any](oid types.T, values []T, nullRows ...int) FunctionTestResult {
+	return NewFunctionTestResult(oid.ToType(), false, values, columnNulls(len(values), nullRows))
+}
+
+func varcharCol(values ...string) FunctionTestInput {
+	return inputColumn(types.T_varchar, values)
+}
+
+func geometryCol(values ...string) FunctionTestInput {
+	return inputColumn(types.T_geometry, values)
+}
+
+func int64Col(values ...int64) FunctionTestInput {
+	return inputColumn(types.T_int64, values)
+}
+
+func (tc functionCase) check(t *testing.T, proc *process.Process, fn fEvalFn) {
+	t.Helper()
+	fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, fn)
+	ok, info := fc.RunAndFree()
+	require.True(t, ok, "%s: %s", tc.info, info)
+}
+
+func requireFunction(t *testing.T, proc *process.Process, fn fEvalFn, want FunctionTestResult, inputs ...FunctionTestInput) {
+	t.Helper()
+	newFunctionCase(t.Name(), want, inputs...).check(t, proc, fn)
+}
+
+func requireFunctionError(t *testing.T, proc *process.Process, fn fEvalFn, oid types.T, inputs ...FunctionTestInput) error {
+	t.Helper()
+	fc := NewFunctionTestCase(proc, inputs, FunctionTestResult{typ: oid.ToType()}, fn)
+	defer fc.Free()
+	require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+	_, err := fc.DebugRun()
+	require.Error(t, err)
+	return err
+}
+
+func runFunctionCases(t *testing.T, fn fEvalFn, cases []functionCase) {
 	t.Helper()
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	for _, tc := range cases {
 		t.Run(tc.info, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, "%s", info)
+			tc.check(t, proc, fn)
 		})
 	}
 }
 
-func benchmarkFunctionCases(b *testing.B, fn fEvalFn, cases []tcTemp) {
+func benchmarkFunctionCases(b *testing.B, fn fEvalFn, cases []functionCase) {
 	proc := testutil.NewProcess(b)
 	defer proc.Free()
 	for _, tc := range cases {
@@ -100,12 +172,29 @@ func TestFunctionTestCaseChecksEveryRow(t *testing.T) {
 		{"short expectation", []int64{7}, nil, "expected vector length 1 differs from input length 2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			before := proc.Mp().CurrNB()
 			fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(tp, false, tc.want, tc.nulls), plusFn)
 			ok, info := fc.RunAndFree()
-			require.Equal(t, tc.failure == "", ok, info)
+			require.Equal(t, before, proc.Mp().CurrNB(), "fixture must release its vectors even when comparison fails")
+			require.Equal(t, tc.failure == "", ok, "%s", info)
 			if !ok {
 				require.Contains(t, info, tc.failure)
 			}
 		})
 	}
+
+	t.Run("error after writing matching rows", func(t *testing.T) {
+		fn := func(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, n int, sel *FunctionSelectList) error {
+			if err := plusFn(args, result, proc, n, sel); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
+		before := proc.Mp().CurrNB()
+		fc := NewFunctionTestCase(proc, inputs, wantColumn(types.T_int64, []int64{7, 8}), fn)
+		ok, info := fc.RunAndFree()
+		require.False(t, ok)
+		require.Contains(t, info, context.Canceled.Error())
+		require.Equal(t, before, proc.Mp().CurrNB())
+	})
 }

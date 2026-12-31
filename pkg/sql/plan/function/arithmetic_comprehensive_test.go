@@ -24,63 +24,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func arithmeticCase[T types.Ints | types.UInts | types.Floats](name string, oid types.T, left, right, want []T) tcTemp {
+func arithmeticCase[T types.Ints | types.UInts | types.Floats](name string, oid types.T, left, right, want []T) functionCase {
 	typ := oid.ToType()
-	return tcTemp{
-		info: name,
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(typ, left, nil),
-			NewFunctionTestInput(typ, right, nil),
-		},
-		expect: NewFunctionTestResult(typ, false, want, nil),
-	}
+	return newFunctionCase(name, NewFunctionTestResult(typ, false, want, nil),
+		NewFunctionTestInput(typ, left, nil),
+		NewFunctionTestInput(typ, right, nil))
 }
 
 // Test_PlusFn_DecimalZero tests decimal addition with zero values
 // This test catches the bug where decimal + 0.00 incorrectly returns NULL
 func Test_PlusFn_DecimalZero(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// Test decimal64 + zero - use simple values
-	{
-		tc := tcTemp{
-			info: "select 1 + 0 (decimal64)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{1}, []bool{false}),
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal64.ToType(), false,
-				[]types.Decimal64{1}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test zero + decimal64
-	{
-		tc := tcTemp{
-			info: "select 0 + 1 (decimal64)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{0}, []bool{false}),
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal64.ToType(), false,
-				[]types.Decimal64{1}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, plusFn, []functionCase{
+		newFunctionCase("select 1 + 0 (decimal64)",
+			wantColumn(types.T_decimal64, []types.Decimal64{1}),
+			inputColumn(types.T_decimal64, []types.Decimal64{1}),
+			inputColumn(types.T_decimal64, []types.Decimal64{0})),
+		newFunctionCase("select 0 + 1 (decimal64)",
+			wantColumn(types.T_decimal64, []types.Decimal64{1}),
+			inputColumn(types.T_decimal64, []types.Decimal64{0}),
+			inputColumn(types.T_decimal64, []types.Decimal64{1})),
+	})
 }
 
 // Test_MinusFn_DecimalZero tests decimal subtraction with zero values
 func Test_MinusFn_DecimalZero(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Test decimal64 - zero
 	{
@@ -88,20 +57,10 @@ func Test_MinusFn_DecimalZero(t *testing.T) {
 		d2, _ := types.Decimal64FromFloat64(0.00, 18, 2)
 		expected, _ := types.Decimal64FromFloat64(0.01, 18, 2)
 
-		tc := tcTemp{
-			info: "select 0.01 - 0.00 (decimal64)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{d1}, []bool{false}),
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{d2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal64.ToType(), false,
-				[]types.Decimal64{expected}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, minusFn,
+			wantColumn(types.T_decimal64, []types.Decimal64{expected}),
+			inputColumn(types.T_decimal64, []types.Decimal64{d1}),
+			inputColumn(types.T_decimal64, []types.Decimal64{d2}))
 	}
 }
 
@@ -119,26 +78,22 @@ func Test_Decimal128ScaleOverflow(t *testing.T) {
 // Test_DivFn_DecimalZero tests that division by zero still returns NULL
 func Test_DivFn_DecimalZero(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Test decimal64 / zero should return NULL
 	{
 		d1, _ := types.Decimal64FromFloat64(1.0, 18, 1)
 		d2, _ := types.Decimal64FromFloat64(0.0, 18, 1)
 
-		tc := tcTemp{
+		tc := functionCase{
 			info: "select 1.0 / 0.0 should return NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{d1}, []bool{false}),
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{d2}, []bool{false}),
+				inputColumn(types.T_decimal64, []types.Decimal64{d1}),
+				inputColumn(types.T_decimal64, []types.Decimal64{d2}),
 			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{{B0_63: 0, B64_127: 0}}, []bool{true}), // NULL result
+			expect: wantColumn(types.T_decimal128, []types.Decimal128{{B0_63: 0, B64_127: 0}}, 0), // NULL result
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, divFn)
 	}
 }
 
@@ -146,45 +101,24 @@ func Test_DivFn_DecimalZero(t *testing.T) {
 // This fixes the bug where multiplication by zero incorrectly returned null
 func Test_Decimal64_Multiply_Zero(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Test: decimal64 * 0 should return 0, not null
 	{
 		zero, _ := types.ParseDecimal128("0", 38, 12)
-		tc := tcTemp{
-			info: "select decimal64_col * 0 (should return 0, not null)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{1000, 500, 0, 250}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{0, 0, 0, 0}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{zero, zero, zero, zero},
-				[]bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, multiFn,
+			wantColumn(types.T_decimal128, []types.Decimal128{zero, zero, zero, zero}),
+			inputColumn(types.T_decimal64, []types.Decimal64{1000, 500, 0, 250}),
+			inputColumn(types.T_decimal64, []types.Decimal64{0, 0, 0, 0}))
 	}
 
 	// Test: 0 * decimal64 should return 0, not null
 	{
 		zero, _ := types.ParseDecimal128("0", 38, 12)
-		tc := tcTemp{
-			info: "select 0 * decimal64_col (should return 0, not null)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{0, 0, 0, 0}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{1000, 500, 250, 0}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{zero, zero, zero, zero},
-				[]bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, multiFn,
+			wantColumn(types.T_decimal128, []types.Decimal128{zero, zero, zero, zero}),
+			inputColumn(types.T_decimal64, []types.Decimal64{0, 0, 0, 0}),
+			inputColumn(types.T_decimal64, []types.Decimal64{1000, 500, 250, 0}))
 	}
 
 	// Test: decimal64 * decimal64 where one is zero
@@ -192,21 +126,10 @@ func Test_Decimal64_Multiply_Zero(t *testing.T) {
 		val1, _ := types.ParseDecimal64("2.00", 10, 2)
 		val2, _ := types.ParseDecimal64("0.00", 10, 2)
 		zero, _ := types.ParseDecimal128("0", 38, 12)
-		tc := tcTemp{
-			info: "select 2.00 * 0.00 (should return 0, not null)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{val1}, []bool{false}),
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{val2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{zero},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, multiFn,
+			wantColumn(types.T_decimal128, []types.Decimal128{zero}),
+			inputColumn(types.T_decimal64, []types.Decimal64{val1}),
+			inputColumn(types.T_decimal64, []types.Decimal64{val2}))
 	}
 }
 
@@ -214,6 +137,7 @@ func Test_Decimal64_Multiply_Zero(t *testing.T) {
 // This fixes the bug where CASE returning decimal + float returned null
 func Test_Decimal_Plus_Float(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Test: decimal64 + float64 with original types (before type conversion)
 	{
@@ -222,21 +146,10 @@ func Test_Decimal_Plus_Float(t *testing.T) {
 		resultType.Width = 38
 		resultType.Scale = 18
 		result, _ := types.ParseDecimal128("2.00", 38, 18)
-		tc := tcTemp{
-			info: "select decimal64(2.00) + float64(0.0) with original types (should return 2.00, not null)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{val}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{0.0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(resultType, false,
-				[]types.Decimal128{result},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, plusFn,
+			NewFunctionTestResult(resultType, false, []types.Decimal128{result}, nil),
+			inputColumn(types.T_decimal64, []types.Decimal64{val}),
+			inputColumn(types.T_float64, []float64{0.0}))
 	}
 
 	// Test: float64 + decimal64 with original types (before type conversion)
@@ -246,21 +159,10 @@ func Test_Decimal_Plus_Float(t *testing.T) {
 		resultType.Width = 38
 		resultType.Scale = 18
 		result, _ := types.ParseDecimal128("2.00", 38, 18)
-		tc := tcTemp{
-			info: "select float64(0.0) + decimal64(2.00) with original types (should return 2.00, not null)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{0.0}, []bool{false}),
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{val}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(resultType, false,
-				[]types.Decimal128{result},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, plusFn,
+			NewFunctionTestResult(resultType, false, []types.Decimal128{result}, nil),
+			inputColumn(types.T_float64, []float64{0.0}),
+			inputColumn(types.T_decimal64, []types.Decimal64{val}))
 	}
 }
 
@@ -393,51 +295,31 @@ func TestCaseWhenStringComparison(t *testing.T) {
 // Test_Decimal_Plus_Float_MySQL_Behavior tests that decimal + float follows MySQL behavior
 func Test_Decimal_Plus_Float_MySQL_Behavior(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Test: decimal64 + float64 should convert to float64 + float64 (MySQL behavior)
 	{
 		floatVal1 := 3728193.0 // decimal64 converted to float64
 		floatVal2 := 3.141593  // original float64
 
-		tc := tcTemp{
-			info: "decimal64 + float64 should convert to float64 (MySQL behavior)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{floatVal1}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{floatVal2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{3728196.141593}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, plusFn, wantColumn(types.T_float64, []float64{3728196.141593}),
+			inputColumn(types.T_float64, []float64{floatVal1}),
+			inputColumn(types.T_float64, []float64{floatVal2}))
 	}
 }
 
 // Test_Decimal_Plus_Float32_MySQL_Behavior tests that decimal + float32 also converts to float64
 func Test_Decimal_Plus_Float32_MySQL_Behavior(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Test: decimal64 + float32 should convert to float64 (MySQL behavior)
 	{
 		floatVal1 := 3728193.0         // decimal64 converted to float64
 		floatVal2 := float64(3.141593) // float32 converted to float64
 
-		tc := tcTemp{
-			info: "decimal64 + float32 should convert to float64 (MySQL behavior)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{floatVal1}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{floatVal2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{3728196.141593}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, plusFn, wantColumn(types.T_float64, []float64{3728196.141593}),
+			inputColumn(types.T_float64, []float64{floatVal1}),
+			inputColumn(types.T_float64, []float64{floatVal2}))
 	}
 }

@@ -15,17 +15,13 @@
 package function
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
-func initMoExplainPhyTestCase() []tcTemp {
+func initMoExplainPhyTestCase() []functionCase {
 	exec_plan_json := `{
   "steps" : [ {
     "graphData" : {
@@ -1059,60 +1055,22 @@ Scope 1 (Magic: Merge, mcpu: 1, Receiver: [0])
 	// whitespace in the source fixture.
 	explain_analyze_res = strings.ReplaceAll(explain_analyze_res, "␠", " ")
 
-	return []tcTemp{
-		{
-			info: "test mo_explain_phy normal",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{exec_plan_json},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"normal"},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{explain_normal_res},
-				[]bool{false}),
-		},
-		{
-			info: "test mo_explain_phy verbose",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{exec_plan_json},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"verbose"},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{explain_verbose_res},
-				[]bool{false}),
-		},
-		{
-			info: "test mo_explain_phy analyze",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{exec_plan_json},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"analyze"},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{explain_analyze_res},
-				[]bool{false}),
-		},
+	return []functionCase{
+		newFunctionCase("test mo_explain_phy normal",
+			wantColumn(types.T_varchar, []string{explain_normal_res}),
+			varcharCol(exec_plan_json),
+			varcharCol("normal")),
+		newFunctionCase("test mo_explain_phy verbose",
+			wantColumn(types.T_varchar, []string{explain_verbose_res}),
+			varcharCol(exec_plan_json),
+			varcharCol("verbose")),
+		newFunctionCase("test mo_explain_phy analyze",
+			wantColumn(types.T_varchar, []string{explain_analyze_res}),
+			varcharCol(exec_plan_json),
+			varcharCol("analyze")),
 	}
 }
 
 func Test_buildInM0ExplainPhy(t *testing.T) {
-	testCases := initMoExplainPhyTestCase()
-
-	// do the test work.
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, buildInM0ExplainPhy)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	runFunctionCases(t, buildInM0ExplainPhy, initMoExplainPhyTestCase())
 }
