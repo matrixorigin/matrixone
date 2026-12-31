@@ -1053,13 +1053,14 @@ func (exec *CDCTaskExecutor) UpdateDaemonTaskClaim(claim task.DaemonTask) {
 			if !checkpoint || !moerr.IsMoErrCode(err, moerr.ErrInvalidTask) {
 				return err
 			}
-			// PAUSE revokes new target effects before the runner drains readers.
-			// Only the identical daemon claim may finish writing its progress.
+			// A running claim can receive RESUME followed immediately by PAUSE.
+			// In either phase it may finish checkpointing completed work until
+			// the runner installs a replacement generation.
 			rows, queryErr := service.QueryDaemonTask(fenceCtx,
 				taskservice.WithTaskIDCond(taskservice.EQ, validationClaim.ID),
 				taskservice.WithTaskRunnerCond(taskservice.EQ, validationClaim.TaskRunner),
 				taskservice.WithLastRun(validationClaim.LastRun),
-				taskservice.WithTaskStatusCond(task.TaskStatus_PauseRequested))
+				taskservice.WithTaskStatusCond(task.TaskStatus_PauseRequested, task.TaskStatus_ResumeRequested))
 			if queryErr != nil {
 				return queryErr
 			}

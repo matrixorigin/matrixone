@@ -532,6 +532,8 @@ func TestPauseFlushesCommittedCDCProgress(t *testing.T) {
 		flush   bool
 	}{
 		{"orderly pause", task.TaskStatus_PauseRequested, claim.LastRun, true},
+		{"resume request before pause", task.TaskStatus_ResumeRequested, claim.LastRun, true},
+		{"replacement resuming", task.TaskStatus_ResumeRequested, claim.LastRun.Add(time.Microsecond), false},
 		{"replacement pausing", task.TaskStatus_PauseRequested, claim.LastRun.Add(time.Microsecond), false},
 		{"restart", task.TaskStatus_RestartRequested, claim.LastRun, false},
 	} {
