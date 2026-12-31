@@ -67,6 +67,11 @@ var (
 type unnestState struct {
 	param unnestParam
 
+	// Of the current input batch: the document is a constant NULL, and the path
+	// and the outer flag are constants.
+	docNull   bool
+	constArgs bool
+
 	// The path and the outer flag of the current row. path is pathStr parsed,
 	// and pathStr is a copy, because path refers to its bytes.
 	path       bytejson.Path
@@ -171,13 +176,19 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 		if outerVec.GetType().Oid != types.T_bool {
 			return moerr.NewInvalidInput(proc.Ctx, fmt.Sprintf("unnest: third argument must be bool, but got %s", outerVec.GetType().String()))
 		}
-	}
-	if u.batch == nil {
-		u.batch = tf.createResultBatch(proc.Mp())
+
+		u.docNull = jsonVec.IsConstNull()
+		u.constArgs = pathVec.IsConst() && outerVec.IsConst()
+		if u.batch == nil {
+			u.batch = tf.createResultBatch(proc.Mp())
+		}
 	}
 
-	if err = u.readPathAndOuter(tf.ctr.argVecs[1], tf.ctr.argVecs[2], nthRow); err != nil {
-		return err
+	// Every input batch starts at row 0 and brings its own arguments.
+	if nthRow == 0 || !u.constArgs {
+		if err = u.readPathAndOuter(tf.ctr.argVecs[1], tf.ctr.argVecs[2], nthRow); err != nil {
+			return err
+		}
 	}
 
 	u.called = false
@@ -188,7 +199,7 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 	}
 
 	// A NULL document has no rows, also when its path is NULL.
-	if jsonVec.IsNull(uint64(nthRow)) {
+	if u.docNull || jsonVec.GetNulls().Contains(uint64(nthRow)) {
 		return nil
 	}
 	if u.pathNull {
@@ -206,14 +217,8 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 	return err
 }
 
-// readPathAndOuter sets the path and the outer flag for nthRow. Every input
-// batch starts at row 0 and brings its own arguments, so constants are read
-// once per batch.
+// readPathAndOuter sets the path and the outer flag for nthRow.
 func (u *unnestState) readPathAndOuter(pathVec, outerVec *vector.Vector, nthRow int) error {
-	if nthRow > 0 && pathVec.IsConst() && outerVec.IsConst() {
-		return nil
-	}
-
 	u.pathNull = pathVec.IsNull(uint64(nthRow))
 	if !u.pathNull {
 		str := pathVec.UnsafeGetStringAt(nthRow)

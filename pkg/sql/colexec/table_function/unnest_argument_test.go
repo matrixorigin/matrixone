@@ -258,6 +258,7 @@ func BenchmarkUnnestStart(b *testing.B) {
 		{"one_row_batches", 1, `[1]`},
 		{"full_batches", 8192, `[1]`},
 		{"null_documents", 8192, nil},
+		{"one_null_document_batches", 1, nil},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
 			tf, state, proc := newUnnestTest(b)
