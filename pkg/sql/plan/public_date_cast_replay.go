@@ -62,7 +62,9 @@ func validatePublicDateCastReplay(ctx CompilerContext, def *plan.TableDef, sqlMo
 			continue
 		}
 		structured = true
-		if !canReplayBoundDateCasts(bindCtx, check.Check, check.OriginSql, sqlMode, nil) {
+		if !canReplayBoundDateCasts(bindCtx, check.Check, check.OriginSql, sqlMode, func(ast tree.Expr) (*plan.Expr, error) {
+			return rebindPublicDateCheck(bindCtx, def, ast)
+		}) {
 			return publicDateCastReplayError("CHECK constraint", publicCheckName(check.Name, i))
 		}
 	}
@@ -139,10 +141,60 @@ func canReplayBoundDateCasts(
 	if rebind == nil || expr == nil {
 		return false
 	}
-	// A generated assignment can contain both an implicit CAST.0 and a
-	// current explicit CAST.14. Require positional binding equivalence.
+	// CHECK comparisons and generated assignments can contain an implicit
+	// CAST.0 as well as a current explicit CAST.14 at another position.
 	candidate, err := rebind(ast)
 	return err == nil && sameTableDumpBoundExpression(expr, candidate)
+}
+
+func rebindPublicDateCheck(ctx context.Context, def *plan.TableDef, ast tree.Expr) (*plan.Expr, error) {
+	syntax := publicDateCheckSyntax{supported: true}
+	// Cluster definitions can omit an account column according to the caller
+	// and snapshot. This proof only uses a fixed public column layout.
+	if def.TableType == catalog.SystemClusterRel {
+		return nil, moerr.NewNotSupportedNoCtx("cluster CHECK replay")
+	}
+	if _, ok := ast.Accept(&syntax); !ok || !syntax.supported {
+		return nil, moerr.NewNotSupportedNoCtx("CHECK replay requires session-independent DATE comparisons")
+	}
+	scratch := plan.TableDef{Cols: make([]*plan.ColDef, 0, len(def.Cols))}
+	for _, col := range def.Cols {
+		if !col.Hidden && col.GetOriginCaseName() != catalog.Row_ID {
+			scratch.Cols = append(scratch.Cols, col)
+		}
+	}
+	bound, err := bindCanonicalCheckExpression(ctx, ctx, scratch.Cols, ast)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCheckExpr(ctx, &scratch, bound, -1); err != nil {
+		return nil, err
+	}
+	return castCheckResult(ctx, bound)
+}
+
+// Only rebind the comparison grammar whose types can be obtained from the
+// displayed declarations and literals, without a process or a session.
+type publicDateCheckSyntax struct {
+	supported bool
+}
+
+func (s *publicDateCheckSyntax) Enter(expr tree.Expr) (tree.Expr, bool) {
+	switch node := expr.(type) {
+	case *tree.ComparisonExpr:
+		s.supported = s.supported && (node.Op <= tree.NOT_EQUAL || node.Op == tree.NULL_SAFE_EQUAL)
+	case *tree.CastExpr:
+		s.supported = s.supported && isPublicDateCast(node)
+	case *tree.UnresolvedName, *tree.NumVal, *tree.ParenExpr,
+		*tree.AndExpr, *tree.OrExpr, *tree.NotExpr, *tree.IsNullExpr, *tree.IsNotNullExpr:
+	default:
+		s.supported = false
+	}
+	return expr, !s.supported
+}
+
+func (s *publicDateCheckSyntax) Exit(expr tree.Expr) (tree.Expr, bool) {
+	return expr, s.supported
 }
 
 func legacyPublicDateCasts(expr *plan.Expr) (marked, unmarked bool) {
@@ -252,6 +304,14 @@ func canReplayDefaultDateCasts(ctx CompilerContext, def *plan.TableDef, col *pla
 	}
 	if !sensitive {
 		return true
+	}
+	// A non-NULL TIMESTAMP literal freezes the assigning session's time zone.
+	// Re-folding the source in the SHOW session cannot make its spelling
+	// portable to a CREATE in another session.
+	if lit := d.Expr.GetLit(); lit != nil && !lit.GetIsnull() {
+		if _, frozen := lit.GetValue().(*plan.Literal_Timestampval); frozen {
+			return false
+		}
 	}
 	if isTextDateCast(source, function.CompactDateCastOverload) && d.Expr != nil && d.Expr.GetLit() != nil {
 		if text, ok := publicDefaultDateText(source.GetF().Args[0]); ok {

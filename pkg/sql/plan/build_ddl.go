@@ -5362,16 +5362,6 @@ func bindCheckDef(
 			}
 		}
 	}
-	colNames := make([]string, 0, len(tableDef.Cols))
-	colTypes := make([]plan.Type, 0, len(tableDef.Cols))
-	for _, col := range tableDef.Cols {
-		if col.Name == catalog.Row_ID {
-			continue
-		}
-		colNames = append(colNames, col.Name)
-		colTypes = append(colTypes, col.Typ)
-	}
-
 	originSQL := formatCheckConstraintExpr(astExpr)
 	canonicalStmt, err := parsers.ParseOne(
 		binding,
@@ -5396,35 +5386,8 @@ func bindCheckDef(
 	if legacy, explicit := function.PersistedRadixBinding(binding); explicit {
 		bindCtx = function.WithPersistedRadixBinding(bindCtx, legacy)
 	}
-	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
-	binder.enableCanonicalNameConstValueCast()
-	if !tableDumpEnumSetOrdinalBinding(binding) {
-		binder.enableDisplayMySQLSpecialTypes()
-	}
-	checkExpr, err := binder.bindPersistedExpr(canonicalClause.Exprs[0].Expr, 0, true)
+	checkExpr, err := bindCanonicalCheckExpression(binding, bindCtx, tableDef.Cols, canonicalClause.Exprs[0].Expr)
 	if err != nil {
-		return err
-	}
-	// Explicit Boolean casts evaluate ENUM/SET storage truth in both session
-	// modes, never the displayed label text; only the opt-in path synthesizes
-	// the wrappers this recovery recognizes, so a raw-era table-dump binding and
-	// every no-opt-in binder pass through unchanged.
-	if binder.displayMySQLSpecialTypes {
-		var walkErr error
-		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(binding, checkExpr)
-		if walkErr != nil {
-			return walkErr
-		}
-	}
-	// A bare ENUM/SET column as the CHECK root keeps its raw storage reference:
-	// CHECK(e)/CHECK(s) evaluates the same MySQL numeric truth on the stored
-	// ordinal/bitmap the raw reference always carried, and the persisted
-	// expression for that root stays identical to the markerless form,
-	// including a SET member list.
-	if raw, unwrapped := bareColumnDisplayRootToStorageRef(canonicalClause.Exprs[0].Expr, checkExpr, colNames, colTypes); unwrapped {
-		checkExpr = raw
-	}
-	if err = preservePersistedFormatCompatibility(binding, checkExpr); err != nil {
 		return err
 	}
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(binding, ctx.GetProcess(), checkExpr); err != nil {
@@ -5436,15 +5399,9 @@ func bindCheckDef(
 	if err = validateCheckExpr(binding, tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
-	if checkExpr.Typ.Id != int32(types.T_bool) {
-		checkExpr, err = makePlan2CastExpr(
-			binding,
-			checkExpr,
-			plan.Type{Id: int32(types.T_bool)},
-		)
-		if err != nil {
-			return err
-		}
+	checkExpr, err = castCheckResult(binding, checkExpr)
+	if err != nil {
+		return err
 	}
 	if name == "" {
 		name = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
@@ -5464,6 +5421,61 @@ func bindCheckDef(
 		GeneratedNameOrdinal: generatedOrdinal,
 	})
 	return nil
+}
+
+// bindCanonicalCheckExpression binds an already canonical CHECK expression
+// from column declarations alone. Authoring policy and publication remain
+// the caller's responsibility.
+func bindCanonicalCheckExpression(binding, bindCtx context.Context, cols []*ColDef, ast tree.Expr) (*plan.Expr, error) {
+	colNames := make([]string, 0, len(cols))
+	colTypes := make([]plan.Type, 0, len(cols))
+	for _, col := range cols {
+		if col.Name == catalog.Row_ID {
+			continue
+		}
+		colNames = append(colNames, col.Name)
+		colTypes = append(colTypes, col.Typ)
+	}
+
+	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
+	binder.enableCanonicalNameConstValueCast()
+	if !tableDumpEnumSetOrdinalBinding(binding) {
+		binder.enableDisplayMySQLSpecialTypes()
+	}
+	checkExpr, err := binder.bindPersistedExpr(ast, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	// Explicit Boolean casts evaluate ENUM/SET storage truth in both session
+	// modes, never the displayed label text; only the opt-in path synthesizes
+	// the wrappers this recovery recognizes, so a raw-era table-dump binding and
+	// every no-opt-in binder pass through unchanged.
+	if binder.displayMySQLSpecialTypes {
+		var walkErr error
+		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(binding, checkExpr)
+		if walkErr != nil {
+			return nil, walkErr
+		}
+	}
+	// A bare ENUM/SET column as the CHECK root keeps its raw storage reference:
+	// CHECK(e)/CHECK(s) evaluates the same MySQL numeric truth on the stored
+	// ordinal/bitmap the raw reference always carried, and the persisted
+	// expression for that root stays identical to the markerless form,
+	// including a SET member list.
+	if raw, unwrapped := bareColumnDisplayRootToStorageRef(ast, checkExpr, colNames, colTypes); unwrapped {
+		checkExpr = raw
+	}
+	if err = preservePersistedFormatCompatibility(binding, checkExpr); err != nil {
+		return nil, err
+	}
+	return checkExpr, nil
+}
+
+func castCheckResult(ctx context.Context, expr *plan.Expr) (*plan.Expr, error) {
+	if expr.Typ.Id == int32(types.T_bool) {
+		return expr, nil
+	}
+	return makePlan2CastExpr(ctx, expr, plan.Type{Id: int32(types.T_bool)})
 }
 
 // bareColumnDisplayRootToStorageRef reverses the display wrapper binding adds
