@@ -271,9 +271,16 @@ func constructCreateTableSQLWithAutoIncrement(
 		display string
 		rewrite string
 	}, 0)
+	catalogCtx := context.Background()
+	if ctx != nil {
+		catalogCtx = ctx.GetContext()
+	}
 	var checkDefs []string
 	if includeChecks {
-		checkDefs = constructCheckDefs(tableDef, legacySchemaHash)
+		checkDefs, err = constructCheckDefs(catalogCtx, tableDef, legacySchemaHash, inheritGenerated)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	var mongoEnvelope sqlmongodb.CreateSQLEnvelope
 	mongoColumns := make(map[string]sqlmongodb.ColumnMapping)
@@ -311,10 +318,6 @@ func constructCreateTableSQLWithAutoIncrement(
 		createStr = fmt.Sprintf("CREATE TABLE %s (", dbTblName)
 	}
 
-	catalogCtx := context.Background()
-	if ctx != nil {
-		catalogCtx = ctx.GetContext()
-	}
 	restoreSkeleton := inheritGenerated && catalogCtx.Value(restoreTableMetadataKey{}) != nil
 	rowCount := 0
 	var pkDefs []string
@@ -418,6 +421,12 @@ func constructCreateTableSQLWithAutoIncrement(
 				generatedSQL = "NULL"
 			} else if !legacySchemaHash {
 				generatedSQL, verified = generatedColumnOrigin(catalogCtx, col, tableDef.Cols)
+				if !inheritGenerated {
+					generatedSQL, err = standaloneSchemaExprSQL(catalogCtx, tableDef, col, col.GeneratedCol.Expr, generatedSQL)
+					if err != nil {
+						return "", nil, err
+					}
+				}
 				if inheritGenerated && !verified {
 					generatedSQL = "NULL"
 				} else {
@@ -1208,12 +1217,55 @@ func extractTopLevelCheckDefs(tableDef *plan.TableDef) []string {
 	return checks
 }
 
-func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string {
+// Standalone CREATE has no saved binding. For generated columns and CHECKs,
+// make the released JSON-to-text comparison explicit only if the original
+// spelling no longer binds to the stored expression.
+func standaloneSchemaExprSQL(ctx context.Context, table *TableDef, col *ColDef, saved *Expr, origin string) (string, error) {
+	// Hold unrelated catalog bindings (e.g. the JSON CAST overload) fixed
+	// when checking that the new comparison rule reproduces the saved plan.
+	ctx, casts := schemaExprBindings(ctx, saved)
+	if len(casts) == 0 {
+		return origin, nil
+	}
+	matches := func(sql string) bool {
+		if col == nil {
+			check, err := bindCheckExpr(ctx, table, sql, -1)
+			return err == nil && generatedOriginExprEqual(ctx, saved, check)
+		}
+		gen, err := bindGeneratedColumnOrigin(ctx, sql, col, table.Cols, col.GeneratedCol.IsStored)
+		return err == nil && generatedOriginExprEqual(ctx, saved, gen.Expr)
+	}
+	if matches(origin) {
+		return origin, nil
+	}
+	stmt, err := mysql.ParseOne(ctx, "select "+origin, 1)
+	if err != nil {
+		return "", err
+	}
+	defer stmt.Free()
+	ast := schemaSelectExpr(stmt)
+	if ast == nil {
+		return "", moerr.NewInvalidInput(ctx, "invalid schema expression")
+	}
+	ast = schemaExprRecovery{jsonTextCasts: casts}.rewrite(ast, saved)
+	var sql string
+	if col == nil {
+		sql = formatCheckConstraintExpr(ast, tree.WithReplayableComparisonOps())
+	} else {
+		sql = formatReplayableGeneratedColumnExpr(ast)
+	}
+	if !matches(sql) {
+		return "", moerr.NewInvalidInputf(ctx, "cannot preserve JSON comparison in table %s", table.Name)
+	}
+	return sql, nil
+}
+
+func constructCheckDefs(ctx context.Context, tableDef *plan.TableDef, legacySchemaHash, inherit bool) ([]string, error) {
 	if tableDef == nil || tableDef.TableType == catalog.SystemExternalRel {
-		return nil
+		return nil, nil
 	}
 	if len(tableDef.Checks) == 0 {
-		return extractTopLevelCheckDefs(tableDef)
+		return extractTopLevelCheckDefs(tableDef), nil
 	}
 
 	checks := make([]string, 0, len(tableDef.Checks))
@@ -1221,20 +1273,26 @@ func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string
 		if check == nil || check.OriginSql == "" {
 			continue
 		}
-		name := sqlquote.Ident(check.Name)
+		name, origin := sqlquote.Ident(check.Name), check.OriginSql
 		if legacySchemaHash {
 			name = "`" + formatStr(check.Name) + "`"
+		} else if !inherit {
+			var err error
+			origin, err = standaloneSchemaExprSQL(ctx, tableDef, nil, check.Check, origin)
+			if err != nil {
+				return nil, err
+			}
 		}
-		clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, check.OriginSql)
+		clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, origin)
 		if !tableDef.CheckEnforced(check.Name) {
 			clause += " NOT ENFORCED"
 		}
 		checks = append(checks, clause)
 	}
 	if len(checks) == 0 {
-		return extractTopLevelCheckDefs(tableDef)
+		return extractTopLevelCheckDefs(tableDef), nil
 	}
-	return checks
+	return checks, nil
 }
 
 // SHOW CREATE, LIKE and ALTER COPY all replay this clause. A count alone

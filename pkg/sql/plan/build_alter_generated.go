@@ -327,11 +327,11 @@ func generatedColumnOriginNames(ctx context.Context, expr *Expr, cols []*ColDef)
 func generatedColumnOriginCandidateWithNames(ctx context.Context, col *ColDef, cols []*ColDef, names map[string]string, verifySource, preserveParseableFallback bool) (string, bool) {
 	gen := col.GeneratedCol
 	origin := gen.OriginString
-	ctx = schemaExprRebindContext(ctx, gen.Expr)
 	hasLegacyRegMatch := strings.Contains(sqlcompat.ToLower(origin), "reg_match")
 	if len(names) == 0 && !verifySource && !hasLegacyRegMatch {
 		return origin, true
 	}
+	ctx = schemaExprRebindContext(ctx, gen.Expr)
 	matches := func(sql string) bool {
 		bound, err := bindGeneratedColumnOrigin(ctx, sql, col, cols, gen.IsStored)
 		return err == nil && generatedOriginExprEqual(ctx, gen.Expr, bound.Expr)
@@ -369,7 +369,7 @@ func generatedColumnOriginCandidateWithNames(ctx context.Context, col *ColDef, c
 		defer stmt.Free()
 		if literals {
 			attr := extractGeneratedAttr(spec)
-			attr.Expr = recoverGeneratedKeywordLiterals(attr.Expr, gen.Expr, cols)
+			attr.Expr = schemaExprRecovery{cols: cols}.rewrite(attr.Expr, gen.Expr)
 			if recovered := formatReplayableGeneratedColumnExpr(attr.Expr); matches(recovered) {
 				return recovered, true, nil
 			}
@@ -594,12 +594,26 @@ func generatedKeywordSyntax(word string, prev, next int) bool {
 	return false
 }
 
+type schemaExprRecovery struct {
+	cols          []*ColDef
+	jsonTextCasts map[*Expr]bool
+}
+
 // Walk the SQL AST and the stored plan together. A lowering that duplicates
 // an operand (such as IFNULL) supplies one authoritative copy for that AST
 // child. The rebound comparison checks the entire lowering afterwards.
-func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef) tree.Expr {
+func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 	if ast == nil || bound == nil {
 		return ast
+	}
+	if r.jsonTextCasts[bound] {
+		cast, ok := unwrapParenExpr(ast).(*tree.CastExpr)
+		if !ok || cast.Type.(*tree.T).InternalType.Family != tree.StringFamily {
+			target := *tree.TYPE_VARCHAR
+			target.InternalType.FamilyString = "varchar"
+			target.InternalType.DisplayWith = bound.Typ.Width
+			return tree.NewCastExpr(r.rewrite(ast, bound.GetF().Args[0]), &target)
+		}
 	}
 	for {
 		fn := bound.GetF()
@@ -616,19 +630,17 @@ func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef)
 	}
 	if literal, ok := ast.(*tree.NumVal); ok {
 		ref := bound.GetCol()
-		if ref == nil || ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(cols) {
+		if ref == nil || ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(r.cols) {
 			return ast
 		}
-		name := cols[ref.ColPos].GetOriginCaseName()
+		name := r.cols[ref.ColPos].GetOriginCaseName()
 		if (literal.ValType == tree.P_null && SameColumnName(name, "null")) ||
 			(literal.ValType == tree.P_bool && SameColumnName(name, literal.String())) {
 			return tree.NewUnresolvedColName(name)
 		}
 		return ast
 	}
-	walk := func(expr tree.Expr, plan *Expr) tree.Expr {
-		return recoverGeneratedKeywordLiterals(expr, plan, cols)
-	}
+	walk := r.rewrite
 	args := bound.GetF().GetArgs()
 	pair := func(left, right *tree.Expr) {
 		if len(args) == 2 {
@@ -668,11 +680,17 @@ func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef)
 			node.Exprs[0], node.Exprs[1] = walk(node.Exprs[0], args[2]), walk(node.Exprs[1], args[1])
 		case name == "nullif" && len(node.Exprs) == 2 && len(args) == 3:
 			if cmp := args[0].GetF().GetArgs(); len(cmp) == 2 {
+				if r.jsonTextCasts[cmp[0]] || r.jsonTextCasts[cmp[1]] {
+					// Only the comparison sees the cast. NULLIF returns the original operand.
+					cond := tree.NewComparisonExpr(tree.EQUAL, walk(node.Exprs[0], cmp[0]), walk(node.Exprs[1], cmp[1]))
+					null := tree.NewNumVal("", "", false, tree.P_null)
+					return tree.NewCaseExpr(nil, []*tree.When{tree.NewWhen(cond, null)}, node.Exprs[0])
+				}
 				node.Exprs[0], node.Exprs[1] = walk(node.Exprs[0], args[2]), walk(node.Exprs[1], cmp[1])
 			}
 		case (name == "date_add" || name == "date_sub") && len(node.Exprs) == 2 && len(args) == 3:
 			node.Exprs[0] = walk(node.Exprs[0], args[0])
-			recoverGeneratedInterval(node.Exprs[1], args[1], cols)
+			r.rewriteInterval(node.Exprs[1], args[1])
 		default:
 			walkList(node.Exprs, args)
 		}
@@ -680,13 +698,18 @@ func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef)
 		if len(args) == 3 && (bound.GetF().GetFunc().GetObjName() == "date_add" ||
 			bound.GetF().GetFunc().GetObjName() == "date_sub") {
 			node.Left = walk(node.Left, args[0])
-			recoverGeneratedInterval(node.Right, args[1], cols)
+			r.rewriteInterval(node.Right, args[1])
 		} else {
 			pair(&node.Left, &node.Right)
 		}
 	case *tree.UnaryExpr:
 		unary(&node.Expr)
 	case *tree.ComparisonExpr:
+		if tuple, ok := unwrapParenExpr(node.Right).(*tree.Tuple); ok && len(r.jsonTextCasts) != 0 {
+			if expanded := r.expandComparisons(node, tuple, bound); expanded != nil {
+				return expanded
+			}
+		}
 		cmp := bound.GetF()
 		if cmp.GetFunc().GetObjName() == "not" && len(args) == 1 {
 			cmp = args[0].GetF()
@@ -764,9 +787,84 @@ func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef)
 	return ast
 }
 
-func recoverGeneratedInterval(ast tree.Expr, amount *Expr, cols []*ColDef) {
+// A row comparison or IN list can bind as a tree of scalar comparisons.
+// Recreate its grouping and cast each operand where it was used. Casting
+// the IN probe instead would allow the binder to pack a different list.
+func (r schemaExprRecovery) expandComparisons(node *tree.ComparisonExpr, right *tree.Tuple, bound *Expr) tree.Expr {
+	lhs, rhs := tree.Exprs{node.Left}, right.Exprs
+	list := node.Op == tree.IN || node.Op == tree.NOT_IN
+	if row, ok := unwrapParenExpr(node.Left).(*tree.Tuple); ok {
+		lhs = row.Exprs
+		if list {
+			// Tuple IN binds one row at a time, in column order.
+			rhs = nil
+			for _, item := range right.Exprs {
+				candidate, ok := unwrapParenExpr(item).(*tree.Tuple)
+				if !ok || len(candidate.Exprs) != len(lhs) {
+					return nil
+				}
+				rhs = append(rhs, candidate.Exprs...)
+			}
+		}
+	} else if !list {
+		return nil
+	}
+	if len(lhs) == 0 {
+		return nil
+	}
+	var i int
+	var changed bool
+	var expand func(*Expr) tree.Expr
+	expand = func(expr *Expr) tree.Expr {
+		fn := expr.GetF()
+		op, args := fn.GetFunc().GetObjName(), fn.GetArgs()
+		if op == "not" && len(args) == 1 {
+			if child := expand(args[0]); child != nil {
+				return tree.NewNotExpr(tree.NewParentExpr(child))
+			}
+			return nil
+		}
+		if len(args) != 2 {
+			return nil
+		}
+		if op == "and" || op == "or" {
+			a, b := expand(args[0]), expand(args[1])
+			if a == nil || b == nil {
+				return nil
+			}
+			if op == "and" {
+				return tree.NewAndExpr(a, b)
+			}
+			return tree.NewOrExpr(a, b)
+		}
+		if i >= len(rhs) {
+			return nil
+		}
+		a, b := lhs[i%len(lhs)], rhs[i]
+		i++
+		var cmp tree.ComparisonOp
+		switch op {
+		case "=":
+			cmp = tree.EQUAL
+		case "!=", "<>":
+			cmp = tree.NOT_EQUAL
+		case "<=>":
+			cmp = tree.NULL_SAFE_EQUAL
+		default:
+			return nil
+		}
+		changed = changed || r.jsonTextCasts[args[0]] || r.jsonTextCasts[args[1]]
+		return tree.NewComparisonExpr(cmp, r.rewrite(a, args[0]), r.rewrite(b, args[1]))
+	}
+	if ast := expand(bound); changed && ast != nil && i == len(rhs) {
+		return tree.NewParentExpr(ast)
+	}
+	return nil
+}
+
+func (r schemaExprRecovery) rewriteInterval(ast tree.Expr, amount *Expr) {
 	if node, ok := ast.(*tree.FuncExpr); ok && node.FuncName != nil && node.FuncName.Compare() == "interval" && len(node.Exprs) == 2 {
-		node.Exprs[0] = recoverGeneratedKeywordLiterals(node.Exprs[0], amount, cols)
+		node.Exprs[0] = r.rewrite(node.Exprs[0], amount)
 	}
 }
 
@@ -784,6 +882,11 @@ func generatedOriginExprEqual(ctx context.Context, stored, bound *Expr) bool {
 			node.Typ.CollationCoercibilitySet = false
 			if ref := node.GetCol(); ref != nil {
 				ref.Name = ""
+			}
+			// NOT IN uses != internally. Parsing the equivalent scalar
+			// comparison produces <> with the same function and overload ID.
+			if fn := node.GetF().GetFunc(); fn.GetObjName() == "!=" {
+				fn.ObjName = "<>"
 			}
 			return nil
 		})

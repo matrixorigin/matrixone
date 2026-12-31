@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"encoding/hex"
 	"testing"
 
@@ -198,6 +199,15 @@ func TestAlterModifyPreservesSchemaJSONCastOverloads(t *testing.T) {
 	}
 }
 
+func releasedJSONStringEquality(t *testing.T) []byte {
+	t.Helper()
+	// mo_columns.attr_generated from the v4.2.9 binary for (doc->'$.a') = '1'.
+	// The released comparison casts JSON to VARCHAR and keeps the text literal.
+	data, err := hex.DecodeString("0a7b0a02080a3a750a0342013d125f0a06083d20ffff033a550a0d2080808080d00242046361737412380a02083e3a320a152080808080c01f420c6a736f6e5f6578747261637412080a02083e2a021001120f0a06083d1001200312055a03242e61120a0a06083d20ffff035a00120d0a06083d1001200112035a0131122228286a736f6e5f6578747261637428646f632c2027242e61272929203d20273127291801")
+	require.NoError(t, err)
+	return data
+}
+
 func TestReleasedJSONStringEqualityDeclaration(t *testing.T) {
 	ctx := t.Context()
 	const sql = "create table jh (id int primary key, doc json, g bool as ((doc->'$.a') = '1') stored) partition by hash(id) partitions 2"
@@ -208,16 +218,12 @@ func TestReleasedJSONStringEqualityDeclaration(t *testing.T) {
 	defer stmt.Free()
 	create := stmt.(*tree.CreateTable)
 
-	// mo_columns.attr_generated from the v4.2.9 binary for the DDL above.
-	// The released comparison casts JSON to VARCHAR and keeps the text literal.
-	data, err := hex.DecodeString("0a7b0a02080a3a750a0342013d125f0a06083d20ffff033a550a0d2080808080d00242046361737412380a02083e3a320a152080808080c01f420c6a736f6e5f6578747261637412080a02083e2a021001120f0a06083d1001200312055a03242e61120a0a06083d20ffff035a00120d0a06083d1001200112035a0131122228286a736f6e5f6578747261637428646f632c2027242e61272929203d20273127291801")
-	require.NoError(t, err)
 	for _, released := range []bool{false, true} {
 		table := DeepCopyTableDef(source, true)
 		gen := FindColumn(table.Cols, "g").GeneratedCol
 		if released {
 			gen.Reset()
-			require.NoError(t, gen.Unmarshal(data))
+			require.NoError(t, gen.Unmarshal(releasedJSONStringEquality(t)))
 			require.NotNil(t, catalogImplicitCast(gen.Expr.GetF().Args[0]))
 		} else {
 			require.Equal(t, function.JSONStringScalarName, gen.Expr.GetF().Args[1].GetF().GetFunc().GetObjName())
@@ -239,5 +245,78 @@ func TestReleasedJSONStringEqualityDeclaration(t *testing.T) {
 		bad = DeepCopyTableDef(table, true)
 		FindColumn(bad.Cols, "g").GeneratedCol.Expr.GetF().Func.Obj = function.EncodeOverloadID(function.NOT_EQUAL, 0)
 		require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(ctx, bad, create), "cannot prove the saved declaration")
+	}
+}
+
+func TestShowCreateJSONStringEquality(t *testing.T) {
+	ctx := t.Context()
+	const sql = "create table j (id int primary key, doc json, g bool as ((doc->'$.a') = '1') stored, " +
+		"constraint c check (id < 0 or doc->'$.a' <> '2'))"
+	for _, released := range []bool{false, true} {
+		opt := NewMockOptimizer(false)
+		table, err := buildTestCreateTableStmt(opt, sql)
+		require.NoError(t, err)
+		gen := FindColumn(table.Cols, "g").GeneratedCol
+		check := table.Checks[0]
+		if released {
+			gen.Reset()
+			require.NoError(t, gen.Unmarshal(releasedJSONStringEquality(t)))
+			check.Check, err = bindCheckExpr(schemaExprRebindContext(ctx, gen.Expr), table, check.OriginSql, -1)
+			require.NoError(t, err)
+		}
+		before := DeepCopyTableDef(table, true)
+		ddl, stmt, err := constructShowCreateTableSQL(opt.CurrentContext(), table, nil)
+		require.NoError(t, err)
+		if stmt != nil {
+			stmt.Free()
+		}
+		// Execute the emitted text alone, without inherited expressions.
+		fresh, err := buildTestCreateTableStmt(NewMockOptimizer(false), ddl)
+		require.NoError(t, err)
+		require.True(t, generatedOriginExprEqual(ctx, gen.Expr, FindColumn(fresh.Cols, "g").GeneratedCol.Expr), ddl)
+		require.True(t, generatedOriginExprEqual(ctx, check.Check, fresh.Checks[0].Check), ddl)
+		require.True(t, proto.Equal(FindColumn(before.Cols, "g").GeneratedCol, gen))
+		require.True(t, proto.Equal(before.Checks[0], check))
+		if released {
+			require.Contains(t, ddl, "as varchar(65535)")
+			// Do not emit a declaration that disagrees with the saved literal.
+			gen.OriginString = "json_extract(doc, '$.a') = '2'"
+			_, _, err = constructShowCreateTableSQL(opt.CurrentContext(), table, nil)
+			require.ErrorContains(t, err, "cannot preserve JSON comparison")
+		} else {
+			require.NotContains(t, ddl, "cast(")
+		}
+	}
+}
+
+func TestShowCreateLoweredJSONComparisons(t *testing.T) {
+	ctx := t.Context()
+	opt := NewMockOptimizer(false)
+	table, err := buildTestCreateTableStmt(opt, "create table j (id int primary key, doc json, g bool as (id > 0) virtual)")
+	require.NoError(t, err)
+	col := FindColumn(table.Cols, "g")
+	legacy := context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
+	for _, expr := range []string{
+		"doc->'$.a' in ('1', '2', '3')",
+		"doc->'$.a' not in ('1')",
+		"(id,doc->'$.a') = (2,'1')",
+		"(doc->'$.a',id) not in (('1',1),('1',2))",
+		"nullif(doc->'$.a','1') is null",
+		"doc->'$.a'='1' or cast(doc as char)='2'",
+		"case when doc->'$.a'<=>'1' then true else false end",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			saved, err := bindGeneratedColumnOrigin(legacy, expr, col, table.Cols, false)
+			require.NoError(t, err)
+			col.GeneratedCol = saved
+			ddl, stmt, err := ConstructCreateTableSQL(opt.CurrentContext(), table, nil, false, nil)
+			require.NoError(t, err)
+			if stmt != nil {
+				stmt.Free()
+			}
+			fresh, err := buildTestCreateTableStmt(NewMockOptimizer(false), ddl)
+			require.NoError(t, err)
+			require.True(t, generatedOriginExprEqual(ctx, saved.Expr, FindColumn(fresh.Cols, "g").GeneratedCol.Expr), ddl)
+		})
 	}
 }

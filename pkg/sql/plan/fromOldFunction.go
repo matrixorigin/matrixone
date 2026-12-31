@@ -61,10 +61,21 @@ type legacyBinBindingKey struct{}
 // Restore the saved function semantics when rebinding schema SQL.
 // The released binder used the same mode for every call in an expression.
 func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
+	ctx, casts := schemaExprBindings(ctx, expr)
+	if len(casts) != 0 {
+		ctx = context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
+	}
+	return ctx
+}
+
+// Internal replay can reuse the old comparison rule. Standalone CREATE
+// needs the individual conversions so it can express them in SQL instead.
+func schemaExprBindings(ctx context.Context, expr *Expr) (context.Context, map[*Expr]bool) {
 	var legacyJSONText, realJSONText bool
 	var legacyStrToDate, legacyPeriod, legacyEpoch, legacyFormat, legacyIntegerCast bool
 	var legacyJSONCast, explicitJSONCast bool
-	var legacyJSONStringEquality, stringScalar bool
+	var jsonTextCasts map[*Expr]bool
+	var stringScalar bool
 	var binComparison bool
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
 		call := node.GetF()
@@ -81,13 +92,19 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 		case function.JSON_STRING_SCALAR:
 			stringScalar = true
 		case function.EQUAL, function.NOT_EQUAL, function.NULL_SAFE_EQUAL:
-			if len(call.GetArgs()) == 2 && call.Args[0].GetTyp().Id == int32(types.T_varchar) &&
-				call.Args[1].GetTyp().Id == int32(types.T_varchar) {
-				for _, arg := range call.Args {
-					if cast := catalogImplicitCast(arg); cast != nil && cast.Args[0].Typ.Id == int32(types.T_json) {
-						legacyJSONStringEquality = true
-					}
+			if len(call.GetArgs()) != 2 || call.Args[0].GetTyp().Id != int32(types.T_varchar) ||
+				call.Args[1].GetTyp().Id != int32(types.T_varchar) {
+				break
+			}
+			for _, arg := range call.Args {
+				cast := catalogImplicitCast(arg)
+				if cast == nil || cast.Args[0].Typ.Id != int32(types.T_json) {
+					continue
 				}
+				if jsonTextCasts == nil {
+					jsonTextCasts = make(map[*Expr]bool)
+				}
+				jsonTextCasts[arg] = true
 			}
 		}
 		if id == function.FROM_UNIXTIME {
@@ -145,8 +162,8 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 	// v4.2.9 implicitly cast JSON to VARCHAR in string equality. A fresh
 	// expression can also contain a user-written text cast alongside a
 	// string scalar. Keep the fresh binding in that case.
-	if legacyJSONStringEquality && !stringScalar {
-		ctx = context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
+	if stringScalar {
+		jsonTextCasts = nil
 	}
 	if legacyIntegerCast {
 		ctx = context.WithValue(ctx, legacyIntegerCastBindingKey{}, true)
@@ -169,7 +186,7 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 	if legacyJSONText && !realJSONText {
 		ctx = context.WithValue(ctx, legacyJSONTextComparisonKey{}, true)
 	}
-	return ctx
+	return ctx, jsonTextCasts
 }
 
 func exprHasFreshIntegerCast(expr *Expr) bool {
