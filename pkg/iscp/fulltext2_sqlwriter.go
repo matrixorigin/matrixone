@@ -174,13 +174,14 @@ var _ IndexSqlWriter = (*Fulltext2SqlWriter)(nil)
 // NewFulltext2SqlWriter resolves the pk / text columns, the storage+metadata
 // tables, the parser, and the capacity from the fulltext2 index def.
 func NewFulltext2SqlWriter(algo string, jobID JobID, info *ConsumerInfo, tabledef *plan.TableDef, indexdef []*plan.IndexDef) (IndexSqlWriter, error) {
-	idxdef := indexdef[0]
+	var idxdef *plan.IndexDef
 
 	var storage, meta string
 	var metadataFirst bool
 	for _, idx := range indexdef {
 		switch idx.IndexAlgoTableType {
 		case catalog.FullText2Index_TblType_Storage:
+			idxdef = idx
 			storage = idx.IndexTableName
 		case catalog.FullText2Index_TblType_Metadata:
 			meta = idx.IndexTableName
@@ -212,8 +213,17 @@ func NewFulltext2SqlWriter(algo string, jobID JobID, info *ConsumerInfo, tablede
 	// parser + capacity from algo_params (the sinker runs in an internal ISCP proc
 	// with no live resolver — resolve captured session_vars directly, like bm25).
 	flat := map[string]string{}
-	if m, e := catalog.IndexParamsStringToMap(idxdef.IndexAlgoParams); e == nil {
+	if idxdef.IndexAlgoParams != "" {
+		m, err := catalog.IndexParamsStringToMap(idxdef.IndexAlgoParams)
+		if err != nil {
+			return nil, err
+		}
 		flat = m
+	}
+	// This is the async consumer, not the base-table write transaction.
+	// Never append to an unmarked dictionary, even if metadata came first.
+	if err := fulltext2.ValidateJSONIndexFormat(flat["parser"], flat[catalog.IndexAlgoParamJSONIncludeKeys]); err != nil {
+		return nil, err
 	}
 	var resolve indexplugin.ResolveVarFunc
 	if sv, e := catalog.IndexParamsSessionVars(idxdef.IndexAlgoParams); e == nil && len(sv) > 0 {

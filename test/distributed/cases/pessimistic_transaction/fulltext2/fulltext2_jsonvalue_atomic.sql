@@ -158,5 +158,20 @@ select distinct json_extract_string(algo_params,'$.include_keys') as tuple_keys 
 select id from jt where json_extract_string(doc,'$.a') = 'red apple' order by id;
 select id from jt where match(doc) against('red' in boolean mode) order by id;
 explain select id from jt where match(doc) against('red');
+alter table jt alter reindex ft_tuple fulltext2 merge force_sync;
+select distinct json_extract_string(algo_params,'$.include_keys') as tuple_keys from mo_catalog.mo_indexes where name = 'ft_tuple' and table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'jt');
+select id from jt where json_extract_string(doc,'$.a') = 'red apple' order by id;
+alter table jt alter reindex ft_tuple fulltext2 force_sync;
+select distinct json_extract_string(algo_params,'$.include_keys') as tuple_keys from mo_catalog.mo_indexes where name = 'ft_tuple' and table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'jt');
+select id from jt where json_extract_string(doc,'$.a') = 'red apple' order by id;
 drop table if exists jt;
+-- FULLTEXT2 json_value permits at most 128 KiB per decoded leaf. A larger
+-- key must fail the whole build, never silently truncate or skip the row.
+drop table if exists oversized;
+create table oversized(id bigint primary key, doc json);
+insert into oversized values (1,'{"a":"ok"}'),(2,concat('{"a":"',repeat('z',131073),'"}'));
+create fulltext2 index ft_limit on oversized(doc) with parser json_value;
+select id,octet_length(json_extract_string(doc,'$.a')) as leaf_bytes from oversized order by id;
+select count(*) as index_rows from mo_catalog.mo_indexes where name = 'ft_limit' and table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'oversized');
+drop table if exists oversized;
 drop database if exists ft2_jv_atomic;

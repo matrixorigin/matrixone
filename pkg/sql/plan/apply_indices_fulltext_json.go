@@ -732,7 +732,7 @@ func (builder *QueryBuilder) findJSONTupleIndex(scanNode *plan.Node, colPos int3
 // index, never be assumed: an index built without tuple terms and probed for
 // them silently returns nothing.
 func jsonIndexIncludeKeys(idx *plan.IndexDef) bool {
-	return jsonIndexParam(idx, catalog.IndexAlgoParamJSONIncludeKeys) != "false"
+	return jsonIndexParam(idx, catalog.IndexAlgoParamJSONIncludeKeys) == "true"
 }
 
 func jsonIndexParam(idx *plan.IndexDef, key string) string {

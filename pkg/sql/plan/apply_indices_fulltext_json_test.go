@@ -100,7 +100,7 @@ func TestIndexCoversSnapshotReachesCoverageHook(t *testing.T) {
 	proc := mockCtx.GetProcess()
 	proc.Base.TxnOperator = fakeCoverageTxn{} // the mock proc has no txn otherwise
 	b := &QueryBuilder{compCtx: mockCtx}
-	idx := jpJSONIndex("j", `{"parser":"json"}`)
+	idx := jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`)
 	scanNode := jpScanNode("j", idx)
 	scanNode.TableDef.TblId = 424242 // must be non-zero to pass the guard
 
@@ -248,7 +248,7 @@ func TestFindJSONTupleIndex(t *testing.T) {
 	var b *QueryBuilder
 	// findJSONTupleIndex answers SHAPE only — the right column, parser and term
 	// options. Freshness is a separate gate (indexCoversSnapshot).
-	shaped := jpJSONIndex("j", `{"parser":"json"}`)
+	shaped := jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`)
 	require.NotNil(t, b.findJSONTupleIndex(jpScanNode("j", shaped), 1))
 
 	// wrong column position
@@ -260,19 +260,21 @@ func TestFindJSONTupleIndex(t *testing.T) {
 	}{
 		{"wrong parser", jpJSONIndex("j", `{"parser":"ngram"}`)},
 		{"no parser", jpJSONIndex("j", "")},
+		{"legacy unmarked", jpJSONIndex("j", `{"parser":"json","session_vars":{"cfg":{}}}`)},
+		{"invalid marker", jpJSONIndex("j", `{"parser":"json","include_keys":"TRUE"}`)},
 		{"include_keys off", jpJSONIndex("j", `{"parser":"json","include_keys":"false"}`)},
-		{"different column", jpJSONIndex("other", `{"parser":"json"}`)},
+		{"different column", jpJSONIndex("other", `{"parser":"json","include_keys":"true"}`)},
 	} {
 		require.Nil(t, b.findJSONTupleIndex(jpScanNode("j", tc.idx), 1), tc.name)
 	}
 
 	// a metadata def must not be picked up (only the storage def carries Parts)
-	meta := jpJSONIndex("j", `{"parser":"json"}`)
+	meta := jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`)
 	meta.IndexAlgoTableType = catalog.FullText2Index_TblType_Metadata
 	require.Nil(t, b.findJSONTupleIndex(jpScanNode("j", meta), 1))
 
 	// a non-materialized index must not be probed
-	gone := jpJSONIndex("j", `{"parser":"json"}`)
+	gone := jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`)
 	gone.TableExist = false
 	require.Nil(t, b.findJSONTupleIndex(jpScanNode("j", gone), 1))
 
@@ -283,10 +285,10 @@ func TestFindJSONTupleIndex(t *testing.T) {
 // The term shape must come from the index, never be assumed: an index built one
 // way and probed the other way silently returns nothing.
 func TestJSONIndexTermShapeParams(t *testing.T) {
-	require.True(t, jsonIndexIncludeKeys(jpJSONIndex("j", `{"parser":"json"}`)), "absent => on")
+	require.False(t, jsonIndexIncludeKeys(jpJSONIndex("j", `{"parser":"json"}`)), "absent => unknown")
 	require.True(t, jsonIndexIncludeKeys(jpJSONIndex("j", `{"include_keys":"true"}`)))
 	require.False(t, jsonIndexIncludeKeys(jpJSONIndex("j", `{"include_keys":"false"}`)))
-	require.True(t, jsonIndexIncludeKeys(jpJSONIndex("j", `{bad json`)), "malformed => default on")
+	require.False(t, jsonIndexIncludeKeys(jpJSONIndex("j", `{bad json`)), "malformed => unknown")
 
 	require.Equal(t, "", jsonIndexParam(nil, "include_keys"))
 	require.Equal(t, "", jsonIndexParam(jpJSONIndex("j", ""), "include_keys"))
@@ -297,7 +299,7 @@ func TestJSONIndexTermShapeParams(t *testing.T) {
 // the gate must fail closed and inject nothing.
 func TestAddJSONFulltextProbesRefusesAsyncIndex(t *testing.T) {
 	var b *QueryBuilder
-	node := jpScanNode("j", jpJSONIndex("j", `{"parser":"json"}`))
+	node := jpScanNode("j", jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`))
 	node.FilterList = []*plan.Expr{
 		jpCallExpr("=", jpExtractStr(1, "$.foo"), jpStrLit("bar")),
 	}
@@ -311,7 +313,7 @@ func TestAddJSONFulltextProbesRefusesAsyncIndex(t *testing.T) {
 // resolves against.
 func TestMakeJSONProbeMatchShape(t *testing.T) {
 	var b *QueryBuilder
-	node := jpScanNode("j", jpJSONIndex("j", `{"parser":"json"}`))
+	node := jpScanNode("j", jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`))
 	probe, ok := jsonExtractProbeFromExpr(jpCallExpr("=", jpExtractStr(1, "$.foo"), jpStrLit("bar")))
 	require.True(t, ok)
 
@@ -340,17 +342,22 @@ func TestAddJSONFulltextProbesDeclines(t *testing.T) {
 			n.FilterList = []*plan.Expr{jpCallExpr("=", jpExtractStr(1, "$.foo"), jpStrLit("bar"))}
 			return n
 		}()},
+		{"unmarked index keeps the original predicate", func() *plan.Node {
+			n := jpScanNode("j", jpJSONIndex("j", `{"parser":"json"}`))
+			n.FilterList = []*plan.Expr{jpCallExpr("=", jpExtractStr(1, "$.foo"), jpStrLit("bar"))}
+			return n
+		}()},
 		{"wrong parser", func() *plan.Node {
 			n := jpScanNode("j", jpJSONIndex("j", `{"parser":"ngram"}`))
 			n.FilterList = []*plan.Expr{jpCallExpr("=", jpExtractStr(1, "$.foo"), jpStrLit("bar"))}
 			return n
 		}()},
 		{"unprobeable predicate", func() *plan.Node {
-			n := jpScanNode("j", jpJSONIndex("j", `{"parser":"json"}`))
+			n := jpScanNode("j", jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`))
 			n.FilterList = []*plan.Expr{jpCallExpr("=", jpExtractStr(1, "$.a.*"), jpStrLit("x"))}
 			return n
 		}()},
-		{"no filters", jpScanNode("j", jpJSONIndex("j", `{"parser":"json"}`))},
+		{"no filters", jpScanNode("j", jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`))},
 		{"nil node", nil},
 	} {
 		before := 0
@@ -376,24 +383,24 @@ func TestIsJSONProbeMatch(t *testing.T) {
 // maintained index needs no check at all.
 func TestIndexCoversSnapshotFailsClosed(t *testing.T) {
 	var b *QueryBuilder
-	node := jpScanNode("j", jpJSONIndex("j", `{"parser":"json"}`))
+	node := jpScanNode("j", jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`))
 
 	// always-async + no compiler context ⇒ cannot prove coverage ⇒ decline
 	require.False(t, b.indexCoversSnapshot(node, node.TableDef.Indexes[0]))
 
 	// an algorithm that is not always-async is current by construction
-	sync := jpJSONIndex("j", `{"parser":"json"}`)
+	sync := jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`)
 	sync.IndexAlgo = "btree" // registered, not always-async
 	require.True(t, b.indexCoversSnapshot(node, sync))
 
 	// an unregistered algo is not always-async either, so it is not gated here;
 	// findJSONTupleIndex is what rejects it
-	unknown := jpJSONIndex("j", `{"parser":"json"}`)
+	unknown := jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`)
 	unknown.IndexAlgo = "no-such-algo"
 	require.True(t, b.indexCoversSnapshot(node, unknown))
 
 	// a scan with no ObjRef cannot name the table for the lookup
-	noRef := jpScanNode("j", jpJSONIndex("j", `{"parser":"json"}`))
+	noRef := jpScanNode("j", jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`))
 	noRef.ObjRef = nil
 	require.False(t, b.indexCoversSnapshot(noRef, noRef.TableDef.Indexes[0]))
 }
@@ -735,7 +742,7 @@ func (e recordingSourceEngine) GetRelationById(ctx context.Context, _ client.Txn
 // index metadata) under the account that OWNS the data -- the snapshot's tenant -- not the reader's.
 // decideJSONProbe binds that account onto the context before GetRelationById; assert it arrives.
 func TestDecideJSONProbeBindsSnapshotAccount(t *testing.T) {
-	idx := jpJSONIndex("j", `{"parser":"json"}`)
+	idx := jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`)
 	mockCtx := newTestCompiler(t, false)
 	proc := mockCtx.GetProcess()
 	proc.Base.TxnOperator = fakeCoverageTxn{}
@@ -775,7 +782,7 @@ func TestDecideJSONProbeBindsSnapshotAccount(t *testing.T) {
 // is made here -- caught-up / behind / newer / schema-span all move to the operator (§10.4). The bar
 // is read from the source relation's SourceCommitTS.
 func TestDecideJSONProbeMatrix(t *testing.T) {
-	idx := jpJSONIndex("j", `{"parser":"json"}`)
+	idx := jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`)
 	newCase := func(eng engine.Engine) (*QueryBuilder, *plan.Node) {
 		mockCtx := newTestCompiler(t, false)
 		proc := mockCtx.GetProcess()
@@ -843,7 +850,7 @@ func TestDecideJSONProbeMatrix(t *testing.T) {
 
 	// synchronous (non-async) index -> covered, no tail, no engine needed.
 	b, scan = newCase(nil)
-	sync := jpJSONIndex("j", `{"parser":"json"}`)
+	sync := jpJSONIndex("j", `{"parser":"json","include_keys":"true"}`)
 	sync.IndexAlgo = "btree"
 	kind, _ = b.decideJSONProbe(scan, sync)
 	require.Equal(t, jsonProbeCovered, kind)

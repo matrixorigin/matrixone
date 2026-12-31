@@ -96,6 +96,23 @@ func (builder *QueryBuilder) buildFulltext2SearchCfg(scanNode *plan.Node, idxdef
 			idxdef.IndexName)
 	}
 
+	parser := fulltext2ParserFromParams(idxdef.IndexAlgoParams)
+	if strings.EqualFold(parser, fulltext2engine.ParserJSON) {
+		shape := jsonIndexParam(idxdef, catalog.IndexAlgoParamJSONIncludeKeys)
+		if err := fulltext2engine.ValidateJSONIndexFormat(parser, shape); err != nil {
+			return "", err
+		}
+		// A tuple dictionary and a text query have disjoint vocabularies.
+		if shape == "true" && mode != fulltext2engine.JSONProbeMode {
+			return "", moerr.NewInvalidInputf(builder.GetContext(),
+				"fulltext2 index %q uses JSON tuples and cannot serve MATCH(); use json_extract or a json_value index", idxdef.IndexName)
+		}
+		if shape == "false" && mode == fulltext2engine.JSONProbeMode {
+			return "", moerr.NewInvalidInputf(builder.GetContext(),
+				"fulltext2 index %q does not contain JSON tuples", idxdef.IndexName)
+		}
+	}
+
 	// A POSITION_FREE index stores no positions, so NL / BOOLEAN (and the bare default,
 	// which is NL semantics) phrase matching cannot work — only IN BM25 MODE (bag-of-words)
 	// is valid. Reject the others up front with a clear message instead of silently
@@ -119,13 +136,7 @@ func (builder *QueryBuilder) buildFulltext2SearchCfg(scanNode *plan.Node, idxdef
 		"index":    storeTbl,
 		"metadata": metaTbl,
 	}
-	if parser := fulltext2ParserFromParams(idxdef.IndexAlgoParams); parser != "" {
-		// Tuple dictionaries only contain packed (tag, value) keys. Feeding
-		// them text operands would report zero matches for valid source rows.
-		if parser == fulltext2engine.ParserJSON && mode != fulltext2engine.JSONProbeMode && jsonIndexParam(idxdef, catalog.IndexAlgoParamJSONIncludeKeys) == "true" {
-			return "", moerr.NewInvalidInputf(builder.GetContext(),
-				"fulltext2 index %q uses JSON tuples and cannot serve MATCH(); use json_extract or a json_value index", idxdef.IndexName)
-		}
+	if parser != "" {
 		cfgMap["parser"] = parser
 	}
 	// Carry the token_filter analyzer chain so the search strips the SAME tokens the

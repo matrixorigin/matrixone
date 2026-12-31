@@ -685,6 +685,24 @@ func TestNewFulltext2SqlWriter(t *testing.T) {
 	require.Equal(t, []int32{1}, w.textPos)
 	require.Equal(t, defaultFulltext2Capacity, w.capacity)
 
+	// The storage definition is authoritative even when metadata comes
+	// first. An unmarked json index may hold either encoding.
+	reversed := []*plan.IndexDef{indexdef[1], indexdef[0]}
+	indexdef[1].IndexAlgoParams = `{"parser":"json","include_keys":"true"}`
+	for _, params := range []string{`{"parser":"json","session_vars":{"cfg":{}}}`, `{"parser":"json","include_keys":"?"}`} {
+		indexdef[0].IndexAlgoParams = params
+		for _, defs := range [][]*plan.IndexDef{indexdef, reversed} {
+			_, err = NewFulltext2SqlWriter("fulltext2", JobID{}, info, tabledef, defs)
+			require.ErrorContains(t, err, "REBUILD")
+		}
+	}
+	for _, shape := range []string{"true", "false"} {
+		indexdef[0].IndexAlgoParams = `{"parser":"json","include_keys":"` + shape + `"}`
+		wr, err = NewFulltext2SqlWriter("fulltext2", JobID{}, info, tabledef, reversed)
+		require.NoError(t, err)
+		require.Equal(t, shape == "true", wr.(*Fulltext2SqlWriter).cfg.UsesJSONTupleTerms())
+	}
+
 	// missing metadata sibling → error.
 	_, err = NewFulltext2SqlWriter("fulltext2", JobID{}, info, tabledef, indexdef[:1])
 	require.ErrorContains(t, err, "not found")

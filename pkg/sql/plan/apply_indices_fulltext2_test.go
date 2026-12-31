@@ -145,6 +145,15 @@ func TestFulltext2JSONSearchModes(t *testing.T) {
 			require.NoError(t, err)
 		}
 	}
-	_, err := b.buildFulltext2SearchCfg(node, tuple, fulltext2engine.JSONProbeMode)
+	for _, params := range []string{`{"parser":"json"}`, `{"parser":"json","include_keys":"unknown","position_free":"true"}`} {
+		legacy := &plan.IndexDef{IndexName: "ft", IndexAlgoParams: params}
+		for _, mode := range []int64{int64(tree.FULLTEXT_NL), int64(tree.FULLTEXT_BOOLEAN), int64(tree.FULLTEXT_BM25), fulltext2engine.JSONProbeMode} {
+			_, err := b.buildFulltext2SearchCfg(node, legacy, mode)
+			require.ErrorContains(t, err, "REBUILD")
+		}
+	}
+	_, err := b.buildFulltext2SearchCfg(node, flat, fulltext2engine.JSONProbeMode)
+	require.ErrorContains(t, err, "does not contain JSON tuples")
+	_, err = b.buildFulltext2SearchCfg(node, tuple, fulltext2engine.JSONProbeMode)
 	require.NoError(t, err)
 }

@@ -20,7 +20,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
 )
@@ -245,13 +244,45 @@ func TestJSONValueReplaceReleasesTerms(t *testing.T) {
 	}
 }
 
-func TestJSONValueDictionaryBudget(t *testing.T) {
-	const keyBytes = 1 << 20
-	const scratch = keyBytes * termDictBytesPerKeyByte
-	require.NoError(t, checkTermDictBudget(keyBytes, scratch))
-	for _, free := range []int64{-1, 0, scratch - 1} {
-		require.True(t, moerr.IsMoErrCode(checkTermDictBudget(keyBytes, free), moerr.ErrOOM))
+// Exercise the actual segment -> buildTermDictFST boundary. A check at
+// tokenization alone would not protect compaction or other dictionary writers.
+func TestJSONValueDictionaryKeyLimit(t *testing.T) {
+	for _, n := range []int{128 << 10, 128<<10 + 1, 4 << 20} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			value := strings.Repeat("x", n)
+			seg, err := BuildSegmentFromDocsParser("key", int32(types.T_int64),
+				[]Doc{{int64(1), []byte(`{"a":"short","b":"` + value + `"}`)}}, ParserJSONValue)
+			require.NoError(t, err)
+			defer seg.Free()
+			require.Contains(t, seg.sortedTerms, value)
+			data, err := seg.Serialize()
+			if n > 128<<10 {
+				require.ErrorContains(t, err, "dictionary key is "+strconv.Itoa(n)+" bytes, maximum is 131072 bytes")
+				require.Nil(t, data)
+				return
+			}
+			require.NoError(t, err)
+			require.NotEmpty(t, data)
+		})
 	}
+}
+
+func TestJSONValueOversizedTail(t *testing.T) {
+	const pkType = int32(types.T_int64)
+	tokenize, err := CdcTokenizer(ParserJSONValue)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	tail, err := NewTailBuilder(pkType, 0, 0, dir, tokenize)
+	require.NoError(t, err)
+	defer tail.Cleanup()
+	frame, err := FlattenJSONValueColumn(`{"v":"` + strings.Repeat("x", 131073) + `"}`)
+	require.NoError(t, err)
+	cdc := NewCdc(pkType)
+	cdc.Insert(int64(1), string(frame), nil)
+	require.NoError(t, tail.AddBatch(cdc))
+	frames, err := tail.Finish()
+	require.ErrorContains(t, err, "dictionary key is 131073 bytes")
+	require.Empty(t, frames)
 }
 
 func TestJSONValueLargeLeafRoundTrip(t *testing.T) {

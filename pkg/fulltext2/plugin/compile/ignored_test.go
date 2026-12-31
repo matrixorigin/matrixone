@@ -38,7 +38,7 @@ func ignoredDef(maxBadRecords string) *plan.IndexDef {
 
 // The build is given the ignored table and its limit; a REBUILD starts the ignored rows over.
 func TestFulltext2BuildRecordsIgnoredRows(t *testing.T) {
-	defs := indexDefs(`{"parser":"json"}`)
+	defs := indexDefs(`{"parser":"json","include_keys":"true"}`)
 	defs[catalog.IndexIgnored_TblType] = ignoredDef("4")
 	ctx := newStubCtx()
 	require.NoError(t, Hooks{}.HandleReindex(ctx, defs, false, false))

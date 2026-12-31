@@ -191,6 +191,17 @@ func IsJSONParser(parser string) bool {
 	return p == ParserJSON || p == ParserJSONValue
 }
 
+// ValidateJSONIndexFormat gates access to persisted json indexes. Both plain
+// ngrams and packed tuples were once written without a marker. Only a rebuild
+// from the source can safely choose a format. json_value has its own parser.
+func ValidateJSONIndexFormat(parser, includeKeys string) error {
+	if normalizeParser(parser) == ParserJSON && includeKeys != "true" && includeKeys != "false" {
+		return moerr.NewInvalidInputNoCtx(
+			"fulltext2: unknown JSON index format (include_keys); REBUILD with ALTER TABLE ... ALTER REINDEX ... FULLTEXT2 FORCE_SYNC without MERGE")
+	}
+	return nil
+}
+
 // IsJSONValueParser reports whether parser is the json_value variant. json_value
 // indexes each json leaf value as ONE whole atomic token and matches it EXACTLY
 // (classic fulltext: tokenize.go stores the whole value, sql.go:173 queries

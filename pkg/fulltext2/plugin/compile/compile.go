@@ -63,20 +63,21 @@ func tokenFiltersFromParams(params string) []string {
 	return tokenfilter.ParseNames(p.TokenFilter)
 }
 
-// jsonTermShapeFromParams reads the json word breaker's persisted option. The
-// ISCP writer reads the SAME param, so the CREATE build and the incremental
-// build emit identical terms; absent means the default (keys on).
-func jsonTermShapeFromParams(params string) (noKeys bool) {
-	if len(params) == 0 {
-		return false
+// jsonTermShapeFromParams resolves the same persisted encoding as the CDC
+// writer. Missing include_keys is ambiguous only for WITH PARSER json.
+func jsonTermShapeFromParams(params string) (noKeys bool, err error) {
+	if params == "" {
+		return false, nil
 	}
-	var p struct {
-		IncludeKeys string `json:"include_keys"`
+	flat, err := catalog.IndexParamsStringToMap(params)
+	if err != nil {
+		return false, err
 	}
-	if err := json.Unmarshal([]byte(params), &p); err != nil {
-		return false
+	shape := flat[catalog.IndexAlgoParamJSONIncludeKeys]
+	if err := fulltext2.ValidateJSONIndexFormat(flat["parser"], shape); err != nil {
+		return false, err
 	}
-	return p.IncludeKeys == "false"
+	return shape == "false", nil
 }
 
 var _ compileplugin.Hooks = Hooks{}
@@ -287,7 +288,10 @@ func genFulltext2BuildFromSourceSQL(origTable *plan.TableDef, storeDef, metaDef 
 	if err != nil {
 		return "", err
 	}
-	jsonNoKeys := jsonTermShapeFromParams(storeDef.IndexAlgoParams)
+	jsonNoKeys, err := jsonTermShapeFromParams(storeDef.IndexAlgoParams)
+	if err != nil {
+		return "", err
+	}
 	cfg := fulltext2.TableConfig{
 		DbName:          db,
 		SrcTable:        origTable.Name,
@@ -377,6 +381,11 @@ func (Hooks) HandleReindex(ctx compileplugin.CompileContext, indexDefs map[strin
 	if !ok {
 		return moerr.NewInternalErrorNoCtx("fulltext2 metadata index definition not found")
 	}
+	// ValidateReindexParams normally ran for every sibling in the DDL
+	// transaction. Reject an unmarked direct call before clearing any data.
+	if _, err := jsonTermShapeFromParams(storeDef.IndexAlgoParams); err != nil {
+		return err
+	}
 	ignoredDef := indexDefs[catalog.IndexIgnored_TblType]
 	if merge {
 		return handleMergeCompact(ctx, storeDef, metaDef, ignoredDef)
@@ -445,22 +454,28 @@ func (Hooks) AlterCopyInitSQL(ctx compileplugin.CompileContext, indexDefs map[st
 	return err == nil, initSQL, err
 }
 
-// ValidateReindexParams — fulltext2 honors position_free on a rebuild (its only
-// reindex-time param): POSITION_FREE=TRUE sets it, =FALSE clears it (→ a positional
-// rebuild that re-derives positions from source), absence keeps the current setting.
-// Other reindex options are ignored. The REBUILD (buildFromSource) then reads the
-// merged algo_params. NOTE: changing position_free needs REBUILD (no MERGE) — a MERGE
-// cannot re-derive positions when turning position_free OFF.
+// ValidateReindexParams merges supported options and pins the encoding of
+// legacy JSON indexes on REBUILD. MERGE may not change the term format or
+// re-derive positions from source.
 func (Hooks) ValidateReindexParams(old map[string]string, alter compileplugin.ReindexParamUpdate) (map[string]string, error) {
 	pf, hasPF := alter.Params[catalog.IndexAlgoParamPositionFree]
 	pc, hasPC := alter.Params[catalog.IndexAlgoParamMaxPostingsCapacity]
 	mb, hasMB := alter.Params[catalog.IndexAlgoParamMaxBadRecords]
-	if !hasPF && !hasPC && !hasMB {
-		return old, nil // nothing fulltext2 honors on a reindex
+	// The DDL transaction persists the returned params on all siblings and
+	// replaces the entire index from source. MERGE cannot change an encoding.
+	formatErr := fulltext2.ValidateJSONIndexFormat(old["parser"], old[catalog.IndexAlgoParamJSONIncludeKeys])
+	if formatErr != nil && alter.Merge {
+		return nil, formatErr
+	}
+	if !hasPF && !hasPC && !hasMB && formatErr == nil {
+		return old, nil
 	}
 	merged := make(map[string]string, len(old)+1)
 	for k, v := range old {
 		merged[k] = v
+	}
+	if formatErr != nil {
+		merged[catalog.IndexAlgoParamJSONIncludeKeys] = "true"
 	}
 	if hasPF {
 		// A MERGE folds the tag=1 tail into the existing base IN PLACE — it re-serializes the
