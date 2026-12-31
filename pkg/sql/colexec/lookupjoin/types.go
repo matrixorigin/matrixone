@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package lookupjoin joins the rounds of a recursive CTE with a table on the
-// table's leading key column. A plain hash join builds its table on the whole
-// scan before the first round; here each round reads only the rows its keys
-// select, until the lookups have read as much as one full scan.
+// Package lookupjoin joins the rounds of a recursive CTE with a table.
+// Each round builds on just the rows its keys select until a shared full
+// build becomes cheaper.
 package lookupjoin
 
 import (
@@ -50,8 +49,21 @@ const (
 	hashedFraction = 8
 )
 
+// For non-leading integer keys, opening a reader can still prune most
+// blocks. Limit these attempts even on a long chain of single-row rounds.
+// Together the filtered readers may cover at most 1/8 of the table's
+// physical rows, charging every block at its maximum size. A much
+// larger frontier justifies the full build up front.
+const (
+	maxUnsortedRows       = 64
+	maxUnsortedRounds     = 4
+	unsortedBlockFraction = 8
+)
+
 // OpenScan sets scan's reader and key filter for one round and returns the
 // number of blocks the reader can read. A nil key opens the whole table.
+// A non-leading lookup can decline before constructing the reader by
+// leaving scan.Reader nil. The join will request the full scan once.
 type OpenScan func(proc *process.Process, scan *table_scan.TableScan, key *plan.Expr) (blocks int, err error)
 
 type container struct {
@@ -81,6 +93,15 @@ type LookupJoin struct {
 	ProbeKey *plan.Expr
 	// TableKey is the key column of the scan.
 	TableKey *plan.Expr
+	// PrimaryKey is true when TableKey covers the complete primary key.
+	PrimaryKey bool
+	// NonLeading bounds speculation when the table is not sorted by TableKey.
+	NonLeading bool
+	// MatchPrefix selects packed index keys by their leading component.
+	MatchPrefix bool
+	// StartFullBuild starts the ordinary parallel build in the enclosing
+	// scope. It is installed only while a non-leading join is running.
+	StartFullBuild func() error
 	// TableBlocks and TableRows are the estimated size of the table.
 	TableBlocks, TableRows int
 	// LastRound and RowsPerKey are cost estimates for a bounded recursion.
@@ -162,15 +183,18 @@ func (op *LookupJoin) setJoinMapTag(tag int32) {
 type roundInput struct {
 	vm.OperatorBase
 
-	memory cteaccount.Accountant
-	cached []*batch.Batch // slots reused by every round
-	count  int            // batches of the current round in cached
-	next   int
-	rows   int
-	// marker is the child's end-of-round batch, nil at the end of the input.
-	marker *batch.Batch
-	ended  bool
-	pass   bool
+	memory        cteaccount.Accountant
+	cached        []*batch.Batch // slots reused by every round
+	count         int            // batches of the current round in cached
+	next          int
+	rows          int
+	speculative   bool
+	throughMarker bool // all remaining batches of this round share the filter
+	// pending borrows the child's last batch until the next child call. This
+	// is a round marker or a single non-leading probe batch.
+	pending *batch.Batch
+	ended   bool
+	pass    bool
 }
 
 func (in *roundInput) GetOperatorBase() *vm.OperatorBase { return &in.OperatorBase }
@@ -189,7 +213,7 @@ func (in *roundInput) Release() {}
 
 func (in *roundInput) clean(proc *process.Process) {
 	in.releaseCache(proc)
-	in.marker = nil
+	in.pending = nil
 	in.count, in.next, in.rows, in.ended, in.pass = 0, 0, 0, false, false
 }
 

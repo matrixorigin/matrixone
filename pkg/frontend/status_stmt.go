@@ -412,6 +412,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		}
 	default:
 		res := setResponse(ses, execCtx.isLastStmt, rspLen)
+		res.releaseConnection = execCtx.releaseConnection
 
 		if len(execCtx.proc.GetSessionInfo().SeqDeleteKeys) != 0 {
 			ses.DeleteSeqValues(execCtx.proc)

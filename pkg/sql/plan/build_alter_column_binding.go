@@ -26,6 +26,10 @@ import (
 type alterColumnBindings struct {
 	clauses       []alterColumnBinding
 	sourceOrigins map[string]string
+	// Only parser-authored DROP INDEX/KEY clauses can be consumed early.
+	// A generic DROP CONSTRAINT must first resolve at its own position;
+	// it may refer to a replacement rather than the retired source key.
+	explicitIndexDrops map[int]struct{}
 }
 
 type alterColumnBinding struct {
@@ -76,6 +80,7 @@ func analyzeAlterColumnBindings(source *TableDef, options tree.AlterTableOptions
 		return id
 	}
 	result := make([]alterColumnBinding, len(options))
+	explicitIndexDrops := make(map[int]struct{})
 	ids := make([]int, len(options))
 	for i := range ids {
 		ids[i] = -1
@@ -131,6 +136,9 @@ func analyzeAlterColumnBindings(source *TableDef, options tree.AlterTableOptions
 				}
 			}
 		case *tree.AlterOptionDrop:
+			if opt.Typ == tree.AlterTableDropIndex || opt.Typ == tree.AlterTableDropKey {
+				explicitIndexDrops[i] = struct{}{}
+			}
 			if opt.Typ == tree.AlterTableDropColumn {
 				name := string(opt.Name)
 				if col, ok := names[name]; ok {
@@ -158,5 +166,5 @@ func analyzeAlterColumnBindings(source *TableDef, options tree.AlterTableOptions
 			sourceOrigins[col.Name] = origin
 		}
 	}
-	return alterColumnBindings{clauses: result, sourceOrigins: sourceOrigins}
+	return alterColumnBindings{clauses: result, sourceOrigins: sourceOrigins, explicitIndexDrops: explicitIndexDrops}
 }

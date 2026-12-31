@@ -376,6 +376,17 @@ func LegacyTimeNullability(ctx context.Context) bool {
 	return value
 }
 
+type legacyTimeDurationKey struct{}
+
+// WithLegacyTimeDuration replays saved bindings independently of nullability.
+func WithLegacyTimeDuration(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacyTimeDurationKey{}, true)
+}
+
+func LegacyTimeDuration(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(legacyTimeDurationKey{}) == true
+}
+
 type legacyIncompleteTemporalStringsContextKey struct{}
 
 // WithLegacyIncompleteTemporalStrings reconstructs complete pre-migration

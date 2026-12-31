@@ -1116,7 +1116,8 @@ buildUnits:
 				}
 				newSels := hb.uniqueSels[:0]
 				for j, v := range vals[:n] {
-					if v > vOld {
+					// NULL rows can retain group IDs from a previous insert.
+					if zvals[j] != 0 && v > vOld {
 						newSels = append(newSels, int64(vecIdx2+j))
 						vOld = v
 					}
