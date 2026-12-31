@@ -1575,7 +1575,7 @@ func (d *dynamicCtx) queryTableStatsWithPolicy(
 			newCtx, wantedStatsIdxes,
 			accs, dbs, tbls,
 			resetUpdateTime,
-			"query table stats")
+			queryStatsCaller)
 		return statsVals, true, tableCount, err
 	}
 
@@ -1633,6 +1633,16 @@ type tablePair struct {
 
 	alphaOrder int
 }
+
+const (
+	// queryStatsCaller is the caller of alphaTask for a query that waits.
+	queryStatsCaller = "query table stats"
+
+	alphaTablesPerTask   = 20000
+	alphaBackgroundBatch = 200
+	// The pause after a batch, as a multiple of the time that the batch took.
+	alphaBackgroundIdle = 4
+)
 
 type alphaError struct {
 	order int
@@ -1889,28 +1899,18 @@ func (d *dynamicCtx) cleanTableStock() {
 	d.Lock()
 	defer d.Unlock()
 
-	for i := range d.tableStock.tbls {
-		// cannot pin this pState
-		d.tableStock.tbls[i].pState = nil
-	}
-	d.tableStock.tbls = d.tableStock.tbls[:0]
+	d.tableStock.tbls = nil
 }
 
-// snapshotTableStock returns the pending table pairs as a copy that is
-// detached from d.tableStock.tbls's backing array. The collector's round hands
-// the copy to alphaTask: its ants workers write tablePair elements without
-// holding d.Lock, so they must never share memory with the collector's stock,
-// which getChangedTableList appends to and cleanTableStock rewrites under the
-// same lock while a second tableStatsExecutor round can already be running.
-// The copy cost is bounded by one stock length per round and is dominated by
-// the per-table work the round performs anyway.
-func (d *dynamicCtx) snapshotTableStock() []tablePair {
+// takeTableStock moves the pending table pairs out of d.tableStock. The workers
+// of alphaTask write the pairs without d.Lock, so the pairs must not share
+// memory with d.tableStock, which a second tableStatsExecutor can already use.
+func (d *dynamicCtx) takeTableStock() []tablePair {
 	d.Lock()
 	defer d.Unlock()
 
-	tbls := make([]tablePair, len(d.tableStock.tbls))
-	copy(tbls, d.tableStock.tbls)
-
+	tbls := d.tableStock.tbls
+	d.tableStock.tbls = nil
 	return tbls
 }
 
@@ -1959,6 +1959,10 @@ func (d *dynamicCtx) tableStatsExecutor(
 				return err
 			}
 
+			d.Lock()
+			changed := len(d.tableStock.tbls) > 0
+			d.Unlock()
+
 			if timeout, err = d.runStatsCollectionRound(
 				newCtx, service,
 			); err != nil {
@@ -1971,7 +1975,7 @@ func (d *dynamicCtx) tableStatsExecutor(
 			d.Lock()
 
 			executeTicker.Reset(d.conf.UpdateDuration)
-			if len(d.tableStock.tbls) > 0 && !timeout && err == nil {
+			if changed && !timeout && err == nil {
 				// if alpha timeout, this round should mark as failed,
 				// skip the update of the special stats start.
 				if _, err = d.updateSpecialStatsStart(
@@ -1988,20 +1992,29 @@ func (d *dynamicCtx) tableStatsExecutor(
 	}
 }
 
-// runStatsCollectionRound hands the stock collected by prepare to one alpha
-// collection round. It is the per-tick handoff tableStatsExecutor performs;
-// the statistics regression exercises this same production function so that
-// the ownership of the handed-over memory is proven on the path the executor
-// uses, not a test copy of it. alphaTask's ants workers write the given
-// tablePair elements without d.Lock, so the stock is passed as a detached
-// snapshot: any aliasing here races a concurrent tableStatsExecutor round's
-// getChangedTableList append and cleanTableStock rewrite on the shared
-// backing array, which is the data race reported in issue #27702.
+// runStatsCollectionRound updates the statistics of the tables that prepare
+// collected. After a restart or a large load these can be millions, so alphaTask
+// gets a part at a time, which bounds its queue.
 func (d *dynamicCtx) runStatsCollectionRound(
 	ctx context.Context,
 	service string,
 ) (timeout bool, err error) {
-	return d.alphaTask(ctx, service, d.snapshotTableStock(), "main routine")
+	tbls := d.takeTableStock()
+	sortTablePairs(tbls)
+	for part := range slices.Chunk(tbls, alphaTablesPerTask) {
+		if timeout, err = d.alphaTask(ctx, service, part, "main routine"); err != nil || timeout {
+			return
+		}
+	}
+	return
+}
+
+// The TN opens these tables. Their catalog rows are sorted by account and
+// database, so in this order it reads each catalog block once.
+func sortTablePairs(tbls []tablePair) {
+	slices.SortFunc(tbls, func(a, b tablePair) int {
+		return cmp.Or(cmp.Compare(a.acc, b.acc), cmp.Compare(a.db, b.db), cmp.Compare(a.tbl, b.tbl))
+	})
 }
 
 func (d *dynamicCtx) prepare(
@@ -2120,8 +2133,12 @@ func (d *dynamicCtx) alphaTask(
 		timeoutBuf = bytes.Buffer{}
 	)
 
-	// batCnt -> [200, 500]
-	batCnt := min(max(500, len(tbls)/5), 1000)
+	// A user waits for the statistics of a query. All other work leaves most of
+	// the time to the queries, because each table is opened on the TN.
+	batCnt, idle, maxPause := alphaBackgroundBatch, time.Duration(alphaBackgroundIdle), 5*time.Second
+	if caller == queryStatsCaller {
+		batCnt, idle, maxPause = min(max(500, len(tbls)/5), 1000), 1, time.Second
+	}
 
 	now := time.Now()
 	defer func() {
@@ -2146,11 +2163,7 @@ func (d *dynamicCtx) alphaTask(
 		return
 	}
 
-	// The TN opens these tables. Their catalog rows are sorted by account and
-	// database, so in this order it reads each catalog block once.
-	slices.SortFunc(tbls, func(a, b tablePair) int {
-		return cmp.Or(cmp.Compare(a.acc, b.acc), cmp.Compare(a.db, b.db), cmp.Compare(a.tbl, b.tbl))
-	})
+	sortTablePairs(tbls)
 
 	for i := range tbls {
 		tbls[i].alphaOrder = orderCounter
@@ -2247,33 +2260,37 @@ func (d *dynamicCtx) alphaTask(
 				submitted++
 				wg.Add(1)
 
+				// Only this copy has the queue and the state, so the list of all tables
+				// does not keep them. It has the queue from the start: this task waits
+				// for a result of each table, also of one that cannot be subscribed.
+				tbl := tbls[i]
+				tbl.errChan = errQueue
+
 				err = d.alphaTaskPool.Submit(func() {
 					defer wg.Done()
 
-					var err2 error
-					var pState *logtailreplay.PartitionState
-					if !tbls[i].onlyUpdateTS {
-						if pState, err2 = subscribeTable(ctx, service, d.de, tbls[i]); err2 != nil {
-							logutil.Info(logHeader,
-								zap.String("source", "alpha task"),
-								zap.String("subscribe failed", err2.Error()),
-								zap.String("tbl", tbls[i].String()))
+					if !tbl.onlyUpdateTS {
+						pState, err2 := subscribeTable(ctx, service, d.de, tbl)
+						if err2 != nil {
+							if ctx.Err() == nil {
+								logutil.Info(logHeader,
+									zap.String("source", "alpha task"),
+									zap.String("subscribe failed", err2.Error()),
+									zap.String("tbl", tbl.String()))
+							}
 
-							tbls[i].Done(err2)
+							tbl.Done(err2)
 							return
 						}
+						tbl.pState = pState
 					}
 
-					tbls[i].errChan = errQueue
-					// Only the queue holds the state, not the list of all tables.
-					tbl := tbls[i]
-					tbl.pState = pState
 					d.sendTablePair(ctx, tbl)
 				})
 
 				if err != nil {
 					wg.Done()
-					tbls[i].Done(err)
+					tbl.Done(err)
 				}
 			}
 
@@ -2290,8 +2307,8 @@ func (d *dynamicCtx) alphaTask(
 
 			dur := time.Since(start)
 			// the longer the update takes, the longer we would pause,
-			// but waiting for 1s at most, 50ms at least.
-			ticker.Reset(max(min(dur, time.Second), time.Millisecond*50))
+			// but at least 50ms.
+			ticker.Reset(max(min(idle*dur, maxPause), time.Millisecond*50))
 
 			processed += submitted
 			tbls = tbls[submitted:]
