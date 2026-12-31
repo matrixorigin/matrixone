@@ -241,23 +241,9 @@ var NewTableChangeStream = func(
 	}
 	opts.fillDefaults()
 
-	// Create watermark key
-	watermarkKey := &WatermarkKey{
-		AccountId: accountId,
-		TaskId:    taskId,
-		DBName:    tableInfo.SourceDbName,
-		TableName: tableInfo.SourceTblName,
-	}
-
-	// Create transaction manager
-	txnManager := NewTransactionManager(
-		sinker,
-		watermarkUpdater,
-		accountId,
-		taskId,
-		tableInfo.SourceDbName,
-		tableInfo.SourceTblName,
-	)
+	key := tableInfo.WatermarkKey(accountId, taskId)
+	watermarkKey := &key
+	txnManager := NewTransactionManager(sinker, watermarkUpdater, watermarkKey)
 
 	// Calculate column indices
 	// batch columns layout:
@@ -1187,14 +1173,7 @@ func (s *TableChangeStream) processWithTxn(
 	packer *types.Packer,
 	ar *ActiveRoutine,
 ) (err error) {
-	// Get relation
 	s.progressTracker.SetState("reading")
-	_, _, rel, err := GetRelationById(ctx, s.cnEngine, txnOp, s.tableInfo.SourceTblId)
-	if err != nil {
-		// Table may have been truncated - retryable will be determined in processOneRound
-		return err
-	}
-
 	// Get time range
 	fromTs, err := s.watermarkUpdater.GetFromCache(ctx, s.watermarkKey)
 	if err != nil {
@@ -1216,22 +1195,13 @@ func (s *TableChangeStream) processWithTxn(
 		return nil // Graceful end
 	}
 
-	toTs := types.TimestampToTS(GetSnapshotTS(txnOp))
+	snapshot := types.TimestampToTS(GetSnapshotTS(txnOp))
+	toTs := snapshot
 	tsCapped := false
 	if !s.endTs.IsEmpty() && toTs.GT(&s.endTs) {
 		toTs = s.endTs
 		tsCapped = true
 	}
-
-	// Consolidated debug log for time range (avoid excessive INFO logging in hot path)
-	logutil.Debug(
-		"cdc.table_stream.time_range",
-		zap.String("table", s.tableInfo.String()),
-		zap.String("from-ts", fromTs.ToString()),
-		zap.String("to-ts", toTs.ToString()),
-		zap.String("end-ts", s.endTs.ToString()),
-		zap.Bool("ts-capped", tsCapped),
-	)
 
 	if !toTs.GT(&fromTs) {
 		logutil.Info(
@@ -1242,6 +1212,32 @@ func (s *TableChangeStream) processWithTxn(
 			zap.Bool("to-ts-gt-from-ts", toTs.GT(&fromTs)),
 		)
 		return s.handleSnapshotNoProgress(ctx, fromTs, toTs)
+	}
+
+	if fromTs.IsEmpty() {
+		// A newer full scan has no tombstones for rows delivered by a
+		// previous attempt. Read the same snapshot until it is acknowledged.
+		toTs, err = s.watermarkUpdater.BeginSnapshot(ctx, s.watermarkKey, s.tableInfo.SourceTblId, toTs)
+		if err != nil {
+			return err
+		}
+		if toTs.LT(&snapshot) {
+			txnOp = txnOp.CloneSnapshotOp(toTs.ToTimestamp())
+		}
+	}
+	// Consolidated debug log for time range (avoid excessive INFO logging in hot path)
+	logutil.Debug(
+		"cdc.table_stream.time_range",
+		zap.String("table", s.tableInfo.String()),
+		zap.String("from-ts", fromTs.ToString()),
+		zap.String("to-ts", toTs.ToString()),
+		zap.String("end-ts", s.endTs.ToString()),
+		zap.Bool("ts-capped", tsCapped),
+	)
+
+	_, _, rel, err := GetRelationById(ctx, s.cnEngine, txnOp, s.tableInfo.SourceTblId)
+	if err != nil {
+		return err
 	}
 
 	s.resetWatermarkStallState()
@@ -1291,14 +1287,7 @@ func (s *TableChangeStream) processWithTxn(
 	s.dataProcessor.SetTransactionRange(fromTs, toTs)
 	defer s.dataProcessor.Cleanup()
 
-	// One split batch can contain several autocommitted statements. After
-	// handoff even a pause or a rejected later statement cannot prove that
-	// the target is empty. Do not recollect a newer snapshot from zero.
-	var splitSnapshotSent bool
 	defer func() {
-		if err != nil && splitSnapshotSent {
-			err = &snapshotCommitError{cause: err, end: toTs}
-		}
 		if err != nil || ctx.Err() != nil {
 			if err != nil && IsPauseOrCancelError(err.Error()) {
 				return // Skip cleanup for control signals; caller handles shutdown
@@ -1372,13 +1361,13 @@ func (s *TableChangeStream) processWithTxn(
 			return err
 		}
 
-		// FIX: Check pause before processing NoMoreData
-		// NoMoreData triggers commit which updates watermark
-		// If pause signal arrived after last select but before commit,
-		// we must catch it here to prevent watermark update during pause
-		// This fixes the race condition that caused 1144 rows loss in production
+		// Some collectors signal EOF on cancellation. Never treat it as
+		// successful completion of a partially consumed snapshot.
 		if changeData.Type == ChangeTypeNoMoreData {
 			select {
+			case <-ctx.Done():
+				s.progressTracker.EndRound(false, ctx.Err())
+				return ctx.Err()
 			case <-ar.Pause:
 				logutil.Info(
 					"cdc.table_stream.pause_before_final_commit",
@@ -1417,10 +1406,6 @@ func (s *TableChangeStream) processWithTxn(
 		if err = s.dataProcessor.ProcessChange(ctx, changeData); err != nil {
 			s.progressTracker.EndRound(false, err)
 			return err
-		}
-
-		if changeData.Type == ChangeTypeSnapshot && rows > 0 && fromTs.IsEmpty() && s.dataProcessor.initSnapshotSplitTxn {
-			splitSnapshotSent = true
 		}
 
 		// Track batch processing

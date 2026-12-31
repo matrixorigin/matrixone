@@ -835,13 +835,7 @@ func (s *mysqlSinker2) Sink(ctx context.Context, data *DecoderOutput) {
 	s.closeMutex.RUnlock()
 
 	// Validate watermark (ensure we're not processing old data)
-	key := WatermarkKey{
-		AccountId: s.accountId,
-		TaskId:    s.taskId,
-		DBName:    s.dbTblInfo.SourceDbName,
-		TableName: s.dbTblInfo.SourceTblName,
-	}
-
+	key := s.dbTblInfo.WatermarkKey(s.accountId, s.taskId)
 	watermark, err := s.watermarkUpdater.GetFromCache(ctx, &key)
 	if err != nil {
 		logutil.Error("cdc.mysql_sinker2.get_watermark_failed",

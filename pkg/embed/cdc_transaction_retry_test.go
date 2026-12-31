@@ -386,7 +386,8 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 				// The initial 0-0 watermark can precede sink DDL. Wait for a
 				// committed checkpoint before reading the target in either phase.
 				if err == nil && state == cdc.CDCState_Running && wm != "" {
-					checkpoint := types.StringToTS(wm)
+					checkpoint, parseErr := cdc.CommittedWatermark(ctx, wm)
+					require.NoError(t, parseErr)
 					if after.LT(&checkpoint) {
 						queries++
 						got, rowErr = rows(wait, dst)
@@ -537,8 +538,8 @@ func startCDCBeginFaultProxy(t *testing.T, ctx context.Context, targetPort int, 
 	return listener.Addr().(*net.TCPAddr).Port
 }
 
-// TestCDCReplayPendingWatermark reproduces a sink commit that is visible
-// after a crash loses the corresponding checkpoint.
+// TestCDCReplayPendingWatermark simulates a lost checkpoint after a real
+// sink commit by restoring the last durable position while the task is paused.
 func TestCDCReplayPendingWatermark(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
@@ -549,10 +550,16 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
+		var taskID string
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
 			assert.NoError(t, dropCDCTestTask(cleanup, db, "replay_gap"))
+			// DROP requests asynchronous cancellation. Keep the source alive
+			// until the reader has stopped using it.
+			if taskID != "" {
+				assert.NoError(t, waitForCDCReaderExit(cleanup, cdc.GetObservabilityManager().GetProgressMonitor(), taskID))
+			}
 			for _, stmt := range []string{
 				"DROP PITR IF EXISTS replay_gap_pitr",
 				"DROP DATABASE IF EXISTS replay_src", "DROP DATABASE IF EXISTS replay_dst",
@@ -573,7 +580,6 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		uri := fmt.Sprintf("mysql://sys#dump:111@127.0.0.1:%d", port)
 		exec(fmt.Sprintf("CREATE CDC replay_gap '%s' 'matrixone' '%s' 'replay_src.t:replay_dst.t' {'Level'='table'}", uri, uri))
 
-		var taskID string
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT task_id FROM mo_catalog.mo_cdc_task WHERE task_name='replay_gap'").Scan(&taskID))
 		status := func() (state, wm string, err error) {
 			err = db.QueryRowContext(ctx, `SELECT t.state, w.watermark
@@ -591,7 +597,10 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 					return
 				}
 				assert.Equal(c, state, current)
-				checkpoint := types.StringToTS(wm)
+				checkpoint, parseErr := cdc.CommittedWatermark(ctx, wm)
+				if !assert.NoError(c, parseErr) {
+					return
+				}
 				assert.False(c, checkpoint.IsEmpty())
 				assert.True(c, checkpoint.GE(&target), "watermark %s behind %s", wm, target.ToString())
 			}, 40*time.Second, 200*time.Millisecond)
@@ -620,10 +629,11 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		require.NoError(t, err)
 		wait("paused", types.TS{})
 		flushCDCWatermarkForRead(t, ctx, cn, updater)
-		// The real sink committed key 3. Rewind only the paused task's
-		// checkpoint, after evicting any cached progress on either CN.
-		key := &cdc.WatermarkKey{TaskId: taskID, DBName: "replay_src", TableName: "t"}
-		require.NoError(t, updater.RemoveCachedWM(ctx, key))
+		// The real sink committed key 3. A new execution must recover from
+		// the persisted checkpoint even if the old process retains a cache.
+		var oldOwner string
+		require.NoError(t, db.QueryRowContext(ctx, "select reserved2 from mo_catalog.mo_cdc_task where task_id=?", taskID).Scan(&oldOwner))
+		require.NotEmpty(t, oldOwner)
 		stmt := fmt.Sprintf(`UPDATE mo_catalog.mo_cdc_watermark SET watermark='%s'
             WHERE account_id=0 AND task_id='%s' AND db_name='replay_src' AND table_name='t'`, before, taskID)
 		res, err := cn.RawService().(cnservice.Service).GetSQLExecutor().Exec(
@@ -643,6 +653,10 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		_, err = db.ExecContext(ctx, "RESUME CDC TASK replay_gap")
 		require.NoError(t, err)
 		wait("running", target)
+		var newOwner string
+		require.NoError(t, db.QueryRowContext(ctx, "select reserved2 from mo_catalog.mo_cdc_task where task_id=?", taskID).Scan(&newOwner))
+		require.NotEmpty(t, newOwner)
+		require.NotEqual(t, oldOwner, newOwner)
 		// Once progress is durable, a stale key is divergence, not lag.
 		require.Equal(t, "1,4,5", keys("SELECT group_concat(id ORDER BY id) FROM replay_src.t"))
 		require.Equal(t, "1,4,5", keys(sinkKeys))

@@ -210,7 +210,7 @@ const (
 	CDCGetWatermarkWhereSqlTemplate = "SELECT " +
 		"%s " +
 		"FROM " +
-		"`mo_catalog`.`mo_cdc_watermark` " +
+		"`mo_catalog`.`mo_cdc_watermark` JOIN `mo_catalog`.`mo_cdc_task` USING (account_id, task_id) " +
 		"WHERE %s"
 
 	CDCOnDuplicateUpdateWatermarkTemplate = "INSERT INTO " +
@@ -757,13 +757,6 @@ func (b cdcSQLBuilder) GetTaskStateSQL(
 	)
 }
 
-// Resume can clear ordinary errors, but cannot resolve a lost COMMIT reply.
-// Match only non-retryable metadata; an explicit restart clears all errors.
-func (b cdcSQLBuilder) ClearResumableTableErrorsSQL(accountID uint64, taskID string) string {
-	return b.ClearTaskTableErrorsSQL(accountID, taskID) +
-		" AND err_msg NOT LIKE 'N:%" + snapshotCommitUnknown + "%'"
-}
-
 // ClearTaskTableErrorsSQL generates SQL to clear error messages for all tables in a task
 func (b cdcSQLBuilder) ClearTaskTableErrorsSQL(
 	accountId uint64,
@@ -960,14 +953,14 @@ func (b cdcSQLBuilder) OnDuplicateUpdateWatermarkSQL(
 	)
 }
 
-// Lock each live task in the INSERT itself. DROP deletes the same task row
-// before its watermarks, so even a first insert is ordered against DROP.
-func (b cdcSQLBuilder) insertLiveWatermarksSQL(columns, rows string) string {
+// Lock the task row in the write itself. Both DROP and ownership transfer
+// change that row. A queued job carries the execution that produced it.
+func (b cdcSQLBuilder) insertLiveWatermarksSQL(column, rows string) string {
 	return "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
-		"(account_id, task_id, db_name, table_name, " + columns + ") " +
-		"SELECT src.* FROM (VALUES " + rows + ") AS src " +
-		"JOIN `mo_catalog`.`mo_cdc_task` AS t " +
-		"ON t.account_id = src.column_0 AND t.task_id = src.column_1 FOR UPDATE"
+		"(account_id, task_id, db_name, table_name, " + column + ") " +
+		"SELECT src.column_0, src.column_1, src.column_2, src.column_3, src.column_4 FROM (VALUES " + rows + ") AS src " +
+		"JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 " +
+		"AND t.reserved2 = src.column_5 FOR UPDATE"
 }
 
 func (b cdcSQLBuilder) UpsertLiveWatermarkErrorsSQL(rows string) string {

@@ -47,7 +47,7 @@ func (*ownedStateSQL) QueryContext(context.Context, string, ...any) (*sql.Rows, 
 func (s *ownedStateSQL) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
 	s.catalog.mu.Lock()
 	defer s.catalog.mu.Unlock()
-	if query == cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL(1, "task") {
+	if query == cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(1, "task") {
 		return ownedCatalogTestResult(1), nil
 	}
 	var to, from string

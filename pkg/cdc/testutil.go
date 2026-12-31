@@ -256,6 +256,9 @@ func ParseInsert(inputSql string) (result ParseResult, err error) {
 		return result, moerr.NewInternalErrorNoCtxf("no values found in sql: %s", inputSql)
 	}
 
+	// INSERT ... SELECT projects the leading VALUES columns. Trailing
+	// columns used only to join a second table are not inserted.
+	project := strings.Contains(inputSql[:valuesIndex], "SELECT ")
 	result.rows = make([][]string, 0, len(allMatches))
 	for _, match := range allMatches {
 		if len(match) != 2 {
@@ -265,6 +268,9 @@ func ParseInsert(inputSql string) (result ParseResult, err error) {
 		row := make([]string, 0, len(values))
 		for _, value := range values {
 			row = append(row, trimQuote(strings.TrimSpace(value)))
+		}
+		if n := len(result.projectionColumns); project && n > 0 && n < len(row) {
+			row = row[:n]
 		}
 		result.rows = append(result.rows, row)
 	}
@@ -355,13 +361,21 @@ func (m *mockSQLExecutor) executeSelect(selectSql string) ie.InternalExecResult 
 	columnIds := make([]int, 0, len(selectResult.projectionColumns))
 	columnIdMap := m.columnIds[key]
 	for _, column := range selectResult.projectionColumns {
-		columnIds = append(columnIds, columnIdMap[column])
+		if column == "reserved2" { // Joined task in the in-memory fixture.
+			columnIds = append(columnIds, -1)
+		} else {
+			columnIds = append(columnIds, columnIdMap[column])
+		}
 	}
 	retData := make([][]any, 0, len(rows))
 	for _, row := range rows {
 		retRow := make([]any, 0, len(columnIds))
 		for _, columnId := range columnIds {
-			retRow = append(retRow, row[columnId])
+			if columnId < 0 {
+				retRow = append(retRow, "")
+			} else {
+				retRow = append(retRow, row[columnId])
+			}
 		}
 		retData = append(retData, retRow)
 	}
@@ -581,9 +595,6 @@ func (m *mockSQLExecutor) Insert(
 			insertMode = 1
 		}
 	} else {
-		if len(columns) != len(fullColumns) {
-			return moerr.NewInternalErrorNoCtxf("columns length mismatch: %d != %d", len(columns), len(fullColumns))
-		}
 		if hasPK {
 			insertMode = 2
 		} else {
@@ -619,7 +630,7 @@ func (m *mockSQLExecutor) Insert(
 		for _, tuple := range tuples {
 			row := make([]string, len(fullColumns))
 			for i, cell := range tuple {
-				row[columnsIdMap[i]] = cell
+				row[columnIds[columns[i]]] = cell
 			}
 		}
 	case 2:
@@ -638,7 +649,7 @@ func (m *mockSQLExecutor) Insert(
 			newPKs = append(newPKs, pkValue)
 			row := make([]string, len(fullColumns))
 			for i, cell := range tuple {
-				row[columnsIdMap[i]] = cell
+				row[columnIds[columns[i]]] = cell
 			}
 			newRows = append(newRows, row)
 		}

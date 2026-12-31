@@ -136,7 +136,7 @@ func newDataProcessorHarness(t *testing.T, splitSnapshot bool) *dataProcessorHar
 
 	sinker := newDataProcessorRecordingSinker()
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 
 	dp := NewDataProcessor(
 		sinker,
@@ -197,7 +197,7 @@ func TestNewDataProcessor(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -227,7 +227,7 @@ func TestDataProcessor_SetTransactionRange(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -258,7 +258,7 @@ func TestDataProcessor_ProcessChange_Snapshot(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -304,7 +304,7 @@ func TestDataProcessor_ProcessChange_Snapshot_WithSplitTxn(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -349,7 +349,7 @@ func TestDataProcessor_ProcessChange_TailWip(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -390,7 +390,7 @@ func TestDataProcessor_ProcessChange_TailDone(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -432,7 +432,7 @@ func TestDataProcessor_ProcessChange_NoMoreData(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -478,7 +478,7 @@ func TestDataProcessor_ProcessChange_SinkerError(t *testing.T) {
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	sinker.err = moerr.NewInternalError(ctx, "test error")
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -512,7 +512,7 @@ func TestDataProcessor_Cleanup(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -543,7 +543,7 @@ func TestDataProcessor_GetAtmBatches(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -816,7 +816,7 @@ func TestDataProcessor_RandomizedSequence_WithDelays_NoDeadlock(t *testing.T) {
 
 	sinker := newSlowDataProcessorSinker(3 * time.Millisecond)
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -899,7 +899,7 @@ func TestDataProcessor_Cleanup_Concurrent(t *testing.T) {
 
 	sinker := &mockDataProcessorSinker{mockSinker: &mockSinker{}}
 	updater := newMockWatermarkUpdater()
-	txnMgr := NewTransactionManager(sinker, updater, 1, "task1", "db1", "table1")
+	txnMgr := NewTransactionManager(sinker, updater, &WatermarkKey{AccountId: 1, TaskId: "task1", DBName: "db1", TableName: "table1"})
 	packerPool := fileservice.NewPool(
 		128,
 		func() *types.Packer { return types.NewPacker() },
@@ -1215,11 +1215,6 @@ func TestRoundCheckpointFailure(t *testing.T) {
 			h.sinker.resetOps()
 			err := h.dp.ProcessChange(ctx, &ChangeData{Type: ChangeTypeNoMoreData})
 			require.ErrorIs(t, err, cause)
-			if tc.initial && tc.txn {
-				var unknown *snapshotCommitError
-				require.ErrorAs(t, err, &unknown)
-				require.Equal(t, to, unknown.end)
-			}
 			require.NoError(t, h.txnMgr.EnsureCleanup(ctx))
 			require.NoError(t, h.txnMgr.CommitTransaction(ctx))
 			want := []string{"sink", "dummy"}

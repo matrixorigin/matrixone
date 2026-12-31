@@ -90,9 +90,9 @@ func TestGetErrorMsg(t *testing.T) {
 	taskID := uuid.New().String()
 	// Only the task identity participates in the late error write fence.
 	require.NoError(t, exec_sql(disttaeEngine, ctxWithTimeout,
-		"create table mo_catalog.mo_cdc_task (account_id bigint unsigned, task_id uuid, primary key(account_id, task_id))"))
+		"create table mo_catalog.mo_cdc_task (account_id bigint unsigned, task_id uuid, reserved2 text, primary key(account_id, task_id))"))
 	require.NoError(t, exec_sql(disttaeEngine, ctxWithTimeout,
-		fmt.Sprintf("insert into mo_catalog.mo_cdc_task values (%d, '%s')", accountId, taskID)))
+		fmt.Sprintf("insert into mo_catalog.mo_cdc_task values (%d, '%s', '')", accountId, taskID)))
 
 	ie := &mockCDCIE{de: disttaeEngine}
 	hasError, err := frontend.GetTableErrMsg(ctxWithTimeout, accountId, ie, taskID, &cdc.DbTableInfo{
@@ -113,9 +113,9 @@ func TestGetErrorMsg(t *testing.T) {
 	require.False(t, hasError)
 	require.NoError(t, err)
 
-	values := fmt.Sprintf("(%d, '%s', '%s', '%s', '%s')", accountId, taskID, "test_db", "test_table", "error_msg")
+	values := fmt.Sprintf("(%d, '%s', '%s', '%s', '%s', '')", accountId, taskID, "test_db", "test_table", "error_msg")
 	dropped := uuid.New().String()
-	rows := "ROW" + values + fmt.Sprintf(",ROW(%d, '%s', 'test_db', 'test_table', 'late'),ROW(%d, '%s', 'test_db', 'test_table', 'other')",
+	rows := "ROW" + values + fmt.Sprintf(",ROW(%d, '%s', 'test_db', 'test_table', 'late', ''),ROW(%d, '%s', 'test_db', 'test_table', 'other', '')",
 		accountId, dropped, accountId+1, taskID)
 	err = exec_sql(disttaeEngine, ctxWithTimeout, cdc.CDCSQLBuilder.UpsertLiveWatermarkErrorsSQL(rows))
 	require.NoError(t, err)

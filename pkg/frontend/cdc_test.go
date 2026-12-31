@@ -1075,8 +1075,8 @@ func TestRegisterCdcExecutor(t *testing.T) {
 		),
 	))
 
-	sql7 := "update mo_catalog.mo_cdc_task set state=?, err_msg=? where account_id=? and task_id=? and state=?"
-	mock.ExpectExec(regexp.QuoteMeta(sql7)).WithArgs(cdc.CDCState_Running, "", uint64(0), "00000000-0000-0000-0000-000000000000", cdc.CDCState_Running).WillReturnResult(sqlmock.NewResult(1, 1))
+	sql7 := "update mo_catalog.mo_cdc_task set state=?, err_msg=?, reserved2=? where account_id=? and task_id=? and state=?"
+	mock.ExpectExec(regexp.QuoteMeta(sql7)).WithArgs(cdc.CDCState_Running, "", sqlmock.AnyArg(), uint64(0), "00000000-0000-0000-0000-000000000000", cdc.CDCState_Running).WillReturnResult(sqlmock.NewResult(1, 1))
 
 	genSqlIdx := func(sql string) int {
 		if sql == stateSQL {
@@ -1447,6 +1447,7 @@ func Test_GetWatermark(t *testing.T) {
 	sql := cdc.CDCSQLBuilder.GetWatermarkSQL(sysAccountID, "taskID-1")
 	mrs := newMrsForGetWatermark([][]interface{}{
 		{"db1", "tb1", "0-0", ""},
+		{"db1", "pending", "snapshot:42:123-4", ""},
 	})
 	bh.sql2result[sql] = mrs
 
@@ -1464,7 +1465,7 @@ func Test_GetWatermark(t *testing.T) {
 				accountId: uint64(sysAccountID),
 				taskId:    "taskID-1",
 			},
-			wantS: "{\n  \"db1.tb1\": " + timestamp.Timestamp{}.ToStdTime().In(time.Local).String() + ",\n}",
+			wantS: fmt.Sprintf("{\n  \"db1.tb1\": %[1]s,\n  \"db1.pending\": %[1]s,\n}", timestamp.Timestamp{}.ToStdTime().In(time.Local).String()),
 		},
 	}
 	for _, tt := range tests {
@@ -1681,7 +1682,7 @@ func TestCdcTask_Resume(t *testing.T) {
 	sqls := capture.capturedExecSQLs()
 	require.Len(t, sqls, 2)
 	require.Contains(t, sqls[0], "AND state = 'running'")
-	require.Equal(t, cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL(1, ""), sqls[1])
+	require.Equal(t, cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(1, ""), sqls[1])
 }
 
 func TestCdcTask_Restart(t *testing.T) {
@@ -2814,6 +2815,10 @@ func TestTaskExecutor_initAesKeyByInternalExecutor(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func (exec *CDCTaskExecutor) handleNewTables(tables map[uint32]cdc.TblMap) error {
+	return exec.handleNewTablesForGeneration(&cdcStartAttempt{generation: exec.callbackGeneration.Load()}, tables)
+}
+
 func TestCdcTask_handleNewTables(t *testing.T) {
 	stub1 := gostub.Stub(&cdc.GetTxnOp, func(context.Context, engine.Engine, client.TxnClient, string) (client.TxnOperator, error) {
 		return nil, nil
@@ -3205,7 +3210,7 @@ func TestCdcTask_StaleCallbackDoesNotFailRestartGeneration(t *testing.T) {
 	})
 	defer stubGetTableErrMsg.Reset()
 
-	err := cdcTask.handleNewTablesForGeneration(staleGeneration, map[uint32]cdc.TblMap{
+	err := cdcTask.handleNewTablesForGeneration(&cdcStartAttempt{generation: staleGeneration}, map[uint32]cdc.TblMap{
 		0: {
 			"db1.tb1": &cdc.DbTableInfo{
 				SourceDbName:  "db1",
@@ -3276,7 +3281,7 @@ func TestCdcTask_RestartDrainsInflightHandleNewTablesCallback(t *testing.T) {
 
 	callbackDone := make(chan error, 1)
 	go func() {
-		callbackDone <- cdcTask.handleNewTablesForGeneration(cdcTask.callbackGeneration.Load(), map[uint32]cdc.TblMap{
+		callbackDone <- cdcTask.handleNewTablesForGeneration(&cdcStartAttempt{generation: cdcTask.callbackGeneration.Load()}, map[uint32]cdc.TblMap{
 			0: {
 				"db1.tb1": &cdc.DbTableInfo{
 					SourceDbName:  "db1",

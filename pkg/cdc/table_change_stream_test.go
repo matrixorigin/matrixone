@@ -79,7 +79,37 @@ func createTestStream(mp *mpool.MPool, tableInfo *DbTableInfo, opts ...TableChan
 	)
 }
 
+// Each stream harness represents one table. Keep its first read boundary
+// across attempts independently of acknowledged progress.
+type testSnapshotStore struct {
+	mu  sync.Mutex
+	end types.TS
+	err error
+}
+
+func (m *testSnapshotStore) BeginSnapshot(_ context.Context, _ *WatermarkKey, _ uint64, proposed types.TS) (types.TS, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return types.TS{}, m.err
+	}
+	if m.end.IsEmpty() {
+		m.end = proposed
+	}
+	return m.end, nil
+}
+
+type harnessUpdater struct {
+	*CDCWatermarkUpdater
+	testSnapshotStore
+}
+
+func (u *harnessUpdater) BeginSnapshot(ctx context.Context, key *WatermarkKey, id uint64, proposed types.TS) (types.TS, error) {
+	return u.testSnapshotStore.BeginSnapshot(ctx, key, id, proposed)
+}
+
 type watermarkUpdaterStub struct {
+	testSnapshotStore
 	mu               sync.Mutex
 	watermarks       map[string]types.TS
 	errMsgs          []string
@@ -2131,7 +2161,7 @@ func newTableStreamHarness(t *testing.T, opts ...tableStreamHarnessOption) *tabl
 	} else {
 		defaultUpdater, _ := InitCDCWatermarkUpdaterForTest(t)
 		defaultUpdater.Start()
-		updater = defaultUpdater
+		updater = &harnessUpdater{CDCWatermarkUpdater: defaultUpdater}
 		updaterStop = defaultUpdater.Stop
 	}
 

@@ -72,7 +72,7 @@ func (m *retryableMockExecutor) Query(_ context.Context, _ string, _ ie.SessionO
 	parsed, err := ParseInsertOnDuplicateUpdate(m.lastSQL)
 	result := &InternalExecResultForTest{resultSet: &MysqlResultSetForTest{}, err: err}
 	for _, row := range parsed.rows {
-		result.resultSet.Data = append(result.resultSet.Data, []any{row[0], row[1], row[2], row[3], row[4]})
+		result.resultSet.Data = append(result.resultSet.Data, []any{row[0], row[1], row[2], row[3], row[4], ""})
 	}
 	return result
 }
@@ -164,7 +164,7 @@ type checkpointDropExecutor struct {
 
 func (m *checkpointDropExecutor) Exec(ctx context.Context, sql string, opts ie.SessionOverrideOptions) error {
 	m.writes++
-	if !strings.Contains(sql, "JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 FOR UPDATE") {
+	if !strings.Contains(sql, "JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 AND t.reserved2 = src.column_5 FOR UPDATE") {
 		return m.mockSQLExecutor.Exec(ctx, sql, opts)
 	}
 	parsed, err := ParseInsert(strings.Split(sql, "ON DUPLICATE KEY UPDATE")[0])
@@ -799,30 +799,16 @@ func TestWatermarkUpdater_UpdateErrMsg_AfterStopUsesFallback(t *testing.T) {
 	require.False(t, exists)
 }
 
-func TestWatermarkUpdater_GetOrAddCommitted_AfterStopUsesFallback(t *testing.T) {
-	exec := &retryableMockExecutor{}
-	updater := NewCDCWatermarkUpdater("get-or-add-after-stop", exec)
-	updater.Start()
-	updater.Stop()
-
-	ctx := context.Background()
-	key := WatermarkKey{
-		AccountId: 10,
-		TaskId:    "task",
-		DBName:    "db",
-		TableName: "tbl",
-	}
-	ts := types.BuildTS(80, 3)
-
-	ret, err := updater.GetOrAddCommitted(ctx, &key, &ts)
-	require.NoError(t, err)
-	require.True(t, ret.Equal(&ts))
-
-	updater.RLock()
-	committed, ok := updater.cacheCommitted[key]
-	updater.RUnlock()
-	require.True(t, ok)
-	require.True(t, committed.Equal(&ts))
+func TestWatermarkUpdaterCannotInventProgressAfterStop(t *testing.T) {
+	u := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{})
+	u.Start()
+	u.Stop()
+	key := WatermarkKey{TaskId: "task", DBName: "db", TableName: "tbl"}
+	candidate := types.BuildTS(80, 3)
+	_, err := u.GetOrAddCommitted(t.Context(), &key, &candidate)
+	require.Error(t, err)
+	_, err = u.GetFromCache(t.Context(), &key)
+	require.ErrorIs(t, err, ErrNoWatermarkFound)
 }
 
 func TestWatermarkUpdater_CircuitBreakerHelpers(t *testing.T) {
@@ -1000,37 +986,17 @@ func TestWatermarkUpdater_MockSQLExecutor(t *testing.T) {
 	assert.NoError(t, err)
 	row1, err := tuples.Row(context.Background(), 1)
 	assert.NoError(t, err)
-	// row0 and row1 disorder
-	if row0[0] == "1" {
-		assert.Equal(t, []any{"1", "test", "db1", "t1", "1-1"}, row0)
-		assert.Equal(t, []any{"2", "test", "db1", "t2", "2-1"}, row1)
-		accountId, err := tuples.GetUint64(context.Background(), 0, 0)
-		assert.NoError(t, err)
-		assert.Equal(t, uint64(1), accountId)
-		accountId, err = tuples.GetUint64(context.Background(), 1, 0)
-		assert.NoError(t, err)
-		assert.Equal(t, uint64(2), accountId)
-		taskId, err := tuples.GetString(context.Background(), 0, 1)
-		assert.NoError(t, err)
-		assert.Equal(t, "test", taskId)
-		taskId, err = tuples.GetString(context.Background(), 1, 1)
-		assert.NoError(t, err)
-		assert.Equal(t, "test", taskId)
-	} else {
-		assert.Equal(t, []any{"2", "test", "db1", "t2", "2-1"}, row0)
-		assert.Equal(t, []any{"1", "test", "db1", "t1", "1-1"}, row1)
-		accountId, err := tuples.GetUint64(context.Background(), 0, 0)
-		assert.NoError(t, err)
-		assert.Equal(t, uint64(2), accountId)
-		accountId, err = tuples.GetUint64(context.Background(), 1, 0)
-		assert.NoError(t, err)
-		assert.Equal(t, uint64(1), accountId)
-		taskId, err := tuples.GetString(context.Background(), 0, 1)
-		assert.NoError(t, err)
-		assert.Equal(t, "test", taskId)
-		taskId, err = tuples.GetString(context.Background(), 1, 1)
-		assert.NoError(t, err)
-		assert.Equal(t, "test", taskId)
+	assert.ElementsMatch(t, [][]any{
+		{"1", "test", "db1", "t1", "1-1", ""},
+		{"2", "test", "db1", "t2", "2-1", ""},
+	}, [][]any{row0, row1})
+	for i := uint64(0); i < 2; i++ {
+		accountID, err := tuples.GetUint64(t.Context(), i, 0)
+		require.NoError(t, err)
+		assert.Contains(t, []uint64{1, 2}, accountID)
+		taskID, err := tuples.GetString(t.Context(), i, 1)
+		require.NoError(t, err)
+		assert.Equal(t, "test", taskID)
 	}
 
 	for i, job := range jobs {
@@ -1055,13 +1021,10 @@ func TestWatermarkUpdater_MockSQLExecutor(t *testing.T) {
 	assert.NoError(t, err)
 	row1, err = tuples.Row(context.Background(), 1)
 	assert.NoError(t, err)
-	if row0[0] == "1" {
-		assert.Equal(t, []any{"1", "test", "db1", "t1", "10-1"}, row0)
-		assert.Equal(t, []any{"2", "test", "db1", "t2", "11-1"}, row1)
-	} else {
-		assert.Equal(t, []any{"2", "test", "db1", "t2", "11-1"}, row0)
-		assert.Equal(t, []any{"1", "test", "db1", "t1", "10-1"}, row1)
-	}
+	assert.ElementsMatch(t, [][]any{
+		{"1", "test", "db1", "t1", "10-1", ""},
+		{"2", "test", "db1", "t2", "11-1", ""},
+	}, [][]any{row0, row1})
 
 }
 
@@ -1540,12 +1503,12 @@ func TestCDCWatermarkUpdater_constructReadWMSQL(t *testing.T) {
 		Watermark: ts2,
 		Ok:        true,
 	}
-	expectedSql1 := "SELECT account_id, task_id, db_name, table_name, watermark FROM " +
-		"`mo_catalog`.`mo_cdc_watermark` WHERE " +
+	expectedSql1 := "SELECT account_id, task_id, db_name, table_name, watermark, reserved2 FROM " +
+		"`mo_catalog`.`mo_cdc_watermark` JOIN `mo_catalog`.`mo_cdc_task` USING (account_id, task_id) WHERE " +
 		"(account_id = 1 AND task_id = 'test' AND db_name = 'db1' AND table_name = 't1') OR " +
 		"(account_id = 2 AND task_id = 'test' AND db_name = 'db2' AND table_name = 't2')"
-	expectedSql2 := "SELECT account_id, task_id, db_name, table_name, watermark FROM " +
-		"`mo_catalog`.`mo_cdc_watermark` WHERE " +
+	expectedSql2 := "SELECT account_id, task_id, db_name, table_name, watermark, reserved2 FROM " +
+		"`mo_catalog`.`mo_cdc_watermark` JOIN `mo_catalog`.`mo_cdc_task` USING (account_id, task_id) WHERE " +
 		"(account_id = 2 AND task_id = 'test' AND db_name = 'db2' AND table_name = 't2') OR " +
 		"(account_id = 1 AND task_id = 'test' AND db_name = 'db1' AND table_name = 't1')"
 	realSql := u.constructReadWMSQL(keys)
@@ -1591,11 +1554,11 @@ func TestCDCWatermarkUpdater_constructAddWMSQL(t *testing.T) {
 	})
 	realSql := u.constructAddWMSQL(keys)
 	expectedSql := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
-		"(account_id, task_id, db_name, table_name, watermark, err_msg) SELECT src.* FROM (VALUES " +
+		"(account_id, task_id, db_name, table_name, watermark) SELECT src.column_0, src.column_1, src.column_2, src.column_3, src.column_4 FROM (VALUES " +
 		"ROW(1, 'test', 'db1', 't1', '1-1', '')," +
 		"ROW(2, 'test', 'db2', 't2', '2-1', '')," +
 		"ROW(3, 'test', 'db3', 't3', '3-1', '')) AS src " +
-		"JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 FOR UPDATE"
+		"JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 AND t.reserved2 = src.column_5 FOR UPDATE"
 
 	assert.Equal(t, expectedSql, realSql)
 }
@@ -1612,12 +1575,12 @@ func TestCDCWatermarkUpdater_constructBatchUpdateWMSQL(t *testing.T) {
 		keys[key] = WatermarkResult{Watermark: types.BuildTS(int64(i), 1)}
 	}
 	sql := u.constructBatchUpdateWMSQL(keys)
-	prefix := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` (account_id, task_id, db_name, table_name, watermark) SELECT src.* FROM (VALUES "
-	suffix := ") AS src JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 FOR UPDATE ON DUPLICATE KEY UPDATE watermark = VALUES(watermark)"
+	prefix := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` (account_id, task_id, db_name, table_name, watermark) SELECT src.column_0, src.column_1, src.column_2, src.column_3, src.column_4 FROM (VALUES "
+	suffix := ") AS src JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 AND t.reserved2 = src.column_5 FOR UPDATE ON DUPLICATE KEY UPDATE watermark = VALUES(watermark)"
 	require.True(t, strings.HasPrefix(sql, prefix))
 	require.True(t, strings.HasSuffix(sql, suffix))
 	rows := strings.TrimSuffix(strings.TrimPrefix(sql, prefix), suffix)
-	require.ElementsMatch(t, []string{"(1, 'test', 'db1', 't1', '1-1')", "(2, 'test', 'db2', 't2', '2-1')", "(3, 'test', 'db3', 't3', '3-1')"}, strings.Split(strings.TrimPrefix(rows, "ROW"), ",ROW"))
+	require.ElementsMatch(t, []string{"(1, 'test', 'db1', 't1', '1-1', '')", "(2, 'test', 'db2', 't2', '2-1', '')", "(3, 'test', 'db3', 't3', '3-1', '')"}, strings.Split(strings.TrimPrefix(rows, "ROW"), ",ROW"))
 }
 
 func TestCDCWatermarkUpdater_constructBatchUpdateWMErrMsgSQL(t *testing.T) {
@@ -1652,10 +1615,10 @@ func TestCDCWatermarkUpdater_constructBatchUpdateWMErrMsgSQL(t *testing.T) {
 	realSql := u.constructBatchUpdateWMErrMsgSQL(jobs)
 	expectedSql := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
 		"(account_id, task_id, db_name, table_name, err_msg) " +
-		"SELECT src.* FROM (VALUES ROW(1, 'test', 'db1', 't1', 'err1')," +
-		"ROW(2, 'test', 'db2', 't2', '')) AS src " +
+		"SELECT src.column_0, src.column_1, src.column_2, src.column_3, src.column_4 FROM (VALUES ROW(1, 'test', 'db1', 't1', 'err1', '')," +
+		"ROW(2, 'test', 'db2', 't2', '', '')) AS src " +
 		"JOIN `mo_catalog`.`mo_cdc_task` AS t " +
-		"ON t.account_id = src.column_0 AND t.task_id = src.column_1 FOR UPDATE " +
+		"ON t.account_id = src.column_0 AND t.task_id = src.column_1 AND t.reserved2 = src.column_5 FOR UPDATE " +
 		"ON DUPLICATE KEY UPDATE err_msg = VALUES(err_msg)"
 	assert.Equal(t, expectedSql, realSql)
 }

@@ -40,7 +40,7 @@ type errorOnlyWatermarkExecutor struct {
 
 func (m *errorOnlyWatermarkExecutor) Exec(_ context.Context, query string, _ ie.SessionOverrideOptions) error {
 	m.updateStatements = append(m.updateStatements, query)
-	if !strings.HasPrefix(query, "UPDATE `mo_catalog`.`mo_cdc_watermark` SET watermark=") {
+	if !strings.HasPrefix(query, "UPDATE `mo_catalog`.`mo_cdc_watermark` AS w JOIN") {
 		return moerr.NewInternalErrorNoCtx("unexpected SQL in error-only watermark test")
 	}
 	if m.updateErr != nil {
@@ -61,32 +61,13 @@ func (m *errorOnlyWatermarkExecutor) Query(_ context.Context, _ string, _ ie.Ses
 	if m.rowExists {
 		result.resultSet.Data = [][]interface{}{{
 			strconv.FormatUint(m.key.AccountId, 10), m.key.TaskId,
-			m.key.DBName, m.key.TableName, m.watermark,
+			m.key.DBName, m.key.TableName, m.watermark, m.key.ExecutionID,
 		}}
 	}
 	return result
 }
 
 func (m *errorOnlyWatermarkExecutor) ApplySessionOverride(ie.SessionOverrideOptions) {}
-
-func TestSnapshotCommitErrorSurvivesCatalogFailure(t *testing.T) {
-	ctx := t.Context()
-	u := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{failRemaining: 1})
-	u.Start()
-	defer u.Stop()
-	key := WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "t"}
-	unknown := &snapshotCommitError{cause: moerr.NewRPCTimeout(ctx), end: types.BuildTS(100, 0)}
-	retryable, classified := ClassifyRetryableError(unknown)
-	require.True(t, classified)
-	require.False(t, retryable)
-	require.ErrorContains(t, u.UpdateWatermarkErrMsg(ctx, &key, unknown.Error(), &ErrorContext{}), "mock exec failure")
-	u.UnmarkTaskPaused(key.TaskId)
-	u.ForgetTaskErrors(2, key.TaskId)
-	u.ForgetTaskErrors(1, "other")
-	require.True(t, u.HasUnresolvedSnapshot(key))
-	u.ForgetTaskErrors(1, key.TaskId)
-	require.False(t, u.HasUnresolvedSnapshot(key))
-}
 
 func TestWatermarkUpdaterInitializesErrorOnlyRow(t *testing.T) {
 	key := WatermarkKey{AccountId: 1, TaskId: "task'1", DBName: "db'1", TableName: "t'1"}
@@ -128,9 +109,25 @@ func TestWatermarkUpdaterInitializesErrorOnlyRow(t *testing.T) {
 			}
 			require.Equal(t, "retryable table error", exec.errMsg)
 			require.Len(t, exec.updateStatements, 1)
-			require.Contains(t, exec.updateStatements[0], "watermark IS NULL OR watermark = ''")
-			require.Contains(t, exec.updateStatements[0], "db_name = 'db''1'")
+			require.Contains(t, exec.updateStatements[0], "watermark IS NULL OR w.watermark = ''")
+			require.Contains(t, exec.updateStatements[0], "db_name='db''1'")
 		})
+	}
+}
+
+func TestCommittedWatermarkHidesUnconfirmedSnapshot(t *testing.T) {
+	ctx := t.Context()
+	for _, value := range []string{"", "0-0", "snapshot:23:123-7"} {
+		ts, err := CommittedWatermark(ctx, value)
+		require.NoError(t, err)
+		require.True(t, ts.IsEmpty())
+	}
+	ts, err := CommittedWatermark(ctx, "123-7")
+	require.NoError(t, err)
+	require.Equal(t, types.BuildTS(123, 7), ts)
+	for _, value := range []string{"snapshot:0:123-7", "snapshot:23:0-0", "snapshot:23:bad", "123-4294967296"} {
+		_, err = CommittedWatermark(ctx, value)
+		require.Error(t, err, value)
 	}
 }
 

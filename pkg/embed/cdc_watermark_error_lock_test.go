@@ -44,15 +44,15 @@ func TestCDCWatermarkErrorWriteSerializesWithDrop(t *testing.T) {
 			require.NoError(t, cleanupErr)
 		}()
 		for _, stmt := range []string{
-			"create table " + schema + ".task (account_id bigint unsigned, task_id varchar(40), primary key(account_id,task_id))",
+			"create table " + schema + ".task (account_id bigint unsigned, task_id varchar(40), reserved2 text, primary key(account_id,task_id))",
 			"create table " + schema + ".watermark (account_id bigint unsigned, task_id varchar(40), db_name varchar(40), table_name varchar(40), err_msg text, primary key(account_id,task_id,db_name,table_name))",
-			"insert into " + schema + ".task values (0,'task')",
+			"insert into " + schema + ".task values (0,'task','')",
 		} {
 			_, err = db.ExecContext(ctx, stmt)
 			require.NoError(t, err, stmt)
 		}
 
-		query := cdc.CDCSQLBuilder.UpsertLiveWatermarkErrorsSQL("ROW(0,'task','db','tbl','error')")
+		query := cdc.CDCSQLBuilder.UpsertLiveWatermarkErrorsSQL("ROW(0,'task','db','tbl','error','')")
 		query = strings.ReplaceAll(query, "`mo_catalog`.`mo_cdc_watermark`", schema+".watermark")
 		query = strings.ReplaceAll(query, "`mo_catalog`.`mo_cdc_task`", schema+".task")
 		writer, err := db.BeginTx(ctx, nil)

@@ -312,10 +312,11 @@ func (t *CDCDao) GetTaskWatermark(
 					if watermarkStr, err = result.GetString(ctx, rowIdx, uint64(colIdx)); err != nil {
 						return
 					}
-					watermarkStr, err = TransformStdTimeString(watermarkStr)
-					if err != nil {
-						return
+					checkpoint, parseErr := cdc.CommittedWatermark(ctx, watermarkStr)
+					if parseErr != nil {
+						return "", parseErr
 					}
+					watermarkStr = checkpoint.ToTimestamp().ToStdTime().In(time.Local).String()
 				case "err_msg":
 					if errMsg, err = result.GetString(ctx, rowIdx, uint64(colIdx)); err != nil {
 						return

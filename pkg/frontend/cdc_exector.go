@@ -208,6 +208,7 @@ type CDCTaskExecutor struct {
 // lifecycle fields (activeRoutine, runningReaders, and detector registration)
 // cannot be cleaned up by an older generation after being reused.
 type cdcStartAttempt struct {
+	executionID  string
 	resume       bool
 	generation   uint64
 	holdCh       chan int
@@ -266,10 +267,11 @@ type cdcStartAttemptContextKey struct{}
 func newCDCStartAttempt(ctx context.Context, generation uint64) (context.Context, *cdcStartAttempt) {
 	ctx, cancel := context.WithCancel(ctx)
 	attempt := &cdcStartAttempt{
-		generation: generation,
-		holdCh:     make(chan int, 1),
-		cancel:     cancel,
-		done:       make(chan struct{}),
+		executionID: cdc.NewTaskId().String(),
+		generation:  generation,
+		holdCh:      make(chan int, 1),
+		cancel:      cancel,
+		done:        make(chan struct{}),
 	}
 	return context.WithValue(ctx, cdcStartAttemptContextKey{}, attempt), attempt
 }
@@ -793,7 +795,7 @@ func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
 		if !attempt.ready.Load() {
 			return moerr.NewInternalErrorNoCtx("CDC startup admission is pending")
 		}
-		return exec.handleNewTablesForGeneration(callbackGeneration, tbls)
+		return exec.handleNewTablesForGeneration(attempt, tbls)
 	}) {
 		logutil.Warn(
 			"cdc.frontend.task.duplicate_registration_detected",
@@ -2116,14 +2118,11 @@ func updateCDCTaskState(
 	return nil
 }
 
-func (exec *CDCTaskExecutor) handleNewTables(allAccountTbls map[uint32]cdc.TblMap) error {
-	return exec.handleNewTablesForGeneration(exec.callbackGeneration.Load(), allAccountTbls)
-}
-
 func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
-	callbackGeneration uint64,
+	attempt *cdcStartAttempt,
 	allAccountTbls map[uint32]cdc.TblMap,
 ) error {
+	callbackGeneration := attempt.generation
 	exec.callbackMu.RLock()
 	defer exec.callbackMu.RUnlock()
 
@@ -2229,12 +2228,8 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 		if !exec.matchAnyPattern(key, newTableInfo) {
 			continue
 		}
-		watermarkKey := cdc.WatermarkKey{
-			AccountId: uint64(exec.spec.Accounts[0].GetId()),
-			TaskId:    exec.spec.TaskId,
-			DBName:    newTableInfo.SourceDbName,
-			TableName: newTableInfo.SourceTblName,
-		}
+		newTableInfo.ExecutionID = attempt.executionID
+		watermarkKey := newTableInfo.WatermarkKey(uint64(accountId), exec.spec.TaskId)
 		hasError, err := GetTableErrMsg(ctx, accountId, exec.ie, exec.spec.TaskId, newTableInfo)
 		if err != nil {
 			logutil.Error(
@@ -2247,7 +2242,7 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 			failedTables[key] = err
 			continue
 		}
-		if hasError || (exec.watermarkUpdater != nil && exec.watermarkUpdater.HasUnresolvedSnapshot(watermarkKey)) {
+		if hasError {
 			if !exec.isCurrentCallbackGeneration(callbackGeneration) {
 				return nil
 			}
@@ -2532,12 +2527,7 @@ func (exec *CDCTaskExecutor) addExecPipelineForTable(
 	if exec.noFull {
 		watermark = types.TimestampToTS(txnOp.SnapshotTS())
 	}
-	watermarkKey := cdc.WatermarkKey{
-		AccountId: uint64(exec.spec.Accounts[0].GetId()),
-		TaskId:    exec.spec.TaskId,
-		DBName:    info.SourceDbName,
-		TableName: info.SourceTblName,
-	}
+	watermarkKey := info.WatermarkKey(uint64(exec.spec.Accounts[0].GetId()), exec.spec.TaskId)
 	if watermark, err = exec.watermarkUpdater.GetOrAddCommitted(
 		ctx,
 		&watermarkKey,

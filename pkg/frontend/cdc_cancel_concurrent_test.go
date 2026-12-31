@@ -740,7 +740,7 @@ func TestCancelAndWaitCancelsDetectorCallbackContext(t *testing.T) {
 	defer stub.Reset()
 	callbackDone := make(chan error, 1)
 	go func() {
-		callbackDone <- exec.handleNewTablesForGeneration(exec.callbackGeneration.Load(), nil)
+		callbackDone <- exec.handleNewTablesForGeneration(&cdcStartAttempt{generation: exec.callbackGeneration.Load()}, nil)
 	}()
 	select {
 	case <-entered:

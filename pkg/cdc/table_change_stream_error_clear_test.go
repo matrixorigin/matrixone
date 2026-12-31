@@ -27,6 +27,7 @@ import (
 
 // mockWatermarkUpdaterWithTracking tracks UpdateWatermarkErrMsg calls
 type mockWatermarkUpdaterWithTracking struct {
+	testSnapshotStore
 	watermarks map[string]types.TS
 	errorCalls []errorCall
 	mu         sync.Mutex

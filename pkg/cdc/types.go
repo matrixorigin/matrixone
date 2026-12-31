@@ -50,6 +50,8 @@ type ErrorContext struct {
 
 // WatermarkUpdater manages CDC watermarks
 type WatermarkUpdater interface {
+	// BeginSnapshot durably fixes the first full read before any delivery.
+	BeginSnapshot(ctx context.Context, key *WatermarkKey, tableID uint64, proposed types.TS) (types.TS, error)
 	RemoveCachedWM(ctx context.Context, key *WatermarkKey) (err error)
 	UpdateWatermarkErrMsg(ctx context.Context, key *WatermarkKey, errMsg string, errorCtx *ErrorContext) (err error)
 	GetFromCache(ctx context.Context, key *WatermarkKey) (watermark types.TS, err error)
@@ -294,6 +296,8 @@ type RowIterator interface {
 type DbTableInfo struct {
 	// Readers created from this discovery snapshot report to its CN generation.
 	runnerState *CDCStateManager
+	// ExecutionID belongs to the task's private discovery copy.
+	ExecutionID string
 
 	SourceDbId      uint64
 	SourceDbName    string
@@ -305,6 +309,10 @@ type DbTableInfo struct {
 	SinkTblName string
 
 	IdChanged bool
+}
+
+func (info *DbTableInfo) WatermarkKey(accountID uint64, taskID string) WatermarkKey {
+	return WatermarkKey{AccountId: accountID, TaskId: taskID, DBName: info.SourceDbName, TableName: info.SourceTblName, ExecutionID: info.ExecutionID}
 }
 
 func (info DbTableInfo) String() string {

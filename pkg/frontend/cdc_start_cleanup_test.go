@@ -89,10 +89,13 @@ func (s *ownedCatalogTestSQL) ExecContext(ctx context.Context, query string, arg
 	if strings.Contains(query, "state=state") {
 		account, taskID, previous = args[0].(uint64), args[1].(string), args[2].(string)
 		state = previous
-	} else if len(args) == 5 {
-		state, message, account, taskID, previous = args[0].(string), args[1].(string), args[2].(uint64), args[3].(string), args[4].(string)
 	} else {
-		state, account, taskID, previous = args[0].(string), args[1].(uint64), args[2].(string), args[3].(string)
+		state = args[0].(string)
+		if strings.Contains(query, "err_msg=?") {
+			message = args[1].(string)
+		}
+		where := args[len(args)-3:]
+		account, taskID, previous = where[0].(uint64), where[1].(string), where[2].(string)
 	}
 	sqlText := cdc.CDCSQLBuilder.UpdateTaskStateAndErrMsgByStateSQL(account, taskID, state, message, previous)
 	if statusExec, ok := s.executor.(ie.InternalExecutorWithStatus); ok {

@@ -214,7 +214,7 @@ The watermark persistence is **asynchronous by design** to preserve batch proces
 - Before starting stream, checks persisted error in watermark table
 - Skips tables with non-retryable errors (requires manual intervention)
 - Allows retryable errors to continue processing
-- Preserves unresolved initial snapshot commits on resume
+- Reuses the original snapshot boundary after an interruption
 
 ### Component Collaboration
 
@@ -332,7 +332,7 @@ CREATED → STARTING → RUNNING → [PAUSED] → [RUNNING] → CANCELLED
 **Control Operations**:
 
 - **PAUSE**: Gracefully stops all table streams, preserves state
-- **RESUME**: Clears ordinary table errors and resumes from the last watermark
+- **RESUME**: Clears table errors and resumes from the recorded boundary
 - **RESTART**: Stops and immediately restarts, clears errors
 - **DROP**: Permanently deletes task and all metadata
 
@@ -375,7 +375,7 @@ The CDC system is designed with the following principles:
    - Progress tracking per table
 
 7. **User Control**:
-   - Reconcile uncertain snapshot commits before explicit restart
+   - Resume an interrupted initial copy at the original snapshot
    - Clear error messages guide troubleshooting
    - Task operations (pause/resume/restart) provide full control
 
@@ -592,11 +592,9 @@ To prevent deadlocks:
 - Private methods (`rollbackLocked`) assume lock is already held
 - No nested mutex acquisitions
 
-#### 6. Recovering from unavailable change history
+#### 6. Retaining the replay position
 
-If a read reports stale history or a missing file, CDC retries from the last checkpoint with bounded backoff. The end of the interval can advance. The start stays fixed until processing succeeds. This preserves deletes that a newer full snapshot would omit.
-
-A fixed start timestamp with full copy enabled retains its immediate failure behavior. If retries are exhausted, the reader reports the failure and retains the checkpoint. Check source history availability before resuming.
+See [history recovery](#6-recovering-from-unavailable-change-history) for retry limits and the explicit start timestamp rule.
 
 #### 7. Control Signal Handling
 
@@ -1324,7 +1322,7 @@ resume cdc task <task_name>;
 ### Behavior
 
 1. **State Check**: Verifies task is in `paused` state
-2. **Clears Errors**: Resets ordinary errors, not unresolved initial snapshot commits
+2. **Clears Errors**: Clears table errors without changing the saved read boundary
 3. **Continues from Checkpoint**: Resumes from last watermark
 4. **Reacquires Resources**: Reconnects to source/target databases
 
@@ -1348,11 +1346,15 @@ resume cdc task task3;
 
 ### Error Clearing
 
-`resume cdc task` clears ordinary retryable and non-retryable table errors.
+`resume cdc task` clears table errors. It retains the source position needed for replay.
 
-**Exception: initial snapshot commit outcome unknown.** With `InitSnapshotSplitTxn=false`, the target may commit the initial snapshot even if its reply is lost. With the default `InitSnapshotSplitTxn=true`, individual statements may commit before the whole snapshot finishes. An interruption (including pause) after handing off a nonempty batch can therefore leave partial data. A newer full snapshot would omit rows deleted in the meantime without sending their deletes. CDC stops that reader without advancing its watermark. With one transaction, a confirmed abort such as a deadlock can still be retried.
+#### Interrupted initial copies
 
-If `mo_catalog.mo_cdc_watermark.err_msg` reports this condition, compare the target with the source and reconcile any extra rows before running `resume cdc task <task_name> 'restart'`. An ordinary resume preserves the error. An explicit restart on the current executor clears it for a paused or failed task; it does not reconcile data for you. If a new CN takes over, it preserves the error rather than assuming that you reconciled the target. If the task fails again with the same message, verify the target and issue the explicit restart on the new owner.
+Before sending rows, CDC records the source table ID and the timestamp of the first full scan. A pause, lost COMMIT reply or CN failure can leave some rows on the target. The next attempt reads the **same snapshot**, then consumes changes after that timestamp, including deletes. Both values of `InitSnapshotSplitTxn` use this rule. A pause before the first batch requires no special recovery procedure.
+
+The catalog stores a pending scan as `snapshot:<table-id>:<physical>-<logical>` in `mo_cdc_watermark.watermark`. `SHOW CDC` reports zero committed progress until a successful round replaces the pending value with a timestamp. Each start publishes its execution ID in `mo_cdc_task.reserved2` under the daemon lease. A delayed batch from an earlier execution cannot update the new owner's checkpoints or error messages.
+
+Delivery is at least once. Keep the source history available until the copy completes and use a target that tolerates repeated writes. If the source table has been replaced or its history has expired, check the source and rebuild the affected replica as needed. A checkpoint created before this protocol cannot reconstruct rows already missing from the source history.
 
 **Use Cases:**
 - After fixing network issues
@@ -1486,7 +1488,7 @@ The CDC system automatically classifies errors as **retryable** or **non-retryab
 **Automatically retried up to 3 times** before requiring manual intervention.
 
 **MatrixOne System/Network Errors (Highest Priority):**
-These errors normally indicate temporary system unavailability. The initial snapshot exception above takes precedence:
+These errors normally indicate temporary system unavailability.
 - **RPC Timeout**: MatrixOne RPC calls timed out
 - **No Available Backend**: No backend services available
 - **Backend Cannot Connect**: Cannot connect to remote backend
@@ -1501,7 +1503,7 @@ These errors normally indicate temporary system unavailability. The initial snap
 - Network-related begin transaction failures
 
 **Transaction Errors:**
-- **Commit Failures**: Transient failures during incremental replication, where the range can be replayed
+- **Commit Failures**: Transient failures replay the unacknowledged range
 - **Begin Failures (Network-related)**: Network issues when starting transactions
 
 **Data Source Errors:**
@@ -1512,7 +1514,7 @@ These errors normally indicate temporary system unavailability. The initial snap
   - Error is retryable - system will continue attempting to advance watermark
   - Tracked via metrics for monitoring
   - Usually resolves automatically when source data becomes available
-- **StaleRead Errors**: If recovery is possible (watermark reset succeeds)
+- **StaleRead Errors**: Retry the same starting position while history is available
 
 **Sinker Errors (Transient):**
 - Circuit breaker errors (indicates temporary overload)
@@ -1594,7 +1596,7 @@ This ensures that users always see the root cause of the problem, not transient 
 
 **Fatal Errors:**
 - **Simple Sinker Errors**: Fatal errors before transaction starts (no context indicating transient issue)
-- **StaleRead with startTs**: Cannot recover (startTs is set, cannot reset watermark)
+- **StaleRead with startTs**: Full copy with an explicit start timestamp requires the requested history
 - **Target Table Not Found**: Schema mismatch or table deleted permanently
 - **Authentication Failures**: Invalid credentials (requires configuration fix)
 - **Syntax Errors**: SQL construction failures (requires code fix)
@@ -1661,16 +1663,14 @@ The system uses a **priority-based classification** approach to determine if err
   - Simple "sinker error" without context → **Non-retryable**
 
 - **StaleRead Errors**:
-  - Recovery attempted automatically
-  - If recovery succeeds → Error is swallowed, processing continues
-  - If recovery fails → **Non-retryable**
+  - The reader retries from its retained checkpoint within the retry budget.
+  - Check the availability of source history if retries are exhausted.
 
 **Why This Matters:**
 
 This classification ensures that:
 - **Temporary system issues** (network抖动, service unavailability, MatrixOne node failures) are automatically retried
 - **Permanent errors** (state inconsistencies, fatal configuration issues) require manual intervention
-- **Unknown initial snapshot commits** require target reconciliation and explicit restart
 
 ### Error Storage
 
@@ -1734,11 +1734,11 @@ Errors are consumed at two levels:
 **Stage 4: Manual Recovery (if needed)**
 - User fixes underlying issue (network restored, service back online, etc.)
 - User runs `resume cdc task <task_name>` to clear error
-- System clears ordinary errors for the task
+- System clears table errors for the task
 - Processing resumes from last watermark
 
 **Key Points:**
-- Ordinary resume does not resolve an unknown initial snapshot commit
+- A pending initial copy resumes at the [saved snapshot](#interrupted-initial-copies)
 - System always allows recovery through manual intervention
 - Errors persist across system restarts until manually cleared
 
@@ -1754,7 +1754,7 @@ The CDC system implements retry at multiple levels for maximum resilience:
 
 2. **TableChangeStream Level (Data Processing)**:
    - Tick-based retry for retryable errors
-   - Automatic StaleRead recovery (resets watermark if possible)
+   - Bounded StaleRead retries retain the starting watermark
    - Error state tracking and persistence
    - Handles MatrixOne system errors and data source issues
 
@@ -1793,11 +1793,9 @@ The CDC system implements retry at multiple levels for maximum resilience:
    - Resolve state inconsistencies
 
 3. **Clear error and retry**:
-   - Run `resume cdc task <task_name>` for ordinary errors
+   - Run `resume cdc task <task_name>`
    - System will automatically retry on next scan
    - Processing resumes from last watermark
-
-For an unknown initial snapshot commit, follow [Error Clearing](#error-clearing) before restarting.
 
 **Best Practice:**
 - Always fix the underlying issue before clearing errors
@@ -2905,7 +2903,7 @@ Split large initial snapshots into multiple transactions.
 **Default**: `true`
 
 **Impact**: 
-- `true`: Lower memory usage. An interrupted, partially written initial snapshot requires [target reconciliation](#error-clearing).
+- `true`: Lower memory usage. Statements can commit independently. See [interrupted initial copies](#interrupted-initial-copies).
 - `false`: Faster initial sync, higher memory usage
 
 ---

@@ -70,14 +70,14 @@ func TestCDCErrorOnlyWatermarkInitialization(t *testing.T) {
 			require.NoError(t, cleanupErr)
 		}()
 		for _, statement := range []string{
-			"create table " + schema + ".task (account_id bigint unsigned, task_id uuid, primary key(account_id,task_id))",
+			"create table " + schema + ".task (account_id bigint unsigned, task_id uuid, reserved2 text, primary key(account_id,task_id))",
 			"create table " + schema + ".watermark (account_id bigint unsigned, task_id uuid, db_name varchar(256), table_name varchar(256), watermark varchar(128), err_msg varchar(256), primary key(account_id,task_id,db_name,table_name))",
 		} {
 			_, err = db.ExecContext(ctx, statement)
 			require.NoError(t, err, statement)
 		}
 		taskID := uuid.NewString()
-		_, err = db.ExecContext(ctx, "insert into "+schema+".task values (0, ?)", taskID)
+		_, err = db.ExecContext(ctx, "insert into "+schema+".task values (0, ?, '')", taskID)
 		require.NoError(t, err)
 
 		exec := &privateCDCWatermarkExecutor{InternalExecutor: frontend.NewInternalExecutor(cn.ServiceID()), schema: schema}
@@ -107,24 +107,47 @@ func TestCDCErrorOnlyWatermarkInitialization(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, initial, got, "a later candidate must not replace the persisted checkpoint")
 
-		// A pause may race the COMMIT response. Resume must preserve this
-		// error even on a fresh CN, while clearing unrelated table errors.
-		systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-		unknown := key
-		unknown.TableName = "uncertain"
-		require.NoError(t, updater.UpdateWatermarkErrMsg(ctx, &unknown,
-			"initial snapshot commit outcome unknown at 100-0; reconcile the target before restarting CDC", &cdc.ErrorContext{}))
-		require.NoError(t, exec.Exec(systemCtx, cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL(0, taskID), ie.SessionOverrideOptions{}))
-		require.NoError(t, db.QueryRowContext(ctx, selectRow, taskID).Scan(&stored, &message))
+		// A fresh CN has no local progress. Clearing diagnostics and moving
+		// ownership must retain the original snapshot, even after a lost ACK.
+		pending := key
+		pending.TableName = "pending"
+		zero := types.TS{}
+		_, err = updater.GetOrAddCommitted(ctx, &pending, &zero)
+		require.NoError(t, err)
+		bound, err := updater.BeginSnapshot(ctx, &pending, 42, initial)
+		require.NoError(t, err)
+		require.Equal(t, initial, bound)
+		require.NoError(t, updater.UpdateWatermarkErrMsg(ctx, &pending, "interrupted", &cdc.ErrorContext{IsRetryable: true}))
+		require.NoError(t, exec.Exec(defines.AttachAccountId(ctx, catalog.System_Account), cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(0, taskID), ie.SessionOverrideOptions{}))
+		// Simulate the successor's lease publication after the first write.
+		next := pending
+		next.ExecutionID = uuid.NewString()
+		_, err = db.ExecContext(ctx, "update "+schema+".task set reserved2=? where task_id=?", next.ExecutionID, taskID)
+		require.NoError(t, err)
+		fresh := cdc.NewCDCWatermarkUpdater(t.Name()+"-new", exec, cdc.WithCronJobInterval(time.Hour))
+		fresh.Start()
+		defer fresh.Stop()
+		visible, err := fresh.GetOrAddCommitted(ctx, &next, &zero)
+		require.NoError(t, err)
+		require.True(t, visible.IsEmpty())
+		_, err = fresh.BeginSnapshot(ctx, &next, 43, newCandidate)
+		require.Error(t, err, "a replacement table cannot inherit the old snapshot")
+		pinned, err := fresh.BeginSnapshot(ctx, &next, 42, newCandidate)
+		require.NoError(t, err)
+		require.Equal(t, initial, pinned)
+		require.NoError(t, fresh.UpdateWatermarkOnly(ctx, &next, &newCandidate))
+		require.NoError(t, fresh.ForceFlushTask(ctx, taskID))
+		require.NoError(t, updater.UpdateWatermarkOnly(ctx, &pending, &initial))
+		require.NoError(t, updater.ForceFlushTask(ctx, taskID))
+		_, err = updater.GetFromCache(ctx, &pending)
+		require.ErrorIs(t, err, cdc.ErrNoWatermarkFound)
+		require.NoError(t, updater.UpdateWatermarkErrMsg(ctx, &pending, "late error", &cdc.ErrorContext{}))
+		require.NoError(t, db.QueryRowContext(ctx, "select watermark, err_msg from "+schema+".watermark where task_id=? and table_name='pending'", taskID).Scan(&stored, &message))
+		require.Equal(t, newCandidate.ToString(), stored.String)
 		require.Empty(t, message)
-		table := &cdc.DbTableInfo{SourceDbName: unknown.DBName, SourceTblName: unknown.TableName}
-		blocked, err := frontend.GetTableErrMsg(ctx, 0, exec, taskID, table)
-		require.NoError(t, err)
-		require.True(t, blocked)
-		require.NoError(t, exec.Exec(systemCtx, cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(0, taskID), ie.SessionOverrideOptions{}))
-		blocked, err = frontend.GetTableErrMsg(ctx, 0, exec, taskID, table)
-		require.NoError(t, err)
-		require.False(t, blocked)
+		_, err = updater.BeginSnapshot(ctx, &pending, 42, newCandidate)
+		require.ErrorIs(t, err, cdc.ErrNoWatermarkFound)
+
 	})
 }
 
@@ -146,14 +169,14 @@ func TestCDCWatermarkDropDoesNotRestoreProgress(t *testing.T) {
 			require.NoError(t, cleanupErr)
 		}()
 		for _, statement := range []string{
-			"create table " + schema + ".task (account_id bigint unsigned, task_id uuid, primary key(account_id,task_id))",
+			"create table " + schema + ".task (account_id bigint unsigned, task_id uuid, reserved2 text, primary key(account_id,task_id))",
 			"create table " + schema + ".watermark (account_id bigint unsigned, task_id uuid, db_name varchar(256), table_name varchar(256), watermark varchar(128), err_msg varchar(256), primary key(account_id,task_id,db_name,table_name))",
 		} {
 			_, err = db.ExecContext(ctx, statement)
 			require.NoError(t, err, statement)
 		}
 		liveID, droppedID := uuid.NewString(), uuid.NewString()
-		_, err = db.ExecContext(ctx, "insert into "+schema+".task values (0, ?), (0, ?)", liveID, droppedID)
+		_, err = db.ExecContext(ctx, "insert into "+schema+".task values (0, ?, ''), (0, ?, '')", liveID, droppedID)
 		require.NoError(t, err)
 		exec := &privateCDCWatermarkExecutor{InternalExecutor: frontend.NewInternalExecutor(cn.ServiceID()), schema: schema}
 		other := &privateCDCWatermarkExecutor{InternalExecutor: frontend.NewInternalExecutor(cn.ServiceID()), schema: schema}
@@ -262,14 +285,14 @@ func TestCDCWatermarkMetricScanPaginatesOnMO(t *testing.T) {
 			require.NoError(t, cleanupErr)
 		}()
 		for _, statement := range []string{
-			"create table " + schema + ".task (account_id bigint unsigned, task_id uuid, primary key(account_id,task_id))",
+			"create table " + schema + ".task (account_id bigint unsigned, task_id uuid, reserved2 text, primary key(account_id,task_id))",
 			"create table " + schema + ".watermark (account_id bigint unsigned, task_id uuid, db_name varchar(256), table_name varchar(256), watermark varchar(128), err_msg varchar(256), primary key(account_id,task_id,db_name,table_name))",
 		} {
 			_, err = db.ExecContext(ctx, statement)
 			require.NoError(t, err, statement)
 		}
 		taskID := uuid.NewString()
-		_, err = db.ExecContext(ctx, "insert into "+schema+".task values (0, ?)", taskID)
+		_, err = db.ExecContext(ctx, "insert into "+schema+".task values (0, ?, '')", taskID)
 		require.NoError(t, err)
 		rows := make([]string, 101)
 		for i := range rows {
