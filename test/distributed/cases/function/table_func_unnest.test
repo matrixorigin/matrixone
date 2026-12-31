@@ -115,7 +115,8 @@ insert into unnest_args values
 select o.id, u.seq, u.path, u.value from unnest_args o cross apply unnest(o.doc, o.path, o.keep) u order by o.id, u.seq;
 select o.id, u.seq, u.path, u.value from unnest_args o outer apply unnest(o.doc, o.path) u order by o.id, u.seq;
 select u.value from (select cast(null as json) as k) o cross apply unnest(o.k) u;
-select count(*) as cnt from (select cast(null as json) as k union all select '[1,2]') o cross apply unnest(o.k) u;
+select count(*) as cnt from (select cast(null as json) as k union all select cast('[1,2]' as json)) o cross apply unnest(o.k) u;
+select count(*) as cnt from (select cast('[1]' as json) as k union all select '[2]') o cross apply unnest(o.k) u;
 select count(*) as cnt from (select cast(null as bool) as k) o cross apply unnest('[]', '$', o.k) u;
 select count(*) as cnt from (select cast(null as varchar) as k) o cross apply unnest('[]', o.k) u;
 insert into unnest_args values (7, '[1]', null, true);

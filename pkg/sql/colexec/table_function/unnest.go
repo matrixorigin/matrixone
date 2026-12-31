@@ -65,8 +65,7 @@ var (
 )
 
 type unnestState struct {
-	inited bool
-	param  unnestParam
+	param unnestParam
 
 	// The path and the outer flag of the current row. path is pathStr parsed,
 	// and pathStr is a copy, because path refers to its bytes.
@@ -156,8 +155,9 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 	var err error
 	jsonVec := tf.ctr.argVecs[0]
 
-	if !u.inited {
-		// do some typecheck craziness.  This really should have been done in prepare.
+	if nthRow == 0 {
+		// do some typecheck craziness.  This really should have been done in prepare,
+		// but the types may differ between input batches, too.
 		if jsonVec.GetType().Oid != types.T_json && jsonVec.GetType().Oid != types.T_varchar {
 			return moerr.NewInvalidInput(proc.Ctx, fmt.Sprintf("unnest: first argument must be json or string, but got %s", jsonVec.GetType().String()))
 		}
@@ -171,9 +171,9 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 		if outerVec.GetType().Oid != types.T_bool {
 			return moerr.NewInvalidInput(proc.Ctx, fmt.Sprintf("unnest: third argument must be bool, but got %s", outerVec.GetType().String()))
 		}
-
+	}
+	if u.batch == nil {
 		u.batch = tf.createResultBatch(proc.Mp())
-		u.inited = true
 	}
 
 	if err = u.readPathAndOuter(tf.ctr.argVecs[1], tf.ctr.argVecs[2], nthRow); err != nil {

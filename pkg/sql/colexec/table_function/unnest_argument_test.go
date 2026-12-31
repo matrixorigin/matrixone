@@ -219,6 +219,35 @@ func TestUnnestArgumentsOfEachBatch(t *testing.T) {
 	}
 }
 
+// A UNION ALL of JSON and strings gives batches of different string types.
+func TestUnnestDocumentTypeOfEachBatch(t *testing.T) {
+	tf, state, proc := newUnnestTest(t)
+	defer state.free(tf, proc, false, nil)
+	mp := proc.Mp()
+	for _, tc := range []struct {
+		typ     types.T
+		wantErr string
+	}{
+		{typ: types.T_varchar},
+		{typ: types.T_text, wantErr: "first argument must be json or string, but got TEXT"},
+		{typ: types.T_varchar},
+	} {
+		tf.ctr.argVecs[0] = constArg(`[1]`).vector(t, tc.typ.ToType(), 1, mp)
+		tf.ctr.argVecs[1] = constArg("$").vector(t, types.T_varchar.ToType(), 1, mp)
+		tf.ctr.argVecs[2] = constArg(false).vector(t, types.T_bool.ToType(), 1, mp)
+		err := state.start(tf, proc, 0, nil)
+		if tc.wantErr == "" {
+			require.NoError(t, err)
+			require.Equal(t, 1, state.batch.RowCount())
+		} else {
+			require.ErrorContains(t, err, tc.wantErr)
+		}
+		for _, vec := range tf.ctr.argVecs {
+			vec.Free(mp)
+		}
+	}
+}
+
 // The cost of an input row by the size of its batch and by its document.
 func BenchmarkUnnestStart(b *testing.B) {
 	for _, bc := range []struct {

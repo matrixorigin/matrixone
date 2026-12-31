@@ -316,9 +316,11 @@ id	seq	path	value
 6	null	null	null
 select u.value from (select cast(null as json) as k) o cross apply unnest(o.k) u;
 value
-select count(*) as cnt from (select cast(null as json) as k union all select '[1,2]') o cross apply unnest(o.k) u;
+select count(*) as cnt from (select cast(null as json) as k union all select cast('[1,2]' as json)) o cross apply unnest(o.k) u;
 cnt
 2
+select count(*) as cnt from (select cast('[1]' as json) as k union all select '[2]') o cross apply unnest(o.k) u;
+invalid input: unnest: first argument must be json or string, but got TEXT
 select count(*) as cnt from (select cast(null as bool) as k) o cross apply unnest('[]', '$', o.k) u;
 cnt
 0
