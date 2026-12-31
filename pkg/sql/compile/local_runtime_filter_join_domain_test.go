@@ -161,6 +161,31 @@ func TestJoinBuildDomainFittingRows(t *testing.T) {
 	require.Equal(t, float64(1), joinBuildDomainFittingRows(typ, 1, sources, probes, ndv))
 }
 
+func TestOrderedBitmapUsesUncappedBuildEstimate(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_int64)}
+	node := &plan.Node{NodeType: plan.Node_JOIN, Children: []int32{0, 1},
+		Stats: &plan.Stats{HashmapStats: &plan.HashMapStats{HashmapSize: 42e6}}}
+	q := &plan.Query{Nodes: []*plan.Node{
+		{TableDef: &plan.TableDef{Cols: []*plan.ColDef{{Name: "key", Typ: typ}}}},
+		{}, node,
+	}}
+	d := &plan.LocalRuntimeFilterDomain{SourceScanNodeId: 2, KeyType: typ.Id,
+		Targets: []*plan.LocalRuntimeFilterTarget{{ScanNodeId: 0, ColumnName: "key", ProbeNdv: 150e6}}}
+	scans := map[int32][]localDomainScan{0: {{scan: &table_scan.TableScan{}, worker: 10}}}
+	builds := map[int32][]localDomainBuild{2: {joinDomainTestBuild(10)}}
+	score := func(rows float64) float64 {
+		d.BuildRows = rows
+		a := prepareLocalDomain(q, d, scans, builds, nil, nil)
+		require.NotNil(t, a.domain)
+		defer a.domain.Close()
+		require.EqualValues(t, 26_843_545, a.domain.Snapshot().EstimatedRows)
+		return a.domain.OrderedBitmapCost(0, 603979775, 150e6, joinBuildDomainRows(q, d), true).Score
+	}
+	require.Greater(t, score(42e6), score(120e6))
+	require.Positive(t, score(120e6))
+	require.Zero(t, score(130e6))
+}
+
 // The planner predicts which scan-sourced domains switch themselves off.
 func TestScanDomainMaxPassAgrees(t *testing.T) {
 	require.Equal(t, runtimefilter.ScanDomainMaxPass, plan2.ScanDomainMaxPass)

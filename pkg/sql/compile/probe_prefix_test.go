@@ -109,6 +109,7 @@ func TestProbePrefixPlacement(t *testing.T) {
 			}
 			c.initAnalyzeModule(q)
 			defer c.anal.release()
+			require.Equal(t, tc.want, c.canSpecializeLocalDomains(q), "placement for prefix and ordered bitmap")
 			physical := c.probePrefixQuery(q)
 			require.Len(t, plan2.ValidLocalRuntimeFilterDomains(physical), 1)
 			require.Same(t, q, c.pn.GetQuery())
