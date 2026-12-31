@@ -91,7 +91,7 @@ func TestCountManyChunksWhileGrowing(t *testing.T) {
 				if rows < countUnroll {
 					// A short fill neither uses nor refreshes the addresses,
 					// also right after the state grew.
-					require.Equal(t, cached, exec.countChunks)
+					require.True(t, slices.Equal(cached, exec.countChunks))
 				} else {
 					requireCountChunks(t, exec, true)
 				}
@@ -217,10 +217,10 @@ func TestCountManyChunksRejectsShortChunk(t *testing.T) {
 	for i := range exec.state {
 		require.Zero(t, chunkArr[int64](exec.state[i].vecs[0])[0])
 	}
-	require.Panics(t, func() { _ = exec.BatchFill(0, []uint64{2}, nil) })
-	for i := range exec.state {
-		require.Zero(t, chunkArr[int64](exec.state[i].vecs[0])[0])
-	}
+	// A short fill counts row by row until it meets the id without a counter.
+	require.Panics(t, func() { _ = exec.BatchFill(0, []uint64{1, 2}, nil) })
+	require.Equal(t, int64(1), chunkArr[int64](exec.state[0].vecs[0])[0])
+	require.Zero(t, chunkArr[int64](exec.state[1].vecs[0])[0])
 }
 
 // fillEveryChunk counts rows of the first and the last group of each chunk,
@@ -385,6 +385,9 @@ func TestCountManyChunksAfterMovedLastChunk(t *testing.T) {
 	old := countChunkAddr(last)
 	require.NoError(t, last.vecs[0].PreExtend(2*AggBatchSize, mp))
 	require.False(t, old == countChunkAddr(last))
+	// A short fill comes first and does not refresh the addresses.
+	require.NoError(t, exec.BatchFill(0, []uint64{uint64(len(want))}, nil))
+	want[len(want)-1]++
 	fillEveryChunk(t, exec, 0, nil, want, true)
 	requireCountChunks(t, exec, true)
 }
