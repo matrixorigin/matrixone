@@ -1496,9 +1496,10 @@ func requireMediumIntProtocolForAuthoring(ctx context.Context, proc *process.Pro
 // values at that assignment boundary, including recomputed generated columns;
 // ordinary DML and explicit CAST retain their released selection policy.
 func alterCopyBinaryAssignment(ctx context.Context, target Type) bool {
-	if target.Id != int32(types.T_binary) && target.Id != int32(types.T_varbinary) {
-		return false
-	}
+	return (target.Id == int32(types.T_binary) || target.Id == int32(types.T_varbinary)) && inAlterCopy(ctx)
+}
+
+func inAlterCopy(ctx context.Context) bool {
 	option, ok := ctx.Value(defines.AlterCopyOpt{}).(*plan.AlterCopyOpt)
 	return ok && option != nil && option.TargetTableName != ""
 }
@@ -1639,13 +1640,15 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	if err != nil || rewritten {
 		return expr, err
 	}
-	if alterCopyBinaryAssignment(builder.GetContext(), targetType) && sourceExpr.GetCol() != nil &&
-		makeTypeByPlan2Expr(sourceExpr).Eq(makeTypeByPlan2Type(targetType)) {
-		// A direct, same-domain source column carries its stored value unchanged.
-		// Key/index-only COPY must not reinterpret historical binary payloads.
-		// New expressions/type changes and recomputed generated columns still
-		// pass through their strict destination-assignment owners.
-		return expr, nil
+	switch types.T(targetType.Id) {
+	case types.T_binary, types.T_varbinary, types.T_text:
+		// Carry stored bytes across a same-domain COPY. Reapplying today's
+		// TEXT limit can silently truncate historical rows. Expressions and
+		// type changes still go through normal assignment.
+		if sourceExpr.GetCol() != nil && inAlterCopy(builder.GetContext()) &&
+			makeTypeByPlan2Expr(sourceExpr).Eq(makeTypeByPlan2Type(targetType)) {
+			return expr, nil
+		}
 	}
 	if types.T(targetType.Id).IsDecimal() &&
 		!isAttributedDecimalPlanType(targetType) &&

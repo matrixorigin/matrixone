@@ -2584,6 +2584,7 @@ message AlterTable {
       AlterRenameColumn alter_rename_column = 12;
       AlterTableAlterAutoUpdate alter_auto_update = 13;
       AlterTableAutoIncrement alter_auto_increment = 14;
+      AlterTableName rename_index = 16;
     }
   }
   string database = 1;

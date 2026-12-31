@@ -39,12 +39,23 @@ const functionalColumnPrefix = "__mo_fi_"
 
 func functionalColumnName(indexName string, ordinal ...int) string {
 	sum := sha256.Sum256([]byte(indexNameKey(indexName)))
-	name := fmt.Sprintf("%s%x", functionalColumnPrefix, sum[:16])
-	if len(ordinal) != 0 && ordinal[0] != 0 {
-		name += fmt.Sprintf("_%d", ordinal[0])
+	base := fmt.Sprintf("%s%x", functionalColumnPrefix, sum[:16])
+	if len(ordinal) == 0 {
+		return base
 	}
-	return name
+	return functionalPartName(base, ordinal[0])
 }
+
+func functionalPartName(base string, ordinal int) string {
+	if ordinal == 0 {
+		return base
+	}
+	return fmt.Sprintf("%s_%d", base, ordinal)
+}
+
+// The generated prefix and 128-bit identifier remain stable across RENAME.
+// The suffix still proves the expression's position in a composite key.
+const functionalBaseLen = len(functionalColumnPrefix) + 32
 
 func hasFunctionalKey(parts []*tree.KeyPart) bool {
 	for _, part := range parts {
@@ -78,8 +89,11 @@ func functionalIndexPartColumn(table *TableDef, index *pb.IndexDef, ordinal int)
 		return nil
 	}
 	name := index.Parts[ordinal]
+	if len(name) < functionalBaseLen || name != functionalPartName(name[:functionalBaseLen], ordinal) {
+		return nil
+	}
 	for _, col := range table.Cols {
-		if isFunctionalColumn(col) && col.Name == name && name == functionalColumnName(index.IndexName, ordinal) {
+		if isFunctionalColumn(col) && col.Name == name {
 			return col
 		}
 	}
@@ -412,16 +426,23 @@ func lowerFunctionalIndex(ctx CompilerContext, table *TableDef, index *tree.Inde
 	copy.KeyParts = append([]*tree.KeyPart(nil), index.KeyParts...)
 	// Bind every expression against the original user schema, not siblings
 	// appended by this index. Publish columns only after all parts validate.
+	// A renamed index can still own all or part of its original name
+	// space. Allocate one free base for the whole group, including positions
+	// that a future DROP COLUMN might move an expression into.
+	base := functionalColumnName(index.Name)
+	for i := 1; slices.ContainsFunc(table.Cols, func(col *ColDef) bool {
+		return isFunctionalColumn(col) && strings.HasPrefix(col.Name, base)
+	}); i++ {
+		base = functionalColumnName(fmt.Sprintf("%s\x00%d", index.Name, i))
+	}
 	added := make([]*ColDef, 0, len(index.KeyParts))
 	for ordinal, key := range index.KeyParts {
 		if key.Expr == nil {
 			continue
 		}
-		name := functionalColumnName(index.Name, ordinal)
-		for _, col := range table.Cols {
-			if col.Name == name {
-				return nil, moerr.NewInvalidInput(ctx.GetContext(), "functional index backing column already exists")
-			}
+		name := functionalPartName(base, ordinal)
+		if FindColumn(table.Cols, name) != nil {
+			return nil, moerr.NewInvalidInput(ctx.GetContext(), "functional index backing column already exists")
 		}
 		bindCtx := ddlExpressionContext(ctx, ctx.GetContext())
 		expr, err := NewGeneratedColBinder(bindCtx, names, typs).bindPersistedExpr(key.Expr, 0, false)
