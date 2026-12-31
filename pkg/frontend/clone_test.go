@@ -701,8 +701,8 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 				wantSecurity = viewSecurityDefiner
 			}
 			require.Equal(t, wantSecurity, bh.security)
-			require.Equal(t, tt.wantLegacyRightJoinUsingStar, bh.legacyRightJoinUsingStar)
-			require.Equal(t, tt.wantLegacyIntegerCast, bh.legacyIntegerCast)
+			require.Equal(t, tt.wantLegacyRightJoinUsingStar, bh.bindingMode.LegacyRightJoinUsingStar)
+			require.Equal(t, tt.wantLegacyIntegerCast, bh.bindingMode.LegacyIntegerCast)
 			require.Equal(t, []string{tt.wantSQL}, bh.executedSQLs)
 			require.Equal(t, targetDB, bh.compiler.GetDatabase())
 		})

@@ -433,8 +433,22 @@ func Test_GetFunctionByName(t *testing.T) {
 
 	cs := []fInput{
 		{
+			name: "ascii", args: []types.Type{types.T_uint32.ToType()},
+			requireFid: ASCII, requireOid: 9,
+			requireRet: types.T_uint8.ToType(),
+		},
+		{
+			name: "ltrim", args: []types.Type{types.T_blob.ToType()},
+			requireFid: LTRIM, requireOid: 1,
+			requireRet: types.T_blob.ToType(),
+		},
+		{
+			name: "abs", args: []types.Type{types.New(types.T_decimal64, 16, 5)},
+			requireFid: ABS, requireOid: 3,
+			requireRet: types.New(types.T_decimal64, 16, 5),
+		},
+		{
 			name: "+", args: []types.Type{types.T_int8.ToType(), types.T_int16.ToType()},
-			shouldErr:  false,
 			requireFid: PLUS, requireOid: 0,
 			shouldCast: true, requireTyp: []types.Type{types.T_int16.ToType(), types.T_int16.ToType()},
 			requireRet: types.T_int16.ToType(),
@@ -442,29 +456,24 @@ func Test_GetFunctionByName(t *testing.T) {
 
 		{
 			name: "+", args: []types.Type{types.T_int64.ToType(), types.T_int64.ToType()},
-			shouldErr:  false,
 			requireFid: PLUS, requireOid: 0,
-			shouldCast: false,
 			requireRet: types.T_int64.ToType(),
 		},
 
 		{
 			name: "/", args: []types.Type{types.T_int8.ToType(), types.T_int16.ToType()},
-			shouldErr:  false,
 			requireFid: DIV, requireOid: 0,
 			shouldCast: true, requireTyp: []types.Type{types.T_float64.ToType(), types.T_float64.ToType()},
 			requireRet: types.T_float64.ToType(),
 		},
 		{
 			name: "/", args: []types.Type{types.T_uint64.ToType(), types.T_int64.ToType()},
-			shouldErr:  false,
 			requireFid: DIV, requireOid: 0,
 			shouldCast: true, requireTyp: []types.Type{types.T_decimal128.ToType(), types.T_decimal128.ToType()},
 			requireRet: types.New(types.T_decimal128, 38, 6),
 		},
 		{
 			name: "/", args: []types.Type{types.T_int64.ToType(), types.T_uint64.ToType()},
-			shouldErr:  false,
 			requireFid: DIV, requireOid: 0,
 			shouldCast: true, requireTyp: []types.Type{types.T_decimal128.ToType(), types.T_decimal128.ToType()},
 			requireRet: types.New(types.T_decimal128, 38, 6),
@@ -472,15 +481,12 @@ func Test_GetFunctionByName(t *testing.T) {
 
 		{
 			name: "from_unixtime", args: []types.Type{types.New(types.T_decimal256, 65, 0)},
-			shouldErr:  false,
 			requireFid: FROM_UNIXTIME, requireOid: 3,
-			shouldCast: false,
 			requireRet: types.New(types.T_datetime, 0, 0),
 		},
 
 		{
 			name: "internal_numeric_scale", args: []types.Type{types.T_char.ToType()},
-			shouldErr:  false,
 			requireFid: INTERNAL_NUMERIC_SCALE, requireOid: 0,
 			shouldCast: true, requireTyp: []types.Type{types.T_varchar.ToType()},
 			requireRet: types.T_int64.ToType(),
@@ -488,7 +494,6 @@ func Test_GetFunctionByName(t *testing.T) {
 
 		{
 			name: "internal_numeric_scale", args: []types.Type{types.T_char.ToType(), types.T_int64.ToType()},
-			shouldErr:  false,
 			requireFid: INTERNAL_NUMERIC_SCALE, requireOid: 1,
 			shouldCast: true, requireTyp: []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()},
 			requireRet: types.T_int64.ToType(),
@@ -499,66 +504,49 @@ func Test_GetFunctionByName(t *testing.T) {
 		},
 		{
 			name: "char_length", args: []types.Type{types.T_binary.ToType()},
-			shouldErr:  false,
 			requireFid: LENGTH_UTF8, requireOid: 3,
-			shouldCast: false,
 			requireRet: types.T_uint64.ToType(),
 		},
 		{
 			name: "char_length", args: []types.Type{types.T_varbinary.ToType()},
-			shouldErr:  false,
 			requireFid: LENGTH_UTF8, requireOid: 4,
-			shouldCast: false,
 			requireRet: types.T_uint64.ToType(),
 		},
 		{
 			name: "char_length", args: []types.Type{types.T_blob.ToType()},
-			shouldErr:  false,
 			requireFid: LENGTH_UTF8, requireOid: 5,
-			shouldCast: false,
 			requireRet: types.T_uint64.ToType(),
 		},
 		{
 			name: "character_length", args: []types.Type{types.T_varbinary.ToType()},
-			shouldErr:  false,
 			requireFid: LENGTH_UTF8, requireOid: 4,
-			shouldCast: false,
 			requireRet: types.T_uint64.ToType(),
 		},
 
 		{
 			name: "iff", args: []types.Type{types.T_bool.ToType(), types.T_any.ToType(), types.T_int64.ToType()},
-			shouldErr:  false,
 			requireFid: IFF, requireOid: 0,
 			shouldCast: true, requireTyp: []types.Type{types.T_bool.ToType(), types.T_int64.ToType(), types.T_int64.ToType()},
 			requireRet: types.T_int64.ToType(),
 		},
 		{
 			name: "elt", args: []types.Type{types.T_uint64.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()},
-			shouldErr:  false,
 			requireFid: ELT, requireOid: 0,
-			shouldCast: false,
 			requireRet: types.T_varchar.ToType(),
 		},
 		{
 			name: "elt", args: []types.Type{types.T_bit.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()},
-			shouldErr:  false,
 			requireFid: ELT, requireOid: 0,
-			shouldCast: false,
 			requireRet: types.T_varchar.ToType(),
 		},
 		{
 			name: "uuid_to_bin", args: []types.Type{types.T_varchar.ToType(), types.T_float64.ToType()},
-			shouldErr:  false,
 			requireFid: UUID_TO_BIN, requireOid: 0,
-			shouldCast: false,
 			requireRet: types.T_varbinary.ToType(),
 		},
 		{
 			name: "bin_to_uuid", args: []types.Type{types.T_varbinary.ToType(), types.T_float64.ToType()},
-			shouldErr:  false,
 			requireFid: BIN_TO_UUID, requireOid: 0,
-			shouldCast: false,
 			requireRet: types.T_varchar.ToType(),
 		},
 		{
@@ -567,16 +555,12 @@ func Test_GetFunctionByName(t *testing.T) {
 		},
 		{
 			name: "date_trunc", args: []types.Type{types.T_varchar.ToType(), types.T_datetime.ToTypeWithScale(6)},
-			shouldErr:  false,
 			requireFid: DATE_TRUNC, requireOid: 0,
-			shouldCast: false,
 			requireRet: types.T_datetime.ToType(),
 		},
 		{
 			name: "date_trunc", args: []types.Type{types.T_varchar.ToType(), types.T_timestamp.ToType()},
-			shouldErr:  false,
 			requireFid: DATE_TRUNC, requireOid: 2,
-			shouldCast: false,
 			requireRet: types.T_timestamp.ToType(),
 		},
 	}

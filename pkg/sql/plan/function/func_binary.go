@@ -1997,315 +1997,98 @@ func TimeAdd(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 	}, selectList)
 }
 
-// TimestampAddDate: TIMESTAMPADD(unit, interval, date)
-// Parameters: ivecs[0] = unit (string), ivecs[1] = interval (int64), ivecs[2] = date (Date)
-// MySQL behavior: Returns DATE for date units (DAY, WEEK, MONTH, QUARTER, YEAR)
-//
-//	Returns DATETIME for time units (HOUR, MINUTE, SECOND, MICROSECOND)
-//
-// Supports both constant and non-constant unit parameters
-func TimestampAddDate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	dates := vector.GenerateFunctionFixedTypeParameter[types.Date](ivecs[2])
-	intervals := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1])
-	unitStrings := vector.GenerateFunctionStrParameter(ivecs[0])
-
-	// Check result wrapper type: it can be DATE (from BindFuncExprImplByPlanExpr) or DATETIME (from retType)
-	vec := result.GetResultVector()
-	resultType := vec.GetType().Oid
-
-	// Handle constant unit (optimized path)
-	if ivecs[0].IsConst() {
-		unitStr, _ := unitStrings.GetStrValue(0)
-		iTyp, err := types.IntervalTypeOf(functionUtil.QuickBytesToStr(unitStr))
-		if err != nil {
-			return err
-		}
-
-		// Check if interval type is a time unit (HOUR, MINUTE, SECOND, MICROSECOND)
-		isTimeUnit := iTyp == types.Hour || iTyp == types.Minute || iTyp == types.Second || iTyp == types.MicroSecond
-
-		if isTimeUnit {
-			// Return DATETIME for time units (MySQL compatible)
-			// When input is DATE but unit is time unit, MySQL returns DATETIME
-			// Set scale based on interval type:
-			// - MICROSECOND: scale=6 (microsecond precision)
-			// - HOUR, MINUTE, SECOND: scale=0 (no fractional seconds)
-			scale := int32(0)
-			if iTyp == types.MicroSecond {
-				scale = 6
-			}
-
-			if resultType == types.T_date {
-				// Result wrapper is DATE, but we need to return DATETIME
-				// Convert to DATETIME type
-				vec.SetTypeAndFixData(types.New(types.T_datetime, 0, scale), proc.GetMPool())
-				rss := vector.MustFixedColNoTypeCheck[types.Datetime](vec)
-				rsNull := vec.GetNulls()
-
-				for i := uint64(0); i < uint64(length); i++ {
-					date, null1 := dates.GetValue(i)
-					interval, null2 := intervals.GetValue(i)
-					if null1 || null2 {
-						rsNull.Add(i)
-					} else {
-						// Convert DATE to DATETIME, add interval, return DATETIME
-						dt := date.ToDatetime()
-						resultDt, err := doDatetimeAdd(dt, interval, iTyp)
-						if err != nil {
-							if isDatetimeOverflowMaxError(err) {
-								// MySQL behavior: maximum overflow returns NULL
-								rsNull.Add(i)
-							} else {
-								return err
-							}
-						} else {
-							rss[i] = resultDt
-						}
-					}
-				}
-			} else {
-				// Result wrapper is DATETIME (backward compatibility)
-				rsDatetime := vector.MustFunctionResult[types.Datetime](result)
-				rsDatetime.TempSetType(types.New(types.T_datetime, 0, scale))
-				rss := vector.MustFixedColNoTypeCheck[types.Datetime](vec)
-				rsNull := vec.GetNulls()
-
-				for i := uint64(0); i < uint64(length); i++ {
-					date, null1 := dates.GetValue(i)
-					interval, null2 := intervals.GetValue(i)
-					if null1 || null2 {
-						rsNull.Add(i)
-					} else {
-						// Convert DATE to DATETIME, add interval, return DATETIME
-						dt := date.ToDatetime()
-						resultDt, err := doDatetimeAdd(dt, interval, iTyp)
-						if err != nil {
-							if isDatetimeOverflowMaxError(err) {
-								// MySQL behavior: maximum overflow returns NULL
-								rsNull.Add(i)
-							} else {
-								return err
-							}
-						} else {
-							rss[i] = resultDt
-						}
-					}
-				}
-			}
-		} else {
-			// Return DATE for date units (DAY, WEEK, MONTH, QUARTER, YEAR)
-			// MySQL behavior: DATE input + date unit → DATE output
-			if resultType == types.T_date {
-				// Result wrapper is already DATE (from BindFuncExprImplByPlanExpr)
-				rss := vector.MustFixedColNoTypeCheck[types.Date](vec)
-				rsNull := vec.GetNulls()
-
-				for i := uint64(0); i < uint64(length); i++ {
-					date, null1 := dates.GetValue(i)
-					interval, null2 := intervals.GetValue(i)
-					if null1 || null2 {
-						rsNull.Add(i)
-					} else {
-						resultDate, err := doDateAdd(date, interval, iTyp)
-						if err != nil {
-							if isDateOverflowMaxError(err) {
-								// MySQL behavior: maximum overflow returns NULL
-								rsNull.Add(i)
-							} else {
-								return err
-							}
-						} else {
-							rss[i] = resultDate
-						}
-					}
-				}
-			} else {
-				// Result wrapper is DATETIME (backward compatibility)
-				// Use SetType to change vector type to DATE
-				vec.SetTypeAndFixData(types.New(types.T_date, 0, 0), proc.GetMPool())
-				rss := vector.MustFixedColNoTypeCheck[types.Date](vec)
-				rsNull := vec.GetNulls()
-
-				for i := uint64(0); i < uint64(length); i++ {
-					date, null1 := dates.GetValue(i)
-					interval, null2 := intervals.GetValue(i)
-					if null1 || null2 {
-						rsNull.Add(i)
-					} else {
-						resultDate, err := doDateAdd(date, interval, iTyp)
-						if err != nil {
-							if isDateOverflowMaxError(err) {
-								// MySQL behavior: maximum overflow returns NULL
-								rsNull.Add(i)
-							} else {
-								return err
-							}
-						} else {
-							rss[i] = resultDate
-						}
-					}
-				}
-			}
-		}
-		return nil
+// TimestampAddDate uses one result type for the batch. Any time unit promotes
+// DATE to DATETIME, with microsecond precision if any row needs it.
+func TimestampAddDate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+	units := vector.GenerateFunctionStrParameter(ivecs[0])
+	constant := ivecs[0].IsConst()
+	unitCount := length
+	if constant {
+		unitCount = 1
 	}
 
-	// Handle non-constant unit (runtime processing)
-	// First pass: check all units to determine result type
-	// MySQL behavior: if any unit is time unit, return DATETIME; otherwise return DATE
-	hasTimeUnit := false
-	maxScale := int32(0)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		unitStr, null := unitStrings.GetStrValue(i)
-		if null {
+	// Validate all units before doing arithmetic, including rows with NULL dates.
+	var unit types.IntervalType
+	typ := types.T_date.ToType()
+	for i := uint64(0); i < uint64(unitCount); i++ {
+		str, null := units.GetStrValue(i)
+		if null && !constant {
 			continue
 		}
-		iTyp, err := types.IntervalTypeOf(functionUtil.QuickBytesToStr(unitStr))
+		var err error
+		unit, err = types.IntervalTypeOf(functionUtil.QuickBytesToStr(str))
 		if err != nil {
 			return err
 		}
-		isTimeUnit := iTyp == types.Hour || iTyp == types.Minute || iTyp == types.Second || iTyp == types.MicroSecond
-		if isTimeUnit {
-			hasTimeUnit = true
-			if iTyp == types.MicroSecond {
-				maxScale = 6
-			}
+		switch unit {
+		case types.MicroSecond:
+			typ = types.New(types.T_datetime, 0, 6)
+		case types.Hour, types.Minute, types.Second:
+			typ = types.New(types.T_datetime, 0, typ.Scale)
 		}
 	}
 
-	// Second pass: process data based on determined result type
-	if hasTimeUnit {
-		// Return DATETIME for time units (MySQL compatible)
-		scale := maxScale
-		if resultType == types.T_date {
-			// Result wrapper is DATE, but we need to return DATETIME
-			vec.SetTypeAndFixData(types.New(types.T_datetime, 0, scale), proc.GetMPool())
-			rss := vector.MustFixedColNoTypeCheck[types.Datetime](vec)
-			rsNull := vec.GetNulls()
-
-			for i := uint64(0); i < uint64(length); i++ {
-				date, null1 := dates.GetValue(i)
-				interval, null2 := intervals.GetValue(i)
-				unitStr, null3 := unitStrings.GetStrValue(i)
-				if null1 || null2 || null3 {
-					rsNull.Add(i)
-				} else {
-					iTyp, err := types.IntervalTypeOf(functionUtil.QuickBytesToStr(unitStr))
-					if err != nil {
-						return err
-					}
-					// Convert DATE to DATETIME, add interval, return DATETIME
-					dt := date.ToDatetime()
-					resultDt, err := doDatetimeAdd(dt, interval, iTyp)
-					if err != nil {
-						if isDatetimeOverflowMaxError(err) {
-							// MySQL behavior: maximum overflow returns NULL
-							rsNull.Add(i)
-						} else {
-							return err
-						}
-					} else {
-						rss[i] = resultDt
-					}
-				}
-			}
-		} else {
-			// Result wrapper is DATETIME
-			rsDatetime := vector.MustFunctionResult[types.Datetime](result)
-			rsDatetime.TempSetType(types.New(types.T_datetime, 0, scale))
-			rss := vector.MustFixedColNoTypeCheck[types.Datetime](vec)
-			rsNull := vec.GetNulls()
-
-			for i := uint64(0); i < uint64(length); i++ {
-				date, null1 := dates.GetValue(i)
-				interval, null2 := intervals.GetValue(i)
-				unitStr, null3 := unitStrings.GetStrValue(i)
-				if null1 || null2 || null3 {
-					rsNull.Add(i)
-				} else {
-					iTyp, err := types.IntervalTypeOf(functionUtil.QuickBytesToStr(unitStr))
-					if err != nil {
-						return err
-					}
-					// Convert DATE to DATETIME, add interval, return DATETIME
-					dt := date.ToDatetime()
-					resultDt, err := doDatetimeAdd(dt, interval, iTyp)
-					if err != nil {
-						if isDatetimeOverflowMaxError(err) {
-							// MySQL behavior: maximum overflow returns NULL
-							rsNull.Add(i)
-						} else {
-							return err
-						}
-					} else {
-						rss[i] = resultDt
-					}
-				}
-			}
+	// The vector can change width across batches while the wrapper stays the same.
+	vec := result.GetResultVector()
+	if vec.GetType().Oid != typ.Oid {
+		if err := vec.SetTypeAndFixData(typ, proc.GetMPool()); err != nil {
+			return err
 		}
+	} else if typ.Oid == types.T_datetime {
+		vec.SetType(typ)
+	}
+
+	var dateResult []types.Date
+	var datetimeResult []types.Datetime
+	if typ.Oid == types.T_date {
+		dateResult = vector.MustFixedColNoTypeCheck[types.Date](vec)
 	} else {
-		// Return DATE for date units (all units are date units)
-		if resultType == types.T_date {
-			// Result wrapper is already DATE
-			rss := vector.MustFixedColNoTypeCheck[types.Date](vec)
-			rsNull := vec.GetNulls()
+		datetimeResult = vector.MustFixedColNoTypeCheck[types.Datetime](vec)
+	}
 
-			for i := uint64(0); i < uint64(length); i++ {
-				date, null1 := dates.GetValue(i)
-				interval, null2 := intervals.GetValue(i)
-				unitStr, null3 := unitStrings.GetStrValue(i)
-				if null1 || null2 || null3 {
-					rsNull.Add(i)
-				} else {
-					iTyp, err := types.IntervalTypeOf(functionUtil.QuickBytesToStr(unitStr))
-					if err != nil {
-						return err
-					}
-					resultDate, err := doDateAdd(date, interval, iTyp)
-					if err != nil {
-						if isDateOverflowMaxError(err) {
-							// MySQL behavior: maximum overflow returns NULL
-							rsNull.Add(i)
-						} else {
-							return err
-						}
-					} else {
-						rss[i] = resultDate
-					}
-				}
+	dates := vector.GenerateFunctionFixedTypeParameter[types.Date](ivecs[2])
+	intervals := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1])
+	nulls := vec.GetNulls()
+	for i := uint64(0); i < uint64(length); i++ {
+		date, dateNull := dates.GetValue(i)
+		interval, intervalNull := intervals.GetValue(i)
+		if dateNull || intervalNull {
+			nulls.Add(i)
+			continue
+		}
+		if !constant {
+			str, null := units.GetStrValue(i)
+			if null {
+				nulls.Add(i)
+				continue
 			}
-		} else {
-			// Result wrapper is DATETIME, but all units are date units, so return DATE
-			vec.SetTypeAndFixData(types.New(types.T_date, 0, 0), proc.GetMPool())
-			rss := vector.MustFixedColNoTypeCheck[types.Date](vec)
-			rsNull := vec.GetNulls()
-
-			for i := uint64(0); i < uint64(length); i++ {
-				date, null1 := dates.GetValue(i)
-				interval, null2 := intervals.GetValue(i)
-				unitStr, null3 := unitStrings.GetStrValue(i)
-				if null1 || null2 || null3 {
-					rsNull.Add(i)
-				} else {
-					iTyp, err := types.IntervalTypeOf(functionUtil.QuickBytesToStr(unitStr))
-					if err != nil {
-						return err
-					}
-					resultDate, err := doDateAdd(date, interval, iTyp)
-					if err != nil {
-						if isDateOverflowMaxError(err) {
-							// MySQL behavior: maximum overflow returns NULL
-							rsNull.Add(i)
-						} else {
-							return err
-						}
-					} else {
-						rss[i] = resultDate
-					}
-				}
+			var err error
+			unit, err = types.IntervalTypeOf(functionUtil.QuickBytesToStr(str))
+			if err != nil {
+				return err
 			}
 		}
+
+		if typ.Oid == types.T_date {
+			value, err := doDateAdd(date, interval, unit)
+			if err == nil {
+				dateResult[i] = value
+				continue
+			}
+			if !isDateOverflowMaxError(err) {
+				return err
+			}
+		} else {
+			value, err := doDatetimeAdd(date.ToDatetime(), interval, unit)
+			if err == nil {
+				datetimeResult[i] = value
+				continue
+			}
+			if !isDatetimeOverflowMaxError(err) {
+				return err
+			}
+		}
+		nulls.Add(i)
 	}
 	return nil
 }

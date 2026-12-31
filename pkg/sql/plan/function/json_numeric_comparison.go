@@ -61,7 +61,7 @@ func jsonNumericCompareCheck(_ []overload, in []types.Type) checkResult {
 }
 
 // Direct parameters travel as TEXT even when a client sends a number.
-// Preserve the existing text equality and JSON ordering contracts for nonnumbers.
+// Retain display comparison for binary, temporal and boolean parameters.
 func compareJSONTextParam(doc bytejson.ByteJson, param []byte) (int, error) {
 	if doc.Type == bytejson.TpCodeString {
 		s, err := doc.Unquote()
@@ -422,6 +422,11 @@ func jsonNumericCompare(parameters []*vector.Vector, result vector.FunctionResul
 				orderedText = types.DecodeJson(encoded)
 			}
 			cmp = bytejson.CompareByteJson(doc, orderedText)
+		case text && kind == vector.PrepareParamNone:
+			// Equality only needs a zero/nonzero result. The parameter is already raw text.
+			if !equalJSONString(doc, peer.GetBytesAt(i)) {
+				cmp = 1
+			}
 		case text:
 			cmp, err = compareJSONTextParam(doc, peer.GetBytesAt(i))
 		default:

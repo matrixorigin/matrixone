@@ -290,6 +290,10 @@ const (
 		`now(),` + // create_at
 		`null` + // drop_at
 		`)`
+	// JobStatus stores LSN as a JSON number. Keep the comparison exact for uint64.
+	iscpLSN        = "JSON_EXTRACT(job_status, '$.LSN')"
+	iscpLSNMatches = iscpLSN + " = %d"
+
 	CDCUpdateMOISCPLogSqlTemplate = `UPDATE mo_catalog.mo_iscp_log SET ` +
 		`job_state = %d,` +
 		`watermark = '%s',` +
@@ -301,7 +305,7 @@ const (
 		`AND job_id = %d ` +
 		`AND drop_at IS NULL ` +
 		`AND job_state != 4 ` +
-		`AND  JSON_EXTRACT(job_status, '$.LSN') = '%d'`
+		`AND ` + iscpLSNMatches
 	CDCUpdateMOISCPLogJobSpecSqlTemplate = `UPDATE mo_catalog.mo_iscp_log SET ` +
 		`job_spec = '%s'` +
 		`WHERE` +
@@ -1035,11 +1039,10 @@ func (b cdcSQLBuilder) ISCPLogUpdateResultSQL(
 // ISCPLogAdvanceWatermarkSQL preserves initialization and diagnostics when an
 // idle job advances its watermark.
 func (b cdcSQLBuilder) ISCPLogAdvanceWatermarkSQL(accountID uint32, tableID uint64, jobName string, jobID uint64, watermark types.TS, prevLSN uint64) string {
-	const lsn = "JSON_EXTRACT(job_status, '$.LSN')"
-	lsnMatches := fmt.Sprintf("%s = '%d'", lsn, prevLSN)
+	lsnMatches := fmt.Sprintf(iscpLSNMatches, prevLSN)
 	// Older JSON objects can omit LSN. Decoding them into JobStatus yields zero.
 	if prevLSN == 0 {
-		lsnMatches = "(" + lsnMatches + " OR " + lsn + " IS NULL)"
+		lsnMatches = "(" + lsnMatches + " OR " + iscpLSN + " IS NULL)"
 	}
 	return fmt.Sprintf("UPDATE mo_catalog.mo_iscp_log SET watermark = '%s', job_status = JSON_SET(job_status, '$.LSN', %d) "+
 		"WHERE account_id = %d AND table_id = %d AND job_name = %s AND job_id = %d AND job_state = 3 AND drop_at IS NULL AND %s",
@@ -1052,7 +1055,7 @@ func (b cdcSQLBuilder) ISCPLogAdvanceWatermarkSQL(accountID uint32, tableID uint
 func (b cdcSQLBuilder) ISCPLogGuardIterationSQL(accountID uint32, tableID uint64, jobName string, jobID, lsn uint64, runningState int8) string {
 	return fmt.Sprintf("UPDATE mo_catalog.mo_iscp_log SET job_state = job_state "+
 		"WHERE account_id = %d AND table_id = %d AND job_name = %s AND job_id = %d "+
-		"AND drop_at IS NULL AND job_state = %d AND JSON_EXTRACT(job_status, '$.LSN') = '%d'",
+		"AND drop_at IS NULL AND job_state = %d AND "+iscpLSNMatches,
 		accountID, tableID, sqlquote.String(jobName), jobID, runningState, lsn)
 }
 

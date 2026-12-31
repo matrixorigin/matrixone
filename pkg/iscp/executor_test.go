@@ -391,7 +391,7 @@ func TestIdleWatermarkFlushPreservesStageAndWaitsForCommit(t *testing.T) {
 				writes++
 				require.Same(t, write, txn)
 				require.Equal(t, fmt.Sprintf("UPDATE mo_catalog.mo_iscp_log SET watermark = '%s', job_status = JSON_SET(job_status, '$.LSN', 6) "+
-					"WHERE account_id = 1 AND table_id = 3 AND job_name = 'idx' AND job_id = 1 AND job_state = 3 AND drop_at IS NULL AND JSON_EXTRACT(job_status, '$.LSN') = '5'", advanced.ToString()), sql)
+					"WHERE account_id = 1 AND table_id = 3 AND job_name = 'idx' AND job_id = 1 AND job_state = 3 AND drop_at IS NULL AND JSON_EXTRACT(job_status, '$.LSN') = 5", advanced.ToString()), sql)
 				assertUnpublished()
 				return executor.Result{AffectedRows: tc.rows}, nil
 			}
@@ -499,9 +499,9 @@ func TestIdleWatermarkFlushIsolatesJobFailures(t *testing.T) {
 				require.Contains(t, sql, fmt.Sprintf("table_id = %d AND job_name = 'good'", goodTable.tableID))
 				require.Contains(t, sql, "job_state = 3 AND drop_at IS NULL")
 				if good.currentLSN == 0 {
-					require.Contains(t, sql, "(JSON_EXTRACT(job_status, '$.LSN') = '0' OR JSON_EXTRACT(job_status, '$.LSN') IS NULL)")
+					require.Contains(t, sql, "(JSON_EXTRACT(job_status, '$.LSN') = 0 OR JSON_EXTRACT(job_status, '$.LSN') IS NULL)")
 				} else {
-					require.True(t, strings.HasSuffix(sql, fmt.Sprintf("JSON_EXTRACT(job_status, '$.LSN') = '%d'", good.currentLSN)), sql)
+					require.True(t, strings.HasSuffix(sql, fmt.Sprintf("JSON_EXTRACT(job_status, '$.LSN') = %d", good.currentLSN)), sql)
 				}
 				_, args, found := strings.Cut(sql, "job_status = JSON_SET(job_status, '")
 				require.True(t, found, sql)

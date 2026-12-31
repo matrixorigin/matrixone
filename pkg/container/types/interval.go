@@ -103,8 +103,9 @@ func (it IntervalType) String() string {
 }
 
 func IntervalTypeOf(s string) (IntervalType, error) {
+	upper := strings.ToUpper(s)
 	for i := 1; i < int(IntervalTypeMax); i++ {
-		if IntervalType(i).String() == strings.ToUpper(s) {
+		if IntervalType(i).String() == upper {
 			return IntervalType(i), nil
 		}
 	}

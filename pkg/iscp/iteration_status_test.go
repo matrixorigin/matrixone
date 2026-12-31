@@ -408,7 +408,7 @@ func TestIdleWatermarkDoesNotReplaceInitializationState(t *testing.T) {
 	ExecWithResult = func(_ context.Context, sql, _ string, _ client.TxnOperator) (executor.Result, error) {
 		require.Contains(t, sql, "JSON_SET(job_status, '$.LSN'")
 		require.NotContains(t, sql, "$.Stage")
-		require.Contains(t, sql, "(JSON_EXTRACT(job_status, '$.LSN') = '0' OR JSON_EXTRACT(job_status, '$.LSN') IS NULL)")
+		require.Contains(t, sql, "(JSON_EXTRACT(job_status, '$.LSN') = 0 OR JSON_EXTRACT(job_status, '$.LSN') IS NULL)")
 		return executor.Result{AffectedRows: 1}, nil
 	}
 	err := exec.FlushWatermarkForAllTables(0)
