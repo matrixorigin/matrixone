@@ -389,7 +389,7 @@ func fulltext2SourceColumnBytes(vec *vector.Vector, proc *process.Process, row i
 			return nil, false, fulltext2.DatalinkError(url, err)
 		}
 		var text []byte
-		if dl.Url != nil && strings.EqualFold(filepath.Ext(dl.Url.Path), ".pdf") && !pdf.PDFTOTEXT_EXISTS {
+		if dl.Url != nil && strings.ToLower(filepath.Ext(dl.Url.Path)) == ".pdf" && !pdf.PDFTOTEXT_EXISTS {
 			// Guard pure-Go dslipak/pdf panics through fulltext2's approved panic
 			// boundary so sync CREATE FULLTEXT2 INDEX records corrupt PDFs under
 			// MAX_BAD_RECORDS just like CDC's SELECT load_text(...) path.

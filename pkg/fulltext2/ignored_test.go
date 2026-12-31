@@ -15,6 +15,7 @@
 package fulltext2
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"errors"
@@ -29,6 +30,7 @@ import (
 	smithy "github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/datalink/docx"
 	"github.com/matrixorigin/matrixone/pkg/datalink/pdf"
 	"github.com/stretchr/testify/require"
 )
@@ -41,7 +43,9 @@ func TestDatalinkError(t *testing.T) {
 		moerr.NewFileNotFoundNoCtx("docs/a.pdf"),
 		moerr.NewNYINoCtx("unsupported url scheme ftp"),
 		moerr.NewInvalidInputNoCtx("docx: not a zip file"),
+		moerr.NewInvalidInputNoCtx("unexpected EOF in XML attribute"),
 		moerr.NewInvalidInputNoCtx("pdf parse error: bad Tj operator"),
+		moerr.NewInvalidInputNoCtx("error executing pdftotext binary: signal: segmentation fault"),
 		moerr.NewDataTruncatedNoCtx("blob", "Data too long for blob"),
 		moerr.NewInvalidPathNoCtx("bad path"),
 		moerr.NewEmptyRangeNoCtx("empty range"),
@@ -67,6 +71,9 @@ func TestDatalinkError(t *testing.T) {
 		moerr.NewInternalErrorNoCtx("read tcp: connection reset by peer"),
 		moerr.NewInternalErrorNoCtx("only the sys account moadmin role can access SQL file paths"),
 		moerr.NewInternalErrorNoCtx("fulltext2 datalink resolve panic for \"stage://s/a.pdf\": runtime error"),
+		moerr.NewInternalErrorNoCtx("error executing pdftotext binary: signal: killed"),
+		moerr.NewInternalErrorNoCtx("error executing pdftotext binary: signal: terminated"),
+		moerr.NewInternalErrorNoCtx("error executing pdftotext binary: exit status 127"),
 		moerr.NewInternalErrorNoCtx("transient catalog or storage backend failure"),
 		errors.Join(moerr.NewInvalidInputNoCtx("bad pdf"), moerr.NewTxnClosedNoCtx(nil)),
 		moerr.NewTxnClosedNoCtx(nil),
@@ -140,4 +147,29 @@ func TestDatalinkErrorClassifiesDslipakPdfPanicAsPermanentAndOtherPanicsAsRetrya
 	})
 	require.Error(t, otherPanicErr)
 	require.Equal(t, otherPanicErr, DatalinkError("stage://s/good.pdf", otherPanicErr))
+
+	// Truncated in-memory DOCX XML ("unexpected EOF") and truncated in-memory PDF
+	// must classify as permanent ErrIndexDatalink rather than retryable network EOF.
+	for _, xmlBody := range []string{
+		`<p big="unclosed`,
+		`<p><r><t>x</t></r></p><unclosed`,
+	} {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("word/document.xml")
+		require.NoError(t, err)
+		_, err = io.WriteString(w, xmlBody)
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+
+		_, parseErr := docx.GetPlainTextLimited(buf.Bytes(), 64<<20)
+		require.Error(t, parseErr)
+		got := DatalinkError("stage://s/trunc.docx", parseErr)
+		require.True(t, moerr.IsMoErrCode(got, moerr.ErrIndexDatalink), "truncated docx XML %q must be permanent, got %v", xmlBody, got)
+	}
+
+	_, truncPdfErr := pdf.GetPlainTextLimited(t.Context(), []byte("%PDF-1.4\n1 0 obj\n<< /Length 999 >>\nstream\nabc"), 64<<20)
+	require.Error(t, truncPdfErr)
+	gotPdf := DatalinkError("stage://s/trunc.pdf", truncPdfErr)
+	require.True(t, moerr.IsMoErrCode(gotPdf, moerr.ErrIndexDatalink), "truncated pdf must be permanent, got %v", gotPdf)
 }

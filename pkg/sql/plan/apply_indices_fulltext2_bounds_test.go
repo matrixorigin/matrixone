@@ -120,4 +120,37 @@ func TestBuildFullTextIndexTableRejectsDuplicateInSameCreateTable(t *testing.T) 
 	}, colMap, nil, "id", ctx)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "same column")
+
+	// Classic FULLTEXT duplicate in one CREATE TABLE is also rejected consistently.
+	mkClassicFT := func(name string, cols ...string) *tree.FullTextIndex {
+		parts := make([]*tree.KeyPart, len(cols))
+		for i, c := range cols {
+			parts[i] = &tree.KeyPart{ColName: tree.NewUnresolvedName(tree.NewCStr(c, 0))}
+		}
+		return &tree.FullTextIndex{Name: name, KeyParts: parts, IsV2: false}
+	}
+	ct3 := &plan.CreateTable{TableDef: &plan.TableDef{Name: "dup_classic"}}
+	err = buildFullTextIndexTable(ct3, []*tree.FullTextIndex{
+		mkClassicFT("ft_c1", "body"),
+		mkClassicFT("ft_c2", "body"),
+	}, colMap, nil, "id", ctx)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "same column")
+}
+
+func TestTryApplyCoveredFulltext2ExplainDisplayNameLegacyParamsOnly(t *testing.T) {
+	builder, nodeID, projNode, sortNode, scanNode, idxdef := coveredFulltext2Fixture(t, nil)
+	// Legacy params-only metadata: IncludedColumns is empty while IndexAlgoParams carries included_columns.
+	idxdef.IncludedColumns = nil
+	idxdef.IndexAlgoParams = `{"included_columns":"tag"}`
+
+	handled, err := builder.tryApplyCoveredFulltext2(nodeID, projNode, sortNode, scanNode,
+		[]int32{0}, []*plan.IndexDef{idxdef}, nil, nil, map[int32]int32{}, nil, nil, false)
+	require.NoError(t, err)
+	require.True(t, handled)
+
+	ftNode := findCoveredFulltext2Scan(t, builder)
+	ftTag := ftNode.BindingTags[0]
+	require.Equal(t, ft2plan.IncludeOutputAttr(0), ftNode.TableDef.Cols[2].Name)
+	require.Equal(t, "mo_fulltext_alias_0.tag", builder.nameByColRef[[2]int32{ftTag, 2}])
 }

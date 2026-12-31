@@ -719,6 +719,7 @@ func TestFulltext2SqlWriterUpsertDatalinkClassification(t *testing.T) {
 		err  error
 	}{
 		{"transient backend ErrInternal", moerr.NewInternalErrorNoCtx("transient backend timeout")},
+		{"pdftotext SIGKILL ErrInternal", moerr.NewInternalErrorNoCtx("error executing pdftotext binary: signal: killed")},
 		{"sql file access policy denial", moerr.NewInternalErrorNoCtx("only the sys account moadmin role can access SQL file paths")},
 		{"resolve panic ErrInternal", moerr.NewInternalErrorNoCtx("fulltext2 datalink resolve panic for \"stage://s/a.pdf\": boom")},
 		{"joined permanent + transient rollback", errors.Join(moerr.NewInvalidInputNoCtx("bad doc"), moerr.NewTxnClosedNoCtx(nil))},
@@ -767,9 +768,21 @@ func TestFulltext2SqlWriterUpsertDatalinkClassification(t *testing.T) {
 			},
 		},
 		{
+			name: "pdftotext crash signal ErrInvalidInput",
+			resolver: func(context.Context, string) ([]byte, error) {
+				return nil, moerr.NewInvalidInputNoCtx("error executing pdftotext binary: signal: segmentation fault")
+			},
+		},
+		{
 			name: "malformed docx archive",
 			resolver: func(context.Context, string) ([]byte, error) {
 				return docx.GetPlainTextLimited([]byte("not-a-zip"), 64<<20)
+			},
+		},
+		{
+			name: "truncated docx XML unexpected EOF",
+			resolver: func(context.Context, string) ([]byte, error) {
+				return nil, moerr.NewInvalidInputNoCtx("unexpected EOF in XML attribute")
 			},
 		},
 		{

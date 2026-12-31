@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -154,19 +155,38 @@ func GetPlainText(data []byte) ([]byte, error) {
 func GetPlainTextLimited(data []byte, limit int) ([]byte, error) {
 	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return nil, err
+		return nil, wrapDocxInputError(err)
 	}
 	for _, f := range z.File {
 		if f.Name == "word/document.xml" {
 			r, err := f.Open()
 			if err != nil {
-				return nil, err
+				return nil, wrapDocxInputError(err)
 			}
 			defer r.Close()
-			return readText(r, limit)
+			out, err := readText(r, limit)
+			if err != nil {
+				return nil, wrapDocxInputError(err)
+			}
+			return out, nil
 		}
 	}
 	return nil, nil
+}
+
+// wrapDocxInputError normalizes non-moerr parse/decompression failures on
+// already-downloaded DOCX bytes into ErrInvalidInput so truncated XML or
+// deflate streams ("unexpected EOF") are not misclassified as transient
+// network read errors by downstream datalink retry logic.
+func wrapDocxInputError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var moErr *moerr.Error
+	if errors.As(err, &moErr) {
+		return err
+	}
+	return moerr.NewInvalidInputNoCtx(err.Error())
 }
 
 const wordXMLChunkBytes, maxWordXMLMarkupBytes, maxWordXMLDepth = 32 << 10, 4 << 20, 16 << 10

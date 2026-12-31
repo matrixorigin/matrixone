@@ -1287,8 +1287,8 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 	// EXPLAIN displays the user-facing INCLUDE column names.
 	for colPos, colDef := range ftnode.TableDef.Cols {
 		displayName := colDef.Name
-		if colPos >= 2 && colPos-2 < len(idxdef.IncludedColumns) {
-			displayName = idxdef.IncludedColumns[colPos-2]
+		if colPos >= 2 && colPos-2 < len(incCols) {
+			displayName = incCols[colPos-2]
 		}
 		builder.nameByColRef[[2]int32{ftTag, int32(colPos)}] = "mo_fulltext_alias_0." + displayName
 	}
