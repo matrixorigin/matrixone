@@ -49,6 +49,7 @@ func TestOperatorStrInRetainsOwnedKeys(t *testing.T) {
 func TestShortStringMembership(t *testing.T) {
 	varchar, char := types.T_varchar.ToType(), types.New(types.T_char, 64, 0)
 	text, binary := types.T_text.ToType(), types.T_varbinary.ToType()
+	vecf32 := types.New(types.T_array_float32, 1, 0)
 	unicode := types.NewWithCharset(types.T_varchar, 64, 0, types.CharsetUTF8MB4UnicodeCI)
 	long := []string{"12345678", "ab      ", "ab                 ", "ab" + fmt.Sprintf("%40s", ""), fmt.Sprintf("%40s", "ab"), "1234567" + fmt.Sprintf("%30s", "")}
 	short := []string{"", "a", "ab", "abc", "ab\x00", "\x00", "\x00\x00", "1234567", "123456", " ", " ab", "ab ", "é", "\xff\xff\xff\xff\xff\xff\xff", "A"}
@@ -71,6 +72,7 @@ func TestShortStringMembership(t *testing.T) {
 		{"long member", varchar, varchar, []string{"ab", "12345678"}, false, false},
 		{"nine members", varchar, varchar, short[:9], false, false},
 		{"null member", varchar, varchar, []string{"ab", "abc"}, true, false},
+		{"vector", vecf32, vecf32, []string{"ab\x00\x00", "abc\x00"}, false, false},
 		{"unicode probe", unicode, varchar, []string{"a", "ab"}, false, false},
 		{"unicode list", varchar, unicode, []string{"a", "ab"}, false, false},
 	} {

@@ -148,7 +148,9 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 	}
 	// Check the original size, not just the number of distinct keys, as for
 	// decimals: a duplicate-heavy list can leave a large, sparse map.
-	op.short = !op.hasNull && tuple.Length() <= maxShortStringIn && !types.IsUnicodeCollation(op.typ.Charset)
+	// The set compares bytes, which is not how vector elements compare.
+	op.short = !op.hasNull && tuple.Length() <= maxShortStringIn &&
+		!types.IsUnicodeCollation(op.typ.Charset) && !op.typ.Oid.IsArray()
 }
 
 func (op *opOperatorStrIn) keyBytes(value []byte) []byte {
