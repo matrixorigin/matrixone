@@ -5924,6 +5924,109 @@ func TestRoundAndTruncateReusePrecisionFrame(t *testing.T) {
 	}
 }
 
+func TestRoundDecimal128ShiftBoundary(t *testing.T) {
+	proc := testutil.NewPlanProcess(t)
+	t.Cleanup(func() { require.Zero(t, proc.Mp().CurrNB()) })
+	fractional := types.New(types.T_decimal128, 38, 30)
+	integral := types.New(types.T_decimal128, 38, 0)
+	digitType := types.T_int64.ToType()
+	decimal := func(s string, typ types.Type) types.Decimal128 {
+		t.Helper()
+		x, err := types.ParseDecimal128(s, typ.Width, typ.Scale)
+		require.NoError(t, err)
+		return x
+	}
+	half := decimal("50000000", fractional)
+	negative := decimal("-50000001", fractional)
+	fifteen := decimal("15000000", fractional)
+	twenty := decimal("20000000", fractional)
+	halfInteger := decimal("50000000000000000000000000000000000000", integral)
+	negativeInteger := decimal("-50000000000000000000000000000000000000", integral)
+
+	t.Run("const", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			x    types.Decimal128
+		}{
+			{"positive", half},
+			{"negative", negative},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				checkFunction(t, proc, RoundDecimal128,
+					NewFunctionTestResult(integral, false, []types.Decimal128{{}}, nil),
+					NewFunctionTestConstInput(fractional, []types.Decimal128{tc.x}, nil),
+					NewFunctionTestConstInput(digitType, []int64{-9}, nil))
+			})
+		}
+	})
+
+	t.Run("rows", func(t *testing.T) {
+		checkFunction(t, proc, RoundDecimal128,
+			NewFunctionTestResult(fractional, false,
+				[]types.Decimal128{{}, {}, {}, twenty, half, {}, {}},
+				[]bool{false, false, false, false, false, true, true}),
+			NewFunctionTestInput(fractional,
+				[]types.Decimal128{half, negative, half, fifteen, half, half, {}},
+				[]bool{false, false, false, false, false, false, true}),
+			NewFunctionTestInput(digitType,
+				[]int64{-9, -9, -10, -7, 30, -7, -9},
+				[]bool{false, false, false, false, false, true, false}))
+	})
+
+	t.Run("integer_scale", func(t *testing.T) {
+		input := NewFunctionTestInput(integral, []types.Decimal128{halfInteger, negativeInteger}, nil)
+		want := NewFunctionTestResult(integral, false, []types.Decimal128{{}, {}}, nil)
+		t.Run("const", func(t *testing.T) {
+			checkFunction(t, proc, RoundDecimal128, want, input,
+				NewFunctionTestConstInput(digitType, []int64{-39}, nil))
+		})
+		t.Run("rows", func(t *testing.T) {
+			checkFunction(t, proc, RoundDecimal128, want, input,
+				NewFunctionTestInput(digitType, []int64{-39, -39}, nil))
+		})
+	})
+
+	t.Run("int64_extremes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			digits int64
+			want   types.Decimal128
+		}{
+			{"less_than_minus39", -40, types.Decimal128{}},
+			{"minimum", math.MinInt64, types.Decimal128{}},
+			{"maximum", math.MaxInt64, halfInteger},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				checkFunction(t, proc, RoundDecimal128,
+					NewFunctionTestResult(integral, false, []types.Decimal128{tc.want}, nil),
+					NewFunctionTestInput(integral, []types.Decimal128{halfInteger}, nil),
+					NewFunctionTestInput(digitType, []int64{tc.digits}, nil))
+			})
+		}
+	})
+
+	t.Run("runtime_const", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			digits int64
+			isNull bool
+			x      types.Decimal128
+			want   types.Decimal128
+		}{
+			{"preserves_original_scale", -7, false, fifteen, twenty},
+			{"zero_at_original_scale", -9, false, half, types.Decimal128{}},
+			{"null", 0, true, half, types.Decimal128{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				checkFunction(t, proc, RoundDecimal128,
+					NewFunctionTestResult(fractional, false, []types.Decimal128{tc.want}, []bool{tc.isNull}),
+					NewFunctionTestInput(fractional, []types.Decimal128{tc.x}, nil),
+					NewFunctionTestConstInput(digitType, []int64{tc.digits}, []bool{tc.isNull}))
+			})
+		}
+	})
+}
+
 func TestRoundAndTruncateWithDynamicDigits(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })

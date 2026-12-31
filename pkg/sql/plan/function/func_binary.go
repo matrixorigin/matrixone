@@ -1226,8 +1226,8 @@ func roundDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool
 	if digits > 39 {
 		digits = 39
 	}
-	if digits < -38 {
-		digits = -38
+	if digits < -39 {
+		digits = -39
 	}
 	return x.Round(scale, int32(digits), isConst)
 }
