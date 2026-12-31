@@ -60,7 +60,7 @@ func startFakeMySQLServer(t *testing.T, onQuery ...func(string) uint16) *fakeMyS
 		server.onQuery = onQuery[0]
 	}
 	server.wg.Add(1)
-	go server.serve()
+	go server.serve(t.Context())
 
 	t.Cleanup(func() {
 		_ = listener.Close()
@@ -184,7 +184,7 @@ func TestSinkInitializationCancellationDoesNotStartLaterDDL(t *testing.T) {
 	require.True(t, strings.HasPrefix(queries[2], "DROP TABLE"), "%v", queries)
 }
 
-func (s *fakeMySQLServer) serve() {
+func (s *fakeMySQLServer) serve(ctx context.Context) {
 	defer s.wg.Done()
 
 	conn, err := s.listener.Accept()
@@ -195,6 +195,9 @@ func (s *fakeMySQLServer) serve() {
 		return
 	}
 	defer conn.Close()
+	// Closing the listener cannot unblock a read on an accepted connection.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	if err := writeMySQLPacket(conn, 0, mysqlHandshakePayload()); err != nil {
 		s.reportErr(err)
@@ -226,7 +229,11 @@ func (s *fakeMySQLServer) serve() {
 			return
 		case 0x03: // COM_QUERY
 			query := string(payload[1:])
-			s.queries <- query
+			select {
+			case s.queries <- query:
+			case <-ctx.Done():
+				return
+			}
 			if s.onQuery != nil {
 				if code := s.onQuery(query); code != 0 {
 					response := binary.LittleEndian.AppendUint16([]byte{0xff}, code)

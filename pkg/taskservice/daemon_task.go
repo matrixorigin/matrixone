@@ -18,6 +18,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -141,20 +142,26 @@ func (t *startTask) Handle(_ context.Context) error {
 		defer close(t.task.done)
 		var err error
 		var ok bool
-		var drainFailed bool
+		var joined bool
 		defer func() {
 			if !ok {
 				cancel()
 				return
 			}
-			if drainFailed {
-				return
+			if joined && t.task.joinErr != nil {
+				return // Keep the local claim on cleanup failure.
 			}
-			// if cdc task quit without error
+			// A successful CDC factory can leave a replacement generation attached.
 			if t.task.task.TaskType == task.TaskType_CreateCdc && err == nil && invocationCtx.Err() == nil {
 				return
 			}
-			if invocationCtx.Err() != nil {
+			// Failed startup already joined the routine before releasing its claim.
+			if !joined && invocationCtx.Err() != nil {
+				// The stopper is shutting down. Leave the attached routine for
+				// Stop's final join, not a waiter with an already-canceled ctx.
+				if ctx.Err() != nil && taskDrainingRoutine(t.task) != nil {
+					return
+				}
 				if stopErr := t.runner.stopLocalRoutine(ctx, t.task); stopErr != nil {
 					t.runner.logger.Error("failed to stop canceled daemon task", zap.Uint64("task ID", t.task.task.ID), zap.Error(stopErr))
 					return
@@ -196,9 +203,9 @@ func (t *startTask) Handle(_ context.Context) error {
 
 		// Start the go-routine to execute the task. It hangs here until
 		// the task encounters some error or be canceled.
-		executorCtx := invocationCtx
+		executorCtx := WithTaskLease(invocationCtx, t.task.lease)
 		if t.restartClaim {
-			executorCtx = WithRestartAdmission(invocationCtx)
+			executorCtx = WithRestartAdmission(executorCtx)
 		}
 		if t.task.task.Metadata.Executor == task.TaskCode_InitCdc {
 			executorCtx = withTaskExecutorTaskScheduler(
@@ -216,8 +223,9 @@ func (t *startTask) Handle(_ context.Context) error {
 					append([]zap.Field{zap.Uint64("task ID", t.task.task.ID)},
 						logutil.ErrorFingerprintFields("executor-error", err)...)...)
 				cancel()
-				if stopErr := t.runner.waitFailedRoutine(ctx, t.task.task.ID, waiter); stopErr != nil {
-					drainFailed = true
+				stopErr := t.runner.joinFailedRoutine(ctx, t.task, waiter)
+				joined = true
+				if stopErr != nil {
 					t.runner.logger.Error("failed to drain daemon task after executor failure", zap.Uint64("task ID", t.task.task.ID), zap.Error(stopErr))
 					return
 				}
@@ -533,7 +541,7 @@ func (r *taskRunner) drainFailedRestartCompletion(ctx context.Context, dt *daemo
 			r.logger.Error("CDC restart completion cleanup is unavailable", zap.Uint64("task ID", dt.task.ID))
 			return
 		}
-		if err := r.waitFailedRoutine(ctx, dt.task.ID, waiter); err != nil {
+		if err := r.joinFailedRoutine(ctx, dt, waiter); err != nil {
 			r.logger.Error("CDC restart completion cleanup failed", zap.Uint64("task ID", dt.task.ID), zap.Error(err))
 			return
 		}
@@ -815,7 +823,12 @@ type daemonTask struct {
 	executor TaskExecutor
 	done     chan struct{}
 	cancel   context.CancelFunc
+	lease    *daemonTaskLease
 	stopping atomic.Bool
+	// Only terminal joins share this result. A timed-out control request
+	// must leave cleanup retryable, not consume the shutdown join.
+	joinOnce sync.Once
+	joinErr  error
 	// activeRoutine is the go-routine runs in background to execute
 	// the daemon task.
 	activeRoutine atomic.Pointer[ActiveRoutine]
@@ -840,7 +853,7 @@ func (r *taskRunner) startDaemonTaskWorker() error {
 	if err := r.stopper.RunNamedTask("handle-daemon-tasks", r.handleTask); err != nil {
 		return err
 	}
-	if err := r.stopper.RunNamedTask("daemon-tasks-heartbeat", r.sendHeartbeat); err != nil {
+	if err := r.daemonHeartbeat.RunNamedTask("daemon-tasks-heartbeat", r.sendHeartbeat); err != nil {
 		return err
 	}
 	return nil
@@ -874,12 +887,16 @@ func (r *taskRunner) pollWithTimer(
 	}
 }
 
+// Keep backpressure while running, but don't wait for a consumer during Stop.
 func (r *taskRunner) enqueue(ctx context.Context, handler TaskHandler) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	select {
-	case r.pendingTaskHandle <- handler:
-		return true
 	case <-ctx.Done():
 		return false
+	case r.pendingTaskHandle <- handler:
+		return true
 	}
 }
 
@@ -1241,6 +1258,10 @@ func (r *taskRunner) handleTask(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case h := <-r.pendingTaskHandle:
+			// The receive and cancellation can become ready together.
+			if ctx.Err() != nil {
+				return
+			}
 			if err := h.Handle(ctx); err != nil {
 				r.logger.Error("failed to handle task", zap.Error(err))
 			}
@@ -1265,28 +1286,67 @@ func (r *taskRunner) sendHeartbeat(ctx context.Context) {
 	}
 }
 
-func (r *taskRunner) doSendHeartbeat(ctx context.Context) {
+func (r *taskRunner) snapshotDaemonTasks() []*daemonTask {
 	r.daemonTasks.Lock()
+	defer r.daemonTasks.Unlock()
 	tasks := make([]*daemonTask, 0, len(r.daemonTasks.m))
 	for _, dt := range r.daemonTasks.m {
 		tasks = append(tasks, dt)
 	}
-	r.daemonTasks.Unlock()
+	return tasks
+}
 
-	for _, dt := range tasks {
-		if err := r.service.HeartbeatDaemonTask(ctx, dt.task); err != nil {
+func (r *taskRunner) doSendHeartbeat(ctx context.Context) {
+	for _, dt := range r.snapshotDaemonTasks() {
+		if ctx.Err() != nil {
+			return
+		}
+		// A failed drain retains the local slot. Retry cleanup on the next
+		// tick without renewing the revoked invocation or blocking its peers.
+		if dt.lease.revoked() {
+			r.scheduleSupersededDaemonStop(dt)
+			continue
+		}
+		if err := dt.lease.Renew(ctx); err != nil {
 			r.logger.Error("task heartbeat failed",
 				zap.Uint64("task ID", dt.task.ID),
 				zap.Error(err))
-			if moerr.IsMoErrCode(err, moerr.ErrInvalidTask) && !taskFrameworkDisabled() {
-				if stopErr := r.stopper.RunTask(func(stopCtx context.Context) {
-					r.stopSupersededDaemonTask(stopCtx, dt)
-				}); stopErr != nil {
-					r.logger.Error("failed to schedule superseded daemon cleanup", zap.Error(stopErr))
-				}
-			}
 		}
 	}
+}
+
+func (r *taskRunner) scheduleSupersededDaemonStop(dt *daemonTask) {
+	if stopErr := r.stopper.RunTask(func(stopCtx context.Context) {
+		r.stopSupersededDaemonTask(stopCtx, dt)
+	}); stopErr != nil {
+		r.logger.Error("failed to schedule superseded daemon cleanup", zap.Error(stopErr))
+	}
+}
+
+// Publish the claimed task and its lease together. All subsequent writes
+// must use the actual Running owner, not the pre-claim dispatcher snapshot.
+func (r *taskRunner) registerDaemonTask(dt *daemonTask, claimed task.DaemonTask, grantedAt time.Time) {
+	lease := newDaemonTaskLease(
+		r.leaseBaseCtx,
+		grantedAt,
+		r.options.heartbeatTimeout,
+		r.options.fetchTimeout,
+		func(ctx context.Context) error {
+			return r.service.HeartbeatDaemonTask(ctx, claimed)
+		},
+		func() {
+			if dt.cancel != nil {
+				dt.cancel()
+			}
+			r.scheduleSupersededDaemonStop(dt)
+		},
+		taskFrameworkDisabled,
+	)
+	r.daemonTasks.Lock()
+	dt.task = claimed
+	dt.lease = lease
+	r.daemonTasks.m[claimed.ID] = dt
+	r.daemonTasks.Unlock()
 }
 
 func (r *taskRunner) startDaemonTask(ctx context.Context, dt *daemonTask, restartClaim bool) (bool, error) {
@@ -1342,13 +1402,7 @@ func (r *taskRunner) startDaemonTask(ctx context.Context, dt *daemonTask, restar
 		}
 	}
 
-	// Publish the claimed snapshot. All later heartbeat, error, and lifecycle
-	// writes must carry the generation's actual Running status and owner rather
-	// than the stale pre-claim dispatcher snapshot.
-	r.daemonTasks.Lock()
-	dt.task = t
-	r.daemonTasks.m[t.ID] = dt
-	r.daemonTasks.Unlock()
+	r.registerDaemonTask(dt, t, nowTime)
 	return true, nil
 }
 
@@ -1386,6 +1440,13 @@ func taskDrainingRoutine(dt *daemonTask) drainingRoutine {
 	}
 	waiter, _ := (*ar).(drainingRoutine)
 	return waiter
+}
+
+func (r *taskRunner) joinFailedRoutine(ctx context.Context, dt *daemonTask, waiter drainingRoutine) error {
+	dt.joinOnce.Do(func() {
+		dt.joinErr = r.waitFailedRoutine(ctx, dt.task.ID, waiter)
+	})
+	return dt.joinErr
 }
 
 func (r *taskRunner) waitFailedRoutine(ctx context.Context, taskID uint64, waiter drainingRoutine) error {
@@ -1429,14 +1490,19 @@ func (r *taskRunner) stopSupersededDaemonTask(ctx context.Context, previous *dae
 		return
 	}
 	defer previous.stopping.Store(false)
-	queryCtx, cancel := context.WithTimeoutCause(ctx, r.options.fetchTimeout, moerr.CauseQueryDaemonTasks)
-	tasks, err := r.service.QueryDaemonTask(queryCtx, WithTaskIDCond(EQ, previous.task.ID))
-	cancel()
-	if err != nil || len(tasks) > 1 || (len(tasks) == 1 && strings.EqualFold(tasks[0].TaskRunner, r.runnerID)) {
-		return
-	}
 	if previous.done == nil || previous.cancel == nil {
 		return
+	}
+	// A rejected heartbeat already established lease loss. Only a dispatcher
+	// observation needs confirmation before revoking the local invocation.
+	if !previous.lease.revoked() {
+		queryCtx, cancel := context.WithTimeoutCause(ctx, r.options.fetchTimeout, moerr.CauseQueryDaemonTasks)
+		tasks, err := r.service.QueryDaemonTask(queryCtx, WithTaskIDCond(EQ, previous.task.ID))
+		cancel()
+		if err != nil || len(tasks) > 1 || (len(tasks) == 1 && strings.EqualFold(tasks[0].TaskRunner, r.runnerID)) {
+			return
+		}
+		previous.lease.Revoke()
 	}
 	previous.cancel()
 	select {
@@ -1558,6 +1624,7 @@ func (r *taskRunner) removeDaemonTask(dt *daemonTask) {
 		r.daemonTasks.Unlock()
 		return
 	}
+	dt.lease.Revoke()
 	delete(r.daemonTasks.m, dt.task.ID)
 	r.clearPauseTaskCompleted(dt.task.ID)
 	r.daemonTasks.Unlock()

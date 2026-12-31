@@ -15,6 +15,7 @@
 package cdc
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -83,6 +84,15 @@ type Command struct {
 
 	// Metadata for the command
 	Meta CommandMetadata
+
+	// Only a transaction manager's COMMIT needs a per-command result.
+	commitResult chan<- commitResult
+}
+
+// Admission failure and a driver error have different recovery semantics.
+type commitResult struct {
+	attempted bool
+	err       error
 }
 
 // CommandMetadata contains metadata for a command
@@ -230,11 +240,18 @@ func (c *Command) Validate() error {
 	}
 }
 
-// Close releases batch resources held by the command.
-// Must be called after the command is processed (or skipped) to avoid memory leaks.
+// Close releases discarded commands. A dropped COMMIT must never look successful.
 func (c *Command) Close() {
+	c.finish(commitResult{err: context.Canceled})
+}
+
+func (c *Command) finish(result commitResult) {
 	if c == nil {
 		return
+	}
+	if c.commitResult != nil {
+		c.commitResult <- result
+		c.commitResult = nil
 	}
 	if c.InsertBatch != nil {
 		if c.Mp != nil {

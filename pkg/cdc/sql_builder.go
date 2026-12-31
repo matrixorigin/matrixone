@@ -210,7 +210,7 @@ const (
 	CDCGetWatermarkWhereSqlTemplate = "SELECT " +
 		"%s " +
 		"FROM " +
-		"`mo_catalog`.`mo_cdc_watermark` " +
+		"`mo_catalog`.`mo_cdc_watermark` JOIN `mo_catalog`.`mo_cdc_task` USING (account_id, task_id) " +
 		"WHERE %s"
 
 	CDCOnDuplicateUpdateWatermarkTemplate = "INSERT INTO " +
@@ -955,6 +955,26 @@ func (b cdcSQLBuilder) OnDuplicateUpdateWatermarkSQL(
 		CDCSQLTemplates[CDCOnDuplicateUpdateWatermarkTemplate_Idx].SQL,
 		values,
 	)
+}
+
+// Lock the task row in the write itself. Both DROP and ownership transfer
+// change that row. A queued job carries the execution that produced it.
+func (b cdcSQLBuilder) insertLiveWatermarksSQL(column, rows string) string {
+	return "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
+		"(account_id, task_id, db_name, table_name, " + column + ") " +
+		"SELECT src.column_0, src.column_1, src.column_2, src.column_3, src.column_4 FROM (VALUES " + rows + ") AS src " +
+		"JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 " +
+		"AND t.reserved2 = src.column_5 FOR UPDATE"
+}
+
+func (b cdcSQLBuilder) UpsertLiveWatermarkErrorsSQL(rows string) string {
+	return b.insertLiveWatermarksSQL("err_msg", rows) +
+		" ON DUPLICATE KEY UPDATE err_msg = VALUES(err_msg)"
+}
+
+func (b cdcSQLBuilder) upsertLiveWatermarksSQL(rows string) string {
+	return b.insertLiveWatermarksSQL("watermark", rows) +
+		" ON DUPLICATE KEY UPDATE watermark = VALUES(watermark)"
 }
 
 func (b cdcSQLBuilder) OnDuplicateUpdateWatermarkErrMsgSQL(
