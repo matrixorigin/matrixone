@@ -577,8 +577,19 @@ func (p *LocalDomainSource) Complete(pass bool) time.Duration {
 // either publishing it or reusing its storage for an exact set.
 func (d *LocalDomain) fitBloom() float64 {
 	rows := d.buildRows.Load()
-	d.bloom.Shrink(rows)
-	return min(1, float64(rows)/d.maxProbeNDV)
+	keys := min(1, float64(rows)/d.maxProbeNDV)
+	fit := rows
+	// At 10 bits per key about 1% of absent keys pass. For a domain
+	// covering less than half that, false positives can dominate the
+	// rows a reader copies. Aim for 12.5 bits per key when the existing
+	// allocation permits it. At most 64K keys, rounded up to a power of
+	// two in blocks, keeps even the larger filter within 128 KiB.
+	// Keep the usual size for a planned bitmap's trial.
+	if !d.bitmap.planned && rows <= 1<<16 && keys < 0.005 {
+		fit += rows / 4
+	}
+	d.bloom.Shrink(fit)
+	return keys
 }
 
 func (d *LocalDomain) Wait(ctx context.Context) (*bloomfilter.BlockedFilter, bool, error) {

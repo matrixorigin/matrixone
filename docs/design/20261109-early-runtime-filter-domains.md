@@ -100,6 +100,43 @@ visible row to establish which values occur under a key. A runtime filter
 from another join may reject a candidate that still matters to both tests.
 The shared scan applies that filter only after the group is complete.
 
+### Projecting a prefix test before a local shuffle
+
+In TPC-H Q14 the only use of the part type above the join is
+`SUM(CASE WHEN p_type LIKE 'PROMO%' THEN ... ELSE ... END)`. The probe
+scan can evaluate the predicate after applying the join's build-key filter.
+The shuffle and join then carry a nullable boolean. The join still emits
+every match, including duplicates. The aggregate keeps the original
+`CASE`, its treatment of NULL and all decimal arithmetic.
+
+[The compiler](../../pkg/sql/compile/local_runtime_filter_domain.go) makes
+this choice after scheduling. A logical filter alone gives no assurance
+that the workers can install it. A direct, single-step SELECT needs one
+local CN, a message board and one valid join-build domain targeting the
+probe scan of a shuffled inner equijoin. A distributed shuffle or a
+prepared plan keeps the string. The compiler copies the scan, join and
+aggregate for this compilation and rechecks the domain. The copies share
+the original analysis counters. A retry starts from the original plan.
+
+[The projection rule](../../pkg/sql/plan/probe_prefix.go) checks that the
+string has a single use at each step, including hidden references. It
+accepts the evaluator's `general_ci` VARCHAR prefix path with a nonempty
+ASCII literal prefix, one trailing `%` and no other wildcard or escape.
+This matters because a row that fails the join can still reach the
+projection. Evaluating the prefix on such a row cannot introduce a
+data-dependent error.
+
+The rule estimates surviving probe rows from the build cardinality and
+probe key distinct count. It moves the test only if that estimate fits
+within the estimated join output. If the runtime filter passes every
+row through, the scan can evaluate more prefixes than expected. The exact
+join still decides which rows contribute to the sum.
+
+In the single-CN SF100 comparison for [#36924](https://github.com/matrixorigin/matrixone/pull/36924),
+Q14 shuffle output fell from 339.41 to 172.58 MiB and mean elapsed time
+from 367.11 to 301.03 ms across four paired starts. Those savings depend
+on placement and filter selectivity.
+
 ## One domain, one physical filter
 
 Each execution generation owns one split-block Bloom filter (`BlockedFilter`)
