@@ -585,7 +585,8 @@ func (obj *baseObject) collectFlushedRows(
 	mp *mpool.MPool,
 ) error {
 	meta := obj.meta.Load()
-	if !meta.IsAppendable() {
+	// The flush of an object without rows writes no file.
+	if !meta.IsAppendable() || meta.ObjectStats.BlkCnt() == 0 {
 		return nil
 	}
 	schema := meta.GetSchema()
