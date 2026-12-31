@@ -2267,14 +2267,16 @@ func TestSessionCloseDropsTemporaryTablesAsOwningTenant(t *testing.T) {
 
 type resetTempTableExecutor struct {
 	sql      []string
+	options  []executor.Options
 	failures int
 	failAt   int
 }
 
 func (e *resetTempTableExecutor) Exec(
-	_ context.Context, sql string, _ executor.Options,
+	_ context.Context, sql string, opts executor.Options,
 ) (executor.Result, error) {
 	e.sql = append(e.sql, sql)
+	e.options = append(e.options, opts)
 	if e.failAt > 0 && len(e.sql) == e.failAt {
 		return executor.Result{}, assert.AnError
 	}
@@ -2321,6 +2323,12 @@ func TestSessionResetTempTablesIsSynchronousAndRetryable(t *testing.T) {
 		"DROP TABLE IF EXISTS " + sqlquote.QualifiedIdent("db", "physical"),
 		"DROP TABLE IF EXISTS " + sqlquote.QualifiedIdent("db", "physical"),
 	}, exec.sql)
+	for _, opts := range exec.options {
+		require.True(t, opts.HasTxnMode())
+		require.Equal(t, txn.TxnMode_Pessimistic, opts.TxnMode())
+		require.True(t, opts.HasTxnIsolation())
+		require.Equal(t, txn.TxnIsolation_RC, opts.TxnIsolation())
+	}
 	// A failed reset preserves reclamation ownership, not logical visibility.
 	exec.failures = 1
 	ses.PublishTemporaryTable("db", "alias", "retired-generation", nil)

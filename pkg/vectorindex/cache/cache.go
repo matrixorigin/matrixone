@@ -1871,8 +1871,10 @@ func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, n
 		}
 		// A retry must not inherit the previous generation's load or search snapshot.
 		emptyGen = false
-		s := newVectorIndexSearch(newalgo)
-		value, loaded := c.IndexMap.LoadOrStore(key, s)
+		value, loaded := c.IndexMap.Load(key)
+		if !loaded {
+			value, loaded = c.IndexMap.LoadOrStore(key, newVectorIndexSearch(newalgo))
+		}
 		algo := value.(*VectorIndexSearch)
 		if !loaded {
 			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone, &emptyGen)

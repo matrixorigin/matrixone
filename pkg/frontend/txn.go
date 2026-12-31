@@ -1073,6 +1073,10 @@ func requiresPessimisticLifecycleModeTxn(
 	defaultDatabase string,
 ) bool {
 	switch st := stmt.(type) {
+	case *tree.CreateTable:
+		// Publishing a named default needs a real shared catalog lock, even
+		// in autocommit. Temporary schema creation owns a separate transaction.
+		return !st.Temporary && plan2.CreateTableMayReferenceSequence(st)
 	case *tree.AlterTable:
 		return st.Table == nil || !isSessionTemporaryTable(ses, st.Table, defaultDatabase)
 	case *tree.RenameTable,
