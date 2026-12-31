@@ -53,7 +53,7 @@ func defaultConcatArgs(t *testing.T, expr *plan.Expr) []*plan.Expr {
 func findTimeStringFunction(expr *plan.Expr) *plan.Expr {
 	if f := expr.GetF(); f != nil {
 		fid, oid := function.DecodeOverloadID(f.Func.Obj)
-		if fid == function.TIME && oid >= 5 && oid <= 8 {
+		if fid == function.TIME && (oid >= 5 && oid <= 8 || oid >= 11 && oid <= 14) {
 			return expr
 		}
 		for _, arg := range f.Args {
