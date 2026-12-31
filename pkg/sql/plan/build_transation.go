@@ -42,16 +42,21 @@ func buildBeginTransaction(stmt *tree.BeginTransaction, ctx CompilerContext) (*P
 	}, nil
 }
 
-func buildCommitTransaction(stmt *tree.CommitTransaction, ctx CompilerContext) (*Plan, error) {
-	commitTransation := &plan.TransationCommit{}
-	switch stmt.Type {
-	case tree.COMPLETION_TYPE_CHAIN:
-		commitTransation.CompletionType = plan.TransationCompletionType_CHAIN
-	case tree.COMPLETION_TYPE_RELEASE:
-		commitTransation.CompletionType = plan.TransationCompletionType_RELEASE
-	case tree.COMPLETION_TYPE_NO_CHAIN:
-		commitTransation.CompletionType = plan.TransationCompletionType_NO_CHAIN
+// The TCL plan records the explicit action. The frontend resolves omitted
+// clauses against the session at execution time.
+func planCompletionType(t tree.CompletionType) plan.TransationCompletionType {
+	switch {
+	case t&tree.COMPLETION_TYPE_CHAIN != 0:
+		return plan.TransationCompletionType_CHAIN
+	case t&tree.COMPLETION_TYPE_RELEASE != 0:
+		return plan.TransationCompletionType_RELEASE
+	default:
+		return plan.TransationCompletionType_NO_CHAIN
 	}
+}
+
+func buildCommitTransaction(stmt *tree.CommitTransaction, ctx CompilerContext) (*Plan, error) {
+	commitTransation := &plan.TransationCommit{CompletionType: planCompletionType(stmt.Type)}
 	return &Plan{
 		Plan: &plan.Plan_Tcl{
 			Tcl: &plan.TransationControl{
@@ -65,15 +70,7 @@ func buildCommitTransaction(stmt *tree.CommitTransaction, ctx CompilerContext) (
 }
 
 func buildRollbackTransaction(stmt *tree.RollbackTransaction, ctx CompilerContext) (*Plan, error) {
-	rollbackTransation := &plan.TransationRollback{}
-	switch stmt.Type {
-	case tree.COMPLETION_TYPE_CHAIN:
-		rollbackTransation.CompletionType = plan.TransationCompletionType_CHAIN
-	case tree.COMPLETION_TYPE_RELEASE:
-		rollbackTransation.CompletionType = plan.TransationCompletionType_RELEASE
-	case tree.COMPLETION_TYPE_NO_CHAIN:
-		rollbackTransation.CompletionType = plan.TransationCompletionType_NO_CHAIN
-	}
+	rollbackTransation := &plan.TransationRollback{CompletionType: planCompletionType(stmt.Type)}
 	return &Plan{
 		Plan: &plan.Plan_Tcl{
 			Tcl: &plan.TransationControl{

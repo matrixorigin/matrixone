@@ -67,13 +67,46 @@ func FilterRowIdForDel(proc *process.Process, retBat *batch.Batch, srcBat *batch
 }
 
 func BatchDataNotNullCheck(vecs []*vector.Vector, attrs []string, tableDef *plan.TableDef, ctx context.Context) error {
+	if tableDef == nil {
+		return nil
+	}
+	var name2Col map[string]*plan.ColDef
 	for j := range vecs {
 		if vecs[j] == nil {
 			continue
 		}
+		var col *plan.ColDef
+		colName := ""
+		if j < len(attrs) {
+			attr := attrs[j]
+			colName = attr
+			if j < len(tableDef.Cols) && tableDef.Cols[j] != nil &&
+				(tableDef.Cols[j].Name == attr || tableDef.Cols[j].GetOriginCaseName() == attr) {
+				col = tableDef.Cols[j]
+			} else {
+				if name2Col == nil {
+					name2Col = make(map[string]*plan.ColDef, len(tableDef.Cols))
+					for _, c := range tableDef.Cols {
+						if c != nil {
+							name2Col[c.Name] = c
+							name2Col[c.GetOriginCaseName()] = c
+						}
+					}
+				}
+				col = name2Col[attr]
+			}
+		} else if j < len(tableDef.Cols) {
+			col = tableDef.Cols[j]
+			if col != nil {
+				colName = col.GetOriginCaseName()
+			}
+		}
+		if col == nil {
+			continue
+		}
 		nsp := vecs[j].GetNulls()
-		if tableDef.Cols[j].Default != nil && !tableDef.Cols[j].Default.NullAbility && nsp.Any() {
-			return moerr.NewBadNullError(ctx, attrs[j])
+		if col.Default != nil && !col.Default.NullAbility && nsp.Any() {
+			return moerr.NewBadNullError(ctx, colName)
 		}
 	}
 	return nil

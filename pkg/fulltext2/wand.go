@@ -44,6 +44,7 @@ import (
 // posting list held in memory (build-side), or a loaded segment's validated encoded
 // directory, read in place without allocating per-block metadata.
 type termSource struct {
+	trace     *queryTrace
 	tp        *termPostings       // in-memory postings; nil when dir is used
 	dir       termDirectoryReader // loaded: positioned at block 0, every entry validated
 	df        int
@@ -51,8 +52,8 @@ type termSource struct {
 	minDocLen int32
 }
 
-func sourceOf(tp *termPostings) termSource {
-	return termSource{tp: tp, df: tp.df(), maxTf: tp.maxTf, minDocLen: tp.minDocLen}
+func (s *Segment) sourceOf(tp *termPostings) termSource {
+	return termSource{trace: s.trace, tp: tp, df: tp.df(), maxTf: tp.maxTf, minDocLen: tp.minDocLen}
 }
 
 // lookupSource resolves a term with at least one posting. A loaded entry is used
@@ -63,13 +64,13 @@ func (s *Segment) lookupSource(term string) (termSource, bool) {
 		if !ok || tp.df() == 0 {
 			return termSource{}, false
 		}
-		return sourceOf(tp), true
+		return s.sourceOf(tp), true
 	}
 	dir, ok := s.validatedPhraseDirectory(term)
 	if !ok || dir.df == 0 {
 		return termSource{}, false
 	}
-	return termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, true
+	return termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, true
 }
 
 // lookupRanking resolves a term for a ranking cursor. A loaded term of at most
@@ -95,13 +96,13 @@ func (s *Segment) lookupRanking(term string) (termSource, *wandBuf, bool) {
 			putWandBuf(buf)
 			return termSource{}, nil, false
 		}
-		return sourceOf(&buf.table), buf, true
+		return s.sourceOf(&buf.table), buf, true
 	}
 	dir, ok := s.validatedPhraseDirectoryAt(off)
 	if !ok {
 		return termSource{}, nil, false
 	}
-	return termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, nil, true
+	return termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, nil, true
 }
 
 // eachBlock decodes the term's doc IDs and capped tfs one block at a time into
@@ -110,6 +111,7 @@ func (src termSource) eachBlock(docs []int64, tfs []uint8, fn func(docs []int64,
 	if src.tp != nil {
 		for b := range src.tp.nblk() {
 			n := src.tp.fillBlock(b, docs, tfs)
+			src.trace.visit(n, 0)
 			if !fn(docs[:n], tfs[:n]) {
 				return
 			}
@@ -120,6 +122,7 @@ func (src termSource) eachBlock(docs []int64, tfs []uint8, fn func(docs []int64,
 	for b := range r.blockCount {
 		block, _ := r.next()
 		n := fillBlockData(block.docs, block.prevDoc, min(BlockSize, src.df-b*BlockSize), docs, tfs)
+		src.trace.visit(n, 0)
 		if !fn(docs[:n], tfs[:n]) {
 			return
 		}
@@ -131,7 +134,9 @@ func (src termSource) eachBlock(docs []int64, tfs []uint8, fn func(docs []int64,
 func (src termSource) eachBlockDocs(buf []int64, fn func(docs []int64) bool) {
 	if src.tp != nil {
 		for b := range src.tp.nblk() {
-			if !fn(buf[:src.tp.fillBlockDocs(b, buf)]) {
+			n := src.tp.fillBlockDocs(b, buf)
+			src.trace.visit(n, 0)
+			if !fn(buf[:n]) {
 				return
 			}
 		}
@@ -141,6 +146,7 @@ func (src termSource) eachBlockDocs(buf []int64, fn func(docs []int64) bool) {
 	for b := range r.blockCount {
 		block, _ := r.next()
 		n := decodeBlockDocs(block.docs, block.prevDoc, buf[:min(BlockSize, src.df-b*BlockSize)])
+		src.trace.visit(n, 0)
 		if !fn(buf[:n]) {
 			return
 		}
@@ -245,9 +251,10 @@ func (it *wandIter) fill(b int) {
 	if it.tp != nil {
 		it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
 		it.curBlk = b
-		return
+	} else {
+		it.fillDir(b)
 	}
-	it.fillDir(b)
+	it.src.trace.visit(it.blen, 0)
 }
 
 // fillDir is fill for a directory cursor.
@@ -320,18 +327,16 @@ func (it *wandIter) skipTo(d int64) {
 	} else {
 		b = it.dirBlockIndexAt(d)
 	}
+	if it.src.trace != nil {
+		it.src.trace.visit(0, b-it.curBlk-1)
+	}
 	if b >= it.nblk() {
 		it.idx = it.df // past the last posting → exhausted
 		it.cur = math.MaxInt64
 		return
 	}
 	if b != it.curBlk {
-		if it.tp != nil {
-			it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
-			it.curBlk = b
-		} else {
-			it.fillDir(b)
-		}
+		it.fill(b)
 	}
 	// d <= lastDoc(b) = bDocs[blen-1], so the lower bound is within the block
 	// and never moves the cursor backward (d >= current doc). Inline lower-bound
@@ -570,8 +575,12 @@ func splitSegKey(key int64) (int, int64) { return int(key >> 40), key & (1<<40 -
 // below the shared global floor, the whole segment can be skipped. Returns 0 when no
 // query term is present in s (an empty segment contributes nothing).
 func (s *Segment) queryCeilingWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64) float32 {
+	stop := gs.stopFn()
 	var ceil float32
-	for _, c := range clauses {
+	for i, c := range clauses {
+		if stop != nil && i&63 == 0 && stop() {
+			return 0
+		}
 		src, ok := s.lookupSource(c.terms[0])
 		if !ok {
 			continue
@@ -584,18 +593,33 @@ func (s *Segment) queryCeilingWAND(clauses []clause, algo ScoreAlgo, gs *globalS
 // buildWandIters returns one cursor per present term. With w the cursors and the
 // returned slice reuse the worker's storage and stay valid until its next segment.
 func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64, w *segScratch) []*wandIter {
+	stop := gs.stopFn()
 	var iters []*wandIter
 	if w != nil {
 		iters = w.ptrs[:0]
 	} else {
 		iters = make([]*wandIter, 0, len(clauses))
 	}
-	for _, c := range clauses {
+	for i, c := range clauses {
+		if stop != nil && i&63 == 0 && stop() {
+			releaseWandIters(iters)
+			if w != nil {
+				w.ptrs = iters[:0]
+			}
+			return nil
+		}
 		src, buf, ok := s.lookupRanking(c.terms[0])
 		if !ok {
 			continue
 		}
 		idf2 := gs.idfForDF(s, c.terms[0], src.df)
+		if stop != nil && stop() {
+			releaseWandIters(iters)
+			if w != nil {
+				w.ptrs = iters[:0]
+			}
+			return nil
+		}
 		var it *wandIter
 		if w != nil {
 			it = w.cursor(len(iters), len(clauses))
@@ -614,13 +638,20 @@ func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalSta
 	return iters
 }
 
-func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) {
+func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) error {
+	stop := gs.stopFn()
+	if stop != nil && stop() {
+		return errStreamStopped
+	}
 	avgDocLen := gs.avgdl(s)
 
 	iters := s.buildWandIters(clauses, algo, gs, avgDocLen, w)
 	defer releaseWandIters(iters) // recycle the per-cursor block buffers
+	if stop != nil && stop() {
+		return errStreamStopped
+	}
 	if len(iters) == 0 {
-		return
+		return nil
 	}
 
 	// h may already hold other segments' candidates; until it is full, accept everything.
@@ -630,7 +661,10 @@ func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow 
 		theta = -negRoot
 	}
 
-	for {
+	for iter := 0; ; iter++ {
+		if stop != nil && iter&255 == 0 && stop() {
+			return errStreamStopped
+		}
 		// Order cursors by current doc ascending (exhausted ones, doc()==sentinel,
 		// sort last). Insertion sort, NOT sort.Slice: the iters are nearly sorted
 		// between iterations (only the skipped cursor moved), so this is O(len)
@@ -763,6 +797,10 @@ func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow 
 			iters[chooseSkip(iters, pivot, pivotDoc)].skipTo(pivotDoc)
 		}
 	}
+	if stop != nil && stop() {
+		return errStreamStopped
+	}
+	return nil
 }
 
 // termMaxImpact is the largest weighted-free score a term can contribute to any

@@ -155,6 +155,19 @@ func (tw *timestampWaiter) Close() {
 	tw.mu.Unlock()
 }
 
+// snapshotAtPublication runs under the same lock as the GC sampler, after
+// the wait. A probe that passed this lock already observed applied >= end,
+// so an exclusive snapshot published afterwards must be newer than end.
+// A nil waiter denotes a fixed snapshot already owned by another reader.
+func snapshotAtPublication(candidate timestamp.Timestamp, waiter TimestampWaiter) timestamp.Timestamp {
+	if native, ok := waiter.(*timestampWaiter); ok {
+		if applied := native.LatestTS(); applied.GreaterEq(candidate) {
+			return applied.Next()
+		}
+	}
+	return candidate
+}
+
 func (tw *timestampWaiter) LatestTS() timestamp.Timestamp {
 	if tw == nil {
 		return timestamp.Timestamp{}

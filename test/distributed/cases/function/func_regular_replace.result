@@ -108,6 +108,61 @@ HEX(REGEXP_REPLACE('abc', 'a*', 'X', 1, 0)) AS replace_zero_width,
 HEX(REGEXP_REPLACE('', '^$', 'X')) AS empty_subject;
 after_nonempty    after_nonempty_at_pos    replace_zero_width    empty_subject
 2    3    585862586358
+SELECT REGEXP_SUBSTR('ab', '.', 2) AS ascii_last,
+REGEXP_REPLACE('ab', '.', 'X', 2) AS ascii_last_replaced,
+REGEXP_SUBSTR('你好', '.', 2) AS text_last,
+REGEXP_REPLACE('你好', '.', 'X', 2) AS text_last_replaced;
+➤ ascii_last[12,2,0]  ¦  ascii_last_replaced[12,5,0]  ¦  text_last[12,2,0]  ¦  text_last_replaced[12,5,0]  𝄀
+b  ¦  aX  ¦  好  ¦  你X
+SELECT REGEXP_SUBSTR('ab', '.', 3) IS NULL AS ascii_end_no_match,
+REGEXP_REPLACE('ab', '.', 'X', 3) AS ascii_end_unchanged,
+REGEXP_SUBSTR('你好', '.', 3) IS NULL AS text_end_no_match,
+REGEXP_REPLACE('你好', '.', 'X', 3) AS text_end_unchanged;
+➤ ascii_end_no_match[-6,8,0]  ¦  ascii_end_unchanged[12,5,0]  ¦  text_end_no_match[-6,8,0]  ¦  text_end_unchanged[12,5,0]  𝄀
+1  ¦  ab  ¦  1  ¦  你好
+SELECT CHAR_LENGTH(REGEXP_SUBSTR('ab', '$', 3)) AS end_match_length,
+REGEXP_SUBSTR('ab', '^', 3) IS NULL AS no_new_start_anchor,
+REGEXP_REPLACE('ab', '$', 'X', 3, 0) AS end_appended_once,
+REGEXP_REPLACE('ab', '^', 'X', 3) AS start_anchor_keeps_subject;
+➤ end_match_length[-5,64,0]  ¦  no_new_start_anchor[-6,8,0]  ¦  end_appended_once[12,5,0]  ¦  start_anchor_keeps_subject[12,5,0]  𝄀
+0  ¦  1  ¦  abX  ¦  ab
+SELECT CHAR_LENGTH(REGEXP_SUBSTR('ab', '(?<=b)$', 3)) AS lookbehind_length,
+REGEXP_REPLACE('ab', '(?<=b)$', '<$0>', 3) AS lookbehind_template,
+REGEXP_REPLACE('ab', '(?<=b)$', 'X', 3, 2) AS no_second_match;
+➤ lookbehind_length[-5,64,0]  ¦  lookbehind_template[12,14,0]  ¦  no_second_match[12,5,0]  𝄀
+0  ¦  ab<>  ¦  ab
+SELECT REGEXP_SUBSTR('你好', '.', 4);
+invalid input: regexp_substr: Index out of bounds in regular expression search. Search start position: 4, Search string length: 2
+SELECT REGEXP_REPLACE('你好', '.', 'X', 4);
+invalid input: regexp_replace: Index out of bounds in regular expression search. Search start position: 4, Search string length: 2
+SELECT REGEXP_INSTR('ab', '.', 2, 1, 1) AS return_end_position;
+➤ return_end_position[-5,64,0]  𝄀
+3
+SELECT REGEXP_INSTR('ab', '$', 3);
+invalid input: regexp_instr: Index out of bounds in regular expression search. Search start position: 3, Search string length: 2
+PREPARE regexp_end_position FROM
+'SELECT REGEXP_SUBSTR(''ab'', ''.'', ?) AS matched_text, REGEXP_REPLACE(''ab'', ''.'', ''X'', ?) AS replaced_text';
+SET @regexp_end_pos = 2;
+EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
+➤ matched_text[12,2,0]  ¦  replaced_text[12,5,0]  𝄀
+b  ¦  aX
+SET @regexp_end_pos = 3;
+EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
+➤ matched_text[12,2,0]  ¦  replaced_text[12,5,0]  𝄀
+null  ¦  ab
+SET @regexp_end_pos = NULL;
+EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
+➤ matched_text[12,2,0]  ¦  replaced_text[12,5,0]  𝄀
+null  ¦  null
+SET @regexp_end_pos = 4;
+EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
+invalid input: regexp_substr: Index out of bounds in regular expression search. Search start position: 4, Search string length: 2
+SET @regexp_end_pos = 2;
+EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
+➤ matched_text[12,2,0]  ¦  replaced_text[12,5,0]  𝄀
+b  ¦  aX
+DEALLOCATE PREPARE regexp_end_position;
+SET @regexp_end_pos = NULL;
 SELECT REGEXP_REPLACE('a.a.', '(a)\\Q.', '$1', 1, 0) AS quoted_all,
 REGEXP_REPLACE('xa.a.', '(a)\\Q.', '$1', 2, 1) AS quoted_one,
 REGEXP_REPLACE('xa.a.', '(a)\\Q.', '$1', 2, 0) AS quoted_after_pos,

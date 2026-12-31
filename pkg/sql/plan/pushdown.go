@@ -279,6 +279,12 @@ func increaseNodeTagCnt(node *plan.Node, inc int, tagCnt map[int32]int) {
 
 const maxVectorIndexTopPushdownLimit = uint64(^uint(0) >> 1)
 
+func (builder *QueryBuilder) referencesGuardedPagination(expr *plan.Expr) bool {
+	// An unmatched partition has a real row number before the join, so
+	// pushing the guarded result there can evaluate an unused scalar.
+	return len(builder.guardedPaginationTags) > 0 && exprRefsAnyTag(expr, builder.guardedPaginationTags)
+}
+
 func (builder *QueryBuilder) filterPushdownBarrier(expr *plan.Expr) bool {
 	return ContainsVolatileFunction(expr) ||
 		builder.containsStatementInvariantFilterDiagnostic(expr)
@@ -942,7 +948,8 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				}
 			}
 
-			if canTurnInner && node.JoinType == plan.Node_LEFT && joinSides[i] == JoinSideRight && rejectsNull(filter, builder.compCtx.GetProcess()) {
+			if canTurnInner && node.JoinType == plan.Node_LEFT && joinSides[i] == JoinSideRight &&
+				!builder.referencesGuardedPagination(filter) && rejectsNull(filter, builder.compCtx.GetProcess()) {
 				for _, cond := range node.OnList {
 					filters = append(filters, splitPlanConjunction(applyDistributivity(
 						builder.GetContext(), cond, !builder.subqueryPredicatePlanningDisabled()))...)
@@ -1011,6 +1018,13 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 
 		for i, filter := range filters {
 			if joinSides[i]&JoinSideOuter != 0 {
+				cantPushdown = append(cantPushdown, filter)
+				continue
+			}
+			// Only the right side of the matching LEFT join lacks the
+			// null extension used by the guard. Enclosing joins can use
+			// the produced scalar as an ordinary join key.
+			if node.JoinType == plan.Node_LEFT && joinSides[i] == JoinSideRight && builder.referencesGuardedPagination(filter) {
 				cantPushdown = append(cantPushdown, filter)
 				continue
 			}

@@ -48,6 +48,9 @@ type CTE struct {
 }
 
 func (node *CTE) Format(ctx *FmtCtx) {
+	if ctx.visitQueryAlias != nil {
+		ctx.visitQueryAlias(node.Stmt, node.Name)
+	}
 	node.Name.Format(ctx)
 	ctx.WriteString(" as (")
 	node.Stmt.Format(ctx)

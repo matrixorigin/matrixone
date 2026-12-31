@@ -19,7 +19,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -206,12 +205,13 @@ func TestIssue26796PruningKeepsReadSemantics(t *testing.T) {
 	}
 
 	t.Run("in-filter", func(t *testing.T) {
-		mp := mpool.MustNewZeroNoFixed()
+		txn, pool := newIssue26796Txn(t)
+		mp := txn.proc.Mp()
 		vec := vector.NewVec(types.T_int64.ToType(), mp)
+		defer vec.Free(mp)
 		for _, v := range []int64{9, 33, 90} {
 			require.NoError(t, vector.AppendFixed(vec, v, false, mp))
 		}
-		txn, pool := newIssue26796Txn(t)
 		loadRows(t, txn)
 		got, _ := issue26796RequireSameRows(t, txn, pool, readutil.BasePKFilter{
 			Valid: true, Op: function.IN, Oid: types.T_int64, Vec: vec,
@@ -668,6 +668,7 @@ func TestIssue26796MembershipFilterGatesExactProbePath(t *testing.T) {
 	insert := func(t *testing.T, txn *Transaction, pk, value, memberCol int64) {
 		t.Helper()
 		bat := batch.NewWithSize(3)
+		defer bat.Clean(txn.proc.Mp())
 		batAttrs := []string{issue26796PKName, "value", catalog.IndexTablePrimaryColName}
 		bat.SetVector(0, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
 		bat.SetVector(1, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))

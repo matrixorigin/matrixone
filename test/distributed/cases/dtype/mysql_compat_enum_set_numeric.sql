@@ -197,6 +197,17 @@ select id from set_candidate where s not in (1,'Red,green') order by id;
 select id from set_candidate force index (idx_s) where s in ('Red,green',1) order by id;
 select id from set_candidate force index (idx_s) where s not in ('Red,green',1) order by id;
 
+-- A numeric condition on the same column must retain both exclusions.
+select id from set_candidate where s = 1 and s not in (1,'9') order by id;
+select id from set_candidate where s in (1,2,3) and s not in ('Red,green',1) order by id;
+select id from (select id,s from set_candidate) d where s in (1,2,3) and s not in (cast(1 as signed),'Red,green') order by id;
+
+-- A label match filters the row before the numeric expression can overflow.
+create table set_filter_expr (id int primary key, s set('a','b','c'), n bigint);
+insert into set_filter_expr values (1,1,-9223372036854775808),(2,2,1);
+select id from set_filter_expr where s in (1,2) and s not in ('a',abs(n)) order by id;
+drop table set_filter_expr;
+
 select id from set_candidate where s in (1,3) order by id;
 select id from set_candidate where s in ('Red','Red,green') order by id;
 select id from set_candidate where e in (2,'Red') order by id;

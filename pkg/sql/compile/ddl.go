@@ -781,6 +781,12 @@ func (s *Scope) AlterView(c *Compile) error {
 	oldRelationID := oldRelation.GetTableID(c.proc.Ctx)
 	oldLogicalID := plan2.SnapshotTableID(oldRelation.GetTableDef(c.proc.Ctx))
 
+	// Pin sequence names before the target view lock. Sequence rename/drop
+	// takes the sequence-name lock before locking dependent views.
+	if err := c.validateSequenceReferences(dbName, qry.GetTableDef()); err != nil {
+		return err
+	}
+
 	if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
 		return err
 	}
@@ -1123,8 +1129,19 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 	if err := validateAlterForeignKeyNameActions(c.proc.Ctx, oldFkNames, qry.Actions); err != nil {
 		return err
 	}
-
 	pessimistic := c.proc.GetTxnOperator().Txn().IsPessimistic()
+	if pessimistic {
+		// Keep the owner database lock ahead of sequence-name pins.
+		if err = lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
+			return err
+		}
+	}
+	// Pin sequence names before the table metadata/data locks below. Sequence
+	// rename/drop takes the sequence-name lock before dependent-table locks.
+	if err := c.validateSequenceReferences(dbName, qry.GetCopyTableDef()); err != nil {
+		return err
+	}
+
 	if !pessimistic {
 		// The frontend already selects pessimistic mode for ALTER TABLE.
 		// Internal SQL must also lock the ignored table before publishing a
@@ -1140,10 +1157,6 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 	}
 	if pessimistic {
 		var retryErr error
-		// 0. lock origin database metadata in catalog
-		if err = lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
-			return err
-		}
 
 		// A rename changes both name-to-ID mappings. Lock them in the same
 		// order for opposing rename attempts and CDC identity guards.
@@ -1390,6 +1403,9 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				extra.IndexTables = newIndexes
 			}
 		case *plan.AlterTable_Action_AddFk:
+			if err := checkLiveRelationSchemaEvolvedAddFkAllowed(c.proc.Ctx, rel, oTableDef); err != nil {
+				return err
+			}
 			hasUpdateConstraints = true
 			oTableDef.Fkeys = append(oTableDef.Fkeys, nil)
 			copy(oTableDef.Fkeys[addedForeignKeyCount+1:], oTableDef.Fkeys[addedForeignKeyCount:])
@@ -1760,6 +1776,11 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 			}
 		case *plan.AlterTable_Action_AlterName:
 			oldName, newName := act.AlterName.OldName, act.AlterName.NewName
+			if !isTemp && oldName != newName && rel.GetTableDef(c.proc.Ctx).GetTableType() == catalog.SystemSequenceRel {
+				if err := c.updateSequenceDependents(dbName, oldName, newName); err != nil {
+					return err
+				}
+			}
 			if isTemp {
 				if _, exists := c.proc.GetSession().GetTempTable(dbName, newName); exists {
 					return moerr.NewTableAlreadyExists(c.proc.Ctx, newName)
@@ -2161,9 +2182,20 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 
 	tblName := qry.GetTableDef().GetName()
 
+	// Reserve sequence names before CREATE's schema-name admission. The row
+	// lookup stays below the IF NOT EXISTS check to preserve its no-op behavior.
+	var pinnedSequenceDB string
+	var pinnedSequenceNames []string
+	if clone == nil && c.replacementTable.LogicalID == 0 {
+		pinnedSequenceDB, pinnedSequenceNames, err = c.pinSequenceReferences(dbName, qry.GetTableDef())
+		if err != nil {
+			return err
+		}
+	}
 	if err := c.admitCreateNames(qry, dbName); err != nil {
 		return err
 	}
+
 	if !c.disableLock && !c.createNamePinsAdmitted {
 		if err := lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
 			return err
@@ -2236,6 +2268,13 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 				zap.String("tableName", qry.GetTableDef().GetName()),
 				zap.Error(err),
 			)
+			return err
+		}
+	}
+
+	// Validate under the name pins after the IF NOT EXISTS short-circuit.
+	if clone == nil && c.replacementTable.LogicalID == 0 {
+		if err := c.validatePinnedSequenceReferences(pinnedSequenceDB, pinnedSequenceNames); err != nil {
 			return err
 		}
 	}
@@ -3344,6 +3383,12 @@ func (s *Scope) CreateView(c *Compile) error {
 	if qry.GetTableDef().GetViewSql() != nil && !needSkipDbs[dbName] {
 		lockNames = SchemaEvolutionMemberLockNames(lockNames)
 	}
+	// Pin sequence names before the view name so concurrent sequence rename
+	// and view replacement use the same lock order.
+	if err := c.validateSequenceReferences(dbName, qry.GetTableDef()); err != nil {
+		return err
+	}
+
 	for _, name := range lockNames {
 		if err = lockMoTable(c, dbName, name, lock.LockMode_Exclusive); err != nil {
 			return err
@@ -4686,6 +4731,13 @@ func (s *Scope) DropSequence(c *Compile) error {
 	// Sequence grants resolve through mo_tables and therefore use the same
 	// logical object identity as table/view grants.
 	droppedObjectID := plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx))
+	// ALTER SEQUENCE replaces storage in this transaction without removing
+	// the logical sequence or changing its name.
+	if c.replacementTable.LogicalID == 0 || c.replacementTable.LogicalID != droppedObjectID {
+		if err := c.updateSequenceDependents(dbName, tblName, ""); err != nil {
+			return err
+		}
+	}
 
 	id := rel.GetTableID(c.proc.Ctx)
 	// Delete the stored session value using the same stable identity as
@@ -5177,8 +5229,8 @@ func (s *Scope) dropTableSingleResolved(
 		}
 	}
 
-	// if dbSource is a pub, update tableList
-	if !c.ignorePublish {
+	// RESTORE can retain membership for the exact persistent object it replaces.
+	if !c.ignorePublish && (isTemp || !preservesRestorePublication(c.proc.Ctx, dbName, tblName, droppedTableDef.GetTableType())) {
 		if err = updatePubTableList(c.proc.Ctx, c, dbName, tblName); err != nil {
 			return err
 		}
@@ -5616,6 +5668,28 @@ type restoreCloneReceiptKey struct{}
 
 func WithRestoreCloneReceipt(ctx context.Context, receipt *RestoreCloneReceipt) context.Context {
 	return context.WithValue(ctx, restoreCloneReceiptKey{}, receipt)
+}
+
+func checkLiveRelationSchemaEvolvedAddFkAllowed(
+	ctx context.Context,
+	rel engine.Relation,
+	tableDef *plan.TableDef,
+) error {
+	if !isRelationSchemaEvolved(ctx, rel, tableDef) {
+		return nil
+	}
+	name := ""
+	if tableDef != nil {
+		name = tableDef.Name
+	}
+	if name == "" && rel != nil {
+		name = rel.GetTableName()
+	}
+	return moerr.NewNotSupportedf(
+		ctx,
+		"adding foreign key in-place on schema-evolved table %q is not supported in v1 (run ALTER TABLE %s ALGORITHM=COPY first)",
+		name, name,
+	)
 }
 
 func checkLiveRelationSchemaEvolvedAddIndexAllowed(

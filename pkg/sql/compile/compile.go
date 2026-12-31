@@ -542,6 +542,7 @@ func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
 
 func (c *Compile) clear() {
 	c.releaseWitness()
+	c.replaceSource, c.replaceInput = nil, nil
 	if c.anal != nil {
 		c.anal.release()
 	}
@@ -1267,6 +1268,16 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 		}
 	}
 
+	if c.replaceSource != nil {
+		if err := c.runFKReplace(); err != nil {
+			return quiesced, err
+		}
+	} else if c.replaceInput != nil {
+		// The outer statement checks each offered reference before
+		// advancing the input and runs the final table check once.
+		return quiesced, nil
+	}
+
 	//detect fk self refer
 	//update, insert
 	query = c.pn.GetQuery()
@@ -1599,11 +1610,25 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	// Decide after worker placement. Any private nodes must share the
 	// AnalyzeInfo counters just initialized on the logical plan.
 	qry = c.probePrefixQuery(qry)
-	firstStep := c.firstStepToCompile(qry)
+	firstStep, lastStep := c.firstStepToCompile(qry), len(qry.Steps)-1
+	if step := plan2.ReplaceFKStep(qry); step >= 0 {
+		if c.replaceInput == nil {
+			lastStep = step
+		} else {
+			firstStep = step + 1
+			// A staged writer first resolves conflicts up to the pre-lock
+			// sink. Its continuation reads that result without redoing lookups.
+			if c.replaceInput.consume != nil {
+				lastStep = int(c.replaceInput.actionStep)
+			} else if c.replaceInput.actions != nil {
+				firstStep = int(c.replaceInput.actionStep) + 1
+			}
+		}
+	}
 	// Deal with sink scans first. A final literal LIMIT 0 has no demand for
 	// producer steps; compiling recursive CTE producers would otherwise leave
 	// their pipelines waiting for consumers that the LIMIT fast path never builds.
-	for i := len(qry.Steps) - 1; i >= firstStep; i-- {
+	for i := lastStep; i >= firstStep; i-- {
 		err := c.compileSinkScan(qry, qry.Steps[i])
 		if err != nil {
 			return nil, err
@@ -1616,7 +1641,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 			ReleaseScopes(steps)
 		}
 	}()
-	for i := len(qry.Steps) - 1; i >= firstStep; i-- {
+	for i := lastStep; i >= firstStep; i-- {
 		var scopes []*Scope
 		scopes, err = c.compileProductRegion(int32(i), qry.Steps[i], qry.Nodes, false, qry)
 		if err != nil {
@@ -6546,6 +6571,9 @@ func (c *Compile) compileRestrict(node *plan.Node, ss []*Scope) []*Scope {
 		return ss
 	}
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
+	if node.ExtraOptions == plan2.ReplaceWinnersOption && !c.scopesRunOnCoordinator(ss) {
+		ss = []*Scope{c.newMergeScope(ss)}
+	}
 	currentFirstFlag := c.anal.isFirst
 	var op *filter.Filter
 	for i := range ss {
@@ -7621,23 +7649,24 @@ func (c *Compile) newProbeScopeListForBroadcastJoin(probeScopes []*Scope, forceO
 	return c.wrapLazyBroadcastProbeOwner(probeScopes)
 }
 
-// wrapLazyBroadcastProbeOwner is the single ordinary probe-owner boundary
-// shared by every broadcast join family. A lazily admitted UNION pagination
-// stream must not own the join build: compileBuildSideForBroadcastJoin
-// attaches the required HashBuild to the returned probe scope's
-// PreScopes, and the union starter's sequential-branch admission space
-// never schedules anything appended there, so an unadmitted build would
-// leave the join probe waiting forever regardless of join type or hashing
-// choice. Before any caller installs its join operator, wrap a lone lazy
-// coordinator probe in one ordinary local merge scope instead - keeping the
-// lazy child intact (starter, branch order, count, receivers) and the build
-// attached beside the stream as an ordinary sibling outside the lazy
-// admission space.
+// A lazy UNION starts only the children in its branch list. Give each lazy
+// probe an ordinary parent that can start the broadcast build beside it while
+// the UNION retains its own branch order and receivers.
 func (c *Compile) wrapLazyBroadcastProbeOwner(probeScopes []*Scope) []*Scope {
-	if len(probeScopes) == 1 && probeScopes[0].LazyPreScopes && c.scopesRunOnCoordinator(probeScopes) {
-		return []*Scope{c.newMergeScope(probeScopes)}
+	var owners []*Scope
+	for i, probe := range probeScopes {
+		if !probe.LazyPreScopes || !c.scopesRunOnCoordinator(probeScopes[i:i+1]) {
+			continue
+		}
+		if owners == nil {
+			owners = slices.Clone(probeScopes)
+		}
+		owners[i] = c.newMergeScope([]*Scope{probe})
 	}
-	return probeScopes
+	if owners == nil {
+		return probeScopes
+	}
+	return owners
 }
 
 // canUseHashMarkJoin returns true when equality hashing is sufficient to
@@ -7894,7 +7923,8 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		build = constructJoinBuildOperator(c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu), node.RuntimeFilterBuildList)
 	}
 	skipMergeSmallBatches := c.tryInstallRecursiveJoinEarlyStop(node, rs, &buildScopes, build)
-	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
+	probeType := rs[0].RootOp.OpType()
+	if (len(rs) == 1 || probeType == vm.Product) && !c.IsSingleScope(buildScopes) {
 		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
 		if hb, ok := build.(*hashbuild.HashBuild); ok && hb.CollectsMembershipKeys() {
 			hb.MembershipGroup = addMembershipCollectors(node, rs[0], buildScopes, toEngineNode(c.currentCNWorker()), hb.ConsumesMembershipBatches())
@@ -7923,24 +7953,27 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		return rs
 	}
 
+	var anchor, source *Scope
+	if probeType == vm.Product {
+		source = buildScopes[0]
+	} else {
+		anchor, source = c.multiProbeBroadcastBuild(rs, buildScopes, skipMergeSmallBatches)
+	}
 	stageNodes := c.queryWorkerStageNodes()
 	probeScopeGroups := c.groupBroadcastProbeScopesByCN(rs, stageNodes)
-	probeType := rs[0].RootOp.OpType()
 	// A HashBuild shared by independent colocated probes cannot belong to
 	// one consumer: that consumer may finish without calling its child, while
 	// a peer still needs the build. Reuse the common producer-region owner.
-	// Limit the extension to the HashJoin/LoopJoin lifecycle domain; other
-	// operators keep their existing ownership and execution placement.
 	if probeType == vm.Product ||
 		((probeType == vm.HashJoin || probeType == vm.LoopJoin) && hasMultiScopeGroup(probeScopeGroups)) {
-		return c.compileSharedBroadcastJoin(node, rs, buildScopes[0], probeScopeGroups)
+		return c.compileSharedBroadcastJoin(node, rs, source, probeScopeGroups, anchor)
 	}
 
-	anchor := colocatedProbe(rs, buildScopes[0])
-	if anchor == nil {
-		anchor = rs[0]
+	if anchor != nil {
+		anchor.PreScopes = append(anchor.PreScopes, source)
+	} else {
+		c.pendingProductBuilds = append(c.pendingProductBuilds, &pendingProductBuild{source: source})
 	}
-	anchor.PreScopes = append(anchor.PreScopes, buildScopes[0])
 
 	buildOpScopes := make([]*Scope, 0, len(stageNodes))
 
@@ -7967,9 +8000,9 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 			tmp[0].PreScopes = append(tmp[0].PreScopes, bs)
 			buildOpScopes = append(buildOpScopes, bs)
 		}
-		dispatchArg := constructDispatch(0, buildOpScopes, buildScopes[0], node, false)
+		dispatchArg := constructDispatch(0, buildOpScopes, source, node, false)
 		dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
-		buildScopes[0].setRootOperator(dispatchArg)
+		source.setRootOperator(dispatchArg)
 		return rs
 	}
 
@@ -7992,9 +8025,9 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		buildOpScopes = append(buildOpScopes, bs)
 	}
 
-	dispatchArg := constructDispatch(0, buildOpScopes, buildScopes[0], node, false)
+	dispatchArg := constructDispatch(0, buildOpScopes, source, node, false)
 	dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	buildScopes[0].setRootOperator(dispatchArg)
+	source.setRootOperator(dispatchArg)
 	return rs
 }
 
@@ -8035,7 +8068,7 @@ func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope
 	return group
 }
 
-// pendingProductBuild owns detached shared HashBuild producers only during compilation.
+// pendingProductBuild owns detached broadcast build pipelines during compilation.
 // Probe templates are non-owning references used to finalize worker counts.
 type pendingProductBuild struct {
 	source *Scope
@@ -8045,7 +8078,9 @@ type pendingProductBuild struct {
 
 // Keep the data plane parallel; choose producer ownership only after downstream
 // Group, Limit, Sort and Join placement is complete.
-func (c *Compile) compileSharedBroadcastJoin(node *plan.Node, probes []*Scope, source *Scope, groups [][]*Scope) []*Scope {
+func (c *Compile) compileSharedBroadcastJoin(
+	node *plan.Node, probes []*Scope, source *Scope, groups [][]*Scope, anchor *Scope,
+) []*Scope {
 	pending := &pendingProductBuild{source: source, groups: groups}
 	c.pendingProductBuilds = append(c.pendingProductBuilds, pending)
 	for _, group := range groups {
@@ -8057,34 +8092,22 @@ func (c *Compile) compileSharedBroadcastJoin(node *plan.Node, probes []*Scope, s
 		build.setRootOperator(mergeOp)
 		build.setRootOperator(c.noteCompleteBroadcastBuild(constructJoinBuildOperator(c, group[0].RootOp, 0, node.RuntimeFilterBuildList)))
 		pending.builds = append(pending.builds, build)
+		if anchor != nil && sameExecutionNode(build.NodeInfo, anchor.NodeInfo) {
+			// The shared producer and its local Dispatch receiver must travel
+			// in one scope tree, independent of any individual probe.
+			build.PreScopes = append(build.PreScopes, source)
+			build.ConcurrentPreScopes = true
+			pending.source = nil
+		}
 	}
 	// Dispatch is wired now, while the probe still owns the join-node analysis.
-	// Preserve the existing Product placement. HashJoin/LoopJoin keep the source
-	// on its original CN instead of relaying the build payload via the coordinator.
-	isProduct := probes[0].RootOp.OpType() == vm.Product
-	if isProduct && !sameExecutionNode(source.NodeInfo, toEngineNode(c.currentCNWorker())) {
+	if probes[0].RootOp.OpType() == vm.Product && !sameExecutionNode(source.NodeInfo, toEngineNode(c.currentCNWorker())) {
 		source = c.newMergeScope([]*Scope{source})
 		pending.source = source
 	}
 	dispatchOp := constructDispatch(0, pending.builds, source, node, false)
 	dispatchOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	source.setRootOperator(dispatchOp)
-	if !isProduct {
-		// A build, unlike a probe, must consume the source to completion. Put
-		// the source under the independent build on the same CN (or the first
-		// build when no probe uses that CN, as in the original placement). The
-		// local Dispatch receiver then stays in the same RemoteRun scope tree.
-		owner := pending.builds[0]
-		for _, build := range pending.builds {
-			if sameExecutionNode(source.NodeInfo, build.NodeInfo) {
-				owner = build
-				break
-			}
-		}
-		owner.PreScopes = append(owner.PreScopes, source)
-		owner.ConcurrentPreScopes = true
-		pending.source = nil // ownership transferred to pending.builds
-	}
 	return probes
 }
 
@@ -8136,11 +8159,14 @@ func (c *Compile) finishProductBuilds(scopes []*Scope, mergeResults bool) []*Sco
 		}
 		// Build connectors belong to the job, not to the result receiver set. Thus
 		// ordinary/ordered/partial result merges retain their existing semantics.
-		job := c.newMergeScope(pending.builds)
-		if pending.source != nil {
-			job.PreScopes = append(job.PreScopes, pending.source)
+		job := pending.source
+		if len(pending.builds) > 0 {
+			job = c.newMergeScope(pending.builds)
+			if pending.source != nil {
+				job.PreScopes = append(job.PreScopes, pending.source)
+			}
+			job.ConcurrentPreScopes = true
 		}
-		job.ConcurrentPreScopes = true
 		if c.auxiliaryProductScopes == nil {
 			c.auxiliaryProductScopes = make(map[*Scope]bool)
 		}
@@ -8944,6 +8970,14 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
+		// Recursive CTEs use AP scopes, rebuilt for each EXECUTE. Never
+		// bake the session limit into a reusable TP pipeline. The caller
+		// still compiles the aggregate projection over the sink scan.
+		if ns[node.Children[0]].NodeType == plan.Node_SINK_SCAN && !c.isPrepare &&
+			!c.IsTpQuery() && c.scopesRunOnCoordinator(ss) &&
+			mergecte.FirstVisitEnabled(c.proc, plan2.RecursiveMinimumBound(c.anal.qry, node)) {
+			return ss
+		}
 		c.applyHavingInScan(node, ns[node.Children[0]], ss[0], nil)
 		op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], true, 0, c.proc)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
@@ -9459,7 +9493,9 @@ func (c *Compile) compilePreInsert(nodes []*plan.Node, node *plan.Node, ss []*Sc
 	// deduplication. VALUES keeps its row-list order; ORDER BY has already
 	// produced a globally ordered stream. Unordered SELECT has no SQL-defined
 	// order. Merge streams batches with existing backpressure, not a row cache.
-	if node.PreInsertCtx != nil && node.PreInsertCtx.TrackOdkuResult && !c.scopesRunOnCoordinator(ss) {
+	// Partition validation needs the same transaction catalog as the writer.
+	local := node.ExtraOptions == plan2.ValidatePartitionOption || (node.PreInsertCtx != nil && node.PreInsertCtx.TrackOdkuResult)
+	if local && !c.scopesRunOnCoordinator(ss) {
 		ss = []*Scope{c.newMergeScope(ss)}
 		ss[0].NodeInfo.Mcpu = 1
 	}
@@ -10131,12 +10167,35 @@ func (c *Compile) compileRecursiveScan(node *plan.Node, curNodeIdx int32) ([]*Sc
 }
 
 func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Scope, error) {
+	if input := c.replaceInput; input != nil && len(node.SourceStep) == 1 &&
+		int(node.SourceStep[0]) == plan2.ReplaceFKStep(c.pn.GetQuery()) {
+		ss, err := c.compileValueScan(node)
+		if err != nil {
+			return nil, err
+		}
+		op := ss[0].RootOp.(*value_scan.ValueScan)
+		if input.probe != "" && input.probe != node.ExtraOptions {
+			op.Batchs = []*batch.Batch{nil}
+		} else {
+			window, err := input.rows.Window(input.start, input.end)
+			if err != nil {
+				ReleaseScopes(ss)
+				return nil, err
+			}
+			op.Batchs = []*batch.Batch{window, nil}
+		}
+		return ss, nil
+	}
 	receivers := make([]*process.WaitRegister, len(node.SourceStep))
 	for i, step := range node.SourceStep {
 		receivers[i] = c.getNodeReg(step, curNodeIdx)
 		if receivers[i] == nil {
 			return nil, moerr.NewInternalError(c.proc.Ctx, "no data sender for sinkScan node")
 		}
+	}
+	if node.ExtraOptions == plan2.ReplaceWinnerScan &&
+		(len(node.SourceStep) != 1 || c.getMaterializedSource(node.SourceStep[0]) == nil) {
+		return nil, moerr.NewInternalError(c.proc.Ctx, "REPLACE winner scan requires a materialized source")
 	}
 	rs := c.newEmptyMergeScope()
 	rs.Proc = c.proc.NewNoContextChildProc(1)
@@ -10145,11 +10204,18 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergeArg := merge.NewArgument().WithSinkScan(true)
 	if len(node.SourceStep) == 1 {
 		step := node.SourceStep[0]
-		if source := c.getMaterializedSource(step); source != nil {
+		if in := c.replaceInput; in != nil && in.actions != nil && step == in.actionStep {
+			// Borrow the completed stream from the enclosing lookup.
+			mergeArg.MaterializedSource = in.actions
+		} else if source := c.getMaterializedSource(step); source != nil {
 			readerID := c.materializedReaderIDs[[2]int32{step, curNodeIdx}]
 			mergeArg.MaterializedSource = source
 			mergeArg.MaterializedReaderID = readerID
-			rs.NodeInfo.Mcpu = c.materializedScanWorkers(node, curNodeIdx)
+			if node.ExtraOptions == plan2.ReplaceWinnerScan {
+				mergeArg.ReplaceWinners = true
+			} else {
+				rs.NodeInfo.Mcpu = c.materializedScanWorkers(node, curNodeIdx)
+			}
 			if c.recursiveRetirement != nil {
 				c.recursiveRetirement.recordCompiledMaterializedReader(step, readerID)
 			}
@@ -10167,6 +10233,11 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 }
 
 func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*Scope, error) {
+	if node.ExtraOptions == plan2.ReplaceFKInput || (node.ExtraOptions == plan2.ReplaceFKActions && c.replaceInput != nil && c.replaceInput.consume != nil) {
+		producer, source := c.compileBlockingSource(ss)
+		c.replaceSource = source
+		return []*Scope{producer}, nil
+	}
 	receivers := c.getStepRegs(step)
 	if len(receivers) == 0 {
 		// compileSinkNode takes ownership of its input scopes. A malformed/orphan
@@ -10265,7 +10336,12 @@ func (c *Compile) newEmptyMergeScope() *Scope {
 }
 
 func (c *Compile) newMergeScope(ss []*Scope) *Scope {
-	rs := c.newEmptyMergeScope()
+	return c.newMergeScopeOnNode(ss, toEngineNode(c.currentCNWorker()))
+}
+
+func (c *Compile) newMergeScopeOnNode(ss []*Scope, node engine.Node) *Scope {
+	rs := newScope(Merge)
+	rs.NodeInfo = scopeNodeWithMcpu(node, 1)
 	ss = c.groupRemoteRunDependenciesByCNIfNeeded(ss, rs.NodeInfo)
 	rs.PreScopes = ss
 
@@ -11728,6 +11804,18 @@ func canUseHashExistenceJoinWithInputs(node, left, right *plan.Node) bool {
 // exposing rows to observers. The ordinary materialized source owns memory,
 // spill, cancellation and generation cleanup, including prepared reuse.
 func (c *Compile) compileSequencePublication(ss []*Scope) []*Scope {
+	producer, source := c.compileBlockingSource(ss)
+	reader := c.newEmptyMergeScope()
+	reader.Proc = c.proc.NewNoContextChildProc(0)
+	reader.PreScopes = []*Scope{producer}
+	scan := merge.NewArgument().WithSinkScan(true)
+	scan.MaterializedSource = source
+	scan.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	reader.setRootOperator(scan)
+	return []*Scope{reader}
+}
+
+func (c *Compile) compileBlockingSource(ss []*Scope) (*Scope, *materialized.Source) {
 	if c.materializedSources == nil {
 		c.materializedSources = make(map[int32]*materialized.Source)
 	}
@@ -11740,13 +11828,5 @@ func (c *Compile) compileSequencePublication(ss []*Scope) []*Scope {
 	send.MaterializedSource = source
 	send.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	producer.setRootOperator(send)
-
-	reader := c.newEmptyMergeScope()
-	reader.Proc = c.proc.NewNoContextChildProc(0)
-	reader.PreScopes = []*Scope{producer}
-	scan := merge.NewArgument().WithSinkScan(true)
-	scan.MaterializedSource = source
-	scan.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	reader.setRootOperator(scan)
-	return []*Scope{reader}
+	return producer, source
 }

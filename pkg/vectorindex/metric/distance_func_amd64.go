@@ -153,25 +153,8 @@ func L2DistanceSqFloat64(a, b []float64) (float64, error) {
 		i = end
 	}
 
-	for i <= n-8 {
-		// BCE Hint
-		as := a[i : i+8 : i+8]
-		bs := b[i : i+8 : i+8]
-		d0 := as[0] - bs[0]
-		d1 := as[1] - bs[1]
-		d2 := as[2] - bs[2]
-		d3 := as[3] - bs[3]
-		d4 := as[4] - bs[4]
-		d5 := as[5] - bs[5]
-		d6 := as[6] - bs[6]
-		d7 := as[7] - bs[7]
-		sum += (d0*d0 + d1*d1) + (d2*d2 + d3*d3) + (d4*d4 + d5*d5) + (d6*d6 + d7*d7)
-		i += 8
-	}
-
-	for ; i < n; i++ {
-		diff := a[i] - b[i]
-		sum += diff * diff
+	if i < n {
+		sum = l2ScalarFloat64(sum, a[i:], b[i:])
 	}
 	return sum, nil
 }
@@ -203,6 +186,10 @@ func InnerProductFloat64(a, b []float64) (float64, error) {
 	}
 	return -total, nil
 }
+
+// L2Float64SIMD reports whether float64 L2 uses the architecture's SIMD
+// reduction for full blocks. Native candidate selection must use the same order.
+func L2Float64SIMD() bool { return hasAVX512 }
 
 func L2DistanceSq[T types.RealNumbers](p, q []T) (T, error) {
 	if pf32, ok := any(p).([]float32); ok {

@@ -17,6 +17,7 @@ package function
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -102,13 +103,233 @@ func Test_BuiltIn_RegexpMultibytePositions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "甲😀乙X丙", got)
 
-	for _, pos := range []int64{0, 6} {
+	for _, pos := range []int64{0, 7} {
 		_, err = op.regMap.regularInstr("😀", subject, pos, 1, 0)
 		require.Error(t, err, pos)
 		_, _, err = op.regMap.regularSubstr("😀", subject, pos, 1)
 		require.Error(t, err, pos)
 		_, err = op.regMap.regularReplace("😀", subject, "X", pos, 1)
 		require.Error(t, err, pos)
+	}
+
+	_, err = op.regMap.regularInstr("😀", subject, 6, 1, 0)
+	require.Error(t, err)
+	match, got, err = op.regMap.regularSubstr("😀", subject, 6, 1)
+	require.NoError(t, err)
+	require.False(t, match)
+	require.Empty(t, got)
+	got, err = op.regMap.regularReplace("😀", subject, "X", 6, 1)
+	require.NoError(t, err)
+	require.Equal(t, subject, got)
+}
+
+func Test_BuiltIn_RegexpEndPosition(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, tc := range []struct {
+		name, subject, pattern, matchType string
+		pos                               int64
+		binary, extended, matched         bool
+		wantSubstr, wantReplace           string
+	}{
+		{name: "ascii_last", subject: "ab", pattern: ".", pos: 2, matched: true, wantSubstr: "b", wantReplace: "aX"},
+		{name: "ascii_end", subject: "ab", pattern: ".", pos: 3, wantReplace: "ab"},
+		{name: "chinese_last", subject: "你好", pattern: ".", pos: 2, matched: true, wantSubstr: "好", wantReplace: "你X"},
+		{name: "chinese_end", subject: "你好", pattern: ".", pos: 3, wantReplace: "你好"},
+		{name: "single_character_end", subject: "猫", pattern: "$", pos: 2, matched: true, wantReplace: "猫X"},
+		{name: "supplementary_last", subject: "a😀", pattern: ".", pos: 2, matched: true, wantSubstr: "😀", wantReplace: "aX"},
+		{name: "supplementary_end", subject: "a😀", pattern: "$", pos: 3, matched: true, wantReplace: "a😀X"},
+		{name: "invalid_utf8_end", subject: "中\xff", pattern: "$", pos: 3, matched: true, wantReplace: "中\xffX"},
+		{name: "binary_last_byte", subject: "中", pattern: ".", pos: 3, binary: true, matched: true, wantSubstr: "\xad", wantReplace: "\xe4\xb8X"},
+		{name: "binary_end", subject: "中", pattern: "$", pos: 4, binary: true, matched: true, wantReplace: "中X"},
+		{name: "binary_fold_end", subject: "中\xc9", pattern: "$", matchType: "i", pos: 5, binary: true, matched: true, wantReplace: "中\xc9X"},
+		{name: "end_anchor", subject: "ab", pattern: "$", pos: 3, matched: true, wantReplace: "abX"},
+		{name: "empty_repeat", subject: "ab", pattern: "a*", pos: 3, matched: true, wantReplace: "abX"},
+		{name: "begin_anchor", subject: "ab", pattern: "^", pos: 3, wantReplace: "ab"},
+		{name: "empty_subject_anchors", subject: "ab", pattern: "^$", pos: 3, wantReplace: "ab"},
+		{name: "lookbehind", subject: "ab", pattern: "(?<=b)$", pos: 3, extended: true, matched: true, wantReplace: "abX"},
+		{name: "lookahead", subject: "ab", pattern: "(?=.)", pos: 3, extended: true, wantReplace: "ab"},
+		{name: "empty_subject_match", pattern: "^$", pos: 1, matched: true},
+		{name: "empty_subject_no_match", pattern: ".", pos: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.extended, rs.requiresRegexp2(tc.pattern, tc.matchType, tc.binary))
+			t.Run("substr", func(t *testing.T) {
+				matched, got, err := rs.regularSubstrWithMatchType(tc.pattern, tc.subject, tc.pos, 1, tc.binary, tc.matchType)
+				require.NoError(t, err)
+				require.Equal(t, tc.matched, matched)
+				require.Equal(t, tc.wantSubstr, got)
+			})
+			t.Run("replace", func(t *testing.T) {
+				got, err := rs.regularReplaceWithMatchType(tc.pattern, tc.subject, "X", tc.pos, 1, tc.binary, tc.matchType)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantReplace, got)
+			})
+		})
+	}
+}
+
+func Test_BuiltIn_RegexpEndPositionOccurrenceAndTemplate(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, tc := range []struct {
+		name, pattern, noMatch string
+	}{
+		{name: "ordinary", pattern: "$", noMatch: "."},
+		{name: "extended", pattern: "(?<=b)$", noMatch: "(?=.)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			matched, got, err := rs.regularSubstr(tc.pattern, "ab", 3, 2)
+			require.NoError(t, err)
+			require.False(t, matched)
+			require.Empty(t, got)
+
+			for occurrence, want := range []string{"abX", "abX", "ab"} {
+				got, err = rs.regularReplace(tc.pattern, "ab", "X", 3, int64(occurrence))
+				require.NoError(t, err, occurrence)
+				require.Equal(t, want, got, occurrence)
+			}
+			got, err = rs.regularReplace(tc.pattern, "ab", "<$0>", 3, 0)
+			require.NoError(t, err)
+			require.Equal(t, "ab<>", got)
+			got, err = rs.regularReplace(tc.noMatch, "ab", "$9", 3, 0)
+			require.NoError(t, err)
+			require.Equal(t, "ab", got)
+			got, err = rs.regularReplace(tc.pattern, "ab", "$9", 3, 2)
+			require.NoError(t, err)
+			require.Equal(t, "ab", got)
+			_, err = rs.regularReplace(tc.pattern, "ab", "$9", 3, 1)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "Search start position")
+		})
+	}
+}
+
+func Test_BuiltIn_RegexpEndPositionBounds(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	checkPositionError := func(t *testing.T, err error, pos, length int64) {
+		t.Helper()
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+		require.Contains(t, err.Error(), fmt.Sprintf("Search start position: %d, Search string length: %d", pos, length))
+	}
+	for _, tc := range []struct {
+		name, subject, pattern string
+		length                 int64
+		binary                 bool
+	}{
+		{name: "text", subject: "你好", pattern: ".", length: 2},
+		{name: "empty", pattern: "^$"},
+		{name: "binary", subject: "中", pattern: "$", length: 3, binary: true},
+		{name: "extended_text", subject: "ab", pattern: "(?<=b)$", length: 2},
+		{name: "extended_binary", subject: "中", pattern: "(?<=.)$", length: 3, binary: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pos := range []int64{math.MinInt64, -1, 0, tc.length + 2, math.MaxInt64} {
+				_, _, err := rs.regularSubstrWithMode(tc.pattern, tc.subject, pos, 1, tc.binary)
+				checkPositionError(t, err, pos, tc.length)
+				_, err = rs.regularReplaceWithMode(tc.pattern, tc.subject, "X", pos, 1, tc.binary)
+				checkPositionError(t, err, pos, tc.length)
+			}
+			for _, pos := range []int64{math.MinInt64, -1, 0} {
+				_, err := rs.regularInstrWithMode(tc.pattern, tc.subject, pos, 1, 0, tc.binary)
+				checkPositionError(t, err, pos, tc.length)
+			}
+			if tc.length > 0 {
+				_, err := rs.regularInstrWithMode(tc.pattern, tc.subject, tc.length+1, 1, 0, tc.binary)
+				checkPositionError(t, err, tc.length+1, tc.length)
+			}
+		})
+	}
+
+	index, err := rs.regularInstr(".", "ab", 2, 1, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, index)
+	_, err = rs.regularInstr("$", "ab", 3, 1, 0)
+	checkPositionError(t, err, 3, 2)
+	index, err = rs.regularInstr("(?<=a)b", "ab", 2, 1, 0)
+	require.NoError(t, err)
+	require.Zero(t, index)
+	matched, got, err := rs.regularSubstr("(?<=a)b", "ab", 2, 1)
+	require.NoError(t, err)
+	require.True(t, matched)
+	require.Equal(t, "b", got)
+	index, err = rs.regularInstr("(?=^$)", "", math.MaxInt64, 1, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, int64(math.MaxInt64), index)
+}
+
+func Test_BuiltIn_RegexpEndPositionMixedVector(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	text, integer := types.T_varchar.ToType(), types.T_int64.ToType()
+	op := newOpBuiltInRegexp()
+
+	// A match, no match, an empty match, then one NULL per input column across
+	// the two functions. The NULL replacement row has a non-NULL SUBSTR.
+	subject := NewFunctionTestInput(text, []string{"ab", "ab", "ab", "", "ab", "ab", "ab", "ab", "ab"},
+		[]bool{false, false, false, true, false, false, false, false, false})
+	pattern := NewFunctionTestInput(text, []string{".", ".", "(?<=b)$", "$", "", "$", "$", "$", "$"},
+		[]bool{false, false, false, false, true, false, false, false, false})
+	replacement := NewFunctionTestInput(text, []string{"X", "X", "X", "X", "X", "", "X", "X", "X"},
+		[]bool{false, false, false, false, false, true, false, false, false})
+	position := NewFunctionTestInput(integer, []int64{2, 3, 3, 3, 3, 3, 0, 3, 3},
+		[]bool{false, false, false, false, false, false, true, false, false})
+	occurrence := NewFunctionTestInput(integer, []int64{1, 1, 1, 1, 1, 1, 1, 0, 1},
+		[]bool{false, false, false, false, false, false, false, true, false})
+	matchType := NewFunctionTestInput(text, []string{"c", "c", "c", "c", "c", "c", "c", "c", ""},
+		[]bool{false, false, false, false, false, false, false, false, true})
+	checkFunction(t, proc, op.builtInRegexpSubstr,
+		NewFunctionTestResult(text, false, []string{"b", "", "", "", "", "", "", "", ""},
+			[]bool{false, true, false, true, true, false, true, true, true}),
+		subject, pattern, position, occurrence, matchType)
+	checkFunction(t, proc, op.builtInRegexpReplace,
+		NewFunctionTestResult(text, false, []string{"aX", "ab", "abX", "", "", "", "", "", ""},
+			[]bool{false, false, false, true, true, true, true, true, true}),
+		subject, pattern, replacement, position, occurrence, matchType)
+}
+
+func Test_BuiltIn_RegexpEndPositionArgumentErrors(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	text, integer := types.T_varchar.ToType(), types.T_int64.ToType()
+	op := newOpBuiltInRegexp()
+	for _, tc := range []struct {
+		name, pattern, matchType string
+		substrOccurrence         int64
+		replaceOccurrence        int64
+		wantError                string
+	}{
+		{name: "empty_pattern", substrOccurrence: 1, replaceOccurrence: 1},
+		{name: "invalid_pattern", pattern: "[", substrOccurrence: 1, replaceOccurrence: 1},
+		{name: "invalid_match_type", pattern: ".", matchType: "z", substrOccurrence: 1, replaceOccurrence: 1, wantError: "invalid match_type"},
+		{name: "ordinary_occurrence", pattern: "$", substrOccurrence: 0, replaceOccurrence: -1, wantError: "return occurrence"},
+		{name: "extended_occurrence", pattern: "(?<=b)$", substrOccurrence: 0, replaceOccurrence: -1, wantError: "return occurrence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subject := NewFunctionTestInput(text, []string{"ab"}, nil)
+			pattern := NewFunctionTestInput(text, []string{tc.pattern}, nil)
+			pos := NewFunctionTestInput(integer, []int64{3}, nil)
+			matchType := NewFunctionTestInput(text, []string{tc.matchType}, nil)
+			result := NewFunctionTestResult(text, false, nil, nil)
+
+			substr := NewFunctionTestCase(proc, []FunctionTestInput{
+				subject, pattern, pos, NewFunctionTestInput(integer, []int64{tc.substrOccurrence}, nil), matchType,
+			}, result, op.builtInRegexpSubstr)
+			defer substr.Free()
+			_, substrErr := substr.DebugRun()
+
+			replace := NewFunctionTestCase(proc, []FunctionTestInput{
+				subject, pattern, NewFunctionTestInput(text, []string{"X"}, nil),
+				pos, NewFunctionTestInput(integer, []int64{tc.replaceOccurrence}, nil), matchType,
+			}, result, op.builtInRegexpReplace)
+			defer replace.Free()
+			_, replaceErr := replace.DebugRun()
+
+			for _, err := range []error{substrErr, replaceErr} {
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), "Search start position")
+				if tc.wantError != "" {
+					require.ErrorContains(t, err, tc.wantError)
+				}
+			}
+		})
 	}
 }
 

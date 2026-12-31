@@ -24,8 +24,10 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 )
 
 type restoreOwnershipKey struct{}
@@ -365,6 +367,7 @@ type partialRestorePrivileges struct {
 	databases, objects [][]string
 	rows               []rolePrivilegeRestoreRow
 	predicate          string
+	replacementKind    string
 }
 
 var partialRestorePrivilegesCapturedHook atomic.Pointer[func()]
@@ -454,10 +457,42 @@ func (p *partialRestorePrivileges) identities(ctx context.Context, bh Background
 	return databases, objects, err
 }
 
+// markPublicationReplacement exempts the internal DROP of a same-kind
+// replacement from publication cleanup, including the early FK cleanup.
+func (p *partialRestorePrivileges) markPublicationReplacement(ctx context.Context, source *partialRestoreSource) context.Context {
+	if p.table == "" || needSkipDb(p.database) || source == nil || len(source.tables) != 1 {
+		return ctx
+	}
+	historical := source.tables[0]
+	if historical.unservable || historical.dbName != p.database || historical.tblName != p.table ||
+		(historical.relKind != catalog.SystemOrdinaryRel && historical.relKind != catalog.SystemViewRel) ||
+		!p.matchesReplacementObject(p.objects, historical.relKind) {
+		return ctx
+	}
+	p.replacementKind = historical.relKind
+	return compile.WithRestorePublicationReplacement(ctx, p.account, p.database, p.table, p.replacementKind)
+}
+
+func (p *partialRestorePrivileges) matchesReplacementObject(objects [][]string, kind string) bool {
+	return len(objects) == 1 && len(objects[0]) == 4 &&
+		objects[0][1] == p.database && objects[0][2] == p.table && objects[0][3] == kind
+}
+
 func (p *partialRestorePrivileges) rebind(ctx context.Context, bh BackgroundExec) error {
 	databases, objects, err := p.identities(ctx, bh)
 	if err != nil {
 		return err
+	}
+	// Some restore paths tolerate CREATE failures after DROP. Check publication
+	// membership only in that case so a successful replacement needs no lookup.
+	if p.replacementKind != "" && !p.matchesReplacementObject(objects, p.replacementKind) {
+		published, err := p.hasExplicitPublicationMember(ctx, bh)
+		if err != nil {
+			return err
+		}
+		if published {
+			return moerr.NewInternalErrorf(ctx, "restore did not preserve the published object %s.%s", p.database, p.table)
+		}
 	}
 	ids, err := buildCatalogRestoreIdentityMap(p.databases, databases, p.objects, objects)
 	if err != nil {
@@ -482,4 +517,26 @@ func (p *partialRestorePrivileges) rebind(ctx context.Context, bh BackgroundExec
 		return err
 	}
 	return insertRolePrivilegeRestoreRows(ctx, bh, kept)
+}
+
+// Check the locked source database. Nonzero IDs identify the physical source,
+// which may belong to a different account from the publisher.
+func (p *partialRestorePrivileges) hasExplicitPublicationMember(ctx context.Context, bh BackgroundExec) (bool, error) {
+	query := fmt.Sprintf(`select p.table_list from mo_catalog.mo_pubs p
+left join mo_catalog.mo_database d on d.dat_id = p.database_id and d.datname = p.database_name
+where p.database_name = %s and ((p.database_id <> 0 and d.account_id = %d) or (p.database_id = 0 and p.account_id = %d))
+and p.scope_kind = %d and p.query_definition is null and p.table_list <> '' and p.table_list <> '*'`,
+		quoteSQLStringLiteral(p.database), p.account, p.account, pubsub.PublicationScopeTables)
+	rows, err := getStringColsList(defines.AttachAccountId(ctx, catalog.System_Account), bh, query, 0)
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		for name := range strings.SplitSeq(row[0], pubsub.Sep) {
+			if name == p.table {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
