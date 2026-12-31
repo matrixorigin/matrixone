@@ -34,6 +34,60 @@ type candidateResult struct {
 	err     error
 }
 
+func TestParallelImportWriterHeadroom(t *testing.T) {
+	const mib = int64(1 << 20)
+	for _, tc := range []struct {
+		name   string
+		rss    int64
+		prefer bool
+		want   int64
+	}{
+		{"near_limit", 3500, true, 32},
+		{"without_preference", 3500, false, 64},
+		{"pressure_relief_not_possible", 14200, true, 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, c, _ := admissionFixture(t, 56320*mib, 50000*mib, tc.rss*mib)
+			specs := []WorkingSetSpec{
+				candidateSpec(64*mib, 49462*mib, 3012*mib),
+				candidateSpec(32*mib, 38908*mib, 2820*mib),
+			}
+			for i := range specs {
+				specs[i].PreferWriterHeadroom = tc.prefer
+			}
+			w, err := m.ReserveWorkingSetCandidates(context.Background(), specs)
+			require.NoError(t, err)
+			t.Cleanup(w.Close)
+			require.Equal(t, tc.want*mib, w.UnitBytes())
+			if tc.rss == 3500 {
+				// Once the pipeline warms up, the original I+W leaves no
+				// credit for D. The smaller graph can still buffer a batch.
+				c.readSample = func() memorySample { return memorySample{rss: 7925 * mib, total: 56320 * mib} }
+				m.WorkingSetHeadroom()
+				if !tc.prefer {
+					require.Error(t, w.TryAcquireData(64*mib))
+					return
+				}
+				require.NoError(t, w.TryAcquireData(64*mib))
+				w.ReleaseData(64 * mib)
+			}
+		})
+	}
+}
+
+func TestWriterPreferenceDoesNotForceReclaim(t *testing.T) {
+	m, c, _ := admissionFixture(t, 1000, 900, 100)
+	c.reclaim = func(*memThrottler) { t.Fatal("unexpected reclaim for a soft preference") }
+	specs := []WorkingSetSpec{candidateSpec(64, 650, 200), candidateSpec(32, 580, 150)}
+	for i := range specs {
+		specs[i].PreferWriterHeadroom = true
+	}
+	w, err := m.ReserveWorkingSetCandidates(context.Background(), specs)
+	require.NoError(t, err)
+	t.Cleanup(w.Close)
+	require.Equal(t, int64(64), w.UnitBytes(), "neither has staging room; retain largest legal candidate")
+}
+
 func TestWorkingSetCandidatesFitSharedWorkspaceDelta(t *testing.T) {
 	m, c, _ := admissionFixture(t, 1000, 900, 100)
 	owner, err := m.ReserveWorkingSetCandidatesUntilFit(context.Background(), []WorkingSetSpec{{UnitBytes: 1, IOBytes: 700}})
