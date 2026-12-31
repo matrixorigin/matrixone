@@ -266,6 +266,23 @@ func TestAlphaTask(t *testing.T) {
 		eng.dynamicCtx.alphaTask(ctx, "", tps, t.Name())
 	})
 
+	t.Run("order of the catalog", func(t *testing.T) {
+		eng := &Engine{}
+		initMoTableStatsConfig(ctx, eng)
+		eng.dynamicCtx.beta.forbidden = true
+		tps := make([]tablePair, 0, 4)
+		for _, ids := range [][3]int64{{2, 5, 9}, {1, 7, 8}, {2, 5, 3}, {1, 6, 10}} {
+			tps = append(tps, tablePair{onlyUpdateTS: true, acc: ids[0], db: ids[1], tbl: ids[2]})
+		}
+		_, err := eng.dynamicCtx.alphaTask(ctx, "", tps, t.Name())
+		require.NoError(t, err)
+		order := make([]int64, 0, len(tps))
+		for i, tp := range tps {
+			require.Equal(t, i, tp.alphaOrder)
+			order = append(order, tp.tbl)
+		}
+		require.Equal(t, []int64{10, 8, 3, 9}, order)
+	})
 }
 
 // Distinct query errors make the executor's owner observable without a second
