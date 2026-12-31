@@ -713,7 +713,6 @@ var (
 )
 
 type SystemVariableSetType struct {
-	// name                string
 	normalized2original map[string]string
 	value2BitIndex      map[string]int
 	bitIndex2Value      map[int]string
@@ -1200,13 +1199,6 @@ func canonicalSystemVariableName(name string) string {
 	}
 }
 
-func init() {
-	alias := gSysVarsDefs["lock_wait_timeout"]
-	alias.Name = "innodb_lock_wait_timeout"
-	gSysVarsDefs[alias.Name] = alias
-}
-
-// definitions of system variables
 const (
 	enableExplainScheduling = "enable_explain_scheduling"
 	maxPreparedStmtCount    = "max_prepared_stmt_count"
@@ -1214,3161 +1206,551 @@ const (
 	queryPoolStrict         = "query_pool_strict"
 )
 
-var gSysVarsDefs = map[string]SystemVariable{
-	"port": {
-		Name:              "port",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("port", 0, 65535, false),
-		Default:           int64(6001),
-	},
-	"host": {
-		Name:              "host",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("host"),
-		Default:           "0.0.0.0",
-	},
-	"max_allowed_packet": {
-		Name:              "max_allowed_packet",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("max_allowed_packet", 1024, 1073741824, false),
-		Default:           int64(67108864),
-	},
-	"version_comment": {
-		Name:              "version_comment",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("version_comment"),
-		Default:           "MatrixOne",
-	},
-	"server_id": {
-		Name:              "server_id",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("server_id"),
-		Default:           "",
-	},
-	"tx_isolation": {
-		Name:              "tx_isolation",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("tx_isolation", "READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"),
-		Default:           "REPEATABLE-READ",
-	},
-	"testglobalvar_dyn": {
-		Name:              "testglobalvar_dyn",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("testglobalvar_dyn", 0, 100, false),
-		Default:           int64(0),
-	},
-	"testglobalvar_nodyn": {
-		Name:              "testglobalvar_nodyn",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("testglobalvar_nodyn", 0, 100, false),
-		Default:           int64(0),
-	},
-	"testsessionvar_dyn": {
-		Name:              "testsessionvar_dyn",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("testsessionvar_dyn", 0, 100, false),
-		Default:           int64(0),
-	},
-	"testsessionvar_nodyn": {
-		Name:              "testsessionvar_nodyn",
-		Scope:             ScopeSession,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("testsessionvar_nodyn", 0, 100, false),
-		Default:           int64(0),
-	},
-	ProtectedDatabases: {
-		Name:              ProtectedDatabases,
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType(ProtectedDatabases),
-		Default:           "",
-	},
-	"testbothvar_dyn": {
-		Name:              "testbothvar_dyn",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("testbothvar_dyn", 0, 100, false),
-		Default:           int64(0),
-	},
-	"testbotchvar_nodyn": {
-		Name:              "testbotchvar_nodyn",
-		Scope:             ScopeBoth,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("testbotchvar_nodyn", 0, 100, false),
-		Default:           int64(0),
-	},
-	"character_set_client": {
-		Name:              "character_set_client",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("character_set_client"),
-		Default:           "utf8mb4",
-	},
-	"character_set_server": {
-		Name:              "character_set_server",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("character_set_server"),
-		Default:           "utf8mb4",
-	},
-	"character_set_database": {
-		Name:              "character_set_database",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("character_set_database"),
-		Default:           "utf8mb4",
-	},
-	"character_set_connection": {
-		Name:              "character_set_connection",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("character_set_connection"),
-		Default:           "utf8mb4",
-	},
-	"character_set_results": {
-		Name:              "character_set_results",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("character_set_results"),
-		Default:           "utf8mb4",
-	},
+var gSysVarsDefs = newSystemVariableDefs()
 
-	"cl_host": {
-		Name:              "cl_host",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("cl_host"),
-		Default:           "CGO",
-	},
-	"cl_runtime": {
-		Name:              "cl_runtime",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("cl_runtime"),
-		Default:           "C",
-	},
+func newSystemVariableDefs() map[string]SystemVariable {
+	type accessMode uint8
+	const (
+		readOnly accessMode = iota
+		dynamic
+		dynamicWithHint
+	)
 
-	"collation_connection": {
-		Name:              "collation_connection",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("collation_connection"),
-		Default:           "default",
-	},
-	"collation_server": {
-		Name:              "collation_server",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("collation_server"),
-		Default:           "utf8mb4_bin",
-	},
-	"license": {
-		Name:              "license",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("license"),
-		Default:           "APACHE",
-	},
-	"autocommit": {
-		Name:              "autocommit",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("autocommit"),
-		Default:           int64(1),
-	},
-	"sql_mode": {
-		Name:              "sql_mode",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableSetType("sql_mode", "ANSI", "TRADITIONAL", "ALLOW_INVALID_DATES", "ANSI_QUOTES", "ERROR_FOR_DIVISION_BY_ZERO", "HIGH_NOT_PRECEDENCE", "IGNORE_SPACE", "MATRIXONE_NATIVE", "NO_AUTO_VALUE_ON_ZERO", "NO_BACKSLASH_ESCAPES", "NO_DIR_IN_CREATE", "NO_ENGINE_SUBSTITUTION", "NO_UNSIGNED_SUBTRACTION", "NO_ZERO_DATE", "NO_ZERO_IN_DATE", "ONLY_FULL_GROUP_BY", "PAD_CHAR_TO_FULL_LENGTH", "PIPES_AS_CONCAT", "REAL_AS_FLOAT", "STRICT_ALL_TABLES", "STRICT_TRANS_TABLES", "TIME_TRUNCATE_FRACTIONAL"),
-		Default:           "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES",
-	},
-	"completion_type": {
-		Name:              "completion_type",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("completion_type", "NO_CHAIN", "CHAIN", "RELEASE"),
-		Default:           "NO_CHAIN",
-	},
-	"time_zone": {
-		Name:              "time_zone",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableStringType("time_zone"),
-		Default:           "SYSTEM",
-	},
-	"auto_increment_increment": {
-		Name:              "auto_increment_increment",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("auto_increment_increment", 1, 65535, false),
-		Default:           int64(1),
-	},
-	"auto_increment_offset": {
-		Name:              "auto_increment_offset",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("auto_increment_offset", 1, 65535, false),
-		Default:           int64(1),
-	},
-	"init_connect": {
-		Name:              "init_connect",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("init_connect"),
-		Default:           "",
-	},
-	"interactive_timeout": {
-		Name:              "interactive_timeout",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("interactive_timeout", 1, 31536000, false),
-		Default:           int64(86400),
-	},
-	"lower_case_table_names": {
-		Name:              "lower_case_table_names",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("lower_case_table_names", 0, 2, false),
-		Default:           int64(1),
-	},
-	"net_write_timeout": {
-		Name:              "net_write_timeout",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("net_write_timeout", 1, 31536000, false),
-		Default:           int64(60),
-	},
-	"system_time_zone": {
-		Name:              "system_time_zone",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("system_time_zone"),
-		Default:           getSystemTimeZone(),
-	},
-	"transaction_isolation": {
-		Name:              "transaction_isolation",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("transaction_isolation", "READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"),
-		Default:           "REPEATABLE-READ",
-	},
-	"wait_timeout": {
-		Name:              "wait_timeout",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("wait_timeout", 1, 2147483, false),
-		Default:           int64(86400),
-	},
-	"sql_safe_updates": {
-		Name:              "sql_safe_updates",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("sql_safe_updates", 0, 1, false),
-		Default:           int64(0),
-	},
-	"profiling": {
-		Name:              "profiling",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("profiling", 0, 1, false),
-		Default:           int64(0),
-	},
-	"performance_schema": {
-		Name:              "performance_schema",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("performance_schema", 0, 1, false),
-		Default:           int64(0),
-	},
-	"transaction_read_only": {
-		Name:              "transaction_read_only",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("transaction_read_only", 0, 1, false),
-		Default:           int64(0),
-	},
-	"tx_read_only": {
-		Name:              "tx_read_only",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("tx_read_only", 0, 1, false),
-		Default:           int64(0),
-	},
-	"sql_select_limit": {
-		Name:              "sql_select_limit",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableUintType("sql_select_limit", 0, 18446744073709551615),
-		Default:           uint64(18446744073709551615),
-	},
-	"save_query_result": {
-		Name:              "save_query_result",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("save_query_result"),
-		Default:           int64(0),
-	},
-	"query_result_timeout": {
-		Name:              "query_result_timeout",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableUintType("query_result_timeout", 0, 18446744073709551615),
-		Default:           uint64(24),
-	},
-	"query_result_maxsize": {
-		Name:              "query_result_maxsize",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableUintType("query_result_maxsize", 0, 18446744073709551615),
-		Default:           uint64(100),
-	},
-	// MySQL rolls back only the failing statement when a statement errors,
-	// leaving the transaction open, and that is MO's default. Turning this on
-	// makes any error roll back the whole transaction instead, for
-	// applications that treat a failed statement as fatal to the unit of work.
-	//
-	// Only errors do this. A warning (a truncated value, say) is reported
-	// through the same error type but never discards a transaction.
-	"mo_rollback_txn_on_error": {
-		Name:              "mo_rollback_txn_on_error",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("mo_rollback_txn_on_error"),
-		Default:           int8(0),
-	},
-	// Internal, versioned capability for the task service's dedicated pool.
-	// Unlike transaction_isolation, this explicitly selects the actual txn
-	// operator's isolation and is rejected by older CNs that lack support.
-	defines.TaskLeaseSnapshotSysVar: {
-		Name:              defines.TaskLeaseSnapshotSysVar,
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType(defines.TaskLeaseSnapshotSysVar),
-		Default:           int8(0),
-	},
+	// Reserve space for the definitions below. The map grows as needed.
+	defs := make(map[string]SystemVariable, 400)
+	register := func(name string, def SystemVariable) {
+		if _, exists := defs[name]; exists {
+			panic("duplicate system variable " + name)
+		}
+		def.Name = name
+		defs[name] = def
+	}
+	define := func(name string, scope Scope, mode accessMode, typ SystemVariableType, defaultValue any) {
+		register(name, SystemVariable{
+			Scope:             scope,
+			Dynamic:           mode != readOnly,
+			SetVarHintApplies: mode == dynamicWithHint,
+			Type:              typ,
+			Default:           defaultValue,
+		})
+	}
+
+	intVar := func(name string, scope Scope, mode accessMode, min, max, defaultValue int64) {
+		define(name, scope, mode, InitSystemVariableIntType(name, min, max, false), defaultValue)
+	}
+	uintVar := func(name string, scope Scope, mode accessMode, min, max, defaultValue uint64) {
+		define(name, scope, mode, InitSystemVariableUintType(name, min, max), defaultValue)
+	}
+	doubleVar := func(name string, scope Scope, mode accessMode, min, max, defaultValue float64) {
+		define(name, scope, mode, InitSystemVariableDoubleType(name, min, max), defaultValue)
+	}
+	// Boolean defaults use both int8 and int64. Session reads expose the original type.
+	boolVar := func(name string, scope Scope, mode accessMode, defaultValue any) {
+		define(name, scope, mode, InitSystemVariableBoolType(name), defaultValue)
+	}
+	stringVar := func(name string, scope Scope, mode accessMode, defaultValue string) {
+		define(name, scope, mode, InitSystemVariableStringType(name), defaultValue)
+	}
+	enumVar := func(name string, scope Scope, mode accessMode, defaultValue string, choices ...string) {
+		define(name, scope, mode, InitSystemSystemEnumType(name, choices...), defaultValue)
+	}
+	setVar := func(name string, scope Scope, mode accessMode, defaultValue string, choices ...string) {
+		define(name, scope, mode, InitSystemVariableSetType(name, choices...), defaultValue)
+	}
+
+	intVar("port", ScopeGlobal, readOnly, 0, 65535, 6001)
+	stringVar("host", ScopeGlobal, readOnly, "0.0.0.0")
+	intVar("max_allowed_packet", ScopeBoth, dynamic, 1024, 1073741824, 67108864)
+	stringVar("version_comment", ScopeGlobal, readOnly, "MatrixOne")
+	stringVar("server_id", ScopeGlobal, readOnly, "")
+	enumVar("tx_isolation", ScopeBoth, dynamic, "REPEATABLE-READ",
+		"READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE")
+
+	intVar("testglobalvar_dyn", ScopeGlobal, dynamic, 0, 100, 0)
+	intVar("testglobalvar_nodyn", ScopeGlobal, readOnly, 0, 100, 0)
+	intVar("testsessionvar_dyn", ScopeSession, dynamic, 0, 100, 0)
+	intVar("testsessionvar_nodyn", ScopeSession, readOnly, 0, 100, 0)
+	stringVar(ProtectedDatabases, ScopeGlobal, dynamic, "")
+	intVar("testbothvar_dyn", ScopeBoth, dynamic, 0, 100, 0)
+	intVar("testbotchvar_nodyn", ScopeBoth, readOnly, 0, 100, 0)
+
+	stringVar("character_set_client", ScopeBoth, dynamic, "utf8mb4")
+	stringVar("character_set_server", ScopeBoth, dynamic, "utf8mb4")
+	stringVar("character_set_database", ScopeBoth, dynamic, "utf8mb4")
+	stringVar("character_set_connection", ScopeBoth, dynamic, "utf8mb4")
+	stringVar("character_set_results", ScopeBoth, dynamic, "utf8mb4")
+
+	stringVar("cl_host", ScopeBoth, dynamic, "CGO")
+	stringVar("cl_runtime", ScopeBoth, dynamic, "C")
+
+	stringVar("collation_connection", ScopeBoth, dynamic, "default")
+	stringVar("collation_server", ScopeGlobal, dynamic, "utf8mb4_bin")
+	stringVar("license", ScopeGlobal, dynamic, "APACHE")
+
+	boolVar("autocommit", ScopeBoth, dynamic, int64(1))
+
+	setVar("sql_mode", ScopeBoth, dynamicWithHint,
+		"ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,"+
+			"NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES",
+		"ANSI", "TRADITIONAL", "ALLOW_INVALID_DATES", "ANSI_QUOTES", "ERROR_FOR_DIVISION_BY_ZERO",
+		"HIGH_NOT_PRECEDENCE", "IGNORE_SPACE", "MATRIXONE_NATIVE", "NO_AUTO_VALUE_ON_ZERO",
+		"NO_BACKSLASH_ESCAPES", "NO_DIR_IN_CREATE", "NO_ENGINE_SUBSTITUTION",
+		"NO_UNSIGNED_SUBTRACTION", "NO_ZERO_DATE", "NO_ZERO_IN_DATE", "ONLY_FULL_GROUP_BY",
+		"PAD_CHAR_TO_FULL_LENGTH", "PIPES_AS_CONCAT", "REAL_AS_FLOAT", "STRICT_ALL_TABLES",
+		"STRICT_TRANS_TABLES", "TIME_TRUNCATE_FRACTIONAL",
+	)
+
+	enumVar("completion_type", ScopeBoth, dynamic, "NO_CHAIN", "NO_CHAIN", "CHAIN", "RELEASE")
+	stringVar("time_zone", ScopeBoth, dynamicWithHint, "SYSTEM")
+
+	intVar("auto_increment_increment", ScopeBoth, dynamicWithHint, 1, 65535, 1)
+	intVar("auto_increment_offset", ScopeBoth, dynamicWithHint, 1, 65535, 1)
+
+	stringVar("init_connect", ScopeGlobal, dynamic, "")
+	intVar("interactive_timeout", ScopeBoth, dynamicWithHint, 1, 31536000, 86400)
+	intVar("lower_case_table_names", ScopeGlobal, dynamic, 0, 2, 1)
+	intVar("net_write_timeout", ScopeBoth, dynamic, 1, 31536000, 60)
+	stringVar("system_time_zone", ScopeGlobal, readOnly, getSystemTimeZone())
+	enumVar("transaction_isolation", ScopeBoth, dynamic, "REPEATABLE-READ",
+		"READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE")
+	intVar("wait_timeout", ScopeBoth, dynamic, 1, 2147483, 86400)
+
+	intVar("sql_safe_updates", ScopeBoth, dynamic, 0, 1, 0)
+	intVar("profiling", ScopeBoth, dynamic, 0, 1, 0)
+	intVar("performance_schema", ScopeBoth, dynamic, 0, 1, 0)
+	intVar("transaction_read_only", ScopeBoth, dynamic, 0, 1, 0)
+	intVar("tx_read_only", ScopeBoth, dynamic, 0, 1, 0)
+	uintVar("sql_select_limit", ScopeBoth, dynamic, 0, math.MaxUint64, math.MaxUint64)
+
+	boolVar("save_query_result", ScopeBoth, dynamic, int64(0))
+	uintVar("query_result_timeout", ScopeBoth, dynamic, 0, math.MaxUint64, 24)
+	uintVar("query_result_maxsize", ScopeBoth, dynamic, 0, math.MaxUint64, 100)
+
+	// By default an error rolls back one statement. This switch extends that
+	// rollback to the whole transaction. Warnings never trigger a rollback.
+	boolVar("mo_rollback_txn_on_error", ScopeBoth, dynamic, int8(0))
+	// This selects the actual transaction operator's isolation for the task
+	// service pool. Older CNs that lack the capability reject the variable.
+	boolVar(defines.TaskLeaseSnapshotSysVar, ScopeSession, dynamic, int8(0))
 	// Keep schema and commit semantics stable unless a client opts in.
-	"mo_mysql_ddl_compat": {
-		Name:    "mo_mysql_ddl_compat",
-		Scope:   ScopeSession,
-		Dynamic: true,
-		Type:    InitSystemVariableBoolType("mo_mysql_ddl_compat"),
-		Default: int8(0),
-	},
-	// MySQL reports changed rather than matched rows for UPDATE. Computing it
-	// reads the old value of every assigned column, which adds a column decode
-	// to each point UPDATE, so clients opt in.
-	"mo_update_changed_rows": {
-		Name:    "mo_update_changed_rows",
-		Scope:   ScopeBoth,
-		Dynamic: true,
-		Type:    InitSystemVariableBoolType("mo_update_changed_rows"),
-		Default: int8(0),
-	},
-	//whether TN does primary key uniqueness check against transaction's workspace or not.
-	"mo_pk_check_by_dn": {
-		Name:              "mo_pk_check_by_dn",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("mo_pk_check_by_dn"),
-		Default:           int8(0),
-	},
-	"net_buffer_length": {
-		Name:              "net_buffer_length",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("net_buffer_length", 1024, 1048576, false),
-		Default:           int64(16384),
-	},
-	"enable_privilege_cache": {
-		Name:              "enable_privilege_cache",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("enable_privilege_cache"),
-		Default:           int64(1),
-	},
-	"clear_privilege_cache": {
-		Name:              "clear_privilege_cache",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("clear_privilege_cache"),
-		Default:           int64(0),
-	},
-	"foreign_key_checks": {
-		Name:              "foreign_key_checks",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("foreign_key_checks"),
-		Default:           int64(1),
-	},
-	"authentication_policy": {
-		Name:              "authentication_policy",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("authentication_policy"),
-		Default:           "*",
-	},
-	"authentication_windows_log_level": {
-		Name:              "authentication_windows_log_level",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("authentication_windows_log_level", 0, 4, false),
-		Default:           int64(2),
-	},
-	"authentication_windows_use_principal_name": {
-		Name:              "authentication_windows_use_principal_name",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("authentication_windows_use_principal_name"),
-		Default:           int64(1),
-	},
-	"automatic_sp_privileges": {
-		Name:              "automatic_sp_privileges",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("automatic_sp_privileges"),
-		Default:           int64(1),
-	},
-	"auto_generate_certs": {
-		Name:              "auto_generate_certs",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("auto_generate_certs"),
-		Default:           int64(1),
-	},
-	"avoid_temporal_upgrade": {
-		Name:              "avoid_temporal_upgrade",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("avoid_temporal_upgrade"),
-		Default:           int64(0),
-	},
-	"back_log": {
-		Name:              "back_log",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("back_log", 1, 65535, false),
-		Default:           int64(1),
-	},
-	"basedir": {
-		Name:              "basedir",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("basedir"),
-		Default:           "",
-	},
-	"big_tables": {
-		Name:              "big_tables",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("big_tables"),
-		Default:           int64(0),
-	},
-	"bind_address": {
-		Name:              "bind_address",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("bind_address"),
-		Default:           "*",
-	},
-	"block_encryption_mode": {
-		Name:              "block_encryption_mode",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("block_encryption_mode"),
-		Default:           "aes-128-ecb",
-	},
-	"build_id": {
-		Name:              "build_id",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("build_id"),
-		Default:           "",
-	},
-	"bulk_insert_buffer_size": {
-		Name:              "bulk_insert_buffer_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("bulk_insert_buffer_size", 0, 4294967295, false),
-		Default:           int64(8388608),
-	},
-	"caching_sha2_password_digest_rounds": {
-		Name:              "caching_sha2_password_digest_rounds",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("caching_sha2_password_digest_rounds", 5000, 4095000, false),
-		Default:           int64(5000),
-	},
-	"caching_sha2_password_auto_generate_rsa_keys": {
-		Name:              "caching_sha2_password_auto_generate_rsa_keys",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("caching_sha2_password_auto_generate_rsa_keys"),
-		Default:           int64(1),
-	},
-	"caching_sha2_password_private_key_path": {
-		Name:              "caching_sha2_password_private_key_path",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("caching_sha2_password_private_key_path"),
-		Default:           "private_key.pem",
-	},
-	"character_set_filesystem": {
-		Name:              "character_set_filesystem",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("character_set_filesystem"),
-		Default:           "binary",
-	},
-	"character_set_system": {
-		Name:              "character_set_system",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("character_set_system"),
-		Default:           "utf8mb3",
-	},
-	"character_sets_dir": {
-		Name:              "character_sets_dir",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("character_sets_dir"),
-		Default:           "",
-	},
-	"check_proxy_users": {
-		Name:              "check_proxy_users",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("check_proxy_users"),
-		Default:           int64(0),
-	},
-	"collation_database": {
-		Name:              "collation_database",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("collation_database"),
-		Default:           "utf8mb4_0900_ai_ci",
-	},
-	"concurrent_insert": {
-		Name:              "concurrent_insert",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("concurrent_insert", "NEVER", "AUTO", "ALWAYS", "0", "1", "2"),
-		Default:           "AUTO",
-	},
-	"connect_timeout": {
-		Name:              "connect_timeout",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("connect_timeout", 2, 31536000, false),
-		Default:           int64(10),
-	},
-	"connection_memory_chunk_size": {
-		Name:              "connection_memory_chunk_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("connection_memory_chunk_size", 0, 536870912, false),
-		Default:           int64(8192),
-	},
-	"connection_memory_limit": {
-		Name:              "connection_memory_limit",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("connection_memory_limit", 0, math.MaxInt64, false),
-		Default:           int64(math.MaxInt64),
-	},
-	"core_file": {
-		Name:              "core_file",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("core_file"),
-		Default:           int64(0),
-	},
-	"create_admin_listener_thread": {
-		Name:              "create_admin_listener_thread",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("create_admin_listener_thread"),
-		Default:           int64(0),
-	},
-	"cte_max_recursion_depth": {
-		Name:              "cte_max_recursion_depth",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("cte_max_recursion_depth", 0, 4294967295, false),
-		Default:           int64(1000),
-	},
+	boolVar("mo_mysql_ddl_compat", ScopeSession, dynamic, int8(0))
+	// Reporting changed rows requires reading the old values on every UPDATE.
+	boolVar("mo_update_changed_rows", ScopeBoth, dynamic, int8(0))
+	boolVar("mo_pk_check_by_dn", ScopeSession, dynamic, int8(0))
+
+	intVar("net_buffer_length", ScopeBoth, dynamic, 1024, 1048576, 16384)
+	boolVar("enable_privilege_cache", ScopeBoth, dynamic, int64(1))
+	boolVar("clear_privilege_cache", ScopeSession, dynamic, int64(0))
+	boolVar("foreign_key_checks", ScopeBoth, dynamic, int64(1))
+
+	stringVar("authentication_policy", ScopeGlobal, dynamic, "*")
+	intVar("authentication_windows_log_level", ScopeGlobal, readOnly, 0, 4, 2)
+	boolVar("authentication_windows_use_principal_name", ScopeGlobal, readOnly, int64(1))
+	boolVar("automatic_sp_privileges", ScopeGlobal, dynamic, int64(1))
+	boolVar("auto_generate_certs", ScopeGlobal, readOnly, int64(1))
+	boolVar("avoid_temporal_upgrade", ScopeGlobal, dynamic, int64(0))
+	intVar("back_log", ScopeGlobal, readOnly, 1, 65535, 1)
+	stringVar("basedir", ScopeGlobal, readOnly, "")
+	boolVar("big_tables", ScopeBoth, dynamic, int64(0))
+	stringVar("bind_address", ScopeGlobal, readOnly, "*")
+	stringVar("block_encryption_mode", ScopeBoth, dynamic, "aes-128-ecb")
+	stringVar("build_id", ScopeGlobal, readOnly, "")
+
+	intVar("bulk_insert_buffer_size", ScopeBoth, dynamicWithHint, 0, 4294967295, 8388608)
+	intVar("caching_sha2_password_digest_rounds", ScopeGlobal, readOnly, 5000, 4095000, 5000)
+	boolVar("caching_sha2_password_auto_generate_rsa_keys", ScopeGlobal, readOnly, int64(1))
+	stringVar("caching_sha2_password_private_key_path", ScopeGlobal, readOnly, "private_key.pem")
+	stringVar("character_set_filesystem", ScopeBoth, dynamic, "binary")
+	stringVar("character_set_system", ScopeGlobal, readOnly, "utf8mb3")
+
+	stringVar("character_sets_dir", ScopeGlobal, readOnly, "")
+	boolVar("check_proxy_users", ScopeGlobal, dynamic, int64(0))
+	stringVar("collation_database", ScopeBoth, dynamic, "utf8mb4_0900_ai_ci")
+	enumVar("concurrent_insert", ScopeGlobal, dynamic, "AUTO", "NEVER", "AUTO", "ALWAYS", "0", "1", "2")
+	intVar("connect_timeout", ScopeGlobal, dynamic, 2, 31536000, 10)
+	intVar("connection_memory_chunk_size", ScopeBoth, dynamic, 0, 536870912, 8192)
+	intVar("connection_memory_limit", ScopeBoth, dynamic, 0, math.MaxInt64, math.MaxInt64)
+	boolVar("core_file", ScopeGlobal, readOnly, int64(0))
+	boolVar("create_admin_listener_thread", ScopeGlobal, readOnly, int64(0))
+	intVar("cte_max_recursion_depth", ScopeBoth, dynamic, 0, 4294967295, 1000)
+
 	// cte_max_memory_bytes is an approximate per-query, per-CN OOM circuit
 	// breaker for batches retained by recursive CTEs, not byte-exact billing
 	// for all operators in the statement. Zero disables the circuit breaker.
-	"cte_max_memory_bytes": {
-		Name:              "cte_max_memory_bytes",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("cte_max_memory_bytes", 0, 1099511627776, false),
-		Default:           int64(1073741824),
-	},
-	"datadir": {
-		Name:              "datadir",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("datadir"),
-		Default:           "",
-	},
-	"debug": {
-		Name:              "debug",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("debug"),
-		Default:           "/tmp/mysqld.trace",
-	},
-	"debug_sync": {
-		Name:              "debug_sync",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("debug_sync"),
-		Default:           "",
-	},
-	"debug_break": {
-		Name:              "debug_break",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("debug_break"),
-		Default:           int64(0),
-	},
+	intVar("cte_max_memory_bytes", ScopeBoth, dynamic, 0, 1099511627776, 1073741824)
 
-	"default_authentication_plugin": {
-		Name:              "default_authentication_plugin",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("default_authentication_plugin", "mysql_native_password", "sha256_password", "caching_sha2_password"),
-		Default:           "caching_sha2_password",
-	},
-	"default_collation_for_utf8mb4": {
-		Name:              "default_collation_for_utf8mb4",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("default_collation_for_utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_general_ci"),
-		Default:           "utf8mb4_0900_ai_ci",
-	},
-	"default_storage_engine": {
-		Name:              "default_storage_engine",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("default_storage_engine", "InnoDB"),
-		Default:           "InnoDB",
-	},
-	"view_security_type": {
-		Name:              "view_security_type",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("view_security_type", "DEFINER", "INVOKER"),
-		Default:           "DEFINER",
-	},
-	"default_table_encryption": {
-		Name:              "default_table_encryption",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableBoolType("default_table_encryption"),
-		Default:           int64(0),
-	},
-	"default_tmp_storage_engine": {
-		Name:              "default_tmp_storage_engine",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemSystemEnumType("default_tmp_storage_engine", "InnoDB"),
-		Default:           "InnoDB",
-	},
-	"default_week_format": {
-		Name:              "default_week_format",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("default_week_format", 0, 7, false),
-		Default:           int64(0),
-	},
-	"delay_key_write": {
-		Name:              "delay_key_write",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("delay_key_write", "OFF", "ON", "ALL"),
-		Default:           "ON",
-	},
-	"delayed_insert_limit": {
-		Name:              "delayed_insert_limit",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("delayed_insert_limit", 1, math.MaxInt64, false),
-		Default:           int64(100),
-	},
-	"delayed_insert_timeout": {
-		Name:              "delayed_insert_timeout",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("delayed_insert_timeout", 1, 31536000, false),
-		Default:           int64(300),
-	},
-	"delayed_queue_size": {
-		Name:              "delayed_queue_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("delayed_queue_size", 1, math.MaxInt64, false),
-		Default:           int64(1000),
-	},
-	"delete_opt_to_truncate": {
-		Name:              "delete_opt_to_truncate",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("delete_opt_to_truncate"),
-		Default:           int64(1),
-	},
-	"disabled_storage_engines": {
-		Name:              "disabled_storage_engines",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("disabled_storage_engines"),
-		Default:           "",
-	},
-	"disconnect_on_expired_password": {
-		Name:              "disconnect_on_expired_password",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("disconnect_on_expired_password"),
-		Default:           int64(1),
-	},
-	"div_precision_increment": {
-		Name:              "div_precision_increment",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("div_precision_increment", 0, 30, false),
-		Default:           int64(4),
-	},
-	"end_markers_in_json": {
-		Name:              "end_markers_in_json",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableBoolType("end_markers_in_json"),
-		Default:           int64(0),
-	},
-	"eq_range_index_dive_limit": {
-		Name:              "eq_range_index_dive_limit",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("eq_range_index_dive_limit", 0, 4294967295, false),
-		Default:           int64(0),
-	},
-	"event_scheduler": {
-		Name:              "event_scheduler",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("event_scheduler", "ON", "OFF", "DISABLED"),
-		Default:           "DISABLED",
-	},
-	"explain_format": {
-		Name:              "explain_format",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("explain_format", "DEFAULT", "TRADITIONAL", "JSON", "TREE"),
-		Default:           "TRADITIONAL",
-	},
-	"explicit_defaults_for_timestamp": {
-		Name:              "explicit_defaults_for_timestamp",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("explicit_defaults_for_timestamp"),
-		Default:           int64(1),
-	},
-	"timestamp": {
-		Name:              "timestamp",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableDoubleType("timestamp", 0, float64(math.MaxInt64)/1e9),
-		Default:           float64(0),
-	},
-	"external_user": {
-		Name:              "external_user",
-		Scope:             ScopeSession,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("external_user"),
-		Default:           "",
-	},
-	"flush": {
-		Name:              "flush",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("flush"),
-		Default:           int64(0),
-	},
-	"flush_time": {
-		Name:              "flush_time",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("flush_time", 0, 31536000, false),
-		Default:           int64(0),
-	},
-	"ft_boolean_syntax": {
-		Name:              "ft_boolean_syntax",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("ft_boolean_syntax"),
-		Default:           "+ -><()~*:\"\"&|",
-	},
-	"ft_max_word_len": {
-		Name:              "ft_max_word_len",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ft_max_word_len", 10, 84, false),
-		Default:           int64(84),
-	},
-	"ft_min_word_len": {
-		Name:              "ft_min_word_len",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ft_min_word_len", 1, 82, false),
-		Default:           int64(4),
-	},
-	"ft_query_expansion_limit": {
-		Name:              "ft_query_expansion_limit",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ft_query_expansion_limit", 0, 1000, false),
-		Default:           int64(20),
-	},
-	"ft_stopword_file": {
-		Name:              "ft_stopword_file",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("ft_stopword_file"),
-		Default:           "",
-	},
-	"general_log": {
-		Name:              "general_log",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("general_log"),
-		Default:           int64(0),
-	},
-	"general_log_file": {
-		Name:              "general_log_file",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("general_log_file"),
-		Default:           "host_name.log",
-	},
-	"generated_random_password_length": {
-		Name:              "generated_random_password_length",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("generated_random_password_length", 5, 255, false),
-		Default:           int64(20),
-	},
-	"global_connection_memory_limit": {
-		Name:              "global_connection_memory_limit",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("global_connection_memory_limit", 16777216, math.MaxInt64, false),
-		Default:           int64(math.MaxInt64),
-	},
-	"global_connection_memory_tracking": {
-		Name:              "global_connection_memory_tracking",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("global_connection_memory_tracking"),
-		Default:           int64(0),
-	},
-	"group_concat_max_len": {
-		Name:              "group_concat_max_len",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("group_concat_max_len", 4, math.MaxInt64, false),
-		Default:           int64(1024),
-	},
-	"have_ssl": {
-		Name:              "have_ssl",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("have_ssl"),
-		Default:           "YES",
-	},
-	"have_statement_timeout": {
-		Name:              "have_statement_timeout",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("have_statement_timeout"),
-		Default:           int64(0),
-	},
-	"histogram_generation_max_mem_size": {
-		Name:              "histogram_generation_max_mem_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("histogram_generation_max_mem_size", 1000000, math.MaxInt64, false),
-		Default:           int64(1000000),
-	},
-	"host_cache_size": {
-		Name:              "host_cache_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("host_cache_size", 0, 65536, false),
-		Default:           int64(0),
-	},
-	"hostname": {
-		Name:              "hostname",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("hostname"),
-		Default:           "",
-	},
-	"information_schema_stats_expiry": {
-		Name: "information_schema_stats_expiry",
-		// MySQL 8.0 declares this variable in both global and session
-		// scopes, and tools like mysqldump issue
-		// `SET SESSION information_schema_stats_expiry=0`.
-		// Rejecting the session-scope assignment breaks mysqldump.
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("information_schema_stats_expiry", 0, 86400, false),
-		Default:           int64(86400),
-	},
-	"init_file": {
-		Name:              "init_file",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("init_file"),
-		Default:           "",
-	},
-	"internal_tmp_disk_storage_engine": {
-		Name:              "internal_tmp_disk_storage_engine",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("internal_tmp_disk_storage_engine", "MYISAM", "INNODB"),
-		Default:           "INNODB",
-	},
-	"internal_tmp_mem_storage_engine": {
-		Name:              "internal_tmp_mem_storage_engine",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemSystemEnumType("internal_tmp_mem_storage_engine", "MEMORY", "TempTable"),
-		Default:           "TempTable",
-	},
-	"join_buffer_size": {
-		Name:              "join_buffer_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("join_buffer_size", 128, 4294967168, false),
-		Default:           int64(262144),
-	},
-	"keep_files_on_create": {
-		Name:              "keep_files_on_create",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("join_buffer_size"),
-		Default:           int64(0),
-	},
-	"key_buffer_size": {
-		Name:              "key_buffer_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("key_buffer_size", 0, 4294967295, false),
-		Default:           int64(8388608),
-	},
-	"key_cache_age_threshold": {
-		Name:              "key_cache_age_threshold",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("key_cache_age_threshold", 100, 4294967295, false),
-		Default:           int64(300),
-	},
-	"key_cache_block_size": {
-		Name:              "key_cache_block_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("key_cache_block_size", 512, 16384, false),
-		Default:           int64(1024),
-	},
-	"key_cache_division_limit": {
-		Name:              "key_cache_division_limit",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("key_cache_division_limit", 1, 100, false),
-		Default:           int64(100),
-	},
-	"large_files_support": {
-		Name:              "large_files_support",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("large_files_support"),
-		Default:           int64(0),
-	},
-	"large_pages": {
-		Name:              "large_pages",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("large_pages"),
-		Default:           int64(0),
-	},
-	"large_page_size": {
-		Name:              "large_page_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("large_page_size", 0, 65535, false),
-		Default:           int64(0),
-	},
-	"lc_messages": {
-		Name:              "lc_messages",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("lc_messages"),
-		Default:           "en_US",
-	},
-	"lc_messages_dir": {
-		Name:              "lc_messages_dir",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("lc_messages_dir"),
-		Default:           "",
-	},
-	"lc_time_names": {
-		Name:              "lc_time_names",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("lc_time_names"),
-		Default:           "",
-	},
-	"local_infile": {
-		Name:              "local_infile",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("local_infile"),
-		// Unconfigured 4.2 accounts have historically allowed local imports.
-		Default: int64(1),
-	},
-	"lock_wait_timeout": {
-		Name:              "lock_wait_timeout",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("lock_wait_timeout", 1, 31536000, false),
-		// Keep the default bounded so a single abandoned or slow transaction
-		// cannot stall every waiter behind the same row lock for hours.
-		Default: defaultLockWaitTimeoutSeconds,
-	},
-	"locked_in_memory": {
-		Name:              "locked_in_memory",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("locked_in_memory"),
-		Default:           int64(0),
-	},
-	"log_error": {
-		Name:              "log_error",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("log_error"),
-		Default:           "",
-	},
-	"log_error_services": {
-		Name:              "log_error_services",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("log_error_services"),
-		Default:           "log_filter_internal",
-	},
-	"log_error_suppression_list": {
-		Name:              "log_error_suppression_list",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("log_error_suppression_list"),
-		Default:           "",
-	},
-	"log_error_verbosity": {
-		Name:              "log_error_verbosity",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("log_error_verbosity", 1, 3, false),
-		Default:           int64(2),
-	},
-	"log_output": {
-		Name:              "log_output",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("log_output", "TABLE", "FILE", "NONE"),
-		Default:           "FILE",
-	},
-	"log_queries_not_using_indexes": {
-		Name:              "log_queries_not_using_indexes",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("log_queries_not_using_indexes"),
-		Default:           int64(0),
-	},
-	"log_raw": {
-		Name:              "log_raw",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("log_raw"),
-		Default:           int64(0),
-	},
-	"log_slow_admin_statements": {
-		Name:              "log_slow_admin_statements",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("log_slow_admin_statements"),
-		Default:           int64(0),
-	},
-	"log_slow_extra": {
-		Name:              "log_slow_extra",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("log_slow_extra"),
-		Default:           int64(0),
-	},
-	"log_syslog": {
-		Name:              "log_syslog",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("log_syslog"),
-		Default:           int64(1),
-	},
-	"log_syslog_facility": {
-		Name:              "log_syslog_facility",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("log_syslog_facility"),
-		Default:           "daemon",
-	},
-	"log_syslog_include_pid": {
-		Name:              "log_syslog_include_pid",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("log_syslog_include_pid"),
-		Default:           int64(1),
-	},
-	"log_syslog_tag": {
-		Name:              "log_syslog_tag",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("log_syslog_tag"),
-		Default:           "",
-	},
-	"log_timestamps": {
-		Name:              "log_timestamps",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("log_timestamps", "UTC", "SYSTEM"),
-		Default:           "UTC",
-	},
-	"log_throttle_queries_not_using_indexes": {
-		Name:              "log_throttle_queries_not_using_indexes",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("log_throttle_queries_not_using_indexes", 0, 4294967295, false),
-		Default:           int64(0),
-	},
-	"long_query_time": {
-		Name:              "long_query_time",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableDoubleType("long_query_time", 0, 31536000),
-		Default:           float64(10),
-	},
-	"low_priority_updates": {
-		Name:              "low_priority_updates",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("low_priority_updates"),
-		Default:           int64(0),
-	},
-	"lower_case_file_system": {
-		Name:              "lower_case_file_system",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("lower_case_file_system"),
-		Default:           int64(0),
-	},
-	"mandatory_roles": {
-		Name:              "mandatory_roles",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("mandatory_roles"),
-		Default:           "",
-	},
-	"max_connect_errors": {
-		Name:              "max_connect_errors",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("max_connect_errors", 1, 4294967295, false),
-		Default:           int64(100),
-	},
-	"max_connections": {
-		Name:              "max_connections",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("max_connections", 1, 100000, false),
-		Default:           int64(151),
-	},
-	"max_delayed_threads": {
-		Name:              "max_delayed_threads",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("max_delayed_threads", 0, 16384, false),
-		Default:           int64(20),
-	},
-	"max_digest_length": {
-		Name:              "max_digest_length",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("max_digest_length", 0, 1048576, false),
-		Default:           int64(1024),
-	},
-	"warning_count": {
-		Name:              "warning_count",
-		Scope:             ScopeSession,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableUintType("warning_count", 0, math.MaxUint64),
-		Default:           uint64(0),
-	},
-	"error_count": {
-		Name:              "error_count",
-		Scope:             ScopeSession,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableUintType("error_count", 0, math.MaxUint64),
-		Default:           uint64(0),
-	},
-	"max_error_count": {
-		Name:              "max_error_count",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("max_error_count", 0, 65535, false),
-		Default:           int64(1024),
-	},
-	"max_execution_time": {
-		Name:              "max_execution_time",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("max_execution_time", 0, 4294967295, false),
-		Default:           int64(0),
-	},
-	"max_heap_table_size": {
-		Name:              "max_heap_table_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("max_heap_table_size", 16384, 4294966272, false),
-		Default:           int64(16777216),
-	},
-	"max_insert_delayed_threads": {
-		Name:              "max_insert_delayed_threads",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("max_insert_delayed_threads", 0, 16384, false),
-		Default:           int64(20),
-	},
-	"max_join_size": {
-		Name:              "max_join_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("max_join_size", 0, math.MaxInt64, false),
-		Default:           int64(math.MaxInt64),
-	},
-	"max_length_for_sort_data": {
-		Name:              "max_length_for_sort_data",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("max_length_for_sort_data", 4, 8388608, false),
-		Default:           int64(4096),
-	},
-	"max_points_in_geometry": {
-		Name:              "max_points_in_geometry",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("max_points_in_geometry", 3, 1048576, false),
-		Default:           int64(65536),
-	},
-	maxPreparedStmtCount: {
-		Name:              maxPreparedStmtCount,
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType(maxPreparedStmtCount, 0, 4194304, false),
-		Default:           int64(16382),
-	},
-	"max_seeks_for_key": {
-		Name:              "max_seeks_for_key",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("max_seeks_for_key", 1, 4294967295, false),
-		Default:           int64(4294967295),
-	},
-	"max_sort_length": {
-		Name:              "max_sort_length",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableIntType("max_sort_length", 4, 8388608, false),
-		Default:           int64(1024),
-	},
-	"max_sp_recursion_depth": {
-		Name:              "max_sp_recursion_depth",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("max_sp_recursion_depth", 0, 255, false),
-		Default:           int64(0),
-	},
-	"max_user_connections": {
-		Name:              "max_user_connections",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("max_user_connections", 0, 4294967295, false),
-		Default:           int64(0),
-	},
-	"max_write_lock_count": {
-		Name:              "max_write_lock_count",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("max_write_lock_count", 1, 4294967295, false),
-		Default:           int64(4294967295),
-	},
-	"mecab_rc_file": {
-		Name:              "mecab_rc_file",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("mecab_rc_file"),
-		Default:           "",
-	},
-	"metadata_locks_cache_size": {
-		Name:              "metadata_locks_cache_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("metadata_locks_cache_size", 1, 1048576, false),
-		Default:           int64(1024),
-	},
-	"metadata_locks_hash_instances": {
-		Name:              "metadata_locks_hash_instances",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("metadata_locks_hash_instances", 1, 1024, false),
-		Default:           int64(8),
-	},
-	"min_examined_row_limit": {
-		Name:              "min_examined_row_limit",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("min_examined_row_limit", 0, 4294967295, false),
-		Default:           int64(0),
-	},
-	"moplugin_allowed_hosts": {
-		Name:              "moplugin_allowed_hosts",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("moplugin_allowed_hosts"),
-		Default:           "localhost",
-	},
-	"myisam_data_pointer_size": {
-		Name:              "myisam_data_pointer_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("myisam_data_pointer_size", 2, 7, false),
-		Default:           int64(6),
-	},
-	"myisam_max_sort_file_size": {
-		Name:              "myisam_max_sort_file_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("myisam_max_sort_file_size", 0, 2146435072, false),
-		Default:           int64(2146435072),
-	},
-	"myisam_mmap_size": {
-		Name:              "myisam_mmap_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("myisam_mmap_size", 7, 4294967295, false),
-		Default:           int64(4294967295),
-	},
-	"myisam_recover_options": {
-		Name:              "myisam_recover_options",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("myisam_recover_options", "OFF", "DEFAULT", "BACKUP", "FORCE", "QUICK"),
-		Default:           "OFF",
-	},
-	"myisam_repair_threads": {
-		Name:              "myisam_repair_threads",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("myisam_repair_threads", 1, 4294967295, false),
-		Default:           int64(1),
-	},
-	"myisam_sort_buffer_size": {
-		Name:              "myisam_sort_buffer_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("myisam_sort_buffer_size", 4096, 4294967295, false),
-		Default:           int64(8388608),
-	},
-	"myisam_stats_method": {
-		Name:              "myisam_stats_method",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("myisam_stats_method", "nulls_unequal", "nulls_equal", "nulls_ignored"),
-		Default:           "nulls_unequal",
-	},
-	"myisam_use_mmap": {
-		Name:              "myisam_use_mmap",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("myisam_use_mmap"),
-		Default:           int64(0),
-	},
-	"mysql_native_password_proxy_users": {
-		Name:              "mysql_native_password_proxy_users",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("mysql_native_password_proxy_users"),
-		Default:           int64(0),
-	},
-	"named_pipe": {
-		Name:              "named_pipe",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("named_pipe"),
-		Default:           int64(0),
-	},
-	"named_pipe_full_access_group": {
-		Name:              "named_pipe_full_access_group",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("named_pipe_full_access_group"),
-		Default:           "",
-	},
-	"net_read_timeout": {
-		Name:              "net_read_timeout",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("net_read_timeout", 1, 31536000, false),
-		Default:           int64(30),
-	},
-	"net_retry_count": {
-		Name:              "net_retry_count",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("net_retry_count", 1, 4294967295, false),
-		Default:           int64(10),
-	},
-	"new": {
-		Name:              "new",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("new"),
-		Default:           int64(0),
-	},
-	"ngram_token_size": {
-		Name:              "ngram_token_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ngram_token_size", 1, 10, false),
-		Default:           int64(3),
-	},
-	"offline_mode": {
-		Name:              "offline_mode",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("offline_mode"),
-		Default:           int64(0),
-	},
-	"old": {
-		Name:              "old",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("old"),
-		Default:           int64(0),
-	},
-	"old_alter_table": {
-		Name:              "old_alter_table",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("old_alter_table"),
-		Default:           int64(0),
-	},
-	"open_files_limit": {
-		Name:              "open_files_limit",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("open_files_limit", 0, 1048576, false),
-		Default:           int64(5000),
-	},
-	"optimizer_hints": {
-		Name:              "optimizer_hints",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("optimizer_hints"),
-		Default:           "",
-	},
-	"optimizer_prune_level": {
-		Name:              "optimizer_prune_level",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("optimizer_prune_level", 0, 1, false),
-		Default:           int64(1),
-	},
-	"optimizer_search_depth": {
-		Name:              "optimizer_search_depth",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("optimizer_search_depth", 0, 62, false),
-		Default:           int64(62),
-	},
-	"optimizer_trace": {
-		Name:              "optimizer_trace",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("optimizer_trace"),
-		Default:           "",
-	},
-	"optimizer_trace_features": {
-		Name:              "optimizer_trace_features",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("optimizer_trace_features"),
-		Default:           "",
-	},
-	"optimizer_trace_limit": {
-		Name:              "optimizer_trace_limit",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("optimizer_trace_limit", 0, 2147483647, false),
-		Default:           int64(1),
-	},
-	"optimizer_trace_max_mem_size": {
-		Name:              "optimizer_trace_max_mem_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("optimizer_trace_max_mem_size", 0, 4294967295, false),
-		Default:           int64(1048576),
-	},
-	"optimizer_trace_offset": {
-		Name:              "optimizer_trace_offset",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("optimizer_trace_offset", -2147483647, 2147483647, false),
-		Default:           int64(-1),
-	},
-	"parser_max_mem_size": {
-		Name:              "parser_max_mem_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("parser_max_mem_size", 10000000, 4294967295, false),
-		Default:           int64(4294967295),
-	},
-	"partial_revokes": {
-		Name:              "partial_revokes",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("partial_revokes"),
-		Default:           int64(0),
-	},
-	"password_require_current": {
-		Name:              "password_require_current",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("password_require_current"),
-		Default:           int64(0),
-	},
-	"persisted_globals_load": {
-		Name:              "persisted_globals_load",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("persisted_globals_load"),
-		Default:           int64(0),
-	},
-	"persist_only_admin_x509_subject": {
-		Name:              "persist_only_admin_x509_subject",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("persist_only_admin_x509_subject"),
-		Default:           "",
-	},
-	"persist_sensitive_variables_in_plaintext": {
-		Name:              "persist_sensitive_variables_in_plaintext",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("persist_sensitive_variables_in_plaintext"),
-		Default:           int64(0),
-	},
-	"preload_buffer_size": {
-		Name:              "preload_buffer_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("preload_buffer_size", 1024, 1073741824, false),
-		Default:           int64(32768),
-	},
-	"print_identified_with_as_hex": {
-		Name:              "print_identified_with_as_hex",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("print_identified_with_as_hex"),
-		Default:           int64(0),
-	},
-	"protocol_version": {
-		Name:              "protocol_version",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("protocol_version", 0, 4294967295, false),
-		Default:           int64(10),
-	},
-	"proxy_user": {
-		Name:              "proxy_user",
-		Scope:             ScopeSession,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("proxy_user"),
-		Default:           "",
-	},
-	"pseudo_replica_mode": {
-		Name:              "pseudo_replica_mode",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("pseudo_replica_mode"),
-		Default:           int64(0),
-	},
-	"pseudo_slave_mode": {
-		Name:              "pseudo_slave_mode",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("pseudo_slave_mode"),
-		Default:           int64(0),
-	},
-	"pseudo_thread_id": {
-		Name:              "pseudo_thread_id",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("pseudo_thread_id", 0, 2147483647, false),
-		Default:           int64(2147483647),
-	},
-	"query_alloc_block_size": {
-		Name:              "query_alloc_block_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("pseudo_thread_id", 1024, 4294966272, false),
-		Default:           int64(8192),
-	},
-	"rand_seed1": {
-		Name:              "rand_seed1",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("rand_seed1", 0, 4294967295, false),
-		Default:           int64(0),
-	},
-	"rand_seed2": {
-		Name:              "rand_seed2",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("rand_seed2", 0, 4294967295, false),
-		Default:           int64(0),
-	},
-	"range_optimizer_max_mem_size": {
-		Name:              "range_optimizer_max_mem_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("range_optimizer_max_mem_size", 0, 4294967295, false),
-		Default:           int64(8388608),
-	},
-	"rbr_exec_mode": {
-		Name:              "rbr_exec_mode",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("rbr_exec_mode", "STRICT", "IDEMPOTENT"),
-		Default:           "STRICT",
-	},
-	"read_buffer_size": {
-		Name:              "read_buffer_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("read_buffer_size", 8192, 2147479552, false),
-		Default:           int64(131072),
-	},
-	"read_only": {
-		Name:              "read_only",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("read_only"),
-		Default:           int64(0),
-	},
-	"read_rnd_buffer_size": {
-		Name:              "read_rnd_buffer_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("read_rnd_buffer_size", 1, 2147483647, false),
-		Default:           int64(262144),
-	},
-	"regexp_stack_limit": {
-		Name:              "regexp_stack_limit",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("regexp_stack_limit", 1, 2147483647, false),
-		Default:           int64(8000000),
-	},
-	"regexp_time_limit": {
-		Name:              "regexp_time_limit",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("regexp_time_limit", 0, 2147483647, false),
-		Default:           int64(32),
-	},
-	"require_row_format": {
-		Name:              "require_row_format",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("require_row_format"),
-		Default:           int64(0),
-	},
-	"require_secure_transport": {
-		Name:              "require_secure_transport",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("require_secure_transport"),
-		Default:           int64(0),
-	},
-	"resultset_metadata": {
-		Name:              "resultset_metadata",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("resultset_metadata", "FULL", "NONE"),
-		Default:           "FULL",
-	},
-	"runtime_filter_limit_in": {
-		Name:              "runtime_filter_limit_in",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("runtime_filter_limit_in", 1, 4294967295, false),
-		Default:           int64(10000),
-	},
-	"runtime_filter_limit_bloom_filter": {
-		Name:              "runtime_filter_limit_bloom_filter",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("runtime_filter_limit_bloom_filter", 1, 4294967295, false),
-		Default:           int64(1000000),
-	},
-	"schema_definition_cache": {
-		Name:              "schema_definition_cache",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("schema_definition_cache", 256, 524288, false),
-		Default:           int64(256),
-	},
-	"secure_file_priv": {
-		Name:              "secure_file_priv",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("secure_file_priv"),
-		Default:           "",
-	},
-	"select_into_disk_sync": {
-		Name:              "select_into_disk_sync",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("select_into_disk_sync"),
-		Default:           int64(0),
-	},
-	"select_into_disk_sync_delay": {
-		Name:              "select_into_disk_sync_delay",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("select_into_disk_sync_delay", 0, 31536000, false),
-		Default:           int64(0),
-	},
-	"session_track_gtids": {
-		Name:              "session_track_gtids",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("session_track_gtids", "OFF", "OWN_GTID", "ALL_GTIDS"),
-		Default:           "OFF",
-	},
-	"session_track_schema": {
-		Name:              "session_track_schema",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("session_track_schema"),
-		Default:           int64(1),
-	},
-	"session_track_state_change": {
-		Name:              "session_track_state_change",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("session_track_state_change"),
-		Default:           int64(0),
-	},
-	"session_track_system_variables": {
-		Name:              "session_track_system_variables",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("session_track_system_variables"),
-		Default:           "time_zone, autocommit, character_set_client, character_set_results, character_set_connection",
-	},
-	"session_track_transaction_info": {
-		Name:              "session_track_transaction_info",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("session_track_transaction_info", "OFF", "STATE", "CHARACTERISTICS"),
-		Default:           "OFF",
-	},
-	"sha256_password_auto_generate_rsa_keys": {
-		Name:              "sha256_password_auto_generate_rsa_keys",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sha256_password_auto_generate_rsa_keys"),
-		Default:           int64(1),
-	},
-	"sha256_password_proxy_users": {
-		Name:              "sha256_password_proxy_users",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sha256_password_proxy_users"),
-		Default:           int64(0),
-	},
-	"shared_memory": {
-		Name:              "shared_memory",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("shared_memory"),
-		Default:           int64(0),
-	},
-	"shared_memory_base_name": {
-		Name:              "shared_memory_base_name",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("session_track_system_variables"),
-		Default:           "MYSQL",
-	},
-	"show_create_table_skip_secondary_engine": {
-		Name:              "show_create_table_skip_secondary_engine",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("show_create_table_skip_secondary_engine"),
-		Default:           int64(0),
-	},
-	"show_create_table_verbosity": {
-		Name:              "show_create_table_verbosity",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("show_create_table_verbosity"),
-		Default:           int64(0),
-	},
-	"show_gipk_in_create_table_and_information_schema": {
-		Name:              "show_gipk_in_create_table_and_information_schema",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("show_gipk_in_create_table_and_information_schema"),
-		Default:           int64(1),
-	},
-	"show_old_temporals": {
-		Name:              "show_old_temporals",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("show_old_temporals"),
-		Default:           int64(0),
-	},
-	"skip_external_locking": {
-		Name:              "skip_external_locking",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("skip_external_locking"),
-		Default:           int64(1),
-	},
-	"skip_name_resolve": {
-		Name:              "skip_name_resolve",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("skip_name_resolve"),
-		Default:           int64(0),
-	},
-	"skip_networking": {
-		Name:              "skip_networking",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("skip_networking"),
-		Default:           int64(0),
-	},
-	"skip_show_database": {
-		Name:              "skip_show_database",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("skip_show_database"),
-		Default:           int64(0),
-	},
-	"slow_query_log": {
-		Name:              "slow_query_log",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("slow_query_log"),
-		Default:           int64(0),
-	},
-	"slow_launch_time": {
-		Name:              "slow_launch_time",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("slow_launch_time", 0, 31536000, false),
-		Default:           int64(2),
-	},
-	"socket": {
-		Name:              "socket",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("socket"),
-		Default:           "/tmp/mysql.sock",
-	},
-	"sql_auto_is_null": {
-		Name:              "sql_auto_is_null",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sql_auto_is_null"),
-		Default:           int64(0),
-	},
-	"sql_big_selects": {
-		Name:              "sql_big_selects",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sql_big_selects"),
-		Default:           int64(0),
-	},
-	"sql_buffer_result": {
-		Name:              "sql_buffer_result",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sql_buffer_result"),
-		Default:           int64(0),
-	},
-	"sql_generate_invisible_primary_key": {
-		Name:              "sql_generate_invisible_primary_key",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sql_generate_invisible_primary_key"),
-		Default:           int64(0),
-	},
-	"sql_log_off": {
-		Name:              "sql_log_off",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sql_log_off"),
-		Default:           int64(0),
-	},
-	"sql_log_bin": {
-		Name:              "sql_log_bin",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sql_log_bin"),
-		Default:           int64(0),
-	},
-	"sql_notes": {
-		Name:              "sql_notes",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sql_notes"),
-		Default:           int64(1),
-	},
-	"sql_quote_show_create": {
-		Name:              "sql_quote_show_create",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sql_quote_show_create"),
-		Default:           int64(1),
-	},
-	"sql_require_primary_key": {
-		Name:              "sql_require_primary_key",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sql_require_primary_key"),
-		Default:           int64(0),
-	},
-	"sql_warnings": {
-		Name:              "sql_warnings",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("sql_warnings"),
-		Default:           int64(0),
-	},
-	"ssl_cipher": {
-		Name:              "ssl_cipher",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("ssl_cipher"),
-		Default:           "",
-	},
-	"ssl_session_cache_mode": {
-		Name:              "ssl_session_cache_mode",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("ssl_session_cache_mode"),
-		Default:           int64(1),
-	},
-	"ssl_session_cache_timeout": {
-		Name:              "ssl_session_cache_timeout",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ssl_session_cache_timeout", 0, 84600, false),
-		Default:           int64(300),
-	},
-	"stored_program_cache": {
-		Name:              "stored_program_cache",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("stored_program_cache", 16, 524288, false),
-		Default:           int64(256),
-	},
-	"stored_program_definition_cache": {
-		Name:              "stored_program_definition_cache",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("stored_program_definition_cache", 256, 524288, false),
-		Default:           int64(256),
-	},
-	"super_read_only": {
-		Name:              "super_read_only",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("super_read_only"),
-		Default:           int64(0),
-	},
-	"table_definition_cache": {
-		Name:              "table_definition_cache",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("table_definition_cache", 400, 524288, false),
-		Default:           int64(500),
-	},
-	"table_encryption_privilege_check": {
-		Name:              "table_encryption_privilege_check",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("table_encryption_privilege_check"),
-		Default:           int64(0),
-	},
-	"table_open_cache": {
-		Name:              "table_open_cache",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("table_definition_cache", 1, 524288, false),
-		Default:           int64(4000),
-	},
-	"table_open_cache_instances": {
-		Name:              "table_open_cache_instances",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("table_open_cache_instances", 1, 64, false),
-		Default:           int64(16),
-	},
-	"tablespace_definition_cache": {
-		Name:              "tablespace_definition_cache",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("tablespace_definition_cache", 256, 524288, false),
-		Default:           int64(256),
-	},
-	"temptable_max_mmap": {
-		Name:              "temptable_max_mmap",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("temptable_max_mmap", 256, 4294967295, false),
-		Default:           int64(1073741824),
-	},
-	"temptable_max_ram": {
-		Name:              "temptable_max_ram",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("temptable_max_ram", 2097152, 4294967295, false),
-		Default:           int64(1073741824),
-	},
-	"temptable_use_mmap": {
-		Name:              "temptable_use_mmap",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("temptable_use_mmap"),
-		Default:           int64(1),
-	},
-	"thread_cache_size": {
-		Name:              "thread_cache_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_cache_size", 0, 16384, false),
-		Default:           int64(1),
-	},
-	"thread_handling": {
-		Name:              "thread_handling",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("thread_handling", "no-threads", "one-thread-per-connection", "loaded-dynamically"),
-		Default:           "one-thread-per-connection",
-	},
-	"thread_pool_algorithm": {
-		Name:              "thread_pool_algorithm",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_pool_algorithm", 0, 1, false),
-		Default:           int64(0),
-	},
-	"thread_pool_dedicated_listeners": {
-		Name:              "thread_pool_dedicated_listeners",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("thread_pool_dedicated_listeners"),
-		Default:           int64(0),
-	},
-	"thread_pool_high_priority_connection": {
-		Name:              "thread_pool_high_priority_connection",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_pool_high_priority_connection", 0, 1, false),
-		Default:           int64(0),
-	},
-	"thread_pool_max_active_query_threads": {
-		Name:              "thread_pool_max_active_query_threads",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_pool_max_active_query_threads", 0, 512, false),
-		Default:           int64(0),
-	},
-	"thread_pool_max_transactions_limit": {
-		Name:              "thread_pool_max_transactions_limit",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_pool_max_transactions_limit", 0, 1000000, false),
-		Default:           int64(0),
-	},
-	"thread_pool_max_unused_threads": {
-		Name:              "thread_pool_max_unused_threads",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_pool_max_unused_threads", 0, 4096, false),
-		Default:           int64(0),
-	},
-	"thread_pool_prio_kickup_timer": {
-		Name:              "thread_pool_prio_kickup_timer",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_pool_prio_kickup_timer", 0, 4294967294, false),
-		Default:           int64(1000),
-	},
-	"thread_pool_query_threads_per_group": {
-		Name:              "thread_pool_query_threads_per_group",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_pool_query_threads_per_group", 1, 4096, false),
-		Default:           int64(1),
-	},
-	"thread_pool_size": {
-		Name:              "thread_pool_size",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_pool_size", 1, 512, false),
-		Default:           int64(1),
-	},
-	"thread_pool_stall_limit": {
-		Name:              "thread_pool_stall_limit",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_pool_stall_limit", 4, 600, false),
-		Default:           int64(6),
-	},
-	"thread_pool_transaction_delay": {
-		Name:              "thread_pool_transaction_delay",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("thread_pool_transaction_delay", 0, 300000, false),
-		Default:           int64(0),
-	},
-	"transferred": {
-		Name:              "transferred",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("autocommit"),
-		Default:           int64(0),
-	},
-	"tls_ciphersuites": {
-		Name:              "tls_ciphersuites",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("tls_ciphersuites"),
-		Default:           "",
-	},
-	"tls_version": {
-		Name:              "tls_version",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("tls_version"),
-		Default:           "TLSv1.2,TLSv1.3",
-	},
-	"tmp_table_size": {
-		Name:              "tmp_table_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("tmp_table_size", 1024, 4294967294, false),
-		Default:           int64(16777216),
-	},
-	"transaction_alloc_block_size": {
-		Name:              "transaction_alloc_block_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("transaction_alloc_block_size", 1024, 131072, false),
-		Default:           int64(8192),
-	},
-	"transaction_prealloc_size": {
-		Name:              "transaction_prealloc_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("transaction_prealloc_size", 1024, 131072, false),
-		Default:           int64(4096),
-	},
-	"unique_checks": {
-		Name:              "unique_checks",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("unique_checks"),
-		Default:           int64(1),
-	},
-	"updatable_views_with_limit": {
-		Name:              "updatable_views_with_limit",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("updatable_views_with_limit"),
-		Default:           int64(1),
-	},
-	"use_secondary_engine": {
-		Name:              "use_secondary_engine",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemSystemEnumType("use_secondary_engine", "OFF", "ON", "FORCED"),
-		Default:           "ON",
-	},
-	"version_compile_machine": {
-		Name:              "version_compile_machine",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("version_compile_machine"),
-		Default:           "",
-	},
-	"version_compile_os": {
-		Name:              "version_compile_os",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("version_compile_os"),
-		Default:           "",
-	},
-	"version_compile_zlib": {
-		Name:              "version_compile_zlib",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("version_compile_zlib"),
-		Default:           "",
-	},
-	"windowing_use_high_precision": {
-		Name:              "windowing_use_high_precision",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("windowing_use_high_precision"),
-		Default:           int64(1),
-	},
-	"xa_detach_on_prepare": {
-		Name:              "xa_detach_on_prepare",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("xa_detach_on_prepare"),
-		Default:           int64(1),
-	},
-	"version": {
-		Name:              "version",
-		Scope:             ScopeGlobal,
-		Dynamic:           false,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("version"),
-		Default:           "8.0.30-MatrixOne-v1.0.0",
-	},
-	"gtid_purged": {
-		Name:              "gtid_purged",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("gtid_purged"),
-		Default:           "",
-	},
-	"transaction_operator_open_log": {
-		Name:              "transaction_operator_open_log",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("transaction_operator_open_log"),
-		Default:           int64(0),
-	},
-	"disable_txn_trace": {
-		Name:              "disable_txn_trace",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("disable_txn_trace"),
-		Default:           int64(0),
-	},
-	"enable_remap_hint": {
-		Name:              "enable_remap_hint",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("enable_remap_hint"),
-		Default:           int64(0),
-	},
-	enableExplainScheduling: {
-		Name:              enableExplainScheduling,
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType(enableExplainScheduling),
-		Default:           int64(0),
-	},
-	queryMaxWorkers: {
-		Name:              queryMaxWorkers,
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		// CNCNT/CNIDX are int32 at the execution boundary. Do not impose a
-		// smaller arbitrary cluster-size ceiling here; a value above the resolved
-		// candidate count naturally selects the whole eligible pool.
-		Type:    InitSystemVariableIntType(queryMaxWorkers, 0, 2147483647, false),
-		Default: int64(0),
-	},
-	queryPoolStrict: {
-		Name:              queryPoolStrict,
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableBoolType(queryPoolStrict),
-		Default:           int64(0),
-	},
-	// remap_rewrites holds a JSON object of table-rewrite rules that apply to
-	// every query in the session (gated by enable_remap_hint). The value is the
-	// same payload as the /*+ {"rewrites": {...}} */ hint, e.g.
-	//   set remap_rewrites = '{"db1.t1": "select a, b from db2.t1"}';
-	// The bare map form above and the wrapped {"rewrites": {...}} form are both
-	// accepted. Setting it to '' clears the session rules.
-	"remap_rewrites": {
-		Name: "remap_rewrites",
-		// Session-only: the value is validated at SET time by validateRemapRewrites
-		// via SetSessionSysVar. ScopeGlobal/ScopeBoth would allow SET GLOBAL to
-		// store an unvalidated value that later breaks per-query rewriting.
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("remap_rewrites"),
-		Default:           "",
-	},
-	"experimental_ivf_index": {
-		Name:              "experimental_ivf_index",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("experimental_ivf_index"),
-		Default:           int8(0),
-	},
-	"ivf_threads_build": {
-		Name:              "ivf_threads_build",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ivf_threads_build", 0, 1024, false),
-		Default:           int64(0),
-	},
-	"ivf_threads_search": {
-		Name:              "ivf_threads_search",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ivf_threads_search", 0, 1024, false),
-		Default:           int64(0),
-	},
-	"ivf_preload_entries": {
-		Name:              "ivf_preload_entries",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("ivf_preload_entries"),
-		Default:           int8(0),
-	},
-	"hive_partition_cache_ttl": {
-		Name:              "hive_partition_cache_ttl",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("hive_partition_cache_ttl", 0, 86400, false),
-		Default:           int64(0),
-	},
-	"hive_partition_cache_max_entries": {
-		Name:              "hive_partition_cache_max_entries",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("hive_partition_cache_max_entries", 0, 1048576, false),
-		Default:           int64(1024),
-	},
-	"hive_partition_cache_max_bytes": {
-		Name:              "hive_partition_cache_max_bytes",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("hive_partition_cache_max_bytes", 0, 1099511627776, false),
-		Default:           int64(67108864),
-	},
-	"hive_partition_list_concurrency": {
-		Name:              "hive_partition_list_concurrency",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("hive_partition_list_concurrency", 0, 1024, false),
-		Default:           int64(1),
-	},
-	"enable_vector_prefilter_by_default": {
-		Name:              "enable_vector_prefilter_by_default",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("enable_vector_prefilter_by_default"),
-		Default:           int8(0),
-	},
-	"enable_vector_auto_mode_by_default": {
-		Name:              "enable_vector_auto_mode_by_default",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("enable_vector_auto_mode_by_default"),
-		Default:           int8(0),
-	},
-	"fulltext_bloom_filter_pushdown": {
-		Name:              "fulltext_bloom_filter_pushdown",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("fulltext_bloom_filter_pushdown"),
-		Default:           int8(0),
-	},
-	"probe_limit": {
-		Name:              "probe_limit",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("probe_limit", 1, 80000, false),
-		Default:           int64(5),
-	},
-	"kmeans_train_percent": {
-		Name:              "kmeans_train_percent",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableDoubleType("kmeans_train_percent", 0, 100),
-		Default:           float64(10),
-	},
-	"kmeans_max_iteration": {
-		Name:              "kmeans_max_iteration",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("kmeans_max_iteration", 10, 500, false),
-		Default:           int64(20),
-	},
-	"disable_agg_statement": {
-		Name:              "disable_agg_statement",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: true,
-		Type:              InitSystemVariableBoolType("disable_agg_statement"),
-		Default:           int64(0),
-	},
-	"experimental_fulltext_index": {
-		Name:              "experimental_fulltext_index",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("experimental_fulltext_index"),
-		Default:           int8(0),
-	},
-	"experimental_fulltext2_index": {
-		Name:              "experimental_fulltext2_index",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("experimental_fulltext2_index"),
-		Default:           int8(0),
-	},
-	"ft_relevancy_algorithm": {
-		Name:              fulltext.FulltextRelevancyAlgo,
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType(fulltext.FulltextRelevancyAlgo),
-		Default:           fulltext.FulltextRelevancyAlgo_tfidf,
-	},
-	"ft2_relevancy_algorithm": {
-		Name:              fulltext2.Fulltext2RelevancyAlgo,
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType(fulltext2.Fulltext2RelevancyAlgo),
-		Default:           fulltext2.Fulltext2RelevancyAlgo_bm25,
-	},
-	"experimental_hnsw_index": {
-		Name:              "experimental_hnsw_index",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("experimental_hnsw_index"),
-		Default:           int8(0),
-	},
-	"hnsw_threads_build": {
-		Name:              "hnsw_threads_build",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("hnsw_threads_build", 0, 1024, false),
-		Default:           int64(0),
-	},
-	"hnsw_threads_search": {
-		Name:              "hnsw_threads_search",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("hnsw_threads_search", 0, 1024, false),
-		Default:           int64(0),
-	},
-	"hnsw_max_index_capacity": {
-		Name:              "hnsw_max_index_capacity",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("hnsw_max_index_capacity", 1, 5000000000, false),
-		Default:           int64(1000000),
-	},
-	"experimental_cagra_index": {
-		Name:              "experimental_cagra_index",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("experimental_cagra_index"),
-		Default:           int8(0),
-	},
-	"cagra_threads_build": {
-		Name:              "cagra_threads_build",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("cagra_threads_build", 0, 1024, false),
-		Default:           int64(0),
-	},
-	"cagra_threads_search": {
-		Name:              "cagra_threads_search",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("cagra_threads_search", 0, 1024, false),
-		Default:           int64(0),
-	},
-	"cagra_max_index_capacity": {
-		Name:              "cagra_max_index_capacity",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("cagra_max_index_capacity", 0, 5000000000, false),
-		Default:           int64(0),
-	},
-	"cagra_batch_window": {
-		Name:              "cagra_batch_window",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("cagra_batch_window", 0, 5000000000, false),
-		Default:           int64(0),
-	},
+	stringVar("datadir", ScopeGlobal, readOnly, "")
+
+	stringVar("debug", ScopeBoth, dynamic, "/tmp/mysqld.trace")
+	stringVar("debug_sync", ScopeSession, dynamic, "")
+	boolVar("debug_break", ScopeSession, dynamic, int64(0))
+
+	enumVar("default_authentication_plugin", ScopeGlobal, readOnly, "caching_sha2_password",
+		"mysql_native_password", "sha256_password", "caching_sha2_password")
+	enumVar("default_collation_for_utf8mb4", ScopeBoth, dynamic, "utf8mb4_0900_ai_ci",
+		"utf8mb4_0900_ai_ci", "utf8mb4_general_ci")
+	enumVar("default_storage_engine", ScopeBoth, dynamic, "InnoDB", "InnoDB")
+	enumVar("view_security_type", ScopeSession, dynamic, "DEFINER", "DEFINER", "INVOKER")
+	boolVar("default_table_encryption", ScopeBoth, dynamicWithHint, int64(0))
+	enumVar("default_tmp_storage_engine", ScopeBoth, dynamicWithHint, "InnoDB", "InnoDB")
+	intVar("default_week_format", ScopeBoth, dynamic, 0, 7, 0)
+	enumVar("delay_key_write", ScopeGlobal, dynamic, "ON", "OFF", "ON", "ALL")
+	intVar("delayed_insert_limit", ScopeGlobal, dynamic, 1, math.MaxInt64, 100)
+	intVar("delayed_insert_timeout", ScopeGlobal, dynamic, 1, 31536000, 300)
+	intVar("delayed_queue_size", ScopeGlobal, dynamic, 1, math.MaxInt64, 1000)
+	boolVar("delete_opt_to_truncate", ScopeSession, dynamic, int64(1))
+	stringVar("disabled_storage_engines", ScopeGlobal, readOnly, "")
+	boolVar("disconnect_on_expired_password", ScopeGlobal, readOnly, int64(1))
+	intVar("div_precision_increment", ScopeBoth, dynamicWithHint, 0, 30, 4)
+	boolVar("end_markers_in_json", ScopeBoth, dynamicWithHint, int64(0))
+	intVar("eq_range_index_dive_limit", ScopeBoth, dynamicWithHint, 0, 4294967295, 0)
+	enumVar("event_scheduler", ScopeGlobal, dynamic, "DISABLED", "ON", "OFF", "DISABLED")
+	enumVar("explain_format", ScopeBoth, dynamic, "TRADITIONAL", "DEFAULT", "TRADITIONAL", "JSON", "TREE")
+	boolVar("explicit_defaults_for_timestamp", ScopeBoth, dynamic, int64(1))
+	doubleVar("timestamp", ScopeSession, dynamic, 0, float64(math.MaxInt64)/1e9, 0)
+	stringVar("external_user", ScopeSession, readOnly, "")
+
+	boolVar("flush", ScopeGlobal, dynamic, int64(0))
+	intVar("flush_time", ScopeGlobal, dynamic, 0, 31536000, 0)
+	stringVar("ft_boolean_syntax", ScopeGlobal, dynamic, "+ -><()~*:\"\"&|")
+	intVar("ft_max_word_len", ScopeGlobal, readOnly, 10, 84, 84)
+	intVar("ft_min_word_len", ScopeGlobal, readOnly, 1, 82, 4)
+	intVar("ft_query_expansion_limit", ScopeGlobal, readOnly, 0, 1000, 20)
+	stringVar("ft_stopword_file", ScopeGlobal, readOnly, "")
+
+	boolVar("general_log", ScopeGlobal, dynamic, int64(0))
+	stringVar("general_log_file", ScopeGlobal, dynamic, "host_name.log")
+	intVar("generated_random_password_length", ScopeBoth, dynamic, 5, 255, 20)
+	intVar("global_connection_memory_limit", ScopeGlobal, dynamic, 16777216, math.MaxInt64, math.MaxInt64)
+	boolVar("global_connection_memory_tracking", ScopeBoth, dynamic, int64(0))
+	intVar("group_concat_max_len", ScopeBoth, dynamicWithHint, 4, math.MaxInt64, 1024)
+	stringVar("have_ssl", ScopeGlobal, readOnly, "YES")
+	boolVar("have_statement_timeout", ScopeGlobal, readOnly, int64(0))
+	intVar("histogram_generation_max_mem_size", ScopeBoth, dynamic, 1000000, math.MaxInt64, 1000000)
+	intVar("host_cache_size", ScopeGlobal, dynamic, 0, 65536, 0)
+	stringVar("hostname", ScopeGlobal, readOnly, "")
+
+	// MySQL 8.0 declares this variable in both global and session
+	// scopes, and tools like mysqldump issue
+	// `SET SESSION information_schema_stats_expiry=0`.
+	// Rejecting the session-scope assignment breaks mysqldump.
+	intVar("information_schema_stats_expiry", ScopeBoth, dynamic, 0, 86400, 86400)
+	stringVar("init_file", ScopeGlobal, readOnly, "")
+	enumVar("internal_tmp_disk_storage_engine", ScopeGlobal, dynamic, "INNODB", "MYISAM", "INNODB")
+	enumVar("internal_tmp_mem_storage_engine", ScopeBoth, dynamicWithHint, "TempTable", "MEMORY", "TempTable")
+
+	intVar("join_buffer_size", ScopeBoth, dynamicWithHint, 128, 4294967168, 262144)
+	boolVar("keep_files_on_create", ScopeBoth, dynamic, int64(0))
+	intVar("key_buffer_size", ScopeGlobal, dynamic, 0, 4294967295, 8388608)
+	intVar("key_cache_age_threshold", ScopeGlobal, dynamic, 100, 4294967295, 300)
+	intVar("key_cache_block_size", ScopeGlobal, dynamic, 512, 16384, 1024)
+	intVar("key_cache_division_limit", ScopeGlobal, dynamic, 1, 100, 100)
+
+	boolVar("large_files_support", ScopeGlobal, readOnly, int64(0))
+	boolVar("large_pages", ScopeGlobal, readOnly, int64(0))
+	intVar("large_page_size", ScopeGlobal, readOnly, 0, 65535, 0)
+	stringVar("lc_messages", ScopeBoth, dynamic, "en_US")
+	stringVar("lc_messages_dir", ScopeGlobal, readOnly, "")
+	stringVar("lc_time_names", ScopeBoth, dynamic, "")
+
+	// Unconfigured 4.2 accounts have historically allowed local imports.
+	boolVar("local_infile", ScopeGlobal, dynamic, int64(1))
+
+	// Keep the default bounded so a single abandoned or slow transaction
+	// cannot stall every waiter behind the same row lock for hours.
+	intVar("lock_wait_timeout", ScopeBoth, dynamicWithHint, 1, 31536000, defaultLockWaitTimeoutSeconds)
+	boolVar("locked_in_memory", ScopeGlobal, readOnly, int64(0))
+	stringVar("log_error", ScopeGlobal, readOnly, "")
+	stringVar("log_error_services", ScopeGlobal, dynamic, "log_filter_internal")
+	stringVar("log_error_suppression_list", ScopeGlobal, dynamic, "")
+	intVar("log_error_verbosity", ScopeGlobal, dynamic, 1, 3, 2)
+	enumVar("log_output", ScopeGlobal, dynamic, "FILE", "TABLE", "FILE", "NONE")
+	boolVar("log_queries_not_using_indexes", ScopeGlobal, dynamic, int64(0))
+	boolVar("log_raw", ScopeGlobal, dynamic, int64(0))
+	boolVar("log_slow_admin_statements", ScopeGlobal, dynamic, int64(0))
+	boolVar("log_slow_extra", ScopeGlobal, dynamic, int64(0))
+	boolVar("log_syslog", ScopeGlobal, dynamic, int64(1))
+	stringVar("log_syslog_facility", ScopeGlobal, dynamic, "daemon")
+	boolVar("log_syslog_include_pid", ScopeGlobal, dynamic, int64(1))
+	stringVar("log_syslog_tag", ScopeGlobal, dynamic, "")
+	enumVar("log_timestamps", ScopeGlobal, dynamic, "UTC", "UTC", "SYSTEM")
+	intVar("log_throttle_queries_not_using_indexes", ScopeGlobal, dynamic, 0, 4294967295, 0)
+	doubleVar("long_query_time", ScopeBoth, dynamic, 0, 31536000, 10)
+	boolVar("low_priority_updates", ScopeBoth, dynamic, int64(0))
+	boolVar("lower_case_file_system", ScopeGlobal, readOnly, int64(0))
+	stringVar("mandatory_roles", ScopeGlobal, dynamic, "")
+	intVar("max_connect_errors", ScopeGlobal, dynamic, 1, 4294967295, 100)
+	intVar("max_connections", ScopeGlobal, dynamic, 1, 100000, 151)
+	intVar("max_delayed_threads", ScopeBoth, dynamic, 0, 16384, 20)
+	intVar("max_digest_length", ScopeGlobal, readOnly, 0, 1048576, 1024)
+	uintVar("warning_count", ScopeSession, readOnly, 0, math.MaxUint64, 0)
+	uintVar("error_count", ScopeSession, readOnly, 0, math.MaxUint64, 0)
+	intVar("max_error_count", ScopeBoth, dynamicWithHint, 0, 65535, 1024)
+	intVar("max_execution_time", ScopeBoth, dynamicWithHint, 0, 4294967295, 0)
+	intVar("max_heap_table_size", ScopeBoth, dynamicWithHint, 16384, 4294966272, 16777216)
+	intVar("max_insert_delayed_threads", ScopeBoth, dynamic, 0, 16384, 20)
+	intVar("max_join_size", ScopeBoth, dynamicWithHint, 0, math.MaxInt64, math.MaxInt64)
+	intVar("max_length_for_sort_data", ScopeBoth, dynamicWithHint, 4, 8388608, 4096)
+	intVar("max_points_in_geometry", ScopeBoth, dynamicWithHint, 3, 1048576, 65536)
+	intVar(maxPreparedStmtCount, ScopeGlobal, dynamic, 0, 4194304, 16382)
+	intVar("max_seeks_for_key", ScopeBoth, dynamicWithHint, 1, 4294967295, 4294967295)
+	intVar("max_sort_length", ScopeBoth, dynamicWithHint, 4, 8388608, 1024)
+	intVar("max_sp_recursion_depth", ScopeBoth, dynamic, 0, 255, 0)
+	intVar("max_user_connections", ScopeBoth, dynamic, 0, 4294967295, 0)
+	intVar("max_write_lock_count", ScopeGlobal, dynamic, 1, 4294967295, 4294967295)
+	stringVar("mecab_rc_file", ScopeGlobal, readOnly, "")
+	intVar("metadata_locks_cache_size", ScopeGlobal, readOnly, 1, 1048576, 1024)
+	intVar("metadata_locks_hash_instances", ScopeGlobal, readOnly, 1, 1024, 8)
+	intVar("min_examined_row_limit", ScopeBoth, dynamic, 0, 4294967295, 0)
+	stringVar("moplugin_allowed_hosts", ScopeGlobal, dynamic, "localhost")
+
+	intVar("myisam_data_pointer_size", ScopeGlobal, dynamic, 2, 7, 6)
+	intVar("myisam_max_sort_file_size", ScopeGlobal, dynamic, 0, 2146435072, 2146435072)
+	intVar("myisam_mmap_size", ScopeGlobal, readOnly, 7, 4294967295, 4294967295)
+	enumVar("myisam_recover_options", ScopeGlobal, readOnly, "OFF", "OFF", "DEFAULT", "BACKUP", "FORCE", "QUICK")
+	intVar("myisam_repair_threads", ScopeBoth, dynamic, 1, 4294967295, 1)
+	intVar("myisam_sort_buffer_size", ScopeBoth, dynamic, 4096, 4294967295, 8388608)
+	enumVar("myisam_stats_method", ScopeBoth, dynamic, "nulls_unequal",
+		"nulls_unequal", "nulls_equal", "nulls_ignored")
+	boolVar("myisam_use_mmap", ScopeGlobal, dynamic, int64(0))
+	boolVar("mysql_native_password_proxy_users", ScopeGlobal, dynamic, int64(0))
+	boolVar("named_pipe", ScopeGlobal, readOnly, int64(0))
+	stringVar("named_pipe_full_access_group", ScopeGlobal, readOnly, "")
+
+	intVar("net_read_timeout", ScopeBoth, dynamic, 1, 31536000, 30)
+	intVar("net_retry_count", ScopeBoth, dynamic, 1, 4294967295, 10)
+	boolVar("new", ScopeBoth, dynamic, int64(0))
+	intVar("ngram_token_size", ScopeGlobal, readOnly, 1, 10, 3)
+	boolVar("offline_mode", ScopeGlobal, dynamic, int64(0))
+	boolVar("old", ScopeGlobal, dynamic, int64(0))
+	boolVar("old_alter_table", ScopeBoth, dynamic, int64(0))
+	intVar("open_files_limit", ScopeGlobal, dynamic, 0, 1048576, 5000)
+	stringVar("optimizer_hints", ScopeBoth, dynamic, "")
+
+	intVar("optimizer_prune_level", ScopeBoth, dynamic, 0, 1, 1)
+	intVar("optimizer_search_depth", ScopeBoth, dynamic, 0, 62, 62)
+	stringVar("optimizer_trace", ScopeBoth, dynamic, "")
+	stringVar("optimizer_trace_features", ScopeBoth, dynamic, "")
+	intVar("optimizer_trace_limit", ScopeBoth, dynamic, 0, 2147483647, 1)
+	intVar("optimizer_trace_max_mem_size", ScopeBoth, dynamic, 0, 4294967295, 1048576)
+	intVar("optimizer_trace_offset", ScopeBoth, dynamic, -2147483647, 2147483647, -1)
+
+	intVar("parser_max_mem_size", ScopeBoth, dynamic, 10000000, 4294967295, 4294967295)
+	boolVar("partial_revokes", ScopeGlobal, dynamic, int64(0))
+	boolVar("password_require_current", ScopeGlobal, dynamic, int64(0))
+	boolVar("persisted_globals_load", ScopeGlobal, dynamic, int64(0))
+	stringVar("persist_only_admin_x509_subject", ScopeGlobal, dynamic, "")
+	boolVar("persist_sensitive_variables_in_plaintext", ScopeGlobal, readOnly, int64(0))
+	intVar("preload_buffer_size", ScopeBoth, dynamic, 1024, 1073741824, 32768)
+	boolVar("print_identified_with_as_hex", ScopeBoth, dynamic, int64(0))
+	intVar("protocol_version", ScopeGlobal, readOnly, 0, 4294967295, 10)
+	stringVar("proxy_user", ScopeSession, readOnly, "")
+	boolVar("pseudo_replica_mode", ScopeSession, dynamic, int64(0))
+	boolVar("pseudo_slave_mode", ScopeSession, dynamic, int64(0))
+	intVar("pseudo_thread_id", ScopeSession, dynamic, 0, 2147483647, 2147483647)
+
+	intVar("query_alloc_block_size", ScopeBoth, dynamic, 1024, 4294966272, 8192)
+	intVar("rand_seed1", ScopeSession, dynamic, 0, 4294967295, 0)
+	intVar("rand_seed2", ScopeSession, dynamic, 0, 4294967295, 0)
+	intVar("range_optimizer_max_mem_size", ScopeBoth, dynamic, 0, 4294967295, 8388608)
+	enumVar("rbr_exec_mode", ScopeSession, dynamic, "STRICT", "STRICT", "IDEMPOTENT")
+	intVar("read_buffer_size", ScopeBoth, dynamic, 8192, 2147479552, 131072)
+	boolVar("read_only", ScopeGlobal, dynamic, int64(0))
+	intVar("read_rnd_buffer_size", ScopeBoth, dynamic, 1, 2147483647, 262144)
+	intVar("regexp_stack_limit", ScopeGlobal, dynamic, 1, 2147483647, 8000000)
+	intVar("regexp_time_limit", ScopeGlobal, dynamic, 0, 2147483647, 32)
+	boolVar("require_row_format", ScopeSession, dynamic, int64(0))
+	boolVar("require_secure_transport", ScopeGlobal, dynamic, int64(0))
+	enumVar("resultset_metadata", ScopeSession, dynamic, "FULL", "FULL", "NONE")
+	intVar("runtime_filter_limit_in", ScopeBoth, dynamic, 1, 4294967295, 10000)
+	intVar("runtime_filter_limit_bloom_filter", ScopeBoth, dynamic, 1, 4294967295, 1000000)
+	intVar("schema_definition_cache", ScopeGlobal, dynamic, 256, 524288, 256)
+	stringVar("secure_file_priv", ScopeGlobal, readOnly, "")
+	boolVar("select_into_disk_sync", ScopeBoth, dynamic, int64(0))
+	intVar("select_into_disk_sync_delay", ScopeBoth, dynamic, 0, 31536000, 0)
+
+	enumVar("session_track_gtids", ScopeSession, dynamic, "OFF", "OFF", "OWN_GTID", "ALL_GTIDS")
+	boolVar("session_track_schema", ScopeBoth, dynamic, int64(1))
+	boolVar("session_track_state_change", ScopeBoth, dynamic, int64(0))
+	stringVar("session_track_system_variables", ScopeGlobal, readOnly, "time_zone, autocommit, character_set_client, character_set_results, character_set_connection")
+	enumVar("session_track_transaction_info", ScopeSession, dynamic, "OFF", "OFF", "STATE", "CHARACTERISTICS")
+	boolVar("sha256_password_auto_generate_rsa_keys", ScopeGlobal, dynamic, int64(1))
+	boolVar("sha256_password_proxy_users", ScopeGlobal, dynamic, int64(0))
+	boolVar("shared_memory", ScopeGlobal, dynamic, int64(0))
+	stringVar("shared_memory_base_name", ScopeGlobal, readOnly, "MYSQL")
+	boolVar("show_create_table_skip_secondary_engine", ScopeSession, dynamic, int64(0))
+	boolVar("show_create_table_verbosity", ScopeBoth, dynamic, int64(0))
+	boolVar("show_gipk_in_create_table_and_information_schema", ScopeBoth, dynamic, int64(1))
+	boolVar("show_old_temporals", ScopeBoth, dynamic, int64(0))
+	boolVar("skip_external_locking", ScopeBoth, dynamic, int64(1))
+	boolVar("skip_name_resolve", ScopeBoth, dynamic, int64(0))
+	boolVar("skip_networking", ScopeBoth, dynamic, int64(0))
+	boolVar("skip_show_database", ScopeBoth, dynamic, int64(0))
+	boolVar("slow_query_log", ScopeBoth, dynamic, int64(0))
+
+	intVar("slow_launch_time", ScopeGlobal, dynamic, 0, 31536000, 2)
+	stringVar("socket", ScopeGlobal, readOnly, "/tmp/mysql.sock")
+
+	boolVar("sql_auto_is_null", ScopeBoth, dynamic, int64(0))
+	boolVar("sql_big_selects", ScopeBoth, dynamic, int64(0))
+	boolVar("sql_buffer_result", ScopeBoth, dynamic, int64(0))
+	boolVar("sql_generate_invisible_primary_key", ScopeBoth, dynamic, int64(0))
+	boolVar("sql_log_off", ScopeBoth, dynamic, int64(0))
+	boolVar("sql_log_bin", ScopeBoth, dynamic, int64(0))
+	boolVar("sql_notes", ScopeBoth, dynamic, int64(1))
+	boolVar("sql_quote_show_create", ScopeBoth, dynamic, int64(1))
+	boolVar("sql_require_primary_key", ScopeBoth, dynamic, int64(0))
+	boolVar("sql_warnings", ScopeBoth, dynamic, int64(0))
+	stringVar("ssl_cipher", ScopeGlobal, readOnly, "")
+	boolVar("ssl_session_cache_mode", ScopeGlobal, dynamic, int64(1))
+	intVar("ssl_session_cache_timeout", ScopeGlobal, dynamic, 0, 84600, 300)
+	intVar("stored_program_cache", ScopeGlobal, dynamic, 16, 524288, 256)
+	intVar("stored_program_definition_cache", ScopeGlobal, dynamic, 256, 524288, 256)
+	boolVar("super_read_only", ScopeGlobal, dynamic, int64(0))
+
+	intVar("table_definition_cache", ScopeGlobal, dynamic, 400, 524288, 500)
+	boolVar("table_encryption_privilege_check", ScopeGlobal, dynamic, int64(0))
+	intVar("table_open_cache", ScopeGlobal, dynamic, 1, 524288, 4000)
+	intVar("table_open_cache_instances", ScopeGlobal, readOnly, 1, 64, 16)
+	intVar("tablespace_definition_cache", ScopeGlobal, dynamic, 256, 524288, 256)
+	intVar("temptable_max_mmap", ScopeGlobal, dynamic, 256, 4294967295, 1073741824)
+	intVar("temptable_max_ram", ScopeGlobal, dynamic, 2097152, 4294967295, 1073741824)
+	boolVar("temptable_use_mmap", ScopeGlobal, dynamic, int64(1))
+	intVar("thread_cache_size", ScopeGlobal, dynamic, 0, 16384, 1)
+	enumVar("thread_handling", ScopeGlobal, readOnly, "one-thread-per-connection",
+		"no-threads", "one-thread-per-connection", "loaded-dynamically")
+	intVar("thread_pool_algorithm", ScopeGlobal, dynamic, 0, 1, 0)
+	boolVar("thread_pool_dedicated_listeners", ScopeGlobal, dynamic, int64(0))
+	intVar("thread_pool_high_priority_connection", ScopeGlobal, dynamic, 0, 1, 0)
+	intVar("thread_pool_max_active_query_threads", ScopeGlobal, dynamic, 0, 512, 0)
+	intVar("thread_pool_max_transactions_limit", ScopeGlobal, dynamic, 0, 1000000, 0)
+	intVar("thread_pool_max_unused_threads", ScopeGlobal, dynamic, 0, 4096, 0)
+	intVar("thread_pool_prio_kickup_timer", ScopeGlobal, dynamic, 0, 4294967294, 1000)
+	intVar("thread_pool_query_threads_per_group", ScopeGlobal, dynamic, 1, 4096, 1)
+	intVar("thread_pool_size", ScopeGlobal, readOnly, 1, 512, 1)
+	intVar("thread_pool_stall_limit", ScopeGlobal, dynamic, 4, 600, 6)
+	intVar("thread_pool_transaction_delay", ScopeGlobal, dynamic, 0, 300000, 0)
+	boolVar("transferred", ScopeSession, dynamic, int64(0))
+	stringVar("tls_ciphersuites", ScopeGlobal, dynamic, "")
+	stringVar("tls_version", ScopeGlobal, readOnly, "TLSv1.2,TLSv1.3")
+
+	intVar("tmp_table_size", ScopeBoth, dynamic, 1024, 4294967294, 16777216)
+	intVar("transaction_alloc_block_size", ScopeBoth, dynamic, 1024, 131072, 8192)
+	intVar("transaction_prealloc_size", ScopeBoth, dynamic, 1024, 131072, 4096)
+	boolVar("unique_checks", ScopeBoth, dynamic, int64(1))
+	boolVar("updatable_views_with_limit", ScopeBoth, dynamic, int64(1))
+	enumVar("use_secondary_engine", ScopeGlobal, readOnly, "ON", "OFF", "ON", "FORCED")
+	stringVar("version_compile_machine", ScopeGlobal, readOnly, "")
+	stringVar("version_compile_os", ScopeGlobal, readOnly, "")
+	stringVar("version_compile_zlib", ScopeGlobal, readOnly, "")
+	boolVar("windowing_use_high_precision", ScopeBoth, dynamic, int64(1))
+	boolVar("xa_detach_on_prepare", ScopeBoth, dynamic, int64(1))
+
+	stringVar("version", ScopeGlobal, readOnly, "8.0.30-MatrixOne-v1.0.0")
+	stringVar("gtid_purged", ScopeGlobal, dynamic, "")
+
+	boolVar("transaction_operator_open_log", ScopeSession, dynamic, int64(0))
+	boolVar("disable_txn_trace", ScopeSession, dynamic, int64(0))
+	boolVar("enable_remap_hint", ScopeBoth, dynamic, int64(0))
+	boolVar(enableExplainScheduling, ScopeSession, dynamic, int64(0))
+
+	// CNCNT and CNIDX use int32. A larger request than the number of eligible
+	// workers selects the whole pool.
+	intVar(queryMaxWorkers, ScopeSession, dynamicWithHint, 0, 2147483647, 0)
+	boolVar(queryPoolStrict, ScopeSession, dynamicWithHint, int64(0))
+
+	// Only SET SESSION validates rewrite rules. Allowing SET GLOBAL would
+	// let an invalid rule break queries across sessions. An empty value clears them.
+	stringVar("remap_rewrites", ScopeSession, dynamic, "")
+
+	boolVar("experimental_ivf_index", ScopeBoth, dynamic, int8(0))
+	intVar("ivf_threads_build", ScopeBoth, dynamic, 0, 1024, 0)
+	intVar("ivf_threads_search", ScopeBoth, dynamic, 0, 1024, 0)
+	boolVar("ivf_preload_entries", ScopeBoth, dynamic, int8(0))
+
+	intVar("hive_partition_cache_ttl", ScopeBoth, dynamic, 0, 86400, 0)
+	intVar("hive_partition_cache_max_entries", ScopeBoth, dynamic, 0, 1048576, 1024)
+	intVar("hive_partition_cache_max_bytes", ScopeBoth, dynamic, 0, 1099511627776, 67108864)
+	intVar("hive_partition_list_concurrency", ScopeBoth, dynamic, 0, 1024, 1)
+
+	boolVar("enable_vector_prefilter_by_default", ScopeSession, dynamic, int8(0))
+	boolVar("enable_vector_auto_mode_by_default", ScopeSession, dynamic, int8(0))
+	boolVar("fulltext_bloom_filter_pushdown", ScopeSession, dynamic, int8(0))
+	intVar("probe_limit", ScopeBoth, dynamic, 1, 80000, 5)
+	doubleVar("kmeans_train_percent", ScopeBoth, dynamic, 0, 100, 10)
+	intVar("kmeans_max_iteration", ScopeBoth, dynamic, 10, 500, 20)
+	boolVar("disable_agg_statement", ScopeSession, dynamicWithHint, int64(0))
+
+	boolVar("experimental_fulltext_index", ScopeBoth, dynamic, int8(0))
+	boolVar("experimental_fulltext2_index", ScopeBoth, dynamic, int8(0))
+	stringVar(fulltext.FulltextRelevancyAlgo, ScopeBoth, dynamic, fulltext.FulltextRelevancyAlgo_tfidf)
+	stringVar(fulltext2.Fulltext2RelevancyAlgo, ScopeBoth, dynamic, fulltext2.Fulltext2RelevancyAlgo_bm25)
+
+	boolVar("experimental_hnsw_index", ScopeBoth, dynamic, int8(0))
+	intVar("hnsw_threads_build", ScopeBoth, dynamic, 0, 1024, 0)
+	intVar("hnsw_threads_search", ScopeBoth, dynamic, 0, 1024, 0)
+	intVar("hnsw_max_index_capacity", ScopeBoth, dynamic, 1, 5000000000, 1000000)
+
+	boolVar("experimental_cagra_index", ScopeBoth, dynamic, int8(0))
+	intVar("cagra_threads_build", ScopeBoth, dynamic, 0, 1024, 0)
+	intVar("cagra_threads_search", ScopeBoth, dynamic, 0, 1024, 0)
+	intVar("cagra_max_index_capacity", ScopeBoth, dynamic, 0, 5000000000, 0)
+	intVar("cagra_batch_window", ScopeBoth, dynamic, 0, 5000000000, 0)
 	// gpu_multi_simulation is a test-only seam: when >= 2 it makes the GPU vector
 	// index present N logical GPUs (all mapped to physical device 0) so SHARDED /
 	// REPLICATED distribution modes can be exercised on a single-GPU machine.
 	// 0 (default) / 1 use the real device list. See pkg/vectorindex.SimulateDevices.
-	"gpu_multi_simulation": {
-		Name:              "gpu_multi_simulation",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("gpu_multi_simulation", 0, 8, false),
-		Default:           int64(0),
-	},
-	"experimental_ivfpq_index": {
-		Name:              "experimental_ivfpq_index",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("experimental_ivfpq_index"),
-		Default:           int8(0),
-	},
-	"ivfpq_threads_build": {
-		Name:              "ivfpq_threads_build",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ivfpq_threads_build", 0, 1024, false),
-		Default:           int64(0),
-	},
-	"ivfpq_threads_search": {
-		Name:              "ivfpq_threads_search",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ivfpq_threads_search", 0, 1024, false),
-		Default:           int64(0),
-	},
-	"ivfpq_max_index_capacity": {
-		Name:              "ivfpq_max_index_capacity",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ivfpq_max_index_capacity", 0, 5000000000, false),
-		Default:           int64(0),
-	},
-	"ivfpq_batch_window": {
-		Name:              "ivfpq_batch_window",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("ivfpq_batch_window", 0, 5000000000, false),
-		Default:           int64(0),
-	},
-	"validate_password": {
-		Name:              "validate_password",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("validate_password"),
-		Default:           int64(0),
-	},
-	"validate_password.check_user_name": {
-		Name:              "validate_password.check_user_name",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("validate_password.check_user_name"),
-		Default:           int64(1),
-	},
-	"validate_password.changed_characters_percentage": {
-		Name:              "validate_password.changed_characters_percentage",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("validate_password.changed_characters_percentage", 0, 100, false),
-		Default:           int64(0),
-	},
-	"validate_password.policy": {
-		Name:              "validate_password.policy",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("validate_password.policy", 0, 1, false),
-		Default:           int64(0),
-	},
-	"validate_password.length": {
-		Name:              "validate_password.length",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("validate_password.length", 0, 1024, false),
-		Default:           int64(8),
-	},
-	"validate_password.mixed_case_count": {
-		Name:              "validate_password.mixed_case_count",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("validate_password.mixed_case_count", 0, 128, false),
-		Default:           int64(1),
-	},
-	"validate_password.number_count": {
-		Name:              "validate_password.number_count",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("validate_password.number_count", 0, 128, false),
-		Default:           int64(1),
-	},
-	"validate_password.special_char_count": {
-		Name:              "validate_password.special_char_count",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("validate_password.special_char_count", 0, 128, false),
-		Default:           int64(1),
-	},
-	"default_password_lifetime": {
-		Name:              "default_password_lifetime",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("default_password_lifetime", 0, 65535, false),
-		Default:           int64(0),
-	},
-	"password_history": {
-		Name:              "password_history",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("password_history", 0, 4294967295, false),
-		Default:           int64(0),
-	},
-	"password_reuse_interval": {
-		Name:              "password_reuse_interval",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("password_reuse_interval", 0, 4294967295, false),
-		Default:           int64(0),
-	},
-	"connection_control_failed_connections_threshold": {
-		Name:              "connection_control_failed_connections_threshold",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("connection_control_failed_connections_threshold", 0, 4294967295, false),
-		Default:           int64(3),
-	},
-	"connection_control_max_connection_delay": {
-		Name:              "connection_control_max_connection_delay",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("connection_control_max_connection_delay", 0, 2147483647, false),
-		Default:           int64(0),
-	},
-	"validnode_checking": {
-		Name:              "validnode_checking",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("validnode_checking"),
-		Default:           int64(0),
-	},
-	"invited_nodes": {
-		Name:              "invited_nodes",
-		Scope:             ScopeGlobal,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("invited_nodes"),
-		Default:           "*",
-	},
-	"profiling_history_size": {
-		Name:              "profiling_history_size",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("profiling_history_size", 0, 100, false),
-		Default:           int64(15),
-	},
-	"optimizer_switch": {
-		Name:              "optimizer_switch",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("optimizer_switch"),
-		Default:           "index_merge=on,index_merge_union=on,index_merge_sort_union=on,index_merge_intersection=on,engine_condition_pushdown=on,index_condition_pushdown=on,mrr=on,mrr_cost_based=on,block_nested_loop=on,batched_key_access=off,materialization=on,semijoin=on,loosescan=on,firstmatch=on,duplicateweedout=on,subquery_materialization_cost_based=on,use_index_extensions=on,condition_fanout_filter=on,derived_merge=on,use_invisible_indexes=off,skip_scan=on,hash_join=on,subquery_to_derived=off,prefer_ordering_index=on,hypergraph_optimizer=off,derived_condition_pushdown=on,hash_set_operations=on",
-	},
-	"mo_table_stats.force_update": {
-		Name:              "mo_table_stats.force_update",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("mo_table_stats.force_update"),
-		Default:           "",
-	},
-	"mo_table_stats.use_old_impl": {
-		Name:              "mo_table_stats.use_old_impl",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("mo_table_stats.use_old_impl"),
-		Default:           "",
-	},
-	"mo_table_stats.reset_update_time": {
-		Name:              "mo_table_stats.reset_update_time",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("mo_table_stats.reset_update_time"),
-		Default:           "",
-	},
-	"agg_spill_mem": {
-		Name:              "agg_spill_mem",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("agg_spill_mem", 0, common.TiB, false),
-		Default:           int64(0),
-	},
-	"gpu_mode": {
-		// gpu_mode toggles vector-index dispatch (brute force,
-		// kmeans, adhoc brute force, pairwise distance) between
-		// the cuvs GPU path and the CPU fallback. The Default
-		// reads gpumode.GpuMode, which is flipped to true at
-		// init() in -tags gpu builds and stays false otherwise —
-		// so the sysvar default matches the binary's build tag.
-		// Per-session `SET gpu_mode = 0/1` overrides the default;
-		// dispatch sites consult gpumode.EffectiveGpuMode.
-		Name:              "gpu_mode",
-		Scope:             ScopeSession,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableBoolType("gpu_mode"),
-		Default:           gpumode.GpuModeDefaultInt8(),
-	},
-	"join_spill_mem": {
-		Name:              "join_spill_mem",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("join_spill_mem", 0, common.TiB, false),
-		Default:           int64(0),
-	},
-	"sort_spill_mem": {
-		Name:              "sort_spill_mem",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("sort_spill_mem", 0, common.TiB, false),
-		Default:           int64(0),
-	},
-	"max_dop": {
-		Name:              "max_dop",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("max_dop", 0, math.MaxInt32, false),
-		Default:           int64(0),
-	},
-	"sidecar_url": {
-		Name:              "sidecar_url",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("sidecar_url"),
-		Default:           "",
-	},
+	intVar("gpu_multi_simulation", ScopeBoth, dynamic, 0, 8, 0)
+
+	boolVar("experimental_ivfpq_index", ScopeBoth, dynamic, int8(0))
+	intVar("ivfpq_threads_build", ScopeBoth, dynamic, 0, 1024, 0)
+	intVar("ivfpq_threads_search", ScopeBoth, dynamic, 0, 1024, 0)
+	intVar("ivfpq_max_index_capacity", ScopeBoth, dynamic, 0, 5000000000, 0)
+	intVar("ivfpq_batch_window", ScopeBoth, dynamic, 0, 5000000000, 0)
+
+	boolVar("validate_password", ScopeGlobal, dynamic, int64(0))
+	boolVar("validate_password.check_user_name", ScopeGlobal, dynamic, int64(1))
+	intVar("validate_password.changed_characters_percentage", ScopeGlobal, dynamic, 0, 100, 0)
+	intVar("validate_password.policy", ScopeGlobal, dynamic, 0, 1, 0)
+	intVar("validate_password.length", ScopeGlobal, dynamic, 0, 1024, 8)
+	intVar("validate_password.mixed_case_count", ScopeGlobal, dynamic, 0, 128, 1)
+	intVar("validate_password.number_count", ScopeGlobal, dynamic, 0, 128, 1)
+	intVar("validate_password.special_char_count", ScopeGlobal, dynamic, 0, 128, 1)
+	intVar("default_password_lifetime", ScopeGlobal, dynamic, 0, 65535, 0)
+	intVar("password_history", ScopeGlobal, dynamic, 0, 4294967295, 0)
+	intVar("password_reuse_interval", ScopeGlobal, dynamic, 0, 4294967295, 0)
+	intVar("connection_control_failed_connections_threshold", ScopeGlobal, dynamic, 0, 4294967295, 3)
+	intVar("connection_control_max_connection_delay", ScopeGlobal, dynamic, 0, 2147483647, 0)
+	boolVar("validnode_checking", ScopeGlobal, dynamic, int64(0))
+	stringVar("invited_nodes", ScopeGlobal, dynamic, "*")
+	intVar("profiling_history_size", ScopeBoth, dynamic, 0, 100, 15)
+
+	stringVar("optimizer_switch", ScopeBoth, dynamic,
+		"index_merge=on,index_merge_union=on,index_merge_sort_union=on,"+
+			"index_merge_intersection=on,engine_condition_pushdown=on,index_condition_pushdown=on,"+
+			"mrr=on,mrr_cost_based=on,block_nested_loop=on,batched_key_access=off,materialization=on,"+
+			"semijoin=on,loosescan=on,firstmatch=on,duplicateweedout=on,"+
+			"subquery_materialization_cost_based=on,use_index_extensions=on,"+
+			"condition_fanout_filter=on,derived_merge=on,use_invisible_indexes=off,skip_scan=on,"+
+			"hash_join=on,subquery_to_derived=off,prefer_ordering_index=on,hypergraph_optimizer=off,"+
+			"derived_condition_pushdown=on,hash_set_operations=on")
+	stringVar("mo_table_stats.force_update", ScopeSession, dynamic, "")
+	stringVar("mo_table_stats.use_old_impl", ScopeSession, dynamic, "")
+	stringVar("mo_table_stats.reset_update_time", ScopeSession, dynamic, "")
+
+	intVar("agg_spill_mem", ScopeBoth, dynamic, 0, common.TiB, 0)
+
+	// The build tag determines the default. Sessions can override it for
+	// vector operations via SET gpu_mode.
+	boolVar("gpu_mode", ScopeSession, dynamic, gpumode.GpuModeDefaultInt8())
+
+	intVar("join_spill_mem", ScopeBoth, dynamic, 0, common.TiB, 0)
+	intVar("sort_spill_mem", ScopeBoth, dynamic, 0, common.TiB, 0)
+	intVar("max_dop", ScopeBoth, dynamic, 0, math.MaxInt32, 0)
+	stringVar("sidecar_url", ScopeBoth, dynamic, "")
+
+	register("innodb_lock_wait_timeout", defs["lock_wait_timeout"])
+	return defs
 }
 
 func updateTimeZone(ctx context.Context, sess *Session, sv *SystemVariables, name string, val interface{}) error {
