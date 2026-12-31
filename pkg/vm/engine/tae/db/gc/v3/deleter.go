@@ -16,6 +16,7 @@ package gc
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -95,6 +96,17 @@ func (g *Deleter) DeleteMany(
 	paths []string,
 ) (err error) {
 	beforeCnt := len(g.toDeletePaths)
+	if beforeCnt > 0 {
+		// A run that repeats a failed one also has the files that are left of it.
+		pending := make(map[string]struct{}, beforeCnt)
+		for _, path := range g.toDeletePaths {
+			pending[path] = struct{}{}
+		}
+		paths = slices.DeleteFunc(slices.Clone(paths), func(path string) bool {
+			_, ok := pending[path]
+			return ok
+		})
+	}
 	g.toDeletePaths = append(g.toDeletePaths, paths...)
 
 	if len(g.toDeletePaths) == 0 {

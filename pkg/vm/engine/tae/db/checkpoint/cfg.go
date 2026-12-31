@@ -42,6 +42,9 @@ type CheckpointCfg struct {
 	// exception: force global checkpoint ignore min count
 	GlobalMinCount int64
 
+	// a global checkpoint is made after this time, also with fewer incremental ones
+	GlobalMaxInterval time.Duration
+
 	// history duration to keep for a global checkpoint
 	GlobalHistoryDuration time.Duration
 
@@ -65,6 +68,9 @@ func (cfg *CheckpointCfg) FillDefaults() {
 	}
 	if cfg.GlobalMinCount <= 0 {
 		cfg.GlobalMinCount = 40
+	}
+	if cfg.GlobalMaxInterval <= 0 {
+		cfg.GlobalMaxInterval = 30 * time.Minute
 	}
 	if cfg.GlobalHistoryDuration < 0 {
 		cfg.GlobalHistoryDuration = 0
