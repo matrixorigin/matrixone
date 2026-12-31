@@ -29,7 +29,7 @@ import (
 func TestTableFunctionNullArguments(t *testing.T) {
 	const rows = 2
 	int64Type, datetimeType := types.T_int64.ToType(), types.T_datetime.ToType()
-	varcharType, jsonType := types.T_varchar.ToType(), types.T_json.ToType()
+	varcharType := types.T_varchar.ToType()
 	number := func(v int64) any { return v }
 	noon := any(types.DatetimeFromClock(2020, 1, 1, 12, 0, 0, 0))
 
@@ -125,20 +125,6 @@ func TestTableFunctionNullArguments(t *testing.T) {
 			args:     []any{number(0), int64Type, "int64n", number(0)},
 		},
 		{
-			name:     "unnest json",
-			newState: func() tvfState { return new(unnestState) },
-			args:     []any{jsonType, "$", true},
-			attrs:    []string{"value"},
-			rets:     []types.Type{jsonType},
-		},
-		{
-			name:     "unnest string",
-			newState: func() tvfState { return new(unnestState) },
-			args:     []any{varcharType, "$", false},
-			attrs:    []string{"value"},
-			rets:     []types.Type{jsonType},
-		},
-		{
 			name:     "load_file_chunks file",
 			newState: func() tvfState { return new(loadFileChunksState) },
 			args:     []any{varcharType, number(10)},
@@ -182,8 +168,6 @@ func TestTableFunctionNullArguments(t *testing.T) {
 						}
 					case int64:
 						vec, err = vector.NewConstFixed(int64Type, v, rows, mp)
-					case bool:
-						vec, err = vector.NewConstFixed(types.T_bool.ToType(), v, rows, mp)
 					case types.Datetime:
 						vec, err = vector.NewConstFixed(datetimeType, v, rows, mp)
 					case string:

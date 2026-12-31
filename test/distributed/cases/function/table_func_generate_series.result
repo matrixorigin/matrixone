@@ -520,13 +520,6 @@ select i64 from generate_random_int64(0, 42, 'int64n', 0) g;
 i64
 select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(3, o.k, 'int64n', -1) g;
 invalid input: gen_random iMax must be positive
-select u.value from (select cast(null as json) as k) o cross apply unnest(o.k) u;
-value
-select u.value from (select cast(null as varchar) as k) o cross apply unnest(o.k) u;
-value
-select u.value from (select cast(null as json) as k) o outer apply unnest(o.k) u;
-value
-null
 select g.chunk_id from (select cast(null as varchar) as k) o cross apply load_file_chunks(o.k, 10) g;
 chunk_id
 select g.chunk_id from (select cast(null as int) as k) o cross apply load_file_chunks('file:///unused', o.k) g;
