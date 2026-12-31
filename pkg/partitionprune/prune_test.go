@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 
@@ -50,6 +51,7 @@ func TestPrunePartitionByExpr(t *testing.T) {
 	defer proc.Free()
 
 	bat := batch.NewWithSize(2)
+	defer bat.Clean(mp)
 	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
 	bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
 
@@ -86,6 +88,7 @@ func TestPrunePartitionByExpr(t *testing.T) {
 
 		result, err := PrunePartitionByExpr(proc, bat, partition, -1)
 		require.NoError(t, err)
+		defer result.Clean(mp)
 		require.Equal(t, 1, result.RowCount())
 	})
 }
@@ -108,6 +111,7 @@ func TestPrune(t *testing.T) {
 	defer proc.Free()
 
 	bat := batch.NewWithSize(2)
+	defer bat.Clean(mp)
 	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
 	bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
 
@@ -159,6 +163,7 @@ func TestPrune(t *testing.T) {
 
 		result, err := Prune(proc, bat, metadata, -1)
 		require.NoError(t, err)
+		defer result.Close()
 		require.Equal(t, 2, batchCount(result))
 	})
 
@@ -183,6 +188,7 @@ func TestPrune(t *testing.T) {
 		_, err := Prune(proc, bat, metadata, -1)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "Table has no partition for value from column_list")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
 	})
 }
 
@@ -345,4 +351,95 @@ func TestRemapPartitionColumnsPreservesCatalogPredicate(t *testing.T) {
 	require.Equal(t, int32(0), predicate.GetF().Args[1].GetCol().ColPos)
 	_, err = RemapPartitionColumns(t.Context(), meta, map[int32]int32{2: 2})
 	require.ErrorContains(t, err, "missing partition routing column")
+}
+
+func TestValidatePartitionInput(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	proc := process.NewTopProcess(context.Background(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	defer proc.Free()
+	b := batch.NewWithSize(1)
+	b.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	defer b.Clean(mp)
+	for _, v := range []int64{0, 1, 3} {
+		require.NoError(t, vector.AppendFixed(b.Vecs[0], v, v == 0, mp))
+	}
+	b.SetRowCount(3)
+	two := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}}}
+	left := partition.Partition{Expr: bindPartitionTestExpr(t, "<", partitionTestColumn(0), two)}
+	right := partition.Partition{Expr: bindPartitionTestExpr(t, ">=", partitionTestColumn(0), two)}
+	// The writer routes NULL to the first range. A SQL OR of the two
+	// predicates would produce UNKNOWN instead.
+	before := mp.CurrNB()
+	meta := &partition.PartitionMetadata{Method: partition.PartitionMethod_Range, Partitions: []partition.Partition{left, right}}
+	require.NoError(t, Validate(proc, b, meta))
+	meta.Partitions = []partition.Partition{left}
+	require.ErrorContains(t, Validate(proc, b, meta), "no partition")
+	meta.Partitions = []partition.Partition{right, right, left}
+	require.ErrorContains(t, Validate(proc, b, meta), "multiple partitions")
+	// For HASH, matching the first destination is optional.
+	meta.Method = partition.PartitionMethod_Hash
+	require.NoError(t, Validate(proc, b, meta))
+	meta.Partitions = nil
+	require.ErrorContains(t, Validate(proc, b, meta), "missing partition predicates")
+	require.Equal(t, before, mp.CurrNB())
+	require.Equal(t, 3, b.RowCount())
+}
+
+func TestPruneOwnsSplits(t *testing.T) {
+	mp, err := mpool.NewMPool("partition splits", 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	proc := process.NewTopProcess(t.Context(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	defer proc.Free()
+
+	// Keep the source outside the bounded destination pool so we can force a
+	// copy failure after one complete partition and one partial row.
+	src := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(src)
+	b := batch.NewWithSize(2)
+	defer b.Clean(src)
+	b.Vecs[0] = vector.NewVec(types.T_int64.ToType(), src)
+	b.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), src)
+	for _, i := range []int64{1, 2} {
+		require.NoError(t, vector.AppendFixed(b.Vecs[0], i, false, src))
+		require.NoError(t, vector.AppendBytes(b.Vecs[1], []byte("a variable length payload"), false, src))
+	}
+	b.SetRowCount(2)
+	two := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}}}
+	left := partition.Partition{Expr: bindPartitionTestExpr(t, "<", partitionTestColumn(0), two)}
+	right := partition.Partition{Expr: bindPartitionTestExpr(t, ">=", partitionTestColumn(0), two)}
+	meta := partition.PartitionMetadata{Partitions: []partition.Partition{left, right}}
+	before := mp.CurrNB()
+	for range 3 {
+		result, err := Prune(proc, b, meta, -1)
+		require.NoError(t, err)
+		require.Greater(t, mp.CurrNB(), before)
+		// Both writer phases borrow the same data. Stopping early in the
+		// second pass must also free partitions it did not visit.
+		require.Equal(t, 2, batchCount(result))
+		visits := 0
+		result.Iter(func(_ partition.Partition, split *batch.Batch) bool {
+			visits++
+			require.Equal(t, "a variable length payload", split.Vecs[1].GetStringAt(0))
+			return false
+		})
+		require.Equal(t, 1, visits)
+		result.Close()
+		require.True(t, result.Empty())
+		result.Close()
+		require.Equal(t, before, mp.CurrNB())
+		require.Equal(t, "a variable length payload", b.Vecs[1].GetStringAt(1))
+	}
+
+	_, err = Prune(proc, b, partition.PartitionMetadata{Partitions: []partition.Partition{left}}, -1)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+	require.Equal(t, before, mp.CurrNB())
+
+	require.NoError(t, vector.AppendFixed(b.Vecs[0], int64(3), false, src))
+	require.NoError(t, vector.AppendBytes(b.Vecs[1], make([]byte, 2<<20), false, src))
+	b.SetRowCount(3)
+	_, err = Prune(proc, b, meta, -1)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity), err)
+	require.Equal(t, before, mp.CurrNB())
+	require.Len(t, b.Vecs[1].GetBytesAt(2), 2<<20)
 }

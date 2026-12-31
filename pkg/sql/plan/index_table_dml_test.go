@@ -476,7 +476,7 @@ func TestBindReplaceWithUniqueSecondaryIndex(t *testing.T) {
 	require.NoError(t, err)
 
 	rootID, err := builder.appendDedupAndMultiUpdateNodesForBindReplace(
-		bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, nil, nil,
+		bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, nil, replaceForeignKeys{},
 	)
 	require.NoError(t, err)
 	require.NotZero(t, rootID)
@@ -512,7 +512,7 @@ func TestBindReplaceWithCompositeUniqueIndex(t *testing.T) {
 	require.NoError(t, err)
 
 	rootID, err := builder.appendDedupAndMultiUpdateNodesForBindReplace(
-		bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, nil, nil,
+		bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, nil, replaceForeignKeys{},
 	)
 	require.NoError(t, err)
 	require.NotZero(t, rootID)
@@ -549,7 +549,7 @@ func TestBindReplaceSkipsUniqueIndexForStaticNull(t *testing.T) {
 	require.True(t, skipUniqueIdx[0], "unique index should be skipped when a UK part is static NULL")
 
 	rootID, err := builder.appendDedupAndMultiUpdateNodesForBindReplace(
-		bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, getIrregularIndexes(tableDef), nil,
+		bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, getIrregularIndexes(tableDef), replaceForeignKeys{},
 	)
 	require.NoError(t, err)
 	require.NotZero(t, rootID)
@@ -611,7 +611,7 @@ func TestBindReplaceSkipsCompositeUniqueIndexForAnyStaticNull(t *testing.T) {
 			require.Equal(t, tt.wantSkip, skipUniqueIdx[0])
 
 			rootID, err := builder.appendDedupAndMultiUpdateNodesForBindReplace(
-				bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, getIrregularIndexes(tableDef), nil,
+				bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, getIrregularIndexes(tableDef), replaceForeignKeys{},
 			)
 			require.NoError(t, err)
 			require.NotZero(t, rootID)
