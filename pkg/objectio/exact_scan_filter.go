@@ -689,7 +689,9 @@ func andExactDict[T, C exactOrdered](v *vector.Vector, ps []ExactScanPredicate, 
 			pass[c] &= uint8(b2u(exactCompare(C(value), bound, p.Op)))
 		}
 	}
-	codes := v.DictCodes()[:n]
+	// The scalar loop handles every word left by the platform kernel.
+	words, codes := andExactDictPrefix(words, v.DictCodes()[:n], &pass, len(values))
+	n = len(codes)
 	for w, word := range words {
 		if word == 0 {
 			continue

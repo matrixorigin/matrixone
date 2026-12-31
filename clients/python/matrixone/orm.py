@@ -1809,11 +1809,11 @@ class BaseMatrixOneQuery:
                 clauses.append(self._compile(predicate, predicate=True))
         return clauses
 
-    @statement_compilation
     def _build_sql(self) -> tuple[str, List[Any]]:
         """Build SQL in the final read scope without changing the original query."""
         return self._select_scope()._render_select()
 
+    @statement_compilation
     def _render_select(self):
         from .sql_builder import MatrixOneSQLBuilder
 
@@ -2147,12 +2147,13 @@ class MatrixOneQuery(BaseMatrixOneQuery):
         super().__init__(model_class, client, transaction_wrapper, snapshot)
 
     def all(self) -> List:
-        sql, params = self._build_sql()
-        statement = self._session_statement(sql, params)
+        query = self._select_scope()
+        sql, params = query._render_select()
+        statement = query._session_statement(sql, params)
         if statement is not None:
-            result = self.transaction_wrapper.execute(statement)
-            return result.all() if self._projection.has_entities else result.scalars().all()
-        return self._materialize(self._execute(sql, params))
+            result = query.transaction_wrapper.execute(statement)
+            return result.all() if query._projection.has_entities else result.scalars().all()
+        return query._materialize(query._execute(sql, params))
 
     def first(self) -> Optional:
         """Execute query and return first result - SQLAlchemy style"""
@@ -2281,8 +2282,8 @@ class MatrixOneQuery(BaseMatrixOneQuery):
         if self._projection.has_entities:
             row = self.first()
             return None if row is None else row[0]
-        query = _first_query(self)
-        sql, params = query._build_sql()
+        query = _first_query(self)._select_scope()
+        sql, params = query._render_select()
         result = query._execute(sql, params)
         return query._scalar_from_result(result)
 
