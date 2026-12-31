@@ -2,9 +2,26 @@
 
 A CN can continue serving an existing SELECT after HAKeeper stops routing
 requests to it. Before reclaiming a global checkpoint, the TN asks both
-listed CNs and retained CN processes for their oldest active snapshot. A
-snapshot at or before the checkpoint end defers GC. A missing response or a
-different process generation at the same address also prevents reclamation.
+listed CNs and retained CN processes about their active snapshots.
+
+Automatic GC protects object versions whose lifetime overlaps a reported
+reader snapshot. An idle transaction can retain the versions visible at
+its snapshot while GC reclaims versions created and retired later. After
+the reader ends, a subsequent eligible global checkpoint can reclaim
+the retained versions. A statement keeps its authorization snapshot
+between independent reads, even when it has no open transaction. The
+manual command still uses the minimum, including live admissions.
+
+A missing response, a different process generation at the same address
+or a CN that has yet to apply the checkpoint end prevents reclamation.
+An incomplete snapshot report also defers the pass, even if its minimum
+is empty or newer than the checkpoint. Upgrade CNs before the TN. Wait
+for old generations to drain before expecting automatic GC to resume.
+Incomplete reports can also occur when a CN has over 4,096 old
+snapshot points, when the TN receives over 65,536 points, or when a
+statement has advanced too many times to account for every old view.
+Look for GC-deferred-incomplete-reader-snapshots and check old transactions
+before investigating missing generations.
 
 ## Diagnose a stalled checkpoint
 
