@@ -94,12 +94,13 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
             return await execute_flushed()
 
     async def all(self) -> List:
-        sql, params = self._build_sql()
-        statement = self._session_statement(sql, params)
+        query = self._select_scope()
+        sql, params = query._render_select()
+        statement = query._session_statement(sql, params)
         if statement is not None:
-            result = await self.transaction_wrapper.execute(statement)
-            return result.all() if self._projection.has_entities else result.scalars().all()
-        return self._materialize(await self._execute(sql, params))
+            result = await query.transaction_wrapper.execute(statement)
+            return result.all() if query._projection.has_entities else result.scalars().all()
+        return query._materialize(await query._execute(sql, params))
 
     async def first(self) -> Optional:
         """Execute query and return first result - SQLAlchemy style"""
@@ -111,8 +112,8 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
         if self._projection.has_entities:
             row = await self.first()
             return None if row is None else row[0]
-        query = _first_query(self)
-        sql, params = query._build_sql()
+        query = _first_query(self)._select_scope()
+        sql, params = query._render_select()
         result = await query._execute(sql, params)
         return query._scalar_from_result(result)
 
