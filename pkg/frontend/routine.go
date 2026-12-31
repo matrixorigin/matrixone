@@ -429,6 +429,11 @@ func (rt *Routine) handleRequest(req *Request) error {
 		}
 	}
 
+	if err == nil && execCtx.releaseConnection {
+		// Hand off to the same connection owner as COM_QUIT after successful
+		// response accounting and before the read loop admits another request.
+		return moerr.GetMysqlClientQuit()
+	}
 	return err
 }
 

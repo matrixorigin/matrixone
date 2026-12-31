@@ -778,3 +778,25 @@ func TestLocalFSCreateVisibleAfterDirectorySyncFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoveLocalFiles(t *testing.T) {
+	root := t.TempDir()
+	names := []string{"a/1", "a/2", "b/1", "b/full/1"}
+	files := make([]string, 0, len(names))
+	for _, name := range names {
+		file := filepath.Join(root, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0755))
+		require.NoError(t, os.WriteFile(file, []byte("x"), 0644))
+		files = append(files, file)
+	}
+	require.NoError(t, removeLocalFiles())
+	require.NoError(t, removeLocalFiles(filepath.Join(root, "missing/1"), files[0], files[0]))
+	require.NoFileExists(t, files[0])
+
+	// The files after one that cannot be removed are removed, too.
+	err := removeLocalFiles(filepath.Dir(files[3]), files[1], files[2])
+	require.ErrorContains(t, err, "full")
+	require.NoFileExists(t, files[1])
+	require.NoFileExists(t, files[2])
+	require.FileExists(t, files[3])
+}

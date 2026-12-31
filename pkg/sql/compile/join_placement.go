@@ -234,8 +234,7 @@ func (c *Compile) coordinatorWindowShuffle(node *plan.Node, probe, build []*Scop
 	return worker, ok && int(node.Stats.Dop) <= worker.Mcpu
 }
 
-// Selection must check the same attachment that lowering will use. Only
-// ordinary movable builds may fall back to the first probe on another CN.
+// Selection checks the same direct attachment that lowering will use.
 func colocatedProbe(probes []*Scope, build *Scope) *Scope {
 	for _, probe := range probes {
 		if sameExecutionNode(probe.NodeInfo, build.NodeInfo) {
@@ -268,4 +267,58 @@ func (c *Compile) colocateBroadcastJoinInputs(probe, build []*Scope, hasLocalInp
 		build = []*Scope{c.newMergeScope(build)}
 	}
 	return probe, build
+}
+
+// Choose a home for Dispatch before its producer counts and receiver routes
+// are wired. A Merge executes with its parent, so the owner must be a probe on
+// the chosen CN or the coordinator's producer region.
+func (c *Compile) multiProbeBroadcastBuild(probes, inputs []*Scope, skipMergeSmallBatches bool) (anchor, source *Scope) {
+	coordinator := toEngineNode(c.currentCNWorker())
+	keepOnCoordinator := false
+	for _, input := range inputs {
+		if input.Magic != Remote || input.NodeInfo.Addr == "" ||
+			input.ipAddrMatch(c.addr) && (len(input.PreScopes) > 0 || input.IsTbFunc && input.NodeInfo.Mcpu > 1) {
+			// A coordinator-local pipeline or its existing receivers must
+			// stay on the process that owns them.
+			keepOnCoordinator = true
+		}
+		if input.NodeInfo.Addr == "" {
+			input.NodeInfo.Addr = c.addr
+		}
+	}
+	for _, probe := range probes {
+		if probe.NodeInfo.Addr == "" {
+			probe.NodeInfo.Addr = c.addr
+		}
+	}
+
+	for _, probe := range probes {
+		if probe.ipAddrMatch(c.addr) {
+			anchor = probe
+			break
+		}
+	}
+	if len(inputs) == 1 && inputs[0].NodeInfo.Mcpu == 1 {
+		source = inputs[0]
+		if owner := colocatedProbe(probes, source); owner != nil {
+			return owner, source
+		}
+		if keepOnCoordinator && source.ipAddrMatch(c.addr) {
+			return nil, source
+		}
+	}
+
+	owner := coordinator
+	if anchor == nil && !keepOnCoordinator {
+		anchor = probes[0]
+		owner = anchor.NodeInfo
+	}
+	inputs = c.mergeShuffleScopesIfNeeded(inputs, false)
+	source = c.newMergeScopeOnNode(inputs, owner)
+	// Build reads the entire input, so collecting small batches cannot
+	// delay output rows.
+	if !skipMergeSmallBatches {
+		mergeSmallInputBatches(source)
+	}
+	return anchor, source
 }

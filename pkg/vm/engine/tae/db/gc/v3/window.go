@@ -170,7 +170,8 @@ func (w *GCWindow) MakeFilesReader(
 
 // ExecuteGlobalCheckpointBasedGC is to remove objectentry that can be deleted from GCWindow
 // it will refresh the files in GCWindow with the files that can not be GC'ed
-// it will return the files that could be GC'ed
+// it will return the files that could be GC'ed, after deleteFiles has deleted them.
+// If that fails, the window does not change.
 func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	ctx context.Context,
 	gCkp *checkpoint.CheckpointEntry,
@@ -184,6 +185,7 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	probility float64,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
+	deleteFiles func([]string) error,
 ) (filesToGC []string, metaFile string, err error) {
 	w.cleanupID = uuid.New().String()
 	defer func() {
@@ -224,11 +226,12 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	vecToGC, filesNotGC := job.Result()
 	defer vecToGC.Free(w.mp)
 	var bf *bloomfilter.BloomFilter
-	if metaFile, err = w.writeMetaForRemainings(
-		ctx, filesNotGC,
-	); err != nil {
-		return nil, "", err
-	}
+	previous := w.files
+	defer func() {
+		if err != nil {
+			w.files = previous
+		}
+	}()
 	w.files = filesNotGC
 	sourcer = w.MakeFilesReader(ctx, fs)
 	defer sourcer.Close()
@@ -264,6 +267,16 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	filesToGC = make([]string, 0, len(filesToGCSet))
 	for file := range filesToGCSet {
 		filesToGC = append(filesToGC, file)
+	}
+	// The metadata replaces the last one, which still lists these files. If it was
+	// written first, nothing would find the files again after a restart.
+	if deleteFiles != nil {
+		if err = deleteFiles(filesToGC); err != nil {
+			return nil, "", err
+		}
+	}
+	if metaFile, err = w.writeMetaForRemainings(ctx, filesNotGC); err != nil {
+		return nil, "", err
 	}
 	return filesToGC, metaFile, nil
 }

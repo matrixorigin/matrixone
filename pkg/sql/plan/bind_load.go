@@ -203,17 +203,13 @@ func (builder *QueryBuilder) bindExternalScan(
 	if len(tbColToDataCol) == 0 {
 		// Without a column list the file fields map to the writable columns in
 		// order. The external reader emits one vector per non-hidden scan
-		// column, so a stored generated column left in the scan table would
-		// take an output slot and shift every later field (#31737).
-		dropLoadScanGeneratedColumns(tableDef)
-		idx := 0
-		for _, col := range tableDef.Cols {
-			if !col.Hidden && col.GeneratedCol == nil {
-				tbColToDataCol[col.Name] = int32(len(insertColToExpr))
-
-				insertColToExpr[col.Name] = GetColExpr(loadTimeInputType(stmt.Param.Format, col.Typ), externalScanTag, int32(idx))
-				idx++
-			}
+		// column, so hidden columns (which can precede instant-added columns)
+		// and stored generated columns must not remain in the scan table copy
+		// where they would shift output slots or field indices (#31737, #33035).
+		dropLoadScanNonInputColumns(tableDef)
+		for i, col := range tableDef.Cols {
+			tbColToDataCol[col.Name] = int32(i)
+			insertColToExpr[col.Name] = GetColExpr(loadTimeInputType(stmt.Param.Format, col.Typ), externalScanTag, int32(i))
 		}
 	}
 	setExpressions, err := builder.bindLoadUserVariableAssignments(
@@ -273,13 +269,13 @@ func (builder *QueryBuilder) bindExternalScan(
 	return lastNodeId, insertColToExpr, nil
 }
 
-// dropLoadScanGeneratedColumns removes generated columns from the LOAD scan
-// table copy. Their values are computed by the insert pipeline from the
-// target table definition, never read from the file.
-func dropLoadScanGeneratedColumns(tableDef *plan.TableDef) {
+// dropLoadScanNonInputColumns removes hidden and generated columns from the
+// LOAD scan table copy. Both are synthesized by the insert pipeline rather than
+// read from the input file.
+func dropLoadScanNonInputColumns(tableDef *plan.TableDef) {
 	cols := make([]*ColDef, 0, len(tableDef.Cols))
 	for _, col := range tableDef.Cols {
-		if col.GeneratedCol == nil {
+		if !col.Hidden && col.GeneratedCol == nil {
 			cols = append(cols, col)
 		}
 	}
