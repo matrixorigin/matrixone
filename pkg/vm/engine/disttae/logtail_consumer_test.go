@@ -29,6 +29,8 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/buffer"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
@@ -42,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	log "github.com/matrixorigin/matrixone/pkg/pb/logservice"
@@ -1885,6 +1888,35 @@ func TestWaitCanServeTableSnapshotUsesInitialCaptureWithoutRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Same(t, initial, ps)
+}
+
+func TestSubscriptionLogObservationTime(t *testing.T) {
+	cfg := logutil.GetDefaultConfig()
+	cfg.DisableLog = true
+	restore := logutil.SetupMOLoggerForTest(&cfg)
+	t.Cleanup(func() { require.True(t, restore()) })
+
+	service := t.Name()
+	s := &subscribedTable{eng: &Engine{service: service}, m: make(map[uint64]*subEntry)}
+	report := logutil.GetReportZapFunc()
+	t.Cleanup(func() { logutil.SetLogReporter(&logutil.TraceReporter{ReportZap: report}) })
+	var received atomic.Int64
+	logutil.SetLogReporter(&logutil.TraceReporter{
+		ReportZap: func(enc zapcore.Encoder, entry zapcore.Entry, fields []zapcore.Field) (*buffer.Buffer, error) {
+			if entry.Message == "logtail.consumer.set.table.sub.rsp.received" {
+				for _, field := range fields {
+					if field.Key == "service" && field.String == service && s.rw.TryLock() {
+						s.rw.Unlock()
+						received.Store(entry.Time.UnixNano())
+					}
+				}
+			}
+			return report(enc, entry, fields)
+		},
+	})
+	s.setTableSubRspReceived(10, 42)
+	require.NotZero(t, received.Load(), "the sink must run outside the subscription lock")
+	require.Equal(t, s.m[42].lastTs.Load(), received.Load())
 }
 
 func TestToSubscribeTableReturnsCoupledPendingSnapshot(t *testing.T) {

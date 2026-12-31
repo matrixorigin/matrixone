@@ -27,6 +27,7 @@ import (
 
 	"github.com/fagongzi/goetty/v2"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -689,20 +690,6 @@ func canServeTableSnapshotWithPending(
 	return true, false
 }
 
-func (c *PushClient) skipSubIfSubscribed(
-	ctx context.Context,
-	acctId uint64,
-	tableID uint64,
-	dbID uint64,
-) (bool, *logtailreplay.PartitionState, bool) {
-
-	//if table has been subscribed, return quickly.
-	if ps, ok, _, pending := c.isSubscribedWithPending(ctx, acctId, dbID, tableID); ok {
-		return true, ps, pending
-	}
-	return false, nil, false
-}
-
 func (c *PushClient) toSubscribeTable(
 	ctx context.Context,
 	accId uint64,
@@ -711,31 +698,20 @@ func (c *PushClient) toSubscribeTable(
 	dbID uint64,
 	dbName string,
 	pendingOut ...*bool,
-) (ps *logtailreplay.PartitionState, err error) {
+) (*logtailreplay.PartitionState, error) {
+	if injected, _ := objectio.LogCNSubscribeTableFailInjected(dbName, tableName); injected {
+		return nil, moerr.NewInternalErrorNoCtx("injected subscribe table err")
+	}
+
 	var pending *bool
 	if len(pendingOut) > 0 {
 		pending = pendingOut[0]
 	}
-
-	var (
-		skip           bool
-		state          SubscribeState
-		injected       bool
-		initialPending bool
-	)
-
-	if injected, _ = objectio.LogCNSubscribeTableFailInjected(
-		dbName, tableName,
-	); injected {
-		return nil,
-			moerr.NewInternalErrorNoCtx("injected subscribe table err")
-	}
-
-	if skip, ps, initialPending = c.skipSubIfSubscribed(ctx, accId, tableID, dbID); skip {
+	if snap := c.readSubscription(ctx, accId, dbID, tableID); snap.ps != nil {
 		if pending != nil {
-			*pending = initialPending
+			*pending = snap.pending
 		}
-		return ps, nil
+		return snap.ps, nil
 	}
 	state, attempt, err := c.toSubIfUnsubscribedAttempt(ctx, dbID, tableID)
 	if err != nil {
@@ -787,18 +763,19 @@ func (c *PushClient) toSubscribeTable(
 			}
 
 		case Subscribed:
-			//if table has been subscribed, return the ps.
-			ps, _, state, initialPending = c.isSubscribedWithPending(ctx, accId, dbID, tableID)
-			if ps != nil {
-				if pending != nil {
-					*pending = initialPending
-				}
-				if entry := logutil.GetGlobalLogger().Check(zap.InfoLevel, logTag+"-subscribe-ok"); entry != nil {
-					entry.Write(zap.Uint64("table-id", tableID), zap.String("table-name", tableName),
-						zap.Uint64("db-id", dbID), zap.String("ps", fmt.Sprintf("%p", ps)))
-				}
-				return
+			snap := c.readSubscription(ctx, accId, dbID, tableID)
+			if snap.ps == nil {
+				state = snap.state
+				continue
 			}
+			if pending != nil {
+				*pending = snap.pending
+			}
+			if entry := subscriptionLog(snap.observedNS, logTag+"-subscribe-ok"); entry != nil {
+				entry.Write(zap.Uint64("table-id", tableID), zap.String("table-name", tableName),
+					zap.Uint64("db-id", dbID), zap.String("ps", fmt.Sprintf("%p", snap.ps)))
+			}
+			return snap.ps, nil
 
 		case Unsubscribed:
 			// Reconnect can clear the entry between observing Subscribed and
@@ -1598,14 +1575,23 @@ func (c *PushClient) isSubscribed(
 	ctx context.Context,
 	accId, dbId, tId uint64,
 ) (*logtailreplay.PartitionState, bool, SubscribeState) {
-	ps, ok, state, _ := c.isSubscribedWithPending(ctx, accId, dbId, tId)
-	return ps, ok, state
+	snap := c.readSubscription(ctx, accId, dbId, tId)
+	return snap.ps, snap.state == Subscribed, snap.state
 }
 
-func (c *PushClient) isSubscribedWithPending(
+// Capture the pending marker before the immutable snapshot, and date the
+// observation while it still belongs to this subscription.
+type subscriptionSnapshot struct {
+	ps         *logtailreplay.PartitionState
+	state      SubscribeState
+	pending    bool
+	observedNS int64
+}
+
+func (c *PushClient) readSubscription(
 	ctx context.Context,
 	accId, dbId, tId uint64,
-) (*logtailreplay.PartitionState, bool, SubscribeState, bool) {
+) subscriptionSnapshot {
 
 	s := &c.subscribed
 
@@ -1615,15 +1601,13 @@ func (c *PushClient) isSubscribedWithPending(
 	ent, exist := s.m[tId]
 	if !exist {
 		s.rw.RUnlock()
-		return nil, false, Unsubscribed, false
+		return subscriptionSnapshot{state: Unsubscribed}
 	}
 	if ent.state != Subscribed {
 		st := ent.state
 		s.rw.RUnlock()
-		return nil, false, st, false
+		return subscriptionSnapshot{state: st}
 	}
-	// Update timestamp (with sampling) while holding the read lock to keep
-	// state consistent with the partition creation below.
 	now := time.Now().UnixNano()
 	if now-ent.lastTs.Load() > int64(time.Minute) {
 		ent.lastTs.Store(now)
@@ -1631,8 +1615,7 @@ func (c *PushClient) isSubscribedWithPending(
 	pending := ent.pendingTo.Load() != nil
 	ps := c.eng.GetOrCreateLatestPart(ctx, accId, dbId, tId).Snapshot()
 	s.rw.RUnlock()
-
-	return ps, true, Subscribed, pending
+	return subscriptionSnapshot{ps: ps, state: Subscribed, pending: pending, observedNS: now}
 }
 
 // getSubscribedSnapshotForPKCheck requires an open push-client admission gate
@@ -2010,14 +1993,26 @@ func (s *subscribedTable) clearTable(dbId, tblId uint64) {
 	delete(s.m, tblId)
 }
 
+// Timestamp the observation under the subscription lock. Checking and writing
+// the log after unlock lets other tables progress even if a sink stalls.
+func subscriptionLog(observedNS int64, msg string) *zapcore.CheckedEntry {
+	entry := logutil.GetSkip1Logger().Check(zap.InfoLevel, msg)
+	if entry != nil {
+		entry.Time = time.Unix(0, observedNS)
+	}
+	return entry
+}
+
 func (s *subscribedTable) setTableSubscribed(dbId, tblId uint64) {
 	s.rw.Lock()
 	ent := s.newEntry(dbId, tblId, Subscribed)
-	ent.lastTs.Store(time.Now().UnixNano())
+	observedNS := time.Now().UnixNano()
+	ent.lastTs.Store(observedNS)
 	s.m[tblId] = ent
 	s.rw.Unlock()
-	logutil.Info("logtail.consumer.set.table.subscribed",
-		zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
+	if entry := subscriptionLog(observedNS, "logtail.consumer.set.table.subscribed"); entry != nil {
+		entry.Write(zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
+	}
 }
 
 func (s *subscribedTable) setTableSubRspReceived(dbId, tblId uint64) {
@@ -2027,31 +2022,35 @@ func (s *subscribedTable) setTableSubRspReceived(dbId, tblId uint64) {
 		s.rw.Unlock()
 		return
 	}
+	observedNS := time.Now().UnixNano()
+	ent := previous
 	if previous != nil && previous.dbID == dbId &&
 		(previous.state == Subscribing || previous.state == SubRspReceived) {
 		// Preserve the pending attempt so cancellation marks only its entry.
-		previous.state = SubRspReceived
-		previous.lastTs.Store(time.Now().UnixNano())
+		ent.state = SubRspReceived
 	} else {
-		ent := s.newEntry(dbId, tblId, SubRspReceived)
+		ent = s.newEntry(dbId, tblId, SubRspReceived)
 		if previous != nil && previous.dbID == dbId {
 			ent.retrySubscribe = previous.retrySubscribe
 		}
-		ent.lastTs.Store(time.Now().UnixNano())
 		s.m[tblId] = ent
 	}
+	ent.lastTs.Store(observedNS)
 	s.rw.Unlock()
-	logutil.Info("logtail.consumer.set.table.sub.rsp.received",
-		zap.String("service", s.eng.service), zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
+	if entry := subscriptionLog(observedNS, "logtail.consumer.set.table.sub.rsp.received"); entry != nil {
+		entry.Write(zap.String("service", s.eng.service), zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
+	}
 }
 
 func (s *subscribedTable) setTableUnsubscribe(dbId, tblId uint64) {
 	s.rw.Lock()
 	s.eng.cleanMemoryTableWithTable(dbId, tblId)
 	delete(s.m, tblId)
+	observedNS := time.Now().UnixNano()
 	s.rw.Unlock()
-	logutil.Info("logtail.consumer.set.table.unsubscribe",
-		zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
+	if entry := subscriptionLog(observedNS, "logtail.consumer.set.table.unsubscribe"); entry != nil {
+		entry.Write(zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
+	}
 }
 
 func (s *subscribedTable) setTableUnsubscribeFromClient(dbId, tblId uint64, client *service.LogtailClient) {
@@ -2064,9 +2063,11 @@ func (s *subscribedTable) setTableUnsubscribeFromClient(dbId, tblId uint64, clie
 	}
 	s.eng.cleanMemoryTableWithTable(dbId, tblId)
 	delete(s.m, tblId)
+	observedNS := time.Now().UnixNano()
 	s.rw.Unlock()
-	logutil.Info("logtail.consumer.set.table.unsubscribe",
-		zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
+	if entry := subscriptionLog(observedNS, "logtail.consumer.set.table.unsubscribe"); entry != nil {
+		entry.Write(zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
+	}
 }
 
 // syncLogTailTimestamp is a global log tail timestamp for a cn node.
