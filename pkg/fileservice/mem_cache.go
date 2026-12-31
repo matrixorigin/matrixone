@@ -42,11 +42,11 @@ type memoryCacheBacking interface {
 }
 
 type MemCache struct {
-	reads       cacheReads
-	cache       memoryCacheBacking
-	counterSets []*perfcounter.CounterSet
-	callbacksMu [256]sync.Mutex
-	postGet     []CacheCallbackFunc
+	reads          cacheReads
+	cache          memoryCacheBacking
+	counterSets    []*perfcounter.CounterSet
+	callbackShards [256]memCacheCallbackShard
+	postGet        []CacheCallbackFunc
 
 	// allocator is dedicated to this cache. Do not use DefaultCacheDataAllocator
 	// here: that would merge unrelated FileService caches into one allocator
@@ -157,8 +157,6 @@ type memoryCacheMetricKey struct {
 	scope string
 	name  string
 }
-
-var memCacheCallbackSeed = maphash.MakeSeed()
 
 var (
 	memCachePressureMu        sync.Mutex
@@ -273,8 +271,147 @@ func recomputeMemoryCachePressureTargetLocked(now int64) (int64, int64) {
 	return percent, deadline
 }
 
-func (m *MemCache) callbacksLock(key fscache.CacheKey) *sync.Mutex {
-	return &m.callbacksMu[maphash.Comparable(memCacheCallbackSeed, key)%uint64(len(m.callbacksMu))]
+var memCacheCallbackSeed = maphash.MakeSeed()
+
+type memCacheCallbackShard struct {
+	sync.Mutex
+	active map[fscache.CacheKey]memCacheCallbackState
+}
+
+// A map entry designates one owner for this key. Only the newest replacement
+// can still be present after that owner returns. Remember its sequence, never
+// the buffer: a slow callback must not keep evicted replacements alive.
+type memCacheCallbackState struct {
+	setSeq  uint64 // zero during PostEvict
+	removed bool
+	pending uint64
+	done    chan struct{} // only for contended, eviction-only notifications
+}
+
+func (m *MemCache) callbackShard(key fscache.CacheKey) *memCacheCallbackShard {
+	return &m.callbackShards[maphash.Comparable(memCacheCallbackSeed, key)%uint64(len(m.callbackShards))]
+}
+
+func (m *MemCache) notifyPostSet(cache *s3fifo.DataCache, callbacks *CacheCallbacks, key fscache.CacheKey, value fscache.Data, seq uint64) {
+	shard := m.callbackShard(key)
+	shard.Lock()
+	if current, ok := cache.CurrentSeq(key); !ok || current != seq {
+		shard.Unlock()
+		return
+	}
+	if s, busy := shard.active[key]; busy {
+		// Never block the read publishing this value. A callback may
+		// already be waiting on that read's I/O merge generation.
+		s.pending = seq
+		shard.active[key] = s
+		shard.Unlock()
+		return
+	}
+	if shard.active == nil {
+		shard.active = make(map[fscache.CacheKey]memCacheCallbackState)
+	}
+	shard.active[key] = memCacheCallbackState{setSeq: seq}
+	shard.Unlock()
+	shard.deliver(cache, callbacks, key, value, true)
+}
+
+func (m *MemCache) notifyPostEvict(cache *s3fifo.DataCache, callbacks *CacheCallbacks, key fscache.CacheKey, value fscache.Data, seq uint64) {
+	shard := m.callbackShard(key)
+	shard.Lock()
+	for {
+		s, busy := shard.active[key]
+		if !busy {
+			break
+		}
+		if len(callbacks.PostSet) > 0 {
+			// An unannounced replacement needs no eviction. Its sequence
+			// will fail the owner's check at handoff.
+			if seq == s.setSeq {
+				s.removed = true
+				shard.active[key] = s
+			}
+			shard.Unlock()
+			return
+		}
+		// Eviction-only callbacks receive synchronous backpressure.
+		if s.done == nil {
+			s.done = make(chan struct{})
+			shard.active[key] = s
+		}
+		shard.Unlock()
+		<-s.done
+		shard.Lock()
+	}
+	if current, ok := cache.CurrentSeq(key); ok && current != seq {
+		shard.Unlock()
+		return
+	}
+	if shard.active == nil {
+		shard.active = make(map[fscache.CacheKey]memCacheCallbackState)
+	}
+	shard.active[key] = memCacheCallbackState{}
+	shard.Unlock()
+	shard.deliver(cache, callbacks, key, value, false)
+}
+
+// The initial value is borrowed from OnInsert or OnRemove. Subsequent
+// values are retained at handoff. Drain iteratively even under heavy churn.
+func (shard *memCacheCallbackShard) deliver(cache *s3fifo.DataCache, callbacks *CacheCallbacks, key fscache.CacheKey, value fscache.Data, set bool) {
+	retained := false
+	for value != nil {
+		value = shard.deliverOne(cache, callbacks, key, value, set, retained)
+		set, retained = true, true
+	}
+}
+
+func (shard *memCacheCallbackShard) deliverOne(cache *s3fifo.DataCache, callbacks *CacheCallbacks, key fscache.CacheKey, value fscache.Data, set, retained bool) (next fscache.Data) {
+	if retained {
+		defer value.Release()
+	}
+	// A callback may panic or call Goexit. Always complete the handoff,
+	// including a self-delete. A replacement has its own reference.
+	returned := false
+	defer func() {
+		next = shard.handoff(cache, callbacks, key, value)
+		if !returned && next != nil {
+			defer next.Release()
+			shard.deliver(cache, callbacks, key, next, true)
+		}
+	}()
+	fns := callbacks.PostEvict
+	if set {
+		fns = callbacks.PostSet
+	}
+	for _, fn := range fns {
+		fn(key, value)
+	}
+	returned = true
+	return nil
+}
+
+func (shard *memCacheCallbackShard) handoff(cache *s3fifo.DataCache, callbacks *CacheCallbacks, key fscache.CacheKey, value fscache.Data) (next fscache.Data) {
+	shard.Lock()
+	s := shard.active[key]
+	if s.pending != 0 {
+		if data := cache.RetainIfCurrent(key, s.pending); data != nil {
+			shard.active[key] = memCacheCallbackState{setSeq: s.pending}
+			shard.Unlock()
+			return data
+		}
+	}
+	if s.removed {
+		if _, cached := cache.CurrentSeq(key); !cached {
+			shard.active[key] = memCacheCallbackState{}
+			shard.Unlock()
+			return shard.deliverOne(cache, callbacks, key, value, false, false)
+		}
+	}
+	delete(shard.active, key)
+	if s.done != nil {
+		close(s.done)
+	}
+	shard.Unlock()
+	return nil
 }
 
 func NewMemCache(
@@ -332,17 +469,7 @@ func newMemCacheWithMetricScope(
 		if callbacks == nil || len(callbacks.PostSet) == 0 {
 			return
 		}
-		// The key's notifications are serialized and given only while this value is still
-		// the cached one, so that a later removal is never notified before it.
-		callbackLock := ret.callbacksLock(key)
-		callbackLock.Lock()
-		defer callbackLock.Unlock()
-		if currentSeq, ok := dataCache.CurrentSeq(key); !ok || currentSeq != seq {
-			return
-		}
-		for _, fn := range callbacks.PostSet {
-			fn(key, value.Data)
-		}
+		ret.notifyPostSet(dataCache, callbacks, key, value.Data, seq)
 	}
 
 	onRemove := func(key fscache.CacheKey, value s3fifo.DataValue, size int64, seq uint64, _ s3fifo.Reason) {
@@ -354,15 +481,7 @@ func newMemCacheWithMetricScope(
 		if callbacks == nil || len(callbacks.PostEvict) == 0 {
 			return
 		}
-		callbackLock := ret.callbacksLock(key)
-		callbackLock.Lock()
-		defer callbackLock.Unlock()
-		if currentSeq, ok := dataCache.CurrentSeq(key); ok && currentSeq != seq {
-			return
-		}
-		for _, fn := range callbacks.PostEvict {
-			fn(key, value.Data)
-		}
+		ret.notifyPostEvict(dataCache, callbacks, key, value.Data, seq)
 	}
 
 	dataCache = s3fifo.NewDataCache(s3fifo.DataOptions{
