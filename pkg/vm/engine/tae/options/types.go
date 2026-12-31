@@ -48,7 +48,7 @@ const (
 	DefaultGCCheckpointInterval          = time.Minute
 	DefaultOverallFlushMemControl        = common.Const1GBytes
 
-	DefaultScanGCInterval    = time.Minute * 30
+	DefaultScanGCInterval    = time.Minute * 5
 	DefaultGCTTL             = time.Hour
 	DefaultGCInMemoryTTL     = time.Hour
 	DefaultGCMergeCount      = 40

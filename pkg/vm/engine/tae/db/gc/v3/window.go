@@ -158,6 +158,7 @@ func (w *GCWindow) makeFilesReader(
 
 // ExecuteGlobalCheckpointBasedGC replaces the window with retained objects
 // and returns deletion candidates. The caller holds the cleaner mutation lock.
+// deleteFiles deletes the candidates. If it fails, the window does not change.
 func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	ctx context.Context,
 	gCkp *checkpoint.CheckpointEntry,
@@ -173,7 +174,8 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	probility float64,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
-) ([]string, string, error) {
+	deleteFiles func([]string) error,
+) (filesToGC []string, metaFile string, err error) {
 	// Record memory usage at start
 	v2.GCMemoryObjectsGauge.Set(float64(len(w.files)))
 
@@ -205,14 +207,13 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 
 	vecToGC, filesNotGC := job.Result()
 	defer vecToGC.Free(w.mp)
-	var metaFile string
-	var err error
 	var bf *bloomfilter.BloomFilter
-	if metaFile, err = w.writeMetaForRemainings(
-		ctx, filesNotGC,
-	); err != nil {
-		return nil, "", err
-	}
+	previous := w.files
+	defer func() {
+		if err != nil {
+			w.files = previous
+		}
+	}()
 	w.files = filesNotGC
 	sourcer = w.makeFilesReaderLocked(ctx, fs)
 	defer sourcer.Close()
@@ -242,9 +243,19 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 				return
 			}
 		})
-	filesToGC := make([]string, 0, len(filesToGCSet))
+	filesToGC = make([]string, 0, len(filesToGCSet))
 	for file := range filesToGCSet {
 		filesToGC = append(filesToGC, file)
+	}
+	// The metadata replaces the last one, which still lists these files. If it was
+	// written first, nothing would find the files again after a restart.
+	if deleteFiles != nil {
+		if err = deleteFiles(filesToGC); err != nil {
+			return nil, "", err
+		}
+	}
+	if metaFile, err = w.writeMetaForRemainings(ctx, filesNotGC); err != nil {
+		return nil, "", err
 	}
 	return filesToGC, metaFile, nil
 }

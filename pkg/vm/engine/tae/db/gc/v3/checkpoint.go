@@ -1195,29 +1195,9 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 		return
 	}
 
-	// Delete files after doGCAgainstGlobalCheckpointLocked
-	// TODO:Requires Physical Removal Policy
-	// Note: Data files are GC'ed normally even when backup protection is active.
-	// Only checkpoint metadata merge/delete is skipped (handled in mergeCheckpointFilesLocked).
-	if err = c.deleter.DeleteMany(
-		ctx,
-		c.TaskNameLocked(),
-		filesToGC,
-	); err != nil {
-		extraErrMsg = fmt.Sprintf("ExecDelete %v failed", filesToGC)
-		// record GC file delete errors
-		v2.GCErrorIOErrorCounter.Inc()
-		return
-	}
-
-	// Record file deletion metrics
 	if len(filesToGC) > 0 {
-		deleteStart := time.Now()
 		v2.GCDataFileDeletionCounter.Add(float64(len(filesToGC)))
 		v2.GCObjectDeletedCounter.Add(float64(len(filesToGC)))
-		// Record delete duration
-		v2.GCCheckpointDeleteDurationHistogram.Observe(time.Since(deleteStart).Seconds())
-		v2.GCSnapshotDeleteDurationHistogram.Observe(time.Since(deleteStart).Seconds())
 	}
 
 	if c.GetGCWaterMark() == nil {
@@ -1266,6 +1246,7 @@ func (c *checkpointCleaner) doGCAgainstGlobalCheckpointLocked(
 		metafile                    string
 		err                         error
 		softDuration, mergeDuration time.Duration
+		deleteDuration              time.Duration
 		extraErrMsg                 string
 		iscp                        map[uint64]types.TS
 	)
@@ -1311,6 +1292,19 @@ func (c *checkpointCleaner) doGCAgainstGlobalCheckpointLocked(
 		c.config.probility,
 		c.mp,
 		c.fs,
+		func(files []string) error {
+			deleteStart := time.Now()
+			// Data files are also deleted while a backup is protected. Only the
+			// merge of checkpoints is skipped then (mergeCheckpointFilesLocked).
+			if err := c.deleter.DeleteMany(ctx, c.TaskNameLocked(), files); err != nil {
+				v2.GCErrorIOErrorCounter.Inc()
+				return err
+			}
+			deleteDuration = time.Since(deleteStart)
+			v2.GCCheckpointDeleteDurationHistogram.Observe(deleteDuration.Seconds())
+			v2.GCSnapshotDeleteDurationHistogram.Observe(deleteDuration.Seconds())
+			return nil
+		},
 	); err != nil {
 		extraErrMsg = fmt.Sprintf("ExecuteGlobalCheckpointBasedGC %v failed", gckp.String())
 		return nil, err
@@ -1333,7 +1327,7 @@ func (c *checkpointCleaner) doGCAgainstGlobalCheckpointLocked(
 		scannedWindow.tsRange.start,
 		scannedWindow.tsRange.end,
 	))
-	softDuration = time.Since(now)
+	softDuration = time.Since(now) - deleteDuration
 	// Record GC filter duration
 	v2.GCCheckpointFilterDurationHistogram.Observe(softDuration.Seconds())
 
@@ -1487,6 +1481,7 @@ func (c *checkpointCleaner) DoCheck(ctx context.Context) error {
 		c.config.probility,
 		c.mp,
 		c.fs,
+		nil,
 	); err != nil {
 		logutil.Error(
 			"GC-EXECUTE-GC-ERROR",
@@ -1512,6 +1507,7 @@ func (c *checkpointCleaner) DoCheck(ctx context.Context) error {
 		c.config.probility,
 		c.mp,
 		c.fs,
+		nil,
 	); err != nil {
 		logutil.Error(
 			"GC-EXECUTE-GC-ERROR",
@@ -1706,9 +1702,20 @@ func (c *checkpointCleaner) Process(
 	memoryBuffer = MakeGCWindowBuffer(16 * mpool.MB)
 	defer memoryBuffer.Close(c.mp)
 
-	var tryGC bool
-	if err, tryGC = c.tryScanLocked(ctx, memoryBuffer, checker); err != nil {
-		return
+	// Scan until no checkpoint is left. If a run stopped after one batch, GC would
+	// fall behind for good when there are more new checkpoints than that per run.
+	tryGC := true
+	for {
+		before := c.GetScanWaterMark()
+		var ok bool
+		if err, ok = c.tryScanLocked(ctx, memoryBuffer, checker); err != nil {
+			return
+		}
+		tryGC = tryGC && ok
+		after := c.GetScanWaterMark()
+		if after == nil || (before != nil && after.GetEnd() == before.GetEnd()) {
+			break
+		}
 	}
 	if !tryGC {
 		return
