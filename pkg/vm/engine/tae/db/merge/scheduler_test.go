@@ -907,6 +907,16 @@ func TestLaunchPad(t *testing.T) {
 	require.Contains(t, tasks[0].note, "test1")
 	require.Contains(t, tasks[0].note, "reduce")
 
+	// A smaller gather must not retain object references from a larger one.
+	pad.Reset()
+	pad.leveledObjects[0] = append(pad.leveledObjects[0], new(objectio.ObjectStats))
+	pad.Reset()
+	for _, level := range pad.leveledObjects {
+		require.Empty(t, level)
+		for _, obj := range level[:cap(level)] {
+			require.Nil(t, obj)
+		}
+	}
 }
 
 func TestXxx(t *testing.T) {
