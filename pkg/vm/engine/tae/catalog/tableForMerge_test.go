@@ -90,3 +90,45 @@ func TestLogInputTombstoneObjectWithExistingBatches(t *testing.T) {
 		table, tombstone, ts, []*batch.Batch{bat},
 	)
 }
+
+func TestMergeIteratorsUseOneCommittedSnapshot(t *testing.T) {
+	table := MockTableEntryWithDB(MockDBEntryWithAccInfo(1, 2), 3)
+	merge := ToMergeTable(table)
+	add := func(marker byte, group ObjectListGroup, ts int64, tombstone bool) {
+		obj := makeObjectListOrderTestEntry(marker, group, ts)
+		obj.table, obj.IsTombstone = table, tombstone
+		table.AddEntryLocked(obj)
+	}
+	for _, tombstone := range []bool{false, true} {
+		add(1, ObjectListGroupNonAppendableCreate, 1, tombstone)
+		add(2, ObjectListGroupNonAppendableCreate, 2, tombstone)
+		add(3, ObjectListGroupNonAppendableCreate, 2, tombstone)
+		add(4, ObjectListGroupAppendableCreate, 3, tombstone)
+		add(5, ObjectListGroupNonAppendableCreateWithDrop, 4, tombstone)
+	}
+
+	want := []byte{3, 2, 1}
+	got := make([]byte, 0, len(want))
+	for item := range merge.IterDataItem() {
+		got = append(got, item.GetObjectStats().ObjectName().ObjectId()[0])
+		if len(got) == 1 {
+			add(6, ObjectListGroupNonAppendableCreate, 1, false)
+		}
+	}
+	require.Equal(t, want, got)
+
+	got = got[:0]
+	for item := range merge.IterTombstoneItem() {
+		got = append(got, item.GetObjectStats().ObjectName().ObjectId()[0])
+	}
+	require.Equal(t, want, got)
+
+	got = got[:0]
+	for item := range merge.IterDataItem() {
+		got = append(got, item.GetObjectStats().ObjectName().ObjectId()[0])
+		if len(got) == 3 {
+			break
+		}
+	}
+	require.Equal(t, []byte{3, 2, 6}, got)
+}
