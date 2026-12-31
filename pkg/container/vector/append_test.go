@@ -493,3 +493,76 @@ func BenchmarkAppendVarlenList(b *testing.B) {
 		}
 	}
 }
+
+func TestAppendBytesReserved(t *testing.T) {
+	typ := types.T_varchar.ToType()
+	want, mp := newAppendTestVec(t, typ)
+	out := NewFunctionResultWrapper(typ, mp)
+	t.Cleanup(out.Free)
+	long := bytes.Repeat([]byte("x"), types.VarlenaInlineSize+1)
+	values := [][]byte{{}, {0}, long[:types.VarlenaInlineSize], long, nil, []byte("ok")}
+
+	// Refill a previous result containing external descriptors in every slot.
+	require.NoError(t, out.PreExtendAndReset(len(values)))
+	got := out.GetResultVector()
+	for range values {
+		require.NoError(t, AppendBytes(got, long, false, mp))
+	}
+	require.NoError(t, out.PreExtendAndReset(len(values)))
+	require.Equal(t, cap(got.data), len(got.data))
+	require.GreaterOrEqual(t, len(got.data), len(values)*types.VarlenaSize)
+	reserved := got.Capacity()
+	for i := 0; i <= reserved; i++ {
+		value := values[i%len(values)]
+		require.NoError(t, AppendBytes(got, value, value == nil, mp))
+
+		// Build a separate descriptor and extend as in the original append.
+		var va types.Varlena
+		if value == nil {
+			require.NoError(t, appendOneFixed(want, va, true, mp))
+		} else {
+			require.NoError(t, BuildVarlenaFromByteSlice(want, &va, &value, mp))
+			require.NoError(t, appendOneOwnedVarlena(want, va, mp))
+		}
+		require.Equal(t, i+1, got.Length())
+		require.Equal(t, value == nil, got.IsNull(uint64(i)))
+	}
+	require.Greater(t, got.Capacity(), reserved)
+	// Compare all 24 bytes, including padding that is invisible to GetBytesAt.
+	require.Equal(t, want.data[:want.Length()*types.VarlenaSize], got.data[:got.Length()*types.VarlenaSize])
+	require.Equal(t, want.area, got.area)
+	expected, err := want.MarshalBinary()
+	require.NoError(t, err)
+	actual, err := got.MarshalBinary()
+	require.NoError(t, err)
+	require.Equal(t, expected, actual)
+}
+
+func TestAppendBytesReservedRollback(t *testing.T) {
+	const limit = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), limit, mpool.NoFixed)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+	v := NewVec(types.T_varchar.ToType(), mp)
+	t.Cleanup(func() { v.Free(mp) })
+	long := bytes.Repeat([]byte("z"), types.VarlenaInlineSize+1)
+	require.NoError(t, v.PreExtendWithArea(128, 2*len(long), mp))
+	require.NoError(t, AppendBytes(v, long, false, mp))
+	// The area can accept another payload, but growing the full row buffer
+	// will fail. Inline appends can still use the reserved slots.
+	filler, err := mp.Alloc(limit-int(mp.CurrNB())-1024, true)
+	require.NoError(t, err)
+	t.Cleanup(func() { mp.Free(filler) })
+	for v.Length() < v.Capacity() {
+		require.NoError(t, AppendBytes(v, []byte("x"), false, mp))
+	}
+	before := v.MakeAppendCheckpoint()
+	err = AppendBytes(v, long, false, mp)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity), "got %v", err)
+	require.Equal(t, before, v.MakeAppendCheckpoint())
+	require.Equal(t, long, v.GetArea())
+	require.Equal(t, "x", v.GetStringAt(v.Length()-1))
+}
