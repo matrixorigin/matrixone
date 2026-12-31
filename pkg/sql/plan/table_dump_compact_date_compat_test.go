@@ -20,6 +20,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -43,6 +44,40 @@ func TestTableDumpReleasedCompactDateCatalogWire(t *testing.T) {
 	mixed.Cols[2].GeneratedCol = &historical
 	require.Equal(t, function.EncodeOverloadID(function.CAST, 0), mixed.Cols[2].GeneratedCol.Expr.GetF().Func.Obj)
 	before := proto.Clone(mixed).(*planpb.TableDef)
+	t.Run("public CREATE round trip", func(t *testing.T) {
+		sql, stmt, _, _, err := ConstructCreateTableSQLWithDependencies(compiler, target, nil)
+		require.NoError(t, err)
+		stmt.Free()
+		rebuilt := tableDumpDDLCreate(t, compiler, sql)
+		require.True(t, sameTableDumpBoundExpression(target.Cols[2].GeneratedCol.Expr, rebuilt.Cols[2].GeneratedCol.Expr))
+
+		// Context-free SQL consumers and SHOW must both refuse lossy replay.
+		sql, stmt, err = ConstructCreateTableSQL(nil, mixed, nil, false, nil)
+		require.ErrorContains(t, err, "generated column d")
+		require.Empty(t, sql)
+		require.Nil(t, stmt)
+		sql, stmt, _, _, err = ConstructCreateTableSQLWithDependencies(compiler, mixed, nil)
+		require.ErrorContains(t, err, "generated column d")
+		require.Empty(t, sql)
+		require.Nil(t, stmt)
+		_, err = ConstructCreateTableSQLForDump(mixed)
+		require.NoError(t, err)
+		_, err = ConstructCreateTableSQLForSchemaHash(mixed)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(before, mixed))
+	})
+
+	t.Run("instant ADD preserves the bound expression", func(t *testing.T) {
+		stmt := mustParseStmt(t, t.Context(), "alter table t add column c int, algorithm=instant")
+		defer stmt.Free()
+		p, err := buildInstantAddColumn(stmt.(*tree.AlterTable), compiler, "tpch", mixed)
+		require.NoError(t, err)
+		updated := p.GetDdl().GetAlterTable().CopyTableDef
+		require.True(t, proto.Equal(&historical, updated.Cols[2].GeneratedCol))
+		_, _, err = ConstructCreateTableSQL(nil, updated, nil, false, nil)
+		require.ErrorContains(t, err, "generated column d")
+	})
+
 	sensitive, historicalDateCast, err := AnalyzeTableDumpWriteBindings(compiler, target)
 	require.NoError(t, err)
 	require.True(t, sensitive, "current text-to-DATE expressions need bound trees")
@@ -97,4 +132,25 @@ func TestTableDumpCompactDateAndMixedBitBindings(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, sensitive)
 	require.True(t, replay)
+}
+
+func TestTableDumpGeneratedDateCastReplay(t *testing.T) {
+	compiler := newTestCompiler(t, false)
+	for _, ddl := range []string{
+		"create table t(i int primary key, v varchar(12), d date as (v) stored)",
+		"create table t(i int primary key, v varchar(12), d date as (if(cast(v as date) is null, v, '2000-01-01')) virtual)",
+		"create table t(i int primary key, v varchar(12), d int as (year(cast(v as date))) virtual)",
+	} {
+		target := tableDumpDDLCreate(t, compiler, ddl)
+		sql, _, err := ConstructCreateTableSQL(nil, target, nil, false, nil)
+		require.NoError(t, err)
+		rebuilt := tableDumpDDLCreate(t, compiler, sql)
+		require.True(t, sameTableDumpBoundExpression(target.Cols[2].GeneratedCol.Expr, rebuilt.Cols[2].GeneratedCol.Expr), sql)
+	}
+	const ddl = "create table t(i int primary key, v varchar(12), d int as (year(cast(v as date))) virtual)"
+	legacy, _, err := RecoverTableDumpV1Bindings(compiler, tableDumpDDLCreate(t, compiler, ddl))
+	require.NoError(t, err)
+	require.NotNil(t, legacy)
+	_, _, err = ConstructCreateTableSQL(nil, legacy, nil, false, nil)
+	require.ErrorContains(t, err, "generated column d")
 }

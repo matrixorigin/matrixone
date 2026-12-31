@@ -14733,16 +14733,24 @@ func appendExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType Type) 
 	return appendTemporalIntegerCast(ctx, expr, toType, nil)
 }
 
+// Each nested view or archive expression owns its binding, even when the
+// caller uses an older generation. Only released archives lack syntax metadata.
+type dateCastBindingKey struct{}
+type dateCastBinding struct {
+	legacy     bool
+	omitSyntax bool
+}
+
 // appendSyntaxExplicitCastBeforeExpr records syntax provenance and selects a
 // persisted overload identity. Legacy text-to-DATE expressions remain CAST.0.
 func appendSyntaxExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType Type) (*Expr, error) {
 	overload := int32(0)
-	var legacyDateCast tableDumpBindingMode
+	var binding dateCastBinding
 	compactSource := types.T(toType.Id) == types.T_date && function.CompactDateCastSource(makeTypeByPlan2Expr(expr))
 	if compactSource && ctx != nil {
-		legacyDateCast, _ = ctx.Value(tableDumpCompactDateCastKey{}).(tableDumpBindingMode)
+		binding, _ = ctx.Value(dateCastBindingKey{}).(dateCastBinding)
 	}
-	if compactSource && legacyDateCast == 0 {
+	if compactSource && !binding.legacy {
 		overload = function.CompactDateCastOverload
 	} else if types.T(toType.Id) == types.T_date &&
 		(types.T(expr.Typ.Id) == types.T_date || types.T(expr.Typ.Id) == types.T_datetime) {
@@ -14757,7 +14765,7 @@ func appendSyntaxExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType 
 	if fn := cast.GetF(); fn != nil && fn.Func != nil && fn.Func.GetObjName() == "cast" {
 		// Release-era bindings predate the syntax marker. Reproduce it on
 		// the trusted rebound tree, never on the supplied archive payload.
-		fn.SyntaxExplicitCast = !(compactSource && legacyDateCast&tableDumpBindingReleasedCompactDateCast != 0)
+		fn.SyntaxExplicitCast = !(compactSource && binding.omitSyntax)
 	}
 	return cast, nil
 }

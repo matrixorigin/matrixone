@@ -75,7 +75,7 @@ type tableDumpExpressionVisitor struct {
 	hasIncompleteTemporal       bool
 	hasTimeString               bool
 	hasRadixCast                bool
-	hasDateCast                 bool
+	dateCasts                   int
 	hasDatetimeFractionalString bool
 	hasBitType                  bool
 }
@@ -85,7 +85,9 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 
 	if cast, ok := e.(*tree.CastExpr); ok {
 		if typ, ok := cast.Type.(*tree.T); ok {
-			v.hasDateCast = v.hasDateCast || defines.MysqlType(typ.InternalType.Oid) == defines.MYSQL_TYPE_DATE
+			if defines.MysqlType(typ.InternalType.Oid) == defines.MYSQL_TYPE_DATE {
+				v.dateCasts++
+			}
 			v.hasBitType = v.hasBitType || defines.MysqlType(typ.InternalType.Oid) == defines.MYSQL_TYPE_BIT
 		}
 		if typ, ok := cast.Type.(*tree.T); ok &&
@@ -380,8 +382,6 @@ type tableDumpEnumSetOrdinalBindingKey struct{}
 
 type tableDumpLegacyClockKey struct{}
 
-type tableDumpCompactDateCastKey struct{}
-
 type tableDumpPreDatetimeFractionalComparisonKey struct{}
 
 func withTableDumpEnumSetOrdinalBinding(ctx context.Context) context.Context {
@@ -633,22 +633,20 @@ func tableDumpReferencesEnumSetColumn(expr *planpb.Expr) bool {
 	return found
 }
 
-// tableDumpHasCompactDateCast identifies a resolved text-to-DATE call in a
-// persisted expression. The SQL origin alone also matches casts on numeric
-// and binary input, for which the historical DATE witness is irrelevant.
+// The SQL origin alone also matches casts on numeric and binary input,
+// for which the historical DATE witness is irrelevant.
+func isTextDateCast(node *planpb.Expr, overload int32) bool {
+	fn := node.GetF()
+	return node.Typ.Id == int32(types.T_date) && fn != nil && fn.Func != nil &&
+		fn.Func.Obj == function.EncodeOverloadID(function.CAST, overload) &&
+		fn.RoutineCall == nil && len(fn.Args) == 2 && fn.Args[0] != nil &&
+		function.CompactDateCastSource(makeTypeByPlan2Expr(fn.Args[0]))
+}
+
 func tableDumpHasCompactDateCast(expr *planpb.Expr) bool {
 	found := false
 	_ = planpb.VisitExprTree(expr, func(node *planpb.Expr) error {
-		if found || node.Typ.Id != int32(types.T_date) {
-			return nil
-		}
-		fn := node.GetF()
-		if fn == nil || fn.Func == nil || fn.RoutineCall != nil || len(fn.Args) != 2 || fn.Args[0] == nil {
-			return nil
-		}
-		id, overload := function.DecodeOverloadID(fn.Func.Obj)
-		found = id == function.CAST && (overload == 0 || overload == function.CompactDateCastOverload) &&
-			function.CompactDateCastSource(makeTypeByPlan2Expr(fn.Args[0]))
+		found = found || isTextDateCast(node, 0) || isTextDateCast(node, function.CompactDateCastOverload)
 		return nil
 	})
 	return found
@@ -702,7 +700,10 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		mode &^= tableDumpBindingLegacyBinary | tableDumpBindingV42Binary
 	}
 	dateCastEra := mode & (tableDumpBindingPreCompactDateCast | tableDumpBindingReleasedCompactDateCast)
-	bindCtx = context.WithValue(bindCtx, tableDumpCompactDateCastKey{}, dateCastEra)
+	bindCtx = context.WithValue(bindCtx, dateCastBindingKey{}, dateCastBinding{
+		legacy:     dateCastEra != 0,
+		omitSyntax: dateCastEra&tableDumpBindingReleasedCompactDateCast != 0,
+	})
 	mode &^= dateCastEra
 	if mode&(tableDumpBindingPreMixedBitInteger|tableDumpBindingReleasedMixedBitInteger) != 0 {
 		bindCtx = function.WithLegacyMixedBitIntegerBinding(bindCtx)
@@ -2052,7 +2053,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			}
 			// Defaults may already be literals after folding. Their SQL origins
 			// are the only place the cast can still be discovered.
-			hasCompactDateCast := visit.hasDateCast &&
+			hasCompactDateCast := visit.dateCasts > 0 &&
 				(item.kind == "default" || tableDumpHasCompactDateCast(item.expr) ||
 					supplied != nil && tableDumpHasCompactDateCast(want))
 			// Literal-only expressions can lose operand types during folding.

@@ -346,6 +346,75 @@ func TestStoredViewPowerBinding(t *testing.T) {
 	require.Contains(t, altered.ViewSql.View, `"power_null_on_non_finite":true`)
 }
 
+func TestStoredViewCompactDateBinding(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
+	f.compiler.tables["nation"].Cols[1].Typ.NotNullable = true
+	build := func(sql string) *Plan {
+		t.Helper()
+		f.compiler.rootSQL = sql
+		return mustPlanWithContext(t, f.compiler.GetContext(), f.compiler, sql)
+	}
+	const oldSQL = "create view old_v as select cast(n_name as date) as d, n_name from nation"
+	const newSQL = "create view new_v as select cast(n_name as date) as d, n_name from nation"
+	// Released ViewData stores SQL without a binding marker.
+	const oldData = `{"Stmt":"` + oldSQL + `","DefaultDatabase":"tpch","sql_mode":""}`
+	caller := f.compiler.GetContext()
+	f.compiler.SetContext(WithRestoredViewDefinition(caller, "tpch", "old_v", oldData, oldSQL))
+	old := build(oldSQL).GetDdl().GetCreateView().TableDef
+	f.compiler.SetContext(caller)
+	fresh := build(newSQL).GetDdl().GetCreateView().TableDef
+	f.addDefinition(t, "old_v", oldSQL).ViewSql.View = oldData
+	f.addDefinition(t, "new_v", newSQL).ViewSql.View = fresh.ViewSql.View
+
+	for _, def := range []*TableDef{old, fresh} {
+		current := def == fresh
+		require.Equal(t, !current, def.Cols[0].Typ.NotNullable)
+		require.Equal(t, current, strings.Contains(def.ViewSql.View, `"compact_date_cast":true`))
+		cols, err := DescribeViewColumns(f.compiler, def.ViewSql.View)
+		require.NoError(t, err)
+		require.Equal(t, !current, cols[0].Typ.NotNullable)
+		rebuilt, err := RegenerateViewDefinition(f.compiler, def.ViewSql.View)
+		require.NoError(t, err)
+		require.Equal(t, !current, rebuilt.TableDef.Cols[0].Typ.NotNullable)
+		require.Equal(t, current, strings.Contains(rebuilt.TableDef.ViewSql.View, `"compact_date_cast":true`))
+		require.Same(t, caller, f.compiler.GetContext())
+	}
+
+	const outerOld = "create view outer_old as select d, cast(n_name as date) as d2 from new_v"
+	const outerNew = "create view outer_new as select d, cast(n_name as date) as d2 from old_v"
+	f.addDefinition(t, "outer_old", outerOld)
+	f.addDefinition(t, "outer_new", outerNew).ViewSql.View = build(outerNew).GetDdl().GetCreateView().TableDef.ViewSql.View
+	check := func(sql string, want ...int32) {
+		t.Helper()
+		seen := make(map[int32]bool)
+		for _, node := range build(sql).GetQuery().Nodes {
+			for _, expr := range node.ProjectList {
+				require.NoError(t, planpb.VisitExprTree(expr, func(e *Expr) error {
+					if ref := e.GetF().GetFunc(); ref != nil && types.T(e.Typ.Id) == types.T_date {
+						if fid, overload := function.DecodeOverloadID(ref.Obj); fid == function.CAST {
+							seen[overload] = true
+						}
+					}
+					return nil
+				}))
+			}
+		}
+		require.Len(t, seen, len(want), sql)
+		for _, overload := range want {
+			require.Contains(t, seen, overload, sql)
+		}
+		require.Same(t, caller, f.compiler.GetContext())
+	}
+	check("select d from old_v", 0)
+	check("select d from new_v", function.CompactDateCastOverload)
+	check("select d, cast(n_name as date) from old_v", 0, function.CompactDateCastOverload)
+	check("select d, d2 from outer_old", 0, function.CompactDateCastOverload)
+	check("select d, d2 from outer_new", 0, function.CompactDateCastOverload)
+	altered := build("alter view old_v as select cast(n_name as date) as d from nation").GetDdl().GetAlterView().TableDef
+	require.False(t, altered.Cols[0].Typ.NotNullable)
+	require.Contains(t, altered.ViewSql.View, `"compact_date_cast":true`)
+}
+
 func TestStoredUsingStarAliasOrder(t *testing.T) {
 	f := newViewSchemaTestFixture(t)
 	buildAt := func(sql string, pos int) *Plan {
