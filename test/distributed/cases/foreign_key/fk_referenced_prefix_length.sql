@@ -1,0 +1,52 @@
+-- Leading complete columns may be referenced; a prefix LENGTH on any
+-- referenced part does not make that unique key an eligible replacement.
+drop database if exists fk_referenced_prefix_length;
+create database fk_referenced_prefix_length;
+use fk_referenced_prefix_length;
+create table p(id int primary key,x varchar(10),unique key fullkey(x),unique key prefixonly(x(2)));
+create table c(id int primary key,x varchar(10),constraint fk foreign key(x) references p(x) on update cascade);
+insert into p values(1,'abc');
+insert into c values(1,'abc');
+alter table p drop key fullkey;
+select unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and constraint_name='fk';
+select index_name,sub_part from information_schema.statistics where table_schema=database() and table_name='p' and column_name='x' order by index_name;
+alter table p add unique key alternate(x);
+alter table p drop key fullkey;
+select unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and constraint_name='fk';
+alter table p drop key prefixonly;
+update p set x='xyz' where id=1;
+select * from c;
+drop table c;
+drop table p;
+create table p(id int primary key,x varchar(10),unique key prefixonly(x(2)));
+create table invalid_c(id int primary key,x varchar(10),constraint fk foreign key(x) references p(x));
+show tables;
+create table c(id int primary key,x varchar(10));
+alter table c add constraint fk foreign key(x) references p(x);
+alter table c add z int first,add constraint fk foreign key(x) references p(x);
+select column_name from information_schema.columns where table_schema=database() and table_name='c' order by ordinal_position;
+select count(*) from information_schema.referential_constraints where constraint_schema=database() and table_name='c';
+drop table c;
+drop table p;
+create table p(id int primary key,x varchar(10),y varchar(10),unique key leading_full(x,y(2)));
+create table c(id int primary key,x varchar(10),constraint fk foreign key(x) references p(x));
+insert into p values(1,'abc','xyz');
+insert into c values(1,'abc');
+create table invalid_c(id int primary key,x varchar(10),y varchar(10),constraint bad foreign key(x,y) references p(x,y));
+show tables;
+select unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and constraint_name='fk';
+drop table c;
+drop table p;
+-- The new LIKE declaration still chooses a complete referenced key, not a
+-- lexicographically earlier prefix key from the copied schema.
+create table p(id int primary key,x varchar(20),unique key a_prefix(x(3)),unique key z_full(x));
+create table c(id int primary key,x varchar(20),constraint fk_like foreign key(x) references p(x));
+create table c_like like c;
+select table_name,unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and table_name in ('c','c_like') order by table_name;
+insert into p values(1,'abc678');
+insert into c_like values(1,'abc678');
+select * from c_like;
+drop table c_like;
+drop table c;
+drop table p;
+drop database fk_referenced_prefix_length;
