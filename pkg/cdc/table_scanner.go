@@ -739,29 +739,15 @@ func (s *TableDetector) scanTable(parent context.Context) error {
 				mp[accountId] = make(TblMap)
 			}
 
-			key := GenDbTblKey(dbName, tblName)
-
-			oldInfo, exists := s.Mp[accountId][key]
-			newInfo := &DbTableInfo{
+			// Report the current table only. Its identity relative to a
+			// checkpoint is decided where that checkpoint is consumed.
+			mp[accountId][GenDbTblKey(dbName, tblName)] = &DbTableInfo{
 				runnerState:     s.cdcStateManager,
 				SourceDbId:      dbId,
 				SourceDbName:    dbName,
 				SourceTblId:     tblId,
 				SourceTblName:   tblName,
 				SourceCreateSql: createSql,
-			}
-			if !exists {
-				mp[accountId][key] = newInfo
-			} else {
-				idChanged := oldInfo.OnlyDiffinTblId(newInfo)
-				updatedInfo := oldInfo.Clone()
-				updatedInfo.SourceDbId = dbId
-				updatedInfo.SourceDbName = dbName
-				updatedInfo.SourceTblId = tblId
-				updatedInfo.SourceTblName = tblName
-				updatedInfo.SourceCreateSql = createSql
-				updatedInfo.IdChanged = updatedInfo.IdChanged || idChanged
-				mp[accountId][key] = updatedInfo
 			}
 		}
 		return true

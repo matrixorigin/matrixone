@@ -308,6 +308,8 @@ type DbTableInfo struct {
 	SinkDbName  string
 	SinkTblName string
 
+	// IdChanged asks the sink to rebuild the target before replaying: the
+	// checkpoint belongs to a replaced source table. See SourceReplacedSince.
 	IdChanged bool
 }
 
@@ -329,16 +331,6 @@ func (info DbTableInfo) String() string {
 
 func (info DbTableInfo) Clone() *DbTableInfo {
 	return &info
-}
-
-func (info DbTableInfo) OnlyDiffinTblId(t *DbTableInfo) bool {
-	if info.SourceDbId != t.SourceDbId ||
-		info.SourceDbName != t.SourceDbName ||
-		info.SourceTblName != t.SourceTblName ||
-		info.SourceCreateSql != t.SourceCreateSql {
-		return false
-	}
-	return info.SourceTblId != t.SourceTblId
 }
 
 // AtomicBatch holds batches from [Tail_wip,...,Tail_done] or [Tail_done].

@@ -2920,7 +2920,7 @@ func TestCdcTask_handleNewTables_addpipeline(t *testing.T) {
 	mp := map[uint32]cdc.TblMap{
 		0: {
 			"db1.tb1": &cdc.DbTableInfo{},
-			"db1.tb2": &cdc.DbTableInfo{IdChanged: true},
+			"db1.tb2": &cdc.DbTableInfo{},
 		},
 	}
 
@@ -2928,13 +2928,6 @@ func TestCdcTask_handleNewTables_addpipeline(t *testing.T) {
 	objectio.SimpleInject(objectio.FJ_CDCAddExecErr)
 	err := cdcTask.handleNewTables(mp)
 	require.Error(t, err)
-	fault.Disable()
-
-	fault.Enable()
-	objectio.SimpleInject(objectio.FJ_CDCAddExecConsumeTruncate)
-	err = cdcTask.handleNewTables(mp)
-	require.NoError(t, err)
-	require.Equal(t, false, mp[0]["db1.tb2"].IdChanged)
 	fault.Disable()
 }
 
@@ -3649,12 +3642,15 @@ func TestCdcTask_handleNewTables_existingReaderWithDifferentTableID(t *testing.T
 	eng := mock_frontend.NewMockEngine(ctrl)
 	eng.EXPECT().New(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
+	closeCh := make(chan struct{})
+	waitCh := make(chan struct{})
 	oldReader := &mockChangeReader{
-		info: &cdc.DbTableInfo{SourceTblId: 100},
-		wg:   wg,
+		info:    &cdc.DbTableInfo{SourceDbName: "db1", SourceTblName: "t", SourceTblId: 100},
+		closeCh: closeCh,
+		waitCh:  waitCh,
 	}
+	var closeWaitOnce sync.Once
+	releaseWait := func() { closeWaitOnce.Do(func() { close(waitCh) }) }
 
 	cdcTask := &CDCTaskExecutor{
 		spec: &task.CreateCdcDetails{Accounts: []*task.Account{{Id: 0}}},
@@ -3668,23 +3664,36 @@ func TestCdcTask_handleNewTables_existingReaderWithDifferentTableID(t *testing.T
 				},
 			},
 		},
-		exclude:        regexp.MustCompile("db1.important_table"),
 		cnEngine:       eng,
 		runningReaders: &sync.Map{},
 	}
-	cdcTask.runningReaders.Store("db1.important_table", oldReader)
-
-	go func() {
-		time.Sleep(1000 * time.Millisecond)
-		wg.Done()
+	defer func() {
+		releaseWait()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer waitCancel()
+		assert.NoError(t, cdcTask.waitReaders(waitCtx))
 	}()
+	cdcTask.runningReaders.Store("db1.t", oldReader)
 
-	newTable := &cdc.DbTableInfo{SourceTblId: 200}
+	newTable := &cdc.DbTableInfo{SourceDbName: "db1", SourceTblName: "t", SourceTblId: 200}
 	mp := map[uint32]cdc.TblMap{
-		0: {"db1.important_table": newTable},
+		0: {"db1.t": newTable},
 	}
 
-	cdcTask.handleNewTables(mp)
+	// handleNewTables must stop the replaced reader asynchronously without
+	// blocking on Wait().
+	err := cdcTask.handleNewTables(mp)
+	require.NoError(t, err)
+	select {
+	case <-closeCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected replaced reader to be closed")
+	}
+	releaseWait()
+	require.Eventually(t, func() bool {
+		_, ok := cdcTask.runningReaders.Load("db1.t")
+		return !ok
+	}, time.Second, time.Millisecond)
 }
 
 func TestCdcTask_handleNewTablesStopsReaderRemovedFromScan(t *testing.T) {
@@ -4322,6 +4331,111 @@ func TestCdcTask_addExecPipelineForTable(t *testing.T) {
 	// The reader may not have registered in runningReaders yet.
 	cancel()
 	require.NoError(t, waitReaderJobs(t.Context(), &cdcTask.readerRuns))
+}
+
+func TestCdcTask_addExecPipelineForTable_SourceReplacedSince(t *testing.T) {
+	u, _ := cdc.InitCDCWatermarkUpdaterForTest(t)
+	u.Start()
+	defer u.Stop()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOperator.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 500}).AnyTimes()
+
+	stubGetTableDef := gostub.Stub(&cdc.GetTableDef, func(context.Context, client.TxnOperator, engine.Engine, uint64) (*plan.TableDef, error) {
+		return &plan.TableDef{
+			TblId:         200,
+			LogicalId:     100,
+			Cols:          []*plan.ColDef{{Name: "id"}, {Name: "ts"}},
+			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
+			Name2ColIndex: map[string]int32{"id": 0, "ts": 1},
+		}, nil
+	})
+	defer stubGetTableDef.Reset()
+
+	stubGetTxnOp := gostub.Stub(&cdc.GetTxnOp, func(context.Context, engine.Engine, client.TxnClient, string) (client.TxnOperator, error) {
+		return nil, nil
+	})
+	defer stubGetTxnOp.Reset()
+	stubFinishTxnOp := gostub.Stub(&cdc.FinishTxnOp, func(context.Context, error, client.TxnOperator, engine.Engine) {})
+	defer stubFinishTxnOp.Reset()
+	stubGetTxn := gostub.Stub(&cdc.GetTxn, func(context.Context, engine.Engine, client.TxnOperator) error { return nil })
+	defer stubGetTxn.Reset()
+
+	makeExec := func() *CDCTaskExecutor {
+		return &CDCTaskExecutor{
+			activeRoutine:    cdc.NewCdcActiveRoutine(),
+			watermarkUpdater: u,
+			runningReaders:   &sync.Map{},
+			noFull:           true,
+			additionalConfig: map[string]interface{}{
+				cdc.CDCTaskExtraOptions_MaxSqlLength:         float64(cdc.CDCDefaultTaskExtra_MaxSQLLen),
+				cdc.CDCTaskExtraOptions_SendSqlTimeout:       cdc.CDCDefaultSendSqlTimeout,
+				cdc.CDCTaskExtraOptions_InitSnapshotSplitTxn: cdc.CDCDefaultTaskExtra_InitSnapshotSplitTxn,
+				cdc.CDCTaskExtraOptions_Frequency:            "",
+			},
+			spec: &task.CreateCdcDetails{
+				TaskId:   "task-replace-check",
+				Accounts: []*task.Account{{Id: 0}},
+			},
+		}
+	}
+
+	t.Run("propagates_true_to_sinker", func(t *testing.T) {
+		var sawIdChanged bool
+		stubReplaced := gostub.Stub(&cdc.SourceReplacedSince, func(
+			context.Context, engine.Engine, client.TxnOperator, *cdc.DbTableInfo, types.TS, *plan.TableDef, bool,
+		) (bool, error) {
+			return true, nil
+		})
+		defer stubReplaced.Reset()
+		stubSinker := gostub.Stub(&cdc.NewSinker, func(
+			_ context.Context, _ cdc.UriInfo, _ uint64, _ string, info *cdc.DbTableInfo,
+			_ *cdc.CDCWatermarkUpdater, _ *plan.TableDef, _ int, _ time.Duration, _ *cdc.ActiveRoutine, _ uint64, _ string,
+		) (cdc.Sinker, error) {
+			sawIdChanged = info.IdChanged
+			return &mockSinker{}, nil
+		})
+		defer stubSinker.Reset()
+
+		exec := makeExec()
+		info := &cdc.DbTableInfo{SourceDbName: "src", SourceTblName: "t", SourceTblId: 200, SinkDbName: "dst", SinkTblName: "t"}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer waitCancel()
+			assert.NoError(t, exec.waitReaders(waitCtx))
+		}()
+		require.NoError(t, exec.addExecPipelineForTable(ctx, info, txnOperator))
+		require.True(t, sawIdChanged)
+	})
+
+	t.Run("propagates_error_without_creating_sinker", func(t *testing.T) {
+		boom := moerr.NewRPCTimeout(t.Context())
+		stubReplaced := gostub.Stub(&cdc.SourceReplacedSince, func(
+			context.Context, engine.Engine, client.TxnOperator, *cdc.DbTableInfo, types.TS, *plan.TableDef, bool,
+		) (bool, error) {
+			return false, boom
+		})
+		defer stubReplaced.Reset()
+		sinkerCalled := false
+		stubSinker := gostub.Stub(&cdc.NewSinker, func(
+			context.Context, cdc.UriInfo, uint64, string, *cdc.DbTableInfo,
+			*cdc.CDCWatermarkUpdater, *plan.TableDef, int, time.Duration, *cdc.ActiveRoutine, uint64, string,
+		) (cdc.Sinker, error) {
+			sinkerCalled = true
+			return &mockSinker{}, nil
+		})
+		defer stubSinker.Reset()
+
+		exec := makeExec()
+		info := &cdc.DbTableInfo{SourceDbName: "src", SourceTblName: "t", SourceTblId: 200, SinkDbName: "dst", SinkTblName: "t"}
+		err := exec.addExecPipelineForTable(t.Context(), info, txnOperator)
+		require.ErrorIs(t, err, boom)
+		require.False(t, sinkerCalled)
+	})
 }
 
 func TestCdcTask_checkPitr(t *testing.T) {

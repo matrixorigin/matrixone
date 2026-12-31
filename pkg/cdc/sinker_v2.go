@@ -22,12 +22,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"go.uber.org/zap"
 )
@@ -162,7 +160,17 @@ var CreateMysqlSinker2 = func(
 		return nil, err
 	}
 
-	// DROP TABLE if table ID changed (truncate scenario)
+	// Render the target before any destructive step.
+	var createSql string
+	if tableDef != nil {
+		if createSql, err = sinkTableSQL(tableDef, dbTblInfo, sinkUri.SinkTyp == CDCSinkType_MO); err != nil {
+			executor.Close()
+			return nil, err
+		}
+		createSql = strings.Replace(createSql, "CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1)
+	}
+
+	// The source table was replaced since the checkpoint; see SourceReplacedSince.
 	if dbTblInfo.IdChanged {
 		dropTableSQL := fmt.Sprintf("DROP TABLE IF EXISTS `%s`", dbTblInfo.SinkTblName)
 		err = executor.ExecSQL(ctx, ar, addPadding(dropTableSQL), false)
@@ -171,39 +179,6 @@ var CreateMysqlSinker2 = func(
 			return nil, err
 		}
 		dbTblInfo.IdChanged = false
-	}
-
-	// CREATE TABLE
-	var createSql string
-	if tableDef != nil {
-		newTableDef := *tableDef
-		newTableDef.DbName = dbTblInfo.SinkDbName
-		newTableDef.Name = dbTblInfo.SinkTblName
-		newTableDef.Fkeys = nil
-		newTableDef.Partition = nil
-		if sinkUri.SinkTyp != CDCSinkType_MO {
-			// 4.2 table defaults affect ENUM only. Applying one to a MySQL
-			// table would also change the collation of ordinary text columns.
-			// ENUM columns carry their own explicit collation in the DDL.
-			newTableDef.DefaultCharset = 0
-			newTableDef.EnumUnsupportedDefault = nil
-		}
-
-		if newTableDef.TableType == catalog.SystemClusterRel {
-			executor.Close()
-			return nil, moerr.NewInternalErrorNoCtx("cluster table is not supported")
-		}
-		if newTableDef.TableType == catalog.SystemExternalRel {
-			executor.Close()
-			return nil, moerr.NewInternalErrorNoCtx("external table is not supported")
-		}
-
-		createSql, _, err = plan2.ConstructCreateTableSQL(nil, &newTableDef, nil, true, nil)
-		if err != nil {
-			executor.Close()
-			return nil, err
-		}
-		createSql = strings.Replace(createSql, "CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1)
 	}
 
 	err = executor.ExecSQL(ctx, ar, addPadding(createSql), false)
