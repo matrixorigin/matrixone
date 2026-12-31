@@ -1838,10 +1838,8 @@ func TestTableChangeStream_StaleReadThenCommitAndRollbackFailure(t *testing.T) {
 		require.False(t, tracker.NeedsRollback())
 		require.True(t, tracker.IsCompleted())
 	}
-	for _, output := range h.Sinker().sinkCallsSnapshot() {
-		output.Close()
-	}
-	require.Zero(t, h.MP().CurrNB())
+	h.Sinker().releaseOutputs()
+	require.Zero(t, h.MP().CurrNB(), "terminal stream and sink must release all batch ownership")
 }
 
 type noopTxnOperator struct {
@@ -2259,6 +2257,7 @@ func (h *tableStreamHarness) Close() {
 		h.cancel()
 		h.stream.Close()
 		h.stream.Wait()
+		h.sinker.releaseOutputs()
 		for _, stub := range h.stubs {
 			stub.Reset()
 		}
@@ -2524,15 +2523,32 @@ func (s *tableStreamRecordingSinker) Reset() {
 	s.mu.Unlock()
 }
 
+// The recording sink owns outputs just like a real sink, but retains them for
+// assertions. The harness calls this only after Run has joined, before deleting
+// the pool. Detaching the slice makes repeated teardown harmless.
+func (s *tableStreamRecordingSinker) releaseOutputs() {
+	s.mu.Lock()
+	outputs := s.sinkCalls
+	s.sinkCalls = nil
+	s.mu.Unlock()
+	for _, output := range outputs {
+		output.Close()
+	}
+}
+
 func (s *tableStreamRecordingSinker) reset() {
 	s.mu.Lock()
 	s.err = nil
 	s.rollbackErr = nil
 	s.commitErr = nil
 	s.beginErr = nil
+	outputs := s.sinkCalls
 	s.sinkCalls = nil
 	s.resetCnt = 0
 	s.mu.Unlock()
+	for _, output := range outputs {
+		output.Close()
+	}
 	s.resetOps()
 }
 
