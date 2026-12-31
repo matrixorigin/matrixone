@@ -41,7 +41,8 @@ import (
 // already upgraded changes nothing.
 
 // upgradeTaskWait is how long a worker without work waits for a task of another
-// worker. The lock service looks for locks of crashed CNs every few seconds.
+// worker. While it waits, the lock service looks for a crashed holder every few
+// seconds.
 const upgradeTaskWait = time.Minute
 
 func onlineUpgradeOptions(s *service) executor.Options {
@@ -127,8 +128,8 @@ func (s *service) offsetUpgradePending(tenantID int32, txn executor.TxnExecutor)
 // a task.
 //
 // If other workers have all tasks, it waits for one of them. A worker can be on a
-// CN that crashed, and the lock service releases the locks of that CN only when a
-// transaction waits for them, not when one fails at once.
+// CN that crashed, and the lock service releases the locks of that CN sooner if a
+// transaction waits for them: at once if the CN was started again.
 func (s *service) upgradeTenantsOnline(ctx context.Context, upgrade versions.VersionUpgrade) (bool, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, upgradeTransactionTimeout, moerr.CauseAsyncUpgradeTenantTask)
 	defer cancel()

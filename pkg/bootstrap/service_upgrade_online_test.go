@@ -137,8 +137,7 @@ func (tx *onlineTxn) lock(row string, wait bool) error {
 			return moerr.NewLockConflictNoCtx()
 		}
 	} else {
-		// As in the lock service, only a transaction that waits makes it release
-		// the lock of a crashed CN.
+		// The lock service checks for a crashed holder when a transaction waits.
 		tx.c.mu.Lock()
 		if tx.c.crashed[row] {
 			delete(tx.c.crashed, row)
