@@ -101,7 +101,9 @@ type LocalDomain struct {
 	buildTime atomic.Int64 // nanoseconds
 	done      chan struct{}
 	// bitmap replaces bloom while probes run, if the planner asked for it.
-	bitmap localDomainBitmap
+	bitmap           localDomainBitmap
+	exactJoin        bool
+	fallbackReplaced bool
 }
 
 // LocalDomainBinding is immutable compile-owned routing metadata. It contains no
@@ -337,6 +339,11 @@ func (r *localDomainReplacement) admit(proc *process.Process, g *process.Executi
 	}
 	if covered {
 		r.shared.replace()
+		// Compile declined bitmap trials on behalf of the fallback.
+		// Only now do we know that it cannot take over from this build.
+		for _, d := range r.by {
+			d.fallbackReplaced = true
+		}
 		return
 	}
 	for _, d := range r.by {
@@ -540,22 +547,16 @@ func (p *LocalDomainSource) Complete(pass bool) time.Duration {
 		d.disableLocked(LocalDomainPartial)
 	}
 	if d.finished == d.expected && !d.sealed {
+		if d.bitmap.state.Load() == localDomainBitmapReady {
+			// The build has already replaced the unpublished Bloom storage.
+			d.sealed = true
+			close(d.done)
+			return flushTime
+		}
 		// The filter was sized from the planner's estimate before any key
 		// arrived; fit it to the keys added, so probes touch less memory.
 		start := time.Now()
-		rows := d.buildRows.Load()
-		keys := min(1, float64(rows)/d.maxProbeNDV)
-		fit := rows
-		// At 10 bits per key about 1% of absent keys pass. For a domain
-		// covering less than half that, false positives can dominate the
-		// rows a reader copies. Aim for 12.5 bits per key when the existing
-		// allocation permits it. At most 64K keys, rounded up to a power of
-		// two in blocks, keeps even the larger filter within 128 KiB.
-		// Keep the usual size for a planned bitmap's trial.
-		if !d.bitmap.planned && rows <= 1<<16 && keys < 0.005 {
-			fit += rows / 4
-		}
-		d.bloom.Shrink(fit)
+		keys := d.fitBloom()
 		// More keys than the filter was sized for leave it passing absent
 		// keys too: the domain passes its keys plus that share of the rest.
 		// It must still pass under maxPass, as AddVector requires of the
@@ -570,6 +571,25 @@ func (p *LocalDomainSource) Complete(pass bool) time.Duration {
 		close(d.done)
 	}
 	return flushTime
+}
+
+// fitBloom sizes the filter from the final build cardinality before
+// either publishing it or reusing its storage for an exact set.
+func (d *LocalDomain) fitBloom() float64 {
+	rows := d.buildRows.Load()
+	keys := min(1, float64(rows)/d.maxProbeNDV)
+	fit := rows
+	// At 10 bits per key about 1% of absent keys pass. For a domain
+	// covering less than half that, false positives can dominate the
+	// rows a reader copies. Aim for 12.5 bits per key when the existing
+	// allocation permits it. At most 64K keys, rounded up to a power of
+	// two in blocks, keeps even the larger filter within 128 KiB.
+	// Keep the usual size for a planned bitmap's trial.
+	if !d.bitmap.planned && rows <= 1<<16 && keys < 0.005 {
+		fit += rows / 4
+	}
+	d.bloom.Shrink(fit)
+	return keys
 }
 
 func (d *LocalDomain) Wait(ctx context.Context) (*bloomfilter.BlockedFilter, bool, error) {
@@ -626,6 +646,10 @@ func (d *LocalDomain) Close() {
 	}
 	d.closed = true
 	d.disableLocked(LocalDomainClosed)
+	if d.bitmap.filter != nil {
+		d.bitmap.filter.Free()
+		d.bitmap.filter = nil
+	}
 	if d.bloom != nil {
 		d.bloom.Free()
 		d.bloom = nil
