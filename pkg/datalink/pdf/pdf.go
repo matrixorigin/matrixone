@@ -14,11 +14,16 @@
 package pdf
 
 import (
+	"bufio"
 	"bytes"
-	"strings"
+	"context"
+	"io"
+	"os/exec"
+	"strconv"
 
 	pdftotext "github.com/cpegeric/pdftotext-go"
 	gopdf "github.com/dslipak/pdf"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
 var PDFTOTEXT_EXISTS bool = false
@@ -51,7 +56,7 @@ func GetPlainTextFromPdfToText(data []byte) ([]byte, error) {
 		buf.WriteString(p.Content)
 	}
 
-	return []byte(strings.TrimSpace(buf.String())), nil
+	return bytes.TrimSpace(buf.Bytes()), nil
 }
 
 func GetPlainText(data []byte) ([]byte, error) {
@@ -64,6 +69,10 @@ func GetPlainText(data []byte) ([]byte, error) {
 }
 
 func GetPlainTextFromDslipakPdf(data []byte) ([]byte, error) {
+	return readPages(data, -1)
+}
+
+func readPages(data []byte, limit int) ([]byte, error) {
 	var buf bytes.Buffer
 	pdfr, err := gopdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
@@ -76,24 +85,98 @@ func GetPlainTextFromDslipakPdf(data []byte) ([]byte, error) {
 		p := pdfr.Page(i)
 		texts := p.Content().Text
 		var lastY = 0.0
-		line := ""
-
 		for _, text := range texts {
-			if lastY != text.Y {
-				if lastY > 0 {
-					buf.WriteString(line + "\n")
-					line = text.S
-				} else {
-					line += text.S
-				}
-			} else {
-				line += text.S
+			newLine := lastY != text.Y && lastY > 0
+			if limit >= 0 && (len(text.S) > limit-buf.Len() || (newLine && len(text.S) == limit-buf.Len())) {
+				return nil, moerr.NewInternalErrorNoCtx("Data too long for blob")
 			}
-
+			if newLine {
+				buf.WriteByte('\n')
+			}
+			buf.WriteString(text.S)
 			lastY = text.Y
 		}
-		buf.WriteString(line)
 	}
+	return bytes.TrimSpace(buf.Bytes()), nil
+}
 
-	return []byte(strings.TrimSpace(buf.String())), nil
+// GetPlainTextLimited consumes Poppler's TSV incrementally. pdftotext.Extract
+// retains all output, rows and pages before returning the first byte of text.
+func GetPlainTextLimited(ctx context.Context, data []byte, limit int) ([]byte, error) {
+	if !PDFTOTEXT_EXISTS {
+		return readPages(data, limit)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "pdftotext", "-tsv", "-", "-")
+	cmd.Stdin = bytes.NewReader(data)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	out, err := readTSV(stdout, limit)
+	if err != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if err != nil {
+		return nil, err
+	}
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, moerr.NewInternalErrorf(ctx, "error executing pdftotext binary: %v", waitErr)
+	}
+	return out, nil
+}
+
+func readTSV(r io.Reader, limit int) ([]byte, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(nil, limit+bufio.MaxScanTokenSize)
+	scanner.Scan() // TSV header
+	var out bytes.Buffer
+	page, newlines := 1, 0
+	for scanner.Scan() {
+		fields := bytes.Fields(scanner.Bytes())
+		if len(fields) < 11 {
+			return nil, moerr.NewInternalErrorNoCtx("invalid pdftotext row")
+		}
+		n, err := strconv.Atoi(string(fields[1]))
+		if err != nil {
+			return nil, err
+		}
+		// Match pdftotext.Extract: control rows have confidence -1.
+		// Delay separators until the next word to omit trailing whitespace.
+		if len(fields) >= 12 && !bytes.Equal(fields[10], []byte("-1")) {
+			word := fields[11]
+			space := out.Len() > 0
+			remaining := limit - out.Len()
+			if space {
+				remaining -= 1 + newlines
+			}
+			if len(word) > remaining {
+				return nil, moerr.NewInternalErrorNoCtx("Data too long for blob")
+			}
+			if space {
+				out.WriteByte(' ')
+				for range newlines {
+					out.WriteByte('\n')
+				}
+			}
+			out.Write(word)
+			newlines = 0
+		}
+		if n != page {
+			page = n
+			newlines++
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }

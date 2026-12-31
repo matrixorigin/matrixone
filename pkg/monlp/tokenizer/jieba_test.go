@@ -15,6 +15,8 @@
 package tokenizer
 
 import (
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -204,6 +206,30 @@ func TestJiebaTokenizerLongLatinTruncated(t *testing.T) {
 		if int(tk.TokenBytes[0]) > MAX_TOKEN_SIZE {
 			t.Errorf("token[%d] length %d exceeds MAX_TOKEN_SIZE %d",
 				i, tk.TokenBytes[0], MAX_TOKEN_SIZE)
+		}
+	}
+}
+
+func TestJiebaInvalidBytePreservesNeighbors(t *testing.T) {
+	for _, hmm := range []bool{false, true} {
+		tok, err := SharedJiebaTokenizer(hmm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{"\xff", "\xe4\xb8", "\x80\xfe"} {
+			const left, right = "中文分词", "测试数据"
+			input := left + bad + right
+			// The separator has the same byte length as the invalid span.
+			want := collectJieba(tok, left+strings.Repeat(" ", len(bad))+right)
+			got := collectJieba(tok, input)
+			if len(want) < 2 || !slices.Equal(got, want) {
+				t.Fatalf("hmm=%v input=%q: got %v, want %v", hmm, input, got, want)
+			}
+		}
+		for _, s := range []string{"\xff中文分词\x80", "中文\ufffd分词", "中文分词测试数据"} {
+			if got := collectJieba(tok, s); len(got) == 0 || got[0].BytePos != int32(strings.Index(s, "中")) {
+				t.Fatalf("lost leading word in %q: %v", s, got)
+			}
 		}
 	}
 }

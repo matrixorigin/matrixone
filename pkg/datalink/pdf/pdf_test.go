@@ -16,6 +16,7 @@ package pdf
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	pdftotext "github.com/cpegeric/pdftotext-go"
@@ -118,3 +119,26 @@ func TestRealPdfToText(t *testing.T) {
 
 }
 */
+
+func TestBoundedPDFText(t *testing.T) {
+	data, err := os.ReadFile("test/test3.pdf")
+	require.NoError(t, err)
+	defer reset(PDFTOTEXT_EXISTS)
+	for _, poppler := range []bool{PDFTOTEXT_EXISTS, false} {
+		PDFTOTEXT_EXISTS = poppler
+		want, err := GetPlainText(data)
+		require.NoError(t, err)
+		got, err := GetPlainTextLimited(t.Context(), data, len(want))
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		_, err = GetPlainTextLimited(t.Context(), data, len(want)-1)
+		require.ErrorContains(t, err, "Data too long for blob")
+	}
+
+	const tsv = "header\n5 1 0 0 0 0 1 2 3 4 100 one\n1 2 0 0 0 0 1 2 3 4 -1 ###PAGE###\n5 2 0 0 0 0 1 2 3 4 100 two\n"
+	got, err := readTSV(strings.NewReader(tsv), 8)
+	require.NoError(t, err)
+	require.Equal(t, "one \ntwo", string(got))
+	_, err = readTSV(strings.NewReader(tsv), 7)
+	require.ErrorContains(t, err, "Data too long for blob")
+}

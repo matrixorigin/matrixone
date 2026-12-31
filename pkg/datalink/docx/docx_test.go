@@ -15,11 +15,15 @@
 package docx
 
 import (
+	"archive/zip"
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Only Paragraph and Table contains text in docx file.  All text are enclosed with paragraph tag w:p for both paragraph and table element.
@@ -210,4 +214,40 @@ func TestWiki(t *testing.T) {
 	if !strings.Contains(doctext, "In the philosophy of religion") {
 		t.Errorf("parsed text does not contain expected text \n %s", doctext)
 	}
+}
+
+func TestBoundedWordDocument(t *testing.T) {
+	for _, name := range []string{"testfiles/test.docx", "testfiles/test2.docx"} {
+		data, err := os.ReadFile(name)
+		require.NoError(t, err)
+		want, err := GetPlainText(data)
+		require.NoError(t, err)
+		got, err := GetPlainTextLimited(data, len(want))
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		_, err = GetPlainTextLimited(data, len(want)-1)
+		require.ErrorContains(t, err, "Data too long for blob")
+	}
+
+	var compressed bytes.Buffer
+	z := zip.NewWriter(&compressed)
+	w, err := z.Create("word/document.xml")
+	require.NoError(t, err)
+	_, err = io.WriteString(w, "<p><r><t>"+strings.Repeat("a", 1<<20)+"</t></r></p>")
+	require.NoError(t, err)
+	require.NoError(t, z.Close())
+	require.Less(t, compressed.Len(), 1<<16)
+	got, err := GetPlainTextLimited(compressed.Bytes(), 1<<16)
+	require.ErrorContains(t, err, "Data too long for blob")
+	require.Empty(t, got)
+
+	// Markup is not part of the output budget. Count inter-text and
+	// paragraph newlines, preserve whitespace, and decode XML entities.
+	const doc = "<p><r><t> a</t><t>b</t></r><r><t>&amp;</t></r></p><p/>"
+	const want = " a\nb&\n\n"
+	got, err = readText(strings.NewReader(doc), len(want))
+	require.NoError(t, err)
+	require.Equal(t, want, string(got))
+	_, err = readText(strings.NewReader(doc), len(want)-1)
+	require.ErrorContains(t, err, "Data too long for blob")
 }

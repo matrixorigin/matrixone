@@ -6240,12 +6240,9 @@ func LoadText(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc 
 		if err != nil {
 			return err
 		}
-		fileBytes, err := dl.GetPlainText(proc)
+		fileBytes, err := dl.GetPlainTextLimited(proc, types.MaxBlobLen)
 		if err != nil {
 			return err
-		}
-		if len(fileBytes) > types.MaxBlobLen {
-			return moerr.NewInternalError(proc.Ctx, "Data too long for blob")
 		}
 		if len(fileBytes) == 0 {
 			if err = rs.AppendBytes(nil, true); err != nil {
