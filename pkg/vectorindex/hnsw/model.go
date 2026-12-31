@@ -1143,12 +1143,12 @@ func (idx *HnswModel[T]) Search(query []T, limit uint) (keys []usearch.Key, dist
 // membership and the index hold instead of traversing the graph: it reads the keys of a
 // cbitmap, sorted64 or paged bitmap membership, and tests every indexed key against a bloom.
 func (idx *HnswModel[T]) SearchWithMembership(query []T, limit uint, membership docfilter.MembershipFilter, exact bool) (keys []usearch.Key, distances []float32, err error) {
-	keys, scores, err := idx.searchShard(query, limit, membership, exact, false)
+	keys, scores, err := idx.searchShard(context.Background(), query, limit, membership, exact, false)
 	return keys, scores.native, err
 }
 
 // A shard fills just one result buffer. The public model API still exposes
-// USearch's float32 slots. SQL merges wide integer scores before any cast.
+// USearch's float32 slots. SQL merges wide scores before any cast.
 type shardScores struct {
 	native []float32
 	wide   []float64
@@ -1161,7 +1161,7 @@ func (s shardScores) at(i int) float64 {
 	return float64(s.native[i])
 }
 
-func (idx *HnswModel[T]) searchShard(query []T, limit uint, membership docfilter.MembershipFilter, exact, wide bool) (keys []usearch.Key, scores shardScores, err error) {
+func (idx *HnswModel[T]) searchShard(ctx context.Context, query []T, limit uint, membership docfilter.MembershipFilter, exact, wide bool) (keys []usearch.Key, scores shardScores, err error) {
 	if idx.Index == nil {
 		return nil, shardScores{}, moerr.NewInternalErrorNoCtx("usearch index is nil")
 	}
@@ -1201,7 +1201,7 @@ func (idx *HnswModel[T]) searchShard(query []T, limit uint, membership docfilter
 	case wide:
 		// Indexes over native bytes have the identity mapping. A trained
 		// quantizer would require different score units.
-		if !storedAsIs(query, kind, idx.Bounds) {
+		if (kind == usearch.I8 || kind == usearch.U8) && !storedAsIs(query, kind, idx.Bounds) {
 			return nil, shardScores{}, moerr.NewInternalErrorNoCtx("wide hnsw scores require native byte storage")
 		}
 		keys, scores.wide, err = usearchex.FilteredSearch64(idx.Index, ptr, limit, membership, exact)
@@ -1219,11 +1219,70 @@ func (idx *HnswModel[T]) searchShard(query []T, limit uint, membership docfilter
 		}
 		keys[0] = ^usearch.Key(0)
 	}
-	if !wide {
+	if wide {
+		// Native ranking protects candidates before the shard limit. Recompute
+		// just the survivors with the scalar SQL kernel on this CPU, using
+		// the same stored operands that were used for the search.
+		if len(keys) != 0 && kind != usearch.I8 && kind != usearch.U8 {
+			op := metric.Metric_InnerProduct
+			if idx.Index.GetConfig().Metric == usearch.L2sq {
+				op = metric.Metric_L2sqDistance
+			}
+			switch q := stored.(type) {
+			case []float64:
+				err = rescore(ctx, idx, q, op, keys, scores.wide)
+			case []float32:
+				err = rescore(ctx, idx, q, op, keys, scores.wide)
+			case []types.Float16:
+				err = rescore(ctx, idx, q, op, keys, scores.wide)
+			case []types.BF16:
+				err = rescore(ctx, idx, q, op, keys, scores.wide)
+			default:
+				err = moerr.NewInternalErrorNoCtx("unsupported hnsw score storage")
+			}
+			if err != nil {
+				return nil, shardScores{}, err
+			}
+		}
+		// Preserve the index overflow error before sqrt or global truncation.
+		// The range check must never replace the double score used for ranking.
+		for _, d := range scores.wide {
+			if _, err := metric.CheckFiniteDist(float32(d), "vector index search"); err != nil {
+				return nil, shardScores{}, err
+			}
+		}
+	} else {
 		RescaleDistances(scores.native, kind, idx.Bounds)
 		if err := metric.CheckFiniteDists(scores.native, "vector index search"); err != nil {
 			return nil, shardScores{}, err
 		}
 	}
 	return keys, scores, nil
+}
+
+// rescore reuses one vector per shard and preserves full precision until
+// global top-k selection. The singleton model exposes key -1 as native 0.
+func rescore[T types.ArrayElement, E float64 | float32 | types.Float16 | types.BF16](ctx context.Context, idx *HnswModel[T], q []E, op metric.MetricType, keys []usearch.Key, scores []float64) error {
+	distance, err := metric.ResolveDistanceFn[E, float64](op)
+	if err != nil {
+		return err
+	}
+	v := make([]E, len(q))
+	for i, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		native, ok := idx.nativeKey(int64(key))
+		if !ok {
+			return moerr.NewInternalErrorNoCtx("invalid hnsw candidate key")
+		}
+		if err := usearchex.GetVector(idx.Index, native, v); err != nil {
+			return err
+		}
+		scores[i], err = distance(v, q)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

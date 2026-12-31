@@ -207,8 +207,12 @@ func (s *HnswSearch[T]) searchOnce(
 		hlimit = uint(math.MaxInt)
 	}
 	heap := vectorindex.NewSearchResultSafeHeap(int(hlimit))
-	// LoadModels assigns the same quantization bounds to every shard.
-	precision := searchPrecision(query, s.Idxcfg.Usearch, s.Indexes[0].Bounds)
+	cfg := s.Idxcfg.Usearch
+	precision := searchPrecision(query, cfg, s.Indexes[0].Bounds)
+	floatIP := cfg.Metric == usearch.InnerProduct && (cfg.Quantization == usearch.F64 ||
+		cfg.Quantization == usearch.F32 || cfg.Quantization == usearch.F16 || cfg.Quantization == usearch.BF16)
+	wideL2 := cfg.Metric == usearch.L2sq && cfg.Quantization == usearch.F64
+	wide := precision == wideByteScores || floatIP || wideL2
 
 	nthread := int(vectorindex.GetConcurrency(0))
 	if nthread > len(s.Indexes) {
@@ -225,7 +229,7 @@ func (s *HnswSearch[T]) searchOnce(
 					return ctx.Err()
 				}
 
-				keys, scores, err2 := subindex[j].searchShard(query, indexLimits[start+j], membership, exact, precision == wideByteScores)
+				keys, scores, err2 := subindex[j].searchShard(ctx, query, indexLimits[start+j], membership, exact, wide)
 				if err2 != nil {
 					return err2
 				}
@@ -258,13 +262,18 @@ func (s *HnswSearch[T]) searchOnce(
 			return nil, nil, moerr.NewInternalError(sqlproc.GetContext(), "heap return key is not int64")
 		}
 		reskeys[i] = sr.Id
-		resdistances[i] = transform(sr.Distance, origMetric, s.Idxcfg.Usearch.Metric)
+		switch {
+		case floatIP:
+			// Keep -dot wide through the global top-k, then match scalar inner_product.
+			resdistances[i] = metric.RoundDistanceToElemDomain(sr.Distance)
+		case wideL2 && origMetric == metric.Metric_L2sqDistance:
+			resdistances[i] = sr.Distance
+		default:
+			resdistances[i] = transform(sr.Distance, origMetric, cfg.Metric)
+		}
 	}
 
-	// usearch returns the distance as float32 (usearch_distance_t), so a float64 base whose distance
-	// overflows float32 saturates to +/-Inf while the exact scalar stays finite -- silently
-	// corrupting the value, Top-K order, and any outer predicate (the derived-table row-loss,
-	// #29040 / #29050). Vector distances are a float32 domain, so fail fast rather than serve it.
+	// Narrow metrics and the final L2 projection can still overflow float32.
 	if _, f64 := any(query).([]float64); f64 && metric.HasFloat64DistanceOverflow[float64](resdistances) {
 		return nil, nil, moerr.NewInternalError(sqlproc.GetContext(),
 			"vector distance exceeds the float32 range the vector index computes in; a float64 vector of this magnitude is unsupported -- use a smaller-magnitude/normalized column or the exact scalar path")
