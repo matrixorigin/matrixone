@@ -36,9 +36,16 @@ type unnestArg struct {
 func constArg(value any) unnestArg      { return unnestArg{constant: true, values: []any{value}} }
 func columnArg(values ...any) unnestArg { return unnestArg{values: values} }
 
-func (a unnestArg) vector(t testing.TB, typ types.Type, rows int, mp *mpool.MPool) *vector.Vector {
+func (a unnestArg) vector(t testing.TB, typ types.Type, rows int, mp *mpool.MPool) (vec *vector.Vector) {
+	// The caller owns the vector only if it is complete.
+	complete := false
+	defer func() {
+		if !complete && vec != nil {
+			vec.Free(mp)
+		}
+	}()
+
 	if a.constant {
-		var vec *vector.Vector
 		var err error
 		switch v := a.values[0].(type) {
 		case nil:
@@ -49,22 +56,41 @@ func (a unnestArg) vector(t testing.TB, typ types.Type, rows int, mp *mpool.MPoo
 			vec, err = vector.NewConstFixed(typ, v, rows, mp)
 		}
 		require.NoError(t, err)
+		complete = true
 		return vec
 	}
 	require.Len(t, a.values, rows)
-	vec := vector.NewVec(typ, mp)
+	vec = vector.NewVec(typ, mp)
 	for _, value := range a.values {
 		if s, ok := value.(string); ok {
 			value = []byte(s)
 		}
 		require.NoError(t, vector.AppendAny(vec, value, value == nil, mp))
 	}
+	complete = true
 	return vec
 }
 
 type unnestInput struct {
 	rows             int
 	doc, path, outer unnestArg
+}
+
+// with calls fn while the arguments of tf are those of the batch. It releases
+// them on every exit, and clears them first, as the next batch reuses their
+// memory.
+func (in unnestInput) with(t testing.TB, tf *TableFunction, docType types.T, mp *mpool.MPool, fn func()) {
+	typs := []types.T{docType, types.T_varchar, types.T_bool}
+	for i, arg := range []unnestArg{in.doc, in.path, in.outer} {
+		vec := arg.vector(t, typs[i].ToType(), in.rows, mp)
+		defer func() {
+			clear(vec.GetData())
+			clear(vec.GetArea())
+			vec.Free(mp)
+		}()
+		tf.ctr.argVecs[i] = vec
+	}
+	fn()
 }
 
 func newUnnestTest(t testing.TB) (*TableFunction, *unnestState, *process.Process) {
@@ -79,7 +105,6 @@ func newUnnestTest(t testing.TB) (*TableFunction, *unnestState, *process.Process
 // columns, and any argument may be NULL.
 func TestUnnestArgumentsOfEachBatch(t *testing.T) {
 	const doc = `{"a":[1],"b":[2,3],"c":[]}`
-	varcharType, boolType := types.T_varchar.ToType(), types.T_bool.ToType()
 
 	for _, tc := range []struct {
 		name    string
@@ -198,21 +223,14 @@ func TestUnnestArgumentsOfEachBatch(t *testing.T) {
 			var got [][]any
 			var gotErr error
 			for _, in := range tc.batches {
-				tf.ctr.argVecs[0] = in.doc.vector(t, varcharType, in.rows, mp)
-				tf.ctr.argVecs[1] = in.path.vector(t, varcharType, in.rows, mp)
-				tf.ctr.argVecs[2] = in.outer.vector(t, boolType, in.rows, mp)
-				for row := 0; row < in.rows && gotErr == nil; row++ {
-					var values []any
-					if values, gotErr = run(row); gotErr == nil {
-						got = append(got, values)
+				in.with(t, tf, types.T_varchar, mp, func() {
+					for row := 0; row < in.rows && gotErr == nil; row++ {
+						var values []any
+						if values, gotErr = run(row); gotErr == nil {
+							got = append(got, values)
+						}
 					}
-				}
-				// The next batch reuses the memory of the arguments.
-				for _, vec := range tf.ctr.argVecs {
-					clear(vec.GetData())
-					clear(vec.GetArea())
-					vec.Free(mp)
-				}
+				})
 			}
 			if tc.wantErr == "" {
 				require.NoError(t, gotErr)
@@ -228,7 +246,7 @@ func TestUnnestArgumentsOfEachBatch(t *testing.T) {
 func TestUnnestDocumentTypeOfEachBatch(t *testing.T) {
 	tf, state, proc := newUnnestTest(t)
 	defer state.free(tf, proc, false, nil)
-	mp := proc.Mp()
+	in := unnestInput{1, constArg(`[1]`), constArg("$"), constArg(false)}
 	for _, tc := range []struct {
 		typ     types.T
 		wantErr string
@@ -237,19 +255,15 @@ func TestUnnestDocumentTypeOfEachBatch(t *testing.T) {
 		{typ: types.T_text, wantErr: "first argument must be json or string, but got TEXT"},
 		{typ: types.T_varchar},
 	} {
-		tf.ctr.argVecs[0] = constArg(`[1]`).vector(t, tc.typ.ToType(), 1, mp)
-		tf.ctr.argVecs[1] = constArg("$").vector(t, types.T_varchar.ToType(), 1, mp)
-		tf.ctr.argVecs[2] = constArg(false).vector(t, types.T_bool.ToType(), 1, mp)
-		err := state.start(tf, proc, 0, nil)
-		if tc.wantErr == "" {
-			require.NoError(t, err)
-			require.Equal(t, 1, state.batch.RowCount())
-		} else {
-			require.ErrorContains(t, err, tc.wantErr)
-		}
-		for _, vec := range tf.ctr.argVecs {
-			vec.Free(mp)
-		}
+		in.with(t, tf, tc.typ, proc.Mp(), func() {
+			err := state.start(tf, proc, 0, nil)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Equal(t, 1, state.batch.RowCount())
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -268,29 +282,23 @@ func BenchmarkUnnestStart(b *testing.B) {
 		b.Run(bc.name, func(b *testing.B) {
 			tf, state, proc := newUnnestTest(b)
 			defer state.free(tf, proc, false, nil)
-			mp := proc.Mp()
 			docs := make([]any, bc.rows)
 			for i := range docs {
 				docs[i] = bc.doc
 			}
-			tf.ctr.argVecs[0] = columnArg(docs...).vector(b, types.T_varchar.ToType(), bc.rows, mp)
-			tf.ctr.argVecs[1] = constArg("$").vector(b, types.T_varchar.ToType(), bc.rows, mp)
-			tf.ctr.argVecs[2] = constArg(false).vector(b, types.T_bool.ToType(), bc.rows, mp)
-			defer func() {
-				for _, vec := range tf.ctr.argVecs {
-					vec.Free(mp)
+			in := unnestInput{bc.rows, columnArg(docs...), constArg("$"), constArg(false)}
+			in.with(b, tf, types.T_varchar, proc.Mp(), func() {
+				b.ReportAllocs()
+				row := 0
+				for b.Loop() {
+					if err := state.start(tf, proc, row, nil); err != nil {
+						b.Fatal(err)
+					}
+					if row++; row == bc.rows {
+						row = 0
+					}
 				}
-			}()
-			b.ReportAllocs()
-			row := 0
-			for b.Loop() {
-				if err := state.start(tf, proc, row, nil); err != nil {
-					b.Fatal(err)
-				}
-				if row++; row == bc.rows {
-					row = 0
-				}
-			}
+			})
 		})
 	}
 }
