@@ -897,16 +897,22 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		span.End()
 	}()
 
+	var err error
 	nativePaths := make([]string, 0, len(filePaths))
 	for _, filePath := range filePaths {
-		path, err := ParsePathAtService(filePath, l.name)
-		if err != nil {
-			return err
+		var path Path
+		if path, err = ParsePathAtService(filePath, l.name); err != nil {
+			break
 		}
 		nativePaths = append(nativePaths, l.toNativeFilePath(path.File))
 	}
-	err := removeLocalFiles(nativePaths...)
-	return invalidateFileCaches(ctx, filePaths, l.diskCache, l.memCache, err)
+	// A file can be gone also if the call fails.
+	if removeErr := removeLocalFiles(nativePaths...); err == nil {
+		err = removeErr // Keep the public MatrixOne code of a single error.
+	} else if removeErr != nil {
+		err = errors.Join(err, removeErr)
+	}
+	return invalidateFileCaches(ctx, filePaths[:len(nativePaths)], l.diskCache, l.memCache, err)
 }
 
 var _ ReaderWriterFileService = new(LocalFS)
