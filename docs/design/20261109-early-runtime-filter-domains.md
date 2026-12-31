@@ -156,6 +156,8 @@ Before allocating the filter, reserve its backing memory, coordinator state
 and bounded build and probe scratch within the execution budget and the 64 MiB
 query cap. Underestimating cardinality can reduce effectiveness but must never
 cause false negatives.
+The [bitmap for ordered join keys](#testing-ordered-join-keys-against-a-bitmap)
+is the one allocation outside this cap and has its own limit.
 
 ### Concurrent Bloom filter construction
 
@@ -303,6 +305,89 @@ matching customer still produce two rows.
 `EXPLAIN PHYPLAN ANALYZE`, `HashBuildExactKeySet` counts builds that
 skipped the hash table. Across four paired starts on one CN at SF100,
 mean Q3 time fell from 667.52 to 568.39 ms, saving 99.13 ms (14.85%).
+
+### Testing ordered join keys against a bitmap
+
+A Bloom filter spreads neighboring keys over all its blocks, up to 32 MiB,
+even when the scan reads the keys in order. In a bitmap, neighboring keys
+share cache lines. Since
+[#37173](https://github.com/matrixorigin/matrixone/pull/37173)
+(commit `28f813fac7`), one domain per query can build an exact bitmap in
+addition to its complete Bloom filter. Unlike the
+[bitmap shared with the join](#sharing-an-exact-bitmap-between-a-scan-and-its-join),
+it only filters the scan. The hash table is still built and the join still
+checks every match.
+
+**Planning.** After binding the ordinary domains,
+[`planOrderedBitmap`](../../pkg/sql/compile/local_runtime_filter_domain.go)
+picks the domain with the largest estimated gain. A candidate needs all of
+these:
+
+- ARM64, and a direct, unprepared SELECT placed on one CN.
+- An INNER join on one non-negative BIGINT key that leads the sort order of
+  both the probe table and the table supplying the build key. The build side
+  is itself a join, and build and scan each have at least two workers.
+- One target scan with this domain as its only filter. No other bitmap may
+  be planned for the domain.
+- A scan that runs to the end and is expected to keep more than a third of
+  its rows after its own filters.
+- Range-shuffle statistics for the build key. The sampled minimum and
+  maximum, rounded outward, set the bitmap's range.
+
+[`OrderedBitmapCost`](../../pkg/sql/colexec/runtimefilter/local_domain_ordered.go)
+weighs the estimated probe saving against clearing and filling the bitmap.
+It also derives the number of build rows at which the gain is used up.
+
+**Admission.** `PrepareOrderedBitmap` allocates and clears the bitmap before
+any pipeline starts. The charge, including metadata, is at most 80 MiB. That
+covers a range of about 640 million key values. It comes on top of the
+64 MiB cap for ordinary domains, so the worst case is 144 MiB per query.
+
+[`ReserveOptionalMemory`](../../pkg/vm/process/execution_resource_budget.go)
+requires room for the charge plus a margin of 64 MiB and a second charge.
+The query budget must have that much left. The CN budget and the measured
+free memory must also cover the margins of other admitted bitmaps. All
+limits are checked against one memory sample under the budget lock. If a
+configured free-memory measurement is unavailable, the bitmap is refused.
+Only other bitmaps see the margin: ordinary requests can still use it.
+
+**Build and fallback.** Producers add every batch to the Bloom filter and
+set bitmap bits with atomic ORs. The bitmap is discarded if a batch contains
+NULLs or is constant, a key falls outside the range, or the build reaches
+the row limit. Stale statistics can therefore cost the optimization but not
+a match. The last producer publishes the bitmap together with the Bloom
+filter. A refused or discarded bitmap leaves the Bloom filter in use, and
+PASS for the domain also drops the bitmap.
+
+**Probe.** The scan uses the bitmap for a flat, non-NULL batch of at least
+1,024 rows from a sorted block whose first and last keys differ by at most
+eight times the row count. Each key is range checked. All other batches,
+including rows already selected by an earlier predicate, use the Bloom
+filter.
+
+**Results.** TPC-H SF100 on Linux ARM64, warm data, one CN and ten cores,
+four paired starts with ten runs each:
+
+| Query | Before (ms) | After (ms) | Change (ms) | 95% interval (ms) | Change |
+|---|---:|---:|---:|---:|---:|
+| Q3 | 546.2 | 402.0 | -144.2 | -151.9 to -136.5 | -26.4% |
+| Q5 | 502.5 | 423.5 | -79.0 | -95.8 to -62.2 | -15.7% |
+| Q9 | 1,637.1 | 1,536.9 | -100.2 | -113.5 to -86.8 | -6.1% |
+
+Each of the three charged 75.5 MB and spent 11.6 to 14.2 ms clearing the
+bitmap, which the times include. The six control queries did not use it.
+Their changes ranged from -11.9 to +4.0 ms. With admission forced to refuse
+the bitmap, Q3 took 546.4 ms against 552.3 ms before the change.
+
+**Limits.** Block order and density are known only during the scan. If no
+block qualifies, the query pays for clearing and filling without a gain.
+Ordinary work can also use up the margin after admission and still come
+under memory pressure.
+
+`EXPLAIN PHYPLAN ANALYZE` shows `RuntimeDomainOrderedRefused` when admission
+fails. Otherwise it shows `RuntimeDomainOrderedBytes`, `ClearNs`, `FillNs`,
+`WaitNs` or `NoWait`, and `Ready` with the same prefix. `Ready` means that
+the bitmap was published, not that any batch used it.
 
 ### Domain state transitions
 
