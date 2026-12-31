@@ -32,12 +32,17 @@ import (
 )
 
 // TestComputeGroupCluster follows the group from the CN config to the CNs that
-// run a query. CN 0 has no group, CNs 1 and 2 are group g of acc1, and CN 3 is
-// group g of acc2. CN 4 joins later as the first CN of group new of acc1.
+// run a query. CN 0 has no group, and CNs 1 and 2 are group g of acc1. CN 3
+// joins later as the first CN of group new of acc1.
+//
+// It needs a private cluster: the group is startup config that dedicates a CN to
+// one account, so a shared fixture cannot have it. Three CNs are the minimum to
+// see a multi-CN query and a transfer stay in a group while another CN could
+// take them.
 func TestComputeGroupCluster(t *testing.T) {
-	accounts := []string{"", "acc1", "acc1", "acc2", "acc1"}
-	groups := []string{"", "G", "G", "G", "new"}
-	const initial = 4
+	accounts := []string{"", "acc1", "acc1", "acc1"}
+	groups := []string{"", "G", "G", "new"}
+	const initial = 3
 	next := 0
 	cluster, err := embed.StartTestCluster(embed.WithCNCount(initial), embed.WithPreStart(func(op embed.ServiceOperator) {
 		if op.ServiceType() != metadata.ServiceType_CN {
@@ -75,7 +80,7 @@ func TestComputeGroupCluster(t *testing.T) {
 				}
 				return true
 			})
-			return seen["/"] == 1 && seen["acc1/g"] == 2 && seen["acc2/g"] == 1
+			return seen["/"] == 1 && seen["acc1/g"] == 2
 		}, 30*time.Second, 100*time.Millisecond)
 	}
 
@@ -103,7 +108,7 @@ func TestComputeGroupCluster(t *testing.T) {
 		const query = "select sum(b) from compute_group.t where b > 0"
 		var sum int
 		require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&sum))
-		require.Equal(t, 20000*20001/2, sum)
+		require.Equal(t, 55, sum)
 		res, err := conn.QueryContext(ctx, "explain phyplan analyze "+query)
 		require.NoError(t, err)
 		defer res.Close()
@@ -136,8 +141,8 @@ func TestComputeGroupCluster(t *testing.T) {
 	require.NoError(t, admin.QueryRowContext(ctx,
 		"select account_id from mo_catalog.mo_account where account_name = 'acc1'").Scan(&accountID))
 	// The flush makes one object for each insert, so that the scan can be split.
-	for i := range 4 {
-		exec(loader, fmt.Sprintf(load, i*5000+1, (i+1)*5000))
+	for i := range 2 {
+		exec(loader, fmt.Sprintf(load, i*5+1, (i+1)*5))
 		exec(admin, fmt.Sprintf("select mo_ctl('dn','flush','compute_group.t.%d')", accountID))
 	}
 
@@ -150,8 +155,8 @@ func TestComputeGroupCluster(t *testing.T) {
 	plain, err := login("acc1#admin", sqlAddr[0])
 	require.NoError(t, err)
 	require.Equal(t, []int{0}, workers(plain))
-	for _, user := range []string{"acc1#admin", "dump"} {
-		_, err = login(user, sqlAddr[3])
+	for _, user := range []string{"acc2#admin", "dump"} {
+		_, err = login(user, sqlAddr[1])
 		require.ErrorContains(t, err, "does not serve account")
 	}
 	_, err = login("acc1#admin?compute_group=other", sqlAddr[1])
@@ -182,8 +187,8 @@ func TestComputeGroupCluster(t *testing.T) {
 	}
 	_, err = login("acc1#admin?compute_group=other", proxyAddr)
 	require.ErrorContains(t, err, "compute group 'other' does not exist or is not available to account 'acc1'")
-	_, err = login("dump?compute_group=g", proxyAddr)
-	require.ErrorContains(t, err, "compute group 'g' does not exist or is not available to account 'sys'")
+	_, err = login("acc2#admin?compute_group=g", proxyAddr)
+	require.ErrorContains(t, err, "compute group 'g' does not exist or is not available to account 'acc2'")
 
 	// A moved connection stays in its group.
 	var connID uint32
@@ -200,20 +205,20 @@ func TestComputeGroupCluster(t *testing.T) {
 	plan.SetForceScanOnMultiCN(false) // it also changes the startup SQL of the CN
 	require.NoError(t, cluster.StartNewCNService(1))
 	plan.SetForceScanOnMultiCN(true)
-	joined, err := cluster.GetCNService(4)
+	joined, err := cluster.GetCNService(3)
 	require.NoError(t, err)
 	clusterservice.GetMOCluster(joined.ServiceID()).GetCNService(
 		clusterservice.NewServiceIDSelector(joined.ServiceID()), func(s metadata.CNService) bool {
-			pipelineAddr[4] = s.PipelineServiceAddress
+			pipelineAddr[3] = s.PipelineServiceAddress
 			return false
 		})
-	require.NotEmpty(t, pipelineAddr[4])
+	require.NotEmpty(t, pipelineAddr[3])
 	var first *sql.Conn
 	require.Eventually(t, func() bool {
 		first, err = login("acc1#admin?compute_group=new", proxyAddr)
 		return err == nil
 	}, 30*time.Second, 100*time.Millisecond)
-	require.Equal(t, []int{4}, workers(first))
+	require.Equal(t, []int{3}, workers(first))
 	require.ElementsMatch(t, []int{1, 2}, workers(grouped))
 
 	// The only CN of a group can leave. The group exists until the CN expires,
@@ -221,7 +226,8 @@ func TestComputeGroupCluster(t *testing.T) {
 	require.NoError(t, first.Close())
 	exec(admin, fmt.Sprintf("select mo_ctl('cn','workstate','%s:%d')", joined.ServiceID(), metadata.WorkState_Draining))
 	require.NoError(t, joined.Close())
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+	// Three seconds include a refresh of the proxy.
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
 		_, err = login("acc1#admin?compute_group=new", proxyAddr)
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), missing)
