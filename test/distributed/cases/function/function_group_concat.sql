@@ -325,6 +325,18 @@ execute group_concat_growing_stmt;
 deallocate prepare group_concat_growing_stmt;
 drop temporary table group_concat_force_recompile;
 select group_concat(s order by s separator '') from group_concat_max_len_01;
+select group_concat(s) as val from group_concat_max_len_01 having false;
+show warnings;
+select group_concat(s) as val from group_concat_max_len_01 having count(*) < 0;
+show warnings;
+set @saved_branch_mode = @@sql_mode;
+set session sql_mode = 'STRICT_TRANS_TABLES';
+create table group_concat_branch(tag int, val varchar(16));
+insert into group_concat_branch select * from (select 1 tag, 'OK' val union all select 2, group_concat(s) from group_concat_max_len_01 having count(*) < 0) u where tag = 2 and val is not null;
+insert into group_concat_branch select * from (select 1 tag, 'OK' val union all select 2, group_concat(s) from group_concat_max_len_01) u where tag = 1 and val is not null;
+select * from group_concat_branch;
+drop table group_concat_branch;
+set session sql_mode = @saved_branch_mode;
 set session group_concat_max_len = 1024;
 drop table group_concat_max_len_01;
 

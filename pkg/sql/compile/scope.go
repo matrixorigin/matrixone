@@ -1893,7 +1893,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 	if err != nil {
 		return
 	}
-	if emptyScan {
+	if emptyScan || s.DataSource.aggregateRejected {
 		s.NodeInfo.Data = nil
 		readers = make([]engine.Reader, s.NodeInfo.Mcpu)
 		for i := range readers {

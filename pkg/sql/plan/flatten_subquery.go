@@ -676,16 +676,22 @@ func quantifiedAggregate(ref *plan.SubqueryRef, ctx *BindContext) bool {
 	return ref.Child != nil && len(ctx.aggregates) > 0 && len(ctx.windows) == 0
 }
 
+// numericToNumeric checks the declared range of DOUBLE(M,D), even for
+// integer inputs. Only an unrestricted DOUBLE is always wide enough.
+func isUnconstrainedDouble(t Type) bool {
+	return types.T(t.Id) == types.T_float64 && (t.Width == 0 || t.Scale < 0)
+}
+
 // The binder promotes integer operands for comparisons with AVG, wide
-// DECIMAL aggregates and unsigned lengths. Neither conversion can overflow.
+// DECIMAL aggregates and unsigned lengths. Only accept total conversions.
 func integerComparisonPromotion(expr *Expr) bool {
 	fn := expr.GetF()
 	if fn.GetFunc().GetObjName() != "cast" || !hasNonNilFunctionArgs(fn, 2) ||
 		fn.Args[1].GetT() == nil || !types.T(fn.Args[0].Typ.Id).IsInteger() {
 		return false
 	}
-	target := types.T(expr.Typ.Id)
-	return target == types.T_float64 || target == types.T_decimal128 && expr.Typ.Scale >= 0 && expr.Typ.Width-expr.Typ.Scale >= 20
+	t := expr.Typ
+	return isUnconstrainedDouble(t) || types.T(t.Id) == types.T_decimal128 && t.Scale >= 0 && t.Width-t.Scale >= 20
 }
 
 // A conditional comparison can run on a skipped row. Keep the original

@@ -232,7 +232,7 @@ func TestGroupScanReadersFailureCleanup(t *testing.T) {
 }
 
 func TestBuildReadersSkipsEmptyScanAcquisition(t *testing.T) {
-	for _, mode := range []string{"DROP"} {
+	for _, mode := range []string{"DROP", "aggregate"} {
 		for _, route := range []string{"local", "remote", "resolve"} {
 			for _, workers := range []int{1, 4} {
 				t.Run(fmt.Sprintf("%s/%s/workers=%d", mode, route, workers), func(t *testing.T) {
@@ -247,8 +247,8 @@ func TestBuildReadersSkipsEmptyScanAcquisition(t *testing.T) {
 					if route == "local" {
 						s.DataSource.Rel = &struct{ engine.Relation }{}
 					}
-					if mode == "FALSE" {
-						s.DataSource.FilterList = []*plan.Expr{plan2.MakeFalseExpr()}
+					if mode == "aggregate" {
+						s.DataSource.aggregateRejected = true
 					} else {
 						spec := plan2.MakeRuntimeFilter(101, false, 1, plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0), false)
 						s.DataSource.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{spec}
