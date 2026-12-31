@@ -1146,6 +1146,7 @@ buildUnits:
 	}
 
 	if dedupBuildKeepLast && hb.IgnoreRows.Count() > 0 {
+		displaced := hb.IgnoreRows.Count()
 		if needUniqueVec {
 			if err := hb.releaseOptionalRuntimeFilterKeys(proc); err != nil {
 				return err
@@ -1182,6 +1183,7 @@ buildUnits:
 			return err
 		}
 		hb.InputBatchRowCount = totalRowCount
+		proc.RecordReplaceDisplacements(displaced)
 		return nil
 	}
 	if hb.IsDedup && hb.OnDuplicateAction == plan.Node_IGNORE && hb.IgnoreRows.Count() > 0 {

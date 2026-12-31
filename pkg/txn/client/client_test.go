@@ -4525,3 +4525,143 @@ func TestMinTimestampDuringSnapshotUpdate(t *testing.T) {
 		require.True(t, c.MinTimestamp().IsEmpty())
 	}, WithTimestampWaiter(waiter))
 }
+
+func TestGCSnapshotsBoundedAndComplete(t *testing.T) {
+	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+	c := &txnClient{}
+	c.adjust()
+	ts := func(n uint32) timestamp.Timestamp {
+		return timestamp.Timestamp{PhysicalTime: 100, LogicalTime: n}
+	}
+	for i, snapshot := range []timestamp.Timestamp{ts(7), ts(6), ts(7), {}, ts(5), ts(2)} {
+		op := &txnOperator{}
+		op.SetSnapshotTS(snapshot)
+		c.activeTxns[i].txns["reader"] = op
+	}
+	minimum, points, complete := c.GCSnapshots(ts(6), 3)
+	require.True(t, complete)
+	require.Equal(t, ts(2), minimum)
+	require.ElementsMatch(t, []timestamp.Timestamp{ts(2), ts(5), ts(6)}, points)
+	minimum, points, complete = c.GCSnapshots(ts(7), 4)
+	require.True(t, complete)
+	require.Len(t, points, 4)
+	require.Equal(t, ts(2), minimum)
+	// Overflow before the last shard. Its older minimum must still win.
+	minimum, points, complete = c.GCSnapshots(ts(7), 1)
+	require.False(t, complete)
+	require.Nil(t, points)
+	require.Equal(t, ts(2), minimum)
+	minimum, points, complete = c.GCSnapshots(ts(1), 1)
+	require.True(t, complete)
+	require.Empty(t, points)
+	require.Equal(t, ts(2), minimum)
+}
+
+func TestGCSnapshotsCoverQueuedReaderThroughPublication(t *testing.T) {
+	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+	c := &txnClient{maxActiveTxn: 1}
+	c.adjust()
+	ts := timestamp.Timestamp{PhysicalTime: 27}
+	op := &txnOperator{}
+	op.reset.txnID = []byte("queued")
+	op.reset.waiter = newActiveTxnWaiter()
+	op.SetSnapshotTS(ts)
+	c.mu.waitActiveTxns.pushBack(op)
+	check := func() {
+		t.Helper()
+		minimum, points, complete := c.GCSnapshots(ts, 1)
+		require.True(t, complete)
+		require.Equal(t, ts, minimum)
+		require.Equal(t, []timestamp.Timestamp{ts}, points)
+	}
+	check()
+	c.mu.Lock()
+	ops := c.promoteWaitActiveTxnsLocked()
+	c.mu.Unlock()
+	require.Len(t, ops, 1)
+	require.Zero(t, c.mu.waitActiveTxns.size)
+	check() // The waiter has not yet been notified.
+	c.activateWaitActiveTxns(ops)
+	check()
+	c.removeActiveTxn("queued")
+	require.True(t, c.MinTimestamp().IsEmpty())
+}
+
+func TestGCSnapshotsKeepRCChildViewsUntilNextStatement(t *testing.T) {
+	RunTxnTests(func(c TxnClient, _ rpc.TxnSender) {
+		ctx := t.Context()
+		client := c.(*txnClient)
+		ts := func(n int64) timestamp.Timestamp { return timestamp.Timestamp{PhysicalTime: n} }
+		op, err := c.New(ctx, timestamp.Timestamp{}, WithSkipPushClientReady(), WithSnapshotTS(ts(10)))
+		require.NoError(t, err)
+		tc := op.(*txnOperator)
+		tc.BeginStatementCallbacks()
+		// The child can still be reading at 10 after repeated lock conflicts.
+		tc.SetSnapshotTS(ts(20))
+		tc.SetSnapshotTS(ts(30))
+		minimum, points, complete := client.GCSnapshots(ts(25), 10)
+		require.True(t, complete)
+		require.Equal(t, ts(10), minimum)
+		require.ElementsMatch(t, []timestamp.Timestamp{ts(10), ts(20)}, points)
+		require.Equal(t, ts(30), c.MinTimestamp())
+		tc.BeginStatementCallbacks()
+		minimum, points, complete = client.GCSnapshots(ts(25), 10)
+		require.True(t, complete)
+		require.Equal(t, ts(30), minimum)
+		require.Empty(t, points)
+
+		for n := 1; n <= maxPriorSnapshots+1; n++ {
+			tc.SetSnapshotTS(ts(30 + int64(n)))
+		}
+		_, points, complete = client.GCSnapshots(ts(30+maxPriorSnapshots-1), 64)
+		require.True(t, complete)
+		require.Len(t, points, maxPriorSnapshots)
+		minimum, points, complete = client.GCSnapshots(ts(30+maxPriorSnapshots), 64)
+		require.False(t, complete)
+		require.Equal(t, ts(30), minimum)
+		require.Nil(t, points)
+		require.NoError(t, op.Rollback(ctx))
+		restarted, err := client.RestartTxn(ctx, op, timestamp.Timestamp{}, WithSkipPushClientReady(), WithSnapshotTS(ts(200)))
+		require.NoError(t, err)
+		minimum, points, complete = client.GCSnapshots(ts(100), 64)
+		require.True(t, complete)
+		require.Empty(t, points)
+		require.Equal(t, ts(200), minimum)
+		require.NoError(t, restarted.Rollback(ctx))
+	})
+}
+
+func TestGCSnapshotsConcurrentStatementHandoff(t *testing.T) {
+	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+	c := &txnClient{}
+	c.adjust()
+	op := &txnOperator{}
+	op.SetSnapshotTS(timestamp.Timestamp{PhysicalTime: 8})
+	c.activeTxns[0].txns["reader"] = op
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := int64(9); i <= 1024; i++ {
+			if i%8 == 1 {
+				op.BeginStatementCallbacks()
+			}
+			op.SetSnapshotTS(timestamp.Timestamp{PhysicalTime: i})
+		}
+	}()
+	defer func() { <-done }()
+	end := timestamp.Timestamp{PhysicalTime: 1024}
+	for range 128 {
+		minimum, points, complete := c.GCSnapshots(end, 9)
+		require.True(t, complete)
+		require.NotEmpty(t, points)
+		// Each statement inherits the last point from its predecessor,
+		// then advances eight times.
+		require.Zero(t, minimum.PhysicalTime%8)
+		// All points in a report must belong to one statement, including
+		// the immutable prefix read after releasing the snapshot lock.
+		for _, point := range points {
+			require.GreaterOrEqual(t, point.PhysicalTime, minimum.PhysicalTime)
+			require.Less(t, point.PhysicalTime, minimum.PhysicalTime+int64(len(points)))
+		}
+	}
+}
