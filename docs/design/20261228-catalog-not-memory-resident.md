@@ -22,7 +22,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
 | 3.7 | Count the tables of an account before reading them | #37000 | merged |
-| 3.8 | `SHOW TABLES`, `SHOW COLUMNS` and similar queries read only the rows of their account | #37003 | in review |
+| 3.8 | `SHOW TABLES`, `SHOW COLUMNS` and similar queries read only the rows of their account | #37003 | merged |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | #36633 | merged |
 | 4.2 | Work that walks all tables stops doing so | | |
@@ -46,6 +46,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | merged |
 | 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #37000 | merged |
 | 4.9.5 | A CN asks once for a table that was dropped | #37000 | merged |
+| 4.9.6 | Create tables faster: the duplicate check copies no key columns, and background tasks look only at tasks of their table | #37039 | merged |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
@@ -57,12 +58,19 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
 | 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
 | 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | merged |
-| 6.7 | A restart reads only what it needs: 2.5 s with 1M tables | #37003 | in review |
+| 6.7 | A restart reads only what it needs: 2.5 s with 1M tables | #37003 | merged |
+| 6.8 | The lock service keeps nothing for an account without locks | #37052 | in review |
+| 6.9 | A CN forgets the counters of idle tables without a primary key | #37052 | in review |
+| 6.10 | TN: opening a table finds its rows in memory with the primary key index, not with a scan of all catalog blocks in memory | #37052 | in review |
+| 6.11 | A restart does not search the last checkpoint for tables that the log creates | #37052 | in review |
+| 6.12 | The table statistics job opens tables in the order of the catalog, so the TN reads each catalog block once | #37052 | in review |
+| 6.13 | TN: a database frees the maps of its tables when the tables are unloaded | #37052 | in review |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
 | 7.3 | Small objects: fragmentation of the heap, and 23% of the CPU of a busy CN for garbage collection | | open |
 | 7.4 | TN: a load that fills many small tables is faster than the flush of their rows | | open |
+| 7.5 | CN: the counter of a visible `AUTO_INCREMENT` column stays, about 1 KB per table that the CN created or inserted into. To drop it, a CN must first give back the values that it reserved | | open |
 
 Update this table in every PR that belongs to the plan. After each phase, run a short stress test. Bugs that it finds are fixed in `main` and in `4.2-dev`. A phase may be split further when it starts.
 
@@ -326,7 +334,7 @@ A removed entry cannot be pinned again; who still has it opens the table again. 
 
 `latestKnownDMLPrepare` is the only value that is in no checkpoint. On unload it is merged into a fixed array of timestamps, indexed by a hash of the table ID. A load starts from that value. A collision can only make an `AUTO_INCREMENT` reset retry with a newer snapshot.
 
-**6. Databases** (4.4.3) need about 1 KB each, and 100,000 databases would need about 100 MB. A database follows the rules of tables: it has pins and a used mark, and the same job unloads it, after its last table. It is opened by its ID with a scan of the ID column of `mo_database` (13 blocks for 100,000 databases), or by its name with the primary key.
+**6. Databases** (4.4.3) need about 1 KB each, and 100,000 databases would need about 100 MB. (That is without the maps of their tables. A Go map keeps its memory when entries are deleted, so each database kept about 20 KB for the 300 relations that it once had open. With 20M relations this was 650 MB, and the estimate of the TN did not count it. Now a database makes new maps when three quarters of its tables are unloaded, and the estimate counts them, 6.13.) A database follows the rules of tables: it has pins and a used mark, and the same job unloads it, after its last table. It is opened by its ID with a scan of the ID column of `mo_database` (13 blocks for 100,000 databases), or by its name with the primary key.
 
 - A transaction pins the databases that it uses. An open table keeps its database in the catalog. A load of a table has its own pin, because it can go on after its callers gave up.
 - A database is never altered, and its row has all that the entry has. So it does not need a finished checkpoint before it is unloaded.
@@ -379,6 +387,8 @@ Item 6.2 looked at the rest:
 | SQL ready, same log (one run) | not measured | 0.52 s |
 
 So a restart is within the target, unless very many tables changed since the last checkpoint. The time then depends on the changed tables, not on the tables that exist. With a cache of 2 GiB instead of 512 MiB, the TN opens in 1.3 s, so a larger cache is not the solution.
+
+The worst case is a restart in the middle of a load that creates tables, because the log then has the changes of up to five minutes. With 9.5M relations, the log had 175,000 transactions and the TN needed 365 s. It looked for each new table in the last checkpoint, and a table that is not there costs the most to look for. The TN knows the largest table ID in the checkpoint, and now skips the search for larger ones (6.11). With 11.7M relations and 270,000 transactions in the log it took 86 s. A CN waits 30 s for the TN and then exits, as on `main`, so after such a restart something must start the CNs again.
 
 These times are for connections to a CN. Clients use the proxy, and it took 5 to 30 s longer (6.3). It waited until HAKeeper gave up on its own previous process, because a proxy did not say when it closed. Then it did not know the CNs until its next refresh, up to 5 s later. Now a proxy withdraws when it closes, and looks for CNs when a connection has none: the first query through the proxy succeeds within 0.3 s after the containers are up, in 6 restarts. After a crash a new proxy still waits up to 30 s, because the old one could still be routing.
 

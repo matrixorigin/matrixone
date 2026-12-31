@@ -253,6 +253,18 @@ func informationSchemaSubscriptionTableAuthorizationPredicate() string {
 		"OR (rp.privilege_level = 'd' AND rp.obj_id = tbl.reldatabase_id)))))"
 }
 
+// SQL-authored table and column comments have apostrophes doubled in the
+// catalog for DDL replay. Decode only the value projection; the physical
+// catalog and generated DDL retain their original encoding, including raw
+// backslashes and historical view identities.
+func informationSchemaCommentColumnValues(ddl string) string {
+	return strings.ReplaceAll(ddl, "mc.att_comment as COLUMN_COMMENT", "replace(mc.att_comment, '''''', '''') as COLUMN_COMMENT")
+}
+
+func informationSchemaCommentTableValues(ddl string) string {
+	return strings.ReplaceAll(ddl, "cast(rel_comment as text) AS TABLE_COMMENT", "cast(replace(rel_comment, '''''', '''') as text) AS TABLE_COMMENT")
+}
+
 func informationSchemaQueryPublicationTables(ddl string) string {
 	// Keep the private kind outside the physical VIEW APPLY branch. Only the
 	// subscription projection labels a row without a catalog ID as a VIEW.
@@ -670,7 +682,7 @@ func AdaptLegacyInformationSchemaColumnsDDL(definition string) (string, bool) {
 	// derived and already carries current column authority and projections,
 	// so it passes through byte-stable under the same rule as its 4.0.18
 	// predecessor.
-	if definition == InformationSchemaColumnsPreDefaultGeneratedDDL() || definition == InformationSchemaColumnsPreQueryPublicationDDL {
+	if definition == InformationSchemaColumnsPreDefaultGeneratedDDL() || definition == InformationSchemaColumnsPreQueryPublicationDDL || definition == InformationSchemaColumnsPreCommentValueDDL {
 		return definition, true
 	}
 	for _, legacy := range []string{InformationSchemaColumnsV41DDL, InformationSchemaColumnsV46DDL, InformationSchemaColumnsV46UpgradeDDL, InformationSchemaColumnsV58DDL()} {
@@ -687,7 +699,7 @@ func AdaptLegacyInformationSchemaColumnsDDL(definition string) (string, bool) {
 // the caller's namespace. The persisted templates and projections do not change.
 func ViewMetadataColumnsDDL(definition string) (string, bool) {
 	definition = canonicalColumnsViewDDL(definition)
-	known := definition == InformationSchemaColumnsDDL ||
+	known := definition == InformationSchemaColumnsDDL || definition == InformationSchemaColumnsPreCommentValueDDL ||
 		definition == InformationSchemaColumnsV100DDL() || definition == InformationSchemaColumnsV109DDL() ||
 		isPreAttributesColumnsDDL(definition) ||
 		definition == InformationSchemaColumnsV110DDL() || definition == InformationSchemaColumnsBinaryFamilyNullDDL() ||
@@ -740,7 +752,7 @@ func IsInformationSchemaColumnsMigrationDDL(definition string) bool {
 		definition == InformationSchemaColumnsBinaryFamilyNullDDL() ||
 		definition == InformationSchemaColumns4018DDL() ||
 		definition == InformationSchemaColumnsPreDefaultGeneratedDDL() ||
-		definition == InformationSchemaColumnsDDL
+		definition == InformationSchemaColumnsDDL || definition == InformationSchemaColumnsPreCommentValueDDL
 }
 
 func canonicalColumnsViewDDL(definition string) string {
@@ -985,8 +997,9 @@ var (
 		" WHEN 3 then 'utf8'", "", " WHEN 3 then 'utf8_bin'", "",
 	).Replace(InformationSchemaColumnsV46DDL)
 	InformationSchemaColumnsPreQueryPublicationDDL = informationSchemaColumnsWithBoolTinyIntOneDDL()
-	InformationSchemaColumnsDDL                    = informationSchemaQueryPublicationColumns(InformationSchemaColumnsPreQueryPublicationDDL)
-	InformationSchemaColumnsLocalCurrentDDL        = informationSchemaColumnsWithLocalPhysicalIndexFilter(InformationSchemaColumnsV41DDL)
+	InformationSchemaColumnsPreCommentValueDDL     = informationSchemaQueryPublicationColumns(InformationSchemaColumnsPreQueryPublicationDDL)
+	InformationSchemaColumnsDDL                    = informationSchemaCommentColumnValues(InformationSchemaColumnsPreCommentValueDDL)
+	InformationSchemaColumnsLocalCurrentDDL        = informationSchemaCommentColumnValues(informationSchemaColumnsWithLocalPhysicalIndexFilter(InformationSchemaColumnsV41DDL))
 
 	InformationSchemaProfilingDDL = "CREATE TABLE information_schema.PROFILING (" +
 		"QUERY_ID int NOT NULL DEFAULT '0'," +
@@ -1132,10 +1145,11 @@ var (
 	InformationSchemaTablesPreQueryPublicationDDL = strings.ReplaceAll(InformationSchemaTablesV118DDL,
 		catalog.NonTemporaryTableSQLPredicate("tbl"),
 		catalog.NonTemporaryTableSQLPredicate("tbl")+" and "+catalog.NonIndexRelationSQLPredicate("tbl"))
-	InformationSchemaTablesCurrentDDL      = informationSchemaQueryPublicationTables(InformationSchemaTablesPreQueryPublicationDDL)
-	InformationSchemaTablesLocalCurrentDDL = strings.Replace(InformationSchemaTablesV41DDL,
+	InformationSchemaTablesPreCommentValueDDL = informationSchemaQueryPublicationTables(InformationSchemaTablesPreQueryPublicationDDL)
+	InformationSchemaTablesCurrentDDL         = informationSchemaCommentTableValues(InformationSchemaTablesPreCommentValueDDL)
+	InformationSchemaTablesLocalCurrentDDL    = informationSchemaCommentTableValues(strings.Replace(InformationSchemaTablesV41DDL,
 		catalog.NonTemporaryTableSQLPredicate("tbl"),
-		catalog.NonTemporaryTableSQLPredicate("tbl")+" and "+catalog.NonIndexRelationSQLPredicate("tbl"), 1)
+		catalog.NonTemporaryTableSQLPredicate("tbl")+" and "+catalog.NonIndexRelationSQLPredicate("tbl"), 1))
 
 	InformationSchemaPartitionsDDL = informationSchemaPartitionsCreate +
 		informationSchemaMetadataVisibilityCTE() + "SELECT " +
