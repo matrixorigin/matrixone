@@ -1145,6 +1145,15 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		guardPagination := subID == paginationWindowID &&
 			(!crossedAggregate || len(subCtx.groups) != 0 || aggregateRowDeleted)
 		guardGrouped := len(subCtx.groups) > 0 && len(joinPreds) > 0
+		if guardGrouped && subCtx.sampleFunc.hasSampleFunc {
+			// SAMPLE has no aggregate slot for MIN(1). Keep computed outputs
+			// below the scalar join so a missing sample null-extends them.
+			if builder.scalarSampleProjects == nil {
+				builder.scalarSampleProjects = make(map[int32]struct{})
+			}
+			builder.scalarSampleProjects[subCtx.projectTag] = struct{}{}
+			guardGrouped = false
+		}
 		if subquery.Child != nil {
 			if finalizeProjection {
 				newExpr, err := builder.generateRowComparisonWithProjects(

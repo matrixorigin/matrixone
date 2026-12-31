@@ -558,6 +558,17 @@ func TestCorrelatedPaginationGuardsComputedScalar(t *testing.T) {
 	}
 }
 
+func TestGroupedScalarSample(t *testing.T) {
+	p := mustPlanSQL(t, "select (1,5) = (select 1, sample(n2.N_NATIONKEY, 1 rows) from nation n2 "+
+		"where n2.N_NATIONKEY = 5 and n1.N_NATIONKEY = 1 group by n2.N_REGIONKEY) from nation n1")
+	for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
+		if node.NodeType == plan.Node_PROJECT && len(node.ProjectList) >= 2 && node.ProjectList[0].GetLit() != nil {
+			return
+		}
+	}
+	t.Fatal("sample literal must stay below the scalar join")
+}
+
 func TestGroupedScalarProjectionGuard(t *testing.T) {
 	for _, tt := range []struct {
 		name, expression, predicate, suffix string

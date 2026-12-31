@@ -242,6 +242,7 @@ select p.id from parent_agg p where (select coalesce(sum(c.v), 0) from child_agg
 select p.id from parent_agg p where (select ifnull(max(c.v), -1) from child_agg c where c.corr_key = p.corr_key group by c.corr_key) = -1 order by p.id;
 select p.id, (select cast(coalesce(sum(c.v), 0) as signed) from child_agg c where c.corr_key = p.corr_key group by c.corr_key having count(*) > 1) as kept from parent_agg p order by p.id;
 select p.id, (select cast(coalesce(sum(c.v), 0) as signed) from child_agg c where c.corr_key = p.corr_key group by c.corr_key having count(*) > (select min(id) from parent_agg)) as kept from parent_agg p order by p.id;
+select p.id, cast((1,5) = (select 1, sample(c.v, 1 rows) from child_agg c where c.v = 5 and p.id = 1 group by c.corr_key) as signed) as sampled from parent_agg p order by p.id;
 select p.id from parent_agg p where (select coalesce(sum(c.v), 0) from child_agg c where c.corr_key = p.corr_key group by c.corr_key having count(*) > 1) is not null order by p.id;
 -- The unmatched group containing the smallest BIGINT must not evaluate ABS.
 select o.id, (select coalesce(abs(min(a.id)), 0) from null_ext_a a where a.id = o.id group by a.id) as v from null_ext_o o order by o.id;

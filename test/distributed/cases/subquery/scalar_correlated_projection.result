@@ -536,6 +536,12 @@ select p.id, (select cast(coalesce(sum(c.v), 0) as signed) from child_agg c wher
 2  ¦  null  𝄀
 3  ¦  null  𝄀
 4  ¦  null
+select p.id, cast((1,5) = (select 1, sample(c.v, 1 rows) from child_agg c where c.v = 5 and p.id = 1 group by c.corr_key) as signed) as sampled from parent_agg p order by p.id;
+➤ id[4,32,0]  ¦  sampled[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null
 select p.id from parent_agg p where (select coalesce(sum(c.v), 0) from child_agg c where c.corr_key = p.corr_key group by c.corr_key having count(*) > 1) is not null order by p.id;
 ➤ id[4,32,0]  𝄀
 1
