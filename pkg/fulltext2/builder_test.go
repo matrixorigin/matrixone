@@ -18,6 +18,7 @@
 package fulltext2
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -152,6 +153,62 @@ func TestReachedSegmentCapDataBytes(t *testing.T) {
 	require.NoError(t, b2.Add("t", 0, int64(1)))
 	b2.SetInclude(int64(1), []any{nil, "ab"})
 	require.EqualValues(t, 10, b2.NumDataBytes()) // 8 pk + 0 + 2
+}
+
+func TestBuilderLongTermSegmentCap(t *testing.T) {
+	// Share the input string to exercise the real byte cap without allocating 512 MiB.
+	const size = 64 << 10
+	word := strings.Repeat("a", size)
+	const rows = DefaultDataBytesCapacity / size
+	for _, path := range []string{"Add", "SetDoc"} {
+		t.Run(path, func(t *testing.T) {
+			b := NewBuilder("long", int32(types.T_int64))
+			for pk := int64(1); pk <= rows; pk++ {
+				if path == "Add" {
+					require.NoError(t, b.Add(word, 0, pk))
+				} else {
+					b.SetDoc(pk, []WordPos{{Word: word}}, nil)
+				}
+				require.Equal(t, pk == rows, ReachedSegmentCap(b, 0, 0), "pk=%d", pk)
+			}
+			require.Equal(t, rows*(size+8), b.NumDataBytes())
+			require.EqualValues(t, rows, b.NumPostings())
+		})
+	}
+}
+
+func TestBuilderReplaceLongTerms(t *testing.T) {
+	b := NewBuilder("replace", int32(types.T_int64))
+	const pk = int64(1)
+	long := strings.Repeat("a", 64<<10)
+	shorter := strings.Repeat("中", 43)
+	feed(t, b, pk, long, long)
+	require.EqualValues(t, 8+2*len(long), b.NumDataBytes())
+
+	for range 2 {
+		b.SetDoc(pk, []WordPos{{Word: ""}, {Word: shorter, Pos: 7}}, []any{"ab"})
+		require.EqualValues(t, 8+len(shorter)+2, b.NumDataBytes())
+		require.Equal(t, 1, b.NumPostings())
+		require.Equal(t, []string{shorter}, b.docs[0].Terms)
+		require.Equal(t, []int32{7}, b.docs[0].Positions)
+		terms := b.docs[0].Terms
+		for _, old := range terms[len(terms):cap(terms)] {
+			require.Empty(t, old)
+		}
+	}
+	b.SetDoc(pk, []WordPos{{Word: "x"}}, nil)
+	require.EqualValues(t, 8, b.NumDataBytes()) // short words fit the posting budget
+	require.Equal(t, []string{"x"}, b.docs[0].Terms)
+	b.SetDoc(pk, []WordPos{{Word: long}}, nil)
+	require.EqualValues(t, 8+len(long), b.NumDataBytes())
+	b.SetDoc(pk, nil, nil)
+	require.Equal(t, 1, b.NumDocs()) // keep the shadow doc
+	require.Zero(t, b.NumPostings())
+	require.EqualValues(t, 8, b.NumDataBytes())
+	terms := b.docs[0].Terms
+	for _, old := range terms[:cap(terms)] {
+		require.Empty(t, old)
+	}
 }
 
 // TestBuilderPostingSplitStreaming: the streaming seal pattern the build paths use —

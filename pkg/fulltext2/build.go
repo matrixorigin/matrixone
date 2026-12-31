@@ -254,11 +254,9 @@ const DefaultBuildCapacity int64 = 1000000
 // doc shape. See ReachedSegmentCap.
 const DefaultPostingCapacity int64 = 8_000_000
 
-// DefaultDataBytesCapacity bounds the retained variable-width PAYLOAD heap — the copied
-// varlena primary-key and INCLUDE-column bytes held in Builder.docs — which neither the doc
-// cap nor the posting cap covers. A corpus of one-token rows (postings ≈ docs) with wide
-// VARCHAR/BLOB pk or INCLUDE values reaches neither of those caps yet can retain up to
-// DefaultBuildCapacity docs' worth of near-max varlena data (tens of GiB) before sealing.
+// DefaultDataBytesCapacity bounds the retained payload in Builder.docs that the doc
+// and posting caps miss. Even one-token rows can retain GiBs of wide primary keys,
+// INCLUDE values or whole json_value terms before hitting either count limit.
 // 512 MiB keeps that payload heap in the same ~512 MB per-segment envelope as the posting
 // cap, so total build peak stays bounded regardless of doc shape. See ReachedSegmentCap.
 const DefaultDataBytesCapacity int64 = 512 << 20 // 512 MiB
@@ -267,7 +265,7 @@ const DefaultDataBytesCapacity int64 = 512 << 20 // 512 MiB
 // per-segment build-memory bounds: the doc cap (max_index_capacity, bounds the docmap/liveOrd
 // heap for a many-tiny-docs index), the posting cap (max_postings_capacity, bounds the
 // positional posting heap for a few-long-docs index), or the payload-bytes cap (bounds the
-// retained varlena pk + INCLUDE heap for a wide-varlena corpus). Non-positive doc/posting caps
+// retained pk, INCLUDE and long term bytes). Non-positive doc/posting caps
 // fall back to their defaults. Every streaming build path (CREATE TVF, CDC TailBuilder,
 // MERGE/REBUILD compaction) seals on this single predicate so peak build memory is one bounded
 // segment.
@@ -298,11 +296,7 @@ type Builder struct {
 	ordMap   map[any]int64 // normalized pk -> ord
 	docs     []TokenizedDoc
 	postings int64 // total term occurrences Add'd (one Add == one posting)
-	// dataBytes is the retained variable-width payload heap: the copied varlena pk bytes plus
-	// the retained INCLUDE value bytes across all open docs. It is the memory dimension the doc
-	// and posting caps miss (a one-token row with a huge VARCHAR pk/INCLUDE), so ReachedSegmentCap
-	// also seals on it. Kept in lock-step: docOrd adds a new doc's pk bytes; SetDoc/SetInclude
-	// add the new INCLUDE bytes and subtract the superseded ones on replace.
+	// dataBytes counts pk, INCLUDE and long term bytes across live documents.
 	dataBytes int64
 	opts      []BuildOpt // carried into FinishSegments (e.g. WithPositionFree)
 }
@@ -330,6 +324,16 @@ func includeDataBytes(include []any) int64 {
 		n += anyDataBytes(v)
 	}
 	return n
+}
+
+// The posting budget already covers ordinary fixed-buffer tokenizer words.
+// Whole json_value leaves can be arbitrarily longer. Charge their full byte
+// length per occurrence, as each occurrence can retain its own string.
+func termDataBytes(word string) int64 {
+	if len(word) <= tokenizer.MAX_TOKEN_SIZE {
+		return 0
+	}
+	return int64(len(word))
 }
 
 // NewBuilder creates a Builder for an index id and source pk type (types.T). Pass
@@ -364,6 +368,7 @@ func (b *Builder) Add(word string, pos int32, pk any) error {
 	b.docs[ord].Terms = append(b.docs[ord].Terms, word)
 	b.docs[ord].Positions = append(b.docs[ord].Positions, pos)
 	b.postings++
+	b.dataBytes += termDataBytes(word)
 	return nil
 }
 
@@ -380,6 +385,10 @@ func (b *Builder) SetDoc(pk any, words []WordPos, include []any) {
 	ord := b.docOrd(pk)
 	d := &b.docs[ord]
 	b.postings -= int64(len(d.Terms)) // drop the prior version's postings before rewriting
+	for i, word := range d.Terms {
+		b.dataBytes -= termDataBytes(word)
+		d.Terms[i] = "" // a shorter or empty replacement must not pin old strings
+	}
 	d.Terms = d.Terms[:0]
 	d.Positions = d.Positions[:0]
 	d.DocLen = 0
@@ -389,6 +398,7 @@ func (b *Builder) SetDoc(pk any, words []WordPos, include []any) {
 		}
 		d.Terms = append(d.Terms, w.Word)
 		d.Positions = append(d.Positions, w.Pos)
+		b.dataBytes += termDataBytes(w.Word)
 	}
 	b.postings += int64(len(d.Terms))
 	// An upsert supersedes the prior version's INCLUDE values in lock-step with its terms;
@@ -421,8 +431,7 @@ func (b *Builder) SetInclude(pk any, include []any) {
 // NumDocs returns the number of distinct documents added so far.
 func (b *Builder) NumDocs() int { return len(b.docs) }
 
-// NumDataBytes returns the retained variable-width payload heap (copied varlena pk + INCLUDE
-// bytes) — the dimension DefaultDataBytesCapacity bounds in ReachedSegmentCap.
+// NumDataBytes returns the pk, INCLUDE and long term bytes charged to DefaultDataBytesCapacity.
 func (b *Builder) NumDataBytes() int64 { return b.dataBytes }
 
 // NumPostings returns the number of term occurrences Add'd so far (one Add == one
