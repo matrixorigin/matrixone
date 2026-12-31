@@ -103,6 +103,9 @@ func (db *DB) replayTablesOnDemand(ctx context.Context, replayer *checkpoint.Ckp
 		zap.Uint64("max-table-id", maxID))
 	loader := db.newTableLoader(db.BGCheckpointRunner.FinishedCheckpoints())
 	db.Catalog.StartReplayTables(ctx, func(ctx context.Context, database *catalog.DBEntry, name string, id uint64) (*catalog.TableEntry, error) {
+		if id > maxID {
+			return nil, moerr.GetOkExpectedEOB() // The log creates it.
+		}
 		return loader.Load(ctx, db.TxnMgr.OpenOfflineTxn(end), database, database.GetTenantID(), name, id)
 	})
 	return nil

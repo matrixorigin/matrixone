@@ -16,7 +16,6 @@ package testutil
 
 import (
 	"context"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,8 +75,7 @@ type TestDisttaeEngine struct {
 	insertEntryMaxCount      int
 	newTxnMu                 sync.Mutex
 
-	rootDir string
-	wrapFS  func(fileservice.FileService) fileservice.FileService
+	wrapFS func(fileservice.FileService) fileservice.FileService
 }
 
 func setServerLevelParams(de *TestDisttaeEngine) {
@@ -270,29 +268,30 @@ func (de *TestDisttaeEngine) NewTxnOperator(
 	return op, err
 }
 
-func (de *TestDisttaeEngine) waitLogtail(ctx context.Context) error {
-	ts := de.Now()
-	ticker := time.NewTicker(time.Millisecond * 10)
-	ctx, cancel := context.WithTimeoutCause(ctx, time.Second*60, moerr.CauseWaitLogtail)
+// PartitionSnapshot waits for CN replay through the timestamp used by the
+// iterators. A successful subscription alone does not establish this boundary.
+func (de *TestDisttaeEngine) PartitionSnapshot(
+	ctx context.Context, databaseID, tableID uint64, ts types.TS,
+) (*logtailreplay.PartitionState, error) {
+	target := ts.ToTimestamp()
+	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute, moerr.CauseWaitLogtail)
 	defer cancel()
-
-	done := false
-	for !done {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	client := de.Engine.PushClient()
+	for {
+		applied := client.LatestLogtailAppliedTime()
+		ready := client.IsSubscriberReady()
+		if ready && applied.GreaterEq(target) {
+			return de.Engine.GetOrCreateLatestPart(ctx, 0, databaseID, tableID).Snapshot(), nil
+		}
 		select {
 		case <-ctx.Done():
-			return moerr.AttachCause(ctx, moerr.NewInternalErrorNoCtx("wait partition state waterline timeout"))
+			return nil, moerr.AttachCause(ctx, moerr.NewInternalErrorNoCtxf(
+				"wait partition state waterline: target=%v applied=%v ready=%t", target, applied, ready))
 		case <-ticker.C:
-			latestAppliedTS := de.Engine.PushClient().LatestLogtailAppliedTime()
-			ready := de.Engine.PushClient().IsSubscriberReady()
-			if latestAppliedTS.GreaterEq(ts) && ready {
-				done = true
-			}
-			logutil.Infof("wait logtail, latestAppliedTS: %s, targetTS: %s, done: %v, subscriberReady: %v\n",
-				latestAppliedTS.ToStdTime().String(), ts.ToStdTime().String(), done, ready)
 		}
 	}
-
-	return nil
 }
 
 func (de *TestDisttaeEngine) analyzeDataObjects(state *logtailreplay.PartitionState,
@@ -436,16 +435,11 @@ func (de *TestDisttaeEngine) GetPartitionStateStats(
 ) (
 	stats PartitionStateStats, err error) {
 
-	if err = de.waitLogtail(ctx); err != nil {
+	ts := types.TimestampToTS(de.Now())
+	state, err := de.PartitionSnapshot(ctx, databaseId, tableId, ts)
+	if err != nil {
 		return stats, err
 	}
-
-	var (
-		state *logtailreplay.PartitionState
-	)
-
-	ts := types.TimestampToTS(de.Now())
-	state = de.Engine.GetOrCreateLatestPart(ctx, 0, databaseId, tableId).Snapshot()
 
 	// data objects
 	if err = de.analyzeDataObjects(state, &stats, ts); err != nil {
@@ -485,10 +479,6 @@ func (de *TestDisttaeEngine) Close(ctx context.Context) {
 	de.wg.Wait()
 	de.Engine.Close()
 	de.queryClient.Close()
-
-	if err := os.RemoveAll(de.rootDir); err != nil {
-		logutil.Errorf("remove root dir failed (%s): %v", de.rootDir, err)
-	}
 }
 
 func (de *TestDisttaeEngine) GetTable(

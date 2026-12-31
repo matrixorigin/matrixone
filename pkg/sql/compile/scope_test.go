@@ -2832,9 +2832,22 @@ func TestBroadcastJoinMapReferencesCountProbeWorkers(t *testing.T) {
 					if opType == vm.Product {
 						require.Contains(t, job.PreScopes, buildScope)
 						require.Len(t, job.PreScopes, len(tc.want)+1)
-					} else {
+					} else if _, localProbe := tc.want[c.addr]; localProbe {
 						require.Len(t, job.PreScopes, len(tc.want))
-						require.Contains(t, job.PreScopes[0].PreScopes, buildScope)
+						var localBuild *Scope
+						for _, producer := range job.PreScopes {
+							if sameExecutionNode(producer.NodeInfo, buildScope.NodeInfo) {
+								require.Nil(t, localBuild, "one build on the source CN")
+								localBuild = producer
+							}
+						}
+						require.NotNil(t, localBuild)
+						require.Len(t, localBuild.PreScopes, 1)
+						require.Same(t, buildScope, localBuild.PreScopes[0],
+							"the colocated build owns the serial source directly")
+					} else {
+						require.Contains(t, job.PreScopes, buildScope, "a coordinator source stays beside the remote builds")
+						require.Len(t, job.PreScopes, len(tc.want)+1)
 					}
 					require.False(t, owner.RootOp.(*merge.Merge).Partial,
 						"auxiliary job must not change the result receiver range")
@@ -2862,13 +2875,15 @@ func TestBroadcastJoinMapReferencesCountProbeWorkers(t *testing.T) {
 func TestBroadcastSharedJoinPreservesSourcePlacement(t *testing.T) {
 	for _, opType := range []vm.OpType{vm.HashJoin, vm.LoopJoin} {
 		for _, tc := range []struct {
-			name   string
-			source string
-			probes []string
+			name      string
+			source    string
+			sourceDOP int
+			probes    []string
 		}{
-			{"remote_colocated", "cn2:6001", []string{"cn2:6001", "cn2:6001"}},
-			{"mixed_groups", "cn2:6001", []string{"cn1:6001", "cn1:6001", "cn2:6001"}},
-			{"source_without_probe", "cn3:6001", []string{"cn2:6001", "cn2:6001"}},
+			{"remote_colocated", "cn2:6001", 1, []string{"cn2:6001", "cn2:6001"}},
+			{"mixed_groups", "cn2:6001", 1, []string{"cn1:6001", "cn1:6001", "cn2:6001"}},
+			{"source_without_probe", "cn3:6001", 1, []string{"cn2:6001", "cn2:6001"}},
+			{"remote_parallel_source", "cn2:6001", 2, []string{"cn2:6001", "cn2:6001"}},
 		} {
 			t.Run(fmt.Sprintf("%d/%s", opType, tc.name), func(t *testing.T) {
 				c := NewMockCompile(t)
@@ -2880,8 +2895,12 @@ func TestBroadcastSharedJoinPreservesSourcePlacement(t *testing.T) {
 				node := &plan.Node{Stats: &plan.Stats{HashmapStats: &plan.HashMapStats{}}}
 				source := newScope(Remote)
 				source.Proc = c.proc.NewNoContextChildProc(0)
-				source.RootOp = value_scan.NewArgument()
-				source.NodeInfo = engine.Node{Addr: tc.source, Mcpu: 1}
+				if tc.sourceDOP == 1 {
+					source.RootOp = value_scan.NewArgument()
+				} else {
+					source.RootOp = table_scan.NewArgument()
+				}
+				source.NodeInfo = engine.Node{Addr: tc.source, Mcpu: tc.sourceDOP}
 				probes := make([]*Scope, len(tc.probes))
 				for i, addr := range tc.probes {
 					probes[i] = newScope(Remote)
@@ -2908,21 +2927,35 @@ func TestBroadcastSharedJoinPreservesSourcePlacement(t *testing.T) {
 				}
 				var sourceOwner *Scope
 				for _, build := range job.PreScopes {
-					if len(build.PreScopes) > 0 && build.PreScopes[0] == source {
+					if walkScopes([]*Scope{build}, func(s *Scope) bool { return s == source }) {
+						require.Nil(t, sourceOwner)
 						sourceOwner = build
 					}
 					require.Nil(t, findPipelineExternalLocalReceiver(build), "each producer fragment must contain its local receivers")
 				}
-				require.NotNil(t, sourceOwner, "source must belong to an independent build, never a probe or coordinator relay")
+				require.NotNil(t, sourceOwner, "source must belong to an independent build")
 				require.Equal(t, wantOwner, sourceOwner.NodeInfo.Addr)
 				require.Equal(t, tc.source, source.NodeInfo.Addr)
-				dispatchOp := source.RootOp.(*dispatch.Dispatch)
+				direct := wantOwner == tc.source && tc.sourceDOP == 1
+				senders := 1
 				if wantOwner == tc.source {
-					require.Len(t, dispatchOp.LocalRegs, 1, "colocated payload must retain the original in-process edge")
-					require.Same(t, sourceOwner.Proc.Reg.MergeReceivers[0], dispatchOp.LocalRegs[0])
-				} else {
-					require.Empty(t, dispatchOp.LocalRegs)
+					senders = tc.sourceDOP
 				}
+				var sender *Scope
+				if direct {
+					sender = source
+				} else {
+					require.Len(t, sourceOwner.PreScopes, 1)
+					sender = sourceOwner.PreScopes[0]
+					require.Equal(t, Merge, sender.Magic)
+					require.Equal(t, wantOwner, sender.NodeInfo.Addr)
+					require.Equal(t, []*Scope{source}, sender.PreScopes)
+					require.Equal(t, senders, sender.Proc.Reg.MergeReceivers[0].NilBatchCnt)
+					require.Same(t, sender.Proc.Reg.MergeReceivers[0], source.RootOp.(*connector.Connector).Reg)
+				}
+				dispatchOp := sender.RootOp.(*dispatch.Dispatch)
+				require.Len(t, dispatchOp.LocalRegs, 1)
+				require.Same(t, sourceOwner.Proc.Reg.MergeReceivers[0], dispatchOp.LocalRegs[0])
 				for _, probe := range probes {
 					require.Empty(t, probe.PreScopes)
 				}
@@ -2936,22 +2969,18 @@ func TestBroadcastSharedJoinPreservesSourcePlacement(t *testing.T) {
 				wireScope, withoutOutput := getScopeForRemoteRunEncoding(sourceOwner)
 				require.False(t, withoutOutput)
 				require.Equal(t, vm.HashBuild, wireScope.RootOp.OpType())
-				data, err := encodeScope(wireScope)
-				require.NoError(t, err)
-				decoded, err := decodeScope(data, c.proc, false, nil)
-				require.NoError(t, err)
-				t.Cleanup(func() {
-					decoded.FreeOperator(c)
-					decoded.release()
-				})
+				decoded := roundTripBroadcastPlacementScope(t, c, sourceOwner)
 				require.Len(t, decoded.PreScopes, 1)
 				d := decoded.PreScopes[0].RootOp.(*dispatch.Dispatch)
-				if wantOwner == tc.source {
-					require.Same(t, decoded.Proc.Reg.MergeReceivers[0], d.LocalRegs[0])
-				} else {
-					normalizeRemoteDispatchReceiverAddresses(decoded, wantOwner)
-					require.Len(t, decoded.RemoteReceivRegInfos, 1)
-					require.Equal(t, wantOwner, decoded.RemoteReceivRegInfos[0].FromAddr, "retained dispatch uses the old first-build caller, not the coordinator")
+				require.Same(t, decoded.Proc.Reg.MergeReceivers[0], d.LocalRegs[0])
+				require.Empty(t, decoded.RemoteReceivRegInfos)
+				if !direct {
+					relay := decoded.PreScopes[0]
+					require.Equal(t, senders, relay.Proc.Reg.MergeReceivers[0].NilBatchCnt)
+					require.Len(t, relay.PreScopes, 1)
+					require.Equal(t, Remote, relay.PreScopes[0].Magic)
+					require.Equal(t, tc.source, relay.PreScopes[0].NodeInfo.Addr)
+					require.Same(t, relay.Proc.Reg.MergeReceivers[0], relay.PreScopes[0].RootOp.(*connector.Connector).Reg)
 				}
 			})
 		}

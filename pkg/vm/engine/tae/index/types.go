@@ -57,6 +57,8 @@ type SecondaryIndex interface {
 	Delete(key any) (old uint32, err error)
 	DeleteAt(key []byte, row uint32) error
 	Search(key []byte) ([]uint32, error)
+	// SearchPrefix calls visit with the rows of all keys that start with prefix.
+	SearchPrefix(prefix []byte, visit func(rows []uint32))
 	String() string
 	Size() int
 }

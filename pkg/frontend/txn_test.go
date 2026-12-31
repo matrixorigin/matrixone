@@ -483,6 +483,103 @@ func newTxnChainSession(t *testing.T, ctx context.Context, tc client.TxnClient) 
 		})
 }
 
+func TestTransactionCompletionDefaults(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	for _, tc := range []struct {
+		mode, sql      string
+		chain, release bool
+	}{
+		{"CHAIN", "commit", true, false},
+		{"CHAIN", "rollback work no release", true, false},
+		{"CHAIN", "commit and no chain", false, false},
+		{"CHAIN", "rollback release", true, true},
+		{"RELEASE", "rollback work", false, true},
+		{"RELEASE", "commit and no chain", false, true},
+		{"RELEASE", "rollback and chain no release", true, false},
+		{"RELEASE", "commit and chain", true, true},
+		{"RELEASE", "commit no release", false, false},
+	} {
+		t.Run(tc.mode+"/"+tc.sql, func(t *testing.T) {
+			ses := newMockErrSession4(t, ctx, gomock.NewController(t),
+				func(context.Context, timestamp.Timestamp, ...TxnOption) (client.TxnOperator, error) {
+					return newTestTxnOp(), nil
+				})
+			defer ses.Close()
+			require.NoError(t, ses.SetSessionSysVar(ctx, "completion_type", tc.mode))
+			stmt, err := mysql.ParseOne(ctx, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ec := &ExecCtx{reqCtx: ctx, ses: ses, stmt: stmt, input: &UserInput{sql: tc.sql}, clientSQLRequest: true}
+			defer ec.Close()
+			h := ses.GetTxnHandler()
+			old := newTestTxnOp()
+			h.txnOp = old
+			require.NoError(t, executeStmtWithWorkspace(ses, nil, ec))
+			require.Equal(t, 1, old.commitCalls+old.rollbackCalls)
+			require.Equal(t, tc.chain, h.InActiveTxn())
+			require.Equal(t, tc.release, ec.releaseConnection)
+			if tc.chain {
+				require.NoError(t, executeTxnControl(t, ctx, ses, "rollback"))
+				require.False(t, h.InActiveTxn(), "internal rollback must not chain")
+			}
+		})
+	}
+}
+
+func TestTransactionReleaseFailure(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	for _, sql := range []string{"commit release", "rollback release"} {
+		t.Run(sql, func(t *testing.T) {
+			ses := newMockErrSession3(t, ctx, gomock.NewController(t))
+			defer ses.Close()
+			old := newTestTxnOp()
+			old.commitErr = moerr.NewInternalErrorNoCtx("commit failed")
+			old.mod = modRollbackError
+			ses.GetTxnHandler().txnOp = old
+			stmt, err := mysql.ParseOne(ctx, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ec := &ExecCtx{reqCtx: ctx, ses: ses, stmt: stmt, input: &UserInput{sql: sql}, clientSQLRequest: true}
+			defer ec.Close()
+			err = executeStmtWithWorkspace(ses, nil, ec)
+			if sql == "commit release" {
+				require.ErrorIs(t, err, old.commitErr)
+				require.Equal(t, 1, old.commitCalls)
+			} else {
+				require.ErrorContains(t, err, "throw error")
+				require.Equal(t, 1, old.rollbackCalls)
+			}
+			require.Equal(t, 1, old.commitCalls+old.rollbackCalls)
+			require.False(t, ec.releaseConnection)
+		})
+	}
+}
+
+func TestTransactionReleaseResponse(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 37119)
+	ses.SetTenantInfo(GetBackgroundTenant())
+	ses.setRoutineManager(&RoutineManager{})
+	proto := ses.GetResponser().MysqlRrWr()
+	proto.SetU32(CAPABILITY, CLIENT_PROTOCOL_41|CLIENT_MULTI_STATEMENTS)
+	rt := NewRoutine(t.Context(), proto, getPu("").SV)
+	defer rt.releaseRoutineCtx()
+	rt.setSession(ses)
+	rt.increaseCount(nil)
+	// Read both requests at once. Neither the sibling statement nor the
+	// read-ahead PING may appear in the terminal RELEASE response.
+	wire.mod = testConnModReadBuffer
+	wire.rbuf = makePacket(append([]byte{byte(COM_QUERY)}, "commit work release; select 1"...), 0)
+	wire.rbuf = append(wire.rbuf, makePacket([]byte{byte(COM_PING)}, 0)...)
+	msg, err := proto.Read()
+	require.NoError(t, err)
+	err = rt.handleRequest(ToRequest(msg))
+	require.ErrorIs(t, err, moerr.GetMysqlClientQuit())
+	packets := splitProtocolPackets(t, wire.data)
+	require.Len(t, packets, 1)
+	require.Equal(t, byte(1), wire.data[3])
+	require.Zero(t, wireOKPacketStatus(t, packets[0])&SERVER_MORE_RESULTS_EXISTS)
+}
+
 func TestTransactionChainRestoredIdleAutocommit(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	for _, sql := range []string{"commit and chain", "rollback and chain"} {
