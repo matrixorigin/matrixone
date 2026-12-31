@@ -4511,6 +4511,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.addBoundedDeleteIndexRuntimeFilters(rootID)
 		if standaloneSelect {
 			builder.fetchGroupColumnsLate(rootID)
+			builder.groupByLabelKey(rootID)
 		}
 		// after this ,never call ReCalcNodeStats again !!!
 
