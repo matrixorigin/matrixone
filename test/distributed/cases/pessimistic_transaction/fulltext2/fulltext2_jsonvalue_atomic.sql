@@ -191,8 +191,8 @@ alter table oversized_cdc alter reindex ft_limit_cdc fulltext2 force_sync;
 -- @ignore:6
 -- @wait_expect(2, 60)
 show index status from oversized_cdc;
-select id from oversized_cdc where match(doc) against('before' in boolean mode) order by id;
-select id from oversized_cdc where match(doc) against('after' in boolean mode) order by id;
+-- Insert a post-REBUILD row and wait for CDC before the first MATCH so
+-- multi-CN runs do not warm another CN's search cache before CDC finishes.
 set @ft_cdc = (select index_table_name from mo_catalog.mo_indexes where name = 'ft_limit_cdc' and algo = 'fulltext2' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'oversized_cdc') limit 1);
 set @prev_tail = -1;
 insert into oversized_cdc values (4,'{"a":"recovered"}');
@@ -201,6 +201,8 @@ prepare wait_json from @wait_sql;
 -- @wait_expect(2, 120)
 execute wait_json;
 deallocate prepare wait_json;
+select id from oversized_cdc where match(doc) against('before' in boolean mode) order by id;
+select id from oversized_cdc where match(doc) against('after' in boolean mode) order by id;
 select id from oversized_cdc where match(doc) against('recovered' in boolean mode) order by id;
 drop table if exists oversized_cdc;
 drop database if exists ft2_jv_atomic;

@@ -269,6 +269,15 @@ func (idx *Index) SearchText(query []byte, tok tokenizer.Tokenizer, algo ScoreAl
 	return idx.SearchPhrase(tokenizePhraseSlots(tok, query), algo, k, filter), nil
 }
 
+// maxPrefixDFCacheBytes bounds memory retained by dictionary-expanded prefix DF
+// memoization per query, so a broad prefix scan over long json_value leaves
+// cannot pin unbounded dictionary keys until query end. Explicit query-owned
+// terms are always memoized in dfCache since the query already retains them.
+const (
+	maxPrefixDFCacheBytes      = 1 << 20 // 1 MiB
+	prefixDFCacheEntryOverhead = 64
+)
+
 // globalStats carries the corpus-global scoring inputs (N, average doc length, and
 // per-term document frequency) so a boolean query scores every segment on the SAME
 // scale. Without it each segment used its LOCAL N/df, so appending a CDC tail shifted
@@ -289,12 +298,14 @@ type globalStats struct {
 	phraseDFLimit    int // shared stream ceiling, zero for ranked queries
 	phraseDFReserved int
 	phraseDFSlots    int
-	// mu guards dfCache/phraseDfCache. The serial search path never contends; the
+	// mu guards dfCache/prefixDfCache/phraseDfCache. The serial search path never contends; the
 	// parallel multi-segment search (SearchBoolean with threadsSearch) shares ONE gs
 	// across worker goroutines, so every cache read/write is taken under mu. Each df/
 	// phraseDf is still computed at most once (the lock is held across the compute).
-	mu      sync.Mutex
-	dfCache map[string]int
+	mu            sync.Mutex
+	dfCache       map[string]int
+	prefixDfCache map[string]int
+	prefixDfBytes int
 	// phraseDfCache memoizes only the corpus-global phrase COUNT per phrase (an int),
 	// never the per-segment hit slices — see phraseDf. Retaining the slices would defeat
 	// the no-LIMIT streaming O(one segment) bound: a low-selectivity phrase over many
@@ -367,15 +378,9 @@ func (gs *globalStats) df(term string) int {
 	return d
 }
 
-func (gs *globalStats) dfUntil(term string, stop func() bool) (int, bool) {
-	gs.mu.Lock()
-	defer gs.mu.Unlock()
-	if stop != nil && stop() {
-		return 0, false
-	}
-	if d, ok := gs.dfCache[term]; ok {
-		return d, true
-	}
+// sumLiveDF computes term's corpus-global live document frequency across all segments.
+// Caller holds gs.mu.
+func (gs *globalStats) sumLiveDF(term string, stop func() bool) (int, bool) {
 	d := 0
 	for si, seg := range gs.idx.segments {
 		if stop != nil && stop() {
@@ -397,12 +402,35 @@ func (gs *globalStats) dfUntil(term string, stop func() bool) (int, bool) {
 	if stop != nil && stop() {
 		return 0, false
 	}
-	// A prefix can visit the entire dictionary. Keep the historical key
-	// size bound for memoization so a streaming search cannot pin every
-	// long json_value leaf across all loaded segments until query end.
-	if len(term) <= maxTermBytes {
-		gs.dfCache[term] = d
+	return d, true
+}
+
+func (gs *globalStats) dfUntil(term string, stop func() bool) (int, bool) {
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	if stop != nil && stop() {
+		return 0, false
 	}
+	if d, ok := gs.dfCache[term]; ok {
+		return d, true
+	}
+	if gs.prefixDfCache != nil {
+		if d, ok := gs.prefixDfCache[term]; ok {
+			if gs.dfCache == nil {
+				gs.dfCache = make(map[string]int)
+			}
+			gs.dfCache[term] = d
+			return d, true
+		}
+	}
+	d, ok := gs.sumLiveDF(term, stop)
+	if !ok {
+		return 0, false
+	}
+	if gs.dfCache == nil {
+		gs.dfCache = make(map[string]int)
+	}
+	gs.dfCache[term] = d
 	return d, true
 }
 
@@ -415,15 +443,32 @@ func (gs *globalStats) idfFor(seg *Segment, term string, pl *termPostings) float
 	return idfSquared(gs.n, gs.df(term))
 }
 
-// dfBytes is df for a term held as bytes; only a term not yet cached is copied.
+// dfBytes is df for a dictionary-expanded prefix term held as bytes.
+// Exact query-owned terms live in dfCache; prefix-expanded terms are memoized
+// separately under a per-query byte budget so broad prefix scans over long
+// json_value leaves cannot retain unbounded dictionary memory.
 func (gs *globalStats) dfBytes(term []byte) int {
 	gs.mu.Lock()
-	d, ok := gs.dfCache[string(term)]
-	gs.mu.Unlock()
-	if ok {
+	defer gs.mu.Unlock()
+	if d, ok := gs.dfCache[string(term)]; ok {
 		return d
 	}
-	return gs.df(string(term))
+	if gs.prefixDfCache != nil {
+		if d, ok := gs.prefixDfCache[string(term)]; ok {
+			return d
+		}
+	}
+	key := string(term)
+	d, _ := gs.sumLiveDF(key, nil)
+	entryBytes := len(key) + prefixDFCacheEntryOverhead
+	if gs.prefixDfBytes+entryBytes <= maxPrefixDFCacheBytes {
+		if gs.prefixDfCache == nil {
+			gs.prefixDfCache = make(map[string]int)
+		}
+		gs.prefixDfCache[key] = d
+		gs.prefixDfBytes += entryBytes
+	}
+	return d
 }
 
 // idfForDFBytes is idfForDF for a term held as bytes.

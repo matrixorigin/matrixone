@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/stretchr/testify/require"
 )
 
@@ -178,11 +179,262 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, single, parallel)
 	}
-	total := 0
-	for term := range gs.dfCache {
-		total += len(term)
+	require.Empty(t, gs.dfCache, "prefix expansion must not populate exact-term dfCache")
+	require.LessOrEqual(t, gs.prefixDfBytes, maxPrefixDFCacheBytes)
+
+	t.Run("over_budget_cap", func(t *testing.T) {
+		var segs []*Segment
+		const (
+			numSegs    = 4
+			docsPerSeg = 8
+			leafLen    = 64 << 10 // 32 unique leaves = 2 MiB > 1 MiB default prefix DF cache budget
+		)
+		for i := 0; i < numSegs; i++ {
+			b := NewBuilder("cap-"+strconv.Itoa(i), int32(types.T_int64))
+			for j := 0; j < docsPerSeg; j++ {
+				pk := int64(docsPerSeg*i + j + 1)
+				require.NoError(t, b.Add(strings.Repeat("p", leafLen)+strconv.Itoa(int(pk)), 0, pk))
+			}
+			segs = append(segs, loadedSeg(t, b))
+		}
+		capIdx := NewIndex(segs, nil)
+		defer capIdx.Free()
+		q, err := buildBooleanQuery("p*", ParserJSONValue)
+		require.NoError(t, err)
+
+		capGS := capIdx.newGlobalStats()
+		var got []Result
+		for _, s := range segs {
+			hits, err := s.SearchBoolean(q, BM25, numSegs*docsPerSeg, nil, capGS)
+			require.NoError(t, err)
+			require.Len(t, hits, docsPerSeg)
+			got = append(got, hits...)
+		}
+		require.Len(t, got, numSegs*docsPerSeg)
+		require.Empty(t, capGS.dfCache, "prefix expansion must stay separated from exact-term dfCache")
+		require.LessOrEqual(t, capGS.prefixDfBytes, maxPrefixDFCacheBytes)
+		require.Less(t, len(capGS.prefixDfCache), numSegs*docsPerSeg, "prefix DF cache must stop inserting once budget is full")
+		retained := 0
+		for term := range capGS.prefixDfCache {
+			retained += len(term) + prefixDFCacheEntryOverhead
+		}
+		require.Equal(t, capGS.prefixDfBytes, retained)
+		require.LessOrEqual(t, retained, maxPrefixDFCacheBytes)
+
+		capIdx.threadsSearch = 1
+		single, err := capIdx.SearchBoolean(q, BM25, numSegs*docsPerSeg, nil)
+		require.NoError(t, err)
+		capIdx.threadsSearch = 4
+		parallel, err := capIdx.SearchBoolean(q, BM25, numSegs*docsPerSeg, nil)
+		require.NoError(t, err)
+		require.Equal(t, single, parallel)
+		require.Len(t, single, numSegs*docsPerSeg)
+		for _, hit := range got {
+			require.Equal(t, single[0].Score, hit.Score)
+		}
+	})
+
+	t.Run("repeated_prefix_term_memoized_within_budget", func(t *testing.T) {
+		const numSegs = 8
+		long128 := strings.Repeat("r", maxTermBytes+1)
+		long4k := strings.Repeat("r", 4096) + "tail"
+		segs := make([]*Segment, 0, numSegs)
+		for i := 0; i < numSegs; i++ {
+			b := NewBuilder("rep-"+strconv.Itoa(i), int32(types.T_int64))
+			pk := int64(i + 1)
+			require.NoError(t, b.Add(long128, 0, pk))
+			require.NoError(t, b.Add(long4k, 1, pk))
+			segs = append(segs, loadedSeg(t, b))
+		}
+		repIdx := NewIndex(segs, nil)
+		defer repIdx.Free()
+		q, err := buildBooleanQuery("r*", ParserJSONValue)
+		require.NoError(t, err)
+
+		repGS := repIdx.newGlobalStats()
+		hits0, err := segs[0].SearchBoolean(q, BM25, numSegs, nil, repGS)
+		require.NoError(t, err)
+		require.Len(t, hits0, 1)
+		require.Empty(t, repGS.dfCache)
+		require.Equal(t, map[string]int{long128: numSegs, long4k: numSegs}, repGS.prefixDfCache)
+
+		// Detaching repGS.idx proves segments 1..7 hit prefixDfCache with zero cross-segment scans.
+		savedIdx := repGS.idx
+		repGS.idx = nil
+		defer func() { repGS.idx = savedIdx }()
+		for _, s := range segs[1:] {
+			hits, err := s.SearchBoolean(q, BM25, numSegs, nil, repGS)
+			require.NoError(t, err)
+			require.Len(t, hits, 1)
+			require.Equal(t, hits0[0].Score, hits[0].Score)
+		}
+	})
+}
+
+func TestGlobalStatsMemoizesLongExplicitTerms(t *testing.T) {
+	const numSegs = 8
+	long128 := strings.Repeat("a", maxTermBytes+1)
+	long4k := strings.Repeat("b", 4096)
+
+	segs := make([]*Segment, 0, numSegs)
+	for i := 0; i < numSegs; i++ {
+		b := NewBuilder("s-"+strconv.Itoa(i), int32(types.T_int64))
+		pk := int64(i + 1)
+		require.NoError(t, b.Add(long128, 0, pk))
+		require.NoError(t, b.Add(long4k, 1, pk))
+		// Distinct doc lengths give unique positive BM25 scores (df=8 < N=16),
+		// making top-k ordering deterministic across serial and parallel workers.
+		for p := 0; p < i; p++ {
+			require.NoError(t, b.Add("pad", int32(p+2), pk))
+		}
+		require.NoError(t, b.Add("filler", 0, pk+1000))
+		segs = append(segs, loadedSeg(t, b))
 	}
-	require.Zero(t, total, "prefix expansion must not retain unbounded keys")
+	idx := NewIndex(segs, nil)
+	defer idx.Free()
+
+	t.Run("dfUntil_scans_segments_once", func(t *testing.T) {
+		for _, term := range []string{long128, long4k} {
+			gs := idx.newGlobalStats()
+			var stopChecks int
+			stop := func() bool {
+				stopChecks++
+				return false
+			}
+			df, ok := gs.dfUntil(term, stop)
+			require.True(t, ok)
+			require.Equal(t, numSegs, df)
+			// Cache miss: 1 entry check + numSegs loop checks + 1 post-loop check.
+			require.Equal(t, numSegs+2, stopChecks)
+			require.Equal(t, map[string]int{term: numSegs}, gs.dfCache)
+			require.Nil(t, gs.prefixDfCache)
+
+			// Subsequent lookups across the remaining segments must hit dfCache with 0 segment visits.
+			for i := 1; i < numSegs; i++ {
+				before := stopChecks
+				df, ok = gs.dfUntil(term, stop)
+				require.True(t, ok)
+				require.Equal(t, numSegs, df)
+				require.Equal(t, 1, stopChecks-before, "cached lookup must not scan segments again")
+			}
+		}
+	})
+
+	t.Run("wand_stream_conjunctive_boolean_daat_zero_rescan", func(t *testing.T) {
+		disjClauses := []clause{{kind: clauseTerm, terms: []string{long128}, weight: 1}}
+		conjClauses := []clause{
+			{kind: clauseTerm, terms: []string{long128}, weight: 1},
+			{kind: clauseTerm, terms: []string{long4k}, weight: 1},
+		}
+		boolQ := BoolQuery{must: conjClauses}
+
+		// 1. WAND (queryCeilingWAND + buildWandIters + searchWANDInto)
+		gs := idx.newGlobalStats()
+		h := newTopKHeap(numSegs, numSegs)
+		require.Greater(t, segs[0].queryCeilingWAND(disjClauses, BM25, gs, gs.avgdl(segs[0])), float32(0))
+		segs[0].searchWANDInto(disjClauses, BM25, numSegs, nil, gs, h, 0, nil)
+		require.Equal(t, map[string]int{long128: numSegs}, gs.dfCache)
+		saved := gs.idx
+		gs.idx = nil
+		for si := 1; si < numSegs; si++ {
+			require.Greater(t, segs[si].queryCeilingWAND(disjClauses, BM25, gs, gs.avgdl(segs[si])), float32(0))
+			segs[si].searchWANDInto(disjClauses, BM25, numSegs, nil, gs, h, si, nil)
+		}
+		gs.idx = saved
+		require.Equal(t, numSegs, h.Len())
+
+		// 2. streamWAND (no-LIMIT BM25 / disjunctive boolean)
+		gs = idx.newGlobalStats()
+		var streamed int
+		sink := newStreamSink(idx, false, nil, func(out *vectorindex.SearchOutput) error {
+			streamed += out.Keys.N
+			return nil
+		})
+		segs[0].streamWAND(disjClauses, BM25, gs, nil, sink)
+		require.Equal(t, map[string]int{long128: numSegs}, gs.dfCache)
+		gs.idx = nil
+		for si := 1; si < numSegs; si++ {
+			segs[si].streamWAND(disjClauses, BM25, gs, nil, sink)
+		}
+		gs.idx = saved
+		sink.flush()
+		require.NoError(t, sink.err)
+		require.Equal(t, numSegs, streamed)
+
+		// 3. searchConjunctiveTermsInto
+		gs = idx.newGlobalStats()
+		h = newTopKHeap(numSegs, numSegs)
+		segs[0].searchConjunctiveTermsInto(conjClauses, BM25, numSegs, nil, gs, h, 0, nil)
+		require.Equal(t, map[string]int{long128: numSegs, long4k: numSegs}, gs.dfCache)
+		gs.idx = nil
+		for si := 1; si < numSegs; si++ {
+			segs[si].searchConjunctiveTermsInto(conjClauses, BM25, numSegs, nil, gs, h, si, nil)
+		}
+		gs.idx = saved
+		require.Equal(t, numSegs, h.Len())
+
+		// 4. evalBoolean
+		gs = idx.newGlobalStats()
+		var evalHits int
+		require.NoError(t, segs[0].evalBoolean(boolQ, BM25, nil, gs, func(int, float32) { evalHits++ }))
+		require.Equal(t, map[string]int{long128: numSegs, long4k: numSegs}, gs.dfCache)
+		gs.idx = nil
+		for si := 1; si < numSegs; si++ {
+			require.NoError(t, segs[si].evalBoolean(boolQ, BM25, nil, gs, func(int, float32) { evalHits++ }))
+		}
+		gs.idx = saved
+		require.Equal(t, numSegs, evalHits)
+
+		// 5. scanBooleanDAAT
+		gs = idx.newGlobalStats()
+		var daatHits int
+		segs[0].scanBooleanDAAT(boolQ, BM25, nil, gs, func(int64, float32) { daatHits++ })
+		require.Equal(t, map[string]int{long128: numSegs, long4k: numSegs}, gs.dfCache)
+		gs.idx = nil
+		for si := 1; si < numSegs; si++ {
+			segs[si].scanBooleanDAAT(boolQ, BM25, nil, gs, func(int64, float32) { daatHits++ })
+		}
+		gs.idx = saved
+		require.Equal(t, numSegs, daatHits)
+	})
+
+	t.Run("end_to_end_serial_parallel_parity", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			pattern string
+			boolean bool
+		}{
+			{"bool_128", long128, true},
+			{"nl_128", long128, false},
+			{"bool_4k", long4k, true},
+			{"conj_both", "+" + long128 + " +" + long4k, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				idx.threadsSearch = 1
+				s1, err := idx.SearchQuery([]byte(tc.pattern), tc.boolean, ParserJSONValue, BM25, numSegs, nil)
+				require.NoError(t, err)
+				idx.threadsSearch = 4
+				s4, err := idx.SearchQuery([]byte(tc.pattern), tc.boolean, ParserJSONValue, BM25, numSegs, nil)
+				require.NoError(t, err)
+				require.Equal(t, s1, s4)
+				require.Len(t, s1, numSegs)
+
+				var st1, st4 int
+				idx.threadsSearch = 1
+				require.NoError(t, idx.StreamQuery([]byte(tc.pattern), tc.boolean, ParserJSONValue, BM25, nil, false, func(out *vectorindex.SearchOutput) error {
+					st1 += out.Keys.N
+					return nil
+				}))
+				idx.threadsSearch = 4
+				require.NoError(t, idx.StreamQuery([]byte(tc.pattern), tc.boolean, ParserJSONValue, BM25, nil, false, func(out *vectorindex.SearchOutput) error {
+					st4 += out.Keys.N
+					return nil
+				}))
+				require.Equal(t, numSegs, st1)
+				require.Equal(t, numSegs, st4)
+			})
+		}
+	})
 }
 
 func TestJSONValueNestedLeaves(t *testing.T) {

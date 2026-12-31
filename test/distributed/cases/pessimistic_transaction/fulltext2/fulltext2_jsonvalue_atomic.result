@@ -402,12 +402,6 @@ alter table oversized_cdc alter reindex ft_limit_cdc fulltext2 force_sync;
 show index status from oversized_cdc;
 ➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
 ft_limit_cdc  ¦  oversized_cdc  ¦  running  ¦  null  ¦  0  ¦  0  ¦  2026-12-31 00:00:00
-select id from oversized_cdc where match(doc) against('before' in boolean mode) order by id;
-id
-1
-select id from oversized_cdc where match(doc) against('after' in boolean mode) order by id;
-id
-3
 set @ft_cdc = (select index_table_name from mo_catalog.mo_indexes where name = 'ft_limit_cdc' and algo = 'fulltext2' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'oversized_cdc') limit 1);
 set @prev_tail = -1;
 insert into oversized_cdc values (4,'{"a":"recovered"}');
@@ -417,6 +411,12 @@ execute wait_json;
 ➤ json_ready[-7,1,0]  𝄀
 1
 deallocate prepare wait_json;
+select id from oversized_cdc where match(doc) against('before' in boolean mode) order by id;
+id
+1
+select id from oversized_cdc where match(doc) against('after' in boolean mode) order by id;
+id
+3
 select id from oversized_cdc where match(doc) against('recovered' in boolean mode) order by id;
 id
 4

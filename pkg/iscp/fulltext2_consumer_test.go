@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -402,15 +403,17 @@ func TestRunFulltext2OversizedKeyPermanentError(t *testing.T) {
 			c.sqlBufSendCh <- blob
 			close(c.sqlBufSendCh)
 
+			var watermarkCalls atomic.Int32
 			r := &MockRetriever{
 				dtype: ISCPDataType_Tail,
 				updateWatermark: func(context.Context, string, client.TxnOperator) error {
-					t.Fatal("watermark must not advance on oversized key")
-					return nil
+					watermarkCalls.Add(1)
+					return errors.New("watermark must not advance on oversized key")
 				},
 			}
 			errch := make(chan error, 2)
 			RunFulltext2(c, t.Context(), errch, r)
+			require.Zero(t, watermarkCalls.Load(), "watermark must not advance on oversized key")
 			require.Len(t, errch, 1)
 			got := <-errch
 			require.True(t, isPermanentError(got), "%v", got)
@@ -423,6 +426,7 @@ func TestRunFulltext2OversizedKeyPermanentError(t *testing.T) {
 
 	t.Run("consume_oversized_then_normal_row", func(t *testing.T) {
 		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
 		defer func() { require.Zero(t, mp.CurrNB()) }()
 
 		bat := testutil.NewBatchWithVectors(
@@ -454,16 +458,18 @@ func TestRunFulltext2OversizedKeyPermanentError(t *testing.T) {
 			rowdata:   make([]any, 2),
 			rowdelete: make([]any, 1),
 		}
+		var watermarkCalls atomic.Int32
 		r := &MockRetriever{
 			dtype:       ISCPDataType_Tail,
 			insertBatch: insertBat,
 			deleteBatch: delBat,
 			updateWatermark: func(context.Context, string, client.TxnOperator) error {
-				t.Fatal("watermark must not advance on oversized key")
-				return nil
+				watermarkCalls.Add(1)
+				return errors.New("watermark must not advance on oversized key")
 			},
 		}
 		got := c.Consume(t.Context(), r)
+		require.Zero(t, watermarkCalls.Load(), "watermark must not advance on oversized key")
 		require.True(t, isPermanentError(got), "%v", got)
 		require.True(t, fulltext2.IsTermDictKeyTooLarge(got), "%v", got)
 		var status JobStatus
