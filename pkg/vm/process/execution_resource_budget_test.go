@@ -333,6 +333,51 @@ func TestExecutionResourceBudgetAllocationAccountIsSoleOwner(t *testing.T) {
 	}
 }
 
+func TestOptionalMemoryHeadroom(t *testing.T) {
+	const payload, margin = 72 << 20, 136 << 20
+	available := uint64(281 << 20)
+	b := NewMemoryHeadroomBudgetForTesting(512<<20, 0, func() (uint64, bool) { return available, true })
+	a, err := b.OpenGeneration(1)
+	require.NoError(t, err)
+	defer a.Close()
+	c, err := b.OpenGeneration(2)
+	require.NoError(t, err)
+	defer c.Close()
+	// Both optional decisions see the same sample. Only one can leave the
+	// other enough room for its ordinary filter after the native clear.
+	r, err := a.ReserveOptionalMemory(payload, margin)
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	other, err := c.ReserveOptionalMemory(payload, margin)
+	require.NoError(t, err)
+	require.Nil(t, other)
+	require.Zero(t, c.Used())
+	available -= payload
+	for _, g := range []*ExecutionResourceGeneration{a, c} {
+		ordinary, err := g.ReserveTransientMemory(34 << 20)
+		require.NoError(t, err)
+		require.True(t, ordinary.Release())
+	}
+	require.True(t, r.Release())
+	require.False(t, r.Release())
+	available = 512 << 20
+	r, err = a.ReserveOptionalMemory(payload, margin)
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	other, err = c.ReserveOptionalMemory(payload, margin)
+	require.NoError(t, err)
+	require.NotNil(t, other)
+	require.True(t, r.Release())
+	require.True(t, other.Release())
+	require.Zero(t, b.optionalHeadroom)
+	require.Zero(t, b.aggregateUsed)
+	_, err = a.ReserveOptionalMemory(1, math.MaxUint64)
+	require.ErrorIs(t, err, ErrExecutionResourceInvalid)
+	c.Close()
+	_, err = c.ReserveOptionalMemory(1, 0)
+	require.ErrorIs(t, err, ErrExecutionResourceClosed)
+}
+
 func TestExecutionResourceBudgetTransientMemoryReservation(t *testing.T) {
 	budget := MustNewExecutionResourceBudget(10, 10)
 	generation, err := budget.OpenGeneration(1)

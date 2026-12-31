@@ -245,7 +245,8 @@ type LocalDomainProbe struct {
 	// bloomForGood: the trial is over for this worker, or there is none.
 	bloomForGood bool
 	decided      bool
-	_            [8]byte
+	sortedBlock  bool
+	ordered      *docfilter.CbitmapFilter
 }
 
 // LocalDomainBitmapStats are one worker's counters. Decided is 1 for the worker
@@ -287,6 +288,11 @@ func localDomainTested(ok bool) LocalDomainTestResult {
 func (d *LocalDomain) NewProbe(bloom *bloomfilter.BlockedFilter) *LocalDomainProbe {
 	b := &d.bitmap
 	p := &LocalDomainProbe{domain: d, bloom: bloom, bloomForGood: !b.planned}
+	// Wait observed the last Complete. Both representations are immutable
+	// until all probes have stopped.
+	if o := d.ordered; o != nil && o.ready && bloom != nil {
+		p.ordered = o.filter
+	}
 	if b.planned {
 		// A probe added after a fill collected the flags sees its
 		// announcement: the lock orders the two.
@@ -346,6 +352,9 @@ func (p *LocalDomainProbe) TestSelected(vec *vector.Vector, rows []int64, mask [
 // fill that has not begun to write. idle, if not nil, is told of the wait.
 func (p *LocalDomainProbe) Test(ctx context.Context, vec *vector.Vector, mask []uint8, read int64, idle LocalDomainIdle) LocalDomainTestResult {
 	if p.bloomForGood {
+		if p.ordered != nil && (p.sortedBlock || vec.GetSorted()) && p.testOrdered(vec, mask) {
+			return LocalDomainTested
+		}
 		return localDomainTested(p.bloom.TestFixedVectorInto(vec, mask))
 	}
 	b := &p.domain.bitmap

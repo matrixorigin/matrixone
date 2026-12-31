@@ -354,6 +354,96 @@ func TestLocalDomainProbeConstantAndShape(t *testing.T) {
 	}
 }
 
+func TestOrderedBitmapMixedBlocks(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	proc.SetMessageBoard(message.NewMessageBoard())
+	g, err := process.MustNewExecutionResourceBudget(128<<20, 128<<20).OpenGeneration(1)
+	require.NoError(t, err)
+	t.Cleanup(g.Close)
+	require.NoError(t, proc.SetExecutionResourceBudgetForTesting(g))
+	d, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 2, 2, 1e6)
+	t.Cleanup(d.Close)
+	d.PlanOrderedBitmap(d.OrderedBitmapCost(1, 4096, 10e6, 1000, false))
+	require.NoError(t, d.PrepareOrderedBitmap(proc))
+	for i := range 2 {
+		s, err := d.Begin(proc, i, 2)
+		require.NoError(t, err)
+		v := testutil.MakeInt64Vector([]int64{42}, nil, proc.Mp())
+		require.NoError(t, s.AddVector(proc.Ctx, v, 1))
+		v.Free(proc.Mp())
+		s.Complete(false)
+	}
+	b, _, err := d.Wait(proc.Ctx)
+	require.NoError(t, err)
+	input := batch.NewWithSize(1)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	keys := make([]int64, 1024)
+	for i := range keys {
+		keys[i] = int64(i)
+	}
+	input.Vecs[0] = testutil.MakeInt64Vector(keys, nil, proc.Mp())
+	input.SetRowCount(len(keys))
+	scan := &TableScan{ctr: container{domainRows: make([]int64, 0, len(keys)),
+		domainProbes: []localDomainProbeState{{domain: d, probe: d.NewProbe(b), bloom: b, snapshot: d.Snapshot(), mask: make([]byte, len(keys))}}}}
+	scan.resetAnalyzer()
+	for i, sorted := range []bool{false, true, false, false} {
+		input.Vecs[0].SetSorted(i == 2)
+		*scan.ctr.domainProbes[0].probe.SortedBlockHint() = sorted
+		rows, all, err := scan.selectLocalDomains(proc, input)
+		require.NoError(t, err)
+		require.False(t, all)
+		require.Contains(t, rows, int64(42))
+		if sorted || i == 2 {
+			require.Equal(t, []int64{42}, rows)
+		}
+	}
+	scan.releaseLocalDomains()
+	stats := scan.OpAnalyzer.GetOpStats().ExtraStats
+	require.EqualValues(t, 2*len(keys), stats["RuntimeDomainBitmapRows"])
+	require.EqualValues(t, 4*len(keys), stats["RuntimeDomainTestedRows"])
+	require.EqualValues(t, 1, stats["RuntimeDomainOrderedNoWait"])
+	require.EqualValues(t, 1, stats["RuntimeDomainOrderedReady"])
+
+	// A broad estimate can still meet a narrow block. Keep the reader's
+	// predicate-first shortcut there and use a full test on a broad block.
+	values := vector.NewVec(types.T_int32.ToType(), proc.Mp())
+	input.Vecs = append(input.Vecs, values)
+	for i := range keys {
+		require.NoError(t, vector.AppendFixed(values, int32(i), false, proc.Mp()))
+	}
+	for _, limit := range []int32{256, 512} {
+		scan := &TableScan{ctr: container{domainRows: make([]int64, 0, len(keys)),
+			domainProbes: []localDomainProbeState{{domain: d, probe: d.NewProbe(b), bloom: b, snapshot: d.Snapshot(), mask: make([]byte, len(keys))}}}}
+		scan.resetAnalyzer()
+		scan.Types = []plan.Type{{Id: int32(types.T_int64)}, {Id: int32(types.T_int32)}}
+		scan.FilterExprs = []*plan.Expr{lateTestCompare(t, "<", 1, limit)}
+		scan.ctr.allFilterExecutors = []colexec.ExpressionExecutor{nil}
+		scan.ctr.readerFilter = &engine.ReaderFilterRequest{
+			Select: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) { return engine.ReaderFilterResult{}, nil },
+			Exact:  objectio.NewExactScanState(compileExactScanFilter(scan.FilterExprs, scan.Types)),
+		}
+		scan.prepareReaderMembership(proc)
+		member := scan.ctr.readerFilter.Membership
+		require.NotNil(t, member.SelectBoth)
+		require.NotNil(t, member.SortedBlock)
+		*member.SortedBlock = true
+		rows, tested, ok := member.SelectBoth(input, []int{0, 1})
+		if limit == 256 {
+			require.True(t, ok)
+			require.Equal(t, int(limit), tested)
+			require.Contains(t, rows, int64(42))
+			require.Zero(t, scan.ctr.domainProbes[0].probe.Stats().Rows)
+		} else {
+			require.False(t, ok)
+			_, err := member.Select(input, []int{0, 1})
+			require.NoError(t, err)
+			require.EqualValues(t, len(keys), scan.ctr.domainProbes[0].probe.Stats().Rows)
+		}
+		scan.releaseLocalDomains()
+	}
+}
+
 func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 	for _, count := range []int{1, 2} {
 		t.Run(fmt.Sprintf("domains=%d", count), func(t *testing.T) {

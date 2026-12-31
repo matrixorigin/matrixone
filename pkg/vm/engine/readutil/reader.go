@@ -1040,6 +1040,10 @@ func (r *reader) read(
 		if filterBeforeTopK {
 			filteredTopK = r.orderByLimit
 		}
+		member := readerFilter.Membership
+		if member != nil && member.SortedBlock != nil {
+			*member.SortedBlock = blkInfo.IsSorted() && r.orderByLimit == nil
+		}
 		preFilterRows, err = blockio.BlockDataReadWithFilter(
 			statsCtx,
 			blkInfo,
@@ -1061,6 +1065,9 @@ func (r *reader) read(
 			earlyColumns,
 			readerFilter,
 		)
+		if member != nil && member.SortedBlock != nil {
+			*member.SortedBlock = false
+		}
 		if err == nil && preFilterRows == 1 {
 			// Preserve the exact-PK hit feedback that eager BlockDataRead records
 			// before TableScan applies its residual predicate.

@@ -73,6 +73,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergerecursive"
 	partitionop "github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	windowop "github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -537,6 +538,57 @@ func TestCompileRunPartialAnalysisPreparedReuse(t *testing.T) {
 	require.True(t, slices.ContainsFunc(observed.Nodes, func(n *plan.Node) bool {
 		return n.AnalyzeInfo != nil && n.AnalyzeInfo.OutputRows > 0
 	}))
+}
+
+func TestOrderedBitmapReturnedBeforeRecompiling(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.Base.TxnClient, proc.Base.TxnOperator = newTier2AutocommitRCTxn(t)
+	proc.Ctx = ctx
+	proc.ReplaceTopCtx(ctx)
+	g, err := process.MustNewExecutionResourceBudget(256<<20, 256<<20).OpenGeneration(1)
+	require.NoError(t, err)
+	defer g.Close()
+	require.NoError(t, proc.SetExecutionResourceBudgetForTesting(g))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
+	compilerCtx.SetContext(ctx)
+	const sql = "select 1"
+	stmts, err := mysql.Parse(ctx, sql, 1)
+	require.NoError(t, err)
+	defer stmts[0].Free()
+	build := func() (*plan.Plan, error) {
+		q, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
+		return &plan.Plan{Plan: &plan.Plan_Query{Query: q}}, err
+	}
+	initial, err := build()
+	require.NoError(t, err)
+	c := NewCompile("test", "test", sql, "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
+	defer c.Release()
+	attempts := 0
+	require.NoError(t, c.Compile(ctx, initial, func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+		if bat != nil {
+			attempts++
+			if attempts < 3 {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+		}
+		return nil
+	}))
+	// Exercise the real retry boundary with a first-attempt domain. The
+	// original Compile remains alive until after both recompilations.
+	d, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 2, 2, 1e6)
+	d.PlanOrderedBitmap(d.OrderedBitmapCost(1, 4096, 10e6, 1000, false))
+	c.localRuntimeDomains = append(c.localRuntimeDomains, d)
+	c.SetBuildPlanFunc(func(context.Context) (*plan.Plan, error) {
+		require.Positive(t, d.Snapshot().Ordered.Charge)
+		require.Empty(t, c.localRuntimeDomains)
+		require.Zero(t, g.Used())
+		return build()
+	})
+	_, err = c.Run(0)
+	require.NoError(t, err)
+	require.Equal(t, 3, attempts)
 }
 
 func TestCompileRunPartialAnalysisRetryGeneration(t *testing.T) {

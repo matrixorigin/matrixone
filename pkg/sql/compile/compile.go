@@ -556,10 +556,7 @@ func (c *Compile) clear() {
 		source.Close()
 		delete(c.materializedSources, k)
 	}
-	for _, domain := range c.localRuntimeDomains {
-		domain.Close()
-	}
-	c.localRuntimeDomains = nil
+	c.closeLocalRuntimeDomains()
 	// The attempt owns references to allocation-aware operators. Finalize it
 	// before Scope.release returns those operators to reuse pools; otherwise a
 	// defensive cleanup path could clear an already-reset or reused owner.
@@ -1145,6 +1142,12 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 		return quiesced, err
 	}
 	defer registrations.cleanup()
+
+	for _, domain := range c.localRuntimeDomains {
+		if err := domain.PrepareOrderedBitmap(c.proc); err != nil {
+			return true, err // no scope has started
+		}
+	}
 
 	if c.IsTpQuery() && len(c.scopes) == 1 {
 		err = c.run(c.scopes[0])

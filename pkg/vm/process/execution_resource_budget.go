@@ -266,6 +266,9 @@ type ExecutionResourceBudget struct {
 
 	aggregateCap  uint64
 	aggregateUsed uint64
+	// optionalHeadroom counts margins promised to active optional allocations.
+	// Only another optional admission must leave these bytes available.
+	optionalHeadroom uint64
 	// recoveryCapacityUnused is admitted progress capacity which has not yet
 	// materialized as physical allocator memory. A live headroom sample must
 	// continue to reserve it; aggregateUsed alone cannot distinguish it from
@@ -1441,6 +1444,62 @@ func (g *ExecutionResourceGeneration) ReserveTransientMemory(
 	return &ExecutionTransientMemoryReservation{
 		budget: g.budget, generation: g, size: size,
 	}, nil
+}
+
+// OptionalMemoryReservation protects a transient charge and an uncharged
+// margin for ordinary work. Only other optional requests see the margin.
+type OptionalMemoryReservation struct {
+	charge   ExecutionTransientMemoryReservation
+	headroom uint64
+}
+
+// ReserveOptionalMemory checks the query, CN and physical sample under the
+// same lock as the charge. Do not reclaim recovery slack or count another
+// optional request's headroom as free. A nil token without error means the
+// extra work would consume the margin and should be skipped.
+func (g *ExecutionResourceGeneration) ReserveOptionalMemory(size, headroom uint64) (*OptionalMemoryReservation, error) {
+	if g == nil || g.budget == nil || size == 0 || headroom > math.MaxUint64-size {
+		return nil, ErrExecutionResourceInvalid
+	}
+	b := g.budget
+	b.sampleMemoryHeadroom()
+	if _, _, _, err := b.refreshAggregateCap(false, 0); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if g.closed || b.closed {
+		return nil, ErrExecutionResourceClosed
+	}
+	required := size + headroom
+	if !g.memoryFitsLocked(required) || b.optionalHeadroom > b.aggregateCap-b.aggregateUsed-required {
+		return nil, nil
+	}
+	if free, measured, _ := b.physicalGrowthHeadroomLocked(); measured && b.optionalHeadroom > free-required {
+		return nil, nil
+	}
+	// The checks above already allow the charge without any refresh.
+	if _, err := g.acquireMemoryLocked(size, true, false, false); err != nil {
+		return nil, err
+	}
+	b.optionalHeadroom += headroom
+	observeExecutionResourceBudget("memory", "reserve", "query", size)
+	observeExecutionResourceBudget("memory", "reserve", "cn", size)
+	return &OptionalMemoryReservation{
+		charge:   ExecutionTransientMemoryReservation{budget: b, generation: g, size: size},
+		headroom: headroom,
+	}, nil
+}
+
+func (r *OptionalMemoryReservation) Release() bool {
+	if r == nil || !r.charge.Release() {
+		return false
+	}
+	b := r.charge.budget
+	b.mu.Lock()
+	b.optionalHeadroom -= r.headroom
+	b.mu.Unlock()
+	return true
 }
 
 // TransientMemoryAdmissionGuard serializes a transient-memory decision with

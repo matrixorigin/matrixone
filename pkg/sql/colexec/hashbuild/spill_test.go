@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -504,6 +505,62 @@ func TestSpillWriterFailedAdmissionReturnsResources(t *testing.T) {
 			require.Zero(t, h.generation.SpillDiskUsed())
 		})
 	}
+}
+
+// Input keys are observed before either retained copies or direct spill.
+// The second batch arrives when the first is already on disk.
+func TestOrderedBitmapDirectSpill(t *testing.T) {
+	h := newSpillTestHarness(t, 128<<20)
+	t.Cleanup(func() {
+		h.op.ctr.hashmapBuilder.Free(h.proc)
+		h.op.ctr.dropSpillScratchBuffers()
+		require.NoError(t, h.op.releaseRecoveryCapacity(h.account, true))
+		h.close(t)
+	})
+	h.proc.SetMessageBoard(message.NewMessageBoard())
+	require.NoError(t, h.proc.SetExecutionResourceBudgetForTesting(h.generation))
+	d, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 2, 2, 1e6)
+	t.Cleanup(d.Close)
+	d.PlanOrderedBitmap(d.OrderedBitmapCost(1, 4096, 10e6, 1000, false))
+	require.NoError(t, d.PrepareOrderedBitmap(h.proc))
+	h.op.LocalDomain, h.op.LocalDomainSources = d, 2
+	require.NoError(t, h.op.beginLocalDomain(h.proc))
+	s, err := d.Begin(h.proc, 1, 2)
+	require.NoError(t, err)
+	s.Complete(false)
+	h.op.IsShuffle, h.op.JoinMapRefCnt = true, 1
+	h.op.Conditions = []*plan.Expr{newExpr(0, types.T_int64.ToType())}
+	h.op.ctr.setSpillThreshold(1)
+	require.NoError(t, h.op.installRecoveryCapacity(h.generation))
+	require.NoError(t, h.op.ctr.hashmapBuilder.Prepare(h.op.Conditions, 0, 0, nil, h.proc))
+	child := colexec.NewMockOperator()
+	t.Cleanup(func() { child.Free(h.proc, false, nil) })
+	for _, key := range []int64{5, 99} {
+		input := batch.NewWithSize(1)
+		input.Vecs[0] = testutil.MakeInt64Vector([]int64{key, key}, nil, h.proc.Mp())
+		input.SetRowCount(2)
+		child.WithBatchs([]*batch.Batch{input})
+	}
+	h.op.SetChildren([]vm.Operator{child})
+	require.NoError(t, h.op.build(h.proc, process.NewAnalyzer(0, false, false, "hash build")))
+	require.EqualValues(t, 4, spillFileRows(t, h))
+	b, _, err := d.Wait(waitContext(t))
+	require.NoError(t, err)
+	require.True(t, d.Snapshot().Ordered.Ready)
+	keys := make([]int64, 1024)
+	for i := range keys {
+		keys[i] = int64(i)
+	}
+	v := testutil.MakeInt64Vector(keys, nil, h.proc.Mp())
+	defer v.Free(h.proc.Mp())
+	mask := make([]byte, len(keys))
+	v.SetSorted(true)
+	p := d.NewProbe(b)
+	require.Equal(t, runtimefilter.LocalDomainTested, p.Test(h.proc.Ctx, v, mask, 0, nil))
+	require.EqualValues(t, len(keys), p.Stats().Rows)
+	require.EqualValues(t, 1, mask[5])
+	require.EqualValues(t, 1, mask[99])
+	require.Zero(t, mask[98])
 }
 
 func TestDirectSpillKeepsAdmittedRecoveryUntilBuildEnds(t *testing.T) {
