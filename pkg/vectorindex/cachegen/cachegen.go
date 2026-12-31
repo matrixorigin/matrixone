@@ -20,6 +20,7 @@ package cachegen
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -115,4 +116,30 @@ func QueryCdcGeneration(ctx context.Context, cnUUID string, accountID uint32, tb
 	tail = genScalarInt64(res)
 	res.Close()
 	return ts, tail, nil
+}
+
+// IsIndexRelationGone reports whether err from a background freshness/generation query
+// proves the index's hidden relation has been dropped (ErrNoSuchTable), rather than a
+// transient execution, RPC, catalog, or context cancellation/timeout failure.
+//
+// RunSqlAutoCommit wraps errors with errors.Join(err, rollbackErr), which defeats
+// single-layer moerr.IsMoErrCode assertions; errors.As unwraps joined/wrapped chains.
+// ErrBadDB is deliberately excluded because internal SQL DatabaseExists folds transient
+// engine/catalog errors into ErrBadDB; dropped-database entries use unique UUIDv7 hidden
+// table names and age out naturally at TTL without risking CN-wide reload storms.
+func IsIndexRelationGone(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var me *moerr.Error
+	if !errors.As(err, &me) {
+		return false
+	}
+	return me.ErrorCode() == moerr.ErrNoSuchTable
 }

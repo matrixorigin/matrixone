@@ -357,6 +357,7 @@ type widePrefixCursor struct {
 	first  int64
 	window [][]int32
 	df     int
+	stop   func() bool
 }
 
 const (
@@ -365,15 +366,38 @@ const (
 )
 
 func (s *Segment) newWidePrefixCursor(prefix string, terms []string) *widePrefixCursor {
-	c := &widePrefixCursor{seg: s, prefix: prefix, terms: terms, docs: newDocBitset(int(s.N)), doc: -1}
+	return s.newWidePrefixCursorUntil(prefix, terms, nil)
+}
+
+func (s *Segment) newWidePrefixCursorUntil(prefix string, terms []string, stop func() bool) *widePrefixCursor {
+	c := &widePrefixCursor{seg: s, prefix: prefix, terms: terms, doc: math.MaxInt64, stop: stop}
+	if stop != nil && stop() {
+		return c
+	}
+	c.docs = newDocBitset(int(s.N))
+	c.doc = -1
+	stopped := false
 	ok := s.forEachPrefixCursor(prefix, terms, func(sub prefixPostingCursor, tp *termPostings) bool {
+		if stop != nil && stop() {
+			stopped = true
+			return false
+		}
+		steps := 0
 		for sub.skipTo(s, tp, 0); sub.curDoc != math.MaxInt64; sub.skipTo(s, tp, sub.curDoc+1) {
+			if stop != nil && steps&255 == 0 && stop() {
+				stopped = true
+				return false
+			}
+			steps++
 			c.docs.set(int(sub.curDoc))
 		}
 		return true
 	})
-	if !ok {
+	if !ok || stopped || (stop != nil && stop()) {
 		c.docs = nil
+		c.df = 0
+		c.doc = math.MaxInt64
+		return c
 	}
 	for _, word := range c.docs {
 		c.df += bits.OnesCount64(word)
@@ -455,12 +479,23 @@ func (c *widePrefixCursor) positions() []int32 {
 		// The complete presence pass has already validated the immutable
 		// dictionary. The same range is safe to replay.
 		c.seg.forEachPrefixCursor(c.prefix, c.terms, func(sub prefixPostingCursor, tp *termPostings) bool {
+			if c.stop != nil && c.stop() {
+				return false
+			}
+			steps := 0
 			for sub.skipTo(c.seg, tp, c.first); sub.curDoc < end; sub.skipTo(c.seg, tp, sub.curDoc+1) {
+				if c.stop != nil && steps&255 == 0 && c.stop() {
+					return false
+				}
+				steps++
 				i := sub.curDoc - c.first
 				c.window[i] = sub.appendPositions(c.seg, tp, c.window[i])
 			}
 			return true
 		})
+		if c.stop != nil && c.stop() {
+			return nil
+		}
 	}
 	pos := c.window[c.doc-c.first]
 	slices.Sort(pos)

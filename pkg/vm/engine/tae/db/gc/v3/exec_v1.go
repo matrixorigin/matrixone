@@ -135,6 +135,13 @@ func (e *CheckpointBasedGCJob) Execute(ctx context.Context) error {
 	buffer := batch.NewFreeListWithLimit(mpool.MB * 16)
 	defer buffer.Close(e.mp)
 	transObjects := make(map[string]map[uint64]*ObjectEntry, 100)
+	var readers *activeSnapshotFiles
+	if e.tables.HasActiveSnapshots() {
+		readers = &activeSnapshotFiles{
+			protected: make(map[string]bool),
+			drops:     make(map[*ObjectEntry]types.TS),
+		}
+	}
 	coarseFilter, releaseCoarse, err := MakeBloomfilterCoarseFilter(
 		ctx,
 		e.config.coarseEstimateRows,
@@ -144,6 +151,7 @@ func (e *CheckpointBasedGCJob) Execute(ctx context.Context) error {
 		e.globalCkpVer,
 		e.ts,
 		&transObjects,
+		readers,
 		e.syncProtection,
 		e.mp,
 		e.fs,
@@ -157,6 +165,7 @@ func (e *CheckpointBasedGCJob) Execute(ctx context.Context) error {
 		e.ts,
 		e.tables,
 		transObjects,
+		readers,
 		e.iscpTables,
 		e.checkpointCli,
 	)
@@ -208,6 +217,57 @@ func dataProcess(b *bloomfilter.BloomFilter, vec *vector.Vector, pool *mpool.MPo
 	return nil
 }
 
+// activeSnapshotFiles is shared by the two sequential filters of one GC job.
+// The coarse scan sees creation and deletion records in either order. Keep
+// their resolved lifetime separate from the ordinary snapshot/PITR lookup.
+type activeSnapshotFiles struct {
+	protected map[string]bool
+	drops     map[*ObjectEntry]types.TS
+}
+
+func (r *activeSnapshotFiles) merge(name string, entry *ObjectEntry, db uint64, create, drop types.TS) {
+	known, ok := r.drops[entry]
+	if !ok {
+		known = entry.dropTS
+	}
+	if entry.db != db || entry.createTS != create ||
+		(!known.IsEmpty() && !drop.IsEmpty() && known != drop) {
+		// Conflicting records for the same alias cannot establish a safe lifetime.
+		r.protected[name] = true
+		return
+	}
+	// The regular scan records the last row. Only an out-of-order creation
+	// record would hide a known drop and need an extra entry here.
+	if drop.IsEmpty() && !known.IsEmpty() {
+		r.drops[entry] = known
+	}
+}
+
+// The fine scan starts after all candidate aliases have been collected.
+// Cache decisions for shared names to examine each alias only once.
+func (r *activeSnapshotFiles) protects(
+	name string, aliases map[uint64]*ObjectEntry, snapshots *logtail.TableSnapshots,
+) bool {
+	if keep, ok := r.protected[name]; ok {
+		return keep
+	}
+	keep := len(aliases) == 0
+	for _, entry := range aliases {
+		drop, ok := r.drops[entry]
+		if !ok {
+			drop = entry.dropTS
+		}
+		if snapshots.ActiveSnapshotRefers(entry.createTS, drop) {
+			keep = true
+			break
+		}
+	}
+	if len(aliases) > 1 {
+		r.protected[name] = keep
+	}
+	return keep
+}
+
 func MakeBloomfilterCoarseFilter(
 	ctx context.Context,
 	rowCount int,
@@ -217,6 +277,7 @@ func MakeBloomfilterCoarseFilter(
 	ckpVersion uint32,
 	ts *types.TS,
 	transObjects *map[string]map[uint64]*ObjectEntry,
+	readers *activeSnapshotFiles,
 	syncProtection *SyncProtectionManager,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
@@ -308,10 +369,11 @@ func MakeBloomfilterCoarseFilter(
 					(*transObjects)[name][tid] = object
 					return
 				}
-				if (*transObjects)[name] != nil && (*transObjects)[name][tid] != nil {
-					(*transObjects)[name][tid].dropTS = dropTS
-					return
+				entry := (*transObjects)[name][tid]
+				if readers != nil {
+					readers.merge(name, entry, dbs[i], createTS, dropTS)
 				}
+				entry.dropTS = dropTS
 			},
 		)
 		return nil
@@ -354,6 +416,7 @@ func MakeSnapshotAndPitrFineFilter(
 	ts *types.TS,
 	tables *logtail.TableSnapshots,
 	transObjects map[string]map[uint64]*ObjectEntry,
+	readers *activeSnapshotFiles,
 	iscpTables map[uint64]types.TS,
 	checkpointCli checkpoint.Runner,
 ) (
@@ -385,6 +448,11 @@ func MakeSnapshotAndPitrFineFilter(
 			tableID := tableIDs[i]
 			createTS := createTSs[i]
 			deleteTS := deleteTSs[i]
+
+			if readers != nil && readers.protects(name, transObjects[name], tables) {
+				v2.GCObjectProtectedCounter.Inc()
+				continue
+			}
 
 			sp, pitr, err := tables.Get(ctx, dbIDs[i], tableID)
 			if err != nil {

@@ -4981,6 +4981,13 @@ func (builder *QueryBuilder) guardCorrelatedPaginationResult(windowID int32, res
 	if err != nil {
 		return nil, err
 	}
+	// The row number survives projection removal even when the computation
+	// is still hidden behind a column reference during filter pushdown.
+	if builder.guardedPaginationTags == nil {
+		builder.guardedPaginationTags = make(map[int32]bool)
+	}
+	builder.guardedPaginationTags[window.BindingTags[0]] = true
+
 	// Both arms already have the scalar result's storage type. Bind the
 	// lazy selector directly, as for typed UPDATE guards, to preserve its
 	// exact type rather than running SQL conditional coercion.

@@ -183,10 +183,13 @@ func (s *Segment) appendPkTo(k *vectorindex.ColumnBuffer, fixedW int, ord int64)
 // non-admissible docs. The no-LIMIT case wants every match; ranking is done by the
 // upstream ORDER BY score node. Mirrors bm25's streamInto.
 func (s *Segment) streamWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, allow Membership, sink *streamSink) {
+	if sink.done() {
+		return
+	}
 	avgDocLen := gs.avgdl(s)
 	iters := s.buildWandIters(clauses, algo, gs, avgDocLen, &sink.scratch)
 	defer releaseWandIters(iters) // recycle the per-cursor block buffers
-	if len(iters) == 0 {
+	if len(iters) == 0 || sink.done() {
 		return
 	}
 	for !sink.done() {
@@ -228,16 +231,13 @@ func (s *Segment) streamWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, 
 // All routes deliver bounded batches. Emit owns Keys on success or panic,
 // and leaves it to the producer to recycle when returning an error.
 func (idx *Index) StreamQuery(pattern []byte, boolean bool, parser string, algo ScoreAlgo, filter *prefilter, wantInclude bool, emit func(out *vectorindex.SearchOutput) error) error {
-	if idx.globalN == 0 {
-		return nil
-	}
-	sink := newStreamSink(idx, wantInclude, filter, emit)
 	p := normalizeParser(parser)
 
-	// Resolve the query the same way SearchQuery does, but prefer the streaming
-	// disjunctive path when the resolved query is a pure OR of single terms.
+	// Resolve the query the same way SearchQuery does, before empty-index early return
+	// so invalid BOOLEAN/phrase inputs fail consistently on empty and non-empty indexes.
 	var q BoolQuery
 	var haveQ bool
+	var nlSlots []phraseSlot
 	pat := string(pattern)
 	if boolean {
 		var err error
@@ -245,9 +245,23 @@ func (idx *Index) StreamQuery(pattern []byte, boolean bool, parser string, algo 
 			return err
 		}
 		haveQ = true
+	} else {
+		var err error
+		nlSlots, err = phraseSlots(pat, p)
+		if err != nil {
+			return err
+		}
+		if len(nlSlots) > MaxPhraseSlots {
+			return errPhraseTooLong(len(nlSlots))
+		}
 	}
-	// NL mode (haveQ stays false) is an exact positional phrase, not a pure disjunction,
-	// so it falls through to the materializing SearchQuery below (same phrase path).
+	if streamCanceled(idx.streamDone) {
+		return errStreamStopped
+	}
+	if idx.globalN == 0 {
+		return nil
+	}
+	sink := newStreamSink(idx, wantInclude, filter, emit)
 
 	if haveQ {
 		if terms, ok := disjunctiveTerms(q); ok {
@@ -258,11 +272,7 @@ func (idx *Index) StreamQuery(pattern []byte, boolean bool, parser string, algo 
 		// one segment's phrase matches, freed before the next) instead of the old
 		// SearchQuery(globalN) fallback, whose bounded top-K sized to globalN
 		// materialized the whole live corpus for a low-selectivity phrase.
-		slots, err := phraseSlots(pat, p)
-		if err != nil {
-			return err
-		}
-		return idx.streamPhrase(slots, algo, filter, sink)
+		return idx.streamPhrase(nlSlots, algo, filter, sink)
 	}
 
 	// Boolean conjunctions and mixed clauses stream their admitted matches.
@@ -285,7 +295,10 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 	gs := idx.newGlobalStats()
 	gs.parallelPhraseDF = true
 	gs.phraseDFLimit = idx.streamWorkers()
-	df := gs.phraseDf(slots)
+	df, ok := gs.phraseDfUntil(slots, idx.stopFn())
+	if !ok {
+		return errStreamStopped
+	}
 	if df == 0 {
 		return nil
 	}
@@ -312,12 +325,18 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 // branch, but a CJK run is tokenized to OR terms instead of a positional phrase, so it
 // works on a POSITION_FREE index.
 func (idx *Index) StreamBagOfWords(pattern []byte, parser string, algo ScoreAlgo, filter *prefilter, wantInclude bool, emit func(out *vectorindex.SearchOutput) error, dfCutoff float64) error {
+	if streamCanceled(idx.streamDone) {
+		return errStreamStopped
+	}
 	if idx.globalN == 0 {
 		return nil
 	}
 	q, err := buildBagOfWordsQuery(string(pattern), normalizeParser(parser), idx.tokenFilters...)
 	if err != nil {
 		return err
+	}
+	if streamCanceled(idx.streamDone) {
+		return errStreamStopped
 	}
 	terms, ok := disjunctiveTerms(q)
 	if !ok {
@@ -334,7 +353,11 @@ func (idx *Index) StreamBagOfWords(pattern []byte, parser string, algo ScoreAlgo
 // StreamBagOfWords' IN BM25 MODE path — a change to the disjunctive walk lands once.
 func (idx *Index) streamDisjunction(terms []clause, algo ScoreAlgo, filter *prefilter, sink *streamSink, dfCutoff float64) error {
 	gs := idx.newGlobalStats()
-	terms = idx.highDFKept(terms, gs, dfCutoff) // no-op when dfCutoff==0 (the boolean-mode caller)
+	var ok bool
+	terms, ok = idx.highDFKept(terms, gs, dfCutoff) // no-op when dfCutoff==0 (the boolean-mode caller)
+	if !ok {
+		return errStreamStopped
+	}
 	return idx.streamSegments(sink, idx.streamWorkers(), func(s *streamSink, si int) {
 		seg := idx.segments[si]
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})

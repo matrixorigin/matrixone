@@ -16,7 +16,9 @@ package fulltext2
 
 import (
 	"context"
+	"errors"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
@@ -26,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/cachegen"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
 
@@ -75,10 +78,12 @@ type Fulltext2Search struct {
 	loaded bool
 
 	// Generation captured at Load (same txn snapshot as the loaded data) for the cache's
-	// cross-CN freshness check (IsStale, called off the housekeeping goroutine): loadedTs =
-	// MAX(metadata.timestamp) (REBUILD/MERGE), loadedTail = MAX(tag=1 CdcTail chunk_id) (CDC
-	// append). cnUUID/accountID are the durable handles to re-query in the background.
-	// genValid is false when capture failed / no resolver (unit tests) → IsStale is a no-op.
+	// cross-CN freshness check (IsStale, called off the housekeeping goroutine without
+	// holding VectorIndexSearch.Mutex): loadedTs = MAX(metadata.timestamp) (REBUILD/MERGE),
+	// loadedTail = MAX(tag=1 CdcTail chunk_id) (CDC append). cnUUID/accountID are the
+	// durable handles to re-query in the background. genMu synchronizes concurrent IsStale
+	// reads against Load/Destroy resets.
+	genMu              sync.RWMutex
 	cnUUID             string
 	accountID          uint32
 	loadedTs           int64
@@ -121,6 +126,15 @@ func (s *Fulltext2Search) queryIndex(rt vectorindex.RuntimeConfig) *Index {
 	idx.threadsSearch = int(rt.NThreads)
 	idx.streamDone = rt.EmitDone
 	return &idx
+}
+
+func resolveEmitDone(proc *sqlexec.SqlProcess, rt vectorindex.RuntimeConfig) vectorindex.RuntimeConfig {
+	if rt.EmitDone == nil && proc != nil && (proc.Proc != nil || proc.SqlCtx != nil) {
+		if ctx := proc.GetContext(); ctx != nil {
+			rt.EmitDone = ctx.Done()
+		}
+	}
+	return rt
 }
 
 var _ veccache.VectorIndexSearchIf = (*Fulltext2Search)(nil)
@@ -170,6 +184,19 @@ func (s *Fulltext2Search) Preload(sqlproc *sqlexec.SqlProcess) error {
 }
 
 func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) error {
+	// Reset generation metadata on reload/reuse so a failed capture never inherits a
+	// prior load's generation. Diagnostic snapshot readers pre-populate verified
+	// generation fields before Load and return early below.
+	if !s.diagnosticSnapshot {
+		s.genMu.Lock()
+		s.cnUUID = ""
+		s.accountID = 0
+		s.loadedTs = 0
+		s.loadedTail = 0
+		s.genValid = false
+		s.buildTS = 0
+		s.genMu.Unlock()
+	}
 	// Fail fast on the QUERY path if the bases' per-doc metadata won't fit the heap
 	// budget, rather than OOM-killing the CN (which takes down every query on the node).
 	// This guard is on Load, NOT LoadAllBases, so CompactSegments (MERGE) — the remedy —
@@ -187,24 +214,30 @@ func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) error {
 	if err != nil {
 		return err
 	}
+	ownedSegs := bases
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			freeSegs(ownedSegs)
+		}
+	}()
 	tails, deletes, err := LoadTailSegmentsWithin(sqlproc, s.cfg, s.reservedAhead)
 	if err != nil {
-		freeSegs(bases) // munmap the base segments on a tail-load error (don't leak the mappings)
 		return err
 	}
-	segs := append(bases, tails...)
-	s.idx = NewIndex(segs, deletes)
-	// Bake the token_filter chain from the index's config so every query path
-	// strips the same tokens (stopwords) the build/CDC paths stripped.
+	ownedSegs = append(bases, tails...)
+	// Bake the token_filter chain from the index's config BEFORE transferring ownership
+	// to s.idx so a filter build error or panic frees ownedSegs cleanly without double-free.
 	filters, ferr := tokenfilter.Build(s.cfg.TokenFilters)
 	if ferr != nil {
-		freeSegs(segs)
 		return ferr
 	}
+	s.idx = NewIndex(ownedSegs, deletes)
 	s.idx.tokenFilters = filters
 	s.loaded = true
 	s.baseSegs = len(bases)
 	s.tailSegs = len(tails)
+	handedOff = true
 	if s.diagnosticSnapshot {
 		return nil
 	}
@@ -212,18 +245,32 @@ func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) error {
 	// Capture the base-table coverage of exactly what was just loaded, in the same
 	// txn/snapshot as the data, so a reader (the json-probe operator) can bind its
 	// table_changes tail to the exact generation this object searched.
-	s.buildTS = MaxBuildTS(sqlproc, s.cfg, false /* base + cdc_tail */)
+	buildTS := MaxBuildTS(sqlproc, s.cfg, false /* base + cdc_tail */)
 
 	// Capture the generation + durable handles for IsStale. Same txn as the load, so the
 	// captured generation matches the loaded snapshot exactly. On any capture failure genValid
 	// stays false and IsStale reports the entry as uncheckable-hence-stale (evict + reload to
 	// retry capture) rather than pinning it in cache forever — see IsStale.
-	s.cnUUID = sqlproc.GetService()
+	cnUUID := sqlproc.GetService()
+	var (
+		accountID  uint32
+		loadedTs   int64
+		loadedTail int64
+		genValid   bool
+	)
 	if acc, e := sqlproc.GetAccountID(); e == nil {
 		if ts, tail, e2 := LoadGeneration(sqlproc, s.cfg); e2 == nil {
-			s.accountID, s.loadedTs, s.loadedTail, s.genValid = acc, ts, tail, true
+			accountID, loadedTs, loadedTail, genValid = acc, ts, tail, true
 		}
 	}
+	s.genMu.Lock()
+	s.buildTS = buildTS
+	s.cnUUID = cnUUID
+	s.accountID = accountID
+	s.loadedTs = loadedTs
+	s.loadedTail = loadedTail
+	s.genValid = genValid
+	s.genMu.Unlock()
 	return nil
 }
 
@@ -272,7 +319,10 @@ func (s *Fulltext2Search) GetIndexSize() (hostBytes, deviceBytes int64) {
 // BuildTS returns the greatest source-table commit this loaded generation reflects
 // (MAX(metadata.build_ts) over base + cdc_tail), captured at Load. 0 = unknown.
 func (s *Fulltext2Search) BuildTS() int64 {
-	return s.buildTS
+	s.genMu.RLock()
+	ts := s.buildTS
+	s.genMu.RUnlock()
+	return ts
 }
 
 // IsStale reports whether the underlying index has changed since this entry was loaded, by
@@ -281,28 +331,37 @@ func (s *Fulltext2Search) BuildTS() int64 {
 // goroutine (NOT the search path), so it opens its own short auto-commit txn via the durable
 // cnUUID/accountID captured at load.
 //
-// On a query ERROR it returns (true, err): the most likely cause is the index tables were
-// dropped/rebuilt out from under us (DROP INDEX, restore), so the dead entry must be
-// reclaimed — the next search reloads, or fails cleanly if the index is truly gone. The err
-// is surfaced only for logging. (A no-op reload for a genuinely-transient blip is cheaper
-// than pinning a possibly-dead entry until TTL.) No captured generation (capture failed at load,
-// or no service to re-query) ⇒ (true, nil): the entry cannot self-check freshness, so evict it to
-// force a reload that retries capture. Returning (false, nil) would pin a hot entry — whose TTL
-// keeps sliding on every search — in cache indefinitely, serving pre-CDC/rebuild data forever;
-// the bounded reload (one per freshness sweep) self-heals the moment capture succeeds.
+// On a query ERROR, IsStale honors the VectorIndexCache StaleChecker contract:
+// transient execution/RPC/catalog/timeout failures return (false, err) so a brief
+// outage cannot trigger a CN-wide reload storm. Only when ctx is still live and
+// cachegen.IsIndexRelationGone confirms the hidden table is gone (ErrNoSuchTable,
+// unwrapped through errors.Join) does it return (true, err) to reclaim the dead entry.
+// No captured generation (capture failed at load, or no service to re-query) ⇒ (true, nil):
+// the entry cannot self-check freshness, so evict it to force a reload that retries capture
+// rather than pinning a hot entry in cache indefinitely.
 func (s *Fulltext2Search) IsStale() (bool, error) {
-	if !s.genValid || s.cnUUID == "" {
+	s.genMu.RLock()
+	genValid := s.genValid
+	cnUUID := s.cnUUID
+	accountID := s.accountID
+	loadedTs := s.loadedTs
+	loadedTail := s.loadedTail
+	s.genMu.RUnlock()
+	if !genValid || cnUUID == "" {
 		return true, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	ts, tail, err := QueryGeneration(ctx, s.cnUUID, s.accountID, s.cfg)
+	ts, tail, err := QueryGeneration(ctx, cnUUID, accountID, s.cfg)
 	if err != nil {
-		return true, err
+		if cachegen.IsIndexRelationGone(ctx, err) {
+			return true, err
+		}
+		return false, err
 	}
-	stale := ts != s.loadedTs || tail != s.loadedTail
+	stale := ts != loadedTs || tail != loadedTail
 	logutil.Debugf("[ft2-isstale] index=%s loadedGen=(ts=%d,tail=%d) curGen=(ts=%d,tail=%d) stale=%v",
-		s.cfg.IndexTable, s.loadedTs, s.loadedTail, ts, tail, stale)
+		s.cfg.IndexTable, loadedTs, loadedTail, ts, tail, stale)
 	return stale, nil
 }
 
@@ -317,13 +376,42 @@ func (s *Fulltext2Search) prepare(proc *sqlexec.SqlProcess, query any, rt vector
 		err = moerr.NewInternalError(proc.GetContext(), "fulltext2 index not loaded")
 		return
 	}
-	if s.idx.NumDocs() == 0 {
-		empty = true
-		return
-	}
 	var ok bool
 	if q, ok = query.(Fulltext2Query); !ok {
 		err = moerr.NewInternalError(proc.GetContext(), "fulltext2 search: invalid query payload")
+		return
+	}
+	if s.idx.NumDocs() == 0 {
+		// Validate BOOLEAN / NL phrase limits before the empty-index early return so
+		// invalid inputs fail identically on empty and non-empty indexes.
+		parser := normalizeParser(s.cfg.Parser)
+		if q.Boolean {
+			if _, err = buildBooleanQuery(string(q.Pattern), parser); err != nil {
+				return
+			}
+		} else if !q.BagOfWords && !q.JSONProbe {
+			var slots []phraseSlot
+			if slots, err = phraseSlots(string(q.Pattern), parser); err != nil {
+				return
+			}
+			if len(slots) > MaxPhraseSlots {
+				err = errPhraseTooLong(len(slots))
+				return
+			}
+		}
+		if streamCanceled(rt.EmitDone) {
+			err = translateStopErr(proc, errStreamStopped)
+			return
+		}
+		if proc != nil && (proc.Proc != nil || proc.SqlCtx != nil) {
+			if ctx := proc.GetContext(); ctx != nil {
+				if cerr := ctx.Err(); cerr != nil {
+					err = cerr
+					return
+				}
+			}
+		}
+		empty = true
 		return
 	}
 	// rt.Limit is uint; a value past MaxInt32 (an absurd pushed LIMIT) would wrap negative
@@ -390,11 +478,29 @@ func (s *Fulltext2Search) runTopK(q Fulltext2Query, k int, pf *prefilter, rt vec
 	return kept, nil
 }
 
+// translateStopErr maps the engine's internal errStreamStopped sentinel back to the
+// caller's real cancellation/timeout reason (e.g. context.DeadlineExceeded vs
+// context.Canceled) at the Fulltext2Search boundary.
+func translateStopErr(proc *sqlexec.SqlProcess, err error) error {
+	if !errors.Is(err, errStreamStopped) {
+		return err
+	}
+	if proc != nil && (proc.Proc != nil || proc.SqlCtx != nil) {
+		if ctx := proc.GetContext(); ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+		}
+	}
+	return context.Canceled
+}
+
 // Search runs the WAND positional query (NL exact-phrase or boolean) and returns
 // ([]any pks of the source type, []float64 scores). The covered LIMIT path is served by the
 // box-free SearchInto instead; this []any form is the streaming (Emit) path and the legacy
 // non-covered return.
 func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectorindex.RuntimeConfig) (keys any, distances []float64, err error) {
+	rt = resolveEmitDone(proc, rt)
 	q, k, pf, free, empty, err := s.prepare(proc, query, rt)
 	defer free()
 	if err != nil {
@@ -421,14 +527,14 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 			serr = idx.StreamQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
 		}
 		if serr != nil {
-			return nil, nil, serr
+			return nil, nil, translateStopErr(proc, serr)
 		}
 		return []any{}, []float64{}, nil
 	}
 
 	results, err := s.runTopK(q, k, pf, rt)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, translateStopErr(proc, err)
 	}
 	keysOut := make([]any, len(results))
 	dist := make([]float64, len(results))
@@ -437,6 +543,29 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 		dist[i] = float64(r.Score)
 	}
 	return keysOut, dist, nil
+}
+
+func clearIncludeBuffers(out *vectorindex.SearchOutput) {
+	if out == nil {
+		return
+	}
+	for _, col := range out.Include {
+		if col != nil {
+			col.Reset()
+		}
+	}
+	out.Include = out.Include[:0]
+}
+
+func clearSearchOutput(out *vectorindex.SearchOutput) {
+	if out == nil {
+		return
+	}
+	if out.Keys != nil {
+		out.Keys.Reset()
+	}
+	out.Dists = out.Dists[:0]
+	clearIncludeBuffers(out)
 }
 
 // SearchInto is the box-free LIMIT-path twin of Search: it fills the caller-owned out
@@ -449,6 +578,13 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 	if out == nil {
 		return moerr.NewInternalError(proc.GetContext(), "fulltext2 SearchInto: nil out")
 	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			clearSearchOutput(out)
+		}
+	}()
+	rt = resolveEmitDone(proc, rt)
 	q, k, pf, free, empty, err := s.prepare(proc, query, rt)
 	defer free()
 	if err != nil {
@@ -464,13 +600,14 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 	out.Keys.Type = types.T(pkType)
 	out.Dists = out.Dists[:0]
 	if empty {
-		out.Include = out.Include[:0]
+		clearIncludeBuffers(out)
+		succeeded = true
 		return nil
 	}
 
 	results, err := s.runTopK(q, k, pf, rt)
 	if err != nil {
-		return err
+		return translateStopErr(proc, err)
 	}
 	// pk column (box-free re-encode of each already-materialized boxed pk) + scores.
 	w, fixed := fixedPkByteWidth(pkType)
@@ -481,7 +618,11 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 		appendAnyPk(out.Keys, w, results[i].Pk)
 		out.Dists = append(out.Dists, results[i].Score)
 	}
-	return s.fillInclude(rt, results, out)
+	if err := s.fillInclude(rt, results, out); err != nil {
+		return err
+	}
+	succeeded = true
+	return nil
 }
 
 // fillInclude populates out.Include with one nullable ColumnBuffer per FULL index INCLUDE
@@ -497,7 +638,7 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 // is the transport map + the reflection AppendAny.
 func (s *Fulltext2Search) fillInclude(rt vectorindex.RuntimeConfig, results []Result, out *vectorindex.SearchOutput) error {
 	if len(rt.RequestedIncludeColumns) == 0 {
-		out.Include = out.Include[:0]
+		clearIncludeBuffers(out)
 		return nil
 	}
 	it := s.idx.includeTypes()
@@ -544,6 +685,16 @@ func (s *Fulltext2Search) Destroy() {
 	}
 	s.idx = nil
 	s.loaded = false
+	if !s.diagnosticSnapshot {
+		s.genMu.Lock()
+		s.cnUUID = ""
+		s.accountID = 0
+		s.loadedTs = 0
+		s.loadedTail = 0
+		s.genValid = false
+		s.buildTS = 0
+		s.genMu.Unlock()
+	}
 }
 
 // SetReservedAhead receives what the governor has already promised to loads ahead of this one,
