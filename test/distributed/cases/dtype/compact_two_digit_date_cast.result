@@ -264,5 +264,91 @@ select id,v,w from t_check_commuted order by id;
 ➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
 1  ¦  990101  ¦  1999-01-01  𝄀
 2  ¦  990101  ¦  null
+create table t_check_or_unknown (id int primary key, v varchar(64), w varchar(64),
+constraint ck_or_unknown check ((cast(v as date) = w) or (w is unknown)));
+show create table t_check_or_unknown;
+➤ Table[12,18,0]  ¦  Create Table[12,227,0]  𝄀
+t_check_or_unknown  ¦  CREATE TABLE `t_check_or_unknown` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_or_unknown` CHECK ((cast(`v` as date) = `w`) or (`w` is unknown))
+)
+insert into t_check_or_unknown values (1,'990101','1999-01-01'), (2,null,'1999-01-02'), (3,'990101',null);
+insert into t_check_or_unknown values (4,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_or_unknown' is violated
+update t_check_or_unknown set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_or_unknown' is violated
+select id,v,w from t_check_or_unknown order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  null  ¦  1999-01-02  𝄀
+3  ¦  990101  ¦  null
+create table t_check_or_null (id int primary key, v varchar(64), w varchar(64),
+constraint ck_or_null check ((cast(v as date) = w) or (w is null)));
+show create table t_check_or_null;
+➤ Table[12,15,0]  ¦  Create Table[12,218,0]  𝄀
+t_check_or_null  ¦  CREATE TABLE `t_check_or_null` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_or_null` CHECK ((cast(`v` as date) = `w`) or (`w` is null))
+)
+insert into t_check_or_null values (1,'990101','1999-01-01'), (2,null,'1999-01-02'), (3,'990101',null);
+insert into t_check_or_null values (4,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_or_null' is violated
+update t_check_or_null set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_or_null' is violated
+select id,v,w from t_check_or_null order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  null  ¦  1999-01-02  𝄀
+3  ¦  990101  ¦  null
+create table t_check_and_not_unknown (id int primary key, v varchar(64), w varchar(64),
+constraint ck_and_not_unknown check ((w = cast(v as date)) and (w is not unknown)));
+show create table t_check_and_not_unknown;
+➤ Table[12,23,0]  ¦  Create Table[12,242,0]  𝄀
+t_check_and_not_unknown  ¦  CREATE TABLE `t_check_and_not_unknown` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_and_not_unknown` CHECK ((`w` = cast(`v` as date)) and (`w` is not unknown))
+)
+insert into t_check_and_not_unknown values (1,'990101','1999-01-01'), (2,null,'1999-01-02');
+insert into t_check_and_not_unknown values (3,'990101',null);
+constraint violation: Check constraint 'ck_and_not_unknown' is violated
+insert into t_check_and_not_unknown values (4,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_and_not_unknown' is violated
+update t_check_and_not_unknown set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_and_not_unknown' is violated
+select id,v,w from t_check_and_not_unknown order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  null  ¦  1999-01-02
+create table t_check_and_not_null (id int primary key, v varchar(64), w varchar(64),
+constraint ck_and_not_null check ((w = cast(v as date)) and (w is not null)));
+show create table t_check_and_not_null;
+➤ Table[12,20,0]  ¦  Create Table[12,233,0]  𝄀
+t_check_and_not_null  ¦  CREATE TABLE `t_check_and_not_null` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_and_not_null` CHECK ((`w` = cast(`v` as date)) and (`w` is not null))
+)
+insert into t_check_and_not_null values (1,'990101','1999-01-01'), (2,null,'1999-01-02');
+insert into t_check_and_not_null values (3,'990101',null);
+constraint violation: Check constraint 'ck_and_not_null' is violated
+insert into t_check_and_not_null values (4,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_and_not_null' is violated
+update t_check_and_not_null set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_and_not_null' is violated
+select id,v,w from t_check_and_not_null order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  null  ¦  1999-01-02
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
