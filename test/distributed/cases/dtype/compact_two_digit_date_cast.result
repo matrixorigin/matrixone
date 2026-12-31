@@ -196,5 +196,73 @@ select id,d from t_char_out order by id;
 ➤ id[4,32,0]  ¦  d[1,20,0]  𝄀
 1  ¦  1999-01-01  𝄀
 2  ¦  1999-01-01
+set @saved_time_zone = @@session.time_zone;
+set @saved_explicit_timestamp = @@session.explicit_defaults_for_timestamp;
+set session explicit_defaults_for_timestamp = on;
+set session time_zone = '+08:00';
+create table t_ts_out (id int primary key, d timestamp null default (cast('990101' as date)));
+show create table t_ts_out;
+not supported: cannot emit CREATE TABLE for default for column d: SQL cannot preserve the stored text-to-DATE semantics
+set session time_zone = '-03:00';
+create table t_ts_concat (id int primary key, d timestamp null default (cast(concat('99','0101') as date)));
+show create table t_ts_concat;
+not supported: cannot emit CREATE TABLE for default for column d: SQL cannot preserve the stored text-to-DATE semantics
+set session time_zone = '+00:00';
+show create table t_ts_out;
+not supported: cannot emit CREATE TABLE for default for column d: SQL cannot preserve the stored text-to-DATE semantics
+insert into t_ts_out(id) values(1);
+insert into t_ts_out values(2, default);
+select id,d,unix_timestamp(d) from t_ts_out order by id;
+➤ id[4,32,0]  ¦  d[93,19,0]  ¦  unix_timestamp(d)[-5,64,0]  𝄀
+1  ¦  1998-12-31 16:00:00  ¦  915120000  𝄀
+2  ¦  1998-12-31 16:00:00  ¦  915120000
+insert into t_ts_concat(id) values(1);
+insert into t_ts_concat values(2, default);
+select id,d,unix_timestamp(d) from t_ts_concat order by id;
+➤ id[4,32,0]  ¦  d[93,19,0]  ¦  unix_timestamp(d)[-5,64,0]  𝄀
+1  ¦  1999-01-01 03:00:00  ¦  915159600  𝄀
+2  ¦  1999-01-01 03:00:00  ¦  915159600
+set session explicit_defaults_for_timestamp = @saved_explicit_timestamp;
+set session time_zone = @saved_time_zone;
+create table t_check_mix (id int primary key, v varchar(64), w varchar(64),
+constraint ck_mix check (cast(v as date) = w));
+show create table t_check_mix;
+➤ Table[12,11,0]  ¦  Create Table[12,191,0]  𝄀
+t_check_mix  ¦  CREATE TABLE `t_check_mix` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_mix` CHECK (cast(`v` as date) = `w`)
+)
+insert into t_check_mix values (1,'990101','1999-01-01'), (2,null,'1999-01-02');
+insert into t_check_mix values (3,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_mix' is violated
+update t_check_mix set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_mix' is violated
+select id,v,w from t_check_mix order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  null  ¦  1999-01-02
+create table t_check_commuted (id int primary key, v varchar(64), w varchar(64),
+constraint ck_commuted check (w = cast(v as date)));
+show create table t_check_commuted;
+➤ Table[12,16,0]  ¦  Create Table[12,201,0]  𝄀
+t_check_commuted  ¦  CREATE TABLE `t_check_commuted` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_commuted` CHECK (`w` = cast(`v` as date))
+)
+insert into t_check_commuted values (1,'990101','1999-01-01'), (2,'990101',null);
+insert into t_check_commuted values (3,'990101','1999-01-02');
+constraint violation: Check constraint 'ck_commuted' is violated
+update t_check_commuted set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_commuted' is violated
+select id,v,w from t_check_commuted order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  𝄀
+2  ¦  990101  ¦  null
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
