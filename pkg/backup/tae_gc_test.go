@@ -16,6 +16,11 @@ package backup
 
 import (
 	"context"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"path"
 	"strconv"
 	"testing"
 
@@ -168,4 +173,89 @@ func csvFieldForPath(t *testing.T, rows [][]string, path string, field int) stri
 	}
 	t.Fatalf("CSV row for %q not found", path)
 	return ""
+}
+
+func TestBackupRetainsCompactedCatalogForRebuild(t *testing.T) {
+	ctx := t.Context()
+	fs := newBackupMemoryFS(t, "compacted")
+	defer fs.Close(context.Background())
+	end := types.BuildTS(30, 0)
+	name := path.Clean(ioutil.EncodeCompactCKPMetadataFullName(types.TS{}, end))
+	mp := common.CheckpointAllocator
+	b := ckputil.NewObjectListBatch()
+	defer b.Clean(mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	segment := objectio.NewSegmentid()
+	add := func(kind int8, appendable, retired bool) string {
+		t.Helper()
+		id := *objectio.BuildObjectName(segment, uint16(b.Vecs[0].Length())).ObjectId()
+		stats := objectio.NewObjectStatsWithObjectID(&id, appendable, false, false)
+		require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
+		packer.Reset()
+		ckputil.EncodeCluser(packer, catalog.MO_TABLES_ID, kind, &id, false)
+		var drop types.TS
+		if retired {
+			drop = types.BuildTS(28, 0)
+		}
+		for i, value := range []any{uint32(0), uint64(catalog.MO_CATALOG_ID), uint64(catalog.MO_TABLES_ID),
+			kind, stats[:], types.BuildTS(1, 0), drop, packer.Bytes()} {
+			require.NoError(t, vector.AppendAny(b.Vecs[i], value, false, mp))
+		}
+		return stats.ObjectName().String()
+	}
+	appendable := add(ckputil.ObjectType_Data, true, true)
+	retired := add(ckputil.ObjectType_Data, false, true)
+	liveMask := add(ckputil.ObjectType_Tombstone, false, false)
+	retiredMask := add(ckputil.ObjectType_Tombstone, false, true)
+	b.SetRowCount(4)
+	sinker := ckputil.NewDataSinker(mp, fs)
+	defer sinker.Close()
+	require.NoError(t, sinker.Write(ctx, b))
+	data := logtail.NewCheckpointDataWithSinker(sinker, mp)
+	index, _, err := data.Sync(ctx, fs)
+	require.NoError(t, err)
+	writeBackupCheckpointMetadata(t, fs, types.TS{}, end, index, checkpoint.ET_Compacted)
+	files := make(map[string]*objectio.BackupObject)
+	checkpoints, err := readBackupCheckpoints(ctx, "", fs, []ioutil.TSRangeFile{ioutil.DecodeCKPMetaName(path.Base(name))}, end, nil)
+	require.NoError(t, err)
+	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, "", fs, fs, checkpoints, nil, files))
+	for _, key := range []string{index.Name().String(), appendable, retired, liveMask} {
+		require.Contains(t, files, key)
+		require.True(t, files[key].NeedCopy)
+	}
+	require.NotContains(t, files, retiredMask)
+
+	// Without a compacted root, a newer incremental can carry DDL
+	// that is absent from the last global. It needs only appendable rows.
+	globalEnd := types.BuildTS(10, 0)
+	global := path.Clean(ioutil.EncodeCKPMetadataFullName(types.TS{}, globalEnd))
+	inc := path.Clean(ioutil.EncodeCKPMetadataFullName(globalEnd, end))
+	writeBackupCheckpointMetadata(t, fs, types.TS{}, globalEnd, index, checkpoint.ET_Global)
+	writeBackupCheckpointMetadata(t, fs, globalEnd, end, index, checkpoint.ET_Incremental)
+	files = make(map[string]*objectio.BackupObject)
+	checkpoints, err = readBackupCheckpoints(ctx, "", fs, []ioutil.TSRangeFile{ioutil.DecodeCKPMetaName(path.Base(global)), ioutil.DecodeCKPMetaName(path.Base(inc))}, end, nil)
+	require.NoError(t, err)
+	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, "", fs, fs, checkpoints, nil, files))
+	require.Contains(t, files, appendable)
+	require.NotContains(t, files, retired)
+	require.NotContains(t, files, liveMask)
+
+	// A pre-populated entry with NeedCopy=false must still be required when
+	// GC replay needs the checkpoint even at or before the catalog watermark.
+	snapName := ioutil.EncodeSnapshotMetadataName(types.TS{}, end)
+	acctName := ioutil.EncodeAcctMetadataName(types.TS{}, end)
+	_, err = logtail.NewSnapshotMeta().SaveMeta(ioutil.MakeGCFullName(snapName), fs)
+	require.NoError(t, err)
+	_, err = logtail.NewSnapshotMeta().SaveTableInfo(ioutil.MakeGCFullName(acctName), fs)
+	require.NoError(t, err)
+	gcFiles := []*taeFile{
+		{path: ioutil.MakeGCFullName(snapName)},
+		{path: ioutil.MakeGCFullName(acctName)},
+	}
+	files = map[string]*objectio.BackupObject{
+		index.Name().String(): {Location: index, NeedCopy: false},
+	}
+	require.NoError(t, (backupCatalog{start: types.TS{}, end: end}).addReplayFiles(ctx, "", fs, fs, checkpoints, gcFiles, files))
+	require.True(t, files[index.Name().String()].NeedCopy)
 }

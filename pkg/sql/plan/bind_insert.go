@@ -32,6 +32,7 @@ import (
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"go.uber.org/zap"
@@ -1903,7 +1904,7 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		expr, err = builder.forceAssignmentCastExpr(expr, col.Typ, false)
+		expr, err = builder.forceAssignmentCastExpr(expr, col.Typ, false, col.Name)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -2103,10 +2104,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			if col.GeneratedCol == nil {
 				continue
 			}
-			genExpr := builder.applyGeneratedColumnAssignmentCast(
-				DeepCopyExpr(col.GeneratedCol.Expr),
-				builder.isInsertIgnore,
-			)
+			genExpr := builder.generatedColumnAssignmentExpr(col, builder.isInsertIgnore, tableDef.Cols)
 			genExpr = substituteColRefsInExpr(genExpr, finalRowExprs, 0)
 			updateExprs[col.Name] = genExpr
 			orderedNames = append(orderedNames, col.Name)
@@ -3757,7 +3755,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 			return 0, nil, nil, err
 		}
 		projExpr, err = builder.forceProjectedAssignmentCastExpr(
-			projExpr, lastNode.ProjectList[i], target, builder.isInsertIgnore)
+			projExpr, lastNode.ProjectList[i], target, builder.isInsertIgnore, column)
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -3963,10 +3961,7 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 
 	for _, i := range generatedColIdxs {
 		col := tableDef.Cols[i]
-		genExpr := builder.applyGeneratedColumnAssignmentCast(
-			DeepCopyExpr(col.GeneratedCol.Expr),
-			builder.isInsertIgnore,
-		)
+		genExpr := builder.generatedColumnAssignmentExpr(col, builder.isInsertIgnore, tableDef.Cols)
 		inlineGeneratedColExpr(genExpr, colIdxToProjPos, projList1)
 		proj1Pos := genColIdxToProj1Pos[i]
 		projList1[proj1Pos] = genExpr
@@ -4064,6 +4059,35 @@ func valuesExprIsFuncCall(e tree.Expr) bool {
 	}
 }
 
+// A literal explicitly cast to its integer VALUES column type retains the
+// legacy literal binding for ordinary CAST. Other assignment sources must keep
+// their own domains until the assignment cast (including SIGNED and UNSIGNED).
+func valuesUseLegacyIntegerCast(ctx context.Context, expr tree.Expr, target Type) bool {
+	if !types.T(target.Id).IsInteger() {
+		return false
+	}
+	cast, ok := unwrapParenExpr(expr).(*tree.CastExpr)
+	if !ok {
+		return false
+	}
+	for ok {
+		if useExplicitCastOverload(ctx, cast.Type) {
+			return false
+		}
+		castType, err := getTypeFromAst(ctx, cast.Type)
+		if err != nil || castType.Id != target.Id {
+			return false
+		}
+		expr = unwrapParenExpr(cast.Expr)
+		cast, ok = expr.(*tree.CastExpr)
+	}
+	if unary, ok := expr.(*tree.UnaryExpr); ok && (unary.Op == tree.UNARY_PLUS || unary.Op == tree.UNARY_MINUS) {
+		expr = unwrapParenExpr(unary.Expr)
+	}
+	_, ok = expr.(*tree.NumVal)
+	return ok
+}
+
 func (builder *QueryBuilder) buildValueScan(
 	isAllDefault bool,
 	colRefAsDefault bool,
@@ -4075,6 +4099,7 @@ func (builder *QueryBuilder) buildValueScan(
 	var err error
 
 	proc := builder.compCtx.GetProcess()
+	strictMode := !builder.isPrepareStatement && function.StrictSqlModeForAssignment(proc)
 	lastTag := builder.genNewBindTag()
 	colCount := len(colNames)
 	rowsetData := &plan.RowsetData{
@@ -4099,7 +4124,7 @@ func (builder *QueryBuilder) buildValueScan(
 			if err != nil {
 				return 0, err
 			}
-			defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
+			defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore, col.Name)
 			if err != nil {
 				return 0, err
 			}
@@ -4134,7 +4159,7 @@ func (builder *QueryBuilder) buildValueScan(
 					}
 				}
 				if nv := insertNumericLiteral(r[i], &colTyp); nv != nil && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
-					expr, err := MakeInsertValueConstExpr(proc, nv, &colTyp, builder.isInsertIgnore)
+					expr, err := makeInsertValueConstExprWithMode(proc, nv, &colTyp, builder.isInsertIgnore, strictMode, col.Name)
 					if err != nil {
 						if !builder.isInsertIgnore {
 							switch {
@@ -4164,13 +4189,14 @@ func (builder *QueryBuilder) buildValueScan(
 				} else {
 					valueBinder := binder
 					specialParam := builder.isPreparedSpecialAssignmentParam(col.Typ, r[i])
-					if specialParam || isSetPlanType(&col.Typ) || valuesExprIsFuncCall(r[i]) {
+					integerSource := colTyp.Oid.IsInteger() && !valuesUseLegacyIntegerCast(builder.GetContext(), r[i], col.Typ)
+					if integerSource || specialParam || isSetPlanType(&col.Typ) || valuesExprIsFuncCall(r[i]) {
 						valueBinder = funcBinder
 					}
 					// Only dynamic parameters need the target column for inference.
 					// Keep ordinary function arguments independent of the destination.
 					var hasParam bool
-					if numeric && builder.isPrepareStatement {
+					if numeric && builder.isPrepareStatement && !specialParam {
 						scan, scanErr := funcBinder.numericAstTypesInternal(r[i], 0, funcBinder.numericAstColumnResolver())
 						if scanErr != nil {
 							return 0, scanErr
@@ -4192,7 +4218,7 @@ func (builder *QueryBuilder) buildValueScan(
 						}
 					}
 				}
-				defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
+				defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore, col.Name)
 				if err != nil {
 					return 0, err
 				}

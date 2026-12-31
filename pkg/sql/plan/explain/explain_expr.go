@@ -509,6 +509,10 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 		}
 		buf.WriteString(")")
 	case function.CAST_EXPRESSION:
+		switch funcName {
+		case "cast_assign", "cast_ignore", "cast_strict":
+			funcName = "cast"
+		}
 		buf.WriteString(funcName)
 		buf.WriteString("(")
 		err = describeExpr(ctx, funcExpr.Args[0], options, buf)

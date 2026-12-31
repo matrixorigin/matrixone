@@ -264,17 +264,38 @@ func (r *BlockReader) LoadObjectMeta(ctx context.Context, m *mpool.MPool) (objec
 	return meta.MustDataMeta(), nil
 }
 
-func (r *BlockReader) LoadAllBlocks(ctx context.Context, m *mpool.MPool) ([]objectio.BlockObject, error) {
-	meta, err := r.reader.ReadAllMeta(ctx, m)
+// LoadFileHeader also primes the metadata extent so LoadAllBlocks can
+// reuse this header read.
+func (r *BlockReader) LoadFileHeader(ctx context.Context, m *mpool.MPool) (objectio.Header, error) {
+	header, err := r.reader.ReadHeader(ctx, m)
 	if err != nil {
 		return nil, err
+	}
+	if r.reader.GetMetaExtent() == nil {
+		extent := header.Extent()
+		r.reader.CacheMetaExtent(&extent)
+	}
+	return header, nil
+}
+
+func (r *BlockReader) LoadAllBlocks(ctx context.Context, m *mpool.MPool) ([]objectio.BlockObject, error) {
+	blocks, _, err := r.LoadAllBlocksWithSubCount(ctx, m)
+	return blocks, err
+}
+
+// LoadAllBlocksWithSubCount also reports whether the object carries
+// auxiliary schemas. Their blocks are separate from the data block IDs.
+func (r *BlockReader) LoadAllBlocksWithSubCount(ctx context.Context, m *mpool.MPool) ([]objectio.BlockObject, uint16, error) {
+	meta, err := r.reader.ReadAllMeta(ctx, m)
+	if err != nil {
+		return nil, 0, err
 	}
 	dataMeta := meta.MustDataMeta()
 	blocks := make([]objectio.BlockObject, dataMeta.BlockCount())
 	for i := 0; i < int(dataMeta.BlockCount()); i++ {
 		blocks[i] = dataMeta.GetBlockMeta(uint32(i))
 	}
-	return blocks, nil
+	return blocks, meta.SubMetaCount(), nil
 }
 
 func (r *BlockReader) LoadZoneMap(

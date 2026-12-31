@@ -16,13 +16,16 @@ package value_scan
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -133,5 +136,53 @@ func TestGenSubBatchFromOriginBatch(t *testing.T) {
 			}
 			require.Equal(t, rowCnt, tc.expected)
 		})
+	}
+}
+
+func TestIntegerAssignment15345ValuesRowOrder(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	source, target := types.T_int64.ToType(), types.T_uint8.ToType()
+	fn, err := function.GetFunctionByName(proc.Ctx, "cast_ignore", []types.Type{source, target})
+	require.NoError(t, err)
+	targetType := plan.Type{Id: int32(target.Oid)}
+	cast := func(row int32) *plan.RowsetExpr {
+		return &plan.RowsetExpr{RowPos: row, Expr: &plan.Expr{Typ: targetType, Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "cast_ignore"},
+			Args: []*plan.Expr{
+				{Typ: plan.Type{Id: int32(source.Oid)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 300}}}},
+				{Typ: targetType, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+			},
+		}}}}
+	}
+	bat := batch.NewWithSize(2)
+	for i := range bat.Vecs {
+		bat.Vecs[i] = vector.NewVec(target)
+		for range 3 {
+			require.NoError(t, vector.AppendFixed(bat.Vecs[i], uint8(1), false, proc.Mp()))
+		}
+	}
+	bat.SetRowCount(3)
+	arg := &ValueScan{NodeType: plan.Node_VALUE_SCAN, ColCount: 2, Batchs: []*batch.Batch{bat, nil},
+		RowsetData: &plan.RowsetData{Cols: []*plan.ColData{
+			{Data: []*plan.RowsetExpr{cast(0), cast(2)}},
+			{Data: []*plan.RowsetExpr{cast(1), cast(2)}},
+		}},
+	}
+	defer arg.Free(proc, false, nil)
+	warnings := process.NewWarningDiagnosticBatch(3, true, process.NewWarningDiagnosticBudget(4096))
+	proc.SetWarningDiagnosticBatch(warnings)
+	defer warnings.Discard()
+	proc.WarningRowOffset = 99
+	require.NoError(t, arg.Prepare(proc))
+	require.EqualValues(t, 99, proc.WarningRowOffset)
+	require.Equal(t, []uint8{255, 1, 255}, vector.MustFixedColWithTypeCheck[uint8](bat.Vecs[0]))
+	require.Equal(t, []uint8{1, 255, 255}, vector.MustFixedColWithTypeCheck[uint8](bat.Vecs[1]))
+	total, records, budget, charge, _ := warnings.Take()
+	defer budget.Release(charge)
+	require.EqualValues(t, 4, total)
+	require.Len(t, records, 3)
+	for i, row := range []int{1, 2, 3} {
+		require.Contains(t, records[i].Message, fmt.Sprintf("at row %d", row))
 	}
 }

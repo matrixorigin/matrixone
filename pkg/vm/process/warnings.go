@@ -38,6 +38,13 @@ type WarningDiagnostic struct {
 	ExpressionID uint32 `json:"expression_id,omitempty"`
 	Constraint   bool   `json:"constraint,omitempty"`
 	Ordinal      uint64 `json:"ordinal,omitempty"`
+	// ConversionCutoff is carried only on the remote cutoff key, independently
+	// of the constraint key (which is discarded if the statement fails).
+	ConversionCutoff uint64 `json:"conversion_cutoff,omitempty"`
+	// Assignment grouping is local to the attempt. Ordinal is the common
+	// source-row key; zero denotes an unordered conversion.
+	assignmentGroup  uint64
+	assignmentColumn uint32
 }
 
 // WarningDiagnosticBudget accounts for retained Go-heap diagnostic payloads.
@@ -134,10 +141,12 @@ type WarningDiagnosticBatch struct {
 	constraintTotal  uint64
 	constraintBytes  uint64
 	constraintCutoff *WarningDiagnostic
+	conversionCutoff WarningDiagnostic
 	sealed           bool
 	closed           bool
 	expressionCount  uint32
 	expressions      []uint64
+	assignmentGroups uint64
 }
 
 func NewWarningDiagnosticBatch(maxCount int, notes bool, budget *WarningDiagnosticBudget) *WarningDiagnosticBatch {
@@ -188,6 +197,144 @@ func (b *WarningDiagnosticBatch) AddRepeatedWarning(code uint16, count uint64, m
 	for count > 0 && !b.sealed && len(b.records) < b.maxCount {
 		b.retainLocked("Warning", 0, code, msg)
 		count--
+	}
+}
+
+// NewAssignmentColumnGroup identifies one synchronous projection evaluation.
+// Ordinary column-major and already row-major writers do not need a group.
+func (b *WarningDiagnosticBatch) NewAssignmentColumnGroup() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.assignmentGroups++
+	return b.assignmentGroups
+}
+
+func assignmentWarningBefore(row, group uint64, column uint32, record WarningDiagnostic) bool {
+	return row < record.Ordinal || (row == record.Ordinal && group != 0 && group == record.assignmentGroup && column < record.assignmentColumn)
+}
+
+// AddIntegerAssignmentWarning retains the earliest offered rows even when a
+// vectorized projection visits later rows in one column before earlier rows in
+// another. Equal rows retain column order within a reordered projection and
+// evaluation order between write stages.
+// Retention is bounded by the same count and byte budget as other conditions.
+func (b *WarningDiagnosticBatch) AddIntegerAssignmentWarning(row, group uint64, column uint32, message func() string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if b.total != ^uint64(0) {
+		b.total++
+	}
+	if row != 0 && b.conversionCutoff.Ordinal == row && !assignmentWarningBefore(row, group, column, b.conversionCutoff) {
+		return
+	}
+	b.retainIntegerAssignmentWarningLocked(row, group, column, 0, message)
+}
+
+// Remember a byte-omitted assignment's ordering key without retaining its
+// payload or consuming another diagnostic reservation.
+func (b *WarningDiagnosticBatch) noteConversionCutoffLocked(row, group uint64, column uint32) {
+	if row != 0 && (b.conversionCutoff.Ordinal == 0 || assignmentWarningBefore(row, group, column, b.conversionCutoff)) {
+		b.conversionCutoff = WarningDiagnostic{Ordinal: row, assignmentGroup: group, assignmentColumn: column}
+	}
+}
+
+func (b *WarningDiagnosticBatch) retainIntegerAssignmentWarningLocked(row, group uint64, column uint32, reserved uint64, message func() string) {
+	if reserved != 0 {
+		defer func() {
+			if reserved != 0 {
+				b.budget.Release(reserved)
+			}
+		}()
+	}
+	if b.maxCount <= 0 || b.conversionCutoff.Ordinal != 0 && row > b.conversionCutoff.Ordinal {
+		return
+	}
+	last := len(b.records) - 1
+	for last >= 0 && b.records[last].Ordinal == 0 {
+		last--
+	}
+	beforeCutoff := row != 0 && b.conversionCutoff.Ordinal != 0 && assignmentWarningBefore(row, group, column, b.conversionCutoff)
+	full := len(b.records) >= b.maxCount || b.sealed && !beforeCutoff
+	if full && (last < 0 || !assignmentWarningBefore(row, group, column, b.records[last])) {
+		if b.sealed {
+			b.noteConversionCutoffLocked(row, group, column)
+		}
+		return
+	}
+	msg := BoundWarningMessage(message())
+	charge := WarningDiagnosticRecordBytes(msg)
+	needed := charge - reserved
+	if !full && (needed == 0 || b.budget.Reserve(needed)) {
+		b.records = append(b.records, WarningDiagnostic{})
+		b.charge += charge
+		last = len(b.records) - 1
+	} else {
+		if !full {
+			b.sealed = true
+		}
+		// Replace later retained assignments when the earlier condition
+		// would otherwise be lost at the count or byte limit. Reserve only
+		// the additional charge so another producer cannot take the old
+		// reservation between release and replacement.
+		var reclaim uint64
+		tail := last
+		for last >= 0 && assignmentWarningBefore(row, group, column, b.records[last]) {
+			reclaim += WarningDiagnosticRecordBytes(b.records[last].Message)
+			// Reserve the net increase while all existing records are still
+			// charged. If no eligible suffix can fund the new warning, leave
+			// both the retained records and their reservations intact.
+			if needed <= reclaim || b.budget.Reserve(needed-reclaim) {
+				break
+			}
+			last--
+			for last >= 0 && b.records[last].Ordinal == 0 {
+				last--
+			}
+		}
+		if last < 0 || !assignmentWarningBefore(row, group, column, b.records[last]) {
+			b.sealed = true
+			b.noteConversionCutoffLocked(row, group, column)
+			return
+		}
+		if needed < reclaim {
+			b.budget.Release(reclaim - needed)
+		}
+		b.charge = b.charge - reclaim + charge
+		if b.sealed || last != tail {
+			evicted := b.records[last]
+			b.noteConversionCutoffLocked(evicted.Ordinal, evicted.assignmentGroup, evicted.assignmentColumn)
+		}
+		if last != tail {
+			b.sealed = true
+			// Keep unrelated records, compacting only the later assignments
+			// whose reservations funded the replacement.
+			keep := last + 1
+			for _, existing := range b.records[keep:] {
+				if existing.Ordinal == 0 {
+					b.records[keep] = existing
+					keep++
+				}
+			}
+			clear(b.records[keep:])
+			b.records = b.records[:keep]
+		}
+	}
+	reserved = 0 // the batch now owns the transferred charge.
+	// Shift only assignment records: unrelated diagnostics keep their slots.
+	record := WarningDiagnostic{Level: "Warning", Code: moerr.ER_WARN_DATA_OUT_OF_RANGE, Message: msg, Ordinal: row, assignmentGroup: group, assignmentColumn: column}
+	b.records[last] = record
+	for previous := last - 1; previous >= 0; previous-- {
+		if b.records[previous].Ordinal == 0 {
+			continue
+		}
+		if !assignmentWarningBefore(row, group, column, b.records[previous]) {
+			break
+		}
+		b.records[last], b.records[previous] = b.records[previous], record
+		last = previous
 	}
 }
 
@@ -284,8 +431,12 @@ func (b *WarningDiagnosticBatch) removeLastConstraintLocked() {
 	b.constraints = b.constraints[:last]
 }
 
-func (b *WarningDiagnosticBatch) applyConstraintCutoffLocked(cutoff *WarningDiagnostic) {
-	if cutoff == nil || b.budget == nil || b.maxCount <= 0 || b.budget.constraintLimit < WarningDiagnosticRecordOverhead ||
+func (b *WarningDiagnosticBatch) applyWarningCutoffLocked(cutoff *WarningDiagnostic) {
+	if cutoff == nil {
+		return
+	}
+	b.noteConversionCutoffLocked(cutoff.ConversionCutoff, 0, 0)
+	if !cutoff.Constraint || b.budget == nil || b.maxCount <= 0 || b.budget.constraintLimit < WarningDiagnosticRecordOverhead ||
 		b.constraintCutoff != nil && !constraintBefore(*cutoff, *b.constraintCutoff) {
 		return
 	}
@@ -383,8 +534,8 @@ func (b *WarningDiagnosticBatch) AppendRemoteBatch(total uint64, records []Warni
 	return b.AppendRemoteWarnings(total, records, expressions, 0)
 }
 
-// WarningConstraintSummary carries the constraint subtotal and first omitted
-// ordering key independently of retained warning details.
+// WarningConstraintSummary carries the constraint subtotal and omitted
+// ordering keys independently of retained warning details.
 type WarningConstraintSummary struct {
 	Count  uint64
 	Cutoff *WarningDiagnostic
@@ -419,17 +570,24 @@ func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []Wa
 		constraintCount = summaries[0].Count
 		cutoff = summaries[0].Cutoff
 		if cutoff != nil {
-			if !cutoff.Constraint || cutoff.Ordinal == 0 || cutoff.ExpressionID != 0 ||
-				cutoff.Level != "Warning" || len(cutoff.Message) > WarningDiagnosticMaxMessageBytes ||
-				cutoff.Code != moerr.ER_DUP_ENTRY && cutoff.Code != moerr.ER_CHECK_CONSTRAINT_VIOLATED {
+			if cutoff.Constraint {
+				if cutoff.Ordinal == 0 || cutoff.ExpressionID != 0 ||
+					cutoff.Level != "Warning" || len(cutoff.Message) > WarningDiagnosticMaxMessageBytes ||
+					cutoff.Code != moerr.ER_DUP_ENTRY && cutoff.Code != moerr.ER_CHECK_CONSTRAINT_VIOLATED {
+					return false
+				}
+				key := *cutoff
+				key.Message = BoundWarningMessage(key.Message)
+				cutoff = &key
+			} else if cutoff.ConversionCutoff == 0 || *cutoff != (WarningDiagnostic{ConversionCutoff: cutoff.ConversionCutoff}) {
 				return false
 			}
-			key := *cutoff
-			key.Message = BoundWarningMessage(key.Message)
-			cutoff = &key
 		}
 	}
 	for _, record := range records {
+		if record.ConversionCutoff != 0 {
+			return false
+		}
 		if record.Constraint {
 			if record.Ordinal == 0 || record.ExpressionID != 0 || record.Code != moerr.ER_DUP_ENTRY && record.Code != moerr.ER_CHECK_CONSTRAINT_VIOLATED {
 				return false
@@ -456,11 +614,12 @@ func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []Wa
 	} else if retainedConstraints > constraintCount {
 		return false
 	}
-	if constraintCount > total-seen-cuts || cutoff != nil && constraintCount == 0 {
+	if constraintCount > total-seen-cuts || cutoff != nil &&
+		(cutoff.Constraint && constraintCount == 0 || cutoff.ConversionCutoff != 0 && total-seen-cuts-constraintCount == 0) {
 		return false
 	}
 	b.constraintTotal += min(constraintCount, ^uint64(0)-b.constraintTotal)
-	b.applyConstraintCutoffLocked(cutoff)
+	b.applyWarningCutoffLocked(cutoff)
 	total -= duplicates
 	b.groupConcatCuts += min(cuts, ^uint64(0)-b.groupConcatCuts)
 	if ^uint64(0)-b.total < total {
@@ -472,6 +631,10 @@ func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []Wa
 	for _, record := range records {
 		if record.Constraint {
 			b.retainConstraintLocked(record)
+			continue
+		}
+		if record.Code == moerr.ER_WARN_DATA_OUT_OF_RANGE && record.Ordinal != 0 && record.ExpressionID == 0 {
+			b.retainIntegerAssignmentWarningLocked(record.Ordinal, 0, 0, 0, func() string { return record.Message })
 			continue
 		}
 		if b.sealed || len(b.records) >= b.maxCount {
@@ -543,7 +706,7 @@ func (b *WarningDiagnosticBatch) PublishWarningDiagnosticBatch(child *WarningDia
 	if !b.closed {
 		b.groupConcatCuts += min(cuts, ^uint64(0)-b.groupConcatCuts)
 		b.constraintTotal += min(constraints, ^uint64(0)-b.constraintTotal)
-		b.applyConstraintCutoffLocked(cutoff)
+		b.applyWarningCutoffLocked(cutoff)
 		if ^uint64(0)-b.total < total {
 			b.total = ^uint64(0)
 		} else {
@@ -552,6 +715,15 @@ func (b *WarningDiagnosticBatch) PublishWarningDiagnosticBatch(child *WarningDia
 		for _, record := range records {
 			if record.Constraint {
 				b.retainConstraintLocked(record)
+				continue
+			}
+			if record.Code == moerr.ER_WARN_DATA_OUT_OF_RANGE && record.Ordinal != 0 {
+				used := WarningDiagnosticRecordBytes(record.Message)
+				if used > charge {
+					break
+				}
+				charge -= used
+				b.retainIntegerAssignmentWarningLocked(record.Ordinal, 0, 0, used, func() string { return record.Message })
 				continue
 			}
 			if b.sealed || len(b.records) >= b.maxCount {
@@ -578,27 +750,41 @@ func (b *WarningDiagnosticBatch) PublishWarningDiagnosticBatch(child *WarningDia
 
 // Take transfers retained records and their budget charge to the caller.
 func (b *WarningDiagnosticBatch) Take() (uint64, []WarningDiagnostic, *WarningDiagnosticBudget, uint64, bool) {
-	total, records, _, budget, charge, sealed, _, _, _ := b.TakeRemoteWithConstraints()
-	// Conversion records are always retained first, exactly as on 4.2-dev.
-	retained := records[:0]
-	for _, record := range records {
-		if record.Constraint {
-			if sealed || len(retained) >= b.maxCount {
+	total, records, _, budget, charge, sealed, _, _, cutoff := b.TakeRemoteWithConstraints()
+	// The conversion and constraint categories each retain a bounded
+	// prefix. Reconcile their reservations atomically after ordering the
+	// combined prefix, so an earlier constraint can displace a conversion.
+	if len(records) != 0 {
+		budget.mu.Lock()
+		available := budget.limit - (budget.used - charge)
+		var retainedCharge uint64
+		retained := records[:0]
+		for _, record := range records {
+			if len(retained) >= b.maxCount {
+				break
+			}
+			// Either category's first omitted key bounds the combined prefix.
+			// Conversions precede constraint warnings on the same row.
+			if cutoff != nil && (cutoff.Constraint && record.Ordinal > cutoff.Ordinal ||
+				cutoff.ConversionCutoff != 0 && (record.Ordinal > cutoff.ConversionCutoff ||
+					record.Ordinal == cutoff.ConversionCutoff && record.Constraint)) {
+				sealed = true
 				break
 			}
 			size := WarningDiagnosticRecordBytes(record.Message)
-			if !budget.Reserve(size) {
+			if size > available-retainedCharge {
+				sealed = true
 				break
 			}
-			charge += size
-			record.Constraint, record.Ordinal = false, 0
+			retainedCharge += size
+			record.Constraint, record.Ordinal, record.ExpressionID = false, 0, 0
+			retained = append(retained, record)
 		}
-		retained = append(retained, record)
-	}
-	clear(records[len(retained):])
-	records = retained
-	for i := range records {
-		records[i].ExpressionID = 0
+		budget.used = budget.used - charge + retainedCharge
+		budget.mu.Unlock()
+		charge = retainedCharge
+		clear(records[len(retained):])
+		records = retained
 	}
 	return total, records, budget, charge, sealed
 }
@@ -622,8 +808,53 @@ func (b *WarningDiagnosticBatch) TakeRemoteWithConstraints() (uint64, []WarningD
 	b.groupConcatCuts = 0
 	total, records, budget, charge, sealed := b.total, b.records, b.budget, b.charge, b.sealed
 	expressions := b.expressions
-	records = append(records, b.constraints...)
+	// Assignment rows use the same one-based statement ordinal as rejected
+	// CHECK and duplicate-key rows. Keep it in the already serialized
+	// Ordinal field until the final consumer. Unordered conversion warnings
+	// retain their existing position; within a row conversion precedes
+	// constraint checks, whose own ordering is already deterministic.
+	// Apply the local column-order key before clearing attempt-local metadata.
+	// Other fragments can compare the omitted row and conversion precedence.
+	retained := records[:0]
+	cut := b.conversionCutoff
+	for _, record := range records {
+		if cut.Ordinal != 0 && record.Ordinal != 0 && assignmentWarningBefore(cut.Ordinal, cut.assignmentGroup, cut.assignmentColumn, record) {
+			charge -= WarningDiagnosticRecordBytes(record.Message)
+			continue
+		}
+		record.assignmentGroup, record.assignmentColumn = 0, 0
+		retained = append(retained, record)
+	}
+	clear(records[len(retained):])
+	records = retained
+	if charge != b.charge {
+		budget.Release(b.charge - charge)
+	}
+	if len(b.constraints) != 0 {
+		merged := make([]WarningDiagnostic, 0, len(records)+len(b.constraints))
+		next := 0
+		for _, record := range records {
+			if record.Ordinal != 0 {
+				for next < len(b.constraints) && b.constraints[next].Ordinal < record.Ordinal {
+					merged = append(merged, b.constraints[next])
+					next++
+				}
+			}
+			merged = append(merged, record)
+		}
+		records = append(merged, b.constraints[next:]...)
+	}
 	constraintCount, cutoff := b.constraintTotal, b.constraintCutoff
+	if b.conversionCutoff.Ordinal != 0 {
+		key := WarningDiagnostic{}
+		if cutoff != nil {
+			key = *cutoff
+		}
+		key.ConversionCutoff = b.conversionCutoff.Ordinal
+		cutoff = &key
+		sealed = true
+	}
+	b.conversionCutoff = WarningDiagnostic{}
 	if usage := b.constraintUsageLocked(); usage != 0 {
 		b.budget.changeConstraintUsage(usage, 0)
 	}

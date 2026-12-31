@@ -55,6 +55,7 @@ func (projection *Projection) Prepare(proc *process.Process) (err error) {
 			return err
 		}
 		projection.ctr.sequence = colexec.PrepareSequenceProjection(projection.ctr.projExecutors)
+		projection.ctr.warningRows = HasIntegerAssignments(projection.ProjectList, true)
 		projection.ctr.buf = batch.NewWithSize(len(projection.ProjectList))
 	}
 	return err
@@ -75,6 +76,12 @@ func (projection *Projection) Call(proc *process.Process) (vm.CallResult, error)
 
 	// keep shuffleIDX unchanged
 	projection.ctr.buf.ShuffleIDX = bat.ShuffleIDX
+	if projection.ctr.warningRows {
+		previousOffset := proc.WarningRowOffset
+		proc.WarningRowOffset = projection.ctr.warningRowOffset
+		defer func() { proc.WarningRowOffset = previousOffset }()
+		projection.ctr.warningRowOffset += uint64(bat.RowCount())
+	}
 	if err := projection.ctr.sequence.Eval(proc, bat, projection.ctr.projExecutors, projection.ctr.buf); err != nil {
 		return vm.CancelResult, err
 	}

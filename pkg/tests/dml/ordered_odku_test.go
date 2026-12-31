@@ -1512,7 +1512,11 @@ func TestODKUSystematicSQL(t *testing.T) {
 					constraintError(t, e, moerr.ER_DATA_TOO_LONG, "larger than Dest length")
 					require.Empty(t, rows(t, "select * from "+insertErrors))
 					_, e = conn.ExecContext(ctx, "insert into "+insertErrors+"(id,b) select result,result*1000 from generate_series(1,1) g on duplicate key update b=values(b)")
-					constraintError(t, e, moerr.ER_DATA_OUT_OF_RANGE, "out of range")
+					// Integer assignment overflow uses the same diagnostic as a plain INSERT SELECT.
+					constraintError(t, e, moerr.ER_WARN_DATA_OUT_OF_RANGE, "out of range")
+					var rangeErr *mysqlDriver.MySQLError
+					require.ErrorAs(t, e, &rangeErr)
+					require.Equal(t, "22003", string(rangeErr.SQLState[:]))
 					require.Empty(t, rows(t, "select * from "+insertErrors))
 
 					nullable := table + "_nullable"

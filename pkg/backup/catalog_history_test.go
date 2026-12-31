@@ -22,8 +22,11 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,27 +79,59 @@ func TestBackupCatalogStart(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
+// Exercise the actual copied roots. A global checkpoint can sort before an
+// older one in directory order, and the latest incremental may be separate.
 func TestBackupPITRGlobalRoots(t *testing.T) {
-	ts := func(i int64) types.TS { return types.BuildTS(i, 0) }
-	meta := func(a, b int64) *taeFile { return &taeFile{path: ioutil.EncodeCKPMetadataFullName(ts(a), ts(b))} }
-	files := []*taeFile{meta(0, 10), meta(10, 19), meta(0, 20), meta(20, 29), meta(0, 30), meta(30, 35), meta(0, 40)}
-	check := func(f []*taeFile, start, cut int64, expected ...int64) {
+	ctx := t.Context()
+	ts := func(hour int64) types.TS { return types.BuildTS(hour*int64(time.Hour), 0) }
+	src := newBackupMemoryFS(t, "source")
+	defer src.Close(ctx)
+	indexes := make(map[int64]objectio.Location)
+	add := func(start, end int64) {
 		t.Helper()
-		roots, _ := pitrRoots(f, ts(start), ts(cut))
-		require.Len(t, roots, len(expected))
-		for i, m := range roots {
-			require.Equal(t, ts(expected[i]), *m.GetEnd())
+		data := logtail.NewCheckpointData_V2(common.CheckpointAllocator, logtail.DefaultCheckpointSize, src)
+		defer data.Close()
+		loc, _, err := data.Sync(ctx, src)
+		require.NoError(t, err)
+		kind := checkpoint.ET_Incremental
+		if start == 0 {
+			kind = checkpoint.ET_Global
+		}
+		writeBackupCheckpointMetadata(t, src, ts(start), ts(end), loc, kind)
+		indexes[end] = loc
+	}
+	check := func(start, cut int64, expected ...int64) {
+		t.Helper()
+		dst := newBackupMemoryFS(t, "destination")
+		defer dst.Close(ctx)
+		_, copied, err := (backupFileCopier{}).copyCheckpointDir(ctx, src, dst, "ckp", ts(cut))
+		require.NoError(t, err)
+		pitr := logtail.NewBackupPITR(ts(cut), 42)
+		require.NoError(t, pitr.AddPolicy(ctx, logtail.PitrLevelCluster, logtail.PitrUnitHour, uint8(cut-start), 0, types.Uuid{1}, 0))
+		_, err = readBackupCheckpoints(ctx, "", dst, copied, ts(cut), pitr)
+		require.NoError(t, err)
+		files := make(map[string]*objectio.BackupObject)
+		require.NoError(t, pitr.AddFiles(ctx, "", src, files))
+		require.Len(t, files, len(expected))
+		for _, end := range expected {
+			require.Contains(t, files, indexes[end].Name().String(), "missing checkpoint ending at %d", end)
 		}
 	}
-	check(files, 15, 35, 10, 20, 30, 35)
-	check(files, 20, 35, 20, 30, 35)
-	check([]*taeFile{files[5], files[4], files[2], files[0], files[1]}, 20, 35, 20, 30, 35)
-	check(files, 25, 30, 20, 30)
-	check(files, 31, 35, 30, 35)
-	check(files, 5, 40, 10, 20, 30, 40)
-	check(files[1:2], 10, 19)
-	compacted := &taeFile{path: ioutil.EncodeCompactCKPMetadataFullName(ts(0), ts(20))}
-	check(append([]*taeFile{compacted}, files...), 5, 35, 30, 35)
+	add(10, 19)
+	check(10, 19)
+	add(0, 10)
+	add(0, 20)
+	add(20, 29)
+	add(0, 30)
+	add(30, 35)
+	add(0, 40)
+	check(15, 35, 10, 20, 30, 35)
+	check(20, 35, 20, 30, 35)
+	check(25, 30, 20, 30)
+	check(31, 35, 30, 35)
+	check(5, 40, 10, 20, 30, 40)
+	writeBackupCheckpointMetadata(t, src, ts(0), ts(20), indexes[20], checkpoint.ET_Compacted)
+	check(5, 35, 30, 35)
 }
 
 func TestBackupAccountSnapshotCut(t *testing.T) {

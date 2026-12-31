@@ -80,3 +80,22 @@ func TestExplainSequenceGroupKey(t *testing.T) {
 		require.Equal(t, tc.want, out.String())
 	}
 }
+
+func TestDescribeAssignmentCasts(t *testing.T) {
+	for _, name := range []string{"cast", "cast_assign", "cast_ignore", "cast_strict"} {
+		t.Run(name, func(t *testing.T) {
+			source := types.T_int64.ToType()
+			target := types.T_varchar.ToType()
+			f, err := function.GetFunctionByName(t.Context(), name, []types.Type{source, target})
+			require.NoError(t, err)
+			arg := &plan.Expr{Typ: plan.Type{Id: int32(source.Oid)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}}
+			typ := plan.Type{Id: int32(target.Oid)}
+			targetArg := &plan.Expr{Typ: typ, Expr: &plan.Expr_T{T: &plan.TargetType{}}}
+			call := &plan.Function{Func: &plan.ObjectRef{Obj: f.GetEncodedOverloadID(), ObjName: name}, Args: []*plan.Expr{arg, targetArg}}
+			expr := &plan.Expr{Typ: typ, Expr: &plan.Expr_F{F: call}}
+			var out bytes.Buffer
+			require.NoError(t, describeExpr(t.Context(), expr, NewExplainDefaultOptions(), &out))
+			require.Equal(t, "cast(1 AS VARCHAR)", out.String())
+		})
+	}
+}
