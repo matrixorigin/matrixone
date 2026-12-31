@@ -179,5 +179,12 @@ MatrixOne uses a native Draft 4 JSON Schema validator aligned with official Linu
    - A `patternProperties` mismatch is not overridden by an `additionalProperties` subschema OR-fallback.
    - `{"type":"array","items":[],"additionalItems":false}` rejects non-empty arrays such as `[1]`.
    - `swagger: "2.0"` and `openapi: "3.0.0"` keys do not switch validation behavior away from Draft 4.
-6. **Upgrade note for persisted expressions**. Views and direct calls use the new validator immediately. Existing `CHECK` constraints use it when a write re-evaluates the constraint. A JSON `1.0` accepted as an integer before upgrade can therefore block an update. Audit affected rows first, for example with `SELECT id FROM t WHERE NOT JSON_SCHEMA_VALID('{"type":"integer"}', doc)`.
+6. **Upgrade note for persisted expressions**. Views and direct calls use the new validator immediately. Existing `CHECK` constraints use it when a write re-evaluates the constraint.
+
+   **Before upgrading, inspect the schemas** used by `CHECK` constraints, generated columns and views, including schemas read from columns. Look for `pattern` values and `patternProperties` keys containing constructs such as `(?i)`, `\p{L}`, `(?P<n>...)` or `[\w-.]`. The old validator enforced these expressions. The new grammar treats them as syntax errors and silently ignores the affected pattern. An existing `CHECK` can therefore accept writes it used to reject. A post-upgrade scan with `WHERE NOT JSON_SCHEMA_VALID(...)` misses these newly accepted values.
+
+   Rewrite affected patterns before upgrading and test both accepted and rejected inputs on both versions. For example, change `[\w-.]` to `[\w.-]` to match a literal hyphen. For ASCII letters, replace `(?i)^[a-z]+$` with `^[A-Za-z]+$`. The original pattern allows the JSON string `"1"` after upgrade. The replacement still rejects it.
+
+   For stricter checks, a JSON `1.0` accepted as an integer before upgrade can block an update. Audit affected rows on the candidate, for example with `SELECT id FROM t WHERE NOT JSON_SCHEMA_VALID('{"type":"integer"}', doc)`.
+
    MatrixOne materializes both `STORED` and stable `VIRTUAL` generated columns on write. Their flags, reports and index entries can retain legacy results for `1.0` or rounded large integers. Compare them with fresh calls to both validation functions. Repair constraint violations, then recompute affected rows by assigning the input column (for example `UPDATE t SET doc=doc WHERE id=...`). Verify the new values before rebuilding any affected secondary index. Rebuilding an index alone does not re-evaluate its generated column.

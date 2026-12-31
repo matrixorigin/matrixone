@@ -1,6 +1,6 @@
 # Native MySQL 8.0.45 Draft 4 JSON Schema Validator
 
-- **Status**: Approved for Implementation (rev 3 — all Opus & Astra review blockers closed)
+- **Status**: Internal review complete (rev 3). Maintainer design approval pending.
 - **Owning Issues**: [#36458](https://github.com/matrixorigin/matrixone/issues/36458) (`severity/s0`), [#30779](https://github.com/matrixorigin/matrixone/issues/30779) (consolidated: `#30779`, `#30780`, `#30787`, `#30789`)
 - **Target Branch**: `main` (base verified at `ea328e756f`; no `4.2-dev` backport in this series)
 - **Behavioral Oracle**: Official Linux `x86_64` `MySQL 8.0.45` (`MySQL Community Server - GPL`, default strict `sql_mode`, `libstdc++` `std::regex`, RapidJSON Draft 4 validator)
@@ -88,9 +88,9 @@ Before finalizing any semantic rule, **247 SQL probes** (236 scalar/text cases +
 
 ---
 
-## 4. Locked Design Decisions (D1–D8 & Quirk Boundary)
+## 4. Design Decisions (D1–D8 & Quirk Boundary)
 
-| ID | Decision | Locked Contract |
+| ID | Decision | Contract |
 |---|---|---|
 | **D1** | Non-object subschemas | Match MySQL 8.0.45: non-object subschemas compile as `typeless` (matches all; `{"not":123}` rejects all with `not`). Root schema must still be a JSON object. Update `TestJsonSchemaScalarPropertyValuesReturnSchemaError`. |
 | **D2** | Empty / non-array combinators | Match MySQL 8.0.45: silently ignored (`allOf`/`anyOf`/`oneOf` with non-array or empty array). Full-tree scan still rejects external `$ref` inside them. Update the 4 old subtests in `func_json_valid_test.go`. |
@@ -200,7 +200,7 @@ Because `colexec` currently ignores `RetainedBytes()` (`evalExpression.go:3936`,
 
 ### 5.5 Two-Tier Translated Regex Architecture (closes B3 & D3/D6)
 
-No raw pattern string is ever passed directly to Go RE2 or `internal/regexp2`.
+No raw pattern string is ever passed directly to Go RE2 or `internal/regexp2`. Tier 1 checks cancellation before and after a Go regexp match. A single match can run past the query deadline. The Tier 2 time limits do not apply to Tier 1.
 
 1. **Frontend parser & AST translator (`internal/jsonschema/regex_ecma.go`)**:
    - Enforces `len(pat) <= 1 MiB` and source-level quantifier repetition cap (`{m,n}` bounded without expanding; does NOT call ICU's `validateRegexp2SourceRepeatBounds`).
@@ -254,10 +254,12 @@ Released MatrixOne `v4.2.9` already ships `JSON_SCHEMA_VALID` and `JSON_SCHEMA_V
 **Impact of aligning with MySQL 8.0.45**:
 1. **Wire/Catalog compatibility**: Function IDs (`460`/`461`), overload IDs (`0..3`), argument/return types, and `MORPCVersion129` opaque-text fences are **100% unchanged**; all persisted plans/catalog definitions remain decodable.
 2. **Semantic change on existing data**:
+   - A persisted `CHECK` can silently admit previously rejected writes. For example, the new grammar ignores the invalid `pattern` in `{"pattern":"(?i)^[a-z]+$"}`, so the JSON string `"1"` now passes. Other schema keywords still apply.
    - Rows containing `1.0` previously admitted under `CHECK(JSON_SCHEMA_VALID('{"type":"integer"}', col))` will fail future `UPDATE`s that re-evaluate `CHECK`;
    - The DML planner materializes both `STORED` and stable `VIRTUAL` generated columns on write. Old flags, reports and their indexes retain legacy results. Direct calls and views evaluate the new semantics immediately.
 3. **Migration & Recovery Contract**:
-   - Audit existing rows with `SELECT pk FROM t WHERE NOT JSON_SCHEMA_VALID(...)`. Repair constraint violations and reassign source columns to recompute generated values before rebuilding any affected indexes. See `docs/cn/mysql-compatibility-exceptions.md`.
+   - Before upgrading, inspect schemas in constraints, generated columns and views for incompatible `pattern` values and `patternProperties` keys. Rewrite them and test positive and negative examples on both versions. A scan for invalid rows cannot identify a pattern that now accepts every string. See the [upgrade examples](../cn/mysql-compatibility-exceptions.md).
+   - For newly rejected values, audit existing rows on the candidate with `SELECT pk FROM t WHERE NOT JSON_SCHEMA_VALID(...)`. Repair constraint violations and reassign source columns to recompute generated values before rebuilding any affected indexes.
    - Pre-upgrade stopped backup remains the rollback path if legacy `gojsonschema` semantics are required (restoring it discards post-upgrade writes).
    - No per-feature `MORPCVersion` gate is added (per `upgrade-compatibility.md`: CN/TN/LogService upgrade together after shutdown).
 4. **Stopped upgrade verification**. Run `python3 test/manual/issue36458/json_schema_upgrade.py seed --port PORT` on an isolated service built from the published predecessor tag. Stop the service cleanly, start the candidate on the same storage and run the script with `verify`. Record both binary revisions. Seeding on pre-change `main` only tests development snapshots.
@@ -265,7 +267,8 @@ Released MatrixOne `v4.2.9` already ships `JSON_SCHEMA_VALID` and `JSON_SCHEMA_V
    The fixture passed from `v4.2.9` (`6c05e42f9f660a207077b050b8ec285ccf3f8103`, catalog `4.0.6` offset 5) to `c571e4b069a60626592443ab510aff14de00d85a` (catalog `4.0.10` offset 3). Both catalogs reached ready state.
 
    - For rows 1–3, the stored and virtual flags stayed `(1, 1, 1)` while direct calls and the view returned `(0, 0, 1)`. The saved and freshly evaluated reports matched their respective flags.
-   - The existing `CHECK` rejected both an insert and an update with `1.0`. A valid guard allowed row 4, whose enum comparison produced 0.
+   - The same `INSERT` of the JSON string `"1"` failed with a `letters_guard` violation on `v4.2.9` and succeeded after upgrade. The original `(?i)^[a-z]+$` then accepted both `"Abc"` and `"1"`. The ASCII rewrite `^[A-Za-z]+$` accepted only `"Abc"`.
+   - The existing integer `CHECK` rejected both an insert and an update with `1.0`. A valid guard allowed row 4, whose enum comparison produced 0.
    - Forced index scans matched the saved flags before and after recomputation and after rebuilding the index. A second candidate start on the same storage confirmed `(0, 0, 1, 0)` for all four rows, including the view and index lookups.
 
 ---
@@ -279,7 +282,7 @@ Released MatrixOne `v4.2.9` already ships `JSON_SCHEMA_VALID` and `JSON_SCHEMA_V
    - `.agents/skills/mo-dev/scripts/mo-cgo-test -race -count=1 -timeout=180s ./pkg/sql/plan/function ./pkg/sql/compile ./pkg/container/bytejson`
    - Must pass: all migrated & new JSON Schema UTs, `pkg/sql/compile` `TestJsonStringConsumers...` protocol tests, `pkg/container/bytejson` `TestValidateStoredJSONDocument...` tests + `JSON_SET`/`JSON_MERGE_*` output checks through `ValidateStoredJSONDocument`, anti-UAF buffer-mutation tests, artificial hash-collision tests, Tier-2 budget/eviction/timeout/error-scrubbing tests, executor `Reset`/`Free`/prepared-stmt tests, and `goleak` (with `regexp2.StopTimeoutClock()`).
 3. **Quantifiable Benchmarks** (before vs after comparison recorded in PR):
-   - Workloads: constant schema × 10K-row batch (JSON col & VARCHAR col), large `enum` (1,000 items), large `uniqueItems` (1,000 items), Tier-1 `patternProperties` (100 keys), Tier-2 lookahead `patternProperties` (100 keys).
+   - Workloads: constant schema × 10K-row batch (JSON col & VARCHAR col), large `enum` (1,000 items), large `uniqueItems` (1,000 items), Tier-1 `patternProperties` (100 keys), Tier-2 lookahead `patternProperties` (two 50-key documents with one lookahead per key to stay below 64 evaluations per row).
    - Metrics: `ns/op`, `B/op`, `allocs/op`, schema compiles on cache hit (`0` after warm-up batch), total retained cache bytes (`<= 4 MiB`).
 4. **Dependency, BVT & Static Gates**:
    - `go mod why -m github.com/xeipuuv/gojsonschema` (and `gojsonreference`, `gojsonpointer`) reports not needed; root and `pkg/iceberg/adapter/iceberggo` `go mod tidy -diff` are clean.
@@ -295,6 +298,6 @@ Change scope: Replace github.com/xeipuuv/gojsonschema with native MySQL 8.0.45 D
 Trigger: Size (>500 non-generated production lines) + Complexity (SQL & persisted-expression compatibility contract, engine replacement, stateful operator cache)
 Design: docs/design/20261230-mysql-draft4-json-schema-validator.md (rev 3, backed by committed 247-probe Linux x86_64 MySQL 8.0.45 golden in pkg/sql/plan/function/internal/jsonschema/testdata/mysql8045_phase0_golden.json)
 Blocking findings: All round-1 (B1-B7) and round-2 (multipleOf 0x1p-1022 formula, interleaved array uniqueItems order & patternProperties location, per-row Tier-2 limits & continuous batch-cache residency charging, document-scaled node-visit budget & aux-memory cap, D7 empty-$ref ErrNotSupported) blockers closed.
-Decision log: D1-D8 & Q-Boundary locked by user ("按推荐来"): pure-Go internal/jsonschema + ValidateStoredJSONDocument + 4-path numeric contract + 4 independent resource budgets + std::regex AST translator with continuously-charged 8 MiB batch-local Tier-2 cache + preserve MO $ref safety contract (D7) + release-notes/fixture upgrade story (D8) + single PR / 3-commit delivery.
-Decision: PASS
+Implementation choices recorded during internal review (D1–D8 and Q-Boundary): pure-Go internal/jsonschema + ValidateStoredJSONDocument + 4-path numeric contract + 4 independent resource budgets + std::regex AST translator with continuously-charged 8 MiB batch-local Tier-2 cache + preserve MO $ref safety contract (D7) + release-notes/fixture upgrade story (D8) + single PR / 3-commit delivery.
+Internal review result: PASS. No maintainer approval is recorded here.
 ```

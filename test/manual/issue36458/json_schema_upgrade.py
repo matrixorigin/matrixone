@@ -50,9 +50,30 @@ def flags(cur, stored, current):
                 raise AssertionError((i, raw, expected))
 
 
+def expect_violation(cur, statement, constraint):
+    try:
+        cur.execute(statement)
+    except pymysql.MySQLError as exc:
+        if f"Check constraint '{constraint}' is violated" not in str(exc):
+            raise
+    else:
+        raise AssertionError(statement)
+
+
+# Use the same write on both sides of the upgrade. The JSON string "1"
+# fails the old letter pattern, but the new grammar ignores inline flags.
+PATTERN_INSERT = """INSERT INTO letters VALUES (2, '"1"')"""
+
+
 def seed(cur):
     cur.execute("CREATE DATABASE issue36458")
     cur.execute("USE issue36458")
+    cur.execute("""CREATE TABLE letters (
+        id INT PRIMARY KEY, doc JSON,
+        CONSTRAINT letters_guard CHECK (JSON_SCHEMA_VALID('{"pattern":"(?i)^[a-z]+$"}',doc))
+    )""")
+    cur.execute("""INSERT INTO letters VALUES (1, '"Abc"')""")
+    expect_violation(cur, PATTERN_INSERT, "letters_guard")
     cur.execute("""CREATE TABLE docs (
         id INT PRIMARY KEY, s VARCHAR(100), doc JSON, guard_doc JSON,
         saved BOOL GENERATED ALWAYS AS (JSON_SCHEMA_VALID(s,doc)) STORED,
@@ -72,18 +93,16 @@ def seed(cur):
 
 def verify(cur):
     cur.execute("USE issue36458")
+    cur.execute(PATTERN_INSERT)
+    check(cur, """SELECT id, JSON_SCHEMA_VALID('{"pattern":"(?i)^[a-z]+$"}',doc),
+                  JSON_SCHEMA_VALID('{"pattern":"^[A-Za-z]+$"}',doc) FROM letters ORDER BY id""",
+          ((1, 1, 1), (2, 1, 0)))
     flags(cur, (1, 1, 1), (0, 0, 1))
     for statement in (
         """INSERT INTO docs (id,s,doc,guard_doc) VALUES (4,'{}','1','1.0')""",
         "UPDATE docs SET guard_doc='1.0' WHERE id=1",
     ):
-        try:
-            cur.execute(statement)
-        except pymysql.MySQLError as exc:
-            if "Check constraint 'integer_guard' is violated" not in str(exc):
-                raise
-        else:
-            raise AssertionError(statement)
+        expect_violation(cur, statement, "integer_guard")
     cur.execute("""INSERT INTO docs (id,s,doc,guard_doc) VALUES
         (4,'{"enum":[9007199254740993]}','9007199254740992','1')""")
     flags(cur, (1, 1, 1, 0), (0, 0, 1, 0))
