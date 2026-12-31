@@ -384,4 +384,41 @@ select count(*) as index_rows from mo_catalog.mo_indexes where name = 'ft_limit'
 index_rows
 0
 drop table if exists oversized;
+drop table if exists oversized_cdc;
+create table oversized_cdc(id bigint primary key, doc json);
+insert into oversized_cdc values (1,'{"a":"before"}');
+create fulltext2 index ft_limit_cdc on oversized_cdc(doc) with parser json_value;
+insert into oversized_cdc values (2,concat('{"a":"',repeat('z',131073),'"}')),(3,'{"a":"after"}');
+show index status from oversized_cdc;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,81,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ft_limit_cdc  ¦  oversized_cdc  ¦  stopped  ¦  invalid input: fulltext2: dictionary key is 131073 bytes, maximum is 131072 bytes  ¦  0  ¦  0  ¦  2026-12-31 00:00:00
+select id,octet_length(json_extract_string(doc,'$.a')) as leaf_bytes from oversized_cdc order by id;
+id    leaf_bytes
+1    6
+2    131073
+3    5
+delete from oversized_cdc where id = 2;
+alter table oversized_cdc alter reindex ft_limit_cdc fulltext2 force_sync;
+show index status from oversized_cdc;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ft_limit_cdc  ¦  oversized_cdc  ¦  running  ¦  null  ¦  0  ¦  0  ¦  2026-12-31 00:00:00
+select id from oversized_cdc where match(doc) against('before' in boolean mode) order by id;
+id
+1
+select id from oversized_cdc where match(doc) against('after' in boolean mode) order by id;
+id
+3
+set @ft_cdc = (select index_table_name from mo_catalog.mo_indexes where name = 'ft_limit_cdc' and algo = 'fulltext2' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'oversized_cdc') limit 1);
+set @prev_tail = -1;
+insert into oversized_cdc values (4,'{"a":"recovered"}');
+set @wait_sql = concat('select coalesce(max(chunk_id), -1) > ', @prev_tail, ' as json_ready from `', database(), '`.`', @ft_cdc, '` where index_id = ''cdc_tail'' and tag = 1');
+prepare wait_json from @wait_sql;
+execute wait_json;
+➤ json_ready[-7,1,0]  𝄀
+1
+deallocate prepare wait_json;
+select id from oversized_cdc where match(doc) against('recovered' in boolean mode) order by id;
+id
+4
+drop table if exists oversized_cdc;
 drop database if exists ft2_jv_atomic;

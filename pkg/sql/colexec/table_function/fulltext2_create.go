@@ -478,6 +478,9 @@ func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Proce
 				ft, err = fulltext2.FlattenJSON(raw, binary)
 			}
 			if err != nil {
+				if fulltext2.IsTermDictKeyTooLarge(err) {
+					return nil, nil, false, hasNonNull, err
+				}
 				return nil, nil, false, hasNonNull, fulltext2.JSONError(err)
 			}
 			if !jsonValue && buf.Len() > 0 {

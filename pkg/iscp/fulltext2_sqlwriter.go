@@ -453,6 +453,9 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 				ft, err = fulltext2.FlattenJSONColumn(value)
 			}
 			if err != nil {
+				if fulltext2.IsTermDictKeyTooLarge(err) {
+					return "", NewPermanentError(err)
+				}
 				return "", fulltext2.JSONError(err)
 			}
 			b.Write(ft)

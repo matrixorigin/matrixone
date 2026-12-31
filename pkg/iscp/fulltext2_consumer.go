@@ -107,6 +107,9 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 			if !ok {
 				segs, ferr := tb.Finish()
 				if ferr != nil {
+					if fulltext2.IsTermDictKeyTooLarge(ferr) {
+						ferr = NewPermanentError(ferr)
+					}
 					reportIndexConsumerErr(errch, ferr)
 					return
 				}
@@ -183,7 +186,10 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 			}
 			nevents += len(cdc.Events)
 			if aerr := tb.AddBatch(cdc); aerr != nil {
-				errch <- aerr
+				if fulltext2.IsTermDictKeyTooLarge(aerr) {
+					aerr = NewPermanentError(aerr)
+				}
+				reportIndexConsumerErr(errch, aerr)
 				return
 			}
 		}

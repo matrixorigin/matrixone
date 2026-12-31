@@ -16,6 +16,8 @@ package fulltext2
 
 import (
 	"bytes"
+	"errors"
+	"strings"
 	"sync"
 
 	"github.com/blevesearch/vellum"
@@ -49,6 +51,21 @@ type termDict struct {
 // Never truncate or hash a key: exact and prefix lookups both need its bytes.
 const MaxTermDictKeyBytes = 128 << 10
 
+const termDictKeyTooLargePrefix = "fulltext2: dictionary key is "
+
+func termDictKeyTooLargeError(n int) error {
+	return moerr.NewInvalidInputNoCtxf(
+		"%s%d bytes, maximum is %d bytes", termDictKeyTooLargePrefix, n, MaxTermDictKeyBytes)
+}
+
+// IsTermDictKeyTooLarge reports whether err rejected a dictionary key exceeding MaxTermDictKeyBytes.
+func IsTermDictKeyTooLarge(err error) bool {
+	var me *moerr.Error
+	return errors.As(err, &me) && me != nil &&
+		me.ErrorCode() == moerr.ErrInvalidInput &&
+		strings.HasPrefix(me.Error(), "invalid input: "+termDictKeyTooLargePrefix)
+}
+
 // buildTermDictFST encodes ascending (term → value) pairs into vellum FST bytes.
 // terms must be in ascending byte order (Segment.sortedTerms) and unique, and
 // len(values) must equal len(terms); values[i] is term[i]'s posting-offset.
@@ -56,8 +73,7 @@ func buildTermDictFST(terms []string, values []uint64) ([]byte, error) {
 	// Check before constructing the FST, including for CDC and compacted segments.
 	for _, term := range terms {
 		if len(term) > MaxTermDictKeyBytes {
-			return nil, moerr.NewInvalidInputNoCtxf(
-				"fulltext2: dictionary key is %d bytes, maximum is %d bytes", len(term), MaxTermDictKeyBytes)
+			return nil, termDictKeyTooLargeError(len(term))
 		}
 	}
 	var buf bytes.Buffer

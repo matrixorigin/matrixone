@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
 )
@@ -244,20 +245,50 @@ func TestJSONValueReplaceReleasesTerms(t *testing.T) {
 	}
 }
 
-// Exercise the actual segment -> buildTermDictFST boundary. A check at
-// tokenization alone would not protect compaction or other dictionary writers.
+// Exercise both row admission (FrameJSONValues / FlattenJSONValueColumn) and
+// the direct segment -> buildTermDictFST boundary (compaction / other writers).
 func TestJSONValueDictionaryKeyLimit(t *testing.T) {
 	for _, n := range []int{128 << 10, 128<<10 + 1, 4 << 20} {
 		t.Run(strconv.Itoa(n), func(t *testing.T) {
 			value := strings.Repeat("x", n)
-			seg, err := BuildSegmentFromDocsParser("key", int32(types.T_int64),
-				[]Doc{{int64(1), []byte(`{"a":"short","b":"` + value + `"}`)}}, ParserJSONValue)
+			raw := []byte(`{"a":"short","b":"` + value + `"}`)
+			bj, err := bytejson.ParseFromString(string(raw))
 			require.NoError(t, err)
-			defer seg.Free()
-			require.Contains(t, seg.sortedTerms, value)
-			data, err := seg.Serialize()
+			wantMsg := "dictionary key is " + strconv.Itoa(n) + " bytes, maximum is 131072 bytes"
+
+			// Row admission checks text and binary JSON before buffering in Builder/CDC.
+			_, frameErr := FrameJSONValues(raw, false)
+			_, colErr := FlattenJSONValueColumn(bj)
+			seg, buildErr := BuildSegmentFromDocsParser("key", int32(types.T_int64),
+				[]Doc{{int64(1), raw}}, ParserJSONValue)
 			if n > 128<<10 {
-				require.ErrorContains(t, err, "dictionary key is "+strconv.Itoa(n)+" bytes, maximum is 131072 bytes")
+				for _, got := range []error{frameErr, colErr, buildErr} {
+					require.ErrorContains(t, got, wantMsg)
+					require.True(t, IsTermDictKeyTooLarge(got), "%v", got)
+				}
+				require.Nil(t, seg)
+			} else {
+				require.NoError(t, frameErr)
+				require.NoError(t, colErr)
+				require.NoError(t, buildErr)
+				defer seg.Free()
+				require.Contains(t, seg.sortedTerms, value)
+				data, err := seg.Serialize()
+				require.NoError(t, err)
+				require.NotEmpty(t, data)
+			}
+
+			// Direct segment -> buildTermDictFST guard protects compaction and other writers.
+			b := NewBuilder("direct", int32(types.T_int64))
+			require.NoError(t, b.Add("short", 0, int64(1)))
+			require.NoError(t, b.Add(value, 6, int64(1)))
+			directSeg, err := b.Finish()
+			require.NoError(t, err)
+			defer directSeg.Free()
+			data, err := directSeg.Serialize()
+			if n > 128<<10 {
+				require.ErrorContains(t, err, wantMsg)
+				require.True(t, IsTermDictKeyTooLarge(err), "%v", err)
 				require.Nil(t, data)
 				return
 			}
@@ -269,20 +300,41 @@ func TestJSONValueDictionaryKeyLimit(t *testing.T) {
 
 func TestJSONValueOversizedTail(t *testing.T) {
 	const pkType = int32(types.T_int64)
+	oversized := strings.Repeat("x", 131073)
+
+	// Row admission rejects oversized leaves before they enter a CDC batch.
+	_, err := FlattenJSONValueColumn(`{"v":"` + oversized + `"}`)
+	require.ErrorContains(t, err, "dictionary key is 131073 bytes")
+	require.True(t, IsTermDictKeyTooLarge(err), "%v", err)
+
+	// TailBuilder still enforces the FST limit on both Finish() and mid-stream AddBatch() seals.
 	tokenize, err := CdcTokenizer(ParserJSONValue)
 	require.NoError(t, err)
-	dir := t.TempDir()
-	tail, err := NewTailBuilder(pkType, 0, 0, dir, tokenize)
-	require.NoError(t, err)
-	defer tail.Cleanup()
-	frame, err := FlattenJSONValueColumn(`{"v":"` + strings.Repeat("x", 131073) + `"}`)
-	require.NoError(t, err)
-	cdc := NewCdc(pkType)
-	cdc.Insert(int64(1), string(frame), nil)
-	require.NoError(t, tail.AddBatch(cdc))
-	frames, err := tail.Finish()
-	require.ErrorContains(t, err, "dictionary key is 131073 bytes")
-	require.Empty(t, frames)
+	carrier := EncodeJSONTermCarrier([]string{oversized})
+
+	t.Run("finish_seal", func(t *testing.T) {
+		tail, err := NewTailBuilder(pkType, 0, 0, t.TempDir(), tokenize)
+		require.NoError(t, err)
+		defer tail.Cleanup()
+		cdc := NewCdc(pkType)
+		cdc.Insert(int64(1), carrier, nil)
+		require.NoError(t, tail.AddBatch(cdc))
+		frames, err := tail.Finish()
+		require.ErrorContains(t, err, "dictionary key is 131073 bytes")
+		require.True(t, IsTermDictKeyTooLarge(err), "%v", err)
+		require.Empty(t, frames)
+	})
+
+	t.Run("addbatch_seal", func(t *testing.T) {
+		tail, err := NewTailBuilder(pkType, 1, 0, t.TempDir(), tokenize)
+		require.NoError(t, err)
+		defer tail.Cleanup()
+		cdc := NewCdc(pkType)
+		cdc.Insert(int64(1), carrier, nil)
+		err = tail.AddBatch(cdc)
+		require.ErrorContains(t, err, "dictionary key is 131073 bytes")
+		require.True(t, IsTermDictKeyTooLarge(err), "%v", err)
+	})
 }
 
 func TestJSONValueLargeLeafRoundTrip(t *testing.T) {

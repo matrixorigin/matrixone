@@ -213,18 +213,28 @@ func IsJSONValueParser(parser string) bool {
 // appendJSONValues writes the same [u32 length][bytes] carrier as tuple JSON.
 // Only strings need to bypass the fixed-size Token. For numeric leaves use the
 // index tokenizer itself to keep its exact spelling across JSON format changes.
-func appendJSONValues(dst []byte, bj bytejson.ByteJson) []byte {
+func appendJSONValues(dst []byte, bj bytejson.ByteJson) ([]byte, error) {
+	var err error
 	switch bj.Type {
 	case bytejson.TpCodeObject:
 		for i := 0; i < bj.GetElemCnt(); i++ {
-			dst = appendJSONValues(dst, bj.GetObjectVal(i))
+			dst, err = appendJSONValues(dst, bj.GetObjectVal(i))
+			if err != nil {
+				return nil, err
+			}
 		}
 	case bytejson.TpCodeArray:
 		for i := 0; i < bj.GetElemCnt(); i++ {
-			dst = appendJSONValues(dst, bj.GetArrayElem(i))
+			dst, err = appendJSONValues(dst, bj.GetArrayElem(i))
+			if err != nil {
+				return nil, err
+			}
 		}
 	case bytejson.TpCodeString:
 		if value := bj.GetString(); len(value) > 0 {
+			if len(value) > MaxTermDictKeyBytes {
+				return nil, termDictKeyTooLargeError(len(value))
+			}
 			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(value)))
 			dst = append(dst, value...)
 		}
@@ -237,7 +247,7 @@ func appendJSONValues(dst []byte, bj bytejson.ByteJson) []byte {
 			}
 		}
 	}
-	return dst
+	return dst, nil
 }
 
 // FrameJSONValues encodes one json_value column. Adjacent frames from different
@@ -253,14 +263,14 @@ func FrameJSONValues(raw []byte, isBinary bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return appendJSONValues(nil, bj), nil
+	return appendJSONValues(nil, bj)
 }
 
 // FlattenJSONValueColumn frames one CDC column just as CREATE does.
 func FlattenJSONValueColumn(v any) ([]byte, error) {
 	switch t := v.(type) {
 	case bytejson.ByteJson:
-		return appendJSONValues(nil, t), nil
+		return appendJSONValues(nil, t)
 	case []byte:
 		return FrameJSONValues(t, false)
 	case string:

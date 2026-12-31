@@ -19,16 +19,24 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -361,5 +369,105 @@ func TestLockFulltext2Tables(t *testing.T) {
 		_, err := mkConsumer().lockFulltext2Tables(proc, w)
 		require.NoError(t, err)
 		require.Empty(t, txnOp.addedLocks)
+	})
+}
+
+func TestRunFulltext2OversizedKeyPermanentError(t *testing.T) {
+	oversized := strings.Repeat("z", fulltext2.MaxTermDictKeyBytes+1)
+	carrier := fulltext2.EncodeJSONTermCarrier([]string{oversized})
+
+	for _, tc := range []struct {
+		name     string
+		capacity int64
+	}{
+		{"finish_seal", 64},
+		{"addbatch_seal", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newFT2Writer(fulltext2.ParserJSONValue)
+			w.capacity = tc.capacity
+			w.postingCap = 1024
+
+			cdc := fulltext2.NewCdc(int32(types.T_int64))
+			cdc.Insert(int64(2), carrier, nil)
+			cdc.Insert(int64(3), fulltext2.EncodeJSONTermCarrier([]string{"after"}), nil)
+			blob, err := cdc.Encode()
+			require.NoError(t, err)
+
+			c := &IndexConsumer{
+				algo:         catalog.MoIndexFullText2Algo.ToString(),
+				sqlWriter:    w,
+				sqlBufSendCh: make(chan []byte, 1),
+			}
+			c.sqlBufSendCh <- blob
+			close(c.sqlBufSendCh)
+
+			r := &MockRetriever{
+				dtype: ISCPDataType_Tail,
+				updateWatermark: func(context.Context, string, client.TxnOperator) error {
+					t.Fatal("watermark must not advance on oversized key")
+					return nil
+				},
+			}
+			errch := make(chan error, 2)
+			RunFulltext2(c, t.Context(), errch, r)
+			require.Len(t, errch, 1)
+			got := <-errch
+			require.True(t, isPermanentError(got), "%v", got)
+			require.True(t, fulltext2.IsTermDictKeyTooLarge(got), "%v", got)
+			var status JobStatus
+			status.SetError(got)
+			require.True(t, status.PermanentlyFailed())
+		})
+	}
+
+	t.Run("consume_oversized_then_normal_row", func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer func() { require.Zero(t, mp.CurrNB()) }()
+
+		bat := testutil.NewBatchWithVectors(
+			[]*vector.Vector{
+				testutil.NewVector(2, types.T_int64.ToType(), mp, false, []int64{2, 3}),
+				testutil.NewVector(2, types.T_varchar.ToType(), mp, false, []string{
+					`{"a":"` + oversized + `"}`,
+					`{"a":"after"}`,
+				}),
+				testutil.NewVector(2, types.T_TS.ToType(), mp, false, []types.TS{
+					types.BuildTS(10, 0),
+					types.BuildTS(11, 0),
+				}),
+			}, nil)
+		defer bat.Clean(mp)
+
+		packer := types.NewPacker()
+		defer packer.Close()
+		insertBat := NewAtomicBatch(mp)
+		insertBat.Append(packer, bat, 2, 0)
+		delBat := NewAtomicBatch(mp)
+		// Batches are owned by the test defer; keep AtomicBatch clean without double-freeing bat.
+		insertBat.Batches = []*batch.Batch{bat}
+
+		w := newFT2Writer(fulltext2.ParserJSONValue)
+		c := &IndexConsumer{
+			algo:      catalog.MoIndexFullText2Algo.ToString(),
+			sqlWriter: w,
+			rowdata:   make([]any, 2),
+			rowdelete: make([]any, 1),
+		}
+		r := &MockRetriever{
+			dtype:       ISCPDataType_Tail,
+			insertBatch: insertBat,
+			deleteBatch: delBat,
+			updateWatermark: func(context.Context, string, client.TxnOperator) error {
+				t.Fatal("watermark must not advance on oversized key")
+				return nil
+			},
+		}
+		got := c.Consume(t.Context(), r)
+		require.True(t, isPermanentError(got), "%v", got)
+		require.True(t, fulltext2.IsTermDictKeyTooLarge(got), "%v", got)
+		var status JobStatus
+		status.SetError(got)
+		require.True(t, status.PermanentlyFailed())
 	})
 }
