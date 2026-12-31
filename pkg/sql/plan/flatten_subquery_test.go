@@ -558,6 +558,57 @@ func TestCorrelatedPaginationGuardsComputedScalar(t *testing.T) {
 	}
 }
 
+func TestGroupedScalarSample(t *testing.T) {
+	p := mustPlanSQL(t, "select (1,5) = (select 1, sample(n2.N_NATIONKEY, 1 rows) from nation n2 "+
+		"where n2.N_NATIONKEY = 5 and n1.N_NATIONKEY = 1 group by n2.N_REGIONKEY) from nation n1")
+	for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
+		if node.NodeType == plan.Node_PROJECT && len(node.ProjectList) >= 2 && node.ProjectList[0].GetLit() != nil {
+			return
+		}
+	}
+	t.Fatal("sample literal must stay below the scalar join")
+}
+
+func TestGroupedScalarProjectionGuard(t *testing.T) {
+	for _, tt := range []struct {
+		name, expression, predicate, suffix string
+		guard, extraMarker                  bool
+	}{
+		{"constant", "1", "=", "", true, false},
+		{"fallback with having", "coalesce(sum(n2.N_REGIONKEY), 0)", "=", "having count(*) > 1", true, false},
+		{"fallback with scalar having", "coalesce(sum(n2.N_REGIONKEY), 0)", "=", "having count(*) > (select max(n3.N_REGIONKEY) from nation n3)", true, true},
+		{"nullable equality", "coalesce(max(n2.N_REGIONKEY), 0)", "<=>", "", true, true},
+		{"bare aggregate", "sum(n2.N_REGIONKEY)", "<=>", "", false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := mustPlanSQL(t, "select (select "+tt.expression+" from nation n2 where n2.N_REGIONKEY "+
+				tt.predicate+" n1.N_REGIONKEY group by n2.N_REGIONKEY "+tt.suffix+") from nation n1")
+			q := p.GetQuery()
+			result := q.Nodes[q.Steps[0]].ProjectList[0]
+			require.False(t, result.Typ.NotNullable)
+			if !tt.guard {
+				require.NotNil(t, result.GetCol())
+			} else {
+				guard := result.GetF()
+				require.Equal(t, "if", guard.GetFunc().GetObjName())
+				require.Equal(t, "isnull", guard.Args[0].GetF().GetFunc().GetObjName())
+				require.NotNil(t, guard.Args[0].GetF().Args[0].GetCol())
+				require.True(t, guard.Args[1].GetLit().GetIsnull())
+				require.True(t, isSameColumnType(result.Typ, guard.Args[1].Typ))
+			}
+			var markers int
+			for _, node := range reachableFlattenSubqueryNodes(q) {
+				for _, agg := range node.AggList {
+					if IsBuiltinFunction(agg.GetF(), function.MIN) && agg.GetF().Args[0].GetLit() != nil {
+						markers++
+					}
+				}
+			}
+			require.Equal(t, tt.extraMarker, markers > 0)
+		})
+	}
+}
+
 func TestCorrelatedPaginationGuardsGroupedAndTupleResults(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
