@@ -59,6 +59,8 @@ func (s *service) openOnlineUpgrade(ctx context.Context) error {
 	if s.upgrade.sqlReady.Load() || !final.TenantUpgradeOnline {
 		return nil
 	}
+	ctx, cancel := context.WithTimeoutCause(ctx, upgradeTransactionTimeout, moerr.CauseAsyncUpgradeTask)
+	defer cancel()
 	ready := false
 	err := s.exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
 		latest, err := versions.GetLatestVersion(txn)
@@ -120,6 +122,8 @@ func (s *service) offsetUpgradePending(tenantID int32, txn executor.TxnExecutor)
 // account that fails does not stop the others. It returns true if it completed
 // a task.
 func (s *service) upgradeTenantsOnline(ctx context.Context, upgrade versions.VersionUpgrade) (bool, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, upgradeTransactionTimeout, moerr.CauseAsyncUpgradeTenantTask)
+	defer cancel()
 	var tasks []uint64
 	err := s.exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
 		var err error
@@ -150,8 +154,6 @@ func (s *service) upgradeTenantsOnline(ctx context.Context, upgrade versions.Ver
 }
 
 func (s *service) upgradeTaskOnline(ctx context.Context, upgrade versions.VersionUpgrade, taskID uint64) (bool, error) {
-	ctx, cancel := context.WithTimeoutCause(ctx, upgradeTransactionTimeout, moerr.CauseAsyncUpgradeTenantTask)
-	defer cancel()
 	claimed, done := false, false
 	err := s.exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
 		tenants, err := versions.ClaimUpgradeTenantTask(taskID, txn)

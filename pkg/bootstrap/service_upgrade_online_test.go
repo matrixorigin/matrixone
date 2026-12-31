@@ -87,6 +87,9 @@ func (c *onlineCatalog) Exec(context.Context, string, executor.Options) (executo
 }
 
 func (c *onlineCatalog) ExecTxn(ctx context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error {
+	if _, ok := ctx.Deadline(); !ok {
+		return moerr.NewInvalidInputNoCtx("txn operation context deadline not set") // as the server
+	}
 	tx := &onlineTxn{c: c, ctx: ctx, held: map[string]bool{}}
 	err := fn(tx)
 	c.mu.Lock()
@@ -255,6 +258,8 @@ func (h *onlineHandler) HandleTenantUpgrade(ctx context.Context, id int32, _ exe
 }
 
 func onlineLogin(ctx context.Context, s *service, id int32) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	return s.MaybeUpgradeTenant(ctx, func() (int32, string, error) { return id, "", nil }, nil)
 }
 
