@@ -81,6 +81,7 @@ type witnessReader struct {
 	winner                         witnessRow
 	copies                         int
 	done                           bool
+	preferScalar                   bool // break ties between batches on this reader
 	seen, deferred, bytes, winners int64
 	merge                          bool
 }
@@ -345,7 +346,7 @@ func integerOps[T witnessInteger]() witnessOps {
 		bounds: func(b []int, v *vector.Vector, n int) ([]int, bool) {
 			return keyBounds(b, vector.MustFixedColNoTypeCheck[T](v)[:n])
 		},
-		classify: classifyValues[T],
+		classify: classifyBatch[T],
 	}
 }
 
