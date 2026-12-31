@@ -42,7 +42,7 @@ type stubCtx struct {
 	experimental bool
 	expErr       error
 	runErr       error
-	rebuiltBases uint64
+	hasBase      bool
 
 	sqls        []string
 	dropped     int
@@ -97,8 +97,8 @@ func (s *stubCtx) DropIndexCdcTask(_ *plan.TableDef, _, _, _ string) error {
 }
 func (s *stubCtx) RunSqlWithResult(sql string) (executor.Result, error) {
 	s.sqls = append(s.sqls, sql)
-	if strings.HasPrefix(sql, "UPDATE ") {
-		return executor.Result{AffectedRows: s.rebuiltBases}, nil
+	if strings.HasPrefix(sql, "SELECT 1 FROM") && !s.hasBase {
+		return executor.Result{}, nil
 	}
 	mp := mpool.MustNewZero()
 	b := batch.NewWithSize(1)
@@ -400,20 +400,22 @@ func TestHandleCreateIndex_MissingDefs(t *testing.T) {
 
 // REBUILD (merge=false) clears the tail and the prior bases, then rebuilds.
 func TestHandleReindex_Rebuild(t *testing.T) {
-	for _, bases := range []uint64{0, 2} {
+	for _, hasBase := range []bool{false, true} {
 		ctx := newStubCtx()
-		ctx.rebuiltBases = bases
+		ctx.hasBase = hasBase
 		require.NoError(t, Hooks{}.HandleReindex(ctx, indexDefs(""), false, false))
+		require.GreaterOrEqual(t, len(ctx.sqls), 8)
 		require.Contains(t, ctx.sqls[0], "GREATEST")
 		require.Contains(t, ctx.sqls[1], "DELETE FROM")
 		require.Contains(t, ctx.sqls[5], "fulltext2_create(")
-		require.Contains(t, ctx.sqls[6], "UPDATE `db`.`__mo_meta` SET recency = 43")
-		if bases == 0 {
+		require.Contains(t, ctx.sqls[6], "SELECT 1 FROM `db`.`__mo_meta`")
+		if !hasBase {
 			require.Len(t, ctx.sqls, 9)
 			require.Contains(t, ctx.sqls[7], "'cdc_tail', 43")
 			require.Contains(t, ctx.sqls[8], "'cdc_tail:43'")
 		} else {
-			require.Len(t, ctx.sqls, 7, "the new bases carry recency without a tail")
+			require.Len(t, ctx.sqls, 8, "the new bases carry recency without a tail")
+			require.Contains(t, ctx.sqls[7], "UPDATE `db`.`__mo_meta` SET recency = 43")
 		}
 		require.Equal(t, 1, ctx.created)
 	}

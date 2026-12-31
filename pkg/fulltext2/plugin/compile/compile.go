@@ -173,16 +173,26 @@ func buildAndRegisterCDC(ctx compileplugin.CompileContext, storeDef, metaDef, ig
 	if clearTail {
 		// Carry the old high watermark through nonempty rebuilds too. Otherwise
 		// a later empty MERGE could reuse a remote CN's pre-rebuild generation.
-		res, err := ctx.RunSqlWithResult(fulltext2.SetBaseRecencySql(cfg, recency))
+		probe, update := fulltext2.RebuildRecencySqls(cfg, recency)
+		res, err := ctx.RunSqlWithResult(probe)
 		if err != nil {
 			return err
 		}
+		hasBase := false
+		for _, bat := range res.Batches {
+			if bat != nil && bat.RowCount() > 0 {
+				hasBase = true
+				break
+			}
+		}
 		res.Close()
-		if res.AffectedRows == 0 {
-			for _, sql := range fulltext2.EmptyTailSqls(nil, cfg, recency, 0) {
-				if err := ctx.RunSql(sql); err != nil {
-					return err
-				}
+		sqls := []string{update}
+		if !hasBase {
+			sqls = fulltext2.EmptyTailSqls(nil, cfg, recency, 0)
+		}
+		for _, sql := range sqls {
+			if err := ctx.RunSql(sql); err != nil {
+				return err
 			}
 		}
 	}

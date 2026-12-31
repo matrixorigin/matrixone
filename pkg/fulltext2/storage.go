@@ -1056,12 +1056,15 @@ func ReadNextTailChunkId(cfg TableConfig, query func(string) (executor.Result, e
 	return next, nil
 }
 
-// SetBaseRecencySql gives all bases built from the same source snapshot the
-// replacement's recency. The affected row count tells REBUILD if it built any.
-func SetBaseRecencySql(cfg TableConfig, recency int64) string {
-	return fmt.Sprintf("UPDATE %s SET %s = %d WHERE %s",
-		sqlquote.QualifiedIdent(cfg.DbName, cfg.MetadataTable),
-		catalog.FullText2Index_TblCol_Metadata_Recency, recency, notTailFrame())
+// RebuildRecencySqls checks for newly built bases and gives all of them the
+// same recency. Internal UPDATE may report zero affected rows even when it
+// updated the metadata, so probe the metadata directly, never the source.
+func RebuildRecencySqls(cfg TableConfig, recency int64) (probe, update string) {
+	meta := sqlquote.QualifiedIdent(cfg.DbName, cfg.MetadataTable)
+	probe = fmt.Sprintf("SELECT 1 FROM %s WHERE %s LIMIT 1", meta, notTailFrame())
+	update = fmt.Sprintf("UPDATE %s SET %s = %d WHERE %s",
+		meta, catalog.FullText2Index_TblCol_Metadata_Recency, recency, notTailFrame())
+	return
 }
 
 // EmptyTailSqls preserves a generation when no new base can carry recency.

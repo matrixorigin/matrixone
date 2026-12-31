@@ -65,7 +65,8 @@ type noRescanCtx struct {
 
 func (ctx *noRescanCtx) RunSqlWithResult(sql string) (executor.Result, error) {
 	cfg := fulltext2.TableConfig{DbName: "db", IndexTable: "__mo_store", MetadataTable: "__mo_meta"}
-	require.Contains(ctx.t, []string{fulltext2.NextTailChunkIdSql(cfg), fulltext2.SetBaseRecencySql(cfg, 43)}, sql)
+	probe, _ := fulltext2.RebuildRecencySqls(cfg, 43)
+	require.Contains(ctx.t, []string{fulltext2.NextTailChunkIdSql(cfg), probe}, sql)
 	return ctx.stubCtx.RunSqlWithResult(sql)
 }
 
