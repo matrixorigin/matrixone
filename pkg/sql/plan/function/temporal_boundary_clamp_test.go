@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
 // ADDTIME/SUBTIME TIME-domain overflow must clamp to the MySQL TIME boundary,
@@ -256,6 +257,37 @@ func TestCompactTimeBindings(t *testing.T) {
 	source := types.T_varchar.ToType()
 	target := types.T_time.ToTypeWithScale(6)
 	input := NewFunctionTestInput(source, []string{"20240229123456"}, nil)
+	// v4.2.9 published TIME(0) but parsed TIME(varchar) at scale six.
+	// The saved implicit cast instead rounded to the target scale.
+	saved := types.T_time.ToType()
+	require.Zero(t, saved.Scale)
+	fraction := NewFunctionTestInput(source, []string{"20240229123456.789000"}, nil)
+	for _, tc := range []struct {
+		id      int64
+		want    types.Time
+		seconds int64
+	}{
+		{EncodeOverloadID(TIME, 5), types.TimeFromClock(false, 2024022912, 34, 56, 789000), 7286482485296},
+		{EncodeOverloadID(CAST, 0), types.TimeFromClock(false, 2024022912, 34, 57, 0), 7286482485297},
+	} {
+		args := []FunctionTestInput{fraction}
+		if tc.id == EncodeOverloadID(CAST, 0) {
+			args = append(args, NewFunctionTestInput(saved, []types.Time{}, nil))
+		}
+		ov, err := GetFunctionById(proc.Ctx, tc.id)
+		require.NoError(t, err)
+		want := NewFunctionTestResult(saved, false, []types.Time{tc.want}, nil)
+		fc := NewFunctionTestCase(proc, args, want, ov.testEval(t))
+		defer fc.Free()
+		ok, reason := fc.Run()
+		require.True(t, ok, reason)
+		out := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
+		defer out.Free()
+		require.NoError(t, out.PreExtendAndReset(1))
+		require.NoError(t, TimeToSec([]*vector.Vector{fc.GetResultVectorDirectly()}, out, proc, 1))
+		require.Equal(t, tc.seconds, vector.MustFixedColNoTypeCheck[int64](out.GetResultVector())[0])
+	}
+
 	for _, tc := range []struct {
 		name       string
 		id         int32

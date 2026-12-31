@@ -6554,7 +6554,9 @@ func evalTextTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper, p
 		// Only compact text needs the released wide-duration behavior.
 		// Keep warning and NULL handling for other inputs during dump replay.
 		if legacy && isCompactDatetimeText(strings.TrimSpace(string(v))) {
-			return types.ParseTime(string(v), scale)
+			// Released TIME(text) parsed microseconds even when the saved
+			// result descriptor had scale zero. Rounding here changes TIME_TO_SEC.
+			return types.ParseTime(string(v), 6)
 		}
 		t, e := ParseTimeExpressionText(string(v), scale)
 		if e != nil {
