@@ -2536,6 +2536,62 @@ func TestTableCreationViewExpiresWithStatementRollback(t *testing.T) {
 	require.False(t, txn.IsTableCreatedInTxn(11))
 }
 
+func TestComposeAlterColumnRenames(t *testing.T) {
+	rename := func(seq uint32, oldName, newName string) *api.AlterTableReq {
+		return api.NewRenameColumnReqWithChecks(1, 2, oldName, newName, seq, nil)
+	}
+	for _, tc := range []struct {
+		name string
+		reqs []*api.AlterTableReq
+		want map[string]string
+	}{
+		{
+			name: "single",
+			reqs: []*api.AlterTableReq{api.NewUpdateCommentReq(1, 2, "comment"), rename(0, "a", "x")},
+			want: map[string]string{"a": "x"},
+		},
+		{
+			name: "distinct visible columns share a hidden column",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "x"), rename(8, "key_ab", "key_xb"),
+				rename(1, "b", "y"), rename(8, "key_xb", "key_xy"),
+			},
+			want: map[string]string{"a": "x", "b": "y", "key_ab": "key_xy"},
+		},
+		{
+			name: "one visible column renamed twice",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "x"), rename(8, "key_ab", "key_xb"),
+				rename(0, "x", "y"), rename(8, "key_xb", "key_yb"),
+			},
+			want: map[string]string{"a": "y", "key_ab": "key_yb"},
+		},
+		{
+			name: "reuse an old name while swapping two columns",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "tmp"), rename(1, "b", "a"), rename(0, "tmp", "b"),
+			},
+			want: map[string]string{"a": "b", "b": "a"},
+		},
+		{
+			name: "reuse an intermediate name for a different column",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "tmp"), rename(0, "tmp", "x"),
+				rename(1, "b", "tmp"), rename(1, "tmp", "y"),
+			},
+			want: map[string]string{"a": "x", "b": "y"},
+		},
+		{
+			name: "round trip",
+			reqs: []*api.AlterTableReq{rename(0, "a", "tmp"), rename(0, "tmp", "a")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, composeAlterColumnRenames(tc.reqs))
+		})
+	}
+}
+
 func TestAlterTransferPreservesPartialDeletes(t *testing.T) {
 	txn, _ := newIssue26796Txn(t)
 	issue26796InsertBatch(t, txn, 7, 3, 9, 12)

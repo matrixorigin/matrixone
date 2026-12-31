@@ -328,6 +328,39 @@ func (th *TxnHandler) chainOptions() (FeTxnOption, bool) {
 	return opts, true
 }
 
+// finishExplicitTxn owns COMMIT and ROLLBACK. Internal SQL must neither
+// inherit a client's completion policy nor retire the client's connection.
+func finishExplicitTxn(ses FeSession, execCtx *ExecCtx, opts tree.CompletionType) error {
+	client, _ := ses.(*Session)
+	userTxn := execCtx.clientSQLRequest && isTopLevelClientStatement(client, execCtx, execCtx.input) &&
+		!client.GetIsInternal() && !client.GetTxnHandler().IsShareTxn()
+	if userTxn {
+		mode, err := client.GetSessionSysVar("completion_type")
+		if err != nil {
+			return err
+		}
+		// Each NO clause suppresses only its own default. The other action
+		// may still apply, including when enabled explicitly.
+		if mode == "CHAIN" && opts&tree.COMPLETION_TYPE_NO_CHAIN == 0 {
+			opts |= tree.COMPLETION_TYPE_CHAIN
+		}
+		if mode == "RELEASE" && opts&tree.COMPLETION_TYPE_NO_RELEASE == 0 {
+			opts |= tree.COMPLETION_TYPE_RELEASE
+		}
+	}
+	var err error
+	if opts&tree.COMPLETION_TYPE_CHAIN != 0 {
+		err = finishAndChainTxn(ses, execCtx)
+	} else {
+		err = finishTxnFunc(ses, nil, execCtx)
+	}
+	if err == nil && userTxn && opts&tree.COMPLETION_TYPE_RELEASE != 0 {
+		execCtx.releaseConnection = true
+		execCtx.isLastStmt = true
+	}
+	return err
+}
+
 func finishAndChainTxn(ses FeSession, execCtx *ExecCtx) (err error) {
 	th := ses.GetTxnHandler()
 	opts, owned := th.chainOptions()

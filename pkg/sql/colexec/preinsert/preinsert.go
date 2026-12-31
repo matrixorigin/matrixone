@@ -141,8 +141,27 @@ func (preInsert *PreInsert) constructColBuf(proc *proc, bat *batch.Batch, first 
 		preInsert.ctr.ownedVecSlots = make(map[int]bool)
 	}
 	if first {
-		for idx := range preInsert.Attrs {
-			if preInsert.TableDef.Cols[idx].Typ.AutoIncr {
+		var name2Col map[string]*plan.ColDef
+		for idx, attr := range preInsert.Attrs {
+			var col *plan.ColDef
+			if preInsert.TableDef != nil {
+				if idx < len(preInsert.TableDef.Cols) && preInsert.TableDef.Cols[idx] != nil &&
+					(preInsert.TableDef.Cols[idx].Name == attr || preInsert.TableDef.Cols[idx].GetOriginCaseName() == attr) {
+					col = preInsert.TableDef.Cols[idx]
+				} else {
+					if name2Col == nil {
+						name2Col = make(map[string]*plan.ColDef, len(preInsert.TableDef.Cols))
+						for _, c := range preInsert.TableDef.Cols {
+							if c != nil {
+								name2Col[c.Name] = c
+								name2Col[c.GetOriginCaseName()] = c
+							}
+						}
+					}
+					col = name2Col[attr]
+				}
+			}
+			if col != nil && col.Typ.AutoIncr {
 				preInsert.ctr.canFreeVecIdx[int(preInsert.ColOffset)+idx] = true
 			}
 		}

@@ -74,3 +74,23 @@ func TestCheckLiveRelationSchemaEvolvedAddIndexAllowed(t *testing.T) {
 		require.NoError(t, checkLiveRelationSchemaEvolvedAddIndexAllowed(ctx, livePlainRel, stalePlanDef, idx))
 	}
 }
+
+func TestCheckLiveRelationSchemaEvolvedAddFkAllowed(t *testing.T) {
+	ctx := context.Background()
+	stalePlanDef := &plan.TableDef{Name: "t_live_evolved"}
+	liveEvolvedRel := &stubEvolvedIndexRelation{
+		name:  "t_live_evolved",
+		extra: &api.SchemaExtra{FeatureFlag: features.SchemaEvolved},
+		def:   &plan.TableDef{Name: "t_live_evolved", FeatureFlag: features.SchemaEvolved},
+	}
+	livePlainRel := &stubEvolvedIndexRelation{
+		name:  "t_live_plain",
+		extra: &api.SchemaExtra{},
+		def:   &plan.TableDef{Name: "t_live_plain"},
+	}
+
+	err := checkLiveRelationSchemaEvolvedAddFkAllowed(ctx, liveEvolvedRel, stalePlanDef)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "ALGORITHM=COPY")
+	require.NoError(t, checkLiveRelationSchemaEvolvedAddFkAllowed(ctx, livePlainRel, stalePlanDef))
+}
