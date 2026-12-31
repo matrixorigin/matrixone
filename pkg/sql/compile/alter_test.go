@@ -1362,6 +1362,7 @@ func TestAlterTableInplacePersistsAddFkBindingToDurableRelationRequest(t *testin
 		db.EXPECT().GetDatabaseId(gomock.Any()).Return("1").AnyTimes()
 		rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(100)).AnyTimes()
 		rel.EXPECT().GetExtraInfo().Return(&api.SchemaExtra{}).AnyTimes()
+		rel.EXPECT().GetTableDef(gomock.Any()).Return(nil).AnyTimes()
 		// The in-place consumer resolves the relation's owning database for
 		// the durable request identity before assembling UpdateConstraint.
 		rel.EXPECT().GetDBID(gomock.Any()).Return(uint64(1)).AnyTimes()
