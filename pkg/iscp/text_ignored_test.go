@@ -172,7 +172,7 @@ func TestSendSqlFollowing(t *testing.T) {
 	require.True(t, strings.HasPrefix(string(<-c.sqlBufSendCh), "DELETE FROM `test_db`.`ignored_tbl`"))
 }
 
-func newTestFulltext2IgnoredWriter(t *testing.T, pkType types.T, parser string) (*Fulltext2SqlWriter, *ignoredRows) {
+func newTestFulltext2IgnoredWriter(t *testing.T, pkType types.T) (*Fulltext2SqlWriter, *ignoredRows) {
 	tabledef := &plan.TableDef{
 		TblId:         1003,
 		Name2ColIndex: map[string]int32{"id": 0, "body": 1},
@@ -182,7 +182,7 @@ func newTestFulltext2IgnoredWriter(t *testing.T, pkType types.T, parser string) 
 		},
 		Pkey: &plan.PrimaryKeyDef{PkeyColName: "id"},
 	}
-	params := `{"parser":"` + parser + `","max_bad_records":"5"}`
+	const params = `{"parser":"json","include_keys":"true","max_bad_records":"5"}`
 	indexdef := []*plan.IndexDef{
 		{IndexName: "ft2", IndexAlgoTableType: catalog.FullText2Index_TblType_Storage, IndexTableName: "__store", Parts: []string{"body"}, IndexAlgoParams: params},
 		{IndexName: "ft2", IndexAlgoTableType: catalog.FullText2Index_TblType_Metadata, IndexTableName: "__meta", Parts: []string{"body"}, IndexAlgoParams: params},
@@ -200,7 +200,7 @@ func newTestFulltext2IgnoredWriter(t *testing.T, pkType types.T, parser string) 
 
 func TestFulltext2WriterIgnoresInvalidJSON(t *testing.T) {
 	ctx := context.Background()
-	w, g := newTestFulltext2IgnoredWriter(t, types.T_int64, "json")
+	w, g := newTestFulltext2IgnoredWriter(t, types.T_int64)
 
 	require.NoError(t, w.Insert(ctx, []any{int64(1), []byte(`{"a":"x"}`)}))
 	require.NoError(t, w.Insert(ctx, []any{int64(2), []byte(`{bad`)}))
@@ -224,7 +224,7 @@ func TestFulltext2WriterIgnoresInvalidJSON(t *testing.T) {
 
 func TestFulltext2WriterDatalinkIgnoredErrors(t *testing.T) {
 	const suffix = "stage://docs/"
-	w, g := newTestFulltext2IgnoredWriter(t, types.T_int64, fulltext2.ParserJSON)
+	w, g := newTestFulltext2IgnoredWriter(t, types.T_int64)
 	w.textPos = []int32{1, 2}
 	w.textTypes = []int32{int32(types.T_datalink), int32(types.T_varchar)}
 	w.datalinkResolver = func(_ context.Context, url string) ([]byte, error) {
@@ -275,7 +275,7 @@ func TestFulltext2WriterDatalinkIgnoredErrors(t *testing.T) {
 // A native primary key is recorded as the SQL string the tracker writes.
 func TestFulltext2WriterIgnoredNativeKey(t *testing.T) {
 	ctx := context.Background()
-	w, g := newTestFulltext2IgnoredWriter(t, types.T_decimal64, "json")
+	w, g := newTestFulltext2IgnoredWriter(t, types.T_decimal64)
 	d, err := types.Decimal64FromFloat64(12.5, 10, 2)
 	require.NoError(t, err)
 	require.NoError(t, w.Insert(ctx, []any{d, []byte(`{bad`)}))

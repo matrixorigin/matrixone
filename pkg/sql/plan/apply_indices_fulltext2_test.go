@@ -145,7 +145,7 @@ func TestFulltext2JSONSearchModes(t *testing.T) {
 			require.NoError(t, err)
 		}
 	}
-	for _, params := range []string{`{"parser":"json"}`, `{"parser":"json","include_keys":"unknown","position_free":"true"}`} {
+	for _, params := range []string{`{"parser":"json"}`, `{"parser":" JSON "}`, `{"parser":"json","include_keys":"unknown","position_free":"true"}`} {
 		legacy := &plan.IndexDef{IndexName: "ft", IndexAlgoParams: params}
 		for _, mode := range []int64{int64(tree.FULLTEXT_NL), int64(tree.FULLTEXT_BOOLEAN), int64(tree.FULLTEXT_BM25), fulltext2engine.JSONProbeMode} {
 			_, err := b.buildFulltext2SearchCfg(node, legacy, mode)

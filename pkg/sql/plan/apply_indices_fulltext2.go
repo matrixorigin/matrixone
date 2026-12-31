@@ -97,7 +97,7 @@ func (builder *QueryBuilder) buildFulltext2SearchCfg(scanNode *plan.Node, idxdef
 	}
 
 	parser := fulltext2ParserFromParams(idxdef.IndexAlgoParams)
-	if strings.EqualFold(parser, fulltext2engine.ParserJSON) {
+	if catalog.ToLower(parser) == fulltext2engine.ParserJSON {
 		shape := jsonIndexParam(idxdef, catalog.IndexAlgoParamJSONIncludeKeys)
 		if err := fulltext2engine.ValidateJSONIndexFormat(parser, shape); err != nil {
 			return "", err
