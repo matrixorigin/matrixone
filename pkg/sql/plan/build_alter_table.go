@@ -1952,7 +1952,11 @@ Loop:
 			case *tree.PrimaryKeyIndex:
 				algorithm = plan.AlterTable_COPY
 			case *tree.ForeignKey:
-				algorithm = plan.AlterTable_INPLACE
+				if tableDef != nil && features.IsSchemaEvolved(tableDef.FeatureFlag) {
+					algorithm = plan.AlterTable_COPY
+				} else {
+					algorithm = plan.AlterTable_INPLACE
+				}
 			case *tree.UniqueIndex:
 				algorithm = plan.AlterTable_INPLACE
 			case *tree.Index:

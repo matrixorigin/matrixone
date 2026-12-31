@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
 // RenameColumn Can change a column name but not its definition.
@@ -227,7 +228,7 @@ func updateRenameColumnInTableDef(
 	}
 
 	// update clusterby key
-	updateClusterByInTableDef(ctx.GetContext(), tableDef, newColName, oldColName)
+	updateClusterByInTableDef(tableDef, newColName, oldColName)
 
 	// update column name itself
 	for i, col := range tableDef.Cols {
@@ -236,11 +237,54 @@ func updateRenameColumnInTableDef(
 			colDef.Name = newColName
 			colDef.OriginName = newColNameOrigin
 			tableDef.Cols[i] = colDef
+			if tableDef.Name2ColIndex != nil {
+				delete(tableDef.Name2ColIndex, oldColName)
+				tableDef.Name2ColIndex[newColName] = int32(i)
+			}
 			break
 		}
 	}
 
 	return
+}
+
+// renameInplaceCompositeClusterByColumn pairs a logical composite-key rename
+// with the same physical column on both CN and TN. The encoded key's member
+// values are unchanged; retain the column's position, type, flags and seqnum.
+func renameInplaceCompositeClusterByColumn(
+	ctx context.Context, tableDef *TableDef, oldKey string,
+) (*plan.AlterRenameColumn, error) {
+	newKey := tableDef.ClusterBy.GetName()
+	if oldKey == newKey || !util.JudgeIsCompositeClusterByColumn(oldKey) {
+		return nil, nil
+	}
+
+	pos := -1
+	for i, col := range tableDef.Cols {
+		switch col.Name {
+		case oldKey:
+			pos = i
+		case newKey:
+			return nil, moerr.NewErrDupFieldName(ctx, newKey)
+		}
+	}
+	if pos < 0 || !tableDef.Cols[pos].Hidden {
+		return nil, moerr.NewInternalErrorf(ctx, "missing hidden column for composite CLUSTER BY key %q", oldKey)
+	}
+
+	col := tableDef.Cols[pos]
+	action := &plan.AlterRenameColumn{
+		OldName:     col.GetOriginCaseName(),
+		NewName:     newKey,
+		SequenceNum: int32(col.Seqnum),
+	}
+	col.Name, col.OriginName = newKey, newKey
+	tableDef.ClusterBy.CompCbkeyCol = col
+	if tableDef.Name2ColIndex != nil {
+		delete(tableDef.Name2ColIndex, oldKey)
+		tableDef.Name2ColIndex[newKey] = int32(pos)
+	}
+	return action, nil
 }
 
 func requirePrefixIndexesRenameProtocol(ctx CompilerContext, indexes []*plan.IndexDef, oldColName, newColName string) error {
