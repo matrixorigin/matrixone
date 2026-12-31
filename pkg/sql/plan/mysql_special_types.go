@@ -345,7 +345,9 @@ func isEnumOrSetPlanType(typ *plan.Type) bool {
 // A direct prepared marker must retain its runtime type until the ENUM/SET
 // assignment converter interprets its value.
 func (builder *QueryBuilder) isPreparedSpecialAssignmentParam(typ Type, expr tree.Expr) bool {
-	if !builder.isPrepareStatement || !isEnumOrSetPlanType(&typ) {
+	// Bare integer parameters must also retain their source value until
+	// the assignment cast checks the destination range.
+	if !builder.isPrepareStatement || (!isEnumOrSetPlanType(&typ) && !types.T(typ.Id).IsInteger()) {
 		return false
 	}
 	_, isParam := unwrapParenExpr(expr).(*tree.ParamExpr)

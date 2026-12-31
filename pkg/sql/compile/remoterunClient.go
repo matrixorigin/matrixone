@@ -965,7 +965,7 @@ func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte, publishInse
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return err
 	}
-	if envelope.WarningConstraintCount > envelope.WarningTotal || envelope.WarningConstraintCutoff != nil && envelope.WarningConstraintCount == 0 || uint64(len(envelope.WarningRecords)) > envelope.WarningTotal || len(envelope.WarningRecords) > int(^uint16(0)) {
+	if envelope.WarningConstraintCount > envelope.WarningTotal || envelope.WarningConstraintCutoff != nil && envelope.WarningConstraintCount == 0 || envelope.WarningConversionCutoff != 0 && envelope.WarningTotal == 0 || uint64(len(envelope.WarningRecords)) > envelope.WarningTotal || len(envelope.WarningRecords) > int(^uint16(0)) {
 		return moerr.NewInvalidInputNoCtx("invalid remote warning count")
 	}
 	for _, record := range envelope.WarningRecords {
@@ -977,7 +977,14 @@ func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte, publishInse
 		if sender.warningBatch == nil {
 			return moerr.NewInvalidStateNoCtx("unexpected remote warnings")
 		}
-		if !sender.warningBatch.AppendRemoteWarnings(envelope.WarningTotal, envelope.WarningRecords, envelope.WarningExpressions, envelope.WarningGroupConcatCuts, process.WarningConstraintSummary{Count: envelope.WarningConstraintCount, Cutoff: envelope.WarningConstraintCutoff}) {
+		cutoff := envelope.WarningConstraintCutoff
+		if envelope.WarningConversionCutoff != 0 {
+			if cutoff == nil {
+				cutoff = &process.WarningDiagnostic{}
+			}
+			cutoff.ConversionCutoff = envelope.WarningConversionCutoff
+		}
+		if !sender.warningBatch.AppendRemoteWarnings(envelope.WarningTotal, envelope.WarningRecords, envelope.WarningExpressions, envelope.WarningGroupConcatCuts, process.WarningConstraintSummary{Count: envelope.WarningConstraintCount, Cutoff: cutoff}) {
 			return moerr.NewInvalidInputNoCtx("invalid remote expression warnings")
 		}
 	}

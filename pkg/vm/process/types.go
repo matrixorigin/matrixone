@@ -540,8 +540,26 @@ type Process struct {
 	// Compile owns its publication and closes it before a retry can begin.
 	warningBatch atomic.Pointer[WarningDiagnosticBatch]
 
+	// WarningRowOffset identifies the first logical row of the current assignment evaluation.
+	WarningRowOffset uint64
+	// WarningColumnGroup identifies a projection evaluation that can visit
+	// columns out of order (the row-wise sequence subset). Column ordinals
+	// are comparable within that evaluation only.
+	WarningColumnGroup   uint64
+	WarningColumnOrdinal uint32
+	// WarningRowSelection maps compacted expression rows back to the input
+	// batch. It is borrowed only during synchronous expression evaluation.
+	WarningRowSelection []int64
+
 	// Set only on a synchronous child evaluating a mixed sequence projection.
 	holdsSequenceGate bool
+}
+
+func (proc *Process) WarningRowNumber(row uint64) uint64 {
+	if proc.WarningRowSelection != nil {
+		row = uint64(proc.WarningRowSelection[row])
+	}
+	return proc.WarningRowOffset + row + 1
 }
 
 func (proc *Process) GetWarningDiagnosticBatch() *WarningDiagnosticBatch {

@@ -106,6 +106,18 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 			defer func() { b.numericSubqueryTarget = previousSubqueryTarget }()
 			return b.baseBindExpr(astExpr, depth, isRoot)
 		}
+		// A direct prepared parameter must reach the assignment cast
+		// with its original numeric text, including values wider than
+		// the destination. Arithmetic operands still use numeric inference.
+		if _, bareParam := unwrapParenExpr(astExpr).(*tree.ParamExpr); bareParam &&
+			(types.T(target.Id).IsInteger() || b.builder.hasBoundIntegerAssignmentSourceParams()) &&
+			(b.builder.qry.StmtType == plan.Query_INSERT || b.builder.qry.StmtType == plan.Query_UPDATE) {
+			param, err := b.baseBindExpr(astExpr, depth, isRoot)
+			if err != nil {
+				return nil, err
+			}
+			return b.builder.bindIntegerAssignmentSourceParam(param)
+		}
 		// The SELECT block owns assignment precision. A type hint also
 		// reaches UNION arms for parameter inference, not for rounding.
 		return b.bindNumericExprWithContextMode(astExpr, depth, target, true)

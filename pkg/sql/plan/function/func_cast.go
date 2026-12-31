@@ -1106,12 +1106,23 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 				func(v types.Decimal256) string { return decimal256RoundedIntegerString(v, fromType.Scale) })
 		}
 	}
+	// Internal INSERTs (for example ALTER COPY) retain their existing
+	// conversion and error contracts, even in an adjusting session mode.
+	internalInsert := allowTrailingSpaceTrim && proc != nil && executor.InternalInsertFromContext(proc.Ctx) != nil
+	if (mode == castModeAssignment || mode == castModeAssignmentIgnore) && !internalInsert && toType.Oid.IsInteger() {
+		column := ""
+		if len(parameters) == 3 && length != 0 && !parameters[2].IsNull(0) {
+			column = parameters[2].GetStringAt(0)
+		}
+		if handled, err := castIntegerAssignment(proc, from, toType.Oid, result, length, selectList, column); handled {
+			return err
+		}
+	}
 	strictStringWidth := mode.strictStringWidth()
 	if toType.Oid == types.T_json {
 		return castToJSON(from, result, proc, length, selectList, mode == castModeExplicit)
 	}
-	reportDataTooLong := allowTrailingSpaceTrim &&
-		(proc == nil || executor.InternalInsertFromContext(proc.Ctx) == nil)
+	reportDataTooLong := allowTrailingSpaceTrim && !internalInsert
 	if toType.Oid == types.T_decimal256 {
 		return castToDecimal256(proc, from, *toType, result, length, selectList, mode)
 	}
@@ -1200,6 +1211,9 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 		err = enumToOthers(execProc.Ctx, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	default:
 		err = formatCastError(proc.Ctx, from, *toType, "")
+	}
+	if allowTrailingSpaceTrim && !internalInsert && toType.Oid.IsInteger() && moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+		return moerr.WithMySQLDiagnostic(err, moerr.ER_WARN_DATA_OUT_OF_RANGE, "22003")
 	}
 	return err
 }
@@ -5606,7 +5620,13 @@ func strToSigned[T constraints.Signed](
 				if explicit {
 					r, err = parseSignedExplicitCastString(s, bitSize, &diagnostics)
 				} else {
-					r, err = parseSignedCastString(s, bitSize)
+					text := s
+					if mode == castModeStrictStringWidth {
+						text, err = strictIntegerAssignmentText(s, from.GetSourceVector().GetPrepareParamKind())
+					}
+					if err == nil {
+						r, err = parseSignedCastString(text, bitSize)
+					}
 				}
 				if err != nil {
 					if moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValue) {
@@ -6200,7 +6220,23 @@ func strToUnsigned[T constraints.Unsigned](
 				if explicit {
 					val, tErr = parseUnsignedExplicitCastString(s, bitSize, &diagnostics)
 				} else {
-					val, tErr = parseUnsignedCastString(s, bitSize)
+					text := s
+					tErr = nil
+					if mode == castModeStrictStringWidth {
+						kind := from.GetSourceVector().GetPrepareParamKind()
+						text, tErr = strictIntegerAssignmentText(s, kind)
+						if tErr == nil && !kind.IsString() && strings.HasPrefix(text, "-") {
+							// A negative numeric parameter is a range failure;
+							// an ordinary negative string retains its grammar.
+							magnitude, parseErr := strconv.ParseUint(text[1:], 10, 64)
+							if (parseErr == nil && magnitude != 0) || errors.Is(parseErr, strconv.ErrRange) {
+								tErr = strconv.ErrRange
+							}
+						}
+					}
+					if tErr == nil {
+						val, tErr = parseUnsignedCastString(text, bitSize)
+					}
 				}
 			}
 			if tErr != nil {

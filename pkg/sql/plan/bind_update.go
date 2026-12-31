@@ -463,7 +463,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					return 0, err
 				}
 				selectNode.ProjectList[colPos], err = builder.forceProjectedAssignmentCastExpr(
-					updateExpr, updateExpr, col.Typ, stmt.Ignore)
+					updateExpr, updateExpr, col.Typ, stmt.Ignore, col.Name)
 				if err != nil {
 					return 0, err
 				}
@@ -556,10 +556,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			if generatedProject == nil {
 				generatedProject = getProjectionByLastNodeWithTag(builder, lastNodeID, selectNodeTag)
 			}
-			genExpr := builder.applyGeneratedColumnAssignmentCast(
-				DeepCopyExpr(col.GeneratedCol.Expr),
-				stmt.Ignore,
-			)
+			genExpr := builder.generatedColumnAssignmentExpr(col, stmt.Ignore, tableDef.Cols)
 			genExpr = substituteColRefsInExpr(genExpr, generatedProject, colOffsets[i])
 
 			oldPos := oldColName2Idx[alias+"."+col.Name]
