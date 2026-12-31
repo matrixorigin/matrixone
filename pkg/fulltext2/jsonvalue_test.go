@@ -538,7 +538,6 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		sharedGS := mixIdx.newGlobalStats()
 		var wg sync.WaitGroup
 		for _, seg := range mixIdx.segments {
-			seg := seg
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
