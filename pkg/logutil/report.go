@@ -62,9 +62,14 @@ type TraceReporter struct {
 type reportZapFunc func(zapcore.Encoder, zapcore.Entry, []zapcore.Field) (*buffer.Buffer, error)
 type contextFieldFunc func(context.Context) zap.Field
 
+// Zap frees the returned buffer after writing to the trace sink. Until the
+// reporter is installed, reuse the pool across entries, never a live buffer.
+var noopReportBuffers = buffer.NewPool()
+
 func noopReportZap(zapcore.Encoder, zapcore.Entry, []zapcore.Field) (*buffer.Buffer, error) {
-	return buffer.NewPool().Get(), nil
+	return noopReportBuffers.Get(), nil
 }
+
 func noopContextField(context.Context) zap.Field { return zap.String("span", "{}") }
 
 func SetLogReporter(r *TraceReporter) {
