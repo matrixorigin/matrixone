@@ -1120,66 +1120,7 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 		}
 
 	case *plan.DataDefinition_AlterTable:
-		AlterTable := &plan.AlterTable{
-			Database:          df.AlterTable.Database,
-			TableDef:          DeepCopyTableDef(df.AlterTable.TableDef, true),
-			CopyTableDef:      DeepCopyTableDef(df.AlterTable.CopyTableDef, true),
-			IsClusterTable:    df.AlterTable.IsClusterTable,
-			AlgorithmType:     df.AlterTable.AlgorithmType,
-			CreateTmpTableSql: df.AlterTable.CreateTmpTableSql,
-			InsertTmpDataSql:  df.AlterTable.InsertTmpDataSql,
-			Actions:           make([]*plan.AlterTable_Action, len(df.AlterTable.Actions)),
-		}
-		for i, action := range df.AlterTable.Actions {
-			if action == nil {
-				continue
-			}
-			switch act := action.Action.(type) {
-			case *plan.AlterTable_Action_AddColumn:
-				if act == nil || act.AddColumn == nil {
-					continue
-				}
-				add := *act.AddColumn
-				add.XXX_unrecognized = slices.Clone(act.AddColumn.XXX_unrecognized)
-				add.Type = *DeepCopyType(&act.AddColumn.Type)
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AddColumn{AddColumn: &add},
-				}
-			case *plan.AlterTable_Action_Drop:
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_Drop{
-						Drop: &plan.AlterTableDrop{
-							Typ:  act.Drop.Typ,
-							Name: act.Drop.Name,
-						},
-					},
-				}
-			case *plan.AlterTable_Action_AddFk:
-				AddFk := &plan.AlterTable_Action_AddFk{
-					AddFk: &plan.AlterTableAddFk{
-						DbName:    act.AddFk.DbName,
-						TableName: act.AddFk.TableName,
-						Cols:      slices.Clone(act.AddFk.Cols),
-						Fkey:      DeepCopyFkey(act.AddFk.Fkey),
-					},
-				}
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: AddFk,
-				}
-			case *plan.AlterTable_Action_AlterAutoIncrement:
-				AlterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AlterAutoIncrement{
-						AlterAutoIncrement: &plan.AlterTableAutoIncrement{
-							NewOffset: act.AlterAutoIncrement.NewOffset,
-						},
-					},
-				}
-			}
-		}
-
-		newDf.Definition = &plan.DataDefinition_AlterTable{
-			AlterTable: AlterTable,
-		}
+		newDf.Definition = &plan.DataDefinition_AlterTable{AlterTable: proto.Clone(df.AlterTable).(*plan.AlterTable)}
 
 	case *plan.DataDefinition_DropTable:
 		newDf.Definition = &plan.DataDefinition_DropTable{

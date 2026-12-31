@@ -7756,6 +7756,75 @@ func resolveForeignKeyBoundIndexDrops(
 	if len(droppedColumns) == 0 || len(parentTableDef.RefChildTbls) == 0 {
 		return nil, nil
 	}
+	return collectForeignKeyIndexRebinds(ctx, parentTableDef, ignoredSelfForeignKeys, func(fk *plan.ForeignKeyDef) (string, error) {
+		referredColumns := make([]string, len(fk.ForeignCols))
+		for i, columnID := range fk.ForeignCols {
+			column := FindColumnByColId(parentTableDef.Cols, columnID)
+			if column == nil {
+				return "", moerr.NewInternalErrorf(ctx.GetContext(),
+					"foreign key %s references missing column id %d", fk.Name, columnID)
+			}
+			referredColumns[i] = column.Name
+		}
+
+		if fk.ReferencedIndexName == "" {
+			// Legacy metadata: protect every compatible eligible key rather
+			// than guessing which one was historically selected. Ordinary
+			// secondary indexes can never back a foreign key, so dropping
+			// them keeps the baseline behavior of an unrestricted drop.
+			if droppedEligible && foreignKeyReferencedColumnsMatch(droppedColumns, referredColumns) {
+				return "", moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), droppedIndexName)
+			}
+			return "", nil
+		}
+		if fk.ReferencedIndexName != droppedIndexName &&
+			foreignKeyRecordedIndexCovered(parentTableDef, fk.ReferencedIndexName, referredColumns) {
+			return "", nil
+		}
+		// Also repair a stale recorded binding if an earlier rebind is not yet
+		// visible in this child. Never leave it without a covering key.
+		selected, matched := selectForeignKeyReferencedIndex(survivingDef, referredColumns)
+		if !matched {
+			return "", moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), droppedIndexName)
+		}
+		return selected, nil
+	})
+}
+
+// Follow the original UNIQUE key through chains and swaps. A spelling can
+// already belong to a different index by the time the statement completes.
+func renamedForeignKeyBindings(ctx CompilerContext, source, target *TableDef) ([]foreignKeyBoundIndexRebind, error) {
+	if len(target.RefChildTbls) == 0 {
+		return nil, nil
+	}
+	byTable := make(map[string]string)
+	for _, idx := range target.Indexes {
+		if idx.Unique && idx.IndexTableName != "" {
+			byTable[idx.IndexTableName] = idx.IndexName
+		}
+	}
+	renamed := make(map[string]string)
+	for _, old := range source.Indexes {
+		if next, ok := byTable[old.IndexTableName]; ok && old.IndexName != next {
+			renamed[old.IndexName] = next
+		}
+	}
+	if len(renamed) == 0 {
+		return nil, nil
+	}
+	return collectForeignKeyIndexRebinds(ctx, target, nil, func(fk *plan.ForeignKeyDef) (string, error) {
+		next := renamed[fk.ReferencedIndexName]
+		if next != "" && !ForeignKeyReferencedIndexMatches(target, fk.ForeignCols, next) {
+			return "", moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), fk.ReferencedIndexName)
+		}
+		return next, nil
+	})
+}
+
+func collectForeignKeyIndexRebinds(
+	ctx CompilerContext, parentTableDef *TableDef, ignoredSelfForeignKeys map[string]struct{},
+	resolve func(*plan.ForeignKeyDef) (string, error),
+) ([]foreignKeyBoundIndexRebind, error) {
 	rebinds := make([]foreignKeyBoundIndexRebind, 0)
 	for _, childTableID := range parentTableDef.RefChildTbls {
 		selfReference := childTableID == 0 || childTableID == parentTableDef.TblId
@@ -7786,57 +7855,16 @@ func resolveForeignKeyBoundIndexDrops(
 				}
 			}
 
-			referredColumns := make([]string, len(fk.ForeignCols))
-			for i, columnID := range fk.ForeignCols {
-				column := FindColumnByColId(parentTableDef.Cols, columnID)
-				if column == nil {
-					return nil, moerr.NewInternalErrorf(ctx.GetContext(),
-						"foreign key %s references missing column id %d", fk.Name, columnID)
-				}
-				referredColumns[i] = column.Name
+			name, err := resolve(fk)
+			if err != nil {
+				return nil, err
 			}
-
-			if fk.ReferencedIndexName == "" {
-				// Legacy metadata: protect every compatible eligible key rather
-				// than guessing which one was historically selected. Ordinary
-				// secondary indexes can never back a foreign key, so dropping
-				// them keeps the baseline behavior of an unrestricted drop.
-				if droppedEligible && foreignKeyReferencedColumnsMatch(droppedColumns, referredColumns) {
-					return nil, moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), droppedIndexName)
-				}
-				continue
+			if name != "" {
+				rebinds = append(rebinds, foreignKeyBoundIndexRebind{
+					childDatabase: childDatabase, childTable: childTable,
+					constraintName: fk.Name, newIndexName: name,
+				})
 			}
-			if fk.ReferencedIndexName != droppedIndexName {
-				if !foreignKeyRecordedIndexCovered(parentTableDef, fk.ReferencedIndexName, referredColumns) {
-					// The recorded binding names a key this parent no longer
-					// has: catalog binding updates applied by an earlier
-					// rebind may not be visible in this resolved child yet.
-					// Restore the bound-key invariant instead of silently
-					// skipping, or the last covering key could be dropped.
-					selected, matched := selectForeignKeyReferencedIndex(survivingDef, referredColumns)
-					if !matched {
-						return nil, moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), droppedIndexName)
-					}
-					rebinds = append(rebinds, foreignKeyBoundIndexRebind{
-						childDatabase:  childDatabase,
-						childTable:     childTable,
-						constraintName: fk.Name,
-						newIndexName:   selected,
-					})
-				}
-				continue
-			}
-
-			selected, matched := selectForeignKeyReferencedIndex(survivingDef, referredColumns)
-			if !matched {
-				return nil, moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), droppedIndexName)
-			}
-			rebinds = append(rebinds, foreignKeyBoundIndexRebind{
-				childDatabase:  childDatabase,
-				childTable:     childTable,
-				constraintName: fk.Name,
-				newIndexName:   selected,
-			})
 		}
 	}
 	return rebinds, nil
@@ -8278,14 +8306,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		)
 	}
 
-	colMap := make(map[string]*ColDef)
-	for _, col := range tableDef.Cols {
-		colMap[col.Name] = col
-	}
-	// Check whether the composite primary key column is included
-	if tableDef.Pkey != nil && tableDef.Pkey.CompPkeyCol != nil {
-		colMap[tableDef.Pkey.CompPkeyCol.Name] = tableDef.Pkey.CompPkeyCol
-	}
 	unsupportedErrFmt := "unsupported alter option in inplace mode: %s"
 
 	// FK data checks run after all ALTER actions. Keep the original name for
@@ -8312,8 +8332,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		eligible  bool
 	}
 	var droppedForeignKeyKeys []droppedForeignKeyKey
-	uniqueIndexInfos := make([]*tree.UniqueIndex, 0)
-	secondaryIndexInfos := make([]*tree.Index, 0)
+	var hasIndexRename bool
 	// Planning must consume ALTER actions in statement order without mutating
 	// tableDef: tableDef is also shipped to execution, where its original index
 	// list drives pre-DDL locking. currentTableDef is the planner-owned evolving
@@ -8545,167 +8564,22 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					}
 				}
 				updateSqls = append(updateSqls, fkData.UpdateSql)
-			case *tree.UniqueIndex:
-				if err := checkCreateIndexTableType(ctx.GetContext(), tableDef); err != nil {
+			case *tree.UniqueIndex, *tree.FullTextIndex, *tree.Index:
+				add, _, err := buildAlterAddIndex(ctx, currentTableDef, currentIndexNames, databaseName, tableName, def)
+				if err != nil {
 					return nil, err
 				}
-				if err := checkIndexKeypartSupportability(
-					ctx.GetContext(),
-					def.KeyParts,
-				); err != nil {
+				members := add.IndexInfo.TableDef.Indexes
+				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, members); err != nil {
 					return nil, err
 				}
-
-				indexName := def.GetIndexName()
-				if err := checkDuplicateConstraint(
-					currentIndexNames,
-					indexName,
-					false,
-					ctx.GetContext(),
-				); err != nil {
-					return nil, err
+				// Later clauses may rename the index or one of its parts. The
+				// ADD action must still build against the schema at this point.
+				for _, member := range members {
+					currentTableDef.Indexes = append(currentTableDef.Indexes, DeepCopyIndexDef(member))
 				}
-				if len(indexName) == 0 {
-					// set empty constraint names(index and unique index)
-					setEmptyUniqueIndexName(currentIndexNames, def)
-				}
-
-				oriPriKeyName := getTablePriKeyName(tableDef.Pkey)
-				indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
-				if err := buildUniqueIndexTable(
-					indexInfo,
-					[]*tree.UniqueIndex{def},
-					colMap,
-					oriPriKeyName,
-					ctx,
-				); err != nil {
-					return nil, err
-				}
-				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, indexInfo.TableDef.Indexes); err != nil {
-					return nil, err
-				}
-				currentTableDef.Indexes = append(currentTableDef.Indexes, indexInfo.TableDef.Indexes...)
-
 				alterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AddIndex{
-						AddIndex: &plan.AlterTableAddIndex{
-							DbName:                databaseName,
-							TableName:             tableName,
-							OriginTablePrimaryKey: oriPriKeyName,
-							IndexInfo:             indexInfo,
-							IndexTableExist:       true,
-						},
-					},
-				}
-			case *tree.FullTextIndex:
-				if err := checkCreateIndexTableType(ctx.GetContext(), tableDef); err != nil {
-					return nil, err
-				}
-				if err := checkIndexKeypartSupportability(
-					ctx.GetContext(),
-					def.KeyParts,
-				); err != nil {
-					return nil, err
-				}
-
-				indexName := def.Name
-				if err := checkDuplicateConstraint(
-					currentIndexNames,
-					indexName,
-					false,
-					ctx.GetContext(),
-				); err != nil {
-					return nil, err
-				}
-
-				if len(indexName) == 0 {
-					// set empty constraint names(index and unique index)
-					setEmptyFullTextIndexName(currentIndexNames, def)
-				}
-
-				oriPriKeyName := getTablePriKeyName(tableDef.Pkey)
-				indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
-				if err := buildFullTextIndexTable(
-					indexInfo,
-					[]*tree.FullTextIndex{def},
-					colMap,
-					currentTableDef.Indexes,
-					oriPriKeyName,
-					ctx,
-				); err != nil {
-					return nil, err
-				}
-				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, indexInfo.TableDef.Indexes); err != nil {
-					return nil, err
-				}
-				currentTableDef.Indexes = append(currentTableDef.Indexes, indexInfo.TableDef.Indexes...)
-
-				alterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AddIndex{
-						AddIndex: &plan.AlterTableAddIndex{
-							DbName:                databaseName,
-							TableName:             tableName,
-							OriginTablePrimaryKey: oriPriKeyName,
-							IndexInfo:             indexInfo,
-							IndexTableExist:       true,
-						},
-					},
-				}
-			case *tree.Index:
-				if err := checkCreateIndexTableType(ctx.GetContext(), tableDef); err != nil {
-					return nil, err
-				}
-				if err := checkIndexKeypartSupportability(
-					ctx.GetContext(),
-					def.KeyParts,
-				); err != nil {
-					return nil, err
-				}
-
-				indexName := def.Name
-
-				if err := checkDuplicateConstraint(
-					currentIndexNames,
-					indexName,
-					false,
-					ctx.GetContext(),
-				); err != nil {
-					return nil, err
-				}
-
-				if len(indexName) == 0 {
-					// set empty constraint names(index and unique index)
-					setEmptyIndexName(currentIndexNames, def)
-				}
-
-				oriPriKeyName := getTablePriKeyName(tableDef.Pkey)
-
-				indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
-				if err := buildSecondaryIndexDef(
-					indexInfo,
-					[]*tree.Index{def},
-					colMap,
-					currentTableDef.Indexes,
-					oriPriKeyName,
-					ctx,
-				); err != nil {
-					return nil, err
-				}
-				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, indexInfo.TableDef.Indexes); err != nil {
-					return nil, err
-				}
-				currentTableDef.Indexes = append(currentTableDef.Indexes, indexInfo.TableDef.Indexes...)
-
-				alterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AddIndex{
-						AddIndex: &plan.AlterTableAddIndex{
-							DbName:                databaseName,
-							TableName:             tableName,
-							OriginTablePrimaryKey: oriPriKeyName,
-							IndexInfo:             indexInfo,
-							IndexTableExist:       true,
-						},
-					},
+					Action: &plan.AlterTable_Action_AddIndex{AddIndex: add},
 				}
 			default:
 				return nil, moerr.NewInternalErrorf(
@@ -8713,6 +8587,18 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					unsupportedErrFmt,
 					formatTreeNode(def),
 				)
+			}
+
+		case *tree.AlterOptionRenameIndex:
+			rename, err := renameIndex(ctx.GetContext(), currentTableDef, opt, nil)
+			if err != nil {
+				return nil, err
+			}
+			hasIndexRename = true
+			delete(currentIndexNames, indexNameKey(rename.OldName))
+			currentIndexNames[indexNameKey(rename.NewName)] = true
+			alterTable.Actions[i] = &plan.AlterTable_Action{
+				Action: &plan.AlterTable_Action_RenameIndex{RenameIndex: rename},
 			}
 
 		case *tree.AlterOptionAlterIndex:
@@ -9038,50 +8924,59 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		}
 	}
 
+	var keyRebinds []foreignKeyBoundIndexRebind
 	for _, dropped := range droppedForeignKeyKeys {
 		rebinds, dropErr := resolveForeignKeyBoundIndexDrops(
 			ctx, currentTableDef, dropped.indexName, dropped.columns, dropped.eligible, currentTableDef, nil)
 		if dropErr != nil {
 			return nil, dropErr
 		}
-		for _, rebind := range rebinds {
-			sql := GetSqlForUpdateFkReferencedIndex(
-				rebind.childDatabase, rebind.childTable,
-				rebind.constraintName, rebind.newIndexName)
-			if !slices.Contains(updateSqls, sql) {
-				updateSqls = append(updateSqls, sql)
-			}
-			// A self-referencing child persists its durable ForeignKeyDef
-			// through this statement's COPY: rewrite the copy's binding too,
-			// so the catalog update and the stored def commit together with
-			// the same surviving key (review 5691776262).
-			if alterTable.CopyTableDef != nil &&
-				rebind.childDatabase == alterTable.TableDef.DbName &&
-				rebind.childTable == alterTable.TableDef.Name {
-				for _, fk := range alterTable.CopyTableDef.Fkeys {
-					if fk.Name == rebind.constraintName {
-						fk.ReferencedIndexName = rebind.newIndexName
-					}
+		keyRebinds = append(keyRebinds, rebinds...)
+	}
+	if hasIndexRename {
+		renamed, err := renamedForeignKeyBindings(ctx, tableDef, currentTableDef)
+		if err != nil {
+			return nil, err
+		}
+		keyRebinds = append(keyRebinds, renamed...)
+	}
+	for _, rebind := range keyRebinds {
+		sql := GetSqlForUpdateFkReferencedIndex(
+			rebind.childDatabase, rebind.childTable,
+			rebind.constraintName, rebind.newIndexName)
+		if !slices.Contains(updateSqls, sql) {
+			updateSqls = append(updateSqls, sql)
+		}
+		// A self-referencing child persists its durable ForeignKeyDef
+		// through this statement's COPY: rewrite the copy's binding too,
+		// so the catalog update and the stored def commit together with
+		// the same surviving key (review 5691776262).
+		if alterTable.CopyTableDef != nil &&
+			rebind.childDatabase == alterTable.TableDef.DbName &&
+			rebind.childTable == alterTable.TableDef.Name {
+			for _, fk := range alterTable.CopyTableDef.Fkeys {
+				if fk.Name == rebind.constraintName {
+					fk.ReferencedIndexName = rebind.newIndexName
 				}
 			}
-			// The AddFk action of this same statement is the durable payload
-			// the executor materializes into the stored constraints: with no
-			// CopyTableDef (INPLACE) it would otherwise keep the removed key
-			// while the catalog rebinds, and on COPY it feeds the
-			// replacement's added-FK collection alike. Propagate the final
-			// binding into every matching same-statement action so the
-			// persisted def and the catalog commit with the same survivor
-			// (review 5699738215).
-			for _, action := range alterTable.Actions {
-				addFk := action.GetAddFk()
-				if addFk == nil || addFk.Fkey == nil {
-					continue
-				}
-				if addFk.DbName == rebind.childDatabase &&
-					addFk.TableName == rebind.childTable &&
-					addFk.Fkey.Name == rebind.constraintName {
-					addFk.Fkey.ReferencedIndexName = rebind.newIndexName
-				}
+		}
+		// The AddFk action of this same statement is the durable payload
+		// the executor materializes into the stored constraints: with no
+		// CopyTableDef (INPLACE) it would otherwise keep the removed key
+		// while the catalog rebinds, and on COPY it feeds the
+		// replacement's added-FK collection alike. Propagate the final
+		// binding into every matching same-statement action so the
+		// persisted def and the catalog commit with the same survivor
+		// (review 5699738215).
+		for _, action := range alterTable.Actions {
+			addFk := action.GetAddFk()
+			if addFk == nil || addFk.Fkey == nil {
+				continue
+			}
+			if addFk.DbName == rebind.childDatabase &&
+				addFk.TableName == rebind.childTable &&
+				addFk.Fkey.Name == rebind.constraintName {
+				addFk.Fkey.ReferencedIndexName = rebind.newIndexName
 			}
 		}
 	}
@@ -9123,21 +9018,15 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		}
 	}
 
-	// check Constraint Name (include index/ unique)
-	if err := checkConstraintNames(
-		uniqueIndexInfos,
-		secondaryIndexInfos,
-		ctx.GetContext(),
-	); err != nil {
-		return nil, err
-	}
-
 	if err := validateVirtualTimestampExpansion(ctx.GetContext(), currentTableDef); err != nil {
 		return nil, err
 	}
 	if err := validateAutoIncrementKeys(ctx.GetContext(), currentTableDef, allowedAutoIncrementTails); err != nil {
 		return nil, err
 	}
+	// Hints and deferred column actions leave holes. Repeated protobuf fields
+	// cannot encode nil elements, including when a prepared plan is copied.
+	alterTable.Actions = slices.DeleteFunc(alterTable.Actions, func(action *plan.AlterTable_Action) bool { return action == nil })
 	alterTable.DetectSqls = detectSqls
 	// Ordered ADD/DROP catalog mutations use the original identity. Rename
 	// their surviving rows and incoming references only after all mutations.

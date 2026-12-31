@@ -97,6 +97,34 @@ func TestAlterCopyBinaryAssignmentBoundary(t *testing.T) {
 	})
 }
 
+func TestAlterCopyTextAssignmentBoundary(t *testing.T) {
+	typ := types.T_text.ToType()
+	text := makePlan2Type(&typ)
+	col := &pbplan.Expr{Typ: text, Expr: &pbplan.Expr_Col{Col: &pbplan.ColRef{RelPos: 1}}}
+	literal := MakePlan2StringConstExprWithType("data")
+	literal.Typ = text
+	narrower := text
+	narrower.Width = types.MaxTinyTextLen
+	copyCtx := context.WithValue(t.Context(), defines.AlterCopyOpt{}, &pbplan.AlterCopyOpt{TargetTableName: "dst"})
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		src  *Expr
+		dst  Type
+	}{
+		{"ordinary insert", t.Context(), col, text},
+		{"computed value", copyCtx, literal, text},
+		{"narrower target", copyCtx, col, narrower},
+	} {
+		compiler := newTestCompiler(t, false)
+		compiler.SetContext(tc.ctx)
+		builder := NewQueryBuilder(pbplan.Query_SELECT, compiler, false, false)
+		expr, err := builder.forceProjectedAssignmentCastExpr(DeepCopyExpr(col), tc.src, tc.dst, false)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, "cast_assign", expr.GetF().GetFunc().GetObjName(), tc.name)
+	}
+}
+
 func TestAlterCopyUnchangedBinaryProjection(t *testing.T) {
 	mock := newTestOptimizer(t)
 	compiler := &mock.ctxt

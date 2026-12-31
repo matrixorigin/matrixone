@@ -1031,6 +1031,57 @@ func initSQLRenameOf(reqs []*api.AlterTableReq, dbName, tblName string) (compile
 	return r, renamed
 }
 
+func (c *Compile) renameIndex(table *plan.TableDef, old, next string) error {
+	var member *plan.IndexDef
+	for _, idx := range table.Indexes {
+		if idx.IndexName == old {
+			member = idx
+			break
+		}
+	}
+	if member == nil {
+		return moerr.NewErrKeyDoesNotExist(c.proc.Ctx, old, table.Name)
+	}
+	async, err := checkValidIndexCdcByIndexdef(member)
+	if err != nil {
+		return err
+	}
+	if async {
+		if err := iscp.RenameIndexJob(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(),
+			table.TblId, old, next, c.drainIndexJob); err != nil {
+			return err
+		}
+	}
+	cron, err := checkValidIndexUpdateByIndexdef(member)
+	if err != nil {
+		return err
+	}
+	opts := executor.StatementOption{}.WithDisableLog()
+	if cron {
+		account, err := defines.GetAccountId(c.proc.Ctx)
+		if err != nil {
+			return err
+		}
+		sql := fmt.Sprintf("update mo_catalog.mo_index_update set index_name = %s where account_id = %d and table_id = %d and index_name = %s",
+			sqlquote.String(next), account, table.TblId, sqlquote.String(old))
+		if err := c.runSqlWithAccountIdAndOptions(sql, int32(catalog.System_Account), opts); err != nil {
+			return err
+		}
+	}
+	sql := fmt.Sprintf("update mo_catalog.mo_indexes set name = %s where table_id = %d and name = %s",
+		sqlquote.String(next), table.TblId, sqlquote.String(old))
+	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, opts)
+	if err != nil {
+		return err
+	}
+	defer result.Close()
+	if result.AffectedRows == 0 {
+		return moerr.NewInternalErrorf(c.proc.Ctx, "missing catalog rows for index %q on table %d", old, table.TblId)
+	}
+	plan2.ApplyIndexRename(table.Indexes, old, next)
+	return nil
+}
+
 func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCleanup) error {
 	qry := s.Plan.GetDdl().GetAlterTable()
 	dbName := qry.Database
@@ -1415,8 +1466,8 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		case *plan.AlterTable_Action_AddIndex:
 			hasUpdateConstraints = true
 
-			indexInfo := act.AddIndex.IndexInfo // IndexInfo is named same as planner's IndexInfo
-			indexTableDef := act.AddIndex.IndexInfo.TableDef
+			indexInfo := plan2.DeepCopyCreateTable(act.AddIndex.IndexInfo)
+			indexTableDef := indexInfo.TableDef
 
 			if isTemp {
 				session := c.proc.GetSession()
@@ -1540,6 +1591,14 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				for _, def := range indexInfo.IndexTables {
 					addTemporaryIndexAlias(c.proc.GetSession(), dbName, def.Name, def.Name)
 				}
+			}
+		case *plan.AlterTable_Action_RenameIndex:
+			rename := act.RenameIndex
+			if rename.OldName != rename.NewName {
+				if err := c.renameIndex(oTableDef, rename.OldName, rename.NewName); err != nil {
+					return err
+				}
+				hasUpdateConstraints = true
 			}
 		case *plan.AlterTable_Action_AlterIndex:
 			hasUpdateConstraints = true
@@ -1867,6 +1926,28 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		}
 	}
 
+	// A column replacement and an index action publish the same constraint
+	// set. Take the final key parts from the planner, keeping execution-time
+	// visibility, physical names and plugin parameters. Both lists apply ADD
+	// and DROP in statement order.
+	if hasDefReplace && hasUpdateConstraints {
+		planned := qry.CopyTableDef.Indexes
+		if len(planned) != len(oTableDef.Indexes) {
+			return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+		}
+		for i, idx := range oTableDef.Indexes {
+			final := planned[i]
+			if idx.IndexName != final.IndexName || idx.IndexAlgoTableType != final.IndexAlgoTableType {
+				return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+			}
+			idx.Parts = final.Parts
+			idx.IncludedColumns = final.IncludedColumns
+			if catalog.IsRegularIndexAlgo(idx.IndexAlgo) {
+				idx.IndexAlgoParams = final.IndexAlgoParams
+			}
+		}
+	}
+
 	// reset origin table's constraint
 	for _, fkey := range oTableDef.Fkeys {
 		// For compatibility, regenerate constraint names written by older
@@ -1909,8 +1990,12 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 	// add requests that require exactly-once execution semantics
 	if hasDefReplace {
 		// replace def take the very first place
+		replacement := *qry.GetCopyTableDef()
+		if hasUpdateConstraints {
+			replacement.Indexes = oTableDef.Indexes
+		}
 		reqs = append([]*api.AlterTableReq{
-			api.NewReplaceDefReq(did, tid, qry.GetCopyTableDef()),
+			api.NewReplaceDefReq(did, tid, &replacement),
 		}, reqs...)
 	}
 
