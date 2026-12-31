@@ -45,4 +45,19 @@ set @q = 'lazy';
 execute pb1 using @q;
 deallocate prepare pb1;
 
+-- #36816: guard BOOLEAN nesting depth so deeply nested groups return invalid input
+-- cleanly instead of overflowing the goroutine stack (literal, prepared ?, and empty table),
+-- while valid nesting still works.
+select id from b1 where match(body) against('((((fox))))' in boolean mode) order by id;
+select id from b1 where match(body) against('(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((fox)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))' in boolean mode);
+prepare pb_depth from 'select id from b1 where match(body) against(? in boolean mode) order by id limit 5';
+set @q_deep = '(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((fox)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))';
+execute pb_depth using @q_deep;
+deallocate prepare pb_depth;
+create table b1_empty (id bigint primary key, body text not null);
+create fulltext2 index b1_empty_idx on b1_empty (body);
+prepare pb_empty from 'select id from b1_empty where match(body) against(? in boolean mode)';
+execute pb_empty using @q_deep;
+deallocate prepare pb_empty;
+
 drop database ft2_review;

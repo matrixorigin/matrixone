@@ -39,9 +39,60 @@ func L2DistanceSqUnrolled[T types.RealNumbers](p, q []T) (T, error) {
 	if len(p) != len(q) {
 		return T(0), moerr.NewInternalErrorNoCtx("vector dimension not matched")
 	}
+	if pf64, ok := any(p).([]float64); ok {
+		return T(l2ScalarFloat64(0, pf64, any(q).([]float64))), nil
+	}
 
+	return l2ScalarGeneric(p, q), nil
+}
+
+// l2ScalarFloat64 also finishes the SIMD prefix for float64 L2. Float64 HNSW
+// ranks candidates before Go can rescore them, so round each square before
+// adding it, even when the compiler could fuse the operations.
+func l2ScalarFloat64(sum float64, p, q []float64) float64 {
+	n := len(p)
+	if n == 0 {
+		return sum
+	}
+	q = q[:n:n]
+	i := 0
+
+	for i <= n-8 {
+		pp := p[i : i+8 : i+8]
+		qq := q[i : i+8 : i+8]
+
+		d0 := pp[0] - qq[0]
+		d1 := pp[1] - qq[1]
+		d2 := pp[2] - qq[2]
+		d3 := pp[3] - qq[3]
+		d4 := pp[4] - qq[4]
+		d5 := pp[5] - qq[5]
+		d6 := pp[6] - qq[6]
+		d7 := pp[7] - qq[7]
+
+		sum += (float64(d0*d0) + float64(d1*d1)) +
+			(float64(d2*d2) + float64(d3*d3)) +
+			(float64(d4*d4) + float64(d5*d5)) +
+			(float64(d6*d6) + float64(d7*d7))
+		i += 8
+	}
+
+	for i < n {
+		diff := p[i] - q[i]
+		sum += float64(diff * diff)
+		i++
+	}
+
+	return sum
+}
+
+func l2ScalarGeneric[T types.RealNumbers](p, q []T) T {
 	var sum T
 	n := len(p)
+	if n == 0 {
+		return sum
+	}
+	q = q[:n:n]
 	i := 0
 
 	for i <= n-8 {
@@ -67,7 +118,7 @@ func L2DistanceSqUnrolled[T types.RealNumbers](p, q []T) (T, error) {
 		i++
 	}
 
-	return sum, nil
+	return sum
 }
 
 // L1DistanceUnrolled returns the L1 (Manhattan) distance, summed in source order, unrolled by 8.
