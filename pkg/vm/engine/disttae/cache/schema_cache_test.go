@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,6 +120,28 @@ func TestCatalogSchemaResidency(t *testing.T) {
 	require.Equal(t, expected.planner, byID)
 	require.EqualValues(t, 1, cc.SchemaCacheStats().Encodes)
 	require.EqualValues(t, 2, cc.SchemaCacheStats().Decodes)
+}
+
+func TestReadColdTableByIDAfterReplacement(t *testing.T) {
+	cc, item, _ := newSchemaTestCatalog(t)
+	want := item.ref.hot.Load().planner
+	forceCold(t, cc)
+	at := schemaLookup(105).Ts
+	found := cc.GetTableByIdAndTime(7, 0, 9, at)
+	require.Same(t, item, found)
+
+	next := schemaLookup(110)
+	next.Id = 10
+	cc.setTableItem(&next, true)
+	require.Nil(t, cc.GetTableById(7, 8, 9))
+	require.Same(t, &next, cc.GetTableByName(7, 8, next.Name))
+	require.Zero(t, cc.SchemaCacheStats().Decodes)
+	read, err := cc.ReadTable(t.Context(), found, at)
+	require.NoError(t, err)
+	require.Equal(t, item.Id, read.Id)
+	require.Equal(t, at, read.Ts)
+	require.Equal(t, want, read.ReadPlanTableDef())
+	require.EqualValues(t, 1, cc.SchemaCacheStats().Decodes)
 }
 
 func TestCatalogSchemaColdHeader(t *testing.T) {
@@ -264,6 +287,7 @@ func TestCatalogSchemaColdReadSurvivesGC(t *testing.T) {
 }
 
 func TestCatalogSchemaConcurrentDecode(t *testing.T) {
+	before := testutil.ToFloat64(schemaDecodes)
 	cc, item, _ := newSchemaTestCatalog(t)
 	expected := item.ref.hot.Load()
 	forceCold(t, cc)
@@ -278,6 +302,7 @@ func TestCatalogSchemaConcurrentDecode(t *testing.T) {
 	}
 	wg.Wait()
 	require.EqualValues(t, 1, cc.SchemaCacheStats().Decodes)
+	require.Equal(t, before+1, testutil.ToFloat64(schemaDecodes))
 	require.Equal(t, expected, item.ref.hot.Load())
 	forceCold(t, cc)
 	cc.CloseSchemaCache()
@@ -310,8 +335,84 @@ func TestCatalogSchemaReplayAndRejection(t *testing.T) {
 	require.Nil(t, item.ref.image)
 }
 
+func TestCatalogBudgetSplit(t *testing.T) {
+	cc := NewCatalogWithSchemaCache(SchemaCacheConfig{MemoryBudget: 640 << 20})
+	t.Cleanup(cc.CloseSchemaCache)
+	cc.LoadAccountsOnDemand(nil, nil)
+	require.EqualValues(t, 320<<20, cc.accounts.limit)
+	require.EqualValues(t, 256<<20, cc.residency.high)
+	require.EqualValues(t, 192<<20, cc.residency.low)
+
+	uncapped := NewCatalogWithSchemaCache(SchemaCacheConfig{})
+	uncapped.LoadAccountsOnDemand(nil, nil)
+	require.Zero(t, uncapped.accounts.limit)
+	require.Nil(t, uncapped.residency)
+}
+
+func TestCatalogConstraintAccounting(t *testing.T) {
+	_, src, cols := columnUpdateFixture(t, 1)
+	// An empty child list has a wire header but no decoded IDs.
+	for _, tc := range []struct {
+		name string
+		ids  []uint64
+	}{
+		{"no constraint", nil},
+		{"empty list", []uint64{}},
+		{"child tables", []uint64{11, 12, 13}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw []byte
+			if tc.ids != nil {
+				var err error
+				raw, err = (&engine.ConstraintDef{Cts: []engine.Constraint{
+					&engine.RefChildTableDef{Tables: tc.ids},
+				}}).MarshalBinary()
+				require.NoError(t, err)
+				require.NotEmpty(t, raw)
+			}
+			header := *src
+			header.schema, header.Constraint = nil, raw
+			want := tableItemWeight(src) + int64(len(raw))
+			require.Equal(t, want, tableItemWeight(&header))
+			direct := header
+			InitTableItemWithColumns(&direct, cols)
+			require.Nil(t, direct.Constraint)
+			require.Equal(t, want, tableItemWeight(&direct))
+
+			cc := newAccountModel(t, 0).lazy
+			cc.accounts.load = func(context.Context, uint32, timestamp.Timestamp) (AccountRows, error) {
+				return AccountRows{At: physical(100), Tables: []*TableItem{&header},
+					Columns: map[TableItemKey]Columns{tableItemKey(&header): cols}}, nil
+			}
+			pin, err := cc.AcquireAccount(t.Context(), header.AccountId)
+			require.NoError(t, err)
+			pin.Release()
+			check := func() {
+				t.Helper()
+				require.Equal(t, raw, header.ConstraintBytes())
+				require.Equal(t, want, tableItemWeight(&header))
+				require.Equal(t, accountStateWeight+want, cc.AccountCacheStats().Bytes)
+			}
+			check()
+			decoded := schemaWeight(src, cols) + int64(8*len(tc.ids))
+			require.Equal(t, decoded, cc.SchemaCacheStats().ResidentBytes)
+			forceCold(t, cc)
+			check()
+			_, err = cc.residency.resolve(t.Context(), header.ref)
+			require.NoError(t, err)
+			check()
+			require.Equal(t, decoded, cc.SchemaCacheStats().ResidentBytes)
+			unloadAll(cc)
+			require.Zero(t, cc.AccountCacheStats().Bytes)
+			require.Zero(t, cc.SchemaCacheStats().ResidentBytes)
+			require.Zero(t, cc.SchemaCacheStats().EncodedBytes)
+		})
+	}
+}
+
 func TestCatalogSchemaConstraintWeight(t *testing.T) {
-	cc := NewCatalogWithSchemaCache(SchemaCacheConfig{MemoryBudget: 1 << 20})
+	// Keep 1 MiB for decoded schemas so the constraint fits the single-item limit.
+	cc := NewCatalogWithSchemaCache(SchemaCacheConfig{MemoryBudget: 2 << 20})
 	t.Cleanup(cc.CloseSchemaCache)
 	_, item, cols := columnUpdateFixture(t, 1)
 	base := schemaWeight(item, cols)

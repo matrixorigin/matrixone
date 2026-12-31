@@ -132,7 +132,7 @@ type Config struct {
 
 	Engine struct {
 		SchemaCache struct {
-			// nil uses the default; explicit zero disables schema compaction.
+			// Zero disables eviction and schema compaction, not on-demand loading.
 			MemoryBudget *toml.ByteSize `toml:"memory-budget"`
 		} `toml:"catalog-schema-cache"`
 		Type EngineType `toml:"type"`

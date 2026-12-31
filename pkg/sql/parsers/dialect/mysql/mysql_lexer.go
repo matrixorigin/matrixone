@@ -578,6 +578,11 @@ var CaseInsensitiveDbs = []string{"information_schema", "mysql"}
 func (l *Lexer) Error(err string) {
 	errMsg := fmt.Sprintf("You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. %s", err)
 	near := l.scanner.buf[l.scanner.PrePos:]
+	// The error position can be between the plugin name and the password.
+	// A substring starting at that position lacks the IDENTIFIED prefix.
+	if ContainsIdentified(l.scanner.buf) && strings.Contains(strings.ToLower(l.scanner.buf), "with") {
+		near = "'******'"
+	}
 	var lenStr string
 	if len(near) > 1024 {
 		lenStr = " (total length " + strconv.Itoa(len(lenStr)) + ")"

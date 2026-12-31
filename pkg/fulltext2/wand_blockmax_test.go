@@ -159,7 +159,8 @@ func TestBlockMaxWANDParity(t *testing.T) {
 				for _, k := range ks {
 					want, err := seg.searchBooleanFull(q, algo, k, nil, nil)
 					require.NoError(t, err)
-					got := seg.searchWAND(terms, algo, k, nil, nil)
+					got, err := seg.searchWAND(terms, algo, k, nil, nil)
+					require.NoError(t, err)
 					requireSameTopK(t, got, want,
 						fmt.Sprintf("%s algo=%v q=%d k=%d", tag, algo, qi, k))
 				}

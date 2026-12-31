@@ -24,8 +24,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 )
 
-// MemoryBudget is a soft target for eligible decoded definitions. Zero
-// preserves the ordinary catalog without allocating per-version references.
+// MemoryBudget is split between account metadata and decoded definitions.
+// Zero disables both eviction policies, not loading on demand.
 type SchemaCacheConfig struct {
 	MemoryBudget toml.ByteSize `toml:"memory-budget"`
 }
@@ -40,7 +40,9 @@ func (c SchemaCacheConfig) Validate() error {
 func NewCatalogWithSchemaCache(cfg SchemaCacheConfig) *CatalogCache {
 	cc := NewCatalog()
 	if cfg.MemoryBudget != 0 && cfg.Validate() == nil {
-		budget := int64(cfg.MemoryBudget)
+		// Half of the budget is for the accounts, and half for decoded definitions.
+		budget := int64(cfg.MemoryBudget) / 2
+		cc.accountBudget = budget
 		const concurrency = 4
 		cc.residency = &schemaResidency{
 			high: budget / 5 * 4, low: budget / 5 * 3,
@@ -128,13 +130,28 @@ func (cc *CatalogCache) CloseSchemaCache() {
 // large definitions in memory instead of exceeding a cold reader's allowance.
 func schemaWeight(item *TableItem, cols Columns) int64 {
 	n := int64(1024 + len(cols)*384 + len(item.Partition) + item.ExtraInfo.ProtoSize())
-	// Estimate the decoded constraint payload from its wire length (child
-	// IDs are fixed-width uint64s), plus the planner objects. The wire
-	// buffer itself is shared with the cold image, not a second charge.
-	s := item.schema
-	n += int64(len(s.constraint.raw) + 256*len(s.planner.Indexes) + 128*len(s.planner.Fkeys))
-	if s.planner.Pkey != nil {
-		n += 128
+	// Only the planner objects disappear on cooling. tableItemWeight owns
+	// the original wire bytes, shared by the hot schema and the cold image.
+	p := item.schema.planner
+	n += 8 * int64(len(p.RefChildTbls))
+	for _, index := range p.Indexes {
+		n += 256 + int64(index.ProtoSize())
+	}
+	for _, fk := range p.Fkeys {
+		n += 128 + int64(fk.ProtoSize())
+	}
+	if p.Pkey != nil {
+		n += 128 + int64(p.Pkey.ProtoSize())
+	}
+	for _, def := range p.Defs {
+		for _, prop := range def.GetProperties().GetProperties() {
+			switch prop.GetKey() {
+			case catalog.SystemRelAttr_Kind, catalog.SystemRelAttr_Comment, catalog.SystemRelAttr_CreateSQL:
+				// These values are shared with the table header.
+			default:
+				n += int64(prop.ProtoSize())
+			}
+		}
 	}
 	for i := range cols {
 		c := &cols[i]

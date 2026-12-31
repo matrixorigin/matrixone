@@ -211,9 +211,9 @@ type Scope struct {
 	// is reused; otherwise prepared executions would append and execute every
 	// prior generation again.
 	parallelGenerations []*Scope
-	// remoteWriteBackEdge is owned by this scope's parallel Connector copies;
+	// exclusiveParallelConnectorEdge is owned by this scope's parallel Connector copies;
 	// it has no other producers and is installed only on the executing CN.
-	remoteWriteBackEdge *process.WaitRegister
+	exclusiveParallelConnectorEdge *process.WaitRegister
 	// NodeInfo contains the information about the remote node.
 	NodeInfo engine.Node
 	// TxnOffset represents the transaction's write offset, specifying the starting position for reading data.
@@ -300,6 +300,9 @@ type Compile struct {
 	warningBindings    map[*process.Process]*process.WarningDiagnosticBatch
 	warningGeneration  uint64
 	warningClosed      bool
+
+	// Builds retained on the coordinator while compiling the current query step.
+	coordinatorBroadcastBuilds []*Scope
 
 	pn *plan.Plan
 

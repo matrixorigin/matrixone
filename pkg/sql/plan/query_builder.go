@@ -1630,6 +1630,8 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			})
 		}
 
+		builder.projectJSONJoinKeys(node)
+
 	case plan.Node_AGG:
 		// Some DML duplicate-check aggregates intentionally expose positional
 		// output. They are already fully projected and cannot participate in the

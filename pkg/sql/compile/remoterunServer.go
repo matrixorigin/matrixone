@@ -542,6 +542,7 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		if runErr != nil {
 			return runErr
 		}
+		restoreRemoteParallelConnectorEdges(s, runCompile.addr)
 		if !receiver.needNotReply {
 			s = appendWriteBackOperator(runCompile, s)
 		}

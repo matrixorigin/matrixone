@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 )
 
 var errUnresolvedSchema = moerr.NewInternalErrorNoCtx("catalog schema requires GetTableWithSchema")
@@ -72,6 +73,7 @@ func (m *schemaResidency) decode(ctx context.Context, r *schemaRef) (*candidateS
 	m.mu.Unlock()
 
 	l.schema, l.err = r.image.decode(r.item)
+	schemaDecodes.Inc()
 	m.mu.Lock()
 	m.stats.Decodes++
 	if l.err != nil {
@@ -104,6 +106,26 @@ func (cc *CatalogCache) GetTableWithSchema(ctx context.Context, item *TableItem)
 		item.schema, item.ref = s, nil
 	}
 	return true, nil
+}
+
+// ReadTable returns a copy of a version found by GetTableByIdAndTime, with its
+// definition.
+func (cc *CatalogCache) ReadTable(ctx context.Context, found *TableItem, ts timestamp.Timestamp) (*TableItem, error) {
+	item := copyTable(found, ts)
+	if item.ref != nil {
+		s, err := cc.residency.resolve(ctx, item.ref)
+		if err != nil {
+			return nil, err
+		}
+		item.schema, item.ref = s, nil
+	}
+	return item, nil
+}
+
+func copyTable(src *TableItem, ts timestamp.Timestamp) *TableItem {
+	item := &TableItem{AccountId: src.AccountId, DatabaseId: src.DatabaseId, Name: src.Name, Ts: ts}
+	copyTableItem(item, src)
+	return item
 }
 
 // The selected version remains immutable after leaving the tree.

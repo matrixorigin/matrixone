@@ -1052,6 +1052,17 @@ var supportedStringBuiltIns = []FuncNew{
 			overloadId: 0,
 			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
 			newOp:      func() executeLogicOfOverload { return jsonNumericCompare },
+		}, {
+			// Unquoted text against a prepared parameter.
+			overloadId:           1,
+			rowScopedDiagnostics: true,
+			retType:              func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:                func() executeLogicOfOverload { return jsonTextParamCompare },
+		}, {
+			overloadId:           2,
+			rowScopedDiagnostics: true,
+			retType:              func([]types.Type) types.Type { return types.T_bool.ToType() },
+			newOp:                func() executeLogicOfOverload { return jsonTextBetween },
 		}},
 	},
 
@@ -1069,6 +1080,17 @@ var supportedStringBuiltIns = []FuncNew{
 			args:       []types.T{types.T_json},
 			retType:    func([]types.Type) types.Type { return types.New(types.T_decimal128, 20, 0) },
 			newOp:      func() executeLogicOfOverload { return jsonIntegerKey },
+		}, {
+			overloadId:           2,
+			rowScopedDiagnostics: true,
+			args:                 []types.T{types.T_varchar},
+			retType:              func([]types.Type) types.Type { return types.T_float64.ToType() },
+			newOp:                func() executeLogicOfOverload { return jsonTextRealKey },
+		}, {
+			overloadId: 3,
+			args:       []types.T{types.T_float32},
+			retType:    func([]types.Type) types.Type { return types.T_float64.ToType() },
+			newOp:      func() executeLogicOfOverload { return jsonScaledFloatKey },
 		}},
 	},
 
