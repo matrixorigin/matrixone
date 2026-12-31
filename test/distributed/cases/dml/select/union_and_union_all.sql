@@ -364,5 +364,124 @@ union all
 select A.NAME, A.PHONE, B.NAME, B.PHONE from t17 B left join t17 A on B.NAME = A.NAME and A.IID = 1
 where B.IID = 2 and (A.PHONE <> B.PHONE or A.NAME is null);
 
+-- Rebind one plan. Keep the selected empty-input count and reject the other branch.
+prepare branch_count from 'select * from (select 1 tag, count(*) n from t17 where rid < 0 union all select 2, count(*) from t17) u where tag = ?';
+set @branch_tag = 1;
+execute branch_count using @branch_tag;
+set @branch_tag = null;
+execute branch_count using @branch_tag;
+set @branch_tag = 2;
+execute branch_count using @branch_tag;
+deallocate prepare branch_count;
+
+-- Once a filter rejects the row, later parameter conversions never run.
+prepare branch_filters from 'select * from (select 1 tag, 10 v, count(*) n from t17 union all select 2, 20, count(*) from t17) u where tag = ? and v = ?';
+set @no_branch = 3;
+set @bad_value = 'invalid';
+execute branch_filters using @no_branch, @bad_value;
+execute branch_filters using @bad_value, @no_branch;
+set @value = 20;
+execute branch_filters using @branch_tag, @value;
+deallocate prepare branch_filters;
+
+-- A result-independent rejection needs no reduction. A condition on
+-- COUNT(*) still evaluates the input and must report the overflow.
+create table branch_bits(b bit(64));
+insert into branch_bits values (9223372036854775808);
+begin;
+insert into branch_bits values (9223372036854775808);
+select sum(b) as total from branch_bits having false;
+select avg(b) as total from branch_bits having null;
+select sum(b) as total from branch_bits having count(*) < 0;
+rollback;
+select sum(b) as total from branch_bits;
+drop table branch_bits;
+
+-- Check the same branch in a reusable plan and in both write paths.
+create table branch_src(b bigint, g int, u tinyint unsigned);
+insert into branch_src values (9223372036854775807, 1, 255);
+select sum(b+g) as total from branch_src having 0 in (1,3);
+select sum(b+g) as total from branch_src having ifnull(0,0) = 1;
+prepare guarded_join from 'select sum(b+g) as total from branch_src join t17 on t17.rid = branch_src.g having case when cast(? as signed) = 1 then true else false end';
+set @guard = 0;
+execute guarded_join using @guard;
+set @guard = 1;
+execute guarded_join using @guard;
+set @guard = null;
+execute guarded_join using @guard;
+set @guard = 0;
+execute guarded_join using @guard;
+deallocate prepare guarded_join;
+prepare branch_sum from 'select * from (select 1 tag, 1 n union all select 2, sum(b+g) from branch_src) u where tag = ? and n > 0';
+set @branch_tag = 1;
+execute branch_sum using @branch_tag;
+set @branch_tag = null;
+execute branch_sum using @branch_tag;
+set @branch_tag = 2;
+execute branch_sum using @branch_tag;
+begin;
+update branch_src set g = 0;
+execute branch_sum using @branch_tag;
+rollback;
+execute branch_sum using @branch_tag;
+set @branch_tag = 1;
+execute branch_sum using @branch_tag;
+deallocate prepare branch_sum;
+-- Probe failures must respect an earlier row test on every execution.
+prepare late_guard from 'select * from (select 2 tag, max(g) n from branch_src) v where n < 0 and tag = ?';
+execute late_guard using @bad_value;
+begin;
+update branch_src set g = -1;
+execute late_guard using @bad_value;
+rollback;
+deallocate prepare late_guard;
+-- An inner aggregation can fail before the outer one starts. A cached
+-- plan must reject the whole branch for 1, then evaluate it for 2.
+prepare nested_sum from 'select * from (select 1 tag, 1 n union all select 2, sum(v) from (select sum(b+g) v from branch_src group by g) s) u where tag = ?';
+execute nested_sum using @branch_tag;
+set @branch_tag = 2;
+execute nested_sum using @branch_tag;
+deallocate prepare nested_sum;
+create table branch_dst as select * from (select 1 tag, 1 n union all select 2, sum(b+g) from branch_src) u where tag = 1 and n > 0;
+insert into branch_dst select * from (select 1 tag, 1 n union all select 2, sum(b+g) from branch_src join t17 on t17.rid = branch_src.g) u where abs(n) > 0 and tag = 1;
+select * from branch_dst;
+drop table branch_dst;
+-- A rejected argument is not evaluated. An earlier HAVING conversion is.
+select max(cast(u as bit(7))) as v from branch_src having false;
+select max(cast(u as bit(7))) as v from branch_src having true;
+select sum(cast(u as bit(8))) as total from branch_src having null;
+select max(cast(u as double(3,1))) as v from branch_src having false;
+select max(cast(u - 156 as double(3,1))) as v from branch_src having true;
+select max(cast(u - 155 as double(3,1))) as v from branch_src having null;
+select max(cast(u - 155 as double(3,1))) as v from branch_src having true;
+select max(cast(u - 155 as double(3,1))) as v from branch_src having count(*) < 0;
+select max(cast(cast(b as signed) as double(3,1))) as v from branch_src having false;
+select max(cast(cast(b as signed) as double(3,1))) as v from branch_src having count(*) < 0;
+select count(*) as n from branch_src having cast(max(b) as double(3,1)) > 0 and false;
+select count(*) as n from branch_src having false and cast(max(b) as double(3,1)) > 0;
+drop table branch_src;
 drop table t17;
 select * from (select 'tb1' as name, 1 as count union all select 'tb3' as name, 3 as count union all select 'tb2' as name, 2 as count) as u order by count;
+
+-- issue #27108: a branch-local constant-false predicate must stay above a global aggregate
+SELECT
+    check_id,
+    status,
+    check_id <> 'excluded' AS should_block
+FROM (
+    SELECT
+        'bronze' AS gate_name,
+        'keep' AS check_id,
+        CASE WHEN COUNT(*) > 0 THEN 'PASS' ELSE 'FAIL' END AS status
+    FROM (SELECT 1 AS n) t
+
+    UNION ALL
+
+    SELECT
+        'bronze',
+        'excluded',
+        CASE WHEN COUNT(*) >= 2 THEN 'PASS' ELSE 'FAIL' END
+    FROM (SELECT 1 AS n) t
+) v
+WHERE status = 'FAIL'
+  AND check_id <> 'excluded';

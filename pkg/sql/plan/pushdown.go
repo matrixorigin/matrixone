@@ -238,9 +238,12 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		aggregateTag := node.BindingTags[1]
 
 		for _, filter := range filters {
+			// A global aggregate emits one row even on empty input.
+			// Keep column-free predicates on that row.
 			// Moving a volatile predicate changes both the number of
 			// evaluations and the state it sees before grouping finishes.
-			if !containsTag(filter, aggregateTag) && !containGrouping(filter) &&
+			if (len(node.GroupBy) > 0 || exprHasColRef(filter)) &&
+				!containsTag(filter, aggregateTag) && !containGrouping(filter) &&
 				!referencesSyntheticGroupKey(filter, groupTag, len(node.GroupBy), node.GroupingFlag) &&
 				!scalarResultMayChangeWhenRepeated(filter) {
 				canPushdown = append(canPushdown, replaceColRefs(filter, groupTag, node.GroupBy))
@@ -374,7 +377,22 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			}
 		}
 
+		// Incoming predicates describe which projected branch is needed.
+		// Local HAVING predicates run on its row, in order. Keep a partial
+		// conversion or stateful call and its suffix together so a later
+		// constant cannot suppress an earlier evaluation.
+		child := builder.qry.Nodes[node.Children[0]]
+		var having []*plan.Expr
+		if child.NodeType == plan.Node_AGG && len(child.GroupBy) == 0 && len(canPushdown) > len(filters)+1 {
+			for i := len(filters); i < len(canPushdown)-1; i++ {
+				if f := canPushdown[i]; !function.CanProbeRuntimeConstant(f) && (evaluationCountMatters(f) || !scalarPredicateSafe(f, true)) {
+					having, canPushdown = canPushdown[i:], canPushdown[:i:i]
+					break
+				}
+			}
+		}
 		childID, cantPushdownChild := builder.pushdownFilters(node.Children[0], canPushdown, separateNonEquiConds)
+		cantPushdownChild = append(cantPushdownChild, having...)
 
 		if node.RollupFilter {
 			if len(cantPushdownChild) > 0 {

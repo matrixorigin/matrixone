@@ -1359,6 +1359,12 @@ func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Sco
 	}
 }
 
+func (c *Compile) compileEmptyResult(node *plan.Node) []*Scope {
+	rs := c.newEmptyMergeScope()
+	rs.Proc = c.proc.NewNoContextChildProc(0)
+	return c.compileLimit(node, []*Scope{rs})
+}
+
 func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.Node) ([]*Scope, error) {
 	start := time.Now()
 	defer func() {
@@ -1378,9 +1384,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 	node := nodes[curNodeIdx]
 
 	if c.canUseLiteralLimitZeroFastPath(node) {
-		rs := c.newEmptyMergeScope()
-		rs.Proc = c.proc.NewNoContextChildProc(0)
-		return c.compileLimit(node, []*Scope{rs}), nil
+		return c.compileEmptyResult(node), nil
 	}
 
 	if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_SINGLE && node.IsRightJoin {
@@ -1447,9 +1451,44 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 		return ss, nil
 	case plan.Node_AGG:
+		var guard *plan.Node
+		rejected := false
+		if len(node.GroupBy) == 0 && len(node.FilterList) != 0 && !c.ownsFoundRows(node) {
+			proc := c.proc
+			if c.isPrepare {
+				var deferCompile bool
+				guard, deferCompile = plan2.PreparedAggregateGuard(node, nodes)
+				if deferCompile {
+					return nil, cantCompileForPrepareErr
+				}
+				proc = nil
+			}
+			rejected = plan2.RejectsGlobalAggregate(node, proc)
+			if rejected && plan2.CanSkipAggregateInput(nodes[node.Children[0]], nodes) {
+				return c.compileEmptyResult(&plan.Node{Limit: plan2.MakePlan2Uint64ConstExprWithType(0)}), nil
+			}
+		}
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {
 			return nil, err
+		}
+		if rejected {
+			// Drain a producer with independent obligations, without
+			// evaluating the discarded reduction on its rows.
+			c.setAnalyzeCurrent(ss, int(curNodeIdx))
+			return c.compileRestrict(&plan.Node{FilterList: []*plan.Expr{plan2.MakeFalseExpr()}}, ss), nil
+		}
+		if guard != nil {
+			// All input scans must agree on whether this execution needs
+			// the branch. Prepared pipelines are local to the coordinator.
+			for _, root := range ss {
+				walkScopeTree(root, func(s *Scope) bool {
+					if s.DataSource != nil && !s.DataSource.isConst {
+						s.DataSource.aggregateGuard = guard
+					}
+					return false
+				})
+			}
 		}
 		distinctRequiresSingleStage := plan2.RequiresSingleStageDistinctAgg(node)
 
@@ -4277,6 +4316,9 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 		}
 	}
 	s.DataSource.FilterExpr = colexec.RewriteFilterExprList(s.DataSource.FilterList)
+	if guard := s.DataSource.aggregateGuard; guard != nil {
+		s.DataSource.aggregateRejected = plan2.RejectsGlobalAggregate(guard, c.proc)
+	}
 
 	if len(node.BlockFilterList) != len(s.DataSource.BlockFilterList) {
 		s.DataSource.BlockFilterList = plan2.DeepCopyExprList(node.BlockFilterList)

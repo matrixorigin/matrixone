@@ -28,4 +28,25 @@ where cast(x as signed) < cast(currval('read_sq') as signed);
 select cast(nextval('read_sq') as signed) as n;
 ➤ n[-5,64,0]  𝄀
 3
+create sequence having_sq start 1;
+select cast(count(*) as signed) as cnt
+from (select distinct k,nextval('having_sq') x from src) d
+having false;
+➤ cnt[-5,64,0]
+select cast(nextval('having_sq') as signed) as n;
+➤ n[-5,64,0]  𝄀
+3
+create sequence ordered_sq start 1;
+select cast(count(*) as signed) as cnt from src
+having count(*) = 0 and cast(nextval('ordered_sq') as signed) > 0 and false;
+➤ cnt[-5,64,0]
+select cast(nextval('ordered_sq') as signed) as n;
+➤ n[-5,64,0]  𝄀
+1
+select cast(count(*) as signed) as cnt from src
+having count(*) > 0 and cast(nextval('ordered_sq') as signed) > 0 and false;
+➤ cnt[-5,64,0]
+select cast(nextval('ordered_sq') as signed) as n;
+➤ n[-5,64,0]  𝄀
+3
 drop database seq_group_consumer;

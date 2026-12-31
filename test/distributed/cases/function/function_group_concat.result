@@ -395,6 +395,26 @@ drop temporary table group_concat_force_recompile;
 select group_concat(s order by s separator '') from group_concat_max_len_01;
 group_concat(s order by s separator )
 aabbc
+select group_concat(s) as val from group_concat_max_len_01 having false;
+val
+show warnings;
+Level    Code    Message
+select group_concat(s) as val from group_concat_max_len_01 having count(*) < 0;
+val
+show warnings;
+Level    Code    Message
+Warning    1260    Row 3 was cut by GROUP_CONCAT()
+set @saved_branch_mode = @@sql_mode;
+set session sql_mode = 'STRICT_TRANS_TABLES';
+create table group_concat_branch(tag int, val varchar(16));
+insert into group_concat_branch select * from (select 1 tag, 'OK' val union all select 2, group_concat(s) from group_concat_max_len_01 having count(*) < 0) u where tag = 2 and val is not null;
+Row 3 was cut by GROUP_CONCAT()
+insert into group_concat_branch select * from (select 1 tag, 'OK' val union all select 2, group_concat(s) from group_concat_max_len_01) u where tag = 1 and val is not null;
+select * from group_concat_branch;
+tag    val
+1    OK
+drop table group_concat_branch;
+set session sql_mode = @saved_branch_mode;
 set session group_concat_max_len = 1024;
 drop table group_concat_max_len_01;
 drop table if exists group_concat_flags;

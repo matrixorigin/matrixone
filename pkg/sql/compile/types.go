@@ -130,7 +130,10 @@ func (m magicType) String() string {
 type Source struct {
 	// markGuard exists only on a locally compiled, non-serialized scan.
 	markGuard *markScanGuard
-	isConst   bool
+	// A prepared local scan tests the aggregate predicate with each EXECUTE's bindings.
+	aggregateGuard    *plan.Node
+	aggregateRejected bool
+	isConst           bool
 
 	PushdownId      uint64
 	PushdownAddr    string
