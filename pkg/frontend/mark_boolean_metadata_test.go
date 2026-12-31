@@ -19,11 +19,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMarkJoinBooleanResultsUseNumericWireMetadata(t *testing.T) {
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	const in = "role_id in (select n_nationkey from nation)"
 	const source = " from mo_catalog.mo_role_privs"
 	for _, tc := range []struct {

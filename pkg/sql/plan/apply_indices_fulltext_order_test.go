@@ -246,8 +246,7 @@ func TestFullTextImplicitOrderSQLReachability(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, stmts, 1)
 				defer stmts[0].Free()
-				p, err := BuildPlan(&fullTextOrderPythonUdfContext{ctx}, stmts[0], false, nil)
-				require.NoError(t, err)
+				p := mustBuildPlan(t, &fullTextOrderPythonUdfContext{ctx}, stmts[0])
 				query := p.GetQuery()
 				require.NotNil(t, query)
 				if tc.name == "python udf alias" || tc.name == "nested python udf alias" {
@@ -286,12 +285,9 @@ func TestFullTextImplicitOrderStatefulConsumers(t *testing.T) {
 					project := b.qry.Nodes[projectID]
 					value := makePlan2StringConstExprWithType("x")
 					if stateful {
-						var err error
-						value, err = BindFuncExprImplByPlanExpr(context.Background(), "nextval", []*planpb.Expr{makePlan2StringConstExprWithType("order_seq")})
-						require.NoError(t, err)
+						value = mustBindFunction(t, context.Background(), "nextval", []*planpb.Expr{makePlan2StringConstExprWithType("order_seq")})
 					}
-					expr, err := BindFuncExprImplByPlanExpr(context.Background(), "concat", []*planpb.Expr{value, makePlan2StringConstExprWithType("x")})
-					require.NoError(t, err)
+					expr := mustBindFunction(t, context.Background(), "concat", []*planpb.Expr{value, makePlan2StringConstExprWithType("x")})
 					childID := projectID
 					switch location {
 					case "anchor project":

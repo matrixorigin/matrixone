@@ -1948,6 +1948,7 @@ func initExecuteStmtParamWithResolverInSession(
 						plan: bound.Plan, stats: statsDeps,
 						diagnostics:        bound.DiagnosticCandidates,
 						decimalFloatProofs: bound.DecimalFloatProofs,
+						rangeProofs:        bound.RangeProofs,
 					},
 				}
 			}

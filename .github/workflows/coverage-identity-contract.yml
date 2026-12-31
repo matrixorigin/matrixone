@@ -11,6 +11,7 @@ on:
       - '.github/ci/coverage-standby-pinned.contract.cjs'
       - '.github/ci/coverage-standby-pinned-fixture.py'
       - '.github/workflows/entrypoint.yaml'
+      - '.github/workflows/approved-pr-ci.yml'
 permissions: {}
 jobs:
   fixture:
@@ -94,7 +95,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: matrixorigin/CI
-          ref: e50494f4d9970dbaed9a0374955564e684a626f8
+          ref: f6bc6aa9b1aa5c12f3a538f4179be42501ce5676
           path: .coverage-companion
           persist-credentials: false
           sparse-checkout: |

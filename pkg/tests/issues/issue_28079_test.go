@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
@@ -45,12 +46,9 @@ import (
 func TestIssue28079ConcurrentCreateAccountsShareLifecycleGate(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
-		db0, err := sql.Open("mysql", issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
+		db0 := testutils.OpenMySQL(t, issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
 		t.Cleanup(func() { require.NoError(t, db0.Close()) })
 		db1, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
@@ -341,12 +339,9 @@ func TestIssue28079ConcurrentCreateAccountsShareLifecycleGate(t *testing.T) {
 
 func TestIssue28079LifecycleRefreshAndViewFailure(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
-		db0, err := sql.Open("mysql", issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
+		db0 := testutils.OpenMySQL(t, issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
 		t.Cleanup(func() { require.NoError(t, db0.Close()) })
 		const successful = "issue_28079_refresh_success"
 		const rejected = "issue_28079_refresh_rejected"
@@ -646,8 +641,7 @@ func issue28079OpenTxn(
 	db *sql.DB,
 ) *issue28079OwnedTxn {
 	t.Helper()
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	txn := &issue28079OwnedTxn{conn: conn}
 	t.Cleanup(func() {
 		if err := txn.Close(); err != nil {
@@ -890,24 +884,19 @@ func TestIssue28079TemporaryAlterKeepsOptimisticTransaction(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		restoreDefaults := issue28079SetTxnDefaults(
 			[]embed.ServiceOperator{cn}, pbtxn.TxnMode_Optimistic, pbtxn.TxnIsolation_SI)
 		defer restoreDefaults()
 
-		db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const schema = "issue_28079_temp_alter"
-		_, err = conn.ExecContext(ctx, "drop database if exists "+schema)
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "create database "+schema)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "drop database if exists "+schema)
+		testutils.RequireExec(t, ctx, conn, "create database "+schema)
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cleanupCancel()
@@ -920,25 +909,18 @@ func TestIssue28079TemporaryAlterKeepsOptimisticTransaction(t *testing.T) {
 			}
 		}()
 
-		_, err = conn.ExecContext(ctx, "create table "+schema+".t (a int)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "create temporary table "+schema+".t (a int)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "begin")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "alter table "+schema+".t add column b int")
+		testutils.RequireExec(t, ctx, conn, "create table "+schema+".t (a int)")
+		testutils.RequireExec(t, ctx, conn, "create temporary table "+schema+".t (a int)")
+		testutils.RequireExec(t, ctx, conn, "begin")
+		_, err := conn.ExecContext(ctx, "alter table "+schema+".t add column b int")
 		require.NoError(t, err, "temporary alias should bypass persistent lifecycle admission")
-		_, err = conn.ExecContext(ctx, "rollback")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "drop temporary table "+schema+".t")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "rollback")
+		testutils.RequireExec(t, ctx, conn, "drop temporary table "+schema+".t")
 
-		_, err = conn.ExecContext(ctx, "begin")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "begin")
 		_, err = conn.ExecContext(ctx, "alter table "+schema+".t add column b int")
 		require.ErrorContains(t, err, "lifecycle statements require an existing pessimistic transaction")
-		_, err = conn.ExecContext(ctx, "rollback")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "rollback")
 	})
 }
 

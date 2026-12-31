@@ -327,6 +327,19 @@ func fixedZoneComparisonTimestamp(value types.Datetime, zone *time.Location, off
 	return value.ToTimestamp(zone)
 }
 
+func mixedComparisonFixedZoneOffset(parameters []*vector.Vector, zone *time.Location, length int) (int64, bool) {
+	// Avoid timezone discovery on zero/single-evaluation and masked paths.
+	// Local can initialize lazily even when FLAT NULL bitmaps mask every row.
+	if zone != nil && zone != time.Local && length > 1 &&
+		!(parameters[0].IsConst() && parameters[1].IsConst()) &&
+		!parameters[0].IsConstNull() && !parameters[1].IsConstNull() {
+		if offset, ok := types.FixedZoneOffset(zone); ok && int64(offset) >= math.MinInt32 && int64(offset) <= math.MaxInt32 {
+			return int64(offset) * types.MicroSecsPerSec, true
+		}
+	}
+	return 0, false
+}
+
 func compareDatetimeAndTimestamp(
 	parameters []*vector.Vector,
 	result *vector.FunctionResult[bool],
@@ -335,35 +348,24 @@ func compareDatetimeAndTimestamp(
 	cmp func(left, right types.Timestamp) bool,
 ) error {
 	zone := proc.GetSessionInfo().TimeZone
-	fixed, offsetMicros := false, int64(0)
-	// Avoid timezone discovery on zero/single-evaluation and masked paths.
-	// Local can initialize lazily even when FLAT NULL bitmaps mask every row.
-	if zone != nil && zone != time.Local && length > 1 &&
-		!(parameters[0].IsConst() && parameters[1].IsConst()) &&
-		!parameters[0].IsConstNull() && !parameters[1].IsConstNull() {
-		if offset, ok := types.FixedZoneOffset(zone); ok && int64(offset) >= math.MinInt32 && int64(offset) <= math.MaxInt32 {
-			fixed, offsetMicros = true, int64(offset)*types.MicroSecsPerSec
-		}
-	}
+	offsetMicros, fixed := mixedComparisonFixedZoneOffset(parameters, zone, length)
 	if parameters[0].GetType().Oid == types.T_datetime {
-		timestampScale := parameters[1].GetType().Scale
 		compare := func(left types.Datetime, right types.Timestamp) bool {
-			return cmp(left.ToTimestamp(zone).TruncateToScale(timestampScale), right)
+			return cmp(left.ToTimestamp(zone), right)
 		}
 		if fixed {
 			compare = func(left types.Datetime, right types.Timestamp) bool {
-				return cmp(fixedZoneComparisonTimestamp(left, zone, offsetMicros).TruncateToScale(timestampScale), right)
+				return cmp(fixedZoneComparisonTimestamp(left, zone, offsetMicros), right)
 			}
 		}
 		return opBinaryFixedFixedToFixed[types.Datetime, types.Timestamp, bool](parameters, result, proc, length, compare)
 	}
-	timestampScale := parameters[0].GetType().Scale
 	compare := func(left types.Timestamp, right types.Datetime) bool {
-		return cmp(left, right.ToTimestamp(zone).TruncateToScale(timestampScale))
+		return cmp(left, right.ToTimestamp(zone))
 	}
 	if fixed {
 		compare = func(left types.Timestamp, right types.Datetime) bool {
-			return cmp(left, fixedZoneComparisonTimestamp(right, zone, offsetMicros).TruncateToScale(timestampScale))
+			return cmp(left, fixedZoneComparisonTimestamp(right, zone, offsetMicros))
 		}
 	}
 	return opBinaryFixedFixedToFixed[types.Timestamp, types.Datetime, bool](parameters, result, proc, length, compare)
@@ -393,17 +395,44 @@ func narrowFloatArrayEqual[T interface{ ToFloat32() float32 }](left, right []T) 
 	return true
 }
 
-func opBinaryFixedFixedToFixedNullSafe[T types.FixedSizeTExceptStrType](
+func nullSafeEqualDatetimeAndTimestamp(
+	parameters []*vector.Vector,
+	result *vector.FunctionResult[bool],
+	proc *process.Process,
+	length int,
+) error {
+	zone := proc.GetSessionInfo().TimeZone
+	toTimestamp := func(value types.Datetime) types.Timestamp {
+		return value.ToTimestamp(zone)
+	}
+	if offsetMicros, fixed := mixedComparisonFixedZoneOffset(parameters, zone, length); fixed {
+		toTimestamp = func(value types.Datetime) types.Timestamp {
+			return fixedZoneComparisonTimestamp(value, zone, offsetMicros)
+		}
+	}
+
+	// Compare the stored microseconds after converting the local DATETIME.
+	if parameters[0].GetType().Oid == types.T_datetime {
+		return opBinaryFixedFixedToFixedNullSafe(parameters, result, proc, length, func(left types.Datetime, right types.Timestamp) bool {
+			return toTimestamp(left) == right
+		})
+	}
+	return opBinaryFixedFixedToFixedNullSafe(parameters, result, proc, length, func(left types.Timestamp, right types.Datetime) bool {
+		return left == toTimestamp(right)
+	})
+}
+
+func opBinaryFixedFixedToFixedNullSafe[T, U types.FixedSizeTExceptStrType](
 	parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	_ *process.Process,
 	length int,
-	cmpFn func(v1, v2 T) bool,
+	cmpFn func(v1 T, v2 U) bool,
 ) error {
 	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[bool](result)
 	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
-	p2 := vector.OptGetParamFromWrapper[T](rs, 1, parameters[1])
+	p2 := vector.OptGetParamFromWrapper[U](rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColNoTypeCheck[bool](rsVec)
 
@@ -728,6 +757,10 @@ func nullSafeEqualFn(parameters []*vector.Vector, result vector.FunctionResultWr
 		return compareJSONBoolean(parameters, rs, proc, length, true, func(c int) bool { return c == 0 })
 	}
 
+	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
+		return nullSafeEqualDatetimeAndTimestamp(parameters, rs, proc, length)
+	}
+
 	switch paramType.Oid {
 	case types.T_bool:
 		return opBinaryFixedFixedToFixedNullSafe[bool](parameters, rs, proc, length, func(a, b bool) bool {
@@ -1003,18 +1036,8 @@ func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 		return equalFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
 		return equalFixed[types.Timestamp](parameters, rs, proc, length)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a == b
-		})
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a == b
-		})
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a == b
-		})
+	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+		return compareDecimals(parameters, rs, proc, length, func(order int) bool { return order == 0 })
 	case types.T_Rowid:
 		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
 			return a.EQ(&b)
@@ -1029,244 +1052,78 @@ func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	panic("unreached code")
 }
 
-type valueDecimalCompareType interface {
-	types.Decimal64 | types.Decimal128 | types.Decimal256
+// Compare decimals at their own scales. A common coefficient can overflow
+// even when both operands are valid. The scalar comparators already account
+// for this, and the binary template owns vector shapes and NULL propagation.
+func compareDecimals(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, match func(int) bool) error {
+	switch parameters[0].GetType().Oid {
+	case types.T_decimal64:
+		return compareDecimalValues(parameters, result, proc, length, types.DecimalScaleDiff.Compare64, match)
+	case types.T_decimal128:
+		return compareDecimalValues(parameters, result, proc, length, types.DecimalScaleDiff.Compare128, match)
+	case types.T_decimal256:
+		return compareDecimalValues(parameters, result, proc, length, types.DecimalScaleDiff.Compare256, match)
+	}
+	panic("unreachable decimal type")
 }
 
-func valueDecimalCompare[T valueDecimalCompareType](
-	parameters []*vector.Vector, result *vector.FunctionResult[bool], length uint64,
-	cmpFn func(a, b T) bool, scaleValue func(v T, delta int32) (T, error)) error {
-	p1 := vector.GenerateFunctionFixedTypeParameter[T](parameters[0])
-	p2 := vector.GenerateFunctionFixedTypeParameter[T](parameters[1])
-
-	m := p2.GetType().Scale - p1.GetType().Scale
-
-	rsVec := result.GetResultVector()
-	rss := vector.MustFixedColWithTypeCheck[bool](rsVec)
-
-	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if c1 && c2 {
-		v1, null1 := p1.GetValue(0)
-		v2, null2 := p2.GetValue(0)
-		if null1 || null2 {
-			rsNull.AddRange(0, length)
-		} else {
-			if m >= 0 {
-				x, err := scaleValue(v1, m)
-				if err != nil {
-					return err
-				}
-				for i := uint64(0); i < length; i++ {
-					rss[i] = cmpFn(x, v2)
-				}
-			} else {
-				y, err := scaleValue(v2, -m)
-				if err != nil {
-					return err
-				}
-				for i := uint64(0); i < length; i++ {
-					rss[i] = cmpFn(v1, y)
-				}
-			}
-		}
-		return nil
-	}
-
-	if c1 {
-		v1, null1 := p1.GetValue(0)
-		if null1 {
-			rsNull.AddRange(0, length)
-		} else {
-			if m >= 0 {
-				x, err := scaleValue(v1, m)
-				if err != nil {
-					return err
-				}
-				if p2.WithAnyNullValue() || rsAnyNull {
-					nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-					for i := uint64(0); i < length; i++ {
-						if rsNull.Contains(i) {
-							continue
-						}
-						v2, _ := p2.GetValue(i)
-						rss[i] = cmpFn(x, v2)
-					}
-				} else {
-					for i := uint64(0); i < length; i++ {
-						v2, _ := p2.GetValue(i)
-						rss[i] = cmpFn(x, v2)
-					}
-				}
-			} else {
-				if p2.WithAnyNullValue() || rsAnyNull {
-					nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-					for i := uint64(0); i < length; i++ {
-						if rsNull.Contains(i) {
-							continue
-						}
-						v2, _ := p2.GetValue(i)
-						y, err := scaleValue(v2, -m)
-						if err != nil {
-							return err
-						}
-						rss[i] = cmpFn(v1, y)
-					}
-				} else {
-					scaleMy := -m
-					for i := uint64(0); i < length; i++ {
-						v2, _ := p2.GetValue(i)
-						y, err := scaleValue(v2, scaleMy)
-						if err != nil {
-							return err
-						}
-						rss[i] = cmpFn(v1, y)
-					}
-				}
-			}
-		}
-
-		return nil
-	}
-
-	if c2 {
-		v2, null2 := p2.GetValue(0)
-		if null2 {
-			rsNull.AddRange(0, length)
-		} else {
-			if m >= 0 {
-				if p1.WithAnyNullValue() || rsAnyNull {
-					nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-					for i := uint64(0); i < length; i++ {
-						if rsNull.Contains(i) {
-							continue
-						}
-						v1, _ := p1.GetValue(i)
-						x, err := scaleValue(v1, m)
-						if err != nil {
-							return err
-						}
-						rss[i] = cmpFn(x, v2)
-					}
-				} else {
-					for i := uint64(0); i < length; i++ {
-						v1, _ := p1.GetValue(i)
-						x, err := scaleValue(v1, m)
-						if err != nil {
-							return err
-						}
-						rss[i] = cmpFn(x, v2)
-					}
-				}
-			} else {
-				y, err := scaleValue(v2, -m)
-				if err != nil {
-					return err
-				}
-				if p1.WithAnyNullValue() || rsAnyNull {
-					nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-					for i := uint64(0); i < length; i++ {
-						if rsNull.Contains(i) {
-							continue
-						}
-						v1, _ := p1.GetValue(i)
-						rss[i] = cmpFn(v1, y)
-					}
-				} else {
-					for i := uint64(0); i < length; i++ {
-						v1, _ := p1.GetValue(i)
-						rss[i] = cmpFn(v1, y)
-					}
-				}
-			}
-		}
-		return nil
-	}
-
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		if m >= 0 {
-			for i := uint64(0); i < length; i++ {
-				if rsNull.Contains(i) {
-					continue
-				}
-				v1, _ := p1.GetValue(i)
-				v2, _ := p2.GetValue(i)
-				x, err := scaleValue(v1, m)
-				if err != nil {
-					return err
-				}
-				rss[i] = cmpFn(x, v2)
-			}
-		} else {
-			scaleMy := -m
-			for i := uint64(0); i < length; i++ {
-				if rsNull.Contains(i) {
-					continue
-				}
-				v1, _ := p1.GetValue(i)
-				v2, _ := p2.GetValue(i)
-				y, err := scaleValue(v2, scaleMy)
-				if err != nil {
-					return err
-				}
-				rss[i] = cmpFn(v1, y)
-			}
-		}
-		return nil
-	}
-
-	if m >= 0 {
-		for i := uint64(0); i < length; i++ {
-			v1, _ := p1.GetValue(i)
-			v2, _ := p2.GetValue(i)
-			x, err := scaleValue(v1, m)
-			if err != nil {
-				return err
-			}
-			rss[i] = cmpFn(x, v2)
-		}
-	} else {
-		scaleMy := -m
-		for i := uint64(0); i < length; i++ {
-			v1, _ := p1.GetValue(i)
-			v2, _ := p2.GetValue(i)
-			y, err := scaleValue(v2, scaleMy)
-			if err != nil {
-				return err
-			}
-			rss[i] = cmpFn(v1, y)
-		}
-	}
-	return nil
+type comparableDecimal[T any] interface {
+	types.Decimal
+	Less(T) bool
+	Compare(T) int
+	Scale(int32) (T, error)
+	Sign() bool
 }
 
-func valueDec64Compare(
-	parameters []*vector.Vector, result *vector.FunctionResult[bool], length uint64,
-	cmpFn func(a, b types.Decimal64) bool) error {
-	return valueDecimalCompare[types.Decimal64](parameters, result, length, cmpFn, func(v types.Decimal64, delta int32) (types.Decimal64, error) {
-		scaled, _ := v.Scale(delta)
-		return scaled, nil
-	})
-}
+func compareDecimalValues[T comparableDecimal[T]](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
+	compare func(types.DecimalScaleDiff, T, T) int, match func(int) bool) error {
+	left, right := parameters[0], parameters[1]
+	sx, sy := left.GetType().Scale, right.GetType().Scale
+	if sx == sy {
+		return opBinaryFixedFixedToFixed(parameters, result, proc, length, func(x, y T) bool { return match(x.Compare(y)) })
+	}
+	diff := types.NewDecimalScaleDiff(sx, sy)
+	if length == 0 || left.IsConstNull() || right.IsConstNull() || left.IsConst() == right.IsConst() {
+		if sx > sy {
+			return opBinaryFixedFixedToFixed(parameters, result, proc, length, func(x, y T) bool { return match(-compare(diff, y, x)) })
+		}
+		return opBinaryFixedFixedToFixed(parameters, result, proc, length, func(x, y T) bool { return match(compare(diff, x, y)) })
+	}
 
-func valueDec128Compare(
-	parameters []*vector.Vector, result *vector.FunctionResult[bool], length uint64,
-	cmpFn func(a, b types.Decimal128) bool) error {
-	return valueDecimalCompare[types.Decimal128](parameters, result, length, cmpFn, func(v types.Decimal128, delta int32) (types.Decimal128, error) {
-		scaled, _ := v.Scale(delta)
-		return scaled, nil
-	})
-}
-
-func valueDec256Compare(
-	parameters []*vector.Vector, result *vector.FunctionResult[bool], length uint64,
-	cmpFn func(a, b types.Decimal256) bool) error {
-	return valueDecimalCompare[types.Decimal256](parameters, result, length, cmpFn, func(v types.Decimal256, delta int32) (types.Decimal256, error) {
-		return v.Scale(delta)
+	// Project a constant once onto the column's scale. Rounding can only
+	// change the order at that one point, so resolve the tie at full precision.
+	column, constant := left, right
+	direction := 1
+	if left.IsConst() {
+		column, constant = right, left
+		direction = -1
+	}
+	sc, sk := column.GetType().Scale, constant.GetType().Scale
+	k := vector.GetFixedAtNoTypeCheck[T](constant, 0)
+	boundary, err := k.Scale(sc - sk)
+	if err != nil {
+		// Only scaling up can overflow. The whole column lies on one side.
+		order := -1
+		if k.Sign() {
+			order = 1
+		}
+		v := match(direction * order)
+		return opBinaryFixedFixedToFixed(parameters, result, proc, length, func(_, _ T) bool { return v })
+	}
+	below, above := match(-direction), match(direction)
+	tie := 0
+	if sc < sk {
+		tie = compare(diff, boundary, k)
+	}
+	equal := match(direction * tie)
+	return opBinaryFixedFixedToFixed([]*vector.Vector{column, constant}, result, proc, length, func(x, _ T) bool {
+		if x == boundary {
+			return equal
+		}
+		if x.Less(boundary) {
+			return below
+		}
+		return above
 	})
 }
 
@@ -1394,18 +1251,8 @@ func greatThanFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 		return greatThanFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
 		return greatThanFixed[types.Timestamp](parameters, rs, proc, length)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a.Compare(b) > 0
-		})
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a.Compare(b) > 0
-		})
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a.Compare(b) > 0
-		})
+	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+		return compareDecimals(parameters, rs, proc, length, func(order int) bool { return order > 0 })
 	case types.T_Rowid:
 		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
 			return a.GT(&b)
@@ -1540,18 +1387,8 @@ func greatEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapp
 		return greatEqualFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
 		return greatEqualFixed[types.Timestamp](parameters, rs, proc, length)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a.Compare(b) >= 0
-		})
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a.Compare(b) >= 0
-		})
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a.Compare(b) >= 0
-		})
+	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+		return compareDecimals(parameters, rs, proc, length, func(order int) bool { return order >= 0 })
 	case types.T_Rowid:
 		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
 			return a.GE(&b)
@@ -1692,18 +1529,8 @@ func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		return notEqualFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
 		return notEqualFixed[types.Timestamp](parameters, rs, proc, length)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a != b
-		})
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a != b
-		})
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a != b
-		})
+	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+		return compareDecimals(parameters, rs, proc, length, func(order int) bool { return order != 0 })
 	case types.T_Rowid:
 		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
 			return !a.EQ(&b)
@@ -1842,18 +1669,8 @@ func lessThanFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		return lessThanFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
 		return lessThanFixed[types.Timestamp](parameters, rs, proc, length)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a.Compare(b) < 0
-		})
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a.Compare(b) < 0
-		})
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a.Compare(b) < 0
-		})
+	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+		return compareDecimals(parameters, rs, proc, length, func(order int) bool { return order < 0 })
 	case types.T_Rowid:
 		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
 			return a.LT(&b)
@@ -1988,18 +1805,8 @@ func lessEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 		return lessEqualFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
 		return lessEqualFixed[types.Timestamp](parameters, rs, proc, length)
-	case types.T_decimal64:
-		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
-			return a.Compare(b) <= 0
-		})
-	case types.T_decimal128:
-		return valueDec128Compare(parameters, rs, uint64(length), func(a, b types.Decimal128) bool {
-			return a.Compare(b) <= 0
-		})
-	case types.T_decimal256:
-		return valueDec256Compare(parameters, rs, uint64(length), func(a, b types.Decimal256) bool {
-			return a.Compare(b) <= 0
-		})
+	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+		return compareDecimals(parameters, rs, proc, length, func(order int) bool { return order <= 0 })
 	case types.T_Rowid:
 		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
 			return a.LE(&b)

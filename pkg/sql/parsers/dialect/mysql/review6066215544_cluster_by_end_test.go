@@ -75,8 +75,7 @@ func TestClusterByEndKeepsCompoundAndRejectedGrammarContracts(t *testing.T) {
 		})
 	}
 	// the supported compound-statement shape still parses to its typed body
-	stmt, err := ParseOne(context.Background(), "begin select 1; end;", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "begin select 1; end;")
 	_, isCompound := stmt.(*tree.CompoundStmt)
 	require.Truef(t, isCompound, "the compound BEGIN/END control must keep its typed shape")
 }

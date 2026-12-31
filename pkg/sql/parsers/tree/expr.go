@@ -2077,6 +2077,8 @@ func (node *MaxValue) Accept(v Visitor) (Expr, bool) {
 
 // SampleExpr for sample(exprList, N rows / R percent)
 type SampleExpr struct {
+	// DefaultDirection selects random SAMPLE. Ordered selectors use ROWS only.
+	Direction Direction
 	// rows or percent.
 	typ sampleType
 	// sample level.
@@ -2093,11 +2095,18 @@ type SampleExpr struct {
 }
 
 func (s SampleExpr) String() string {
+	switch s.Direction {
+	case Descending:
+		return "top_n"
+	case Ascending:
+		return "bottom_n"
+	}
 	return "sample"
 }
 
 func (s SampleExpr) Format(ctx *FmtCtx) {
-	ctx.WriteString("sample(")
+	ctx.WriteString(s.String())
+	ctx.WriteByte('(')
 	if s.isStar {
 		ctx.WriteByte('*')
 	} else {
@@ -2137,7 +2146,7 @@ func (s *SampleExpr) Accept(v Visitor) (node Expr, ok bool) {
 func (s SampleExpr) Valid() error {
 	if s.typ == SampleRows {
 		if s.n < 1 || s.n > 11_000 {
-			return moerr.NewSyntaxErrorNoCtx("sample(expr list, N rows) requires N between 1 and 11000.")
+			return moerr.NewSyntaxErrorNoCtx(s.String() + "(expr list, N rows) requires N between 1 and 11000.")
 		}
 		return nil
 	} else {
@@ -2177,6 +2186,19 @@ const (
 	SampleUsingBlock sampleLevel = 0
 	SampleUsingRow   sampleLevel = 1
 )
+
+func NewOrderedRowsExpr(name string, n int64, star bool, columns Exprs) (*SampleExpr, error) {
+	expr := &SampleExpr{typ: SampleRows, n: int(n), isStar: star, columns: columns}
+	switch strings.ToLower(name) {
+	case "top_n":
+		expr.Direction = Descending
+	case "bottom_n":
+		expr.Direction = Ascending
+	default:
+		return nil, moerr.NewSyntaxErrorNoCtx("ROWS requires top_n or bottom_n")
+	}
+	return expr, expr.Valid()
+}
 
 func NewSampleRowsFuncExpression(number int, isStar bool, columns Exprs, sampleUnit string) (*SampleExpr, error) {
 	e := &SampleExpr{

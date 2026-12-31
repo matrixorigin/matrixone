@@ -63,8 +63,7 @@ func boundDecimal256SlashExecution(
 	t *testing.T, name string, args []types.Type,
 ) (types.Type, executeLogicOfOverload) {
 	t.Helper()
-	bound, err := GetFunctionByName(context.Background(), name, args)
-	require.NoError(t, err)
+	bound := mustResolveFunction(t, context.Background(), name, args)
 	overload, err := GetFunctionById(context.Background(), bound.GetEncodedOverloadID())
 	require.NoError(t, err)
 
@@ -88,9 +87,7 @@ func TestIntegerOverDecimal256DivisionBinding(t *testing.T) {
 		{"uint64", types.T_uint64, 54},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bound, err := GetFunctionByName(
-				context.Background(), "/", []types.Type{tc.left.ToType(), divisor})
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, context.Background(), "/", []types.Type{tc.left.ToType(), divisor})
 			require.Equal(t,
 				types.New(types.T_decimal256, tc.precision, 4), bound.GetReturnType())
 			targets, cast := bound.ShouldDoImplicitTypeCast()
@@ -111,9 +108,7 @@ func TestIntegerOverDecimal256DivisionBindingControls(t *testing.T) {
 		for _, right := range []types.Type{
 			types.T_int64.ToType(), types.T_uint8.ToType(),
 		} {
-			bound, err := GetFunctionByName(
-				context.Background(), "/", []types.Type{divisor, right})
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, context.Background(), "/", []types.Type{divisor, right})
 			require.Equal(t, types.T_decimal256, bound.GetReturnType().Oid)
 			targets, cast := bound.ShouldDoImplicitTypeCast()
 			require.True(t, cast)
@@ -123,9 +118,8 @@ func TestIntegerOverDecimal256DivisionBindingControls(t *testing.T) {
 	})
 
 	t.Run("integer over decimal128 stays on the decimal128 cast", func(t *testing.T) {
-		bound, err := GetFunctionByName(context.Background(), "/", []types.Type{
+		bound := mustResolveFunction(t, context.Background(), "/", []types.Type{
 			types.T_int8.ToType(), types.New(types.T_decimal128, 38, 10)})
-		require.NoError(t, err)
 		require.Equal(t, types.T_decimal128, bound.GetReturnType().Oid)
 		targets, cast := bound.ShouldDoImplicitTypeCast()
 		require.True(t, cast)
@@ -138,30 +132,26 @@ func TestIntegerOverDecimal256DivisionBindingControls(t *testing.T) {
 			types.T_int64.ToType(), types.T_int64.ToType()})
 		require.NoError(t, err)
 		require.Equal(t, types.T_float64, bound.GetReturnType().Oid)
-		_, err = GetFunctionByName(context.Background(), "/", []types.Type{
+		mustResolveFunction(t, context.Background(), "/", []types.Type{
 			types.T_uint32.ToType(), types.T_int64.ToType()})
-		require.NoError(t, err)
 	})
 
 	t.Run("float over decimal256 still falls back to double", func(t *testing.T) {
-		bound, err := GetFunctionByName(context.Background(), "/", []types.Type{
+		bound := mustResolveFunction(t, context.Background(), "/", []types.Type{
 			types.T_float64.ToType(), divisor})
-		require.NoError(t, err)
 		require.Equal(t, types.T_float64, bound.GetReturnType().Oid)
 	})
 
 	t.Run("decimal256 over decimal256 keeps the same-type cell", func(t *testing.T) {
-		_, err := GetFunctionByName(context.Background(), "/", []types.Type{
+		mustResolveFunction(t, context.Background(), "/", []types.Type{
 			divisor, types.T_decimal256.ToType()})
-		require.NoError(t, err)
 	})
 
 	t.Run("bool dividend binds through the same shared row", func(t *testing.T) {
 		// TRUE/FALSE carry the exact one-digit 0/1 span: the derivation
 		// mirrors the int8 cell with BOOL's one digit in place of INT8's.
-		bound, err := GetFunctionByName(context.Background(), "/", []types.Type{
+		bound := mustResolveFunction(t, context.Background(), "/", []types.Type{
 			types.T_bool.ToType(), divisor})
-		require.NoError(t, err)
 		require.Equal(t,
 			types.New(types.T_decimal256, 35, 4), bound.GetReturnType())
 		targets, cast := bound.ShouldDoImplicitTypeCast()
@@ -176,9 +166,8 @@ func TestIntegerOverDecimal256DivisionBindingControls(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, types.T_uint64, bound.GetReturnType().Oid)
 
-		_, err = GetFunctionByName(context.Background(), "div", []types.Type{
+		mustResolveFunction(t, context.Background(), "div", []types.Type{
 			divisor, types.T_uint32.ToType()})
-		require.NoError(t, err)
 	})
 }
 
@@ -399,9 +388,7 @@ func TestIntegerOverDecimal256DivisionResolver(t *testing.T) {
 		{"uint64", types.T_uint64.ToType(), 54},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bound, err := GetFunctionByName(
-				context.Background(), "/", []types.Type{tc.left, divisor})
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, context.Background(), "/", []types.Type{tc.left, divisor})
 
 			// The prepared-statement numeric resolver delegates operand casting
 			// to the same owner as the binder: identical implicit-cast targets,

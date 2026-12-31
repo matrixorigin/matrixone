@@ -24,6 +24,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,20 +42,15 @@ func TestReview6095DoubleCloneViewStarCaptureConsumer(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rootCtx, rootCancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rootCancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		setupDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		setupDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer setupDB.Close()
-		_, err = setupDB.ExecContext(rootCtx, "create database if not exists r6095_view_db")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rootCtx, setupDB, "create database if not exists r6095_view_db")
 		// Bounded, error-surfacing cleanup right after the database exists;
 		// setup uses the pooled handle, scenarios below keep isolated conns.
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_view_db")
-		_, err = setupDB.ExecContext(rootCtx, "create table r6095_view_db.vbt (a int, b int)")
-		require.NoError(t, err)
-		_, err = setupDB.ExecContext(rootCtx, "insert into r6095_view_db.vbt values (1, 10), (2, 5)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rootCtx, setupDB, "create table r6095_view_db.vbt (a int, b int)")
+		testutils.RequireExec(t, rootCtx, setupDB, "insert into r6095_view_db.vbt values (1, 10), (2, 5)")
 
 		dsn := func() string {
 			return fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_view_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port)
@@ -77,11 +73,9 @@ func TestReview6095DoubleCloneViewStarCaptureConsumer(t *testing.T) {
 		}
 		rowSet := func(t *testing.T, name, stmt string, cols int) [][]string {
 			t.Helper()
-			pdb, pdbErr := sql.Open("mysql", dsn())
-			require.NoError(t, pdbErr)
+			pdb := testutils.OpenMySQL(t, dsn())
 			defer pdb.Close()
-			pconn, pconnErr := pdb.Conn(rootCtx)
-			require.NoError(t, pconnErr)
+			pconn := testutils.RequireConn(t, rootCtx, pdb)
 			defer pconn.Close()
 			pctx, pcancel := context.WithTimeout(rootCtx, 20*time.Second)
 			defer pcancel()

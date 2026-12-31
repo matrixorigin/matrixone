@@ -26,18 +26,17 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIssue26232ViewDefaultAndCTASContracts(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		// The CTAS follow-up can run on either CN of the shared cluster.
 		// Admit persisted expressions on both owners for this test only.
 		for i := range 2 {
-			peer, peerErr := c.GetCNService(i)
-			require.NoError(t, peerErr)
+			peer := testutils.RequireCN(t, c, i)
 			serviceRuntime := moruntime.ServiceRuntime(peer.GetServiceConfig().CN.UUID)
 			oldProtocol, hadProtocol := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
 			oldReadFloor, hadReadFloor := serviceRuntime.GetGlobalVariables(moruntime.PersistedExpressionProtocolFloor)
@@ -58,12 +57,11 @@ func TestIssue26232ViewDefaultAndCTASContracts(t *testing.T) {
 			}()
 		}
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		dbConn, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		dbConn := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer dbConn.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		execSQLRequire(t, ctx, dbConn, "set role moadmin")
+		testutils.RequireExec(t, ctx, dbConn, "set role moadmin")
 
 		const db = "issue_26232"
 		for _, stmt := range []string{
@@ -120,7 +118,7 @@ func TestIssue26232ViewDefaultAndCTASContracts(t *testing.T) {
 				"date_expr, datetime_expr, timestamp_expr, time_expr, year_expr, nullable_int_expr, " +
 				"nullable_varchar_expr, priority, flags from " + db + ".v_source_t",
 		} {
-			execSQLRequire(t, ctx, dbConn, stmt)
+			testutils.RequireExec(t, ctx, dbConn, stmt)
 		}
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -249,7 +247,7 @@ func TestIssue26232ViewDefaultAndCTASContracts(t *testing.T) {
 		require.Contains(t, strings.ToLower(createTableSQL), "`nullable_expr` uuid default (uuid())")
 		require.Contains(t, strings.ToLower(createTableSQL), "`expr_col` uuid not null default (uuid())")
 
-		execSQLRequire(t, ctx, dbConn, "insert into "+db+".ctas_view"+
+		testutils.RequireExec(t, ctx, dbConn, "insert into "+db+".ctas_view"+
 			"(id,date_col,datetime_col,timestamp_col) values "+
 			"(2,'2025-02-03','2025-02-03 04:05:06','2025-02-03 04:05:06')")
 		for _, insertSQL := range []string{

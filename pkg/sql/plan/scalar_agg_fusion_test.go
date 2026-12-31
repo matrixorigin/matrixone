@@ -37,8 +37,7 @@ func TestConditionalScalarCountReport(t *testing.T) {
 		{"different aggregate", "s.s_nationkey >= 2", "count(distinct x.l_orderkey)", "y.s_nationkey <= 7", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, fmt.Sprintf(report, tc.first, tc.measure, tc.second))
-			require.NoError(t, err)
+			p := mustPlanSQL(t, fmt.Sprintf(report, tc.first, tc.measure, tc.second))
 			for _, table := range []string{"lineitem", "supplier"} {
 				require.Equal(t, tc.scans, countReachableTableScans(p.GetQuery(), table))
 			}
@@ -84,8 +83,7 @@ func TestFuseScalarAggregatesPlan(t *testing.T) {
 		 (select sum(l_extendedprice) s from lineitem) b on a.c = b.s`, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			require.Equal(t, tc.scans, countReachableTableScans(p.GetQuery(), "lineitem"))
 		})
 	}

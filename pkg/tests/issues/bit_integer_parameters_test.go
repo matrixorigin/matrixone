@@ -26,6 +26,7 @@ import (
 	mysqlDriver "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,8 +34,7 @@ import (
 // is needed to observe the real SQL EXECUTE and COM_STMT source boundaries.
 func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 	runIssue25408Phase(t, "binary source transitions", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		stmt, err := conn.PrepareContext(ctx, `select hex(?),hex(char(?)),make_set(?,"a","b","c"),export_set(?,"Y","N","",4)`) //nolint:sqlclosecheck // stmt closed via outer defer; not tracked across t.Run subtest closures
 		require.NoError(t, err)
@@ -71,10 +71,9 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "CHAR source rounding domain", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, "prepare char_rounding from 'select hex(char(?))'")
+		_, err := conn.ExecContext(ctx, "prepare char_rounding from 'select hex(char(?))'")
 		require.NoError(t, err)
 		defer deallocateIssue25408(t, ctx, conn, "char_rounding")
 		for _, tc := range []struct{ source, want string }{
@@ -88,8 +87,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 			require.NoError(t, conn.QueryRowContext(ctx, "execute char_rounding using @char_rounding").Scan(&got))
 			require.Equal(t, tc.want, got, tc.source)
 		}
-		binary, err := conn.PrepareContext(ctx, "select hex(char(?))")
-		require.NoError(t, err)
+		binary := testutils.RequirePrepare(t, ctx, conn, "select hex(char(?))")
 		defer binary.Close()
 		for _, tc := range []struct {
 			value any
@@ -101,11 +99,9 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "SQL execute decimal and selector", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, `prepare bit_parameter_source from 'select export_set(if(true,?,cast("18446744073709551615" as unsigned)),"Y","N","",4)'`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `prepare bit_parameter_source from 'select export_set(if(true,?,cast("18446744073709551615" as unsigned)),"Y","N","",4)'`)
 		defer deallocateIssue25408(t, ctx, conn, "bit_parameter_source")
 		for _, tc := range []struct {
 			source, want string
@@ -120,10 +116,9 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 			{"true", "YNNN", false},
 		} {
 			runIssue25408Subtest(t, tc.source, func(t *testing.T) {
-				_, err := conn.ExecContext(ctx, "set @bit_parameter_value="+tc.source)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "set @bit_parameter_value="+tc.source)
 				var got string
-				err = conn.QueryRowContext(ctx, "execute bit_parameter_source using @bit_parameter_value").Scan(&got)
+				err := conn.QueryRowContext(ctx, "execute bit_parameter_source using @bit_parameter_value").Scan(&got)
 				if tc.wantErr {
 					requireIssue25408MySQLError(t, err, moerr.ER_DATA_OUT_OF_RANGE)
 					return
@@ -134,10 +129,9 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "SQL execute HEX numeric selector", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, `prepare hex_numeric_selector from 'select hex(if(true,?,2.5e0))'`)
+		_, err := conn.ExecContext(ctx, `prepare hex_numeric_selector from 'select hex(if(true,?,2.5e0))'`)
 		require.NoError(t, err)
 		defer deallocateIssue25408(t, ctx, conn, "hex_numeric_selector")
 		for _, tc := range []struct {
@@ -155,8 +149,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 			require.NoError(t, conn.QueryRowContext(ctx, "execute hex_numeric_selector using @hex_selector_value").Scan(&got))
 			require.Equal(t, tc.want, got)
 		}
-		_, err = conn.ExecContext(ctx, "deallocate prepare hex_numeric_selector")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "deallocate prepare hex_numeric_selector")
 		_, err = conn.ExecContext(ctx, `prepare hex_numeric_selector from 'select hex(if(true,?,"peer"))'`)
 		require.NoError(t, err)
 		for _, tc := range []struct {
@@ -172,12 +165,9 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 			require.NoError(t, conn.QueryRowContext(ctx, "execute hex_numeric_selector using @hex_selector_value").Scan(&got))
 			require.Equal(t, tc.want, got)
 		}
-		_, err = conn.ExecContext(ctx, "deallocate prepare hex_numeric_selector")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, `prepare hex_numeric_selector from 'select hex(if(true,if(true,?,2.5e0),"peer"))'`)
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "set @hex_selector_value=1.5e0")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "deallocate prepare hex_numeric_selector")
+		testutils.RequireExec(t, ctx, conn, `prepare hex_numeric_selector from 'select hex(if(true,if(true,?,2.5e0),"peer"))'`)
+		testutils.RequireExec(t, ctx, conn, "set @hex_selector_value=1.5e0")
 		var got string
 		require.NoError(t, conn.QueryRowContext(ctx, "execute hex_numeric_selector using @hex_selector_value").Scan(&got))
 		require.Equal(t, "312E35", got)
@@ -195,8 +185,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "IFNULL common value across prepared consumers", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		for _, tc := range []struct {
 			query, want string
@@ -230,24 +219,19 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "SQL EXECUTE IFNULL decimal common value", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, `prepare hex_ifnull_common from 'select hex(ifnull(?,1.5e0))'`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `prepare hex_ifnull_common from 'select hex(ifnull(?,1.5e0))'`)
 		defer deallocateIssue25408(t, ctx, conn, "hex_ifnull_common")
-		_, err = conn.ExecContext(ctx, `set @ifnull_value=cast(2.5 as decimal(20,1))`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `set @ifnull_value=cast(2.5 as decimal(20,1))`)
 		var got string
 		require.NoError(t, conn.QueryRowContext(ctx, "execute hex_ifnull_common using @ifnull_value").Scan(&got))
 		require.Equal(t, "2", got)
 	})
 	runIssue25408Phase(t, "SQL EXECUTE IFNULL subquery common value", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, `set @ifnull_subquery_value=cast(2.5 as decimal(20,1))`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `set @ifnull_subquery_value=cast(2.5 as decimal(20,1))`)
 		for _, tc := range []struct {
 			name, query, want string
 		}{
@@ -256,8 +240,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 			{"export_set", `select export_set(ifnull((select ? from issue_25408_pagination.page order by id limit 1),1.5e0),"Y","N","",4)`, "NYNN"},
 		} {
 			runIssue25408Subtest(t, tc.name, func(t *testing.T) {
-				_, err := conn.ExecContext(ctx, "prepare ifnull_subquery from '"+tc.query+"'")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "prepare ifnull_subquery from '"+tc.query+"'")
 				defer deallocateIssue25408(t, ctx, conn, "ifnull_subquery")
 				var got string
 				require.NoError(t, conn.QueryRowContext(ctx, "execute ifnull_subquery using @ifnull_subquery_value").Scan(&got))
@@ -266,11 +249,9 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "SQL EXECUTE aggregate source domain", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, `set @aggregate_value=1.5e0`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `set @aggregate_value=1.5e0`)
 		for _, tc := range []struct {
 			query, want, wantText, wantSigned string
 		}{
@@ -280,31 +261,25 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 			{`select export_set((select min(?) from issue_25408_pagination.page),"Y","N","",4)`, "NYNN", "YNNN", "NYYY"},
 		} {
 			runIssue25408Subtest(t, tc.query, func(t *testing.T) {
-				_, err := conn.ExecContext(ctx, "prepare aggregate_source from '"+tc.query+"'")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "prepare aggregate_source from '"+tc.query+"'")
 				defer deallocateIssue25408(t, ctx, conn, "aggregate_source")
 				var got string
 				require.NoError(t, conn.QueryRowContext(ctx, "execute aggregate_source using @aggregate_value").Scan(&got))
 				require.Equal(t, tc.want, got)
-				_, err = conn.ExecContext(ctx, `set @aggregate_value="1.5"`)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, `set @aggregate_value="1.5"`)
 				require.NoError(t, conn.QueryRowContext(ctx, "execute aggregate_source using @aggregate_value").Scan(&got))
 				require.Equal(t, tc.wantText, got)
-				_, err = conn.ExecContext(ctx, `set @aggregate_value=-2`)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, `set @aggregate_value=-2`)
 				require.NoError(t, conn.QueryRowContext(ctx, "execute aggregate_source using @aggregate_value").Scan(&got))
 				require.Equal(t, tc.wantSigned, got)
-				_, err = conn.ExecContext(ctx, `set @aggregate_value=cast(9223372036854775808 as decimal(20,0))`)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, `set @aggregate_value=cast(9223372036854775808 as decimal(20,0))`)
 				requireIssue25408MySQLError(t, conn.QueryRowContext(ctx, "execute aggregate_source using @aggregate_value").Scan(&got), moerr.ER_DATA_OUT_OF_RANGE)
-				_, err = conn.ExecContext(ctx, `set @aggregate_value=1.5e0`)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, `set @aggregate_value=1.5e0`)
 			})
 		}
 	})
 	runIssue25408Phase(t, "derived selector preserves common result", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		for _, tc := range []struct {
 			name, direct, prepared string
@@ -318,11 +293,9 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 				var direct string
 				require.NoError(t, conn.QueryRowContext(ctx, tc.direct).Scan(&direct))
 				require.Equal(t, "2", direct)
-				_, err := conn.ExecContext(ctx, "prepare derived_selector from '"+tc.prepared+"'")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "prepare derived_selector from '"+tc.prepared+"'")
 				defer deallocateIssue25408(t, ctx, conn, "derived_selector")
-				_, err = conn.ExecContext(ctx, "set @selector_a=2.5,@selector_b=1.5e0")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "set @selector_a=2.5,@selector_b=1.5e0")
 				var got string
 				require.NoError(t, conn.QueryRowContext(ctx,
 					"execute derived_selector using @selector_a,@selector_b").Scan(&got))
@@ -331,8 +304,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "projected explicit cast keeps numeric producer domain", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		for _, tc := range []struct {
 			name, sql, prepared, want string
@@ -346,16 +318,13 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 				var direct string
 				require.NoError(t, conn.QueryRowContext(ctx, tc.sql).Scan(&direct))
 				require.Equal(t, tc.want, direct)
-				_, err := conn.ExecContext(ctx, "prepare projected_cast from '"+tc.prepared+"'")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "prepare projected_cast from '"+tc.prepared+"'")
 				defer deallocateIssue25408(t, ctx, conn, "projected_cast")
-				_, err = conn.ExecContext(ctx, "set @cast_source=1.5e0")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "set @cast_source=1.5e0")
 				var got string
 				require.NoError(t, conn.QueryRowContext(ctx, "execute projected_cast using @cast_source").Scan(&got))
 				require.Equal(t, direct, got)
-				stmt, err := conn.PrepareContext(ctx, tc.prepared)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, tc.prepared)
 				defer stmt.Close()
 				for _, source := range []any{float64(1.5), "1.5"} {
 					require.NoError(t, stmt.QueryRowContext(ctx, source).Scan(&got))
@@ -365,47 +334,40 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "direct explicit cast keeps consumer truncation", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		var direct string
 		require.NoError(t, conn.QueryRowContext(ctx, `select hex(cast(1.5e0 as double))`).Scan(&direct))
 		require.Equal(t, "1", direct)
-		stmt, err := conn.PrepareContext(ctx, `select hex(cast(? as double))`)
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, conn, `select hex(cast(? as double))`)
 		defer stmt.Close()
 		var got string
 		require.NoError(t, stmt.QueryRowContext(ctx, float64(1.5)).Scan(&got))
 		require.Equal(t, direct, got)
 	})
 	runIssue25408Phase(t, "COM_STMT NULLIF numeric comparison stays a predicate", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		var direct string
 		require.NoError(t, conn.QueryRowContext(ctx,
 			`select make_set(nullif('abc',1.5),'a','b')`).Scan(&direct))
 		require.Empty(t, direct)
-		stmt, err := conn.PrepareContext(ctx, `select make_set(nullif(?,1.5),'a','b')`)
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, conn, `select make_set(nullif(?,1.5),'a','b')`)
 		defer stmt.Close()
 		var got string
 		require.NoError(t, stmt.QueryRowContext(ctx, "abc").Scan(&got))
 		require.Equal(t, direct, got)
-		_, err = conn.ExecContext(ctx, `prepare nullif_numeric from 'select make_set(nullif(?,1.5),"a","b")'`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `prepare nullif_numeric from 'select make_set(nullif(?,1.5),"a","b")'`)
 		defer deallocateIssue25408(t, ctx, conn, "nullif_numeric")
-		_, err = conn.ExecContext(ctx, `set @nullif_numeric="abc"`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `set @nullif_numeric="abc"`)
 		require.NoError(t, conn.QueryRowContext(ctx,
 			"execute nullif_numeric using @nullif_numeric").Scan(&got))
 		require.Equal(t, direct, got)
 	})
 	runIssue25408Phase(t, "NULLIF predicate remains outside integer source", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, `prepare nullif_source from 'select hex(nullif(?,?))'`)
+		_, err := conn.ExecContext(ctx, `prepare nullif_source from 'select hex(nullif(?,?))'`)
 		require.NoError(t, err)
 		defer deallocateIssue25408(t, ctx, conn, "nullif_source")
 		for _, tc := range []struct {
@@ -417,8 +379,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 			{`"1.5"`, `"1.5"`, sql.NullString{}},
 			{"null", `"1.5"`, sql.NullString{}},
 		} {
-			_, err = conn.ExecContext(ctx, "set @nullif_a="+tc.first+",@nullif_b="+tc.second)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @nullif_a="+tc.first+",@nullif_b="+tc.second)
 			var got sql.NullString
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"execute nullif_source using @nullif_a,@nullif_b").Scan(&got))
@@ -426,11 +387,9 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "COM_STMT NULLIF comparison source", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		stmt, err := conn.PrepareContext(ctx, `select hex(nullif(?,?))`)
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, conn, `select hex(nullif(?,?))`)
 		defer stmt.Close()
 		for _, tc := range []struct {
 			first, second any
@@ -447,10 +406,9 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "SQL EXECUTE aggregate signed range", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, `prepare signed_aggregate from 'select make_set((select max(?) from issue_25408_pagination.page),"a","b")'`)
+		_, err := conn.ExecContext(ctx, `prepare signed_aggregate from 'select make_set((select max(?) from issue_25408_pagination.page),"a","b")'`)
 		require.NoError(t, err)
 		defer deallocateIssue25408(t, ctx, conn, "signed_aggregate")
 		for _, tc := range []struct {
@@ -461,8 +419,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 			{"cast(9223372036854775808 as decimal(20,0))", "", true},
 			{"cast(18446744073709551615 as unsigned)", "a,b", false},
 		} {
-			_, err = conn.ExecContext(ctx, "set @signed_aggregate="+tc.source)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @signed_aggregate="+tc.source)
 			var got string
 			err = conn.QueryRowContext(ctx, "execute signed_aggregate using @signed_aggregate").Scan(&got)
 			if tc.wantErr {
@@ -474,29 +431,23 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "SQL EXECUTE IFNULL grouped subquery common value", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, `set @grouped_value=1.5e0`)
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, `prepare grouped_ifnull from 'select hex(char(ifnull((select ? from issue_25408_pagination.page group by 1 limit 1),1.5e0)))'`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `set @grouped_value=1.5e0`)
+		testutils.RequireExec(t, ctx, conn, `prepare grouped_ifnull from 'select hex(char(ifnull((select ? from issue_25408_pagination.page group by 1 limit 1),1.5e0)))'`)
 		defer deallocateIssue25408(t, ctx, conn, "grouped_ifnull")
 		var got string
 		require.NoError(t, conn.QueryRowContext(ctx, "execute grouped_ifnull using @grouped_value").Scan(&got))
 		require.Equal(t, "02", got)
-		_, err = conn.ExecContext(ctx, `set @grouped_value="1.5"`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `set @grouped_value="1.5"`)
 		require.NoError(t, conn.QueryRowContext(ctx, "execute grouped_ifnull using @grouped_value").Scan(&got))
 		require.Equal(t, "01", got)
-		_, err = conn.ExecContext(ctx, `set @grouped_value=-2`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `set @grouped_value=-2`)
 		require.NoError(t, conn.QueryRowContext(ctx, "execute grouped_ifnull using @grouped_value").Scan(&got))
 		require.Equal(t, "FFFFFFFE", got)
 	})
 	runIssue25408Phase(t, "COM_STMT numeric and text coalesce", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		for _, tc := range []struct {
 			query string
@@ -519,8 +470,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 			}{{"A", "41"}, {nil, "66616C6C6261636B"}}},
 		} {
 			runIssue25408Subtest(t, tc.query, func(t *testing.T) {
-				stmt, err := conn.PrepareContext(ctx, tc.query)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, tc.query)
 				defer stmt.Close()
 				for _, test := range tc.cases {
 					var got string
@@ -531,14 +481,11 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		}
 	})
 	runIssue25408Phase(t, "SQL execute binary coalesce", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, `prepare hex_binary_coalesce from 'select hex(coalesce(?, binary \'fallback\'))'`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `prepare hex_binary_coalesce from 'select hex(coalesce(?, binary \'fallback\'))'`)
 		defer deallocateIssue25408(t, ctx, conn, "hex_binary_coalesce")
-		_, err = conn.ExecContext(ctx, `set @hex_binary_value=binary 'A\0B'`)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, `set @hex_binary_value=binary 'A\0B'`)
 		var got string
 		require.NoError(t, conn.QueryRowContext(ctx, "execute hex_binary_coalesce using @hex_binary_value").Scan(&got))
 		require.Equal(t, "410042", got)
@@ -559,8 +506,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 			return wrapped, nil
 		})
 		defer mysqlDriver.DeregisterDialContext(network)
-		rawDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@%s(127.0.0.1:%d)/?interpolateParams=false", network, port))
-		require.NoError(t, err)
+		rawDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@%s(127.0.0.1:%d)/?interpolateParams=false", network, port))
 		defer rawDB.Close()
 		conn := issue25408Conn(t, ctx, rawDB)
 		defer conn.Close()
@@ -592,8 +538,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 				require.Equal(t, tc.want, got)
 			})
 		}
-		ifnullStmt, err := conn.PrepareContext(ctx, `select hex(ifnull(?,1.5e0))`)
-		require.NoError(t, err)
+		ifnullStmt := testutils.RequirePrepare(t, ctx, conn, `select hex(ifnull(?,1.5e0))`)
 		defer ifnullStmt.Close()
 		captured.rewriteNext(defines.MYSQL_TYPE_NEWDECIMAL, []byte{3, '2', '.', '5'})
 		var got string
@@ -601,9 +546,7 @@ func testBitIntegerPreparedParameters(t *testing.T, db *sql.DB, port int64) {
 		require.True(t, captured.wasRewritten())
 		require.Equal(t, "2", got)
 
-		aggregateStmt, err := conn.PrepareContext(ctx,
-			`select make_set((select max(?) from issue_25408_pagination.page),"a","b")`)
-		require.NoError(t, err)
+		aggregateStmt := testutils.RequirePrepare(t, ctx, conn, `select make_set((select max(?) from issue_25408_pagination.page),"a","b")`)
 		defer aggregateStmt.Close()
 		require.NoError(t, aggregateStmt.QueryRowContext(ctx, int64(-2)).Scan(&got))
 		require.Equal(t, "b", got)

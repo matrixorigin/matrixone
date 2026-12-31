@@ -91,24 +91,21 @@ func TestTablePrefixMetadataUpgrade(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		svc := cn.RawService().(cnservice.Service)
 		internal := svc.GetSQLExecutor()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		require.NoError(t, testutils.WaitSystemBootstrap(ctx, db))
 		const account = "table_prefix_upgrade"
 		defer cleanupSQLIntegration(t, cn, "drop account if exists "+account)
-		execSQLRequire(t, ctx, db, "create account "+account+" admin_name 'root' identified by '111'")
+		testutils.RequireExec(t, ctx, db, "create account "+account+" admin_name 'root' identified by '111'")
 		var accountID int32
 		require.NoError(t, db.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name=?", account).Scan(&accountID))
-		tenant, err := sql.Open("mysql", fmt.Sprintf(account+"#root#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		tenant := testutils.OpenMySQL(t, fmt.Sprintf(account+"#root#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		defer tenant.Close()
-		execSQLRequire(t, ctx, tenant, "create database prefix_upgrade")
-		execSQLRequire(t, ctx, tenant, "create table prefix_upgrade.demo_index_data (id int primary key, v int, key idx_v(v))")
+		testutils.RequireExec(t, ctx, tenant, "create database prefix_upgrade")
+		testutils.RequireExec(t, ctx, tenant, "create table prefix_upgrade.demo_index_data (id int primary key, v int, key idx_v(v))")
 		count := func() int {
 			t.Helper()
 			var n int
@@ -117,10 +114,10 @@ func TestTablePrefixMetadataUpgrade(t *testing.T) {
 		}
 		require.Equal(t, 1, count(), "new tenant uses corrected view")
 
-		execSQLRequire(t, ctx, tenant, "use prefix_upgrade")
-		execSQLRequire(t, ctx, tenant, "create table plain(id int)")
-		execSQLRequire(t, ctx, tenant, "create table x1mo2index3foo(id int)")
-		execSQLRequire(t, ctx, tenant, "create table __mo_indexx_data(id int)")
+		testutils.RequireExec(t, ctx, tenant, "use prefix_upgrade")
+		testutils.RequireExec(t, ctx, tenant, "create table plain(id int)")
+		testutils.RequireExec(t, ctx, tenant, "create table x1mo2index3foo(id int)")
+		testutils.RequireExec(t, ctx, tenant, "create table __mo_indexx_data(id int)")
 		names := func(statement string) []string {
 			t.Helper()
 			rows, err := tenant.QueryContext(ctx, statement)
@@ -161,10 +158,9 @@ func TestTablePrefixMetadataUpgrade(t *testing.T) {
 			"grant connect on account * to prefix_reader",
 			"grant select on table prefix_upgrade.demo_index_data to prefix_reader",
 		} {
-			execSQLRequire(t, ctx, tenant, statement)
+			testutils.RequireExec(t, ctx, tenant, statement)
 		}
-		restricted, err := sql.Open("mysql", fmt.Sprintf(account+"#prefix_user#prefix_reader:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		restricted := testutils.OpenMySQL(t, fmt.Sprintf(account+"#prefix_user#prefix_reader:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		defer restricted.Close()
 		restrictedNames := func(statement string) []string {
 			t.Helper()
@@ -281,13 +277,11 @@ func testReleasedTablesSnapshot(t *testing.T, cn embed.ServiceOperator, db *sql.
 		"drop snapshot if exists prefix_current_snap", "drop snapshot if exists prefix_release_snap",
 		"drop user if exists prefix_snapshot_user", "drop role if exists prefix_snapshot_role",
 		"drop database if exists prefix_snapshot_db")
-	admin, err := db.Conn(ctx)
-	require.NoError(t, err)
+	admin := testutils.RequireConn(t, ctx, db)
 	defer admin.Close()
 	exec := func(statement string) {
 		t.Helper()
-		_, err := admin.ExecContext(ctx, statement)
-		require.NoError(t, err, statement)
+		testutils.RequireExec(t, ctx, admin, statement)
 	}
 	for _, statement := range []string{
 		"create database prefix_snapshot_db",
@@ -307,8 +301,7 @@ func testReleasedTablesSnapshot(t *testing.T, cn embed.ServiceOperator, db *sql.
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		_, err := admin.ExecContext(cleanupCtx, "alter table prefix_snapshot_db.renamed_index rename to "+sqlquote.Ident(child))
-		require.NoError(t, err)
+		testutils.RequireExec(t, cleanupCtx, admin, "alter table prefix_snapshot_db.renamed_index rename to "+sqlquote.Ident(child))
 	}()
 	replace := func(ctx context.Context, ddl string) error {
 		return internal.ExecTxn(ctx, func(tx executor.TxnExecutor) error {
@@ -333,8 +326,7 @@ func testReleasedTablesSnapshot(t *testing.T, cn embed.ServiceOperator, db *sql.
 	exec("create snapshot prefix_release_snap for account")
 	require.NoError(t, replace(ctx, sysview.InformationSchemaTablesCurrentDDL))
 	exec("create snapshot prefix_current_snap for account")
-	reader, err := sql.Open("mysql", fmt.Sprintf("sys#prefix_snapshot_user#prefix_snapshot_role:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
+	reader := testutils.OpenMySQL(t, fmt.Sprintf("sys#prefix_snapshot_user#prefix_snapshot_role:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	defer reader.Close()
 	for _, query := range []string{
 		"select table_name from information_schema.tables {snapshot='prefix_release_snap'} where table_schema='prefix_snapshot_db' and table_name in ('renamed_index','docs')",

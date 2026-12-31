@@ -55,8 +55,7 @@ func TestAlterTableAlgorithmLock(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.TODO(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.TODO(), tc.sql)
 
 			alter, ok := stmt.(*tree.AlterTable)
 			require.True(t, ok, "expected AlterTable, got %T", stmt)
@@ -83,8 +82,7 @@ func TestAlterTableAlgorithmLock(t *testing.T) {
 
 func TestAlterTableAlgorithmFormatter(t *testing.T) {
 	sql := "ALTER TABLE t ALGORITHM=INPLACE, LOCK=NONE, ADD COLUMN c INT"
-	stmt, err := ParseOne(context.TODO(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.TODO(), sql)
 
 	formatted := tree.StringWithOpts(stmt, dialect.MYSQL,
 		tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())

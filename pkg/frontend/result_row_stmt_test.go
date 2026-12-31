@@ -233,7 +233,7 @@ func TestPreparedCursorCommitFailureDoesNotAdvertiseCursor(t *testing.T) {
 	defer ctrl.Finish()
 
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	writer := &cursorMetadataProtocolWriter{}
 	resper := NewMysqlResp(writer)
@@ -424,7 +424,7 @@ func BenchmarkGetSelectColumns(b *testing.B) {
 func TestODKUCommitFailureDoesNotPublishSessionOrOK(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}, responses: make([]*Response, 0, 1)}
 	resper := NewMysqlResp(writer)

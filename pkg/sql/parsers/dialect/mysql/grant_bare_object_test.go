@@ -30,10 +30,8 @@ import (
 // reparse.
 func parseGrantBare(t *testing.T, bareSQL, explicitSQL string) *tree.Grant {
 	t.Helper()
-	bare, err := ParseOne(context.Background(), bareSQL, 1)
-	require.NoError(t, err, bareSQL)
-	explicit, err := ParseOne(context.Background(), explicitSQL, 1)
-	require.NoError(t, err, explicitSQL)
+	bare := mustParseStatement(t, context.Background(), bareSQL)
+	explicit := mustParseStatement(t, context.Background(), explicitSQL)
 
 	bareGrant, ok := bare.(*tree.Grant)
 	require.True(t, ok, bareSQL)
@@ -43,8 +41,7 @@ func parseGrantBare(t *testing.T, bareSQL, explicitSQL string) *tree.Grant {
 	require.Equal(t, explicit, bare, bareSQL)
 	bareFormatted := tree.String(bare, dialect.MYSQL)
 	require.Equal(t, tree.String(explicit, dialect.MYSQL), bareFormatted, bareSQL)
-	reparsed, err := ParseOne(context.Background(), bareFormatted, 1)
-	require.NoError(t, err, bareFormatted)
+	reparsed := mustParseStatement(t, context.Background(), bareFormatted)
 	require.Equal(t, bare, reparsed, bareFormatted)
 	return bareGrant
 }
@@ -107,10 +104,8 @@ func TestRevokeBareObjectLevelsMatchExplicit(t *testing.T) {
 	}
 	for _, pair := range pairs {
 		t.Run(pair.bareSQL, func(t *testing.T) {
-			bare, err := ParseOne(context.Background(), pair.bareSQL, 1)
-			require.NoError(t, err, pair.bareSQL)
-			explicit, err := ParseOne(context.Background(), pair.explicitSQL, 1)
-			require.NoError(t, err, pair.explicitSQL)
+			bare := mustParseStatement(t, context.Background(), pair.bareSQL)
+			explicit := mustParseStatement(t, context.Background(), pair.explicitSQL)
 
 			bareRevoke, ok := bare.(*tree.Revoke)
 			require.True(t, ok, pair.bareSQL)
@@ -120,14 +115,12 @@ func TestRevokeBareObjectLevelsMatchExplicit(t *testing.T) {
 			require.Equal(t, explicit, bare, pair.bareSQL)
 			bareFormatted := tree.String(bare, dialect.MYSQL)
 			require.Equal(t, tree.String(explicit, dialect.MYSQL), bareFormatted, pair.bareSQL)
-			reparsed, err := ParseOne(context.Background(), bareFormatted, 1)
-			require.NoError(t, err, bareFormatted)
+			reparsed := mustParseStatement(t, context.Background(), bareFormatted)
 			require.Equal(t, bare, reparsed, bareFormatted)
 		})
 	}
 
-	ifExists, err := ParseOne(context.Background(), "revoke if exists select on db.* from r1", 1)
-	require.NoError(t, err)
+	ifExists := mustParseStatement(t, context.Background(), "revoke if exists select on db.* from r1")
 	revoke, ok := ifExists.(*tree.Revoke)
 	require.True(t, ok)
 	require.True(t, revoke.RevokePrivilege.IfExists)
@@ -147,10 +140,8 @@ func TestGrantBareQuotedIdentifiers(t *testing.T) {
 	// pre-existing tree formatter drops the required backticks when replaying
 	// such names (formatter behavior outside this batch's scope, identical
 	// for both spellings).
-	bare, err := ParseOne(context.Background(), "grant select on `my db`.`my tbl` to r1", 1)
-	require.NoError(t, err)
-	explicit, err := ParseOne(context.Background(), "grant select on table `my db`.`my tbl` to r1", 1)
-	require.NoError(t, err)
+	bare := mustParseStatement(t, context.Background(), "grant select on `my db`.`my tbl` to r1")
+	explicit := mustParseStatement(t, context.Background(), "grant select on table `my db`.`my tbl` to r1")
 	bareGrant, ok := bare.(*tree.Grant)
 	require.True(t, ok)
 	require.Equal(t, tree.GrantTypePrivilege, bareGrant.Typ)
@@ -163,8 +154,7 @@ func TestGrantBareQuotedIdentifiers(t *testing.T) {
 
 func TestGrantBarePreservesOtherBranches(t *testing.T) {
 	t.Run("role grant with admin option unchanged", func(t *testing.T) {
-		stmt, err := ParseOne(context.Background(), "grant r1 to u1 with admin option", 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), "grant r1 to u1 with admin option")
 		grant, ok := stmt.(*tree.Grant)
 		require.True(t, ok)
 		require.Equal(t, tree.GrantTypeRole, grant.Typ)
@@ -172,8 +162,7 @@ func TestGrantBarePreservesOtherBranches(t *testing.T) {
 	})
 
 	t.Run("proxy grant unchanged", func(t *testing.T) {
-		stmt, err := ParseOne(context.Background(), "grant proxy on 'p'@'%' to 'u1'@'%'", 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), "grant proxy on 'p'@'%' to 'u1'@'%'")
 		grant, ok := stmt.(*tree.Grant)
 		require.True(t, ok)
 		require.Equal(t, tree.GrantTypeProxy, grant.Typ)
@@ -190,8 +179,7 @@ func TestGrantBarePreservesOtherBranches(t *testing.T) {
 			{"grant select on procedure db.p to r1", tree.OBJECT_TYPE_PROCEDURE},
 			{"grant select on view db.v to r1", tree.OBJECT_TYPE_VIEW},
 		} {
-			stmt, err := ParseOne(context.Background(), tc.sql, 1)
-			require.NoError(t, err, tc.sql)
+			stmt := mustParseStatement(t, context.Background(), tc.sql)
 			grant, ok := stmt.(*tree.Grant)
 			require.True(t, ok, tc.sql)
 			require.Equal(t, tree.GrantTypePrivilege, grant.Typ, tc.sql)
@@ -200,8 +188,7 @@ func TestGrantBarePreservesOtherBranches(t *testing.T) {
 	})
 
 	t.Run("revoke role unchanged", func(t *testing.T) {
-		stmt, err := ParseOne(context.Background(), "revoke r1 from u1", 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), "revoke r1 from u1")
 		revoke, ok := stmt.(*tree.Revoke)
 		require.True(t, ok)
 		require.Equal(t, tree.RevokeTypeRole, revoke.Typ)

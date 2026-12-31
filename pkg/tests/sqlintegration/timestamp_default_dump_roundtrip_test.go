@@ -31,24 +31,22 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
 func TestTimestampDefaultDumpRoundtrip(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		const schema = "timestamp_default_dump_contract"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 		func() {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
-			_, err := db.ExecContext(ctx, "create database "+schema)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, db, "create database "+schema)
 		}()
 		run := func(name string, scenario func(*testing.T, context.Context, *sql.Conn)) {
 			t.Run(name, func(t *testing.T) {
@@ -57,8 +55,7 @@ func TestTimestampDefaultDumpRoundtrip(t *testing.T) {
 						"use " + schema,
 						"set sql_mode=DEFAULT,time_zone='+00:00',lc_time_names='en_US',timestamp=0,div_precision_increment=4,explicit_defaults_for_timestamp=1",
 					} {
-						_, err := conn.ExecContext(ctx, query)
-						require.NoError(t, err, query)
+						testutils.RequireExec(t, ctx, conn, query)
 					}
 					scenario(t, ctx, conn)
 				})
@@ -328,8 +325,7 @@ func withTimestampDefaultScenarioSession(t *testing.T, db *sql.DB, scenario func
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	defer conn.Close()
 	scenario(ctx, conn)
 }
@@ -353,8 +349,7 @@ func TestTimestampDefaultScenarioSessionDeadlines(t *testing.T) {
 					}
 				})
 				withTimestampDefaultScenarioSession(t, db, func(ctx context.Context, conn *sql.Conn) {
-					_, err := conn.ExecContext(ctx, "second")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "second")
 					require.NoError(t, ctx.Err())
 				})
 				require.NoError(t, mock.ExpectationsWereMet())

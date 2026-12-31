@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"testing"
@@ -27,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,14 +35,12 @@ func TestIssue26068DataBranchDatabaseIdentityLifecycle(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		dsn := fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?multiStatements=true",
 			cn.GetServiceConfig().CN.Frontend.Port,
 		)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 		db.SetMaxOpenConns(4)
 
@@ -66,12 +64,12 @@ func TestIssue26068DataBranchDatabaseIdentityLifecycle(t *testing.T) {
 			cleanup(cleanupCtx)
 		}()
 
-		execSQLRequire(t, ctx, db, "create database `"+sourceDB+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+sourceDB+"`")
 
 		t.Run("marker is statement scoped", func(t *testing.T) {
 			// Both statements must share one COM_QUERY. Separate Exec calls would
 			// not exercise reuse of the frontend ExecCtx statement wrapper.
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"data branch create database `"+branchDB+"` from `"+sourceDB+"`; "+
 					"create database `"+ordinaryDB+"`")
 
@@ -89,9 +87,9 @@ func TestIssue26068DataBranchDatabaseIdentityLifecycle(t *testing.T) {
 		})
 
 		t.Run("snapshot restore preserves marker", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create snapshot "+branchSnapshot+" for database `"+branchDB+"`")
-			execSQLRequire(t, ctx, db, "drop database `"+branchDB+"`")
-			execSQLRequire(t, ctx, db, "restore database `"+branchDB+"` {snapshot=\""+branchSnapshot+"\"}")
+			testutils.RequireExec(t, ctx, db, "create snapshot "+branchSnapshot+" for database `"+branchDB+"`")
+			testutils.RequireExec(t, ctx, db, "drop database `"+branchDB+"`")
+			testutils.RequireExec(t, ctx, db, "restore database `"+branchDB+"` {snapshot=\""+branchSnapshot+"\"}")
 
 			var databaseType string
 			require.NoError(t, db.QueryRowContext(ctx,
@@ -100,31 +98,26 @@ func TestIssue26068DataBranchDatabaseIdentityLifecycle(t *testing.T) {
 			).Scan(&databaseType))
 			require.Equal(t, "data-branch", databaseType)
 
-			execSQLRequire(t, ctx, db, "data branch delete database `"+branchDB+"`")
+			testutils.RequireExec(t, ctx, db, "data branch delete database `"+branchDB+"`")
 		})
 
 		t.Run("delete validates after exclusive database lock", func(t *testing.T) {
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"data branch create database `"+lockedDB+"` from `"+sourceDB+"`")
 
-			creator, err := db.Conn(ctx)
-			require.NoError(t, err)
+			creator := testutils.RequireConn(t, ctx, db)
 			defer creator.Close()
-			deleter, err := db.Conn(ctx)
-			require.NoError(t, err)
+			deleter := testutils.RequireConn(t, ctx, db)
 			defer deleter.Close()
 
-			_, err = creator.ExecContext(ctx, "begin")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, creator, "begin")
 			creatorOpen := true
 			defer func() {
 				if creatorOpen {
 					_, _ = creator.ExecContext(context.Background(), "rollback")
 				}
 			}()
-			_, err = creator.ExecContext(ctx,
-				"create table `"+lockedDB+"`.local_t(id int primary key)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, creator, "create table `"+lockedDB+"`.local_t(id int primary key)")
 
 			var creatorConnectionID uint32
 			require.NoError(t, creator.QueryRowContext(ctx,
@@ -170,8 +163,7 @@ func TestIssue26068DataBranchDatabaseIdentityLifecycle(t *testing.T) {
 			default:
 			}
 
-			_, err = creator.ExecContext(ctx, "commit")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, creator, "commit")
 			creatorOpen = false
 
 			select {

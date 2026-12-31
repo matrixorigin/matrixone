@@ -17,8 +17,6 @@ package mysql
 import (
 	"context"
 	"testing"
-
-	"github.com/stretchr/testify/require"
 )
 
 // This deliberately uses only pre-feature parser APIs so the identical test
@@ -29,7 +27,6 @@ func TestDMLReturningBaseRegression(t *testing.T) {
 		"update t set a = 2 returning a",
 		"delete from t returning a",
 	} {
-		_, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		mustParseStatement(t, context.Background(), sql)
 	}
 }

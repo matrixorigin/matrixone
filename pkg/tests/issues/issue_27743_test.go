@@ -16,13 +16,13 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,20 +31,17 @@ func TestIssue27743SpecialUserSeesCrossCNDDL(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
-		ddlCN, err := c.GetCNService(0)
-		require.NoError(t, err)
-		readCN, err := c.GetCNService(1)
-		require.NoError(t, err)
+		ddlCN := testutils.RequireCN(t, c, 0)
+		readCN := testutils.RequireCN(t, c, 1)
 		ddlPort := ddlCN.GetServiceConfig().CN.Frontend.Port
 		readPort := readCN.GetServiceConfig().CN.Frontend.Port
 		require.NotEqual(t, ddlPort, readPort,
 			"DDL and the fresh read must use distinct CNs")
 
-		ddlDB, err := sql.Open("mysql", fmt.Sprintf(
+		ddlDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/", ddlPort))
-		require.NoError(t, err)
 		defer ddlDB.Close()
-		execSQLRequire(t, ctx, ddlDB, "set role moadmin")
+		testutils.RequireExec(t, ctx, ddlDB, "set role moadmin")
 
 		const database = "issue_27743_cross_cn_ddl"
 		defer func() {
@@ -52,18 +49,17 @@ func TestIssue27743SpecialUserSeesCrossCNDDL(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, ddlDB, "drop database if exists `"+database+"`")
 		}()
-		execSQLRequire(t, ctx, ddlDB, "drop database if exists `"+database+"`")
-		execSQLRequire(t, ctx, ddlDB, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, ddlDB, "drop database if exists `"+database+"`")
+		testutils.RequireExec(t, ctx, ddlDB, "create database `"+database+"`")
 
 		// Reproduce #27743: the CREATE response returns on CN-A before a new
 		// sys:dump connection starts on CN-B. Do not add SYNCCOMMIT, sleeps,
 		// polling, or retries around the first read.
-		execSQLRequire(t, ctx, ddlDB,
+		testutils.RequireExec(t, ctx, ddlDB,
 			"create table `"+database+"`.`created_on_cn_a` (id int primary key)")
 
-		readDB, err := sql.Open("mysql", fmt.Sprintf(
+		readDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/%s", readPort, database))
-		require.NoError(t, err)
 		readDB.SetMaxIdleConns(0)
 		defer readDB.Close()
 

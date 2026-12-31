@@ -32,7 +32,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/prashantv/gostub"
 	"github.com/smartystreets/goconvey/convey"
 	"github.com/stretchr/testify/assert"
@@ -1015,10 +1014,8 @@ func Test_ConnClose(t *testing.T) {
 }
 
 func TestConn_CheckAllowedPacketSize(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ses.respr = &MysqlResp{

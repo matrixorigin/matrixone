@@ -16,6 +16,8 @@
 
 package bloomfilter
 
+const blockedFilterMinRunBatch = 8
+
 func blockedFilterAdd[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []uint64) {
 	blockedFilterAddScalar(blocks, keys, nulls)
 }
@@ -24,8 +26,8 @@ func blockedFilterAddHashes(blocks [][8]uint32, hashes []uint64) {
 	blockedFilterAddHashesScalar(blocks, hashes)
 }
 
-func blockedFilterTestHashes(blocks [][8]uint32, hashes []uint64, found []uint8) {
-	blockedFilterTestHashesScalar(blocks, hashes, found)
+func blockedFilterExpandRuns(run []uint16, found, out []uint8) {
+	blockedFilterExpandRunsScalar(run, found, out)
 }
 
 func blockedFilterTestKeys[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {

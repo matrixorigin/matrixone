@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -37,8 +38,7 @@ const pgManagers = "select * from graph_table(org_graph match (e is person)-[is 
 // grant on its relation.
 func TestGraphTableRequiresGraphAndTablePrivileges(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const database, role, user, password = "pgq_query_privs", "pgq_query_role", "pgq_query_user", "PgqQuery01"
@@ -74,7 +74,7 @@ func TestGraphTableRequiresGraphAndTablePrivileges(t *testing.T) {
 		pgExec(t, ctx, reader, "prepare managers from '"+pgManagers+"'")
 		require.Equal(t, want, pgRows(t, ctx, reader, "execute managers"))
 		pgExec(t, ctx, admin, "revoke select on property graph org_graph from "+role)
-		_, err = reader.ExecContext(ctx, "execute managers")
+		_, err := reader.ExecContext(ctx, "execute managers")
 		require.ErrorContains(t, err, "privilege")
 		denied("graph grant revoked")
 		pgExec(t, ctx, admin, "grant select on table "+database+".org_graph to "+role)
@@ -89,8 +89,7 @@ func TestGraphTableRequiresGraphAndTablePrivileges(t *testing.T) {
 // the graph and its tables, also from a statement prepared before the change.
 func TestGraphTableFollowsTheCatalog(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const database = "pgq_query_catalog"
@@ -163,7 +162,7 @@ func TestGraphTableFollowsTheCatalog(t *testing.T) {
 
 		// A graph is read through GRAPH_TABLE only, and a temporary table of
 		// its name does not stand in for it.
-		_, err = conn.ExecContext(ctx, "select * from org_graph")
+		_, err := conn.ExecContext(ctx, "select * from org_graph")
 		require.ErrorContains(t, err, "is a property graph")
 		_, err = conn.ExecContext(ctx, strings.Replace(pgManagers, "org_graph", "employee", 1))
 		require.ErrorContains(t, err, "unknown property graph")
@@ -191,8 +190,7 @@ func TestGraphTableFollowsTheCatalog(t *testing.T) {
 // The index diagnostics depend on a table outside the graph declaration.
 func TestGraphTableIndexStatsInvalidation(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const database = "pgq_index_stats"
@@ -230,8 +228,7 @@ func TestGraphTableIndexStatsInvalidation(t *testing.T) {
 // also when temporary tables of the session have their names.
 func TestGraphTableViewFollowsTheGraph(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const database = "pgq_query_view_follow"
@@ -315,8 +312,7 @@ func TestGraphTableViewFollowsTheGraph(t *testing.T) {
 // and restore recreate graphs before views, so such a view comes with them.
 func TestGraphTableViewsCloneAndRestore(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 		const source, clone = "pgq_query_views", "pgq_query_views_clone"
@@ -357,8 +353,7 @@ func TestGraphTableViewsCloneAndRestore(t *testing.T) {
 // direct query needs the reader's own grants.
 func TestGraphTableViewRunsAsDefiner(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const database, role, user, password = "pgq_query_definer", "pgq_definer_role", "pgq_definer_user", "PgqDefiner01"
@@ -380,7 +375,7 @@ func TestGraphTableViewRunsAsDefiner(t *testing.T) {
 		// Also when the optimizer leaves no scan of the view's tables.
 		require.Empty(t, pgRows(t, ctx, reader, "select * from no_managers"))
 		// A direct query needs the reader's own grants.
-		_, err = reader.ExecContext(ctx, pgManagers)
+		_, err := reader.ExecContext(ctx, pgManagers)
 		require.ErrorContains(t, err, "privilege")
 		// A view over a graph is authorized as the same view over a table
 		// is, for either kind of view security.
@@ -400,8 +395,7 @@ func TestGraphTableViewRunsAsDefiner(t *testing.T) {
 // view binds them the same way, and so does a subquery that names one.
 func TestGraphTableImplicitNames(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const database = "pgq_query_names"
@@ -418,7 +412,7 @@ func TestGraphTableImplicitNames(t *testing.T) {
 		require.ElementsMatch(t, pairs, pgRows(t, ctx, conn, "select graph_table.x, graph_table_2.y from "+first+", "+second))
 		// A name another item of the clause goes by is skipped.
 		require.ElementsMatch(t, pairs, pgRows(t, ctx, conn, "select graph_table.name, graph_table_2.x from employee graph_table cross join "+first))
-		_, err = conn.ExecContext(ctx, "select graph_table_2.x from "+first)
+		_, err := conn.ExecContext(ctx, "select graph_table_2.x from "+first)
 		require.Error(t, err)
 
 		pgExec(t, ctx, conn, "create view pairs as select * from "+first+" cross join "+second,

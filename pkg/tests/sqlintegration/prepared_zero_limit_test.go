@@ -16,9 +16,9 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 	"testing"
 	"time"
@@ -28,10 +28,8 @@ func TestPreparedZeroLimitReuse(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
@@ -68,8 +66,7 @@ func TestPreparedZeroLimitReuse(t *testing.T) {
 			}
 			for _, q := range queries {
 				func() {
-					stmt, err := conn.PrepareContext(ctx, q)
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, q)
 					defer stmt.Close()
 					for _, limit := range []int{2, 0, 1, 0, 2} {
 						rows, err := stmt.QueryContext(ctx, limit)

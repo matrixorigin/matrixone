@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,12 +31,10 @@ func TestGroupOrderSelectPositionSQL(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(ctx, "create database issue_34733_34734_34736")
+		_, err := db.ExecContext(ctx, "create database issue_34733_34734_34736")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists issue_34733_34734_34736")
 		for _, statement := range []string{
@@ -44,20 +43,17 @@ func TestGroupOrderSelectPositionSQL(t *testing.T) {
 			"create table issue_34733_34734_34736.t(a int)",
 			"insert into issue_34733_34734_34736.t values (1),(2)",
 		} {
-			_, err = db.ExecContext(ctx, statement)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, db, statement)
 		}
 
 		connect := func(t *testing.T, permissive bool) *sql.Conn {
 			t.Helper()
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			t.Cleanup(func() { require.NoError(t, conn.Close()) })
 			_, err = conn.ExecContext(ctx, "use issue_34733_34734_34736")
 			require.NoError(t, err)
 			if permissive {
-				_, err = conn.ExecContext(ctx, "set session sql_mode=trim(both ',' from replace(concat(',',@@session.sql_mode,','),',ONLY_FULL_GROUP_BY,',','))")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "set session sql_mode=trim(both ',' from replace(concat(',',@@session.sql_mode,','),',ONLY_FULL_GROUP_BY,',','))")
 			}
 			return conn
 		}
@@ -107,8 +103,7 @@ func TestGroupOrderSelectPositionSQL(t *testing.T) {
 		})
 		t.Run("34733 prepared unary plus", func(t *testing.T) {
 			conn := connect(t, true)
-			_, err := conn.ExecContext(ctx, "prepare p from 'select a from c group by +1 order by a'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "prepare p from 'select a from c group by +1 order by a'")
 			defer conn.ExecContext(context.Background(), "deallocate prepare p")
 			require.Equal(t, [][]string{{"1"}, {"2"}}, query(t, conn, "execute p"))
 		})
@@ -164,8 +159,7 @@ func TestGroupOrderSelectPositionSQL(t *testing.T) {
 		})
 		t.Run("34734 prepared duplicate alias", func(t *testing.T) {
 			conn := connect(t, true)
-			_, err := conn.ExecContext(ctx, "prepare p from 'select a+0 as k,b+0 as k,count(*) as cnt from c group by k order by 1'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "prepare p from 'select a+0 as k,b+0 as k,count(*) as cnt from c group by k order by 1'")
 			defer conn.ExecContext(context.Background(), "deallocate prepare p")
 			require.Equal(t, [][]string{{"1", "10", "2"}, {"2", "10", "2"}}, query(t, conn, "execute p"))
 		})
@@ -175,8 +169,7 @@ func TestGroupOrderSelectPositionSQL(t *testing.T) {
 		})
 		t.Run("34734 prepared parenthesized duplicate alias", func(t *testing.T) {
 			conn := connect(t, true)
-			_, err := conn.ExecContext(ctx, "prepare p from 'select a+0 as k,b+0 as k,count(*) as cnt from c group by (k) order by 1'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "prepare p from 'select a+0 as k,b+0 as k,count(*) as cnt from c group by (k) order by 1'")
 			defer conn.ExecContext(context.Background(), "deallocate prepare p")
 			require.Equal(t, [][]string{{"1", "10", "2"}, {"2", "10", "2"}}, query(t, conn, "execute p"))
 		})
@@ -189,8 +182,7 @@ func TestGroupOrderSelectPositionSQL(t *testing.T) {
 		})
 		t.Run("34734 prepared parenthesized constant alias", func(t *testing.T) {
 			conn := connect(t, true)
-			_, err := conn.ExecContext(ctx, "prepare p from 'select +99 as k,count(*) from c group by (k)'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "prepare p from 'select +99 as k,count(*) from c group by (k)'")
 			defer conn.ExecContext(context.Background(), "deallocate prepare p")
 			require.Equal(t, [][]string{{"99", "4"}}, query(t, conn, "execute p"))
 		})

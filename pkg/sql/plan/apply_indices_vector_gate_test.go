@@ -32,8 +32,7 @@ func TestVectorIndexSupportsContext(t *testing.T) {
 	match := makeFullTextMatchExpr("hello", 0, tableDef, scanTag, []int32{2, 3})
 	scanID := builder.appendNode(makeFullTextJoinTestScan(tableDef, scanTag, []*planpb.Expr{match}), ctx)
 	matchScan := builder.qry.Nodes[scanID]
-	booleanMatch, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*planpb.Expr{DeepCopyExpr(match)})
-	require.NoError(t, err)
+	booleanMatch := mustBindFunction(t, builder.GetContext(), "not", []*planpb.Expr{DeepCopyExpr(match)})
 	booleanScanID := builder.appendNode(makeFullTextJoinTestScan(tableDef, scanTag, []*planpb.Expr{booleanMatch}), ctx)
 	booleanScan := builder.qry.Nodes[booleanScanID]
 	plainScan := builder.qry.Nodes[builder.appendNode(makeFullTextJoinTestScan(tableDef, builder.genNewBindTag(), nil), ctx)]

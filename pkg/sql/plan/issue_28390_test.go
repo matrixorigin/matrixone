@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -54,13 +53,12 @@ func TestIssue28390NumericPrefixBitwiseResults(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.sql, func(t *testing.T) {
-			pl, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			pl, err := runOneExprStmt(newTestOptimizer(t), t, test.sql)
 			require.NoError(t, err)
 			proc := testutil.NewProc(t)
 			defer proc.Free()
 			expr := pl.GetQuery().Nodes[1].ProjectList[0]
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -91,7 +89,7 @@ func TestIssue28390BitwisePlannerCastsTextOnly(t *testing.T) {
 		"select ~n_name from nation",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			_, err := runOneExprStmt(newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 		})
 	}

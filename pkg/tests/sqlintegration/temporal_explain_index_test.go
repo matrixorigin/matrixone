@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,15 +32,12 @@ import (
 // selective temporal predicate; the original predicate remains the row oracle.
 func TestTemporalExplainIndexParity(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		execWith := func(tb testing.TB, q string) {
 			tb.Helper()
@@ -128,7 +126,7 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 			}
 		})
 		exec("set time_zone='+00:00'")
-		_, err = conn.ExecContext(ctx, "set time_zone='not/a/zone'")
+		_, err := conn.ExecContext(ctx, "set time_zone='not/a/zone'")
 		require.Error(t, err)
 		require.Equal(t, map[int64]string{1: ""}, ids(cachedTemporal))
 		exec("set @temporal_cache_lower=0")
@@ -161,19 +159,15 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select rel_version from mo_catalog.mo_tables where reldatabase='"+schema+"' and relname='temporal_cache_events'").Scan(&v))
 			return v
 		}
-		ddlConn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		ddlConn := testutils.RequireConn(t, ctx, db)
 		defer ddlConn.Close()
-		_, err = ddlConn.ExecContext(ctx, "use "+schema)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, ddlConn, "use "+schema)
 		beforeVersion := version()
-		_, err = ddlConn.ExecContext(ctx, "create index idx_temporal_d on temporal_cache_events(d)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, ddlConn, "create index idx_temporal_d on temporal_cache_events(d)")
 		indexVersion := version()
 		require.Greater(t, indexVersion, beforeVersion)
 		require.Equal(t, map[int64]string{1: ""}, ids(cachedTemporal))
-		_, err = ddlConn.ExecContext(ctx, "drop index idx_temporal_d on temporal_cache_events")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, ddlConn, "drop index idx_temporal_d on temporal_cache_events")
 		require.Greater(t, version(), indexVersion)
 		require.Equal(t, map[int64]string{1: ""}, ids(cachedTemporal))
 		expected := ids("select id,d from events ignore index(idx_d) where d > now(6)")
@@ -304,8 +298,7 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 		exec(fmt.Sprintf("set timestamp=%d", sparseClock))
 		exec("prepare temporal_prepared from 'select id,d from events where d > now(6)'")
 		require.Equal(t, expected, ids("execute temporal_prepared"))
-		binaryPrepared, err := conn.PrepareContext(ctx, "select id,d from events where d > now(6) and id >= ?")
-		require.NoError(t, err)
+		binaryPrepared := testutils.RequirePrepare(t, ctx, conn, "select id,d from events where d > now(6) and id >= ?")
 		defer binaryPrepared.Close()
 		binaryIDs := func() map[int64]string {
 			t.Helper()
@@ -341,16 +334,12 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 		exec("create user " + user + " identified by '" + password + "' default role " + role)
 		exec("grant connect on account * to " + role)
 		exec("grant select on table " + schema + ".events to " + role)
-		readerDB, err := sql.Open("mysql", fmt.Sprintf("sys#%s#%s:%s@tcp(127.0.0.1:%d)/", user, role, password, cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		readerDB := testutils.OpenMySQL(t, fmt.Sprintf("sys#%s#%s:%s@tcp(127.0.0.1:%d)/", user, role, password, cn.GetServiceConfig().CN.Frontend.Port))
 		defer readerDB.Close()
-		reader, err := readerDB.Conn(ctx)
-		require.NoError(t, err)
+		reader := testutils.RequireConn(t, ctx, readerDB)
 		defer reader.Close()
-		_, err = reader.ExecContext(ctx, "set time_zone='+00:00'")
-		require.NoError(t, err)
-		_, err = reader.ExecContext(ctx, fmt.Sprintf("set timestamp=%d", sparseClock))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, reader, "set time_zone='+00:00'")
+		testutils.RequireExec(t, ctx, reader, fmt.Sprintf("set timestamp=%d", sparseClock))
 		func() {
 			rows, err := reader.QueryContext(ctx, "explain select id,d from "+schema+".events where d > now(6)")
 			require.NoError(t, err)
@@ -364,8 +353,7 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 			require.NoError(t, rows.Err())
 			require.Contains(t, output.String(), "idx_d")
 		}()
-		readerPrepared, err := reader.PrepareContext(ctx, "select id,d from "+schema+".events where d > now(6) and id >= ?")
-		require.NoError(t, err)
+		readerPrepared := testutils.RequirePrepare(t, ctx, reader, "select id,d from "+schema+".events where d > now(6) and id >= ?")
 		defer readerPrepared.Close()
 		require.Equal(t, expected, readIDs(t, func() (*sql.Rows, error) { return readerPrepared.QueryContext(ctx, int64(0)) }))
 		exec("revoke select on table " + schema + ".events from " + role)

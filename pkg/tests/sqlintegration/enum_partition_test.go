@@ -16,12 +16,11 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,18 +28,14 @@ func TestEnumPartitionRouting(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(query string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		const schema = "enum_partition_routing"
 		exec("create database " + schema)
@@ -49,7 +44,7 @@ func TestEnumPartitionRouting(t *testing.T) {
 		exec("create table t(id int, dom varchar(16), v varchar(16)) partition by range(cast(cast_value_to_index(dom,v) as unsigned)) (partition pzero values less than (1), partition pvalid values less than (3))")
 		exec("set session sql_mode='STRICT_ALL_TABLES'")
 		exec("insert into t values (1,'a,b','0x2')")
-		_, err = conn.ExecContext(ctx, "insert into t values (2,'a,b','invalid')")
+		_, err := conn.ExecContext(ctx, "insert into t values (2,'a,b','invalid')")
 		require.Error(t, err)
 
 		var count, id int

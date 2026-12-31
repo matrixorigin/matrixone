@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -33,29 +32,27 @@ func TestIssue28582PreparedNumericCastKeepsRuntimeKind(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		defer db.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		execSQLRequire(t, ctx, db, "create database `"+dbName+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+dbName+"`")
 		defer execSQLMaybe(t, ctx, db, "drop database if exists `"+dbName+"`")
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"prepare issue28582_cast from 'select cast(? as signed), cast(? as unsigned)'")
 		defer execSQLMaybe(t, ctx, db, "deallocate prepare issue28582_cast")
 
 		assertSQLExecute := func(name, value, wantSigned, wantUnsigned string) {
 			t.Helper()
 			t.Run(name, func(t *testing.T) {
-				execSQLRequire(t, ctx, db, "set @issue28582_a = "+value)
-				execSQLRequire(t, ctx, db, "set @issue28582_b = "+value)
+				testutils.RequireExec(t, ctx, db, "set @issue28582_a = "+value)
+				testutils.RequireExec(t, ctx, db, "set @issue28582_b = "+value)
 				var signed, unsigned string
 				require.NoError(t, db.QueryRowContext(ctx,
 					"execute issue28582_cast using @issue28582_a, @issue28582_b").Scan(&signed, &unsigned))
@@ -94,17 +91,17 @@ func TestIssue28582PreparedNumericCastKeepsRuntimeKind(t *testing.T) {
 			})
 		}
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table `"+dbName+"`.dst (id int primary key, d decimal(10,1))")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"prepare issue28582_insert from 'insert into `"+dbName+"`.dst values (?, cast(? as signed))'")
 		defer execSQLMaybe(t, ctx, db, "deallocate prepare issue28582_insert")
-		execSQLRequire(t, ctx, db, "set @issue28582_id = 1")
-		execSQLRequire(t, ctx, db, "set @issue28582_d = 1.5")
-		execSQLRequire(t, ctx, db, "execute issue28582_insert using @issue28582_id, @issue28582_d")
-		execSQLRequire(t, ctx, db, "set @issue28582_id = 2")
-		execSQLRequire(t, ctx, db, "set @issue28582_d = -1.5")
-		execSQLRequire(t, ctx, db, "execute issue28582_insert using @issue28582_id, @issue28582_d")
+		testutils.RequireExec(t, ctx, db, "set @issue28582_id = 1")
+		testutils.RequireExec(t, ctx, db, "set @issue28582_d = 1.5")
+		testutils.RequireExec(t, ctx, db, "execute issue28582_insert using @issue28582_id, @issue28582_d")
+		testutils.RequireExec(t, ctx, db, "set @issue28582_id = 2")
+		testutils.RequireExec(t, ctx, db, "set @issue28582_d = -1.5")
+		testutils.RequireExec(t, ctx, db, "execute issue28582_insert using @issue28582_id, @issue28582_d")
 
 		rows, err := db.QueryContext(ctx, "select id, d from `"+dbName+"`.dst order by id")
 		require.NoError(t, err)

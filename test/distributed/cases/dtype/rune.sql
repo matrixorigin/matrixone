@@ -609,5 +609,27 @@ select group_concat(id order by id) from nul_new where c = char(0);
 select group_concat(id order by id) from nul_new where v >= char(0) and v < 'a';
 select hex(min(c)), hex(max(v)) from nul_new;
 
+-- @case
+-- @desc: joined assignments preserve packed CHAR and VARCHAR values
+-- @label:bvt
+create table upd_dst (id int primary key, c char(2), v varchar(4));
+create table upd_src like upd_dst;
+insert into upd_dst values (1,'aa','old'), (2,null,'keep'), (3,'qq','stay');
+insert into upd_src values (1,'中','x '), (2,'ab',null);
+update upd_dst d join upd_src s on d.id=s.id set d.c=s.c, d.v=s.v;
+select id, hex(c), hex(v) from upd_dst order by id;
+
+-- @case
+-- @desc: repeated aliases of one table keep packed CHAR and VARCHAR values
+-- @label:bvt
+create table upd_rep (id int primary key, c char(2), v varchar(4));
+insert into upd_rep values (1,'aa','old'), (2,null,'keep'), (3,'qq','stay');
+update upd_rep a join upd_rep b on a.id=b.id join upd_src s on a.id=s.id set a.c=s.c, b.v=s.v;
+select id, hex(c), hex(v) from upd_rep order by id;
+update upd_rep a join upd_rep b on a.id=b.id join upd_src s on a.id=s.id set a.c=s.c, b.v=s.v;
+update upd_rep a join upd_rep b on a.id=b.id set a.c=null, b.v=b.v where a.id=1;
+update upd_rep a join upd_rep b on a.id=b.id set a.c=b.c, b.v=a.v;
+select id, hex(c), hex(v) from upd_rep order by id;
+
 set map_short_char_type = @@global.map_short_char_type;
 drop database rune_types;

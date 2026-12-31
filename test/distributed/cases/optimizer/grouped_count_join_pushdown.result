@@ -342,6 +342,16 @@ Project  𝄀
                     ->  Table Scan on grouped_count_join_pushdown.f  𝄀
               ->  Table Scan on grouped_count_join_pushdown.g
 deallocate prepare explain_counts;
+insert into g values (0,50);
+select g.k, count(*) c from f join g on f.d=g.k group by g.k order by g.k;
+➤ k[-5,64,0]  ¦  c[-5,64,0]  𝄀
+0  ¦  444  𝄀
+1  ¦  1124  𝄀
+2  ¦  1125  𝄀
+3  ¦  1125  𝄀
+4  ¦  1124  𝄀
+5  ¦  1123  𝄀
+6  ¦  1123
 delete from g;
 select g.w, count(*) c from f join g on f.d=g.k group by g.w order by g.w;
 ➤ w[-5,64,0]  ¦  c[-5,64,0]

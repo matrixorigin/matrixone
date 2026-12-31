@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -24,6 +23,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,13 +31,10 @@ func TestGroupedSumPreservesSkippedFactPredicate(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists grouped_sum_evaluation")
 		var originalHints string
@@ -45,13 +42,11 @@ func TestGroupedSumPreservesSkippedFactPredicate(t *testing.T) {
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stop()
-			_, err := conn.ExecContext(cleanup, fmt.Sprintf("set optimizer_hints=%q", originalHints))
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanup, conn, fmt.Sprintf("set optimizer_hints=%q", originalHints))
 		}()
 		exec := func(statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		exec("create database grouped_sum_evaluation")
 		exec("use grouped_sum_evaluation")

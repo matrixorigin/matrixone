@@ -99,7 +99,7 @@ func newIssue32211RoundtripTableDef(name string, partitioned bool) *TableDef {
 
 func newIssue32211RoundtripContext(t testing.TB) *MockCompilerContext {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.SetContext(context.Background())
 	registerIssue32211Table(ctx, newIssue32211RoundtripTableDef("pp", true))
 	registerIssue32211Table(ctx, newIssue32211RoundtripTableDef("p q", true))

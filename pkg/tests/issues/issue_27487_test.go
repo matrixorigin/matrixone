@@ -121,20 +121,16 @@ func TestIssue27487ConcurrentInsertIsIncludedInNewIndex(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		writerCN, err := c.GetCNService(0)
-		require.NoError(t, err)
-		ddlCN, err := c.GetCNService(1)
-		require.NoError(t, err)
+		writerCN := testutils.RequireCN(t, c, 0)
+		ddlCN := testutils.RequireCN(t, c, 1)
 		writerPort := writerCN.GetServiceConfig().CN.Frontend.Port
 		ddlPort := ddlCN.GetServiceConfig().CN.Frontend.Port
 		require.NotEqual(t, writerPort, ddlPort, "writer and DDL must use different CN frontends")
 
-		writerDB, err := sql.Open("mysql", issue27487DSN(writerPort))
-		require.NoError(t, err)
+		writerDB := testutils.OpenMySQL(t, issue27487DSN(writerPort))
 		defer writerDB.Close()
 		writerDB.SetMaxOpenConns(3)
-		ddlDB, err := sql.Open("mysql", issue27487DSN(ddlPort))
-		require.NoError(t, err)
+		ddlDB := testutils.OpenMySQL(t, issue27487DSN(ddlPort))
 		defer ddlDB.Close()
 		ddlDB.SetMaxOpenConns(2)
 
@@ -145,10 +141,9 @@ func TestIssue27487ConcurrentInsertIsIncludedInNewIndex(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, writerDB, "drop database if exists `"+database+"`")
 		}()
-		execSQLRequire(t, ctx, writerDB, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, writerDB, "create database `"+database+"`")
 		t.Run("missing hints without DDL race", func(t *testing.T) {
-			conn, err := writerDB.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, writerDB)
 			defer conn.Close()
 			testIssue28639MissingHintConsumers(t, ctx, conn, database)
 		})
@@ -296,22 +291,19 @@ func runIssue27487IndexCase(
 	testCase issue27487IndexCase,
 ) {
 	t.Helper()
-	execSQLRequire(t, ctx, writerDB, testCase.createTableSQL)
-	execSQLRequire(t, ctx, writerDB, testCase.seedSQL)
+	testutils.RequireExec(t, ctx, writerDB, testCase.createTableSQL)
+	testutils.RequireExec(t, ctx, writerDB, testCase.seedSQL)
 
 	var tableID uint64
 	require.NoError(t, writerDB.QueryRowContext(ctx,
 		"select rel_id from mo_catalog.mo_tables where reldatabase = ? and relname = ?",
 		database, testCase.table).Scan(&tableID))
 
-	writer, err := writerDB.Conn(ctx)
-	require.NoError(t, err)
+	writer := testutils.RequireConn(t, ctx, writerDB)
 	defer writer.Close()
-	ddlConn, err := ddlDB.Conn(ctx)
-	require.NoError(t, err)
+	ddlConn := testutils.RequireConn(t, ctx, ddlDB)
 	defer ddlConn.Close()
-	verifier, err := writerDB.Conn(ctx)
-	require.NoError(t, err)
+	verifier := testutils.RequireConn(t, ctx, writerDB)
 	defer verifier.Close()
 	if testCase.prepareDDL != nil {
 		require.NoError(t, testCase.prepareDDL(ctx, ddlConn))

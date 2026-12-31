@@ -25,6 +25,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,10 +33,8 @@ import (
 func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		open := func(index int) *sql.DB {
-			cn, err := c.GetCNService(index)
-			require.NoError(t, err)
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, index)
+			db := testutils.OpenCN(t, cn)
 			return db
 		}
 		reader, restorer := open(0), open(1)
@@ -77,7 +76,7 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 				}
 				cleanup()
 				defer cleanup()
-				exec := func(statement string) { execSQLRequire(t, ctx, reader, statement) }
+				exec := func(statement string) { testutils.RequireExec(t, ctx, reader, statement) }
 				value := func(statement string) string {
 					t.Helper()
 					var got string
@@ -215,8 +214,7 @@ func killRestoreWaitingOnDatabaseLock(t *testing.T, ctx context.Context, reader,
 		"select datname from mo_catalog.mo_database where account_id = 0 and datname = 'restore_fk_parent' for update").Scan(&database))
 	require.Equal(t, "restore_fk_parent", database)
 
-	session, err := restorer.Conn(ctx)
-	require.NoError(t, err)
+	session := testutils.RequireConn(t, ctx, restorer)
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer func() { cancel(); session.Close() }()
 	var connectionID uint64
@@ -241,7 +239,7 @@ func killRestoreWaitingOnDatabaseLock(t *testing.T, ctx context.Context, reader,
 	case <-waitCtx.Done():
 		t.Fatal(waitCtx.Err())
 	}
-	execSQLRequire(t, ctx, restorer, fmt.Sprintf("kill query %d", connectionID))
+	testutils.RequireExec(t, ctx, restorer, fmt.Sprintf("kill query %d", connectionID))
 	select {
 	case err := <-done:
 		require.Error(t, err)

@@ -16,12 +16,12 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,33 +29,26 @@ func TestIssue30089TemporaryDeleteAvoidsPersistentLifecycle(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
-		db0, err := sql.Open("mysql", issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
+		db0 := testutils.OpenMySQL(t, issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
 		defer db0.Close()
-		db1, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db1 := testutils.OpenMySQL(t, issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
 		defer db1.Close()
 		const database = "issue30089_temp_delete"
-		execSQLRequire(t, ctx, db0, "create database "+database)
+		testutils.RequireExec(t, ctx, db0, "create database "+database)
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
-			_, err := db0.ExecContext(cleanup, "drop database if exists "+database)
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanup, db0, "drop database if exists "+database)
 		}()
 		for _, indexed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("indexed_%t", indexed), func(t *testing.T) {
-				conn, err := db0.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, db0)
 				defer conn.Close()
 				exec := func(query string) {
 					t.Helper()
-					_, err := conn.ExecContext(ctx, query)
-					require.NoError(t, err, query)
+					testutils.RequireExec(t, ctx, conn, query)
 				}
 				exec("use " + database)
 				table := fmt.Sprintf("t_%t", indexed)
@@ -70,8 +63,7 @@ func TestIssue30089TemporaryDeleteAvoidsPersistentLifecycle(t *testing.T) {
 					cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
 					defer stop()
 					_, _ = conn.ExecContext(cleanup, "rollback")
-					_, err := conn.ExecContext(cleanup, "drop temporary table if exists "+table)
-					require.NoError(t, err)
+					testutils.RequireExec(t, cleanup, conn, "drop temporary table if exists "+table)
 				}()
 				exec("insert into " + table + " values(2,20)")
 				exec("begin")

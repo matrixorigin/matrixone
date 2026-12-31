@@ -320,6 +320,17 @@ set @ddl_drop_until = (select watermark from change_watermark() w);
 select change_type, id, tail
 from table_changes('table_changes_db', 'ddl_order_drop', @ddl_drop_after, @ddl_drop_until) c;
 
+-- Interleave flushed and replayed keys with ENUM and text collation metadata.
+create table mixed_tags (id int primary key, tag enum('cold','hot'), label varchar(16) collate utf8mb4_general_ci);
+set @mixed_after = (select watermark from change_watermark() w);
+insert into mixed_tags values (1,'cold','A'), (3,'cold','C');
+select mo_ctl('dn', 'flush', 'table_changes_db.mixed_tags');
+insert into mixed_tags values (2,'hot','b'), (4,'hot','d');
+set @mixed_until = (select watermark from change_watermark() w);
+select change_type, id, tag, label
+from table_changes('table_changes_db', 'mixed_tags', @mixed_after, @mixed_until) c order by id;
+drop table mixed_tags;
+
 drop table ddl_order_first;
 drop table ddl_order_after;
 drop table ddl_order_drop;

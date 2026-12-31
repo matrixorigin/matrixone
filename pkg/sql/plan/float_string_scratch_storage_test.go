@@ -95,10 +95,8 @@ func TestLegacyFloatScratchStorageBound(t *testing.T) {
 			for i := range compilers {
 				compilers[i] = floatCatalogCompiler(t)
 			}
-			temporal, err := BindFuncExprImplByPlanExpr(compilers[0].GetContext(), "from_unixtime", []*planpb.Expr{makePlan2Int64ConstExprWithType(0)})
-			require.NoError(t, err)
-			source, err := BindFuncExprImplByPlanExpr(compilers[0].GetContext(), "date_format", []*planpb.Expr{temporal, makePlan2StringConstExprWithType("%M %H")})
-			require.NoError(t, err)
+			temporal := mustBindFunction(t, compilers[0].GetContext(), "from_unixtime", []*planpb.Expr{makePlan2Int64ConstExprWithType(0)})
+			source := mustBindFunction(t, compilers[0].GetContext(), "date_format", []*planpb.Expr{temporal, makePlan2StringConstExprWithType("%M %H")})
 			before := proto.Clone(source)
 			var sources [4]*planpb.Expr
 			for i := range sources {

@@ -28,7 +28,7 @@ import (
 )
 
 func TestCorrelationSinkReductionPreservesMainOutput(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_DELETE, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(plan.Query_DELETE, newTestCompiler(t, true), false, true)
 	x := MakePlan2Int64ConstExprWithType(1)
 	col := GetColExpr(x.Typ, 0, 0)
 	builder.qry.Nodes = []*plan.Node{
@@ -57,7 +57,7 @@ func TestCorrelationSinkReductionPreservesMainOutput(t *testing.T) {
 }
 
 func TestDependentDMLStepOwnership(t *testing.T) {
-	cases := []struct{ name, sql string }{
+	cases := []namedSQL{
 		{"ordinary_external", "INSERT INTO dependent_ext SELECT n.N_NATIONKEY FROM NATION n"},
 		{"dependent_select", "SELECT (SELECT (SELECT n.N_NATIONKEY)) FROM NATION n"},
 		{"dependent_external", "INSERT INTO dependent_ext SELECT (SELECT (SELECT n.N_NATIONKEY)) FROM NATION n"},
@@ -101,7 +101,7 @@ func TestDependentDMLStepOwnership(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{
 				Format: tree.CSV,
 				Option: []string{"filepath", "stage://dependent_stage/ownership_*.csv", "format", "csv", "write_file_pattern", "stage://dependent_stage/ownership_%U.csv"},
@@ -119,8 +119,7 @@ func TestDependentDMLStepOwnership(t *testing.T) {
 					stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), tc.sql, 1)
 					require.NoError(t, err)
 					defer stmts[0].Free()
-					bound, err := BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
-					require.NoError(t, err)
+					bound := mustBuildPlan(t, mock.CurrentContext(), stmts[0])
 					q := bound.GetQuery()
 					require.NoError(t, q.ValidateCorrelation())
 					checkFulltextInputs(t, q, tc.name)

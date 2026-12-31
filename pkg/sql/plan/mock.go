@@ -2322,7 +2322,7 @@ func NewEmptyMockOptimizer(proc *process.Process) *MockOptimizer {
 	}
 }
 
-func NewMockOptimizer(_ bool, proc *process.Process) *MockOptimizer {
+func NewMockOptimizer(proc *process.Process) *MockOptimizer {
 	return &MockOptimizer{
 		ctxt: *NewMockCompilerContext(true, proc),
 	}

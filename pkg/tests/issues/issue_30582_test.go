@@ -20,13 +20,13 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIssue30582CommentOnlyQueriesInTransaction(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -38,9 +38,9 @@ func TestIssue30582CommentOnlyQueriesInTransaction(t *testing.T) {
 		defer func() {
 			cleanupCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stop()
-			execSQLRequire(t, cleanupCtx, db, "drop database "+database)
+			testutils.RequireExec(t, cleanupCtx, db, "drop database "+database)
 		}()
-		execSQLRequire(t, ctx, db, "create table "+table+" (a int primary key)")
+		testutils.RequireExec(t, ctx, db, "create table "+table+" (a int primary key)")
 
 		comments := []struct {
 			name string
@@ -62,8 +62,7 @@ func TestIssue30582CommentOnlyQueriesInTransaction(t *testing.T) {
 		tx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer tx.Rollback()
-		_, err = tx.ExecContext(ctx, "insert into "+table+" values (1)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, tx, "insert into "+table+" values (1)")
 		for _, comment := range comments {
 			t.Run("inside_"+comment.name, func(t *testing.T) {
 				// Each comment is sent as a separate COM_QUERY.
@@ -74,8 +73,7 @@ func TestIssue30582CommentOnlyQueriesInTransaction(t *testing.T) {
 				require.Zero(t, rows)
 			})
 		}
-		_, err = tx.ExecContext(ctx, "insert into "+table+" values (2)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, tx, "insert into "+table+" values (2)")
 		const count = "select count(*) from " + table
 		require.Zero(t, queryIssue277xxInt(t, ctx, db, count), "neither insert should be visible before commit")
 		require.NoError(t, tx.Commit())

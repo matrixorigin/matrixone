@@ -162,12 +162,13 @@ func (ses *Session) snapshotSessionSystemVars(ctx context.Context) ([]*query.Mig
 		hasNextTxnIsolation = true
 	}
 
+	var databaseDefaults databaseDefaultsSnapshot
 	result := make([]*query.MigrateSystemVariable, 0, len(names))
 	for _, name := range names {
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
 		}
-		value, handled, err := databaseDefaultSystemVariableWithContext(ctx, ses, name)
+		value, handled, err := databaseDefaults.systemVariable(ctx, ses, name)
 		if !handled {
 			value, err = ses.GetSessionSysVar(name)
 		}

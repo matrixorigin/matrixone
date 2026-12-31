@@ -78,8 +78,7 @@ const meowSpillRows = int64(4096)
 
 func TestSessionSpillMemDynamicChangesAffectSameSQLExecution(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists meow31836_spillmem")
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		runSpillMemScenario(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port), func() (float64, float64, error) {
@@ -135,8 +134,7 @@ func runSpillMemScenario(t *testing.T, dsn string, readSpill func() (float64, fl
 	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Second)
 	defer cancel()
 
-	db, err := sql.Open("mysql", dsn)
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, dsn)
 	defer db.Close()
 
 	connected := false
@@ -153,8 +151,7 @@ func runSpillMemScenario(t *testing.T, dsn string, readSpill func() (float64, fl
 	}
 	require.True(t, connected, "no credential accepted within the connect deadline")
 
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	// The pinned session owns its connection from acquisition on: the close
 	// is registered immediately and runs on every exit path, which also
 	// guarantees the original session's termination independently of any

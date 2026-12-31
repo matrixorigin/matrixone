@@ -20,18 +20,18 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func groupedOuterDomainTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
-	b := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(newPlanTestProcess(t)), false, false)
+	b := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(testutil.NewPlanProcess(t)), false, false)
 	b.syntheticNDVCols = make(map[[2]int32]struct{})
 	keyType := plan.Type{Id: int32(types.T_int64)}
 	valType := plan.Type{Id: int32(types.T_decimal64), Width: 7, Scale: 2}
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		e, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-		require.NoError(t, err)
+		e := mustBindFunction(t, b.GetContext(), name, args)
 		return e
 	}
 	groups := make([]*plan.Node, 0, 3)
@@ -116,6 +116,32 @@ func TestGroupedOuterDomain(t *testing.T) {
 				require.Same(t, scan.TableDef, b.tag2Table[scan.BindingTags[0]])
 			}
 		})
+	}
+}
+
+func TestGroupedDomainBuildEstimateStopsAtFanout(t *testing.T) {
+	for _, fanout := range []bool{false, true} {
+		b, root := groupedOuterDomainTestBuilder(t)
+		outer := b.qry.Nodes[b.qry.Nodes[root].Children[0]]
+		inner := b.qry.Nodes[outer.Children[0]]
+		left := b.qry.Nodes[inner.Children[0]]
+		if fanout {
+			// The first join matches on k, but the right has one row per
+			// (k, extra). The preserved-side estimate must stop here.
+			right := b.qry.Nodes[inner.Children[1]]
+			scan := b.qry.Nodes[right.Children[0]]
+			typ := right.GroupBy[0].Typ
+			scan.TableDef.Cols = append(scan.TableDef.Cols, &plan.ColDef{Name: "extra", Typ: typ})
+			right.GroupBy = append(right.GroupBy, GetColExpr(typ, scan.BindingTags[0], 2))
+			right.GroupingFlag = append(right.GroupingFlag, true)
+		}
+		b.pruneGroupedOuterDomains(root)
+		inner.Stats = &plan.Stats{Outcnt: 10000}
+		b.determineBuildAndProbeSide(inner.NodeId, false)
+		b.determineBuildAndProbeSide(outer.NodeId, false)
+		require.True(t, inner.IsRightJoin)
+		require.Equal(t, !fanout, outer.IsRightJoin)
+		require.Equal(t, float64(10000), left.Stats.Outcnt, "a build estimate cannot replace input cardinality")
 	}
 }
 

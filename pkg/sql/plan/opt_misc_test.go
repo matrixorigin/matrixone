@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -59,6 +60,114 @@ func TestDetermineHashOnPKRequiresNonNullableJoinKeys(t *testing.T) {
 
 			require.Equal(t, tt.wantHashOnPK, builder.qry.Nodes[2].Stats.HashmapStats.HashOnPK)
 		})
+	}
+}
+
+func TestDetermineHashOnPKPropagatesOnlyValidJoinKeys(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		joinType  plan.Node_JoinType
+		rightJoin bool
+		wantLeft  bool
+		wantRight bool
+	}{
+		{name: "inner", joinType: plan.Node_INNER, wantLeft: true, wantRight: true},
+		{name: "left", joinType: plan.Node_LEFT, wantLeft: true},
+		{name: "asof left", joinType: plan.Node_ASOF_LEFT, wantLeft: true},
+		{name: "right", joinType: plan.Node_RIGHT, rightJoin: true},
+		{name: "full outer", joinType: plan.Node_OUTER, rightJoin: true},
+		{name: "semi", joinType: plan.Node_SEMI, wantLeft: true},
+		{name: "right semi", joinType: plan.Node_SEMI, rightJoin: true},
+		{name: "anti", joinType: plan.Node_ANTI, wantLeft: true},
+		{name: "right anti", joinType: plan.Node_ANTI, rightJoin: true},
+		{name: "single", joinType: plan.Node_SINGLE, wantLeft: true},
+		{name: "mark", joinType: plan.Node_MARK, wantLeft: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			builder := buildHashOnPKTestBuilder(true, true)
+			nodes := builder.qry.Nodes
+			nodes[0].TableDef.Pkey = &plan.PrimaryKeyDef{PkeyColName: "l_col", Names: []string{"l_col"}}
+			lower := nodes[2]
+			lower.JoinType, lower.IsRightJoin = tt.joinType, tt.rightJoin
+
+			probe := &plan.Node{NodeId: 3, NodeType: plan.Node_TABLE_SCAN,
+				BindingTags: []int32{3}, TableDef: nodes[0].TableDef}
+			upper := &plan.Node{NodeId: 4, NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER,
+				Children: []int32{3, 2}, Stats: &plan.Stats{HashmapStats: &plan.HashMapStats{}}}
+			builder.qry.Nodes = append(nodes, probe, upper)
+
+			// Read the result proof directly, including join sides that do
+			// not expose both inputs as columns.
+			colMap := determineHashOnPK(lower.NodeId, builder)
+			require.True(t, lower.Stats.HashmapStats.HashOnPK)
+			left, right := uint64(1)<<32, uint64(2)<<32
+			_, hasLeft := colMap[left]
+			require.Equal(t, tt.wantLeft, hasLeft)
+			require.Equal(t, tt.wantRight, slices.Contains(colMap[left], right))
+			if tt.joinType != plan.Node_LEFT && tt.joinType != plan.Node_INNER {
+				return
+			}
+
+			// A physical build above the lower join may use either column.
+			// Supply the operands in reverse order to exercise orientation.
+			for _, key := range []struct {
+				tag  int32
+				want bool
+			}{{1, tt.wantLeft}, {2, tt.wantRight}} {
+				eq := DeepCopyExpr(lower.OnList[0])
+				args := eq.GetF().Args
+				args[0].GetCol().RelPos = key.tag
+				args[1].GetCol().RelPos = 3
+				upper.OnList = []*plan.Expr{eq}
+				determineHashOnPK(upper.NodeId, builder)
+				require.Equal(t, key.want, upper.Stats.HashmapStats.HashOnPK)
+			}
+
+			// The preserved key still proves uniqueness when both lower
+			// columns are used. An additional null-extended key can
+			// nevertheless make the hash table skip the physical row.
+			rightEq := upper.OnList[0]
+			leftEq := DeepCopyExpr(rightEq)
+			leftEq.GetF().Args[1].GetCol().RelPos = 1
+			upper.OnList = []*plan.Expr{leftEq, rightEq}
+			determineHashOnPK(upper.NodeId, builder)
+			require.Equal(t, tt.wantRight, upper.Stats.HashmapStats.HashOnPK)
+		})
+	}
+}
+
+func TestDetermineHashOnPKChecksAllBuildKeys(t *testing.T) {
+	builder := buildHashOnPKTestBuilder(true, true)
+	join := builder.qry.Nodes[2]
+	pkEq := join.OnList[0]
+	extraEq := DeepCopyExpr(pkEq)
+	for i, arg := range extraEq.GetF().Args {
+		arg.GetCol().ColPos = 1
+		scan := builder.qry.Nodes[i]
+		scan.TableDef.Cols = append(scan.TableDef.Cols, &plan.ColDef{Name: "extra", Typ: arg.Typ})
+	}
+	join.OnList = []*plan.Expr{plan.NewFunctionExpr(pkEq.Typ,
+		getFunctionObjRef(function.AndFunctionEncodedID, "and"), []*plan.Expr{pkEq, extraEq})}
+
+	determineHashOnPK(join.NodeId, builder)
+	require.True(t, join.Stats.HashmapStats.HashOnPK, "both build keys are non-nullable")
+
+	extraEq.GetF().Args[0].Typ.NotNullable = false
+	determineHashOnPK(join.NodeId, builder)
+	require.True(t, join.Stats.HashmapStats.HashOnPK, "a nullable probe key cannot skip a build row")
+
+	extraEq.GetF().Args[1].Typ.NotNullable = false
+	determineHashOnPK(join.NodeId, builder)
+	require.False(t, join.Stats.HashmapStats.HashOnPK, "a nullable extra build key invalidates the proof")
+
+	for _, oid := range []types.T{types.T_float32, types.T_float64} {
+		typ := plan.Type{Id: int32(oid), NotNullable: true}
+		for i, arg := range extraEq.GetF().Args {
+			arg.Typ = typ
+			builder.qry.Nodes[i].TableDef.Cols[1].Typ = typ
+		}
+		determineHashOnPK(join.NodeId, builder)
+		require.False(t, join.Stats.HashmapStats.HashOnPK, "the hash table can skip NaN for %s", oid)
 	}
 }
 
@@ -567,7 +676,7 @@ func TestAggregateDependsOnInputOrder(t *testing.T) {
 }
 
 func TestBuildWindowFilterOnNonProjectedColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		`WITH ranked AS (
@@ -591,8 +700,44 @@ func TestBuildWindowFilterOnNonProjectedColumns(t *testing.T) {
 	}
 
 	for _, sql := range sqls {
-		_, err := buildSingleStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		mustBuildAndCopy(t, mock, sql)
+	}
+}
+
+func TestRemoveSimpleProjectionsThroughInputWrappers(t *testing.T) {
+	for _, tc := range []struct {
+		parent plan.Node_NodeType
+		keep   bool
+	}{
+		{plan.Node_PRE_INSERT, true},
+		{plan.Node_UNION_ALL, true},
+		{plan.Node_PROJECT, false},
+	} {
+		t.Run(tc.parent.String(), func(t *testing.T) {
+			typ := plan.Type{Id: int32(types.T_int64)}
+			// The source order is (payload, key), the target order is (key, payload).
+			project := &plan.Node{
+				NodeId: 1, NodeType: plan.Node_PROJECT, BindingTags: []int32{11}, Children: []int32{0},
+				ProjectList: []*plan.Expr{GetColExpr(typ, 7, 1), GetColExpr(typ, 7, 0)},
+			}
+			filter := &plan.Node{NodeId: 2, NodeType: plan.Node_FILTER, Children: []int32{1}}
+			check := &plan.Node{NodeId: 3, NodeType: plan.Node_ASSERT, Children: []int32{2},
+				FilterList: []*plan.Expr{GetColExpr(typ, 11, 0)}}
+			builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{
+				{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{7}}, project, filter, check,
+			}}}
+			refs := make(map[[2]int32]int)
+			builder.countColRefs(check.NodeId, refs)
+			builder.removeSimpleProjections(check.NodeId, tc.parent, false, refs)
+			if tc.keep {
+				require.Equal(t, project.NodeId, filter.Children[0])
+				require.Equal(t, int32(11), check.FilterList[0].GetCol().RelPos)
+			} else {
+				require.Equal(t, int32(0), filter.Children[0])
+				require.Equal(t, int32(7), check.FilterList[0].GetCol().RelPos)
+				require.Equal(t, int32(1), check.FilterList[0].GetCol().ColPos)
+			}
+		})
 	}
 }
 

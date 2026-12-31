@@ -16,13 +16,13 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,11 +37,9 @@ func TestReview6068CTASSourcePrivilegeDiscrimination(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		adminDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		adminDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer adminDB.Close()
 
 		const (
@@ -58,13 +56,11 @@ func TestReview6068CTASSourcePrivilegeDiscrimination(t *testing.T) {
 			"drop database if exists "+destDB,
 		)
 
-		adminConn, err := adminDB.Conn(ctx)
-		require.NoError(t, err)
+		adminConn := testutils.RequireConn(t, ctx, adminDB)
 		defer adminConn.Close()
 		execAdmin := func(statement string) {
 			t.Helper()
-			_, err := adminConn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, adminConn, statement)
 		}
 		for _, statement := range []string{
 			"set role moadmin",
@@ -84,19 +80,17 @@ func TestReview6068CTASSourcePrivilegeDiscrimination(t *testing.T) {
 			execAdmin(statement)
 		}
 
-		userDB, err := sql.Open("mysql", fmt.Sprintf(
+		userDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"sys#%s#%s:%s@tcp(127.0.0.1:%d)/",
 			user, role, password, port))
-		require.NoError(t, err)
 		defer userDB.Close()
-		userConn, err := userDB.Conn(ctx)
-		require.NoError(t, err)
+		userConn := testutils.RequireConn(t, ctx, userDB)
 		defer userConn.Close()
 
 		// Denied source privilege: the role may create in the destination but
 		// cannot read the source, so the real authorization must reject the
 		// copy attempt on both public routes.
-		_, err = userConn.ExecContext(ctx,
+		_, err := userConn.ExecContext(ctx,
 			"CREATE TABLE `"+destDB+"`.ctas_denied AS (SELECT id FROM `"+sourceDB+"`.src) LIMIT 1")
 		require.Error(t, err, "a create-only role cannot copy an unread source through CTAS")
 		require.Contains(t, err.Error(), "privilege", "the ordinary-route rejection names the missing source read privilege")
@@ -140,8 +134,7 @@ func TestReview6068CTASSourcePrivilegeDiscrimination(t *testing.T) {
 		require.NoError(t, err, "the granted role can prepare the same CTAS through the public prepared route")
 		_, err = userConn.ExecContext(ctx, "EXECUTE ok_p")
 		require.NoError(t, err, "the prepared CTAS executes for the granted role")
-		_, err = userConn.ExecContext(ctx, "DEALLOCATE PREPARE ok_p")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, userConn, "DEALLOCATE PREPARE ok_p")
 
 		// The granted source agrees for the redundant-outer statement: the
 		// granted privilege re-plan composes the exact prepared statement.
@@ -150,8 +143,7 @@ func TestReview6068CTASSourcePrivilegeDiscrimination(t *testing.T) {
 		require.NoError(t, err, "the granted role prepares the redundant-outer CTAS through the public prepared route")
 		_, err = userConn.ExecContext(ctx, "EXECUTE redundant_ok_p")
 		require.NoError(t, err, "the redundant-outer prepared CTAS executes for the granted role")
-		_, err = userConn.ExecContext(ctx, "DEALLOCATE PREPARE redundant_ok_p")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, userConn, "DEALLOCATE PREPARE redundant_ok_p")
 		r2Rows, err := userConn.QueryContext(ctx, "SELECT count(*) FROM `"+destDB+"`.ctas_prep_ok_r2")
 		require.NoError(t, err)
 		var r2Count int

@@ -58,8 +58,7 @@ func TestNullAwareAntiFacts(t *testing.T) {
 		{"correlated all", "select n_name from tpch.nation n where n.n_regionkey > all (select r.r_regionkey from tpch.region r where r.r_name = n.n_name)", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			var antis []*planpb.Node
 			for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
 				if node.NodeType == planpb.Node_JOIN && node.JoinType == planpb.Node_ANTI {
@@ -98,8 +97,7 @@ func TestNullAwareOnlyWithOneQuantifiedSubquery(t *testing.T) {
 		{"cte with not in used twice", "with c as (select n_name from tpch.nation n where " + notIn + ") select count(*) from c c1, c c2", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			var notInFact, allFact bool
 			for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
 				if node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_ANTI || len(node.OnList) != 1 {

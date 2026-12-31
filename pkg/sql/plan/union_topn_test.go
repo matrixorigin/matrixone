@@ -20,17 +20,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
 func buildUnionTopNQuery(t *testing.T, sql string) *planpb.Query {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, true)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
+	built := mustBuildPlan(t, ctx, stmt)
 	return built.GetQuery()
 }
 

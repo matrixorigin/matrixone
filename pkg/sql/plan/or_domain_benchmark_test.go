@@ -33,7 +33,7 @@ func BenchmarkInDomainORNormalization(b *testing.B) {
 		for _, shape := range []string{"flat", "balanced", "in"} {
 			for _, outer := range []bool{false, true} {
 				b.Run(fmt.Sprintf("%s/and=%t/n=%d", shape, outer, n), func(b *testing.B) {
-					ctx := NewMockCompilerContext(true, newPlanTestProcess(b))
+					ctx := newTestCompiler(b, true)
 					col := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_int64)},
 						Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "fact_id"}}}
 					terms := make([]*planpb.Expr, n)
@@ -90,7 +90,7 @@ func BenchmarkInDomainORNormalization(b *testing.B) {
 func BenchmarkInDomainNestedAND(b *testing.B) {
 	for _, n := range []int{256, 4096} {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(b))
+			ctx := newTestCompiler(b, true)
 			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 			col := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_int64)},
 				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "a"}}}
@@ -143,7 +143,7 @@ func largeORPredicate(n int, shape string) string {
 
 func newORPlanContext(tb testing.TB) *MockCompilerContext {
 	tb.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(tb))
+	ctx := newTestCompiler(tb, true)
 	stmt, err := mysql.ParseOne(tb.Context(),
 		"CREATE TABLE or_and_probe (scenario_id INT, fact_id BIGINT, amount DECIMAL(24,6))", 1)
 	require.NoError(tb, err)

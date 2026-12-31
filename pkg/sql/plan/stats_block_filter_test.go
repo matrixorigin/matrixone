@@ -35,8 +35,7 @@ import (
 func TestCompoundBlockSelectivityUsesBlockCoverage(t *testing.T) {
 	ctx := context.Background()
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 	col := func(pos int32) *planpb.Expr {
@@ -109,7 +108,7 @@ func TestCompoundBlockSelectivityUsesBlockCoverage(t *testing.T) {
 
 func newRangeORPlanContext(tb testing.TB, typ types.T, maxValue float64) (*fixedStatsCompilerContext, *statsinfo.StatsInfo) {
 	tb.Helper()
-	mock := NewMockCompilerContext(false, newPlanTestProcess(tb))
+	mock := newTestCompiler(tb, false)
 	table := mock.tables["nation"]
 	table.TblId = 42001
 	pos, ok := resultColumnPositionByName(table, "n_regionkey")
@@ -177,11 +176,7 @@ func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
 		{wide, "point BIGINT bounds", widePredicate(0), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(tc.ctx.GetContext(), "select n_regionkey from nation where "+tc.predicate, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			p, err := BuildPlan(tc.ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustPlanWithContext(t, tc.ctx.GetContext(), tc.ctx, "select n_regionkey from nation where "+tc.predicate)
 			var scan *planpb.Node
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -243,8 +238,7 @@ func TestOpenRangeBlockCoverageAtRoundedDomain(t *testing.T) {
 func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
 	ctx := context.Background()
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 	column := func(pos int32) *planpb.Expr {
@@ -403,7 +397,7 @@ func TestPlanNonPrimaryInBlockFilters(t *testing.T) {
 		{"select n_name from nation where n_name in (select n_name from nation2)", 2, 0},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+			mock := newTestCompiler(t, false)
 			// 通用 mock 的 map 遍历序号可能落入系统表保留 ID。
 			mock.tables["nation"].TblId = 42001
 			mock.tables["nation2"].TblId = 42002
@@ -411,11 +405,7 @@ func TestPlanNonPrimaryInBlockFilters(t *testing.T) {
 				TableCnt: 60000, BlockNumber: 9,
 				ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{"n_name": {Overlap: 1}, "n_regionkey": {Overlap: 1}},
 			}}
-			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustPlanWithContext(t, ctx.GetContext(), ctx, tc.sql)
 			scans, inFilters := 0, 0
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType != planpb.Node_TABLE_SCAN {

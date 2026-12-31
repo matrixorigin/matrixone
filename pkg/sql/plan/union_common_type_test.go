@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,10 +43,9 @@ func TestUnionDistinctChainKeepsFinalDedup(t *testing.T) {
 		{"prepared chain keeps specialization path", "select 1 as x union select 2 union select 3", 2, 0, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 			defer stmt.Free()
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			logicPlan, err := BuildPlan(mock.CurrentContext(), stmt, test.prepare, nil)
 			require.NoError(t, err)
 			query := logicPlan.GetQuery()
@@ -115,46 +112,20 @@ func TestUnionDecimalLiteralCommonType(t *testing.T) {
 }
 
 func TestUnionSignedUnsignedIntegerCommonType(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "union all signed first",
-			sql:  "select cast(-1 as signed) as x union all select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "union all unsigned first",
-			sql:  "select cast(18446744073709551615 as unsigned) as x union all select cast(-1 as signed) as x",
-		},
-		{
-			name: "union distinct",
-			sql:  "select cast(-1 as signed) as x union select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "intersect",
-			sql:  "select cast(-1 as signed) as x intersect select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "intersect all",
-			sql:  "select cast(-1 as signed) as x intersect all select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "except",
-			sql:  "select cast(-1 as signed) as x except select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "minus",
-			sql:  "select cast(-1 as signed) as x minus select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "null branch",
-			sql:  "select null as x union all select cast(-1 as signed) as x union all select cast(18446744073709551615 as unsigned) as x",
-		},
-		{
-			name: "direct coalesce",
-			sql:  "select coalesce(cast(-1 as signed), cast(18446744073709551615 as unsigned)) as x",
-		},
+	for _, test := range []namedSQL{
+		{"union all signed first",
+			"select cast(-1 as signed) as x union all select cast(18446744073709551615 as unsigned) as x"},
+		{"union all unsigned first",
+			"select cast(18446744073709551615 as unsigned) as x union all select cast(-1 as signed) as x"},
+		{"union distinct", "select cast(-1 as signed) as x union select cast(18446744073709551615 as unsigned) as x"},
+		{"intersect", "select cast(-1 as signed) as x intersect select cast(18446744073709551615 as unsigned) as x"},
+		{"intersect all",
+			"select cast(-1 as signed) as x intersect all select cast(18446744073709551615 as unsigned) as x"},
+		{"except", "select cast(-1 as signed) as x except select cast(18446744073709551615 as unsigned) as x"},
+		{"minus", "select cast(-1 as signed) as x minus select cast(18446744073709551615 as unsigned) as x"},
+		{"null branch",
+			"select null as x union all select cast(-1 as signed) as x union all select cast(18446744073709551615 as unsigned) as x"},
+		{"direct coalesce", "select coalesce(cast(-1 as signed), cast(18446744073709551615 as unsigned)) as x"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			typ := buildFirstQueryResultType(t, test.sql)
@@ -172,7 +143,7 @@ func TestUnionSignedUnsignedIntegerCommonType(t *testing.T) {
 
 func TestUnionSignedUnsignedIntegerColumnCommonType(t *testing.T) {
 	const tableName = "union_signed_unsigned_columns"
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.dbs["test"] = true
 	ctx.objects[tableName] = &planpb.ObjectRef{DbName: "test", ObjName: tableName, Obj: 1}
 	ctx.tables[tableName] = &planpb.TableDef{
@@ -184,13 +155,7 @@ func TestUnionSignedUnsignedIntegerColumnCommonType(t *testing.T) {
 		},
 	}
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select s as x from test.union_signed_unsigned_columns union all select u from test.union_signed_unsigned_columns", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustPlanWithContext(t, context.Background(), ctx, "select s as x from test.union_signed_unsigned_columns union all select u from test.union_signed_unsigned_columns")
 	query := logicPlan.GetQuery()
 	require.NotEmpty(t, query.Steps)
 
@@ -227,7 +192,7 @@ func TestUnionMediumIntColumnMetadata(t *testing.T) {
 			{"m", "m", 24},
 		} {
 			t.Run(oid.String()+"/"+tc.left+"_"+tc.right, func(t *testing.T) {
-				ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, true)
 				ctx.dbs["test"] = true
 				ctx.objects["union_medium"] = &planpb.ObjectRef{DbName: "test", ObjName: "union_medium", Obj: 1}
 				medium := types.New(oid, 24, -1).PlanType()
@@ -236,12 +201,7 @@ func TestUnionMediumIntColumnMetadata(t *testing.T) {
 					{Name: "m", Typ: medium}, {Name: "i", Typ: ordinary},
 				}}
 				ctx.tables["union_medium"] = table
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-					"select "+tc.left+" as x from test.union_medium union all select "+tc.right+" from test.union_medium", 1)
-				require.NoError(t, err)
-				defer stmt.Free()
-				built, err := BuildPlan(ctx, stmt, false, nil)
-				require.NoError(t, err)
+				built := mustPlanWithContext(t, t.Context(), ctx, "select "+tc.left+" as x from test.union_medium union all select "+tc.right+" from test.union_medium")
 				query := built.GetQuery()
 				root := query.Nodes[query.Steps[len(query.Steps)-1]]
 				require.Equal(t, int32(oid), root.ProjectList[0].Typ.Id)
@@ -268,13 +228,10 @@ func TestUnionMediumIntColumnMetadata(t *testing.T) {
 }
 
 func TestCTASUnionSignedUnsignedIntegerMetadata(t *testing.T) {
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"create table t_ctas_union_signed_unsigned as select cast(-1 as signed) as x union all select cast(18446744073709551615 as unsigned) as x", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t_ctas_union_signed_unsigned as select cast(-1 as signed) as x union all select cast(18446744073709551615 as unsigned) as x")
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
@@ -291,13 +248,10 @@ func TestCTASUnionSignedUnsignedIntegerMetadata(t *testing.T) {
 }
 
 func TestCTASUnionDecimalLiteralMetadata(t *testing.T) {
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"create table t_ctas_union_decimal as select 1 as x union all select 2.5 as x", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t_ctas_union_decimal as select 1 as x union all select 2.5 as x")
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {
@@ -448,7 +402,7 @@ func TestNarrowUnsignedBigintConsumerCommonType(t *testing.T) {
 		{"empty ctas", "create table integer_common_type_ctas as select u16 as x from test.integer_common_type where false union all select s from test.integer_common_type where false", false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			ctx.dbs["test"] = true
 			ctx.objects["integer_common_type"] = &planpb.ObjectRef{DbName: "test", ObjName: "integer_common_type", Obj: 1}
 			ctx.tables["integer_common_type"] = &planpb.TableDef{
@@ -460,8 +414,7 @@ func TestNarrowUnsignedBigintConsumerCommonType(t *testing.T) {
 					{Name: "d", Typ: planpb.Type{Id: int32(types.T_date)}},
 				},
 			}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), test.sql)
 			defer stmt.Free()
 			logicPlan, err := BuildPlan(ctx, stmt, test.prepare, nil)
 			require.NoError(t, err)
@@ -489,12 +442,10 @@ func TestNarrowUnsignedBigintConsumerCommonType(t *testing.T) {
 
 func buildFirstQueryResultType(t *testing.T, sql string) planpb.Type {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 	query := logicPlan.GetQuery()
 	require.NotEmpty(t, query.Steps)
 	root := query.Nodes[query.Steps[len(query.Steps)-1]]

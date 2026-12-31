@@ -17,12 +17,12 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,11 +30,9 @@ func TestDeleteCTETargetScope(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists delete_cte_scope", "drop database if exists delete_cte_other")
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		for _, statement := range []string{
@@ -42,7 +40,7 @@ func TestDeleteCTETargetScope(t *testing.T) {
 			"create table t(id int primary key)", "insert into t values (1),(2),(3)",
 			"create table s(id int primary key)", "insert into s values (1),(2),(3)",
 		} {
-			execSQLRequire(t, ctx, db, statement)
+			testutils.RequireExec(t, ctx, db, statement)
 		}
 		for _, tc := range []struct {
 			name, statement string
@@ -107,7 +105,7 @@ func TestDeleteCTETargetScope(t *testing.T) {
 				"insert into delete_cte_other.t values (1)",
 				"create temporary table t(id int primary key)", "insert into t values (1)",
 			} {
-				execSQLRequire(t, ctx, db, statement)
+				testutils.RequireExec(t, ctx, db, statement)
 			}
 			tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 			require.NoError(t, err)
@@ -146,8 +144,8 @@ func TestDeleteCTETargetScope(t *testing.T) {
 
 // Share the existing database/cluster lifecycle with the DELETE scope controls.
 func runInsertUpdateCTETargetCases(t *testing.T, ctx context.Context, db *sql.DB) {
-	execSQLRequire(t, ctx, db, "create table dml_target(id int primary key, v int)")
-	execSQLRequire(t, ctx, db, "insert into dml_target values(1,10),(2,20)")
+	testutils.RequireExec(t, ctx, db, "create table dml_target(id int primary key, v int)")
+	testutils.RequireExec(t, ctx, db, "insert into dml_target values(1,10),(2,20)")
 	for _, tc := range []struct {
 		name, statement string
 		rejected        bool
@@ -210,13 +208,12 @@ func runInsertUpdateCTETargetCases(t *testing.T, ctx context.Context, db *sql.DB
 		})
 	}
 	t.Run("generated DEFAULT remains valid", func(t *testing.T) {
-		execSQLRequire(t, ctx, db, "create table dml_generated(a int,b int,c int generated always as (a+b) stored)")
-		execSQLRequire(t, ctx, db, "insert into dml_generated(a,b) values(1,2)")
+		testutils.RequireExec(t, ctx, db, "create table dml_generated(a int,b int,c int generated always as (a+b) stored)")
+		testutils.RequireExec(t, ctx, db, "insert into dml_generated(a,b) values(1,2)")
 		tx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer tx.Rollback()
-		_, err = tx.ExecContext(ctx, "update dml_generated set a=10,c=default")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, tx, "update dml_generated set a=10,c=default")
 		var a, b, c int
 		require.NoError(t, tx.QueryRowContext(ctx, "select a,b,c from dml_generated").Scan(&a, &b, &c))
 		require.Equal(t, []int{10, 2, 12}, []int{a, b, c})

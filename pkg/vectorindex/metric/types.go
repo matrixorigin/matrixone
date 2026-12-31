@@ -217,11 +217,15 @@ func MaxFloat[T types.RealNumbers]() T {
 	}
 }
 
-// DistanceTransformHnsw converts a raw usearch distance to the value MO's SQL distance
-// function named by the QUERY returns, so an index-served score and the scalar distance
-// agree in the float32 domain both live in (see RoundDistanceToElemDomain for why that is
-// float32-domain agreement, not bitwise equality). Every conversion is monotonic and the
-// caller applies it after the result heap is ordered, so ranking is unaffected.
+// DistanceTransformHnsw keeps the float32 output domain for floating
+// or quantized vectors. Native integer scores use DistanceTransformHnsw64.
+func DistanceTransformHnsw(dist float64, origMetricType MetricType, metricType usearch.Metric) float64 {
+	return RoundDistanceToElemDomain(DistanceTransformHnsw64(dist, origMetricType, metricType))
+}
+
+// DistanceTransformHnsw64 translates a raw USearch distance to SQL units
+// after the final merge. The byte kernels used by arrayDistanceNarrow keep
+// the integer sum and take the square root in float64, even for short vectors.
 //
 // usearch is the only backend needing this HERE: the Go CPU kernels already return MO's
 // convention (InnerProduct returns -a·b), and cuVS output is negated inside cgo/cuvs
@@ -232,15 +236,15 @@ func MaxFloat[T types.RealNumbers]() T {
 // usearch's cosine score can be wrong for zero and subnormal vectors, and this function
 // has neither the vectors nor the candidate set needed to recompute a correct score;
 // hnsw/search.go rejects a zero or subnormal cosine query vector before the search.
-func DistanceTransformHnsw(dist float64, origMetricType MetricType, metricType usearch.Metric) float64 {
+func DistanceTransformHnsw64(dist float64, origMetricType MetricType, metricType usearch.Metric) float64 {
 	if origMetricType == Metric_L2Distance && metricType == usearch.L2sq {
 		// metric is l2sq but origin is l2_distance
-		return RoundDistanceToElemDomain(math.Sqrt(dist))
+		return math.Sqrt(dist)
 	}
 	if metricType == usearch.InnerProduct {
-		return RoundDistanceToElemDomain(dist - 1)
+		return dist - 1
 	}
-	return RoundDistanceToElemDomain(dist)
+	return dist
 }
 
 func DistanceTransformIvfflat(dist float64, origMetricType, metricType MetricType) float64 {
@@ -259,15 +263,10 @@ func DistanceTransformIvfflat(dist float64, origMetricType, metricType MetricTyp
 	return RoundDistanceToElemDomain(dist)
 }
 
-// RoundDistanceToElemDomain rounds a distance into the float32 domain MO's vector distance functions
-// use. usearch/cuvs return distances in float32 (usearch.h: typedef float usearch_distance_t), and
-// the scalar l2_distance / l2_distance_sq / inner_product / cosine_distance likewise deliver a
-// float32-precision value for every supported base type (float32 and the narrow bf16/f16/int8/uint8,
-// computed via float32; cuvs has no float64 vectors at all). Standardizing every path on this one
-// domain brings an index-served distance and the scalar one into the same precision, so they agree
-// in the float32 domain and neither a projected value nor a pushed range predicate carries a
-// float64 tail the other lacks (#29040 / #29050). It is a trivial float32 round-trip -- the
-// compiler inlines it, so there is no per-row cost.
+// RoundDistanceToElemDomain keeps float32-domain scalar and index scores
+// comparable in projections and pushed range predicates (#29040 / #29050).
+// Integer inner products and squared distances can require all 32 integer
+// bits. Rounding them here would merge distinct scores.
 //
 // This is float32-domain agreement, NOT bitwise equality. The two paths can still differ by up to
 // one float32 ULP at an exact boundary: usearch accumulates in float32 SIMD whose order varies by

@@ -26,6 +26,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
@@ -33,11 +34,9 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 
 		const dbName = "issue_27529_json_string_bool"
@@ -48,9 +47,9 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+dbName)
 		}()
 
-		execSQLRequire(t, ctx, db, "create database "+dbName)
-		execSQLRequire(t, ctx, db, "create table "+dbName+`.docs(id int primary key, meta json)`)
-		execSQLRequire(t, ctx, db, "insert into "+dbName+`.docs values
+		testutils.RequireExec(t, ctx, db, "create database "+dbName)
+		testutils.RequireExec(t, ctx, db, "create table "+dbName+`.docs(id int primary key, meta json)`)
+		testutils.RequireExec(t, ctx, db, "insert into "+dbName+`.docs values
 			(1, '{\"active\":true}'),
 			(2, '{\"active\":false}'),
 			(3, '{\"active\":\"true\"}'),
@@ -156,21 +155,18 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 			"count(*)", "sum(id)", "group_concat(id)", "group_concat(id order by id)",
 		} {
 			t.Run("aggregate "+projection, func(t *testing.T) {
-				conn, err := db.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, db)
 				defer conn.Close()
 				query := "select " + projection + " from " + dbName +
 					`.docs where json_extract(meta, '$.active') = ?`
-				stmt, err := conn.PrepareContext(ctx, query)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, query)
 				defer stmt.Close()
 				_, err = conn.ExecContext(ctx, `prepare json_bool_aggregate from "`+query+`"`)
 				require.NoError(t, err)
 				defer func() {
 					cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 					defer cleanupCancel()
-					_, cleanupErr := conn.ExecContext(cleanupCtx, "deallocate prepare json_bool_aggregate")
-					require.NoError(t, cleanupErr)
+					testutils.RequireExec(t, cleanupCtx, conn, "deallocate prepare json_bool_aggregate")
 				}()
 				for _, value := range []bool{true, false, true} {
 					expected := "1"
@@ -180,8 +176,7 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 					var binaryResult, textResult string
 					require.NoError(t, stmt.QueryRowContext(ctx, value).Scan(&binaryResult))
 					require.Equal(t, expected, binaryResult, "binary protocol, parameter %v", value)
-					_, err = conn.ExecContext(ctx, fmt.Sprintf("set @json_bool_aggregate = %t", value))
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, fmt.Sprintf("set @json_bool_aggregate = %t", value))
 					require.NoError(t, conn.QueryRowContext(ctx,
 						"execute json_bool_aggregate using @json_bool_aggregate").Scan(&textResult))
 					require.Equal(t, expected, textResult, "SQL EXECUTE, parameter %v", value)
@@ -191,8 +186,7 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 
 		queryPreparedBool := func(query string, arg any) (bool, bool) {
 			t.Helper()
-			stmt, prepareErr := db.PrepareContext(ctx, query)
-			require.NoError(t, prepareErr)
+			stmt := testutils.RequirePrepare(t, ctx, db, query)
 			defer stmt.Close()
 			var got sql.NullBool
 			require.NoError(t, stmt.QueryRowContext(ctx, arg).Scan(&got))
@@ -244,10 +238,9 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 			})
 		}
 
-		stmt, err := db.PrepareContext(ctx, `select
+		stmt := testutils.RequirePrepare(t, ctx, db, `select
 			json_extract(json_array(9007199254740992), '$[0]') = cast(9007199254740993 as signed),
 			json_extract(json_array(9007199254740992), '$[0]') = ?`)
-		require.NoError(t, err)
 		defer stmt.Close()
 		var direct, prepared bool
 		require.NoError(t, stmt.QueryRowContext(ctx, int64(9007199254740993)).Scan(&direct, &prepared))
@@ -279,21 +272,21 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 		require.NoError(t, db.QueryRowContext(ctx, "select 1").Scan(&health))
 		require.Equal(t, 1, health)
 
-		execSQLRequire(t, ctx, db, `prepare issue_27529_p from "select id from `+dbName+`.docs where json_extract(meta, '$.active') = ? order by id"`)
+		testutils.RequireExec(t, ctx, db, `prepare issue_27529_p from "select id from `+dbName+`.docs where json_extract(meta, '$.active') = ? order by id"`)
 		defer execSQLMaybe(t, context.Background(), db, "deallocate prepare issue_27529_p")
-		execSQLRequire(t, ctx, db, "set @issue_27529_b = true")
+		testutils.RequireExec(t, ctx, db, "set @issue_27529_b = true")
 		assertIDs("execute issue_27529_p using @issue_27529_b", 1)
-		execSQLRequire(t, ctx, db, "set @issue_27529_b = false")
+		testutils.RequireExec(t, ctx, db, "set @issue_27529_b = false")
 		assertIDs("execute issue_27529_p using @issue_27529_b", 2)
 
-		execSQLRequire(t, ctx, db, `prepare issue_27529_bool_category from "select
+		testutils.RequireExec(t, ctx, db, `prepare issue_27529_bool_category from "select
 			json_extract(json_object('v', 'true'), '$.v') = ?,
 			json_extract(json_object('v', 'true'), '$.v') != ?,
 			json_extract(json_object('v', 'true'), '$.v') <=> ?,
 			json_extract(json_object('v', 'true'), '$.v') in (?),
 			json_extract(json_object('v', 'true'), '$.v') not in (?)"`)
 		defer execSQLMaybe(t, context.Background(), db, "deallocate prepare issue_27529_bool_category")
-		execSQLRequire(t, ctx, db, "set @issue_27529_b = true")
+		testutils.RequireExec(t, ctx, db, "set @issue_27529_b = true")
 		var preparedEqual, preparedNotEqual, preparedNullSafe, preparedIn, preparedNotIn bool
 		require.NoError(t, db.QueryRowContext(ctx, `execute issue_27529_bool_category using
 			@issue_27529_b, @issue_27529_b, @issue_27529_b, @issue_27529_b, @issue_27529_b`).Scan(
@@ -306,31 +299,31 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 			`select json_extract('16777217', '$') = cast(16777216 as float)`).Scan(&directRounded))
 		require.True(t, directRounded)
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			`prepare issue_27529_float from "select json_extract('16777217', '$') = ?"`)
 		defer execSQLMaybe(t, context.Background(), db, "deallocate prepare issue_27529_float")
-		execSQLRequire(t, ctx, db, "set @issue_27529_float = cast(16777216 as float)")
+		testutils.RequireExec(t, ctx, db, "set @issue_27529_float = cast(16777216 as float)")
 		var rounded bool
 		require.NoError(t,
 			db.QueryRowContext(ctx, "execute issue_27529_float using @issue_27529_float").Scan(&rounded))
 		require.True(t, rounded)
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			`prepare issue_27529_signed from "select json_extract('18446744073709551615', '$') = ?"`)
 		defer execSQLMaybe(t, context.Background(), db, "deallocate prepare issue_27529_signed")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"set @issue_27529_signed = cast(9223372036854775807 as signed)")
 		require.NoError(t, db.QueryRowContext(ctx,
 			"execute issue_27529_signed using @issue_27529_signed").Scan(&prepared))
 		require.False(t, prepared)
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			`prepare issue_27529_tinyint from "select json_extract('128', '$') = ?"`)
 		defer execSQLMaybe(t, context.Background(), db, "deallocate prepare issue_27529_tinyint")
 		require.NoError(t, db.QueryRowContext(ctx,
 			`select json_extract('128', '$') = cast(1 as tinyint)`).Scan(&direct))
 		require.False(t, direct)
-		execSQLRequire(t, ctx, db, "set @issue_27529_narrow = cast(1 as tinyint)")
+		testutils.RequireExec(t, ctx, db, "set @issue_27529_narrow = cast(1 as tinyint)")
 		require.NoError(t, db.QueryRowContext(ctx,
 			"execute issue_27529_tinyint using @issue_27529_narrow").Scan(&prepared))
 		require.False(t, prepared)
@@ -339,23 +332,23 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 
 		// Rebinding a reused EXECUTE across integer widths must not narrow
 		// the JSON row in either direction.
-		execSQLRequire(t, ctx, db, "set @issue_27529_narrow = cast(1 as signed)")
+		testutils.RequireExec(t, ctx, db, "set @issue_27529_narrow = cast(1 as signed)")
 		var narrowEqual bool
 		require.NoError(t, db.QueryRowContext(
 			ctx, "execute issue_27529_tinyint using @issue_27529_narrow").Scan(&narrowEqual))
 		require.False(t, narrowEqual)
-		execSQLRequire(t, ctx, db, "set @issue_27529_narrow = cast(1 as tinyint)")
+		testutils.RequireExec(t, ctx, db, "set @issue_27529_narrow = cast(1 as tinyint)")
 		require.NoError(t, db.QueryRowContext(ctx,
 			"execute issue_27529_tinyint using @issue_27529_narrow").Scan(&narrowEqual))
 		require.False(t, narrowEqual)
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			`prepare issue_27529_utinyint from "select json_extract('256', '$') = ?"`)
 		defer execSQLMaybe(t, context.Background(), db, "deallocate prepare issue_27529_utinyint")
 		require.NoError(t, db.QueryRowContext(ctx,
 			`select json_extract('256', '$') = cast(1 as tinyint unsigned)`).Scan(&direct))
 		require.False(t, direct)
-		execSQLRequire(t, ctx, db, "set @issue_27529_unsigned = cast(1 as tinyint unsigned)")
+		testutils.RequireExec(t, ctx, db, "set @issue_27529_unsigned = cast(1 as tinyint unsigned)")
 		require.NoError(t, db.QueryRowContext(ctx,
 			"execute issue_27529_utinyint using @issue_27529_unsigned").Scan(&prepared))
 		require.False(t, prepared)
@@ -369,10 +362,10 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 		require.Equal(t, int64(9007199254740993), exactDecimalCast,
 			"JSON DECIMAL integer casts must truncate exactly without FLOAT64 rounding")
 
-		execSQLRequire(t, ctx, db, `prepare issue_27529_decimal from "select
+		testutils.RequireExec(t, ctx, db, `prepare issue_27529_decimal from "select
 			json_extract(json_array(cast(9007199254740992.1 as decimal(20,1))), '$[0]') = ?"`)
 		defer execSQLMaybe(t, context.Background(), db, "deallocate prepare issue_27529_decimal")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"set @issue_27529_decimal = cast(9007199254740993.1 as decimal(20,1))")
 		var decimalEqual bool
 		require.NoError(t, db.QueryRowContext(
@@ -381,10 +374,10 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 			"prepared DECIMAL comparison must distinguish adjacent exact values above 2^53")
 
 		t.Run("mixed numeric correlated partitions", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table "+dbName+".outer_float(f float)")
-			execSQLRequire(t, ctx, db, "create table "+dbName+".inner_json(id int primary key, j json)")
-			execSQLRequire(t, ctx, db, "insert into "+dbName+".outer_float values (16777216)")
-			execSQLRequire(t, ctx, db, "insert into "+dbName+".inner_json values (1, '16777216'), (2, '16777217')")
+			testutils.RequireExec(t, ctx, db, "create table "+dbName+".outer_float(f float)")
+			testutils.RequireExec(t, ctx, db, "create table "+dbName+".inner_json(id int primary key, j json)")
+			testutils.RequireExec(t, ctx, db, "insert into "+dbName+".outer_float values (16777216)")
+			testutils.RequireExec(t, ctx, db, "insert into "+dbName+".inner_json values (1, '16777216'), (2, '16777217')")
 			outer, inner := dbName+".outer_float o", dbName+".inner_json i"
 			for _, pred := range []string{"i.j = o.f", "o.f = i.j", "i.j <=> o.f", "o.f <=> i.j"} {
 				t.Run(pred, func(t *testing.T) {
@@ -454,19 +447,16 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 				require.True(t, got)
 			})
 			t.Run("single value group by proof", func(t *testing.T) {
-				conn, err := db.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, db)
 				defer conn.Close()
 				var oldMode string
 				require.NoError(t, conn.QueryRowContext(ctx, "select @@session.sql_mode").Scan(&oldMode))
 				defer func() {
 					cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 					defer cleanupCancel()
-					_, restoreErr := conn.ExecContext(cleanupCtx, "set session sql_mode = ?", oldMode)
-					require.NoError(t, restoreErr)
+					testutils.RequireExec(t, cleanupCtx, conn, "set session sql_mode = ?", oldMode)
 				}()
-				_, err = conn.ExecContext(ctx, "set session sql_mode='ONLY_FULL_GROUP_BY'")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "set session sql_mode='ONLY_FULL_GROUP_BY'")
 				for _, pred := range []string{"j=cast(16777216 as float)", "cast(16777216 as float)=j", "cast(j as float)=cast(16777216 as float)"} {
 					t.Run(pred, func(t *testing.T) {
 						var value string
@@ -493,11 +483,9 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 						defer func() {
 							cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 							defer cleanupCancel()
-							_, cleanupErr := conn.ExecContext(cleanupCtx, "deallocate prepare json_group_value")
-							require.NoError(t, cleanupErr)
+							testutils.RequireExec(t, cleanupCtx, conn, "deallocate prepare json_group_value")
 						}()
-						_, err := conn.ExecContext(ctx, "set @json_group_peer=cast(16777216 as float)")
-						require.NoError(t, err)
+						testutils.RequireExec(t, ctx, conn, "set @json_group_peer=cast(16777216 as float)")
 						var value string
 						var count int64
 						err = conn.QueryRowContext(ctx, "execute json_group_value using @json_group_peer").Scan(&value, &count)
@@ -522,8 +510,7 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 					".inner_json where j=cast('16777216' as json)").Scan(&jsonValue, &count))
 				require.Equal(t, "16777216", jsonValue)
 				require.Equal(t, int64(1), count)
-				stmt, err := conn.PrepareContext(ctx, "select j,count(*) from "+dbName+".inner_json where j=cast(? as json)")
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, "select j,count(*) from "+dbName+".inner_json where j=cast(? as json)")
 				defer stmt.Close()
 				require.NoError(t, stmt.QueryRowContext(ctx, "16777216").Scan(&jsonValue, &count))
 				require.Equal(t, "16777216", jsonValue)
@@ -533,8 +520,8 @@ func TestIssue27529JSONStringsDoNotCompareAsBooleans(t *testing.T) {
 
 		t.Run("mixed_numeric_lock_keys", func(t *testing.T) {
 			table := dbName + ".lock_keys"
-			execSQLRequire(t, ctx, db, "create table "+table+" (id bigint primary key, v int)")
-			execSQLRequire(t, ctx, db, "insert into "+table+" values (9,0),(67849,0)")
+			testutils.RequireExec(t, ctx, db, "create table "+table+" (id bigint primary key, v int)")
+			testutils.RequireExec(t, ctx, db, "insert into "+table+" values (9,0),(67849,0)")
 			type scenario struct {
 				name, query string
 				args        []any

@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
@@ -35,12 +36,10 @@ import (
 
 func TestMoIndexStatsFulltextSQL(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
@@ -48,8 +47,7 @@ func TestMoIndexStatsFulltextSQL(t *testing.T) {
 		defer cleanupSQLIntegration(t, cn, "drop database if exists index_stats_fulltext", "drop user if exists fulltext_stats_reader")
 		exec := func(query string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		exec("create database index_stats_fulltext")
 		exec("use index_stats_fulltext")
@@ -68,8 +66,7 @@ func TestMoIndexStatsFulltextSQL(t *testing.T) {
 			if !t.Run(tc.name, func(t *testing.T) {
 				exec := func(query string) {
 					t.Helper()
-					_, err := conn.ExecContext(ctx, query)
-					require.NoError(t, err, query)
+					testutils.RequireExec(t, ctx, conn, query)
 				}
 				exec("create table " + tc.name + "(id bigint primary key,body text)")
 				exec("insert into " + tc.name + " values(1,'apple apple banana'),(2,'apple pear'),(3,'banana')")
@@ -180,8 +177,7 @@ func TestMoIndexStatsFulltextSQL(t *testing.T) {
 				}
 				require.Equal(t, float64(1), metrics["min_document_frequency"])
 				require.Equal(t, float64(2), metrics["max_document_frequency"])
-				reader, err := sql.Open("mysql", fmt.Sprintf("fulltext_stats_reader:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-				require.NoError(t, err)
+				reader := testutils.OpenMySQL(t, fmt.Sprintf("fulltext_stats_reader:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 				defer reader.Close()
 				rows, err := reader.QueryContext(ctx, query)
 				if rows != nil {

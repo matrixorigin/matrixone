@@ -34,8 +34,7 @@ func TestParsePerform(t *testing.T) {
 		{input: "perform select 1 union all select 2 order by 1 limit 1", want: "perform select 1 union all select 2 order by 1 limit 1"},
 	} {
 		t.Run(test.input, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.input, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.input)
 			selectStmt, ok := stmt.(*tree.Select)
 			require.True(t, ok)
 			require.True(t, selectStmt.IsPerform)
@@ -53,8 +52,7 @@ func TestPerformKeywordRemainsUsableAsIdentifier(t *testing.T) {
 		"select perform from perform",
 		"select 1 as perform",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		stmt.Free()
 	}
 }
@@ -80,8 +78,7 @@ func TestRejectUnsupportedPerformForms(t *testing.T) {
 }
 
 func TestParsePerformSelectIntoOutfile(t *testing.T) {
-	stmt, err := ParseOne(context.Background(), "perform select 1 into outfile 'result.csv'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "perform select 1 into outfile 'result.csv'")
 	selectStmt, ok := stmt.(*tree.Select)
 	require.True(t, ok)
 	require.True(t, selectStmt.IsPerform)

@@ -186,8 +186,7 @@ func TestAsciiRegisteredOverloadsReturnInt32(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, "ascii", []types.Type{test.input})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "ascii", []types.Type{test.input})
 			require.Equal(t, types.T_int32, resolved.GetReturnType().Oid)
 
 			functionID, overloadID := DecodeOverloadID(resolved.GetEncodedOverloadID())
@@ -738,8 +737,7 @@ func TestGeometrySRIDOverloadsResolve(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, tc.function, tc.args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, tc.function, tc.args)
 			_, overload := DecodeOverloadID(resolved.GetEncodedOverloadID())
 			require.Equal(t, tc.overload, overload)
 			require.Equal(t, tc.returnOID, resolved.GetReturnType().Oid)
@@ -2517,20 +2515,17 @@ func TestBinTypeMatchPreservesNumericOverloads(t *testing.T) {
 		types.T_varbinary,
 		types.T_blob,
 	} {
-		got, err := GetFunctionByName(proc.Ctx, "bin", []types.Type{typ.ToType()})
-		require.NoError(t, err)
+		got := mustResolveFunction(t, proc.Ctx, "bin", []types.Type{typ.ToType()})
 		require.Equal(t, int32(10), got.overloadId)
 		require.False(t, got.needCast)
 	}
 
-	parameter, err := GetFunctionByName(proc.Ctx, "bin", []types.Type{types.T_any.ToType()})
-	require.NoError(t, err)
+	parameter := mustResolveFunction(t, proc.Ctx, "bin", []types.Type{types.T_any.ToType()})
 	require.Equal(t, int32(11), parameter.overloadId)
 	require.False(t, parameter.needCast)
 	require.Empty(t, parameter.targetTypes)
 
-	numeric, err := GetFunctionByName(proc.Ctx, "bin", []types.Type{types.T_int64.ToType()})
-	require.NoError(t, err)
+	numeric := mustResolveFunction(t, proc.Ctx, "bin", []types.Type{types.T_int64.ToType()})
 	require.Equal(t, int32(7), numeric.overloadId)
 	require.False(t, numeric.needCast)
 }
@@ -2961,10 +2956,9 @@ func TestJsonQuoteReturnType(t *testing.T) {
 	_, err = GetFunctionByName(proc.Ctx, "json_quote", []types.Type{types.T_any.ToType()})
 	require.Error(t, err, "T_any cannot identify either a prepared parameter or SQL NULL")
 
-	unboundedText, err := GetFunctionByName(proc.Ctx, "json_quote", []types.Type{
+	unboundedText := mustResolveFunction(t, proc.Ctx, "json_quote", []types.Type{
 		types.NewWithCharset(types.T_text, 0, 0, types.CharsetUTF8),
 	})
-	require.NoError(t, err)
 	require.Equal(t, types.NewWithCharset(types.T_text, types.MaxLongTextLen, 0, types.CharsetUTF8MB4Bin), unboundedText.GetReturnType())
 }
 
@@ -3035,8 +3029,7 @@ func TestJsonUnquoteTextTypeContract(t *testing.T) {
 		types.NewWithCharset(types.T_text, types.MaxMediumTextLen, 0, types.CharsetUTF8),
 		types.NewWithCharset(types.T_text, types.MaxLongTextLen, 0, types.CharsetUTF8MB4Bin),
 	} {
-		resolved, err := GetFunctionByName(context.Background(), "json_unquote", []types.Type{input})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), "json_unquote", []types.Type{input})
 		result := resolved.GetReturnType()
 		if input.Oid == types.T_char {
 			require.Equal(t, types.T_varchar, result.Oid)
@@ -3049,8 +3042,7 @@ func TestJsonUnquoteTextTypeContract(t *testing.T) {
 		require.False(t, needCast)
 	}
 	for _, input := range []types.Type{types.T_json.ToType(), types.T_any.ToType()} {
-		resolved, err := GetFunctionByName(context.Background(), "json_unquote", []types.Type{input})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), "json_unquote", []types.Type{input})
 		require.Equal(t, types.CharsetUTF8MB4Bin, resolved.GetReturnType().Charset)
 	}
 }
@@ -3947,8 +3939,7 @@ func TestSpaceDecimalUsesMySQLRounding(t *testing.T) {
 		NewFunctionTestInput(decimalType, values, nil),
 	)
 
-	resolved, err := GetFunctionByName(context.Background(), "space", []types.Type{decimalType})
-	require.NoError(t, err)
+	resolved := mustResolveFunction(t, context.Background(), "space", []types.Type{decimalType})
 	targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 	require.True(t, shouldCast)
 	require.Equal(t, []types.Type{types.T_int64.ToType()}, targets)
@@ -4701,8 +4692,7 @@ func TestStringTimeExtractRegisteredOverloads(t *testing.T) {
 				input := newVectorByType(proc.Mp(), inputType.ToType(), inputValues, nil)
 				defer input.Free(proc.Mp())
 
-				fn, err := GetFunctionByName(proc.Ctx, functionCase.name, []types.Type{inputType.ToType()})
-				require.NoError(t, err)
+				fn := mustResolveFunction(t, proc.Ctx, functionCase.name, []types.Type{inputType.ToType()})
 				require.Equal(t, functionCase.returnType, fn.GetReturnType().Oid)
 
 				out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, len(inputValues))
@@ -4811,8 +4801,7 @@ func TestHexNumericTypeResolution(t *testing.T) {
 		{name: "varchar", typ: types.T_varchar.ToType(), overloadID: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "hex", []types.Type{tc.typ})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), "hex", []types.Type{tc.typ})
 			require.Equal(t, tc.overloadID, resolved.overloadId)
 			castTypes, cast := resolved.ShouldDoImplicitTypeCast()
 			require.Equal(t, tc.cast, cast)
@@ -5182,8 +5171,7 @@ func TestMd5LargeStringUsesFullValue(t *testing.T) {
 			defer input.Free(proc.Mp())
 			require.NoError(t, vector.AppendBytes(input, payload, false, proc.Mp()))
 
-			fn, err := GetFunctionByName(proc.Ctx, "md5", []types.Type{test.typ})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, "md5", []types.Type{test.typ})
 			_, shouldCast := fn.ShouldDoImplicitTypeCast()
 			require.False(t, shouldCast)
 
@@ -5918,7 +5906,7 @@ func initRtrimTestCase() []scalarCase {
 func TestRtrim(t *testing.T) {
 	testCases := initRtrimTestCase()
 
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range testCases {
 		checkNamedFunction(t, proc, Rtrim, tc.info, tc.expect, tc.inputs...)
@@ -5926,7 +5914,7 @@ func TestRtrim(t *testing.T) {
 }
 
 func TestRtrimNullAndWhitespace(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	nulls := []bool{false, true, false, false, false, false}
 	checkFunction(t, proc, Rtrim,
@@ -5970,7 +5958,7 @@ func initReverseTestCase() []scalarCase {
 }
 
 func TestReverseConstantAndNull(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, c := range []struct {
 		name   string
@@ -6331,8 +6319,7 @@ func TestOctRegistrationExecutes(t *testing.T) {
 			input := newVectorByType(proc.Mp(), tc.typ, tc.values, nil)
 			defer input.Free(proc.Mp())
 
-			resolved, err := GetFunctionByName(proc.Ctx, "oct", []types.Type{tc.typ})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "oct", []types.Type{tc.typ})
 			require.Equal(t, types.T_varchar, resolved.GetReturnType().Oid)
 
 			out, err := RunFunctionDirectly(proc, resolved.GetEncodedOverloadID(), []*vector.Vector{input}, len(tc.want))
@@ -7229,8 +7216,7 @@ func TestFoundRows(t *testing.T) {
 
 func TestUTCTimestamp(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	fn, err := GetFunctionByName(proc.Ctx, "utc_timestamp", nil)
-	require.NoError(t, err)
+	fn := mustResolveFunction(t, proc.Ctx, "utc_timestamp", nil)
 
 	out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), nil, 1)
 	require.NoError(t, err)
@@ -11211,8 +11197,7 @@ func TestLastDayDateResultContracts(t *testing.T) {
 	}()
 
 	for _, typ := range []types.Type{types.T_varchar.ToType(), types.T_char.ToType(), types.T_date.ToType(), types.T_datetime.ToType()} {
-		f, err := GetFunctionByName(context.Background(), "last_day", []types.Type{typ})
-		require.NoError(t, err)
+		f := mustResolveFunction(t, context.Background(), "last_day", []types.Type{typ})
 		require.Equal(t, types.T_date, f.GetReturnType().Oid)
 		require.False(t, DeduceNotNullable(f.GetEncodedOverloadID(), []*plan.Expr{{Typ: plan.Type{Id: int32(typ.Oid), NotNullable: true}}}))
 	}

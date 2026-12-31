@@ -68,8 +68,7 @@ func TestDeepRuntimeFilterLineageAndGuards(t *testing.T) {
 			require.NoError(t, err)
 			right, err := appendCastBeforeExpr(b.GetContext(), GetColExpr(charType, 3, 1), varcharType)
 			require.NoError(t, err)
-			predicate, err := BindFuncExprImplByPlanExpr(b.GetContext(), "<>", []*planpb.Expr{left, right})
-			require.NoError(t, err)
+			predicate := mustBindFunction(t, b.GetContext(), "<>", []*planpb.Expr{left, right})
 			b.qry.Nodes[5].FilterList = []*planpb.Expr{predicate}
 		}},
 		{name: "fallible skipped sibling", edit: func(b *QueryBuilder) {
@@ -361,8 +360,7 @@ func TestAggregateArgumentIsTotal(t *testing.T) {
 		return GetColExpr(planpb.Type{Id: int32(oid), Width: width}, 1, 0)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, b.GetContext(), name, args)
 		return expr
 	}
 	cast := func(arg *planpb.Expr, oid types.T, width int32) *planpb.Expr {

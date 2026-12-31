@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,10 +33,8 @@ func TestIssue30245LockingReadRetriesBeforeLimit(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
 		open := func(index int) *sql.DB {
-			cn, err := c.GetCNService(index)
-			require.NoError(t, err)
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, index)
+			db := testutils.OpenCN(t, cn)
 			return db
 		}
 		db := open(0)
@@ -43,14 +42,14 @@ func TestIssue30245LockingReadRetriesBeforeLimit(t *testing.T) {
 		remoteDB := open(1)
 		defer remoteDB.Close()
 		const database = "issue_30245_locking_read"
-		execSQLRequire(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
-			execSQLRequire(t, cleanupCtx, db, "drop database "+database)
+			testutils.RequireExec(t, cleanupCtx, db, "drop database "+database)
 		}()
 		const table = database + ".t"
-		execSQLRequire(t, ctx, db, "create table "+table+"(id varchar(16) primary key, c int)")
+		testutils.RequireExec(t, ctx, db, "create table "+table+"(id varchar(16) primary key, c int)")
 		var tableID uint64
 		require.NoError(t, db.QueryRowContext(ctx,
 			"select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='t'", database).Scan(&tableID))
@@ -83,8 +82,7 @@ func TestIssue30245LockingReadRetriesBeforeLimit(t *testing.T) {
 				if tc.remote {
 					readerDB = remoteDB
 				}
-				reader, err := readerDB.Conn(ctx)
-				require.NoError(t, err)
+				reader := testutils.RequireConn(t, ctx, readerDB)
 				defer reader.Close()
 				var savedIsolation string
 				var savedLimit uint64
@@ -93,9 +91,8 @@ func TestIssue30245LockingReadRetriesBeforeLimit(t *testing.T) {
 				defer func() {
 					cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 					defer cleanupCancel()
-					_, err := reader.ExecContext(cleanupCtx, fmt.Sprintf(
+					testutils.RequireExec(t, cleanupCtx, reader, fmt.Sprintf(
 						"set session transaction_isolation='%s', sql_select_limit=%d", savedIsolation, savedLimit))
-					require.NoError(t, err)
 				}()
 				isolation := "READ-COMMITTED"
 				if tc.repeatable {
@@ -105,7 +102,7 @@ func TestIssue30245LockingReadRetriesBeforeLimit(t *testing.T) {
 				if tc.sessionLimit {
 					selectLimit = 1
 				}
-				_, err = reader.ExecContext(ctx, fmt.Sprintf(
+				_, err := reader.ExecContext(ctx, fmt.Sprintf(
 					"set session transaction_isolation='%s', sql_select_limit=%d", isolation, selectLimit))
 				require.NoError(t, err)
 				q := "select c from " + table + " where id=? " + tc.suffix + " for update"
@@ -128,7 +125,7 @@ func TestIssue30245LockingReadRetriesBeforeLimit(t *testing.T) {
 						queryCtx, queryCancel := context.WithTimeout(ctx, 20*time.Second)
 						defer queryCancel()
 						id := fmt.Sprintf("r%d_%d", index, trial)
-						execSQLRequire(t, queryCtx, db, "insert into "+table+" values('"+id+"',0)")
+						testutils.RequireExec(t, queryCtx, db, "insert into "+table+" values('"+id+"',0)")
 						holder, err := db.BeginTx(queryCtx, nil)
 						require.NoError(t, err)
 						defer holder.Rollback()
@@ -136,8 +133,7 @@ func TestIssue30245LockingReadRetriesBeforeLimit(t *testing.T) {
 						require.NoError(t, holder.QueryRowContext(queryCtx,
 							"select c from "+table+" where id=? for update", id).Scan(&old))
 						require.Zero(t, old)
-						_, err = holder.ExecContext(queryCtx, "update "+table+" set c=1 where id=?", id)
-						require.NoError(t, err)
+						testutils.RequireExec(t, queryCtx, holder, "update "+table+" set c=1 where id=?", id)
 						readTxn, err := reader.BeginTx(queryCtx, nil)
 						require.NoError(t, err)
 						defer readTxn.Rollback()

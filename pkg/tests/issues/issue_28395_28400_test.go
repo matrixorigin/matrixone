@@ -33,15 +33,12 @@ func TestIssue28395And28400StringIntegerConversions(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
@@ -54,8 +51,7 @@ func TestIssue28395And28400StringIntegerConversions(t *testing.T) {
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
-			_, err := conn.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanupCtx, conn, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
 		exec(t, fmt.Sprintf("use `%s`", dbName))
 
@@ -218,8 +214,7 @@ func TestIssue28395And28400StringIntegerConversions(t *testing.T) {
 			require.False(t, rows.Next())
 			require.NoError(t, rows.Err())
 
-			stmt, err := conn.PrepareContext(ctx, "select sha2('hello', ?)")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select sha2('hello', ?)")
 			defer stmt.Close()
 			var boundDigest sql.NullString
 			err = stmt.QueryRowContext(ctx, "256tail").Scan(&boundDigest)

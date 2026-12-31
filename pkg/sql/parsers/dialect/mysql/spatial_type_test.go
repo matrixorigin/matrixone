@@ -28,8 +28,7 @@ import (
 // parsed type.
 func parseColumnType(t *testing.T, colSQL string) *tree.T {
 	t.Helper()
-	stmt, err := ParseOne(context.Background(), "create table t (g "+colSQL+")", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "create table t (g "+colSQL+")")
 	ct, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
 	require.Len(t, ct.Defs, 1)
@@ -102,11 +101,9 @@ func TestPointFunctionCall(t *testing.T) {
 		require.Len(t, call.Exprs, 2)
 
 		formatted := tree.String(stmt, dialect.MYSQL)
-		_, err = ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		mustParseStatement(t, context.Background(), formatted)
 	}
 
 	// POINT remains usable as a geometry type and a column identifier.
-	_, err := ParseOne(context.Background(), "create table t (point point)", 1)
-	require.NoError(t, err)
+	mustParseStatement(t, context.Background(), "create table t (point point)")
 }

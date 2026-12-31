@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,7 +30,7 @@ func runAssignmentIgnoreStringCast(t *testing.T, sourceType, targetType types.Ty
 	values []string, nulls []bool, binary bool) (*vector.Vector, *numericWarningSession, error) {
 	t.Helper()
 	session := &numericWarningSession{}
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -59,7 +60,7 @@ func runAssignmentStringCast(t *testing.T, targetType types.Type,
 	values []string, nulls []bool, sqlMode string) (*vector.Vector, *numericWarningSession, error) {
 	t.Helper()
 	session := &numericWarningSession{}
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -664,7 +665,7 @@ func TestAssignmentDecimalTextStrictControls(t *testing.T) {
 }
 
 func TestNonStrictStringAssignmentClipsNegativeMagnitude(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())

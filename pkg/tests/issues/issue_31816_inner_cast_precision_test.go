@@ -47,11 +47,9 @@ func TestIssue31816InnerCastPrecisionThroughDML(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		rootCtx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		defer db.Close()
 		defer func() {
 			dropCtx, dropCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -60,16 +58,14 @@ func TestIssue31816InnerCastPrecisionThroughDML(t *testing.T) {
 				t.Errorf("issue31816 cleanup drop failed: %v", derr)
 			}
 		}()
-		conn, err := db.Conn(rootCtx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, rootCtx, db)
 		defer conn.Close()
 
 		// Subtest-local helpers take the subtest's t so fatal assertions mark
 		// the running subtest instead of the parent.
 		execOK := func(t *testing.T, stmt string) {
 			t.Helper()
-			_, err := conn.ExecContext(rootCtx, stmt)
-			require.NoError(t, err)
+			testutils.RequireExec(t, rootCtx, conn, stmt)
 		}
 		execErr := func(t *testing.T, stmt string, name string) error {
 			t.Helper()
@@ -351,11 +347,9 @@ func TestIssue31816FoldedMetadataWireOracle(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		rootCtx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		defer db.Close()
 		defer func() {
 			dropCtx, dropCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -364,13 +358,11 @@ func TestIssue31816FoldedMetadataWireOracle(t *testing.T) {
 				t.Errorf("issue31816 fold cleanup drop failed: %v", derr)
 			}
 		}()
-		conn, err := db.Conn(rootCtx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, rootCtx, db)
 		defer conn.Close()
 		execOK := func(t *testing.T, stmt string) {
 			t.Helper()
-			_, err := conn.ExecContext(rootCtx, stmt)
-			require.NoError(t, err)
+			testutils.RequireExec(t, rootCtx, conn, stmt)
 		}
 		valueOf := func(t *testing.T, name, query string) string {
 			t.Helper()
@@ -451,11 +443,9 @@ func TestIssue31816StoredUdfBodyCompatibility(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		rootCtx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		defer db.Close()
 		defer func() {
 			dropCtx, dropCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -464,13 +454,11 @@ func TestIssue31816StoredUdfBodyCompatibility(t *testing.T) {
 				t.Errorf("issue31816 udf cleanup drop failed: %v", derr)
 			}
 		}()
-		conn, err := db.Conn(rootCtx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, rootCtx, db)
 		defer conn.Close()
 		execOK := func(t *testing.T, stmt string) {
 			t.Helper()
-			_, err := conn.ExecContext(rootCtx, stmt)
-			require.NoError(t, err)
+			testutils.RequireExec(t, rootCtx, conn, stmt)
 		}
 		valueOf := func(t *testing.T, name, query string) string {
 			t.Helper()
@@ -534,11 +522,9 @@ func TestIssue31816Review6018431168Regressions(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		rootCtx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		defer db.Close()
 		defer func() {
 			dropCtx, dropCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -547,13 +533,11 @@ func TestIssue31816Review6018431168Regressions(t *testing.T) {
 				t.Errorf("issue31816 rv cleanup drop failed: %v", derr)
 			}
 		}()
-		conn, err := db.Conn(rootCtx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, rootCtx, db)
 		defer conn.Close()
 		execOK := func(t *testing.T, stmt string) {
 			t.Helper()
-			_, err := conn.ExecContext(rootCtx, stmt)
-			require.NoError(t, err)
+			testutils.RequireExec(t, rootCtx, conn, stmt)
 		}
 		valueOf := func(t *testing.T, name, query string) string {
 			t.Helper()
@@ -568,8 +552,7 @@ func TestIssue31816Review6018431168Regressions(t *testing.T) {
 			if mode != "" {
 				modeReset = "'" + mode + "'"
 			}
-			_, modeErr := conn.ExecContext(rootCtx, "set sql_mode="+modeReset)
-			require.NoError(t, modeErr)
+			testutils.RequireExec(t, rootCtx, conn, "set sql_mode="+modeReset)
 			_, eerr := conn.ExecContext(rootCtx, stmt)
 			return eerr
 		}
@@ -898,13 +881,10 @@ func TestIssue31816PersistedAuthoringCloneAndDump(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const src = "issue31816_authoring"
 		const clone = "issue31816_authoring_clone"
@@ -921,8 +901,7 @@ func TestIssue31816PersistedAuthoringCloneAndDump(t *testing.T) {
 		}()
 		exec := func(q string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		scalar := func(q, expected string) {
 			t.Helper()
@@ -992,10 +971,8 @@ func TestIssue31816PreparedProcedureAuthoringPolicy(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		defer func() {
 			clean, stop := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1005,13 +982,11 @@ func TestIssue31816PreparedProcedureAuthoringPolicy(t *testing.T) {
 				t.Errorf("cleanup procedure fixture: %v", err)
 			}
 		}()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(t *testing.T, q string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		value := func(t *testing.T, q string) string {
 			t.Helper()

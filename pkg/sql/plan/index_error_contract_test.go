@@ -87,7 +87,7 @@ func TestRegularIndexCancellationDoesNotPublishChild(t *testing.T) {
 }
 
 func TestRegularIndexMergeDeclineReturnsCancellation(t *testing.T) {
-	compiler := NewMockCompilerContext(true, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, true)
 	ctx, cancel := context.WithCancelCause(context.Background())
 	stop := errors.New("stop before merge enumeration")
 	cancel(stop)

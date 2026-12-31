@@ -25,6 +25,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
 )
@@ -34,22 +35,18 @@ import (
 // or an external rollout/QA acceptance record.
 func TestInsertRowAliasSQLContracts(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?clientFoundRows=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?clientFoundRows=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const schema = "insert_row_alias_contract"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 		exec := func(q string, args ...any) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q, args...)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q, args...)
 		}
 		scalar := func(q, want string) {
 			t.Helper()
@@ -80,8 +77,7 @@ func TestInsertRowAliasSQLContracts(t *testing.T) {
 		scalar("select concat(a,',',b) from keyed", "60,70")
 		exec("rollback")
 		scalar("select concat(a,',',b) from keyed", "9,3")
-		p, err := conn.PrepareContext(ctx, "insert into keyed(id,a) values(1,?) as n on duplicate key update a=n.a,b=?")
-		require.NoError(t, err)
+		p := testutils.RequirePrepare(t, ctx, conn, "insert into keyed(id,a) values(1,?) as n on duplicate key update a=n.a,b=?")
 		defer p.Close()
 		result, err := p.ExecContext(ctx, int64(9), int64(3))
 		require.NoError(t, err)
@@ -168,18 +164,14 @@ func TestInsertRowAliasSQLContracts(t *testing.T) {
 
 func TestInsertRowAliasRollbackAfterWorkspaceWrites(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		peer, err := db.Conn(ctx)
-		require.NoError(t, err)
+		peer := testutils.RequireConn(t, ctx, db)
 		defer peer.Close()
 
 		const schema = "odku_workspace_rollback"
@@ -188,13 +180,11 @@ func TestInsertRowAliasRollbackAfterWorkspaceWrites(t *testing.T) {
 		defer func() {
 			rollbackCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			_, err := conn.ExecContext(rollbackCtx, "rollback")
-			require.NoError(t, err)
+			testutils.RequireExec(t, rollbackCtx, conn, "rollback")
 		}()
 		exec := func(conn *sql.Conn, query string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		type row struct{ id, v int }
 		check := func(conn *sql.Conn, where string, want ...row) {
@@ -229,8 +219,7 @@ func TestInsertRowAliasRollbackAfterWorkspaceWrites(t *testing.T) {
 			wantRows = append(wantRows, row{id, id + 10})
 		}
 		stmt.WriteString(" as n(k,x) on duplicate key update v=n.x")
-		prepared, err := conn.PrepareContext(ctx, stmt.String())
-		require.NoError(t, err)
+		prepared := testutils.RequirePrepare(t, ctx, conn, stmt.String())
 		defer prepared.Close()
 
 		var connID, tableID uint64
@@ -272,7 +261,7 @@ func TestInsertRowAliasRollbackAfterWorkspaceWrites(t *testing.T) {
 		exec(peer, "insert into "+table+" values (90001, 91)")
 		check(peer, "id=90001", row{90001, 91})
 		checkWrites(0)
-		_, err = conn.ExecContext(ctx, "insert into "+table+
+		_, err := conn.ExecContext(ctx, "insert into "+table+
 			" values (1, NULL), (2, 12) as n(k,x) on duplicate key update v=n.x")
 		var wire *mysql.MySQLError
 		require.ErrorAs(t, err, &wire)

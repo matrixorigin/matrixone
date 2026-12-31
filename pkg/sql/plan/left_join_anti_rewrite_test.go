@@ -22,13 +22,12 @@ import (
 )
 
 func TestLeftJoinNullFilterRewritesToAnti(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicalPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicalPlan := mustPlan(t, mock, `
 		select n.n_nationkey
 		from nation n
 		left join region r on n.n_regionkey = r.r_regionkey
 		where r.r_regionkey is null`)
-	require.NoError(t, err)
 
 	query := logicalPlan.GetQuery()
 	require.True(t, reachableLeftAntiPlanHasJoinType(query, planpb.Node_ANTI))
@@ -39,12 +38,11 @@ func TestLeftJoinNullFilterRollbackHintKeepsLeftJoin(t *testing.T) {
 
 	setPlanTestGlobalVariable(t, "", "optimizer_hints", "outerAntiPlanning=1")
 
-	logicalPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicalPlan := mustPlanSQL(t, `
 		select n.n_nationkey
 		from nation n
 		left join region r on n.n_regionkey = r.r_regionkey
 		where r.r_regionkey is null`)
-	require.NoError(t, err)
 
 	query := logicalPlan.GetQuery()
 	require.True(t, reachableLeftAntiPlanHasJoinType(query, planpb.Node_LEFT), query.String())
@@ -62,12 +60,11 @@ func TestLeftJoinNullFilterRetainedPredicateVolatility(t *testing.T) {
 		{name: "nested volatile predicate", predicate: "rand() + 1 < 1.5"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicalPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+			logicalPlan := mustPlanSQL(t, `
 				select n.n_nationkey
 				from nation n
 				left join region r on n.n_regionkey = r.r_regionkey
 				where `+test.predicate+` and r.r_regionkey is null`)
-			require.NoError(t, err)
 
 			query := logicalPlan.GetQuery()
 			require.Equal(t, test.wantAnti, reachableLeftAntiPlanHasJoinType(query, planpb.Node_ANTI), query.String())
@@ -77,62 +74,46 @@ func TestLeftJoinNullFilterRetainedPredicateVolatility(t *testing.T) {
 }
 
 func TestLeftJoinNullFilterAntiRewriteFailsClosed(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "nullable right marker",
-			sql: `select n.n_nationkey
+	tests := []namedSQL{
+		{"nullable right marker",
+			`select n.n_nationkey
 				from nation n
 				left join region r on n.n_regionkey = r.r_regionkey
-				where r.r_comment is null`,
-		},
-		{
-			name: "right payload remains observable",
-			sql: `select r.r_name
+				where r.r_comment is null`},
+		{"right payload remains observable",
+			`select r.r_name
 				from nation n
 				left join region r on n.n_regionkey = r.r_regionkey
-				where r.r_regionkey is null`,
-		},
-		{
-			name: "another right predicate remains observable",
-			sql: `select n.n_nationkey
+				where r.r_regionkey is null`},
+		{"another right predicate remains observable",
+			`select n.n_nationkey
 				from nation n
 				left join region r on n.n_regionkey = r.r_regionkey
-				where r.r_regionkey is null and r.r_comment is null`,
-		},
-		{
-			name: "null marker under or",
-			sql: `select n.n_nationkey
+				where r.r_regionkey is null and r.r_comment is null`},
+		{"null marker under or",
+			`select n.n_nationkey
 				from nation n
 				left join region r on n.n_regionkey = r.r_regionkey
-				where r.r_regionkey is null or n.n_nationkey = 1`,
-		},
-		{
-			name: "computed marker can raise an error",
-			sql: `select n.n_nationkey
+				where r.r_regionkey is null or n.n_nationkey = 1`},
+		{"computed marker can raise an error",
+			`select n.n_nationkey
 				from nation n
 				left join region r on n.n_regionkey = r.r_regionkey
-				where json_object(r.r_regionkey, 1) is null`,
-		},
-		{
-			name: "materialized computed marker can raise an error",
-			sql: `select n.n_nationkey
+				where json_object(r.r_regionkey, 1) is null`},
+		{"materialized computed marker can raise an error",
+			`select n.n_nationkey
 				from nation n
 				left join (
 					select r_regionkey, json_object(r_regionkey, 1) as marker
 					from region
 				) r on n.n_regionkey = r.r_regionkey
-				where r.marker is null`,
-		},
+				where r.marker is null`},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			logicalPlan, err := runOneStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicalPlan := mustPlan(t, mock, test.sql)
 
 			query := logicalPlan.GetQuery()
 			require.True(t, reachableLeftAntiPlanHasJoinType(query, planpb.Node_LEFT), query.String())

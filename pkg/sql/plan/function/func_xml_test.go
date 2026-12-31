@@ -153,8 +153,7 @@ func TestXMLRegistration(t *testing.T) {
 				args[i] = typ.ToType()
 				exprs[i] = &plan.Expr{Typ: plan.Type{Id: int32(typ), NotNullable: true}}
 			}
-			r, err := GetFunctionByName(context.Background(), tc.name, args)
-			require.NoError(t, err)
+			r := mustResolveFunction(t, context.Background(), tc.name, args)
 			require.Equal(t, tc.id, r.fid)
 			require.Equal(t, types.T_text, r.retType.Oid)
 			require.Equal(t, int32(types.MaxLongTextLen), r.retType.Width)

@@ -20,14 +20,13 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
 func leftJoinCountTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	b := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	keyType := plan.Type{Id: int32(types.T_int32), NotNullable: true}
 	valueType := plan.Type{Id: int32(types.T_int64), NotNullable: true}
@@ -41,16 +40,14 @@ func leftJoinCountTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	right := b.appendNode(&plan.Node{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{rightTag},
 		TableDef: rightDef, Stats: &plan.Stats{Outcnt: 100}}, nil)
 	b.tag2Table[leftTag], b.tag2Table[rightTag] = leftDef, rightDef
-	on, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*plan.Expr{
+	on := mustBindFunction(t, b.GetContext(), "=", []*plan.Expr{
 		GetColExpr(keyType, leftTag, 0), GetColExpr(keyType, rightTag, 0)})
-	require.NoError(t, err)
 	join := b.appendNode(&plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_LEFT,
 		Children: []int32{left, right}, OnList: []*plan.Expr{on}}, nil)
 	outerValueType := valueType
 	outerValueType.NotNullable = false
-	count, err := BindFuncExprImplByPlanExpr(b.GetContext(), "count", []*plan.Expr{
+	count := mustBindFunction(t, b.GetContext(), "count", []*plan.Expr{
 		GetColExpr(outerValueType, rightTag, 1)})
-	require.NoError(t, err)
 	groupTag, countTag := b.genNewBindTag(), b.genNewBindTag()
 	agg := b.appendNode(&plan.Node{NodeType: plan.Node_AGG, Children: []int32{join},
 		BindingTags: []int32{groupTag, countTag}, AggList: []*plan.Expr{count}}, nil)
@@ -98,8 +95,7 @@ func TestLeftJoinColumnCountCompositeEquality(t *testing.T) {
 
 func mustLeftJoinCountAnd(t *testing.T, b *QueryBuilder, left, right *plan.Expr) *plan.Expr {
 	t.Helper()
-	expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), "and", []*plan.Expr{left, right})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, b.GetContext(), "and", []*plan.Expr{left, right})
 	return expr
 }
 
@@ -149,10 +145,8 @@ func TestLeftJoinColumnCountRejections(t *testing.T) {
 				rightExpr := GetColExpr(right.TableDef.Cols[0].Typ, right.BindingTags[0], 0)
 				op := ">"
 				if name == "expression-key" {
-					var err error
-					rightExpr, err = BindFuncExprImplByPlanExpr(b.GetContext(), "+", []*plan.Expr{
+					rightExpr = mustBindFunction(t, b.GetContext(), "+", []*plan.Expr{
 						rightExpr, makePlan2Int32ConstExprWithType(1)})
-					require.NoError(t, err)
 					op = "="
 				} else if name == "null-safe" {
 					op = "<=>"
@@ -208,13 +202,11 @@ func TestLeftJoinColumnCountRejections(t *testing.T) {
 }
 
 func TestLeftJoinColumnCountSQLReachability(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-	stmt, err := mysql.ParseOne(ctx.GetContext(),
-		"select count(o_orderkey) from customer left join orders on c_custkey=o_custkey", 1)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, false)
+	stmt := mustParseStmt(t, ctx.GetContext(),
+		"select count(o_orderkey) from customer left join orders on c_custkey=o_custkey")
 	t.Cleanup(stmt.Free)
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	query := p.GetQuery()
 	found := false
 	for _, node := range query.Nodes {

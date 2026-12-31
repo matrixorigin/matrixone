@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"sort"
 	"strconv"
@@ -27,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,28 +41,24 @@ func TestNewReviewClosuresEmbeddedSQL(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const testDB = "review598closures"
 		var preexisting int
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?", testDB).Scan(&preexisting))
 		require.Zero(t, preexisting, "owned database name must not preexist: %s", testDB)
-		_, err = conn.ExecContext(ctx, "CREATE DATABASE "+testDB+"; USE "+testDB)
+		_, err := conn.ExecContext(ctx, "CREATE DATABASE "+testDB+"; USE "+testDB)
 		require.NoError(t, err, "multi-statement create-database request")
 		defer cleanupSQLIntegration(t, cn, "DROP DATABASE IF EXISTS "+testDB)
 
 		exec := func(t *testing.T, statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		readOneRow := func(t *testing.T, query string) []string {
 			t.Helper()

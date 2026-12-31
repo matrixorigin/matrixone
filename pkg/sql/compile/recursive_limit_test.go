@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/offset"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -78,7 +79,7 @@ func TestResultSortZeroLimitSkipsRecursiveProducers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewMockCompile(t)
 			t.Cleanup(c.proc.Free)
-			optimizer := plan2.NewMockOptimizer(true, newPlanTestProcess(t))
+			optimizer := plan2.NewMockOptimizer(testutil.NewPlanProcess(t))
 			stmts, err := mysql.Parse(c.proc.Ctx, cte+tc.sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
@@ -173,4 +174,41 @@ func TestRecursiveCTEVolatileOffsetSharesExecutionMemo(t *testing.T) {
 	consumerOffset, ok := consumerScopes[0].RootOp.(*offset.Offset)
 	require.True(t, ok)
 	require.Same(t, prefixLimit.PaginationShare, consumerOffset.PaginationShare)
+}
+
+func TestRecursiveMinimumRechecksLimit(t *testing.T) {
+	const sql = `with recursive r(s,v,d) as (
+        select a,a,0 from bvt_test1.t1 where a in (1,3)
+        union select s,e.a,d+1 from r join bvt_test1.t1 e on e.b=v where d<5
+    ) select z,count(*) from (select min(d) z from r group by s,v) f group by z`
+	stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	q, err := plan2.NewBaseOptimizer(plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))).Optimize(stmt, false, nil)
+	require.NoError(t, err)
+	var minimum *plan.Node
+	for _, node := range q.Nodes {
+		if plan2.RecursiveMinimumBound(q, node) != 0 {
+			minimum = node
+		}
+	}
+	require.NotNil(t, minimum)
+	c := NewMockCompile(t)
+	t.Cleanup(c.proc.Free)
+	c.anal = &AnalyzeModule{qry: q}
+	c.execType = plan2.GetExecType(q, false, true)
+	require.False(t, c.IsTpQuery())
+	for _, tc := range []struct {
+		limit           int64
+		prepare, bypass bool
+	}{{5, false, true}, {4, false, false}, {6, false, true}, {5, true, false}} {
+		c.isPrepare = tc.prepare
+		c.proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return tc.limit, nil })
+		scope := c.newEmptyMergeScope()
+		scope.Proc = c.proc.NewNoContextChildProc(0)
+		scope.setRootOperator(merge.NewArgument())
+		ss := c.compileTPGroup(minimum, []*Scope{scope}, q.Nodes)
+		t.Cleanup(func() { ReleaseScopes(ss) })
+		require.Equal(t, tc.bypass, ss[0].RootOp.OpType() == vm.Merge, tc)
+	}
 }

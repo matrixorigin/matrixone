@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -36,14 +35,12 @@ func TestTemporalInteriorDomainUsesActualCurrentTimestamp(t *testing.T) {
 	maximum := int64(types.DatetimeFromClock(9999, 12, 31, 23, 59, 59, 999999))
 	for _, name := range []string{"now", "current_timestamp"} {
 		for fsp := int32(0); fsp <= 6; fsp++ {
-			bound, err := BindFuncExprImplByPlanExpr(proc.Ctx, name, []*pb.Expr{MakePlan2Int64ConstExprWithType(int64(fsp))})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, proc.Ctx, name, []*pb.Expr{MakePlan2Int64ConstExprWithType(int64(fsp))})
 			require.True(t, temporalCandidateInteriorTimestampBound(bound))
 			for _, clock := range []int64{math.MinInt64, -1, 0, 1, math.MaxInt64} {
 				proc.Base.UnixTime = clock
 				func() {
-					exe, err := colexec.NewExpressionExecutor(proc, bound)
-					require.NoError(t, err)
+					exe := mustNewExecutor(t, proc, bound)
 					defer exe.Free()
 					got, err := exe.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 					require.NoError(t, err)
@@ -141,10 +138,8 @@ func checkInteriorTemporalUnion(t *testing.T, proc *process.Process, clock int64
 	input := bat
 	if encoded {
 		parts := []*pb.Expr{column, MakePlan2Int64ConstExprWithType(7)}
-		serial, err := BindFuncExprImplByPlanExpr(proc.Ctx, "serial", parts)
-		require.NoError(t, err)
-		encoder, err := colexec.NewExpressionExecutor(proc, serial)
-		require.NoError(t, err)
+		serial := mustBindFunction(t, proc.Ctx, "serial", parts)
+		encoder := mustNewExecutor(t, proc, serial)
 		defer encoder.Free()
 		values, err := encoder.Eval(proc, []*batch.Batch{bat}, nil)
 		require.NoError(t, err)
@@ -152,8 +147,7 @@ func checkInteriorTemporalUnion(t *testing.T, proc *process.Process, clock int64
 		input.Vecs[0] = values // encoder owns the vector
 		input.SetRowCount(bat.RowCount())
 	}
-	exe, err := colexec.NewExpressionExecutor(proc, candidate)
-	require.NoError(t, err)
+	exe := mustNewExecutor(t, proc, candidate)
 	defer exe.Free()
 	result, err := exe.Eval(proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)

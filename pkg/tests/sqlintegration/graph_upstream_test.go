@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,8 +72,7 @@ func runUpstreamGraphSuite(t *testing.T, database string, steps []upstreamGraphS
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		db, conn := openGraphDatabase(t, ctx, cn, database)
 		defer db.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+database)

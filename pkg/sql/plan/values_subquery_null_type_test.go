@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -66,8 +67,7 @@ func TestValuesWithSubqueriesTypesBareNullBranches(t *testing.T) {
 		{"insert-empty-scalar-result", "insert into dept(deptno,dname,loc) values (1,(select dname from dept where false),'x'),(2,null,'y')", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			query := p.GetQuery()
 
 			// Anchor 1 (subquery rows, including single-row statements): the
@@ -143,8 +143,7 @@ func TestValuesWithSubqueriesTypedArrayBranches(t *testing.T) {
 		{"vector-literal-literal-row", "insert into docs_vec_raw(id, payload, embedding) values (3,(select 30),null),(-3,5,'[7,8,9]'),(-4,null,null)", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			query := p.GetQuery()
 			arrayID := int32(types.T_array_float32)
 			anchored := false
@@ -193,7 +192,7 @@ func TestValuesWithSubqueriesTypedArrayBranches(t *testing.T) {
 // untouched.
 func TestValuesWithSubqueriesTypedArrayF64BranchCarrier(t *testing.T) {
 	const twinName = "docs_vec64_raw_local"
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(true, proc)
 
 	baseRef, baseDef, err := ctx.Resolve("constraint_test", "docs_vec_raw", nil, nil)
@@ -226,10 +225,8 @@ func TestValuesWithSubqueriesTypedArrayF64BranchCarrier(t *testing.T) {
 	ctx.objects[twinName] = &twinRef
 
 	sql := "insert into " + twinName + " values (1, '[1,2,3]', (select 3)), (2, null, null)"
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), sql)
+	p := mustBuildPlan(t, ctx, stmt)
 	query := p.GetQuery()
 
 	// float64 little-endian bytes of [1.0, 2.0, 3.0].
@@ -290,9 +287,7 @@ func TestValuesWithSubqueriesTypedArrayF64BranchCarrier(t *testing.T) {
 // as a bare Literal_VecVal. Uniformly with the vecf32 lowering, the row keeps
 // the checked string-to-array assignment conversion in its branch expression.
 func TestValuesWithSubqueriesTypedArrayBitBoundary(t *testing.T) {
-	for _, stmt := range []struct {
-		name, sql string
-	}{
+	for _, stmt := range []namedSQL{
 		{"insert-vecf32-bit", `insert into docs_vec_raw values (1, b'1', (select 3)), (2, null, null)`},
 		{"replace-vecf32-bit", `replace into docs_vec_raw values (1, b'1', (select 3))`},
 		// Destination-aligned but never parsed: 32 payload bits cannot pass a
@@ -303,7 +298,7 @@ func TestValuesWithSubqueriesTypedArrayBitBoundary(t *testing.T) {
 		{"insert-vecf32-all-literal-bit", `insert into docs_vec_raw values (9, b'1', 9)`},
 	} {
 		t.Run(stmt.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, stmt.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, stmt.sql)
 			require.NoError(t, err, "the bit row must plan like any VALUES row")
 			anchored := false
 			for _, node := range p.GetQuery().GetNodes() {
@@ -341,7 +336,7 @@ func TestValuesWithSubqueriesTypedArrayBitBoundary(t *testing.T) {
 	// same private-context resolver as the f64 carrier test; the shared mock
 	// schema stays untouched).
 	const twinName = "docs_vec64_bit_local"
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctx := NewMockCompilerContext(true, proc)
 	baseRef, baseDef, err := ctx.Resolve("constraint_test", "docs_vec_raw", nil, nil)
 	require.NoError(t, err)
@@ -366,9 +361,7 @@ func TestValuesWithSubqueriesTypedArrayBitBoundary(t *testing.T) {
 	ctx.objectsByQualifiedName[qualified] = &twinRef
 	ctx.objects[twinName] = &twinRef
 
-	for _, stmt := range []struct {
-		name, sql string
-	}{
+	for _, stmt := range []namedSQL{
 		{"vecf64-insert-bit-b1", "insert into " + twinName + " values (1, b'1', (select 3)), (2, null, null)"},
 		{"vecf64-replace-bit-b1", "replace into " + twinName + " values (1, b'1', (select 3))"},
 		// 64 destination-aligned payload bits: aligned for float64, still

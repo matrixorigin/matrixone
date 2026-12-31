@@ -120,10 +120,10 @@ func (c *DashboardCreator) initTaskMergeOOMRow() dashboard.Option {
 	return dashboard.Row(
 		"Merge OOM Governor",
 		c.getTimeSeries(
-			"OOM Pause Count",
+			"Merges Denied for Memory",
 			[]string{fmt.Sprintf(
 				"sum (increase(%s[$interval])) by (%s)",
-				c.getMetricWithFilter(`mo_task_merge_oom_pause_total`, ""),
+				c.getMetricWithFilter(`mo_task_merge_denied_total`, ""),
 				c.by,
 			)},
 			[]string{"{{ " + c.by + " }}"},

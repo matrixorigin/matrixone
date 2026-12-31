@@ -27,7 +27,7 @@ import (
 // comparison crosses two different member orderings.
 func newCorrelatedSpecialTypeMock(t testing.TB) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.objects["enum_l"] = &planpb.ObjectRef{Obj: 9101, ObjName: "enum_l"}
 	mock.ctxt.tables["enum_l"] = &planpb.TableDef{
 		TblId: 9101,
@@ -146,8 +146,7 @@ func TestCorrelatedExistsOnEnumSetKeysPlans(t *testing.T) {
 	}
 	for _, sql := range append(append([]string{}, failing...), controls...) {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(newCorrelatedSpecialTypeMock(t), t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, newCorrelatedSpecialTypeMock(t), sql)
 			require.NotNil(t, p)
 		})
 	}
@@ -159,9 +158,7 @@ func TestCorrelatedExistsOnEnumSetKeysPlans(t *testing.T) {
 // each through a remapped column reference, instead of leaving an unresolved
 // outer column inside the subquery scope.
 func TestCorrelatedEnumSetWrapperKeepsOuterReference(t *testing.T) {
-	p, err := runOneStmt(newCorrelatedSpecialTypeMock(t), t,
-		"select l.id from enum_l l where exists(select 1 from enum_r r where l.k=r.k)")
-	require.NoError(t, err)
+	p := mustPlan(t, newCorrelatedSpecialTypeMock(t), "select l.id from enum_l l where exists(select 1 from enum_r r where l.k=r.k)")
 
 	join := false
 	var outerPos, innerPos int32 = -1, -1
@@ -247,8 +244,7 @@ func TestCorrelatedGroupedHavingOnEnumSetKeysPlans(t *testing.T) {
 	}
 	for _, sql := range append(append([]string{}, failing...), controls...) {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(newCorrelatedSpecialTypeMock(t), t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, newCorrelatedSpecialTypeMock(t), sql)
 			require.NotNil(t, p)
 		})
 	}
@@ -344,9 +340,7 @@ func TestLooseGroupByHavingCorrelatedKeyRejected(t *testing.T) {
 	t.Run("loose local free enum key still plans", func(t *testing.T) {
 		mock := newCorrelatedSpecialTypeMock(t)
 		mock.ctxt.SetSqlModeOverride("")
-		p, err := runOneStmt(mock, t,
-			"select r.k from enum_r r group by r.id having r.k='b'")
-		require.NoError(t, err)
+		p := mustPlan(t, mock, "select r.k from enum_r r group by r.id having r.k='b'")
 		require.NotNil(t, p)
 	})
 }
@@ -419,8 +413,7 @@ func TestCorrelatedAggregateArgsOnEnumSetKeysMatchIntPolicy(t *testing.T) {
 		"select max((select r.id from int_r r where r.id=l.id)) from int_l l",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(newCorrelatedSpecialTypeMock(t), t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, newCorrelatedSpecialTypeMock(t), sql)
 			require.NotNil(t, p)
 		})
 	}

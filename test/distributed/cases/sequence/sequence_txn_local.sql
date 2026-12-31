@@ -42,12 +42,12 @@ data branch create database stl_br from stl_base;
 insert into stl_br.t(id, v) values (2, 20), (3, 30);
 
 -- I1 boundary control (v10, §0 I5): explicit-txn clone, a default INSERT
--- (issues 2), then the merge is rejected before any row apply; the
+-- (issues 2), then the dirty current operand is rejected before any row apply; the
 -- transaction stays usable and COMMIT persists the pre-merge position.
 begin;
 create database stl_dst clone stl_base;
 insert into stl_dst.t(v) values (99);
--- @regex("cannot find database", true)
+-- @regex("DATA BRANCH on a current table with uncommitted writes", true)
 data branch merge stl_br.t into stl_dst.t when conflict accept;
 select id, v from stl_dst.t order by id;
 select last_seq_num, is_called from stl_dst.s;
@@ -66,7 +66,7 @@ use stl_base;
 begin;
 create database stl_dstr clone stl_base;
 insert into stl_dstr.t(v) values (97);
--- @regex("cannot find database", true)
+-- @regex("DATA BRANCH on a current table with uncommitted writes", true)
 data branch merge stl_br.t into stl_dstr.t when conflict accept;
 rollback;
 show databases like 'stl_dstr';

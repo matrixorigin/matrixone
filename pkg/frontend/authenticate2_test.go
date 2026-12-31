@@ -15,10 +15,8 @@
 package frontend
 
 import (
-	"context"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -82,10 +80,7 @@ func Test_verifyAccountCanOperateClusterTable(t *testing.T) {
 func Test_verifyLightPrivilege(t *testing.T) {
 	catalog.SetupDefines("")
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	sys := &TenantInfo{
@@ -153,10 +148,8 @@ func Test_verifyLightPrivilege(t *testing.T) {
 }
 
 func Test_moctrl(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	sys := &TenantInfo{
@@ -273,11 +266,4 @@ func Test_hasMoCtrl(t *testing.T) {
 	}})))
 	// a DCL plan carrying no set variables is safe
 	assert.False(t, hasMoCtrl(&plan2.Plan{Plan: &plan3.Plan_Dcl{Dcl: &plan3.DataControl{}}}))
-}
-
-func newTestExecCtx(ctx context.Context, ctrl *gomock.Controller) *ExecCtx {
-	ret := &ExecCtx{
-		reqCtx: ctx,
-	}
-	return ret
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
@@ -67,7 +68,7 @@ func TestSelectLockPrivilege(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
-			p, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+			p, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t)), stmt, false, nil)
 			require.NoError(t, err)
 			var targets []string
 			for _, ref := range p.GetQuery().SelectLockReferences {
@@ -90,8 +91,7 @@ func TestSelectLockPrivilege(t *testing.T) {
 				}
 			}
 			ctrl := gomock.NewController(t)
-			ses := newSes(determinePrivilegeSetOfStatement(stmt), ctrl)
-			t.Cleanup(ses.Close)
+			ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
 			ses.SetTenantInfo(&TenantInfo{Tenant: "test_account", User: "reader", DefaultRole: "reader_role", TenantID: 1, UserID: 1, DefaultRoleID: 2})
 			results := makeSql2ExecResult2(1, nil, nil, nil, nil, nil, nil, nil, nil)
 			for _, table := range []string{"nation", "region"} {
@@ -102,7 +102,7 @@ func TestSelectLockPrivilege(t *testing.T) {
 				addTablePrivilegeResultsForRole(t, results, 2, "tpch", table, grants)
 			}
 			results[getSqlForInheritedRoleIdOfRoleId(2)] = newMrsForInheritedRoleIdOfRoleId(nil)
-			stub := gostub.StubFunc(&NewBackgroundExec, newBh(ctrl, results))
+			stub := gostub.StubFunc(&NewBackgroundExec, newPrivilegeExec(ctrl, results))
 			defer stub.Reset()
 			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, p)
 			require.NoError(t, err)
@@ -114,7 +114,7 @@ func TestSelectLockPrivilege(t *testing.T) {
 func TestSelectLockPrivilegeCacheAlternatives(t *testing.T) {
 	for _, grant := range []PrivilegeType{PrivilegeTypeSelect, PrivilegeTypeUpdate, PrivilegeTypeDelete, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership} {
 		t.Run(grant.String(), func(t *testing.T) {
-			ses := newTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			t.Cleanup(ses.Close)
 			ses.SetTenantInfo(getDefaultAccount())
 			ses.GetPrivilegeCache().add(objectTypeTable, privilegeLevelDatabaseTable, "app", "t", grant)
@@ -148,7 +148,7 @@ func TestSelectLockViewAlternativesAndErrors(t *testing.T) {
 	// Exercise the real view-grant checker; a SELECT grant cannot satisfy the lock
 	// item, and downstream error identities must survive the new alternatives.
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ses.SetTenantInfo(getDefaultAccount())
 	ctx := defines.AttachAccountId(context.Background(), 1)
@@ -183,7 +183,7 @@ func TestSelectLockViewAlternativesAndErrors(t *testing.T) {
 				results[sql] = newMrsForWithGrantOptionPrivilege(rows)
 			}
 		}
-		allowed, err := verifyViewPrivilegeForRole(ctx, newBh(ctrl, results), ses, nil, 3, PrivilegeTypeSelect, "app", "v", false, true)
+		allowed, err := verifyViewPrivilegeForRole(ctx, newPrivilegeExec(ctrl, results), ses, nil, 3, PrivilegeTypeSelect, "app", "v", false, true)
 		require.NoError(t, err)
 		require.Equal(t, grant != PrivilegeTypeSelect, allowed)
 	}
@@ -230,7 +230,7 @@ func TestSelectLockViewPrincipalRoles(t *testing.T) {
 		for _, poisonCache := range []bool{false, true} {
 			t.Run(tc.name+map[bool]string{false: "/uncached", true: "/foreign cache hit"}[poisonCache], func(t *testing.T) {
 				ctrl := gomock.NewController(t)
-				ses := newTestSession(t, ctrl)
+				ses := newTestSession(t)
 				t.Cleanup(ses.Close)
 				ses.SetTenantInfo(&TenantInfo{Tenant: "subscriber", TenantID: 7, DefaultRoleID: 50})
 				ctx := defines.AttachAccountId(t.Context(), 7)
@@ -381,11 +381,10 @@ func newSelectLockBatchCatalog(t *testing.T, security string, targets int) *sele
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	f := &selectLockBatchCatalog{
-		ctx: defines.AttachAccountId(t.Context(), 7), ses: newSes(nil, ctrl),
+		ctx: defines.AttachAccountId(t.Context(), 7), ses: newPrivilegeSession(t, nil),
 		bh: mock_frontend.NewMockBackgroundExec(ctrl), query: &plan.Query{},
 		results: map[selectLockCatalogKey]ExecResult{}, counts: map[selectLockCatalogKey]int{}, fail: map[selectLockCatalogKey]error{},
 	}
-	t.Cleanup(f.ses.Close)
 	f.ses.SetTenantInfo(&TenantInfo{Tenant: "subscriber", TenantID: 7, UserID: 1, DefaultRoleID: 50})
 	f.results[selectLockCatalogKey{7, getSqlForCheckUserGrantForAuthorization(50, 1)}] = newMrsForCheckUserGrant([][]interface{}{{int64(50), int64(1), false}})
 	for _, account := range []uint32{7, 9} {

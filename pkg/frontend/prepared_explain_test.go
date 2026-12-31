@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 )
 
@@ -512,7 +513,7 @@ func TestSendPrepareResponseForExplainUsesExplainColumn(t *testing.T) {
 			prepare := tree.NewPrepareString(tree.Identifier(getPrepareStmtName(uint32(105+i))), tc.sql)
 			stmts, err := mysql.Parse(ctx, prepare.Sql, 1)
 			require.NoError(t, err)
-			preparePlan, err := buildPlan(ctx, nil, plan2.NewEmptyCompilerContext(newPlanTestProcess(t)), prepare)
+			preparePlan, err := buildPlan(ctx, nil, plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t)), prepare)
 			require.NoError(t, err)
 			prepareStmt := &PrepareStmt{
 				Name:        preparePlan.GetDcl().GetPrepare().GetName(),

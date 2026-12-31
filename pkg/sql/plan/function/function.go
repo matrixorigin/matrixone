@@ -59,35 +59,42 @@ func resultMPool(result vector.FunctionResultWrapper, proc *process.Process) *mp
 	return proc.Mp()
 }
 
+func registerFunction(fn FuncNew) {
+	if allSupportedFunctions[fn.functionId].Overloads != nil {
+		panic(fmt.Sprintf("duplicate SQL function ID %d", fn.functionId))
+	}
+	allSupportedFunctions[fn.functionId] = fn
+}
+
 // register all supported functions.
 func initAllSupportedFunctions() {
 	for _, fn := range supportedOperators {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedStringBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedDateAndTimeBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedMathBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedArrayOperations {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedControlBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedOthersBuiltIns {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 
 	for _, fn := range supportedWindowInNewFramework {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 	for _, fn := range supportedAggInNewFramework {
-		allSupportedFunctions[fn.functionId] = fn
+		registerFunction(fn)
 	}
 }
 
@@ -477,6 +484,13 @@ func IsFoldCandidate(expr *plan.Expr, varAndParamIsConst bool) bool {
 	return isConstant(expr, varAndParamIsConst, varAndParamIsConst, constantForFoldCandidate)
 }
 
+// IsConstantArgument decides whether an explicitly constant SQL argument can
+// be evaluated without row, parameter, or statement-clock inputs. The normal
+// expression executor preserves lazy branches when such an argument is a CASE.
+func IsConstantArgument(expr *plan.Expr) bool {
+	return isConstant(expr, false, false, constantForArgument)
+}
+
 // IsStatementConstant conservatively admits speculative evaluation and endpoint
 // CONST provenance. Parameters and variables must already be materialized.
 func IsStatementConstant(expr *plan.Expr) bool {
@@ -536,6 +550,7 @@ const (
 	constantForFolding constantPurpose = iota
 	constantForRuntime
 	constantForFoldCandidate
+	constantForArgument
 )
 
 func isConstant(expr *plan.Expr, allowParameters, currentExecution bool, purpose constantPurpose) bool {
@@ -567,16 +582,16 @@ func isConstant(expr *plan.Expr, allowParameters, currentExecution bool, purpose
 		if purpose != constantForRuntime && RequiresRuntimeEvaluation(expr) {
 			return false
 		}
-		if fid == CASE && purpose != constantForRuntime {
+		if fid == CASE && (purpose == constantForFolding || purpose == constantForFoldCandidate) {
 			return false
 		}
 		f, ok := GetFunctionByIdWithoutError(e.F.Func.GetObj())
 		if !ok || f.IsVolatile() ||
-			(f.HasRowScopedDiagnostics() && purpose != constantForFoldCandidate) ||
+			(f.HasRowScopedDiagnostics() && purpose != constantForFoldCandidate && purpose != constantForArgument) ||
 			(f.IsRealTimeRelated() && !currentExecution) {
 			return false
 		}
-		if purpose == constantForRuntime && (allSupportedFunctions[fid].isAggregate() || allSupportedFunctions[fid].isWindow()) {
+		if (purpose == constantForRuntime || purpose == constantForArgument) && (allSupportedFunctions[fid].isAggregate() || allSupportedFunctions[fid].isWindow()) {
 			return false
 		}
 		for _, arg := range e.F.Args {
@@ -752,7 +767,8 @@ func getFunctionByName(
 		return r, moerr.NewNYIf(ctx, "should implement the function %s", name)
 	}
 
-	check := f.checkArgumentTypesWidening(args, stringDomainModes)
+	checkInputs := mixedBitIntegerOperands(ctx, r.fid, args)
+	check := f.checkArgumentTypesWidening(checkInputs, stringDomainModes)
 	releasedRandomBytes := r.fid == RANDOM_BYTES && V42TableDumpBinding(ctx)
 	if releasedRandomBytes {
 		// v4.2 bound the signed and unsigned overloads with ordinary casts.
@@ -815,7 +831,7 @@ func getFunctionByName(
 		// condition admission - JSON conditions reject, and ENUM/SET display
 		// operands keep their ordinary string-typed handling without the
 		// storage-truth admission.
-		if legacy, ok := legacyConditionalBooleanCheck(r.fid, f.Overloads, args); ok {
+		if legacy, ok := legacyConditionalBooleanCheck(r.fid, f.Overloads, checkInputs); ok {
 			check = legacy
 		}
 	}
@@ -830,6 +846,14 @@ func getFunctionByName(
 		// pre-contract bind result byte-identically: base had no such cast
 		// pair, and the failure below produces the same bind error base gave.
 		check = newCheckResultWithFailure(failedFunctionParametersWrong)
+	}
+	// Historical dump replay must reproduce both the stored identity
+	// and the nullability of the pre-compact TIME binding.
+	if r.fid == CAST && check.idx == int(TextTimeCastOverload) && LegacyTimeDuration(ctx) {
+		check.idx = 0
+	}
+	if r.fid == TIME && check.idx >= 11 && check.idx <= 14 && (LegacyTimeDuration(ctx) || LegacyTemporalNullability(ctx) || LegacyTimeNullability(ctx)) {
+		check.idx -= 6
 	}
 	check = legacyFloatStringCheck(ctx, check, args)
 	switch check.status {
@@ -910,7 +934,7 @@ func GetFunctionByNameWithoutError(name string, args []types.Type) (r FuncGetRes
 		return FuncGetResult{}, false
 	}
 
-	check := f.checkArgumentTypesWidening(args, nil)
+	check := f.checkArgumentTypesWidening(mixedBitIntegerOperands(context.Background(), r.fid, args), nil)
 	switch check.status {
 	case succeedMatched:
 		r.overloadId = int32(check.idx)
@@ -953,6 +977,11 @@ func GetFunctionByNameWithOverload(
 	r, err = GetFunctionByName(ctx, name, args)
 	if err != nil {
 		return r, err
+	}
+	// The binder requests zero for ordinary implicit casts. Keep the
+	// type-selected text-to-TIME ID even on this explicit dispatch path.
+	if r.fid == CAST && overloadID == 0 && r.overloadId == TextTimeCastOverload {
+		return r, nil
 	}
 	f := allSupportedFunctions[r.fid]
 	if overloadID < 0 || int(overloadID) >= len(f.Overloads) {
@@ -1130,7 +1159,7 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 		// their pre-8dd published NOT NULL metadata, and the intermediate
 		// post-8dd era that predates the NULL synthesis change kept TIME
 		// NOT NULL while DATE conversions were already nullable.
-		if oid >= 5 && oid <= 8 && !LegacyTemporalNullability(ctx) && !LegacyTimeNullability(ctx) {
+		if oid >= 11 && oid <= 14 || (oid >= 5 && oid <= 8 && !LegacyTemporalNullability(ctx) && !LegacyTimeNullability(ctx)) {
 			return false
 		}
 	case CAST:
@@ -1169,6 +1198,9 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 				return false
 			}
 		}
+	case JSON_SEARCH:
+		// A valid non-NULL call can return SQL NULL for no match or a NULL path.
+		return false
 	case CASE:
 		if caseHasTemporalPromotion(args) {
 			return false

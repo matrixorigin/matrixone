@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -33,15 +32,12 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		exec := func(tb testing.TB, statement string) {
@@ -74,8 +70,7 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
-			_, err := conn.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanupCtx, conn, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
 		exec(t, fmt.Sprintf("use `%s`", dbName))
 
@@ -154,9 +149,8 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 				defer func() {
 					cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 					defer cleanupCancel()
-					_, err := conn.ExecContext(cleanupCtx, fmt.Sprintf(
+					testutils.RequireExec(t, cleanupCtx, conn, fmt.Sprintf(
 						"drop sequence if exists `%s`.`%s`", dbName, sequence))
-					require.NoError(t, err)
 				}()
 
 				require.Equal(t, int64(10), queryInt64(t, fmt.Sprintf("select nextval('%s')", sequence)))

@@ -23,10 +23,7 @@ import (
 )
 
 func TestCorrelatedLocalCTEImplicitAggregateSpine(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"computed count", `SELECT o.N_NATIONKEY, (WITH x AS (SELECT COUNT(*) AS c FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY) SELECT c + 1 FROM x) FROM NATION o`},
 		{"nested count star", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY), x AS (SELECT COUNT(*) AS c FROM a) SELECT c FROM x) FROM NATION o`},
 		{"nested count value", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY), x AS (SELECT COUNT(m) AS c FROM a) SELECT c FROM x) FROM NATION o`},
@@ -34,8 +31,7 @@ func TestCorrelatedLocalCTEImplicitAggregateSpine(t *testing.T) {
 		{"triple nesting", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY), x AS (SELECT COUNT(m) AS c FROM a), y AS (SELECT SUM(c) AS s FROM x) SELECT s FROM y) FROM NATION o`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			query := p.GetQuery()
 			assertReachablePlanHasNoCorrelatedExpr(t, query)
 			aggCount := 0
@@ -50,10 +46,7 @@ func TestCorrelatedLocalCTEImplicitAggregateSpine(t *testing.T) {
 }
 
 func TestCorrelatedLocalCTEImplicitAggregateSpineRowRemoval(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"grouped count", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY GROUP BY i.N_REGIONKEY) SELECT COUNT(*) FROM a) FROM NATION o`},
 		{"rejecting having count", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY HAVING MAX(i.N_NATIONKEY) > 0) SELECT COUNT(*) FROM a) FROM NATION o`},
 		{"zero limit count", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY LIMIT 0) SELECT COUNT(*) FROM a) FROM NATION o`},
@@ -61,15 +54,11 @@ func TestCorrelatedLocalCTEImplicitAggregateSpineRowRemoval(t *testing.T) {
 		{"grouped nullif count", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY GROUP BY i.N_NATIONKEY) SELECT NULLIF(COUNT(*), 0) FROM a) FROM NATION o`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			assertReachablePlanHasNoCorrelatedExpr(t, p.GetQuery())
 		})
 	}
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"non equality", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY <= o.N_NATIONKEY), x AS (SELECT COUNT(*) AS c FROM a) SELECT c FROM x) FROM NATION o`},
 		{"or equalities", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY OR i.N_NATIONKEY = o.N_NATIONKEY + 1), x AS (SELECT COUNT(*) AS c FROM a) SELECT c FROM x) FROM NATION o`},
 		{"like", `SELECT o.N_NATIONKEY, (WITH a AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NAME LIKE o.N_NAME), x AS (SELECT COUNT(*) AS c FROM a) SELECT c FROM x) FROM NATION o`},
@@ -81,7 +70,7 @@ func TestCorrelatedLocalCTEImplicitAggregateSpineRowRemoval(t *testing.T) {
 		{"volatile filter", `SELECT o.N_NATIONKEY, (WITH x AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY) SELECT m FROM x WHERE RAND() > 0.5) FROM NATION o`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			p, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			switch tc.name {
 			case "non equality", "or equalities", "like":
 				require.NoError(t, err)
@@ -92,7 +81,7 @@ func TestCorrelatedLocalCTEImplicitAggregateSpineRowRemoval(t *testing.T) {
 			}
 		})
 	}
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		`SELECT o.N_NATIONKEY, (WITH x AS (SELECT COUNT(*) AS c FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY) SELECT AVG(c) FROM x) FROM NATION o`)
 	require.ErrorContains(t, err, "unsupported singleton aggregate")
 }
@@ -105,17 +94,13 @@ func TestCorrelatedLocalCTENonEqualityMaxUsesRawRows(t *testing.T) {
 		 WHERE i.N_NATIONKEY = o.N_NATIONKEY OR i.N_NATIONKEY = o.N_NATIONKEY + 1)
 		 SELECT m FROM x) FROM NATION o`,
 	} {
-		p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-		require.NoError(t, err)
+		p := mustPlanSQL(t, sql)
 		assertReachablePlanHasNoCorrelatedExpr(t, p.GetQuery())
 	}
 }
 
 func TestCorrelatedLocalCTEPreservesExistingScalarBoundaries(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"grouped", `SELECT o.N_NATIONKEY, (WITH x AS (SELECT COUNT(*) AS c FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY GROUP BY i.N_NATIONKEY) SELECT c FROM x) FROM NATION o`},
 		{"rejecting having max", `SELECT o.N_NATIONKEY, (WITH x AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY HAVING MAX(i.N_NATIONKEY) > 0) SELECT m FROM x) FROM NATION o`},
 		{"rejecting having count", `SELECT o.N_NATIONKEY, (WITH x AS (SELECT COUNT(*) AS c FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY HAVING COUNT(*) > 0) SELECT c FROM x) FROM NATION o`},
@@ -130,8 +115,7 @@ func TestCorrelatedLocalCTEPreservesExistingScalarBoundaries(t *testing.T) {
 		{"independent count with correlated filter", `SELECT o.N_NATIONKEY, (WITH x AS (SELECT COUNT(*) AS c FROM NATION i) SELECT c FROM x WHERE c = o.N_NATIONKEY) FROM NATION o`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			assertReachablePlanHasNoCorrelatedExpr(t, p.GetQuery())
 		})
 	}
@@ -142,8 +126,7 @@ func TestCorrelatedLocalCTEPreparedNullableFilter(t *testing.T) {
 		`PREPARE ps_max_filter FROM 'SELECT o.N_NATIONKEY, (WITH x AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY) SELECT m FROM x WHERE m > ?) FROM NATION o'`,
 		`PREPARE ps_max_having FROM 'SELECT o.N_NATIONKEY, (WITH x AS (SELECT MAX(i.N_NATIONKEY) AS m FROM NATION i WHERE i.N_NATIONKEY = o.N_NATIONKEY HAVING MAX(i.N_NATIONKEY) IS NULL OR ? = 1) SELECT m FROM x) FROM NATION o'`,
 	} {
-		_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-		require.NoError(t, err)
+		mustPlanSQL(t, sql)
 	}
 }
 

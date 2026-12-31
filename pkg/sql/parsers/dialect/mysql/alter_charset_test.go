@@ -34,8 +34,7 @@ func TestAlterCharsetConversionIntentRoundTrip(t *testing.T) {
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			assertExplainJSON := func() {
-				stmt, err := ParseOne(t.Context(), "explain format=json select current_user()", 1)
-				require.NoError(t, err)
+				stmt := mustParseStatement(t, t.Context(), "explain format=json select current_user()")
 				defer stmt.Free()
 				require.IsType(t, &tree.ExplainStmt{}, stmt)
 				options := stmt.(*tree.ExplainStmt).Options
@@ -44,14 +43,12 @@ func TestAlterCharsetConversionIntentRoundTrip(t *testing.T) {
 				require.Equal(t, "json", strings.ToLower(options[0].Value))
 			}
 			assertExplainJSON()
-			statement, err := ParseOne(t.Context(), tc.sql, 1)
-			require.NoError(t, err)
+			statement := mustParseStatement(t, t.Context(), tc.sql)
 			defer statement.Free()
 			option := statement.(*tree.AlterTable).Options[0].(*tree.TableOptionCharset)
 			require.Equal(t, tc.convert, option.Convert)
 			formatted := tree.String(statement, dialect.MYSQL)
-			replayed, err := ParseOne(t.Context(), formatted, 1)
-			require.NoError(t, err, formatted)
+			replayed := mustParseStatement(t, t.Context(), formatted)
 			defer replayed.Free()
 			require.Equal(t, tc.convert, replayed.(*tree.AlterTable).Options[0].(*tree.TableOptionCharset).Convert)
 			require.Equal(t, option.Collate, replayed.(*tree.AlterTable).Options[0].(*tree.TableOptionCharset).Collate)

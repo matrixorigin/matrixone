@@ -26,13 +26,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 // A derived table joins orders, which is itself a dimension of lineitem. If it
 // is provably unique on its join key it must join orders before lineitem does;
 // otherwise the join order is the one used before.
 func TestDerivedUniqueKeyJoinsItsFactFirst(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	const tail = ` from lineitem l, orders o, d where d.k = o.o_custkey and o.o_orderkey = l.l_orderkey`
 	for _, tc := range []struct {
 		name  string
@@ -48,8 +49,7 @@ func TestDerivedUniqueKeyJoinsItsFactFirst(t *testing.T) {
 			`with d as (select c_nationkey k from customer where c_name = 'a' group by c_nationkey, c_acctbal) select count(*)` + tail, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			query := logicPlan.GetQuery()
 			tables := func(id int32) map[string]bool {
 				names := make(map[string]bool)
@@ -84,6 +84,30 @@ func TestDerivedUniqueKeyJoinsItsFactFirst(t *testing.T) {
 			}
 			require.Equal(t, tc.first, derivedFirst)
 			require.Equal(t, !tc.first, factFirst)
+		})
+	}
+}
+
+// Both equalities imply d.k = s_nationkey. Keep d independent only when
+// it can filter partsupp on its leading sort column.
+func TestDerivedKeyAcrossCompositeJoin(t *testing.T) {
+	const sql = `with d as (select c_nationkey k from customer where c_name = 'a' group by c_nationkey)
+		select ps_suppkey from partsupp join supplier on ps_suppkey = s_suppkey and `
+	for _, tc := range []struct {
+		name, key, hints string
+		prune            bool
+	}{
+		{"leading key", "ps_partkey", "", true},
+		{"other column", "ps_availqty", "", false},
+		{"filters disabled", "ps_partkey", "runtimeFilter=1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &localDomainFoldContext{CompilerContext: newTestCompiler(t, false), hints: tc.hints}
+			query := mustPlanWithContext(t, ctx.GetContext(), ctx, sql+tc.key+" = s_nationkey join d on d.k = "+tc.key).GetQuery()
+			scan, factJoin := outerScan(t, query, "partsupp")
+			_, dimensionJoin := outerScan(t, query, "supplier")
+			require.Equal(t, tc.prune, probesColumn(scan, tc.key))
+			require.Equal(t, tc.prune, factJoin == dimensionJoin)
 		})
 	}
 }
@@ -200,7 +224,7 @@ func TestAttachUniqueDerivedDimensions(t *testing.T) {
 		{"derived table has a parent", []int32{0}, 10, 2, 2, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 			agg := &planpb.Node{NodeType: planpb.Node_AGG, NodeId: 0, BindingTags: []int32{1, 2}, Stats: &planpb.Stats{Outcnt: tc.derivedRows}}
 			for _, pos := range tc.groupBy {
@@ -218,8 +242,7 @@ func TestAttachUniqueDerivedDimensions(t *testing.T) {
 			}
 			setParent(1, tc.factParent, vertices)
 			setParent(0, tc.derivedParent, vertices)
-			on, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, 3, 1), GetColExpr(typ, 1, 0)})
-			require.NoError(t, err)
+			on := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, 3, 1), GetColExpr(typ, 1, 0)})
 			builder.attachUniqueDerivedDimensions(vertices, []*planpb.Expr{on})
 			require.Equal(t, tc.want, vertices[0].parent)
 		})
@@ -249,7 +272,7 @@ func TestAttachUniqueDerivedDimensionsNeedsUniqueDimensions(t *testing.T) {
 		{"nearly unique dimension of a unique dimension", []int32{primaryKey}, []int32{other}, false, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 			table := &planpb.TableDef{
 				Cols:          []*planpb.ColDef{{Name: "id", Typ: typ}, {Name: "v", Typ: typ}},
@@ -274,8 +297,7 @@ func TestAttachUniqueDerivedDimensionsNeedsUniqueDimensions(t *testing.T) {
 			}
 			var conds []*planpb.Expr
 			equal := func(leftTag, leftCol, rightTag, rightCol int32) {
-				on, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, leftTag, leftCol), GetColExpr(typ, rightTag, rightCol)})
-				require.NoError(t, err)
+				on := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, leftTag, leftCol), GetColExpr(typ, rightTag, rightCol)})
 				conds = append(conds, on)
 			}
 			equal(3, other, 1, 0)
@@ -297,7 +319,7 @@ func TestAttachUniqueDerivedDimensionsNeedsUniqueDimensions(t *testing.T) {
 // d is unique on k, but joins x first. When x.z is only nearly unique, d and x
 // together are not unique on k, and t must join its fact first, as before.
 func TestDerivedUniqueKeyWithNearlyUniqueDimension(t *testing.T) {
-	mock := NewEmptyCompilerContext(newPlanTestProcess(t))
+	mock := NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	mock.dbs = map[string]bool{"tpch": true}
 	statsCache := NewStatsCache()
 	for i, table := range []struct {
@@ -337,8 +359,7 @@ func TestDerivedUniqueKeyWithNearlyUniqueDimension(t *testing.T) {
 				select count(*) from f join t on f.tid = t.id join d on t.k = d.k join `+table+` x on d.z = x.z`, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			built, err := BuildPlan(ctx, stmts[0], false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmts[0])
 			query := built.GetQuery()
 			var withoutFact bool // t joins the derived side below its join with f
 			var walk func(int32) map[string]bool

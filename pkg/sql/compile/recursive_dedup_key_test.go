@@ -55,7 +55,7 @@ func runKeyedPaths(t *testing.T, sql string, keys []int32) ([]string, error) {
 		}
 		return nil, nil
 	})
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 	stmts, err := mysql.Parse(ctx, sql, 1)
 	require.NoError(t, err)
@@ -158,4 +158,13 @@ func TestDupMergeCTEKeepsDedup(t *testing.T) {
 	require.True(t, dup.Distinct)
 	require.Equal(t, []int32{1, 0}, dup.DedupKeys)
 	require.Equal(t, 3, dup.Workers)
+
+	sql := mergecte.NewArgument().WithNodeCnt(1).WithDistinct(true)
+	defer sql.Release()
+	sql.FirstVisitKeys, sql.FirstVisitBound = []int32{0}, 8
+	copySQL := dupOperator(sql, 0, 1).(*mergecte.MergeCTE)
+	defer copySQL.Release()
+	require.Empty(t, copySQL.DedupKeys)
+	require.Equal(t, sql.FirstVisitKeys, copySQL.FirstVisitKeys)
+	require.Equal(t, sql.FirstVisitBound, copySQL.FirstVisitBound)
 }

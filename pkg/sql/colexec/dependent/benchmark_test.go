@@ -47,7 +47,7 @@ func BenchmarkDependentExecutionScaling(b *testing.B) {
 			stmts, err := mysql.Parse(proc.Ctx, sql, 1)
 			require.NoError(b, err)
 			defer stmts[0].Free()
-			optimizer := plan2.NewMockOptimizer(true, proc)
+			optimizer := plan2.NewMockOptimizer(proc)
 			p, err := plan2.BuildPlan(optimizer.CurrentContext(), stmts[0], false, nil)
 			require.NoError(b, err)
 			require.NotNil(b, p.GetQuery().Correlation)

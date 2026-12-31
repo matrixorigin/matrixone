@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -71,8 +70,7 @@ func TestLegacyFloatStringMembership(t *testing.T) {
 			}
 			bat.SetRowCount(3)
 			eval := func(expr *planpb.Expr) *vector.Vector {
-				exec, err := colexec.NewExpressionExecutor(proc, expr)
-				require.NoError(t, err)
+				exec := mustNewExecutor(t, proc, expr)
 				t.Cleanup(exec.Free)
 				v, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
 				require.NoError(t, err)

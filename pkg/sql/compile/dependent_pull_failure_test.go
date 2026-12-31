@@ -81,7 +81,7 @@ func runDependentWithBudget(t *testing.T, sql string, capBytes uint64) (rows int
 	stmts, err := mysql.Parse(proc.Ctx, sql, 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()
-	mock := plan2.NewMockOptimizer(true, proc)
+	mock := plan2.NewMockOptimizer(proc)
 	query, err := plan2.NewBaseOptimizer(mock.CurrentContext()).Optimize(stmts[0], false, nil)
 	require.NoError(t, err)
 	registry, err := mpool.NewAllocationAccountRegistry(1, 8192)

@@ -20,7 +20,6 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -86,19 +85,17 @@ func TestLegacyCRC32FallbackRejectsIndirectAutoIncrementInput(t *testing.T) {
 	inputType.AutoIncr = true
 	position := int32(len(target.Cols))
 	target.Cols = append(target.Cols, &planpb.ColDef{Name: "a", Typ: inputType})
-	dependency, err := BindFuncExprImplByPlanExpr(mock.ctxt.GetContext(), "+", []*Expr{
+	dependency := mustBindFunction(t, mock.ctxt.GetContext(), "+", []*Expr{
 		{Typ: inputType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: position, Name: "a"}}},
 		MakePlan2Uint64ConstExprWithType(1),
 	})
-	require.NoError(t, err)
 	FindColumn(target.Cols, "id").GeneratedCol = &planpb.GeneratedCol{Expr: dependency, IsStored: true}
 	before := proto.Clone(target).(*planpb.TableDef)
-	statement, err := mysql.ParseOne(context.Background(), "create table shape(g bigint unsigned generated always as (crc32(val) + id) stored)", 1)
-	require.NoError(t, err)
+	statement := mustParseStmt(t, context.Background(), "create table shape(g bigint unsigned generated always as (crc32(val) + id) stored)")
 	defer statement.Free()
 	column := statement.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 	owner := FindColumn(target.Cols, "g")
-	_, err = buildGeneratedExpr(mock.ctxt.GetContext(), column, owner.Typ, target.Cols, mock.ctxt.GetProcess(), owner)
+	_, err := buildGeneratedExpr(mock.ctxt.GetContext(), column, owner.Typ, target.Cols, mock.ctxt.GetProcess(), owner)
 	require.ErrorContains(t, err, "cannot refer to auto-increment column")
 	require.True(t, proto.Equal(before, target), "dependency validation must not mutate retained expressions")
 	require.False(t, FindColumn(original.Cols, "id").Typ.AutoIncr)

@@ -92,19 +92,27 @@ func loadScanTableDef(def *TableDef) *TableDef {
 func getNormalExternalProject(stmt *tree.Load, ctx CompilerContext, tableDef *TableDef, tblName string) ([]*Expr, map[string]int32, map[string]int32, *TableDef, error) {
 	var externalProject []*Expr
 	colToIndex := make(map[string]int32, 0)
-	for i, col := range tableDef.Cols {
-		if col.Name != catalog.FakePrimaryKeyColName {
-			colExpr := plan.NewColExpr(
-				loadTimeInputType(stmt.Param.Format, tableDef.Cols[i].Typ),
-				0,
-				int32(i),
-				tblName+"."+tableDef.Cols[i].Name,
-			)
-			externalProject = append(externalProject, colExpr)
-			colToIndex[col.Name] = int32(i)
+	newTableDef := DeepCopyTableDef(tableDef, true)
+	newCols := make([]*ColDef, 0, len(newTableDef.Cols))
+	colPos := 0
+	for _, col := range newTableDef.Cols {
+		if col.Hidden || col.Name == catalog.FakePrimaryKeyColName {
+			continue
 		}
+		colExpr := plan.NewColExpr(
+			loadTimeInputType(stmt.Param.Format, col.Typ),
+			0,
+			int32(colPos),
+			tblName+"."+col.Name,
+		)
+		externalProject = append(externalProject, colExpr)
+		colToIndex[col.Name] = int32(colPos)
+		colPos++
+		newCols = append(newCols, col)
 	}
-	return externalProject, colToIndex, colToIndex, tableDef, nil
+	newTableDef.Cols = newCols
+	newTableDef.Name2ColIndex = colToIndex
+	return externalProject, colToIndex, colToIndex, newTableDef, nil
 }
 
 func getExternalWithColListProject(stmt *tree.Load, ctx CompilerContext, tableDef *TableDef, tblName string) ([]*Expr, map[string]int32, map[string]int32, *TableDef, error) {
@@ -620,8 +628,17 @@ func buildLoad(stmt *tree.Load, ctx CompilerContext, isPrepareStmt bool) (*Plan,
 	if err != nil {
 		return nil, err
 	}
-	if err = rejectLegacyCRC32GeneratedFallback(ctx.GetContext(), tblInfo.tableDefs[0]); err != nil {
+	rawTableDef := tblInfo.tableDefs[0]
+	if len(tblInfo.rawCols) > 0 {
+		rawTableDef = &TableDef{Cols: tblInfo.rawCols[0]}
+	}
+	if err = rejectLegacyCRC32GeneratedFallback(ctx.GetContext(), rawTableDef); err != nil {
 		return nil, err
+	}
+	for _, col := range rawTableDef.Cols {
+		if col != nil && col.GeneratedCol != nil {
+			return nil, moerr.NewNotSupported(ctx.GetContext(), "legacy LOAD planner does not support generated columns")
+		}
 	}
 
 	// Note on Hive partitioned external tables: LOAD DATA into any external
@@ -822,7 +839,7 @@ func buildLoad(stmt *tree.Load, ctx CompilerContext, isPrepareStmt bool) (*Plan,
 			return nil, err
 		}
 	} else {
-		err = buildInsertPlans(ctx, builder, bindCtx, nil, objRef, newTableDef, lastNodeId, ifExistAutoPkCol, nil, nil, tree.IsIgnoreStatement(stmt))
+		err = buildInsertPlans(ctx, builder, bindCtx, nil, objRef, newTableDef, lastNodeId, ifExistAutoPkCol, nil, nil, tree.IsIgnoreStatement(stmt), rawTableDef.Cols)
 		if err != nil {
 			return nil, err
 		}

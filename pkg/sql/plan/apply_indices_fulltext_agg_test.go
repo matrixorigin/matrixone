@@ -142,8 +142,7 @@ func TestFullTextAggHavingDrivesIndex(t *testing.T) {
 	}, ctx)
 
 	aggCol := &planpb.Expr{Typ: makePlan2Type(&ftyp), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: aggTag, ColPos: 0}}}
-	havingPred, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{aggCol, makePlan2Float64ConstExprWithType(0)})
-	require.NoError(t, err)
+	havingPred := mustBindFunction(t, context.Background(), ">", []*planpb.Expr{aggCol, makePlan2Float64ConstExprWithType(0)})
 	filterID := builder.appendNode(&planpb.Node{NodeType: planpb.Node_FILTER, Children: []int32{aggID}, FilterList: []*planpb.Expr{havingPred}}, ctx)
 
 	projTag := builder.genNewBindTag()
@@ -190,8 +189,7 @@ func TestFullTextAggHavingCoAggregateNotDriven(t *testing.T) {
 	}, ctx)
 
 	aggCol := &planpb.Expr{Typ: makePlan2Type(&ftyp), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: aggTag, ColPos: 1}}}
-	havingPred, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{aggCol, makePlan2Float64ConstExprWithType(0)})
-	require.NoError(t, err)
+	havingPred := mustBindFunction(t, context.Background(), ">", []*planpb.Expr{aggCol, makePlan2Float64ConstExprWithType(0)})
 	filterID := builder.appendNode(&planpb.Node{NodeType: planpb.Node_FILTER, Children: []int32{aggID}, FilterList: []*planpb.Expr{havingPred}}, ctx)
 
 	projTag := builder.genNewBindTag()
@@ -297,8 +295,7 @@ func TestGetFullTextMatchFromAggHaving(t *testing.T) {
 		return &planpb.Expr{Typ: makePlan2Type(&ftyp), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: aggTag, ColPos: pos}}}
 	}
 	cmp := func(t *testing.T, op string, l, r *planpb.Expr) *planpb.Expr {
-		e, err := BindFuncExprImplByPlanExpr(context.Background(), op, []*planpb.Expr{l, r})
-		require.NoError(t, err)
+		e := mustBindFunction(t, context.Background(), op, []*planpb.Expr{l, r})
 		return e
 	}
 	f0 := makePlan2Float64ConstExprWithType(0)
@@ -306,8 +303,7 @@ func TestGetFullTextMatchFromAggHaving(t *testing.T) {
 	// floor(v): an order-preserving-but-NOT-value-preserving wrapper around a constant. The
 	// effective threshold is floor(v), which the proof must evaluate rather than read the input v.
 	floor := func(t *testing.T, v float64) *planpb.Expr {
-		e, err := BindFuncExprImplByPlanExpr(context.Background(), "floor", []*planpb.Expr{makePlan2Float64ConstExprWithType(v)})
-		require.NoError(t, err)
+		e := mustBindFunction(t, context.Background(), "floor", []*planpb.Expr{makePlan2Float64ConstExprWithType(v)})
 		return e
 	}
 
@@ -429,8 +425,7 @@ func TestFullTextAggHavingMultipleDistinctMatchesNotDriven(t *testing.T) {
 		return &planpb.Expr{Typ: makePlan2Type(&ftyp), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: aggTag, ColPos: pos}}}
 	}
 	cmp := func(op string, l, r *planpb.Expr) *planpb.Expr {
-		e, err := BindFuncExprImplByPlanExpr(context.Background(), op, []*planpb.Expr{l, r})
-		require.NoError(t, err)
+		e := mustBindFunction(t, context.Background(), op, []*planpb.Expr{l, r})
 		return e
 	}
 	f0 := makePlan2Float64ConstExprWithType(0)
@@ -465,8 +460,7 @@ func TestResolveFullTextIndexPathHavingBarrier(t *testing.T) {
 	newFilter := func(t testing.TB, builder *QueryBuilder, ctx *BindContext, child int32) int32 {
 		ftyp := types.T_float32.ToType()
 		aggCol := &planpb.Expr{Typ: makePlan2Type(&ftyp), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}}}
-		pred, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{aggCol, makePlan2Float64ConstExprWithType(0)})
-		require.NoError(t, err)
+		pred := mustBindFunction(t, context.Background(), ">", []*planpb.Expr{aggCol, makePlan2Float64ConstExprWithType(0)})
 		return builder.appendNode(&planpb.Node{NodeType: planpb.Node_FILTER, Children: []int32{child}, FilterList: []*planpb.Expr{pred}}, ctx)
 	}
 	// build PROJECT over `mid(agg over scan)`, where mid() inserts the middle nodes above the AGG.
@@ -678,18 +672,15 @@ func TestFullTextWindowFilterListMatchRewritten(t *testing.T) {
 	// wrapper type).
 	match := makeFullTextMatchExpr("hello", 0, scanNode.TableDef, scanTag, []int32{2, 3})
 	match.Typ = planpb.Type{Id: int32(types.T_float32)}
-	matchGt0, err := BindFuncExprImplByPlanExpr(context.Background(), ">",
+	matchGt0 := mustBindFunction(t, context.Background(), ">",
 		[]*planpb.Expr{match, makePlan2Float64ConstExprWithType(0)})
-	require.NoError(t, err)
 
 	winTag := builder.genNewBindTag()
 	ityp := types.T_int64.ToType()
 	winCol := &planpb.Expr{Typ: makePlan2Type(&ityp), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: winTag, ColPos: 0}}}
-	rnEq1, err := BindFuncExprImplByPlanExpr(context.Background(), "=",
+	rnEq1 := mustBindFunction(t, context.Background(), "=",
 		[]*planpb.Expr{winCol, makePlan2Int64ConstExprWithType(1)})
-	require.NoError(t, err)
-	orExpr, err := BindFuncExprImplByPlanExpr(context.Background(), "or", []*planpb.Expr{matchGt0, rnEq1})
-	require.NoError(t, err)
+	orExpr := mustBindFunction(t, context.Background(), "or", []*planpb.Expr{matchGt0, rnEq1})
 
 	winID := builder.appendNode(&planpb.Node{
 		NodeType:    planpb.Node_WINDOW,
@@ -743,9 +734,8 @@ func TestFullTextOuterFilterAboveWindowMatchRewritten(t *testing.T) {
 	// the shape `where score > 0` leaves when it cannot push below the window.
 	match := makeFullTextMatchExpr("hello", 0, scanNode.TableDef, scanTag, []int32{2, 3})
 	match.Typ = planpb.Type{Id: int32(types.T_float32)}
-	matchGt0, err := BindFuncExprImplByPlanExpr(context.Background(), ">",
+	matchGt0 := mustBindFunction(t, context.Background(), ">",
 		[]*planpb.Expr{match, makePlan2Float64ConstExprWithType(0)})
-	require.NoError(t, err)
 	filterID := builder.appendNode(&planpb.Node{
 		NodeType:   planpb.Node_FILTER,
 		Children:   []int32{winID},

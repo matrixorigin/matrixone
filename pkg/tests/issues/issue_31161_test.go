@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 // TestIssue31161ColumnDefaultMetadata is the SQL oracle for issue #31161
@@ -43,16 +44,13 @@ func TestIssue31161ColumnDefaultMetadata(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port)
 
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		exec := func(statement string) {
@@ -474,11 +472,9 @@ func TestIssue31161ColumnDefaultMetadata(t *testing.T) {
 		// Reconnect: a fresh session publishes the same metadata (I1/I2).
 		require.NoError(t, conn.Close())
 		require.NoError(t, db.Close())
-		db2, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db2 := testutils.OpenMySQL(t, dsn)
 		defer db2.Close()
-		conn2, err := db2.Conn(ctx)
-		require.NoError(t, err)
+		conn2 := testutils.RequireConn(t, ctx, db2)
 		defer conn2.Close()
 		conn = conn2
 		requireMeta(dbName, "a", map[string]colMeta{

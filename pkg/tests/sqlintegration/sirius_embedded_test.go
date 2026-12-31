@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,8 +60,7 @@ func TestEmbeddedSiriusPublicMOReader(t *testing.T) {
 			require.False(t, registered, "CN shutdown must unregister its Sirius runtime")
 		}
 	})
-	cn, err := c.GetCNService(0)
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, c, 0)
 	serviceRuntime = moruntime.ServiceRuntime(cn.ServiceID())
 	require.NotNil(t, serviceRuntime)
 	registered, ok := serviceRuntime.GetGlobalVariables(compile.SiriusRuntimeKey)
@@ -68,8 +68,7 @@ func TestEmbeddedSiriusPublicMOReader(t *testing.T) {
 	native, ok := registered.(*compile.SiriusRuntime)
 	require.True(t, ok)
 	require.NoError(t, native.Validate())
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
+	db := testutils.OpenCN(t, cn)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	// USE, transactions and prepared division must share one public session.
 	db.SetMaxOpenConns(1)
@@ -80,7 +79,7 @@ func TestEmbeddedSiriusPublicMOReader(t *testing.T) {
 		"create table t (n bigint not null primary key, s varchar(80))",
 		"insert into t values (0,NULL),(1,'a'),(2,'1234567890123456789012345'),(3,'tail')",
 	} {
-		execSQLRequire(t, ctx, db, statement)
+		testutils.RequireExec(t, ctx, db, statement)
 	}
 	t.Cleanup(func() { cleanupSQLIntegration(t, cn, "drop database if exists sirius_reader_contract") })
 	t.Run("existing hints select embedded GPU", func(t *testing.T) {
@@ -119,9 +118,9 @@ func TestEmbeddedSiriusPublicMOReader(t *testing.T) {
 		// Enough flushed rows for the scan DOP to exceed one: a filtering
 		// scan's workers are cloned at run time and must join the reader's
 		// allocation-account attempt. The other fixtures stay single-worker.
-		execSQLRequire(t, ctx, db, "create table wide (id bigint not null primary key, k int, v decimal(15,2), d date)")
-		execSQLRequire(t, ctx, db, "insert into wide select result, result % 7, result / 100, date_add('1998-01-01', interval result % 365 day) from generate_series(1,400000) g")
-		execSQLRequire(t, ctx, db, "select mo_ctl('dn','flush','sirius_reader_contract.wide')")
+		testutils.RequireExec(t, ctx, db, "create table wide (id bigint not null primary key, k int, v decimal(15,2), d date)")
+		testutils.RequireExec(t, ctx, db, "insert into wide select result, result % 7, result / 100, date_add('1998-01-01', interval result % 365 day) from generate_series(1,400000) g")
+		testutils.RequireExec(t, ctx, db, "select mo_ctl('dn','flush','sirius_reader_contract.wide')")
 		for _, statement := range []string{
 			"select count(*) from wide where id > 3",
 			"select k,count(*),sum(v),avg(v) from wide where d <= date '1998-12-01' - interval 112 day group by k order by k",
@@ -135,18 +134,18 @@ func TestEmbeddedSiriusPublicMOReader(t *testing.T) {
 			})
 		}
 	})
-	execSQLRequire(t, ctx, db, "delete from t where n=1")
+	testutils.RequireExec(t, ctx, db, "delete from t where n=1")
 	compare("select n,s from t order by n")
 	// A normal MO reader, unlike the old direct-TAE admission, also carries
 	// this transaction's own uncommitted writes and statement offset.
-	execSQLRequire(t, ctx, db, "begin")
-	execSQLRequire(t, ctx, db, "insert into t values (4,'own write')")
+	testutils.RequireExec(t, ctx, db, "begin")
+	testutils.RequireExec(t, ctx, db, "insert into t values (4,'own write')")
 	compare("select n,s from t order by n")
-	execSQLRequire(t, ctx, db, "rollback")
+	testutils.RequireExec(t, ctx, db, "rollback")
 	compare("select n,s from t order by n")
 	t.Run("exact decimal values and metadata", func(t *testing.T) {
-		execSQLRequire(t, ctx, db, "create table d (id int not null primary key, a decimal(15,2), b decimal(38,6), c decimal(65,8))")
-		execSQLRequire(t, ctx, db, "insert into d values (1,9007199254740.99,9007199254740993.000001,340282366920938463463374607431768211457.12345678),(2,-12.50,-25.000001,-340282366920938463463374607431768211457.12345678),(3,NULL,NULL,NULL),(4,0,0,0)")
+		testutils.RequireExec(t, ctx, db, "create table d (id int not null primary key, a decimal(15,2), b decimal(38,6), c decimal(65,8))")
+		testutils.RequireExec(t, ctx, db, "insert into d values (1,9007199254740.99,9007199254740993.000001,340282366920938463463374607431768211457.12345678),(2,-12.50,-25.000001,-340282366920938463463374607431768211457.12345678),(3,NULL,NULL,NULL),(4,0,0,0)")
 		for _, statement := range []string{
 			"select id,a,b,c from d order by id",
 			"select id,a+a,b-b,c+c,-c,a*b,c/c,c div c,c mod c from d order by id",
@@ -176,8 +175,8 @@ func TestEmbeddedSiriusPublicMOReader(t *testing.T) {
 		}
 	})
 	t.Run("CASE bound nullable condition with required arms", func(t *testing.T) {
-		execSQLRequire(t, ctx, db, "create table case_required (id int not null primary key, a decimal(15,2) not null, b decimal(15,2) not null)")
-		execSQLRequire(t, ctx, db, "insert into case_required values (1,1.25,2.50),(2,0,2.50)")
+		testutils.RequireExec(t, ctx, db, "create table case_required (id int not null primary key, a decimal(15,2) not null, b decimal(15,2) not null)")
+		testutils.RequireExec(t, ctx, db, "insert into case_required values (1,1.25,2.50),(2,0,2.50)")
 		statement := "select id,case when a/a>0 then a else b end as chosen from case_required order by id"
 		names, values := readSiriusPublicRows(t, ctx, db, statement)
 		gpuNames, gpuValues := readSiriusPublicRows(t, ctx, db, "/*+ SIDECAR GPU */ "+statement)
@@ -193,11 +192,11 @@ func TestEmbeddedSiriusPublicMOReader(t *testing.T) {
 		t.Cleanup(func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stop()
-			execSQLRequire(t, cleanup, db, "set session sql_mode='"+strings.ReplaceAll(original, "'", "''")+"'")
+			testutils.RequireExec(t, cleanup, db, "set session sql_mode='"+strings.ReplaceAll(original, "'", "''")+"'")
 		})
-		execSQLRequire(t, ctx, db, "set session sql_mode=''")
-		execSQLRequire(t, ctx, db, "create table date_input (id int not null primary key, v date, amount decimal(15,2))")
-		execSQLRequire(t, ctx, db, "insert into date_input values (1,'0001-01-01',1.25),(2,'2000-02-29',2.50),(3,'9999-12-31',-3.75),(4,NULL,4.00),(5,'0000-00-00',5.00)")
+		testutils.RequireExec(t, ctx, db, "set session sql_mode=''")
+		testutils.RequireExec(t, ctx, db, "create table date_input (id int not null primary key, v date, amount decimal(15,2))")
+		testutils.RequireExec(t, ctx, db, "insert into date_input values (1,'0001-01-01',1.25),(2,'2000-02-29',2.50),(3,'9999-12-31',-3.75),(4,NULL,4.00),(5,'0000-00-00',5.00)")
 		compare("select id,extract(year from v),extract(month from v),extract(day from v) from date_input order by id")
 		// A decimal column selects exact-plan import, which skips DuckDB's
 		// ordinary optimizer. The zero-date guard must still arrive on the GPU
@@ -231,8 +230,8 @@ func TestEmbeddedSiriusPublicMOReader(t *testing.T) {
 		compare("select max(c),count(*) from d")
 	})
 	t.Run("numeric errors and healthy reuse", func(t *testing.T) {
-		execSQLRequire(t, ctx, db, "create table numeric_errors (id int not null primary key, v decimal(38,0), c decimal(65,0))")
-		execSQLRequire(t, ctx, db, "insert into numeric_errors values (1,99999999999999999999999999999999999999,99999999999999999999999999999999999999999999999999999999999999999),(2,99999999999999999999999999999999999999,99999999999999999999999999999999999999999999999999999999999999999)")
+		testutils.RequireExec(t, ctx, db, "create table numeric_errors (id int not null primary key, v decimal(38,0), c decimal(65,0))")
+		testutils.RequireExec(t, ctx, db, "insert into numeric_errors values (1,99999999999999999999999999999999999999,99999999999999999999999999999999999999999999999999999999999999999),(2,99999999999999999999999999999999999999,99999999999999999999999999999999999999999999999999999999999999999)")
 		for _, tc := range []struct {
 			statement string
 			number    uint16
@@ -270,24 +269,22 @@ func TestEmbeddedSiriusPublicMOReader(t *testing.T) {
 		}
 	})
 	t.Run("prepared division rebinds values and metadata", func(t *testing.T) {
-		execSQLRequire(t, ctx, db, "create table division_input (a decimal(10,2), b decimal(10,2))")
-		execSQLRequire(t, ctx, db, "insert into division_input values (1,3)")
+		testutils.RequireExec(t, ctx, db, "create table division_input (a decimal(10,2), b decimal(10,2))")
+		testutils.RequireExec(t, ctx, db, "insert into division_input values (1,3)")
 		var original int
 		require.NoError(t, db.QueryRowContext(ctx, "select @@session.div_precision_increment").Scan(&original))
 		t.Cleanup(func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stop()
-			execSQLRequire(t, cleanup, db, fmt.Sprintf("set session div_precision_increment=%d", original))
+			testutils.RequireExec(t, cleanup, db, fmt.Sprintf("set session div_precision_increment=%d", original))
 		})
-		control, err := db.PrepareContext(ctx, "select a/b as q from division_input")
-		require.NoError(t, err)
+		control := testutils.RequirePrepare(t, ctx, db, "select a/b as q from division_input")
 		t.Cleanup(func() { require.NoError(t, control.Close()) })
-		embedded, err := db.PrepareContext(ctx, "/*+ SIDECAR GPU */ select a/b as q from division_input")
-		require.NoError(t, err)
+		embedded := testutils.RequirePrepare(t, ctx, db, "/*+ SIDECAR GPU */ select a/b as q from division_input")
 		t.Cleanup(func() { require.NoError(t, embedded.Close()) })
 		for _, increment := range []int{0, 4, 10, 30, 4} {
 			t.Run(fmt.Sprint(increment), func(t *testing.T) {
-				execSQLRequire(t, ctx, db, fmt.Sprintf("set session div_precision_increment=%d", increment))
+				testutils.RequireExec(t, ctx, db, fmt.Sprintf("set session div_precision_increment=%d", increment))
 				rows, err := control.QueryContext(ctx)
 				require.NoError(t, err)
 				names, values := readSiriusPublicResult(t, rows)

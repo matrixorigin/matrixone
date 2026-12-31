@@ -47,12 +47,16 @@ func (p *timeBasedPolicy) Check(last types.TS) bool {
 	return physical <= time.Now().UTC().UnixNano()-p.interval.Nanoseconds()
 }
 
-type countBasedPolicy struct {
-	minCount int
+// globalPolicy decides when to make a global checkpoint. Disk GC only deletes files
+// after one, so there is also a limit in time: while many tables change, an
+// incremental checkpoint takes minutes, and minCount of them take hours.
+type globalPolicy struct {
+	minCount    int
+	maxInterval time.Duration
 }
 
-func (p *countBasedPolicy) Check(current int) bool {
-	return current >= p.minCount
+func (p *globalPolicy) Check(count int, sinceLast time.Duration) bool {
+	return count >= p.minCount || sinceLast >= p.maxInterval
 }
 
 type gckpContext struct {

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -669,24 +670,8 @@ func checkWorkspaceEntryType(
 		return false
 	}
 
-	// within a txn, the later statement could delete the previous
-	// inserted rows, the left rows will be recorded in `batSelectList`.
-	// if no rows left, this bat can be seen deleted.
-	//
-	// Note that: some row have been deleted, but some left
 	if isInsert {
-		if entry.typ != INSERT ||
-			entry.bat == nil ||
-			entry.bat.IsEmpty() ||
-			entry.attrs[0] == catalog.BlockMeta_BlockInfo {
-			return false
-		}
-		if deleted, exist := tbl.getTxn().batchSelectList[entry.bat]; exist &&
-			len(deleted) == entry.bat.RowCount() {
-			// all rows have deleted in this bat
-			return false
-		}
-		return true
+		return entry.typ == INSERT && !entry.bat.IsEmpty() && entry.attrs[0] != catalog.BlockMeta_BlockInfo
 	}
 
 	// handle delete entry
@@ -816,6 +801,15 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 			continue
 		}
 
+		// A nested read can run before the next statement physically
+		// applies pending deletions. Both scan paths must exclude them
+		// without changing the batch or its rollback state.
+		deleted := ls.table.getTxn().batchSelectList[entry.bat]
+		if len(deleted) == entry.bat.RowCount() {
+			ls.wsCursor++
+			continue
+		}
+
 		rowIDs, err := workspaceColumn(entry.bat, 0)
 		if err != nil {
 			return err
@@ -869,7 +863,11 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 					found = true
 				}
 				for _, off := range offsets {
-					entryRows.Add(uint64(off))
+					// Pending positions are sorted. Keep point probes
+					// independent of the number of deleted rows.
+					if _, removed := slices.BinarySearch(deleted, int64(off)); !removed {
+						entryRows.Add(uint64(off))
+					}
 				}
 			}
 			if !found {
@@ -906,6 +904,9 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 
 				readutil.RowIdsToRows(retainedRowIds, skipMask, &entryRows)
 			}()
+			for _, pos := range deleted {
+				entryRows.Remove(uint64(pos))
+			}
 		}
 
 		if entryRows.IsEmpty() {
@@ -2104,6 +2105,27 @@ func (ls *LocalDisttaeDataSource) claimSharedBlock(ctx context.Context, seqNums 
 	}
 }
 
+// tombstoneProbeRange keeps original row positions for the deletion mask.
+// Primary-key probes need not arrive in physical RowID order.
+func tombstoneProbeRange(rows []types.Rowid, sorted bool, zm index.ZM) (int, int) {
+	if !zm.IsInited() || zm.GetType() != types.T_Rowid {
+		return 0, len(rows)
+	}
+	lo := types.DecodeFixed[types.Rowid](zm.GetMinBuf())
+	hi := types.DecodeFixed[types.Rowid](zm.GetMaxBuf())
+	if sorted {
+		start := sort.Search(len(rows), func(i int) bool { return rows[i].GE(&lo) })
+		end := sort.Search(len(rows), func(i int) bool { return hi.LT(&rows[i]) })
+		return start, end
+	}
+	for i := range rows {
+		if rows[i].GE(&lo) && rows[i].LE(&hi) {
+			return i, len(rows)
+		}
+	}
+	return 0, 0
+}
+
 func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(
 	minTS types.TS,
 	rowIds []objectio.Rowid,
@@ -2126,15 +2148,7 @@ func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(
 		release func()
 	)
 
-	anyIf := func(check func(row objectio.Rowid) bool) bool {
-		for _, r := range rowIds {
-			if check(r) {
-				return true
-			}
-		}
-		return false
-	}
-
+	sorted := slices.IsSortedFunc(rowIds, types.RowidAscCompare)
 	attrs := objectio.GetTombstoneAttrs(objectio.HiddenColumnSelection_CommitTS)
 	var cacheBat batch.Batch
 	cacheBat.InitVectors(len(attrs))
@@ -2148,14 +2162,9 @@ func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(
 			}
 		}
 
-		if !obj.ZMIsEmpty() {
-			objZM := obj.SortKeyZoneMap()
-
-			if !anyIf(func(row objectio.Rowid) bool {
-				return objZM.Contains(row)
-			}) {
-				continue
-			}
+		start, end := tombstoneProbeRange(rowIds, sorted, obj.SortKeyZoneMap())
+		if start >= end {
+			continue
 		}
 
 		for idx := 0; idx < int(obj.BlkCnt()) && len(rowIds) > deletedMask.Count(); idx++ {
@@ -2167,41 +2176,14 @@ func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(
 				return err
 			}
 
-			var deletedRowIds []objectio.Rowid
-			var commit ioutil.TombstoneCommitTSColumn
-			var abortColumn ioutil.TombstoneAbortColumn
-
-			deletedRowIds = vector.MustFixedColWithTypeCheck[objectio.Rowid](cacheBat.Vecs[0])
-			if !obj.GetCNCreated() {
-				var commitErr, abortErr error
-				commit, commitErr = ioutil.ValidateTombstoneCommitTSColumn(len(deletedRowIds), cacheBat.Vecs[1])
-				if commitErr != nil {
-					release()
-					return commitErr
-				}
-				abortColumn, abortErr = ioutil.ValidateTombstoneAbortColumn(len(deletedRowIds), cacheBat.Vecs[2])
-				if abortErr != nil {
-					release()
-					return abortErr
-				}
+			deletes, err := ioutil.NewTombstoneLookup(&cacheBat, obj.GetCNCreated())
+			if err != nil {
+				release()
+				return err
 			}
-
-			for i := 0; i < len(rowIds); i++ {
-				s, e := ioutil.FindStartEndOfBlockFromSortedRowids(
-					deletedRowIds, rowIds[i].BorrowBlockID())
-
-				for j := s; j < e; j++ {
-					commitVisible := true
-					if commit.IsPresent() {
-						commitTS := commit.At(j)
-						commitVisible = commitTS.LE(&ls.snapshotTS)
-					}
-					if rowIds[i].EQ(&deletedRowIds[j]) &&
-						(!abortColumn.IsPresent() || !abortColumn.IsAborted(j)) &&
-						commitVisible {
-						deletedMask.Add(uint64(i))
-						break
-					}
+			for i := start; i < end; i++ {
+				if !deletedMask.Contains(uint64(i)) && deletes.IsDeleted(&rowIds[i], &ls.snapshotTS) {
+					deletedMask.Add(uint64(i))
 				}
 			}
 

@@ -107,8 +107,7 @@ func TestMixedPadSpaceGroupKeyRetention(t *testing.T) {
 		"select n_regionkey," + value + ",n_comment,count(distinct n_name) from nation group by n_regionkey," + value + ",n_comment",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, sql)
 			found := false
 			for _, n := range p.GetQuery().Nodes {
 				if n.NodeType == pb.Node_AGG && len(n.GroupByHashKey) == 3 {

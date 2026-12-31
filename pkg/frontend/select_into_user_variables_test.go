@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -346,7 +347,7 @@ func TestSelectIntoUserVariableNormalizesDisplayOnlyGeometryTypes(t *testing.T) 
 // projection: only a bare binary literal, binary parameter or binary user
 // variable there is binary; a function result or a column is not.
 func TestSelectIntoResultIsBinFromPlannedProjection(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.SetResolveVariableIsBinFunc(func(name string, _, _ bool) (bool, error) {
 		return name == "bin_src", nil
 	})

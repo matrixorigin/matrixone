@@ -62,6 +62,18 @@ func TestPromoteRuneArguments(t *testing.T) {
 	require.NoError(t, err)
 	isCastTo(out[0], types.T_varchar, 4)
 
+	// Rebinding an assignment promotes the source and keeps the storage target.
+	target, ok := types.NewRuneType(4, true, types.CharsetUTF8)
+	require.True(t, ok)
+	assignment, err := forceAssignmentCastExpr(ctx, r, target.PlanType())
+	require.NoError(t, err)
+	name, args := funcArgs(t, assignment)
+	out, err = promoteRuneArguments(ctx, name, args)
+	require.NoError(t, err)
+	isCastTo(out[0], types.T_char, 2)
+	require.NotNil(t, out[1].GetT())
+	require.Equal(t, target.PlanType(), out[1].Typ)
+
 	// native functions keep RuneX, whatever the other operands are
 	for _, name := range []string{"max", "count", "serial", "isnull"} {
 		args := []*Expr{r, typedExpr(types.T_int64)}
@@ -107,7 +119,7 @@ func TestPromoteRuneArguments(t *testing.T) {
 // that have no RuneX kernel on the CHAR / VARCHAR text, and a comparison with
 // a number on the string.
 func TestRuneFunctionsBindAsStrings(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		"select c1 + c3 from runes",
 		"select c1 & 1 from runes",
@@ -119,11 +131,9 @@ func TestRuneFunctionsBindAsStrings(t *testing.T) {
 		"select r_id from runes where c1 = 1",
 		"select * from runes cross apply unnest(runes.c3, '$') u",
 	} {
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		mustPlan(t, mock, sql)
 	}
-	p, err := runOneStmt(mock, t, "select r_id from runes where c1 = 1")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select r_id from runes where c1 = 1")
 	_, args := funcArgs(t, scanFilters(t, p, "runes")[0])
 	for _, a := range args {
 		require.False(t, types.T(a.Typ.Id).IsRune(), a.String())
@@ -143,9 +153,8 @@ func TestRuneCharDomainKey(t *testing.T) {
 	_, changed = sqlEqualStringLiteral(varTyp, lit)
 	require.False(t, changed)
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	p, err := runOneStmt(mock, t, "select r_id from runes where c1 = 'a' and c1 = 'a '")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	p := mustPlan(t, mock, "select r_id from runes where c1 = 'a' and c1 = 'a '")
 	for _, f := range scanFilters(t, p, "runes") {
 		require.Nil(t, f.GetLit(), "the conjunction must not fold to a constant: %s", f)
 	}

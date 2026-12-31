@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"sync"
@@ -25,22 +24,21 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMoLocksListsAllWaiters(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		execSQLRequire(t, ctx, db, "create database lock_waiter_view")
+		testutils.RequireExec(t, ctx, db, "create database lock_waiter_view")
 		defer cleanupSQLIntegration(t, cn, "drop database lock_waiter_view")
-		execSQLRequire(t, ctx, db, "create table lock_waiter_view.t(id int primary key, v int)")
-		execSQLRequire(t, ctx, db, "insert into lock_waiter_view.t values (1,10)")
+		testutils.RequireExec(t, ctx, db, "create table lock_waiter_view.t(id int primary key, v int)")
+		testutils.RequireExec(t, ctx, db, "insert into lock_waiter_view.t values (1,10)")
 		var tableID uint64
 		require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='lock_waiter_view' and relname='t'").Scan(&tableID))
 		tableFilter := fmt.Sprintf(" where table_id='%d'", tableID)

@@ -57,8 +57,7 @@ func TestEnumMixedInComparisonDomains(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			list := &Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: tc.values}}}
-			expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, tc.op, []*Expr{DeepCopyExpr(display), list})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, proc.Ctx, tc.op, []*Expr{DeepCopyExpr(display), list})
 			result, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{input})
 			require.NoError(t, err)
 			defer free()
@@ -81,8 +80,7 @@ func TestEnumMixedInComparisonDomains(t *testing.T) {
 		{"control after padding", ">", "red \t", []bool{true, false, false, false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, tc.op, []*Expr{DeepCopyExpr(display), makePlan2StringConstExprWithType(tc.value)})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, proc.Ctx, tc.op, []*Expr{DeepCopyExpr(display), makePlan2StringConstExprWithType(tc.value)})
 			result, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{input})
 			require.NoError(t, err)
 			defer free()
@@ -156,8 +154,7 @@ func TestEnumLiteralEqualityPreservesDomainSemantics(t *testing.T) {
 		{"=", "missing", []bool{false, false, false, false, false}, true, false},
 	} {
 		t.Run(tc.op+"/"+tc.value, func(t *testing.T) {
-			expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, tc.op, []*Expr{DeepCopyExpr(display), makePlan2StringConstExprWithType(tc.value)})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, proc.Ctx, tc.op, []*Expr{DeepCopyExpr(display), makePlan2StringConstExprWithType(tc.value)})
 			require.Equal(t, tc.ordinal, expr.GetF().Args[0].Typ.Id == int32(types.T_enum))
 			result, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{input})
 			require.NoError(t, err)

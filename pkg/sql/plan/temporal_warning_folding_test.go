@@ -19,7 +19,6 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -40,8 +39,7 @@ func TestTemporalWarningFreeBinding(t *testing.T) {
 					if name == "date_format" {
 						query += ",'%Y-%m-%d'"
 					}
-					stmt, err := mysql.ParseOne(proc.Ctx, query+")", 1)
-					require.NoError(t, err)
+					stmt := mustParseStmt(t, proc.Ctx, query+")")
 					defer stmt.Free()
 					ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 					binder := NewProjectionBinder(NewQueryBuilder(planpb.Query_SELECT, ctx, prepared, false), NewBindContext(nil, nil), nil)

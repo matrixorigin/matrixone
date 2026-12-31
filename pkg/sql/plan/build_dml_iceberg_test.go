@@ -793,9 +793,7 @@ func TestIcebergMergeRadixCastWritePolicy(t *testing.T) {
 	}
 	clipScale := map[int32]types.Decimal64{1: 9999, 2: 99990}
 	inRangeScale := map[int32]types.Decimal64{1: 40960, 2: 409600}
-	looseStmts := []struct {
-		name, sql string
-	}{
+	looseStmts := []namedSQL{
 		{"matched update set", "merge into gold_orders as t using dim_orders as s on t.id = s.id " +
 			"when matched then update set d = cast(0x1000 as decimal(4,1)) " +
 			"when not matched then insert (id) values (s.id)"},
@@ -806,9 +804,7 @@ func TestIcebergMergeRadixCastWritePolicy(t *testing.T) {
 	for _, stmtCase := range looseStmts {
 		runCase(stmtCase.sql, stmtCase.name, clipScale, false)
 	}
-	inRangeStmts := []struct {
-		name, sql string
-	}{
+	inRangeStmts := []namedSQL{
 		{"matched update set in-range", "merge into gold_orders as t using dim_orders as s on t.id = s.id " +
 			"when matched then update set d = cast(0x1000 as decimal(10,2)) " +
 			"when not matched then insert (id) values (s.id)"},

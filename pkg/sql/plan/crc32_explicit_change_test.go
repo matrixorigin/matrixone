@@ -95,8 +95,7 @@ func TestCRC32LegacyGeneratedExplicitChangeRebuildsIndex(t *testing.T) {
 	generated.Default = &planpb.Default{NullAbility: true}
 	before := proto.Clone(base).(*planpb.TableDef)
 
-	built, err := runOneStmt(mock, t, "alter table constraint_test.t_on_update_gen modify column g bigint unsigned generated always as (crc32(val) + 1) stored, algorithm=copy")
-	require.NoError(t, err)
+	built := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen modify column g bigint unsigned generated always as (crc32(val) + 1) stored, algorithm=copy")
 	alter := built.GetDdl().GetAlterTable()
 	require.NotNil(t, alter)
 	require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)

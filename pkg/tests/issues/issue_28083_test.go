@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -33,11 +34,9 @@ func TestIssue28083LegacyHiddenIndexPrivilegeCleanup(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 
 		const (
@@ -55,12 +54,12 @@ func TestIssue28083LegacyHiddenIndexPrivilegeCleanup(t *testing.T) {
 			cleanup(cleanupCtx)
 		}()
 
-		execSQLRequire(t, ctx, db, "create database `"+database+"`")
-		execSQLRequire(t, ctx, db, "create role `"+role+"`")
-		execSQLRequire(t, ctx, db, "create table `"+database+"`.`drop_index_t`(a int, index idx_a(a))")
-		execSQLRequire(t, ctx, db, "create table `"+database+"`.`drop_table_t`(a int, index idx_a(a))")
-		execSQLRequire(t, ctx, db, "grant select on table `"+database+"`.`drop_index_t` to `"+role+"`")
-		execSQLRequire(t, ctx, db, "grant select on table `"+database+"`.`drop_table_t` to `"+role+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, db, "create role `"+role+"`")
+		testutils.RequireExec(t, ctx, db, "create table `"+database+"`.`drop_index_t`(a int, index idx_a(a))")
+		testutils.RequireExec(t, ctx, db, "create table `"+database+"`.`drop_table_t`(a int, index idx_a(a))")
+		testutils.RequireExec(t, ctx, db, "grant select on table `"+database+"`.`drop_index_t` to `"+role+"`")
+		testutils.RequireExec(t, ctx, db, "grant select on table `"+database+"`.`drop_table_t` to `"+role+"`")
 
 		dropIndexBaseID, dropIndexHiddenID := queryIssue28083RelationIDs(t, ctx, db, database, "drop_index_t")
 		dropTableBaseID, dropTableHiddenID := queryIssue28083RelationIDs(t, ctx, db, database, "drop_table_t")
@@ -76,12 +75,12 @@ func TestIssue28083LegacyHiddenIndexPrivilegeCleanup(t *testing.T) {
 		requireIssue28083PrivilegeCount(t, ctx, db, role, dropIndexHiddenID, 1)
 		requireIssue28083PrivilegeCount(t, ctx, db, role, dropTableHiddenID, 1)
 
-		execSQLRequire(t, ctx, db, "drop index idx_a on `"+database+"`.`drop_index_t`")
+		testutils.RequireExec(t, ctx, db, "drop index idx_a on `"+database+"`.`drop_index_t`")
 		requireIssue28083PrivilegeCount(t, ctx, db, role, dropIndexHiddenID, 0)
 		requireIssue28083PrivilegeCount(t, ctx, db, role, dropIndexBaseID, 1)
 		requireIssue28083PrivilegeCount(t, ctx, db, role, dropTableHiddenID, 1)
 
-		execSQLRequire(t, ctx, db, "drop table `"+database+"`.`drop_table_t`")
+		testutils.RequireExec(t, ctx, db, "drop table `"+database+"`.`drop_table_t`")
 		requireIssue28083PrivilegeCount(t, ctx, db, role, dropTableHiddenID, 0)
 		requireIssue28083PrivilegeCount(t, ctx, db, role, dropTableBaseID, 0)
 	})

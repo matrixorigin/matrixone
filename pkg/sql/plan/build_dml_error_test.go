@@ -50,15 +50,12 @@ func (c *dmlUnsupportedOnceCompilerContext) Resolve(schemaName, tableName string
 }
 
 func TestDMLPlannerPropagatesNonMoResolveErrors(t *testing.T) {
-	statements := []struct {
-		name string
-		sql  string
-	}{
-		{name: "insert", sql: "insert into t values (1)"},
-		{name: "load", sql: "load data inline format='csv', data='1' into table t fields terminated by ','"},
-		{name: "delete", sql: "delete from t where a = 1"},
-		{name: "update", sql: "update t set a = 1"},
-		{name: "replace", sql: "replace into t values (1)"},
+	statements := []namedSQL{
+		{"insert", "insert into t values (1)"},
+		{"load", "load data inline format='csv', data='1' into table t fields terminated by ','"},
+		{"delete", "delete from t where a = 1"},
+		{"update", "update t set a = 1"},
+		{"replace", "replace into t values (1)"},
 	}
 	errorsToPropagate := []struct {
 		name string
@@ -78,7 +75,7 @@ func TestDMLPlannerPropagatesNonMoResolveErrors(t *testing.T) {
 			for _, resolveError := range errorsToPropagate {
 				t.Run(resolveError.name, func(t *testing.T) {
 					ctx := &dmlResolveErrorCompilerContext{
-						MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+						MockCompilerContext: newTestCompiler(t, true),
 						err:                 resolveError.err,
 					}
 					var plan *Plan
@@ -95,24 +92,18 @@ func TestDMLPlannerPropagatesNonMoResolveErrors(t *testing.T) {
 }
 
 func TestDMLPlannerRoutesUnsupportedDMLToLegacyPlanner(t *testing.T) {
-	statements := []struct {
-		name string
-		sql  string
-	}{
-		{name: "insert", sql: "insert into nation values (1, 'name', 1, 'comment')"},
-		{name: "load", sql: "load data inline format='csv', data='1,name,1,comment' into table nation fields terminated by ','"},
-		{name: "delete", sql: "delete from nation where n_nationkey = 1"},
+	statements := []namedSQL{
+		{"insert", "insert into nation values (1, 'name', 1, 'comment')"},
+		{"load", "load data inline format='csv', data='1,name,1,comment' into table nation fields terminated by ','"},
+		{"delete", "delete from nation where n_nationkey = 1"},
 	}
 
 	for _, statement := range statements {
 		t.Run(statement.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), statement.sql, 1)
-			require.NoError(t, err)
-			ctx := &dmlUnsupportedOnceCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			stmt := mustParseStmt(t, context.Background(), statement.sql)
+			ctx := &dmlUnsupportedOnceCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 
-			plan, err := BuildPlan(ctx, stmt, false, nil)
-
-			require.NoError(t, err)
+			plan := mustBuildPlan(t, ctx, stmt)
 			require.NotNil(t, plan)
 			require.True(t, ctx.modernRejected)
 		})
@@ -120,9 +111,8 @@ func TestDMLPlannerRoutesUnsupportedDMLToLegacyPlanner(t *testing.T) {
 }
 
 func TestUpdatePlannerRejectsUnknownUnsupportedDML(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "update nation set n_name = 'x'", 1)
-	require.NoError(t, err)
-	ctx := &dmlUnsupportedOnceCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	stmt := mustParseStmt(t, context.Background(), "update nation set n_name = 'x'")
+	ctx := &dmlUnsupportedOnceCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 
 	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
 

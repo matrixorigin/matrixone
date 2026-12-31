@@ -20,12 +20,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
 func TestUnaryInactiveExecutionContracts(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	cases := []struct {
 		name    string
@@ -262,7 +263,7 @@ func TestUnaryInactiveExecutionContracts(t *testing.T) {
 }
 
 func TestUnaryStringErrorPreservesAdmissionAndReuse(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -300,7 +301,7 @@ func TestUnaryStringErrorPreservesAdmissionAndReuse(t *testing.T) {
 }
 
 func TestUnaryBytesResultCopiesBorrowedCallbackBytes(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -331,7 +332,7 @@ func TestUnaryBytesResultCopiesBorrowedCallbackBytes(t *testing.T) {
 }
 
 func TestUnaryStringDecimalPrefixCastConsumer(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -358,7 +359,7 @@ func TestUnaryStringDecimalPrefixCastConsumer(t *testing.T) {
 }
 
 func TestBinaryFixedExecutionContracts(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())

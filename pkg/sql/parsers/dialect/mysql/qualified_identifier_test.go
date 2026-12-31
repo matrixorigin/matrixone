@@ -40,8 +40,7 @@ func TestQualifiedKeywordsAreIdentifiers(t *testing.T) {
 	// AST components supply the oracle independently of token classification.
 	for word := range keywords {
 		t.Run(word, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), "select src."+word+" from tbl src", 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), "select src."+word+" from tbl src")
 			defer stmt.Free()
 			require.IsType(t, &tree.Select{}, stmt)
 			selectStmt := stmt.(*tree.Select)
@@ -78,8 +77,7 @@ func TestQualifiedIdentifierContexts(t *testing.T) {
 		})
 	}
 	t.Run("bulk update targets and values", func(t *testing.T) {
-		stmt, err := ParseOne(context.Background(), "UPDATE rank_source AS t1, rank_stage AS t2 SET t1.rank = t2.rank, t1.global_rank = t2.global_rank WHERE t1.id = t2.id", 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), "UPDATE rank_source AS t1, rank_stage AS t2 SET t1.rank = t2.rank, t1.global_rank = t2.global_rank WHERE t1.id = t2.id")
 		defer stmt.Free()
 		require.IsType(t, &tree.Update{}, stmt)
 		update := stmt.(*tree.Update)
@@ -103,8 +101,7 @@ func TestQualifiedIdentifierContexts(t *testing.T) {
 		})
 	}
 	t.Run("ASOF table followed by JOIN", func(t *testing.T) {
-		stmt, err := ParseOne(context.Background(), "select t.rank from db.asof join src t on t.id = db.asof.id", 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), "select t.rank from db.asof join src t on t.id = db.asof.id")
 		defer stmt.Free()
 	})
 	t.Run("FOR does not combine with ICEBERG", func(t *testing.T) {
@@ -135,8 +132,7 @@ func TestQualifiedIdentifierBoundariesAndReuse(t *testing.T) {
 	}
 	for _, sql := range []string{"select rank() over (order by id) from src", "select 1.25, .5, t.* from src t"} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			defer stmt.Free()
 		})
 	}
@@ -145,8 +141,7 @@ func TestQualifiedIdentifierBoundariesAndReuse(t *testing.T) {
 	// binds as its alias again -- the pre-introducer token stream is restored
 	// (issue #22157): `t._utf8mb4` stays a column, `'rank'` its implicit alias.
 	t.Run("select t._utf8mb4'rank' from src t", func(t *testing.T) {
-		stmt, err := ParseOne(context.Background(), "select t._utf8mb4'rank' from src t", 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), "select t._utf8mb4'rank' from src t")
 		defer stmt.Free()
 		clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
 		require.Len(t, clause.Exprs, 1)
@@ -216,8 +211,7 @@ func TestQualifiedIdentifierBoundariesAndReuse(t *testing.T) {
 // follows, keeping the historically valid `SELECT t._utf8mb4 0xzz FROM src t`
 // parseable (issue #22157).
 func TestQualifiedIdentifierKeepsIntroducerColumn(t *testing.T) {
-	stmt, err := ParseOne(context.Background(), "SELECT t._utf8mb4 0xzz FROM src t", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "SELECT t._utf8mb4 0xzz FROM src t")
 	defer stmt.Free()
 	clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
 	require.Len(t, clause.Exprs, 1)

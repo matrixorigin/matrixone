@@ -45,8 +45,7 @@ func TestDecimalIntegerDivResolution(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := []types.Type{tc.left, tc.right}
-			got, err := GetFunctionByName(context.Background(), "div", args)
-			require.NoError(t, err)
+			got := mustResolveFunction(t, context.Background(), "div", args)
 			require.Equal(t, types.New(tc.oid, tc.width, 0), got.GetReturnType())
 			_, id := DecodeOverloadID(got.GetEncodedOverloadID())
 			require.Equal(t, tc.overload, id)

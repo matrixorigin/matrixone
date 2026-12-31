@@ -32,28 +32,23 @@ func TestPrimaryKeyUpsertIdentity(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 		db.SetMaxOpenConns(1)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		t.Cleanup(func() { require.NoError(t, conn.Close()) })
 
 		database := strings.ToLower(testutils.GetDatabaseName(t))
 		exec := func(statement string, args ...any) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement, args...)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement, args...)
 		}
 		exec("CREATE DATABASE `" + database + "`")
 		t.Cleanup(func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cleanupCancel()
-			_, err := conn.ExecContext(cleanupCtx, "DROP DATABASE IF EXISTS `"+database+"`")
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanupCtx, conn, "DROP DATABASE IF EXISTS `"+database+"`")
 		})
 		exec("USE `" + database + "`")
 
@@ -118,9 +113,7 @@ func TestPrimaryKeyUpsertIdentity(t *testing.T) {
 		require.Equal(t, -1, negativeID)
 		require.Equal(t, "new", negativePayload)
 
-		pkStmt, err := conn.PrepareContext(ctx,
-			"INSERT INTO pk_only(id, payload) VALUES (?, ?) ON DUPLICATE KEY UPDATE payload=VALUES(payload), id=?, id=id")
-		require.NoError(t, err)
+		pkStmt := testutils.RequirePrepare(t, ctx, conn, "INSERT INTO pk_only(id, payload) VALUES (?, ?) ON DUPLICATE KEY UPDATE payload=VALUES(payload), id=?, id=id")
 		t.Cleanup(func() { require.NoError(t, pkStmt.Close()) })
 
 		_, err = pkStmt.ExecContext(ctx, 1, "equal", 1)
@@ -149,10 +142,8 @@ func TestPrimaryKeyUpsertIdentity(t *testing.T) {
 			require.NoError(t, err)
 		}
 		assertSecondaryUniqueRows(t, ctx, conn, "self-target", "seed-two")
-		secondaryStmt, err := conn.PrepareContext(ctx,
-			"INSERT INTO secondary_unique(id, natural_key, payload) VALUES (?, ?, ?) "+
-				"ON DUPLICATE KEY UPDATE id=id, payload=VALUES(payload), id=?")
-		require.NoError(t, err)
+		secondaryStmt := testutils.RequirePrepare(t, ctx, conn, "INSERT INTO secondary_unique(id, natural_key, payload) VALUES (?, ?, ?) "+
+			"ON DUPLICATE KEY UPDATE id=id, payload=VALUES(payload), id=?")
 		t.Cleanup(func() { require.NoError(t, secondaryStmt.Close()) })
 
 		// A UNIQUE-only conflict must guard the PK assignment against the row

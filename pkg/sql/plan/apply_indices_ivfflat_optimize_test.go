@@ -85,7 +85,7 @@ func makeConsistentIvfMultiTableIndexForOptimizeTest(part, idxAlgoParams string)
 }
 
 func TestApplyIndicesForProjectPreparedIvfIndexOnlyKeepsCatalogDependencies(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, false)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -226,7 +226,7 @@ func TestApplyIndicesForProjectPreparedIvfIndexOnlyKeepsCatalogDependencies(t *t
 
 func TestApplyIndicesForSortUsingIvfflat_PushdownOptimization(t *testing.T) {
 	// Setup Compiler Context with mocked variables
-	baseMockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, false)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -362,7 +362,7 @@ func TestApplyIndicesForSortUsingIvfflat_PushdownOptimization(t *testing.T) {
 // index that does not cover the scan is not joined in, in the PRE row fetch or in a later
 // regular-index pass over the scan (the post shape).
 func TestApplyIndicesForSortUsingIvfflat_OuterScanSecondaryIndexJoinNotApplied(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, false)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -523,7 +523,7 @@ func TestApplyIndicesForSortUsingIvfflat_OuterScanSecondaryIndexJoinNotApplied(t
 }
 
 func TestApplyIndicesForSortUsingIvfflat_OuterScanIndexOnlyUsesOptimizedPk(t *testing.T) {
-	baseMockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, false)
 	mockCtx := &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
@@ -747,7 +747,7 @@ func TestStabilizeExactVectorSort_GuardBranches(t *testing.T) {
 	var nilBuilder *QueryBuilder
 	nilBuilder.stabilizeExactVectorSort(nil)
 
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 
 	tableWithPk := &plan.TableDef{
 		Cols: []*plan.ColDef{
@@ -793,7 +793,7 @@ func TestResolveProjectedVectorSortTiebreak_GuardBranches(t *testing.T) {
 	var nilBuilder *QueryBuilder
 	assert.Nil(t, nilBuilder.resolveProjectedVectorSortTiebreak(nil, plan.Type{}, "id"))
 
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	scanNode := &plan.Node{
 		NodeType: plan.Node_TABLE_SCAN,
 		TableDef: &plan.TableDef{
@@ -816,7 +816,7 @@ func TestResolveProjectedVectorSortTiebreak_GuardBranches(t *testing.T) {
 func newExactVectorFallbackApplyIndicesCase(t *testing.T, sortFlag plan.OrderBySpec_OrderByFlag, rankOption *plan.RankOption) (*QueryBuilder, int32, int32, int32) {
 	t.Helper()
 
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 
 	vecTyp := plan.Type{Id: int32(types.T_array_float32)}
@@ -868,7 +868,7 @@ func newExactVectorFallbackApplyIndicesCase(t *testing.T, sortFlag plan.OrderByS
 func newProjectedExactVectorFallbackApplyIndicesCase(t *testing.T) (*QueryBuilder, int32, int32, int32) {
 	t.Helper()
 
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 
 	vecTyp := plan.Type{Id: int32(types.T_array_float32)}
@@ -931,7 +931,7 @@ func newProjectedExactVectorFallbackApplyIndicesCase(t *testing.T) (*QueryBuilde
 func newProjectedHiddenPkExactVectorFallbackApplyIndicesCase(t *testing.T) (*QueryBuilder, int32, int32, int32, int32, int32) {
 	t.Helper()
 
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 
 	vecTyp := plan.Type{Id: int32(types.T_array_float32)}

@@ -59,7 +59,7 @@ func makeMixedSideRuntimeFilterResidual(typ planpb.Type, leftTag, rightTag int32
 func newRuntimeFilterSingleTestBuilder(t testing.TB, rightSingle bool) *QueryBuilder {
 	pkType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	return &QueryBuilder{
-		compCtx: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		compCtx: newTestCompiler(t, true),
 		qry: &planpb.Query{Nodes: []*planpb.Node{
 			{
 				NodeType:    planpb.Node_TABLE_SCAN,
@@ -398,7 +398,7 @@ func TestIrregularDeleteRuntimeFilterDropsLocalConsumerForDistributedIVF(t *test
 }
 
 func TestScalarPredicateRuntimeFilterPreservesSinglePosition(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select n.n_name
 		from tpch.nation n join tpch.region r
 			on n.n_regionkey = r.r_regionkey
@@ -407,7 +407,6 @@ func TestScalarPredicateRuntimeFilterPreservesSinglePosition(t *testing.T) {
 			from tpch.nation n2
 			where n2.n_name = 'FRANCE'
 		)`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -445,17 +444,16 @@ func TestScalarPredicateRuntimeFilterPreservesSinglePosition(t *testing.T) {
 }
 
 func TestScalarPredicateRuntimeFilterProtocolGate(t *testing.T) {
-	optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	ctx := optimizer.CurrentContext()
 
 	build := func(version int64) *planpb.Query {
 		setPlanTestGlobalVariable(t, ctx.GetProcess().GetService(), moruntime.MOProtocolVersion, version)
-		logicPlan, err := runOneStmt(optimizer, t, `
+		logicPlan := mustPlan(t, optimizer, `
 			select n.n_name from tpch.nation n
 			where n.n_regionkey = (
 				select r.r_regionkey from tpch.region r where r.r_name = 'EUROPE'
 			)`)
-		require.NoError(t, err)
 		return logicPlan.GetQuery()
 	}
 	hasScalarFilter := func(query *planpb.Query) bool {
@@ -478,13 +476,12 @@ func TestScalarPredicateRuntimeFilterProtocolGate(t *testing.T) {
 }
 
 func TestCorrelatedScalarPredicateDoesNotCreateRuntimeFilter(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select n.n_name from tpch.nation n
 		where n.n_regionkey = (
 			select r.r_regionkey from tpch.region r
 			where r.r_name = n.n_name
 		)`)
-	require.NoError(t, err)
 
 	foundCorrelatedSingle := false
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -821,15 +818,12 @@ func TestExactRuntimeFilterPairRequiresMaterializableShape(t *testing.T) {
 
 	for _, functionName := range []string{"serial", "serial_full"} {
 		t.Run(functionName+" output type is not a composite contract", func(t *testing.T) {
-			build, err := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
+			build := mustBindFunction(t, builder.GetContext(),
 				functionName,
 				[]*planpb.Expr{
 					GetColExpr(intType, -1, 0),
 					GetColExpr(intType, -1, 1),
-				},
-			)
-			require.NoError(t, err)
+				})
 			require.Equal(t, types.T_varchar, types.T(build.Typ.Id))
 
 			probeSpec, buildSpec, ok := builder.makeExactRuntimeFilterPair(
@@ -953,15 +947,12 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 		},
 	} {
 		t.Run(test.functionName, func(t *testing.T) {
-			build, err := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
+			build := mustBindFunction(t, builder.GetContext(),
 				test.functionName,
 				[]*planpb.Expr{
 					GetColExpr(intType, -1, 0),
 					GetColExpr(intType, -1, 1),
-				},
-			)
-			require.NoError(t, err)
+				})
 
 			probeSpec, buildSpec, ok :=
 				builder.makeSerializedExactRuntimeFilterPair(
@@ -1002,12 +993,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 			},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				build, err := BindFuncExprImplByPlanExpr(
-					builder.GetContext(),
+				build := mustBindFunction(t, builder.GetContext(),
 					test.functionName,
-					[]*planpb.Expr{GetColExpr(intType, -1, 0)},
-				)
-				require.NoError(t, err)
+					[]*planpb.Expr{GetColExpr(intType, -1, 0)})
 				_, _, ok := builder.makeSerializedExactRuntimeFilterPair(
 					1,
 					test.wrongPrefix,
@@ -1041,12 +1029,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 			},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				build, err := BindFuncExprImplByPlanExpr(
-					builder.GetContext(),
+				build := mustBindFunction(t, builder.GetContext(),
 					function.SerialFunctionName,
-					[]*planpb.Expr{GetColExpr(intType, -1, 0)},
-				)
-				require.NoError(t, err)
+					[]*planpb.Expr{GetColExpr(intType, -1, 0)})
 				test.mutate(build)
 
 				probeSpec, buildSpec, ok :=
@@ -1067,12 +1052,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 	})
 
 	t.Run("tuple result must retain the production varchar type", func(t *testing.T) {
-		build, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
+		build := mustBindFunction(t, builder.GetContext(),
 			function.SerialFunctionName,
-			[]*planpb.Expr{GetColExpr(intType, -1, 0)},
-		)
-		require.NoError(t, err)
+			[]*planpb.Expr{GetColExpr(intType, -1, 0)})
 		build.Typ = intType
 
 		probeSpec, buildSpec, ok :=
@@ -1097,12 +1079,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 		scale3 := planpb.Type{
 			Id: int32(types.T_decimal64), Width: 18, Scale: 3,
 		}
-		build, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
+		build := mustBindFunction(t, builder.GetContext(),
 			function.SerialFunctionName,
-			[]*planpb.Expr{GetColExpr(scale3, -1, 0)},
-		)
-		require.NoError(t, err)
+			[]*planpb.Expr{GetColExpr(scale3, -1, 0)})
 
 		probeSpec, buildSpec, ok :=
 			builder.makeSerializedExactRuntimeFilterPair(
@@ -1121,12 +1100,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 
 	t.Run("float component has no bounded tuple closure", func(t *testing.T) {
 		floatType := planpb.Type{Id: int32(types.T_float64)}
-		build, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
+		build := mustBindFunction(t, builder.GetContext(),
 			function.SerialFullFunctionName,
-			[]*planpb.Expr{GetColExpr(floatType, -1, 0)},
-		)
-		require.NoError(t, err)
+			[]*planpb.Expr{GetColExpr(floatType, -1, 0)})
 
 		_, _, ok := builder.makeSerializedExactRuntimeFilterPair(
 			1,
@@ -1142,12 +1118,9 @@ func TestSerializedExactRuntimeFilterPairContract(t *testing.T) {
 
 	t.Run("pre-rollout deployment omits tuple contract", func(t *testing.T) {
 		setPlanTestGlobalVariable(t, sid, moruntime.MOProtocolVersion, defines.MORPCVersion7)
-		build, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
+		build := mustBindFunction(t, builder.GetContext(),
 			function.SerialFunctionName,
-			[]*planpb.Expr{GetColExpr(intType, -1, 0)},
-		)
-		require.NoError(t, err)
+			[]*planpb.Expr{GetColExpr(intType, -1, 0)})
 
 		_, _, ok := builder.makeSerializedExactRuntimeFilterPair(
 			1,
@@ -1364,6 +1337,40 @@ func TestSingleJoinStatsUseSemanticPreservedSide(t *testing.T) {
 
 		require.Equal(t, float64(1), builder.qry.Nodes[2].Stats.Outcnt)
 	})
+}
+
+func TestSemiJoinStatsEncodedPrimaryKey(t *testing.T) {
+	builder := newRuntimeFilterSingleTestBuilder(t, false)
+	stored, keys := configureRuntimeFilterCompositePK(builder)
+	encoded := MakeHiddenColDefByName(catalog.CPrimaryKeyColName)
+	stored.TableDef.Cols[2] = encoded
+	keys.TableDef.Pkey = nil
+	keys.TableDef.Cols[0].Typ = encoded.Typ
+	join := builder.qry.Nodes[2]
+	join.JoinType = planpb.Node_SEMI
+	join.OnList = []*planpb.Expr{makeRuntimeFilterTestEq(encoded.Typ, 1, 2, 2, 0)}
+	estimate := func() float64 {
+		return estimateSemiJoinOutcnt(join, builder, 0, 1, stored.Stats, keys.Stats)
+	}
+	// Even a non-unique stream of candidate PKs can match at most
+	// one stored row per key. Test both orders of the equality.
+	require.Equal(t, keys.Stats.Outcnt, estimate())
+	join.OnList[0] = makeRuntimeFilterTestEq(encoded.Typ, 2, 1, 0, 2)
+	require.Equal(t, keys.Stats.Outcnt, estimate())
+	require.Equal(t, stored.Stats.Outcnt-keys.Stats.Outcnt,
+		estimateAntiJoinOutcnt(join, builder, 0, 1, stored.Stats, keys.Stats))
+
+	unknown := stored.Stats.Outcnt / 2
+	encoded.Hidden = false
+	require.Equal(t, unknown, estimate())
+	encoded.Hidden = true
+	encoded.Typ.Charset = uint32(types.CharsetUTF8)
+	require.Equal(t, unknown, estimate())
+	encoded.Typ.Charset = uint32(types.CharsetBinary)
+	typ := stored.TableDef.Cols[0].Typ
+	keys.TableDef.Cols[0].Typ = typ
+	join.OnList[0] = makeRuntimeFilterTestEq(typ, 1, 2, 0, 0)
+	require.Equal(t, unknown, estimate(), "a prefix can match many stored rows")
 }
 
 func TestSemiJoinStatsUseSemanticPreservedSide(t *testing.T) {
@@ -1768,16 +1775,46 @@ func TestDisableRightSingleRuntimeFilterHint(t *testing.T) {
 }
 
 func TestDedupPrimaryKeyRuntimeFilterWithStaleStats(t *testing.T) {
-	setPlanTestGlobalVariable(t, "", "runtime_filter_limit_in", int64(32))
 	for _, tc := range []struct {
-		name   string
-		single bool
-		ndv    float64
-		mutate func(*QueryBuilder)
-		want   bool
+		name      string
+		single    bool
+		ndv       float64
+		mutate    func(*QueryBuilder)
+		limit     int64
+		wantLimit int32
+		want      bool
 	}{
 		{name: "serialized composite key", ndv: 64, want: true},
 		{name: "single primary key", single: true, ndv: 64, want: true},
+		{name: "replace caps dense validation at probe selectivity", ndv: 64, want: true, wantLimit: 19, mutate: func(b *QueryBuilder) {
+			b.replaceProbePartitions = map[*planpb.Node]int32{b.qry.Nodes[0]: 1}
+			b.qry.Nodes[2].Stats.HashmapStats.HashmapSize = 32
+			b.qry.Nodes[1].Stats.Outcnt = 32
+		}},
+		{name: "replace retains sparse validation with stale NDV", ndv: 1, want: true, wantLimit: 300, mutate: func(b *QueryBuilder) {
+			b.replaceProbePartitions = map[*planpb.Node]int32{b.qry.Nodes[0]: 1}
+			b.qry.Nodes[0].Stats.TableCnt = 1000
+			b.qry.Nodes[0].Stats.Outcnt = 1000
+		}},
+		{name: "replace retains one probe on tiny table", ndv: 1, want: true, wantLimit: 1, mutate: func(b *QueryBuilder) {
+			b.replaceProbePartitions = map[*planpb.Node]int32{b.qry.Nodes[0]: 1}
+			b.qry.Nodes[0].Stats.TableCnt = 2
+			b.qry.Nodes[0].Stats.Outcnt = 2
+		}},
+		{name: "replace costs default scan without assuming emptiness", limit: 10000, ndv: 1, want: true, wantLimit: 300, mutate: func(b *QueryBuilder) {
+			b.replaceProbePartitions = map[*planpb.Node]int32{b.qry.Nodes[0]: 1}
+			b.qry.Nodes[0].Stats = DefaultStats()
+		}},
+		{name: "replace preserves unknown row count budget", ndv: 1, want: true, wantLimit: 32, mutate: func(b *QueryBuilder) {
+			b.replaceProbePartitions = map[*planpb.Node]int32{b.qry.Nodes[0]: 1}
+			b.qry.Nodes[0].Stats.TableCnt = 0
+		}},
+		{name: "partitioned replace bounds total probes", ndv: 64, want: true, wantLimit: 8, mutate: func(b *QueryBuilder) {
+			b.replaceProbePartitions = map[*planpb.Node]int32{b.qry.Nodes[0]: 4}
+		}},
+		{name: "partitioned replace retains point probes", ndv: 64, want: true, wantLimit: 1, mutate: func(b *QueryBuilder) {
+			b.replaceProbePartitions = map[*planpb.Node]int32{b.qry.Nodes[0]: 64}
+		}},
 		{name: "unknown NDV", ndv: -1, want: true},
 		{name: "empty statistics", ndv: 0, want: true},
 		{name: "at exact IN budget", ndv: 64, want: true, mutate: func(b *QueryBuilder) {
@@ -1814,6 +1851,7 @@ func TestDedupPrimaryKeyRuntimeFilterWithStaleStats(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			setPlanTestGlobalVariable(t, "", "runtime_filter_limit_in", max(tc.limit, int64(32)))
 			b := newRuntimeFilterSingleTestBuilder(t, false)
 			probe, build, join := b.qry.Nodes[0], b.qry.Nodes[1], b.qry.Nodes[2]
 			keyPos := int32(0)
@@ -1842,7 +1880,11 @@ func TestDedupPrimaryKeyRuntimeFilterWithStaleStats(t *testing.T) {
 			if tc.want {
 				buildSpec, probeSpec := join.RuntimeFilterBuildList[0], probe.RuntimeFilterProbeList[0]
 				require.Equal(t, buildSpec.Tag, probeSpec.Tag)
-				require.Equal(t, int32(32), buildSpec.UpperLimit)
+				limit := tc.wantLimit
+				if limit == 0 {
+					limit = 32
+				}
+				require.Equal(t, limit, buildSpec.UpperLimit)
 				require.Equal(t, keyPos, probeSpec.Expr.GetCol().ColPos)
 				require.False(t, probeSpec.NotOnPk)
 				require.False(t, probeSpec.MatchPrefix)

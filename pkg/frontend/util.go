@@ -314,7 +314,10 @@ func evalScalarExpression(
 	// The derived SELECT disables the session limit. A following statement
 	// in the same COM_QUERY reuses this process without rebuilding SessionInfo.
 	previousSelectLimit := proc.Base.SessionInfo.ApplySQLSelectLimit
-	tempExecCtx := ExecCtx{reqCtx: execCtx.reqCtx, ses: execution, proc: proc, remapDb: remap}
+	tempExecCtx := ExecCtx{
+		reqCtx: execCtx.reqCtx, ses: execution, proc: proc, remapDb: remap,
+		stagedUserVariables: execCtx.stagedUserVariables,
+	}
 	defer func() {
 		compiler.SetDatabase(previousDB)
 		compiler.SetExecCtx(execCtx)
@@ -416,7 +419,7 @@ func evalScalarExpression(
 		// but SET @dst = @src must copy its logical source domain. In
 		// particular, an untyped NULL must remain ANY for the next consumer.
 		if source, ok := e.(*tree.VarExpr); ok && !source.System {
-			variable, getErr := ses.GetUserDefinedVar(source.Name)
+			variable, getErr := compiler.lookupUserDefinedVar(source.Name)
 			if getErr == nil && variable != nil {
 				resultType = variable.Type
 			}
@@ -1248,7 +1251,8 @@ func RewriteError(err error, username string) (uint16, string, string) {
 	var msg string
 
 	errMsg := strings.ToLower(err.Error())
-	if isAuthenticationRejected(err) || needConvertedToAccessDeniedError(errMsg) {
+	if isAuthenticationRejected(err) ||
+		(!isAuthenticationPreAuthUnavailable(err) && needConvertedToAccessDeniedError(errMsg)) {
 		failed := moerr.MysqlErrorMsgRefer[moerr.ER_ACCESS_DENIED_ERROR]
 		if len(username) > 0 {
 			tipsFormat := "Access denied for user %s. %s"
@@ -1260,8 +1264,10 @@ func RewriteError(err error, username string) (uint16, string, string) {
 		sqlState = failed.SqlStates[0]
 	} else {
 		//Reference To : https://github.com/matrixorigin/matrixone/pull/12396/files#r1374443578
-		switch errImpl := err.(type) {
-		case *moerr.Error:
+		// Keep direct mappings, but never promote a wrapped control,
+		// information or warning code (e.g. a proxy plugin rejection).
+		errImpl, direct := err.(*moerr.Error)
+		if direct || (errors.As(err, &errImpl) && errImpl.IsRealError()) {
 			if errImpl.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
 				errorCode = errImpl.MySQLCode()
 			} else {
@@ -1269,13 +1275,12 @@ func RewriteError(err error, username string) (uint16, string, string) {
 			}
 			msg = err.Error()
 			sqlState = errImpl.SqlState()
-		default:
+		} else {
 			failed := moerr.MysqlErrorMsgRefer[moerr.ER_INTERNAL_ERROR]
 			msg = err.Error()
 			errorCode = failed.ErrorCode
 			sqlState = failed.SqlStates[0]
 		}
-
 	}
 	return errorCode, sqlState, msg
 }

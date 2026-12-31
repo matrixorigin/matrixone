@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,14 +31,12 @@ func TestIssue26127CloneAndBranchEmbeddedBacktickTable(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
-		execSQLRequire(t, ctx, db, "set role moadmin")
-		execSQLRequire(t, ctx, db, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
+		testutils.RequireExec(t, ctx, db, "set role moadmin")
+		testutils.RequireExec(t, ctx, db, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
 
 		const (
 			sourceDB       = "issue_26127_src"
@@ -60,51 +59,50 @@ func TestIssue26127CloneAndBranchEmbeddedBacktickTable(t *testing.T) {
 			}
 		}()
 
-		execSQLRequire(t, ctx, db, "create database `"+sourceDB+"`")
-		execSQLRequire(t, ctx, db, "create table `"+sourceDB+"`."+sourceTableSQL+" (id int primary key, note varchar(32))")
-		execSQLRequire(t, ctx, db, "insert into `"+sourceDB+"`."+sourceTableSQL+" values (1, 'source-row')")
-		execSQLRequire(t, ctx, db, "create view `"+sourceDB+"`."+sourceViewSQL+" as select id, note from `"+sourceDB+"`."+sourceTableSQL)
+		testutils.RequireExec(t, ctx, db, "create database `"+sourceDB+"`")
+		testutils.RequireExec(t, ctx, db, "create table `"+sourceDB+"`."+sourceTableSQL+" (id int primary key, note varchar(32))")
+		testutils.RequireExec(t, ctx, db, "insert into `"+sourceDB+"`."+sourceTableSQL+" values (1, 'source-row')")
+		testutils.RequireExec(t, ctx, db, "create view `"+sourceDB+"`."+sourceViewSQL+" as select id, note from `"+sourceDB+"`."+sourceTableSQL)
 		assertIssue26127Row(t, ctx, db, sourceDB, sourceTableSQL)
 		assertIssue26127ViewCount(t, ctx, db, sourceDB, sourceViewSQL, 1)
 
-		execSQLRequire(t, ctx, db, "create role "+roleName)
-		execSQLRequire(t, ctx, db, "create user "+userName+" identified by '111' default role "+roleName)
-		execSQLRequire(t, ctx, db, "grant "+roleName+" to "+userName)
-		execSQLRequire(t, ctx, db, "grant connect on account * to "+roleName)
-		execSQLRequire(t, ctx, db, "grant select on view `"+sourceDB+"`."+sourceViewSQL+" to "+roleName)
+		testutils.RequireExec(t, ctx, db, "create role "+roleName)
+		testutils.RequireExec(t, ctx, db, "create user "+userName+" identified by '111' default role "+roleName)
+		testutils.RequireExec(t, ctx, db, "grant "+roleName+" to "+userName)
+		testutils.RequireExec(t, ctx, db, "grant connect on account * to "+roleName)
+		testutils.RequireExec(t, ctx, db, "grant select on view `"+sourceDB+"`."+sourceViewSQL+" to "+roleName)
 
-		userDB, err := sql.Open("mysql", fmt.Sprintf(userName+":111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		userDB := testutils.OpenMySQL(t, fmt.Sprintf(userName+":111@tcp(127.0.0.1:%d)/", port))
 		defer userDB.Close()
 		assertIssue26127ViewCount(t, ctx, userDB, sourceDB, sourceViewSQL, 1)
-		execSQLRequire(t, ctx, db, "create snapshot "+snapshotName+" for database `"+sourceDB+"`")
+		testutils.RequireExec(t, ctx, db, "create snapshot "+snapshotName+" for database `"+sourceDB+"`")
 
 		t.Run("ordinary table clone", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table `"+sourceDB+"`.`ordinary_clone` clone `"+sourceDB+"`."+sourceTableSQL)
+			testutils.RequireExec(t, ctx, db, "create table `"+sourceDB+"`.`ordinary_clone` clone `"+sourceDB+"`."+sourceTableSQL)
 			assertIssue26127Row(t, ctx, db, sourceDB, "`ordinary_clone`")
 		})
 		t.Run("table branch", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "data branch create table `"+sourceDB+"`.`branch_clone` from `"+sourceDB+"`."+sourceTableSQL)
+			testutils.RequireExec(t, ctx, db, "data branch create table `"+sourceDB+"`.`branch_clone` from `"+sourceDB+"`."+sourceTableSQL)
 			assertIssue26127Row(t, ctx, db, sourceDB, "`branch_clone`")
 		})
 		t.Run("database branch", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "data branch create database `"+branchDB+"` from `"+sourceDB+"`")
+			testutils.RequireExec(t, ctx, db, "data branch create database `"+branchDB+"` from `"+sourceDB+"`")
 			assertIssue26127Row(t, ctx, db, branchDB, sourceTableSQL)
 			assertIssue26127ViewCount(t, ctx, db, branchDB, sourceViewSQL, 1)
 		})
 		t.Run("database clone", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create database `"+cloneDB+"` clone `"+sourceDB+"`")
+			testutils.RequireExec(t, ctx, db, "create database `"+cloneDB+"` clone `"+sourceDB+"`")
 			assertIssue26127Row(t, ctx, db, cloneDB, sourceTableSQL)
 			assertIssue26127ViewCount(t, ctx, db, cloneDB, sourceViewSQL, 1)
 		})
 		t.Run("snapshot restore", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "insert into `"+sourceDB+"`."+sourceTableSQL+" values (2, 'after-snapshot')")
+			testutils.RequireExec(t, ctx, db, "insert into `"+sourceDB+"`."+sourceTableSQL+" values (2, 'after-snapshot')")
 			assertIssue26127ViewCount(t, ctx, db, sourceDB, sourceViewSQL, 2)
-			execSQLRequire(t, ctx, db, "restore database `"+sourceDB+"` {snapshot=\""+snapshotName+"\"}")
+			testutils.RequireExec(t, ctx, db, "restore database `"+sourceDB+"` {snapshot=\""+snapshotName+"\"}")
 			assertIssue26127ViewCount(t, ctx, db, sourceDB, sourceViewSQL, 1)
 		})
 		t.Run("drop database", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "drop database `"+sourceDB+"`")
+			testutils.RequireExec(t, ctx, db, "drop database `"+sourceDB+"`")
 			var count int
 			require.NoError(t, db.QueryRowContext(ctx,
 				"select count(*) from mo_catalog.mo_database where datname = '"+sourceDB+"'").Scan(&count))

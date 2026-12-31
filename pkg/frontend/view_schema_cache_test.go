@@ -23,6 +23,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -50,7 +51,7 @@ func (c *viewSchemaCacheCompiler) Resolve(_ string, name string, _ *plan.Snapsho
 func TestViewSchemaPlansInvalidateOnTransitiveCatalogChanges(t *testing.T) {
 	for _, mutation := range []string{"metadata only", "COPY physical replacement", "same name recreation", "intermediate view replacement"} {
 		t.Run(mutation, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			mock := plan.NewMockCompilerContext(false, proc)
 			mock.GetAccountIdFunc = func() (uint32, error) { return 0, nil }
 			compiler := &viewSchemaCacheCompiler{MockCompilerContext: mock, definitions: map[string]*plan.TableDef{

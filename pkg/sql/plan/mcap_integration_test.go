@@ -34,7 +34,7 @@ func TestMCAPLoadSharedPlan(t *testing.T) {
 	proc.Base.SessionInfo.Account = "sys"
 	proc.Base.SessionInfo.Role = "moadmin"
 	writeLoadGlobFile(t, proc, fsCtx, "etl:/mcap/record.mcap", "no planner data reads")
-	mock := NewMockOptimizer(true, proc)
+	mock := NewMockOptimizer(proc)
 	p, err := runOneStmt(mock, t, "load data infile {'filepath'='etl:/mcap/*.mcap','format'='mcap'} into table dept from '/a' (deptno,dname), into table t2 from '/b' (a,b)")
 	require.NoError(t, err)
 	q := p.GetQuery()
@@ -63,7 +63,7 @@ func TestMCAPLoadSharedPlan(t *testing.T) {
 }
 
 func TestMCAPCreateValidatesUnprojectedColumns(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, column := range []string{"mcap_sequence int", "mcap_data varchar(20)", "mcap_log_time double", "extra date"} {
 		_, err := runOneStmt(mock, t, "create external table invalid_mcap (a int, "+column+") infile {'filepath'='x.mcap','format'='mcap','topic'='/a'}")
 		require.ErrorContains(t, err, "unsupported MCAP column role or type")

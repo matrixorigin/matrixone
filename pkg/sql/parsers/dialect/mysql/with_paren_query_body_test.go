@@ -34,8 +34,7 @@ func TestWithClauseParenthesizedQueryBodyParses(t *testing.T) {
 		"WITH cte AS (SELECT 1 AS a) (SELECT a INTO @x FROM cte)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			sel, ok := stmt.(*tree.Select)
 			require.True(t, ok, sql)
 			require.NotNil(t, sel.With, "outer WITH must be preserved: %s", sql)
@@ -43,8 +42,7 @@ func TestWithClauseParenthesizedQueryBodyParses(t *testing.T) {
 			_, ok = sel.Select.(*tree.ParenSelect)
 			require.True(t, ok, sql)
 			formatted := tree.String(stmt, dialect.MYSQL)
-			reStmt, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err, formatted)
+			reStmt := mustParseStatement(t, context.Background(), formatted)
 			reSel, ok := reStmt.(*tree.Select)
 			require.True(t, ok, formatted)
 			require.NotNil(t, reSel.With, "outer WITH must survive the formatted replay: %s", formatted)
@@ -69,8 +67,7 @@ func TestWithClauseParenQueryBodyPreExistingBoundaries(t *testing.T) {
 		"(SELECT 1 INTO @x)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			mustParseStatement(t, context.Background(), sql)
 		})
 	}
 }
@@ -86,7 +83,6 @@ func TestWithClauseParenQueryBodyNegations(t *testing.T) {
 		})
 	}
 	// A rejected statement must not poison the parser for the next call.
-	stmt, err := ParseOne(context.Background(), "select 42", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "select 42")
 	require.NotNil(t, stmt)
 }

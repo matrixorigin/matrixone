@@ -86,7 +86,7 @@ func TestIndicatorDeduceNotNullablePins(t *testing.T) {
 
 func buildIndicatorPlan(t *testing.T, sql string) error {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	_, err = BuildPlan(ctx, stmt, false, nil)

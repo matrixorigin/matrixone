@@ -91,9 +91,10 @@ data branch create table issue_27660_alter_external_branch.child
   from issue_27660_alter_external_sub.base;
 -- @session
 
--- A cluster snapshot remains an external historical source across DROP ACCOUNT. It must
+-- A system-owned account snapshot is an external historical source. It must
 -- be present before ALTER so it covers the generated historical edge.
-create snapshot issue_27660_alter_external_owner for cluster;
+create snapshot issue_27660_alter_external_owner
+  for account issue_27660_alter_external;
 
 -- @session:id=3&user=issue_27660_alter_external:admin&password=111
 alter table issue_27660_alter_external_branch.child

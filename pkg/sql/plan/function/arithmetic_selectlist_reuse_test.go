@@ -219,8 +219,7 @@ func runArithmeticMatrixType[T arithmeticMatrixInput](
 func TestIntegerSlashResolverMatrix(t *testing.T) {
 	for _, typ := range []types.Type{types.T_int64.ToType(), types.T_uint64.ToType()} {
 		t.Run(typ.Oid.String(), func(t *testing.T) {
-			got, err := GetFunctionByName(context.Background(), "/", []types.Type{typ, typ})
-			require.NoError(t, err)
+			got := mustResolveFunction(t, context.Background(), "/", []types.Type{typ, typ})
 			targets, needCast := got.ShouldDoImplicitTypeCast()
 			require.True(t, needCast)
 			require.Len(t, targets, 2)

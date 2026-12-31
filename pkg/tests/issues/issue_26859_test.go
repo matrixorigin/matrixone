@@ -34,37 +34,32 @@ func TestIssue26859BinaryPreparedExplain(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
 			_, _ = db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
-		mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
-		mustExec(t, ctx, conn, "create table t (id bigint primary key, v bigint, key idx_v (v, id))")
-		mustExec(t, ctx, conn, "insert into t values (1, 7), (2, 8), (3, 7)")
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, "create table t (id bigint primary key, v bigint, key idx_v (v, id))")
+		testutils.RequireExec(t, ctx, conn, "insert into t values (1, 7), (2, 8), (3, 7)")
 
-		selectStmt, err := conn.PrepareContext(ctx, "select id from t where v = ? order by id")
-		require.NoError(t, err)
+		selectStmt := testutils.RequirePrepare(t, ctx, conn, "select id from t where v = ? order by id")
 		defer selectStmt.Close()
 		require.Equal(t, []int64{1, 3}, queryIssue26859IDs(t, ctx, selectStmt, 7))
 		require.Equal(t, []int64{2}, queryIssue26859IDs(t, ctx, selectStmt, 8))
 
-		explainStmt, err := conn.PrepareContext(ctx, "explain select id from t where v = ? order by id")
-		require.NoError(t, err)
+		explainStmt := testutils.RequirePrepare(t, ctx, conn, "explain select id from t where v = ? order by id")
 		defer explainStmt.Close()
 
 		for _, value := range []int64{7, 8, 7} {

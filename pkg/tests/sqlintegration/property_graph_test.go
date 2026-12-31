@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -87,11 +88,9 @@ func pgRows(t *testing.T, ctx context.Context, q pgQuerier, query string) []stri
 
 func pgOpen(t *testing.T, ctx context.Context, dsn string) *sql.Conn {
 	t.Helper()
-	db, err := sql.Open("mysql", dsn)
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, dsn)
 	t.Cleanup(func() { _ = db.Close() })
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	t.Cleanup(func() { _ = conn.Close() })
 	return conn
 }
@@ -254,8 +253,7 @@ func TestPropertyGraphCatalog(t *testing.T) {
 // database.
 func TestPropertyGraphPrivileges(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const database, role, user, password = "pgq_privs", "pgq_privs_role", "pgq_privs_user", "PgqPrivs01"
@@ -322,8 +320,7 @@ func TestPropertyGraphPrivileges(t *testing.T) {
 // copied, as for the tables and views of a cloned database.
 func TestPropertyGraphDatabaseClone(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const source, clone, role = "pgq_clone_src", "pgq_clone_dst", "pgq_clone_role"
@@ -367,8 +364,7 @@ func TestPropertyGraphDatabaseClone(t *testing.T) {
 // graph has a composite vertex key and identifiers that need quoting.
 func TestPropertyGraphDumpImportRoundTrip(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const source, target, role = "pgq_dump_src", "pgq_dump_dst", "pgq_dump_role"
@@ -433,8 +429,7 @@ func TestPropertyGraphDumpImportRoundTrip(t *testing.T) {
 // grants of tables do. A restore into another account carries the graphs.
 func TestPropertyGraphRestore(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 		defer cancel()
 		const (
@@ -542,8 +537,7 @@ func TestPropertyGraphRestore(t *testing.T) {
 // execution.
 func TestPropertyGraphInformationSchema(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const database, role, user, password = "pgq_views", "pgq_views_role", "pgq_views_user", "PgqViews01"
@@ -640,7 +634,7 @@ func TestPropertyGraphInformationSchema(t *testing.T) {
 				require.ErrorContains(t, err, "private to information_schema metadata views", query)
 			}
 		}
-		_, err = conn.ExecContext(ctx, "create view "+database+".leak as select * from mo_property_graph_metadata('"+database+"', 'x') m")
+		_, err := conn.ExecContext(ctx, "create view "+database+".leak as select * from mo_property_graph_metadata('"+database+"', 'x') m")
 		require.ErrorContains(t, err, "private to information_schema metadata views")
 	})
 }
@@ -648,8 +642,7 @@ func TestPropertyGraphInformationSchema(t *testing.T) {
 // A rejected database PITR restore leaves the database and its graphs intact.
 func TestPropertyGraphPitrRejectsReferencedDatabase(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 		const master, child, pitr = "pgq_pitr_master", "pgq_pitr_child", "pgq_pitr_master_pitr"
@@ -671,7 +664,7 @@ func TestPropertyGraphPitrRejectsReferencedDatabase(t *testing.T) {
 		restore := "restore database " + master + " from pitr " + pitr + " '" + at + "'"
 
 		pgExec(t, ctx, conn, "drop property graph "+master+".org_graph", "insert into "+master+".employee values (3, 'Pat', 2)")
-		_, err = conn.ExecContext(ctx, restore)
+		_, err := conn.ExecContext(ctx, restore)
 		require.ErrorContains(t, err, "referenced by a foreign key constraint from another database")
 		require.Equal(t, []string{"3"}, pgRows(t, ctx, conn, "select count(*) from "+master+".employee"), "the database was left alone")
 		require.Empty(t, pgRows(t, ctx, conn, pgGraphs(master)), "and so were its graphs")
@@ -688,8 +681,7 @@ func TestPropertyGraphPitrRejectsReferencedDatabase(t *testing.T) {
 // without changing anything the prepared plan depends on.
 func TestPropertyGraphPreparedDDLRebinds(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const database = "pgq_prepared_ddl"
@@ -702,7 +694,7 @@ func TestPropertyGraphPreparedDDLRebinds(t *testing.T) {
 		// The element table is dropped by another session after PREPARE.
 		pgExec(t, ctx, conn, "prepare make_graph from '"+strings.Join(strings.Fields(pgOrgGraph), " ")+"'")
 		pgExec(t, ctx, other, "drop table employee")
-		_, err = conn.ExecContext(ctx, "execute make_graph")
+		_, err := conn.ExecContext(ctx, "execute make_graph")
 		require.ErrorContains(t, err, "employee")
 		require.Empty(t, pgRows(t, ctx, conn, pgGraphs(database)), "an invalid graph was not created")
 		pgExec(t, ctx, other, pgEmployeeTable)
@@ -726,8 +718,7 @@ func TestPropertyGraphPreparedDDLRebinds(t *testing.T) {
 // a table or a view, whoever runs the restore.
 func TestPropertyGraphRestoreKeepsCreatorAndOwner(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 		const database, role, user, password = "pgq_owner", "pgq_owner_role", "pgq_owner_user", "PgqOwner01"
@@ -778,8 +769,7 @@ func TestPropertyGraphRestoreKeepsCreatorAndOwner(t *testing.T) {
 // shows it INVALID as the current state does.
 func TestPropertyGraphMetadataAtSnapshot(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 		const account, database = "pgq_meta_snapshot", "pgq_meta"
@@ -830,8 +820,7 @@ func TestPropertyGraphMetadataAtSnapshot(t *testing.T) {
 // once, leaving the TN up and ordinary tables readable.
 func TestPropertyGraphHasNoLogtail(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -844,7 +833,7 @@ func TestPropertyGraphHasNoLogtail(t *testing.T) {
 		eng := cn.RawService().(cnservice.Service).GetEngine()
 		stats := eng.(interface{ HandleMoTableStatsCtl(string) string })
 		var move, old, force bool
-		_, err = fmt.Sscanf(stats.HandleMoTableStatsCtl("echo_current_setting:true"), "move_on(%t), use_old_impl(%t), force_update(%t)", &move, &old, &force)
+		_, err := fmt.Sscanf(stats.HandleMoTableStatsCtl("echo_current_setting:true"), "move_on(%t), use_old_impl(%t), force_update(%t)", &move, &old, &force)
 		require.NoError(t, err)
 		defer func() {
 			stats.HandleMoTableStatsCtl(fmt.Sprintf("use_old_impl:%t", old))

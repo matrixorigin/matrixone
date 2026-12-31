@@ -33,26 +33,20 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		_, err = conn.ExecContext(ctx, fmt.Sprintf("create database `%s`", dbName))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
 		defer func() {
-			_, cleanupErr := conn.ExecContext(ctx, fmt.Sprintf("drop database if exists `%s`", dbName))
-			require.NoError(t, cleanupErr)
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
-		_, err = conn.ExecContext(ctx, fmt.Sprintf("use `%s`", dbName))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
 
 		cases := []struct {
 			name string
@@ -103,16 +97,12 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 			})
 		}
 
-		_, err = conn.ExecContext(ctx, "create table field_decimal(search decimal(38,0), candidate1 decimal(38,0), candidate2 decimal(38,0))")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "insert into field_decimal values (99999999999999999999999999999999999999, 99999999999999999999999999999999999998, 99999999999999999999999999999999999999), (9007199254740993,9007199254740992,9007199254740993), (123,122,123)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create table field_decimal(search decimal(38,0), candidate1 decimal(38,0), candidate2 decimal(38,0))")
+		testutils.RequireExec(t, ctx, conn, "insert into field_decimal values (99999999999999999999999999999999999999, 99999999999999999999999999999999999998, 99999999999999999999999999999999999999), (9007199254740993,9007199254740992,9007199254740993), (123,122,123)")
 		t.Run("issue 29378 prepared bool aggregate keeps numeric adapter", func(t *testing.T) {
-			_, err := conn.ExecContext(ctx,
-				"prepare projected_bool_sum from 'select sum(char_length(?)), sum(? like ''____'') from field_decimal'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "prepare projected_bool_sum from 'select sum(char_length(?)), sum(? like ''____'') from field_decimal'")
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare projected_bool_sum") }()
-			_, err = conn.ExecContext(ctx, "prepare projected_bool_avg from 'select avg(? like ''____'') from field_decimal'")
+			_, err := conn.ExecContext(ctx, "prepare projected_bool_avg from 'select avg(? like ''____'') from field_decimal'")
 			require.NoError(t, err)
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare projected_bool_avg") }()
 			for _, tc := range []struct {
@@ -125,8 +115,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				{"null", []sql.NullInt64{{}, {}}},
 				{"X'61626364'", []sql.NullInt64{{Int64: 12, Valid: true}, {Int64: 3, Valid: true}}},
 			} {
-				_, err = conn.ExecContext(ctx, "set @aggregate_source="+tc.source)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "set @aggregate_source="+tc.source)
 				read := func(query string) []sql.NullInt64 {
 					var length, matches sql.NullInt64
 					require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&length, &matches), query)
@@ -182,8 +171,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				{"cast(2 as decimal(20,0))", "cast(1 as decimal(20,0))", "null", []sql.NullInt64{{}, {}}},
 				{"cast(2 as decimal(20,0))", "cast(1 as decimal(20,0))", "cast(10 as decimal(20,0))", []sql.NullInt64{{Int64: 1, Valid: true}, {Int64: 0, Valid: true}}},
 			} {
-				_, err = conn.ExecContext(ctx, "set @between_value="+tc.value+", @between_low="+tc.low+", @between_high="+tc.high)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "set @between_value="+tc.value+", @between_low="+tc.low+", @between_high="+tc.high)
 				read := func(query string) []sql.NullInt64 {
 					var between, notBetween sql.NullInt64
 					require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&between, &notBetween), query)
@@ -210,8 +198,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 		t.Run("issue 29378 prepared fixed decimal peers", func(t *testing.T) {
 			const first = "cast(9007199254740992 as decimal(20,0))"
 			const second = "cast(9007199254740993 as decimal(20,0))"
-			_, err := conn.ExecContext(ctx, "prepare field_fixed from 'select field(?, "+first+", "+second+")'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "prepare field_fixed from 'select field(?, "+first+", "+second+")'")
 			defer func() {
 				_, _ = conn.ExecContext(context.Background(), "deallocate prepare field_fixed")
 			}()
@@ -227,8 +214,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				{"exact decimal after reuse", second, 2},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					_, err := conn.ExecContext(ctx, "set @field_search = "+tc.source)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "set @field_search = "+tc.source)
 					var direct, prepared int64
 					require.NoError(t, conn.QueryRowContext(ctx,
 						"select field("+tc.source+", "+first+", "+second+")").Scan(&direct))
@@ -266,13 +252,11 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				{"mixed string peer", second, first + `, "x"`, 1},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					_, err := conn.ExecContext(ctx, "prepare field_boundary from 'select field(?, "+tc.peers+")'")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "prepare field_boundary from 'select field(?, "+tc.peers+")'")
 					defer func() {
 						_, _ = conn.ExecContext(context.Background(), "deallocate prepare field_boundary")
 					}()
-					_, err = conn.ExecContext(ctx, "set @field_search = "+tc.source)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "set @field_search = "+tc.source)
 					var direct, prepared int64
 					require.NoError(t, conn.QueryRowContext(ctx,
 						"select field("+tc.source+", "+tc.peers+")").Scan(&direct))
@@ -283,13 +267,11 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				})
 			}
 
-			_, err = conn.ExecContext(ctx, "prepare field_columns from 'select field(?, candidate1, candidate2) from field_decimal where search = 9007199254740993'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "prepare field_columns from 'select field(?, candidate1, candidate2) from field_decimal where search = 9007199254740993'")
 			defer func() {
 				_, _ = conn.ExecContext(context.Background(), "deallocate prepare field_columns")
 			}()
-			_, err = conn.ExecContext(ctx, "set @field_search = "+second)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @field_search = "+second)
 			var fromColumns int64
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"execute field_columns using @field_search").Scan(&fromColumns))
@@ -370,17 +352,14 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					_, err := conn.ExecContext(ctx, "prepare field_nested from 'select "+tc.expr+"'")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "prepare field_nested from 'select "+tc.expr+"'")
 					defer func() {
 						cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						defer cancel()
-						_, cleanupErr := conn.ExecContext(cleanupCtx, "deallocate prepare field_nested")
-						require.NoError(t, cleanupErr)
+						testutils.RequireExec(t, cleanupCtx, conn, "deallocate prepare field_nested")
 					}()
 					for _, value := range tc.values {
-						_, err := conn.ExecContext(ctx, "set @field_nested_value = "+value.source)
-						require.NoError(t, err)
+						testutils.RequireExec(t, ctx, conn, "set @field_nested_value = "+value.source)
 						var direct, prepared int64
 						require.NoError(t, conn.QueryRowContext(ctx,
 							"select "+strings.Replace(tc.expr, "?", value.source, 1)).Scan(&direct))
@@ -392,8 +371,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				})
 			}
 
-			stmt, err := conn.PrepareContext(ctx, "select field(?, "+first+")")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select field(?, "+first+")")
 			defer func() { require.NoError(t, stmt.Close()) }()
 			for _, value := range []struct {
 				name  string
@@ -413,8 +391,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				})
 			}
 
-			nested, err := conn.PrepareContext(ctx, "select field(abs(?), "+first+")")
-			require.NoError(t, err)
+			nested := testutils.RequirePrepare(t, ctx, conn, "select field(abs(?), "+first+")")
 			defer func() { require.NoError(t, nested.Close()) }()
 			for _, value := range []struct {
 				param uint64
@@ -445,8 +422,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				{"literal null control", "field(?, null, abs(" + first + "), abs(" + second + "))", []any{uint64(9007199254740993)}, 3},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					stmt, err := conn.PrepareContext(ctx, "select "+tc.expr)
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, "select "+tc.expr)
 					defer func() { require.NoError(t, stmt.Close()) }()
 					var got int64
 					require.NoError(t, stmt.QueryRowContext(ctx, tc.args...).Scan(&got))
@@ -458,18 +434,14 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				var direct int64
 				require.NoError(t, conn.QueryRowContext(ctx,
 					"select "+source+"(select null as x, cast(9007199254740993 as unsigned) as y from field_decimal group by x,y) d").Scan(&direct))
-				stmt, err := conn.PrepareContext(ctx,
-					"select "+source+"(select ? as x, ? as y from field_decimal group by x,y) d")
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, "select "+source+"(select ? as x, ? as y from field_decimal group by x,y) d")
 				defer func() { require.NoError(t, stmt.Close()) }()
 				var prepared int64
 				require.NoError(t, stmt.QueryRowContext(ctx, nil, uint64(9007199254740993)).Scan(&prepared))
 				require.Equal(t, direct, prepared)
 			})
 			t.Run("mixed set keeps every physical row", func(t *testing.T) {
-				stmt, err := conn.PrepareContext(ctx,
-					"select x, field(x, cast(0 as decimal(20,0))) from (select ? as x union all select ?) d order by 2")
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, "select x, field(x, cast(0 as decimal(20,0))) from (select ? as x union all select ?) d order by 2")
 				defer func() { require.NoError(t, stmt.Close()) }()
 				for execution, args := range [][]any{
 					{nil, "abc"}, {"abc", nil}, {nil, nil},
@@ -522,11 +494,9 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				{"typed double null", "cast(? as double)", []int64{1, 1}},
 			} {
 				t.Run("conditional "+tc.name, func(t *testing.T) {
-					stmt, err := conn.PrepareContext(ctx,
-						"select field(coalesce(x, abs("+second+")), abs("+first+")) "+
-							"from (select if(id=1, "+tc.branch+", null) as x from "+
-							"(select 1 as id union all select 2) r) d order by 1")
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, "select field(coalesce(x, abs("+second+")), abs("+first+")) "+
+						"from (select if(id=1, "+tc.branch+", null) as x from "+
+						"(select 1 as id union all select 2) r) d order by 1")
 					defer func() { require.NoError(t, stmt.Close()) }()
 					rows, err := stmt.QueryContext(ctx, nil)
 					require.NoError(t, err)
@@ -548,8 +518,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				{"explicit double null", "coalesce(abs(cast(? as double)), ?)", "DOUBLE", ""},
 			} {
 				t.Run(tc.name+" result metadata", func(t *testing.T) {
-					stmt, err := conn.PrepareContext(ctx, "select "+tc.expr)
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, "select "+tc.expr)
 					defer func() { require.NoError(t, stmt.Close()) }()
 					rows, err := stmt.QueryContext(ctx, nil, uint64(9007199254740993))
 					require.NoError(t, err)
@@ -571,10 +540,8 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 		})
 
 		t.Run("issue 29378 result metadata and failed execution reuse", func(t *testing.T) {
-			_, err := conn.ExecContext(ctx, "set @md = cast(null as decimal(20,0)), @ms = 'abc', @mn = cast(9007199254740993 as decimal(20,0))")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "prepare field_metadata from 'select coalesce(?, ?, abs(?)), x, field(x, abs(cast(9007199254740992 as decimal(20,0)))) from (select ? as x limit 1) d'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @md = cast(null as decimal(20,0)), @ms = 'abc', @mn = cast(9007199254740993 as decimal(20,0))")
+			testutils.RequireExec(t, ctx, conn, "prepare field_metadata from 'select coalesce(?, ?, abs(?)), x, field(x, abs(cast(9007199254740992 as decimal(20,0)))) from (select ? as x limit 1) d'")
 			defer func() { _, err := conn.ExecContext(ctx, "deallocate prepare field_metadata"); require.NoError(t, err) }()
 			rows, err := conn.QueryContext(ctx, "execute field_metadata using @md, @ms, @mn, @mn")
 			require.NoError(t, err)
@@ -593,8 +560,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 			require.NoError(t, rows.Err())
 			require.NoError(t, rows.Close())
 
-			stmt, err := conn.PrepareContext(ctx, "select field(cast(? as decimal(20,0)), abs(cast(9007199254740992 as decimal(20,0))))")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select field(cast(? as decimal(20,0)), abs(cast(9007199254740992 as decimal(20,0))))")
 			defer func() { require.NoError(t, stmt.Close()) }()
 			// The failing-execution witness must stay a genuine hard error: since
 			// issue #30417, lexically invalid DECIMAL text converts leniently, so
@@ -605,11 +571,9 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 		})
 
 		t.Run("issue 29378 projected common result metadata and reuse", func(t *testing.T) {
-			_, err := conn.ExecContext(ctx, "prepare common_projected from 'select x, greatest(x,y), least(x,y) from (select ? as x, ? as y limit 1) d'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "prepare common_projected from 'select x, greatest(x,y), least(x,y) from (select ? as x, ? as y limit 1) d'")
 			defer func() {
-				_, err := conn.ExecContext(ctx, "deallocate prepare common_projected")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "deallocate prepare common_projected")
 			}()
 			for _, run := range []struct {
 				name, left, right, visible, greatest, least string
@@ -619,8 +583,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				{"decimal again", "cast(2 as decimal(20,0))", "cast(10 as decimal(20,0))", "2", "10", "2"},
 			} {
 				t.Run(run.name, func(t *testing.T) {
-					_, err := conn.ExecContext(ctx, "set @common_left="+run.left+", @common_right="+run.right)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "set @common_left="+run.left+", @common_right="+run.right)
 					read := func(query string) ([]string, []string) {
 						rows, err := conn.QueryContext(ctx, query)
 						require.NoError(t, err)
@@ -666,8 +629,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				{"cast(2 as decimal(20,0))", "cast(10 as char)", ""},
 				{"cast(2 as double)", "cast(10 as decimal(20,0))", ""},
 			} {
-				_, err = conn.ExecContext(ctx, "set @select_left="+tc.left+", @select_right="+tc.right)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "set @select_left="+tc.left+", @select_right="+tc.right)
 				read := func(query string) []string {
 					var greatest, conditional, searchedCase string
 					require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&greatest, &conditional, &searchedCase))
@@ -696,8 +658,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				{"cast(2 as decimal(20,0))", "cast(10 as decimal(20,0))", []int64{0, 0}},
 				{"'2'", "'10'", []int64{0, 1}},
 			} {
-				_, err = conn.ExecContext(ctx, "set @cmp_left="+tc.left+", @cmp_right="+tc.right)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "set @cmp_left="+tc.left+", @cmp_right="+tc.right)
 				read := func(query string) []int64 {
 					var equal, greater int64
 					require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&equal, &greater))
@@ -735,12 +696,9 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 				require.Equal(t, tc.want, direct)
 				require.Equal(t, direct, prepared)
 			}
-			_, err = conn.ExecContext(ctx,
-				"prepare projected_in_null from 'select x in (''1'',null), x not in (''1'',null) from (select ? as x limit 1) d'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "prepare projected_in_null from 'select x in (''1'',null), x not in (''1'',null) from (select ? as x limit 1) d'")
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare projected_in_null") }()
-			_, err = conn.ExecContext(ctx, "set @in_source=cast(3 as decimal(10,1))")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @in_source=cast(3 as decimal(10,1))")
 			var directIn, directNotIn, preparedIn, preparedNotIn sql.NullInt64
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"select x in ('1',null), x not in ('1',null) from (select @in_source as x limit 1) d").Scan(&directIn, &directNotIn))
@@ -948,13 +906,11 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
-					_, err := conn.ExecContext(ctx, "prepare field_review from 'select "+tc.expr+"'")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "prepare field_review from 'select "+tc.expr+"'")
 					defer func() {
 						cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						defer cancel()
-						_, cleanupErr := conn.ExecContext(cleanupCtx, "deallocate prepare field_review")
-						require.NoError(t, cleanupErr)
+						testutils.RequireExec(t, cleanupCtx, conn, "deallocate prepare field_review")
 					}()
 					for _, run := range tc.runs {
 						t.Run(run.name, func(t *testing.T) {
@@ -963,8 +919,7 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 							for i, source := range run.values {
 								variables[i] = fmt.Sprintf("@field_review_%d", i)
 								directExpr = strings.Replace(directExpr, "?", variables[i], 1)
-								_, err := conn.ExecContext(ctx, "set "+variables[i]+" = "+source)
-								require.NoError(t, err)
+								testutils.RequireExec(t, ctx, conn, "set "+variables[i]+" = "+source)
 							}
 							query := func(sql string) []int64 {
 								rows, err := conn.QueryContext(ctx, sql)
@@ -991,11 +946,9 @@ func TestIssue28397FieldKeepsExactNumericComparison(t *testing.T) {
 			}
 		})
 		t.Run("SQL EXECUTE union keeps each marker value", func(t *testing.T) {
-			_, err := conn.ExecContext(ctx, "prepare union_sources from 'select ? union all select ?'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "prepare union_sources from 'select ? union all select ?'")
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare union_sources") }()
-			_, err = conn.ExecContext(ctx, "set @union_left=1.25e0, @union_right=2.5e0")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @union_left=1.25e0, @union_right=2.5e0")
 			read := func(query string) []string {
 				rows, queryErr := conn.QueryContext(ctx, query)
 				require.NoError(t, queryErr)

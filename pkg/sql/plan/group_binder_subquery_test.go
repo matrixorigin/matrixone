@@ -19,8 +19,6 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,21 +52,18 @@ func TestBuildPlanFlattensUncorrelatedScalarGroupKeys(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 			assertScalarGroupKeysFlattened(t, logicPlan.GetQuery(), test.wantJoin)
 		})
 	}
 }
 
 func TestBuildPreparedPlanFlattensUncorrelatedScalarGroupKey(t *testing.T) {
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select (select max(r_regionkey) from tpch.region where r_regionkey <= ?), count(*) "+
-			"from tpch.nation group by (select max(r_regionkey) from tpch.region where r_regionkey <= ?)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select (select max(r_regionkey) from tpch.region where r_regionkey <= ?), count(*) "+
+		"from tpch.nation group by (select max(r_regionkey) from tpch.region where r_regionkey <= ?)")
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, true, nil)
+	logicPlan, err := BuildPlan(newTestCompiler(t, true), stmt, true, nil)
 	require.NoError(t, err)
 	assertScalarGroupKeysFlattened(t, logicPlan.GetQuery(), true)
 }
@@ -104,7 +99,7 @@ func TestBuildPlanKeepsUnsupportedGroupSubqueriesFailClosed(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, test.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, test.sql)
 			require.ErrorContains(t, err, test.wantErr)
 		})
 	}
@@ -173,8 +168,7 @@ func TestBuildPlanBindsCorrelatedGroupKeys(t *testing.T) {
 		"select n.n_nationkey, (select count(*) from tpch.region r group by n.n_nationkey) from tpch.nation n",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, sql)
 			if p.GetQuery().Correlation != nil {
 				require.NoError(t, p.GetQuery().ValidateCorrelation())
 			}

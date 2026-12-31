@@ -26,8 +26,7 @@ import (
 )
 
 func TestLongRemainsUsableAsIdentifier(t *testing.T) {
-	_, err := ParseOne(context.Background(), "select long", 1)
-	require.NoError(t, err)
+	mustParseStatement(t, context.Background(), "select long")
 }
 
 func TestLongStringTypeAliases(t *testing.T) {
@@ -88,8 +87,7 @@ func TestTextAndBlobDisplayLength(t *testing.T) {
 			require.NoError(t, err)
 			formatted := tree.String(stmt, dialect.MYSQL)
 			require.Contains(t, formatted, "g "+test.typeSQL+")")
-			_, err = ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err, formatted)
+			mustParseStatement(t, context.Background(), formatted)
 		})
 	}
 }

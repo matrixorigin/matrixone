@@ -32,11 +32,8 @@ func TestIssue28665WarningRowsFollowInputOrder(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf(
-			"dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		queryResults := func(query string) (results []string, err error) {
@@ -86,16 +83,16 @@ func TestIssue28665WarningRowsFollowInputOrder(t *testing.T) {
 		}
 
 		name := testutils.GetDatabaseName(t)
-		execSQLRequire(t, ctx, db, "create database `"+name+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+name+"`")
 		defer execSQLMaybe(t, context.Background(), db, "drop database if exists `"+name+"`")
-		execSQLRequire(t, ctx, db, "use `"+name+"`")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "use `"+name+"`")
+		testutils.RequireExec(t, ctx, db,
 			"create table src (g int, id int, v varchar(20), primary key (g, id))")
-		execSQLRequire(t, ctx, db, "insert into src values "+
+		testutils.RequireExec(t, ctx, db, "insert into src values "+
 			"(3,1,'p'), (3,2,'q'), (3,3,'r'), "+
 			"(1,1,'aa'), (1,2,'bbb'), (1,3,'cccc'), "+
 			"(2,1,'x'), (2,2,'yy'), (2,3,'zzz')")
-		execSQLRequire(t, ctx, db, "set session group_concat_max_len = 4")
+		testutils.RequireExec(t, ctx, db, "set session group_concat_max_len = 4")
 		results, err := queryResults("select g, group_concat(v order by id separator '|') " +
 			"from src group by g order by g")
 		require.NoError(t, err)
@@ -131,7 +128,7 @@ func TestIssue28665WarningRowsFollowInputOrder(t *testing.T) {
 			"Row 8 was cut by GROUP_CONCAT()",
 		}, messages)
 
-		execSQLRequire(t, ctx, db, "set session group_concat_max_len = 100")
+		testutils.RequireExec(t, ctx, db, "set session group_concat_max_len = 100")
 		results, err = queryResults("select g, group_concat(v order by id separator '|') from src group by g order by g")
 		require.NoError(t, err)
 		for _, result := range results {
@@ -149,12 +146,12 @@ func TestIssue28665WarningRowsFollowInputOrder(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, messages)
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table distinct_src (g int, id int, v varchar(20), primary key (g, id))")
-		execSQLRequire(t, ctx, db, "insert into distinct_src values "+
+		testutils.RequireExec(t, ctx, db, "insert into distinct_src values "+
 			"(1,1,'aa'), (1,2,'aa'), (1,3,'b'), (1,4,NULL), (1,5,'c'), "+
 			"(2,1,'x'), (2,2,NULL), (2,3,'yy'), (2,4,'z')")
-		execSQLRequire(t, ctx, db, "set session group_concat_max_len = 4")
+		testutils.RequireExec(t, ctx, db, "set session group_concat_max_len = 4")
 		results, err = queryResults(
 			"select g, group_concat(distinct v separator '|') from distinct_src group by g order by g")
 		require.NoError(t, err)

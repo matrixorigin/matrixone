@@ -28,8 +28,7 @@ import (
 // of the END-excluding column_name_unresolved. Each form below must parse
 // into the Load statement (the deterministic AST mapping at this owner).
 func parseLoadColumnList(t *testing.T, sql string) *tree.Load {
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	l, ok := stmt.(*tree.Load)
 	require.True(t, ok, "expected *tree.Load for: %s", sql)
 	require.NotNil(t, l.Table)
@@ -53,6 +52,5 @@ func TestLoadColumnListAcceptsBareEndColumn(t *testing.T) {
 func TestLoadColumnListCompoundEndStaysKeyword(t *testing.T) {
 	// The compound-statement END keeps its keyword role: the LOAD owner change
 	// must not widen END in any other production.
-	_, err := ParseOne(context.Background(), "begin select 1; end;", 1)
-	require.NoError(t, err)
+	mustParseStatement(t, context.Background(), "begin select 1; end;")
 }

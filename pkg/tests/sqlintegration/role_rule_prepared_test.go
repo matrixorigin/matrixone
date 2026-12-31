@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,24 +34,20 @@ func TestPreparedRoleInvalidationAccountIsolation(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		connect := func(user, password string) *sql.Conn {
 			t.Helper()
-			db, err := sql.Open("mysql", fmt.Sprintf("%s:%s@tcp(127.0.0.1:%d)/?interpolateParams=false", user, password, port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:%s@tcp(127.0.0.1:%d)/?interpolateParams=false", user, password, port))
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			return conn
 		}
 		admin := connect("dump", "111")
 		defer admin.Close()
 		exec := func(conn *sql.Conn, statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		const (
 			account = "issue30347_account"
@@ -101,8 +98,7 @@ func TestPreparedRoleInvalidationAccountIsolation(t *testing.T) {
 		defer reader.Close()
 		prepareReader := func() *sql.Stmt {
 			t.Helper()
-			stmt, err := reader.PrepareContext(ctx, query)
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, reader, query)
 			return stmt
 		}
 		readIDs := func(stmt *sql.Stmt) []int {
@@ -171,14 +167,12 @@ func TestNativePreparedRoleRuleSurvivesDisabledRemapHint(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		adminDSN := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port)
-		adminDB, err := sql.Open("mysql", adminDSN)
-		require.NoError(t, err)
+		adminDB := testutils.OpenMySQL(t, adminDSN)
 		defer adminDB.Close()
-		execSQLRequire(t, ctx, adminDB, "set role moadmin")
+		testutils.RequireExec(t, ctx, adminDB, "set role moadmin")
 
 		const (
 			dbName   = "pr29236_prepared_role_rule"
@@ -192,22 +186,22 @@ func TestNativePreparedRoleRuleSurvivesDisabledRemapHint(t *testing.T) {
 			"drop database if exists "+dbName,
 		)
 
-		execSQLRequire(t, ctx, adminDB, "drop user if exists "+userName)
-		execSQLRequire(t, ctx, adminDB, "drop role if exists "+roleName)
-		execSQLRequire(t, ctx, adminDB, "drop database if exists "+dbName)
-		execSQLRequire(t, ctx, adminDB, "create database `"+dbName+"`")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "drop user if exists "+userName)
+		testutils.RequireExec(t, ctx, adminDB, "drop role if exists "+roleName)
+		testutils.RequireExec(t, ctx, adminDB, "drop database if exists "+dbName)
+		testutils.RequireExec(t, ctx, adminDB, "create database `"+dbName+"`")
+		testutils.RequireExec(t, ctx, adminDB,
 			"create table `"+dbName+"`.t (id int primary key, visible int)")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"insert into `"+dbName+"`.t values (1, 0), (2, 1)")
-		execSQLRequire(t, ctx, adminDB, "create role "+roleName)
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "create role "+roleName)
+		testutils.RequireExec(t, ctx, adminDB,
 			"alter role "+roleName+
 				" add rule \"select * from `"+dbName+"`.t where visible = 1\" on table `"+dbName+"`.t")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"create user "+userName+" identified by '"+password+"' default role "+roleName)
-		execSQLRequire(t, ctx, adminDB, "grant connect on account * to "+roleName)
-		execSQLRequire(t, ctx, adminDB, "grant select on table `"+dbName+"`.t to "+roleName)
+		testutils.RequireExec(t, ctx, adminDB, "grant connect on account * to "+roleName)
+		testutils.RequireExec(t, ctx, adminDB, "grant select on table `"+dbName+"`.t to "+roleName)
 
 		var total int
 		require.NoError(t, adminDB.QueryRowContext(ctx,
@@ -216,23 +210,18 @@ func TestNativePreparedRoleRuleSurvivesDisabledRemapHint(t *testing.T) {
 
 		userDSN := fmt.Sprintf("sys#%s#%s:%s@tcp(127.0.0.1:%d)/?interpolateParams=false",
 			userName, roleName, password, port)
-		userDB, err := sql.Open("mysql", userDSN)
-		require.NoError(t, err)
+		userDB := testutils.OpenMySQL(t, userDSN)
 		defer userDB.Close()
-		userConn, err := userDB.Conn(ctx)
-		require.NoError(t, err)
+		userConn := testutils.RequireConn(t, ctx, userDB)
 		defer userConn.Close()
 
 		execSQLOnConn := func(statement string) {
 			t.Helper()
-			_, err := userConn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, userConn, statement)
 		}
 		prepareQuery := func() *sql.Stmt {
 			t.Helper()
-			prepared, err := userConn.PrepareContext(ctx,
-				"select id from `"+dbName+"`.t where id >= ? order by id")
-			require.NoError(t, err)
+			prepared := testutils.RequirePrepare(t, ctx, userConn, "select id from `"+dbName+"`.t where id >= ? order by id")
 			return prepared
 		}
 
@@ -272,7 +261,7 @@ func TestNativePreparedRoleRuleSurvivesDisabledRemapHint(t *testing.T) {
 
 		// Keep the projection stable while changing the schema so the prepared
 		// plan must rebuild without losing its saved role-rule AST.
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"alter table `"+dbName+"`.t add column note varchar(20)")
 		for reuse := 0; reuse < 2; reuse++ {
 			require.Equal(t, []int{2}, queryIDs(stmt),

@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 )
 
@@ -103,7 +104,7 @@ func TestMySQLWireMalformedExecuteKeepsPreparedTypesAndConnection(t *testing.T) 
 		name := getPrepareStmtName(id)
 		parsed, err := mysql.Parse(ctx, sql, 1)
 		require.NoError(t, err)
-		prepared, err := buildPlan(ctx, nil, plan.NewEmptyCompilerContext(newPlanTestProcess(t)),
+		prepared, err := buildPlan(ctx, nil, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)),
 			tree.NewPrepareString(tree.Identifier(name), sql))
 		require.NoError(t, err)
 		stmt := &PrepareStmt{

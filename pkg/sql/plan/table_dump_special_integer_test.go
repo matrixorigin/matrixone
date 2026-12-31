@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -50,7 +51,7 @@ func TestTableDumpExactBaseSpecialIntegerBindings(t *testing.T) {
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
 	require.Len(t, fixtures, 8)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	ctx := divPrecisionCompilerContext{CompilerContext: compiler, increment: 4}
 	for name, sql := range map[string]string{
@@ -66,12 +67,7 @@ func TestTableDumpExactBaseSpecialIntegerBindings(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var source planpb.TableDef
 			require.NoError(t, proto.Unmarshal(fixtures[name], &source))
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"create table t(a decimal(10,2), b decimal(10,2), g varchar(100) generated always as ("+sql+") stored, check ("+sql+" is not null))", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), ctx, "create table t(a decimal(10,2), b decimal(10,2), g varchar(100) generated always as ("+sql+") stored, check ("+sql+" is not null))")
 			target := built.GetDdl().GetCreateTable().GetTableDef()
 			// The fixture predates table-prefixed CHECK naming: freshly planned
 			// tables name anonymous CHECKs <table>_chk_<n> while the dump
@@ -84,10 +80,8 @@ func TestTableDumpExactBaseSpecialIntegerBindings(t *testing.T) {
 				}
 			}
 			snapshot := proto.Clone(&source)
-			_, err = AnalyzeTableDumpBindings(compiler, &source, &source)
-			require.NoError(t, err)
-			_, err = AnalyzeTableDumpBindings(compiler, target, &source)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, &source, &source)
+			mustAnalyzeDumpBindings(t, compiler, target, &source)
 			require.True(t, proto.Equal(snapshot, &source))
 			tampered := proto.Clone(&source).(*planpb.TableDef)
 			tampered.Cols[2].GeneratedCol.Expr = &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "forged"}}}}
@@ -98,14 +92,9 @@ func TestTableDumpExactBaseSpecialIntegerBindings(t *testing.T) {
 }
 
 func TestTableDumpPowerOverloads(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table t(a double, b double, constraint ck check (pow(a,b) + power(a,b) > 0))", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a double, b double, constraint ck check (pow(a,b) + power(a,b) > 0))")
 	current := built.GetDdl().GetCreateTable().GetTableDef()
 	powerRefs := func(table *planpb.TableDef) []*planpb.ObjectRef {
 		t.Helper()
@@ -130,14 +119,12 @@ func TestTableDumpPowerOverloads(t *testing.T) {
 	}
 
 	for _, pair := range [][2]*planpb.TableDef{{legacy, legacy}, {current, legacy}, {current, current}} {
-		sensitive, err := AnalyzeTableDumpBindings(compiler, pair[0], pair[1])
-		require.NoError(t, err)
+		sensitive := mustAnalyzeDumpBindings(t, compiler, pair[0], pair[1])
 		require.True(t, sensitive, "the manifest must retain bound expressions")
 	}
-	sensitive, err := AnalyzeTableDumpBindings(compiler, legacy, nil)
-	require.NoError(t, err)
+	sensitive := mustAnalyzeDumpBindings(t, compiler, legacy, nil)
 	require.False(t, sensitive, "an SQL-only manifest can load into the released binding")
-	_, err = AnalyzeTableDumpBindings(compiler, current, nil)
+	_, err := AnalyzeTableDumpBindings(compiler, current, nil)
 	require.ErrorContains(t, err, "cannot verify bound check expression")
 
 	mixed := proto.Clone(legacy).(*planpb.TableDef)
@@ -168,23 +155,17 @@ func TestTableDumpReleasedPowerChecks(t *testing.T) {
 				return check
 			}
 			released := decode(tc.released)
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			compiler.tables["t"] = &planpb.TableDef{Name: "t"}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"create table t("+tc.columns+", constraint "+released.Name+" check ("+released.OriginSql+"))", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table t("+tc.columns+", constraint "+released.Name+" check ("+released.OriginSql+"))")
 			current := built.GetDdl().GetCreateTable().GetTableDef()
 			current.OriginalName = "original_table_name"
 			legacy := proto.Clone(current).(*planpb.TableDef)
 			legacy.Checks = []*planpb.CheckDef{released}
 
-			sensitive, err := AnalyzeTableDumpBindings(compiler, legacy, nil)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, legacy, nil)
 			require.False(t, sensitive)
-			_, err = AnalyzeTableDumpBindings(compiler, current, nil)
+			_, err := AnalyzeTableDumpBindings(compiler, current, nil)
 			require.ErrorContains(t, err, "cannot verify bound check expression")
 
 			replacement, containsPower, err := RecoverTableDumpV1Bindings(compiler, current)
@@ -205,8 +186,7 @@ func TestTableDumpReleasedPowerChecks(t *testing.T) {
 				sensitive, err := AnalyzeTableDumpBindings(compiler, source, source)
 				require.NoError(t, err)
 				require.True(t, sensitive)
-				sensitive, err = AnalyzeTableDumpBindings(compiler, current, source)
-				require.NoError(t, err)
+				sensitive = mustAnalyzeDumpBindings(t, compiler, current, source)
 				require.True(t, sensitive)
 			}
 
@@ -226,15 +206,11 @@ func TestTableDumpReleasedPowerChecks(t *testing.T) {
 }
 
 func TestRecoverTableDumpV1GeneratedPower(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	build := func(t *testing.T, name, declarations string) *planpb.TableDef {
 		t.Helper()
 		compiler.tables[name] = &planpb.TableDef{Name: name}
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table "+name+" ("+declarations+")", 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		built, err := BuildPlan(compiler, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustPlanWithContext(t, t.Context(), compiler, "create table "+name+" ("+declarations+")")
 		return built.GetDdl().GetCreateTable().GetTableDef()
 	}
 
@@ -276,8 +252,7 @@ func TestRecoverTableDumpV1GeneratedPower(t *testing.T) {
 			require.True(t, proto.Equal(&released, got.GeneratedCol),
 				"released generated expression differs\nwant: %s\ngot: %s", &released, got.GeneratedCol)
 			require.True(t, proto.Equal(before, current), "proof must leave the catalog definition unchanged")
-			sensitive, err := AnalyzeTableDumpBindings(compiler, current, replacement)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, current, replacement)
 			require.True(t, sensitive)
 
 			got.GeneratedCol.Expr = column.GeneratedCol.Expr
@@ -342,7 +317,7 @@ func TestRecoverTableDumpV1GeneratedPower(t *testing.T) {
 }
 
 func TestRecoverTableDumpV1RejectsOtherSensitiveChecks(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	for _, tc := range []struct {
 		name, declarations string
@@ -352,12 +327,7 @@ func TestRecoverTableDumpV1RejectsOtherSensitiveChecks(t *testing.T) {
 		{"inside POW", "check (power(a/b, 0.5)>0)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"create table t(a decimal(10,2), b decimal(10,2), "+tc.declarations+")", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a decimal(10,2), b decimal(10,2), "+tc.declarations+")")
 			def := built.GetDdl().GetCreateTable().GetTableDef()
 			replacement, _, err := RecoverTableDumpV1Bindings(compiler, def)
 			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
@@ -368,7 +338,7 @@ func TestRecoverTableDumpV1RejectsOtherSensitiveChecks(t *testing.T) {
 }
 
 func TestRecoverTableDumpV1PowerNotNullInputs(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.tables["t"] = &planpb.TableDef{Name: "t"}
 	for _, tc := range []struct {
 		name, declaration string
@@ -421,7 +391,7 @@ func TestRecoverTableDumpV1PowerNotNullInputs(t *testing.T) {
 }
 
 func TestTableDumpReleasedPowerDefaults(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.tables["t"] = &planpb.TableDef{Name: "t"}
 	for _, tc := range []struct {
 		name, expression, encoding string
@@ -508,7 +478,7 @@ func TestTableDumpLegacyTimeWidthCompatibility(t *testing.T) {
 }
 
 func TestTableDumpLegacySpecialIntegerBindings(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	rt := moruntime.ServiceRuntime(compiler.GetProcess().GetService())
 	old, exists := rt.GetGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor)
@@ -533,16 +503,14 @@ func TestTableDumpLegacySpecialIntegerBindings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sql := "create table t(a decimal(10,2), b decimal(10,2), g " + tc.resultType +
 				" generated always as (" + tc.expression + ") stored, check (" + tc.expression + " is not null))"
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			defer stmt.Free()
 			build := func(legacy bool) *planpb.TableDef {
 				var ctx CompilerContext = compiler
 				if legacy {
 					ctx = tableDumpBindContext{CompilerContext: compiler, ctx: function.WithLegacySpecialConsumers(compiler.GetContext()), increment: 4}
 				}
-				built, buildErr := BuildPlan(ctx, stmt, false, nil)
-				require.NoError(t, buildErr)
+				built := mustBuildPlan(t, ctx, stmt)
 				return built.GetDdl().GetCreateTable().GetTableDef()
 			}
 			source, target := build(true), build(false)
@@ -555,12 +523,10 @@ func TestTableDumpLegacySpecialIntegerBindings(t *testing.T) {
 			var restored planpb.TableDef
 			require.NoError(t, proto.Unmarshal(data, &restored))
 			snapshot := proto.Clone(&restored)
-			sensitive, err := AnalyzeTableDumpBindings(compiler, &restored, &restored)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, &restored, &restored)
 			require.True(t, sensitive)
 			require.True(t, proto.Equal(snapshot, &restored))
-			_, err = AnalyzeTableDumpBindings(compiler, target, &restored)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, target, &restored)
 			tampered := proto.Clone(&restored).(*planpb.TableDef)
 			tampered.Cols[2].GeneratedCol.Expr = &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "forged"}}}}
 			_, err = AnalyzeTableDumpBindings(compiler, target, tampered)
@@ -573,9 +539,7 @@ func TestTableDumpLegacySpecialIntegerBindings(t *testing.T) {
 			if kind == "on_update" {
 				call = "format(cast(1 as decimal(10,2))/cast(2 as decimal(10,2)),2)"
 			}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"select "+call, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "select "+call)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			typ := planpb.Type{Id: int32(types.T_varchar), Width: 100}
@@ -609,10 +573,8 @@ func TestTableDumpLegacySpecialIntegerBindings(t *testing.T) {
 			features, err := planpb.RequiredRemoteExpressionFeatures(source)
 			require.NoError(t, err)
 			require.False(t, features.IntegerParameterCoercion)
-			_, err = AnalyzeTableDumpBindings(compiler, source, source)
-			require.NoError(t, err)
-			_, err = AnalyzeTableDumpBindings(compiler, target, source)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, source, source)
+			mustAnalyzeDumpBindings(t, compiler, target, source)
 		})
 	}
 }
@@ -641,7 +603,7 @@ func TestTableDumpExactBaseTimestampAddBindings(t *testing.T) {
 	require.Equal(t, "3fc00709eccc277c175c7a09eed2605ca1aaee29", direct.Source)
 	require.NotContains(t, direct.DDL, "/")
 	fixtures["direct_decimal"] = direct.Definition
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	ctx := divPrecisionCompilerContext{CompilerContext: compiler, increment: 4}
@@ -654,11 +616,7 @@ func TestTableDumpExactBaseTimestampAddBindings(t *testing.T) {
 			if name == "direct_decimal" {
 				check = expression + " < cast('2024-01-01 00:01:00' as datetime(6))"
 			}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(a decimal(10,2),g datetime(6) generated always as ("+expression+") stored,check ("+check+"))", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), ctx, "create table t(a decimal(10,2),g datetime(6) generated always as ("+expression+") stored,check ("+check+"))")
 			target := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Len(t, target.Checks, len(source.Checks))
 			for i := range target.Checks {
@@ -673,8 +631,7 @@ func TestTableDumpExactBaseTimestampAddBindings(t *testing.T) {
 			if name == "direct_decimal" {
 				t.Run("dump_before_protocol_promotion", func(t *testing.T) {
 					setPlanTestGlobalVariable(t, proc.GetService(), moruntime.PersistedExpressionProtocolAuthoringFloor, defines.MORPCVersion118)
-					sensitive, err := AnalyzeTableDumpBindings(compiler, &source, &source)
-					require.NoError(t, err)
+					sensitive := mustAnalyzeDumpBindings(t, compiler, &source, &source)
 					require.True(t, sensitive, "a denied current candidate cannot prove binding independence")
 				})
 			}
@@ -684,14 +641,12 @@ func TestTableDumpExactBaseTimestampAddBindings(t *testing.T) {
 				target, source *planpb.TableDef
 			}{{"dump_old", &source, &source}, {"restore_old", target, &source}, {"current", target, target}} {
 				t.Run(tc.name, func(t *testing.T) {
-					sensitive, err := AnalyzeTableDumpBindings(compiler, tc.target, tc.source)
-					require.NoError(t, err)
+					sensitive := mustAnalyzeDumpBindings(t, compiler, tc.target, tc.source)
 					require.True(t, sensitive, "capture classification must compare complete eras even after a current match")
 				})
 			}
 			require.True(t, proto.Equal(snapshot, &source))
-			sensitive, err := AnalyzeTableDumpBindings(compiler, target, nil)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, target, nil)
 			require.True(t, sensitive, "v1 cannot disambiguate historical bindings")
 			// Restored trees retain old execution; new DDL keeps fractional seconds.
 			for _, tc := range []struct {
@@ -709,8 +664,7 @@ func TestTableDumpExactBaseTimestampAddBindings(t *testing.T) {
 					}
 					require.NoError(t, vector.AppendFixed(input.Vecs[0], value, false, proc.Mp()))
 					input.SetRowCount(1)
-					executor, err := colexec.NewExpressionExecutor(proc, tc.definition.Cols[1].GeneratedCol.Expr)
-					require.NoError(t, err)
+					executor := mustNewExecutor(t, proc, tc.definition.Cols[1].GeneratedCol.Expr)
 					defer executor.Free()
 					result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 					require.NoError(t, err)
@@ -757,27 +711,23 @@ func TestTableDumpExactBaseTimestampAddBindings(t *testing.T) {
 }
 
 func TestTableDumpDirectDefaultUsesHistoricalEra(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	setPlanTestGlobalVariable(t, compiler.GetProcess().GetService(), moruntime.PersistedExpressionProtocolAuthoringFloor, int64(defines.MORPCLatestVersion))
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(d datetime(6) default(timestampadd(second,cast(1.50 as decimal(10,2)),cast('2024-01-01' as datetime(6)))))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t(d datetime(6) default(timestampadd(second,cast(1.50 as decimal(10,2)),cast('2024-01-01' as datetime(6)))))")
 	defer stmt.Free()
-	current, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	current := mustBuildPlan(t, compiler, stmt)
 	legacyCtx := tableDumpBindContext{CompilerContext: compiler, ctx: function.WithLegacyTimestampAddSecond(compiler.GetContext()), increment: 4}
-	legacy, err := BuildPlan(legacyCtx, stmt, false, nil)
-	require.NoError(t, err)
+	legacy := mustBuildPlan(t, legacyCtx, stmt)
 	currentDef, legacyDef := current.GetDdl().GetCreateTable().TableDef, legacy.GetDdl().GetCreateTable().TableDef
 	require.False(t, sameTableDumpBoundExpression(currentDef.Cols[0].Default.Expr, legacyDef.Cols[0].Default.Expr))
 	for _, source := range []*planpb.TableDef{currentDef, legacyDef, nil} {
-		sensitive, err := AnalyzeTableDumpBindings(compiler, currentDef, source)
-		require.NoError(t, err)
+		sensitive := mustAnalyzeDumpBindings(t, compiler, currentDef, source)
 		require.True(t, sensitive)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	before := proto.Clone(currentDef)
-	_, err = AnalyzeTableDumpBindings(tableDumpBindContext{CompilerContext: compiler, ctx: ctx, increment: 4}, currentDef, currentDef)
+	_, err := AnalyzeTableDumpBindings(tableDumpBindContext{CompilerContext: compiler, ctx: ctx, increment: 4}, currentDef, currentDef)
 	require.ErrorIs(t, err, context.Canceled)
 	require.True(t, proto.Equal(before, currentDef))
 }
@@ -791,7 +741,7 @@ func TestTableDumpExactPreDecimalDivBindings(t *testing.T) {
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
 	require.Len(t, fixtures, 2)
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	for name, sql := range map[string]string{
 		"signed":   "create table t(a decimal(10,2), b decimal(10,2), g bigint generated always as (a div b) stored, check(a div b > 0))",
@@ -800,11 +750,7 @@ func TestTableDumpExactPreDecimalDivBindings(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var source planpb.TableDef
 			require.NoError(t, proto.Unmarshal(fixtures[name], &source))
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), compiler, sql)
 			target := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Len(t, target.Checks, len(source.Checks))
 			for i := range target.Checks {
@@ -827,11 +773,9 @@ func TestTableDumpExactPreDecimalDivBindings(t *testing.T) {
 				require.Equal(t, int32(0), newOverload)
 			}
 			snapshot := proto.Clone(&source)
-			sensitive, err := AnalyzeTableDumpBindings(compiler, &source, &source)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, &source, &source)
 			require.True(t, sensitive)
-			_, err = AnalyzeTableDumpBindings(compiler, target, &source)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, target, &source)
 			require.True(t, proto.Equal(snapshot, &source))
 			tampered := proto.Clone(&source).(*planpb.TableDef)
 			tampered.Checks[0].Check = &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Bval{Bval: true}}}}
@@ -863,22 +807,20 @@ func tableDumpIntegerDivNodes(expr *planpb.Expr) []*planpb.Expr {
 }
 
 func TestTableDumpRejectsMixedDecimalDivEra(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 		"create table t(a decimal(10,2),b bigint unsigned,check((a div b)+(a div b)>0))", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 	build := func(ctx CompilerContext) *planpb.TableDef {
-		p, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, ctx, stmt)
 		return p.GetDdl().GetCreateTable().GetTableDef()
 	}
 	current := build(compiler)
 	legacy := build(tableDumpBindContext{CompilerContext: compiler, ctx: function.WithLegacyDecimalIntegerDiv(compiler.GetContext()), increment: 4})
 	for _, source := range []*planpb.TableDef{current, legacy} {
-		_, err := AnalyzeTableDumpBindings(compiler, current, source)
-		require.NoError(t, err)
+		mustAnalyzeDumpBindings(t, compiler, current, source)
 	}
 	oldNodes := tableDumpIntegerDivNodes(legacy.Checks[0].Check)
 	require.Len(t, oldNodes, 2)
@@ -894,11 +836,9 @@ func TestTableDumpRejectsMixedDecimalDivEra(t *testing.T) {
 }
 
 func TestTableDumpDecimalDivEraComposition(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table t(a decimal(10,2),b bigint unsigned,g datetime(6) generated always as(timestampadd(second,(a div b)+0.5,cast('2024-01-01' as datetime(6)))) stored)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table t(a decimal(10,2),b bigint unsigned,g datetime(6) generated always as(timestampadd(second,(a div b)+0.5,cast('2024-01-01' as datetime(6)))) stored)")
 	defer stmt.Free()
 	var target *planpb.TableDef
 	for _, era := range []struct {
@@ -911,8 +851,7 @@ func TestTableDumpDecimalDivEraComposition(t *testing.T) {
 	} {
 		t.Run(era.name, func(t *testing.T) {
 			ctx := tableDumpBindContext{CompilerContext: compiler, ctx: era.ctx, increment: 4}
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmt)
 			source := built.GetDdl().GetCreateTable().GetTableDef()
 			// Independent typed contracts: published post-8dd main retains
 			// integer SECOND without function 601, but its string DATETIME
@@ -954,8 +893,7 @@ func TestTableDumpDecimalDivEraComposition(t *testing.T) {
 				target = source
 			}
 			before := proto.Clone(source)
-			sensitive, err := AnalyzeTableDumpBindings(compiler, target, source)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, target, source)
 			require.True(t, sensitive)
 			require.True(t, proto.Equal(before, source))
 		})
@@ -981,20 +919,15 @@ func TestTableDumpPreTemporalNullabilityBindings(t *testing.T) {
 			if name == "implicit" || name == "implicit_constant" {
 				typ = "varchar(64)"
 			}
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(a varchar(32) not null,g "+typ+" generated always as ("+exprs[name]+") stored,check("+exprs[name]+" is not null))", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			ctx := newTestCompiler(t, false)
+			built := mustPlanWithContext(t, t.Context(), ctx, "create table t(a varchar(32) not null,g "+typ+" generated always as ("+exprs[name]+") stored,check("+exprs[name]+" is not null))")
 			target := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Len(t, target.Checks, len(source.Checks))
 			for i := range target.Checks {
 				target.Checks[i].Name = source.Checks[i].Name
 			}
 			before := proto.Clone(target)
-			_, err = AnalyzeTableDumpBindings(ctx, target, target)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, ctx, target, target)
 			_, err = AnalyzeTableDumpBindings(ctx, target, &source)
 			require.NoError(t, err)
 			if len(name) > 9 && name[len(name)-9:] == "_constant" {
@@ -1027,12 +960,8 @@ func TestTableDumpPreTemporalNullabilityBindings(t *testing.T) {
 }
 
 func TestTableDumpRejectsMixedTemporalNullability(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(g varchar(64) generated always as (concat(cast('2024-01-01' as datetime),cast('2024-02-01' as datetime))) stored)", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, false)
+	built := mustPlanWithContext(t, t.Context(), ctx, "create table t(g varchar(64) generated always as (concat(cast('2024-01-01' as datetime),cast('2024-02-01' as datetime))) stored)")
 	target := built.GetDdl().GetCreateTable().GetTableDef()
 	forged := proto.Clone(target).(*planpb.TableDef)
 	var casts []*planpb.Expr
@@ -1059,7 +988,7 @@ func TestTableDumpRejectsMixedTemporalNullability(t *testing.T) {
 	casts[0].Typ.NotNullable = true
 	casts[0].GetF().Args[1].Typ.NotNullable = true
 	before := proto.Clone(forged)
-	_, err = AnalyzeTableDumpBindings(ctx, target, forged)
+	_, err := AnalyzeTableDumpBindings(ctx, target, forged)
 	require.ErrorContains(t, err, "cannot verify bound generated")
 	require.True(t, proto.Equal(before, forged))
 }
@@ -1086,16 +1015,11 @@ func TestTableDumpPreIncompleteTemporalStringBindings(t *testing.T) {
 			}
 			var source planpb.TableDef
 			require.NoError(t, proto.Unmarshal(raw, &source))
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(a varchar(32) not null,g varchar(64) generated always as (date_format(a,'"+pattern+"')) stored)", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			ctx := newTestCompiler(t, false)
+			built := mustPlanWithContext(t, t.Context(), ctx, "create table t(a varchar(32) not null,g varchar(64) generated always as (date_format(a,'"+pattern+"')) stored)")
 			target := built.GetDdl().GetCreateTable().GetTableDef()
 			before := proto.Clone(target)
-			_, err = AnalyzeTableDumpBindings(ctx, target, &source)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, ctx, target, &source)
 			forged := proto.Clone(&source).(*planpb.TableDef)
 			forged.Cols[1].GeneratedCol.Expr.Typ.Width++
 			_, err = AnalyzeTableDumpBindings(ctx, target, forged)

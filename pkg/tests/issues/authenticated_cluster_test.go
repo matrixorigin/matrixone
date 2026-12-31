@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -47,8 +48,7 @@ func waitForAuthCatalogReplay(t *testing.T, ctx context.Context, c embed.Cluster
 	var services [2]cnservice.Service
 	var frontier timestamp.Timestamp
 	for i := range services {
-		cn, err := c.GetCNService(i)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, i)
 		services[i] = cn.RawService().(cnservice.Service)
 		if ts := services[i].GetTxnClient().GetLatestCommitTS(); frontier.Less(ts) {
 			frontier = ts
@@ -131,11 +131,9 @@ func TestAuthenticatedTestsReuseBaseCluster(t *testing.T) {
 func checkInitialPrivilegeCatalogs(t *testing.T, cluster embed.Cluster) {
 	t.Helper()
 	const phaseTimeout = 45 * time.Second
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, cluster, 0)
 	open := func(user string) *sql.DB {
-		db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 		return db
 	}
@@ -189,7 +187,7 @@ func checkInitialPrivilegeCatalogs(t *testing.T, cluster embed.Cluster) {
 	func() {
 		createCtx, stop := context.WithTimeout(t.Context(), phaseTimeout)
 		defer stop()
-		execSQLRequire(t, createCtx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, createCtx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
 	}()
 
 	ctx, cancel := context.WithTimeout(t.Context(), phaseTimeout)
@@ -197,10 +195,10 @@ func checkInitialPrivilegeCatalogs(t *testing.T, cluster embed.Cluster) {
 	admin := open(account + "#admin#accountadmin")
 	require.Equal(t, systemAdmin, read(ctx, admin, "accountadmin", 2, 2))
 	require.Equal(t, systemPublic, read(ctx, admin, "public", 1, 2))
-	execSQLRequire(t, ctx, admin, "create database initial_privilege_probe")
-	execSQLRequire(t, ctx, admin, "create table initial_privilege_probe.t(id int)")
+	testutils.RequireExec(t, ctx, admin, "create database initial_privilege_probe")
+	testutils.RequireExec(t, ctx, admin, "create table initial_privilege_probe.t(id int)")
 	public := open(account + "#admin#public")
-	_, err = public.ExecContext(ctx, "drop table initial_privilege_probe.t")
+	_, err := public.ExecContext(ctx, "drop table initial_privilege_probe.t")
 	require.ErrorContains(t, err, "do not have privilege")
 	var value int
 	require.NoError(t, public.QueryRowContext(ctx, "select 1").Scan(&value))

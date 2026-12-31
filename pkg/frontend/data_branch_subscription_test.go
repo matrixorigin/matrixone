@@ -164,10 +164,8 @@ func TestClassifySubscriptionOperandCoversVisibilityModel(t *testing.T) {
 // destination fails before a write.
 func TestRejectSubscriptionBranchWriteDestinationCoversC5(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newSes(nil, ctrl)
-	defer ses.Close()
+
+	ses := newPrivilegeSession(t, nil)
 
 	t.Run("subscription destination is rejected", func(t *testing.T) {
 		stubBranchSubscriptionMeta(t, &plan.SubscriptionMeta{
@@ -217,10 +215,8 @@ func TestRejectSubscriptionBranchWriteDestinationCoversC5(t *testing.T) {
 // cause instead of surfacing the probe's masking "table does not exist".
 func TestBranchPrivilegeClassificationReportsVisibilityCause(t *testing.T) {
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newSes(nil, ctrl)
-	defer ses.Close()
+
+	ses := newPrivilegeSession(t, nil)
 
 	bh := newBackgroundExecTest()
 	stub := gostub.Stub(&branchPrivilegeBackExecutor,
@@ -472,8 +468,7 @@ func TestBuildBranchOperandThreadsTheOperandTransaction(t *testing.T) {
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
-	ses := newSes(nil, ctrl)
-	defer ses.Close()
+	ses := newPrivilegeSession(t, nil)
 
 	var gotTxn TxnOperator
 	recordStub := gostub.Stub(&resolveBranchSubscriptionMeta,
@@ -535,8 +530,7 @@ func TestBranchClassificationUsesPinnedTransactionView(t *testing.T) {
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
-	ses := newSes(nil, ctrl)
-	defer ses.Close()
+	ses := newPrivilegeSession(t, nil)
 
 	liveTxn := mock_frontend.NewMockTxnOperator(ctrl)
 	ses.GetTxnHandler().SetShareTxn(liveTxn)

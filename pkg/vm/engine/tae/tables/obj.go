@@ -16,6 +16,7 @@ package tables
 
 import (
 	"context"
+	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -40,6 +41,7 @@ func newObject(
 ) *object {
 	obj := &object{}
 	obj.baseObject = newBaseObject(obj, meta, rt)
+	obj.RWMutex = new(sync.RWMutex)
 	pnode := newPersistedNode(obj.baseObject)
 	node := NewNode(pnode)
 	node.Ref()

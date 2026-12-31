@@ -160,7 +160,7 @@ func TestDependentIndependentJoinWork(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 			defer proc.Free()
-			mock := plan2.NewMockOptimizer(true, proc)
+			mock := plan2.NewMockOptimizer(proc)
 			stmts, err := mysql.Parse(proc.Ctx, "SELECT (SELECT (SELECT a.N_NATIONKEY)) FROM NATION a JOIN NATION b ON a.N_NATIONKEY=b.N_NATIONKEY", 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()

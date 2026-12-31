@@ -236,7 +236,7 @@ func TestInsertRejectsDuplicateTargetColumns(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.query)
+			_, err := runOneStmt(newTestOptimizer(t), t, tc.query)
 			require.Error(t, err)
 			var moErr *moerr.Error
 			require.ErrorAs(t, err, &moErr)
@@ -258,9 +258,8 @@ func TestInsertSelectMarksTargetPKDedupInputUnique(t *testing.T) {
 	}
 	for _, query := range queries {
 		t.Run(query, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
-			logicPlan, err := runOneStmt(mock, t, query)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustPlan(t, mock, query)
 			require.NotNil(t, logicPlan.GetQuery())
 
 			var marked int
@@ -276,7 +275,7 @@ func TestInsertSelectMarksTargetPKDedupInputUnique(t *testing.T) {
 }
 
 func TestInsertSelectMarksCrossTableTargetPKDedupInputUnique(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	// The mock catalog omits Type.Table by default. Populate its two real table
 	// entries so Resolve returns the same distinct provenance as production.
 	for _, tableName := range []string{"emp", "employees"} {
@@ -287,10 +286,8 @@ func TestInsertSelectMarksCrossTableTargetPKDedupInputUnique(t *testing.T) {
 		}
 	}
 
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.emp (empno, ename, job) "+
-			"select empno, ename, job from constraint_test.employees where empno > 0")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.emp (empno, ename, job) "+
+		"select empno, ename, job from constraint_test.employees where empno > 0")
 	require.NotNil(t, logicPlan.GetQuery())
 
 	keyProvenance := make(map[string]string)
@@ -315,7 +312,7 @@ func TestInsertSelectMarksCrossTableTargetPKDedupInputUnique(t *testing.T) {
 }
 
 func TestInsertSelectInputUniqueProofRequiresProtocolVersion21(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	proc := mock.CurrentContext().GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	oldVersion, hadVersion := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -330,10 +327,8 @@ func TestInsertSelectInputUniqueProofRequiresProtocolVersion21(t *testing.T) {
 	countMarkedDedup := func(version int64) int {
 		t.Helper()
 		rt.SetGlobalVariables(moruntime.MOProtocolVersion, version)
-		logicPlan, err := runOneStmt(mock, t,
-			"insert into constraint_test.emp (empno, ename, job) "+
-				"select empno, ename, job from constraint_test.emp where empno > 0")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "insert into constraint_test.emp (empno, ename, job) "+
+			"select empno, ename, job from constraint_test.emp where empno > 0")
 		require.NotNil(t, logicPlan.GetQuery())
 
 		marked := 0

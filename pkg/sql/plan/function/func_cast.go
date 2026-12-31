@@ -983,6 +983,9 @@ type castMode uint8
 // rather than applying the public CAST precision rules.
 const ExactDecimalCastOverload int32 = 11
 
+// TextTimeCastOverload keeps saved CAST(0) bindings on duration semantics.
+const TextTimeCastOverload int32 = 12
+
 const (
 	castModeNormal castMode = iota
 	castModeStrictStringWidth
@@ -991,6 +994,7 @@ const (
 	castModeAssignmentIgnore
 	castModeComparison
 	castModeSetOperation
+	castModeLegacyTime
 )
 
 func (m castMode) strictStringWidth() bool {
@@ -8701,10 +8705,18 @@ func scanDecimalFloatPrefix(s string) (prefix string, negative bool, ok bool) {
 // token to scale discards a nonzero digit. Trailing zeros are exact, including
 // when an exponent moves the decimal point.
 func DecimalAssignmentLosesScale(s string, scale int32) bool {
+	inexact, _ := DecimalScaleRounding(s, scale)
+	return inexact
+}
+
+// DecimalScaleRounding reports whether a decimal cast discards nonzero
+// digits and whether it rounds the magnitude up. The first discarded digit
+// controls rounding even when the first nonzero digit is much farther out.
+func DecimalScaleRounding(s string, scale int32) (inexact, up bool) {
 	var facts decimalPrefixFacts
 	prefix, _, ok := scanDecimalPrefix(s, &facts)
 	if !ok || prefix != trimASCIISpace(s) {
-		return false
+		return false, false
 	}
 	limit := int64(len(s)) + 152
 	cut := saturatingDecimalPosition(facts.integral, facts.exponent, limit)
@@ -8715,11 +8727,11 @@ func DecimalAssignmentLosesScale(s string, scale int32) bool {
 			continue
 		}
 		if digit >= cut && facts.mantissa[i] != '0' {
-			return true
+			return true, digit == cut && facts.mantissa[i] >= '5'
 		}
 		digit++
 	}
-	return false
+	return false, false
 }
 
 // decimalPrefixFacts are borrowed lexical facts, not a second numeric parser.
@@ -10003,6 +10015,14 @@ func strToTime(
 	to *vector.FunctionResult[types.Time], length int, mode castMode) error {
 	ctx := proc.Ctx
 	isBinary := to.ArgumentIsBin(0)
+	legacy := mode == castModeLegacyTime
+	if legacy {
+		mode = castModeNormal
+	}
+	parse := types.ParseTime
+	if !legacy && mode == castModeNormal && !isBinary && isTemporalTextSource(from.GetType().Oid) {
+		parse = ParseTimeExpressionText
+	}
 	var i uint64
 	var l = uint64(length)
 	var dft types.Time
@@ -10045,7 +10065,7 @@ func strToTime(
 				}
 				s = truncateTemporalFractionForParse(s, 6)
 			}
-			val, err := types.ParseTime(s, parseScale)
+			val, err := parse(s, parseScale)
 			if err != nil {
 				if mode.isAssignment() {
 					if isCompactTimeText(s) {
@@ -10103,6 +10123,12 @@ func strToTime(
 			}
 			if truncateFractional {
 				val = val.TruncateToScaleWithoutRounding(totype.Scale)
+			}
+			if legacy && isCompactDatetimeText(strings.TrimSpace(s)) {
+				if err = to.Append(val, false); err != nil {
+					return err
+				}
+				continue
 			}
 			val, err = mysqlTimeForCast(ctx, proc, val, mode, totype.Scale, i)
 			if err != nil {
@@ -12044,6 +12070,7 @@ func yearToDecimal128(
 func yearToStr(ctx context.Context,
 	source vector.FunctionParameterWrapper[types.MoYear],
 	rs *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
+	var buf [4]byte
 	for i := 0; i < length; i++ {
 		v, isnull := source.GetValue(uint64(i))
 		if isnull {
@@ -12051,7 +12078,7 @@ func yearToStr(ctx context.Context,
 				return err
 			}
 		} else {
-			result := []byte(v.String())
+			result := v.AppendTo(buf[:0])
 			result = truncateCastBytesResult(result, toType, strictStringWidth...)
 			if castResultExceedsByteWidth(result, toType) {
 				return formatDataTruncationError(ctx, source.GetSourceVector(), toType, fmt.Sprintf(

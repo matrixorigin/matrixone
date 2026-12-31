@@ -227,7 +227,7 @@ func TestToCalendarIntervalDecimalRejectsCompoundUnit(t *testing.T) {
 // Keep the coefficient nonconstant so the benchmark measures dynamic DECIMAL
 // SECOND normalization rather than constant folding or a single repeated value.
 func BenchmarkToCalendarIntervalDecimalSecond(b *testing.B) {
-	proc := newMemoryFunctionTestProcess(b)
+	proc := testutil.NewPlanProcess(b)
 	const rows = 1024
 	for _, oid := range []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256} {
 		b.Run(oid.String(), func(b *testing.B) {

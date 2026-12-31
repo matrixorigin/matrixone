@@ -160,7 +160,7 @@ func setupTwoCNFallbackSession(
 	origin lockservice.LockService,
 ) (*Session, func()) {
 	t.Helper()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	ses.SetFromRealUser(true)
 	ses.SetDatabaseName("testdb")
 
@@ -908,7 +908,7 @@ func TestInstantAddCopyFallbackDeferredAndFailedUnlockNeverStartT2(t *testing.T)
 	} {
 		t.Run(tc.name+" never starts T2", func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			ses.SetFromRealUser(true)
 			defer ses.Close()
 
@@ -982,7 +982,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 	t.Run("unavailable workspace blocks replay but still rolls back", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ctx := defines.AttachAccountId(t.Context(), sysAccountID)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 		eng := mock_frontend.NewMockEngine(ctrl)
 		eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
@@ -990,7 +990,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 		op := newFallbackStatusTxnOp(1, lockservice.BoundedUnlockInlineReleased)
 		op.workspace = nil
 		ses.txnHandler.txnOp, ses.txnHandler.txnCtx = op, ctx
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.ses, ec.stmt, ec.suppressFallbackRollbackAccounting = ses, &tree.AlterTable{}, true
 		err := finishTxnFunc(ses, plan2.ErrInstantAddCopyFallback, ec)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
@@ -1000,7 +1000,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 
 	t.Run("single attempt cap stops when T2 also returns sentinel", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		ses.SetFromRealUser(true)
 		defer ses.Close()
 
@@ -1074,7 +1074,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 
 	t.Run("explicit BEGIN transaction never restarts T2 and preserves active txn", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		ses.SetFromRealUser(true)
 		defer ses.Close()
 
@@ -1139,8 +1139,8 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 	})
 
 	t.Run("ordinary statements and non-eligible shapes pay zero overhead and keep txnUnlockWait=0", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		ses.SetFromRealUser(true)
 		defer ses.Close()
 		ses.SetDatabaseName("testdb")
@@ -1165,6 +1165,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 			"ALTER TABLE t1 ADD COLUMN c2 INT PRIMARY KEY",
 			"ALTER TABLE t1 ADD COLUMN c2 INT, DROP COLUMN c1",
 			"ALTER TABLE t1 ADD COLUMN c2 INT, ADD COLUMN c3 INT DEFAULT 1",
+			"ALTER TABLE t1 ADD COLUMN c2 INT NULL DEFAULT NULL, ADD COLUMN c3 INT",
 		}
 		for _, sql := range nonCandidates {
 			stmt, err := mysql.ParseOne(reqCtx, sql, 1)
@@ -1196,7 +1197,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 		for _, sql := range []string{
 			"ALTER TABLE t1 ADD COLUMN c2 INT",
 			"ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=DEFAULT",
-			"ALTER TABLE t1 ADD COLUMN c2 INT NULL DEFAULT NULL, ADD COLUMN c3 INT",
+			"ALTER TABLE t1 ADD COLUMN c2 INT NULL DEFAULT NULL COMMENT 'ok'",
 		} {
 			stmt, err := mysql.ParseOne(reqCtx, sql, 1)
 			require.NoError(t, err, sql)
@@ -1250,7 +1251,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 
 	t.Run("StatementInfo stays open across T1 fallback and ends once on T2 success", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		ses.SetFromRealUser(true)
 		defer ses.Close()
 
@@ -1352,8 +1353,8 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 }
 
 func TestForceCopyAddColumnPropagationInPlanningHelpers(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	ses.SetFromRealUser(true)
 	defer ses.Close()
 
@@ -1422,7 +1423,7 @@ func TestForceCopyAddColumnPropagationInPlanningHelpers(t *testing.T) {
 
 	t.Run("multi-statement COM_QUERY rebuilds only the fallback ALTER statement", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		ses.SetFromRealUser(true)
 		defer ses.Close()
 		ses.ruleCache = map[string]string{}
@@ -1513,4 +1514,59 @@ func TestForceCopyAddColumnPropagationInPlanningHelpers(t *testing.T) {
 			require.Equal(t, int32(1), w.freed.Load(), "wrapper %d must be freed exactly once", i)
 		}
 	})
+}
+
+func TestExplicitInstantAddArmsBoundedUnlockWithoutCopyFallback(t *testing.T) {
+	ses := newTestSession(t)
+	ses.SetFromRealUser(true)
+	defer ses.Close()
+
+	reqCtx := defines.AttachAccountId(t.Context(), sysAccountID)
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{sql: "ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=INSTANT", want: true},
+		{sql: "ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=DEFAULT, ALGORITHM=INSTANT", want: true},
+		{sql: "ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=INSTANT, ALGORITHM=DEFAULT", want: true},
+		{sql: "ALTER TABLE t1 ADD COLUMN c2 INT", want: false},
+		{sql: "ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=COPY", want: false},
+		{sql: "ALTER TABLE t1 ADD COLUMN c2 INT, ADD COLUMN c3 INT, ALGORITHM=INSTANT", want: false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(reqCtx, tc.sql, 1)
+			require.NoError(t, err)
+			cw := InitTxnComputationWrapper(ses, stmt, ses.GetProc())
+			defer cw.Free()
+			execCtx := &ExecCtx{reqCtx: reqCtx, ses: ses, stmt: stmt, cw: cw, input: &UserInput{sql: tc.sql}}
+			defer execCtx.Close()
+
+			require.Equal(t, tc.want, isStandaloneExplicitInstantAddCandidate(ses, execCtx))
+			if tc.want {
+				// Explicit ALGORITHM=INSTANT must NOT capture COPY fallback state.
+				state, eligible := captureInstantAddCopyFallbackState(ses, execCtx)
+				require.False(t, eligible)
+				require.Nil(t, state)
+			}
+		})
+	}
+
+	// Non-autocommit or internal sessions must NOT arm explicit bounded unlock.
+	stmt, err := mysql.ParseOne(reqCtx, "ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=INSTANT", 1)
+	require.NoError(t, err)
+	cw := InitTxnComputationWrapper(ses, stmt, ses.GetProc())
+	defer cw.Free()
+	execCtx := &ExecCtx{reqCtx: reqCtx, ses: ses, stmt: stmt, cw: cw, input: &UserInput{sql: "ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=INSTANT"}}
+	defer execCtx.Close()
+
+	ses.GetTxnHandler().setAutocommitOffUnsafe()
+	require.False(t, isStandaloneExplicitInstantAddCandidate(ses, execCtx))
+	ses.GetTxnHandler().setAutocommitOn()
+
+	ses.isInternal = true
+	require.False(t, isStandaloneExplicitInstantAddCandidate(ses, execCtx))
+	ses.isInternal = false
+
+	execCtx.input.isInternalInput = true
+	require.False(t, isStandaloneExplicitInstantAddCandidate(ses, execCtx))
 }

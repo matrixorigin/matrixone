@@ -196,8 +196,7 @@ func authenticatePlanWithTablePrivilegesInDatabase(
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	ses := newSes(determinePrivilegeSetOfStatement(stmt), ctrl)
-	t.Cleanup(ses.Close)
+	ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
 	ses.SetDatabaseName(databaseName)
 	sql2result := makeSql2ExecResult2(0, [][]interface{}{{0, false}}, nil, nil, nil, nil, nil, nil, nil)
 	for _, table := range tables {
@@ -205,7 +204,7 @@ func authenticatePlanWithTablePrivilegesInDatabase(
 	}
 	sql2result[getSqlForInheritedRoleIdOfRoleId(0)] = newMrsForInheritedRoleIdOfRoleId(nil)
 
-	bh := newBh(ctrl, sql2result)
+	bh := newPrivilegeExec(ctrl, sql2result)
 	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 	defer bhStub.Reset()
 

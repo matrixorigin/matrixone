@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -37,35 +36,32 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 
 		dbName := testutils.GetDatabaseName(t)
-		execSQLRequire(t, ctx, db, "create database `"+dbName+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+dbName+"`")
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
 			defer stop()
-			execSQLRequire(t, cleanup, db, "drop database if exists `"+dbName+"`")
+			testutils.RequireExec(t, cleanup, db, "drop database if exists `"+dbName+"`")
 		}()
 
-		execSQLRequire(t, ctx, db, "create table `"+dbName+"`.src (id int primary key, tenant int, payload varchar(32), amount decimal(12,2))")
-		execSQLRequire(t, ctx, db, "create table `"+dbName+"`.dst (id int primary key, tenant int, payload varchar(32), amount decimal(12,2))")
-		execSQLRequire(t, ctx, db, "insert into `"+dbName+"`.src values (1, 7, 'new', 12.34), (2, 8, 'other', 56.78)")
-		execSQLRequire(t, ctx, db, "insert into `"+dbName+"`.dst values (1, 7, 'old', 1.00)")
+		testutils.RequireExec(t, ctx, db, "create table `"+dbName+"`.src (id int primary key, tenant int, payload varchar(32), amount decimal(12,2))")
+		testutils.RequireExec(t, ctx, db, "create table `"+dbName+"`.dst (id int primary key, tenant int, payload varchar(32), amount decimal(12,2))")
+		testutils.RequireExec(t, ctx, db, "insert into `"+dbName+"`.src values (1, 7, 'new', 12.34), (2, 8, 'other', 56.78)")
+		testutils.RequireExec(t, ctx, db, "insert into `"+dbName+"`.dst values (1, 7, 'old', 1.00)")
 
-		replaceStmt, err := db.PrepareContext(ctx, "replace into `"+dbName+"`.dst (id, tenant, payload, amount) select id, tenant, payload, amount from `"+dbName+"`.src where tenant = ?")
-		require.NoError(t, err)
+		replaceStmt := testutils.RequirePrepare(t, ctx, db, "replace into `"+dbName+"`.dst (id, tenant, payload, amount) select id, tenant, payload, amount from `"+dbName+"`.src where tenant = ?")
 		defer func() {
 			require.NoError(t, replaceStmt.Close())
 		}()
-		_, err = replaceStmt.ExecContext(ctx, int64(7))
+		_, err := replaceStmt.ExecContext(ctx, int64(7))
 		require.NoError(t, err)
 
 		var payload string
@@ -74,8 +70,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		require.Equal(t, "new", payload)
 		require.Equal(t, "12.34", amount)
 
-		updateStmt, err := db.PrepareContext(ctx, "update `"+dbName+"`.dst set payload = ?, amount = ? where tenant = ? and id = ?")
-		require.NoError(t, err)
+		updateStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.dst set payload = ?, amount = ? where tenant = ? and id = ?")
 		defer func() {
 			require.NoError(t, updateStmt.Close())
 		}()
@@ -88,9 +83,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// Repeated arithmetic DML uses the runtime-specialized compile after the
 		// first execution. The cached plan must still read the current packet,
 		// rather than retaining the first increment or row key (#27807).
-		arithmeticStmt, err := db.PrepareContext(ctx,
-			"update `"+dbName+"`.dst set tenant = tenant + ? where id = ?")
-		require.NoError(t, err)
+		arithmeticStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.dst set tenant = tenant + ? where id = ?")
 		defer func() {
 			require.NoError(t, arithmeticStmt.Close())
 		}()
@@ -103,10 +96,9 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 			"select tenant from `"+dbName+"`.dst where id = 1").Scan(&tenant))
 		require.Equal(t, int64(12), tenant)
 
-		execSQLRequire(t, ctx, db, "create table `"+dbName+"`.pp_dst (tenant int, id int, status int, amount decimal(12,2), dt datetime, tm time, bin varbinary(16), u bigint unsigned, primary key (tenant, id))")
-		execSQLRequire(t, ctx, db, "insert into `"+dbName+"`.pp_dst values (1, 1, 999, 1.00, '2026-08-21 01:02:03', '01:02:03', x'6131', 7)")
-		ppStmt, err := db.PrepareContext(ctx, "update `"+dbName+"`.pp_dst set status=?, amount=?, dt=?, tm=?, bin=?, u=? where tenant=? and id=?")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create table `"+dbName+"`.pp_dst (tenant int, id int, status int, amount decimal(12,2), dt datetime, tm time, bin varbinary(16), u bigint unsigned, primary key (tenant, id))")
+		testutils.RequireExec(t, ctx, db, "insert into `"+dbName+"`.pp_dst values (1, 1, 999, 1.00, '2026-08-21 01:02:03', '01:02:03', x'6131', 7)")
+		ppStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.pp_dst set status=?, amount=?, dt=?, tm=?, bin=?, u=? where tenant=? and id=?")
 		defer func() {
 			require.NoError(t, ppStmt.Close())
 		}()
@@ -128,10 +120,9 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// parameter is a binary integer while the second is a text value that
 		// represents the same number; a cached TEXT/TEXT comparison would be
 		// false and leave the row unchanged.
-		execSQLRequire(t, ctx, db, "create table `"+dbName+"`.predicate_dst (id int primary key, status int)")
-		execSQLRequire(t, ctx, db, "insert into `"+dbName+"`.predicate_dst values (1, 0)")
-		predicateStmt, err := db.PrepareContext(ctx, "update `"+dbName+"`.predicate_dst set status = 1 where ? = ?")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create table `"+dbName+"`.predicate_dst (id int primary key, status int)")
+		testutils.RequireExec(t, ctx, db, "insert into `"+dbName+"`.predicate_dst values (1, 0)")
+		predicateStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 1 where ? = ?")
 		defer func() {
 			require.NoError(t, predicateStmt.Close())
 		}()
@@ -143,9 +134,8 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// A write parameter and a numeric predicate can share the same DML
 		// plan. Runtime specialization must rebind the predicate while retaining
 		// the target assignment cast for the positional write expression.
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
-		mixedPredicateStmt, err := db.PrepareContext(ctx, "update `"+dbName+"`.predicate_dst set status = ? where ? = ?")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+		mixedPredicateStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = ? where ? = ?")
 		defer func() {
 			require.NoError(t, mixedPredicateStmt.Close())
 		}()
@@ -157,9 +147,8 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// The assigned value itself may contain a domain-sensitive expression.
 		// Preserve the assignment cast, but specialize the nested comparison so
 		// the binary integer and text numeric values compare numerically.
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
-		writeExpressionStmt, err := db.PrepareContext(ctx, "update `"+dbName+"`.predicate_dst set status = (? = ?) where id = 1")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+		writeExpressionStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = (? = ?) where id = 1")
 		defer func() {
 			require.NoError(t, writeExpressionStmt.Close())
 		}()
@@ -170,9 +159,8 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 
 		// CASE is another write-root expression whose predicate must be
 		// specialized independently of the positional assignment wrapper.
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
-		caseWriteStmt, err := db.PrepareContext(ctx, "update `"+dbName+"`.predicate_dst set status = case when ? = ? then 3 else 4 end where id = 1")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+		caseWriteStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = case when ? = ? then 3 else 4 end where id = 1")
 		defer func() {
 			require.NoError(t, caseWriteStmt.Close())
 		}()
@@ -184,9 +172,8 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// A scalar subquery can hide a domain-sensitive expression in a derived
 		// table. Only the final assignment cast is positional; the nested
 		// comparison must still be rebound for the binary parameter domains.
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
-		nestedWriteStmt, err := db.PrepareContext(ctx, "update `"+dbName+"`.predicate_dst set status = (select d.v from (select ? = ? as v) d) where id = 1")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+		nestedWriteStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = (select d.v from (select ? = ? as v) d) where id = 1")
 		defer func() {
 			require.NoError(t, nestedWriteStmt.Close())
 		}()
@@ -198,9 +185,8 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// MySQL evaluates text/numeric comparisons in the DOUBLE domain.
 		// Exponent-form text must not be forced through a bounded DECIMAL128
 		// representation before the comparison is evaluated.
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
-		numericTextPredicateStmt, err := db.PrepareContext(ctx, "update `"+dbName+"`.predicate_dst set status = 7 where id = 1 and ? = ?")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+		numericTextPredicateStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 7 where id = 1 and ? = ?")
 		defer func() {
 			require.NoError(t, numericTextPredicateStmt.Close())
 		}()
@@ -208,7 +194,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, db.QueryRowContext(ctx, "select status from `"+dbName+"`.predicate_dst where id=1").Scan(&status))
 		require.Equal(t, int64(7), status)
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
 		_, err = numericTextPredicateStmt.ExecContext(ctx, float64(1e-100), "1e-100")
 		require.NoError(t, err)
 		require.NoError(t, db.QueryRowContext(ctx, "select status from `"+dbName+"`.predicate_dst where id=1").Scan(&status))
@@ -216,7 +202,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// The DOUBLE rule also covers integer-looking text. These adjacent INT64
 		// values compare equal after conversion, matching MySQL's documented
 		// string/numeric comparison behavior.
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
 		_, err = numericTextPredicateStmt.ExecContext(ctx, int64(9223372036854775806), "9223372036854775807")
 		require.NoError(t, err)
 		require.NoError(t, db.QueryRowContext(ctx, "select status from `"+dbName+"`.predicate_dst where id=1").Scan(&status))
@@ -229,11 +215,10 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		defer func() {
 			restoreCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 			defer stop()
-			_, restoreErr := db.ExecContext(restoreCtx, "set session sql_mode = ?", comparisonSQLMode)
-			require.NoError(t, restoreErr)
+			testutils.RequireExec(t, restoreCtx, db, "set session sql_mode = ?", comparisonSQLMode)
 		}()
-		execSQLRequire(t, ctx, db, "set session sql_mode = 'STRICT_TRANS_TABLES'")
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+		testutils.RequireExec(t, ctx, db, "set session sql_mode = 'STRICT_TRANS_TABLES'")
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
 		for _, text := range []string{"foo", "1abc"} {
 			_, err = numericTextPredicateStmt.ExecContext(ctx, int64(0), text)
 			var mysqlErr *mysql.MySQLError
@@ -242,7 +227,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 			require.NoError(t, db.QueryRowContext(ctx, "select status from `"+dbName+"`.predicate_dst where id=1").Scan(&status))
 			require.Equal(t, int64(0), status)
 		}
-		execSQLRequire(t, ctx, db, "set session sql_mode = ''")
+		testutils.RequireExec(t, ctx, db, "set session sql_mode = ''")
 
 		// Numeric comparison must use the engine's ordinary MySQL string-to-
 		// DOUBLE conversion for the entire text domain, not only complete finite
@@ -260,7 +245,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 			{name: "overflow follows double range", numeric: float64(1.7976931348623157e308), text: "1e309"},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+				testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
 				_, err = numericTextPredicateStmt.ExecContext(ctx, test.numeric, test.text)
 				require.NoError(t, err)
 				if test.wantWarning {
@@ -280,10 +265,8 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// as marker-only comparisons. The cached prepare-time integer cast
 		// rejects numeric prefixes and non-numeric text before MySQL can apply
 		// its prefix/zero rules.
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
-		indexedTextPredicateStmt, err := db.PrepareContext(ctx,
-			"update `"+dbName+"`.predicate_dst set status = 16 where id = ?")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+		indexedTextPredicateStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 16 where id = ?")
 		var indexedLevel, indexedMessage string
 		var indexedCode uint16
 		defer func() {
@@ -303,7 +286,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 			{"valid recovery", "1", true, false},
 		} {
 			t.Run("indexed text "+tc.name, func(t *testing.T) {
-				execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status=0 where id=1")
+				testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status=0 where id=1")
 				_, err := indexedTextPredicateStmt.ExecContext(ctx, tc.key)
 				require.NoError(t, err)
 				if tc.warning {
@@ -323,11 +306,9 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 
 		// Complete signed integer text retains its exact identity beyond 2^53.
 		// The neighboring key must remain untouched by prepared DML.
-		execSQLRequire(t, ctx, db, "create table `"+dbName+"`.bigint_precision (id bigint primary key, status int)")
-		execSQLRequire(t, ctx, db, "insert into `"+dbName+"`.bigint_precision values (9007199254740992, 0), (9007199254740993, 0)")
-		bigintPrecisionStmt, err := db.PrepareContext(ctx,
-			"update `"+dbName+"`.bigint_precision set status = 24 where id = ?")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create table `"+dbName+"`.bigint_precision (id bigint primary key, status int)")
+		testutils.RequireExec(t, ctx, db, "insert into `"+dbName+"`.bigint_precision values (9007199254740992, 0), (9007199254740993, 0)")
+		bigintPrecisionStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.bigint_precision set status = 24 where id = ?")
 		defer func() { require.NoError(t, bigintPrecisionStmt.Close()) }()
 		_, err = bigintPrecisionStmt.ExecContext(ctx, "9007199254740993")
 		require.NoError(t, err)
@@ -344,7 +325,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// of DOUBLE's exact-integer range. It must stay in the common DOUBLE
 		// comparison domain; narrowing it back to BIGINT would select only the
 		// lower adjacent key instead of both keys that MySQL compares equal.
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.bigint_precision set status = 0")
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.bigint_precision set status = 0")
 		_, err = bigintPrecisionStmt.ExecContext(ctx, "9007199254740992.5")
 		require.NoError(t, err)
 		require.NoError(t, db.QueryRowContext(ctx,
@@ -357,11 +338,9 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// DECIMAL/text comparison has the same common DOUBLE domain. Casting the
 		// text through DOUBLE and then back to DECIMAL changes this value to
 		// 9007199254740992 and incorrectly produces no match.
-		execSQLRequire(t, ctx, db, "create table `"+dbName+"`.decimal_precision (id decimal(38,0) primary key, status int)")
-		execSQLRequire(t, ctx, db, "insert into `"+dbName+"`.decimal_precision values (9007199254740993, 0)")
-		decimalPrecisionStmt, err := db.PrepareContext(ctx,
-			"update `"+dbName+"`.decimal_precision set status = 25 where id = ?")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create table `"+dbName+"`.decimal_precision (id decimal(38,0) primary key, status int)")
+		testutils.RequireExec(t, ctx, db, "insert into `"+dbName+"`.decimal_precision values (9007199254740993, 0)")
+		decimalPrecisionStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.decimal_precision set status = 25 where id = ?")
 		defer func() { require.NoError(t, decimalPrecisionStmt.Close()) }()
 		_, err = decimalPrecisionStmt.ExecContext(ctx, "9007199254740993")
 		require.NoError(t, err)
@@ -386,10 +365,8 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 			{name: "between overflow", where: "id between ? and 2", value: "1e309", status: 23},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
-				stmt, err := db.PrepareContext(ctx,
-					"update `"+dbName+"`.predicate_dst set status = ? where "+test.where)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+				stmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = ? where "+test.where)
 				defer func() { require.NoError(t, stmt.Close()) }()
 				_, err = stmt.ExecContext(ctx, test.status, test.value)
 				require.NoError(t, err)
@@ -414,10 +391,9 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// The same protocol conversion is required for a non-indexed numeric
 		// column; no index rewrite should be needed for the heap path. Exercise
 		// the same prefix, missing-prefix, NULL, and range-overflow matrix.
-		execSQLRequire(t, ctx, db, "create table `"+dbName+"`.heap_predicate (id int, status int)")
-		execSQLRequire(t, ctx, db, "insert into `"+dbName+"`.heap_predicate values (1, 0), (2, 0)")
-		heapStmt, err := db.PrepareContext(ctx, "update `"+dbName+"`.heap_predicate set status=? where id=?")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create table `"+dbName+"`.heap_predicate (id int, status int)")
+		testutils.RequireExec(t, ctx, db, "insert into `"+dbName+"`.heap_predicate values (1, 0), (2, 0)")
+		heapStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.heap_predicate set status=? where id=?")
 		defer func() { require.NoError(t, heapStmt.Close()) }()
 		for _, test := range []struct {
 			name        string
@@ -445,7 +421,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 				require.NoError(t, db.QueryRowContext(ctx,
 					"select status from `"+dbName+"`.heap_predicate where id=1").Scan(&status))
 				require.Equal(t, test.wantStatus, status)
-				execSQLRequire(t, ctx, db, "update `"+dbName+"`.heap_predicate set status = 0 where id = 1")
+				testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.heap_predicate set status = 0 where id = 1")
 			})
 		}
 
@@ -453,10 +429,8 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		// an implicit integer cast. The execute-time text domain must still own
 		// MySQL numeric comparison conversion instead of executing that stale
 		// provisional cast.
-		execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
-		implicitNumericPredicateStmt, err := db.PrepareContext(ctx,
-			"update `"+dbName+"`.predicate_dst set status = 8 where id = 1 and 0 = ?")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+		implicitNumericPredicateStmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 8 where id = 1 and 0 = ?")
 		defer func() {
 			require.NoError(t, implicitNumericPredicateStmt.Close())
 		}()
@@ -486,10 +460,8 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 			{name: "not between", where: "? not between 1 and 2", status: 14},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
-				stmt, err := db.PrepareContext(ctx,
-					fmt.Sprintf("update `%s`.predicate_dst set status = %d where id = 1 and %s", dbName, test.status, test.where))
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+				stmt := testutils.RequirePrepare(t, ctx, db, fmt.Sprintf("update `%s`.predicate_dst set status = %d where id = 1 and %s", dbName, test.status, test.where))
 				defer func() {
 					require.NoError(t, stmt.Close())
 				}()
@@ -507,14 +479,11 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 			})
 		}
 
-		_, err = db.ExecContext(ctx, "set session sql_mode = ?", comparisonSQLMode)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "set session sql_mode = ?", comparisonSQLMode)
 
 		t.Run("string function keeps text input", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
-			stmt, err := db.PrepareContext(ctx,
-				"update `"+dbName+"`.predicate_dst set status = 15 where id = 1 and 3 = length(?)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 0 where id = 1")
+			stmt := testutils.RequirePrepare(t, ctx, db, "update `"+dbName+"`.predicate_dst set status = 15 where id = 1 and 3 = length(?)")
 			defer func() {
 				require.NoError(t, stmt.Close())
 			}()
@@ -525,8 +494,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 			require.Equal(t, int64(15), status)
 		})
 
-		sumStmt, err := db.PrepareContext(ctx, "select sum(?)")
-		require.NoError(t, err)
+		sumStmt := testutils.RequirePrepare(t, ctx, db, "select sum(?)")
 		defer func() {
 			require.NoError(t, sumStmt.Close())
 		}()
@@ -534,16 +502,14 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		require.NoError(t, sumStmt.QueryRowContext(ctx, int64(7)).Scan(&sum))
 		require.Equal(t, int64(7), sum)
 
-		windowStmt, err := db.PrepareContext(ctx, "select sum(?) over () from `"+dbName+"`.src")
-		require.NoError(t, err)
+		windowStmt := testutils.RequirePrepare(t, ctx, db, "select sum(?) over () from `"+dbName+"`.src")
 		defer func() {
 			require.NoError(t, windowStmt.Close())
 		}()
 		require.NoError(t, windowStmt.QueryRowContext(ctx, int64(7)).Scan(&sum))
 		require.Equal(t, int64(14), sum)
 
-		mixedStmt, err := db.PrepareContext(ctx, "select ?, ? = ?")
-		require.NoError(t, err)
+		mixedStmt := testutils.RequirePrepare(t, ctx, db, "select ?, ? = ?")
 		defer func() {
 			require.NoError(t, mixedStmt.Close())
 		}()
@@ -554,8 +520,7 @@ func TestIssue27443BinaryPreparedDMLAndAggregate(t *testing.T) {
 		require.Equal(t, int64(1), equalValue)
 
 		for _, name := range []string{"max_by", "max_by_non_null"} {
-			stmt, err := db.PrepareContext(ctx, "select "+name+"(?, 1, 1)")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, "select "+name+"(?, 1, 1)")
 			defer func() {
 				require.NoError(t, stmt.Close())
 			}()

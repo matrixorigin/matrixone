@@ -155,7 +155,9 @@ func limitedAntiProbeIsSafe(q *plan.Query, join *plan.Node) bool {
 
 func (c *Compile) physicalAntiJoin(n *plan.Node) *plan.Node {
 	if _, plain := c.nullAwarePlain[n]; plain {
-		return plainNullAwareJoin(n)
+		plain := *n
+		plain.NullAwareOuter, plain.NullAwareList = false, false
+		return &plain
 	}
 	return n
 }

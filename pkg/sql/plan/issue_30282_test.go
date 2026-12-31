@@ -32,7 +32,7 @@ import (
 // silently left an orphan child row while the UPDATE action failed at first
 // parent update.
 func TestIssue30282SetNullOnNotNullColumnDDL(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	shouldError := []struct {
 		sql    string
@@ -141,7 +141,7 @@ func TestCheckFkSetNullColumnsRequireNullable(t *testing.T) {
 // Sanity: a plain (non-replay) CREATE TABLE with the same definition shape
 // reuses the same process construction as production DDL and must be caught.
 func TestIssue30282NotSkippedForPlainDDL(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(mock, t,
 		"create table t30282_guard (id int primary key, pid int not null, key idx_pid (pid), "+
 			"constraint fk_guard foreign key (pid) references nation (n_nationkey) on update set null)")
@@ -160,7 +160,7 @@ func TestIssue30282TrustedForeignKeyLayoutRebuild(t *testing.T) {
 		"constraint fk_legacy foreign key (pid) references nation (n_nationkey) on delete set null)"
 
 	// user-authored CREATE is still rejected
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(mock, t, sql)
 	require.Error(t, err)
 	var me *moerr.Error
@@ -168,7 +168,7 @@ func TestIssue30282TrustedForeignKeyLayoutRebuild(t *testing.T) {
 	require.Equal(t, uint16(1830), me.MySQLCode())
 
 	// the trusted physical-reconstruction bridge admits the unchanged layout
-	mockRebuild := NewMockOptimizer(true, newPlanTestProcess(t))
+	mockRebuild := newTestOptimizer(t)
 	mockRebuild.ctxt.SetContext(context.WithValue(
 		context.Background(), defines.TrustedForeignKeyLayout{}, true))
 	runTestShouldPass(mockRebuild, t, []string{sql}, false, false)
@@ -179,7 +179,7 @@ func TestIssue33668TrustedForeignKeyLayoutRebuild(t *testing.T) {
 		"pid int generated always as (a) stored, " +
 		"constraint fk_legacy foreign key (pid) references nation (n_nationkey) on delete set null)"
 
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(mock, t, sql)
 	var fkErr *moerr.Error
 	require.ErrorAs(t, err, &fkErr)
@@ -287,7 +287,7 @@ func TestCheckAlterSurvivingFkSetNull(t *testing.T) {
 	oldDef := &plan.TableDef{Name: "c", Cols: []*plan.ColDef{mkCol(1, "pid", false), mkCol(2, "v", false)}}
 	cascadeFk := &plan.ForeignKeyDef{Name: "fk_c", Cols: []uint64{1}, OnDelete: plan.ForeignKeyDef_CASCADE, OnUpdate: plan.ForeignKeyDef_RESTRICT}
 	setNullFk := &plan.ForeignKeyDef{Name: "fk_s", Cols: []uint64{1}, OnDelete: plan.ForeignKeyDef_SET_NULL}
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	cctx := mock.CurrentContext()
 
 	newTightened := &plan.TableDef{Name: "c", Cols: []*plan.ColDef{mkCol(1, "pid", true), mkCol(2, "v", false)}}
@@ -374,7 +374,7 @@ func TestCheckAlterSurvivingFkSetNull(t *testing.T) {
 // the constraint's clause position or the ALTER strategy finally chosen.
 func TestIssue30282AlterSurvivingSetNullTightening(t *testing.T) {
 	seed := func(t *testing.T, withPkey bool) *MockOptimizer {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		name := "t30282_alt"
 		mock.ctxt.objects[name] = &ObjectRef{
 			SchemaName: "constraint_test",
@@ -454,7 +454,7 @@ func TestIssue30282AlterSurvivingSetNullTightening(t *testing.T) {
 // and orphaned child rows on the next parent DELETE.
 func TestIssue30282AlterNameReuseCannotBypassSetNullGuard(t *testing.T) {
 	seed := func(t *testing.T) *MockOptimizer {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		name := "t30282_nr"
 		mock.ctxt.objects[name] = &ObjectRef{
 			SchemaName: "constraint_test",

@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	moerrpb "github.com/matrixorigin/matrixone/pkg/pb/moerr"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
@@ -152,6 +153,9 @@ type remoteAllocationStatementTombstone struct {
 // no individual fragment may close it or validate transferred allocations
 // while a sibling can still consume them.
 type remoteAllocationStatementGroup struct {
+	// A separate allocation: detached prefetch may retain the budget but
+	// must not retain the group, its processes or its memory pools.
+	readStartup  *fileservice.ReadStartup
 	key          string
 	board        *message.MessageBoard
 	expected     uint32
@@ -267,7 +271,7 @@ func acquireRemoteAllocationStatementParticipant(
 			return nil, owned, errors.Join(mpool.ErrAllocationAccountInvariant,
 				moerr.NewInternalErrorNoCtx("remote allocation statement generation capacity reached"))
 		}
-		group = &remoteAllocationStatementGroup{key: key, board: board, expected: expected}
+		group = &remoteAllocationStatementGroup{key: key, board: board, expected: expected, readStartup: new(fileservice.ReadStartup)}
 		remoteAllocationStatementGroups.byBoard[board] = group
 		remoteAllocationStatementGroups.byKey[key] = group
 	}

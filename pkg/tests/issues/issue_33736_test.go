@@ -30,10 +30,8 @@ func TestIssue33736ConstantFalseFilterSkipsInput(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 
 		count := func(query string) int {
@@ -59,8 +57,7 @@ func TestIssue33736ConstantFalseFilterSkipsInput(t *testing.T) {
 			"select sum(g.result) from generate_series(1,16384) g where 1=0").Scan(&sum))
 		require.False(t, sum.Valid)
 
-		stmt, err := db.PrepareContext(ctx, "select count(*) from generate_series(1,16384) g where 1=0")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, db, "select count(*) from generate_series(1,16384) g where 1=0")
 		defer stmt.Close()
 		for range 2 {
 			var n int
@@ -85,10 +82,8 @@ func TestIssue33736LiteralFalseRecursiveMemberPreservesProgress(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		db.SetMaxOpenConns(1)
 		defer db.Close()
 
@@ -131,27 +126,20 @@ func TestIssue33736FalseFilterPreservesTableFunctionArgumentEffects(t *testing.T
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		db.SetMaxOpenConns(1)
 		defer db.Close()
 
-		_, err = db.ExecContext(ctx, "drop database if exists argument_effects")
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "create database argument_effects")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "drop database if exists argument_effects")
+		testutils.RequireExec(t, ctx, db, "create database argument_effects")
 		defer func() {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			_, err := db.ExecContext(cleanupCtx, "drop database if exists argument_effects")
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanupCtx, db, "drop database if exists argument_effects")
 		}()
-		_, err = db.ExecContext(ctx, "use argument_effects")
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "create sequence argument_plan_seq start with 1")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "use argument_effects")
+		testutils.RequireExec(t, ctx, db, "create sequence argument_plan_seq start with 1")
 		logical, err := testutils.QueryTextResult(ctx, db, `EXPLAIN SELECT COUNT(*) FROM UNNEST(CAST(CONCAT('[', CAST(NEXTVAL('argument_plan_seq') AS VARCHAR), ']') AS JSON)) n WHERE 1=0`)
 		require.NoError(t, err)
 		require.Contains(t, logical.Text, "Filter Cond: false", logical.Text)
@@ -166,8 +154,7 @@ func TestIssue33736FalseFilterPreservesTableFunctionArgumentEffects(t *testing.T
 			{name: "literal null", sequence: "argument_null_seq", predicate: "null"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err = db.ExecContext(ctx, "create sequence "+tc.sequence+" start with 1")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, db, "create sequence "+tc.sequence+" start with 1")
 				query := fmt.Sprintf(`SELECT COUNT(*) FROM UNNEST(CAST(CONCAT('[', CAST(NEXTVAL('%s') AS VARCHAR), ']') AS JSON)) n WHERE %s`, tc.sequence, tc.predicate)
 				var count int
 				require.NoError(t, db.QueryRowContext(ctx, query).Scan(&count))
@@ -184,10 +171,8 @@ func TestIssue33736FalseFilterPreservesGenerateSeriesDiagnostics(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		db.SetMaxOpenConns(1)
 		defer db.Close()
 

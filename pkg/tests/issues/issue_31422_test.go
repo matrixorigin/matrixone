@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 // TestIssue31422UpdateReturningRows locks the wire behavior behind issue
@@ -43,8 +44,7 @@ func TestIssue31422UpdateReturningRows(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 
 		const dbName = "issue_31422_returning"
@@ -55,14 +55,11 @@ func TestIssue31422UpdateReturningRows(t *testing.T) {
 				flag = "clientFoundRows=true"
 				quadrant = "clientFoundRows"
 			}
-			db, err := sql.Open("mysql",
-				fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?%s&interpolateParams=false", port, flag))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?%s&interpolateParams=false", port, flag))
 			defer db.Close()
 			// One pinned connection so select row_count() observes this
 			// session's protocol counts.
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 
 			exec := func(statement string) {

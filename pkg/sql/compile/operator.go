@@ -227,6 +227,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.NeedEval = t.NeedEval
 		op.MembershipThreshold, op.MembershipKeyIndex = t.MembershipThreshold, t.MembershipKeyIndex
 		op.SpillMem = t.SpillMem
+		op.LocalAutoSpillShares = t.LocalAutoSpillShares
 		op.GroupingFlag = t.GroupingFlag
 		op.DynamicGrouping = t.DynamicGrouping
 		op.SortRollup = t.SortRollup
@@ -384,6 +385,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.FilterExprs = t.FilterExprs
 		op.RuntimeFilterExprs = t.RuntimeFilterExprs
 		op.IsAssert = t.IsAssert
+		op.OnRowsRemoved = t.OnRowsRemoved
 		op.OwnsConstantCastWarnings = t.OwnsConstantCastWarnings
 		op.SetInfo(&info)
 		return op
@@ -477,6 +479,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.EndIDX = t.EndIDX
 		op.MaterializedSource = t.MaterializedSource
 		op.MaterializedReaderID = t.MaterializedReaderID
+		op.ReplaceWinners = t.ReplaceWinners
 		op.SetInfo(&info)
 		return op
 	case vm.MergeRecursive:
@@ -487,6 +490,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*mergecte.MergeCTE)
 		op := mergecte.NewArgument().WithNodeCnt(t.NodeCnt).WithDistinct(t.Distinct).WithDedupKeys(t.DedupKeys).
 			WithWorkers(t.Workers)
+		op.FirstVisitKeys, op.FirstVisitBound = t.FirstVisitKeys, t.FirstVisitBound
 		op.SetInfo(&info)
 		return op
 	case vm.TableFunction:
@@ -668,6 +672,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.TrackAutoIncrementGenerated = t.TrackAutoIncrementGenerated
 		op.AutoIncrementGeneratedColumn = t.AutoIncrementGeneratedColumn
 		op.TrackODKUResult = t.TrackODKUResult
+		op.ValidatePartition = t.ValidatePartition
 		op.ODKUOrdinalColumn = t.ODKUOrdinalColumn
 		op.ODKUAutoIncrementColumn = t.ODKUAutoIncrementColumn
 		op.HasTargetSelector = t.HasTargetSelector
@@ -881,6 +886,9 @@ func constructRestrict(node *plan.Node, filterExprs []*plan.Expr) *filter.Filter
 	op.FilterExprs = filterExprs
 	op.IsEnd = node.IsEnd
 	op.IsAssert = node.NodeType == plan.Node_ASSERT && isAssertExpressionList(filterExprs)
+	if node.ExtraOptions == plan2.ReplaceWinnersOption {
+		op.OnRowsRemoved = (*process.Process).RecordReplaceDisplacements
+	}
 	return op
 }
 
@@ -1034,6 +1042,7 @@ func constructPreInsert(nodes []*plan.Node, node *plan.Node, eng engine.Engine, 
 	op.TrackAutoIncrementGenerated = preCtx.TrackAutoIncrementGenerated
 	op.AutoIncrementGeneratedColumn = preCtx.AutoIncrementGeneratedColumn
 	op.TrackODKUResult = preCtx.TrackOdkuResult
+	op.ValidatePartition = node.ExtraOptions == plan2.ValidatePartitionOption
 	op.ODKUOrdinalColumn = preCtx.OdkuOrdinalColumn
 	op.ODKUAutoIncrementColumn = preCtx.OdkuAutoIncrementColumn
 	op.HasTargetSelector = preCtx.HasTargetSelector
@@ -1816,18 +1825,17 @@ func labelAssignments(exprs []*plan.Expr, cols []int32, targets []*plan.Expr, ch
 	return labeled
 }
 
-// unknownLabelError is the error of a statement whose ON DUPLICATE KEY UPDATE
-// clause left a number without a label in an ENUM or SET column. Keep the summary
-// out of Run: with it on the stack there, half of the processes ran some upserts slower.
-func (c *Compile) unknownLabelError(ctx context.Context) error {
+// Publish logical rows only for the successful attempt. Read the DML summary
+// once, outside Run, after all local and remote pipelines have finished.
+func (c *Compile) statementAffectedRows(ctx context.Context) (uint64, error) {
 	summary := c.proc.GetODKUResultSummary()
 	if summary.UnknownEnumNumber != 0 {
-		return moerr.NewEnumSetValueTruncated(ctx, fmt.Sprintf("Data truncated for ENUM value: '%d'", summary.UnknownEnumNumber))
+		return 0, moerr.NewEnumSetValueTruncated(ctx, fmt.Sprintf("Data truncated for ENUM value: '%d'", summary.UnknownEnumNumber))
 	}
 	if summary.UnknownSetNumber != 0 {
-		return moerr.NewEnumSetValueTruncated(ctx, fmt.Sprintf("Data truncated for SET value: '%d'", summary.UnknownSetNumber))
+		return 0, moerr.NewEnumSetValueTruncated(ctx, fmt.Sprintf("Data truncated for SET value: '%d'", summary.UnknownSetNumber))
 	}
-	return nil
+	return c.getAffectedRows() + 2*summary.ReplaceDisplacements, nil
 }
 
 func constructDedupJoin(node, left *plan.Node, leftTypes, rightTypes []types.Type, proc *process.Process) *dedupjoin.DedupJoin {
@@ -3189,22 +3197,27 @@ func isStringShuffleKeyType(typ int32) bool {
 	}
 }
 
-// cross-cn dispath  will send same batch to all register
-func constructDispatch(idx int, target []*Scope, source *Scope, node *plan.Node, left bool) *dispatch.Dispatch {
-	hasRemote, arg := constructDispatchLocalAndRemote(idx, target, source)
-	if node.Stats.HashmapStats.Shuffle {
-		arg.FuncId = dispatch.ShuffleToAllFunc
-		if node.Stats.HashmapStats.ShuffleTypeForMultiCN == plan.ShuffleTypeForMultiCN_Hybrid {
-			if left {
-				arg.ShuffleType = plan2.ShuffleToLocalMatchedReg
-			} else {
-				arg.ShuffleType = plan2.ShuffleToMultiMatchedReg
-			}
+func constructShuffleDispatch(
+	idx int, target []*Scope, source *Scope, routing plan.ShuffleTypeForMultiCN, probe bool,
+) *dispatch.Dispatch {
+	_, arg := constructDispatchLocalAndRemote(idx, target, source)
+	arg.FuncId = dispatch.ShuffleToAllFunc
+	arg.ShuffleType = plan2.ShuffleToRegIndex
+	if routing == plan.ShuffleTypeForMultiCN_Hybrid {
+		if probe {
+			arg.ShuffleType = plan2.ShuffleToLocalMatchedReg
 		} else {
-			arg.ShuffleType = plan2.ShuffleToRegIndex
+			arg.ShuffleType = plan2.ShuffleToMultiMatchedReg
 		}
-		return arg
 	}
+	return arg
+}
+
+func constructDispatch(idx int, target []*Scope, source *Scope, node *plan.Node, left bool) *dispatch.Dispatch {
+	if node.Stats.HashmapStats.Shuffle {
+		return constructShuffleDispatch(idx, target, source, node.Stats.HashmapStats.ShuffleTypeForMultiCN, left)
+	}
+	hasRemote, arg := constructDispatchLocalAndRemote(idx, target, source)
 	if hasRemote {
 		arg.FuncId = dispatch.SendToAllFunc
 	} else {

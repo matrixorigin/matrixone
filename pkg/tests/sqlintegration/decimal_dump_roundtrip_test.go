@@ -17,7 +17,6 @@ package sqlintegration
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
@@ -100,22 +100,19 @@ func TestDecimalHistoricalDumpRoundtrip(t *testing.T) {
 		fixtures["between_"+name] = fixture
 	}
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		svc, ok := cn.RawService().(cnservice.Service)
 		require.True(t, ok)
 		barrier, ok := svc.GetEngine().(engine.LogtailReadBarrier)
 		require.True(t, ok)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		const schema = "decimal_dump_contract"
 		for _, name := range []string{"check", "generated", "between_signed_small", "between_small_signed", "between_check_signed_small"} {
 			t.Run(name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 				defer cancel()
-				conn, err := db.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, db)
 				defer conn.Close()
 				exec := func(query string) { t.Helper(); _, err := conn.ExecContext(ctx, query); require.NoError(t, err, query) }
 				count := func(query string, want int) {

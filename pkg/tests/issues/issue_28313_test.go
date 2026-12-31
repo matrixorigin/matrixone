@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	_ "embed"
 	"fmt"
 	"strings"
@@ -44,11 +43,9 @@ func TestIssue28313EmptyRemoteDispatch(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		for i := 0; i < 2; i++ {
-			svc, err := cluster.GetCNService(i)
-			require.NoError(t, err)
+			svc := testutils.RequireCN(t, cluster, i)
 			inventory := clusterservice.GetMOCluster(svc.ServiceID())
 			require.Eventually(t, func() bool {
 				inventory.ForceRefresh(true)
@@ -57,11 +54,9 @@ func TestIssue28313EmptyRemoteDispatch(t *testing.T) {
 				return n >= 2
 			}, 20*time.Second, 200*time.Millisecond)
 		}
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(s string) { t.Helper(); _, err := conn.ExecContext(ctx, s); require.NoError(t, err, s) }
 		name := strings.ToLower(testutils.GetDatabaseName(t))
@@ -70,8 +65,7 @@ func TestIssue28313EmptyRemoteDispatch(t *testing.T) {
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
-			_, err := conn.ExecContext(cleanupCtx, "drop database `"+name+"`")
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanupCtx, conn, "drop database `"+name+"`")
 		}()
 		exec("use `" + name + "`")
 		exec("set @@max_dop=16")

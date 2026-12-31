@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 type issue25753TraceConn struct {
@@ -175,8 +176,7 @@ func TestIssue25753PreparedNumericProtocolLifecycle(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
 
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 
 			port := cn.GetServiceConfig().CN.Frontend.Port
 			var traceConn *issue25753TraceConn
@@ -189,16 +189,13 @@ func TestIssue25753PreparedNumericProtocolLifecycle(t *testing.T) {
 				return traceConn, nil
 			})
 			dsn := fmt.Sprintf("dump:111@issue25753(127.0.0.1:%d)/?interpolateParams=false", port)
-			db, err := sql.Open("mysql", dsn)
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, dsn)
 			defer db.Close()
 
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 
-			stmt, err := conn.PrepareContext(ctx, "select cast((? + ?) + 1 as decimal(30, 0)) as result")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select cast((? + ?) + 1 as decimal(30, 0)) as result")
 			require.NotNil(t, traceConn)
 			stmtID := traceConn.prepareStatementID(t)
 			stmtClosed := false
@@ -208,27 +205,23 @@ func TestIssue25753PreparedNumericProtocolLifecycle(t *testing.T) {
 				}
 			}()
 
-			directStmt, err := conn.PrepareContext(ctx, "select ? as result")
-			require.NoError(t, err)
+			directStmt := testutils.RequirePrepare(t, ctx, conn, "select ? as result")
 			defer directStmt.Close()
 
 			// String arguments can still be numeric inputs for overloaded functions.
-			textAbsStmt, err := conn.PrepareContext(ctx, "select abs(?)")
-			require.NoError(t, err)
+			textAbsStmt := testutils.RequirePrepare(t, ctx, conn, "select abs(?)")
 			defer textAbsStmt.Close()
 			var absResult string
 			require.NoError(t, textAbsStmt.QueryRowContext(ctx, "-1.5").Scan(&absResult))
 			require.Equal(t, "1.5", absResult)
 
-			nestedAbsStmt, err := conn.PrepareContext(ctx, "select abs(? + 0)")
-			require.NoError(t, err)
+			nestedAbsStmt := testutils.RequirePrepare(t, ctx, conn, "select abs(? + 0)")
 			defer nestedAbsStmt.Close()
 			var nestedAbsResult float64
 			require.NoError(t, nestedAbsStmt.QueryRowContext(ctx, float64(-1.5)).Scan(&nestedAbsResult))
 			require.Equal(t, 1.5, nestedAbsResult)
 
-			textSleepStmt, err := conn.PrepareContext(ctx, "select sleep(?)")
-			require.NoError(t, err)
+			textSleepStmt := testutils.RequirePrepare(t, ctx, conn, "select sleep(?)")
 			defer textSleepStmt.Close()
 			var sleepResult int64
 			sleepStart := time.Now()
@@ -237,9 +230,7 @@ func TestIssue25753PreparedNumericProtocolLifecycle(t *testing.T) {
 				"VAR_STRING sleep argument was not rebound to a fractional numeric value")
 			require.Equal(t, int64(0), sleepResult)
 
-			distinctStmt, err := conn.PrepareContext(ctx,
-				"select distinct ? as result from (select 1 union all select 2) as source")
-			require.NoError(t, err)
+			distinctStmt := testutils.RequirePrepare(t, ctx, conn, "select distinct ? as result from (select 1 union all select 2) as source")
 			defer distinctStmt.Close()
 			assertPreparedDirect := func(
 				prepared *sql.Stmt,
@@ -304,7 +295,7 @@ func TestIssue25753PreparedNumericProtocolLifecycle(t *testing.T) {
 			assertWireDecimal(leadingZeroWide, 65, 0, strings.Repeat("9", 65))
 
 			traceConn.rewriteNextParamAsDecimal()
-			err = directStmt.QueryRowContext(ctx, "0e-77").Scan(new(string))
+			err := directStmt.QueryRowContext(ctx, "0e-77").Scan(new(string))
 			require.Error(t, err)
 			require.True(t, traceConn.didRewriteParamAsDecimal())
 			var decimalErr *mysqlDriver.MySQLError
@@ -367,19 +358,14 @@ func TestIssue25753PreparedNumericProtocolLifecycle(t *testing.T) {
 			// create an empty table.
 			const ctasDB = "issue25753_prepared_ctas_db"
 			const ctasTable = ctasDB + ".issue25753_prepared_ctas"
-			_, err = conn.ExecContext(ctx, "drop database if exists "+ctasDB)
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "create database "+ctasDB)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "drop database if exists "+ctasDB)
+			testutils.RequireExec(t, ctx, conn, "create database "+ctasDB)
 			defer func() {
 				_, _ = conn.ExecContext(context.Background(), "drop database if exists "+ctasDB)
 			}()
-			_, err = conn.ExecContext(ctx, "drop table if exists "+ctasTable)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "drop table if exists "+ctasTable)
 			func() {
-				ctasStmt, prepareErr := conn.PrepareContext(ctx,
-					"create table "+ctasTable+" as select ? as value")
-				require.NoError(t, prepareErr)
+				ctasStmt := testutils.RequirePrepare(t, ctx, conn, "create table "+ctasTable+" as select ? as value")
 				defer ctasStmt.Close()
 				_, execErr := ctasStmt.ExecContext(ctx, int64(42))
 				require.NoError(t, execErr)
@@ -388,8 +374,7 @@ func TestIssue25753PreparedNumericProtocolLifecycle(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"select value from "+ctasTable).Scan(&ctasValue))
 			require.Equal(t, int64(42), ctasValue)
-			_, err = conn.ExecContext(ctx, "drop table if exists "+ctasTable)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "drop table if exists "+ctasTable)
 
 			rows, err := stmt.QueryContext(ctx, nil, int64(0))
 			require.NoError(t, err)

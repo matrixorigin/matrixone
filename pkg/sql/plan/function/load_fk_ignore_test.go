@@ -33,8 +33,7 @@ func TestLoadFKIgnoreCheck(t *testing.T) {
 			defer proc.Free()
 			sink := &arithmeticWarningSink{limit: limit}
 			proc.WarningSink = sink
-			fn, err := GetFunctionByName(proc.Ctx, "_load_fk_ignore_check", []types.Type{types.T_bool.ToType()})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, "_load_fk_ignore_check", []types.Type{types.T_bool.ToType()})
 			overload, ok := GetFunctionByIdWithoutError(fn.GetEncodedOverloadID())
 			require.True(t, ok)
 			require.True(t, overload.CannotFold())

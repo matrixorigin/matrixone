@@ -37,6 +37,53 @@ func TestLegacyIteratorFootprintExcludesTransactionalPlan(t *testing.T) {
 		unsafe.Sizeof(strHashmapIterator{}))
 }
 
+func TestIntHashMapInexactBatchHash(t *testing.T) {
+	hash, exact := hashtable.Int64BatchHash, hashtable.Int64BatchHashExact
+	t.Cleanup(func() {
+		hashtable.Int64BatchHash, hashtable.Int64BatchHashExact = hash, exact
+	})
+	hashtable.Int64BatchHashExact = false
+	hashtable.Int64BatchHash = func(_ unsafe.Pointer, hashes *uint64, n int) {
+		clear(unsafe.Slice(hashes, n))
+	}
+
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	keys := vector.NewVec(types.T_int64.ToType(), mp)
+	defer keys.Free(mp)
+	require.NoError(t, vector.AppendFixedList(keys, []int64{0, -1, 0, 1 << 40}, nil, mp))
+	vecs := []*vector.Vector{keys}
+	t.Run("join", func(t *testing.T) {
+		m, err := NewIntHashMap(false, mp)
+		require.NoError(t, err)
+		defer m.Free()
+		it := m.NewIterator()
+		_, _, err = it.Insert(0, 3, vecs)
+		require.NoError(t, err)
+		got, _, err := it.Find(0, 4, vecs)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{1, 2, 1, 0}, got)
+	})
+	for _, name := range []string{"group", "direct transfer"} {
+		t.Run(name, func(t *testing.T) {
+			m, err := NewIntHashMap(false, mp)
+			require.NoError(t, err)
+			defer m.Free()
+			if name == "direct transfer" {
+				require.NoError(t, m.EnableDirectIndex())
+			}
+			it := m.NewTransactionalIterator()
+			var plan InsertPlan
+			require.Equal(t, []uint64{1}, planAndCommit(t, m, it, &plan, 0, 1, vecs))
+			require.Equal(t, []uint64{2, 1, 3}, planAndCommit(t, m, it, &plan, 1, 3, vecs))
+			require.False(t, m.DirectIndexed())
+			got, _, err := it.Find(0, 4, vecs)
+			require.NoError(t, err)
+			require.Equal(t, []uint64{1, 2, 1, 3}, got)
+		})
+	}
+}
+
 func TestIntHashMapRejectsJoinNaN(t *testing.T) {
 	mp := mpool.MustNewZero()
 	m, err := NewIntHashMap(false, mp)

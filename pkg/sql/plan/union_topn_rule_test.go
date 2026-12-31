@@ -57,7 +57,7 @@ func newUnionTopNRuleFixture(t *testing.T) (*QueryBuilder, int32, *planpb.Node) 
 		Limit:   unionTopNTestLimit(8),
 	}
 	q := &planpb.Query{Nodes: []*planpb.Node{left, right, union, sort}, Steps: []int32{3}}
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.qry = q
 	return builder, 3, union
 }

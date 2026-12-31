@@ -33,20 +33,16 @@ func TestIssue28246ConcurrentNextval(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(5)
 		name := testutils.GetDatabaseName(t)
-		_, err = db.ExecContext(ctx, "create database `"+name+"`")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create database `"+name+"`")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cleanupCancel()
-			_, err := db.ExecContext(cleanupCtx, "drop database `"+name+"`")
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanupCtx, db, "drop database `"+name+"`")
 		}()
 		for _, workers := range []int{2, 4} {
 			t.Run(fmt.Sprintf("%d sessions", workers), func(t *testing.T) {
@@ -114,26 +110,19 @@ func TestIssue28246ConcurrentNextval(t *testing.T) {
 			left := "same_txn_union_left"
 			right := "same_txn_union_right"
 			defaultTable := "same_txn_union_default"
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
-			_, err = conn.ExecContext(ctx, "use `"+name+"`")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "create sequence `"+name+"`.`"+sequence+"` increment 1 start with 1 no cycle")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "create table `"+name+"`.`"+left+"` (n int)")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "create table `"+name+"`.`"+right+"` (n int)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "use `"+name+"`")
+			testutils.RequireExec(t, ctx, conn, "create sequence `"+name+"`.`"+sequence+"` increment 1 start with 1 no cycle")
+			testutils.RequireExec(t, ctx, conn, "create table `"+name+"`.`"+left+"` (n int)")
+			testutils.RequireExec(t, ctx, conn, "create table `"+name+"`.`"+right+"` (n int)")
 			defer func() {
 				_, _ = conn.ExecContext(ctx, "drop table `"+name+"`.`"+left+"`, `"+name+"`.`"+right+"`")
 				_, _ = conn.ExecContext(ctx, "drop table `"+name+"`.`"+defaultTable+"`")
 				_, _ = conn.ExecContext(ctx, "drop sequence `"+name+"`.`"+sequence+"`")
 			}()
-			_, err = conn.ExecContext(ctx, "insert into `"+name+"`.`"+left+"` values (1)")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "insert into `"+name+"`.`"+right+"` values (1)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "insert into `"+name+"`.`"+left+"` values (1)")
+			testutils.RequireExec(t, ctx, conn, "insert into `"+name+"`.`"+right+"` values (1)")
 
 			rows, err := conn.QueryContext(ctx,
 				"select nextval('"+sequence+"') from `"+name+"`.`"+left+"` "+
@@ -166,15 +155,11 @@ func TestIssue28246ConcurrentNextval(t *testing.T) {
 			// Defaults are evaluated in the insert projection, which can retain
 			// the source UNION's sibling workers. Keep this path under the same
 			// coordinator placement and sequence gate contract.
-			_, err = conn.ExecContext(ctx, "set @@max_dop = 4")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "create table `"+name+"`.`"+defaultTable+"` (id bigint default nextval('"+sequence+"'), n int)")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx,
-				"insert into `"+name+"`.`"+defaultTable+"` (n) "+
-					"select n from `"+name+"`.`"+left+"` union all "+
-					"select n from `"+name+"`.`"+right+"`")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @@max_dop = 4")
+			testutils.RequireExec(t, ctx, conn, "create table `"+name+"`.`"+defaultTable+"` (id bigint default nextval('"+sequence+"'), n int)")
+			testutils.RequireExec(t, ctx, conn, "insert into `"+name+"`.`"+defaultTable+"` (n) "+
+				"select n from `"+name+"`.`"+left+"` union all "+
+				"select n from `"+name+"`.`"+right+"`")
 			defaultRows, err := conn.QueryContext(ctx, "select id from `"+name+"`.`"+defaultTable+"` order by id")
 			require.NoError(t, err)
 			defer func() { require.NoError(t, defaultRows.Close()) }()
@@ -197,11 +182,9 @@ func TestIssue28246ConcurrentNextval(t *testing.T) {
 		runContention := func(t *testing.T, timeoutWaiter bool) {
 			t.Helper()
 			sequence := fmt.Sprintf("wait_%t", timeoutWaiter)
-			_, err := db.ExecContext(ctx, "create sequence `"+name+"`.`"+sequence+"` increment 1 start with 1 no cycle")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, db, "create sequence `"+name+"`.`"+sequence+"` increment 1 start with 1 no cycle")
 
-			holder, err := db.Conn(ctx)
-			require.NoError(t, err)
+			holder := testutils.RequireConn(t, ctx, db)
 			defer holder.Close()
 			waiter, err := db.Conn(ctx)
 			require.NoError(t, err)
@@ -256,8 +239,7 @@ func TestIssue28246ConcurrentNextval(t *testing.T) {
 				var usable int
 				require.NoError(t, waiter.QueryRowContext(ctx, "select 1").Scan(&usable))
 				require.Equal(t, 1, usable, "waiter connection must remain usable after the holder's rollback")
-				fresh, err := db.Conn(ctx)
-				require.NoError(t, err)
+				fresh := testutils.RequireConn(t, ctx, db)
 				defer fresh.Close()
 				_, err = fresh.ExecContext(ctx, "use `"+name+"`")
 				require.NoError(t, err)
@@ -282,10 +264,8 @@ func TestIssue28246SequencePlacementAcrossCNs(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn0, err := c.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := c.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, c, 0)
+		cn1 := testutils.RequireCN(t, c, 1)
 		ports := []int64{
 			cn0.GetServiceConfig().CN.Frontend.Port,
 			cn1.GetServiceConfig().CN.Frontend.Port,

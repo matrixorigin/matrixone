@@ -103,8 +103,7 @@ func TestIfConditionBindsEnumSetStorage(t *testing.T) {
 	require.Equal(t, "low,mid,high", cond.Typ.Enumvalues)
 	requireNoDisplayValueFn(t, p)
 
-	p, err = runOneStmt(newMySQLSpecialOrderMock(t), t, "select if(s, 1, 0) from enum_order_t")
-	require.NoError(t, err)
+	p = mustPlan(t, newMySQLSpecialOrderMock(t), "select if(s, 1, 0) from enum_order_t")
 	cond, ok = iffCondition(p)
 	require.True(t, ok)
 	require.Equal(t, int32(types.T_uint64), cond.Typ.Id, "IF condition must consume the raw SET bitmap")
@@ -118,8 +117,7 @@ func TestIfConditionAfterGroupByBindsStorage(t *testing.T) {
 		"select if(e, 1, 0) from enum_order_t group by e",
 		"select if(s, 1, 0) from enum_order_t group by s",
 	} {
-		p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 		cond, ok := iffCondition(p)
 		require.True(t, ok, sql)
 		require.NotEqual(t, int32(types.T_varchar), cond.Typ.Id,
@@ -129,8 +127,7 @@ func TestIfConditionAfterGroupByBindsStorage(t *testing.T) {
 
 func TestWherePredicateCastsEnumSetStorage(t *testing.T) {
 	t.Run("enum bare predicate", func(t *testing.T) {
-		p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select id from enum_order_t where e")
-		require.NoError(t, err)
+		p := mustPlan(t, newMySQLSpecialOrderMock(t), "select id from enum_order_t where e")
 		requireNoDisplayValueFn(t, p)
 		source, ok := firstFilterBoolCastSource(p)
 		require.True(t, ok, "the WHERE predicate must be a cast to BOOL")
@@ -138,8 +135,7 @@ func TestWherePredicateCastsEnumSetStorage(t *testing.T) {
 	})
 
 	t.Run("set bare predicate", func(t *testing.T) {
-		p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select id from enum_order_t where s")
-		require.NoError(t, err)
+		p := mustPlan(t, newMySQLSpecialOrderMock(t), "select id from enum_order_t where s")
 		requireNoDisplayValueFn(t, p)
 		source, ok := firstFilterBoolCastSource(p)
 		require.True(t, ok, "the WHERE predicate must be a cast to BOOL")
@@ -163,8 +159,7 @@ func TestLogicalOperatorsAndCaseCastEnumSetStorage(t *testing.T) {
 		"istrue":  "select e is true from enum_order_t",
 	} {
 		t.Run(name, func(t *testing.T) {
-			p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-			require.NoError(t, err, sql)
+			p := mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 			requireNoDisplayValueFn(t, p)
 		})
 	}
@@ -177,8 +172,7 @@ func TestStringComparisonsKeepEnumSetDisplayLabels(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, findPlanFunctionExpr(p, moEnumCastIndexToValueFun))
 
-	p, err = runOneStmt(newMySQLSpecialOrderMock(t), t, "select if(concat(e, '') = 'low', 1, 0) from enum_order_t")
-	require.NoError(t, err)
+	p = mustPlan(t, newMySQLSpecialOrderMock(t), "select if(concat(e, '') = 'low', 1, 0) from enum_order_t")
 	require.NotNil(t, findPlanFunctionExpr(p, moEnumCastIndexToValueFun),
 		"an IF condition that is itself a comparison keeps the comparison's display operand")
 }
@@ -238,8 +232,7 @@ func TestGroupedBooleanConditionsBindStorage(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, tc.sql)
-			require.NoError(t, err, tc.sql)
+			p := mustPlan(t, newMySQLSpecialOrderMock(t), tc.sql)
 			// Grouped plans legitimately keep the display function as the
 			// group output; the boolean truth must instead consume the
 			// recovered storage operand, so the BOOL cast's source type
@@ -270,8 +263,7 @@ func TestGroupedDisplayKeysGetStorageSiblingSlot(t *testing.T) {
 		"select count(*) as cnt from set_empty_member_t group by s",
 		"select count(*) as cnt from enum_order_t group by e, s",
 	} {
-		p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlan(t, newMySQLSpecialOrderMock(t), sql)
 		found := false
 		for _, node := range p.GetQuery().GetNodes() {
 			if node.NodeType != planpb.Node_AGG {

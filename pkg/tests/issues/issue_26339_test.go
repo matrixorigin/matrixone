@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -35,11 +34,9 @@ func TestIssue26339ForeignKeyExecutionRegressions(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 		db.SetMaxOpenConns(3)
 
@@ -49,19 +46,19 @@ func TestIssue26339ForeignKeyExecutionRegressions(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+database)
 		}()
-		execSQLRequire(t, ctx, db, "drop database if exists "+database)
-		execSQLRequire(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "drop database if exists "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		// CREATE DATABASE commits before its catalog entry is necessarily visible to
 		// a later FK DDL transaction. Wait for the CN's catalog cache so FK setup
 		// cannot observe the transient ExpectedEOB state under CI load.
 		testutils.WaitDatabaseCreated(t, database, cn)
 
 		t.Run("optimistic parent update is rejected before concurrent child write", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table "+database+".optimistic_parent (id int primary key)")
-			execSQLRequire(t, ctx, db, "create table "+database+".optimistic_child ("+
+			testutils.RequireExec(t, ctx, db, "create table "+database+".optimistic_parent (id int primary key)")
+			testutils.RequireExec(t, ctx, db, "create table "+database+".optimistic_child ("+
 				"id int primary key, parent_id int, foreign key (parent_id) "+
 				"references "+database+".optimistic_parent(id) on update cascade)")
-			execSQLRequire(t, ctx, db, "insert into "+database+".optimistic_parent values (1)")
+			testutils.RequireExec(t, ctx, db, "insert into "+database+".optimistic_parent values (1)")
 
 			rt := moruntime.ServiceRuntime(cn.ServiceID())
 			oldMode, hadMode := rt.GetGlobalVariables(moruntime.TxnMode)
@@ -81,29 +78,25 @@ func TestIssue26339ForeignKeyExecutionRegressions(t *testing.T) {
 				}
 			}()
 
-			parentConn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			parentConn := testutils.RequireConn(t, ctx, db)
 			defer parentConn.Close()
-			childConn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			childConn := testutils.RequireConn(t, ctx, db)
 			defer childConn.Close()
 
-			_, err = parentConn.ExecContext(ctx, "begin")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, parentConn, "begin")
 			defer func() {
 				rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer rollbackCancel()
 				_, _ = parentConn.ExecContext(rollbackCtx, "rollback")
 			}()
-			_, err = childConn.ExecContext(ctx, "begin")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, childConn, "begin")
 			defer func() {
 				rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer rollbackCancel()
 				_, _ = childConn.ExecContext(rollbackCtx, "rollback")
 			}()
 
-			_, err = parentConn.ExecContext(ctx,
+			_, err := parentConn.ExecContext(ctx,
 				"update "+database+".optimistic_parent set id = 2 where id = 1")
 			require.Error(t, err)
 			var mysqlErr *mysql.MySQLError
@@ -111,13 +104,9 @@ func TestIssue26339ForeignKeyExecutionRegressions(t *testing.T) {
 			require.Equal(t, uint16(20105), mysqlErr.Number)
 			require.Contains(t, err.Error(), "optimistic transaction")
 
-			_, err = childConn.ExecContext(ctx,
-				"insert into "+database+".optimistic_child values (10, 1)")
-			require.NoError(t, err)
-			_, err = childConn.ExecContext(ctx, "commit")
-			require.NoError(t, err)
-			_, err = parentConn.ExecContext(ctx, "rollback")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, childConn, "insert into "+database+".optimistic_child values (10, 1)")
+			testutils.RequireExec(t, ctx, childConn, "commit")
+			testutils.RequireExec(t, ctx, parentConn, "rollback")
 
 			// Verify the committed child transaction through the same session.
 			// A fresh pooled connection has no last-commit timestamp and may race
@@ -137,17 +126,17 @@ func TestIssue26339ForeignKeyExecutionRegressions(t *testing.T) {
 		})
 
 		t.Run("non unique referenced prefix validates actual child mappings", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table "+database+".mapping_parent ("+
+			testutils.RequireExec(t, ctx, db, "create table "+database+".mapping_parent ("+
 				"a int, b int, primary key (a, b))")
-			execSQLRequire(t, ctx, db, "create table "+database+".mapping_child ("+
+			testutils.RequireExec(t, ctx, db, "create table "+database+".mapping_child ("+
 				"id int primary key, parent_a int, foreign key (parent_a) "+
 				"references "+database+".mapping_parent(a) on update cascade)")
 
 			// No child row means there is no referential-action target to make
 			// ambiguous, even when changed parents share the same old prefix.
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"insert into "+database+".mapping_parent values (1, 1), (1, 2)")
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"update "+database+".mapping_parent set a = b + 1 where a = 1")
 			var parentCount int
 			require.NoError(t, db.QueryRowContext(ctx,
@@ -155,26 +144,26 @@ func TestIssue26339ForeignKeyExecutionRegressions(t *testing.T) {
 				Scan(&parentCount))
 			require.Equal(t, 2, parentCount)
 
-			execSQLRequire(t, ctx, db, "delete from "+database+".mapping_parent")
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db, "delete from "+database+".mapping_parent")
+			testutils.RequireExec(t, ctx, db,
 				"insert into "+database+".mapping_parent values (1, 1), (1, 2)")
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"insert into "+database+".mapping_child values (10, 1)")
 
 			// Duplicate parent matches are safe when they produce one identical
 			// new tuple for the child row.
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"update "+database+".mapping_parent set a = 2 where a = 1")
 			var childParent int
 			require.NoError(t, db.QueryRowContext(ctx,
 				"select parent_a from "+database+".mapping_child where id = 10").Scan(&childParent))
 			require.Equal(t, 2, childParent)
 
-			execSQLRequire(t, ctx, db, "delete from "+database+".mapping_child")
-			execSQLRequire(t, ctx, db, "delete from "+database+".mapping_parent")
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db, "delete from "+database+".mapping_child")
+			testutils.RequireExec(t, ctx, db, "delete from "+database+".mapping_parent")
+			testutils.RequireExec(t, ctx, db,
 				"insert into "+database+".mapping_parent values (1, 1), (1, 2)")
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"insert into "+database+".mapping_child values (10, 1)")
 
 			// Distinct outputs for the same child remain ambiguous and the whole
@@ -196,16 +185,16 @@ func TestIssue26339ForeignKeyExecutionRegressions(t *testing.T) {
 			require.Equal(t, 2, originalParentCount)
 			require.Zero(t, orphanCount)
 
-			execSQLRequire(t, ctx, db, "create table "+database+".set_null_parent ("+
+			testutils.RequireExec(t, ctx, db, "create table "+database+".set_null_parent ("+
 				"a int, b int, primary key (a, b))")
-			execSQLRequire(t, ctx, db, "create table "+database+".set_null_child ("+
+			testutils.RequireExec(t, ctx, db, "create table "+database+".set_null_child ("+
 				"id int primary key, parent_a int, foreign key (parent_a) "+
 				"references "+database+".set_null_parent(a) on update set null)")
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"insert into "+database+".set_null_parent values (1, 1), (1, 2)")
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"insert into "+database+".set_null_child values (10, 1)")
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"update "+database+".set_null_parent set a = b + 1 where a = 1")
 			var nullChildCount int
 			require.NoError(t, db.QueryRowContext(ctx,
@@ -215,8 +204,7 @@ func TestIssue26339ForeignKeyExecutionRegressions(t *testing.T) {
 		})
 
 		t.Run("prepared implicit on update observes enabled foreign key checks", func(t *testing.T) {
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 
 			execConn := func(statement string) error {

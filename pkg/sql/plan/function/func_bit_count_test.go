@@ -279,8 +279,7 @@ func TestBitCountVarcharWithIsBin(t *testing.T) {
 func TestBitCountTypeCheck(t *testing.T) {
 	ctx := context.Background()
 
-	get, err := GetFunctionByName(ctx, "bit_count", []types.Type{types.T_varchar.ToType()})
-	require.NoError(t, err)
+	get := mustResolveFunction(t, ctx, "bit_count", []types.Type{types.T_varchar.ToType()})
 	require.Equal(t, int32(BIT_COUNT), get.fid)
 	require.Equal(t, int32(13), get.overloadId)
 	overload, err := GetFunctionById(ctx, get.GetEncodedOverloadID())
@@ -288,22 +287,18 @@ func TestBitCountTypeCheck(t *testing.T) {
 	require.False(t, overload.IsVolatile(), "text diagnostics do not make the result nondeterministic")
 	require.True(t, overload.CannotFold(), "folding must preserve row diagnostics")
 
-	get, err = GetFunctionByName(ctx, "bit_count", []types.Type{types.T_any.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "bit_count", []types.Type{types.T_any.ToType()})
 	require.Equal(t, int32(14), get.overloadId)
 	require.True(t, get.needCast)
 	require.Equal(t, types.T_varbinary, get.targetTypes[0].Oid)
 
-	get, err = GetFunctionByName(ctx, "bit_count", []types.Type{types.T_binary.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "bit_count", []types.Type{types.T_binary.ToType()})
 	require.Equal(t, int32(14), get.overloadId)
 
-	get, err = GetFunctionByName(ctx, "bit_count", []types.Type{types.T_varbinary.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "bit_count", []types.Type{types.T_varbinary.ToType()})
 	require.Equal(t, int32(14), get.overloadId)
 
-	get, err = GetFunctionByName(ctx, "bit_count", []types.Type{types.T_blob.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "bit_count", []types.Type{types.T_blob.ToType()})
 	require.Equal(t, int32(14), get.overloadId)
 }
 

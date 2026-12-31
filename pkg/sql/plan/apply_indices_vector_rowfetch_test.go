@@ -64,8 +64,7 @@ func rowFetchVectorPlan(t *testing.T, sql string, ivf bool) *pb.Query {
 	require.NoError(t, err)
 	require.Len(t, statements, 1)
 	defer statements[0].Free()
-	p, err := BuildPlan(ctx, statements[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, statements[0])
 	return p.GetQuery()
 }
 
@@ -161,7 +160,7 @@ func TestVectorRowFetchObservedEqualityStaysOnBaseScan(t *testing.T) {
 		{name: "row_fetch", marked: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
 			ctx := &equalityBoundContext{
 				CompilerContext:  mock.CurrentContext(),
@@ -180,13 +179,11 @@ func TestVectorRowFetchObservedEqualityStaysOnBaseScan(t *testing.T) {
 			tag := builder.genNewBindTag()
 			column := GetColExpr(table.Cols[1].Typ, tag, 1)
 			column.GetCol().Name = table.Cols[1].Name
-			eq, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*pb.Expr{column, makePlan2Int32ConstExprWithType(500)})
-			require.NoError(t, err)
+			eq := mustBindFunction(t, builder.GetContext(), "=", []*pb.Expr{column, makePlan2Int32ConstExprWithType(500)})
 			eq.Selectivity = 0.5
 			vector := GetColExpr(table.Cols[vectorPos].Typ, tag, vectorPos)
 			vector.GetCol().Name = "v"
-			notNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*pb.Expr{vector})
-			require.NoError(t, err)
+			notNull := mustBindFunction(t, builder.GetContext(), "isnotnull", []*pb.Expr{vector})
 			notNull.Selectivity = 1
 			scan := &pb.Node{
 				NodeType: pb.Node_TABLE_SCAN, ObjRef: obj, TableDef: table,

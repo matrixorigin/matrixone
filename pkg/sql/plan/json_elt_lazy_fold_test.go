@@ -47,8 +47,7 @@ func TestJSONStringEltLazyPlannerFolding(t *testing.T) {
 		{sql: "concat(elt(1,cast(bit_count('3x') as json),'ok'),'!')", want: "2!", warned: true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select "+tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select "+tc.sql)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(context.Background(), nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)

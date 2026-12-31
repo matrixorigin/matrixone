@@ -46,8 +46,7 @@ func ivfRoundsPlanFixture(t *testing.T, sql string) *plan.Query {
 	require.NoError(t, err)
 	require.Len(t, statements, 1)
 	defer statements[0].Free()
-	p, err := BuildPlan(ctx, statements[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, statements[0])
 	return p.GetQuery()
 }
 

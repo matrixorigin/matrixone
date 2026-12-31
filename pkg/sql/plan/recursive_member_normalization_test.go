@@ -28,7 +28,7 @@ func TestRecursiveMemberRetainsLocalWith(t *testing.T) {
 		"((with step as (select 1 as d) select n+d from r join step on true where n<3 limit 3))",
 	} {
 		t.Run(member, func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			_, err := runOneStmt(opt, t, "with recursive r(n) as (select 1 union all "+member+") select n from r")
 			require.NoError(t, err, "local WITH must reach recursive-member binding")
 		})
@@ -41,7 +41,7 @@ func TestRecursiveMemberRejectsOrderBy(t *testing.T) {
 		"((select n+1 from r where n<3 order by n) limit 3)",
 	} {
 		t.Run(member, func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			_, err := runOneStmt(opt, t, "with recursive r(n) as (select 1 union all "+member+") select n from r")
 			require.ErrorContains(t, err, "order by in recursive cte", "unsupported ORDER BY must not be silently dropped")
 		})
@@ -49,7 +49,7 @@ func TestRecursiveMemberRejectsOrderBy(t *testing.T) {
 }
 
 func TestRecursiveMemberLimitDoesNotMutateDeclaration(t *testing.T) {
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 	sql := `with recursive r(n) as (
         select 1 union all (select n+1 from r where n<10 limit 3 offset 1)
     ) select a.n,b.n from (select n from r) a join (select n from r) b on a.n=b.n`
@@ -76,7 +76,7 @@ func TestRecursiveMemberNestedWithScopes(t *testing.T) {
 		"with t as (select 7 as n) select n from t",
 	} {
 		t.Run(inner, func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			_, err := runOneStmt(opt, t, "with recursive t(n) as (select 1 union all (with t as (select 5 as n) ("+inner+") limit 1)) select n from t order by n")
 			require.NoError(t, err, "nested WITH must retain each enclosing declaration frame")
 		})
@@ -84,7 +84,7 @@ func TestRecursiveMemberNestedWithScopes(t *testing.T) {
 }
 
 func TestParenthesizedWithKeepsEnclosingScope(t *testing.T) {
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 	_, err := runOneStmt(opt, t, "with t as (select 5 as n) (with u as (select 1 as x) select n from t) limit 1")
 	require.NoError(t, err, "flattened parentheses must preserve WITH scopes outside recursive CTEs too")
 }

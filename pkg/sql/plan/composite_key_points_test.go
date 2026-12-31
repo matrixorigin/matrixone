@@ -27,11 +27,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func TestCompositePointCandidate(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	table := makeExprOptThreePartCompositeSortKeyTableDef()
 	delete(table.Name2ColIndex, table.Pkey.PkeyColName)
 	table.Cols[3].Name = catalog.CPrimaryKeyColName
@@ -44,8 +45,7 @@ func TestCompositePointCandidate(t *testing.T) {
 		return makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, pos, table.Cols[pos].Name), value)
 	}
 	logical := func(name string, args ...*pb.Expr) *pb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args[:2])
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx.GetContext(), name, args[:2])
 		expr.GetF().Args = args
 		return expr
 	}
@@ -53,10 +53,9 @@ func TestCompositePointCandidate(t *testing.T) {
 	or := func(args ...*pb.Expr) *pb.Expr { return logical("or", args...) }
 	point := func(b, c int64) *pb.Expr { return and(eq(1, b), eq(2, c)) }
 	first, second := point(2, 3), point(4, 5)
-	commuted, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*pb.Expr{
+	commuted := mustBindFunction(t, ctx.GetContext(), "=", []*pb.Expr{
 		MakePlan2Int64ConstExprWithType(7), makeExprOptInt64Col(tag, 1, "b"),
 	})
-	require.NoError(t, err)
 	foreign := makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag+1, 1, "b"), 2)
 	rangeFilter := makeExprOptBinaryInt64Expr(t, ctx, ">", makeExprOptInt64Col(tag, 2, "c"), 0)
 	dynamicLiteral := eq(1, 4)
@@ -176,8 +175,7 @@ func TestCompositePointCandidate(t *testing.T) {
 		}
 		stringEq := func(pos int32, value *pb.Expr) *pb.Expr {
 			col := &pb.Expr{Typ: stringTable.Cols[pos].Typ, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: tag, ColPos: pos}}}
-			expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*pb.Expr{col, value})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, ctx.GetContext(), "=", []*pb.Expr{col, value})
 			// This exercises the post-fold representation used by scan planning.
 			expr.GetF().Args[1] = value
 			return expr
@@ -362,7 +360,7 @@ func TestCompositePointPreparedValueBudget(t *testing.T) {
 		{name: "normal cast preserves binary bytes", value: []byte{0xff, 0}, castWidth: 3, want: 7, wantAdmit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer params.Free(proc.Mp())
 			require.NoError(t, vector.AppendBytes(params, tc.value, tc.null, proc.Mp()))
@@ -391,7 +389,7 @@ func TestCompositePointPreparedValueBudget(t *testing.T) {
 		})
 	}
 	t.Run("missing execution binding", func(t *testing.T) {
-		proc := newPlanTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		typ := types.T_varchar.ToType()
 		param := &pb.Expr{Typ: makePlan2Type(&typ), Expr: &pb.Expr_P{P: &pb.ParamRef{Pos: 0}}}
 		_, ok := compositePointValueSize(context.Background(), proc, param)
@@ -470,7 +468,7 @@ func TestCompositePointSerialBindingPreservesPreparedState(t *testing.T) {
 func TestCompositePointFrozenSources(t *testing.T) {
 	for _, change := range []string{"none", "selected ordinal", "unselected ordinal", "unselected cast", "unselected overwidth", "literal provenance"} {
 		t.Run(change, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			table := makeExprOptThreePartCompositeSortKeyTableDef()
 			delete(table.Name2ColIndex, table.Pkey.PkeyColName)
 			table.Cols[3].Name = catalog.CPrimaryKeyColName
@@ -495,14 +493,12 @@ func TestCompositePointFrozenSources(t *testing.T) {
 			literal := makePlan2StringConstExprWithType("a")
 			eq := func(pos int32, value *pb.Expr) *pb.Expr {
 				col := &pb.Expr{Typ: table.Cols[pos].Typ, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: tag, ColPos: pos}}}
-				expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*pb.Expr{col, value})
-				require.NoError(t, err)
+				expr := mustBindFunction(t, ctx.GetContext(), "=", []*pb.Expr{col, value})
 				expr.GetF().Args[1] = value
 				return expr
 			}
 			bind := func(name string, args ...*pb.Expr) *pb.Expr {
-				expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-				require.NoError(t, err)
+				expr := mustBindFunction(t, ctx.GetContext(), name, args)
 				return expr
 			}
 			node := &pb.Node{NodeType: pb.Node_TABLE_SCAN, TableDef: table, BindingTags: []int32{tag}, FilterList: []*pb.Expr{
@@ -575,7 +571,7 @@ func TestCompositePointRejectsFallibleUnselectedEquality(t *testing.T) {
 		want  bool
 	}{{"abc", true}, {"abcd", false}} {
 		t.Run(tc.value, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer params.Free(proc.Mp())
 			require.NoError(t, vector.AppendBytes(params, []byte(tc.value), false, proc.Mp()))
@@ -589,8 +585,7 @@ func TestCompositePointRejectsFallibleUnselectedEquality(t *testing.T) {
 			cast, err := appendCastBeforeExpr(ctx, param, makePlan2Type(&target))
 			require.NoError(t, err)
 			col := &pb.Expr{Typ: cast.Typ, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: 10, ColPos: 0}}}
-			eq, err := BindFuncExprImplByPlanExpr(ctx, "=", []*pb.Expr{col, cast})
-			require.NoError(t, err)
+			eq := mustBindFunction(t, ctx, "=", []*pb.Expr{col, cast})
 			a := compositePointAnalysis{ctx: ctx, proc: proc, tag: 10, parts: map[int32]int{0: 0}, types: []pb.Type{col.Typ}}
 			_, _, recognized := a.equality(eq)
 			require.True(t, recognized)
@@ -622,8 +617,8 @@ func TestCompositePointFallbackPreservesPreparedPlanCache(t *testing.T) {
 		{name: "forced secondary null", sql: "select a,b from index_hint_t force index(uk_ab) where a=? and b='abc' and ((b=? and id=?) or (b=? and id=?))", params: 5, indexed: true, nullLast: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
-			mock := NewMockOptimizer(true, proc)
+			proc := testutil.NewPlanProcess(t)
+			mock := NewMockOptimizer(proc)
 			addPrimaryPrefixIndexTableForTest(mock)
 			table := mock.ctxt.tables["index_hint_t"]
 			for i := range 3 {
@@ -676,7 +671,7 @@ func TestCompositePointFallbackPreservesPreparedPlanCache(t *testing.T) {
 }
 
 func TestCompositePointProposalRevalidation(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	newProposal := func(t *testing.T) (*QueryBuilder, *compositePointCapture, *pb.Node) {
 		t.Helper()
 		table := makeExprOptThreePartCompositeSortKeyTableDef()
@@ -690,8 +685,7 @@ func TestCompositePointProposalRevalidation(t *testing.T) {
 			return makeExprOptBinaryInt64Expr(t, ctx, "=", makeExprOptInt64Col(tag, pos, table.Cols[pos].Name), value)
 		}
 		bind := func(name string, args ...*pb.Expr) *pb.Expr {
-			out, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-			require.NoError(t, err)
+			out := mustBindFunction(t, ctx.GetContext(), name, args)
 			return out
 		}
 		node := &pb.Node{NodeType: pb.Node_TABLE_SCAN, TableDef: table, BindingTags: []int32{tag},
@@ -796,10 +790,8 @@ func TestCompositePointProposalRevalidation(t *testing.T) {
 	})
 	t.Run("volatile added filter falls back", func(t *testing.T) {
 		builder, capture, node := newProposal(t)
-		randExpr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "rand", nil)
-		require.NoError(t, err)
-		cmp, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*pb.Expr{randExpr, makePlan2Float64ConstExprWithType(0)})
-		require.NoError(t, err)
+		randExpr := mustBindFunction(t, ctx.GetContext(), "rand", nil)
+		cmp := mustBindFunction(t, ctx.GetContext(), ">", []*pb.Expr{randExpr, makePlan2Float64ConstExprWithType(0)})
 		node.FilterList = append(node.FilterList, cmp)
 		capture.publish(builder, 0)
 		require.Len(t, node.FilterList, 3)

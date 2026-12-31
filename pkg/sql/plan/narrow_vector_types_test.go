@@ -51,8 +51,7 @@ func TestBuildNotNullColumnValLowPrecisionFloats(t *testing.T) {
 	}
 	for _, typ := range []string{"FLOAT", "BF16", "FLOAT16", "FLOAT8", "FLOAT4"} {
 		sql := "ALTER TABLE t1 ADD COLUMN lp " + typ + " NOT NULL, ALGORITHM=COPY"
-		logicPlan, err := buildSingleStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
-		require.NoError(t, err, sql)
+		logicPlan := mustBuildAndCopy(t, newTestOptimizer(t), sql)
 		alter := logicPlan.GetDdl().GetAlterTable()
 		require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType, sql)
 		selectParts := strings.SplitN(alter.InsertTmpDataSql, " SELECT ", 2)

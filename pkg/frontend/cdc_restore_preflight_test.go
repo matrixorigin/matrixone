@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -102,8 +101,8 @@ func TestHistoricalCDCAccountRestorePreflight(t *testing.T) {
 }
 
 func TestClusterRestoreRejectsLegacyCDCBeforeAccountSideEffects(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	bh := newBackgroundExecTest()
 	const ts = int64(123)

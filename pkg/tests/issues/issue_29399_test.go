@@ -41,20 +41,19 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 			cn, err := c.GetCNService(0)
 			require.NoError(t, err)
 			open := func(user string) *sql.DB {
-				db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
-				require.NoError(t, err)
+				db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 				t.Cleanup(func() { require.NoError(t, db.Close()) })
 				return db
 			}
 			sys := open("dump")
 			const account = "issue_29399_owner_scope"
-			execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
+			testutils.RequireExec(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
 			// Register before tenant pools, so LIFO closes them before account DROP.
 			t.Cleanup(func() {
 				statement := "drop account if exists " + account
 				cleanup, cancel := context.WithTimeout(context.Background(), testutils.SQLCleanupTimeout(statement))
 				defer cancel()
-				execSQLRequire(t, cleanup, sys, statement)
+				testutils.RequireExec(t, cleanup, sys, statement)
 				verify, stop := context.WithTimeout(context.Background(), 30*time.Second)
 				defer stop()
 				var remaining int
@@ -83,11 +82,11 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 				"grant select on table *.* to builder",
 				"create pitr issue_29399_owner_scope_p for account range 1 'h'",
 			} {
-				execSQLRequire(t, ctx, admin, stmt)
+				testutils.RequireExec(t, ctx, admin, stmt)
 			}
 			creator := open(account + "#db_creator#builder")
-			execSQLRequire(t, ctx, creator, "create database app")
-			execSQLRequire(t, ctx, creator, "create table app.owned(id int)")
+			testutils.RequireExec(t, ctx, creator, "create database app")
+			testutils.RequireExec(t, ctx, creator, "create table app.owned(id int)")
 			for _, stmt := range []string{
 				"create table app.t(id int)", "insert into app.t values (1)",
 				"insert into app.owned values (3)",
@@ -97,11 +96,11 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 				"grant connect on account * to external_owner", "grant create table, create view on database role_owned to external_owner",
 				"grant select on table *.* to external_owner",
 			} {
-				execSQLRequire(t, ctx, admin, stmt)
+				testutils.RequireExec(t, ctx, admin, stmt)
 			}
-			execSQLRequire(t, ctx, creator, "create external table recreated.ext(id int) infile{'filepath'='/tmp/issue29399-unused.csv','format'='csv'} fields terminated by ','")
+			testutils.RequireExec(t, ctx, creator, "create external table recreated.ext(id int) infile{'filepath'='/tmp/issue29399-unused.csv','format'='csv'} fields terminated by ','")
 			externalOwner := open(account + "#admin#external_owner")
-			execSQLRequire(t, ctx, externalOwner, "create external table role_owned.ext(id int) infile{'filepath'='/tmp/issue29399-unused.csv','format'='csv'} fields terminated by ','")
+			testutils.RequireExec(t, ctx, externalOwner, "create external table role_owned.ext(id int) infile{'filepath'='/tmp/issue29399-unused.csv','format'='csv'} fields terminated by ','")
 			// The stored MATCH views become unservable only after their index is
 			// removed. They must be skipped without pinning their deleted principals.
 			for _, stmt := range []string{
@@ -110,20 +109,20 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 				"insert into recreated.docs values (1, 'apple banana'), (2, 'apple cherry'), (3, 'banana cherry')",
 				"create fulltext index ft_body on recreated.docs(body)",
 			} {
-				execSQLRequire(t, ctx, admin, stmt)
+				testutils.RequireExec(t, ctx, admin, stmt)
 			}
 			for _, db := range []*sql.DB{creator, externalOwner} {
-				execSQLRequire(t, ctx, db, "set experimental_fulltext_index=1")
-				execSQLRequire(t, ctx, db, "set ft_relevancy_algorithm='TF-IDF'")
+				testutils.RequireExec(t, ctx, db, "set experimental_fulltext_index=1")
+				testutils.RequireExec(t, ctx, db, "set ft_relevancy_algorithm='TF-IDF'")
 			}
-			execSQLRequire(t, ctx, creator, "create view recreated.v_ft as select id from recreated.docs where match(body) against('apple')")
-			execSQLRequire(t, ctx, externalOwner, "create view role_owned.v_ft as select id from recreated.docs where match(body) against('apple')")
-			execSQLRequire(t, ctx, creator, "create view app.owned_view as select 3 as id")
+			testutils.RequireExec(t, ctx, creator, "create view recreated.v_ft as select id from recreated.docs where match(body) against('apple')")
+			testutils.RequireExec(t, ctx, externalOwner, "create view role_owned.v_ft as select id from recreated.docs where match(body) against('apple')")
+			testutils.RequireExec(t, ctx, creator, "create view app.owned_view as select 3 as id")
 			var matches int
 			require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from recreated.v_ft").Scan(&matches))
 			require.Equal(t, 2, matches)
-			execSQLRequire(t, ctx, admin, "drop index ft_body on recreated.docs")
-			execSQLRequire(t, ctx, admin, "create snapshot issue_29399_owner_scope_s for account")
+			testutils.RequireExec(t, ctx, admin, "drop index ft_body on recreated.docs")
+			testutils.RequireExec(t, ctx, admin, "create snapshot issue_29399_owner_scope_s for account")
 			// PITR accepts second-resolution timestamps. This delay crosses that
 			// public precision boundary; it does not schedule competing operations.
 			var slept int
@@ -135,8 +134,8 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 			var userCatalog, roleCatalog uint64
 			require.NoError(t, admin.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_user'").Scan(&userCatalog))
 			require.NoError(t, admin.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_role'").Scan(&roleCatalog))
-			execSQLRequire(t, ctx, admin, "drop user db_creator")
-			execSQLRequire(t, ctx, admin, "drop role external_owner")
+			testutils.RequireExec(t, ctx, admin, "drop user db_creator")
+			testutils.RequireExec(t, ctx, admin, "drop role external_owner")
 			// Each database isolates one missing principal of an external table:
 			// recreated has a missing creator; role_owned has a missing owner only.
 			for _, target := range []struct {
@@ -144,10 +143,10 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 				value    int
 			}{{"recreated", 7}, {"role_owned", 5}} {
 				database := target.database
-				execSQLRequire(t, ctx, admin, "drop table "+database+".ext")
-				execSQLRequire(t, ctx, admin, "create table "+database+".ext(id int)")
-				execSQLRequire(t, ctx, admin, "insert into "+database+".ext values(42)")
-				execSQLRequire(t, ctx, admin, "update "+database+".t set id=9")
+				testutils.RequireExec(t, ctx, admin, "drop table "+database+".ext")
+				testutils.RequireExec(t, ctx, admin, "create table "+database+".ext(id int)")
+				testutils.RequireExec(t, ctx, admin, "insert into "+database+".ext values(42)")
+				testutils.RequireExec(t, ctx, admin, "update "+database+".t set id=9")
 				var before uint64
 				identitySQL := "select rel_id from mo_catalog.mo_tables where reldatabase='" + database + "' and relname='ext'"
 				require.NoError(t, admin.QueryRowContext(ctx, identitySQL).Scan(&before))
@@ -166,8 +165,8 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 					require.NoError(t, admin.QueryRowContext(ctx, "select id from "+database+".t").Scan(&value))
 					require.Equal(t, 9, value)
 				}
-				execSQLRequire(t, ctx, admin, "drop view "+database+".v_ft")
-				execSQLRequire(t, ctx, admin, "create view "+database+".v_ft as select 42 as id")
+				testutils.RequireExec(t, ctx, admin, "drop view "+database+".v_ft")
+				testutils.RequireExec(t, ctx, admin, "create view "+database+".v_ft as select 42 as id")
 				viewIdentitySQL := "select rel_id, rel_createsql from mo_catalog.mo_tables where reldatabase='" + database + "' and relname='v_ft'"
 				var viewID uint64
 				var viewSQL string
@@ -176,7 +175,7 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 					"restore table " + database + ".v_ft {snapshot='issue_29399_owner_scope_s'}",
 					"restore database " + database + " table v_ft from pitr issue_29399_owner_scope_p '" + at + "'",
 				} {
-					execSQLRequire(t, ctx, admin, restore)
+					testutils.RequireExec(t, ctx, admin, restore)
 					var currentID uint64
 					var currentSQL string
 					var value int
@@ -190,8 +189,8 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 					"restore database " + database + " {snapshot='issue_29399_owner_scope_s'}",
 					"restore database " + database + " from pitr issue_29399_owner_scope_p '" + at + "'",
 				} {
-					execSQLRequire(t, ctx, admin, "update "+database+".t set id=9")
-					execSQLRequire(t, ctx, admin, restore)
+					testutils.RequireExec(t, ctx, admin, "update "+database+".t set id=9")
+					testutils.RequireExec(t, ctx, admin, restore)
 					var value, externalTables int
 					require.NoError(t, admin.QueryRowContext(ctx, "select id from "+database+".t").Scan(&value))
 					require.Equal(t, target.value, value)
@@ -209,8 +208,8 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 				"restore table app.t {snapshot='issue_29399_owner_scope_s'}",
 				"restore database app table t from pitr issue_29399_owner_scope_p '" + at + "'",
 			} {
-				execSQLRequire(t, ctx, admin, "update app.t set id=2")
-				execSQLRequire(t, ctx, admin, restore)
+				testutils.RequireExec(t, ctx, admin, "update app.t set id=2")
+				testutils.RequireExec(t, ctx, admin, restore)
 				var value int
 				require.NoError(t, admin.QueryRowContext(ctx, "select id from app.t").Scan(&value))
 				require.Equal(t, 1, value)
@@ -219,7 +218,7 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 				require.Equal(t, []uint64{id, owner, user}, []uint64{currentID, currentOwner, currentUser})
 			}
 			// Retaining the DB does not exempt a recreated table's own principal.
-			execSQLRequire(t, ctx, admin, "update app.owned set id=9")
+			testutils.RequireExec(t, ctx, admin, "update app.owned set id=9")
 			var beforeTable uint64
 			require.NoError(t, admin.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='app' and relname='owned'").Scan(&beforeTable))
 			for _, restore := range []string{
@@ -236,8 +235,8 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 				require.Equal(t, 9, value)
 			}
 			// A servable view still requires its historical creator before DROP.
-			execSQLRequire(t, ctx, admin, "drop view app.owned_view")
-			execSQLRequire(t, ctx, admin, "create view app.owned_view as select 42 as id")
+			testutils.RequireExec(t, ctx, admin, "drop view app.owned_view")
+			testutils.RequireExec(t, ctx, admin, "create view app.owned_view as select 42 as id")
 			var viewBefore uint64
 			const viewIDSQL = "select rel_id from mo_catalog.mo_tables where reldatabase='app' and relname='owned_view'"
 			require.NoError(t, admin.QueryRowContext(ctx, viewIDSQL).Scan(&viewBefore))
@@ -255,14 +254,14 @@ func TestIssue29399TableRestoreRetainsDatabaseOwnership(t *testing.T) {
 				require.Equal(t, 42, value)
 			}
 			// A genuinely missing database still needs its historical identities.
-			execSQLRequire(t, ctx, admin, "drop database app")
+			testutils.RequireExec(t, ctx, admin, "drop database app")
 			_, err = admin.ExecContext(ctx, "restore table app.t {snapshot='issue_29399_owner_scope_s'}")
 			require.ErrorContains(t, err, "creator no longer exists")
 			var databases int
 			require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_database where datname='app'").Scan(&databases))
 			require.Zero(t, databases)
-			execSQLRequire(t, ctx, admin, "drop database recreated")
-			execSQLRequire(t, ctx, admin, "restore table recreated.t {snapshot='issue_29399_owner_scope_s'}")
+			testutils.RequireExec(t, ctx, admin, "drop database recreated")
+			testutils.RequireExec(t, ctx, admin, "restore table recreated.t {snapshot='issue_29399_owner_scope_s'}")
 			var value int
 			require.NoError(t, admin.QueryRowContext(ctx, "select id from recreated.t").Scan(&value))
 			require.Equal(t, 7, value)
@@ -277,16 +276,14 @@ func TestIssue29399PartialRestoreSerializesPrivilegeRemoval(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 240*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		openDB := func(user string) *sql.DB {
-			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
 		sysDB := openDB("dump")
-		execSQLRequire(t, ctx, sysDB, "create account issue_29399_race admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sysDB, "create account issue_29399_race admin_name 'admin' identified by '111'")
 		defer execSQLMaybe(t, context.Background(), sysDB, "drop account if exists issue_29399_race")
 		admin := openDB("issue_29399_race#admin#accountadmin")
 		for _, statement := range []string{
@@ -295,7 +292,7 @@ func TestIssue29399PartialRestoreSerializesPrivilegeRemoval(t *testing.T) {
 			"create pitr issue_29399_race_pitr for account range 1 'h'",
 			"create snapshot issue_29399_race_snapshot for account issue_29399_race",
 		} {
-			execSQLRequire(t, ctx, admin, statement)
+			testutils.RequireExec(t, ctx, admin, statement)
 		}
 		defer execSQLMaybe(t, context.Background(), admin, "drop pitr if exists issue_29399_race_pitr")
 		defer execSQLMaybe(t, context.Background(), admin, "drop snapshot if exists issue_29399_race_snapshot")
@@ -317,11 +314,11 @@ func TestIssue29399PartialRestoreSerializesPrivilegeRemoval(t *testing.T) {
 		} {
 			for _, mutation := range []string{"revoke select on table app.t from reader", "drop role reader"} {
 				t.Run(statement+"/"+mutation, func(t *testing.T) {
-					execSQLRequire(t, ctx, admin, "create role if not exists reader")
-					execSQLRequire(t, ctx, admin, "drop table app.t")
-					execSQLRequire(t, ctx, admin, "create table app.t(id int)")
-					execSQLRequire(t, ctx, admin, "insert into app.t values (2)")
-					execSQLRequire(t, ctx, admin, "grant select on table app.t to reader")
+					testutils.RequireExec(t, ctx, admin, "create role if not exists reader")
+					testutils.RequireExec(t, ctx, admin, "drop table app.t")
+					testutils.RequireExec(t, ctx, admin, "create table app.t(id int)")
+					testutils.RequireExec(t, ctx, admin, "insert into app.t values (2)")
+					testutils.RequireExec(t, ctx, admin, "grant select on table app.t to reader")
 					// Private restore/removal transactions must retain their locking
 					// contract even when ordinary transactions are optimistic SI.
 					restoreMode := setIssue27718TxnConfig([]embed.ServiceOperator{cn}, pbtxn.TxnMode_Optimistic, pbtxn.TxnIsolation_SI)
@@ -390,13 +387,11 @@ func TestIssue29399AccountRestoreRollsBackInvalidPrivileges(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		openDB := func(t *testing.T, user string) *sql.DB {
 			t.Helper()
-			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, port))
 			return db
 		}
 		closeDB := func(t *testing.T, db *sql.DB) {
@@ -453,20 +448,20 @@ func TestIssue29399AccountRestoreRollsBackInvalidPrivileges(t *testing.T) {
 		}()
 		admins := make(map[string]*sql.DB)
 		for i, name := range []string{source, target} {
-			execSQLRequire(t, ctx, sysDB, "create account "+name+" admin_name 'admin' identified by '111'")
+			testutils.RequireExec(t, ctx, sysDB, "create account "+name+" admin_name 'admin' identified by '111'")
 			admin := openDB(t, name+"#admin#accountadmin")
 			defer closeDB(t, admin)
 			admins[name] = admin
-			execSQLRequire(t, ctx, admin, "create database app")
-			execSQLRequire(t, ctx, admin, "create table app.t(id int primary key)")
-			execSQLRequire(t, ctx, admin, fmt.Sprintf("insert into app.t values (%d)", i+1))
-			execSQLRequire(t, ctx, admin, "create role reader")
-			execSQLRequire(t, ctx, admin, "create user u1 identified by '111' default role reader")
-			execSQLRequire(t, ctx, admin, "grant connect on account * to reader")
-			execSQLRequire(t, ctx, admin, "grant select on table app.t to reader")
-			execSQLRequire(t, ctx, admin, "grant reader to u1")
+			testutils.RequireExec(t, ctx, admin, "create database app")
+			testutils.RequireExec(t, ctx, admin, "create table app.t(id int primary key)")
+			testutils.RequireExec(t, ctx, admin, fmt.Sprintf("insert into app.t values (%d)", i+1))
+			testutils.RequireExec(t, ctx, admin, "create role reader")
+			testutils.RequireExec(t, ctx, admin, "create user u1 identified by '111' default role reader")
+			testutils.RequireExec(t, ctx, admin, "grant connect on account * to reader")
+			testutils.RequireExec(t, ctx, admin, "grant select on table app.t to reader")
+			testutils.RequireExec(t, ctx, admin, "grant reader to u1")
 		}
-		execSQLRequire(t, ctx, sysDB, "create snapshot "+goodSnapshot+" for account "+source)
+		testutils.RequireExec(t, ctx, sysDB, "create snapshot "+goodSnapshot+" for account "+source)
 
 		// Client SQL cannot edit system catalogs. Use the scoped internal executor
 		// only to manufacture a corrupt snapshot; the restore uses the real SQL path.
@@ -487,9 +482,9 @@ func TestIssue29399AccountRestoreRollsBackInvalidPrivileges(t *testing.T) {
 			require.Equal(t, level, got)
 		}
 		setLevel("invalid")
-		execSQLRequire(t, ctx, sysDB, "create snapshot "+badSnapshot+" for account "+source)
+		testutils.RequireExec(t, ctx, sysDB, "create snapshot "+badSnapshot+" for account "+source)
 		setLevel("d.t")
-		execSQLRequire(t, ctx, admins[source], "update app.t set id = 99")
+		testutils.RequireExec(t, ctx, admins[source], "update app.t set id = 99")
 
 		for _, destination := range []string{target, source} {
 			t.Run(destination, func(t *testing.T) {
@@ -525,7 +520,7 @@ func TestIssue29399AccountRestoreRollsBackInvalidPrivileges(t *testing.T) {
 				_, err = reader.ExecContext(ctx, "delete from app.t")
 				require.ErrorContains(t, err, "do not have privilege")
 
-				execSQLRequire(t, ctx, sysDB, restoreSQL(goodSnapshot))
+				testutils.RequireExec(t, ctx, sysDB, restoreSQL(goodSnapshot))
 				freshReader := openDB(t, destination+"#u1#reader")
 				defer closeDB(t, freshReader)
 				require.NoError(t, freshReader.QueryRowContext(ctx, "select id from app.t").Scan(&afterValue))
@@ -542,11 +537,9 @@ func TestIssue29399AccountPITRRebindsPrivileges(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		sysDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		sysDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer sysDB.Close()
 
 		const (
@@ -555,7 +548,7 @@ func TestIssue29399AccountPITRRebindsPrivileges(t *testing.T) {
 			databaseName = "issue_29399_pitr_db"
 		)
 		execSQLMaybe(t, ctx, sysDB, "drop account if exists `"+accountName+"`")
-		execSQLRequire(t, ctx, sysDB,
+		testutils.RequireExec(t, ctx, sysDB,
 			"create account `"+accountName+"` admin_name 'admin' identified by '111'")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -563,29 +556,28 @@ func TestIssue29399AccountPITRRebindsPrivileges(t *testing.T) {
 			execSQLMaybe(t, cleanupCtx, sysDB, "drop account if exists `"+accountName+"`")
 		}()
 
-		adminDB, err := sql.Open("mysql", fmt.Sprintf(
+		adminDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#admin#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port,
 		))
-		require.NoError(t, err)
 		defer adminDB.Close()
-		execSQLRequire(t, ctx, adminDB, "create pitr "+pitrName+" for account range 1 'h'")
+		testutils.RequireExec(t, ctx, adminDB, "create pitr "+pitrName+" for account range 1 'h'")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, adminDB, "drop pitr if exists "+pitrName)
 		}()
 
-		execSQLRequire(t, ctx, adminDB, "create database `"+databaseName+"`")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "create database `"+databaseName+"`")
+		testutils.RequireExec(t, ctx, adminDB,
 			"create table `"+databaseName+"`.orders (id int primary key)")
-		execSQLRequire(t, ctx, adminDB, "insert into `"+databaseName+"`.orders values (1)")
-		execSQLRequire(t, ctx, adminDB, "create role pitr_reader")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "insert into `"+databaseName+"`.orders values (1)")
+		testutils.RequireExec(t, ctx, adminDB, "create role pitr_reader")
+		testutils.RequireExec(t, ctx, adminDB,
 			"create user pitr_user identified by '111' default role pitr_reader")
-		execSQLRequire(t, ctx, adminDB, "grant connect on account * to pitr_reader")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "grant connect on account * to pitr_reader")
+		testutils.RequireExec(t, ctx, adminDB,
 			"grant select on table `"+databaseName+"`.orders to pitr_reader")
-		execSQLRequire(t, ctx, adminDB, "grant pitr_reader to pitr_user")
+		testutils.RequireExec(t, ctx, adminDB, "grant pitr_reader to pitr_user")
 
 		// PITR timestamps have second precision. Waiting through one server-side
 		// second makes the chosen timestamp strictly newer than all setup commits;
@@ -600,9 +592,9 @@ func TestIssue29399AccountPITRRebindsPrivileges(t *testing.T) {
 		require.NoError(t, adminDB.QueryRowContext(ctx,
 			"select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s')").Scan(&restoreAt))
 
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"revoke select on table `"+databaseName+"`.orders from pitr_reader")
-		_, err = adminDB.ExecContext(ctx, "restore from pitr "+pitrName+" '2000-01-01 00:00:00'")
+		_, err := adminDB.ExecContext(ctx, "restore from pitr "+pitrName+" '2000-01-01 00:00:00'")
 		require.ErrorContains(t, err, "outside PITR valid window (")
 		var grantCount, rowCount int
 		require.NoError(t, adminDB.QueryRowContext(ctx,
@@ -612,7 +604,7 @@ func TestIssue29399AccountPITRRebindsPrivileges(t *testing.T) {
 		require.NoError(t, adminDB.QueryRowContext(ctx,
 			"select count(*) from `"+databaseName+"`.orders").Scan(&rowCount))
 		require.Equal(t, 1, rowCount)
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"restore from pitr "+pitrName+" '"+restoreAt+"'")
 
 		var restoredLogicalID, restoredPrivilegeID uint64
@@ -627,12 +619,10 @@ func TestIssue29399AccountPITRRebindsPrivileges(t *testing.T) {
 		require.Equal(t, restoredLogicalID, restoredPrivilegeID)
 
 		// Keep the reader on another CN to cover remote revocation and restore.
-		readerCN, err := c.GetCNService(1)
-		require.NoError(t, err)
-		readerDB, err := sql.Open("mysql", fmt.Sprintf(
+		readerCN := testutils.RequireCN(t, c, 1)
+		readerDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#pitr_user#pitr_reader:111@tcp(127.0.0.1:%d)/", accountName, readerCN.GetServiceConfig().CN.Frontend.Port,
 		))
-		require.NoError(t, err)
 		defer readerDB.Close()
 		// A commit on CN0 does not order the next statement in CN1's existing
 		// session. Fence catalog visibility without clearing its warm cache or
@@ -652,24 +642,22 @@ func TestIssue29399AccountPITRRebindsPrivileges(t *testing.T) {
 
 		// Binary prepared execution must reauthorize on the same connection,
 		// including after catalog recreation. Preparing is not a durable grant.
-		reader, err := readerDB.Conn(ctx)
-		require.NoError(t, err)
+		reader := testutils.RequireConn(t, ctx, readerDB)
 		defer reader.Close()
-		execSQLRequire(t, ctx, adminDB, "grant delete on table `"+databaseName+"`.orders to pitr_reader")
+		testutils.RequireExec(t, ctx, adminDB, "grant delete on table `"+databaseName+"`.orders to pitr_reader")
 		waitReader()
-		prepared, err := reader.PrepareContext(ctx, "delete from `"+databaseName+"`.orders where id = ?")
-		require.NoError(t, err)
+		prepared := testutils.RequirePrepare(t, ctx, reader, "delete from `"+databaseName+"`.orders where id = ?")
 		defer prepared.Close()
 		_, err = prepared.ExecContext(ctx, -1)
 		require.NoError(t, err)
-		execSQLRequire(t, ctx, adminDB, "revoke delete on table `"+databaseName+"`.orders from pitr_reader")
+		testutils.RequireExec(t, ctx, adminDB, "revoke delete on table `"+databaseName+"`.orders from pitr_reader")
 		waitReader()
 		_, err = prepared.ExecContext(ctx, -1)
 		require.ErrorContains(t, err, "do not have privilege")
 
 		for _, scope := range []string{"database `" + databaseName + "` table orders", "database `" + databaseName + "`"} {
 			for range 2 {
-				execSQLRequire(t, ctx, adminDB, "restore "+scope+" from pitr "+pitrName+" '"+restoreAt+"'")
+				testutils.RequireExec(t, ctx, adminDB, "restore "+scope+" from pitr "+pitrName+" '"+restoreAt+"'")
 				waitReader()
 				_, err = prepared.ExecContext(ctx, -1)
 				require.ErrorContains(t, err, "do not have privilege", "partial PITR resurrected a revoked grant")
@@ -677,11 +665,11 @@ func TestIssue29399AccountPITRRebindsPrivileges(t *testing.T) {
 				require.Equal(t, 1, count)
 			}
 		}
-		execSQLRequire(t, ctx, adminDB, "grant delete on table `"+databaseName+"`.orders to pitr_reader")
+		testutils.RequireExec(t, ctx, adminDB, "grant delete on table `"+databaseName+"`.orders to pitr_reader")
 		waitReader()
 		_, err = prepared.ExecContext(ctx, -1)
 		require.NoError(t, err)
-		execSQLRequire(t, ctx, adminDB, "restore from pitr "+pitrName+" '"+restoreAt+"'")
+		testutils.RequireExec(t, ctx, adminDB, "restore from pitr "+pitrName+" '"+restoreAt+"'")
 		waitReader()
 		_, err = prepared.ExecContext(ctx, -1)
 		require.ErrorContains(t, err, "do not have privilege", "account PITR left a stale prepared privilege")
@@ -698,14 +686,13 @@ func TestIssue29399PartialRestorePrincipalIdentity(t *testing.T) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
 		open := func(user string) *sql.DB {
-			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
 		sys := open("dump")
 		const account = "issue_29399_identity"
-		execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
 		admin := open(account + "#admin#accountadmin")
 		defer func() {
 			clean, stop := context.WithTimeout(context.Background(), 30*time.Second)
@@ -723,14 +710,14 @@ func TestIssue29399PartialRestorePrincipalIdentity(t *testing.T) {
 			"grant create table on database * to maker",
 			"create pitr issue_29399_identity_p for account range 1 'h'",
 		} {
-			execSQLRequire(t, ctx, admin, q)
+			testutils.RequireExec(t, ctx, admin, q)
 		}
 		builder := open(account + "#builder#maker")
 		for _, q := range []string{"create database app", "create table app.t(id int)", "create table app.disposable(id int)"} {
-			execSQLRequire(t, ctx, builder, q)
+			testutils.RequireExec(t, ctx, builder, q)
 		}
-		execSQLRequire(t, ctx, admin, "insert into app.t values(1)")
-		execSQLRequire(t, ctx, admin, "create snapshot issue_29399_identity_s for account")
+		testutils.RequireExec(t, ctx, admin, "insert into app.t values(1)")
+		testutils.RequireExec(t, ctx, admin, "create snapshot issue_29399_identity_s for account")
 		var slept int
 		require.NoError(t, admin.QueryRowContext(ctx, "select sleep(1)").Scan(&slept))
 		var at string
@@ -744,8 +731,8 @@ func TestIssue29399PartialRestorePrincipalIdentity(t *testing.T) {
 		var originalRole, originalUser uint64
 		require.NoError(t, admin.QueryRowContext(ctx, "select role_id from mo_catalog.mo_role where role_name='maker'").Scan(&originalRole))
 		require.NoError(t, admin.QueryRowContext(ctx, "select user_id from mo_catalog.mo_user where user_name='builder'").Scan(&originalUser))
-		execSQLRequire(t, ctx, admin, statements[0]) // unchanged-name control
-		execSQLRequire(t, ctx, admin, "alter role maker rename to maker2")
+		testutils.RequireExec(t, ctx, admin, statements[0]) // unchanged-name control
+		testutils.RequireExec(t, ctx, admin, "alter role maker rename to maker2")
 		checkOwner := func() {
 			var value int
 			var user, owner uint64
@@ -755,25 +742,25 @@ func TestIssue29399PartialRestorePrincipalIdentity(t *testing.T) {
 			require.Equal(t, []uint64{originalUser, originalRole}, []uint64{user, owner})
 		}
 		for _, statement := range statements {
-			execSQLRequire(t, ctx, admin, "update app.t set id=9")
-			execSQLRequire(t, ctx, admin, statement)
+			testutils.RequireExec(t, ctx, admin, "update app.t set id=9")
+			testutils.RequireExec(t, ctx, admin, statement)
 			checkOwner()
 		}
 		for _, q := range []string{"create role maker", "create user newcomer identified by '111' default role maker", "grant maker to newcomer", "grant connect on account * to maker"} {
-			execSQLRequire(t, ctx, admin, q)
+			testutils.RequireExec(t, ctx, admin, q)
 		}
 		newcomer := open(account + "#newcomer#maker")
 		for _, statement := range statements {
 			_, err := newcomer.ExecContext(ctx, "drop table app.t")
 			require.Error(t, err)
-			execSQLRequire(t, ctx, admin, "update app.t set id=9")
-			execSQLRequire(t, ctx, admin, statement)
+			testutils.RequireExec(t, ctx, admin, "update app.t set id=9")
+			testutils.RequireExec(t, ctx, admin, statement)
 			checkOwner()
 			_, err = newcomer.ExecContext(ctx, "drop table app.t")
 			require.Error(t, err, "vacated name must not acquire ownership")
 		}
 		renamedOwner := open(account + "#builder#maker2")
-		execSQLRequire(t, ctx, renamedOwner, "drop table app.disposable")
+		testutils.RequireExec(t, ctx, renamedOwner, "drop table app.disposable")
 		checkRejected := func(statement, message string) {
 			var before, after uint64
 			var value int
@@ -789,22 +776,22 @@ func TestIssue29399PartialRestorePrincipalIdentity(t *testing.T) {
 		if testing.Short() {
 			rejectedStatements = statements[:1]
 		}
-		execSQLRequire(t, ctx, admin, "update app.t set id=9")
-		execSQLRequire(t, ctx, admin, "drop role maker2")
+		testutils.RequireExec(t, ctx, admin, "update app.t set id=9")
+		testutils.RequireExec(t, ctx, admin, "drop role maker2")
 		for _, statement := range rejectedStatements {
 			checkRejected(statement, "owner role no longer exists")
 		}
-		execSQLRequire(t, ctx, admin, "drop user builder")
-		execSQLRequire(t, ctx, admin, "create user builder identified by '111'")
+		testutils.RequireExec(t, ctx, admin, "drop user builder")
+		testutils.RequireExec(t, ctx, admin, "create user builder identified by '111'")
 		for _, statement := range rejectedStatements {
 			checkRejected(statement, "creator no longer exists")
 		}
 
 		if !testing.Short() {
 			// A full rollback changes the catalog generation and really reuses ID 3.
-			execSQLRequire(t, ctx, admin, "restore account "+account+" {snapshot='issue_29399_identity_floor'}")
+			testutils.RequireExec(t, ctx, admin, "restore account "+account+" {snapshot='issue_29399_identity_floor'}")
 			for _, q := range []string{"create role replacement", "create user replacement_user identified by '111' default role replacement", "grant replacement to replacement_user", "grant connect on account * to replacement", "create database app", "create table app.t(id int)", "insert into app.t values(9)"} {
-				execSQLRequire(t, ctx, admin, q)
+				testutils.RequireExec(t, ctx, admin, q)
 			}
 			var reusedRole, reusedUser uint64
 			require.NoError(t, admin.QueryRowContext(ctx, "select role_id from mo_catalog.mo_role where role_name='replacement'").Scan(&reusedRole))
@@ -824,17 +811,15 @@ func TestIssue29399PartialRestorePinsPrincipals(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		open := func(user string) *sql.DB {
-			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
 		sys := open("dump")
 		const account = "issue_29399_principal_pins"
-		execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
 		admin := open(account + "#admin#accountadmin")
 		defer func() {
 			clean, stop := context.WithTimeout(context.Background(), 30*time.Second)
@@ -843,19 +828,19 @@ func TestIssue29399PartialRestorePinsPrincipals(t *testing.T) {
 			execSQLMaybe(t, clean, admin, "drop pitr if exists issue_29399_pins_p")
 			execSQLMaybe(t, clean, sys, "drop account if exists "+account)
 		}()
-		execSQLRequire(t, ctx, admin, "create database app")
-		execSQLRequire(t, ctx, admin, "create pitr issue_29399_pins_p for account range 1 'h'")
+		testutils.RequireExec(t, ctx, admin, "create database app")
+		testutils.RequireExec(t, ctx, admin, "create pitr issue_29399_pins_p for account range 1 'h'")
 		for i := 0; i < 2; i++ {
 			role, user := fmt.Sprintf("pin_role_%d", i), fmt.Sprintf("pin_user_%d", i)
 			for _, q := range []string{"create role " + role, "create user " + user + " identified by '111' default role " + role,
 				"grant " + role + " to " + user, "grant connect on account * to " + role, "grant create table on database app to " + role} {
-				execSQLRequire(t, ctx, admin, q)
+				testutils.RequireExec(t, ctx, admin, q)
 			}
 			creator := open(account + "#" + user + "#" + role)
-			execSQLRequire(t, ctx, creator, fmt.Sprintf("create table app.t%d(id int)", i))
-			execSQLRequire(t, ctx, admin, fmt.Sprintf("insert into app.t%d values(1)", i))
+			testutils.RequireExec(t, ctx, creator, fmt.Sprintf("create table app.t%d(id int)", i))
+			testutils.RequireExec(t, ctx, admin, fmt.Sprintf("insert into app.t%d values(1)", i))
 		}
-		execSQLRequire(t, ctx, admin, "create snapshot issue_29399_pins_s for account")
+		testutils.RequireExec(t, ctx, admin, "create snapshot issue_29399_pins_s for account")
 		var slept int
 		require.NoError(t, admin.QueryRowContext(ctx, "select sleep(1)").Scan(&slept))
 		var at string
@@ -868,9 +853,9 @@ func TestIssue29399PartialRestorePinsPrincipals(t *testing.T) {
 				// The current table belongs to admin, with no scoped grant for the
 				// historical owner. Only principal-row pins can block this deletion.
 				name := fmt.Sprintf("app.t%d", i)
-				execSQLRequire(t, ctx, admin, "drop table "+name)
-				execSQLRequire(t, ctx, admin, "create table "+name+"(id int)")
-				execSQLRequire(t, ctx, admin, "insert into "+name+" values(9)")
+				testutils.RequireExec(t, ctx, admin, "drop table "+name)
+				testutils.RequireExec(t, ctx, admin, "create table "+name+"(id int)")
+				testutils.RequireExec(t, ctx, admin, "insert into "+name+" values(9)")
 				var gateID uint64
 				require.NoError(t, admin.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='"+tc.catalog+"'").Scan(&gateID))
 				restoreMode := setIssue27718TxnConfig([]embed.ServiceOperator{cn}, pbtxn.TxnMode_Optimistic, pbtxn.TxnIsolation_SI)

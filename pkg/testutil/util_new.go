@@ -76,6 +76,15 @@ func NewProcess(t testing.TB, opts ...ProcOptions) *process.Process {
 	return newProcess(t, "", cfg)
 }
 
+// NewPlanProcess gives a planner test memory-backed storage. The process
+// borrows the services, so register their cleanup before the process cleanup.
+func NewPlanProcess(t testing.TB) *process.Process {
+	t.Helper()
+	fs := NewFS(nil)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	return NewProcess(t, WithFileService(fs))
+}
+
 func SetupAutoIncrService(sid string) {
 	autoIncrServiceMu.Lock()
 	defer autoIncrServiceMu.Unlock()

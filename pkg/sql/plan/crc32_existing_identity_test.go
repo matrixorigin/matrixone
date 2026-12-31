@@ -23,8 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,11 +33,10 @@ import (
 // function identity assertion separately checks that the fix uses CRC32's
 // existing signature; neither assertion can stand in for the other.
 func TestCRC32JSONTextWithExistingFunctionIdentity(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	legacy := legacyCRC32Expr()
-	fresh, err := BindFuncExprImplByPlanExpr(proc.Ctx, "crc32", []*Expr{DeepCopyExpr(legacy.GetF().Args[0])})
-	require.NoError(t, err)
+	fresh := mustBindFunction(t, proc.Ctx, "crc32", []*Expr{DeepCopyExpr(legacy.GetF().Args[0])})
 
 	input := batch.NewWithSize(1)
 	defer input.Clean(proc.Mp())
@@ -68,8 +67,7 @@ func TestCRC32JSONTextWithExistingFunctionIdentity(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(input.Vecs[0], nil, true, proc.Mp()))
 	input.SetRowCount(len(texts) + 1)
 
-	legacyExec, err := colexec.NewExpressionExecutor(proc, legacy)
-	require.NoError(t, err)
+	legacyExec := mustNewExecutor(t, proc, legacy)
 	defer legacyExec.Free()
 	legacyResult, err := legacyExec.Eval(proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
@@ -87,15 +85,13 @@ func TestCRC32JSONTextWithExistingFunctionIdentity(t *testing.T) {
 	rule := NewResetParamRefRule(proc.Ctx, []*Expr{DeepCopyExpr(legacy.GetF().Args[0])})
 	rebound, err := rule.ApplyExpr(legacyParam)
 	require.NoError(t, err)
-	reboundExec, err := colexec.NewExpressionExecutor(proc, rebound)
-	require.NoError(t, err)
+	reboundExec := mustNewExecutor(t, proc, rebound)
 	defer reboundExec.Free()
 	reboundResult, err := reboundExec.Eval(proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(3719146973), vector.GetFixedAtNoTypeCheck[uint64](reboundResult, 0))
 
-	freshExec, err := colexec.NewExpressionExecutor(proc, fresh)
-	require.NoError(t, err)
+	freshExec := mustNewExecutor(t, proc, fresh)
 	defer freshExec.Free()
 	result, err := freshExec.Eval(proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
@@ -114,11 +110,10 @@ func TestCRC32JSONTextWithExistingFunctionIdentity(t *testing.T) {
 // A partially selected expression must not read a malformed unselected row.
 // Reusing the executor after an error must also discard the prior batch state.
 func TestCRC32JSONTextSelectionAndExecutorReuse(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	arg := legacyCRC32Expr().GetF().Args[0]
-	bound, err := BindFuncExprImplByPlanExpr(proc.Ctx, "crc32", []*Expr{arg})
-	require.NoError(t, err)
+	bound := mustBindFunction(t, proc.Ctx, "crc32", []*Expr{arg})
 	input := batch.NewWithSize(1)
 	defer input.Clean(proc.Mp())
 	input.Vecs[0] = vector.NewVec(types.T_json.ToType(), proc.Mp())
@@ -134,8 +129,7 @@ func TestCRC32JSONTextSelectionAndExecutorReuse(t *testing.T) {
 	require.False(t, null)
 	originalType := stored[0]
 	stored[0] = 0xff
-	exec, err := colexec.NewExpressionExecutor(proc, bound)
-	require.NoError(t, err)
+	exec := mustNewExecutor(t, proc, bound)
 	defer exec.Free()
 	result, err := exec.Eval(proc, []*batch.Batch{input}, boolSelection([]bool{false, true}))
 	require.NoError(t, err)
@@ -154,11 +148,10 @@ func TestCRC32JSONTextSelectionAndExecutorReuse(t *testing.T) {
 // execution. The same initially unresolved marker must accept JSON, text,
 // binary bytes and SQL NULL without changing the cached expression.
 func TestCRC32UntypedPreparedRebindingPreservesDomains(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	marker := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_any)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
-	prepared, err := BindFuncExprImplByPlanExpr(proc.Ctx, "crc32", []*Expr{marker})
-	require.NoError(t, err)
+	prepared := mustBindFunction(t, proc.Ctx, "crc32", []*Expr{marker})
 	original, err := prepared.Marshal()
 	require.NoError(t, err)
 	jsonValue, err := types.ParseStringToByteJson(`{"t1":"a"}`)
@@ -187,8 +180,7 @@ func TestCRC32UntypedPreparedRebindingPreservesDomains(t *testing.T) {
 			input.Vecs[0] = vector.NewVec(tc.typ.ToType(), proc.Mp())
 			require.NoError(t, vector.AppendBytes(input.Vecs[0], tc.value, tc.isNull, proc.Mp()))
 			input.SetRowCount(1)
-			exec, err := colexec.NewExpressionExecutor(proc, bound)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, bound)
 			defer exec.Free()
 			result, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)

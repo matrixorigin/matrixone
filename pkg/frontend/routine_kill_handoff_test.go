@@ -23,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/stretchr/testify/require"
 )
@@ -180,8 +179,8 @@ func (p *blockingKillResponse) WriteResponse(context.Context, *Response) error {
 }
 
 func TestKillSessionCommandClosesAfterResponse(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	session := newTestSession(t, ctrl)
+
+	session := newTestSession(t)
 	parameters := &config.FrontendParameters{}
 	parameters.SetDefaultValues()
 	protocol := &blockingKillResponse{MysqlRrWr: session.GetResponser().MysqlRrWr(), entered: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{})}
@@ -241,8 +240,8 @@ func (p *immediateKillResponse) WriteResponse(context.Context, *Response) error 
 }
 
 func TestKillResetBeforeLifecycleAdmission(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	session := newTestSession(t, ctrl)
+
+	session := newTestSession(t)
 	parameters := &config.FrontendParameters{}
 	parameters.SetDefaultValues()
 	protocol := &immediateKillResponse{MysqlRrWr: session.GetResponser().MysqlRrWr(), written: make(chan struct{})}

@@ -14,48 +14,38 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestFunctionalIndexCascadeAndRename(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists functional_index_actions")
-		_, err = conn.ExecContext(ctx, "create database functional_index_actions")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "use functional_index_actions")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create database functional_index_actions")
+		testutils.RequireExec(t, ctx, conn, "use functional_index_actions")
 		t.Run("composite_primary_controls", func(t *testing.T) {
-			_, err := conn.ExecContext(ctx, "create table composite_parent(id int primary key)")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "insert into composite_parent values(4)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "create table composite_parent(id int primary key)")
+			testutils.RequireExec(t, ctx, conn, "insert into composite_parent values(4)")
 			for _, tc := range []struct{ name, extra string }{
 				{"ordinary_cp", "index ix(pid,id),foreign key(pid) references composite_parent(id) on update cascade"},
 				{"functional_cp", "index ix((pid+1),id)"},
 				{"functional_fk_cp", "index ix((pid+1),id),foreign key(pid) references composite_parent(id) on update cascade"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					_, err := conn.ExecContext(ctx, "create table "+tc.name+"(id int,pid int,primary key(id,pid),"+tc.extra+")")
-					require.NoError(t, err)
-					_, err = conn.ExecContext(ctx, "insert into "+tc.name+" values(40,4)")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "create table "+tc.name+"(id int,pid int,primary key(id,pid),"+tc.extra+")")
+					testutils.RequireExec(t, ctx, conn, "insert into "+tc.name+" values(40,4)")
 				})
 			}
 			for _, name := range []string{"ordinary_cluster", "functional_cluster"} {
@@ -64,10 +54,8 @@ func TestFunctionalIndexCascadeAndRename(t *testing.T) {
 					if name == "functional_cluster" {
 						index = "index ix((pid+1),id)"
 					}
-					_, err := conn.ExecContext(ctx, "create table "+name+"(id int,pid int,"+index+") cluster by(id,pid)")
-					require.NoError(t, err)
-					_, err = conn.ExecContext(ctx, "insert into "+name+" values(40,4)")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "create table "+name+"(id int,pid int,"+index+") cluster by(id,pid)")
+					testutils.RequireExec(t, ctx, conn, "insert into "+name+" values(40,4)")
 					var n int
 					require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from "+name+" where id=40 and pid=4").Scan(&n))
 					require.Equal(t, 1, n)
@@ -240,15 +228,12 @@ func TestFunctionalIndexCascadeAndRename(t *testing.T) {
 
 func TestFunctionalCompositeIndexLifecycle(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists functional_index_multi")
 		exec := func(s string) { t.Helper(); _, e := conn.ExecContext(ctx, s); require.NoErrorf(t, e, "%s", s) }
@@ -359,7 +344,7 @@ func TestFunctionalCompositeIndexLifecycle(t *testing.T) {
 		exec("alter table t drop index idup, add column tail int")
 		count("select count(*) from mo_catalog.mo_columns where att_database='functional_index_multi' and att_relname='t' and att_is_hidden=1 and attr_has_generated=1", 4)
 		count("select count(*) from t force index(il) where tenant=7 and lower(name)='abc'", 1)
-		_, err = conn.ExecContext(ctx, "alter table t add index bad ((lower(name)),(rand()))")
+		_, err := conn.ExecContext(ctx, "alter table t add index bad ((lower(name)),(rand()))")
 		require.Error(t, err)
 		count("select count(*) from mo_catalog.mo_columns where att_database='functional_index_multi' and att_relname='t' and att_is_hidden=1 and attr_has_generated=1", 4)
 		exec("create table failed_alter(id int primary key,a int,name varchar(40),index ix(a,(lower(name))))")
@@ -439,15 +424,12 @@ func TestFunctionalCompositeIndexLifecycle(t *testing.T) {
 
 func TestFunctionalIndexLifecycle(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists functional_index_lifecycle")
 		exec := func(s string) { t.Helper(); _, err := conn.ExecContext(ctx, s); require.NoErrorf(t, err, "%s", s) }
@@ -469,10 +451,9 @@ func TestFunctionalIndexLifecycle(t *testing.T) {
 		exec("rollback")
 		count("select count(*) from t force index(il) where lower(name)='abc'", 2)
 		func() {
-			stmt, err := conn.PrepareContext(ctx, "insert into t values (?,?)")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "insert into t values (?,?)")
 			defer func() { require.NoError(t, stmt.Close()) }()
-			_, err = stmt.ExecContext(ctx, 4, "ABC")
+			_, err := stmt.ExecContext(ctx, 4, "ABC")
 			require.NoError(t, err)
 		}()
 		exec("create index ip on t ((id+1))")
@@ -520,12 +501,11 @@ func TestFunctionalIndexLifecycle(t *testing.T) {
 			require.Contains(t, ddl, "lower('AbC')")
 			require.Contains(t, ddl, "lower('a''b')")
 			require.Contains(t, ddl, "lower(_utf8mb4 X'615c62')")
-			_, err := conn.ExecContext(ctx, "set sql_mode='STRICT_TRANS_TABLES'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set sql_mode='STRICT_TRANS_TABLES'")
 		})
 		var backing string
 		require.NoError(t, conn.QueryRowContext(ctx, "select attname from mo_catalog.mo_columns where att_database='functional_index_lifecycle' and att_relname='t' and attr_has_generated=1 order by attname limit 1").Scan(&backing))
-		_, err = conn.ExecContext(ctx, "insert into t(id,"+backing+") values(10,default)")
+		_, err := conn.ExecContext(ctx, "insert into t(id,"+backing+") values(10,default)")
 		require.Error(t, err)
 		_, err = conn.ExecContext(ctx, "update t set "+backing+"=default")
 		require.Error(t, err)

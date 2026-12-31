@@ -29,7 +29,7 @@ func TestOnDupArbitrationRestoresSourceOrder(t *testing.T) {
 		"select deptno,dname,loc from dept order by deptno",
 	} {
 		t.Run(source, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			statements, err := mysql.Parse(mock.CurrentContext().GetContext(), "insert into dept "+source+" on duplicate key update loc=values(loc)", 1)
 			require.NoError(t, err)
 			builder := NewQueryBuilder(planpb.Query_INSERT, mock.CurrentContext(), false, true)
@@ -75,8 +75,7 @@ func TestOnDupSourceOrderDoesNotChangeOtherInsertPaths(t *testing.T) {
 		"insert into constraint_test.t1(a,b) values (1,'x') on duplicate key update b=values(b)",
 	} {
 		t.Run(statement, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, statement)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, statement)
 			for _, n := range p.GetQuery().Nodes {
 				require.NotEqual(t, planpb.Node_WINDOW, n.NodeType)
 			}

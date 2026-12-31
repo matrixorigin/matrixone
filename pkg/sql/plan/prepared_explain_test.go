@@ -22,7 +22,7 @@ import (
 )
 
 func TestPrepareExplainSelectBuildsUnderlyingQuery(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name       string
 		sql        string
@@ -41,8 +41,7 @@ func TestPrepareExplainSelectBuildsUnderlyingQuery(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(mock, t, fmt.Sprintf("prepare pe from '%s'", test.sql))
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, fmt.Sprintf("prepare pe from '%s'", test.sql))
 
 			prepare := logicPlan.GetDcl().GetPrepare()
 			require.NotNil(t, prepare)

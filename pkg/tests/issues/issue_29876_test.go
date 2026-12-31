@@ -56,10 +56,8 @@ func cleanupIssue29876Resource(db *sql.DB, statement, verification string, args 
 
 func TestIssue29876CrossDatabaseCorrelation(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		exec := func(t *testing.T, q string) sql.Result {
@@ -139,8 +137,7 @@ func TestIssue29876CrossDatabaseCorrelation(t *testing.T) {
 		exec(t, "rollback")
 		assert.Equal(t, []int64{1, 2, 3}, queryInt64Rows(t, ctx, db, "select id from "+target+" order by id"))
 		// Reusing a prepared statement must re-evaluate changed staging data.
-		stmt, err := db.PrepareContext(ctx, "select id from "+target+" where "+qualified+" order by id")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, db, "select id from "+target+" where "+qualified+" order by id")
 		defer stmt.Close()
 		for _, id := range []int64{1, 2} {
 			exec(t, "delete from "+source)
@@ -168,7 +165,7 @@ func TestIssue29876CrossDatabaseCorrelation(t *testing.T) {
 
 		// This correlated scalar shape is unsupported; GROUP BY reuse must not
 		// hide the correlation and silently return the inner column instead.
-		_, err = db.ExecContext(ctx, "select (select "+target+".id from "+source+" group by "+source+".id) from "+target+" order by id")
+		_, err := db.ExecContext(ctx, "select (select "+target+".id from "+source+" group by "+source+".id) from "+target+" order by id")
 		require.ErrorContains(t, err, "wrapped correlated scalar projection cannot be safely decorrelated")
 
 		// Nullable equality must not turn NULL into a matching row.
@@ -205,8 +202,7 @@ func TestIssue29876CrossDatabaseCorrelation(t *testing.T) {
 				assert.NoError(t, cleanupIssue29876Resource(db, "drop publication if exists "+publication,
 					"select count(*) from mo_catalog.mo_pubs where account_id = 0 and pub_name = ?", publication))
 			})
-			sub, err := sql.Open("mysql", fmt.Sprintf("%s#admin#accountadmin:111@tcp(127.0.0.1:%d)/", account, cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			sub := testutils.OpenMySQL(t, fmt.Sprintf("%s#admin#accountadmin:111@tcp(127.0.0.1:%d)/", account, cn.GetServiceConfig().CN.Frontend.Port))
 			defer sub.Close()
 			sub.SetMaxOpenConns(1)
 			_, err = sub.ExecContext(ctx, "create database subscribed from sys publication "+publication)

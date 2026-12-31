@@ -33,7 +33,7 @@ func TestBranchComponentRejectsUnsafeOwnerBeforeCatalogAccess(t *testing.T) {
 	for _, meta := range []txn.TxnMeta{{Mode: txn.TxnMode_Pessimistic, Isolation: txn.TxnIsolation_SI}, {Mode: txn.TxnMode_Optimistic, Isolation: txn.TxnIsolation_RC}} {
 		t.Run(meta.Mode.String()+meta.Isolation.String(), func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			defer ses.Close()
 			owner := mock_frontend.NewMockTxnOperator(ctrl)
 			owner.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()

@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
@@ -31,7 +29,7 @@ import (
 // The script built-ins run whatever body they are given, so SQL text may not
 // call them; only the routine binder does, after resolving a revision.
 func TestScriptUdfBuiltinsAreNotCallableFromSQL(t *testing.T) {
-	mock := NewMockOptimizer(false, nil)
+	mock := NewMockOptimizer(nil)
 	for _, sql := range []string{
 		`select __mo_starlark_udf('{"definition_schema_version":1,"handler":"main","source":"def main(): return 1"}', cast(null as bigint))`,
 		`select __MO_STARLARK_UDF('{}', cast(null as bigint), 1)`,
@@ -42,8 +40,7 @@ func TestScriptUdfBuiltinsAreNotCallableFromSQL(t *testing.T) {
 		require.ErrorContains(t, err, "not supported", sql)
 	}
 	// The guard is by name; an ordinary built-in still binds.
-	_, err := runOneStmt(mock, t, `select jq('{"a":1}', '.a')`)
-	require.NoError(t, err)
+	mustPlan(t, mock, `select jq('{"a":1}', '.a')`)
 }
 
 // A script call binds as a routine call: the arguments are the call's, the
@@ -85,7 +82,7 @@ func TestPartitionExpressionRejectsUdf(t *testing.T) {
 
 	// A table created with one before keeps working: ADD PARTITION re-binds
 	// its stored definition.
-	ctx := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t,
+	ctx := &multiValueMockCompilerContext{MockCompilerContext: newTestCompiler(t, true), t: t,
 		resolved: make(map[string]int)}
 	tableDef := &plan.TableDef{
 		Name:      "pt",
@@ -100,9 +97,7 @@ func TestPartitionExpressionRejectsUdf(t *testing.T) {
 	require.Positive(t, ctx.resolved["sv"])
 
 	// The bound ADD PARTITION adds is a new definition: no UDF in it.
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"alter table pt add partition (partition p1 values less than (sv(20)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "alter table pt add partition (partition p1 values less than (sv(20)))")
 	defer stmt.Free()
 	clause := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionAddPartitionClause)
 	_, err = constructAddedPartitionDefs(ctx, tableDef, clause)
@@ -110,13 +105,11 @@ func TestPartitionExpressionRejectsUdf(t *testing.T) {
 
 	// LIKE, CLONE and TRUNCATE replay the stored definition: it binds.
 	hashed := "create table pt (a bigint) partition by hash(sv(a)) partitions 2"
-	replay := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t,
+	replay := &multiValueMockCompilerContext{MockCompilerContext: newTestCompiler(t, true), t: t,
 		resolved: make(map[string]int)}
 	replay.SetContext(WithPersistedDDLReplay(replay.GetContext(), tableDef, tableDef))
-	create, err := parsers.ParseOne(context.Background(), dialect.MYSQL, hashed, 1)
-	require.NoError(t, err)
+	create := mustParseStmt(t, context.Background(), hashed)
 	defer create.Free()
-	_, err = BuildPlan(replay, create, false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, replay, create)
 	require.Positive(t, replay.resolved["sv"])
 }

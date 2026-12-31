@@ -68,15 +68,14 @@ func TestSparseIndexMetadataMutationPathsFailClosed(t *testing.T) {
 	tests := []struct {
 		name     string
 		sql      string
-		dml      bool
 		nilFirst bool
 	}{
-		{name: "insert", sql: "insert into single_idx_t values (1, 100)", dml: true, nilFirst: true},
-		{name: "load", sql: "load data inline format='csv', data='1,100' into table single_idx_t fields terminated by ','", dml: true},
-		{name: "replace", sql: "replace into single_idx_t values (1, 100)", dml: true},
-		{name: "update", sql: "update single_idx_t set val = 100 where id = 1", dml: true, nilFirst: true},
-		{name: "delete", sql: "delete from single_idx_t where id = 1", dml: true},
-		{name: "select for update", sql: "select * from single_idx_t where val = 100 for update", dml: true, nilFirst: true},
+		{name: "insert", sql: "insert into single_idx_t values (1, 100)", nilFirst: true},
+		{name: "load", sql: "load data inline format='csv', data='1,100' into table single_idx_t fields terminated by ','"},
+		{name: "replace", sql: "replace into single_idx_t values (1, 100)"},
+		{name: "update", sql: "update single_idx_t set val = 100 where id = 1", nilFirst: true},
+		{name: "delete", sql: "delete from single_idx_t where id = 1"},
+		{name: "select for update", sql: "select * from single_idx_t where val = 100 for update", nilFirst: true},
 		{name: "alter table", sql: "alter table single_idx_t rename column val to val2", nilFirst: true},
 		{name: "rename table", sql: "rename table single_idx_t to single_idx_copy"},
 		{name: "truncate table", sql: "truncate table single_idx_t"},
@@ -89,7 +88,7 @@ func TestSparseIndexMetadataMutationPathsFailClosed(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(test.dml, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			tableDef := mock.ctxt.tables["single_idx_t"]
 			require.NotNil(t, tableDef)
 			require.NotEmpty(t, tableDef.Indexes)
@@ -138,7 +137,7 @@ func TestSparseIndexMetadataRelatedMutationTablesFailClosed(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			test.setup(mock)
 
 			_, err := runOneStmt(mock, t, test.sql)
@@ -177,7 +176,7 @@ func TestSparseIndexMetadataLegacyDMLTargetsFailClosed(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			tableDef := mock.ctxt.tables["emp"]
 			require.NotNil(t, tableDef)
 			require.NotEmpty(t, tableDef.Indexes)

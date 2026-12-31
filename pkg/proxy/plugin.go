@@ -105,6 +105,10 @@ func (r *pluginRouter) ConnectContext(
 	return r.Router.Connect(cn, handshakeResp, t)
 }
 
+func (r *pluginRouter) releaseRouteProbe(cn *CNServer) {
+	releaseRouterProbe(r.Router, cn)
+}
+
 func (r *pluginRouter) ConnectRouteSelectedContext(
 	ctx context.Context, cn *CNServer, handshakeResp *frontend.Packet, t *tunnel,
 ) (ServerConn, []byte, error) {

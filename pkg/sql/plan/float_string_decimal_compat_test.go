@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -59,8 +58,7 @@ func TestLegacyFloatAndDecimalPrecisionCatalogComposition(t *testing.T) {
 				require.True(t, proto.Equal(before, owned), "stored folded values must remain unchanged")
 			} else {
 				proc := compiler.GetProcess()
-				executor, err := colexec.NewExpressionExecutor(proc, tableDumpExpressions(owned)[0].expr)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, tableDumpExpressions(owned)[0].expr)
 				t.Cleanup(executor.Free)
 				input := batch.NewWithSize(2)
 				t.Cleanup(func() { input.Clean(proc.Mp()) })
@@ -140,16 +138,14 @@ func TestLegacyFloatAndIntegerDecimalCatalogComposition(t *testing.T) {
 			once := proto.Clone(owned)
 			migrate()
 			require.True(t, proto.Equal(once, owned))
-			_, err = AnalyzeTableDumpBindings(compiler, owned, nil)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, owned, nil)
 			require.True(t, proto.Equal(once, owned), "DUMP only normalizes independently rebound candidates")
 			col := tableDumpDDLColumn(t, owned, "g")
 			expr := col.Default.GetExpr()
 			if col.GeneratedCol != nil {
 				expr = col.GeneratedCol.Expr
 			}
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			defer exec.Free()
 			input := batch.NewWithSize(2)
 			defer input.Clean(proc.Mp())

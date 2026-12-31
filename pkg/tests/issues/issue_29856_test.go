@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -27,12 +26,12 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 func TestIssue29856KafkaJSONProjection(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
@@ -51,14 +50,11 @@ func TestIssue29856KafkaJSONProjection(t *testing.T) {
 		}
 
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, "drop database if exists issue_29856")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "drop database if exists issue_29856")
 		_, err = conn.ExecContext(ctx, "create database issue_29856")
 		require.NoError(t, err)
 		defer func() {
@@ -82,8 +78,7 @@ func TestIssue29856KafkaJSONProjection(t *testing.T) {
 				where __mo_read_start_id=-1 and __mo_read_size=1 and __mo_read_timeout=2`, projection, format)
 			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(values...))
 		}
-		_, err = conn.ExecContext(ctx, "set session sql_mode='STRICT_TRANS_TABLES'")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "set session sql_mode='STRICT_TRANS_TABLES'")
 		var eventID string
 		var delta, offset int64
 		read("*", "jsonl", &eventID, &delta)
@@ -101,8 +96,7 @@ func TestIssue29856KafkaJSONProjection(t *testing.T) {
 		read("__mo_message_id", "csv", &offset)
 		require.Equal(t, int64(0), offset)
 
-		_, err = conn.ExecContext(ctx, "set session sql_mode=''")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "set session sql_mode=''")
 		read("__mo_message_id", "jsonl", &offset)
 		require.Equal(t, int64(0), offset)
 		read("event_id", "jsonl", &eventID)

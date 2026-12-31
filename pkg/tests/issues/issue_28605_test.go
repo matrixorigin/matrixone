@@ -31,10 +31,8 @@ import (
 
 func TestCTASDivisionByZero(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		conn, err := db.Conn(ctx)
@@ -62,8 +60,7 @@ func TestCTASDivisionByZero(t *testing.T) {
 		defer func() {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			_, err := conn.ExecContext(cleanupCtx, "DROP DATABASE `"+name+"`")
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanupCtx, conn, "DROP DATABASE `"+name+"`")
 		}()
 		exec("USE `" + name + "`")
 		exec("CREATE TABLE src(id INT PRIMARY KEY,n INT,d INT)")

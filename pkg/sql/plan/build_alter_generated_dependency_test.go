@@ -169,16 +169,39 @@ func TestAlterCopyAffectedForeignKeyColumnsUsesFinalSourceTypes(t *testing.T) {
 func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 	for _, tc := range []struct {
 		name, clause, column, operand string
+		origin, baseName, expression  string
 		scale                         int32
 		rounds, affected, rebind      bool
 	}{
 		{name: "comment", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3},
+		{name: "quoted origin", origin: "`x`", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3, affected: true},
+		{name: "parenthesized unicode", baseName: "列", origin: "(列)", clause: "modify g bigint as ((列)) stored comment 'doc'", column: "g", operand: "列", scale: 3, affected: true},
+		{name: "mixed ASCII", expression: "coalesce(x, y)", clause: "modify x datetime(4)", column: "g", operand: "x", scale: 4, affected: true, rebind: true},
+		{name: "mixed Unicode", baseName: "列", expression: "coalesce(`列`, y)", origin: "coalesce(列, y)", clause: "modify 列 datetime(4)", column: "g", operand: "列", scale: 4, affected: true, rebind: true},
+		{name: "compound ASCII type change", expression: "coalesce(x, x)", clause: "modify x time(4)", column: "g", operand: "x", scale: 4, affected: true, rebind: true},
+		{name: "compound type change", baseName: "列", expression: "coalesce(`列`, `列`)", origin: "coalesce(列, 列)", clause: "modify 列 time(4)", column: "g", operand: "列", scale: 4, affected: true, rebind: true},
+		{name: "compound unicode", baseName: "列", expression: "coalesce(`列`, y)", origin: "coalesce(列, y)", clause: "modify g bigint as (coalesce(列, y)) stored comment 'doc'", column: "g", operand: "列", scale: 3, affected: true},
+		{name: "swapped operands", baseName: "列", expression: "coalesce(`列`, y)", origin: "coalesce(列, y)", clause: "modify g bigint as (coalesce(y, 列)) stored", column: "g", operand: "y", scale: 3, affected: true, rounds: true, rebind: true},
+		{name: "unicode origin", baseName: "列", origin: "列", clause: "modify g bigint as (列) stored comment 'doc'", column: "g", operand: "列", scale: 3, affected: true},
+		{name: "value keyword", baseName: "value", origin: "value", clause: "modify g bigint as (`value`) stored comment 'doc'", column: "g", operand: "value", scale: 3},
+		{name: "graph keyword", baseName: "graph", origin: "graph", clause: "modify g bigint as (`graph`) stored comment 'doc'", column: "g", operand: "graph", scale: 3},
 		{name: "rename and reorder", clause: "change g renamed bigint as (x) stored after id", column: "renamed", operand: "x", scale: 3},
+		{name: "unicode precision change", baseName: "列", origin: "列", clause: "modify 列 datetime(4)", column: "g", operand: "列", scale: 4, affected: true, rebind: true},
+		{name: "ASCII to time", clause: "modify x time(4)", column: "g", operand: "x", scale: 4, affected: true, rebind: true},
+		{name: "Unicode to time", baseName: "列", origin: "列", clause: "modify 列 time(4)", column: "g", operand: "列", scale: 4, affected: true, rebind: true},
 		{name: "operand type change", clause: "modify x datetime(4)", column: "g", operand: "x", scale: 4, affected: true, rebind: true},
 		{name: "new expression", clause: "modify g bigint as (y) stored", column: "g", operand: "y", scale: 3, rounds: true, affected: true, rebind: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key, x datetime(3), y datetime(3), g bigint as (x) stored, unique key (g))")
+			base := "x"
+			if tc.baseName != "" {
+				base = "`" + tc.baseName + "`"
+			}
+			ddl := fmt.Sprintf("create table check_t(id int primary key, %[1]s datetime(3), y datetime(3), g bigint as (%[1]s) stored, unique key (g))", base)
+			if tc.expression != "" {
+				ddl = strings.Replace(ddl, "as ("+base+")", "as ("+tc.expression+")", 1)
+			}
+			mock := newCheckAlterOptimizer(t, ddl)
 			source := mock.ctxt.tables["check_t"]
 			source.Name2ColIndex = make(map[string]int32, len(source.Cols))
 			for i, col := range source.Cols {
@@ -190,9 +213,11 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 			legacy, err := makePlan2CastExpr(t.Context(), strict.GetF().Args[0], strict.Typ)
 			require.NoError(t, err)
 			old.GeneratedCol.Expr = legacy
+			if tc.origin != "" {
+				old.GeneratedCol.OriginString = tc.origin
+			}
 
-			p, err := runOneStmt(mock, t, "alter table check_t algorithm=copy, "+tc.clause)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "alter table check_t algorithm=copy, "+tc.clause)
 			alter := p.GetDdl().GetAlterTable()
 			require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)
 			target := alter.CopyTableDef
@@ -211,8 +236,7 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 				require.Nil(t, entry.generated, "this case must exercise the internal CREATE's fallback binder")
 			}
 			mock.ctxt.SetContext(parent)
-			rebuilt, err := runOneStmt(mock, t, alter.CreateTmpTableSql)
-			require.NoError(t, err)
+			rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql)
 			cols := rebuilt.GetDdl().GetCreateTable().TableDef.Cols
 			expr := FindColumn(cols, tc.column).GeneratedCol.Expr
 			if tc.rounds {
@@ -221,7 +245,24 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 				require.True(t, isCastOverload(expr, 0))
 			}
 			input := expr.GetF().Args[0]
+			if strings.HasSuffix(tc.clause, " time(4)") {
+				require.Equal(t, int32(types.T_time), input.Typ.Id)
+			}
 			require.Equal(t, tc.scale, input.Typ.Scale)
+			if tc.expression != "" {
+				require.Equal(t, "coalesce", input.GetF().Func.ObjName)
+				if input.Typ.Id == int32(types.T_time) {
+					original := strict.GetF().Args[0]
+					require.Equal(t, int32(types.T_datetime), original.Typ.Id)
+					require.NotEqual(t, original.GetF().Func.Obj, input.GetF().Func.Obj)
+				}
+				if strings.HasPrefix(tc.name, "mixed ") {
+					aligned := input.GetF().Args[1]
+					require.Equal(t, int32(4), aligned.Typ.Scale)
+					require.Equal(t, "y", cols[aligned.GetF().Args[0].GetCol().ColPos].Name)
+				}
+				input = input.GetF().Args[0]
+			}
 			require.Equal(t, tc.operand, cols[input.GetCol().ColPos].Name)
 			require.Same(t, legacy, old.GeneratedCol.Expr)
 
@@ -484,7 +525,7 @@ func TestAlterCopyAffectedForeignKeyColumnsSkipsMetadataForNewStoredColumn(t *te
 func TestAlterForeignKeyValidationResolvesSelfReferencesLocally(t *testing.T) {
 	for _, selfMarker := range []uint64{0, 100} {
 		t.Run(fmt.Sprintf("self marker %d", selfMarker), func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			int32Type := planpb.Type{Id: int32(types.T_int32)}
 			int64Type := planpb.Type{Id: int32(types.T_int64)}
 			selfTable := func() *planpb.TableDef {
@@ -581,7 +622,7 @@ func TestAlterForeignKeyValidationResolvesExternalReferences(t *testing.T) {
 		} {
 			t.Run(operation+"/"+tc.name, func(t *testing.T) {
 				ctx := &alterForeignKeyResolveTestContext{
-					CompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+					CompilerContext: newTestCompiler(t, false),
 					tables:          map[uint64]*TableDef{200: child(tc.wantError)},
 				}
 				var err error
@@ -614,7 +655,7 @@ func TestAlterForeignKeyValidationRejectsScaleChangesOnEveryEndpoint(t *testing.
 
 	t.Run("outgoing composite child endpoint", func(t *testing.T) {
 		ctx := &alterForeignKeyResolveTestContext{
-			CompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			CompilerContext: newTestCompiler(t, false),
 			tables: map[uint64]*TableDef{
 				200: {Cols: []*planpb.ColDef{
 					{ColId: 10, Name: "parent_a", Typ: decimal(1)},
@@ -642,7 +683,7 @@ func TestAlterForeignKeyValidationRejectsScaleChangesOnEveryEndpoint(t *testing.
 
 	t.Run("outgoing varchar capacity widening remains legal", func(t *testing.T) {
 		ctx := &alterForeignKeyResolveTestContext{
-			CompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			CompilerContext: newTestCompiler(t, false),
 			tables: map[uint64]*TableDef{
 				200: {Cols: []*planpb.ColDef{{
 					ColId: 10, Name: "parent_key", Typ: planpb.Type{
@@ -673,7 +714,7 @@ func TestAlterForeignKeyValidationRejectsScaleChangesOnEveryEndpoint(t *testing.
 
 	t.Run("incoming parent endpoint", func(t *testing.T) {
 		ctx := &alterForeignKeyResolveTestContext{
-			CompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			CompilerContext: newTestCompiler(t, false),
 			tables: map[uint64]*TableDef{
 				200: {
 					Fkeys: []*planpb.ForeignKeyDef{{
@@ -711,7 +752,7 @@ func TestAlterForeignKeyValidationRejectsScaleChangesOnEveryEndpoint(t *testing.
 				}},
 				RefChildTbls: []uint64{selfMarker},
 			}
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			err := checkColumnForeignkeyConstraint(ctx, table, table.Cols[0], &planpb.ColDef{
 				ColId: 1, Name: "parent_a", Typ: decimal(0),
 			})
@@ -768,7 +809,7 @@ func registerAlterIndexVisibilityRows(t *testing.T, mock *MockOptimizer, base *p
 
 func newGeneratedIndexAlterMock(t *testing.T) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	configureMockGeneratedIndex(t, mock, true)
 	base := mock.ctxt.tables["t_on_update_gen"]
 	addAlterTestIndex(t, mock, base, "idx_val", "val", false)
@@ -777,33 +818,19 @@ func newGeneratedIndexAlterMock(t *testing.T) *MockOptimizer {
 }
 
 func TestAlterModifyRebuildsOnlyDirectAndGeneratedDependentIndexes(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "modify",
-			sql:  "alter table constraint_test.t_on_update_gen modify column val bigint",
-		},
-		{
-			name: "same-name change",
-			sql:  "alter table constraint_test.t_on_update_gen change column val val bigint",
-		},
-		{
-			name: "reorder then modify",
-			sql:  "alter table constraint_test.t_on_update_gen modify column val int after updated_at, modify column val bigint",
-		},
-		{
-			name: "rename unrelated then modify",
-			sql:  "alter table constraint_test.t_on_update_gen change column updated_at changed_at timestamp, modify column val bigint",
-		},
+	tests := []namedSQL{
+		{"modify", "alter table constraint_test.t_on_update_gen modify column val bigint"},
+		{"same-name change", "alter table constraint_test.t_on_update_gen change column val val bigint"},
+		{"reorder then modify",
+			"alter table constraint_test.t_on_update_gen modify column val int after updated_at, modify column val bigint"},
+		{"rename unrelated then modify",
+			"alter table constraint_test.t_on_update_gen change column updated_at changed_at timestamp, modify column val bigint"},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newGeneratedIndexAlterMock(t)
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, tc.sql)
 
 			alter := logicPlan.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
@@ -836,9 +863,7 @@ func TestAlterModifyRebuildsOnlyDirectAndGeneratedDependentIndexes(t *testing.T)
 
 func TestAlterAddThenModifyDoesNotSeedOriginalGeneratedDependencies(t *testing.T) {
 	mock := newGeneratedIndexAlterMock(t)
-	logicPlan, err := runOneStmt(mock, t,
-		"alter table constraint_test.t_on_update_gen add column added int not null default 0, modify column added bigint")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen add column added int not null default 0, modify column added bigint")
 
 	alter := logicPlan.GetDdl().GetAlterTable()
 	require.NotNil(t, alter)
@@ -849,14 +874,12 @@ func TestAlterAddThenModifyDoesNotSeedOriginalGeneratedDependencies(t *testing.T
 func TestAlterSourceAffectingGeneratedPrimaryKeyRebuildsAllIndexes(t *testing.T) {
 	for _, clause := range []string{"modify column val bigint", "modify column val bigint, add column extra int"} {
 		t.Run(clause, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			configureMockGeneratedPrimaryKey(t, mock)
 			base := mock.ctxt.tables["t_on_update_gen"]
 			addAlterTestIndex(t, mock, base, "idx_pk_payload", "updated_at", true)
 
-			logicPlan, err := runOneStmt(mock, t,
-				"alter table constraint_test.t_on_update_gen "+clause)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen "+clause)
 
 			alter := logicPlan.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
@@ -878,8 +901,7 @@ func TestAlterPrimaryKeyImpactPersistsAcrossClauses(t *testing.T) {
 	} {
 		t.Run(clause, func(t *testing.T) {
 			mock := newGeneratedIndexAlterMock(t)
-			p, err := runOneStmt(mock, t, "alter table constraint_test.t_on_update_gen "+clause)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen "+clause)
 			alter := p.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
 			require.NotEmpty(t, alter.CopyTableDef.Indexes)
@@ -901,15 +923,14 @@ func TestAlterCompositePrimaryKeyRebuildsIndexes(t *testing.T) {
 		"modify column ps_partkey bigint, rename column ps_suppkey to renamed",
 	} {
 		t.Run(clause, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := mock.ctxt.tables["partsupp"]
 			base.Pkey.PkeyColName = catalog.CPrimaryKeyColName
 			base.Pkey.CompPkeyCol = MakeHiddenColDefByName(catalog.CPrimaryKeyColName)
 			base.Cols = append(base.Cols, base.Pkey.CompPkeyCol)
 			addAlterTestIndex(t, mock, base, "idx_qty", "ps_availqty", false)
 			addAlterTestIndex(t, mock, base, "idx_cost", "ps_supplycost", true)
-			p, err := runOneStmt(mock, t, "alter table tpch.partsupp "+clause)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "alter table tpch.partsupp "+clause)
 			alter := p.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
 			require.Len(t, alter.CopyTableDef.Indexes, 2)
@@ -923,7 +944,7 @@ func TestAlterCompositePrimaryKeyRebuildsIndexes(t *testing.T) {
 func TestAlterCopyIndexControls(t *testing.T) {
 	for _, table := range []string{"single_idx_t", "fake_pk_t"} {
 		t.Run(table, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := mock.ctxt.tables[table]
 			// Add a distinct ordinary/unique index while retaining the fixture's index.
 			idx := *mock.ctxt.tables["single_idx_t"].Indexes[0]
@@ -957,7 +978,7 @@ func TestAlterCopyIndexControls(t *testing.T) {
 func TestAlterPrimaryKeyDropControls(t *testing.T) {
 	for _, triple := range []bool{false, true} {
 		t.Run(fmt.Sprintf("triple=%v", triple), func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := mock.ctxt.tables["partsupp"]
 			base.Pkey.PkeyColName = catalog.CPrimaryKeyColName
 			base.Pkey.CompPkeyCol = MakeHiddenColDefByName(catalog.CPrimaryKeyColName)

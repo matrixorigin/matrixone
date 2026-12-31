@@ -44,8 +44,7 @@ func TestDefaultValFormatWithMySQLDialect(t *testing.T) {
 			tree.NewDefaultFunc(tree.NewUnresolvedColName(tc.col)).Format(fmtCtx)
 			require.Equal(t, tc.want, fmtCtx.String())
 
-			stmt, err := ParseOne(t.Context(), "select "+fmtCtx.String(), 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "select "+fmtCtx.String())
 			defer stmt.Free()
 			expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			require.IsType(t, &tree.DefaultFunc{}, expr)
@@ -56,8 +55,7 @@ func TestDefaultValFormatWithMySQLDialect(t *testing.T) {
 
 func TestDefaultFuncInDoAssignment(t *testing.T) {
 	const sql = "do @saved := (select default(`with space`) from t where id = ?)"
-	stmt, err := ParseOne(t.Context(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, t.Context(), sql)
 	defer stmt.Free()
 
 	do := stmt.(*tree.Do)

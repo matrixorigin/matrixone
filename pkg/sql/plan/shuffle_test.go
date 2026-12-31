@@ -195,8 +195,7 @@ func TestDetermineShuffleForJoinNDVGuard(t *testing.T) {
 	}
 	leftKey := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)
 	rightKey := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 2, 0)
-	cond, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*plan.Expr{leftKey, rightKey})
-	require.NoError(t, err)
+	cond := mustBindFunction(t, context.Background(), "=", []*plan.Expr{leftKey, rightKey})
 	builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{left, right}}}
 	newJoin := func(ndv float64) *plan.Node {
 		joinCond := DeepCopyExpr(cond)
@@ -394,9 +393,7 @@ func TestDetermineShuffleForJoinUsesResidualInequalityCapacityBound(t *testing.T
 			}
 			leftKey := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)
 			rightKey := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 2, 0)
-			condition, err := BindFuncExprImplByPlanExpr(
-				context.Background(), "=", []*plan.Expr{leftKey, rightKey})
-			require.NoError(t, err)
+			condition := mustBindFunction(t, context.Background(), "=", []*plan.Expr{leftKey, rightKey})
 			condition.Ndv = 100_000
 			join := &plan.Node{
 				NodeType: plan.Node_JOIN,
@@ -1695,11 +1692,10 @@ func TestDetermineShuffleForLatePlanStep(t *testing.T) {
 		NodeType: plan.Node_SINK_SCAN,
 		Stats:    &plan.Stats{Outcnt: 10_000_000, HashmapStats: &plan.HashMapStats{}},
 	}
-	cond, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*plan.Expr{
+	cond := mustBindFunction(t, context.Background(), "=", []*plan.Expr{
 		{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}},
 		{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}}},
 	})
-	require.NoError(t, err)
 	cond.Ndv = -1
 	join := &plan.Node{
 		NodeType: plan.Node_JOIN,
@@ -1710,7 +1706,7 @@ func TestDetermineShuffleForLatePlanStep(t *testing.T) {
 			HashmapSize: 10_000_000,
 		}},
 	}
-	builder := NewQueryBuilder(plan.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(plan.Query_INSERT, newTestCompiler(t, true), false, true)
 	builder.qry = &plan.Query{
 		Nodes: []*plan.Node{left, right, join, ivfScanWithoutBindingTag},
 		Steps: []int32{3, 2},
@@ -1726,11 +1722,10 @@ func TestDetermineShuffleForLatePlanStep(t *testing.T) {
 	require.Nil(t, join.RuntimeFilterBuildList[0].Expr)
 
 	// A same-side equality remains non-equi for join planning after remapping.
-	sameSideCond, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*plan.Expr{
+	sameSideCond := mustBindFunction(t, context.Background(), "=", []*plan.Expr{
 		{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}},
 		{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 1}}},
 	})
-	require.NoError(t, err)
 	join.OnList = []*plan.Expr{sameSideCond}
 	join.Stats.HashmapStats.Shuffle = false
 	join.RuntimeFilterProbeList = nil
@@ -2087,7 +2082,7 @@ func TestSetOperationOutputType(t *testing.T) {
 }
 
 func TestUnionAllOutputNullabilityBeforeOptimization(t *testing.T) {
-	optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	statements, err := mysql.Parse(
 		optimizer.CurrentContext().GetContext(),
 		`select n.n_regionkey as regionkey from tpch.nation n
@@ -2150,8 +2145,7 @@ func TestMarkShuffleRejectsOuterJoinNullExtension(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tt.sql)
 
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
@@ -2209,7 +2203,7 @@ func TestMarkShuffleRejectsOuterJoinNullExtension(t *testing.T) {
 }
 
 func TestMarkShuffleRejectsSingleJoinNullExtension(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select d.regionkey in (
 			select l.l_partkey from tpch.lineitem l
 		)
@@ -2221,7 +2215,6 @@ func TestMarkShuffleRejectsSingleJoinNullExtension(t *testing.T) {
 			) as regionkey
 			from tpch.nation n
 		) d`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -2285,7 +2278,7 @@ func buildMarkPlanBeforeOptimization(
 ) (*QueryBuilder, *plan.Node) {
 	t.Helper()
 
-	optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	statements, err := mysql.Parse(
 		optimizer.CurrentContext().GetContext(),
 		sql,
@@ -2522,8 +2515,7 @@ func TestMarkShuffleRejectsNullExtensionAcrossGroupingMaterializers(t *testing.T
 			require.Equal(t, tt.wantShuffle, preRemapMark.Stats.HashmapStats.Shuffle,
 				"pre-remap eligibility must follow the group expression to its materialized child")
 
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tt.sql)
 
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
@@ -2675,8 +2667,7 @@ func TestMarkShuffleUsesRecursiveCTEOutputNullability(t *testing.T) {
 			determineShuffleForJoinWithColRefMode(preRemapMark, preRemapBuilder, false)
 			require.Equal(t, tt.wantShuffle, preRemapMark.Stats.HashmapStats.Shuffle)
 
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tt.sql)
 			query := logicPlan.GetQuery()
 
 			var mark *plan.Node
@@ -2763,7 +2754,7 @@ func TestMarkShuffleUsesSetOperationOutputNullability(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, fmt.Sprintf(`
+			logicPlan := mustPlanSQL(t, fmt.Sprintf(`
 				select d.regionkey in (
 					select l.l_partkey from tpch.lineitem l
 				)
@@ -2773,7 +2764,6 @@ func TestMarkShuffleUsesSetOperationOutputNullability(t *testing.T) {
 					select %s as regionkey from tpch.region r
 					%s
 				) d`, tt.firstExpr, tt.setClause, tt.secondExpr, tt.trailingSet))
-			require.NoError(t, err)
 
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
@@ -2824,7 +2814,7 @@ func TestMarkShuffleUsesSetOperationOutputNullability(t *testing.T) {
 }
 
 func TestUnionAllNullabilitySurvivesColumnPruning(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select d.regionkey
 		from (
 			select n.n_nationkey as unused_key, n.n_regionkey as regionkey
@@ -2833,7 +2823,6 @@ func TestUnionAllNullabilitySurvivesColumnPruning(t *testing.T) {
 			select r.r_regionkey as unused_key, cast(null as int) as regionkey
 			from tpch.region r
 		) d`)
-	require.NoError(t, err)
 
 	var unionAll *plan.Node
 	for _, node := range logicPlan.GetQuery().Nodes {

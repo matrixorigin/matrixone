@@ -58,13 +58,11 @@ func externalTableDef(name, createSQL string) *TableDef {
 // returns the exact durable SystemRelAttr_CreateSQL property it stores.
 func durableExternalCreateSQL(t *testing.T, ddl string) string {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), ddl)
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, false)
+	p := mustBuildPlan(t, ctx, stmt)
 	for _, def := range p.GetDdl().GetCreateTable().GetTableDef().GetDefs() {
 		for _, kv := range def.GetProperties().GetProperties() {
 			if kv.GetKey() == catalog.SystemRelAttr_CreateSQL {
@@ -175,12 +173,10 @@ func TestDurableCreatesqlKeepsReportedInfileShapeInOption(t *testing.T) {
 func TestBuildTruncateReadOnlyFileExternalRejectedAcrossDurableShapes(t *testing.T) {
 	for _, shape := range durableReadOnlyFileShapes(t) {
 		t.Run(shape.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"truncate table "+shape.tableName, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "truncate table "+shape.tableName)
 			defer stmt.Free()
 
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.objects[shape.tableName] = &ObjectRef{SchemaName: "tpch", ObjName: shape.tableName}
 			ctx.tables[shape.tableName] = externalTableDef(shape.tableName, shape.createSQL)
 
@@ -208,7 +204,7 @@ func TestBuildTruncateWritableFileExternalOptionShapeKeepsDedicatedError(t *test
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.objects["wo"] = &ObjectRef{SchemaName: "tpch", ObjName: "wo"}
 	ctx.tables["wo"] = externalTableDef("wo", createSQL)
 
@@ -244,16 +240,14 @@ func newKafkaEnvelopeExternalTable(name string) *TableDef {
 // external no-op must keep building a truncate plan. Kafka is the riskiest
 // confusion candidate for a file classification, so it is asserted explicitly.
 func TestBuildTruncateKafkaExternalTableKeepsNoOpPlan(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "truncate table ext_kafka", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "truncate table ext_kafka")
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.objects["ext_kafka"] = &ObjectRef{SchemaName: "tpch", ObjName: "ext_kafka"}
 	ctx.tables["ext_kafka"] = newKafkaEnvelopeExternalTable("ext_kafka")
 
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	require.NotNil(t, p.GetDdl().GetTruncateTable())
 }
 
@@ -276,7 +270,7 @@ func TestBuildAlterReadOnlyFileExternalReportsAlterContractAcrossShapes(t *testi
 				require.NoError(t, err)
 				defer stmt.Free()
 
-				ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, false)
 				ctx.objects[shape.tableName] = &ObjectRef{SchemaName: "tpch", ObjName: shape.tableName}
 				ctx.tables[shape.tableName] = externalTableDef(shape.tableName, shape.createSQL)
 
@@ -296,7 +290,7 @@ func TestBuildAlterKafkaExternalTableKeepsExistingError(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.objects["ext_kafka"] = &ObjectRef{SchemaName: "tpch", ObjName: "ext_kafka"}
 	ctx.tables["ext_kafka"] = newKafkaEnvelopeExternalTable("ext_kafka")
 
@@ -320,7 +314,7 @@ func TestBuildAlterReadOnlyFileExternalDelegatesIndexSubactions(t *testing.T) {
 				require.NoError(t, err)
 				defer stmt.Free()
 
-				ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+				ctx := newTestCompiler(t, false)
 				ctx.objects[shape.tableName] = &ObjectRef{SchemaName: "tpch", ObjName: shape.tableName}
 				def := externalTableDef(shape.tableName, shape.createSQL)
 				ctx.tables[shape.tableName] = def

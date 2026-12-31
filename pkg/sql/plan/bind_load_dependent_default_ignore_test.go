@@ -20,8 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,11 +36,9 @@ import (
 // ErrUnsupportedDML) to route the statement through the legacy builder.
 func loadDependentDrive(t *testing.T, ddl string, loadSQL string, selfFk bool) (*planpb.Query, *planpb.TableDef) {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(mock.CurrentContext().GetContext(), dialect.MYSQL, ddl, 1)
-	require.NoError(t, err)
-	createPlan, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	stmt := mustParseStmt(t, mock.CurrentContext().GetContext(), ddl)
+	createPlan := mustBuildPlan(t, mock.CurrentContext(), stmt)
 	stmt.Free()
 	tableDef := createPlan.GetDdl().GetCreateTable().GetTableDef()
 	tableDef.TableType = catalog.SystemOrdinaryRel
@@ -84,8 +80,7 @@ func loadDependentDrive(t *testing.T, ddl string, loadSQL string, selfFk bool) (
 	mock.ctxt.legacyObjectOwners[tableName] = qualifiedName
 	mock.ctxt.id2name[tableID] = qualifiedName
 
-	logicPlan, err := runOneStmt(mock, t, loadSQL)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, loadSQL)
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query, "a LOAD statement must plan into a query")
 	return query, mock.ctxt.tables[tableName]

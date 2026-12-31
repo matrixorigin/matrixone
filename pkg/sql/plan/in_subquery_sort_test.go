@@ -50,10 +50,7 @@ func TestInSubqueryEliminatesUnobservedSort(t *testing.T) {
 func TestInSubqueryRetainsObservableOrUnsafeSort(t *testing.T) {
 	const from = "select l.a from bvt_test1.t1 l where "
 	const right = "(select r.a from bvt_test2.t2 r "
-	for _, tt := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tt := range []namedSQL{
 		{"limit", from + "l.a in " + right + "order by r.a limit 2)"},
 		{"offset", from + "l.a in " + right + "order by r.a limit 2 offset 1)"},
 		{"correlation", from + "l.a in " + right + "where r.b = l.b order by r.a)"},
@@ -105,8 +102,7 @@ func TestInSubqueryRetainsSortForNestedLocks(t *testing.T) {
 
 func inSubquerySortCounts(t *testing.T, sql string) (inner, outer int) {
 	t.Helper()
-	logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
-	require.NoError(t, err)
+	logical := mustPlanSQL(t, sql)
 	query := logical.GetQuery()
 	require.NotNil(t, query)
 	var foundInner bool
@@ -179,10 +175,9 @@ func TestInSubquerySortOwnershipAndLineage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			typ := makePlan2Int64ConstExprWithType(0).Typ
 			outer := GetColExpr(typ, leftTag, 0)
-			equality, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{
+			equality := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{
 				outer, GetColExpr(typ, resultTag, 0),
 			})
-			require.NoError(t, err)
 			nodes := []*planpb.Node{
 				{NodeId: leftID, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{leftTag}},
 				{NodeId: scanID, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{scanTag},

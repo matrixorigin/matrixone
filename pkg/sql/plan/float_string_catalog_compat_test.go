@@ -29,9 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -54,7 +51,7 @@ func legacyFloatTable(t *testing.T, name string) *planpb.TableDef {
 
 func floatCatalogCompiler(t testing.TB) *MockCompilerContext {
 	t.Helper()
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	rt := moruntime.ServiceRuntime(compiler.GetProcess().GetService())
 	for _, key := range []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolAuthoringFloor} {
@@ -94,8 +91,7 @@ func TestLegacyFloatStringCatalogExecution(t *testing.T) {
 			}
 			require.NoError(t, err)
 			proc := compiler.GetProcess()
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			t.Cleanup(exec.Free)
 			bat := batch.NewWithSize(1)
 			t.Cleanup(func() { bat.Clean(proc.Mp()) })
@@ -236,12 +232,7 @@ func TestLegacyFloatStringCatalogCollationProvenance(t *testing.T) {
 
 func TestLegacyFloatStringCatalogNativeProvenance(t *testing.T) {
 	compiler := floatCatalogCompiler(t)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table t(a double, g varchar(100) collate utf8mb4_unicode_ci generated always as (concat(a/1) collate utf8mb4_unicode_ci) stored)", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table t(a double, g varchar(100) collate utf8mb4_unicode_ci generated always as (concat(a/1) collate utf8mb4_unicode_ci) stored)")
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	col := source.Cols[1]
 	parsed, ast, _, err := parseTableDumpExpression(t.Context(), col.GeneratedCol.OriginString, "")
@@ -290,15 +281,10 @@ func TestTableDumpLegacyFloatStringBindings(t *testing.T) {
 	compiler := floatCatalogCompiler(t)
 	source := legacyFloatTable(t, "division")
 	snapshot := proto.Clone(source)
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, floatDivisionDDL, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), compiler, floatDivisionDDL)
 	target := built.GetDdl().GetCreateTable().GetTableDef()
 	for _, def := range []*planpb.TableDef{source, target} {
-		sensitive, err := AnalyzeTableDumpBindings(compiler, def, source)
-		require.NoError(t, err)
+		sensitive := mustAnalyzeDumpBindings(t, compiler, def, source)
 		require.True(t, sensitive)
 	}
 	// Both actual predecessor bytes and a marked legacy-width binder era must
@@ -313,8 +299,7 @@ func TestTableDumpLegacyFloatStringBindings(t *testing.T) {
 		tableDumpExpression{kind: "generated", name: col.Name, col: col}, legacyAST, 0, false, true)
 	require.NoError(t, err)
 	markedBefore := proto.Clone(marked)
-	sensitive, err := AnalyzeTableDumpBindings(compiler, target, marked)
-	require.NoError(t, err)
+	sensitive := mustAnalyzeDumpBindings(t, compiler, target, marked)
 	require.True(t, sensitive)
 	require.True(t, proto.Equal(markedBefore, marked))
 	require.True(t, proto.Equal(snapshot, source))

@@ -96,7 +96,7 @@ func TestCatalogSchemaResidency(t *testing.T) {
 	require.Equal(t, 0, query.PrimaryIdx)
 	require.Equal(t, 1, query.ClusterByIdx)
 	require.Equal(t, item, cc.GetTableByIdAndTime(7, 8, 9, query.Ts))
-	require.Equal(t, item, cc.GetTablesByIdAndTime(7, 8, []uint64{9, 10}, query.Ts)[0])
+	require.Equal(t, item, lookupTablesByID(cc, 7, 8, []uint64{9, 10}, query.Ts)[0])
 	require.NotNil(t, cc.ReplayClusterKey(7, 8, 9, "t", query.Ts))
 	require.Zero(t, cc.SchemaCacheStats().Decodes)
 	require.Positive(t, cc.SchemaCacheStats().EncodedBytes)
@@ -173,6 +173,15 @@ func TestCatalogSchemaInitialPublication(t *testing.T) {
 				}
 				if def := q.ReadPlanTableDef(); def != nil && len(def.Cols) != len(cols) {
 					t.Errorf("observed partially initialized columns")
+					return
+				}
+				item, err := cc.ReadTable(t.Context(), cc.FindTableByID(7, 19, q.Ts), q.Ts)
+				if err != nil || item.Id != 19 || item.ref != nil {
+					t.Errorf("bad initial publication by ID: err=%v", err)
+					return
+				}
+				if def := item.ReadPlanTableDef(); def != nil && len(def.Cols) != len(cols) {
+					t.Errorf("observed partially initialized columns by ID")
 					return
 				}
 			}
@@ -289,6 +298,10 @@ func TestCatalogSchemaReplayAndRejection(t *testing.T) {
 	require.EqualValues(t, 1, cc.SchemaCacheStats().Rejected)
 	require.NotNil(t, item.ref.hot.Load())
 	require.Nil(t, item.ref.image)
+	require.Equal(t, item.ref.weight, m.used(), "it still uses memory")
+	m.retire(item)
+	m.retire(item)
+	require.Zero(t, m.used())
 }
 
 func TestCatalogSchemaSizeLimit(t *testing.T) {
@@ -299,10 +312,20 @@ func TestCatalogSchemaSizeLimit(t *testing.T) {
 	require.NotNil(t, normal.ref)
 	_, wide, cols := columnUpdateFixture(t, 256)
 	original := wide.schema
+	before := cc.residency.used()
 	cc.residency.publish(wide, cols)
 	require.Nil(t, wide.ref)
+	require.Equal(t, before+schemaWeight(wide, cols), cc.residency.used(), "it still uses memory")
+	replacement := *wide
+	cc.setTableItem(wide, true)
+	cc.residency.publish(&replacement, cols)
+	cc.setTableItem(&replacement, true)
+	cc.setTableItem(&replacement, true)
+	require.Equal(t, before+schemaWeight(wide, cols), cc.residency.used(), "the replaced version does not count")
+	cc.residency.retire(&replacement)
+	require.Equal(t, before, cc.residency.used())
 	require.Same(t, original, wide.schema)
-	require.EqualValues(t, 1, cc.SchemaCacheStats().Oversized)
+	require.EqualValues(t, 2, cc.SchemaCacheStats().Oversized)
 	require.Zero(t, cc.SchemaCacheStats().Rejected)
 }
 

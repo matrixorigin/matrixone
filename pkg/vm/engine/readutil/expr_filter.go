@@ -253,14 +253,19 @@ func compileScalarComparisonFilter(
 				comparison = types.ComparisonLessEqual
 			}
 		}
-		scale := value.Typ.Scale
-		if columnType.Oid == types.T_timestamp {
-			scale = columnType.Scale
-		} else if !binary && types.T(values[0].Typ.Id) == types.T_timestamp && types.T(values[1].Typ.Id) == types.T_timestamp {
-			scale = values[0].Typ.Scale
-		}
 		valueType := types.New(types.T(value.Typ.Id), value.Typ.Width, value.Typ.Scale)
 		valueType.Charset = uint8(value.Typ.Charset)
+		scale := valueType.Scale
+		if !index.RawScalarZoneMapTypesCompatible(columnType.Oid, valueType.Oid) {
+			timestampScale := valueType.Scale
+			if columnType.Oid == types.T_timestamp {
+				timestampScale = columnType.Scale
+			}
+			if timestampScale < 0 || timestampScale > 6 {
+				return nil, nil, nil, nil, nil, false, false, true
+			}
+			scale = 6 // Compare the materialized microseconds in the common time basis.
+		}
 		var scalarBound objectio.ZoneMap
 		matchers[i], scalarBound, ok = index.MakeScalarZoneMapMatcher(columnType, vals[i], valueType, scale, zone, comparison)
 		if !ok {

@@ -28,8 +28,7 @@ func derivedGroupTestContext(t *testing.T, builder *QueryBuilder) *BindContext {
 	x := GetColExpr(planpb.Type{Id: int32(types.T_int32)}, 7, 0)
 	wide, err := appendCastBeforeExpr(builder.GetContext(), DeepCopyExpr(x), planpb.Type{Id: int32(types.T_int64)})
 	require.NoError(t, err)
-	derived, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "-", []*planpb.Expr{wide, MakePlan2Int64ConstExprWithType(1)})
-	require.NoError(t, err)
+	derived := mustBindFunction(t, builder.GetContext(), "-", []*planpb.Expr{wide, MakePlan2Int64ConstExprWithType(1)})
 	// The derived key comes first so retaining x changes its output slot.
 	return &BindContext{groupTag: 11, groups: []*planpb.Expr{derived, x}, groupingFlag: []bool{true, true},
 		projects:            []*planpb.Expr{GetColExpr(derived.Typ, 11, 0), GetColExpr(x.Typ, 11, 1)},
@@ -39,7 +38,7 @@ func derivedGroupTestContext(t *testing.T, builder *QueryBuilder) *BindContext {
 }
 
 func TestPruneDerivedGroupBy(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	ctx := derivedGroupTestContext(t, builder)
 	original := DeepCopyExpr(ctx.groups[0])
 	originalGroups := fmt.Sprint(ctx.groups)
@@ -65,7 +64,7 @@ func TestPruneDerivedGroupBy(t *testing.T) {
 }
 
 func TestPruneDerivedGroupByAtomicFallback(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	tests := []struct {
 		name   string
 		mutate func(*BindContext)
@@ -153,9 +152,8 @@ func TestBuildPlanPrunesDerivedGroupKeys(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
-			p, err := runOneStmt(optimizer, t, tt.sql)
-			require.NoError(t, err)
+			optimizer := newTestOptimizer(t)
+			p := mustPlan(t, optimizer, tt.sql)
 			found := false
 			for _, n := range p.GetQuery().Nodes {
 				if n.NodeType == planpb.Node_AGG && len(n.AggList) > 0 {
@@ -169,7 +167,7 @@ func TestBuildPlanPrunesDerivedGroupKeys(t *testing.T) {
 }
 
 func TestPruneDerivedGroupByUnknownStateIsAtomic(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	for _, tc := range []struct {
 		name, function string
 		typ            types.T
@@ -188,12 +186,10 @@ func TestPruneDerivedGroupByUnknownStateIsAtomic(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := derivedGroupTestContext(t, builder)
 			arg := GetColExpr(planpb.Type{Id: int32(tc.typ), Width: 20, Scale: 2}, 7, 2)
-			agg, err := BindFuncExprImplByPlanExpr(builder.GetContext(), tc.function, []*planpb.Expr{arg})
-			require.NoError(t, err)
+			agg := mustBindFunction(t, builder.GetContext(), tc.function, []*planpb.Expr{arg})
 			ctx.aggregates = []*planpb.Expr{agg}
 			if tc.mixed {
-				count, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "count", []*planpb.Expr{DeepCopyExpr(ctx.groups[1])})
-				require.NoError(t, err)
+				count := mustBindFunction(t, builder.GetContext(), "count", []*planpb.Expr{DeepCopyExpr(ctx.groups[1])})
 				ctx.aggregates = append([]*planpb.Expr{count}, ctx.aggregates...)
 			}
 			order := &planpb.OrderBySpec{Expr: DeepCopyExpr(ctx.projects[0])}

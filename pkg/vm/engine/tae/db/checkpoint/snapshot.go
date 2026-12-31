@@ -16,6 +16,7 @@ package checkpoint
 
 import (
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -119,6 +120,30 @@ func getSnapshotMetaFiles(
 	retFiles = append(retFiles, iCkpFiles...)
 
 	return retFiles
+}
+
+// ListLatestSnapshotCheckpoint is ListSnapshotCheckpoint for a list of files that
+// disk GC changes at the same time. If a file has been deleted since the list was
+// read, a newer list has its replacement.
+func ListLatestSnapshotCheckpoint(
+	ctx context.Context,
+	sid string,
+	fs fileservice.FileService,
+	snapshot types.TS,
+	listFiles func() map[string]struct{},
+) ([]*CheckpointEntry, error) {
+	files := listFiles()
+	for {
+		entries, err := ListSnapshotCheckpoint(ctx, sid, fs, snapshot, files)
+		if !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+			return entries, err
+		}
+		latest := listFiles()
+		if maps.Equal(files, latest) {
+			return nil, err
+		}
+		files = latest
+	}
 }
 
 func ListSnapshotCheckpoint(

@@ -32,6 +32,21 @@ remain unchanged. Fallible resource admission precedes publication; a rejected
 batch is retried at the same input offset. This adds no ownership, concurrency,
 serialization, persisted-data, or SQL behavior changes.
 
+### Exact integer keys
+
+For ordinary integer keys, `Int64HashMap` stores only the 64-bit hash as the
+key. A collision would assign two distinct keys the same group ID. Insertion
+planning, insertion, lookup and migration from a direct index must all use
+the same one-to-one mapping.
+
+Since [#36603](https://github.com/matrixorigin/matrixone/pull/36603), the
+table checks `Int64BatchHashExact` once per batch. The exact CRC path keeps
+the high 32 bits and maps the low 32 bits reversibly for each fixed high
+half. Otherwise the table uses `Mix64`, whose xor-shifts and multiplications
+by odd constants are reversible over 64 bits. Hash joins use the same table.
+For a single integer key, recursive `UNION` calls `Int64Hashes` to obtain
+this mapping before passing the hashes to `InsertHashes`.
+
 ## Alternatives and validation
 
 A fixed-size adaptive local-reduction prototype was rejected: at 131,072 keys

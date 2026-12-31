@@ -35,7 +35,7 @@ func newCounterLogExporter(counter *counterSet) stats.LogExporter {
 
 // Export implements the stats.LogExporter interface.
 func (e *counterLogExporter) Export() []zap.Field {
-	fields := make([]zap.Field, 0, 15)
+	fields := make([]zap.Field, 0, 16)
 	fields = append(fields, zap.Int64("accepted connections",
 		e.counter.connAccepted.Load()))
 	fields = append(fields, zap.Int64("total connections",
@@ -44,6 +44,8 @@ func (e *counterLogExporter) Export() []zap.Field {
 		e.counter.clientDisconnect.Load()))
 	fields = append(fields, zap.Int64("server disconnect",
 		e.counter.serverDisconnect.Load()))
+	fields = append(fields, zap.Int64("server unavailable",
+		e.counter.serverUnavailable.Load()))
 	fields = append(fields, zap.Int64("refused connections",
 		e.counter.connRefused.Load()))
 	fields = append(fields, zap.Int64("auth failed",
@@ -75,6 +77,7 @@ type counterSet struct {
 	connTotal                       stats.Counter
 	clientDisconnect                stats.Counter
 	serverDisconnect                stats.Counter
+	serverUnavailable               stats.Counter
 	connRefused                     stats.Counter
 	authFailed                      stats.Counter
 	connMigrationSuccess            stats.Counter
@@ -105,5 +108,7 @@ func (s *counterSet) updateWithErr(err error) {
 		s.clientDisconnect.Add(1)
 	case codeServerDisconnect:
 		s.serverDisconnect.Add(1)
+	case codeServerUnavailable:
+		s.serverUnavailable.Add(1)
 	}
 }

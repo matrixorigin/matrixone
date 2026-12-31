@@ -75,8 +75,7 @@ func TestLeastGreatestCollationOverloadSelection(t *testing.T) {
 				if types.IsUnicodeCollation(typ.Charset) {
 					typ.CollationVersion = 1
 				}
-				resolved, err := GetFunctionByName(t.Context(), name, []types.Type{typ, typ})
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, t.Context(), name, []types.Type{typ, typ})
 				_, overload := DecodeOverloadID(resolved.GetEncodedOverloadID())
 				require.Equal(t, tc.want, overload)
 			})

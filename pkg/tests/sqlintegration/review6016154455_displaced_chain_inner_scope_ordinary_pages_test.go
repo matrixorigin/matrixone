@@ -24,6 +24,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,22 +38,16 @@ func TestReviewFourWitnessScopeChainClassificationAndOrdinaryPages(t *testing.T)
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const probeDB = "patrol331_review_witnesses"
-		_, e := conn.ExecContext(ctx, "drop database if exists "+probeDB)
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "create database "+probeDB)
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "use "+probeDB)
-		require.NoError(t, e)
+		testutils.RequireExec(t, ctx, conn, "drop database if exists "+probeDB)
+		testutils.RequireExec(t, ctx, conn, "create database "+probeDB)
+		testutils.RequireExec(t, ctx, conn, "use "+probeDB)
 		defer func() { _, _ = conn.ExecContext(ctx, "drop database if exists "+probeDB) }()
 
 		rows := func(sqlText string) ([]string, error) {
@@ -125,8 +120,7 @@ func TestReviewFourWitnessScopeChainClassificationAndOrdinaryPages(t *testing.T)
 			// wrapped stages independently, and a page landing past the finite
 			// content yields an empty result rather than an error.
 			q := "WITH q AS ((SELECT 1 AS a UNION ALL SELECT 2 AS a ORDER BY a LIMIT 2) ORDER BY a LIMIT ? OFFSET ?) SELECT a FROM q"
-			st, pErr := conn.PrepareContext(ctx, q)
-			require.NoError(t, pErr)
+			st := testutils.RequirePrepare(t, ctx, conn, q)
 			defer st.Close()
 			query := func(args ...any) []string {
 				rs, e := st.QueryContext(ctx, args...)
@@ -147,12 +141,9 @@ func TestReviewFourWitnessScopeChainClassificationAndOrdinaryPages(t *testing.T)
 		})
 
 		t.Run("displaced_chain_with_physical_99_still_returns_outer_7", func(t *testing.T) {
-			_, e := conn.ExecContext(ctx, "drop table if exists scope_x")
-			require.NoError(t, e)
-			_, e = conn.ExecContext(ctx, "create table scope_x(a int)")
-			require.NoError(t, e)
-			_, e = conn.ExecContext(ctx, "insert into scope_x values (99)")
-			require.NoError(t, e)
+			testutils.RequireExec(t, ctx, conn, "drop table if exists scope_x")
+			testutils.RequireExec(t, ctx, conn, "create table scope_x(a int)")
+			testutils.RequireExec(t, ctx, conn, "insert into scope_x values (99)")
 			defer func() { _, _ = conn.ExecContext(ctx, "drop table if exists scope_x") }()
 			got, err := rows("WITH scope_x AS (SELECT 7 AS a) (WITH owner_cte AS (WITH reader_cte AS (SELECT a FROM scope_x), scope_x AS (SELECT 9 AS a) (SELECT a FROM reader_cte)), scope_x AS (SELECT 8 AS a) SELECT a FROM owner_cte)")
 			require.NoError(t, err)

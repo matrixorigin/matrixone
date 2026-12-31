@@ -28,8 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/indexstats"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
@@ -125,7 +123,7 @@ func deferredIndexStatsError(t *testing.T, builder *QueryBuilder, id int32) erro
 
 func indexStatsTestContext(t *testing.T) *MockCompilerContext {
 	t.Helper()
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	mock.objects["stats_source"] = &pbplan.ObjectRef{Db: 10, Obj: 20, SchemaName: "db", ObjName: "stats_source"}
 	source := &pbplan.TableDef{Name: "stats_source", DbName: "db", TblId: 20, DbId: 10, Version: 7,
 		TableType: catalog.SystemOrdinaryRel, Pkey: &pbplan.PrimaryKeyDef{PkeyColName: "id"}}
@@ -140,11 +138,7 @@ func indexStatsTestContext(t *testing.T) *MockCompilerContext {
 
 func TestMoIndexStatsPlannerDispatchAndSourceDependency(t *testing.T) {
 	mock := indexStatsTestContext(t)
-	stmt, err := parsers.ParseOne(mock.GetContext(), dialect.MYSQL, "SELECT * FROM mo_index_stats('db','stats_source','idx') AS s", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	p, err := BuildPlan(mock, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, mock.GetContext(), mock, "SELECT * FROM mo_index_stats('db','stats_source','idx') AS s")
 	// Ordinary cached queries must validate the source behind the function scan.
 	require.Len(t, p.GetQuery().CatalogDependencies, 1)
 	ref := p.GetQuery().CatalogDependencies[0]

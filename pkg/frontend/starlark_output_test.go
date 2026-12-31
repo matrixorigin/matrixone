@@ -19,7 +19,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -35,7 +34,7 @@ import (
 
 func starlarkOutputTestSession(t *testing.T) *Session {
 	t.Helper()
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	proc := testutil.NewProcess(t)
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{reqCtx: context.Background(), proc: proc, ses: ses}

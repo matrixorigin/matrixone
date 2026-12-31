@@ -95,7 +95,7 @@ func requireRecognizedMarker(t testing.TB, marked string) {
 }
 
 func TestRegenerateViewDefinitionPreservesReleaseAuthoredMarkerFreeDefinitions(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 	seedReleasePg189TwSrc(t, ctx)
 	seedReleasePg200TwSrc(t, ctx)
@@ -177,7 +177,7 @@ func TestRegenerateViewDefinitionPreservesReleaseAuthoredMarkerFreeDefinitions(t
 // the caller owns the returned descriptioncopy alone. A marked definition of
 // the same shape keeps the complete binding and surfaces the real error.
 func TestDescribeViewColumnsConsumesReleasedExtraGroupingShape(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 	seedReleasePg189TwSrc(t, ctx)
 	seedReleasePg200TwSrc(t, ctx)
@@ -216,7 +216,7 @@ func TestDescribeViewColumnsConsumesReleasedExtraGroupingShape(t *testing.T) {
 // pg200.tw_src identity inside the built plan, while the marked definition
 // keeps the complete binding and surfaces the real validation error.
 func TestBuildPlanRestoreReplayContextAcceptsReleasedExtraGroupingShape(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 	seedReleasePg189TwSrc(t, ctx)
 	seedReleasePg200TwSrc(t, ctx)
@@ -253,7 +253,7 @@ func TestClusterByBareEndMaterializesThroughThePlanner(t *testing.T) {
 		"ordinary_control":       "CREATE TABLE t (id INT, end INT) CLUSTER BY (id)",
 	} {
 		t.Run(name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 			stmt := p132ParseOne(t, sql)
 

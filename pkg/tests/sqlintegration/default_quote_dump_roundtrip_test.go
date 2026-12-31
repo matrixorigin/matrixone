@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -27,6 +26,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -35,22 +35,18 @@ import (
 // empty destinations distinguish archive compatibility from accepting any hash.
 func TestQuotedDefaultDumpRoundTrip(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const schema = "quoted_default_dump_contract"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 		exec := func(t *testing.T, q string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		scalar := func(t *testing.T, q, want string) {
 			t.Helper()
@@ -76,8 +72,7 @@ func TestQuotedDefaultDumpRoundTrip(t *testing.T) {
 		defer func() {
 			cleanupCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer stop()
-			_, err := conn.ExecContext(cleanupCtx, "set sql_mode=DEFAULT")
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanupCtx, conn, "set sql_mode=DEFAULT")
 		}()
 		definition := "(id int primary key,a varchar(10) default 'it''s',b varchar(10) default 'x" + string(rune(96)) + "y',n int default 7,key ia(a))"
 		create := func(t *testing.T, name, def string) { exec(t, "create table "+name+def) }
@@ -138,6 +133,7 @@ func TestQuotedDefaultDumpRoundTrip(t *testing.T) {
 		var relations []map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(historical["relations"], &relations))
 		require.Len(t, relations, 2)
+		var err error
 		relations[1]["logical_schema_hash"], err = json.Marshal(strings.Repeat("0", 64))
 		require.NoError(t, err)
 		historical["relations"], err = json.Marshal(relations)

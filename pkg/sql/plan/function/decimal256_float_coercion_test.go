@@ -77,8 +77,7 @@ func TestDecimal256FloatOperatorsResolveBothOrders(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				for _, operator := range []string{"+", "-", "*", "/", "%", "div"} {
 					t.Run(operator, func(t *testing.T) {
-						resolved, err := GetFunctionByName(ctx, operator, []types.Type{left, right})
-						require.NoError(t, err)
+						resolved := mustResolveFunction(t, ctx, operator, []types.Type{left, right})
 
 						targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 						require.True(t, shouldCast)
@@ -95,8 +94,7 @@ func TestDecimal256FloatOperatorsResolveBothOrders(t *testing.T) {
 
 				for _, operator := range []string{"=", "<"} {
 					t.Run("comparison "+operator, func(t *testing.T) {
-						resolved, err := GetFunctionByName(ctx, operator, []types.Type{left, right})
-						require.NoError(t, err)
+						resolved := mustResolveFunction(t, ctx, operator, []types.Type{left, right})
 						targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 						require.True(t, shouldCast)
 						require.Equal(t, types.T_float64, targets[0].Oid)
@@ -168,8 +166,7 @@ func TestDecimal256FloatConditionalComparisonsResolve(t *testing.T) {
 		}
 
 		inRangeArgs := append(append([]types.Type{}, args...), types.T_uint8.ToType())
-		resolved, err = GetFunctionByName(ctx, "in_range", inRangeArgs)
-		require.NoError(t, err)
+		resolved = mustResolveFunction(t, ctx, "in_range", inRangeArgs)
 		targets, shouldCast = resolved.ShouldDoImplicitTypeCast()
 		require.True(t, shouldCast)
 		require.Len(t, targets, 4)

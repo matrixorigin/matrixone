@@ -301,8 +301,7 @@ func TestValueWindowResolvedNullDomain(t *testing.T) {
 				if name == "nth_value" {
 					inputs = append(inputs, types.T_int64.ToType())
 				}
-				resolved, err := GetFunctionByName(t.Context(), name, inputs)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, t.Context(), name, inputs)
 				targets, cast := resolved.ShouldDoImplicitTypeCast()
 				if domain.Oid == types.T_any {
 					require.True(t, cast)

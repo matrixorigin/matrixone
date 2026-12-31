@@ -1810,7 +1810,7 @@ func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, authResponse 
 				return err
 			}
 		} else {
-			return moerr.NewInternalError(ctx, "check password failed")
+			return markAuthenticationRejected(moerr.NewInternalError(ctx, "check password failed"))
 		}
 	} else {
 		ses.Debugf(ctx, "skip authenticate user")
@@ -1827,7 +1827,7 @@ func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, authResponse 
 			if len(psw) == 0 || CheckPassword(psw, mp.GetSalt(), authResponse) {
 				mp.ses.Debug(ctx, "check password succeeded")
 			} else {
-				return moerr.NewInternalError(ctx, "check password failed")
+				return markAuthenticationRejected(moerr.NewInternalError(ctx, "check password failed"))
 			}
 		}
 	}

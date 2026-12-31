@@ -19,8 +19,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -45,8 +43,7 @@ func TestInitNullMapRebindReturnsSameRules(t *testing.T) {
 				if kind == "load" {
 					prefix = "load data infile 'ignored.csv' into table xt fields terminated by ',' set "
 				}
-				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, prefix+tc.assignments, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, context.Background(), prefix+tc.assignments)
 				defer stmt.Free()
 				var param *tree.ExternParam
 				if kind == "external" {
@@ -71,14 +68,11 @@ func TestInitNullMapRebindReturnsSameRules(t *testing.T) {
 }
 
 func TestExternalNullMapSurvivesPlanRebuild(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"create external table xt(a varchar(20),b varchar(20)) infile{'filepath'='ignored.csv'} fields terminated by ',' set a=nullif(a,'null'),a=nullif(a,''),b=nullif(b,'nil')", 1)
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	stmt := mustParseStmt(t, context.Background(), "create external table xt(a varchar(20),b varchar(20)) infile{'filepath'='ignored.csv'} fields terminated by ',' set a=nullif(a,'null'),a=nullif(a,''),b=nullif(b,'nil')")
 	defer stmt.Free()
 	for pass := range 20 {
-		built, err := BuildPlan(&mock.ctxt, stmt, false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, &mock.ctxt, stmt)
 		var stored tree.ExternParam
 		var raw string
 		for _, def := range built.GetDdl().GetCreateTable().GetTableDef().Defs {

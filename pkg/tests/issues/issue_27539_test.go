@@ -33,24 +33,20 @@ func TestIssue27539DeleteSetNullMaintainsSecondaryIndex(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf(
-			"dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
-		mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cleanupCancel()
-			mustExec(t, cleanupCtx, conn, "use mo_catalog")
-			mustExec(t, cleanupCtx, conn, fmt.Sprintf("drop database if exists `%s`", dbName))
+			testutils.RequireExec(t, cleanupCtx, conn, "use mo_catalog")
+			testutils.RequireExec(t, cleanupCtx, conn, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
 
 		createTables := func(t *testing.T, prefix string, indexed bool) (string, string, string) {
@@ -61,15 +57,15 @@ func TestIssue27539DeleteSetNullMaintainsSecondaryIndex(t *testing.T) {
 			if indexed {
 				indexDDL = ", key idx_parent(parent_id, note)"
 			}
-			mustExec(t, ctx, conn, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 				"create table %s(id int primary key, code varchar(20) unique)", parent))
-			mustExec(t, ctx, conn, fmt.Sprintf(`create table %s(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`create table %s(
 				child_id int primary key, parent_id int, note varchar(30)%s,
 				constraint fk_%s foreign key(parent_id) references %s(id) on delete set null)`,
 				child, indexDDL, prefix, parent))
-			mustExec(t, ctx, conn, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 				"insert into %s values (100, 'p100'), (200, 'p200')", parent))
-			mustExec(t, ctx, conn, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 				"insert into %s values (1,100,'s100-a'), (2,200,'s200-a'), (3,200,'s200-b')", child))
 			hiddenIndexTable := ""
 			if indexed {
@@ -139,13 +135,12 @@ func TestIssue27539DeleteSetNullMaintainsSecondaryIndex(t *testing.T) {
 			parent, child, hiddenIndexTable := createTables(t, prefix, indexed)
 			deleteSQL := fmt.Sprintf("delete from %s where id = ?", parent)
 			if prepared {
-				stmt, err := conn.PrepareContext(ctx, deleteSQL)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, deleteSQL)
 				defer stmt.Close()
-				_, err = stmt.ExecContext(ctx, 100)
+				_, err := stmt.ExecContext(ctx, 100)
 				require.NoError(t, err)
 			} else {
-				mustExec(t, ctx, conn, fmt.Sprintf("delete from %s where id = 100", parent))
+				testutils.RequireExec(t, ctx, conn, fmt.Sprintf("delete from %s where id = 100", parent))
 			}
 
 			assertSetNullState(t, child, hiddenIndexTable)
@@ -162,19 +157,19 @@ func TestIssue27539DeleteSetNullMaintainsSecondaryIndex(t *testing.T) {
 		})
 		t.Run("rollback restores composite secondary index", func(t *testing.T) {
 			parent, child, hiddenIndexTable := createTables(t, "rollback", true)
-			mustExec(t, ctx, conn, "begin")
-			mustExec(t, ctx, conn, fmt.Sprintf("delete from %s where id = 100", parent))
+			testutils.RequireExec(t, ctx, conn, "begin")
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("delete from %s where id = 100", parent))
 			assertSetNullState(t, child, hiddenIndexTable)
-			mustExec(t, ctx, conn, "rollback")
+			testutils.RequireExec(t, ctx, conn, "rollback")
 			assertOriginalState(t, parent, child, hiddenIndexTable)
 		})
 		t.Run("failed delete preserves composite secondary index", func(t *testing.T) {
 			parent, child, hiddenIndexTable := createTables(t, "failed_delete", true)
 			blocker := "failed_delete_blocker"
-			mustExec(t, ctx, conn, fmt.Sprintf(`create table %s(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`create table %s(
 				id int primary key, parent_id int,
 				foreign key(parent_id) references %s(id) on delete restrict)`, blocker, parent))
-			mustExec(t, ctx, conn, fmt.Sprintf("insert into %s values(1, 100)", blocker))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("insert into %s values(1, 100)", blocker))
 			_, err := conn.ExecContext(ctx, fmt.Sprintf("delete from %s where id = 100", parent))
 			require.Error(t, err)
 			assertOriginalState(t, parent, child, hiddenIndexTable)

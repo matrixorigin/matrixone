@@ -1,0 +1,92 @@
+name: Approved PR CI
+run-name: >-
+  ${{ github.event.label.name == 'ci:run-approved' && github.event.sender.id == 37929162 &&
+      github.event.sender.type == 'Bot' && github.event.sender.login == 'mergify[bot]' &&
+      format('CI label {0} {1}', github.event.number, github.event.pull_request.head.sha) || 'CI label ignored' }}
+
+on:
+  pull_request_target:
+    types: [labeled]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  # Skipped jobs can expose unexpanded names, and a skipped CI Required
+  # would satisfy protection. Only the verified publisher creates that check.
+  start:
+    name: Verify approval
+    if: >-
+      vars.FORK_CI_REPOSITORY == github.repository_id &&
+      github.event.label.name == 'ci:run-approved' && github.event.sender.id == 37929162 &&
+      github.event.sender.type == 'Bot' && github.event.sender.login == 'mergify[bot]'
+    permissions: &publish
+      contents: read
+      issues: read
+      checks: write
+      actions: read
+      pull-requests: read
+    runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    env:
+      PHASE: start
+    outputs:
+      check_id: ${{ steps.publish.outputs.check_id }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - &checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        id: trusted
+        if: success() || (cancelled() && env.PHASE == 'finish')
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/ci
+          persist-credentials: false
+      - &publisher
+        uses: &script actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        id: publish
+        env:
+          FORK_CI_REPOSITORY: ${{ vars.FORK_CI_REPOSITORY }}
+        with: &publish-check
+          script: |
+            const { publish } = require('./.github/ci/external-ci.cjs');
+            await publish({ github, context, core });
+
+  tests:
+    name: Approved revision
+    needs: start
+    if: needs.start.outputs.check_id != '' && needs.start.outputs.attempt == github.run_attempt
+    # The shared workflow narrows these permissions separately for each job.
+    permissions:
+      contents: read
+      issues: read
+      checks: read
+      actions: write
+      pull-requests: write
+    uses: ./.github/workflows/entrypoint.yaml
+    secrets: inherit
+
+  result:
+    name: Publish approved result
+    needs: [start, tests]
+    # Close the check even when the whole workflow was cancelled during tests.
+    if: always() && needs.start.outputs.check_id != ''
+    permissions: *publish
+    runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    env:
+      PHASE: finish
+      CHECK_ATTEMPT: ${{ needs.start.outputs.attempt }}
+      CHECK_ID: ${{ needs.start.outputs.check_id }}
+      VERIFIED_ATTEMPT: ${{ needs.tests.outputs.verified_attempt }}
+      CALL_RESULT: ${{ needs.tests.result }}
+    steps:
+      - *checkout
+      - *publisher
+      - name: Close cancelled check
+        if: cancelled() && steps.trusted.outcome == 'success' && steps.publish.outcome != 'success'
+        uses: *script
+        env:
+          FORK_CI_REPOSITORY: ${{ vars.FORK_CI_REPOSITORY }}
+          CALL_RESULT: cancelled
+        with: *publish-check

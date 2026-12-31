@@ -56,8 +56,7 @@ func TestIPPredicatesRegisteredExecutorsCoverSourceFamilies(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, tc.fn, []types.Type{tc.typ})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, tc.fn, []types.Type{tc.typ})
 			input := newVectorByType(mp, tc.typ, tc.values, nil)
 			t.Cleanup(func() { input.Free(mp) })
 			out, err := RunFunctionDirectly(proc, resolved.GetEncodedOverloadID(), []*vector.Vector{input}, len(tc.values))
@@ -319,8 +318,7 @@ func TestIPFunctionRegisteredExecutors(t *testing.T) {
 	}
 	run := func(t *testing.T, name string, typ types.Type, values any, flags []bool, length int, constant bool) *vector.Vector {
 		t.Helper()
-		resolved, err := GetFunctionByName(proc.Ctx, name, []types.Type{typ})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, proc.Ctx, name, []types.Type{typ})
 		input := makeInput(typ, values, flags, constant)
 		t.Cleanup(func() {
 			input.Free(mp)
@@ -357,8 +355,7 @@ func TestIPFunctionRegisteredExecutors(t *testing.T) {
 		for i, oid := range tc.types {
 			t.Run(tc.name+"/"+oid.String(), func(t *testing.T) {
 				typ := types.New(oid, 16, 0)
-				resolved, err := GetFunctionByName(proc.Ctx, tc.name, []types.Type{typ})
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, proc.Ctx, tc.name, []types.Type{typ})
 				_, overload := DecodeOverloadID(resolved.GetEncodedOverloadID())
 				require.Equal(t, int32(i+1), overload)
 				require.Equal(t, types.T_int32, resolved.GetReturnType().Oid)
@@ -398,8 +395,7 @@ func TestIPFunctionRegisteredExecutors(t *testing.T) {
 			if tc.oid == types.T_binary {
 				typ.Width = 1
 			}
-			resolved, err := GetFunctionByName(proc.Ctx, "inet_ntoa", []types.Type{typ})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "inet_ntoa", []types.Type{typ})
 			id, overload := DecodeOverloadID(resolved.GetEncodedOverloadID())
 			require.Equal(t, int32(INET_NTOA), id)
 			require.Equal(t, tc.overload, overload)

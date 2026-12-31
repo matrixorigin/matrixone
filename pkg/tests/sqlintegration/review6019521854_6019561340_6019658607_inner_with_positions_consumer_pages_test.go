@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 	"os"
 	"path/filepath"
@@ -43,22 +44,16 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const probeDB = "patrol163_pagination_review"
-		_, e := conn.ExecContext(ctx, "drop database if exists "+probeDB)
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "create database "+probeDB)
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "use "+probeDB)
-		require.NoError(t, e)
+		testutils.RequireExec(t, ctx, conn, "drop database if exists "+probeDB)
+		testutils.RequireExec(t, ctx, conn, "create database "+probeDB)
+		testutils.RequireExec(t, ctx, conn, "use "+probeDB)
 		defer func() { _, _ = conn.ExecContext(ctx, "drop database if exists "+probeDB) }()
 
 		rows := func(sqlText string) ([]string, error) {
@@ -213,13 +208,10 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 			// page stages: the positional CTE list renames each raw column by
 			// its ordinal, with distinct values proving which raw column landed
 			// under which explicit name.
-			_, e := conn.ExecContext(ctx, "drop table if exists patrol89_dup_cols")
-			require.NoError(t, e)
-			_, e = conn.ExecContext(ctx, "create table patrol89_dup_cols(c0 int, c1 int)")
-			require.NoError(t, e)
+			testutils.RequireExec(t, ctx, conn, "drop table if exists patrol89_dup_cols")
+			testutils.RequireExec(t, ctx, conn, "create table patrol89_dup_cols(c0 int, c1 int)")
 			defer conn.ExecContext(ctx, "drop table if exists patrol89_dup_cols")
-			_, e = conn.ExecContext(ctx, "insert into patrol89_dup_cols values (1, 4)")
-			require.NoError(t, e)
+			testutils.RequireExec(t, ctx, conn, "insert into patrol89_dup_cols values (1, 4)")
 			rows, qErr := conn.QueryContext(ctx, "WITH q(x, y) AS ((SELECT c0 AS dup, c1 AS dup FROM patrol89_dup_cols LIMIT 2) LIMIT 1) SELECT x, y FROM q")
 			require.NoErrorf(t, qErr, "real-table witness failed")
 			defer rows.Close()
@@ -282,11 +274,9 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 			// distinct parenthesized scopes compose inside out for ordinary
 			// (no-WITH) queries as well, whereas unparenthesized duplicate
 			// clauses on the same query block remain syntax errors.
-			_, tblErr := conn.ExecContext(ctx, "create table t1(a int)")
-			require.NoError(t, tblErr)
+			testutils.RequireExec(t, ctx, conn, "create table t1(a int)")
 			defer func() { _, _ = conn.ExecContext(ctx, "drop table if exists t1") }()
-			_, insErr := conn.ExecContext(ctx, "insert into t1 values (2), (1)")
-			require.NoError(t, insErr)
+			testutils.RequireExec(t, ctx, conn, "insert into t1 values (2), (1)")
 
 			expect(t, "(select a from t1 order by a) order by a desc", []string{"2", "1"})
 			expect(t, "(((select a from t1 order by a))) order by a", []string{"1", "2"})
@@ -329,8 +319,7 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 			dir := t.TempDir()
 			srcPath := filepath.Join(dir, "patrol102_source.csv")
 			require.NoError(t, os.WriteFile(srcPath, []byte("7,seven\n8,eight\n9,nine\n"), 0o644))
-			_, eErr := conn.ExecContext(ctx, fmt.Sprintf("CREATE EXTERNAL TABLE hd_ext_102 (id INT, label VARCHAR(20)) INFILE '%s' FIELDS TERMINATED BY ','", srcPath))
-			require.NoError(t, eErr)
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("CREATE EXTERNAL TABLE hd_ext_102 (id INT, label VARCHAR(20)) INFILE '%s' FIELDS TERMINATED BY ','", srcPath))
 			defer func() { _, _ = conn.ExecContext(ctx, "DROP TABLE IF EXISTS hd_ext_102") }()
 			var extCount int
 			require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM mo_catalog.mo_tables WHERE relname = 'hd_ext_102' AND relkind = 'e'").Scan(&extCount))
@@ -420,8 +409,7 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 		})
 		t.Run("finding_3_control_prepared_two_stage_reuse_and_empty", func(t *testing.T) {
 			q := "WITH q AS (SELECT 1 AS a UNION ALL SELECT 2 AS a) ((SELECT a FROM q LIMIT ?) ORDER BY a LIMIT 1 OFFSET ?)"
-			st, pErr := conn.PrepareContext(ctx, q)
-			require.NoError(t, pErr)
+			st := testutils.RequirePrepare(t, ctx, conn, q)
 			defer st.Close()
 			query := func(args ...any) []string {
 				rs, qErr := st.QueryContext(ctx, args...)
@@ -451,16 +439,14 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 			// marker on definitions the current binary authors itself.
 			const body = "WITH q AS ((SELECT 1 AS a UNION ALL SELECT 2 AS a ORDER BY a LIMIT 2) ORDER BY a LIMIT 1 OFFSET 1) SELECT a FROM q"
 			const legacy = "CREATE VIEW v_release_pages AS " + body
-			_, e := conn.ExecContext(ctx, legacy)
-			require.NoError(t, e)
+			testutils.RequireExec(t, ctx, conn, legacy)
 			// The current binary stamps every fresh definition with the
 			// current generation: the marker-free semantics cannot be
 			// authored in-band, so this cell only pins the fresh behavior
 			// here; the marker-free behavior is proven by the retained
 			// release-written catalog lifecycle in this run's evidence.
 			expect(t, "SELECT a FROM v_release_pages", []string{"2"})
-			_, e = conn.ExecContext(ctx, "DROP VIEW v_release_pages")
-			require.NoError(t, e)
+			testutils.RequireExec(t, ctx, conn, "DROP VIEW v_release_pages")
 
 		})
 
@@ -500,12 +486,9 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 			// The same-name/same-column physical x holding (1) would reverse the
 			// winner to row 1 if it captured the reference: the authored WITH
 			// must still own the page's scope.
-			_, derr := conn.ExecContext(ctx, "drop table if exists x")
-			require.NoError(t, derr)
-			_, cerr := conn.ExecContext(ctx, "create table x(a int)")
-			require.NoError(t, cerr)
-			_, ierr := conn.ExecContext(ctx, "insert into x values (1)")
-			require.NoError(t, ierr)
+			testutils.RequireExec(t, ctx, conn, "drop table if exists x")
+			testutils.RequireExec(t, ctx, conn, "create table x(a int)")
+			testutils.RequireExec(t, ctx, conn, "insert into x values (1)")
 			defer func() { _, _ = conn.ExecContext(ctx, "drop table if exists x") }()
 			require.Equal(t, []int{2}, wire109(t, pageSQL),
 				"a same-name physical x with a reversing winner must not capture the page's ORDER BY subquery")
@@ -516,8 +499,7 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 				"the derived equivalent, with the ORDER BY inside the WITH's lexical region, picks the same authored winner")
 			require.Equal(t, []int{2}, wire109(t, pageSQL),
 				"after the derived control the paginated shape still picks the authored winner")
-			_, derr2 := conn.ExecContext(ctx, "drop table if exists x")
-			require.NoError(t, derr2)
+			testutils.RequireExec(t, ctx, conn, "drop table if exists x")
 
 			// The preserved unpaged inner owner under a real enclosing page: the
 			// WITH-bearing level has no local clauses of its own, so its
@@ -574,8 +556,7 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 
 			wire110 := func(t *testing.T, sql string) []int {
 				t.Helper()
-				stmt110, perr := conn.PrepareContext(ctx, sql)
-				require.NoError(t, perr)
+				stmt110 := testutils.RequirePrepare(t, ctx, conn, sql)
 				defer func() { require.NoError(t, stmt110.Close()) }()
 				rows110, qerr := stmt110.QueryContext(ctx)
 				require.NoError(t, qerr)
@@ -595,17 +576,13 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 			}
 			require.Equal(t, []int{2}, wire110(t, sql110),
 				"no physical x: the generated page owning the child's clauses binds x's scope (max=2), not an absent name")
-			_, derr := conn.ExecContext(ctx, "drop table if exists x")
-			require.NoError(t, derr)
-			_, cerr := conn.ExecContext(ctx, "create table x(a int)")
-			require.NoError(t, cerr)
-			_, ierr := conn.ExecContext(ctx, "insert into x values (1)")
-			require.NoError(t, ierr)
+			testutils.RequireExec(t, ctx, conn, "drop table if exists x")
+			testutils.RequireExec(t, ctx, conn, "create table x(a int)")
+			testutils.RequireExec(t, ctx, conn, "insert into x values (1)")
 			defer func() { _, _ = conn.ExecContext(ctx, "drop table if exists x") }()
 			require.Equal(t, []int{2}, wire110(t, sql110),
 				"a same-name physical x(1) must not reverse the page's winner: the authored CTE still owns the moved ORDER BY")
-			_, derr2 := conn.ExecContext(ctx, "drop table if exists x")
-			require.NoError(t, derr2)
+			testutils.RequireExec(t, ctx, conn, "drop table if exists x")
 		})
 	})
 }
@@ -619,20 +596,15 @@ func TestReview6090RootSelectIntoAssignmentComposesPages(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, "create database if not exists into_page_db")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "use into_page_db")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create database if not exists into_page_db")
+		testutils.RequireExec(t, ctx, conn, "use into_page_db")
 		defer func() { _, _ = conn.ExecContext(ctx, "drop database if exists into_page_db") }()
-		_, err = conn.ExecContext(ctx, "WITH q AS (SELECT 1 AS a UNION ALL SELECT 2 AS a) (SELECT a FROM q LIMIT 2) ORDER BY a LIMIT 1 OFFSET 1 INTO @pgx")
+		_, err := conn.ExecContext(ctx, "WITH q AS (SELECT 1 AS a UNION ALL SELECT 2 AS a) (SELECT a FROM q LIMIT 2) ORDER BY a LIMIT 1 OFFSET 1 INTO @pgx")
 		require.NoErrorf(t, err, "the proper-root assignment composes through the paginated WITH-paren body")
 		var assigned int
 		rows, qerr := conn.QueryContext(ctx, "SELECT @pgx")
@@ -662,35 +634,26 @@ func TestLazyBroadcastProbeKeepsAdmissionSpaceIntact(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const probeDB = "patrol170_lazy_broadcast"
-		_, e := conn.ExecContext(ctx, "drop database if exists "+probeDB)
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "create database "+probeDB)
-		require.NoError(t, e)
+		testutils.RequireExec(t, ctx, conn, "drop database if exists "+probeDB)
+		testutils.RequireExec(t, ctx, conn, "create database "+probeDB)
 		// The fixture owns the lease through the callback scope: a plain
 		// defer registers the checked fresh-context cleanup immediately
 		// after the successful CREATE and before USE, so it runs inside
 		// the callback (where the fixture still decides failures) and is
 		// never missed if a later setup step errors.
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+probeDB)
-		_, e = conn.ExecContext(ctx, "use "+probeDB)
-		require.NoError(t, e)
+		testutils.RequireExec(t, ctx, conn, "use "+probeDB)
 
-		_, e = conn.ExecContext(ctx, "create table k147x(v int)")
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "insert into k147x values (-1)")
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "create table empty147(v int)")
-		require.NoError(t, e)
+		testutils.RequireExec(t, ctx, conn, "create table k147x(v int)")
+		testutils.RequireExec(t, ctx, conn, "insert into k147x values (-1)")
+		testutils.RequireExec(t, ctx, conn, "create table empty147(v int)")
 
 		rowsOf := func(t *testing.T, sqlText string) []int {
 			t.Helper()
@@ -749,32 +712,25 @@ func TestReview6068PreparedChildOnlyCtasRealRoute(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const probeDB = "patrol208_ctas_child_review"
-		_, e := conn.ExecContext(ctx, "drop database if exists "+probeDB)
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "create database "+probeDB)
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "use "+probeDB)
-		require.NoError(t, e)
+		testutils.RequireExec(t, ctx, conn, "drop database if exists "+probeDB)
+		testutils.RequireExec(t, ctx, conn, "create database "+probeDB)
+		testutils.RequireExec(t, ctx, conn, "use "+probeDB)
 		defer func() { _, _ = conn.ExecContext(ctx, "drop database if exists "+probeDB) }()
 
 		// The reviewers' exact public prepared shape: the merge-base child-only
 		// CTAS (no WITH) stays accepted through the real PREPARE/EXECUTE route.
-		_, e = conn.ExecContext(ctx, "PREPARE p FROM 'CREATE TABLE ctas_page AS (SELECT 7 AS a LIMIT 1) LIMIT 1'")
+		_, e := conn.ExecContext(ctx, "PREPARE p FROM 'CREATE TABLE ctas_page AS (SELECT 7 AS a LIMIT 1) LIMIT 1'")
 		require.NoErrorf(t, e, "the child-only CTAS must stay accepted through the real public PREPARE route")
 		_, e = conn.ExecContext(ctx, "EXECUTE p")
 		require.NoErrorf(t, e, "the prepared child-only CTAS must execute")
-		_, e = conn.ExecContext(ctx, "DEALLOCATE PREPARE p")
-		require.NoError(t, e)
+		testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE p")
 		rowsPage, e := conn.QueryContext(ctx, "select a from ctas_page")
 		require.NoErrorf(t, e, "the created CTAS table is readable")
 		defer rowsPage.Close()
@@ -805,16 +761,13 @@ func TestReview6068PreparedChildOnlyCtasRealRoute(t *testing.T) {
 
 		// The enclosing-WITH control: the declared CTE wins over a deliberate
 		// physical homonym with a different value and identity.
-		_, e = conn.ExecContext(ctx, "create table w(a int)")
-		require.NoError(t, e)
-		_, e = conn.ExecContext(ctx, "insert into w values (42)")
-		require.NoError(t, e)
+		testutils.RequireExec(t, ctx, conn, "create table w(a int)")
+		testutils.RequireExec(t, ctx, conn, "insert into w values (42)")
 		_, e = conn.ExecContext(ctx, "PREPARE pw FROM 'CREATE TABLE ctas_with AS WITH w AS (SELECT 99 AS a) (SELECT a FROM w) LIMIT 1'")
 		require.NoErrorf(t, e, "the enclosing-WITH CTAS prepares")
 		_, e = conn.ExecContext(ctx, "EXECUTE pw")
 		require.NoErrorf(t, e, "the enclosing-WITH CTAS executes")
-		_, e = conn.ExecContext(ctx, "DEALLOCATE PREPARE pw")
-		require.NoError(t, e)
+		testutils.RequireExec(t, ctx, conn, "DEALLOCATE PREPARE pw")
 		rowsWith, e := conn.QueryContext(ctx, "select a from ctas_with")
 		require.NoError(t, e)
 		defer rowsWith.Close()
@@ -828,8 +781,7 @@ func TestReview6068PreparedChildOnlyCtasRealRoute(t *testing.T) {
 
 		exec := func(query string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		exec("create table src(a int default 7, b int)")
 		exec("insert into src values (5,1),(3,2),(4,3),(1,4),(2,5)")

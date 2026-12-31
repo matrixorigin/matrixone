@@ -267,14 +267,14 @@ func TestPreparedVariadicRuntimeSourceDomains(t *testing.T) {
 		sourceDomainCase{
 			name: "projected IN with constant string list",
 			sql:  "prepare p from 'select x in (''1'',''2'') from (select ? as x limit 1) d'",
-			fn:   "=", values: []ParamValue{decimal("1.0")},
-			want: []types.T{types.T_float64, types.T_float64},
+			fn:   "in", values: []ParamValue{decimal("1.0")},
+			want: []types.T{types.T_decimal128, types.T_decimal128, types.T_decimal128},
 		},
 		sourceDomainCase{
 			name: "retained BETWEEN with constant string bounds",
 			sql:  "prepare p from 'select x between ''1'' and ''2'' from (select ? as x limit 1) d'",
 			fn:   "between", values: []ParamValue{decimal("10")},
-			want: []types.T{types.T_float64, types.T_float64, types.T_float64},
+			want: []types.T{types.T_decimal128, types.T_decimal128, types.T_decimal128},
 		},
 		sourceDomainCase{
 			name: "grouped coalesce without operand casts",
@@ -301,8 +301,7 @@ func TestPreparedVariadicRuntimeSourceDomains(t *testing.T) {
 	)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, tc.sql)
 			plan := prepared.GetDcl().GetPrepare().Plan
 			snapshot := plan.String()
 			params := make([]any, len(tc.values))
@@ -315,8 +314,14 @@ func TestPreparedVariadicRuntimeSourceDomains(t *testing.T) {
 			require.Equal(t, snapshot, plan.String(), "cached PREPARE template changed")
 			fn := findPlanFunctionExpr(filled, tc.fn)
 			require.NotNil(t, fn)
+			operands := fn.GetF().Args
+			if tc.fn == "in" {
+				require.Len(t, operands, 2)
+				operands = append([]*Expr{operands[0]}, operands[1].GetList().GetList()...)
+				require.Len(t, operands, len(tc.want))
+			}
 			for i, want := range tc.want {
-				require.Equal(t, want, types.T(fn.GetF().Args[i].Typ.Id), fn.String())
+				require.Equal(t, want, types.T(operands[i].Typ.Id), fn.String())
 			}
 		})
 	}
@@ -325,9 +330,7 @@ func TestPreparedVariadicRuntimeSourceDomains(t *testing.T) {
 func TestPreparedCommonValueStringMarkerWithFixedDecimalPeer(t *testing.T) {
 	for _, name := range []string{"coalesce", "greatest", "least"} {
 		t.Run(name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"prepare p from 'select "+name+"(?, cast(9007199254740992.0000000001 as decimal(38,10))) = cast(9007199254740992.0000000002 as decimal(38,10))'")
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare p from 'select "+name+"(?, cast(9007199254740992.0000000001 as decimal(38,10))) = cast(9007199254740992.0000000002 as decimal(38,10))'")
 			template := prepared.GetDcl().GetPrepare().Plan
 			before := template.String()
 			values := []any{ParamValue{
@@ -365,9 +368,7 @@ func TestPreparedCommonValueStringMarkerWithFixedDecimalPeer(t *testing.T) {
 		{"nested arithmetic peer", "greatest(?, coalesce(?, cast(1 as decimal(38,10)))+0)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"prepare p from 'select "+tc.expr+" = cast(9007199254740992.0000000002 as decimal(38,10))'")
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare p from 'select "+tc.expr+" = cast(9007199254740992.0000000002 as decimal(38,10))'")
 			template := prepared.GetDcl().GetPrepare().Plan
 			before := template.String()
 			values := []any{ParamValue{Value: "9007199254740992.0000000002", SourceType: types.T_varchar.ToType(),
@@ -389,9 +390,7 @@ func TestPreparedCommonValueStringMarkerWithFixedDecimalPeer(t *testing.T) {
 }
 
 func TestPreparedFixedDecimalPrefixReservesIntegralDigits(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare p from 'select least(?, cast(1.25 as decimal(10,2)))'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare p from 'select least(?, cast(1.25 as decimal(10,2)))'")
 	template := prepared.GetDcl().GetPrepare().Plan
 	before := template.String()
 	value := "123456789." + strings.Repeat("0", 67) + "1"
@@ -409,9 +408,7 @@ func TestPreparedFixedDecimalPrefixReservesIntegralDigits(t *testing.T) {
 }
 
 func TestPreparedFixedDecimalPrefixReservesRoundingCarry(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare p from 'select least(?, cast(1.25 as decimal(10,2)))'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare p from 'select least(?, cast(1.25 as decimal(10,2)))'")
 	template := prepared.GetDcl().GetPrepare().Plan
 	before := template.String()
 	for _, tc := range []struct {
@@ -438,9 +435,7 @@ func TestPreparedFixedDecimalPrefixReservesRoundingCarry(t *testing.T) {
 }
 
 func TestPreparedRoundRebindsNestedFixedDecimalChild(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare p from 'select greatest(?,round(coalesce(?,cast(9007199254740992.0000000001 as decimal(38,10))),10))'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare p from 'select greatest(?,round(coalesce(?,cast(9007199254740992.0000000001 as decimal(38,10))),10))'")
 	template := prepared.GetDcl().GetPrepare().Plan
 	before := template.String()
 	p := ParamValue{Value: "9007199254740992.0000000002", SourceType: types.T_varchar.ToType(),
@@ -455,9 +450,7 @@ func TestPreparedRoundRebindsNestedFixedDecimalChild(t *testing.T) {
 	require.Equal(t, int32(10), round.Typ.Scale, round.String())
 	require.Equal(t, int32(types.T_decimal128), round.GetF().Args[0].Typ.Id, round.String())
 
-	explicit, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare p from 'select round(cast(coalesce(?,cast(9007199254740992.0000000001 as decimal(38,10))) as double),10)'")
-	require.NoError(t, err)
+	explicit := mustPlanSQL(t, "prepare p from 'select round(cast(coalesce(?,cast(9007199254740992.0000000001 as decimal(38,10))) as double),10)'")
 	explicitPlan := explicit.GetDcl().GetPrepare().Plan
 	filled, specialized, err = FillValuesOfParamsInPlanWithSpecialization(context.Background(), explicitPlan, []any{p})
 	require.NoError(t, err)
@@ -470,9 +463,7 @@ func TestPreparedRoundRebindsNestedFixedDecimalChild(t *testing.T) {
 func TestPreparedRoundAndTruncateKeepRuntimeValueDomain(t *testing.T) {
 	for _, name := range []string{"round", "truncate"} {
 		t.Run(name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"prepare p from 'select "+name+"(?,?)'")
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare p from 'select "+name+"(?,?)'")
 			template := prepared.GetDcl().GetPrepare().Plan
 			require.Equal(t, []int32{0, 1}, PreparedPlanNumericFallbackParamPositions(template),
 				"value overload and integer precision each require execution-time source decoding")
@@ -505,17 +496,13 @@ func TestPreparedRoundAndTruncateKeepRuntimeValueDomain(t *testing.T) {
 			require.NotNil(t, fn)
 			require.True(t, types.T(fn.GetF().Args[0].Typ.Id).IsDecimal(), fn.String())
 
-			explicit, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"prepare p from 'select "+name+"(cast(? as decimal(10,2)),1)'")
-			require.NoError(t, err)
+			explicit := mustPlanSQL(t, "prepare p from 'select "+name+"(cast(? as decimal(10,2)),1)'")
 			explicitPlan := explicit.GetDcl().GetPrepare().Plan
 			require.Empty(t, PreparedPlanNumericFallbackParamPositions(explicitPlan))
 
 			for _, valueExpr := range []string{"cast(? as decimal(10,2))", "(select cast(? as decimal(10,2)))"} {
-				stmt, parseErr := parsers.ParseOne(context.Background(), dialect.MYSQL,
-					"select "+name+"("+valueExpr+",1)", 1)
-				require.NoError(t, parseErr)
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				stmt := mustParseStmt(t, context.Background(), "select "+name+"("+valueExpr+",1)")
+				mock := newTestOptimizer(t)
 				source := types.T_varchar.ToType()
 				bound, bindErr := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: source}}, []any{ParamValue{Value: "1.46", SourceType: source, HasSourceType: true}})
 				require.NoError(t, bindErr)
@@ -539,10 +526,9 @@ func TestPreparedRoundAndTruncateKeepRuntimeValueDomain(t *testing.T) {
 				{"explicit_double_input", "select cast(" + name + "(cast(? as double),1) as decimal(20,1))", false},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-					require.NoError(t, err)
+					stmt := mustParseStmt(t, context.Background(), tc.sql)
 					t.Cleanup(stmt.Free)
-					mock := NewMockOptimizer(false, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					proc := mock.ctxt.GetProcess()
 					params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 					t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
@@ -578,7 +564,7 @@ func TestPreparedRoundAndTruncateKeepRuntimeValueDomain(t *testing.T) {
 				{"precision_error", "missing_precision_column", "1.46", true},
 			} {
 				t.Run("context_restored/"+tc.name, func(t *testing.T) {
-					mock := NewMockOptimizer(false, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					source := types.T_varchar.ToType()
 					ctx := withPreparedSourceBindings(context.Background(),
 						[]PreparedSourceBinding{{Position: 0, Type: source}},

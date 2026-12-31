@@ -1086,8 +1086,7 @@ func TestRegexpFunctionsPreserveBinaryOverloadDomain(t *testing.T) {
 			{name: "regexp_substr", args: []types.Type{subject, subject, int64Type, int64Type, text}},
 			{name: "regexp_replace", args: []types.Type{subject, subject, subject, int64Type, int64Type, text}},
 		} {
-			resolved, err := GetFunctionByName(context.Background(), tc.name, tc.args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), tc.name, tc.args)
 			_, needsCast := resolved.ShouldDoImplicitTypeCast()
 			require.Equal(t, tc.wantCast, needsCast, "%s(%s)", tc.name, oid)
 			if tc.name == "regexp_substr" || tc.name == "regexp_replace" {
@@ -1152,8 +1151,7 @@ func TestRegexpFunctionsRejectStaticMixedStringDomains(t *testing.T) {
 		{name: "regexp_replace", args: []types.Type{text, text, blob}},
 	} {
 		t.Run("accepted_"+tc.name, func(t *testing.T) {
-			_, err := GetFunctionByName(ctx, tc.name, tc.args)
-			require.NoError(t, err)
+			mustResolveFunction(t, ctx, tc.name, tc.args)
 		})
 	}
 }

@@ -39,19 +39,16 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 			defer cancel()
 
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
-			admissionCN, err := c.GetCNService(1)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
+			admissionCN := testutils.RequireCN(t, c, 1)
 			port := cn.GetServiceConfig().CN.Frontend.Port
 			admissionPort := admissionCN.GetServiceConfig().CN.Frontend.Port
 			require.NotEqual(t, port, admissionPort,
 				"the quota mutation and admission check must use distinct CNs")
 
-			sysDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-			require.NoError(t, err)
+			sysDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 			defer sysDB.Close()
-			execSQLRequire(t, ctx, sysDB, "set role moadmin")
+			testutils.RequireExec(t, ctx, sysDB, "set role moadmin")
 
 			accountName := "issue_26087"
 			defer func() {
@@ -59,26 +56,25 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 				defer cleanupCancel()
 				execSQLMaybe(t, cleanupCtx, sysDB, "drop account if exists "+accountName)
 			}()
-			execSQLRequire(t, ctx, sysDB, "drop account if exists "+accountName)
+			testutils.RequireExec(t, ctx, sysDB, "drop account if exists "+accountName)
 			accountID := testutils.CreateAccount(t, c, accountName, "111")
-			execSQLRequire(t, ctx, sysDB, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
-			execSQLRequire(t, ctx, sysDB, "select mo_feature_registry_upsert('snapshot', 'Snapshot feature', '{\"allowed_scope\":[\"account\",\"database\",\"table\"]}', true)")
-			execSQLRequire(t, ctx, sysDB, fmt.Sprintf("select mo_feature_limit_upsert(%d, 'branch', '', 1)", accountID))
-			execSQLRequire(t, ctx, sysDB, fmt.Sprintf("select mo_feature_limit_upsert(%d, 'snapshot', 'table', -1)", accountID))
+			testutils.RequireExec(t, ctx, sysDB, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
+			testutils.RequireExec(t, ctx, sysDB, "select mo_feature_registry_upsert('snapshot', 'Snapshot feature', '{\"allowed_scope\":[\"account\",\"database\",\"table\"]}', true)")
+			testutils.RequireExec(t, ctx, sysDB, fmt.Sprintf("select mo_feature_limit_upsert(%d, 'branch', '', 1)", accountID))
+			testutils.RequireExec(t, ctx, sysDB, fmt.Sprintf("select mo_feature_limit_upsert(%d, 'snapshot', 'table', -1)", accountID))
 
-			tenantDB, err := sql.Open("mysql", fmt.Sprintf("%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port))
-			require.NoError(t, err)
+			tenantDB := testutils.OpenMySQL(t, fmt.Sprintf("%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port))
 			defer tenantDB.Close()
 			tenantDB.SetMaxOpenConns(2)
 			var tenantAccountID uint32
 			require.NoError(t, tenantDB.QueryRowContext(ctx, "select current_account_id()").Scan(&tenantAccountID))
 			require.Equal(t, uint32(accountID), tenantAccountID)
-			execSQLRequire(t, ctx, tenantDB, "create database branch_quota_race")
-			execSQLRequire(t, ctx, tenantDB, "create table branch_quota_race.src (a int primary key)")
-			execSQLRequire(t, ctx, tenantDB, "create table branch_quota_race.mode_probe (a int primary key)")
-			execSQLRequire(t, ctx, tenantDB, "create table branch_quota_race.logtail_marker (a int primary key)")
-			execSQLRequire(t, ctx, tenantDB, "insert into branch_quota_race.src values (1)")
-			execSQLRequire(t, ctx, tenantDB, "create snapshot issue_26087_sp for table branch_quota_race src")
+			testutils.RequireExec(t, ctx, tenantDB, "create database branch_quota_race")
+			testutils.RequireExec(t, ctx, tenantDB, "create table branch_quota_race.src (a int primary key)")
+			testutils.RequireExec(t, ctx, tenantDB, "create table branch_quota_race.mode_probe (a int primary key)")
+			testutils.RequireExec(t, ctx, tenantDB, "create table branch_quota_race.logtail_marker (a int primary key)")
+			testutils.RequireExec(t, ctx, tenantDB, "insert into branch_quota_race.src values (1)")
+			testutils.RequireExec(t, ctx, tenantDB, "create snapshot issue_26087_sp for table branch_quota_race src")
 			waitForCatalog := func(
 				description string,
 				probe func(context.Context) (bool, error),
@@ -102,13 +98,11 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 			// Keep one connection on CN-B alive across quota mutations committed on
 			// CN-A. This excludes login/setup convergence from the assertion: each
 			// DATA BRANCH statement must install its own TN-ordered catalog frontier.
-			admissionDB, err := sql.Open("mysql", fmt.Sprintf(
+			admissionDB := testutils.OpenMySQL(t, fmt.Sprintf(
 				"%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, admissionPort))
-			require.NoError(t, err)
 			defer admissionDB.Close()
 			admissionDB.SetMaxOpenConns(1)
-			admissionConn, err := admissionDB.Conn(ctx)
-			require.NoError(t, err)
+			admissionConn := testutils.RequireConn(t, ctx, admissionDB)
 			defer admissionConn.Close()
 			var quotaProbe int
 			require.NoError(t, admissionConn.QueryRowContext(ctx, "select 1").Scan(&quotaProbe))
@@ -116,7 +110,7 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 
 			setBranchQuota := func(quota int) {
 				t.Helper()
-				execSQLRequire(t, ctx, sysDB, fmt.Sprintf(
+				testutils.RequireExec(t, ctx, sysDB, fmt.Sprintf(
 					"select mo_feature_limit_upsert(%d, 'branch', '', %d)", accountID, quota))
 			}
 			createCrossCNBranch := func(name string) error {
@@ -150,10 +144,8 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 			require.NoError(t, createCrossCNBranch("cross_cn_finite_from_disabled"))
 			require.NoError(t, deleteCrossCNBranch("cross_cn_finite_from_disabled"))
 
-			conn1, err := tenantDB.Conn(ctx)
-			require.NoError(t, err)
-			conn2, err := tenantDB.Conn(ctx)
-			require.NoError(t, err)
+			conn1 := testutils.RequireConn(t, ctx, tenantDB)
+			conn2 := testutils.RequireConn(t, ctx, tenantDB)
 
 			execCtx, cancelExec := context.WithCancel(ctx)
 			defer func() {
@@ -278,7 +270,7 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 							"select a from branch_quota_race."+tableName).Scan(&value))
 						require.Equal(t, 1, value)
 					}
-					execSQLRequire(t, ctx, sysDB, "drop snapshot "+snapshotName)
+					testutils.RequireExec(t, ctx, sysDB, "drop snapshot "+snapshotName)
 					snapshotReleased = true
 					if terminalPath.wantRows != 0 {
 						require.NoError(t, execConn(conn1, "data branch delete table branch_quota_race."+tableName))
@@ -324,7 +316,7 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 			require.NoError(t, execConn(conn1, "create database branch_quota_source"))
 			require.NoError(t, execConn(conn1, "create table branch_quota_source.t1 (a int primary key)"))
 			require.NoError(t, execConn(conn1, "create table branch_quota_source.t2 (a int primary key)"))
-			execSQLRequire(t, ctx, sysDB, fmt.Sprintf("select mo_feature_limit_upsert(%d, 'branch', '', 3)", accountID))
+			testutils.RequireExec(t, ctx, sysDB, fmt.Sprintf("select mo_feature_limit_upsert(%d, 'branch', '', 3)", accountID))
 
 			createErrs = runConcurrent(
 				struct {
@@ -348,7 +340,7 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 
 			require.NoError(t, execConn(conn1, "data branch delete table branch_quota_race.b1"))
 			require.NoError(t, execConn(conn1, "data branch delete database branch_quota_destination"))
-			execSQLRequire(t, ctx, sysDB, fmt.Sprintf("select mo_feature_limit_upsert(%d, 'branch', '', 1)", accountID))
+			testutils.RequireExec(t, ctx, sysDB, fmt.Sprintf("select mo_feature_limit_upsert(%d, 'branch', '', 1)", accountID))
 
 			// Scope the alternate mode to this tenant. Changing the CN default
 			// also changes task-storage transactions on existing RC connections.
@@ -462,8 +454,7 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 			optimisticDB.SetMaxOpenConns(creators)
 			creatorConnections := make([]*sql.Conn, 0, creators)
 			for range creators {
-				conn, err := optimisticDB.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, optimisticDB)
 				defer conn.Close()
 				require.NoError(t, execConn(conn, "set session transaction isolation level repeatable read"))
 				creatorConnections = append(creatorConnections, conn)

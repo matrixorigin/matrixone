@@ -114,12 +114,13 @@ type searcher struct {
 	limit    uint64
 	snapshot *plan.Snapshot
 
-	// iterative is set for mode=iterative: a membership search widens in rounds.
+	// iterative widens a membership search in rounds.
 	// resultLimit is the row count of the query and maxLimit caps limit while it
 	// widens.
-	iterative   bool
-	resultLimit uint64
-	maxLimit    uint64
+	iterative                bool
+	exactFallbackOnShortPage bool
+	resultLimit              uint64
+	maxLimit                 uint64
 	// exactThreshold is the largest membership searched by scanning its vectors.
 	exactThreshold uint64
 	// queryType is the vector type of the query, searched as it is.
@@ -183,16 +184,17 @@ func newSearcher(proc *process.Process, spec *plan.IndexSearchScan, req searchpl
 		}
 	}
 	s := &searcher{
-		proc:        proc,
-		idxcfg:      idxcfg,
-		tblcfg:      tblcfg,
-		query:       req.QueryPayload,
-		limit:       max(req.CandidateBudget, 1),
-		snapshot:    spec.ScanSnapshot,
-		resultLimit: req.ResultLimit,
-		maxLimit:    req.MaxInternalTopK,
-		iterative:   opts.Iterative,
-		queryType:   req.QueryType.Id,
+		proc:                     proc,
+		idxcfg:                   idxcfg,
+		tblcfg:                   tblcfg,
+		query:                    req.QueryPayload,
+		limit:                    max(req.CandidateBudget, 1),
+		snapshot:                 spec.ScanSnapshot,
+		resultLimit:              req.ResultLimit,
+		maxLimit:                 req.MaxInternalTopK,
+		iterative:                opts.Iterative,
+		exactFallbackOnShortPage: opts.ExactFallbackOnShortPage,
+		queryType:                req.QueryType.Id,
 	}
 	if opts.PrefilterExactThreshold > 0 {
 		s.exactThreshold = uint64(opts.PrefilterExactThreshold)
@@ -267,14 +269,15 @@ func search[T types.ArrayElement](s *searcher) ([]int64, []float64, error) {
 		cacheKey = veccache.SnapshotKey(s.tblcfg.IndexTable, *ets)
 	}
 	rt := vectorindex.RuntimeConfig{
-		Limit:           uint(s.limit),
-		OrigFuncName:    s.tblcfg.OrigFuncName,
-		Membership:      s.membership,
-		MembershipCount: s.membershipCount,
-		Iterative:       s.iterative,
-		ExactThreshold:  s.exactThreshold,
-		ResultLimit:     uint(s.resultLimit),
-		MaxLimit:        uint(s.maxLimit),
+		Limit:                    uint(s.limit),
+		OrigFuncName:             s.tblcfg.OrigFuncName,
+		Membership:               s.membership,
+		MembershipCount:          s.membershipCount,
+		Iterative:                s.iterative,
+		ExactFallbackOnShortPage: s.exactFallbackOnShortPage,
+		ExactThreshold:           s.exactThreshold,
+		ResultLimit:              uint(s.resultLimit),
+		MaxLimit:                 uint(s.maxLimit),
 	}
 	keys, distances, err := veccache.Cache.Search(sp, cacheKey, newAlgo(s.idxcfg, s.tblcfg, s.queryType), query, rt)
 	if err != nil {

@@ -18,8 +18,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -40,8 +38,7 @@ func (restoredWindowTestCtx) GetContext() context.Context {
 }
 
 func restoredGuardSelect(t *testing.T, body string) (*tree.Select, bool) {
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, body, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), body)
 	sel, ok := stmt.(*tree.Select)
 	require.True(t, ok, "expected *tree.Select for: %s", body)
 	return restoredLegacyInnerWindow(restoredWindowTestCtx{}, "db1", "v1", sel)

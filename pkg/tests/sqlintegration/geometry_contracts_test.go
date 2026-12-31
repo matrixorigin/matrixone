@@ -21,6 +21,7 @@ import (
 	"fmt"
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 	"testing"
 	"time"
@@ -28,12 +29,10 @@ import (
 
 func TestGeometryContracts(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
@@ -93,8 +92,7 @@ func TestGeometryContracts(t *testing.T) {
 			t.Run(fmt.Sprintf("prepared=%v", prepared), func(t *testing.T) {
 				var rows *sql.Rows
 				if prepared {
-					stmt, err := conn.PrepareContext(ctx, query)
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, query)
 					defer stmt.Close()
 					rows, err = stmt.QueryContext(ctx)
 					require.NoError(t, err)
@@ -133,8 +131,7 @@ func TestGeometryContracts(t *testing.T) {
 		require.ErrorContains(t, err, "constant integer")
 		for _, srid := range []int{0, 4326, 0} {
 			func() {
-				stmt, err := conn.PrepareContext(ctx, fmt.Sprintf("select st_geomfromtext(?,%d)", srid))
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, fmt.Sprintf("select st_geomfromtext(?,%d)", srid))
 				defer stmt.Close()
 				want := append([]byte(nil), expected...)
 				if srid == 0 {

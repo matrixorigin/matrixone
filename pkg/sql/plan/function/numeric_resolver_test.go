@@ -426,8 +426,7 @@ func TestResolveNumericIntegerDivDomains(t *testing.T) {
 			require.Equal(t, test.wantRight, got.right.Oid)
 			require.Equal(t, test.wantResult, got.result.Oid)
 
-			resolved, err := GetFunctionByName(context.Background(), "div", []types.Type{test.left, test.right})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), "div", []types.Type{test.left, test.right})
 			targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			if test.left.Oid == test.wantLeft && test.right.Oid == test.wantRight {
 				require.False(t, shouldCast)

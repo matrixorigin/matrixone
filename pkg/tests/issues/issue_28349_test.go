@@ -38,20 +38,17 @@ func TestIssue28349AutoIncrementPublicPaths(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		dbName := testutils.GetDatabaseName(t)
 		dsn := fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?multiStatements=true",
 			cn.GetServiceConfig().CN.Frontend.Port,
 		)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(t *testing.T, statement string) {
 			t.Helper()
@@ -145,8 +142,7 @@ func TestIssue28349AutoIncrementPublicPaths(t *testing.T) {
 			defer func() {
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cleanupCancel()
-				_, err := conn.ExecContext(cleanupCtx, "set auto_increment_increment = 1")
-				require.NoError(t, err)
+				testutils.RequireExec(t, cleanupCtx, conn, "set auto_increment_increment = 1")
 			}()
 			for _, increment := range []int{1, 3} {
 				exec(t, fmt.Sprintf("set auto_increment_increment = %d", increment))
@@ -182,10 +178,9 @@ func TestIssue28349AutoIncrementPublicPaths(t *testing.T) {
 				require.Equal(t, [][]int64{{1, 1}}, queryInt64Rows(t, "select id,b from ai_aux where a='ab1' and b=1", 2))
 				exec(t, "update ai_aux set b=3 where id=2")
 				require.Equal(t, [][]int64{{1, 1}, {2, 3}}, queryInt64Rows(t, "select id,b from ai_aux order by id", 2))
-				stmt, err := conn.PrepareContext(ctx, "insert ignore into ai_aux(a,b) values (?,?)")
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, "insert ignore into ai_aux(a,b) values (?,?)")
 				defer stmt.Close()
-				_, err = stmt.ExecContext(ctx, "xy1", 4)
+				_, err := stmt.ExecContext(ctx, "xy1", 4)
 				require.NoError(t, err)
 				_, err = stmt.ExecContext(ctx, "xy1", 4)
 				require.NoError(t, err)
@@ -226,10 +221,9 @@ func TestIssue28349AutoIncrementPublicPaths(t *testing.T) {
 			require.Equal(t, int64(2), queryInt64(t, "select count(*) from ai_irregular"))
 			assertNoRejectedPostings()
 
-			stmt, err := conn.PrepareContext(ctx, "insert ignore into ai_irregular(uk,g,body) values (?,0,?)")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "insert ignore into ai_irregular(uk,g,body) values (?,0,?)")
 			defer stmt.Close()
-			_, err = stmt.ExecContext(ctx, 3, "delta")
+			_, err := stmt.ExecContext(ctx, 3, "delta")
 			require.NoError(t, err)
 			_, err = stmt.ExecContext(ctx, 3, "rejected")
 			require.NoError(t, err)
@@ -319,18 +313,14 @@ func TestIssue28349AutoIncrementPublicPaths(t *testing.T) {
 		exec(t, "set auto_increment_increment=1; set auto_increment_offset=1")
 		exec(t, "insert into ai_remote(v) values (0)")
 		require.Equal(t, int64(1), queryInt64(t, "select id from ai_remote"))
-		cn1, err := c.GetCNService(1)
-		require.NoError(t, err)
-		other, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true",
+		cn1 := testutils.RequireCN(t, c, 1)
+		other := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true",
 			cn1.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
 		defer other.Close()
 		other.SetMaxOpenConns(1)
-		otherConn, err := other.Conn(ctx)
-		require.NoError(t, err)
+		otherConn := testutils.RequireConn(t, ctx, other)
 		defer otherConn.Close()
-		_, err = otherConn.ExecContext(ctx, fmt.Sprintf("use `%s`", dbName))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, otherConn, fmt.Sprintf("use `%s`", dbName))
 		insertResult, err := otherConn.ExecContext(ctx,
 			"set auto_increment_increment=4; set auto_increment_offset=3; insert into ai_remote(v) values (1),(2),(3)")
 		require.NoError(t, err)

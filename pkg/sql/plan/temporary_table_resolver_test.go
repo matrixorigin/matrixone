@@ -22,7 +22,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 )
 
 type temporaryDestinationTestContext struct {
@@ -80,8 +79,7 @@ func TestTemporaryRenameDestinationUsesSessionNamespace(t *testing.T) {
 				source.TableType = catalog.SystemTemporaryTable
 			}
 			ctx := &temporaryDestinationTestContext{MockCompilerContext: &mock.ctxt, tempDef: tc.tempDef, tempErr: tc.tempErr, persistentErr: protected}
-			stmt, err := mysql.ParseOne(ctx.GetContext(), "alter table constraint_test.auto_incr_t rename to destination", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), "alter table constraint_test.auto_incr_t rename to destination")
 			defer stmt.Free()
 			p, err := BuildPlan(ctx, stmt, false, nil)
 			switch {
@@ -102,24 +100,20 @@ func TestTemporaryRenameDestinationUsesSessionNamespace(t *testing.T) {
 func TestTemporaryCreateAndPreparedDestinationDependencies(t *testing.T) {
 	mock := newAutoIncrementAlterOptimizer(t)
 	ctx := &temporaryDestinationTestContext{MockCompilerContext: &mock.ctxt, persistentErr: errors.New("persistent destination denied")}
-	stmt, err := mysql.ParseOne(ctx.GetContext(), "create temporary table constraint_test.destination(id int)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), "create temporary table constraint_test.destination(id int)")
 	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, stmt)
 	require.Zero(t, ctx.persistentCalls)
-	_, err = collectPrepareDdlSchemas(ctx, stmt, p)
+	_, err := collectPrepareDdlSchemas(ctx, stmt, p)
 	require.NoError(t, err)
 	require.Equal(t, 1, ctx.tempCalls)
 	require.Zero(t, ctx.persistentCalls)
 
 	mock.ctxt.tables["auto_incr_t"].IsTemporary = true
 	mock.ctxt.tables["auto_incr_t"].TableType = catalog.SystemTemporaryTable
-	alter, err := mysql.ParseOne(ctx.GetContext(), "alter table constraint_test.auto_incr_t rename to destination", 1)
-	require.NoError(t, err)
+	alter := mustParseStmt(t, ctx.GetContext(), "alter table constraint_test.auto_incr_t rename to destination")
 	defer alter.Free()
-	p, err = BuildPlan(ctx, alter, false, nil)
-	require.NoError(t, err)
+	p = mustBuildPlan(t, ctx, alter)
 	_, err = collectPrepareDdlSchemas(ctx, alter, p)
 	require.NoError(t, err)
 	require.Equal(t, 3, ctx.tempCalls) // CREATE dependency, ALTER plan and dependency

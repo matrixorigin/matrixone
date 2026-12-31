@@ -91,7 +91,7 @@ type i30949Fixture struct {
 
 func (f *i30949Fixture) exec(db *sql.DB, statement string) {
 	f.t.Helper()
-	execSQLRequire(f.t, f.ctx, db, statement)
+	testutils.RequireExec(f.t, f.ctx, db, statement)
 }
 
 func (f *i30949Fixture) count(db *sql.DB, query string) int {
@@ -189,8 +189,7 @@ func startAsync(t *testing.T, f *i30949Fixture, db *sql.DB, statement string) *a
 	t.Helper()
 	setupCtx, stopSetup := context.WithTimeout(f.ctx, asyncSessionTimeout)
 	defer stopSetup()
-	conn, err := db.Conn(setupCtx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, setupCtx, db)
 	var joinTimedOut bool
 	t.Cleanup(func() {
 		if joinTimedOut {
@@ -505,16 +504,14 @@ func (f *i30949Fixture) requireAliasWritable() {
 
 func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	t.Helper()
-	cn, err := c.GetCNService(0)
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, c, 0)
 	port := cn.GetServiceConfig().CN.Frontend.Port
 
 	wrapCtx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
 
 	open := func(dsn string) *sql.DB {
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		return db
 	}
 	f := &i30949Fixture{t: t, ctx: wrapCtx}
@@ -609,7 +606,7 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	f.sys.SetMaxOpenConns(4)
 	f.pub.SetMaxOpenConns(3)
 	f.sub.SetMaxOpenConns(3)
-	execSQLRequire(t, wrapCtx, f.sys, "set role moadmin")
+	testutils.RequireExec(t, wrapCtx, f.sys, "set role moadmin")
 	require.NoError(t, testutils.WaitSystemBootstrap(wrapCtx, f.sys))
 
 	// Defensive drop-if-exists keeps a repeated in-process execution
@@ -635,8 +632,7 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	require.Equal(t, 2, f.count(f.sub, "select count(*) from "+i30949SubDB+".t"))
 
 	t.Run("completed async cleanup preserves the pooled session", func(t *testing.T) {
-		db, err := sql.Open("mysql", f.subDSN)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, f.subDSN)
 		defer func() { require.NoError(t, db.Close()) }()
 		db.SetMaxOpenConns(1)
 		connectionID := func() uint64 {
@@ -662,10 +658,8 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	// context, and t.Cleanup rolls back an abandoned transaction by closing.
 	newHeld := func(t *testing.T, db *sql.DB) *sql.Conn {
 		t.Helper()
-		conn, err := db.Conn(f.ctx)
-		require.NoError(t, err)
-		_, err = conn.ExecContext(f.ctx, "begin")
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, f.ctx, db)
+		testutils.RequireExec(t, f.ctx, conn, "begin")
 		t.Cleanup(func() {
 			_, _ = conn.ExecContext(context.Background(), "rollback")
 			_ = conn.Close()
@@ -743,10 +737,9 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 		// a lock wait timeout (it reached the held alias key and queued), it
 		// must NOT succeed, and it must NOT fail before its budget expired.
 		f.withSession(f.subDSN, func(conn *sql.Conn) {
-			_, err := conn.ExecContext(f.ctx, "set session lock_wait_timeout = 1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, f.ctx, conn, "set session lock_wait_timeout = 1")
 			started := time.Now()
-			_, err = conn.ExecContext(f.ctx, "drop database "+i30949SubDB)
+			_, err := conn.ExecContext(f.ctx, "drop database "+i30949SubDB)
 			require.Error(t, err, "the conflicting writer must not complete while the alias key is held")
 			require.Contains(t, err.Error(), "Lock wait timeout exceeded",
 				"the writer reached the conflicting lock and exhausted its budget")

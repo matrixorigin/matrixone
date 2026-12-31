@@ -35,8 +35,7 @@ func TestVectorSelectionDimensions(t *testing.T) {
 					{typ, typ}, {types.T_any.ToType(), typ, typ}, {typ, typ, types.T_any.ToType()},
 					{oid.ToType(), oid.ToType()},
 				} {
-					resolved, err := GetFunctionByName(t.Context(), name, inputs)
-					require.NoError(t, err)
+					resolved := mustResolveFunction(t, t.Context(), name, inputs)
 					require.Equal(t, inputs[1], resolved.GetReturnType())
 				}
 				for _, inputs := range [][]types.Type{
@@ -52,8 +51,7 @@ func TestVectorSelectionDimensions(t *testing.T) {
 	}
 	for _, oid := range []types.T{types.T_array_float32, types.T_array_float64} {
 		for _, width := range []int32{2, types.MaxArrayDimension} {
-			resolved, err := GetFunctionByName(t.Context(), "sqrt", []types.Type{types.New(oid, width, 0)})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, t.Context(), "sqrt", []types.Type{types.New(oid, width, 0)})
 			require.Equal(t, types.New(types.T_array_float64, width, 0), resolved.GetReturnType())
 		}
 	}
@@ -87,8 +85,7 @@ func TestVectorCastPayloadBounds(t *testing.T) {
 					require.NoError(t, vector.AppendBytes(input, make([]byte, n), false, proc.Mp()))
 					targetVec := vector.NewVec(target, proc.Mp())
 					t.Cleanup(func() { targetVec.Free(proc.Mp()) })
-					fn, err := GetFunctionByName(proc.Ctx, "cast", []types.Type{source, target})
-					require.NoError(t, err)
+					fn := mustResolveFunction(t, proc.Ctx, "cast", []types.Type{source, target})
 					out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input, targetVec}, 1)
 					if out != nil {
 						t.Cleanup(func() { out.Free(proc.Mp()) })
@@ -120,8 +117,7 @@ func TestVectorCastActualDimension(t *testing.T) {
 					require.NoError(t, vector.AppendBytes(input, payload, false, proc.Mp()))
 					targetVec := vector.NewVec(target, proc.Mp())
 					t.Cleanup(func() { targetVec.Free(proc.Mp()) })
-					fn, err := GetFunctionByName(proc.Ctx, "cast", []types.Type{source, target})
-					require.NoError(t, err)
+					fn := mustResolveFunction(t, proc.Ctx, "cast", []types.Type{source, target})
 					out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input, targetVec}, 2)
 					if out != nil {
 						t.Cleanup(func() { out.Free(proc.Mp()) })

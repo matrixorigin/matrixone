@@ -39,13 +39,10 @@ func TestIssue27666CDCWatermarkWriteSerializesWithDrop(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn0, err := c.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := c.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, c, 0)
+		cn1 := testutils.RequireCN(t, c, 1)
 		openDB := func(port int64) *sql.DB {
-			db, openErr := sql.Open("mysql", fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/", port))
-			require.NoError(t, openErr)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/", port))
 			db.SetMaxOpenConns(1)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db

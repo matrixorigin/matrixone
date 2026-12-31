@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -62,7 +63,7 @@ func TestTableDumpHistoricalDecimalBoundPayload(t *testing.T) {
 			var source pb.TableDef
 			require.NoError(t, source.Unmarshal(fixture.TableDef))
 			before := proto.Clone(&source)
-			compiler := sqlplan.NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := sqlplan.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, fixture.SQL, 1)
 			require.NoError(t, err)
 			defer stmt.Free()

@@ -88,8 +88,7 @@ func TestAutoIncrementKeyStoredDefinition(t *testing.T) {
 	mock := newCheckAlterOptimizer(t, ddl)
 	source := mock.ctxt.tables["legacy_ai"]
 	// The DML plan also resolves the physical tables for both indexes.
-	p, err := runOneStmt(mock, t, ddl)
-	require.NoError(t, err)
+	p := mustPlan(t, mock, ddl)
 	for i, indexTable := range p.GetDdl().GetCreateTable().GetIndexTables() {
 		name := source.Indexes[i].IndexTableName
 		indexTable.Name = name
@@ -107,8 +106,7 @@ func TestAutoIncrementKeyStoredDefinition(t *testing.T) {
 		"create index id_head on legacy_ai(id)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			mustPlan(t, mock, sql)
 		})
 	}
 
@@ -129,8 +127,7 @@ func TestAutoIncrementKeyStoredDefinition(t *testing.T) {
 			if temporary {
 				sql = "create temporary table copied_ai clone legacy_ai"
 			}
-			p, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, sql)
 			copy := p.GetDdl().GetCloneTable().GetCreateTable().GetDdl().GetCreateTable()
 			require.Equal(t, temporary, copy.Temporary)
 			require.Equal(t, map[string]struct{}{"id": {}}, autoIncrementTailColumns(copy.TableDef))
@@ -164,8 +161,7 @@ func TestAutoIncrementKeyStoredDefinition(t *testing.T) {
 		require.NoError(t, err)
 		mock.ctxt.SetContext(replayCtx)
 		defer mock.ctxt.SetContext(base)
-		_, err = runOneStmt(mock, t, alter.CreateTmpTableSql)
-		require.NoError(t, err)
+		mustPlan(t, mock, alter.CreateTmpTableSql)
 		_, err = runOneStmt(mock, t, "create table another_ai (k int, id int auto_increment, primary key(k,id))")
 		requireWrongAutoKey(t, err)
 	})
@@ -204,8 +200,7 @@ func TestAutoIncrementKeyStoredDefinition(t *testing.T) {
 		_, err := runOneStmt(mock, t, sql)
 		requireWrongAutoKey(t, err)
 		mock.ctxt.SetContext(WithTableDumpSchemaReplay(base, nil))
-		p, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		p := mustPlan(t, mock, sql)
 		require.Equal(t, map[string]struct{}{"id": {}}, autoIncrementTailColumns(p.GetDdl().GetCreateTable().GetTableDef()))
 	})
 
@@ -213,8 +208,7 @@ func TestAutoIncrementKeyStoredDefinition(t *testing.T) {
 		base := mock.ctxt.GetContext()
 		mock.ctxt.SetContext(context.WithValue(base, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelTable))
 		defer mock.ctxt.SetContext(base)
-		_, err := runOneStmt(mock, t, "create table new_ai clone legacy_ai")
-		require.NoError(t, err)
+		mustPlan(t, mock, "create table new_ai clone legacy_ai")
 	})
 }
 

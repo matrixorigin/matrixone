@@ -21,8 +21,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
 // TIME() over a NOT NULL string column synthesizes NULL with a truncation
@@ -51,12 +49,8 @@ func TestBuildCreateTimeConversionNullabilityMetadata(t *testing.T) {
 			for _, prefix := range []string{"create view tv_view (tv) as ", "create table tv_ctas as "} {
 				func() {
 					sql := prefix + tc.selectSQL
-					ctx := &rootSQLCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), rootSQL: sql}
-					stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-					require.NoError(t, err)
-					defer stmt.Free()
-					p, err := BuildPlan(ctx, stmt, false, nil)
-					require.NoError(t, err)
+					ctx := &rootSQLCompilerContext{MockCompilerContext: newTestCompiler(t, false), rootSQL: sql}
+					p := mustPlanWithContext(t, t.Context(), ctx, sql)
 					var cols []*plan.ColDef
 					if view := p.GetDdl().GetCreateView(); view != nil {
 						cols = view.TableDef.Cols

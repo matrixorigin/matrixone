@@ -148,7 +148,7 @@ func TestHistoricalViewColumnsSQL(t *testing.T) {
 		{name: "replacement protocol not ready", current: replacement, oldProtocol: true, wantResolve: true, wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+			mock := newTestCompiler(t, true)
 			mock.GetAccountIdFunc = func() (uint32, error) {
 				if tc.accountErr {
 					return 0, denied

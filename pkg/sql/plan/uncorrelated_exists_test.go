@@ -68,9 +68,8 @@ func TestUncorrelatedExistsWitnessPlanning(t *testing.T) {
 		{"group over derived", outer + "exists (select x from (select l_partkey as x from lineitem limit 10) d group by x)", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
-			p, err := runOneStmt(opt, t, tc.sql)
-			require.NoError(t, err)
+			opt := newTestOptimizer(t)
+			p := mustPlan(t, opt, tc.sql)
 			query := p.GetQuery()
 			if tc.pruned {
 				require.Zero(t, countReachableTableScans(query, "lineitem"))
@@ -134,7 +133,7 @@ func TestUncorrelatedExistsPlainGroupWitnessPrepared(t *testing.T) {
 		{"inner where parameter", outer + "exists (select l_partkey from lineitem where l_partkey > ? group by l_partkey)", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmts, err := mysql.Parse(ctx.GetContext(), tc.sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
@@ -168,7 +167,7 @@ func hasExistsPrivilegeCarrier(q *pb.Query, table string) bool {
 }
 
 func TestUncorrelatedCountExistsPreparedDependency(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	stmts, err := mysql.Parse(ctx.GetContext(),
 		"select p_partkey from part where p_partkey > ? and exists (select count(*) from lineitem)", 1)
 	require.NoError(t, err)

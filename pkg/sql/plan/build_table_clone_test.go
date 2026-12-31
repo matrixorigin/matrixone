@@ -50,12 +50,11 @@ func (c *cloneSourceScopeContext) ResolveSnapshotWithSnapshotName(string) (*Snap
 
 func TestCloneSourceSnapshotScope(t *testing.T) {
 	parse := func(sql string) *tree.CloneTable {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		t.Cleanup(stmt.Free)
 		return stmt.(*tree.CloneTable)
 	}
-	ctx := &cloneSourceScopeContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+	ctx := &cloneSourceScopeContext{MockCompilerContext: newTestCompiler(t, false)}
 	prior := &Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 90}, Tenant: &planpb.SnapshotTenant{TenantID: 15}}
 	ctx.current = prior
 	ctx.named = &Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 42}, Tenant: &planpb.SnapshotTenant{TenantID: 7}}
@@ -122,7 +121,7 @@ func (c *prepareCloneSourceContext) DatabaseExists(db string, snapshot *Snapshot
 
 func TestPrepareCloneWithAccountValidatesSourceWithoutTargetProbe(t *testing.T) {
 	ctx := &prepareCloneSourceContext{cloneSourceScopeContext: &cloneSourceScopeContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 	}}
 	prior := &Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 90}, Tenant: &planpb.SnapshotTenant{TenantID: 0}}
 	ctx.current = prior
@@ -130,13 +129,10 @@ func TestPrepareCloneWithAccountValidatesSourceWithoutTargetProbe(t *testing.T) 
 		TS: &timestamp.Timestamp{PhysicalTime: 42}, Tenant: &planpb.SnapshotTenant{TenantID: 0},
 		ExtraInfo: &planpb.SnapshotExtraInfo{Level: tree.SNAPSHOTLEVELACCOUNT.String(), ObjId: 0, Name: "snap"},
 	}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table targetdb.copy clone tpch.nation {snapshot='snap'} to account tenant", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table targetdb.copy clone tpch.nation {snapshot='snap'} to account tenant")
 	defer stmt.Free()
 	prepare := &tree.PrepareStmt{Name: "p", Stmt: stmt}
-	p, err := BuildPlan(ctx, prepare, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, prepare)
 	require.Same(t, prior, ctx.GetSnapshot())
 	require.Zero(t, ctx.targetReads)
 	carrier := p.GetDcl().GetPrepare()
@@ -148,7 +144,7 @@ func TestPrepareCloneWithAccountValidatesSourceWithoutTargetProbe(t *testing.T) 
 	// The same shared clone privilege check rejects a snapshot scoped to a
 	// different table even when that table name resolves at its timestamp.
 	ctx.named.ExtraInfo = &planpb.SnapshotExtraInfo{Level: tree.SNAPSHOTLEVELTABLE.String(), ObjId: ^uint64(0), Name: "snap"}
-	_, err = BuildPlan(ctx, prepare, false, nil)
+	_, err := BuildPlan(ctx, prepare, false, nil)
 	require.Error(t, err)
 	require.Same(t, prior, ctx.GetSnapshot())
 	require.Zero(t, ctx.targetReads)
@@ -169,9 +165,7 @@ func TestPrepareCloneWithAccountValidatesSourceWithoutTargetProbe(t *testing.T) 
 		previousAccount := ctx.GetAccountIdFunc
 		ctx.GetAccountIdFunc = func() (uint32, error) { return 7, nil }
 		defer func() { ctx.GetAccountIdFunc = previousAccount }()
-		systemSource, parseErr := parsers.ParseOne(t.Context(), dialect.MYSQL,
-			"create table targetdb.copy clone mo_catalog.mo_tables to account tenant", 1)
-		require.NoError(t, parseErr)
+		systemSource := mustParseStmt(t, t.Context(), "create table targetdb.copy clone mo_catalog.mo_tables to account tenant")
 		defer systemSource.Free()
 		_, err = BuildPlan(ctx, &tree.PrepareStmt{Name: "system", Stmt: systemSource}, false, nil)
 		require.ErrorContains(t, err, "non-sys account cannot clone data from system database")
@@ -228,7 +222,7 @@ func TestBuildCloneTableSnapshotResolutionErrors(t *testing.T) {
 			defer stmt.Free()
 
 			ctx := &cloneSnapshotCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				snapshotErr:         test.snapshotErr,
 			}
 			_, err = BuildPlan(ctx, stmt, false, nil)

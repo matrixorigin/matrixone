@@ -28,7 +28,7 @@ import (
 func BenchmarkStringSourceDeclarationBinding(b *testing.B) {
 	for _, depth := range []int{1, 8, 32} {
 		b.Run(fmt.Sprintf("reverse-depth-%d", depth), func(b *testing.B) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(b))
+			ctx := newTestCompiler(b, false)
 			sql := "select " + strings.Repeat("reverse(", depth) + "n_name" + strings.Repeat(")", depth) + " from nation"
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 			if err != nil {

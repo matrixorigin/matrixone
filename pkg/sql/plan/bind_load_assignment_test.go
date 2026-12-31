@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -51,19 +52,14 @@ func TestLoadAssignmentIgnorePolicy(t *testing.T) {
 func TestLocalLoadTimeAssignmentAndDecoderPolicies(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(fmt.Sprintf("legacy%v", legacy), func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			ctx := NewMockCompilerContext(true, proc)
-			create, err := mysql.ParseOne(t.Context(), "create table local_time_load(v time(6))", 1)
-			require.NoError(t, err)
-			defer create.Free()
-			ddl, err := BuildPlan(ctx, create, false, nil)
-			require.NoError(t, err)
+			ddl := mustPlanWithContext(t, t.Context(), ctx, "create table local_time_load(v time(6))")
 			table := ddl.GetDdl().GetCreateTable().TableDef
 			table.TblId = 990004
 			ctx.tables["local_time_load"] = table
 			ctx.objects["local_time_load"] = &planpb.ObjectRef{Obj: int64(table.TblId), SchemaName: "tpch", ObjName: "local_time_load"}
-			parsed, err := mysql.ParseOne(t.Context(), "load data local infile 'client.csv' into table local_time_load", 1)
-			require.NoError(t, err)
+			parsed := mustParseStmt(t, t.Context(), "load data local infile 'client.csv' into table local_time_load")
 			defer parsed.Free()
 			stmt := parsed.(*tree.Load)
 			build := func() (*planpb.Plan, error) {
@@ -103,7 +99,7 @@ func TestLocalLoadTimeAssignmentAndDecoderPolicies(t *testing.T) {
 			// LOCAL Parquet is rejected by both real planner entries before a
 			// reader can run; its nonexistent implicit policy needs no runtime bit.
 			stmt.Param.Format = tree.PARQUET
-			_, err = build()
+			_, err := build()
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
 			require.ErrorContains(t, err, "load parquet local")
 		})
@@ -111,7 +107,7 @@ func TestLocalLoadTimeAssignmentAndDecoderPolicies(t *testing.T) {
 }
 
 func TestApplyLoadAssignmentCasts(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	setLoadAssignmentProtocol(t, builder.compCtx.GetProcess())
 	tinyText := planpb.Type{Id: int32(types.T_text), Width: types.MaxTinyTextLen}
 	tinyBlob := planpb.Type{Id: int32(types.T_blob), Width: types.MaxTinyTextLen}
@@ -212,15 +208,10 @@ func TestParallelLoadTimeAndMediumIntKeepOriginalInput(t *testing.T) {
 }
 
 func TestLegacyLoadTimeAndMediumIntAssignmentBeforeDefaults(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	setLoadAssignmentProtocol(t, proc)
 	ctx := NewMockCompilerContext(true, proc)
-	create, err := mysql.ParseOne(t.Context(),
-		"create table mixed_load(t time(6), m mediumint, u mediumint unsigned, n int, d time(6) default (t))", 1)
-	require.NoError(t, err)
-	defer create.Free()
-	ddl, err := BuildPlan(ctx, create, false, nil)
-	require.NoError(t, err)
+	ddl := mustPlanWithContext(t, t.Context(), ctx, "create table mixed_load(t time(6), m mediumint, u mediumint unsigned, n int, d time(6) default (t))")
 	table := ddl.GetDdl().GetCreateTable().TableDef
 	table.TblId = 990002
 	table.Name2ColIndex = make(map[string]int32, len(table.Cols))
@@ -229,9 +220,8 @@ func TestLegacyLoadTimeAndMediumIntAssignmentBeforeDefaults(t *testing.T) {
 	}
 	ctx.tables["mixed_load"] = table
 	ctx.objects["mixed_load"] = &planpb.ObjectRef{Obj: int64(table.TblId), SchemaName: "tpch", ObjName: "mixed_load"}
-	load, err := mysql.ParseOne(t.Context(),
-		"load data inline format='csv', data='00:00:00,1,2,3' into table mixed_load fields terminated by ',' (t,m,u,n)", 1)
-	require.NoError(t, err)
+	load := mustParseStmt(t, t.Context(),
+		"load data inline format='csv', data='00:00:00,1,2,3' into table mixed_load fields terminated by ',' (t,m,u,n)")
 	defer load.Free()
 	// Call the legacy planner directly: the modern binder's helper does not
 	// exercise its separate assignment projection loop.
@@ -268,14 +258,10 @@ func TestTextLoadTimeScanTypes(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		for _, explicit := range []bool{false, true} {
 			t.Run(fmt.Sprintf("legacy%v/columnlist%v", legacy, explicit), func(t *testing.T) {
-				proc := newPlanTestProcess(t)
+				proc := testutil.NewPlanProcess(t)
 				setLoadAssignmentProtocol(t, proc)
 				ctx := NewMockCompilerContext(true, proc)
-				create, err := mysql.ParseOne(t.Context(), "create table text_time_load(t time(6), n int)", 1)
-				require.NoError(t, err)
-				defer create.Free()
-				ddl, err := BuildPlan(ctx, create, false, nil)
-				require.NoError(t, err)
+				ddl := mustPlanWithContext(t, t.Context(), ctx, "create table text_time_load(t time(6), n int)")
 				table := ddl.GetDdl().GetCreateTable().TableDef
 				table.TblId = 990003
 				table.Name2ColIndex = make(map[string]int32, len(table.Cols))
@@ -360,7 +346,7 @@ func TestLoadTimeAssignmentExecution(t *testing.T) {
 			name = "parallel_text"
 		}
 		t.Run(name, func(t *testing.T) {
-			builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+			builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, false)
 			proc := builder.compCtx.GetProcess()
 			mode := "STRICT_TRANS_TABLES"
 			proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return mode, nil })
@@ -420,7 +406,7 @@ func TestLoadRuneAssignmentExecution(t *testing.T) {
 	for _, staged := range []bool{false, true} {
 		for _, varchar := range []bool{false, true} {
 			t.Run(fmt.Sprintf("staged=%v/varchar=%v", staged, varchar), func(t *testing.T) {
-				builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+				builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, false)
 				proc := builder.compCtx.GetProcess()
 				proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return "STRICT_TRANS_TABLES", nil })
 				rt, _ := types.NewRuneType(2, varchar, types.CharsetUTF8)
@@ -437,8 +423,7 @@ func TestLoadRuneAssignmentExecution(t *testing.T) {
 				exprs := map[string]*planpb.Expr{"v": expr}
 				require.NoError(t, builder.applyLoadAssignmentCasts(table, exprs, false))
 				require.Equal(t, typ.Id, exprs["v"].Typ.Id)
-				executor, err := colexec.NewExpressionExecutor(proc, exprs["v"])
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, exprs["v"])
 				defer executor.Free()
 				input := batch.NewWithSize(1)
 				input.Vecs[0] = vector.NewVec(inputVecType, proc.Mp())

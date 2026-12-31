@@ -188,12 +188,9 @@ func TestLimitBinder_StarInLimit(t *testing.T) {
 }
 
 func TestLimitBinder_NestedNextvalArgumentKeepsSequenceName(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "direct", sql: "SELECT 1 LIMIT NEXTVAL('s')"},
-		{name: "nested_cast", sql: "SELECT 1 LIMIT CAST(NEXTVAL('s') AS SIGNED)"},
+	for _, tc := range []namedSQL{
+		{"direct", "SELECT 1 LIMIT NEXTVAL('s')"},
+		{"nested_cast", "SELECT 1 LIMIT CAST(NEXTVAL('s') AS SIGNED)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			astLimit := parseLimit(t, tc.sql)

@@ -46,7 +46,7 @@ func restoreLegacyCRC32JSONInput(expr *planpb.Expr) bool {
 // from freshly authored CRC32 SQL or inject stale column coordinates.
 func legacyCRC32AutoIncrementCopyFixture(t *testing.T) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	built, err := runOneStmt(mock, t, "create table t_on_update_gen(id bigint unsigned not null primary key, val json, g bigint unsigned generated always as (crc32(val) + id) stored)")
 	require.NoError(t, err)
 	table := built.GetDdl().GetCreateTable().TableDef
@@ -86,8 +86,7 @@ func TestLegacyCRC32CopyRejectsAutoIncrementInput(t *testing.T) {
 func TestLegacyCRC32CopyKeepsOrdinaryIntegerInput(t *testing.T) {
 	mock := legacyCRC32AutoIncrementCopyFixture(t)
 	original := proto.Clone(mock.ctxt.tables["t_on_update_gen"]).(*planpb.TableDef)
-	built, err := runOneStmt(mock, t, "alter table constraint_test.t_on_update_gen modify column id bigint unsigned not null, algorithm=copy")
-	require.NoError(t, err)
+	built := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen modify column id bigint unsigned not null, algorithm=copy")
 	alter := built.GetDdl().GetAlterTable()
 	require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)
 	require.False(t, FindColumn(alter.CopyTableDef.Cols, "id").Typ.AutoIncr)

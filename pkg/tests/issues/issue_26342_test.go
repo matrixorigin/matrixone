@@ -35,8 +35,7 @@ func runIssue26342MoSubsModernUpdate(t *testing.T, c embed.Cluster, tenantName s
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	cn, err := c.GetCNService(0)
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, c, 0)
 	port := cn.GetServiceConfig().CN.Frontend.Port
 	sysDB := openIssue26342DB(t, fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/", port))
 	defer func() { require.NoError(t, sysDB.Close()) }()
@@ -211,8 +210,7 @@ func queryIssue26342MoSubStatusInternal(
 
 func openIssue26342DB(t *testing.T, dsn string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("mysql", dsn)
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, dsn)
 	db.SetMaxOpenConns(1)
 	return db
 }

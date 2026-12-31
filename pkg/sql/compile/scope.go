@@ -748,7 +748,19 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			_ = startPreScope(0)
 		}
 	} else {
-		for i := range s.PreScopes {
+		for i, pre := range s.PreScopes {
+			if lookup := pre.lookupBuild; lookup != nil {
+				// The probe runs on this goroutine. Start and count this
+				// branch using the same protocol as the eager builds.
+				lookup.StartFullBuild = func() error { return startPreScope(i) }
+				defer func() {
+					lookup.StartFullBuild = nil
+					if !claimedPreScopes[i] {
+						cleanUnstartedScopeTree(pre, process.ErrPipelineStopped, c.isPrepare, nil)
+					}
+				}()
+				continue
+			}
 			_ = startPreScope(i)
 		}
 	}
@@ -1292,7 +1304,7 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 	}
 
 	s.ScopeAnalyzer.Stop()
-	setContextForParallelScope(parallelScope, s.Proc.Ctx, s.Proc.Cancel)
+	c.setContextForParallelScope(parallelScope, s.Proc.Ctx, s.Proc.Cancel)
 	err = parallelScope.MergeRun(c)
 	return err
 }
@@ -2233,6 +2245,10 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 	if err != nil {
 		return
 	}
+	// Keep inline candidate filters, but never prune the witness domain.
+	if s.DataSource.witness != nil {
+		blockFilterList = nil
+	}
 	err = s.getRelData(c, blockFilterList)
 	if err != nil {
 		return
@@ -2411,6 +2427,9 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 			newReaders = append(newReaders, readutil.NewMergeReader(readers[i:i+step]))
 		}
 		readers = newReaders
+	}
+	if w := s.DataSource.witness; w != nil {
+		c.closeWitnessReaders = table_scan.WrapWitnessReaders(readers, *w, s.Proc)
 	}
 	if !emptyScan && s.DataSource.markGuard != nil {
 		s.applyMarkScanGuard(c)

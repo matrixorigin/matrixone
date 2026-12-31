@@ -167,14 +167,13 @@ func TestGetDataBranchMutationExecutorAdmitsBeforeMutation(t *testing.T) {
 	for _, featureLimited := range []bool{false, true} {
 		t.Run(fmt.Sprintf("feature-limited=%t", featureLimited), func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			t.Cleanup(ses.Close)
 			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
 			txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
 			ses.proc.Base.TxnOperator = txnOp
 
-			bh := &backgroundExecTestWithHistory{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			stub := gostub.StubFunc(&NewBackgroundExec, bh)
 			t.Cleanup(stub.Reset)
 
@@ -186,23 +185,22 @@ func TestGetDataBranchMutationExecutorAdmitsBeforeMutation(t *testing.T) {
 			require.Equal(t, []string{
 				"begin",
 				databranchutils.LineageOwnerLifecycleLockSQL(),
-			}, bh.executedSqls)
+			}, bh.executedSQLs)
 			require.NoError(t, cleanup(nil))
-			require.Equal(t, "commit;", bh.executedSqls[len(bh.executedSqls)-1])
+			require.Equal(t, "commit;", bh.executedSQLs[len(bh.executedSQLs)-1])
 		})
 	}
 }
 
 func TestGetCloneMutationExecutorAdmitsBeforeClone(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
 	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
 	ses.proc.Base.TxnOperator = txnOp
 
-	bh := &backgroundExecTestWithHistory{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	stub := gostub.StubFunc(&NewBackgroundExec, bh)
 	t.Cleanup(stub.Reset)
 
@@ -213,21 +211,20 @@ func TestGetCloneMutationExecutorAdmitsBeforeClone(t *testing.T) {
 	require.Equal(t, []string{
 		"begin",
 		databranchutils.LineageOwnerLifecycleLockSQL(),
-	}, bh.executedSqls)
+	}, bh.executedSQLs)
 	require.NoError(t, cleanup(nil))
-	require.Equal(t, "commit;", bh.executedSqls[len(bh.executedSqls)-1])
+	require.Equal(t, "commit;", bh.executedSQLs[len(bh.executedSQLs)-1])
 }
 
 func TestGetDataBranchMutationExecutorRollsBackOnAdmissionFailure(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
 	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
 	ses.proc.Base.TxnOperator = txnOp
 
-	bh := &backgroundExecTestWithHistory{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	wantErr := errors.New("lifecycle gate failed")
 	gateSQL := databranchutils.LineageOwnerLifecycleLockSQL()
 	bh.sql2err[gateSQL] = wantErr
@@ -238,7 +235,7 @@ func TestGetDataBranchMutationExecutorRollsBackOnAdmissionFailure(t *testing.T) 
 	require.ErrorIs(t, err, wantErr)
 	require.Nil(t, returned)
 	require.Nil(t, cleanup)
-	require.Equal(t, []string{"begin", gateSQL, "rollback;"}, bh.executedSqls)
+	require.Equal(t, []string{"begin", gateSQL, "rollback;"}, bh.executedSQLs)
 }
 
 func TestValidateDataBranchLineageOwnerLifecycleAtCommitFastFailsStableWrite(t *testing.T) {

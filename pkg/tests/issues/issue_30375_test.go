@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -31,20 +30,16 @@ func TestIssue30375CTASSequence(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		for cnIndex := range 2 {
 			t.Run(fmt.Sprintf("CN%d", cnIndex), func(t *testing.T) {
-				cn, err := c.GetCNService(cnIndex)
-				require.NoError(t, err)
-				db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-				require.NoError(t, err)
+				cn := testutils.RequireCN(t, c, cnIndex)
+				db := testutils.OpenCN(t, cn)
 				defer db.Close()
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 				defer cancel()
-				conn, err := db.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, db)
 				defer conn.Close()
 				exec := func(query string) {
 					t.Helper()
-					_, err := conn.ExecContext(ctx, query)
-					require.NoError(t, err, query)
+					testutils.RequireExec(t, ctx, conn, query)
 				}
 				name := testutils.GetDatabaseName(t)
 				exec("create database `" + name + "`")
@@ -53,8 +48,7 @@ func TestIssue30375CTASSequence(t *testing.T) {
 					// and sequence metadata, including cross-CN catalog admission.
 					cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 					defer cancel()
-					_, err := conn.ExecContext(cleanupCtx, "drop database `"+name+"`")
-					require.NoError(t, err)
+					testutils.RequireExec(t, cleanupCtx, conn, "drop database `"+name+"`")
 				}()
 				exec("use `" + name + "`")
 				exec("create table src(k int primary key)")
@@ -68,8 +62,7 @@ func TestIssue30375CTASSequence(t *testing.T) {
 					t.Run(tc.name, func(t *testing.T) {
 						exec := func(query string) {
 							t.Helper()
-							_, err := conn.ExecContext(ctx, query)
-							require.NoError(t, err, query)
+							testutils.RequireExec(t, ctx, conn, query)
 						}
 						exec("create sequence s as bigint increment by 1 start with 1")
 						defer exec("drop sequence s")
@@ -77,8 +70,7 @@ func TestIssue30375CTASSequence(t *testing.T) {
 							exec("create view v as select k,nextval('s') as ticket from src")
 							defer exec("drop view v")
 						}
-						_, err := conn.ExecContext(ctx, tc.query)
-						require.NoError(t, err, tc.query)
+						testutils.RequireExec(t, ctx, conn, tc.query)
 						defer exec("drop table cp")
 						var rows, low, high, distinct, keyLow, keyHigh, keys int
 						require.NoError(t, conn.QueryRowContext(ctx, "select count(*),min(ticket),max(ticket),count(distinct ticket),min(k),max(k),count(distinct k) from cp").Scan(&rows, &low, &high, &distinct, &keyLow, &keyHigh, &keys))
@@ -98,8 +90,7 @@ func TestIssue30375CTASSequence(t *testing.T) {
 				t.Run("empty and inherited session state", func(t *testing.T) {
 					exec := func(query string) {
 						t.Helper()
-						_, err := conn.ExecContext(ctx, query)
-						require.NoError(t, err, query)
+						testutils.RequireExec(t, ctx, conn, query)
 					}
 					exec("create sequence inherited start with 10")
 					var value int
@@ -121,8 +112,7 @@ func TestIssue30375CTASSequence(t *testing.T) {
 				t.Run("allocation failure rolls back CTAS", func(t *testing.T) {
 					exec := func(query string) {
 						t.Helper()
-						_, err := conn.ExecContext(ctx, query)
-						require.NoError(t, err, query)
+						testutils.RequireExec(t, ctx, conn, query)
 					}
 					exec("create sequence bounded minvalue 1 maxvalue 2 start with 1 no cycle")
 					var value int

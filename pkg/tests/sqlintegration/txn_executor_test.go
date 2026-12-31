@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -35,8 +34,7 @@ func TestInformationSchemaViewsUpgradeIsIdempotent(t *testing.T) {
 	// Reuse the SQL fixture: one real catalog view, two upgrade transactions,
 	// and no timer or polling are needed to prove the durable repair marker.
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		exec := testutils.GetSQLExecutor(cn)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
@@ -68,8 +66,7 @@ func TestInformationSchemaViewsUpgradeIsIdempotent(t *testing.T) {
 		t.Run("aggregate_metadata_replay", func(t *testing.T) {
 			// Exercise the installed public catalog through MySQL on this same
 			// CN: three rows, two views, and no extra cluster or readiness poll.
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenCN(t, cn)
 			defer db.Close()
 			conn, err := db.Conn(ctx)
 			require.NoError(t, err)
@@ -78,8 +75,7 @@ func TestInformationSchemaViewsUpgradeIsIdempotent(t *testing.T) {
 			defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 			execSQL := func(statement string) {
 				t.Helper()
-				_, err := conn.ExecContext(ctx, statement)
-				require.NoError(t, err, statement)
+				testutils.RequireExec(t, ctx, conn, statement)
 			}
 			execSQL("drop database if exists " + schema)
 			rounds := 2
@@ -129,8 +125,7 @@ func TestInformationSchemaViewsUpgradeIsIdempotent(t *testing.T) {
 func Test_TxnExecutorExec(t *testing.T) {
 	// Reuse the single-CN fixture used by TestPreparedParams; this case only reads the catalog.
 	runSQLIntegration(t, func(c embed.Cluster) {
-		svc, err := c.GetCNService(0)
-		require.NoError(t, err)
+		svc := testutils.RequireCN(t, c, 0)
 
 		exec := testutils.GetSQLExecutor(svc)
 		require.NotNil(t, exec)
@@ -138,7 +133,7 @@ func Test_TxnExecutorExec(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute*5)
 		defer cancel()
 
-		err = exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+		err := exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
 			result, queryErr := txn.Exec("select count(*) from mo_catalog.mo_tables", executor.StatementOption{}.WithAccountID(1).WithUserID(2).WithRoleID(2))
 			require.NoError(t, queryErr)
 			result.Close()
@@ -206,8 +201,7 @@ func Test_TxnExecutorExec(t *testing.T) {
 
 func TestCatalogUpgradeUpdatePlanRebuild(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		exec := testutils.GetSQLExecutor(cn)
 		require.NotNil(t, exec)
 
@@ -217,7 +211,7 @@ func TestCatalogUpgradeUpdatePlanRebuild(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		_, err = exec.Exec(ctx, "create table t (v int unsigned)", executor.Options{}.WithDatabase(db))
+		_, err := exec.Exec(ctx, "create table t (v int unsigned)", executor.Options{}.WithDatabase(db))
 		require.NoError(t, err)
 
 		predicate := fmt.Sprintf("att_database = '%s' AND att_relname = 't' AND attname = 'v'", db)
@@ -259,8 +253,7 @@ func TestCatalogUpgradeUpdatePlanRebuild(t *testing.T) {
 func TestPreparedParams(t *testing.T) {
 	runSQLIntegration(t,
 		func(c embed.Cluster) {
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 
 			exec := testutils.GetSQLExecutor(cn)
 			require.NotNil(t, exec)
@@ -271,7 +264,7 @@ func TestPreparedParams(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute*5)
 			defer cancel()
-			err = exec.ExecTxn(
+			err := exec.ExecTxn(
 				ctx,
 				func(txn executor.TxnExecutor) error {
 					txn.Use(db)

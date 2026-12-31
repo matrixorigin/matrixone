@@ -56,6 +56,5 @@ func TestGapFillParserFormatRoundTrip(t *testing.T) {
 	formatted := tree.String(stmt, dialect.MYSQL)
 	require.Contains(t, formatted, "gapfill(partition)")
 	require.Contains(t, formatted, "fill(null)")
-	_, err = ParseOne(ctx, formatted, 1)
-	require.NoError(t, err)
+	mustParseStatement(t, ctx, formatted)
 }

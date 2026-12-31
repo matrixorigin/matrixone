@@ -92,8 +92,7 @@ func TestConvDynamicBasesPreserveTypedInputs(t *testing.T) {
 
 func TestConvBaseBindingAndUnsignedBoundaries(t *testing.T) {
 	for _, oid := range []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_uint8, types.T_uint16, types.T_uint32, types.T_any, types.T_text} {
-		got, err := GetFunctionByName(context.Background(), "conv", []types.Type{types.T_bit.ToType(), oid.ToType(), oid.ToType()})
-		require.NoError(t, err)
+		got := mustResolveFunction(t, context.Background(), "conv", []types.Type{types.T_bit.ToType(), oid.ToType(), oid.ToType()})
 		cast, ok := got.ShouldDoImplicitTypeCast()
 		require.True(t, ok)
 		require.Equal(t, types.T_bit, cast[0].Oid)

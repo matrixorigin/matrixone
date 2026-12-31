@@ -32,8 +32,7 @@ import (
 func TestQuantifiedRankingDomain(t *testing.T) {
 	sql := `SELECT o.N_NATIONKEY IN (SELECT ROW_NUMBER() OVER (ORDER BY i.N_NATIONKEY)
         FROM NATION i WHERE i.N_REGIONKEY>o.N_REGIONKEY) FROM NATION o`
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-	require.NoError(t, err)
+	p := mustPlanSQL(t, sql)
 	q := p.GetQuery()
 	require.NoError(t, q.ValidateCorrelation())
 	require.NotNil(t, q.Correlation)
@@ -77,8 +76,7 @@ func TestQuantifiedAggregatePlans(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sql := "SELECT o.N_NATIONKEY IN (" + tc.subquery + ") FROM NATION o"
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, sql)
 			q := p.GetQuery()
 			require.Equal(t, tc.dependent, q.Correlation != nil)
 			if tc.dependent {
@@ -89,7 +87,7 @@ func TestQuantifiedAggregatePlans(t *testing.T) {
 }
 
 func TestRangeScalarCompleteRelation(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"guarded row operand", `SELECT CASE WHEN o.N_NATIONKEY<0 THEN (o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<=o.N_NATIONKEY))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) ELSE 0 END FROM NATION o`},
 		{"guarded expression", `SELECT CASE WHEN o.N_NATIONKEY<0 THEN (SELECT SUM(i.N_NATIONKEY)+1 FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY) ELSE 0 END FROM NATION o`},
 		{"volatile result", `SELECT (SELECT MAX(i.N_NATIONKEY)+RAND() FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY) FROM NATION o`},
@@ -111,8 +109,7 @@ func TestRangeScalarCompleteRelation(t *testing.T) {
 		{"unselected cardinality", `SELECT CASE WHEN o.N_NATIONKEY<0 THEN (SELECT COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY GROUP BY i.N_NATIONKEY) ELSE 0 END FROM NATION o`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			q := p.GetQuery()
 			require.NotNil(t, q.Correlation)
 			require.NoError(t, q.ValidateCorrelation())
@@ -148,8 +145,7 @@ func TestRangeScalarKeepsExistingFastPaths(t *testing.T) {
 		for _, predicate := range []string{"<=", "="} {
 			t.Run(aggregate+predicate, func(t *testing.T) {
 				sql := fmt.Sprintf(`SELECT (SELECT %s FROM NATION i WHERE i.N_REGIONKEY%s o.N_REGIONKEY) FROM NATION o`, aggregate, predicate)
-				p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-				require.NoError(t, err)
+				p := mustPlanSQL(t, sql)
 				require.Nil(t, p.GetQuery().Correlation)
 			})
 		}
@@ -160,18 +156,16 @@ func TestRangeScalarKeepsExistingFastPaths(t *testing.T) {
 		`SELECT (SELECT i.N_NATIONKEY FROM NATION i WHERE i.N_REGIONKEY=o.N_REGIONKEY ORDER BY i.N_NATIONKEY DESC LIMIT 1) FROM NATION o`,
 		`SELECT (WITH q AS (SELECT i.N_REGIONKEY,MAX(i.N_NATIONKEY) AS m FROM NATION i GROUP BY i.N_REGIONKEY) SELECT m FROM q WHERE q.N_REGIONKEY<o.N_REGIONKEY) FROM NATION o`,
 	} {
-		p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-		require.NoError(t, err)
+		p := mustPlanSQL(t, sql)
 		require.Nil(t, p.GetQuery().Correlation, sql)
 	}
 }
 
 func TestRangeScalarAdmissionIsReadOnly(t *testing.T) {
 	addOne := func(b *QueryBuilder, _ *planpb.SubqueryRef, _ *BindContext) {
-		expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), "+", []*planpb.Expr{
+		expr := mustBindFunction(t, b.GetContext(), "+", []*planpb.Expr{
 			b.qry.Nodes[4].ProjectList[0], makePlan2Int64ConstExprWithType(1),
 		})
-		require.NoError(t, err)
 		b.qry.Nodes[4].ProjectList[0] = expr
 	}
 	for _, tc := range []struct {
@@ -220,7 +214,7 @@ func TestRangeScalarAdmissionIsReadOnly(t *testing.T) {
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			b := newSelectBuilder(t)
 			integer := planpb.Type{Id: int32(types.T_int32)}
 			rowID := planpb.Type{Id: int32(types.T_Rowid), NotNullable: true}
 			scan := func(id, tag int32) *planpb.Node {
@@ -228,12 +222,10 @@ func TestRangeScalarAdmissionIsReadOnly(t *testing.T) {
 					TableDef: &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "k", Typ: integer}, {Name: catalog.Row_ID, Typ: rowID, Hidden: true}},
 						Name2ColIndex: map[string]int32{catalog.Row_ID: 1}}}
 			}
-			pred, err := BindFuncExprImplByPlanExpr(b.GetContext(), "<=", []*planpb.Expr{
+			pred := mustBindFunction(t, b.GetContext(), "<=", []*planpb.Expr{
 				GetColExpr(integer, 20, 0), {Typ: integer, Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: 10, Depth: 1}}},
 			})
-			require.NoError(t, err)
-			agg, err := BindFuncExprImplByPlanExpr(b.GetContext(), "max", []*planpb.Expr{GetColExpr(integer, 20, 0)})
-			require.NoError(t, err)
+			agg := mustBindFunction(t, b.GetContext(), "max", []*planpb.Expr{GetColExpr(integer, 20, 0)})
 			b.qry.Nodes = []*planpb.Node{scan(0, 10), scan(1, 20),
 				{NodeId: 2, NodeType: planpb.Node_FILTER, Children: []int32{1}, FilterList: []*planpb.Expr{pred}},
 				{NodeId: 3, NodeType: planpb.Node_AGG, Children: []int32{2}, BindingTags: []int32{30, 31}, AggList: []*planpb.Expr{agg}},
@@ -267,7 +259,7 @@ func TestRangeScalarDynamicPaginationWithProjectionCorrelation(t *testing.T) {
 		{"independent parameter", GetColExpr(integer, 20, 0), param, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			b := newSelectBuilder(t)
 			b.qry.Nodes = []*planpb.Node{
 				{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{10}},
 				{NodeId: 1, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{20}},
@@ -294,10 +286,9 @@ func TestRangeScalarDynamicPaginationBoundary(t *testing.T) {
 		{"correlated boundary", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			b := newSelectBuilder(t)
 			inner := GetColExpr(integer, 20, 0)
-			pred, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*planpb.Expr{inner, outer})
-			require.NoError(t, err)
+			pred := mustBindFunction(t, b.GetContext(), "=", []*planpb.Expr{inner, outer})
 			dynamic := &planpb.Node{
 				NodeId: 1, NodeType: planpb.Node_PROJECT, Children: []int32{0},
 				BindingTags: []int32{30}, ProjectList: []*planpb.Expr{inner}, Limit: param,
@@ -333,12 +324,10 @@ func TestRangeScalarDynamicPaginationProjectionAboveSource(t *testing.T) {
 		{"correlated boundary", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			b := newSelectBuilder(t)
 			inner := GetColExpr(integer, 20, 0)
-			pred, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*planpb.Expr{inner, outer})
-			require.NoError(t, err)
-			projection, err := BindFuncExprImplByPlanExpr(b.GetContext(), "+", []*planpb.Expr{inner, outer})
-			require.NoError(t, err)
+			pred := mustBindFunction(t, b.GetContext(), "=", []*planpb.Expr{inner, outer})
+			projection := mustBindFunction(t, b.GetContext(), "+", []*planpb.Expr{inner, outer})
 			dynamic := &planpb.Node{
 				NodeId: 1, NodeType: planpb.Node_PROJECT, Children: []int32{0},
 				BindingTags: []int32{30}, ProjectList: []*planpb.Expr{inner}, Limit: param,
@@ -362,7 +351,7 @@ func TestRangeScalarDynamicPaginationProjectionAboveSource(t *testing.T) {
 func TestRangeScalarPaginationDoesNotReportOuterReference(t *testing.T) {
 	integer := planpb.Type{Id: int32(types.T_int64)}
 	outer := &planpb.Expr{Typ: integer, Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: 10, ColPos: 0, Depth: 1}}}
-	b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	b.qry.Nodes = []*planpb.Node{
 		{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{20}},
 		{NodeId: 1, NodeType: planpb.Node_PROJECT, Children: []int32{0}, BindingTags: []int32{30},
@@ -384,7 +373,7 @@ func TestRangeScalarPaginationProjectionLineageDiamond(t *testing.T) {
 	integer := planpb.Type{Id: int32(types.T_int64)}
 	for _, correlated := range []bool{false, true} {
 		t.Run(fmt.Sprint(correlated), func(t *testing.T) {
-			b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			b := newSelectBuilder(t)
 			b.qry.Nodes = []*planpb.Node{{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{20}}}
 			var expr *planpb.Expr = GetColExpr(integer, 20, 0)
 			if correlated {
@@ -422,8 +411,7 @@ func TestRangeCountPartialAggregation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sql := "SELECT o.N_NATIONKEY FROM NATION o WHERE o.N_NATIONKEY IN (SELECT " + tc.input + ")"
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, sql)
 			q := p.GetQuery()
 			require.Nil(t, q.Correlation)
 			n := firstReachableNode(q, planpb.Node_AGG)

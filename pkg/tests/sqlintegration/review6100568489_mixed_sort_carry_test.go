@@ -32,6 +32,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,12 +40,10 @@ func TestReview6100568489MixedSortCarryWitness(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
 		for _, ddl := range []string{
@@ -83,11 +82,9 @@ func TestReview6100568489MixedSortCarryWitness(t *testing.T) {
 			{"no_nested_with_adoption_unchanged", "select ((with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b) (select a from x) order by (case when b = 0 then a else -a end) + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o", []int{2}},
 		}
 		for _, c := range shapes {
-			conn, cerr := db.Conn(rt)
-			require.NoError(t, cerr)
+			conn := testutils.RequireConn(t, rt, db)
 			defer conn.Close()
-			_, err = conn.ExecContext(rt, "use r6095_sort_db")
-			require.NoError(t, err)
+			testutils.RequireExec(t, rt, conn, "use r6095_sort_db")
 			qctx, qc := context.WithTimeout(rt, 20*time.Second)
 			rows, qerr := conn.QueryContext(qctx, c.sql)
 			require.NoError(t, qerr, "shape %q must plan and run", c.name)
@@ -112,12 +109,10 @@ func TestReview6100568489UsingAndCteOutputs(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_end_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_end_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_end_db")
 		for _, ddl := range []string{
@@ -145,11 +140,9 @@ func TestReview6100568489UsingAndCteOutputs(t *testing.T) {
 			{"cte_bare_end_multi_output_order", "with q(id, end) as (select 1, 7 union all select 2, 3) select end from q order by id desc limit 1", expect{[]string{"end"}, []int{3}}},
 		}
 		for _, c := range shapes {
-			conn, cerr := db.Conn(rt)
-			require.NoError(t, cerr)
+			conn := testutils.RequireConn(t, rt, db)
 			defer conn.Close()
-			_, err = conn.ExecContext(rt, "use r6095_end_db")
-			require.NoError(t, err)
+			testutils.RequireExec(t, rt, conn, "use r6095_end_db")
 			qctx, qc := context.WithTimeout(rt, 20*time.Second)
 			rows, qerr := conn.QueryContext(qctx, c.sql)
 			require.NoError(t, qerr, "shape %q must plan and run: the bare END reads exactly like its quoted twin", c.name)
@@ -174,12 +167,10 @@ func TestReview6100568489StoredViewReopenRegression(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
 		for _, ddl := range []string{
@@ -222,8 +213,7 @@ func TestReview6100568489StoredViewReopenRegression(t *testing.T) {
 		}
 		// The exact region from the review's server trace.
 		region := "((with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b) (with k147x as (select 1 as v) select a from (select * from x) d) order by (case when b = 0 then a else -a end) + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
-		conn, cerr := db.Conn(rt)
-		require.NoError(t, cerr)
+		conn := testutils.RequireConn(t, rt, db)
 		_, _ = conn.ExecContext(rt, "use r6095_sort_db")
 		rows, cols, e1 := runQ(conn, "select "+region)
 		require.NoError(t, e1, "direct region plans and runs")
@@ -239,8 +229,7 @@ func TestReview6100568489StoredViewReopenRegression(t *testing.T) {
 		conn.Close()
 		// The reopen must run on a fresh connection: headings exactly [a]
 		// and the same row as the direct composition.
-		reopenConn, rerr := db.Conn(rt)
-		require.NoError(t, rerr)
+		reopenConn := testutils.RequireConn(t, rt, db)
 		rows2, cols2, e2 := runQ(reopenConn, "select * from r6095_sort_db.vg6100568489")
 		require.NoError(t, e2, "stored view reopens without the 20301 arity failure")
 		require.Equal(t, []string{"a"}, cols2, "stored view keeps exactly the authored output")
@@ -250,8 +239,7 @@ func TestReview6100568489StoredViewReopenRegression(t *testing.T) {
 		// definition must keep its frozen shape and row through a supported
 		// ADD COLUMN on the base.
 		vsBody := "(((with k147x as (select 1 as v) select a from (select * from r6095_sort_db.vtab) d) order by (case when b = 0 then a else -a end) + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
-		_, err = reopenConn.ExecContext(rt, "create or replace view r6095_sort_db.vs6100568489 as select "+vsBody)
-		require.NoError(t, err)
+		testutils.RequireExec(t, rt, reopenConn, "create or replace view r6095_sort_db.vs6100568489 as select "+vsBody)
 		vsPreRows, vsPreCols, e3 := runQ(reopenConn, "select * from r6095_sort_db.vs6100568489")
 		require.NoError(t, e3)
 		require.Equal(t, []string{"a"}, vsPreCols)
@@ -265,8 +253,7 @@ func TestReview6100568489StoredViewReopenRegression(t *testing.T) {
 		require.Equal(t, []int{2}, vsPreRows, "the star-derived terminal's authored local b carries through the composition")
 		vsPersistedPre := persisted(reopenConn, "r6095_sort_db.vs6100568489")
 		require.NotContains(t, vsPersistedPre, "ordinary_cte_page", "no synthetic pagination alias persists")
-		_, err = reopenConn.ExecContext(rt, "alter table r6095_sort_db.vtab add column w int")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rt, reopenConn, "alter table r6095_sort_db.vtab add column w int")
 		_, _ = reopenConn.ExecContext(rt, "update r6095_sort_db.vtab set w = id")
 		growth, _, e4 := runQ(reopenConn, "select w from r6095_sort_db.vtab order by id")
 		require.NoError(t, e4)
@@ -284,13 +271,11 @@ func TestReview6100568489StoredViewReopenRegression(t *testing.T) {
 		require.NoError(t, ef1)
 		require.Equal(t, []string{"a"}, fc1)
 		require.Equal(t, []int{1}, f1, "physical v=-1 selects the authored first row")
-		_, err = reopenConn.ExecContext(rt, "update r6095_sort_db.k147x set v = 1")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rt, reopenConn, "update r6095_sort_db.k147x set v = 1")
 		f2, _, ef2 := runQ(reopenConn, mult)
 		require.NoError(t, ef2)
 		require.Equal(t, []int{2}, f2, "flipping the physical source flips the selected row")
-		_, err = reopenConn.ExecContext(rt, "update r6095_sort_db.k147x set v = -1")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rt, reopenConn, "update r6095_sort_db.k147x set v = -1")
 		f3, _, ef3 := runQ(reopenConn, mult)
 		require.NoError(t, ef3)
 		require.Equal(t, []int{1}, f3, "restoring the physical source restores the row for later tests")
@@ -302,13 +287,11 @@ func TestReview6100568489FromReferencedOwnershipControls(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		dsn := "dump:111@tcp(127.0.0.1:%d)/?multiStatements=true"
-		db, err := sql.Open("mysql", fmt.Sprintf(dsn, cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf(dsn, cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
 		for _, ddl := range []string{
@@ -320,8 +303,7 @@ func TestReview6100568489FromReferencedOwnershipControls(t *testing.T) {
 			_, err = db.ExecContext(rt, ddl)
 			require.NoError(t, err)
 		}
-		conn, cerr := db.Conn(rt)
-		require.NoError(t, cerr)
+		conn := testutils.RequireConn(t, rt, db)
 		defer conn.Close()
 		_, _ = conn.ExecContext(rt, "use r6095_sort_db")
 		runQ := func(c2 *sql.Conn, sqlText string) ([]int, error) {
@@ -375,11 +357,9 @@ func TestReview6100568489FromReferencedOwnershipControls(t *testing.T) {
 		require.NoError(t, err, "the star-backed view creates")
 		var origID, freshID string
 		require.NoError(t, conn.QueryRowContext(rt, "select connection_id()").Scan(&origID))
-		db2, oerr := sql.Open("mysql", fmt.Sprintf(dsn, cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, oerr)
+		db2 := testutils.OpenMySQL(t, fmt.Sprintf(dsn, cn.GetServiceConfig().CN.Frontend.Port))
 		defer db2.Close()
-		fresh, ferr := db2.Conn(rt)
-		require.NoError(t, ferr)
+		fresh := testutils.RequireConn(t, rt, db2)
 		defer fresh.Close()
 		require.NoError(t, fresh.QueryRowContext(rt, "select connection_id()").Scan(&freshID))
 		require.NotEqual(t, origID, freshID, "the reopen proof runs on a physically new connection")
@@ -418,13 +398,11 @@ func TestReview6100568489OwnershipBoundariesAndDeepFreeze(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		dsn := "dump:111@tcp(127.0.0.1:%d)/?multiStatements=true"
-		db, err := sql.Open("mysql", fmt.Sprintf(dsn, cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf(dsn, cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
 		for _, ddl := range []string{
@@ -446,8 +424,7 @@ func TestReview6100568489OwnershipBoundariesAndDeepFreeze(t *testing.T) {
 			_, err = db.ExecContext(rt, ddl)
 			require.NoError(t, err)
 		}
-		conn, cerr := db.Conn(rt)
-		require.NoError(t, cerr)
+		conn := testutils.RequireConn(t, rt, db)
 		defer conn.Close()
 		_, _ = conn.ExecContext(rt, "use r6095_sort_db")
 		runQ := func(c2 *sql.Conn, sqlText string) ([]int, []string, error) {
@@ -515,11 +492,9 @@ func TestReview6100568489OwnershipBoundariesAndDeepFreeze(t *testing.T) {
 		var origID, freshID string
 		require.NoError(t, conn.QueryRowContext(rt, "select connection_id()").Scan(&origID))
 		require.NoError(t, conn.Close())
-		db2, oerr := sql.Open("mysql", fmt.Sprintf(dsn, cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, oerr)
+		db2 := testutils.OpenMySQL(t, fmt.Sprintf(dsn, cn.GetServiceConfig().CN.Frontend.Port))
 		defer db2.Close()
-		fresh, ferr := db2.Conn(rt)
-		require.NoError(t, ferr)
+		fresh := testutils.RequireConn(t, rt, db2)
 		defer fresh.Close()
 		require.NoError(t, fresh.QueryRowContext(rt, "select connection_id()").Scan(&freshID))
 		require.NotEqual(t, origID, freshID, "the reopen proof runs on a physically new connection")
@@ -563,12 +538,10 @@ func TestReview6100568489NamedSnapshotCarryDirections(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
 		for _, ddl := range []string{
@@ -582,18 +555,13 @@ func TestReview6100568489NamedSnapshotCarryDirections(t *testing.T) {
 			_, err = db.ExecContext(rt, ddl)
 			require.NoError(t, err)
 		}
-		_, err = db.ExecContext(rt, "create snapshot s6095fwd for account")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rt, db, "create snapshot s6095fwd for account")
 		defer cleanupSQLIntegration(t, cn, "drop snapshot if exists s6095fwd")
-		_, err = db.ExecContext(rt, "alter table r6095_sort_db.snaptab drop column cc")
-		require.NoError(t, err)
-		_, err = db.ExecContext(rt, "create snapshot s6095rev for account")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rt, db, "alter table r6095_sort_db.snaptab drop column cc")
+		testutils.RequireExec(t, rt, db, "create snapshot s6095rev for account")
 		defer cleanupSQLIntegration(t, cn, "drop snapshot if exists s6095rev")
-		_, err = db.ExecContext(rt, "alter table r6095_sort_db.snaptab2 add column cc int")
-		require.NoError(t, err)
-		conn, cerr := db.Conn(rt)
-		require.NoError(t, cerr)
+		testutils.RequireExec(t, rt, db, "alter table r6095_sort_db.snaptab2 add column cc int")
+		conn := testutils.RequireConn(t, rt, db)
 		defer conn.Close()
 		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
 		require.NoError(t, uerr, "the pinned session connects to the floor database")
@@ -685,8 +653,7 @@ func TestReview6100568489PublishedViewSubscriberCarry(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		sys, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer sys.Close()
@@ -697,17 +664,13 @@ func TestReview6100568489PublishedViewSubscriberCarry(t *testing.T) {
 			_, err = sys.ExecContext(rt, "drop account if exists "+acct)
 			require.NoError(t, err)
 		}
-		_, err = sys.ExecContext(rt, "create account pub6095acc admin_name = 'root' identified by '111'")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rt, sys, "create account pub6095acc admin_name = 'root' identified by '111'")
 		defer cleanupSQLIntegration(t, cn, "drop account if exists pub6095acc")
-		_, err = sys.ExecContext(rt, "create account sub6095acc admin_name = 'root' identified by '111'")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rt, sys, "create account sub6095acc admin_name = 'root' identified by '111'")
 		defer cleanupSQLIntegration(t, cn, "drop account if exists sub6095acc")
-		pub, err := sql.Open("mysql", fmt.Sprintf("pub6095acc#root#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		pub := testutils.OpenMySQL(t, fmt.Sprintf("pub6095acc#root#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		defer pub.Close()
-		sub, err := sql.Open("mysql", fmt.Sprintf("sub6095acc#root#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		sub := testutils.OpenMySQL(t, fmt.Sprintf("sub6095acc#root#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		defer sub.Close()
 		// Both sides pin ONE connection, so the session USE rides the very
 		// connection the reopen queries use.
@@ -717,8 +680,7 @@ func TestReview6100568489PublishedViewSubscriberCarry(t *testing.T) {
 		// always back in the pool BEFORE the explicit account drops and the
 		// cleanup readbacks below.
 		reopens := func() {
-			pubConn, err := pub.Conn(rt)
-			require.NoError(t, err)
+			pubConn := testutils.RequireConn(t, rt, pub)
 			defer pubConn.Close()
 			subConn, err := sub.Conn(rt)
 			require.NoError(t, err)
@@ -820,12 +782,10 @@ func TestReview6102072944StarCarriedCTEOutput(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
 		for _, ddl := range []string{
@@ -833,11 +793,9 @@ func TestReview6102072944StarCarriedCTEOutput(t *testing.T) {
 			"delete from r6095_sort_db.k147x",
 			"insert into r6095_sort_db.k147x values (-1)",
 		} {
-			_, err = db.ExecContext(rt, ddl)
-			require.NoError(t, err)
+			testutils.RequireExec(t, rt, db, ddl)
 		}
-		conn, cerr := db.Conn(rt)
-		require.NoError(t, cerr)
+		conn := testutils.RequireConn(t, rt, db)
 		defer conn.Close()
 		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
 		require.NoError(t, uerr, "the pinned session selects the fixture database")
@@ -887,12 +845,10 @@ func TestReview6102072944QualifiedNestedCarry(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
 		for _, ddl := range []string{
@@ -903,11 +859,9 @@ func TestReview6102072944QualifiedNestedCarry(t *testing.T) {
 			"insert into r6095_sort_db.k147x values (-1)",
 			"insert into r6095_sort_db.y values (-5)",
 		} {
-			_, err = db.ExecContext(rt, ddl)
-			require.NoError(t, err)
+			testutils.RequireExec(t, rt, db, ddl)
 		}
-		conn, cerr := db.Conn(rt)
-		require.NoError(t, cerr)
+		conn := testutils.RequireConn(t, rt, db)
 		defer conn.Close()
 		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
 		require.NoError(t, uerr, "the pinned session selects the fixture database")
@@ -963,12 +917,10 @@ func TestReview6102072944OwnLimitQualifiedCarry(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
 		for _, ddl := range []string{
@@ -976,11 +928,9 @@ func TestReview6102072944OwnLimitQualifiedCarry(t *testing.T) {
 			"delete from r6095_sort_db.k147x",
 			"insert into r6095_sort_db.k147x values (-1)",
 		} {
-			_, err = db.ExecContext(rt, ddl)
-			require.NoError(t, err)
+			testutils.RequireExec(t, rt, db, ddl)
 		}
-		conn, cerr := db.Conn(rt)
-		require.NoError(t, cerr)
+		conn := testutils.RequireConn(t, rt, db)
 		defer conn.Close()
 		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
 		require.NoError(t, uerr, "the pinned session selects the fixture database")
@@ -1022,13 +972,11 @@ func TestReview6102072944OwnLimitQualifiedCarry(t *testing.T) {
 		rows, headings = runQ("(" + p3 + ") order by b * (select max(v) from k147x)")
 		require.Equal(t, []int{1, 2}, rows, "the multiplicative key flips on the physical -1")
 		require.Equal(t, []string{"a"}, headings)
-		_, derr := conn.ExecContext(rt, "update k147x set v = 1")
-		require.NoError(t, derr)
+		testutils.RequireExec(t, rt, conn, "update k147x set v = 1")
 		rows, headings = runQ("(" + p3 + ") order by b * (select max(v) from k147x)")
 		require.Equal(t, []int{2, 1}, rows, "the physical +1 flip returns the authored order")
 		require.Equal(t, []string{"a"}, headings)
-		_, derr = conn.ExecContext(rt, "update k147x set v = -1")
-		require.NoError(t, derr)
+		testutils.RequireExec(t, rt, conn, "update k147x set v = -1")
 		p3NoShadow := "with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b) select a from x limit 2"
 		rows, headings = runQ("(" + p3NoShadow + ") order by b + (select max(v) from k147x)")
 		require.Equal(t, []int{2, 1}, rows, "without the declared collision the same page composes")
@@ -1123,12 +1071,10 @@ func TestReview6103121699SiblingCTEPositionalConsumer(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
 		for _, ddl := range []string{
@@ -1139,14 +1085,11 @@ func TestReview6103121699SiblingCTEPositionalConsumer(t *testing.T) {
 			"delete from r6095_sort_db.phys",
 			"insert into r6095_sort_db.phys values (1, 2), (2, 1)",
 		} {
-			_, err = db.ExecContext(rt, ddl)
-			require.NoError(t, err)
+			testutils.RequireExec(t, rt, db, ddl)
 		}
-		conn, cerr := db.Conn(rt)
-		require.NoError(t, cerr)
+		conn := testutils.RequireConn(t, rt, db)
 		defer conn.Close()
-		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
-		require.NoError(t, uerr)
+		testutils.RequireExec(t, rt, conn, "use r6095_sort_db")
 		X := "select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t"
 		consume := func(sqlText string) ([][2]int, []string) {
 			qctx, cancel := context.WithTimeout(rt, 20*time.Second)
@@ -1223,23 +1166,18 @@ func TestReview6105226098StarCarryOrdinalNestedDeclarations(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		_, err := db.ExecContext(rt, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
 		for _, ddl := range []string{"create table if not exists r6095_sort_db.k147x (v int)", "delete from r6095_sort_db.k147x", "insert into r6095_sort_db.k147x values (-1)"} {
-			_, err = db.ExecContext(rt, ddl)
-			require.NoError(t, err)
+			testutils.RequireExec(t, rt, db, ddl)
 		}
-		conn, cerr := db.Conn(rt)
-		require.NoError(t, cerr)
+		conn := testutils.RequireConn(t, rt, db)
 		defer conn.Close()
-		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
-		require.NoError(t, uerr)
+		testutils.RequireExec(t, rt, conn, "use r6095_sort_db")
 
 		X1 := "select * from (select 1 as a union all select 2 as a) t0"
 		X2 := "select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t0"
@@ -1337,19 +1275,15 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6254_db")
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(q string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		exec("create database r6254_db")
 		exec("use r6254_db")
@@ -1818,19 +1752,15 @@ func TestReview6255500336BareStarSortCarry(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r625550_db")
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(t *testing.T, q string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		query := func(t *testing.T, q string, headings []string, want [][]int) {
 			t.Helper()

@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -25,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 func TestIssue26840PreparedJSONModifyPreservesValueTypes(t *testing.T) {
@@ -32,12 +32,10 @@ func TestIssue26840PreparedJSONModifyPreservesValueTypes(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		defer db.Close()
@@ -49,10 +47,10 @@ func TestIssue26840PreparedJSONModifyPreservesValueTypes(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+dbName)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+dbName)
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "create database "+dbName)
+		testutils.RequireExec(t, ctx, db,
 			"create table "+dbName+".t(id int primary key, j json)")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+".t values "+
 				"(1,'{}'),(2,'{}'),(3,'{}'),(4,'{}'),(5,'{}'),(6,'{}'),(7,'{}'),(8,'{\"x\":0}')")
 
@@ -75,16 +73,12 @@ func TestIssue26840PreparedJSONModifyPreservesValueTypes(t *testing.T) {
 			require.NoError(t, err)
 		}
 
-		insertStmt, err := db.PrepareContext(ctx,
-			"update "+dbName+".t set j=json_insert(j,?,?) where id=?")
-		require.NoError(t, err)
+		insertStmt := testutils.RequirePrepare(t, ctx, db, "update "+dbName+".t set j=json_insert(j,?,?) where id=?")
 		defer insertStmt.Close()
 		_, err = insertStmt.ExecContext(ctx, "$.x", int64(8), int64(7))
 		require.NoError(t, err)
 
-		replaceStmt, err := db.PrepareContext(ctx,
-			"update "+dbName+".t set j=json_replace(j,?,?) where id=?")
-		require.NoError(t, err)
+		replaceStmt := testutils.RequirePrepare(t, ctx, db, "update "+dbName+".t set j=json_replace(j,?,?) where id=?")
 		defer replaceStmt.Close()
 		_, err = replaceStmt.ExecContext(ctx, "$.x", float64(2.5), int64(8))
 		require.NoError(t, err)

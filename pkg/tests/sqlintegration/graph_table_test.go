@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -133,16 +134,14 @@ func repeatRow(row string, n int) []string {
 // connection that uses it. The caller drops the database.
 func openGraphDatabase(t *testing.T, ctx context.Context, cn embed.ServiceOperator, database string) (*sql.DB, *sql.Conn) {
 	t.Helper()
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
-	execSQLRequire(t, ctx, db, "create database "+database)
+	db := testutils.OpenCN(t, cn)
+	testutils.RequireExec(t, ctx, db, "create database "+database)
 	return db, graphConn(t, ctx, db, database)
 }
 
 func graphConn(t *testing.T, ctx context.Context, db *sql.DB, database string) *sql.Conn {
 	t.Helper()
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	graphExec(t, ctx, conn, "use "+database)
 	return conn
 }
@@ -150,8 +149,7 @@ func graphConn(t *testing.T, ctx context.Context, db *sql.DB, database string) *
 func graphExec(t *testing.T, ctx context.Context, conn *sql.Conn, statements ...string) {
 	t.Helper()
 	for _, s := range statements {
-		_, err := conn.ExecContext(ctx, s)
-		require.NoError(t, err, s)
+		testutils.RequireExec(t, ctx, conn, s)
 	}
 }
 
@@ -198,8 +196,7 @@ func TestGraphTableWorkedExample(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		const database = "pgq_worked_example"
 		db, conn := openGraphDatabase(t, ctx, cn, database)
 		defer db.Close()
@@ -266,9 +263,8 @@ func TestGraphTableWorkedExample(t *testing.T) {
 		}
 
 		t.Run("prepared", func(t *testing.T) {
-			stmt, err := conn.PrepareContext(ctx, `select * from graph_table(org_graph
+			stmt := testutils.RequirePrepare(t, ctx, conn, `select * from graph_table(org_graph
 				match (a is person where a.name = ?)-[is reports_to]->(m is person) columns (m.name as manager_name))`)
-			require.NoError(t, err)
 			defer stmt.Close()
 			for _, tc := range []struct {
 				from string
@@ -299,8 +295,7 @@ func TestGraphTableSnapshotVisibility(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		const database = "pgq_snapshot"
 		db, reader := openGraphDatabase(t, ctx, cn, database)
 		defer db.Close()
@@ -334,8 +329,7 @@ func TestGraphTableKillQuery(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		const database = "pgq_kill"
 		db, victim := openGraphDatabase(t, ctx, cn, database)
 		defer db.Close()
@@ -364,7 +358,7 @@ func TestGraphTableKillQuery(t *testing.T) {
 			case <-tick.C:
 			}
 		}
-		execSQLRequire(t, ctx, db, fmt.Sprintf("kill query %d", id))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("kill query %d", id))
 		select {
 		case err := <-done:
 			var me *mysql.MySQLError

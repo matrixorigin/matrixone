@@ -176,15 +176,19 @@ func TestMoYearString(t *testing.T) {
 		input MoYear
 		want  string
 	}{
+		{-1, "-001"},
 		{0, "0000"},
+		{7, "0007"},
 		{1901, "1901"},
 		{2024, "2024"},
 		{2155, "2155"},
+		{10000, "10000"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.want, func(t *testing.T) {
 			require.Equal(t, tt.want, tt.input.String())
+			require.Equal(t, "year="+tt.want, string(tt.input.AppendTo([]byte("year="))))
 		})
 	}
 }

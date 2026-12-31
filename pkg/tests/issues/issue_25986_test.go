@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -38,37 +37,33 @@ func TestIssue25986BinaryExecuteReplanErrorKeepsPreparedAST(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 			defer cancel()
 
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 
 			port := cn.GetServiceConfig().CN.Frontend.Port
 			dsn := fmt.Sprintf(
 				"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false",
 				port,
 			)
-			db, err := sql.Open("mysql", dsn)
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, dsn)
 			defer db.Close()
 
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 
 			dbName := testutils.GetDatabaseName(t)
-			mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
-			mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
 			defer func() {
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cleanupCancel()
 				_, _ = db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
 			}()
 
-			mustExec(t, ctx, conn, "create table t (id int)")
-			stmt, err := conn.PrepareContext(ctx, "alter table t add column note int")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "create table t (id int)")
+			stmt := testutils.RequirePrepare(t, ctx, conn, "alter table t add column note int")
 			defer stmt.Close()
 
-			_, err = stmt.ExecContext(ctx)
+			_, err := stmt.ExecContext(ctx)
 			require.NoError(t, err)
 
 			for i := 0; i < 2; i++ {

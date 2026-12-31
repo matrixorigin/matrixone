@@ -40,10 +40,8 @@ import (
 
 func TestIssue29715ODKUConcurrentDropIndex(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
-		writerCN, err := c.GetCNService(0)
-		require.NoError(t, err)
-		ddlCN, err := c.GetCNService(1)
-		require.NoError(t, err)
+		writerCN := testutils.RequireCN(t, c, 0)
+		ddlCN := testutils.RequireCN(t, c, 1)
 		writerDB := openIssue277xxDB(t, writerCN.GetServiceConfig().CN.Frontend.Port)
 		defer writerDB.Close()
 		ddlDB := openIssue277xxDB(t, ddlCN.GetServiceConfig().CN.Frontend.Port)
@@ -60,15 +58,14 @@ func TestIssue29715ODKUConcurrentDropIndex(t *testing.T) {
 		services := issue27487LockServices(c)
 		for _, terminal := range []string{"commit", "rollback", "late admission"} {
 			t.Run(terminal, func(t *testing.T) {
-				execSQLRequire(t, ctx, writerDB, "create table "+database+".t (id int primary key, u int, v int, unique uk(u))")
+				testutils.RequireExec(t, ctx, writerDB, "create table "+database+".t (id int primary key, u int, v int, unique uk(u))")
 				defer execSQLMaybe(t, ctx, writerDB, "drop table if exists "+database+".t")
-				execSQLRequire(t, ctx, writerDB, "insert into "+database+".t values (1,1,0)")
+				testutils.RequireExec(t, ctx, writerDB, "insert into "+database+".t values (1,1,0)")
 				require.Eventually(t, func() bool {
 					var n int
 					return ddlDB.QueryRowContext(ctx, "select count(*) from "+database+".t").Scan(&n) == nil && n == 1
 				}, 20*time.Second, 10*time.Millisecond, "DDL CN must see the table before scheduling the race")
-				writer, err := writerDB.Conn(ctx)
-				require.NoError(t, err)
+				writer := testutils.RequireConn(t, ctx, writerDB)
 				defer writer.Close()
 				const odku = "insert into issue_29715.t values (1,1,1) on duplicate key update v=v+1"
 				const drop = "alter table issue_29715.t drop index uk"
@@ -179,14 +176,13 @@ func testIssue29715LateAdmission(t *testing.T, ctx context.Context, writer *sql.
 	var writerConnectionID uint32
 	require.NoError(t, writer.QueryRowContext(ctx, "select connection_id()").Scan(&writerConnectionID))
 
-	execSQLRequire(t, ctx, writerDB, "create table issue_29715.probe(id int primary key, v int)")
+	testutils.RequireExec(t, ctx, writerDB, "create table issue_29715.probe(id int primary key, v int)")
 	defer func() {
 		cleanupCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stop()
 		execSQLMaybe(t, cleanupCtx, writerDB, "drop table if exists issue_29715.probe")
 	}()
-	probe, err := writerDB.Conn(ctx)
-	require.NoError(t, err)
+	probe := testutils.RequireConn(t, ctx, writerDB)
 	defer probe.Close()
 	var probeConnectionID uint32
 	require.NoError(t, probe.QueryRowContext(ctx, "select connection_id()").Scan(&probeConnectionID))
@@ -282,7 +278,7 @@ func testIssue29715LateAdmission(t *testing.T, ctx context.Context, writer *sql.
 	var probeValue int
 	require.NoError(t, probe.QueryRowContext(ctx, "select v from issue_29715.probe where id=1").Scan(&probeValue))
 	require.Equal(t, 2, probeValue)
-	execSQLRequire(t, ctx, ddlDB, drop)
+	testutils.RequireExec(t, ctx, ddlDB, drop)
 	releaseOnce.Do(func() { close(release) })
 	select {
 	case err := <-done:

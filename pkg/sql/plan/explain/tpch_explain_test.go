@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -32,7 +33,7 @@ import (
 func Test_TPCH_Plan2(t *testing.T) {
 	ctx := context.TODO()
 
-	mock := plan.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := plan.NewMockOptimizer(testutil.NewPlanProcess(t))
 	es := &ExplainOptions{
 		Verbose: true,
 		Analyze: false,

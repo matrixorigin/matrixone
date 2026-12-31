@@ -44,28 +44,28 @@ func ivfpqMTI(algoParams string) *MultiTableIndex {
 }
 
 func TestPrepareIvfpqIndexContext_NilVecCtx(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	r, err := b.prepareIvfpqIndexContext(nil, &MultiTableIndex{})
 	assert.NoError(t, err)
 	assert.Nil(t, r)
 }
 
 func TestPrepareIvfpqIndexContext_NilMultiTableIndex(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	r, err := b.prepareIvfpqIndexContext(&vectorSortContext{}, nil)
 	assert.NoError(t, err)
 	assert.Nil(t, r)
 }
 
 func TestPrepareIvfpqIndexContext_NilDistFnExpr(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	r, err := b.prepareIvfpqIndexContext(&vectorSortContext{distFnExpr: nil}, &MultiTableIndex{})
 	assert.NoError(t, err)
 	assert.Nil(t, r)
 }
 
 func TestPrepareIvfpqIndexContext_ForceMode(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{
 		distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}},
 		rankOption: &plan.RankOption{Mode: "force"},
@@ -76,7 +76,7 @@ func TestPrepareIvfpqIndexContext_ForceMode(t *testing.T) {
 }
 
 func TestPrepareIvfpqIndexContext_DescBlocksRewrite(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{
 		distFnExpr:    &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}},
 		sortDirection: plan.OrderBySpec_DESC,
@@ -87,7 +87,7 @@ func TestPrepareIvfpqIndexContext_DescBlocksRewrite(t *testing.T) {
 }
 
 func TestPrepareIvfpqIndexContext_NilMetaDef(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}}
 	mti := &MultiTableIndex{
 		IndexDefs: map[string]*plan.IndexDef{
@@ -101,7 +101,7 @@ func TestPrepareIvfpqIndexContext_NilMetaDef(t *testing.T) {
 }
 
 func TestPrepareIvfpqIndexContext_NilIdxDef(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}}
 	mti := &MultiTableIndex{
 		IndexDefs: map[string]*plan.IndexDef{
@@ -115,7 +115,7 @@ func TestPrepareIvfpqIndexContext_NilIdxDef(t *testing.T) {
 }
 
 func TestPrepareIvfpqIndexContext_InvalidAlgoParamsJSON(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}}
 	mti := ivfpqMTI("not valid json")
 	r, err := b.prepareIvfpqIndexContext(v, mti)
@@ -124,7 +124,7 @@ func TestPrepareIvfpqIndexContext_InvalidAlgoParamsJSON(t *testing.T) {
 }
 
 func TestPrepareIvfpqIndexContext_OpTypeMismatch(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}}
 	mti := ivfpqMTI(`{"op_type": "vector_cosine_ops"}`)
 	r, err := b.prepareIvfpqIndexContext(v, mti)
@@ -135,7 +135,7 @@ func TestPrepareIvfpqIndexContext_OpTypeMismatch(t *testing.T) {
 // op_type present but not a string → StrictString fails and the function
 // returns (nil, nil).
 func TestPrepareIvfpqIndexContext_OpTypeNotString(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	v := &vectorSortContext{distFnExpr: &plan.Function{Func: &ObjectRef{ObjName: "l2_distance"}}}
 	mti := ivfpqMTI(`{"op_type": 123}`)
 	r, err := b.prepareIvfpqIndexContext(v, mti)
@@ -144,7 +144,7 @@ func TestPrepareIvfpqIndexContext_OpTypeNotString(t *testing.T) {
 }
 
 func TestPrepareIvfpqIndexContext_ArgsNotFound(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	scan := vectorProviderScanNode()
 	v := &vectorSortContext{
 		distFnExpr: &plan.Function{
@@ -164,7 +164,7 @@ func TestPrepareIvfpqIndexContext_ArgsNotFound(t *testing.T) {
 
 func TestPrepareIvfpqIndexContext_ResolveThreadsError(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			if name == "ivfpq_threads_search" {
 				return nil, moerr.NewInternalError(context.Background(), "threads error")
@@ -182,7 +182,7 @@ func TestPrepareIvfpqIndexContext_ResolveThreadsError(t *testing.T) {
 
 func TestPrepareIvfpqIndexContext_ResolveBatchWindowError(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			if name == "ivfpq_threads_search" {
 				return int64(4), nil
@@ -203,7 +203,7 @@ func TestPrepareIvfpqIndexContext_ResolveBatchWindowError(t *testing.T) {
 
 func TestPrepareIvfpqIndexContext_ResolveProbeLimitError(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			if name == "ivfpq_threads_search" {
 				return int64(4), nil
@@ -227,7 +227,7 @@ func TestPrepareIvfpqIndexContext_ResolveProbeLimitError(t *testing.T) {
 
 func TestPrepareIvfpqIndexContext_Success(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			switch name {
 			case "ivfpq_threads_search":
@@ -257,7 +257,7 @@ func TestPrepareIvfpqIndexContext_Success(t *testing.T) {
 }
 
 func TestApplyIndicesForSortUsingIvfpq_NilGuards(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 
 	got, err := b.applyIndicesForSortUsingIvfpq(7, nil, &MultiTableIndex{}, nil)
 	assert.NoError(t, err)
@@ -273,7 +273,7 @@ func TestApplyIndicesForSortUsingIvfpq_NilGuards(t *testing.T) {
 }
 
 func TestApplyIndicesForSortUsingIvfpq_PrepareReturnsNil(t *testing.T) {
-	b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b := newSelectBuilder(t)
 	// applyIndicesForSortUsingIvfpq indexes builder.ctxByNode[nodeID] before
 	// calling prepare, so we must seed at least one slot.
 	b.ctxByNode = append(b.ctxByNode, NewBindContext(b, nil))
@@ -292,7 +292,7 @@ func TestApplyIndicesForSortUsingIvfpq_Success(t *testing.T) {
 	for _, nprobe := range []uint64{0, 3} {
 		t.Run(fmt.Sprintf("nprobe=%d", nprobe), func(t *testing.T) {
 			mock := &customMockCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 					switch name {
 					case "ivfpq_threads_search":
@@ -410,7 +410,7 @@ func TestApplyIndicesForSortUsingIvfpq_Success(t *testing.T) {
 //   - vecCtx.childNode set so the projMap rewrite runs
 func TestApplyIndicesForSortUsingIvfpq_RichPushdown(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			switch name {
 			case "ivfpq_threads_search":
@@ -547,7 +547,7 @@ func TestApplyIndicesForSortUsingIvfpq_RichPushdown(t *testing.T) {
 
 func TestApplyIndicesForSortUsingIvfpq_Success_WithFiltersAsksForLimit(t *testing.T) {
 	mock := &customMockCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
 			switch name {
 			case "ivfpq_threads_search":
@@ -664,7 +664,7 @@ func TestPrepareIvfpqAndCagraIndexContext_Variables(t *testing.T) {
 					"cagra_threads_search": 7, "cagra_batch_window": 11, "gpu_multi_simulation": 4}
 			}
 			mock := &customMockCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, true),
 				resolveVarFunc: func(name string, _, _ bool) (interface{}, error) {
 					if name == "probe_limit" {
 						return tc.probe, tc.resolveErr

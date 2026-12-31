@@ -59,8 +59,7 @@ func TestIndexMaintenanceSourceMarksAreExactASTNodes(t *testing.T) {
 		{"scalar generated maxima", "select greatest(coalesce((select max(chunk_id) from db.hidden where tag=1),0),coalesce((select max(recency) from db.meta),0))+1", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			marked, err := WithIndexMaintenanceSources(context.Background(), stmt, spec)
 			require.NoError(t, err)
@@ -74,8 +73,7 @@ func TestIndexMaintenanceSourceMarksAreExactASTNodes(t *testing.T) {
 func TestIndexMaintenanceSourceIdentityAndReplacement(t *testing.T) {
 	spec := &executor.IndexMaintenanceSpec{Function: "build", Database: "db", DatabaseID: 1, BaseName: "base", BaseID: 2,
 		Targets: []executor.IndexMaintenanceTarget{{Role: "store", Name: "hidden", ID: 3}}}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from db.hidden", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select * from db.hidden")
 	defer stmt.Free()
 	marked, err := WithIndexMaintenanceSources(context.Background(), stmt, spec)
 	require.NoError(t, err)
@@ -87,8 +85,7 @@ func TestIndexMaintenanceSourceIdentityAndReplacement(t *testing.T) {
 	compiler := &maintenanceSourceTestContext{ctx: marked, id: 3}
 	_, _, err = resolveIndexMaintenanceSource(compiler, generated, "db", "hidden", nil, nil)
 	require.NoError(t, err)
-	other, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select * from db.hidden", 1)
-	require.NoError(t, err)
+	other := mustParseStmt(t, context.Background(), "select * from db.hidden")
 	defer other.Free()
 	otherMarked, err := WithIndexMaintenanceSources(context.Background(), other, spec)
 	require.NoError(t, err)

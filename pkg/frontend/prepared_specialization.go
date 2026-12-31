@@ -29,6 +29,7 @@ type preparedSpecialization struct {
 	stats              planStatsDependencies
 	diagnostics        []*plan.Expr
 	decimalFloatProofs []plan2.PreparedDecimalFloatProof
+	rangeProofs        []plan2.PreparedRangeProof
 	colDefData         [][]byte
 }
 
@@ -61,7 +62,8 @@ func (prepareStmt *PrepareStmt) probeRuntime(cwft *TxnComputationWrapper, key st
 	r := &prepareStmt.runtime
 	if r.plan == nil || key != r.key || !planReuse(false, r.plan, preparedLogicalPlan).reusable ||
 		fields.NeedsReprepare(cwft.paramBindings, cwft.paramVals) ||
-		!plan2.MatchPreparedDecimalFloatProofs(r.decimalFloatProofs, cwft.paramBindings, cwft.paramVals) {
+		!plan2.MatchPreparedDecimalFloatProofs(r.decimalFloatProofs, cwft.paramBindings, cwft.paramVals) ||
+		!plan2.MatchPreparedRangeProofs(r.rangeProofs, cwft.paramBindings, cwft.paramVals) {
 		return false, nil
 	}
 	var proof func(*plan.Expr) bool

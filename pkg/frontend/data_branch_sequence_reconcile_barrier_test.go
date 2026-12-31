@@ -43,7 +43,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -358,9 +357,9 @@ func (e *seqBarrierExecutor) ExecTxn(_ context.Context, fn func(executor.TxnExec
 	id := e.nextID.Add(1)
 	te := &seqBarrierTxn{owner: e, id: id, overlay: newSeqBarrierOverlay()}
 	e.trace.addf("txn%d attempt begins", id)
-	err := fn(te)
-	e.locks.releaseAll(id)
-	if err != nil {
+	// The locks are held until the writes are visible, like in the product.
+	defer e.locks.releaseAll(id)
+	if err := fn(te); err != nil {
 		e.trace.addf("txn%d attempt ROLLED BACK: %v", id, err)
 		return err
 	}
@@ -728,8 +727,8 @@ func (f *seqBarrierFixture) assertNoViolations(t *testing.T) {
 // engine: through the txn handler only (no defines.EngineKey on proc.Ctx).
 func (f *seqBarrierFixture) sessionFor(t *testing.T) *Session {
 	t.Helper()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	eng := &seqBarrierEngine{store: f.store}
 	ses.proc = testutil.NewProc(t)

@@ -243,11 +243,10 @@ func TestFormatInfileExternalOptionsMasksServiceArgumentCredentials(t *testing.T
 // dump-visible property without claiming a live S3 test.
 func TestShowCreateCreatePlannerExternalTableMasksServiceArgumentCredentials(t *testing.T) {
 	planExternal := func(t *testing.T, ddl string) (show string, def *plan.TableDef) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		statements, err := dmysql.Parse(mock.CurrentContext().GetContext(), ddl, 1)
 		require.NoError(t, err)
-		ddlPlan, err := BuildPlan(mock.CurrentContext(), statements[0], false, nil)
-		require.NoError(t, err)
+		ddlPlan := mustBuildPlan(t, mock.CurrentContext(), statements[0])
 		def = ddlPlan.Plan.(*plan.Plan_Ddl).Ddl.Definition.(*plan.DataDefinition_CreateTable).CreateTable.TableDef
 		// Production storage: the planner marshals the extern options into the
 		// SystemRelAttr_CreateSQL table property (build_ddl.go

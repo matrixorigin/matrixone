@@ -108,7 +108,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		require.True(t, selected, "ambiguous local-time ranges must remain for residual evaluation")
 	})
 
-	t.Run("timestamp scale is applied before pruning", func(t *testing.T) {
+	t.Run("submillisecond datetime is greater than millisecond timestamp", func(t *testing.T) {
 		proc.GetSessionInfo().TimeZone = time.UTC
 		value := parseDatetime(t, "2026-08-10 12:00:00.123456")
 		threshold := value.ToTimestamp(time.UTC).TruncateToScale(3)
@@ -117,7 +117,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		zms, vecs := makeZoneMapEvalScratch(expr)
 
 		selected := colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-		require.False(t, selected, "comparison must retain the prior TIMESTAMP(3) cast precision")
+		require.True(t, selected, "the stored DATETIME fraction must survive pruning")
 	})
 
 	t.Run("between prunes", func(t *testing.T) {
@@ -138,7 +138,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 	})
 
-	t.Run("between preserves common value scale", func(t *testing.T) {
+	t.Run("between preserves datetime microseconds", func(t *testing.T) {
 		proc.GetSessionInfo().TimeZone = time.UTC
 		value := parseDatetime(t, "2026-08-10 12:00:00.123456")
 		column := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "request_at")
@@ -155,7 +155,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		selected := colexec.EvaluateFilterByZoneMap(
 			proc.Ctx, proc, expr, makeDatetimeBlockMeta(value), map[int]int{0: 0}, zms, vecs,
 		)
-		require.True(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
+		require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 	})
 }
 

@@ -52,8 +52,7 @@ func TestBitwiseBinaryOperatorsMatchBinaryDomain(t *testing.T) {
 
 			for _, op := range []string{"<<", ">>"} {
 				for _, countType := range []types.Type{types.T_int64.ToType(), types.T_uint64.ToType()} {
-					get, err = GetFunctionByName(ctx, op, []types.Type{test.typ, countType})
-					require.NoError(t, err)
+					get = mustResolveFunction(t, ctx, op, []types.Type{test.typ, countType})
 					wantID := test.leftID
 					if op == ">>" {
 						wantID = test.rightID
@@ -84,8 +83,7 @@ func TestBitwiseBinaryOperatorsMatchBinaryDomain(t *testing.T) {
 	assertBinaryBitwiseResultType(t, left, get.GetReturnType())
 	assertBitwiseExecFactory(t, get)
 
-	get, err = GetFunctionByName(ctx, "<<", []types.Type{left, types.T_any.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "<<", []types.Type{left, types.T_any.ToType()})
 	require.Equal(t, int32(6), get.overloadId)
 	targets, cast = get.ShouldDoImplicitTypeCast()
 	require.True(t, cast)
@@ -108,8 +106,7 @@ func TestBitwiseBinaryOperatorsMatchBinaryDomain(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, op := range []string{"<<", ">>"} {
-				get, err := GetFunctionByName(ctx, op, tc.args)
-				require.NoError(t, err)
+				get := mustResolveFunction(t, ctx, op, tc.args)
 				require.Equal(t, tc.id, get.overloadId)
 				require.Equal(t, types.T_uint64, get.GetReturnType().Oid)
 			}

@@ -16,9 +16,11 @@ package colexec
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -231,48 +233,47 @@ func TestScalarAndPreservesUnsafeRHSErrorsAndEffects(t *testing.T) {
 	}
 }
 
-func TestScalarAndPreservesDecimal256ScaleErrors(t *testing.T) {
+func TestScalarAndDecimalComparisonAndCast(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	checkExpressionStorageAfterCleanup(t, proc)
 	left := absorbingBoolVector(t, proc, []bool{false, false}, nil)
-	dec0Type := types.New(types.T_decimal256, 65, 0)
-	dec20Type := types.New(types.T_decimal256, 65, 20)
-	dec0 := vector.NewVec(dec0Type, proc.Mp())
-	dec20 := vector.NewVec(dec20Type, proc.Mp())
-	overflow := types.Decimal256{
-		B0_63:    ^uint64(0),
-		B64_127:  ^uint64(0),
-		B128_191: ^uint64(0),
-		B192_255: ^uint64(0) >> 1,
-	}
-	for range 2 {
-		require.NoError(t, vector.AppendFixed(dec0, overflow, false, proc.Mp()))
-		require.NoError(t, vector.AppendFixed(dec20, types.Decimal256{}, false, proc.Mp()))
-	}
-	input := absorbingBatch(left, dec0, dec20)
+	whole := types.New(types.T_decimal256, 65, 0)
+	fractional := types.New(types.T_decimal256, 65, 20)
+	x, y := vector.NewVec(whole, proc.Mp()), vector.NewVec(fractional, proc.Mp())
+	input := absorbingBatch(left, x, y)
 	t.Cleanup(func() { input.Clean(proc.Mp()) })
-	comparison := bindTestFunction(t, proc, "=",
-		absorbingCol(dec0Type, 1), absorbingCol(dec20Type, 2))
-	root := absorbingExecutor(t, proc, bindTestFunction(t, proc, "and", absorbingCol(types.T_bool.ToType(), 0), comparison))
-	rhs := root.parameterExecutor[1].(*FunctionExpressionExecutor)
-	require.Equal(t, dec0Type, rhs.parameterTypes[0])
-	require.Equal(t, dec20Type, rhs.parameterTypes[1])
-	require.False(t, dec0.IsConst())
-	require.False(t, dec20.IsConst())
 
-	calls := absorbingCountEval(rhs)
-	reference, eagerErr := rhs.Eval(proc, []*batch.Batch{input}, nil)
-	require.Nil(t, reference)
-	require.Error(t, eagerErr)
-	t.Logf("eager DECIMAL256 comparison error: %v", eagerErr)
-	*calls = 0
-	result, err := root.Eval(proc, []*batch.Batch{input}, nil)
-	t.Logf("AND error=%v, RHS calls=%d", err, *calls)
+	// 10^60 fits the source. It can be compared with zero, but converting
+	// it to DECIMAL(65,20) would need 81 digits.
+	big, err := types.ParseDecimal256("1"+strings.Repeat("0", 60), 65, 0)
+	require.NoError(t, err)
+	require.NoError(t, vector.AppendFixedList(x, []types.Decimal256{big, {}}, nil, proc.Mp()))
+	require.NoError(t, vector.AppendFixedList(y, []types.Decimal256{{}, {}}, nil, proc.Mp()))
+
+	build := func(operand *plan.Expr) *FunctionExpressionExecutor {
+		equal := bindTestFunction(t, proc, "=", operand, absorbingCol(fractional, 2))
+		return absorbingExecutor(t, proc, bindTestFunction(t, proc, "and", absorbingCol(types.T_bool.ToType(), 0), equal))
+	}
+	direct := build(absorbingCol(whole, 1))
+	calls := absorbingCountEval(direct.parameterExecutor[1].(*FunctionExpressionExecutor))
+	batches := []*batch.Batch{input}
+	result, err := direct.Eval(proc, batches, nil)
+	require.NoError(t, err)
+	absorbingCheckBool(t, result, []bool{false, false}, nil)
+	require.Zero(t, *calls)
+
+	cast := build(bindTestCast(t, proc, 0, absorbingCol(whole, 1), fractional))
+	rhs := cast.parameterExecutor[1]
+	_, eagerErr := rhs.Eval(proc, batches, nil)
+	require.True(t, moerr.IsMoErrCode(eagerErr, moerr.ErrInvalidInput), "%v", eagerErr)
+	_, err = cast.Eval(proc, batches, nil)
 	require.EqualError(t, err, eagerErr.Error())
-	require.Nil(t, result)
+
+	copy(vector.MustFixedColNoTypeCheck[bool](left), []bool{true, true})
+	result, err = direct.Eval(proc, batches, nil)
+	require.NoError(t, err)
+	absorbingCheckBool(t, result, []bool{false, true}, nil)
 	require.Equal(t, 1, *calls)
-	require.False(t, absorbingComparisonTypeDomain(rhs.parameterTypes))
-	require.True(t, numericComparisonTypeDomain(rhs.parameterTypes), "existing no-NULL admission must remain unchanged")
 }
 
 func absorbingNestedRepeatPlan(t *testing.T, proc *process.Process, source *plan.Expr, innerCount int64, outerCount *plan.Expr) *plan.Expr {

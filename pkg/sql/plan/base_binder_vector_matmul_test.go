@@ -38,8 +38,7 @@ func TestBindVectorMatmulRequiresConstantConfig(t *testing.T) {
 	expr, err := BindFuncExprImplByPlanExpr(ctx, NameVectorMatmul, []*planpb.Expr{topk, id, vec, queries})
 	require.NoError(t, err)
 	require.Equal(t, int32(types.T_json), expr.Typ.Id)
-	_, err = BindFuncExprImplByPlanExpr(ctx, NameVectorMatmul, []*planpb.Expr{topk, id, vec, queries, options})
-	require.NoError(t, err)
+	mustBindFunction(t, ctx, NameVectorMatmul, []*planpb.Expr{topk, id, vec, queries, options})
 
 	param := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 1}}}
 	_, err = BindFuncExprImplByPlanExpr(ctx, NameVectorMatmul, []*planpb.Expr{topk, id, vec, param})
@@ -68,8 +67,7 @@ func TestBindVectorMatmulRequiresConstantConfig(t *testing.T) {
 func TestVectorMatmulConfigRejectsUnstableFunctions(t *testing.T) {
 	ctx := context.Background()
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 	param := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_float64)}, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 1}}}
@@ -92,8 +90,7 @@ func TestVectorMatmulConfigRejectsUnstableFunctions(t *testing.T) {
 		makePlan2Int64ConstExprWithType(3), id, vec, bind("json_array", bind("json_array", bind("rand"), bind("rand"))),
 	})
 	require.ErrorContains(t, err, "must be non-null constants, parameters or variables")
-	_, err = BindFuncExprImplByPlanExpr(ctx, NameVectorMatmul, []*planpb.Expr{
+	mustBindFunction(t, ctx, NameVectorMatmul, []*planpb.Expr{
 		makePlan2Int64ConstExprWithType(3), id, vec, stable,
 	})
-	require.NoError(t, err)
 }

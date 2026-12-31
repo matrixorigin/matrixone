@@ -23,6 +23,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,19 +35,17 @@ func TestIssue28583PreparedSignNumericDomains(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		defer db.Close()
 		// SQL PREPARE state is connection-local. Keep all statements on one
 		// connection so the repeated EXECUTE calls observe the same plan.
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 
-		_, err = db.ExecContext(ctx, "prepare issue_28583_sign from 'select sign(?)'")
+		_, err := db.ExecContext(ctx, "prepare issue_28583_sign from 'select sign(?)'")
 		require.NoError(t, err)
 		defer func() {
 			_, _ = db.ExecContext(context.Background(), "deallocate prepare issue_28583_sign")
@@ -92,8 +91,7 @@ func TestIssue28583PreparedSignNumericDomains(t *testing.T) {
 			}()
 		}
 
-		stmt, err := db.PrepareContext(ctx, "select sign(?)")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, db, "select sign(?)")
 		defer stmt.Close()
 		for _, test := range []struct {
 			value any

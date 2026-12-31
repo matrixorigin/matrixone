@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,18 +32,16 @@ func TestUnicodeCollationConsumerContract(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		schema := "unicode_collation_29601"
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		db.SetMaxOpenConns(1)
 		defer db.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 
 		exec := func(statement string) {
 			t.Helper()
-			execSQLRequire(t, ctx, db, statement)
+			testutils.RequireExec(t, ctx, db, statement)
 		}
 		queryStrings := func(statement string) []string {
 			t.Helper()
@@ -135,7 +134,7 @@ func TestUnicodeCollationConsumerContract(t *testing.T) {
 		// Native Unicode primary-key bytes are not yet canonicalized by the
 		// storage dedup/lock paths. Reject both single- and composite-key
 		// definitions instead of allowing collation-equivalent values to commit.
-		_, err = db.ExecContext(ctx, "create table pk_rejected (s varchar(64) collate utf8mb4_unicode_ci primary key)")
+		_, err := db.ExecContext(ctx, "create table pk_rejected (s varchar(64) collate utf8mb4_unicode_ci primary key)")
 		require.Error(t, err)
 		_, err = db.ExecContext(ctx, "create table composite_pk_rejected (s varchar(64) collate utf8mb4_unicode_ci, n int, primary key (s, n))")
 		require.Error(t, err)
@@ -496,16 +495,15 @@ func TestUnicodeCollationPrefixedSecondaryIndexDML(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		const schema = "unicode_prefix_dml_34272"
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
-		execSQLRequire(t, ctx, db, "create database "+schema)
-		execSQLRequire(t, ctx, db, "use "+schema)
+		testutils.RequireExec(t, ctx, db, "create database "+schema)
+		testutils.RequireExec(t, ctx, db, "use "+schema)
 
 		indexTable := func(t *testing.T, table, index string) string {
 			t.Helper()
@@ -536,7 +534,7 @@ func TestUnicodeCollationPrefixedSecondaryIndexDML(t *testing.T) {
 			require.Equal(t, want, got)
 		}
 		t.Run("binary composite unique", func(t *testing.T) {
-			exec := func(q string) { execSQLRequire(t, ctx, db, q) }
+			exec := func(q string) { testutils.RequireExec(t, ctx, db, q) }
 			exec("create table bin_unique_composite (id int primary key, u varchar(20) collate utf8mb4_unicode_ci unique, b binary(4), n int, unique key uq_bn(b(2),n))")
 			hidden := indexTable(t, "bin_unique_composite", "uq_bn")
 			exec("insert into bin_unique_composite values (1, 'Alpha', X'41424344', 1)")
@@ -550,7 +548,7 @@ func TestUnicodeCollationPrefixedSecondaryIndexDML(t *testing.T) {
 			require.Equal(t, []string{"1:41424344"}, keys(t, "select concat(id, ':', hex(b)) from bin_unique_composite"))
 		})
 		t.Run("binary composite unique replace delete", func(t *testing.T) {
-			exec := func(q string) { execSQLRequire(t, ctx, db, q) }
+			exec := func(q string) { testutils.RequireExec(t, ctx, db, q) }
 			exec("create table bin_unique_replace (id int primary key, u varchar(20) collate utf8mb4_unicode_ci unique, b binary(4), n int, unique key uq_bn(b(2),n))")
 			hidden := indexTable(t, "bin_unique_replace", "uq_bn")
 			exec("replace into bin_unique_replace values (1, 'Alpha', X'41424344', 1)")
@@ -562,7 +560,7 @@ func TestUnicodeCollationPrefixedSecondaryIndexDML(t *testing.T) {
 			require.Empty(t, keys(t, "select hex(__mo_index_idx_col) from "+hidden))
 		})
 		t.Run("binary single unique odku", func(t *testing.T) {
-			exec := func(q string) { execSQLRequire(t, ctx, db, q) }
+			exec := func(q string) { testutils.RequireExec(t, ctx, db, q) }
 			exec("create table bin_unique_single (id int primary key, u varchar(20) collate utf8mb4_unicode_ci unique, b binary(4), payload int default 0, unique key uq_b(b(2)))")
 			hidden := indexTable(t, "bin_unique_single", "uq_b")
 			exec("insert into bin_unique_single (id,u,b) values (1, 'Alpha', X'41424344')")
@@ -573,7 +571,7 @@ func TestUnicodeCollationPrefixedSecondaryIndexDML(t *testing.T) {
 			require.Equal(t, []string{"41420000"}, keys(t, "select hex(__mo_index_idx_col) from "+hidden))
 		})
 		t.Run("binary insert delete", func(t *testing.T) {
-			exec := func(q string) { execSQLRequire(t, ctx, db, q) }
+			exec := func(q string) { testutils.RequireExec(t, ctx, db, q) }
 			exec("create table bin_delete (id int primary key, u varchar(20) collate utf8mb4_unicode_ci unique, b binary(4), key k_b(b(2)))")
 			hidden := indexTable(t, "bin_delete", "k_b")
 			exec("insert into bin_delete values (1, 'Alpha', 'ABCD')")
@@ -582,7 +580,7 @@ func TestUnicodeCollationPrefixedSecondaryIndexDML(t *testing.T) {
 			checkKeys(t, "bin_delete", hidden, "physical_serial_full(substring(b,1,2),id)", 0)
 		})
 		t.Run("binary mutations", func(t *testing.T) {
-			exec := func(q string) { execSQLRequire(t, ctx, db, q) }
+			exec := func(q string) { testutils.RequireExec(t, ctx, db, q) }
 			exec("create table bin_mutations (id int primary key, u varchar(20) collate utf8mb4_unicode_ci unique, b binary(4), key k_b(b(2)))")
 			hidden := indexTable(t, "bin_mutations", "k_b")
 			check := func(want []string) {
@@ -604,7 +602,7 @@ func TestUnicodeCollationPrefixedSecondaryIndexDML(t *testing.T) {
 			check(nil)
 		})
 		t.Run("unicode character prefixes", func(t *testing.T) {
-			exec := func(q string) { execSQLRequire(t, ctx, db, q) }
+			exec := func(q string) { testutils.RequireExec(t, ctx, db, q) }
 			exec("create table unicode_prefix (id int primary key, u varchar(20) unique, c char(8), v varchar(8), doc text, key k(c(2),v(2),doc(2))) default character set utf8mb4 collate utf8mb4_unicode_ci")
 			hidden := indexTable(t, "unicode_prefix", "k")
 			check := func(count int) {
@@ -619,7 +617,7 @@ func TestUnicodeCollationPrefixedSecondaryIndexDML(t *testing.T) {
 			check(0)
 		})
 		t.Run("foreign key set null", func(t *testing.T) {
-			exec := func(q string) { execSQLRequire(t, ctx, db, q) }
+			exec := func(q string) { testutils.RequireExec(t, ctx, db, q) }
 			exec("create table p (id int primary key)")
 			exec("create table c (id int primary key, u varchar(20) collate utf8mb4_unicode_ci unique, pid int, doc varchar(20), key k(pid,doc(3)), foreign key(pid) references p(id) on delete set null)")
 			hidden := indexTable(t, "c", "k")
@@ -641,7 +639,7 @@ func TestUnicodeCollationPrefixedSecondaryIndexDML(t *testing.T) {
 			check()
 		})
 		t.Run("prefix of primary key", func(t *testing.T) {
-			exec := func(q string) { execSQLRequire(t, ctx, db, q) }
+			exec := func(q string) { testutils.RequireExec(t, ctx, db, q) }
 			exec("create table pk_prefix_bin (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))")
 			hiddenK := indexTable(t, "pk_prefix_bin", "k")
 			hiddenU := indexTable(t, "pk_prefix_bin", "u")

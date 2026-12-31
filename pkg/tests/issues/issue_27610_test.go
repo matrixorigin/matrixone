@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,16 +35,13 @@ func TestIssue27610PreExecutionRollback(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		schema := fmt.Sprintf("issue27610_%d", time.Now().UnixNano())
-		_, err = conn.ExecContext(ctx, "create database "+schema)
+		_, err := conn.ExecContext(ctx, "create database "+schema)
 		require.NoError(t, err)
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -60,8 +58,7 @@ func TestIssue27610PreExecutionRollback(t *testing.T) {
 					table := fmt.Sprintf("%s.%s_%d", schema, kind, mode)
 					exec := func(query string) {
 						t.Helper()
-						_, err := conn.ExecContext(ctx, query)
-						require.NoError(t, err)
+						testutils.RequireExec(t, ctx, conn, query)
 					}
 					exec("create table " + table + " (id int primary key)")
 					exec(fmt.Sprintf("set mo_rollback_txn_on_error=%d", mode))
@@ -121,8 +118,7 @@ func TestIssue27610PreExecutionRollback(t *testing.T) {
 			temp := schema + ".retired"
 			exec := func(query string) {
 				t.Helper()
-				_, err := conn.ExecContext(ctx, query)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, query)
 			}
 			exec("set mo_rollback_txn_on_error=1")
 			exec("create table " + schema + ".guard (id int)")

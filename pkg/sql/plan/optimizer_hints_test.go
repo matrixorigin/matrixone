@@ -22,8 +22,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,7 +29,7 @@ import (
 // optimizer_hints string on defines.OptimizerHints{} (the value the internal SQL executor bridges
 // onto the execution context). An empty string carries no value at all.
 func builderWithHintCtx(t testing.TB, hints string) *QueryBuilder {
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	ctx := context.Background()
 	if hints != "" {
 		ctx = context.WithValue(ctx, defines.OptimizerHints{}, hints)
@@ -94,7 +92,7 @@ func TestParseOptimizeHintsPerStatement(t *testing.T) {
 	})
 
 	t.Run("non-string context value is ignored", func(t *testing.T) {
-		mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+		mock := newTestCompiler(t, true)
 		mock.SetContext(context.WithValue(context.Background(), defines.OptimizerHints{}, 42))
 		b := NewQueryBuilder(plan.Query_SELECT, mock, false, true)
 		b.parseOptimizeHints()
@@ -148,14 +146,12 @@ func TestPreparedBlockFilterDisabledHintPersistsInPlan(t *testing.T) {
 			if tc.statement != "" {
 				ctx = context.WithValue(ctx, defines.OptimizerHints{}, tc.statement)
 			}
-			mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+			mock := newTestCompiler(t, true)
 			mock.SetContext(ctx)
 			svc := mock.GetProcess().GetService()
 			setPlanTestGlobalVariable(t, svc, "optimizer_hints", tc.global)
 
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
-				"select a from select_test.bind_select where a=?", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, "select a from select_test.bind_select where a=?")
 			defer stmt.Free()
 			built, err := BuildPlan(mock, stmt, true, nil)
 			require.NoError(t, err)

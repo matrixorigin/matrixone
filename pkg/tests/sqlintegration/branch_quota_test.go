@@ -372,11 +372,9 @@ func withIssue26114FeatureRegistry(
 
 func TestIssue26114CrossAccountBranchQuotaAndOwnership(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		sysDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		sysDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer sysDB.Close()
 		sysDB.SetMaxOpenConns(4)
 
@@ -532,9 +530,8 @@ func runIssue26114CrossAccountBranchUsesTargetQuotaAndOwnership(
 	execIssue26114SQLRequire(t, ctx, sysDB, fmt.Sprintf(
 		"select mo_feature_limit_upsert(%d, 'branch', '', 0)", accountID))
 
-	tenantDB, err := sql.Open("mysql", fmt.Sprintf(
+	tenantDB := testutils.OpenMySQL(t, fmt.Sprintf(
 		"%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port))
-	require.NoError(t, err)
 	defer tenantDB.Close()
 	execIssue26114SQLRequire(t, ctx, tenantDB, "create database `"+targetDB+"`")
 
@@ -550,7 +547,7 @@ func runIssue26114CrossAccountBranchUsesTargetQuotaAndOwnership(
 	execIssue26114SQLRequire(t, ctx, sysDB, "insert into `"+dbSource+"`.`t2` values (2)")
 	execIssue26114SQLRequire(t, ctx, sysDB, "create snapshot "+dbSnapshot+" for database `"+dbSource+"`")
 
-	_, err = sysDB.ExecContext(ctx, "data branch create table `"+targetDB+"`.`blocked` from `"+
+	_, err := sysDB.ExecContext(ctx, "data branch create table `"+targetDB+"`.`blocked` from `"+
 		sourceDB+"`.`base`{snapshot='"+tableSnapshot+"'} to account "+accountName)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "has disabled for account "+accountName)
@@ -684,9 +681,8 @@ func runIssue26114LegacyCrossAccountMetadataCountsTowardTargetQuota(
 	execIssue26114SQLRequire(t, ctx, sysDB, fmt.Sprintf(
 		"select mo_feature_limit_upsert(%d, 'branch', '', -1)", accountID))
 
-	tenantDB, err := sql.Open("mysql", fmt.Sprintf(
+	tenantDB := testutils.OpenMySQL(t, fmt.Sprintf(
 		"%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port))
-	require.NoError(t, err)
 	defer tenantDB.Close()
 	execIssue26114SQLRequire(t, ctx, tenantDB, "create database `"+targetDB+"`")
 
@@ -702,7 +698,7 @@ func runIssue26114LegacyCrossAccountMetadataCountsTowardTargetQuota(
 		"select rel_id from mo_catalog.mo_tables where reldatabase = '"+targetDB+"' and relname = 'legacy'").Scan(&legacyTableID))
 	// Model the representation persisted by released binaries while retaining
 	// the real target-owned table, branch metadata, and protect snapshot.
-	err = execIssue26114Internal(ctx, c, fmt.Sprintf(
+	err := execIssue26114Internal(ctx, c, fmt.Sprintf(
 		"update mo_branch_metadata set creator = 0 where table_id = %d", legacyTableID))
 	require.NoError(t, err)
 	execIssue26114SQLRequire(t, ctx, sysDB, fmt.Sprintf(

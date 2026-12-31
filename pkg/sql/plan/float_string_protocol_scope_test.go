@@ -19,12 +19,13 @@ import (
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func TestFloatCatalogParentProtocolScope(t *testing.T) {
 	// Establish the same runtime owner as a real planner process.
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	keys := []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolAuthoringFloor}
 	for _, key := range keys {

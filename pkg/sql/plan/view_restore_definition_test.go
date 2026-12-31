@@ -124,7 +124,7 @@ func TestRestoredViewParserPolicyIsScoped(t *testing.T) {
 }
 
 func TestRestoredViewCreationContext(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	originalDatabase, originalMode := compiler.DefaultDatabase(), compiler.GetLowerCaseTableNames()
 	for _, tc := range []struct {
 		name, definition, wantDatabase string
@@ -198,7 +198,7 @@ func TestBuildCreateViewPreservesRestoredDefinition(t *testing.T) {
 		{"known no USE cannot inherit restore database", `{"DefaultDatabase":""}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, false)
 			compiler.SetContext(WithRestoredViewDefinition(t.Context(), "tpch", "restored_v", tc.definition, "create view restored_v as select n_name from nation"))
 			statements, err := mysql.Parse(t.Context(), "create view restored_v as select n_name from nation", 1)
 			require.NoError(t, err)
@@ -242,7 +242,7 @@ func (c *viewPowerContextRecorder) SetContext(ctx context.Context) {
 }
 
 func TestStoredViewPowerBinding(t *testing.T) {
-	compiler := &viewPowerContextRecorder{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+	compiler := &viewPowerContextRecorder{MockCompilerContext: newTestCompiler(t, false)}
 	compiler.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 	compiler.tables["nation"].Cols[0].Typ.NotNullable = true
 	previous := t.Context()
@@ -252,8 +252,7 @@ func TestStoredViewPowerBinding(t *testing.T) {
 		statements, err := mysql.Parse(compiler.GetContext(), sql, 1)
 		require.NoError(t, err)
 		defer statements[0].Free()
-		p, err := BuildPlan(compiler, statements[0], false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, compiler, statements[0])
 		return p
 	}
 	store := func(name, sql string, def *TableDef, current bool) {
@@ -345,4 +344,57 @@ func TestStoredViewPowerBinding(t *testing.T) {
 	altered := build("alter view old_v as select pow(n_nationkey, 0.5) as x from nation").GetDdl().GetAlterView().TableDef
 	require.False(t, altered.Cols[0].Typ.NotNullable)
 	require.Contains(t, altered.ViewSql.View, `"power_null_on_non_finite":true`)
+}
+
+func TestStoredUsingStarAliasOrder(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
+	buildAt := func(sql string, pos int) *Plan {
+		t.Helper()
+		f.compiler.rootSQL = sql
+		stmts, err := mysql.Parse(t.Context(), sql, 1)
+		require.NoError(t, err)
+		for _, stmt := range stmts {
+			defer stmt.Free()
+		}
+		return mustBuildPlan(t, f.compiler, stmts[pos])
+	}
+	build := func(sql string) *Plan { return buildAt(sql, 0) }
+	const source = "(first_key,second_key) as select * from (select 10 as k1, 'abc' as k2) a join (select 10 as k1, 'abc' as k2) b using(k2,k1)"
+	old := f.addDefinition(t, "old_v", "create view old_v"+source)
+	const replay = "create view replay_v" + source
+	f.compiler.SetContext(WithRestoredViewDefinition(t.Context(), "tpch", "replay_v", old.ViewSql.View, replay))
+	restored := build(replay).GetDdl().GetCreateView().TableDef
+	require.Equal(t, types.T_varchar, types.T(restored.Cols[0].Typ.Id))
+	f.compiler.SetContext(t.Context())
+	fresh := build("create view new_v" + source).GetDdl().GetCreateView().TableDef
+	f.addView(t, "new_v", "select 1").ViewSql = fresh.ViewSql
+	multi := build("create view multi_v" + source + "; select 1").GetDdl().GetCreateView().TableDef
+	var data ViewData
+	require.NoError(t, json.Unmarshal([]byte(multi.ViewSql.View), &data))
+	require.Contains(t, data.Stmt, "select `a`.`k1`")
+	require.Contains(t, data.Stmt, "; select 1")
+	f.addView(t, "multi_v", "select 1").ViewSql = multi.ViewSql
+	batch := "create view first_v" + source + "; create view other_v" + strings.ReplaceAll(source, "10 as k1", "42 as k1")
+	for i, name := range []string{"first_v", "other_v"} {
+		def := buildAt(batch, i).GetDdl().GetCreateView().TableDef
+		f.addView(t, name, "select 1").ViewSql = def.ViewSql
+		q := build("select first_key from " + name).GetQuery()
+		root := q.Nodes[q.Steps[0]]
+		require.Equal(t, types.T_int64, types.T(root.ProjectList[0].Typ.Id))
+		for root.ProjectList[0].GetCol() != nil && len(root.Children) > 0 {
+			root = q.Nodes[root.Children[0]]
+		}
+		require.Equal(t, []int64{10, 42}[i], root.ProjectList[0].GetLit().GetI64Val())
+	}
+	for _, tc := range []struct {
+		name string
+		want types.T
+	}{
+		{"old_v", types.T_varchar},
+		{"new_v", types.T_int64},
+		{"multi_v", types.T_int64},
+	} {
+		q := build("select first_key from " + tc.name).GetQuery()
+		require.Equal(t, tc.want, types.T(q.Nodes[q.Steps[0]].ProjectList[0].Typ.Id), tc.name)
+	}
 }

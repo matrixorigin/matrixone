@@ -16,13 +16,13 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,20 +31,17 @@ func TestIssue27834CrossCNAuthenticationReadsLatestCatalog(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		mutationCN, err := c.GetCNService(0)
-		require.NoError(t, err)
-		loginCN, err := c.GetCNService(1)
-		require.NoError(t, err)
+		mutationCN := testutils.RequireCN(t, c, 0)
+		loginCN := testutils.RequireCN(t, c, 1)
 		mutationPort := mutationCN.GetServiceConfig().CN.Frontend.Port
 		loginPort := loginCN.GetServiceConfig().CN.Frontend.Port
 		require.NotEqual(t, mutationPort, loginPort,
 			"the acceptance test must route mutation and login to distinct CNs")
 
-		adminDB, err := sql.Open("mysql", fmt.Sprintf(
+		adminDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/", mutationPort))
-		require.NoError(t, err)
 		defer adminDB.Close()
-		execSQLRequire(t, ctx, adminDB, "set role moadmin")
+		testutils.RequireExec(t, ctx, adminDB, "set role moadmin")
 
 		const (
 			userName = "issue_27834_user"
@@ -57,20 +54,19 @@ func TestIssue27834CrossCNAuthenticationReadsLatestCatalog(t *testing.T) {
 			execSQLMaybe(t, cleanupCtx, adminDB, "drop user if exists "+userName)
 			execSQLMaybe(t, cleanupCtx, adminDB, "drop role if exists "+roleName)
 		}()
-		execSQLRequire(t, ctx, adminDB, "drop user if exists "+userName)
-		execSQLRequire(t, ctx, adminDB, "drop role if exists "+roleName)
-		execSQLRequire(t, ctx, adminDB, "create role "+roleName)
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "drop user if exists "+userName)
+		testutils.RequireExec(t, ctx, adminDB, "drop role if exists "+roleName)
+		testutils.RequireExec(t, ctx, adminDB, "create role "+roleName)
+		testutils.RequireExec(t, ctx, adminDB,
 			"create user "+userName+" identified by 'Issue27834Pass01' default role "+roleName)
-		execSQLRequire(t, ctx, adminDB, "grant "+roleName+" to "+userName)
-		execSQLRequire(t, ctx, adminDB, "grant connect on account * to "+roleName)
+		testutils.RequireExec(t, ctx, adminDB, "grant "+roleName+" to "+userName)
+		testutils.RequireExec(t, ctx, adminDB, "grant connect on account * to "+roleName)
 
 		assertLogin := func(password string, wantSuccess bool) {
 			t.Helper()
-			db, openErr := sql.Open("mysql", fmt.Sprintf(
+			db := testutils.OpenMySQL(t, fmt.Sprintf(
 				"sys#%s#%s:%s@tcp(127.0.0.1:%d)/",
 				userName, roleName, password, loginPort))
-			require.NoError(t, openErr)
 			db.SetMaxIdleConns(0)
 			defer db.Close()
 			pingErr := db.PingContext(ctx)
@@ -94,15 +90,15 @@ func TestIssue27834CrossCNAuthenticationReadsLatestCatalog(t *testing.T) {
 		}
 		assertLogin(passwords[0], true)
 		for i := 1; i < len(passwords); i++ {
-			execSQLRequire(t, ctx, adminDB, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, adminDB, fmt.Sprintf(
 				"alter user %s identified by '%s'", userName, passwords[i]))
 			assertLogin(passwords[i-1], false)
 			assertLogin(passwords[i], true)
 		}
 
-		execSQLRequire(t, ctx, adminDB, "revoke "+roleName+" from "+userName)
+		testutils.RequireExec(t, ctx, adminDB, "revoke "+roleName+" from "+userName)
 		assertLogin(passwords[len(passwords)-1], false)
-		execSQLRequire(t, ctx, adminDB, "grant "+roleName+" to "+userName)
+		testutils.RequireExec(t, ctx, adminDB, "grant "+roleName+" to "+userName)
 		assertLogin(passwords[len(passwords)-1], true)
 	})
 }

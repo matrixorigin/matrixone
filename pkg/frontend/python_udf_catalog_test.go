@@ -25,7 +25,6 @@ import (
 	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
 	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -126,8 +125,7 @@ func TestInitPythonFunctionValidatesArtifactBeforeCatalogReadiness(t *testing.T)
 	createFunction, ok := statement.(*tree.CreateFunction)
 	require.True(t, ok)
 
-	background := &backgroundExecTestWithHistory{}
-	background.init()
+	background := newBackgroundExecTest()
 	background.sql2result[pythonUdfCatalogIdentitySchemaCheck] = emptyCatalogProbeResult(6)
 	missingRevisionCatalog := errors.New("revision catalog has not been upgraded")
 	background.sql2err[functionRevisionCatalogSchemaCheck] = missingRevisionCatalog
@@ -166,11 +164,11 @@ func TestInitPythonFunctionValidatesArtifactBeforeCatalogReadiness(t *testing.T)
 			require.NoError(t, err)
 			defer statement.Free()
 			runtime.definition = nil
-			background.executedSqls = nil
+			background.executedSQLs = nil
 			err = InitFunction(session, &ExecCtx{reqCtx: ctx}, tenant, statement.(*tree.CreateFunction))
 			require.ErrorContains(t, err, test.wantError)
 			require.Nil(t, runtime.definition, "unsupported types must fail before worker validation")
-			require.Empty(t, background.executedSqls, "unsupported types must fail before catalog access")
+			require.Empty(t, background.executedSQLs, "unsupported types must fail before catalog access")
 		})
 	}
 	originalBody := createFunction.Body
@@ -178,21 +176,21 @@ func TestInitPythonFunctionValidatesArtifactBeforeCatalogReadiness(t *testing.T)
 		createFunction.Replace = replace
 		createFunction.Body = strings.Repeat("#", 65109)
 		runtime.definition = nil
-		background.executedSqls = nil
+		background.executedSQLs = nil
 		err = InitFunction(session, &ExecCtx{reqCtx: ctx}, tenant, createFunction)
 		require.ErrorContains(t, err, "encoded catalog body exceeds")
 		require.Nil(t, runtime.definition, "oversize envelopes fail before worker validation")
-		require.Empty(t, background.executedSqls, "failed replacement cannot mutate the prior revision")
+		require.Empty(t, background.executedSQLs, "failed replacement cannot mutate the prior revision")
 	}
 	createFunction.Body, createFunction.Replace = originalBody, false
 	// Invalid definitions never allocate persistent source or admission slots.
 	for attempt := 0; attempt < 2; attempt++ {
 		createFunction.Body = fmt.Sprintf("def broken( %d", attempt)
 		runtime.err = errors.New("USER_CODE: rejected definition")
-		background.executedSqls = nil
+		background.executedSQLs = nil
 		err = InitFunction(session, &ExecCtx{reqCtx: ctx}, tenant, createFunction)
 		require.ErrorContains(t, err, "rejected definition")
-		require.Empty(t, background.executedSqls)
+		require.Empty(t, background.executedSQLs)
 		for _, dir := range []string{"udf-artifacts", "udf-artifact-admission"} {
 			for _, err := range fs.List(ctx, dir) {
 				require.NoError(t, err)
@@ -216,7 +214,7 @@ func TestInitPythonFunctionValidatesArtifactBeforeCatalogReadiness(t *testing.T)
 	resolved, err := store.Resolve(ctx, 27, runtime.definition.Handler, runtime.definition.ArtifactDigest)
 	require.NoError(t, err)
 	require.Equal(t, runtime.definition.Source, resolved)
-	for _, query := range background.executedSqls {
+	for _, query := range background.executedSQLs {
 		require.NotContains(t, query, "insert into mo_catalog.mo_user_defined_function")
 		require.NotContains(t, query, "insert into mo_catalog.mo_function_revisions")
 	}
@@ -243,8 +241,7 @@ func TestInitPythonFunctionChecksExactOverloadBeforePublishing(t *testing.T) {
 	defer statement.Free()
 	createFunction := statement.(*tree.CreateFunction)
 
-	background := &backgroundExecTestWithHistory{}
-	background.init()
+	background := newBackgroundExecTest()
 	background.sql2result[pythonUdfCatalogIdentitySchemaCheck] = emptyCatalogProbeResult(6)
 	background.sql2result[functionRevisionCatalogSchemaCheck] = emptyCatalogProbeResult(20)
 	databaseSQL, err := getSqlForCheckDatabaseByAccount(ctx, "app")
@@ -275,10 +272,10 @@ func TestInitPythonFunctionChecksExactOverloadBeforePublishing(t *testing.T) {
 	require.NotNil(t, runtime.definition, "the submitted source must be validated before the locked exact-signature check")
 	require.Equal(t, uint64(27), runtime.definition.AccountID)
 	require.Equal(t, "py_echo", runtime.definition.Handler)
-	require.Contains(t, background.executedSqls, databaseSQL)
-	require.Contains(t, background.executedSqls, checkCandidatesSQL)
-	require.Contains(t, background.executedSqls, "rollback;")
-	for _, query := range background.executedSqls {
+	require.Contains(t, background.executedSQLs, databaseSQL)
+	require.Contains(t, background.executedSQLs, checkCandidatesSQL)
+	require.Contains(t, background.executedSQLs, "rollback;")
+	for _, query := range background.executedSQLs {
 		require.NotContains(t, query, "insert into mo_catalog.mo_user_defined_function")
 		require.NotContains(t, query, "insert into mo_catalog.mo_function_revisions")
 	}
@@ -295,8 +292,7 @@ func TestPersistPythonReplaceRejectsLegacyHeadBeforeWriting(t *testing.T) {
 		"select active_revision, namespace_version from mo_catalog.mo_user_defined_function where function_id = %d;",
 		functionID,
 	)
-	bh := &backgroundExecTestWithHistory{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	language := &MysqlResultSet{}
 	languageColumn := &MysqlColumn{}
 	languageColumn.SetName("language")
@@ -326,7 +322,7 @@ func TestPersistPythonReplaceRejectsLegacyHeadBeforeWriting(t *testing.T) {
 
 	require.ErrorContains(t, err, "UNSUPPORTED_ROUTINE_VERSION")
 	require.ErrorContains(t, err, "DROP and CREATE")
-	require.Equal(t, []string{languageSQL, headSQL}, bh.executedSqls)
+	require.Equal(t, []string{languageSQL, headSQL}, bh.executedSQLs)
 }
 
 func TestPersistFunctionReplaceRejectsLanguageChangeBeforeWriting(t *testing.T) {
@@ -336,8 +332,7 @@ func TestPersistFunctionReplaceRejectsLanguageChangeBeforeWriting(t *testing.T) 
 		"select language from mo_catalog.mo_user_defined_function where function_id = %d;",
 		functionID,
 	)
-	b := &backgroundExecTestWithHistory{}
-	b.init()
+	b := newBackgroundExecTest()
 	language := &MysqlResultSet{}
 	column := &MysqlColumn{}
 	column.SetName("language")
@@ -354,7 +349,7 @@ func TestPersistFunctionReplaceRejectsLanguageChangeBeforeWriting(t *testing.T) 
 
 	require.ErrorContains(t, err, "cannot change language")
 	require.ErrorContains(t, err, "DROP and CREATE")
-	require.Equal(t, []string{languageSQL}, b.executedSqls)
+	require.Equal(t, []string{languageSQL}, b.executedSQLs)
 }
 
 func TestPersistPythonReplaceRejectsSignatureChangeBeforeWriting(t *testing.T) {
@@ -372,8 +367,7 @@ func TestPersistPythonReplaceRejectsSignatureChangeBeforeWriting(t *testing.T) {
 		"select body from mo_catalog.mo_function_revisions where function_id = %d and revision = %d and namespace_version = %d;",
 		functionID, 1, 1,
 	)
-	b := &backgroundExecTestWithHistory{}
-	b.init()
+	b := newBackgroundExecTest()
 	b.sql2result[languageSQL] = singleStringResult("language", "python")
 	head := &MysqlResultSet{}
 	for _, name := range []string{"active_revision", "namespace_version"} {
@@ -399,7 +393,7 @@ func TestPersistPythonReplaceRejectsSignatureChangeBeforeWriting(t *testing.T) {
 	}, &functionID)
 
 	require.ErrorContains(t, err, "cannot change input or return descriptor")
-	require.Equal(t, []string{languageSQL, headSQL, bodySQL}, b.executedSqls)
+	require.Equal(t, []string{languageSQL, headSQL, bodySQL}, b.executedSQLs)
 }
 
 func singleStringResult(name, value string) *MysqlResultSet {
@@ -448,8 +442,7 @@ func pythonCatalogTestBody(t *testing.T, oid types.T) string {
 }
 
 func TestPersistPythonCreateRejectsMalformedDefinitionBeforeWriting(t *testing.T) {
-	bh := &backgroundExecTestWithHistory{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	err := persistUserDefinedFunction(context.Background(), bh, &TenantInfo{User: "owner"}, 7, userDefinedFunctionDefinition{
 		name:     "broken_python",
 		args:     "[]",
@@ -461,7 +454,7 @@ func TestPersistPythonCreateRejectsMalformedDefinitionBeforeWriting(t *testing.T
 	}, nil)
 
 	require.ErrorContains(t, err, "UNSUPPORTED_ROUTINE_VERSION")
-	require.Empty(t, bh.executedSqls)
+	require.Empty(t, bh.executedSQLs)
 }
 
 func TestNormalizePythonDefinitionRejectsCatalogSignatureDrift(t *testing.T) {
@@ -565,9 +558,8 @@ func TestPersistPythonCreateIdentityLookupIncludesLanguage(t *testing.T) {
 }
 
 func TestPersistSQLCreateKeepsHistoricalCatalogCompatibility(t *testing.T) {
-	bh := &backgroundExecTestWithHistory{}
-	bh.init()
-	seedAccountUser(&bh.backgroundExecTest, 0, "owner")
+	bh := newBackgroundExecTest()
+	seedAccountUser(bh, 0, "owner")
 	bh.sql2err[functionRevisionCatalogSchemaCheck] = moerr.NewNoSuchTableNoCtx(
 		"mo_catalog", "mo_function_revisions")
 
@@ -581,10 +573,10 @@ func TestPersistSQLCreateKeepsHistoricalCatalogCompatibility(t *testing.T) {
 		dbName:   "db1",
 	}, nil)
 	require.NoError(t, err)
-	require.Len(t, bh.executedSqls, 3)
-	require.Equal(t, functionRevisionCatalogSchemaCheck, bh.executedSqls[0])
-	require.NotContains(t, bh.executedSqls[2], "canonical_input_descriptor")
-	require.NotContains(t, bh.executedSqls[2], "mo_function_revisions")
+	require.Len(t, bh.executedSQLs, 3)
+	require.Equal(t, functionRevisionCatalogSchemaCheck, bh.executedSQLs[0])
+	require.NotContains(t, bh.executedSQLs[2], "canonical_input_descriptor")
+	require.NotContains(t, bh.executedSQLs[2], "mo_function_revisions")
 }
 
 func setRoutineProtocolForTest(t *testing.T, version int64) {
@@ -653,9 +645,8 @@ func TestExactlyOneCatalogRowRejectsDuplicateOrSplitPointReads(t *testing.T) {
 
 func TestPersistSQLCreatePublishesSharedRevisionWhenCatalogIsReady(t *testing.T) {
 	setRoutineProtocolForTest(t, defines.MORPCMinVersion)
-	bh := &backgroundExecTestWithHistory{}
-	bh.init()
-	seedAccountUser(&bh.backgroundExecTest, 0, "owner")
+	bh := newBackgroundExecTest()
+	seedAccountUser(bh, 0, "owner")
 	bh.sql2result[functionRevisionCatalogSchemaCheck] = emptyCatalogProbeResult(20)
 	definition := userDefinedFunctionDefinition{
 		name:     "sql_revision",
@@ -671,26 +662,25 @@ func TestPersistSQLCreatePublishesSharedRevisionWhenCatalogIsReady(t *testing.T)
 
 	err := persistUserDefinedFunction(context.Background(), bh, &TenantInfo{User: "owner"}, 7, definition, nil)
 	require.NoError(t, err)
-	require.Len(t, bh.executedSqls, 6)
-	require.Equal(t, functionRevisionCatalogSchemaCheck, bh.executedSqls[0])
-	require.Contains(t, bh.executedSqls[2], "insert into mo_catalog.mo_user_defined_function")
-	require.Equal(t, findSQL, bh.executedSqls[3])
-	require.Contains(t, bh.executedSqls[4], "insert into mo_catalog.mo_function_revisions")
-	require.Contains(t, bh.executedSqls[4], `"sql_revision"`)
+	require.Len(t, bh.executedSQLs, 6)
+	require.Equal(t, functionRevisionCatalogSchemaCheck, bh.executedSQLs[0])
+	require.Contains(t, bh.executedSQLs[2], "insert into mo_catalog.mo_user_defined_function")
+	require.Equal(t, findSQL, bh.executedSQLs[3])
+	require.Contains(t, bh.executedSQLs[4], "insert into mo_catalog.mo_function_revisions")
+	require.Contains(t, bh.executedSQLs[4], `"sql_revision"`)
 	expectedBody := function.EncodeSQLUdfBody("select power($1,0.5)")
 	require.Equal(t, expectedBody, definition.body)
-	require.Contains(t, bh.executedSqls[2], `"`+escapeSQLStringForDoubleQuotes(expectedBody)+`"`)
-	require.Contains(t, bh.executedSqls[4], `"`+escapeSQLStringForDoubleQuotes(expectedBody)+`"`)
+	require.Contains(t, bh.executedSQLs[2], `"`+escapeSQLStringForDoubleQuotes(expectedBody)+`"`)
+	require.Contains(t, bh.executedSQLs[4], `"`+escapeSQLStringForDoubleQuotes(expectedBody)+`"`)
 	fingerprint, err := function.SQLRoutineFingerprint(expectedBody, definition.argTypes, definition.retType)
 	require.NoError(t, err)
-	require.Contains(t, bh.executedSqls[4], `"`+fingerprint+`"`)
-	require.Contains(t, bh.executedSqls[5], "active_revision = 1, namespace_version = 1")
+	require.Contains(t, bh.executedSQLs[4], `"`+fingerprint+`"`)
+	require.Contains(t, bh.executedSQLs[5], "active_revision = 1, namespace_version = 1")
 }
 
 func TestPersistPythonCreatePublishesInvokerSecurityType(t *testing.T) {
-	bh := &backgroundExecTestWithHistory{}
-	bh.init()
-	seedAccountUser(&bh.backgroundExecTest, 0, "current_owner")
+	bh := newBackgroundExecTest()
+	seedAccountUser(bh, 0, "current_owner")
 	body := pythonCatalogTestBody(t, types.T_int64)
 	decoded, err := function.DecodePythonRoutineBody(body)
 	require.NoError(t, err)
@@ -717,10 +707,10 @@ func TestPersistPythonCreatePublishesInvokerSecurityType(t *testing.T) {
 
 	err = persistUserDefinedFunction(context.Background(), bh, &TenantInfo{User: "owner"}, 7, definition, nil)
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, len(bh.executedSqls), 2)
-	require.Contains(t, bh.executedSqls[1], `,'current_owner',`)
-	require.Contains(t, bh.executedSqls[1], `"FUNCTION","INVOKER"`)
-	for _, sql := range bh.executedSqls {
+	require.GreaterOrEqual(t, len(bh.executedSQLs), 2)
+	require.Contains(t, bh.executedSQLs[1], `,'current_owner',`)
+	require.Contains(t, bh.executedSQLs[1], `"FUNCTION","INVOKER"`)
+	for _, sql := range bh.executedSQLs {
 		if strings.Contains(sql, "mo_function_revisions") {
 			require.Contains(t, sql, `"python_invoker"`)
 		}
@@ -806,9 +796,8 @@ func TestPublishRestoredPythonArtifactsRejectsMissingArtifactStore(t *testing.T)
 }
 
 func TestPersistSQLReplacePublishesNextImmutableRevision(t *testing.T) {
-	bh := &backgroundExecTestWithHistory{}
-	bh.init()
-	seedAccountUser(&bh.backgroundExecTest, 0, "owner")
+	bh := newBackgroundExecTest()
+	seedAccountUser(bh, 0, "owner")
 	bh.sql2result[functionRevisionCatalogSchemaCheck] = emptyCatalogProbeResult(20)
 	functionID := int64(92)
 	bh.sql2result[fmt.Sprintf(
@@ -837,13 +826,13 @@ func TestPersistSQLReplacePublishesNextImmutableRevision(t *testing.T) {
 		dbName:   "db1",
 	}, &functionID)
 	require.NoError(t, err)
-	require.Len(t, bh.executedSqls, 7)
-	require.Equal(t, functionRevisionCatalogSchemaCheck, bh.executedSqls[0])
-	require.Contains(t, bh.executedSqls[4], "retType = 'varchar'")
-	require.Contains(t, bh.executedSqls[5], "function_id, revision, namespace_version")
-	require.Contains(t, bh.executedSqls[5], ", 3, 6,")
-	require.Contains(t, bh.executedSqls[5], "\"varchar\", \"select value + 2\"")
-	require.Contains(t, bh.executedSqls[6], "active_revision = 3, namespace_version = 6")
+	require.Len(t, bh.executedSQLs, 7)
+	require.Equal(t, functionRevisionCatalogSchemaCheck, bh.executedSQLs[0])
+	require.Contains(t, bh.executedSQLs[4], "retType = 'varchar'")
+	require.Contains(t, bh.executedSQLs[5], "function_id, revision, namespace_version")
+	require.Contains(t, bh.executedSQLs[5], ", 3, 6,")
+	require.Contains(t, bh.executedSQLs[5], "\"varchar\", \"select value + 2\"")
+	require.Contains(t, bh.executedSQLs[6], "active_revision = 3, namespace_version = 6")
 }
 
 // A Starlark function publishes revisions under the same in-process contract
@@ -1102,17 +1091,16 @@ func TestReadSQLRevisionBindsActiveHeadAndRejectsTampering(t *testing.T) {
 
 func TestEnsurePythonUdfCatalogReadyRequiresCurrentSchema(t *testing.T) {
 	setRoutineProtocolForTest(t, defines.MORPCMinVersion)
-	bh := &backgroundExecTestWithHistory{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[pythonUdfCatalogIdentitySchemaCheck] = emptyCatalogProbeResult(6)
 	bh.sql2result[functionRevisionCatalogSchemaCheck] = emptyCatalogProbeResult(20)
 	require.NoError(t, ensurePythonUdfCatalogReady(context.Background(), bh))
 	require.Equal(t, []string{
 		pythonUdfCatalogIdentitySchemaCheck,
 		functionRevisionCatalogSchemaCheck,
-	}, bh.executedSqls)
+	}, bh.executedSQLs)
 
-	bh.init()
+	bh = newBackgroundExecTest()
 	bh.sql2result[pythonUdfCatalogIdentitySchemaCheck] = emptyCatalogProbeResult(6)
 	wantErr := fmt.Errorf("missing current revision catalog")
 	bh.sql2err[functionRevisionCatalogSchemaCheck] = wantErr
@@ -1122,9 +1110,9 @@ func TestEnsurePythonUdfCatalogReadyRequiresCurrentSchema(t *testing.T) {
 	require.Equal(t, []string{
 		pythonUdfCatalogIdentitySchemaCheck,
 		functionRevisionCatalogSchemaCheck,
-	}, bh.executedSqls)
+	}, bh.executedSQLs)
 
-	bh.init()
+	bh = newBackgroundExecTest()
 	bh.sql2result[pythonUdfCatalogIdentitySchemaCheck] = emptyCatalogProbeResult(1)
 	bh.sql2result[functionRevisionCatalogSchemaCheck] = emptyCatalogProbeResult(20)
 	err = ensurePythonUdfCatalogReady(context.Background(), bh)
@@ -1724,8 +1712,8 @@ func TestPythonDropSignatureUsesExactDescriptor(t *testing.T) {
 	require.False(t, pythonDropSignatureMatches(drop.Args, makeBody(decimal6)))
 
 	// Exercise the catalog projection wiring, not only the descriptor helper.
-	ctrl := gomock.NewController(t)
-	ses := newSes(nil, ctrl)
+
+	ses := newPrivilegeSession(t, nil)
 	ctx := ses.GetTxnHandler().GetTxnCtx()
 	bh, stub := stubBackgroundExec()
 	defer stub.Reset()
@@ -1747,8 +1735,7 @@ func TestPythonDropSignatureUsesExactDescriptor(t *testing.T) {
 func TestSQLRevisionReplacementRejectsIncompleteHead(t *testing.T) {
 	for _, head := range [][2]int64{{0, 1}, {1, 0}} {
 		t.Run(fmt.Sprint(head), func(t *testing.T) {
-			bh := &backgroundExecTestWithHistory{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[functionRevisionCatalogSchemaCheck] = emptyCatalogProbeResult(20)
 			id := int64(92)
 			bh.sql2result[fmt.Sprintf("select language from mo_catalog.mo_user_defined_function where function_id = %d;", id)] = singleStringResult("language", string(tree.SQL))
@@ -1765,7 +1752,7 @@ func TestSQLRevisionReplacementRejectsIncompleteHead(t *testing.T) {
 				name: "incomplete_head", args: `[{"name":"value","type":"bigint"}]`, argTypes: `["bigint"]`, retType: "bigint", body: "select value + 2", lang: string(tree.SQL), dbName: "db1",
 			}, &id)
 			require.ErrorContains(t, err, "invalid revision head")
-			for _, sql := range bh.executedSqls {
+			for _, sql := range bh.executedSQLs {
 				require.NotContains(t, sql, "insert into")
 				require.NotContains(t, sql, "update mo_catalog.mo_user_defined_function")
 			}

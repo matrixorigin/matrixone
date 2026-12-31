@@ -44,9 +44,8 @@ func TestTxnUnknownIsRecognizedThroughCleanupErrors(t *testing.T) {
 // MySQL's behaviour -- a failed statement rolls back the statement, not the
 // transaction.
 func TestSessionRollsBackTxnOnError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx := context.Background()
 
@@ -84,9 +83,8 @@ func TestSessionRollsBackTxnOnError(t *testing.T) {
 // the same type, and it must not discard a transaction even with the strictest
 // setting -- only errors do.
 func TestWarningsNeverRollBackTxn(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	require.NoError(t, ses.SetSessionSysVar(context.Background(), "mo_rollback_txn_on_error", int64(1)))
 
@@ -170,9 +168,8 @@ func TestUnreadableSettingKeepsMySQLBehaviour(t *testing.T) {
 // "any error MO happens to have wrapped", which is not a distinction a user
 // can see or predict.
 func TestNonMoerrIsStillAnError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx := context.Background()
 
@@ -203,9 +200,8 @@ func TestNonMoerrIsStillAnError(t *testing.T) {
 // handled, so anything it does when it should not do it would roll back a
 // second time or roll back a transaction nobody opted to discard.
 func TestPreExecutionRollbackIsGuarded(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx := context.Background()
 	execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
@@ -242,7 +238,7 @@ func TestPreExecutionRollbackIsGuarded(t *testing.T) {
 
 func setupActiveExplicitTxnForRollbackTest(t *testing.T, ctx context.Context, ctrl *gomock.Controller) (*Session, *testTxnOp) {
 	t.Helper()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	eng := mock_frontend.NewMockEngine(ctrl)
 	eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
@@ -268,7 +264,7 @@ func TestPreExecutionRollbackCleansPlanCacheAndRollsBackWholeTxn(t *testing.T) {
 	t.Run("rolls_back_whole_txn_and_cleans_plan_cache", func(t *testing.T) {
 		ses, op := setupActiveExplicitTxnForRollbackTest(t, ctx, ctrl)
 		require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(1)))
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.ses = ses
 
 		rollbackWholeTxnOnPreExecutionError(ses, ec, moerr.NewParseErrorNoCtx("bad sql"))
@@ -282,7 +278,7 @@ func TestPreExecutionRollbackCleansPlanCacheAndRollsBackWholeTxn(t *testing.T) {
 	t.Run("preserves_txn_on_unknown_commit_outcome", func(t *testing.T) {
 		ses, op := setupActiveExplicitTxnForRollbackTest(t, ctx, ctrl)
 		require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(1)))
-		ec := newTestExecCtx(ctx, ctrl)
+		ec := &ExecCtx{reqCtx: ctx}
 		ec.ses = ses
 
 		rollbackWholeTxnOnPreExecutionError(ses, ec, moerr.NewTxnUnknown(ctx, "txn"))
@@ -332,7 +328,7 @@ func TestExecRequestPreExecutionBinaryErrorsRespectRollbackPolicy(t *testing.T) 
 						PrepareStmt: &tree.Select{},
 					}
 				}
-				ec := newTestExecCtx(ctx, ctrl)
+				ec := &ExecCtx{reqCtx: ctx}
 				ec.ses = ses
 
 				resp, err := ExecRequest(ses, ec, &Request{cmd: tc.cmd, data: tc.data})

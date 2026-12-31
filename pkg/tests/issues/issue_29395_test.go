@@ -16,13 +16,13 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
 )
@@ -40,22 +40,20 @@ func TestIssue29395DropDatabaseStatementRollback(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 		db.SetMaxOpenConns(4)
 
 		guardDB := fmt.Sprintf("issue29395_guard_%d", time.Now().UnixNano())
-		execSQLRequire(t, ctx, db, "create database "+guardDB)
+		testutils.RequireExec(t, ctx, db, "create database "+guardDB)
 		defer func() {
 			cleanupCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+guardDB)
 		}()
-		execSQLRequire(t, ctx, db, "create table "+guardDB+".guard (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "create table "+guardDB+".guard (id int primary key)")
 
 		for _, tc := range []struct {
 			name      string
@@ -68,38 +66,33 @@ func TestIssue29395DropDatabaseStatementRollback(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				targetDB := fmt.Sprintf("issue29395_%s_%d", tc.name, time.Now().UnixNano())
-				execSQLRequire(t, ctx, db, "create database "+targetDB)
+				testutils.RequireExec(t, ctx, db, "create database "+targetDB)
 				defer func() {
 					cleanupCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
 					defer stop()
 					execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+targetDB)
 				}()
 				table := targetDB + ".auto_table"
-				execSQLRequire(t, ctx, db, "create table "+table+" (id bigint primary key auto_increment, v int unique)")
-				execSQLRequire(t, ctx, db, "insert into "+table+" (v) values (1)")
+				testutils.RequireExec(t, ctx, db, "create table "+table+" (id bigint primary key auto_increment, v int unique)")
+				testutils.RequireExec(t, ctx, db, "insert into "+table+" (v) values (1)")
 				var tableID uint64
 				require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='auto_table'", targetDB).Scan(&tableID))
 				var indexRowsBefore int
 				require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_indexes where table_id=?", tableID).Scan(&indexRowsBefore))
 				require.Positive(t, indexRowsBefore)
 
-				dropConn, err := db.Conn(ctx)
-				require.NoError(t, err)
+				dropConn := testutils.RequireConn(t, ctx, db)
 				defer dropConn.Close()
-				observer, err := db.Conn(ctx)
-				require.NoError(t, err)
+				observer := testutils.RequireConn(t, ctx, db)
 				defer observer.Close()
-				_, err = dropConn.ExecContext(ctx, "set mo_rollback_txn_on_error=0")
-				require.NoError(t, err)
-				_, err = dropConn.ExecContext(ctx, "begin")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, dropConn, "set mo_rollback_txn_on_error=0")
+				testutils.RequireExec(t, ctx, dropConn, "begin")
 				defer func() {
 					cleanupCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 					defer stop()
 					_, _ = dropConn.ExecContext(cleanupCtx, "rollback")
 				}()
-				_, err = dropConn.ExecContext(ctx, fmt.Sprintf("insert into %s.guard values (%d)", guardDB, tc.guardID))
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, dropConn, fmt.Sprintf("insert into %s.guard values (%d)", guardDB, tc.guardID))
 
 				var connectionID int
 				require.NoError(t, dropConn.QueryRowContext(ctx, "select connection_id()").Scan(&connectionID))
@@ -135,7 +128,7 @@ func TestIssue29395DropDatabaseStatementRollback(t *testing.T) {
 					count, _, ok := fault.TriggerFault(waiters)
 					return ok && count == 1
 				}, 20*time.Second, 10*time.Millisecond, "DROP DATABASE must reach the post-table barrier")
-				_, err = observer.ExecContext(ctx, fmt.Sprintf("kill query %d", connectionID))
+				_, err := observer.ExecContext(ctx, fmt.Sprintf("kill query %d", connectionID))
 				require.NoError(t, err)
 				select {
 				case err = <-dropDone:
@@ -144,8 +137,7 @@ func TestIssue29395DropDatabaseStatementRollback(t *testing.T) {
 					t.Fatal("canceled DROP DATABASE did not finish")
 				}
 				require.Error(t, err)
-				_, err = dropConn.ExecContext(ctx, tc.terminal)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, dropConn, tc.terminal)
 
 				var guardRows int
 				require.NoError(t, db.QueryRowContext(ctx,
@@ -153,8 +145,7 @@ func TestIssue29395DropDatabaseStatementRollback(t *testing.T) {
 				require.Equal(t, tc.guardRows, guardRows)
 				var firstID int64
 				require.NoError(t, db.QueryRowContext(ctx, "select id from "+table+" where v=1").Scan(&firstID))
-				_, err = db.ExecContext(ctx, "insert into "+table+" (v) values (2)")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, db, "insert into "+table+" (v) values (2)")
 				var secondID int64
 				require.NoError(t, db.QueryRowContext(ctx, "select id from "+table+" where v=2").Scan(&secondID))
 				require.Greater(t, secondID, firstID)
@@ -169,8 +160,7 @@ func TestIssue29395DropDatabaseStatementRollback(t *testing.T) {
 				// With the fault removed, the ordinary successful DROP still works.
 				_, err = fault.RemoveFaultPoint(ctx, barrier)
 				require.NoError(t, err)
-				_, err = db.ExecContext(ctx, "drop database "+targetDB)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, db, "drop database "+targetDB)
 				require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_indexes where table_id=?", tableID).Scan(&indexRowsAfter))
 				require.Zero(t, indexRowsAfter, "successful retry must clean index catalog rows")
 			})

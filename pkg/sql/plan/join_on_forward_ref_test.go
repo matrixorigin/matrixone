@@ -31,36 +31,27 @@ import (
 // ER_BAD_FIELD_ERROR 1054 (42S22) "Unknown column 't3.a' in 'on clause'"
 // instead of a Postgres-style missing FROM entry.
 func TestJoinOnForwardReferenceErrorClass(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
-	forwardCases := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "forward alias binds as the left ON operand",
-			sql: `
+	forwardCases := []namedSQL{
+		{"forward alias binds as the left ON operand",
+			`
 				select t1.a, t2.a, t3.a
 				from bvt_test1.t1 as t1
 				left join bvt_test2.t2 as t2 on (t3.a = t2.a)
-				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`,
-		},
-		{
-			name: "forward alias binds as the right ON operand",
-			sql: `
+				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`},
+		{"forward alias binds as the right ON operand",
+			`
 				select t1.a, t2.a, t3.a
 				from bvt_test1.t1 as t1
 				left join bvt_test2.t2 as t2 on (t2.a = t3.a)
-				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`,
-		},
-		{
-			name: "forward alias binds beside an earlier column",
-			sql: `
+				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`},
+		{"forward alias binds beside an earlier column",
+			`
 				select t1.a, t2.a, t3.a
 				from bvt_test1.t1 as t1
 				left join bvt_test2.t2 as t2 on (t2.b = t3.a)
-				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`,
-		},
+				left join bvt_test1.t1 as t3 on (t1.a = t3.a)`},
 	}
 
 	for _, tc := range forwardCases {
@@ -81,8 +72,7 @@ func TestJoinOnForwardReferenceErrorClass(t *testing.T) {
 	}
 
 	t.Run("a later valid plan still builds on the same process", func(t *testing.T) {
-		_, err := runOneStmt(mock, t, `select a from bvt_test2.t2`)
-		require.NoError(t, err)
+		mustPlan(t, mock, `select a from bvt_test2.t2`)
 	})
 }
 
@@ -90,41 +80,27 @@ func TestJoinOnForwardReferenceErrorClass(t *testing.T) {
 // aliases, qualified names, ON subqueries and outer correlation keep binding,
 // while unrelated failures keep their own error classes.
 func TestJoinOnForwardReferenceControls(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
-	noErrorCases := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "left join over a prior alias",
-			sql:  `select t1.a from bvt_test1.t1 as t1 left join bvt_test2.t2 as t2 on t1.a = t2.a`,
-		},
-		{
-			name: "inner join over a prior alias",
-			sql:  `select t1.a from bvt_test1.t1 as t1 join bvt_test2.t2 as t2 on t1.a = t2.a`,
-		},
-		{
-			name: "db-qualified prior tables",
-			sql: `select bvt_test1.t1.a from bvt_test1.t1
-			      left join bvt_test2.t2 on bvt_test1.t1.a = bvt_test2.t2.a`,
-		},
-		{
-			name: "on subquery scoped by its own FROM list",
-			sql: `select t1.a from bvt_test1.t1 as t1
-			      left join bvt_test2.t2 as t2 on t1.a = t2.a and t2.b in (select s.b from bvt_test2.t2 as s)`,
-		},
-		{
-			name: "outer correlation resolved from a join on",
-			sql: `select t3.a from bvt_test2.t3 as t3
+	noErrorCases := []namedSQL{
+		{"left join over a prior alias",
+			`select t1.a from bvt_test1.t1 as t1 left join bvt_test2.t2 as t2 on t1.a = t2.a`},
+		{"inner join over a prior alias",
+			`select t1.a from bvt_test1.t1 as t1 join bvt_test2.t2 as t2 on t1.a = t2.a`},
+		{"db-qualified prior tables",
+			`select bvt_test1.t1.a from bvt_test1.t1
+			      left join bvt_test2.t2 on bvt_test1.t1.a = bvt_test2.t2.a`},
+		{"on subquery scoped by its own FROM list",
+			`select t1.a from bvt_test1.t1 as t1
+			      left join bvt_test2.t2 as t2 on t1.a = t2.a and t2.b in (select s.b from bvt_test2.t2 as s)`},
+		{"outer correlation resolved from a join on",
+			`select t3.a from bvt_test2.t3 as t3
 			      where t3.a in (select t2.a from bvt_test2.t2 as t2
-			                     join bvt_test2.t3 as i3 on i3.a = t3.a)`,
-		},
+			                     join bvt_test2.t3 as i3 on i3.a = t3.a)`},
 	}
 	for _, tc := range noErrorCases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err, tc.sql)
+			mustPlan(t, mock, tc.sql)
 		})
 	}
 
@@ -171,7 +147,7 @@ func TestJoinOnForwardReferenceControls(t *testing.T) {
 // resolve the same qualifier, while a legal same-name local alias keeps
 // resolving against its innermost scope.
 func TestJoinOnNestedScopeResolution(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	t.Run("nested invalid forward ON reference keeps the on-clause class", func(t *testing.T) {
 		queryPlan, err := runOneStmt(mock, t, `
@@ -200,12 +176,11 @@ func TestJoinOnNestedScopeResolution(t *testing.T) {
 		// s1.c resolves only against the inner scope's s1 (bvt_test1.t1 has
 		// c); the outer s1 (bvt_test2.t3) has no c, so success proves the
 		// innermost binding owns the reference.
-		_, err := runOneStmt(mock, t, `
+		mustPlan(t, mock, `
 			select o.a
 			from bvt_test1.t1 as o
 			left join bvt_test2.t3 as s1 on o.a = s1.a
 			where exists (select s1.c from bvt_test1.t1 as s1 where s1.b > 0)`)
-		require.NoError(t, err)
 	})
 }
 
@@ -216,7 +191,7 @@ func TestJoinOnNestedScopeResolution(t *testing.T) {
 // outside a join ON, and a missing column of an existing outer alias keeps
 // its does-not-exist bad-field diagnosis.
 func TestJoinOnParentDiagnosticsOwnership(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	t.Run("derived duplicate column keeps the ambiguity diagnostic", func(t *testing.T) {
 		queryPlan, err := runOneStmt(mock, t, `SELECT dup.x FROM (SELECT a, b FROM bvt_test2.t2) AS dup (x, x)`)
@@ -263,7 +238,7 @@ func TestJoinOnParentDiagnosticsOwnership(t *testing.T) {
 // by the lowercase and decimal BVT cases: a real table of another schema
 // and a database-qualified name that exists nowhere.
 func TestJoinOnQualifiedNamespaceErrorClass(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	t.Run("table elsewhere in the catalog stays rejected with the on-clause class", func(t *testing.T) {
 		queryPlan, err := runOneStmt(mock, t, `
@@ -300,7 +275,7 @@ func TestJoinOnQualifiedNamespaceErrorClass(t *testing.T) {
 // though the correlation walk consults this ON binder at depth > 0, while a
 // valid correlation through the same delegated path still binds.
 func TestJoinOnSubqueryClauseDiagnosticsOwnership(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	t.Run("nested WHERE name keeps its missing FROM diagnostic", func(t *testing.T) {
 		queryPlan, err := runOneStmt(mock, t, `
@@ -329,12 +304,11 @@ func TestJoinOnSubqueryClauseDiagnosticsOwnership(t *testing.T) {
 	})
 
 	t.Run("valid correlation through the same ON-delegated path still binds", func(t *testing.T) {
-		_, err := runOneStmt(mock, t, `
+		mustPlan(t, mock, `
 			SELECT o.a
 			FROM bvt_test1.t1 AS o
 			JOIN bvt_test2.t2 AS j ON EXISTS (
 				SELECT s.a FROM bvt_test2.t2 AS s WHERE o.a = s.a
 			)`)
-		require.NoError(t, err)
 	})
 }

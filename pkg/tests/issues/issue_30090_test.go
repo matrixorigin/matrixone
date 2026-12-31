@@ -17,13 +17,13 @@ package issues
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,15 +31,11 @@ func TestIssue30090ReplaceViewLifecycleOrder(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
-		db0, err := sql.Open("mysql", issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
+		db0 := testutils.OpenMySQL(t, issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
 		defer db0.Close()
-		db1, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db1 := testutils.OpenMySQL(t, issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
 		defer db1.Close()
 		t.Run("no_default_database", func(t *testing.T) {
 			for _, statement := range []string{
@@ -53,15 +49,14 @@ func TestIssue30090ReplaceViewLifecycleOrder(t *testing.T) {
 			}
 		})
 		const database = "issue30090_replace_view"
-		execSQLRequire(t, ctx, db0, "create database "+database)
+		testutils.RequireExec(t, ctx, db0, "create database "+database)
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
-			_, err := db0.ExecContext(cleanup, "drop database if exists "+database)
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanup, db0, "drop database if exists "+database)
 		}()
-		execSQLRequire(t, ctx, db0, "create table "+database+".t(id int primary key)")
-		execSQLRequire(t, ctx, db0, "insert into "+database+".t values(1)")
+		testutils.RequireExec(t, ctx, db0, "create table "+database+".t(id int primary key)")
+		testutils.RequireExec(t, ctx, db0, "insert into "+database+".t values(1)")
 		var registryID uint64
 		require.NoError(t, db0.QueryRowContext(ctx,
 			"select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_feature_registry'").Scan(&registryID))
@@ -71,7 +66,7 @@ func TestIssue30090ReplaceViewLifecycleOrder(t *testing.T) {
 				name = "cancel"
 			}
 			t.Run(name, func(t *testing.T) {
-				execSQLRequire(t, ctx, db0, "create or replace view "+database+".v as select id from "+database+".t")
+				testutils.RequireExec(t, ctx, db0, "create or replace view "+database+".v as select id from "+database+".t")
 				holder, err := db1.BeginTx(ctx, nil)
 				require.NoError(t, err)
 				defer holder.Rollback()
@@ -155,29 +150,27 @@ func TestIssue30090ReplaceViewLifecycleOrder(t *testing.T) {
 					require.Equal(t, 2, id)
 				}
 				// Following replacement is usable after either terminal path.
-				execSQLRequire(t, ctx, db0, "create or replace view "+database+".v as select id+2 as id from "+database+".t")
+				testutils.RequireExec(t, ctx, db0, "create or replace view "+database+".v as select id+2 as id from "+database+".t")
 				require.NoError(t, db0.QueryRowContext(ctx, "select id from "+database+".v").Scan(&id))
 				require.Equal(t, 3, id)
 			})
 		}
 		t.Run("prepared_reader_rebinds_after_replace", func(t *testing.T) {
-			reader, err := db0.Conn(ctx)
-			require.NoError(t, err)
+			reader := testutils.RequireConn(t, ctx, db0)
 			defer reader.Close()
-			stmt, err := reader.PrepareContext(ctx, "select id from "+database+".v where id>=?")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, reader, "select id from "+database+".v where id>=?")
 			defer stmt.Close()
 			var id int
 			require.NoError(t, stmt.QueryRowContext(ctx, 0).Scan(&id))
 			require.Equal(t, 3, id)
-			execSQLRequire(t, ctx, db1, "create or replace view "+database+".v as select id+4 as id from "+database+".t")
+			testutils.RequireExec(t, ctx, db1, "create or replace view "+database+".v as select id+4 as id from "+database+".t")
 			// The replacement committed on CN1. CN0's read snapshot is bounded by
 			// its own applied logtail watermark under sacrificing-freshness
 			// consistency, so the reader can still legally observe the
 			// pre-replacement view. Establish CN1 -> CN0 visibility through the
 			// existing SYNCCOMMIT fence before asserting prepared-plan
 			// revalidation, as #30334 does at other cross-CN boundaries.
-			execSQLRequire(t, ctx, db0, "select mo_ctl('cn', 'SYNCCOMMIT', '')")
+			testutils.RequireExec(t, ctx, db0, "select mo_ctl('cn', 'SYNCCOMMIT', '')")
 			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&id))
 			require.Equal(t, 5, id)
 		})
@@ -185,8 +178,7 @@ func TestIssue30090ReplaceViewLifecycleOrder(t *testing.T) {
 			writer, err := db0.BeginTx(ctx, nil)
 			require.NoError(t, err)
 			defer writer.Rollback()
-			_, err = writer.ExecContext(ctx, "update "+database+".t set id=7")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, writer, "update "+database+".t set id=7")
 			holder, err := db1.BeginTx(ctx, nil)
 			require.NoError(t, err)
 			defer holder.Rollback()

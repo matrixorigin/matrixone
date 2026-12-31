@@ -26,9 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -39,7 +38,7 @@ func TestConditionalBinaryCoercionPreservesSelectedBytes(t *testing.T) {
 	long := strings.Repeat("😀", 20000)
 	for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
 		t.Run("sql_mode="+mode, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			t.Cleanup(proc.Free)
 			rt := moruntime.ServiceRuntime(proc.GetService())
 			previous, hadPrevious := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -91,8 +90,7 @@ func TestConditionalBinaryCoercionPreservesSelectedBytes(t *testing.T) {
 				{"if(flag,b,concat(c,c))", []string{"A", long, long, "A"}, -1},
 			} {
 				t.Run(tc.sql, func(t *testing.T) {
-					stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select "+tc.sql, 1)
-					require.NoError(t, err)
+					stmt := mustParseStmt(t, proc.Ctx, "select "+tc.sql)
 					defer stmt.Free()
 					expr, err := binder.BindExpr(stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr, 0, false)
 					require.NoError(t, err)

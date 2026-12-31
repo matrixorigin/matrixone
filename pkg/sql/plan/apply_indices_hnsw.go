@@ -198,7 +198,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 	if err != nil || hnswCtx == nil {
 		return nodeID, err
 	}
-	if builder.ivfAutoRequested(vecCtx) {
+	auto := builder.ivfAutoRequested(vecCtx)
+	if auto {
 		// auto: a filtered search runs iterative PRE, which searches the membership keys
 		// exactly up to its exact threshold and widens the graph search above.
 		// Without a filter, or with a filter the PRE scans cannot both evaluate, it runs the
@@ -226,10 +227,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 			return 0, err
 		}
 	}
+	iterative := usePreFilter && vectorRankMode(vecCtx) == "iterative"
 	algoOptions, err := hnswplan.EncodeScanOptions(hnswplan.ScanOptions{
-		ThreadsSearch:           hnswCtx.nThread,
-		Iterative:               usePreFilter && vectorRankMode(vecCtx) == "iterative",
-		PrefilterExactThreshold: exactThreshold,
+		ThreadsSearch:            hnswCtx.nThread,
+		Iterative:                iterative,
+		ExactFallbackOnShortPage: auto && iterative,
+		PrefilterExactThreshold:  exactThreshold,
 	})
 	if err != nil {
 		return 0, err
@@ -477,7 +480,7 @@ func (builder *QueryBuilder) getArgsFromDistFnForJoin(
 }
 
 // hnswExactThreshold returns the largest membership a prefiltered search of scanNode scans
-// exactly: vector_membership_ratio of the table's rows; 0, no exact search, when the ratio
+// exactly: vector_membership_ratio of the table's rows; 0, no initial exact search, when the ratio
 // is 0 or the table's rows are unknown.
 func (builder *QueryBuilder) hnswExactThreshold(scanNode *plan.Node) (int64, error) {
 	ratio, err := builder.resolveFloat64Variable("vector_membership_ratio", 0.01)

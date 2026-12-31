@@ -1511,62 +1511,107 @@ func TestS3FSRangeReadSkipsFullObjectIOMergeBeforeDiskCacheUpdate(t *testing.T) 
 	}
 }
 
-func TestS3FSExpensiveRangeWaitsForFullObjectMergeUntilContextDeadline(t *testing.T) {
-	ctx := context.Background()
-	originalShortWait := shortIOWaitDuration
-	shortIOWaitDuration = time.Millisecond
-	t.Cleanup(func() {
-		shortIOWaitDuration = originalShortWait
-	})
+func TestS3FSFullObjectFallbackWait(t *testing.T) {
+	const far = 9 << 20
+	for _, tc := range []struct {
+		name               string
+		sparse, holdRange  bool
+		deadline, wantWait time.Duration
+		wantGETs           int
+	}{
+		{"cancel sparse", true, false, 100 * time.Millisecond, 100 * time.Millisecond, 0},
+		{"sparse", true, false, 30 * time.Second, 200 * time.Millisecond, 2},
+		{"single", false, false, 30 * time.Second, 0, 1},
+		{"cancel exact", false, true, 500 * time.Millisecond, 500 * time.Millisecond, 0},
+		{"busy exact range", false, true, 30 * time.Second, time.Second, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fs, err := NewS3FS(t.Context(),
+					ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+					CacheConfig{
+						MemoryCapacity: ptrTo[toml.ByteSize](1 << 20),
+						DiskPath:       ptrTo(t.TempDir()),
+						DiskCapacity:   ptrTo[toml.ByteSize](1 << 20),
+					}, nil, false, false)
+				require.NoError(t, err)
+				defer fs.Close(context.Background())
+				<-fs.diskCache.load.done
+				storage := &generatedRangeObjectStorage{}
+				fs.server.raw = storage
 
-	fs, err := NewS3FS(
-		ctx,
-		ObjectStorageArguments{
-			Name:      "s3",
-			Endpoint:  "disk",
-			Bucket:    t.TempDir(),
-			KeyPrefix: time.Now().Format("2006-01-02.15:04:05.000000"),
-		},
-		CacheConfig{
-			DiskPath:     ptrTo(t.TempDir()),
-			DiskCapacity: ptrTo[toml.ByteSize](1 << 30),
-		},
-		nil,
-		false,
-		false,
-	)
-	require.NoError(t, err)
+				first := IOEntry{Offset: 123, Size: 3, ToCacheData: CacheOriginalData}
+				v := &IOVector{FilePath: "foo/bar", Entries: []IOEntry{first}}
+				if tc.sparse {
+					v.Entries = append(v.Entries, IOEntry{Offset: far, Size: 3, ToCacheData: CacheOriginalData})
+				}
+				defer v.Release()
+				// Hold the whole-object merge before a download becomes visible.
+				full := fs.readMergeKey(v)
+				require.True(t, full.FullObject && full.CacheFill)
+				release, _ := fs.ioMerger.merge(full)
+				require.NotNil(t, release)
+				defer release()
+				exact, ok := fs.singleEntryRangeMergeKey(v)
+				if tc.holdRange {
+					// Hold a real range fetch so the follower could also encounter
+					// the same in-flight request in the disk cache.
+					require.True(t, ok)
+					blocked := &blockingReadObjectStorage{
+						ObjectStorage: storage,
+						readStarted:   make(chan struct{}),
+						releaseRead:   make(chan struct{}),
+					}
+					fs.server.raw = blocked
+					leader := &IOVector{FilePath: v.FilePath, Entries: []IOEntry{first}}
+					defer leader.Release()
+					done := make(chan error, 1)
+					go func() { done <- fs.Read(t.Context(), leader) }()
+					select {
+					case <-blocked.readStarted:
+					case err := <-done:
+						t.Fatalf("range leader returned before starting its GET (%v)", err)
+					}
+					defer func() {
+						close(blocked.releaseRead)
+						require.NoError(t, <-done)
+					}()
+					require.True(t, fs.ioMerger.IsMerging(exact))
+				}
 
-	storage := &blockingReadObjectStorage{
-		ObjectStorage: fs.server.raw,
-		readStarted:   make(chan struct{}),
-		releaseRead:   make(chan struct{}),
+				ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
+				defer cancel()
+				start := time.Now()
+				err = fs.Read(ctx, v)
+				require.Equal(t, tc.wantWait, time.Since(start))
+				require.True(t, fs.ioMerger.IsMerging(full))
+				if ok {
+					require.Equal(t, tc.holdRange, fs.ioMerger.IsMerging(exact))
+				}
+				require.Zero(t, v.Policy)
+				reads := storage.readRanges()
+				require.Len(t, reads, tc.wantGETs)
+				if tc.wantGETs == 0 {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					return
+				}
+				require.NoError(t, err)
+				for i, entry := range v.Entries {
+					require.Equal(t, entry.Offset, *reads[i].min)
+					require.Equal(t, entry.Offset+entry.Size, *reads[i].max)
+					require.Equal(t, []byte{0, 0, 0}, entry.CachedData.Bytes())
+				}
+				if tc.holdRange {
+					// The fallback must publish before the original GET is released.
+					cached := &IOVector{FilePath: v.FilePath, Entries: []IOEntry{first}}
+					defer cached.Release()
+					require.NoError(t, fs.ReadCache(ctx, cached))
+					require.NotNil(t, cached.Entries[0].CachedData)
+					require.Equal(t, []byte{0, 0, 0}, cached.Entries[0].CachedData.Bytes())
+				}
+			})
+		})
 	}
-	fs.server.raw = storage
-	vector := &IOVector{
-		FilePath: "foo/bar",
-		Entries: []IOEntry{
-			{Offset: 0, Size: 1 << 20},
-			{Offset: 32 << 20, Size: 1 << 20},
-		},
-	}
-	doneMerge, waitMerge := fs.ioMerger.Merge(fs.readMergeKey(vector), maxIOWaitDuration)
-	require.NotNil(t, doneMerge)
-	require.Nil(t, waitMerge)
-	releaseMerge := sync.OnceFunc(doneMerge)
-	releaseRead := sync.OnceFunc(func() { close(storage.releaseRead) })
-	readCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	t.Cleanup(func() {
-		cancel()
-		releaseRead()
-		releaseMerge()
-		vector.Release()
-		fs.Close(ctx)
-	})
-
-	err = fs.Read(readCtx, vector)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Equal(t, int64(0), storage.readCount.Load())
 }
 
 func TestS3FSExpensiveRangeHasBoundedPerEntryFallback(t *testing.T) {
@@ -2585,6 +2630,21 @@ func TestNewS3NoDefaultCredential(t *testing.T) {
 	assert.True(t, strings.Contains(err.Error(), "no valid credentials"))
 }
 
+func loggedMergeWait(ctx context.Context) bool {
+	waiterLogger := ctx.Value(EventLoggerKey).(*eventLogger)
+	waiterLogger.mu.Lock()
+	defer waiterLogger.mu.Unlock()
+	if waiterLogger.events == nil {
+		return false
+	}
+	for _, ev := range *waiterLogger.events {
+		if ev.ev == str_ioMerger_Merge_wait {
+			return true
+		}
+	}
+	return false
+}
+
 func TestS3FSIOMerger(t *testing.T) {
 	ctx := context.Background()
 
@@ -2693,16 +2753,8 @@ func TestS3FSIOMerger(t *testing.T) {
 
 	waiterCtx := WithEventLogger(readCtx)
 	startRead(waiterCtx)
-	waiterLogger := waiterCtx.Value(EventLoggerKey).(*eventLogger)
 	require.Eventually(t, func() bool {
-		waiterLogger.mu.Lock()
-		defer waiterLogger.mu.Unlock()
-		for _, ev := range *waiterLogger.events {
-			if ev.ev == str_ioMerger_Merge_wait {
-				return true
-			}
-		}
-		return false
+		return loggedMergeWait(waiterCtx)
 	}, 5*time.Second, time.Millisecond)
 
 	releaseUpdate()
@@ -2980,6 +3032,177 @@ func TestS3FSOrdinarySparseRangeRead(t *testing.T) {
 			for _, entry := range vector.Entries {
 				require.Equal(t, make([]byte, 4096), entry.Data)
 			}
+		})
+	}
+}
+
+func TestS3FSSplitExpensiveRanges(t *testing.T) {
+	// Five extents: four Sysbench columns and the hidden primary key.
+	// A block only needs its own extents, not the other blocks between them.
+	for _, tc := range []struct {
+		name   string
+		stride int64
+		size   int64
+		reads  int
+	}{
+		{"wide sparse block", 4 << 20, 4096, 5},
+		{"too little span per request", 2 << 20, 4096, 1},
+		{"low amplification", 3 << 20, 1 << 20, 1},
+		{"contiguous", 4096, 4096, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "merge", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{}, nil, true, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			storage := &generatedRangeObjectStorage{}
+			fs.server.raw = storage
+			v := &IOVector{FilePath: "block", Policy: SkipAllCache | SplitExpensiveRanges}
+			for i := range 5 {
+				v.Entries = append(v.Entries, IOEntry{Offset: int64(i) * tc.stride, Size: tc.size})
+			}
+			defer v.Release()
+			require.NoError(t, fs.Read(ctx, v))
+			reads := storage.readRanges()
+			require.Len(t, reads, tc.reads)
+			for i, r := range reads {
+				require.Equal(t, v.Entries[i].Offset, *r.min)
+				end := *r.min + tc.size
+				if tc.reads == 1 {
+					end = 4*tc.stride + tc.size
+				}
+				require.Equal(t, end, *r.max)
+			}
+			for _, e := range v.Entries {
+				require.Len(t, e.Data, int(tc.size))
+			}
+		})
+	}
+}
+
+// Five column ranges from #36949, with the observed GET durations rounded
+// to milliseconds. The synctest clock checks scheduling, not real S3 speed.
+var mergeReadTrace = [...]struct {
+	offset, size int64
+	ms           time.Duration
+}{
+	{1218696, 32936, 45},
+	{3448466, 32936, 36},
+	{41617130, 991539, 376},
+	{91739571, 514760, 51},
+	{108938279, 32836, 40},
+}
+
+type mergeRangeStorage struct {
+	dummyObjectStorage
+	active, peak, gets atomic.Int32
+	failAt             int
+}
+
+func (m *mergeRangeStorage) Read(ctx context.Context, _ string, start, end *int64) (io.ReadCloser, error) {
+	m.gets.Add(1)
+	n := m.active.Add(1)
+	defer m.active.Add(-1)
+	for p := m.peak.Load(); p < n && !m.peak.CompareAndSwap(p, n); p = m.peak.Load() {
+	}
+	for i, r := range mergeReadTrace {
+		if *start != r.offset || *end != r.offset+r.size {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(r.ms * time.Millisecond):
+		}
+		if i == m.failAt {
+			return nil, rangeStatusError{}
+		}
+		return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte{byte(i)}, int(r.size)))), nil
+	}
+	return nil, errors.New("unexpected merge range")
+}
+
+func TestS3FSMergeReadAhead(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		serial, busy, deadline bool
+		failAt                 int
+		wantGets, wantPeak     int32
+		wantMS                 time.Duration
+	}{
+		{name: "uncancellable", serial: true, failAt: -1, wantGets: 5, wantPeak: 1, wantMS: 548},
+		{name: "bounded pairs", failAt: -1, wantGets: 5, wantPeak: 2, wantMS: 472},
+		{name: "no room", busy: true, failAt: -1, wantGets: 5, wantPeak: 1, wantMS: 548},
+		{name: "first 416", failAt: 0, wantGets: 1, wantPeak: 1, wantMS: 45},
+		{name: "foreground 416 cancels lookahead", failAt: 1, wantGets: 3, wantPeak: 2, wantMS: 81},
+		{name: "lookahead 416", failAt: 2, wantGets: 3, wantPeak: 2, wantMS: 421},
+		{name: "deadline", deadline: true, failAt: -1, wantGets: 3, wantPeak: 2, wantMS: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, wait := WithReadWaitTracking(t.Context())
+				fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "merge", Endpoint: "disk", Bucket: t.TempDir()}, DisabledCacheConfig, nil, true, false)
+				require.NoError(t, err)
+				defer fs.Close(ctx)
+				backend := &mergeRangeStorage{failAt: tc.failAt}
+				fs.server.raw = backend
+				if !tc.serial {
+					fs.rawStorage = &QCloudSDK{} // cancellation capability; GETs still use backend
+				}
+				if tc.busy {
+					for range cap(mergeReadAhead) {
+						select {
+						case mergeReadAhead <- struct{}{}:
+							defer func() { <-mergeReadAhead }()
+						default:
+							t.Fatal("unexpected outstanding lookahead")
+						}
+					}
+				}
+				slots := len(mergeReadAhead)
+				v := &IOVector{FilePath: "block", Policy: SkipAllCache | SplitExpensiveRanges}
+				defer v.Release()
+				var order []byte
+				decoder := CacheDataConstructor{Format: rawCacheFormat,
+					Decode: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+						order = append(order, data[0])
+						return CacheOriginalData.Decode(ctx, r, data, a)
+					},
+				}
+				for _, r := range mergeReadTrace {
+					v.Entries = append(v.Entries, IOEntry{Offset: r.offset, Size: r.size, ToCacheData: decoder})
+				}
+				if tc.deadline {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+					defer cancel()
+				}
+				start := time.Now()
+				err = fs.Read(ctx, v)
+				switch {
+				case tc.deadline:
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, []byte{0, 1}, order)
+				case tc.failAt == -1:
+					require.NoError(t, err)
+					require.Equal(t, []byte{0, 1, 2, 3, 4}, order)
+					for i, e := range v.Entries {
+						require.Equal(t, bytes.Repeat([]byte{byte(i)}, int(e.Size)), e.CachedData.Bytes())
+					}
+				case tc.failAt == 0:
+					require.ErrorAs(t, err, new(rangeStatusError))
+					require.Empty(t, order)
+				default:
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+					require.Equal(t, []byte{0, 1}[:tc.failAt], order)
+				}
+				require.Equal(t, tc.wantMS*time.Millisecond, time.Since(start))
+				require.Equal(t, tc.wantMS*time.Millisecond, wait.Elapsed())
+				require.Equal(t, tc.wantPeak, backend.peak.Load())
+				require.Equal(t, tc.wantGets, backend.gets.Load())
+				require.Zero(t, backend.active.Load())
+				require.Equal(t, slots, len(mergeReadAhead))
+			})
 		})
 	}
 }
@@ -6160,7 +6383,10 @@ func TestMemoryCacheCallbackCanDeleteItsObject(t *testing.T) {
 			fs, err = NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
 				DiskCapacity:   ptrTo[toml.ByteSize](0),
 				MemoryCapacity: ptrTo[toml.ByteSize](64 << 20),
-				CacheCallbacks: CacheCallbacks{PostSet: []CacheCallbackFunc{callback}},
+				CacheCallbacks: CacheCallbacks{
+					PostSet:   []CacheCallbackFunc{callback},
+					PostEvict: []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) {}},
+				},
 			}, nil, false, false)
 			require.NoError(t, err)
 			defer fs.Close(ctx)
@@ -6692,12 +6918,14 @@ func TestReadSeveralStreamEntries(t *testing.T) {
 			var r1, r2 io.ReadCloser
 			var w bytes.Buffer
 			var first [1]byte
-			require.NoError(t, fs.Read(ctx, &IOVector{FilePath: name, Policy: policy, Entries: []IOEntry{
+			vector := IOVector{FilePath: name, Policy: policy, Entries: []IOEntry{
 				{Size: 1, Data: first[:]},
 				{Offset: 1, Size: 100, ReadCloserForRead: &r1},
 				{Offset: 101, Size: 100, WriterForRead: &w},
 				{Offset: 201, Size: 100, ReadCloserForRead: &r2},
-			}}))
+			}}
+			require.NoError(t, fs.Read(ctx, &vector))
+			defer vector.Release()
 			require.Equal(t, data[:1], first[:])
 			require.Equal(t, data[101:201], w.Bytes())
 			for i, r := range []io.ReadCloser{r1, r2} {

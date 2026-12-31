@@ -37,22 +37,18 @@ func TestCompositePointBinaryPrepareReuse(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		name := strings.ToLower(testutils.GetDatabaseName(t))
-		_, err = conn.ExecContext(ctx, "create database `"+name+"`")
+		_, err := conn.ExecContext(ctx, "create database `"+name+"`")
 		require.NoError(t, err)
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
-			_, cleanupErr := conn.ExecContext(cleanupCtx, "drop database if exists `"+name+"`")
-			require.NoError(t, cleanupErr)
+			testutils.RequireExec(t, cleanupCtx, conn, "drop database if exists `"+name+"`")
 		}()
 		for _, statement := range []string{
 			"use `" + name + "`",
@@ -66,8 +62,7 @@ func TestCompositePointBinaryPrepareReuse(t *testing.T) {
 		}
 		// Use persisted rows so the assertion observes the actual PK reader,
 		// not just an optimizer expression or a timing-dependent speedup.
-		_, err = conn.ExecContext(ctx, "select mo_ctl('dn','flush','"+name+".t')")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "select mo_ctl('dn','flush','"+name+".t')")
 		assertScanRows := func(t *testing.T, statement string, want int) {
 			t.Helper()
 			plan, err := testutils.QueryTextResult(ctx, conn, statement)
@@ -124,33 +119,26 @@ func TestCompositePointBinaryPrepareReuse(t *testing.T) {
 			}
 		}
 		manySQL := "select session_id, request_id from t where tenant=? and (" + strings.Join(arms, " or ") + ") order by session_id, request_id"
-		_, err = conn.ExecContext(ctx, "prepare point_explain from 'explain analyze "+manySQL+"'")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "prepare point_explain from 'explain analyze "+manySQL+"'")
 		defer func() {
-			_, err := conn.ExecContext(ctx, "deallocate prepare point_explain")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "deallocate prepare point_explain")
 		}()
-		_, err = conn.ExecContext(ctx, "set "+strings.Join(assignments, ","))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "set "+strings.Join(assignments, ","))
 		t.Run("fifty-point prepared scan", func(t *testing.T) {
 			assertScanRows(t, "execute point_explain using "+strings.Join(names, ","), 2)
 			// The candidate budget depends on this execution's bytes. A large
 			// value falls back, and must not cache that fallback for later values.
-			_, err := conn.ExecContext(ctx, "set @p1=repeat('x', 1048576)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @p1=repeat('x', 1048576)")
 			assertScanRows(t, "execute point_explain using "+strings.Join(names, ","), 4)
-			_, err = conn.ExecContext(ctx, "set @p1='s'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @p1='s'")
 			assertScanRows(t, "execute point_explain using "+strings.Join(names, ","), 2)
 		})
-		many, err := conn.PrepareContext(ctx, manySQL)
-		require.NoError(t, err)
+		many := testutils.RequirePrepare(t, ctx, conn, manySQL)
 		defer many.Close()
 		require.Equal(t, []string{"other/r1", "s/r1"}, readRows(t, many, values...))
 
 		where := "tenant=? and ((session_id=? and request_id=?) or (session_id=? and request_id=?))"
-		query, err := conn.PrepareContext(ctx, "select session_id, request_id from t where "+where+" order by session_id, request_id")
-		require.NoError(t, err)
+		query := testutils.RequirePrepare(t, ctx, conn, "select session_id, request_id from t where "+where+" order by session_id, request_id")
 		defer query.Close()
 		for _, tc := range []struct {
 			name string
@@ -176,8 +164,7 @@ func TestCompositePointBinaryPrepareReuse(t *testing.T) {
 			plan, err := testutils.QueryTextResult(ctx, conn, "explain select session_id,request_id from idx_t force index(idx_payload) where payload=2 and tenant='u' and ((session_id='s' and request_id='r2') or (session_id='other' and request_id='r1'))")
 			require.NoError(t, err)
 			require.Contains(t, plan.Text, "idx_payload")
-			indexed, err := conn.PrepareContext(ctx, "select session_id,request_id from idx_t force index(idx_payload) where payload=? and "+where+" order by session_id,request_id")
-			require.NoError(t, err)
+			indexed := testutils.RequirePrepare(t, ctx, conn, "select session_id,request_id from idx_t force index(idx_payload) where payload=? and "+where+" order by session_id,request_id")
 			defer indexed.Close()
 			for _, tc := range []struct {
 				args []any
@@ -210,8 +197,7 @@ func TestCompositePointBinaryPrepareReuse(t *testing.T) {
 			if residual != "" {
 				query += " and " + residual
 			}
-			statement, err := conn.PrepareContext(ctx, query+" order by request_id")
-			require.NoError(t, err)
+			statement := testutils.RequirePrepare(t, ctx, conn, query+" order by request_id")
 			defer statement.Close()
 			args := append([]any{tenantValue, "s", "r1", "other", "r1"}, values...)
 			rows, err := statement.QueryContext(ctx, args...)
@@ -253,8 +239,7 @@ func TestCompositePointBinaryPrepareReuse(t *testing.T) {
 				"a candidate must preserve the fallback's rows, error and warnings")
 		})
 
-		update, err := conn.PrepareContext(ctx, "update t set payload=case when session_id=? and request_id=? then 11 when session_id=? and request_id=? then 22 else payload end where "+where)
-		require.NoError(t, err)
+		update := testutils.RequirePrepare(t, ctx, conn, "update t set payload=case when session_id=? and request_id=? then 11 when session_id=? and request_id=? then 22 else payload end where "+where)
 		defer update.Close()
 		args := []any{"s", "r1", "other", "r1", "u", "s", "r1", "other", "r1"}
 		tx, err := conn.BeginTx(ctx, nil)

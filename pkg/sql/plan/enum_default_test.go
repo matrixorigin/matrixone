@@ -23,8 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -40,9 +38,7 @@ func TestEnumLiteralDefaults(t *testing.T) {
 	} {
 		t.Run(tc.value, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
-			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL,
-				"create table t(e enum('T','E') default "+tc.value+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, "create table t(e enum('T','E') default "+tc.value+")")
 			defer stmt.Free()
 			col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 			payload, encoding, err := types.EncodeEnumMembers([]string{"T", "E"})
@@ -69,9 +65,7 @@ func TestEnumLiteralDefaults(t *testing.T) {
 	}{{"1.5", 1}, {"0.5", 0}} {
 		t.Run("decimal "+tc.literal, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
-			stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL,
-				"create table t(e enum('x','"+tc.literal+"') default "+tc.literal+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, proc.Ctx, "create table t(e enum('x','"+tc.literal+"') default "+tc.literal+")")
 			defer stmt.Free()
 			col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
 			payload, encoding, err := types.EncodeEnumMembers([]string{"x", tc.literal})

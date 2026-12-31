@@ -24,7 +24,7 @@ import (
 // against integer bounds) must surface the fold error instead of binding a
 // nil expression that later panics in projectExprKey or fails in cast.
 func TestBetweenConstantFoldErrorIsReturned(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, sql := range []string{
 		"select '1.5' between 1 and 20",
 		"select 'abc' between 1 and 20",
@@ -47,7 +47,6 @@ func TestBetweenConstantFoldErrorIsReturned(t *testing.T) {
 		"select 5 between 1 and 20",
 		"select 1 where 30 between 1 and 20",
 	} {
-		_, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		mustPlan(t, mock, sql)
 	}
 }

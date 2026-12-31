@@ -39,8 +39,7 @@ func TestGeometrySRIDOverloadRegistry(t *testing.T) {
 
 	for _, inputType := range []types.T{types.T_varchar, types.T_blob, types.T_varbinary} {
 		t.Run("st_geomfromwkb/"+inputType.String(), func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "st_geomfromwkb", []types.Type{inputType.ToType(), types.T_int64.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), "st_geomfromwkb", []types.Type{inputType.ToType(), types.T_int64.ToType()})
 			require.Equal(t, types.T_geometry, resolved.GetReturnType().Oid)
 
 			source := testutil.MakeVarlenaVector([][]byte{wkb}, nil, inputType.ToType(), mp)

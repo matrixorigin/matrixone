@@ -25,6 +25,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,8 +33,7 @@ func TestIssue28909DirectFunctionWireMetadata(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer db.Close()
@@ -42,8 +42,7 @@ func TestIssue28909DirectFunctionWireMetadata(t *testing.T) {
 				const query = "select find_in_set('b','a,b') as pos, strcmp('a','b') as cmp"
 				var rows *sql.Rows
 				if prepared {
-					stmt, err := db.PrepareContext(ctx, query)
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, db, query)
 					defer stmt.Close()
 					rows, err = stmt.QueryContext(ctx)
 					require.NoError(t, err)
@@ -68,10 +67,10 @@ func TestIssue28909DirectFunctionWireMetadata(t *testing.T) {
 			})
 		}
 		const schema = "issue_28909_wire_metadata"
-		execSQLRequire(t, ctx, db, "create database "+schema)
+		testutils.RequireExec(t, ctx, db, "create database "+schema)
 		defer execSQLMaybe(t, ctx, db, "drop database if exists "+schema)
-		execSQLRequire(t, ctx, db, "create table "+schema+".src(id int primary key, s varchar(20))")
-		execSQLRequire(t, ctx, db, "insert into "+schema+".src values(1,'a'),(2,'b'),(3,'中'),(4,NULL)")
+		testutils.RequireExec(t, ctx, db, "create table "+schema+".src(id int primary key, s varchar(20))")
+		testutils.RequireExec(t, ctx, db, "insert into "+schema+".src values(1,'a'),(2,'b'),(3,'中'),(4,NULL)")
 		check := func(rows *sql.Rows, wantTypes []string, want [][]sql.NullInt64) {
 			t.Helper()
 			defer rows.Close()
@@ -96,8 +95,7 @@ func TestIssue28909DirectFunctionWireMetadata(t *testing.T) {
 		}
 		n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
 		want := [][]sql.NullInt64{{n(1), n(-1), n(1)}, {n(2), n(0), n(2)}, {n(3), n(1), n(3)}, {{}, {}, n(4)}}
-		parameterStmt, err := db.PrepareContext(ctx, "select find_in_set(?,'a,b,中'), strcmp(?,'b'), cast(73 as signed)")
-		require.NoError(t, err)
+		parameterStmt := testutils.RequirePrepare(t, ctx, db, "select find_in_set(?,'a,b,中'), strcmp(?,'b'), cast(73 as signed)")
 		defer parameterStmt.Close()
 		for i, value := range []any{"a", "b", "中", nil, "a"} {
 			rows, err := parameterStmt.QueryContext(ctx, value, value)
@@ -113,12 +111,11 @@ func TestIssue28909DirectFunctionWireMetadata(t *testing.T) {
 		defer rows.Close()
 		check(rows, []string{"BIGINT", "BIGINT", "INT"}, want)
 		require.NoError(t, rows.Err())
-		stmt, err := db.PrepareContext(ctx, projection+" where id=?")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, db, projection+" where id=?")
 		defer stmt.Close()
 		for pass := 0; pass < 2; pass++ {
 			if pass == 1 {
-				execSQLRequire(t, ctx, db, "alter table "+schema+".src add column extra int")
+				testutils.RequireExec(t, ctx, db, "alter table "+schema+".src add column extra int")
 			}
 			for i, expected := range want {
 				rows, err := stmt.QueryContext(ctx, i+1)
@@ -135,8 +132,8 @@ func TestIssue28909DirectFunctionWireMetadata(t *testing.T) {
 			floor, valid := value.(int64)
 			return ok && valid && floor >= int64(defines.MORPCLatestVersion)
 		}, time.Minute, 100*time.Millisecond, "catalog expression admission must be ready")
-		execSQLRequire(t, ctx, db, "create view "+schema+".v as "+projection)
-		execSQLRequire(t, ctx, db, "create table "+schema+".stored as "+projection)
+		testutils.RequireExec(t, ctx, db, "create view "+schema+".v as "+projection)
+		testutils.RequireExec(t, ctx, db, "create table "+schema+".stored as "+projection)
 		metadata, err := db.QueryContext(ctx, "select table_name,column_name,data_type from information_schema.columns where table_schema='"+schema+"' and table_name in ('v','stored') order by table_name,ordinal_position")
 		require.NoError(t, err)
 		defer metadata.Close()
@@ -178,7 +175,7 @@ func TestIssue28909DirectFunctionWireMetadata(t *testing.T) {
 			require.Equal(t, 4, count, "rejection does not affect existing data or ordinary SQL")
 		}()
 		// The same name is usable after recovery, without dropping a ghost object.
-		execSQLRequire(t, ctx, db, "create view "+schema+".rejected as "+projection)
+		testutils.RequireExec(t, ctx, db, "create view "+schema+".rejected as "+projection)
 		rows, err = db.QueryContext(ctx, "select pos,cmp,id from "+schema+".rejected order by id")
 		require.NoError(t, err)
 		defer rows.Close()

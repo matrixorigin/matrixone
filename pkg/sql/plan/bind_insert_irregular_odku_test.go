@@ -32,7 +32,6 @@ import (
 	idxcronplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/idxcron"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -137,8 +136,7 @@ type fulltextODKUShape struct {
 
 func inspectFulltextODKUPlan(t *testing.T, mock *MockOptimizer, sql string) fulltextODKUShape {
 	t.Helper()
-	logicPlan, err := runOneStmt(mock, t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, sql)
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	assertEverySinkStepHasConsumer(t, query)
@@ -206,7 +204,7 @@ func inspectFulltextODKUPlan(t *testing.T, mock *MockOptimizer, sql string) full
 
 func fulltextODKUPlanShape(t *testing.T, sql string) fulltextODKUShape {
 	t.Helper()
-	return inspectFulltextODKUPlan(t, NewMockOptimizer(true, newPlanTestProcess(t)), sql)
+	return inspectFulltextODKUPlan(t, newTestOptimizer(t), sql)
 }
 
 func nullSafeEqualityColumns(t *testing.T, marker *planpb.Expr) []string {
@@ -411,8 +409,7 @@ func evalStoredValueEquality(t *testing.T, oldExpr, newExpr *planpb.Expr) bool {
 
 	proc := testutil.NewProc(t)
 	defer proc.Free()
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, expr)
 	defer executor.Free()
 
 	result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
@@ -471,11 +468,10 @@ func TestBindStoredValueEqualityEvaluatesStoredIdentity(t *testing.T) {
 
 	t.Run("different expressions with the same final value", func(t *testing.T) {
 		ctx := context.Background()
-		concat, err := BindFuncExprImplByPlanExpr(ctx, "concat", []*planpb.Expr{
+		concat := mustBindFunction(t, ctx, "concat", []*planpb.Expr{
 			makeStoredTextLiteral("val", false, types.T_varchar),
 			makeStoredTextLiteral("ue", false, types.T_varchar),
 		})
-		require.NoError(t, err)
 		require.Equal(t, "concat", concat.GetF().Func.ObjName)
 		require.True(t, evalStoredValueEquality(t,
 			makeStoredTextLiteral("value", false, types.T_text), concat))
@@ -536,9 +532,7 @@ func TestOnDuplicateIrregularMaintenanceUsesOnlyEligibleRows(t *testing.T) {
 	})
 
 	t.Run("raw vector without ANN index has no irregular maintenance", func(t *testing.T) {
-		logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-			"insert into constraint_test.docs_vec_raw(id, embedding, payload) values (1, '[1,2,3]', 1) on duplicate key update payload = values(payload)")
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, "insert into constraint_test.docs_vec_raw(id, embedding, payload) values (1, '[1,2,3]', 1) on duplicate key update payload = values(payload)")
 		for _, node := range logicPlan.GetQuery().Nodes {
 			require.NotEqual(t, planpb.Node_FUNCTION_SCAN, node.NodeType)
 			if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -558,10 +552,8 @@ func TestOnDuplicateIrregularMaintenanceUsesOnlyEligibleRows(t *testing.T) {
 }
 
 func TestReplaceAsyncFulltextPreservesOldRowIdentity(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"replace into constraint_test.docs_ft_async(id, body, payload) values (1, 'replaced', 11), (4, 'new', 44)")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "replace into constraint_test.docs_ft_async(id, body, payload) values (1, 'replaced', 11), (4, 'new', 44)")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	require.Len(t, query.Steps, 1, "the index is maintained asynchronously")
@@ -636,7 +628,7 @@ func assertEverySinkStepHasConsumer(t *testing.T, query *planpb.Query) {
 
 func TestOnDuplicateIrregularMaintenanceBuildsPerIndexValueMarkers(t *testing.T) {
 	t.Run("multi-column fulltext compares every indexed value", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		base := mock.ctxt.tables["docs_ft_dual"]
 		require.NotNil(t, base)
 		base.Indexes = []*planpb.IndexDef{base.Indexes[0]}
@@ -684,7 +676,7 @@ func configureMockGeneratedFulltext(t *testing.T, mock *MockOptimizer) {
 
 func TestOnDuplicateGeneratedFulltextUsesDependencyClosure(t *testing.T) {
 	t.Run("unrelated update remains insert only", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		configureMockGeneratedFulltext(t, mock)
 		shape := inspectFulltextODKUPlan(t, mock,
 			"insert into constraint_test.docs_ft_dual(id, summary, payload) values (1, 'same summary', 1) "+
@@ -696,7 +688,7 @@ func TestOnDuplicateGeneratedFulltextUsesDependencyClosure(t *testing.T) {
 	})
 
 	t.Run("source update compares the final generated value", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		configureMockGeneratedFulltext(t, mock)
 		shape := inspectFulltextODKUPlan(t, mock,
 			"insert into constraint_test.docs_ft_dual(id, summary, payload) values (1, 'new summary', 1) "+
@@ -920,7 +912,7 @@ func TestOnDuplicateIrregularValueMarkerRejectsInvalidPositions(t *testing.T) {
 		{name: "missing value marker", newRowMarkerPos: 0, valueMarkerPos: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, true)
 			bindCtx := NewBindContext(builder, nil)
 			finalProjTag := builder.genNewBindTag()
 			finalProjID := builder.appendNode(&planpb.Node{
@@ -943,7 +935,7 @@ func TestOnDuplicateIrregularValueMarkerRejectsInvalidPositions(t *testing.T) {
 }
 
 func TestDeletePkColExprUsesSourceSpecificPruneMap(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, true)
 	builder.qry.Nodes = append(builder.qry.Nodes, &planpb.Node{
 		NodeType:    planpb.Node_SINK,
 		ProjectList: []*planpb.Expr{{Typ: planpb.Type{Id: int32(types.T_int64)}}},
@@ -971,14 +963,14 @@ func TestIrregularIVFMaintenancePropagatesInvalidParams(t *testing.T) {
 	tableDef := &planpb.TableDef{Indexes: []*planpb.IndexDef{indexDef}}
 
 	t.Run("insert", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, true)
 		bindCtx := NewBindContext(builder, nil)
 		err := builder.buildIrregularIndexInsertMaintenance(bindCtx, 0, tableDef)
 		require.Error(t, err)
 	})
 
 	t.Run("delete", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := NewQueryBuilder(planpb.Query_INSERT, newTestCompiler(t, true), false, true)
 		bindCtx := NewBindContext(builder, nil)
 		builder.irregularMaintTableDef = tableDef
 		builder.irregularMaintDeleteStep = 0
@@ -988,7 +980,7 @@ func TestIrregularIVFMaintenancePropagatesInvalidParams(t *testing.T) {
 }
 
 func TestAlterCopySkipsClonedAndNewPluginIndexInsertMaintenance(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.SetContext(context.WithValue(context.Background(), defines.AlterCopyOpt{}, &planpb.AlterCopyOpt{
 		TargetTableName:  "copy_t",
 		SkipIndexesCopy:  map[string]bool{"cloned_ft": true},

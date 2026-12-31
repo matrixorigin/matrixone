@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,11 +32,9 @@ func TestExplainAnalyzeCarriesRoleRule(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		admin, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		admin := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer admin.Close()
 
 		const (
@@ -54,30 +53,28 @@ func TestExplainAnalyzeCarriesRoleRule(t *testing.T) {
 			"drop database if exists "+dbName,
 			"drop database if exists "+remapDB,
 		)
-		execSQLRequire(t, ctx, admin, "create database "+dbName)
-		execSQLRequire(t, ctx, admin, "create table "+target+" (id int)")
-		execSQLRequire(t, ctx, admin, "create table "+source+" (id int)")
+		testutils.RequireExec(t, ctx, admin, "create database "+dbName)
+		testutils.RequireExec(t, ctx, admin, "create table "+target+" (id int)")
+		testutils.RequireExec(t, ctx, admin, "create table "+source+" (id int)")
 		// The target is empty. The rule supplies one synthetic row from a table
 		// the role also has permission to read.
-		execSQLRequire(t, ctx, admin, "insert into "+source+" values (42)")
+		testutils.RequireExec(t, ctx, admin, "insert into "+source+" values (42)")
 		var baseRows int
 		require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from "+target).Scan(&baseRows))
 		require.Zero(t, baseRows)
 
-		execSQLRequire(t, ctx, admin, "create role "+role)
-		execSQLRequire(t, ctx, admin, "alter role "+role+
+		testutils.RequireExec(t, ctx, admin, "create role "+role)
+		testutils.RequireExec(t, ctx, admin, "alter role "+role+
 			" add rule \"select id from "+source+"\" on table "+target)
-		execSQLRequire(t, ctx, admin, "create user "+user+" identified by '"+password+"' default role "+role)
-		execSQLRequire(t, ctx, admin, "grant connect on account * to "+role)
-		execSQLRequire(t, ctx, admin, "grant select on table "+target+" to "+role)
-		execSQLRequire(t, ctx, admin, "grant select on table "+source+" to "+role)
+		testutils.RequireExec(t, ctx, admin, "create user "+user+" identified by '"+password+"' default role "+role)
+		testutils.RequireExec(t, ctx, admin, "grant connect on account * to "+role)
+		testutils.RequireExec(t, ctx, admin, "grant select on table "+target+" to "+role)
+		testutils.RequireExec(t, ctx, admin, "grant select on table "+source+" to "+role)
 
-		client, err := sql.Open("mysql", fmt.Sprintf(
+		client := testutils.OpenMySQL(t, fmt.Sprintf(
 			"sys#%s#%s:%s@tcp(127.0.0.1:%d)/", user, role, password, port))
-		require.NoError(t, err)
 		defer client.Close()
-		conn, err := client.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, client)
 		defer conn.Close()
 
 		// Both statements go through the same connection with no parameters,
@@ -102,26 +99,23 @@ func TestExplainAnalyzeCarriesRoleRule(t *testing.T) {
 				return conn.QueryContext(ctx, statement)
 			})
 		}
-		_, err = conn.ExecContext(ctx, "set enable_remap_hint = 1")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "set enable_remap_hint = 1")
 		require.Equal(t, []string{"42"}, queryColumn(query))
 
 		plan := strings.Join(queryColumn("explain analyze "+query), "\n")
 		require.Contains(t, plan, "Table Scan on "+source)
 		require.Contains(t, plan, "Result: outputRows=1")
 
-		execSQLRequire(t, ctx, admin, "create database "+remapDB)
-		execSQLRequire(t, ctx, admin, "create table "+remapDB+".target (id int)")
-		execSQLRequire(t, ctx, admin, "create table "+remapDB+".authorized_source (id int)")
-		execSQLRequire(t, ctx, admin, "insert into "+remapDB+".target values (1), (2)")
-		execSQLRequire(t, ctx, admin, "insert into "+remapDB+".authorized_source values (43)")
-		execSQLRequire(t, ctx, admin, "grant select on table "+remapDB+".target to "+role)
-		execSQLRequire(t, ctx, admin, "grant select on table "+remapDB+".authorized_source to "+role)
+		testutils.RequireExec(t, ctx, admin, "create database "+remapDB)
+		testutils.RequireExec(t, ctx, admin, "create table "+remapDB+".target (id int)")
+		testutils.RequireExec(t, ctx, admin, "create table "+remapDB+".authorized_source (id int)")
+		testutils.RequireExec(t, ctx, admin, "insert into "+remapDB+".target values (1), (2)")
+		testutils.RequireExec(t, ctx, admin, "insert into "+remapDB+".authorized_source values (43)")
+		testutils.RequireExec(t, ctx, admin, "grant select on table "+remapDB+".target to "+role)
+		testutils.RequireExec(t, ctx, admin, "grant select on table "+remapDB+".authorized_source to "+role)
 
-		_, err = conn.ExecContext(ctx, "use "+dbName)
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, fmt.Sprintf(`set remap_rewrites = '{"remapdb":{"%s":"%s"}}'`, dbName, remapDB))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "use "+dbName)
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`set remap_rewrites = '{"remapdb":{"%s":"%s"}}'`, dbName, remapDB))
 		const remappedQuery = "select id from target"
 		require.Equal(t, []string{"43"}, queryColumn(remappedQuery))
 
@@ -134,11 +128,11 @@ func TestExplainAnalyzeCarriesRoleRule(t *testing.T) {
 
 		const filtered = remapDB + ".filtered"
 		const filteredQuery = "select id from " + filtered
-		execSQLRequire(t, ctx, admin, "create table "+filtered+" (id int, tenant int)")
-		execSQLRequire(t, ctx, admin, "insert into "+filtered+" values (7, 1), (8, 2)")
-		execSQLRequire(t, ctx, admin, "alter role "+role+
+		testutils.RequireExec(t, ctx, admin, "create table "+filtered+" (id int, tenant int)")
+		testutils.RequireExec(t, ctx, admin, "insert into "+filtered+" values (7, 1), (8, 2)")
+		testutils.RequireExec(t, ctx, admin, "alter role "+role+
 			" add rule \"select id from "+filtered+" where tenant = 1\" on table "+filtered)
-		execSQLRequire(t, ctx, admin, "grant select on table "+filtered+" to "+role)
+		testutils.RequireExec(t, ctx, admin, "grant select on table "+filtered+" to "+role)
 
 		assertPlanStats := func(lines []string, count int) {
 			t.Helper()
@@ -159,22 +153,20 @@ func TestExplainAnalyzeCarriesRoleRule(t *testing.T) {
 			}
 		}
 		assertAuthorizedStats()
-		execSQLRequire(t, ctx, admin, "insert into "+filtered+" values (9, 2)")
+		testutils.RequireExec(t, ctx, admin, "insert into "+filtered+" values (9, 2)")
 		assertAuthorizedStats()
 
-		execSQLRequire(t, ctx, admin, "insert into "+filtered+" values (10, 1)")
+		testutils.RequireExec(t, ctx, admin, "insert into "+filtered+" values (10, 1)")
 		for _, prefix := range []string{"explain analyze ", "explain phyplan analyze "} {
 			func() {
-				stmt, err := conn.PrepareContext(ctx, prefix+filteredQuery)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, prefix+filteredQuery)
 				defer stmt.Close()
 				// Reuse the handle while the execution-time limit changes.
 				for _, tc := range []struct {
 					limit string
 					rows  int
 				}{{"default", 2}, {"1", 1}, {"0", 0}, {"default", 2}} {
-					_, err := conn.ExecContext(ctx, "set sql_select_limit = "+tc.limit)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "set sql_select_limit = "+tc.limit)
 					require.Len(t, queryColumn(filteredQuery), tc.rows)
 					assertPlanStats(readColumn(func() (*sql.Rows, error) {
 						return stmt.QueryContext(ctx)

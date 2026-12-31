@@ -97,8 +97,7 @@ func runJSONNumericAgg(
 	distinct bool,
 ) (float64, bool) {
 	t.Helper()
-	bound, err := GetFunctionByName(proc.Ctx, name, []types.Type{types.T_json.ToType()})
-	require.NoError(t, err)
+	bound := mustResolveFunction(t, proc.Ctx, name, []types.Type{types.T_json.ToType()})
 	targetTypes, shouldCast := bound.ShouldDoImplicitTypeCast()
 	require.True(t, shouldCast)
 	require.Equal(t, []types.Type{types.T_float64.ToType()}, targetTypes)
@@ -175,8 +174,7 @@ func TestJSONNumericAggExecUsesExistingCastDomain(t *testing.T) {
 
 	for _, expectation := range jsonNumericAggExpectations {
 		t.Run(expectation.name+"/partial-round-trip", func(t *testing.T) {
-			bound, err := GetFunctionByName(proc.Ctx, expectation.name, []types.Type{types.T_json.ToType()})
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, proc.Ctx, expectation.name, []types.Type{types.T_json.ToType()})
 			targetTypes, shouldCast := bound.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 
@@ -258,8 +256,7 @@ func TestJSONNumericAggExecDistinctAndGrouped(t *testing.T) {
 	groupIDs := []uint64{1, 1, 2, 2, 2, 2}
 	for _, expectation := range jsonNumericAggExpectations {
 		t.Run(expectation.name+"/two-groups", func(t *testing.T) {
-			bound, err := GetFunctionByName(proc.Ctx, expectation.name, []types.Type{types.T_json.ToType()})
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, proc.Ctx, expectation.name, []types.Type{types.T_json.ToType()})
 			targetTypes, shouldCast := bound.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			values, err := castJSONNumericAggInput(t, proc, groupTexts, groupNulls)

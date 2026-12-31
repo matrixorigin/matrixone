@@ -35,8 +35,7 @@ func TestTableFeatures(t *testing.T) {
 	runSQLIntegration(
 		t,
 		func(c embed.Cluster) {
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 
 			db := testutils.GetDatabaseName(t)
 			defer cleanupSQLIntegration(t, cn, "drop database if exists "+db)

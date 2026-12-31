@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,11 +33,9 @@ func TestNullableExistsMarkKeepsHashEqualityAndBooleanResults(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 
 		const database = "nullable_exists_mark"
@@ -46,22 +45,22 @@ func TestNullableExistsMarkKeepsHashEqualityAndBooleanResults(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+database)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+database)
-		execSQLRequire(t, ctx, db, "use "+database)
-		execSQLRequire(t, ctx, db, "create table probe (id int)")
-		execSQLRequire(t, ctx, db, "create table build_a (id int)")
-		execSQLRequire(t, ctx, db, "create table build_b (id int)")
-		execSQLRequire(t, ctx, db, "create table invalid_hll (payload varchar(20))")
-		execSQLRequire(t, ctx, db, "create table char_dnf_probe (id int primary key, shipmode char(10), shipinstruct char(25))")
-		execSQLRequire(t, ctx, db, "create table char_dnf_build (id int primary key, kind int)")
-		execSQLRequire(t, ctx, db, "insert into probe values (null), (1), (2), (3)")
-		execSQLRequire(t, ctx, db, "insert into build_a values (null), (2)")
-		execSQLRequire(t, ctx, db, "insert into build_b values (null), (3)")
-		execSQLRequire(t, ctx, db, "insert into invalid_hll values ('bad')")
-		execSQLRequire(t, ctx, db, `insert into char_dnf_probe values
+		testutils.RequireExec(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "use "+database)
+		testutils.RequireExec(t, ctx, db, "create table probe (id int)")
+		testutils.RequireExec(t, ctx, db, "create table build_a (id int)")
+		testutils.RequireExec(t, ctx, db, "create table build_b (id int)")
+		testutils.RequireExec(t, ctx, db, "create table invalid_hll (payload varchar(20))")
+		testutils.RequireExec(t, ctx, db, "create table char_dnf_probe (id int primary key, shipmode char(10), shipinstruct char(25))")
+		testutils.RequireExec(t, ctx, db, "create table char_dnf_build (id int primary key, kind int)")
+		testutils.RequireExec(t, ctx, db, "insert into probe values (null), (1), (2), (3)")
+		testutils.RequireExec(t, ctx, db, "insert into build_a values (null), (2)")
+		testutils.RequireExec(t, ctx, db, "insert into build_b values (null), (3)")
+		testutils.RequireExec(t, ctx, db, "insert into invalid_hll values ('bad')")
+		testutils.RequireExec(t, ctx, db, `insert into char_dnf_probe values
 			(1, 'AIR', 'DELIVER IN PERSON'), (2, 'AIR REG', 'DELIVER IN PERSON'),
 			(3, 'SHIP', 'DELIVER IN PERSON'), (4, 'AIR', 'OTHER')`)
-		execSQLRequire(t, ctx, db, "insert into char_dnf_build values (1, 1), (2, 2), (3, 3), (4, 1)")
+		testutils.RequireExec(t, ctx, db, "insert into char_dnf_build values (1, 1), (2, 2), (3, 3), (4, 1)")
 
 		const query = `select p.id,
 			exists(select 1 from build_a a where a.id = p.id) as in_a,

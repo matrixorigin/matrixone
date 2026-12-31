@@ -138,28 +138,23 @@ func TestUpdateIgnoreRepeatedPhysicalTargetUniqueArbitration(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		dbName := testutils.GetDatabaseName(t)
 		exec(fmt.Sprintf("create database `%s`", dbName))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
-			_, cleanupErr := db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
-			require.NoError(t, cleanupErr)
+			testutils.RequireExec(t, cleanupCtx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
 		exec(fmt.Sprintf("use `%s`", dbName))
 
@@ -571,9 +566,7 @@ func TestUpdateIgnoreRepeatedPhysicalTargetUniqueArbitration(t *testing.T) {
 		t.Run("prepared statement retry keeps arbitration", func(t *testing.T) {
 			c := newConn(t)
 			c.resetTable("t", intTable, "(1,10,100),(2,20,200)")
-			stmt, err := conn.PrepareContext(c.ctx,
-				"update ignore t x join t y on x.id=1 and y.id=2 set x.k=?,y.k=?")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, c.ctx, conn, "update ignore t x join t y on x.id=1 and y.id=2 set x.k=?,y.k=?")
 			defer stmt.Close()
 			for range 3 {
 				c.exec("update t set k=10,v=100 where id=1")

@@ -22,8 +22,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,10 +59,8 @@ func TestSingletonLiteralValuesProductPublicPlan(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			target, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.target)
-			require.NoError(t, err)
-			control, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.control)
-			require.NoError(t, err)
+			target := mustPlanSQL(t, tc.target)
+			control := mustPlanSQL(t, tc.control)
 
 			nodes := reachableLiteralValuesNodes(target.GetQuery())
 			for _, node := range nodes {
@@ -82,10 +78,7 @@ func TestSingletonLiteralValuesProductPublicPlan(t *testing.T) {
 }
 
 func TestSingletonLiteralValuesProductPublicNegativeControls(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"multiple rows", "select n_nationkey, s.v from nation cross join (values row(7), row(8)) as s(v)"},
 		{"outer join", "select n_nationkey, s.v from nation left join (values row(7)) as s(v) on true"},
 		{"join predicate", "select n_nationkey, s.v from nation join (values row(7)) as s(v) on n_nationkey=s.v"},
@@ -101,8 +94,7 @@ func TestSingletonLiteralValuesProductPublicNegativeControls(t *testing.T) {
 		{"dml consumer", "insert into nation(n_nationkey,n_name,n_regionkey,n_comment) select n_nationkey,n_name,s.v,n_comment from nation cross join (values row(7)) as s(v)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			found := false
 			for _, node := range reachableLiteralValuesNodes(p.GetQuery()) {
 				found = found || node.NodeType == plan.Node_JOIN
@@ -115,10 +107,8 @@ func TestSingletonLiteralValuesProductPublicNegativeControls(t *testing.T) {
 func TestSingletonLiteralValuesProductPreparedParameterFailsClosed(t *testing.T) {
 	for _, value := range []any{int64(7), int64(8), nil} {
 		t.Run(fmt.Sprint(value), func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select n_nationkey, s.v from nation cross join (values row(?)) as s(v)", 1)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			stmt := mustParseStmt(t, context.Background(), "select n_nationkey, s.v from nation cross join (values row(?)) as s(v)")
 			defer stmt.Free()
 			integer := types.T_int64.ToType()
 			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt,
@@ -183,8 +173,7 @@ func TestSingletonLiteralValuesProductPreservesPartitionTopNWithTies(t *testing.
 				       %s() over (partition by o_custkey order by o_orderkey) as rn
 				from orders cross join (values row(7)) as s(v)
 			) ranked where rn <= 1`, tc.function)
-			result, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
-			require.NoError(t, err)
+			result := mustPlanSQL(t, sql)
 			nodes := reachableLiteralValuesNodes(result.GetQuery())
 			var partition *plan.Node
 			for _, node := range nodes {
@@ -209,13 +198,9 @@ func TestSingletonLiteralValuesProductPreservesResultColumnMetadata(t *testing.T
 	// physical table name, and the control plan keeps the same projection
 	// without triggering the rewrite, so equal rows alone would not settle
 	// the comparison - only the published column metadata does.
-	target, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		`select z.n_nationkey, s.v from nation z cross join (values row(7)) as s(v)`)
-	require.NoError(t, err)
+	target := mustPlanSQL(t, `select z.n_nationkey, s.v from nation z cross join (values row(7)) as s(v)`)
 
-	control, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		`select z.n_nationkey, 7 as v from nation z`)
-	require.NoError(t, err)
+	control := mustPlanSQL(t, `select z.n_nationkey, 7 as v from nation z`)
 
 	for _, node := range reachableLiteralValuesNodes(target.GetQuery()) {
 		require.NotEqual(t, plan.Node_JOIN, node.NodeType, target.GetQuery().String())

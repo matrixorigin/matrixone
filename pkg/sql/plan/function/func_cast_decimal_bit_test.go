@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -50,9 +51,8 @@ func decimalBitInput(src types.Type, raw []int64, nulls []bool) FunctionTestInpu
 }
 
 func TestDecimalBitCast(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
-		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
 		require.Zero(t, proc.Mp().OnHeapCurrNB())
 	})
@@ -97,8 +97,7 @@ func TestDecimalBitCast(t *testing.T) {
 }
 
 func TestDecimalBitWideBoundary(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
-	defer proc.Free()
+	proc := testutil.NewPlanProcess(t)
 	proc.SetStmtProfile(&process.StmtProfile{})
 	dst := types.New(types.T_bit, 64, 0)
 	for _, tc := range []struct {
@@ -137,8 +136,7 @@ func TestDecimalBitWideBoundary(t *testing.T) {
 }
 
 func TestDecimalBitConstantAndEmpty(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
-	defer proc.Free()
+	proc := testutil.NewPlanProcess(t)
 	dst := types.New(types.T_bit, 8, 0)
 	for _, typ := range []types.Type{types.New(types.T_decimal64, 18, 2), types.New(types.T_decimal128, 38, 2), types.New(types.T_decimal256, 65, 2)} {
 		t.Run(typ.Oid.OidString(), func(t *testing.T) {
@@ -178,8 +176,7 @@ func TestDecimalBitConstantAndEmpty(t *testing.T) {
 
 func decimalBitBatch(tb testing.TB, oid types.T, n int) *FunctionTestCase {
 	tb.Helper()
-	proc := newMemoryFunctionTestProcess(tb)
-	tb.Cleanup(proc.Free)
+	proc := testutil.NewPlanProcess(tb)
 	src, dst := oid.ToType(), types.New(types.T_bit, 64, 0)
 	src.Scale = 3
 	raw := make([]int64, n)

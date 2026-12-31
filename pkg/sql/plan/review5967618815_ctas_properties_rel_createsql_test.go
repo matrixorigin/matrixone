@@ -17,8 +17,6 @@ package plan
 import (
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -31,8 +29,7 @@ import (
 // the planner-produced rel_createsql could not be parsed back.
 func TestCTASPropertiesRelCreateSQLReparses(t *testing.T) {
 	sql := "CREATE TABLE cq PROPERTIES ('k'='va l''ue') AS SELECT 1 AS a"
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	create, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok, sql)
 
@@ -40,14 +37,13 @@ func TestCTASPropertiesRelCreateSQLReparses(t *testing.T) {
 	// canonical AST, which is the exact rel_createsql owner consumed by the
 	// catalog. The mock compiler context keeps GetRootSql empty so the
 	// canonical AST serialization path runs.
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	createSQL := createTableSQLForCatalog(ctx, create)
 	require.NotEmpty(t, createSQL)
 	require.Contains(t, createSQL, "properties", createSQL)
 	require.Contains(t, createSQL, "'k' = 'va l''ue'", createSQL)
 
-	reStmt, reErr := parsers.ParseOne(t.Context(), dialect.MYSQL, createSQL, 1)
-	require.NoError(t, reErr, createSQL)
+	reStmt := mustParseStmt(t, t.Context(), createSQL)
 
 	reCreate, ok := reStmt.(*tree.CreateTable)
 	require.True(t, ok, createSQL)
@@ -70,9 +66,8 @@ func TestCTASPropertiesRelCreateSQLReparses(t *testing.T) {
 // statement itself; PROPERTIES rides the tree like every other option.
 func TestCTASPropertiesPlanBuildStillSucceeds(t *testing.T) {
 	sql := "CREATE TABLE cq2 PROPERTIES ('k'='v') AS SELECT 1 AS a"
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err, sql)
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	stmt := mustParseStmt(t, t.Context(), sql)
+	p, err := BuildPlan(newTestCompiler(t, false), stmt, false, nil)
 	require.NoError(t, err, sql)
 	ddl := p.GetDdl()
 	require.NotNil(t, ddl, sql)

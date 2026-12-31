@@ -36,13 +36,12 @@ func TestTenantCatalogRegressions(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		rootDB := openIssue26095DB(t, ctx, fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/", port))
 		defer rootDB.Close()
 		tenantName := fmt.Sprintf("catalog_fixture_%d", time.Now().UnixNano())
-		execSQLRequire(t, ctx, rootDB, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, rootDB, fmt.Sprintf(
 			"create account `%s` admin_name 'admin' identified by '111'", tenantName))
 		defer cleanupIssue26095SQL(t, rootDB, fmt.Sprintf("drop account if exists `%s`", tenantName))
 		// These cases need a real ordinary tenant, but neither tests account
@@ -60,8 +59,7 @@ func runIssue26095ConcurrentDataBranchDeletion(t *testing.T, c embed.Cluster, te
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	cn, err := c.GetCNService(0)
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, c, 0)
 	port := cn.GetServiceConfig().CN.Frontend.Port
 	rootDB := openIssue26095DB(t, ctx, fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/", port))
 	defer rootDB.Close()
@@ -128,11 +126,11 @@ func runIssue26095ConcurrentDataBranchDeletion(t *testing.T, c embed.Cluster, te
 					fmt.Sprintf("drop database if exists `%s`", left),
 					fmt.Sprintf("drop database if exists `%s`", right),
 					fmt.Sprintf("drop database if exists `%s`", source))
-				execSQLRequire(t, ctx, account.db, fmt.Sprintf("create database `%s`", source))
-				execSQLRequire(t, ctx, account.db, fmt.Sprintf("create table `%s`.`t1` (id int primary key)", source))
-				execSQLRequire(t, ctx, account.db, fmt.Sprintf("create table `%s`.`t2` (id bigint primary key)", source))
-				execSQLRequire(t, ctx, account.db, fmt.Sprintf("data branch create database `%s` from `%s`", left, source))
-				execSQLRequire(t, ctx, account.db, fmt.Sprintf("data branch create database `%s` from `%s`", right, source))
+				testutils.RequireExec(t, ctx, account.db, fmt.Sprintf("create database `%s`", source))
+				testutils.RequireExec(t, ctx, account.db, fmt.Sprintf("create table `%s`.`t1` (id int primary key)", source))
+				testutils.RequireExec(t, ctx, account.db, fmt.Sprintf("create table `%s`.`t2` (id bigint primary key)", source))
+				testutils.RequireExec(t, ctx, account.db, fmt.Sprintf("data branch create database `%s` from `%s`", left, source))
+				testutils.RequireExec(t, ctx, account.db, fmt.Sprintf("data branch create database `%s` from `%s`", right, source))
 				waitIssue26095BranchTables(t, account.id, cn, left, "t1", "t2")
 				waitIssue26095BranchTables(t, account.id, cn, right, "t1", "t2")
 				tableIDs := append(
@@ -158,10 +156,9 @@ const issue26095SiblingBranches = 4
 
 func openIssue26095DB(t *testing.T, ctx context.Context, dsn string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("mysql", dsn)
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, dsn)
 	db.SetMaxOpenConns(8)
-	err = db.PingContext(ctx)
+	err := db.PingContext(ctx)
 	if err != nil {
 		_ = db.Close()
 	}
@@ -194,10 +191,10 @@ func createSiblingBranches(
 	accountID uint32,
 ) {
 	t.Helper()
-	execSQLRequire(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	execSQLRequire(t, ctx, db, fmt.Sprintf("create table `%s`.`root_t` (id int primary key)", dbName))
+	testutils.RequireExec(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
+	testutils.RequireExec(t, ctx, db, fmt.Sprintf("create table `%s`.`root_t` (id int primary key)", dbName))
 	for i := 0; i < issue26095SiblingBranches; i++ {
-		execSQLRequire(t, ctx, db, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 			"data branch create table `%s`.`b%d` from `%s`.`root_t`",
 			dbName, i, dbName,
 		))
@@ -300,8 +297,7 @@ func runConcurrentStatements(t *testing.T, ctx context.Context, db *sql.DB, stat
 	require.GreaterOrEqual(t, len(statements), 2)
 	connections := make([]*sql.Conn, len(statements))
 	for i := range connections {
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		connections[i] = conn
 		defer conn.Close()
 	}

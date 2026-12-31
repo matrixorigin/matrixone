@@ -76,7 +76,7 @@ func TestFormatKafkaTableOptionsForShowCreate(t *testing.T) {
 }
 
 func TestBuildCreateKafkaTable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	sqls := []string{
 		`create external table k1 (a int, b varchar(10)) engine = kafka with ('brokers'='h:9092', 'topic'='t1')`,
 		`create external table k2 (a int) engine = kafka with ('brokers'='h:9092', 'topic'='t', 'partition'='2', 'autocommit'='true', 'group'='g', 'format'='jsonl')`,
@@ -100,7 +100,7 @@ func TestBuildCreateKafkaTable(t *testing.T) {
 // catalog and drives SELECT-side recognition (KAFKA_TB dispatch + synthetic
 // columns) and the ALTER guard.
 func TestSelectAndAlterKafkaTable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mcc := mock.CurrentContext().(*MockCompilerContext)
 	env := sqlkafka.BuildCreateSQLEnvelope(sqlkafka.Config{
 		Brokers: "h:9092", Topic: "t", Group: "g", Format: sqlkafka.FormatCSV, Separator: ",",
@@ -137,9 +137,7 @@ func TestSelectAndAlterKafkaTable(t *testing.T) {
 	require.Len(t, root.ProjectList, 2, "SELECT * hides the synthetic columns")
 
 	// the synthetic columns are directly selectable and usable in WHERE
-	_, err = runOneStmt(mock, t,
-		`select __mo_message_id, __mo_message_key, a from kafka_t where __mo_read_start_id = 100 and __mo_read_size = 10`)
-	require.NoError(t, err)
+	mustPlan(t, mock, `select __mo_message_id, __mo_message_key, a from kafka_t where __mo_read_start_id = 100 and __mo_read_size = 10`)
 
 	// ALTER is cleanly rejected
 	runTestShouldError(mock, t, []string{`alter table kafka_t add column c int`})
@@ -156,7 +154,7 @@ func TestSelectAndAlterKafkaTable(t *testing.T) {
 // use one of the kafka synthetic names in a pre-existing ordinary table keeps
 // working (ColId scoping), mirroring the __mo_query compatibility rule.
 func TestPreexistingKafkaNameColumnsStayVisible(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mcc := mock.CurrentContext().(*MockCompilerContext)
 	mcc.tables["legacy_k"] = &TableDef{
 		TableType: catalog.SystemOrdinaryRel,
@@ -175,6 +173,5 @@ func TestPreexistingKafkaNameColumnsStayVisible(t *testing.T) {
 	q := p.GetQuery()
 	root := q.Nodes[q.Steps[len(q.Steps)-1]]
 	require.Len(t, root.ProjectList, 2, "a real same-named column stays visible in SELECT *")
-	_, err = runOneStmt(mock, t, `select __mo_message_id from legacy_k`)
-	require.NoError(t, err)
+	mustPlan(t, mock, `select __mo_message_id from legacy_k`)
 }

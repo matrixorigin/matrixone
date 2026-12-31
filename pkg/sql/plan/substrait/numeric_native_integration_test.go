@@ -27,6 +27,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/sql/compile/siriusbridge"
 	planbuilder "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,7 +47,7 @@ func TestExactEmbeddedTPCHNativePreparation(t *testing.T) {
 		require.NoError(t, runtime.Close(ctx))
 	})
 	require.NotZero(t, runtime.Capabilities()&MOExactDecimalV1Capability)
-	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := planbuilder.NewMockOptimizer(testutil.NewPlanProcess(t))
 	for number := 1; number <= 22; number++ {
 		t.Run(fmt.Sprintf("q%d", number), func(t *testing.T) {
 			bound := exactTPCHQuery(t, mock, number)

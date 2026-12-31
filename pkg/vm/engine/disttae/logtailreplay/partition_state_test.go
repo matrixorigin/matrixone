@@ -3210,3 +3210,40 @@ func newReplayObjectListBatch(tb testing.TB, pool *mpool.MPool, entry objectio.O
 	require.NoError(tb, err)
 	return encoded
 }
+
+func TestTruncatePreservesRetainedSnapshotCoverage(t *testing.T) {
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	ids := [2]uint64{1, 42}
+	state := NewPartitionState("", true, ids[1], false)
+	state.UpdateDuration(ts(3), types.MaxTs())
+	addObject(state, ts(4), types.TS{})
+	// A quiet partition can be the only source of uncheckpointed rows.
+	state.truncate(ids, ts(20))
+	require.Equal(t, ts(3), state.GetStart())
+	require.True(t, state.CanServe(ts(5)))
+	require.False(t, state.CanServe(ts(2)))
+
+	addObject(state, ts(7), ts(25))
+	addObject(state, ts(6), ts(23))
+	addObject(state, ts(8), ts(42))
+	state.truncate(ids, ts(32))
+	require.Equal(t, 2, state.dataObjectsNameIndex.Len())
+	require.False(t, state.CanServe(ts(25)))
+	require.True(t, state.CanServe(ts(26)))
+
+	id := objectio.NewObjectid()
+	tomb := objectio.ObjectEntry{
+		ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, true, false),
+		CreateTime:  ts(29), DeleteTime: ts(35),
+	}
+	state.tombstoneObjectsNameIndex.Set(tomb)
+	state.tombstoneObjectDTSIndex.Set(tomb)
+	state.truncate(ids, ts(40))
+	require.Zero(t, state.tombstoneObjectsNameIndex.Len())
+	require.Zero(t, state.tombstoneObjectDTSIndex.Len())
+	require.False(t, state.CanServe(ts(35)))
+	require.True(t, state.CanServe(ts(36)))
+	start := state.GetStart()
+	state.truncate(ids, ts(10))
+	require.Equal(t, start, state.GetStart())
+}

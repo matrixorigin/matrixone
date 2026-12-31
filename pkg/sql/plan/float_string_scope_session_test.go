@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -180,8 +179,7 @@ func TestLegacyFloatTableSessionWitnesses(t *testing.T) {
 			sensitive, err := AnalyzeTableDumpBindings(compiler, execution, nil)
 			require.NoError(t, err)
 			require.True(t, sensitive)
-			_, err = AnalyzeTableDumpBindings(compiler, execution, execution)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, execution, execution)
 			forged := proto.Clone(execution).(*planpb.TableDef)
 			require.NoError(t, planpb.VisitExprTree(tableDumpDDLColumn(t, forged, "h").Default.Expr, func(e *planpb.Expr) error {
 				if e.GetCol() != nil {
@@ -353,11 +351,9 @@ func testLegacyFloatAlteredSessionWitnesses(t *testing.T, part int) {
 			require.True(t, proto.Equal(before, source))
 
 			if fullProof {
-				_, err := AnalyzeTableDumpBindings(compiler, execution, nil)
-				require.NoError(t, err)
+				mustAnalyzeDumpBindings(t, compiler, execution, nil)
 			}
-			sensitive, err := AnalyzeTableDumpBindings(compiler, execution, execution)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, execution, execution)
 			require.True(t, sensitive)
 			require.Same(t, time.UTC, compiler.GetProcess().GetSessionInfo().TimeZone)
 			require.Equal(t, "en_US", compiler.GetProcess().GetSessionInfo().LCTimeNames)
@@ -769,8 +765,7 @@ func executeLegacyFloatScope(t *testing.T, compiler *MockCompilerContext, def *p
 	}
 	require.NotNil(t, expr)
 	proc := compiler.GetProcess()
-	exec, err := colexec.NewExpressionExecutor(proc, expr)
-	require.NoError(t, err)
+	exec := mustNewExecutor(t, proc, expr)
 	defer exec.Free()
 	bat := batch.NewWithSize(1)
 	defer bat.Clean(proc.Mp())

@@ -204,7 +204,7 @@ func TestProcessLoadLocalProtocolTermination(t *testing.T) {
 			t.Cleanup(cancel)
 			reader, writer := io.Pipe()
 			t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
-			ec := newTestExecCtx(ctx, gomock.NewController(t))
+			ec := &ExecCtx{reqCtx: ctx}
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Filepath: "test.csv"}}
 			if name == "already canceled" {
 				cancel()
@@ -294,7 +294,7 @@ func TestExecuteStatusStmtAbortsStalledLocalUpload(t *testing.T) {
 		t.Run(map[bool]string{false: "error", true: "panic"}[panicRunner], func(t *testing.T) {
 			ses, protocol, _ := newInterruptibleLoadLocal(t)
 			ctrl := gomock.NewController(t)
-			ec := newTestExecCtx(context.Background(), ctrl)
+			ec := &ExecCtx{reqCtx: context.Background()}
 			ec.proc = testutil.NewProc(t)
 			ec.stmt = &tree.Load{Local: true, Param: &tree.ExternParam{ExParamConst: tree.ExParamConst{Filepath: "test.csv"}}}
 			failure := errors.New("runner failed")
@@ -359,7 +359,7 @@ func TestUploadAbortsStalledClientOnStorageFailure(t *testing.T) {
 			pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 			pu.FileService = fs
 			setPu(service, pu)
-			ec := newTestExecCtx(context.Background(), gomock.NewController(t))
+			ec := &ExecCtx{reqCtx: context.Background()}
 			done := make(chan any, 1)
 			go func() {
 				defer func() {
@@ -394,7 +394,7 @@ func TestProcessLoadLocalDrainAfterCancel(t *testing.T) {
 			t.Cleanup(cancel)
 			reader, writer := io.Pipe()
 			t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
-			ec := newTestExecCtx(ctx, gomock.NewController(t))
+			ec := &ExecCtx{reqCtx: ctx}
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Filepath: "test.csv"}}
 			done := make(chan error, 1)
 			go func() {
@@ -455,8 +455,8 @@ func TestProcessLoadLocalDrainAfterCancel(t *testing.T) {
 func TestProcessLoadLocalDrainsOrdinaryErrorToEOF(t *testing.T) {
 	ses, protocol, client := newInterruptibleLoadLocal(t)
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ec := newTestExecCtx(ctx, ctrl)
+
+	ec := &ExecCtx{reqCtx: ctx}
 	ec.proc = testutil.NewProc(t)
 	expected := moerr.NewLockTableBindChangedNoCtx()
 	op := newTestTxnOp()
@@ -535,8 +535,8 @@ func TestProcessLoadLocalDrainsOrdinaryErrorToEOF(t *testing.T) {
 func TestProcessLoadLocalDrainsOrdinaryPipeErrorToEOF(t *testing.T) {
 	ses, protocol, client := newInterruptibleLoadLocal(t)
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ec := newTestExecCtx(ctx, ctrl)
+
+	ec := &ExecCtx{reqCtx: ctx}
 	ec.proc = testutil.NewProc(t)
 	op := newTestTxnOp()
 	op.checkLockTableBinds = func(context.Context) error { return nil }
@@ -610,7 +610,7 @@ func TestProcessLoadLocalDrainsOrdinaryPipeErrorToEOF(t *testing.T) {
 func TestExecuteStatusStmtDrainsFiniteLocalUpload(t *testing.T) {
 	ses, protocol, client := newInterruptibleLoadLocal(t)
 	ctrl := gomock.NewController(t)
-	ec := newTestExecCtx(context.Background(), ctrl)
+	ec := &ExecCtx{reqCtx: context.Background()}
 	ec.proc = testutil.NewProc(t)
 	ec.stmt = &tree.Load{Local: true, Param: &tree.ExternParam{ExParamConst: tree.ExParamConst{Filepath: "test.csv"}}}
 	failure := errors.New("runner failed")
@@ -690,8 +690,8 @@ func TestProductionMysqlRrWrDrainsFiniteUpload(t *testing.T) {
 	require.True(t, ok, "production MysqlRrWr chain must expose the drain contract")
 
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	ec := newTestExecCtx(ctx, ctrl)
+
+	ec := &ExecCtx{reqCtx: ctx}
 	drained := make(chan bool, 1)
 	go func() { drained <- drainLoadLocalUpload(ses, ec, drainer) }()
 	// Finite client: one data packet, then the empty protocol EOF packet.
@@ -741,8 +741,8 @@ func TestDrainAbsoluteDeadlineBoundsMidPacketTrickle(t *testing.T) {
 		require.True(t, allocator.CheckBalance(), "connection/upload buffers must be released")
 	})
 	ses := &Session{feSessionImpl: feSessionImpl{respr: NewMysqlResp(&MysqlProtocolImpl{tcpConn: conn})}}
-	ctrl := gomock.NewController(t)
-	ec := newTestExecCtx(context.Background(), ctrl)
+
+	ec := &ExecCtx{reqCtx: context.Background()}
 	quit := make(chan struct{})
 	go func() {
 		// Header announces a 512-byte payload, then trickle a byte at a time
@@ -842,7 +842,7 @@ func TestProcessLoadLocalJoinsWatcherBeforeDrainInterrupt(t *testing.T) {
 	t.Cleanup(releaseInterruptGate)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	ec := newTestExecCtx(ctx, gomock.NewController(t))
+	ec := &ExecCtx{reqCtx: ctx}
 	param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Filepath: "test.csv"}}
 	reader, writer := io.Pipe()
 	t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
@@ -1082,7 +1082,7 @@ func TestProcessLoadLocalBrokenFrameCancelRetiresConn(t *testing.T) {
 			t.Cleanup(releaseInterruptGate)
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
-			ec := newTestExecCtx(ctx, gomock.NewController(t))
+			ec := &ExecCtx{reqCtx: ctx}
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Filepath: "test.csv"}}
 			reader, writer := io.Pipe()
 			t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
@@ -1178,7 +1178,7 @@ func TestDrainRefusesBrokenFrameThroughProductionChain(t *testing.T) {
 			})
 			protocol := &MysqlProtocolImpl{tcpConn: conn}
 			ses := &Session{feSessionImpl: feSessionImpl{respr: NewMysqlResp(protocol)}}
-			ec := newTestExecCtx(context.Background(), gomock.NewController(t))
+			ec := &ExecCtx{reqCtx: context.Background()}
 
 			// Offer only a frame prefix; the read consumes it and dies on the
 			// per-read timeout with the frame unfinished, like a cancellation
@@ -1311,7 +1311,7 @@ func TestProcessLoadLocalDataPlusErrorCancelRetiresConn(t *testing.T) {
 			protocol.ioses.UseConn(scripted)
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
-			ec := newTestExecCtx(ctx, gomock.NewController(t))
+			ec := &ExecCtx{reqCtx: ctx}
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Filepath: "test.csv"}}
 			reader, writer := io.Pipe()
 			t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
@@ -1427,7 +1427,7 @@ func TestProcessLoadLocalResumesInterruptedFrame(t *testing.T) {
 			t.Cleanup(cancel)
 			reader, writer := io.Pipe()
 			t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
-			ec := newTestExecCtx(ctx, gomock.NewController(t))
+			ec := &ExecCtx{reqCtx: ctx}
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Filepath: "test.csv"}}
 			done := make(chan error, 1)
 			exited := make(chan struct{})

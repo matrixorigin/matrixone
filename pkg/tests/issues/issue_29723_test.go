@@ -35,27 +35,24 @@ func TestIssue29723MediumIntSemantics(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		defer func() { require.NoError(t, db.Close()) }()
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		require.NoError(t, db.PingContext(ctx))
-		_, err = db.ExecContext(ctx, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
 
 		dbName := testutils.GetDatabaseName(t)
-		execSQLRequire(t, ctx, db, "CREATE DATABASE `"+dbName+"`")
+		testutils.RequireExec(t, ctx, db, "CREATE DATABASE `"+dbName+"`")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "DROP DATABASE IF EXISTS `"+dbName+"`")
 		}()
 		table := "`" + dbName + "`.types_x"
-		execSQLRequire(t, ctx, db, "CREATE TABLE "+table+" (m MEDIUMINT, mu MEDIUMINT UNSIGNED, m3 INT3, m3u INT3 UNSIGNED, display_int INT(24))")
+		testutils.RequireExec(t, ctx, db, "CREATE TABLE "+table+" (m MEDIUMINT, mu MEDIUMINT UNSIGNED, m3 INT3, m3u INT3 UNSIGNED, display_int INT(24))")
 
 		var tableName, createSQL string
 		require.NoError(t, db.QueryRowContext(ctx, "SHOW CREATE TABLE "+table).Scan(&tableName, &createSQL))
@@ -66,30 +63,30 @@ func TestIssue29723MediumIntSemantics(t *testing.T) {
 		require.Contains(t, lowerCreate, "`m3u` mediumint unsigned")
 
 		defaultsTable := "`" + dbName + "`.mediumint_defaults"
-		execSQLRequire(t, ctx, db, "CREATE TABLE "+defaultsTable+
+		testutils.RequireExec(t, ctx, db, "CREATE TABLE "+defaultsTable+
 			" (m MEDIUMINT DEFAULT 8388607, mu MEDIUMINT UNSIGNED DEFAULT 16777215)")
-		execSQLRequire(t, ctx, db, "INSERT INTO "+defaultsTable+" () VALUES ()")
+		testutils.RequireExec(t, ctx, db, "INSERT INTO "+defaultsTable+" () VALUES ()")
 		var defaultSigned, defaultUnsigned int64
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT m, mu FROM "+defaultsTable).
 			Scan(&defaultSigned, &defaultUnsigned))
 		require.Equal(t, int64(8388607), defaultSigned)
 		require.Equal(t, int64(16777215), defaultUnsigned)
-		_, err = db.ExecContext(ctx, "CREATE TABLE `"+dbName+"`.invalid_mediumint_default (m MEDIUMINT DEFAULT 8388608)")
+		_, err := db.ExecContext(ctx, "CREATE TABLE `"+dbName+"`.invalid_mediumint_default (m MEDIUMINT DEFAULT 8388608)")
 		require.Error(t, err, "out-of-range MEDIUMINT defaults must be rejected")
 
 		generatedTable := "`" + dbName + "`.mediumint_generated"
-		execSQLRequire(t, ctx, db, "CREATE TABLE "+generatedTable+
+		testutils.RequireExec(t, ctx, db, "CREATE TABLE "+generatedTable+
 			" (source INT, m MEDIUMINT GENERATED ALWAYS AS (source) STORED)")
-		execSQLRequire(t, ctx, db, "INSERT INTO "+generatedTable+" (source) VALUES (8388607)")
+		testutils.RequireExec(t, ctx, db, "INSERT INTO "+generatedTable+" (source) VALUES (8388607)")
 		_, err = db.ExecContext(ctx, "INSERT INTO "+generatedTable+" (source) VALUES (8388608)")
 		require.Error(t, err, "stored generated MEDIUMINT values must enforce the declared domain")
 
 		loadTable := "`" + dbName + "`.load_parallel"
-		execSQLRequire(t, ctx, db, "CREATE TABLE "+loadTable+" (m MEDIUMINT)")
+		testutils.RequireExec(t, ctx, db, "CREATE TABLE "+loadTable+" (m MEDIUMINT)")
 		csvPath := filepath.Join(t.TempDir(), "mediumint.csv")
 		require.NoError(t, os.WriteFile(csvPath, []byte("8388607\n"), 0o600))
 		loadSQL := fmt.Sprintf("LOAD DATA INFILE '%s' INTO TABLE %s FIELDS TERMINATED BY ',' PARALLEL 'true'", csvPath, loadTable)
-		execSQLRequire(t, ctx, db, loadSQL)
+		testutils.RequireExec(t, ctx, db, loadSQL)
 		var loadedValue int64
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT m FROM "+loadTable).Scan(&loadedValue))
 		require.Equal(t, int64(8388607), loadedValue)
@@ -100,7 +97,7 @@ func TestIssue29723MediumIntSemantics(t *testing.T) {
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM "+loadTable).Scan(&loadedRows))
 		require.Equal(t, int64(1), loadedRows, "failed parallel CSV LOAD must not commit an out-of-range row")
 
-		execSQLRequire(t, ctx, db, "INSERT INTO "+table+" VALUES (-8388608, 0, -8388608, 0, 2147483647), (8388607, 16777215, 8388607, 16777215, -2147483648)")
+		testutils.RequireExec(t, ctx, db, "INSERT INTO "+table+" VALUES (-8388608, 0, -8388608, 0, 2147483647), (8388607, 16777215, 8388607, 16777215, -2147483648)")
 		var signedMin, signedMax, unsignedMax int64
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT min(m), max(m), max(mu) FROM "+table).Scan(&signedMin, &signedMax, &unsignedMax))
 		require.Equal(t, int64(-8388608), signedMin)
@@ -116,8 +113,7 @@ func TestIssue29723MediumIntSemantics(t *testing.T) {
 			require.Error(t, err, statement)
 		}
 
-		prepared, err := db.PrepareContext(ctx, "INSERT INTO "+table+" (m) VALUES (?)")
-		require.NoError(t, err)
+		prepared := testutils.RequirePrepare(t, ctx, db, "INSERT INTO "+table+" (m) VALUES (?)")
 		defer func() { require.NoError(t, prepared.Close()) }()
 		_, err = prepared.ExecContext(ctx, int64(8388607))
 		require.NoError(t, err, "prepared statement must accept MEDIUMINT maximum")
@@ -125,8 +121,8 @@ func TestIssue29723MediumIntSemantics(t *testing.T) {
 		require.Error(t, err, "prepared statement must reject signed MEDIUMINT overflow")
 		require.NoError(t, prepared.Close())
 
-		execSQLRequire(t, ctx, db, "CREATE TABLE `"+dbName+"`.source_int (v INT)")
-		execSQLRequire(t, ctx, db, "INSERT INTO `"+dbName+"`.source_int VALUES (8388608)")
+		testutils.RequireExec(t, ctx, db, "CREATE TABLE `"+dbName+"`.source_int (v INT)")
+		testutils.RequireExec(t, ctx, db, "INSERT INTO `"+dbName+"`.source_int VALUES (8388608)")
 		_, err = db.ExecContext(ctx, "ALTER TABLE `"+dbName+"`.source_int MODIFY COLUMN v MEDIUMINT")
 		require.Error(t, err, "narrowing ALTER must reject a legacy INT value outside MEDIUMINT bounds")
 		var sourceValue int64
@@ -143,9 +139,9 @@ WHERE table_schema = ? AND table_name = 'source_int' AND column_name = 'v'`, str
 		require.Error(t, err, "UPDATE must enforce the target MEDIUMINT domain")
 
 		autoTable := "`" + dbName + "`.auto_mediumint"
-		execSQLRequire(t, ctx, db, "CREATE TABLE "+autoTable+" (id MEDIUMINT NOT NULL AUTO_INCREMENT PRIMARY KEY)")
-		execSQLRequire(t, ctx, db, "ALTER TABLE "+autoTable+" AUTO_INCREMENT=8388607")
-		execSQLRequire(t, ctx, db, "INSERT INTO "+autoTable+" VALUES ()")
+		testutils.RequireExec(t, ctx, db, "CREATE TABLE "+autoTable+" (id MEDIUMINT NOT NULL AUTO_INCREMENT PRIMARY KEY)")
+		testutils.RequireExec(t, ctx, db, "ALTER TABLE "+autoTable+" AUTO_INCREMENT=8388607")
+		testutils.RequireExec(t, ctx, db, "INSERT INTO "+autoTable+" VALUES ()")
 		var autoID int64
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT id FROM "+autoTable).Scan(&autoID))
 		require.Equal(t, int64(8388607), autoID)
@@ -209,11 +205,9 @@ ORDER BY ordinal_position`, strings.ToLower(dbName))
 		cancel()
 		postRestartCtx, postRestartCancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer postRestartCancel()
-		cn, err = cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn = testutils.RequireCN(t, cluster, 0)
 		port = cn.GetServiceConfig().CN.Frontend.Port
-		db, err = sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		db = testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		require.NoError(t, db.PingContext(postRestartCtx))
@@ -233,17 +227,15 @@ func TestIssue29723MediumIntAdjacentContracts(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		defer func() { require.NoError(t, db.Close()) }()
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		require.NoError(t, db.PingContext(ctx))
 
 		dbName := testutils.GetDatabaseName(t)
-		execSQLRequire(t, ctx, db, "CREATE DATABASE `"+dbName+"`")
+		testutils.RequireExec(t, ctx, db, "CREATE DATABASE `"+dbName+"`")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
@@ -252,10 +244,10 @@ func TestIssue29723MediumIntAdjacentContracts(t *testing.T) {
 
 		medium := "`" + dbName + "`.medium_source"
 		integer := "`" + dbName + "`.integer_source"
-		execSQLRequire(t, ctx, db, "CREATE TABLE "+medium+" (v MEDIUMINT)")
-		execSQLRequire(t, ctx, db, "INSERT INTO "+medium+" VALUES (-8388608), (8388607)")
-		execSQLRequire(t, ctx, db, "CREATE TABLE "+integer+" (v INT)")
-		execSQLRequire(t, ctx, db, "INSERT INTO "+integer+" VALUES (8388608)")
+		testutils.RequireExec(t, ctx, db, "CREATE TABLE "+medium+" (v MEDIUMINT)")
+		testutils.RequireExec(t, ctx, db, "INSERT INTO "+medium+" VALUES (-8388608), (8388607)")
+		testutils.RequireExec(t, ctx, db, "CREATE TABLE "+integer+" (v INT)")
+		testutils.RequireExec(t, ctx, db, "INSERT INTO "+integer+" VALUES (8388608)")
 
 		t.Run("comparison operands are not assignment bounds", func(t *testing.T) {
 			var count int64
@@ -281,7 +273,7 @@ func TestIssue29723MediumIntAdjacentContracts(t *testing.T) {
 				{name: "non-strict", sql: "SET SESSION sql_mode=''"},
 			} {
 				t.Run(mode.name, func(t *testing.T) {
-					execSQLRequire(t, ctx, db, mode.sql)
+					testutils.RequireExec(t, ctx, db, mode.sql)
 					var actualMode string
 					require.NoError(t, db.QueryRowContext(ctx, "SELECT @@session.sql_mode").Scan(&actualMode))
 					t.Logf("sql_mode=%q", actualMode)
@@ -309,7 +301,7 @@ func TestIssue29723MediumIntAdjacentContracts(t *testing.T) {
 					}
 				})
 			}
-			execSQLRequire(t, ctx, db, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
+			testutils.RequireExec(t, ctx, db, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
 		})
 
 		assertIntResult := func(t *testing.T, query string) {
@@ -350,10 +342,9 @@ func TestIssue29723MediumIntAdjacentContracts(t *testing.T) {
 			t.Run("union ctas "+tc.name, func(t *testing.T) {
 				tableName := "union_" + strings.ReplaceAll(tc.name, " ", "_")
 				table := "`" + dbName + "`." + tableName
-				_, err := db.ExecContext(ctx, "CREATE TABLE "+table+" AS "+tc.query)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, db, "CREATE TABLE "+table+" AS "+tc.query)
 				var columnType string
-				err = db.QueryRowContext(ctx, "SELECT data_type FROM information_schema.columns WHERE table_schema=? AND table_name=? AND column_name='v'", strings.ToLower(dbName), tableName).Scan(&columnType)
+				err := db.QueryRowContext(ctx, "SELECT data_type FROM information_schema.columns WHERE table_schema=? AND table_name=? AND column_name='v'", strings.ToLower(dbName), tableName).Scan(&columnType)
 				require.NoError(t, err)
 				require.Equal(t, "int", strings.ToLower(columnType))
 				var maxValue int64
@@ -366,10 +357,9 @@ func TestIssue29723MediumIntAdjacentContracts(t *testing.T) {
 			tableName := "case_mixed_integer"
 			table := "`" + dbName + "`." + tableName
 			query := "SELECT CASE WHEN m.v < 0 THEN m.v ELSE i.v END AS v FROM " + medium + " m CROSS JOIN " + integer + " i"
-			_, err := db.ExecContext(ctx, "CREATE TABLE "+table+" AS "+query)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, db, "CREATE TABLE "+table+" AS "+query)
 			var columnType string
-			err = db.QueryRowContext(ctx, "SELECT data_type FROM information_schema.columns WHERE table_schema=? AND table_name=? AND column_name='v'", strings.ToLower(dbName), tableName).Scan(&columnType)
+			err := db.QueryRowContext(ctx, "SELECT data_type FROM information_schema.columns WHERE table_schema=? AND table_name=? AND column_name='v'", strings.ToLower(dbName), tableName).Scan(&columnType)
 			require.NoError(t, err)
 			require.Equal(t, "int", strings.ToLower(columnType))
 			var maxValue int64

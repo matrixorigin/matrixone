@@ -1,10 +1,7 @@
+drop account if exists acc01;
+create account acc01 admin_name = 'test_account' identified by '111';
 drop account if exists acc02;
 create account acc02 admin_name = 'test_account' identified by '111';
-drop account if exists acc01;
--- Restore the pre-account cluster to retain a legacy sys-owned recovery source.
-drop snapshot if exists before_clone_source;
-create snapshot before_clone_source for cluster;
-create account acc01 admin_name = 'test_account' identified by '111';
 
 -- @ignore:2,3,4,5,6,7,8,9
 show accounts;
@@ -20,8 +17,7 @@ insert into t01 values (1);
 drop snapshot if exists snapshot_acc01_dropped;
 create snapshot snapshot_acc01_dropped for account acc01;
 
-restore cluster{snapshot='before_clone_source'};
-drop snapshot before_clone_source;
+drop account if exists acc01;
 
 select * from db01.t01{snapshot='snapshot_acc01_dropped'};
 

@@ -497,7 +497,7 @@ func newCrFixtureWindow(t *testing.T, sql string, window time.Duration) *crFixtu
 		return "STRICT_TRANS_TABLES", nil
 	})
 
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 	stmts, err := mysql.Parse(ctx, sql, 1)
 	require.NoError(t, err)

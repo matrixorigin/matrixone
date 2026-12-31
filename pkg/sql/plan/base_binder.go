@@ -5531,11 +5531,9 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			castBothDatetimeBounds = false
 			expandDatetimeRange = false
 		}
-		if expandDateRange || expandDatetimeRange || castBothDatetimeBounds {
-			// Temporal/string range expansion rebinds its left operand in each
-			// comparison. Fractional DATETIME bounds that stay fused here can still
-			// be expanded by the later order check. Memoize every such volatile
-			// source so all expansion paths evaluate it once.
+		if expandDateRange || expandDatetimeRange || castBothDatetimeBounds || decimalTextRange(args) {
+			// Even a fused range can expand when the bound order is checked.
+			// The two resulting comparisons must share one left value.
 			if err := b.markVolatileInLeft(args[0]); err != nil {
 				return nil, err
 			}
@@ -6772,7 +6770,7 @@ func (b *baseBinder) evaluateUnusedSQLUDFArgs(args []*plan.Expr, body *plan.Expr
 		// or a conditional branch inside the argument itself.
 		if hasSubquery(arg) {
 			var err error
-			arg, err = b.builder.bindGuardedSubqueries(arg, b.conditionalSQLUDFCall, make(map[int32]*plan.Expr))
+			arg, err = b.builder.bindGuardedSubqueries(arg, b.conditionalSQLUDFCall, guardedSubqueryScope{memo: make(map[int32]*plan.Expr)})
 			if err != nil {
 				return nil, err
 			}
@@ -7625,6 +7623,9 @@ func bindFuncExprAndConstFoldWithNumericInOperand(
 	observer func(*plan.Expr) error,
 	numericInLeft *Expr,
 ) (*plan.Expr, error) {
+	if err := validateJSONSearchEscape(ctx, proc, name, args); err != nil {
+		return nil, err
+	}
 	// The two comparison folders run ConstantFold on non-literal constant
 	// operands before the resolver, and a constant expression of a stored
 	// definition can wrap a side-effect builtin (CAST(enable_fault_injection()
@@ -7844,26 +7845,11 @@ func bindFuncExprAndConstFoldWithNumericInOperand(
 	return retExpr, nil
 
 between_fallback:
-	fnArgs := retExpr.GetF().Args
-	leftFn, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{DeepCopyExpr(fnArgs[0]), fnArgs[1]})
+	expanded, err := bindBetweenAsComparisons(ctx, retExpr.GetF().Args)
 	if err != nil {
 		return nil, err
 	}
-	rightFn, err := BindFuncExprImplByPlanExpr(ctx, "<=", []*plan.Expr{fnArgs[0], fnArgs[2]})
-	if err != nil {
-		return nil, err
-	}
-
-	retExpr, err = BindFuncExprImplByPlanExpr(ctx, "and", []*plan.Expr{leftFn, rightFn})
-	if err != nil {
-		return nil, err
-	}
-	retExpr, err = foldBoundConstant(ctx, retExpr, proc)
-	if err != nil {
-		return nil, err
-	}
-
-	return retExpr, nil
+	return foldBoundConstant(ctx, expanded, proc)
 }
 
 // validateNthValueArgs enforces MySQL's bind-time contract for NTH_VALUE:
@@ -8175,10 +8161,8 @@ func percentileParamTypeSupported(name string, typ types.Type) bool {
 	return typ.IsNumeric() && typ.Oid != types.T_decimal256
 }
 
-// bindMixedInListComparison preserves the scalar comparison domain for a
-// single IN candidate. Multi-candidate string lists keep their common REAL
-// fallback; applying exact normalization independently to each candidate would
-// change the multi-operand coercion contract.
+// Lists without a common exact type retain the existing REAL coercion for
+// numeric/text pairs. A singleton follows the scalar comparison rules.
 func bindMixedInListComparison(
 	ctx context.Context,
 	operator string,
@@ -8912,9 +8896,10 @@ func (builder *QueryBuilder) scalarGroupHasSingleInputRow(scope *BindContext) bo
 	return false
 }
 
-// A statement-stable operand alone does not prove a unique lookup. The
-// comparison must preserve the stored key's identity, including fractional
-// precision: two DATETIME(6) keys can match the same TIMESTAMP(0) value.
+// A statement-stable operand alone does not prove a unique lookup. Require
+// one key identity domain and equal precision. For example, DATETIME and
+// TIMESTAMP comparisons can map distinct local times in a DST gap to the
+// same instant.
 func filterListFixesKeyColumn(filters []*Expr, tag, pos int32, stored Type) bool {
 	for _, filter := range filters {
 		fn := filter.GetF()
@@ -9504,11 +9489,17 @@ func anyLowPrecisionFloat(argsType []types.Type) bool {
 }
 
 func bindBetweenAsComparisons(ctx context.Context, args []*Expr) (*Expr, error) {
-	left, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*Expr{DeepCopyExpr(args[0]), args[1]})
+	return bindRangeComparisons(ctx, nil, args)
+}
+
+// During initial binding, pass the same folding context as two scalar
+// comparisons. Optimizer rewrites receive operands that are already bound.
+func bindRangeComparisons(ctx context.Context, proc *process.Process, args []*Expr) (*Expr, error) {
+	left, err := bindFuncExprAndConstFold(ctx, proc, ">=", []*Expr{DeepCopyExpr(args[0]), args[1]})
 	if err != nil {
 		return nil, err
 	}
-	right, err := BindFuncExprImplByPlanExpr(ctx, "<=", []*Expr{args[0], args[2]})
+	right, err := bindFuncExprAndConstFold(ctx, proc, "<=", []*Expr{args[0], args[2]})
 	if err != nil {
 		return nil, err
 	}
@@ -9563,6 +9554,9 @@ func bindFuncExprImplByPlanExpr(
 	allowInternalFunctionArgs bool,
 	numericInLeft *Expr,
 ) (*plan.Expr, error) {
+	if err := validateJSONSearchEscape(ctx, nil, name, args); err != nil {
+		return nil, err
+	}
 	var err error
 	if name == "prefix_in" {
 		rowArgs, err := preparePrefixInArgs(ctx, args)
@@ -9723,6 +9717,12 @@ func bindFuncExprImplByPlanExpr(
 	// deal with some special function
 	if listExpr, ok, err := bindSerialFuncOverExprList(ctx, name, args); ok || err != nil {
 		return listExpr, err
+	}
+	if name == "between" && decimalTextRange(args) {
+		expanded, err := normalizeDecimalRange(ctx, proc, args)
+		if err != nil || expanded != nil {
+			return expanded, err
+		}
 	}
 	if err := normalizeDecimalStringLiteralComparisonArgs(ctx, name, args); err != nil {
 		return nil, err
@@ -10313,8 +10313,13 @@ func bindFuncExprImplByPlanExpr(
 			return nil, moerr.NewInternalError(ctx, "The right side of IN must be a list")
 		}
 
-		//if all the expr in the in list can safely cast to left type, we call it safe
 		if rightList := args[1].GetList(); rightList != nil {
+			if !partitionIn && len(rightList.List) > 1 && types.T(args[0].Typ.Id).IsDecimal() {
+				expanded, err := normalizeDecimalIn(ctx, proc, name, args)
+				if err != nil || expanded != nil {
+					return expanded, err
+				}
+			}
 			exactSingleComparison := len(rightList.List) == 1
 			args[0], err = appendPadSpaceComparisonCastIfNeeded(ctx, args[0])
 			if err != nil {
@@ -10377,6 +10382,12 @@ func bindFuncExprImplByPlanExpr(
 				}
 			}
 
+			// Use the positive IN comparison for SET bitmaps. A standalone
+			// != can lose its exclusion when scan filters merge numeric domains.
+			// Negate just that comparison to retain per-item AND filtering.
+			mixedSetNotIn := name == "not_in" && (numericInLeft != nil ||
+				isSetDisplayValueExpr(args[0]) && validMySQLSpecialDisplayCall(args[0].GetF()) && isMixedNumericInList(name, args))
+
 			var newExpr *plan.Expr
 
 			if len(inExprList) > 1 || partitionIn {
@@ -10419,7 +10430,15 @@ func bindFuncExprImplByPlanExpr(
 				}
 				left := DeepCopyExpr(source)
 				left.AuxId = source.AuxId
-				comparison, err := bindMixedInListComparison(ctx, operator, left, candidate, exactSingleComparison)
+				op := operator
+				negateBitmap := mixedSetNotIn && isNumericInCandidate(candidate)
+				if negateBitmap {
+					op = "="
+				}
+				comparison, err := bindMixedInListComparison(ctx, op, left, candidate, exactSingleComparison)
+				if err == nil && negateBitmap {
+					comparison, err = BindFuncExprImplByPlanExpr(ctx, "not", []*Expr{comparison})
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -10469,6 +10488,17 @@ func bindFuncExprImplByPlanExpr(
 	argsType := make([]types.Type, argsLength)
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
+	}
+	if dateTarget, ok := dateFallbackType(name, args, argsType); ok {
+		for _, i := range controlFlowValueIndexes(name, len(args)) {
+			if argsType[i].Oid == types.T_date {
+				cast, err := appendCastBeforeExpr(ctx, args[i], makePlan2Type(&dateTarget))
+				if err != nil {
+					return nil, err
+				}
+				args[i], argsType[i] = cast, dateTarget
+			}
+		}
 	}
 	if err := normalizeNonConstantTemporalComparisonArgs(ctx, name, args, argsType); err != nil {
 		return nil, err
@@ -11002,7 +11032,7 @@ func bindFuncExprImplByPlanExpr(
 				if literal := source.GetLit(); literal != nil && !literal.Isnull {
 					if text, ok := literal.GetValue().(*plan.Literal_Sval); ok && strings.TrimSpace(text.Sval) == "" {
 						returnType.Scale = 0
-					} else if fsp, ok := timestampPairLiteralFSP(source, false); ok {
+					} else if fsp, ok := temporalLiteralFSP(source, false, function.ParseTimeExpressionText); ok {
 						returnType.Scale = fsp
 					}
 				}
@@ -11259,9 +11289,11 @@ func bindFuncExprImplByPlanExpr(
 					// 重建公共字符串类型不能重置原有排序身份；字符集与版本必须一起传递。
 					commonType = types.MergeStringCollationMetadata(commonType, []types.Type{argsType[0], argsType[2]})
 					adjustControlFlowVarcharMetadata(args, argsType, []int{0, 2}, &commonType)
-					// An unknown result bound (for example JSON -> TEXT) cannot
-					// be bounded by only the other argument's declared capacity.
-					unbounded := commonType.Width == 0
+					// An ordinary TEXT result has width zero even for bounded
+					// character inputs. Derive their capacity from the inputs
+					// below. Other conversions (e.g. JSON) may be unbounded.
+					bothText := isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[2].Typ.Id)
+					unbounded := commonType.Width == 0 && !bothText
 					for _, idx := range []int{0, 2} {
 						if argsType[idx].Oid == types.T_blob {
 							// 提升家族时也要保留 BLOB 的二进制类型身份。
@@ -11489,6 +11521,111 @@ func isXMLXPathConstant(expr *Expr) bool {
 		}
 	}
 	return true
+}
+
+func isJSONSearchName(name string) bool {
+	return len(name) == len("json_search") && (name == "json_search" || strings.ToLower(name) == "json_search")
+}
+
+// validateJSONSearchEscape enforces the binder-owned constant escape contract.
+// The folded value also supplies the mode-dependent empty-escape diagnostic
+// before runtime document NULL can suppress it.
+func validateJSONSearchEscape(
+	ctx context.Context,
+	proc *process.Process,
+	name string,
+	args []*Expr,
+) error {
+	if len(args) < 4 || args[3] == nil || !isJSONSearchName(name) {
+		return nil
+	}
+	escape := args[3]
+	if !function.IsConstantArgument(escape) {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	escapeType, err := types.TypeFromPlan(escape.Typ)
+	if err != nil {
+		return err
+	}
+	if function.JSONSearchNumericStringArgument(escapeType) {
+		// LIKE validates the escape after converting its scalar value to text.
+		target := types.T_varchar.ToType()
+		cast, err := appendCastBeforeExpr(ctx, escape, target.PlanType())
+		if err != nil {
+			return err
+		}
+		escape = cast
+		escapeType = target
+		args[3] = cast
+	}
+	if defines.IsNoEvaluationViewBinding(ctx) {
+		return nil
+	}
+	binaryEscape := types.StaticStringDomain(escapeType) == types.StringDomainBinary
+	if proc == nil || escape.GetLit() != nil {
+		return validateJSONSearchEscapeValue(ctx, proc, escape.GetLit(), binaryEscape)
+	}
+
+	// Evaluate the entire expression so CASE and other lazy functions retain
+	// their branch semantics. A metadata-only bind never reaches this path.
+	vec, free, warned, err := rule.EvaluateConstantExpression(
+		processForBoundExpr(ctx, escape, proc), escape, batch.EmptyForConstFoldBatch)
+	if err != nil {
+		return err
+	}
+	defer free()
+	if vec == nil || vec.Length() != 1 {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	literal := rule.GetConstantValue(vec, false, 0, rule.ExprStringSource(escape, proc))
+	if literal == nil {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	if err := validateJSONSearchEscapeValue(ctx, proc, literal, binaryEscape); err != nil {
+		return err
+	}
+	if warned {
+		// Preserve execution diagnostics without skipping escape validation.
+		return nil
+	}
+	rule.PreserveFoldedLiteralStringDomain(escape, literal)
+	folded := *escape
+	folded.Expr = &plan.Expr_Lit{Lit: literal}
+	args[3] = &folded
+	return nil
+}
+
+func validateJSONSearchEscapeValue(
+	ctx context.Context,
+	proc *process.Process,
+	literal *plan.Literal,
+	binaryEscape bool,
+) error {
+	if literal == nil || literal.Isnull {
+		return nil
+	}
+	value, ok := literal.Value.(*plan.Literal_Sval)
+	if !ok || !function.ValidJSONSearchEscape([]byte(value.Sval), binaryEscape || literal.IsBin) {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	if value.Sval != "" || proc == nil {
+		return nil
+	}
+	mode := proc.GetSessionInfo().SqlMode
+	if resolver := proc.GetResolveVariableFunc(); resolver != nil {
+		if resolved, err := resolver("sql_mode", true, false); err == nil {
+			if sessionMode, ok := resolved.(string); ok {
+				mode = sessionMode
+			}
+		}
+	}
+	if mode == process.EmptySqlModeSentinel {
+		mode = ""
+	}
+	if mysqlparser.HasSQLMode(mode, "NO_BACKSLASH_ESCAPES") {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	return nil
 }
 
 // reconcileLagLeadDefaultType refines COALESCE's common domain for LAG/LEAD.
@@ -12367,6 +12504,8 @@ func normalizeNonConstantTemporalComparisonArgs(
 		datetimeIndex, timestampIndex = 1, 0
 	}
 	targetType := argsType[timestampIndex]
+	// The key conversion changes the time basis without rounding the DATETIME.
+	targetType.Scale = max(targetType.Scale, argsType[datetimeIndex].Scale)
 	casted, err := appendCastBeforeExpr(ctx, args[datetimeIndex], makePlan2Type(&targetType))
 	if err != nil {
 		return err
@@ -12415,6 +12554,10 @@ func temporalFunctionFSPFromPlanExpr(expr *Expr) (int32, bool) {
 }
 
 func timestampPairLiteralFSP(expr *Expr, datetime bool) (int32, bool) {
+	return temporalLiteralFSP(expr, datetime, types.ParseTime)
+}
+
+func temporalLiteralFSP(expr *Expr, datetime bool, parseTime func(string, int32) (types.Time, error)) (int32, bool) {
 	literal := expr.GetLit()
 	if literal == nil || literal.Isnull {
 		return 0, false
@@ -12458,7 +12601,7 @@ func timestampPairLiteralFSP(expr *Expr, datetime bool) (int32, bool) {
 				}
 			}
 			if !dateTimeText {
-				if _, err := types.ParseTime(parseText, 6); err != nil {
+				if _, err := parseTime(parseText, 6); err != nil {
 					return 0, false
 				}
 			}
@@ -12589,6 +12732,29 @@ func adjustControlFlowMetadata(name string, args []*Expr, argTypes []types.Type,
 	conservativeReturnType := *returnType
 	changed := false
 	switch {
+	case returnType.Oid == types.T_text:
+		// TEXT width bounds storage. Keep the wider result for CTAS without
+		// copying a branch whose only change is a larger byte capacity.
+		if len(argsCastType) != len(args) || len(argTypes) != len(args) {
+			return
+		}
+		for _, idx := range valueIndexes {
+			src, dst := argTypes[idx], argsCastType[idx]
+			// Zero denotes ordinary TEXT on a destination. A zero-width
+			// source expression has no proven byte bound.
+			if dst.Width == 0 {
+				dst.Width = types.MaxStringSize
+			}
+			widens := dst.Width == types.MaxLongTextLen || src.Width > 0 && src.Width < dst.Width
+			if src.Oid != types.T_text || !widens {
+				continue
+			}
+			dst.Width = src.Width
+			if src.Eq(dst) {
+				argsCastType[idx] = src
+			}
+		}
+		return
 	case returnType.Oid == types.T_varchar:
 		changed = adjustControlFlowVarcharMetadata(args, argTypes, valueIndexes, returnType)
 	case returnType.Oid == types.T_varbinary:
@@ -12777,6 +12943,43 @@ func timeWindowIntervalUsesMicrosecond(expr *Expr) bool {
 	}
 	unit, err := types.IntervalTypeOf(lit.GetSval())
 	return err == nil && unit == types.MicroSecond
+}
+
+// dateFallbackType keeps a selected non-NULL fallback from being parsed as a
+// DATE. Only conditional value arms participate, never predicates or UNION.
+func dateFallbackType(name string, args []*Expr, typs []types.Type) (types.Type, bool) {
+	switch name {
+	case "coalesce", "case", "if", "iff":
+	default:
+		return types.Type{}, false
+	}
+	var hasDate, hasBytes bool
+	width := int32(len("2006-01-02"))
+	for _, i := range controlFlowValueIndexes(name, len(args)) {
+		t := typs[i]
+		// typeswitch:partial this fallback is only for DATE with VARBINARY; other temporal types keep their existing rules
+		switch t.Oid {
+		case types.T_date:
+			hasDate = true
+			continue
+		case types.T_any:
+			if !args[i].GetLit().GetIsnull() {
+				return types.Type{}, false
+			}
+			continue
+		case types.T_varbinary:
+			hasBytes = true
+		default:
+			return types.Type{}, false
+		}
+		// A zero-width expression may have an unknown bound. Only an
+		// actual empty literal can safely contribute zero bytes.
+		if t.Width < 0 || t.Width > types.MaxVarBinaryLen || (t.Width == 0 && args[i].GetLit() == nil) {
+			return types.Type{}, false
+		}
+		width = max(width, t.Width)
+	}
+	return types.New(types.T_varbinary, width, 0), hasDate && hasBytes
 }
 
 func controlFlowValueIndexes(name string, argsLength int) []int {
@@ -13318,16 +13521,10 @@ func foldDecimalStringComparisonConstants(
 			candidate, peer := pair[stringPos], pair[decimalPos]
 			if candidate == nil || peer == nil ||
 				!types.T(candidate.Typ.Id).IsMySQLString() ||
-				!types.T(peer.Typ.Id).IsDecimal() ||
-				candidate.GetLit() != nil || !function.IsConstant(candidate, false) {
+				!types.T(peer.Typ.Id).IsDecimal() || candidate.GetLit() != nil {
 				continue
 			}
-			folded, err := ConstantFold(
-				batch.EmptyForConstFoldBatch, DeepCopyExpr(candidate), proc, false, true)
-			if err != nil || folded == nil || folded.GetLit() == nil ||
-				!types.T(folded.Typ.Id).IsMySQLString() {
-				continue
-			}
+			folded := foldDecimalText(proc, candidate)
 			value, ok := decimalStringLiteralValue(folded)
 			if !ok {
 				continue
@@ -13408,20 +13605,13 @@ func normalizeExactDecimalStringComparisonPair(
 	decimalPos int,
 	value string,
 ) (bool, error) {
-	// Only a complete decimal lexeme with mode-independent outer whitespace
-	// can enter the exact path. Prefixes, extension tokens, and Unicode-only
-	// whitespace must retain their final spelling for runtime SQL compatibility
-	// parsing, invalid-token errors, and warning 1292.
-	trimmedValue := strings.Trim(value, " \t\n\v\f\r")
-	if strings.TrimSpace(value) != trimmedValue {
+	decimalExpr, domain := exactDecimalText(args[stringPos], value)
+	if decimalExpr == nil {
 		return false, nil
 	}
-	decimalExpr, exact, err := makePlan2ExactDecimalStringExprWithType(ctx, trimmedValue)
-	if err != nil || !exact {
-		return false, err
-	}
-	target, ok := mergeExactDecimalComparisonType(args[decimalPos].Typ, decimalExpr.Typ)
+	target, ok := mergeExactDecimalComparisonType(args[decimalPos].Typ, domain)
 	if !ok {
+		var err error
 		floatType := makePlan2Type(&types.Type{Oid: types.T_float64})
 		for pos := range args {
 			argTarget := floatType
@@ -13434,24 +13624,13 @@ func normalizeExactDecimalStringComparisonPair(
 		return true, nil
 	}
 
-	normalizedString := decimalExpr
-	if args[stringPos].GetLit() == nil {
-		normalizedString, err = appendCastBeforeExpr(ctx, args[stringPos], decimalExpr.Typ)
-		if err != nil {
-			return false, err
-		}
+	converted, err := castDecimalText(ctx, decimalExpr, domain)
+	if err != nil {
+		return false, err
 	}
-	args[stringPos] = normalizedString
-	for _, pos := range []int{decimalPos, stringPos} {
-		if sameDecimalComparisonType(args[pos].Typ, target) {
-			continue
-		}
-		argTarget := target
-		argTarget.NotNullable = args[pos].Typ.NotNullable
-		args[pos], err = appendCastBeforeExpr(ctx, args[pos], argTarget)
-		if err != nil {
-			return false, err
-		}
+	args[stringPos] = converted
+	if err := castDecimalOperands(ctx, args, target); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -14723,6 +14902,12 @@ func isPadSpaceComparisonFunction(name string) bool {
 	}
 }
 
+// Short duration literals retain overload zero in both eras. They cannot
+// identify a historical binding when mixed with a fresh TIME expression.
+func shortTimeLiteral(expr *Expr) bool {
+	return expr.GetLit() != nil && len(expr.GetLit().GetSval()) < 14
+}
+
 func appendCastBeforeExprWithOverload(
 	ctx context.Context, expr *Expr, toType Type, overloadID int32, isBin ...bool,
 ) (*Expr, error) {
@@ -14776,12 +14961,18 @@ func appendCastBeforeExprWithOverload(
 		},
 	}
 	args := []*Expr{expr, targetArg}
-	typ.NotNullable = function.DeduceNotNullableForBinding(ctx, fGet.GetEncodedOverloadID(), args)
+	id := fGet.GetEncodedOverloadID()
+	// A short literal cannot contain YYYYMMDDhhmmss. Keep its existing
+	// catalog identity so unchanged duration constants round-trip exactly.
+	if id == function.EncodeOverloadID(function.CAST, function.TextTimeCastOverload) && shortTimeLiteral(expr) {
+		id = function.EncodeOverloadID(function.CAST, 0)
+	}
+	typ.NotNullable = function.DeduceNotNullableForBinding(ctx, id, args)
 	targetArg.Typ.NotNullable = typ.NotNullable
 	return &Expr{
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
-				Func: getFunctionObjRef(fGet.GetEncodedOverloadID(), "cast"),
+				Func: getFunctionObjRef(id, "cast"),
 				Args: args,
 			},
 		},

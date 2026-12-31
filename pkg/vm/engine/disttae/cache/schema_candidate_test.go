@@ -193,7 +193,7 @@ func TestPublishedSchemaSourceMVCCReader(t *testing.T) {
 		item := &TableItem{AccountId: 1, DatabaseId: 2, Name: "t", Id: 12, Version: version, Ts: timestamp.Timestamp{PhysicalTime: ts}}
 		InitTableItemWithColumns(item, Columns{{Name: name, Num: 1, Typ: wire}})
 		cc.tableChange.Lock()
-		cc.tables.data.Set(item)
+		cc.tables.set(item)
 		cc.tableChange.Unlock()
 	}
 	lookup := func(ts int64) *TableItem {

@@ -474,6 +474,19 @@ LEFT-to-ANTI runs before the first full costing boundary so join enumeration
 sees the legal shape.  The scalar rule never moves a logical node and therefore
 is not part of this boundary.
 
+At step 6, `removeRedundantJoinCond` keeps equalities inferred from the
+`ON` clause of a `MARK` or `ANTI` join local to that join
+([#36491](https://github.com/matrixorigin/matrixone/pull/36491)).
+`MARK` keeps the probe row even when the marker is false or unknown.
+`ANTI` keeps rows without a match. Neither join can establish `x = y` for
+a later join from its own `x = k AND y = k` condition.
+
+For example, if `(x, y) = (1, 2)` and the only row in `r` has `k = 1`,
+two checks of `(x, y) IN (SELECT k, k FROM r)` must both return false.
+Dropping `y = k` from the second check would make it true. When an
+earlier `INNER` join proves `x = y`, the planner can use one key for each
+check because the input already satisfies that equality.
+
 After filter pushdown has exposed window-result predicates, the planner may
 annotate the dedicated `PARTITION` child of one `ROW_NUMBER` or `RANK` window
 with a proved literal upper bound. This pass does not move the window or its
@@ -938,6 +951,7 @@ described as a measured performance pass.
 |---|---|---|---|
 | CTE reuse | reachability, complete-evaluation witness, type, determinism, row-domain, memory/spill and build-role tests | public SQL duplicate/NULL/result checks; spill/reset/error/partial-reader paths | no-witness empty-build probe, recursive/correlated/volatile/fallible/unreachable/incompatible producers |
 | grouping sets | internal-origin marker, typed branch compatibility, every-branch drain/conditional totality, inherited-sentinel exclusion, byte-aware fanout/storage gate, raw-input aggregate order, MORPC v48/v49 plan and send/receive boundaries, codec round trips | distributed ROLLUP/CUBE/GROUPING SETS results with SQL NULL, rollup sentinel, duplicates, nested grouping extensions, runtime-empty input, decimal cancellation/NULL/empty multi-prefix cases, early-stop readers, and spill | user UNION ALL, aggregate-over-aggregate prefix reuse, partial drain with fallible expression, incompatible state/type, inherited grouping provenance, old protocol, unknown/wide variable row, high-cardinality output, no all-rolled set |
+| Redundant join conditions | [Planner tests](../../pkg/sql/plan/remove_redundant_join_cond_test.go) require both comparisons in the next tuple check after MARK or ANTI | [Repeated tuple IN](../../test/distributed/cases/subquery/repeated_tuple_in.sql) checks false, true, NULL, NOT IN and a NOT EXISTS filter | INNER and SEMI matches can establish equality. An input equality survives MARK and ANTI. |
 | MARK/OR EXISTS | positive marker ownership, totality, typed keys, and reachable `UNION ALL + SEMI` tests | independent EXISTS/OR results with duplicates, NULLs, multiple/composite arms | NOT/IN/ANY/projected/mixed/volatile/fallible/non-equality/correlated/different-key markers |
 | scalar filter | retained `SINGLE`, actual-cardinality state machine, exact join lineage, safe-to-skip build sibling, one-producer-per-CN topology | scalar 0/1/>1-row results/errors; local/shuffled delivery; empty/NULL/one-value sibling error and volatile controls | correlated, unsafe build sibling, right SEMI/ANTI, outer/nested-single/project/window/barrier/limit/unsafe predicate, missing/duplicate/non-colocated endpoint |
 | unique hash projection | unique residual-free INNER/RIGHT admission, fixed scratch, ordered consecutive-build-batch selections and RIGHT bitmap tracking | byte-identical matched/NULL/repeated-build and finalized results; allocation error and reset/reuse cleanup | non-unique/residual matched-probe paths and other join modes; unmatched ownership unchanged |

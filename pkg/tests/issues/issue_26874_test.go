@@ -33,27 +33,24 @@ func TestIssue26874BinaryPreparedStringAssignmentRecoversAfterNull(t *testing.T)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
 			_, _ = db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
-		mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
-		mustExec(t, ctx, conn, `create table nullable_strings(
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, `create table nullable_strings(
 			id int primary key,
 			c char(20),
 			v varchar(20),
@@ -78,7 +75,7 @@ func TestIssue26874BinaryPreparedStringAssignmentRecoversAfterNull(t *testing.T)
 		requireIssue26874Strings(t, ctx, conn, 4,
 			"7", "8", "1", "control-text")
 
-		mustExec(t, ctx, conn, "insert into nullable_strings values (10, 'seed', 'seed', 'seed', 'seed')")
+		testutils.RequireExec(t, ctx, conn, "insert into nullable_strings values (10, 'seed', 'seed', 'seed', 'seed')")
 		updateStmt, err := conn.PrepareContext(ctx,
 			"update nullable_strings set c=?, v=?, t=?, plain=? where id=10")
 		require.NoError(t, err)
@@ -94,10 +91,9 @@ func TestIssue26874BinaryPreparedStringAssignmentRecoversAfterNull(t *testing.T)
 		requireIssue26874Strings(t, ctx, conn, 10,
 			"last-c", "last-v", "last-t", "last-text")
 
-		mustExec(t, ctx, conn, "create table required_string(id int primary key, v varchar(4) not null)")
-		mustExec(t, ctx, conn, "insert into required_string values (1, 'seed')")
-		requiredStmt, err := conn.PrepareContext(ctx, "update required_string set v=? where id=1")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create table required_string(id int primary key, v varchar(4) not null)")
+		testutils.RequireExec(t, ctx, conn, "insert into required_string values (1, 'seed')")
+		requiredStmt := testutils.RequirePrepare(t, ctx, conn, "update required_string set v=? where id=1")
 		defer requiredStmt.Close()
 		_, err = requiredStmt.ExecContext(ctx, nil)
 		requireIssue26874MySQLError(t, err, 1048)

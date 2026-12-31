@@ -118,8 +118,7 @@ func TestDecimalComparisonPreservesSufficientIntegerCast(t *testing.T) {
 					want[0], want[1] = want[1], want[0]
 				}
 				for _, op := range []string{"<", "<=", ">", ">="} {
-					resolved, err := GetFunctionByName(t.Context(), op, operands[:])
-					require.NoError(t, err)
+					resolved := mustResolveFunction(t, t.Context(), op, operands[:])
 					targets, cast := resolved.ShouldDoImplicitTypeCast()
 					require.True(t, cast)
 					require.Equal(t, want, targets, "an integer's own target already retains its full domain")
@@ -185,16 +184,14 @@ func TestDecimalComparisonNullAndInvalidInputs(t *testing.T) {
 			_, err := GetFunctionByName(context.Background(), op, args)
 			require.Error(t, err)
 		}
-		resolved, err := GetFunctionByName(context.Background(), op, []types.Type{types.T_any.ToType(), types.New(types.T_decimal64, 6, 5)})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), op, []types.Type{types.T_any.ToType(), types.New(types.T_decimal64, 6, 5)})
 		targets, cast := resolved.ShouldDoImplicitTypeCast()
 		require.True(t, cast)
 		require.Equal(t, []types.Type{types.New(types.T_decimal64, 6, 5), types.New(types.T_decimal64, 6, 5)}, targets)
 	}
-	resolved, err := GetFunctionByName(context.Background(), "in_range", []types.Type{
+	resolved := mustResolveFunction(t, context.Background(), "in_range", []types.Type{
 		types.T_any.ToType(), types.New(types.T_decimal64, 6, 5), types.New(types.T_decimal64, 5, 4), types.T_uint8.ToType(),
 	})
-	require.NoError(t, err)
 	targets, cast := resolved.ShouldDoImplicitTypeCast()
 	require.True(t, cast)
 	for _, target := range targets[:3] {
@@ -209,12 +206,31 @@ func TestDecimalInRangeAlignsEveryOperand(t *testing.T) {
 		{types.New(types.T_decimal64, 1, 1), types.New(types.T_decimal64, 3, 1), types.New(types.T_decimal64, 4, 2)},
 	} {
 		args = append(args, types.T_uint8.ToType())
-		resolved, err := GetFunctionByName(context.Background(), "in_range", args)
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), "in_range", args)
 		targets, cast := resolved.ShouldDoImplicitTypeCast()
 		require.True(t, cast)
 		for _, target := range targets[:3] {
 			require.Equal(t, types.New(types.T_decimal64, 4, 2), target)
 		}
 	}
+}
+
+func TestDecimalComparisonBeyondCommonScale(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	// Multiplying by 10^29 would overflow a signed 128-bit coefficient.
+	x := types.Decimal128FromInt64(10_000_000_000)
+	y, err := types.ParseDecimal128("1.00000000000000000000000000001", 30, 29)
+	require.NoError(t, err)
+	one := types.Decimal128FromInt64(1)
+	coarseType := types.New(types.T_decimal128, 38, 0)
+	fineType := types.New(types.T_decimal128, 30, 29)
+	nulls := []bool{false, false, false, true}
+	coarse := NewFunctionTestInput(coarseType, []types.Decimal128{x, x.Minus(), one, {}}, nulls)
+	fine := NewFunctionTestInput(fineType, []types.Decimal128{y, y.Minus(), y, {}}, nil)
+	want := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, true, true, false}, nulls)
+	checkFunction(t, proc, lessThanFn, want, coarse, fine)
+	checkFunction(t, proc, greatThanFn, want, fine, coarse)
+	checkFunction(t, proc, lessEqualFn, want, coarse, NewFunctionTestConstInput(fineType, []types.Decimal128{y}, nil))
+	checkFunction(t, proc, greatEqualFn, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true, true}, nil),
+		NewFunctionTestConstInput(coarseType, []types.Decimal128{x}, nil), fine)
 }

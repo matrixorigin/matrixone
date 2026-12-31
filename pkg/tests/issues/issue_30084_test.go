@@ -40,14 +40,13 @@ func TestIssue30084ODKUPartitionSnapshotValidation(t *testing.T) {
 		}
 	})
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 		defer cancel()
 		name := strings.ToLower(testutils.GetDatabaseName(t))
-		execSQLRequire(t, ctx, db, "create database `"+name+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+name+"`")
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stop()
@@ -81,16 +80,15 @@ func TestIssue30084ODKUPartitionSnapshotValidation(t *testing.T) {
 				if tc.composite {
 					columns, seed, incoming = "(id int, shard int, uk int unique, v int, primary key(id,shard))", "(1,7,10,1)", "(100099,7,10,999)"
 				}
-				execSQLRequire(t, ctx, db, "create table "+table+columns+" "+tc.partition)
-				execSQLRequire(t, ctx, db, "insert into "+table+" values"+seed)
+				testutils.RequireExec(t, ctx, db, "create table "+table+columns+" "+tc.partition)
+				testutils.RequireExec(t, ctx, db, "insert into "+table+" values"+seed)
 				commitTS := cn.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
 				testutils.WaitLogtailApplied(t, commitTS, cn)
 				var tableID uint64
 				require.NoError(t, db.QueryRowContext(ctx,
 					"select rel_id from mo_catalog.mo_tables where reldatabase=? and relname=?",
 					name, tc.name).Scan(&tableID))
-				writer, err := db.Conn(ctx)
-				require.NoError(t, err)
+				writer := testutils.RequireConn(t, ctx, db)
 				defer writer.Close()
 				statement := "insert into " + table + " values" + incoming + " on duplicate key update v=v+1"
 				require.NoError(t, issue30084CommitBetweenScanAndLock(ctx, cn, writer, tableID, statement, func() error {
@@ -133,20 +131,19 @@ func TestIssue30084ODKUPartitionSnapshotValidation(t *testing.T) {
 		// Exercise terminal paths on the same fixture, then make a normal
 		// request to prove hooks do not leak into the next operation.
 		table := fmt.Sprintf("`%s`.`barrier_lifecycle`", name)
-		execSQLRequire(t, ctx, db, "create table "+table+"(id int primary key, v int)")
-		execSQLRequire(t, ctx, db, "insert into "+table+" values(1,1)")
+		testutils.RequireExec(t, ctx, db, "create table "+table+"(id int primary key, v int)")
+		testutils.RequireExec(t, ctx, db, "insert into "+table+" values(1,1)")
 		var tableID uint64
 		require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='barrier_lifecycle'", name).Scan(&tableID))
-		writer, err := db.Conn(ctx)
-		require.NoError(t, err)
+		writer := testutils.RequireConn(t, ctx, db)
 		defer writer.Close()
-		err = issue30084CommitBetweenScanAndLock(ctx, cn, writer, tableID, "invalid SQL", func() error { t.Error("invalid writer reached barrier"); return nil })
+		err := issue30084CommitBetweenScanAndLock(ctx, cn, writer, tableID, "invalid SQL", func() error { t.Error("invalid writer reached barrier"); return nil })
 		require.ErrorContains(t, err, "did not reach")
 		canceled, stop := context.WithCancel(ctx)
 		err = issue30084CommitBetweenScanAndLock(canceled, cn, writer, tableID, "update "+table+" set v=v+1 where id=1", func() error { stop(); return nil })
 		stop()
 		require.ErrorIs(t, err, context.Canceled)
-		execSQLRequire(t, ctx, db, "update "+table+" set v=v+1 where id=1")
+		testutils.RequireExec(t, ctx, db, "update "+table+" set v=v+1 where id=1")
 	})
 }
 

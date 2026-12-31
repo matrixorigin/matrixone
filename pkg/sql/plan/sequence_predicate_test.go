@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,7 +82,7 @@ func TestQueryContainsSequenceFunctionIgnoresUnexecutedTableDefaults(t *testing.
 }
 
 func TestSequencePublicationPoints(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	writer := sequenceExprForTest(function.NEXTVAL)
 	reader := sequenceExprForTest(function.LASTVAL)
 	q := &plan.Query{Steps: []int32{0}, Nodes: []*plan.Node{
@@ -101,7 +102,7 @@ func TestSequencePublicationPoints(t *testing.T) {
 }
 
 func TestSequencePublicationUsesReaderInput(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	named := func(id int32, name string) *plan.Expr {
 		expr := sequenceExprForTest(id)
 		expr.GetF().Args = []*plan.Expr{makePlan2StringConstExprWithType(name)}
@@ -141,7 +142,7 @@ func TestSequencePublicationUsesReaderInput(t *testing.T) {
 }
 
 func TestSequencePublicationAfterBranchLocalReaders(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	reader := sequenceExprForTest(function.LASTVAL)
 	writer := sequenceExprForTest(function.NEXTVAL)
 	q := &plan.Query{Steps: []int32{5}, Nodes: []*plan.Node{
@@ -158,7 +159,7 @@ func TestSequencePublicationAfterBranchLocalReaders(t *testing.T) {
 func TestSequenceFilterDependencies(t *testing.T) {
 	write := sequenceExprForTest(function.NEXTVAL)
 	write.GetF().Args = []*plan.Expr{makePlan2StringConstExprWithType("sq")}
-	builder := &QueryBuilder{compCtx: NewMockCompilerContext(true, newPlanTestProcess(t)), qry: &plan.Query{Nodes: []*plan.Node{
+	builder := &QueryBuilder{compCtx: newTestCompiler(t, true), qry: &plan.Query{Nodes: []*plan.Node{
 		{NodeType: plan.Node_PROJECT, ProjectList: []*plan.Expr{write}},
 	}}}
 	read := sequenceExprForTest(function.CURRVAL)
@@ -171,7 +172,7 @@ func TestSequenceFilterDependencies(t *testing.T) {
 }
 
 func TestSequencePublicationIdentity(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().Database = "caller"
 	named := func(id int32, args ...*plan.Expr) *plan.Expr {
 		e := sequenceExprForTest(id)

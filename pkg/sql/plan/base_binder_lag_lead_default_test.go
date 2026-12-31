@@ -109,8 +109,7 @@ func TestBindLagLeadDefaultCapacity(t *testing.T) {
 				{"decimal256 promotion", &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 30}}, makePlan2Int64ConstExprWithType(999999999999), types.T_decimal256, 42, 30},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, []*planpb.Expr{tc.value, makePlan2Int64ConstExprWithType(1), tc.def})
-					require.NoError(t, err)
+					expr := mustBindFunction(t, context.Background(), name, []*planpb.Expr{tc.value, makePlan2Int64ConstExprWithType(1), tc.def})
 					for i, typ := range []planpb.Type{expr.Typ, expr.GetF().Args[0].Typ, expr.GetF().Args[2].Typ} {
 						require.Equal(t, int32(tc.oid), typ.Id)
 						require.Equal(t, tc.scale, typ.Scale)
@@ -166,8 +165,7 @@ func TestBindLagLeadDefaultStringDomain(t *testing.T) {
 						if reverse {
 							value, def = def, value
 						}
-						expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, []*planpb.Expr{value, makePlan2Int64ConstExprWithType(0), def})
-						require.NoError(t, err)
+						expr := mustBindFunction(t, context.Background(), name, []*planpb.Expr{value, makePlan2Int64ConstExprWithType(0), def})
 						oid := types.T(expr.Typ.Id)
 						require.True(t, oid.IsMySQLString(), "string domain lost: %v", oid)
 						if stringOID == types.T_blob {
@@ -197,8 +195,7 @@ func TestBindLagLeadDefaultStringCollation(t *testing.T) {
 							if reverse {
 								value, def = def, value
 							}
-							expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, []*planpb.Expr{value, makePlan2Int64ConstExprWithType(0), def})
-							require.NoError(t, err)
+							expr := mustBindFunction(t, context.Background(), name, []*planpb.Expr{value, makePlan2Int64ConstExprWithType(0), def})
 							for _, typ := range []planpb.Type{expr.Typ, expr.GetF().Args[0].Typ, expr.GetF().Args[2].Typ} {
 								require.Equal(t, uint32(charset), typ.Charset)
 								require.Equal(t, uint32(stringType.CollationVersion), typ.CollationVersion)
@@ -238,10 +235,9 @@ func TestBindLagLeadDefaultTemporalDomain(t *testing.T) {
 					if reverse {
 						value, def = def, value
 					}
-					expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, []*planpb.Expr{
+					expr := mustBindFunction(t, context.Background(), name, []*planpb.Expr{
 						{Typ: makePlan2Type(&value)}, makePlan2Int64ConstExprWithType(0), {Typ: makePlan2Type(&def)},
 					})
-					require.NoError(t, err)
 					for _, typ := range []planpb.Type{expr.Typ, expr.GetF().Args[0].Typ, expr.GetF().Args[2].Typ} {
 						require.Equal(t, int32(tc.want.Oid), typ.Id)
 						require.Equal(t, tc.want.Scale, typ.Scale)
@@ -280,13 +276,12 @@ func TestLagLeadPersistedDDLRebuild(t *testing.T) {
 			{"text", "cast('2024-01-01' as date)", types.T_text, types.MaxLongTextLen, 0},
 		} {
 			t.Run(name+tc.sourceType+tc.defaultSQL, func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				source, err := buildTestCreateTableStmt(mock, "create table lag_lead_source(v "+tc.sourceType+")")
 				require.NoError(t, err)
 				mock.ctxt.tables["lag_lead_source"] = source
 				mock.ctxt.objects["lag_lead_source"] = &ObjectRef{DbName: mock.ctxt.DefaultDatabase(), ObjName: "lag_lead_source"}
-				p, err := runOneStmt(mock, t, "create table lag_lead_persisted as select "+name+"(v,0,"+tc.defaultSQL+") over () as v from lag_lead_source")
-				require.NoError(t, err)
+				p := mustPlan(t, mock, "create table lag_lead_persisted as select "+name+"(v,0,"+tc.defaultSQL+") over () as v from lag_lead_source")
 				persisted := p.GetDdl().GetCreateTable().GetTableDef()
 				require.NotNil(t, persisted)
 				require.Equal(t, int32(tc.oid), persisted.Cols[0].Typ.Id)
@@ -297,8 +292,7 @@ func TestLagLeadPersistedDDLRebuild(t *testing.T) {
 				persisted.Name = "lag_lead_rebuilt"
 				ddl, _, err := ConstructCreateTableSQL(&mock.ctxt, persisted, nil, false, nil)
 				require.NoError(t, err)
-				p, err = runOneStmt(mock, t, ddl)
-				require.NoError(t, err, ddl)
+				p = mustPlan(t, mock, ddl)
 				rebuilt := p.GetDdl().GetCreateTable().GetTableDef()
 				require.NotNil(t, rebuilt)
 				require.Equal(t, persisted.Cols[0].Typ.Id, rebuilt.Cols[0].Typ.Id)
@@ -325,8 +319,7 @@ func TestLagLeadWindowLiteralIdentity(t *testing.T) {
 			{"(7,0,'0.5') over (), " + name + "(7,0,'0.5') over ()", []types.T{types.T_varchar, types.T_varchar}, 1},
 		} {
 			t.Run(name+tc.args, func(t *testing.T) {
-				p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+name+tc.args)
-				require.NoError(t, err)
+				p := mustPlanSQL(t, "select "+name+tc.args)
 				specs := allWindowSpecs(p)
 				require.Len(t, specs, tc.windows)
 				q := p.GetQuery()
@@ -348,8 +341,7 @@ func TestBindLagLeadDefaultCommonType(t *testing.T) {
 				{Typ: planpb.Type{Id: int32(types.T_int64)}},
 				{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 12}},
 			}
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-			require.NoError(t, err, name)
+			expr := mustBindFunction(t, context.Background(), name, args)
 			require.Equal(t, int32(types.T_varchar), expr.Typ.Id, name)
 			require.Equal(t, int32(12), expr.Typ.Width, name)
 			fn := expr.GetF()
@@ -368,8 +360,7 @@ func TestBindLagLeadDefaultCommonType(t *testing.T) {
 				{Typ: planpb.Type{Id: int32(types.T_int64)}},
 				{Typ: planpb.Type{Id: int32(types.T_decimal64), Width: 2, Scale: 1}},
 			}
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-			require.NoError(t, err, name)
+			expr := mustBindFunction(t, context.Background(), name, args)
 			require.Equal(t, int32(types.T_decimal64), expr.Typ.Id, name)
 			require.Equal(t, int32(1), expr.Typ.Scale, name)
 			fn := expr.GetF()
@@ -386,8 +377,7 @@ func TestBindLagLeadDefaultCommonType(t *testing.T) {
 				{Typ: planpb.Type{Id: int32(types.T_int64)}},
 				makePlan2Int64ConstExprWithType(-1),
 			}
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-			require.NoError(t, err, name)
+			expr := mustBindFunction(t, context.Background(), name, args)
 			// -1 fits the declared integer capacity; do not widen to all of BIGINT.
 			require.Equal(t, int32(types.T_decimal128), expr.Typ.Id, name)
 			require.Equal(t, int32(10), expr.Typ.Width, name)
@@ -405,8 +395,7 @@ func TestBindLagLeadDefaultCommonType(t *testing.T) {
 			{Typ: planpb.Type{Id: int32(types.T_int64)}},
 			{Typ: planpb.Type{Id: int32(types.T_any)}},
 		}
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), "lag", args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, context.Background(), "lag", args)
 		require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 		require.Equal(t, int32(10), expr.Typ.Width)
 	})
@@ -417,8 +406,7 @@ func TestBindLagLeadDefaultCommonType(t *testing.T) {
 			{Typ: planpb.Type{Id: int32(types.T_int64)}},
 			{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 3}},
 		}
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), "lag", args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, context.Background(), "lag", args)
 		require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 		require.Equal(t, int32(10), expr.Typ.Width)
 	})
@@ -429,8 +417,7 @@ func TestBindLagLeadDefaultCommonType(t *testing.T) {
 				{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 10}},
 				{Typ: planpb.Type{Id: int32(types.T_int64)}},
 			}
-			expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-			require.NoError(t, err, name)
+			expr := mustBindFunction(t, context.Background(), name, args)
 			require.Equal(t, int32(types.T_varchar), expr.Typ.Id, name)
 			require.Equal(t, int32(10), expr.Typ.Width, name)
 		}

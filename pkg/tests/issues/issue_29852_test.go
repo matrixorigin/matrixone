@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -39,19 +40,15 @@ func TestIssue29852ForwardCreateNeighborSchedules(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
 		observer, ok := cn0.RawService().(cnservice.Service)
 		require.True(t, ok)
 		writer, ok := cn1.RawService().(cnservice.Service)
 		require.True(t, ok)
-		db0, err := sql.Open("mysql", issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db0 := testutils.OpenMySQL(t, issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
 		defer db0.Close()
-		db1, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db1 := testutils.OpenMySQL(t, issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
 		defer db1.Close()
 		var registryID, tablesID uint64
 		require.NoError(t, db0.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_feature_registry'").Scan(&registryID))
@@ -62,7 +59,7 @@ func TestIssue29852ForwardCreateNeighborSchedules(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 				defer cancel()
 				database := fmt.Sprintf("issue29852_neighbor_%t", pending)
-				execSQLRequire(t, ctx, db0, "create database "+database)
+				testutils.RequireExec(t, ctx, db0, "create database "+database)
 				defer func() {
 					cleanupCtx, stop := context.WithTimeout(context.Background(), 20*time.Second)
 					defer stop()
@@ -71,7 +68,7 @@ func TestIssue29852ForwardCreateNeighborSchedules(t *testing.T) {
 						t.Errorf("drop database %s: %v", database, err)
 					}
 				}()
-				execSQLRequire(t, ctx, db0, "create table "+database+".guard(id int)")
+				testutils.RequireExec(t, ctx, db0, "create table "+database+".guard(id int)")
 				holder, err := db0.BeginTx(ctx, nil)
 				require.NoError(t, err)
 				defer holder.Rollback()
@@ -79,13 +76,11 @@ func TestIssue29852ForwardCreateNeighborSchedules(t *testing.T) {
 					_, err = holder.ExecContext(ctx, "drop table "+database+".guard")
 					require.NoError(t, err)
 				} else {
-					_, err = holder.ExecContext(ctx, "create table "+database+".parent(id int primary key)")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, holder, "create table "+database+".parent(id int primary key)")
 					_, err = holder.ExecContext(ctx, "drop table "+database+".parent")
 					require.NoError(t, err)
 				}
-				conn, err := db1.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, db1)
 				defer conn.Close()
 				_, err = conn.ExecContext(ctx, "set foreign_key_checks=0")
 				require.NoError(t, err)
@@ -132,8 +127,7 @@ func TestIssue29852ForwardCreateNeighborSchedules(t *testing.T) {
 				if pending {
 					_, err = holder.ExecContext(ctx, "create table "+database+".parent(id int primary key)")
 				} else {
-					_, err = holder.ExecContext(ctx, "set foreign_key_checks=0")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, holder, "set foreign_key_checks=0")
 					_, err = holder.ExecContext(ctx, "create table "+database+".child(id int primary key,pid int,constraint fk_p foreign key(pid) references "+database+".parent(id))")
 				}
 				require.NoError(t, err)
@@ -154,8 +148,7 @@ func TestIssue29852ForwardCreateNeighborSchedules(t *testing.T) {
 				var name, ddl string
 				require.NoError(t, db0.QueryRowContext(ctx, "show create table "+database+".child").Scan(&name, &ddl))
 				t.Logf("child definition after both CREATEs committed: %s", ddl)
-				_, err = db0.ExecContext(ctx, "set foreign_key_checks=1")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, db0, "set foreign_key_checks=1")
 				_, err = db0.ExecContext(ctx, "insert into "+database+".child values(1,999)")
 				require.ErrorContains(t, err, "foreign key constraint fails", "both tables exist; pending FK must be materialized and reject invalid insert")
 			}) {
@@ -169,33 +162,25 @@ func TestIssue29852ForwardCreateReplacementGeneration(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
-		db0, err := sql.Open("mysql", issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
+		db0 := testutils.OpenMySQL(t, issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
 		defer db0.Close()
-		db1, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db1 := testutils.OpenMySQL(t, issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
 		defer db1.Close()
 		const database = "issue29852_generation"
-		execSQLRequire(t, ctx, db0, "create database "+database)
+		testutils.RequireExec(t, ctx, db0, "create database "+database)
 		defer func() {
 			clean, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
 			_, _ = db0.ExecContext(clean, "drop database if exists "+database)
 		}()
-		conn, err := db0.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db0)
 		defer conn.Close()
-		_, err = conn.ExecContext(ctx, "set foreign_key_checks=0")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "create table "+database+".child(id int primary key,pid int,constraint fk_forward foreign key(pid) references "+database+".parent(id))")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "set foreign_key_checks=1")
-		require.NoError(t, err)
-		execSQLRequire(t, ctx, db0, "create table "+database+".guard(id int)")
+		testutils.RequireExec(t, ctx, conn, "set foreign_key_checks=0")
+		testutils.RequireExec(t, ctx, conn, "create table "+database+".child(id int primary key,pid int,constraint fk_forward foreign key(pid) references "+database+".parent(id))")
+		testutils.RequireExec(t, ctx, conn, "set foreign_key_checks=1")
+		testutils.RequireExec(t, ctx, db0, "create table "+database+".guard(id int)")
 		var registryID, oldChild uint64
 		require.NoError(t, db0.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_feature_registry'").Scan(&registryID))
 		require.NoError(t, db0.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='child'", database).Scan(&oldChild))
@@ -216,8 +201,7 @@ func TestIssue29852ForwardCreateReplacementGeneration(t *testing.T) {
 				}
 			}
 		}()
-		_, err = holder.ExecContext(ctx, "drop table "+database+".guard")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, holder, "drop table "+database+".guard")
 		queued := make(chan struct{}, 1)
 		restore := lockservice.SetWaiterEnqueuedHookForTest(func(id uint64, _ []byte, _ [][]byte) {
 			if id == registryID {
@@ -241,8 +225,7 @@ func TestIssue29852ForwardCreateReplacementGeneration(t *testing.T) {
 		case <-opctx.Done():
 			t.Fatal("parent CREATE did not enqueue")
 		}
-		_, err = holder.ExecContext(ctx, "drop table "+database+".child")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, holder, "drop table "+database+".child")
 		_, err = holder.ExecContext(ctx, "create table "+database+".child(id int primary key,pid int)")
 		require.NoError(t, err)
 		require.NoError(t, holder.Commit())
@@ -272,16 +255,13 @@ func TestPendingForeignKeySurvivesInternalReplacement(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const database = "pending_fk_replacement"
-		execSQLRequire(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		defer func() {
 			clean, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
@@ -294,8 +274,7 @@ func TestPendingForeignKeySurvivesInternalReplacement(t *testing.T) {
 					"set foreign_key_checks=0",
 					"create table " + database + "." + child + "(id int primary key,pid int,constraint fk_pending foreign key(pid) references " + database + "." + parent + "(id))",
 				} {
-					_, err := conn.ExecContext(ctx, q)
-					require.NoError(t, err, q)
+					testutils.RequireExec(t, ctx, conn, q)
 				}
 				q := "truncate table " + database + "." + child
 				if operation == "copy" {
@@ -316,18 +295,14 @@ func TestPendingForeignKeySurvivesInternalReplacement(t *testing.T) {
 					require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from "+database+"."+child+" where id=7").Scan(&count))
 					require.Equal(t, 1, count, "rollback restores source rows")
 				}
-				_, err = conn.ExecContext(ctx, q)
-				require.NoError(t, err, q)
+				testutils.RequireExec(t, ctx, conn, q)
 				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_foreign_keys where db_name=? and table_name=?", database, child).Scan(&count))
 				require.Equal(t, 1, count, "catalog-only declarations must survive replacement")
-				_, err = conn.ExecContext(ctx, "set foreign_key_checks=1")
-				require.NoError(t, err)
-				_, err = conn.ExecContext(ctx, "create table "+database+"."+parent+"(id int primary key)")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "set foreign_key_checks=1")
+				testutils.RequireExec(t, ctx, conn, "create table "+database+"."+parent+"(id int primary key)")
 				_, err = conn.ExecContext(ctx, "insert into "+database+"."+child+"(id,pid) values(1,999)")
 				require.Error(t, err, "recreated child must acquire its declared FK when parent appears")
-				_, err = conn.ExecContext(ctx, "drop table "+database+"."+child)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "drop table "+database+"."+child)
 				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_foreign_keys where db_name=? and table_name=?", database, child).Scan(&count))
 				require.Zero(t, count, "ordinary DROP must remove declarations after replacement")
 			})
@@ -346,8 +321,7 @@ func TestPendingForeignKeySurvivesInternalReplacement(t *testing.T) {
 				"insert into " + database + ".multi_child values(1,1,1,1)",
 				"commit",
 			} {
-				_, err := conn.ExecContext(ctx, q)
-				require.NoError(t, err, q)
+				testutils.RequireExec(t, ctx, conn, q)
 			}
 			for _, values := range []string{"(2,999,1,1)", "(2,null,999,1)", "(2,null,1,999)", "(2,1,1,1)"} {
 				_, err := conn.ExecContext(ctx, "insert into "+database+".multi_child values"+values)
@@ -361,18 +335,14 @@ func TestDropIndexAdmissionDoesNotHoldNamesWhileWaiting(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
-		db0, err := sql.Open("mysql", issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
+		db0 := testutils.OpenMySQL(t, issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
 		defer db0.Close()
-		db1, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db1 := testutils.OpenMySQL(t, issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
 		defer db1.Close()
 		const database = "drop_index_admission"
-		execSQLRequire(t, ctx, db0, "create database "+database)
+		testutils.RequireExec(t, ctx, db0, "create database "+database)
 		defer func() {
 			clean, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
@@ -381,14 +351,13 @@ func TestDropIndexAdmissionDoesNotHoldNamesWhileWaiting(t *testing.T) {
 		for _, terminal := range []string{"commit", "cancel", "timeout"} {
 			t.Run(terminal, func(t *testing.T) {
 				table := database + "." + terminal + "_table"
-				execSQLRequire(t, ctx, db0, "create table "+table+"(id int primary key,v int,unique key uq(v))")
+				testutils.RequireExec(t, ctx, db0, "create table "+table+"(id int primary key,v int,unique key uq(v))")
 				var tableID uint64
 				require.NoError(t, db0.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=? and relname=?", database, terminal+"_table").Scan(&tableID))
 				holder, err := db0.BeginTx(ctx, nil)
 				require.NoError(t, err)
 				defer holder.Rollback()
-				_, err = holder.ExecContext(ctx, "insert into "+table+" values(1,7)")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, holder, "insert into "+table+" values(1,7)")
 				conn, err := db1.Conn(ctx)
 				require.NoError(t, err)
 				defer conn.Close()
@@ -520,10 +489,8 @@ func TestTruncatePreservesMaterializedForeignKeyIdentity(t *testing.T) {
 		// rejection guard live in the bounded helpers above.
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
 		const database = "truncate_fk_identity"
 		require.NoError(t, boundedExec(t, ctx, db, "create database "+database), "exec failed: create database "+database)
@@ -542,8 +509,7 @@ func TestTruncatePreservesMaterializedForeignKeyIdentity(t *testing.T) {
 		} {
 			require.NoErrorf(t, boundedExec(t, ctx, db, q), "exec failed: %s", q)
 		}
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		require.NoErrorf(t, boundedExec(t, ctx, conn, "set foreign_key_checks=0"), "exec failed: set foreign_key_checks=0")
 		requireSQLRejection(t, ctx, conn, "truncate table "+database+".parent") // referenced parents cannot be truncated even with checks disabled
@@ -594,8 +560,7 @@ func TestTruncatePreservesMaterializedForeignKeyIdentity(t *testing.T) {
 			"exec failed: reinsert child")
 		requireSQLRejection(t, ctx, db, "insert into "+database+".child values(2,7)") // unrelated uniqueness must survive
 		// Explicit DROP/CREATE owns a new schema generation and uses normal key selection.
-		conn, err = db.Conn(ctx)
-		require.NoError(t, err)
+		conn = testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		for _, q := range []string{
 			"set foreign_key_checks=0",
@@ -635,18 +600,14 @@ func TestCreateNameAdmissionCloneAndSIFixedSnapshotControl(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const database = "clone_si_admission"
-		_, err = conn.ExecContext(ctx, `select mo_feature_registry_upsert('snapshot','Snapshot feature','{"allowed_scope":["account","database","table"]}',true)`)
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "create database "+database)
+		testutils.RequireExec(t, ctx, conn, `select mo_feature_registry_upsert('snapshot','Snapshot feature','{"allowed_scope":["account","database","table"]}',true)`)
+		_, err := conn.ExecContext(ctx, "create database "+database)
 		require.NoError(t, err)
 		defer func() {
 			clean, stop := context.WithTimeout(context.Background(), 20*time.Second)
@@ -663,8 +624,7 @@ func TestCreateNameAdmissionCloneAndSIFixedSnapshotControl(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select v from "+database+".copy where id=1").Scan(&value))
 		require.Equal(t, 7, value)
 		for _, q := range []string{"set session transaction_isolation='REPEATABLE-READ'", "begin", "drop index uq on " + database + ".source", "commit", "insert into " + database + ".source values(2,7)"} {
-			_, err = conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 	})
 }
@@ -675,13 +635,12 @@ func TestPartitionReplacementLifecycle(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer db.Close()
 		const database = "partition_replacement_lifecycle"
-		execSQLRequire(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
@@ -696,8 +655,8 @@ func TestPartitionReplacementLifecycle(t *testing.T) {
 			{"by_range", "partition by range(id) (partition p0 values less than (2), partition p1 values less than (MAXVALUE))"},
 		} {
 			table := database + "." + partition.name
-			execSQLRequire(t, ctx, db, "create table "+table+"(id int primary key, v int) "+partition.clause)
-			execSQLRequire(t, ctx, db, "insert into "+table+" values(1,10),(2,20)")
+			testutils.RequireExec(t, ctx, db, "create table "+table+"(id int primary key, v int) "+partition.clause)
+			testutils.RequireExec(t, ctx, db, "insert into "+table+" values(1,10),(2,20)")
 			abort := errors.New("rollback partition replacement")
 			err = exec.ExecTxn(defines.AttachAccountId(ctx, 0), func(tx executor.TxnExecutor) error {
 				result, err := exec.Exec(defines.AttachAccountId(ctx, 0), "truncate table "+table,
@@ -713,10 +672,10 @@ func TestPartitionReplacementLifecycle(t *testing.T) {
 			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+table).Scan(&count))
 			require.Equal(t, 2, count, "owning transaction rollback restores root and physical partitions")
 			for _, clear := range []string{"truncate table ", "delete from "} {
-				execSQLRequire(t, ctx, db, clear+table)
+				testutils.RequireExec(t, ctx, db, clear+table)
 				require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+table).Scan(&count))
 				require.Zero(t, count)
-				execSQLRequire(t, ctx, db, "insert into "+table+" values(1,10),(2,20)")
+				testutils.RequireExec(t, ctx, db, "insert into "+table+" values(1,10),(2,20)")
 				require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+table+" where v=20").Scan(&count))
 				require.Equal(t, 1, count, "replacement remains writable with primary-key enforcement")
 			}
@@ -735,8 +694,7 @@ func TestBorrowedCreateAdmissionPreservesCallerWrites(t *testing.T) {
 			cancel()
 			ctx, cancel = context.WithTimeout(parent, time.Minute)
 		}
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		value, ok := runtime.ServiceRuntime(cn.ServiceID()).GetGlobalVariables(runtime.InternalSQLExecutor)
 		require.True(t, ok)
 		exec := value.(executor.SQLExecutor)
@@ -777,8 +735,7 @@ func TestBorrowedCreateAdmissionPreservesCallerWrites(t *testing.T) {
 		require.Equal(t, []int32{7}, rows, "CREATE admission cannot roll back its caller's statement")
 		// The borrowed CREATE uses pre-effect admission refresh. Check metadata
 		// and population through the public SQL interface after its caller commits.
-		db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
 		var name, formatted string
 		require.NoError(t, db.QueryRowContext(ctx, "select column_name from information_schema.columns where table_schema=? and table_name='new_table'", database).Scan(&name))
@@ -818,8 +775,7 @@ func TestBorrowedCreateAdmissionPreservesCallerWrites(t *testing.T) {
 		}
 		// A unique-key conflict fails application after staging and deletion.
 		// With statement rollback configured, retain the preceding statement.
-		_, err = db.ExecContext(ctx, "insert into "+database+".branch_dst values(4,30)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "insert into "+database+".branch_dst values(4,30)")
 		// Fixture cloning must not consume the failed transaction's budget.
 		nextPhase()
 		failedTxn, err := db.BeginTx(ctx, nil)
@@ -842,8 +798,7 @@ func TestBorrowedCreateAdmissionPreservesCallerWrites(t *testing.T) {
 		var afterCommit int
 		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+database+".existing where id=9").Scan(&afterCommit))
 		require.Equal(t, 1, afterCommit)
-		_, err = db.ExecContext(ctx, "delete from "+database+".branch_dst where id=4")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "delete from "+database+".branch_dst where id=4")
 
 		checkMerge := func(commit bool) {
 			t.Helper()
@@ -851,10 +806,8 @@ func TestBorrowedCreateAdmissionPreservesCallerWrites(t *testing.T) {
 			tx, err := db.BeginTx(ctx, nil)
 			require.NoError(t, err)
 			defer tx.Rollback()
-			_, err = tx.ExecContext(ctx, "insert into "+database+".existing values(8,'2023-11-12 10:00:01')")
-			require.NoError(t, err)
-			_, err = tx.ExecContext(ctx, "data branch merge "+database+".branch_src into "+database+".branch_dst when conflict accept")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, tx, "insert into "+database+".existing values(8,'2023-11-12 10:00:01')")
+			testutils.RequireExec(t, ctx, tx, "data branch merge "+database+".branch_src into "+database+".branch_dst when conflict accept")
 			var prior, merged int
 			require.NoError(t, tx.QueryRowContext(ctx, "select count(*) from "+database+".existing where id=8").Scan(&prior))
 			require.Equal(t, 1, prior)

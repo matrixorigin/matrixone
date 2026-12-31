@@ -1644,8 +1644,7 @@ func TestBinaryStringResolverUsesSubjectDomain(t *testing.T) {
 		{name: "substring binary source", function: "substring", inputs: []types.Type{binary, integer, integer}, wantOID: types.T_varbinary, wantCharset: types.CharsetBinary},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, test.function, test.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, test.function, test.inputs)
 			casts, needsCast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, needsCast)
 			require.Empty(t, casts)
@@ -1660,8 +1659,7 @@ func TestBinaryStringResolverUsesSubjectDomain(t *testing.T) {
 			if function == "instr" {
 				inputs = []types.Type{binary, text}
 			}
-			resolved, err := GetFunctionByName(proc.Ctx, function, inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, function, inputs)
 			casts, needsCast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, needsCast)
 			require.Empty(t, casts)
@@ -1670,8 +1668,7 @@ func TestBinaryStringResolverUsesSubjectDomain(t *testing.T) {
 
 	for _, input := range []types.Type{types.T_int64.ToType(), types.T_any.ToType()} {
 		for _, function := range []string{"charset", "collation"} {
-			resolved, err := GetFunctionByName(proc.Ctx, function, []types.Type{input})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, function, []types.Type{input})
 			casts, needsCast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, needsCast)
 			require.Empty(t, casts)

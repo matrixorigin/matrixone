@@ -211,7 +211,7 @@ func (o subscriptionMetadataTestOptimizer) CurrentContext() CompilerContext {
 
 func newSubscriptionMetadataTestOptimizer(t testing.TB) (Optimizer, *subscriptionMetadataTestContext) {
 	ctx := &subscriptionMetadataTestContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		lowerCaseTableNames: 1,
 		subscription: &SubscriptionMeta{
 			AccountId: 0,
@@ -233,11 +233,9 @@ func newSubscriptionMetadataTestOptimizer(t testing.TB) (Optimizer, *subscriptio
 
 func TestSubscriptionStatisticsRoutesCatalogScansToPublisher(t *testing.T) {
 	optimizer, ctx := newSubscriptionMetadataTestOptimizer(t)
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select table_schema, index_schema, table_name, index_name "+
-			"from information_schema.statistics "+
-			"where table_schema = 'sub_db' and table_name = 'nation'")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select table_schema, index_schema, table_name, index_name "+
+		"from information_schema.statistics "+
+		"where table_schema = 'sub_db' and table_name = 'nation'")
 	require.Nil(t, ctx.GetQueryingSubscription(), "planning must restore the session compiler context")
 
 	seen := make(map[string]map[string]bool)
@@ -298,11 +296,9 @@ func TestSubscriptionStatisticsUsesResolvedPublisherAccountIdentity(t *testing.T
 		AllTablesVisible: true,
 	}}
 
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select table_schema, index_schema, table_name, index_name "+
-			"from information_schema.statistics "+
-			"where table_schema = 'legacy_sub' and table_name = 'nation'")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select table_schema, index_schema, table_name, index_name "+
+		"from information_schema.statistics "+
+		"where table_schema = 'legacy_sub' and table_name = 'nation'")
 	requireStatisticsPublisherScopes(t, queryPlan.GetQuery(), map[string]int32{
 		"legacy_sub": 42,
 	})
@@ -336,8 +332,7 @@ func TestSubscriptionStatisticsUsesResolvedPublisherAccountIdentity(t *testing.T
 
 func TestSubscriptionShowIndexRoutesCatalogScansToPublisher(t *testing.T) {
 	optimizer, ctx := newSubscriptionMetadataTestOptimizer(t)
-	queryPlan, err := runOneStmt(optimizer, t, "show index from sub_db.nation")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "show index from sub_db.nation")
 	require.Nil(t, ctx.GetQueryingSubscription(), "SHOW INDEX must restore the session compiler context")
 
 	seen := make(map[string]bool)
@@ -359,18 +354,11 @@ func TestSubscriptionShowIndexRoutesCatalogScansToPublisher(t *testing.T) {
 
 func TestSubscriptionStatisticsPreservesSourcesAcrossQueryShapes(t *testing.T) {
 	optimizer, ctx := newSubscriptionMetadataTestOptimizer(t)
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "database-qualified projection",
-			sql:  "select information_schema.statistics.index_name from information_schema.statistics",
-		},
-		{
-			name: "account wide",
-			sql:  "select table_schema, index_name from information_schema.statistics where table_name = 'nation'",
-		},
+	for _, test := range []namedSQL{
+		{"database-qualified projection",
+			"select information_schema.statistics.index_name from information_schema.statistics"},
+		{"account wide",
+			"select table_schema, index_name from information_schema.statistics where table_name = 'nation'"},
 		{
 			name: "join on",
 			sql: "select s.index_name from information_schema.statistics s " +
@@ -388,8 +376,7 @@ func TestSubscriptionStatisticsPreservesSourcesAcrossQueryShapes(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			queryPlan, err := runOneStmt(optimizer, t, test.sql)
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, optimizer, test.sql)
 			requireStatisticsPublisherScopes(t, queryPlan.GetQuery(), map[string]int32{
 				"sub_db": 0,
 				"sub_b":  0,
@@ -411,20 +398,16 @@ func TestSubscriptionStatisticsPreservesSourcesAcrossQueryShapes(t *testing.T) {
 func TestSubscriptionStatisticsExpandsEachOccurrence(t *testing.T) {
 	optimizer, ctx := newSubscriptionMetadataTestOptimizer(t)
 
-	nestedPlan, err := runOneStmt(optimizer, t,
-		"select s.index_name from information_schema.statistics s "+
-			"where s.table_schema = 'sub_db' and exists ("+
-			"select 1 from information_schema.statistics t where t.table_schema = 'sub_b')")
-	require.NoError(t, err)
+	nestedPlan := mustPlan(t, optimizer, "select s.index_name from information_schema.statistics s "+
+		"where s.table_schema = 'sub_db' and exists ("+
+		"select 1 from information_schema.statistics t where t.table_schema = 'sub_b')")
 	require.Equal(t, map[string]int{"sub_db": 2, "sub_b": 2},
 		statisticsPublisherScanCounts(nestedPlan.GetQuery()))
 	require.Nil(t, ctx.GetQueryingSubscription())
 
-	siblingPlan, err := runOneStmt(optimizer, t,
-		"select a.index_name from information_schema.statistics a "+
-			"join information_schema.statistics b on a.table_name = b.table_name "+
-			"where a.table_schema = 'sub_db' and b.table_schema = 'sub_b'")
-	require.NoError(t, err)
+	siblingPlan := mustPlan(t, optimizer, "select a.index_name from information_schema.statistics a "+
+		"join information_schema.statistics b on a.table_name = b.table_name "+
+		"where a.table_schema = 'sub_db' and b.table_schema = 'sub_b'")
 	require.Equal(t, map[string]int{"sub_db": 2, "sub_b": 2},
 		statisticsPublisherScanCounts(siblingPlan.GetQuery()))
 	require.Nil(t, ctx.GetQueryingSubscription())
@@ -452,9 +435,7 @@ func TestSubscriptionStatisticsZeroSubscriptionsRetainsMetadataDependency(t *tes
 	optimizer, ctx := newSubscriptionMetadataTestOptimizer(t)
 	ctx.metadata = []*SubscriptionMetadata{}
 
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select count(*) from information_schema.statistics where table_name = 'nation'")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select count(*) from information_schema.statistics where table_name = 'nation'")
 	require.True(t, PreparedPlanDependsOnSubscriptionMetadata(queryPlan))
 	require.Empty(t, statisticsPublisherScanCounts(queryPlan.GetQuery()))
 	require.True(t, hasLocalStatisticsCatalogScan(queryPlan.GetQuery()))
@@ -473,9 +454,7 @@ func TestSubscriptionStatisticsSupportsManyVisibleSubscriptions(t *testing.T) {
 	ctx.metadata = subscriptionMetadataTestSet(64)
 	ctx.metadata = append(ctx.metadata, nil, ctx.metadata[10])
 
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select count(*) from information_schema.statistics where table_name = 'nation'")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select count(*) from information_schema.statistics where table_name = 'nation'")
 	counts := statisticsPublisherScanCounts(queryPlan.GetQuery())
 	require.Len(t, counts, 64)
 	for i := 0; i < 64; i++ {
@@ -489,13 +468,11 @@ func TestSubscriptionStatisticsPlanningBudget(t *testing.T) {
 	optimizer, ctx := newSubscriptionMetadataTestOptimizer(t)
 	ctx.metadata = subscriptionMetadataTestSet(64)
 
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select count(*) from information_schema.statistics a "+
-			"join information_schema.statistics b on a.table_name = b.table_name "+
-			"join information_schema.statistics c on b.table_name = c.table_name "+
-			"join information_schema.statistics d on c.table_name = d.table_name "+
-			"where a.table_name = 'nation'")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select count(*) from information_schema.statistics a "+
+		"join information_schema.statistics b on a.table_name = b.table_name "+
+		"join information_schema.statistics c on b.table_name = c.table_name "+
+		"join information_schema.statistics d on c.table_name = d.table_name "+
+		"where a.table_name = 'nation'")
 
 	counts := statisticsPublisherScanCounts(queryPlan.GetQuery())
 	require.Len(t, counts, 64)
@@ -564,9 +541,7 @@ func TestSubscriptionStatisticsBudgetIgnoresRejectedAndDuplicateMetadata(t *test
 		}},
 	)
 
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select count(*) from information_schema.statistics where table_name = 'nation'")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select count(*) from information_schema.statistics where table_name = 'nation'")
 	require.Len(t, statisticsPublisherScanCounts(queryPlan.GetQuery()),
 		maxSubscriptionStatisticsPublisherBranches)
 	require.Equal(t, maxSubscriptionStatisticsPublisherBranches, ctx.publisherBindCount,
@@ -627,8 +602,7 @@ func TestSubscriptionStatisticsBudgetUsesIdentifierCaseMode(t *testing.T) {
 				optimizer, full := newSubscriptionMetadataTestOptimizer(t)
 				full.lowerCaseTableNames = mode
 				full.metadata = metadata
-				queryPlan, err := runOneStmt(optimizer, t, "select count(*) from information_schema.statistics")
-				require.NoError(t, err)
+				queryPlan := mustPlan(t, optimizer, "select count(*) from information_schema.statistics")
 				require.Len(t, statisticsPublisherScanCounts(queryPlan.GetQuery()), maxSubscriptionStatisticsPublisherBranches)
 				require.Equal(t, maxSubscriptionStatisticsPublisherBranches, full.publisherBindCount)
 				require.Nil(t, full.GetQueryingSubscription())
@@ -667,8 +641,7 @@ func TestSubscriptionStatisticsBudgetDoesNotLeakAcrossBuilds(t *testing.T) {
 	}
 	for build := range wantScans {
 		ctx.metadata = subscriptionMetadataTestSet(build + 2)
-		queryPlan, buildErr := BuildPlan(ctx, statements[0], false, nil)
-		require.NoError(t, buildErr)
+		queryPlan := mustBuildPlan(t, ctx, statements[0])
 		require.Equal(t, wantScans[build], statisticsPublisherScanCounts(queryPlan.GetQuery()))
 		require.Nil(t, ctx.GetQueryingSubscription())
 	}
@@ -834,8 +807,7 @@ func TestLocalShowIndexDoesNotEnumerateUnrelatedSubscriptions(t *testing.T) {
 	require.ErrorContains(t, err, "publisher expansion exceeds planning budget")
 	require.Equal(t, 1, ctx.metadataCalls)
 	ctx.metadataCalls = 0
-	queryPlan, err := runOneStmt(optimizer, t, "show index from tpch.nation")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "show index from tpch.nation")
 	require.NotNil(t, queryPlan.GetQuery())
 	require.Zero(t, ctx.metadataCalls, "local SHOW must never enumerate visible subscription branches")
 	require.Zero(t, ctx.publisherBindCount)
@@ -926,10 +898,7 @@ func TestSubscriptionStatisticsPlanningObservesCancellation(t *testing.T) {
 }
 
 func BenchmarkSubscriptionStatisticsPlanning(b *testing.B) {
-	queries := []struct {
-		name string
-		sql  string
-	}{
+	queries := []namedSQL{
 		{
 			name: "one-occurrence",
 			sql: "select count(*) from information_schema.statistics " +
@@ -1000,9 +969,7 @@ func TestSubscriptionStatisticsHonorsSubscriptionNameCaseMode(t *testing.T) {
 
 	t.Run("case sensitive", func(t *testing.T) {
 		ctx.lowerCaseTableNames = 0
-		queryPlan, err := runOneStmt(optimizer, t,
-			"select count(*) from information_schema.statistics where table_name = 'nation'")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, optimizer, "select count(*) from information_schema.statistics where table_name = 'nation'")
 		require.Equal(t, map[string]int{"SubCase": 1, "subcase": 1},
 			statisticsPublisherScanCounts(queryPlan.GetQuery()))
 		require.Nil(t, ctx.GetQueryingSubscription())
@@ -1010,9 +977,7 @@ func TestSubscriptionStatisticsHonorsSubscriptionNameCaseMode(t *testing.T) {
 
 	t.Run("case insensitive", func(t *testing.T) {
 		ctx.lowerCaseTableNames = 1
-		queryPlan, err := runOneStmt(optimizer, t,
-			"select count(*) from information_schema.statistics where table_name = 'nation'")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, optimizer, "select count(*) from information_schema.statistics where table_name = 'nation'")
 		require.Equal(t, map[string]int{"SubCase": 1},
 			statisticsPublisherScanCounts(queryPlan.GetQuery()))
 		require.Nil(t, ctx.GetQueryingSubscription())
@@ -1020,9 +985,7 @@ func TestSubscriptionStatisticsHonorsSubscriptionNameCaseMode(t *testing.T) {
 
 	t.Run("case insensitive preserve spelling", func(t *testing.T) {
 		ctx.lowerCaseTableNames = 2
-		queryPlan, err := runOneStmt(optimizer, t,
-			"select count(*) from information_schema.statistics where table_name = 'nation'")
-		require.NoError(t, err)
+		queryPlan := mustPlan(t, optimizer, "select count(*) from information_schema.statistics where table_name = 'nation'")
 		require.Equal(t, map[string]int{"SubCase": 1},
 			statisticsPublisherScanCounts(queryPlan.GetQuery()))
 		require.Nil(t, ctx.GetQueryingSubscription())
@@ -1032,10 +995,8 @@ func TestSubscriptionStatisticsHonorsSubscriptionNameCaseMode(t *testing.T) {
 func TestSubscriptionStatisticsAppliesSubscriberRBACBeforePublisherScan(t *testing.T) {
 	optimizer, ctx := newSubscriptionMetadataTestOptimizer(t)
 
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select index_name from information_schema.statistics "+
-			"where table_schema in ('sub_db', 'sub_b') and table_name = 'nation'")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select index_name from information_schema.statistics "+
+		"where table_schema in ('sub_db', 'sub_b') and table_name = 'nation'")
 	requireStatisticsPublisherScopes(t, queryPlan.GetQuery(), map[string]int32{
 		"sub_db": 0,
 		"sub_b":  0,
@@ -1063,9 +1024,7 @@ func TestSubscriptionStatisticsOmitsSubscriberInvisibleBranches(t *testing.T) {
 		{Meta: ctx.subscriptions["sub_b"], AllTablesVisible: true},
 	}
 
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select index_name from information_schema.statistics where table_name = 'nation'")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select index_name from information_schema.statistics where table_name = 'nation'")
 	require.Equal(t, map[string]int{"sub_b": 1},
 		statisticsPublisherScanCounts(queryPlan.GetQuery()))
 	require.True(t, hasLocalStatisticsCatalogScan(queryPlan.GetQuery()))
@@ -1081,9 +1040,7 @@ func TestSubscriptionStatisticsOmitsInvalidPublicationScopes(t *testing.T) {
 		{Meta: ctx.subscriptions["sub_b"], AllTablesVisible: true},
 	}
 
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select index_name from information_schema.statistics where table_name = 'nation'")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select index_name from information_schema.statistics where table_name = 'nation'")
 	require.Equal(t, map[string]int{"sub_b": 1},
 		statisticsPublisherScanCounts(queryPlan.GetQuery()))
 	require.True(t, hasLocalStatisticsCatalogScan(queryPlan.GetQuery()))
@@ -1097,9 +1054,7 @@ func TestInvalidDirectSubscriptionScopeFailsClosed(t *testing.T) {
 		Tables:    "*",
 	})
 
-	queryPlan, err := runOneStmt(optimizer, t,
-		"select relname from mo_catalog.mo_tables")
-	require.NoError(t, err)
+	queryPlan := mustPlan(t, optimizer, "select relname from mo_catalog.mo_tables")
 
 	found := false
 	for _, node := range queryPlan.GetQuery().GetNodes() {
@@ -1284,16 +1239,14 @@ func TestBuildSubscriptionMetadataPersistedSystemViews(t *testing.T) {
 		sysview.InformationSchemaTablesDDL,
 		sysview.InformationSchemaColumnsDDL,
 	} {
-		logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, ddl)
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, ddl)
 		require.NotNil(t, logicPlan.GetDdl())
 	}
 }
 
 func TestInformationSchemaColumnPrivilegesRemainNotNullable(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, sysview.InformationSchemaColumnsDDL)
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, sysview.InformationSchemaColumnsDDL)
 	for _, col := range logicPlan.GetDdl().GetCreateView().GetTableDef().GetCols() {
 		if strings.EqualFold(col.Name, "PRIVILEGES") {
 			require.True(t, col.Typ.NotNullable)
@@ -1304,12 +1257,7 @@ func TestInformationSchemaColumnPrivilegesRemainNotNullable(t *testing.T) {
 }
 
 func TestBuildSubscriptionTablesUsesOneReachableProducer(t *testing.T) {
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"SELECT * FROM information_schema.TABLES",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "SELECT * FROM information_schema.TABLES")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	require.Equal(t, 1, countReachableTableFunction(query, subscriptionTablesFunctionName))
@@ -1317,7 +1265,7 @@ func TestBuildSubscriptionTablesUsesOneReachableProducer(t *testing.T) {
 }
 
 func TestBuildSubscriptionMetadataProtocolAndViewGate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	builder := NewQueryBuilder(plan.Query_SELECT, mock.CurrentContext(), false, true)
 	proc := builder.compCtx.GetProcess()
 	rt := runtime.ServiceRuntime(proc.GetService())

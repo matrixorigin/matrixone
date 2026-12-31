@@ -42,8 +42,7 @@ func TestGrantRoleWithAdminOption(t *testing.T) {
 			{"grant r1 to `u1`@`%` with Admin Option", 1, 1},
 		} {
 			sql := test.sql
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, context.Background(), sql)
 
 			grant, ok := stmt.(*tree.Grant)
 			require.True(t, ok, sql)
@@ -61,8 +60,7 @@ func TestGrantRoleWithAdminOption(t *testing.T) {
 			formatted := tree.String(stmt, dialect.MYSQL)
 			require.Contains(t, formatted, "with grant option", sql)
 
-			reparsed, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err, formatted)
+			reparsed := mustParseStatement(t, context.Background(), formatted)
 			grant2, ok := reparsed.(*tree.Grant)
 			require.True(t, ok, formatted)
 			require.True(t, grant2.GrantRole.GrantOption, formatted)
@@ -74,8 +72,7 @@ func TestGrantRoleWithAdminOption(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, stmt.(*tree.Grant).GrantRole.GrantOption)
 
-		stmt, err = ParseOne(context.Background(), "grant r1 to u1", 1)
-		require.NoError(t, err)
+		stmt = mustParseStatement(t, context.Background(), "grant r1 to u1")
 		require.False(t, stmt.(*tree.Grant).GrantRole.GrantOption)
 	})
 
@@ -114,8 +111,7 @@ func TestGrantRoleWithAdminOption(t *testing.T) {
 			"create table admin (admin int)",
 			"select admin from admin",
 		} {
-			_, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			mustParseStatement(t, context.Background(), sql)
 		}
 	})
 
@@ -126,8 +122,7 @@ func TestGrantRoleWithAdminOption(t *testing.T) {
 			"grant r1 to u1 with\nadmin option",
 			"grant r1 to u1 with AdMiN OPTION",
 		} {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			grant, ok := stmt.(*tree.Grant)
 			require.True(t, ok, sql)
 			require.True(t, grant.GrantRole.GrantOption, sql)
@@ -159,8 +154,7 @@ func TestShowGrantsParsesForUsersGrantedViaAdminOption(t *testing.T) {
 		"show grants for u31806a",
 		"show grants for current_user()",
 	} {
-		_, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		mustParseStatement(t, context.Background(), sql)
 	}
 }
 
@@ -178,8 +172,7 @@ func TestShowGrantsParsesForUsersGrantedViaAdminOption(t *testing.T) {
 func TestGrantAdminOptionExecutableCommentBoundary(t *testing.T) {
 	t.Run("role grant admin option across an executable comment", func(t *testing.T) {
 		const sql = "grant r to u with /*!80000 admin */ option"
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		grant, ok := stmt.(*tree.Grant)
 		require.True(t, ok, sql)
 		require.Equal(t, tree.GrantTypeRole, grant.Typ, sql)
@@ -188,23 +181,20 @@ func TestGrantAdminOptionExecutableCommentBoundary(t *testing.T) {
 		require.Len(t, grant.GrantRole.Users, 1, sql)
 		formatted := tree.String(stmt, dialect.MYSQL)
 		require.Contains(t, formatted, "with grant option", sql)
-		reparsed, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		reparsed := mustParseStatement(t, context.Background(), formatted)
 		require.True(t, reparsed.(*tree.Grant).GrantRole.GrantOption, formatted)
 	})
 
 	t.Run("legacy grant option across the same boundary", func(t *testing.T) {
 		const sql = "grant r1 to u1 with /*!80000 grant */ option"
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		grant, ok := stmt.(*tree.Grant)
 		require.True(t, ok, sql)
 		require.Equal(t, tree.GrantTypeRole, grant.Typ, sql)
 		require.True(t, grant.GrantRole.GrantOption, sql)
 		formatted := tree.String(stmt, dialect.MYSQL)
 		require.Contains(t, formatted, "with grant option", sql)
-		reparsed, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		reparsed := mustParseStatement(t, context.Background(), formatted)
 		require.True(t, reparsed.(*tree.Grant).GrantRole.GrantOption, formatted)
 	})
 
@@ -231,8 +221,7 @@ func TestGrantAdminOptionExecutableCommentBoundary(t *testing.T) {
 	t.Run("public entry recovers after a failed statement", func(t *testing.T) {
 		_, err := ParseOne(context.Background(), "grant r to u with /*!80000 admin */ nonsense", 1)
 		require.Error(t, err)
-		stmt, err := ParseOne(context.Background(), "grant r to u with /*!80000 admin */ option", 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), "grant r to u with /*!80000 admin */ option")
 		require.True(t, stmt.(*tree.Grant).GrantRole.GrantOption)
 	})
 }

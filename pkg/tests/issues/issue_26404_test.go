@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,13 +35,10 @@ func TestIssue26404MixedDataBranchLifecycleDoesNotDeadlock(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn0, err := c.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := c.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, c, 0)
+		cn1 := testutils.RequireCN(t, c, 1)
 		openDB := func(port int64) *sql.DB {
-			db, openErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-			require.NoError(t, openErr)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 			db.SetMaxOpenConns(1)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
@@ -89,15 +87,15 @@ func runIssue26404CloneLifecycleOrderScenario(
 		cleanup(cleanupCtx)
 	}()
 
-	execSQLRequire(t, ctx, cloneDB, "create database `"+sourceDB+"`")
-	execSQLRequire(t, ctx, cloneDB, "create database `"+otherDB+"`")
-	execSQLRequire(t, ctx, cloneDB,
+	testutils.RequireExec(t, ctx, cloneDB, "create database `"+sourceDB+"`")
+	testutils.RequireExec(t, ctx, cloneDB, "create database `"+otherDB+"`")
+	testutils.RequireExec(t, ctx, cloneDB,
 		"create table `"+sourceDB+"`.`docs` (id int primary key, body text)")
-	execSQLRequire(t, ctx, cloneDB,
+	testutils.RequireExec(t, ctx, cloneDB,
 		"insert into `"+sourceDB+"`.`docs` values (1, 'matrixone branch regression')")
-	execSQLRequire(t, ctx, cloneDB,
+	testutils.RequireExec(t, ctx, cloneDB,
 		"create fulltext index `ft_body` on `"+sourceDB+"`.`docs` (`body`)")
-	execSQLRequire(t, ctx, cloneDB,
+	testutils.RequireExec(t, ctx, cloneDB,
 		"create view `"+sourceDB+"`.`docs_view` as select id, body from `"+sourceDB+"`.`docs`")
 
 	holder, featureRegistryID := lockIssue26404LineageGate(t, ctx, cloneDB, holderDB)
@@ -125,8 +123,7 @@ func runIssue26404CloneLifecycleOrderScenario(
 	// This DROP takes the same global lineage -> catalog path as the mixed
 	// workload. It must finish while the clone is still waiting at lineage;
 	// a clone that reached catalog first closes the original two-transaction cycle.
-	_, err := holder.ExecContext(ctx, "drop database `"+otherDB+"`")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, holder, "drop database `"+otherDB+"`")
 	require.NoError(t, holder.Commit())
 	finishCtx, finishCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer finishCancel()
@@ -165,15 +162,15 @@ func runIssue26404DiffLifecycleOrderScenario(
 		cleanup(cleanupCtx)
 	}()
 
-	execSQLRequire(t, ctx, diffDB, "create database `"+branchDB+"`")
-	execSQLRequire(t, ctx, diffDB, "create database `"+otherDB+"`")
-	execSQLRequire(t, ctx, diffDB,
+	testutils.RequireExec(t, ctx, diffDB, "create database `"+branchDB+"`")
+	testutils.RequireExec(t, ctx, diffDB, "create database `"+otherDB+"`")
+	testutils.RequireExec(t, ctx, diffDB,
 		"create table `"+branchDB+"`.`base` (id int primary key, value int)")
-	execSQLRequire(t, ctx, diffDB,
+	testutils.RequireExec(t, ctx, diffDB,
 		"insert into `"+branchDB+"`.`base` values (1, 10), (2, 20)")
-	execSQLRequire(t, ctx, diffDB,
+	testutils.RequireExec(t, ctx, diffDB,
 		"data branch create table `"+branchDB+"`.`child` from `"+branchDB+"`.`base`")
-	execSQLRequire(t, ctx, diffDB,
+	testutils.RequireExec(t, ctx, diffDB,
 		"update `"+branchDB+"`.`child` set value = 200 where id = 2")
 
 	holder, featureRegistryID := lockIssue26404LineageGate(t, ctx, diffDB, holderDB)
@@ -199,8 +196,7 @@ func runIssue26404DiffLifecycleOrderScenario(
 		"Data Branch DIFF did not wait at the lineage gate")
 	require.False(t, diff.completed(), "Data Branch DIFF returned before the lineage gate was released")
 
-	_, err := holder.ExecContext(ctx, "drop database `"+otherDB+"`")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, holder, "drop database `"+otherDB+"`")
 	require.NoError(t, holder.Commit())
 	finishCtx, finishCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer finishCancel()
@@ -228,10 +224,8 @@ func lockIssue26404LineageGate(
 	holder, err := holderDB.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = holder.Rollback() })
-	_, err = holder.ExecContext(ctx,
-		"select feature_code from mo_catalog.mo_feature_registry "+
-			"where feature_code='SNAPSHOT' for update")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, holder, "select feature_code from mo_catalog.mo_feature_registry "+
+		"where feature_code='SNAPSHOT' for update")
 	return holder, featureRegistryID
 }
 
@@ -257,17 +251,17 @@ func runIssue26404LifecycleOrderScenario(
 		cleanup(cleanupCtx)
 	}()
 
-	execSQLRequire(t, ctx, mutationDB, "create database `"+branchDB+"`")
-	execSQLRequire(t, ctx, mutationDB, "create database `"+otherDB+"`")
-	execSQLRequire(t, ctx, mutationDB,
+	testutils.RequireExec(t, ctx, mutationDB, "create database `"+branchDB+"`")
+	testutils.RequireExec(t, ctx, mutationDB, "create database `"+otherDB+"`")
+	testutils.RequireExec(t, ctx, mutationDB,
 		"create table `"+branchDB+"`.`base` (id int primary key, value int)")
-	execSQLRequire(t, ctx, mutationDB,
+	testutils.RequireExec(t, ctx, mutationDB,
 		"insert into `"+branchDB+"`.`base` values (1, 10), (2, 20)")
-	execSQLRequire(t, ctx, mutationDB,
+	testutils.RequireExec(t, ctx, mutationDB,
 		"data branch create table `"+branchDB+"`.`dst` from `"+branchDB+"`.`base`")
-	execSQLRequire(t, ctx, mutationDB,
+	testutils.RequireExec(t, ctx, mutationDB,
 		"data branch create table `"+branchDB+"`.`src` from `"+branchDB+"`.`base`")
-	execSQLRequire(t, ctx, mutationDB,
+	testutils.RequireExec(t, ctx, mutationDB,
 		"update `"+branchDB+"`.`src` set value = 200 where id = 2")
 
 	var destinationTableID, featureRegistryID uint64
@@ -286,9 +280,7 @@ func runIssue26404LifecycleOrderScenario(
 			_ = holder.Rollback()
 		}
 	}()
-	_, err = holder.ExecContext(ctx,
-		"update `"+branchDB+"`.`dst` set value = 100 where id = 2")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, holder, "update `"+branchDB+"`.`dst` set value = 100 where id = 2")
 
 	operationCtx, cancelOperations := context.WithCancel(ctx)
 	operations := make([]*issue26404Operation, 0, 2)

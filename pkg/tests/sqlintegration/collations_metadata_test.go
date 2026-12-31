@@ -68,22 +68,19 @@ func TestCollationsMetadataUpgrade(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		svc := cn.RawService().(cnservice.Service)
 		internal := svc.GetSQLExecutor()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		require.NoError(t, testutils.WaitSystemBootstrap(ctx, db))
 		const account = "collations_metadata_upgrade"
 		defer cleanupSQLIntegration(t, cn, "drop account if exists "+account)
-		execSQLRequire(t, ctx, db, "create account "+account+" admin_name 'root' identified by '111'")
+		testutils.RequireExec(t, ctx, db, "create account "+account+" admin_name 'root' identified by '111'")
 		var accountID int32
 		require.NoError(t, db.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name=?", account).Scan(&accountID))
-		tenantDB, err := sql.Open("mysql", fmt.Sprintf(account+"#root#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		tenantDB := testutils.OpenMySQL(t, fmt.Sprintf(account+"#root#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		defer tenantDB.Close()
 		tenantDB.SetMaxOpenConns(1)
 

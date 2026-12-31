@@ -23,7 +23,7 @@ import (
 )
 
 func TestUpdateRowNumberPriorityOrdersWithinPhysicalRow(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_UPDATE, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(plan.Query_UPDATE, newTestCompiler(t, true), false, true)
 	ctx := NewBindContext(builder, nil)
 	tag := builder.genNewBindTag()
 	input := &plan.Node{

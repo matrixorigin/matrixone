@@ -75,8 +75,7 @@ func TestMCAPSyntaxRejectsTextTails(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
-	stmt, err := ParseOne(context.Background(), "load data infile 'r.csv' into table t (a,@x) set b=@x", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "load data infile 'r.csv' into table t (a,@x) set b=@x")
 	load := stmt.(*tree.Load)
 	require.Empty(t, load.MCAPMappings)
 	require.Equal(t, tree.TableNames{load.Table}, load.TargetTables())

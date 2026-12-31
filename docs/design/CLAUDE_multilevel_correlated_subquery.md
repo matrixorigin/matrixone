@@ -4,7 +4,7 @@
 - 状态：**r4 待技术评审，未批准；BLOCKED FOR IMPLEMENTATION。** 本 PR 仅修改文档，不实现或关闭需求。这里给出开发侧选定合同，不将“已回答意见”当作 reviewer 批准或运行证据。
 - 源码基线：`mo/main@c2c1031d0ba4b1034849f6bd3d267252a11eb6c9`，2026-10-09 merge；Go 1.27.1，最新 MORPC=107。实现时重新检查协议分配，不预占版本号。
 - r3 四项评审分别由第 3–5 节（执行/frame）、第 2/6 节（Steps/transport）、第 7 节（入口）、第 8–9 节（资源/性能）回答；第 10 节给出共同 trace，第 12 节记录取舍。
-- [r0–r3 历史调查/基准附录](CLAUDE_multilevel_correlated_subquery_history.md)保留原始事实和已废弃候选。**本正文是唯一现行合同**；附录不是另一组可任选接口或当前 head 验收。
+- 本文定义执行和验证契约。[r0–r3 的历史基准与候选方案](https://github.com/matrixorigin/matrixone/blob/dcbaa1e28bab7236a5304c6141d6d474e313529f/docs/design/CLAUDE_multilevel_correlated_subquery_history.md)可用于复查当时的实验条件。
 
 ## 1. 目标与不变量
 

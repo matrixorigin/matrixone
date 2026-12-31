@@ -28,7 +28,7 @@ import (
 )
 
 func newVectorJoinMockCtx(t testing.TB) *customMockCompilerContext {
-	baseMockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	baseMockCtx := newTestCompiler(t, false)
 	return &customMockCompilerContext{
 		MockCompilerContext: baseMockCtx,
 		resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {

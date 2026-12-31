@@ -144,7 +144,7 @@ func TestTimestampAddSecondDecimalCoefficients(t *testing.T) {
 // Compare the replaced lexical conversion and the current typed path on the
 // same vectors. This measures normalization, independently of SQL scheduling.
 func BenchmarkTimestampAddSecondDecimal(b *testing.B) {
-	proc := newMemoryFunctionTestProcess(b)
+	proc := testutil.NewPlanProcess(b)
 	for _, oid := range []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256} {
 		const rows = 1024
 		wanted := make([]int64, rows)

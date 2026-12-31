@@ -17,31 +17,27 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestDeadlockMySQLRetryIdentity(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		_, err = db.ExecContext(ctx, "create database deadlock_retry_identity")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create database deadlock_retry_identity")
 		defer cleanupSQLIntegration(t, cn, "drop database deadlock_retry_identity")
-		_, err = db.ExecContext(ctx, "create table deadlock_retry_identity.t(id int primary key, v int)")
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "insert into deadlock_retry_identity.t values (1,10),(2,20)")
+		testutils.RequireExec(t, ctx, db, "create table deadlock_retry_identity.t(id int primary key, v int)")
+		_, err := db.ExecContext(ctx, "insert into deadlock_retry_identity.t values (1,10),(2,20)")
 		require.NoError(t, err)
 		// Repeat on the same table and connections to prove locks and transaction
 		// state are reusable after a victim rollback and whole-transaction retry.

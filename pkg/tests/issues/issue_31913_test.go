@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,23 +37,14 @@ func issue31913UnionDateAndTime(t *testing.T, conn *sql.Conn) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 
-	_, err := conn.ExecContext(ctx, "create database if not exists "+dbName)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "create database if not exists "+dbName)
 	defer dropOwnedDatabase(t, conn, dbName)
-	_, err = conn.ExecContext(ctx, "use "+dbName)
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx,
-		"drop table if exists a_31913, b_31913, c_31913, c3_31913, ct_31913, cd_31913")
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, "create table a_31913 (d date)")
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, "create table b_31913 (t time(6))")
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, "insert into a_31913 values ('2024-01-01')")
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx,
-		"insert into b_31913 values ('10:30:00'), ('23:00:00.123456'), ('10:30:00')")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "use "+dbName)
+	testutils.RequireExec(t, ctx, conn, "drop table if exists a_31913, b_31913, c_31913, c3_31913, ct_31913, cd_31913")
+	testutils.RequireExec(t, ctx, conn, "create table a_31913 (d date)")
+	testutils.RequireExec(t, ctx, conn, "create table b_31913 (t time(6))")
+	testutils.RequireExec(t, ctx, conn, "insert into a_31913 values ('2024-01-01')")
+	testutils.RequireExec(t, ctx, conn, "insert into b_31913 values ('10:30:00'), ('23:00:00.123456'), ('10:30:00')")
 
 	// UNION ALL keeps every row and the time-of-day of every TIME value.
 	hmsu := func(query string) [][4]int64 {
@@ -99,8 +91,7 @@ func issue31913UnionDateAndTime(t *testing.T, conn *sql.Conn) {
 
 	// CTAS persists the widened datetime type with the widest FSP and the
 	// values keep their time-of-day.
-	_, err = conn.ExecContext(ctx, "create table c_31913 as "+unionAll)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "create table c_31913 as "+unionAll)
 	var dataType string
 	var datetimePrecision int64
 	require.NoError(t, conn.QueryRowContext(ctx,
@@ -126,8 +117,7 @@ func issue31913UnionDateAndTime(t *testing.T, conn *sql.Conn) {
 		{10, 11, 12, 123000},
 		{10, 30, 0, 0},
 	}, hmsu("select hour(x), minute(x), second(x), microsecond(x) from ("+threeBranch+") u order by 1, 2, 3, 4"))
-	_, err = conn.ExecContext(ctx, "create table c3_31913 as "+threeBranch)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "create table c3_31913 as "+threeBranch)
 	require.NoError(t, conn.QueryRowContext(ctx,
 		"select lower(data_type), datetime_precision from information_schema.columns where table_schema = database() and table_name = 'c3_31913' and column_name = 'x'").
 		Scan(&dataType, &datetimePrecision))
@@ -176,14 +166,12 @@ func issue31913UnionDateAndTime(t *testing.T, conn *sql.Conn) {
 	require.Equal(t, int64(1), n, "EXCEPT keeps the DATE row the TIME branch does not contain")
 
 	// Same-family controls: unchanged types persist through CTAS.
-	_, err = conn.ExecContext(ctx, "create table ct_31913 as select t as x from b_31913 union select t from b_31913")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "create table ct_31913 as select t as x from b_31913 union select t from b_31913")
 	require.NoError(t, conn.QueryRowContext(ctx,
 		"select lower(data_type) from information_schema.columns where table_schema = database() and table_name = 'ct_31913' and column_name = 'x'").
 		Scan(&dataType))
 	require.Equal(t, "time", dataType)
-	_, err = conn.ExecContext(ctx, "create table cd_31913 as select d as x from a_31913 union select d from a_31913")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "create table cd_31913 as select d as x from a_31913 union select d from a_31913")
 	require.NoError(t, conn.QueryRowContext(ctx,
 		"select lower(data_type) from information_schema.columns where table_schema = database() and table_name = 'cd_31913' and column_name = 'x'").
 		Scan(&dataType))

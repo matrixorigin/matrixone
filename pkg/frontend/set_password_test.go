@@ -52,8 +52,6 @@ func setPasswordSqlForms() []string {
 // is closed immediately, including on assertion failures.
 func TestExecInFrontendSetPasswordRejectedForAllForms(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	msgs := make(map[string]string)
 	for _, sql := range setPasswordSqlForms() {
@@ -63,9 +61,9 @@ func TestExecInFrontendSetPasswordRejectedForAllForms(t *testing.T) {
 			require.Len(t, stmts, 1)
 			require.IsType(t, &tree.SetPassword{}, stmts[0])
 
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			defer ses.Close()
-			execCtx := newTestExecCtx(ctx, ctrl)
+			execCtx := &ExecCtx{reqCtx: ctx}
 			execCtx.ses = ses
 			execCtx.stmt = stmts[0]
 			execCtx.sqlOfStmt = sql
@@ -109,7 +107,7 @@ type txnTerminalCounts struct {
 // this fixture's mocks.
 func freshDoComQuerySession(t *testing.T, ctrl *gomock.Controller) (*Session, *ExecCtx, *txnTerminalCounts) {
 	t.Helper()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
 

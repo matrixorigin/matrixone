@@ -12,6 +12,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { runInNewContext } = require('node:vm');
 const { releaseSupersededRuns, releaseClosedPullRequestRuns, releaseCompletedCoverageWorkers,
   isSuperseded } = require('./cancel-superseded.cjs');
 
@@ -27,6 +28,7 @@ function harness({ candidates = [older()], cancel, force, tick, get, pr, prGet, 
   let elapsed = 0;
   const actions = {
     getWorkflow: async args => {
+      if (args.workflow_id === 'approved-pr-ci.yml') return { data: { id: 44 } };
       assert.equal(args.workflow_id, 'entrypoint.yaml');
       return { data: { id: 42 } };
     },
@@ -35,10 +37,10 @@ function harness({ candidates = [older()], cancel, force, tick, get, pr, prGet, 
       return { data: { ...runs.get(args.run_id) } };
     },
     listWorkflowRuns: async args => {
-      assert.equal(args.workflow_id, 42);
+      assert.ok([42, 44].includes(args.workflow_id));
       assert.equal(args.branch, 'fix/test');
       assert.equal(args.event, 'pull_request_target');
-      const rows = candidates.filter(run => run.status === args.status);
+      const rows = candidates.filter(run => run.status === args.status && run.workflow_id === args.workflow_id);
       return { data: { total_count: rows.length, workflow_runs: rows } };
     },
     cancelWorkflowRun: async args => {
@@ -85,11 +87,12 @@ test('label delivery cannot replace native CI, or be replaced by an unrelated le
 const originalHead = 'a'.repeat(40);
 const newHead = 'b'.repeat(40);
 const entrypoint = { path: '.github/workflows/entrypoint.yaml', repository: { id: 8 } };
+const approval = { path: '.github/workflows/approved-pr-ci.yml', workflow_id: 44 };
 
 function mainUpdate({ target, ...options } = {}) {
   const pr = { number: 123, state: 'open', base: { ref: 'main', repo: { id: 8 } },
     head: { ref: 'fix/test', repo: { id: 7 }, sha: newHead } };
-  const candidate = older({ ...entrypoint, status: 'in_progress', head_sha: originalHead,
+  const candidate = older({ ...entrypoint, ...approval, status: 'in_progress', head_sha: originalHead,
     display_title: 'CI label 123 ' + originalHead, ...target });
   const h = harness({ ...options, pr, candidates: [candidate] });
   Object.assign(h.runs.get(200), entrypoint, { display_title: 'PR #123 synchronize · title', head_sha: newHead });
@@ -122,6 +125,9 @@ test('a late sync cannot displace approved tests for the same head or a differen
     { repository: { id: 9 } },
     { head_sha: undefined },
     { path: '.github/workflows/other.yaml' },
+    { workflow_id: 42 },
+    { ...entrypoint },
+    { ...approval, display_title: 'PR #123 opened · change' },
     { run_attempt: 2, run_started_at: '2026-09-11T08:20:00Z' },
   ]) {
     const h = mainUpdate({ target });
@@ -131,7 +137,7 @@ test('a late sync cannot displace approved tests for the same head or a differen
 });
 
 test('obsolete native CI also uses the current PR revision as cancellation authority', async () => {
-  const h = mainUpdate({ target: { display_title: 'PR #123 opened · old title' },
+  const h = mainUpdate({ target: { ...entrypoint, workflow_id: 42, display_title: 'PR #123 opened · old title' },
     tick(runs) { runs.get(100).status = 'completed'; } });
   await h.run();
   assert.deepEqual(h.calls, [['cancel', 100, 0]]);
@@ -257,8 +263,23 @@ test('unusually large discovery fails rather than claiming all runs were inspect
   assert.deepEqual(h.calls, []);
 });
 
+const workflow = readFileSync(join(__dirname, '../workflows/ci-cancellation.yml'), 'utf8');
+
+test('only completions that can leave Coverage workers behind allocate a cleanup runner', () => {
+  const condition = workflow.match(/    if: >-\n([\s\S]*?)\n    runs-on:/)[1];
+  const release = (conclusion, display_title) => runInNewContext(condition, {
+    github: { event_name: 'workflow_run', ref: 'refs/heads/main', event: {
+      repository: { default_branch: 'main' }, action: 'completed', workflow_run: { conclusion, display_title },
+    } },
+    format: (s, branch) => s.replace('{0}', branch),
+  });
+  for (const title of ['PR 123 title', 'PR #123 synchronize · title', undefined]) {
+    for (const result of ['success', 'skipped']) assert.equal(release(result, title), false);
+    for (const result of ['failure', 'cancelled', 'timed_out']) assert.equal(release(result, title), true);
+  }
+});
+
 test('controller stays outside producer concurrency and uses only trusted code with bounded execution', () => {
-  const workflow = readFileSync(join(__dirname, '../workflows/ci-cancellation.yml'), 'utf8');
   assert.match(workflow, /workflow_run:\n    workflows: \['MatrixOne ALL CI'\]\n    types: \[requested, completed\]/);
   assert.match(workflow, /releaseCompletedCoverageWorkers/);
   assert.match(workflow, /workflow_dispatch:/);
@@ -285,6 +306,7 @@ function closedHarness(options = {}) {
     head: { ref: 'fix/test', repo: { id: 7, owner: { login: 'author' } } }, ...options.pr };
   const h = harness({ ...options, pr });
   h.options.context.payload = { action: 'closed', pull_request: structuredClone(pr) };
+  h.options.includeApprovals = options.includeApprovals ?? true;
   h.run = () => releaseClosedPullRequestRuns(h.options);
   return h;
 }
@@ -298,7 +320,7 @@ test('closing a PR cancels all active matching runs, then escalates with the sha
 
 test('a shared branch only releases the closed main PR’s identified native and label runs', async () => {
   const main = { ...entrypoint, head_sha: originalHead, status: 'in_progress' };
-  const label = older({ ...main, display_title: 'CI label 123 ' + originalHead });
+  const label = older({ ...main, ...approval, display_title: 'CI label 123 ' + originalHead });
   const native = older({ ...main, id: 101, display_title: 'PR #123 synchronize · change' });
   const candidates = [label, native,
     older({ ...main, id: 102, display_title: 'PR #124 opened · other PR' }),
@@ -310,12 +332,35 @@ test('a shared branch only releases the closed main PR’s identified native and
   const openPRs = [{ number: 124, base: { ref: '4.2-dev' } }];
   const h = closedHarness({ candidates, pr, openPRs });
   await h.run();
-  assert.deepEqual(h.calls, [['cancel', 100, 0], ['cancel', 101, 0],
-    ['force', 100, 120000], ['force', 101, 120000]]);
+  assert.deepEqual(h.calls, [['cancel', 101, 0], ['cancel', 100, 0],
+    ['force', 101, 120000], ['force', 100, 120000]]);
   const reopened = closedHarness({ candidates: [label], pr, openPRs,
     prGet(live, calls) { if (calls.length) live.state = 'open'; } });
   await reopened.run();
   assert.deepEqual(reopened.calls, [['cancel', 100, 0]]);
+});
+
+test('inactive and release runs never look up the approval workflow', async () => {
+  for (const h of [harness(), closedHarness({ includeApprovals: false })]) {
+    const actions = h.options.github.rest.actions;
+    const get = actions.getWorkflow;
+    actions.getWorkflow = args => {
+      assert.equal(args.workflow_id, 'entrypoint.yaml');
+      return get(args);
+    };
+    await h.run();
+    assert.deepEqual(h.calls, [['cancel', 100, 0], ['force', 100, 120000]]);
+  }
+});
+
+test('incomplete approval discovery cannot authorize cancellation', async () => {
+  const h = mainUpdate();
+  const actions = h.options.github.rest.actions;
+  const list = actions.listWorkflowRuns;
+  actions.listWorkflowRuns = args => args.workflow_id === 44
+    ? { data: { total_count: 1, workflow_runs: [] } } : list(args);
+  await assert.rejects(h.run(), /Incomplete active run history/);
+  assert.deepEqual(h.calls, []);
 });
 
 test('closing after a base change releases the same PR’s original main runs', async () => {
@@ -323,7 +368,7 @@ test('closing after a base change releases the same PR’s original main runs', 
   const run = { ...entrypoint, head_sha: originalHead, status: 'in_progress' };
   const candidates = [
     older({ ...run, display_title: 'PR #123 synchronize · change' }),
-    older({ ...run, id: 101, display_title: 'CI label 123 ' + originalHead }),
+    older({ ...run, ...approval, id: 101, display_title: 'CI label 123 ' + originalHead }),
     older({ ...run, id: 102, display_title: 'PR #124 synchronize · other' }),
   ];
   const h = closedHarness({ pr, candidates, cancel(runs, id) { runs.get(id).status = 'completed'; } });

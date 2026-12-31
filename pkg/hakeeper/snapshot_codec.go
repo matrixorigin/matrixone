@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"fmt"
 
+	"google.golang.org/protobuf/encoding/protowire"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 )
@@ -182,7 +184,10 @@ func unmarshalHAKeeperSnapshot(data []byte) (pb.HAKeeperRSMState, error) {
 		return pb.HAKeeperRSMState{}, moerr.NewInvalidInputNoCtx("unknown HAKeeper snapshot format")
 	default:
 		if err := decoded.Unmarshal(data); err != nil {
-			return pb.HAKeeperRSMState{}, err
+			decoded, err = unmarshalLegacy42HAKeeperSnapshot(data, err)
+			if err != nil {
+				return pb.HAKeeperRSMState{}, err
+			}
 		}
 		if catalogMetadataBarrierEnabled(&decoded) || decoded.CatalogMetadataBarrierRequiredProtocolVersion != 0 {
 			return pb.HAKeeperRSMState{}, moerr.NewInvalidInputNoCtx("legacy snapshot contains catalog metadata barrier state")
@@ -192,6 +197,57 @@ func unmarshalHAKeeperSnapshot(data []byte) (pb.HAKeeperRSMState, error) {
 		}
 	}
 	if err := validateCatalogMetadataEvidence(&decoded); err != nil {
+		return pb.HAKeeperRSMState{}, err
+	}
+	if err := validateLegacy42GCReaderRegistry(decoded.Legacy42GCReaders); err != nil {
+		return pb.HAKeeperRSMState{}, err
+	}
+	return decoded, nil
+}
+
+// A bare 4.2-dev snapshot used field 23 for TN WAL assignments. Strip only
+// that obsolete mapping and let the current decoder check all shared fields.
+func unmarshalLegacy42HAKeeperSnapshot(data []byte, decodeErr error) (pb.HAKeeperRSMState, error) {
+	const (
+		assignmentField = 23
+		registryField   = 51
+	)
+	var compatible []byte
+	for remaining := data; len(remaining) > 0; {
+		number, kind, n := protowire.ConsumeField(remaining)
+		if n < 0 || (number > assignmentField && number != registryField) {
+			return pb.HAKeeperRSMState{}, decodeErr
+		}
+		field := remaining[:n]
+		remaining = remaining[n:]
+		if number != assignmentField {
+			if compatible != nil {
+				compatible = append(compatible, field...)
+			}
+			continue
+		}
+		if kind != protowire.BytesType {
+			return pb.HAKeeperRSMState{}, decodeErr
+		}
+		_, _, tagLen := protowire.ConsumeTag(field)
+		value, _ := protowire.ConsumeBytes(field[tagLen:])
+		var entry pb.Legacy42TNWALAssignmentEntry
+		if err := entry.Unmarshal(value); err != nil {
+			return pb.HAKeeperRSMState{}, err
+		}
+		if entry.ShardID == 0 || entry.Value.ReplicaID == 0 || entry.Value.Epoch == 0 {
+			return pb.HAKeeperRSMState{}, moerr.NewInvalidInputNoCtx("invalid 4.2-dev TN WAL assignment")
+		}
+		if compatible == nil {
+			prefixLen := len(data) - len(remaining) - n
+			compatible = append(make([]byte, 0, len(data)-n), data[:prefixLen]...)
+		}
+	}
+	if compatible == nil {
+		return pb.HAKeeperRSMState{}, decodeErr
+	}
+	decoded := pb.NewRSMState()
+	if err := decoded.Unmarshal(compatible); err != nil {
 		return pb.HAKeeperRSMState{}, err
 	}
 	return decoded, nil

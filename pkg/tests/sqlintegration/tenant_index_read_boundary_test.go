@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,17 +32,15 @@ func TestTenantAdminIndexReadBoundary(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		open := func(login string) *sql.DB {
-			db, e := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", login, port))
-			require.NoError(t, e)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", login, port))
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
 		sys := open("dump")
-		_, err = sys.ExecContext(ctx, "create account test_index_reader admin_name 'admin' identified by '111'")
+		_, err := sys.ExecContext(ctx, "create account test_index_reader admin_name 'admin' identified by '111'")
 		require.NoError(t, err)
 		defer cleanupSQLIntegration(t, cn, "drop account if exists test_index_reader", "drop account if exists test_index_other")
 		admin := open("test_index_reader#admin")
@@ -71,15 +70,13 @@ func TestTenantAdminIndexReadBoundary(t *testing.T) {
 		var before, after int
 		require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from "+target).Scan(&before))
 		require.Equal(t, 2, before)
-		prepared, err := admin.PrepareContext(ctx, "select count(*) from "+target)
-		require.NoError(t, err)
+		prepared := testutils.RequirePrepare(t, ctx, admin, "select count(*) from "+target)
 		defer prepared.Close()
 		require.NoError(t, prepared.QueryRowContext(ctx).Scan(&after))
 		require.Equal(t, before, after)
 		// Both prepare protocols must bind the permitted read, then observe a
 		// role change on the same connection before reusing their handles.
-		active, err := admin.Conn(ctx)
-		require.NoError(t, err)
+		active := testutils.RequireConn(t, ctx, admin)
 		defer active.Close()
 		_, err = active.ExecContext(ctx, "set enable_remap_hint = 0")
 		require.NoError(t, err)
@@ -159,8 +156,7 @@ func TestTenantAdminIndexReadBoundary(t *testing.T) {
 		require.True(t, errors.As(err, &sqlErr))
 		require.EqualValues(t, 20101, sqlErr.Number)
 
-		_, err = sys.ExecContext(ctx, "create account test_index_other admin_name 'admin' identified by '111'")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, sys, "create account test_index_other admin_name 'admin' identified by '111'")
 		other := open("test_index_other#admin")
 		_, err = other.ExecContext(ctx, "create database index_boundary")
 		require.NoError(t, err)

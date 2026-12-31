@@ -42,8 +42,7 @@ func TestStatementDigestFunctions(t *testing.T) {
 
 	t.Run("bind and execute by encoded ID", func(t *testing.T) {
 		arg := types.T_varchar.ToType()
-		bound, err := GetFunctionByName(t.Context(), "statement_digest_text", []types.Type{arg})
-		require.NoError(t, err)
+		bound := mustResolveFunction(t, t.Context(), "statement_digest_text", []types.Type{arg})
 		// Bound expressions carry the numeric ID and overload ordinal.
 		id := EncodeOverloadID(665, 0)
 		require.Equal(t, id, bound.GetEncodedOverloadID())
@@ -317,8 +316,7 @@ func TestStatementDigestHashOverloads(t *testing.T) {
 	for i, oid := range []types.T{types.T_varchar, types.T_text, types.T_blob} {
 		t.Run(oid.String(), func(t *testing.T) {
 			arg := oid.ToType()
-			fn, err := GetFunctionByName(t.Context(), "statement_digest", []types.Type{arg})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, t.Context(), "statement_digest", []types.Type{arg})
 			require.Equal(t, EncodeOverloadID(666, int32(i)), fn.GetEncodedOverloadID())
 			require.Equal(t, types.T_varchar, fn.GetReturnType().Oid)
 			require.Equal(t, int32(64), fn.GetReturnType().Width)
@@ -355,8 +353,7 @@ func TestStatementDigestHashOverloads(t *testing.T) {
 func TestStatementDigestHashJSON(t *testing.T) {
 	proc := testutil.NewProc(t)
 	arg := types.T_json.ToType()
-	fn, err := GetFunctionByName(t.Context(), "statement_digest", []types.Type{arg})
-	require.NoError(t, err)
+	fn := mustResolveFunction(t, t.Context(), "statement_digest", []types.Type{arg})
 	obj, err := types.ParseStringToByteJson(`{"k":1}`)
 	require.NoError(t, err)
 	raw, err := obj.Marshal()

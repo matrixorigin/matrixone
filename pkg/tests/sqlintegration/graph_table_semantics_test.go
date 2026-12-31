@@ -16,12 +16,12 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,8 +51,7 @@ func TestGraphTableMultiplicityAndNulls(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		const database = "pgq_multiplicity"
 		db, conn := openGraphDatabase(t, ctx, cn, database)
 		defer db.Close()
@@ -140,8 +139,7 @@ func TestGraphTableCompositeKeys(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		const database = "pgq_composite"
 		db, conn := openGraphDatabase(t, ctx, cn, database)
 		defer db.Close()
@@ -189,8 +187,7 @@ func TestGraphTableLabelsAndTypedNulls(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		const database = "pgq_labels"
 		db, conn := openGraphDatabase(t, ctx, cn, database)
 		defer db.Close()
@@ -226,7 +223,7 @@ func TestGraphTableLabelsAndTypedNulls(t *testing.T) {
 
 		// No owns edge starts where another one ends.
 		require.Empty(t, graphRows(t, ctx, conn, "select * from graph_table(ownership match (a)-[is owns]->{2}(b) columns (b.name as n))"))
-		err = graphQueryError(ctx, conn, "select * from graph_table(ownership match (a)-[is owns]->*(b) columns (b.name as n))")
+		err := graphQueryError(ctx, conn, "select * from graph_table(ownership match (a)-[is owns]->*(b) columns (b.name as n))")
 		require.ErrorContains(t, err, "without an upper bound")
 		require.Equal(t, []string{"1"}, graphRows(t, ctx, conn, "select 1"))
 	})
@@ -237,8 +234,7 @@ func TestGraphTableDeclarationScope(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		const (
 			database = "pgq_scope"
@@ -255,18 +251,17 @@ func TestGraphTableDeclarationScope(t *testing.T) {
 		defer registerGraph(t, ctx, conn, graphOrgDecl)()
 		require.Empty(t, graphRows(t, ctx, conn, managerChain("Alice", 1)))
 
-		execSQLRequire(t, ctx, db, "create database "+other)
+		testutils.RequireExec(t, ctx, db, "create database "+other)
 		otherConn := graphConn(t, ctx, db, other)
 		defer otherConn.Close()
 		graphExec(t, ctx, otherConn, table)
-		err = graphQueryError(ctx, otherConn, managerChain("Alice", 1))
+		err := graphQueryError(ctx, otherConn, managerChain("Alice", 1))
 		require.ErrorContains(t, err, "unknown property graph")
 
-		execSQLRequire(t, ctx, db, "create account "+account+" admin_name 'admin' identified by '111'")
-		tenant, err := sql.Open("mysql", fmt.Sprintf("%s#admin:111@tcp(127.0.0.1:%d)/", account, port))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create account "+account+" admin_name 'admin' identified by '111'")
+		tenant := testutils.OpenMySQL(t, fmt.Sprintf("%s#admin:111@tcp(127.0.0.1:%d)/", account, port))
 		defer tenant.Close()
-		execSQLRequire(t, ctx, tenant, "create database "+database)
+		testutils.RequireExec(t, ctx, tenant, "create database "+database)
 		tenantConn := graphConn(t, ctx, tenant, database)
 		defer tenantConn.Close()
 		graphExec(t, ctx, tenantConn, table)
@@ -281,8 +276,7 @@ func TestGraphTableBaseTablePrivileges(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		const (
 			database = "pgq_privileges"
@@ -311,13 +305,11 @@ func TestGraphTableBaseTablePrivileges(t *testing.T) {
 			"grant select on table " + database + ".company to " + role,
 			"grant select on property graph " + database + ".ownership to " + role,
 		} {
-			execSQLRequire(t, ctx, db, s)
+			testutils.RequireExec(t, ctx, db, s)
 		}
-		reader, err := sql.Open("mysql", fmt.Sprintf("sys#%s#%s:%s@tcp(127.0.0.1:%d)/%s", user, role, password, port, database))
-		require.NoError(t, err)
+		reader := testutils.OpenMySQL(t, fmt.Sprintf("sys#%s#%s:%s@tcp(127.0.0.1:%d)/%s", user, role, password, port, database))
 		defer reader.Close()
-		readerConn, err := reader.Conn(ctx)
-		require.NoError(t, err)
+		readerConn := testutils.RequireConn(t, ctx, reader)
 		defer readerConn.Close()
 
 		vertexOnly := "select * from graph_table(ownership match (v is party) columns (v.name as name))"
@@ -328,7 +320,7 @@ func TestGraphTableBaseTablePrivileges(t *testing.T) {
 			err := graphQueryError(ctx, readerConn, q)
 			require.ErrorContains(t, err, "privilege", q)
 		}
-		execSQLRequire(t, ctx, db, "grant select on table "+database+".owns to "+role)
+		testutils.RequireExec(t, ctx, db, "grant select on table "+database+".owns to "+role)
 		require.Equal(t, []string{"Co"}, graphRows(t, ctx, readerConn, connected))
 		require.Empty(t, graphRows(t, ctx, readerConn, disconnected))
 	})

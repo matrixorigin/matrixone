@@ -30,21 +30,17 @@ func TestParseIcebergCatalogStatements(t *testing.T) {
 	require.IsType(t, &tree.CreateIcebergCatalog{}, stmt)
 	require.Equal(t, tree.Identifier("ksa"), stmt.(*tree.CreateIcebergCatalog).Name)
 
-	stmt, err = ParseOne(ctx, "alter iceberg catalog ksa set uri='https://new.example'", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, ctx, "alter iceberg catalog ksa set uri='https://new.example'")
 	require.IsType(t, &tree.AlterIcebergCatalog{}, stmt)
 
-	stmt, err = ParseOne(ctx, "alter iceberg catalog ksa set ('uri'='https://new.example','token_secret'='secret://catalog/token')", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, ctx, "alter iceberg catalog ksa set ('uri'='https://new.example','token_secret'='secret://catalog/token')")
 	require.IsType(t, &tree.AlterIcebergCatalog{}, stmt)
 	formattedAlter := tree.String(stmt, dialect.MYSQL)
 	require.Contains(t, formattedAlter, "set (")
 	require.NotContains(t, formattedAlter, "catalog/token")
-	_, err = ParseOne(ctx, formattedAlter, 1)
-	require.NoError(t, err)
+	mustParseStatement(t, ctx, formattedAlter)
 
-	stmt, err = ParseOne(ctx, "drop iceberg catalog if exists ksa", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, ctx, "drop iceberg catalog if exists ksa")
 	require.IsType(t, &tree.DropIcebergCatalog{}, stmt)
 }
 
@@ -61,8 +57,7 @@ func TestParseShowIcebergStatements(t *testing.T) {
 		"show iceberg tables in namespace 'sales'",
 		"show iceberg tables in namespace sales in catalog ksa",
 	} {
-		_, err := ParseOne(ctx, sql, 1)
-		require.NoError(t, err, sql)
+		mustParseStatement(t, ctx, sql)
 	}
 }
 
@@ -74,14 +69,12 @@ func TestParseIcebergExternalTable(t *testing.T) {
 	require.Equal(t, "catalog", string(createTable.IcebergParam.Options[0].Key))
 	require.Equal(t, "ksa", createTable.IcebergParam.Options[0].Val)
 
-	stmt, err = ParseOne(context.Background(), "create external table gold_orders engine = iceberg with (catalog=ksa, namespace=sales, 'table'=orders, ref=main)", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.Background(), "create external table gold_orders engine = iceberg with (catalog=ksa, namespace=sales, 'table'=orders, ref=main)")
 	createTable = stmt.(*tree.CreateTable)
 	require.NotNil(t, createTable.IcebergParam)
 	require.Empty(t, createTable.Defs)
 
-	stmt, err = ParseOne(context.Background(), "drop table gold_orders", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.Background(), "drop table gold_orders")
 	require.IsType(t, &tree.DropTable{}, stmt)
 }
 
@@ -93,8 +86,7 @@ func TestParseIcebergInsertOverwrite(t *testing.T) {
 	require.True(t, insertStmt.Overwrite)
 	require.Equal(t, "insert overwrite gold_orders select 1", tree.String(stmt, dialect.MYSQL))
 
-	stmt, err = ParseOne(ctx, "insert overwrite gold_orders partition(region = 'ksa', day = 20260624) select 1", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, ctx, "insert overwrite gold_orders partition(region = 'ksa', day = 20260624) select 1")
 	insertStmt = stmt.(*tree.Insert)
 	require.True(t, insertStmt.Overwrite)
 	require.Empty(t, insertStmt.PartitionNames)
@@ -124,11 +116,9 @@ func TestParseIcebergMergeInto(t *testing.T) {
 	formatted := tree.String(stmt, dialect.MYSQL)
 	require.Contains(t, formatted, "merge into")
 	require.Contains(t, formatted, "when not matched then insert (id) values")
-	_, err = ParseOne(ctx, formatted, 1)
-	require.NoError(t, err)
+	mustParseStatement(t, ctx, formatted)
 
-	stmt, err = ParseOne(ctx, "with s as (select 1 id) merge into gold_orders t using s on t.id = s.id when not matched then insert values (s.id)", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, ctx, "with s as (select 1 id) merge into gold_orders t using s on t.id = s.id when not matched then insert values (s.id)")
 	require.NotNil(t, stmt.(*tree.Merge).With)
 }
 
@@ -142,8 +132,7 @@ func TestParseIcebergTableRefsDoesNotBreakForUpdate(t *testing.T) {
 	require.NotNil(t, table.IcebergRef)
 	require.Equal(t, tree.IcebergRefSnapshot, table.IcebergRef.Type)
 
-	stmt, err = ParseOne(ctx, "select * from gold_orders for iceberg ref audit_branch", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, ctx, "select * from gold_orders for iceberg ref audit_branch")
 	selectStmt = stmt.(*tree.Select)
 	join = selectStmt.Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
 	table = join.Left.(*tree.AliasedTableExpr).Expr.(*tree.TableName)
@@ -151,8 +140,7 @@ func TestParseIcebergTableRefsDoesNotBreakForUpdate(t *testing.T) {
 	require.Equal(t, tree.IcebergRefNamedRef, table.IcebergRef.Type)
 	require.Equal(t, tree.Identifier("audit_branch"), table.IcebergRef.RefName)
 
-	_, err = ParseOne(ctx, "select * from gold_orders for update", 1)
-	require.NoError(t, err)
+	mustParseStatement(t, ctx, "select * from gold_orders for update")
 }
 
 func TestIcebergKeywordsRemainIdentifiers(t *testing.T) {
@@ -164,7 +152,6 @@ func TestIcebergKeywordsRemainIdentifiers(t *testing.T) {
 		"set password for iceberg = 'ppp'",
 		"show grants for iceberg",
 	} {
-		_, err := ParseOne(ctx, sql, 1)
-		require.NoError(t, err, sql)
+		mustParseStatement(t, ctx, sql)
 	}
 }

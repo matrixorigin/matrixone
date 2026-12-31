@@ -40,8 +40,7 @@ func TestODBCEscapeCastType(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), c.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), c.sql)
 			sel := stmt.(*tree.Select).Select.(*tree.SelectClause)
 			cast, ok := sel.Exprs[0].Expr.(*tree.CastExpr)
 			require.True(t, ok, "expected CastExpr, got %T", sel.Exprs[0].Expr)

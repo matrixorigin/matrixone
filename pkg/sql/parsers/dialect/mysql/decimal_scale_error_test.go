@@ -74,8 +74,7 @@ func TestFloatDecimalScaleAcceptedBoundaries(t *testing.T) {
 		{"decimal_limits", "decimal(65,30)", "decimal", 256, defines.MYSQL_TYPE_DECIMAL, 65, 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "create table t (id int, actual_column "+tc.typ+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "create table t (id int, actual_column "+tc.typ+")")
 			require.NotNil(t, stmt)
 			defer stmt.Free()
 			create := stmt.(*tree.CreateTable)

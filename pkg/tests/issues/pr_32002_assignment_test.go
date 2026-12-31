@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -34,30 +33,23 @@ func TestPR32002ReviewBoundaries(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer func() { require.NoError(t, db.Close()) }()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer func() { require.NoError(t, conn.Close()) }()
 		name := testutils.GetDatabaseName(t)
-		_, err = conn.ExecContext(ctx, "create database `"+name+"`")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create database `"+name+"`")
 		defer func() {
 			cleanup, done := context.WithTimeout(context.Background(), time.Minute)
 			defer done()
-			_, dropErr := conn.ExecContext(cleanup, "drop database if exists `"+name+"`")
-			require.NoError(t, dropErr)
+			testutils.RequireExec(t, cleanup, conn, "drop database if exists `"+name+"`")
 		}()
-		_, err = conn.ExecContext(ctx, "use `"+name+"`")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "use `"+name+"`")
 
 		exec := func(query string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		warningCodes := func() []int {
 			t.Helper()
@@ -204,8 +196,7 @@ func TestPR32002ReviewBoundaries(t *testing.T) {
 		checkWarningRows(2, 3, 5)
 		checkStored("1,2,127,127,127")
 		exec("truncate table mixed_warnings")
-		stmt, err := conn.PrepareContext(ctx, "insert ignore into mixed_warnings values ((select v from warning_source where v=1)),(?)")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, conn, "insert ignore into mixed_warnings values ((select v from warning_source where v=1)),(?)")
 		defer stmt.Close()
 		for _, value := range []string{"300", "301"} {
 			_, err := stmt.ExecContext(ctx, value)
@@ -215,7 +206,7 @@ func TestPR32002ReviewBoundaries(t *testing.T) {
 		checkStored("1,1,127,127")
 
 		// A scalar-cardinality error must still abort the entire statement.
-		_, err = conn.ExecContext(ctx, "insert ignore into mixed_warnings values ('300'), ((select v from warning_source))")
+		_, err := conn.ExecContext(ctx, "insert ignore into mixed_warnings values ('300'), ((select v from warning_source))")
 		require.ErrorContains(t, err, "Subquery returns more than 1 row")
 		checkStored("1,1,127,127")
 
@@ -373,8 +364,7 @@ func TestPR32002ReviewBoundaries(t *testing.T) {
 		exec("delete from decimal_derived")
 
 		const byteSet = "select group_concat(hex(v) order by hex(v)) from (select 0xc3a9 v union select ?) s"
-		preparedSet, err := conn.PrepareContext(ctx, byteSet)
-		require.NoError(t, err)
+		preparedSet := testutils.RequirePrepare(t, ctx, conn, byteSet)
 		defer preparedSet.Close()
 		for _, tc := range []struct {
 			input []byte
@@ -551,8 +541,7 @@ func TestPR32002ReviewBoundaries(t *testing.T) {
 		checkPrepared("coalesce(?,e)", nil, "2")
 		checkMarkerReuse := func(rhs string) [2]string {
 			t.Helper()
-			stmt, err := conn.PrepareContext(ctx, "update prepared_special set e="+rhs+" where id=?")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "update prepared_special set e="+rhs+" where id=?")
 			defer stmt.Close()
 			var results [2]string
 			for i, value := range []any{"2", int64(2)} {

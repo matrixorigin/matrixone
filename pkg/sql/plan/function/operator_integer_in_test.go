@@ -36,8 +36,7 @@ func checkIntegerMembership[T constraints.Integer](t *testing.T, typ types.T, me
 	list.SetSorted(sorted)
 	for _, name := range []string{"in", "not_in"} {
 		t.Run(name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, name, []types.Type{typ.ToType(), typ.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, name, []types.Type{typ.ToType(), typ.ToType()})
 			ov, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
 			require.NoError(t, err)
 			fn := ov.testEval(t)
@@ -155,8 +154,7 @@ func TestIntegerMembershipFallbacks(t *testing.T) {
 func TestIntegerMembershipExpressionLifetime(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	typ := types.T_int64.ToType()
-	bound, err := GetFunctionByName(proc.Ctx, "in", []types.Type{typ, typ})
-	require.NoError(t, err)
+	bound := mustResolveFunction(t, proc.Ctx, "in", []types.Type{typ, typ})
 	ov, err := GetFunctionById(proc.Ctx, bound.GetEncodedOverloadID())
 	require.NoError(t, err)
 
@@ -313,8 +311,7 @@ func TestIntegerMembershipShortenedProbeNulls(t *testing.T) {
 	probe.SetLength(rows)
 	for _, name := range []string{"in", "not_in"} {
 		t.Run(name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, name, []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, name, []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
 			ov, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
 			require.NoError(t, err)
 			fn := ov.testEval(t)

@@ -19,7 +19,6 @@ import (
 	"math"
 	"sync"
 
-	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -29,7 +28,7 @@ import (
 )
 
 type tableCache struct {
-	logger  *log.MOLogger
+	sid     string
 	tableID uint64
 	epochID uint32
 	cols    []AutoColumn
@@ -39,6 +38,8 @@ type tableCache struct {
 		users   refs.LockedCount
 		retired bool
 		closed  bool
+		// idleSweeps counts the sweeps since the last use.
+		idleSweeps int
 	}
 
 	mu struct {
@@ -60,7 +61,7 @@ func newTableCache(
 	txnOp client.TxnOperator,
 	committed bool) (incrTableCache, error) {
 	c := &tableCache{
-		logger:  getLogger(sid).Named("incrservice"),
+		sid:     sid,
 		tableID: tableID,
 		epochID: epoch,
 		cols:    cols,
@@ -135,8 +136,8 @@ func (c *tableCache) getLastAllocateTS(ctx context.Context, colIndex int) (times
 	}
 	// Log a warning if the allocation timestamp is empty, which may cause PrimaryKeysMayBeUpserted
 	// to scan a very large time range and impact performance.
-	if ts.IsEmpty() && c.logger.Enabled(zap.DebugLevel) {
-		c.logger.Debug("auto-increment getLastAllocateTS: returning empty timestamp",
+	if ts.IsEmpty() && getLogger(c.sid).Enabled(zap.DebugLevel) {
+		getLogger(c.sid).Named("incrservice").Debug("auto-increment getLastAllocateTS: returning empty timestamp",
 			zap.Uint64("table-id", c.tableID),
 			zap.Int("col-index", colIndex))
 	}
@@ -225,6 +226,33 @@ func (c *tableCache) acquire() {
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 	c.lifecycle.users.Retain()
+	c.lifecycle.idleSweeps = 0
+}
+
+// sweepIdle reports whether nobody has used the cache for some sweeps. The caller
+// holds the lock under which users find the cache.
+//
+// Dropping a cache loses the values that it reserved. Only the hidden primary key
+// can afford that: a small visible column would soon run out of values.
+func (c *tableCache) sweepIdle() bool {
+	for _, col := range c.cols {
+		if !col.isInternal {
+			return false
+		}
+	}
+	// The lock is only busy while the cache is in use, maybe for long.
+	if !c.mu.TryRLock() {
+		return false
+	}
+	committed := c.mu.committed
+	c.mu.RUnlock()
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if !committed || c.lifecycle.users > 0 {
+		return false
+	}
+	c.lifecycle.idleSweeps++
+	return c.lifecycle.idleSweeps >= idleCacheSweeps
 }
 
 func (c *tableCache) release() {

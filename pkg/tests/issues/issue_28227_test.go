@@ -33,8 +33,7 @@ func TestIssue28227BitwiseAggregateBinaryOperandWidth(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		db, err := sql.Open("mysql", fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false",
 			cn.GetServiceConfig().CN.Frontend.Port))
@@ -45,10 +44,10 @@ func TestIssue28227BitwiseAggregateBinaryOperandWidth(t *testing.T) {
 
 		dbName := testutils.GetDatabaseName(t)
 		tableName := fmt.Sprintf("`%s`.b512", dbName)
-		execSQLRequire(t, ctx, db, "create database `"+dbName+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+dbName+"`")
 		defer execSQLMaybe(t, ctx, db, "drop database if exists `"+dbName+"`")
 
-		execSQLRequire(t, ctx, db, fmt.Sprintf(`create table %s(
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(`create table %s(
 			id int primary key,
 			g int,
 			start_pos bigint,
@@ -57,7 +56,7 @@ func TestIssue28227BitwiseAggregateBinaryOperandWidth(t *testing.T) {
 			v512 varbinary(512),
 			v600 varbinary(600),
 			vbytes varbinary(511))`, tableName))
-		execSQLRequire(t, ctx, db, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 			"insert into %s values (1,1,2,unhex('00FF'),unhex('00FF'),unhex('00FF'),unhex('00FF'),unhex('E4B8AD')),(2,1,2,unhex('0F0F'),unhex('0F0F'),unhex('0F0F'),unhex('0F0F'),unhex('FF0001')),(3,2,2,null,null,null,null,null)",
 			tableName))
 
@@ -191,7 +190,7 @@ func TestIssue28227BitwiseAggregateBinaryOperandWidth(t *testing.T) {
 					}
 
 					viewName := fmt.Sprintf("`%s`.bitwise_28227_bytes_%s", dbName, substringCase.name)
-					execSQLRequire(t, ctx, db, fmt.Sprintf(
+					testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 						"create view %s as select %s as s from %s where g=1",
 						viewName, substringCase.expression, tableName))
 					defer execSQLMaybe(t, ctx, db, "drop view if exists "+viewName)
@@ -230,10 +229,9 @@ func TestIssue28227BitwiseAggregateBinaryOperandWidth(t *testing.T) {
 				}
 
 				func() {
-					prepared, err := db.PrepareContext(ctx, fmt.Sprintf(
+					prepared := testutils.RequirePrepare(t, ctx, db, fmt.Sprintf(
 						"select hex(%s(substring(v512, ?, 511))) from %s where g=1",
 						functionName, tableName))
-					require.NoError(t, err)
 					defer prepared.Close()
 
 					var rebound string
@@ -277,7 +275,7 @@ func TestIssue28227BitwiseAggregateBinaryOperandWidth(t *testing.T) {
 			}
 
 			viewName := fmt.Sprintf("`%s`.bitwise_28227_dynamic_start", dbName)
-			execSQLRequire(t, ctx, db, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 				"create view %s as select %s as s from %s where g=1",
 				viewName, expression, tableName))
 			defer execSQLMaybe(t, ctx, db, "drop view if exists "+viewName)
@@ -359,7 +357,7 @@ func TestIssue28227BitwiseAggregateBinaryOperandWidth(t *testing.T) {
 				}
 
 				viewName := fmt.Sprintf("`%s`.bitwise_28227_oversized_%s", dbName, functionName)
-				execSQLRequire(t, ctx, db, fmt.Sprintf(
+				testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 					"create view %s as select substring(v512, 1, 512) as s from %s where g=1",
 					viewName, tableName))
 				_, err = db.ExecContext(ctx, fmt.Sprintf("select %s(s) from %s", functionName, viewName))

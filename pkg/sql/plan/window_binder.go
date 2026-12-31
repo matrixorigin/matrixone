@@ -39,10 +39,7 @@ type windowFuncExprBinder interface {
 	BindExpr(tree.Expr, int32, bool) (*plan.Expr, error)
 	bindFuncExprImplByAstExpr(string, []tree.Expr, int32) (*plan.Expr, error)
 	bindPreparedNumericFuncExpr(string, []tree.Expr, int32, bool) (*plan.Expr, error)
-	bindPreparedWindowFrameBound(tree.Expr, *plan.Type) (*plan.Expr, error)
-	bindYearPreparedWindowFrameBound(tree.Expr, *plan.Type, bool) (*plan.Expr, error)
-	makeFrameConstValue(tree.Expr, *plan.Type) (*plan.Expr, error)
-	makeYearFrameConstValue(tree.Expr, *plan.Type, bool) (*plan.Expr, error)
+	bindWindowFrameBound(tree.Expr, *plan.Type, rangeRounding) (*plan.Expr, error)
 	mysqlSpecialOrderKey(*plan.Expr, *plan.Type) (*plan.Expr, error)
 	GetContext() context.Context
 	GetProcess() *process.Process
@@ -1134,8 +1131,6 @@ func bindWindowSpec(
 		},
 	}
 	var typ *plan.Type
-	var yearNumericFrame bool
-	var yearStartRoundsUp, yearEndRoundsUp bool
 	switch ws.Frame.Type {
 	case tree.Rows:
 		typ = &plan.Type{Id: int32(types.T_uint64)}
@@ -1146,44 +1141,15 @@ func bindWindowSpec(
 		if len(w.OrderBy) == 0 {
 			break
 		}
-		if types.T(w.OrderBy[0].Expr.Typ.Id).IsLowPrecisionFloat() && isNRange(ws.Frame) {
-			// bf16/float16/float8/float4 order and offset as float32, which holds them exactly
-			f32 := plan.Type{Id: int32(types.T_float32)}
-			expr, err := appendCastBeforeExpr(b.GetContext(), w.OrderBy[0].Expr, f32)
-			if err != nil {
-				return nil, err
+		if isNRange(ws.Frame) {
+			key := w.OrderBy[0].Expr
+			if effective := rangeOrderType(types.T(key.Typ.Id), ws.Frame); effective != types.T(key.Typ.Id) {
+				cast, err := appendCastBeforeExpr(b.GetContext(), key, effective.ToType().PlanType())
+				if err != nil {
+					return nil, err
+				}
+				w.OrderBy[0].Expr = cast
 			}
-			w.OrderBy[0].Expr = expr
-		}
-		if isNRange(ws.Frame) && !windowFrameHasIntervalBound(ws.Frame) &&
-			types.T(w.OrderBy[0].Expr.Typ.Id) == types.T_year {
-			// A YEAR key is temporal, yet its bounded numeric RANGE domain is
-			// numeric (#33171), and rule.GetConstantValue has no T_year literal,
-			// so binding the offset in the YEAR domain drops it and the executor
-			// reports a missing window frame bound parameter. Install the
-			// signed effective order key before the offset folds, so the key
-			// and the folded offset share the RANGE search's 64-bit domain.
-			// YEAR values are integers, so the membership a numeric offset
-			// selects depends only on which side of an integer threshold its
-			// boundary lands (PR 33446, review 6102317432 follow-up). Every
-			// bound therefore reduces to that integral distance -- the frame's
-			// low edge keeps Ceil(offset) when the boundary moves up,
-			// Floor(offset) otherwise, mirrored on the high edge -- on the
-			// exact bound value before the signed-integer cast, instead of
-			// coercing literals into one fixed fractional scale, which
-			// rounded 0.999999999999 PRECEDING up to 1 and silently widened
-			// the frame. Literal and prepared bounds take the same reduction
-			// in yearWindowFrameIntegerDistance.
-			i64 := types.T_int64.ToType().PlanType()
-			expr, err := appendCastBeforeExpr(b.GetContext(), w.OrderBy[0].Expr, i64)
-			if err != nil {
-				return nil, err
-			}
-			w.OrderBy[0].Expr = expr
-			yearNumericFrame = true
-			desc := ws.OrderBy[0].Direction == tree.Descending
-			yearStartRoundsUp = yearFrameBoundRoundsUp(true, ws.Frame.Start.Type == tree.Following, desc)
-			yearEndRoundsUp = yearFrameBoundRoundsUp(false, ws.Frame.End.Type == tree.Following, desc)
 		}
 		typ = rangeFrameBoundType(w.OrderBy[0].Expr.Typ)
 		t := types.Type{Oid: types.T(typ.Id)}
@@ -1233,150 +1199,178 @@ func bindWindowSpec(
 			}
 		}
 	}
-	var err error
-	if ws.Frame.Start.Expr != nil {
-		if isWindowFrameParam(ws.Frame.Start.Expr) || isDirectPreparedWindowIntervalBound(ws.Frame.Start.Expr) {
-			if yearNumericFrame {
-				w.Frame.Start.Val, err = b.bindYearPreparedWindowFrameBound(ws.Frame.Start.Expr, typ, yearStartRoundsUp)
-			} else {
-				w.Frame.Start.Val, err = b.bindPreparedWindowFrameBound(ws.Frame.Start.Expr, typ)
-			}
-		} else {
-			if yearNumericFrame {
-				w.Frame.Start.Val, err = b.makeYearFrameConstValue(ws.Frame.Start.Expr, typ, yearStartRoundsUp)
-			} else {
-				w.Frame.Start.Val, err = b.makeFrameConstValue(ws.Frame.Start.Expr, typ)
+	bindEdge := func(src *tree.FrameBound, dst *plan.FrameBound, start bool) error {
+		if src.Expr == nil {
+			return nil
+		}
+		round := rangeUnchanged
+		if ws.Frame.Type == tree.Range && typ != nil {
+			oid := types.T(typ.Id)
+			if oid.IsInteger() || oid.IsDecimal() {
+				// Start PRECEDING and end FOLLOWING cap the distance. The
+				// other edges require at least that distance. DESC reverses
+				// both movement and comparison, leaving this rule unchanged.
+				round = rangeFloor
+				if start == (src.Type == tree.Following) {
+					round = rangeCeil
+				}
 			}
 		}
+		val, err := b.bindWindowFrameBound(src.Expr, typ, round)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if err = rejectWindowResultDependency(b.GetContext(), w.Frame.Start.Val, ctx.windowTag); err != nil {
-			return nil, err
-		}
+		dst.Val = val
+		return rejectWindowResultDependency(b.GetContext(), val, ctx.windowTag)
 	}
-	if ws.Frame.End.Expr != nil {
-		if isWindowFrameParam(ws.Frame.End.Expr) || isDirectPreparedWindowIntervalBound(ws.Frame.End.Expr) {
-			if yearNumericFrame {
-				w.Frame.End.Val, err = b.bindYearPreparedWindowFrameBound(ws.Frame.End.Expr, typ, yearEndRoundsUp)
-			} else {
-				w.Frame.End.Val, err = b.bindPreparedWindowFrameBound(ws.Frame.End.Expr, typ)
-			}
-		} else {
-			if yearNumericFrame {
-				w.Frame.End.Val, err = b.makeYearFrameConstValue(ws.Frame.End.Expr, typ, yearEndRoundsUp)
-			} else {
-				w.Frame.End.Val, err = b.makeFrameConstValue(ws.Frame.End.Expr, typ)
-			}
-		}
-		if err != nil {
-			return nil, err
-		}
-		if err = rejectWindowResultDependency(b.GetContext(), w.Frame.End.Val, ctx.windowTag); err != nil {
-			return nil, err
-		}
+	if err := bindEdge(ws.Frame.Start, w.Frame.Start, true); err != nil {
+		return nil, err
 	}
-
+	if err := bindEdge(ws.Frame.End, w.Frame.End, false); err != nil {
+		return nil, err
+	}
 	return w, nil
 }
 
-// yearFrameBoundRoundsUp reports whether one numeric YEAR frame bound reduces
-// its exact offset with ceiling: DESC reverses which of PRECEDING and
-// FOLLOWING moves the boundary toward larger keys, and only the frame's
-// minimum-value edge keeps rows at or above it. That low edge holds every
-// integer key at Ceil(offset) when the offset moves its boundary up and at
-// Floor(offset) when it moves it down; the maximum-value edge mirrors it.
-// An ascending start and a descending end are the low edge.
-func yearFrameBoundRoundsUp(isStart bool, following bool, desc bool) bool {
-	movesUp := following != desc
-	lowEdge := (isStart && !desc) || (!isStart && desc)
-	return movesUp == lowEdge
+// rangeOrderType keeps the executor's order key and offset literal compatible.
+// Existing executors read an unsigned offset in the key's physical width. A
+// larger distance (or a marker whose value can change) needs both widened.
+// Preserve the narrow sort for ordinary in-domain integer literals.
+func rangeOrderType(key types.T, frame *tree.FrameClause) types.T {
+	if key.IsLowPrecisionFloat() {
+		return types.T_float32
+	}
+	switch key {
+	case types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year:
+		// Keep temporal order keys intact for interval admission. Only
+		// YEAR also accepts a numeric distance in years (#33171).
+		if key == types.T_year && !windowFrameHasIntervalBound(frame) {
+			return types.T_int64
+		}
+	case types.T_uint8, types.T_uint16, types.T_uint32:
+		for _, edge := range []*tree.FrameBound{frame.Start, frame.End} {
+			if edge.Expr == nil {
+				continue
+			}
+			n, ok := unwrapParenExpr(edge.Expr).(*tree.NumVal)
+			if !ok || (n.ValType != tree.P_int64 && n.ValType != tree.P_uint64) {
+				return types.T_uint64
+			}
+			if v, _ := n.Uint64(); v >= 1<<(8*key.TypeLen()) {
+				return types.T_uint64
+			}
+		}
+	}
+	return key
 }
 
-// yearWindowFrameIntegerDistance reduces one bound's exact numerical
-// expression to the integral distance whose frame membership it selects
-// (PR 33446, review 6102317432) before the signed-integer coercion rounds
-// it: 0.999999999999 PRECEDING must stay below the 1 boundary while
-// 1.000000000001 PRECEDING must cross it, for literals and for every
-// prepared execution. Null bounds keep their null literal. Every numeric
-// domain that can carry a frame offset reduces exactly here through the
-// floor/ceiling overloads that domain already has, including a typed
-// DECIMAL(65,20) prepared parameter binding as decimal256: the signed cast
-// then only sees an already-integral distance, so it neither rounds a
-// fractional boundary away nor changes the wide-magnitude out-of-range
-// contract.
-func yearWindowFrameIntegerDistance(ctx context.Context, proc *process.Process, e *plan.Expr, roundsUp bool) (*plan.Expr, error) {
-	if e.GetLit() != nil && e.GetLit().Isnull {
+type rangeRounding uint8
+
+const (
+	rangeUnchanged rangeRounding = iota
+	rangeFloor
+	rangeCeil
+)
+
+// Reduce a RANGE distance in its source domain before casting it to the
+// discrete ORDER BY domain. For example, on DECIMAL(6,2), 0.999 PRECEDING
+// caps the distance at 0.99, whereas an end at 0.999 PRECEDING needs 1.00.
+// Build the same expression for an eager literal and each prepared execution.
+func (round rangeRounding) reduce(ctx context.Context, proc *process.Process, e *plan.Expr, target *plan.Type) (*plan.Expr, error) {
+	if round == rangeUnchanged || e.GetLit().GetIsnull() {
 		return e, nil
 	}
-	if !roundsUp {
-		// Floor maps every negative offset to a negative distance, so the
-		// executor's non-negative RANGE validation already rejects the
-		// original value.
-		return bindFuncExprImplByPlanExpr(ctx, proc, "floor", []*plan.Expr{e}, true, nil, nil, false, nil)
+	scale := int32(0)
+	if types.T(target.Id).IsDecimal() {
+		scale = target.Scale
 	}
-	// Ceiling is the directional reduction for valid offsets, but it lifts
-	// every negative offset in (-1, 0) to zero, which slips past the
-	// executor's non-negative validation as a silently widened frame
-	// (review 6103000588). Guard the reduction on the original bound value:
-	// a negative parameter or literal reduces to -1 and takes the
-	// established "window RANGE frame bound must be a finite non-negative
-	// numeric value" rejection, while valid offsets keep their exact
-	// ceiling.
+	src := types.T(e.Typ.Id)
+	var conversion rangeConversion
+	if e.GetP() != nil && (src.IsMySQLString() || src.IsFloat() && scale > 0) {
+		var ok bool
+		conversion, ok = round.bindPreparedRange(ctx, e, scale)
+		if ok && !conversion.domain.IsDecimal() {
+			return e, nil
+		}
+	} else if lit := e.GetLit(); src.IsFloat() && scale > 0 && lit != nil {
+		// Scaling DOUBLE and dividing it back can move 12.125 off an
+		// exact boundary. Convert to decimal before directed rounding.
+		value := lit.GetDval()
+		if src == types.T_float32 {
+			value = float64(lit.GetFval())
+		}
+		domain, _, ok := PreparedDecimalRuntimeTypes(preparedNumericValueSpelling(value))
+		if ok && domain.Scale <= scale {
+			return e, nil
+		}
+		conversion.domain = domain
+	}
+	if conversion.domain.IsDecimal() {
+		var err error
+		e, err = appendCastBeforeExpr(ctx, e, makePlan2Type(&conversion.domain))
+		if err != nil {
+			return nil, err
+		}
+		if conversion.adjust != 0 {
+			return adjustRangeUnit(ctx, proc, e, conversion.adjust)
+		}
+		src = conversion.domain.Oid
+	}
+	if src.IsInteger() || src.IsDecimal() && e.Typ.Scale <= scale {
+		return e, nil
+	}
+	if round == rangeFloor {
+		return bindRangeRounding(ctx, proc, "floor", e, scale)
+	}
+	// A negative fraction must still reach non-negative bound validation,
+	// even when its ceiling would be zero.
 	negative, err := bindFuncExprImplByPlanExpr(ctx, proc, "<",
-		[]*plan.Expr{e, makeYearFrameGuardLiteral(0)}, true, nil, nil, false, nil)
+		[]*plan.Expr{e, makePlan2Int64ConstExprWithType(0)}, true, nil, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
-	ceiling, err := bindFuncExprImplByPlanExpr(ctx, proc, "ceiling", []*plan.Expr{e}, true, nil, nil, false, nil)
+	ceiling, err := bindRangeRounding(ctx, proc, "ceiling", e, scale)
 	if err != nil {
 		return nil, err
 	}
 	return bindFuncExprImplByPlanExpr(ctx, proc, "if",
-		[]*plan.Expr{negative, makeYearFrameGuardLiteral(-1), ceiling}, true, nil, nil, false, nil)
+		[]*plan.Expr{negative, makePlan2Int64ConstExprWithType(-1), ceiling}, true, nil, nil, false, nil)
 }
 
-// makeYearFrameGuardLiteral builds the signed guard literal for the
-// integer-distance reduction: the comparison zero against the bound's own
-// domain and the fixed negative distance that routes a rejected bound
-// into the executor's established non-negative validation.
-func makeYearFrameGuardLiteral(v int64) *plan.Expr {
-	return plan.NewLiteralExpr(types.T_int64.ToType().PlanType(), &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}})
-}
-
-// makeYearFrameConstValue binds one numeric YEAR frame bound through the
-// shared admission, evaluation and view-binding contracts, with the
-// integer-distance reduction inserted before the signed-integer cast.
-func (b *baseBinder) makeYearFrameConstValue(expr tree.Expr, typ *plan.Type, roundsUp bool) (*plan.Expr, error) {
-	return makeWindowFrameConstValue(b.baseBindExpr, b.builder.compCtx.GetProcess(), b.GetContext(), expr, typ,
-		func(e *plan.Expr) (*plan.Expr, error) {
-			return yearWindowFrameIntegerDistance(b.GetContext(), b.builder.compCtx.GetProcess(), e, roundsUp)
-		})
-}
-
-// bindYearPreparedWindowFrameBound threads a prepared numeric YEAR frame
-// bound through the same reusability and cast contracts as
-// bindPreparedWindowFrameBound, reducing the parameter's exact value to its
-// integral distance at every execution instead of letting the integer cast
-// round it.
-func (b *baseBinder) bindYearPreparedWindowFrameBound(expr tree.Expr, typ *plan.Type, roundsUp bool) (*plan.Expr, error) {
-	if b.builder == nil || !b.builder.isReusablePlan() {
-		return nil, moerr.NewInvalidInput(b.GetContext(), "only prepare statement can use ? expr")
-	}
-	if typ == nil {
-		return nil, moerr.NewInvalidInput(b.GetContext(), "window frame bound parameter requires a target type")
-	}
-	bound, err := b.impl.BindExpr(expr, 0, true)
+func adjustRangeUnit(ctx context.Context, proc *process.Process, value *plan.Expr, adjustment int8) (*plan.Expr, error) {
+	unit := types.Decimal256{B0_63: 1}.Format(value.Typ.Scale)
+	step, err := makePlan2DecimalExprWithType(ctx, unit)
 	if err != nil {
 		return nil, err
 	}
-	// Interval-shaped bounds never reach the YEAR numeric frame: the binder
-	// rejected them before this specialization.
-	bound, err = yearWindowFrameIntegerDistance(b.GetContext(), b.builder.compCtx.GetProcess(), bound, roundsUp)
-	if err != nil {
-		return nil, err
+	op := "+"
+	if adjustment < 0 {
+		op = "-"
 	}
-	return appendCastBeforeExpr(b.GetContext(), bound, *typ)
+	return bindFuncExprImplByPlanExpr(ctx, proc, op, []*plan.Expr{value, step}, true, nil, nil, false, nil)
+}
+
+func bindRangeRounding(ctx context.Context, proc *process.Process, name string, e *plan.Expr, scale int32) (*plan.Expr, error) {
+	apply := func(input *plan.Expr, digits int32) (*plan.Expr, error) {
+		args := []*plan.Expr{input}
+		if digits > 0 {
+			args = append(args, makePlan2Int64ConstExprWithType(int64(digits)))
+		}
+		return bindFuncExprImplByPlanExpr(ctx, proc, name, args, true, nil, nil, false, nil)
+	}
+
+	// Decimal256 can carry 76 fractional digits, but FLOOR and CEILING
+	// cannot discard 65 or more in one step. Rounding in the same direction
+	// through a finer decimal grid preserves the exact endpoint.
+	src := types.T(e.Typ.Id)
+	if src.IsDecimal() && e.Typ.Scale-scale >= maxDecimalPrecisionForRounding(src) {
+		var err error
+		e, err = apply(e, (e.Typ.Scale+scale)/2)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return apply(e, scale)
 }
 
 // rangeFrameBoundType returns the arithmetic domain used to fold and carry a
@@ -1386,6 +1380,11 @@ func (b *baseBinder) bindYearPreparedWindowFrameBound(expr tree.Expr, typ *plan.
 // insertion boundary.
 func rangeFrameBoundType(orderType plan.Type) *plan.Type {
 	switch types.T(orderType.Id) {
+	case types.T_bit:
+		// BIT keys already use uint64 arithmetic. A BIT(n) cast would
+		// limit the distance to n bits and interpret text as raw bytes.
+		typ := types.T_uint64.ToType().PlanType()
+		return &typ
 	case types.T_int8, types.T_int16, types.T_int32:
 		typ := types.T_int64.ToType().PlanType()
 		return &typ
@@ -1836,7 +1835,13 @@ func hasWindowFrameParamInOrderBy(orderBy tree.OrderBy) bool {
 	return false
 }
 
-func (b *baseBinder) bindPreparedWindowFrameBound(expr tree.Expr, typ *plan.Type) (*plan.Expr, error) {
+func (b *baseBinder) bindWindowFrameBound(expr tree.Expr, typ *plan.Type, round rangeRounding) (*plan.Expr, error) {
+	reduce := func(e *plan.Expr) (*plan.Expr, error) {
+		return round.reduce(b.GetContext(), b.GetProcess(), e, typ)
+	}
+	if !isWindowFrameParam(expr) && !isDirectPreparedWindowIntervalBound(expr) {
+		return makeWindowFrameConstValue(b.baseBindExpr, b.GetProcess(), b.GetContext(), expr, typ, reduce)
+	}
 	if b.builder == nil || !b.builder.isReusablePlan() {
 		return nil, moerr.NewInvalidInput(b.GetContext(), "only prepare statement can use ? expr")
 	}
@@ -1851,6 +1856,10 @@ func (b *baseBinder) bindPreparedWindowFrameBound(expr tree.Expr, typ *plan.Type
 		// Retain the original unit and scalar source for per-execution
 		// normalization. A temporal cast here would erase the offset's domain.
 		return bound, nil
+	}
+	bound, err = reduce(bound)
+	if err != nil {
+		return nil, err
 	}
 	return appendCastBeforeExpr(b.GetContext(), bound, *typ)
 }

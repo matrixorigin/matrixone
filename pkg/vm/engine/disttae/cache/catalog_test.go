@@ -322,11 +322,11 @@ func TestCatalogGCVersionRetirementPreservesVisibility(t *testing.T) {
 			AccountId: 1, Name: "dropped_db", Id: 41, deleted: true,
 			Ts: timestamp.Timestamp{PhysicalTime: 20},
 		})
-		cc.tables.data.Set(&TableItem{
+		cc.tables.set(&TableItem{
 			AccountId: 1, DatabaseId: 2, Name: "dropped_table", Id: 41,
 			Ts: timestamp.Timestamp{PhysicalTime: 10},
 		})
-		cc.tables.data.Set(&TableItem{
+		cc.tables.set(&TableItem{
 			AccountId: 1, DatabaseId: 2, Name: "dropped_table", Id: 41, deleted: true,
 			Ts: timestamp.Timestamp{PhysicalTime: 20},
 		})
@@ -392,7 +392,7 @@ func TestCatalogGCVersionRetirementPreservesVisibility(t *testing.T) {
 				AccountId: accountID, Name: "shared_name", Id: uint64(40 + accountID),
 				Ts: timestamp.Timestamp{PhysicalTime: 10},
 			})
-			cc.tables.data.Set(&TableItem{
+			cc.tables.set(&TableItem{
 				AccountId: accountID, DatabaseId: 7, Name: "shared_name", Id: uint64(40 + accountID),
 				Ts: timestamp.Timestamp{PhysicalTime: 10},
 			})
@@ -416,19 +416,19 @@ func TestCatalogGCVersionRetirementPreservesVisibility(t *testing.T) {
 
 func TestCrossDBGet(t *testing.T) {
 	cc := NewCatalog()
-	cc.tables.data.Set(&TableItem{
+	cc.tables.set(&TableItem{
 		AccountId:  1,
 		DatabaseId: 272885,
 		Name:       "customer",
 		Ts:         timestamp.Timestamp{PhysicalTime: 100},
 	})
-	cc.tables.data.Set(&TableItem{
+	cc.tables.set(&TableItem{
 		AccountId:  1,
 		DatabaseId: 272885,
 		Name:       "date",
 		Ts:         timestamp.Timestamp{PhysicalTime: 110},
 	})
-	cc.tables.data.Set(&TableItem{
+	cc.tables.set(&TableItem{
 		AccountId:  1,
 		DatabaseId: 272885,
 		Name:       "lineorder",
@@ -474,7 +474,7 @@ func TestCrossAccGet(t *testing.T) {
 
 func TestHasNewerVersion(t *testing.T) {
 	cc := NewCatalog()
-	cc.tables.data.Set(&TableItem{
+	cc.tables.set(&TableItem{
 		AccountId:  1,
 		DatabaseId: 2,
 		Name:       "t",
@@ -542,7 +542,7 @@ func TestHasNewerVersionDetectsAnyTableChange(t *testing.T) {
 	// Account-level dependencies use the high-watermark rather than walking
 	// retained table versions. A direct BTree insertion intentionally bypasses
 	// the production update path and therefore must not affect the result.
-	cc.tables.data.Set(&TableItem{
+	cc.tables.set(&TableItem{
 		AccountId: 2, DatabaseId: 20, Name: "retained", Id: 30,
 		Ts: timestamp.Timestamp{PhysicalTime: 500},
 	})
@@ -1028,7 +1028,7 @@ func TestReplayDescriptorHistoricalPublication(t *testing.T) {
 		InitTableItemWithColumns(item, Columns{{Name: "__mo_cbkey_001a001b", Num: 1, Seqnum: seq, Typ: wire, IsHidden: 1, IsClusterBy: 1}})
 		return item
 	}
-	publish := func(item *TableItem) { cc.tableChange.Lock(); defer cc.tableChange.Unlock(); cc.tables.data.Set(item) }
+	publish := func(item *TableItem) { cc.tableChange.Lock(); defer cc.tableChange.Unlock(); cc.tables.set(item) }
 	at := func(ts int64, id uint64) *readutil.ClusterKeyDescriptor {
 		return cc.ReplayClusterKey(1, 2, id, "t", timestamp.Timestamp{PhysicalTime: ts})
 	}

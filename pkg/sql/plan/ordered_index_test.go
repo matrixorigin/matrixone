@@ -43,8 +43,7 @@ func TestOrderedCoveringIndexTop(t *testing.T) {
 		{"select sql_calc_found_rows amount from cost_activity order by amount limit 1", 0},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			p, err := runOneStmt(opt, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, opt, tc.sql)
 			scan := findFirstIndexScanNode(p)
 			if tc.cap == 0 {
 				require.Empty(t, reachableIndexScanNames(p.GetQuery()))
@@ -84,8 +83,7 @@ func TestOrderedCoveringIndexReadCost(t *testing.T) {
 		stats.BlockNumber = int64((tc.rows + objectio.BlockMaxRows - 1) / objectio.BlockMaxRows)
 		stats.SizeMap["amount"], stats.SizeMap["created_at"] = 8*tc.rows, 8*tc.rows
 		stats.SizeMap[table.Pkey.PkeyColName], stats.SizeMap["state"] = 14*tc.rows, tc.stateBytes*tc.rows
-		p, err := runOneStmt(opt, t, tc.query)
-		require.NoError(t, err)
+		p := mustPlan(t, opt, tc.query)
 		names := reachableIndexScanNames(p.GetQuery())
 		if tc.want == "" {
 			require.Empty(t, names, tc)
@@ -96,7 +94,7 @@ func TestOrderedCoveringIndexReadCost(t *testing.T) {
 }
 
 func TestEqualityFixedScanOrder(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	for _, tc := range []struct {
 		query     string
@@ -107,8 +105,7 @@ func TestEqualityFixedScanOrder(t *testing.T) {
 		{"select id from index_hint_t where a=3 order by a,b limit 2", true},
 		{"select a from index_hint_t where a in (3,4) order by a limit 2", true},
 	} {
-		p, err := runOneStmt(mock, t, tc.query)
-		require.NoError(t, err)
+		p := mustPlan(t, mock, tc.query)
 		require.Equal(t, tc.needsSort, reachableNodeType(p.GetQuery(), pb.Node_SORT), tc.query)
 	}
 }

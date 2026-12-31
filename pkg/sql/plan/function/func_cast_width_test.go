@@ -36,7 +36,7 @@ import (
 
 // TestCastStringWidthContracts preserves the string and JSON width-owner contracts.
 func TestCastStringWidthContracts(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -1058,7 +1058,7 @@ func TestJSONBlobAssignmentWidthWarning(t *testing.T) {
 // Binary assignment widths count bytes, even when a truncated payload is not
 // valid UTF-8. SQL mode/IGNORE belongs to the existing assignment cast owner.
 func TestCastBinaryAssignmentByteWidth(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, oid := range []types.T{types.T_binary, types.T_varbinary} {
 		for _, tc := range []struct {
@@ -1125,16 +1125,14 @@ func TestRegisteredCastOpaqueZeroWidthPreservesConsumerState(t *testing.T) {
 				targetType.Width = 0
 				target := vector.NewConstNull(targetType, 1, proc.Mp())
 				t.Cleanup(func() { target.Free(proc.Mp()) })
-				resolved, err := GetFunctionByName(proc.Ctx, "cast", []types.Type{oid.ToType(), targetType})
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, proc.Ctx, "cast", []types.Type{oid.ToType(), targetType})
 				converted, err := RunFunctionDirectly(proc, resolved.GetEncodedOverloadID(), []*vector.Vector{source, target}, 1)
 				require.NoError(t, err)
 				t.Cleanup(func() { converted.Free(proc.Mp()) })
 				got, isNull := vector.GenerateFunctionStrParameter(converted).GetStrValue(0)
 				require.False(t, isNull)
 				require.Equal(t, state.data, got)
-				consumer, err := GetFunctionByName(proc.Ctx, state.consumer, []types.Type{targetType})
-				require.NoError(t, err)
+				consumer := mustResolveFunction(t, proc.Ctx, state.consumer, []types.Type{targetType})
 				count, err := RunFunctionDirectly(proc, consumer.GetEncodedOverloadID(), []*vector.Vector{converted}, 1)
 				require.NoError(t, err)
 				t.Cleanup(func() { count.Free(proc.Mp()) })
@@ -1159,8 +1157,7 @@ func TestRegisteredCastZeroWidthSQLAssignment(t *testing.T) {
 				targetType := types.New(oid, 0, 0)
 				target := vector.NewConstNull(targetType, 1, proc.Mp())
 				t.Cleanup(func() { target.Free(proc.Mp()) })
-				resolved, err := GetFunctionByName(proc.Ctx, tc.function, []types.Type{types.T_varchar.ToType(), targetType})
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, proc.Ctx, tc.function, []types.Type{types.T_varchar.ToType(), targetType})
 				value, err := RunFunctionDirectly(proc, resolved.GetEncodedOverloadID(), []*vector.Vector{source, target}, 1)
 				if tc.reject {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrCastWidthExceeded), "%v", err)
@@ -1207,7 +1204,7 @@ func TestNumericBinaryAssignmentSQLModes(t *testing.T) {
 						continue
 					}
 					t.Run(fmt.Sprintf("%s/%s/%d/%s", input.name, oid, width, mode), func(t *testing.T) {
-						proc := newMemoryFunctionTestProcess(t)
+						proc := testutil.NewPlanProcess(t)
 						t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 						proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) {
 							if mode == "nonstrict" {

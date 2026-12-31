@@ -187,6 +187,15 @@ func isImplicitCommitStatement(stmt tree.Statement) bool {
 	}
 }
 
+// Resolve EXECUTE to its underlying statement before applying the exception.
+// RENAME and the default MySQL transaction boundaries are unaffected.
+func (ses *Session) requiresClientDDLCommit(stmt tree.Statement) bool {
+	if _, ok := stmt.(*tree.TruncateTable); ok {
+		return !ses.sqlModeHasMatrixOneNative()
+	}
+	return isImplicitCommitStatement(stmt)
+}
+
 func isLockTableStatement(stmt tree.Statement) bool {
 	switch stmt.(type) {
 	case *tree.LockTableStmt:

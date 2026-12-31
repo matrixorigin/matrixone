@@ -618,8 +618,7 @@ func TestCompressFunctionBinaryReturnTypes(t *testing.T) {
 		{name: "varbinary", inputType: types.New(types.T_varbinary, 12, 0), wantOID: types.T_varbinary, wantWidth: 32},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "compress", []types.Type{test.inputType})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), "compress", []types.Type{test.inputType})
 			require.Equal(t, test.wantOID, resolved.GetReturnType().Oid)
 			require.Equal(t, test.wantWidth, resolved.GetReturnType().Width)
 			require.Equal(t, types.CharsetBinary, resolved.GetReturnType().Charset)

@@ -96,7 +96,7 @@ func jpExtractFloat(col int32, path string) *plan.Expr {
 // process/txn: an AlwaysAsync json index NEVER reports covered (it self-completes or fails closed),
 // so indexCoversSnapshot is false. The point is exercising the full reachable path safely (#27926).
 func TestIndexCoversSnapshotReachesCoverageHook(t *testing.T) {
-	mockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mockCtx := newTestCompiler(t, false)
 	proc := mockCtx.GetProcess()
 	proc.Base.TxnOperator = fakeCoverageTxn{} // the mock proc has no txn otherwise
 	b := &QueryBuilder{compCtx: mockCtx}
@@ -736,7 +736,7 @@ func (e recordingSourceEngine) GetRelationById(ctx context.Context, _ client.Txn
 // decideJSONProbe binds that account onto the context before GetRelationById; assert it arrives.
 func TestDecideJSONProbeBindsSnapshotAccount(t *testing.T) {
 	idx := jpJSONIndex("j", `{"parser":"json"}`)
-	mockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mockCtx := newTestCompiler(t, false)
 	proc := mockCtx.GetProcess()
 	proc.Base.TxnOperator = fakeCoverageTxn{}
 	var seen uint32
@@ -777,7 +777,7 @@ func TestDecideJSONProbeBindsSnapshotAccount(t *testing.T) {
 func TestDecideJSONProbeMatrix(t *testing.T) {
 	idx := jpJSONIndex("j", `{"parser":"json"}`)
 	newCase := func(eng engine.Engine) (*QueryBuilder, *plan.Node) {
-		mockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		mockCtx := newTestCompiler(t, false)
 		proc := mockCtx.GetProcess()
 		proc.Base.TxnOperator = fakeCoverageTxn{}
 		proc.Base.SessionInfo.StorageEngine = eng
@@ -853,7 +853,7 @@ func TestDecideJSONProbeMatrix(t *testing.T) {
 // a CN predating the probe_tail contract mishandles it and loses rows. addJSONFulltextProbes must
 // decline the probe (plain Table Scan) until MOProtocolVersion reaches the gate (#28917 review).
 func TestSelfCompletingJSONProbeGate(t *testing.T) {
-	mockCtx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mockCtx := newTestCompiler(t, false)
 	b := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 	rt := moruntime.ServiceRuntime(b.compCtx.GetProcess().GetService())
 	require.NotNil(t, rt)

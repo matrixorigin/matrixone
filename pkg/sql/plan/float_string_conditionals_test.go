@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -107,8 +106,7 @@ func TestLegacyFloatStringConditionals(t *testing.T) {
 			}
 			require.NoError(t, err)
 			proc := compiler.GetProcess()
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			t.Cleanup(exec.Free)
 			bat := batch.NewWithSize(1)
 			t.Cleanup(func() { bat.Clean(proc.Mp()) })

@@ -17,6 +17,7 @@ package compile
 import (
 	"context"
 	"math"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -86,6 +87,18 @@ func TestDupOperator(t *testing.T) {
 	duplicatedFilter := dupOperator(assertFilter, 0, 1).(*filter.Filter)
 	defer duplicatedFilter.Release()
 	require.True(t, duplicatedFilter.IsAssert)
+}
+
+func TestReplaceWinnerAccounting(t *testing.T) {
+	node := &plan.Node{NodeType: plan.Node_FILTER, FilterIsBarrier: true, ExtraOptions: plan2.ReplaceWinnersOption}
+	op := constructRestrict(node, nil)
+	defer op.Release()
+	clone := dupOperator(op, 0, 1).(*filter.Filter)
+	defer clone.Release()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	clone.OnRowsRemoved(proc, 3)
+	require.EqualValues(t, 3, proc.GetODKUResultSummary().ReplaceDisplacements)
 }
 
 func TestDupOperatorUnionAllMarker(t *testing.T) {
@@ -788,7 +801,7 @@ func TestConstructAggregateConfigOrderedPercentileNormalizesStaticCast(t *testin
 		{name: "discrete descending", fn: plan2.NamePercentileDisc, desc: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			direction := ""
 			if tc.desc {
 				direction = " desc"
@@ -831,7 +844,7 @@ func TestConstructAggregateConfigOrderedPercentileNormalizesStaticCast(t *testin
 }
 
 func TestConstructAggregateConfigApproxPercentileNormalizesStaticCast(t *testing.T) {
-	ctx := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 	stmt, err := parsers.ParseOne(
 		context.Background(), dialect.MYSQL,
 		"select approx_percentile(0.5) within group (order by n_nationkey) from nation", 1)
@@ -2132,31 +2145,6 @@ func TestNullAwareHashJoinFieldsSurviveDupAndRemote(t *testing.T) {
 	dj.Release()
 }
 
-// A null-aware RIGHT ANTI join on a reused shuffle keeps main's plain join
-// when its list key is unproven, or its outer key is unproven and a bucket
-// runs on another CN; the plan node itself keeps the facts.
-func TestNullAwareStaysPlainOnReuse(t *testing.T) {
-	node := &plan.Node{JoinType: plan.Node_ANTI, IsRightJoin: true}
-	for _, tc := range []struct {
-		outer, list, reuse, remote, plain bool
-	}{
-		{false, true, true, false, true},
-		{true, false, true, true, true},
-		{true, false, true, false, false},
-		{true, true, false, true, false},
-		{false, false, true, true, false},
-	} {
-		node.NullAwareOuter, node.NullAwareList = tc.outer, tc.list
-		require.Equal(t, tc.plain, nullAwareStaysPlainOnReuse(node, tc.reuse, tc.remote), "%+v", tc)
-	}
-	node.NullAwareOuter, node.NullAwareList = true, true
-	plain := plainNullAwareJoin(node)
-	require.False(t, plain.NullAwareOuter || plain.NullAwareList)
-	require.True(t, node.NullAwareOuter && node.NullAwareList)
-	node.IsRightJoin = false
-	require.False(t, nullAwareStaysPlainOnReuse(node, true, true), "a left ANTI join builds its list")
-}
-
 // The dedup join checks an assignment by the labels of its target, an ENUM or SET.
 func TestLabelAssignments(t *testing.T) {
 	number := plan.Type{Id: int32(types.T_uint64)}
@@ -2187,14 +2175,25 @@ func TestLabelAssignments(t *testing.T) {
 	}
 }
 
-func TestUnknownLabelError(t *testing.T) {
+func TestStatementAffectedRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	c := &Compile{proc: proc}
-	proc.MergeODKUResultSummary(process.ODKUResultSummary{HasAction: true})
-	require.NoError(t, c.unknownLabelError(t.Context()))
+	c := &Compile{proc: proc, affectRows: new(atomic.Uint64)}
+	c.setAffectedRows(2)
+	proc.RecordReplaceDisplacements(1)
+	proc.RecordReplaceDisplacements(2)
+	rows, err := c.statementAffectedRows(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 8, rows)
+	proc.ResetODKUResult()
+	rows, err = c.statementAffectedRows(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 2, rows)
+
 	proc.MergeODKUResultSummary(process.ODKUResultSummary{UnknownSetNumber: 9})
-	require.ErrorContains(t, c.unknownLabelError(t.Context()), "SET value: '9'")
+	_, err = c.statementAffectedRows(t.Context())
+	require.ErrorContains(t, err, "SET value: '9'")
 	proc.MergeODKUResultSummary(process.ODKUResultSummary{UnknownEnumNumber: 4})
-	require.ErrorContains(t, c.unknownLabelError(t.Context()), "ENUM value: '4'")
+	_, err = c.statementAffectedRows(t.Context())
+	require.ErrorContains(t, err, "ENUM value: '4'")
 }

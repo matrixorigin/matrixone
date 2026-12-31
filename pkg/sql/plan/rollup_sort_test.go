@@ -21,7 +21,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
@@ -200,8 +199,7 @@ func TestSortRollupProjectedInputCostUsesBaseNDV(t *testing.T) {
 
 func TestSortRollupAggregateOrderEligibleReadsTraits(t *testing.T) {
 	selectExprs := func(sql string) tree.SelectExprs {
-		stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, context.Background(), sql)
 		return stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
 	}
 	for _, sql := range []string{

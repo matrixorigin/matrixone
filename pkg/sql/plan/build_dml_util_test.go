@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/stretchr/testify/require"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -493,8 +492,7 @@ func TestMakeInsertValueConstExprBinaryHexPadding(t *testing.T) {
 				}
 				require.NoError(t, err)
 				require.Equal(t, int32(tc.colType.Oid), expr.Typ.Id)
-				exec, err := colexec.NewExpressionExecutor(proc, expr)
-				require.NoError(t, err)
+				exec := mustNewExecutor(t, proc, expr)
 				t.Cleanup(func() { exec.Free() })
 				value, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 				if tc.overflow && mode.name == "strict" {
@@ -701,7 +699,7 @@ func TestAppendIndexPrefixProjection(t *testing.T) {
 	newBuilder := func(t *testing.T) (*QueryBuilder, *BindContext, int32) {
 		t.Helper()
 
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		bindCtx := NewBindContext(builder, nil)
 		lastNodeID := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_PROJECT,
@@ -802,7 +800,7 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 	newBuilder := func(t *testing.T) (*QueryBuilder, *BindContext, int32) {
 		t.Helper()
 
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		bindCtx := NewBindContext(builder, nil)
 		lastNodeID := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_PROJECT,
@@ -1046,7 +1044,7 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 }
 
 func TestUniqueIndexDeletePreservesTagThroughFilterAndLock(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(plan.Query_DELETE, ctx, false, false)
 	bindCtx := NewBindContext(builder, nil)
 	sourceTag := builder.genNewBindTag()
@@ -1117,7 +1115,7 @@ func TestUniqueIndexDeletePreservesTagThroughFilterAndLock(t *testing.T) {
 }
 
 func TestPrefixIndexDMLPlansMaterializePrefixKeys(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	emp := mock.ctxt.tables["emp"]
 	require.NotNil(t, emp)
 	require.NotEmpty(t, emp.Indexes)
@@ -1128,8 +1126,7 @@ func TestPrefixIndexDMLPlansMaterializePrefixKeys(t *testing.T) {
 	assertPlanHasEnamePrefix := func(t *testing.T, sql string) {
 		t.Helper()
 
-		logicPlan, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, sql)
 		require.NotNil(t, logicPlan.GetQuery())
 
 		require.True(
@@ -1146,8 +1143,7 @@ func TestPrefixIndexDMLPlansMaterializePrefixKeys(t *testing.T) {
 	assertPlanHasPrefixCount := func(t *testing.T, sql, colName string, minCount int) {
 		t.Helper()
 
-		logicPlan, err := runOneStmt(mock, t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, sql)
 		require.NotNil(t, logicPlan.GetQuery())
 
 		got := countQueryPrefixSubstrings(logicPlan.GetQuery(), colName, 4)
@@ -1319,7 +1315,7 @@ func TestIndexNeedsRewriteForUpdateIvfColumns(t *testing.T) {
 func TestAppendPreInsertPlanPreservesUpdateRowIDForV1Unique(t *testing.T) {
 	builder := NewQueryBuilder(
 		plan.Query_SELECT,
-		NewMockCompilerContext(false, newPlanTestProcess(t)),
+		newTestCompiler(t, false),
 		false,
 		true,
 	)
@@ -1514,7 +1510,7 @@ func TestAppendPreInsertPlanPreservesUpdateRowIDForV1Unique(t *testing.T) {
 }
 
 func TestAppendPreInsertPlanPreservesUpdateRowIDForV1RegularSecondaryIndex(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, false), false, true)
 	bindCtx := NewBindContext(builder, nil)
 	idType := plan.Type{Id: int32(types.T_int32)}
 	binaryType := plan.Type{Id: int32(types.T_binary), Width: 4}
@@ -1574,7 +1570,7 @@ func TestAppendPreInsertPlanPreservesUpdateRowIDForV1RegularSecondaryIndex(t *te
 }
 
 func TestAppendPreInsertPlanAndPrefixProjectionExemptAliasPKSuffix(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, false), false, true)
 	bindCtx := NewBindContext(builder, nil)
 	binaryType := plan.Type{Id: int32(types.T_binary), Width: 4}
 	intType := plan.Type{Id: int32(types.T_int32)}

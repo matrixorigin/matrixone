@@ -23,8 +23,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
@@ -45,8 +43,7 @@ func (r udaTestResolver) ResolveViewUdf(name string, args []*Expr, database stri
 // and argument types.
 func parseUda(t *testing.T, sql string) (*UdaBody, []types.Type) {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	cf := stmt.(*tree.CreateFunction)
 	require.NoError(t, cf.Valid())
 	body, err := NewUdaBody("d", cf.Aggregate)

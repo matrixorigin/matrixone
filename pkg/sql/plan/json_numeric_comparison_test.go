@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,9 +52,8 @@ func TestJSONNumericPredicatesDoNotDefinePhysicalLockKeys(t *testing.T) {
 				if tc.prepared {
 					statement = fmt.Sprintf("prepare json_lock from %q", statement)
 				}
-				proc := newPlanTestProcess(t)
-				logic, err := runOneStmt(NewMockOptimizer(true, proc), t, statement)
-				require.NoError(t, err)
+				proc := testutil.NewPlanProcess(t)
+				logic := mustPlan(t, NewMockOptimizer(proc), statement)
 				if tc.prepared {
 					logic = logic.GetDcl().GetPrepare().Plan
 				}
@@ -101,8 +101,7 @@ func TestJSONNumericCorrelationsDoNotDefinePartitions(t *testing.T) {
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
 		t.Helper()
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 	for _, typ := range []types.T{
@@ -186,14 +185,12 @@ func TestJSONNumericEqualityDoesNotFixOnePhysicalValue(t *testing.T) {
 					if reversed {
 						args[0], args[1] = args[1], args[0]
 					}
-					equality, err := BindFuncExprImplByPlanExpr(ctx, "=", args)
-					require.NoError(t, err)
+					equality := mustBindFunction(t, ctx, "=", args)
 					require.False(t, filterListHasSingleValueEqualityOnCol([]*planpb.Expr{equality}, 10, 0))
 
 					// A column-to-column dependency must not reintroduce the proof.
 					other := GetColExpr(peerType.ToType().PlanType(), 20, 0)
-					equality, err = BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{column, other})
-					require.NoError(t, err)
+					equality = mustBindFunction(t, ctx, "=", []*planpb.Expr{column, other})
 					relation := newFullGroupByRelation()
 					relation.columns[fullGroupByColumn{10, 0}] = column.Typ
 					relation.columns[fullGroupByColumn{20, 0}] = other.Typ
@@ -207,8 +204,7 @@ func TestJSONNumericEqualityDoesNotFixOnePhysicalValue(t *testing.T) {
 		column := GetColExpr(typ.ToType().PlanType(), 10, 0)
 		peer, err := appendCastBeforeExpr(ctx, MakePlan2Int64ConstExprWithType(1), typ.ToType().PlanType())
 		require.NoError(t, err)
-		equality, err := BindFuncExprImplByPlanExpr(ctx, "=", []*planpb.Expr{column, peer})
-		require.NoError(t, err)
+		equality := mustBindFunction(t, ctx, "=", []*planpb.Expr{column, peer})
 		require.True(t, filterListHasSingleValueEqualityOnCol([]*planpb.Expr{equality}, 10, 0))
 	}
 }
@@ -224,8 +220,7 @@ func TestJSONNumericComparisonRetainsTypedResidual(t *testing.T) {
 		if reversed {
 			args[0], args[1] = args[1], args[0]
 		}
-		eq, err := BindFuncExprImplByPlanExpr(context.Background(), "=", args)
-		require.NoError(t, err)
+		eq := mustBindFunction(t, context.Background(), "=", args)
 		require.Equal(t, args, eq.GetF().Args, "binding must not insert a lossy cast")
 		require.False(t, eq.Typ.NotNullable)
 		require.False(t, IsEquiJoinCondition(eq))
@@ -241,8 +236,7 @@ func TestJSONNumericComparisonRetainsTypedResidual(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, defines.MORPCVersion128, required)
 		// A separate legal key remains available; the mixed equality is retained.
-		key, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{col(types.T_int64.ToType(), 0, 1), col(types.T_int64.ToType(), 1, 1)})
-		require.NoError(t, err)
+		key := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{col(types.T_int64.ToType(), 0, 1), col(types.T_int64.ToType(), 1, 1)})
 		require.True(t, IsEquiJoin2([]*planpb.Expr{eq, key}))
 		builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{{OnList: []*planpb.Expr{eq, key}}}}}
 		builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
@@ -256,8 +250,7 @@ func TestJSONNumericComparisonRetainsTypedResidual(t *testing.T) {
 	encoded, err := types.EncodeJson(jsonNumber)
 	require.NoError(t, err)
 	jsonValue.Expr = &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: string(encoded)}}}
-	filter, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{col(types.T_int64.ToType(), 0, 0), jsonValue})
-	require.NoError(t, err)
+	filter := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{col(types.T_int64.ToType(), 0, 0), jsonValue})
 	kind, _ := checkIndexFilter(filter.GetF())
 	require.Equal(t, UnsupportedIndexCondition, kind)
 	_, _, ok := extractEqualConst(filter)

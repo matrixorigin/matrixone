@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	pblock "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,11 +35,9 @@ func TestIssue27040ConcurrentIfNotExistsDatabaseClone(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 		// Keep one connection free for catalog assertions and cleanup while the
 		// two clone sessions remain pinned to their transactions.
@@ -57,13 +56,13 @@ func TestIssue27040ConcurrentIfNotExistsDatabaseClone(t *testing.T) {
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists `"+otherSource+"`")
 		}()
 
-		execSQLRequire(t, ctx, db, "set role moadmin")
-		execSQLRequire(t, ctx, db, "create database `"+sourceDatabase+"`")
-		execSQLRequire(t, ctx, db, "create table `"+sourceDatabase+"`.payload (id int primary key)")
-		execSQLRequire(t, ctx, db, "insert into `"+sourceDatabase+"`.payload values (1)")
-		execSQLRequire(t, ctx, db, "create database `"+otherSource+"`")
-		execSQLRequire(t, ctx, db, "create table `"+otherSource+"`.payload (id int primary key)")
-		execSQLRequire(t, ctx, db, "insert into `"+otherSource+"`.payload values (2)")
+		testutils.RequireExec(t, ctx, db, "set role moadmin")
+		testutils.RequireExec(t, ctx, db, "create database `"+sourceDatabase+"`")
+		testutils.RequireExec(t, ctx, db, "create table `"+sourceDatabase+"`.payload (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "insert into `"+sourceDatabase+"`.payload values (1)")
+		testutils.RequireExec(t, ctx, db, "create database `"+otherSource+"`")
+		testutils.RequireExec(t, ctx, db, "create table `"+otherSource+"`.payload (id int primary key)")
+		testutils.RequireExec(t, ctx, db, "insert into `"+otherSource+"`.payload values (2)")
 
 		// Both clones claim the same target database identity. The second
 		// transaction must wait on that target key while the first is open.
@@ -72,11 +71,9 @@ func TestIssue27040ConcurrentIfNotExistsDatabaseClone(t *testing.T) {
 			"select rel_id from mo_catalog.mo_tables where account_id = 0 and reldatabase = 'mo_catalog' and relname = 'mo_database'",
 		).Scan(&targetCatalogTableID))
 
-		first, err := db.Conn(ctx)
-		require.NoError(t, err)
+		first := testutils.RequireConn(t, ctx, db)
 		defer first.Close()
-		second, err := db.Conn(ctx)
-		require.NoError(t, err)
+		second := testutils.RequireConn(t, ctx, db)
 		defer second.Close()
 		execConn := func(conn *sql.Conn, statement string) error {
 			_, execErr := conn.ExecContext(ctx, statement)
@@ -152,8 +149,8 @@ func TestIssue27040ConcurrentIfNotExistsDatabaseClone(t *testing.T) {
 
 		// IF NOT EXISTS is a target decision even when the source has since
 		// disappeared. This must use the RC admission path as well.
-		execSQLRequire(t, ctx, db, "drop database `"+sourceDatabase+"`")
-		execSQLRequire(t, ctx, db, cloneSQL)
+		testutils.RequireExec(t, ctx, db, "drop database `"+sourceDatabase+"`")
+		testutils.RequireExec(t, ctx, db, cloneSQL)
 		require.NoError(t, db.QueryRowContext(ctx,
 			"select count(*) from mo_catalog.mo_database where account_id = 0 and datname = ?", targetDatabase,
 		).Scan(&targetCount))

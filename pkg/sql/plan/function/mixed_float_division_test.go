@@ -26,15 +26,23 @@ import (
 
 func TestMixedFloatDivisionBinding(t *testing.T) {
 	f, d := types.T_float32.ToType(), types.T_float64.ToType()
-	for _, pair := range [][]types.Type{{f, d}, {d, f}} {
+	bit := types.New(types.T_bit, 64, 0)
+	for _, pair := range [][]types.Type{{f, d}, {d, f}, {f, bit}, {bit, f}, {d, bit}, {bit, d}} {
 		for _, op := range []string{"/", "div"} {
 			t.Run(pair[0].Oid.String()+op+pair[1].Oid.String(), func(t *testing.T) {
+				// DIV cannot use the DOUBLE fallback: truncation can lose a unit.
+				if op == "div" && (pair[0] == bit || pair[1] == bit) {
+					_, ok := GetFunctionByNameWithoutError(op, pair)
+					require.False(t, ok)
+					_, _, _, ok = ResolveNumericBinaryTypes(op, pair[0], pair[1], nil)
+					require.False(t, ok)
+					return
+				}
 				wantArgs, wantResult := pair, types.T_int64
 				if op == "/" {
 					wantArgs, wantResult = []types.Type{d, d}, types.T_float64
 				}
-				resolved, err := GetFunctionByName(t.Context(), op, pair)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, t.Context(), op, pair)
 				speculative, ok := GetFunctionByNameWithoutError(op, pair)
 				require.True(t, ok)
 				for _, got := range []FuncGetResult{resolved, speculative} {
@@ -54,12 +62,24 @@ func TestMixedFloatDivisionBinding(t *testing.T) {
 	}
 }
 
+func TestBitDivisionKeepsFixedScaleFloatsOutOfDoubleCast(t *testing.T) {
+	bit := types.New(types.T_bit, 8, 0)
+	for _, oid := range []types.T{types.T_float32, types.T_float64} {
+		fixed := types.New(oid, 9, 2)
+		for _, args := range [][]types.Type{{bit, fixed}, {fixed, bit}} {
+			_, ok := GetFunctionByNameWithoutError("/", args)
+			require.False(t, ok, "%v", args)
+			_, _, _, ok = ResolveNumericBinaryTypes("/", args[0], args[1], nil)
+			require.False(t, ok, "%v", args)
+		}
+	}
+}
+
 func TestLowPrecisionDivWithDouble(t *testing.T) {
 	for _, oid := range lowPrecFloatOids {
 		d, f := types.T_float64.ToType(), types.T_float32.ToType()
 		for _, args := range [][]types.Type{{oid.ToType(), d}, {d, oid.ToType()}} {
-			div, err := GetFunctionByName(t.Context(), "div", args)
-			require.NoError(t, err)
+			div := mustResolveFunction(t, t.Context(), "div", args)
 			targets, cast := div.ShouldDoImplicitTypeCast()
 			require.True(t, cast)
 			if args[0].Oid == oid {
@@ -67,8 +87,7 @@ func TestLowPrecisionDivWithDouble(t *testing.T) {
 			} else {
 				require.Equal(t, []types.Type{d, f}, targets)
 			}
-			slash, err := GetFunctionByName(t.Context(), "/", args)
-			require.NoError(t, err)
+			slash := mustResolveFunction(t, t.Context(), "/", args)
 			targets, cast = slash.ShouldDoImplicitTypeCast()
 			require.True(t, cast)
 			require.Equal(t, []types.Type{d, d}, targets)

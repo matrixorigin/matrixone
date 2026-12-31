@@ -54,7 +54,7 @@ import (
 
 func newFkIssue31317MockContext(t testing.TB, foreignKeyChecks interface{}) *MockCompilerContext {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.SetContext(context.Background())
 	// getForeignKeyData resolves the FK catalog layout from this relation.
 	ctx.tables[catalog.MOForeignKeys] = &TableDef{

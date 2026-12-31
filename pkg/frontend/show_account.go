@@ -66,7 +66,7 @@ const (
 		"tbl_counts AS (" +
 		"	SELECT" +
 		"		CAST(mt.account_id AS BIGINT) AS account_id," +
-		"		COUNT(DISTINCT mt.rel_id) AS tbl_count" +
+		"		COUNT(*) AS tbl_count" +
 		"	FROM" +
 		"		mo_catalog.mo_tables AS mt" +
 		"	WHERE" +

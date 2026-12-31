@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 
@@ -52,7 +51,7 @@ func TestClusterRestoreCompletesDeferredBatch(t *testing.T) {
 		{name: "earlier failure", evolved: true, replayErr: replayFailure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			defer ses.Close()
 			ctx, batch := compile.WithSchemaEvolutionDeferredBatch(defines.AttachAccountId(t.Context(), sysAccountID))
 			bh := newLegacyAdmissionExec()
@@ -111,7 +110,7 @@ func (e *restoreCompletionExec) Exec(ctx context.Context, sql string) error {
 }
 
 func TestRestoreCompletionOrder(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	const ts = int64(42)
 	const account = uint32(7)
@@ -172,7 +171,7 @@ func TestRestoreCompletionOrder(t *testing.T) {
 }
 
 func TestRestoreTableVerifiesBeforeRebinding(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx, batch := compile.WithSchemaEvolutionDeferredBatch(defines.AttachAccountId(t.Context(), 7))
 	batch.AddTable(compile.SchemaEvolutionTarget{AccountID: 7, DatabaseID: 42, Database: "app", Table: "t"})

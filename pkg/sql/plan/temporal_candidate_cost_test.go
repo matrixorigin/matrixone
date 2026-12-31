@@ -136,8 +136,7 @@ func TestParameterizedPreparedPlanningUsesOrdinaryResolver(t *testing.T) {
 	underlying.tables["base"] = scan.TableDef
 	underlying.objects["base"] = scan.ObjRef
 	compiler := &trackingResolveContext{CompilerContext: underlying}
-	stmt, err := mysql.ParseOne(compiler.GetContext(), "select d from base where d > now() and id = ?", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, compiler.GetContext(), "select d from base where d > now() and id = ?")
 	defer stmt.Free()
 
 	proc := compiler.GetProcess()
@@ -160,8 +159,7 @@ func TestParameterizedPreparedPlanningUsesOrdinaryResolver(t *testing.T) {
 	require.False(t, HasCapturedExecutionAccess(bound.Plan))
 	require.False(t, bound.ValueDependent, "an unsupported temporal access must preserve prepared reuse")
 
-	missing, err := mysql.ParseOne(compiler.GetContext(), "select * from missing_table where id = ?", 1)
-	require.NoError(t, err)
+	missing := mustParseStmt(t, compiler.GetContext(), "select * from missing_table where id = ?")
 	defer missing.Free()
 	_, err = BuildPreparedExecutionPlan(compiler, missing,
 		[]PreparedSourceBinding{{Position: 0, Type: source}},
@@ -179,8 +177,7 @@ func TestPlanningInputCompilerIdentityChanges(t *testing.T) {
 			underlying := fixture.compCtx.(*indexCostCompilerFixture).encodedIndexCostTestContext
 			underlying.tables["base"], underlying.objects["base"] = scan.TableDef, scan.ObjRef
 			compiler := &trackingResolveContext{CompilerContext: underlying}
-			stmt, err := mysql.ParseOne(compiler.GetContext(), "select d from base where d > now()", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, compiler.GetContext(), "select d from base where d > now()")
 			defer stmt.Free()
 			root := stmt.(*tree.Select)
 			intent := fixture.planningInput.intent

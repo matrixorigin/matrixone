@@ -39,8 +39,7 @@ func TestBitmapAggregate(t *testing.T) {
 		} {
 			sql := "select " + name + "(" + tc.modifier + "v) " + tc.window + " from t"
 			t.Run(sql, func(t *testing.T) {
-				stmt, err := ParseOne(t.Context(), sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStatement(t, t.Context(), sql)
 				defer stmt.Free()
 				fn := firstSelectExpr(t, stmt).(*tree.FuncExpr)
 				require.Equal(t, strings.ToLower(name), fn.FuncName.Compare())
@@ -56,8 +55,7 @@ func TestBitmapAggregate(t *testing.T) {
 			})
 		}
 		t.Run(name+" identifiers", func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "select "+name+" as "+name+" from "+name, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "select "+name+" as "+name+" from "+name)
 			defer stmt.Free()
 		})
 		for _, args := range []string{"()", "(a,b)"} {
@@ -67,8 +65,7 @@ func TestBitmapAggregate(t *testing.T) {
 	}
 	// Any call parses with OVER, for a user-defined aggregate; the binder
 	// refuses it on a function that is not a window function.
-	stmt, err := ParseOne(t.Context(), "select unrelated_fn(v) over () from t", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, t.Context(), "select unrelated_fn(v) over () from t")
 	stmt.Free()
 }
 
@@ -77,22 +74,19 @@ func TestBitmapAggregateNamesInIDPositions(t *testing.T) {
 		"bitmap_or_agg", "bitmap_construct_agg", "Bitmap_Or_Agg", "Bitmap_Construct_Agg",
 	} {
 		t.Run("CREATE ROLE/"+name, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "CREATE ROLE "+name+";", 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "CREATE ROLE "+name+";")
 			defer stmt.Free()
 			roles := stmt.(*tree.CreateRole).Roles
 			require.Len(t, roles, 1)
 			require.Equal(t, strings.ToLower(name), roles[0].UserName)
 		})
 		t.Run("SET ROLE/"+name, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "SET ROLE "+name+";", 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "SET ROLE "+name+";")
 			defer stmt.Free()
 			require.Equal(t, strings.ToLower(name), stmt.(*tree.SetRole).Role.UserName)
 		})
 		t.Run("ICEBERG REF/"+name, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "SELECT * FROM gold_orders FOR ICEBERG REF "+name+";", 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "SELECT * FROM gold_orders FOR ICEBERG REF "+name+";")
 			defer stmt.Free()
 			join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
 			table := join.Left.(*tree.AliasedTableExpr).Expr.(*tree.TableName)

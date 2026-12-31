@@ -58,6 +58,7 @@ func init() {
 	initShardingMetrics()
 	initGCMetrics()
 	initCCPRMetrics()
+	initCatalogCacheMetrics()
 	initExecutionResourceMetrics()
 	initHashBuildMetrics()
 	initArrowLoadMetrics()
@@ -119,7 +120,7 @@ func initTaskMetrics() {
 	registry.MustRegister(transferPageWriteCounter)
 
 	registry.MustRegister(TaskStorageUsageCacheMemUsedGauge)
-	registry.MustRegister(TaskMergeOOMPauseCounter)
+	registry.MustRegister(TaskMergeDeniedCounter)
 	registry.MustRegister(TaskMergeAvailableMemoryGauge)
 
 	registry.MustRegister(moTableStatsDurHistogram)
@@ -179,6 +180,7 @@ func initLogtailMetrics() {
 	registry.MustRegister(LogTailPullCollectionPhase1DurationHistogram)
 	registry.MustRegister(LogTailPullCollectionPhase2DurationHistogram)
 	registry.MustRegister(LogTailSubscriptionCounter)
+	registry.MustRegister(LogTailReadBarrierReconnectRetryCounter)
 	registry.MustRegister(txnTNSideDurationHistogram)
 }
 

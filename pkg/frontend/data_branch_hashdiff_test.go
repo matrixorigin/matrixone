@@ -1955,6 +1955,180 @@ func TestLCAProbeRenamedSnapshotSQLAndReaderParity(t *testing.T) {
 	}
 }
 
+func TestPickChildCommitRenamedColumns(t *testing.T) {
+	t.Run("replaced_column", func(t *testing.T) {
+		ctx := context.Background()
+		tables := newTestBranchTableStuff(gomock.NewController(t))
+		tables.lcaByIdentity = true
+		snapshot := newTestBranchTableDef("target", "name")
+		snapshot.Cols[1].Seqnum++
+		_, err := tables.lcaProbeLayout(ctx, snapshot)
+		require.EqualError(t, err, ambiguousPickClone(ctx).Error())
+		tables.def.tarOnlyIdxes = []int{1}
+		layout, err := tables.lcaProbeLayout(ctx, snapshot)
+		require.NoError(t, err)
+		require.Equal(t, []int{0, 2}, layout.targetIdxes)
+	})
+
+	for _, tc := range []struct {
+		name      string
+		creation  []string
+		composite bool
+	}{
+		{"rename", []string{"child_id", "at_creation", "b"}, false},
+		{"swap_values", []string{"id", "b", "a"}, false},
+		{"swap_key_value", []string{"a", "id", "b"}, false},
+		{"swap_key_parts", []string{"a", "id", "b"}, true},
+	} {
+		for _, mode := range []string{"sql", "reader"} {
+			for _, changed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/changed=%t", tc.name, mode, changed), func(t *testing.T) {
+					testPickChildCommitColumns(t, mode, tc.creation, tc.composite, changed)
+				})
+			}
+		}
+	}
+}
+
+func testPickChildCommitColumns(t *testing.T, mode string, creation []string, composite, changed bool) {
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	ses := newValidateSession(t)
+	mp := ses.proc.Mp()
+	tables := newTestBranchTableStuff(ctrl)
+	defer tables.retPool.freeAllRetBatches(mp)
+	fork, commit := types.BuildTS(10, 1), types.BuildTS(20, 2)
+	tables.lcaRel = tables.tarRel
+	tables.def.colNames = []string{"new_pk", "new_a", "b"}
+	tables.def.baseColNames = []string{"id", "a", "b"}
+	if creation[0] == "child_id" {
+		tables.def.baseColNames = []string{"child_pk", "child_a", "b"}
+	}
+	tables.def.baseLCAColNames = []string{"id", "a", "b"}
+	tables.def.lcaColNames = tables.def.colNames
+	tables.def.commonIdxes = []int{0, 1, 2}
+	tables.def.colTypes = []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_int64.ToType()}
+
+	parentRow := []any{int64(1), int64(10), int64(20)}
+	childRow := []any{int64(1), int64(10), int64(20)}
+	if changed {
+		// Swapping the values as well as their names fools a name-only comparison.
+		if creation[1] == "b" {
+			childRow[1], childRow[2] = childRow[2], childRow[1]
+		} else {
+			childRow[2] = int64(99)
+		}
+	}
+	if composite {
+		tables.def.pkKind, tables.def.pkColIdx, tables.def.pkColIdxes = compositeKind, 3, []int{0, 1}
+		tables.def.colNames = append(tables.def.colNames, catalog.CPrimaryKeyColName)
+		tables.def.baseColNames = append(tables.def.baseColNames, catalog.CPrimaryKeyColName)
+		tables.def.baseLCAColNames = append(tables.def.baseLCAColNames, catalog.CPrimaryKeyColName)
+		creation = append(creation, catalog.CPrimaryKeyColName)
+		tables.def.colTypes = append(tables.def.colTypes, types.T_varchar.ToType())
+		packer := types.NewPacker()
+		defer packer.Close()
+		packer.EncodeInt64(1)
+		packer.EncodeInt64(10)
+		parentRow = append(parentRow, string(packer.GetBuf()))
+		childRow = append(childRow, string(packer.GetBuf()))
+	}
+	setSchema := func(def *plan.TableDef, id uint64, names []string) {
+		def.TblId = id
+		def.Cols = nil
+		for i, name := range names {
+			def.Cols = append(def.Cols, &plan.ColDef{
+				Name: name, ColId: id*10 + uint64(i+1), Seqnum: uint32(i),
+				Typ: plan.Type{Id: int32(tables.def.colTypes[i].Oid)},
+			})
+		}
+		def.Pkey = &plan.PrimaryKeyDef{Names: names[:len(tables.def.pkColIdxes)], PkeyColName: names[tables.def.pkColIdx]}
+	}
+	for i, rel := range []engine.Relation{tables.tarRel, tables.baseRel} {
+		id := uint64(i + 1)
+		rel.(*mock_frontend.MockRelation).EXPECT().GetTableID(gomock.Any()).Return(id).AnyTimes()
+		setSchema(rel.GetTableDef(ctx), id, [][]string{tables.def.colNames, tables.def.baseColNames}[i])
+	}
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	ses.txnHandler = &TxnHandler{storage: storage, txnOp: txn}
+	bh := mock_frontend.NewMockBackgroundExec(ctrl)
+	if mode == "reader" {
+		tables.lcaReaderProbeMode = &atomic.Bool{}
+		tables.lcaReaderProbeMode.Store(true)
+		original := scanSnapshotRelationWithPreopened
+		t.Cleanup(func() { scanSnapshotRelationWithPreopened = original })
+		scanSnapshotRelationWithPreopened = func(
+			_ context.Context, _ string, _ *Session, id uint64, ts types.TS, _ engine.Relation,
+			attrs []string, typs []types.Type, _ *plan.Expr, _ int, consume func(*batch.Batch) error,
+		) error {
+			row := parentRow
+			if id == 1 {
+				require.Equal(t, fork, ts)
+				require.Equal(t, tables.def.baseLCAColNames, attrs)
+			} else {
+				require.Equal(t, commit, ts)
+				require.Equal(t, creation, attrs)
+				row = childRow
+			}
+			rows := buildIntDataBatch(t, mp, attrs, typs, [][]any{row})
+			defer rows.Clean(mp)
+			return consume(rows)
+		}
+	}
+	for _, side := range []struct {
+		id    uint64
+		at    types.TS
+		names []string
+		row   []any
+	}{{2, commit, creation, childRow}, {1, fork, tables.def.baseLCAColNames, parentRow}} {
+		op := mock_frontend.NewMockTxnOperator(ctrl)
+		txn.EXPECT().CloneSnapshotOp(side.at.ToTimestamp()).Return(op)
+		rel := mock_frontend.NewMockRelation(ctrl)
+		def := &plan.TableDef{Name: "snapshot_table", DbName: "db1"}
+		setSchema(def, side.id, side.names)
+		rel.EXPECT().GetTableDef(gomock.Any()).Return(def)
+		storage.EXPECT().GetRelationById(gomock.Any(), op, side.id).Return("db1", def.Name, rel, nil)
+		if mode == "sql" {
+			bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, sql string) error {
+				require.Contains(t, sql, side.at.ToString())
+				projection, join, _ := strings.Cut(sql, " on ")
+				var cols []string
+				for _, name := range side.names {
+					cols = append(cols, "lca."+quoteIdentifierForSQL(name))
+				}
+				require.Contains(t, projection, strings.Join(cols, ", "))
+				for _, idx := range tables.def.pkColIdxes {
+					require.Contains(t, join, cols[idx])
+				}
+				return nil
+			})
+			result := &MysqlResultSet{}
+			for _, name := range append([]string{"ordinal"}, side.names...) {
+				col := &MysqlColumn{}
+				col.SetName(name)
+				col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				if name == catalog.CPrimaryKeyColName {
+					col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+				}
+				result.AddColumn(col)
+			}
+			result.AddRow(append([]any{int64(0)}, side.row...))
+			bh.EXPECT().GetExecResultSet().Return([]interface{}{result})
+			bh.EXPECT().ClearExecResultSet()
+		}
+	}
+	pk := tables.def.pkColIdx
+	keys := buildIntDataBatch(t, mp, []string{"id"}, tables.def.colTypes[pk:pk+1], [][]any{{parentRow[pk]}})
+	defer keys.Clean(mp)
+	err := checkPickChildCommit(ctx, ses, bh, tables, fork, commit, keys.Vecs[0])
+	if changed {
+		require.EqualError(t, err, ambiguousPickClone(ctx).Error())
+	} else {
+		require.NoError(t, err)
+	}
+}
+
 func TestDataBranchHistoricalProbeStuffMapsOnlyBaseEndpointNames(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	targetRel := mock_frontend.NewMockRelation(ctrl)
@@ -2637,18 +2811,19 @@ func TestHandleDelsOnLCA_SQLPaths(t *testing.T) {
 			wantErr := moerr.NewInternalErrorNoCtx("stop after sql capture")
 			bh := mock_frontend.NewMockBackgroundExec(ctrl)
 			bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, sql string) error {
-				expectedCast := tc.cast
+				wantLiteral := "'" + tc.literal + "'"
+				if ts, ok := tc.value.(types.Timestamp); ok {
+					wantLiteral = fmt.Sprintf("bit_cast(unhex('%x') AS %s)", types.EncodeTimestamp(&ts), tc.cast)
+				}
 				if composite {
-					require.Contains(t, sql, "values row(0,'"+tc.literal+"', 7)")
-					require.Contains(t, sql,
-						"lca.`id` = cast(pks.`__mo_data_branch_pk_0` as "+expectedCast+")")
+					require.Contains(t, sql, "values row(0,"+wantLiteral+", 7)")
 					require.Contains(t, sql,
 						"lca.`name` = cast(pks.`__mo_data_branch_pk_1` as BIGINT)")
 				} else {
-					require.Contains(t, sql, "values row(0,'"+tc.literal+"')")
-					require.Contains(t, sql,
-						"lca.`id` = cast(pks.`__mo_data_branch_pk_0` as "+expectedCast+")")
+					require.Contains(t, sql, "values row(0,"+wantLiteral+")")
 				}
+				require.Contains(t, sql,
+					"lca.`id` = cast(pks.`__mo_data_branch_pk_0` as "+tc.cast+")")
 				return wantErr
 			}).Times(1)
 
@@ -2695,6 +2870,9 @@ func TestHandleDelsOnLCA_SQLPaths(t *testing.T) {
 		}
 		t.Run("datetime(6) first column of composite primary key", func(t *testing.T) {
 			runProbe(t, tests[0], true)
+		})
+		t.Run("timestamp(6) first column of composite primary key", func(t *testing.T) {
+			runProbe(t, tests[1], true)
 		})
 	})
 
@@ -4590,6 +4768,219 @@ func TestDataBranchSourceColToTargetIdxRejectsHistoricalTypeDrift(t *testing.T) 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "historical data branch column a has a different type")
 }
+
+func TestDataBranchSourceColToTargetIdxAllowsLosslessVarlenaWideningOnly(t *testing.T) {
+	makeDef := func(sTyp plan.Type, extra bool) *plan.TableDef {
+		cols := []*plan.ColDef{
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}, Seqnum: 0},
+			{Name: "s", Typ: sTyp, Seqnum: 1},
+		}
+		if extra {
+			cols = append(cols, &plan.ColDef{Name: "extra", Typ: plan.Type{Id: int32(types.T_int32)}, Seqnum: 2})
+		}
+		return &plan.TableDef{
+			Cols: cols,
+			Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		}
+	}
+
+	// Lossless positive widening VARCHAR(10) -> VARCHAR(30) with same collation is allowed.
+	src := makeDef(plan.Type{Id: int32(types.T_varchar), Width: 10}, false)
+	dst := makeDef(plan.Type{Id: int32(types.T_varchar), Width: 30}, true)
+	mapping, err := dataBranchSourceColToTargetIdx(src, dst, []string{"id", "s", "extra"}, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, []int{0, 1}, mapping)
+
+	// Narrowing VARCHAR(30) -> VARCHAR(10) must still be rejected.
+	narrowSrc := makeDef(plan.Type{Id: int32(types.T_varchar), Width: 30}, false)
+	narrowDst := makeDef(plan.Type{Id: int32(types.T_varchar), Width: 10}, true)
+	_, err = dataBranchSourceColToTargetIdx(narrowSrc, narrowDst, []string{"id", "s", "extra"}, nil, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "historical data branch column s has a different type")
+
+	// Widening with a collation/charset change must still be rejected.
+	badCharsetDst := makeDef(plan.Type{Id: int32(types.T_varchar), Width: 30, Charset: uint32(types.CharsetUTF8MB4UnicodeCI)}, true)
+	_, err = dataBranchSourceColToTargetIdx(src, badCharsetDst, []string{"id", "s", "extra"}, nil, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "historical data branch column s has a different type")
+
+	// LCA probe layout must follow the exact same strict varlena widening rule.
+	dstTypes := []types.Type{types.T_int32.ToType(), types.New(types.T_varchar, 30, 0), types.T_int32.ToType()}
+	layout, err := buildLCAProbeColumnLayout(src, dst, []string{"id", "s", "extra"}, dstTypes, nil, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"id", "s"}, layout.attrs)
+	require.Equal(t, []int{0, 1}, layout.targetIdxes)
+
+	_, err = buildLCAProbeColumnLayout(narrowSrc, narrowDst, []string{"id", "s", "extra"}, dstTypes, nil, nil, true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "LCA data branch column s has a different type")
+
+	_, err = buildLCAProbeColumnLayout(src, badCharsetDst, []string{"id", "s", "extra"}, dstTypes, nil, nil, true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "LCA data branch column s has a different type")
+
+	// Guard: narrowing or charset mismatch must NOT be rewritten.
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+
+	for _, oid := range []types.T{types.T_char, types.T_varchar} {
+		from := plan.Type{Id: int32(oid)}
+		to := plan.Type{Id: int32(oid), Width: 10}
+		require.True(t, isDataBranchHistoricalVarlenaWidening(from, to))
+		require.False(t, isDataBranchHistoricalVarlenaWidening(to, from))
+		v := vector.NewVec(types.New(oid, 0, 0), mp)
+		normalizeWidenedVarlenaVectorType(v, types.New(oid, 10, 0))
+		require.Equal(t, int32(10), v.GetType().Width)
+		v.Free(mp)
+	}
+
+	narrowVec := vector.NewVec(types.New(types.T_varchar, 50, 0), mp)
+	defer narrowVec.Free(mp)
+	normalizeWidenedVarlenaVectorType(narrowVec, types.New(types.T_varchar, 30, 0))
+	require.Equal(t, int32(50), narrowVec.GetType().Width)
+
+	badCharsetTyp := types.New(types.T_varchar, 30, 0)
+	badCharsetTyp.Charset = types.CharsetUTF8MB4UnicodeCI
+	charsetVec := vector.NewVec(types.New(types.T_varchar, 10, 0), mp)
+	defer charsetVec.Free(mp)
+	normalizeWidenedVarlenaVectorType(charsetVec, badCharsetTyp)
+	require.Equal(t, int32(10), charsetVec.GetType().Width)
+
+	// Unified buildHashmapForTable normalization + real commit_ts reconciliation
+	// across mixed pre-widening (width=10) and post-widening (width=30) data and
+	// tombstone batches, including tombstone-only batches and same-PK INSERT/DELETE
+	// pairs with distinct commit timestamps (Round 4 M01 + Round 5 M02/L01).
+	var tblStuff tableStuff
+	tblStuff.def.colNames = []string{"pk", "s"}
+	tblStuff.def.colTypes = []types.Type{types.New(types.T_varchar, 30, 0), types.New(types.T_varchar, 30, 0)}
+	tblStuff.def.pkColIdx = 0
+	tblStuff.def.pkKind = normalKind
+	tblStuff.def.pkColIdxes = []int{0}
+	tblStuff.hashmapAllocator = newBranchHashmapAllocator(dataBranchHashmapLimitRate)
+	worker, err := ants.NewPool(1)
+	require.NoError(t, err)
+	defer worker.Release()
+	tblStuff.worker = worker
+
+	makeKeyedDataBat := func(w int32, rowNum int64, k, v string, ts types.TS) *batch.Batch {
+		b := batch.NewWithSize(4)
+		b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+		b.Vecs[1] = vector.NewVec(types.New(types.T_varchar, w, 0), mp)
+		b.Vecs[2] = vector.NewVec(types.New(types.T_varchar, w, 0), mp)
+		b.Vecs[3] = vector.NewVec(types.T_TS.ToType(), mp)
+		require.NoError(t, vector.AppendFixed(b.Vecs[0], types.BuildTestRowid(1, rowNum), false, mp))
+		require.NoError(t, vector.AppendBytes(b.Vecs[1], []byte(k), false, mp))
+		require.NoError(t, vector.AppendBytes(b.Vecs[2], []byte(v), false, mp))
+		require.NoError(t, vector.AppendFixed(b.Vecs[3], ts, false, mp))
+		b.SetRowCount(1)
+		return b
+	}
+	makeKeyedTombBat := func(w int32, rowNum int64, k string, ts types.TS) *batch.Batch {
+		b := batch.NewWithSize(3)
+		b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+		b.Vecs[1] = vector.NewVec(types.New(types.T_varchar, w, 0), mp)
+		b.Vecs[2] = vector.NewVec(types.T_TS.ToType(), mp)
+		require.NoError(t, vector.AppendFixed(b.Vecs[0], types.BuildTestRowid(2, rowNum), false, mp))
+		require.NoError(t, vector.AppendBytes(b.Vecs[1], []byte(k), false, mp))
+		require.NoError(t, vector.AppendFixed(b.Vecs[2], ts, false, mp))
+		b.SetRowCount(1)
+		return b
+	}
+
+	ts10 := types.BuildTS(10, 0)
+	ts20 := types.BuildTS(20, 0)
+	ts30 := types.BuildTS(30, 0)
+	mixedHandles := []engine.ChangesHandle{
+		// Segment 1 (width=30):
+		//  - k_wide_ins: surviving INSERT at ts30
+		//  - k_del_after_ins: DELETE at ts20 (cancels width=10 INSERT at ts10!)
+		//  - k_reins: INSERT at ts30 (supersedes width=10 DELETE at ts10!)
+		//  - t_only_hist: standalone tombstone-only batch
+		&stubDataBranchChangesHandle{
+			batches: []stubChangeBatch{
+				{
+					data:      makeKeyedDataBat(30, 1, "k_wide_ins_over_10", "v_wide", ts30),
+					tombstone: makeKeyedTombBat(30, 2, "k_del_after", ts20),
+				},
+				{
+					data:      makeKeyedDataBat(30, 3, "k_reins", "v_reins_wide", ts30),
+					tombstone: makeKeyedTombBat(30, 4, "t_hist_only", ts20),
+				},
+			},
+		},
+		// Segment 2 (pre-widening width=10):
+		//  - k_pre_ins: surviving INSERT at ts10
+		//  - k_del_after: older INSERT at ts10 (must be removed by reconciliation)
+		//  - k_reins: older DELETE at ts10 (surviving tombstone paired with later INSERT)
+		//  - t_pre_only: standalone tombstone-only batch with data==nil
+		&stubDataBranchChangesHandle{
+			batches: []stubChangeBatch{
+				{
+					data:      makeKeyedDataBat(10, 5, "k_pre_ins", "v_pre", ts10),
+					tombstone: makeKeyedTombBat(10, 6, "k_reins", ts10),
+				},
+				{
+					data:      makeKeyedDataBat(10, 7, "k_del_after", "v_old", ts10),
+					tombstone: nil,
+				},
+				{
+					data:      nil,
+					tombstone: makeKeyedTombBat(10, 8, "t_pre_only", ts10),
+				},
+			},
+		},
+	}
+	dataHM, tombHM, err := buildHashmapForTable(t.Context(), mp, &tblStuff, mixedHandles, "target", nil)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, dataHM.Close())
+		require.NoError(t, tombHM.Close())
+	}()
+
+	collectKeys := func(hm databranchutils.BranchHashmap) []string {
+		var keys []string
+		require.NoError(t, hm.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
+			return cursor.ForEach(t.Context(), func(_ []byte, row []byte) error {
+				tuple, _, uErr := hm.DecodeRow(row)
+				if uErr != nil {
+					return uErr
+				}
+				keys = append(keys, string(tuple[1].([]byte)))
+				return nil
+			})
+		}, 1))
+		return keys
+	}
+
+	// k_del_after (ephemeral INSERT@ts10 followed by DELETE@ts20 across mixed
+	// widths) must cancel out of BOTH dataHM and tombHM; k_reins (DELETE@ts10
+	// followed by INSERT@ts30) stays in both as a net update.
+	gotDataKeys := collectKeys(dataHM)
+	gotTombKeys := collectKeys(tombHM)
+	require.ElementsMatch(t, []string{"k_wide_ins_over_10", "k_reins", "k_pre_ins"}, gotDataKeys)
+	require.ElementsMatch(t, []string{"t_hist_only", "k_reins", "t_pre_only"}, gotTombKeys)
+}
+
+type stubChangeBatch struct {
+	data      *batch.Batch
+	tombstone *batch.Batch
+}
+
+type stubDataBranchChangesHandle struct {
+	batches []stubChangeBatch
+	idx     int
+}
+
+func (s *stubDataBranchChangesHandle) Next(context.Context, *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
+	if s.idx >= len(s.batches) {
+		return nil, nil, engine.ChangesHandle_Tail_done, nil
+	}
+	b := s.batches[s.idx]
+	s.idx++
+	return b.data, b.tombstone, engine.ChangesHandle_Tail_wip, nil
+}
+
+func (s *stubDataBranchChangesHandle) Close() error { return nil }
 
 func TestDataBranchSourceColToTargetIdxSkipsTargetOnlyHistoricalTypeDrift(t *testing.T) {
 	sourceDef := &plan.TableDef{

@@ -86,9 +86,6 @@ func analyzeIndexComparisonBound(ctx context.Context, bound *plan.Expr, keyType 
 	if value.Oid != types.T_any && indexComparisonMayNeedInverse(key.Oid, value.Oid) {
 		return indexComparisonInverse
 	}
-	// In particular, DATETIME/TIMESTAMP comparison converts the DATETIME in
-	// the session zone and truncates it to the TIMESTAMP precision. A cast of
-	// the bound is not its inverse (precision buckets and DST folds/gaps).
 	return indexComparisonUnsupported
 }
 
@@ -516,20 +513,24 @@ func analyzeIndexComparison(ctx context.Context, expr *plan.Expr) (indexComparis
 		return indexComparison{}, false
 	}
 	scale := column.Typ.Scale
-	if domain == indexComparisonInverse && types.T(bound.Typ.Id) == types.T_timestamp {
-		scale = bound.Typ.Scale
-		if clock := bound.GetF(); clock != nil {
-			wanted := int32(0)
-			if len(clock.Args) == 1 {
-				wanted, _ = temporalFunctionFSPFromPlanExpr(clock.Args[0])
-			}
-			if scale != wanted {
-				return indexComparison{}, false
+	if domain == indexComparisonInverse {
+		timestampScale := column.Typ.Scale
+		if types.T(bound.Typ.Id) == types.T_timestamp {
+			timestampScale = bound.Typ.Scale
+			if clock := bound.GetF(); clock != nil {
+				wanted := int32(0)
+				if len(clock.Args) == 1 {
+					wanted, _ = temporalFunctionFSPFromPlanExpr(clock.Args[0])
+				}
+				if timestampScale != wanted {
+					return indexComparison{}, false
+				}
 			}
 		}
-	}
-	if domain == indexComparisonInverse && (scale < 0 || scale > 6) {
-		return indexComparison{}, false
+		if timestampScale < 0 || timestampScale > 6 {
+			return indexComparison{}, false
+		}
+		scale = 6 // Invert the comparison over materialized microseconds.
 	}
 	return indexComparison{column: column, bound: bound, op: op, scale: scale, domain: domain}, true
 }

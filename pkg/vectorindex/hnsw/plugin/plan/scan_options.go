@@ -28,10 +28,12 @@ import (
 // algo_options.
 type ScanOptions struct {
 	ThreadsSearch int64 `json:"threads_search,omitempty"`
-	// Iterative is set for mode=iterative: a membership search widens in rounds.
+	// Iterative widens a membership search in rounds for iterative and filtered auto.
 	Iterative bool `json:"iterative,omitempty"`
+	// Only auto retries a short final round within the index.
+	ExactFallbackOnShortPage bool `json:"exact_fallback_on_short_page,omitempty"`
 	// PrefilterExactThreshold is the largest membership a prefiltered search scans
-	// instead of traversing the graph; 0 always traverses the graph.
+	// instead of traversing the graph; 0 starts with the graph.
 	PrefilterExactThreshold int64 `json:"prefilter_exact_threshold,omitempty"`
 }
 

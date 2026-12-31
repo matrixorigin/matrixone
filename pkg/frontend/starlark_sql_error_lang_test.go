@@ -189,7 +189,7 @@ func TestCodeAccessorsRejectArguments(t *testing.T) {
 func TestFailuresBeyondArgumentUnpackingAlsoRecord(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	bh := mock_frontend.NewMockBackgroundExec(ctrl)

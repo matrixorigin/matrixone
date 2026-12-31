@@ -24,6 +24,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -55,23 +56,19 @@ func orPlanningPredicate(n int, shape string) string {
 
 func TestLargeORPlanningSemantics(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 240*time.Second)
 		defer cancel()
 		exec := func(statement string) {
-			_, err := db.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, db, statement)
 		}
 		exec("CREATE DATABASE or_planning_regression")
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
 			defer stop()
-			_, err := db.ExecContext(cleanup, "DROP DATABASE IF EXISTS or_planning_regression")
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanup, db, "DROP DATABASE IF EXISTS or_planning_regression")
 		}()
 		exec("CREATE TABLE or_planning_regression.probe (scenario_id INT, fact_id BIGINT, amount DECIMAL(24,6))")
 		// The regression depends on predicate width, not table cardinality.
@@ -101,8 +98,7 @@ func TestLargeORPlanningSemantics(t *testing.T) {
 					require.NoError(t, rows.Scan(&line))
 				}
 				require.NoError(t, rows.Err())
-				prepared, err := db.PrepareContext(ctx, "SELECT COUNT(*),SUM(amount) FROM or_planning_regression.probe WHERE scenario_id=? AND "+predicate)
-				require.NoError(t, err)
+				prepared := testutils.RequirePrepare(t, ctx, db, "SELECT COUNT(*),SUM(amount) FROM or_planning_regression.probe WHERE scenario_id=? AND "+predicate)
 				defer prepared.Close()
 				for _, scenario := range []int{191, 190, 191} {
 					var count int64
@@ -147,7 +143,7 @@ func TestLargeORPlanningSemantics(t *testing.T) {
 		}
 		expired, stop := context.WithDeadline(ctx, time.Now().Add(-time.Second))
 		defer stop()
-		_, err = db.ExecContext(expired, "SELECT COUNT(*) FROM or_planning_regression.probe WHERE scenario_id=191 AND "+orPlanningPredicate(8192, "flat"))
+		_, err := db.ExecContext(expired, "SELECT COUNT(*) FROM or_planning_regression.probe WHERE scenario_id=191 AND "+orPlanningPredicate(8192, "flat"))
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		aggregate(t, "SELECT COUNT(*),SUM(amount) FROM or_planning_regression.probe WHERE scenario_id=191", 5, "0.031000")
 	})

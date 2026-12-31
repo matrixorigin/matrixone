@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"fmt"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 	"math/big"
 	"strings"
@@ -30,13 +31,10 @@ func TestMixedIntegerComparisons(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists mixed_integer_comparison")
 		exec := func(q string) { t.Helper(); _, err := conn.ExecContext(ctx, q); require.NoError(t, err, q) }
@@ -83,8 +81,7 @@ func TestMixedIntegerComparisons(t *testing.T) {
 		var null sql.NullBool
 		require.NoError(t, conn.QueryRowContext(ctx, "select v < cast(1 as bigint unsigned) from s where v is null").Scan(&null))
 		require.False(t, null.Valid)
-		stmt, err := conn.PrepareContext(ctx, "select ? < cast(18446744073709551615 as bigint unsigned)")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, conn, "select ? < cast(18446744073709551615 as bigint unsigned)")
 		defer stmt.Close()
 		for _, v := range []int64{-1, 0, 9223372036854775807, -2} {
 			var got bool

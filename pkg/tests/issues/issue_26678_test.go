@@ -27,6 +27,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 func TestIssue26678MaxExecutionTime(t *testing.T) {
@@ -34,19 +35,15 @@ func TestIssue26678MaxExecutionTime(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 
-		timedConn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		timedConn := testutils.RequireConn(t, ctx, db)
 		defer timedConn.Close()
-		defaultConn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		defaultConn := testutils.RequireConn(t, ctx, db)
 		defer defaultConn.Close()
 
 		setSessionMaxExecutionTime(t, ctx, timedConn, 100)
@@ -64,7 +61,7 @@ func TestIssue26678MaxExecutionTime(t *testing.T) {
 
 		started := time.Now()
 		var slept int
-		err = timedConn.QueryRowContext(ctx, "select sleep(2)").Scan(&slept)
+		err := timedConn.QueryRowContext(ctx, "select sleep(2)").Scan(&slept)
 		requireQueryTimeout(t, err)
 		require.Less(t, time.Since(started), time.Second,
 			"max_execution_time did not stop SELECT near its deadline")
@@ -72,19 +69,16 @@ func TestIssue26678MaxExecutionTime(t *testing.T) {
 		requireSessionUsableAfterTimeout(t, ctx, timedConn)
 
 		setSessionMaxExecutionTime(t, ctx, timedConn, 100)
-		_, err = timedConn.ExecContext(ctx, "begin")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, timedConn, "begin")
 		err = timedConn.QueryRowContext(ctx, "select sleep(2)").Scan(&slept)
 		requireQueryTimeout(t, err)
 		requireSessionUsableAfterTimeout(t, ctx, timedConn)
-		_, err = timedConn.ExecContext(ctx, "rollback")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, timedConn, "rollback")
 
 		// COM_STMT_EXECUTE follows the prepared SELECT, not the outer EXECUTE
 		// command, when deciding whether the timeout applies.
 		setSessionMaxExecutionTime(t, ctx, timedConn, 100)
-		prepared, err := timedConn.PrepareContext(ctx, "select sleep(?)")
-		require.NoError(t, err)
+		prepared := testutils.RequirePrepare(t, ctx, timedConn, "select sleep(?)")
 		defer func() {
 			require.NoError(t, prepared.Close())
 		}()
@@ -99,8 +93,7 @@ func TestIssue26678MaxExecutionTime(t *testing.T) {
 
 func setSessionMaxExecutionTime(t *testing.T, ctx context.Context, conn *sql.Conn, milliseconds int) {
 	t.Helper()
-	_, err := conn.ExecContext(ctx, fmt.Sprintf("set @@session.max_execution_time=%d", milliseconds))
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, fmt.Sprintf("set @@session.max_execution_time=%d", milliseconds))
 }
 
 func requireSessionUsableAfterTimeout(t *testing.T, ctx context.Context, conn *sql.Conn) {

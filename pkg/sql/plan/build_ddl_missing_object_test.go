@@ -27,7 +27,7 @@ import (
 // DROP TABLE IF EXISTS keeps its no-op behavior. Query/DML lookups on missing
 // tables keep their own 1146 classification on their own paths.
 func TestDropTableMissingErrorContract(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	_, err := runOneStmt(mock, t, "drop table if exists drop_missing_ghost")
 	require.NoError(t, err)
@@ -46,7 +46,7 @@ func TestDropTableMissingErrorContract(t *testing.T) {
 // on an existing table (#31735), instead of leaking the internal lookup
 // failure. DROP INDEX IF EXISTS keeps its no-op behavior.
 func TestDropIndexMissingErrorContract(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	_, err := runOneStmt(mock, t, "drop index if exists nope_idx on test_idx")
 	require.NoError(t, err)

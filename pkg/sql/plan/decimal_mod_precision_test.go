@@ -41,7 +41,7 @@ func TestDecimalModLiteralMetadata(t *testing.T) {
 		{"mod(0.5,2)", 1, 1},
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
-			query, err := runOneExprStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select "+tc.expression)
+			query, err := runOneExprStmt(newTestOptimizer(t), t, "select "+tc.expression)
 			require.NoError(t, err)
 			expr := query.GetQuery().Nodes[query.GetQuery().Steps[0]].ProjectList[0]
 			require.Equal(t, tc.width, expr.Typ.Width)
@@ -53,10 +53,9 @@ func TestDecimalModLiteralMetadata(t *testing.T) {
 func TestDecimalModLiteralPreservesExecutionCasts(t *testing.T) {
 	decimal := types.New(types.T_decimal64, 3, 2)
 	for _, name := range []string{"mod", "%"} {
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, []*planpb.Expr{
+		expr := mustBindFunction(t, context.Background(), name, []*planpb.Expr{
 			decimalArithmeticTestColumn(decimal, 0), makePlan2Int64ConstExprWithType(2),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(3), expr.Typ.Width)
 		require.Equal(t, int32(types.T_decimal128), expr.Typ.Id)
 		args := expr.GetF().Args

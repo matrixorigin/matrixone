@@ -159,7 +159,7 @@ const (
 
 func buildRecursiveReentryCasePlan(t *testing.T, sql string) (*Plan, error) {
 	t.Helper()
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 	stmts, err := mysql.Parse(opt.CurrentContext().GetContext(), sql, 1)
 	if err != nil {
 		t.Fatalf("parse %q: %v", sql, err)
@@ -208,7 +208,7 @@ func TestRecursiveCteAnchorReentrySubprocess(t *testing.T) {
 		})
 	}
 	t.Run("same-compiler-context-across-rejection", func(t *testing.T) {
-		opts := NewMockOptimizer(false, newPlanTestProcess(t))
+		opts := newTestOptimizer(t)
 		_, err := runOneStmt(opts, t, recursiveReentrySequenceValidSQL)
 		require.NoError(t, err, "valid recursive query before the rejected one")
 

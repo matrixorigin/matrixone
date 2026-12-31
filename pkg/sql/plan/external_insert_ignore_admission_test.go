@@ -36,7 +36,7 @@ import (
 // a INT NOT NULL. The mock catalog's built-in NATION table is the SELECT source.
 func newExtIgnoreAdmissionMock(t *testing.T) *MockOptimizer {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	newTarget := func(name string, tblId uint64, externSQL string) *planpb.TableDef {
 		def := &planpb.TableDef{
@@ -184,8 +184,7 @@ func TestExternalInsertIgnoreAdmission(t *testing.T) {
 		stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), "INSERT INTO ext_w_ignore VALUES (1, 1)", 1)
 		require.NoError(t, err)
 		defer stmts[0].Free()
-		p, err := BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
-		require.NoError(t, err)
+		p := mustBuildPlan(t, mock.CurrentContext(), stmts[0])
 		requireExternalInsertPlan(t, p, "ext_w_ignore")
 	})
 }

@@ -17,12 +17,12 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -33,16 +33,13 @@ func TestWindowNullDomainAndRange(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists roi_window_reproduction")
 		for _, q := range []string{"create database roi_window_reproduction", "use roi_window_reproduction", "create table r(id int primary key,k int,v int)", "insert into r values(1,NULL,100),(2,0,10),(3,1,20)", "create table defaults_input(point int,eid int,value double)", "insert into defaults_input values(1,1,1),(2,1,2),(3,2,3)"} {
-			_, err := db.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, db, q)
 		}
 		base := " from (select 1 point,1 eid,cast(1 as double) value union all select 2,1,2 union all select 3,2,3) f order by point"
 		type queryCase struct {
@@ -83,8 +80,7 @@ func TestWindowNullDomainAndRange(t *testing.T) {
 		}
 		for _, fn := range []string{"lag", "lead"} {
 			t.Run("29925-prepared-"+fn, func(t *testing.T) {
-				stmt, err := db.PrepareContext(ctx, "select point,eid,"+fn+"(value,1,?) over(partition by eid order by point) from defaults_input where point>? order by point")
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, db, "select point,eid,"+fn+"(value,1,?) over(partition by eid order by point) from defaults_input where point>? order by point")
 				defer stmt.Close()
 				for _, tc := range []struct {
 					def               any
@@ -109,8 +105,7 @@ func TestWindowNullDomainAndRange(t *testing.T) {
 			})
 		}
 		t.Run("29972-prepared-first-value", func(t *testing.T) {
-			stmt, err := db.PrepareContext(ctx, "select id,first_value(?) over(order by id) from r order by id")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, "select id,first_value(?) over(order by id) from r order by id")
 			defer stmt.Close()
 			for _, tc := range []struct {
 				v    any
@@ -124,8 +119,7 @@ func TestWindowNullDomainAndRange(t *testing.T) {
 
 		for _, fn := range []string{"lag", "lead"} {
 			t.Run("prepared-first-domain-"+fn, func(t *testing.T) {
-				stmt, err := db.PrepareContext(ctx, "select id,"+fn+"(?,1,?) over(order by id) from r order by id")
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, db, "select id,"+fn+"(?,1,?) over(order by id) from r order by id")
 				defer stmt.Close()
 				for _, tc := range []struct {
 					value, fallback any
@@ -147,8 +141,7 @@ func TestWindowNullDomainAndRange(t *testing.T) {
 			})
 		}
 		t.Run("ctas-flush-read", func(t *testing.T) {
-			_, err := db.ExecContext(ctx, "create table materialized as select id,first_value(NULL) over(order by id) as fv,last_value(NULL) over(order by id) as lv,nth_value(NULL,2) over(order by id) as nv,lag(NULL) over(order by id) as lagv,lead(NULL) over(order by id) as leadv from r")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, db, "create table materialized as select id,first_value(NULL) over(order by id) as fv,last_value(NULL) over(order by id) as lv,nth_value(NULL,2) over(order by id) as nv,lag(NULL) over(order by id) as lagv,lead(NULL) over(order by id) as leadv from r")
 			rows, err := db.QueryContext(ctx, "select data_type from information_schema.columns where table_schema='roi_window_reproduction' and table_name='materialized' and column_name<>'id' order by column_name")
 			require.NoError(t, err)
 			func() {

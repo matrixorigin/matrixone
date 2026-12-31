@@ -209,8 +209,7 @@ func TestBuildPlanElidesStableLiteralGroupKeys(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 
 			var aggregate, projection *pbplan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -240,8 +239,7 @@ func TestBuildPlanPreservesLiteralGroupKeysForGroupingExtensions(t *testing.T) {
 	}
 	for _, sql := range queries {
 		t.Run(sql, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, sql)
 
 			foundLiteralGroup := false
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -258,38 +256,19 @@ func TestBuildPlanPreservesLiteralGroupKeysForGroupingExtensions(t *testing.T) {
 }
 
 func TestBuildPlanPreservesLogicalConstantGroupKeysForSample(t *testing.T) {
-	rejected := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "ordinal after real key",
-			sql:  "select ename, sample('x', 1 rows) from constraint_test.emp group by ename, 2",
-		},
-		{
-			name: "ordinal before real key",
-			sql:  "select sample('x', 1 rows), ename from constraint_test.emp group by 1, ename",
-		},
-		{
-			name: "sample alias",
-			sql:  "select ename, sample('x', 1 rows) as sampled from constraint_test.emp group by ename, sampled",
-		},
-		{
-			name: "direct literal",
-			sql:  "select ename, sample(null, 1 rows) from constraint_test.emp group by ename, null",
-		},
-		{
-			name: "one of multiple sampled expressions",
-			sql:  "select ename, sample(deptno, 'x', 1 rows) from constraint_test.emp group by ename, 3",
-		},
-		{
-			name: "percentage sample",
-			sql:  "select ename, sample('x', 10 percent) from constraint_test.emp group by ename, 2",
-		},
+	rejected := []namedSQL{
+		{"ordinal after real key", "select ename, sample('x', 1 rows) from constraint_test.emp group by ename, 2"},
+		{"ordinal before real key", "select sample('x', 1 rows), ename from constraint_test.emp group by 1, ename"},
+		{"sample alias",
+			"select ename, sample('x', 1 rows) as sampled from constraint_test.emp group by ename, sampled"},
+		{"direct literal", "select ename, sample(null, 1 rows) from constraint_test.emp group by ename, null"},
+		{"one of multiple sampled expressions",
+			"select ename, sample(deptno, 'x', 1 rows) from constraint_test.emp group by ename, 3"},
+		{"percentage sample", "select ename, sample('x', 10 percent) from constraint_test.emp group by ename, 2"},
 	}
 	for _, test := range rejected {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, test.sql)
 			require.ErrorContains(t, err, "cannot sample the group by column")
 		})
 	}
@@ -334,8 +313,7 @@ func TestBuildPlanPreservesLogicalConstantGroupKeysForSample(t *testing.T) {
 	}
 	for _, test := range accepted {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 
 			var sample *pbplan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {

@@ -34,6 +34,15 @@ type sqlFormatCase struct {
 	output string
 }
 
+func mustParseStatement(t testing.TB, ctx context.Context, sql string) tree.Statement {
+	t.Helper()
+	stmt, err := ParseOne(ctx, sql, 1)
+	if err != nil {
+		t.Fatalf("parse %s failed with %v", sql, err)
+	}
+	return stmt
+}
+
 func formatsAs(input, output string) sqlFormatCase {
 	return sqlFormatCase{input: input, output: output}
 }
@@ -62,6 +71,21 @@ func (tc sqlFormatCase) check(t *testing.T, lower int64, opts ...tree.FmtCtxOpti
 	}
 }
 
+func TestTransactionCompletionOptions(t *testing.T) {
+	for _, verb := range []string{"commit", "rollback"} {
+		for _, suffix := range []string{
+			" and chain", " and chain no release", " and no chain",
+			" and no chain release", " and no chain no release", " release", " no release",
+		} {
+			formatsAs(verb+" work"+suffix, verb+suffix).check(t, 1)
+		}
+		for _, suffix := range []string{" work work", " and chain release", " work and chain release", " release and chain"} {
+			_, err := ParseOne(t.Context(), verb+suffix, 1)
+			require.Error(t, err, verb+suffix)
+		}
+	}
+}
+
 func TestUseWithoutDatabase(t *testing.T) {
 	formatsAs("use ", "use").check(t, 1)
 }
@@ -77,8 +101,7 @@ func TestAlterConstraintDropIntent(t *testing.T) {
 	} {
 		t.Run(test.clause, func(t *testing.T) {
 			sql := "alter table t " + test.clause
-			stmt, err := ParseOne(t.Context(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), sql)
 			defer stmt.Free()
 			alter := stmt.(*tree.AlterTable)
 			drop := alter.Options[0].(*tree.AlterOptionDrop)
@@ -143,8 +166,7 @@ func TestShowGrantsForCurrentUser(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 
 			grants, ok := stmt.(*tree.ShowGrants)
 			require.True(t, ok)
@@ -157,9 +179,8 @@ func TestShowGrantsForCurrentUser(t *testing.T) {
 }
 
 func TestPythonFunctionOptions(t *testing.T) {
-	stmt, err := ParseOne(context.Background(),
-		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' mode vector returns null on null input", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(),
+		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' mode vector returns null on null input")
 	defer stmt.Free()
 
 	create, ok := stmt.(*tree.CreateFunction)
@@ -171,33 +192,29 @@ func TestPythonFunctionOptions(t *testing.T) {
 		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' mode vector returns null on null input",
 		tree.String(stmt, dialect.MYSQL))
 
-	reversed, err := ParseOne(context.Background(),
-		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' returns null on null input mode scalar", 1)
-	require.NoError(t, err)
+	reversed := mustParseStatement(t, context.Background(),
+		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' returns null on null input mode scalar")
 	defer reversed.Free()
 	reversedCreate := reversed.(*tree.CreateFunction)
 	require.Equal(t, "SCALAR", reversedCreate.Mode)
 	require.Equal(t, "RETURNS_NULL_ON_NULL_INPUT", reversedCreate.NullPolicy)
 
-	called, err := ParseOne(context.Background(),
-		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' mode vector called on null input", 1)
-	require.NoError(t, err)
+	called := mustParseStatement(t, context.Background(),
+		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' mode vector called on null input")
 	defer called.Free()
 	calledCreate := called.(*tree.CreateFunction)
 	require.Equal(t, "VECTOR", calledCreate.Mode)
 	require.Equal(t, "CALLED_ON_NULL_INPUT", calledCreate.NullPolicy)
 
-	sqlOptions, err := ParseOne(context.Background(),
-		"create function sql_fn (x int) returns int language sql as 'select $1' mode vector", 1)
-	require.NoError(t, err)
+	sqlOptions := mustParseStatement(t, context.Background(),
+		"create function sql_fn (x int) returns int language sql as 'select $1' mode vector")
 	defer sqlOptions.Free()
 	require.ErrorContains(t, sqlOptions.(*tree.CreateFunction).Valid(), "require LANGUAGE PYTHON")
 }
 
 func TestCreateFunctionReturnsTable(t *testing.T) {
 	sql := "create function db1.f (n int) returns table(a int, b varchar(10), c decimal(12,2)) language sql as 'select 1, 2, 3'"
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	defer stmt.Free()
 	create := stmt.(*tree.CreateFunction)
 	require.True(t, create.ReturnType.IsTable())
@@ -206,8 +223,7 @@ func TestCreateFunctionReturnsTable(t *testing.T) {
 	require.NoError(t, create.Valid())
 	formatted := tree.String(stmt, dialect.MYSQL)
 	require.Equal(t, "create function db1.f (n int) returns table (a int, b varchar(10), c decimal(12, 2)) language sql as 'select 1, 2, 3'", formatted)
-	reparsed, err := ParseOne(context.Background(), formatted, 1)
-	require.NoError(t, err)
+	reparsed := mustParseStatement(t, context.Background(), formatted)
 	defer reparsed.Free()
 	require.Equal(t, formatted, tree.String(reparsed, dialect.MYSQL))
 
@@ -215,17 +231,15 @@ func TestCreateFunctionReturnsTable(t *testing.T) {
 		{"create function f () returns table(a int, A int) language sql as 'select 1, 2'", "duplicate column name"},
 		{"create function f () returns table(a int) language starlark as 'def main(): return 1'", "RETURNS TABLE with LANGUAGE starlark"},
 	} {
-		stmt, err := ParseOne(context.Background(), tc.sql, 1)
-		require.NoError(t, err, tc.sql)
+		stmt := mustParseStatement(t, context.Background(), tc.sql)
 		require.ErrorContains(t, stmt.(*tree.CreateFunction).Valid(), tc.err, tc.sql)
 		stmt.Free()
 	}
-	_, err = ParseOne(context.Background(), "create function f () returns table() language sql as 'select 1'", 1)
+	_, err := ParseOne(context.Background(), "create function f () returns table() language sql as 'select 1'", 1)
 	require.Error(t, err)
 
 	// A table function call may name its database.
-	call, err := ParseOne(context.Background(), "select * from db1.f(1, 2) t", 1)
-	require.NoError(t, err)
+	call := mustParseStatement(t, context.Background(), "select * from db1.f(1, 2) t")
 	defer call.Free()
 	tf := call.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr).Left.(*tree.AliasedTableExpr).Expr.(*tree.TableFunction)
 	require.Equal(t, "db1", tf.Database())
@@ -248,41 +262,36 @@ func TestStarlarkFunctionLanguage(t *testing.T) {
 		stmt.Free()
 	}
 
-	handler, err := ParseOne(context.Background(),
-		"create function sl (x int) returns int language 'starlark' as 'def f(x): return x' handler 'f'", 1)
-	require.NoError(t, err)
+	handler := mustParseStatement(t, context.Background(),
+		"create function sl (x int) returns int language 'starlark' as 'def f(x): return x' handler 'f'")
 	defer handler.Free()
 	require.Equal(t, "f", handler.(*tree.CreateFunction).Handler)
 	require.NoError(t, handler.(*tree.CreateFunction).Valid())
 
-	imported, err := ParseOne(context.Background(),
-		"create function sl (x int) returns int language starlark import 'lib.star'", 1)
-	require.NoError(t, err)
+	imported := mustParseStatement(t, context.Background(),
+		"create function sl (x int) returns int language starlark import 'lib.star'")
 	defer imported.Free()
 	require.Error(t, imported.(*tree.CreateFunction).Valid())
 
 	// MODE VECTOR calls the handler once per batch; RETURNS NULL ON NULL
 	// INPUT skips the rows with a NULL argument.
-	vectorMode, err := ParseOne(context.Background(),
-		"create function sl (x int) returns int language starlark as 'def main(n, x): return x' mode vector", 1)
-	require.NoError(t, err)
+	vectorMode := mustParseStatement(t, context.Background(),
+		"create function sl (x int) returns int language starlark as 'def main(n, x): return x' mode vector")
 	defer vectorMode.Free()
 	require.NoError(t, vectorMode.(*tree.CreateFunction).Valid())
 	require.Equal(t, "VECTOR", vectorMode.(*tree.CreateFunction).Mode)
 	require.Equal(t,
 		"create function sl (x int) returns int language starlark as 'def main(n, x): return x' mode vector",
 		tree.String(vectorMode, dialect.MYSQL))
-	options, err := ParseOne(context.Background(),
-		"create function sl (x int) returns int language starlark as 'def main(x): return x' returns null on null input", 1)
-	require.NoError(t, err)
+	options := mustParseStatement(t, context.Background(),
+		"create function sl (x int) returns int language starlark as 'def main(x): return x' returns null on null input")
 	defer options.Free()
 	require.NoError(t, options.(*tree.CreateFunction).Valid())
 	require.Equal(t, "RETURNS_NULL_ON_NULL_INPUT", options.(*tree.CreateFunction).NullPolicy)
 
 	// A quoted language other than starlark still reaches Valid's check.
-	other, err := ParseOne(context.Background(),
-		"create function sl (x int) returns int language 'lua' as 'x'", 1)
-	require.NoError(t, err)
+	other := mustParseStatement(t, context.Background(),
+		"create function sl (x int) returns int language 'lua' as 'x'")
 	defer other.Free()
 	require.Error(t, other.(*tree.CreateFunction).Valid())
 }
@@ -305,22 +314,19 @@ func TestJqFunctionLanguage(t *testing.T) {
 		"create function jf (x int) returns int language jq as '.' handler 'main'",
 		"create function jf (x int) returns int language jq import 'lib.jq'",
 	} {
-		stmt, err := ParseOne(context.Background(), bad, 1)
-		require.NoError(t, err, bad)
+		stmt := mustParseStatement(t, context.Background(), bad)
 		require.Error(t, stmt.(*tree.CreateFunction).Valid(), bad)
 		stmt.Free()
 	}
 
-	vectorMode, err := ParseOne(context.Background(),
-		"create function jf (x int) returns int language jq as '$x' mode vector", 1)
-	require.NoError(t, err)
+	vectorMode := mustParseStatement(t, context.Background(),
+		"create function jf (x int) returns int language jq as '$x' mode vector")
 	defer vectorMode.Free()
 	require.NoError(t, vectorMode.(*tree.CreateFunction).Valid())
 	require.Equal(t, "VECTOR", vectorMode.(*tree.CreateFunction).Mode)
 
-	strict, err := ParseOne(context.Background(),
-		"create function jf (x int) returns int language jq as '.' returns null on null input", 1)
-	require.NoError(t, err)
+	strict := mustParseStatement(t, context.Background(),
+		"create function jf (x int) returns int language jq as '.' returns null on null input")
 	defer strict.Free()
 	require.NoError(t, strict.(*tree.CreateFunction).Valid())
 }
@@ -333,8 +339,7 @@ func TestNativeFunctionLanguage(t *testing.T) {
 		"create function f (a bigint, b bigint) returns bigint language c as 'int64_t f(int64_t a, int64_t b) { return a + b; }' handler 'f' mode vector",
 		"create function f (a bigint) returns bigint language 'C' as 'x' handler 'f' mode scalar called on null input",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		require.NoError(t, stmt.(*tree.CreateFunction).Valid(), sql)
 		stmt.Free()
 	}
@@ -342,8 +347,7 @@ func TestNativeFunctionLanguage(t *testing.T) {
 		"create function f (a bigint) returns bigint language c as 'x'",
 		"create function f (a bigint) returns bigint language lib import 'x.so' handler 'f'",
 	} {
-		stmt, err := ParseOne(context.Background(), bad, 1)
-		require.NoError(t, err, bad)
+		stmt := mustParseStatement(t, context.Background(), bad)
 		require.Error(t, stmt.(*tree.CreateFunction).Valid(), bad)
 		stmt.Free()
 	}
@@ -353,8 +357,7 @@ func TestPythonOptionKeywordsPreserveBareIdentifiers(t *testing.T) {
 	for _, name := range []string{"CaLLeD", "InPuT", "ScaLaR", "VecToR"} {
 		wantName := strings.ToLower(name)
 		t.Run("function/"+name, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "select "+name+"(1)", 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "select "+name+"(1)")
 			defer stmt.Free()
 			fn := firstSelectExpr(t, stmt).(*tree.FuncExpr)
 			require.Equal(t, wantName, fn.FuncName.Compare())
@@ -362,22 +365,19 @@ func TestPythonOptionKeywordsPreserveBareIdentifiers(t *testing.T) {
 			require.Equal(t, "1", tree.String(fn.Exprs[0], dialect.MYSQL))
 		})
 		t.Run("create role/"+name, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "create role "+name, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "create role "+name)
 			defer stmt.Free()
 			roles := stmt.(*tree.CreateRole).Roles
 			require.Len(t, roles, 1)
 			require.Equal(t, wantName, roles[0].UserName)
 		})
 		t.Run("set role/"+name, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "set role "+name, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "set role "+name)
 			defer stmt.Free()
 			require.Equal(t, wantName, stmt.(*tree.SetRole).Role.UserName)
 		})
 		t.Run("iceberg ref/"+name, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "select * from t for iceberg ref "+name, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), "select * from t for iceberg ref "+name)
 			defer stmt.Free()
 			join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
 			table := join.Left.(*tree.AliasedTableExpr).Expr.(*tree.TableName)
@@ -389,9 +389,8 @@ func TestPythonOptionKeywordsPreserveBareIdentifiers(t *testing.T) {
 }
 
 func TestPythonFunctionImportIsRejectedBeforeExecution(t *testing.T) {
-	stmt, err := ParseOne(context.Background(),
-		"create function py (x int) returns int language python import 'udf.py' handler 'py'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(),
+		"create function py (x int) returns int language python import 'udf.py' handler 'py'")
 	defer stmt.Free()
 
 	create, ok := stmt.(*tree.CreateFunction)
@@ -401,9 +400,8 @@ func TestPythonFunctionImportIsRejectedBeforeExecution(t *testing.T) {
 }
 
 func TestCreateTablePreservesIndexIdentifierCase(t *testing.T) {
-	stmt, err := ParseOne(context.Background(),
-		"create table t (id int, v varchar(20), key MixedCaseIdx(v), unique key `UniQue_Mix`(id))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(),
+		"create table t (id int, v varchar(20), key MixedCaseIdx(v), unique key `UniQue_Mix`(id))")
 
 	createStmt, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
@@ -431,8 +429,7 @@ func TestCreateTablePreservesIndexIdentifierCase(t *testing.T) {
 // consumers are unchanged by this fix and the pins below guard that scope.
 func TestUniqueConstraintSymbolPreservesIdentifierCase(t *testing.T) {
 	symbolIndex := func(sql string) *tree.UniqueIndex {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		// Root finding: the AST nodes belong to the owning test's lifetime.
 		// A helper-local defer Free scrubbed the pooled nodes before the
 		// caller's assertions; returning them unleased would leak pool
@@ -469,9 +466,8 @@ func TestUniqueConstraintSymbolPreservesIdentifierCase(t *testing.T) {
 	require.Equal(t, embeddedControl.GetIndexName(), embedded.GetIndexName())
 
 	// ALTER ADD CONSTRAINT goes through the same constraint_keyword owner.
-	alter, err := ParseOne(context.Background(),
-		"alter table t add constraint `AlTeR_MiXeD` unique(k)", 1)
-	require.NoError(t, err)
+	alter := mustParseStatement(t, context.Background(),
+		"alter table t add constraint `AlTeR_MiXeD` unique(k)")
 	defer alter.Free()
 	var added *tree.UniqueIndex
 	for _, opt := range alter.(*tree.AlterTable).Options {
@@ -488,12 +484,11 @@ func TestUniqueConstraintSymbolPreservesIdentifierCase(t *testing.T) {
 	// Scope guard: PK/FK/CHECK symbols keep their legacy case-normalized
 	// form, so their name lookup, duplicate rejection and drop behavior
 	// are untouched by the UNIQUE-symbol fix above.
-	stmt, err := ParseOne(context.Background(),
+	stmt := mustParseStatement(t, context.Background(),
 		"create table pins (id int, k int, "+
 			"constraint `Pk_MiXeD` primary key (id), "+
 			"constraint `Fk_MiXeD` foreign key (k) references p(k), "+
-			"constraint `Ck_MiXeD` check (k > 0))", 1)
-	require.NoError(t, err)
+			"constraint `Ck_MiXeD` check (k > 0))")
 	defer stmt.Free()
 	primaryKey := ""
 	foreignKey := ""
@@ -522,20 +517,13 @@ func TestConfigIsNonReservedIdentifier(t *testing.T) {
 		")", 1)
 	require.NoError(t, err)
 
-	_, err = ParseOne(context.Background(), "create table t (config int)", 1)
-	require.NoError(t, err)
-	_, err = ParseOne(context.Background(), "show config", 1)
-	require.NoError(t, err)
-	_, err = ParseOne(context.Background(), "alter account config set MYSQL_COMPATIBILITY_MODE a = 1", 1)
-	require.NoError(t, err)
-	_, err = ParseOne(context.Background(), "alter account config tenant1 set MYSQL_COMPATIBILITY_MODE = '1'", 1)
-	require.NoError(t, err)
-	_, err = ParseOne(context.Background(), "create account config admin_name = admin identified by 'Passw0rd'", 1)
-	require.NoError(t, err)
-	_, err = ParseOne(context.Background(), "alter account config suspend", 1)
-	require.NoError(t, err)
-	_, err = ParseOne(context.Background(), "select account config from t", 1)
-	require.NoError(t, err)
+	mustParseStatement(t, context.Background(), "create table t (config int)")
+	mustParseStatement(t, context.Background(), "show config")
+	mustParseStatement(t, context.Background(), "alter account config set MYSQL_COMPATIBILITY_MODE a = 1")
+	mustParseStatement(t, context.Background(), "alter account config tenant1 set MYSQL_COMPATIBILITY_MODE = '1'")
+	mustParseStatement(t, context.Background(), "create account config admin_name = admin identified by 'Passw0rd'")
+	mustParseStatement(t, context.Background(), "alter account config suspend")
+	mustParseStatement(t, context.Background(), "select account config from t")
 }
 
 func TestSubscriptionAliases(t *testing.T) {
@@ -553,8 +541,7 @@ func TestSubscriptionAliases(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), tt.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), tt.sql)
 			t.Cleanup(stmt.Free)
 			require.IsType(t, &tree.Select{}, stmt)
 			clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
@@ -563,8 +550,7 @@ func TestSubscriptionAliases(t *testing.T) {
 				require.Equal(t, alias, clause.Exprs[i].As.Origin())
 			}
 			formatted := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString())
-			roundTrip, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			roundTrip := mustParseStatement(t, context.Background(), formatted)
 			t.Cleanup(roundTrip.Free)
 			require.Equal(t, formatted, tree.StringWithOpts(roundTrip, dialect.MYSQL, tree.WithSingleQuoteString()))
 		})
@@ -578,8 +564,7 @@ func TestSubscriptionIdentifiers(t *testing.T) {
 		"select subscription.subscription from subscription as subscription",
 	} {
 		t.Run(input, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), input, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), input)
 			t.Cleanup(stmt.Free)
 			require.Equal(t, input, tree.String(stmt, dialect.MYSQL))
 		})
@@ -600,8 +585,7 @@ func TestSubscriptionCommands(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), tt.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), tt.sql)
 			t.Cleanup(stmt.Free)
 			require.Equal(t, tt.want, stmt)
 		})
@@ -618,9 +602,8 @@ func TestSubscriptionCommands(t *testing.T) {
 }
 
 func TestCreateTablePreservesIndexIdentifierCaseWithTypeOption(t *testing.T) {
-	stmt, err := ParseOne(context.Background(),
-		"create table t (v varchar(20), key TypeOptionIdx type btree(v))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(),
+		"create table t (v varchar(20), key TypeOptionIdx type btree(v))")
 
 	createStmt, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
@@ -631,9 +614,8 @@ func TestCreateTablePreservesIndexIdentifierCaseWithTypeOption(t *testing.T) {
 }
 
 func TestCreateIndexPreservesIndexIdentifierCase(t *testing.T) {
-	stmt, err := ParseOne(context.Background(),
-		"create index MixedCaseIdx on t(v)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(),
+		"create index MixedCaseIdx on t(v)")
 
 	createStmt, ok := stmt.(*tree.CreateIndex)
 	require.True(t, ok)
@@ -654,8 +636,7 @@ func TestCreateIndexUsingSuffix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), tc.sql)
 			createStmt, ok := stmt.(*tree.CreateIndex)
 			require.True(t, ok)
 			require.Equal(t, tc.typ, createStmt.IndexOption.IType)
@@ -667,8 +648,7 @@ func TestCreateIndexUsingSuffix(t *testing.T) {
 				return
 			}
 			formatted := tree.String(stmt, dialect.MYSQL)
-			roundTripped, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err, formatted)
+			roundTripped := mustParseStatement(t, context.Background(), formatted)
 			roundTrippedCreate, ok := roundTripped.(*tree.CreateIndex)
 			require.True(t, ok)
 			require.Equal(t, tc.typ, roundTrippedCreate.IndexOption.IType)
@@ -688,9 +668,8 @@ func TestForeignKeyNameRemainsCaseInsensitive(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "mixedfk", foreignKey.Name)
 
-	stmt, err = ParseOne(context.Background(),
-		"alter table t drop foreign key MixedFK", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.Background(),
+		"alter table t drop foreign key MixedFK")
 
 	alterStmt, ok := stmt.(*tree.AlterTable)
 	require.True(t, ok)
@@ -724,8 +703,7 @@ func TestSetNamesAssignmentKind(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 
 			setVar, ok := stmt.(*tree.SetVar)
@@ -749,8 +727,7 @@ func TestSetTransactionScope(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			setTxn, ok := stmt.(*tree.SetTransaction)
 			require.True(t, ok)
 			require.Equal(t, test.scope, setTxn.Scope)
@@ -774,8 +751,7 @@ func TestSetTransactionIsolationVariableScope(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			setVar, ok := stmt.(*tree.SetVar)
 			require.True(t, ok)
 			require.Len(t, setVar.Assignments, 1)
@@ -795,8 +771,7 @@ func TestDropFunctionIfExists(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 
 			drop, ok := stmt.(*tree.DropFunction)
@@ -811,8 +786,7 @@ func TestGroupingAcceptsExpressions(t *testing.T) {
 	const sql = "select grouping(year(o.order_date), c.city) from orders as o, customers as c group by year(o.order_date), c.city with rollup"
 	const formatted = "select grouping(year(o.order_date), c.city) from orders as o cross join customers as c group by year(o.order_date), c.city with rollup"
 
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	defer stmt.Free()
 
 	require.Equal(t, formatted, tree.String(stmt, dialect.MYSQL))
@@ -848,8 +822,7 @@ func TestInsertColumnQualification(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 
 			insert, ok := stmt.(*tree.Insert)
@@ -863,8 +836,7 @@ func TestInsertColumnQualification(t *testing.T) {
 			}
 
 			formatted := tree.String(stmt, dialect.MYSQL)
-			roundTripped, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			roundTripped := mustParseStatement(t, context.Background(), formatted)
 			defer roundTripped.Free()
 
 			roundTripInsert, ok := roundTripped.(*tree.Insert)
@@ -903,13 +875,11 @@ func TestQualifiedInsertColumnsDoNotExpandSharedConsumers(t *testing.T) {
 	require.Equal(t, "wrong", valuesColumn.TblNameOrigin())
 	require.Equal(t, "v", valuesColumn.ColNameOrigin())
 
-	_, err = ParseOne(context.Background(),
-		"merge into target t using source s on t.id = s.id when not matched then insert (id, v) values (s.id, s.v)", 1)
-	require.NoError(t, err)
+	mustParseStatement(t, context.Background(),
+		"merge into target t using source s on t.id = s.id when not matched then insert (id, v) values (s.id, s.v)")
 
-	merge, err := ParseOne(context.Background(),
-		"merge into target t using source s on t.id = s.id when not matched then insert (t.id, t.v) values (s.id, s.v)", 1)
-	require.NoError(t, err)
+	merge := mustParseStatement(t, context.Background(),
+		"merge into target t using source s on t.id = s.id when not matched then insert (t.id, t.v) values (s.id, s.v)")
 	require.Contains(t, tree.String(merge, dialect.MYSQL), "insert (id, v)")
 
 	_, err = ParseOne(context.Background(),
@@ -949,8 +919,7 @@ func TestInsertIgnoreAndOnDuplicateUpdateAreIndependent(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 
 			insert, ok := stmt.(*tree.Insert)
@@ -964,8 +933,7 @@ func TestInsertIgnoreAndOnDuplicateUpdateAreIndependent(t *testing.T) {
 			}
 
 			formatted := tree.String(stmt, dialect.MYSQL)
-			roundTripped, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			roundTripped := mustParseStatement(t, context.Background(), formatted)
 			defer roundTripped.Free()
 			roundTripInsert, ok := roundTripped.(*tree.Insert)
 			require.True(t, ok)
@@ -993,8 +961,7 @@ func TestQuantifiedTableSubqueryParse(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 
 			selectStmt := stmt.(*tree.Select)
@@ -1043,8 +1010,7 @@ func TestSelectSharedLockParse(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 
 			selectStmt, ok := stmt.(*tree.Select)
@@ -1069,8 +1035,7 @@ func TestSelectLockContextualNoWait(t *testing.T) {
 	for _, mode := range []string{"UPDATE", "SHARE"} {
 		for _, word := range []string{"nowait", "nOwAiT", "/*! nowait */", "/*! nowait */ /* tail */"} {
 			sql := "SELECT id FROM t FOR " + mode + " /* option */ " + word
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			require.Equal(t, "select id from t for "+strings.ToLower(mode)+" nowait", tree.String(stmt, dialect.MYSQL))
 			stmt.Free()
 		}
@@ -1088,8 +1053,7 @@ func TestSelectLockContextualNoWait(t *testing.T) {
 func TestSelectLockContextualSkipLocked(t *testing.T) {
 	for _, word := range []string{"locked", "lOcKeD", "/*! locked */"} {
 		sql := "SELECT id FROM t FOR SHARE SKIP /* option */ " + word
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		require.Equal(t, tree.SelectLockForShareSkipLocked, stmt.(*tree.Select).SelectLockInfo.LockType)
 		stmt.Free()
 	}
@@ -1104,8 +1068,7 @@ func TestSelectLockContextualSkipLocked(t *testing.T) {
 }
 
 func TestSelectLockModifiersRemainUsableAsIdentifiers(t *testing.T) {
-	stmt, err := ParseOne(context.Background(), "SELECT nowait, locked, t.nowait, t.locked FROM t", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "SELECT nowait, locked, t.nowait, t.locked FROM t")
 	defer stmt.Free()
 	require.Equal(t, "select nowait, locked, t.nowait, t.locked from t", tree.String(stmt, dialect.MYSQL))
 }
@@ -1411,8 +1374,7 @@ func TestFullTextMatchPatternRoundTrip(t *testing.T) {
 
 func TestConvertToJSONBuildsCastExpr(t *testing.T) {
 	ctx := context.Background()
-	convertStmt, err := ParseOne(ctx, "select convert('1', json)", 1)
-	require.NoError(t, err)
+	convertStmt := mustParseStatement(t, ctx, "select convert('1', json)")
 	defer convertStmt.Free()
 
 	convert, ok := firstSelectExpr(t, convertStmt).(*tree.CastExpr)
@@ -1421,8 +1383,7 @@ func TestConvertToJSONBuildsCastExpr(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint32(defines.MYSQL_TYPE_JSON), convertType.InternalType.Oid)
 
-	castStmt, err := ParseOne(ctx, "select cast('1' as json)", 1)
-	require.NoError(t, err)
+	castStmt := mustParseStatement(t, ctx, "select cast('1' as json)")
 	defer castStmt.Free()
 	cast, ok := firstSelectExpr(t, castStmt).(*tree.CastExpr)
 	require.True(t, ok)
@@ -1430,8 +1391,7 @@ func TestConvertToJSONBuildsCastExpr(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, castType.InternalType, convertType.InternalType)
 
-	usingStmt, err := ParseOne(ctx, "select convert('1' using utf8mb4)", 1)
-	require.NoError(t, err)
+	usingStmt := mustParseStatement(t, ctx, "select convert('1' using utf8mb4)")
 	defer usingStmt.Free()
 	_, isCast := firstSelectExpr(t, usingStmt).(*tree.CastExpr)
 	require.False(t, isCast)
@@ -1448,8 +1408,7 @@ func TestConvertUsingDeparseRoundTrip(t *testing.T) {
 		ast.Format(fmtCtx)
 		formatted := fmtCtx.String()
 		require.Contains(t, formatted, " using ")
-		_, err = ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		mustParseStatement(t, context.Background(), formatted)
 	}
 }
 
@@ -1661,8 +1620,7 @@ func TestParseFirstWithSQLMode(t *testing.T) {
 }
 
 func TestParseCompoundStatementList(t *testing.T) {
-	stmt, err := ParseOne(context.Background(), "begin select 1; end;", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "begin select 1; end;")
 	stmt.Free()
 
 	stmts, err := Parse(context.Background(), "begin select 1; end; select 2", 1)
@@ -1721,10 +1679,8 @@ func extractFirstWindowSpec(t *testing.T, stmt tree.Statement) *tree.WindowSpec 
 }
 
 func TestPreparedWindowFrameMarkers(t *testing.T) {
-	stmt, err := ParseOne(context.Background(),
-		"select sum(n_nationkey) over (order by n_nationkey rows between ? preceding and ? following) from nation",
-		1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(),
+		"select sum(n_nationkey) over (order by n_nationkey rows between ? preceding and ? following) from nation")
 	defer stmt.Free()
 
 	window := extractFirstWindowSpec(t, stmt)
@@ -1744,27 +1700,24 @@ func TestQuantileExactWeightedParseForms(t *testing.T) {
 	require.Len(t, fn.Exprs, 3)
 	require.Equal(t, tree.FUNC_TYPE_DEFAULT, fn.Type)
 
-	stmt, err = ParseOne(context.Background(),
-		"select quantileExactWeighted(distinct v, w, 0.5) from t", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.Background(),
+		"select quantileExactWeighted(distinct v, w, 0.5) from t")
 	defer stmt.Free()
 
 	fn, ok = firstSelectExpr(t, stmt).(*tree.FuncExpr)
 	require.True(t, ok)
 	require.Equal(t, tree.FUNC_TYPE_DISTINCT, fn.Type)
 
-	stmt, err = ParseOne(context.Background(),
-		"select quantileExactWeighted(v, w, 0.5) over (partition by g) from t", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.Background(),
+		"select quantileExactWeighted(v, w, 0.5) over (partition by g) from t")
 	defer stmt.Free()
 
 	window := extractFirstWindowSpec(t, stmt)
 	require.Len(t, window.PartitionBy, 1)
 
-	stmt, err = ParseOne(context.Background(),
+	stmt = mustParseStatement(t, context.Background(),
 		"select quantileExactWeighted(v, w, 0.5) over ("+
-			"order by id rows between 1 preceding and current row) from t", 1)
-	require.NoError(t, err)
+			"order by id rows between 1 preceding and current row) from t")
 	defer stmt.Free()
 
 	window = extractFirstWindowSpec(t, stmt)
@@ -1773,10 +1726,8 @@ func TestQuantileExactWeightedParseForms(t *testing.T) {
 }
 
 func TestVarianceWindowSpec(t *testing.T) {
-	stmt, err := ParseOne(context.Background(),
-		"select variance(amount) over (partition by customer_id) from orders",
-		1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(),
+		"select variance(amount) over (partition by customer_id) from orders")
 	defer stmt.Free()
 
 	window := extractFirstWindowSpec(t, stmt)
@@ -1784,10 +1735,8 @@ func TestVarianceWindowSpec(t *testing.T) {
 }
 
 func TestBitXorWindowSpec(t *testing.T) {
-	stmt, err := ParseOne(context.Background(),
-		"select bit_xor(v) over (partition by grp order by id rows between unbounded preceding and current row) from t",
-		1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(),
+		"select bit_xor(v) over (partition by grp order by id rows between unbounded preceding and current row) from t")
 	defer stmt.Free()
 
 	fn, ok := firstSelectExpr(t, stmt).(*tree.FuncExpr)
@@ -1798,8 +1747,7 @@ func TestBitXorWindowSpec(t *testing.T) {
 	require.Len(t, fn.WindowSpec.OrderBy, 1)
 	require.True(t, fn.WindowSpec.HasFrame)
 
-	identifierStmt, err := ParseOne(context.Background(), "select bit_xor from t", 1)
-	require.NoError(t, err)
+	identifierStmt := mustParseStatement(t, context.Background(), "select bit_xor from t")
 	defer identifierStmt.Free()
 
 	identifier, ok := firstSelectExpr(t, identifierStmt).(*tree.UnresolvedName)
@@ -1882,8 +1830,7 @@ func TestValueWindowDefaultModifiers(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), testCase.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), testCase.sql)
 			defer stmt.Free()
 			require.Equal(t, testCase.canonical, tree.String(stmt, dialect.MYSQL))
 		})
@@ -1903,8 +1850,7 @@ func TestValueWindowDefaultModifiers(t *testing.T) {
 func TestNamedWindowClause(t *testing.T) {
 	sql := "select sum(v) over win, rank() over (base_win order by v) from t " +
 		"window win as (partition by g order by v), base_win as (partition by g)"
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	defer stmt.Free()
 
 	selectStmt, ok := stmt.(*tree.Select)
@@ -1938,8 +1884,7 @@ func TestRangeRemainsNonReservedWithWindowClauses(t *testing.T) {
 
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			stmt.Free()
 		})
 	}
@@ -1965,8 +1910,7 @@ func TestPositionFunctionSyntax(t *testing.T) {
 		"select position(substr in str) from t1",
 	}
 	for _, sql := range tests {
-		_, err := ParseOne(context.TODO(), sql, 1)
-		require.NoError(t, err, sql)
+		mustParseStatement(t, context.TODO(), sql)
 	}
 }
 
@@ -1992,8 +1936,7 @@ func TestTableOptionAutoIncrementUint64Boundaries(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.value, func(t *testing.T) {
 			sql := "create table t (id bigint unsigned auto_increment primary key) auto_increment = " + test.value
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			defer stmt.Free()
 
 			createTable, ok := stmt.(*tree.CreateTable)
@@ -2007,6 +1950,30 @@ func TestTableOptionAutoIncrementUint64Boundaries(t *testing.T) {
 	}
 }
 
+func TestNestedOuterJoin(t *testing.T) {
+	const nested = "select * from t1 left join t2 left join t3 on t2.a = t3.a on t1.a = t3.a"
+	const grouped = "select * from t1 left join (t2 left join t3 on t2.a = t3.a) on t1.a = t3.a"
+	stmt := mustParseStatement(t, t.Context(), nested)
+	defer stmt.Free()
+	want := mustParseStatement(t, t.Context(), grouped)
+	defer want.Free()
+
+	root := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.Equal(t, tree.JOIN_TYPE_LEFT, root.JoinType)
+	require.IsType(t, &tree.JoinTableExpr{}, root.Right)
+	require.Equal(t, tree.JOIN_TYPE_LEFT, root.Right.(*tree.JoinTableExpr).JoinType)
+	require.Equal(t, want.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0], root)
+	require.Equal(t, grouped, tree.String(stmt, dialect.MYSQL))
+
+	// A condition before the next JOIN closes the first join on the left.
+	const chain = "select * from t1 left join t2 on t1.a = t2.a left join t3 on t2.a = t3.a"
+	chained := mustParseStatement(t, t.Context(), chain)
+	defer chained.Free()
+	join := chained.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.IsType(t, &tree.JoinTableExpr{}, join.Left)
+	require.Equal(t, chain, tree.String(chained, dialect.MYSQL))
+}
+
 func TestOuterJoinRequiresCondition(t *testing.T) {
 	for _, sql := range []string{
 		"select * from t1 left join t2",
@@ -2016,6 +1983,7 @@ func TestOuterJoinRequiresCondition(t *testing.T) {
 		"select * from t1 full join t2",
 		"select * from t1 full outer join t2 limit 1",
 		"select * from t1 left join t2 join t3",
+		"select * from t1 left join t2 left join t3 on t2.a = t3.a",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			_, err := ParseOne(context.Background(), sql, 1)
@@ -2034,8 +2002,29 @@ func TestOuterJoinRequiresCondition(t *testing.T) {
 		"select * from t1 straight_join t2",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			mustParseStatement(t, context.Background(), sql)
+		})
+	}
+}
+
+func TestNaturalInnerJoin(t *testing.T) {
+	stmt := mustParseStatement(t, t.Context(), "select * from a natural inner join b")
+	defer stmt.Free()
+	join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.Equal(t, tree.JOIN_TYPE_NATURAL, join.JoinType)
+	require.Nil(t, join.Cond)
+	require.Equal(t, "select * from a natural join b", tree.String(stmt, dialect.MYSQL))
+
+	for _, sql := range []string{
+		"select * from a natural inner join b on a.id = b.id",
+		"select * from a natural inner join b using (id)",
+		"select * from a natural cross join b",
+		"select * from a natural inner b",
+		"select * from a natural inner left join b",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := ParseOne(t.Context(), sql, 1)
+			require.Error(t, err)
 		})
 	}
 }
@@ -2065,8 +2054,7 @@ func TestMySQLJoinSyntaxVariants(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.in, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.in)
 			defer stmt.Free()
 			require.Equal(t, test.want, tree.String(stmt, dialect.MYSQL))
 		})
@@ -2077,8 +2065,7 @@ func TestMySQLJoinSyntaxVariants(t *testing.T) {
 }
 
 func TestBinaryIntroducedHexLiteralHasDistinctType(t *testing.T) {
-	stmt, err := ParseOne(context.TODO(), "select X'3132', _binary X'3132', _binary '1'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.TODO(), "select X'3132', _binary X'3132', _binary '1'")
 
 	selectStmt, ok := stmt.(*tree.Select)
 	require.True(t, ok)
@@ -2116,12 +2103,8 @@ func TestRemovedStreamStatementsAreRejected(t *testing.T) {
 }
 
 func TestCloneTableParsePreservesCloneOptions(t *testing.T) {
-	stmt, err := ParseOne(
-		context.TODO(),
-		"create temporary table if not exists dst clone src copy grants to account acc",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.TODO(),
+		"create temporary table if not exists dst clone src copy grants to account acc")
 
 	cloneStmt, ok := stmt.(*tree.CloneTable)
 	require.True(t, ok)
@@ -2141,12 +2124,8 @@ func TestCloneTableParsePreservesCloneOptions(t *testing.T) {
 }
 
 func TestCloneDatabaseParsePreservesIfNotExists(t *testing.T) {
-	stmt, err := ParseOne(
-		context.TODO(),
-		"create database if not exists dst clone src{snapshot = 'sp1'} to account acc",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.TODO(),
+		"create database if not exists dst clone src{snapshot = 'sp1'} to account acc")
 	t.Cleanup(stmt.Free)
 
 	cloneStmt, ok := stmt.(*tree.CloneDatabase)
@@ -2166,12 +2145,8 @@ func TestCloneDatabaseParsePreservesIfNotExists(t *testing.T) {
 }
 
 func TestCloneTableParseCopyGrantsWithoutToAccount(t *testing.T) {
-	stmt, err := ParseOne(
-		context.TODO(),
-		"create table dst clone src copy grants",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.TODO(),
+		"create table dst clone src copy grants")
 
 	cloneStmt, ok := stmt.(*tree.CloneTable)
 	require.True(t, ok)
@@ -2181,12 +2156,8 @@ func TestCloneTableParseCopyGrantsWithoutToAccount(t *testing.T) {
 }
 
 func TestCloneTableParseFormattedMoTimestamp(t *testing.T) {
-	stmt, err := ParseOne(
-		context.TODO(),
-		"create table dst clone src{MO_TS = 123}",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.TODO(),
+		"create table dst clone src{MO_TS = 123}")
 
 	cloneStmt, ok := stmt.(*tree.CloneTable)
 	require.True(t, ok)
@@ -2253,20 +2224,15 @@ func TestTableDumpAndLoadParse(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			test.check(t, stmt)
 		})
 	}
 }
 
 func TestDataBranchCreateTableParsesWithLeadingComment(t *testing.T) {
-	stmt, err := ParseOne(
-		context.TODO(),
-		"/* cloud_user */\n  data branch create table dst from src",
-		1,
-	)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.TODO(),
+		"/* cloud_user */\n  data branch create table dst from src")
 
 	branchStmt, ok := stmt.(*tree.DataBranchCreateTable)
 	require.True(t, ok)
@@ -2275,8 +2241,7 @@ func TestDataBranchCreateTableParsesWithLeadingComment(t *testing.T) {
 }
 
 func TestDataBranchCreateTablePreservesQuotedApostropheIdentifier(t *testing.T) {
-	stmt, err := ParseOne(context.TODO(), "data branch create table `quote'dst` from `quote'src`", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.TODO(), "data branch create table `quote'dst` from `quote'src`")
 
 	branchStmt, ok := stmt.(*tree.DataBranchCreateTable)
 	require.True(t, ok)
@@ -2329,8 +2294,7 @@ func TestPrepareDataBranchStatements(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.TODO(), tt.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.TODO(), tt.sql)
 			defer stmt.Free()
 
 			prepare, ok := stmt.(*tree.PrepareStmt)
@@ -2408,15 +2372,13 @@ func TestDataBranchStatementFormatRoundTrip(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 
 			formatted := tree.String(stmt, dialect.MYSQL)
 			require.Equal(t, test.want, formatted)
 
-			reparsed, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			reparsed := mustParseStatement(t, context.Background(), formatted)
 			defer reparsed.Free()
 			require.IsType(t, stmt, reparsed)
 			require.Equal(t, formatted, tree.String(reparsed, dialect.MYSQL))
@@ -2459,15 +2421,13 @@ func TestDataBranchPickFormatRoundTrip(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 
 			formatted := tree.String(stmt, dialect.MYSQL)
 			require.Equal(t, test.want, formatted)
 
-			reparsed, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			reparsed := mustParseStatement(t, context.Background(), formatted)
 			defer reparsed.Free()
 
 			pick, ok := reparsed.(*tree.DataBranchPick)
@@ -2502,8 +2462,7 @@ func TestDataBranchDiffOutputModes(t *testing.T) {
 	require.False(t, diffStmt.OutputOpt.Count)
 	require.Nil(t, diffStmt.Columns)
 
-	stmt, err = ParseOne(context.TODO(), "data branch diff t1 against t2 output count", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.TODO(), "data branch diff t1 against t2 output count")
 
 	diffStmt, ok = stmt.(*tree.DataBranchDiff)
 	require.True(t, ok)
@@ -2548,8 +2507,7 @@ func TestDataBranchDiffColumns(t *testing.T) {
 	require.Nil(t, diffStmt.OutputOpt)
 
 	// COLUMNS with output limit
-	stmt, err = ParseOne(context.TODO(), "data branch diff t1 against t2 columns (a, b, c) output limit 10", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.TODO(), "data branch diff t1 against t2 columns (a, b, c) output limit 10")
 	diffStmt, ok = stmt.(*tree.DataBranchDiff)
 	require.True(t, ok)
 	require.Equal(t, tree.IdentifierList{tree.Identifier("a"), tree.Identifier("b"), tree.Identifier("c")}, diffStmt.Columns)
@@ -2558,8 +2516,7 @@ func TestDataBranchDiffColumns(t *testing.T) {
 	require.Equal(t, int64(10), *diffStmt.OutputOpt.Limit)
 
 	// COLUMNS with OUTPUT AS preserves both the projection and qualified result table.
-	stmt, err = ParseOne(context.TODO(), "data branch diff t1 against t2 columns (name, id) output as out_db.diff_out", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.TODO(), "data branch diff t1 against t2 columns (name, id) output as out_db.diff_out")
 	diffStmt, ok = stmt.(*tree.DataBranchDiff)
 	require.True(t, ok)
 	require.Equal(t, tree.IdentifierList{tree.Identifier("name"), tree.Identifier("id")}, diffStmt.Columns)
@@ -2568,8 +2525,7 @@ func TestDataBranchDiffColumns(t *testing.T) {
 	require.Equal(t, tree.Identifier("diff_out"), diffStmt.OutputOpt.As.ObjectName)
 
 	// COLUMNS with snapshot and output file
-	stmt, err = ParseOne(context.TODO(), `data branch diff t1{snapshot="sp1"} against t2{snapshot="sp2"} columns (x) output file '/tmp/'`, 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.TODO(), `data branch diff t1{snapshot="sp1"} against t2{snapshot="sp2"} columns (x) output file '/tmp/'`)
 	diffStmt, ok = stmt.(*tree.DataBranchDiff)
 	require.True(t, ok)
 	require.Equal(t, tree.IdentifierList{tree.Identifier("x")}, diffStmt.Columns)
@@ -2577,8 +2533,7 @@ func TestDataBranchDiffColumns(t *testing.T) {
 	require.Equal(t, "/tmp/", diffStmt.OutputOpt.DirPath)
 
 	// No COLUMNS (backward compatible)
-	stmt, err = ParseOne(context.TODO(), "data branch diff t1 against t2", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.TODO(), "data branch diff t1 against t2")
 	diffStmt, ok = stmt.(*tree.DataBranchDiff)
 	require.True(t, ok)
 	require.Nil(t, diffStmt.Columns)
@@ -2602,8 +2557,7 @@ func TestJSONAggregateAliasIdentifiers(t *testing.T) {
 			"select * from gold_orders for iceberg ref `" + name + "`",
 		} {
 			t.Run(sql, func(t *testing.T) {
-				stmt, err := ParseOne(t.Context(), sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStatement(t, t.Context(), sql)
 				defer stmt.Free()
 				switch node := stmt.(type) {
 				case *tree.SetRole:
@@ -2637,8 +2591,7 @@ func TestJSONAggregateAliasCallLookahead(t *testing.T) {
 		} {
 			sql := fmt.Sprintf("select "+call.pattern+" over () from t", tc.name, tc.args)
 			t.Run(sql, func(t *testing.T) {
-				stmt, err := ParseOne(t.Context(), sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStatement(t, t.Context(), sql)
 				defer stmt.Free()
 				fn := firstSelectExpr(t, stmt).(*tree.FuncExpr)
 				require.Equal(t, call.want, fn.Type)
@@ -2678,8 +2631,7 @@ func TestJSONAggregateAliasRoundTrip(t *testing.T) {
 		}
 		sql := tc.sql
 		for range 2 {
-			stmt, err := ParseOne(t.Context(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, t.Context(), sql)
 			sql = tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
 			stmt.Free()
 			require.Equal(t, tc.sql, sql)
@@ -2692,6 +2644,22 @@ func TestQuoteIdentifer(t *testing.T) {
 		"create table `db_testalterpartitiontablewithaddcolumn_702488000`.`testalterpartitiontablewithaddcolumn_copy_01979b62-2421-7956-81bf-53bb3b5a0090` (`c` int default null comment 'abc', `b` int default null, `d` int default null) partition by hash (c) partitions 2",
 		"create table `db_testalterpartitiontablewithaddcolumn_702488000`.`testalterpartitiontablewithaddcolumn_copy_01979b62-2421-7956-81bf-53bb3b5a0090` (`c` int default null comment abc, `b` int default null, `d` int default null) partition by hash (`c`) partitions 2",
 	).check(t, 1, tree.WithQuoteIdentifier())
+}
+
+func TestQuoteExpressionIdentifiers(t *testing.T) {
+	quote := tree.WithQuoteIdentifierIf(IdentifierNeedsQuoting)
+	for _, name := range []string{"value", "graph", "property"} {
+		col := tree.NewUnresolvedColName(name)
+		require.Equal(t, name, tree.StringWithOpts(col, dialect.MYSQL, quote))
+	}
+	for _, name := range []string{"x-y", "two words", "1e3", "NuLl", "current_timestamp", "$a$b", "a.b", "列"} {
+		col := tree.NewUnresolvedColName(name)
+		require.Equal(t, "`"+name+"`", tree.StringWithOpts(col, dialect.MYSQL, quote))
+	}
+	col := tree.NewUnresolvedName(tree.NewCStr("t_1", 1), tree.NewCStr("a`b", 1))
+	require.Equal(t, "t_1.a`b", tree.String(col, dialect.MYSQL))
+	require.Equal(t, "t_1.`a``b`", tree.StringWithOpts(col, dialect.MYSQL, quote))
+	require.Equal(t, "`t_1`.`a``b`", tree.StringWithOpts(col, dialect.MYSQL, tree.WithQuoteIdentifier(), quote))
 }
 
 func TestQuoteSelectAlias(t *testing.T) {
@@ -2734,8 +2702,7 @@ func TestQuoteSelectAlias(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ast, err := ParseOne(context.TODO(), test.sql, 1)
-			require.NoError(t, err)
+			ast := mustParseStatement(t, context.TODO(), test.sql)
 			require.Equal(
 				t,
 				test.want,
@@ -2754,8 +2721,7 @@ func TestPitrInternal(t *testing.T) {
 		),
 		roundTripSQL("drop pitr pitr_d internal"),
 	} {
-		stmt, err := ParseOne(t.Context(), tc.input, 1)
-		require.NoError(t, err, tc.input)
+		stmt := mustParseStatement(t, t.Context(), tc.input)
 		defer stmt.Free()
 		require.Equal(t, tc.output, tree.String(stmt, dialect.MYSQL), tc.input)
 		require.Equal(t, tree.EXEC_IN_ENGINE, stmt.StmtKind().ExecLocation())
@@ -2785,6 +2751,30 @@ func TestRestoreSnapshotFromSyntaxHint(t *testing.T) {
 	_, err = ParseOne(context.Background(), "restore database ki from nonsense kis", 1)
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), hint)
+}
+
+func TestJoinGroupingRoundTrip(t *testing.T) {
+	for _, from := range []string{
+		"a natural join (b natural right join c)",
+		"a natural join b natural right join c",
+		"a left join (b join c on b.k = c.k) on a.k = b.k",
+		"a join (b join c using (k)) using (id)",
+		"a natural join (b natural left join (c natural join d))",
+		"a cross join (select k from b) as d",
+		"a join (b) on a.k = b.k",
+	} {
+		t.Run(from, func(t *testing.T) {
+			stmt := mustParseStatement(t, t.Context(), "select * from "+from)
+			defer stmt.Free()
+			formatted := tree.String(stmt, dialect.MYSQL)
+			parsed := mustParseStatement(t, t.Context(), formatted)
+			defer parsed.Free()
+
+			want := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables
+			got := parsed.(*tree.Select).Select.(*tree.SelectClause).From.Tables
+			require.Equal(t, want, got, formatted)
+		})
+	}
 }
 
 func TestValid(t *testing.T) {
@@ -3925,8 +3915,8 @@ func TestValid(t *testing.T) {
 		formatsAs("alter account config set MYSQL_COMPATIBILITY_MODE a = 1", "set global a = 1"),
 		roundTripSQL("set a = 1"),
 		roundTripSQL("rollback"),
-		formatsAs("rollback and chain no release", "rollback"),
-		formatsAs("commit and chain no release", "commit"),
+		roundTripSQL("rollback and chain no release"),
+		roundTripSQL("commit and chain no release"),
 		roundTripSQL("commit"),
 		roundTripSQL("start transaction read only"),
 		roundTripSQL("start transaction read write"),
@@ -5170,16 +5160,14 @@ func TestGroupConcatDeparseRoundTrip(t *testing.T) {
 		"select group_concat(v order by v) from t",
 		"select group_concat(distinct v order by v desc separator '|') from t",
 	} {
-		ast, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err)
+		ast := mustParseStatement(t, context.Background(), sql)
 
 		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
 		ast.Format(fmtCtx)
 		formatted := fmtCtx.String()
 		require.Contains(t, formatted, " separator ")
 
-		roundTripped, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		roundTripped := mustParseStatement(t, context.Background(), formatted)
 		roundTripFmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
 		roundTripped.Format(roundTripFmtCtx)
 		require.Equal(t, formatted, roundTripFmtCtx.String())
@@ -5198,14 +5186,12 @@ func TestOrderedSetAggregateDeparseRoundTrip(t *testing.T) {
 		"select approx_percentile(0.95) within group (order by v desc) from t",
 		"select median() within group (order by v desc) from t",
 	} {
-		ast, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		ast := mustParseStatement(t, context.Background(), sql)
 
 		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
 		ast.Format(fmtCtx)
 		formatted := fmtCtx.String()
-		roundTripped, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		roundTripped := mustParseStatement(t, context.Background(), formatted)
 		roundTripFmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
 		roundTripped.Format(roundTripFmtCtx)
 		require.Equal(t, formatted, roundTripFmtCtx.String())
@@ -5219,13 +5205,11 @@ func TestArrayAggCompatibilityDeparseRoundTrip(t *testing.T) {
 		"select array_agg(distinct v) from t",
 		"select array_agg(v) over (partition by g order by k) from t",
 	} {
-		ast, err := ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err, sql)
+		ast := mustParseStatement(t, t.Context(), sql)
 
 		formatted := tree.String(ast, dialect.MYSQL)
 		require.Contains(t, strings.ToLower(formatted), "array_agg(")
-		roundTripped, err := ParseOne(t.Context(), formatted, 1)
-		require.NoError(t, err, formatted)
+		roundTripped := mustParseStatement(t, t.Context(), formatted)
 		require.Equal(t, formatted, tree.String(roundTripped, dialect.MYSQL))
 	}
 }
@@ -5235,8 +5219,7 @@ func TestOrderedCollectionCompatibilityNamesRemainIdentifiers(t *testing.T) {
 		"select listagg from t",
 		"select array_agg from t",
 	} {
-		_, err := ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err, sql)
+		mustParseStatement(t, t.Context(), sql)
 	}
 }
 
@@ -5263,8 +5246,7 @@ func TestWithinRemainsIdentifierCompatible(t *testing.T) {
 		"select 1 as within group by 1",
 		"create table t (within int)",
 	} {
-		_, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		mustParseStatement(t, context.Background(), sql)
 	}
 }
 
@@ -5273,8 +5255,7 @@ func TestOrderedSetPercentileWithoutWithinGroupParses(t *testing.T) {
 		"select percentile_cont(0.95) from t",
 		"select percentile_disc(0.95) from t",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		selectStmt, ok := stmt.(*tree.Select)
 		require.True(t, ok, sql)
 		selectClause, ok := selectStmt.Select.(*tree.SelectClause)
@@ -5345,15 +5326,13 @@ func TestGroupingExtensionsDeparseRoundTrip(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.input, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.input)
 			t.Cleanup(stmt.Free)
 
 			formatted := tree.String(stmt, dialect.MYSQL)
 			require.Equal(t, test.want, formatted)
 
-			roundTripped, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err, formatted)
+			roundTripped := mustParseStatement(t, context.Background(), formatted)
 			t.Cleanup(roundTripped.Free)
 
 			groupBy := groupByOf(t, roundTripped)
@@ -5369,8 +5348,7 @@ func TestGroupingExtensionsDeparseRoundTrip(t *testing.T) {
 }
 
 func TestApartGroupingSetDeparse(t *testing.T) {
-	stmt, err := ParseOne(context.Background(), "select count(*) from src group by grouping sets ((g), ())", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "select count(*) from src group by grouping sets ((g), ())")
 	t.Cleanup(stmt.Free)
 
 	selectStmt, ok := stmt.(*tree.Select)
@@ -5404,8 +5382,7 @@ func TestFullTextMatchDeparseRoundTrip(t *testing.T) {
 		"select * from t where MATCH (body) AGAINST ('it''s a test')",
 	}
 	for _, sql := range cases {
-		ast, err := ParseOne(ctx, sql, 1)
-		require.NoError(t, err, sql)
+		ast := mustParseStatement(t, ctx, sql)
 
 		// DEFAULT path (no WithSingleQuoteString / WithQuoteString).
 		out := tree.String(ast, dialect.MYSQL)
@@ -5424,8 +5401,7 @@ func TestFullTextRoutineVariablePatternRoundTrip(t *testing.T) {
 		"select id from docs where match(body) against(q in boolean mode)",
 		"select id from docs where match(body) against(`QueryTerm` in natural language mode)",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		selectStmt := stmt.(*tree.Select).Select.(*tree.SelectClause)
 		match := selectStmt.Where.Expr.(*tree.FullTextMatchExpr)
 		name, ok := match.Pattern.(*tree.UnresolvedName)
@@ -5434,8 +5410,7 @@ func TestFullTextRoutineVariablePatternRoundTrip(t *testing.T) {
 
 		formatted := tree.String(stmt, dialect.MYSQL)
 		stmt.Free()
-		reparsed, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		reparsed := mustParseStatement(t, context.Background(), formatted)
 		require.Equal(t, formatted, tree.String(reparsed, dialect.MYSQL))
 		reparsed.Free()
 	}
@@ -5461,8 +5436,7 @@ func TestQuotedUnicodeIdentifierAliases(t *testing.T) {
 		"SELECT 1 AS `\xf0\x9f\x98\x80`",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			mustParseStatement(t, context.Background(), sql)
 		})
 	}
 }
@@ -5522,8 +5496,7 @@ func TestUnquotedExtendedIdentifiers(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 			require.Equal(t, test.want, tree.String(stmt, dialect.MYSQL))
 		})
@@ -5538,8 +5511,7 @@ func TestCharsetIntroducerParses(t *testing.T) {
 		"SELECT DATE_FORMAT(CURRENT_DATE(), _UTF8MB4'%Y-%m')",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			defer stmt.Free()
 		})
 	}
@@ -5548,8 +5520,7 @@ func TestCharsetIntroducerParses(t *testing.T) {
 func TestCharsetIntroducerLiteralValue(t *testing.T) {
 	// An unrecognized introducer would silently parse `_UTF8MB4` as a column
 	// reference with 'test' as its alias instead of a string literal.
-	stmt, err := ParseOne(context.Background(), "SELECT _UTF8MB4'test'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "SELECT _UTF8MB4'test'")
 	defer stmt.Free()
 	clause, ok := stmt.(*tree.Select).Select.(*tree.SelectClause)
 	require.True(t, ok)
@@ -5618,8 +5589,7 @@ func TestUnquotedIdentifiersRejectPunctuationBeforeUnicode(t *testing.T) {
 
 func TestShowVariablesGlobalFlag(t *testing.T) {
 	ctx := context.TODO()
-	stmt, err := ParseOne(ctx, "show global variables like 'interactive_timeout'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, ctx, "show global variables like 'interactive_timeout'")
 
 	sv, ok := stmt.(*tree.ShowVariables)
 	require.True(t, ok)
@@ -5657,8 +5627,7 @@ func TestTaskKeywordIsNonReservedForIdentifiers(t *testing.T) {
 		"create table task (task int, id int)",
 		"create table tasks (tasks int, id int)",
 	} {
-		stmt, err := ParseOne(context.TODO(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.TODO(), sql)
 
 		createStmt, ok := stmt.(*tree.CreateTable)
 		require.True(t, ok, sql)
@@ -5685,8 +5654,7 @@ func TestAlterSQLTaskResetOneRun(t *testing.T) {
 }
 
 func TestCreateSQLTaskPreservesQuotedStrings(t *testing.T) {
-	stmt, err := ParseOne(context.TODO(), "create task task_quotes when ('gate' = 'gate') as begin insert into gate_sink select 'gate-ok'; select case when 1 = 1 then 'PASS' else 'FAIL' end; end", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.TODO(), "create task task_quotes when ('gate' = 'gate') as begin insert into gate_sink select 'gate-ok'; select case when 1 = 1 then 'PASS' else 'FAIL' end; end")
 
 	createStmt, ok := stmt.(*tree.CreateSQLTask)
 	require.True(t, ok)
@@ -5716,14 +5684,12 @@ func TestCreateSQLTaskCanonicalizesANSIQuotedIdentifiers(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "select `select` from `table`", createStmt.SQLBody)
 
-	bodyStmt, err := ParseOne(context.Background(), createStmt.SQLBody, 1)
-	require.NoError(t, err)
+	bodyStmt := mustParseStatement(t, context.Background(), createStmt.SQLBody)
 	bodyStmt.Free()
 }
 
 func TestCreateSQLTaskPreservesTimestampUnits(t *testing.T) {
-	stmt, err := ParseOne(context.TODO(), "create task task_time as begin select timestampdiff(hour, current_timestamp(), current_timestamp()); select extract(hour from current_timestamp()); select interval 1 hour; end", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.TODO(), "create task task_time as begin select timestampdiff(hour, current_timestamp(), current_timestamp()); select extract(hour from current_timestamp()); select interval 1 hour; end")
 
 	createStmt, ok := stmt.(*tree.CreateSQLTask)
 	require.True(t, ok)
@@ -5781,8 +5747,7 @@ timestampadd(SQL_TSI_QUARTER, 7, ts), timestampdiff(SQL_TSI_YEAR, ts, te) as sql
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			defer stmt.Free()
 			formatted := tree.StringWithOpts(stmt, dialect.MYSQL, test.opts...)
 			for _, fragment := range test.contains {
@@ -5791,8 +5756,7 @@ timestampadd(SQL_TSI_QUARTER, 7, ts), timestampdiff(SQL_TSI_YEAR, ts, te) as sql
 			for _, fragment := range test.rejects {
 				require.NotContains(t, formatted, fragment)
 			}
-			reparsed, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			reparsed := mustParseStatement(t, context.Background(), formatted)
 			defer reparsed.Free()
 			require.Equal(t, formatted, tree.StringWithOpts(reparsed, dialect.MYSQL, test.opts...))
 		})
@@ -5809,14 +5773,12 @@ func TestCharCharsetCastParseFormatParse(t *testing.T) {
 		"select convert('abc', char(2) character set '')",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			defer stmt.Free()
 
 			formatted := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString())
 			require.Contains(t, formatted, "character set")
-			reparsed, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			reparsed := mustParseStatement(t, context.Background(), formatted)
 			defer reparsed.Free()
 			require.Equal(t, formatted, tree.StringWithOpts(reparsed, dialect.MYSQL, tree.WithSingleQuoteString()))
 		})
@@ -5824,7 +5786,7 @@ func TestCharCharsetCastParseFormatParse(t *testing.T) {
 }
 
 func TestCreateSQLTaskPreservesComplexTimestampUnits(t *testing.T) {
-	stmt, err := ParseOne(context.TODO(), `create task task_time_complex as begin
+	stmt := mustParseStatement(t, context.TODO(), `create task task_time_complex as begin
 insert into silver_fiix_offline_tracker
 select
     work_order_id,
@@ -5846,8 +5808,7 @@ with proximity_match as (
     where abs(timestampdiff(hour, s.session_start, wo.dtm_date_created)) <= 4
 )
 select * from proximity_match;
-end`, 1)
-	require.NoError(t, err)
+end`)
 
 	createStmt, ok := stmt.(*tree.CreateSQLTask)
 	require.True(t, ok)
@@ -6192,8 +6153,7 @@ func TestLimitByRankOptionStructure(t *testing.T) {
 			require.Contains(t, err.Error(), "rank options must")
 		})
 	}
-	stmt, err := ParseOne(context.Background(), "SELECT 1 LIMIT 1 BY RANK WITH OPTION ' NPROBE = 1 ', 'nprobe=2'", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "SELECT 1 LIMIT 1 BY RANK WITH OPTION ' NPROBE = 1 ', 'nprobe=2'")
 	defer stmt.Free()
 	require.Equal(t, "2", stmt.(*tree.Select).RankOption.Option["nprobe"])
 }
@@ -6263,8 +6223,7 @@ func TestOffsetWithoutLimit(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), tc.input, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), tc.input)
 
 			selectStmt, ok := stmt.(*tree.Select)
 			require.True(t, ok)
@@ -6369,8 +6328,7 @@ func TestOffsetWithoutLimit(t *testing.T) {
 
 	for _, tc := range aliases {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), tc.input, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), tc.input)
 			require.Equal(t, tc.output, tree.String(stmt, dialect.MYSQL))
 			selectStmt, ok := stmt.(*tree.Select)
 			require.True(t, ok)
@@ -6416,8 +6374,7 @@ func TestParenthesizedTimeWindowPagination(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), tc.input, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), tc.input)
 
 			selectStmt, ok := stmt.(*tree.Select)
 			require.True(t, ok)
@@ -6475,8 +6432,7 @@ func TestWithInsert(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.input, func(t *testing.T) {
-			ast, err := ParseOne(context.TODO(), test.input, 1)
-			require.NoError(t, err)
+			ast := mustParseStatement(t, context.TODO(), test.input)
 			require.NotNil(t, ast)
 
 			// Verify it's an INSERT statement
@@ -6497,8 +6453,7 @@ func TestWithInsert(t *testing.T) {
 // Test that WITH clause is properly passed to SELECT in INSERT
 func TestWithInsertCTEPropagation(t *testing.T) {
 	sql := "WITH cte AS (SELECT * FROM t1) INSERT INTO t2 SELECT * FROM cte"
-	ast, err := ParseOne(context.TODO(), sql, 1)
-	require.NoError(t, err)
+	ast := mustParseStatement(t, context.TODO(), sql)
 
 	ins, ok := ast.(*tree.Insert)
 	require.True(t, ok)
@@ -6560,8 +6515,7 @@ func TestSpatialColumnTypes(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.input, func(t *testing.T) {
-			ast, err := ParseOne(context.TODO(), test.input, 1)
-			require.NoError(t, err)
+			ast := mustParseStatement(t, context.TODO(), test.input)
 			require.NotNil(t, ast)
 			require.Equal(t, test.output, tree.String(ast, dialect.MYSQL))
 		})
@@ -6597,8 +6551,7 @@ func TestNonGeometrySRIDSyntaxRoundTrip(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.input, func(t *testing.T) {
-			ast, err := ParseOne(context.TODO(), test.input, 1)
-			require.NoError(t, err)
+			ast := mustParseStatement(t, context.TODO(), test.input)
 			require.NotNil(t, ast)
 			require.Equal(t, test.output, tree.String(ast, dialect.MYSQL))
 		})
@@ -6613,13 +6566,11 @@ func TestAlterDatabaseCollationSyntax(t *testing.T) {
 		"alter database d character set utf8mb4",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), sql)
 			defer stmt.Free()
 			formatted := tree.String(stmt, dialect.MYSQL)
 			require.Contains(t, formatted, "alter database")
-			reparsed, err := ParseOne(t.Context(), formatted, 1)
-			require.NoError(t, err)
+			reparsed := mustParseStatement(t, t.Context(), formatted)
 			reparsed.Free()
 		})
 	}
@@ -6681,8 +6632,7 @@ func TestAlterAddParenthesizedColumns(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		stmt, err := ParseOne(context.Background(), test.sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), test.sql)
 		alter, ok := stmt.(*tree.AlterTable)
 		require.True(t, ok)
 		require.Len(t, alter.Options, len(test.wantNames))
@@ -6710,8 +6660,7 @@ func TestExtensionAndLoadStatementMetadata(t *testing.T) {
 		{"load data infile '/missing.csv' into table t", "Load", tree.QueryTypeDML, tree.OUTPUT_STATUS, tree.EXEC_IN_ENGINE},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			require.Equal(t, tc.name, stmt.GetStatementType())
 			require.Equal(t, tc.query, stmt.GetQueryType())
@@ -6723,15 +6672,13 @@ func TestExtensionAndLoadStatementMetadata(t *testing.T) {
 
 func TestFlushPrivilegesSyntax(t *testing.T) {
 	for _, sql := range []string{"FLUSH PRIVILEGES", "flush privileges;"} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		require.IsType(t, &tree.FlushPrivileges{}, stmt)
 		require.Equal(t, "flush privileges", tree.String(stmt, dialect.MYSQL))
 		stmt.Free()
 	}
 	for _, sql := range []string{"select flush from flush", "create table flush (flush int)"} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		stmt.Free()
 	}
 	for _, sql := range []string{"flush tables", "flush privileges, tables", "flush", "flush privileges extra", "begin flush privileges; end", "with c as (flush privileges) select 1"} {
@@ -6749,8 +6696,7 @@ func TestFlushKeywordPreservesIdentifierUses(t *testing.T) {
 		"select * from t for iceberg ref flush",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			stmt.Free()
 		})
 	}
@@ -6766,13 +6712,11 @@ func TestEmptyRadixLiteralDeparseRoundTrip(t *testing.T) {
 		{"select cast((X'') as decimal(6,4))", "X''", tree.P_hexnum},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			text := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString())
 			require.Contains(t, text, tc.quoted)
-			reparsed, err := ParseOne(t.Context(), text, 1)
-			require.NoError(t, err)
+			reparsed := mustParseStatement(t, t.Context(), text)
 			defer reparsed.Free()
 			cast := reparsed.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.CastExpr)
 			num := cast.Expr.(*tree.NumVal)
@@ -6784,8 +6728,7 @@ func TestEmptyRadixLiteralDeparseRoundTrip(t *testing.T) {
 
 func TestDoExpressions(t *testing.T) {
 	sql := "do @counter := 1 + 1, @next := @counter + 1, abs(-2)"
-	stmt, err := ParseOne(t.Context(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, t.Context(), sql)
 	defer stmt.Free()
 
 	do, ok := stmt.(*tree.Do)
@@ -6830,8 +6773,7 @@ func TestUnpivotKeywordPreservesIdentifierUses(t *testing.T) {
 		"select unpivot(1)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), sql)
 			defer stmt.Free()
 			require.IsType(t, &tree.Select{}, stmt)
 		})

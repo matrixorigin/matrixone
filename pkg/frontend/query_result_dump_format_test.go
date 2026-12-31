@@ -22,7 +22,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	parquet "github.com/parquet-go/parquet-go"
 	"github.com/stretchr/testify/assert"
@@ -130,9 +129,8 @@ func readSharedExportFile(t *testing.T, ctx context.Context, path string) []byte
 // unsuffixed and .csv outputs keep the legacy CSV bytes.
 func TestDoDumpQueryResultHonorsFileSuffix(t *testing.T) {
 	ioutil.RunPipelineTest(func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		defer ses.Close()
 		ses.proc.Base.SessionInfo.Account = sysAccountName
 		ses.proc.Base.SessionInfo.Role = moAdminRoleName
@@ -229,9 +227,8 @@ func TestDoDumpQueryResultHonorsFileSuffix(t *testing.T) {
 // next dump.
 func TestDoDumpQueryResultJsonlineRejectsInvalidUTF8(t *testing.T) {
 	ioutil.RunPipelineTest(func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		defer ses.Close()
 		ses.proc.Base.SessionInfo.Account = sysAccountName
 		ses.proc.Base.SessionInfo.Role = moAdminRoleName

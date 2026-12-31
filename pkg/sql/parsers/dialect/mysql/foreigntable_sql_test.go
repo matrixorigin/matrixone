@@ -44,12 +44,10 @@ func TestForeignCreateExternalTable(t *testing.T) {
 	require.Contains(t, formatted, `"config" = '<redacted>'`)
 	require.NotContains(t, formatted, "u:p@tcp")
 	require.Contains(t, formatted, `"query" = 'select 1'`)
-	_, err = ParseOne(ctx, formatted, 1)
-	require.NoError(t, err, formatted)
+	mustParseStatement(t, ctx, formatted)
 
 	// every config value is redacted on re-render, whatever its shape
-	stmtEsql, err := ParseOne(ctx, "create external table t (a int) engine = ESQL with ('config' = '{\"addresses\":[\"http://h\"]}')", 1)
-	require.NoError(t, err)
+	stmtEsql := mustParseStatement(t, ctx, "create external table t (a int) engine = ESQL with ('config' = '{\"addresses\":[\"http://h\"]}')")
 	require.Equal(t, "esql", stmtEsql.(*tree.CreateTable).ForeignParam.Kind)
 	formattedEsql := tree.String(stmtEsql, dialect.MYSQL)
 	require.Contains(t, formattedEsql, "engine = esql with (")
@@ -60,19 +58,15 @@ func TestForeignCreateExternalTable(t *testing.T) {
 		"create external table t (a int) engine = esql",
 		"create external table t (a int) engine sql",
 	} {
-		st, err := ParseOne(ctx, s, 1)
-		require.NoError(t, err, s)
+		st := mustParseStatement(t, ctx, s)
 		require.NotNil(t, st.(*tree.CreateTable).ForeignParam)
 		require.Nil(t, st.(*tree.CreateTable).ForeignParam.Options)
 	}
 
 	// ordinary tables keep ENGINE = SQL as a plain table option, and esql
 	// stays usable as an identifier.
-	stmtPlain, err := ParseOne(ctx, "create table t (a int) engine = sql", 1)
-	require.NoError(t, err)
+	stmtPlain := mustParseStatement(t, ctx, "create table t (a int) engine = sql")
 	require.Nil(t, stmtPlain.(*tree.CreateTable).ForeignParam)
-	_, err = ParseOne(ctx, "create table esql (esql int)", 1)
-	require.NoError(t, err)
-	_, err = ParseOne(ctx, "select esql from t", 1)
-	require.NoError(t, err)
+	mustParseStatement(t, ctx, "create table esql (esql int)")
+	mustParseStatement(t, ctx, "select esql from t")
 }

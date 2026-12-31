@@ -38,8 +38,7 @@ func checkUnaryRows[T, R constraints.Signed | constraints.Float](t *testing.T, n
 		{"all_rows", []bool{false, true, false}},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, name, []types.Type{inputType.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, name, []types.Type{inputType.ToType()})
 			require.Equal(t, resultType, resolved.GetReturnType().Oid)
 			ov, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
 			require.NoError(t, err)
@@ -68,8 +67,7 @@ func checkUnaryRows[T, R constraints.Signed | constraints.Float](t *testing.T, n
 func TestUnaryRegisteredType(t *testing.T) {
 	for _, inputType := range []types.T{types.T_int8, types.T_int16, types.T_int32} {
 		t.Run(inputType.String()+"_widening_plan", func(t *testing.T) {
-			resolved, err := GetFunctionByName(t.Context(), "unary_minus", []types.Type{inputType.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, t.Context(), "unary_minus", []types.Type{inputType.ToType()})
 			targets, needCast := resolved.ShouldDoImplicitTypeCast()
 			require.True(t, needCast)
 			require.Equal(t, []types.Type{types.T_int64.ToType()}, targets)
@@ -99,8 +97,7 @@ func TestUnaryRegisteredType(t *testing.T) {
 	})
 	t.Run("plus_int8", func(t *testing.T) {
 		proc := testutil.NewProcess(t)
-		resolved, err := GetFunctionByName(proc.Ctx, "unary_plus", []types.Type{types.T_int8.ToType()})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, proc.Ctx, "unary_plus", []types.Type{types.T_int8.ToType()})
 		require.Equal(t, types.T_int8, resolved.GetReturnType().Oid)
 		tc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_int8.ToType(), []int8{-128, 0, 127}, []bool{false, true, false})}, NewFunctionTestResult(resolved.GetReturnType(), false, []int8{-128, 0, 127}, []bool{false, true, false}), operatorUnaryPlus[int8])
 		defer tc.Free()
@@ -191,8 +188,7 @@ func TestUnarySignOperandOverload(t *testing.T) {
 	stringTypes := []types.T{types.T_char, types.T_varchar, types.T_text, types.T_blob, types.T_binary, types.T_varbinary}
 	check := func(ctx context.Context, name string, oid types.T, wantOverload int32, wantTarget types.T) {
 		t.Helper()
-		resolved, err := GetFunctionByName(ctx, name, []types.Type{oid.ToType()})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, ctx, name, []types.Type{oid.ToType()})
 		_, overloadID := DecodeOverloadID(resolved.GetEncodedOverloadID())
 		require.Equal(t, wantOverload, overloadID, "%s(%s)", name, oid)
 		targets, needCast := resolved.ShouldDoImplicitTypeCast()

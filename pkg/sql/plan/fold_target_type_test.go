@@ -66,8 +66,7 @@ func TestReplaceFoldExprPreservesCastTargetMetadata(t *testing.T) {
 			require.Equal(t, "cast", cast.GetF().Func.ObjName)
 			targetMarker := cast.GetF().Args[1]
 			require.NotNil(t, targetMarker.GetT())
-			filter, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*planpb.Expr{left, right})
-			require.NoError(t, err)
+			filter := mustBindFunction(t, t.Context(), "=", []*planpb.Expr{left, right})
 			var executors []colexec.ExpressionExecutor
 			t.Cleanup(func() {
 				for _, executor := range executors {
@@ -124,11 +123,10 @@ func TestReplaceFoldExprPreservesCastTargetMetadata(t *testing.T) {
 func TestReplaceFoldExprStillFoldsWholeConstantCast(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	target := types.T_uint64.ToType()
-	cast, err := BindFuncExprImplByPlanExpr(t.Context(), "cast", []*planpb.Expr{
+	cast := mustBindFunction(t, t.Context(), "cast", []*planpb.Expr{
 		makePlan2StringConstExprWithType("7"),
 		{Typ: makePlan2Type(&target), Expr: &planpb.Expr_T{T: &planpb.TargetType{}}},
 	})
-	require.NoError(t, err)
 	var executors []colexec.ExpressionExecutor
 	t.Cleanup(func() {
 		for _, executor := range executors {
@@ -141,8 +139,7 @@ func TestReplaceFoldExprStillFoldsWholeConstantCast(t *testing.T) {
 	require.Empty(t, executors)
 
 	column := planpb.NewColExpr(makePlan2Type(&target), 0, 0, "v")
-	filter, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*planpb.Expr{column, cast})
-	require.NoError(t, err)
+	filter := mustBindFunction(t, t.Context(), "=", []*planpb.Expr{column, cast})
 	canFold, err = ReplaceFoldExpr(proc, filter, &executors)
 	require.NoError(t, err)
 	require.False(t, canFold)

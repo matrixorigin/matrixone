@@ -561,13 +561,25 @@ func (s *refreshableTaskStorage) QueryLatestSQLTaskRun(ctx context.Context, acco
 	return v, err
 }
 
+type sqlTaskStoreOperation uint8
+
+const (
+	sqlTaskMetadata sqlTaskStoreOperation = iota
+	sqlTaskManualAdmission
+	sqlTaskFetch
+)
+
 func (s *refreshableTaskStorage) AcquireSQLTaskRun(ctx context.Context, sqlTask SQLTask, run SQLTaskRun, admission *SQLTaskRunAdmission) (uint64, error) {
+	op := sqlTaskMetadata
+	if run.TriggerType == SQLTaskTriggerManual {
+		op = sqlTaskManualAdmission
+	}
 	var v uint64
-	err := s.withSQLTaskMetadataStore(ctx, func(store TaskStorage) error {
+	err := s.withSQLTaskStore(ctx, func(store TaskStorage) error {
 		var err error
 		v, err = store.AcquireSQLTaskRun(ctx, sqlTask, run, admission)
 		return err
-	})
+	}, op)
 	return v, err
 }
 
@@ -575,23 +587,41 @@ func (s *refreshableTaskStorage) AcquireSQLTaskRun(ctx context.Context, sqlTask 
 // operations. A refresh or Close must not leave a caller waiting indefinitely
 // to acquire the holder lock or to signal another refresh.
 func (s *refreshableTaskStorage) withSQLTaskMetadataStore(ctx context.Context, fn func(TaskStorage) error) error {
-	return s.withSQLTaskStore(ctx, fn, true)
+	return s.withSQLTaskStore(ctx, fn, sqlTaskMetadata)
 }
 
 // Fetch decoding errors and the intentionally short fast-query deadline do
 // not mean the storage endpoint changed. Avoid reconnecting on every bad row.
 func (s *refreshableTaskStorage) withSQLTaskFetchStore(ctx context.Context, fn func(TaskStorage) error) error {
-	return s.withSQLTaskStore(ctx, fn, false)
+	return s.withSQLTaskStore(ctx, fn, sqlTaskFetch)
 }
 
-func (s *refreshableTaskStorage) withSQLTaskStore(ctx context.Context, fn func(TaskStorage) error, refreshAll bool) error {
+func (s *refreshableTaskStorage) withSQLTaskStore(ctx context.Context, fn func(TaskStorage) error, op sqlTaskStoreOperation) error {
+	if !s.mu.TryRLock() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// EXECUTE TASK has a bounded admission context. Wait only for the
+		// lock, never replay a storage call. Scheduled work and fair fetch
+		// must still see contention as busy rather than a storage timeout.
+		if _, bounded := ctx.Deadline(); op != sqlTaskManualAdmission || !bounded {
+			return errSQLTaskStoreBusy
+		}
+		ticker := time.NewTicker(10 * time.Millisecond)
+		for !s.mu.TryRLock() {
+			select {
+			case <-ctx.Done():
+				ticker.Stop()
+				return ctx.Err()
+			case <-ticker.C:
+			}
+		}
+		ticker.Stop()
+	}
+	defer s.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !s.mu.TryRLock() {
-		return errSQLTaskStoreBusy
-	}
-	defer s.mu.RUnlock()
 	if s.mu.closed {
 		return ErrNotReady
 	}
@@ -600,8 +630,8 @@ func (s *refreshableTaskStorage) withSQLTaskStore(ctx context.Context, fn func(T
 		return ErrNotReady
 	}
 	err := fn(s.mu.store)
-	if err != nil && (refreshAll && !expectedSQLTaskMetadataError(err) ||
-		!refreshAll && sqlTaskFetchConnectionError(ctx, err)) {
+	if err != nil && (op != sqlTaskFetch && !expectedSQLTaskMetadataError(err) ||
+		op == sqlTaskFetch && sqlTaskFetchConnectionError(ctx, err)) {
 		s.signalSQLTaskRefreshLocked()
 	}
 	return err

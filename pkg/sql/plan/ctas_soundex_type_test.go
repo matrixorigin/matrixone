@@ -20,21 +20,17 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
 func TestCTASSoundexRetainsDeclaredCapacity(t *testing.T) {
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, `create table t_soundex_ctas as select
+	stmt := mustParseStmt(t, context.Background(), `create table t_soundex_ctas as select
 		soundex(cast(concat(repeat('BC', 32767), 'B') as varchar(65535))) as code_65535,
 		soundex(cast(repeat('BC', 32768) as mediumtext)) as code_65536
-		from nation limit 1`, 1)
-	require.NoError(t, err)
+		from nation limit 1`)
 	defer stmt.Free()
 
-	logicPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 
 	var visible []*planpb.ColDef
 	for _, col := range logicPlan.GetDdl().GetCreateTable().GetTableDef().GetCols() {

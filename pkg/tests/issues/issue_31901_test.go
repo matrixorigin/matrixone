@@ -17,13 +17,13 @@ package issues
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -47,13 +47,10 @@ func TestIssue31901EnumSmallintUnsignedNumericCoercion(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		t.Run("issue_31901_enum_smallint_unsigned", func(t *testing.T) {
@@ -87,29 +84,22 @@ func issue31901EnumSmallintUnsignedCoercion(t *testing.T, conn *sql.Conn) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 
-	_, err := conn.ExecContext(ctx, "create database if not exists "+dbName)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "create database if not exists "+dbName)
 	defer dropIssue31901Database(t, conn, dbName)
-	_, err = conn.ExecContext(ctx, "use "+dbName)
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, "drop table if exists t_enum_u16, t_enum_label")
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx,
-		`create table t_enum_u16 (
+	testutils.RequireExec(t, ctx, conn, "use "+dbName)
+	testutils.RequireExec(t, ctx, conn, "drop table if exists t_enum_u16, t_enum_label")
+	testutils.RequireExec(t, ctx, conn, `create table t_enum_u16 (
 				id int primary key,
 				e enum('a','b','c'),
 				s smallint unsigned
 			)`)
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx,
-		`insert into t_enum_u16 values
+	testutils.RequireExec(t, ctx, conn, `insert into t_enum_u16 values
 				(1, 'b', 2),
 				(2, 'c', 2),
 				(3, 'a', 3),
 				(4, null, 2),
 				(5, 'b', null),
 				(6, null, null)`)
-	require.NoError(t, err)
 
 	// Full projection, both operand orders: uint16-domain comparison and
 	// arithmetic, three-valued NULL preserved for every operator.
@@ -176,17 +166,13 @@ func issue31901EnumSmallintUnsignedCoercion(t *testing.T, conn *sql.Conn) {
 
 	// Label-domain controls: ENUM vs ENUM with a different member order and
 	// ENUM vs varchar compare by label, not by ordinal position.
-	_, err = conn.ExecContext(ctx,
-		`create table t_enum_label (
+	testutils.RequireExec(t, ctx, conn, `create table t_enum_label (
 				id int primary key,
 				e1 enum('a','b','c'),
 				e2 enum('c','b','a'),
 				v varchar(8)
 			)`)
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx,
-		`insert into t_enum_label values (1, 'a', 'a', 'a'), (2, 'b', 'a', 'b')`)
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, `insert into t_enum_label values (1, 'a', 'a', 'a'), (2, 'b', 'a', 'b')`)
 	type labelRow struct {
 		id            int64
 		e1eqE2, e1eqV bool
@@ -211,8 +197,7 @@ func issue31901EnumSmallintUnsignedCoercion(t *testing.T, conn *sql.Conn) {
 	// Real COM_STMT_PREPARE/EXECUTE on the same connection: the table-column
 	// comparison stays inside the prepared statement; parameters only select
 	// ids. Repeated execution includes NULL and ordinary parameters.
-	stmtEq, err := conn.PrepareContext(ctx, `select e = s from t_enum_u16 where id = ?`)
-	require.NoError(t, err)
+	stmtEq := testutils.RequirePrepare(t, ctx, conn, `select e = s from t_enum_u16 where id = ?`)
 	defer stmtEq.Close()
 	var eq1 bool
 	require.NoError(t, stmtEq.QueryRowContext(ctx, 1).Scan(&eq1))
@@ -228,9 +213,7 @@ func issue31901EnumSmallintUnsignedCoercion(t *testing.T, conn *sql.Conn) {
 	require.NoError(t, stmtEq.QueryRowContext(ctx, 1).Scan(&eq1))
 	require.True(t, eq1, "the prepared statement stays reusable")
 
-	stmtAdd, err := conn.PrepareContext(ctx,
-		`select id, e + s from t_enum_u16 where id in (?, ?) order by id`)
-	require.NoError(t, err)
+	stmtAdd := testutils.RequirePrepare(t, ctx, conn, `select id, e + s from t_enum_u16 where id in (?, ?) order by id`)
 	defer stmtAdd.Close()
 	collect := func(a, b any) map[int64]int64 {
 		pRows, err := stmtAdd.QueryContext(ctx, a, b)
@@ -268,8 +251,7 @@ func issue31901EnumSmallintUnsignedCoercion(t *testing.T, conn *sql.Conn) {
 			t.Errorf("restore session sql_mode: %v", err)
 		}
 	}()
-	_, err = conn.ExecContext(ctx, "set session sql_mode = 'STRICT_TRANS_TABLES'")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "set session sql_mode = 'STRICT_TRANS_TABLES'")
 	var effectiveMode string
 	require.NoError(t, conn.QueryRowContext(ctx, `select @@session.sql_mode`).Scan(&effectiveMode))
 	require.Equal(t, "STRICT_TRANS_TABLES", effectiveMode,

@@ -71,8 +71,7 @@ func TestLocalRankWindowProductions(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), testCase.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), testCase.sql)
 			defer stmt.Free()
 
 			fn, ok := firstSelectExpr(t, stmt).(*tree.FuncExpr)
@@ -107,8 +106,7 @@ func TestLocalRankIdentifiersStayUnquoted(t *testing.T) {
 		"create table mrank (cumrank int)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			defer stmt.Free()
 		})
 	}

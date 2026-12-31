@@ -26,10 +26,7 @@ import (
 )
 
 func TestJsonQuotePreparedParameterMetadataDoesNotCastRuntimeValue(t *testing.T) {
-	prepared, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare json_quote_stmt from 'select json_quote(?) as result'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare json_quote_stmt from 'select json_quote(?) as result'")
 	preparePlan := prepared.GetDcl().GetPrepare().GetPlan()
 	quoted := findPlanFunctionExpr(preparePlan, "json_quote")
 	require.NotNil(t, quoted)
@@ -49,8 +46,7 @@ func TestJsonQuotePreparedParameterMetadataDoesNotCastRuntimeValue(t *testing.T)
 }
 
 func TestJsonQuoteStaticNullHasZeroCharacterBound(t *testing.T) {
-	query, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select json_quote(null) as result")
-	require.NoError(t, err)
+	query := mustPlanSQL(t, "select json_quote(null) as result")
 	quoted := findPlanFunctionExpr(query, "json_quote")
 	require.NotNil(t, quoted)
 	require.Equal(t, int32(types.T_varchar), quoted.Typ.Id)

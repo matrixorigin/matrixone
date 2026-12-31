@@ -39,8 +39,7 @@ func TestDivisionWarningSubtreesSurviveConstantFolding(t *testing.T) {
 					literal := func(value int64) *planpb.Expr {
 						return &planpb.Expr{Typ: types.T_int64.ToType().PlanType(), Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: value}}}}
 					}
-					division, err := BindFuncExprImplByPlanExpr(proc.Ctx, "div", []*planpb.Expr{literal(1), literal(denominator)})
-					require.NoError(t, err)
+					division := mustBindFunction(t, proc.Ctx, "div", []*planpb.Expr{literal(1), literal(denominator)})
 					args := []*planpb.Expr{division, literal(7)}
 					if parent != "coalesce" {
 						args = []*planpb.Expr{literal(1), {Typ: division.Typ, Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{division, literal(2)}}}}}

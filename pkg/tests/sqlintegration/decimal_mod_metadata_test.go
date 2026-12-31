@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,23 +30,21 @@ func TestDecimalModMetadata(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		const schema = "decimal_mod_metadata"
-		execSQLRequire(t, ctx, db, "drop database if exists "+schema)
+		testutils.RequireExec(t, ctx, db, "drop database if exists "+schema)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
-		execSQLRequire(t, ctx, db, "create database "+schema)
-		execSQLRequire(t, ctx, db, "create table "+schema+".src(id int, d decimal(10,3), narrow_d decimal(3,2), wide_d decimal(18,3), d38 decimal(38,3), d50 decimal(50,3), i int, b bigint, u bigint unsigned, ms mediumint, mu mediumint unsigned)")
-		execSQLRequire(t, ctx, db, "insert into "+schema+".src values (1,1.234,1.23,1.234,1.234,1.234,2,2,2,2,2),(2,-1.234,-1.23,-1.234,-1.234,-1.234,-2,-2,2,-2,2),(3,null,null,null,null,null,null,null,null,null,null)")
+		testutils.RequireExec(t, ctx, db, "create database "+schema)
+		testutils.RequireExec(t, ctx, db, "create table "+schema+".src(id int, d decimal(10,3), narrow_d decimal(3,2), wide_d decimal(18,3), d38 decimal(38,3), d50 decimal(50,3), i int, b bigint, u bigint unsigned, ms mediumint, mu mediumint unsigned)")
+		testutils.RequireExec(t, ctx, db, "insert into "+schema+".src values (1,1.234,1.23,1.234,1.234,1.234,2,2,2,2,2),(2,-1.234,-1.23,-1.234,-1.234,-1.234,-2,-2,2,-2,2),(3,null,null,null,null,null,null,null,null,null,null)")
 		projection := "MOD(d,i) as by_column, MOD(d,2) as by_literal, d % i as by_percent, " +
 			"MOD(d,CAST(i AS DECIMAL(10,0))) as decimal_control, MOD(wide_d,b) as signed_b, MOD(wide_d,u) as unsigned_b, " +
 			"MOD(b,wide_d) as reversed_b, MOD(u,wide_d) as reversed_u, MOD(d38,b) as control38, MOD(d50,u) as control50, " +
 			"MOD(narrow_d,2) as narrow_literal, CASE WHEN id=1 THEN MOD(d,i) ELSE d END as by_case, COALESCE(MOD(d,i),d) as by_coalesce, MOD(narrow_d,ms) as signed_medium, MOD(narrow_d,mu) as unsigned_medium"
-		execSQLRequire(t, ctx, db, "create table "+schema+".dst as select "+projection+" from "+schema+".src")
-		execSQLRequire(t, ctx, db, "create view "+schema+".v as select "+projection+" from "+schema+".src")
+		testutils.RequireExec(t, ctx, db, "create table "+schema+".dst as select "+projection+" from "+schema+".src")
+		testutils.RequireExec(t, ctx, db, "create view "+schema+".v as select "+projection+" from "+schema+".src")
 		expected := []string{"decimal(10,3)", "decimal(10,3)", "decimal(10,3)", "decimal(10,3)", "decimal(19,3)", "decimal(20,3)", "decimal(19,3)", "decimal(20,3)", "decimal(38,3)", "decimal(50,3)", "decimal(3,2)", "decimal(10,3)", "decimal(10,3)", "decimal(7,2)", "decimal(8,2)"}
 		for _, table := range []string{"dst", "v"} {
 			t.Run(table, func(t *testing.T) {
@@ -117,8 +116,7 @@ func TestDecimalModMetadata(t *testing.T) {
 				require.NoError(t, rows.Err())
 			}()
 		}
-		stmt, err := db.PrepareContext(ctx, "select "+projection+" from "+schema+".src order by id")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, db, "select "+projection+" from "+schema+".src order by id")
 		defer stmt.Close()
 		rows, err := stmt.QueryContext(ctx)
 		require.NoError(t, err)

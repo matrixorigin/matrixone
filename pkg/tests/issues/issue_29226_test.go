@@ -38,8 +38,7 @@ func TestIssue29226VectorScanAcrossCoordinators(t *testing.T) {
 		services := make([]cnservice.Service, len(dbs))
 		addrs := make([]string, 2)
 		for i := range dbs {
-			cn, err := cluster.GetCNService(i)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, cluster, i)
 			service, ok := cn.RawService().(cnservice.Service)
 			require.True(t, ok)
 			services[i] = service
@@ -58,18 +57,17 @@ func TestIssue29226VectorScanAcrossCoordinators(t *testing.T) {
 			}, 20*time.Second, 100*time.Millisecond, "both CNs must be discoverable")
 			cfg := cn.GetServiceConfig()
 			require.NotEmpty(t, addrs[i])
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cfg.CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cfg.CN.Frontend.Port))
 			defer db.Close()
 			db.SetMaxOpenConns(1)
 			dbs[i] = db
 		}
 		name := strings.ToLower(testutils.GetDatabaseName(t))
-		execSQLRequire(t, ctx, dbs[0], "create database `"+name+"`")
+		testutils.RequireExec(t, ctx, dbs[0], "create database `"+name+"`")
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			execSQLRequire(t, cleanup, dbs[0], "drop database if exists `"+name+"`")
+			testutils.RequireExec(t, cleanup, dbs[0], "drop database if exists `"+name+"`")
 		}()
 		for _, db := range dbs {
 			for _, statement := range []string{
@@ -77,7 +75,7 @@ func TestIssue29226VectorScanAcrossCoordinators(t *testing.T) {
 				"set ivf_preload_entries=0", "set probe_limit=1",
 				"set session optimizer_hints='execType=2'",
 			} {
-				execSQLRequire(t, ctx, db, statement)
+				testutils.RequireExec(t, ctx, db, statement)
 			}
 		}
 		for _, statement := range []string{
@@ -85,16 +83,16 @@ func TestIssue29226VectorScanAcrossCoordinators(t *testing.T) {
 			"insert into docs values (1,'[1,0]'),(2,'[2,0]'),(3,'[3,0]'),(4,'[4,0]')",
 			"create index idx using ivfflat on docs(v) lists=1 op_type 'vector_l2_ops'",
 		} {
-			execSQLRequire(t, ctx, dbs[0], statement)
+			testutils.RequireExec(t, ctx, dbs[0], statement)
 		}
 		var entries string
 		require.NoError(t, dbs[0].QueryRowContext(ctx, `select distinct i.index_table_name
 			from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id=t.rel_id
 			where t.reldatabase=? and t.relname='docs' and i.name='idx' and i.algo_table_type='entries'`, name).Scan(&entries))
 		flush := "select mo_ctl('dn','flush','" + name + "." + entries + "')"
-		execSQLRequire(t, ctx, dbs[0], flush)
-		execSQLRequire(t, ctx, dbs[0], "insert into docs values (5,'[5,0]')")
-		execSQLRequire(t, ctx, dbs[0], flush)
+		testutils.RequireExec(t, ctx, dbs[0], flush)
+		testutils.RequireExec(t, ctx, dbs[0], "insert into docs values (5,'[5,0]')")
+		testutils.RequireExec(t, ctx, dbs[0], flush)
 		var count float64
 		var objects int64
 		require.NoError(t, dbs[0].QueryRowContext(ctx, fmt.Sprintf(
@@ -102,7 +100,7 @@ func TestIssue29226VectorScanAcrossCoordinators(t *testing.T) {
 		require.Equal(t, float64(5), count)
 		require.GreaterOrEqual(t, objects, int64(2))
 		// Keep committed in-memory data alongside the explicitly flushed objects.
-		execSQLRequire(t, ctx, dbs[0], "insert into docs values (6,'[6,0]')")
+		testutils.RequireExec(t, ctx, dbs[0], "insert into docs values (6,'[6,0]')")
 		query := "select id from docs order by l2_distance(v,'[0,0]') limit 10"
 		for _, ingress := range []int{0, 1, 0} {
 			db := dbs[ingress]
@@ -129,8 +127,7 @@ func TestIssue29226VectorScanAcrossCoordinators(t *testing.T) {
 				for _, statement := range []string{
 					"insert into docs values (7,'[7,0]')", "update docs set v='[8,0]' where id=1", "delete from docs where id=2",
 				} {
-					_, err := tx.ExecContext(ctx, statement)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, tx, statement)
 				}
 				rows, err := tx.QueryContext(ctx, query)
 				require.NoError(t, err)

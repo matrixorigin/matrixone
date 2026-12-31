@@ -26,6 +26,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,34 +38,25 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		defer db.Close()
-		_, err = db.ExecContext(ctx, "drop database if exists issue_27294_numeric_db")
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "create database issue_27294_numeric_db")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "drop database if exists issue_27294_numeric_db")
+		testutils.RequireExec(t, ctx, db, "create database issue_27294_numeric_db")
 		defer func() {
 			_, _ = db.ExecContext(context.Background(), "drop database if exists issue_27294_numeric_db")
 		}()
-		_, err = db.ExecContext(ctx, "use issue_27294_numeric_db")
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "drop table if exists issue_27294_numeric_src")
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "create table issue_27294_numeric_src (v bigint)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "use issue_27294_numeric_db")
+		testutils.RequireExec(t, ctx, db, "drop table if exists issue_27294_numeric_src")
+		testutils.RequireExec(t, ctx, db, "create table issue_27294_numeric_src (v bigint)")
 		defer func() {
 			_, _ = db.ExecContext(context.Background(), "drop table if exists issue_27294_numeric_src")
 		}()
-		_, err = db.ExecContext(ctx, "insert into issue_27294_numeric_src values (-9007199254740993)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "insert into issue_27294_numeric_src values (-9007199254740993)")
 
-		sleep, err := db.PrepareContext(ctx, "select sleep(?)")
-		require.NoError(t, err)
+		sleep := testutils.RequirePrepare(t, ctx, db, "select sleep(?)")
 		defer sleep.Close()
 		// Reuse one server-side statement across integer, fractional, and textual
 		// bindings.  The cached plan must keep the deferred DOUBLE domain for every
@@ -75,8 +67,7 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 			require.Zero(t, result)
 		}
 
-		abs, err := db.PrepareContext(ctx, "select abs(?)")
-		require.NoError(t, err)
+		abs := testutils.RequirePrepare(t, ctx, db, "select abs(?)")
 		defer abs.Close()
 		for _, test := range []struct {
 			value any
@@ -123,8 +114,7 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 								if value != nil {
 									assignment = "'" + value.(string) + "'"
 								}
-								_, err = conn.ExecContext(ctx, "set @projected_numeric="+assignment)
-								require.NoError(t, err)
+								testutils.RequireExec(t, ctx, conn, "set @projected_numeric="+assignment)
 								err = conn.QueryRowContext(ctx, "execute projected_numeric using @projected_numeric").Scan(&got)
 							}
 							require.NoError(t, err, "binding %d", i)
@@ -144,8 +134,7 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 			}
 		})
 
-		wide, err := db.PrepareContext(ctx, "select abs(?)")
-		require.NoError(t, err)
+		wide := testutils.RequirePrepare(t, ctx, db, "select abs(?)")
 		defer wide.Close()
 		wideRows, err := wide.QueryContext(ctx, int64(-9007199254740993))
 		require.NoError(t, err)
@@ -167,16 +156,14 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 		require.NoError(t, wide.QueryRowContext(ctx, "-9007199254740993").Scan(&exactText))
 		require.Equal(t, "9007199254740993", exactText)
 
-		nestedArithmetic, err := db.PrepareContext(ctx, "select abs(? + 0)")
-		require.NoError(t, err)
+		nestedArithmetic := testutils.RequirePrepare(t, ctx, db, "select abs(? + 0)")
 		defer nestedArithmetic.Close()
 		var nestedArithmeticResult int64
 		require.NoError(t, nestedArithmetic.QueryRowContext(
 			ctx, int64(-9007199254740993)).Scan(&nestedArithmeticResult))
 		require.Equal(t, int64(9007199254740993), nestedArithmeticResult)
 
-		multiMarker, err := db.PrepareContext(ctx, "select abs(? + ?)")
-		require.NoError(t, err)
+		multiMarker := testutils.RequirePrepare(t, ctx, db, "select abs(? + ?)")
 		defer multiMarker.Close()
 		multiMarkerRows, err := multiMarker.QueryContext(
 			ctx, int64(-9007199254740993), int64(0))
@@ -227,8 +214,7 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 			"select abs((select ?) + (select ?))",
 		} {
 			func() {
-				stmt, err := db.PrepareContext(ctx, query)
-				require.NoError(t, err, query)
+				stmt := testutils.RequirePrepare(t, ctx, db, query)
 				defer func() {
 					require.NoError(t, stmt.Close())
 				}()
@@ -239,33 +225,28 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 			}()
 		}
 
-		nestedControlFlow, err := db.PrepareContext(ctx, "select abs(if(1, ?, 0))")
-		require.NoError(t, err)
+		nestedControlFlow := testutils.RequirePrepare(t, ctx, db, "select abs(if(1, ?, 0))")
 		defer nestedControlFlow.Close()
 		var nestedControlFlowResult int64
 		require.NoError(t, nestedControlFlow.QueryRowContext(
 			ctx, int64(-9007199254740993)).Scan(&nestedControlFlowResult))
 		require.Equal(t, int64(9007199254740993), nestedControlFlowResult)
 
-		nestedCase, err := db.PrepareContext(ctx, "select abs(case when 1 then ? else 0 end)")
-		require.NoError(t, err)
+		nestedCase := testutils.RequirePrepare(t, ctx, db, "select abs(case when 1 then ? else 0 end)")
 		defer nestedCase.Close()
 		var nestedCaseResult int64
 		require.NoError(t, nestedCase.QueryRowContext(
 			ctx, int64(-9007199254740993)).Scan(&nestedCaseResult))
 		require.Equal(t, int64(9007199254740993), nestedCaseResult)
 
-		conditionOnlyCase, err := db.PrepareContext(ctx,
-			"select abs(case when ? then v else v end) from issue_27294_numeric_src")
-		require.NoError(t, err)
+		conditionOnlyCase := testutils.RequirePrepare(t, ctx, db, "select abs(case when ? then v else v end) from issue_27294_numeric_src")
 		defer conditionOnlyCase.Close()
 		var conditionOnlyCaseResult int64
 		require.NoError(t, conditionOnlyCase.QueryRowContext(ctx, true).Scan(&conditionOnlyCaseResult))
 		require.Equal(t, int64(9007199254740993), conditionOnlyCaseResult,
 			"a control-flow-only parameter must not coerce BIGINT value branches to DOUBLE")
 
-		unsigned, err := db.PrepareContext(ctx, "select abs(?)")
-		require.NoError(t, err)
+		unsigned := testutils.RequirePrepare(t, ctx, db, "select abs(?)")
 		defer unsigned.Close()
 		unsignedRows, err := unsigned.QueryContext(ctx, uint64(9007199254740993))
 		require.NoError(t, err)
@@ -285,15 +266,13 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 		require.NoError(t, unsigned.QueryRowContext(ctx, uint64(math.MaxUint64)).Scan(&maxUnsignedResult))
 		require.Equal(t, uint64(math.MaxUint64), maxUnsignedResult)
 
-		minInt, err := db.PrepareContext(ctx, "select abs(?)")
-		require.NoError(t, err)
+		minInt := testutils.RequirePrepare(t, ctx, db, "select abs(?)")
 		defer minInt.Close()
 		var minIntResult int64
 		require.Error(t, minInt.QueryRowContext(ctx, int64(math.MinInt64)).Scan(&minIntResult),
 			"ABS(MININT64) must retain the native integer overflow contract")
 
-		decimal, err := db.PrepareContext(ctx, "select abs(?)")
-		require.NoError(t, err)
+		decimal := testutils.RequirePrepare(t, ctx, db, "select abs(?)")
 		defer decimal.Close()
 		const decimalValue = "12345678901234567890123456789012345.6789"
 		decimalRows, err := decimal.QueryContext(ctx, decimalValue)
@@ -311,23 +290,19 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 		}()
 		require.Equal(t, decimalValue, decimalResult)
 
-		subquery, err := db.PrepareContext(ctx, "select abs((select ?))")
-		require.NoError(t, err)
+		subquery := testutils.RequirePrepare(t, ctx, db, "select abs((select ?))")
 		defer subquery.Close()
 		var subqueryResult float64
 		require.NoError(t, subquery.QueryRowContext(ctx, float64(-1.5)).Scan(&subqueryResult))
 		require.Equal(t, 1.5, subqueryResult)
 
-		sleepSubquery, err := db.PrepareContext(ctx, "select sleep((select ?))")
-		require.NoError(t, err)
+		sleepSubquery := testutils.RequirePrepare(t, ctx, db, "select sleep((select ?))")
 		defer sleepSubquery.Close()
 		var sleepSubqueryResult int
 		require.NoError(t, sleepSubquery.QueryRowContext(ctx, float64(0.01)).Scan(&sleepSubqueryResult))
 		require.Zero(t, sleepSubqueryResult)
 
-		nestedExact, err := db.PrepareContext(ctx,
-			"select abs((select ? from issue_27294_numeric_src limit 1))")
-		require.NoError(t, err)
+		nestedExact := testutils.RequirePrepare(t, ctx, db, "select abs((select ? from issue_27294_numeric_src limit 1))")
 		defer nestedExact.Close()
 		var nestedExactResult int64
 		require.NoError(t, nestedExact.QueryRowContext(ctx, int64(-9007199254740993)).Scan(&nestedExactResult))
@@ -347,8 +322,7 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 			}
 		}()
 
-		cacheIsolation, err := db.PrepareContext(ctx, "select abs(?), ?, ? + 0")
-		require.NoError(t, err)
+		cacheIsolation := testutils.RequirePrepare(t, ctx, db, "select abs(?), ?, ? + 0")
 		defer cacheIsolation.Close()
 		assertCacheIsolation := func(
 			absValue, directValue, nestedValue,
@@ -369,9 +343,7 @@ func TestIssue27294PreparedNumericOverloads(t *testing.T) {
 		// under a DECIMAL256 cast. At v30 two values with identical metadata share
 		// the runtime cache key, so the inner literal must retain its ParamRef too.
 		serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion30)
-		decimalCacheIsolation, err := db.PrepareContext(ctx,
-			"select abs(?), cast(? as decimal(65,4))")
-		require.NoError(t, err)
+		decimalCacheIsolation := testutils.RequirePrepare(t, ctx, db, "select abs(?), cast(? as decimal(65,4))")
 		defer decimalCacheIsolation.Close()
 		assertDecimalCacheIsolation := func(absValue int64, decimalValue string, wantAbs int64) {
 			t.Helper()

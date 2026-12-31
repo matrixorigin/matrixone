@@ -222,4 +222,57 @@ select l.id, r.id from mixed_left l left join mixed_right r
  on l.k = r.k and case when l.label = 'edit' then r.label else l.label end = r.target
  order by l.id, r.id;
 
+-- Issue #36514: COALESCE applies to a matched NULL, never to an absent scalar row.
+create table lookup_ref (id int primary key, b int);
+insert into lookup_ref values (1,5),(2,0),(3,null);
+create table batches (id int primary key, tag int);
+insert into batches select p.id, 0 from parent_t p
+where (select coalesce(b,0) from lookup_ref where id=p.id limit 1) is null;
+insert into batches select p.id, 1 from parent_t p
+where (select coalesce(b,0) from lookup_ref where id=p.id limit 1) is not null;
+select id, tag from batches order by id;
+
+-- OFFSET removes even the unique matches.
+truncate table batches;
+insert into batches select p.id, 0 from parent_t p
+where (select coalesce(b,0) from lookup_ref where id=p.id limit 1 offset 1) is null;
+insert into batches select p.id, 1 from parent_t p
+where (select coalesce(b,0) from lookup_ref where id=p.id limit 1 offset 1) is not null;
+select id, tag from batches order by id;
+
+-- Both CASE branches can return every id once while assigning the wrong tag.
+truncate table batches;
+insert into batches select p.id, 0 from parent_t p
+where case when (select coalesce(b,0) from lookup_ref where id=p.id limit 1)=0 then 1 else 0 end=1;
+insert into batches select p.id, 1 from parent_t p
+where case when (select coalesce(b,0) from lookup_ref where id=p.id limit 1)=0 then 1 else 0 end=0;
+select id, tag from batches order by id;
+
+-- LIMIT 0 removes matches too. No inner expression should run on the missing row.
+select p.id, (select coalesce(b, abs(-9223372036854775808)) from lookup_ref where id=p.id limit 0) as v
+from parent_t p order by p.id;
+update batches p set tag=(select coalesce(b,9) from lookup_ref where id=p.id limit 0);
+select id, tag from batches order by id;
+truncate table batches;
+insert into batches select p.id,
+       (select distinct b is null from lookup_ref where id=p.id limit 0)
+from parent_t p;
+select id, tag from batches order by id;
+
+-- Issue #36569: an unmatched key must not evaluate COSH(1000).
+create table scalar_outer (id int primary key);
+insert into scalar_outer values (1),(2);
+create table scalar_inner (id int primary key, b double);
+insert into scalar_inner values (1,0),(3,1000);
+select s.id from scalar_outer s
+where (select cosh(b) from scalar_inner r where r.id=s.id limit 1)=1;
+select s.id from scalar_outer s
+where case when (select cosh(b) from scalar_inner r where r.id=s.id limit 1)=1
+           then 1 else 0 end=1;
+select s.id, (select cosh(b) from scalar_inner r where r.id=s.id limit 1) as v
+from scalar_outer s order by s.id;
+delete from scalar_inner where id=3;
+select s.id from scalar_outer s
+where (select cosh(b) from scalar_inner r where r.id=s.id limit 1)=1;
+
 drop database correlated_limit;

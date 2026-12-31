@@ -275,6 +275,27 @@ func TestPrepareSelectsTopologyStableS3AffectedRowsOwner(t *testing.T) {
 		op.Free(proc, false, nil)
 	})
 
+	t.Run("single partitioned UPDATE transfers changed rows exactly once", func(t *testing.T) {
+		changed := 0
+		raw := &MultiUpdate{Action: UpdateWriteS3, MultiUpdateCtx: []*MultiUpdateCtx{{
+			ObjRef: objRef, TableDef: tableDef, ChangedRowsCol: &changed,
+		}}}
+		op := NewPartitionMultiUpdate(raw).(*PartitionMultiUpdate)
+		defer op.Free(proc, false, nil)
+		require.NoError(t, op.Prepare(proc))
+		raw.addAffectedRowsFunc(2)
+		require.Zero(t, op.GetAffectedRows())
+		control := op.getFlushableS3Writer()
+		require.NotNil(t, control)
+		require.NoError(t, control.flushTailAndWriteToOutput(
+			proc, process.NewAnalyzer(0, false, false, "partition-update-changed-rows")))
+		require.Equal(t, 1, control.outputBat.RowCount())
+		require.Equal(t, uint8(actionAffectedRows),
+			vector.MustFixedColWithTypeCheck[uint8](control.outputBat.Vecs[0])[0])
+		require.EqualValues(t, 2, vector.MustFixedColWithTypeCheck[uint64](control.outputBat.Vecs[2])[0])
+		require.Nil(t, op.getFlushableS3Writer())
+	})
+
 	t.Run("failed partition attempt discards pending control state", func(t *testing.T) {
 		raw := newODKUWriter()
 		op := NewPartitionMultiUpdate(raw).(*PartitionMultiUpdate)

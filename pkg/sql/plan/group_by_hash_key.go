@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // CompactPhysicalGroupKeys preserves visible output slots and appends only
@@ -93,6 +94,21 @@ func CompactPhysicalGroupKeys(visible, physical []*pbplan.Expr) ([]*pbplan.Expr,
 	}
 	// Executors and spill reload require an ascending subset of retained slots.
 	return groups, hashKeys, nil
+}
+
+// Only a direct, built-in IS NOT NULL row predicate proves a scan key
+// non-NULL. A block filter alone cannot guarantee this for individual rows.
+func scanRejectsNullKey(scan *pbplan.Node, key *pbplan.ColRef) bool {
+	if key == nil {
+		return false
+	}
+	for _, filter := range scan.FilterList {
+		fn := filter.GetF()
+		if IsBuiltinFunction(fn, function.ISNOTNULL) && len(fn.Args) == 1 && exprIsCol(fn.Args[0], key.RelPos, key.ColPos) {
+			return true
+		}
+	}
+	return false
 }
 
 // determineGroupByHashKeys records a minimal physical equality key for each

@@ -81,13 +81,11 @@ func TestBinaryPrefixOperatorSyntax(t *testing.T) {
 	}
 	for _, test := range okCases {
 		t.Run(test.input, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.input, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.input)
 			t.Cleanup(stmt.Free)
 			formatted := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString())
 			require.Equal(t, test.want, formatted)
-			roundTrip, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err)
+			roundTrip := mustParseStatement(t, context.Background(), formatted)
 			t.Cleanup(roundTrip.Free)
 			require.Equal(t, formatted,
 				tree.StringWithOpts(roundTrip, dialect.MYSQL, tree.WithSingleQuoteString()))
@@ -117,8 +115,7 @@ func TestBinaryPrefixOperatorSyntax(t *testing.T) {
 // zero-row scalar subquery into one that returns rows.
 func TestBinaryPrefixPreservesSubqueryClauses(t *testing.T) {
 	extract := func(t *testing.T, sql string) tree.SelectStatement {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		t.Cleanup(stmt.Free)
 		sel, ok := stmt.(*tree.Select)
 		require.True(t, ok)

@@ -17,7 +17,6 @@ package issues
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"testing"
 	"time"
 
@@ -30,10 +29,8 @@ import (
 
 func TestSelectDivisionByZeroWarnings(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		conn, err := db.Conn(ctx)
@@ -43,8 +40,7 @@ func TestSelectDivisionByZeroWarnings(t *testing.T) {
 		exec := func(query string) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		query := func(query string) [][]string {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

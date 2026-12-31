@@ -16,28 +16,26 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIssue26012MultiKeyEnumOrder(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		dbConn, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		dbConn := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer dbConn.Close()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		execSQLRequire(t, ctx, dbConn, "set role moadmin")
+		testutils.RequireExec(t, ctx, dbConn, "set role moadmin")
 
 		const db = "issue_26012"
 		for _, stmt := range []string{
@@ -46,7 +44,7 @@ func TestIssue26012MultiKeyEnumOrder(t *testing.T) {
 			"create table " + db + ".t (id int primary key, e enum('low','medium','high'))",
 			"insert into " + db + ".t values (1, 'low'), (2, 'high'), (3, null)",
 		} {
-			execSQLRequire(t, ctx, dbConn, stmt)
+			testutils.RequireExec(t, ctx, dbConn, stmt)
 		}
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)

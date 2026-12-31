@@ -267,6 +267,11 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 	if err := validateReturningSyntax(builder, stmt); err != nil {
 		return nil, err
 	}
+	// These DML plans do not route a named partition subset. Do not
+	// silently plan a write against every partition of the table.
+	if !stmt.Overwrite && len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "INSERT with explicit PARTITION selection")
+	}
 	builder.returningRequested = stmt.HasReturning()
 
 	rootId, err := builder.bindInsert(stmt, bindCtx)
@@ -348,6 +353,9 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 }
 
 func bindAndOptimizeReplaceQuery(ctx CompilerContext, stmt *tree.Replace, isPrepareStmt bool, skipStats bool) (*Plan, error) {
+	if len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "REPLACE with explicit PARTITION selection")
+	}
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementBuildInsertHistogram.Observe(time.Since(start).Seconds())
@@ -391,62 +399,6 @@ func bindAndOptimizeReplaceQuery(ctx CompilerContext, stmt *tree.Replace, isPrep
 	// without such indexes. Fixes issue #25000.
 	if err = builder.finishIrregularIndexMaintenance(query, bindCtx); err != nil {
 		return nil, err
-	}
-
-	// Generate DetectSqls for self-referencing FK constraint checks.
-	tblInfo, err := getDmlTableInfo(ctx, tree.TableExprs{stmt.Table}, nil, nil, "replace")
-	if err != nil {
-		return nil, err
-	}
-	// FK checks/actions are all disabled when foreign_key_checks is off, the
-	// same way MySQL skips foreign-key enforcement. Gate every FK SQL below
-	// (self-referencing checks, the RESTRICT pre-check, and the non-self
-	// parent-side actions) under one guard so the behavior is consistent.
-	fkChecksEnabled, err := IsForeignKeyChecksEnabled(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(tblInfo.tableDefs) == 1 &&
-		(len(tblInfo.tableDefs[0].Fkeys) > 0 || len(tblInfo.tableDefs[0].RefChildTbls) > 0) {
-		// The presence or absence of DetectSqls depends on the session's
-		// foreign_key_checks value. Keep the plan FK-sensitive even when the
-		// variable is currently off, otherwise a cached plan built without the
-		// checks could survive after they are enabled.
-		query.HasForeignKeyAction = true
-	}
-	if fkChecksEnabled && len(tblInfo.tableDefs) == 1 {
-		if len(tblInfo.tableDefs[0].RefChildTbls) > 0 {
-			// Parent-side actions are part of the modern REPLACE plan. Keep a
-			// marker solely for the optimistic-transaction fail-closed guard.
-			query.DetectSqls = append(query.DetectSqls, "REPLACE_PARENT_PLAN:")
-		}
-		sqls, err := genSqlsForCheckFKSelfRefer(
-			ctx.GetContext(),
-			tblInfo.objRef[0].SchemaName,
-			tblInfo.tableDefs[0].Name,
-			tblInfo.tableDefs[0].Cols,
-			tblInfo.tableDefs[0].Fkeys,
-		)
-		if err != nil {
-			return nil, err
-		}
-		query.DetectSqls = append(query.DetectSqls, sqls...)
-
-		// Generate pre-check SQLs for parent→child safety (RESTRICT).
-		preCheckSqls, err := genPreCheckSqlsForReplaceFKSelfRefer(
-			ctx.GetContext(),
-			tblInfo.objRef[0].SchemaName,
-			tblInfo.tableDefs[0].Name,
-			tblInfo.tableDefs[0].Cols,
-			tblInfo.tableDefs[0].Fkeys,
-			stmt,
-		)
-		if err != nil {
-			return nil, err
-		}
-		for _, sql := range preCheckSqls {
-			query.DetectSqls = append(query.DetectSqls, "REPLACE_PARENT_CHK:"+sql)
-		}
 	}
 
 	return &Plan{
@@ -525,6 +477,9 @@ func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepar
 	}
 	if err := validateReturningSyntax(builder, stmt); err != nil {
 		return nil, err
+	}
+	if len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "DELETE with explicit PARTITION selection")
 	}
 	builder.returningRequested = stmt.HasReturning()
 

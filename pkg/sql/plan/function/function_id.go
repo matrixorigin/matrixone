@@ -1006,8 +1006,11 @@ const (
 	STATEMENT_DIGEST_TEXT = 665
 	STATEMENT_DIGEST      = 666
 
+	// Match 4.2-dev JSON_SEARCH. IDs 667 and 668 are reserved there.
+	JSON_SEARCH = 669
+
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 667
+	FUNCTION_END_NUMBER = 670
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1350,6 +1353,7 @@ var functionIdRegister = map[string]int32{
 	"json_storage_size":              JSON_STORAGE_SIZE,
 	"json_agg_to_double":             JSON_AGG_TO_DOUBLE,
 	"json_storage_free":              JSON_STORAGE_FREE,
+	"json_search":                    JSON_SEARCH,
 	"json_depth":                     JSON_DEPTH,
 	"vector_matmul":                  VECTOR_MATMUL,
 	"json_contains":                  JSON_CONTAINS,

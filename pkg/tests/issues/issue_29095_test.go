@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,11 +33,9 @@ func TestIssue29095RewriteMetadataVisibility(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		open := func(user string) *sql.DB {
-			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 			db.SetMaxOpenConns(1)
 			return db
 		}
@@ -47,13 +46,13 @@ func TestIssue29095RewriteMetadataVisibility(t *testing.T) {
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
 			defer stop()
-			execSQLRequire(t, cleanup, admin, fmt.Sprintf("set global lower_case_table_names=%d", oldMode))
+			testutils.RequireExec(t, cleanup, admin, fmt.Sprintf("set global lower_case_table_names=%d", oldMode))
 		}()
 		for _, mode := range []int{0, 1, 2} {
 			t.Run(fmt.Sprintf("mode%d", mode), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				defer cancel()
-				execSQLRequire(t, ctx, admin, fmt.Sprintf("set global lower_case_table_names=%d", mode))
+				testutils.RequireExec(t, ctx, admin, fmt.Sprintf("set global lower_case_table_names=%d", mode))
 				owner := open("dump")
 				defer owner.Close()
 				const database = "DbCase29095"
@@ -68,7 +67,7 @@ func TestIssue29095RewriteMetadataVisibility(t *testing.T) {
 					if mode == 2 {
 						// DROP's internal catalog lookup currently normalizes names.
 						// Clean preserved-case objects in mode0 through a fresh session.
-						execSQLRequire(t, cleanup, owner, "set global lower_case_table_names=0")
+						testutils.RequireExec(t, cleanup, owner, "set global lower_case_table_names=0")
 						cleanupOwner = open("dump")
 						defer cleanupOwner.Close()
 					}
@@ -79,7 +78,7 @@ func TestIssue29095RewriteMetadataVisibility(t *testing.T) {
 						"drop database if exists " + database,
 						"drop database if exists " + callerDatabase,
 					} {
-						execSQLRequire(t, cleanup, cleanupOwner, statement)
+						testutils.RequireExec(t, cleanup, cleanupOwner, statement)
 					}
 					var n int
 					require.NoError(t, cleanupOwner.QueryRowContext(cleanup, "select count(*) from mo_catalog.mo_user where user_name='"+user+"'").Scan(&n))
@@ -103,7 +102,7 @@ func TestIssue29095RewriteMetadataVisibility(t *testing.T) {
 					"grant select on table " + callerDatabase + ".Controlled to " + role,
 					"grant select on table " + database + ".PublicControl to " + role,
 				} {
-					execSQLRequire(t, ctx, owner, statement)
+					testutils.RequireExec(t, ctx, owner, statement)
 				}
 				if mode == 1 {
 					for _, statement := range []string{
@@ -112,7 +111,7 @@ func TestIssue29095RewriteMetadataVisibility(t *testing.T) {
 						"alter table " + database + ".Historical add column secret int",
 						"grant select on table " + database + ".Historical to " + role,
 					} {
-						execSQLRequire(t, ctx, owner, statement)
+						testutils.RequireExec(t, ctx, owner, statement)
 					}
 				}
 				if mode == 2 {
@@ -169,18 +168,18 @@ func TestIssue29095RewriteMetadataVisibility(t *testing.T) {
 					t.Run(scenario.name, func(t *testing.T) {
 						ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 						defer cancel()
-						execSQLRequire(t, ctx, owner, "alter role "+role+" add rule \""+scenario.rule+"\" on table "+database+"."+scenario.table)
+						testutils.RequireExec(t, ctx, owner, "alter role "+role+" add rule \""+scenario.rule+"\" on table "+database+"."+scenario.table)
 						defer func() {
 							cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 							defer stop()
-							execSQLRequire(t, cleanup, owner, "alter role "+role+" drop rule on table "+database+"."+scenario.table)
+							testutils.RequireExec(t, cleanup, owner, "alter role "+role+" drop rule on table "+database+"."+scenario.table)
 						}()
 						restricted := open(user)
 						defer restricted.Close()
-						execSQLRequire(t, ctx, restricted, "set enable_remap_hint=1")
+						testutils.RequireExec(t, ctx, restricted, "set enable_remap_hint=1")
 						// Unqualified rewrite sources bind in this caller database;
 						// explicit sources must retain the target's identity under USE.
-						execSQLRequire(t, ctx, restricted, "use "+callerDatabase)
+						testutils.RequireExec(t, ctx, restricted, "use "+callerDatabase)
 						var activeMode int
 						require.NoError(t, restricted.QueryRowContext(ctx, "select @@lower_case_table_names").Scan(&activeMode))
 						require.Equal(t, mode, activeMode)

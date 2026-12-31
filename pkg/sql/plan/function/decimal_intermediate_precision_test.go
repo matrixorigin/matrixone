@@ -40,8 +40,7 @@ func TestDecimalIntermediatePrecision(t *testing.T) {
 		{"narrow decimal64 square", "*", types.New(types.T_decimal64, 17, 0), types.New(types.T_decimal64, 17, 0), types.New(types.T_decimal128, 34, 0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), tc.op, []types.Type{tc.left, tc.right})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), tc.op, []types.Type{tc.left, tc.right})
 			require.Equal(t, tc.want, resolved.retType)
 		})
 	}
@@ -57,24 +56,19 @@ func TestDecimalLegacyCoefficientDomain(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	legacy, err := GetFunctionByName(ctx, "+", []types.Type{types.New(types.T_time, 0, 0), types.T_int64.ToType()})
-	require.NoError(t, err)
+	legacy := mustResolveFunction(t, ctx, "+", []types.Type{types.New(types.T_time, 0, 0), types.T_int64.ToType()})
 	require.Equal(t, types.New(types.T_decimal128, 20, 0), legacy.retType)
-	square, err := GetFunctionByName(ctx, "*", []types.Type{types.New(types.T_decimal64, 18, 0), types.New(types.T_decimal64, 18, 0)})
-	require.NoError(t, err)
+	square := mustResolveFunction(t, ctx, "*", []types.Type{types.New(types.T_decimal64, 18, 0), types.New(types.T_decimal64, 18, 0)})
 	require.Equal(t, types.New(types.T_decimal128, 38, 0), square.retType)
-	product, err := GetFunctionByName(ctx, "*", []types.Type{square.retType, types.New(types.T_decimal64, 1, 0)})
-	require.NoError(t, err)
+	product := mustResolveFunction(t, ctx, "*", []types.Type{square.retType, types.New(types.T_decimal64, 1, 0)})
 	require.Equal(t, types.New(types.T_decimal256, 40, 0), product.retType)
 }
 
 func TestDecimalRevenueIntermediateStays128(t *testing.T) {
 	ctx := context.Background()
 	price := types.New(types.T_decimal64, 15, 2)
-	discount, err := GetFunctionByName(ctx, "-", []types.Type{types.T_int64.ToType(), price})
-	require.NoError(t, err)
-	revenue, err := GetFunctionByName(ctx, "*", []types.Type{price, discount.retType})
-	require.NoError(t, err)
+	discount := mustResolveFunction(t, ctx, "-", []types.Type{types.T_int64.ToType(), price})
+	revenue := mustResolveFunction(t, ctx, "*", []types.Type{price, discount.retType})
 	require.Equal(t, types.New(types.T_decimal128, 37, 4), revenue.retType)
 	for _, arg := range revenue.targetTypes {
 		require.NotEqual(t, types.T_decimal256, arg.Oid)
@@ -91,8 +85,7 @@ func TestDecimalMultiplyRetainsBIGINTCastDomain(t *testing.T) {
 			inputs[0], inputs[1] = inputs[1], inputs[0]
 			want[0], want[1] = want[1], want[0]
 		}
-		resolved, err := GetFunctionByName(context.Background(), "*", inputs)
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), "*", inputs)
 		require.Equal(t, want, resolved.targetTypes)
 		require.Equal(t, types.New(types.T_decimal128, 34, 2), resolved.retType)
 	}
@@ -120,8 +113,7 @@ func TestDecimalMixedCarrierMultiplyKeepsCheckedRoute(t *testing.T) {
 				if reverse {
 					args[0], args[1] = args[1], args[0]
 				}
-				resolved, err := GetFunctionByName(t.Context(), "*", args)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, t.Context(), "*", args)
 				require.Equal(t, types.New(types.T_decimal128, 38, 2*scale), resolved.retType)
 				wantCasts := []types.Type{types.New(types.T_decimal128, 20, scale), types.New(types.T_decimal128, 38, scale)}
 				if reverse {
@@ -136,16 +128,14 @@ func TestDecimalMixedCarrierMultiplyKeepsCheckedRoute(t *testing.T) {
 		{types.New(types.T_decimal128, 21, 0), types.New(types.T_decimal64, 18, 0)},
 		{types.New(types.T_decimal128, 20, 0), types.New(types.T_decimal128, 19, 0)},
 	} {
-		resolved, err := GetFunctionByName(t.Context(), "*", args)
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, t.Context(), "*", args)
 		require.Equal(t, types.T_decimal256, resolved.retType.Oid)
 	}
 }
 
 func TestDecimal128CarrierEnvelopeBoundsFollowingMultiply(t *testing.T) {
 	for _, width := range []int32{0, 38} {
-		resolved, err := GetFunctionByName(t.Context(), "*", []types.Type{types.New(types.T_decimal128, width, 0), types.New(types.T_decimal64, 17, 0)})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, t.Context(), "*", []types.Type{types.New(types.T_decimal128, width, 0), types.New(types.T_decimal64, 17, 0)})
 		require.Equal(t, types.New(types.T_decimal256, 56, 0), resolved.retType)
 	}
 }

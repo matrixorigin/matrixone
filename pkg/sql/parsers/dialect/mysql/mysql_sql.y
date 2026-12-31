@@ -968,7 +968,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <joinTableExpr>  join_table
 %type <expr> tolerance_opt
 %type <applyTableExpr> apply_table
-%type <tableExpr> into_table_name table_function table_factor table_reference escaped_table_reference table_references
+%type <tableExpr> into_table_name table_function table_factor outer_join_rhs table_reference escaped_table_reference table_references
 %type <direction> asc_desc_opt
 %type <nullsPosition> nulls_first_last_opt
 %type <order> order
@@ -982,7 +982,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <insertColumns> insert_column_list
 %type <insertPartition> insert_partition_clause_opt
 %type <partitionValues> insert_partition_value_list
-%type <joinCond> join_condition join_condition_opt
+%type <joinCond> join_condition join_condition_opt outer_join_condition
 %type <selectLockInfo> select_lock_opt
 %type <upgrade_target> target
 %type <analyzeTableEntries> analyze_table_list
@@ -1140,7 +1140,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 //%type <resourceOption> conn_option
 %type <updateExpr> update_value
 %type <updateExprs> update_list on_duplicate_key_update on_duplicate_key_update_opt
-%type <completionType> completion_type
+%type <completionType> completion_type completion_options
 %type <str> password_opt
 %type <boolVal> grant_option_opt grant_role_option_opt enforce enforce_opt generated_column_type_opt
 
@@ -1288,6 +1288,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // Once an alias or table-factor suffix is complete, ASOF can only be reduced
 // as the native join modifier.
 %left ASOF
+%nonassoc FULL
 // Named window clause. Keep new tokens at the end of the token declarations
 // so regenerating the parser does not renumber every existing token.
 %token <str> WINDOW
@@ -3651,16 +3652,19 @@ commit_stmt:
     }
 
 completion_type:
+    completion_options
+|   WORK completion_options
     {
-        $$ = tree.COMPLETION_TYPE_NO_CHAIN
+        $$ = $2
     }
-|    WORK
+
+completion_options:
     {
-        $$ = tree.COMPLETION_TYPE_NO_CHAIN
+        $$ = 0
     }
 |   AND CHAIN NO RELEASE
     {
-        $$ = tree.COMPLETION_TYPE_CHAIN
+        $$ = tree.COMPLETION_TYPE_CHAIN | tree.COMPLETION_TYPE_NO_RELEASE
     }
 |   AND CHAIN
     {
@@ -3668,7 +3672,7 @@ completion_type:
     }
 |   AND NO CHAIN RELEASE
     {
-        $$ = tree.COMPLETION_TYPE_RELEASE
+        $$ = tree.COMPLETION_TYPE_NO_CHAIN | tree.COMPLETION_TYPE_RELEASE
     }
 |   RELEASE
     {
@@ -3676,7 +3680,7 @@ completion_type:
     }
 |   AND NO CHAIN NO RELEASE
     {
-        $$ = tree.COMPLETION_TYPE_NO_CHAIN
+        $$ = tree.COMPLETION_TYPE_NO_CHAIN | tree.COMPLETION_TYPE_NO_RELEASE
     }
 |   AND NO CHAIN
     {
@@ -3684,7 +3688,7 @@ completion_type:
     }
 |   NO RELEASE
     {
-        $$ = tree.COMPLETION_TYPE_NO_CHAIN
+        $$ = tree.COMPLETION_TYPE_NO_RELEASE
     }
 
 begin_stmt:
@@ -3741,6 +3745,12 @@ use_stmt:
             secondaryRoleType,
             role,
         )
+    }
+|   USE ACCOUNT account_name
+    {
+        use := tree.NewUse(yylex.(*Lexer).GetDbOrTblNameCStr(""), false, 0, nil)
+        use.Account = $3
+        $$ = use
     }
 |   USE ROLE role_spec
     {
@@ -8682,19 +8692,10 @@ join_table:
             Cond: $4,
         }
     }
-|   table_reference outer_join table_factor join_condition_opt
-	{
-		if $4 == nil {
-			yylex.Error("outer join requires ON/USING clause")
-			goto ret1
-		}
-		$$ = &tree.JoinTableExpr{
-			Left: $1,
-			JoinType: $2,
-			Right: $3,
-			Cond: $4,
-		}
-	}
+|   table_reference outer_join outer_join_rhs outer_join_condition
+    {
+        $$ = tree.NewJoinTableExpr($2, $1, $3, $4)
+    }
 |   table_reference natural_join table_factor
     {
         $$ = &tree.JoinTableExpr{
@@ -8749,6 +8750,10 @@ apply_type:
 
 natural_join:
     NATURAL JOIN
+    {
+        $$ = tree.JOIN_TYPE_NATURAL
+    }
+|   NATURAL INNER JOIN
     {
         $$ = tree.JOIN_TYPE_NATURAL
     }
@@ -8888,6 +8893,24 @@ inner_join:
 |   CENTROIDX optype_opt JOIN
     {
         $$ = tree.JOIN_TYPE_CENTROIDX + ":" + $2
+    }
+
+// Before the first ON/USING, each additional outer join belongs to the right subtree.
+outer_join_rhs:
+    table_factor %prec EMPTY
+|   table_factor outer_join outer_join_rhs outer_join_condition
+    {
+        $$ = tree.NewJoinTableExpr($2, $1, $3, $4)
+    }
+
+outer_join_condition:
+    join_condition_opt
+    {
+        if $1 == nil {
+            yylex.Error("outer join requires ON/USING clause")
+            goto ret1
+        }
+        $$ = $1
     }
 
 join_condition_opt:
@@ -15048,7 +15071,29 @@ function_call_window:
     }
 
 sample_function_expr:
-    SAMPLE '(' '*' ',' INTEGRAL ROWS ')'
+    generic_function_name '(' expression_list ',' INTEGRAL ROWS ')'
+    {
+        value, ok := signedIntegral(yylex, $5)
+        if !ok { goto ret1 }
+        val, err := tree.NewOrderedRowsExpr($1, value, false, $3)
+        if err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = val
+    }
+|   generic_function_name '(' '*' ',' INTEGRAL ROWS ')'
+    {
+        value, ok := signedIntegral(yylex, $5)
+        if !ok { goto ret1 }
+        val, err := tree.NewOrderedRowsExpr($1, value, true, nil)
+        if err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = val
+    }
+|   SAMPLE '(' '*' ',' INTEGRAL ROWS ')'
     {
 	value, ok := signedIntegral(yylex, $5)
 	if !ok { goto ret1 }

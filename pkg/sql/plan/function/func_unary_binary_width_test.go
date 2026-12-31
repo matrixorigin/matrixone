@@ -43,8 +43,7 @@ func TestBinaryRegistrationUsesRestorableSourceBoundedTypes(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			fn, err := GetFunctionByName(context.Background(), "binary", []types.Type{test.source})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, context.Background(), "binary", []types.Type{test.source})
 			require.Equal(t, EncodeOverloadID(BINARY, 1), fn.GetEncodedOverloadID())
 			if test.source.Oid.IsMySQLString() {
 				_, needCast := fn.ShouldDoImplicitTypeCast()

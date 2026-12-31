@@ -62,8 +62,7 @@ func TestInsertRowAliasASTAndFormat(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		ast, err := ParseOne(context.Background(), tt.sql, 1)
-		require.NoError(t, err, tt.sql)
+		ast := mustParseStatement(t, context.Background(), tt.sql)
 		insertStmt, ok := ast.(*tree.Insert)
 		require.True(t, ok, tt.sql)
 		require.NotNil(t, insertStmt.RowAlias, tt.sql)
@@ -72,8 +71,7 @@ func TestInsertRowAliasASTAndFormat(t *testing.T) {
 		formatted := tree.String(ast, dialect.MYSQL)
 		require.Equal(t, tt.formatted, formatted, tt.sql)
 
-		roundTripped, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		roundTripped := mustParseStatement(t, context.Background(), formatted)
 		reparsed := roundTripped.(*tree.Insert)
 		require.Equal(t, insertStmt.RowAlias, reparsed.RowAlias)
 		require.Equal(t, formatted, tree.String(reparsed, dialect.MYSQL))
@@ -106,9 +104,8 @@ func TestInsertRowAliasInsideSQLPrepare(t *testing.T) {
 	require.Equal(t, tree.Identifier("n"), insertStmt.RowAlias.Alias)
 	require.Equal(t, tree.IdentifierList{"x", "y"}, insertStmt.RowAlias.Cols)
 
-	stmt, err = ParseOne(context.Background(),
-		"prepare s from insert into t(a, g) values (?, default) as n(x, y) on duplicate key update a = n.x + ?", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.Background(),
+		"prepare s from insert into t(a, g) values (?, default) as n(x, y) on duplicate key update a = n.x + ?")
 	prepared, ok = stmt.(*tree.PrepareStmt)
 	require.True(t, ok)
 	insertStmt, ok = prepared.Stmt.(*tree.Insert)
@@ -122,7 +119,6 @@ func TestInsertRowAliasSubqueryAndExpressionFormsParse(t *testing.T) {
 		"insert into t values (1, 6, 0) as n on duplicate key update b = case when n.a > 5 then n.a else null end",
 		"insert into t values (1, 5, 0) as n(x, y, z) on duplicate key update b = (select n.y + s.y from s as s where s.x = n.x)",
 	} {
-		_, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		mustParseStatement(t, context.Background(), sql)
 	}
 }

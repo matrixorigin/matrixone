@@ -404,7 +404,7 @@ func (dm *Int64DirectMap) forEachKey(fn func(hashes, values []uint64)) {
 	n := 0
 	flush := func() {
 		if n > 0 {
-			hashInt64Keys(keys[:n], hashes[:n])
+			Int64Hashes(keys[:n], hashes[:n])
 			fn(hashes[:n], values[:n])
 			n = 0
 		}

@@ -36,8 +36,7 @@ func TestCreatePropertyGraphSyntax(t *testing.T) {
 	      DESTINATION KEY (manager_id) REFERENCES people (id)
 	      LABEL reports_to NO PROPERTIES
 	  )`
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	defer stmt.Free()
 	g, ok := stmt.(*tree.CreatePropertyGraph)
 	require.True(t, ok, "%T", stmt)
@@ -66,8 +65,7 @@ func TestCreatePropertyGraphSyntax(t *testing.T) {
 
 	formatted := tree.String(g, dialect.MYSQL)
 	require.True(t, strings.HasPrefix(formatted, "create property graph if not exists db1.org_graph vertex tables ("), formatted)
-	again, err := ParseOne(context.Background(), formatted, 1)
-	require.NoError(t, err, formatted)
+	again := mustParseStatement(t, context.Background(), formatted)
 	defer again.Free()
 	require.Equal(t, formatted, tree.String(again, dialect.MYSQL))
 }
@@ -85,8 +83,7 @@ func TestPropertyGraphStatementSyntax(t *testing.T) {
 		"revoke select on property graph g from r1":  "revoke select on property graph g from r1",
 		"create property graph g vertex tables (t as v key (id) label l properties (a))": "create property graph g vertex tables (t as v key (id) label l properties (a))",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		require.Equal(t, want, tree.String(stmt, dialect.MYSQL), sql)
 		stmt.Free()
 	}
@@ -111,8 +108,7 @@ func TestGraphKeywordsRemainIdentifiers(t *testing.T) {
 		"select * from generate_series(1, 3) as source",
 		"show columns from property",
 	} {
-		stmt, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		stmt := mustParseStatement(t, context.Background(), sql)
 		stmt.Free()
 	}
 }
@@ -152,8 +148,7 @@ func TestGraphKeywordsKeepBareIdentifierPositions(t *testing.T) {
 	for _, w := range []string{"graph", "property", "vertex", "edge", "label", "source", "destination"} {
 		for _, tpl := range templates {
 			sql := strings.ReplaceAll(tpl, "{w}", w)
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			stmt.Free()
 		}
 	}

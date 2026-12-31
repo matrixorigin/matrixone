@@ -50,8 +50,7 @@ func TestCTASTableOptionsBeforeAsSelectParsePreserveAndRoundtrip(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), tc.sql, 1)
-			require.NoError(t, err, tc.sql)
+			stmt := mustParseStatement(t, context.Background(), tc.sql)
 			create, ok := stmt.(*tree.CreateTable)
 			require.True(t, ok, tc.sql)
 			require.True(t, create.IsAsSelect, tc.sql)
@@ -76,8 +75,7 @@ func TestCTASTableOptionsBeforeAsSelectParsePreserveAndRoundtrip(t *testing.T) {
 			// The replay must keep options before AS SELECT so it parses again,
 			// and the reparsed statement must preserve the key CTAS fields.
 			formatted := tree.String(create, dialect.MYSQL)
-			reStmt, err := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, err, formatted)
+			reStmt := mustParseStatement(t, context.Background(), formatted)
 			reCreate, ok := reStmt.(*tree.CreateTable)
 			require.True(t, ok, formatted)
 			require.True(t, reCreate.IsAsSelect, formatted)

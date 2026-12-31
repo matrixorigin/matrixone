@@ -146,13 +146,12 @@ func requireSharedCTEGroupingFlags(t *testing.T, logicPlan *Plan, expected [][]b
 }
 
 func TestCTELazyBindingDeclarationScope(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	t.Run("unused invalid body is not bound", func(t *testing.T) {
-		_, err := runOneStmt(mock, t, `
+		mustPlan(t, mock, `
 			with bad as (select missing_column from nation)
 			select 1`)
-		require.NoError(t, err)
 	})
 
 	t.Run("referenced invalid body is bound", func(t *testing.T) {
@@ -170,28 +169,26 @@ func TestCTELazyBindingDeclarationScope(t *testing.T) {
 	})
 
 	t.Run("body can correlate to an outer query block", func(t *testing.T) {
-		_, err := runOneStmt(mock, t, `
+		mustPlan(t, mock, `
 			select (
 				with qn as (select t2.a * t1.a as a from cte_test.t1),
 				     qn2 as (select 3 * a as b from qn)
 				select * from qn2 limit 1
 			)
 			from bvt_test2.t2`)
-		require.NoError(t, err)
 	})
 }
 
 func TestCTELazyBindingRollupSingleExpansion(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	useLegacyGroupingSetPlan(t, mock)
-	logicPlan, err := runOneStmt(mock, t, `
+	logicPlan := mustPlan(t, mock, `
 		with totals as (
 			select n_regionkey, count(*) as n
 			from nation
 			group by n_regionkey with rollup
 		)
 		select * from totals`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -199,11 +196,11 @@ func TestCTELazyBindingRollupSingleExpansion(t *testing.T) {
 }
 
 func TestCTELazyBindingRepeatedGroupingSets(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	useLegacyGroupingSetPlan(t, mock)
 
 	t.Run("rollup keeps both variants for each reference", func(t *testing.T) {
-		logicPlan, err := runOneStmt(mock, t, `
+		logicPlan := mustPlan(t, mock, `
 			with totals as (
 				select n_regionkey, count(*) as n
 				from nation
@@ -211,12 +208,11 @@ func TestCTELazyBindingRepeatedGroupingSets(t *testing.T) {
 			)
 			select *
 			from totals a join totals b on a.n_regionkey = b.n_regionkey`)
-		require.NoError(t, err)
 		requireSharedCTEGroupingFlags(t, logicPlan, [][]bool{{true}, {false}})
 	})
 
 	t.Run("cube keeps all variants for each reference", func(t *testing.T) {
-		logicPlan, err := runOneStmt(mock, t, `
+		logicPlan := mustPlan(t, mock, `
 			with totals as (
 				select count(*) as n
 				from nation
@@ -224,7 +220,6 @@ func TestCTELazyBindingRepeatedGroupingSets(t *testing.T) {
 			)
 			select *
 			from totals a join totals b on a.n = b.n`)
-		require.NoError(t, err)
 		requireSharedCTEGroupingFlags(t, logicPlan, [][]bool{
 			{false, false},
 			{true, false},
@@ -235,7 +230,7 @@ func TestCTELazyBindingRepeatedGroupingSets(t *testing.T) {
 }
 
 func TestCTELazyBindingVisibilityGuards(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	t.Run("forward reference stays rejected", func(t *testing.T) {
 		_, err := runOneStmt(mock, t, `
@@ -265,27 +260,22 @@ func TestCTELazyBindingVisibilityGuards(t *testing.T) {
 	})
 
 	t.Run("recursive reference stays accepted", func(t *testing.T) {
-		_, err := runOneStmt(mock, t, `
+		mustPlan(t, mock, `
 			with recursive c as (
 				select a from cte_test.t1
 				union all
 				select a + 1 from c where a < 3
 			)
 			select * from c`)
-		require.NoError(t, err)
 	})
 }
 
 func TestRecursiveCTEQueryBlockReferenceScope(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "exists subquery cannot add a recursive source",
-			sql: `
+	for _, test := range []namedSQL{
+		{"exists subquery cannot add a recursive source",
+			`
 				with recursive r(n) as (
 					select 1
 					union all
@@ -294,11 +284,9 @@ func TestRecursiveCTEQueryBlockReferenceScope(t *testing.T) {
 					where exists (select 1 from r nested)
 					  and n < 3
 				)
-				select * from r`,
-		},
-		{
-			name: "scalar subquery cannot add a recursive source",
-			sql: `
+				select * from r`},
+		{"scalar subquery cannot add a recursive source",
+			`
 				with recursive r(n) as (
 					select 1
 					union all
@@ -310,11 +298,9 @@ func TestRecursiveCTEQueryBlockReferenceScope(t *testing.T) {
 					from r
 					where n < 3
 				)
-				select * from r`,
-		},
-		{
-			name: "nested recursive cte cannot add an outer recursive source",
-			sql: `
+				select * from r`},
+		{"nested recursive cte cannot add an outer recursive source",
+			`
 				with recursive r(n) as (
 					select 1
 					union all
@@ -331,8 +317,7 @@ func TestRecursiveCTEQueryBlockReferenceScope(t *testing.T) {
 						select 1 from x
 					  )
 				)
-				select * from r`,
-		},
+				select * from r`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := runOneStmt(mock, t, test.sql)
@@ -394,8 +379,7 @@ func TestRecursiveCTEQueryBlockReferenceScope(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, test.sql)
 
 			recursiveScans := 0
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -409,13 +393,12 @@ func TestRecursiveCTEQueryBlockReferenceScope(t *testing.T) {
 }
 
 func TestCTELazyBindingKeepsRootContextOwnership(t *testing.T) {
-	ctx := &cteViewTrackingContext{CompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+	ctx := &cteViewTrackingContext{CompilerContext: newTestCompiler(t, false)}
 	mock := &cteViewTrackingOptimizer{ctx: ctx}
 
-	_, err := runOneStmt(mock, t, `
+	mustPlan(t, mock, `
 	with qn as (select * from cte_test.v2)
 		select * from qn`)
-	require.NoError(t, err)
 	require.Len(t, ctx.views, 1)
 	databaseName, viewName, snapshot, err := ParseViewDependencyKey(ctx.views[0])
 	require.NoError(t, err)
@@ -425,8 +408,8 @@ func TestCTELazyBindingKeepsRootContextOwnership(t *testing.T) {
 }
 
 func TestCTEMultiReferenceReusesExpensiveProducer(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with q15_revenue0 as (
 			select l_suppkey as supplier_no,
 			       sum(l_extendedprice * (1 - l_discount)) as total_revenue
@@ -440,7 +423,6 @@ func TestCTEMultiReferenceReusesExpensiveProducer(t *testing.T) {
 		where s_suppkey = supplier_no
 		  and total_revenue = (select max(total_revenue) from q15_revenue0)
 		order by s_suppkey`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -507,8 +489,8 @@ func TestCTEMultiReferenceReusesExpensiveProducer(t *testing.T) {
 }
 
 func TestCTEReuseKeepsIndependentNestedHashBuildRequirements(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with expensive_keys as (
 			select l_suppkey as k, sum(l_extendedprice) as total
 			from lineitem
@@ -541,7 +523,6 @@ func TestCTEReuseKeepsIndependentNestedHashBuildRequirements(t *testing.T) {
 			having sum(ps_availqty * ps_supplycost) > (select v from avg_value)
 		) channels
 		group by rollup(channel)`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -584,7 +565,7 @@ func TestCTEReuseHonorsPostOptimizerSQLSelectLimit(t *testing.T) {
 		{name: "prepared dynamic", limit: ^uint64(0), prepare: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			ctx := mock.CurrentContext()
 			resolver := func(name string, _, _ bool) (interface{}, error) {
 				if name == SQLSelectLimitVariable {
@@ -609,8 +590,8 @@ func TestCTEReuseHonorsPostOptimizerSQLSelectLimit(t *testing.T) {
 }
 
 func TestCTEMultiReferenceReusesProducerContainingCTE(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with base_rows as (
 			select l_suppkey, l_extendedprice from lineitem
 		), supplier_totals as (
@@ -620,7 +601,6 @@ func TestCTEMultiReferenceReusesProducerContainingCTE(t *testing.T) {
 		select a.l_suppkey, a.total, b.total
 		from supplier_totals a join supplier_totals b
 			on a.l_suppkey = b.l_suppkey`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -658,8 +638,8 @@ func TestCTEMultiReferenceMergesLocalConsumerPredicates(t *testing.T) {
 		"a.o_custkey = 1 and b.o_custkey = 1",
 	} {
 		t.Run(routing, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			logicPlan, err := runOneStmt(mock, t, `
+			mock := newTestOptimizer(t)
+			logicPlan := mustPlan(t, mock, `
 		with customer_totals as (
 			select o_custkey, max(c_name) as customer_name,
 			       sum(o_totalprice) as total
@@ -673,7 +653,6 @@ func TestCTEMultiReferenceMergesLocalConsumerPredicates(t *testing.T) {
 		  and a.total > 0
 		order by a.o_custkey
 		limit 100`)
-			require.NoError(t, err)
 
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
@@ -698,8 +677,8 @@ func TestCTEMultiReferenceMergesLocalConsumerPredicates(t *testing.T) {
 }
 
 func TestCTEMultiReferenceReusesHashSemiBuildConsumers(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with expensive_keys as (
 			select l_suppkey, sum(l_extendedprice) as total
 			from lineitem group by l_suppkey
@@ -709,7 +688,6 @@ func TestCTEMultiReferenceReusesHashSemiBuildConsumers(t *testing.T) {
 		union all
 		select c_custkey from customer
 		where c_custkey in (select l_suppkey from expensive_keys)`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -744,8 +722,8 @@ func TestCTEMultiReferenceReusesHashSemiBuildConsumers(t *testing.T) {
 }
 
 func TestCTEMultiReferenceReusesBelowBlockingAggregateLimit(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with expensive_keys as (
 			select l_suppkey, sum(l_extendedprice) as total
 			from lineitem group by l_suppkey
@@ -757,7 +735,6 @@ func TestCTEMultiReferenceReusesBelowBlockingAggregateLimit(t *testing.T) {
 			select c_acctbal as x from customer
 			where c_custkey in (select l_suppkey from expensive_keys)
 		) u limit 100`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -774,15 +751,14 @@ func TestCTEMultiReferenceReusesBoundedScalarUnionLimit(t *testing.T) {
 				for i := range consumers {
 					consumers[i] = fmt.Sprintf("select %d as metric, mx, mn from totals", i)
 				}
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
-				logicPlan, err := runOneStmt(mock, t, fmt.Sprintf(`
+				mock := newTestOptimizer(t)
+				logicPlan := mustPlan(t, mock, fmt.Sprintf(`
 					with grouped as (
 						select l_suppkey, sum(l_extendedprice) as total
 						from lineitem group by l_suppkey
 					), totals as (select max(total) as mx, min(total) as mn from grouped)
 					select row_number() over () as rn, u.* from (%s) u limit %d`,
 					strings.Join(consumers, " union all "), limit))
-				require.NoError(t, err)
 				query := logicPlan.GetQuery()
 				wantScans := branches
 				if limit >= branches {
@@ -808,9 +784,8 @@ func TestCTEMultiReferencePrunesUnusedVariableWidthPayload(t *testing.T) {
 		{"union-all-variable-width", "l_comment", "select l_suppkey from (select a.l_suppkey,a.payload from c a join c b on a.l_suppkey=b.l_suppkey union all select 0,cast(NULL as varchar(44))) u"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			logicPlan, err := runOneStmt(mock, t, "with c as (select l_suppkey, max("+tc.payload+") as payload from lineitem group by l_suppkey) "+tc.consumer)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustPlan(t, mock, "with c as (select l_suppkey, max("+tc.payload+") as payload from lineitem group by l_suppkey) "+tc.consumer)
 			query := logicPlan.GetQuery()
 			require.Equal(t, 2, countReachableNodeType(query, planpb.Node_SINK_SCAN))
 			require.Equal(t, 1, countReachableNodeType(query, planpb.Node_SINK))
@@ -841,8 +816,8 @@ func TestCTEMultiReferencePrunesUnusedVariableWidthPayload(t *testing.T) {
 }
 
 func TestCTEMultiReferenceUnionRetainsDemandedPayload(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_suppkey, max(l_comment) as payload
 			from lineitem group by l_suppkey
@@ -852,7 +827,6 @@ func TestCTEMultiReferenceUnionRetainsDemandedPayload(t *testing.T) {
 			union all select l_suppkey,payload from c
 		) u
 		union all select length(payload) from c`)
-	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	require.Equal(t, 3, countReachableNodeType(query, planpb.Node_SINK_SCAN))
 	require.Equal(t, 1, countReachableNodeType(query, planpb.Node_SINK))
@@ -877,8 +851,8 @@ func TestCTEMultiReferenceUnionRetainsDemandedPayload(t *testing.T) {
 }
 
 func TestCTEMultiReferenceRejectsExpandedUnsafeOutputEvaluation(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_suppkey as k,
 			       cast(max(l_comment) as bigint) as risky,
@@ -888,7 +862,6 @@ func TestCTEMultiReferenceRejectsExpandedUnsafeOutputEvaluation(t *testing.T) {
 		select sum(risky) from c where k = 1
 		union all
 		select sum(length(payload)) from c where k = 2`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -897,8 +870,8 @@ func TestCTEMultiReferenceRejectsExpandedUnsafeOutputEvaluation(t *testing.T) {
 }
 
 func TestCTEMultiReferenceRejectsExpandedUnsafeOutputRowDomain(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_suppkey as k, l_orderkey as x,
 			       cast(max(l_comment) as bigint) as risky,
@@ -910,7 +883,6 @@ func TestCTEMultiReferenceRejectsExpandedUnsafeOutputRowDomain(t *testing.T) {
 		union all
 		select sum(risky), max(length(payload))
 		from c where k = 2`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -919,8 +891,8 @@ func TestCTEMultiReferenceRejectsExpandedUnsafeOutputRowDomain(t *testing.T) {
 }
 
 func TestCTEMultiReferenceRejectsHiddenDerivedTablePredicate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_suppkey as k, l_orderkey as x,
 			       cast(max(l_comment) as bigint) as risky
@@ -929,7 +901,6 @@ func TestCTEMultiReferenceRejectsHiddenDerivedTablePredicate(t *testing.T) {
 		select sum(risky) from (select * from c) d where k = 1 and x = 1
 		union all
 		select sum(risky) from (select * from c) e where k = 2 and x = 1`)
-	require.NoError(t, err)
 
 	require.Equal(t, 0,
 		countReachableNodeType(logicPlan.GetQuery(), planpb.Node_SINK_SCAN),
@@ -937,8 +908,8 @@ func TestCTEMultiReferenceRejectsHiddenDerivedTablePredicate(t *testing.T) {
 }
 
 func TestCTEMultiReferenceRejectsExpandedFallibleProducerPredicate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_orderkey as k
 			from lineitem where cast(l_comment as bigint) > 0
@@ -946,7 +917,6 @@ func TestCTEMultiReferenceRejectsExpandedFallibleProducerPredicate(t *testing.T)
 		(select count(*) from (select * from c) d where k = 1)
 		union all
 		(select k from c limit 0)`)
-	require.NoError(t, err)
 
 	require.Equal(t, 0,
 		countReachableNodeType(logicPlan.GetQuery(), planpb.Node_SINK_SCAN),
@@ -954,8 +924,8 @@ func TestCTEMultiReferenceRejectsExpandedFallibleProducerPredicate(t *testing.T)
 }
 
 func TestCTEMultiReferenceRejectsExpandedFallibleHaving(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_suppkey as k from lineitem group by l_suppkey
 			having cast(max(l_comment) as bigint) > 0
@@ -963,7 +933,6 @@ func TestCTEMultiReferenceRejectsExpandedFallibleHaving(t *testing.T) {
 		(select count(*) from c where k = 1)
 		union all
 		(select k from c limit 0)`)
-	require.NoError(t, err)
 
 	require.Equal(t, 0,
 		countReachableNodeType(logicPlan.GetQuery(), planpb.Node_SINK_SCAN),
@@ -971,8 +940,8 @@ func TestCTEMultiReferenceRejectsExpandedFallibleHaving(t *testing.T) {
 }
 
 func TestCTEMultiReferenceRejectsExpandedFallibleGroupingKey(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_suppkey as k from lineitem
 			group by l_suppkey, cast(l_comment as bigint)
@@ -980,7 +949,6 @@ func TestCTEMultiReferenceRejectsExpandedFallibleGroupingKey(t *testing.T) {
 		(select count(*) from c where k = 1)
 		union all
 		(select k from c limit 0)`)
-	require.NoError(t, err)
 
 	require.Equal(t, 0,
 		countReachableNodeType(logicPlan.GetQuery(), planpb.Node_SINK_SCAN),
@@ -988,8 +956,8 @@ func TestCTEMultiReferenceRejectsExpandedFallibleGroupingKey(t *testing.T) {
 }
 
 func TestCTEMultiReferenceRejectsOmittedFallibleConsumerPredicate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_suppkey as k, l_shipmode as x,
 			       cast(max(l_comment) as bigint) as risky,
@@ -1001,7 +969,6 @@ func TestCTEMultiReferenceRejectsOmittedFallibleConsumerPredicate(t *testing.T) 
 		union all
 		select sum(risky), max(length(payload))
 		from c where k = 2`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -1010,8 +977,8 @@ func TestCTEMultiReferenceRejectsOmittedFallibleConsumerPredicate(t *testing.T) 
 }
 
 func TestCTEMultiReferenceRejectsFallibleOutputBeforeConsumerJoin(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_shipmode as region, l_suppkey as k,
 			       cast(max(l_comment) as bigint) as risky,
@@ -1025,7 +992,6 @@ func TestCTEMultiReferenceRejectsFallibleOutputBeforeConsumerJoin(t *testing.T) 
 		select sum(c.risky), max(length(c.payload))
 		from c join supplier d2 on c.k = d2.s_suppkey
 		where c.region = 'SHIP'`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -1034,8 +1000,8 @@ func TestCTEMultiReferenceRejectsFallibleOutputBeforeConsumerJoin(t *testing.T) 
 }
 
 func TestCTEMultiReferenceRejectsProjectedFallibleDomainAboveHashBuild(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_shipmode as region, l_suppkey as k,
 			       cast(max(l_comment) as bigint) as risky
@@ -1050,7 +1016,6 @@ func TestCTEMultiReferenceRejectsProjectedFallibleDomainAboveHashBuild(t *testin
 			select c.region as projected_region, c.risky
 			from c join supplier s2 on c.k = s2.s_suppkey
 		) p where p.projected_region = 'SHIP'`)
-	require.NoError(t, err)
 
 	require.Equal(t, 0,
 		countReachableNodeType(logicPlan.GetQuery(), planpb.Node_SINK_SCAN),
@@ -1058,8 +1023,8 @@ func TestCTEMultiReferenceRejectsProjectedFallibleDomainAboveHashBuild(t *testin
 }
 
 func TestCTEMultiReferenceRejectsFallibleOutputBeforeConsumerTopN(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_shipmode as region, l_suppkey as k,
 			       cast(max(l_comment) as bigint) as risky,
@@ -1075,7 +1040,6 @@ func TestCTEMultiReferenceRejectsFallibleOutputBeforeConsumerTopN(t *testing.T) 
 			select risky, payload from c
 			where region = 'SHIP' order by k limit 1
 		) b`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -1084,8 +1048,8 @@ func TestCTEMultiReferenceRejectsFallibleOutputBeforeConsumerTopN(t *testing.T) 
 }
 
 func TestCTEMultiReferenceRejectsOmittedTagFreeConsumerPredicate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_suppkey as region,
 			       cast(max(l_comment) as bigint) as risky,
@@ -1097,7 +1061,6 @@ func TestCTEMultiReferenceRejectsOmittedTagFreeConsumerPredicate(t *testing.T) {
 		union all
 		select coalesce(sum(risky), 0), coalesce(max(length(payload)), 0)
 		from c where region = 2 and rand() < 0`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -1106,8 +1069,8 @@ func TestCTEMultiReferenceRejectsOmittedTagFreeConsumerPredicate(t *testing.T) {
 }
 
 func TestCTEMultiReferenceReusesRobustPredicateFreeSpillProducer(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_suppkey, max(l_comment) as comment
 			from lineitem group by l_suppkey
@@ -1115,7 +1078,6 @@ func TestCTEMultiReferenceReusesRobustPredicateFreeSpillProducer(t *testing.T) {
 		select a.l_suppkey, a.comment
 		from c a join c b on a.l_suppkey = b.l_suppkey
 		join c d on a.l_suppkey = d.l_suppkey`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.Equal(t, 3, countReachableNodeType(query, planpb.Node_SINK_SCAN))
@@ -1132,11 +1094,11 @@ func TestCTEMultiReferenceReusesRobustPredicateFreeSpillProducer(t *testing.T) {
 }
 
 func TestCTEReuseRollbackHintKeepsConsumersInline(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	setPlanTestGlobalVariable(t, mock.CurrentContext().GetProcess().GetService(), "optimizer_hints", "sharedComputation=1")
 
-	logicPlan, err := runOneStmt(mock, t, `
+	logicPlan := mustPlan(t, mock, `
 		with c as (
 			select l_suppkey, max(l_comment) as comment
 			from lineitem group by l_suppkey
@@ -1144,7 +1106,6 @@ func TestCTEReuseRollbackHintKeepsConsumersInline(t *testing.T) {
 		select a.l_suppkey, a.comment
 		from c a join c b on a.l_suppkey = b.l_suppkey
 		join c d on a.l_suppkey = d.l_suppkey`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.Zero(t, countReachableNodeType(query, planpb.Node_SINK_SCAN))
@@ -1186,7 +1147,7 @@ func TestCTEReuseGroupedWindowInput(t *testing.T) {
 		{name: "rollback hint", sum: "sum(l_extendedprice)", disabled: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			if test.disabled {
 				setPlanTestGlobalVariable(t, mock.CurrentContext().GetProcess().GetService(), "optimizer_hints", "sharedComputation=1")
 			}
@@ -1196,8 +1157,7 @@ func TestCTEReuseGroupedWindowInput(t *testing.T) {
 			}
 			statement := strings.NewReplacer("SUM_EXPR", test.sum, "CTE_BOUND", test.bound,
 				"INPUT_PREDICATE", predicate).Replace(sql)
-			logicPlan, err := runOneStmt(mock, t, statement)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, statement)
 			query := logicPlan.GetQuery()
 			require.Equal(t, test.wantScan, countReachableNodeType(query, planpb.Node_SINK_SCAN))
 			if test.wantScan == 0 {
@@ -1223,7 +1183,7 @@ func TestCTEReuseGroupedWindowInput(t *testing.T) {
 }
 
 func TestCTEMultiReferenceRejectsNonHashBuildConsumers(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, test := range []struct {
 		name      string
 		predicate string
@@ -1232,7 +1192,7 @@ func TestCTEMultiReferenceRejectsNonHashBuildConsumers(t *testing.T) {
 		{name: "null aware not in", predicate: "not in"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(mock, t, `
+			logicPlan := mustPlan(t, mock, `
 				with expensive_keys as (
 					select l_suppkey, sum(l_extendedprice) as total
 					from lineitem group by l_suppkey
@@ -1242,7 +1202,6 @@ func TestCTEMultiReferenceRejectsNonHashBuildConsumers(t *testing.T) {
 				union all
 				select c_custkey from customer
 				where c_custkey `+test.predicate+` (select l_suppkey from expensive_keys)`)
-			require.NoError(t, err)
 			require.Equal(t, 0,
 				countReachableNodeType(logicPlan.GetQuery(), planpb.Node_SINK_SCAN))
 		})
@@ -1263,8 +1222,8 @@ func subtreeHasNodeOption(query *planpb.Query, nodeID int32, option string) bool
 }
 
 func TestCTEReuseRewritesConsumersInsideInlineCTE(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with supplier_totals as (
 			select l_suppkey, sum(l_extendedprice) as total
 			from lineitem group by l_suppkey
@@ -1274,7 +1233,6 @@ func TestCTEReuseRewritesConsumersInsideInlineCTE(t *testing.T) {
 				on a.l_suppkey = b.l_suppkey
 		)
 		select * from combined`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -1291,15 +1249,14 @@ func TestCTEReuseRewritesConsumersInsideInlineCTE(t *testing.T) {
 }
 
 func TestCTEIdentityIncludesProducerContainingRecursiveCTE(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `with recursive r(n) as (
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `with recursive r(n) as (
 		select 1
 		union all
 		select n + 1 from r where n < 3
 	), c as (
 		select n from r
 	) select a.n from c a join c b on a.n = b.n`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -1315,7 +1272,7 @@ func TestCTEIdentityIncludesProducerContainingRecursiveCTE(t *testing.T) {
 }
 
 func TestCTEMultiReferenceReuseGuards(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name          string
 		sql           string
@@ -1457,8 +1414,7 @@ func TestCTEMultiReferenceReuseGuards(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(mock, t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, test.sql)
 			require.Equal(t, test.wantSinkScans,
 				countReachableNodeType(logicPlan.GetQuery(), planpb.Node_SINK_SCAN))
 		})
@@ -1480,13 +1436,12 @@ func TestCTEReuseRejectsOccurrenceOutsideRewriteRoot(t *testing.T) {
 }
 
 func TestCTEDrainProofRejectsProbeBehindDrainingOperator(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
-	joinCond, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	joinCond := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(intType, 10, 0),
 		GetColExpr(intType, 20, 0),
 	})
-	require.NoError(t, err)
 
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
 	builder.optimizerHints = &OptimizerHints{joinOrdering: 1}
@@ -1518,13 +1473,12 @@ func TestCTEDrainProofRejectsCrossJoinConsumer(t *testing.T) {
 }
 
 func TestCTEDrainProofRejectsPinnedInnerProbe(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
-	joinCond, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	joinCond := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(intType, 10, 0),
 		GetColExpr(intType, 20, 0),
 	})
-	require.NoError(t, err)
 
 	makeBuilder := func(rightType planpb.Node_NodeType, runtimeFilter bool) *QueryBuilder {
 		join := &planpb.Node{
@@ -1602,7 +1556,7 @@ func TestCTEDrainProofRejectsZeroAndStreamingLimits(t *testing.T) {
 	require.False(t, ok,
 		"LIMIT above a lazy multi-input boundary may skip a blocking branch entirely")
 
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		with c as (
 			select l_suppkey as k, sum(cast(l_comment as bigint)) as total
 			from lineitem group by l_suppkey
@@ -1610,7 +1564,6 @@ func TestCTEDrainProofRejectsZeroAndStreamingLimits(t *testing.T) {
 		select x from (select sum(total) as x from c limit 0) a
 		union all
 		select x from (select sum(total) as x from c limit 0) b`)
-	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	for id := range cteReachablePlanNodes(query) {
 		require.NotEqual(t, planpb.Node_SINK, query.Nodes[id].NodeType,
@@ -1704,7 +1657,7 @@ func TestCTEScalarUnionRowBound(t *testing.T) {
 }
 
 func TestCTEMultiReferenceBoundedLimitKeepsUnsafeConsumersInline(t *testing.T) {
-	for _, test := range []struct{ name, sql string }{
+	for _, test := range []namedSQL{
 		{"grouped output", `with c as (
 			select l_suppkey, sum(l_extendedprice) as v from lineitem group by l_suppkey
 		) select v from c union all select v from c limit 2`},
@@ -1720,8 +1673,7 @@ func TestCTEMultiReferenceBoundedLimitKeepsUnsafeConsumersInline(t *testing.T) {
 		) select length(raw) from c union all select risky from c limit 2`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 			require.Zero(t, countReachableNodeType(logicPlan.GetQuery(), planpb.Node_SINK_SCAN))
 		})
 	}
@@ -1738,13 +1690,12 @@ func TestCTEDrainProofRejectsSamplingConsumer(t *testing.T) {
 }
 
 func TestCTEDrainProofMarksExactInnerHashBuild(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
-	joinCond, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	joinCond := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(intType, 10, 0),
 		GetColExpr(intType, 20, 0),
 	})
-	require.NoError(t, err)
 
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
 	builder.qry.Nodes = []*planpb.Node{
@@ -1763,7 +1714,7 @@ func TestCTEDrainProofMarksExactInnerHashBuild(t *testing.T) {
 }
 
 func TestCTEDrainProofRecognizesPendingCommaJoinEquality(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 
 	for _, test := range []struct {
@@ -1782,11 +1733,10 @@ func TestCTEDrainProofRecognizesPendingCommaJoinEquality(t *testing.T) {
 		{name: "equality cannot cross limited join", operator: "=", nested: true, limited: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			condition, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), test.operator, []*planpb.Expr{
+			condition := mustBindFunction(t, ctx.GetContext(), test.operator, []*planpb.Expr{
 				GetColExpr(intType, 10, 0),
 				GetColExpr(intType, 20, 0),
 			})
-			require.NoError(t, err)
 
 			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
 			builder.qry.Nodes = []*planpb.Node{
@@ -1800,10 +1750,9 @@ func TestCTEDrainProofRecognizesPendingCommaJoinEquality(t *testing.T) {
 			}
 
 			if test.nested {
-				upperCondition, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+				upperCondition := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 					GetColExpr(intType, 20, 0), GetColExpr(intType, 30, 0),
 				})
-				require.NoError(t, err)
 				builder.qry.Nodes = append(builder.qry.Nodes,
 					&planpb.Node{NodeId: 4, NodeType: planpb.Node_VALUE_SCAN, BindingTags: []int32{30}},
 					&planpb.Node{NodeId: 5, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER, Children: []int32{2, 4}},
@@ -1826,7 +1775,7 @@ func TestCTEDrainProofRecognizesPendingCommaJoinEquality(t *testing.T) {
 }
 
 func TestCTEConditionalProducerTotality(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	integer := planpb.Type{Id: int32(types.T_int64)}
 	text := planpb.Type{Id: int32(types.T_varchar), Width: 12}
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
@@ -1835,8 +1784,7 @@ func TestCTEConditionalProducerTotality(t *testing.T) {
 			{Name: "k", Typ: integer}, {Name: "v", Typ: integer}, {Name: "s", Typ: text},
 		}}}}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx.GetContext(), name, args)
 		return expr
 	}
 	condition := bind("=", GetColExpr(integer, 1, 0), makePlan2Int64ConstExprWithType(1))
@@ -1866,7 +1814,7 @@ func TestCTEConditionalProducerTotality(t *testing.T) {
 }
 
 func TestCTEConstrainedGroupingStorage(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	integer := planpb.Type{Id: int32(types.T_int64)}
 	key := GetColExpr(integer, 1, 0)
 	key.Ndv = 10
@@ -1874,8 +1822,7 @@ func TestCTEConstrainedGroupingStorage(t *testing.T) {
 	other.Typ.NotNullable = true
 	other.Ndv = 6
 	bind := func(name string, left, right *planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, []*planpb.Expr{left, right})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx.GetContext(), name, []*planpb.Expr{left, right})
 		return expr
 	}
 	point := bind("=", key, makePlan2Int64ConstExprWithType(1))
@@ -1936,8 +1883,8 @@ func TestCTEDrainProofCarriesPreservedLeftInput(t *testing.T) {
 }
 
 func TestCTEMultiReferenceReusesCommaJoinHashBuildConsumers(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with expensive_keys as (
 			select l_suppkey, sum(l_extendedprice) as total
 			from lineitem group by l_suppkey
@@ -1949,7 +1896,6 @@ func TestCTEMultiReferenceReusesCommaJoinHashBuildConsumers(t *testing.T) {
 		select b.l_suppkey
 		from expensive_keys b, supplier s2
 		where b.l_suppkey = s2.s_suppkey`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -1967,8 +1913,8 @@ func TestCTEMultiReferenceReusesCommaJoinHashBuildConsumers(t *testing.T) {
 }
 
 func TestCTEMultiReferenceReuseRespectsNestedShadowing(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `with c as (
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `with c as (
 		select n_regionkey, count(*) as n from nation group by n_regionkey
 	) select outer_c.n_regionkey
 		from c outer_c join (
@@ -1976,7 +1922,6 @@ func TestCTEMultiReferenceReuseRespectsNestedShadowing(t *testing.T) {
 				select r_regionkey, count(*) as n from region group by r_regionkey
 			) select x.r_regionkey from c x join c y on x.r_regionkey = y.r_regionkey
 		) inner_c on outer_c.n_regionkey = inner_c.r_regionkey`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.Equal(t, 2, countReachableNodeType(query, planpb.Node_SINK_SCAN), "only the twice-referenced inner CTE should be shared")
@@ -2070,7 +2015,7 @@ func TestCTEReuseMemoryGuard(t *testing.T) {
 }
 
 func TestSharedMaterializationRespectsCumulativeProcessCaps(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	proc := mock.CurrentContext().GetProcess()
 	require.NotNil(t, proc)
 	require.NotNil(t, proc.Base)
@@ -2119,7 +2064,7 @@ func TestSharedMaterializationAccountsForPerRecordSpillFraming(t *testing.T) {
 	require.Equal(t, float64(payloadBytes+rows*recordBytes), spillBytes,
 		"the worst-case one-row record must include grouping provenance")
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	proc := mock.CurrentContext().GetProcess()
 	proc.Base.Lim.Size = mpool.GB
 	proc.Base.Lim.SpillSize = payloadBytes
@@ -2185,7 +2130,7 @@ func TestCTEOutputDemandRequiresTotalExtraColumns(t *testing.T) {
 	intType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	stringType := planpb.Type{Id: int32(types.T_varchar)}
 	targetType := types.T_int64.ToType()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	castExpr, err := makePlan2CastExpr(
 		ctx.GetContext(),
 		GetColExpr(stringType, 1, 1),
@@ -2264,9 +2209,8 @@ func TestCTEReuseRejectsExternalAndSideEffectingNodes(t *testing.T) {
 }
 
 func TestCTEReuseRejectsVolatileValueScanExpressions(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select * from (values row(rand())) v(x)`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -2287,8 +2231,7 @@ func TestCTEReuseRejectsVolatileValueScanExpressions(t *testing.T) {
 }
 
 func TestCTEReuseRejectsVolatileAuxiliaryNodeExpressions(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `select rand()`)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, `select rand()`)
 	var volatile *planpb.Expr
 	for _, node := range logicPlan.GetQuery().Nodes {
 		if node.NodeType == planpb.Node_PROJECT && len(node.ProjectList) == 1 &&
@@ -2376,62 +2319,52 @@ func TestCTEReuseSharesOnlyStatementStableCurrentRolesFunction(t *testing.T) {
 }
 
 func TestCTEReuseCurrentRolesExemptionRejectsAmplifyingSubtree(t *testing.T) {
-	purePlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	purePlan := mustPlanSQL(t, `
 		WITH c AS (SELECT role_id FROM mo_current_roles() role_closure)
 		SELECT a.role_id FROM c a JOIN c b ON a.role_id = b.role_id LIMIT 1`)
-	require.NoError(t, err)
 	require.Equal(t, 1, countReachableNodeType(purePlan.GetQuery(), planpb.Node_SINK))
 	require.Equal(t, 1, countReachableTableFunction(purePlan.GetQuery(), "mo_current_roles"))
 
-	earlyStopQueries := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "limit union",
-			sql: `
+	earlyStopQueries := []namedSQL{
+		{"limit union",
+			`
 				WITH c AS (
 					SELECT l.l_comment, r.role_id
 					FROM lineitem l CROSS JOIN mo_current_roles() r
 				)
 				(SELECT role_id FROM c LIMIT 1)
 				UNION ALL
-				(SELECT role_id FROM c LIMIT 1)`,
-		},
-		{
-			name: "semi join",
-			sql: `
+				(SELECT role_id FROM c LIMIT 1)`},
+		{"semi join",
+			`
 				WITH c AS (
 					SELECT l.l_comment, r.role_id
 					FROM lineitem l CROSS JOIN mo_current_roles() r
 				)
 				SELECT role_id FROM c a
-				WHERE EXISTS (SELECT 1 FROM c b WHERE a.role_id = b.role_id)`,
-		},
+				WHERE EXISTS (SELECT 1 FROM c b WHERE a.role_id = b.role_id)`},
 	}
 	for _, test := range earlyStopQueries {
 		t.Run(test.name, func(t *testing.T) {
-			amplifiedPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			amplifiedPlan := mustPlanSQL(t, test.sql)
 			require.Zero(t, countReachableNodeType(amplifiedPlan.GetQuery(), planpb.Node_SINK),
 				"an early-terminating amplifying subtree must retain the guarded inline plan")
 			require.Equal(t, 2, countReachableTableFunction(amplifiedPlan.GetQuery(), "mo_current_roles"))
 		})
 	}
 
-	variableWidthPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	variableWidthPlan := mustPlanSQL(t, `
 		WITH c AS (
 			SELECT l.l_comment, r.role_id
 			FROM lineitem l CROSS JOIN mo_current_roles() r
 		)
 		SELECT count(*) FROM c a JOIN c b ON a.role_id = b.role_id`)
-	require.NoError(t, err)
 	require.Zero(t, countReachableNodeType(variableWidthPlan.GetQuery(), planpb.Node_SINK),
 		"a full-drain variable-width subtree must retain the materialization memory guard")
 }
 
 func TestCTEReuseCurrentRolesExemptionRejectsFallibleProjection(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		WITH c AS (
 			SELECT CAST(CONCAT('not-an-integer-', role_id) AS BIGINT) AS role_id
 			FROM mo_current_roles() role_closure
@@ -2439,7 +2372,6 @@ func TestCTEReuseCurrentRolesExemptionRejectsFallibleProjection(t *testing.T) {
 		(SELECT role_id FROM c LIMIT 0)
 		UNION ALL
 		(SELECT role_id FROM c LIMIT 0)`)
-	require.NoError(t, err)
 	require.Zero(t, countReachableNodeType(logicPlan.GetQuery(), planpb.Node_SINK),
 		"the no-witness exemption must not eagerly evaluate a fallible projection")
 	require.Equal(t, 2,
@@ -2462,8 +2394,7 @@ func TestInformationSchemaMetadataPlansShareCurrentRolesOnce(t *testing.T) {
 		t.Run(view.name, func(t *testing.T) {
 			as := strings.Index(view.ddl, " AS ")
 			require.Greater(t, as, 0)
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, view.ddl[as+4:])
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, view.ddl[as+4:])
 			query := logicPlan.GetQuery()
 			require.Equal(t, 1, countReachableTableFunction(query, "mo_current_roles"))
 			require.Equal(t, 1, countReachableNodeType(query, planpb.Node_SINK),
@@ -2475,12 +2406,7 @@ func TestInformationSchemaMetadataPlansShareCurrentRolesOnce(t *testing.T) {
 func TestInformationSchemaSchemataSQLPathIsNullableCharZero(t *testing.T) {
 	as := strings.Index(sysview.InformationSchemaSchemataDDL, " AS ")
 	require.Greater(t, as, 0)
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		sysview.InformationSchemaSchemataDDL[as+4:],
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, sysview.InformationSchemaSchemataDDL[as+4:])
 
 	var found bool
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -2512,7 +2438,7 @@ func BenchmarkInformationSchemaSchemataPlanSharesCurrentRoles(b *testing.B) {
 		b.Fatal("SCHEMATA DDL has no AS clause")
 	}
 	sql := sysview.InformationSchemaSchemataDDL[as+4:]
-	ctx := NewMockOptimizer(false, newPlanTestProcess(b)).CurrentContext()
+	ctx := newTestOptimizer(b).CurrentContext()
 
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
@@ -2601,14 +2527,13 @@ func TestCTEReuseRecognizesGuardedRuntimeFilterExpression(t *testing.T) {
 }
 
 func TestCTEMultiReferenceReusePreservesConsumerBindings(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, `
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, `
 		with totals(region_key, total) as (
 			select n_regionkey, count(*) from nation group by n_regionkey
 		)
 		select a.region_key, b.total
 		from totals a join totals b on a.region_key = b.region_key`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.Equal(t, 2, countReachableNodeType(query, planpb.Node_SINK_SCAN))
@@ -2640,9 +2565,8 @@ func TestCTEMultiReferencePruningCounterexamples(t *testing.T) {
 		{"scalar-aggregate-carrier", `with c as (select 1 as k,max(l_comment) as payload from lineitem) select k from (select a.k,a.payload from c a join c b on a.k=b.k union all select 0,cast(NULL as varchar(44))) u`, 1, 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			lp, err := runOneStmt(mock, t, tc.query)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			lp := mustPlan(t, mock, tc.query)
 			q := lp.GetQuery()
 			require.Equal(t, 2, countReachableNodeType(q, planpb.Node_SINK_SCAN))
 			require.Equal(t, 1, countReachableNodeType(q, planpb.Node_SINK))
@@ -2672,9 +2596,8 @@ func TestCTEMultiReferenceUnionKeepsVariableWidthAdmissionGuard(t *testing.T) {
 		{"count-only-last", `select max(l_suppkey) from c union all select count(*) from c`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			logicPlan, err := runOneStmt(mock, t, `with c as (select l_suppkey,max(l_comment) payload from lineitem group by l_suppkey) `+tc.consumer)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustPlan(t, mock, `with c as (select l_suppkey,max(l_comment) payload from lineitem group by l_suppkey) `+tc.consumer)
 			require.Zero(t, countReachableNodeType(logicPlan.GetQuery(), planpb.Node_SINK_SCAN),
 				"explicit and fallback projections must not relax variable-width spill admission")
 		})
@@ -2712,9 +2635,8 @@ func TestCTEMultiReferenceCompactsReaderInputOrdinals(t *testing.T) {
 			`select count(*) from r union all select count(*) from r`, 4, [][]int32{{0, 1, 2, 3}, {0, 1, 2, 3}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			logicPlan, err := runOneStmt(mock, t, "with r as ("+tc.producer+") "+tc.consumer)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustPlan(t, mock, "with r as ("+tc.producer+") "+tc.consumer)
 			query := logicPlan.GetQuery()
 			require.Equal(t, 1, countReachableNodeType(query, planpb.Node_SINK))
 			require.Equal(t, len(tc.readerInputs), countReachableNodeType(query, planpb.Node_SINK_SCAN))

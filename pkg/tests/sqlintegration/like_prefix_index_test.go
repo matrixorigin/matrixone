@@ -16,33 +16,28 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestLikePrefixIndex(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists like_prefix_index")
 		exec := func(q string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		exec("create database like_prefix_index")
 		exec("use like_prefix_index")
@@ -56,8 +51,7 @@ func TestLikePrefixIndex(t *testing.T) {
 		for i, name := range names {
 			args = append(args, i, name, "payload")
 		}
-		_, err = conn.ExecContext(ctx, "insert into t values "+strings.Repeat("(?,?,?),", len(names)-1)+"(?,?,?)", args...)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "insert into t values "+strings.Repeat("(?,?,?),", len(names)-1)+"(?,?,?)", args...)
 		explain := func(query string) string {
 			t.Helper()
 			rows, err := conn.QueryContext(ctx, "explain "+query)
@@ -88,8 +82,7 @@ func TestLikePrefixIndex(t *testing.T) {
 		}
 		exec("create table error_rows(name varchar(40) collate utf8mb4_bin,amount varchar(40),payload varchar(40),key ix(name,amount))")
 		for _, name := range []string{"abc\x00x", "\x80"} {
-			_, err := conn.ExecContext(ctx, "insert into error_rows values(?,'a','p')", name)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "insert into error_rows values(?,'a','p')", name)
 		}
 
 		equalityQuery := "select name from t where name like 'abc%' and name='abc'"
@@ -317,8 +310,7 @@ func TestLikePrefixIndex(t *testing.T) {
 				require.Equal(t, []int64{3}, ids("select id from t where name like 'abc%' order by name,id limit 1 offset 1"))
 			})
 		}
-		stmt, err := conn.PrepareContext(ctx, "select id from t where name like ? order by id")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, conn, "select id from t where name like ? order by id")
 		defer stmt.Close()
 		for _, tc := range []struct {
 			pattern  any
@@ -332,8 +324,7 @@ func TestLikePrefixIndex(t *testing.T) {
 		}
 
 		t.Run("prepared prefix and IN reuse", func(t *testing.T) {
-			statement, err := conn.PrepareContext(ctx, "select id+length(payload)-7 from t ignore index(ix_multi) where name like 'abc%' and name in (?,?) order by id")
-			require.NoError(t, err)
+			statement := testutils.RequirePrepare(t, ctx, conn, "select id+length(payload)-7 from t ignore index(ix_multi) where name like 'abc%' and name in (?,?) order by id")
 			defer statement.Close()
 			for _, tc := range []struct {
 				left, right any
@@ -369,28 +360,23 @@ func TestLikePrefixIndex(t *testing.T) {
 // byte prefix range would exclude the folded matches (e.g. 'ABC').
 func TestLikePrefixCaseInsensitiveKeepsFoldedPredicate(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists like_prefix_ci")
 		exec := func(q string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		exec("create database like_prefix_ci")
 		exec("use like_prefix_ci")
 		exec("create table ci_names(id int primary key, name varchar(40) collate utf8mb4_general_ci, key ix(name))")
 		for i, value := range []any{"abc", "ABC", "Abc", "abd", "zabc", nil} {
-			_, err := conn.ExecContext(ctx, "insert into ci_names values(?,?)", i, value)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "insert into ci_names values(?,?)", i, value)
 		}
 		exec("analyze table ci_names(name) fullscan")
 		explain := func(query string) string {

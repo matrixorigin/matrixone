@@ -29,8 +29,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +45,7 @@ func TestLegacyTimestampRuntimeNullAssignment(t *testing.T) {
 		{name: "explicit defaults enabled"},
 	} {
 		t.Run(policy.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
 				if name == "explicit_defaults_for_timestamp" {
 					return !policy.legacy, nil
@@ -64,8 +64,7 @@ func TestLegacyTimestampRuntimeNullAssignment(t *testing.T) {
 			source := &planpb.Expr{Typ: col.Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
 			expr, err := builder.wrapLegacyTimestampAssignment(col, source)
 			require.NoError(t, err)
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			// Reuse one executor across NULL -> value -> NULL, as cached
 			// prepared executions do; no wall-clock sleep or RNG oracle.
@@ -96,7 +95,7 @@ func TestLegacyTimestampRuntimeNullAssignment(t *testing.T) {
 }
 
 func TestLegacyTimestampVolatileWrapperSharesMemoOwner(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.ResolveVariableFunc = func(string, bool, bool) (interface{}, error) { return int8(0), nil }
 	builder := NewQueryBuilder(planpb.Query_UPDATE, &mock.ctxt, false, false)
 	col := &planpb.ColDef{Typ: planpb.Type{Id: int32(types.T_timestamp)}, Default: &planpb.Default{}}
@@ -132,7 +131,7 @@ func TestLegacyFirstTimestampDefinitionPolicy(t *testing.T) {
 		{"explicit defaults enabled", "first_ts TIMESTAMP(6)", false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (interface{}, error) {
 				if name == "explicit_defaults_for_timestamp" {
 					return !tc.legacy, nil
@@ -142,16 +141,14 @@ func TestLegacyFirstTimestampDefinitionPolicy(t *testing.T) {
 			stmts, err := mysql.Parse(mock.ctxt.GetContext(), "CREATE TABLE timestamp_policy (id INT, "+tc.definition+", later_ts TIMESTAMP(6))", 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			p, err := BuildPlan(&mock.ctxt, stmts[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, &mock.ctxt, stmts[0])
 			cols := p.GetDdl().GetCreateTable().GetTableDef().Cols
 			require.Equal(t, tc.nullable, cols[1].Default.NullAbility)
 			require.Equal(t, !tc.legacy, cols[2].Default.NullAbility, "implicit NOT NULL applies to later legacy columns too")
 			if tc.legacy {
 				proc := mock.ctxt.GetProcess()
 				proc.GetSessionInfo().TimeZone = time.UTC
-				executor, err := colexec.NewExpressionExecutor(proc, cols[2].Default.Expr)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, cols[2].Default.Expr)
 				defer executor.Free()
 				out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 				require.NoError(t, err)
@@ -164,8 +161,7 @@ func TestLegacyFirstTimestampDefinitionPolicy(t *testing.T) {
 			if tc.implicit {
 				proc := mock.ctxt.GetProcess()
 				proc.Base.UnixTime = time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.UTC).UnixNano()
-				executor, err := colexec.NewExpressionExecutor(proc, cols[1].Default.Expr)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, cols[1].Default.Expr)
 				defer executor.Free()
 				out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 				require.NoError(t, err)
@@ -178,21 +174,19 @@ func TestLegacyFirstTimestampDefinitionPolicy(t *testing.T) {
 func TestLegacyImplicitTimestampCreateTableSQLReplay(t *testing.T) {
 	for scale := 0; scale <= 6; scale++ {
 		t.Run(fmt.Sprint(scale), func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
-			mock := NewMockOptimizer(false, proc)
+			mock := NewMockOptimizer(proc)
 			mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
 				if name == "explicit_defaults_for_timestamp" {
 					return false, nil
 				}
 				return "", nil
 			}
-			stmt, err := mysql.ParseOne(t.Context(), fmt.Sprintf(
-				"create table default_timestamp (id int primary key, v timestamp(%d), payload int)", scale), 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), fmt.Sprintf(
+				"create table default_timestamp (id int primary key, v timestamp(%d), payload int)", scale))
 			defer stmt.Free()
-			built, err := BuildPlan(&mock.ctxt, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, &mock.ctxt, stmt)
 			source := built.GetDdl().GetCreateTable().TableDef
 			// Round-trip the catalog representation before rendering it in a
 			// session where the legacy synthesis policy is disabled.
@@ -213,8 +207,7 @@ func TestLegacyImplicitTimestampCreateTableSQLReplay(t *testing.T) {
 			proc.Base.UnixTime = at.UnixNano()
 			want := types.UnixNanoToTimestamp(at.Round(time.Second / time.Duration(math.Pow10(scale))).UnixNano())
 			for _, ddl := range []string{showSQL, cdcSQL} {
-				replay, err := mysql.ParseOne(t.Context(), ddl, 1)
-				require.NoError(t, err)
+				replay := mustParseStmt(t, t.Context(), ddl)
 				defer replay.Free()
 				built, err := BuildPlan(&mock.ctxt, replay, false, nil)
 				require.NoError(t, err, ddl)
@@ -223,8 +216,7 @@ func TestLegacyImplicitTimestampCreateTableSQLReplay(t *testing.T) {
 				require.False(t, col.Default.NullAbility)
 				require.NotNil(t, col.OnUpdate)
 				for _, expr := range []*planpb.Expr{col.Default.Expr, col.OnUpdate.Expr} {
-					executor, err := colexec.NewExpressionExecutor(proc, expr)
-					require.NoError(t, err)
+					executor := mustNewExecutor(t, proc, expr)
 					defer executor.Free()
 					out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 					require.NoError(t, err)
@@ -254,12 +246,11 @@ func TestLegacyExplicitTemporalDefaultCreateTableSQLReplay(t *testing.T) {
 		{"timestamp(3)", "(CAST(CURRENT_TIMESTAMP(6) AS DATETIME(3)))", false},
 	} {
 		t.Run(tc.colType+"/"+tc.origin, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
-			mock := NewMockOptimizer(false, proc)
+			mock := NewMockOptimizer(proc)
 			build := func(ddl string) (*planpb.TableDef, error) {
-				stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), ddl)
 				defer stmt.Free()
 				p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 				if err != nil {
@@ -314,14 +305,13 @@ func TestReleasedTimestampNoArgDefaultReplay(t *testing.T) {
 	var storedUpdate planpb.OnUpdate
 	require.NoError(t, proto.Unmarshal(updateData, &storedUpdate))
 
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	at := time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC)
 	proc.Base.UnixTime = at.UnixNano()
-	mock := NewMockOptimizer(false, proc)
+	mock := NewMockOptimizer(proc)
 	build := func(sql string) (*planpb.TableDef, error) {
-		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 		if err != nil {
@@ -331,8 +321,7 @@ func TestReleasedTimestampNoArgDefaultReplay(t *testing.T) {
 	}
 	assertTimestamp := func(expr *planpb.Expr, want time.Time) {
 		t.Helper()
-		executor, err := colexec.NewExpressionExecutor(proc, expr)
-		require.NoError(t, err)
+		executor := mustNewExecutor(t, proc, expr)
 		defer executor.Free()
 		out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 		require.NoError(t, err)
@@ -393,7 +382,7 @@ func TestReleasedTimestampNoArgDefaultReplay(t *testing.T) {
 }
 
 func TestLegacyTimestampZeroAdmissionAndReplay(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	legacy, mode := true, "STRICT_TRANS_TABLES,NO_ZERO_DATE"
 	resolve := func(name string, _, _ bool) (interface{}, error) {
 		if name == "explicit_defaults_for_timestamp" {
@@ -457,17 +446,15 @@ func TestReleasedTimestampDefaultBindings(t *testing.T) {
 			"0a83010a0808351001200628063a770a142080808080d043420b636173745f73747269637412510a0808341001200628063a450a0d2080808080d00242046361737412260a060835100128063a1c0a1a2080808080900b421163757272656e745f74696d657374616d70120c0a0808341001200628065a00120c0a0808351001200628065a00122a28636173742863757272656e745f74696d657374616d702829206173206461746574696d6528362929291801"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			proc.GetSessionInfo().TimeZone = time.UTC
 			at := time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC)
 			proc.Base.UnixTime = at.UnixNano()
-			mock := NewMockOptimizer(false, proc)
+			mock := NewMockOptimizer(proc)
 			mock.ctxt.SetContext(WithTableDumpSchemaReplay(mock.ctxt.GetContext(), nil))
-			stmt, err := mysql.ParseOne(t.Context(), "create table t (id int primary key, v timestamp(6) null default "+tc.sql+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create table t (id int primary key, v timestamp(6) null default "+tc.sql+")")
 			defer stmt.Free()
-			built, err := BuildPlan(&mock.ctxt, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, &mock.ctxt, stmt)
 			current := built.GetDdl().GetCreateTable().GetTableDef()
 			catalog := proto.Clone(current).(*planpb.TableDef)
 			wire, err := hex.DecodeString(tc.encoded)
@@ -478,8 +465,7 @@ func TestReleasedTimestampDefaultBindings(t *testing.T) {
 			for name, def := range map[string]*planpb.TableDef{"current": current, "catalog": catalog} {
 				expr, err := getDefaultExprForAssignment(t.Context(), def.Cols[1], "", proc, false)
 				require.NoError(t, err)
-				exec, err := colexec.NewExpressionExecutor(proc, expr)
-				require.NoError(t, err)
+				exec := mustNewExecutor(t, proc, expr)
 				out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 				require.NoError(t, err)
 				want := at
@@ -489,24 +475,20 @@ func TestReleasedTimestampDefaultBindings(t *testing.T) {
 				require.Equal(t, types.UnixNanoToTimestamp(want.UnixNano()), vector.GetFixedAtWithTypeCheck[types.Timestamp](out, 0))
 				exec.Free()
 			}
-			sensitive, err := AnalyzeTableDumpBindings(&mock.ctxt, catalog, catalog)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, &mock.ctxt, catalog, catalog)
 			require.True(t, sensitive, "new archives must keep the legacy binding")
 			showSQL, _, err := ConstructCreateTableSQL(nil, catalog, nil, true, nil)
 			require.NoError(t, err)
 			if tc.name == "ts_nested" {
 				require.Contains(t, strings.ToLower(showSQL), "cast(current_timestamp(6) as datetime(6))")
 			}
-			replayed, err := mysql.ParseOne(t.Context(), showSQL, 1)
-			require.NoError(t, err)
+			replayed := mustParseStmt(t, t.Context(), showSQL)
 			defer replayed.Free()
-			replayPlan, err := BuildPlan(&mock.ctxt, replayed, false, nil)
-			require.NoError(t, err)
+			replayPlan := mustBuildPlan(t, &mock.ctxt, replayed)
 			replayColumn := replayPlan.GetDdl().GetCreateTable().GetTableDef().Cols[1]
 			replayedExpr, err := getDefaultExprForAssignment(t.Context(), replayColumn, "", proc, false)
 			require.NoError(t, err)
-			replayExec, err := colexec.NewExpressionExecutor(proc, replayedExpr)
-			require.NoError(t, err)
+			replayExec := mustNewExecutor(t, proc, replayedExpr)
 			defer replayExec.Free()
 			replayValue, err := replayExec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -516,8 +498,7 @@ func TestReleasedTimestampDefaultBindings(t *testing.T) {
 			require.NotNil(t, recovered)
 			expr, err := getDefaultExprForAssignment(t.Context(), recovered.Cols[1], "", proc, false)
 			require.NoError(t, err)
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			defer exec.Free()
 			out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
@@ -527,15 +508,14 @@ func TestReleasedTimestampDefaultBindings(t *testing.T) {
 }
 
 func TestLegacyNestedClockDefaultReplayOnBigInt(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC).UnixNano()
-	mock := NewMockOptimizer(false, proc)
+	mock := NewMockOptimizer(proc)
 	ctx := mock.ctxt.GetContext()
 	build := func(t *testing.T, sql string) *planpb.TableDef {
 		t.Helper()
-		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 		require.NoError(t, err, sql)
@@ -545,8 +525,7 @@ func TestLegacyNestedClockDefaultReplayOnBigInt(t *testing.T) {
 		t.Helper()
 		expr, err := getDefaultExprForAssignment(t.Context(), def.Cols[1], "", proc, false)
 		require.NoError(t, err)
-		exec, err := colexec.NewExpressionExecutor(proc, expr)
-		require.NoError(t, err)
+		exec := mustNewExecutor(t, proc, expr)
 		defer exec.Free()
 		out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 		require.NoError(t, err)
@@ -602,15 +581,14 @@ func TestLegacyNestedClockDefaultReplayOnBigInt(t *testing.T) {
 }
 
 func TestLegacyExpandedClockDefaultReplay(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	at := time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC)
-	mock := NewMockOptimizer(false, proc)
+	mock := NewMockOptimizer(proc)
 	ctx := mock.ctxt.GetContext()
 	build := func(sql string) *planpb.TableDef {
 		t.Helper()
-		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 		require.NoError(t, err, sql)
@@ -639,8 +617,7 @@ func TestLegacyExpandedClockDefaultReplay(t *testing.T) {
 			require.NoError(t, err)
 			eval := func(expr *planpb.Expr, check func(*vector.Vector)) {
 				t.Helper()
-				exec, err := colexec.NewExpressionExecutor(proc, expr)
-				require.NoError(t, err)
+				exec := mustNewExecutor(t, proc, expr)
 				defer exec.Free()
 				out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 				require.NoError(t, err)
@@ -669,15 +646,14 @@ func TestLegacyExpandedClockDefaultReplay(t *testing.T) {
 }
 
 func TestStringClockAssignmentReplay(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2024, 1, 10, 12, 0, 0, 123456000, time.UTC).UnixNano()
-	mock := NewMockOptimizer(false, proc)
+	mock := NewMockOptimizer(proc)
 	ctx := proc.Ctx
 	build := func(sql string) *planpb.TableDef {
 		t.Helper()
-		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), sql)
 		defer stmt.Free()
 		p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 		require.NoError(t, err, sql)
@@ -713,8 +689,7 @@ func TestStringClockAssignmentReplay(t *testing.T) {
 			for i, table := range []*planpb.TableDef{source, build(show), build(cdc)} {
 				assertString := func(expr *planpb.Expr, col *planpb.ColDef) {
 					t.Helper()
-					exec, err := colexec.NewExpressionExecutor(proc, expr)
-					require.NoError(t, err)
+					exec := mustNewExecutor(t, proc, expr)
 					defer exec.Free()
 					out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 					require.NoError(t, err)

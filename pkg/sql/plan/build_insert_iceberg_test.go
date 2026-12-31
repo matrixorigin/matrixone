@@ -27,8 +27,7 @@ import (
 )
 
 func TestBuildInsertBuildsIcebergAppendIntentBeforeExternalReadOnlyCheck(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "insert into gold_orders values (1)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "insert into gold_orders values (1)")
 
 	p, err := buildInsert(stmt.(*tree.Insert), newIcebergTestCompilerContext(t, nil), false, false)
 	require.NoError(t, err)
@@ -49,8 +48,7 @@ func TestBuildInsertBuildsIcebergAppendIntentBeforeExternalReadOnlyCheck(t *test
 }
 
 func TestBuildInsertOverwriteBuildsIcebergOverwriteIntent(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "insert overwrite gold_orders select 1", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "insert overwrite gold_orders select 1")
 
 	p, err := buildInsert(stmt.(*tree.Insert), newIcebergTestCompilerContext(t, nil), false, false)
 	require.NoError(t, err)
@@ -70,8 +68,7 @@ func TestBuildInsertOverwriteBuildsIcebergOverwriteIntent(t *testing.T) {
 func TestBuildDependentIcebergInsert(t *testing.T) {
 	for _, verb := range []string{"insert into", "insert overwrite"} {
 		t.Run(verb, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), verb+" gold_orders select (select (select s.id)) from (select 1 as id) s", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), verb+" gold_orders select (select (select s.id)) from (select 1 as id) s")
 			defer stmt.Free()
 			p, err := buildInsert(stmt.(*tree.Insert), newIcebergTestCompilerContext(t, nil), false, false)
 			require.NoError(t, err)
@@ -91,8 +88,7 @@ func TestBuildDependentIcebergInsert(t *testing.T) {
 }
 
 func TestBuildInsertOverwritePartitionBuildsIcebergOverwriteIntent(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "insert overwrite gold_orders partition(region = 'ksa', day = 20260624) select 1", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "insert overwrite gold_orders partition(region = 'ksa', day = 20260624) select 1")
 
 	p, err := buildInsert(stmt.(*tree.Insert), newIcebergTestCompilerContext(t, nil), false, false)
 	require.NoError(t, err)

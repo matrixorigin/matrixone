@@ -16,8 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -37,11 +35,8 @@ func TestIssue31174GeneralCIOrderBy(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf(
-			"dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 
@@ -82,13 +77,13 @@ func TestIssue31174GeneralCIOrderBy(t *testing.T) {
 				"(select 'aaa' as x union all select 'BBB' union all select 'ccc') t"))
 
 		name := testutils.GetDatabaseName(t)
-		execSQLRequire(t, ctx, db, "create database `"+name+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+name+"`")
 		defer execSQLMaybe(t, context.Background(), db, "drop database if exists `"+name+"`")
-		execSQLRequire(t, ctx, db, "use `"+name+"`")
+		testutils.RequireExec(t, ctx, db, "use `"+name+"`")
 
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table ci (id int primary key, v varchar(20))")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"insert into ci values (1,'b'),(2,'A'),(3,'C'),(4,'Z'),(5,'a'),(6,'abc'),(7,'ABC')")
 
 		// Folded ties ('abc' vs 'ABC', 'A' vs 'a') fall through to the
@@ -102,9 +97,9 @@ func TestIssue31174GeneralCIOrderBy(t *testing.T) {
 			"select v from ci order by v, id limit 3"))
 
 		// An explicit binary collation control keeps byte ordering.
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table bin (v varchar(20) collate utf8mb4_bin)")
-		execSQLRequire(t, ctx, db, "insert into bin values ('b'),('A'),('C')")
+		testutils.RequireExec(t, ctx, db, "insert into bin values ('b'),('A'),('C')")
 		require.Equal(t, []string{"A", "C", "b"}, queryStrings(
 			"select v from bin order by v"))
 		// The Top operator (ORDER BY ... LIMIT) builds its comparator from the
@@ -118,8 +113,8 @@ func TestIssue31174GeneralCIOrderBy(t *testing.T) {
 
 		// NULL placement is orthogonal to the folded value order: NULLs sort
 		// first for ASC and last for DESC.
-		execSQLRequire(t, ctx, db, "create table ci_null (v varchar(20))")
-		execSQLRequire(t, ctx, db, "insert into ci_null values ('b'),(null),('A')")
+		testutils.RequireExec(t, ctx, db, "create table ci_null (v varchar(20))")
+		testutils.RequireExec(t, ctx, db, "insert into ci_null values ('b'),(null),('A')")
 		require.Equal(t, []string{"<null>", "A", "b"}, queryStrings(
 			"select ifnull(v,'<null>') from ci_null order by v"))
 		require.Equal(t, []string{"b", "A", "<null>"}, queryStrings(
@@ -129,17 +124,17 @@ func TestIssue31174GeneralCIOrderBy(t *testing.T) {
 		// comparing against the space weight, so a trailing TAB (lighter than
 		// space) sorts the longer value first. 'a' and 'a ' stay weight-equal
 		// and fall through to the secondary key.
-		execSQLRequire(t, ctx, db, "create table ci_pad (id int primary key, v varchar(20))")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "create table ci_pad (id int primary key, v varchar(20))")
+		testutils.RequireExec(t, ctx, db,
 			"insert into ci_pad values (1,'a'),(2,concat('a',char(9))),(3,'a b'),(4,'ab'),(5,'a ')")
 		require.Equal(t, []string{"a\t", "a", "a ", "a b", "ab"}, queryStrings(
 			"select v from ci_pad order by v, id"))
 		require.Equal(t, "a\t", queryString(
 			"select v from ci_pad order by v limit 1"))
 		// The same stored values keep plain byte order under utf8mb4_bin.
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table bin_pad (id int primary key, v varchar(20) collate utf8mb4_bin)")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"insert into bin_pad values (1,'a'),(2,concat('a',char(9))),(3,'a b'),(4,'ab'),(5,'a ')")
 		require.Equal(t, []string{"a", "a\t", "a ", "a b", "ab"}, queryStrings(
 			"select v from bin_pad order by v, id"))
@@ -147,9 +142,9 @@ func TestIssue31174GeneralCIOrderBy(t *testing.T) {
 		// A fixed-prefix secondary index scan must not replace the logical
 		// general_ci ordering of a VARCHAR primary key with the byte-ordered
 		// serialized hidden key, even under ORDER BY ... LIMIT.
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table ci_idx (id varchar(20) primary key, k int, key idx_k(k))")
-		execSQLRequire(t, ctx, db, "insert into ci_idx values ('b',1),('A',1),('C',1)")
+		testutils.RequireExec(t, ctx, db, "insert into ci_idx values ('b',1),('A',1),('C',1)")
 		require.Equal(t, []string{"A", "b", "C"}, queryStrings(
 			"select id from ci_idx force index(idx_k) where k = 1 order by id"))
 		require.Equal(t, []string{"A", "b"}, queryStrings(
@@ -157,21 +152,21 @@ func TestIssue31174GeneralCIOrderBy(t *testing.T) {
 		require.Equal(t, []string{"C", "b"}, queryStrings(
 			"select id from ci_idx force index(idx_k) where k = 1 order by id desc limit 2"))
 		// Binary collation control: the same plan shape keeps byte order.
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"create table bin_idx (id varchar(20) collate utf8mb4_bin primary key, k int, key idx_k(k))")
-		execSQLRequire(t, ctx, db, "insert into bin_idx values ('b',1),('A',1),('C',1)")
+		testutils.RequireExec(t, ctx, db, "insert into bin_idx values ('b',1),('A',1),('C',1)")
 		require.Equal(t, []string{"A", "C"}, queryStrings(
 			"select id from bin_idx force index(idx_k) where k = 1 order by id limit 2"))
 
 		// Flushed multi-block TopN: raw-threshold block pruning must not drop
 		// blocks whose zonemap bytes misorder folded weights ('b' > 'C' by
 		// bytes, 'b' < 'C' by general_ci).
-		execSQLRequire(t, ctx, db, "create table ci_zm (v varchar(20))")
-		execSQLRequire(t, ctx, db, "insert into ci_zm values ('C'),('z')")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "create table ci_zm (v varchar(20))")
+		testutils.RequireExec(t, ctx, db, "insert into ci_zm values ('C'),('z')")
+		testutils.RequireExec(t, ctx, db,
 			"select mo_ctl('dn','flush','"+strings.ToLower(name)+".ci_zm')")
-		execSQLRequire(t, ctx, db, "insert into ci_zm values ('b')")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "insert into ci_zm values ('b')")
+		testutils.RequireExec(t, ctx, db,
 			"select mo_ctl('dn','flush','"+strings.ToLower(name)+".ci_zm')")
 		require.Equal(t, "b", queryString("select v from ci_zm order by v limit 1"))
 		require.Equal(t, "z", queryString("select v from ci_zm order by v desc limit 1"))

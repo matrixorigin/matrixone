@@ -217,7 +217,7 @@ func (ht *Int64HashMap) InsertBatch(n int, hashes []uint64, keysPtr unsafe.Point
 	}
 
 	if hashes[0] == 0 {
-		Int64BatchHash(keysPtr, &hashes[0], n)
+		hashInt64Keys(keysPtr, &hashes[0], n)
 	}
 
 	if len(ht.cells) > 1 {
@@ -236,11 +236,11 @@ func (ht *Int64HashMap) InsertBatch(n int, hashes []uint64, keysPtr unsafe.Point
 	return nil
 }
 
-// Int64Hashes writes to hashes the hashes under which InsertBatch inserts
-// keys. hashes must be as long as keys, and apart from them.
+// Int64Hashes writes the exact key identities used by Int64HashMap, suitable
+// for InsertHashes. hashes must be as long as keys, and apart from them.
 func Int64Hashes(keys, hashes []uint64) {
 	if len(keys) > 0 {
-		Int64BatchHash(unsafe.Pointer(&keys[0]), &hashes[0], len(keys))
+		hashInt64Keys(unsafe.Pointer(&keys[0]), &hashes[0], len(keys))
 	}
 }
 
@@ -299,7 +299,7 @@ func (ht *Int64HashMap) InsertBatchWithRing(n int, zValues []int64, hashes []uin
 	}
 
 	if hashes[0] == 0 {
-		Int64BatchHash(keysPtr, &hashes[0], n)
+		hashInt64Keys(keysPtr, &hashes[0], n)
 	}
 
 	if len(ht.cells) > 1 {
@@ -438,7 +438,7 @@ func (ht *Int64HashMap) PlanTaggedInsertBatch(
 		return 0, ht.version, true, nil
 	}
 	if !prehashed {
-		Int64BatchHash(keysPtr, &hashes[0], n)
+		hashInt64Keys(keysPtr, &hashes[0], n)
 	}
 	clear(values[:n])
 	clear(inserted[:n])
@@ -585,16 +585,9 @@ func (ht *Int64HashMap) rollbackInsertBatchPlan(
 
 func (ht *Int64HashMap) Version() uint64 { return ht.version }
 
-// hashInt64Keys hashes encoded keys into hashes as the table does.
-func hashInt64Keys(keys, hashes []uint64) {
-	if len(keys) > 0 {
-		Int64BatchHash(unsafe.Pointer(&keys[0]), &hashes[0], len(keys))
-	}
-}
-
 func (ht *Int64HashMap) FindBatch(n int, hashes []uint64, keysPtr unsafe.Pointer, values []uint64) {
 	if hashes[0] == 0 {
-		Int64BatchHash(keysPtr, &hashes[0], n)
+		hashInt64Keys(keysPtr, &hashes[0], n)
 	}
 
 	if len(ht.cells) == 1 {

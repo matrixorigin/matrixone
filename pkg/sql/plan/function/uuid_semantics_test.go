@@ -66,8 +66,7 @@ func TestUUIDCommonDomains(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"coalesce", "greatest", "least", "=", "<=>", "<", ">="} {
-		result, err := GetFunctionByName(proc.Ctx, name, []types.Type{u, types.T_any.ToType()})
-		require.NoError(t, err, name)
+		result := mustResolveFunction(t, proc.Ctx, name, []types.Type{u, types.T_any.ToType()})
 		if name == "coalesce" || name == "greatest" || name == "least" {
 			require.Equal(t, types.T_uuid, result.GetReturnType().Oid, name)
 		}
@@ -79,16 +78,14 @@ func TestUUIDCommonDomains(t *testing.T) {
 	for _, name := range []string{"case", "if"} {
 		for _, values := range [][]types.Type{{u, types.T_any.ToType()}, {types.T_any.ToType(), u}, {u, u}} {
 			inputs := append([]types.Type{types.T_bool.ToType()}, values...)
-			result, err := GetFunctionByName(proc.Ctx, name, inputs)
-			require.NoError(t, err)
+			result := mustResolveFunction(t, proc.Ctx, name, inputs)
 			require.Equal(t, types.T_uuid, result.GetReturnType().Oid, name)
 		}
 	}
 	_, err := GetFunctionByName(proc.Ctx, "+", []types.Type{u, types.T_any.ToType()})
 	require.Error(t, err)
 	for _, inputs := range [][]types.Type{{u, types.T_varchar.ToType()}, {types.T_any.ToType(), u}} {
-		result, err := GetFunctionByName(proc.Ctx, "=", inputs)
-		require.NoError(t, err)
+		result := mustResolveFunction(t, proc.Ctx, "=", inputs)
 		casts, _ := result.ShouldDoImplicitTypeCast()
 		for _, cast := range casts {
 			require.Equal(t, types.T_uuid, cast.Oid)

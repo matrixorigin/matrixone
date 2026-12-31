@@ -20,7 +20,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -33,8 +32,8 @@ import (
 )
 
 func TestCampaignEvidenceSessionScopeAndConversion(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	require.False(t, ses.campaignEvidenceEnabled.Load())
 	for _, setting := range []any{int64(1), "ON", true} {
@@ -50,7 +49,7 @@ func TestCampaignEvidenceSessionScopeAndConversion(t *testing.T) {
 }
 
 func TestCampaignMetadataRejectsInvalidDescriptorsAndKeepsHeadingsPrivate(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ses.SetStmtId(uuid.New())
 	var mu sync.Mutex

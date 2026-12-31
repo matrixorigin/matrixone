@@ -2652,7 +2652,7 @@ func TestSendPrepareResponse(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 		}
-		compCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+		compCtx := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 		preparePlan, err := buildPlan(context.TODO(), nil, compCtx, st)
 		if err != nil {
 			t.Error(err)
@@ -2723,7 +2723,7 @@ func TestSendPrepareResponse(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 		}
-		compCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+		compCtx := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 		preparePlan, err := buildPlan(context.TODO(), nil, compCtx, st)
 		if err != nil {
 			t.Error(err)
@@ -2931,14 +2931,14 @@ func TestJsonQuoteBinaryProtocolMetadata(t *testing.T) {
 			resultIndex: 1,
 			typ:         defines.MYSQL_TYPE_LONG_BLOB,
 			length:      uint32(types.MaxLongTextLen),
-			compilerCtx: plan.NewMockCompilerContext(false, newPlanTestProcess(t)),
+			compilerCtx: plan.NewMockCompilerContext(false, testutil.NewPlanProcess(t)),
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			conn := &prepareResponseCaptureConn{}
 			compilerCtx := test.compilerCtx
 			if compilerCtx == nil {
-				compilerCtx = plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+				compilerCtx = plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 			}
 			proto, proc, prepareStmt := newBinaryPrepareProtocolTestCaseWithConnAndContext(
 				t, test.sql, conn, compilerCtx)
@@ -3071,7 +3071,7 @@ func FuzzParseExecuteData(f *testing.F) {
 	if err != nil {
 		f.Error(err)
 	}
-	compCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(f))
+	compCtx := plan.NewEmptyCompilerContext(testutil.NewPlanProcess(f))
 	preparePlan, err := buildPlan(context.TODO(), nil, compCtx, st)
 	if err != nil {
 		f.Error(err)
@@ -3123,7 +3123,7 @@ func newBinaryPrepareProtocolTestCase(t *testing.T, sql string) (*MysqlProtocolI
 }
 
 func newBinaryPrepareProtocolTestCaseWithConn(t *testing.T, sql string, conn net.Conn) (*MysqlProtocolImpl, *process.Process, *PrepareStmt) {
-	return newBinaryPrepareProtocolTestCaseWithConnAndContext(t, sql, conn, plan.NewEmptyCompilerContext(newPlanTestProcess(t)))
+	return newBinaryPrepareProtocolTestCaseWithConnAndContext(t, sql, conn, plan.NewEmptyCompilerContext(testutil.NewPlanProcess(t)))
 }
 
 func newBinaryPrepareProtocolTestCaseWithConnAndContext(

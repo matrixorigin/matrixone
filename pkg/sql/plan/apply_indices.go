@@ -6261,8 +6261,8 @@ func (builder *QueryBuilder) regularIndexRangeFunctionsUsableAtPart(
 	}
 
 	if !indexTableStoresSerializedKey(idxDef) {
-		// A pair would be rebound as BETWEEN/IN_RANGE, whose mixed temporal
-		// precision contract need not equal the two original scalar comparisons.
+		// A pair may be rebound as IN_RANGE, which compares raw values and
+		// cannot convert mixed DATETIME/TIMESTAMP operands.
 		return partPos == 0 && (second == nil || !mixedTemporalIndexComparison(first) && !mixedTemporalIndexComparison(second))
 	}
 	indexedColPos, ok := tableDef.Name2ColIndex[catalog.ResolveAlias(idxDef.Parts[partPos])]
@@ -6821,6 +6821,7 @@ func (builder *QueryBuilder) applyIndicesForJoins(nodeID int32, node *plan.Node,
 
 	leftChild := builder.qry.Nodes[node.Children[0]]
 	if leftChild.NodeType != plan.Node_TABLE_SCAN {
+		builder.considerRecursiveIndex(node, colRefCnt)
 		return nodeID, nil
 	}
 	if builder.isScanProtected(leftChild.NodeId) || builder.isVectorRowFetchScan(leftChild.NodeId) {

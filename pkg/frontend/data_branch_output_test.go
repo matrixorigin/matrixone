@@ -46,6 +46,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pbtimestamp "github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -752,7 +753,7 @@ func TestMaterializeDiffOutputAsTable_InsertFailureDropsDestination(t *testing.T
 func TestMaterializeDiffOutputAsTable_PreservesTimestampInstants(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	fs := getPu(ses.GetService()).FileService
 	t.Cleanup(func() { ses.Close(); fs.Close(ctx) })
 	loc, err := time.LoadLocation("America/New_York")
@@ -3908,6 +3909,278 @@ func TestOnlineBranchApplyOrdersPreparationProductionAndCleanup(t *testing.T) {
 				if failure == "producer" || failure == "cancel" {
 					require.Zero(t, applies, "failed production must not flush buffered rows")
 				}
+			})
+		}
+	}
+}
+
+func TestDataBranchStageKeyNamesAvoidWritableCollisions(t *testing.T) {
+	for keyCount := 1; keyCount <= 4; keyCount++ {
+		for collisions := 0; collisions <= 5; collisions++ {
+			for _, upper := range []bool{false, true} {
+				t.Run(fmt.Sprintf("keys=%d/collisions=%d/upper=%t", keyCount, collisions, upper), func(t *testing.T) {
+					writable := make([]string, 0, keyCount*collisions)
+					for i := 0; i < keyCount; i++ {
+						for suffix := 0; suffix < collisions; suffix++ {
+							name := fmt.Sprintf("branch_apply_key_%d", i)
+							if suffix > 0 {
+								name = fmt.Sprintf("%s_%d", name, suffix)
+							}
+							if upper {
+								name = strings.ToUpper(name)
+							}
+							writable = append(writable, name)
+						}
+					}
+					got := dataBranchStageKeyNames(writable, keyCount)
+					require.Len(t, got, keyCount)
+					seen := make(map[string]bool, len(writable)+keyCount)
+					for _, name := range writable {
+						seen[strings.ToLower(name)] = true
+					}
+					for i, name := range got {
+						require.False(t, seen[strings.ToLower(name)], "stage alias %q collides", name)
+						seen[strings.ToLower(name)] = true
+						expected := fmt.Sprintf("branch_apply_key_%d", i)
+						if collisions != 0 {
+							expected = fmt.Sprintf("%s_%d", expected, collisions)
+						}
+						require.Equal(t, expected, name)
+					}
+					require.Equal(t, got, dataBranchStageKeyNames(writable, keyCount))
+				})
+			}
+		}
+	}
+	require.Empty(t, dataBranchStageKeyNames([]string{"branch_apply_key_0"}, 0))
+}
+
+func TestDataBranchMixedAssignmentsPreserveAtomicRowSemantics(t *testing.T) {
+	cases := []struct {
+		name   string
+		def    *plan.TableDef
+		atomic bool
+	}{
+		{"constraint free", &plan.TableDef{Cols: []*plan.ColDef{{Name: "qty"}, {Name: "status"}}}, false},
+		{"check", &plan.TableDef{Checks: []*plan.CheckDef{{}}}, true},
+		{"referencing FK", &plan.TableDef{Fkeys: []*plan.ForeignKeyDef{{}}}, true},
+		{"referenced FK", &plan.TableDef{RefChildTbls: []uint64{4}}, true},
+		{"generated", &plan.TableDef{Cols: []*plan.ColDef{{GeneratedCol: &plan.GeneratedCol{}}}}, true},
+		{"automatic update", &plan.TableDef{Cols: []*plan.ColDef{{OnUpdate: &plan.OnUpdate{}}}}, true},
+		{"unknown column", &plan.TableDef{Cols: []*plan.ColDef{nil}}, true},
+		{"unknown schema", nil, true},
+	}
+	for _, tc := range cases {
+		for _, ordinary := range []bool{false, true} {
+			for _, special := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/ordinary=%t/special=%t", tc.name, ordinary, special), func(t *testing.T) {
+					var ordinaryNames, specialNames []string
+					if ordinary {
+						ordinaryNames = []string{"qty"}
+					}
+					if special {
+						specialNames = []string{"status"}
+					}
+					atomic := dataBranchNeedsAtomicMixedUpdate(tc.def, ordinaryNames, specialNames)
+					require.Equal(t, tc.atomic && ordinary && special, atomic)
+					appender := sqlValuesAppender{batchInfo: &applyBatchInfo{atomicMixedUpdate: atomic}}
+					require.Equal(t, !atomic, dataBranchStagesUpdate(appender, true, false, false))
+					if atomic {
+						require.ErrorContains(t, flushStagedUpdateValues(t.Context(), nil, nil, []byte("(1,0,NULL,1)"), appender.batchInfo, func([]byte) error {
+							t.Fatal("must not execute partially staged assignments")
+							return nil
+						}), "update staging is unavailable")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDataBranchAtomicMixedUpdateFlushesEarlierOperations(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	baseRel := mock_frontend.NewMockRelation(ctrl)
+	baseRel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{DbName: "db1", Name: "t1"}).AnyTimes()
+	tblStuff := tableStuff{baseRel: baseRel}
+	tblStuff.def.baseColNames = []string{"id", "qty", "status"}
+	tblStuff.def.colTypes = []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_varchar.ToType()}
+	tblStuff.def.pkColIdxes = []int{0}
+	tblStuff.def.writableIdxes = []int{0, 1, 2}
+	for _, failFlush := range []bool{false, true} {
+		t.Run(fmt.Sprint(failFlush), func(t *testing.T) {
+			batchInfo := &applyBatchInfo{
+				dbName: "db1", baseTable: "t1", deleteTable: "__mo_diff_del_x",
+				deleteKeyNames: []string{"id"}, deleteStageNames: []string{"branch_apply_key_0"},
+				deleteKeyTypes: []types.Type{types.T_int64.ToType()},
+				writableNames:  []string{"id", "qty", "status"}, atomicMixedUpdate: true,
+			}
+			var out, deleteBuf, insertBuf, tmp bytes.Buffer
+			deleteCnt, insertCnt := 0, 0
+			flushErr := errors.New("failed to flush preceding delete")
+			appender := sqlValuesAppender{ctx: t.Context(), tblStuff: tblStuff, batchInfo: batchInfo,
+				deleteCnt: &deleteCnt, deleteBuf: &deleteBuf, insertCnt: &insertCnt, insertBuf: &insertBuf,
+				writeFile: func(b []byte) error {
+					if failFlush {
+						return flushErr
+					}
+					_, err := out.Write(b)
+					return err
+				},
+			}
+			require.NoError(t, appender.appendRow(diffDelete, []byte("(1)")))
+			require.Empty(t, out.String())
+			err := appendOrExecuteDataBranchApplyRow(t.Context(), nil, tblStuff, diffInsert, []any{int64(2), int64(0), nil}, &tmp, appender, true, false)
+			if failFlush {
+				require.ErrorIs(t, err, flushErr)
+				require.Empty(t, out.String())
+				return
+			}
+			require.NoError(t, err)
+			deletePos := strings.Index(out.String(), "delete from `db1`.`t1` where")
+			updatePos := strings.Index(out.String(), "update `db1`.`t1` set")
+			require.GreaterOrEqual(t, deletePos, 0)
+			require.Greater(t, updatePos, deletePos)
+			require.NotContains(t, out.String(), "on duplicate key update")
+			require.Zero(t, deleteCnt)
+		})
+	}
+}
+
+func TestDataBranchDirectUpdateSequenceWatermark(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	baseRel := mock_frontend.NewMockRelation(ctrl)
+	baseRel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{DbName: "db1", Name: "t1"}).AnyTimes()
+	key := sequenceWatermarkKey{"db1", "s"}
+	for value := int64(-128); value <= 128; value++ {
+		for _, restoreMissing := range []bool{false, true} {
+			for _, failure := range []string{"none", "flush", "execute"} {
+				t.Run(fmt.Sprintf("%d/%t/%s", value, restoreMissing, failure), func(t *testing.T) {
+					tracker := &sequenceWatermarkTracker{
+						dstDB: "db1",
+						cols:  map[int]sequenceWatermarkKey{1: key},
+						items: make(map[sequenceWatermarkKey]*sequenceWatermark),
+					}
+					tblStuff := tableStuff{baseRel: baseRel, seqWatermarks: tracker}
+					tblStuff.def.baseColNames = []string{"id", "payload", "status"}
+					tblStuff.def.colTypes = []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_varchar.ToType()}
+					tblStuff.def.pkColIdxes = []int{0}
+					tblStuff.def.writableIdxes = []int{0, 1, 2}
+					batchInfo := &applyBatchInfo{
+						dbName: "db1", baseTable: "t1", deleteTable: "__mo_diff_del_x",
+						deleteKeyNames: []string{"id"}, deleteStageNames: []string{"branch_apply_key_0"},
+						deleteKeyTypes:    []types.Type{types.T_int64.ToType()},
+						writableNames:     []string{"id", "payload", "status"},
+						updateValueIdxes:  []int{0, 1, 2, 0},
+						atomicMixedUpdate: true,
+					}
+					var out, deleteBuf, insertBuf, tmp bytes.Buffer
+					deleteCnt, insertCnt := 0, 0
+					injected := errors.New("sequence watermark apply failure")
+					appender := sqlValuesAppender{ctx: t.Context(), tblStuff: tblStuff, batchInfo: batchInfo,
+						deleteCnt: &deleteCnt, deleteBuf: &deleteBuf, insertCnt: &insertCnt, insertBuf: &insertBuf,
+						writeFile: func(b []byte) error {
+							if failure == "flush" {
+								return injected
+							}
+							if failure == "execute" &&
+								(strings.HasPrefix(string(b), "update ") || strings.HasPrefix(string(b), "insert into `db1`.`t1`")) {
+								return injected
+							}
+							_, err := out.Write(b)
+							return err
+						},
+					}
+					require.NoError(t, appender.appendRow(diffDelete, []byte("(1)")))
+					err := appendOrExecuteDataBranchApplyRow(t.Context(), nil, tblStuff, diffInsert, []any{int64(2), value, nil}, &tmp, appender, true, restoreMissing)
+					if failure != "none" {
+						require.ErrorIs(t, err, injected)
+						require.True(t, tracker.empty(), "failed apply must not record a watermark")
+						return
+					}
+					require.NoError(t, err)
+					wm := tracker.items[key]
+					require.NotNil(t, wm)
+					require.Equal(t, int64(1), wm.rowsCount)
+					require.Equal(t, uint64(value), wm.arms[function.SeqDomainInt64].min)
+					require.Equal(t, uint64(value), wm.arms[function.SeqDomainInt64].max)
+				})
+			}
+		}
+	}
+}
+
+func TestDataBranchStagedSequenceWatermarkCapture(t *testing.T) {
+	key := sequenceWatermarkKey{"db1", "s"}
+	for _, missingUpdateBuffer := range []bool{false, true} {
+		t.Run(fmt.Sprint(missingUpdateBuffer), func(t *testing.T) {
+			tracker := &sequenceWatermarkTracker{
+				dstDB: "db1",
+				cols:  map[int]sequenceWatermarkKey{1: key},
+				items: make(map[sequenceWatermarkKey]*sequenceWatermark),
+			}
+			tblStuff := tableStuff{seqWatermarks: tracker}
+			tblStuff.def.baseColNames = []string{"id", "payload"}
+			tblStuff.def.colTypes = []types.Type{types.T_int64.ToType(), types.T_int64.ToType()}
+			tblStuff.def.writableIdxes = []int{0, 1}
+			var d, i, tmp bytes.Buffer
+			dc, ic := 0, 0
+			appender := sqlValuesAppender{
+				ctx: t.Context(), tblStuff: tblStuff,
+				batchInfo: &applyBatchInfo{updateValueIdxes: []int{0, 1, 0}},
+				deleteCnt: &dc, deleteBuf: &d, insertCnt: &ic, insertBuf: &i,
+			}
+			if !missingUpdateBuffer {
+				appender.updateState = &dataBranchUpdateBuffer{}
+			}
+			err := appendDataBranchApplyRowAsSQLValues(t.Context(), nil, tblStuff, diffUpdate, []any{int64(1), int64(321)}, &tmp, appender)
+			if missingUpdateBuffer {
+				require.Error(t, err)
+				require.True(t, tracker.empty())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 1, appender.updateState.cnt)
+			wm := tracker.items[key]
+			require.NotNil(t, wm)
+			require.Equal(t, uint64(321), wm.arms[function.SeqDomainInt64].max)
+		})
+	}
+}
+
+func TestDataBranchSequenceWatermarkApplyKinds(t *testing.T) {
+	key := sequenceWatermarkKey{"db1", "s"}
+	for _, kind := range []string{diffInsert, diffUpdate, diffDelete} {
+		for _, common := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%t", kind, common), func(t *testing.T) {
+				tracker := &sequenceWatermarkTracker{dstDB: "db1",
+					cols:  map[int]sequenceWatermarkKey{1: key, 2: key},
+					items: make(map[sequenceWatermarkKey]*sequenceWatermark),
+				}
+				tblStuff := tableStuff{seqWatermarks: tracker}
+				tblStuff.def.colTypes = []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_int64.ToType()}
+				tblStuff.def.writableIdxes = []int{0, 1, 2}
+				tblStuff.def.commonWritableIdxes = []int{0, 1}
+				if common {
+					tblStuff.def.tarOnlyIdxes = []int{2}
+				}
+				updateIdxes := []int{0, 1, 2}
+				if common {
+					updateIdxes = []int{0, 1, 0}
+				}
+				captureDataBranchApplyWatermark(tblStuff, kind, []any{int64(1), int64(11), int64(22)}, &applyBatchInfo{updateValueIdxes: updateIdxes})
+				if kind == diffDelete {
+					require.True(t, tracker.empty())
+					return
+				}
+				wm := tracker.items[key]
+				require.NotNil(t, wm)
+				expected := uint64(22)
+				if common {
+					expected = 11
+				}
+				require.Equal(t, expected, wm.arms[function.SeqDomainInt64].max)
 			})
 		}
 	}

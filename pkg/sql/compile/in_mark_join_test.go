@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
@@ -192,7 +193,7 @@ func TestCompileJoinFallsBackForUnprovenMaterializedMarkKey(t *testing.T) {
 }
 
 func TestCompileBroadcastCompositeMarkExpressionsUseHashJoin(t *testing.T) {
-	compilerCtx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+	compilerCtx := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	statements, err := mysql.Parse(
 		compilerCtx.GetContext(),
 		`select (n.n_nationkey + 0, n.n_regionkey + 0) in (
@@ -275,7 +276,7 @@ func TestCompileBroadcastCompositeMarkExpressionsUseHashJoin(t *testing.T) {
 }
 
 func TestCompileNullableNotExistsAntiJoinUsesHashJoin(t *testing.T) {
-	compilerCtx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+	compilerCtx := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 	statements, err := mysql.Parse(
 		compilerCtx.GetContext(),
 		`select n.n_nationkey
@@ -340,7 +341,7 @@ func TestCompileArithmeticExistenceUsesHashJoin(t *testing.T) {
 		{"nullable disjunction", `select exists (select 1 from tpch.region r where r.r_comment=n.n_comment or r.r_comment=n.n_name) from tpch.nation n`, plan.Node_MARK, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t))
 			statements, err := mysql.Parse(ctx.GetContext(), tc.sql, 1)
 			require.NoError(t, err)
 			require.Len(t, statements, 1)

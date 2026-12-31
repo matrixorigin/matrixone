@@ -2680,3 +2680,71 @@ func buildPickStreamingBatch(t *testing.T, mp *mpool.MPool, colTypes []types.Typ
 	bat.SetRowCount(len(rows))
 	return bat
 }
+
+func TestDirectPickCloneCommit(t *testing.T) {
+	fork, commit := types.BuildTS(5, 0), types.BuildTS(6, 1)
+	direct := branchMetaInfo{
+		lcaTableId:          1,
+		pathFromLCAToTar:    []uint64{1},
+		pathFromLCAToBase:   []uint64{1, 2},
+		pathFromLCAToBaseTS: []types.TS{{}, fork},
+	}
+	require.True(t, direct.directPickCloneCommit(1, 2, commit))
+	require.False(t, direct.directPickCloneCommit(1, 2, fork))
+	require.False(t, direct.directPickCloneCommit(1, 2, fork.Prev()))
+	require.False(t, direct.directPickCloneCommit(2, 1, commit))
+	require.False(t, direct.directPickCloneCommit(1, 3, commit))
+	for _, change := range []func(*branchMetaInfo){
+		func(m *branchMetaInfo) { m.pathFromLCAToTar = []uint64{1, 3} },
+		func(m *branchMetaInfo) { m.pathFromLCAToBase = []uint64{1, 3, 2} },
+		func(m *branchMetaInfo) { m.pathFromLCAToBaseLineageOnly = []bool{false, true} },
+		func(m *branchMetaInfo) { m.pathFromLCAToBaseClearsRows = []bool{false, true} },
+		func(m *branchMetaInfo) { m.pathFromLCAToBaseTS = []types.TS{{}, {}} },
+	} {
+		m := direct
+		change(&m)
+		require.False(t, m.directPickCloneCommit(1, 2, commit))
+	}
+}
+
+type pickCommitHandle struct {
+	stubEngineChangesHandle
+	closed bool
+}
+
+func (h *pickCommitHandle) Close() error {
+	h.closed = true
+	return nil
+}
+
+func TestScanPickParentCommit(t *testing.T) {
+	mp := mpool.MustNewZero()
+	keys, err := databranchutils.NewBranchHashmap(databranchutils.WithBranchHashmapShardCount(1))
+	require.NoError(t, err)
+	defer keys.Close()
+	scan := func(ctx context.Context, handle *pickCommitHandle) error {
+		err := scanPickParentCommit(ctx, mp, handle, dataBranchKeySet{keys}, 1, types.T_int64)
+		require.True(t, handle.closed)
+		require.Zero(t, mp.CurrNB())
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h := &pickCommitHandle{}
+	require.ErrorIs(t, scan(ctx, h), context.Canceled)
+	require.Zero(t, h.idx)
+
+	ctx = context.Background()
+	gap := moerr.NewFileNotFound(ctx, "clone commit history")
+	data := func() *batch.Batch {
+		return buildHashDiffDataBatch(t, mp, [][]any{{int64(1), "a", "b", "c"}})
+	}
+	h = &pickCommitHandle{}
+	h.responses = []stubEngineChangesHandleResponse{
+		{data: data()},
+		{data: data(), tombstone: data(), err: gap},
+	}
+	require.ErrorIs(t, scan(ctx, h), gap)
+	require.Equal(t, 2, h.idx)
+}

@@ -52,7 +52,7 @@ func TestInsertCTEPhysicalTarget(t *testing.T) {
 				insert := statement.(*tree.Insert)
 				originalRows, originalWith, outerWith := insert.Rows, insert.Rows.With, insert.With
 				for range 2 {
-					mock := NewMockOptimizer(true, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					var p *Plan
 					if legacy {
 						p, err = buildInsert(insert, mock.CurrentContext(), false, false)
@@ -111,9 +111,8 @@ func TestUpdateCTETargetNamespace(t *testing.T) {
 		{"USING physical right", "with q as (select 1 as n_nationkey) update q right join nation using(n_nationkey) set n_nationkey=2", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
-			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			p, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 			if tc.wantError != "" {
@@ -135,7 +134,7 @@ func TestUpdateCTETargetNamespace(t *testing.T) {
 
 func TestInsertCTEFailedBindingPreservesSourceScope(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		stmt, err := mysql.ParseOne(t.Context(), "with nation as (select 1 as id) insert into nation select missing_col,'x',0,'c' from nation", 1)
 		require.NoError(t, err)
 		defer stmt.Free()
@@ -155,7 +154,7 @@ func TestInsertCTEFailedBindingPreservesSourceScope(t *testing.T) {
 }
 
 func TestUpdateQualifiedCTETargetMetadata(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := mysql.ParseOne(t.Context(), "with nation as (select 1 as id) update tpch.nation set n_name='x'", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
@@ -175,7 +174,7 @@ func TestUpdateGeneratedDefaultTargetScope(t *testing.T) {
 		{"update emp set sal=99 where empno=1", true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			setMockGeneratedColumn(t, mock, "emp", "sal", "comm")
 			p, err := runOneStmt(mock, t, tc.sql)
 			if tc.reject {
@@ -194,7 +193,7 @@ func TestUpdateTargetScopeCaptureRestored(t *testing.T) {
 		{"update nation set wrong.nation.n_name='x' from nation2 where nation.n_nationkey=nation2.n_nationkey", "unknown UPDATE target"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -229,7 +228,7 @@ func TestInsertCTEDeclarationScopeErrors(t *testing.T) {
 				insert := stmt.(*tree.Insert)
 				rows, sourceWith, outerWith := insert.Rows, insert.Rows.With, insert.With
 				for range 2 {
-					mock := NewMockOptimizer(true, newPlanTestProcess(t))
+					mock := newTestOptimizer(t)
 					if legacy {
 						_, err = buildInsert(insert, mock.CurrentContext(), false, false)
 					} else {

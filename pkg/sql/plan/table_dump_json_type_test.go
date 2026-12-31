@@ -21,8 +21,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -46,17 +44,13 @@ func requireTableDumpJSONTypeOverloads(t *testing.T, def *planpb.TableDef, overl
 }
 
 func TestTableDumpJSONTypeBindingCompatibility(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `create table t (
+	compiler := newTestCompiler(t, false)
+	built := mustPlanWithContext(t, t.Context(), compiler, `create table t (
 		id int primary key,
 		doc json,
 		kind varchar(32) generated always as (json_type(doc)) stored,
 		constraint valid_kind check (json_type(doc) in ('INTEGER', 'UNSIGNED INTEGER'))
-	)`, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	)`)
 	fresh := built.GetDdl().GetCreateTable().GetTableDef()
 	requireTableDumpJSONTypeOverloads(t, fresh, 1)
 
@@ -89,8 +83,7 @@ func TestTableDumpJSONTypeBindingCompatibility(t *testing.T) {
 			beforeTarget := proto.Clone(tc.target)
 			beforeSupplied := proto.Clone(tc.supplied)
 			for range 2 {
-				sensitive, err := AnalyzeTableDumpBindings(compiler, tc.target, tc.supplied)
-				require.NoError(t, err)
+				sensitive := mustAnalyzeDumpBindings(t, compiler, tc.target, tc.supplied)
 				require.True(t, sensitive)
 			}
 			require.True(t, proto.Equal(beforeTarget, tc.target))
@@ -98,10 +91,9 @@ func TestTableDumpJSONTypeBindingCompatibility(t *testing.T) {
 		})
 	}
 
-	sensitive, err := AnalyzeTableDumpBindings(compiler, fresh, nil)
-	require.NoError(t, err)
+	sensitive := mustAnalyzeDumpBindings(t, compiler, fresh, nil)
 	require.True(t, sensitive)
-	_, _, err = RecoverTableDumpV1Bindings(compiler, fresh)
+	_, _, err := RecoverTableDumpV1Bindings(compiler, fresh)
 	require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
 	_, _, err = RecoverTableDumpV1BindingsForEra(compiler, fresh, TableDumpV1RandomBytesReleased)
 	require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
@@ -116,10 +108,8 @@ func TestTableDumpJSONTypeBindingCompatibility(t *testing.T) {
 	var restored planpb.TableDef
 	require.NoError(t, proto.Unmarshal(encoded, &restored))
 	requireTableDumpJSONTypeOverloads(t, &restored, 0)
-	_, err = AnalyzeTableDumpBindings(compiler, &restored, &restored)
-	require.NoError(t, err)
-	_, err = AnalyzeTableDumpBindings(compiler, fresh, &restored)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, &restored, &restored)
+	mustAnalyzeDumpBindings(t, compiler, fresh, &restored)
 
 	forged := proto.Clone(&restored).(*planpb.TableDef)
 	changed := false
@@ -146,14 +136,10 @@ func TestTableDumpVerifiesV429JSONTypeBindings(t *testing.T) {
 	require.NoError(t, extra.Unmarshal(extraBytes))
 	require.Len(t, extra.Checks, 1)
 
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table released_json_type ("+
+	compiler := newTestCompiler(t, false)
+	built := mustPlanWithContext(t, t.Context(), compiler, "create table released_json_type ("+
 		"id int primary key, doc json, kind varchar(32) generated always as (JSON_TYPE(doc)) stored, "+
-		"constraint released_json_type_integer check (JSON_TYPE(`doc`) = 'INTEGER'))", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+		"constraint released_json_type_integer check (JSON_TYPE(`doc`) = 'INTEGER'))")
 	target := built.GetDdl().GetCreateTable().GetTableDef()
 	stored := proto.Clone(target).(*planpb.TableDef)
 	stored.Checks = extra.Checks
@@ -169,8 +155,7 @@ func TestTableDumpVerifiesV429JSONTypeBindings(t *testing.T) {
 		{name: "old payload into fresh target", target: target, supplied: stored},
 	} {
 		t.Run(pair.name, func(t *testing.T) {
-			sensitive, err := AnalyzeTableDumpBindings(compiler, pair.target, pair.supplied)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, pair.target, pair.supplied)
 			require.True(t, sensitive)
 		})
 	}
@@ -194,6 +179,5 @@ func TestTableDumpVerifiesV429JSONTypeBindings(t *testing.T) {
 	require.NoError(t, err)
 	var restored planpb.TableDef
 	require.NoError(t, proto.Unmarshal(encoded, &restored))
-	_, err = AnalyzeTableDumpBindings(compiler, &restored, &restored)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, &restored, &restored)
 }

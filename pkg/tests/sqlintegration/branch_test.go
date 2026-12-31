@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -58,14 +57,12 @@ func runIssue26111DataBranchDatabaseWithCyclicForeignKeys(t *testing.T, c embed.
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
-	cn, err := c.GetCNService(0)
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, c, 0)
 	port := cn.GetServiceConfig().CN.Frontend.Port
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 	db.SetMaxOpenConns(1)
 	defer db.Close()
-	execSQLRequire(t, ctx, db, "set role moadmin")
+	testutils.RequireExec(t, ctx, db, "set role moadmin")
 	require.NoError(t, testutils.WaitSystemBootstrap(ctx, db))
 
 	const (
@@ -77,25 +74,25 @@ func runIssue26111DataBranchDatabaseWithCyclicForeignKeys(t *testing.T, c embed.
 		existingTarget = issue26111ExistingTarget
 		targetAccount  = issue26111TargetAccount
 	)
-	execSQLRequire(t, ctx, db, "create database `"+sourceDB+"`")
-	execSQLRequire(t, ctx, db, "create table `"+sourceDB+"`.`a` (id int primary key, b_id int)")
-	execSQLRequire(t, ctx, db, "create table `"+sourceDB+"`.`b` (id int primary key, a_id int, constraint `fk_b_a` foreign key (a_id) references `"+sourceDB+"`.`a`(id))")
-	execSQLRequire(t, ctx, db, "alter table `"+sourceDB+"`.`a` add constraint `fk_a_b` foreign key (b_id) references `"+sourceDB+"`.`b`(id)")
-	execSQLRequire(t, ctx, db, "insert into `"+sourceDB+"`.`a` values (1, null)")
-	execSQLRequire(t, ctx, db, "insert into `"+sourceDB+"`.`b` values (1, 1)")
-	execSQLRequire(t, ctx, db, "update `"+sourceDB+"`.`a` set b_id = 1 where id = 1")
-	execSQLRequire(t, ctx, db, "create database `"+existingTarget+"`")
-	_, err = db.ExecContext(ctx, "data branch create database `"+existingTarget+"` from `"+sourceDB+"`")
+	testutils.RequireExec(t, ctx, db, "create database `"+sourceDB+"`")
+	testutils.RequireExec(t, ctx, db, "create table `"+sourceDB+"`.`a` (id int primary key, b_id int)")
+	testutils.RequireExec(t, ctx, db, "create table `"+sourceDB+"`.`b` (id int primary key, a_id int, constraint `fk_b_a` foreign key (a_id) references `"+sourceDB+"`.`a`(id))")
+	testutils.RequireExec(t, ctx, db, "alter table `"+sourceDB+"`.`a` add constraint `fk_a_b` foreign key (b_id) references `"+sourceDB+"`.`b`(id)")
+	testutils.RequireExec(t, ctx, db, "insert into `"+sourceDB+"`.`a` values (1, null)")
+	testutils.RequireExec(t, ctx, db, "insert into `"+sourceDB+"`.`b` values (1, 1)")
+	testutils.RequireExec(t, ctx, db, "update `"+sourceDB+"`.`a` set b_id = 1 where id = 1")
+	testutils.RequireExec(t, ctx, db, "create database `"+existingTarget+"`")
+	_, err := db.ExecContext(ctx, "data branch create database `"+existingTarget+"` from `"+sourceDB+"`")
 	require.Error(t, err)
 	var foreignKeyChecks int
 	require.NoError(t, db.QueryRowContext(ctx, "select @@session.foreign_key_checks").Scan(&foreignKeyChecks))
 	require.Equal(t, 1, foreignKeyChecks)
 
-	execSQLRequire(t, ctx, db, "create snapshot "+snapshotName+" for database `"+sourceDB+"`")
-	execSQLRequire(t, ctx, db, "data branch create database `"+branchDB+"` from `"+sourceDB+"`")
-	execSQLRequire(t, ctx, db, "data branch create database `"+snapshotBranch+"` from `"+sourceDB+"` {snapshot='"+snapshotName+"'}")
+	testutils.RequireExec(t, ctx, db, "create snapshot "+snapshotName+" for database `"+sourceDB+"`")
+	testutils.RequireExec(t, ctx, db, "data branch create database `"+branchDB+"` from `"+sourceDB+"`")
+	testutils.RequireExec(t, ctx, db, "data branch create database `"+snapshotBranch+"` from `"+sourceDB+"` {snapshot='"+snapshotName+"'}")
 	targetAccountID := testutils.CreateAccount(t, c, targetAccount, "111")
-	execSQLRequire(t, ctx, db, "data branch create database `"+accountBranch+"` from `"+sourceDB+"` {snapshot='"+snapshotName+"'} to account `"+targetAccount+"`")
+	testutils.RequireExec(t, ctx, db, "data branch create database `"+accountBranch+"` from `"+sourceDB+"` {snapshot='"+snapshotName+"'} to account `"+targetAccount+"`")
 	var count int
 	require.NoError(t, db.QueryRowContext(ctx,
 		"select count(*) from mo_catalog.mo_database where account_id = ? and datname = ?", targetAccountID, accountBranch).Scan(&count))
@@ -118,10 +115,9 @@ func runIssue26111DataBranchDatabaseWithCyclicForeignKeys(t *testing.T, c embed.
 	// The cross-account DDL returns only after commit. Verify visibility and FK
 	// enforcement through the target account's public SQL path instead of three
 	// open-ended catalog polling loops.
-	targetDB, err := sql.Open("mysql", fmt.Sprintf(
+	targetDB := testutils.OpenMySQL(t, fmt.Sprintf(
 		"%s#root#accountadmin:111@tcp(127.0.0.1:%d)/%s", targetAccount, port, accountBranch,
 	))
-	require.NoError(t, err)
 	defer targetDB.Close()
 	require.NoError(t, targetDB.PingContext(ctx))
 	require.NoError(t, targetDB.QueryRowContext(ctx,
@@ -149,5 +145,5 @@ func runIssue26111DataBranchDatabaseWithCyclicForeignKeys(t *testing.T, c embed.
 
 	// Keep database lifecycle as an explicit product oracle, separate from fixture
 	// cleanup: a branch with restored cyclic foreign keys must remain droppable.
-	execSQLRequire(t, ctx, db, "drop database `"+branchDB+"`")
+	testutils.RequireExec(t, ctx, db, "drop database `"+branchDB+"`")
 }

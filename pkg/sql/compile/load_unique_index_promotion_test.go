@@ -460,7 +460,7 @@ func TestAnalyzeLoadUniqueIndexPromotionMatchesPlannerShape(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	mock := plan2.NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := plan2.NewMockOptimizer(testutil.NewPlanProcess(t))
 	ctx := mock.CurrentContext().(*plan2.MockCompilerContext)
 	previous := *ctx
 	ctx.ResolveVariableFunc = func(name string, system, global bool) (interface{}, error) {

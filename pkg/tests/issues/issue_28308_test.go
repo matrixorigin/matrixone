@@ -32,18 +32,15 @@ func TestIssue28308AffectedRowsExcludeForeignKeySideEffects(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false",
 			cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
@@ -111,8 +108,7 @@ func TestIssue28308AffectedRowsExcludeForeignKeySideEffects(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from cascade_grandchild where child_id = 11").Scan(&count))
 		require.Zero(t, count)
 
-		deleteStmt, err := conn.PrepareContext(ctx, "delete from cascade_parent where id = ?")
-		require.NoError(t, err)
+		deleteStmt := testutils.RequirePrepare(t, ctx, conn, "delete from cascade_parent where id = ?")
 		defer deleteStmt.Close()
 		result, err := deleteStmt.ExecContext(ctx, 2)
 		require.NoError(t, err)

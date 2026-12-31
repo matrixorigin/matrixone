@@ -16,12 +16,11 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,17 +28,15 @@ func TestHavingAliasCollision(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists having_alias_collision")
 		for _, s := range []string{"create database having_alias_collision", "use having_alias_collision", "set session sql_mode='ONLY_FULL_GROUP_BY'", "create table g2(id int primary key,k int,v double,s varchar(20))", "insert into g2 values(1,NULL,10,'a'),(2,NULL,20,'b'),(3,1,30,NULL),(4,1,NULL,'c'),(5,2,40,'d'),(6,2,50,NULL)",
 			"create table a(k int,v int)", "create table b(k int)",
 			"insert into a values(1,10)", "insert into b values(2)"} {
-			execSQLRequire(t, ctx, db, s)
+			testutils.RequireExec(t, ctx, db, s)
 		}
 		for _, tc := range []struct {
 			name, q string
@@ -80,8 +77,7 @@ func TestHavingAliasCollision(t *testing.T) {
 			})
 		}
 		t.Run("prepared-reuse", func(t *testing.T) {
-			stmt, err := db.PrepareContext(ctx, "select k,sum(v) as s from g2 group by k having s=?")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, "select k,sum(v) as s from g2 group by k having s=?")
 			defer stmt.Close()
 			for _, tc := range []struct {
 				value int
@@ -93,7 +89,7 @@ func TestHavingAliasCollision(t *testing.T) {
 			}
 		})
 		t.Run("mode-off", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "set session sql_mode=''")
+			testutils.RequireExec(t, ctx, db, "set session sql_mode=''")
 			rows, err := db.QueryContext(ctx, "select k,sum(v) as s from g2 group by k having s=30")
 			require.NoError(t, err)
 			require.ElementsMatch(t, []string{"NULL:30", "1:30"}, readWindowNullRows(t, rows))

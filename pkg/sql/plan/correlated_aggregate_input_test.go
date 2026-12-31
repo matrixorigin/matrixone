@@ -15,9 +15,12 @@
 package plan
 
 import (
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -84,9 +87,7 @@ func TestShareCorrelatedAggregateInput(t *testing.T) {
 
 	// Each case breaks one premise; sharing would change the aggregate's
 	// groups, so lineitem must still be read for each side.
-	separate := []struct {
-		name, sql string
-	}{
+	separate := []namedSQL{
 		{"outer filters the input more", q17(" and l_shipmode = 'AIR'", "")},
 		{"subquery filters the input more", q17("", " and l_shipmode = 'AIR'")},
 		{"outer relation not unique on the key",
@@ -167,4 +168,85 @@ func sinkScans(q *planpb.Query) (n int) {
 		}
 	}
 	return
+}
+
+func TestCorrelatedAggregateDimensionCost(t *testing.T) {
+	data, err := os.ReadFile("tpch/q2.sql")
+	require.NoError(t, err)
+	sql := string(data)
+	t.Run("unknown inventory", func(t *testing.T) {
+		setPlanTestCNs(t, 0)
+		require.Zero(t, sinkScans(tpchSF100PlanSQL(t, sql)))
+	})
+	t.Run("multiple CNs", func(t *testing.T) {
+		setPlanTestCNs(t, 2)
+		require.Zero(t, sinkScans(tpchSF100PlanSQL(t, sql)))
+	})
+	setPlanTestCNs(t, 1)
+	plan := tpchSF100PlanSQL(t, sql)
+	disabled := tpchSF100PlanSQLWithHints(t, sql, "sharedComputation=1")
+	require.Equal(t, 2, sinkScans(plan))
+	require.Zero(t, sinkScans(disabled))
+	require.Equal(t, resultColumnOrigins(disabled), resultColumnOrigins(plan))
+
+	t.Run("skewed part keys", func(t *testing.T) {
+		// Only two million of the twenty million part keys occur in partsupp.
+		// NDV cannot tell whether the selected 1% of parts carry most rows.
+		// The estimate admits two readers for 80M rows, but the same
+		// selectivity on a much larger input must still respect the spill cap.
+		query := strings.Replace(sql, "and p_type like '%TIN'", "", 1)
+		require.NotEqual(t, sql, query)
+		rows := tpchSF100Rows()
+		ndv := map[string]float64{"ps_partkey": 2_000_000, "p_size": 100}
+		readers := func(count float64) int {
+			t.Helper()
+			rows["partsupp"] = count
+			ctx := newTPCHCompilerWithStats(t, "", rows, ndv)
+			// The mock's 1 MiB memory limit would mask spill admission.
+			ctx.GetProcess().Base.Lim.Size = 1 << 30
+			stmt := mustParseStmt(t, ctx.GetContext(), query)
+			defer stmt.Free()
+			q, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
+			require.NoError(t, err)
+			return sinkScans(q)
+		}
+		require.Equal(t, 2, readers(80_000_000))
+		require.Zero(t, readers(2_000_000_000))
+	})
+
+	t.Run("bound execution", func(t *testing.T) {
+		// A projection-only parameter keeps the cost inputs unchanged. The
+		// bound plan can outlive the current single-CN placement.
+		ctx := newTPCHCompilerWithStats(t, "", tpchSF100Rows(), nil)
+		query := strings.Replace(sql, "select", "select ? as marker,", 1)
+		stmt := mustParseStmt(t, ctx.GetContext(), query)
+		defer stmt.Free()
+
+		proc := ctx.GetProcess()
+		params := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+		defer params.Free(proc.Mp())
+		require.NoError(t, vector.AppendBytes(params, []byte("7"), false, proc.Mp()))
+		proc.SetPrepareParams(params)
+		defer proc.SetPrepareParams(nil)
+		source := types.T_int64.ToType()
+		bound, err := BuildPreparedExecutionPlan(ctx, stmt,
+			[]PreparedSourceBinding{{Position: 0, Type: source}},
+			[]any{ParamValue{Value: int64(7), SourceType: source, HasSourceType: true}})
+		require.NoError(t, err)
+		require.Zero(t, sinkScans(bound.Plan.GetQuery()))
+	})
+
+	// Keep the aggregate and outer restrictions identical in both cases.
+	// Joining suppliers by nation instead of their primary key can multiply
+	// each partsupp row. A missing equality can do the same.
+	for _, tc := range []namedSQL{
+		{"non-unique supplier key", "s_nationkey = ps_suppkey"},
+		{"cartesian step", "s_suppkey > 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := strings.ReplaceAll(sql, "s_suppkey = ps_suppkey", tc.sql)
+			require.NotEqual(t, sql, query)
+			require.Zero(t, sinkScans(tpchSF100PlanSQL(t, query)))
+		})
+	}
 }

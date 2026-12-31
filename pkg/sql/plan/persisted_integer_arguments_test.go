@@ -24,8 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -39,7 +37,7 @@ func persistedIntegerResultString(result *vector.Vector, row int) string {
 }
 
 func TestPersistedIntegerArgumentGeneratedAndCheck(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := testutil.NewProcess(t)
 	for _, tc := range []struct {
 		name, sqlType, argument string
@@ -69,11 +67,7 @@ func TestPersistedIntegerArgumentGeneratedAndCheck(t *testing.T) {
 			if tc.callTemplate != "" {
 				call = fmt.Sprintf(tc.callTemplate, tc.argument)
 			}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, fmt.Sprintf("create table t(a %s,g varchar(64) generated always as (%s) stored,check(length(%s)>=0))", tc.sqlType, call, call), 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), ctx, fmt.Sprintf("create table t(a %s,g varchar(64) generated always as (%s) stored,check(length(%s)>=0))", tc.sqlType, call, call))
 			original := built.GetDdl().GetCreateTable().GetTableDef()
 			require.NotNil(t, original)
 			wire, err := proto.Marshal(original)
@@ -95,8 +89,7 @@ func TestPersistedIntegerArgumentGeneratedAndCheck(t *testing.T) {
 			// Restore from the original SQL independently of the serialized execution
 			// expression. The catalog stores AST spelling, not formatted private CASTs.
 			bindSource := func(sql string) *planpb.Expr {
-				parsed, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+sql, 1)
-				require.NoError(t, err)
+				parsed := mustParseStmt(t, t.Context(), "select "+sql)
 				defer parsed.Free()
 				ast := parsed.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 				typ := types.T_float64.ToType()
@@ -137,8 +130,7 @@ func TestPersistedIntegerArgumentGeneratedAndCheck(t *testing.T) {
 				{"protobuf check", loaded.Checks[0].Check, true}, {"SQL check", sqlCheck, true},
 			} {
 				t.Run(candidate.name, func(t *testing.T) {
-					executor, err := colexec.NewExpressionExecutor(proc, candidate.expr)
-					require.NoError(t, err)
+					executor := mustNewExecutor(t, proc, candidate.expr)
 					defer executor.Free()
 					result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 					if tc.overflow {
@@ -160,17 +152,13 @@ func TestPersistedIntegerArgumentGeneratedAndCheck(t *testing.T) {
 }
 
 func TestPersistedIntegerArgumentDefaultOrigin(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := testutil.NewProcess(t)
 	for _, tc := range []struct{ source, want string }{
 		{"1.5e0", "a.b"}, {"cast(1.5 as double)", "a"}, {"2.5", "a.b.c"},
 	} {
 		t.Run(tc.source, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table t(a varchar(64) default (substring_index('a.b.c.d','.',"+tc.source+")))", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), ctx, "create table t(a varchar(64) default (substring_index('a.b.c.d','.',"+tc.source+")))")
 			var def *planpb.Default
 			for _, col := range built.GetDdl().GetCreateTable().GetTableDef().Cols {
 				if col.Name == "a" {
@@ -182,8 +170,7 @@ func TestPersistedIntegerArgumentDefaultOrigin(t *testing.T) {
 			require.NoError(t, err)
 			var restored planpb.Default
 			require.NoError(t, proto.Unmarshal(wire, &restored))
-			stmt2, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+restored.OriginString, 1)
-			require.NoError(t, err)
+			stmt2 := mustParseStmt(t, t.Context(), "select "+restored.OriginString)
 			defer stmt2.Free()
 			ast := stmt2.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			rebound, err := NewDefaultBinder(proc.Ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)

@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -73,10 +72,9 @@ func TestDropColumnPreservesIndexKeyPartOrder(t *testing.T) {
 		{keyParts: "a DESC, b ASC", want: "A"},
 	} {
 		t.Run(tc.keyParts, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			p, err := runOneStmt(mock, t, "CREATE TABLE drop_order (id INT PRIMARY KEY, a INT, b INT, "+
+			mock := newTestOptimizer(t)
+			p := mustPlan(t, mock, "CREATE TABLE drop_order (id INT PRIMARY KEY, a INT, b INT, "+
 				"KEY gone1(a DESC), UNIQUE KEY gone2(a DESC), KEY k("+tc.keyParts+"), UNIQUE KEY ku("+tc.keyParts+"))")
-			require.NoError(t, err)
 			def := p.GetDdl().GetCreateTable().GetTableDef()
 			original := make(map[string]*IndexDef, len(def.Indexes))
 			for _, index := range def.Indexes {
@@ -106,23 +104,21 @@ func TestDropColumnThenChangePreservesSurvivingIndexPrefix(t *testing.T) {
 		{keyParts: "a(2), b(3)"},
 	} {
 		t.Run(tc.keyParts, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			source, err := buildTestCreateTableStmt(mock, "CREATE TABLE drop_prefix "+
 				"(id INT PRIMARY KEY, a VARCHAR(10), b VARCHAR(10), KEY k("+tc.keyParts+"))")
 			require.NoError(t, err)
 			mock.ctxt.tables[source.Name] = source
 			mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
 			registerAlterIndexVisibilityRows(t, mock, source)
-			stmt, err := mysql.ParseOne(t.Context(), "ALTER TABLE drop_prefix DROP COLUMN a, CHANGE COLUMN b a VARCHAR(12)", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "ALTER TABLE drop_prefix DROP COLUMN a, CHANGE COLUMN b a VARCHAR(12)")
 			defer stmt.Free()
-			built, err := BuildPlan(&mock.ctxt, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, &mock.ctxt, stmt)
 
 			alter := built.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
 			// The COPY executor reconstructs the index by replaying this DDL.
-			replayed, err := buildTestCreateTableStmt(NewMockOptimizer(false, newPlanTestProcess(t)), alter.GetCreateTmpTableSql())
+			replayed, err := buildTestCreateTableStmt(newTestOptimizer(t), alter.GetCreateTmpTableSql())
 			require.NoError(t, err)
 			for _, def := range []*TableDef{alter.GetCopyTableDef(), replayed} {
 				require.Len(t, def.Indexes, 1)
@@ -298,7 +294,7 @@ func TestLowPrecisionFloatKeyParts(t *testing.T) {
 		require.NoError(t, checkPrimaryKeyPartType(ctx, plan.Type{Id: int32(id)}, "k"))
 	}
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, typ := range []string{"bf16", "float16", "float8", "float4"} {
 		for _, sql := range []string{
 			"create table lp (k " + typ + " primary key, v int)",
@@ -325,8 +321,7 @@ func TestLowPrecisionFloatKeyParts(t *testing.T) {
 			require.ErrorContains(t, err, "cannot be a cluster by key", sql)
 		}
 	}
-	_, err := runOneStmt(mock, t, "create table lp (id int, v vecf32(4)) cluster by (v)")
-	require.NoError(t, err)
+	mustPlan(t, mock, "create table lp (id int, v vecf32(4)) cluster by (v)")
 }
 
 // TestBuildColumnDomainExprLowPrecisionFloat checks that a column-domain rewrite over a

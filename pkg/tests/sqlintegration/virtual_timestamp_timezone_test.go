@@ -16,27 +16,24 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestVirtualTimestampColumnUsesReaderTimeZone(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const schema = "virtual_timestamp_reader_tz"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
@@ -52,8 +49,7 @@ func TestVirtualTimestampColumnUsesReaderTimeZone(t *testing.T) {
 		exec("create table t(id int primary key, ts timestamp(6) not null, d date as (date(ts)) virtual, s date as (date(ts)) stored, key kd(d))")
 		exec("set time_zone='+00:00'")
 		exec("insert into t(id,ts) values(1,'2024-02-29 23:30:00.123456'),(2,'2024-02-29 12:00:00.000000')")
-		prepared, err := conn.PrepareContext(ctx, "select count(*) from t force index(kd) where d=?")
-		require.NoError(t, err)
+		prepared := testutils.RequirePrepare(t, ctx, conn, "select count(*) from t force index(kd) where d=?")
 		defer prepared.Close()
 		exec("set time_zone='+08:00'")
 		var d, computed, stored string
@@ -200,22 +196,17 @@ func TestVirtualTimestampColumnUsesReaderTimeZone(t *testing.T) {
 
 func TestVirtualTimestampGeneratedDDLAdmission(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const schema = "virtual_timestamp_admission"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
-		_, err = conn.ExecContext(ctx, "create database "+schema)
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "use "+schema)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create database "+schema)
+		testutils.RequireExec(t, ctx, conn, "use "+schema)
 		create := func(name, sourceType string) string {
 			cols := []string{"source " + sourceType, "g0 date as (date(source)) virtual"}
 			for level := 1; level <= 16; level++ {
@@ -228,10 +219,9 @@ func TestVirtualTimestampGeneratedDDLAdmission(t *testing.T) {
 			}
 			return fmt.Sprintf("create table %s(%s)", name, strings.Join(cols, ","))
 		}
-		_, err = conn.ExecContext(ctx, create("too_large", "timestamp(6)"))
+		_, err := conn.ExecContext(ctx, create("too_large", "timestamp(6)"))
 		require.ErrorContains(t, err, "read-expression nodes")
-		_, err = conn.ExecContext(ctx, create("stable", "datetime(6)"))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, create("stable", "datetime(6)"))
 		_, err = conn.ExecContext(ctx, "alter table stable modify column source timestamp(6)")
 		require.ErrorContains(t, err, "read-expression nodes")
 	})

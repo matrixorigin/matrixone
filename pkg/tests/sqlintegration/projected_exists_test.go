@@ -17,8 +17,8 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 	"strings"
 	"testing"
@@ -29,10 +29,8 @@ func TestProjectedExistenceNullableKeys(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists projected_existence")
@@ -40,7 +38,7 @@ func TestProjectedExistenceNullableKeys(t *testing.T) {
 			"create table p(id int,tenant int,k int,v int)", "create table w(tenant int,k int,v int)",
 			"insert into p values(1,1,1,2),(2,1,1,9),(3,1,NULL,2),(4,1,3,2),(5,2,1,2),(6,9,1,2),(8,1,1,2)",
 			"insert into w values(1,1,NULL),(1,1,2),(1,1,2),(1,3,2),(2,1,NULL)"} {
-			execSQLRequire(t, ctx, db, q)
+			testutils.RequireExec(t, ctx, db, q)
 		}
 		query := `select t.id,
    exists(select 1 from w s where s.tenant=t.tenant and s.k=t.k and s.v=t.v),
@@ -78,12 +76,11 @@ func TestProjectedExistenceNullableKeys(t *testing.T) {
 			require.NoError(t, rows.Err())
 			require.Equal(t, expected, got)
 		}
-		statement, err := db.PrepareContext(ctx, query)
-		require.NoError(t, err)
+		statement := testutils.RequirePrepare(t, ctx, db, query)
 		defer statement.Close()
 		for _, empty := range []bool{false, true} {
 			if empty {
-				execSQLRequire(t, ctx, db, "truncate table w")
+				testutils.RequireExec(t, ctx, db, "truncate table w")
 				for _, row := range expected {
 					row[1], row[2], row[3], row[4] = 0, 1, 0, 1
 				}
@@ -115,8 +112,8 @@ func TestProjectedExistenceNullableKeys(t *testing.T) {
 		}
 		// Invalid/fallible predicates must retain normal errors rather than disappear
 		// behind a membership summary.
-		execSQLRequire(t, ctx, db, "create table invalid_hll(k int,v int,payload varchar(20))")
-		execSQLRequire(t, ctx, db, "insert into invalid_hll values(1,2,'bad')")
+		testutils.RequireExec(t, ctx, db, "create table invalid_hll(k int,v int,payload varchar(20))")
+		testutils.RequireExec(t, ctx, db, "insert into invalid_hll values(1,2,'bad')")
 		for _, query := range []string{
 			"select exists(select 1 from w s where s.missing=t.k) from p t",
 			"select exists(select 1 from invalid_hll s where s.k=t.k and s.v=t.v and hll_cardinality(cast(s.payload as varbinary))=t.id) from p t",
@@ -136,7 +133,7 @@ func TestProjectedExistenceNullableKeys(t *testing.T) {
 		}
 		// The two-valued producer proof must reach physical execution for nullable
 		// composite equalities; IN above independently asserts UNKNOWN remains visible.
-		execSQLRequire(t, ctx, db, "insert into w values(1,1,NULL),(1,1,2)")
+		testutils.RequireExec(t, ctx, db, "insert into w values(1,1,NULL),(1,1,2)")
 		for _, tc := range []struct{ query, operator string }{
 			{"select exists(select 1 from w s where s.tenant=t.tenant and s.k=t.k and s.v=t.v) from p t", "hash join"},
 			{"select (select distinct t.id from w s where s.tenant=t.tenant and s.k=t.k and s.v=t.v) from p t", "hash join"},

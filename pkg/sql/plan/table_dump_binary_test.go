@@ -19,20 +19,14 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func buildTableDumpBinaryTableDef(t *testing.T, ctx CompilerContext) *planpb.TableDef {
 	t.Helper()
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table t(src varchar(256), g varbinary(512) generated always as (binary src) stored)", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), ctx, "create table t(src varchar(256), g varbinary(512) generated always as (binary src) stored)")
 	def := built.GetDdl().GetCreateTable().GetTableDef()
 	require.NotNil(t, def)
 	return def
@@ -54,7 +48,7 @@ func tableDumpBinaryOverloads(expr *planpb.Expr) (overloads []int32) {
 }
 
 func TestTableDumpLegacyBinaryBindingVerification(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	fresh := buildTableDumpBinaryTableDef(t, compiler)
@@ -113,8 +107,7 @@ func TestTableDumpLegacyBinaryBindingVerification(t *testing.T) {
 	require.Equal(t, []int32{0}, tableDumpBinaryOverloads(modernGenerated.Expr))
 
 	t.Run("fresh binding is pinned for new dumps", func(t *testing.T) {
-		sensitive, err := AnalyzeTableDumpBindings(compiler, fresh, fresh)
-		require.NoError(t, err)
+		sensitive := mustAnalyzeDumpBindings(t, compiler, fresh, fresh)
 		require.True(t, sensitive, "a new dump must record the complete current BINARY tree")
 	})
 
@@ -184,8 +177,7 @@ func TestTableDumpLegacyBinaryBindingVerification(t *testing.T) {
 	})
 
 	t.Run("pre-PR main binding verifies through its historical candidate", func(t *testing.T) {
-		sensitive, err := AnalyzeTableDumpBindings(compiler, modern, modern)
-		require.NoError(t, err)
+		sensitive := mustAnalyzeDumpBindings(t, compiler, modern, modern)
 		require.True(t, sensitive, "the dump must pin the verified pre-PR main expression")
 	})
 
@@ -204,8 +196,7 @@ func TestTableDumpLegacyBinaryBindingVerification(t *testing.T) {
 	})
 
 	t.Run("legacy binding verifies through its historical candidate", func(t *testing.T) {
-		sensitive, err := AnalyzeTableDumpBindings(compiler, legacy, legacy)
-		require.NoError(t, err)
+		sensitive := mustAnalyzeDumpBindings(t, compiler, legacy, legacy)
 		require.True(t, sensitive, "the dump must pin the verified legacy expression")
 	})
 
@@ -226,8 +217,7 @@ func TestTableDumpLegacyBinaryBindingVerification(t *testing.T) {
 	require.Equal(t, int32(256), legacyBinaryArgument(widened).Typ.Width)
 
 	t.Run("released INPLACE leaves a verifiable narrower legacy argument", func(t *testing.T) {
-		sensitive, err := AnalyzeTableDumpBindings(compiler, widened, widened)
-		require.NoError(t, err)
+		sensitive := mustAnalyzeDumpBindings(t, compiler, widened, widened)
 		require.True(t, sensitive, "the dump must pin the verified stale-width legacy expression")
 	})
 

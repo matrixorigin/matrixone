@@ -170,13 +170,12 @@ func (w *GCWindow) MakeFilesReader(
 
 // ExecuteGlobalCheckpointBasedGC is to remove objectentry that can be deleted from GCWindow
 // it will refresh the files in GCWindow with the files that can not be GC'ed
-// it will return the files that could be GC'ed
+// it will return the files that could be GC'ed, after deleteFiles has deleted them.
+// If that fails, the window does not change.
 func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	ctx context.Context,
 	gCkp *checkpoint.CheckpointEntry,
-	snapshots *logtail.SnapshotInfo,
-	pitrs *logtail.PitrInfo,
-	snapshotMeta *logtail.SnapshotMeta,
+	tables *logtail.TableSnapshots,
 	iscpTables map[uint64]types.TS,
 	checkpointCli checkpoint.Runner,
 	syncProtection *SyncProtectionManager,
@@ -186,6 +185,7 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	probility float64,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
+	deleteFiles func([]string) error,
 ) (filesToGC []string, metaFile string, err error) {
 	w.cleanupID = uuid.New().String()
 	defer func() {
@@ -207,10 +207,8 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 		gCkp.GetLocation(),
 		gCkp.GetVersion(),
 		sourcer,
-		pitrs,
-		snapshots,
+		tables,
 		iscpTables,
-		snapshotMeta,
 		checkpointCli,
 		syncProtection,
 		buffer,
@@ -228,11 +226,12 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	vecToGC, filesNotGC := job.Result()
 	defer vecToGC.Free(w.mp)
 	var bf *bloomfilter.BloomFilter
-	if metaFile, err = w.writeMetaForRemainings(
-		ctx, filesNotGC,
-	); err != nil {
-		return nil, "", err
-	}
+	previous := w.files
+	defer func() {
+		if err != nil {
+			w.files = previous
+		}
+	}()
 	w.files = filesNotGC
 	sourcer = w.MakeFilesReader(ctx, fs)
 	defer sourcer.Close()
@@ -268,6 +267,16 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	filesToGC = make([]string, 0, len(filesToGCSet))
 	for file := range filesToGCSet {
 		filesToGC = append(filesToGC, file)
+	}
+	// The metadata replaces the last one, which still lists these files. If it was
+	// written first, nothing would find the files again after a restart.
+	if deleteFiles != nil {
+		if err = deleteFiles(filesToGC); err != nil {
+			return nil, "", err
+		}
+	}
+	if metaFile, err = w.writeMetaForRemainings(ctx, filesNotGC); err != nil {
+		return nil, "", err
 	}
 	return filesToGC, metaFile, nil
 }
@@ -854,7 +863,7 @@ type TableStats struct {
 	TotalSize  uint64
 }
 
-func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMeta, mp *mpool.MPool) (map[uint32]*TableStats, error) {
+func (w *GCWindow) Details(ctx context.Context, tableInfos *logtail.TableSnapshots, mp *mpool.MPool) (map[uint32]*TableStats, error) {
 	buffer := MakeGCWindowBuffer(16 * mpool.MB)
 	defer buffer.Close(mp)
 	bat := buffer.Get(ObjectTableTypes, mp)
@@ -904,7 +913,10 @@ func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMe
 		if len(tables) > 1 {
 			shard := false
 			for tid, entry := range tables {
-				accountID, ok := snapshotMeta.GetAccountId(tid)
+				accountID, ok, err := tableInfos.Account(ctx, entry.db, tid)
+				if err != nil {
+					return nil, err
+				}
 				if !ok {
 					continue
 				}
@@ -929,11 +941,11 @@ func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMe
 
 			continue
 		}
-		if snapshotMeta == nil {
-			continue
-		}
 		for tid, entry := range tables {
-			accountID, ok := snapshotMeta.GetAccountId(tid)
+			accountID, ok, err := tableInfos.Account(ctx, entry.db, tid)
+			if err != nil {
+				return nil, err
+			}
 			if !ok {
 				continue
 			}

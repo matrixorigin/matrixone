@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -225,7 +226,7 @@ func newCatalogCreateTxnForTest(t *testing.T) *Transaction {
 		tablesInVain:    make(map[uint64]int),
 		batchSelectList: make(map[*batch.Batch][]int64),
 	}
-	txn.op = newTxnOperatorForTestWithWorkspace(t, txn)
+	txn.op = newWriteTxnOperatorForTest(t, txn)
 	txn.haveDDL.Store(true)
 	t.Cleanup(func() {
 		cleanTxnWritesForTest(txn)
@@ -1364,7 +1365,16 @@ func TestWriteFileLockedMarksPKCheckReady(t *testing.T) {
 }
 
 func newTxnOperatorForTest(t *testing.T) *mock_frontend.MockTxnOperator {
-	return newTxnOperatorForTestWithWorkspace(t, nil)
+	return newWriteTxnOperatorForTest(t, nil)
+}
+
+// Workspace inserts sample the transaction snapshot. Keep the default on
+// write fixtures only so it cannot shadow a reader's explicit expectation.
+func newWriteTxnOperatorForTest(t testing.TB, workspace client.Workspace) *mock_frontend.MockTxnOperator {
+	t.Helper()
+	op := newTxnOperatorForTestWithWorkspace(t, workspace)
+	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+	return op
 }
 
 func newTxnOperatorForTestWithWorkspace(
@@ -1386,6 +1396,11 @@ func newTransactionWithActivePKTableForTest(
 	pkName string,
 ) *Transaction {
 	t.Helper()
+	return newTransactionWithActivePKTableAt(t, pkName, timestamp.Timestamp{})
+}
+
+func newTransactionWithActivePKTableAt(t testing.TB, pkName string, snapshot timestamp.Timestamp) *Transaction {
+	t.Helper()
 	proc := testutil.NewProc(t)
 	txn := &Transaction{
 		proc:        proc,
@@ -1394,6 +1409,7 @@ func newTransactionWithActivePKTableForTest(
 		databaseOps: newDbOps(),
 	}
 	op := newTxnOperatorForTestWithWorkspace(t, txn)
+	op.EXPECT().SnapshotTS().Return(snapshot).AnyTimes()
 	txn.op = op
 
 	db := &txnDatabase{
@@ -2520,6 +2536,62 @@ func TestTableCreationViewExpiresWithStatementRollback(t *testing.T) {
 	require.False(t, txn.IsTableCreatedInTxn(11))
 }
 
+func TestComposeAlterColumnRenames(t *testing.T) {
+	rename := func(seq uint32, oldName, newName string) *api.AlterTableReq {
+		return api.NewRenameColumnReqWithChecks(1, 2, oldName, newName, seq, nil)
+	}
+	for _, tc := range []struct {
+		name string
+		reqs []*api.AlterTableReq
+		want map[string]string
+	}{
+		{
+			name: "single",
+			reqs: []*api.AlterTableReq{api.NewUpdateCommentReq(1, 2, "comment"), rename(0, "a", "x")},
+			want: map[string]string{"a": "x"},
+		},
+		{
+			name: "distinct visible columns share a hidden column",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "x"), rename(8, "key_ab", "key_xb"),
+				rename(1, "b", "y"), rename(8, "key_xb", "key_xy"),
+			},
+			want: map[string]string{"a": "x", "b": "y", "key_ab": "key_xy"},
+		},
+		{
+			name: "one visible column renamed twice",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "x"), rename(8, "key_ab", "key_xb"),
+				rename(0, "x", "y"), rename(8, "key_xb", "key_yb"),
+			},
+			want: map[string]string{"a": "y", "key_ab": "key_yb"},
+		},
+		{
+			name: "reuse an old name while swapping two columns",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "tmp"), rename(1, "b", "a"), rename(0, "tmp", "b"),
+			},
+			want: map[string]string{"a": "b", "b": "a"},
+		},
+		{
+			name: "reuse an intermediate name for a different column",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "tmp"), rename(0, "tmp", "x"),
+				rename(1, "b", "tmp"), rename(1, "tmp", "y"),
+			},
+			want: map[string]string{"a": "x", "b": "y"},
+		},
+		{
+			name: "round trip",
+			reqs: []*api.AlterTableReq{rename(0, "a", "tmp"), rename(0, "tmp", "a")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, composeAlterColumnRenames(tc.reqs))
+		})
+	}
+}
+
 func TestAlterTransferPreservesPartialDeletes(t *testing.T) {
 	txn, _ := newIssue26796Txn(t)
 	issue26796InsertBatch(t, txn, 7, 3, 9, 12)
@@ -2537,4 +2609,92 @@ func TestAlterTransferPreservesPartialDeletes(t *testing.T) {
 	bat := txn.writes[2].bat
 	require.NotNil(t, bat)
 	require.Equal(t, []int64{7, 9}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[1]))
+}
+
+func TestTableWritePreservesSchemaSequenceAcrossBlocks(t *testing.T) {
+	for _, rows := range []int{options.DefaultBlockMaxRows, options.DefaultBlockMaxRows + 1} {
+		txn := newTransactionWithActivePKTableAt(t, "pk", timestamp.Timestamp{PhysicalTime: 42})
+		txn.tnStores = []DNStore{{}}
+		txn.writeWorkspaceThreshold = math.MaxUint64
+		txn.op.(*mock_frontend.MockTxnOperator).EXPECT().IsSnapOp().Return(false)
+		tbl := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
+		tbl.extraInfo = &api.SchemaExtra{NextColSeqnum: 17}
+		input := newInt64BatchForTest(t, txn.proc, []string{"pk"}, make([]int64, rows))
+		err := tbl.Write(t.Context(), input, []string{"pk"})
+		input.Clean(txn.proc.Mp())
+		require.NoError(t, err)
+		require.Len(t, txn.writes, (rows+options.DefaultBlockMaxRows-1)/options.DefaultBlockMaxRows)
+		require.Equal(t, int64(42), txn.pendingInsertMinSnapshotTS.PhysicalTime)
+		for _, entry := range txn.writes {
+			require.Equal(t, uint32(17), entry.writtenNextColSeqnum)
+			entry.bat.Clean(txn.workspaceMP())
+		}
+		txn.closeWorkspaceAllocation()
+	}
+}
+
+func TestTableWriteKeepsWorkspaceRowOffsetsBlockLocal(t *testing.T) {
+	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	defer txn.closeWorkspaceAllocation()
+	const n = options.DefaultBlockMaxRows*2 + 3
+	values := make([]int64, n)
+	for i := range values {
+		values[i] = int64(i + 1)
+	}
+	input := newInt64BatchForTest(t, txn.proc, []string{"pk"}, values)
+	input.Vecs = append(input.Vecs, vector.NewConstNull(types.T_varchar.ToType(), n, txn.proc.Mp()))
+	defer func() {
+		for _, e := range txn.writes {
+			e.bat.Clean(txn.workspaceMP())
+		}
+	}()
+	entry := Entry{typ: INSERT, bat: input, attrs: []string{"pk", "nullable"}, accountId: 1, databaseId: 7, tableId: 42, databaseName: "db", tableName: "tbl", autoIncrEpochKnown: true}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, txn.writeMultiBlockInsert(ctx, entry), context.Canceled)
+	require.Empty(t, txn.writes)
+	require.Empty(t, txn.workspaceCopies)
+	err := txn.writeMultiBlockInsert(t.Context(), entry)
+	input.Clean(txn.proc.Mp())
+	require.NoError(t, err)
+	require.Len(t, txn.writes, 3)
+	require.Equal(t, n, txn.pkCount)
+	var prev types.Blockid
+	base := 0
+	for _, e := range txn.writes {
+		require.True(t, e.autoIncrEpochKnown)
+		require.True(t, e.pkCheckReady)
+		require.Equal(t, 1, e.pkCheckPos)
+		b := e.bat
+		require.Equal(t, min(n-base, options.DefaultBlockMaxRows), b.RowCount())
+		rows := vector.MustFixedColNoTypeCheck[types.Rowid](b.Vecs[0])
+		block := *rows[0].BorrowBlockID()
+		require.NotEqual(t, prev, block)
+		prev = block
+		require.Equal(t, values[base:base+b.RowCount()], vector.MustFixedColNoTypeCheck[int64](b.Vecs[1]))
+		for i := range rows {
+			require.Equal(t, block, *rows[i].BorrowBlockID())
+			require.Equal(t, i, int(rows[i].GetRowOffset()))
+			require.True(t, b.Vecs[2].GetNulls().Contains(uint64(i)))
+		}
+		base += b.RowCount()
+	}
+}
+
+func TestTableWriteDoesNotPublishPartialBlocks(t *testing.T) {
+	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	defer txn.closeWorkspaceAllocation()
+	// Exactly one block ID remains. Building the second block must fail
+	// without making any rows visible or retaining the temporary copies.
+	txn.currentRowId.SetObjOffset(math.MaxUint16)
+	txn.currentRowId.SetBlkOffset(math.MaxUint16 - 1)
+	input := newInt64BatchForTest(t, txn.proc, []string{"pk"}, make([]int64, options.DefaultBlockMaxRows+1))
+	defer input.Clean(txn.proc.Mp())
+	entry := Entry{typ: INSERT, bat: input, attrs: []string{"pk"}, accountId: 1, databaseId: 7, tableId: 42, databaseName: "db", tableName: "tbl", autoIncrEpochKnown: true}
+	before := txn.workspaceMP().CurrNB()
+	require.ErrorContains(t, txn.writeMultiBlockInsert(t.Context(), entry), "rowId object offset overflow")
+	require.Empty(t, txn.writes)
+	require.Empty(t, txn.workspaceCopies)
+	require.Zero(t, txn.pkCount)
+	require.Equal(t, before, txn.workspaceMP().CurrNB())
 }

@@ -57,9 +57,8 @@ func TestGroupedExtremumHaving(t *testing.T) {
 		{name: "additional aggregates", sql: "select c,max(b),count(*),sum(b) from bvt_test1.t1 group by c having max(b) > 0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
-			p, err := runOneStmt(opt, t, tc.sql)
-			require.NoError(t, err)
+			opt := newTestOptimizer(t)
+			p := mustPlan(t, opt, tc.sql)
 			var grouped, emptyScan, filteredScan, postFilter bool
 			visitGroupedCountPlan(p.GetQuery(), func(node *plan.Node) {
 				switch node.NodeType {

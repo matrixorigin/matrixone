@@ -135,9 +135,11 @@ func (catalog *Catalog) onReplayUpdateTable(cmd *EntryCommand[*TableMVCCNode, *T
 	if err != nil {
 		panic(err)
 	}
-	tbl, err := db.GetTableEntryByID(cmd.ID.TableID)
-
 	un := cmd.mvccNode
+	tbl, err := catalog.GetReplayTable(db, un.BaseNode.Schema.Name, cmd.ID.TableID)
+	if err != nil && !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		panic(err)
+	}
 	if err != nil {
 		db.Lock()
 		defer db.Unlock()
@@ -214,7 +216,7 @@ func (catalog *Catalog) onReplayUpdateObject(
 		}
 		panic(err)
 	}
-	rel, err := db.GetTableEntryByID(cmd.ID.TableID)
+	rel, err := catalog.GetReplayTable(db, "", cmd.ID.TableID)
 	if err != nil {
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
@@ -315,6 +317,94 @@ type replayTable struct {
 	missingSeq    bool
 }
 
+// newReplayTable makes a table without columns from a row of mo_tables.
+func newReplayTable(db *DBEntry, bat replayBatch, row int) (*replayTable, error) {
+	table := &replayTable{
+		db:     db,
+		id:     replayFixed[uint64](bat, pkgcatalog.SystemRelAttr_ID, row),
+		schema: NewEmptySchema(replayString(bat, pkgcatalog.SystemRelAttr_Name, row)),
+	}
+	schema := table.schema
+	schema.Comment = replayString(bat, pkgcatalog.SystemRelAttr_Comment, row)
+	schema.Version = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_Version, row)
+	schema.CatalogVersion = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_CatalogVersion, row)
+	schema.Partitioned = replayFixed[int8](bat, pkgcatalog.SystemRelAttr_Partitioned, row)
+	schema.Partition = replayString(bat, pkgcatalog.SystemRelAttr_Partition, row)
+	schema.Relkind = replayString(bat, pkgcatalog.SystemRelAttr_Kind, row)
+	schema.Createsql = replayString(bat, pkgcatalog.SystemRelAttr_CreateSQL, row)
+	schema.View = replayString(bat, pkgcatalog.SystemRelAttr_ViewDef, row)
+	schema.Constraint = bytes.Clone(replayBytes(bat, pkgcatalog.SystemRelAttr_Constraint, row))
+	schema.AcInfo.RoleID = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_Owner, row)
+	schema.AcInfo.UserID = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_Creator, row)
+	schema.AcInfo.CreateAt = replayFixed[types.Timestamp](bat, pkgcatalog.SystemRelAttr_CreateAt, row)
+	schema.AcInfo.TenantID = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_AccID, row)
+	// Unmarshal while the source block is alive; the schema owns the result.
+	if err := schema.restoreExtra(replayBytes(bat, pkgcatalog.SystemRelAttr_ExtraInfo, row)); err != nil {
+		return nil, err
+	}
+	if schema.Extra.BlockMaxRows == 0 {
+		schema.Extra.BlockMaxRows = objectio.BlockMaxRows
+	}
+	if schema.Extra.ObjectMaxBlocks == 0 {
+		schema.Extra.ObjectMaxBlocks = uint32(options.DefaultBlocksPerObject)
+	}
+	return table, nil
+}
+
+// addColumn adds the column of a row of mo_columns.
+func (table *replayTable) addColumn(bat replayBatch, row int) error {
+	if err := requireReplayFields(bat, row, pkgcatalog.SystemColAttr_Name, pkgcatalog.SystemColAttr_Type, pkgcatalog.SystemColAttr_Num); err != nil {
+		return err
+	}
+	if err := table.schema.readReplayColumn(bat, row); err != nil {
+		return err
+	}
+	def := table.schema.ColDefs[len(table.schema.ColDefs)-1]
+	if def.PhyAddr {
+		return nil
+	}
+	if seqVec := replayVector(bat, pkgcatalog.SystemColAttr_Seqnum); seqVec == nil || seqVec.IsNull(uint64(row)) {
+		table.missingSeq = true
+	} else {
+		table.nonOrdinalSeq = table.nonOrdinalSeq || int(def.SeqNum) != def.Idx
+	}
+	return nil
+}
+
+// finish checks and finalizes the schema after all columns were added.
+func (table *replayTable) finish() error {
+	nextSeq := table.schema.Extra.NextColSeqnum
+	if nextSeq > uint32(objectio.SEQNUM_UPPER) {
+		return moerr.NewInternalErrorNoCtxf("catalog replay table %d has an invalid column sequence high water mark", table.id)
+	}
+	if nextSeq == 0 && table.nonOrdinalSeq {
+		return moerr.NewInternalErrorNoCtxf("catalog replay table %d is missing column sequence metadata", table.id)
+	}
+	if nextSeq > 0 {
+		if table.missingSeq {
+			return moerr.NewInternalErrorNoCtxf("catalog replay table %d has a column without a sequence number", table.id)
+		}
+		for _, def := range table.schema.ColDefs {
+			if !def.PhyAddr && uint32(def.SeqNum) >= nextSeq {
+				return moerr.NewInternalErrorNoCtxf("catalog replay table %d has a column sequence beyond its high water mark", table.id)
+			}
+		}
+	}
+	slices.SortStableFunc(table.schema.ColDefs, func(a, b *ColDef) int {
+		return cmp.Compare(a.Idx, b.Idx)
+	})
+	if err := table.schema.Finalize(true); err != nil {
+		return err
+	}
+	if table.schema.PhyAddrKey == nil || table.schema.PhyAddrKey.Type.Oid != types.T_Rowid {
+		return moerr.NewInternalErrorNoCtxf("catalog replay table %d has no valid physical row ID column", table.id)
+	}
+	if len(table.schema.SeqnumMap) != len(table.schema.ColDefs) {
+		return moerr.NewInternalErrorNoCtxf("catalog replay table %d has duplicate column sequence numbers", table.id)
+	}
+	return nil
+}
+
 // replayBatch is a batch of system table rows: the columns of schema in order,
 // without the physical address. A nil or missing vector is a column the rows
 // do not have.
@@ -370,13 +460,16 @@ func requireReplayFields(bat replayBatch, row int, names ...string) error {
 // The synthetic timestamp identifies catalog nodes reconstructed from a checkpoint.
 var checkpointCatalogTS = types.BuildTS(42424242, 0)
 
+// SysTableScan visits the rows of a system table.
+type SysTableScan = func(context.Context, *TableEntry, txnif.AsyncTxn, func(*batch.BatchWithDeletes, int) error) error
+
 // ReplayFromSysTableObjects rebuilds the catalog without retaining raw system
 // table batches. Only owned schemas and their lookup by table identity remain
 // live while columns are read. Replay tasks do not borrow scanner buffers.
 func (catalog *Catalog) ReplayFromSysTableObjects(
 	ctx context.Context,
 	readTxn txnif.AsyncTxn,
-	scan func(context.Context, *TableEntry, txnif.AsyncTxn, func(*batch.BatchWithDeletes, int) error) error,
+	scan SysTableScan,
 	replayer ObjectListReplayer,
 ) error {
 	db, err := catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
@@ -396,25 +489,8 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 		return err
 	}
 
-	// Keep checkpoint-created entries before WAL operations that may drop them.
-	txnNode := &txnbase.TxnMVCCNode{Start: checkpointCatalogTS, Prepare: checkpointCatalogTS, End: checkpointCatalogTS}
-	if err = scan(ctx, dbTbl, readTxn, func(rows *batch.BatchWithDeletes, row int) error {
-		bat := replayBatch{rows, dbTbl.GetLastestSchema(false)}
-		if err := requireReplayFields(bat, row, pkgcatalog.SystemDBAttr_ID, pkgcatalog.SystemDBAttr_Name); err != nil {
-			return err
-		}
-		catalog.onReplayCreateDB(
-			replayFixed[uint64](bat, pkgcatalog.SystemDBAttr_ID, row),
-			replayString(bat, pkgcatalog.SystemDBAttr_Name, row), txnNode,
-			replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_AccID, row),
-			replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_Creator, row),
-			replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_Owner, row),
-			replayFixed[types.Timestamp](bat, pkgcatalog.SystemDBAttr_CreateAt, row),
-			replayString(bat, pkgcatalog.SystemDBAttr_CreateSQL, row),
-			replayString(bat, pkgcatalog.SystemDBAttr_Type, row),
-		)
-		return nil
-	}); err != nil {
+	txnNode, err := catalog.replayDatabases(ctx, dbTbl, readTxn, scan)
+	if err != nil {
 		return err
 	}
 
@@ -429,37 +505,12 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 		if err != nil {
 			return err
 		}
-		table := &replayTable{
-			db:     tableDB,
-			id:     replayFixed[uint64](bat, pkgcatalog.SystemRelAttr_ID, row),
-			schema: NewEmptySchema(replayString(bat, pkgcatalog.SystemRelAttr_Name, row)),
-		}
-		schema := table.schema
-		schema.Comment = replayString(bat, pkgcatalog.SystemRelAttr_Comment, row)
-		schema.Version = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_Version, row)
-		schema.CatalogVersion = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_CatalogVersion, row)
-		schema.Partitioned = replayFixed[int8](bat, pkgcatalog.SystemRelAttr_Partitioned, row)
-		schema.Partition = replayString(bat, pkgcatalog.SystemRelAttr_Partition, row)
-		schema.Relkind = replayString(bat, pkgcatalog.SystemRelAttr_Kind, row)
-		schema.Createsql = replayString(bat, pkgcatalog.SystemRelAttr_CreateSQL, row)
-		schema.View = replayString(bat, pkgcatalog.SystemRelAttr_ViewDef, row)
-		schema.Constraint = bytes.Clone(replayBytes(bat, pkgcatalog.SystemRelAttr_Constraint, row))
-		schema.AcInfo.RoleID = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_Owner, row)
-		schema.AcInfo.UserID = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_Creator, row)
-		schema.AcInfo.CreateAt = replayFixed[types.Timestamp](bat, pkgcatalog.SystemRelAttr_CreateAt, row)
-		schema.AcInfo.TenantID = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_AccID, row)
-		// Unmarshal while the source block is alive; the schema owns the result.
-		if err := schema.restoreExtra(replayBytes(bat, pkgcatalog.SystemRelAttr_ExtraInfo, row)); err != nil {
+		table, err := newReplayTable(tableDB, bat, row)
+		if err != nil {
 			return err
 		}
-		if schema.Extra.BlockMaxRows == 0 {
-			schema.Extra.BlockMaxRows = objectio.BlockMaxRows
-		}
-		if schema.Extra.ObjectMaxBlocks == 0 {
-			schema.Extra.ObjectMaxBlocks = uint32(options.DefaultBlocksPerObject)
-		}
 		tables = append(tables, table)
-		key := replayTableKey{id: table.id, name: schema.Name}
+		key := replayTableKey{id: table.id, name: table.schema.Name}
 		byKey[key] = append(byKey[key], table)
 		return nil
 	}); err != nil {
@@ -481,21 +532,9 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 		if len(matches) == 0 {
 			return nil
 		}
-		if err := requireReplayFields(bat, row, pkgcatalog.SystemColAttr_Name, pkgcatalog.SystemColAttr_Type, pkgcatalog.SystemColAttr_Num); err != nil {
-			return err
-		}
 		for _, table := range matches {
-			if err := table.schema.readReplayColumn(bat, row); err != nil {
+			if err := table.addColumn(bat, row); err != nil {
 				return err
-			}
-			def := table.schema.ColDefs[len(table.schema.ColDefs)-1]
-			seqVec := replayVector(bat, pkgcatalog.SystemColAttr_Seqnum)
-			if !def.PhyAddr {
-				if seqVec == nil || seqVec.IsNull(uint64(row)) {
-					table.missingSeq = true
-				} else {
-					table.nonOrdinalSeq = table.nonOrdinalSeq || int(def.SeqNum) != def.Idx
-				}
 			}
 		}
 		return nil
@@ -515,34 +554,8 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 		if err := ctx.Err(); err != nil {
 			return context.Cause(ctx)
 		}
-		nextSeq := table.schema.Extra.NextColSeqnum
-		if nextSeq > uint32(objectio.SEQNUM_UPPER) {
-			return moerr.NewInternalErrorNoCtxf("catalog replay table %d has an invalid column sequence high water mark", table.id)
-		}
-		if nextSeq == 0 && table.nonOrdinalSeq {
-			return moerr.NewInternalErrorNoCtxf("catalog replay table %d is missing column sequence metadata", table.id)
-		}
-		if nextSeq > 0 {
-			if table.missingSeq {
-				return moerr.NewInternalErrorNoCtxf("catalog replay table %d has a column without a sequence number", table.id)
-			}
-			for _, def := range table.schema.ColDefs {
-				if !def.PhyAddr && uint32(def.SeqNum) >= nextSeq {
-					return moerr.NewInternalErrorNoCtxf("catalog replay table %d has a column sequence beyond its high water mark", table.id)
-				}
-			}
-		}
-		slices.SortStableFunc(table.schema.ColDefs, func(a, b *ColDef) int {
-			return cmp.Compare(a.Idx, b.Idx)
-		})
-		if err := table.schema.Finalize(true); err != nil {
+		if err := table.finish(); err != nil {
 			return err
-		}
-		if table.schema.PhyAddrKey == nil || table.schema.PhyAddrKey.Type.Oid != types.T_Rowid {
-			return moerr.NewInternalErrorNoCtxf("catalog replay table %d has no valid physical row ID column", table.id)
-		}
-		if len(table.schema.SeqnumMap) != len(table.schema.ColDefs) {
-			return moerr.NewInternalErrorNoCtxf("catalog replay table %d has duplicate column sequence numbers", table.id)
 		}
 	}
 	for _, table := range tables {
@@ -558,41 +571,90 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 	return nil
 }
 
-func (catalog *Catalog) onReplayCreateDB(
-	dbid uint64, name string, txnNode *txnbase.TxnMVCCNode,
-	tenantID, userID, roleID uint32, createAt types.Timestamp, createSql, datType string) {
-	catalog.OnReplayDBID(dbid)
-	db, _ := catalog.GetDatabaseByID(dbid)
-	if db != nil {
-		dbCreatedAt := db.GetCreatedAtLocked()
-		if !dbCreatedAt.Equal(&txnNode.End) {
-			panic(moerr.NewInternalErrorNoCtxf("logic err expect %s, get %s",
-				txnNode.End.ToString(), dbCreatedAt.ToString()))
-		}
-		return
+// ReplayDatabasesFromSysTable is ReplayFromSysTableObjects without tables, which
+// must be loaded when they are needed.
+func (catalog *Catalog) ReplayDatabasesFromSysTable(
+	ctx context.Context,
+	readTxn txnif.AsyncTxn,
+	scan SysTableScan,
+) error {
+	db, err := catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	if err != nil {
+		return err
 	}
-	db = NewReplayDBEntry()
+	databases, err := db.GetTableEntryByID(pkgcatalog.MO_DATABASE_ID)
+	if err != nil {
+		return err
+	}
+	_, err = catalog.replayDatabases(ctx, databases, readTxn, scan)
+	return err
+}
+
+func (catalog *Catalog) replayDatabases(
+	ctx context.Context, dbTbl *TableEntry, readTxn txnif.AsyncTxn, scan SysTableScan,
+) (*txnbase.TxnMVCCNode, error) {
+	// Keep checkpoint-created entries before WAL operations that may drop them.
+	txnNode := &txnbase.TxnMVCCNode{Start: checkpointCatalogTS, Prepare: checkpointCatalogTS, End: checkpointCatalogTS}
+	var databases []*DBEntry
+	err := scan(ctx, dbTbl, readTxn, func(rows *batch.BatchWithDeletes, row int) error {
+		db, err := catalog.newCheckpointDatabase(replayBatch{rows, dbTbl.GetLastestSchema(false)}, row, txnNode)
+		if err == nil {
+			databases = append(databases, db)
+		}
+		return err
+	})
+	if err != nil {
+		return txnNode, err
+	}
+	// The catalog keeps the databases in a list by ID. Adding the one with the
+	// highest ID takes no time, adding one with a low ID goes through the list.
+	slices.SortStableFunc(databases, func(a, b *DBEntry) int { return cmp.Compare(a.ID, b.ID) })
+	for _, db := range databases {
+		catalog.onReplayCreateDB(db)
+	}
+	return txnNode, nil
+}
+
+// newCheckpointDatabase makes the entry of a row in mo_database, and does not add
+// it to the catalog.
+func (catalog *Catalog) newCheckpointDatabase(bat replayBatch, row int, txnNode *txnbase.TxnMVCCNode) (*DBEntry, error) {
+	if err := requireReplayFields(bat, row, pkgcatalog.SystemDBAttr_ID, pkgcatalog.SystemDBAttr_Name); err != nil {
+		return nil, err
+	}
+	db := NewReplayDBEntry()
 	db.catalog = catalog
-	db.ID = dbid
+	db.ID = replayFixed[uint64](bat, pkgcatalog.SystemDBAttr_ID, row)
 	db.DBNode = &DBNode{
 		acInfo: accessInfo{
-			TenantID: tenantID,
-			UserID:   userID,
-			RoleID:   roleID,
-			CreateAt: createAt,
+			TenantID: replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_AccID, row),
+			UserID:   replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_Creator, row),
+			RoleID:   replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_Owner, row),
+			CreateAt: replayFixed[types.Timestamp](bat, pkgcatalog.SystemDBAttr_CreateAt, row),
 		},
-		createSql: createSql,
-		datType:   datType,
-		name:      name,
+		createSql: replayString(bat, pkgcatalog.SystemDBAttr_CreateSQL, row),
+		datType:   replayString(bat, pkgcatalog.SystemDBAttr_Type, row),
+		name:      replayString(bat, pkgcatalog.SystemDBAttr_Name, row),
 	}
-	_ = catalog.AddEntryLocked(db, nil, true)
-	un := &MVCCNode[*EmptyMVCCNode]{
+	db.InsertLocked(&MVCCNode[*EmptyMVCCNode]{
 		EntryMVCCNode: EntryMVCCNode{
 			CreatedAt: txnNode.End,
 		},
 		TxnMVCCNode: *txnNode,
+	})
+	return db, nil
+}
+
+func (catalog *Catalog) onReplayCreateDB(db *DBEntry) {
+	catalog.OnReplayDBID(db.ID)
+	if old, _ := catalog.GetDatabaseByID(db.ID); old != nil {
+		createdAt, dbCreatedAt := db.GetCreatedAtLocked(), old.GetCreatedAtLocked()
+		if !dbCreatedAt.Equal(&createdAt) {
+			panic(moerr.NewInternalErrorNoCtxf("logic err expect %s, get %s",
+				createdAt.ToString(), dbCreatedAt.ToString()))
+		}
+		return
 	}
-	db.InsertLocked(un)
+	_ = catalog.AddEntryLocked(db, nil, true)
 }
 
 func (catalog *Catalog) onReplayCreateTable(db *DBEntry, tid uint64, schema *Schema, txnNode *txnbase.TxnMVCCNode) {
@@ -630,7 +692,14 @@ func (catalog *Catalog) onReplayCreateTable(db *DBEntry, tid uint64, schema *Sch
 
 		return
 	}
-	tbl = NewReplayTableEntry()
+	tbl = catalog.newCheckpointTable(db, tid, schema, txnNode)
+	_ = db.AddEntryLocked(tbl, nil, true)
+}
+
+// newCheckpointTable makes the entry of a table that was created before, and
+// does not add it to the database.
+func (catalog *Catalog) newCheckpointTable(db *DBEntry, tid uint64, schema *Schema, txnNode *txnbase.TxnMVCCNode) *TableEntry {
+	tbl := NewReplayTableEntry()
 	tbl.TableNode = &TableNode{}
 	tbl.TableNode.schema.Store(schema)
 	tbl.db = db
@@ -638,7 +707,6 @@ func (catalog *Catalog) onReplayCreateTable(db *DBEntry, tid uint64, schema *Sch
 	tbl.dataObjects.SetTableID(tbl.ID)
 	tbl.tombstoneObjects.SetTableID(tbl.ID)
 	tbl.tableData = catalog.MakeTableFactory()(tbl)
-	_ = db.AddEntryLocked(tbl, nil, true)
 	un := &MVCCNode[*TableMVCCNode]{
 		EntryMVCCNode: EntryMVCCNode{
 			CreatedAt: txnNode.End,
@@ -650,7 +718,9 @@ func (catalog *Catalog) onReplayCreateTable(db *DBEntry, tid uint64, schema *Sch
 		},
 	}
 	tbl.InsertLocked(un)
+	return tbl
 }
+
 func (catalog *Catalog) OnReplayObjectBatch_V2(
 	dbid, tid uint64,
 	objectType int8,
@@ -675,6 +745,16 @@ func (catalog *Catalog) OnReplayObjectBatch_V2(
 		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
+	catalog.replayObject(rel, objectType, stats, create, delete)
+}
+
+// replayObject adds an object of a checkpoint, or its deletion, to a table.
+func (catalog *Catalog) replayObject(
+	rel *TableEntry,
+	objectType int8,
+	stats objectio.ObjectStats,
+	create, delete types.TS,
+) {
 	objID := stats.ObjectName().ObjectId()
 	var isTombstone bool
 	switch objectType {

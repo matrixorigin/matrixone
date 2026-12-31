@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -36,14 +35,11 @@ func TestDeepRuntimeFilterRunsUnderUnionAll(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		// The hints are session variables: keep one connection.
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const (
@@ -68,8 +64,7 @@ func TestDeepRuntimeFilterRunsUnderUnionAll(t *testing.T) {
 			"select mo_ctl('dn','flush','" + schema + ".person')",
 			"select mo_ctl('dn','flush','" + schema + ".picked')",
 		} {
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 
 		branch := func(n int) string {
@@ -83,8 +78,7 @@ func TestDeepRuntimeFilterRunsUnderUnionAll(t *testing.T) {
 		// execType=2 runs these small tables as an AP query on one CN, the
 		// only kind of query that may keep a deep filter.
 		run := func(hints string) (result []string, scanned []int) {
-			_, err := conn.ExecContext(ctx, "set session optimizer_hints='"+hints+"'")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set session optimizer_hints='"+hints+"'")
 			rows, err := conn.QueryContext(ctx, query)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, rows.Close()) }()

@@ -77,7 +77,7 @@ func (builder *QueryBuilder) pushDownGroupedMeasures(rootID int32) int32 {
 			return id
 		}
 		for side := range join.Children {
-			if result, ok := builder.pushGroupedMeasureSide(n, join, side, outputs); ok {
+			if result, ok := builder.pushGroupedMeasureSide(n, join, side, parents[join.Children[side]] == 1, outputs); ok {
 				return result
 			}
 		}
@@ -91,7 +91,7 @@ func (builder *QueryBuilder) pushDownGroupedMeasures(rootID int32) int32 {
 }
 
 func (builder *QueryBuilder) pushGroupedMeasureSide(
-	agg, join *plan.Node, side int, outputs map[[2]int32]*plan.Expr,
+	agg, join *plan.Node, side int, privateFact bool, outputs map[[2]int32]*plan.Expr,
 ) (int32, bool) {
 	fact := builder.qry.Nodes[join.Children[side]]
 	dim := builder.qry.Nodes[join.Children[1-side]]
@@ -152,7 +152,7 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 		return 0, false
 	}
 	if len(pk) == 1 && len(keys) == 1 {
-		if id, ok := builder.pushKeyedLookupAfterCount(agg, join, fact, dim, side, keys[0], dimKeys[0], factTags, outputs); ok {
+		if id, ok := builder.pushKeyedLookupAfterCount(agg, join, fact, dim, side, keys[0], dimKeys[0], factTags, privateFact, outputs); ok {
 			return id, true
 		}
 	}

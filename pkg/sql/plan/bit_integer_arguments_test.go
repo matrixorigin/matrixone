@@ -25,8 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -81,8 +79,7 @@ func TestBitIntegerArgumentSourceEvaluation(t *testing.T) {
 		{"oct(-1)", "1777777777777777777777", false, false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, "select "+tc.sql)
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(ctx, nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)
@@ -121,8 +118,7 @@ func TestBitIntegerArgumentBoundDomains(t *testing.T) {
 				if name == "make_set" || name == "export_set" {
 					args = append(args, makePlan2StringConstExprWithType("Y"), makePlan2StringConstExprWithType("N"))
 				}
-				bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-				require.NoError(t, err)
+				bound := mustBindFunction(t, context.Background(), name, args)
 				arg := bound.GetF().Args[0]
 				if name == "hex" && source == types.T_varchar {
 					require.Equal(t, int32(source), arg.Typ.Id)
@@ -165,8 +161,7 @@ func TestBitIntegerArgumentSelectorMasksOverflow(t *testing.T) {
 	} {
 		for _, selectedOverflow := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/overflow=%v", tc.expression, selectedOverflow), func(t *testing.T) {
-				stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select "+tc.expression, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, proc.Ctx, "select "+tc.expression)
 				defer stmt.Free()
 				ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 				bound, err := NewGeneratedColBinder(proc.Ctx, []string{"p", "d", "u"}, []planpb.Type{
@@ -182,8 +177,7 @@ func TestBitIntegerArgumentSelectorMasksOverflow(t *testing.T) {
 				require.NoError(t, vector.AppendFixedList(input.Vecs[1], []types.Decimal128{decimal, overflow}, nil, proc.Mp()))
 				require.NoError(t, vector.AppendFixedList(input.Vecs[2], []uint64{^uint64(0), ^uint64(0)}, nil, proc.Mp()))
 				input.SetRowCount(2)
-				executor, err := colexec.NewExpressionExecutor(proc, bound)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, bound)
 				defer executor.Free()
 				result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 				if selectedOverflow {
@@ -208,8 +202,7 @@ func TestBitIntegerArgumentPreparedDomains(t *testing.T) {
 		`select export_set((select ?),"Y","N","",4)`,
 	} {
 		t.Run(query, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "prepare bit_source from '"+query+"'")
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, "prepare bit_source from '"+query+"'")
 			template := prepared.GetDcl().GetPrepare().Plan
 			snapshot, err := template.Marshal()
 			require.NoError(t, err)

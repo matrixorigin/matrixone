@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 type issue28989TemporalTypeConn struct {
@@ -205,8 +206,7 @@ func runIssue25408Phase(t *testing.T, name string, timeout time.Duration, run fu
 
 func issue25408Conn(t *testing.T, ctx context.Context, db *sql.DB) *sql.Conn {
 	t.Helper()
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	return conn
 }
 
@@ -246,15 +246,14 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 		setupCtx, cancelSetup := context.WithTimeout(t.Context(), issue25408PhaseTimeout)
 		defer cancelSetup()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		db, err := sql.Open("mysql", fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer db.Close()
 
 		const dbName = "issue_25408_pagination"
-		execSQLRequire(t, setupCtx, db, "drop database if exists "+dbName)
+		testutils.RequireExec(t, setupCtx, db, "drop database if exists "+dbName)
 		defer func() {
 			if t.Failed() {
 				// A canceled SQL statement may still be finishing on the server.
@@ -268,9 +267,9 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 				t.Errorf("cleanup database %s: %v", dbName, err)
 			}
 		}()
-		execSQLRequire(t, setupCtx, db, "create database "+dbName)
-		execSQLRequire(t, setupCtx, db, "create table "+dbName+".page(id int)")
-		execSQLRequire(t, setupCtx, db, "insert into "+dbName+".page values (1),(2),(3)")
+		testutils.RequireExec(t, setupCtx, db, "create database "+dbName)
+		testutils.RequireExec(t, setupCtx, db, "create table "+dbName+".page(id int)")
+		testutils.RequireExec(t, setupCtx, db, "insert into "+dbName+".page values (1),(2),(3)")
 		cancelSetup()
 
 		runIssue25408Subtest(t, "bit integer parameter domains", func(t *testing.T) {
@@ -278,18 +277,13 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 		})
 
 		runIssue25408Phase(t, "integer source domains across protocols and writes", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-			conn, connErr := db.Conn(ctx)
-			require.NoError(t, connErr)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
-			_, connErr = conn.ExecContext(ctx, "create table "+dbName+".integer_sources(case_id int, v varchar(20))")
-			require.NoError(t, connErr)
-			_, connErr = conn.ExecContext(ctx, "create table "+dbName+".integer_peer(pad bigint, v double)")
-			require.NoError(t, connErr)
-			_, connErr = conn.ExecContext(ctx, "insert into "+dbName+".integer_peer values (42,1.5)")
-			require.NoError(t, connErr)
+			testutils.RequireExec(t, ctx, conn, "create table "+dbName+".integer_sources(case_id int, v varchar(20))")
+			testutils.RequireExec(t, ctx, conn, "create table "+dbName+".integer_peer(pad bigint, v double)")
+			testutils.RequireExec(t, ctx, conn, "insert into "+dbName+".integer_peer values (42,1.5)")
 			runIssue25408Subtest(t, "binary cached source domain transitions", func(t *testing.T) {
-				stmt, err := conn.PrepareContext(ctx, `select substring_index("a.b.c.d",".",coalesce(?,0e0))`)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, `select substring_index("a.b.c.d",".",coalesce(?,0e0))`)
 				defer stmt.Close()
 				for _, value := range []struct {
 					input any
@@ -355,8 +349,7 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 				runIssue25408Phase(t, tc.name, issue25408CaseTimeout, func(t *testing.T, ctx context.Context) {
 					// Both text-protocol cells use the same variables on this
 					// connection. Set them here so selecting either cell alone works.
-					_, err := conn.ExecContext(ctx, tc.assignment)
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, tc.assignment)
 					expr := `substring_index("a.b.c.d",".",` + tc.source + `)`
 					for _, binary := range []bool{false, true} {
 						for _, write := range []bool{false, true} {
@@ -591,8 +584,7 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 		runIssue25408Phase(t, "COM_STMT runtime numeric type reuse", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
 			conn := issue25408Conn(t, ctx, db)
 			defer conn.Close()
-			stmt, prepareErr := conn.PrepareContext(ctx, "select ? + 1 as plus_one")
-			require.NoError(t, prepareErr)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select ? + 1 as plus_one")
 			defer stmt.Close()
 
 			for _, execution := range []struct {
@@ -671,9 +663,7 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 		runIssue25408Phase(t, "COM_STMT and CTAS", issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
 			conn := issue25408Conn(t, ctx, db)
 			defer conn.Close()
-			stmt, prepareErr := conn.PrepareContext(ctx,
-				"select id from "+dbName+".page order by id limit ? offset ?")
-			require.NoError(t, prepareErr)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select id from "+dbName+".page order by id limit ? offset ?")
 			defer stmt.Close()
 
 			func() {
@@ -705,9 +695,7 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 			_, err = stmt.ExecContext(ctx, int64(-1), int64(0))
 			requireIssue25408MySQLError(t, err, 1690)
 
-			ctas, prepareErr := conn.PrepareContext(ctx,
-				"create table "+dbName+".bad_page as select 1 limit ?")
-			require.NoError(t, prepareErr)
+			ctas := testutils.RequirePrepare(t, ctx, conn, "create table "+dbName+".bad_page as select 1 limit ?")
 			defer ctas.Close()
 			_, err = ctas.ExecContext(ctx, "1.0")
 			requireIssue25408MySQLError(t, err, 1210)
@@ -728,19 +716,15 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 				return wrapped, nil
 			})
 			defer mysqlDriver.DeregisterDialContext("issue28989temporal")
-			cn, cnErr := c.GetCNService(0)
-			require.NoError(t, cnErr)
-			temporalDB, openErr := sql.Open("mysql", fmt.Sprintf(
+			cn := testutils.RequireCN(t, c, 0)
+			temporalDB := testutils.OpenMySQL(t, fmt.Sprintf(
 				"dump:111@issue28989temporal(127.0.0.1:%d)/?interpolateParams=false",
 				cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, openErr)
 			defer temporalDB.Close()
 			conn := issue25408Conn(t, ctx, temporalDB)
 			defer conn.Close()
 
-			stmt, prepareErr := conn.PrepareContext(ctx,
-				`select substring_index("a.b.c",".",?)`)
-			require.NoError(t, prepareErr)
+			stmt := testutils.RequirePrepare(t, ctx, conn, `select substring_index("a.b.c",".",?)`)
 			defer stmt.Close()
 			var textResult string
 			require.NoError(t, stmt.QueryRowContext(ctx, "2024-01-02").Scan(&textResult))
@@ -779,12 +763,10 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 				return wrapped, nil
 			})
 			defer mysqlDriver.DeregisterDialContext("issue28989temporalvalues")
-			cn, cnErr := c.GetCNService(0)
-			require.NoError(t, cnErr)
-			temporalDB, openErr := sql.Open("mysql", fmt.Sprintf(
+			cn := testutils.RequireCN(t, c, 0)
+			temporalDB := testutils.OpenMySQL(t, fmt.Sprintf(
 				"dump:111@issue28989temporalvalues(127.0.0.1:%d)/issue_25408_pagination?interpolateParams=false",
 				cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, openErr)
 			defer temporalDB.Close()
 			conn := issue25408Conn(t, ctx, temporalDB)
 			defer conn.Close()
@@ -820,8 +802,7 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 
 			_, err := conn.ExecContext(ctx, "create table issue28989_time(v time(6))")
 			require.NoError(t, err)
-			insertStmt, prepareErr := conn.PrepareContext(ctx, "insert into issue28989_time values (?)")
-			require.NoError(t, prepareErr)
+			insertStmt := testutils.RequirePrepare(t, ctx, conn, "insert into issue28989_time values (?)")
 			defer insertStmt.Close()
 			for _, payload := range [][]byte{
 				{12, 0, 0, 0, 0, 0, 11, 22, 33, 0x1f, 0xa1, 0x07, 0},
@@ -864,10 +845,8 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 			} {
 				runIssue25408Subtest(t, test.name+" insert", func(t *testing.T) {
 					table := "issue28989_" + test.name
-					_, err = conn.ExecContext(ctx, fmt.Sprintf("create table %s(v %s)", table, test.column))
-					require.NoError(t, err)
-					prepared, prepareErr := conn.PrepareContext(ctx, "insert into "+table+" values (?)")
-					require.NoError(t, prepareErr)
+					testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create table %s(v %s)", table, test.column))
+					prepared := testutils.RequirePrepare(t, ctx, conn, "insert into "+table+" values (?)")
 					defer prepared.Close()
 					wireConn.rewriteNext(test.mysqlType, test.payload)
 					_, err = prepared.ExecContext(ctx, "placeholder")
@@ -895,12 +874,10 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 				return wrapped, nil
 			})
 			defer mysqlDriver.DeregisterDialContext("issue27907odbc")
-			cn, cnErr := c.GetCNService(0)
-			require.NoError(t, cnErr)
-			odbcDB, openErr := sql.Open("mysql", fmt.Sprintf(
+			cn := testutils.RequireCN(t, c, 0)
+			odbcDB := testutils.OpenMySQL(t, fmt.Sprintf(
 				"dump:111@issue27907odbc(127.0.0.1:%d)/?interpolateParams=false",
 				cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, openErr)
 			defer odbcDB.Close()
 			conn := issue25408Conn(t, ctx, odbcDB)
 			defer conn.Close()
@@ -924,8 +901,7 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 				},
 			} {
 				runIssue25408Subtest(t, test.name, func(t *testing.T) {
-					stmt, prepareErr := conn.PrepareContext(ctx, test.sql)
-					require.NoError(t, prepareErr)
+					stmt := testutils.RequirePrepare(t, ctx, conn, test.sql)
 					defer stmt.Close()
 
 					connMu.Lock()
@@ -949,8 +925,7 @@ func TestIssue25408PreparedPaginationParameters(t *testing.T) {
 			"select id from " + dbName + ".page order by id limit ?, ?",
 		} {
 			runIssue25408Phase(t, fmt.Sprintf("COM_STMT error priority %d", index), issue25408PhaseTimeout, func(t *testing.T, ctx context.Context) {
-				stmt, prepareErr := db.PrepareContext(ctx, paginationSQL)
-				require.NoError(t, prepareErr)
+				stmt := testutils.RequirePrepare(t, ctx, db, paginationSQL)
 				defer stmt.Close()
 				_, executeErr := stmt.ExecContext(ctx, "1.0", int64(-1))
 				requireIssue25408MySQLError(t, executeErr, 1210)

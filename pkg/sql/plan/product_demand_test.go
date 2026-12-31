@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,9 +70,8 @@ func TestSelectProductDemand(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
-			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
-			require.NoError(t, err)
+			ctx := newTestCompiler(t, false)
+			stmt := mustParseStmt(t, ctx.GetContext(), tc.sql)
 			defer stmt.Free()
 
 			p, err := BuildPlan(ctx, stmt, tc.prepare, nil)

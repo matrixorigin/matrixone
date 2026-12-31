@@ -154,15 +154,23 @@ func (builder *QueryBuilder) rewriteLeftJoinColumnCount(rootID int32) bool {
 		}
 	}
 
-	rewritten, err := BindFuncExprImplByPlanExpr(
-		builder.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
-	if err != nil || !leftJoinCountCanonicalStarcount(rewritten, countExpr.Typ) {
+	rewritten := builder.bindJoinStarcount(countExpr.Typ)
+	if rewritten == nil {
 		return false
 	}
 
 	join.JoinType = plan.Node_INNER
 	agg.AggList[0] = rewritten
 	return true
+}
+
+func (builder *QueryBuilder) bindJoinStarcount(resultType plan.Type) *plan.Expr {
+	star, err := BindFuncExprImplByPlanExpr(
+		builder.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
+	if err != nil || !leftJoinCountCanonicalStarcount(star, resultType) {
+		return nil
+	}
+	return star
 }
 
 func leftJoinCountPlainProject(node *plan.Node) bool {

@@ -42,14 +42,12 @@ func TestIssue30936EnumSetColumnCharacterMetadata(t *testing.T) {
 		dbName := testutils.GetDatabaseName(t)
 		schemaName := strings.ToLower(dbName)
 
-		writer, err := c.GetCNService(0)
-		require.NoError(t, err)
+		writer := testutils.RequireCN(t, c, 0)
 		open := func(cn embed.ServiceOperator) *sql.DB {
 			t.Helper()
-			db, err := sql.Open("mysql", fmt.Sprintf(
+			db := testutils.OpenMySQL(t, fmt.Sprintf(
 				"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false",
 				cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
 			db.SetMaxOpenConns(1)
 			db.SetMaxIdleConns(1)
 			return db
@@ -59,25 +57,25 @@ func TestIssue30936EnumSetColumnCharacterMetadata(t *testing.T) {
 
 		stmt := open(writer)
 		defer stmt.Close()
-		execSQLRequire(t, ctx, stmt, "create database `"+dbName+"`")
+		testutils.RequireExec(t, ctx, stmt, "create database `"+dbName+"`")
 		defer execSQLMaybe(t, ctx, stmt, "drop database if exists `"+dbName+"`")
 
 		// id / u / c act as controls: integer/unsigned/varchar metadata must
 		// not be disturbed by the ENUM/SET repair.
-		execSQLRequire(t, ctx, stmt, "create table `"+dbName+"`.t30936 ("+
+		testutils.RequireExec(t, ctx, stmt, "create table `"+dbName+"`.t30936 ("+
 			"id int primary key, u bigint unsigned, c varchar(32),"+
 			"e enum('a','bb'), s set('a','bb'),"+
 			"e_rev enum('z','a'), s_rev set('z','a'))")
-		execSQLRequire(t, ctx, stmt, "create table `"+dbName+"`.t30936_mb ("+
+		testutils.RequireExec(t, ctx, stmt, "create table `"+dbName+"`.t30936_mb ("+
 			"e enum('中','长长'), s set('中','长长'))")
 		// The declared single empty member of ENUM('') is a zero-length
 		// domain, not absent metadata; the shared BIGINT UNSIGNED identity
 		// must not inherit label-driven metadata (#30936).
-		execSQLRequire(t, ctx, stmt, "create table `"+dbName+"`.t30936_empty ("+
+		testutils.RequireExec(t, ctx, stmt, "create table `"+dbName+"`.t30936_empty ("+
 			"e_empty enum(''), s_empty set(''), u bigint unsigned)")
-		execSQLRequire(t, ctx, stmt,
+		testutils.RequireExec(t, ctx, stmt,
 			"insert into `"+dbName+"`.t30936 values (1, 7, 'x', 'bb', 'a,bb', 'a', 'z,a')")
-		execSQLRequire(t, ctx, stmt,
+		testutils.RequireExec(t, ctx, stmt,
 			"insert into `"+dbName+"`.t30936_mb values ('长长', '中,长长')")
 
 		// Stored label values are outside the metadata defect, but their
@@ -126,8 +124,7 @@ order by table_name, ordinal_position`
 		// The reported reproduction read every CN and got identical wrong
 		// rows on each of them; keep the cross-CN check as part of the proof.
 		for _, cnIdx := range []int{0, 1} {
-			cn, err := c.GetCNService(cnIdx)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, cnIdx)
 			db := open(cn)
 			defer db.Close()
 

@@ -25,7 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -155,25 +155,22 @@ func TestSerializedIndexComparisonNormalizesOnlyLosslessBounds(t *testing.T) {
 			require.Equal(t, original, filter, "optional normalization must not change SQL residuals")
 		}
 	}
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	vec := MakePlan2StringVecExprWithType(proc.Mp(), "1", "2")
 	vec.Typ = planpb.Type{Id: int32(types.T_int64)}
 	require.False(t, serializedIndexInUsable(ctx, vec, vec.Typ), "physical vector metadata controls serialization")
 }
 
 func TestRegularIndexComparisonKeepsSafePrefixAndResidual(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	tag := builder.genNewBindTag()
 	idx := &IndexDef{IndexName: "idx_tenant_date", IndexAlgo: catalog.MoIndexDefaultAlgo.ToString(), IndexTableName: "__mo_idx_tenant_date", Parts: []string{"tenant", "d", "id"}, TableExist: true}
 	registerMockIndexTable(t, builder, idx.IndexTableName)
 	d := planpb.Type{Id: int32(types.T_datetime), Scale: 6}
-	stamp, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "now", []*planpb.Expr{MakePlan2Int64ConstExprWithType(3)})
-	require.NoError(t, err)
-	mixed, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{GetColExpr(d, tag, 2), stamp})
-	require.NoError(t, err)
-	tenant, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_int64)}, tag, 1), MakePlan2Int64ConstExprWithType(7)})
-	require.NoError(t, err)
+	stamp := mustBindFunction(t, builder.GetContext(), "now", []*planpb.Expr{MakePlan2Int64ConstExprWithType(3)})
+	mixed := mustBindFunction(t, builder.GetContext(), "=", []*planpb.Expr{GetColExpr(d, tag, 2), stamp})
+	tenant := mustBindFunction(t, builder.GetContext(), "=", []*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_int64)}, tag, 1), MakePlan2Int64ConstExprWithType(7)})
 	node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "test", ObjName: "t"}, BindingTags: []int32{tag},
 		TableDef: &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "id", Typ: planpb.Type{Id: int32(types.T_int64)}}, {Name: "tenant", Typ: planpb.Type{Id: int32(types.T_int64)}}, {Name: "d", Typ: d}}, Name2ColIndex: map[string]int32{"id": 0, "tenant": 1, "d": 2}, Pkey: &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}}},
 		Stats:    &planpb.Stats{TableCnt: 10, Outcnt: 2, Selectivity: .2, Cost: 10}, FilterList: []*planpb.Expr{tenant, mixed}, Limit: MakePlan2Uint64ConstExprWithType(1)}
@@ -195,7 +192,7 @@ func TestRegularIndexComparisonKeepsSafePrefixAndResidual(t *testing.T) {
 	require.Equal(t, d.Id, residual.Args[0].Typ.Id)
 	require.Equal(t, int32(types.T_timestamp), residual.Args[1].Typ.Id)
 	require.False(t, canPushRegularIndexOrderedLimit(scan), "residual must execute before LIMIT")
-	require.False(t, indexPartFixedByEquality("d", node), "precision-bucket equality does not fix one physical sort-key value")
+	require.False(t, indexPartFixedByEquality("d", node), "mixed equality does not prove a unique physical key in every session time zone")
 	unsafe := *idx
 	unsafe.Parts = []string{"d", "id"}
 	_, ok = builder.matchRegularIndexOnlyScan(&unsafe, node, cost)
@@ -204,19 +201,17 @@ func TestRegularIndexComparisonKeepsSafePrefixAndResidual(t *testing.T) {
 }
 
 func TestDirectIndexComparisonPreservesScalarOverload(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, proc), false, true)
 	typ := planpb.Type{Id: int32(types.T_datetime), Scale: 6}
 	bound, err := appendCastBeforeExpr(builder.GetContext(), makePlan2StringConstExprWithType("2024-01-02 00:00:00"), typ)
 	require.NoError(t, err)
-	original, err := BindFuncExprImplByPlanExpr(builder.GetContext(), ">", []*planpb.Expr{bound, GetColExpr(typ, 0, 0)})
-	require.NoError(t, err)
+	original := mustBindFunction(t, builder.GetContext(), ">", []*planpb.Expr{bound, GetColExpr(typ, 0, 0)})
 	idx := &IndexDef{Unique: true, Parts: []string{"d"}}
 	rewritten, err := builder.replaceNonEqualCondition(idx, original, 1, &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "key", Typ: typ}}})
 	require.NoError(t, err)
-	expected, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "<", []*planpb.Expr{GetColExpr(typ, 1, 0), bound})
-	require.NoError(t, err)
+	expected := mustBindFunction(t, builder.GetContext(), "<", []*planpb.Expr{GetColExpr(typ, 1, 0), bound})
 	require.Equal(t, expected.GetF().Func.Obj, rewritten.GetF().Func.Obj, "the executable overload, not only its name, must be inverted")
 	input := batch.NewWithSize(1)
 	defer input.Clean(proc.Mp())
@@ -229,8 +224,7 @@ func TestDirectIndexComparisonPreservesScalarOverload(t *testing.T) {
 	input.SetRowCount(3)
 	for _, expr := range []*planpb.Expr{original, rewritten} {
 		func() {
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			defer exec.Free()
 			got, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)
@@ -245,17 +239,15 @@ func TestCompositeKeyComparisonKeepsMixedTemporalPredicates(t *testing.T) {
 		table *planpb.TableDef
 	}{{"primary", makeExprOptCompositeSortKeyTableDef()}, {"cluster", makeExprOptCompositeClusterKeyTableDef()}} {
 		t.Run(key.name, func(t *testing.T) {
-			builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+			builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, true), false, false)
 			tag := builder.genNewBindTag()
 			key.table.Cols[1].Typ = planpb.Type{Id: int32(types.T_datetime), Scale: 6}
 			first := makeExprOptBinaryInt64Expr(t, builder.compCtx.(*MockCompilerContext), "=", makeExprOptInt64Col(tag, 0, "a"), 1)
-			stamp, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "now", nil)
-			require.NoError(t, err)
+			stamp := mustBindFunction(t, builder.GetContext(), "now", nil)
 			for _, ops := range [][]string{{"="}, {">=", "<="}} {
 				filters := []*planpb.Expr{DeepCopyExpr(first)}
 				for _, op := range ops {
-					f, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*planpb.Expr{GetColExpr(key.table.Cols[1].Typ, tag, 1), DeepCopyExpr(stamp)})
-					require.NoError(t, err)
+					f := mustBindFunction(t, builder.GetContext(), op, []*planpb.Expr{GetColExpr(key.table.Cols[1].Typ, tag, 1), DeepCopyExpr(stamp)})
 					filters = append(filters, f)
 				}
 				originals := DeepCopyExprList(filters[1:])
@@ -270,7 +262,7 @@ func TestCompositeKeyComparisonKeepsMixedTemporalPredicates(t *testing.T) {
 }
 
 func TestCompositeKeyComparisonRequiresExactResidual(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.genNewBindTag()
 	table := makeExprOptThreePartCompositeSortKeyTableDef()
@@ -281,8 +273,7 @@ func TestCompositeKeyComparisonRequiresExactResidual(t *testing.T) {
 		bound, err := appendCastBeforeExpr(builder.GetContext(), makePlan2StringConstExprWithType("a"), table.Cols[1].Typ)
 		require.NoError(t, err)
 		for _, op := range []string{"=", ">"} {
-			original, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*planpb.Expr{GetColExpr(table.Cols[1].Typ, tag, 1), DeepCopyExpr(bound)})
-			require.NoError(t, err)
+			original := mustBindFunction(t, builder.GetContext(), op, []*planpb.Expr{GetColExpr(table.Cols[1].Typ, tag, 1), DeepCopyExpr(bound)})
 			got := builder.doMergeFiltersOnCompositeKey(true, table, tag, DeepCopyExpr(first), original)
 			require.Len(t, got, 2)
 			residual := DeepCopyExpr(original)
@@ -315,7 +306,7 @@ func TestIndexDecimalComparisonRejectsOverflowingNormalization(t *testing.T) {
 }
 
 func TestSerializedIndexComparisonChecksFoldedStringDomain(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, oid := range []types.T{types.T_char, types.T_varchar} {
 		t.Run(oid.String(), func(t *testing.T) {
 			typ := types.New(oid, 8, 0)
@@ -333,7 +324,7 @@ func TestSerializedIndexComparisonChecksFoldedStringDomain(t *testing.T) {
 }
 
 func TestCompositeKeyOrPreservesExactArms(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.genNewBindTag()
 	for _, oid := range []types.T{types.T_int64, types.T_varbinary} {
@@ -350,12 +341,10 @@ func TestCompositeKeyOrPreservesExactArms(t *testing.T) {
 				value, err = appendCastBeforeExpr(builder.GetContext(), makePlan2StringConstExprWithType(text), table.Cols[0].Typ)
 				require.NoError(t, err)
 			}
-			arm, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{GetColExpr(table.Cols[0].Typ, tag, 0), value})
-			require.NoError(t, err)
+			arm := mustBindFunction(t, builder.GetContext(), "=", []*planpb.Expr{GetColExpr(table.Cols[0].Typ, tag, 0), value})
 			arms = append(arms, arm)
 		}
-		original, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", arms)
-		require.NoError(t, err)
+		original := mustBindFunction(t, builder.GetContext(), "or", arms)
 		got := builder.doMergeFiltersOnCompositeKey(true, table, tag, DeepCopyExpr(original))
 		require.Len(t, got, 1)
 		if oid == types.T_varbinary {
@@ -367,7 +356,7 @@ func TestCompositeKeyOrPreservesExactArms(t *testing.T) {
 }
 
 func TestCompositeStringRangeFlags(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
 	tag := builder.genNewBindTag()
 	for _, prefix := range []bool{false, true} {
@@ -383,10 +372,9 @@ func TestCompositeStringRangeFlags(t *testing.T) {
 			require.NoError(t, err)
 			bounds = append(bounds, value)
 		}
-		original, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "in_range", []*planpb.Expr{
+		original := mustBindFunction(t, builder.GetContext(), "in_range", []*planpb.Expr{
 			GetColExpr(table.Cols[1].Typ, tag, 1), bounds[0], bounds[1], MakePlan2Uint8ConstExprWithType(1),
 		})
-		require.NoError(t, err)
 		got := builder.doMergeFiltersOnCompositeKey(true, table, tag, DeepCopyExpr(first), original)
 		if prefix {
 			require.Len(t, got, 2)

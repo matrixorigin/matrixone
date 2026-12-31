@@ -300,7 +300,8 @@ func (rt *Routine) handleRequest(req *Request) error {
 	ses := rt.getSession()
 
 	execCtx := ExecCtx{
-		ses: ses,
+		ses:              ses,
+		clientSQLRequest: req.GetCmd() == COM_QUERY,
 	}
 	defer execCtx.Close()
 	v2.StartHandleRequestCounter.Inc()
@@ -327,7 +328,7 @@ func (rt *Routine) handleRequest(req *Request) error {
 	if ses.getRoutineManager().baseService != nil {
 		nodeCtx = context.WithValue(cancelRequestCtx, defines.NodeIDKey{}, ses.getRoutineManager().baseService.ID())
 	}
-	tenantCtx := defines.AttachAccount(nodeCtx, tenant.GetTenantID(), tenant.GetUserID(), tenant.GetDefaultRoleID())
+	tenantCtx := defines.AttachAccount(nodeCtx, ses.executionAccountID(tenant.GetTenantID()), tenant.GetUserID(), tenant.GetDefaultRoleID())
 
 	rt.increaseCount(func() {
 		metric.ConnectionCounter(ses.GetTenantInfo().GetTenant(), ses.GetTenantInfo().GetTenantID()).Inc()
@@ -428,6 +429,11 @@ func (rt *Routine) handleRequest(req *Request) error {
 		}
 	}
 
+	if err == nil && execCtx.releaseConnection {
+		// Hand off to the same connection owner as COM_QUIT after successful
+		// response accounting and before the read loop admits another request.
+		return moerr.GetMysqlClientQuit()
+	}
 	return err
 }
 
@@ -854,6 +860,10 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		ses.userLevelLocksMigrated = false
 		return nil
 	}
+	// A switched session or an unreported rollback cannot be replayed on another CN.
+	if ses.executionAccount.Load() != nil || ses.accountRollbackPending.Load() {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	tenant := ses.GetTenantInfo()
 	if tenant == nil || resp == nil {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
@@ -1157,9 +1167,16 @@ func (rt *Routine) refreshSessionAuthWithContext(
 	// initializes system variables exactly as a fresh login does.
 	protocol.SetSalt(append([]byte(nil), req.Salt...))
 	if err := protocol.authenticateUser(operationCtx, change.authResponse); err != nil {
+		preAuth := isAuthenticationPreAuthUnavailable(err)
 		resp.AuthenticationFailed = isAuthenticationRejected(err) ||
-			needConvertedToAccessDeniedError(strings.ToLower(err.Error()))
+			(!preAuth && needConvertedToAccessDeniedError(strings.ToLower(err.Error())))
 		resp.RequestRejected = isAuthenticationRequestRejected(err)
+		// The RPC encoder preserves only direct *moerr.Error values. Consume
+		// the pre-auth marker here, after classifying the rejection flags.
+		var failure *moerr.Error
+		if preAuth && errors.As(err, &failure) && failure.IsRealError() {
+			return failure
+		}
 		return err
 	}
 	authString := append([]byte(nil), protocol.GetAuthString()...)
@@ -1252,7 +1269,8 @@ func (rt *Routine) resetSessionWithAdmission(
 	// COM_RESET_CONNECTION contract preserves it across a session reset.
 	protocol := rt.getProtocol()
 	previousDB := protocol.GetStr(DBNAME)
-	if !wireReset {
+	// A database chosen in another execution account cannot follow a reset to sys.
+	if !wireReset || oldSession.executionAccount.Load() != nil {
 		protocol.SetStr(DBNAME, "")
 	}
 

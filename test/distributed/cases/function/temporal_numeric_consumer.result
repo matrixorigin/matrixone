@@ -126,11 +126,11 @@ set sql_mode = @saved_sql_mode;
 prepare temporal_prepared from 'select d & ?, dt | ?, tm ^ ?, d << ?, bit_count(d), sec_to_time(tm) from temporal_values where id = 1';
 set @and_value = 3, @or_value = 1, @xor_value = 1, @shift_value = 1;
 execute temporal_prepared using @and_value, @or_value, @xor_value, @shift_value;
-➤ temporal_values.d & ?[-5,64,0]  ¦  temporal_values.dt | ?[-5,64,0]  ¦  temporal_values.tm ^ ?[-5,64,0]  ¦  temporal_values.d << ?[-5,64,0]  ¦  bit_count(temporal_values.d)[-5,64,0]  ¦  sec_to_time(temporal_values.tm)[92,17,0]  𝄀
+➤ d & ?[-5,64,0]  ¦  dt | ?[-5,64,0]  ¦  tm ^ ?[-5,64,0]  ¦  d << ?[-5,64,0]  ¦  bit_count(d)[-5,64,0]  ¦  sec_to_time(tm)[92,17,0]  𝄀
 1  ¦  20240101100001  ¦  10202  ¦  40480202  ¦  14  ¦  02:50:03
 set @and_value = 1, @or_value = 0, @xor_value = 0, @shift_value = 2;
 execute temporal_prepared using @and_value, @or_value, @xor_value, @shift_value;
-➤ temporal_values.d & ?[-5,64,0]  ¦  temporal_values.dt | ?[-5,64,0]  ¦  temporal_values.tm ^ ?[-5,64,0]  ¦  temporal_values.d << ?[-5,64,0]  ¦  bit_count(temporal_values.d)[-5,64,0]  ¦  sec_to_time(temporal_values.tm)[92,17,0]  𝄀
+➤ d & ?[-5,64,0]  ¦  dt | ?[-5,64,0]  ¦  tm ^ ?[-5,64,0]  ¦  d << ?[-5,64,0]  ¦  bit_count(d)[-5,64,0]  ¦  sec_to_time(tm)[92,17,0]  𝄀
 1  ¦  20240101100000  ¦  10203  ¦  80960404  ¦  14  ¦  02:50:03
 deallocate prepare temporal_prepared;
 prepare temporal_bit_count_prepared from 'select bit_count(?)';

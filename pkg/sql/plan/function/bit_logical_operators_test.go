@@ -49,8 +49,7 @@ func TestLogicalOperatorsAcceptBitOperand(t *testing.T) {
 		{"not", []types.Type{bit1}},
 		{"not", []types.Type{bit64}},
 	} {
-		resolved, err := GetFunctionByName(ctx, tc.name, tc.args)
-		require.NoError(t, err, tc.name)
+		resolved := mustResolveFunction(t, ctx, tc.name, tc.args)
 		require.True(t, resolved.needCast, tc.name)
 		for i := range tc.args {
 			require.Equal(t, types.T_bool, resolved.targetTypes[i].Oid, tc.name)
@@ -85,8 +84,7 @@ func TestLogicalOperatorsNonBitOperandsUnchanged(t *testing.T) {
 		{"and", []types.Type{anyType, boolType}},
 		{"xor", []types.Type{anyType, decimalType}},
 	} {
-		resolved, err := GetFunctionByName(ctx, tc.name, tc.args)
-		require.NoError(t, err, tc.name)
+		resolved := mustResolveFunction(t, ctx, tc.name, tc.args)
 		require.Equal(t, types.T_bool, resolved.retType.Oid, tc.name)
 		if resolved.needCast {
 			for i := range tc.args {
@@ -170,14 +168,11 @@ func TestConditionalResolversDoNotCollapseBitToBool(t *testing.T) {
 	resolved, err := GetFunctionByName(ctx, "coalesce", []types.Type{bit8, bit8})
 	require.NoError(t, err)
 	require.Equal(t, types.T_uint64, resolved.retType.Oid)
-	resolved, err = GetFunctionByName(ctx, "coalesce", []types.Type{bit64, bit64})
-	require.NoError(t, err)
+	resolved = mustResolveFunction(t, ctx, "coalesce", []types.Type{bit64, bit64})
 	require.Equal(t, types.T_uint64, resolved.retType.Oid)
-	resolved, err = GetFunctionByName(ctx, "if", []types.Type{boolType, bit8, bit64})
-	require.NoError(t, err)
+	resolved = mustResolveFunction(t, ctx, "if", []types.Type{boolType, bit8, bit64})
 	require.Equal(t, types.T_bit, resolved.retType.Oid)
-	resolved, err = GetFunctionByName(ctx, "case", []types.Type{boolType, bit8, bit8})
-	require.NoError(t, err)
+	resolved = mustResolveFunction(t, ctx, "case", []types.Type{boolType, bit8, bit8})
 	require.Equal(t, types.T_bit, resolved.retType.Oid)
 }
 

@@ -1042,11 +1042,16 @@ func diffMergeAgency(
 		copt.conflictOpt = &tree.ConflictOpt{Opt: tree.CONFLICT_ACCEPT}
 		copt.expandUpdate = true
 		copt.preservePickConflicts = true
+		copt.acceptPick = pickStmt.ConflictOpt != nil && pickStmt.ConflictOpt.Opt == tree.CONFLICT_ACCEPT
 		if tblStuff, err = getTableStuff(
 			ctx, ses, bh, pickStmt.SrcTable, pickStmt.DstTable,
 		); err != nil {
 			return
 		}
+	}
+
+	if err = rejectDataBranchUncommittedOperandWrites(ctx, ses, tblStuff); err != nil {
+		return err
 	}
 
 	if err = prepareDataBranchWorker(diffStmt, pickStmt, &tblStuff); err != nil {
@@ -2287,7 +2292,7 @@ func constructChangeHandle(
 	}()
 
 	if tarRange, baseRange, err = decideCollectRange(
-		ctx, ses, bh, *tables, branchInfo,
+		ctx, ses, bh, *tables, branchInfo, betweenFrom != nil && betweenTo != nil,
 	); err != nil {
 		return
 	}
@@ -3064,7 +3069,7 @@ func decideCollectRange(
 	ses *Session,
 	bh BackgroundExec,
 	tables tableStuff,
-	dagInfo *branchMetaInfo,
+	dagInfo *branchMetaInfo, boundedPick bool,
 ) (
 	tarCollectRange collectRange,
 	baseCollectRange collectRange,
@@ -3176,6 +3181,10 @@ func decideCollectRange(
 	baseCTS, err := resolveEndpoint(baseIdent, tables.baseRel, baseTableID, baseSp, dagInfo.pathFromLCAToBase)
 	if err != nil {
 		return
+	}
+
+	if boundedPick && tables.def.pkKind != fakeKind && dagInfo.directPickCloneCommit(tarTableID, baseTableID, baseCTS) {
+		dagInfo.directPickCommit = baseCTS
 	}
 
 	// case 1: tar and base have no LCA (two unrelated tables).

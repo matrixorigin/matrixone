@@ -35,13 +35,11 @@ func TestBigDataBulkWriteAndPrimaryKeyCopyPreserveRows(t *testing.T) {
 		defer cancel()
 		services := make([]cnservice.Service, 2)
 		open := func(index int) *sql.DB {
-			cn, err := cluster.GetCNService(index)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, cluster, index)
 			service, ok := cn.RawService().(cnservice.Service)
 			require.Truef(t, ok, "CN%d must expose its transaction service", index)
 			services[index] = service
-			db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
@@ -62,14 +60,14 @@ func TestBigDataBulkWriteAndPrimaryKeyCopyPreserveRows(t *testing.T) {
 				target, snapshot.DebugString(), source, frontier.DebugString())
 		}
 		database := strings.ToLower(testutils.GetDatabaseName(t))
-		execSQLRequire(t, ctx, creator, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, creator, "create database `"+database+"`")
 		t.Cleanup(func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cleanupCancel()
-			execSQLRequire(t, cleanupCtx, creator, "drop database if exists `"+database+"`")
+			testutils.RequireExec(t, cleanupCtx, creator, "drop database if exists `"+database+"`")
 		})
 		table := "`" + database + "`.`bulk_rows`"
-		execSQLRequire(t, ctx, creator, "create table "+table+` (
+		testutils.RequireExec(t, ctx, creator, "create table "+table+` (
 			id bigint unsigned not null,
 			inline_value varchar(23), area_value varchar(24),
 			inline_vector vecf32(4), area_vector vecf64(3))`)
@@ -133,7 +131,7 @@ func TestBigDataBulkWriteAndPrimaryKeyCopyPreserveRows(t *testing.T) {
 		}
 		if !t.Run("cold CN bulk insert", func(t *testing.T) {
 			waitCrossCN(t, 0, 1)
-			execSQLRequire(t, ctx, writer, fmt.Sprintf(`insert into %s
+			testutils.RequireExec(t, ctx, writer, fmt.Sprintf(`insert into %s
 				select cast(result as bigint unsigned), if(result %% 2 = 0, null, repeat('i',23)),
 				repeat('a',24), '[1,2,3,4]', '[1,2,3]' from generate_series(1,%d) g`, table, rows))
 			waitCrossCN(t, 1, 0)
@@ -143,7 +141,7 @@ func TestBigDataBulkWriteAndPrimaryKeyCopyPreserveRows(t *testing.T) {
 			return
 		}
 		if !t.Run("add primary key copies payloads", func(t *testing.T) {
-			execSQLRequire(t, ctx, creator, "alter table "+table+" add primary key(id)")
+			testutils.RequireExec(t, ctx, creator, "alter table "+table+" add primary key(id)")
 			waitCrossCN(t, 0, 1)
 			verify(t, writer, 0)
 			primaryKeys(t, 1)
@@ -151,7 +149,7 @@ func TestBigDataBulkWriteAndPrimaryKeyCopyPreserveRows(t *testing.T) {
 			return
 		}
 		if !t.Run("drop primary key creates fresh hidden IDs", func(t *testing.T) {
-			execSQLRequire(t, ctx, creator, "alter table "+table+" drop primary key")
+			testutils.RequireExec(t, ctx, creator, "alter table "+table+" drop primary key")
 			waitCrossCN(t, 0, 1)
 			verify(t, writer, 0)
 			primaryKeys(t, 0)
@@ -160,7 +158,7 @@ func TestBigDataBulkWriteAndPrimaryKeyCopyPreserveRows(t *testing.T) {
 		}
 		if !t.Run("duplicate copy rejects publication and remains writable", func(t *testing.T) {
 			duplicate := "insert into " + table + " select * from " + table + " where id=1 limit 1"
-			execSQLRequire(t, ctx, writer, duplicate)
+			testutils.RequireExec(t, ctx, writer, duplicate)
 			waitCrossCN(t, 1, 0)
 			_, err := creator.ExecContext(ctx, "alter table "+table+" add primary key(id)")
 			issue289RequireMySQLError(t, err, 1062)
@@ -168,7 +166,7 @@ func TestBigDataBulkWriteAndPrimaryKeyCopyPreserveRows(t *testing.T) {
 			primaryKeys(t, 0)
 			// A second duplicate remains legal only if the failed COPY did not
 			// publish its PRIMARY constraint or retire the source allocator.
-			execSQLRequire(t, ctx, writer, duplicate)
+			testutils.RequireExec(t, ctx, writer, duplicate)
 			waitCrossCN(t, 1, 0)
 			verify(t, creator, 2)
 		}) {
@@ -178,9 +176,9 @@ func TestBigDataBulkWriteAndPrimaryKeyCopyPreserveRows(t *testing.T) {
 		t.Run("visible fake PK name remains a user auto increment", func(t *testing.T) {
 			userTable := "`" + database + "`.`visible_fakepk`"
 			column := "`" + catalog.FakePrimaryKeyColName + "`"
-			execSQLRequire(t, ctx, creator, "create table "+userTable+" ("+column+" bigint unsigned auto_increment primary key, payload varchar(24))")
+			testutils.RequireExec(t, ctx, creator, "create table "+userTable+" ("+column+" bigint unsigned auto_increment primary key, payload varchar(24))")
 			waitCrossCN(t, 0, 1)
-			execSQLRequire(t, ctx, writer, "insert into "+userTable+" (payload) values ('one'),('two'),('three')")
+			testutils.RequireExec(t, ctx, writer, "insert into "+userTable+" (payload) values ('one'),('two'),('three')")
 			waitCrossCN(t, 1, 0)
 			var count, distinct int
 			var minID, maxID, total sql.Null[uint64]

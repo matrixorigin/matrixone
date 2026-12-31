@@ -18,7 +18,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/stretchr/testify/require"
@@ -43,7 +42,7 @@ func TestMigrationPrincipalGuard(t *testing.T) {
 		{"reused-name", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 10, PrimaryRoleID: 9, PrimaryRoleName: "reader"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			ses.SetTenantInfo(tc.tenant)
 			req := &query.MigrateConnToRequest{Principal: tc.principal, VerifyPrincipalOnly: true, LastInsertIDExported: true, LastInsertID: 99, FoundRows: 99, DB: "must_not_import"}
 			err := Migrate(context.Background(), ses, req)
@@ -63,7 +62,7 @@ func TestMigrationPrincipalGuard(t *testing.T) {
 }
 
 func TestMigrationPrincipalPreflightPreservesOnce(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
 	principal := &query.MigrateSessionPrincipal{
@@ -99,7 +98,7 @@ func TestMigrationPrincipalPreflightPreservesOnce(t *testing.T) {
 }
 
 func TestMigrationPrincipalLeaseCancellation(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
 	principal := ses.GetTenantInfo().migrationPrincipal()

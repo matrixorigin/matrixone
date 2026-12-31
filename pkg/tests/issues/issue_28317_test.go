@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	pblock "github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"strings"
 	"testing"
 	"time"
@@ -35,15 +36,11 @@ func TestIssue28317DisjointDDLAndTenantRestore(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
-		db0, err := sql.Open("mysql", issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
+		db0 := testutils.OpenMySQL(t, issue27487DSN(cn0.GetServiceConfig().CN.Frontend.Port))
 		defer db0.Close()
-		db1, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db1 := testutils.OpenMySQL(t, issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
 		defer db1.Close()
 		const dbA, dbB = "issue_28317_a", "issue_28317_b"
 		defer func() {
@@ -64,7 +61,7 @@ func TestIssue28317DisjointDDLAndTenantRestore(t *testing.T) {
 			"create table `" + dbB + "`.`existing` (id int primary key, v int)",
 			"insert into `" + dbB + "`.`existing` values (1, 1)",
 		} {
-			execSQLRequire(t, ctx, db0, q)
+			testutils.RequireExec(t, ctx, db0, q)
 		}
 		// Disabled View refresh no longer writes its global marker. A local
 		// COPY ALTER must finish while an unrelated CREATE is uncommitted.
@@ -99,14 +96,13 @@ func runIssue28317OrdinaryTenantRestores(t *testing.T, parent context.Context, s
 
 	execSQLMaybe(t, ctx, sysDB, "drop snapshot if exists "+snapshotName)
 	execSQLMaybe(t, ctx, sysDB, "drop account if exists `"+accountName+"`")
-	execSQLRequire(t, ctx, sysDB,
+	testutils.RequireExec(t, ctx, sysDB,
 		"create account `"+accountName+"` admin_name 'admin' identified by '111'")
 
 	openTenant := func() *sql.DB {
-		tenantDB, err := sql.Open("mysql", fmt.Sprintf(
+		tenantDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#admin#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port,
 		))
-		require.NoError(t, err)
 		return tenantDB
 	}
 	tenantDB := openTenant()
@@ -119,17 +115,17 @@ func runIssue28317OrdinaryTenantRestores(t *testing.T, parent context.Context, s
 		execSQLMaybe(t, cleanupCtx, sysDB, "drop account if exists `"+accountName+"`")
 	}()
 
-	execSQLRequire(t, ctx, tenantDB, "create database `"+databaseName+"`")
-	execSQLRequire(t, ctx, tenantDB,
+	testutils.RequireExec(t, ctx, tenantDB, "create database `"+databaseName+"`")
+	testutils.RequireExec(t, ctx, tenantDB,
 		"create table `"+databaseName+"`.t (id int primary key)")
-	execSQLRequire(t, ctx, tenantDB,
+	testutils.RequireExec(t, ctx, tenantDB,
 		"insert into `"+databaseName+"`.t values (1)")
 
-	execSQLRequire(t, ctx, tenantDB,
+	testutils.RequireExec(t, ctx, tenantDB,
 		"create snapshot "+snapshotName+" for account")
-	execSQLRequire(t, ctx, tenantDB,
+	testutils.RequireExec(t, ctx, tenantDB,
 		"insert into `"+databaseName+"`.t values (2)")
-	execSQLRequire(t, ctx, tenantDB,
+	testutils.RequireExec(t, ctx, tenantDB,
 		"restore account `"+accountName+"`{snapshot='"+snapshotName+"'}")
 
 	afterSnapshot := openTenant()
@@ -139,12 +135,12 @@ func runIssue28317OrdinaryTenantRestores(t *testing.T, parent context.Context, s
 		"select count(*) from `"+databaseName+"`.t").Scan(&rows))
 	require.Equal(t, 1, rows)
 
-	execSQLRequire(t, ctx, afterSnapshot,
+	testutils.RequireExec(t, ctx, afterSnapshot,
 		"create pitr "+pitrName+" for account range 1 'h'")
 	var restoreAt string
 	require.NoError(t, afterSnapshot.QueryRowContext(ctx,
 		"select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f')").Scan(&restoreAt))
-	execSQLRequire(t, ctx, afterSnapshot,
+	testutils.RequireExec(t, ctx, afterSnapshot,
 		"restore from pitr "+pitrName+" '"+restoreAt+"'")
 
 	afterPitr := openTenant()

@@ -152,7 +152,7 @@ func TestUnpivotVersionedCollationBranches(t *testing.T) {
 }
 
 func TestUnpivotBindingErrors(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	for _, tc := range []struct {
 		sql string
 		err string
@@ -179,7 +179,7 @@ func TestUnpivotBindingErrors(t *testing.T) {
 }
 
 func TestUnpivotTableFunctionSourceScope(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	_, err := buildOneQuery(t, ctx, `select s.n,u.v from
 		(select 1 as n union all select 2) s, generate_series(1,s.n) g
 		unpivot (v for k in (result)) u`, false)
@@ -202,12 +202,12 @@ func TestUnpivotRecursiveSourceScope(t *testing.T) {
 		require.Empty(t, members)
 	})
 	t.Run("recursive self-reference is rejected", func(t *testing.T) {
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		_, err := buildOneQuery(t, ctx, fmt.Sprintf(query, "local_t"), false)
 		require.ErrorContains(t, err, "UNPIVOT over a recursive CTE self-reference")
 	})
 	t.Run("completed recursive CTE is a regular source", func(t *testing.T) {
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		built, err := buildOneQuery(t, ctx, recursiveSequenceSQL("select u.v from seq unpivot (v for k in (n)) u"), false)
 		require.NoError(t, err)
 		require.Equal(t, []string{"v"}, built.GetQuery().GetHeadings())

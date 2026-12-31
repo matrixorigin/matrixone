@@ -16,39 +16,32 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestAlterRenameForeignKey(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const database = "alter_rename_fk"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+database)
-		_, err = conn.ExecContext(ctx, "create database "+database)
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "use "+database)
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "create table p(id int primary key)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "insert into p values(1),(2)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create database "+database)
+		testutils.RequireExec(t, ctx, conn, "use "+database)
+		testutils.RequireExec(t, ctx, conn, "create table p(id int primary key)")
+		testutils.RequireExec(t, ctx, conn, "insert into p values(1),(2)")
 
 		for _, tc := range []struct {
 			name, oldName, newName, newSQL, parent, alter, invalidInsert string
@@ -86,8 +79,7 @@ func TestAlterRenameForeignKey(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				exec := func(statement string) {
 					t.Helper()
-					_, err := conn.ExecContext(ctx, statement)
-					require.NoError(t, err, statement)
+					testutils.RequireExec(t, ctx, conn, statement)
 				}
 				count := func(statement string, want int, args ...any) {
 					t.Helper()
@@ -136,17 +128,15 @@ func TestAlterRenameForeignKey(t *testing.T) {
 				if !self {
 					definition += ", constraint fk_kept foreign key(id) references p(id)"
 				}
-				_, err := conn.ExecContext(ctx, definition+")")
-				require.NoError(t, err)
-				_, err = conn.ExecContext(ctx, "insert into "+table+" values(1,999)")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, definition+")")
+				testutils.RequireExec(t, ctx, conn, "insert into "+table+" values(1,999)")
 				var name, before, after string
 				require.NoError(t, conn.QueryRowContext(ctx, "show create table "+table).Scan(&name, &before))
 				alter := "alter table " + table + " rename to " + table + "_new, "
 				if !self {
 					alter += "drop foreign key fk_kept, "
 				}
-				_, err = conn.ExecContext(ctx, alter+"add constraint fk_invalid foreign key(v) references "+parent+"(id)")
+				_, err := conn.ExecContext(ctx, alter+"add constraint fk_invalid foreign key(v) references "+parent+"(id)")
 				var sqlErr *mysql.MySQLError
 				require.ErrorAs(t, err, &sqlErr)
 				assert.Equal(t, uint16(1452), sqlErr.Number, "must reject invalid rows, not look up the old name")

@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -62,7 +63,7 @@ func TestTemporalToBigIntAssignmentRoundsBeforePacking(t *testing.T) {
 			{"ordinary", castModeNormal, source.truncated},
 		} {
 			t.Run(source.input.typ.Oid.String()+"/"+tc.name, func(t *testing.T) {
-				proc := newMemoryFunctionTestProcess(t)
+				proc := testutil.NewPlanProcess(t)
 				t.Cleanup(func() {
 					proc.Free()
 					require.Zero(t, proc.Mp().CurrNB())
@@ -90,7 +91,7 @@ func TestIntegerAssignmentClampsTypedSourceOutsideStrictMode(t *testing.T) {
 		{"ignore", "STRICT_TRANS_TABLES", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			defer proc.Free()
 			proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 				if name == "sql_mode" {
@@ -127,7 +128,7 @@ func TestIntegerAssignmentClampsTypedSourceOutsideStrictMode(t *testing.T) {
 }
 
 func TestIntegerAssignmentClampsExact64BitBoundaries(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 		if name == "sql_mode" {
@@ -160,7 +161,7 @@ func TestIntegerAssignmentClampsExact64BitBoundaries(t *testing.T) {
 
 func TestFloatAssignmentClampsOutsideStrictMode(t *testing.T) {
 	for _, ignore := range []bool{false, true} {
-		proc := newMemoryFunctionTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 			if name == "sql_mode" {
 				if ignore {
@@ -192,7 +193,7 @@ func TestFloatAssignmentClampsOutsideStrictMode(t *testing.T) {
 
 func TestNonStrictIntegerAssignmentAdjustsTextSources(t *testing.T) {
 	for _, ignore := range []bool{false, true} {
-		proc := newMemoryFunctionTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 			if name == "sql_mode" {
 				if ignore {
@@ -223,7 +224,7 @@ func TestNonStrictIntegerAssignmentAdjustsTextSources(t *testing.T) {
 }
 
 func TestStrictIntegerAssignmentRejectsTextOverflow(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 		if name == "sql_mode" {
@@ -240,7 +241,7 @@ func TestStrictIntegerAssignmentRejectsTextOverflow(t *testing.T) {
 }
 
 func TestIntegerAssignmentContracts(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -411,7 +412,7 @@ func TestIntegerAssignmentContracts(t *testing.T) {
 
 func TestMediumIntAssignmentBounds(t *testing.T) {
 	newProc := func(sqlMode string) *process.Process {
-		proc := newMemoryFunctionTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 			if name == "sql_mode" {
 				return sqlMode, nil

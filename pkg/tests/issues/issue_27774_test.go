@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -34,12 +33,10 @@ func TestIssue27774PreparedTemporalCompositeRange(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		binaryDSN := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port)
-		db, err := sql.Open("mysql", binaryDSN)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, binaryDSN)
 		defer db.Close()
 
 		dbName := strings.ToLower(testutils.GetDatabaseName(t))
@@ -49,7 +46,7 @@ func TestIssue27774PreparedTemporalCompositeRange(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
-		execSQLRequire(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
 
 		type temporalCase struct {
 			name      string
@@ -79,16 +76,15 @@ func TestIssue27774PreparedTemporalCompositeRange(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				table := "temporal_" + tc.name
-				execSQLRequire(t, ctx, db, fmt.Sprintf(
+				testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 					"create table `%s`.`%s` (v %s not null, id int not null, primary key(v, id))",
 					dbName, table, tc.columnSQL))
-				execSQLRequire(t, ctx, db, fmt.Sprintf(
+				testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 					"insert into `%s`.`%s` values ('%s',1),('%s',2),('%s',3),('%s',4)",
 					dbName, table, tc.lower, tc.middle, tc.upper, tc.after))
 
 				query := fmt.Sprintf("select count(*) from `%s`.`%s` where v > ? and v <= ?", dbName, table)
-				stmt, prepareErr := db.PrepareContext(ctx, query)
-				require.NoError(t, prepareErr)
+				stmt := testutils.RequirePrepare(t, ctx, db, query)
 				defer stmt.Close()
 
 				var count int
@@ -132,8 +128,7 @@ func TestIssue27774PreparedTemporalCompositeRange(t *testing.T) {
 		require.Equal(t, 2, count)
 
 		textDSN := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=true", port)
-		textDB, err := sql.Open("mysql", textDSN)
-		require.NoError(t, err)
+		textDB := testutils.OpenMySQL(t, textDSN)
 		defer textDB.Close()
 		require.NoError(t, textDB.QueryRowContext(
 			ctx, datetimeQuery, cases[1].lower, cases[1].upper).Scan(&count))
@@ -142,7 +137,7 @@ func TestIssue27774PreparedTemporalCompositeRange(t *testing.T) {
 			ctx, datetimeQuery, "not-a-datetime", cases[1].upper).Scan(&count))
 		require.Zero(t, count, "interpolated and binary parameters must share DATETIME NULL semantics")
 
-		execSQLRequire(t, ctx, db, fmt.Sprintf("drop database `%s`", dbName))
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("drop database `%s`", dbName))
 		require.NoError(t, db.QueryRowContext(ctx,
 			"select count(*) from mo_catalog.mo_database where account_id = 0 and datname = ?", dbName).
 			Scan(&count))

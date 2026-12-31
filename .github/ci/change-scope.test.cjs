@@ -580,21 +580,18 @@ test('preflight runs classification only for valid modern PRs and plans only BVT
   }
 });
 
-test('only active admission moves preflight off the configured control runner', () => {
+test('trusted CI control jobs use one configured runner with a hosted fallback', () => {
   const blocks = entrypointJobs();
-  const controller = readFileSync(join(__dirname, '../workflows/ci-cancellation.yml'), 'utf8');
-  for (const block of [blocks.preflight, blocks['ci-required'], controller]) {
-    const expression = block.match(/^    runs-on: \$\{\{ (.*) \}\}$/m)[1];
+  const approval = workflowJobs('approved-pr-ci.yml');
+  const cancellation = workflowJobs('ci-cancellation.yml').release;
+  assert.match(blocks.preflight, /timeout-minutes: 10/);
+  for (const job of [approval.start, approval.result, blocks['ci-required'], cancellation]) {
+    const expression = job.match(/^    runs-on: \$\{\{ (.*) \}\}$/m)[1];
     for (const label of ['', undefined, 'ci-control-linux']) {
-      for (const [base, selection] of [['main', ''], ['main', '8'], ['4.2-dev', '8']]) {
-        const active = block === blocks.preflight && base === 'main' && selection === '8';
-        assert.equal(runInNewContext(expression, {
-          vars: { CI_CONTROL_RUNNER_LABEL: label, FORK_CI_REPOSITORY: selection },
-          github: { base_ref: base, repository_id: '8' },
-        }), active ? 'ubuntu-latest' : label || 'ubuntu-latest');
-      }
+      const vars = { CI_CONTROL_RUNNER_LABEL: label };
+      assert.equal(runInNewContext(expression, { vars }), label || 'ubuntu-latest');
     }
-    assert.match(block, block === blocks.preflight ? /timeout-minutes: 10/ : /timeout-minutes: [56]/);
+    assert.match(job, /timeout-minutes: [56]/);
   }
   assert.equal(Object.keys(blocks).filter(job => /^(?:preflight|check-pr-valid|change-scope|bvt-group-plan)$/.test(job)).length, 1);
   assert.doesNotMatch(blocks['docs-check'], /CI_CONTROL_RUNNER_LABEL/);
@@ -658,11 +655,14 @@ test('entrypoint routes each scope through one required check', () => {
     ['4.2-dev', 'labeled', true, '', false],
     ['3.0-dev', 'labeled', true, '', false],
   ]) {
-    const options = { always: () => true, needs: { preflight: { outputs: { admission } } },
+    const options = { always: () => true, needs: { preflight: { result: 'success', outputs: { admission } } },
       github: { event: { action }, base_ref: base, repository_id: '8' },
       vars: { FORK_CI_REPOSITORY: enabled ? '8' : '' } };
-    assert.equal(runInNewContext(name, options), required ? 'CI Required' : 'CI admission');
+    assert.equal(runInNewContext(name, options), required && action !== 'labeled' ? 'CI Required' : 'CI verification');
     assert.equal(runInNewContext(publish, options), required);
+    options.needs.preflight.result = 'skipped';
+    assert.equal(runInNewContext(name, options), 'CI verification');
+    assert.equal(runInNewContext(publish, options), false);
   }
   assert.doesNotMatch(gates, /^    strategy:/m);
   const gateNeeds = gates.match(/^    needs: \[(.*)\]$/m)[1].split(', ');
@@ -797,6 +797,7 @@ test('SDK impact is retained across mixed changes, control files and both rename
     [[modified('.github/workflows/python-sdk.yml')], { scope: 'sdk', sdk_required: true }],
     [[modified('.github/ci/change-scope.cjs')], { scope: 'full', sdk_required: true }],
     [[modified('.github/workflows/entrypoint.yaml')], { scope: 'full', sdk_required: true }],
+    [[modified('.github/workflows/approved-pr-ci.yml')], { scope: 'full', sdk_required: true }],
     [[{ filename: 'clients/python/a.py', previous_filename: 'pkg/a.go', status: 'renamed' }], { scope: 'full', sdk_required: true }],
     [[{ filename: 'pkg/a.go', previous_filename: 'clients/python/a.py', status: 'renamed' }], { scope: 'full', sdk_required: true }],
     [[{ filename: 'clients/python/b.py', previous_filename: 'clients/python/a.py', status: 'renamed' }], { scope: 'sdk', sdk_required: true }],

@@ -20,7 +20,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -30,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,22 +37,16 @@ func TestReview6099799740BareEndAlterOrderBy(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rc()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		_, err = db.ExecContext(rt, "create database if not exists r6095_end_db")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rt, db, "create database if not exists r6095_end_db")
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_end_db")
-		conn, cerr := db.Conn(rt)
-		require.NoError(t, cerr)
+		conn := testutils.RequireConn(t, rt, db)
 		defer conn.Close()
-		_, err = conn.ExecContext(rt, "use r6095_end_db")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(rt, "create table endprobe (id int, `end` int)")
-		require.NoError(t, err)
-		_, err = conn.ExecContext(rt, "insert into endprobe values (1, 10), (2, 5)")
+		testutils.RequireExec(t, rt, conn, "use r6095_end_db")
+		testutils.RequireExec(t, rt, conn, "create table endprobe (id int, `end` int)")
+		_, err := conn.ExecContext(rt, "insert into endprobe values (1, 10), (2, 5)")
 		require.NoError(t, err)
 		// The genuine engine route for the previously rejected bare END: the
 		// review's falsifiable contract is acceptance - the bare form

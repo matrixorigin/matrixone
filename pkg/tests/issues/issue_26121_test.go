@@ -23,6 +23,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,13 +32,12 @@ func TestIssue26121DatabaseOperationsKeepOrdinaryInternalLookingTables(t *testin
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)
 		defer db.Close()
-		execSQLRequire(t, ctx, db, "set role moadmin")
+		testutils.RequireExec(t, ctx, db, "set role moadmin")
 
 		const (
 			sourceDB     = "issue_26121_source"
@@ -63,39 +63,39 @@ func TestIssue26121DatabaseOperationsKeepOrdinaryInternalLookingTables(t *testin
 		}()
 
 		t.Run("account restore skips bootstrap index tables", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create snapshot `"+snapshotName+"` for account sys")
-			execSQLRequire(t, ctx, db, "create database `"+restoreDB+"`")
-			execSQLRequire(t, ctx, db, "restore account sys {snapshot=\""+snapshotName+"\"}")
+			testutils.RequireExec(t, ctx, db, "create snapshot `"+snapshotName+"` for account sys")
+			testutils.RequireExec(t, ctx, db, "create database `"+restoreDB+"`")
+			testutils.RequireExec(t, ctx, db, "restore account sys {snapshot=\""+snapshotName+"\"}")
 
 			var count int
 			require.NoError(t, db.QueryRowContext(ctx,
 				"select count(*) from mo_catalog.mo_database where datname = ?", restoreDB).Scan(&count))
 			require.Zero(t, count)
-			execSQLRequire(t, ctx, db, "drop snapshot `"+snapshotName+"`")
+			testutils.RequireExec(t, ctx, db, "drop snapshot `"+snapshotName+"`")
 		})
 
 		t.Run("database copies", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create database `"+sourceDB+"`")
+			testutils.RequireExec(t, ctx, db, "create database `"+sourceDB+"`")
 			tableNames := []string{"__mo_tmp_user_data", "__mo_account_lock", "mo_increment_columns"}
 			for i, tableName := range tableNames {
-				execSQLRequire(t, ctx, db, fmt.Sprintf(
+				testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 					"create table `%s`.`%s` (id int primary key, note varchar(32))",
 					sourceDB, tableName))
-				execSQLRequire(t, ctx, db, fmt.Sprintf(
+				testutils.RequireExec(t, ctx, db, fmt.Sprintf(
 					"insert into `%s`.`%s` values (%d, 'ordinary-user-row')",
 					sourceDB, tableName, i+1))
 			}
-			execSQLRequire(t, ctx, db, "create table `"+sourceDB+"`.`docs` (id bigint primary key, body text)")
-			execSQLRequire(t, ctx, db, "create fulltext index `ft_body` on `"+sourceDB+"`.`docs` (`body`)")
-			execSQLRequire(t, ctx, db, "insert into `"+sourceDB+"`.`docs` values (1, 'one document')")
+			testutils.RequireExec(t, ctx, db, "create table `"+sourceDB+"`.`docs` (id bigint primary key, body text)")
+			testutils.RequireExec(t, ctx, db, "create fulltext index `ft_body` on `"+sourceDB+"`.`docs` (`body`)")
+			testutils.RequireExec(t, ctx, db, "insert into `"+sourceDB+"`.`docs` values (1, 'one document')")
 			var sourceHidden int
 			require.NoError(t, db.QueryRowContext(ctx,
 				"select count(*) from mo_catalog.mo_tables where reldatabase = ? and relname like '__mo_index_%'",
 				sourceDB).Scan(&sourceHidden))
 			require.Equal(t, 1, sourceHidden)
 
-			execSQLRequire(t, ctx, db, "data branch create database `"+branchDB+"` from `"+sourceDB+"`")
-			execSQLRequire(t, ctx, db, "create database `"+cloneDB+"` clone `"+sourceDB+"`")
+			testutils.RequireExec(t, ctx, db, "data branch create database `"+branchDB+"` from `"+sourceDB+"`")
+			testutils.RequireExec(t, ctx, db, "create database `"+cloneDB+"` clone `"+sourceDB+"`")
 
 			t.Run("ordinary internal-looking tables", func(t *testing.T) {
 				for _, copiedDB := range []string{branchDB, cloneDB} {
@@ -125,16 +125,16 @@ func TestIssue26121DatabaseOperationsKeepOrdinaryInternalLookingTables(t *testin
 		})
 
 		t.Run("delete validation sees ordinary tables", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create database `"+deleteDB+"`")
-			execSQLRequire(t, ctx, db, "create table `"+deleteDB+"`.`base` (id int primary key)")
-			execSQLRequire(t, ctx, db, "insert into `"+deleteDB+"`.`base` values (1)")
-			execSQLRequire(t, ctx, db, "data branch create table `"+deleteDB+"`.`branch_t` from `"+deleteDB+"`.`base`")
-			execSQLRequire(t, ctx, db, "drop table `"+deleteDB+"`.`base`")
+			testutils.RequireExec(t, ctx, db, "create database `"+deleteDB+"`")
+			testutils.RequireExec(t, ctx, db, "create table `"+deleteDB+"`.`base` (id int primary key)")
+			testutils.RequireExec(t, ctx, db, "insert into `"+deleteDB+"`.`base` values (1)")
+			testutils.RequireExec(t, ctx, db, "data branch create table `"+deleteDB+"`.`branch_t` from `"+deleteDB+"`.`base`")
+			testutils.RequireExec(t, ctx, db, "drop table `"+deleteDB+"`.`base`")
 
 			for _, tableName := range deleteCases {
 				t.Run(tableName, func(t *testing.T) {
-					execSQLRequire(t, ctx, db, "create table `"+deleteDB+"`.`"+tableName+"` (id int primary key)")
-					execSQLRequire(t, ctx, db, "insert into `"+deleteDB+"`.`"+tableName+"` values (1)")
+					testutils.RequireExec(t, ctx, db, "create table `"+deleteDB+"`.`"+tableName+"` (id int primary key)")
+					testutils.RequireExec(t, ctx, db, "insert into `"+deleteDB+"`.`"+tableName+"` values (1)")
 
 					_, err = db.ExecContext(ctx, "data branch delete database `"+deleteDB+"`")
 					require.Error(t, err)
@@ -144,7 +144,7 @@ func TestIssue26121DatabaseOperationsKeepOrdinaryInternalLookingTables(t *testin
 					require.NoError(t, db.QueryRowContext(ctx,
 						"select count(*) from `"+deleteDB+"`.`"+tableName+"`").Scan(&count))
 					require.Equal(t, 1, count)
-					execSQLRequire(t, ctx, db, "drop table `"+deleteDB+"`.`"+tableName+"`")
+					testutils.RequireExec(t, ctx, db, "drop table `"+deleteDB+"`.`"+tableName+"`")
 				})
 			}
 		})

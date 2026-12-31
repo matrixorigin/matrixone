@@ -383,6 +383,10 @@ func (expr *FunctionExpressionExecutor) doFold(proc *process.Process, atRuntime 
 
 	expr.folded.needFoldingCheck = false
 	expr.folded.canFold = false
+	// JSON_SEARCH resolves SQL mode and masks later arguments at execution.
+	if expr.fid == function.JSON_SEARCH {
+		return nil
+	}
 	if expr.fid == function.IFF || expr.fid == function.CASE || expr.fid == function.COALESCE ||
 		(expr.fid == function.ELT && int32(expr.overloadID) == 1) {
 		if expr.volatile || (!atRuntime && expr.timeDependent) {

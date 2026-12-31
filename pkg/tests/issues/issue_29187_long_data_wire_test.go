@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,8 +34,7 @@ import (
 // retained statement or connection state behind a cluster restart.
 func TestIssue29187LongDataWire(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		address := fmt.Sprintf("127.0.0.1:%d", cn.GetServiceConfig().CN.Frontend.Port)
 		for pass := 1; pass <= 2; pass++ {
 			t.Run(fmt.Sprintf("same-cluster-pass-%d", pass), func(t *testing.T) {

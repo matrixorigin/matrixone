@@ -45,7 +45,7 @@ func TestEnumDivisionAndTildeReadTheNumber(t *testing.T) {
 		"json": {Id: int32(types.T_json)},
 	}
 	bind := func(t *testing.T, other planpb.Type, expr string) (*planpb.Expr, error) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		cols := mock.ctxt.tables["nation"].Cols
 		cols[1].Typ, cols[3].Typ = enum, other
 		pl, err := runOneExprStmt(mock, t, "select "+expr+" from nation")
@@ -100,10 +100,9 @@ func TestEnumDivisionAndTildeReadTheNumber(t *testing.T) {
 // is refused.
 func TestPreparedEnumDivUsesBigintTypes(t *testing.T) {
 	fill := func(t *testing.T, column planpb.Type, expr string, param ParamValue) (*Plan, error) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.tables["nation"].Cols[1].Typ = column
-		prepared, err := runOneStmt(mock, t, "prepare p from 'select "+expr+" from nation'")
-		require.NoError(t, err)
+		prepared := mustPlan(t, mock, "prepare p from 'select "+expr+" from nation'")
 		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 			context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{param})
 		return filled, err
@@ -163,7 +162,7 @@ func TestExecuteEnumDivIsExactOrRefused(t *testing.T) {
 	} {
 		for _, expr := range []string{"n_name div ?", "? div n_name"} {
 			t.Run(tc.name+"/"+expr, func(t *testing.T) {
-				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				mock.ctxt.tables["nation"].Cols[1].Typ = planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
 				stmts, err := mysql.Parse(context.Background(), "select "+expr+" from nation", 1)
 				require.NoError(t, err)
@@ -190,7 +189,7 @@ func TestDivOfTwoEnumsKeepsNumericContext(t *testing.T) {
 	enum := planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
 	bigint := planpb.Type{Id: int32(types.T_int64)}
 	bind := func(t *testing.T, column planpb.Type, expr string) *planpb.Expr {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.tables["nation"].Cols[1].Typ, mock.ctxt.tables["nation"].Cols[3].Typ = column, column
 		stmts, err := mysql.Parse(context.Background(), "select "+expr+" from nation", 1)
 		require.NoError(t, err)
@@ -214,7 +213,7 @@ func TestDivOfTwoEnumsKeepsNumericContext(t *testing.T) {
 // later value could be rounded to it.
 func TestPreparedEnumDivRefusesUserVariable(t *testing.T) {
 	for _, expr := range []string{"n_name div @a", "@a div n_name", "n_name div (@a + 1)", "? + (n_name div @a)"} {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.tables["nation"].Cols[1].Typ = planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
 		_, err := runOneStmt(mock, t, "prepare p from 'select "+expr+" from nation'")
 		require.ErrorContains(t, err, "invalid argument operator div", expr)
@@ -222,7 +221,7 @@ func TestPreparedEnumDivRefusesUserVariable(t *testing.T) {
 }
 
 func TestEnumTildeInRowOrderComparison(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["nation"].Cols[1].Typ = planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
 	for _, expr := range []string{"~n_name", "n_name div 2", "n_name / 2"} {
 		_, err := runOneStmt(mock, t, "select * from nation where (n_name, n_regionkey, "+expr+
@@ -235,12 +234,10 @@ func TestEnumTildeInRowOrderComparison(t *testing.T) {
 // column, also when the outer query has an ENUM column with the same name.
 func TestEnumDivInSubqueryUsesItsOwnColumn(t *testing.T) {
 	bind := func(t *testing.T, outer, inner planpb.Type) *planpb.Expr {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.tables["nation"].Cols[1].Typ = outer
 		mock.ctxt.tables["nation2"].Cols[1].Typ = inner
-		prepared, err := runOneStmt(mock, t,
-			"prepare p from 'select ? + (select n_name div 2 from nation2 limit 1) from nation'")
-		require.NoError(t, err)
+		prepared := mustPlan(t, mock, "prepare p from 'select ? + (select n_name div 2 from nation2 limit 1) from nation'")
 		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 			context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{sqlIntParam(3)})
 		require.NoError(t, err)

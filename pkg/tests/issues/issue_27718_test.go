@@ -39,10 +39,8 @@ func TestIssue27718ConcurrentSnapshotQuota(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 360*time.Second)
 		defer cancel()
 
-		cn0, err := c.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := c.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, c, 0)
+		cn1 := testutils.RequireCN(t, c, 1)
 		cns := []embed.ServiceOperator{cn0, cn1}
 		commitClients := make([]issue27718CommitClient, 0, len(cns))
 		for _, cn := range cns {
@@ -53,10 +51,9 @@ func TestIssue27718ConcurrentSnapshotQuota(t *testing.T) {
 			cn1.GetServiceConfig().CN.Frontend.Port,
 		}
 
-		sysDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", ports[0]))
-		require.NoError(t, err)
+		sysDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", ports[0]))
 		defer sysDB.Close()
-		execSQLRequire(t, ctx, sysDB, "set role moadmin")
+		testutils.RequireExec(t, ctx, sysDB, "set role moadmin")
 
 		const accountName = "issue_27718"
 		defer func() {
@@ -66,18 +63,17 @@ func TestIssue27718ConcurrentSnapshotQuota(t *testing.T) {
 			execSQLMaybe(t, cleanupCtx, sysDB, "drop account if exists "+accountName)
 			checkIssue27718RegistryRows(t, sysDB, "after account cleanup attempt")
 		}()
-		execSQLRequire(t, ctx, sysDB, "drop account if exists "+accountName)
+		testutils.RequireExec(t, ctx, sysDB, "drop account if exists "+accountName)
 		accountID := testutils.CreateAccount(t, c, accountName, "111")
-		execSQLRequire(t, ctx, sysDB,
+		testutils.RequireExec(t, ctx, sysDB,
 			"select mo_feature_registry_upsert('snapshot', 'Snapshot feature', '{\"allowed_scope\":[\"account\",\"database\",\"table\"]}', true)")
 
-		tenantDB, err := sql.Open("mysql", fmt.Sprintf(
+		tenantDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, ports[0]))
-		require.NoError(t, err)
 		defer tenantDB.Close()
-		execSQLRequire(t, ctx, tenantDB, "create database issue_27718_db")
-		execSQLRequire(t, ctx, tenantDB, "create table issue_27718_db.t (id int primary key)")
-		execSQLRequire(t, ctx, tenantDB, "insert into issue_27718_db.t values (1)")
+		testutils.RequireExec(t, ctx, tenantDB, "create database issue_27718_db")
+		testutils.RequireExec(t, ctx, tenantDB, "create table issue_27718_db.t (id int primary key)")
+		testutils.RequireExec(t, ctx, tenantDB, "insert into issue_27718_db.t values (1)")
 		testutils.WaitDatabaseCreatedWithAccount(t, accountID, "issue_27718_db", cn1)
 		testutils.WaitTableCreatedWithAccount(t, accountID, "issue_27718_db", "t", cn1)
 
@@ -285,9 +281,8 @@ func runIssue27718SnapshotQuotaMode(
 	const creators = 4
 	tenantDBs := make([]*sql.DB, len(ports))
 	for i, port := range ports {
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port))
-		require.NoError(t, err)
 		db.SetMaxOpenConns(creators/len(ports) + 1)
 		tenantDBs[i] = db
 		defer db.Close()
@@ -335,13 +330,13 @@ func runIssue27718SnapshotQuotaMode(
 	}()
 	dropSnapshot := func(db *sql.DB, name string) {
 		t.Helper()
-		execSQLRequire(t, ctx, db, "drop snapshot "+name)
+		testutils.RequireExec(t, ctx, db, "drop snapshot "+name)
 		delete(pendingSnapshots, name)
 	}
 
 	runConcurrentCreates := func(prefix string, quota, expectedSuccesses int) []string {
 		t.Helper()
-		execSQLRequire(t, ctx, sysDB, fmt.Sprintf(
+		testutils.RequireExec(t, ctx, sysDB, fmt.Sprintf(
 			"select mo_feature_limit_upsert(%d, 'snapshot', 'table', %d)", accountID, quota))
 		fence()
 
@@ -422,7 +417,7 @@ func runIssue27718SnapshotQuotaMode(
 	replacement := prefix + "_replacement"
 	overLimit := prefix + "_over_limit"
 	pendingSnapshots[replacement] = tenantDB
-	execSQLRequire(t, ctx, tenantDB, fmt.Sprintf(
+	testutils.RequireExec(t, ctx, tenantDB, fmt.Sprintf(
 		"create snapshot %s for table issue_27718_db t", replacement))
 	pendingSnapshots[overLimit] = tenantDB
 	_, err := tenantDB.ExecContext(ctx, fmt.Sprintf(
@@ -450,7 +445,7 @@ func runIssue27718SnapshotQuotaMode(
 
 	// Sys-on-behalf and the target tenant publish to different physical
 	// mo_snapshots catalogs but compete for the same final ACCOUNT slot.
-	execSQLRequire(t, ctx, sysDB, fmt.Sprintf(
+	testutils.RequireExec(t, ctx, sysDB, fmt.Sprintf(
 		"select mo_feature_limit_upsert(%d, 'snapshot', 'account', 1)", accountID))
 	fence()
 	sysName, tenantName := prefix+"_sysaccount", prefix+"_selfaccount"

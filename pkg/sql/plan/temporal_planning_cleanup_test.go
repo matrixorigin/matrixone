@@ -19,7 +19,6 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -51,8 +50,7 @@ func TestTemporalPlanningBorrowReleasedOnBuilderExit(t *testing.T) {
 			underlying.tables["base"] = scan.TableDef
 			underlying.objects["base"] = scan.ObjRef
 			compiler := &cleanupBorrowCompiler{CompilerContext: underlying, borrow: fixture.scanBorrows[0].borrow}
-			stmt, err := mysql.ParseOne(compiler.GetContext(), "select d from base", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, compiler.GetContext(), "select d from base")
 			defer stmt.Free()
 			root := stmt.(*tree.Select)
 			input := NewPlanningInput(root, fixture.planningInput.intent, compiler)

@@ -387,3 +387,51 @@ func TestLogtailClientReceiveReusesReleasedBuffers(t *testing.T) {
 	third.Release()
 	require.Less(t, logtailReceivePool.CurrNB(), before, "closing frees idle and later released buffers")
 }
+
+func TestLogtailClientIsStreamBroken(t *testing.T) {
+	t.Run("nil and zero value", func(t *testing.T) {
+		var nilClient *LogtailClient
+		require.False(t, nilClient.IsStreamBroken())
+		require.False(t, (&LogtailClient{}).IsStreamBroken())
+	})
+
+	t.Run("standalone close does not mark stream broken", func(t *testing.T) {
+		client := newBarrierTestClient(t, func(*LogtailRequest) error { return nil })
+		require.False(t, client.IsStreamBroken())
+		require.NoError(t, client.Close())
+		require.False(t, client.IsStreamBroken())
+	})
+
+	for _, mode := range []string{"nil-message", "closed-channel"} {
+		t.Run("receive disconnect/"+mode, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			stream := mock_morpc.NewMockStream(ctrl)
+			recvC := make(chan morpc.Message, 1)
+			stream.EXPECT().Receive().Return(recvC, nil)
+			stream.EXPECT().Close(true).AnyTimes().Return(nil)
+			client, err := NewLogtailClient(t.Context(), stream)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, client.Close()) })
+
+			require.False(t, client.IsStreamBroken())
+			if mode == "nil-message" {
+				recvC <- nil
+			} else {
+				close(recvC)
+			}
+			_, err = client.Receive(t.Context())
+			require.Error(t, err)
+			require.True(t, client.IsStreamBroken())
+		})
+	}
+
+	t.Run("send failure marks stream broken", func(t *testing.T) {
+		client := newBarrierTestClient(t, func(*LogtailRequest) error {
+			return errors.New("broken pipe")
+		})
+		require.False(t, client.IsStreamBroken())
+		_, err := client.ReadBarrier(t.Context())
+		require.Error(t, err)
+		require.True(t, client.IsStreamBroken())
+	})
+}

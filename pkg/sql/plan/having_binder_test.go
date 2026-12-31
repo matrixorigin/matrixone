@@ -299,7 +299,7 @@ func TestHavingAggregateAliasResolution(t *testing.T) {
 		{"equivalent duplicate aliases", "ONLY_FULL_GROUP_BY", "select n_regionkey,sum(n_nationkey) as n_name,sum(n_nationkey) as n_name from nation group by n_regionkey having n_name>0", "", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.SetSqlModeOverride(tc.mode)
 			p, err := runOneStmt(mock, t, tc.query)
 			if tc.wantErr != "" {

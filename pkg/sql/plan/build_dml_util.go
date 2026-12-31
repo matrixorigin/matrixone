@@ -108,6 +108,7 @@ type dmlPlanCtx struct {
 	insertColPos          []int
 	updateColPosMap       map[string]int
 	skipForeignKeyActions map[*ForeignKeyDef]struct{}
+	selfCascadeExpanded   bool // This source already includes the self-referential descendants.
 	isFkRecursionCall     bool //if update plan was recursion called by parent table( ref foreign key), we do not check parent's foreign key contraint
 	lockTable             bool //we need lock table in stmt: delete from tbl
 	updatePkCol           bool //if update stmt will update the primary key or one of pks
@@ -186,6 +187,7 @@ func buildInsertPlans(
 	insertWithoutUniqueKeyMap map[string]bool,
 	ifInsertFromUniqueColMap map[string]bool,
 	loadConstraintIgnore bool,
+	catalogCols []*ColDef,
 ) error {
 
 	var err error
@@ -210,7 +212,7 @@ func buildInsertPlans(
 	}
 
 	// add plan: -> preinsert -> sink
-	lastNodeId = appendPreInsertNode(builder, bindCtx, objRef, tableDef, lastNodeId, false)
+	lastNodeId, _ = appendPreInsertNode(builder, bindCtx, objRef, tableDef, lastNodeId, false, catalogCols)
 	asyncColumns, err := asyncDatalinkColumns(tableDef)
 	if err != nil {
 		return err
@@ -336,7 +338,7 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	newCols := make([]*ColDef, 0, len(updatePlanCtx.tableDef.Cols))
 	oldRowIdPos := len(updatePlanCtx.tableDef.Cols) - 1
 	for _, col := range updatePlanCtx.tableDef.Cols {
-		if col.Hidden && col.Name != catalog.FakePrimaryKeyColName && !isFunctionalColumn(col) {
+		if isLegacyUpdateExcludedHiddenCol(col) {
 			continue
 		}
 		newCols = append(newCols, col)
@@ -362,12 +364,13 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	}
 	lastNodeId = builder.appendNode(projectNode, bindCtx)
 	//append preinsert node
-	lastNodeId = appendPreInsertNode(builder, bindCtx, updatePlanCtx.objRef, insertTable, lastNodeId, true)
+	var preInsertNodeId int32
+	lastNodeId, preInsertNodeId = appendPreInsertNode(builder, bindCtx, updatePlanCtx.objRef, insertTable, lastNodeId, true, updatePlanCtx.tableDef.Cols)
 	if updatePlanCtx.preserveUpdateSourceProjection {
 		if builder.preservePreInsertProjection == nil {
 			builder.preservePreInsertProjection = make(map[int32]struct{})
 		}
-		builder.preservePreInsertProjection[lastNodeId] = struct{}{}
+		builder.preservePreInsertProjection[preInsertNodeId] = struct{}{}
 	}
 
 	asyncColumns, err := asyncDatalinkColumns(insertTable)
@@ -611,7 +614,7 @@ func appendSelfReferOnUpdateCascadeRoots(
 
 	visiblePos := 0
 	for oldPos, col := range tableDef.Cols {
-		if col.Hidden && col.Name != catalog.FakePrimaryKeyColName && !isFunctionalColumn(col) {
+		if isLegacyUpdateExcludedHiddenCol(col) {
 			continue
 		}
 		if pos, updated := updatePlanCtx.updateColPosMap[col.Name]; updated {
@@ -991,6 +994,36 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	// DELETE-driven updates lock their referenced keys during match discovery.
 	isUpdate := delCtx.updateColLength > 0
 	resolvedUpdate := isUpdate && builder.deleteFKActions != nil
+	// An incoming CASCADE must own its complete self-referential row set
+	// before this table's delete and downstream FK branches are registered.
+	// Direct DELETE keeps its root and descendant sources separate for row count.
+	if !isUpdate && delCtx.isFkRecursionCall && !delCtx.selfCascadeExpanded && !delCtx.cascadeClosureResolved {
+		selfCascadeFks := make([]*plan.ForeignKeyDef, 0, len(delCtx.tableDef.Fkeys))
+		for _, fk := range delCtx.tableDef.Fkeys {
+			if fk.ForeignTbl == 0 && fk.OnDelete == plan.ForeignKeyDef_CASCADE {
+				selfCascadeFks = append(selfCascadeFks, fk)
+			}
+		}
+		if len(selfCascadeFks) > 0 {
+			if delCtx.rowIdPos < 0 {
+				return moerr.NewInternalError(builder.GetContext(),
+					"self-referencing cascade root rowid is unavailable")
+			}
+			closureNodeID, err := appendSelfReferCascadeSource(
+				builder, bindCtx, delCtx.objRef, delCtx.tableDef, selfCascadeFks,
+				delCtx.sourceStep, delCtx.sourceTag, int32(delCtx.rowIdPos), true)
+			if err != nil {
+				return err
+			}
+			delCtx.sourceStep = builder.appendStep(closureNodeID)
+			delCtx.sourceTag = 0
+			if len(builder.qry.Nodes[closureNodeID].BindingTags) > 0 {
+				delCtx.sourceTag = builder.qry.Nodes[closureNodeID].BindingTags[0]
+			}
+			delCtx.selfCascadeExpanded = true
+			builder.qry.HasForeignKeyAction = true
+		}
+	}
 	if delCtx.isFkRecursionCall && len(delCtx.tableDef.RefChildTbls) > 0 && !resolvedUpdate && !delCtx.cascadeClosureResolved {
 		lockedSourceID := appendDeleteSourceScan()
 		var err error
@@ -1012,6 +1045,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	}
 	// Direct writes own affected rows. Cascade deletes have a separate source,
 	// and an FK update's old image belongs to its own delete/insert pair.
+	mergedRegisteredSource := false
 	sourceKey := deleteSourceKey{tableID: delCtx.tableDef.TblId, cascade: builder.deleteFKActions != nil && delCtx.isFkRecursionCall}
 	step, registered := builder.deleteSteps[sourceKey]
 	if !delCtx.skipTargetDelete && !resolvedUpdate && !(registered && delCtx.disjointFkSetNullAction) {
@@ -1142,7 +1176,13 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				}
 			}
 			builder.deleteSteps[sourceKey] = endStep
-			return nil
+			if isUpdate {
+				return nil
+			}
+			// The existing DELETE step now owns both sources. Continue with the
+			// newly added source so its downstream FK actions are still planned,
+			// but do not emit a second physical DELETE for the same table.
+			mergedRegisteredSource = true
 		} else {
 			builder.deleteSteps[sourceKey] = delCtx.sourceStep
 		}
@@ -1161,7 +1201,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		return err
 	}
 
-	if !delCtx.skipTargetDelete {
+	if !delCtx.skipTargetDelete && !mergedRegisteredSource {
 		accountId, err := ctx.GetAccountId()
 		if err != nil {
 			return err
@@ -1180,7 +1220,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	}
 
 	lastNodeId := appendDeleteSourceScan()
-	if !delCtx.skipTargetDelete {
+	if !delCtx.skipTargetDelete && !mergedRegisteredSource {
 		// create delete index plans
 		err = buildDeleteIndexPlans(ctx, builder, bindCtx, delCtx)
 		if err != nil {
@@ -1296,10 +1336,10 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					childRowIdPos = idx
 				}
 			}
-			excludeExplicitDeleteTargets := func(scanNodeID int32) (int32, error) {
+			excludeDeleteTargets := func(scanNodeID int32, includeCascades bool) (int32, error) {
 				if actions := builder.deleteFKActions; actions != nil {
-					if resolvedUpdate || len(actions.explicitRowIDs) > 1 || len(actions.explicitRowIDs[childTableDef.TblId]) > 1 {
-						return actions.excludeDeletedRows(builder, bindCtx, scanNodeID, childScanTag, childTableDef.TblId, childRowIdPos, resolvedUpdate)
+					if includeCascades || len(actions.explicitRowIDs) > 1 || len(actions.explicitRowIDs[childTableDef.TblId]) > 1 {
+						return actions.excludeDeletedRows(builder, bindCtx, scanNodeID, childScanTag, childTableDef.TblId, childRowIdPos, includeCascades)
 					}
 				}
 				return scanNodeID, nil
@@ -1373,7 +1413,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			setNullDeleteSourcePending := false
 
 			combinedSelfCascade := make(map[*plan.ForeignKeyDef]struct{})
-			if !isUpdate && childTableDef.TblId == delCtx.tableDef.TblId {
+			if !isUpdate && childTableDef.TblId == delCtx.tableDef.TblId && !delCtx.selfCascadeExpanded {
 				selfCascadeFks := make([]*plan.ForeignKeyDef, 0, len(matchingFks))
 				for _, fk := range matchingFks {
 					if fk.ForeignTbl == 0 && fk.OnDelete == plan.ForeignKeyDef_CASCADE {
@@ -1381,7 +1421,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						combinedSelfCascade[fk] = struct{}{}
 					}
 				}
-				if len(selfCascadeFks) > 0 && !delCtx.isFkRecursionCall {
+				if len(selfCascadeFks) > 0 {
 					if childRowIdPos < 0 || delCtx.rowIdPos < 0 {
 						return moerr.NewInternalError(
 							builder.GetContext(), "self-referencing ON DELETE CASCADE rowid is unavailable")
@@ -1404,7 +1444,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					}
 					lastNodeId, err = appendSelfReferCascadeSource(
 						builder, bindCtx, childObjRef, childTableDef, selfCascadeFks,
-						delCtx.sourceStep, cascadeRootTag, int32(delCtx.rowIdPos))
+						delCtx.sourceStep, cascadeRootTag, int32(delCtx.rowIdPos), false)
 					if err != nil {
 						return err
 					}
@@ -1423,6 +1463,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						upPlanCtx.sourceTag = builder.qry.Nodes[lastNodeId].BindingTags[0]
 					}
 					upPlanCtx.isFkRecursionCall = true
+					upPlanCtx.selfCascadeExpanded = true
 					// The root self-referential DELETE already registered its direct
 					// source for this table. Keep the descendant source separate so
 					// its physical DELETE can carry AddAffectedRows=false; merging it
@@ -1452,6 +1493,14 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				}
 				if _, ok := combinedSelfCascade[fk]; ok {
 					continue
+				}
+				if mergedRegisteredSource {
+					// Existing CASCADE/SET NULL branches were rewired to the union
+					// above. Rebuild only non-mutating checks for the newly merged
+					// source, or those branches would apply the same rows twice.
+					if fk.OnDelete == plan.ForeignKeyDef_CASCADE || fk.OnDelete == plan.ForeignKeyDef_SET_NULL {
+						continue
+					}
 				}
 				//child table fk self refer
 				//if the child table in the delete table list, something must be done
@@ -1557,7 +1606,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					}
 
 					for idx, col := range childTableDef.Cols {
-						if col.Name != catalog.Row_ID && col.Name != catalog.CPrimaryKeyColName {
+						if !isLegacyUpdateExcludedHiddenCol(col) {
 							if pos, ok := updateChildColPosMap[col.Name]; ok {
 								insertColPos = append(insertColPos, pos)
 							} else {
@@ -1567,10 +1616,22 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					}
 
 					var refAction plan.ForeignKeyDef_RefAction
+					guardSelfCascade := false
 					if isUpdate {
 						refAction = fk.OnUpdate
 					} else {
 						refAction = fk.OnDelete
+						// If this self-cascade edge has not been expanded into the
+						// delete source, treat surviving dependents as RESTRICT. Rows
+						// already covered by the source are excluded below; an expanded
+						// source has already included the full self-cascade closure.
+						if fkSelfReferCond && delCtx.isFkRecursionCall && refAction == plan.ForeignKeyDef_CASCADE {
+							if delCtx.selfCascadeExpanded {
+								continue
+							}
+							guardSelfCascade = true
+							refAction = plan.ForeignKeyDef_RESTRICT
+						}
 					}
 
 					// Under MySQL 8.0.46 DDL rules, newly authored tables cannot
@@ -1721,7 +1782,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							ProjectList: childScanProject,
 							BindingTags: childBindingTags,
 						}, bindCtx)
-						rightId, err = excludeExplicitDeleteTargets(rightId)
+						rightId, err = excludeDeleteTargets(rightId, resolvedUpdate || guardSelfCascade)
 						if err != nil {
 							return err
 						}
@@ -1824,7 +1885,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							}
 							break
 						}
-						rightId, err = excludeExplicitDeleteTargets(rightId)
+						rightId, err = excludeDeleteTargets(rightId, resolvedUpdate)
 						if err != nil {
 							return err
 						}
@@ -1963,7 +2024,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							ProjectList: childScanProject,
 							BindingTags: childBindingTags,
 						}, bindCtx)
-						childScanID, err = excludeExplicitDeleteTargets(childScanID)
+						childScanID, err = excludeDeleteTargets(childScanID, resolvedUpdate)
 						if err != nil {
 							return err
 						}
@@ -2301,8 +2362,9 @@ func appendAggNodeForFkJoin(builder *QueryBuilder, bindCtx *BindContext, lastNod
 // self-referencing ON DELETE CASCADE edge. Statement roots seed the fixpoint;
 // the recursive member uses an OR-of-edges predicate, so a path may switch
 // foreign keys at every level. UNION DISTINCT deduplicates by the complete row
-// image (including rowid), terminating cycles and converging paths. Roots are
-// removed once, after the fixpoint, before delete ownership is handed off.
+// image (including rowid), terminating cycles and converging paths. Callers can
+// keep roots in the closure for an incoming cascade, or remove them after the
+// fixpoint when direct DELETE owns the root rows separately.
 func appendSelfReferCascadeSource(
 	builder *QueryBuilder,
 	bindCtx *BindContext,
@@ -2312,6 +2374,7 @@ func appendSelfReferCascadeSource(
 	oldRowsSourceStep int32,
 	oldRowsSourceTag int32,
 	oldRowIDPos int32,
+	includeRoots bool,
 ) (int32, error) {
 	if oldRowsSourceStep < 0 || int(oldRowsSourceStep) >= len(builder.qry.Steps) {
 		return 0, moerr.NewInternalError(
@@ -2320,7 +2383,7 @@ func appendSelfReferCascadeSource(
 	if oldRowsSourceTag == 0 {
 		return appendSelfReferCascadeSourceLocal(
 			builder, bindCtx, childObjRef, childTableDef, fks,
-			oldRowsSourceStep, oldRowIDPos)
+			oldRowsSourceStep, oldRowIDPos, includeRoots)
 	}
 
 	rowIDPos := int32(-1)
@@ -2412,11 +2475,13 @@ func appendSelfReferCascadeSource(
 		builder.preserveScanProjection = make(map[int32]struct{})
 	}
 	builder.preserveScanProjection[lastNodeID] = struct{}{}
-	lastNodeID, err = appendExcludeSelfReferCascadeRoots(
-		builder, bindCtx, lastNodeID, cteTag, rowIDPos,
-		rootSnapshotStep, oldRowsSourceTag, oldRowIDPos)
-	if err != nil {
-		return 0, err
+	if !includeRoots {
+		lastNodeID, err = appendExcludeSelfReferCascadeRoots(
+			builder, bindCtx, lastNodeID, cteTag, rowIDPos,
+			rootSnapshotStep, oldRowsSourceTag, oldRowIDPos)
+		if err != nil {
+			return 0, err
+		}
 	}
 	// RECURSIVE_CTE uses UNION DISTINCT over the complete row image (including
 	// rowid), so the closure is already deduplicated. Keeping the tagged image
@@ -2456,6 +2521,7 @@ func appendSelfReferCascadeSourceLocal(
 	fks []*ForeignKeyDef,
 	oldRowsSourceStep int32,
 	oldRowIDPos int32,
+	includeRoots bool,
 ) (int32, error) {
 	rootSourceScanID := appendSinkScanNode(builder, bindCtx, oldRowsSourceStep)
 	rootSnapshotSinkID := appendSinkNode(builder, bindCtx, rootSourceScanID)
@@ -2530,11 +2596,13 @@ func appendSelfReferCascadeSourceLocal(
 	cteSourceStep = builder.appendStep(cteSinkID)
 
 	lastNodeID := appendSinkScanNode(builder, bindCtx, cteSourceStep)
-	lastNodeID, err = appendExcludeSelfReferCascadeRootsLocal(
-		builder, bindCtx, lastNodeID, rowIDPos,
-		rootSnapshotStep, oldRowIDPos)
-	if err != nil {
-		return 0, err
+	if !includeRoots {
+		lastNodeID, err = appendExcludeSelfReferCascadeRootsLocal(
+			builder, bindCtx, lastNodeID, rowIDPos,
+			rootSnapshotStep, oldRowIDPos)
+		if err != nil {
+			return 0, err
+		}
 	}
 	return appendAggNodeForFkJoin(builder, bindCtx, lastNodeID), nil
 }
@@ -3172,6 +3240,18 @@ func appendSinkNode(builder *QueryBuilder, bindCtx *BindContext, lastNodeId int3
 	return lastNodeId
 }
 
+// appendDMLMaterialization gives dependent readers independent replay positions.
+// A bounded streaming fanout can deadlock when a reader waits for its sibling.
+func (builder *QueryBuilder) appendDMLMaterialization(bindCtx *BindContext, rows, tag int32) int32 {
+	sink := appendSinkNodeWithTag(builder, bindCtx, rows, tag)
+	builder.qry.Nodes[sink].ExtraOptions = materialized.CTESinkOption
+	if builder.preserveSinkProjection == nil {
+		builder.preserveSinkProjection = make(map[int32]struct{})
+	}
+	builder.preserveSinkProjection[sink] = struct{}{}
+	return builder.appendStep(sink)
+}
+
 func appendSinkNodeWithTag(builder *QueryBuilder, bindCtx *BindContext, lastNodeId, tag int32) int32 {
 	sinkProject := getProjectionByLastNodeWithTag(builder, lastNodeId, tag)
 	sinkNode := &Node{
@@ -3445,10 +3525,18 @@ func makeClusterByExpr(tableDef *plan.TableDef, name2ColIndex map[string]int32) 
 	}
 }
 
+// isLegacyUpdateExcludedHiddenCol reports whether col is omitted from the
+// pre-insert input of legacy buildUpdatePlans (synthetic hidden keys such as
+// __mo_cpkey_col and __mo_cluster_by, and __mo_rowid). Fake primary keys and
+// hidden functional-index backing columns remain in the input stream.
+func isLegacyUpdateExcludedHiddenCol(col *ColDef) bool {
+	return col.Hidden && col.Name != catalog.FakePrimaryKeyColName && !isFunctionalColumn(col)
+}
+
 // appendPreInsertNode  append preinsert node
 func appendPreInsertNode(builder *QueryBuilder, bindCtx *BindContext,
 	objRef *ObjectRef, tableDef *TableDef,
-	lastNodeId int32, isUpdate bool) int32 {
+	lastNodeId int32, isUpdate bool, catalogCols []*ColDef) (int32, int32) {
 
 	preInsertProjection := getProjectionByLastNode(builder, lastNodeId)
 	hiddenColumnTyp, hiddenColumnName := getHiddenColumnForPreInsert(tableDef)
@@ -3494,7 +3582,9 @@ func appendPreInsertNode(builder *QueryBuilder, bindCtx *BindContext,
 			ClusterByExpr: makeClusterByExpr(tableDef, name2ColIndex),
 		},
 	}
-	lastNodeId = builder.appendNode(preInsertNode, bindCtx)
+	preInsertColCount := len(tableDef.Cols)
+	preInsertNodeId := builder.appendNode(preInsertNode, bindCtx)
+	lastNodeId = preInsertNodeId
 
 	// append hidden column to tableDef
 	if tableDef.Pkey != nil && tableDef.Pkey.PkeyColName == catalog.CPrimaryKeyColName {
@@ -3503,6 +3593,13 @@ func appendPreInsertNode(builder *QueryBuilder, bindCtx *BindContext,
 	if tableDef.ClusterBy != nil && util.JudgeIsCompositeClusterByColumn(tableDef.ClusterBy.Name) {
 		tableDef.Cols = append(tableDef.Cols, tableDef.ClusterBy.CompCbkeyCol)
 	}
+
+	// On schema-evolved tables, hidden key/cluster columns can precede newly
+	// instant-added visible columns in catalog order, whereas PRE_INSERT always
+	// appends synthesized cpkey/cbkey columns at the tail of its output batch.
+	// Project back into physical catalog order when they differ so downstream
+	// lock, index, insert, and S3-writer nodes stay aligned with TN.
+	lastNodeId = reorderLegacyPreInsertCols(builder, bindCtx, tableDef, lastNodeId, preInsertColCount, preInsertProjection, isUpdate, catalogCols)
 
 	if !isUpdate {
 		if lockNodeId, ok := appendLockNode(
@@ -3518,7 +3615,128 @@ func appendPreInsertNode(builder *QueryBuilder, bindCtx *BindContext,
 		}
 	}
 
-	return lastNodeId
+	return lastNodeId, preInsertNodeId
+}
+
+func reorderLegacyPreInsertCols(
+	builder *QueryBuilder,
+	bindCtx *BindContext,
+	tableDef *TableDef,
+	lastNodeId int32,
+	preInsertColCount int,
+	preInsertProjection []*Expr,
+	isUpdate bool,
+	catalogCols []*ColDef,
+) int32 {
+	if len(catalogCols) == 0 || len(tableDef.Cols) <= 1 || len(preInsertProjection) < len(tableDef.Cols) {
+		return lastNodeId
+	}
+	appendedPos := make(map[string]int, len(tableDef.Cols))
+	for i, col := range tableDef.Cols {
+		if col != nil {
+			appendedPos[col.Name] = i
+		}
+	}
+	targetCols := make([]*ColDef, 0, len(tableDef.Cols))
+	perm := make([]int, 0, len(tableDef.Cols))
+	seen := make([]bool, len(tableDef.Cols))
+	for _, col := range catalogCols {
+		if col == nil || col.Name == catalog.Row_ID {
+			continue
+		}
+		srcIdx, ok := appendedPos[col.Name]
+		if !ok || seen[srcIdx] {
+			continue
+		}
+		seen[srcIdx] = true
+		targetCols = append(targetCols, tableDef.Cols[srcIdx])
+		perm = append(perm, srcIdx)
+	}
+	if len(targetCols) != len(tableDef.Cols) {
+		return lastNodeId
+	}
+	needReorder := false
+	for i, srcIdx := range perm {
+		if srcIdx != i {
+			needReorder = true
+			break
+		}
+	}
+	if !needReorder {
+		return lastNodeId
+	}
+
+	// When buildUpdatePlans runs before createQuery (e.g. REPLACE FK SET NULL),
+	// remapAllColRefs requires explicit non-colliding BindingTags on PRE_INSERT
+	// and the reordering PROJECT so synthesized hidden keys resolve distinctly
+	// from ordinary child inputs.
+	preRemap := isUpdate && !builder.queryCreated
+	var inputTag, preInsertTag int32
+	var reorderTags []int32
+	if preRemap {
+		preInsertNode := builder.qry.Nodes[lastNodeId]
+		if len(preInsertNode.BindingTags) == 0 {
+			preInsertTag = builder.genNewBindTag()
+			preInsertNode.BindingTags = []int32{preInsertTag}
+			builder.tag2NodeID[preInsertTag] = preInsertNode.NodeId
+		} else {
+			preInsertTag = preInsertNode.BindingTags[0]
+		}
+		if len(preInsertNode.Children) > 0 {
+			childNode := builder.qry.Nodes[preInsertNode.Children[0]]
+			if len(childNode.BindingTags) == 0 {
+				inputTag = builder.genNewBindTag()
+				childNode.BindingTags = []int32{inputTag}
+				builder.tag2NodeID[inputTag] = childNode.NodeId
+			} else {
+				inputTag = childNode.BindingTags[0]
+			}
+		}
+		reorderTags = []int32{builder.genNewBindTag()}
+	}
+
+	reorderProj := make([]*Expr, 0, len(preInsertProjection))
+	for i, srcIdx := range perm {
+		relPos, colPos := int32(0), int32(srcIdx)
+		if preRemap {
+			if srcIdx >= preInsertColCount {
+				relPos = preInsertTag
+				colPos = int32(srcIdx - preInsertColCount)
+			} else {
+				relPos = inputTag
+				colPos = int32(srcIdx)
+			}
+		}
+		reorderProj = append(reorderProj, plan.NewColExpr(preInsertProjection[srcIdx].Typ, relPos, colPos, targetCols[i].Name))
+	}
+	for extra := len(tableDef.Cols); extra < len(preInsertProjection); extra++ {
+		name := ""
+		if col := preInsertProjection[extra].GetCol(); col != nil {
+			name = col.Name
+		}
+		if isUpdate && extra == len(tableDef.Cols) && name == "" {
+			name = catalog.Row_ID
+		}
+		relPos, colPos := int32(0), int32(extra)
+		if preRemap {
+			// Trailing Row_ID comes from the PRE_INSERT child at slot preInsertColCount.
+			relPos = inputTag
+			colPos = int32(preInsertColCount + (extra - len(tableDef.Cols)))
+		}
+		reorderProj = append(reorderProj, plan.NewColExpr(preInsertProjection[extra].Typ, relPos, colPos, name))
+	}
+
+	tableDef.Cols = targetCols
+	tableDef.Name2ColIndex = make(map[string]int32, len(targetCols))
+	for i, col := range targetCols {
+		tableDef.Name2ColIndex[col.Name] = int32(i)
+	}
+	return builder.appendNode(&Node{
+		NodeType:    plan.Node_PROJECT,
+		Children:    []int32{lastNodeId},
+		ProjectList: reorderProj,
+		BindingTags: reorderTags,
+	}, bindCtx)
 }
 
 // appendPreInsertSkMasterPlan  append preinsert node
@@ -4722,7 +4940,8 @@ func reduceSinkSinkScanNodes(qry *Query) {
 	for _, sinkNodeId := range sinkNodeIds {
 		meta := sinks[sinkNodeId]
 		sink := qry.Nodes[sinkNodeId]
-		if sink.NodeType == plan.Node_SINK && len(sink.Children) == 1 && len(meta.scans) == 1 &&
+		if sink.NodeType == plan.Node_SINK && sink.ExtraOptions != ReplaceFKInput &&
+			len(sink.Children) == 1 && len(meta.scans) == 1 &&
 			// A frozen main output is an execution root, not an interchangeable
 			// materialization slot. Preserve it when folding late DML sinks.
 			(qry.Correlation == nil || int32(meta.step) != qry.MainOutputStep()) &&

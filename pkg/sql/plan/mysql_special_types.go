@@ -1119,6 +1119,10 @@ func (bc *BindContext) mysqlSpecialOrderTypeForExpr(expr *plan.Expr) *plan.Type 
 	if col == nil {
 		return nil
 	}
+	if bc.sampleTag > 0 && col.RelPos == bc.sampleTag && bc.sampleFunc.direction != tree.DefaultDirection &&
+		col.ColPos >= 0 && int(col.ColPos) < len(bc.sampleFunc.columns) {
+		return bc.mysqlSpecialOrderTypeForExpr(bc.sampleFunc.columns[col.ColPos])
+	}
 	if col.RelPos == bc.projectTag {
 		if typ, recorded := bc.mysqlSpecialOrderTypes[col.ColPos]; recorded {
 			return DeepCopyType(typ)

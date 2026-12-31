@@ -51,10 +51,42 @@ func TestUnqualifiedStarRightJoinUsingOrder(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
-			p, err := runOneStmt(optimizer, t, test.sql)
-			require.NoError(t, err)
+			optimizer := newTestOptimizer(t)
+			p := mustPlan(t, optimizer, test.sql)
 			require.Equal(t, test.want, p.GetQuery().Headings)
+		})
+	}
+}
+
+func TestExplicitUsingStarOrder(t *testing.T) {
+	const left = "(select 10 as c, 1 as b, 4 as x) l"
+	const right = "(select 2 as a, 1 as b, 10 as c) r"
+	for _, test := range []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{"left", "select * from " + left + " left join " + right + " using (b, c)", []string{"c", "b", "x", "a"}},
+		{"right", "select * from " + left + " right join " + right + " using (c, b)", []string{"b", "c", "a", "x"}},
+		{
+			"right nested merged order",
+			"select * from " + left + " right join (" + right + " join (select 10 as c) m using (c)) using (b, c)",
+			[]string{"c", "b", "a", "x"},
+		},
+		{
+			"nested merged order",
+			"select * from (" + left + " join (select 1 as b) m using (b)) join " + right + " using (c, b)",
+			[]string{"b", "c", "x", "a"},
+		},
+		{
+			"correlated json table",
+			"select * from (select 10 as c, 1 as b, '[{\"b\":1,\"c\":10}]' as j) l " +
+				"join json_table(l.j, '$[*]' columns(b int path '$.b', c int path '$.c')) r using (b, c)",
+			[]string{"c", "b", "j"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, mustPlanSQL(t, test.sql).GetQuery().Headings)
 		})
 	}
 }
@@ -99,7 +131,7 @@ func TestNaturalJoinVisibleColumnOrder(t *testing.T) {
 			[]string{"c", "b", "a"},
 		},
 		{"no common columns", "select * from (select 10 as c) l natural join (select 2 as a) r", []string{"c", "a"}},
-		{"explicit using order unchanged", "select * from " + left + " join " + right + " using (b, c)", []string{"b", "c", "a"}},
+		{"explicit using follows left operand", "select * from " + left + " join " + right + " using (b, c)", []string{"c", "b", "a"}},
 		{"qualified stars unchanged", "select l.*, r.* from " + left + " natural join " + right, []string{"c", "b", "a", "b", "c"}},
 		{
 			"correlated json table",
@@ -110,8 +142,7 @@ func TestNaturalJoinVisibleColumnOrder(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, test.sql)
 			require.Equal(t, test.want, p.GetQuery().Headings)
 		})
 	}
@@ -122,13 +153,13 @@ func TestNaturalJoinRejectsAmbiguousCommonColumns(t *testing.T) {
 		"select * from ((select 1 as c) l cross join (select 2 as c) m) natural join (select 1 as c) r",
 		"select * from (select 1 as c) l natural join ((select 1 as c) m cross join (select 2 as c) r)",
 	} {
-		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+		_, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 	}
 }
 
 func TestNaturalJoinColumnVisibility(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	builder := &QueryBuilder{compCtx: optimizer.CurrentContext()}
 	left, right := NewBindContext(nil, nil), NewBindContext(nil, nil)
 	left.bindingTree = &BindingTreeNode{binding: &Binding{

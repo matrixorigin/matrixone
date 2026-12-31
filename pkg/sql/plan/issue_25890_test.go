@@ -21,12 +21,11 @@ import (
 )
 
 func TestIssue25890DistinctWithOrderByUsesFullTextIndex(t *testing.T) {
-	logicPlan, err := runOneStmt(newIssue24822Optimizer(t), t, `
+	logicPlan := mustPlan(t, newIssue24822Optimizer(t), `
 		SELECT DISTINCT base_id
 		FROM ft
 		WHERE MATCH(title, body) AGAINST('+database' IN BOOLEAN MODE)
 		ORDER BY base_id`)
-	require.NoError(t, err)
 
 	query := logicPlan.GetQuery()
 	require.True(t, hasReachableSortAboveAggregate(query))

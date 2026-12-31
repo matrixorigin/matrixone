@@ -277,8 +277,7 @@ func TestAESBindingAndSessionMode(t *testing.T) {
 					args[i] = types.T_varchar.ToType()
 				}
 				args[0] = input.ToType()
-				bound, err := GetFunctionByName(t.Context(), name, args)
-				require.NoError(t, err)
+				bound := mustResolveFunction(t, t.Context(), name, args)
 				require.Equal(t, encodeOverloadID(int32(fid), int32((arity-2)*4+index)), bound.GetEncodedOverloadID())
 				ov, err := GetFunctionById(t.Context(), bound.GetEncodedOverloadID())
 				require.NoError(t, err)
@@ -295,15 +294,13 @@ func TestAESBindingAndSessionMode(t *testing.T) {
 			require.Error(t, err)
 		}
 		args := []types.Type{types.T_blob.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_int64.ToType()}
-		bound, err := GetFunctionByName(t.Context(), name, args)
-		require.NoError(t, err)
+		bound := mustResolveFunction(t, t.Context(), name, args)
 		cast, needed := bound.ShouldDoImplicitTypeCast()
 		require.True(t, needed)
 		require.Equal(t, types.T_varchar, cast[5].Oid)
 		for _, binary := range []types.T{types.T_blob, types.T_varbinary, types.T_binary} {
 			args := []types.Type{types.T_blob.ToType(), binary.ToType(), binary.ToType(), types.T_varchar.ToType(), binary.ToType(), binary.ToType()}
-			bound, err := GetFunctionByName(t.Context(), name, args)
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, t.Context(), name, args)
 			_, needed := bound.ShouldDoImplicitTypeCast()
 			require.False(t, needed, "binary key, IV, salt and info must not pass through a text conversion")
 		}
@@ -319,8 +316,7 @@ func TestAESRuntimeModeAndInvalidPadding(t *testing.T) {
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"0123456789abcdef"}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"0123456789abcdef"}, nil),
 	}
-	bound, err := GetFunctionByName(t.Context(), "aes_encrypt", []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()})
-	require.NoError(t, err)
+	bound := mustResolveFunction(t, t.Context(), "aes_encrypt", []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()})
 	ov, err := GetFunctionById(t.Context(), bound.GetEncodedOverloadID())
 	require.NoError(t, err)
 	fn, _, _, _ := ov.GetExecuteMethod()

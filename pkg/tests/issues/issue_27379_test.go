@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -25,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 func TestIssue27379TimestampAddPreservesFSP(t *testing.T) {
@@ -32,21 +32,19 @@ func TestIssue27379TimestampAddPreservesFSP(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 		defer db.Close()
 
 		const dbName = "issue_27379_timestampadd_fsp"
 		execSQLMaybe(t, ctx, db, "drop database if exists "+dbName)
 		defer execSQLMaybe(t, ctx, db, "drop database if exists "+dbName)
-		execSQLRequire(t, ctx, db, "create database "+dbName)
-		execSQLRequire(t, ctx, db, "create table "+dbName+`.t (
+		testutils.RequireExec(t, ctx, db, "create database "+dbName)
+		testutils.RequireExec(t, ctx, db, "create table "+dbName+`.t (
 			dt0 datetime(0), dt3 datetime(3), dt6 datetime(6),
 			ts0 timestamp(0), ts3 timestamp(3), ts6 timestamp(6))`)
-		execSQLRequire(t, ctx, db, "insert into "+dbName+`.t values
+		testutils.RequireExec(t, ctx, db, "insert into "+dbName+`.t values
 			('2026-08-12 10:00:00', '2026-08-12 10:00:00.123', '2026-08-12 10:00:00.000100',
 			 '2026-08-12 10:00:00', '2026-08-12 10:00:00.123', '2026-08-12 10:00:00.000100')`)
 
@@ -102,7 +100,7 @@ func TestIssue27379TimestampAddPreservesFSP(t *testing.T) {
 			from `+dbName+`.t`).Scan(&nested))
 		require.Equal(t, "2026-08-12 10:00:01", nested)
 
-		execSQLRequire(t, ctx, db, "create view "+dbName+`.timestampadd_v as
+		testutils.RequireExec(t, ctx, db, "create view "+dbName+`.timestampadd_v as
 			select timestampadd(second, 1, dt0) as shifted from `+dbName+`.t`)
 		defer execSQLMaybe(t, ctx, db, "drop view if exists "+dbName+".timestampadd_v")
 		viewRows, err := db.QueryContext(ctx, "select shifted from "+dbName+".timestampadd_v")

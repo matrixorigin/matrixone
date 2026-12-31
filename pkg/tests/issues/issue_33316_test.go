@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,8 +30,7 @@ func TestIssue33316AlterCopyMasterKeys(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		const database = "issue33316_master_keys"
@@ -43,20 +43,20 @@ func TestIssue33316AlterCopyMasterKeys(t *testing.T) {
 
 		t.Run("first_column_with_hidden_pk", func(t *testing.T) {
 			const table = database + ".hidden_pk"
-			execSQLRequire(t, ctx, db, "create table "+table+" (a varchar(20), b varchar(20), index mi using master(a))")
-			execSQLRequire(t, ctx, db, "insert into "+table+" values ('x','payload'),('x','payload'),('z','other')")
+			testutils.RequireExec(t, ctx, db, "create table "+table+" (a varchar(20), b varchar(20), index mi using master(a))")
+			testutils.RequireExec(t, ctx, db, "insert into "+table+" values ('x','payload'),('x','payload'),('z','other')")
 			const indexed = "select count(*) from " + table + " force index(mi) where a='x'"
 			require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, indexed))
-			execSQLRequire(t, ctx, db, "alter table "+table+" add column lead int default 7 first, algorithm=copy")
+			testutils.RequireExec(t, ctx, db, "alter table "+table+" add column lead int default 7 first, algorithm=copy")
 			require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" ignore index(mi) where a='x' and lead=7"))
 			require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, indexed))
 
-			execSQLRequire(t, ctx, db, "update "+table+" set a='y' where a='x'")
+			testutils.RequireExec(t, ctx, db, "update "+table+" set a='y' where a='x'")
 			require.Zero(t, queryIssue277xxInt(t, ctx, db, indexed))
 			require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" force index(mi) where a='y'"))
-			execSQLRequire(t, ctx, db, "delete from "+table+" where a='y'")
+			testutils.RequireExec(t, ctx, db, "delete from "+table+" where a='y'")
 			require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" force index(mi) where a='y'"))
-			execSQLRequire(t, ctx, db, "insert into "+table+" (a,b) values ('x','new')")
+			testutils.RequireExec(t, ctx, db, "insert into "+table+" (a,b) values ('x','new')")
 			require.Equal(t, 1, queryIssue277xxInt(t, ctx, db, indexed))
 		})
 
@@ -67,10 +67,10 @@ func TestIssue33316AlterCopyMasterKeys(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				table := database + "." + tc.name
-				execSQLRequire(t, ctx, db, "create table "+table+
+				testutils.RequireExec(t, ctx, db, "create table "+table+
 					" (id int primary key, unused int, a varchar(20), b varchar(20), index mi using master(a,b), index stable using master(a), key ri(b))")
-				execSQLRequire(t, ctx, db, "insert into "+table+" values (1,0,'x','p'),(2,0,'x','p'),(3,0,'x','q'),(4,0,'y','p')")
-				execSQLRequire(t, ctx, db, "alter table "+table+" "+tc.alter+", algorithm=copy")
+				testutils.RequireExec(t, ctx, db, "insert into "+table+" values (1,0,'x','p'),(2,0,'x','p'),(3,0,'x','q'),(4,0,'y','p')")
+				testutils.RequireExec(t, ctx, db, "alter table "+table+" "+tc.alter+", algorithm=copy")
 				const condition = " where a='x' and b='p'"
 				require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" ignore index(mi,stable,ri)"+condition))
 				require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" force index(mi)"+condition))
@@ -81,14 +81,14 @@ func TestIssue33316AlterCopyMasterKeys(t *testing.T) {
 		t.Run("partitioned", func(t *testing.T) {
 			const name = "partitioned_master"
 			const table = database + "." + name
-			execSQLRequire(t, ctx, db, "create table "+table+
+			testutils.RequireExec(t, ctx, db, "create table "+table+
 				" (id int, shard int, a varchar(20), b varchar(20), `dotted.col` varchar(20), primary key(id,shard)) partition by hash(id) partitions 2")
-			execSQLRequire(t, ctx, db, "insert into "+table+" values (1,1,'x','p','match'),(2,1,'x','p','match'),(3,1,'x',null,null),(4,1,'y','p','other')")
-			execSQLRequire(t, ctx, db, "alter table "+table+" add index mi using master(a,b), add index stable using master(a)")
+			testutils.RequireExec(t, ctx, db, "insert into "+table+" values (1,1,'x','p','match'),(2,1,'x','p','match'),(3,1,'x',null,null),(4,1,'y','p','other')")
+			testutils.RequireExec(t, ctx, db, "alter table "+table+" add index mi using master(a,b), add index stable using master(a)")
 			const predicate = " where a='x' and b='p'"
 			require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" force index(mi)"+predicate))
 
-			execSQLRequire(t, ctx, db, "alter table "+table+
+			testutils.RequireExec(t, ctx, db, "alter table "+table+
 				" add column lead int default 7 after a, add index dotted using master(`dotted.col`), algorithm=copy")
 			require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" ignore index(mi,stable,dotted)"+predicate))
 			require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, "select count(*) from "+table+" force index(mi)"+predicate))
@@ -114,8 +114,7 @@ func TestIssue33316AlterCopyMasterKeys(t *testing.T) {
 				tx, err := db.BeginTx(ctx, nil)
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = tx.Rollback() })
-				_, err = tx.ExecContext(ctx, "alter table "+table+" add column tx_col int first, algorithm=copy")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, tx, "alter table "+table+" add column tx_col int first, algorithm=copy")
 				checkPhysicalKeys(tx.QueryRowContext)
 				return tx
 			}
@@ -131,10 +130,10 @@ func TestIssue33316AlterCopyMasterKeys(t *testing.T) {
 		t.Run("partition_key_representation_changes", func(t *testing.T) {
 			const name = "rerouted_master"
 			const table = database + "." + name
-			execSQLRequire(t, ctx, db, "create table "+table+
+			testutils.RequireExec(t, ctx, db, "create table "+table+
 				" (id int, a varchar(20), route int) partition by key(route) partitions 4")
-			execSQLRequire(t, ctx, db, "insert into "+table+" values (2,'x',2),(8,'x',8),(5,'y',5)")
-			execSQLRequire(t, ctx, db, "alter table "+table+" add index mi using master(a)")
+			testutils.RequireExec(t, ctx, db, "insert into "+table+" values (2,'x',2),(8,'x',8),(5,'y',5)")
+			testutils.RequireExec(t, ctx, db, "alter table "+table+" add index mi using master(a)")
 
 			checkPlacement := func() string {
 				movedRowPartition := ""
@@ -155,7 +154,7 @@ func TestIssue33316AlterCopyMasterKeys(t *testing.T) {
 				return movedRowPartition
 			}
 			beforePartition := checkPlacement()
-			execSQLRequire(t, ctx, db, "alter table "+table+" modify column route varchar(20), algorithm=copy")
+			testutils.RequireExec(t, ctx, db, "alter table "+table+" modify column route varchar(20), algorithm=copy")
 			require.NotEqual(t, beforePartition, checkPlacement(), "COPY must route id=2 to a different leaf")
 
 			const predicate = " where a='x' order by id"

@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -55,23 +56,18 @@ func TestSchemaEvolutionPR2b1EndToEnd(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		svc := cn.RawService().(cnservice.Service)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 
 		const testDB = "se_pr2b1_db"
 		const snapName = "se_pr2b1_snap"
-		_, err = db.ExecContext(ctx, "drop snapshot if exists "+snapName)
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "drop database if exists "+testDB)
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "create database "+testDB)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "drop snapshot if exists "+snapName)
+		testutils.RequireExec(t, ctx, db, "drop database if exists "+testDB)
+		testutils.RequireExec(t, ctx, db, "create database "+testDB)
 		defer cleanupSQLIntegration(t, cn,
 			"drop snapshot if exists "+snapName,
 			"drop database if exists "+testDB,
@@ -295,19 +291,13 @@ func TestSchemaEvolutionPR2b1EndToEnd(t *testing.T) {
 			require.Equal(t, uint16(2), likeSeqs["extra"])
 
 			// Same-transaction DELETE + chained CLONE (c1 -> c2).
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
-			_, err = conn.ExecContext(ctx, "begin")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, fmt.Sprintf("delete from %s.cpk_clone where a = 1 and b = 10", testDB))
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, fmt.Sprintf("create table %s.cpk_chain1 clone %s.cpk_clone", testDB, testDB))
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, fmt.Sprintf("create table %s.cpk_chain2 clone %s.cpk_chain1", testDB, testDB))
-			require.NoError(t, err)
-			_, err = conn.ExecContext(ctx, "commit")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "begin")
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("delete from %s.cpk_clone where a = 1 and b = 10", testDB))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create table %s.cpk_chain1 clone %s.cpk_clone", testDB, testDB))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create table %s.cpk_chain2 clone %s.cpk_chain1", testDB, testDB))
+			testutils.RequireExec(t, ctx, conn, "commit")
 			require.Equal(t, [][]string{{"3", "30", "v3"}},
 				queryRows(t, fmt.Sprintf("select a, b, extra from %s.cpk_chain2 order by a", testDB), 3))
 			chainExtra, chainSeqs := tableExtraAndSeqnums(t, "cpk_chain2")
@@ -490,8 +480,7 @@ func TestSchemaEvolutionPR2b1EndToEnd(t *testing.T) {
 
 			// PREPARE must also reject disallowed trailing USING on evolved tables
 			// (MatrixOne plans the prepared DDL at PREPARE time).
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 			_, prepErr := conn.ExecContext(ctx, fmt.Sprintf("prepare stmt_evolved_master from 'alter table %s.evolved_idx add index ix_prep_master(body) using master'", testDB))
 			require.Error(t, prepErr)

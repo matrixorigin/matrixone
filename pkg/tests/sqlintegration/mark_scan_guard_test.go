@@ -36,10 +36,8 @@ func TestMarkScanGuardSQL(t *testing.T) {
 
 func runMarkScanGuardSQL(t *testing.T, cluster embed.Cluster) {
 	t.Helper()
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, cluster, 0)
+	db := testutils.OpenCN(t, cn)
 	defer db.Close()
 	db.SetMaxOpenConns(3)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
@@ -63,7 +61,7 @@ func runMarkScanGuardSQL(t *testing.T, cluster embed.Cluster) {
 	exec("insert into " + cases + " values ('c1','w','e10')")
 	exec("select mo_ctl('dn','flush','" + executions + "')")
 	clock, _ := cn.RawService().(cnservice.Service).GetClock().Now()
-	_, err = cn.RawService().(cnservice.Service).GetTxnClient().WaitLogTailAppliedAt(ctx, clock)
+	_, err := cn.RawService().(cnservice.Service).GetTxnClient().WaitLogTailAppliedAt(ctx, clock)
 	require.NoError(t, err)
 	predicate := " from " + executions + " where workspace_id='w' and (id in (select execution_id from " + cases + " where workspace_id='w' and id='c1' and execution_id <> '') or case_id='c1') for update"
 	checkPredicate := func(projection, where string, want ...string) {
@@ -95,8 +93,7 @@ func runMarkScanGuardSQL(t *testing.T, cluster embed.Cluster) {
 	// Reusing a prepared statement with different arguments must not reuse an
 	// optional filter derived for a previous execution.
 	preparedSQL := "select id from " + executions + " where workspace_id=? and (id in (select execution_id from " + cases + " where workspace_id=? and id=? and execution_id <> '') or case_id=?) for update"
-	stmt, err := db.PrepareContext(ctx, preparedSQL)
-	require.NoError(t, err)
+	stmt := testutils.RequirePrepare(t, ctx, db, preparedSQL)
 	defer stmt.Close()
 	for _, tc := range []struct {
 		caseID string
@@ -125,12 +122,10 @@ func runMarkScanGuardSQL(t *testing.T, cluster embed.Cluster) {
 	// produce an eligible wide plan. Re-execute on the same connection as the
 	// subquery alternates between a hit, an empty set, and a different hit.
 	exec("insert into " + cases + " values ('c2','w','e20')")
-	preparedConn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	preparedConn := testutils.RequireConn(t, ctx, db)
 	defer preparedConn.Close()
 	widePreparedSQL := "select id, payload from " + executions + " where workspace_id='w' and (id in (select execution_id from " + cases + " where workspace_id='w' and id=? and execution_id <> '') or case_id='c1') for update"
-	wideStmt, err := preparedConn.PrepareContext(ctx, widePreparedSQL)
-	require.NoError(t, err)
+	wideStmt := testutils.RequirePrepare(t, ctx, preparedConn, widePreparedSQL)
 	defer wideStmt.Close()
 	for _, tc := range []struct {
 		caseID string
@@ -179,14 +174,11 @@ func runMarkScanGuardSQL(t *testing.T, cluster embed.Cluster) {
 	// The row selected only by the OR alternative must still be locked. A
 	// third connection observes the actual waiter rather than a client timeout.
 	func() {
-		locker, err := db.Conn(ctx)
-		require.NoError(t, err)
+		locker := testutils.RequireConn(t, ctx, db)
 		defer locker.Close()
-		contender, err := db.Conn(ctx)
-		require.NoError(t, err)
+		contender := testutils.RequireConn(t, ctx, db)
 		defer contender.Close()
-		observer, err := db.Conn(ctx)
-		require.NoError(t, err)
+		observer := testutils.RequireConn(t, ctx, db)
 		defer observer.Close()
 		var tableID string
 		err = observer.QueryRowContext(ctx, `select cast(rel_id as char) from mo_catalog.mo_tables
@@ -300,8 +292,7 @@ func runMarkScanGuardSQL(t *testing.T, cluster embed.Cluster) {
 	require.NoError(t, err)
 	for _, key := range []string{"e10", "E10", "e10 ", "é", "e10\x00"} {
 		exec("delete from " + cases)
-		_, err = db.ExecContext(ctx, "insert into "+cases+" values ('c1','w',?)", key)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "insert into "+cases+" values ('c1','w',?)", key)
 		rows, e := db.QueryContext(ctx, "select id from "+executions+" where workspace_id='w' and id=?", key)
 		require.NoError(t, e)
 		defer rows.Close()

@@ -46,18 +46,16 @@ func makeEffectlessLeftJoinWithPredicate(predicate *planpb.Expr) *QueryBuilder {
 
 func effectlessLeftJoinSequencePredicate(t *testing.T) *planpb.Expr {
 	t.Helper()
-	nextval, err := BindFuncExprImplByPlanExpr(context.Background(), "nextval", []*planpb.Expr{
+	nextval := mustBindFunction(t, context.Background(), "nextval", []*planpb.Expr{
 		effectlessLeftJoinStringLiteral("s_bug"),
 		effectlessLeftJoinStringLiteral("test"),
 	})
-	require.NoError(t, err)
 	require.True(t, ContainsVolatileFunction(nextval))
 
-	predicate, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*planpb.Expr{
+	predicate := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{
 		nextval,
 		effectlessLeftJoinStringLiteral("1"),
 	})
-	require.NoError(t, err)
 	return predicate
 }
 
@@ -69,10 +67,9 @@ func TestEffectlessLeftJoinRetainsVolatileOnPredicate(t *testing.T) {
 
 func TestEffectlessLeftJoinRightSubtree(t *testing.T) {
 	volatile := effectlessLeftJoinSequencePredicate(t)
-	stable, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{
+	stable := mustBindFunction(t, context.Background(), ">", []*planpb.Expr{
 		GetColExpr(types.T_int32.ToType().PlanType(), 2, 0), makePlan2Int32ConstExprWithType(0),
 	})
-	require.NoError(t, err)
 	subquery := &planpb.Expr{Expr: &planpb.Expr_Sub{Sub: &planpb.SubqueryRef{Typ: planpb.SubqueryRef_EXISTS}}}
 	for _, tc := range []struct {
 		name     string

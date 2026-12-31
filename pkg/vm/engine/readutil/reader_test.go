@@ -1088,17 +1088,13 @@ func testReaderTemporalResidualAfterOptionalPKFilter(t *testing.T, reverse bool)
 		if reverse {
 			match = types.Timestamp(value) > stamp
 		} else {
-			match = types.Datetime(value).ToTimestamp(time.UTC).TruncateToScale(3) > stamp
+			match = types.Datetime(value).ToTimestamp(time.UTC) > stamp
 		}
 		if match {
 			expected = append(expected, int64(i))
 		}
 	}
-	if reverse {
-		require.Equal(t, []int64{2, 3, 4}, expected)
-	} else {
-		require.Equal(t, []int64{3, 4}, expected)
-	}
+	require.Equal(t, []int64{2, 3, 4}, expected)
 	input.SetRowCount(len(values))
 	writer := ioutil.ConstructWriter(0, []uint16{0, 1}, 0, false, false, fs)
 	_, err = writer.WriteBatch(input)
@@ -1129,8 +1125,8 @@ func testReaderTemporalResidualAfterOptionalPKFilter(t *testing.T, reverse bool)
 	extract := bind("serial_extract", key, plan2.MakePlan2Int64ConstExprWithType(0),
 		&plan.Expr{Typ: types.New(keyType, 0, 6).PlanType(), Expr: &plan.Expr_T{T: &plan.TargetType{}}})
 	residual := bind(">", extract, bound)
-	// The range includes equality; the forward direction also includes a
-	// fraction that rounds to equality. The residual must remove both.
+	// The range includes equality. The residual must remove the equal row
+	// and retain the rows that are greater by only a fraction of a second.
 	hint := bind("prefix_between", key,
 		plan2.MakePlan2StringConstExprWithType(string(encode(keyCenter)), true),
 		plan2.MakePlan2StringConstExprWithType(string(encode(values[len(values)-1])), true))

@@ -37,8 +37,7 @@ func TestDecimal128ArithmeticWidensToDecimal256(t *testing.T) {
 		{name: "multiply 20 digits", operator: "*", input: types.New(types.T_decimal128, 20, 0), want: types.New(types.T_decimal256, 40, 0)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), test.operator, []types.Type{test.input, test.input})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), test.operator, []types.Type{test.input, test.input})
 			require.True(t, resolved.needCast)
 			require.Equal(t, []types.Type{
 				types.New(types.T_decimal256, test.input.Width, test.input.Scale),
@@ -51,8 +50,7 @@ func TestDecimal128ArithmeticWidensToDecimal256(t *testing.T) {
 
 func TestDecimal128ArithmeticKeepsExistingFastPathWhenResultFits(t *testing.T) {
 	input := types.New(types.T_decimal128, 19, 0)
-	resolved, err := GetFunctionByName(context.Background(), "*", []types.Type{input, input})
-	require.NoError(t, err)
+	resolved := mustResolveFunction(t, context.Background(), "*", []types.Type{input, input})
 	require.NotEqual(t, types.T_decimal256, resolved.targetTypes[0].Oid)
 	require.Equal(t, types.New(types.T_decimal128, 38, 0), resolved.retType)
 }
@@ -126,16 +124,14 @@ func TestMixedDecimalArithmeticWidensFromOriginalDomains(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), test.operator, test.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), test.operator, test.inputs)
 			require.True(t, resolved.needCast)
 			require.Equal(t, test.wantTarget, resolved.targetTypes)
 			require.Equal(t, test.wantResult, resolved.retType)
 		})
 	}
 
-	resolved, err := GetFunctionByName(context.Background(), "*", []types.Type{decimal20, decimal18})
-	require.NoError(t, err)
+	resolved := mustResolveFunction(t, context.Background(), "*", []types.Type{decimal20, decimal18})
 	// Preserve the released checked carrier when nominal precisions fit it;
 	// subsequent MUL treats the precision-38 result as a carrier envelope.
 	require.Equal(t, types.T_decimal128, resolved.targetTypes[0].Oid)

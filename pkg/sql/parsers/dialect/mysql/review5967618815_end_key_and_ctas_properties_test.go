@@ -36,11 +36,9 @@ func TestCreateTableBareENDInTableLevelKeys(t *testing.T) {
 	}
 	for _, sql := range cases {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			formatted := tree.String(stmt, dialect.MYSQL)
-			reStmt, reErr := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, reErr, formatted)
+			reStmt := mustParseStatement(t, context.Background(), formatted)
 			require.Equal(t, formatted, tree.String(reStmt, dialect.MYSQL), formatted)
 		})
 	}
@@ -58,8 +56,7 @@ func TestCreateTableBareENDControlsUnchanged(t *testing.T) {
 	}
 	for _, sql := range cases {
 		t.Run(sql, func(t *testing.T) {
-			_, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			mustParseStatement(t, context.Background(), sql)
 		})
 	}
 }
@@ -91,8 +88,7 @@ func TestCTASPropertiesQuotedRoundtrip(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), tc.sql, 1)
-			require.NoError(t, err, tc.sql)
+			stmt := mustParseStatement(t, context.Background(), tc.sql)
 			create, ok := stmt.(*tree.CreateTable)
 			require.True(t, ok, tc.sql)
 			require.NotEmpty(t, create.Options, tc.sql)
@@ -100,8 +96,7 @@ func TestCTASPropertiesQuotedRoundtrip(t *testing.T) {
 			formatted := tree.String(create, dialect.MYSQL)
 			require.Contains(t, formatted, tc.exact, formatted)
 
-			reStmt, reErr := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, reErr, formatted)
+			reStmt := mustParseStatement(t, context.Background(), formatted)
 			require.Equal(t, formatted, tree.String(reStmt, dialect.MYSQL), formatted)
 
 			reCreate, ok := reStmt.(*tree.CreateTable)
@@ -162,15 +157,13 @@ func TestCTASPropertiesDecodedKVBackslashQuoteBoundaries(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), tc.sql, 1)
-			require.NoError(t, err, tc.sql)
+			stmt := mustParseStatement(t, context.Background(), tc.sql)
 			require.Equal(t, tc.kv, ctasPropertiesKV(t, stmt), tc.sql)
 
 			formatted := tree.String(stmt, dialect.MYSQL)
 			require.Contains(t, formatted, tc.exact, formatted)
 
-			reStmt, reErr := ParseOne(context.Background(), formatted, 1)
-			require.NoError(t, reErr, formatted)
+			reStmt := mustParseStatement(t, context.Background(), formatted)
 			require.Equal(t, tc.kv, ctasPropertiesKV(t, reStmt), formatted)
 			require.Equal(t, formatted, tree.String(reStmt, dialect.MYSQL), formatted)
 		})

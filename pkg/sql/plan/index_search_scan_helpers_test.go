@@ -81,7 +81,7 @@ func fulltextScanPattern(node *plan.Node) *plan.Expr {
 // The fulltext scan builders carry the pattern, the guard and the scan options
 // of the MATCH they serve.
 func TestFullTextSearchScanBuilders(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	scanNode := &plan.Node{
 		NodeId: 0,

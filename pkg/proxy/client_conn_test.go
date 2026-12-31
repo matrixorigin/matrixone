@@ -2658,7 +2658,7 @@ func Test_connectToBackend_BindsOnlyAuthenticatedTenant(t *testing.T) {
 		client, _, writer, cleanup := newClient(t, limiter)
 		defer cleanup()
 		serverConn := &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil)}
-		client.router = &shortHandshakeRouter{response: makeErrPacket(8), sc: serverConn}
+		client.router = &shortHandshakeRouter{response: makeMySQL41ErrPacket(2, moerr.ER_ACCESS_DENIED_ERROR, "28000", "Access denied"), sc: serverConn}
 
 		got, err := client.connectToBackend("")
 		require.Error(t, err)

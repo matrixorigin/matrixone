@@ -536,8 +536,8 @@ func TestViewMetadataTablesAreRebuiltDuringRestore(t *testing.T) {
 }
 
 func TestInvalidateAccountViewMetadataUsesSystemContextAndPropagatesErrors(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	t.Run("capability disabled", func(t *testing.T) {
@@ -578,8 +578,8 @@ func TestInvalidateAccountViewMetadataUsesSystemContextAndPropagatesErrors(t *te
 }
 
 func TestPrepareViewMetadataMutationCatalogCompatibilityAndFailures(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	statements := compile.ViewMetadataRequireRevalidationSQL()
 
@@ -606,8 +606,8 @@ func TestPrepareViewMetadataMutationCatalogCompatibilityAndFailures(t *testing.T
 }
 
 func TestPublicationInvalidationPersistsMarkerWhenCapabilityIsClosed(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	bh := newBackgroundExecTest()
 	require.NoError(t, invalidatePublicationViewMetadata(context.Background(), bh, ses.GetService(),
@@ -619,8 +619,8 @@ func TestPublicationInvalidationPersistsMarkerWhenCapabilityIsClosed(t *testing.
 }
 
 func TestReconcileAccountViewMetadataUsesSystemContext(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	bh := newBackgroundExecTest()
 	require.NoError(t, reconcileAccountViewMetadataEnabled(context.Background(), bh, 42))
@@ -1221,9 +1221,8 @@ func TestMarkedAccountRestorePreflightsBeforeDestructiveWorkBelowCapability(t *t
 
 func TestClusterRestorePreflightsBeforeAccountSideEffects(t *testing.T) {
 	setProtocolVersionForTest(t, "", defines.MORPCVersion74)
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	const (
@@ -1600,8 +1599,8 @@ func TestRestoreTablesWithFkRejectsReferencedTable(t *testing.T) {
 }
 
 func TestRestoreTableRejectsReferencedTableBeforeMutation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	bh := newBackgroundExecTest()
@@ -2158,10 +2157,8 @@ func TestRecreatePythonFunctionRevisionCatalogPreservesCurrentSchema(t *testing.
 
 func Test_fkTablesTopoSortWithTS(t *testing.T) {
 	convey.Convey("fkTablesTopoSortWithTS ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2199,10 +2196,8 @@ func Test_fkTablesTopoSortWithTS(t *testing.T) {
 
 func Test_getFkDepsWithTS(t *testing.T) {
 	convey.Convey("getFkDepsWithTS ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2269,10 +2264,8 @@ func Test_getFkDepsWithTS(t *testing.T) {
 
 func Test_restoreAccountUsingClusterSnapshotToNew(t *testing.T) {
 	convey.Convey("restoreAccountUsingClusterSnapshotToNew ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2290,28 +2283,25 @@ func Test_restoreAccountUsingClusterSnapshotToNew(t *testing.T) {
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
 
-		err := restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, "sp01", 0, accountRecord{accountName: "sys", accountId: 0}, 0, nil, false, false)
+		err := restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, "sp01", 0, accountRecord{accountName: "sys", accountId: 0}, 0, nil, false)
 		convey.So(err, convey.ShouldNotBeNil)
 
 		sql := "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
 		mrs := newMrsForPitrRecord([][]interface{}{{"db1", "table1", "db2", "table2"}})
 		bh.sql2result[sql] = mrs
 
-		err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, "sp01", 0, accountRecord{accountName: "sys", accountId: 0}, 0, nil, false, false)
+		err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, "sp01", 0, accountRecord{accountName: "sys", accountId: 0}, 0, nil, false)
 		convey.So(err, convey.ShouldNotBeNil)
 	})
 }
 
 func Test_dropExistsAccount_InRestoreTransaction(t *testing.T) {
 	convey.Convey("dropExistsAccount should not create new transaction during restore", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTestWithHistory{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 		pu.SV.SetDefaultValues()
@@ -2441,10 +2431,8 @@ func newMrsEmpty() *MysqlResultSet {
 
 func Test_handleGetSnapshotTs(t *testing.T) {
 	convey.Convey("handleGetSnapshotTs success case", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2506,10 +2494,8 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 	})
 
 	convey.Convey("handleGetSnapshotTs snapshot not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2564,10 +2550,8 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 	})
 
 	convey.Convey("handleGetSnapshotTs publication permission denied", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2619,10 +2603,8 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 	})
 
 	convey.Convey("handleGetSnapshotTs publication not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2673,10 +2655,8 @@ func Test_handleGetSnapshotTs(t *testing.T) {
 
 func Test_handleGetDatabases(t *testing.T) {
 	convey.Convey("handleGetDatabases success case", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2741,10 +2721,8 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases snapshot not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2799,10 +2777,8 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases permission denied", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2854,10 +2830,8 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases empty database list", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2922,10 +2896,8 @@ func Test_handleGetDatabases(t *testing.T) {
 	})
 
 	convey.Convey("handleGetDatabases publication not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -2976,8 +2948,6 @@ func Test_handleGetDatabases(t *testing.T) {
 
 func Test_getAccountFromPublication(t *testing.T) {
 	convey.Convey("getAccountFromPublication success case", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		bh := newBackgroundExecTest()
 
@@ -3002,8 +2972,6 @@ func Test_getAccountFromPublication(t *testing.T) {
 	})
 
 	convey.Convey("getAccountFromPublication publication not found", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		bh := newBackgroundExecTest()
 
@@ -3025,8 +2993,6 @@ func Test_getAccountFromPublication(t *testing.T) {
 	})
 
 	convey.Convey("getAccountFromPublication permission denied", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		bh := newBackgroundExecTest()
 
@@ -3051,8 +3017,6 @@ func Test_getAccountFromPublication(t *testing.T) {
 	})
 
 	convey.Convey("getAccountFromPublication with 'all' in account_list", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		bh := newBackgroundExecTest()
 
@@ -3140,10 +3104,8 @@ func newMrsForMoIndexes(records [][]interface{}) *MysqlResultSet {
 // Test_handleGetMoIndexes_GoodPath tests the good path of handleGetMoIndexes
 func Test_handleGetMoIndexes_GoodPath(t *testing.T) {
 	convey.Convey("handleGetMoIndexes good path - with snapshot", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -3212,10 +3174,8 @@ func Test_handleGetMoIndexes_GoodPath(t *testing.T) {
 	})
 
 	convey.Convey("handleGetMoIndexes good path - without snapshot (use current timestamp)", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -3283,7 +3243,7 @@ func Test_handleInternalGetDdl_GoodPath(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
 		bh, bhStub := stubBackgroundExec()
@@ -3410,9 +3370,9 @@ func newDdlBatchForTest(mp *mpool.MPool, records [][]interface{}) *batch.Batch {
 // identifiers must survive the SQL literal boundary and still produce the
 // dependency order consumed by the restore path (issue #26144).
 func TestRestoreSnapshotUsesLifecycleOwnerTxn(t *testing.T) {
-	ctrl := gomock.NewController(t)
+
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	bh := newBackgroundExecTest()
 	beginErr := errors.New("begin failed")
@@ -3433,9 +3393,9 @@ func TestRestoreSnapshotUsesLifecycleOwnerTxn(t *testing.T) {
 }
 
 func TestDropSnapshotUsesLifecycleOwnerTxn(t *testing.T) {
-	ctrl := gomock.NewController(t)
+
 	ctx := context.Background()
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.SetTenantInfo(&TenantInfo{
 		Tenant:      sysAccountName,
@@ -3473,10 +3433,8 @@ func TestValidateAccountLifecycleTxnRejectsOptimistic(t *testing.T) {
 }
 
 func TestDataBranchAuditFkDepsEscapesQuotedNames(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -3609,4 +3567,93 @@ func TestTenantRestoreSnapshotLookup(t *testing.T) {
 	_, err = lookupSnapshotByName(ctx, bh, "snap", tenant)
 	require.ErrorIs(t, err, bh.sql2err[local])
 	require.Equal(t, []uint32{42, 42, 0, 43, 42, 42}, bh.executionAccountIDs)
+}
+
+func TestClusterSubscriptionViewOrder(t *testing.T) {
+	for _, lower := range []int64{0, 1} {
+		t.Run(fmt.Sprint(lower), func(t *testing.T) {
+			views := make(map[string]*tableInfo)
+			add := func(db, name, def, sql string) *tableInfo {
+				v := &tableInfo{dbName: db, tblName: name, viewDef: def, createSql: sql}
+				views[genKey(db, name)] = v
+				return v
+			}
+			// A subscription binds the publisher's physical database, but
+			// the restore dependency is the subscriber's local alias.
+			direct := add("localdb", "v", `{"dependencies":[{"database_name":"app","relation_name":"t","subscription_name":"remote"}]}`, "")
+			middle := add("otherdb", "v", `{"dependencies":[{"database_name":"localdb","relation_name":"v"}]}`, "")
+			top := add("report", "v", "", "create view report.v as select * from otherdb.v")
+			legacy := add("report", "old_v", `{"DefaultDatabase":"remote"}`, "create view report.old_v as select * from sales")
+			independent := add("localdb", "published", "", "create view localdb.published as select * from app.t")
+			cte := add("localdb", "cte_v", "", "create view localdb.cte_v as with v as (select 1 as id) select * from v")
+			mixed := add("report", "mixed", "", "create view report.mixed as select * from Remote.t")
+			malformed := add("localdb", "broken", "{", "")
+			subs := map[string]*subDbRestoreRecord{genKey("7", "remote"): {dbName: "remote", sourceAccount: 7, targetAccount: 11}}
+			deferred := takeSubscriptionViews(t.Context(), views, subs, lower)
+			for _, v := range []*tableInfo{direct, middle, top, legacy} {
+				require.Same(t, v, deferred[genKey(v.dbName, v.tblName)], v.tblName)
+			}
+			for _, v := range []*tableInfo{independent, cte, malformed} {
+				require.Same(t, v, views[genKey(v.dbName, v.tblName)], v.tblName)
+			}
+			require.Equal(t, lower != 0, deferred[genKey("report", "mixed")] == mixed)
+			require.Len(t, deferred, 4+int(lower))
+			require.Len(t, views, 4-int(lower))
+		})
+	}
+}
+
+func TestClusterRestorePreflightsRecreatedSubscriber(t *testing.T) {
+	const sql = `select reldatabase, relname, viewdef from mo_catalog.mo_tables {MO_TS = 100} where account_id = 1 and relkind = 'v' and viewdef like '%"subscription_name"%'`
+	ctx := defines.AttachAccountId(t.Context(), uint32(sysAccountID))
+	ses := newTestSession(t)
+	defer ses.Close()
+	for _, reused := range []bool{false, true} {
+		bh := newBackgroundExecTest()
+		live := [][]interface{}{{"2", "keep_me"}}
+		if reused {
+			live = append(live, []interface{}{"3", "reader"})
+		}
+		bh.sql2result[getCurrentExistsAccountsFmt] = newMrsForRestoreStringRows([]string{"account_id", "account_name"}, live)
+		past := fmt.Sprintf(getPastAccountsFmt, 100)
+		bh.sql2result[past] = newMrsForRestoreStringRows(
+			[]string{"account_id", "account_name", "admin_name", "comments"},
+			[][]interface{}{{"1", "reader", "admin", ""}})
+		bh.sql2result[sql] = newMrsForRestoreStringRows(
+			[]string{"reldatabase", "relname", "viewdef"},
+			[][]interface{}{{"app", "v", `{"dependencies":[{"subscription_name":"sales"}]}`}})
+		err := restoreToCluster(ctx, ses, bh, "snap", 100, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+		require.ErrorContains(t, err, "app.v")
+		require.Equal(t, []string{getCurrentExistsAccountsFmt, past, sql}, bh.executedSQLs)
+	}
+	// A column name or literal matching the SQL prefilter is not a binding.
+	bh := newBackgroundExecTest()
+	bh.sql2result[sql] = newMrsForRestoreStringRows(
+		[]string{"reldatabase", "relname", "viewdef"},
+		[][]interface{}{{"app", "v", `{"dependencies":[{"relation_name":"subscription_name"}]}`}})
+	require.NoError(t, preflightRecreatedSubscriber(ctx, bh, 100, 1))
+}
+
+func TestClusterSubscriptionViewLegacyDependencies(t *testing.T) {
+	const (
+		sql   = "create view report.v as with x as (select id from remote.sales) select id, currval('report.s') as n from x"
+		bound = `{"dependencies":[{"database_name":"publisher","relation_name":"sales","subscription_name":"remote"}]}`
+	)
+	ctx := t.Context()
+	subs := map[string]*subDbRestoreRecord{"sub": {dbName: "remote"}}
+	for _, def := range []string{bound, ""} {
+		sales := &tableInfo{dbName: "report", tblName: "v", createSql: sql, viewDef: def}
+		top := &tableInfo{dbName: "localdb", tblName: "top_v", createSql: "create view localdb.top_v as select id from report.v"}
+		local := &tableInfo{dbName: "localdb", tblName: "unrelated", createSql: "create view localdb.unrelated as select currval('report.s') from dual"}
+		views := map[string]*tableInfo{"sales": sales, "top": top, "local": local}
+		deferred := takeSubscriptionViews(ctx, views, subs, 1)
+		require.Equal(t, map[string]*tableInfo{"sales": sales, "top": top}, deferred)
+		require.Equal(t, map[string]*tableInfo{"local": local}, views)
+	}
+
+	// A local view may depend on a subscription without itself being publishable.
+	refs, err := parsePublicationViewRelationRefs(ctx, &plan.ViewData{Stmt: sql}, "report", "v", 1, "")
+	require.ErrorContains(t, err, "sequence function")
+	require.Nil(t, refs)
 }

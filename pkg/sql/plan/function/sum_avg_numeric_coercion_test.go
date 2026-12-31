@@ -75,8 +75,7 @@ func TestSumAvgNumericCoercionExecAndMerge(t *testing.T) {
 					})
 					proc := testutil.NewProcess(t, testutil.WithMPool(mp))
 					proc.GetSessionInfo().TimeZone = time.UTC
-					bound, err := GetFunctionByName(proc.Ctx, name, []types.Type{tc.input.typ})
-					require.NoError(t, err)
+					bound := mustResolveFunction(t, proc.Ctx, name, []types.Type{tc.input.typ})
 					targets, shouldCast := bound.ShouldDoImplicitTypeCast()
 					require.True(t, shouldCast)
 					nsp := mustNullsOK(nulls.NewWithSize(len(tc.input.nullList), bitmapTestMP))
@@ -89,8 +88,7 @@ func TestSumAvgNumericCoercionExecAndMerge(t *testing.T) {
 					t.Cleanup(func() { source.Free(mp) })
 					target := vector.NewVec(targets[0], mp)
 					t.Cleanup(func() { target.Free(mp) })
-					cast, err := GetFunctionByName(proc.Ctx, "cast", []types.Type{tc.input.typ, targets[0]})
-					require.NoError(t, err)
+					cast := mustResolveFunction(t, proc.Ctx, "cast", []types.Type{tc.input.typ, targets[0]})
 					values, err := RunFunctionDirectly(proc, cast.GetEncodedOverloadID(),
 						[]*vector.Vector{source, target}, source.Length())
 					require.NoError(t, err)

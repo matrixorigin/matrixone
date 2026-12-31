@@ -238,8 +238,7 @@ func TestJSONNumericDirectTypesAndResolution(t *testing.T) {
 					if reversed {
 						args[0], args[1] = args[1], args[0]
 					}
-					resolved, err := GetFunctionByName(context.Background(), name, args)
-					require.NoError(t, err)
+					resolved := mustResolveFunction(t, context.Background(), name, args)
 					require.Empty(t, resolved.needCast)
 					_, overload := DecodeOverloadID(resolved.GetEncodedOverloadID())
 					require.Equal(t, int32(1), overload)

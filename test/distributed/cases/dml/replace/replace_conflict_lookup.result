@@ -17,51 +17,800 @@ insert into replace_record values
 begin;
 replace into replace_record values (1, 'key-1', 'replaced-same-row', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 2
 replace into replace_record values (2, 'key-3', 'replaced-split-row', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 3
 replace into replace_record values (4, 'key-8', 'replaced-pk-only', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 2
 replace into replace_record values (7, 'key-5', 'replaced-uk-only', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 2
 replace into replace_record values (10, 'key-10', 'replaced-insert-only', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 1
 replace into replace_record values
 (6, 'key-6', 'replaced-batch-conflict', 1),
 (9, 'key-9', 'replaced-batch-insert', 1);
 select row_count();
-row_count()
+➤ row_count()[-5,64,0]  𝄀
 3
 replace into replace_record values
 (11, 'key-11', 'replaced-duplicate-first', 1),
 (12, 'key-11', 'replaced-duplicate-last', 1);
 select id, payload from replace_record where external_key = 'key-11';
-id    payload
-12    replaced-duplicate-last
+➤ id[-5,64,0]  ¦  payload[12,120,0]  𝄀
+12  ¦  replaced-duplicate-last
 commit;
 select count(*) as total,
 sum(case when revision = 1 then 1 else 0 end) as replaced,
 sum(case when payload like 'replaced-%' then 1 else 0 end) as payload_replaced
 from replace_record;
-total    replaced    payload_replaced
-8    8    8
+➤ total[-5,64,0]  ¦  replaced[3,38,0]  ¦  payload_replaced[3,38,0]  𝄀
+8  ¦  8  ¦  8
 select * from replace_record order by id;
-id    external_key    payload    revision
-1    key-1    replaced-same-row    1
-2    key-3    replaced-split-row    1
-4    key-8    replaced-pk-only    1
-6    key-6    replaced-batch-conflict    1
-7    key-5    replaced-uk-only    1
-9    key-9    replaced-batch-insert    1
-10    key-10    replaced-insert-only    1
-12    key-11    replaced-duplicate-last    1
+➤ id[-5,64,0]  ¦  external_key[12,80,0]  ¦  payload[12,120,0]  ¦  revision[4,32,0]  𝄀
+1  ¦  key-1  ¦  replaced-same-row  ¦  1  𝄀
+2  ¦  key-3  ¦  replaced-split-row  ¦  1  𝄀
+4  ¦  key-8  ¦  replaced-pk-only  ¦  1  𝄀
+6  ¦  key-6  ¦  replaced-batch-conflict  ¦  1  𝄀
+7  ¦  key-5  ¦  replaced-uk-only  ¦  1  𝄀
+9  ¦  key-9  ¦  replaced-batch-insert  ¦  1  𝄀
+10  ¦  key-10  ¦  replaced-insert-only  ¦  1  𝄀
+12  ¦  key-11  ¦  replaced-duplicate-last  ¦  1
+create table chain (id int primary key, u int unique, v int not null, key ix(v));
+insert into chain values (9,10,90),(8,80,80);
+begin;
+replace into chain values (1,10,1),(2,10,2),(2,20,3);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+6
+select * from chain order by id;
+➤ id[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  20  ¦  3  𝄀
+8  ¦  80  ¦  80
+insert into chain values (1,10,4);
+select id from chain force index (ix) where v in (1,2,3,4,90) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+rollback;
+replace into chain values (9,11,1),(1,10,2);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+begin;
+replace into chain values (9,10,4),(1,11,5);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select count(*) from chain;
+➤ count(*)[-5,64,0]  𝄀
+3
+select * from chain order by id;
+➤ id[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  11  ¦  5  𝄀
+8  ¦  80  ¦  80  𝄀
+9  ¦  10  ¦  4
+rollback;
+replace into chain values (1,10,1),(2,10,null),(2,20,3);
+Column 'v' cannot be null
+select * from chain order by id;
+➤ id[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  ¦  2  𝄀
+8  ¦  80  ¦  80  𝄀
+9  ¦  11  ¦  1
+create table forward_keys (a int,b int,c int,unique(a),unique(b,c));
+create table reverse_keys (a int,b int,c int,unique(b,c),unique(a));
+create table src (seq int primary key,a int,b int,c int);
+insert into src values (3,2,20,1),(1,1,10,1),(2,2,10,1),(4,null,20,null),(5,null,20,null);
+replace into forward_keys select a,b,c from src order by seq;
+select count(*),sum(a),sum(b),sum(c) from forward_keys;
+➤ count(*)[-5,64,0]  ¦  sum(a)[3,32,0]  ¦  sum(b)[3,32,0]  ¦  sum(c)[3,32,0]  𝄀
+3  ¦  2  ¦  60  ¦  1
+replace into reverse_keys select a,b,c from src order by seq;
+select count(*),sum(a),sum(b),sum(c) from reverse_keys;
+➤ count(*)[-5,64,0]  ¦  sum(a)[3,32,0]  ¦  sum(b)[3,32,0]  ¦  sum(c)[3,32,0]  𝄀
+3  ¦  2  ¦  60  ¦  1
+create table one_active (a int unique, b int unique, payload int);
+insert into one_active values (99,1,5);
+begin;
+replace into one_active values (null,1,100),(null,1,200);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from one_active;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  payload[4,32,0]  𝄀
+null  ¦  1  ¦  200
+insert into one_active values (99,2,300);
+rollback;
+replace into one_active values (cast(null as signed),1,100),(cast(null as signed),1,200);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from one_active;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  payload[4,32,0]  𝄀
+null  ¦  1  ¦  200
+create table no_active (a int unique, b int, v int, key ix(b,v));
+replace into no_active(b,v) values (1,10),(1,10),(1,20);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select v,count(*) from no_active force index(ix) where b=1 group by v order by v;
+➤ v[4,32,0]  ¦  count(*)[-5,64,0]  𝄀
+10  ¦  2  𝄀
+20  ¦  1
+create table old_prefix (i int primary key,a varchar(20),unique key uk(a(2)));
+insert into old_prefix values (1,'ABC');
+replace into old_prefix values (1,null),(1,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+insert into old_prefix values (2,'ABZ');
+select * from old_prefix order by i;
+➤ i[4,32,0]  ¦  a[12,20,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  ABZ
+create table reordered (b int,seq int,a int,primary key(b,seq));
+replace into reordered select b,seq,a from src where seq in (1,4);
+select * from reordered order by seq;
+➤ b[4,32,0]  ¦  seq[4,32,0]  ¦  a[4,32,0]  𝄀
+10  ¦  1  ¦  1  𝄀
+20  ¦  4  ¦  null
+insert into reordered select b,seq,a from src where seq in (1,4) on duplicate key update a=coalesce(values(a),-1);
+select * from reordered order by seq;
+➤ b[4,32,0]  ¦  seq[4,32,0]  ¦  a[4,32,0]  𝄀
+10  ¦  1  ¦  1  𝄀
+20  ¦  4  ¦  -1
+create table routed (g int,i int,u int,primary key(g,i),unique(g,u)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into routed values (1,9,10),(4,9,10);
+replace into routed values (4,1,10),(4,2,10),(4,2,20);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+6
+insert into routed values (4,1,10);
+select * from routed order by g,i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  9  ¦  10  𝄀
+4  ¦  1  ¦  10  𝄀
+4  ¦  2  ¦  20
+replace into routed values (1,9,11),(4,3,20),(4,4,40);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+5
+select * from routed order by g,i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  9  ¦  11  𝄀
+4  ¦  1  ¦  10  𝄀
+4  ¦  3  ¦  20  𝄀
+4  ¦  4  ¦  40
+create table moving (g int,i int primary key,u int unique) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into moving values (1,1,10),(2,2,20);
+replace into moving values (3,1,20),(4,3,30);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from moving order by i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+3  ¦  1  ¦  20  𝄀
+4  ¦  3  ¦  30
+replace into moving values (1,1,null),(2,1,null),(4,4,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+5
+select * from moving order by i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+2  ¦  1  ¦  null  𝄀
+4  ¦  3  ¦  30  𝄀
+4  ¦  4  ¦  null
+create table pruned (g int,i int primary key,u int unique,v int) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into pruned values (1,1,1,9);
+replace into pruned values (7,2,1,11),(4,2,2,12);
+invalid input: Table has no partition for value from column_list
+select * from pruned;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  1  ¦  9
+create table route_guard_range (g int, i int primary key, u int unique)
+partition by range(g) (partition pa values less than (3), partition pb values less than (5));
+create table route_guard_source (seq int primary key, g int, i int, u int);
+insert into route_guard_range values (3,7,40);
+insert into route_guard_source values (1,8,9,40),(2,1,9,50);
+replace into route_guard_range select g,i,u from route_guard_source order by seq;
+invalid input: Table has no partition for value from column_list
+select * from route_guard_range order by i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+3  ¦  7  ¦  40
+select count(*) from route_guard_range where u=40;
+➤ count(*)[-5,64,0]  𝄀
+1
+create table route_guard_heap (u int unique, g int)
+partition by list(g) (partition pa values in (1,2), partition pb values in (3,4));
+insert into route_guard_heap values (40,3);
+replace into route_guard_heap values (40,8),(40,1);
+invalid input: Table has no partition for value from column_list
+select * from route_guard_heap order by u;
+➤ u[4,32,0]  ¦  g[4,32,0]  𝄀
+40  ¦  3
+create table route_guard_valid (g int, i int primary key, u int unique)
+partition by list(g) (partition pa values in (1,2), partition pb values in (3,4));
+insert into route_guard_valid values (3,7,40);
+replace into route_guard_valid values (4,8,40),(1,8,41);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from route_guard_valid order by i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  8  ¦  41
+replace into pruned values (3,1,null,11),(4,1,null,12);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from pruned where g=4;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+4  ¦  1  ¦  null  ¦  12
+insert into pruned values (1,2,1,9);
+replace into pruned values (3,2,cast(null as signed),11),(4,2,cast(null as signed),12);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from pruned where g=4 order by i;
+➤ g[4,32,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+4  ¦  1  ¦  null  ¦  12  𝄀
+4  ¦  2  ¦  null  ¦  12
+insert into pruned values (1,3,1,9);
+create table routed_heap (id int unique,g int,v int,key ix(g,v)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into routed_heap values (7,1,10);
+replace into routed_heap values (7,2,20),(7,3,30),(8,4,40);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+5
+select * from routed_heap order by id;
+➤ id[4,32,0]  ¦  g[4,32,0]  ¦  v[4,32,0]  𝄀
+7  ¦  3  ¦  30  𝄀
+8  ¦  4  ¦  40
+create table keyed_heap (g int,u int,v int,unique(g,u),key ix(v)) partition by list(g) (partition pa values in (1,2),partition pb values in (3,4));
+insert into keyed_heap values (1,1,10),(4,2,40);
+replace into keyed_heap values (1,1,11),(1,1,12),(1,null,13),(1,null,14),(4,2,42);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+8
+select * from keyed_heap where g=1 order by v;
+➤ g[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  12  𝄀
+1  ¦  null  ¦  13  𝄀
+1  ¦  null  ¦  14
+select g,v from keyed_heap force index(ix) where v>0 order by v;
+➤ g[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  12  𝄀
+1  ¦  13  𝄀
+1  ¦  14  𝄀
+4  ¦  42
+create table checked_keys (i int primary key, u int unique, constraint positive check (i>0));
+replace into checked_keys values (1,10),(2,10),(2,20);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+5
+replace into checked_keys values (-1,20),(3,20);
+constraint violation: Check constraint 'positive' is violated
+select * from checked_keys;
+➤ i[4,32,0]  ¦  u[4,32,0]  𝄀
+2  ¦  20
+create table hash_input (g bigint,i int primary key,u int unique) partition by hash(10 div g) partitions 3;
+insert into hash_input values (1,1,99);
+prepare repl from 'replace into hash_input values (?,1,10),(1,2,10),(1,2,20)';
+set @g=0;
+execute repl using @g;
+Data truncation: division by zero
+select * from hash_input;
+➤ g[-5,64,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  1  ¦  99
+set @g=1;
+execute repl using @g;
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+6
+select * from hash_input;
+➤ g[-5,64,0]  ¦  i[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  2  ¦  20
+deallocate prepare repl;
+create table family (i int primary key,u int unique,p int,unique key same_i(i),foreign key(p) references family(i));
+insert into family values (1,99,null);
+replace into family values (1,10,666),(2,10,null),(2,20,null);
+Cannot add or update a child row: a foreign key constraint fails
+select * from family;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  99  ¦  null
+insert into family values (3,99,null);
+Duplicate entry '99' for key 'u'
+replace into family values (1,10,3),(2,10,null),(3,30,null);
+Cannot add or update a child row: a foreign key constraint fails
+replace into family values (2,99,null),(3,30,1),(3,40,null);
+Cannot add or update a child row: a foreign key constraint fails
+select * from family;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  99  ¦  null
+replace into family values (3,30,3),(1,10,3),(2,10,null),(2,20,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+7
+select * from family order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+2  ¦  20  ¦  null  𝄀
+3  ¦  30  ¦  3
+create table tree_nodes (i int primary key,p int,foreign key(p) references tree_nodes(i));
+create table tree_src (seq int primary key,i int,p int);
+insert into tree_src values (1,1,9),(2,1,null);
+replace into tree_nodes select i,p from tree_src order by seq;
+Cannot add or update a child row: a foreign key constraint fails
+select count(*) from tree_nodes;
+➤ count(*)[-5,64,0]  𝄀
+0
+replace into tree_nodes values (1,null),(2,1),(2,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from tree_nodes order by i;
+➤ i[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null
+create table links (i int primary key,p int unique,foreign key(p) references links(i) on delete set null);
+insert into links values (1,null),(2,1);
+replace into links values (1,null),(3,1),(3,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+5
+select * from links order by i;
+➤ i[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null
+insert into links values (4,1);
+select * from links order by i;
+➤ i[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  1
+delete from links;
+insert into links values (1,null),(2,1);
+replace into links values (1,1);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select * from links order by i;
+➤ i[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  null
+select i from links where p=1;
+➤ i[4,32,0]  𝄀
+1
+create table relatives (i int primary key,u int unique,p int,foreign key(p) references relatives(i) on delete restrict);
+begin;
+insert into relatives values (1,10,null),(2,20,1);
+replace into relatives values (1,20,null),(3,30,null);
+Cannot delete or update a parent row: a foreign key constraint fails
+select * from relatives order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  10  ¦  null  𝄀
+2  ¦  20  ¦  1
+replace into relatives values (2,10,1),(3,30,null);
+Cannot add or update a child row: a foreign key constraint fails
+select * from relatives order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  10  ¦  null  𝄀
+2  ¦  20  ¦  1
+replace into relatives values (2,10,null),(3,30,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from relatives order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+2  ¦  10  ¦  null  𝄀
+3  ¦  30  ¦  null
+rollback;
+select count(*) from relatives;
+➤ count(*)[-5,64,0]  𝄀
+0
+create table siblings (i int primary key,u int unique,v int unique,p int,foreign key(p) references siblings(i) on delete set null);
+begin;
+insert into siblings values (1,10,100,null),(2,20,200,1);
+replace into siblings values (3,10,200,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select * from siblings order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  ¦  p[4,32,0]  𝄀
+3  ¦  10  ¦  200  ¦  null
+rollback;
+set foreign_key_checks=0;
+insert into relatives values (1,10,100);
+set foreign_key_checks=1;
+replace into relatives values (2,11,2),(100,9,null);
+select * from relatives order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  10  ¦  100  𝄀
+2  ¦  11  ¦  2  𝄀
+100  ¦  9  ¦  null
+create table branch (i int primary key,u int unique,p int,foreign key(p) references branch(i) on delete cascade);
+create table offers (seq int primary key,i int,u int,p int);
+insert into offers values (1,1,10,null),(2,2,20,1),(3,1,30,null);
+replace into branch select i,u,p from offers order by seq;
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from branch order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  30  ¦  null
+insert into branch values (2,20,1);
+replace into branch values (1,10,null),(3,40,2),(3,50,null);
+Cannot add or update a child row: a foreign key constraint fails
+select * from branch order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  30  ¦  null  𝄀
+2  ¦  20  ¦  1
+replace into branch values (1,20,null),(3,30,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select * from branch order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  20  ¦  null  𝄀
+3  ¦  30  ¦  null
+delete from branch;
+replace into branch values (2,50,3),(3,60,null);
+Cannot add or update a child row: a foreign key constraint fails
+select count(*) from branch;
+➤ count(*)[-5,64,0]  𝄀
+0
+begin;
+insert into branch values (1,60,null);
+replace into branch values (2,50,1),(3,60,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select * from branch order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+3  ¦  60  ¦  null
+rollback;
+replace into branch values (1,10,null),(2,20,1),(3,30,2);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select * from branch order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  10  ¦  null  𝄀
+2  ¦  20  ¦  1  𝄀
+3  ¦  30  ¦  2
+replace into branch values (5,60,4),(5,50,1);
+Cannot add or update a child row: a foreign key constraint fails
+replace into branch values (5,60,4),(5,50,null);
+Cannot add or update a child row: a foreign key constraint fails
+replace into branch values (5,60,1),(5,50,1);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select * from branch order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  10  ¦  null  𝄀
+2  ¦  20  ¦  1  𝄀
+3  ¦  30  ¦  2  𝄀
+5  ¦  50  ¦  1
+prepare repl from 'replace into branch values (5,60,?),(6,60,1)';
+begin;
+set @p=4;
+execute repl using @p;
+Cannot add or update a child row: a foreign key constraint fails
+select * from branch where i>=5 order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+5  ¦  50  ¦  1
+set @p=2;
+execute repl using @p;
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from branch where i>=5 order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  p[4,32,0]  𝄀
+6  ¦  60  ¦  1
+rollback;
+deallocate prepare repl;
+create table guarded (i int primary key,p int,foreign key(p) references guarded(i) on delete restrict);
+begin;
+insert into guarded values (9,null);
+replace into guarded values (1,null),(2,1),(1,null);
+Cannot delete or update a parent row: a foreign key constraint fails
+select * from guarded order by i;
+➤ i[4,32,0]  ¦  p[4,32,0]  𝄀
+9  ¦  null
+commit;
+set foreign_key_checks=0;
+replace into guarded values (1,null),(2,1),(1,null);
+set foreign_key_checks=1;
+select * from guarded order by i;
+➤ i[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  1  𝄀
+9  ¦  null
+replace into guarded values (1,null),(2,null);
+Cannot delete or update a parent row: a foreign key constraint fails
+select * from guarded order by i;
+➤ i[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  1  𝄀
+9  ¦  null
+replace into guarded values (2,null),(1,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select * from guarded order by i;
+➤ i[4,32,0]  ¦  p[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+9  ¦  null
+create table ranged (i int primary key,g int) partition by range columns(g) (partition pa values less than (2),partition pb values less than (5));
+prepare repl from 'replace into ranged values (1,?),(1,null)';
+set @g=7;
+execute repl using @g;
+invalid input: Table has no partition for value from column_list
+alter table ranged add partition (partition pc values less than (9));
+execute repl using @g;
+select * from ranged;
+➤ i[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  null
+deallocate prepare repl;
+set @saved_mode = @@sql_mode;
+set sql_mode = '';
+create table temporal_src (seq int primary key, i int, u int, d date);
+create table temporal_dst (i int primary key, u int unique, d date);
+insert into temporal_dst values (1,99,'2026-01-01');
+insert into temporal_src values (1,1,10,'0000-00-00'),(2,2,10,'2026-02-01'),(3,2,20,'2026-03-01');
+prepare repl from 'replace into temporal_dst select i,u,d from temporal_src order by seq';
+set sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE';
+replace into temporal_dst select i,u,d from temporal_src order by seq;
+truncated type date value 0000-00-00 for column value, 1
+select * from temporal_dst order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  d[91,10,0]  𝄀
+1  ¦  99  ¦  2026-01-01
+select i from temporal_dst where u=99;
+➤ i[4,32,0]  𝄀
+1
+execute repl;
+truncated type date value 0000-00-00 for column value, 1
+select * from temporal_dst order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  d[91,10,0]  𝄀
+1  ¦  99  ¦  2026-01-01
+update temporal_src set d='2026-01-01' where seq=1;
+execute repl;
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+6
+select * from temporal_dst order by i;
+➤ i[4,32,0]  ¦  u[4,32,0]  ¦  d[91,10,0]  𝄀
+2  ¦  20  ¦  2026-03-01
+deallocate prepare repl;
+set sql_mode = @saved_mode;
+create table zeros (k double primary key, u int unique);
+replace into zeros values (bit_cast(unhex('0000000000000080') as double),10),(0.0,20);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select hex(serial(k)),u from zeros order by u;
+➤ hex(serial(k))[-1,16383,0]  ¦  u[4,32,0]  𝄀
+217FFFFFFFFFFFFFFF  ¦  10  𝄀
+218000000000000000  ¦  20
+replace into zeros values (0.0,30),(bit_cast(unhex('0000000000000080') as double),40);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select hex(serial(k)),u from zeros order by u;
+➤ hex(serial(k))[-1,16383,0]  ¦  u[4,32,0]  𝄀
+218000000000000000  ¦  30  𝄀
+217FFFFFFFFFFFFFFF  ¦  40
+replace into zeros values (0.0,50),(0.0,60);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select hex(serial(k)),u from zeros order by u;
+➤ hex(serial(k))[-1,16383,0]  ¦  u[4,32,0]  𝄀
+217FFFFFFFFFFFFFFF  ¦  40  𝄀
+218000000000000000  ¦  60
+create table payloads (k float primary key, u int unique);
+insert into payloads values (bit_cast(unhex('0000c07f') as float),10),(bit_cast(unhex('0100c07f') as float),11);
+replace into payloads values (1,10),(1,20);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select hex(serial(k)),u from payloads order by u;
+➤ hex(serial(k))[-1,16383,0]  ¦  u[4,32,0]  𝄀
+20FFC00001  ¦  11  𝄀
+20BF800000  ¦  20
+insert into payloads values (2,10);
+replace into payloads values (bit_cast(unhex('0100c07f') as float),30),(bit_cast(unhex('0100c07f') as float),31);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select hex(serial(k)),u from payloads order by u;
+➤ hex(serial(k))[-1,16383,0]  ¦  u[4,32,0]  𝄀
+20C0000000  ¦  10  𝄀
+20BF800000  ¦  20  𝄀
+20FFC00001  ¦  31
+create table scalar_nan (i int primary key, u double, unique key ux(u));
+insert into scalar_nan values (1,bit_cast(unhex('000000000000f87f') as double)),(9,99);
+replace into scalar_nan values (1,10),(2,10),(2,20);
+set @idx = (select index_table_name from mo_catalog.mo_indexes where name='ux' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='scalar_nan') limit 1);
+set @probe = concat('select __mo_index_pri_col from `', @idx, '` order by 1');
+prepare check_owners from @probe;
+execute check_owners;
+➤ __mo_index_pri_col[4,32,0]  𝄀
+2  𝄀
+9
+deallocate prepare check_owners;
+create table time_refs (i int primary key,u time(0) unique,p time(6),foreign key(p) references time_refs(u));
+insert into time_refs values (1,'12:12:01.000001',null);
+replace into time_refs values (2,null,'12:12:01.000001'),(2,null,null);
+Cannot add or update a child row: a foreign key constraint fails
+select * from time_refs order by i;
+➤ i[4,32,0]  ¦  u[92,10,0]  ¦  p[92,17,0]  𝄀
+1  ¦  12:12:01  ¦  null
+select u='12:12:01.000001',u=cast('12:12:01.000001' as time(6)) from time_refs where i=1;
+➤ u = 12:12:01.000001[-6,8,0]  ¦  u = cast(12:12:01.000001 as time(6))[-6,8,0]  𝄀
+1  ¦  0
+create table nan_refs (i double primary key,p double,foreign key(p) references nan_refs(i));
+insert into nan_refs values (bit_cast(unhex('000000000000f87f') as double),null);
+replace into nan_refs values (2,bit_cast(unhex('000000000000f87f') as double)),(2,null);
+Cannot add or update a child row: a foreign key constraint fails
+select count(*) from nan_refs;
+➤ count(*)[-5,64,0]  𝄀
+1
+replace into nan_refs values (3,null),(2,bit_cast(unhex('000000000000f87f') as double));
+Cannot add or update a child row: a foreign key constraint fails
+select count(*) from nan_refs;
+➤ count(*)[-5,64,0]  𝄀
+1
+create table fk_forms (i double primary key,u int unique,p double,foreign key(p) references fk_forms(i));
+insert into fk_forms values (bit_cast(unhex('000000000000f87f') as double),17,null),(2,19,null);
+replace into fk_forms values (2,null,bit_cast(unhex('000000000000f87f') as double));
+Cannot add or update a child row: a foreign key constraint fails
+replace into fk_forms values (2,cast(null as signed),bit_cast(unhex('000000000000f87f') as double));
+Cannot add or update a child row: a foreign key constraint fails
+replace into fk_forms(i,p) select 2,i from fk_forms where u=17;
+Cannot add or update a child row: a foreign key constraint fails
+prepare repl from 'replace into fk_forms values (2,?,bit_cast(unhex(''000000000000f87f'') as double))';
+set @u = null;
+execute repl using @u;
+Cannot add or update a child row: a foreign key constraint fails
+deallocate prepare repl;
+select count(*) from fk_forms where i=2 and u=19 and p is null;
+➤ count(*)[-5,64,0]  𝄀
+1
+replace into fk_forms values (2,null,2);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+create table restrict_fk (i int primary key,u int unique,p int,foreign key(p) references restrict_fk(i) on delete restrict);
+set foreign_key_checks=0;
+insert into restrict_fk values (1,19,3);
+set foreign_key_checks=1;
+replace into restrict_fk values (3,null,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+1
+select count(*) from restrict_fk where i=1 and p=3;
+➤ count(*)[-5,64,0]  𝄀
+1
+replace into restrict_fk values (3,null,null);
+Cannot delete or update a parent row: a foreign key constraint fails
+select count(*) from restrict_fk where i=1;
+➤ count(*)[-5,64,0]  𝄀
+1
+create table cascade_fk (i int primary key,u int unique,p int,foreign key(p) references cascade_fk(i) on delete cascade);
+set foreign_key_checks=0;
+insert into cascade_fk values (1,19,3);
+set foreign_key_checks=1;
+replace into cascade_fk values (3,null,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+1
+select count(*) from cascade_fk where i=1 and p=3;
+➤ count(*)[-5,64,0]  𝄀
+1
+replace into cascade_fk values (3,null,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select count(*) from cascade_fk where i=1;
+➤ count(*)[-5,64,0]  𝄀
+0
+create table null_fk (i int primary key,u int unique,p int,foreign key(p) references null_fk(i) on delete set null);
+set foreign_key_checks=0;
+insert into null_fk values (1,19,3);
+set foreign_key_checks=1;
+replace into null_fk values (3,null,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+1
+select count(*) from null_fk where i=1 and p=3;
+➤ count(*)[-5,64,0]  𝄀
+1
+replace into null_fk values (3,null,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select count(*) from null_fk where i=1 and p is null;
+➤ count(*)[-5,64,0]  𝄀
+1
+set foreign_key_checks=0;
+insert into cascade_fk values (2,20,5);
+set foreign_key_checks=1;
+replace into cascade_fk values (5,50,null),(6,50,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select count(*) from cascade_fk where i=2;
+➤ count(*)[-5,64,0]  𝄀
+0
+create table fk_root (i int primary key,u int unique);
+create table fk_leaf (id int primary key,a int,b int,foreign key(a) references fk_root(i) on delete cascade,foreign key(b) references fk_root(i) on delete restrict);
+insert into fk_root values (1,10),(2,20);
+insert into fk_leaf values (100,1,2);
+replace into fk_root values (2,40),(1,30);
+Cannot delete or update a parent row: a foreign key constraint fails
+select count(*) from fk_leaf;
+➤ count(*)[-5,64,0]  𝄀
+1
+replace into fk_root values (1,30),(2,40);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select count(*) from fk_leaf;
+➤ count(*)[-5,64,0]  𝄀
+0
+set foreign_key_checks=0;
+insert into fk_leaf values (101,5,2);
+set foreign_key_checks=1;
+replace into fk_root values (5,50),(6,50);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+3
+select count(*) from fk_leaf;
+➤ count(*)[-5,64,0]  𝄀
+0
+create table cascade_batch (i int primary key,u int unique,p int,foreign key(p) references cascade_batch(i) on delete cascade);
+replace into cascade_batch select result,result+20,if(result=2,null,2) from generate_series(2,257,1) g order by result;
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+256
+replace into cascade_batch select result,result+20,if(result=2,null,2) from generate_series(2,257,1) g order by if(result=2,0,300-result);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+257
+select count(*) from cascade_batch where i between 3 and 257 and p=2 and u=i+20;
+➤ count(*)[-5,64,0]  𝄀
+255
+truncate table cascade_batch;
+replace into cascade_batch values (1,10,null),(2,20,1),(3,30,2),(1,20,null);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+5
+insert into cascade_batch values (2,10,1),(3,30,2);
+start transaction;
+replace into cascade_batch values (1,10,null),(2,20,1),(3,30,2);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+rollback;
+select count(*) from cascade_batch where (i=1 and u=20) or (i=2 and u=10 and p=1) or (i=3 and u=30 and p=2);
+➤ count(*)[-5,64,0]  𝄀
+3
+truncate table cascade_batch;
+replace into cascade_batch values (1,10,null),(2,20,1),(3,30,88),(1,20,null),(3,40,null);
+Cannot add or update a child row: a foreign key constraint fails
+select count(*) from cascade_batch;
+➤ count(*)[-5,64,0]  𝄀
+0
 drop database replace_conflict_lookup_27141;

@@ -38,7 +38,7 @@ func TestSnapshotMetadataNamespace(t *testing.T) {
 		{"timestamp alone does not authorize namespace", 0, 17, 17, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			compiler := NewMockCompilerContext(true, newPlanTestProcess(t))
+			compiler := newTestCompiler(t, true)
 			compiler.GetAccountIdFunc = func() (uint32, error) { return tc.caller, nil }
 			original := defines.AttachAccountId(t.Context(), tc.caller)
 			compiler.SetContext(original)

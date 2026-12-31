@@ -54,6 +54,8 @@ func (m proxyMutex) lockWithContext(ctx context.Context) error {
 }
 
 type localLockTableProxy struct {
+	idleSweeps
+
 	remote            lockTable
 	serviceID         string
 	protocolServiceID string

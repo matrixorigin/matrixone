@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -51,8 +52,7 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 		}
 		runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 			require.Same(t, fixture, cluster, "cleanup must retain the scenario's fixture owner")
-			cn, err := cluster.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, cluster, 0)
 			db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 			defer func() { assert.NoError(t, db.Close()) }()
 			if tenantOwned {
@@ -94,7 +94,7 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 					// System catalog queries can see tables owned by other accounts.
 					source = "issue31401_tenant_progress"
 					if !tenantOwned {
-						execSQLRequire(t, ctx, sys, "create account issue31401_scalar admin_name 'admin' identified by '111'")
+						testutils.RequireExec(t, ctx, sys, "create account issue31401_scalar admin_name 'admin' identified by '111'")
 						tenantOwned = true
 					}
 					db, err = sql.Open("mysql", fmt.Sprintf("issue31401_scalar#admin#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -127,24 +127,24 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 				if mode == "allocator" {
 					tableOptions = " auto_id_cache=1"
 				}
-				execSQLRequire(t, ctx, db, "create table "+source+".t("+definition+")"+tableOptions)
-				execSQLRequire(t, ctx, db, "insert into "+source+".t(id,v) values(1,10)")
+				testutils.RequireExec(t, ctx, db, "create table "+source+".t("+definition+")"+tableOptions)
+				testutils.RequireExec(t, ctx, db, "insert into "+source+".t(id,v) values(1,10)")
 				version := 0
 				if mode == "late_fk" {
 					version = queryIssue277xxInt(t, ctx, db, "select rel_version from mo_catalog.mo_tables where reldatabase=? and relname='t'", source)
 				}
 				if mode == "initial_fk" {
-					execSQLRequire(t, ctx, db, "create table "+source+".child(pid int,foreign key(pid) references "+source+".t(id))")
+					testutils.RequireExec(t, ctx, db, "create table "+source+".child(pid int,foreign key(pid) references "+source+".t(id))")
 				}
 				protect := func() {
 					if mode == "late_fk" {
-						execSQLRequire(t, ctx, db, "create table "+source+".child(pid int,foreign key(pid) references "+source+".t(id))")
+						testutils.RequireExec(t, ctx, db, "create table "+source+".child(pid int,foreign key(pid) references "+source+".t(id))")
 					} else if strings.Contains(mode, "pitr") {
-						execSQLRequire(t, ctx, db, "create pitr issue31401_protect for table "+source+" t range 1 'h'")
+						testutils.RequireExec(t, ctx, db, "create pitr issue31401_protect for table "+source+" t range 1 'h'")
 					} else if mode == "late_branch" {
-						execSQLRequire(t, ctx, db, "data branch create table "+source+".branch from "+source+".t")
+						testutils.RequireExec(t, ctx, db, "data branch create table "+source+".branch from "+source+".t")
 					} else {
-						execSQLRequire(t, ctx, db, "create snapshot issue31401_protect for table "+source+" t")
+						testutils.RequireExec(t, ctx, db, "create snapshot issue31401_protect for table "+source+" t")
 					}
 				}
 				if strings.Contains(mode, "snapshot") || mode == "upgrade_conflict" || strings.Contains(mode, "pitr") {
@@ -160,12 +160,12 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 					protect()
 				}
 				if initializePeer {
-					execSQLRequire(t, ctx, sys, "create table "+peer+".t(id int)")
+					testutils.RequireExec(t, ctx, sys, "create table "+peer+".t(id int)")
 				} else {
 					// Each successful mode has joined its peer TRUNCATE.
 					require.Zero(t, queryIssue277xxInt(t, ctx, sys, "select count(*) from "+peer+".t"))
 				}
-				execSQLRequire(t, ctx, sys, "insert into "+peer+".t values(1)")
+				testutils.RequireExec(t, ctx, sys, "insert into "+peer+".t values(1)")
 				var registryID uint64
 				require.NoError(t, sys.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_feature_registry'").Scan(&registryID))
 				conn, e := sys.Conn(ctx)
@@ -179,8 +179,7 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 				alterSQL := "alter table " + source + ".t add column d int default 7"
 				var preparedAlter *sql.Stmt
 				if mode == "prepared" {
-					statement, prepareErr := db.PrepareContext(ctx, alterSQL)
-					require.NoError(t, prepareErr)
+					statement := testutils.RequirePrepare(t, ctx, db, alterSQL)
 					defer statement.Close()
 					preparedAlter = statement
 				}
@@ -257,12 +256,11 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 						"incoming FK changes the source definition, so this is a terminal definition race")
 				}
 				if mode == "upgrade_conflict" {
-					_, e = conn.ExecContext(ctx, "begin")
-					require.NoError(t, e)
+					testutils.RequireExec(t, ctx, conn, "begin")
 					_, e = conn.ExecContext(ctx, "drop table "+peer+".t")
 					require.NoError(t, e)
 				}
-				execSQLRequire(t, ctx, db, "insert into "+source+".t(id,v) values(2,20)")
+				testutils.RequireExec(t, ctx, db, "insert into "+source+".t(id,v) values(2,20)")
 				var defaults [3]string
 				if mode == "defaults" {
 					require.NoError(t, db.QueryRowContext(ctx, "select body,created,changed from "+source+".t where id=1").Scan(&defaults[0], &defaults[1], &defaults[2]))
@@ -290,9 +288,8 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 						_, invalid := db.ExecContext(ctx, "insert into "+source+".child values(999)")
 						requireIssue277xxForeignKeyError(t, invalid)
 					}
-					_, e = conn.ExecContext(ctx, "rollback")
-					require.NoError(t, e)
-					execSQLRequire(t, ctx, sys, "truncate table "+peer+".t")
+					testutils.RequireExec(t, ctx, conn, "rollback")
+					testutils.RequireExec(t, ctx, sys, "truncate table "+peer+".t")
 					return
 				}
 				wait(rebuilding)
@@ -354,7 +351,7 @@ func TestIssue31401ScalarRefreshProgress(t *testing.T) {
 					requireIssue277xxForeignKeyError(t, invalid)
 				}
 				if mode == "allocator" {
-					execSQLRequire(t, ctx, db, "insert into "+source+".t(v) values(30)")
+					testutils.RequireExec(t, ctx, db, "insert into "+source+".t(v) values(30)")
 					require.Equal(t, [][3]int{{3, 30, 7}}, issue31401Rows(t, ctx, db, "select id,v,d from "+source+".t where v=30"))
 				}
 				require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname like 't_copy_%'", source))
@@ -390,8 +387,7 @@ func cleanupIssue31401SQL(t *testing.T, exec func(context.Context, string, ...an
 
 func TestIssue31401ScalarRetainedLocksFastFail(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		for _, mode := range []string{"component", "name"} {
@@ -406,14 +402,12 @@ func TestIssue31401ScalarRetainedLocksFastFail(t *testing.T) {
 					execSQLMaybe(t, clean, db, "drop database if exists "+database)
 				}()
 				for _, table := range []string{"a", "b"} {
-					execSQLRequire(t, ctx, db, "create table "+database+"."+table+"(id int primary key,v int)")
-					execSQLRequire(t, ctx, db, "insert into "+database+"."+table+" values(1,10)")
+					testutils.RequireExec(t, ctx, db, "create table "+database+"."+table+"(id int primary key,v int)")
+					testutils.RequireExec(t, ctx, db, "insert into "+database+"."+table+" values(1,10)")
 				}
-				a, err := db.Conn(ctx)
-				require.NoError(t, err)
+				a := testutils.RequireConn(t, ctx, db)
 				defer a.Close()
-				b, err := db.Conn(ctx)
-				require.NoError(t, err)
+				b := testutils.RequireConn(t, ctx, db)
 				defer b.Close()
 				defer func() { _, _ = a.ExecContext(context.Background(), "rollback") }()
 				defer func() { _, _ = b.ExecContext(context.Background(), "rollback") }()
@@ -423,7 +417,7 @@ func TestIssue31401ScalarRetainedLocksFastFail(t *testing.T) {
 				var aTable, componentTable uint64
 				require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='a'", database).Scan(&aTable))
 				require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_branch_metadata'").Scan(&componentTable))
-				_, err = a.ExecContext(ctx, "begin")
+				_, err := a.ExecContext(ctx, "begin")
 				require.NoError(t, err)
 				_, err = a.ExecContext(ctx, "update "+database+".a set v=11 where id=1")
 				require.NoError(t, err)

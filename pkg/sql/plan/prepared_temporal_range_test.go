@@ -43,20 +43,16 @@ func TestPreparedCompositeTemporalRangeDoesNotUseNumericPrefix(t *testing.T) {
 
 			columnType := temporalType.ToType()
 			column := GetColExpr(makePlan2Type(&columnType), 0, 0)
-			originalRange, err := BindFuncExprImplByPlanExpr(ctx, "in_range", []*planpb.Expr{
+			originalRange := mustBindFunction(t, ctx, "in_range", []*planpb.Expr{
 				column, castParam(0), castParam(1), MakePlan2Uint8ConstExprWithType(0),
 			})
-			require.NoError(t, err)
 
-			lower, err := BindFuncExprImplByPlanExpr(ctx, "serial", []*planpb.Expr{castParam(0)})
-			require.NoError(t, err)
-			upper, err := BindFuncExprImplByPlanExpr(ctx, "serial", []*planpb.Expr{castParam(1)})
-			require.NoError(t, err)
-			serializedRange, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in_range", []*planpb.Expr{
+			lower := mustBindFunction(t, ctx, "serial", []*planpb.Expr{castParam(0)})
+			upper := mustBindFunction(t, ctx, "serial", []*planpb.Expr{castParam(1)})
+			serializedRange := mustBindFunction(t, ctx, "prefix_in_range", []*planpb.Expr{
 				GetColExpr(planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}, 0, 1),
 				lower, upper, MakePlan2Uint8ConstExprWithType(0),
 			})
-			require.NoError(t, err)
 
 			prepared := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 				StmtType: planpb.Query_SELECT,
@@ -120,13 +116,11 @@ func TestPreparedCompositeNumericRangeStillUsesNumericPrefix(t *testing.T) {
 	target := types.New(types.T_decimal64, 10, 2)
 	cast, err := makePlan2CastExpr(ctx, param, makePlan2Type(&target))
 	require.NoError(t, err)
-	serialized, err := BindFuncExprImplByPlanExpr(ctx, "serial", []*planpb.Expr{cast})
-	require.NoError(t, err)
-	prefix, err := BindFuncExprImplByPlanExpr(ctx, "prefix_eq", []*planpb.Expr{
+	serialized := mustBindFunction(t, ctx, "serial", []*planpb.Expr{cast})
+	prefix := mustBindFunction(t, ctx, "prefix_eq", []*planpb.Expr{
 		GetColExpr(planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}, 0, 0),
 		serialized,
 	})
-	require.NoError(t, err)
 	prepared := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
 		StmtType: planpb.Query_SELECT,
 		Steps:    []int32{0},

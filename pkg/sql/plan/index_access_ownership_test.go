@@ -69,8 +69,7 @@ func TestCandidateProofSurvivesFilterRewrites(t *testing.T) {
 		require.True(t, kept[0].CandidateFilter, "a static proved hint survives statistics recomputation")
 	}
 
-	constant, err := BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*pb.Expr{MakePlan2Int64ConstExprWithType(1), MakePlan2Int64ConstExprWithType(1)})
-	require.NoError(t, err)
+	constant := mustBindFunction(t, proc.Ctx, "=", []*pb.Expr{MakePlan2Int64ConstExprWithType(1), MakePlan2Int64ConstExprWithType(1)})
 	constant.CandidateFilter = true
 	node := &pb.Node{BlockFilterList: []*pb.Expr{constant}}
 	rule.NewConstantFold(false).Apply(node, nil, proc)

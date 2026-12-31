@@ -420,6 +420,7 @@ func TestClientConnProtocolMemoryCancellationWinsConnectHandoff(t *testing.T) {
 	conn, err := client.BuildConnWithServer(transferCtx, transferSource{addr: "old-backend"})
 	require.Nil(t, conn)
 	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, isClientNotified(err), "transfer did not write a login response")
 	require.Zero(t, limiter.used.Load(), "canceled handoff must release global headroom")
 	_ = remote.SetWriteDeadline(time.Now().Add(time.Second))
 	_, err = remote.Write([]byte{1})

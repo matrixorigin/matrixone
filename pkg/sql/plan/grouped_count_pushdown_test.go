@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -33,7 +32,7 @@ import (
 func groupedCountContext(t *testing.T) *fixedStatsCompilerContext {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	for name, table := range map[string]struct {
 		rows float64
@@ -59,11 +58,7 @@ func groupedCountContext(t *testing.T) *fixedStatsCompilerContext {
 func buildGroupedCountPlan(t *testing.T, sql string) *plan.Query {
 	t.Helper()
 	ctx := groupedCountContext(t)
-	stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, ctx.GetContext(), ctx, sql)
 	return p.GetQuery()
 }
 
@@ -290,8 +285,7 @@ func TestGroupedCountMergeAndAdmission(t *testing.T) {
 	fact, dim := b.qry.Nodes[join.Children[0]], b.qry.Nodes[join.Children[1]]
 	tags := map[int32]bool{fact.BindingTags[0]: true}
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		m, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-		require.NoError(t, err)
+		m := mustBindFunction(t, b.GetContext(), name, args)
 		return m
 	}
 	star := bind("starcount", makePlan2Int64ConstExprWithType(1))
@@ -364,8 +358,7 @@ func TestGroupedCountWithGuardedSumKeepsJoin(t *testing.T) {
 	b.syntheticNDVCols = map[[2]int32]struct{}{{c.RelPos, c.ColPos}: {}}
 	key.Ndv = 5
 	bind := func(s string, args ...*plan.Expr) *plan.Expr {
-		x, err := BindFuncExprImplByPlanExpr(b.GetContext(), s, args)
-		require.NoError(t, err)
+		x := mustBindFunction(t, b.GetContext(), s, args)
 		return x
 	}
 	val, label := agg.AggList[0].GetF().Args[0], agg.GroupBy[0]
@@ -389,8 +382,7 @@ func TestGroupedCountKeyLookup(t *testing.T) {
 	fk, pk := join.OnList[0].GetF().Args[0], join.OnList[0].GetF().Args[1]
 	b.syntheticNDVCols = map[[2]int32]struct{}{{fact.BindingTags[0], 0}: {}}
 	fk.Ndv = 5
-	star, err := BindFuncExprImplByPlanExpr(b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
-	require.NoError(t, err)
+	star := mustBindFunction(t, b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
 	agg.AggList = []*plan.Expr{star}
 	agg.GroupBy[0] = DeepCopyExpr(pk)
 	b.qry.Nodes[root].ProjectList[0].Typ = pk.Typ
@@ -552,8 +544,7 @@ func TestGroupedLegacyGroups(t *testing.T) {
 	b, _ := groupedSumTestBuilder(t)
 	fact := b.qry.Nodes[0]
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		m, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-		require.NoError(t, err)
+		m := mustBindFunction(t, b.GetContext(), name, args)
 		return m
 	}
 	value := GetColExpr(fact.TableDef.Cols[1].Typ, fact.BindingTags[0], 1)
@@ -612,9 +603,8 @@ func TestGroupedCountLegacyRule(t *testing.T) {
 			fact, dim, join, agg := b.qry.Nodes[0], b.qry.Nodes[1], b.qry.Nodes[2], b.qry.Nodes[3]
 			dim.FilterList = []*plan.Expr{makePlan2BoolConstExprWithType(true)}
 			if tc.measure == "starcount" {
-				star, err := BindFuncExprImplByPlanExpr(b.GetContext(), "starcount",
+				star := mustBindFunction(t, b.GetContext(), "starcount",
 					[]*plan.Expr{makePlan2Int64ConstExprWithType(1)})
-				require.NoError(t, err)
 				agg.AggList = []*plan.Expr{star}
 				b.qry.Nodes[root].ProjectList[1].Typ = star.Typ
 			}

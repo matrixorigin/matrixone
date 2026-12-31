@@ -46,14 +46,12 @@ func TestCreateTableMultiplePrimaryKeyWireError(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 
 		const schema = "multiple_pk_wire"
-		execSQLRequire(t, ctx, db, "create database "+schema)
+		testutils.RequireExec(t, ctx, db, "create database "+schema)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 		for _, tc := range []struct{ name, columns string }{
 			{"column_column", "a int primary key, b int primary key"},
@@ -67,7 +65,7 @@ func TestCreateTableMultiplePrimaryKeyWireError(t *testing.T) {
 				require.Equal(t, "42000", string(serverErr.SQLState[:]))
 			})
 		}
-		execSQLRequire(t, ctx, db, "create table "+schema+".composite (a int, b int, primary key (a,b))")
+		testutils.RequireExec(t, ctx, db, "create table "+schema+".composite (a int, b int, primary key (a,b))")
 	})
 }
 
@@ -75,21 +73,19 @@ func TestDropGeneratedColumnDependencyWireError(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 
 		const table = "generated_drop_wire.invoice"
-		execSQLRequire(t, ctx, db, "create database generated_drop_wire")
+		testutils.RequireExec(t, ctx, db, "create database generated_drop_wire")
 		defer cleanupSQLIntegration(t, cn, "drop database if exists generated_drop_wire")
-		execSQLRequire(t, ctx, db, "create table "+table+" (id int primary key, amount int)")
-		execSQLRequire(t, ctx, db, "insert into "+table+" values (1,4)")
-		execSQLRequire(t, ctx, db, "alter table "+table+" add doubled int generated always as (amount*2) virtual")
-		execSQLRequire(t, ctx, db, "alter table "+table+" add bill int generated always as (doubled+1) stored, add index by_bill(bill)")
+		testutils.RequireExec(t, ctx, db, "create table "+table+" (id int primary key, amount int)")
+		testutils.RequireExec(t, ctx, db, "insert into "+table+" values (1,4)")
+		testutils.RequireExec(t, ctx, db, "alter table "+table+" add doubled int generated always as (amount*2) virtual")
+		testutils.RequireExec(t, ctx, db, "alter table "+table+" add bill int generated always as (doubled+1) stored, add index by_bill(bill)")
 
-		_, err = db.ExecContext(ctx, "alter table "+table+" drop column doubled")
+		_, err := db.ExecContext(ctx, "alter table "+table+" drop column doubled")
 		var serverErr *mysql.MySQLError
 		require.ErrorAs(t, err, &serverErr)
 		require.Equal(t, uint16(3108), serverErr.Number)
@@ -98,10 +94,10 @@ func TestDropGeneratedColumnDependencyWireError(t *testing.T) {
 		var amount, doubled, bill int
 		require.NoError(t, db.QueryRowContext(ctx, "select amount,doubled,bill from "+table+" where id=1").Scan(&amount, &doubled, &bill))
 		require.Equal(t, []int{4, 8, 9}, []int{amount, doubled, bill})
-		execSQLRequire(t, ctx, db, "alter table "+table+" drop column bill")
+		testutils.RequireExec(t, ctx, db, "alter table "+table+" drop column bill")
 
 		// A hidden functional-index key is not a user-defined generated column.
-		execSQLRequire(t, ctx, db, "create table generated_drop_wire.names (id int primary key, name varchar(40), index ix((lower(name))))")
+		testutils.RequireExec(t, ctx, db, "create table generated_drop_wire.names (id int primary key, name varchar(40), index ix((lower(name))))")
 		_, err = db.ExecContext(ctx, "alter table generated_drop_wire.names drop column name")
 		require.ErrorAs(t, err, &serverErr)
 		require.ErrorContains(t, err, "depends on it")
@@ -115,8 +111,7 @@ func TestCreateAndDropPitr(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*120)
 			defer cancel()
 
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn1 := testutils.RequireCN(t, c, 0)
 
 			exec := testutils.GetSQLExecutor(cn1)
 
@@ -160,8 +155,7 @@ func TestPitrCases(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*120)
 			defer cancel()
 
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn1 := testutils.RequireCN(t, c, 0)
 
 			exec := testutils.GetSQLExecutor(cn1)
 
@@ -282,8 +276,7 @@ func TestCDCNoPrimaryKeyRejected(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		exec := testutils.GetSQLExecutor(cn)
 		db := testutils.GetDatabaseName(t)
 		defer cleanupSQLIntegration(t, cn,
@@ -382,8 +375,7 @@ func TestCDCCases(t *testing.T) {
 				cancelWait()
 			}
 
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn1 := testutils.RequireCN(t, c, 0)
 
 			exec := testutils.GetSQLExecutor(cn1)
 
@@ -467,7 +459,7 @@ func TestCDCCases(t *testing.T) {
 
 			// Database PITR cannot cover an account-wide source.
 			createAccountCDC := "create cdc " + cdcTaskAcc + " '" + conn + "' 'matrixone' '" + conn + "' '*.*' {'Level'='account'} internal"
-			_, err = exec.Exec(ctx, createAccountCDC, executor.Options{}.WithDatabase(db))
+			_, err := exec.Exec(ctx, createAccountCDC, executor.Options{}.WithDatabase(db))
 			require.ErrorContains(t, err, "PITR config of *.* insufficient (<2h)")
 			verifyTaskPresent(cdcTaskAcc, false)
 
@@ -658,8 +650,7 @@ func TestCDCNoFullPublicLifecycle(t *testing.T) {
 			})
 			defer restoreAdmission()
 
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 			exec := testutils.GetSQLExecutor(cn)
 			// Catalog CDC matching compares the persisted database identifier in
 			// the scanner query. Keep this integration fixture lowercase so the
@@ -852,6 +843,7 @@ func TestCDCNoFullPublicLifecycle(t *testing.T) {
 			// The restart oracle concerns the durable watermark, not the length
 			// of the daemon lease. Capture the old claim so expiry setup cannot
 			// invalidate a replacement that has already claimed the task.
+			var err error
 			res, err = exec.Exec(ctx,
 				"select task_id, cast(last_run as varchar) from mo_task.sys_daemon_task where task_metadata_id = (select cast(task_id as varchar) from mo_catalog.mo_cdc_task where task_name='"+taskName+"')",
 				executor.Options{})
@@ -954,8 +946,7 @@ func TestCDCFractionalBoundaryPublicPersistence(t *testing.T) {
 				cancelWait()
 			}
 
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 			exec := testutils.GetSQLExecutor(cn)
 
 			// Catalog CDC matching compares the persisted database identifier;
@@ -1005,10 +996,9 @@ func TestCDCFractionalBoundaryPublicPersistence(t *testing.T) {
 
 			// Frontend path: a real MySQL client connection without 'internal'
 			// is routed by StmtKind to handleCreateCdc (frontend ValidateAndFill).
-			clientDB, err := sql.Open("mysql", "dump:111@tcp(127.0.0.1:"+port+")/")
-			require.NoError(t, err)
+			clientDB := testutils.OpenMySQL(t, "dump:111@tcp(127.0.0.1:"+port+")/")
 			defer clientDB.Close()
-			_, err = clientDB.ExecContext(ctx, "create cdc "+clientTask+" "+createStmt)
+			_, err := clientDB.ExecContext(ctx, "create cdc "+clientTask+" "+createStmt)
 			require.NoError(t, err, "frontend-path CREATE CDC")
 
 			// CREATE CDC persists the catalog row inside AddCDCTask before it
@@ -1080,8 +1070,7 @@ func TestCDCNoFullPublicTakeoverLifecycle(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 			defer cancel()
 
-			cnA, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cnA := testutils.RequireCN(t, c, 0)
 			// Admission barriers below belong to synchronous catalog scans. Keep
 			// periodic callbacks from claiming them before the corresponding scan.
 			cdc.ResetTableDetectorForTest(cnA.ServiceID(), time.Hour)
@@ -1359,8 +1348,7 @@ func TestCDCNoFullPublicTakeoverLifecycle(t *testing.T) {
 			// the first generation deterministic while still using a real second
 			// task runner for takeover.
 			require.NoError(t, c.StartNewCNService(1))
-			cnB, err := c.GetCNService(1)
-			require.NoError(t, err)
+			cnB := testutils.RequireCN(t, c, 1)
 			// B is driven by its periodic scanner; A and C use explicit scans.
 			cdc.ResetTableDetectorForTest(cnB.ServiceID(), 100*time.Millisecond)
 			if w, ok := any(c).(interface {
@@ -1507,8 +1495,7 @@ func TestCDCNoFullPublicTakeoverLifecycle(t *testing.T) {
 			// reader, proves recovery from B's post-takeover checkpoint.
 			phase.Store(4)
 			require.NoError(t, c.StartNewCNService(1))
-			cnC, err := c.GetCNService(2)
-			require.NoError(t, err)
+			cnC := testutils.RequireCN(t, c, 2)
 			cdc.ResetTableDetectorForTest(cnC.ServiceID(), time.Hour)
 			if w, ok := any(c).(interface {
 				WaitCNStoreTaskServiceCreatedIndexed(ctx context.Context, index int)
@@ -1612,15 +1599,13 @@ func TestAlterRoleCases(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*120)
 			defer cancel()
 
-			cn0, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn0 := testutils.RequireCN(t, c, 0)
 
 			dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/",
 				cn0.GetServiceConfig().CN.Frontend.Port,
 			)
 
-			db, err := sql.Open("mysql", dsn)
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, dsn)
 			defer db.Close()
 
 			mustExec := func(sql string) {
@@ -1767,7 +1752,7 @@ func TestAlterRoleCases(t *testing.T) {
 			// Verify grant exists before rename
 			var cntBefore int
 			queryBefore := "select count(*) from mo_catalog.mo_user_grant ug join mo_catalog.mo_role r on ug.role_id = r.role_id where r.role_name = '" + role16 + "' and ug.user_id = (select user_id from mo_catalog.mo_user where user_name = '" + dumpUser + "')"
-			err = db.QueryRowContext(ctx, queryBefore).Scan(&cntBefore)
+			err := db.QueryRowContext(ctx, queryBefore).Scan(&cntBefore)
 			require.NoError(t, err)
 			require.Equal(t, 1, cntBefore, "grant should exist before rename")
 			// Rename the role

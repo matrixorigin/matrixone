@@ -16,7 +16,6 @@ package function
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"math"
 	"runtime"
@@ -45,14 +44,6 @@ func (ov *overload) testEval(t testing.TB) executeLogicOfOverload {
 		t.Cleanup(func() { require.NoError(t, reset()) })
 	}
 	return eval
-}
-
-// newMemoryFunctionTestProcess binds memory-backed dependencies to the test lifetime.
-func newMemoryFunctionTestProcess(t testing.TB) *process.Process {
-	t.Helper()
-	fs := testutil.NewFS(nil)
-	t.Cleanup(func() { fs.Close(context.Background()) })
-	return testutil.NewProcess(t, testutil.WithFileService(fs))
 }
 
 // geometryComparisonWKT normalizes a geometry payload (WKB or legacy WKT/EWKT
@@ -965,7 +956,7 @@ func TestFunctionTestCaseOwnership(t *testing.T) {
 }
 
 func TestFunctionResultMetadataContract(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	t.Run("float32 array values", func(t *testing.T) {
 		for _, tc := range []struct {

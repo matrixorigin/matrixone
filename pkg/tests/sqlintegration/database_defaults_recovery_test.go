@@ -34,17 +34,14 @@ func TestDatabaseDefaultsFailureAndRecovery(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		const schema = "c03_recovery"
 		defer cleanupSQLIntegration(t, cn, "drop snapshot if exists c03_recovery_snapshot", "drop pitr if exists c03_recovery_pitr", "drop database if exists "+schema)
 		exec := func(t *testing.T, ctx context.Context, connection *sql.DB, statement string) {
 			t.Helper()
-			_, err := connection.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, connection, statement)
 		}
 		column := func(t *testing.T, ctx context.Context, connection *sql.DB, table, want string) {
 			t.Helper()
@@ -179,8 +176,7 @@ func TestDatabaseDefaultsFailureAndRecovery(t *testing.T) {
 			exec(t, ctx, db, "create account c03_restore_target admin_name 'root' identified by '111'")
 			open := func(name string) *sql.DB {
 				t.Helper()
-				connection, err := sql.Open("mysql", fmt.Sprintf("%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", name, cn.GetServiceConfig().CN.Frontend.Port))
-				require.NoError(t, err)
+				connection := testutils.OpenMySQL(t, fmt.Sprintf("%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", name, cn.GetServiceConfig().CN.Frontend.Port))
 				return connection
 			}
 			source := open("c03_restore_source")
@@ -221,11 +217,9 @@ func TestDatabaseDefaultsFailureAndRecovery(t *testing.T) {
 			require.Equal(t, "utf8mb4_bin", restored)
 			exec(t, ctx, db, "create table "+schema+".cluster_inherited(v varchar(8))")
 			column(t, ctx, db, "cluster_inherited", "utf8mb4_bin")
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
-			_, err = conn.ExecContext(ctx, "use "+schema)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "use "+schema)
 			require.NoError(t, conn.QueryRowContext(ctx, "select @@collation_database").Scan(&restored))
 			require.Equal(t, "utf8mb4_bin", restored)
 		}) {

@@ -23,7 +23,7 @@ import (
 )
 
 func TestTimeWindowBooleanResultKinds(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name, projection, suffix string
 		widths                   []int
@@ -40,9 +40,8 @@ func TestTimeWindowBooleanResultKinds(t *testing.T) {
 		{"fill next", "max(role_id>0),with_grant_option", " fill(next)", []int{8, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, "select "+tc.projection+
+			p := mustPlan(t, mock, "select "+tc.projection+
 				" from mo_catalog.mo_role_privs group by with_grant_option interval(granted_time,1,minute)"+tc.suffix)
-			require.NoError(t, err)
 			var window *pb.Node
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == pb.Node_TIME_WINDOW {

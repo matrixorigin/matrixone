@@ -150,7 +150,7 @@ func TestShowCreateTableCommentBackslashStoredByteRoundTrip(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			if tc.sqlMode != "" {
 				mock.ctxt.SetSqlModeOverride(tc.sqlMode)
 			}
@@ -192,7 +192,7 @@ func TestShowCreateTableCommentBackslashStoredByteRoundTrip(t *testing.T) {
 // TestShowCreateTableCommentIsNotMutated guards the renderer against mutating
 // the TableDef it renders, the same contract index comments already pin.
 func TestShowCreateTableCommentIsNotMutated(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	def, showSQL := buildAndShow(t, mock, "", `CREATE TABLE comment_mutation_src (
 		a INT COMMENT 'C:\\dir\\new it''s',
 		b INT
@@ -206,7 +206,7 @@ func TestShowCreateTableCommentIsNotMutated(t *testing.T) {
 // The rendered DDL must survive transport encoding as a single parseable
 // literal, including the escaped comments.
 func TestShowCreateTableCommentTransport(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, showSQL := buildAndShow(t, mock, "", `CREATE TABLE comment_transport_src (
 		a INT COMMENT 'C:\\dir\\new',
 		b INT

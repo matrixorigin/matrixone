@@ -122,6 +122,20 @@ func TestReleaseAndPeerRegistries(t *testing.T) {
 			}
 		})
 	}
+	t.Run("only a direct result forwarding call is transparent", func(t *testing.T) {
+		resolver := func(result, expr string) string {
+			t.Helper()
+			body := "package function\nfunc result(input []T) T {return " + result + "}\n"
+			require.NoError(t, os.WriteFile(filepath.Join(registryPath, "factory.go"), []byte(body), 0644))
+			return snapshot(ids, zero+one, overloads("{overloadId:0, args:[]T{varchar}, retType:"+expr+"},"))
+		}
+		wrapped := resolver("input[0]", "func(args []T) T {return result(args)}")
+		direct := resolver("input[0]", "result")
+		require.NoError(t, run([]string{"-base", wrapped, wrapped, direct}))
+		require.ErrorContains(t, run([]string{"-base", wrapped, wrapped, resolver("number", "result")}), "OLD (17) overload 0")
+		changed := resolver("input[0]", "func(args []T) T {return result(args[1:])}")
+		require.ErrorContains(t, run([]string{"-base", direct, direct, changed}), "OLD (17) overload 0")
+	})
 	t.Run("transparent scalar constructor", func(t *testing.T) {
 		literal := snapshot(ids, zero+one, "[]overload{"+zero+"}")
 		compact := func(id int, arg, result string) string {

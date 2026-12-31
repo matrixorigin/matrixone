@@ -219,6 +219,10 @@ type viewColumnInference struct {
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs
 }
 
+// Restore checks temporary sources like CREATE, but must retain the stored
+// projection order when expanding stars.
+type restoredUsingOrderKey struct{}
+
 func inferViewColumns(
 	ctx CompilerContext,
 	stmt *tree.Select,
@@ -255,6 +259,8 @@ func inferViewColumns(
 			// Description and regeneration resolve names in the stored view.
 			// Authoring, including restore-owned CREATE, checks temporary sources.
 			binding = defines.WithPersistentViewBinding(binding)
+		} else if hasStoredDefinition {
+			binding = context.WithValue(binding, restoredUsingOrderKey{}, true)
 		}
 		ctx.SetContext(binding)
 		defer ctx.SetContext(previous)
@@ -453,11 +459,15 @@ func genViewTableDef(
 	}
 	persistedCreateSQL := rootSQL
 	definitionStmt := cloneTreeSelect(stmt)
-	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists, parserSQLMode); stableSelect != nil {
-		// Keep the bound, expanded SELECT for the parser-derived definition even
-		// when rootSQL contains additional statements and cannot be rewritten as a
-		// single CREATE VIEW statement. The legacy Stmt field still retains the
-		// original request for compatibility and first-statement parsing.
+	target := &tree.CreateView{
+		Name: tree.NewTableName(tree.Identifier(viewName), tree.ObjectNamePrefix{
+			SchemaName: tree.Identifier(viewDatabase), ExplicitSchema: viewDatabase != "",
+		}, nil),
+		ColNames:    colNames,
+		CheckOption: checkOption,
+	}
+	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists, parserSQLMode, target); stableSelect != nil {
+		// Keep the bound SELECT for metadata even if the SQL cannot be rewritten.
 		definitionStmt = stableSelect
 		if rewritten {
 			viewSql = stableViewSQL
@@ -540,7 +550,7 @@ func stableViewSQLWithExpandedStars(
 	viewSql string,
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs,
 ) (string, bool) {
-	stableSQL, _, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, expandedSelectLists, viewDefinitionSQLMode(ctx))
+	stableSQL, _, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, expandedSelectLists, viewDefinitionSQLMode(ctx), nil)
 	return stableSQL, rewritten
 }
 
@@ -550,6 +560,7 @@ func stableViewSQLWithExpandedStarsAndSelect(
 	viewSql string,
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs,
 	parserSQLMode string,
+	target *tree.CreateView,
 ) (string, *tree.Select, bool) {
 	// SAMPLE(*) expands to a sampling operator during binding. The rewriter
 	// leaves that query block intact while still stabilizing ordinary stars in
@@ -572,22 +583,45 @@ func stableViewSQLWithExpandedStarsAndSelect(
 			statement.Free()
 		}
 	}()
-	if len(stmts) != 1 {
+	if len(stmts) == 0 {
 		return viewSql, stableSelect, false
+	}
+	// Rebinding parses the first statement. Freeze its star before positional
+	// aliases are applied, retaining subsequent statements byte for byte.
+	var suffix string
+	if len(stmts) > 1 {
+		// The first statement may belong to another view. Persist just
+		// the current definition using its own aliases and bound SELECT.
+		for _, stmt := range stmts[1:] {
+			switch stmt.(type) {
+			case *tree.CreateView, *tree.AlterView:
+				if target == nil {
+					return viewSql, stableSelect, false
+				}
+				stable := *target
+				stable.AsSource = stableSelect
+				return formatStableViewSQL(&stable, parserSQLMode), stableSelect, true
+			}
+		}
+		fragments, err := mysql.SplitSqlByStatementFragmentsWithSQLMode(ctx.GetContext(), viewSql, ctx.GetLowerCaseTableNames(), parserSQLMode)
+		if err != nil || len(fragments) == 0 || fragments[0].SQL != viewSql[fragments[0].Start:fragments[0].End] {
+			return viewSql, stableSelect, false
+		}
+		suffix = viewSql[fragments[0].End:]
 	}
 
 	switch viewStmt := stmts[0].(type) {
 	case *tree.CreateView:
 		stableStmt := *viewStmt
 		stableStmt.AsSource = stableSelect
-		return formatStableViewSQL(&stableStmt, parserSQLMode), stableSelect, true
+		return formatStableViewSQL(&stableStmt, parserSQLMode) + suffix, stableSelect, true
 	case *tree.AlterView:
 		stableStmt := &tree.CreateView{
 			Name:     viewStmt.Name,
 			ColNames: viewStmt.ColNames,
 			AsSource: stableSelect,
 		}
-		return formatStableViewSQL(stableStmt, parserSQLMode), stableSelect, true
+		return formatStableViewSQL(stableStmt, parserSQLMode) + suffix, stableSelect, true
 	default:
 		return viewSql, nil, false
 	}
@@ -2107,6 +2141,9 @@ func buildCTASDefaultFromOrigin(
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), defaultExpr); err != nil {
 		return nil, err
 	}
+	if err = rejectJSONSearchInPersistedExpr(ctx.GetContext(), defaultExpr); err != nil {
+		return nil, err
+	}
 	if exprHasLocalColumnRef(defaultExpr) {
 		if err := requireExpressionDefaultProtocol(ctx.GetProcess()); err != nil {
 			return nil, err
@@ -2149,6 +2186,9 @@ func finalizeCTASDefaults(ctx CompilerContext, cols []*ColDef) error {
 				return err
 			}
 			if err := RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), col.Default.Expr); err != nil {
+				return err
+			}
+			if err := rejectJSONSearchInPersistedExpr(ctx.GetContext(), col.Default.Expr); err != nil {
 				return err
 			}
 			if err := requireExpressionDefaultProtocol(ctx.GetProcess()); err != nil {
@@ -3119,6 +3159,7 @@ func buildCreateTable(
 				// CLONE have no user-supplied column or key declarations, so
 				// the private CREATE can carry existing auto-increment tails.
 				if cloneStmt != nil || partitionLike || restoreReplay {
+					replay.retainForeignKeyLayout = true
 					replay.allowedAutoIncrementTails = autoIncrementTailColumns(tableDef)
 				}
 				if cloneStmt != nil || partitionLike {
@@ -4591,8 +4632,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
 			source := crc32CopyColumn(replay, pg.colName)
 			boundGenCol, err = buildGeneratedExpr(bindCtx, pg.def, pg.colType, allColDefs, ctx.GetProcess(), source)
-			if err == nil {
-				err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), boundGenCol)
+			if err == nil && source != nil {
+				err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), boundGenCol, replay.target.Cols, allColDefs)
 			}
 		}
 		if err != nil {
@@ -5383,6 +5424,9 @@ func bindCheckDef(
 		return err
 	}
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(binding, ctx.GetProcess(), checkExpr); err != nil {
+		return err
+	}
+	if err = rejectJSONSearchInPersistedExpr(binding, checkExpr); err != nil {
 		return err
 	}
 	if err = validateCheckExpr(binding, tableDef, checkExpr, columnPos); err != nil {
@@ -7662,12 +7706,12 @@ type foreignKeyBoundIndexRebind struct {
 	newIndexName   string
 }
 
-// foreignKeyReferencedIndexCovered reports whether the parent currently has a
-// real PRIMARY/UNIQUE key under the given name that covers the foreign key's
-// referenced columns. A bare name match proves nothing: a table without a
-// declared primary key still carries a fake physical primary, and a dropped
-// index's name can be recreated on unrelated columns.
-func foreignKeyReferencedIndexCovered(parentTableDef *TableDef, name string, referredColumns []string) bool {
+// foreignKeyRecordedIndexCovered confirms the identity of an existing
+// recorded PRIMARY/UNIQUE binding. Historical prefix parts are retained here;
+// selecting a different binding always uses full-part eligibility. A bare name
+// match proves nothing: a fake physical primary or recreated index on unrelated
+// columns must not be mistaken for the recorded key.
+func foreignKeyRecordedIndexCovered(parentTableDef *TableDef, name string, referredColumns []string) bool {
 	if parentTableDef == nil || name == "" || len(referredColumns) == 0 {
 		return false
 	}
@@ -7763,7 +7807,7 @@ func resolveForeignKeyBoundIndexDrops(
 				continue
 			}
 			if fk.ReferencedIndexName != droppedIndexName {
-				if !foreignKeyReferencedIndexCovered(parentTableDef, fk.ReferencedIndexName, referredColumns) {
+				if !foreignKeyRecordedIndexCovered(parentTableDef, fk.ReferencedIndexName, referredColumns) {
 					// The recorded binding names a key this parent no longer
 					// has: catalog binding updates applied by an earlier
 					// rebind may not be visible in this resolved child yet.
@@ -8906,7 +8950,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 				alterTable.CopyTableDef.Cols,
 				opt.OldColumnName.ColName(),
 			)
-			if col == nil {
+			if col == nil || col.Hidden {
 				return nil, moerr.NewBadFieldError(
 					ctx.GetContext(),
 					opt.OldColumnName.ColNameOrigin(),
@@ -8921,12 +8965,17 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 				continue
 			}
 
+			oldClusterBy := alterTable.CopyTableDef.ClusterBy.GetName()
 			sqls, err := updateRenameColumnInTableDef(
 				ctx,
 				col,
 				alterTable.CopyTableDef,
 				opt,
 			)
+			if err != nil {
+				return nil, err
+			}
+			clusterByRename, err := renameInplaceCompositeClusterByColumn(ctx.GetContext(), alterTable.CopyTableDef, oldClusterBy)
 			if err != nil {
 				return nil, err
 			}
@@ -8962,6 +9011,11 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					},
 				},
 			)
+			if clusterByRename != nil {
+				alterTable.Actions = append(alterTable.Actions, &plan.AlterTable_Action{
+					Action: &plan.AlterTable_Action_AlterRenameColumn{AlterRenameColumn: clusterByRename},
+				})
+			}
 
 		case *tree.AlterTableAlterColumnClause:
 			if err := checkTableType(ctx.GetContext(), tableDef, ""); err != nil {
@@ -9202,6 +9256,9 @@ type FkData struct {
 	// columns. During an asynchronous same-version offset upgrade, legacy SQL
 	// remains valid against both the old and partially upgraded table layouts.
 	catalogLayout foreignKeyCatalogLayout
+	// preserveHistoricalPrefix is set only for an already authored layout
+	// being physically reconstructed. New bindings must use full key parts.
+	preserveHistoricalPrefix bool
 }
 
 // getForeignKeyData prepares the foreign key data.
@@ -9252,15 +9309,28 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 		name2ColDef[colDef.Name] = colDef
 	}
 	gctx := ctx.GetContext()
+	fkData.preserveHistoricalPrefix = trustedForeignKeyLayoutRebuild(gctx)
 	// SET NULL writes the child key directly. Check before resolving the
 	// parent, including when foreign_key_checks=0 defers binding.
 	// Physical reconstruction can carry an already existing layout.
-	validateGenerated := fkHasSetNullAction(fkData.Def) &&
-		ddlReplayForTable(gctx, tableDef.Name) == nil && !trustedForeignKeyLayoutRebuild(gctx)
+	authored := ddlReplayForTable(gctx, tableDef.Name) == nil && !trustedForeignKeyLayoutRebuild(gctx)
+	validateGenerated := fkHasSetNullAction(fkData.Def) && authored
+	localColumns := make(map[string]struct{}, len(def.KeyParts))
 	// get the column (id,name,type) from tableDef for the foreign key
 	for i, keyPart := range def.KeyParts {
 		colName := keyPart.ColName.ColName()
 		if colDef, has := name2ColDef[colName]; has {
+			// Multiple FK slots mapping to one child column cannot both be
+			// maintained by a cascading update of distinct parent columns.
+			// Reject newly authored duplicate identities before resolving the
+			// parent (including FOREIGN_KEY_CHECKS=0 / forward references).
+			// Trusted physical replay preserves existing historical layouts.
+			if authored {
+				if _, duplicate := localColumns[colDef.Name]; duplicate {
+					return nil, moerr.NewErrDupFieldName(gctx, keyPart.ColName.ColNameOrigin())
+				}
+				localColumns[colDef.Name] = struct{}{}
+			}
 			if validateGenerated && colDef.GeneratedCol != nil {
 				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(gctx, "SET NULL")
 			}
@@ -9280,6 +9350,16 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	}
 	for i, part := range refer.KeyParts {
 		fkData.ColsReferred.Cols[i] = part.ColName.ColName()
+	}
+
+	// Restore the specific binding only for a retained, planner-owned
+	// schema. Expression replay alone (including ordinary CREATE LIKE) does
+	// not authorize a newly selected historical prefix key.
+	if replay := ddlReplayForTable(gctx, tableDef.Name); replay != nil && replay.retainForeignKeyLayout {
+		if existing := retainedReplayForeignKey(replay.target, fkData.Def.Name, fkData.Cols.Cols); existing != nil {
+			fkData.preserveHistoricalPrefix = true
+			fkData.Def.ReferencedIndexName = existing.ReferencedIndexName
+		}
 	}
 
 	// get foreign table & their columns
@@ -9371,6 +9451,32 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	return &fkData, nil
 }
 
+// retainedReplayForeignKey matches the planner-owned constraint being replayed
+// by name and ordered child-column identity. Unrelated new declarations do not
+// inherit the compatibility exception from the table's expression replay.
+func retainedReplayForeignKey(target *TableDef, name string, columns []string) *plan.ForeignKeyDef {
+	if target == nil || name == "" || len(columns) == 0 {
+		return nil
+	}
+	for _, existing := range target.Fkeys {
+		if existing == nil || !strings.EqualFold(existing.Name, name) || len(existing.Cols) != len(columns) {
+			continue
+		}
+		match := true
+		for i, id := range existing.Cols {
+			col := FindColumnByColId(target.Cols, id)
+			if col == nil || !strings.EqualFold(col.Name, columns[i]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return existing
+		}
+	}
+	return nil
+}
+
 func foreignKeyActionOrigin(option tree.ReferenceOptionType) plan.ForeignKeyDef_RefActionOrigin {
 	if option == tree.REFERENCE_OPTION_INVALID {
 		return plan.ForeignKeyDef_ACTION_ORIGIN_DEFAULT
@@ -9388,12 +9494,36 @@ type foreignKeyReferencedKey struct {
 // leading prefix of a PRIMARY/UNIQUE key. PRIMARY wins ties; otherwise the
 // lexicographically first named UNIQUE key wins.
 func selectForeignKeyReferencedIndex(parentTableDef *TableDef, referredColumns []string, preferred ...string) (string, bool) {
+	return selectForeignKeyReferencedIndexWithPolicy(parentTableDef, referredColumns, false, preferred...)
+}
+
+// An ordered leading set of columns is not the same thing as an index on
+// only the first N characters/bytes of a referenced column. Only the parts
+// used by the FK must be full-length; unrelated trailing parts do not
+// disqualify an otherwise eligible leading key.
+func foreignKeyFullReferencedParts(index *IndexDef, referredColumns []string) bool {
+	if !foreignKeyReferencedColumnsMatch(index.Parts, referredColumns) {
+		return false
+	}
+	prefixes, err := catalog.IndexPrefixLengthsFromParamsWithError(index.IndexAlgoParams)
+	if err != nil {
+		return false
+	}
+	for _, column := range referredColumns {
+		if prefixes[column] > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func selectForeignKeyReferencedIndexWithPolicy(parentTableDef *TableDef, referredColumns []string, preserveHistoricalPrefix bool, preferred ...string) (string, bool) {
 	keys := make([]foreignKeyReferencedKey, 0, len(parentTableDef.Indexes)+1)
 	if parentTableDef.Pkey != nil {
 		keys = append(keys, foreignKeyReferencedKey{name: "PRIMARY", columns: parentTableDef.Pkey.Names})
 	}
 	for _, index := range parentTableDef.Indexes {
-		if index.Unique {
+		if index.Unique && (preserveHistoricalPrefix || foreignKeyFullReferencedParts(index, referredColumns)) {
 			keys = append(keys, foreignKeyReferencedKey{name: index.IndexName, columns: index.Parts})
 		}
 	}
@@ -9429,7 +9559,9 @@ func ForeignKeyReferencedIndexMatches(parent *plan.TableDef, columns []uint64, n
 		}
 		names[i] = col.Name
 	}
-	_, matched := selectForeignKeyReferencedIndex(parent, names, name)
+	// This checks a named historical key on physical reconstruction, not
+	// eligibility for selecting a new binding.
+	_, matched := selectForeignKeyReferencedIndexWithPolicy(parent, names, true, name)
 	return matched
 }
 
@@ -9452,7 +9584,7 @@ func HealedForeignKeyReferencedIndex(parent *plan.TableDef, columns []uint64, na
 		}
 		names[i] = col.Name
 	}
-	if _, matched := selectForeignKeyReferencedIndex(parent, names, name); matched {
+	if _, matched := selectForeignKeyReferencedIndexWithPolicy(parent, names, true, name); matched {
 		return name, false, true
 	}
 	healed, matched := selectForeignKeyReferencedIndex(parent, names)
@@ -9771,7 +9903,20 @@ func checkForeignKeyColumns(ctx context.Context, fkData *FkData, parentTableDef 
 		return err
 	}
 
-	indexName, matched := selectForeignKeyReferencedIndex(parentTableDef, fkData.ColsReferred.Cols)
+	var indexName string
+	var matched bool
+	// An existing recorded key can be retained while physically rebuilding a
+	// table, but an alternative selected after it disappears must be eligible.
+	if fkData.preserveHistoricalPrefix {
+		if name := fkData.Def.ReferencedIndexName; name != "" {
+			indexName, matched = selectForeignKeyReferencedIndexWithPolicy(parentTableDef, fkData.ColsReferred.Cols, true, name)
+		} else {
+			indexName, matched = selectForeignKeyReferencedIndexWithPolicy(parentTableDef, fkData.ColsReferred.Cols, true)
+		}
+	}
+	if !matched {
+		indexName, matched = selectForeignKeyReferencedIndex(parentTableDef, fkData.ColsReferred.Cols)
+	}
 	if !matched {
 		return moerr.NewInternalError(ctx, "failed to add the foreign key constraint")
 	}
@@ -9858,6 +10003,15 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 			OnDeleteOrigin:      convertIntoReferActionOrigin(fkDefs[0].OnDeleteOrigin),
 			OnUpdateOrigin:      convertIntoReferActionOrigin(fkDefs[0].OnUpdateOrigin),
 		},
+	}
+	fkData.preserveHistoricalPrefix = trustedForeignKeyLayoutRebuild(ctx)
+	if name := fkData.Def.ReferencedIndexName; name != "" {
+		for _, existing := range childTableDef.Fkeys {
+			if existing != nil && existing.Name == constraintName && existing.ReferencedIndexName == name {
+				fkData.preserveHistoricalPrefix = true
+				break
+			}
+		}
 	}
 	// 2. fill fkdata
 	fkData.Cols = &plan.FkColName{
@@ -10117,7 +10271,8 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 // refuseUdfInBounds binds each bound of parts on its own with binder, which
 // refuses user-defined functions, and returns that refusal. Any other error
 // is left to the binding of the whole definition, which reports it.
-func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
+func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) (complete bool, err error) {
+	complete = true
 	var check func(exprs tree.Exprs) error
 	check = func(exprs tree.Exprs) error {
 		for _, expr := range exprs {
@@ -10128,27 +10283,22 @@ func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
 					return err
 				}
 			default:
-				if _, err := binder.BindExpr(e, 0, true); err != nil &&
-					moerr.IsMoErrCode(err, moerr.ErrPartitionFunctionIsNotAllowed) {
-					return err
+				if _, err := binder.BindExpr(e, 0, true); err != nil {
+					complete = false
+					if moerr.IsMoErrCode(err, moerr.ErrPartitionFunctionIsNotAllowed) {
+						return err
+					}
 				}
 			}
 		}
 		return nil
 	}
 	for _, part := range parts {
-		var values tree.Exprs
-		switch v := part.Values.(type) {
-		case *tree.ValuesLessThan:
-			values = v.ValueList
-		case *tree.ValuesIn:
-			values = v.ValueList
-		}
-		if err := check(values); err != nil {
-			return err
+		if err := check(partitionBoundValues(part)); err != nil {
+			return false, err
 		}
 	}
-	return nil
+	return complete, nil
 }
 
 func constructAddedPartitionDefs(
@@ -10209,11 +10359,17 @@ func constructAddedPartitionDefs(
 		// The bounds this statement adds are new definitions: they call
 		// built-in functions only. The stored definition they join may call
 		// a user-defined function.
-		if err := refuseUdfInBounds(NewPartitionBinder(partBuilder, partBindCtx), newParts); err != nil {
+		boundsBinder := NewPartitionBinder(partBuilder, partBindCtx)
+		var mixedNewBound bool
+		boundsBinder.sysCtx = function.WithMixedBitIntegerBindingProbe(boundsBinder.sysCtx, &mixedNewBound)
+		boundsProved, err := refuseUdfInBounds(boundsBinder, newParts)
+		if err != nil {
 			return nil, err
 		}
 		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
 		partitionBinder.stored = true
+		var mixed bool
+		partitionBinder.sysCtx = function.WithMixedBitIntegerBindingProbe(partitionBinder.sysCtx, &mixed)
 		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
 		if err != nil {
 			return nil, err
@@ -10221,6 +10377,46 @@ func constructAddedPartitionDefs(
 		originCnt := len(originParts)
 		if originCnt > len(allDefs.PartitionDefs) {
 			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definition state")
+		}
+		if mixed {
+			// ADD keeps the existing physical predicates and materializes only
+			// the suffix. Rebinding the key in a different numeric domain can
+			// leave gaps or overlaps even when every individual predicate binds.
+			proc := ctx.GetProcess()
+			if proc == nil || !proc.GetPartitionService().Enabled() {
+				return nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot verify existing partition predicates for mixed BIT and signed integer ADD PARTITION")
+			}
+			meta, err := proc.GetPartitionService().GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
+			if err != nil {
+				return nil, err
+			}
+			matchesPrefix := func(rebound *plan.Partition) bool {
+				if len(meta.Partitions) != originCnt || len(rebound.GetPartitionDefs()) != len(merged) {
+					return false
+				}
+				for i, physical := range meta.Partitions {
+					expr := rebound.PartitionDefs[i].GetDef()
+					if !strings.EqualFold(physical.Name, originParts[i].Name.String()) ||
+						physical.Expr == nil || expr == nil || !sameTableDumpBoundExpression(physical.Expr, expr) {
+						return false
+					}
+				}
+				return true
+			}
+			if !matchesPrefix(allDefs) {
+				// The immediately preceding BIT coercion rule is a valid
+				// alternative only if it independently reproduces *every*
+				// stored prefix predicate. Do not change a newly authored
+				// mixed bound to make that historical proof succeed.
+				legacyBinder := NewPartitionBinder(partBuilder, partBindCtx)
+				legacyBinder.stored = true
+				legacyBinder.sysCtx = function.WithLegacyMixedBitIntegerBinding(legacyBinder.sysCtx)
+				legacy, legacyErr := legacyBinder.buildPartitionDefs(ctx.GetContext(), combined)
+				if !boundsProved || mixedNewBound || legacyErr != nil || !matchesPrefix(legacy) {
+					return nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot preserve existing partition predicates for mixed BIT and signed integer ADD PARTITION")
+				}
+				allDefs = legacy
+			}
 		}
 		return allDefs.PartitionDefs[originCnt:], nil
 	default:

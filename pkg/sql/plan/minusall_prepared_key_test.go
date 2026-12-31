@@ -69,9 +69,7 @@ func TestPreparedMinusAllRefreshesPhysicalKeysAcrossDomains(t *testing.T) {
 			original, err := prepare.Plan.Marshal()
 			require.NoError(t, err)
 
-			staticPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				query("cast(X'02' as varbinary(1))"))
-			require.NoError(t, err)
+			staticPlan := mustPlanSQL(t, query("cast(X'02' as varbinary(1))"))
 			staticSet := findMinusAll(staticPlan)
 			require.NotEqual(t, cached.ProjectList[1].Typ.Id, staticSet.ProjectList[1].Typ.Id,
 				"the binary binding must change the set output's scalar domain")

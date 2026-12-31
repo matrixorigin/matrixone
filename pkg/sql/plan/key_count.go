@@ -26,7 +26,7 @@ import (
 // and total evaluation of both children. No referential integrity is assumed.
 func (builder *QueryBuilder) pushKeyedLookupAfterCount(
 	agg, join, fact, dim *plan.Node, side int, fk *plan.Expr, pk int32,
-	factTags map[int32]bool, outputs map[[2]int32]*plan.Expr,
+	factTags map[int32]bool, privateFact bool, outputs map[[2]int32]*plan.Expr,
 ) (int32, bool) {
 	sameKey := builder.keyAggregateLookup(agg, join, fact, dim, fk, pk, factTags)
 	m := agg.AggList[0]
@@ -109,6 +109,16 @@ func (builder *QueryBuilder) pushKeyedLookupAfterCount(
 	if !sameKey && (!wok || !nok || !finitePositive(fact.Stats.Outcnt) || !finitePositive(join.Stats.Outcnt) ||
 		!finitePositive(oldGroups) || fact.Stats.Outcnt*narrow >= min(oldGroups, join.Stats.Outcnt)*wide) {
 		return 0, false
+	}
+	// A NULL fact key cannot match the inner equality. On a private
+	// scan, eliminate it before the group to retain compact integer keys.
+	if privateFact && !fk.Typ.NotNullable && scalarAggBaseScan(fact) && !fact.FilterIsBarrier &&
+		!scanRejectsNullKey(fact, fc) {
+		rejectNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{fk})
+		if err != nil {
+			return 0, false
+		}
+		fact.FilterList = append(fact.FilterList, rejectNull)
 	}
 	tags := []int32{builder.genNewBindTag(), builder.genNewBindTag()}
 	projTag := builder.genNewBindTag()

@@ -1143,27 +1143,46 @@ func (idx *HnswModel[T]) Search(query []T, limit uint) (keys []usearch.Key, dist
 // membership and the index hold instead of traversing the graph: it reads the keys of a
 // cbitmap, sorted64 or paged bitmap membership, and tests every indexed key against a bloom.
 func (idx *HnswModel[T]) SearchWithMembership(query []T, limit uint, membership docfilter.MembershipFilter, exact bool) (keys []usearch.Key, distances []float32, err error) {
+	keys, scores, err := idx.searchShard(query, limit, membership, exact, false)
+	return keys, scores.native, err
+}
+
+// A shard fills just one result buffer. The public model API still exposes
+// USearch's float32 slots. SQL merges wide integer scores before any cast.
+type shardScores struct {
+	native []float32
+	wide   []float64
+}
+
+func (s shardScores) at(i int) float64 {
+	if s.wide != nil {
+		return s.wide[i]
+	}
+	return float64(s.native[i])
+}
+
+func (idx *HnswModel[T]) searchShard(query []T, limit uint, membership docfilter.MembershipFilter, exact, wide bool) (keys []usearch.Key, scores shardScores, err error) {
 	if idx.Index == nil {
-		return nil, nil, moerr.NewInternalErrorNoCtx("usearch index is nil")
+		return nil, shardScores{}, moerr.NewInternalErrorNoCtx("usearch index is nil")
 	}
 
 	if query == nil {
-		return nil, nil, moerr.NewInternalErrorNoCtx("usearch query is nil")
+		return nil, shardScores{}, moerr.NewInternalErrorNoCtx("usearch query is nil")
 	}
 
 	dim, err := idx.Index.Dimensions()
 	if err != nil {
-		return nil, nil, err
+		return nil, shardScores{}, err
 	}
 
 	if uint(len(query)) != dim {
-		return nil, nil, moerr.NewInternalErrorNoCtx("usearch dimension not match")
+		return nil, shardScores{}, moerr.NewInternalErrorNoCtx("usearch dimension not match")
 	}
 
 	kind := idx.Index.GetConfig().Quantization
 	ptr, stored, err := ToStorage(query, kind, idx.Bounds)
 	if err != nil {
-		return nil, nil, err
+		return nil, shardScores{}, err
 	}
 	defer runtime.KeepAlive(stored)
 	// A native filter would test 0, including in the exact by-keys path.
@@ -1171,31 +1190,40 @@ func (idx *HnswModel[T]) SearchWithMembership(query []T, limit uint, membership 
 	singleton := idx.minusOneModel()
 	if singleton && membership != nil {
 		if _, err := docfilter.CMembershipOf(membership); err != nil {
-			return nil, nil, err
+			return nil, shardScores{}, err
 		}
 		if !membership.Test(types.EncodeFixed(int64(-1))) {
-			return nil, nil, nil
+			return nil, shardScores{}, nil
 		}
 		membership = nil
 	}
-	var serr error
-	if membership == nil {
-		keys, distances, serr = idx.Index.SearchUnsafe(ptr, limit)
-	} else {
-		keys, distances, serr = usearchex.FilteredSearchUnsafeWithMembership(idx.Index, ptr, limit, membership, exact)
+	switch {
+	case wide:
+		// Indexes over native bytes have the identity mapping. A trained
+		// quantizer would require different score units.
+		if !storedAsIs(query, kind, idx.Bounds) {
+			return nil, shardScores{}, moerr.NewInternalErrorNoCtx("wide hnsw scores require native byte storage")
+		}
+		keys, scores.wide, err = usearchex.FilteredSearch64(idx.Index, ptr, limit, membership, exact)
+	case membership == nil:
+		keys, scores.native, err = idx.Index.SearchUnsafe(ptr, limit)
+	default:
+		keys, scores.native, err = usearchex.FilteredSearchUnsafeWithMembership(idx.Index, ptr, limit, membership, exact)
 	}
-	if serr != nil {
-		return nil, nil, serr
+	if err != nil {
+		return nil, shardScores{}, err
 	}
 	if singleton && len(keys) > 0 {
 		if len(keys) != 1 || keys[0] != 0 {
-			return nil, nil, moerr.NewInternalErrorNoCtx("invalid hnsw singleton model")
+			return nil, shardScores{}, moerr.NewInternalErrorNoCtx("invalid hnsw singleton model")
 		}
 		keys[0] = ^usearch.Key(0)
 	}
-	RescaleDistances(distances, kind, idx.Bounds)
-	if err := metric.CheckFiniteDists(distances, "vector index search"); err != nil {
-		return nil, nil, err
+	if !wide {
+		RescaleDistances(scores.native, kind, idx.Bounds)
+		if err := metric.CheckFiniteDists(scores.native, "vector index search"); err != nil {
+			return nil, shardScores{}, err
+		}
 	}
-	return keys, distances, nil
+	return keys, scores, nil
 }

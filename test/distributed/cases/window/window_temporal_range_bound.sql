@@ -94,6 +94,44 @@ select id, sum(v) over (
 from temporal_interval_conversion_bound
 order by id;
 
+-- #36433: DATE keys are midnight instants for sub-day RANGE bounds.
+create table range_dates(id int primary key, d date);
+insert into range_dates values (1, '2025-01-01'), (2, '2025-01-02'), (3, '2025-01-03');
+select id,
+  count(*) over (order by d range interval 1 hour preceding) as by_date,
+  count(*) over (order by cast(d as datetime) range interval 1 hour preceding) as by_midnight
+from range_dates order by id;
+select id,
+  count(*) over (order by d range between interval 1 hour following and unbounded following) as by_date,
+  count(*) over (order by cast(d as datetime) range between interval 1 hour following and unbounded following) as by_midnight
+from range_dates order by id;
+select d - interval 1 hour as before_midnight, d + interval 1 hour as after_midnight
+from range_dates where id = 2;
+
+-- #36434: TIME frames include the exact 24-hour endpoint in both directions.
+create table range_times(id int primary key, tm time(6));
+insert into range_times values (1, '00:00:00'), (2, '00:00:01'), (3, '00:00:02'), (4, '24:00:00');
+select id,
+  count(*) over (order by tm range interval 1 day preceding) as by_day,
+  count(*) over (order by tm range interval 24 hour preceding) as by_hour
+from range_times order by id;
+select id,
+  count(*) over (order by tm range between current row and interval 1 day following) as by_day,
+  count(*) over (order by tm range between current row and interval 24 hour following) as by_hour
+from range_times order by id;
+-- Scalar TIME subtraction still rejects DAY.
+select tm - interval 1 day from range_times where id = 1;
+
+-- A DAY must not collapse to a single microsecond.
+update range_times set tm = '00:00:00.000001' where id = 2;
+update range_times set tm = '00:00:00.000002' where id = 3;
+select id,
+  count(*) over (order by tm range interval 1 day preceding) as by_day,
+  count(*) over (order by tm range interval 1 microsecond preceding) as by_us
+from range_times where id <= 3 order by id;
+
+drop table range_dates;
+drop table range_times;
 drop table t;
 drop table temporal_time_timestamp_bound;
 drop table temporal_interval_conversion_bound;

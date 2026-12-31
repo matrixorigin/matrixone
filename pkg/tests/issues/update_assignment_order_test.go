@@ -16,13 +16,12 @@ package issues
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,16 +31,11 @@ func TestUpdateAssignmentEvaluationIsLeftToRight(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf(
-			"dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port,
-		))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const database = "issue_update_assignment_order"
@@ -55,8 +49,7 @@ func TestUpdateAssignmentEvaluationIsLeftToRight(t *testing.T) {
 
 		exec := func(statement string) {
 			t.Helper()
-			_, execErr := conn.ExecContext(ctx, statement)
-			require.NoError(t, execErr, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		query := func(statement string, values ...any) {
 			t.Helper()
@@ -104,7 +97,7 @@ func TestUpdateAssignmentEvaluationIsLeftToRight(t *testing.T) {
 		query("select a, b, c from "+database+".t where id = 1", &a, &b, &columnC)
 		t.Logf("late correlated scalar subquery and qualified target: a=%d b=%d c=%d", a, b, columnC)
 		assert.Equal(t, []int{2, 2, 7}, []int{a, b, columnC})
-		_, err = conn.ExecContext(ctx, "update "+database+".t as x set a = nosuch.a, b = a where x.id = 1")
+		_, err := conn.ExecContext(ctx, "update "+database+".t as x set a = nosuch.a, b = a where x.id = 1")
 		require.ErrorContains(t, err, "missing FROM-clause entry for table 'nosuch'",
 			"invalid qualified target reference must not be rebound as an unqualified column")
 

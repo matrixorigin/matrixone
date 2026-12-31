@@ -230,7 +230,8 @@ type dataBranchSnapshotRelation struct {
 //	pathFromLCAToTar  = [t0, t1, t4, t9]
 //	pathFromLCAToBase = [t0, t2, t6, t13]
 type branchMetaInfo struct {
-	lcaTableId uint64
+	directPickCommit types.TS
+	lcaTableId       uint64
 
 	pathFromLCAToTar   []uint64
 	pathFromLCAToTarTS []types.TS
@@ -374,6 +375,7 @@ type tableStuff struct {
 	lcaRel          engine.Relation
 	lcaRelSnapshot  types.TS // snapshot at which lcaRel was opened
 	lcaProbeTableId uint64   // nonzero when the probe uses a different generation from lcaRel
+	lcaByIdentity   bool     // map an endpoint to an earlier schema of the same physical table
 	// lcaStart is a lower collection bound proven by visibility or creation.
 	lcaStart          types.TS
 	lcaHasZeroHistory bool
@@ -578,4 +580,5 @@ type compositeOption struct {
 	outputSQL             bool
 	expandUpdate          bool
 	preservePickConflicts bool
+	acceptPick            bool
 }

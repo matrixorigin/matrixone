@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 // TestIssue27635PreparedBitNull exercises the server-prepared path used by
@@ -35,12 +36,10 @@ func TestIssue27635PreparedBitNull(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		defer db.Close()
@@ -52,17 +51,15 @@ func TestIssue27635PreparedBitNull(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+dbName)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+dbName)
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "create database "+dbName)
+		testutils.RequireExec(t, ctx, db,
 			"create table "+dbName+".t(id int primary key, b1 bit(1), b8 bit(8), b64 bit(64))")
 
-		stmt, err := db.PrepareContext(ctx,
-			"insert into "+dbName+".t(id, b1, b8, b64) values (?, ?, ?, ?)")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, db, "insert into "+dbName+".t(id, b1, b8, b64) values (?, ?, ?, ?)")
 		defer stmt.Close()
 
 		// First execution: all BIT parameters are NULL in COM_STMT_EXECUTE's bitmap.
-		_, err = stmt.ExecContext(ctx, 1, nil, nil, nil)
+		_, err := stmt.ExecContext(ctx, 1, nil, nil, nil)
 		require.NoError(t, err)
 		// Rebind all widths to non-NULL values on the same server statement.
 		_, err = stmt.ExecContext(ctx, 2, true, int64(0xa5), uint64(1)<<63)

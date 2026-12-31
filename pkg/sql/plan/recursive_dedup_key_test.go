@@ -36,7 +36,7 @@ func planWithDedupKeys(t *testing.T, sql string, withOf func(*tree.Select) *tree
 	for i, key := range keys {
 		with.CTEs[i].DedupKeys = key
 	}
-	logicPlan, err := BuildPlan(NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext(), stmts[0], false, nil)
+	logicPlan, err := BuildPlan(newTestOptimizer(t).CurrentContext(), stmts[0], false, nil)
 	return logicPlan.GetQuery(), err
 }
 
@@ -97,7 +97,7 @@ func TestRecursiveDedupKeySurvivesColumnPruning(t *testing.T) {
 
 func TestRemapRecursiveDedupKeys(t *testing.T) {
 	newBuilder := func() (*QueryBuilder, *planpb.Node) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+		builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 		node := &planpb.Node{NodeType: planpb.Node_RECURSIVE_CTE, SourceStep: []int32{0, 1}, RecursiveDedupKey: []int32{3, 1}}
 		builder.qry.Nodes = []*planpb.Node{node}
 		return builder, node

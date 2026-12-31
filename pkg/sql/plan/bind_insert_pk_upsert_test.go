@@ -122,9 +122,8 @@ func TestInsertOnDupExistingPrimaryKeyNoop(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			ctx := odkuDedupCtx(t, logicPlan)
 			require.Equal(t, tc.columns, ctx.UpdateColIdxList, "explicit self assignments retain their order")
 			for i, col := range ctx.UpdateColIdxList {
@@ -161,7 +160,7 @@ func TestInsertOnDupSelfAssignmentDoesNotRelaxBindingOrIncomingSafety(t *testing
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			_, err := runOneStmt(mock, t, tc.sql)
 			require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
 		})
@@ -169,16 +168,14 @@ func TestInsertOnDupSelfAssignmentDoesNotRelaxBindingOrIncomingSafety(t *testing
 }
 
 func TestInsertOnDupIncomingPrimaryKeyNoop(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.t1(a, b) values (1, 'x') "+
-			"on duplicate key update a = values(a), b = values(b)")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.t1(a, b) values (1, 'x') "+
+		"on duplicate key update a = values(a), b = values(b)")
 	requireOnDupUpdateColumns(t, logicPlan, []int32{1}, []int32{0})
 }
 
 func TestInsertOnDupCarriesAutoIncrementResultProvenance(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := mock.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "t1")]
 	require.NotNil(t, table)
 	require.NotEmpty(t, table.Cols)
@@ -186,10 +183,8 @@ func TestInsertOnDupCarriesAutoIncrementResultProvenance(t *testing.T) {
 	table.Cols[0].Typ.AutoIncr = true
 	t.Cleanup(func() { table.Cols[0].Typ.AutoIncr = original })
 
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.t1(a, b) values (1, 'x') "+
-			"on duplicate key update b = values(b)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.t1(a, b) values (1, 'x') "+
+		"on duplicate key update b = values(b)")
 
 	var found bool
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -223,7 +218,7 @@ func TestInsertOnDupResultColumnCompatibility(t *testing.T) {
 	} {
 		for _, explicit := range []bool{false, true} {
 			t.Run(tc.name+map[bool]string{false: "/generated", true: "/explicit"}[explicit], func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				table := mock.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "t1")]
 				require.NotNil(t, table)
 				cols := []*planpb.ColDef{table.Cols[0], {
@@ -250,8 +245,7 @@ func TestInsertOnDupResultColumnCompatibility(t *testing.T) {
 						columns, values = columns+", second_id", values+", 20"
 					}
 				}
-				p, err := runOneStmt(mock, t, "insert into constraint_test.t1 ("+columns+") values ("+values+") on duplicate key update b = values(b)")
-				require.NoError(t, err)
+				p := mustPlan(t, mock, "insert into constraint_test.t1 ("+columns+") values ("+values+") on duplicate key update b = values(b)")
 				require.True(t, p.GetQuery().HasODKUResultTracking())
 				var pre *planpb.PreInsertCtx
 				for _, node := range p.GetQuery().Nodes {
@@ -275,11 +269,9 @@ func TestInsertOnDupResultColumnCompatibility(t *testing.T) {
 }
 
 func TestInsertOnDupIncomingPrimaryKeyOnlyNoop(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.t1(a, b) values (1, 'x') "+
-			"on duplicate key update a = values(a)")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.t1(a, b) values (1, 'x') "+
+		"on duplicate key update a = values(a)")
 	requireOnDupUpdateColumns(t, logicPlan, nil, []int32{0})
 }
 
@@ -291,10 +283,8 @@ func TestInsertOnDupPrimaryKeyLiteralIdentityIsRuntimeGuarded(t *testing.T) {
 		"a=1, a=values(a), a=a, b=values(b)",
 	} {
 		t.Run(assignment, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
-			logicPlan, err := runOneStmt(mock, t,
-				"insert into constraint_test.t1(a,b) values (1,'x') on duplicate key update "+assignment)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustPlan(t, mock, "insert into constraint_test.t1(a,b) values (1,'x') on duplicate key update "+assignment)
 			requireOnDupUpdateColumns(t, logicPlan, []int32{0, 1}, nil)
 			requireODKUPKIdentityGuard(t, logicPlan, 0)
 		})
@@ -312,11 +302,9 @@ func TestInsertOnDupPrimaryKeySignedLiteralIdentityIsRuntimeGuarded(t *testing.T
 		{name: "parenthesized negative", value: "-1", pk: "-(1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
-			logicPlan, err := runOneStmt(mock, t,
-				"insert into constraint_test.t1(a, b) values ("+tc.value+", 'x') "+
-					"on duplicate key update a = "+tc.pk+", b = values(b)")
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustPlan(t, mock, "insert into constraint_test.t1(a, b) values ("+tc.value+", 'x') "+
+				"on duplicate key update a = "+tc.pk+", b = values(b)")
 			requireOnDupUpdateColumns(t, logicPlan, []int32{0, 1}, nil)
 			requireODKUPKIdentityGuard(t, logicPlan, 0)
 		})
@@ -332,11 +320,9 @@ func TestInsertOnDupGuardedPrimaryKeyDoesNotEnableActionReplay(t *testing.T) {
 		{name: "primary-key-and-payload", assignment: "a = 1, b = values(b)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
-			logicPlan, err := runOneStmt(mock, t,
-				"insert into constraint_test.t1(a, b) values (1, 'x') "+
-					"on duplicate key update "+tc.assignment)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustPlan(t, mock, "insert into constraint_test.t1(a, b) values (1, 'x') "+
+				"on duplicate key update "+tc.assignment)
 
 			ctx := odkuDedupCtx(t, logicPlan)
 			require.False(t, ctx.EmitActionRows,
@@ -347,7 +333,7 @@ func TestInsertOnDupGuardedPrimaryKeyDoesNotEnableActionReplay(t *testing.T) {
 }
 
 func TestInsertOnDupCharPrimaryKeyGuardPreservesType(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, table := range []*planpb.TableDef{
 		mock.ctxt.tables["t1"],
 		mock.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "t1")],
@@ -361,10 +347,8 @@ func TestInsertOnDupCharPrimaryKeyGuardPreservesType(t *testing.T) {
 		}
 	}
 
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.t1(a, b) values ('x', 'seed') "+
-			"on duplicate key update a = 'x ', b = values(b)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.t1(a, b) values ('x', 'seed') "+
+		"on duplicate key update a = 'x ', b = values(b)")
 
 	for _, node := range logicPlan.GetQuery().Nodes {
 		if node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_DEDUP ||
@@ -394,11 +378,9 @@ func TestInsertOnDupCharPrimaryKeyGuardPreservesType(t *testing.T) {
 }
 
 func TestInsertOnDupPrimaryKeyPreparedMarkerIsRuntimeGuarded(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"prepare pk_identity from 'insert into constraint_test.t1(a, b) "+
-			"values (?, ?) on duplicate key update a = ?, b = values(b)'")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "prepare pk_identity from 'insert into constraint_test.t1(a, b) "+
+		"values (?, ?) on duplicate key update a = ?, b = values(b)'")
 	prepare := logicPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 	requireOnDupUpdateColumns(t, prepare.Plan, []int32{0, 1}, nil)
@@ -438,12 +420,10 @@ func requireODKUPKIdentityGuard(t *testing.T, logicPlan *planpb.Plan, updateColI
 }
 
 func TestInsertOnDupIncomingCompositePrimaryKeyNoop(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into tpch.partsupp values (1, 2, 3, 4.50, 'x') "+
-			"on duplicate key update ps_partkey = values(ps_partkey), "+
-			"ps_suppkey = values(ps_suppkey), ps_availqty = values(ps_availqty)")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert into tpch.partsupp values (1, 2, 3, 4.50, 'x') "+
+		"on duplicate key update ps_partkey = values(ps_partkey), "+
+		"ps_suppkey = values(ps_suppkey), ps_availqty = values(ps_availqty)")
 	requireOnDupUpdateColumns(t, logicPlan, []int32{2}, []int32{0, 1})
 }
 
@@ -459,7 +439,7 @@ func TestInsertOnDupPrimaryKeyMutationStillRejected(t *testing.T) {
 		"a = a + 1, a = 1, b = values(b)",
 	} {
 		t.Run(assignment, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			_, err := runOneStmt(mock, t,
 				"insert into constraint_test.t1(a, b) values (1, 'x') "+
 					"on duplicate key update "+assignment)
@@ -469,7 +449,7 @@ func TestInsertOnDupPrimaryKeyMutationStillRejected(t *testing.T) {
 }
 
 func TestInsertOnDupPrimaryKeyFromDifferentIncomingColumnStillRejected(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(mock, t,
 		"insert into constraint_test.t1(a, b) values (1, '2') "+
 			"on duplicate key update a = values(b)")
@@ -477,7 +457,7 @@ func TestInsertOnDupPrimaryKeyFromDifferentIncomingColumnStillRejected(t *testin
 }
 
 func TestInsertOnDupCompositePrimaryKeyFromDifferentIncomingColumnStillRejected(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(mock, t,
 		"insert into tpch.partsupp values (1, 2, 3, 4.50, 'x') "+
 			"on duplicate key update ps_partkey = values(ps_suppkey), "+
@@ -486,7 +466,7 @@ func TestInsertOnDupCompositePrimaryKeyFromDifferentIncomingColumnStillRejected(
 }
 
 func TestInsertOnDupWrappedIncomingPrimaryKeyStillRejected(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(mock, t,
 		"insert into constraint_test.t1(a, b) values (1, 'x') "+
 			"on duplicate key update a = cast(values(a) as signed)")
@@ -494,21 +474,17 @@ func TestInsertOnDupWrappedIncomingPrimaryKeyStillRejected(t *testing.T) {
 }
 
 func TestInsertOnDupPrimaryKeyLiteralIdentityWithSecondaryUniqueIsRuntimeGuarded(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.dept(deptno, dname, loc) values (1, 'Sales', 'NY') "+
-			"on duplicate key update deptno = 1, loc = values(loc)")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.dept(deptno, dname, loc) values (1, 'Sales', 'NY') "+
+		"on duplicate key update deptno = 1, loc = values(loc)")
 	requireODKUPKIdentityGuard(t, logicPlan, 0)
 	requireODKUBaseLockUsesResolvedTarget(t, logicPlan, mock.ctxt.tables["dept"])
 }
 
 func TestInsertOnDupPreparedPrimaryKeyIdentityWithSecondaryUniqueIsRuntimeGuarded(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"prepare pk_identity_unique from 'insert into constraint_test.dept(deptno, dname, loc) "+
-			"values (?, ?, ?) on duplicate key update deptno = ?'")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "prepare pk_identity_unique from 'insert into constraint_test.dept(deptno, dname, loc) "+
+		"values (?, ?, ?) on duplicate key update deptno = ?'")
 	prepare := logicPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 	requireODKUPKIdentityGuard(t, prepare.Plan, 0)
@@ -556,11 +532,9 @@ func TestIsOnDupColumn(t *testing.T) {
 }
 
 func TestInsertOnDupPreservesAssignmentOrderAndDuplicates(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.t1(a, b) values (1, 'Alice') "+
-			"on duplicate key update b = concat(b, 'x'), b = concat(b, 'y'), b = concat(b, 'z')")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.t1(a, b) values (1, 'Alice') "+
+		"on duplicate key update b = concat(b, 'x'), b = concat(b, 'y'), b = concat(b, 'z')")
 
 	for _, node := range logicPlan.GetQuery().Nodes {
 		if node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_DEDUP ||
@@ -596,9 +570,8 @@ func TestInsertOnDupLocksResolvedConflictTarget(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
-			logicPlan, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			logicPlan := mustPlan(t, mock, tc.sql)
 			requireODKUBaseLockUsesResolvedTarget(t, logicPlan, mock.ctxt.tables[tc.tableName])
 		})
 	}
@@ -614,11 +587,9 @@ func TestInsertOnDupCarriesFoundRowsMode(t *testing.T) {
 		{name: "client found rows", wantFoundRows: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.CurrentContext().GetProcess().Base.SessionInfo.CountUpdateChangedRows = tc.countUpdateChangedRows
-			logicPlan, err := runOneStmt(mock, t,
-				"insert into constraint_test.t1(a, b) values (1, 'x') on duplicate key update b = values(b)")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "insert into constraint_test.t1(a, b) values (1, 'x') on duplicate key update b = values(b)")
 			for _, node := range logicPlan.GetQuery().Nodes {
 				if node.DedupJoinCtx != nil && node.OnDuplicateAction == planpb.Node_UPDATE {
 					require.Equal(t, tc.wantFoundRows, node.DedupJoinCtx.CountFoundRows)

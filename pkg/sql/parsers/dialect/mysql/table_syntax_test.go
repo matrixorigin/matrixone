@@ -109,8 +109,7 @@ func TestIssue28372UnparenthesizedTableForms(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			require.NotNil(t, stmt)
 			test.check(t, stmt)
 		})
@@ -124,8 +123,7 @@ func TestIssue28372ParenthesizedTableFormsRemainValid(t *testing.T) {
 		"create view v as (table src)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			mustParseStatement(t, context.Background(), sql)
 		})
 	}
 }
@@ -202,8 +200,7 @@ func TestIssue28373UnparenthesizedValuesQuerySources(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, context.Background(), test.sql)
 			test.check(t, stmt)
 		})
 	}

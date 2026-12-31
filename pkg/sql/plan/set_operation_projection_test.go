@@ -42,9 +42,8 @@ func TestSetOperationFunctionColumnPruning(t *testing.T) {
 		{"lateral-input", `select path from (select n.path,n.value from (select '[1,2]' j) t,unnest(t.j) n union all select n.path,n.value from (select '[3,4]' j) t,unnest(t.j) n) u`, []string{"col", "seq", "key", "path", "index", "value", "this"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			p, err := runOneStmt(mock, t, tc.query)
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			p := mustPlan(t, mock, tc.query)
 			q := p.GetQuery()
 			seen := make(map[int32]bool)
 			scans := 0
@@ -94,7 +93,7 @@ func TestSetOperationExternalColumnPruning(t *testing.T) {
 		{"error-record", "select e from (select a,b,__mo_error_message e from ext union all select a,b,__mo_error_message from ext) u", []string{"a", "b", catalog.ExternalErrorMessage}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.objects["ext"] = &planpb.ObjectRef{DbName: "tpch", ObjName: "ext", Obj: 4345}
 			mock.ctxt.tables["ext"] = &planpb.TableDef{
 				Name: "ext", TableType: catalog.SystemExternalRel,
@@ -106,8 +105,7 @@ func TestSetOperationExternalColumnPruning(t *testing.T) {
 					{ColId: 2, Name: "b", Typ: planpb.Type{Id: int32(types.T_int32), Table: "ext"}, Default: &planpb.Default{NullAbility: true}},
 				},
 			}
-			p, err := runOneStmt(mock, t, tc.query)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.query)
 			q := p.GetQuery()
 			seen := make(map[int32]bool)
 			var scans, unions int
@@ -158,9 +156,7 @@ func TestSetOperationExternalColumnPruning(t *testing.T) {
 func TestFilteredSetOperationProjection(t *testing.T) {
 	for _, op := range []string{"union all", "union", "intersect", "intersect all", "except", "except all"} {
 		t.Run(op, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-				"select k,v from (select 1 k,10 v "+op+" select 2,20) u where k>0")
-			require.NoError(t, err)
+			p := mustPlanSQL(t, "select k,v from (select 1 k,10 v "+op+" select 2,20) u where k>0")
 			found := false
 			for _, n := range p.GetQuery().Nodes {
 				switch n.NodeType {
@@ -225,10 +221,8 @@ func TestAlignSetOperationInput(t *testing.T) {
 func TestSetOperationAutoIncrementPruning(t *testing.T) {
 	builder := &QueryBuilder{}
 	name := makePlan2StringConstExprWithType("t")
-	lookup, err := BindFuncExprImplByPlanExpr(t.Context(), "internal_auto_increment", []*planpb.Expr{name, name})
-	require.NoError(t, err)
-	db, err := BindFuncExprImplByPlanExpr(t.Context(), "database", nil)
-	require.NoError(t, err)
+	lookup := mustBindFunction(t, t.Context(), "internal_auto_increment", []*planpb.Expr{name, name})
+	db := mustBindFunction(t, t.Context(), "database", nil)
 
 	owner := &planpb.ViewStep{DatabaseName: INFORMATION_SCHEMA, ViewName: "TABLES"}
 	node := &planpb.Node{NodeType: planpb.Node_PROJECT, ProjectList: []*planpb.Expr{lookup, db}}

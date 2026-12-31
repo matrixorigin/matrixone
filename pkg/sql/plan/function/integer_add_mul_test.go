@@ -28,8 +28,7 @@ func TestIntegerAddMulExecutionDomains(t *testing.T) {
 		for _, right := range ints {
 			for _, op := range []string{"+", "*"} {
 				t.Run(left.String()+op+right.String(), func(t *testing.T) {
-					resolved, err := GetFunctionByName(context.Background(), op, []types.Type{left.ToType(), right.ToType()})
-					require.NoError(t, err)
+					resolved := mustResolveFunction(t, context.Background(), op, []types.Type{left.ToType(), right.ToType()})
 					want := types.T_int64
 					if left.IsUnsignedInt() || right.IsUnsignedInt() {
 						want = types.T_uint64
@@ -66,8 +65,7 @@ func TestIntegerAddMulExecutionDomains(t *testing.T) {
 	}
 	// Independent shared-domain operators retain their own signatures.
 	for _, op := range []string{"-", "%"} {
-		f, err := GetFunctionByName(context.Background(), op, []types.Type{types.T_int8.ToType(), types.T_int8.ToType()})
-		require.NoError(t, err)
+		f := mustResolveFunction(t, context.Background(), op, []types.Type{types.T_int8.ToType(), types.T_int8.ToType()})
 		require.Equal(t, types.T_int8, f.GetReturnType().Oid)
 	}
 }

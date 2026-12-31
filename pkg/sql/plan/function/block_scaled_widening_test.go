@@ -153,8 +153,7 @@ func testControlFlowKeepsNarrowTypes(t *testing.T, ctx context.Context) {
 	require.NoError(t, err)
 	require.Equal(t, types.T_float32, fn.GetReturnType().Oid)
 	// conv takes the float32 value of a narrow scalar
-	_, err = GetFunctionByName(ctx, "conv", []types.Type{types.T_float8.ToType(), types.T_int64.ToType(), types.T_int64.ToType()})
-	require.NoError(t, err)
+	mustResolveFunction(t, ctx, "conv", []types.Type{types.T_float8.ToType(), types.T_int64.ToType(), types.T_int64.ToType()})
 }
 
 // TestBlockScaledStringComparisonKeepsDimension checks that a string compared with a

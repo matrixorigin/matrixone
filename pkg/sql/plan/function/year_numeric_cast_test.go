@@ -69,7 +69,7 @@ func TestYearCastIntegerRangeAndAssignment(t *testing.T) {
 		{name: "ignore unsigned", target: types.T_uint8.ToType(), want: []uint8{255, 0, 0}, wantWarning: true, sqlMode: "STRICT_TRANS_TABLES", fn: NewAssignIgnoreCast},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			t.Cleanup(func() {
 				proc.Free()
 				require.Zero(t, proc.Mp().CurrNB())
@@ -110,7 +110,7 @@ func TestYearCastTinyMetadataChecksPhysicalRange(t *testing.T) {
 		{name: "unsigned", target: types.New(types.T_uint8, 3, 1), rangeType: "uint8"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			t.Cleanup(func() {
 				proc.Free()
 				require.Zero(t, proc.Mp().CurrNB())

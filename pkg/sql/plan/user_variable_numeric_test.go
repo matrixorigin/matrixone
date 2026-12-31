@@ -66,8 +66,7 @@ func userVariableEffectiveTypes(plan *planpb.Plan) map[string]planpb.Type {
 }
 
 func TestUserVariablesUseNumericContextInArithmetic(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select @int_var + @float_var")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select @int_var + @float_var")
 
 	varTypes := userVariableEffectiveTypes(logicPlan)
 	require.Contains(t, varTypes, "int_var")
@@ -103,8 +102,7 @@ func TestUserVariableNumericContextPreservesAssignedType(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 
 			varTypes := userVariableEffectiveTypes(logicPlan)
 			variableType, ok := varTypes[test.varName]
@@ -116,7 +114,7 @@ func TestUserVariableNumericContextPreservesAssignedType(t *testing.T) {
 }
 
 func TestUserVariableNumericContextCoercesNumericString(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	optimizer.ctxt.ResolveVariableFunc = func(name string, isSystemVar, isGlobalVar bool) (interface{}, error) {
 		if name == "numeric_text_var" && !isSystemVar {
 			return "1.5", nil
@@ -124,8 +122,7 @@ func TestUserVariableNumericContextCoercesNumericString(t *testing.T) {
 		return (&MockCompilerContext{ctx: optimizer.ctxt.ctx}).ResolveVariable(name, isSystemVar, isGlobalVar)
 	}
 
-	logicPlan, err := runOneStmt(optimizer, t, "select @numeric_text_var + 0")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, optimizer, "select @numeric_text_var + 0")
 
 	varTypes := userVariableEffectiveTypes(logicPlan)
 	variableType, ok := varTypes["numeric_text_var"]
@@ -136,7 +133,7 @@ func TestUserVariableNumericContextCoercesNumericString(t *testing.T) {
 }
 
 func TestUserVariableNumericContextCoercesNumericPrefixes(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	optimizer.ctxt.ResolveVariableFunc = func(name string, isSystemVar, isGlobalVar bool) (interface{}, error) {
 		switch name {
 		case "integer_prefix_var":
@@ -153,8 +150,7 @@ func TestUserVariableNumericContextCoercesNumericPrefixes(t *testing.T) {
 		return (&MockCompilerContext{ctx: optimizer.ctxt.ctx}).ResolveVariableType(name, isSystemVar, isGlobalVar)
 	}
 
-	logicPlan, err := runOneStmt(optimizer, t, "select @integer_prefix_var + 0, @decimal_prefix_var + 0")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, optimizer, "select @integer_prefix_var + 0, @decimal_prefix_var + 0")
 	varTypes := userVariableEffectiveTypes(logicPlan)
 	integerType, ok := varTypes["integer_prefix_var"]
 	require.True(t, ok)
@@ -165,7 +161,7 @@ func TestUserVariableNumericContextCoercesNumericPrefixes(t *testing.T) {
 }
 
 func TestPreparedTextUserVariableUsesValueIndependentNumericContext(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	currentValue := "1"
 	optimizer.ctxt.ResolveVariableFunc = func(name string, isSystemVar, isGlobalVar bool) (interface{}, error) {
 		if name == "prepared_text_var" && !isSystemVar {
@@ -180,9 +176,7 @@ func TestPreparedTextUserVariableUsesValueIndependentNumericContext(t *testing.T
 		return (&MockCompilerContext{ctx: optimizer.ctxt.ctx}).ResolveVariableType(name, isSystemVar, isGlobalVar)
 	}
 
-	preparedPlan, err := runOneStmt(optimizer, t,
-		"prepare prepared_text_ps from 'select @prepared_text_var + 0'")
-	require.NoError(t, err)
+	preparedPlan := mustPlan(t, optimizer, "prepare prepared_text_ps from 'select @prepared_text_var + 0'")
 	prepare := preparedPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 	first := userVariableEffectiveTypes(prepare.GetPlan())["prepared_text_var"]
@@ -195,7 +189,7 @@ func TestPreparedTextUserVariableUsesValueIndependentNumericContext(t *testing.T
 }
 
 func TestUserVariableNumericContextCoercesNonNumericStringsToFloat(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	optimizer.ctxt.ResolveVariableFunc = func(name string, isSystemVar, isGlobalVar bool) (interface{}, error) {
 		switch name {
 		case "non_numeric_text_var":
@@ -212,8 +206,7 @@ func TestUserVariableNumericContextCoercesNonNumericStringsToFloat(t *testing.T)
 		return (&MockCompilerContext{ctx: optimizer.ctxt.ctx}).ResolveVariableType(name, isSystemVar, isGlobalVar)
 	}
 
-	logicPlan, err := runOneStmt(optimizer, t, "select @non_numeric_text_var + 0, @empty_text_var + 0")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, optimizer, "select @non_numeric_text_var + 0, @empty_text_var + 0")
 	varTypes := userVariableEffectiveTypes(logicPlan)
 	for _, name := range []string{"non_numeric_text_var", "empty_text_var"} {
 		variableType, ok := varTypes[name]
@@ -225,8 +218,7 @@ func TestUserVariableNumericContextCoercesNonNumericStringsToFloat(t *testing.T)
 }
 
 func TestPreparedParametersUseDefaultNumericContextInArithmetic(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "prepare ps_count from 'select ? + ? as sum_val'")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "prepare ps_count from 'select ? + ? as sum_val'")
 	prepare := logicPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 

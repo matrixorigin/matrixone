@@ -36,24 +36,21 @@ func TestCatalogMetadataFunctions(t *testing.T) {
 func runCatalogMetadataFunctions(t *testing.T, cluster embed.Cluster) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/metadata_functions", cn.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, cluster, 0)
+	db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/metadata_functions", cn.GetServiceConfig().CN.Frontend.Port))
 	defer func() { require.NoError(t, db.Close()) }()
-	admin, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
+	admin := testutils.OpenCN(t, cn)
 	defer func() { require.NoError(t, admin.Close()) }()
 	require.NoError(t, testutils.WaitSystemBootstrap(ctx, admin))
 	defer cleanupSQLIntegration(t, cn, "drop database if exists decimal_extrema", "drop database if exists metadata_functions")
-	execSQLRequire(t, ctx, admin, "create database metadata_functions")
+	testutils.RequireExec(t, ctx, admin, "create database metadata_functions")
 
 	const width = 256
 	columns := make([]string, width)
 	for i := range columns {
 		columns[i] = fmt.Sprintf("col%d int default %d", i, i)
 	}
-	execSQLRequire(t, ctx, db, "create table wide ("+strings.Join(columns, ",")+")")
+	testutils.RequireExec(t, ctx, db, "create table wide ("+strings.Join(columns, ",")+")")
 	const extremaQuery = "select mo_table_col_min(att_database, att_relname, upper(attname)), " +
 		"mo_table_col_max(att_database, att_relname, attname) from mo_catalog.mo_columns " +
 		"where att_database='metadata_functions' and att_relname='wide' " +
@@ -84,15 +81,15 @@ func runCatalogMetadataFunctions(t *testing.T, cluster embed.Cluster) {
 	for i := range values {
 		values[i] = fmt.Sprint(i + width)
 	}
-	execSQLRequire(t, ctx, db, "insert into wide (col0) values (0)")
-	execSQLRequire(t, ctx, db, "insert into wide values ("+strings.Join(values, ",")+")")
-	execSQLRequire(t, ctx, db, "select mo_ctl('dn','flush','metadata_functions.wide')")
+	testutils.RequireExec(t, ctx, db, "insert into wide (col0) values (0)")
+	testutils.RequireExec(t, ctx, db, "insert into wide values ("+strings.Join(values, ",")+")")
+	testutils.RequireExec(t, ctx, db, "select mo_ctl('dn','flush','metadata_functions.wide')")
 	checkExtrema(false)
 	var absent sql.NullString
 	require.NoError(t, db.QueryRowContext(ctx, "select mo_table_col_max('metadata_functions','wide','absent')").Scan(&absent))
 	require.False(t, absent.Valid)
 
-	execSQLRequire(t, ctx, db, "create sequence seq start with 42")
+	testutils.RequireExec(t, ctx, db, "create sequence seq start with 42")
 	var value string
 	require.ErrorContains(t, db.QueryRowContext(ctx, "select nextval('wide')").Scan(&value), "Table input is not a sequence")
 	const count = 8192
@@ -111,17 +108,17 @@ func runCatalogMetadataFunctions(t *testing.T, cluster embed.Cluster) {
 
 	// Regression for issue #33205 on the same fixture: mo_table_col_min/max
 	// must render DECIMAL extrema with the chosen column's declared scale.
-	execSQLRequire(t, ctx, admin, "create database decimal_extrema")
+	testutils.RequireExec(t, ctx, admin, "create database decimal_extrema")
 	const extent = "(a int, d64 decimal(10,3), b int, d128 decimal(19,4), c int, dzero decimal(6,0))"
-	execSQLRequire(t, ctx, db, "create table decimal_extrema.extrema "+extent)
-	execSQLRequire(t, ctx, db, "create table decimal_extrema.never_inserted "+extent)
+	testutils.RequireExec(t, ctx, db, "create table decimal_extrema.extrema "+extent)
+	testutils.RequireExec(t, ctx, db, "create table decimal_extrema.never_inserted "+extent)
 	// Two flushes leave two persisted objects so the metadata functions read
 	// persisted zonemap ranges instead of a single in-memory block.
-	execSQLRequire(t, ctx, db, "insert into decimal_extrema.extrema values (1, -12.500, 10, -0.5000, 100, -5)")
-	execSQLRequire(t, ctx, db, "select mo_ctl('dn','flush','decimal_extrema.extrema')")
-	execSQLRequire(t, ctx, db, "insert into decimal_extrema.extrema values (2, 7.250, 20, 7.2500, 200, 42)")
-	execSQLRequire(t, ctx, db, "insert into decimal_extrema.extrema values (3, 12345.678, 30, 99999999999999.9999, 300, 999999)")
-	execSQLRequire(t, ctx, db, "select mo_ctl('dn','flush','decimal_extrema.extrema')")
+	testutils.RequireExec(t, ctx, db, "insert into decimal_extrema.extrema values (1, -12.500, 10, -0.5000, 100, -5)")
+	testutils.RequireExec(t, ctx, db, "select mo_ctl('dn','flush','decimal_extrema.extrema')")
+	testutils.RequireExec(t, ctx, db, "insert into decimal_extrema.extrema values (2, 7.250, 20, 7.2500, 200, 42)")
+	testutils.RequireExec(t, ctx, db, "insert into decimal_extrema.extrema values (3, 12345.678, 30, 99999999999999.9999, 300, 999999)")
+	testutils.RequireExec(t, ctx, db, "select mo_ctl('dn','flush','decimal_extrema.extrema')")
 	decimalExtrema := []struct {
 		column   string
 		min, max string

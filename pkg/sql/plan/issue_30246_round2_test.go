@@ -78,14 +78,13 @@ func TestIssue30246MixedActionCascadeMaintenanceBothOrders(t *testing.T) {
 	}
 	for name, fkOrder := range orders {
 		t.Run(name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			empUnderCascadeSetNullOverlap(t, mock, fkOrder)
 			addCascadeGrandchild(t, mock)
 			empTable := mock.ctxt.tables["emp"]
 			require.NotEmpty(t, empTable.Indexes, "mock emp must carry hidden index-maintenance tables")
 
-			logicPlan, err := runOneStmt(mock, t, "DELETE FROM dept WHERE deptno = 10")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "DELETE FROM dept WHERE deptno = 10")
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
 			requireQueryStepDependenciesAcyclic(t, query)

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,13 +34,10 @@ func TestIntegerArithmeticWidth(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const schema = "integer_arithmetic_width"
 		exec := func(q string) { t.Helper(); _, err := conn.ExecContext(ctx, q); require.NoError(t, err, q) }
@@ -92,8 +90,7 @@ func TestIntegerArithmeticWidth(t *testing.T) {
 			want := [][]string{{"10000", "900000000", "25000000000000", "4611686014132420609", "200", "40000"}, {"16384", "NULL", "NULL", "NULL", "-256", "NULL"}}
 			names := []string{"BIGINT", "BIGINT", "BIGINT", "BIGINT", "BIGINT", "UNSIGNED BIGINT"}
 			query(t, "select "+projection+" from t order by id", names, want)
-			stmt, err := conn.PrepareContext(ctx, "select "+projection+" from t order by id")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select "+projection+" from t order by id")
 			defer stmt.Close()
 			rows, err := stmt.QueryContext(ctx)
 			require.NoError(t, err)
@@ -155,8 +152,7 @@ func TestIntegerArithmeticWidth(t *testing.T) {
 					}()
 				}
 			}
-			stmt, err := conn.PrepareContext(ctx, "select ?*b as x,1 as y from t where id=1 union all select ?*b,1 from t where id=2 order by x")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select ?*b as x,1 as y from t where id=1 union all select ?*b,1 from t where id=2 order by x")
 			defer stmt.Close()
 			rows, err := stmt.QueryContext(ctx, int64(2), int64(3))
 			require.NoError(t, err)
@@ -270,8 +266,7 @@ func TestIntegerArithmeticWidth(t *testing.T) {
 			query(t, "select x+1 from long_v", []string{"BIGINT"}, [][]string{{"4"}})
 		})
 		t.Run("prepared string transition drops integer metadata", func(t *testing.T) {
-			stmt, err := conn.PrepareContext(ctx, "select ?*b from t where id=1")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, "select ?*b from t where id=1")
 			defer stmt.Close()
 			for _, value := range []any{int64(2), "2.5", nil, int64(2)} {
 				func() {
@@ -303,8 +298,7 @@ func TestIntegerArithmeticWidth(t *testing.T) {
 		t.Run("prepared domain and recovery", func(t *testing.T) {
 			for _, op := range []string{"+", "*"} {
 				func() {
-					stmt, err := conn.PrepareContext(ctx, "select ? "+op+" b from t where id=1")
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, "select ? "+op+" b from t where id=1")
 					defer stmt.Close()
 					expected := "102"
 					if op == "*" {

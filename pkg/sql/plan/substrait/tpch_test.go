@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	planbuilder "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,7 +43,7 @@ func TestExportExtractSemanticBoundary(t *testing.T) {
 		{"extract(week from l_comment)", false},
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
-			mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := planbuilder.NewMockOptimizer(testutil.NewPlanProcess(t))
 			statements, err := parsers.Parse(t.Context(), dialect.MYSQL,
 				"select "+tc.expression+" from lineitem", 1)
 			require.NoError(t, err)

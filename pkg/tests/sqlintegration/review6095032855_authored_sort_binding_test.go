@@ -24,6 +24,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,39 +39,28 @@ func TestReview6095AuthoredPaginationSortBindingWitness(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rootCtx, rootCancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rootCancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		setupDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		setupDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer setupDB.Close()
-		_, err = setupDB.ExecContext(rootCtx, "create database if not exists r6095_sort_db")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rootCtx, setupDB, "create database if not exists r6095_sort_db")
 		// Bounded, error-surfacing cleanup is registered the moment the
 		// database exists, before any table setup can fail its way out;
 		// setup uses the pooled handle and every variant below keeps its
 		// own isolated connection.
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
-		_, err = setupDB.ExecContext(rootCtx, "create table if not exists r6095_sort_db.smq (v int)")
-		require.NoError(t, err)
-		_, err = setupDB.ExecContext(rootCtx, "insert into r6095_sort_db.smq values (-1)")
-		require.NoError(t, err)
-		_, err = setupDB.ExecContext(rootCtx, "create table if not exists r6095_sort_db.k147x (v int)")
-		require.NoError(t, err)
-		_, err = setupDB.ExecContext(rootCtx, "insert into r6095_sort_db.k147x values (-1)")
-		require.NoError(t, err)
-		_, err = setupDB.ExecContext(rootCtx, "create table if not exists r6095_sort_db.lq (w int)")
-		require.NoError(t, err)
-		_, err = setupDB.ExecContext(rootCtx, "insert into r6095_sort_db.lq values (0)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rootCtx, setupDB, "create table if not exists r6095_sort_db.smq (v int)")
+		testutils.RequireExec(t, rootCtx, setupDB, "insert into r6095_sort_db.smq values (-1)")
+		testutils.RequireExec(t, rootCtx, setupDB, "create table if not exists r6095_sort_db.k147x (v int)")
+		testutils.RequireExec(t, rootCtx, setupDB, "insert into r6095_sort_db.k147x values (-1)")
+		testutils.RequireExec(t, rootCtx, setupDB, "create table if not exists r6095_sort_db.lq (w int)")
+		testutils.RequireExec(t, rootCtx, setupDB, "insert into r6095_sort_db.lq values (0)")
 
 		paged := func(stmt string) string { return "select " + stmt + " from (select 0 as b) o" }
 		probe := func(t *testing.T, name, stmt string, want []int) {
 			t.Helper()
-			pdb, pdbErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_sort_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, pdbErr)
+			pdb := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_sort_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 			defer pdb.Close()
-			pconn, pconnErr := pdb.Conn(rootCtx)
-			require.NoError(t, pconnErr)
+			pconn := testutils.RequireConn(t, rootCtx, pdb)
 			defer pconn.Close()
 			pctx, pcancel := context.WithTimeout(rootCtx, 20*time.Second)
 			defer pcancel()
@@ -201,11 +191,9 @@ func TestReview6095AuthoredPaginationSortBindingWitness(t *testing.T) {
 			stmt := "select a from ((with ox as (select 99 as a, 1 as b) ((with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b) (select a from x) order by b limit 2)) order by ox.b limit 1)) d"
 			_, err := mysql.ParseOne(context.Background(), stmt, 1)
 			require.NoError(t, err, "the statement must parse; the contract discrimination lives in binding")
-			pdb, pdbErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_sort_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, pdbErr)
+			pdb := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_sort_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 			defer pdb.Close()
-			pconn, pconnErr := pdb.Conn(rootCtx)
-			require.NoError(t, pconnErr)
+			pconn := testutils.RequireConn(t, rootCtx, pdb)
 			defer pconn.Close()
 			pctx, pcancel := context.WithTimeout(rootCtx, 20*time.Second)
 			defer pcancel()
@@ -234,11 +222,9 @@ func TestReview6095AuthoredPaginationSortBindingWitness(t *testing.T) {
 			// authored owner below the composed page while the unprojected
 			// local sort name keeps its composed smq.b binding - exactly
 			// [2,1] with a the sole projected heading.
-			pdb, pdbErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_sort_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, pdbErr)
+			pdb := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_sort_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 			defer pdb.Close()
-			pconn, pconnErr := pdb.Conn(rootCtx)
-			require.NoError(t, pconnErr)
+			pconn := testutils.RequireConn(t, rootCtx, pdb)
 			defer pconn.Close()
 			pctx, pcancel := context.WithTimeout(rootCtx, 20*time.Second)
 			defer pcancel()
@@ -386,11 +372,9 @@ func TestReview6095AuthoredPaginationSortBindingWitness(t *testing.T) {
 			// the glm253 receipts) fails with the same typed 1054 - so both
 			// declaration orders preserve the binder's native output
 			// whether the stage composes or wraps.
-			pdbD, derr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_sort_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, derr)
+			pdbD := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_sort_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 			defer pdbD.Close()
-			pconnD, pcerr := pdbD.Conn(rootCtx)
-			require.NoError(t, pcerr)
+			pconnD := testutils.RequireConn(t, rootCtx, pdbD)
 			defer pconnD.Close()
 			for _, stmt := range []string{
 				"(with k147x as (select 1 as a union all select 2 as a) (select a from k147x limit 5)) order by a * (select max(v) from (with q as (select v from k147x), k147x as (select 66 as z) select max(v) from q) dq)",
@@ -421,13 +405,10 @@ func TestReview6095IntervalIncludeEngineWitness(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		rootCtx, rootCancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer rootCancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		setupDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		setupDB := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer setupDB.Close()
-		_, err = setupDB.ExecContext(rootCtx, "create database if not exists r6095_endref_db")
-		require.NoError(t, err)
+		testutils.RequireExec(t, rootCtx, setupDB, "create database if not exists r6095_endref_db")
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_endref_db")
 		execOn := func(stmt string) error {
 			pdb, pdbErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_endref_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
@@ -449,11 +430,9 @@ func TestReview6095IntervalIncludeEngineWitness(t *testing.T) {
 		require.NoError(t, execOn("insert into ev values ('2026-01-01 00:00:00', 1, 10), ('2026-01-01 00:00:30', 1, 20)"))
 		// The time-window owner interval(end, 1, minute) buckets both rows
 		// into the same minute window for their common id.
-		pdb, pdbErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_endref_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, pdbErr)
+		pdb := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_endref_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer pdb.Close()
-		pconn, pconnErr := pdb.Conn(rootCtx)
-		require.NoError(t, pconnErr)
+		pconn := testutils.RequireConn(t, rootCtx, pdb)
 		defer pconn.Close()
 		pctx, pcancel := context.WithTimeout(rootCtx, 20*time.Second)
 		defer pcancel()

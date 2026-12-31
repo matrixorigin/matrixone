@@ -18,7 +18,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -35,8 +34,7 @@ func TestIssue30018RuntimeFilterDisableHint(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		rt := moruntime.ServiceRuntime(cn.ServiceID())
 		version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
 		require.True(t, ok)
@@ -51,16 +49,13 @@ func TestIssue30018RuntimeFilterDisableHint(t *testing.T) {
 				rt.CompareAndDeleteGlobalVariables("optimizer_hints", current)
 			}
 		}()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer func() { require.NoError(t, db.Close()) }()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer func() { require.NoError(t, conn.Close()) }()
 		exec := func(statement string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		name := strings.ToLower(testutils.GetDatabaseName(t))
 		exec("set session optimizer_hints=''")
@@ -68,10 +63,8 @@ func TestIssue30018RuntimeFilterDisableHint(t *testing.T) {
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
-			_, err := conn.ExecContext(cleanupCtx, "set session optimizer_hints=''")
-			require.NoError(t, err)
-			_, err = conn.ExecContext(cleanupCtx, "drop database `"+name+"`")
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanupCtx, conn, "set session optimizer_hints=''")
+			testutils.RequireExec(t, cleanupCtx, conn, "drop database `"+name+"`")
 		}()
 		exec("use `" + name + "`")
 		exec("create table rf_probe(k1 bigint not null,k2 bigint not null,payload bigint,primary key(k1,k2))")

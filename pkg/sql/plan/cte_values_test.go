@@ -63,13 +63,11 @@ func TestValuesStatementCtePublicPlan(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			target, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.target)
-			require.NoError(t, err)
+			target := mustPlanSQL(t, tc.target)
 			if tc.control == "" {
 				return
 			}
-			control, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.control)
-			require.NoError(t, err)
+			control := mustPlanSQL(t, tc.control)
 
 			got, want := GetResultColumnsFromPlan(target), GetResultColumnsFromPlan(control)
 			require.Len(t, got, len(want))
@@ -82,20 +80,19 @@ func TestValuesStatementCtePublicPlan(t *testing.T) {
 }
 
 func TestValuesStatementCteRejectsAliasArityMismatch(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"with c(x,y) as (values row(1), row(2)) select * from c")
 	require.ErrorContains(t, err, "table \"c\" has 1 columns available but 2 columns specified")
 }
 
 func TestValuesStatementCtePreservesParserAST(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"with c(x) as (values row(1), row(2), row(3) order by column_0 desc limit 2) select a.x from c a join c b on a.x=b.x order by a.x", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 	before := tree.String(stmt, dialect.MYSQL)
 
-	_, err = BuildPlan(mock.CurrentContext(), stmt, false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, mock.CurrentContext(), stmt)
 	require.Equal(t, before, tree.String(stmt, dialect.MYSQL))
 }

@@ -35,8 +35,7 @@ func TestJSONStringConsumersBindJSONDirectly(t *testing.T) {
 				args = append(args, MakePlan2Int64ConstExprWithType(256))
 			}
 
-			bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-			require.NoError(t, err)
+			bound := mustBindFunction(t, context.Background(), name, args)
 			require.NotNil(t, bound.GetF())
 			require.Equal(t, json, bound.GetF().GetArgs()[0])
 		})

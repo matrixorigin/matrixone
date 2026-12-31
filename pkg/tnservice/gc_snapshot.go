@@ -32,6 +32,11 @@ func (s *store) minActiveSnapshot(ctx context.Context) (types.TS, error) {
 	if err != nil {
 		return types.TS{}, err
 	}
+	if details.Legacy42GCReaderCount != 0 {
+		return types.TS{}, moerr.NewInternalErrorf(ctx,
+			"GC blocked by %d undrained 4.2-dev CN readers: restore the complete pre-upgrade backup, restart the source version, and drain or verify and fence the remaining readers before retrying the stopped upgrade",
+			details.Legacy42GCReaderCount)
+	}
 	if len(details.CNStores) == 0 {
 		return types.TS{}, moerr.NewInternalError(ctx, "cannot establish GC snapshot minimum without CN membership")
 	}

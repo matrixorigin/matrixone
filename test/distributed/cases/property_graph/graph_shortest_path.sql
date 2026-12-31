@@ -17,6 +17,7 @@ create property graph net
         label link properties (weight));
 
 -- transitive closure with distances, and the recursive CTE it must equal
+select count(*) as n, count(distinct src) as starts, max(src) as last_src, max(dst) as last_dst, max(hops) as longest from graph_table(net match p = any shortest (a)->+(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) g;
 select * from graph_table(net match p = any shortest (a)->+(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
 with recursive reach (src, dst, hops) as (
     select src, dst, 1 from graph_table(net match (a)->(b) columns (a.id as src, b.id as dst)) g

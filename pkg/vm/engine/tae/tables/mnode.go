@@ -16,6 +16,7 @@ package tables
 
 import (
 	"context"
+	"math"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -133,6 +134,32 @@ func (node *memoryNode) getDuplicatedRowsLocked(
 		rowInWindow,
 		skipFn,
 		mp)
+}
+
+// rowsWithKey returns a range that has all rows that the transaction can see and
+// that have the key, as a prefix, in the column. It returns false if the index
+// is not on the column.
+func (node *memoryNode) rowsWithKey(txn txnif.TxnReader, col *catalog.ColDef, key []byte) (from, to int, ok bool) {
+	schema := node.writeSchema
+	if !schema.HasPK() || schema.IsSecondaryIndexTable() || !col.IsRealPrimary() ||
+		schema.GetSingleSortKey().SeqNum != col.SeqNum {
+		return 0, 0, false
+	}
+	node.object.RLock()
+	defer node.object.RUnlock()
+	// Appends fill the index before they prepare. The wait keeps this right if
+	// they do it later, and the scan of the rows needs it anyway.
+	node.object.appendMVCC.WaitCommittingLocked(txn)
+	first, end := uint32(math.MaxUint32), uint32(0)
+	node.pkIndex.SearchPrefix(key, func(rows []uint32) {
+		for _, row := range rows {
+			first, end = min(first, row), max(end, row+1)
+		}
+	})
+	if end == 0 {
+		return 0, 0, true
+	}
+	return int(first), int(end), true
 }
 
 func (node *memoryNode) Rows() (uint32, error) {
@@ -381,12 +408,12 @@ func (node *memoryNode) validateAppendLayout(bat *batch.BatchWithDeletes, source
 		if vec.Length() != rows {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q", col.Name)
 		}
-		if !objectio.HistoricalColumnTypeCompatible(*vec.GetType(), col.Type) {
+		if !objectio.AppendColumnTypeCompatible(*vec.GetType(), col.Type) {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q: expected type %#v, got %#v", col.Name, col.Type, *vec.GetType())
 		}
 		if source != schema {
 			if dst, present := schema.SeqnumMap[col.SeqNum]; present {
-				if !objectio.HistoricalColumnTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
+				if !objectio.AppendColumnTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
 					return nil, nil, moerr.NewInternalErrorNoCtxf("append column %q changed type at sequence %d", col.Name, col.SeqNum)
 				}
 			} else if !col.PhyAddr && uint32(col.SeqNum) >= schema.Extra.NextColSeqnum {

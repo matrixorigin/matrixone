@@ -40,7 +40,7 @@ func TestViewMetadataUdfRebindFlagSurvivesPlanCopyAndWire(t *testing.T) {
 }
 
 func TestDescribeViewColumnsUsesCurrentDefinition(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 	const definition = `{"Stmt":"create view v as select n_name as label, n_nationkey as k from nation","DefaultDatabase":"tpch"}`
 	before, err := DescribeViewColumns(ctx, definition)
@@ -81,7 +81,7 @@ func (c *descriptionPublicationContext) ResolveVariable(name string, system, glo
 }
 
 func TestDescribeViewColumnsDoesNotAssembleDefinition(t *testing.T) {
-	ctx := &descriptionPublicationContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+	ctx := &descriptionPublicationContext{MockCompilerContext: newTestCompiler(t, false)}
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 	const definition = `{"Stmt":"create view v (label) as select n_name from nation","DefaultDatabase":"tpch","security_type":"INVOKER","future_field":{"keep":true}}`
 	cols, err := DescribeViewColumns(ctx, definition)
@@ -114,7 +114,7 @@ func TestDescribeViewColumnsSharedInferenceContract(t *testing.T) {
 		{name: "expression clears default", selectSQL: "select n_nationkey + 1 from nation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 			source := ctx.tables["nation"].Cols[0]
 			source.Typ.NotNullable = true
@@ -153,7 +153,7 @@ func TestDescribeViewColumnsSharedInferenceContract(t *testing.T) {
 }
 
 func TestDescribeViewColumnsFailureDoesNotCache(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 	const definition = `{"Stmt":"create view v as select n_name from nation","DefaultDatabase":"tpch"}`
 	source := ctx.tables["nation"]
@@ -182,7 +182,7 @@ func TestSubscriptionViewDatabaseLookupUsesPublisherSnapshot(t *testing.T) {
 		TS:     &timestamp.Timestamp{PhysicalTime: 50},
 		Tenant: &planpb.SnapshotTenant{TenantID: 17},
 	}
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	ctx := &subscriptionViewDatabaseContext{MockCompilerContext: mock,
 		sub: &SubscriptionMeta{AccountId: int32(publisher)}}
 	mock.GetDatabaseIdFunc = func(name string, snapshot *Snapshot) (uint64, error) {
@@ -260,7 +260,7 @@ func TestDescribeViewColumnsPreservesDatabaseLookupFailure(t *testing.T) {
 		{name: "genuinely missing", lookupError: moerr.GetOkExpectedEOB(), missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 			ctx.DatabaseExistsFunc = func(string, *Snapshot) bool {
 				t.Fatal("View regeneration must not use a bool-only database lookup")
@@ -284,12 +284,12 @@ func TestDescribeViewColumnsPreservesDatabaseLookupFailure(t *testing.T) {
 
 func TestDescribeViewColumnsRejectsInvalidInputAndCancellation(t *testing.T) {
 	for _, definition := range []string{`{`, `{"Stmt":"select 1"}`, `{"Stmt":"create view v as select 1; select 2"}`} {
-		ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, false)
 		cols, err := DescribeViewColumns(ctx, definition)
 		require.Error(t, err)
 		require.Nil(t, cols)
 	}
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	canceled, cancel := context.WithCancel(ctx.GetContext())
 	cancel()
 	ctx.SetContext(canceled)
@@ -331,7 +331,7 @@ func TestDescribeViewColumnsIntervalGenerationContract(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
 			// The same tw-scale shape the planner interval tests use, named for
 			// the review witness so the derived boundary column is unambiguous.

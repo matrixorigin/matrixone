@@ -43,7 +43,7 @@ func TestEnumSetArithmeticConvertsStringOperandToDouble(t *testing.T) {
 				for _, operands := range [][2]string{{"n_name", "n_comment"}, {"n_comment", "n_name"}} {
 					sql := fmt.Sprintf("select %s %s %s from nation", operands[0], op, operands[1])
 					t.Run(fmt.Sprintf("%s/%s/%s", name, text, sql), func(t *testing.T) {
-						mock := NewMockOptimizer(false, newPlanTestProcess(t))
+						mock := newTestOptimizer(t)
 						cols := mock.ctxt.tables["nation"].Cols
 						cols[1].Typ = storage
 						cols[3].Typ = planpb.Type{Id: int32(text), Width: 20}
@@ -83,7 +83,7 @@ func TestEnumSetArithmeticThroughSelectors(t *testing.T) {
 			"coalesce(n_name, n_name)",
 			"ifnull(nullif(n_name, 1), 0)",
 		} {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["nation"].Cols[1].Typ = storage
 			pl, err := runOneExprStmt(mock, t, "select "+selector+" + n_comment from nation")
 			require.NoError(t, err)
@@ -108,7 +108,7 @@ func TestEnumSetArithmeticKeepsOtherOperandTypes(t *testing.T) {
 		{planpb.Type{Id: int32(types.T_uint16)}, "select n_name + n_comment from nation", types.T_uint16},
 		{planpb.Type{Id: int32(types.T_uint16)}, "select if(n_nationkey = 1, n_name, n_name) + n_comment from nation", types.T_uint16},
 	} {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.tables["nation"].Cols[1].Typ = tc.storage
 		pl, err := runOneExprStmt(mock, t, tc.sql)
 		require.NoError(t, err)
@@ -120,7 +120,7 @@ func TestEnumSetArithmeticKeepsOtherOperandTypes(t *testing.T) {
 // columns and CHECK constraints keep the binding existing tables were saved
 // with.
 func TestEnumSetStringArithmeticKeepsStoredBinding(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
 	def := buildTableDumpLabelEraTableDef(t, compiler,
 		"create table t(e enum('1','9'), s set('1','9'), v varchar(20), g bigint generated always as (e + v) stored, check (v % s < 10))")
@@ -131,6 +131,5 @@ func TestEnumSetStringArithmeticKeepsStoredBinding(t *testing.T) {
 			return nil
 		}))
 	}
-	_, err := AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, def, def)
 }

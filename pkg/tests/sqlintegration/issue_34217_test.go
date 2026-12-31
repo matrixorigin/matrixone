@@ -34,19 +34,15 @@ import (
 func runMinusAllFilterFixture(t testing.TB, fn func(*sql.DB, context.Context)) {
 	t.Helper()
 	runSQLIntegration(t, func(cluster embed.Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 		defer func() { require.NoError(t, db.Close()) }()
 		db.SetMaxOpenConns(1)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		_, err = db.ExecContext(ctx, "create database minus_all_filter")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create database minus_all_filter")
 		defer cleanupSQLIntegration(t, cn, "drop database minus_all_filter")
-		_, err = db.ExecContext(ctx, "use minus_all_filter")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "use minus_all_filter")
 		fn(db, ctx)
 	})
 }
@@ -55,10 +51,8 @@ func minusAllFilterQueries(t testing.TB, db *sql.DB, ctx context.Context, n int)
 	t.Helper()
 	left, right := fmt.Sprintf("l_%d", n), fmt.Sprintf("r_%d", n)
 	for _, table := range []string{left, right} {
-		_, err := db.ExecContext(ctx, "create table "+table+" (k int not null, c char(32) not null)")
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, fmt.Sprintf("insert into %s select g.result,g.result from generate_series(1,%d) g", table, n))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "create table "+table+" (k int not null, c char(32) not null)")
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("insert into %s select g.result,g.result from generate_series(1,%d) g", table, n))
 	}
 	pred := fmt.Sprintf("k<=%d", n/2)
 	return fmt.Sprintf("select k,c from (select k,c from %s minus all select k,c from %s) q where %s", left, right, pred),
@@ -132,8 +126,7 @@ func runIssue34217MinusAllIntegerFilter(t *testing.T, db *sql.DB, ctx context.Co
 
 	exec := func(statement string) {
 		t.Helper()
-		_, err := db.ExecContext(ctx, statement)
-		require.NoError(t, err, statement)
+		testutils.RequireExec(t, ctx, db, statement)
 	}
 	exec("create table l(k int, c char(32))")
 	exec("create table r(k int, c char(32))")
@@ -151,8 +144,7 @@ func runIssue34217MinusAllIntegerFilter(t *testing.T, db *sql.DB, ctx context.Co
 	require.Equal(t, want, bag)
 	require.Equal(t, columns, actualColumns)
 
-	stmt, err := db.PrepareContext(ctx, set+" where k<=?")
-	require.NoError(t, err)
+	stmt := testutils.RequirePrepare(t, ctx, db, set+" where k<=?")
 	defer stmt.Close()
 	for _, bound := range []struct {
 		argument any
@@ -225,8 +217,7 @@ func runIssue34217MinusAllPreservesProjectionErrors(t *testing.T, db *sql.DB, ct
 		"insert into projection_left values (1,'a',10),(3,'b',1000)",
 		"insert into projection_right values (2,'c',20),(4,'d',1001)",
 	} {
-		_, err := db.ExecContext(ctx, statement)
-		require.NoError(t, err, statement)
+		testutils.RequireExec(t, ctx, db, statement)
 	}
 	for _, tc := range []struct {
 		name, left, right, value string

@@ -204,8 +204,7 @@ func TestSortRollupCostModelFallsBackWithoutStats(t *testing.T) {
 		 (select a,b from select_test.bind_select order by a,b) d
 		 group by d.a,d.b with rollup`, 1)
 	require.NoError(t, err)
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 	require.False(t, planHasSortRollup(queryPlan.GetQuery()))
 }
 
@@ -220,7 +219,7 @@ func TestSortRollupCostModelChargesEveryRollupLevel(t *testing.T) {
 			}
 		}
 		return &sortRollupProbe{
-			builder: NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false),
+			builder: NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false),
 			source: &Node{Stats: &Stats{
 				TableCnt: 1001,
 				Outcnt:   1000,
@@ -242,7 +241,7 @@ func TestSortRollupCostModelChargesEveryRollupLevel(t *testing.T) {
 }
 
 func TestSortRollupCostModelAccountsForBranchConcurrency(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	groupExprs := make([]*Expr, 20)
 	for i := range groupExprs {
 		groupExprs[i] = &Expr{
@@ -283,7 +282,7 @@ func TestSortRollupCostModelUsesHashSharingLowerEnvelope(t *testing.T) {
 			}
 		}
 		return &sortRollupProbe{
-			builder: NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false),
+			builder: NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false),
 			source: &Node{Stats: &Stats{
 				TableCnt: 1_000_001,
 				Outcnt:   1_000_000,
@@ -324,7 +323,7 @@ func TestSortRollupCostModelMatchesMeasuredShapeBoundary(t *testing.T) {
 		{name: "tiny-many-levels", rows: 256, levels: 12, ndv: 4, wantSort: false},
 		{name: "large-one-key", rows: 100000, levels: 1, ndv: 8, wantSort: false},
 	} {
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+		builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 		groupExprs := make([]*Expr, tc.levels)
 		for i := range groupExprs {
 			groupExprs[i] = &Expr{
@@ -352,7 +351,7 @@ func TestSortRollupCostModelMatchesMeasuredShapeBoundary(t *testing.T) {
 }
 
 func TestSortRollupCostModelChargesOrderedHighNDVFinalization(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	probe := &sortRollupProbe{
 		builder: builder,
 		source: &Node{Stats: &Stats{
@@ -385,7 +384,7 @@ func TestSortRollupCostModelChargesOrderedHighNDVFinalization(t *testing.T) {
 
 func TestSortRollupCostModelAccountsForOrderedInputReuse(t *testing.T) {
 	makeProbe := func(ordered bool) *sortRollupProbe {
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+		builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 		// The runtime pre-extends one output batch. Leave enough room for that
 		// batch so this test isolates the effect of reusing input order.
 		builder.aggSpillMem = 4 << 20
@@ -425,7 +424,7 @@ func TestSortRollupCostModelAccountsForOrderedInputReuse(t *testing.T) {
 }
 
 func TestSortRollupCostModelRejectsAggregateCapacityOverflow(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	builder.aggSpillMem = 100
 	probe := &sortRollupProbe{
 		builder: builder,
@@ -452,7 +451,7 @@ func TestSortRollupCostModelChargesOutputBatchCapacity(t *testing.T) {
 		`select a, b, count(*) from select_test.bind_select group by a, b with rollup`, 1)
 	require.NoError(t, err)
 	selectClause := stmts[0].(*tree.Select).Select.(*tree.SelectClause)
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	builder.aggSpillMem = 10_000
 	probe := &sortRollupProbe{
 		builder: builder,
@@ -488,7 +487,7 @@ func TestSortRollupCostModelChargesHiddenAggregateOutput(t *testing.T) {
 	extra := sortRollupAdditionalExprs(selectClause.Having, stmt.OrderBy)
 	require.Len(t, extra, 2, "the test query must contain HAVING and ORDER BY aggregate expressions")
 
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	builder.aggSpillMem = 700_000
 	probe := &sortRollupProbe{
 		builder: builder,
@@ -521,7 +520,7 @@ func TestSortRollupCostModelChargesHLLOutputCapacity(t *testing.T) {
 		`select a, hll_add_agg(b) from select_test.bind_select group by a with rollup`, 1)
 	require.NoError(t, err)
 	selectClause := stmts[0].(*tree.Select).Select.(*tree.SelectClause)
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	builder.aggSpillMem = 128 << 20
 	probe := &sortRollupProbe{
 		builder: builder,
@@ -547,7 +546,7 @@ func TestSortRollupCostModelChargesHLLOutputCapacity(t *testing.T) {
 }
 
 func TestSortRollupCostModelAcceptsKnownEmptyStats(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	probe := &sortRollupProbe{
 		builder: builder,
 		source: &Node{Stats: &Stats{
@@ -567,7 +566,7 @@ func TestSortRollupCostModelAcceptsKnownEmptyStats(t *testing.T) {
 }
 
 func TestSortRollupCostModelRejectsOverflow(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	probe := &sortRollupProbe{
 		builder: builder,
 		source: &Node{Stats: &Stats{
@@ -590,7 +589,7 @@ func TestSortRollupCostModelRejectsOverflow(t *testing.T) {
 }
 
 func TestSortRollupCostModelRejectsUnknownNDV(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	probe := &sortRollupProbe{
 		builder: builder,
 		source: &Node{Stats: &Stats{
@@ -608,7 +607,7 @@ func TestSortRollupCostModelRejectsUnknownNDV(t *testing.T) {
 
 func TestSortRollupCostModelRejectsInconsistentLeafStats(t *testing.T) {
 	probe := &sortRollupProbe{
-		builder: NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false),
+		builder: NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false),
 		source: &Node{
 			NodeType: plan.Node_TABLE_SCAN,
 			Stats:    &Stats{TableCnt: 100, Outcnt: 101, Cost: 100, Rowsize: 64},
@@ -629,7 +628,7 @@ func TestSortRollupCostModelRejectsUnboundedAggregateState(t *testing.T) {
 		`select a, group_concat(b) from select_test.bind_select group by a with rollup`, 1)
 	require.NoError(t, err)
 	selectClause := stmts[0].(*tree.Select).Select.(*tree.SelectClause)
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	probe := &sortRollupProbe{
 		builder: builder,
 		source: &Node{Stats: &Stats{
@@ -674,7 +673,7 @@ func TestSortRollupCostModelRejectsVariableWidthValueAggregate(t *testing.T) {
 
 func TestSortRollupCostModelUsesGroupUnitsForSmallSpillThreshold(t *testing.T) {
 	makeProbe := func(spillMem int64) *sortRollupCostEstimate {
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+		builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 		builder.aggSpillMem = spillMem
 		groupExprs := make([]*Expr, 3)
 		for i := range groupExprs {
@@ -712,7 +711,7 @@ func TestSortRollupCostModelUsesGroupUnitsForSmallSpillThreshold(t *testing.T) {
 
 func TestSortRollupCostModelUsesByteUnitsForSortSpill(t *testing.T) {
 	makeEstimate := func(sortSpillMem int64) *sortRollupCostEstimate {
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+		builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 		builder.sortSpillMem = sortSpillMem
 		probe := &sortRollupProbe{
 			builder: builder,
@@ -821,7 +820,7 @@ func buildAutoRollupPlanSQLWithStats(t *testing.T, rows float64, sql string, ndv
 
 func buildAutoRollupPlanSQLWithTypedStats(t *testing.T, rows float64, sql string, keyType types.T, ndvs ...float64) *Plan {
 	t.Helper()
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	table := mock.tables["bind_select"]
 	for _, column := range table.Cols {
 		column.Typ.Id = int32(keyType)
@@ -850,8 +849,7 @@ func buildAutoRollupPlanSQLWithTypedStats(t *testing.T, rows float64, sql string
 	}}
 	stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
-	queryPlan, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, ctx, stmts[0])
 	return queryPlan
 }
 
@@ -903,7 +901,7 @@ func buildAutoRollupPlanSQLWithControls(
 	// shared protocol calibration is covered by the direct cost-model probe.
 	rt.SetGlobalVariables("optimizer_hints", hints)
 
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	table := mock.tables["bind_select"]
 	statsCache := NewStatsCache()
 	stats := NewStatsInfo()
@@ -934,8 +932,7 @@ func buildAutoRollupPlanSQLWithControls(
 	}
 	stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
-	queryPlan, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, ctx, stmts[0])
 	return queryPlan
 }
 

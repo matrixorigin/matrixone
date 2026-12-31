@@ -20,12 +20,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func groupedSumTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
-	ctx := NewEmptyCompilerContext(newPlanTestProcess(t))
+	ctx := NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	b := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	keyType := plan.Type{Id: int32(types.T_int32), NotNullable: true}
 	valueType := plan.Type{Id: int32(types.T_decimal64), Width: 7, Scale: 2}
@@ -41,14 +42,12 @@ func groupedSumTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 		TableDef: &plan.TableDef{Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}, PkeyColName: "id"},
 			Name2ColIndex: map[string]int32{"id": 0, "label": 1},
 			Cols:          []*plan.ColDef{{Name: "id", Typ: keyType}, {Name: "label", Typ: attrType}}}}, nil)
-	on, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*plan.Expr{
+	on := mustBindFunction(t, b.GetContext(), "=", []*plan.Expr{
 		GetColExpr(keyType, factTag, 0), GetColExpr(keyType, dimTag, 0)})
-	require.NoError(t, err)
 	join := b.appendNode(&plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER,
 		Children: []int32{fact, dim}, OnList: []*plan.Expr{on}}, nil)
-	sum, err := BindFuncExprImplByPlanExpr(b.GetContext(), "sum",
+	sum := mustBindFunction(t, b.GetContext(), "sum",
 		[]*plan.Expr{GetColExpr(valueType, factTag, 1)})
-	require.NoError(t, err)
 	groupTag, sumTag := b.genNewBindTag(), b.genNewBindTag()
 	agg := b.appendNode(&plan.Node{NodeType: plan.Node_AGG, Children: []int32{join},
 		BindingTags: []int32{groupTag, sumTag}, GroupingFlag: []bool{true},
@@ -176,8 +175,7 @@ func TestGroupedExtremaPushdown(t *testing.T) {
 	agg, join := b.qry.Nodes[3], b.qry.Nodes[2]
 	fact, dim := b.qry.Nodes[join.Children[0]], b.qry.Nodes[join.Children[1]]
 	bind := func(name string, arg *plan.Expr) *plan.Expr {
-		m, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, []*plan.Expr{arg})
-		require.NoError(t, err)
+		m := mustBindFunction(t, b.GetContext(), name, []*plan.Expr{arg})
 		return m
 	}
 	decimal := agg.AggList[0].GetF().Args[0]
@@ -198,7 +196,6 @@ func TestGroupedExtremaPushdown(t *testing.T) {
 	}
 	tags := map[int32]bool{fact.BindingTags[0]: true}
 	require.False(t, b.canPreaggregateMeasure(bind("max", GetColExpr(dim.TableDef.Cols[0].Typ, dim.BindingTags[0], 0)), tags))
-	negated, err := BindFuncExprImplByPlanExpr(b.GetContext(), "unary_plus", []*plan.Expr{DeepCopyExpr(decimal)})
-	require.NoError(t, err)
+	negated := mustBindFunction(t, b.GetContext(), "unary_plus", []*plan.Expr{DeepCopyExpr(decimal)})
 	require.False(t, b.canPreaggregateMeasure(bind("min", negated), tags), "do not evaluate extra expressions on unmatched facts")
 }

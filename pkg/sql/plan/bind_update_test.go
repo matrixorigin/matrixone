@@ -16,10 +16,12 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -29,13 +31,12 @@ import (
 )
 
 func TestUpdateChangedRowsPredicateCastsMixedNumericRHS(t *testing.T) {
-	ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext()
+	ctx := newTestOptimizer(t).CurrentContext()
 	stmts, err := mysql.Parse(ctx.GetContext(),
 		"UPDATE constraint_test.t_on_update_gen SET val = CASE WHEN id = 1 THEN 111 ELSE val END WHERE id IN (1,2)",
 		1)
 	require.NoError(t, err)
-	plan, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	plan := mustBuildPlan(t, ctx, stmts[0])
 
 	found := false
 	foundCast := false
@@ -70,7 +71,7 @@ func TestOnUpdateReusesFinalVolatileAssignment(t *testing.T) {
 		"t.id = t.id, t.val = IF(RAND() < 0.5, 0, 1)",
 	} {
 		t.Run(assignments, func(t *testing.T) {
-			ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext()
+			ctx := newTestOptimizer(t).CurrentContext()
 			target := "constraint_test.t_on_update_gen"
 			if strings.Contains(assignments, "t.") {
 				target += " AS t JOIN constraint_test.t_on_update_gen AS u ON t.id = u.id"
@@ -78,8 +79,7 @@ func TestOnUpdateReusesFinalVolatileAssignment(t *testing.T) {
 			stmts, err := mysql.Parse(ctx.GetContext(), "UPDATE "+target+" SET "+assignments, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			p, err := BuildPlan(ctx, stmts[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmts[0])
 			calls := 0
 			for _, node := range p.GetQuery().Nodes {
 				for _, expr := range node.ProjectList {
@@ -314,7 +314,7 @@ func findUpdateSecondaryIndexLookupJoin(t *testing.T, query *planpb.Query) *plan
 
 func TestUpdateIndexLookupBuildSideUsesScanWidthBehindProject(t *testing.T) {
 	newOptimizer := func() Optimizer {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		indexTableName := catalog.SecondaryIndexTableNamePrefix + "update_build_side"
 		mainTable := mock.ctxt.tables["index_hint_t"]
@@ -391,8 +391,7 @@ func TestUpdateIndexLookupBuildSideUsesScanWidthBehindProject(t *testing.T) {
 		{name: "ordered limit", sql: "UPDATE index_hint_t SET k = concat(k, 'x') ORDER BY id LIMIT 10"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newOptimizer(), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newOptimizer(), test.sql)
 			query := logicPlan.GetQuery()
 			require.NotNil(t, query)
 			join := findUpdateSecondaryIndexLookupJoin(t, query)
@@ -421,7 +420,7 @@ func TestUpdateIndexLookupBuildSideUsesScanWidthBehindProject(t *testing.T) {
 
 func TestUpdateIndexLookupBuildSidePreservesNarrowTarget(t *testing.T) {
 	newOptimizer := func() Optimizer {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		mainTable := mock.ctxt.tables["index_hint_t"]
 		mainTable.Indexes = mainTable.Indexes[:1]
@@ -457,8 +456,7 @@ func TestUpdateIndexLookupBuildSidePreservesNarrowTarget(t *testing.T) {
 		}}
 	}
 
-	logicPlan, err := runOneStmt(newOptimizer(), t, "UPDATE index_hint_t SET a = a + 1")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, newOptimizer(), "UPDATE index_hint_t SET a = a + 1")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	join := findUpdateSecondaryIndexLookupJoin(t, query)
@@ -480,13 +478,12 @@ func TestUpdateIndexLookupBuildSidePreservesNarrowTarget(t *testing.T) {
 
 func TestUpdateNextvalAssignmentIsAboveLimit(t *testing.T) {
 	newOptimizer := func() Optimizer {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		addIndexHintChoiceTableForTest(mock)
 		mock.ctxt.tables["index_hint_t"].Indexes = nil
 		return mock
 	}
-	logicPlan, err := runOneStmt(newOptimizer(), t, "UPDATE index_hint_t SET a = NEXTVAL('s') LIMIT 1")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, newOptimizer(), "UPDATE index_hint_t SET a = NEXTVAL('s') LIMIT 1")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 
@@ -539,15 +536,17 @@ func TestUpdateNextvalGeneratedColumnUsesMaterializedAssignment(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		generated string
+		selection string
 	}{
-		{name: "dependent", generated: "g bigint generated always as (n + 1) stored"},
-		{name: "independent", generated: "g bigint generated always as (42) stored"},
+		{name: "dependent", generated: "g bigint generated always as (n + 1) stored", selection: "order by id limit 1"},
+		{name: "independent", generated: "g bigint generated always as (42) stored", selection: "order by id limit 1"},
+		{name: "without limit", generated: "g bigint generated always as (n) stored", selection: "where id = 1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := admissionPrefixFixtureContext(t,
 				"create table constraint_test.t_on_update_gen (id int primary key,n bigint,"+test.generated+")")
 			logicPlan := admissionPrefixBuildPlan(t, ctx,
-				"update constraint_test.t_on_update_gen set n=nextval('s') order by id limit 1")
+				"update constraint_test.t_on_update_gen set n=nextval('s') "+test.selection)
 			calls := admissionPrefixFuncCounts(t, logicPlan)["nextval"]
 			require.Equal(t, 1, calls,
 				"generated recomputation must consume the materialized assignment, not a second volatile RHS")
@@ -794,6 +793,109 @@ func TestPrimaryKeyUpdatedDetectsSingleAndCompositeKeys(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, primaryKeyUpdated(tt.tableDef, tt.updateCols))
+		})
+	}
+}
+
+func TestUpdateIgnoreRepeatedTargetGeneratedColumnProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "repeated target first",
+			sql: "UPDATE IGNORE constraint_test.t_on_update_gen a, constraint_test.t_on_update_gen b, " +
+				"constraint_test.t_on_update j SET a.val=2, b.val=2, j.val=3",
+		},
+		{
+			name: "independent target first",
+			sql: "UPDATE IGNORE constraint_test.t_on_update j, constraint_test.t_on_update_gen b, " +
+				"constraint_test.t_on_update_gen a SET j.val=3, b.val=2, a.val=2",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			built := mustPlan(t, newTestOptimizer(t), tc.sql)
+			require.True(t, slices.ContainsFunc(built.GetQuery().Nodes, func(node *planpb.Node) bool {
+				return node.NodeType == planpb.Node_MULTI_UPDATE
+			}), "expected a write plan")
+		})
+	}
+}
+
+func TestMergeRepeatedTargetRejectsInvalidOldProjection(t *testing.T) {
+	const key = "a.g"
+	for _, tc := range []struct {
+		name     string
+		position func(width int32) int32
+	}{
+		{name: "missing"},
+		{name: "negative", position: func(int32) int32 { return -1 }},
+		{name: "past end", position: func(width int32) int32 { return width }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestOptimizer(t).CurrentContext()
+			stmt, err := mysql.ParseOne(ctx.GetContext(),
+				"UPDATE IGNORE constraint_test.t_on_update_gen a, constraint_test.t_on_update_gen b SET a.val=2, b.val=3", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			dmlCtx := NewDMLContext()
+			require.NoError(t, dmlCtx.ResolveUpdateTables(ctx, stmt.(*tree.Update)))
+			require.Equal(t, []string{"a", "b"}, dmlCtx.aliases)
+			require.Equal(t, dmlCtx.tableDefs[0].TblId, dmlCtx.tableDefs[1].TblId)
+
+			builder := NewQueryBuilder(planpb.Query_UPDATE, ctx, false, false)
+			bindCtx := NewBindContext(builder, nil)
+			tag := builder.genNewBindTag()
+			source := &planpb.Node{NodeType: planpb.Node_PROJECT, BindingTags: []int32{tag}}
+			oldPositions := make(map[string]int32)
+			colOffsets := make([]int32, len(dmlCtx.aliases))
+			for i, alias := range dmlCtx.aliases {
+				colOffsets[i] = int32(len(source.ProjectList))
+				inputTag := builder.genNewBindTag()
+				for j, col := range dmlCtx.tableDefs[i].Cols {
+					oldPositions[alias+"."+col.Name] = int32(len(source.ProjectList))
+					source.ProjectList = append(source.ProjectList, GetColExpr(col.Typ, inputTag, int32(j)))
+				}
+			}
+
+			// b contributes an effective generated assignment for g. The
+			// shared layout must reserve its counterpart in a using a's OLD g.
+			newPositions := make(map[string]int32)
+			for _, assigned := range []string{"a.val", "b.val", "b.g"} {
+				old := oldPositions[assigned]
+				newPositions[assigned] = old
+				oldPositions[assigned] = int32(len(source.ProjectList))
+				source.ProjectList = append(source.ProjectList, DeepCopyExpr(source.ProjectList[old]))
+			}
+			assigned := collectPhysicalTargetAssignedCols(dmlCtx, newPositions)
+			activePositions := make([]int32, len(dmlCtx.aliases))
+			for i := range activePositions {
+				activePositions[i] = int32(len(source.ProjectList))
+				source.ProjectList = append(source.ProjectList, makePlan2BoolConstExprWithType(true))
+			}
+			width := len(source.ProjectList)
+			id := builder.appendNode(source, bindCtx)
+
+			// Remove or corrupt only the OLD location. Slot zero is a.id,
+			// so a missing key must not silently use the map's zero value.
+			require.Positive(t, oldPositions[key])
+			require.Contains(t, oldPositions, "a.id")
+			require.Zero(t, oldPositions["a.id"])
+			if tc.position == nil {
+				delete(oldPositions, key)
+			} else {
+				oldPositions[key] = tc.position(int32(width))
+			}
+			_, merged, _, err := builder.mergeSamePhysicalTargetAssignments(
+				bindCtx, id, source, tag, dmlCtx, oldPositions, newPositions,
+				activePositions, assigned, colOffsets, true, true, true,
+			)
+			require.ErrorContains(t, err, "missing OLD update projection for repeated target column "+key)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+			require.Nil(t, merged)
+			require.NotContains(t, newPositions, key)
+			require.Len(t, source.ProjectList, width)
+			require.Len(t, builder.qry.Nodes, 1, "must reject before emitting any branches")
 		})
 	}
 }

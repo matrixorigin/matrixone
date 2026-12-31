@@ -26,7 +26,7 @@ function proveSync(remote, previous, next) {
   const hosted = remote.startsWith('https://github.com/');
   if (hosted && (!process.env.CI_PROOF_TMP || process.platform !== 'linux'))
     throw Error('Bounded proof worker unavailable');
-  const ids = [previous.base, previous.head, next.base, next.head];
+  const ids = [previous.head, previous.base, next.head, next.base];
   if (!ids.every(id => typeof id === 'string' && sha.test(id))) throw Error('Invalid revision');
   const cwd = mkdtempSync(join(process.env.CI_PROOF_TMP || tmpdir(), 'ci-proof-'));
   const deadline = Date.now() + 120000;

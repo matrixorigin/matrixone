@@ -27,8 +27,7 @@ import (
 // projection, requiring a function call.
 func headFuncCall(t *testing.T, sql string) *tree.FuncExpr {
 	t.Helper()
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	sel, ok := stmt.(*tree.Select)
 	require.True(t, ok, sql)
 	sc, ok := sel.Select.(*tree.SelectClause)
@@ -41,8 +40,7 @@ func headFuncCall(t *testing.T, sql string) *tree.FuncExpr {
 
 func selectHeadExpr(t *testing.T, sql string) tree.Expr {
 	t.Helper()
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	sel, ok := stmt.(*tree.Select)
 	require.True(t, ok, sql)
 	sc, ok := sel.Select.(*tree.SelectClause)
@@ -116,8 +114,7 @@ func TestSerialFunctionBoundaryParity(t *testing.T) {
 	require.Error(t, err)
 
 	// `serial` remains usable as table and column identifier.
-	stmt, err := ParseOne(context.Background(), "create table serial (a int)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, context.Background(), "create table serial (a int)")
 	require.IsType(t, &tree.CreateTable{}, stmt)
 
 	col := selectHeadExpr(t, "select serial from serial")

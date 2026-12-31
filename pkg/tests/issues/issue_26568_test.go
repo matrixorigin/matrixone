@@ -54,15 +54,13 @@ func TestIssue26568ExplainMultiCNHashJoin(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn0, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, c, 0)
 		dbName := strings.ToLower(testutils.GetDatabaseName(t))
 		cn0Port := cn0.GetServiceConfig().CN.Frontend.Port
 		setupIssue26568Tables(t, ctx, cn0Port, dbName)
 
 		for _, index := range []int{0, 1} {
-			cn, err := c.GetCNService(index)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, index)
 			t.Run(fmt.Sprintf("coordinator-cn-%d", index), func(t *testing.T) {
 				runIssue26568ExplainAttack(t, ctx, cn.GetServiceConfig().CN.Frontend.Port, dbName,
 					issue26568ExplainAttack{
@@ -180,12 +178,10 @@ func setupIssue26568Tables(t *testing.T, ctx context.Context, port int64, dbName
 
 func openIssue26568Conn(t *testing.T, ctx context.Context, port int64) *sql.Conn {
 	t.Helper()
-	db, err := sql.Open("mysql", issue26568DSN(port))
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, issue26568DSN(port))
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	return conn
 }
 
@@ -194,8 +190,7 @@ func cleanupIssue26568Database(t *testing.T, port int64, dbName string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	db, err := sql.Open("mysql", issue26568DSN(port))
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, issue26568DSN(port))
 	defer func() { require.NoError(t, db.Close()) }()
 	issue26568Exec(t, ctx, db, "set role moadmin")
 	issue26568Exec(t, ctx, db, "drop database if exists `"+dbName+"`")

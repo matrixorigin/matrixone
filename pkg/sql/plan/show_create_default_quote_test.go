@@ -27,7 +27,7 @@ import (
 // SHOW CREATE TABLE must print a string default so that replaying the
 // output stores the same default (#31066).
 func TestShowCreateTableStringDefaultRoundTrip(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	const sourceSQL = "create table t_default_quote (" +
 		"a varchar(10) default 'it''s', " +
 		"b varchar(10) default 'x`y', " +
@@ -111,8 +111,7 @@ func TestAlterCopyDefaultUsesInternalParserMode(t *testing.T) {
 				require.NoError(t, err)
 				alter := built.GetDdl().GetAlterTable()
 				// Match the ordinary-mode parser used by the internal SQL executor.
-				replay, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
-				require.NoError(t, err, alter.CreateTmpTableSql)
+				replay := mustParseStmt(t, t.Context(), alter.CreateTmpTableSql)
 				rebuilt, err := BuildPlan(&mock.ctxt, replay, false, nil)
 				replay.Free()
 				require.NoError(t, err)
@@ -125,5 +124,48 @@ func TestAlterCopyDefaultUsesInternalParserMode(t *testing.T) {
 				require.True(t, proto.Equal(before, source), "COPY planning must not rewrite source defaults")
 			}
 		})
+	}
+}
+
+// Both expressions are valid without the backticks, but then reference x and y
+// instead of the single column named x-y. Compare bindings after replay.
+func TestShowCreateTableExpressionIdentifiers(t *testing.T) {
+	mock := newTestOptimizer(t)
+	source, err := buildTestCreateTableStmtForMode(t, mock, "create table t("+
+		"x int, y int, `x-y` int, `select` int, `a``b` int, "+
+		"`begin` int, `offset` int, `count` int, "+
+		"gc int as (`begin`+`offset`+`count`) stored, dc int default (`begin`+`offset`+`count`), "+
+		"g int as (`x-y`+1) stored, h int default (`x-y`+1), "+
+		"v int as (abs(`select`)+`a``b`) virtual, "+
+		"s varchar(32) default (concat(`x-y`, 'a\\\\b')), "+
+		"d int as (x-y+1) stored)", "")
+	require.NoError(t, err)
+	require.Contains(t, FindColumn(source.Cols, "g").GeneratedCol.OriginString, "`x-y`")
+	require.Contains(t, FindColumn(source.Cols, "h").Default.OriginString, "`x-y`")
+	require.Contains(t, FindColumn(source.Cols, "d").GeneratedCol.OriginString, "x - y")
+
+	for _, sql := range []string{
+		FindColumn(source.Cols, "gc").GeneratedCol.OriginString,
+		FindColumn(source.Cols, "dc").Default.OriginString,
+	} {
+		require.Contains(t, sql, "`begin`")
+		require.Contains(t, sql, "`count`")
+	}
+
+	for _, mode := range []string{"", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES", "IGNORE_SPACE"} {
+		mock.ctxt.SetSqlModeOverride(mode)
+		ddl, parsed, err := ConstructCreateTableSQL(&mock.ctxt, source, nil, false, nil)
+		if parsed != nil {
+			parsed.Free()
+		}
+		require.NoError(t, err)
+		replayed, err := buildTestCreateTableStmtForMode(t, mock, ddl, mode)
+		require.NoError(t, err, ddl)
+		for _, name := range []string{"g", "h", "v", "s", "d", "gc", "dc"} {
+			before, after := FindColumn(source.Cols, name), FindColumn(replayed.Cols, name)
+			require.NotNil(t, after)
+			require.True(t, proto.Equal(before.Default.Expr, after.Default.Expr), "%s: %s", name, ddl)
+			require.True(t, proto.Equal(before.GeneratedCol.GetExpr(), after.GeneratedCol.GetExpr()), "%s: %s", name, ddl)
+		}
 	}
 }

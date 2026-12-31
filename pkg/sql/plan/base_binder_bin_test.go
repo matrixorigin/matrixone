@@ -37,8 +37,7 @@ func TestBinBinaryNumericLiteralsUseUnsignedNumericPath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			expr := makePlan2StringConstExprWithType(tc.value, true)
 			expr.GetLit().LiteralForm = tc.form
-			bound, err := BindFuncExprImplByPlanExpr(ctx, "bin", []*Expr{expr})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, ctx, "bin", []*Expr{expr})
 			fn := bound.GetF()
 			require.NotNil(t, fn)
 			require.Len(t, fn.Args, 1)
@@ -59,8 +58,7 @@ func TestBinStringOperandsKeepPrefixPath(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			bound, err := BindFuncExprImplByPlanExpr(context.Background(), "bin", []*Expr{tc.expr})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, context.Background(), "bin", []*Expr{tc.expr})
 			fn := bound.GetF()
 			require.NotNil(t, fn)
 			require.Len(t, fn.Args, 1)
@@ -85,8 +83,7 @@ func TestConvBinaryNumericLiteralsUseBitNumericPath(t *testing.T) {
 			expr.GetLit().LiteralForm = tc.form
 			fromBase := makePlan2Int64ConstExprWithType(2)
 			toBase := makePlan2Int64ConstExprWithType(10)
-			bound, err := BindFuncExprImplByPlanExpr(ctx, "conv", []*Expr{expr, fromBase, toBase})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, ctx, "conv", []*Expr{expr, fromBase, toBase})
 			fn := bound.GetF()
 			require.NotNil(t, fn)
 			require.Len(t, fn.Args, 3)
@@ -113,14 +110,12 @@ func TestBinaryNumericLiteralWidthBoundaries(t *testing.T) {
 			}
 
 			t.Run("empty stays on string path for NULL semantics", func(t *testing.T) {
-				bound, err := BindFuncExprImplByPlanExpr(ctx, name, argsFor(""))
-				require.NoError(t, err)
+				bound := mustBindFunction(t, ctx, name, argsFor(""))
 				require.Equal(t, types.T_char, makeTypeByPlan2Expr(bound.GetF().Args[0]).Oid)
 			})
 
 			t.Run("wide value is bounded to numeric zero", func(t *testing.T) {
-				bound, err := BindFuncExprImplByPlanExpr(ctx, name, argsFor(string(make([]byte, 9))))
-				require.NoError(t, err)
+				bound := mustBindFunction(t, ctx, name, argsFor(string(make([]byte, 9))))
 				require.Equal(t, types.T_uint64, makeTypeByPlan2Expr(bound.GetF().Args[0]).Oid)
 			})
 		})

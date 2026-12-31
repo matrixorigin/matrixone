@@ -22,6 +22,7 @@ option go_package = "github.com/matrixorigin/matrixone/pkg/pb/logservice";
 import "github.com/gogo/protobuf/gogoproto/gogo.proto";
 import "google/protobuf/timestamp.proto";
 import "metadata.proto";
+import "timestamp.proto";
 
 option (gogoproto.goproto_enum_prefix_all) = false;
 option (gogoproto.sizer_all) = false;
@@ -202,6 +203,8 @@ message CNStoreHeartbeat {
   // heartbeats replayed during a stopped upgrade carry neither signal.
   bool RegisterGCReader = 28;
   bool GCReadersDrained = 29;
+  // UUID generation carried by persisted 4.2-dev heartbeats.
+  string Legacy42GCGeneration = 30;
 }
 
 // CNAllocateID is the periodic message sent tp the HAKeeper by CN stores.
@@ -522,6 +525,7 @@ enum HAKeeperUpdateType {
   CatalogMetadataBarrierUpdate = 23;
   // Applies membership delivery checks using the committed LogStore policy.
   GuardedLogHeartbeatUpdate = 24;
+  Legacy42UpdateGCReader = 25;
 }
 
 // HAKeeperState state transition diagram
@@ -792,6 +796,8 @@ message CNStoreInfo {
   int64           UpTime             = 15;
   string       ShardServiceAddress   = 16;
   string          CommitID           = 17;
+  // Routing generation used by the 4.2-dev fencing command on replay.
+  string Legacy42GCGeneration = 30;
   // CommandDeliveryAckSupported reports whether this CN can use the
   // non-destructive acknowledged schedule-command protocol. It is copied
   // from CNStoreHeartbeat so HAKeeper can gate activation and admission.
@@ -884,6 +890,9 @@ message ClusterDetails {
   ViewMetadataAdmission ViewMetadataAdmission = 6;
   // Additional non-routable processes that may still own snapshots.
   repeated CNStore RetainedGCReaders = 7 [(gogoproto.nullable) = false];
+  // Field 8 was the 4.2-dev registry. Publish only the outstanding count.
+  reserved 8;
+  uint32 Legacy42GCReaderCount = 9;
 }
 
 // ClusterInfo provides a global view of all shards in the cluster. It
@@ -1072,11 +1081,51 @@ message HAKeeperRSMState {
   // Highest retired GC reader generation for each CN UUID. A lower or equal
   // generation cannot be resurrected by a delayed heartbeat.
   map<string, uint64> RetiredGCReaderGenerations = 50;
+  // The UUID registry is carried across snapshots for 4.2-dev log replay.
+  Legacy42GCReaderRegistry Legacy42GCReaders = 51;
 }
 
 message GCReader {
   string UUID = 1;
   string QueryAddress = 2;
+}
+
+// Legacy42GCReader and its registry/updates preserve the 4.2-dev Raft format.
+message Legacy42GCReader {
+  string CNID = 1;
+  string Generation = 2;
+  string QueryAddress = 3;
+}
+
+message Legacy42GCReaderRegistry {
+  uint64 Revision = 1;
+  map<string, Legacy42GCReader> Readers = 2 [(gogoproto.nullable) = false];
+  timestamp.Timestamp RemoteCutoff = 3 [(gogoproto.nullable) = false];
+}
+
+message Legacy42GCReaderUpdate {
+  enum Action {
+    Legacy42UnknownGCReaderAction = 0;
+    Legacy42RegisterGCReader = 1;
+    Legacy42DrainGCReader = 2;
+    Legacy42RetireFencedGCReader = 3;
+    Legacy42AdvanceGCRemoteCutoff = 4;
+  }
+  Action action = 1;
+  Legacy42GCReader Reader = 2 [(gogoproto.nullable) = false];
+  uint64 Revision = 3;
+  timestamp.Timestamp RemoteCutoff = 4 [(gogoproto.nullable) = false];
+}
+
+// Legacy42TNWALAssignmentEntry is the old map entry in bare RSM snapshots.
+// The mapping has no consumer on main.
+message Legacy42TNWALAssignmentEntry {
+  message Assignment {
+    uint64 ReplicaID = 1;
+    uint64 Epoch = 2;
+  }
+  uint64 ShardID = 1;
+  Assignment Value = 2 [(gogoproto.nullable) = false];
 }
 
 // CatalogMetadataBarrierPhase is the durable catalog metadata lifecycle phase.

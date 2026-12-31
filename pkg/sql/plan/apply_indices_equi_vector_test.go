@@ -61,8 +61,7 @@ func equiVectorPlanFixture(t *testing.T, sql string, unique bool) *plan.Query {
 	require.NoError(t, err)
 	require.Len(t, statements, 1)
 	defer statements[0].Free()
-	p, err := BuildPlan(ctx, statements[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, statements[0])
 	if prepare := p.GetDcl().GetPrepare(); prepare != nil {
 		return prepare.Plan.GetQuery()
 	}
@@ -71,7 +70,7 @@ func equiVectorPlanFixture(t *testing.T, sql string, unique bool) *plan.Query {
 
 func TestEquiVectorTopKPublicPlan(t *testing.T) {
 	for _, unique := range []bool{false, true} {
-		for _, tc := range []struct{ name, sql string }{
+		for _, tc := range []namedSQL{
 			{"plain", `select a.id,b.label from equi_chunks a join equi_documents b on a.document_id=b.document_id
 				where l2_distance(a.v,'[0,0]')<=0.5 order by l2_distance(a.v,'[0,0]') limit 2`},
 			{"pre", `select a.id,b.label from equi_chunks a join equi_documents b on a.document_id=b.document_id
@@ -103,7 +102,7 @@ func TestEquiVectorTopKPublicPlan(t *testing.T) {
 }
 
 func TestEquiVectorTopKConservativeBoundaries(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"force", `select a.id from equi_chunks a join equi_documents b on a.document_id=b.document_id
 			order by l2_distance(a.v,'[0,0]') limit 2 by rank with option 'mode=force'`},
 		{"post", `select a.id from equi_chunks a join equi_documents b on a.document_id=b.document_id

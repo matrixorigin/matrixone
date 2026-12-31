@@ -244,8 +244,7 @@ func TestLeastGreatestPromoteVarcharMetadataWhenWidthsDiffer(t *testing.T) {
 	}
 	for _, name := range []string{"least", "greatest"} {
 		t.Run(name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, name, inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, name, inputs)
 			require.Equal(t, types.T_varchar, resolved.GetReturnType().Oid)
 			require.Equal(t, int32(types.MaxVarcharLen), resolved.GetReturnType().Width)
 		})
@@ -585,8 +584,7 @@ func TestLeastGreatestFunctionResolution(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			for _, fnName := range []string{"greatest", "least"} {
-				fn, err := GetFunctionByName(ctx, fnName, c.args)
-				require.NoError(t, err, fnName)
+				fn := mustResolveFunction(t, ctx, fnName, c.args)
 				require.Equal(t, c.wantReturn, fn.GetReturnType().Oid, fnName)
 				targets, shouldCast := fn.ShouldDoImplicitTypeCast()
 				require.Equal(t, c.wantCast, shouldCast, fnName)
@@ -673,8 +671,7 @@ func TestLeastGreatestStringResolutionPreservesMergedCharset(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			for _, functionName := range []string{"least", "greatest"} {
-				fn, err := GetFunctionByName(context.Background(), functionName, test.inputs)
-				require.NoError(t, err)
+				fn := mustResolveFunction(t, context.Background(), functionName, test.inputs)
 				require.Equal(t, test.wantOID, fn.GetReturnType().Oid)
 				require.Equal(t, test.wantCharset, fn.GetReturnType().Charset)
 				if test.wantWidth != 0 {
@@ -702,9 +699,7 @@ func TestLeastGreatestSameTextOIDKeepsUnboundedWidth(t *testing.T) {
 		types.T_text, types.MaxTinyTextLen, 0, types.CharsetUTF8MB4Bin)
 
 	for _, functionName := range []string{"least", "greatest"} {
-		fn, err := GetFunctionByName(
-			context.Background(), functionName, []types.Type{generalText, binaryTinyText})
-		require.NoError(t, err)
+		fn := mustResolveFunction(t, context.Background(), functionName, []types.Type{generalText, binaryTinyText})
 		require.Equal(t, types.T_text, fn.GetReturnType().Oid)
 		require.Equal(t, types.CharsetUTF8MB4Bin, fn.GetReturnType().Charset)
 		require.Zero(t, fn.GetReturnType().Width)
@@ -742,8 +737,7 @@ func TestLeastGreatestTemporalStringResolutionPreservesMergedCharset(t *testing.
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			for _, functionName := range []string{"least", "greatest"} {
-				fn, err := GetFunctionByName(context.Background(), functionName, test.inputs)
-				require.NoError(t, err)
+				fn := mustResolveFunction(t, context.Background(), functionName, test.inputs)
 				require.Equal(t, types.T_varchar, fn.GetReturnType().Oid)
 				require.Equal(t, types.CharsetUTF8MB4Bin, fn.GetReturnType().Charset)
 
@@ -950,8 +944,7 @@ func TestLeastGreatestHighPriorityResolution(t *testing.T) {
 		})
 
 		for _, name := range []string{"greatest", "least"} {
-			fn, err := GetFunctionByName(context.Background(), name, []types.Type{decimalScale75, decimalScale0})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, context.Background(), name, []types.Type{decimalScale75, decimalScale0})
 			require.Equal(t, types.T_float64, fn.GetReturnType().Oid)
 			targets, shouldCast := fn.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
@@ -1125,8 +1118,7 @@ func TestLeastGreatestYearNumericFunctionResolution(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, name := range []string{"greatest", "least"} {
-				fn, err := GetFunctionByName(context.Background(), name, []types.Type{types.T_year.ToType(), tc.numericTyp})
-				require.NoError(t, err)
+				fn := mustResolveFunction(t, context.Background(), name, []types.Type{types.T_year.ToType(), tc.numericTyp})
 				require.Equal(t, int32(leastGreatestYearNumericOverload), fn.overloadId)
 				require.Equal(t, tc.wantTarget, fn.GetReturnType().Oid)
 
@@ -1140,12 +1132,11 @@ func TestLeastGreatestYearNumericFunctionResolution(t *testing.T) {
 
 func TestLeastGreatestJSONTemporalFunctionResolution(t *testing.T) {
 	for _, name := range []string{"greatest", "least"} {
-		fn, err := GetFunctionByName(context.Background(), name, []types.Type{
+		fn := mustResolveFunction(t, context.Background(), name, []types.Type{
 			types.T_json.ToType(),
 			types.T_date.ToType(),
 			types.T_time.ToType(),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(2), fn.overloadId)
 		require.Equal(t, types.T_varchar, fn.GetReturnType().Oid)
 
@@ -1659,10 +1650,7 @@ func TestLeastGreatestStringCollationRevisionPreserved(t *testing.T) {
 
 	for _, name := range []string{"least", "greatest"} {
 		t.Run(name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(
-				context.Background(), name, []types.Type{native, narrow},
-			)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), name, []types.Type{native, narrow})
 			result := resolved.GetReturnType()
 			require.Equal(t, types.CharsetUTF8MB4UnicodeCI, result.Charset)
 			require.Equal(t, uint8(types.CollationVersionV1), result.CollationVersion)

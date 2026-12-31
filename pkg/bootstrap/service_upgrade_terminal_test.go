@@ -49,6 +49,11 @@ func TestTerminalUpgradeFailureRechecksCommittedProgress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			runtime.RunTest("", func(runtime.Runtime) {
 				exec := executor.NewMemExecutor2(func(sql string) (executor.Result, error) {
+					if sql == versions.LatestVersionSQL {
+						return recoveryVersionResult(t, versions.Version{
+							Version: "4.0.7", VersionOffset: 1, State: versions.StateReady,
+						}), nil
+					}
 					require.Contains(t, sql, "for update")
 					if tc.readErr != nil {
 						return executor.Result{}, tc.readErr
@@ -131,6 +136,11 @@ func TestUpgradeRetriesSharedMemoryPressure(t *testing.T) {
 				mp := mpool.MustNewZeroNoFixed()
 				defer mpool.DeleteMPool(mp)
 				readyExecutor := executor.NewMemExecutor2(func(sql string) (executor.Result, error) {
+					if sql == versions.LatestVersionSQL {
+						return recoveryVersionResult(t, versions.Version{
+							Version: "4.0.7", VersionOffset: 1, State: versions.StateReady,
+						}), nil
+					}
 					res := executor.NewMemResult([]types.Type{types.T_int32.ToType()}, mp)
 					res.NewBatchWithRowCount(1)
 					if err := executor.AppendFixedRows(res, 0, []int32{versions.StateReady}); err != nil {

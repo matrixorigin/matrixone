@@ -31,25 +31,21 @@ func TestIssue29322PreparedWideIntegerRebinding(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
+		db := testutils.OpenMySQL(t, issue27487DSN(cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		name := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, conn, "create database "+name)
+		testutils.RequireExec(t, ctx, conn, "create database "+name)
 		defer func() {
 			cleanup, done := context.WithTimeout(context.Background(), 20*time.Second)
 			defer done()
-			_, err := conn.ExecContext(cleanup, "drop database if exists "+name)
-			require.NoError(t, err)
+			testutils.RequireExec(t, cleanup, conn, "drop database if exists "+name)
 		}()
-		mustExec(t, ctx, conn, "use "+name)
-		mustExec(t, ctx, conn, "create table t(id int,k int,key idx(k))")
-		mustExec(t, ctx, conn, "insert into t values(1,-2147483648),(2,42),(3,128),(4,2147483647),(5,null)")
+		testutils.RequireExec(t, ctx, conn, "use "+name)
+		testutils.RequireExec(t, ctx, conn, "create table t(id int,k int,key idx(k))")
+		testutils.RequireExec(t, ctx, conn, "insert into t values(1,-2147483648),(2,42),(3,128),(4,2147483647),(5,null)")
 		read := func(rows *sql.Rows) []int {
 			var result []int
 			for rows.Next() {
@@ -62,8 +58,7 @@ func TestIssue29322PreparedWideIntegerRebinding(t *testing.T) {
 		for _, predicate := range []string{"k=?", "k>?", "k in (?,?)", "k not in (?,?)"} {
 			func() {
 				query := "select id from t where " + predicate + " order by id"
-				stmt, err := conn.PrepareContext(ctx, query)
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, query)
 				defer stmt.Close()
 				// Cross each narrowing boundary and return to the original range on the
 				// same server statement. NULL/fractional bindings cannot inherit its proof.
@@ -105,8 +100,7 @@ func TestIssue29322PreparedWideIntegerRebinding(t *testing.T) {
 				}
 			}()
 		}
-		arithmetic, err := conn.PrepareContext(ctx, "select ?+1")
-		require.NoError(t, err)
+		arithmetic := testutils.RequirePrepare(t, ctx, conn, "select ?+1")
 		defer arithmetic.Close()
 		for _, value := range []int64{42, 2147483647, 2147483648, 42} {
 			var result int64

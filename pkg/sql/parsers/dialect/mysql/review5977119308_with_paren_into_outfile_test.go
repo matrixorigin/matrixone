@@ -32,8 +32,7 @@ import (
 // LIMIT / ORDER BY branches already use.
 func TestWithParenBareBodyCarriesRootIntoOutfileExport(t *testing.T) {
 	sql := "WITH cte AS (SELECT 1 AS a) (SELECT a FROM cte INTO OUTFILE '/tmp/outfile-actual-result.csv')"
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	sel, ok := stmt.(*tree.Select)
 	require.True(t, ok, sql)
 	require.NotNil(t, sel.Ep, "bare parenthesized WITH body must surface the nested export on the root select: %s", sql)
@@ -54,8 +53,7 @@ func TestWithParenSuffixFormsKeepRootIntoOutfileExport(t *testing.T) {
 		"WITH cte AS (SELECT 1 AS a) (SELECT a FROM cte INTO OUTFILE '/tmp/outfile-actual-result.csv') LIMIT 1",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			sel, ok := stmt.(*tree.Select)
 			require.True(t, ok, sql)
 			require.NotNil(t, sel.Ep, "outer suffix forms keep the export on the root select: %s", sql)
@@ -78,8 +76,7 @@ func TestWithParenWithoutOutfileKeepsRootEpNil(t *testing.T) {
 		"WITH cte AS (SELECT 1 AS a) (SELECT a FROM cte) ORDER BY a",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			stmt := mustParseStatement(t, context.Background(), sql)
 			sel, ok := stmt.(*tree.Select)
 			require.True(t, ok, sql)
 			require.Nil(t, sel.Ep, "no OUTFILE in the tree means no root export: %s", sql)

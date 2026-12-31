@@ -29,8 +29,7 @@ func inequalityTestCol(typ types.T, tag int32) *plan.Expr {
 }
 
 func inequalityTestCmp(t *testing.T, op string, a, b *plan.Expr) *plan.Expr {
-	expr, err := BindFuncExprImplByPlanExpr(context.Background(), op, []*plan.Expr{a, b})
-	require.NoError(t, err)
+	expr := mustBindFunction(t, context.Background(), op, []*plan.Expr{a, b})
 	return expr
 }
 

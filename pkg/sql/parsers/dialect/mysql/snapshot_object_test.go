@@ -48,16 +48,14 @@ func TestCreateSnapshotObjectInfoPreservesQuotedDots(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStatement(t, t.Context(), tc.sql)
 			create, ok := stmt.(*tree.CreateSnapShot)
 			require.True(t, ok)
 			require.Equal(t, tree.Identifier(tc.db), create.Object.DatabaseName)
 			require.Equal(t, tree.Identifier(tc.tbl), create.Object.TableName)
 
 			formatted := tree.String(stmt, dialect.MYSQL)
-			reparsed, err := ParseOne(t.Context(), formatted, 1)
-			require.NoError(t, err, formatted)
+			reparsed := mustParseStatement(t, t.Context(), formatted)
 			roundTrip := reparsed.(*tree.CreateSnapShot)
 			require.Equal(t, create.Object.DatabaseName, roundTrip.Object.DatabaseName, formatted)
 			require.Equal(t, create.Object.TableName, roundTrip.Object.TableName, formatted)

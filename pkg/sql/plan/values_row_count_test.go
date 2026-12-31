@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -88,8 +86,7 @@ func TestStandaloneValuesRowsetRowCount(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			result := mustPlanSQL(t, tc.sql)
 			query := result.GetQuery()
 			scan := requireSingleValueScan(t, query)
 			if tc.noFromControl {
@@ -116,10 +113,8 @@ func TestStandaloneValuesRowsetRowCount(t *testing.T) {
 }
 
 func TestPreparedStandaloneValuesRowsetRowCount(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select * from (values row(?),row(?)) as v(a)", 1)
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	stmt := mustParseStmt(t, context.Background(), "select * from (values row(?),row(?)) as v(a)")
 	defer stmt.Free()
 
 	integer := types.T_int64.ToType()

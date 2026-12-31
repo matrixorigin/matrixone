@@ -24,6 +24,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -381,7 +382,7 @@ func TestResultColumnMySQLKeyFlagsWire(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := sqlplan.NewMockCompilerContext(false, newPlanTestProcess(t))
+			mock := sqlplan.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			compiler := &resultKeyMetadataCompiler{MockCompilerContext: mock, tables: make(map[string]*pb.TableDef)}
 			ddl := buildResultKeyMetadataPlan(t, compiler, tc.ddl)
 			table := ddl.GetDdl().GetCreateTable().GetTableDef()

@@ -48,8 +48,7 @@ func TestShowPublicationsAccountResolution(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newSes(nil, ctrl)
-			t.Cleanup(ses.Close)
+			ses := newPrivilegeSession(t, nil)
 			ctx := defines.AttachAccount(t.Context(), sysAccountID, rootID, moAdminRoleID)
 			const timestamp = "2026-01-01 00:00:00"
 			pubs := &MysqlResultSet{Columns: make([]Column, 12), Data: [][]interface{}{

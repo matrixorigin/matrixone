@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 func TestIssue27392JSONArrayAppend(t *testing.T) {
@@ -32,12 +33,10 @@ func TestIssue27392JSONArrayAppend(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		defer db.Close()
@@ -60,7 +59,7 @@ func TestIssue27392JSONArrayAppend(t *testing.T) {
 			`select json_array_append('{"arr":[]}', '$.arr', null)`).Scan(&nullResult))
 		require.False(t, nullResult.Valid)
 
-		_, err = db.ExecContext(ctx,
+		_, err := db.ExecContext(ctx,
 			`select json_array_append('{"arr":[]}', '$.*', 1)`)
 		require.ErrorContains(t, err, "invalid argument json_array_append")
 
@@ -71,15 +70,13 @@ func TestIssue27392JSONArrayAppend(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+dbName)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+dbName)
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db, "create database "+dbName)
+		testutils.RequireExec(t, ctx, db,
 			"create table "+dbName+".t(id int primary key, doc json)")
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"insert into "+dbName+`.t values (1, '{"arr":[1,2]}')`)
 
-		stmt, err := db.PrepareContext(ctx,
-			"update "+dbName+".t set doc=json_array_append(doc,?,?) where id=?")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, db, "update "+dbName+".t set doc=json_array_append(doc,?,?) where id=?")
 		defer stmt.Close()
 		_, err = stmt.ExecContext(ctx, "$.arr", int64(3), int64(1))
 		require.NoError(t, err)

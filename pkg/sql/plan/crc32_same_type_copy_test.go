@@ -40,7 +40,7 @@ func TestLegacyCRC32SameTypeCopyInputIdentity(t *testing.T) {
 		{"move_competing_input", "modify column updated_at json first", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			base := mock.ctxt.tables["t_on_update_gen"]
 			base.Indexes = nil
 			base.Name2ColIndex = make(map[string]int32, len(base.Cols))
@@ -68,8 +68,7 @@ func TestLegacyCRC32SameTypeCopyInputIdentity(t *testing.T) {
 			generated.Default = &planpb.Default{NullAbility: true}
 			original := proto.Clone(base).(*planpb.TableDef)
 
-			built, err := runOneStmt(mock, t, "alter table constraint_test.t_on_update_gen "+tc.clause)
-			require.NoError(t, err)
+			built := mustPlan(t, mock, "alter table constraint_test.t_on_update_gen "+tc.clause)
 			alter := built.GetDdl().GetAlterTable()
 			require.NotNil(t, alter)
 			require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)
@@ -92,8 +91,7 @@ func TestLegacyCRC32SameTypeCopyInputIdentity(t *testing.T) {
 			require.True(t, proto.Equal(want, replay.columns["g"].generated.Expr))
 			mock.ctxt.SetContext(ctx)
 			defer mock.ctxt.SetContext(parent)
-			rebuilt, err := runOneStmt(mock, t, alter.CreateTmpTableSql)
-			require.NoError(t, err)
+			rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql)
 			copied := FindColumn(rebuilt.GetDdl().GetCreateTable().TableDef.Cols, "g")
 			require.NotNil(t, copied)
 			require.NotNil(t, copied.GeneratedCol)

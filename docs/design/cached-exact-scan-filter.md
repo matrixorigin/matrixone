@@ -54,6 +54,77 @@ vectors or cache memory. Comparison kernels dispatch once per predicate/type;
 no per-row expression dispatcher, allocation, or indirect callback is added.
 Use the existing numeric comparison semantics, including signed Decimal64.
 
+### Selection words for 32-bit comparisons
+
+[PR #36581](https://github.com/matrixorigin/matrixone/pull/36581) packs comparison
+results directly into the scan's selection bitmap. For example, TPC-H Q12
+compares ship, commitment and receipt dates. Each comparison can only clear
+bits in the current selection, so later predicates cannot restore a deleted
+row or one that failed an earlier predicate.
+
+On ARM64 with Go 1.27 or later and `GOEXPERIMENT=simd`, a less-than comparison
+between two flat signed 32-bit columns, including DATE, processes 16 rows at
+a time. Each true lane contributes a distinct power of two. Summing those
+bits produces a 16-bit mask in row order. Up to four masks fill one 64-bit
+selection word. The scalar loop handles any remaining rows.
+
+For a 32-bit inclusive range, the scan tests `uint32(x) - lo <= span` with
+unsigned arithmetic. Subtraction wraps, so a signed interval crossing zero
+still works. For example, subtracting the encoding of −1 maps −1 and 0 to
+0 and 1. A signed upper bound can use the same test with the minimum signed
+value as its lower bound. The SIMD range loop needs a full word with more
+than 16 selected rows. Sparse words visit only set bits and partial words
+use scalar code. Builds without these SIMD kernels use scalar comparisons.
+
+`ExactScanState` reuses one word per 64 physical rows. It copies an owned
+input selection when enough words are available and reads other selections
+through `Bitmap.Word`. A NULL in either column clears that row. The scan
+reads NULL words directly only when `DirectWords` supplies enough usable
+words, so shifted and short views keep their logical row positions.
+`InitReadOnlyWords` exposes the result without a serialized bitmap header
+and excludes bits past the block end from the count. The view is valid
+until the state is reused or closed.
+
+`TestExactScan32BitPositions` checks each output bit and a range crossing
+zero. `TestExactScan32Selection` reuses the state across block sizes with
+NULLs, shifted views and short selections. `TestExactScanRangeMatchesRowByRow`
+compares the range path with scalar predicates on both sides of the sparse
+threshold.
+
+The ARM64 SF100 comparison in #36581 measured Q12 at 346.5 ms before
+and 334.5 ms after the change across six paired link layouts. In the same
+runs, Q5 after Q4 took 514.9 ms before and 519.4 ms after (+0.87%).
+Q5 was slower in 10 of 12 pairs. The 95% interval across layouts was
+−3.1 to +12.1 ms. Switching implementations in one binary gave 542.6 ms
+and 539.8 ms, respectively. The discrepancy remains unexplained.
+
+### Selection words for small dictionaries
+
+[PR #36908](https://github.com/matrixorigin/matrixone/pull/36908) reduces
+the work of testing a constant against a dictionary column. The scan
+evaluates the comparisons once per dictionary entry. A byte at each
+entry's index records whether that value passed every comparison.
+
+On ARM64 with Go 1.27 or later and `GOEXPERIMENT=simd`, up to 16 answers
+fit in a single lookup table. For a complete 64-row word with more than
+16 rows selected, `andExactDict16` looks up four groups of 16 row codes.
+Each answer is zero or one. Shifting each answer into its own bit
+position before summing produces a mask in row order without carries.
+Unused entries are zero. Codes outside the table, including the NULL
+code `0xff`, also return zero. Intersecting the mask with the incoming
+selection keeps previously rejected rows out of the result.
+
+Sparse words visit only the set bits. The scalar loop handles a partial
+final word, dictionaries with more than 16 entries and builds without
+the ARM64 kernel. `TestExactScanDictionaryPrefix` checks where the scalar
+loop resumes. `TestExactScanDictionaryMask` checks the row positions.
+
+In the single-CN ARM64 SF100 comparison, Q6 used the lookup for the
+11 discount values. The 50 quantity values stayed on the scalar path.
+Across four paired starts, mean Q6 time fell from 164.09 to 145.01 ms.
+Q21 rose from 406.42 to 411.68 ms with identical plans and zero calls
+to the dictionary loop. The comparison in #36908 lists all seven queries.
+
 ## Ownership, bounds, and observability
 
 IOVector scope owns every cache lease. ObjectIO's bound vector views terminate

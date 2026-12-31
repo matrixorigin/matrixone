@@ -314,7 +314,7 @@ func newSeqStampFixture(t *testing.T, catalog map[string]seqStampDatabase) *seqS
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 
 	eng := mock_frontend.NewMockEngine(ctrl)
@@ -355,7 +355,7 @@ func newSeqStampFixture(t *testing.T, catalog map[string]seqStampDatabase) *seqS
 	stampExec := &seqStampExecutor{store: store}
 	installSeqTestExecutor(t, ses, stampExec)
 
-	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx := &ExecCtx{reqCtx: ctx}
 	execCtx.ses = ses
 	t.Cleanup(execCtx.Close)
 	return &seqStampFixture{

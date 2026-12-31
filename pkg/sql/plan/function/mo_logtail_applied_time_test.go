@@ -36,8 +36,7 @@ func (logtailWatermarkEngine) LatestLogtailAdmissionTime(context.Context) (times
 
 func TestMoLogtailAppliedTime(t *testing.T) {
 	ctx := t.Context()
-	bound, err := GetFunctionByName(ctx, "mo_logtail_applied_time", nil)
-	require.NoError(t, err)
+	bound := mustResolveFunction(t, ctx, "mo_logtail_applied_time", nil)
 	require.Equal(t, types.T_varchar, bound.GetReturnType().Oid)
 	overload, err := GetFunctionById(ctx, bound.GetEncodedOverloadID())
 	require.NoError(t, err)

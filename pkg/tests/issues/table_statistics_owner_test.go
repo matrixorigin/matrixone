@@ -37,20 +37,18 @@ func TestTableStatisticsOwnerPolicySQL(t *testing.T) {
 		services := make([]cnservice.Service, 2)
 		controls := make([]interface{ HandleMoTableStatsCtl(string) string }, 2)
 		for i := range conns {
-			cn, err := c.GetCNService(i)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, i)
 			services[i] = cn.RawService().(cnservice.Service)
 			controls[i] = services[i].GetEngine().(interface{ HandleMoTableStatsCtl(string) string })
 			var move, old, force bool
-			_, err = fmt.Sscanf(controls[i].HandleMoTableStatsCtl("echo_current_setting:true"), "move_on(%t), use_old_impl(%t), force_update(%t)", &move, &old, &force)
+			_, err := fmt.Sscanf(controls[i].HandleMoTableStatsCtl("echo_current_setting:true"), "move_on(%t), use_old_impl(%t), force_update(%t)", &move, &old, &force)
 			require.NoError(t, err)
 			defer func(i int, move, old, force bool) {
 				controls[i].HandleMoTableStatsCtl(fmt.Sprintf("move_on:%t", move))
 				controls[i].HandleMoTableStatsCtl(fmt.Sprintf("use_old_impl:%t", old))
 				controls[i].HandleMoTableStatsCtl(fmt.Sprintf("force_update:%t", force))
 			}(i, move, old, force)
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenCN(t, cn)
 			defer db.Close()
 			conns[i], err = db.Conn(ctx)
 			require.NoError(t, err)
@@ -108,17 +106,13 @@ func TestShowTableStatusWithIndexes(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		dbName := strings.ToLower(testutils.GetDatabaseName(t))
-		_, err = conn.ExecContext(ctx, "create database `"+dbName+"`")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "create database `"+dbName+"`")
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stop()
@@ -140,8 +134,7 @@ func TestShowTableStatusWithIndexes(t *testing.T) {
 			"create table ordinary_indexed_table(id bigint primary key, v int, unique key idx_v(v))",
 			"begin",
 		} {
-			_, err := conn.ExecContext(ctx, statement)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		// Repeat in one transaction so the cache must remain usable across SQL
 		// statement cleanup. Two empty tables suffice; no load/stress fixture.
@@ -181,8 +174,7 @@ func TestShowTableStatusWithIndexes(t *testing.T) {
 				require.Equal(t, map[string]int64{"indexed_auto_increment_table": 10, "ordinary_indexed_table": 0}, observed)
 			}()
 		}
-		_, err = conn.ExecContext(ctx, "rollback")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, conn, "rollback")
 		var next uint64
 		require.NoError(t, conn.QueryRowContext(ctx, "select internal_auto_increment(database(), 'indexed_auto_increment_table')").Scan(&next))
 		require.Equal(t, uint64(10), next, "SHOW must not allocate IDs")

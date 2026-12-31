@@ -57,8 +57,7 @@ func TestBitUnaryTildeUsesUnsigned64Domain(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			bound, err := GetFunctionByName(ctx, "unary_tilde", []types.Type{test.typ})
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, ctx, "unary_tilde", []types.Type{test.typ})
 			require.Equal(t, int32(11), bound.overloadId)
 			targets, cast := bound.ShouldDoImplicitTypeCast()
 			require.False(t, cast)
@@ -107,8 +106,7 @@ func TestResolveNumericBitIntegerDivDomains(t *testing.T) {
 			require.Equal(t, test.wantRight, resolved.right.Oid)
 			require.Equal(t, types.T_uint64, resolved.result.Oid)
 
-			bound, err := GetFunctionByName(context.Background(), "div", []types.Type{test.left, test.right})
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, context.Background(), "div", []types.Type{test.left, test.right})
 			targets, cast := bound.ShouldDoImplicitTypeCast()
 			require.Equal(t, test.wantCast, cast)
 			if test.wantCast {

@@ -18,8 +18,6 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
@@ -49,8 +47,7 @@ func TestBindSelectForAuthorizationPreservesSourcesWithoutOptimizing(t *testing.
 	} {
 		t.Run(test.sql, func(t *testing.T) {
 			fault.Disable()
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
 			defer stmt.Free()
 			compiler := NewMockCompilerContext(true, proc)
 			compiler.SetContext(t.Context())
@@ -68,8 +65,7 @@ func TestBindSelectForAuthorizationPreservesSourcesWithoutOptimizing(t *testing.
 		})
 	}
 	t.Run("binding error returns no authorization input", func(t *testing.T) {
-		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select missing_column from tpch.nation", 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, t.Context(), "select missing_column from tpch.nation")
 		defer stmt.Free()
 		compiler := NewMockCompilerContext(true, proc)
 		compiler.SetContext(t.Context())

@@ -612,16 +612,13 @@ func TestApplyDistributivityDoesNotFactorCrossDomainTextOverride(t *testing.T) {
 	}
 	p := planpb.NewColExpr(planpb.Type{Id: int32(types.T_bool)}, 1, 0, "p")
 	q := planpb.NewColExpr(planpb.Type{Id: int32(types.T_bool)}, 1, 1, "q")
-	left, err := BindFuncExprImplByPlanExpr(ctx, "and", []*planpb.Expr{
+	left := mustBindFunction(t, ctx, "and", []*planpb.Expr{
 		mkEq(planpb.StringLiteralForm_STRING_LITERAL_TEXT), p,
 	})
-	require.NoError(t, err)
-	right, err := BindFuncExprImplByPlanExpr(ctx, "and", []*planpb.Expr{
+	right := mustBindFunction(t, ctx, "and", []*planpb.Expr{
 		mkEq(planpb.StringLiteralForm_STRING_LITERAL_NONE), q,
 	})
-	require.NoError(t, err)
-	orExpr, err := BindFuncExprImplByPlanExpr(ctx, "or", []*planpb.Expr{left, right})
-	require.NoError(t, err)
+	orExpr := mustBindFunction(t, ctx, "or", []*planpb.Expr{left, right})
 
 	result := applyDistributivity(ctx, orExpr)
 	require.NotNil(t, result.GetF())
@@ -639,8 +636,7 @@ func TestApplyDistributivityFindsJoinKeyBesideTernaryPredicate(t *testing.T) {
 		return planpb.NewLiteralExpr(intType, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: value}})
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 
@@ -669,8 +665,7 @@ func TestApplyDistributivityFactorsSafeSubsetOfCommonPredicates(t *testing.T) {
 		return GetColExpr(intType, rel, pos)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 
@@ -703,8 +698,7 @@ func TestApplyDistributivityFactorsCommonWideningCharPredicate(t *testing.T) {
 		return GetColExpr(intType, rel, pos)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 
@@ -767,8 +761,7 @@ func TestApplyDistributivityKeepsSingleTableDNFForKeyFolding(t *testing.T) {
 		return planpb.NewLiteralExpr(intType, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: value}})
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 
@@ -790,8 +783,7 @@ func TestApplyDistributivityDoesNotFactorFallibleCommonPredicate(t *testing.T) {
 		return GetColExpr(intType, rel, pos)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 	fallible := planpb.NewFunctionExpr(intType, &planpb.ObjectRef{ObjName: "fallible_test_function"}, []*planpb.Expr{col(1, 0)})
@@ -813,8 +805,7 @@ func TestApplyDistributivityRollbackUsesLegacyRelationGate(t *testing.T) {
 		return GetColExpr(intType, rel, pos)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, name, args)
 		return expr
 	}
 	common := bind("=", col(0, 0), col(1, 0))

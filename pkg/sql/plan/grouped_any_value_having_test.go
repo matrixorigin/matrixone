@@ -53,9 +53,8 @@ func TestGroupedAnyValueHaving(t *testing.T) {
 		{"cte", "with q as (" + target + ") select c from q", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
-			logical, err := runOneStmt(opt, t, tc.sql)
-			require.NoError(t, err)
+			opt := newTestOptimizer(t)
+			logical := mustPlan(t, opt, tc.sql)
 			var groupedKeys int
 			var anyValue, postFilter, scanFilter bool
 			visitGroupedCountPlan(logical.GetQuery(), func(node *plan.Node) {
@@ -98,7 +97,7 @@ func TestGroupedAnyValueHavingPreservesSingletonGroup(t *testing.T) {
 		{"not null unique index", "c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			table := opt.ctxt.tablesByQualifiedName[mockQualifiedTableName("bvt_test1", "t1")]
 			require.NotNil(t, table)
 			pos, found := tableColumnPosition(table, tc.key)
@@ -118,8 +117,7 @@ func TestGroupedAnyValueHavingPreservesSingletonGroup(t *testing.T) {
 			}
 			require.True(t, hasProof)
 			prefix := "select " + tc.key + " from bvt_test1.t1 group by " + tc.key + " having any_value("
-			queryPlan, err := runOneStmt(opt, t, prefix+tc.key+") > 0")
-			require.NoError(t, err)
+			queryPlan := mustPlan(t, opt, prefix+tc.key+") > 0")
 			agg := firstReachableNode(queryPlan.GetQuery(), plan.Node_AGG)
 			require.NotNil(t, agg)
 			require.Len(t, agg.GroupBy, 1)
@@ -128,8 +126,7 @@ func TestGroupedAnyValueHavingPreservesSingletonGroup(t *testing.T) {
 
 			// For signed BIGINT keys, >= 1 accepts exactly the same rows as
 			// > 0 and keeps the existing grouped ANY_VALUE plan.
-			control, err := runOneStmt(opt, t, prefix+tc.key+") >= 1")
-			require.NoError(t, err)
+			control := mustPlan(t, opt, prefix+tc.key+") >= 1")
 			controlAgg := firstReachableNode(control.GetQuery(), plan.Node_AGG)
 			require.NotNil(t, controlAgg)
 			require.Len(t, controlAgg.GroupBy, 1)

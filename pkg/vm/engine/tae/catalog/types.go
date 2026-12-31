@@ -15,6 +15,8 @@
 package catalog
 
 import (
+	"sync"
+
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -46,17 +48,41 @@ func (es EntryState) Repr() string {
 	panic("not supported")
 }
 
+type tombstoneSchemaKey struct {
+	pkType          types.Type
+	blockMaxRows    uint32
+	objectMaxBlocks uint32
+}
+
+// tombstoneSchemas shares one schema between all tables with equal keys. The
+// number of entries is bounded by the primary key types in use, not by tables.
+var tombstoneSchemas sync.Map // tombstoneSchemaKey -> *Schema
+
+// GetTombstoneSchema returns the schema of the tombstones of a table. The
+// result is shared between tables and must not be modified.
 func GetTombstoneSchema(objectSchema *Schema) *Schema {
 	if !objectSchema.HasPKOrFakePK() {
 		return nil
 	}
-	pkType := objectSchema.GetPrimaryKey().GetType()
+	key := tombstoneSchemaKey{
+		pkType:          objectSchema.GetPrimaryKey().GetType(),
+		blockMaxRows:    objectSchema.Extra.BlockMaxRows,
+		objectMaxBlocks: objectSchema.Extra.ObjectMaxBlocks,
+	}
+	if schema, ok := tombstoneSchemas.Load(key); ok {
+		return schema.(*Schema)
+	}
+	schema, _ := tombstoneSchemas.LoadOrStore(key, newTombstoneSchema(key))
+	return schema.(*Schema)
+}
+
+func newTombstoneSchema(key tombstoneSchemaKey) *Schema {
 	schema := NewEmptySchema("tombstone")
-	schema.Extra.BlockMaxRows = objectSchema.Extra.BlockMaxRows
-	schema.Extra.ObjectMaxBlocks = objectSchema.Extra.ObjectMaxBlocks
+	schema.Extra.BlockMaxRows = key.blockMaxRows
+	schema.Extra.ObjectMaxBlocks = key.objectMaxBlocks
 	colTypes := []types.Type{
 		types.T_Rowid.ToType(),
-		pkType,
+		key.pkType,
 	}
 	for i, colname := range objectio.TombstoneAttrs_CN_Created {
 		if i == 0 {

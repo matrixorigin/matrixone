@@ -89,16 +89,13 @@ func TestHexBoundedBlobSlicePreservesSliceType(t *testing.T) {
 				if name == "substring" || name == "substr" || name == "mid" {
 					args = []*planpb.Expr{source, makePlan2Int64ConstExprWithType(1), tc.length}
 				}
-				slice, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-				require.NoError(t, err)
+				slice := mustBindFunction(t, ctx, name, args)
 				require.Equal(t, int32(types.T_blob), slice.Typ.Id)
 				for _, aggregate := range []string{"bit_and", "bit_or", "bit_xor"} {
-					bound, err := BindFuncExprImplByPlanExpr(ctx, aggregate, []*planpb.Expr{slice})
-					require.NoError(t, err)
+					bound := mustBindFunction(t, ctx, aggregate, []*planpb.Expr{slice})
 					require.Equal(t, slice.Typ.Id, bound.Typ.Id)
 				}
-				result, err := BindFuncExprImplByPlanExpr(ctx, "hex", []*planpb.Expr{slice})
-				require.NoError(t, err)
+				result := mustBindFunction(t, ctx, "hex", []*planpb.Expr{slice})
 				require.Equal(t, int32(tc.wantOID), result.Typ.Id)
 				require.Equal(t, tc.wantWidth, result.Typ.Width)
 			})
@@ -106,10 +103,8 @@ func TestHexBoundedBlobSlicePreservesSliceType(t *testing.T) {
 	}
 
 	variable := &planpb.Expr{Typ: blobType.PlanType(), Expr: &planpb.Expr_V{V: &planpb.VarRef{Name: "v"}}}
-	slice, err := BindFuncExprImplByPlanExpr(ctx, "left", []*planpb.Expr{variable, makePlan2Int64ConstExprWithType(1)})
-	require.NoError(t, err)
-	result, err := BindFuncExprImplByPlanExpr(ctx, "hex", []*planpb.Expr{slice})
-	require.NoError(t, err)
+	slice := mustBindFunction(t, ctx, "left", []*planpb.Expr{variable, makePlan2Int64ConstExprWithType(1)})
+	result := mustBindFunction(t, ctx, "hex", []*planpb.Expr{slice})
 	require.Equal(t, int32(types.T_text), result.Typ.Id)
 }
 
@@ -121,12 +116,10 @@ func TestHexSliceOfConditionalBlobMetadata(t *testing.T) {
 	condition := column(types.T_bool.ToType(), 0)
 	text := column(types.NewWithCharset(types.T_varchar, 16, 0, types.CharsetUTF8), 1)
 	binary := column(types.NewWithCharset(types.T_varbinary, 16, 0, types.CharsetBinary), 2)
-	coalesced, err := BindFuncExprImplByPlanExpr(ctx, "coalesce", []*planpb.Expr{text, binary})
-	require.NoError(t, err)
+	coalesced := mustBindFunction(t, ctx, "coalesce", []*planpb.Expr{text, binary})
 	for _, selector := range []string{"if", "case"} {
 		t.Run(selector, func(t *testing.T) {
-			selected, err := BindFuncExprImplByPlanExpr(ctx, selector, []*planpb.Expr{condition, binary, coalesced})
-			require.NoError(t, err)
+			selected := mustBindFunction(t, ctx, selector, []*planpb.Expr{condition, binary, coalesced})
 			require.Equal(t, int32(types.T_varbinary), selected.Typ.Id)
 			// COALESCE over a binary arm is statically VARBINARY; the possible-domain
 			// analysis still conservatively reports its text arm.
@@ -136,11 +129,9 @@ func TestHexSliceOfConditionalBlobMetadata(t *testing.T) {
 				if name == "substring" {
 					args = append(args, makePlan2Int64ConstExprWithType(1))
 				}
-				slice, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-				require.NoError(t, err)
+				slice := mustBindFunction(t, ctx, name, args)
 				require.Equal(t, int32(types.T_varbinary), slice.Typ.Id)
-				result, err := BindFuncExprImplByPlanExpr(ctx, "hex", []*planpb.Expr{slice})
-				require.NoError(t, err)
+				result := mustBindFunction(t, ctx, "hex", []*planpb.Expr{slice})
 				// The slice is statically VARBINARY(16), so its hex result is
 				// bounded; the conservative text|binary domain analysis sizes it
 				// for 16 four-byte characters.
@@ -158,11 +149,9 @@ func TestHexSliceOfConditionalBlobMetadata(t *testing.T) {
 				if name == "substring" {
 					args = append(args, makePlan2Int64ConstExprWithType(1))
 				}
-				slice, err := BindFuncExprImplByPlanExpr(ctx, name, args)
-				require.NoError(t, err)
+				slice := mustBindFunction(t, ctx, name, args)
 				require.Equal(t, int32(types.T_varbinary), slice.Typ.Id)
-				result, err := BindFuncExprImplByPlanExpr(ctx, "hex", []*planpb.Expr{slice})
-				require.NoError(t, err)
+				result := mustBindFunction(t, ctx, "hex", []*planpb.Expr{slice})
 				require.Equal(t, int32(types.T_varchar), result.Typ.Id)
 				require.Equal(t, int32(2), result.Typ.Width)
 			}

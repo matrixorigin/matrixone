@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
@@ -39,7 +38,7 @@ func routineCatalogResult(columns int, rows ...[]interface{}) *MysqlResultSet {
 }
 
 func TestHandleShowCreateRoutine(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	bh := newBackgroundExecTest()
 	previousExec := NewBackgroundExec

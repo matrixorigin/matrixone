@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	planbuilder "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 	spb "github.com/substrait-io/substrait-protobuf/go/substraitpb"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -180,7 +181,7 @@ func TestExactLiteralsUseCanonicalWidthsAndWideNumericProvenance(t *testing.T) {
 }
 
 func TestExactEmbeddedTPCHInventory(t *testing.T) {
-	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := planbuilder.NewMockOptimizer(testutil.NewPlanProcess(t))
 	for number := 1; number <= 22; number++ {
 		t.Run(fmt.Sprintf("q%d", number), func(t *testing.T) {
 			query := exactTPCHQuery(t, mock, number)

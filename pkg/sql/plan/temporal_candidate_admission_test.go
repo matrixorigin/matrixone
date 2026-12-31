@@ -28,22 +28,18 @@ import (
 func TestTemporalCandidatePredicateAdmission(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
-	require.NoError(t, err)
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
 	col := GetColExpr(Type{Id: int32(types.T_datetime)}, 0, 0)
-	atom, err := BindFuncExprImplByPlanExpr(proc.Ctx, "<", []*Expr{col, now})
-	require.NoError(t, err)
+	atom := mustBindFunction(t, proc.Ctx, "<", []*Expr{col, now})
 	require.True(t, indexPredicateEvaluationSafe(atom))
 	matched, ok := analyzeIndexComparison(proc.Ctx, atom)
 	require.True(t, ok)
 	require.Equal(t, types.ComparisonLess, matched.op)
-	reversed, err := BindFuncExprImplByPlanExpr(proc.Ctx, "<", []*Expr{now, col})
-	require.NoError(t, err)
+	reversed := mustBindFunction(t, proc.Ctx, "<", []*Expr{now, col})
 	matched, ok = analyzeIndexComparison(proc.Ctx, reversed)
 	require.True(t, ok)
 	require.Equal(t, types.ComparisonGreater, matched.op)
-	both, err := BindFuncExprImplByPlanExpr(proc.Ctx, "and", []*Expr{atom, MakePlan2BoolConstExprWithType(true)})
-	require.NoError(t, err)
+	both := mustBindFunction(t, proc.Ctx, "and", []*Expr{atom, MakePlan2BoolConstExprWithType(true)})
 	require.True(t, indexPredicateEvaluationSafe(both))
 
 	fsp := func(v int64) *Expr {
@@ -52,16 +48,14 @@ func TestTemporalCandidatePredicateAdmission(t *testing.T) {
 	withFSP := DeepCopyExpr(now)
 	withFSP.GetF().Args = []*Expr{fsp(3)}
 	require.True(t, indexBoundEvaluationSafe(withFSP))
-	precisionAtom, err := BindFuncExprImplByPlanExpr(proc.Ctx, "<", []*Expr{col, withFSP})
-	require.NoError(t, err)
+	precisionAtom := mustBindFunction(t, proc.Ctx, "<", []*Expr{col, withFSP})
 	_, ok = analyzeIndexComparison(proc.Ctx, precisionAtom)
 	require.False(t, ok, "runtime NOW precision must agree with planner metadata")
 	withFSP.Typ.Scale = 3
-	precisionAtom, err = BindFuncExprImplByPlanExpr(proc.Ctx, "<", []*Expr{col, withFSP})
-	require.NoError(t, err)
+	precisionAtom = mustBindFunction(t, proc.Ctx, "<", []*Expr{col, withFSP})
 	matched, ok = analyzeIndexComparison(proc.Ctx, precisionAtom)
 	require.True(t, ok)
-	require.Equal(t, int32(3), matched.scale)
+	require.Equal(t, int32(6), matched.scale)
 	withFSP.GetF().Args[0].GetLit().Src = &Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{}}}
 	require.False(t, indexPredicateEvaluationSafe(&Expr{Typ: Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.LESS_THAN, 0)}, Args: []*Expr{col, withFSP}}}}))
 	withFSP.GetF().Args = []*Expr{fsp(7)}
@@ -75,10 +69,8 @@ func TestTemporalCandidatePredicateAdmission(t *testing.T) {
 	both.GetF().Args[1] = unknown
 	require.False(t, indexPredicateEvaluationSafe(both))
 	divisor := GetColExpr(Type{Id: int32(types.T_int64)}, 0, 1)
-	division, err := BindFuncExprImplByPlanExpr(proc.Ctx, "/", []*Expr{fsp(1), divisor})
-	require.NoError(t, err)
-	divPredicate, err := BindFuncExprImplByPlanExpr(proc.Ctx, ">", []*Expr{division, fsp(0)})
-	require.NoError(t, err)
+	division := mustBindFunction(t, proc.Ctx, "/", []*Expr{fsp(1), divisor})
+	divPredicate := mustBindFunction(t, proc.Ctx, ">", []*Expr{division, fsp(0)})
 	both.GetF().Args[1] = divPredicate
 	require.False(t, indexPredicateEvaluationSafe(both), "row-scoped division diagnostics must not be pruned")
 	scan := &plan.Node{NodeType: plan.Node_TABLE_SCAN, FilterList: []*Expr{atom}, ProjectList: []*Expr{col}}

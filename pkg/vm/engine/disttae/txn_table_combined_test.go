@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	splan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -1797,7 +1798,7 @@ func (c *relationStatsContext) Resolve(_ string, _ string, _ *plan.Snapshot, bor
 
 func assertRelationScanWidth(t *testing.T, observed *statsinfo.StatsInfo, want float64) {
 	t.Helper()
-	ctx := &relationStatsContext{MockCompilerContext: splan.NewMockCompilerContext(false, newPlanTestProcess(t)), observed: observed}
+	ctx := &relationStatsContext{MockCompilerContext: splan.NewMockCompilerContext(false, testutil.NewPlanProcess(t)), observed: observed}
 
 	stmt, err := mysql.ParseOne(t.Context(), "select v from t where v > 0", 1)
 	require.NoError(t, err)

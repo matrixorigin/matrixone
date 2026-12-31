@@ -273,53 +273,41 @@ func hasReachableSortAboveAggregate(query *planpb.Query) bool {
 }
 
 func TestIssue24822FullTextComposesWithNestedQueries(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "multiple CTEs and left join",
-			sql: `WITH a AS (
+	tests := []namedSQL{
+		{"multiple CTEs and left join",
+			`WITH a AS (
 				SELECT id, MATCH(title, body) AGAINST('hello' IN BOOLEAN MODE) sc
 				FROM ft
 				WHERE MATCH(title, body) AGAINST('hello' IN BOOLEAN MODE)
 			), r AS (
 				SELECT id, ROW_NUMBER() OVER (ORDER BY sc DESC) rk FROM a
 			)
-			SELECT f.id, r.rk FROM ft f LEFT JOIN r ON f.id = r.id`,
-		},
-		{
-			name: "insert select",
-			sql: `INSERT INTO t(id, sc)
+			SELECT f.id, r.rk FROM ft f LEFT JOIN r ON f.id = r.id`},
+		{"insert select",
+			`INSERT INTO t(id, sc)
 				SELECT id, MATCH(title, body) AGAINST('hello')
 				FROM ft
-				WHERE MATCH(title, body) AGAINST('hello')`,
-		},
-		{
-			name: "score projection nested in derived tables",
-			sql: `SELECT d.id, d.sc FROM (
+				WHERE MATCH(title, body) AGAINST('hello')`},
+		{"score projection nested in derived tables",
+			`SELECT d.id, d.sc FROM (
 				SELECT n.id, n.sc FROM (
 					SELECT id, MATCH(title, body) AGAINST('hello') sc
 					FROM ft
 				) n
-			) d`,
-		},
-		{
-			name: "filter only CTE below left join",
-			sql: `WITH a AS (
+			) d`},
+		{"filter only CTE below left join",
+			`WITH a AS (
 				SELECT id FROM ft
 				WHERE MATCH(title, body) AGAINST('hello')
 			), r AS (
 				SELECT id, ROW_NUMBER() OVER (ORDER BY id) rk FROM a
 			)
-			SELECT f.id, r.rk FROM ft f LEFT JOIN r ON f.id = r.id`,
-		},
+			SELECT f.id, r.rk FROM ft f LEFT JOIN r ON f.id = r.id`},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newIssue24822Optimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newIssue24822Optimizer(t), test.sql)
 			query := logicPlan.GetQuery()
 			require.GreaterOrEqual(t, countReachableFullTextScans(query), 1)
 			require.Zero(t, countReachableFullTextMatches(query))
@@ -367,8 +355,7 @@ func TestFullTextGroupedAggregateWithOrderByUsesIndex(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newIssue24822Optimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newIssue24822Optimizer(t), test.sql)
 			query := logicPlan.GetQuery()
 			require.Equal(t, test.sortAboveAggregate, hasReachableSortAboveAggregate(query))
 			require.Equal(t, 1, countReachableFullTextScans(query))
@@ -378,12 +365,11 @@ func TestFullTextGroupedAggregateWithOrderByUsesIndex(t *testing.T) {
 }
 
 func TestFullTextWrappedPassengerUsesBareMatchStream(t *testing.T) {
-	logicPlan, err := runOneStmt(newIssue24822Optimizer(t), t, `
+	logicPlan := mustPlan(t, newIssue24822Optimizer(t), `
 		SELECT id
 		FROM ft
 		WHERE MATCH(title, body) AGAINST('hello')
 		  AND MATCH(title, body) AGAINST('hello') < 0.0125`)
-	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	require.Zero(t, countReachableFullTextMatches(query),
 		"the score passenger must be rewritten against the bare MATCH stream")
@@ -391,46 +377,34 @@ func TestFullTextWrappedPassengerUsesBareMatchStream(t *testing.T) {
 }
 
 func TestFullText2WrappedPassengerUsesBareMatchStream(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "exclusive upper bound",
-			sql: `
+	tests := []namedSQL{
+		{"exclusive upper bound",
+			`
 				SELECT id
 				FROM ft
 				WHERE MATCH(title, body) AGAINST('hello')
-				  AND MATCH(title, body) AGAINST('hello') < 0.0125`,
-		},
-		{
-			name: "inclusive upper bound",
-			sql: `
+				  AND MATCH(title, body) AGAINST('hello') < 0.0125`},
+		{"inclusive upper bound",
+			`
 				SELECT id
 				FROM ft
 				WHERE MATCH(title, body) AGAINST('hello')
-				  AND MATCH(title, body) AGAINST('hello') <= 0.013416502`,
-		},
-		{
-			name: "or residual",
-			sql: `
+				  AND MATCH(title, body) AGAINST('hello') <= 0.013416502`},
+		{"or residual",
+			`
 				SELECT id
 				FROM ft
 				WHERE MATCH(title, body) AGAINST('hello')
-				  AND (MATCH(title, body) AGAINST('hello') > 0.0138 OR id = '1')`,
-		},
-		{
-			name: "limit",
-			sql: `
+				  AND (MATCH(title, body) AGAINST('hello') > 0.0138 OR id = '1')`},
+		{"limit",
+			`
 				SELECT id
 				FROM ft
 				WHERE MATCH(title, body) AGAINST('hello')
 				  AND MATCH(title, body) AGAINST('hello') < 0.0118
-				LIMIT 1`,
-		},
-		{
-			name: "aggregate over limited passenger",
-			sql: `
+				LIMIT 1`},
+		{"aggregate over limited passenger",
+			`
 				SELECT COUNT(*)
 				FROM (
 					SELECT id
@@ -438,14 +412,12 @@ func TestFullText2WrappedPassengerUsesBareMatchStream(t *testing.T) {
 					WHERE MATCH(title, body) AGAINST('hello')
 					  AND MATCH(title, body) AGAINST('hello') < 0.0132
 					LIMIT 1
-				) q`,
-		},
+				) q`},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newIssue24822FullText2Optimizer(t), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, newIssue24822FullText2Optimizer(t), test.sql)
 			query := logicPlan.GetQuery()
 			require.Zero(t, countReachableFullTextMatches(query),
 				"the score passenger must be rewritten against the bare MATCH2 stream")

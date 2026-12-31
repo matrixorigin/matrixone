@@ -61,8 +61,7 @@ func TestMultiInsertSyntaxRoundTrip(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		stmt, err := ParseOne(context.Background(), test.input, 1)
-		require.NoError(t, err, test.input)
+		stmt := mustParseStatement(t, context.Background(), test.input)
 		mi, ok := stmt.(*tree.MultiInsert)
 		require.True(t, ok, test.input)
 		require.NotNil(t, mi.Source)
@@ -70,8 +69,7 @@ func TestMultiInsertSyntaxRoundTrip(t *testing.T) {
 		require.Equal(t, test.output, formatted)
 		stmt.Free()
 
-		roundTrip, err := ParseOne(context.Background(), formatted, 1)
-		require.NoError(t, err, formatted)
+		roundTrip := mustParseStatement(t, context.Background(), formatted)
 		require.Equal(t, formatted, tree.StringWithOpts(roundTrip, dialect.MYSQL, tree.WithQuoteString(true)))
 		roundTrip.Free()
 	}
@@ -97,8 +95,7 @@ func TestMultiInsertSyntaxShape(t *testing.T) {
 	require.Len(t, mi.AllTargets(), 4)
 	stmt.Free()
 
-	stmt, err = ParseOne(context.Background(), "insert all into t1 into t2 select * from src", 1)
-	require.NoError(t, err)
+	stmt = mustParseStatement(t, context.Background(), "insert all into t1 into t2 select * from src")
 	mi = stmt.(*tree.MultiInsert)
 	require.False(t, mi.First)
 	require.Len(t, mi.Targets, 2)

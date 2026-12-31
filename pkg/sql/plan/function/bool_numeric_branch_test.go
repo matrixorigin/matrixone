@@ -67,8 +67,7 @@ func TestBoolNumericValueBranchesResolveToNumeric(t *testing.T) {
 		{"if(c, bool, bool)", "iff", []types.Type{b, b, b}, types.T_bool},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			get, err := GetFunctionByName(ctx, tc.fn, tc.args)
-			require.NoError(t, err)
+			get := mustResolveFunction(t, ctx, tc.fn, tc.args)
 			require.Equal(t, tc.ret, get.GetReturnType().Oid)
 			if targets, shouldCast := get.ShouldDoImplicitTypeCast(); shouldCast {
 				for i, arg := range tc.args {
@@ -113,8 +112,7 @@ func TestBoolDecimalHighScaleValueBranches(t *testing.T) {
 		{"if(c, bool, decimal(65,57))", "iff", []types.Type{b, b, d57}, d57},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			get, err := GetFunctionByName(ctx, tc.fn, tc.args)
-			require.NoError(t, err)
+			get := mustResolveFunction(t, ctx, tc.fn, tc.args)
 			require.Equal(t, types.T_decimal256, get.GetReturnType().Oid)
 			require.Equal(t, tc.want.Width, get.GetReturnType().Width, "width")
 			require.Equal(t, tc.want.Scale, get.GetReturnType().Scale, "scale")

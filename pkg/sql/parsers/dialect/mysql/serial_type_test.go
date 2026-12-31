@@ -29,8 +29,7 @@ import (
 // returns the parsed statement and its first column definition.
 func firstCreateTableColumn(t *testing.T, sql string) (*tree.CreateTable, *tree.ColumnTableDef) {
 	t.Helper()
-	stmt, err := ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStatement(t, context.Background(), sql)
 	ct, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok, sql)
 	require.Len(t, ct.Defs, 1, sql)
@@ -84,8 +83,7 @@ func requireSerialMatchesCanonical(t *testing.T, suffix string) {
 	serialFormatted := tree.String(serialStmt, dialect.MYSQL)
 	require.Equal(t, tree.String(canonicalStmt, dialect.MYSQL), serialFormatted, serialSQL)
 	if suffix == "" {
-		reparsed, err := ParseOne(context.Background(), serialFormatted, 1)
-		require.NoError(t, err, serialFormatted)
+		reparsed := mustParseStatement(t, context.Background(), serialFormatted)
 		require.Equal(t, serialStmt, reparsed, serialFormatted)
 	}
 }
@@ -120,18 +118,15 @@ func TestSerialBoundaryNegativeControls(t *testing.T) {
 }
 
 func TestSerialCoexistsInColumnList(t *testing.T) {
-	_, err := ParseOne(context.Background(), "create table t (id serial, note varchar(8))", 1)
-	require.NoError(t, err)
+	mustParseStatement(t, context.Background(), "create table t (id serial, note varchar(8))")
 }
 
 func TestSerialInAlterTableAddColumnMatchesCanonical(t *testing.T) {
 	serialSQL := "alter table t add column id serial"
 	canonicalSQL := "alter table t add column id bigint unsigned not null auto_increment unique"
 
-	serialStmt, err := ParseOne(context.Background(), serialSQL, 1)
-	require.NoError(t, err, serialSQL)
-	canonicalStmt, err := ParseOne(context.Background(), canonicalSQL, 1)
-	require.NoError(t, err, canonicalSQL)
+	serialStmt := mustParseStatement(t, context.Background(), serialSQL)
+	canonicalStmt := mustParseStatement(t, context.Background(), canonicalSQL)
 	require.Equal(t, canonicalStmt, serialStmt, serialSQL)
 }
 
@@ -143,8 +138,7 @@ func TestSerialRemainsUsableAsIdentifier(t *testing.T) {
 		"select * from serial",
 		"create table serial (serial serial)",
 	} {
-		_, err := ParseOne(context.Background(), sql, 1)
-		require.NoError(t, err, sql)
+		mustParseStatement(t, context.Background(), sql)
 	}
 }
 

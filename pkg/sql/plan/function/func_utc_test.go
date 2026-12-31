@@ -122,8 +122,7 @@ func TestUTCFunctionsRejectInvalidFractionalSecondPrecision(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%d", name, scale), func(t *testing.T) {
 				input := utcScaleInput(t, proc, scale)
 				defer input.Free(proc.Mp())
-				fn, err := GetFunctionByName(proc.Ctx, name, []types.Type{types.T_int64.ToType()})
-				require.NoError(t, err)
+				fn := mustResolveFunction(t, proc.Ctx, name, []types.Type{types.T_int64.ToType()})
 				out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
 				if out != nil {
 					defer out.Free(proc.Mp())
@@ -160,8 +159,7 @@ func TestUTCFunctionsRejectNonConstantFractionalSecondPrecision(t *testing.T) {
 				defer input.Free(proc.Mp())
 				require.NoError(t, vector.AppendFixedList(input, values, nil, proc.Mp()))
 
-				fn, err := GetFunctionByName(proc.Ctx, name, []types.Type{types.T_int64.ToType()})
-				require.NoError(t, err)
+				fn := mustResolveFunction(t, proc.Ctx, name, []types.Type{types.T_int64.ToType()})
 				out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, len(values))
 				require.ErrorContains(t, err, "constant integer between 0 and 6")
 				if out != nil {
@@ -179,8 +177,7 @@ func TestUTCFunctionsRejectNullFractionalSecondPrecision(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			input := vector.NewConstNull(types.T_int64.ToType(), 1, proc.Mp())
 			defer input.Free(proc.Mp())
-			fn, err := GetFunctionByName(proc.Ctx, name, []types.Type{types.T_int64.ToType()})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, name, []types.Type{types.T_int64.ToType()})
 			out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
 			require.ErrorContains(t, err, "constant integer between 0 and 6")
 			if out != nil {

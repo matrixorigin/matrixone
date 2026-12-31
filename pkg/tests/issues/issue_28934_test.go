@@ -65,10 +65,8 @@ func TestIssue28934AddForeignKeyLockOrdering(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 		defer cancel()
 
-		cn0, err := c.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := c.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, c, 0)
+		cn1 := testutils.RequireCN(t, c, 1)
 		writerDB := issue28934OpenDB(t, cn0)
 		ddlDB := issue28934OpenDB(t, cn1)
 		lockServices := issue28934LockServices(c)
@@ -77,19 +75,19 @@ func TestIssue28934AddForeignKeyLockOrdering(t *testing.T) {
 		newFixture := func(t *testing.T) issue28934Fixture {
 			t.Helper()
 			database := strings.ToLower(testutils.GetDatabaseName(t))
-			execSQLRequire(t, ctx, writerDB, "create database `"+database+"`")
+			testutils.RequireExec(t, ctx, writerDB, "create database `"+database+"`")
 			t.Cleanup(func() {
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cleanupCancel()
 				_, _ = writerDB.ExecContext(cleanupCtx, "drop database if exists `"+database+"`")
 			})
-			execSQLRequire(t, ctx, writerDB,
+			testutils.RequireExec(t, ctx, writerDB,
 				"create table `"+database+"`.`parent` (id int primary key)")
-			execSQLRequire(t, ctx, writerDB,
+			testutils.RequireExec(t, ctx, writerDB,
 				"create table `"+database+"`.`child` (id int primary key, parent_id int)")
-			execSQLRequire(t, ctx, writerDB,
+			testutils.RequireExec(t, ctx, writerDB,
 				"insert into `"+database+"`.`parent` values (1)")
-			execSQLRequire(t, ctx, writerDB,
+			testutils.RequireExec(t, ctx, writerDB,
 				"insert into `"+database+"`.`child` values (1, 1)")
 
 			// The DDL runs on the other CN. Make catalog and seed-row visibility an
@@ -370,8 +368,7 @@ func issue28934RunWriterFirst(
 func issue28934OpenDB(t *testing.T, cn embed.ServiceOperator) *sql.DB {
 	t.Helper()
 	port := cn.GetServiceConfig().CN.Frontend.Port
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-	require.NoError(t, err)
+	db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 	db.SetMaxOpenConns(8)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	return db
@@ -379,8 +376,7 @@ func issue28934OpenDB(t *testing.T, cn embed.ServiceOperator) *sql.DB {
 
 func issue28934Conn(t *testing.T, ctx context.Context, db *sql.DB, database string) *sql.Conn {
 	t.Helper()
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 	require.NoError(t, issue28934Exec(ctx, conn, "use `"+database+"`"))
 	return conn

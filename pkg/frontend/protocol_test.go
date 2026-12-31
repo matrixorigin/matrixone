@@ -25,7 +25,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/config"
 
-	"github.com/golang/mock/gomock"
 	"github.com/smartystreets/goconvey/convey"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -101,8 +100,6 @@ func Test_protocol(t *testing.T) {
 func Test_SendResponse(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("SendResponse succ", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
 		iopackage := NewIOPackage(true)
 

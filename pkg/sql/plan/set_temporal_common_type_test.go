@@ -62,8 +62,7 @@ func TestSetOperationDateAndTimeCommonType(t *testing.T) {
 		{"null-date-control", "select null union all select cast('2024-01-01' as date)", types.T_date, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			query := p.GetQuery()
 			node := lastSetOperationNode(query)
 			require.NotNil(t, node, "the statement must lower to a set-operation node")

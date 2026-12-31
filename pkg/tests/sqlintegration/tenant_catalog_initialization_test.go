@@ -16,7 +16,6 @@ package sqlintegration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -34,15 +33,12 @@ func TestCreateAccountCatalogInitialization(t *testing.T) {
 	runSQLIntegration(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 		require.NoError(t, testutils.WaitSystemBootstrap(ctx, db))
-		sys, err := db.Conn(ctx)
-		require.NoError(t, err)
+		sys := testutils.RequireConn(t, ctx, db)
 		defer sys.Close()
 
 		const account = "tenant_catalog_initialization"
@@ -59,21 +55,18 @@ func TestCreateAccountCatalogInitialization(t *testing.T) {
 		defer func() {
 			restoreCtx, done := context.WithTimeout(context.Background(), 30*time.Second)
 			defer done()
-			_, err := sys.ExecContext(restoreCtx, setProtocol(originalVersion))
-			require.NoError(t, err)
+			testutils.RequireExec(t, restoreCtx, sys, setProtocol(originalVersion))
 		}()
 
-		_, err = sys.ExecContext(ctx, setProtocol(defines.MORPCVersion125))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, sys, setProtocol(defines.MORPCVersion125))
 		create := "create account " + account + " admin_name 'root' identified by '111'"
-		_, err = sys.ExecContext(ctx, create)
+		_, err := sys.ExecContext(ctx, create)
 		require.ErrorContains(t, err, "protocol version 126")
 		var count int
 		require.NoError(t, sys.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_account where account_name=?", account).Scan(&count))
 		require.Zero(t, count, "failed initialization must roll back the account version row")
 
-		_, err = sys.ExecContext(ctx, setProtocol(originalVersion))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, sys, setProtocol(originalVersion))
 		_, err = sys.ExecContext(ctx, create)
 		require.NoError(t, err, "the same account name must be reusable after recovery")
 		var version string
@@ -83,12 +76,11 @@ func TestCreateAccountCatalogInitialization(t *testing.T) {
 		// of pinning a version literal that every new upgrade hop retires.
 		require.Equal(t, cn.RawService().(cnservice.Service).GetBootstrapService().GetFinalVersion(), version)
 
-		tenant, err := sql.Open("mysql", fmt.Sprintf(account+"#root#accountadmin:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		tenant := testutils.OpenMySQL(t, fmt.Sprintf(account+"#root#accountadmin:111@tcp(127.0.0.1:%d)/", port))
 		defer tenant.Close()
-		execSQLRequire(t, ctx, tenant, "create database catalog_init collate utf8mb4_bin")
-		execSQLRequire(t, ctx, tenant, "create table catalog_init.t(id int primary key, raw varbinary(8))")
-		execSQLRequire(t, ctx, tenant, "create view catalog_init.v as select id from catalog_init.t with local check option")
+		testutils.RequireExec(t, ctx, tenant, "create database catalog_init collate utf8mb4_bin")
+		testutils.RequireExec(t, ctx, tenant, "create table catalog_init.t(id int primary key, raw varbinary(8))")
+		testutils.RequireExec(t, ctx, tenant, "create view catalog_init.v as select id from catalog_init.t with local check option")
 		var updateNull, checkNull, charsetNull, collationNull int
 		var tableCollation string
 		require.NoError(t, tenant.QueryRowContext(ctx, "select update_time is null, check_time is null, table_collation from information_schema.tables where table_schema='catalog_init' and table_name='t'").Scan(&updateNull, &checkNull, &tableCollation))

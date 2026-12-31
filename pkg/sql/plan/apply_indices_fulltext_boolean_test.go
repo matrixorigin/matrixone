@@ -28,10 +28,8 @@ import (
 	ft2plan "github.com/matrixorigin/matrixone/pkg/fulltext2/plugin/plan"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -53,8 +51,7 @@ func TestFullTextBooleanCompositionPreservesScan(t *testing.T) {
 				if op == "or" {
 					args = append(args, scan.FilterList[0])
 				}
-				pred, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op, args)
-				require.NoError(t, err)
+				pred := mustBindFunction(t, builder.GetContext(), op, args)
 				scan.FilterList = []*planpb.Expr{pred}
 				builder.prepareSpecialIndexGuards(projID)
 				newID, err := builder.applyIndices(projID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
@@ -102,11 +99,7 @@ func TestFullTextBooleanPublicPlanner(t *testing.T) {
 			cc.objects["ft"] = &planpb.ObjectRef{SchemaName: "test", ObjName: "ft"}
 			builder := NewQueryBuilder(planpb.Query_SELECT, cc, false, true)
 			registerFullTextJoinRegularIndexTable(builder, def.Indexes[0].IndexTableName)
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, query, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			p, err := BuildPlan(cc, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustPlanWithContext(t, t.Context(), cc, query)
 			require.Zero(t, countReachableFullTextMatches(p.GetQuery()), "public planner must admit preserving composition")
 			left := 0
 			for _, n := range p.GetQuery().Nodes {
@@ -136,8 +129,7 @@ func booleanFullTextFixture(t *testing.T, ft2 bool) (*QueryBuilder, int32, int32
 
 func booleanFullTextBind(t *testing.T, name string, args ...*planpb.Expr) *planpb.Expr {
 	t.Helper()
-	expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-	require.NoError(t, err)
+	expr := mustBindFunction(t, context.Background(), name, args)
 	return expr
 }
 
@@ -407,8 +399,7 @@ func TestFullTextBooleanNumericTruthAndThreeValuedLogic(t *testing.T) {
 			normalizeExpr = replaceColumnsForExpr(normalizeExpr, map[[2]int32]*planpb.Expr{
 				{streamScore.RelPos, streamScore.ColPos}: {Typ: normalizeExpr.GetF().Args[0].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}},
 			})
-			normalizer, err := colexec.NewExpressionExecutor(proc, normalizeExpr)
-			require.NoError(t, err)
+			normalizer := mustNewExecutor(t, proc, normalizeExpr)
 			defer normalizer.Free()
 			scores, err := normalizer.Eval(proc, []*batch.Batch{raw}, nil)
 			require.NoError(t, err)
@@ -435,8 +426,7 @@ func TestFullTextBooleanNumericTruthAndThreeValuedLogic(t *testing.T) {
 				{normalized.BindingTags[0], flagPos}:  {Typ: flag.Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 1}}},
 				{normalized.BindingTags[0], foundPos}: {Typ: foundCol.Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 2}}},
 			})
-			executor, err := colexec.NewExpressionExecutor(proc, bound)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, bound)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)
@@ -665,8 +655,7 @@ func buildBooleanFullTextPublicPlanIn(t *testing.T, cc *fullTextJoinMockCompiler
 	registerFullTextJoinRegularIndexTable(builder, "__mo_idx_base_id")
 	cc.tables["ft"], cc.objects["ft"] = def, &planpb.ObjectRef{SchemaName: "test", ObjName: "ft"}
 	cc.tables["base"], cc.objects["base"] = makeFullTextJoinTestTableDef("base", false), &planpb.ObjectRef{SchemaName: "test", ObjName: "base"}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), sql)
 	defer stmt.Free()
 	p, err := BuildPlan(cc, stmt, prepare, nil)
 	require.NoError(t, err)
@@ -806,10 +795,9 @@ func TestFullTextBooleanPublicPreparedReuseKeepsPatternIdentity(t *testing.T) {
 			require.Len(t, paramTypes, 5)
 			require.Equal(t, int32(0), markers[0].GetP().Pos, "execution binding is zero-based after the real PREPARE reset")
 			originalPattern := DeepCopyExpr(pattern)
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			evaluatePattern := func(e *planpb.Expr) string {
-				executor, err := colexec.NewExpressionExecutor(proc, e)
-				require.NoError(t, err)
+				executor := mustNewExecutor(t, proc, e)
 				defer executor.Free()
 				result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 				require.NoError(t, err)

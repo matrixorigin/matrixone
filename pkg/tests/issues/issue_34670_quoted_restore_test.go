@@ -42,11 +42,9 @@ func testIssue34670QuotedTableRestore(t *testing.T, cluster embed.Cluster) {
 	defer cancel()
 	openCN := func(index int) (*sql.DB, embed.ServiceOperator) {
 		t.Helper()
-		cn, err := cluster.GetCNService(index)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, index)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 		require.NoError(t, testutils.WaitSystemBootstrap(ctx, db))
 		return db, cn

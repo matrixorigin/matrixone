@@ -86,7 +86,7 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		meta.MustGetColumn(0).SetZoneMap(zm)
 		return meta
 	}
-	compile := func(t *testing.T, name string, args []*plan.Expr) BlockFilterOp {
+	fold := func(t *testing.T, name string, args []*plan.Expr) *plan.Expr {
 		t.Helper()
 		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, name, args)
 		require.NoError(t, err)
@@ -97,6 +97,11 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		for _, executor := range executors {
 			t.Cleanup(executor.Free)
 		}
+		return expr
+	}
+	compile := func(t *testing.T, name string, args []*plan.Expr) BlockFilterOp {
+		t.Helper()
+		expr := fold(t, name, args)
 
 		_, _, _, _, _, canCompileWithoutZone, _ := CompileFilterExpr(expr, tableDef, nil)
 		require.False(t, canCompileWithoutZone, "mixed temporal filters must fail open without a session timezone")
@@ -151,7 +156,7 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		require.True(t, selected)
 	})
 
-	t.Run("prepared clock precision retains matching block", func(t *testing.T) {
+	t.Run("prepared clock keeps its own precision", func(t *testing.T) {
 		proc.Base.UnixTime = time.Date(2026, 8, 10, 12, 0, 0, 123000000, zone).UnixNano()
 		params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendBytes(params, []byte("3"), false, proc.Mp()))
@@ -164,7 +169,7 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		now, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "now", []*plan.Expr{fsp})
 		require.NoError(t, err)
 		now.Typ.Scale = 6 // the bound prepared plan's static scale
-		rowExpr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*plan.Expr{column(), now})
+		rowExpr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, ">", []*plan.Expr{column(), now})
 		require.NoError(t, err)
 		input := batch.NewWithSize(1)
 		input.Vecs[0] = vector.NewVec(types.New(types.T_datetime, 0, 6), proc.Mp())
@@ -175,21 +180,29 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		require.NoError(t, err)
 		defer free()
 		require.True(t, vector.MustFixedColNoTypeCheck[bool](rowResult)[0])
-		blockFilter := compile(t, "=", []*plan.Expr{column(), now})
+		blockFilter := compile(t, ">", []*plan.Expr{column(), now})
 		_, selected, err := blockFilter(0, makeDatetimeMeta(parseDatetime("2026-08-10 12:00:00.123100")), nil)
 		require.NoError(t, err)
-		require.True(t, selected, "the row comparator rounds the datetime to the runtime timestamp scale")
+		require.True(t, selected, "the stored DATETIME is greater than the materialized clock value")
 	})
 	t.Run("invalid timestamp precision fails open", func(t *testing.T) {
-		value := int64(0)
+		bound := makeTimestampExpr("2026-08-10 12:00:00")
+		expr := fold(t, "=", []*plan.Expr{column(), bound})
+		folded := expr.GetF().Args[1]
+		require.NotNil(t, folded.GetFold())
+		_, _, _, _, _, canCompile, _ := compileFilterExpr(expr, tableDef, nil, zone)
+		require.True(t, canCompile)
 		for _, scale := range []int32{-1, 7} {
-			_, _, ok := index.MakeScalarZoneMapMatcher(types.T_datetime.ToType(), types.EncodeInt64(&value), types.T_timestamp.ToType(), scale, zone, types.ComparisonEqual)
-			require.False(t, ok)
+			folded.Typ.Scale = scale
+			_, _, _, blockFilter, _, canCompile, _ := compileFilterExpr(expr, tableDef, nil, zone)
+			require.False(t, canCompile, "timestamp precision %d", scale)
+			require.Nil(t, blockFilter, "timestamp precision %d", scale)
 		}
 	})
-	t.Run("rounded range crossing zero timestamp retains matching row", func(t *testing.T) {
+
+	t.Run("exact range crossing zero timestamp retains matching row", func(t *testing.T) {
 		edge := types.Datetime(8 * 3600 * types.MicroSecsPerSec)
-		values := []types.Datetime{edge - 2, edge - 1}
+		values := []types.Datetime{edge - 1, edge}
 		bound := plan2.MakePlan2TimestampConstExprWithType(0)
 		bound.Typ.Scale = 0
 		rowExpr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*plan.Expr{column(), bound})
@@ -205,7 +218,7 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		rows, free, err := colexec.GetReadonlyResultFromExpression(proc, rowExpr, []*batch.Batch{input})
 		require.NoError(t, err)
 		defer free()
-		require.Equal(t, []bool{true, false}, vector.MustFixedColNoTypeCheck[bool](rows)[:2])
+		require.Equal(t, []bool{false, true}, vector.MustFixedColNoTypeCheck[bool](rows)[:2])
 		require.True(t, rows.IsNull(2))
 		blockFilter := compile(t, "=", []*plan.Expr{column(), bound})
 		_, selected, err := blockFilter(0, makeDatetimeMeta(values...), nil)
@@ -213,7 +226,7 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		require.True(t, selected, "the compiled storage filter must retain the SQL-matching row")
 	})
 
-	t.Run("between preserves common value scale", func(t *testing.T) {
+	t.Run("between preserves datetime microseconds", func(t *testing.T) {
 		value := parseDatetime("2026-08-10 12:00:00.123456")
 		lower := makeTimestampExpr("2026-08-10 12:00:00.123456")
 		lower.Typ.Scale = 3
@@ -225,17 +238,17 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 
 		_, selected, err := blockFilter(0, makeDatetimeMeta(value), nil)
 		require.NoError(t, err)
-		require.True(t, selected)
+		require.False(t, selected)
 	})
 
 	t.Run("timestamp column with datetime bound", func(t *testing.T) {
-		tableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_timestamp), Scale: 6}
+		tableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_timestamp), Scale: 0}
 		t.Cleanup(func() {
 			tableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_datetime), Scale: 6}
 		})
 		column := MakeColExprForTest(0, types.T_timestamp, "v")
-		column.Typ.Scale = 6
-		datetime := parseDatetime("2026-08-10 12:00:00")
+		column.Typ.Scale = 0
+		datetime := parseDatetime("2026-08-10 12:00:00.100000")
 		bound := &plan.Expr{
 			Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
 			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
@@ -246,8 +259,8 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 
 		dataMeta := objectio.BuildMetaData(1, 1)
 		meta := dataMeta.GetBlockMeta(0)
-		zm := index.NewZM(types.T_timestamp, 6)
-		value := int64(parseDatetime("2026-08-10 10:30:00").ToTimestamp(zone))
+		zm := index.NewZM(types.T_timestamp, 0)
+		value := int64(parseDatetime("2026-08-10 12:00:00").ToTimestamp(zone))
 		index.UpdateZM(zm, types.EncodeInt64(&value))
 		meta.MustGetColumn(0).SetZoneMap(zm)
 		_, selected, err := blockFilter(0, meta, nil)

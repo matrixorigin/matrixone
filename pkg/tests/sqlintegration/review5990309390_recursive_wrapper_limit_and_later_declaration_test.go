@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,21 +44,18 @@ func TestRecursiveWrapperLimitAndLaterDeclarationScopeSQL(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const testDB = "review5990309390_wrapper_scope"
 		var preexisting int
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?", testDB).Scan(&preexisting))
 		require.Zero(t, preexisting, "owned database name must not preexist: %s", testDB)
-		_, err = conn.ExecContext(ctx, "CREATE DATABASE "+testDB+"; USE "+testDB)
+		_, err := conn.ExecContext(ctx, "CREATE DATABASE "+testDB+"; USE "+testDB)
 		require.NoError(t, err, "multi-statement create-database request")
 		defer cleanupSQLIntegration(t, cn, "DROP DATABASE IF EXISTS "+testDB)
 
@@ -97,8 +95,7 @@ func TestRecursiveWrapperLimitAndLaterDeclarationScopeSQL(t *testing.T) {
 			require.Equal(t, uint16(1146), myErr.Number, "typed missing-table error required, got: %v", qerr)
 		})
 		t.Run("physical_table_serves_fallback_after_later_declaration_withheld", func(t *testing.T) {
-			_, eerr := conn.ExecContext(ctx, "CREATE TABLE pending_x(a INT); INSERT INTO pending_x VALUES (99)")
-			require.NoError(t, eerr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE pending_x(a INT); INSERT INTO pending_x VALUES (99)")
 			requireInts(t, doublePending, 99)
 		})
 		t.Run("enclosing_visible_cte_serves_body", func(t *testing.T) {
@@ -170,8 +167,7 @@ func TestRecursiveWrapperLimitAndLaterDeclarationScopeSQL(t *testing.T) {
 			requireInts(t, "WITH RECURSIVE q(n) AS (WITH x AS (SELECT 1 AS a) (((SELECT a FROM x UNION ALL SELECT n + 1 FROM q WHERE n < 5 LIMIT 4) LIMIT 2 OFFSET 1) LIMIT 4)) SELECT n FROM q", 2, 3)
 		})
 		t.Run("derived_pagination_oracle_inner_offset", func(t *testing.T) {
-			_, eerr := conn.ExecContext(ctx, "CREATE TABLE pagination_oracle(a INT); INSERT INTO pagination_oracle VALUES (1),(2),(3),(4),(5)")
-			require.NoError(t, eerr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE pagination_oracle(a INT); INSERT INTO pagination_oracle VALUES (1),(2),(3),(4),(5)")
 			requireInts(t, "SELECT a FROM (SELECT a FROM (SELECT a FROM pagination_oracle LIMIT 2 OFFSET 1) t LIMIT 3) u", 2, 3)
 		})
 		t.Run("derived_pagination_oracle_two_offsets", func(t *testing.T) {
@@ -324,21 +320,18 @@ func TestEndColumnAlterLifecycleSQL(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const testDB = "review5990578563_end_alter_lifecycle"
 		var preexisting int
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?", testDB).Scan(&preexisting))
 		require.Zero(t, preexisting, "owned database name must not preexist: %s", testDB)
-		_, err = conn.ExecContext(ctx, "CREATE DATABASE "+testDB+"; USE "+testDB)
+		_, err := conn.ExecContext(ctx, "CREATE DATABASE "+testDB+"; USE "+testDB)
 		require.NoError(t, err, "multi-statement create-database request")
 		defer cleanupSQLIntegration(t, cn, "DROP DATABASE IF EXISTS "+testDB)
 
@@ -447,21 +440,18 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		const testDB = "review6002629771_with_source_scope"
 		var preexisting int
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?", testDB).Scan(&preexisting))
 		require.Zero(t, preexisting, "owned database name must not preexist: %s", testDB)
-		_, err = conn.ExecContext(ctx, "CREATE DATABASE "+testDB+"; USE "+testDB)
+		_, err := conn.ExecContext(ctx, "CREATE DATABASE "+testDB+"; USE "+testDB)
 		require.NoError(t, err, "multi-statement create-database request")
 		defer cleanupSQLIntegration(t, cn, "DROP DATABASE IF EXISTS "+testDB)
 
@@ -508,27 +498,23 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 
 		t.Run("insert_source_keeps_declared_cte_without_physical_table", func(t *testing.T) {
 			requireTableCount(t, "cte1007_insert_absent", 0, "the insert absence cell")
-			_, cerr := conn.ExecContext(ctx, "CREATE TABLE insert_no_homonym(a INT)")
-			require.NoError(t, cerr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE insert_no_homonym(a INT)")
 			_, ierr := conn.ExecContext(ctx, "INSERT INTO insert_no_homonym "+source("cte1007_insert_absent"))
 			require.NoError(t, ierr, "the parenthesized WITH source must bind through INSERT")
 			require.Equal(t, 7, queryFirstInt(t, "SELECT a FROM insert_no_homonym"), "the declared CTE value reaches the INSERT target")
 		})
 		t.Run("insert_source_cte_shadows_physical_homonym", func(t *testing.T) {
-			_, cerr := conn.ExecContext(ctx, "CREATE TABLE cte1007_insert_homonym(a BIGINT); INSERT INTO cte1007_insert_homonym VALUES (999)")
-			require.NoError(t, cerr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE cte1007_insert_homonym(a BIGINT); INSERT INTO cte1007_insert_homonym VALUES (999)")
 			requireTableCount(t, "cte1007_insert_homonym", 1, "the insert homonym cell")
 			require.Equal(t, 999, queryFirstInt(t, "SELECT a FROM cte1007_insert_homonym"), "the physical homonym must exist with its contrasting value first")
-			_, cerr2 := conn.ExecContext(ctx, "CREATE TABLE insert_homonym(a INT)")
-			require.NoError(t, cerr2)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE insert_homonym(a INT)")
 			_, ierr := conn.ExecContext(ctx, "INSERT INTO insert_homonym "+source("cte1007_insert_homonym"))
 			require.NoError(t, ierr, "the parenthesized WITH source must bind through INSERT with the homonym present")
 			require.Equal(t, 7, queryFirstInt(t, "SELECT a FROM insert_homonym"), "the declared CTE shadows the physical same-name table")
 		})
 		t.Run("insert_unwrapped_with_source_control", func(t *testing.T) {
 			requireTableCount(t, "cte1007_insert_plain", 0, "the unwrapped insert control")
-			_, cerr := conn.ExecContext(ctx, "CREATE TABLE insert_unwrapped(a INT)")
-			require.NoError(t, cerr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE insert_unwrapped(a INT)")
 			_, ierr := conn.ExecContext(ctx, "INSERT INTO insert_unwrapped "+plainSource("cte1007_insert_plain"))
 			require.NoError(t, ierr, "the unwrapped WITH source keeps working")
 			require.Equal(t, 7, queryFirstInt(t, "SELECT a FROM insert_unwrapped"))
@@ -542,8 +528,7 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 			require.Equal(t, 7, queryFirstInt(t, "SELECT a FROM ctas_no_homonym"), "the declared CTE value reaches the created table")
 		})
 		t.Run("ctas_source_cte_shadows_physical_homonym", func(t *testing.T) {
-			_, cerr := conn.ExecContext(ctx, "CREATE TABLE cte1007_ctas_homonym(a VARCHAR(8)); INSERT INTO cte1007_ctas_homonym VALUES ('999')")
-			require.NoError(t, cerr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE cte1007_ctas_homonym(a VARCHAR(8)); INSERT INTO cte1007_ctas_homonym VALUES ('999')")
 			requireTableCount(t, "cte1007_ctas_homonym", 1, "the CTAS homonym cell")
 			var physicalContrast string
 			require.NoError(t, conn.QueryRowContext(ctx, "SELECT a FROM cte1007_ctas_homonym").Scan(&physicalContrast))
@@ -569,21 +554,17 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 			require.Equal(t, 7, queryFirstInt(t, "SELECT a FROM view_no_homonym"), "the persisted view reads the declared CTE value")
 		})
 		t.Run("view_source_cte_shadows_physical_homonym", func(t *testing.T) {
-			_, cerr := conn.ExecContext(ctx, "CREATE TABLE cte1007_view_homonym(a VARCHAR(8)); INSERT INTO cte1007_view_homonym VALUES ('999')")
-			require.NoError(t, cerr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE cte1007_view_homonym(a VARCHAR(8)); INSERT INTO cte1007_view_homonym VALUES ('999')")
 			requireTableCount(t, "cte1007_view_homonym", 1, "the view homonym cell")
-			_, cerr2 := conn.ExecContext(ctx, "CREATE VIEW view_homonym AS "+source("cte1007_view_homonym"))
-			require.NoError(t, cerr2)
+			testutils.RequireExec(t, ctx, conn, "CREATE VIEW view_homonym AS "+source("cte1007_view_homonym"))
 			require.True(t, strings.EqualFold(columnType(t, "view_homonym", "a"), "bigint"),
 				"the view's inferred type comes from the CTE, not the VARCHAR physical homonym; got %q", columnType(t, "view_homonym", "a"))
 			require.Equal(t, 7, queryFirstInt(t, "SELECT a FROM view_homonym"))
 		})
 		t.Run("alter_view_alias_binds_the_complete_source_too", func(t *testing.T) {
 			requireTableCount(t, "cte1007_alter_absent", 0, "the ALTER VIEW alias cell")
-			_, cerr := conn.ExecContext(ctx, "CREATE TABLE alter_target_tbl(a INT); INSERT INTO alter_target_tbl VALUES (1)")
-			require.NoError(t, cerr)
-			_, verr := conn.ExecContext(ctx, "CREATE VIEW view_altered AS SELECT a FROM alter_target_tbl")
-			require.NoError(t, verr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE alter_target_tbl(a INT); INSERT INTO alter_target_tbl VALUES (1)")
+			testutils.RequireExec(t, ctx, conn, "CREATE VIEW view_altered AS SELECT a FROM alter_target_tbl")
 			_, aerr := conn.ExecContext(ctx, "ALTER VIEW view_altered AS "+source("cte1007_alter_absent"))
 			require.NoError(t, aerr, "the ALTER VIEW alias must bind the complete WITH-bearing source like CREATE VIEW")
 			require.Equal(t, 7, queryFirstInt(t, "SELECT a FROM view_altered"), "the redefined view reads the declared CTE value")
@@ -594,13 +575,10 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 			// keep its lexical scope there too: the declared CTE shadows the
 			// same-name physical table and the real replacement row is the
 			// CTE's value, not the physical one.
-			_, herr := conn.ExecContext(ctx, "CREATE TABLE cte1007_replace_homonym(a INT); INSERT INTO cte1007_replace_homonym VALUES (999)")
-			require.NoError(t, herr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE cte1007_replace_homonym(a INT); INSERT INTO cte1007_replace_homonym VALUES (999)")
 			requireTableCount(t, "cte1007_replace_homonym", 1, "the REPLACE homonym cell")
-			_, cerr := conn.ExecContext(ctx, "CREATE TABLE replace_target(id INT PRIMARY KEY, a INT)")
-			require.NoError(t, cerr)
-			_, serr := conn.ExecContext(ctx, "INSERT INTO replace_target VALUES (1, 888)")
-			require.NoError(t, serr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE replace_target(id INT PRIMARY KEY, a INT)")
+			testutils.RequireExec(t, ctx, conn, "INSERT INTO replace_target VALUES (1, 888)")
 			_, rerr := conn.ExecContext(ctx,
 				"REPLACE INTO replace_target WITH cte1007_replace_homonym AS (SELECT 7 AS x) (SELECT 1, x FROM cte1007_replace_homonym)")
 			require.NoError(t, rerr, "the parenthesized WITH source must bind through REPLACE's shared source route")
@@ -631,8 +609,7 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 			// A genuinely present physical pending_x legally serves the seed; its
 			// value (1) is distinguishable from both later declarations (8 inner,
 			// 9 outer) and the full ordered recursive row bag must come back.
-			_, herr := conn.ExecContext(ctx, "CREATE TABLE pending_x(a INT); INSERT INTO pending_x VALUES (1)")
-			require.NoError(t, herr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE pending_x(a INT); INSERT INTO pending_x VALUES (1)")
 			var got []int
 			func() {
 				rows, rerr := conn.QueryContext(ctx,
@@ -648,8 +625,7 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 			}()
 			require.Equal(t, []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, got,
 				"the full recursive bag rows come from the physical seed 1, not the inner 8 or outer 9")
-			_, derr := conn.ExecContext(ctx, "DROP TABLE pending_x")
-			require.NoError(t, derr)
+			testutils.RequireExec(t, ctx, conn, "DROP TABLE pending_x")
 		})
 		t.Run("recursive_seed_earlier_sibling_stays_visible_on_recursive_path", func(t *testing.T) {
 			// The earlier same-scope declaration stays visible to the seed on the
@@ -684,8 +660,7 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 			require.Equal(t, []int{1, 7}, got, "the resolved identity drives classification: exactly 1 and 7 with multiplicity")
 		})
 		t.Run("shadowed_inner_q_with_joined_union_member_stays_ordinary", func(t *testing.T) {
-			_, jerr := conn.ExecContext(ctx, "CREATE TABLE join_side(b INT); INSERT INTO join_side VALUES (70)")
-			require.NoError(t, jerr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE join_side(b INT); INSERT INTO join_side VALUES (70)")
 			rows, rerr := conn.QueryContext(ctx,
 				"WITH q AS (WITH q AS (SELECT 7 AS a) (SELECT 1 AS a UNION ALL SELECT q.a FROM q LEFT JOIN join_side ON q.a = join_side.b)) SELECT a FROM q ORDER BY a")
 			require.NoError(t, rerr, "a joined member reading the shadowed inner q must not trip any recursive-only guard")
@@ -700,8 +675,7 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 			require.Equal(t, []int{1, 7}, got, "the joined shadowed member binds as an ordinary reference")
 		})
 		t.Run("true_recursive_join_member_prohibition_stays_typed", func(t *testing.T) {
-			_, jerr := conn.ExecContext(ctx, "CREATE TABLE join_side2(b INT); INSERT INTO join_side2 VALUES (70)")
-			require.NoError(t, jerr)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE join_side2(b INT); INSERT INTO join_side2 VALUES (70)")
 			var probe int
 			aerr := conn.QueryRowContext(ctx,
 				"WITH RECURSIVE q(n) AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM q LEFT JOIN join_side2 ON q.n = join_side2.b) SELECT n FROM q").Scan(&probe)
@@ -743,8 +717,7 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 			require.Equal(t, "42S02", string(myErr.SQLState[:]))
 			require.Contains(t, myErr.Message, "\"q\"")
 
-			_, err := conn.ExecContext(ctx, "CREATE TABLE q(a INT); INSERT INTO q VALUES (40)")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "CREATE TABLE q(a INT); INSERT INTO q VALUES (40)")
 			defer cleanupSQLIntegration(t, cn, "DROP TABLE IF EXISTS "+testDB+".q")
 			rows, err := conn.QueryContext(ctx, query)
 			require.NoError(t, err, "an ordinary CTE body may read its physical namesake")
@@ -903,8 +876,7 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 		t.Run("conventional_valid_charset_collate_control", func(t *testing.T) {
 			_, cerr := conn.ExecContext(ctx, "CREATE TABLE plain_charset_ok (a INT) CHARSET 'utf8mb4'")
 			require.NoError(t, cerr, "a conventional valid charset keeps working on CTAS/CREATE")
-			_, derr := conn.ExecContext(ctx, "DROP TABLE plain_charset_ok")
-			require.NoError(t, derr)
+			testutils.RequireExec(t, ctx, conn, "DROP TABLE plain_charset_ok")
 		})
 		t.Run("truly_absent_relation_keeps_typical_missing_table_error", func(t *testing.T) {
 			var probe int

@@ -27,6 +27,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,22 +35,18 @@ import (
 // persistence and metadata. Each closure uses only its distinguishing rows.
 func TestPreparedNumericTemporalContracts(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		const schema = "prepared_numeric_temporal_contract"
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 		exec := func(t *testing.T, q string, args ...any) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q, args...)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q, args...)
 		}
 		exec(t, "drop database if exists "+schema)
 		exec(t, "create database "+schema)
@@ -89,8 +86,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 				}()
 				check(values, sql.NullString{String: "999.99", Valid: true}, 3)
 			}
-			p, err := conn.PrepareContext(ctx, "select cast(? as decimal(5,2)) from cast_warning_rows order by id")
-			require.NoError(t, err)
+			p := testutils.RequirePrepare(t, ctx, conn, "select cast(? as decimal(5,2)) from cast_warning_rows order by id")
 			defer p.Close()
 			for _, tc := range []struct {
 				value    any
@@ -123,8 +119,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 			exec(t, "insert into decimal_interval_rhs values(1),(2),(3)")
 			require.Equal(t, "1", scalar(t, "select count(*) from decimal_interval_lhs where id=(select cast(3 as decimal(65,1)))"))
 			func() {
-				stmt, err := conn.PrepareContext(ctx, "select percentile_cont((?+cast(5 as decimal(65,1)))/100.0) within group (order by id) from decimal_interval_lhs")
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, conn, "select percentile_cont((?+cast(5 as decimal(65,1)))/100.0) within group (order by id) from decimal_interval_lhs")
 				defer stmt.Close()
 				var median float64
 				require.NoError(t, stmt.QueryRowContext(ctx, int64(45)).Scan(&median))
@@ -212,15 +207,13 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 			// the same CN without changing the rows or schema.
 			analyze := func(t *testing.T) {
 				t.Helper()
-				_, err := db.ExecContext(ctx, "analyze table "+schema+".bit_history(k) fullscan")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, db, "analyze table "+schema+".bit_history(k) fullscan")
 			}
 			analyze(t)
 			for _, expr := range []string{"bit_count(?)", "k + bit_count(?)"} {
 				t.Run(expr, func(t *testing.T) {
 					query := "select " + expr + " from bit_history"
-					stmt, err := conn.PrepareContext(ctx, query)
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, query)
 					defer stmt.Close()
 					exec(t, "prepare bit_history_sql from '"+query+"'")
 					defer exec(t, "deallocate prepare bit_history_sql")
@@ -310,8 +303,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 					} else {
 						require.NotContains(t, planText.String(), "Index Table Scan")
 					}
-					p, err := conn.PrepareContext(ctx, q)
-					require.NoError(t, err)
+					p := testutils.RequirePrepare(t, ctx, conn, q)
 					defer p.Close()
 					for _, tc := range []struct {
 						name   string
@@ -346,8 +338,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 				{"empty warning", "id<0 and k between ? and ?", []int64{}, false},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					p, err := conn.PrepareContext(ctx, "select id from range_keys where "+tc.predicate+" order by id")
-					require.NoError(t, err)
+					p := testutils.RequirePrepare(t, ctx, conn, "select id from range_keys where "+tc.predicate+" order by id")
 					defer p.Close()
 					got, err := readPreparedContractIDs(p.QueryContext(ctx, "1tail", int64(2)))
 					require.NoError(t, err, tc.name)
@@ -372,8 +363,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 					defer func() {
 						cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 						defer stop()
-						_, err := conn.ExecContext(cleanup, "drop table "+table)
-						require.NoError(t, err)
+						testutils.RequireExec(t, cleanup, conn, "drop table "+table)
 						var count int
 						require.NoError(t, conn.QueryRowContext(cleanup, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname=?", schema, table).Scan(&count))
 						require.Zero(t, count, "teardown must not be hidden by the next pass")
@@ -416,8 +406,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 					}
 					for _, statement := range []string{"update narrow_keys set v=? where id=?", "delete from narrow_keys where id=?"} {
 						func() {
-							stmt, err := conn.PrepareContext(ctx, statement)
-							require.NoError(t, err)
+							stmt := testutils.RequirePrepare(t, ctx, conn, statement)
 							defer stmt.Close()
 							update := strings.HasPrefix(statement, "update")
 							for _, key := range []any{int64(1), int64(1001), int64(2147483648), int64(2001), nil, int64(1)} {
@@ -484,8 +473,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 					for _, write := range []string{"update narrow_keys set v=7", "delete from narrow_keys"} {
 						for _, predicate := range []string{"id=1", "id=?", "cast(id as signed)=?"} {
 							func() {
-								stmt, err := conn.PrepareContext(ctx, "explain analyze "+write+" where "+predicate)
-								require.NoError(t, err)
+								stmt := testutils.RequirePrepare(t, ctx, conn, "explain analyze "+write+" where "+predicate)
 								defer stmt.Close()
 								tx, err := conn.BeginTx(ctx, nil)
 								require.NoError(t, err)
@@ -584,10 +572,8 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 								defer func() {
 									cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 									defer stop()
-									_, err := conn.ExecContext(cleanup, "deallocate prepare output_cast_contract")
-									require.NoError(t, err)
-									_, err = conn.ExecContext(cleanup, "set @output_cast_value=NULL")
-									require.NoError(t, err)
+									testutils.RequireExec(t, cleanup, conn, "deallocate prepare output_cast_contract")
+									testutils.RequireExec(t, cleanup, conn, "set @output_cast_value=NULL")
 								}()
 								queryRow = func(t *testing.T, b binding) *sql.Row {
 									exec(t, "set @output_cast_value="+b.sqlValue)
@@ -631,8 +617,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 						const q = "select c from output_cast_keys where c=cast(round(?,0) as decimal(4,0))"
 						var query func(*testing.T, string) (*sql.Rows, error)
 						if protocol == "binary" {
-							stmt, err := conn.PrepareContext(ctx, q)
-							require.NoError(t, err)
+							stmt := testutils.RequirePrepare(t, ctx, conn, q)
 							defer stmt.Close()
 							query = func(_ *testing.T, value string) (*sql.Rows, error) {
 								return stmt.QueryContext(ctx, value)
@@ -642,10 +627,8 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 							defer func() {
 								cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 								defer stop()
-								_, err := conn.ExecContext(cleanup, "deallocate prepare output_cast_predicate")
-								require.NoError(t, err)
-								_, err = conn.ExecContext(cleanup, "set @output_cast_predicate_value=NULL")
-								require.NoError(t, err)
+								testutils.RequireExec(t, cleanup, conn, "deallocate prepare output_cast_predicate")
+								testutils.RequireExec(t, cleanup, conn, "set @output_cast_predicate_value=NULL")
 							}()
 							query = func(t *testing.T, value string) (*sql.Rows, error) {
 								exec(t, "set @output_cast_predicate_value='"+value+"'")
@@ -671,8 +654,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 				// Exact independent value oracle; equality with e also checks spelling invariance.
 				require.Equal(t, "1", scalar(t, "select cast('1E-2' as "+typ+")=cast('0.01' as "+typ+")"))
 				func() {
-					p, err := conn.PrepareContext(ctx, "select cast(? as "+typ+")=cast('0.01' as "+typ+")")
-					require.NoError(t, err)
+					p := testutils.RequirePrepare(t, ctx, conn, "select cast(? as "+typ+")=cast('0.01' as "+typ+")")
 					defer p.Close()
 					var same int
 					require.NoError(t, p.QueryRowContext(ctx, "1E-2").Scan(&same))
@@ -688,8 +670,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 				require.Equal(t, wide, scalar(t, "select cast('"+padded+"' as "+typ+")"))
 				require.Equal(t, wide, scalar(t, "select cast(v as "+typ+") from wide_source"))
 				func() {
-					p, err := conn.PrepareContext(ctx, "select cast(? as "+typ+")")
-					require.NoError(t, err)
+					p := testutils.RequirePrepare(t, ctx, conn, "select cast(? as "+typ+")")
 					defer p.Close()
 					var value string
 					require.NoError(t, p.QueryRowContext(ctx, padded).Scan(&value))
@@ -720,16 +701,14 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 				want []int64
 			}{{"=", []int64{target}}, {"<>", []int64{target - 1, target + 1}}, {"<", []int64{target - 1}}, {"<=", []int64{target - 1, target}}, {">", []int64{target + 1}}, {">=", []int64{target, target + 1}}} {
 				func() {
-					p, err := conn.PrepareContext(ctx, "select id from keys_t where id"+tc.op+"? order by id")
-					require.NoError(t, err)
+					p := testutils.RequirePrepare(t, ctx, conn, "select id from keys_t where id"+tc.op+"? order by id")
 					defer p.Close()
 					got, err := readPreparedContractIDs(p.QueryContext(ctx, "9007199254740993"))
 					require.NoError(t, err)
 					require.Equal(t, tc.want, got)
 				}()
 			}
-			p, err := conn.PrepareContext(ctx, "select id from keys_t where id=? order by id")
-			require.NoError(t, err)
+			p := testutils.RequirePrepare(t, ctx, conn, "select id from keys_t where id=? order by id")
 			defer p.Close()
 			for _, v := range []any{"9007199254740993", target, nil, "9007199254740993E0", "9007199254740993" + strings.Repeat("0", 60) + "E-60", "0." + strings.Repeat("0", 60) + "9007199254740993E76", "9007199254740993"} {
 				want := []int64{target}
@@ -756,8 +735,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 			}
 			for _, expression := range []string{"cast(? as decimal(38,0))", "abs(cast(? as decimal(38,0)))", "cast(? as decimal(65,0))+0"} {
 				func() {
-					p, err := conn.PrepareContext(ctx, "select id from keys_t where id="+expression+" order by id")
-					require.NoError(t, err)
+					p := testutils.RequirePrepare(t, ctx, conn, "select id from keys_t where id="+expression+" order by id")
 					defer p.Close()
 					for _, tc := range []struct {
 						value any
@@ -780,8 +758,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 				"select abs(v) as v from (select cast(? as decimal(38,1)) as v) y",
 			} {
 				func() {
-					p, err := conn.PrepareContext(ctx, "select k.id from keys_t k join ("+projection+") x on k.id=x.v order by k.id")
-					require.NoError(t, err)
+					p := testutils.RequirePrepare(t, ctx, conn, "select k.id from keys_t k join ("+projection+") x on k.id=x.v order by k.id")
 					defer p.Close()
 					for _, tc := range []struct {
 						value any
@@ -800,7 +777,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 					// The rejection witness must stay a hard error: since issue
 					// #30417, invalid DECIMAL text converts leniently with a 1292
 					// warning, so a non-finite literal (still a hard error) is used.
-					_, err = readPreparedContractIDs(p.QueryContext(ctx, "Inf"))
+					_, err := readPreparedContractIDs(p.QueryContext(ctx, "Inf"))
 					require.ErrorContains(t, err, "invalid decimal string")
 					got, err := readPreparedContractIDs(p.QueryContext(ctx, "9007199254740993"))
 					require.NoError(t, err)
@@ -831,8 +808,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 			got, err = readPreparedContractIDs(p.QueryContext(ctx, "9007199254740993"))
 			require.NoError(t, err)
 			require.Equal(t, []int64{target}, got)
-			d, err := conn.PrepareContext(ctx, "delete from keys_t where id=?")
-			require.NoError(t, err)
+			d := testutils.RequirePrepare(t, ctx, conn, "delete from keys_t where id=?")
 			defer d.Close()
 			_, err = d.ExecContext(ctx, "9007199254740993")
 			require.NoError(t, err)
@@ -844,8 +820,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 
 			rows, queryErr := conn.QueryContext(ctx, "select last_day('2024-02-10'),last_day(cast('2024-02-10' as date)),last_day(cast('2024-02-10 13:00:00' as datetime))")
 			checkPreparedLastDay(t, rows, queryErr)
-			p, err := conn.PrepareContext(ctx, "select last_day(?)")
-			require.NoError(t, err)
+			p := testutils.RequirePrepare(t, ctx, conn, "select last_day(?)")
 			defer p.Close()
 			rows, queryErr = p.QueryContext(ctx, "2024-02-10")
 			checkPreparedLastDay(t, rows, queryErr)
@@ -879,8 +854,7 @@ func TestPreparedNumericTemporalContracts(t *testing.T) {
 							require.Contains(t, text, "Filter Cond:")
 						}
 					}
-					p, err := conn.PrepareContext(ctx, wrapper+"select sum(id) from explain_t where id=?")
-					require.NoError(t, err)
+					p := testutils.RequirePrepare(t, ctx, conn, wrapper+"select sum(id) from explain_t where id=?")
 					defer p.Close()
 					rows, queryErr := p.QueryContext(ctx, int64(1))
 					readPreparedExplain(t, rows, queryErr)

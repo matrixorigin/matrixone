@@ -2034,6 +2034,8 @@ func (s *stateMachine) Update(e sm.Entry) (sm.Result, error) {
 	switch parseCmdTag(cmd) {
 	case pb.TNHeartbeatUpdate:
 		return s.handleTNHeartbeat(cmd), nil
+	case pb.Legacy42UpdateGCReader:
+		return s.handleLegacy42GCReaderUpdate(cmd), nil
 	case pb.CNHeartbeatUpdate:
 		return s.handleCNHeartbeat(cmd), nil
 	case pb.LogHeartbeatUpdate:
@@ -2202,6 +2204,7 @@ func (s *stateMachine) handleClusterDetailsQuery(cfg Config) *pb.ClusterDetails 
 		LogStores:   make([]pb.LogStore, 0, len(s.state.LogState.Stores)),
 		ProxyStores: make([]pb.ProxyStore, 0, len(s.state.ProxyState.Stores)),
 	}
+	cd.Legacy42GCReaderCount = uint32(len(s.state.Legacy42GCReaders.GetReaders()))
 	if s.viewMetadataAdmissionActive() {
 		cd.ViewMetadataAdmission = &pb.ViewMetadataAdmission{
 			Preparing:            s.state.ViewMetadataAdmissionPreparing,

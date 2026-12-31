@@ -24,6 +24,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,11 +83,9 @@ func TestIssue26131Q15SharedCTEExecutesBothConsumers(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 
 		const database = "issue_26131"
@@ -96,38 +95,38 @@ func TestIssue26131Q15SharedCTEExecutesBothConsumers(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "drop database if exists "+database)
 		}()
-		execSQLRequire(t, ctx, db, "create database "+database)
-		execSQLRequire(t, ctx, db, "use "+database)
-		execSQLRequire(t, ctx, db, "create table supplier (s_suppkey int primary key, s_name varchar(32))")
-		execSQLRequire(t, ctx, db, "create table lineitem (l_suppkey int, l_extendedprice decimal(15,2), l_discount decimal(15,2), l_shipdate date, l_comment varchar(32))")
-		execSQLRequire(t, ctx, db, "create table cte_error_rows (k int, raw varchar(32), payload varchar(32))")
-		execSQLRequire(t, ctx, db, "create table cte_domain_rows (k int, x varchar(32), raw varchar(32), payload varchar(32))")
-		execSQLRequire(t, ctx, db, "create table cte_join_fact (region int, k int, raw varchar(32), payload varchar(32))")
-		execSQLRequire(t, ctx, db, "create table cte_join_d1 (k int primary key)")
-		execSQLRequire(t, ctx, db, "create table cte_join_d2 (k int primary key)")
-		execSQLRequire(t, ctx, db, "create table cte_probe_rows (k int, raw varchar(32))")
-		execSQLRequire(t, ctx, db, "create table cte_filter_risk (k int primary key, raw varchar(32))")
-		execSQLRequire(t, ctx, db, "create table cte_having_risk (k int, raw varchar(32))")
-		execSQLRequire(t, ctx, db, "create table cte_empty_dim_1 (k int primary key, flag int)")
-		execSQLRequire(t, ctx, db, "create table cte_empty_dim_2 (k int primary key, flag int)")
-		execSQLRequire(t, ctx, db, "insert into supplier values (1, 'supplier-1'), (42, 'supplier-42')")
+		testutils.RequireExec(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "use "+database)
+		testutils.RequireExec(t, ctx, db, "create table supplier (s_suppkey int primary key, s_name varchar(32))")
+		testutils.RequireExec(t, ctx, db, "create table lineitem (l_suppkey int, l_extendedprice decimal(15,2), l_discount decimal(15,2), l_shipdate date, l_comment varchar(32))")
+		testutils.RequireExec(t, ctx, db, "create table cte_error_rows (k int, raw varchar(32), payload varchar(32))")
+		testutils.RequireExec(t, ctx, db, "create table cte_domain_rows (k int, x varchar(32), raw varchar(32), payload varchar(32))")
+		testutils.RequireExec(t, ctx, db, "create table cte_join_fact (region int, k int, raw varchar(32), payload varchar(32))")
+		testutils.RequireExec(t, ctx, db, "create table cte_join_d1 (k int primary key)")
+		testutils.RequireExec(t, ctx, db, "create table cte_join_d2 (k int primary key)")
+		testutils.RequireExec(t, ctx, db, "create table cte_probe_rows (k int, raw varchar(32))")
+		testutils.RequireExec(t, ctx, db, "create table cte_filter_risk (k int primary key, raw varchar(32))")
+		testutils.RequireExec(t, ctx, db, "create table cte_having_risk (k int, raw varchar(32))")
+		testutils.RequireExec(t, ctx, db, "create table cte_empty_dim_1 (k int primary key, flag int)")
+		testutils.RequireExec(t, ctx, db, "create table cte_empty_dim_2 (k int primary key, flag int)")
+		testutils.RequireExec(t, ctx, db, "insert into supplier values (1, 'supplier-1'), (42, 'supplier-42')")
 		// Two rows per group preserve real SUM accumulation. The shared-CTE
 		// topology is asserted from EXPLAIN below and does not depend on volume.
-		execSQLRequire(t, ctx, db, `insert into lineitem values
+		testutils.RequireExec(t, ctx, db, `insert into lineitem values
 			(1, -1, 0, '1995-12-15', 'supplier-1-a'), (1, -1, 0, '1995-12-15', 'supplier-1-b'),
 			(42, 2, 0, '1995-12-15', 'supplier-42-a'), (42, 2, 0, '1995-12-15', 'supplier-42-b')`)
-		execSQLRequire(t, ctx, db, "insert into cte_error_rows values (1, '10', 'a'), (2, 'not-an-integer', 'bb')")
-		execSQLRequire(t, ctx, db, "insert into cte_domain_rows values (1, '1', '10', 'a'), (1, '0', 'bad', 'hidden'), (2, '1', '20', 'bb')")
-		execSQLRequire(t, ctx, db, "insert into cte_join_fact values (1, 1, '10', 'a'), (1, 9, 'bad', 'hidden'), (2, 2, '20', 'bb')")
-		execSQLRequire(t, ctx, db, "insert into cte_join_d1 values (1)")
-		execSQLRequire(t, ctx, db, "insert into cte_join_d2 values (2)")
-		execSQLRequire(t, ctx, db, "insert into cte_probe_rows select result, 'not-an-integer' from generate_series(1, 10000) g")
-		execSQLRequire(t, ctx, db, "insert into cte_filter_risk select result, if(result = 10000, 'not-an-integer', '1') from generate_series(1, 10000) g")
-		execSQLRequire(t, ctx, db, "insert into cte_having_risk select if(result = 10000, 2, 1), if(result = 10000, 'not-an-integer', '1') from generate_series(1, 10000) g")
-		execSQLRequire(t, ctx, db, "insert into cte_empty_dim_1 values (1, 1)")
-		execSQLRequire(t, ctx, db, "insert into cte_empty_dim_2 values (2, 1)")
-		execSQLRequire(t, ctx, db, "analyze table supplier, lineitem")
-		execSQLRequire(t, ctx, db, "analyze table cte_probe_rows, cte_filter_risk, cte_having_risk, cte_empty_dim_1, cte_empty_dim_2")
+		testutils.RequireExec(t, ctx, db, "insert into cte_error_rows values (1, '10', 'a'), (2, 'not-an-integer', 'bb')")
+		testutils.RequireExec(t, ctx, db, "insert into cte_domain_rows values (1, '1', '10', 'a'), (1, '0', 'bad', 'hidden'), (2, '1', '20', 'bb')")
+		testutils.RequireExec(t, ctx, db, "insert into cte_join_fact values (1, 1, '10', 'a'), (1, 9, 'bad', 'hidden'), (2, 2, '20', 'bb')")
+		testutils.RequireExec(t, ctx, db, "insert into cte_join_d1 values (1)")
+		testutils.RequireExec(t, ctx, db, "insert into cte_join_d2 values (2)")
+		testutils.RequireExec(t, ctx, db, "insert into cte_probe_rows select result, 'not-an-integer' from generate_series(1, 10000) g")
+		testutils.RequireExec(t, ctx, db, "insert into cte_filter_risk select result, if(result = 10000, 'not-an-integer', '1') from generate_series(1, 10000) g")
+		testutils.RequireExec(t, ctx, db, "insert into cte_having_risk select if(result = 10000, 2, 1), if(result = 10000, 'not-an-integer', '1') from generate_series(1, 10000) g")
+		testutils.RequireExec(t, ctx, db, "insert into cte_empty_dim_1 values (1, 1)")
+		testutils.RequireExec(t, ctx, db, "insert into cte_empty_dim_2 values (2, 1)")
+		testutils.RequireExec(t, ctx, db, "analyze table supplier, lineitem")
+		testutils.RequireExec(t, ctx, db, "analyze table cte_probe_rows, cte_filter_risk, cte_having_risk, cte_empty_dim_1, cte_empty_dim_2")
 
 		planText := explainSQL(t, ctx, db, "explain "+issue26131Q15)
 		require.Equal(t, 1, strings.Count(planText, ".lineitem"),
@@ -387,12 +386,12 @@ func TestIssue26131Q15SharedCTEExecutesBothConsumers(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, db, "set session optimizer_hints = ''")
 		}()
-		execSQLRequire(t, ctx, db,
+		testutils.RequireExec(t, ctx, db,
 			"set session optimizer_hints = 'joinOrdering=1,sharedComputation=1'")
 		legacyCounts := queryInt64Column(t, ctx, db, emptyBuildProbeQuery)
 		require.ElementsMatch(t, []int64{0, 0}, legacyCounts)
 
-		execSQLRequire(t, ctx, db, "set session optimizer_hints = 'joinOrdering=1'")
+		testutils.RequireExec(t, ctx, db, "set session optimizer_hints = 'joinOrdering=1'")
 		emptyBuildPlan := explainSQL(t, ctx, db, "explain "+emptyBuildProbeQuery)
 		require.NotContains(t, emptyBuildPlan, "Sink Scan",
 			"a fixed INNER probe is not a complete-evaluation witness")
