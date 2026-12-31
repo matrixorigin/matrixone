@@ -97,6 +97,8 @@ deallocate prepare wait_reb_one;
 select id from reb_one where id = 1;
 ➤ id[-5,64,0]  𝄀
 1
+set @reb_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'reb_one');
+set @old_job = (select job_id from mo_catalog.mo_iscp_log where table_id = @reb_id and job_name = 'index_ftidx' and drop_at is null);
 alter table reb_one alter reindex ftidx fulltext2 force_sync;
 select id from reb_one where id = 1;
 ➤ id[-5,64,0]  𝄀
@@ -104,4 +106,17 @@ select id from reb_one where id = 1;
 select count(*) from reb_one where match(body) against('single');
 ➤ count(*)[-5,64,0]  𝄀
 0
+select count(*) as active_successor from mo_catalog.mo_iscp_log where table_id = @reb_id and job_name = 'index_ftidx' and job_id = @old_job + 1 and drop_at is null;
+➤ active_successor[-5,64,0]  𝄀
+1
+update reb_one set body = 'successor' where id = 1;
+set @wait_successor_sql = concat('select count(*) > 0 as successor_ready from `', database(), '`.`', @reb_one_ft2, '` where index_id = ''cdc_tail'' and tag = 1');
+prepare wait_successor from @wait_successor_sql;
+execute wait_successor;
+➤ successor_ready[-7,1,0]  𝄀
+1
+deallocate prepare wait_successor;
+select count(*) from reb_one where match(body) against('successor');
+➤ count(*)[-5,64,0]  𝄀
+1
 drop database ft2_bugfix;

@@ -22,7 +22,6 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -50,7 +49,7 @@ const maxAutoIDPrefetch = 1_000_000
 
 type columnCache struct {
 	sync.RWMutex
-	logger         *log.MOLogger
+	sid            string
 	col            AutoColumn
 	cfg            Config
 	ranges         *ranges
@@ -109,7 +108,7 @@ func newColumnCache(
 		cfg.defaultAllocation = false
 	}
 	item := &columnCache{
-		logger:    getLogger(sid).Named("incrservice"),
+		sid:       sid,
 		col:       col,
 		cfg:       cfg,
 		allocator: allocator,
@@ -585,7 +584,7 @@ func (col *columnCache) allocateLocked(
 			break
 		}
 
-		col.logger.Error("allocator increment value failed",
+		getLogger(col.sid).Named("incrservice").Error("allocator increment value failed",
 			zap.Error(err),
 			zap.Uint64("table", col.col.TableID),
 			zap.String("col", col.col.ColName))

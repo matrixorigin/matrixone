@@ -12,7 +12,7 @@ select column_name, hex(column_comment) from information_schema.columns
 where table_schema = 'comment_bs_rt' and table_name = 't1' order by column_name;
 ➤ column_name[12,256,0]  ¦  hex(column_comment)[12,16384,0]  𝄀
 a  ¦  433A5C6469725C6E6577  𝄀
-b  ¦  6974272773
+b  ¦  69742773
 select hex(table_comment) from information_schema.tables
 where table_schema = 'comment_bs_rt' and table_name = 't1';
 ➤ hex(table_comment)[-1,16383,0]  𝄀
@@ -31,7 +31,7 @@ select column_name, hex(column_comment) from information_schema.columns
 where table_schema = 'comment_bs_rt' and table_name = 't2' order by column_name;
 ➤ column_name[12,256,0]  ¦  hex(column_comment)[12,16384,0]  𝄀
 a  ¦  433A5C6469725C6E6577  𝄀
-b  ¦  6974272773
+b  ¦  69742773
 select hex(table_comment) from information_schema.tables
 where table_schema = 'comment_bs_rt' and table_name = 't2';
 ➤ hex(table_comment)[-1,16383,0]  𝄀

@@ -357,9 +357,9 @@ func (e *seqBarrierExecutor) ExecTxn(_ context.Context, fn func(executor.TxnExec
 	id := e.nextID.Add(1)
 	te := &seqBarrierTxn{owner: e, id: id, overlay: newSeqBarrierOverlay()}
 	e.trace.addf("txn%d attempt begins", id)
-	err := fn(te)
-	e.locks.releaseAll(id)
-	if err != nil {
+	// The locks are held until the writes are visible, like in the product.
+	defer e.locks.releaseAll(id)
+	if err := fn(te); err != nil {
 		e.trace.addf("txn%d attempt ROLLED BACK: %v", id, err)
 		return err
 	}

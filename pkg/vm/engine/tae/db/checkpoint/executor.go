@@ -643,7 +643,7 @@ type checkpointExecutor struct {
 
 	// checkpoint policy
 	incrementalPolicy *timeBasedPolicy
-	globalPolicy      *countBasedPolicy
+	globalPolicy      *globalPolicy
 
 	ctx         context.Context
 	cancel      context.CancelCauseFunc
@@ -680,7 +680,7 @@ func newCheckpointExecutor(
 	e.fillDefaults()
 
 	e.incrementalPolicy = &timeBasedPolicy{interval: e.cfg.IncrementalInterval}
-	e.globalPolicy = &countBasedPolicy{minCount: int(e.cfg.GlobalMinCount)}
+	e.globalPolicy = &globalPolicy{minCount: int(e.cfg.GlobalMinCount), maxInterval: e.cfg.GlobalMaxInterval}
 
 	e.ickpQueue = sm.NewSafeQueue(1000, 100, e.onICKPEntries)
 	e.gckpQueue = sm.NewSafeQueue(1000, 100, e.onGCKPEntries)

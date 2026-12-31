@@ -51,6 +51,7 @@ func newAObject(
 ) *aobject {
 	obj := &aobject{}
 	obj.baseObject = newBaseObject(obj, meta, rt)
+	obj.initAppendMVCC(meta)
 	dropped := meta.HasDropCommitted()
 	if (meta.IsForcePNode() || dropped) && !isUnwrittenAppendable(meta) {
 		// A recovered persisted object does not carry the complete in-memory

@@ -12939,6 +12939,7 @@ func dateFallbackType(name string, args []*Expr, typs []types.Type) (types.Type,
 	width := int32(len("2006-01-02"))
 	for _, i := range controlFlowValueIndexes(name, len(args)) {
 		t := typs[i]
+		// typeswitch:partial this fallback is only for DATE with VARBINARY; other temporal types keep their existing rules
 		switch t.Oid {
 		case types.T_date:
 			hasDate = true

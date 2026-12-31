@@ -1596,6 +1596,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	}
 
 	c.initAnalyzeModule(qry)
+	// Decide after worker placement. Any private nodes must share the
+	// AnalyzeInfo counters just initialized on the logical plan.
+	qry = c.probePrefixQuery(qry)
 	firstStep := c.firstStepToCompile(qry)
 	// Deal with sink scans first. A final literal LIMIT 0 has no demand for
 	// producer steps; compiling recursive CTE producers would otherwise leave
@@ -8941,6 +8944,14 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
+		// Recursive CTEs use AP scopes, rebuilt for each EXECUTE. Never
+		// bake the session limit into a reusable TP pipeline. The caller
+		// still compiles the aggregate projection over the sink scan.
+		if ns[node.Children[0]].NodeType == plan.Node_SINK_SCAN && !c.isPrepare &&
+			!c.IsTpQuery() && c.scopesRunOnCoordinator(ss) &&
+			mergecte.FirstVisitEnabled(c.proc, plan2.RecursiveMinimumBound(c.anal.qry, node)) {
+			return ss
+		}
 		c.applyHavingInScan(node, ns[node.Children[0]], ss[0], nil)
 		op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], true, 0, c.proc)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
@@ -9236,15 +9247,19 @@ func (c *Compile) compileMergeGroup(
 			op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], false, 0, c.proc)
 			op.LocalAutoSpillShares = shares
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-			ss[i].setRootOperator(op)
 
 			if i == 0 {
 				aggs = op.Aggs
 				groupingAware = op.ProducesGroupingSets()
 				hashMode, keyNullable = op.PartialHashMode()
 			}
+			if len(ss) == 1 && c.fuseShuffledCount(node, ns[node.Children[0]], ss[i], op) {
+				op.Release()
+			} else {
+				ss[i].setRootOperator(op)
+				c.anal.isFirst = false
+			}
 		}
-		c.anal.isFirst = false
 
 		if final := c.tryPartitionFinalDistinct(node, ns[node.Children[0]], ss); final != nil {
 			return []*Scope{final}

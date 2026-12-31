@@ -437,12 +437,11 @@ type distinctFixedPreflightPlan struct {
 	count  int
 }
 
-// distinctFixedAdmissionPlan carries the exact publication decision from
-// PreflightBatchFill to the immediately following BatchFill.  The group
-// operator invokes those methods back-to-back for one immutable work unit; by
-// retaining the already-decoded values here, BatchFill need not probe the
-// resident index a second time.  The plan is deliberately bounded by
-// hashmap.UnitLimit and is invalidated on every new preflight or consumption.
+// distinctFixedAdmissionPlan saves the decoded candidates for the next
+// BatchFill on the same immutable work unit. A candidate can still duplicate
+// a resident key or an earlier row when the index has room for the whole
+// unit. Publication counts only new insertions. A new preflight or BatchFill
+// invalidates the plan.
 type distinctFixedAdmissionPlan struct {
 	offset  int
 	length  int
@@ -1309,7 +1308,7 @@ func (ae *aggExec) preflightFixedDistinctBatchFillArgs(
 	admission := ae.distinctFixedAdmission
 	for i, group := range groups {
 		// Preserve the complete input mapping, including duplicates, NULL rows,
-		// and GroupNotMatched.  `publish` is the separate publication bitmap;
+		// and GroupNotMatched.  `publish` is the separate candidate bitmap;
 		// leaving non-publishing entries at zero makes a valid admission plan
 		// fail its exact-input check and needlessly repeats all decode/probe work.
 		admission.groups[i] = group
@@ -1332,6 +1331,15 @@ func (ae *aggExec) preflightFixedDistinctBatchFillArgs(
 
 		if err != nil {
 			return err
+		}
+		// If this chunk can already hold the entire unit, even assuming
+		// every row is new, let insert handle duplicates in one probe.
+		// Otherwise keep the exact growth calculation, including the
+		// allocation-limit check and the spill retry.
+		if ae.aggId == AggIdOfCountColumn && state.distinctIndex.fitsBatch(len(groups)) {
+			admission.values[i] = value
+			admission.publish[i] = true
+			continue
 		}
 		duplicate, err := batch.seenOrInsert(group, value)
 		if err != nil {
