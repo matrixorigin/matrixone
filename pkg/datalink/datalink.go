@@ -109,23 +109,50 @@ func validateAsyncPath(path fileservice.Path) error {
 }
 
 func (d Datalink) GetBytes(proc *process.Process) ([]byte, error) {
+	return d.getBytes(proc, -1)
+}
+
+func (d Datalink) getBytes(proc *process.Process, limit int) ([]byte, error) {
+	// Bound the requested range as well as the returned stream. Size is an
+	// upper bound, so a large explicit range can still yield a short file.
+	if limit >= 0 && (d.Size < 0 || d.Size > int64(limit)+1) {
+		d.Size = int64(limit) + 1
+	}
 	r, err := d.NewReadCloser(proc)
 	if err != nil {
 		return nil, err
 	}
 
-	defer r.Close()
+	return readBytes(r, limit)
+}
 
-	fileBytes, err := io.ReadAll(r)
+func readBytes(r io.ReadCloser, limit int) ([]byte, error) {
+	if limit < 0 {
+		defer r.Close()
+		return io.ReadAll(r)
+	}
+	data, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+	closeErr := r.Close()
 	if err != nil {
 		return nil, err
 	}
-	return fileBytes, nil
+	if len(data) > limit {
+		return nil, moerr.NewInternalErrorNoCtx("Data too long for blob")
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return data, nil
 }
 
 func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
+	return d.GetPlainTextLimited(proc, -1)
+}
 
-	fileBytes, err := d.GetBytes(proc)
+// GetPlainTextLimited bounds both the requested file range and extracted
+// text. A negative limit preserves the unrestricted non-index callers.
+func (d Datalink) GetPlainTextLimited(proc *process.Process, limit int) ([]byte, error) {
+	fileBytes, err := d.getBytes(proc, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -133,8 +160,14 @@ func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
 	ext := strings.ToLower(filepath.Ext(d.Url.Path))
 	switch ext {
 	case ".pdf":
+		if limit >= 0 {
+			return pdf.GetPlainTextLimited(proc.Ctx, fileBytes, limit)
+		}
 		return pdf.GetPlainText(fileBytes)
 	case ".docx":
+		if limit >= 0 {
+			return docx.GetPlainTextLimited(fileBytes, limit)
+		}
 		return docx.GetPlainText(fileBytes)
 	default:
 		return fileBytes, nil

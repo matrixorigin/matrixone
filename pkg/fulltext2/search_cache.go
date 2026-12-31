@@ -16,9 +16,12 @@ package fulltext2
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
@@ -454,6 +457,10 @@ func (s *Fulltext2Search) runTopK(q Fulltext2Query, k int, pf *prefilter, rt vec
 		err error
 	)
 	idx := s.queryIndex(rt)
+	if queryTraceEnabled {
+		idx.startTrace(rt, k)
+		defer func() { idx.trace.finish(len(res)) }()
+	}
 	if q.JSONProbe {
 		res, err = idx.SearchJSONProbe(q.Pattern, q.Algo, k, pf)
 	} else if q.BagOfWords {
@@ -475,7 +482,8 @@ func (s *Fulltext2Search) runTopK(q Fulltext2Query, k int, pf *prefilter, rt vec
 			kept = append(kept, r)
 		}
 	}
-	return kept, nil
+	res = kept
+	return res, nil
 }
 
 // translateStopErr maps the engine's internal errStreamStopped sentinel back to the
@@ -519,7 +527,22 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 		wantInclude := len(rt.RequestedIncludeColumns) > 0
 		idx := s.queryIndex(rt)
 		var serr error
+		if queryTraceEnabled {
+			idx.startTrace(rt, 0)
+			rows := 0
+			defer func() { idx.trace.finish(rows) }()
+			emit := rt.Emit
+			rt.Emit = func(out *vectorindex.SearchOutput) error {
+				n := out.Keys.N // emit can return the buffer to the pool
+				if err := emit(out); err != nil {
+					return err
+				}
+				rows += n
+				return nil
+			}
+		}
 		if q.JSONProbe {
+			idx.trace.path("stream_json", "")
 			serr = idx.StreamJSONProbe(q.Pattern, q.Algo, pf, wantInclude, rt.Emit)
 		} else if q.BagOfWords {
 			serr = idx.StreamBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit, rt.SearchDFCutoff)
@@ -701,3 +724,82 @@ func (s *Fulltext2Search) Destroy() {
 // between Preload and Load. The tail budget subtracts it, so two concurrent loads cannot spend
 // the same free memory twice. Implements the cache's reservationAware interface.
 func (s *Fulltext2Search) SetReservedAhead(n int64) { s.reservedAhead = n }
+
+// Tracing is opt-in at process start. Never log terms, keys or INCLUDE data.
+// The dispatcher sets the path before fan-out. Workers share only the atomic
+// counters, which count actual work (including repeated scans for DF).
+var queryTraceEnabled = os.Getenv("MO_FULLTEXT2_QUERY_TRACE") == "1"
+
+type queryTrace struct {
+	start                            time.Time
+	searchPath, fallback             string
+	limit, segments                  int
+	baseJoinRows                     *int
+	prefix, docs, skipped, positions atomic.Int64
+}
+
+// startTrace runs on the per-query index copy. Its segment views borrow the
+// cached index's storage under the cache read lock and must never be freed.
+func (idx *Index) startTrace(rt vectorindex.RuntimeConfig, k int) {
+	tr := &queryTrace{start: time.Now(), searchPath: "empty", segments: len(idx.segments)}
+	if rt.Limit != 0 {
+		tr.limit = k
+	}
+	// INCLUDE projection is covering. Otherwise the downstream join count
+	// is unknown here (null), and must come from EXPLAIN ANALYZE.
+	if len(rt.RequestedIncludeColumns) > 0 {
+		tr.baseJoinRows = new(int)
+	}
+	idx.trace = tr
+	segments := make([]*Segment, len(idx.segments))
+	for i, seg := range idx.segments {
+		view := *seg
+		view.trace = tr
+		segments[i] = &view
+	}
+	idx.segments = segments
+}
+
+func (tr *queryTrace) path(name, reason string) {
+	if tr != nil {
+		tr.searchPath, tr.fallback = name, reason
+	}
+}
+
+func (tr *queryTrace) expanded() {
+	if tr != nil {
+		tr.prefix.Add(1)
+	}
+}
+
+// Count posting IDs actually decoded or read into a block, not result rows.
+func (tr *queryTrace) visit(n, skipped int) {
+	if tr != nil {
+		if n > 0 {
+			tr.docs.Add(int64(n))
+		}
+		if skipped > 0 {
+			tr.skipped.Add(int64(skipped))
+		}
+	}
+}
+
+func (tr *queryTrace) decoded(n int) {
+	if tr != nil {
+		tr.positions.Add(int64(n))
+	}
+}
+
+func (tr *queryTrace) finish(rows int) {
+	data, err := json.Marshal(map[string]any{
+		"search_path": tr.searchPath, "candidate_limit": tr.limit,
+		"segment_count": tr.segments, "prefix_expansions": tr.prefix.Load(),
+		"posting_docs_visited": tr.docs.Load(), "blocks_skipped": tr.skipped.Load(),
+		"position_bytes_decoded": tr.positions.Load(), "fallback_reason": tr.fallback,
+		"base_join_rows": tr.baseJoinRows, "output_rows": rows,
+		"elapsed_us": time.Since(tr.start).Microseconds(),
+	})
+	if err == nil {
+		logutil.Infof("[ft2-query] %s", data)
+	}
+}
