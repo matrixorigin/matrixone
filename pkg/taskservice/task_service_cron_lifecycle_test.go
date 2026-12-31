@@ -351,3 +351,91 @@ func TestSchedulerRestartDoesNotReviveOldCallbacks(t *testing.T) {
 		})
 	}
 }
+
+// stopDuringDiscoveryStorage returns the first discovery result only after the
+// scheduler has started to stop, like a query that completes just before its
+// context is canceled.
+type stopDuringDiscoveryStorage struct {
+	TaskStorage
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (s *stopDuringDiscoveryStorage) holdUntilStop(ctx context.Context) {
+	s.once.Do(func() {
+		close(s.entered)
+		<-ctx.Done()
+	})
+}
+
+func (s *stopDuringDiscoveryStorage) QueryCronTask(ctx context.Context, conds ...Condition) ([]task.CronTask, error) {
+	values, err := s.TaskStorage.QueryCronTask(ctx, conds...)
+	s.holdUntilStop(ctx)
+	return values, err
+}
+
+func (s *stopDuringDiscoveryStorage) QuerySQLTask(ctx context.Context, conds ...Condition) ([]SQLTask, error) {
+	values, err := s.TaskStorage.QuerySQLTask(ctx, conds...)
+	s.holdUntilStop(ctx)
+	return values, err
+}
+
+func TestSchedulerStopDuringOverdueDiscovery(t *testing.T) {
+	old := fetchInterval
+	fetchInterval = time.Hour
+	t.Cleanup(func() { fetchInterval = old })
+	for _, sqlTask := range []bool{false, true} {
+		name := "cron"
+		if sqlTask {
+			name = "sql"
+		}
+		t.Run(name, func(t *testing.T) {
+			mem := NewMemTaskStorage().(*memTaskStorage)
+			storage := &stopDuringDiscoveryStorage{TaskStorage: mem, entered: make(chan struct{})}
+			s := NewTaskService(runtime.DefaultRuntime(), storage).(*taskService)
+			defer func() { require.NoError(t, s.Close()) }()
+
+			overdue := time.Now().Add(-time.Minute).UnixMilli()
+			stop := s.StopScheduleCronTask
+			start := func() {
+				s.StartScheduleCronTask()
+				require.NoError(t, s.crons.stopper.RunTask(s.fetchCronTasksOnce))
+			}
+			if sqlTask {
+				stop = s.StopScheduleSQLTask
+				start = func() {
+					s.StartScheduleSQLTask()
+					require.NoError(t, s.sqlCrons.stopper.RunTask(s.loadSQLTasks))
+				}
+				v := newTestSQLTask("stop", 1)
+				v.CronExpr = "0 0 0 1 1 *"
+				v.Timezone = "UTC"
+				v.NextFireTime = overdue
+				mustAddTestSQLTask(t, mem, 1, v)
+			} else {
+				v := newTestCronTask("stop", "0 0 0 1 1 *")
+				v.NextTime = overdue
+				mustAddTestCronTask(t, mem, 1, v)
+			}
+
+			start()
+			select {
+			case <-storage.entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("discovery did not query storage")
+			}
+			stop()
+			values, err := mem.QueryAsyncTask(t.Context())
+			require.NoError(t, err)
+			require.Empty(t, values, "a stopping scheduler must not trigger the task")
+
+			// The skipped catch-up is not lost: the next scheduler runs it.
+			start()
+			require.Eventually(t, func() bool {
+				values, err := mem.QueryAsyncTask(t.Context())
+				return err == nil && len(values) == 1
+			}, 10*time.Second, 10*time.Millisecond)
+			stop()
+		})
+	}
+}
