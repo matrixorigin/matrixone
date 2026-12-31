@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -53,7 +54,7 @@ func (r *scriptedCKPDataReader) Read(context.Context, *batch.Batch, *mpool.MPool
 func (*scriptedCKPDataReader) Reset(context.Context) {}
 
 func TestSnapshotMetaPropagatesCheckpointReaderErrors(t *testing.T) {
-	for _, failAt := range []int{0, 1, 2, 3} {
+	for _, failAt := range []int{0, 1, 2} {
 		t.Run("fail-at-"+strconv.Itoa(failAt), func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			defer mpool.DeleteMPool(mp)
@@ -62,7 +63,7 @@ func TestSnapshotMetaPropagatesCheckpointReaderErrors(t *testing.T) {
 				ckpDataReader: &scriptedCKPDataReader{failAt: failAt},
 			}
 			meta := NewSnapshotMeta()
-			if failAt >= 2 {
+			if failAt > 0 {
 				meta.snapshotTableIDs[1] = struct{}{}
 			}
 			err := meta.Update(
@@ -200,6 +201,39 @@ func TestSnapshotMetaCloneRestore(t *testing.T) {
 	meta.pendingSnapshotTables[1] = false
 	require.Equal(t, map[uint64]bool{1: true}, snapshot.pendingSnapshotTables,
 		"Clone must retain an independent pending snapshot table set")
+}
+
+func TestRecordCatalogObjectKeepsAppendableCarrier(t *testing.T) {
+	id := objectio.NewObjectid()
+	appendable := objectio.NewObjectStatsWithObjectID(&id, true, false, false)
+	sealed := *appendable
+	objectio.SetObjectStatsAppendable(&sealed, false)
+	created, deleted := types.BuildTS(10, 0), types.BuildTS(20, 0)
+	type observation struct {
+		stats  objectio.ObjectStats
+		create types.TS
+		drop   types.TS
+	}
+
+	for _, tc := range []struct {
+		name string
+		rows []observation
+	}{
+		{name: "appendable_then_sealed", rows: []observation{{*appendable, created, types.TS{}}, {sealed, types.TS{}, deleted}}},
+		{name: "sealed_then_appendable", rows: []observation{{sealed, types.TS{}, deleted}, {*appendable, created, types.TS{}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			index := make(catalogObjectIndex)
+			for _, row := range tc.rows {
+				recordCatalogObject(index, row.stats, row.create, row.drop)
+			}
+			got := index[id]
+			require.NotNil(t, got)
+			require.True(t, got.stats.GetAppendable())
+			require.Equal(t, created, got.createAt)
+			require.Equal(t, deleted, got.deleteAt)
+		})
+	}
 }
 
 // TestSnapshotInfo tests the basic functionality of SnapshotInfo
@@ -896,6 +930,342 @@ func TestPitrHistorySurvivesCompactionAndReplay(t *testing.T) {
 	}
 }
 
+func TestSnapshotMetaPersistsTableOwners(t *testing.T) {
+	ctx := t.Context()
+	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
+
+	for _, tc := range []struct {
+		name  string
+		owner pitrOwnership
+	}{
+		{name: "linked", owner: pitrOwnership{parentID: 11, logicalID: 10}},
+		{name: "empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := NewSnapshotMeta()
+			pendingID := objectio.NewObjectid()
+			pendingStats := objectio.NewObjectStatsWithObjectID(&pendingID, true, false, false)
+			require.NoError(t, objectio.SetObjectStatsBlkCnt(pendingStats, 1))
+			meta.pendingCatalog.objects[pendingID] = &objectInfo{stats: *pendingStats, createAt: types.BuildTS(8, 0)}
+			pendingTombstoneID := objectio.NewObjectid()
+			pendingTombstoneStats := objectio.NewObjectStatsWithObjectID(&pendingTombstoneID, true, false, false)
+			require.NoError(t, objectio.SetObjectStatsBlkCnt(pendingTombstoneStats, 1))
+			meta.pendingCatalog.tombstones[pendingTombstoneID] = &objectInfo{stats: *pendingTombstoneStats}
+			meta.addTableLocked(&tableInfo{
+				accountID: 1,
+				dbID:      20,
+				tid:       12,
+				deleteAt:  types.BuildTS(30, 0),
+				owner:     tc.owner,
+			})
+			// Ordinary live tables are dropped from the restored .acct index;
+			// live snapshot tables remain and therefore keep their owner link.
+			meta.addTableLocked(&tableInfo{
+				accountID: 1,
+				dbID:      20,
+				tid:       13,
+				owner:     pitrOwnership{parentID: 11, logicalID: 10},
+			})
+			meta.addTableLocked(&tableInfo{
+				accountID: 1,
+				dbID:      20,
+				tid:       14,
+				owner:     pitrOwnership{parentID: 11, logicalID: 10},
+			})
+			meta.snapshotTableIDs[14] = struct{}{}
+			// The old rendered key format collides for these distinct database/table
+			// pairs. The persisted owner index uses physical table IDs instead.
+			keyA := (types.Tuple{uint32(7), "a,b", "c"}).ErrString(nil)
+			keyB := (types.Tuple{uint32(7), "a", "b,c"}).ErrString(nil)
+			require.Equal(t, keyA, keyB)
+			meta.addTableLocked(&tableInfo{
+				accountID: 7,
+				dbID:      70,
+				tid:       15,
+				deleteAt:  types.BuildTS(30, 0),
+				owner:     pitrOwnership{logicalID: 101},
+				pk:        keyA,
+			})
+			meta.addTableLocked(&tableInfo{
+				accountID: 7,
+				dbID:      71,
+				tid:       16,
+				deleteAt:  types.BuildTS(30, 0),
+				owner:     pitrOwnership{logicalID: 102},
+				pk:        keyB,
+			})
+
+			snapName, acctName := tc.name+".snap", tc.name+".acct"
+			_, err := meta.SaveMeta(snapName, fs)
+			require.NoError(t, err)
+			_, err = meta.SaveTableInfo(acctName, fs)
+			require.NoError(t, err)
+
+			restored := NewSnapshotMeta()
+			require.NoError(t, restored.ReadTableInfo(ctx, acctName, fs))
+			require.NoError(t, restored.ReadMeta(ctx, snapName, fs))
+			require.Equal(t, meta.pendingCatalog.objects, restored.pendingCatalog.objects)
+			require.Equal(t, meta.pendingCatalog.tombstones, restored.pendingCatalog.tombstones)
+			require.Equal(t, tc.owner, restored.tableIDIndex[12].owner)
+			require.NotContains(t, restored.tableIDIndex, uint64(13))
+			require.Equal(t, pitrOwnership{parentID: 11, logicalID: 10}, restored.tableIDIndex[14].owner)
+			require.Equal(t, pitrOwnership{logicalID: 101}, restored.tableIDIndex[15].owner)
+			require.Equal(t, pitrOwnership{logicalID: 102}, restored.tableIDIndex[16].owner)
+			pitr := NewPitrInfo()
+			pitr.tables[101] = []types.TS{types.BuildTS(10, 0)}
+			pitr.tables[102] = []types.TS{types.BuildTS(20, 0)}
+			_, bounds := restored.AccountToTableSnapshots(NewSnapshotInfo(), pitr)
+			require.Equal(t, types.BuildTS(10, 0), *bounds[15])
+			require.Equal(t, types.BuildTS(20, 0), *bounds[16])
+			if tc.owner != (pitrOwnership{}) {
+				pitr := NewPitrInfo()
+				pitr.tables[tc.owner.logicalID] = []types.TS{types.BuildTS(10, 0)}
+				_, bounds := restored.AccountToTableSnapshots(NewSnapshotInfo(), pitr)
+				require.Equal(t, types.BuildTS(10, 0), *bounds[12])
+				require.NoError(t, restored.MergeTableInfo(NewSnapshotInfo(), pitr))
+				require.Contains(t, restored.tableIDIndex, uint64(12))
+				require.NoError(t, restored.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
+				require.NotContains(t, restored.tableIDIndex, uint64(12))
+			}
+		})
+	}
+}
+
+func TestSnapshotMetaReads4210TableOwnerSchema(t *testing.T) {
+	ctx := t.Context()
+	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
+
+	meta := NewSnapshotMeta()
+	meta.addTableLocked(&tableInfo{
+		accountID: 1,
+		dbID:      20,
+		tid:       12,
+		deleteAt:  types.BuildTS(30, 0),
+	})
+	meta.addTableLocked(&tableInfo{accountID: 1, dbID: 20, tid: 13})
+	meta.addTableLocked(&tableInfo{
+		accountID: 1,
+		dbID:      20,
+		tid:       14,
+		owner:     pitrOwnership{parentID: 13, logicalID: 10},
+	})
+	meta.snapshotTableIDs[14] = struct{}{}
+	_, err := meta.SaveTableInfo("4.2.acct", fs)
+	require.NoError(t, err)
+
+	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "4.2.snap", fs)
+	require.NoError(t, err)
+	newObjectInfoBatch := func() *batch.Batch {
+		b := batch.NewWithSize(len(objectInfoSchemaTypes))
+		for i, typ := range objectInfoSchemaTypes {
+			b.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
+		}
+		return b
+	}
+	data := newObjectInfoBatch()
+	defer data.Clean(engine.DebugAllocator)
+	_, err = writer.WriteWithoutSeqnum(data)
+	require.NoError(t, err)
+	for range 2 {
+		pending := newObjectInfoBatch()
+		_, _, err = writer.WriteSubBlock(pending, objectio.ConvertToSchemaType(pendingCatalogSchema))
+		pending.Clean(engine.DebugAllocator)
+		require.NoError(t, err)
+	}
+	owners := batch.NewWithSize(len(tableOwnerSchemaTypes))
+	defer owners.Clean(engine.DebugAllocator)
+	for i, typ := range tableOwnerSchemaTypes {
+		owners.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
+	}
+	for _, row := range [][3]uint64{{12, 11, 10}, {14, 13, 10}} {
+		for i, value := range row {
+			require.NoError(t, vector.AppendFixed[uint64](owners.Vecs[i], value, false, engine.DebugAllocator))
+		}
+	}
+	owners.SetRowCount(2)
+	_, _, err = writer.WriteSubBlock(owners, objectio.ConvertToSchemaType(tableOwnerSchema))
+	require.NoError(t, err)
+	_, err = writer.WriteEnd(ctx)
+	require.NoError(t, err)
+
+	restored := NewSnapshotMeta()
+	require.NoError(t, restored.ReadTableInfo(ctx, "4.2.acct", fs))
+	require.NoError(t, restored.ReadMeta(ctx, "4.2.snap", fs))
+	require.Equal(t, pitrOwnership{parentID: 11, logicalID: 10}, restored.tableIDIndex[12].owner)
+	require.Equal(t, pitrOwnership{parentID: 13, logicalID: 10}, restored.tableIDIndex[14].owner)
+	require.NotContains(t, restored.tableIDIndex, uint64(13))
+
+	// Main accepts only the complete 4.2.10 metadata layout.
+	missingOwnerWriter, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "4.2.pending-only.snap", fs)
+	require.NoError(t, err)
+	missingOwnerData := newObjectInfoBatch()
+	defer missingOwnerData.Clean(engine.DebugAllocator)
+	_, err = missingOwnerWriter.WriteWithoutSeqnum(missingOwnerData)
+	require.NoError(t, err)
+	for range 2 {
+		pending := newObjectInfoBatch()
+		_, _, err = missingOwnerWriter.WriteSubBlock(pending, objectio.ConvertToSchemaType(pendingCatalogSchema))
+		pending.Clean(engine.DebugAllocator)
+		require.NoError(t, err)
+	}
+	_, err = missingOwnerWriter.WriteEnd(ctx)
+	require.NoError(t, err)
+	missingOwnerRestored := NewSnapshotMeta()
+	require.NoError(t, missingOwnerRestored.ReadTableInfo(ctx, "4.2.acct", fs))
+	require.ErrorContains(t, missingOwnerRestored.ReadMeta(ctx, "4.2.pending-only.snap", fs), "incomplete GC table ownership")
+}
+
+func TestSnapshotMetaReadMetaRestoresSpecialTableTombstones(t *testing.T) {
+	ctx := t.Context()
+	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
+
+	meta := NewSnapshotMeta()
+	meta.pitr.tid = 100
+	meta.iscp.tid = 200
+	for _, tc := range []struct {
+		tid   uint64
+		index map[objectio.Segmentid]*objectInfo
+	}{
+		{tid: meta.pitr.tid, index: meta.pitr.tombstones},
+		{tid: meta.iscp.tid, index: meta.iscp.tombstones},
+	} {
+		id := objectio.NewObjectid()
+		stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+		tc.index[stats.ObjectName().SegmentId()] = &objectInfo{
+			stats:    *stats,
+			createAt: types.BuildTS(int64(tc.tid), 0),
+		}
+	}
+	_, err := meta.SaveMeta("special-tombstones.snap", fs)
+	require.NoError(t, err)
+
+	restored := NewSnapshotMeta()
+	restored.pitr.tid = meta.pitr.tid
+	restored.iscp.tid = meta.iscp.tid
+	require.NoError(t, restored.ReadMeta(ctx, "special-tombstones.snap", fs))
+	require.Equal(t, meta.pitr.tombstones, restored.pitr.tombstones)
+	require.Equal(t, meta.iscp.tombstones, restored.iscp.tombstones)
+}
+
+func TestSaveTableInfoKeepsFixedBlocksPastPageBoundary(t *testing.T) {
+	for _, rowCount := range []int{16_384, 16_385} {
+		t.Run(strconv.Itoa(rowCount), func(t *testing.T) {
+			ctx := t.Context()
+			fs := testutil.NewSharedFS()
+			defer fs.Close(ctx)
+
+			meta := NewSnapshotMeta()
+			for i := 1; i <= rowCount; i++ {
+				meta.addTableLocked(&tableInfo{
+					accountID: uint32(i),
+					dbID:      1,
+					tid:       uint64(i),
+				})
+			}
+			name := "account-info.acct"
+			_, err := meta.SaveTableInfo(name, fs)
+			require.NoError(t, err)
+
+			reader, err := ioutil.NewFileReaderNoCache(fs, name)
+			require.NoError(t, err)
+			blocks, err := reader.LoadAllBlocks(ctx, engine.DebugAllocator)
+			require.NoError(t, err)
+			require.Len(t, blocks, 5)
+			require.Equal(t, uint32(rowCount), blocks[0].GetRows())
+			for _, block := range blocks[1:] {
+				require.Zero(t, block.GetRows())
+			}
+		})
+	}
+}
+
+func TestLoadPendingCatalogLocationsReads4210Schema(t *testing.T) {
+	ctx := t.Context()
+	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
+
+	newObjectInfoBatch := func() *batch.Batch {
+		b := batch.NewWithSize(len(objectInfoSchemaTypes))
+		for i, typ := range objectInfoSchemaTypes {
+			b.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
+		}
+		return b
+	}
+	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "4.2.pending.snap", fs)
+	require.NoError(t, err)
+	base := newObjectInfoBatch()
+	defer base.Clean(engine.DebugAllocator)
+	_, err = writer.WriteWithoutSeqnum(base)
+	require.NoError(t, err)
+
+	id := objectio.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&id, true, false, false)
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
+	for i := range 2 {
+		pending := newObjectInfoBatch()
+		if i == 0 {
+			for col, value := range []any{stats[:], types.BuildTS(10, 0), types.TS{}, []byte(nil), uint64(catalog.MO_TABLES_ID)} {
+				require.NoError(t, vector.AppendAny(pending.Vecs[col], value, false, engine.DebugAllocator))
+			}
+			pending.SetRowCount(1)
+		}
+		_, _, err = writer.WriteSubBlock(pending, objectio.ConvertToSchemaType(pendingCatalogSchema))
+		pending.Clean(engine.DebugAllocator)
+		require.NoError(t, err)
+	}
+	owners := batch.NewWithSize(len(tableOwnerSchemaTypes))
+	defer owners.Clean(engine.DebugAllocator)
+	for i, typ := range tableOwnerSchemaTypes {
+		owners.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
+	}
+	_, _, err = writer.WriteSubBlock(owners, objectio.ConvertToSchemaType(tableOwnerSchema))
+	require.NoError(t, err)
+	_, err = writer.WriteEnd(ctx)
+	require.NoError(t, err)
+	reader, err := ioutil.NewFileReaderNoCache(fs, "4.2.pending.snap")
+	require.NoError(t, err)
+	_, err = reader.LoadAllBlocks(ctx, engine.CheckpointAllocator)
+	require.NoError(t, err)
+	batches, release, err := reader.LoadSubColumns(ctx, []uint16{0, 1, 2, 3, 4}, objectInfoSchemaTypes, pendingCatalogSchema, engine.CheckpointAllocator)
+	require.NoError(t, err)
+	defer release()
+	require.Len(t, batches, 2)
+	readStats := objectio.ObjectStats(batches[0].Vecs[0].GetBytesAt(0))
+	require.Equal(t, uint32(1), readStats.BlkCnt())
+
+	locations, err := LoadPendingCatalogLocations(ctx, "4.2.pending.snap", fs)
+	require.NoError(t, err)
+	require.Equal(t, []objectio.Location{stats.ObjectLocation()}, locations)
+
+	// A partial auxiliary layout is rejected instead of being treated as an
+	// empty pending set.
+	ownerOnlyWriter, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "owner-only.snap", fs)
+	require.NoError(t, err)
+	ownerOnlyBase := newObjectInfoBatch()
+	defer ownerOnlyBase.Clean(engine.DebugAllocator)
+	_, err = ownerOnlyWriter.WriteWithoutSeqnum(ownerOnlyBase)
+	require.NoError(t, err)
+	ownerOnly := batch.NewWithSize(len(tableOwnerSchemaTypes))
+	defer ownerOnly.Clean(engine.DebugAllocator)
+	for i, typ := range tableOwnerSchemaTypes {
+		ownerOnly.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
+	}
+	for i, value := range []uint64{1, 2, 3} {
+		require.NoError(t, vector.AppendFixed[uint64](ownerOnly.Vecs[i], value, false, engine.DebugAllocator))
+	}
+	ownerOnly.SetRowCount(1)
+	_, _, err = ownerOnlyWriter.WriteSubBlock(ownerOnly, objectio.ConvertToSchemaType(tableOwnerSchema))
+	require.NoError(t, err)
+	_, err = ownerOnlyWriter.WriteEnd(ctx)
+	require.NoError(t, err)
+	locations, err = LoadPendingCatalogLocations(ctx, "owner-only.snap", fs)
+	require.ErrorContains(t, err, "incomplete pending catalog")
+	require.Empty(t, locations)
+}
+
 func TestPitrPhysicalDependencies(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -1221,27 +1591,4 @@ func TestTableSnapshotAfterPhysicalReplacement(t *testing.T) {
 
 	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), pitrs))
 	require.Empty(t, meta.tableIDIndex)
-}
-
-func TestReplayTableOwnerHistory(t *testing.T) {
-	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
-	snapshots := NewSnapshotInfo()
-	snapshots.tables[1000] = []types.TS{ts(80), ts(20)}
-	history := map[objectio.ObjectId]*objectInfo{
-		{1}: {createAt: ts(10), deleteAt: ts(20)},
-		{2}: {createAt: ts(20), deleteAt: ts(30)},
-		{3}: {createAt: ts(30), deleteAt: ts(80)},
-		{4}: {createAt: ts(80), deleteAt: ts(90)},
-		{5}: {createAt: ts(90), deleteAt: ts(110)},
-		{6}: {createAt: ts(110)},
-	}
-	trimOwnerHistory(history, ts(100), snapshots)
-	// The PITR window, the two discrete points and the live object.
-	require.Len(t, history, 4)
-	for _, i := range []byte{2, 4, 5, 6} {
-		require.Contains(t, history, objectio.ObjectId{i})
-	}
-	trimOwnerHistory(history, types.TS{}, snapshots)
-	require.NotContains(t, history, objectio.ObjectId{5})
-	require.Len(t, history, 3)
 }

@@ -76,6 +76,10 @@ func (r *scanCheckpointRunner) ICKPSeekLT(ts types.TS, limit int) []*checkpoint.
 	return entries
 }
 
+func (*scanCheckpointRunner) GetCompacted() *checkpoint.CheckpointEntry {
+	return nil
+}
+
 // One real appendable catalog row, including the storage commit/abort columns. It is
 // a table of snapshots, because only such live tables are kept in memory.
 func writeScanCatalogRow(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, tid uint64, ts int64) objectio.ObjectStats {
@@ -291,6 +295,49 @@ func TestCheckpointScanFailureReplay(t *testing.T) {
 	}
 }
 
+func TestCheckpointReplayRestoresCatalogMetadataWithoutGCWindow(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-replay-catalog", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+
+	mp := engine.CheckpointAllocator
+	object := writeScanCatalogRow(t, fs, mp, 1001, 5)
+	entry := writeScanCheckpoint(t, fs, mp, 0, 10, object)
+	meta := logtail.NewSnapshotMeta()
+	reader := logtail.NewCKPReader(entry.GetVersion(), entry.GetLocation(), mp, fs)
+	require.NoError(t, reader.ReadMeta(ctx))
+	require.NoError(t, meta.Update(ctx, fs, reader, entry.GetStart(), entry.GetEnd(), t.Name()))
+
+	start, end := types.BuildTS(1, 0), types.BuildTS(10, 0)
+	acctName := ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(start, end))
+	snapName := ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(start, end))
+	_, err = meta.SaveTableInfo(acctName, fs)
+	require.NoError(t, err)
+	_, err = meta.SaveMeta(snapName, fs)
+	require.NoError(t, err)
+
+	// A crash can leave the next snapshot durable before its account index,
+	// or the account index durable before its snapshot. Replay the newest
+	// matching pair and let later GC windows advance it.
+	next := logtail.NewSnapshotMeta()
+	_, err = next.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(
+		types.BuildTS(11, 0), types.BuildTS(20, 0),
+	)), fs)
+	require.NoError(t, err)
+	_, err = next.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(
+		types.BuildTS(12, 0), types.BuildTS(20, 0),
+	)), fs)
+	require.NoError(t, err)
+
+	runner := &scanCheckpointRunner{}
+	cleaner := NewCheckpointCleaner(ctx, "gc-replay-catalog", fs, nil, runner).(*checkpointCleaner)
+	cleaner.mp = mp
+	t.Cleanup(cleaner.Stop)
+	require.NoError(t, cleaner.Replay(ctx))
+	require.Contains(t, cleaner.mutation.snapshotMeta.TableInfoString(), "tableID: 1001")
+}
+
 // scanObject is an object in a checkpoint.
 type scanObject struct {
 	stats        objectio.ObjectStats
@@ -405,10 +452,10 @@ func TestScanFindsDropBetweenCheckpoints(t *testing.T) {
 	scan(writeScanCheckpointOf(t, fs, mp, 0, 10,
 		scanObject{stats: table, kind: ckputil.ObjectType_Data, create: 4},
 		scanObject{stats: drop, kind: ckputil.ObjectType_Tombstone, create: 8}))
-	require.Equal(t, types.BuildTS(15, 0), dropAt())
+	require.Equal(t, types.TS{}, dropAt())
 	// A snapshot between 10 and 15 is not known yet.
 	prune(10)
-	require.Equal(t, types.BuildTS(15, 0), dropAt())
+	require.Equal(t, types.TS{}, dropAt())
 
 	scan(writeScanCheckpointOf(t, fs, mp, 11, 20))
 	require.Equal(t, types.BuildTS(15, 0), dropAt())

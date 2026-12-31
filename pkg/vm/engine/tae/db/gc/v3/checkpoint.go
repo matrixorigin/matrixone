@@ -24,7 +24,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -441,22 +440,53 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	var (
 		maxConsumedStart types.TS
 		maxConsumedEnd   types.TS
-		maxSnapEnd       types.TS
-		maxAcctEnd       types.TS
 	)
 
-	// Get effective minMerged
+	type catalogRange struct {
+		start, end types.TS
+	}
+	snapshotMetas := make(map[catalogRange]ioutil.TSRangeFile)
+	accounts := make(map[catalogRange]ioutil.TSRangeFile)
+	// Get the newest mutually consistent snapshot and account metadata pair.
 	var snapFile, acctFile string
 	for _, meta := range tsFiles {
-		if meta.IsSnapshotExt() && maxSnapEnd.LT(meta.GetEnd()) {
-			maxSnapEnd = *meta.GetEnd()
-			snapFile = meta.GetName()
-		}
-		if meta.IsAcctExt() && maxAcctEnd.LT(meta.GetEnd()) {
-			maxAcctEnd = *meta.GetEnd()
-			acctFile = meta.GetName()
+		if meta.IsSnapshotExt() || meta.IsAcctExt() {
+			if meta.GetStart() == nil || meta.GetEnd() == nil {
+				return moerr.NewInternalErrorNoCtxf("GC catalog metadata has no range: %s", meta.GetName())
+			}
+			rangeKey := catalogRange{start: *meta.GetStart(), end: *meta.GetEnd()}
+			if meta.IsSnapshotExt() {
+				snapshotMetas[rangeKey] = meta
+			} else {
+				accounts[rangeKey] = meta
+			}
 		}
 		c.mutation.metaFiles[meta.GetName()] = meta
+	}
+	var snapshotMetaFile ioutil.TSRangeFile
+	var catalogEnd types.TS
+	var catalogStart types.TS
+	hasCatalogPair := false
+	for rangeKey, snapshot := range snapshotMetas {
+		account, ok := accounts[rangeKey]
+		if !ok {
+			continue
+		}
+		if hasCatalogPair {
+			endOrder := rangeKey.end.Compare(&catalogEnd)
+			startOrder := rangeKey.start.Compare(&catalogStart)
+			if endOrder < 0 || endOrder == 0 && startOrder <= 0 {
+				continue
+			}
+		}
+		snapFile, acctFile = snapshot.GetName(), account.GetName()
+		snapshotMetaFile = snapshot
+		catalogEnd = rangeKey.end
+		catalogStart = rangeKey.start
+		hasCatalogPair = true
+	}
+	if (len(snapshotMetas) > 0 || len(accounts) > 0) && !hasCatalogPair {
+		return moerr.NewInternalErrorNoCtx("no consistent GC catalog metadata pair")
 	}
 
 	gcFiles := make([]string, 0)
@@ -470,9 +500,8 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			gcFiles = append(gcFiles, meta.GetName())
 		}
 	}
-
-	// In the normal process, gcFiles is empty, and it is impossible to have snapFile and acctFile,
-	// but when upgrading from 1.2 to 1.3, there may be such a situation, so you need to replay table info first
+	// Load account rows before snapshot ownership links, since the latter refer to
+	// table IDs from the account metadata.
 	if acctFile != "" {
 		if err = c.mutation.snapshotMeta.ReadTableInfo(
 			c.ctx,
@@ -481,9 +510,6 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		); err != nil {
 			return
 		}
-	}
-	if len(gcFiles) == 0 {
-		return
 	}
 	logger := logutil.Info
 	for _, name := range gcFiles {
@@ -515,11 +541,14 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		); err != nil {
 			return
 		}
+		c.mutation.snapshotMeta.SetCatalogEnd(*snapshotMetaFile.GetEnd())
 	}
-	ckp := checkpoint.NewCheckpointEntry(
-		c.sid, maxConsumedStart, maxConsumedEnd, checkpoint.ET_Incremental,
-	)
-	c.updateScanWaterMark(ckp)
+	if len(gcFiles) > 0 {
+		ckp := checkpoint.NewCheckpointEntry(
+			c.sid, maxConsumedStart, maxConsumedEnd, checkpoint.ET_Incremental,
+		)
+		c.updateScanWaterMark(ckp)
+	}
 	compacted := c.checkpointCli.GetCompacted()
 	var snapshots *logtail.SnapshotInfo
 	var pitrs *logtail.PitrInfo
@@ -536,17 +565,11 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			return err
 		}
 	}
-	if acctFile != "" {
-		// Recover ownership once, before snapshot or PITR filtering. The
-		// incremental path obtains it while consuming the same catalog rows.
-		var readers []*logtail.CKPReader
-		for _, entry := range c.checkpointCli.GetAllCheckpointsForBackup(compacted) {
-			readers = append(readers, logtail.NewCKPReaderWithTableID_V2(
-				entry.GetVersion(), entry.GetLocation(), catalog.MO_TABLES_ID, c.mp, c.fs))
-		}
-		if err = c.mutation.snapshotMeta.ReplayTableOwners(ctx, c.fs, c.mp, pitrs.MinTS(), snapshots, readers); err != nil {
-			return err
-		}
+	// A crash can leave the paired account and snapshot metadata durable before
+	// the GC window file. Restore their ownership state even when no window is
+	// available to replay; only the scan watermark depends on GC window files.
+	if len(gcFiles) == 0 {
+		return nil
 	}
 	if compacted != nil {
 		start := time.Now()

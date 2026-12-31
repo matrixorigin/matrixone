@@ -68,15 +68,16 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 	if kind == ckputil.ObjectType_Data {
 		typs = catalog.MoTablesTypes
 	}
-	seqnums := make([]uint16, len(typs), len(typs)+1)
+	seqnums := make([]uint16, len(typs), len(typs)+2)
 	for i := range seqnums {
 		seqnums[i] = uint16(i)
 	}
-	bat := batch.NewWithSize(len(typs) + 1)
+	bat := batch.NewWithSize(len(typs) + 2)
 	defer bat.Clean(m.mp)
 	for i, typ := range append(append([]types.Type{}, typs...), objectio.TSType) {
 		bat.Vecs[i] = vector.NewVec(typ, m.mp)
 	}
+	bat.Vecs[len(typs)+1] = vector.NewConstNull(types.T_bool.ToType(), len(rows), m.mp)
 	packer := types.NewPacker()
 	defer packer.Close()
 	for _, row := range rows {
@@ -103,8 +104,8 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 		require.NoError(m.t, vector.AppendFixed(bat.Vecs[len(typs)], types.BuildTS(row.ts, 0), false, m.mp))
 	}
 	bat.SetRowCount(len(rows))
-	writer := ioutil.ConstructWriter(
-		0, append(seqnums, objectio.SEQNUM_COMMITTS), -1, false, kind == ckputil.ObjectType_Tombstone, m.fs)
+	seqnums = append(seqnums, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT)
+	writer := ioutil.ConstructWriter(0, seqnums, -1, false, kind == ckputil.ObjectType_Tombstone, m.fs)
 	writer.SetAppendable()
 	_, err := writer.WriteBatch(bat)
 	require.NoError(m.t, err)
@@ -190,18 +191,23 @@ func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
 		scan := func(start, end int64) {
 			m.scan(start, end, objects...)
 			if restart {
-				file := fmt.Sprintf("gc/tables%d", end)
-				_, err := m.sm.SaveTableInfo(file, m.fs)
+				snapFile := fmt.Sprintf("gc/snap%d", end)
+				acctFile := fmt.Sprintf("gc/acct%d", end)
+				_, err := m.sm.SaveMeta(snapFile, m.fs)
+				require.NoError(t, err)
+				_, err = m.sm.SaveTableInfo(acctFile, m.fs)
 				require.NoError(t, err)
 				m.sm = NewSnapshotMeta()
-				require.NoError(t, m.sm.ReadTableInfo(t.Context(), file, m.fs))
+				require.NoError(t, m.sm.ReadTableInfo(t.Context(), acctFile, m.fs))
+				require.NoError(t, m.sm.ReadMeta(t.Context(), snapFile, m.fs))
+				m.sm.SetCatalogEnd(types.BuildTS(end, 0))
 			}
 		}
 		scan(1, 10)
 		m.setLive(1001)
-		// The later drops are kept: a snapshot of that time is not known yet.
+		// The object remains live at this checkpoint; future deletes stay pending.
 		require.True(t, m.protected(10, 1001, 9))
-		require.Equal(t, types.BuildTS(18, 0), m.dropAt(1001))
+		require.Equal(t, types.TS{}, m.dropAt(1001))
 
 		scan(11, 20)
 		m.setLive(1003)
@@ -223,6 +229,28 @@ func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
 	}
 }
 
+func TestSnapshotMetaRestoreReloadsPendingCatalogProjection(t *testing.T) {
+	m := newMoTablesTest(t)
+	data := m.object(ckputil.ObjectType_Data, 5, 25,
+		moTablesRow{tid: 1001, ts: 5}, moTablesRow{tid: 1002, ts: 13}, moTablesRow{tid: 1003, ts: 14})
+	drops := m.object(ckputil.ObjectType_Tombstone, 8, 25,
+		data.deleteOf(1, 1002, 17), data.deleteOf(0, 1001, 18))
+	objects := []moTablesObject{data, drops}
+
+	m.scan(1, 10, objects...)
+	require.Len(t, m.sm.catalogProjections, 2)
+	snapshot := m.sm.Clone()
+
+	m.scan(11, 20, objects...)
+	require.Empty(t, m.sm.catalogProjections)
+	m.sm.RestoreFrom(snapshot)
+	require.Empty(t, m.sm.catalogProjections)
+
+	m.scan(11, 20, objects...)
+	require.Equal(t, types.BuildTS(18, 0), m.dropAt(1001))
+	require.Equal(t, types.BuildTS(17, 0), m.dropAt(1002))
+}
+
 // ALTER deletes the row of a table and writes a new one. If the new row was in an
 // earlier checkpoint than the delete, or if a flush moved the delete, the table looks
 // dropped. But it is live, and a table of snapshots must keep its objects.
@@ -236,7 +264,9 @@ func TestLiveTableThatLooksDropped(t *testing.T) {
 	m.setLive(1001, 1002)
 	m.scan(1, 10, data, drops)
 	m.scan(11, 20, data, drops)
-	require.Equal(t, types.BuildTS(12, 0), m.dropAt(1001))
+	// The delete and replacement row commit at the same timestamp. Replaying
+	// both rows in this checkpoint leaves the table live.
+	require.Equal(t, types.TS{}, m.dropAt(1001))
 	require.Equal(t, types.BuildTS(13, 0), m.dropAt(1002))
 
 	// Also without any snapshot.

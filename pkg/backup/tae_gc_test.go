@@ -17,9 +17,11 @@ package backup
 import (
 	"context"
 	"errors"
+	"path"
 	"strconv"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -28,7 +30,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	gc "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
 )
 
@@ -150,6 +155,262 @@ func TestCopyGCDirPropagatesObjectCopyFailure(t *testing.T) {
 			require.Contains(t, paths, "gc/"+secondMeta)
 		})
 	}
+}
+
+func TestBackupRetainsCompactedCatalogForRebuild(t *testing.T) {
+	ctx := t.Context()
+	fs := newBackupMemoryFS(t, "compacted")
+	defer fs.Close(context.Background())
+	end := types.BuildTS(30, 0)
+	name := path.Clean(ioutil.EncodeCompactCKPMetadataFullName(types.TS{}, end))
+	mp := engine.CheckpointAllocator
+	bat := ckputil.NewObjectListBatch(mp)
+	defer bat.Clean(mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	segment := objectio.NewSegmentid()
+	add := func(kind int8, appendable, retired bool) string {
+		t.Helper()
+		id := *objectio.BuildObjectName(segment, uint16(bat.Vecs[0].Length())).ObjectId()
+		stats := objectio.NewObjectStatsWithObjectID(&id, appendable, false, false)
+		require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
+		packer.Reset()
+		ckputil.EncodeCluser(packer, catalog.MO_TABLES_ID, kind, &id, false)
+		var drop types.TS
+		if retired {
+			drop = types.BuildTS(28, 0)
+		}
+		for i, value := range []any{uint32(0), uint64(catalog.MO_CATALOG_ID), uint64(catalog.MO_TABLES_ID),
+			kind, stats[:], types.BuildTS(1, 0), drop, packer.Bytes()} {
+			require.NoError(t, vector.AppendAny(bat.Vecs[i], value, false, mp))
+		}
+		return stats.ObjectName().String()
+	}
+	appendable := add(ckputil.ObjectType_Data, true, true)
+	retired := add(ckputil.ObjectType_Data, false, true)
+	liveMask := add(ckputil.ObjectType_Tombstone, false, false)
+	retiredMask := add(ckputil.ObjectType_Tombstone, false, true)
+	bat.SetRowCount(4)
+	sinker := ckputil.NewDataSinker(mp, fs)
+	defer sinker.Close()
+	require.NoError(t, sinker.Write(ctx, bat))
+	data := logtail.NewCheckpointDataWithSinker(sinker, mp)
+	index, _, err := data.Sync(ctx, fs)
+	require.NoError(t, err)
+	writeBackupCheckpointMetadata(t, fs, types.TS{}, end, index, checkpoint.ET_Compacted)
+	checkpoints, err := readBackupCheckpoints(ctx, "", fs, []*taeFile{{path: name}})
+	require.NoError(t, err)
+	files := logtail.BackupFiles{}
+	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, fs, fs, checkpoints, nil, files))
+	for _, key := range []string{index.Name().String(), appendable, retired, liveMask} {
+		require.Contains(t, files, key)
+		require.True(t, files[key].NeedCopy)
+	}
+	require.NotContains(t, files, retiredMask)
+
+	// An incremental suffix needs only appendable mo_tables data. The global
+	// checkpoint remains the normal restore root and does not supply this suffix.
+	globalEnd := types.BuildTS(10, 0)
+	global := path.Clean(ioutil.EncodeCKPMetadataFullName(types.TS{}, globalEnd))
+	incremental := path.Clean(ioutil.EncodeCKPMetadataFullName(globalEnd, end))
+	writeBackupCheckpointMetadata(t, fs, types.TS{}, globalEnd, index, checkpoint.ET_Global)
+	writeBackupCheckpointMetadata(t, fs, globalEnd, end, index, checkpoint.ET_Incremental)
+	checkpoints, err = readBackupCheckpoints(ctx, "", fs, []*taeFile{{path: global}, {path: incremental}})
+	require.NoError(t, err)
+	require.Equal(t, globalEnd, checkpoints.globalEnd)
+	files = logtail.BackupFiles{}
+	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, fs, fs, checkpoints, nil, files))
+	require.Contains(t, files, appendable)
+	require.NotContains(t, files, retired)
+	require.NotContains(t, files, liveMask)
+}
+
+func TestBackupCheckpointContinuity(t *testing.T) {
+	ts := func(value int64) types.TS { return types.BuildTS(value, 0) }
+	entryAt := func(start, end types.TS) *checkpoint.CheckpointEntry {
+		return checkpoint.NewCheckpointEntry("", start, end, checkpoint.ET_Incremental)
+	}
+	entry := func(start, end int64) *checkpoint.CheckpointEntry {
+		return entryAt(ts(start), ts(end))
+	}
+	contiguousStart := ts(20)
+	contiguousStart = contiguousStart.Next()
+	gapStart := contiguousStart.Next()
+	rootStart := ts(10)
+	rootStart = rootStart.Next()
+
+	for _, tc := range []struct {
+		name     string
+		baseline types.TS
+		entries  []*checkpoint.CheckpointEntry
+		wantErr  bool
+	}{
+		{
+			name:     "adjacent ranges",
+			baseline: ts(10),
+			entries:  []*checkpoint.CheckpointEntry{entry(10, 20), entryAt(contiguousStart, ts(30))},
+		},
+		{
+			name:     "overlapping ranges",
+			baseline: ts(10),
+			entries:  []*checkpoint.CheckpointEntry{entry(8, 20), entry(15, 30)},
+		},
+		{
+			name:     "missing checkpoint range",
+			baseline: ts(10),
+			entries:  []*checkpoint.CheckpointEntry{entry(10, 20), entryAt(gapStart, ts(30))},
+			wantErr:  true,
+		},
+		{
+			name:    "unanchored history",
+			entries: []*checkpoint.CheckpointEntry{entry(1, 10)},
+			wantErr: true,
+		},
+		{
+			name:    "root checkpoint",
+			entries: []*checkpoint.CheckpointEntry{entry(0, 10), entryAt(rootStart, ts(20))},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateBackupCheckpointContinuity(t.Context(), tc.baseline, tc.entries)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestCopyGCDirPairs4210CatalogMetadata(t *testing.T) {
+	ctx := t.Context()
+	src := newBackupMemoryFS(t, "gc-catalog-src")
+	dst := newBackupMemoryFS(t, "gc-catalog-dst")
+	start, end := types.BuildTS(1, 0), types.BuildTS(10, 0)
+	snapshot := ioutil.EncodeSnapshotMetadataName(start, end)
+	account := ioutil.EncodeAcctMetadataName(start, end)
+	object := newBackupObjectStats(t, types.Uuid{9})
+	objectio.SetObjectStatsAppendable(object, true)
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(object, 1))
+	write4210PendingSnapshot(t, src, "gc/"+snapshot, *object)
+	require.NoError(t, writeFile(ctx, src, "gc/"+account, []byte("account")))
+	writeGCMetadata(t, ctx, src, start, end)
+
+	gcFiles, catalog, err := (backupFileCopier{}).copyGCDir(ctx, src, dst, "gc", types.TS{}, types.TS{})
+	require.NoError(t, err)
+	require.Equal(t, end, catalog.end)
+	locations, through, err := catalog.pending(ctx, dst, gcFiles)
+	require.NoError(t, err)
+	require.Equal(t, end, through)
+	require.Equal(t, []objectio.Location{object.ObjectLocation()}, locations)
+	_, _, err = catalog.pending(ctx, dst, []*taeFile{{path: "gc/" + snapshot}})
+	require.ErrorContains(t, err, "missing GC account metadata")
+}
+
+func TestCopyGCDirOmitsCatalogPairWhenWindowObjectIsMissing(t *testing.T) {
+	ctx := t.Context()
+	src := newBackupMemoryFS(t, "gc-catalog-missing-src")
+	dst := newBackupMemoryFS(t, "gc-catalog-missing-dst")
+	defer src.Close(ctx)
+	defer dst.Close(ctx)
+
+	start, end := types.BuildTS(1, 0), types.BuildTS(10, 0)
+	snapshot := ioutil.EncodeSnapshotMetadataName(start, end)
+	account := ioutil.EncodeAcctMetadataName(start, end)
+	pending := newBackupObjectStats(t, types.Uuid{10})
+	objectio.SetObjectStatsAppendable(pending, true)
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(pending, 1))
+	write4210PendingSnapshot(t, src, "gc/"+snapshot, *pending)
+	require.NoError(t, writeFile(ctx, src, "gc/"+account, []byte("account")))
+
+	missing := newBackupObjectStats(t, types.Uuid{11})
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(missing, 1))
+	writeGCMetadata(t, ctx, src, start, end, *missing)
+
+	gcFiles, catalog, err := (backupFileCopier{}).copyGCDir(ctx, src, dst, "gc", types.TS{}, types.TS{})
+	require.NoError(t, err)
+	require.Empty(t, gcFiles)
+	require.Equal(t, backupCatalog{}, catalog)
+	_, err = dst.StatFile(ctx, ioutil.MakeGCFullName(snapshot))
+	require.Error(t, err)
+	_, err = dst.StatFile(ctx, ioutil.MakeGCFullName(account))
+	require.Error(t, err)
+}
+
+func write4210PendingSnapshot(
+	t *testing.T, fs fileservice.FileService, name string, stats objectio.ObjectStats,
+) {
+	t.Helper()
+	ctx := t.Context()
+	objectTypes := []types.Type{
+		types.New(types.T_varchar, types.MaxVarcharLen, 0),
+		types.New(types.T_TS, types.MaxVarcharLen, 0),
+		types.New(types.T_TS, types.MaxVarcharLen, 0),
+		types.New(types.T_varchar, 5000, 0),
+		types.New(types.T_uint64, 0, 0),
+	}
+	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
+	require.NoError(t, err)
+	base := batch.NewWithSize(len(objectTypes))
+	defer base.Clean(engine.DebugAllocator)
+	for i, typ := range objectTypes {
+		base.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
+	}
+	_, err = writer.WriteWithoutSeqnum(base)
+	require.NoError(t, err)
+	for i := range 2 {
+		pending := batch.NewWithSize(len(objectTypes))
+		for col, typ := range objectTypes {
+			pending.Vecs[col] = vector.NewVec(typ, engine.DebugAllocator)
+		}
+		if i == 0 {
+			values := []any{stats[:], types.BuildTS(2, 0), types.TS{}, []byte(nil), uint64(catalog.MO_TABLES_ID)}
+			for col, value := range values {
+				require.NoError(t, vector.AppendAny(pending.Vecs[col], value, false, engine.DebugAllocator))
+			}
+			pending.SetRowCount(1)
+		}
+		_, _, err = writer.WriteSubBlock(pending, objectio.ConvertToSchemaType(0))
+		pending.Clean(engine.DebugAllocator)
+		require.NoError(t, err)
+	}
+	owners := batch.NewWithSize(3)
+	defer owners.Clean(engine.DebugAllocator)
+	for i := range 3 {
+		owners.Vecs[i] = vector.NewVec(types.New(types.T_uint64, 0, 0), engine.DebugAllocator)
+	}
+	_, _, err = writer.WriteSubBlock(owners, objectio.ConvertToSchemaType(1))
+	require.NoError(t, err)
+	_, err = writer.WriteEnd(ctx)
+	require.NoError(t, err)
+}
+
+func writeBackupCheckpointMetadata(
+	t *testing.T, fs fileservice.FileService, start, end types.TS,
+	location objectio.Location, kind checkpoint.EntryType,
+) {
+	t.Helper()
+	meta := batch.NewBatchWithDeletes(0)
+	defer meta.Close()
+	values := []any{
+		start, end, []byte(location), kind == checkpoint.ET_Incremental,
+		uint32(logtail.CheckpointCurrentVersion), []byte(location), uint64(0), uint64(0), int8(kind), []byte(nil),
+	}
+	for col, value := range values {
+		vec := vector.NewVec(checkpoint.CheckpointSchema.Types()[col], engine.CheckpointAllocator)
+		meta.AddVector(vec)
+		vec.MustAppendValue(value, false)
+	}
+	name := ioutil.EncodeCKPMetadataFullName(start, end)
+	if kind == checkpoint.ET_Compacted {
+		name = ioutil.EncodeCompactCKPMetadataFullName(start, end)
+	}
+	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, path.Clean(name), fs)
+	require.NoError(t, err)
+	_, err = writer.Write(meta.AsBatch())
+	require.NoError(t, err)
+	_, err = writer.WriteEnd(t.Context())
+	require.NoError(t, err)
 }
 
 type gcReadFaultFS struct {

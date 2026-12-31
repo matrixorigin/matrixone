@@ -49,6 +49,16 @@ type persistThenErrorBackupFileService struct {
 	failOn    int
 }
 
+func TestVisitGCBackupFilesRejectsUnsupportedCheckpointVersion(t *testing.T) {
+	visited := 0
+	err := VisitGCBackupFiles(
+		context.Background(), nil, objectio.Location{}, CheckpointVersion12,
+		GCCheckpointOnly, func(objectio.Location) { visited++ },
+	)
+	require.ErrorContains(t, err, "unsupported GC backup checkpoint version")
+	require.Zero(t, visited)
+}
+
 func (fs *persistThenErrorBackupFileService) Write(
 	ctx context.Context,
 	vector fileservice.IOVector,

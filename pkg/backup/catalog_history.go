@@ -26,12 +26,223 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 )
+
+type checkpointRange struct {
+	start, end types.TS
+}
+
+type backupCatalog struct {
+	start, end types.TS
+}
+
+type backupCheckpoints struct {
+	entries   []*checkpoint.CheckpointEntry
+	compacted *checkpoint.CheckpointEntry
+	globalEnd types.TS
+}
+
+func readBackupCheckpoints(
+	ctx context.Context, sid string, dst fileservice.FileService, copied []*taeFile,
+) (backupCheckpoints, error) {
+	var replay backupCheckpoints
+	metas := make([]ioutil.TSRangeFile, 0, len(copied))
+	for _, file := range copied {
+		meta := ioutil.DecodeCKPMetaName(path.Base(file.path))
+		if meta.IsMetadataFile() || meta.IsCompactExt() {
+			metas = append(metas, meta)
+		}
+	}
+	slices.SortFunc(metas, func(a, b ioutil.TSRangeFile) int {
+		return a.GetEnd().Compare(b.GetEnd())
+	})
+	seen := make(map[string]struct{})
+	for _, meta := range metas {
+		entries, err := checkpoint.ReadEntriesFromMeta(
+			ctx, sid, ioutil.GetCheckpointDir(), meta.GetName(), 0, nil, engine.CheckpointAllocator, dst,
+		)
+		if err != nil {
+			return backupCheckpoints{}, err
+		}
+		if meta.IsCompactExt() {
+			found := false
+			for _, entry := range entries {
+				entryEnd := entry.GetEnd()
+				if !entry.IsFinished() || !entry.IsCompact() || !entryEnd.EQ(meta.GetEnd()) {
+					continue
+				}
+				found = true
+				if replay.compacted == nil {
+					replay.compacted = entry
+				} else {
+					previous := replay.compacted.GetEnd()
+					if entryEnd.GT(&previous) {
+						replay.compacted = entry
+					}
+				}
+			}
+			if !found {
+				return backupCheckpoints{}, moerr.NewInternalErrorf(ctx, "missing compacted checkpoint in %s", meta.GetName())
+			}
+			continue
+		}
+		for _, entry := range entries {
+			if !entry.IsFinished() {
+				continue
+			}
+			if entry.IsGlobal() {
+				end := entry.GetEnd()
+				if end.GT(&replay.globalEnd) {
+					replay.globalEnd = end
+				}
+				continue
+			}
+			if !entry.IsIncremental() && !entry.IsBackup() {
+				continue
+			}
+			loc := entry.GetLocation()
+			if loc.IsEmpty() {
+				return backupCheckpoints{}, moerr.NewInternalError(ctx, "missing checkpoint location for GC replay")
+			}
+			key := loc.Name().String()
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			replay.entries = append(replay.entries, entry)
+		}
+	}
+	slices.SortFunc(replay.entries, func(a, b *checkpoint.CheckpointEntry) int {
+		aEnd, bEnd := a.GetEnd(), b.GetEnd()
+		if cmp := aEnd.Compare(&bEnd); cmp != 0 {
+			return cmp
+		}
+		aStart, bStart := a.GetStart(), b.GetStart()
+		return aStart.Compare(&bStart)
+	})
+	return replay, nil
+}
+
+func validateBackupCheckpointContinuity(
+	ctx context.Context, baseline types.TS, entries []*checkpoint.CheckpointEntry,
+) error {
+	frontier := baseline
+	anchored := !baseline.IsEmpty()
+	for _, entry := range entries {
+		start, end := entry.GetStart(), entry.GetEnd()
+		if !end.GT(&frontier) {
+			continue
+		}
+		if !anchored {
+			if !start.IsEmpty() {
+				return moerr.NewInternalErrorf(ctx, "GC backup checkpoint history starts at %s without a root", start.ToString())
+			}
+			anchored = true
+		} else {
+			next := frontier.Next()
+			if start.GT(&next) {
+				return moerr.NewInternalErrorf(ctx, "GC backup checkpoint history gap: covered through %s, next starts at %s", frontier.ToString(), start.ToString())
+			}
+		}
+		frontier = end
+	}
+	return nil
+}
+
+func (c backupCatalog) pending(
+	ctx context.Context, fs fileservice.FileService, gcFiles []*taeFile,
+) ([]objectio.Location, types.TS, error) {
+	if c.end.IsEmpty() {
+		return nil, types.TS{}, nil
+	}
+	paths := make(map[string]struct{}, len(gcFiles))
+	for _, file := range gcFiles {
+		paths[file.path] = struct{}{}
+	}
+	snapshot := ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(c.start, c.end))
+	account := ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(c.start, c.end))
+	if _, ok := paths[snapshot]; !ok {
+		return nil, types.TS{}, moerr.NewInternalErrorf(ctx, "missing GC snapshot metadata %s", snapshot)
+	}
+	if _, ok := paths[account]; !ok {
+		return nil, types.TS{}, moerr.NewInternalErrorf(ctx, "missing GC account metadata %s", account)
+	}
+	locations, err := logtail.LoadPendingCatalogLocations(ctx, snapshot, fs)
+	if err != nil {
+		return nil, types.TS{}, err
+	}
+	return locations, c.end, nil
+}
+
+func (c backupCatalog) addReplayFiles(
+	ctx context.Context, src, dst fileservice.FileService,
+	checkpoints backupCheckpoints, gcFiles []*taeFile, files logtail.BackupFiles,
+) error {
+	pending, through, err := c.pending(ctx, dst, gcFiles)
+	if err != nil {
+		return err
+	}
+	baseline := through
+	if checkpoints.compacted != nil {
+		compactedEnd := checkpoints.compacted.GetEnd()
+		if compactedEnd.GT(&baseline) {
+			baseline = compactedEnd
+		}
+	}
+	if checkpoints.globalEnd.GT(&baseline) {
+		baseline = checkpoints.globalEnd
+	}
+	if err := validateBackupCheckpointContinuity(ctx, baseline, checkpoints.entries); err != nil {
+		return err
+	}
+	for _, loc := range pending {
+		files.Require(loc)
+	}
+
+	var compactedEnd types.TS
+	if checkpoints.compacted != nil {
+		compactedEnd = checkpoints.compacted.GetEnd()
+		if compactedEnd.GT(&through) {
+			loc := checkpoints.compacted.GetLocation()
+			if loc.IsEmpty() {
+				return moerr.NewInternalError(ctx, "missing compacted checkpoint location for GC replay")
+			}
+			if err := logtail.VisitGCBackupFiles(
+				ctx, src, loc, checkpoints.compacted.GetVersion(), logtail.GCCompactedCatalog, files.Require,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	for _, entry := range checkpoints.entries {
+		end := entry.GetEnd()
+		if !end.GT(&compactedEnd) {
+			continue
+		}
+		loc := entry.GetLocation()
+		if loc.IsEmpty() {
+			return moerr.NewInternalError(ctx, "missing checkpoint location for GC replay")
+		}
+		replayCatalog := end.GT(&through)
+		if file := files[loc.Name().String()]; !replayCatalog && file != nil && file.NeedCopy {
+			continue
+		}
+		mode := logtail.GCCheckpointOnly
+		if replayCatalog {
+			mode = logtail.GCIncrementalCatalog
+		}
+		if err := logtail.VisitGCBackupFiles(ctx, src, loc, entry.GetVersion(), mode, files.Require); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // A sys-owned account snapshot can outlive the target account. Read its
 // original ID at the same cut as the PITR policies, even if there are none.
