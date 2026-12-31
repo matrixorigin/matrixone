@@ -103,7 +103,7 @@ func TestPublicDateCastReplayTimestampControls(t *testing.T) {
 }
 
 func TestPublicDateCastReplayMixedCheck(t *testing.T) {
-	const ddl = "create table t (id int primary key,v varchar(64),w varchar(64),d date,constraint ck check (%s))"
+	const ddl = "create table t (id int primary key,v varchar(64),w varchar(64)%s,constraint ck check (%s))"
 	for _, tc := range []struct {
 		name, expression string
 		explicit         int
@@ -116,7 +116,11 @@ func TestPublicDateCastReplayMixedCheck(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := newTestCompiler(t, false)
-			def := tableDumpDDLCreate(t, ctx, fmt.Sprintf(ddl, tc.expression))
+			extra := ""
+			if !tc.mixed {
+				extra = ",d date"
+			}
+			def := tableDumpDDLCreate(t, ctx, fmt.Sprintf(ddl, extra, tc.expression))
 			require.Len(t, def.Checks, 1)
 			check := def.Checks[0]
 			require.NotEmpty(t, check.OriginSql)
