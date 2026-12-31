@@ -779,790 +779,251 @@ func TestReadStringLenEnc(t *testing.T) {
 //	wg.Wait()
 //}
 
-func makeMysqlBoolResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
+func protocolColumn(name string, typ defines.MysqlType) *MysqlColumn {
+	col := testColumn(name, typ)
+	col.SetOrgName(name + "OrgName")
+	col.SetSchema(name + "Schema")
+	col.SetTable(name + "Table")
+	col.SetOrgTable(name + "Table")
+	col.SetCharset(uint16(Utf8mb4CollationID))
+	return col
+}
 
-	name := "Bool"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_BOOL)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-	var cases = []bool{true, false}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
+func protocolIntegerColumn(name string, typ defines.MysqlType, unsigned bool) *MysqlColumn {
+	if unsigned {
+		name += "Uint"
+	} else {
+		name += "Int"
 	}
+	col := protocolColumn(name, typ)
+	col.SetSigned(!unsigned)
+	return col
+}
 
+// Keep each value's concrete Go type, including the integer width.
+func protocolRows[T any](col *MysqlColumn, values []T) *MysqlResultSet {
+	rs := testResultSet(nil, col)
+	for _, v := range values {
+		rs.AddRow([]interface{}{v})
+	}
 	return rs
+}
+
+func makeMysqlBoolResultSet() *MysqlResultSet {
+	col := protocolColumn("Bool", defines.MYSQL_TYPE_BOOL)
+	return protocolRows(col, []bool{true, false})
 }
 
 func makeMysqlBitResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Bit"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_BIT)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	mysqlCol.SetLength(32)
-	rs.AddColumn(mysqlCol)
-	var cases = []uint64{0x0000FFFF, 0xFFFF0000}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	col := protocolColumn("Bit", defines.MYSQL_TYPE_BIT)
+	col.SetLength(32)
+	return protocolRows(col, []uint64{0x0000FFFF, 0xFFFF0000})
 }
 
 func makeMysqlRowIdResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Rowid"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	rs.AddColumn(mysqlCol)
-
-	var cases = []types.Rowid{}
+	col := protocolColumn("Rowid", defines.MYSQL_TYPE_VARCHAR)
+	cases := []types.Rowid{}
 	for i := 0; i < 8; i++ {
 		rid1 := types.Rowid{}
 		rid1[i] = byte('a' + i)
 		cases = append(cases, rid1)
 	}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	return protocolRows(col, cases)
 }
 
 func makeMysqlJsonResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Json"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_JSON)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	rs.AddColumn(mysqlCol)
-
-	var cases = []bytejson.ByteJson{}
+	col := protocolColumn("Json", defines.MYSQL_TYPE_JSON)
+	cases := []bytejson.ByteJson{}
 	for i := 0; i < 8; i++ {
 		json, _ := bytejson.CreateByteJSON("abc")
 		cases = append(cases, json)
 	}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	return protocolRows(col, cases)
 }
 
 func makeMysqlDecimalResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Decimal"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_DECIMAL)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-	var cases = []types.Decimal64{0x0000FFFF, 0xFFFF0000}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	col := protocolColumn("Decimal", defines.MYSQL_TYPE_DECIMAL)
+	return protocolRows(col, []types.Decimal64{0x0000FFFF, 0xFFFF0000})
 }
 
 func makeMysqlUUIDResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "uuid"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_UUID)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-	var cases = []types.Uuid{}
+	col := protocolColumn("uuid", defines.MYSQL_TYPE_UUID)
+	cases := []types.Uuid{}
 	for i := 0; i < 4; i++ {
 		uid := types.Uuid{}
 		uid[i] = byte('a' + i)
 		cases = append(cases, uid)
 	}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	return protocolRows(col, cases)
 }
 
 func makeMysqlTinyIntResultSet(unsigned bool) *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Tiny"
+	col := protocolIntegerColumn("Tiny", defines.MYSQL_TYPE_TINY, unsigned)
 	if unsigned {
-		name = name + "Uint"
-	} else {
-		name = name + "Int"
+		return protocolRows(col, []uint8{0, 1, 254, 255})
 	}
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_TINY)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	mysqlCol.SetSigned(!unsigned)
-
-	rs.AddColumn(mysqlCol)
-	if unsigned {
-		var cases = []uint8{0, 1, 254, 255}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	} else {
-		var cases = []int8{-128, -127, 127}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	}
-
-	return rs
+	return protocolRows(col, []int8{-128, -127, 127})
 }
 
 func makeMysqlShortResultSet(unsigned bool) *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Short"
+	col := protocolIntegerColumn("Short", defines.MYSQL_TYPE_SHORT, unsigned)
 	if unsigned {
-		name = name + "Uint"
-	} else {
-		name = name + "Int"
+		return protocolRows(col, []uint16{0, 1, 254, 255, 65535})
 	}
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_SHORT)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	mysqlCol.SetSigned(!unsigned)
-
-	rs.AddColumn(mysqlCol)
-	if unsigned {
-		var cases = []uint16{0, 1, 254, 255, 65535}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	} else {
-		var cases = []int16{-32768, 0, 32767}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	}
-
-	return rs
+	return protocolRows(col, []int16{-32768, 0, 32767})
 }
 
 func makeMysqlLongResultSet(unsigned bool) *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Long"
+	col := protocolIntegerColumn("Long", defines.MYSQL_TYPE_LONG, unsigned)
 	if unsigned {
-		name = name + "Uint"
-	} else {
-		name = name + "Int"
+		return protocolRows(col, []uint32{0, 4294967295})
 	}
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_LONG)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	mysqlCol.SetSigned(!unsigned)
-
-	rs.AddColumn(mysqlCol)
-	if unsigned {
-		var cases = []uint32{0, 4294967295}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	} else {
-		var cases = []int32{-2147483648, 0, 2147483647}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	}
-
-	return rs
+	return protocolRows(col, []int32{-2147483648, 0, 2147483647})
 }
 
 func makeMysqlLongLongResultSet(unsigned bool) *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "LongLong"
+	col := protocolIntegerColumn("LongLong", defines.MYSQL_TYPE_LONGLONG, unsigned)
 	if unsigned {
-		name = name + "Uint"
-	} else {
-		name = name + "Int"
+		return protocolRows(col, []uint64{0, 4294967295, 18446744073709551615})
 	}
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	mysqlCol.SetSigned(!unsigned)
-
-	rs.AddColumn(mysqlCol)
-	if unsigned {
-		var cases = []uint64{0, 4294967295, 18446744073709551615}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	} else {
-		var cases = []int64{-9223372036854775808, 0, 9223372036854775807}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	}
-
-	return rs
+	return protocolRows(col, []int64{-9223372036854775808, 0, 9223372036854775807})
 }
 
 func makeMysqlInt24ResultSet(unsigned bool) *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Int24"
+	col := protocolIntegerColumn("Int24", defines.MYSQL_TYPE_INT24, unsigned)
 	if unsigned {
-		name = name + "Uint"
-	} else {
-		name = name + "Int"
+		return protocolRows(col, []uint32{0, 16777215, 4294967295})
 	}
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_INT24)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	mysqlCol.SetSigned(!unsigned)
-
-	rs.AddColumn(mysqlCol)
-	if unsigned {
-		//[0,16777215]
-		var cases = []uint32{0, 16777215, 4294967295}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	} else {
-		//[-8388608,8388607]
-		var cases = []int32{-2147483648, -8388608, 0, 8388607, 2147483647}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	}
-
-	return rs
+	return protocolRows(col, []int32{-2147483648, -8388608, 0, 8388607, 2147483647})
 }
 
 func makeMysqlYearResultSet(unsigned bool) *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Year"
+	col := protocolIntegerColumn("Year", defines.MYSQL_TYPE_YEAR, unsigned)
 	if unsigned {
-		name = name + "Uint"
-	} else {
-		name = name + "Int"
+		return protocolRows(col, []uint16{0, 1, 254, 255, 65535})
 	}
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_YEAR)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	mysqlCol.SetSigned(!unsigned)
-
-	rs.AddColumn(mysqlCol)
-	if unsigned {
-		var cases = []uint16{0, 1, 254, 255, 65535}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	} else {
-		var cases = []int16{-32768, 0, 32767}
-		for _, v := range cases {
-			var data = make([]interface{}, 1)
-			data[0] = v
-			rs.AddRow(data)
-		}
-	}
-
-	return rs
+	return protocolRows(col, []int16{-32768, 0, 32767})
 }
 
 func makeMysqlVarcharResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Varchar"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
-	var cases = []string{"abc", "abcde", "", "x-", "xx"}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = []byte(v)
-		rs.AddRow(data)
-	}
-
-	return rs
+	col := protocolColumn("Varchar", defines.MYSQL_TYPE_VARCHAR)
+	return protocolRows(col, [][]byte{[]byte("abc"), []byte("abcde"), []byte(""), []byte("x-"), []byte("xx")})
 }
 
 func makeMysqlVarStringResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Varstring"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
-	var cases = []string{"abc", "abcde", "", "x-", "xx"}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = []byte(v)
-		rs.AddRow(data)
-	}
-
-	return rs
+	col := protocolColumn("Varstring", defines.MYSQL_TYPE_VAR_STRING)
+	return protocolRows(col, [][]byte{[]byte("abc"), []byte("abcde"), []byte(""), []byte("x-"), []byte("xx")})
 }
 
 func makeMysqlStringResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "String"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_STRING)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
-	var cases = []string{"abc", "abcde", "", "x-", "xx"}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = []byte(v)
-		rs.AddRow(data)
-	}
-
-	return rs
+	col := protocolColumn("String", defines.MYSQL_TYPE_STRING)
+	return protocolRows(col, [][]byte{[]byte("abc"), []byte("abcde"), []byte(""), []byte("x-"), []byte("xx")})
 }
 
 func makeMysqlGeometryResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Geometry"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_GEOMETRY)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
-	var cases = []string{"POINT(1 1)", "POINT(2 2)", "LINESTRING(0 0,1 1)"}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = []byte(v)
-		rs.AddRow(data)
-	}
-
-	return rs
+	col := protocolColumn("Geometry", defines.MYSQL_TYPE_GEOMETRY)
+	return protocolRows(col, [][]byte{[]byte("POINT(1 1)"), []byte("POINT(2 2)"), []byte("LINESTRING(0 0,1 1)")})
 }
 
 func makeMysqlFloatResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Float"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_FLOAT)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
-	var cases = []float32{math.MaxFloat32, math.SmallestNonzeroFloat32, -math.MaxFloat32, -math.SmallestNonzeroFloat32}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	col := protocolColumn("Float", defines.MYSQL_TYPE_FLOAT)
+	return protocolRows(col, []float32{math.MaxFloat32, math.SmallestNonzeroFloat32, -math.MaxFloat32, -math.SmallestNonzeroFloat32})
 }
 
 func makeMysqlDoubleResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Double"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_DOUBLE)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
-	var cases = []float64{math.MaxFloat64, math.SmallestNonzeroFloat64, -math.MaxFloat64, -math.SmallestNonzeroFloat64}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	col := protocolColumn("Double", defines.MYSQL_TYPE_DOUBLE)
+	return protocolRows(col, []float64{math.MaxFloat64, math.SmallestNonzeroFloat64, -math.MaxFloat64, -math.SmallestNonzeroFloat64})
 }
 
 func makeMysqlDateResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Date"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATE)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
+	col := protocolColumn("Date", defines.MYSQL_TYPE_DATE)
 	d1, _ := types.ParseDateCast("1997-01-01")
 	d2, _ := types.ParseDateCast("2008-02-02")
-	var cases = []types.Date{
+	cases := []types.Date{
 		d1,
 		d2,
 	}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	return protocolRows(col, cases)
 }
 
 func makeMysqlTimeResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Time"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIME)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
+	col := protocolColumn("Time", defines.MYSQL_TYPE_TIME)
 	t1, _ := types.ParseTime("110:21:15", 0)
 	t2, _ := types.ParseTime("2018-04-28 10:21:15.123", 0)
 	t3, _ := types.ParseTime("-112:12:12", 0)
-	var cases = []types.Time{
+	cases := []types.Time{
 		t1,
 		t2,
 		t3,
 	}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	return protocolRows(col, cases)
 }
 
 func makeMysqlTimeResultSet2() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Time"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIME)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	mysqlCol.SetLength(6)
-	rs.AddColumn(mysqlCol)
-
+	col := protocolColumn("Time", defines.MYSQL_TYPE_TIME)
+	col.SetLength(6)
 	t1, _ := types.ParseTime("110:21:15", 6)
 	t2, _ := types.ParseTime("10:21:15.123", 6)
 	t3, _ := types.ParseTime("-112:12:12", 6)
-	var cases = []types.Time{
+	cases := []types.Time{
 		t1,
 		t2,
 		t3,
 	}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	return protocolRows(col, cases)
 }
 
 func makeMysqlDatetimeResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Datetime"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATETIME)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
+	col := protocolColumn("Datetime", defines.MYSQL_TYPE_DATETIME)
 	d1, _ := types.ParseDatetime("2018-04-28 10:21:15", 0)
 	d2, _ := types.ParseDatetime("2018-04-28 10:21:15.123", 0)
 	d3, _ := types.ParseDatetime("2015-03-03 12:12:12", 0)
-	var cases = []types.Datetime{
+	cases := []types.Datetime{
 		d1,
 		d2,
 		d3,
 	}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	return protocolRows(col, cases)
 }
 
 func makeMysqlDatetimeResultSet2() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Datetime"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
+	col := protocolColumn("Datetime", defines.MYSQL_TYPE_VAR_STRING)
 	d1, _ := types.ParseDatetime("2018-04-28 10:21:15", 0)
 	d2, _ := types.ParseDatetime("2018-04-28 10:21:15.123", 0)
 	d3, _ := types.ParseDatetime("2015-03-03 12:12:12", 0)
-	var cases = []types.Datetime{
+	cases := []types.Datetime{
 		d1,
 		d2,
 		d3,
 	}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	return protocolRows(col, cases)
 }
 
 func makeMysqlDatetimeResultSet3() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "Datetime"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATETIME)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-	mysqlCol.SetLength(6)
-	rs.AddColumn(mysqlCol)
-
+	col := protocolColumn("Datetime", defines.MYSQL_TYPE_DATETIME)
+	col.SetLength(6)
 	d1, _ := types.ParseDatetime("2018-04-28 10:21:15", 6)
 	d2, _ := types.ParseDatetime("2018-04-28 10:21:15.123", 6)
 	d3, _ := types.ParseDatetime("2015-03-03 12:12:12", 6)
-	var cases = []types.Datetime{
+	cases := []types.Datetime{
 		d1,
 		d2,
 		d3,
 	}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	return protocolRows(col, cases)
 }
 
 func makeMysqlTimestampResultSet() *MysqlResultSet {
-	var rs = &MysqlResultSet{}
-
-	name := "timestamp"
-
-	mysqlCol := new(MysqlColumn)
-	mysqlCol.SetName(name)
-	mysqlCol.SetOrgName(name + "OrgName")
-	mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-	mysqlCol.SetSchema(name + "Schema")
-	mysqlCol.SetTable(name + "Table")
-	mysqlCol.SetOrgTable(name + "Table")
-	mysqlCol.SetCharset(uint16(Utf8mb4CollationID))
-
-	rs.AddColumn(mysqlCol)
-
+	col := protocolColumn("timestamp", defines.MYSQL_TYPE_TIMESTAMP)
 	d1, _ := types.ParseTimestamp(time.UTC, "2012-01-01 11:11:11", 6)
 	d2, _ := types.ParseTimestamp(time.UTC, "2012-01-01 11:11:11", 6)
 	d3, _ := types.ParseTimestamp(time.UTC, "2012-01-01 11:11:11", 6)
-	var cases = []types.Timestamp{
+	cases := []types.Timestamp{
 		d1,
 		d2,
 		d3,
 	}
-	for _, v := range cases {
-		var data = make([]interface{}, 1)
-		data[0] = v
-		rs.AddRow(data)
-	}
-
-	return rs
+	return protocolRows(col, cases)
 }
 
 func make9ColumnsResultSet() *MysqlResultSet {
@@ -2215,144 +1676,72 @@ func writeExceptResult(clientConn net.Conn, packets []*Packet) {
 	}
 }
 
+func newProtocolForTest(t testing.TB, conn net.Conn) *MysqlProtocolImpl {
+	t.Helper()
+	sv, err := getSystemVariables("test/system_vars_config.toml")
+	require.NoError(t, err)
+	sv.SkipCheckUser = true
+	sv.KillRountinesInterval = 0
+	pu := config.NewParameterUnit(sv, nil, nil, nil)
+
+	// Several protocols can be live in one test. Keep their settings off the default service.
+	service := fmt.Sprintf("protocol-%p", pu)
+	InitServerLevelVars(service)
+	t.Cleanup(func() { serverVarsMap.Delete(service) })
+	setPu(service, pu)
+
+	allocator := NewLeakCheckAllocator()
+	t.Cleanup(func() { require.True(t, allocator.CheckBalance(), "unreleased protocol buffers") })
+	ioSession, err := NewIOSessionWithOptions(conn, pu, service, WithIOSessionAllocator(allocator))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ioSession.Close()) })
+
+	proto := NewMysqlClientProtocol(service, 0, ioSession, 1024, sv)
+	t.Cleanup(proto.Close)
+	return proto
+}
+
+func newProtocolWithSessionForTest(t *testing.T, conn net.Conn) *MysqlProtocolImpl {
+	t.Helper()
+	proto := newProtocolForTest(t, conn)
+	proto.ses = NewSession(t.Context(), proto.sid, proto, nil)
+	t.Cleanup(proto.ses.Close)
+	return proto
+}
+
 func Test_writePackets(t *testing.T) {
 	convey.Convey("writepackets 16MB succ", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		if err != nil {
-			panic(err)
-		}
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-		err = proto.writePackets(make([]byte, MaxPayloadSize))
+		proto := newProtocolForTest(t, &testConn{})
+		err := proto.writePackets(make([]byte, MaxPayloadSize))
 		convey.So(err, convey.ShouldBeNil)
 	})
-	//convey.Convey("writepackets 16MB failed", t, func() {
-	//
-	//	sv, err := getSystemVariables("test/system_vars_config.toml")
-	//	if err != nil {
-	//		t.Error(err)
-	//	}
-	//
-	//	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	//	pu.SV.SkipCheckUser = true
-	//	setPu("",pu)
-	//	ioses, err := NewIOSession(serverConn, pu)
-	//	if err != nil {
-	//		panic(err)
-	//	}
-	//	proto := NewMysqlClientProtocol(0, ioses, 1024, sv)
-	//	err = proto.writePackets(make([]byte, MaxPayloadSize))
-	//	convey.So(err, convey.ShouldBeError)
-	//})
-	//
-	//convey.Convey("writepackets 16MB failed 2", t, func() {
-	//	sv, err := getSystemVariables("test/system_vars_config.toml")
-	//	if err != nil {
-	//		t.Error(err)
-	//	}
-	//
-	//	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	//	pu.SV.SkipCheckUser = true
-	//	setPu("",pu)
-	//	ioses, err := NewIOSession(serverConn, pu)
-	//	if err != nil {
-	//		panic(err)
-	//	}
-	//	proto := NewMysqlClientProtocol(0, ioses, 1024, sv)
-	//	err = proto.writePackets(make([]byte, MaxPayloadSize))
-	//	convey.So(err, convey.ShouldBeError)
-	//})
 }
 
 func Test_beginPacket(t *testing.T) {
 	convey.Convey("openpacket succ", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, &testConn{})
 
 		proto.beginPacket()
-		convey.So(err, convey.ShouldBeNil)
 		headLen := proto.tcpConn.bufferLength
 		convey.So(headLen, convey.ShouldEqual, HeaderLengthOfTheProtocol)
 	})
 
 	convey.Convey("fillpacket succ", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, pu.SV)
-		// fill proto.ses
-		ses := NewSession(context.TODO(), "", proto, nil)
-		proto.ses = ses
-
-		err = proto.append(make([]byte, MaxPayloadSize)...)
-		convey.So(err, convey.ShouldBeNil)
-
-		err = proto.finishedPacket()
-		convey.So(err, convey.ShouldBeNil)
-
-		proto.append(make([]byte, 1024)...)
+		proto := newProtocolWithSessionForTest(t, &testConn{})
+		require.NoError(t, proto.append(make([]byte, MaxPayloadSize)...))
+		require.NoError(t, proto.finishedPacket())
+		require.NoError(t, proto.append(make([]byte, 1024)...))
 	})
 
 	convey.Convey("closepacket falied.", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, pu.SV)
-		// fill proto.ses
-		ses := NewSession(context.TODO(), "", proto, nil)
-		proto.ses = ses
-
-		proto.beginPacket()
-		convey.So(err, convey.ShouldBeNil)
-
+		proto := newProtocolWithSessionForTest(t, &testConn{})
+		require.NoError(t, proto.beginPacket())
 		proto.tcpConn.bufferLength = -1
-		err = proto.finishedPacket()
-		convey.So(err, convey.ShouldBeError)
+		require.Error(t, proto.finishedPacket())
 	})
 
 	convey.Convey("append -- data checks", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, &testConn{})
 
 		proto.tcpConn.maxBytesToFlush = 1024 * 1024 * 1024
 		mysqlPack := func(payload []byte) []byte {
@@ -2422,11 +1811,10 @@ func Test_beginPacket(t *testing.T) {
 			proto.SetSequenceID(0)
 
 			proto.beginPacket()
-			convey.So(err, convey.ShouldBeNil)
 
 			proto.append(c.data...)
 
-			err = proto.finishedPacket()
+			err := proto.finishedPacket()
 			convey.So(err, convey.ShouldBeNil)
 
 			want := mysqlPack(c.data)
@@ -2622,20 +2010,9 @@ func parsePrepareColumnDefinition(t *testing.T, payload []byte) prepareColumnDef
 
 func TestSendPrepareResponse(t *testing.T) {
 	ctx := context.TODO()
-	setSessionAlloc("", NewLeakCheckAllocator())
 	t.Run("send Prepare response succ", func(t *testing.T) {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
 		conn := &prepareResponseCaptureConn{}
-		ioses, err := NewIOSession(conn, pu, "")
-		require.NoError(t, err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, conn)
 		proto.capability &^= CLIENT_DEPRECATE_EOF
 		proto.SetSession(&Session{
 			feSessionImpl: feSessionImpl{
@@ -2696,17 +2073,7 @@ func TestSendPrepareResponse(t *testing.T) {
 	})
 
 	t.Run("send Prepare response error", func(t *testing.T) {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		require.NoError(t, err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, &testConn{})
 
 		st := tree.NewPrepareString("stmt1", "select ?, 1")
 		stmts, err := mysql.Parse(ctx, st.Sql, 1)
@@ -2883,20 +2250,8 @@ func TestPreparedExecutePreservesFloatValues(t *testing.T) {
 func FuzzParseExecuteData(f *testing.F) {
 	ctx := context.TODO()
 	proc := testutil.NewProcess(f)
-	sv, err := getSystemVariables("test/system_vars_config.toml")
-	if err != nil {
-		f.Error(err)
-	}
-	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	pu.SV.SkipCheckUser = true
-	pu.SV.KillRountinesInterval = 0
-	setSessionAlloc("", NewLeakCheckAllocator())
-	setPu("", pu)
-	ioses, err := NewIOSession(&testConn{}, pu, "")
-	if err != nil {
-		f.Error(err)
-	}
-	proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+	f.Cleanup(proc.Free)
+	proto := newProtocolForTest(f, &testConn{})
 
 	st := tree.NewPrepareString(tree.Identifier(getPrepareStmtName(1)), "select ?, 1")
 	stmts, err := mysql.Parse(ctx, st.Sql, 1)
@@ -2956,19 +2311,7 @@ func newBinaryPrepareProtocolTestCase(t *testing.T, sql string) (*MysqlProtocolI
 func newBinaryPrepareProtocolTestCaseWithConn(t *testing.T, sql string, conn net.Conn) (*MysqlProtocolImpl, *process.Process, *PrepareStmt) {
 	t.Helper()
 	ctx := context.TODO()
-	sv, err := getSystemVariables("test/system_vars_config.toml")
-	require.NoError(t, err)
-
-	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	pu.SV.SkipCheckUser = true
-	pu.SV.KillRountinesInterval = 0
-	setSessionAlloc("", NewLeakCheckAllocator())
-	setPu("", pu)
-
-	ioses, err := NewIOSession(conn, pu, "")
-	require.NoError(t, err)
-
-	proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+	proto := newProtocolForTest(t, conn)
 	proto.SetSession(&Session{feSessionImpl: feSessionImpl{txnHandler: &TxnHandler{}}})
 	proc := testutil.NewProcess(t)
 
@@ -3280,69 +2623,29 @@ func TestParseExecuteData(t *testing.T) {
 func Test_resultset(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("send result set batch row succ", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		res := make9ColumnsResultSet()
 
-		err = proto.SendResultSetTextBatchRow(res, uint64(len(res.Data)))
+		err := proto.SendResultSetTextBatchRow(res, uint64(len(res.Data)))
 		convey.So(err, convey.ShouldBeNil)
 	})
 
 	convey.Convey("send result set batch row speedup succ", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		res := make9ColumnsResultSet()
 
-		err = proto.WriteResultSetRow(res, uint64(len(res.Data)))
+		err := proto.WriteResultSetRow(res, uint64(len(res.Data)))
 		convey.So(err, convey.ShouldBeNil)
 	})
 
 	convey.Convey("send result set succ", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		res := make9ColumnsResultSet()
 
-		err = proto.sendResultSet(ctx, res, int(COM_QUERY), 0, 0)
+		err := proto.sendResultSet(ctx, res, int(COM_QUERY), 0, 0)
 		convey.So(err, convey.ShouldBeNil)
 
 		err = proto.SendResultSetTextRow(res, 0)
@@ -3350,60 +2653,27 @@ func Test_resultset(t *testing.T) {
 	})
 
 	convey.Convey("send binary result set succ", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		ses.cmd = COM_STMT_EXECUTE
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
+		proto.ses.cmd = COM_STMT_EXECUTE
 
 		res := make9ColumnsResultSet()
 
-		err = proto.WriteResultSetRow(res, 0)
+		err := proto.WriteResultSetRow(res, 0)
 		convey.So(err, convey.ShouldBeNil)
 	})
 }
 
 func Test_send_packet(t *testing.T) {
 	convey.Convey("send err packet", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, &testConn{})
 
-		err = proto.sendErrPacket(1, "fake state", "fake error")
+		err := proto.sendErrPacket(1, "fake state", "fake error")
 		convey.So(err, convey.ShouldBeNil)
 	})
 	convey.Convey("send eof packet", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, &testConn{})
 
-		err = proto.sendEOFPacket(1, 0)
+		err := proto.sendEOFPacket(1, 0)
 		convey.So(err, convey.ShouldBeNil)
 
 		err = proto.SendEOFPacketIf(1, 0)
@@ -3417,17 +2687,7 @@ func Test_send_packet(t *testing.T) {
 func Test_analyse320resp(t *testing.T) {
 
 	convey.Convey("analyse 320 resp succ", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, &testConn{})
 
 		var data []byte = nil
 		var cap uint16 = 0
@@ -3461,17 +2721,7 @@ func Test_analyse320resp(t *testing.T) {
 	})
 
 	convey.Convey("analyse 320 resp failed", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, &testConn{})
 
 		type kase struct {
 			data []byte
@@ -3505,17 +2755,7 @@ func Test_analyse41resp(t *testing.T) {
 		{Length: 0, Payload: []byte(""), SequenceID: 3}}
 	writeExceptResult(tConn, pkts)
 	convey.Convey("analyse 41 resp succ", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(tConn, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, tConn)
 
 		var data []byte = nil
 		var cap uint32 = 0
@@ -3553,17 +2793,7 @@ func Test_analyse41resp(t *testing.T) {
 	})
 
 	convey.Convey("analyse 41 resp failed", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(tConn, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, tConn)
 
 		type kase struct {
 			data []byte
@@ -3726,17 +2956,7 @@ func Test_handleHandshake_Recover(t *testing.T) {
 }
 
 func TestMysqlProtocolImpl_Close(t *testing.T) {
-	sv, err := getSystemVariables("test/system_vars_config.toml")
-	if err != nil {
-		t.Error(err)
-	}
-	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	pu.SV.SkipCheckUser = true
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ioses, err := NewIOSession(&testConn{}, pu, "")
-	convey.ShouldBeNil(err)
-	proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+	proto := newProtocolForTest(t, &testConn{})
 	proto.Close()
 	assert.Nil(t, proto.GetSalt())
 	assert.Nil(t, proto.strconvBuffer)
@@ -3745,28 +2965,9 @@ func TestMysqlProtocolImpl_Close(t *testing.T) {
 }
 
 func TestMysqlProtocolImpl_Disconnect(t *testing.T) {
-	sv, err := getSystemVariables("test/system_vars_config.toml")
-	if err != nil {
-		t.Error(err)
-	}
-	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	pu.SV.SkipCheckUser = true
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	setSessionAlloc("", NewLeakCheckAllocator())
-
-	// Test with valid connection
-	tConn := &testConn{}
-	ioses, err := NewIOSession(tConn, pu, "")
-	assert.Nil(t, err)
-	proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-	err = proto.Disconnect()
-	assert.Nil(t, err)
-
-	// Test with nil tcpConn
-	proto2 := &MysqlProtocolImpl{tcpConn: nil}
-	err = proto2.Disconnect()
-	assert.Nil(t, err)
+	proto := newProtocolForTest(t, &testConn{})
+	require.NoError(t, proto.Disconnect())
+	require.NoError(t, (&MysqlProtocolImpl{}).Disconnect())
 }
 
 var _ MysqlRrWr = &testMysqlWriter{}
@@ -4030,25 +3231,10 @@ func newMrsForDate() *MysqlResultSet {
 }
 
 func Test_appendResultSetDate(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set date", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
-
-		err = proto.appendResultSetTextRow(newMrsForDate(), 0)
+		err := proto.appendResultSetTextRow(newMrsForDate(), 0)
 		convey.So(err, convey.ShouldBeNil)
 	})
 }
@@ -4108,46 +3294,17 @@ func newMrsForBinary2() *MysqlResultSet {
 }
 
 func Test_appendResultSet(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set binary row", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
-
-		err = proto.appendResultSetBinaryRow(newMrsForBinary(), 0)
+		err := proto.appendResultSetBinaryRow(newMrsForBinary(), 0)
 		convey.So(err, convey.ShouldBeNil)
 	})
 
 	convey.Convey("append result set text row", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
-
-		err = proto.appendResultSetTextRow(newMrsForBinary(), 0)
+		err := proto.appendResultSetTextRow(newMrsForBinary(), 0)
 		convey.So(err, convey.ShouldBeNil)
 	})
 }
@@ -4155,21 +3312,7 @@ func Test_appendResultSet(t *testing.T) {
 func Test_appendResultSetBinaryRow_error(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("append result set binary row", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		mrs := newMrsForBinary()
 
@@ -4189,7 +3332,7 @@ func Test_appendResultSetBinaryRow_error(t *testing.T) {
 				panic("usp")
 			}
 
-			err = proto.appendResultSetBinaryRow(mrs, 0)
+			err := proto.appendResultSetBinaryRow(mrs, 0)
 			convey.So(err, convey.ShouldNotBeNil)
 		}
 		for i := 0; i < int(mrs.GetColumnCount()); i++ {
@@ -4208,7 +3351,7 @@ func Test_appendResultSetBinaryRow_error(t *testing.T) {
 				panic("usp")
 			}
 
-			err = proto.appendResultSetBinaryRow(mrs2, 0)
+			err := proto.appendResultSetBinaryRow(mrs2, 0)
 			convey.So(err, convey.ShouldNotBeNil)
 		}
 		for i := 0; i < int(mrs2.GetColumnCount()); i++ {
@@ -4216,21 +3359,7 @@ func Test_appendResultSetBinaryRow_error(t *testing.T) {
 		}
 	})
 	convey.Convey("append result set binary row", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		mrs := newMrsForBinary()
 
@@ -4250,7 +3379,7 @@ func Test_appendResultSetBinaryRow_error(t *testing.T) {
 				panic("usp")
 			}
 
-			err = proto.appendResultSetTextRow(mrs, 0)
+			err := proto.appendResultSetTextRow(mrs, 0)
 			convey.So(err, convey.ShouldNotBeNil)
 		}
 		for i := 0; i < int(mrs.GetColumnCount()); i++ {
@@ -4269,7 +3398,7 @@ func Test_appendResultSetBinaryRow_error(t *testing.T) {
 				panic("usp")
 			}
 
-			err = proto.appendResultSetTextRow(mrs2, 0)
+			err := proto.appendResultSetTextRow(mrs2, 0)
 			convey.So(err, convey.ShouldNotBeNil)
 		}
 		for i := 0; i < int(mrs2.GetColumnCount()); i++ {
@@ -4621,23 +3750,8 @@ func makeKases() []kase {
 }
 
 func Test_appendResultSet2(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		kases := makeKases()
 		for _, kse := range kases {
@@ -4651,7 +3765,7 @@ func Test_appendResultSet2(t *testing.T) {
 					dataSet:         bat,
 				}
 				defer colSlices.Close()
-				err = convertBatchToSlices(context.TODO(), ses, bat, colSlices)
+				err := convertBatchToSlices(context.TODO(), proto.ses, bat, colSlices)
 				convey.So(err, convey.ShouldBeNil)
 
 				err = proto.appendResultSetBinaryRow2(mrs, colSlices, 0)
@@ -4663,23 +3777,8 @@ func Test_appendResultSet2(t *testing.T) {
 }
 
 func Test_appendResultSet3(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		kases := makeKases()
 		for _, kse := range kases {
@@ -4693,7 +3792,7 @@ func Test_appendResultSet3(t *testing.T) {
 					dataSet:         bat,
 				}
 				defer colSlices.Close()
-				err = convertBatchToSlices(context.TODO(), ses, bat, colSlices)
+				err := convertBatchToSlices(context.TODO(), proto.ses, bat, colSlices)
 				convey.So(err, convey.ShouldBeNil)
 
 				err = proto.appendResultSetTextRow2(mrs, colSlices, 0)
@@ -4705,23 +3804,8 @@ func Test_appendResultSet3(t *testing.T) {
 }
 
 func Test_appendResultSet4(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		kases := makeKases()
 		for _, kse := range kases {
@@ -4739,7 +3823,7 @@ func Test_appendResultSet4(t *testing.T) {
 					dataSet:         bat,
 				}
 				defer colSlices.Close()
-				err = convertBatchToSlices(context.TODO(), ses, bat, colSlices)
+				err := convertBatchToSlices(context.TODO(), proto.ses, bat, colSlices)
 				convey.So(err, convey.ShouldBeNil)
 
 				col, _ := mrs.GetColumn(context.TODO(), 0)
@@ -4851,23 +3935,8 @@ func Test_appendResultSet4(t *testing.T) {
 }
 
 func Test_appendResultSetUUIDVarString(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set uuid as var string", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		mrs := &MysqlResultSet{}
 		mysqlCol := new(MysqlColumn)
@@ -4892,7 +3961,7 @@ func Test_appendResultSetUUIDVarString(t *testing.T) {
 		}
 		defer colSlices.Close()
 
-		err = convertBatchToSlices(context.TODO(), ses, bat, colSlices)
+		err := convertBatchToSlices(context.TODO(), proto.ses, bat, colSlices)
 		convey.So(err, convey.ShouldBeNil)
 
 		err = proto.appendResultSetBinaryRow2(mrs, colSlices, 0)
@@ -4904,23 +3973,8 @@ func Test_appendResultSetUUIDVarString(t *testing.T) {
 }
 
 func Test_appendResultSet5(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		kases := makeKases()
 		for _, kse := range kases {
@@ -4938,7 +3992,7 @@ func Test_appendResultSet5(t *testing.T) {
 					dataSet:         bat,
 				}
 				defer colSlices.Close()
-				err = convertBatchToSlices(context.TODO(), ses, bat, colSlices)
+				err := convertBatchToSlices(context.TODO(), proto.ses, bat, colSlices)
 				convey.So(err, convey.ShouldBeNil)
 
 				col, _ := mrs.GetColumn(context.TODO(), 0)
@@ -5051,73 +4105,48 @@ func Test_appendResultSet5(t *testing.T) {
 
 // Test_appendResultSetTextRow_ScaleHandling tests that appendResultSetTextRow correctly handles scale
 // for DATETIME, TIME, and TIMESTAMP types. This ensures the fix for scale handling in MySQL protocol.
-func Test_appendResultSetTextRow_ScaleHandling(t *testing.T) {
-	ctx := context.TODO()
-	convey.Convey("appendResultSetTextRow scale handling", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
 
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+func captureTextRow(proto *MysqlProtocolImpl, rs *MysqlResultSet) string {
+	var captured string
+	defer gostub.Stub(&AppendStringLenEnc, func(_ *MysqlProtocolImpl, value string) error {
+		captured = value
+		return nil
+	}).Reset()
+	err := proto.appendResultSetTextRow(rs, 0)
+	convey.So(err, convey.ShouldBeNil)
+	return captured
+}
+
+func temporalResultSet(name string, typ defines.MysqlType, scale int32) *MysqlResultSet {
+	col := testColumn(name, typ)
+	col.SetDecimal(scale)
+	return testResultSet(nil, col)
+}
+
+func Test_appendResultSetTextRow_ScaleHandling(t *testing.T) {
+	convey.Convey("appendResultSetTextRow scale handling", t, func() {
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		// Test DATETIME with different scales
 		convey.Convey("DATETIME scale handling", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("datetime_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATETIME)
-			mysqlCol.SetDecimal(3) // Set scale to 3
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("datetime_col", defines.MYSQL_TYPE_DATETIME, 3)
 
 			dt, _ := types.ParseDatetime("2024-01-15 10:20:30.123456", 6)
 			rs.AddRow([]interface{}{dt})
 
-			// Capture the output
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			// Should format with scale 3, not 6
 			convey.So(capturedValue, convey.ShouldEqual, "2024-01-15 10:20:30.123")
 		})
 
 		// Test TIME with different scales
 		convey.Convey("TIME scale handling", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("time_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIME)
-			mysqlCol.SetDecimal(2) // Set scale to 2
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("time_col", defines.MYSQL_TYPE_TIME, 2)
 
 			t, _ := types.ParseTime("11:22:33.123456", 6)
 			rs.AddRow([]interface{}{t})
 
-			// Capture the output
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			// Should format with scale 2, not 6
 			convey.So(capturedValue, convey.ShouldEqual, "11:22:33.12")
 		})
@@ -5127,26 +4156,12 @@ func Test_appendResultSetTextRow_ScaleHandling(t *testing.T) {
 			// Ensure session timezone is UTC for this test
 			proto.ses.SetTimeZone(time.UTC)
 
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("timestamp_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-			mysqlCol.SetDecimal(4) // Set scale to 4
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("timestamp_col", defines.MYSQL_TYPE_TIMESTAMP, 4)
 
 			ts, _ := types.ParseTimestamp(time.UTC, "2024-01-15 10:20:30.123456", 6)
 			rs.AddRow([]interface{}{ts})
 
-			// Capture the output
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			// Should format with scale 4, not 6, using session timezone (UTC)
 			convey.So(capturedValue, convey.ShouldEqual, "2024-01-15 10:20:30.1234")
 		})
@@ -5157,28 +4172,14 @@ func Test_appendResultSetTextRow_ScaleHandling(t *testing.T) {
 			loc, _ := time.LoadLocation("America/New_York") // UTC-5
 			proto.ses.SetTimeZone(loc)
 
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("timestamp_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-			mysqlCol.SetDecimal(0) // No fractional seconds
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("timestamp_col", defines.MYSQL_TYPE_TIMESTAMP, 0)
 
 			// Create a timestamp in UTC: 2024-01-15 15:00:00 UTC
 			// This should be 10:00:00 in New York (UTC-5)
 			ts, _ := types.ParseTimestamp(time.UTC, "2024-01-15 15:00:00", 0)
 			rs.AddRow([]interface{}{ts})
 
-			// Capture the output
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			// Should use session timezone (New York), not UTC
 			// 15:00:00 UTC = 10:00:00 EST (UTC-5)
 			convey.So(capturedValue, convey.ShouldEqual, "2024-01-15 10:00:00")
@@ -5189,31 +4190,12 @@ func Test_appendResultSetTextRow_ScaleHandling(t *testing.T) {
 // Test_appendResultSetTextRow_DateTimeCoverage tests additional branches in appendResultSetTextRow
 // for MYSQL_TYPE_DATE and MYSQL_TYPE_DATETIME types.
 func Test_appendResultSetTextRow_DateTimeCoverage(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("appendResultSetTextRow DATE/DATETIME coverage", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		// Test MYSQL_TYPE_DATE with types.Date value (normal case)
 		convey.Convey("MYSQL_TYPE_DATE normal case", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("date_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATE)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("date_col", defines.MYSQL_TYPE_DATE, 0)
 
 			dt, _ := types.ParseDateCast("2024-01-15")
 			rs.AddRow([]interface{}{dt})
@@ -5224,11 +4206,7 @@ func Test_appendResultSetTextRow_DateTimeCoverage(t *testing.T) {
 
 		// Test MYSQL_TYPE_DATE with wrong type (should return error)
 		convey.Convey("MYSQL_TYPE_DATE wrong type", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("date_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATE)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("date_col", defines.MYSQL_TYPE_DATE, 0)
 
 			// Add a string instead of types.Date - should fail type assertion
 			rs.AddRow([]interface{}{"2024-01-15"})
@@ -5240,60 +4218,29 @@ func Test_appendResultSetTextRow_DateTimeCoverage(t *testing.T) {
 
 		// Test MYSQL_TYPE_DATETIME with types.Datetime value (normal case)
 		convey.Convey("MYSQL_TYPE_DATETIME normal case", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("datetime_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATETIME)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("datetime_col", defines.MYSQL_TYPE_DATETIME, 0)
 
 			dt, _ := types.ParseDatetime("2024-01-15 10:20:30", 0)
 			rs.AddRow([]interface{}{dt})
 
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			convey.So(capturedValue, convey.ShouldEqual, "2024-01-15 10:20:30")
 		})
 
 		// Test MYSQL_TYPE_DATETIME with wrong type (fallback to GetString)
 		convey.Convey("MYSQL_TYPE_DATETIME fallback to GetString", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("datetime_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATETIME)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("datetime_col", defines.MYSQL_TYPE_DATETIME, 0)
 
 			// Add a string instead of types.Datetime - should fallback to GetString
 			rs.AddRow([]interface{}{"2024-01-15 10:20:30"})
 
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			convey.So(capturedValue, convey.ShouldEqual, "2024-01-15 10:20:30")
 		})
 
 		// Test MYSQL_TYPE_DATETIME with nil value (fallback to GetString)
 		convey.Convey("MYSQL_TYPE_DATETIME nil value fallback", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("datetime_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATETIME)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("datetime_col", defines.MYSQL_TYPE_DATETIME, 0)
 
 			// Add nil value - should fallback to GetString which returns empty string
 			rs.AddRow([]interface{}{nil})
@@ -5306,73 +4253,34 @@ func Test_appendResultSetTextRow_DateTimeCoverage(t *testing.T) {
 
 		// Test MYSQL_TYPE_DATETIME with scale > 0
 		convey.Convey("MYSQL_TYPE_DATETIME with scale", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("datetime_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATETIME)
-			mysqlCol.SetDecimal(6) // microsecond precision
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("datetime_col", defines.MYSQL_TYPE_DATETIME, 6)
 
 			dt, _ := types.ParseDatetime("2024-01-15 10:20:30.123456", 6)
 			rs.AddRow([]interface{}{dt})
 
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			convey.So(capturedValue, convey.ShouldEqual, "2024-01-15 10:20:30.123456")
 		})
 
 		// Test MYSQL_TYPE_TIME with types.Time value (normal case)
 		convey.Convey("MYSQL_TYPE_TIME normal case", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("time_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIME)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("time_col", defines.MYSQL_TYPE_TIME, 0)
 
 			t, _ := types.ParseTime("11:22:33", 0)
 			rs.AddRow([]interface{}{t})
 
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			convey.So(capturedValue, convey.ShouldEqual, "11:22:33")
 		})
 
 		// Test MYSQL_TYPE_TIME with wrong type (fallback to GetString)
 		convey.Convey("MYSQL_TYPE_TIME fallback to GetString", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("time_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIME)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("time_col", defines.MYSQL_TYPE_TIME, 0)
 
 			// Add a string instead of types.Time - should fallback to GetString
 			rs.AddRow([]interface{}{"11:22:33"})
 
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			convey.So(capturedValue, convey.ShouldEqual, "11:22:33")
 		})
 
@@ -5380,331 +4288,74 @@ func Test_appendResultSetTextRow_DateTimeCoverage(t *testing.T) {
 		convey.Convey("MYSQL_TYPE_TIMESTAMP normal case", func() {
 			proto.ses.SetTimeZone(time.UTC)
 
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("timestamp_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("timestamp_col", defines.MYSQL_TYPE_TIMESTAMP, 0)
 
 			ts, _ := types.ParseTimestamp(time.UTC, "2024-01-15 10:20:30", 0)
 			rs.AddRow([]interface{}{ts})
 
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			convey.So(capturedValue, convey.ShouldEqual, "2024-01-15 10:20:30")
 		})
 
 		// Test MYSQL_TYPE_TIMESTAMP with types.Datetime value (fallback case)
 		convey.Convey("MYSQL_TYPE_TIMESTAMP with Datetime value", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("timestamp_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("timestamp_col", defines.MYSQL_TYPE_TIMESTAMP, 0)
 
 			// Add a Datetime instead of Timestamp - should use Datetime branch
 			dt, _ := types.ParseDatetime("2024-01-15 10:20:30", 0)
 			rs.AddRow([]interface{}{dt})
 
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			convey.So(capturedValue, convey.ShouldEqual, "2024-01-15 10:20:30")
 		})
 
 		// Test MYSQL_TYPE_TIMESTAMP with wrong type (fallback to GetString)
 		convey.Convey("MYSQL_TYPE_TIMESTAMP fallback to GetString", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("timestamp_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("timestamp_col", defines.MYSQL_TYPE_TIMESTAMP, 0)
 
 			// Add a string instead of Timestamp - should fallback to GetString
 			rs.AddRow([]interface{}{"2024-01-15 10:20:30"})
 
-			var capturedValue string
-			stub := gostub.Stub(&AppendStringLenEnc, func(mp *MysqlProtocolImpl, value string) error {
-				capturedValue = value
-				return nil
-			})
-			defer stub.Reset()
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
+			capturedValue := captureTextRow(proto, rs)
 			convey.So(capturedValue, convey.ShouldEqual, "2024-01-15 10:20:30")
 		})
 
-		// Test MYSQL_TYPE_ENUM
-		convey.Convey("MYSQL_TYPE_ENUM", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("enum_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_ENUM)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{"value1"})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_BOOL
-		convey.Convey("MYSQL_TYPE_BOOL", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("bool_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_BOOL)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{true})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_BIT
-		convey.Convey("MYSQL_TYPE_BIT", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("bit_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_BIT)
-			mysqlCol.SetLength(8)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{uint64(255)})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_DECIMAL
-		convey.Convey("MYSQL_TYPE_DECIMAL", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("decimal_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DECIMAL)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{"123.456"})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_UUID
-		convey.Convey("MYSQL_TYPE_UUID", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("uuid_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_UUID)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{"550e8400-e29b-41d4-a716-446655440000"})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_TINY
-		convey.Convey("MYSQL_TYPE_TINY", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("tiny_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TINY)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{int64(127)})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_YEAR with zero value
-		convey.Convey("MYSQL_TYPE_YEAR zero", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("year_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_YEAR)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{int64(0)})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_YEAR with non-zero value
-		convey.Convey("MYSQL_TYPE_YEAR non-zero", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("year_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_YEAR)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{int64(2024)})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_FLOAT with float32
-		convey.Convey("MYSQL_TYPE_FLOAT float32", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("float_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_FLOAT)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{float32(3.14)})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_FLOAT with float64
-		convey.Convey("MYSQL_TYPE_FLOAT float64", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("float_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_FLOAT)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{float64(3.14159)})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_DOUBLE with float32
-		convey.Convey("MYSQL_TYPE_DOUBLE float32", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("double_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DOUBLE)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{float32(3.14)})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_DOUBLE with float64
-		convey.Convey("MYSQL_TYPE_DOUBLE float64", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("double_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DOUBLE)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{float64(3.14159265358979)})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_LONGLONG unsigned
-		convey.Convey("MYSQL_TYPE_LONGLONG unsigned", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("bigint_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-			mysqlCol.SetSigned(false) // unsigned
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{uint64(18446744073709551615)})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_LONGLONG signed
-		convey.Convey("MYSQL_TYPE_LONGLONG signed", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("bigint_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-			mysqlCol.SetSigned(true) // signed
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{int64(-9223372036854775808)})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_VARCHAR with []byte
-		convey.Convey("MYSQL_TYPE_VARCHAR bytes", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("varchar_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{[]byte("hello world")})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_VARCHAR with string
-		convey.Convey("MYSQL_TYPE_VARCHAR string", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("varchar_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{"hello world"})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test MYSQL_TYPE_BLOB
-		convey.Convey("MYSQL_TYPE_BLOB", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("blob_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_BLOB)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{[]byte{0x01, 0x02, 0x03}})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
-
-		// Test NULL value
-		convey.Convey("NULL value", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("nullable_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-			rs.AddColumn(mysqlCol)
-
-			rs.AddRow([]interface{}{nil})
-
-			err := proto.appendResultSetTextRow(rs, 0)
-			convey.So(err, convey.ShouldBeNil)
-		})
+		bit := testColumn("bit_col", defines.MYSQL_TYPE_BIT)
+		bit.SetLength(8)
+		signed := testColumn("bigint_col", defines.MYSQL_TYPE_LONGLONG)
+		signed.SetSigned(true)
+		unsigned := testColumn("bigint_col", defines.MYSQL_TYPE_LONGLONG)
+		unsigned.SetSigned(false)
+		for _, tc := range []struct {
+			name  string
+			col   *MysqlColumn
+			value any
+		}{
+			{"MYSQL_TYPE_ENUM", testColumn("enum_col", defines.MYSQL_TYPE_ENUM), "value1"},
+			{"MYSQL_TYPE_BOOL", testColumn("bool_col", defines.MYSQL_TYPE_BOOL), true},
+			{"MYSQL_TYPE_BIT", bit, uint64(255)},
+			{"MYSQL_TYPE_DECIMAL", testColumn("decimal_col", defines.MYSQL_TYPE_DECIMAL), "123.456"},
+			{"MYSQL_TYPE_UUID", testColumn("uuid_col", defines.MYSQL_TYPE_UUID), "550e8400-e29b-41d4-a716-446655440000"},
+			{"MYSQL_TYPE_TINY", testColumn("tiny_col", defines.MYSQL_TYPE_TINY), int64(127)},
+			{"MYSQL_TYPE_YEAR zero", testColumn("year_col", defines.MYSQL_TYPE_YEAR), int64(0)},
+			{"MYSQL_TYPE_YEAR non-zero", testColumn("year_col", defines.MYSQL_TYPE_YEAR), int64(2024)},
+			{"MYSQL_TYPE_FLOAT float32", testColumn("float_col", defines.MYSQL_TYPE_FLOAT), float32(3.14)},
+			{"MYSQL_TYPE_FLOAT float64", testColumn("float_col", defines.MYSQL_TYPE_FLOAT), float64(3.14159)},
+			{"MYSQL_TYPE_DOUBLE float32", testColumn("double_col", defines.MYSQL_TYPE_DOUBLE), float32(3.14)},
+			{"MYSQL_TYPE_DOUBLE float64", testColumn("double_col", defines.MYSQL_TYPE_DOUBLE), float64(3.14159265358979)},
+			{"MYSQL_TYPE_LONGLONG unsigned", unsigned, uint64(18446744073709551615)},
+			{"MYSQL_TYPE_LONGLONG signed", signed, int64(-9223372036854775808)},
+			{"MYSQL_TYPE_VARCHAR bytes", testColumn("varchar_col", defines.MYSQL_TYPE_VARCHAR), []byte("hello world")},
+			{"MYSQL_TYPE_VARCHAR string", testColumn("varchar_col", defines.MYSQL_TYPE_VARCHAR), "hello world"},
+			{"MYSQL_TYPE_BLOB", testColumn("blob_col", defines.MYSQL_TYPE_BLOB), []byte{0x01, 0x02, 0x03}},
+			{"NULL value", testColumn("nullable_col", defines.MYSQL_TYPE_VARCHAR), nil},
+		} {
+			convey.Convey(tc.name, func() {
+				rs := testResultSet([][]interface{}{{tc.value}}, tc.col)
+				err := proto.appendResultSetTextRow(rs, 0)
+				convey.So(err, convey.ShouldBeNil)
+			})
+		}
 	})
 }
 
@@ -5714,32 +4365,13 @@ func Test_appendResultSetTextRow_DateTimeCoverage(t *testing.T) {
 func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("appendResultSetBinaryRow2 DATE/DATETIME/TIMESTAMP handling", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		proc := testutil.NewProcess(t)
 
 		// Test DATETIME column with DATE type (TIMESTAMPADD with DATE input + date unit)
 		convey.Convey("MYSQL_TYPE_DATETIME with DATE type", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("datetime_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATETIME)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("datetime_col", defines.MYSQL_TYPE_DATETIME, 0)
 
 			// Create a batch with DATE type vector
 			bat := batch.NewWithSize(1)
@@ -5754,21 +4386,16 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err = convertBatchToSlices(ctx, ses, bat, colSlices)
+			err := convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
-			err := proto.appendResultSetBinaryRow2(rs, colSlices, 0)
+			err = proto.appendResultSetBinaryRow2(rs, colSlices, 0)
 			convey.So(err, convey.ShouldBeNil)
 		})
 
 		// Test DATETIME column with DATETIME type (TIMESTAMPADD with DATE input + time unit)
 		convey.Convey("MYSQL_TYPE_DATETIME with DATETIME type", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("datetime_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATETIME)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("datetime_col", defines.MYSQL_TYPE_DATETIME, 0)
 
 			// Create a batch with DATETIME type vector
 			bat := batch.NewWithSize(1)
@@ -5783,21 +4410,16 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err = convertBatchToSlices(ctx, ses, bat, colSlices)
+			err := convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
-			err := proto.appendResultSetBinaryRow2(rs, colSlices, 0)
+			err = proto.appendResultSetBinaryRow2(rs, colSlices, 0)
 			convey.So(err, convey.ShouldBeNil)
 		})
 
 		// Test TIMESTAMP column with DATE type (TIMESTAMPADD with DATE input + date unit)
 		convey.Convey("MYSQL_TYPE_TIMESTAMP with DATE type", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("timestamp_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("timestamp_col", defines.MYSQL_TYPE_TIMESTAMP, 0)
 
 			// Create a batch with DATE type vector
 			bat := batch.NewWithSize(1)
@@ -5812,21 +4434,16 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err = convertBatchToSlices(ctx, ses, bat, colSlices)
+			err := convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
-			err := proto.appendResultSetBinaryRow2(rs, colSlices, 0)
+			err = proto.appendResultSetBinaryRow2(rs, colSlices, 0)
 			convey.So(err, convey.ShouldBeNil)
 		})
 
 		// Test TIMESTAMP column with TIMESTAMP type
 		convey.Convey("MYSQL_TYPE_TIMESTAMP with TIMESTAMP type", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("timestamp_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
-			mysqlCol.SetDecimal(0)
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("timestamp_col", defines.MYSQL_TYPE_TIMESTAMP, 0)
 
 			// Create a batch with TIMESTAMP type vector
 			bat := batch.NewWithSize(1)
@@ -5841,21 +4458,16 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err = convertBatchToSlices(ctx, ses, bat, colSlices)
+			err := convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
-			err := proto.appendResultSetBinaryRow2(rs, colSlices, 0)
+			err = proto.appendResultSetBinaryRow2(rs, colSlices, 0)
 			convey.So(err, convey.ShouldBeNil)
 		})
 
 		// Test DATETIME column with DATETIME type having fractional seconds
 		convey.Convey("MYSQL_TYPE_DATETIME with DATETIME type (with microseconds)", func() {
-			rs := &MysqlResultSet{}
-			mysqlCol := new(MysqlColumn)
-			mysqlCol.SetName("datetime_col")
-			mysqlCol.SetColumnType(defines.MYSQL_TYPE_DATETIME)
-			mysqlCol.SetDecimal(6) // Microsecond precision
-			rs.AddColumn(mysqlCol)
+			rs := temporalResultSet("datetime_col", defines.MYSQL_TYPE_DATETIME, 6)
 
 			// Create a batch with DATETIME type vector (with microseconds)
 			bat := batch.NewWithSize(1)
@@ -5870,27 +4482,18 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err = convertBatchToSlices(ctx, ses, bat, colSlices)
+			err := convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
-			err := proto.appendResultSetBinaryRow2(rs, colSlices, 0)
+			err = proto.appendResultSetBinaryRow2(rs, colSlices, 0)
 			convey.So(err, convey.ShouldBeNil)
 		})
 	})
 }
 
 func TestBinaryProtocolZeroTemporalEncoding(t *testing.T) {
-	sv, err := getSystemVariables("test/system_vars_config.toml")
-	require.NoError(t, err)
-	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	pu.SV.SkipCheckUser = true
-	pu.SV.KillRountinesInterval = 0
-	setSessionAlloc("", NewLeakCheckAllocator())
-	setPu("", pu)
 	tc := &testConn{}
-	ioses, err := NewIOSession(tc, pu, "")
-	require.NoError(t, err)
-	proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+	proto := newProtocolForTest(t, tc)
 
 	encode := func(t *testing.T, appendValue func() error) []byte {
 		t.Helper()
@@ -5938,22 +4541,8 @@ func TestBinaryProtocolZeroTemporalEncoding(t *testing.T) {
 func Test_appendResultSetBinaryRow2_TimeMicroseconds(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("binary TIME keeps following columns aligned", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
 		tc := &testConn{}
-		ioses, err := NewIOSession(tc, pu, "")
-		convey.So(err, convey.ShouldBeNil)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, tc)
 
 		proc := testutil.NewProcess(t)
 
@@ -5989,7 +4578,7 @@ func Test_appendResultSetBinaryRow2_TimeMicroseconds(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err = convertBatchToSlices(ctx, ses, bat, colSlices)
+			err = convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
 			tc.data = tc.data[:0]
@@ -6072,18 +4661,7 @@ func Test_appendResultSetBinaryRow2_TimeMicroseconds(t *testing.T) {
 // parsed from the right offset.
 func Test_readTime_advancesPastMicroseconds(t *testing.T) {
 	convey.Convey("readTime consumes the microsecond bytes", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setSessionAlloc("", NewLeakCheckAllocator())
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.So(err, convey.ShouldBeNil)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+		proto := newProtocolForTest(t, &testConn{})
 
 		// sign(1) + days(4) + hms(3) + micros(4), followed by one extra byte that
 		// belongs to the next parameter
