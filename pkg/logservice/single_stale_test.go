@@ -16,6 +16,8 @@ package logservice
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -210,4 +212,157 @@ func TestRestartSkipsDataReplicaRemovedFromRaft(t *testing.T) {
 	require.True(t, s3b.store.isSkippedZombie(1, 3), "a replica removed from Raft must stay stopped")
 	_, active := s3b.store.startedReplicaIDs()[1][3]
 	require.False(t, active)
+}
+
+// A replacement leaves the removed replica's record next to the new one. If a
+// later restart cannot confirm the removal because another voter is down, the
+// store must resume only the replica it started last so the surviving voter
+// and the replacement regain quorum. Replica IDs do not give that order: each
+// HAKeeper leader allocates from its own cached range, so a replacement can
+// get a smaller ID than the replica it replaces (3 -> 30 -> 4).
+func TestRestartResumesNewestLocalReplica(t *testing.T) {
+	for _, shardID := range []uint64{hakeeper.DefaultHAKeeperShardID, 1} {
+		for _, replacements := range [][]uint64{{4}, {30, 4}} {
+			name := fmt.Sprintf("shard-%d/replace-3", shardID)
+			for _, id := range replacements {
+				name += fmt.Sprintf("-%d", id)
+			}
+			t.Run(name, func(t *testing.T) {
+				testRestartResumesNewestLocalReplica(t, shardID, replacements)
+			})
+		}
+	}
+}
+
+func testRestartResumesNewestLocalReplica(t *testing.T, shardID uint64, replacements []uint64) {
+	defer leaktest.AfterTest(t)()
+	logger, _ := captureLogger()
+	s1, s2, s3, cfg1, cfg2, cfg3 := buildZombieCluster(t, logger)
+	services := []*Service{s1, s2, s3}
+	configs := []Config{cfg1, cfg2, cfg3}
+	closed := [3]bool{}
+	defer func() {
+		for i, s := range services {
+			if !closed[i] {
+				require.NoError(t, s.Close())
+			}
+			vfs.ReportLeakedFD(configs[i].FS, t)
+		}
+	}()
+	store3 := s3.ID()
+	peers := map[uint64]dragonboat.Target{1: s1.ID(), 2: s2.ID(), 3: store3}
+	if shardID != hakeeper.DefaultHAKeeperShardID {
+		for i, s := range services {
+			require.NoError(t, s.store.startReplica(shardID, uint64(i+1), peers, false))
+		}
+	}
+	membership := func(s *Service) (*dragonboat.Membership, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		return s.store.nh.SyncGetShardMembership(ctx, shardID)
+	}
+	require.Eventually(t, func() bool {
+		m, err := membership(s1)
+		return err == nil && len(m.Nodes) == 3
+	}, 10*time.Second, 50*time.Millisecond)
+
+	// Gossip may still list a removed replica; report the current view so a
+	// restart probes it, and let the live quorum confirm the removal.
+	original := getShardMembershipFn
+	defer func() { getShardMembershipFn = original }()
+	current := map[uint64]string{1: s1.ID(), 2: s2.ID(), 3: store3}
+	view := func(querying uint64) map[uint64]string {
+		if querying != shardID {
+			return map[uint64]string{1: s1.ID(), 2: s2.ID(), 3: store3}
+		}
+		return maps.Clone(current)
+	}
+	replaced := make([]uint64, 0, len(replacements))
+	active := uint64(3)
+	for _, next := range replacements {
+		require.NoError(t, services[2].Close())
+		closed[2] = true
+		// Replace the active replica on store 3 with the next ID.
+		require.Eventually(t, func() bool {
+			m, err := membership(s1)
+			if err != nil {
+				return false
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if _, present := m.Nodes[active]; present {
+				_ = s1.store.nh.SyncRequestDeleteReplica(ctx, shardID, active, m.ConfigChangeID)
+				return false
+			}
+			if _, present := m.Nodes[next]; !present {
+				_ = s1.store.nh.SyncRequestAddReplica(ctx, shardID, next, store3, m.ConfigChangeID)
+				return false
+			}
+			return true
+		}, 10*time.Second, 100*time.Millisecond, "replica %d should be replaced by replica %d", active, next)
+		replaced = append(replaced, active)
+		delete(current, active)
+		current[next] = store3
+		active = next
+
+		getShardMembershipFn = func(_ context.Context, _, _ string, querying uint64) (map[uint64]string, uint64, bool, error) {
+			return view(querying), 1, true, nil
+		}
+		s3b := restartService3(t, cfg3, logger)
+		services[2] = s3b
+		closed[2] = false
+		getShardMembershipFn = original
+		for _, id := range replaced {
+			require.True(t, s3b.store.isSkippedZombie(shardID, id), "a quorum confirms replica %d was removed", id)
+		}
+		if shardID == hakeeper.DefaultHAKeeperShardID {
+			require.NoError(t, s3b.store.startHAKeeperReplica(next, nil, true))
+		} else {
+			require.NoError(t, s3b.store.startReplica(shardID, next, nil, true))
+		}
+		require.Eventually(t, func() bool {
+			m, err := membership(s3b)
+			if err != nil {
+				return false
+			}
+			_, present := m.Nodes[next]
+			return present
+		}, 10*time.Second, 50*time.Millisecond, "replica %d should join", next)
+	}
+	require.NoError(t, services[2].Close())
+	closed[2] = true
+	require.NoError(t, s2.Close())
+	closed[1] = true
+
+	// Voter 2 is down, so no peer can confirm that the older replicas were
+	// removed.
+	getShardMembershipFn = func(_ context.Context, _, address string, querying uint64) (map[uint64]string, uint64, bool, error) {
+		if address != cfg1.LogServiceServiceAddr() {
+			return nil, 0, false, context.DeadlineExceeded
+		}
+		return view(querying), 1, true, nil
+	}
+	s3c := restartService3(t, cfg3, logger)
+	services[2] = s3c
+	closed[2] = false
+	getShardMembershipFn = original
+
+	for _, id := range replaced {
+		require.True(t, s3c.store.isSkippedZombie(shardID, id), "superseded replica %d must stay stopped", id)
+		_, running := s3c.store.startedReplicaIDs()[shardID][id]
+		require.False(t, running)
+	}
+	require.False(t, s3c.store.isSkippedZombie(shardID, active))
+	require.Eventually(t, func() bool {
+		m, err := membership(s1)
+		if err != nil {
+			return false
+		}
+		_, present := m.Nodes[active]
+		return present
+	}, 10*time.Second, 100*time.Millisecond, "voter 1 and replica %d should regain quorum", active)
+	require.Eventually(t, func() bool {
+		_, running := s3c.store.startedReplicaIDs()[shardID][active]
+		return running
+	}, 5*time.Second, 20*time.Millisecond)
 }

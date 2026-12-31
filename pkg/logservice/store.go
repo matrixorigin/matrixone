@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -373,7 +374,7 @@ func (l *store) checkZombieReplicas(
 		key := zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}
 		if _, ok := bare[key]; !ok {
 			var removed bool
-			if absence, removed = l.confirmRemoval(ctx, addresses, rec, initial, absence); !removed {
+			if absence, removed = l.confirmRemoval(ctx, addresses, rec, absence); !removed {
 				logger.Warn("zombie self-check: keep persisted replica, removal not confirmed by Raft membership",
 					zap.Uint64("shardID", rec.ShardID),
 					zap.Uint64("replicaID", rec.ReplicaID))
@@ -392,7 +393,6 @@ func (l *store) confirmRemoval(
 	ctx context.Context,
 	addresses []string,
 	rec metadata.LogShard,
-	initial map[uint64]string,
 	absence startupAbsence,
 ) (startupAbsence, bool) {
 	for _, address := range addresses {
@@ -412,8 +412,6 @@ func (l *store) confirmRemoval(
 			return absence, false
 		}
 		absence.epoch = max(absence.epoch, epoch)
-		absence.genesisPrefixOnly = absence.genesisPrefixOnly &&
-			pb.IsInitialMembershipPrefix(initial, members, nil, epoch)
 		return absence, true
 	}
 	return absence, false
@@ -587,6 +585,29 @@ func (l *store) startReplicas(ctx context.Context) error {
 	zombies := l.checkZombieReplicas(ctx, probes, bare)
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// A store cannot run two replicas of one shard, whatever their roles.
+	// A replacement leaves the old record behind until cleanup, and without
+	// a quorum its removal cannot be confirmed. HAKeeper never adds a store
+	// that is already a member, so the replica started last on this store is
+	// the current one. Records are appended when a replica first starts and
+	// are never reordered. Replica IDs are not a valid order: each HAKeeper
+	// leader allocates from its own cached range, so a replacement can get a
+	// smaller ID than the replica it replaces.
+	newest := make(map[uint64]uint64)
+	for _, rec := range shards {
+		newest[rec.ShardID] = rec.ReplicaID
+	}
+	for _, rec := range shards {
+		key := zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}
+		if _, zombie := zombies[key]; !zombie && rec.ReplicaID != newest[rec.ShardID] {
+			l.runtime.Logger().Warn("skip superseded replica during restart",
+				zap.Uint64("shardID", rec.ShardID),
+				zap.Uint64("replicaID", rec.ReplicaID),
+				zap.Uint64("newestReplicaID", newest[rec.ShardID]))
+			// No later membership epoch can make an older ID valid again.
+			zombies[key] = startupAbsence{epoch: math.MaxUint64}
+		}
 	}
 	l.mu.Lock()
 	l.mu.skippedZombies = zombies
