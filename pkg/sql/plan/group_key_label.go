@@ -32,25 +32,25 @@ import (
 //	                                          joins ... D
 //
 // Run after join orientation, shuffle and ordinary runtime filter planning.
-func (b *QueryBuilder) groupByLabelKey(root int32) {
-	if b.isForUpdate || b.sqlCalcFoundRows || len(b.qry.Steps) != 1 ||
-		b.optimizerHints != nil && (b.optimizerHints.lateGroupFetch != 0 || b.optimizerHints.aggPushDown != 0) {
+func (builder *QueryBuilder) groupByLabelKey(root int32) {
+	if builder.isForUpdate || builder.sqlCalcFoundRows || len(builder.qry.Steps) != 1 ||
+		builder.optimizerHints != nil && (builder.optimizerHints.lateGroupFetch != 0 || builder.optimizerHints.aggPushDown != 0) {
 		return
 	}
-	project := b.qry.Nodes[root]
+	project := builder.qry.Nodes[root]
 	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 {
 		return
 	}
 	parent := project
-	if sort := b.qry.Nodes[project.Children[0]]; sort.NodeType == plan.Node_SORT && len(sort.Children) == 1 {
+	if sort := builder.qry.Nodes[project.Children[0]]; sort.NodeType == plan.Node_SORT && len(sort.Children) == 1 {
 		parent = sort
 	}
-	agg := b.qry.Nodes[parent.Children[0]]
+	agg := builder.qry.Nodes[parent.Children[0]]
 	if !lateGroupFetchAggIsPlain(agg) || len(agg.BindingTags) != 2 || len(agg.AggList) == 0 || len(agg.GroupByHashKey) > 0 ||
 		agg.Stats == nil || agg.Stats.GetHashmapStats().GetShuffle() {
 		return
 	}
-	input := b.qry.Nodes[agg.Children[0]]
+	input := builder.qry.Nodes[agg.Children[0]]
 	if input.NodeType != plan.Node_JOIN || input.JoinType != plan.Node_INNER || input.Stats == nil {
 		return
 	}
@@ -61,15 +61,15 @@ func (b *QueryBuilder) groupByLabelKey(root int32) {
 			continue
 		}
 		seen[c.RelPos] = true
-		id, ok := b.tag2NodeID[c.RelPos]
-		if !ok || b.qry.Nodes[id].NodeType != plan.Node_TABLE_SCAN || !b.lateGroupFetchScanIsPlain(id) {
+		id, ok := builder.tag2NodeID[c.RelPos]
+		if !ok || builder.qry.Nodes[id].NodeType != plan.Node_TABLE_SCAN || !builder.lateGroupFetchScanIsPlain(id) {
 			continue
 		}
 		// The direct dimension case belongs to pushDownGroupedMeasures.
 		if len(input.Children) != 2 || input.Children[0] == id || input.Children[1] == id {
 			continue
 		}
-		scan := b.qry.Nodes[id]
+		scan := builder.qry.Nodes[id]
 		pk, ok := sqlEqualityCompatiblePrimaryKeyColumnPositions(scan.TableDef)
 		if !ok || len(pk) != 1 || scan.Stats == nil {
 			continue
@@ -78,11 +78,11 @@ func (b *QueryBuilder) groupByLabelKey(root int32) {
 		if !types.T(key.Typ.Id).IsInteger() {
 			continue
 		}
-		labels := b.groupLabels(agg, scan, pk[0], input.Stats.Outcnt)
-		if len(labels) == 0 || !b.groupLabelsUnusedBelow(agg, id, labels) {
+		labels := builder.groupLabels(agg, scan, pk[0], input.Stats.Outcnt)
+		if len(labels) == 0 || !builder.groupLabelsUnusedBelow(agg, id, labels) {
 			continue
 		}
-		b.splitLabelGroup(project, parent, agg, scan, pk[0], labels)
+		builder.splitLabelGroup(project, parent, agg, scan, pk[0], labels)
 		return
 	}
 }
@@ -98,7 +98,7 @@ func groupLabelPays(input, dimension, partial, saved float64) bool {
 
 // Price the new groups by dimension keys, not by the original label NDV.
 // A product above input/16 already fails, even if capped at the input size.
-func (b *QueryBuilder) groupLabels(agg, scan *plan.Node, pk int32, input float64) map[int32]struct{} {
+func (builder *QueryBuilder) groupLabels(agg, scan *plan.Node, pk int32, input float64) map[int32]struct{} {
 	tag := scan.BindingTags[0]
 	labels := make(map[int32]struct{})
 	cols := make(map[int32]bool)
@@ -108,7 +108,7 @@ func (b *QueryBuilder) groupLabels(agg, scan *plan.Node, pk int32, input float64
 			if c.ColPos == pk {
 				return nil
 			}
-			if groupLabelType(g) && b.lateGroupFetchDirectColumn(g) && b.lateGroupFetchColumnKeepsType(g) &&
+			if groupLabelType(g) && builder.lateGroupFetchDirectColumn(g) && builder.lateGroupFetchColumnKeepsType(g) &&
 				g.Typ.SameCollation(scan.TableDef.Cols[c.ColPos].Typ) {
 				labels[int32(i)] = struct{}{}
 				cols[c.ColPos] = true
@@ -121,7 +121,7 @@ func (b *QueryBuilder) groupLabels(agg, scan *plan.Node, pk int32, input float64
 			f.Args[0].GetLit().GetSval() == "year" && types.T(f.Args[1].Typ.Id) == types.T_date {
 			g = f.Args[1]
 		}
-		ndv := getExprNdv(g, b)
+		ndv := getExprNdv(g, builder)
 		if !finitePositive(ndv) {
 			return nil
 		}
@@ -154,22 +154,22 @@ func groupLabelMeasure(e *plan.Expr) bool {
 
 // Bind everything before publishing nodes. Unlike preaggregation below a
 // join, the partial evaluates the original arguments on exactly the same rows.
-func (b *QueryBuilder) splitLabelGroup(project, parent, agg, scan *plan.Node, pk int32, labels map[int32]struct{}) {
-	oldTag := b.nextBindTag
-	partialTags := []int32{b.genNewBindTag(), b.genNewBindTag()}
-	fetchTag := b.genNewBindTag()
-	finalTags := []int32{b.genNewBindTag(), b.genNewBindTag()}
-	restoreTag := b.genNewBindTag()
+func (builder *QueryBuilder) splitLabelGroup(project, parent, agg, scan *plan.Node, pk int32, labels map[int32]struct{}) {
+	oldTag := builder.nextBindTag
+	partialTags := []int32{builder.genNewBindTag(), builder.genNewBindTag()}
+	fetchTag := builder.genNewBindTag()
+	finalTags := []int32{builder.genNewBindTag(), builder.genNewBindTag()}
+	restoreTag := builder.genNewBindTag()
 	committed := false
 	defer func() {
 		if !committed {
-			b.nextBindTag = oldTag
+			builder.nextBindTag = oldTag
 		}
 	}()
 
 	key := scan.TableDef.Cols[pk]
 	keys := []*plan.Expr{plan.NewColExpr(key.Typ, scan.BindingTags[0], pk, key.Name)}
-	on, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*plan.Expr{
+	on, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
 		plan.NewColExpr(key.Typ, fetchTag, pk, key.Name), GetColExpr(key.Typ, partialTags[0], 0),
 	})
 	if err != nil {
@@ -198,13 +198,13 @@ func (b *QueryBuilder) splitLabelGroup(project, parent, agg, scan *plan.Node, pk
 		}
 		arg := GetColExpr(e.Typ, partialTags[1], int32(i))
 		name, _ := groupedMeasureMergeName(e)
-		merged[i], err = BindFuncExprImplByPlanExpr(b.GetContext(), name, []*plan.Expr{arg})
+		merged[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), name, []*plan.Expr{arg})
 		if err != nil {
 			return
 		}
 		// A width-only restore stays a column. A computed projection
 		// would disable scan-sourced runtime filter domains in this tree.
-		out, err := b.scalarTotalValue(GetColExpr(merged[i].Typ, finalTags[1], int32(i)), e.Typ)
+		out, err := builder.scalarTotalValue(GetColExpr(merged[i].Typ, finalTags[1], int32(i)), e.Typ)
 		if err != nil || out.GetCol() == nil {
 			return
 		}
@@ -215,18 +215,18 @@ func (b *QueryBuilder) splitLabelGroup(project, parent, agg, scan *plan.Node, pk
 	// Physical decisions are final. Install only the new nodes' stats,
 	// without recosting the joins or changing their shuffle choices.
 	appendLate := func(n *plan.Node, owner *plan.Node) int32 {
-		n.NodeId = int32(len(b.qry.Nodes))
-		b.qry.Nodes = append(b.qry.Nodes, n)
-		b.ctxByNode = append(b.ctxByNode, b.ctxByNode[owner.NodeId])
+		n.NodeId = int32(len(builder.qry.Nodes))
+		builder.qry.Nodes = append(builder.qry.Nodes, n)
+		builder.ctxByNode = append(builder.ctxByNode, builder.ctxByNode[owner.NodeId])
 		for _, tag := range n.BindingTags {
-			b.tag2NodeID[tag] = n.NodeId
+			builder.tag2NodeID[tag] = n.NodeId
 		}
 		return n.NodeId
 	}
 	fetch := lateGroupFetchScan(scan, fetchTag)
 	fetch.Stats = DeepCopyStats(scan.Stats)
 	fetch.Stats.HashmapStats = &plan.HashMapStats{}
-	b.registerGroupFetchScan(scan, fetch)
+	builder.registerGroupFetchScan(scan, fetch)
 	fetchID := appendLate(fetch, scan)
 	partialID := appendLate(&plan.Node{
 		NodeType: plan.Node_AGG, Children: agg.Children, BindingTags: partialTags,
@@ -246,12 +246,12 @@ func (b *QueryBuilder) splitLabelGroup(project, parent, agg, scan *plan.Node, pk
 			pos += int32(len(group))
 		}
 		upper[ref] = GetColExpr(value.Typ, restoreTag, pos)
-		b.nameByColRef[[2]int32{restoreTag, pos}] = b.nameByColRef[ref]
+		builder.nameByColRef[[2]int32{restoreTag, pos}] = builder.nameByColRef[ref]
 	}
 	replaceColumnsForExprList(agg.FilterList, local)
 	for i, tag := range agg.BindingTags {
-		delete(b.tag2NodeID, tag)
-		b.tag2NodeID[finalTags[i]] = agg.NodeId
+		delete(builder.tag2NodeID, tag)
+		builder.tag2NodeID[finalTags[i]] = agg.NodeId
 	}
 	agg.Children = []int32{joinID}
 	agg.BindingTags, agg.GroupBy, agg.AggList = finalTags, group, merged
