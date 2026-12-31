@@ -604,6 +604,33 @@ func checkpointMetaRange(tableID uint64, objectType int8, ordinal int) ckputil.T
 	}
 }
 
+func TestReadMetaPreservesSharedStats(t *testing.T) {
+	// Two files cover the same set of tables. The object cache encodes the
+	// repeated statistics as a dictionary even for plain checkpoint files.
+	ranges := make([]ckputil.TableRange, 1024)
+	for i := range ranges {
+		ranges[i] = checkpointMetaRange(uint64(i/2+1), ckputil.ObjectType_Data, i%2)
+	}
+	fs, loc, mp := makeCheckpointMetaFixture(t, ranges)
+	ctx := t.Context()
+	want := []objectio.ObjectStats{ranges[0].ObjectStats, ranges[1].ObjectStats}
+	for range 2 {
+		got := func() []objectio.ObjectStats {
+			bat, release, err := readMetaBatch(ctx, loc, fs)
+			require.NoError(t, err)
+			defer release()
+			stats := bat.Vecs[ckputil.MetaAttr_ObjectStats_Idx]
+			require.True(t, stats.IsDict())
+			require.Equal(t, len(want), stats.DictLen())
+			require.Equal(t, len(ranges), bat.RowCount())
+			return ckputil.ScanObjectStats(bat)
+		}()
+		fs.FlushCache(ctx)
+		require.ElementsMatch(t, want, got)
+		require.Zero(t, mp.CurrNB())
+	}
+}
+
 func TestReadMetaWithTableIDSelectedRanges(t *testing.T) {
 	ranges := []ckputil.TableRange{
 		checkpointMetaRange(11, ckputil.ObjectType_Data, 0),
@@ -795,7 +822,7 @@ func BenchmarkReadMetaWithTableID(b *testing.B) {
 				b.Run(fmt.Sprintf("full-batch-%t", full), func(b *testing.B) {
 					read := func() {
 						if full {
-							bat, release, err := readMetaBatch(b.Context(), loc, mp, fs)
+							bat, release, err := readMetaBatch(b.Context(), loc, fs)
 							if err != nil {
 								b.Fatal(err)
 								return

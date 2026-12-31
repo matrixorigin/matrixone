@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 )
@@ -255,8 +256,11 @@ func (c *CkpReplayer) ReadCkpFiles() (err error) {
 
 	c.ckpReader = NewCheckpointReader(ctx, c.ckpEntries, maxGlobalEnd, engine.CheckpointAllocator, r.rt.Fs)
 
-	if err = c.ckpReader.Prepare(ctx); err != nil {
-		return
+	// The data of all tables is read only if it is needed.
+	if !c.ckpReader.hasTableRanges() {
+		if err = c.ckpReader.Prepare(ctx); err != nil {
+			return
+		}
 	}
 	c.readDuration += time.Since(t0)
 
@@ -291,6 +295,9 @@ func (c *CkpReplayer) replayObjectList(
 ) (maxTS types.TS, maxLsn uint64, err error) {
 	tmpBatch := ckputil.MakeDataScanTableIDBatch(engine.CheckpointAllocator)
 	defer tmpBatch.Clean(engine.CheckpointAllocator)
+	if err = c.ckpReader.Prepare(ctx); err != nil {
+		return
+	}
 	defer c.ckpReader.Reset(ctx)
 	for {
 		tmpBatch.CleanOnlyData()
@@ -324,6 +331,44 @@ func (c *CkpReplayer) replayObjectList(
 	}
 }
 
+// replaySystemTables is replayObjectList for the system tables. It reads only
+// their part of the checkpoints.
+func (c *CkpReplayer) replaySystemTables(ctx context.Context) (maxTS types.TS, maxLSN uint64, err error) {
+	entries := c.ckpReader.entriesInOrder()
+	checkpoints := make([]logtail.CheckpointLocation, len(entries))
+	for i, entry := range entries {
+		checkpoints[i] = logtail.CheckpointLocation{Version: entry.version, Location: entry.GetLocation()}
+		c.ckpReader.advance(entry)
+	}
+	type object struct {
+		objectType   int8
+		stats        objectio.ObjectStats
+		create, drop types.TS
+	}
+	ids := []uint64{
+		pkgcatalog.MO_DATABASE_ID, pkgcatalog.MO_TABLES_ID, pkgcatalog.MO_COLUMNS_ID, pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
+	}
+	objects := make([][]object, len(ids))
+	group, groupCtx := errgroup.WithContext(ctx)
+	for i, id := range ids {
+		group.Go(func() error {
+			return logtail.VisitTableInCheckpoints(groupCtx, checkpoints, id, c.r.rt.Fs,
+				func(objectType int8, stats objectio.ObjectStats, create, drop types.TS) {
+					objects[i] = append(objects[i], object{objectType, stats, create, drop})
+				})
+		})
+	}
+	if err = group.Wait(); err != nil {
+		return
+	}
+	for i, id := range ids {
+		for _, o := range objects[i] {
+			c.r.catalog.OnReplayObjectBatch_V2(pkgcatalog.MO_CATALOG_ID, id, o.objectType, o.stats, o.create, o.drop)
+		}
+	}
+	return c.ckpReader.maxTS, c.ckpReader.maxLSN, nil
+}
+
 // ReplayThreeTablesObjectlist replays the object list the three tables, and check the LSN and TS.
 func (c *CkpReplayer) ReplayThreeTablesObjectlist(phase string) (
 	maxTs types.TS,
@@ -341,7 +386,11 @@ func (c *CkpReplayer) ReplayThreeTablesObjectlist(phase string) (
 
 	ctx := c.r.ctx
 
-	maxTs, maxLSN, err = c.replayObjectList(ctx, true)
+	if c.ckpReader.hasTableRanges() {
+		maxTs, maxLSN, err = c.replaySystemTables(ctx)
+	} else {
+		maxTs, maxLSN, err = c.replayObjectList(ctx, true)
+	}
 	logger := logutil.Info
 	if err != nil {
 		logger = logutil.Error
@@ -649,6 +698,7 @@ type CheckpointReader struct {
 	currentIdx int
 	globalIdx  int
 	globalDone bool
+	prepared   bool
 
 	mp *mpool.MPool
 	fs fileservice.FileService
@@ -674,7 +724,47 @@ func NewCheckpointReader(
 	}
 }
 
+// hasTableRanges tells if the part of one table can be read from all checkpoints.
+func (reader *CheckpointReader) hasTableRanges() bool {
+	return !slices.ContainsFunc(reader.checkpointEntries, func(entry *CheckpointEntry) bool {
+		return entry.version <= logtail.CheckpointVersion12
+	})
+}
+
+// entriesInOrder returns the checkpoints in the order in which Read reads them.
+func (reader *CheckpointReader) entriesInOrder() []*CheckpointEntry {
+	entries := make([]*CheckpointEntry, 0, len(reader.checkpointEntries))
+	if reader.globalIdx != -1 {
+		entries = append(entries, reader.checkpointEntries[reader.globalIdx])
+	}
+	for i, entry := range reader.checkpointEntries {
+		if i != reader.globalIdx && !entry.end.LT(&reader.maxGlobalEnd) {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+// advance is called for each checkpoint after it was read.
+func (reader *CheckpointReader) advance(entry *CheckpointEntry) {
+	if reader.maxTS.LT(&entry.end) {
+		reader.maxTS = entry.end
+	}
+	// The LSN of a forced checkpoint and of a backup is 0.
+	if entry.ckpLSN == 0 {
+		return
+	}
+	if entry.ckpLSN < reader.maxLSN {
+		panic(fmt.Sprintf("logic error, current lsn %d, incoming lsn %d", reader.maxLSN, entry.ckpLSN))
+	}
+	reader.maxLSN = entry.ckpLSN
+}
+
+// Prepare opens the checkpoints for Read. A second call does nothing.
 func (reader *CheckpointReader) Prepare(ctx context.Context) (err error) {
+	if reader.prepared {
+		return nil
+	}
 	for i, entry := range reader.checkpointEntries {
 		if entry.end.LT(&reader.maxGlobalEnd) {
 			continue
@@ -697,6 +787,7 @@ func (reader *CheckpointReader) Prepare(ctx context.Context) (err error) {
 		}
 		reader.readers[i].PrefetchData(entry.sid)
 	}
+	reader.prepared = true
 	return
 }
 
@@ -726,19 +817,7 @@ func (reader *CheckpointReader) Read(
 				zap.String("checkpoint", ckpEntry.String()),
 			)
 			reader.globalDone = true
-			if reader.maxTS.LT(&ckpEntry.end) {
-				reader.maxTS = ckpEntry.end
-			}
-			// for force checkpoint, ckp LSN is 0.
-			if ckpEntry.ckpLSN > 0 {
-				if ckpEntry.ckpLSN < reader.maxLSN {
-					reader.maxLSN = ckpEntry.ckpLSN
-				}
-			}
-			if ckpEntry.ckpLSN < reader.maxLSN {
-				panic(fmt.Sprintf("logic error, current lsn %d, incoming lsn %d", reader.maxLSN, ckpEntry.ckpLSN))
-			}
-			reader.maxLSN = ckpEntry.ckpLSN
+			reader.advance(ckpEntry)
 		}
 	}
 	for {
@@ -773,16 +852,7 @@ func (reader *CheckpointReader) Read(
 			"Read Checkpoint",
 			zap.String("checkpoint", ckpEntry.String()),
 		)
-		if reader.maxTS.LT(&ckpEntry.end) {
-			reader.maxTS = ckpEntry.end
-		}
-		// for backup checkpoint, ckp LSN is 0.
-		if ckpEntry.ckpLSN != 0 {
-			if ckpEntry.ckpLSN < reader.maxLSN {
-				panic(fmt.Sprintf("logic error, current lsn %d, incoming lsn %d", reader.maxLSN, ckpEntry.ckpLSN))
-			}
-			reader.maxLSN = ckpEntry.ckpLSN
-		}
+		reader.advance(ckpEntry)
 		reader.currentIdx++
 	}
 }

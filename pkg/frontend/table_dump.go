@@ -3023,6 +3023,12 @@ func matchTableDumpReleasedSchema(
 func createTableDumpTarget(
 	ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string, verifiedRelease bool,
 ) (string, error) {
+	// Released v1 writers recorded the original CREATE, which could contain
+	// integer ZEROFILL even though the stored type had no padding attribute.
+	// Limit the old binder to LOAD target creation, including its preflight.
+	if manifest.Version == tableDumpFormatVersion {
+		ctx = sqlplan.WithTableDumpV1IntegerZerofillReplay(ctx)
+	}
 	return replayTableDumpTarget(ctx, ses, manifest, dbName, tableName, verifiedRelease, true)
 }
 

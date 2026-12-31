@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -3018,7 +3019,7 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 		quoteSQLStringLiteral("mo_columns"),
 	)
 	clusterTableClause := fmt.Sprintf(" or relkind = %s", quoteSQLStringLiteral(catalog.SystemClusterRel))
-	accountClause := fmt.Sprintf("account_id = %v or (account_id = 0 and (%s))", accountId, mustShowTable+clusterTableClause)
+	accountClause := util.AccountClause("", accountId, mustShowTable+clusterTableClause)
 	whereClause := fmt.Sprintf(
 		"reldatabase = %s and %s and (%s)",
 		quoteSQLStringLiteral(dbName),

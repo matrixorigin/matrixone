@@ -63,5 +63,16 @@ replace into t_gen(id, t) values (1, 'ef');
 select length(g) from t_gen order by id;
 drop table t_gen;
 
+create table t_bytes(id int primary key, d date, b varbinary(3));
+insert into t_bytes values (1, null, unhex('00FF80')), (2, '2024-02-29', null), (3, null, null), (4, null, '');
+create table t_saved as select id, coalesce(d, b) as v, ifnull(d, b) as w from t_bytes;
+select id, concat('[', hex(v), ']') as v_hex, concat('[', hex(w), ']') as w_hex from t_saved order by id;
+drop table t_saved;
+begin;
+delete from t_bytes where coalesce(d, b) is null;
+commit;
+select id from t_bytes order by id;
+drop table t_bytes;
+
 drop table t1;
 drop database update_text_coalesce_cast;

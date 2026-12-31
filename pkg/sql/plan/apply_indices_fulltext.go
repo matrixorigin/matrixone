@@ -600,9 +600,8 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 	// WITH INCLUDE columns, peel the WHERE predicates on those INCLUDE columns (and the pk)
 	// out of scanNode.FilterList into the ivfpq-aligned predicate JSON, which the fulltext2 search reader
 	// evaluates against the stored per-doc values inside the WAND walk (bounding the pushed
-	// LIMIT to the filtered set). Reusing buildFilterPredicateJSON keeps this correctness-safe:
-	// it peels only NUMERIC + pk predicates exactly and leaves varchar/others residual (so a
-	// collation-sensitive string filter stays on the existing scan path — no wrong results).
+	// LIMIT to the filtered set). buildFilterPredicateJSON leaves native Unicode comparisons
+	// on the base scan because the index evaluates string predicates byte-wise.
 	// The pushdown and candidate-limit decisions below see only the residual filters, so the
 	// pre-filter second-scan is skipped when no residual filter remains.
 	allFilters := append([]*plan.Expr(nil), scanNode.FilterList...)
@@ -1115,7 +1114,7 @@ type fulltextBoundableJoin struct {
 //	(a) a single MATCH driving a single fulltext2 index (len(filterids)==1, and any
 //	    projection MATCH is the SAME func — i.e. eqmap-equal, no independent extra MATCH);
 //	(b) the index is fulltext2 (not classic) with >=1 include column;
-//	(c) AFTER peeling numeric/pk predicates into the TVF prefilter JSON, scanNode.FilterList
+//	(c) AFTER peeling supported INCLUDE/pk predicates into the TVF prefilter JSON, scanNode.FilterList
 //	    is EMPTY (no residual varchar/complex predicate left on the base scan);
 //	(d) every base-scan column the outer query projects is the pk or an include column
 //	    (no non-covered base column; the only MATCH is the one replaced by score).
@@ -1180,7 +1179,7 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 	}
 	mode := modeLit.GetI64Val()
 
-	// (c) peel numeric/pk predicates into the TVF prefilter; residual MUST be empty. Do the
+	// (c) peel supported INCLUDE/pk predicates into the TVF prefilter; residual MUST be empty. Do the
 	// peel on a COPY of FilterList so a residual miss leaves scanNode untouched (still covered
 	// only when peel consumes ALL non-MATCH filters). Exclude the MATCH filter itself.
 	nonMatchFilters := make([]*plan.Expr, 0, len(scanNode.FilterList))
