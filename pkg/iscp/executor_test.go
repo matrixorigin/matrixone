@@ -18,14 +18,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -372,62 +375,96 @@ func TestMarkIterationPendingIsAtomic(t *testing.T) {
 	require.Equal(t, ISCPJobState_Pending, table.jobs[JobKey{JobName: "job-2", JobID: 2}].state)
 }
 
-func TestTryFlushWatermarkSerializesWithReaders(t *testing.T) {
-	table := NewTableEntry(nil, 1, 2, 3, "db", "table")
-	jobKey := JobKey{JobName: "job", JobID: 1}
-	table.jobs[jobKey] = NewJobEntry(
-		table,
-		jobKey.JobName,
-		&JobSpec{},
-		jobKey.JobID,
-		types.BuildTS(1, 0),
-		ISCPJobState_Pending,
-		0,
-	)
-	table.mu.RLock()
+type synchronousSubmit func(*IterationContext) error
 
-	started := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		close(started)
-		_, _ = table.tryFlushWatermark(context.Background(), nil, time.Hour)
-		close(done)
-	}()
-	<-started
+func (submit synchronousSubmit) Submit(iter *IterationContext) error { return submit(iter) }
+func (synchronousSubmit) Stop()                                      {}
 
-	deadline := time.NewTimer(5 * time.Second)
-	defer deadline.Stop()
-	for {
-		select {
-		case <-done:
-			table.mu.RUnlock()
-			t.Fatal("watermark flush completed while a reader held the table lock")
-		case <-deadline.C:
-			table.mu.RUnlock()
-			t.Fatal("watermark flush did not wait as an exclusive writer")
-		default:
-			if table.mu.TryRLock() {
-				table.mu.RUnlock()
-				runtime.Gosched()
-				continue
-			}
-		}
-		break
+func TestIterationReservationOwnership(t *testing.T) {
+	ctx := t.Context()
+	exec := newIdleFlushExecutor(t, &iscpTxnForTest{})
+	table := NewTableEntry(exec, 1, 2, 3, "db", "table")
+	exec.setTable(table)
+	spec := &JobSpec{
+		ConsumerInfo: ConsumerInfo{ConsumerType: int8(ConsumerType_CNConsumer)},
+		TriggerSpec:  TriggerSpec{JobType: TriggerType_Default},
+	}
+	wm := types.BuildTS(10, 0)
+	replay := func(lsn uint64, state int8) {
+		t.Helper()
+		_, err := table.AddOrUpdateSinker(ctx, "job", spec, &JobStatus{LSN: lsn, Stage: JobStage_Running},
+			1, wm, state, 0)
+		require.NoError(t, err)
+	}
+	replay(5, ISCPJobState_Completed)
+	candidate := func() *IterationContext {
+		t.Helper()
+		iters, _ := table.getCandidate()
+		require.Len(t, iters, 1)
+		require.Equal(t, []uint64{6}, iters[0].lsn)
+		require.Equal(t, wm.Next(), iters[0].fromTS)
+		return iters[0]
+	}
+	check := func(lsn uint64, state int8) {
+		t.Helper()
+		gotLSN, gotState, ok := table.getJobState("job")
+		require.True(t, ok)
+		require.Equal(t, lsn, gotLSN)
+		require.Equal(t, state, gotState)
 	}
 
-	select {
-	case <-done:
-		table.mu.RUnlock()
-		t.Fatal("watermark flush completed before the existing reader released the table lock")
-	default:
-	}
+	// A canceled worker cannot take the submission. The very same range
+	// must still be available without waiting for a logtail update.
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	require.Error(t, table.submitIteration(&worker{ctx: stopped}, candidate()))
+	check(5, ISCPJobState_Completed)
 
-	table.mu.RUnlock()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watermark flush did not complete after the reader released the table lock")
+	// A worker may lose the claim before the scheduler returns from Submit.
+	first := candidate()
+	require.NoError(t, table.submitIteration(synchronousSubmit(func(iter *IterationContext) error {
+		check(6, ISCPJobState_Pending)
+		iter.rollbackPending()
+		return nil
+	}), first))
+	check(5, ISCPJobState_Completed)
+
+	// A delayed cleanup cannot undo another reservation at the same LSN.
+	second := candidate()
+	require.NoError(t, table.markIterationPending(second))
+	first.rollbackPending()
+	check(6, ISCPJobState_Pending)
+
+	// Replay supersedes the reservation before maintenance advances the LSN.
+	replay(6, ISCPJobState_Running)
+	second.rollbackPending()
+	check(6, ISCPJobState_Running)
+	replay(6, ISCPJobState_Completed)
+	job := table.jobs[JobKey{JobName: "job", JobID: 1}]
+	require.NoError(t, job.UpdateWatermark(wm.Next(), types.BuildTS(20, 0), 0))
+	require.Nil(t, job.reservation)
+	ExecWithResult = func(context.Context, string, string, client.TxnOperator, ...executor.StatementOption) (executor.Result, error) {
+		return executor.Result{AffectedRows: 1}, nil
 	}
+	require.NoError(t, exec.FlushWatermarkForAllTables(0))
+	second.rollbackPending()
+	check(7, ISCPJobState_Pending)
+	wm = types.BuildTS(20, 0)
+	replay(7, ISCPJobState_Completed)
+	second.rollbackPending()
+	check(7, ISCPJobState_Completed)
+}
+
+func TestIdleWatermarkFlushUsesIndexThreshold(t *testing.T) {
+	exec := newRuntimeTestExecutor()
+	job := newWatermarkFlushTestJob(exec, 3, "index_idx")
+	table := job.tableInfo
+	job.watermark = types.BuildTS(1+exec.option.IndexFlushWatermarkInterval.Nanoseconds(), 0)
+	require.Len(t, table.idleWatermarkFlushes(time.Hour), 1)
+	job.isIndexJob = false
+	require.Empty(t, table.idleWatermarkFlushes(time.Hour))
+	job.dropAt = 1
+	require.Empty(t, table.idleWatermarkFlushes(0))
 }
 
 func TestUpdateWatermarkDiscontinuityFencesWithoutAdvancing(t *testing.T) {
@@ -749,115 +786,6 @@ func TestFlushPermanentErrorMessagePopulatesDefaultStatus(t *testing.T) {
 	require.NotNil(t, statuses[0])
 }
 
-func TestTryFlushWatermarkPreservesRunningStage(t *testing.T) {
-	oldExecWithResult := ExecWithResult
-	t.Cleanup(func() { ExecWithResult = oldExecWithResult })
-
-	table := NewTableEntry(&ISCPTaskExecutor{}, 1, 2, 3, "db", "table")
-	job := NewJobEntryWithStatus(
-		table,
-		"index_idx",
-		&JobSpec{},
-		&JobStatus{LSN: 5, Stage: JobStage_Running},
-		1,
-		types.BuildTS(1, 0),
-		ISCPJobState_Completed,
-		0,
-	)
-	job.watermark = types.BuildTS(2, 0)
-	table.jobs[JobKey{JobName: job.jobName, JobID: job.jobID}] = job
-
-	var updateSQL string
-	ExecWithResult = func(_ context.Context, sql string, _ string, _ client.TxnOperator, options ...executor.StatementOption) (executor.Result, error) {
-		require.Len(t, options, 1)
-		require.Equal(t, lock.WaitPolicy_FastFail, options[0].WaitPolicy())
-		updateSQL = sql
-		return executor.Result{AffectedRows: 1}, nil
-	}
-
-	flushed, err := job.tryFlushWatermark(context.Background(), nil, 0)
-	require.NoError(t, err)
-	require.True(t, flushed)
-	require.Contains(t, updateSQL, "job_status = JSON_SET(job_status, '$.LSN', 6, '$.Stage'")
-	require.Contains(t, updateSQL, "AS SIGNED), 1)")
-	require.Contains(t, updateSQL, ") WHERE account_id")
-	require.Equal(t, ISCPJobState_Pending, job.state)
-	require.True(t, job.persistedWatermark.EQ(&job.watermark))
-}
-
-func TestTryFlushWatermarkRejectsLostCAS(t *testing.T) {
-	oldExecWithResult := ExecWithResult
-	t.Cleanup(func() { ExecWithResult = oldExecWithResult })
-
-	table := NewTableEntry(&ISCPTaskExecutor{}, 1, 2, 3, "db", "table")
-	job := NewJobEntryWithStatus(
-		table,
-		"index_idx",
-		&JobSpec{},
-		&JobStatus{LSN: 5, Stage: JobStage_Running},
-		1,
-		types.BuildTS(1, 0),
-		ISCPJobState_Completed,
-		0,
-	)
-	job.watermark = types.BuildTS(2, 0)
-	persistedBefore := job.persistedWatermark
-
-	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
-		return executor.Result{AffectedRows: 0}, nil
-	}
-
-	flushed, err := job.tryFlushWatermark(context.Background(), nil, 0)
-	require.Error(t, err)
-	require.ErrorIs(t, err, errISCPStatusCASLost)
-	require.True(t, flushed)
-	require.Equal(t, ISCPJobState_Completed, job.state)
-	require.True(t, job.persistedWatermark.EQ(&persistedBefore))
-}
-
-func TestRollbackWatermarkFlushRestoresRetryableState(t *testing.T) {
-	oldExecWithResult := ExecWithResult
-	t.Cleanup(func() { ExecWithResult = oldExecWithResult })
-
-	table := NewTableEntry(&ISCPTaskExecutor{}, 1, 2, 3, "db", "table")
-	jobKey := JobKey{JobName: "index_idx", JobID: 1}
-	job := NewJobEntryWithStatus(
-		table,
-		jobKey.JobName,
-		&JobSpec{},
-		&JobStatus{LSN: 5, Stage: JobStage_Running},
-		jobKey.JobID,
-		types.BuildTS(1, 0),
-		ISCPJobState_Completed,
-		0,
-	)
-	job.watermark = types.BuildTS(2, 0)
-	table.jobs[jobKey] = job
-
-	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
-		return executor.Result{AffectedRows: 1}, nil
-	}
-	reservations, err := table.tryFlushWatermark(context.Background(), nil, 0)
-	require.NoError(t, err)
-	require.Len(t, reservations, 1)
-	require.Equal(t, ISCPJobState_Pending, job.state)
-	require.True(t, job.persistedWatermark.EQ(&job.watermark))
-
-	table.rollbackWatermarkFlushes(reservations)
-
-	require.Equal(t, ISCPJobState_Completed, job.state)
-	expectedPersisted := types.BuildTS(1, 0)
-	require.True(t, job.persistedWatermark.EQ(&expectedPersisted))
-
-	// A delayed transaction error must not undo a newer catalog replay.
-	job.currentLSN = 6
-	job.persistedWatermark = types.BuildTS(3, 0)
-	table.rollbackWatermarkFlushes(reservations)
-	require.Equal(t, uint64(6), job.currentLSN)
-	expectedPersisted = types.BuildTS(3, 0)
-	require.True(t, job.persistedWatermark.EQ(&expectedPersisted))
-}
-
 func newWatermarkFlushTestJob(
 	exec *ISCPTaskExecutor,
 	tableID uint64,
@@ -880,102 +808,243 @@ func newWatermarkFlushTestJob(
 	return job
 }
 
-func TestFlushWatermarkForAllTablesRollsBackLocalStateOnCommitError(t *testing.T) {
-	oldExecWithResult := ExecWithResult
-	t.Cleanup(func() { ExecWithResult = oldExecWithResult })
-
-	exec := &ISCPTaskExecutor{ctx: context.Background(), tables: newISCPTableTree()}
-	job := newWatermarkFlushTestJob(exec, 3, "index_idx")
-	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
-		return executor.Result{AffectedRows: 1}, nil
+func newIdleFlushExecutor(t *testing.T, txns ...client.TxnOperator) *ISCPTaskExecutor {
+	t.Helper()
+	oldExec := ExecWithResult
+	t.Cleanup(func() { ExecWithResult = oldExec })
+	ctrl := gomock.NewController(t)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	txnClient := mock_frontend.NewMockTxnClient(ctrl)
+	eng.EXPECT().LatestLogtailAppliedTime().Return(timestamp.Timestamp{}).Times(len(txns))
+	for _, txn := range txns {
+		txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(txn, nil)
+		eng.EXPECT().New(gomock.Any(), txn).Return(nil)
 	}
+	return &ISCPTaskExecutor{ctx: t.Context(), tables: newISCPTableTree(), txnEngine: eng, cnTxnClient: txnClient}
+}
+
+func TestIdleWatermarkFlushIsolatesFailures(t *testing.T) {
+	conflict := moerr.NewLockConflictNoCtx()
+	cleanupErr := errors.New("rollback failed")
 	commitErr := errors.New("commit failed")
-	txn := &iscpTxnForTest{commitErr: commitErr}
-
-	err := exec.flushWatermarkForAllTablesWithTxn(0, txn)
-
-	require.ErrorIs(t, err, commitErr)
-	require.True(t, txn.committed)
-	require.False(t, txn.rolledBack)
-	require.Equal(t, ISCPJobState_Completed, job.state)
-	expected := types.BuildTS(1, 0)
-	require.True(t, job.persistedWatermark.EQ(&expected))
-}
-
-func TestFlushWatermarkForAllTablesCommitsLocalState(t *testing.T) {
-	oldExecWithResult := ExecWithResult
-	t.Cleanup(func() { ExecWithResult = oldExecWithResult })
-
-	exec := &ISCPTaskExecutor{ctx: context.Background(), tables: newISCPTableTree()}
-	job := newWatermarkFlushTestJob(exec, 3, "index_idx")
-	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
-		return executor.Result{AffectedRows: 1}, nil
-	}
-	txn := &iscpTxnForTest{}
-
-	err := exec.flushWatermarkForAllTablesWithTxn(0, txn)
-
-	require.NoError(t, err)
-	require.True(t, txn.committed)
-	require.False(t, txn.rolledBack)
-	require.Equal(t, ISCPJobState_Pending, job.state)
-	expected := types.BuildTS(2, 0)
-	require.True(t, job.persistedWatermark.EQ(&expected))
-}
-
-func TestFlushWatermarkForAllTablesRollsBackPartialTransaction(t *testing.T) {
 	for _, tc := range []struct {
-		name                      string
-		operationErr, rollbackErr error
+		name                                 string
+		statementErr, rollbackErr, commitErr error
 	}{
-		{"statement failure", errors.New("second update failed"), nil},
-		{"lock contention", moerr.NewLockConflictNoCtx(), nil},
-		{"cleanup failure", moerr.NewLockConflictNoCtx(), errors.New("rollback failed")},
+		{"statement failure", errors.New("second update failed"), nil, nil},
+		{"lock contention", conflict, nil, nil},
+		{"cleanup failure", conflict, cleanupErr, nil},
+		{"commit failure", nil, nil, commitErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			oldExecWithResult := ExecWithResult
-			t.Cleanup(func() { ExecWithResult = oldExecWithResult })
-			exec := &ISCPTaskExecutor{ctx: context.Background(), tables: newISCPTableTree()}
-			first := newWatermarkFlushTestJob(exec, 3, "first")
-			second := newWatermarkFlushTestJob(exec, 4, "second")
-			calls := 0
-			ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator, options ...executor.StatementOption) (executor.Result, error) {
-				require.Len(t, options, 1)
-				require.Equal(t, lock.WaitPolicy_FastFail, options[0].WaitPolicy())
-				calls++
-				if calls == 2 {
-					return executor.Result{}, tc.operationErr
+			first, last, retry := &iscpTxnForTest{}, &iscpTxnForTest{}, &iscpTxnForTest{}
+			bad := &iscpTxnForTest{rollbackErr: tc.rollbackErr, commitErr: tc.commitErr}
+			exec := newIdleFlushExecutor(t, first, bad, last, retry)
+			jobs := []*JobEntry{
+				newWatermarkFlushTestJob(exec, 3, "first"),
+				newWatermarkFlushTestJob(exec, 4, "second"),
+				newWatermarkFlushTestJob(exec, 5, "third"),
+			}
+			ExecWithResult = func(_ context.Context, sql, _ string, txn client.TxnOperator, opts ...executor.StatementOption) (executor.Result, error) {
+				require.Len(t, opts, 1)
+				require.Equal(t, lock.WaitPolicy_FastFail, opts[0].WaitPolicy())
+				if txn == bad || txn == retry {
+					require.Contains(t, sql, "job_name = 'second'")
+					require.True(t, first.committed)
+					require.Equal(t, jobs[0].watermark, jobs[0].persistedWatermark)
+				}
+				if txn == bad && tc.statementErr != nil {
+					return executor.Result{}, tc.statementErr
 				}
 				return executor.Result{AffectedRows: 1}, nil
 			}
-			txn := &iscpTxnForTest{rollbackErr: tc.rollbackErr}
-			err := exec.flushWatermarkForAllTablesWithTxn(0, txn)
-			require.ErrorIs(t, err, tc.operationErr)
-			if tc.rollbackErr != nil {
-				require.ErrorIs(t, err, tc.rollbackErr)
+			err := exec.FlushWatermarkForAllTables(0)
+			for _, cause := range []error{tc.statementErr, tc.rollbackErr, tc.commitErr} {
+				if cause != nil {
+					require.ErrorIs(t, err, cause)
+				}
 			}
-			require.Equal(t, 2, calls)
-			require.False(t, txn.committed)
-			require.True(t, txn.rolledBack)
-			for _, job := range []*JobEntry{first, second} {
-				require.Equal(t, ISCPJobState_Completed, job.state)
-				expected := types.BuildTS(1, 0)
-				require.True(t, job.persistedWatermark.EQ(&expected))
-				require.Equal(t, uint64(5), job.currentLSN)
-			}
-			if tc.rollbackErr != nil {
-				return
-			}
-			// The next existing periodic flush retries both rows, not just the failed suffix.
-			next := &iscpTxnForTest{}
-			require.NoError(t, exec.flushWatermarkForAllTablesWithTxn(0, next))
-			require.Equal(t, 4, calls)
-			require.True(t, next.committed)
-			require.False(t, next.rolledBack)
-			for _, job := range []*JobEntry{first, second} {
+			require.Equal(t, tc.statementErr != nil, bad.rolledBack)
+			require.Equal(t, tc.commitErr != nil, bad.committed)
+			require.True(t, last.committed)
+			require.Equal(t, ISCPJobState_Completed, jobs[1].state)
+			require.Equal(t, types.BuildTS(1, 0), jobs[1].persistedWatermark)
+			require.Equal(t, uint64(5), jobs[1].currentLSN)
+			require.NoError(t, exec.FlushWatermarkForAllTables(0))
+			require.True(t, retry.committed)
+			for _, job := range jobs {
 				require.Equal(t, ISCPJobState_Pending, job.state)
-				require.True(t, job.persistedWatermark.EQ(&job.watermark))
+				require.Equal(t, job.watermark, job.persistedWatermark)
+				require.Equal(t, uint64(6), job.currentLSN)
 			}
+		})
+	}
+}
+
+func TestIdleWatermarkFlushDefersStaleJobUntilRefresh(t *testing.T) {
+	stale, healthy, retry := &iscpTxnForTest{}, &iscpTxnForTest{}, &iscpTxnForTest{}
+	exec := newIdleFlushExecutor(t, stale, healthy, retry)
+	job := newWatermarkFlushTestJob(exec, 3, "stale")
+	job.jobSpec.JobType = TriggerType_Default
+	other := newWatermarkFlushTestJob(exec, 4, "healthy")
+	ExecWithResult = func(_ context.Context, sql, _ string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+		switch txn {
+		case stale:
+			return executor.Result{}, nil
+		case retry:
+			require.Contains(t, sql, "job_name = 'stale'")
+			require.Contains(t, sql, "JSON_EXTRACT(job_status, '$.LSN') = '6'")
+		}
+		return executor.Result{AffectedRows: 1}, nil
+	}
+	require.NoError(t, exec.FlushWatermarkForAllTables(0))
+	require.True(t, stale.committed)
+	require.Equal(t, other.watermark, other.persistedWatermark)
+	require.Equal(t, ISCPJobState_Completed, job.state)
+	require.Equal(t, types.BuildTS(1, 0), job.persistedWatermark)
+	require.Equal(t, uint64(5), job.currentLSN)
+	refresh := func(lsn uint64) {
+		t.Helper()
+		_, err := job.tableInfo.AddOrUpdateSinker(t.Context(), job.jobName, &JobSpec{}, &JobStatus{LSN: lsn}, 1,
+			types.BuildTS(1, 0), ISCPJobState_Completed, 0)
+		require.NoError(t, err)
+	}
+	// A failed admission restores the same catalog version. It must not
+	// make that version eligible for a second idle write.
+	iters, _ := job.tableInfo.getCandidate()
+	require.Len(t, iters, 1)
+	require.NoError(t, job.tableInfo.markIterationPending(iters[0]))
+	iters[0].rollbackPending()
+	require.Equal(t, uint64(5), job.currentLSN)
+	require.Empty(t, job.tableInfo.idleWatermarkFlushes(0))
+	refresh(4)
+	require.NoError(t, exec.FlushWatermarkForAllTables(0))
+	require.False(t, retry.committed)
+	refresh(6)
+	require.NoError(t, exec.FlushWatermarkForAllTables(0))
+	require.True(t, retry.committed)
+	require.Equal(t, uint64(7), job.currentLSN)
+	require.Equal(t, job.watermark, job.persistedWatermark)
+}
+
+func TestIdleWatermarkPublishesOnlyToCurrentJobAfterCommit(t *testing.T) {
+	for _, mode := range []string{"success", "replaced", "rebuilt", "retired", "replayed", "running", "fenced"} {
+		t.Run(mode, func(t *testing.T) {
+			txn := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+			exec := newIdleFlushExecutor(t, txn)
+			job := newWatermarkFlushTestJob(exec, 3, "index_idx")
+			table := job.tableInfo
+			key := JobKey{JobName: job.jobName, JobID: job.jobID}
+			ExecWithResult = func(_ context.Context, sql, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+				require.True(t, table.mu.TryLock(), "SQL must run outside the table lock")
+				table.mu.Unlock()
+				require.Contains(t, sql, "job_status = JSON_SET(job_status, '$.LSN', 6)")
+				return executor.Result{AffectedRows: 1}, nil
+			}
+			txn.EXPECT().Commit(gomock.Any()).DoAndReturn(func(context.Context) error {
+				require.True(t, table.mu.TryLock(), "commit must run outside the table lock")
+				defer table.mu.Unlock()
+				require.Equal(t, ISCPJobState_Completed, job.state)
+				require.Equal(t, uint64(5), job.currentLSN)
+				require.Equal(t, types.BuildTS(1, 0), job.persistedWatermark)
+				switch mode {
+				case "success":
+					job.watermark = types.BuildTS(3, 0)
+				case "replaced":
+					replacement := *job
+					table.jobs[key] = &replacement
+				case "rebuilt":
+					newWatermarkFlushTestJob(exec, 3, "index_idx")
+				case "retired":
+					job.dropAt = 1
+				case "replayed":
+					job.currentLSN = 7
+					job.persistedWatermark = types.BuildTS(3, 0)
+				case "running":
+					job.state = ISCPJobState_Running
+				case "fenced":
+					exec.InstallJobFence(NewJobRuntimeKey(1, 3, job.jobName, 1), time.Minute)
+				}
+				return nil
+			})
+			require.NoError(t, exec.FlushWatermarkForAllTables(0))
+			switch mode {
+			case "success":
+				require.Equal(t, types.BuildTS(2, 0), job.persistedWatermark)
+				require.Equal(t, types.BuildTS(3, 0), job.watermark)
+				require.Equal(t, ISCPJobState_Pending, job.state)
+				require.Equal(t, uint64(6), job.currentLSN)
+				_, err := table.AddOrUpdateSinker(t.Context(), job.jobName, &JobSpec{}, &JobStatus{LSN: 6}, 1, types.BuildTS(2, 0), ISCPJobState_Completed, 0)
+				require.NoError(t, err)
+				require.Equal(t, ISCPJobState_Completed, job.state)
+			case "replayed":
+				require.Equal(t, uint64(7), job.currentLSN)
+				require.Equal(t, types.BuildTS(3, 0), job.persistedWatermark)
+			default:
+				for _, entry := range []*JobEntry{job, table.jobs[key]} {
+					require.Equal(t, uint64(5), entry.currentLSN)
+					require.Equal(t, types.BuildTS(1, 0), entry.persistedWatermark)
+					require.NotEqual(t, ISCPJobState_Pending, entry.state)
+				}
+			}
+		})
+	}
+}
+
+func TestIdleWatermarkRechecksAdmissionOnSameTable(t *testing.T) {
+	for _, mode := range []string{"fenced", "retired", "canceled", "unexpected rows"} {
+		t.Run(mode, func(t *testing.T) {
+			first, second := &iscpTxnForTest{}, &iscpTxnForTest{}
+			txns := []client.TxnOperator{first}
+			if mode == "unexpected rows" {
+				txns = append(txns, second)
+			}
+			exec := newIdleFlushExecutor(t, txns...)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			exec.ctx = ctx
+			a := newWatermarkFlushTestJob(exec, 3, "a")
+			table := a.tableInfo
+			b := *a
+			b.jobName = "b"
+			table.jobs[JobKey{JobName: "b", JobID: 1}] = &b
+			ExecWithResult = func(_ context.Context, sql, _ string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+				other := a
+				if strings.Contains(sql, "job_name = 'a'") {
+					other = &b
+				}
+				switch mode {
+				case "fenced":
+					exec.InstallJobFence(NewJobRuntimeKey(1, 3, other.jobName, 1), time.Minute)
+				case "retired":
+					other.dropAt = 1
+				case "canceled":
+					cancel()
+				case "unexpected rows":
+					if txn == first {
+						return executor.Result{AffectedRows: 2}, nil
+					}
+				}
+				return executor.Result{AffectedRows: 1}, nil
+			}
+			err := exec.FlushWatermarkForAllTables(0)
+			switch mode {
+			case "canceled":
+				require.ErrorIs(t, err, context.Canceled)
+				require.True(t, first.rolledBack)
+				require.NoError(t, first.rollbackErrAtCall)
+				require.Equal(t, uint64(5), a.currentLSN)
+				require.Equal(t, uint64(5), b.currentLSN)
+				return
+			case "unexpected rows":
+				require.ErrorIs(t, err, errISCPStatusCASLost)
+				require.True(t, first.rolledBack)
+				require.True(t, second.committed)
+			default:
+				require.NoError(t, err)
+				require.True(t, first.committed)
+			}
+			require.ElementsMatch(t, []uint64{5, 6}, []uint64{a.currentLSN, b.currentLSN})
 		})
 	}
 }

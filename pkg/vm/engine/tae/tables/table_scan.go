@@ -362,8 +362,11 @@ func ScanSysTableByKey(
 				// Read the other columns only if the key is there.
 				sorted := schema.ColDefs[keyIdx].IsSortKey() && obj.IsSorted()
 				var err error
-				if from, to, err = rowsWithKey(scanCtx, entry, readTxn, schema, keyIdx, &blkid, key, sorted); err != nil {
-					return err
+				var found bool
+				if from, to, found = inMemoryRowsWithKey(obj, readTxn, schema.ColDefs[keyIdx], key); !found {
+					if from, to, err = rowsWithKey(scanCtx, entry, readTxn, schema, keyIdx, &blkid, key, sorted); err != nil {
+						return err
+					}
 				}
 				if from == to {
 					continue
@@ -482,6 +485,21 @@ func blocksByKey(ctx context.Context, obj *catalog.ObjectEntry, col *catalog.Col
 	return func(block int) bool {
 		return mayHave(data.GetBlockMeta(uint32(block)).MustGetColumn(col.SeqNum).ZoneMap())
 	}, nil
+}
+
+// inMemoryRowsWithKey is rowsWithKey for objects in memory that have an index on
+// the column. It returns false for others.
+func inMemoryRowsWithKey(obj *catalog.ObjectEntry, txn txnif.TxnReader, col *catalog.ColDef, key []byte) (from, to int, ok bool) {
+	object, ok := obj.GetObjectData().(*aobject)
+	if !ok {
+		return 0, 0, false
+	}
+	node := object.PinNode()
+	defer node.Unref()
+	if node.IsPersisted() {
+		return 0, 0, false
+	}
+	return node.MustMNode().rowsWithKey(txn, col, key)
 }
 
 // rowsWithKey returns a range that has all rows of the block with the key. It is
