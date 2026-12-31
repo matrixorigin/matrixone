@@ -1064,21 +1064,39 @@ func TestWatermarkUpdater_ForceFlushRetryIntegration(t *testing.T) {
 }
 
 func TestReaderCleanupPreservesCheckpointForPauseRetry(t *testing.T) {
-	ctx := context.Background()
-	store := &retryableMockExecutor{failRemaining: 1}
-	updater := NewCDCWatermarkUpdater(t.Name(), store, WithCronJobInterval(time.Hour))
-	require.NoError(t, updater.Start(ctx))
-	defer updater.Stop()
-	key := WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "ev"}
-	ts := types.BuildTS(200, 1)
-	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &key, &ts))
-	require.Error(t, updater.RemoveCachedWM(ctx, &key, WatermarkCleanupAll))
-	require.NoError(t, updater.ForceFlush(ctx))
-	_, err := updater.GetFromCache(ctx, &key)
-	require.ErrorIs(t, err, ErrNoWatermarkFound)
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	require.Contains(t, store.lastSQL, ts.ToString())
+	for _, cancelReader := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled=%t", cancelReader), func(t *testing.T) {
+			ctx := t.Context()
+			store := &retryableMockExecutor{}
+			updater := NewCDCWatermarkUpdater(t.Name(), store, WithCronJobInterval(time.Hour))
+			require.NoError(t, updater.Start(ctx))
+			defer updater.Stop()
+			key := WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "ev"}
+			from, to := types.BuildTS(100, 1), types.BuildTS(200, 1)
+			require.NoError(t, updater.UpdateWatermarkOnly(ctx, &key, &from))
+			require.NoError(t, updater.ForceFlush(ctx))
+			require.NoError(t, updater.UpdateWatermarkOnly(ctx, &key, &to))
+			readerCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if cancelReader {
+				cancel()
+			} else {
+				store.mu.Lock()
+				store.failRemaining = 1
+				store.mu.Unlock()
+			}
+			require.Error(t, updater.RemoveCachedWM(readerCtx, &key, WatermarkCleanupAll))
+			// Discovery can inspect the old checkpoint without admitting a reader.
+			_, err := updater.GetOrAddCommitted(ctx, &key, &from)
+			require.NoError(t, err)
+			require.NoError(t, updater.ForceFlush(ctx))
+			_, err = updater.GetFromCache(ctx, &key)
+			require.ErrorIs(t, err, ErrNoWatermarkFound)
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			require.Contains(t, store.lastSQL, to.ToString())
+		})
+	}
 }
 
 func TestFlushPausedTaskChecksSkippedTable(t *testing.T) {

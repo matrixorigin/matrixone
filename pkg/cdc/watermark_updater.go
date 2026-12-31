@@ -560,47 +560,7 @@ func (u *CDCWatermarkUpdater) onJobs(jobs ...any) {
 			}
 			u.committingErrMsgBuffer = append(u.committingErrMsgBuffer, job)
 		case JT_CDC_RemoveCachedWM:
-			u.Lock()
-			if active := u.activeWatermarkFence[*job.Key]; active != nil && job.OwnerFence != nil && active != job.OwnerFence {
-				u.Unlock()
-				job.DoneWithErr(nil)
-				continue
-			}
-			// A failed or circuit-skipped flush can leave this stream's
-			// checkpoint pending. Keep it available to the final pause barrier.
-			_, buffered := u.cacheUncommitted[*job.Key]
-			_, committing := u.cacheCommitting[*job.Key]
-			if buffered || committing {
-				u.pendingCleanup[*job.Key] = job.CleanupMode
-				u.Unlock()
-				job.DoneWithErr(moerr.NewInternalErrorf(job.ctx, "CDC checkpoint pending for %s", job.Key))
-				continue
-			}
-			keepDiagnostic := job.CleanupMode == WatermarkCleanupKeepDiagnostic
-			var inCommitted bool
-			if keepDiagnostic {
-				inCommitted = u.retireWatermarkProgressLocked(*job.Key)
-			} else {
-				inCommitted = u.removeWatermarkStateLocked(*job.Key)
-			}
-			u.Unlock()
-
-			if keepDiagnostic {
-				u.removeWatermarkProgressMetrics(*job.Key)
-			} else {
-				u.removeWatermarkMetrics(*job.Key)
-			}
-
-			job.DoneWithErr(nil)
-
-			fields := []zap.Field{
-				zap.String("key", job.Key.String()),
-			}
-			if inCommitted {
-				logutil.Info("cdc.watermark.remove_cached_success", fields...)
-			} else {
-				logutil.Info("cdc.watermark.remove_cached_skip", fields...)
-			}
+			job.DoneWithErr(u.retireReaderWatermark(job, false))
 		default:
 			logutil.Fatal("unknown job type", zap.Int("job-type", int(job.Type())))
 		}
@@ -2475,33 +2435,28 @@ func (u *CDCWatermarkUpdater) RemoveCachedWM(
 	key *WatermarkKey,
 	mode WatermarkCleanupMode,
 ) (err error) {
-	if err = u.ForceFlush(ctx); err != nil {
-		logutil.Warn(
-			"cdc.watermark.remove.force_flush_failed",
-			zap.String("key", key.String()),
-			zap.Error(err),
-		)
-		// Continue even if flush fails
+	// The flush is already a queue barrier. Register retirement locally even
+	// if cancellation prevents the reader from admitting a queue job.
+	err = u.ForceFlush(ctx)
+	if err != nil {
+		logutil.Warn("cdc.watermark.remove.force_flush_failed", zap.String("key", key.String()), zap.Error(err))
 	}
-	job := NewRemoveCachedWMJob(ctx, key, mode)
-	if err = u.enqueue(ctx, job); err != nil {
-		if errors.Is(err, sm.ErrClose) {
-			u.removeCachedWMSynchronously(job)
-			return nil
-		}
-		job.DoneWithErr(err)
-		return err
-	}
-	err = job.WaitDoneContext(ctx).Err
-	return
+	return u.retireReaderWatermark(NewRemoveCachedWMJob(ctx, key, mode), errors.Is(err, sm.ErrClose))
 }
 
-func (u *CDCWatermarkUpdater) removeCachedWMSynchronously(job *UpdaterJob) {
+func (u *CDCWatermarkUpdater) retireReaderWatermark(job *UpdaterJob, stopped bool) error {
 	key := job.Key
 	u.Lock()
 	if active := u.activeWatermarkFence[*key]; active != nil && job.OwnerFence != nil && active != job.OwnerFence {
 		u.Unlock()
-		return
+		return nil
+	}
+	_, buffered := u.cacheUncommitted[*key]
+	_, committing := u.cacheCommitting[*key]
+	if !stopped && (buffered || committing) {
+		u.pendingCleanup[*key] = job.CleanupMode
+		u.Unlock()
+		return moerr.NewInternalErrorf(job.ctx, "CDC checkpoint pending for %s", key)
 	}
 	keepDiagnostic := job.CleanupMode == WatermarkCleanupKeepDiagnostic
 	var inCommitted bool
@@ -2518,19 +2473,20 @@ func (u *CDCWatermarkUpdater) removeCachedWMSynchronously(job *UpdaterJob) {
 		u.removeWatermarkMetrics(*key)
 	}
 
-	if !u.shouldLogFallback(key) {
-		return
+	if stopped && !u.shouldLogFallback(key) {
+		return nil
 	}
 
 	fields := []zap.Field{
 		zap.String("key", key.String()),
-		zap.Bool("fallback", true),
+		zap.Bool("fallback", stopped),
 	}
 	if inCommitted {
 		logutil.Info("cdc.watermark.remove_cached_success", fields...)
 	} else {
 		logutil.Info("cdc.watermark.remove_cached_skip", fields...)
 	}
+	return nil
 }
 
 func collectTaskWatermarkKeys[V any](
@@ -2865,10 +2821,9 @@ func (u *CDCWatermarkUpdater) GetOrAddCommitted(
 	if _, deleted := u.deletedTasks.Load(key.TaskId); deleted {
 		return types.TS{}, nil
 	}
-	u.Lock()
-	delete(u.pendingCleanup, *key)
+	u.RLock()
 	persisted, ok := u.cacheCommitted[*key]
-	u.Unlock()
+	u.RUnlock()
 	if ok {
 		if persisted.GE(watermark) {
 			ret = persisted
