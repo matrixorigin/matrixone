@@ -17,6 +17,7 @@ package fulltext2
 import (
 	"cmp"
 	"fmt"
+	"hash/maphash"
 	"iter"
 	"math"
 	"slices"
@@ -42,6 +43,7 @@ import (
 //     recency d kills older copies and any base copy at the same positive recency.
 //     Dead copies never appear in results or contribute to a phrase's document frequency.
 type Index struct {
+	trace    *queryTrace
 	segments []*Segment
 
 	globalN         int64
@@ -87,10 +89,51 @@ func NewIndex(segments []*Segment, deletes map[any]int64) *Index {
 	return idx
 }
 
+// uniquePKs proves that no ord can shadow another. Store only fingerprints
+// at half occupancy, not the PK, recency and location of every document.
+// An unreadable PK, a duplicate or even a hash collision falls back to resolve.
+func (s *Segment) uniquePKs() bool {
+	if s.N != int64(len(s.docLen)) || s.N > math.MaxInt/2 {
+		return false
+	}
+	seed := maphash.MakeSeed()
+	slots := make([]uint64, 2*s.numDocs())
+	for ord := range s.N {
+		key, ok := s.pkKey(ord)
+		if !ok {
+			return false
+		}
+		h := maphash.String(seed, key)
+		if h == 0 {
+			return false // reserved for an empty slot
+		}
+		i := int(h % uint64(len(slots)))
+		for slots[i] != 0 {
+			if slots[i] == h {
+				return false
+			}
+			i++
+			if i == len(slots) {
+				i = 0
+			}
+		}
+		slots[i] = h
+	}
+	return true
+}
+
 // resolve computes the live copy of each pk (highest Recency, not delete-shadowed),
 // then the global doc count + average document length; each segment's AvgDocLen is
 // set to the global value (§4) so BM25 length-normalizes consistently.
 func (idx *Index) resolve(deleteSet map[any]int64) {
+	if len(idx.segments) == 1 && len(deleteSet) == 0 && idx.segments[0].uniquePKs() {
+		seg := idx.segments[0]
+		idx.liveOrd = []docBitset{nil}
+		idx.globalN = seg.N
+		idx.globalAvgDocLen = meanDocLen(seg.docLen)
+		seg.AvgDocLen = idx.globalAvgDocLen
+		return
+	}
 	type best struct {
 		rec int64
 		loc docLoc
@@ -253,6 +296,7 @@ func (idx *Index) liveTermDFUntil(si int, p *termPostings, stop func() bool) (in
 // phrase's document frequency is the number of LIVE documents that match (dead
 // and delete-shadowed copies are excluded), so idf is exact.
 func (idx *Index) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) []Result {
+	idx.trace.path("phrase", "")
 	if k <= 0 || idx.globalN == 0 || len(slots) == 0 {
 		return nil
 	}
@@ -781,11 +825,13 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	}
 	c, singlePhrase := singleTopKPhrase(q)
 	if singlePhrase && c.canDeferPhraseIDF() {
+		idx.trace.path("phrase", "")
 		top := idx.collectPhraseTopK(c.phrase, algo, k, filter)
 		return top.booleanResults(idx.segments, idx.globalN, c.weight), nil
 	}
 	prefixesFit := idx.admitsPrefixCursors(q)
 	if prefixesFit && pureSinglePrefixMust(q) {
+		idx.trace.path("prefix_must", "")
 		return idx.searchSinglePrefixMust(q, algo, k, filter), nil
 	}
 	gs := idx.newGlobalStats()
@@ -798,9 +844,24 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	}
 	_, conjunctive := conjunctiveTerms(q)
 	if prefixesFit && !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) && positionalPrefixesFit(q, idx.segments, nil) {
+		idx.trace.path("daat", "")
 		return idx.searchBooleanDAAT(q, algo, k, filter, gs), nil
 	}
 
+	if idx.trace != nil {
+		switch {
+		case singlePhrase:
+			idx.trace.path("phrase", "")
+		case conjunctive:
+			idx.trace.path("conjunction", "")
+		case disjunctive:
+			idx.trace.path("wand", "")
+		case !prefixesFit:
+			idx.trace.path("dense", "prefix_budget")
+		default:
+			idx.trace.path("dense", "daat_ineligible")
+		}
+	}
 	nseg := len(idx.segments)
 	// Segments are searched on threadsSearch workers. Each worker collects into its own
 	// heap of k candidates keyed by (segment, ordinal) across every segment it claims,
@@ -1087,6 +1148,7 @@ func (idx *Index) streamBoolean(q BoolQuery, algo ScoreAlgo, filter *prefilter, 
 	}
 	gs := idx.newGlobalStats()
 	if isDAATBoolean(q) && idx.admitsPrefixCursors(q) && positionalPrefixesFit(q, idx.segments, idx.streamDone) {
+		idx.trace.path("stream_daat", "")
 		workers := gs.streamDAATWorkers(q)
 		return idx.streamSegments(sink, workers, func(s *streamSink, si int) {
 			seg := idx.segments[si]
@@ -1106,6 +1168,7 @@ func (idx *Index) streamBoolean(q BoolQuery, algo ScoreAlgo, filter *prefilter, 
 	}
 	// Unadmitted prefixes, groups and score adjustments use the dense evaluator.
 	// Its scratch is O(segment N), so keep that path serial.
+	idx.trace.path("stream_dense", "daat_ineligible")
 	for si, seg := range idx.segments {
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
 		err := seg.evalBoolean(q, algo, allow, gs, func(ord int, score float32) {

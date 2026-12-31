@@ -290,6 +290,8 @@ type Builder struct {
 	id       string
 	pkType   int32
 	ordMap   map[any]int64 // normalized pk -> ord
+	lastKey  any           // stable normalized key, never the caller's mutable []byte
+	lastOrd  int64
 	docs     []TokenizedDoc
 	postings int64 // total term occurrences Add'd (one Add == one posting)
 	// dataBytes is the retained variable-width payload heap: the copied varlena pk bytes plus
@@ -335,14 +337,27 @@ func NewBuilder(id string, pkType int32, opts ...BuildOpt) *Builder {
 // docOrd returns the dense ord for a pk, assigning one on first sight (mirrors
 // wand.Builder.docOrd).
 func (b *Builder) docOrd(pk any) int64 {
-	key := builderKey(pk)
-	if o, ok := b.ordMap[key]; ok {
-		return o
+	// CREATE and MERGE feed a document's tokens consecutively. Compare
+	// against the owned map key without boxing or hashing it again. A return
+	// to an earlier document still resolves through ordMap.
+	if b.lastKey != nil {
+		if raw, ok := pk.([]byte); ok {
+			if last, ok := b.lastKey.(string); ok && string(raw) == last {
+				return b.lastOrd
+			}
+		} else if pk == b.lastKey {
+			return b.lastOrd
+		}
 	}
-	o := int64(len(b.docs))
-	b.ordMap[key] = o
-	b.docs = append(b.docs, TokenizedDoc{Pk: builderCopyPk(pk)})
-	b.dataBytes += anyDataBytes(pk) // retained copied pk bytes (varlena payload the caps must bound)
+	key := builderKey(pk)
+	o, ok := b.ordMap[key]
+	if !ok {
+		o = int64(len(b.docs))
+		b.ordMap[key] = o
+		b.docs = append(b.docs, TokenizedDoc{Pk: builderCopyPk(pk)})
+		b.dataBytes += anyDataBytes(pk)
+	}
+	b.lastKey, b.lastOrd = key, o
 	return o
 }
 

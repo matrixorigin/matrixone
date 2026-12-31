@@ -93,7 +93,12 @@ func (s *Segment) newPrefixSlotCursorUntil(prefix string, stop func() bool) *pre
 func (s *Segment) forEachPrefixCursor(prefix string, terms []string, visit func(prefixPostingCursor, *termPostings) bool) bool {
 	if s.dict == nil {
 		for i, term := range terms {
-			if tp := s.terms[term]; tp != nil && !visit(prefixPostingCursor{curDoc: -1, source: i, df: tp.df()}, tp) {
+			tp := s.terms[term]
+			if tp == nil {
+				continue
+			}
+			s.trace.expanded()
+			if !visit(prefixPostingCursor{curDoc: -1, source: i, df: tp.df()}, tp) {
 				break
 			}
 		}
@@ -106,11 +111,14 @@ func (s *Segment) forEachPrefixCursor(prefix string, terms []string, visit func(
 	defer func() { _ = it.Close() }()
 	for {
 		_, off := it.Current()
-		if r, ok := s.validatedPhraseDirectoryAt(off); ok && !visit(prefixPostingCursor{
-			curDoc: -1, df: r.df, source: len(s.ranking) - len(r.ranking),
-			docEnd: len(s.blocks) - len(r.blocks), posEnd: len(s.positions) - len(r.positions),
-		}, nil) {
-			return true
+		if r, ok := s.validatedPhraseDirectoryAt(off); ok {
+			s.trace.expanded()
+			if !visit(prefixPostingCursor{
+				curDoc: -1, df: r.df, source: len(s.ranking) - len(r.ranking),
+				docEnd: len(s.blocks) - len(r.blocks), posEnd: len(s.positions) - len(r.positions),
+			}, nil) {
+				return true
+			}
 		}
 		if err := it.Next(); err != nil {
 			return err == vellum.ErrIteratorDone
@@ -196,6 +204,7 @@ func (sub *prefixPostingCursor) skipTo(s *Segment, tp *termPostings, target int6
 				sub.posOff, sub.posEnd = int(tp.blockPosOff[b]), int(tp.blockPosOff[b+1])
 				sub.nextPosSlot = 0
 			}
+			s.trace.visit(1, 0)
 			sub.curDoc, sub.next = tp.docIDs[i], i+1
 			return
 		}
@@ -230,10 +239,13 @@ func (sub *prefixPostingCursor) skipTo(s *Segment, tp *termPostings, target int6
 				sub.docOff += n
 				sub.curDoc = doc
 				sub.next++
+				s.trace.visit(1, 0)
 				if doc >= target {
 					return
 				}
 			}
+		} else if slot == 0 {
+			s.trace.visit(0, 1)
 		}
 		// Either the block precedes target, or its remaining gaps are bad.
 		// Reset from the directory boundary on the next block.
@@ -333,7 +345,9 @@ func (sub *prefixPostingCursor) appendPositions(s *Segment, tp *termPostings, ds
 		data = skipDocPositions(data)
 		sub.nextPosSlot++
 	}
+	before := len(data)
 	if singleByteDocPosition(data) {
+		s.trace.decoded(2)
 		sub.posOff, sub.nextPosSlot = sub.posEnd-len(data)+2, uint8(slot+1)
 		return append(dst, int32(data[1]))
 	}
@@ -341,6 +355,7 @@ func (sub *prefixPostingCursor) appendPositions(s *Segment, tp *termPostings, ds
 	start := len(dst)
 	dst = slices.Grow(dst, count)
 	tail, data := decodeDocPositionGaps(data, dst[start:start+count])
+	s.trace.decoded(before - len(data))
 	sub.posOff, sub.nextPosSlot = sub.posEnd-len(data), uint8(slot+1)
 	return dst[:start+len(tail)]
 }

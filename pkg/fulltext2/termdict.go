@@ -133,6 +133,7 @@ func (s *Segment) forEachPrefixPosting(prefix string, fn func(string, *termPosti
 	if s.dict == nil {
 		for _, term := range s.PrefixRange(prefix) {
 			if pl, ok := s.lookup(term); ok {
+				s.trace.expanded()
 				fn(term, pl)
 			}
 		}
@@ -147,6 +148,7 @@ func (s *Segment) forEachPrefixPosting(prefix string, fn func(string, *termPosti
 		term, off := it.Current()
 		if off < uint64(len(s.ranking)) {
 			if pl, valid := s.decodeTermEntry(int(off)); valid {
+				s.trace.expanded()
 				fn(string(term), pl)
 			}
 		}
@@ -165,7 +167,8 @@ func (s *Segment) forEachPrefixSource(prefix string, fn func([]byte, termSource)
 	if s.dict == nil {
 		for _, term := range s.PrefixRange(prefix) {
 			if tp, ok := s.terms[term]; ok {
-				fn(util.UnsafeStringToBytes(term), sourceOf(tp))
+				s.trace.expanded()
+				fn(util.UnsafeStringToBytes(term), s.sourceOf(tp))
 			}
 		}
 		return nil
@@ -178,7 +181,8 @@ func (s *Segment) forEachPrefixSource(prefix string, fn func([]byte, termSource)
 	for {
 		term, off := it.Current()
 		if dir, valid := s.validatedPhraseDirectoryAt(off); valid {
-			fn(term, termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen})
+			s.trace.expanded()
+			fn(term, termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen})
 		}
 		if err := it.Next(); err == vellum.ErrIteratorDone {
 			return nil

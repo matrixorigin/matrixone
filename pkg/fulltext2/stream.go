@@ -278,6 +278,7 @@ func (idx *Index) StreamQuery(pattern []byte, boolean bool, parser string, algo 
 // scores + streams. Peak Go heap is O(one segment's matchPhrase hits) (freed before the
 // next segment), NOT O(globalN). Mirrors SearchPhrase's scoring (partial × idf²) exactly.
 func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefilter, sink *streamSink) error {
+	idx.trace.path("stream_phrase", "")
 	if idx.globalN == 0 || len(slots) == 0 {
 		return nil
 	}
@@ -333,6 +334,7 @@ func (idx *Index) StreamBagOfWords(pattern []byte, parser string, algo ScoreAlgo
 // flushing at the end. Shared by StreamQuery's boolean disjunctive branch and
 // StreamBagOfWords' IN BM25 MODE path — a change to the disjunctive walk lands once.
 func (idx *Index) streamDisjunction(terms []clause, algo ScoreAlgo, filter *prefilter, sink *streamSink, dfCutoff float64) error {
+	idx.trace.path("stream_disjunction", "")
 	gs := idx.newGlobalStats()
 	terms = idx.highDFKept(terms, gs, dfCutoff) // no-op when dfCutoff==0 (the boolean-mode caller)
 	return idx.streamSegments(sink, idx.streamWorkers(), func(s *streamSink, si int) {

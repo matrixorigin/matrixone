@@ -1485,8 +1485,10 @@ func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, n
 		// the algo ran, so an attempt that returns before that (a torn-down entry, a failed
 		// load) must not be judged on the previous attempt's generation.
 		emptyGen = false
-		s := newVectorIndexSearch(newalgo)
-		value, loaded := c.IndexMap.LoadOrStore(key, s)
+		value, loaded := c.IndexMap.Load(key)
+		if !loaded {
+			value, loaded = c.IndexMap.LoadOrStore(key, newVectorIndexSearch(newalgo))
+		}
 		algo := value.(*VectorIndexSearch)
 		if !loaded {
 			if perr := algo.Preload(sqlproc); perr != nil {
