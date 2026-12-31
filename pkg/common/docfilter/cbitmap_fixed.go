@@ -18,6 +18,7 @@ import (
 	"math"
 	"math/bits"
 
+	"github.com/matrixorigin/matrixone/pkg/common/minmax"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -136,28 +137,36 @@ type fixedKey interface {
 // fixedKeys returns the bytes of the n stored keys of an integer vector and
 // their NULL words, nil without a NULL.
 func fixedKeys(v *vector.Vector) (data []byte, nulls []uint64, n int, ok bool) {
-	if v == nil || !v.GetType().Oid.IsInteger() {
+	data, n, ok = fixedKeyData(v)
+	if !ok {
 		return nil, nil, 0, false
+	}
+	return data, nullWords(v, n), n, true
+}
+
+// fixedKeyData leaves the NULL bitmap untouched. Sampling the stored keys
+// does not need the copy that a borrowed bitmap's words would require.
+func fixedKeyData(v *vector.Vector) (data []byte, n int, ok bool) {
+	if v == nil || !v.GetType().Oid.IsInteger() {
+		return nil, 0, false
 	}
 	n = physicalRows(v)
 	size := n * v.GetType().TypeSize()
 	data = v.GetData()
 	if len(data) < size {
-		return nil, nil, 0, false
+		return nil, 0, false
 	}
-	return data[:size], nullWords(v, n), n, true
+	return data[:size], n, true
 }
 
 // keyRange and addKeys have no branch on a NULL: at random places it would be
 // mispredicted, which costs more than the rest of the loop.
 func keyRange[T fixedKey](keys []T, nulls []uint64) (lo, hi uint64, count int) {
-	low, high := ^T(0), T(0)
 	if nulls == nil {
-		for _, k := range keys {
-			low, high = min(low, k), max(high, k)
-		}
+		low, high := minmax.Integer(keys)
 		return uint64(low), uint64(high), len(keys)
 	}
+	low, high := ^T(0), T(0)
 	for i, k := range keys {
 		null := nulls[i>>6] >> (i & 63) & 1
 		all := T(-null) // every bit set for a NULL
@@ -200,7 +209,7 @@ func testFixedKeys[T fixedKey](words []uint64, base, nbits uint64, keys []T, res
 // included, with the key before them. It returns how many it looked at and how
 // many differ, the first one always.
 func DistinctNeighbors(v *vector.Vector, limit int) (sampled, distinct int) {
-	data, _, n, ok := fixedKeys(v)
+	data, n, ok := fixedKeyData(v)
 	if !ok || n == 0 || limit <= 0 {
 		return 0, 0
 	}

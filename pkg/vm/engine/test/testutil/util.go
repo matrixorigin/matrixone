@@ -16,11 +16,7 @@ package testutil
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"os/user"
 	"path"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -45,12 +41,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
-
-func GetDefaultTestPath(module string, t *testing.T) string {
-	usr, _ := user.Current()
-	dirName := fmt.Sprintf("%s-ut-workspace", usr.Username)
-	return filepath.Join("/tmp", dirName, module, t.Name())
-}
 
 type TestDisttaeEngineOptions func(*TestDisttaeEngine)
 
@@ -112,8 +102,7 @@ func CreateEngines(
 
 	rpcAgent = NewMockLogtailAgent()
 
-	rootDir := GetDefaultTestPath("engine_test", t)
-	os.RemoveAll(rootDir)
+	rootDir := t.TempDir()
 
 	s3Op, err := getS3SharedFileServiceOption(ctx, rootDir)
 	require.NoError(t, err)
@@ -133,7 +122,6 @@ func CreateEngines(
 	require.Nil(t, err)
 
 	mp = disttaeEngine.mp
-	disttaeEngine.rootDir = rootDir
 
 	return
 }

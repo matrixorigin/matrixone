@@ -282,14 +282,14 @@ func ResolveNumericBinaryTypes(
 	return ResolveNumericBinaryTypesWithContext(context.Background(), name, left, right, outer)
 }
 
-// ResolveNumericBinaryTypesWithContext preserves the dump-only historical DIV
-// policy when nested numeric consumers resolve operands before function binding.
+// ResolveNumericBinaryTypesWithContext retains statement precision for BIT
+// and DECIMAL division and the dump-only historical DIV policy.
 func ResolveNumericBinaryTypesWithContext(ctx context.Context, name string, left, right types.Type, outer *types.Type) (types.Type, types.Type, types.Type, bool) {
 	op, ok := numericBinaryOpByName(name)
 	if !ok {
 		return types.Type{}, types.Type{}, types.Type{}, false
 	}
-	resolved, ok := resolveNumericBinaryTypesMode(op, left, right, outer, LegacyDecimalIntegerDiv(ctx))
+	resolved, ok := resolveNumericBinaryTypesInContext(ctx, op, left, right, outer)
 	return resolved.left, resolved.right, resolved.result, ok
 }
 
@@ -325,6 +325,14 @@ func resolveNumericBinaryTypes(
 }
 
 func resolveNumericBinaryTypesMode(op numericBinaryOp, left, right types.Type, outer *types.Type, legacyDecimalDiv bool) (numericTypeResolution, bool) {
+	ctx := context.Background()
+	if legacyDecimalDiv {
+		ctx = WithLegacyDecimalIntegerDiv(ctx)
+	}
+	return resolveNumericBinaryTypesInContext(ctx, op, left, right, outer)
+}
+
+func resolveNumericBinaryTypesInContext(ctx context.Context, op numericBinaryOp, left, right types.Type, outer *types.Type) (numericTypeResolution, bool) {
 	// Resolve the BIT dividend before T_any inference and generic coercion so
 	// its unsigned result domain and declared width are not lost.
 	if op == numericOpIntegerDiv {
@@ -348,6 +356,7 @@ func resolveNumericBinaryTypesMode(op numericBinaryOp, left, right types.Type, o
 		}, true
 	}
 
+	legacyDecimalDiv := op == numericOpIntegerDiv && LegacyDecimalIntegerDiv(ctx)
 	if op == numericOpIntegerDiv && !legacyDecimalDiv {
 		if result, scoped := DecimalIntegerDivReturnType([]types.Type{left, right}); scoped {
 			if operands, unsigned := decimalIntegerDivUnsignedTypes([]types.Type{left, right}); unsigned {
@@ -384,6 +393,18 @@ func resolveNumericBinaryTypesMode(op numericBinaryOp, left, right types.Type, o
 			cast, castLeft, castRight = integerDivTypeCastRule(left, right)
 		}
 	case numericOpDiv:
+		if isBitDecimalPair(left, right) {
+			// The result precision can promote both operands after the initial
+			// cast, even when each input fits Decimal128.
+			bound, err := GetFunctionByName(ctx, "/", []types.Type{left, right})
+			if err != nil {
+				return numericTypeResolution{}, false
+			}
+			if targets, cast := bound.ShouldDoImplicitTypeCast(); cast {
+				left, right = targets[0], targets[1]
+			}
+			return numericTypeResolution{left: left, right: right, result: bound.GetReturnType()}, true
+		}
 		cast, castLeft, castRight = divTypeCastRule(left, right)
 	default:
 		cast, castLeft, castRight = arithmeticTypeCastRule1(left, right)
@@ -402,7 +423,23 @@ func resolveNumericBinaryTypesMode(op numericBinaryOp, left, right types.Type, o
 	return numericTypeResolution{left: left, right: right, result: result}, true
 }
 
+func isBitDecimalPair(left, right types.Type) bool {
+	return left.Oid == types.T_bit && right.Oid.IsDecimal() || right.Oid == types.T_bit && left.Oid.IsDecimal()
+}
+
 func divTypeCastRule(left, right types.Type) (bool, types.Type, types.Type) {
+	// Use a common decimal storage type, keeping each operand's own scale.
+	// The shared fallback also serves DIV, whose result domain is different.
+	if isBitDecimalPair(left, right) {
+		storage := left.Oid
+		if storage == types.T_bit {
+			storage = right.Oid
+		}
+		lp, ls, _ := exactDivisionOperandType(left, left)
+		rp, rs, _ := exactDivisionOperandType(right, right)
+		oid, ok := decimalTypeForRequiredWidth(storage, max(lp, rp))
+		return ok, types.New(oid, lp, ls), types.New(oid, rp, rs)
+	}
 	// A cast to DOUBLE can round FLOAT(M,D) again or reject its stored
 	// value. Only use this path for floats without a fixed scale.
 	unscaledFloat := func(t types.Type) bool {

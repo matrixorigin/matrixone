@@ -231,4 +231,43 @@ set cte_max_recursion_depth = @saved_limit;
 with recursive r(v,d) as (select cast(1 as bigint),0 union select b,d+1 from r join links on a=v where d<4) select min(d) as hops,count(*) as visits from r where v=1;
 ➤ hops[-5,64,0]  ¦  visits[-5,64,0]  𝄀
 0  ¦  5
+create table paths(a bigint,b bigint);
+insert into paths values (1,2),(1,3),(1,null),(2,3),(2,3),(2,null),(null,4);
+set @saved_limit = @@cte_max_recursion_depth;
+set cte_max_recursion_depth = 4;
+create table seeds(src bigint, start_id bigint);
+insert into seeds values (1,1),(1,1);
+prepare histogram from 'with recursive r(s,v,d) as (select src,start_id,0 from seeds union select s,b,d+1 from r join paths on a=v where d<4) select hops,count(*) as vertices from (select min(d) as hops from r group by s,v) f group by hops order by hops';
+execute histogram;
+➤ hops[-5,64,0]  ¦  vertices[-5,64,0]  𝄀
+0  ¦  1  𝄀
+1  ¦  3
+set cte_max_recursion_depth = 2;
+execute histogram;
+➤ hops[-5,64,0]  ¦  vertices[-5,64,0]  𝄀
+0  ¦  1  𝄀
+1  ¦  3
+set cte_max_recursion_depth = 4;
+execute histogram;
+➤ hops[-5,64,0]  ¦  vertices[-5,64,0]  𝄀
+0  ¦  1  𝄀
+1  ¦  3
+insert into seeds values (null,1),(null,1);
+execute histogram;
+➤ hops[-5,64,0]  ¦  vertices[-5,64,0]  𝄀
+0  ¦  2  𝄀
+1  ¦  6
+set cte_max_recursion_depth = 2;
+execute histogram;
+➤ hops[-5,64,0]  ¦  vertices[-5,64,0]  𝄀
+0  ¦  2  𝄀
+1  ¦  6
+set cte_max_recursion_depth = 4;
+deallocate prepare histogram;
+with recursive r(s,v,d) as (select cast(1 as bigint),cast(1 as bigint),0 union select s,b,d+1 from r join paths on a=v where d<4) select hops,starcount(get_lock(if(hops=0,'gmin_bvt_lock',NULL),0)) from (select min(d) as hops from r group by s,v) f group by hops;
+Incorrect user-level lock name 'NULL'.
+select is_free_lock('gmin_bvt_lock') as lock_free;
+➤ lock_free[-5,64,0]  𝄀
+1
+set cte_max_recursion_depth = @saved_limit;
 drop database recursive_cte_analyze_rows;

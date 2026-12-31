@@ -39,6 +39,7 @@ func hiddenWriteOptimizer(t *testing.T) *MockOptimizer {
 		"create table hidden_composite(a int,b int,v int,g int generated always as(v+1) stored,primary key(a,b))",
 		"create table hidden_no_key(a int)",
 		"create table hidden_generated(a int,g int generated always as(a+1) stored)",
+		"create table hidden_composite_plain(a int,b int,v int,primary key(a,b))",
 	} {
 		built := mustPlan(t, mock, ddl)
 		table := built.GetDdl().GetCreateTable().TableDef
@@ -279,7 +280,7 @@ func TestLoadSetFilteredColumnLookup(t *testing.T) {
 	require.Equal(t, map[string]int32{"a": 4, "b": 7}, table.Name2ColIndex)
 	for _, legacy := range []bool{false, true} {
 		built, err := func() (*Plan, error) {
-			statement, err := mysql.ParseOne(t.Context(), "load data inline format='csv',data='1,2' into table hidden_composite (a,b) set a=nullif(a,0),b=nullif(b,0)", 1)
+			statement, err := mysql.ParseOne(t.Context(), "load data inline format='csv',data='1,2' into table hidden_composite_plain (a,b) set a=nullif(a,0),b=nullif(b,0)", 1)
 			if err != nil {
 				return nil, err
 			}

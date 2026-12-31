@@ -1,0 +1,79 @@
+drop database if exists fk_referenced_prefix_length;
+create database fk_referenced_prefix_length;
+use fk_referenced_prefix_length;
+create table p(id int primary key,x varchar(10),unique key fullkey(x),unique key prefixonly(x(2)));
+create table c(id int primary key,x varchar(10),constraint fk foreign key(x) references p(x) on update cascade);
+insert into p values(1,'abc');
+insert into c values(1,'abc');
+alter table p drop key fullkey;
+Cannot drop index 'fullkey': needed in a foreign key constraint
+select unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and constraint_name='fk';
+➤ unique_constraint_name[12,5000,0]  𝄀
+fullkey
+select index_name,sub_part from information_schema.statistics where table_schema=database() and table_name='p' and column_name='x' order by index_name;
+➤ index_name[12,64,0]  ¦  sub_part[-5,64,0]  𝄀
+fullkey  ¦  null  𝄀
+prefixonly  ¦  2
+alter table p add unique key alternate(x);
+alter table p drop key fullkey;
+select unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and constraint_name='fk';
+➤ unique_constraint_name[12,5000,0]  𝄀
+alternate
+alter table p drop key prefixonly;
+update p set x='xyz' where id=1;
+select * from c;
+➤ id[4,32,0]  ¦  x[12,10,0]  𝄀
+1  ¦  xyz
+drop table c;
+drop table p;
+create table p(id int primary key,x varchar(10),unique key prefixonly(x(2)));
+create table invalid_c(id int primary key,x varchar(10),constraint fk foreign key(x) references p(x));
+internal error: failed to add the foreign key constraint
+show tables;
+➤ Tables_in_fk_referenced_prefix_length[12,5000,0]  𝄀
+p
+create table c(id int primary key,x varchar(10));
+alter table c add constraint fk foreign key(x) references p(x);
+internal error: failed to add the foreign key constraint
+alter table c add z int first,add constraint fk foreign key(x) references p(x);
+internal error: failed to add the foreign key constraint
+select column_name from information_schema.columns where table_schema=database() and table_name='c' order by ordinal_position;
+➤ column_name[12,256,0]  𝄀
+id  𝄀
+x
+select count(*) from information_schema.referential_constraints where constraint_schema=database() and table_name='c';
+➤ count(*)[-5,64,0]  𝄀
+0
+drop table c;
+drop table p;
+create table p(id int primary key,x varchar(10),y varchar(10),unique key leading_full(x,y(2)));
+create table c(id int primary key,x varchar(10),constraint fk foreign key(x) references p(x));
+insert into p values(1,'abc','xyz');
+insert into c values(1,'abc');
+create table invalid_c(id int primary key,x varchar(10),y varchar(10),constraint bad foreign key(x,y) references p(x,y));
+internal error: failed to add the foreign key constraint
+show tables;
+➤ Tables_in_fk_referenced_prefix_length[12,5000,0]  𝄀
+c  𝄀
+p
+select unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and constraint_name='fk';
+➤ unique_constraint_name[12,5000,0]  𝄀
+leading_full
+drop table c;
+drop table p;
+create table p(id int primary key,x varchar(20),unique key a_prefix(x(3)),unique key z_full(x));
+create table c(id int primary key,x varchar(20),constraint fk_like foreign key(x) references p(x));
+create table c_like like c;
+select table_name,unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and table_name in ('c','c_like') order by table_name;
+➤ table_name[12,5000,0]  ¦  unique_constraint_name[12,5000,0]  𝄀
+c  ¦  z_full  𝄀
+c_like  ¦  z_full
+insert into p values(1,'abc678');
+insert into c_like values(1,'abc678');
+select * from c_like;
+➤ id[4,32,0]  ¦  x[12,20,0]  𝄀
+1  ¦  abc678
+drop table c_like;
+drop table c;
+drop table p;
+drop database fk_referenced_prefix_length;
