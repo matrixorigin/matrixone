@@ -144,6 +144,32 @@ func getShardMembership(
 	return members, si.Epoch, true, nil
 }
 
+// getCommittedShardMembership asks a running peer for a linearizable Raft
+// membership read. Unlike getShardMembership, a successful reply reflects
+// the committed configuration rather than an eventually consistent gossip
+// view. An unavailable quorum or an older peer returns an error, which the
+// caller must treat as unknown rather than as proof of removal.
+func getCommittedShardMembership(
+	ctx context.Context,
+	sid string,
+	address string,
+	shardID uint64,
+) (map[uint64]string, uint64, error) {
+	si, ok, err := queryShardInfoRPC(ctx, sid, address, shardID,
+		pb.GET_COMMITTED_SHARD_MEMBERSHIP, false, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !ok || si.Epoch == 0 {
+		return nil, 0, dragonboat.ErrShardNotFound
+	}
+	members := make(map[uint64]string, len(si.Replicas))
+	for replicaID, info := range si.Replicas {
+		members[replicaID] = info.UUID
+	}
+	return members, si.Epoch, nil
+}
+
 // queryShardInfoRaw issues the GET_SHARD_INFO RPC and returns the raw response
 // without applying the leader-known filter. ok=false means the queried peer
 // has no record of the shard in its gossip registry.
@@ -155,6 +181,23 @@ func queryShardInfoRaw(
 	includeExpiredReplicaAddresses bool,
 	excludeHardDownReplicaAddresses bool,
 ) (pb.ShardInfoQueryResult, bool, error) {
+	return queryShardInfoRPC(ctx, sid, address, shardID, pb.GET_SHARD_INFO,
+		includeExpiredReplicaAddresses, excludeHardDownReplicaAddresses)
+}
+
+func queryShardInfoRPC(
+	ctx context.Context,
+	sid string,
+	address string,
+	shardID uint64,
+	method pb.MethodType,
+	includeExpiredReplicaAddresses bool,
+	excludeHardDownReplicaAddresses bool,
+) (pb.ShardInfoQueryResult, bool, error) {
+	operation := "GetShardInfo"
+	if method == pb.GET_COMMITTED_SHARD_MEMBERSHIP {
+		operation = "GetCommittedShardMembership"
+	}
 	respPool := &sync.Pool{}
 	respPool.New = func() interface{} {
 		return &RPCResponse{pool: respPool}
@@ -169,16 +212,16 @@ func queryShardInfoRaw(
 		defaultMaxMessageSize,
 		false,
 		time.Second*10,
-		"GetShardInfo",
+		operation,
 	)
 	if err != nil {
 		return pb.ShardInfoQueryResult{}, false, err
 	}
 	defer closeStartupRPCClient(ctx, cc)
-	ctx, span := trace.Debug(ctx, "GetShardInfo")
+	ctx, span := trace.Debug(ctx, operation)
 	defer span.End()
 	req := pb.Request{
-		Method: pb.GET_SHARD_INFO,
+		Method: method,
 		LogRequest: pb.LogRequest{
 			ShardID:                         shardID,
 			IncludeExpiredReplicaAddresses:  includeExpiredReplicaAddresses,
@@ -208,6 +251,9 @@ func queryShardInfoRaw(
 	err = toError(ctx, resp)
 	if err != nil {
 		return pb.ShardInfoQueryResult{}, false, err
+	}
+	if resp.ShardInfo == nil {
+		return pb.ShardInfoQueryResult{}, false, nil
 	}
 	si := *resp.ShardInfo
 	if reflect.DeepEqual(si, pb.ShardInfoQueryResult{}) {
