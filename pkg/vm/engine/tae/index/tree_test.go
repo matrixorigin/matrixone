@@ -15,6 +15,9 @@
 package index
 
 import (
+	"bytes"
+	"math/rand/v2"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -146,4 +149,49 @@ func BenchmarkArt(b *testing.B) {
 			tr.Search(buf)
 		}
 	})
+}
+
+func TestARTSearchPrefix(t *testing.T) {
+	for seed := range uint64(300) {
+		rnd := rand.New(rand.NewPCG(seed, 0))
+		// Few letters, so that keys share long prefixes and are prefixes of others.
+		randomKey := func() []byte {
+			key := bytes.Repeat([]byte{7}, rnd.IntN(2)*15)
+			for range rnd.IntN(12) {
+				key = append(key, []byte{0, 1, 255}[rnd.IntN(3)])
+			}
+			return append(key, bytes.Repeat([]byte{1}, rnd.IntN(2)*rnd.IntN(20))...)
+		}
+		idx := NewSimpleARTMap()
+		keys := make([][]byte, rnd.IntN(600))
+		for row := range keys {
+			keys[row] = randomKey()
+			require.NoError(t, idx.Insert(keys[row], uint32(row)))
+		}
+		for row := range keys {
+			if rnd.IntN(4) == 0 {
+				require.NoError(t, idx.DeleteAt(keys[row], uint32(row)))
+				keys[row] = nil
+			}
+		}
+		for range 100 {
+			prefix := randomKey()
+			if len(keys) > 0 && rnd.IntN(2) == 0 {
+				key := keys[rnd.IntN(len(keys))]
+				prefix = key[:rnd.IntN(len(key)+1)]
+			}
+			if len(prefix) == 0 {
+				continue
+			}
+			var want, got []uint32
+			for row, key := range keys {
+				if key != nil && bytes.HasPrefix(key, prefix) {
+					want = append(want, uint32(row))
+				}
+			}
+			idx.SearchPrefix(prefix, func(rows []uint32) { got = append(got, rows...) })
+			slices.Sort(got)
+			require.Equal(t, want, got, "seed %d, prefix %v", seed, prefix)
+		}
+	}
 }
