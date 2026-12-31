@@ -1065,7 +1065,8 @@ func TestWatermarkUpdater_ForceFlushRetryIntegration(t *testing.T) {
 
 func TestReaderCleanupPreservesCheckpointForPauseRetry(t *testing.T) {
 	ctx := context.Background()
-	updater := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{failRemaining: 1}, WithCronJobInterval(time.Hour))
+	store := &retryableMockExecutor{failRemaining: 1}
+	updater := NewCDCWatermarkUpdater(t.Name(), store, WithCronJobInterval(time.Hour))
 	require.NoError(t, updater.Start(ctx))
 	defer updater.Stop()
 	key := WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "ev"}
@@ -1073,9 +1074,11 @@ func TestReaderCleanupPreservesCheckpointForPauseRetry(t *testing.T) {
 	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &key, &ts))
 	require.Error(t, updater.RemoveCachedWM(ctx, &key, WatermarkCleanupAll))
 	require.NoError(t, updater.ForceFlush(ctx))
-	actual, err := updater.GetFromCache(ctx, &key)
-	require.NoError(t, err)
-	require.Equal(t, ts, actual)
+	_, err := updater.GetFromCache(ctx, &key)
+	require.ErrorIs(t, err, ErrNoWatermarkFound)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Contains(t, store.lastSQL, ts.ToString())
 }
 
 func TestFlushPausedTaskChecksSkippedTable(t *testing.T) {
@@ -1092,6 +1095,8 @@ func TestFlushPausedTaskChecksSkippedTable(t *testing.T) {
 	updater.Unlock()
 	// The shared SQL batch succeeds for the running table on both calls.
 	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &other, &ts))
+	require.NoError(t, updater.FlushPausedTask(ctx, other.TaskId))
+	// Only the unrelated task has work on this flush, and its circuit is open.
 	require.NoError(t, updater.FlushPausedTask(ctx, other.TaskId))
 	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &other, &ts))
 	require.Error(t, updater.FlushPausedTask(ctx, paused.TaskId))
@@ -1695,26 +1700,17 @@ func TestCDCWatermarkUpdater_cronRun(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Add one uncommitted watermark and synchronously exercise the successful
-	// move-to-committing path.
+	// The timer queues a flush. A scheduler that only acknowledges the job
+	// must leave progress pending for the persistence worker.
 	err := u.UpdateWatermarkOnly(ctx, new(WatermarkKey), new(types.TS))
 	assert.NoError(t, err)
 	u.cronRun(ctx)
-
 	u.RLock()
-	committingCount := len(u.cacheCommitting)
-	uncommittedCount := len(u.cacheUncommitted)
+	assert.Empty(t, u.cacheCommitting)
+	assert.Len(t, u.cacheUncommitted, 1)
 	u.RUnlock()
-	assert.Equal(t, 1, committingCount)
-	assert.Equal(t, 0, uncommittedCount)
 	assert.Equal(t, uint64(1), passTimes.Load())
 	assert.Equal(t, uint64(0), executeErrTimes.Load())
-
-	// Clear the committing cache and exercise the error completion path. The
-	// direct cronRun calls make this phase change race-free.
-	u.Lock()
-	u.cacheCommitting = make(map[WatermarkKey]types.TS)
-	u.Unlock()
 
 	phase = 1
 	err = u.UpdateWatermarkOnly(ctx, new(WatermarkKey), new(types.TS))
