@@ -24,7 +24,7 @@ import (
 )
 
 // NewWatermarkBatchForTest supplies scheduler state to the external SQL test.
-// The production transaction, SQL, reservation and rollback paths run unchanged.
+// The production transaction, SQL, commit and publication paths run unchanged.
 func NewWatermarkBatchForTest(ctx context.Context, sid string, eng engine.Engine, txns client.TxnClient) (func() error, func() []types.TS) {
 	exec := &ISCPTaskExecutor{ctx: ctx, cnUUID: sid, txnEngine: eng, cnTxnClient: txns, tables: newISCPTableTree()}
 	jobs := []*JobEntry{newWatermarkFlushTestJob(exec, 3, "first"), newWatermarkFlushTestJob(exec, 4, "second")}
