@@ -171,6 +171,30 @@ func (m *compilerMemoryAdmission) TryReserveWorkingSet(ctx context.Context, spec
 	return m.real.TryReserveWorkingSet(ctx, spec)
 }
 
+func TestImportMemoryWriterHeadroomScope(t *testing.T) {
+	schema := []types.Type{types.T_int64.ToType()}
+	manifest := MemoryManifest{Parallel: 4, Stages: []MemoryStageDescriptor{
+		{Role: MemoryStageCSV, Count: 4, Schema: schema, RetainedFields: 1},
+		{Role: MemoryStageOutput, Count: 4, Schema: schema, TableCount: 1, InsertOnly: true},
+	}}
+	check := func(want bool) {
+		t.Helper()
+		_, spec, controlled, err := memoryManifestLayout(manifest, 1<<20)
+		require.NoError(t, err)
+		require.True(t, controlled)
+		require.Equal(t, want, spec.PreferWriterHeadroom)
+	}
+	check(true)
+	manifest.Parallel = 1
+	check(false)
+	manifest.Parallel = 4
+	manifest.Stages[1].InsertOnly = false
+	check(false)
+	manifest.Stages[1].InsertOnly = true
+	manifest.Stages = manifest.Stages[1:]
+	check(false)
+}
+
 func TestImportMemoryCandidateEquivalencePreservesFullLayout(t *testing.T) {
 	left := rscthrottler.WorkingSetSpec{UnitBytes: 64, Inputs: []rscthrottler.InputSlotSpec{{Name: "source", Count: 1, Bytes: 100}}, IOBytes: 200}
 	right := rscthrottler.WorkingSetSpec{UnitBytes: 32, Inputs: []rscthrottler.InputSlotSpec{{Name: "source", Count: 1, Bytes: 200}}, IOBytes: 100}
