@@ -302,6 +302,10 @@ func TestShowCreateLoweredJSONComparisons(t *testing.T) {
 		"doc->'$.a' in ('1', '2', '3')",
 		"doc->'$.a' not in ('1')",
 		"(id,doc->'$.a') = (2,'1')",
+		"(if(doc->'$.a'='1',1,0),id) < (1,10)",
+		"(1,id) <= (doc->'$.a'='1',10)",
+		"(id,doc->'$.a'='1',id+1) > (0,true,if(doc->'$.b'='2',10,20))",
+		"(id,10) >= (0,if(doc->'$.a'='1',1,0))",
 		"(doc->'$.a',id) not in (('1',1),('1',2))",
 		"nullif(doc->'$.a','1') is null",
 		"doc->'$.a'='1' or cast(doc as char)='2'",
@@ -452,13 +456,24 @@ func TestJSONStringEqualityDefaultTimeZone(t *testing.T) {
 		w varchar(64) default (concat(from_unixtime(if(json_extract('{"a":1}', '$.a') = '1',
 			1741788000, 1777518000), '%Y-%m-%d %H:%i:%s'), rand()))
 	)`
-	for _, legacy := range []bool{true, false} {
+	for _, tc := range []struct {
+		legacy  bool
+		wantUTC string
+	}{
+		{true, "2025-03-12 14:00:00.123456"},
+		{false, "2026-04-30 03:00:00.654321"},
+	} {
 		writer := NewMockOptimizer(false)
 		proc := writer.ctxt.GetProcess()
-		proc.Ctx = context.WithValue(t.Context(), legacyJSONStringEqualityKey{}, legacy)
+		if tc.legacy {
+			proc.Ctx = context.WithValue(proc.Ctx, legacyJSONStringEqualityKey{}, true)
+		}
 		proc.GetSessionInfo().TimeZone = time.FixedZone("writer", 8*3600)
 		source, err := buildTestCreateTableStmt(writer, sql)
 		require.NoError(t, err)
+		saved := FindColumn(source.Cols, "v").Default.Expr
+		require.NotNil(t, saved.GetLit())
+		require.Equal(t, tc.wantUTC, types.Timestamp(saved.GetLit().GetTimestampval()).String2(time.UTC, 6))
 		reader := NewMockOptimizer(false)
 		reader.ctxt.GetProcess().GetSessionInfo().TimeZone = time.UTC
 		for _, compiler := range []CompilerContext{&reader.ctxt, nil} {
@@ -474,8 +489,6 @@ func TestJSONStringEqualityDefaultTimeZone(t *testing.T) {
 			}
 			rebuilt, err := buildTestCreateTableStmt(target, ddl)
 			require.NoError(t, err)
-			saved := FindColumn(source.Cols, "v").Default.Expr
-			require.NotNil(t, saved.GetLit())
 			require.True(t, generatedOriginExprEqual(t.Context(), saved, FindColumn(rebuilt.Cols, "v").Default.Expr), ddl)
 			dynamic := FindColumn(source.Cols, "w").Default.Expr
 			require.NotNil(t, dynamic.GetF())

@@ -723,8 +723,8 @@ func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 		unary(&node.Expr)
 	case *tree.ComparisonExpr:
 		if tuple, ok := unwrapParenExpr(node.Right).(*tree.Tuple); ok && len(r.jsonTextCasts) != 0 {
-			if expanded := r.expandComparisons(node, tuple, bound); expanded != nil {
-				return expanded
+			if recovered := r.rewriteTupleComparison(node, tuple, bound); recovered != nil {
+				return recovered
 			}
 		}
 		cmp := bound.GetF()
@@ -844,15 +844,45 @@ func (r schemaExprRecovery) rewriteCaseConditions(node *tree.CaseExpr, args []*E
 	node.Expr = nil
 }
 
-// A row comparison or IN list can bind as a tree of scalar comparisons.
-// Recreate its grouping and cast each operand where it was used. Casting
-// the IN probe instead would allow the binder to pack a different list.
-func (r schemaExprRecovery) expandComparisons(node *tree.ComparisonExpr, right *tree.Tuple, bound *Expr) tree.Expr {
+// The binder lowers (a, ...) < (b, ...) to (suffix AND a = b) OR a < b.
+// Recover each pair once from the ordering leaves. Keeping the tuple intact
+// lets the binder reproduce both uses of each prefix, including NULL behavior,
+// when the caller verifies the complete expression.
+func (r schemaExprRecovery) rewriteOrderedRow(left, right tree.Exprs, bound *Expr) {
+	if len(left) != len(right) {
+		return
+	}
+	for i := range left {
+		pair := bound
+		if i+1 < len(left) {
+			orExpr := bound.GetF()
+			if orExpr.GetFunc().GetObjName() != "or" || len(orExpr.Args) != 2 {
+				return
+			}
+			andExpr := orExpr.Args[0].GetF()
+			if andExpr.GetFunc().GetObjName() != "and" || len(andExpr.Args) != 2 {
+				return
+			}
+			pair, bound = orExpr.Args[1], andExpr.Args[0]
+		}
+		args := pair.GetF().GetArgs()
+		if len(args) != 2 {
+			return
+		}
+		left[i] = r.rewrite(left[i], args[0])
+		right[i] = r.rewrite(right[i], args[1])
+	}
+}
+
+func (r schemaExprRecovery) rewriteTupleComparison(node *tree.ComparisonExpr, right *tree.Tuple, bound *Expr) tree.Expr {
 	lhs, rhs := tree.Exprs{node.Left}, right.Exprs
-	list := node.Op == tree.IN || node.Op == tree.NOT_IN
 	if row, ok := unwrapParenExpr(node.Left).(*tree.Tuple); ok {
 		lhs = row.Exprs
-		if list {
+		switch node.Op {
+		case tree.LESS_THAN, tree.LESS_THAN_EQUAL, tree.GREAT_THAN, tree.GREAT_THAN_EQUAL:
+			r.rewriteOrderedRow(lhs, rhs, bound)
+			return node
+		case tree.IN, tree.NOT_IN:
 			// Tuple IN binds one row at a time, in column order.
 			rhs = nil
 			for _, item := range right.Exprs {
@@ -863,12 +893,15 @@ func (r schemaExprRecovery) expandComparisons(node *tree.ComparisonExpr, right *
 				rhs = append(rhs, candidate.Exprs...)
 			}
 		}
-	} else if !list {
+	} else if node.Op != tree.IN && node.Op != tree.NOT_IN {
 		return nil
 	}
 	if len(lhs) == 0 {
 		return nil
 	}
+	// Row equality and IN bind in input order. Recreate the grouping and
+	// cast each operand where it was used. Casting the IN probe instead
+	// could let the binder pack a different list.
 	var i int
 	var changed bool
 	var expand func(*Expr) tree.Expr
