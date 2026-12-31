@@ -250,15 +250,30 @@ func TestNewReaderFallsBackToStreamingAboveMaxInt32(t *testing.T) {
 	require.NoError(t, err)
 	spec := &plan.IndexSearchScan{AlgoOptions: algoOpts}
 
-	r, err := Hooks{}.NewReader(proc, spec, searchplugin.Request{ResultLimit: uint64(math.MaxInt32) + 1})
-	require.NoError(t, err)
-	rd := r.(*reader)
-	require.Zero(t, rd.limit)
-	require.Zero(t, rd.plannedLimit)
-
-	rOk, err := Hooks{}.NewReader(proc, spec, searchplugin.Request{ResultLimit: uint64(math.MaxInt32)})
-	require.NoError(t, err)
-	require.Equal(t, uint64(math.MaxInt32), rOk.(*reader).limit)
+	for _, tc := range []struct {
+		name        string
+		resultLimit uint64
+		budget      uint64
+		wantLimit   uint64
+	}{
+		{name: "result limit above MaxInt32 streams", resultLimit: uint64(math.MaxInt32) + 1, wantLimit: 0},
+		{name: "result limit at MaxInt32 stays ranked", resultLimit: uint64(math.MaxInt32), wantLimit: uint64(math.MaxInt32)},
+		{name: "candidate budget above MaxInt32 streams", resultLimit: 10, budget: uint64(math.MaxInt32) + 1, wantLimit: 0},
+		{name: "candidate budget at MaxInt32 stays ranked", resultLimit: 10, budget: uint64(math.MaxInt32), wantLimit: uint64(math.MaxInt32)},
+		{name: "unbounded search ignores huge candidate budget", resultLimit: 0, budget: uint64(math.MaxInt32) + 1, wantLimit: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := Hooks{}.NewReader(proc, spec, searchplugin.Request{
+				ResultLimit:     tc.resultLimit,
+				CandidateBudget: tc.budget,
+			})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, r.Close()) }()
+			rd := r.(*reader)
+			require.Equal(t, tc.wantLimit, rd.limit)
+			require.Equal(t, tc.wantLimit, rd.plannedLimit)
+		})
+	}
 }
 
 func TestApplyMembership(t *testing.T) {

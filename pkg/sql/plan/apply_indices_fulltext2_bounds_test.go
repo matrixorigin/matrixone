@@ -54,6 +54,24 @@ func TestBoundedFulltextCandidateLimitMaxInt32(t *testing.T) {
 	bound, ok = boundedFulltextCandidateLimit(one, maxU64)
 	require.False(t, ok)
 	require.Nil(t, bound)
+
+	// candidateLimitForRule enforces rule eligibility, literal-only mode, and >MaxInt32 fallback.
+	param := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_uint64)},
+		Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
+	}
+	require.Nil(t, candidateLimitForRule(false, false, one, nil))
+	require.Nil(t, candidateLimitForRule(true, false, one, max32))
+	got := candidateLimitForRule(true, true, one, max32MinusOne)
+	require.NotNil(t, got)
+	v, lit = getLiteralUint64(got)
+	require.True(t, lit)
+	require.Equal(t, uint64(math.MaxInt32), v)
+	require.Nil(t, candidateLimitForRule(true, true, param, nil))
+	dyn := candidateLimitForRule(true, false, param, nil)
+	require.NotNil(t, dyn)
+	require.NotNil(t, dyn.GetP())
+	require.Nil(t, candidateLimitForRule(true, false, param, one))
 }
 
 func TestFt2CoveredColDefsBindBySlotAvoidsReservedNameCollision(t *testing.T) {
