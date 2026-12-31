@@ -2199,6 +2199,7 @@ type gatherStats struct {
 	tombstones int
 	levels     [MAX_LV_COUNT]int
 	checkL0    bool
+	l0Elapsed  time.Duration
 	tolerance  int
 	tasks      int
 }
@@ -2222,6 +2223,7 @@ func (s *gatherStats) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 	}
 	if s.checkL0 {
 		enc.AddInt("tolerance", s.tolerance)
+		enc.AddInt64("l0-ns", s.l0Elapsed.Nanoseconds())
 	}
 	for level := 1; level < len(s.levels); level++ {
 		if count := s.levels[level]; count > 0 {
@@ -2231,7 +2233,7 @@ func (s *gatherStats) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 	return nil
 }
 
-func (p *launchPad) logGather(l0 *LayerZeroStats, tasks int) {
+func (p *launchPad) logGather(l0 *LayerZeroStats, tasks int, elapsed time.Duration) {
 	event := "MergeExecutorEvent-GatherStats"
 	if tasks > 0 {
 		event = "MergeExecutorEvent-L0Gather"
@@ -2245,6 +2247,7 @@ func (p *launchPad) logGather(l0 *LayerZeroStats, tasks int) {
 		age:        p.lastMergeTime,
 		tombstones: len(p.tombstoneStats),
 		checkL0:    l0 != nil,
+		l0Elapsed:  elapsed,
 		tasks:      tasks,
 	}
 	for i := range p.leveledObjects {
@@ -2267,12 +2270,23 @@ func (p *launchPad) gatherByTrigger(ctx context.Context,
 	// select a single object even though admission requires at least two.
 	var l0 *LayerZeroStats
 	var l0Tasks []mergeTask
+	var elapsed time.Duration
+	info := logutil.GetGlobalLogger().Core().Enabled(zap.InfoLevel)
 	if trigger.l0 != nil {
+		var start time.Time
+		if info {
+			start = time.Now()
+		}
 		objects := p.leveledObjects[0]
 		l0 = CalculateLayerZeroStats(ctx, objects, p.lastMergeTime, trigger.l0)
 		l0Tasks = l0.gatherTasks(objects, trigger.l0)
+		if info {
+			elapsed = time.Since(start)
+		}
 	}
-	p.logGather(l0, len(l0Tasks))
+	if info {
+		p.logGather(l0, len(l0Tasks), elapsed)
+	}
 	if len(l0Tasks) > 0 {
 		p.revisedResults = append(p.revisedResults, controlTaskMemInPlace(l0Tasks, rc, 2)...)
 	}

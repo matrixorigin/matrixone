@@ -835,13 +835,17 @@ func TestGatherStatsLog(t *testing.T) {
 		return enc.Fields
 	}
 	// A disabled check and a check that found no work are distinct.
-	require.NotContains(t, encode(), "l0-tasks")
+	disabled := encode()
+	require.NotContains(t, disabled, "l0-tasks")
+	require.NotContains(t, disabled, "l0-ns")
 	stats.checkL0, stats.tolerance = true, 5
+	stats.l0Elapsed = 123 * time.Nanosecond
 	idle := encode()
 	require.Equal(t, time.Minute, idle["lastMerge"])
 	require.Equal(t, 1, idle["lv0"])
 	require.Equal(t, 5, idle["tolerance"])
 	require.Equal(t, 0, idle["l0-tasks"])
+	require.Equal(t, int64(123), idle["l0-ns"])
 
 	stats.levels[0], stats.tasks = 8, 1
 	work := encode()
@@ -849,6 +853,7 @@ func TestGatherStatsLog(t *testing.T) {
 	require.Equal(t, 8, work["l0count"])
 	require.Equal(t, 5, work["tolerance"])
 	require.Equal(t, 1, work["tasks"])
+	require.Equal(t, int64(123), work["l0-ns"])
 }
 
 func TestLaunchPad(t *testing.T) {
