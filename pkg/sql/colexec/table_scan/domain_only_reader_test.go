@@ -178,7 +178,7 @@ func storeBlock(tb testing.TB, fs fileservice.FileService, input *batch.Batch) o
 // domainOnlyScan is a scan without filters whose key is tested against the
 // domain {0, ..., members-1}.
 func domainOnlyScan(tb testing.TB, proc *process.Process, columns, members int) (*TableScan, *runtimefilter.LocalDomain) {
-	const ndv = 1e6
+	ndv := max(1e6, float64(members)*100)
 	domain, _ := runtimefilter.NewLocalDomain(types.T_int32, int64(max(members, 1000)), 1, 1, ndv)
 	source, err := domain.Begin(proc, 0, 1)
 	require.NoError(tb, err)
@@ -186,8 +186,11 @@ func domainOnlyScan(tb testing.TB, proc *process.Process, columns, members int) 
 	defer keys.Free(proc.Mp())
 	for i := range members {
 		require.NoError(tb, vector.AppendFixed(keys, int32(i), false, proc.Mp()))
+		if keys.Length() == runtimefilter.LocalDomainBatchRows || i+1 == members {
+			require.NoError(tb, source.AddVector(proc.Ctx, keys, keys.Length()))
+			keys.CleanOnlyData()
+		}
 	}
-	require.NoError(tb, source.AddVector(proc.Ctx, keys, members))
 	source.Complete(false)
 	scan := NewArgument()
 	for i, typ := range domainOnlyTypes[:columns] {

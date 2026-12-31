@@ -248,4 +248,15 @@ insert into batches select p.id, 1 from parent_t p
 where case when (select coalesce(b,0) from lookup_ref where id=p.id limit 1)=0 then 1 else 0 end=0;
 select id, tag from batches order by id;
 
+-- LIMIT 0 removes matches too. No inner expression should run on the missing row.
+select p.id, (select coalesce(b, abs(-9223372036854775808)) from lookup_ref where id=p.id limit 0) as v
+from parent_t p order by p.id;
+update batches p set tag=(select coalesce(b,9) from lookup_ref where id=p.id limit 0);
+select id, tag from batches order by id;
+truncate table batches;
+insert into batches select p.id,
+       (select distinct b is null from lookup_ref where id=p.id limit 0)
+from parent_t p;
+select id, tag from batches order by id;
+
 drop database correlated_limit;

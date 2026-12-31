@@ -252,34 +252,39 @@ If you have existing SQLAlchemy code, you can wrap your sessions to add MatrixOn
 SQLAlchemy ORM Style (Recommended)
 -----------------------------------
 
-The SDK provides seamless SQLAlchemy integration with ORM-style operations:
+``client.execute(select(User))`` returns a ``ResultSet`` with one ``User`` per row.
+Unpack each row to access the model's attributes. Run this example in a
+test database where the ``users`` table does not yet exist.
 
 .. code-block:: python
 
    from matrixone import Client
-   from matrixone.orm import Base, Column, Integer, String
-   from sqlalchemy import select, insert, update, delete, and_, or_
+   from matrixone.orm import declarative_base
+   from sqlalchemy import Column, Integer, String, and_, delete, insert, or_, select, update
 
    # Define ORM models
+   Base = declarative_base()
+
    class User(Base):
        __tablename__ = 'users'
        id = Column(Integer, primary_key=True)
        name = Column(String(100))
        email = Column(String(255))
        age = Column(Integer)
+       status = Column(String(20))
 
    client = Client()
    client.connect(database='test')
    client.create_table(User)
 
    # ORM-style INSERT
-   stmt = insert(User).values(name='John', email='john@example.com', age=30)
+   stmt = insert(User).values(name='John', email='john@example.com', age=30, status='active')
    client.execute(stmt)
 
    # ORM-style SELECT with WHERE
    stmt = select(User).where(User.age > 25)
    result = client.execute(stmt)
-   for user in result.scalars():
+   for (user,) in result:
        print(f"User: {user.name}, Age: {user.age}")
 
    # ORM-style SELECT with complex WHERE
@@ -318,8 +323,9 @@ Full async/await support with async sessions for non-blocking operations:
 
    import asyncio
    from matrixone import AsyncClient
-   from matrixone.orm import Base, Column, Integer, String, DECIMAL
-   from sqlalchemy import select, insert, update
+   from matrixone.orm import declarative_base
+   from sqlalchemy import Column, DECIMAL, Integer, String, select, insert, update, func
+
 
    async def async_quickstart():
        client = AsyncClient()
@@ -347,7 +353,7 @@ Full async/await support with async sessions for non-blocking operations:
        # ORM-style async SELECT
        stmt = select(Product).where(Product.category == 'Electronics')
        result = await client.execute(stmt)
-       for product in result.scalars():
+       for (product,) in result.fetchall():
            print(f"Product: {product.name}, Price: ${product.price}")
        
        # Async transaction with session

@@ -42,6 +42,8 @@ var errCoarseningInvalidated = moerr.NewInternalErrorNoCtx("lock coarsening inva
 
 // a localLockTable instance manages the locks on a table
 type localLockTable struct {
+	idleSweeps
+
 	bind      pb.LockTable
 	clock     clock.Clock
 	events    *waiterEvents
@@ -1048,7 +1050,9 @@ func (l *localLockTable) doAcquireLock(c *lockContext) error {
 	defer l.mu.Unlock()
 
 	if l.mu.closed {
-		return moerr.NewInvalidStateNoCtx("local lock table closed")
+		// It was closed after the caller had found it, for example because it was
+		// idle. No lock was added, so the caller can retry.
+		return ErrLockTableNotFound
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -129,7 +131,7 @@ func (m *accountModel) load(ctx context.Context, account uint32, after timestamp
 func (m *accountModel) row(item *TableItem, database string) (*TableItem, Columns) {
 	cols, _ := m.columns.Load(columnsKey{item.Id, item.Version})
 	return &TableItem{AccountId: item.AccountId, DatabaseId: item.DatabaseId, DatabaseName: database, Id: item.Id, Name: item.Name,
-		Version: item.Version, CPKey: item.CPKey, Kind: item.Kind, ExtraInfo: item.ExtraInfo,
+		Version: item.Version, CPKey: item.CPKey, Kind: item.Kind, ExtraInfo: item.ExtraInfo, Constraint: item.ConstraintBytes(),
 		PrimaryIdx: -1, PrimarySeqnum: -1, ClusterByIdx: -1}, slices.Clone(cols.(Columns))
 }
 
@@ -198,8 +200,11 @@ func (m *accountModel) createDatabase(ts int64, account uint32, id uint64, name 
 }
 
 func (m *accountModel) createTable(ts int64, account uint32, db uint64, dbName string, id uint64, name string, version uint32) {
+	constraint, err := (&engine.ConstraintDef{Cts: []engine.Constraint{&engine.PrimaryKeyDef{
+		Pkey: &plan.PrimaryKeyDef{PkeyColName: strings.Repeat("k", int(id%50))}}}}).MarshalBinary()
+	require.NoError(m.t, err)
 	tables, err := catalog.GenCreateTableTuple(catalog.Table{AccountId: account, DatabaseId: db, DatabaseName: dbName,
-		TableId: id, TableName: name, Version: version, Kind: catalog.SystemOrdinaryRel}, m.mp, m.packer)
+		TableId: id, TableName: name, Version: version, Kind: catalog.SystemOrdinaryRel, Constraint: constraint}, m.mp, m.packer)
 	tables = m.stamped(tables, err, ts)
 	cols, err := catalog.GenColumnsFromDefs(account, name, dbName, id, db, []engine.TableDef{
 		&engine.AttributeDef{Attr: engine.Attribute{Name: fmt.Sprintf("c_%d_%d", id, version), Type: types.T_int64.ToType()}}})
@@ -381,6 +386,8 @@ func TestPartialAccountsMatchWholeCatalog(t *testing.T) {
 func testAccountsMatchWholeCatalog(t *testing.T, budget int64, partial func(uint32) bool) *accountModel {
 	m := newAccountModel(t, budget)
 	m.partial = partial
+	// Some definitions are encoded and decoded again.
+	m.lazy.residency.high, m.lazy.residency.low = 6<<10, 3<<10
 	for account := uint32(1); account <= modelAccounts; account++ {
 		m.createDatabase(1, account, modelDatabaseID(account), "db")
 	}
@@ -420,8 +427,13 @@ func testAccountsMatchWholeCatalog(t *testing.T, budget int64, partial func(uint
 		require.Less(t, m.lazy.AccountCacheStats().Accounts, modelAccounts)
 	}
 
+	requireMemoryMatchesItems(t, m.lazy)
+	require.NotZero(t, m.lazy.SchemaCacheStats().Encodes)
+	require.NotZero(t, m.lazy.SchemaCacheStats().Decodes)
+
 	// Unloading everything leaves nothing behind.
 	unloadAll(m.lazy)
+	require.Zero(t, m.lazy.memoryUsed())
 	require.Equal(t, AccountCacheStats{}, m.lazy.AccountCacheStats())
 	require.Zero(t, m.lazy.tables.data.Len())
 	require.Zero(t, m.lazy.tables.idIndex.Len())
@@ -429,6 +441,69 @@ func testAccountsMatchWholeCatalog(t *testing.T, budget int64, partial func(uint
 	require.Zero(t, m.lazy.databases.data.Len())
 	require.Zero(t, m.lazy.databases.cpkeyIndex.Len())
 	return m
+}
+
+// requireMemoryMatchesItems compares the memory that was counted with a new
+// count of everything in the cache. No account may be in use.
+func requireMemoryMatchesItems(t *testing.T, cc *CatalogCache) {
+	t.Helper()
+	m := cc.residency
+	require.Eventually(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.trimming == nil
+	}, 10*time.Second, time.Millisecond)
+	var accounts, definitions int64
+	cc.databases.data.Scan(func(item *DatabaseItem) bool {
+		accounts += databaseItemWeight(item)
+		return true
+	})
+	cc.tables.data.Scan(func(item *TableItem) bool {
+		accounts += tableItemWeight(item)
+		definitions += item.unmanaged
+		if r := item.ref; r != nil {
+			if r.hot.Load() != nil {
+				definitions += r.weight
+			}
+			if r.image != nil {
+				definitions += int64(len(r.image.data))
+			}
+		}
+		return true
+	})
+	require.Equal(t, accounts, cc.accounts.weight.Load())
+	require.Equal(t, definitions, m.used())
+	decoded, encoded := m.usedParts()
+	require.Equal(t, definitions, decoded+encoded)
+	require.GreaterOrEqual(t, decoded, int64(0))
+}
+
+// A table counts the same if it is loaded and if it arrives from logtail, before
+// and after its columns, and nothing is left when it is replaced.
+func TestTableWeightDoesNotDependOnItsSource(t *testing.T) {
+	m := newAccountModel(t, 0)
+	m.createDatabase(1, 1, modelDatabaseID(1), "db")
+	m.createTable(2, 1, modelDatabaseID(1), "db", 100_040, "t", 0)
+	m.applied.Store(2)
+	pin, err := m.lazy.AcquireAccount(context.Background(), 1)
+	require.NoError(t, err)
+	loaded := m.lazy.AccountCacheStats().Bytes
+	m.createTable(3, 1, modelDatabaseID(1), "db", 100_090, "u", 0) // the same sizes
+	m.applied.Store(3)
+	logtail := m.lazy.AccountCacheStats().Bytes - loaded
+	pin.Release()
+	requireMemoryMatchesItems(t, m.lazy)
+
+	weights := map[string]int64{}
+	m.lazy.tables.data.Scan(func(item *TableItem) bool {
+		require.NotEmpty(t, item.ConstraintBytes())
+		weights[item.Name] = tableItemWeight(item)
+		return true
+	})
+	require.Equal(t, weights["t"], weights["u"])
+	require.Equal(t, weights["u"], logtail)
+	unloadAll(m.lazy)
+	require.Zero(t, m.lazy.memoryUsed())
 }
 
 // Readers find a loaded account without a lock. They must not find it before the
@@ -457,9 +532,8 @@ func TestAccountIsVisibleAfterQueuedChanges(t *testing.T) {
 func requireWithinBudget(t *testing.T, cc *CatalogCache) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		return !cc.accounts.over.Load() && !cc.accounts.evicting.Load()
+		return !cc.overBudget() && !cc.accounts.evicting.Load()
 	}, 10*time.Second, time.Millisecond)
-	require.LessOrEqual(t, cc.AccountCacheStats().Bytes, cc.accounts.limit)
 }
 
 func unloadAll(cc *CatalogCache) {
@@ -487,7 +561,7 @@ func TestAccountReleaseUnloads(t *testing.T) {
 		pins = append(pins, pin)
 	}
 	require.Eventually(t, func() bool { return !m.lazy.accounts.evicting.Load() }, 10*time.Second, time.Millisecond)
-	require.Greater(t, m.lazy.AccountCacheStats().Bytes, m.lazy.accounts.limit)
+	require.True(t, m.lazy.overBudget())
 	for account := uint32(1); account <= accounts; account++ {
 		require.NotNil(t, m.lazy.GetTableById(account, 0, uint64(100+account)), "a pinned account was unloaded")
 	}
@@ -518,8 +592,7 @@ func TestLeastRecentlyUsedAccountUnloads(t *testing.T) {
 	for len(left) > 1 {
 		// All accounts have the same weight. Make room for all but one.
 		m.lazy.tableChange.Lock()
-		set.limit = set.weight - 1
-		set.over.Store(true)
+		set.limit = m.lazy.memoryUsed() - 1
 		m.lazy.tableChange.Unlock()
 		m.lazy.evictAccounts()
 		require.Nil(t, m.lazy.GetTableById(left[0], 0, uint64(100+left[0])), "account %d must be unloaded first", left[0])
@@ -545,7 +618,7 @@ func TestAccountGrowthUnloads(t *testing.T) {
 		require.NoError(t, err)
 		pin.Release()
 	}
-	m.lazy.accounts.limit = m.lazy.AccountCacheStats().Bytes
+	m.lazy.accounts.limit = m.lazy.memoryUsed()
 	m.createTable(2, 2, modelDatabaseID(2), "db", 200, "t", 0)
 	requireWithinBudget(t, m.lazy)
 	require.Nil(t, m.lazy.GetTableById(1, 0, 100))
@@ -630,4 +703,28 @@ func TestAccountLoadFailureDoesNotAffectOthers(t *testing.T) {
 	require.ErrorIs(t, <-failed, context.Canceled)
 	require.NoError(t, <-done)
 	require.True(t, m.lazy.GetDatabase(&DatabaseItem{AccountId: 1, Name: "db", Ts: physical(1)}))
+}
+
+// Definitions count for the same budget as accounts, encoded or not.
+func TestDefinitionsUnloadAccounts(t *testing.T) {
+	m := newAccountModel(t, 1<<20)
+	const accounts = 4
+	for account := uint32(1); account <= accounts; account++ {
+		m.createDatabase(1, account, modelDatabaseID(account), "db")
+		m.createTable(1, account, modelDatabaseID(account), "db", uint64(100+account), "t0", 0)
+	}
+	m.applied.Store(1)
+	for account := uint32(1); account <= accounts; account++ {
+		pin, err := m.lazy.AcquireAccount(t.Context(), account)
+		require.NoError(t, err)
+		pin.Release()
+	}
+	requireMemoryMatchesItems(t, m.lazy)
+	weight := m.lazy.accounts.weight.Load()
+	require.Greater(t, m.lazy.memoryUsed(), weight)
+	m.lazy.accounts.limit = weight // enough only without the definitions
+	m.lazy.checkBudget()
+	requireWithinBudget(t, m.lazy)
+	require.Less(t, m.lazy.AccountCacheStats().Accounts, accounts)
+	requireMemoryMatchesItems(t, m.lazy)
 }

@@ -152,6 +152,31 @@ func TestRemoveRedundantJoinCondTupleIn(t *testing.T) {
 	}
 }
 
+func TestRemoveRedundantJoinCondNullableCycle(t *testing.T) {
+	// (a,b,b,a) = (c,c,d,d). With a=1, b=c=NULL, d=2 only a=d is false.
+	// Each comparison can be the last edge of the cycle.
+	edges := []*planpb.Expr{
+		makeRedundantJoinCondEquality(t, 0, 2),
+		makeRedundantJoinCondEquality(t, 1, 2),
+		makeRedundantJoinCondEquality(t, 1, 3),
+		makeRedundantJoinCondEquality(t, 0, 3),
+	}
+	for _, join := range []planpb.Node_JoinType{planpb.Node_MARK, planpb.Node_ANTI} {
+		t.Run(join.String(), func(t *testing.T) {
+			for i := range edges {
+				want := append(append([]*planpb.Expr{}, edges[i:]...), edges[:i]...)
+				root := &planpb.Node{
+					NodeType: planpb.Node_JOIN, JoinType: join,
+					OnList: append(want, makeRedundantJoinCondEquality(t, 2, 0)),
+				}
+				builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{root}}}
+				builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
+				require.Equal(t, want, root.OnList)
+			}
+		})
+	}
+}
+
 func TestRemoveRedundantJoinCondPreservesInputEquality(t *testing.T) {
 	for _, join := range []planpb.Node_JoinType{planpb.Node_MARK, planpb.Node_ANTI} {
 		t.Run(join.String(), func(t *testing.T) {
