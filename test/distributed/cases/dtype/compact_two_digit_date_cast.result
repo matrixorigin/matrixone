@@ -154,5 +154,47 @@ select * from date_default_variables order by id;
 1  ¦  +08:00  ¦  +08:00  ¦  @@time_zone  𝄀
 2  ¦  +03:00  ¦  +03:00  ¦  @@time_zone
 set session time_zone = @saved_time_zone;
+create table t_dt_out (id int primary key, d datetime default (cast('990101' as date)));
+show create table t_dt_out;
+➤ Table[12,8,0]  ¦  Create Table[12,118,0]  𝄀
+t_dt_out  ¦  CREATE TABLE `t_dt_out` (
+  `id` int NOT NULL,
+  `d` datetime DEFAULT (cast('990101' as date)),
+  PRIMARY KEY (`id`)
+)
+insert into t_dt_out(id) values(1);
+insert into t_dt_out values(2, default);
+select id,d from t_dt_out order by id;
+➤ id[4,32,0]  ¦  d[93,19,0]  𝄀
+1  ¦  1999-01-01 00:00:00  𝄀
+2  ¦  1999-01-01 00:00:00
+create table t_int_out (id int primary key, d int default (cast('990101' as date)));
+show create table t_int_out;
+➤ Table[12,9,0]  ¦  Create Table[12,114,0]  𝄀
+t_int_out  ¦  CREATE TABLE `t_int_out` (
+  `id` int NOT NULL,
+  `d` int DEFAULT (cast('990101' as date)),
+  PRIMARY KEY (`id`)
+)
+insert into t_int_out(id) values(1);
+insert into t_int_out values(2, default);
+select id,d from t_int_out order by id;
+➤ id[4,32,0]  ¦  d[4,32,0]  𝄀
+1  ¦  19990101  𝄀
+2  ¦  19990101
+create table t_char_out (id int primary key, d char(20) default (cast('990101' as date)));
+show create table t_char_out;
+➤ Table[12,10,0]  ¦  Create Table[12,120,0]  𝄀
+t_char_out  ¦  CREATE TABLE `t_char_out` (
+  `id` int NOT NULL,
+  `d` char(20) DEFAULT (cast('990101' as date)),
+  PRIMARY KEY (`id`)
+)
+insert into t_char_out(id) values(1);
+insert into t_char_out values(2, default);
+select id,d from t_char_out order by id;
+➤ id[4,32,0]  ¦  d[1,20,0]  𝄀
+1  ¦  1999-01-01  𝄀
+2  ¦  1999-01-01
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
