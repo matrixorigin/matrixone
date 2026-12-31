@@ -59,12 +59,12 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
 | 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | merged |
 | 6.7 | A restart reads only what it needs: 2.5 s with 1M tables | #37003 | merged |
-| 6.8 | The lock service keeps nothing for an account without locks | #37052 | in review |
-| 6.9 | A CN forgets the counters of idle tables without a primary key | #37052 | in review |
-| 6.10 | TN: opening a table finds its rows in memory with the primary key index, not with a scan of all catalog blocks in memory | #37052 | in review |
-| 6.11 | A restart does not search the last checkpoint for tables that the log creates | #37052 | in review |
-| 6.12 | The table statistics job opens tables in the order of the catalog, so the TN reads each catalog block once | #37052 | in review |
-| 6.13 | TN: a database frees the maps of its tables when the tables are unloaded | #37052 | in review |
+| 6.8 | The lock service keeps nothing for an account without locks | #37052 | merged |
+| 6.9 | A CN forgets the counters of idle tables without a primary key | #37052 | merged |
+| 6.10 | TN: opening a table finds its rows in memory with the primary key index, not with a scan of all catalog blocks in memory | #37052 | merged |
+| 6.11 | A restart does not search the last checkpoint for tables that the log creates | #37052 | merged |
+| 6.12 | The table statistics job opens tables in the order of the catalog, so the TN reads each catalog block once | #37052 | merged |
+| 6.13 | TN: a database frees the maps of its tables when the tables are unloaded | #37052 | merged |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap. Done: opening a table leaves out objects that were dropped before the last catalog GC, and objects on disk use less memory. Peak of the full run: 4.9 to 5.2 GiB instead of 5.9 to 6.7. Open: free memory in libc | | in progress |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
