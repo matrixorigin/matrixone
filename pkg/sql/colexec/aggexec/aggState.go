@@ -20,7 +20,6 @@ import (
 	"fmt"
 	io "io"
 	"math"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
@@ -1955,10 +1954,11 @@ type aggExec struct {
 	// write, reused, and freed with the executor.
 	wireScratch *vector.Vector
 	wireView    aggState
-	// countChunks caches COUNT vector addresses for countRows. Only the
-	// last chunk may move as state grows. Replacing or freeing earlier
-	// chunks must invalidate the cache first (see Free and Flush).
-	countChunks []unsafe.Pointer
+	// countChunks caches the address of each chunk's first count for
+	// countRows. Only the last chunk may move as state grows. Replacing or
+	// freeing earlier chunks must invalidate the cache first (see Free and
+	// Flush).
+	countChunks []*int64
 	// mayHoldNarrow is set while a chunk may store narrow sums.
 	mayHoldNarrow bool
 	// objectScratch is the scratch buffer of an Object column's kernels

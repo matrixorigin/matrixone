@@ -205,3 +205,169 @@ func TestCountManyChunksRejectsShortChunk(t *testing.T) {
 		require.Zero(t, chunkArr[int64](exec.state[i].vecs[0])[0])
 	}
 }
+
+// fillEveryChunk counts rows of the first and the last group of each chunk,
+// of a group in between and of no group, through a fill that starts at offset,
+// and adds the rows to want when they count.
+func fillEveryChunk(t *testing.T, exec *groupAggExec, offset int, vecs []*vector.Vector, want []int64, counts bool) {
+	t.Helper()
+	var groups []uint64
+	for first := 0; first < len(want); first += AggBatchSize {
+		last := min(first+AggBatchSize, len(want))
+		groups = append(groups, uint64(first+1), GroupNotMatched, uint64(last), uint64((first+last)/2+1), uint64(last))
+	}
+	require.NoError(t, exec.BatchFill(offset, groups, vecs))
+	if counts {
+		for _, g := range groups {
+			if g != GroupNotMatched {
+				want[g-1]++
+			}
+		}
+	}
+	requireCounts(t, exec, want)
+}
+
+// TestCountManyChunksFromStandby grows a COUNT into preallocated chunks
+// between fills, starting without a chunk and with chunks already counted.
+func TestCountManyChunksFromStandby(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		active int
+	}{
+		{"empty", 0},
+		{"counted", AggBatchSize + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp, done := newCountTestPool(t)
+			defer done()
+			exec := newCountStarExec(mp, AggIdOfCountStar, false, nil).(*groupAggExec)
+			defer exec.Free()
+			want := make([]int64, tc.active)
+			if tc.active > 0 {
+				require.NoError(t, exec.GroupGrow(tc.active))
+				fillEveryChunk(t, exec, 0, nil, want, true)
+				requireCountChunks(t, exec, true)
+			}
+			require.NoError(t, exec.PreAllocateGroups(4*AggBatchSize))
+			standby := make([]*int64, len(exec.standby))
+			for i := range standby {
+				standby[i] = countChunkAddr(&exec.standby[i])
+			}
+			active := len(exec.state)
+			for _, more := range []int{1, AggBatchSize, AggBatchSize - 1, AggBatchSize + 1} {
+				require.NoError(t, exec.GroupGrow(more))
+				want = append(want, make([]int64, more)...)
+				fillEveryChunk(t, exec, 0, nil, want, true)
+				requireCountChunks(t, exec, true)
+				// The new chunks are the preallocated ones, in place.
+				for i := active; i < len(exec.state); i++ {
+					require.True(t, standby[i-active] == countChunkAddr(&exec.state[i]))
+				}
+			}
+			require.Greater(t, len(exec.state), active+1)
+		})
+	}
+}
+
+// TestCountManyChunksOfColumns runs each kind of input that counts all its
+// rows, and those that count none, over a state of several chunks.
+func TestCountManyChunksOfColumns(t *testing.T) {
+	typ := types.T_int64.ToType()
+	const rows, offset = 32, 3
+	column := func(mp *mpool.MPool) (*vector.Vector, error) {
+		vec := vector.NewVec(typ, mp)
+		return vec, vector.AppendFixedList(vec, make([]int64, rows), nil, mp)
+	}
+	constant := func(mp *mpool.MPool) (*vector.Vector, error) {
+		return vector.NewConstFixed(typ, int64(7), rows, mp)
+	}
+	constNull := func(mp *mpool.MPool) (*vector.Vector, error) {
+		return vector.NewConstNull(typ, rows, mp), nil
+	}
+	for _, tc := range []struct {
+		name   string
+		aggID  int64
+		make   func(*mpool.MPool) (*vector.Vector, error)
+		counts bool
+	}{
+		{"column", AggIdOfCountColumn, column, true},
+		{"constant", AggIdOfCountColumn, constant, true},
+		{"constant NULL", AggIdOfCountColumn, constNull, false},
+		{"NULL rows of a constant NULL", AggIdOfCountNullRows, constNull, true},
+		{"NULL rows of a column", AggIdOfCountNullRows, column, false},
+		{"NULL rows of a constant", AggIdOfCountNullRows, constant, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp, done := newCountTestPool(t)
+			defer done()
+			vec, err := tc.make(mp)
+			require.NoError(t, err)
+			defer vec.Free(mp)
+			exec := newCountColumnExec(mp, tc.aggID, false, []types.Type{typ}).(*groupAggExec)
+			defer exec.Free()
+			var want []int64
+			for _, more := range []int{2*AggBatchSize + 5, 9, 2 * AggBatchSize} {
+				require.NoError(t, exec.GroupGrow(more))
+				want = append(want, make([]int64, more)...)
+				fillEveryChunk(t, exec, offset, []*vector.Vector{vec}, want, tc.counts)
+				requireCountChunks(t, exec, tc.counts)
+			}
+		})
+	}
+}
+
+// TestCountManyChunksAfterRefusedGrowth: an allocation refused partway leaves
+// the chunks made before it in the state, and the next fill counts into them.
+func TestCountManyChunksAfterRefusedGrowth(t *testing.T) {
+	const chunks = 4
+	run := func(limit uint64, check func(*groupAggExec, []int64)) uint64 {
+		mp, done := newCountTestPool(t)
+		defer done()
+		registry, account, allocation := newSizedTestAggregateAllocation(t, 512, limit)
+		exec := newCountStarExec(mp, AggIdOfCountStar, false, nil).(*groupAggExec)
+		require.NoError(t, exec.SetAllocationAccount(allocation))
+		defer func() {
+			exec.Free()
+			require.NoError(t, exec.ClearAllocationAccount(allocation))
+			finishTestAggregateAllocation(t, registry, account)
+		}()
+		want := make([]int64, AggBatchSize+1)
+		require.NoError(t, exec.GroupGrow(len(want)))
+		fillEveryChunk(t, exec, 0, nil, want, true)
+		requireCountChunks(t, exec, true)
+		check(exec, want)
+		return account.Snapshot().Used
+	}
+
+	// What four chunks charge is the limit under which a fifth is refused.
+	limit := run(128<<20, func(exec *groupAggExec, want []int64) {
+		require.NoError(t, exec.GroupGrow(chunks*AggBatchSize-len(want)))
+		require.Len(t, exec.state, chunks)
+	})
+	run(limit, func(exec *groupAggExec, want []int64) {
+		require.ErrorIs(t, exec.GroupGrow(chunks*AggBatchSize), mpool.ErrAllocationAccountCapacity)
+		require.Len(t, exec.state, chunks)
+		want = append(want, make([]int64, chunks*AggBatchSize-len(want))...)
+		fillEveryChunk(t, exec, 0, nil, want, true)
+		requireCountChunks(t, exec, true)
+	})
+}
+
+// TestCountManyChunksAfterMovedLastChunk moves the last chunk between fills
+// without adding a chunk: the next fill must count at its new address.
+func TestCountManyChunksAfterMovedLastChunk(t *testing.T) {
+	mp, done := newCountTestPool(t)
+	defer done()
+	exec := newCountStarExec(mp, AggIdOfCountStar, false, nil).(*groupAggExec)
+	defer exec.Free()
+	want := make([]int64, 2*AggBatchSize+1)
+	require.NoError(t, exec.GroupGrow(len(want)))
+	fillEveryChunk(t, exec, 0, nil, want, true)
+
+	last := &exec.state[len(exec.state)-1]
+	old := countChunkAddr(last)
+	require.NoError(t, last.vecs[0].PreExtend(2*AggBatchSize, mp))
+	require.False(t, old == countChunkAddr(last))
+	fillEveryChunk(t, exec, 0, nil, want, true)
+	requireCountChunks(t, exec, true)
+}

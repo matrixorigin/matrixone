@@ -16,10 +16,10 @@ package aggexec
 
 import (
 	"math/bits"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -267,9 +267,10 @@ func (ae *aggExec) countRows(groups []uint64) {
 	}
 }
 
-// countChunkAddr is the address of the counts of a chunk.
-func countChunkAddr(st *aggState) unsafe.Pointer {
-	return unsafe.Pointer(unsafe.SliceData(chunkArr[int64](st.vecs[0])))
+// countChunkAddr is the address of the first count of a chunk. The chunk may
+// have no group yet, but has room for one.
+func countChunkAddr(st *aggState) *int64 {
+	return &vector.MustFixedColAsSlice[int64](st.vecs[0], 1)[0]
 }
 
 // refreshCountChunks brings ae.countChunks up to date after ae.state got
@@ -303,8 +304,8 @@ func (ae *aggExec) refreshCountChunks() {
 // row therefore reads its group id, the address of its chunk and the count,
 // nothing else, and one compare finds both the unmatched row, whose id wraps
 // around, and an id out of range.
-func countManyChunks(chunks []unsafe.Pointer, total uint64, groups []uint64) {
-	base := unsafe.Pointer(unsafe.SliceData(chunks))
+func countManyChunks(chunks []*int64, total uint64, groups []uint64) {
+	base := &chunks[0]
 	i := 0
 	for ; i+4 <= len(groups); i += 4 {
 		a, b, c, d := groups[i]-1, groups[i+1]-1, groups[i+2]-1, groups[i+3]-1
@@ -339,10 +340,9 @@ func countManyChunks(chunks []unsafe.Pointer, total uint64, groups []uint64) {
 }
 
 // countAddr is the address of the count of the zero-based group g, which must
-// be in range; chunks points to the addresses of the chunks.
-func countAddr(chunks unsafe.Pointer, g uint64) *int64 {
-	chunk := *(*unsafe.Pointer)(unsafe.Add(chunks, (g>>aggBatchSizeShift)*8))
-	return (*int64)(unsafe.Add(chunk, (g&aggBatchSizeMask)*8))
+// be in range; chunks points to the first of the chunk addresses.
+func countAddr(chunks **int64, g uint64) *int64 {
+	return util.UnsafeAt(*util.UnsafeAt(chunks, g>>aggBatchSizeShift), g&aggBatchSizeMask)
 }
 
 // checkUnmatched panics unless g, a zero-based group out of range, is that of
