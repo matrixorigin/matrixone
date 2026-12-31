@@ -155,6 +155,7 @@ func (s *store) newTAEStorage(
 		CacheSize:         s.cfg.GCCfg.CacheSize,
 		GCMergeCount:      s.cfg.GCCfg.GCMergeCount,
 		GCScanCount:       s.cfg.GCCfg.GCScanCount,
+		GCAccountPaging:   s.cfg.GCCfg.GCAccountPaging,
 		GCestimateRows:    s.cfg.GCCfg.GCestimateRows,
 		GCProbility:       s.cfg.GCCfg.GCProbility,
 		GCDeleteTimeout:   s.cfg.GCCfg.GCDeleteTimeout.Duration,

@@ -67,3 +67,18 @@ func TestLogServiceMaxWALRecordSizeConfig(t *testing.T) {
 	assert.Equal(t, toml.ByteSize(64*1024*1024), cfg.LogService.MaxWALRecordSize)
 	assert.Equal(t, toml.ByteSize(32*1024*1024), cfg.LogService.ReceiverMaxMessageSize)
 }
+
+func TestGCAccountPagingRequiresOptIn(t *testing.T) {
+	cfg := Config{UUID: "tn1"}
+	requireValid := func(want bool) {
+		t.Helper()
+		if assert.NoError(t, cfg.Validate()) {
+			assert.Equal(t, want, cfg.GCCfg.GCAccountPaging)
+		}
+	}
+	requireValid(false)
+	_, err := btoml.Decode("[GCCfg]\ngc-account-paging = true", &cfg)
+	if assert.NoError(t, err) {
+		requireValid(true)
+	}
+}

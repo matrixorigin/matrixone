@@ -36,6 +36,10 @@ func (e ObjectMeta) MustTombstoneMeta() ObjectDataMeta {
 	return objectMetaV3(e[IOEntryHeaderSize:]).MustTombstoneMeta()
 }
 
+func (e ObjectMeta) SubMetaCount() uint16 {
+	return objectMetaV3(e[IOEntryHeaderSize:]).SubMetaCount()
+}
+
 func (e ObjectMeta) SubMeta(pos uint16) (ObjectDataMeta, bool) {
 	return objectMetaV3(e[IOEntryHeaderSize:]).SubMeta(pos)
 }

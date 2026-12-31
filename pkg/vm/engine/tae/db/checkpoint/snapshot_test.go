@@ -234,3 +234,13 @@ func TestListLatestSnapshotCheckpoint(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
 	require.Equal(t, 2, calls)
 }
+
+func TestSortAndDedupEntriesPreservesDistinctTypes(t *testing.T) {
+	g1 := NewCheckpointEntry("s", types.TS{}, types.BuildTS(100, 0), ET_Global)
+	g2 := NewCheckpointEntry("s", types.TS{}, types.BuildTS(100, 0), ET_Global)
+	i1 := NewCheckpointEntry("s", types.TS{}, types.BuildTS(100, 0), ET_Incremental)
+	got := sortAndDedupEntries([]*CheckpointEntry{i1, g1, g2})
+	require.Len(t, got, 2)
+	require.Equal(t, ET_Global, got[0].entryType)
+	require.Equal(t, ET_Incremental, got[1].entryType)
+}
