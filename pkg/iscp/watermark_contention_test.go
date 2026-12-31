@@ -149,7 +149,15 @@ func TestWatermarkBatchYieldsToRetirement(t *testing.T) {
 	var rows int
 	require.NoError(t, db.QueryRowContext(ctx, "select count(*) from watermark_contention.jobs where watermark='1-0' and cast(json_extract(job_status,'$.LSN') as unsigned)=5 and drop_at is not null").Scan(&rows))
 	require.Equal(t, 2, rows, "no prefix of the failed batch may become durable")
-	// A subsequent normal flush commits both rows through the same owner.
+	// A lagging scheduler still sees Completed, but neither retired row
+	// can accept progress even after the lock conflict has gone away.
+	syncCommit(service, peerService)
+	require.ErrorContains(t, flush(), "iscp flush watermark affected 0 rows")
+	require.Equal(t, []types.TS{types.BuildTS(1, 0), types.BuildTS(1, 0)}, persisted())
+
+	// Restore the fixture to live rows for the normal retry.
+	_, err = db.ExecContext(ctx, "update watermark_contention.jobs set drop_at=null where account_id=1")
+	require.NoError(t, err)
 	syncCommit(service, peerService)
 	require.NoError(t, flush())
 	syncCommit(peerService, service)
