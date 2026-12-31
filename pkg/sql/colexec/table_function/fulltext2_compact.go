@@ -81,16 +81,21 @@ func (u *fulltext2CompactState) start(tf *TableFunction, proc *process.Process, 
 		if !v.IsConst() {
 			return moerr.NewInternalError(proc.Ctx, "fulltext2_compact: args must be string constants")
 		}
+		// A constant NULL from an outer query has no value to read. Do not take
+		// it for a default: a merge with the wrong format drops the index content.
+		if len(v.GetData()) == 0 {
+			return moerr.NewInvalidInput(proc.Ctx, "fulltext2_compact: args cannot be NULL")
+		}
 	}
 	u.tblcfg = fulltext2.TableConfig{
-		DbName:        constStringArg(tf.ctr.argVecs[0]),
-		IndexTable:    constStringArg(tf.ctr.argVecs[1]),
-		MetadataTable: constStringArg(tf.ctr.argVecs[2]),
+		DbName:        tf.ctr.argVecs[0].UnsafeGetStringAt(0),
+		IndexTable:    tf.ctr.argVecs[1].UnsafeGetStringAt(0),
+		MetadataTable: tf.ctr.argVecs[2].UnsafeGetStringAt(0),
 	}
 	if u.tblcfg.DbName == "" || u.tblcfg.IndexTable == "" || u.tblcfg.MetadataTable == "" {
 		return moerr.NewInternalError(proc.Ctx, "fulltext2_compact: db/store/meta must be non-empty")
 	}
-	c, err := strconv.ParseInt(constStringArg(tf.ctr.argVecs[3]), 10, 64)
+	c, err := strconv.ParseInt(tf.ctr.argVecs[3].UnsafeGetStringAt(0), 10, 64)
 	if err != nil {
 		return moerr.NewInvalidInput(proc.Ctx, "fulltext2_compact: capacity must be an integer")
 	}
@@ -99,11 +104,6 @@ func (u *fulltext2CompactState) start(tf *TableFunction, proc *process.Process, 
 	// position-free index's MERGE rebuilds position-free (no re-added positions).
 	if len(tf.ctr.argVecs) > 4 {
 		if pv := tf.ctr.argVecs[4]; pv != nil && pv.IsConst() && pv.Length() > 0 {
-			// A merge with the wrong format drops the index content, so a NULL must
-			// not count as positional.
-			if pv.IsConstNull() {
-				return moerr.NewInvalidInput(proc.Ctx, "fulltext2_compact: position_free cannot be NULL")
-			}
 			u.tblcfg.PositionFree = pv.UnsafeGetStringAt(0) == "true"
 		}
 	}
@@ -111,7 +111,7 @@ func (u *fulltext2CompactState) start(tf *TableFunction, proc *process.Process, 
 	// to DefaultPostingCapacity in CompactSegments so the fresh base stays memory-bounded.
 	if len(tf.ctr.argVecs) > 5 {
 		if cv := tf.ctr.argVecs[5]; cv != nil && cv.IsConst() && cv.Length() > 0 {
-			if pc, perr := strconv.ParseInt(constStringArg(cv), 10, 64); perr == nil {
+			if pc, perr := strconv.ParseInt(cv.UnsafeGetStringAt(0), 10, 64); perr == nil {
 				u.postingCap = pc
 			}
 		}

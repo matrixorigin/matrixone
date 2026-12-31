@@ -32,7 +32,7 @@ select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_crea
 select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_compact(o.k, 'a', 'b', '1') g;
 select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_compact('a', 'b', 'c', o.k) g;
 select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_compact('a', 'b', 'c', '1', o.k) g;
-select g.* from fulltext2_compact('a', 'b', 'c', '1', cast(null as varchar)) g;
+select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_compact('a', 'b', 'c', '1', 'true', o.k) g;
 select g.* from (select cast(null as varchar) as k) o cross apply hnsw_create('{"op_type":"vector_l2_ops","m":"16"}', o.k) g;
 select g.* from (select cast(null as varchar) as k) o cross apply ivf_create('{"lists":"1","op_type":"vector_l2_ops"}', o.k) g;
 drop table null_args;
