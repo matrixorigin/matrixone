@@ -2188,36 +2188,20 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 		// already running
 		if val, ok := exec.runningReaders.Load(key); ok {
 			if reader, ok := val.(cdc.ChangeReader); ok {
-				readerInfo := reader.GetTableInfo()
-				// wait the old reader to stop
-				if info.OnlyDiffinTblId(readerInfo) {
-					if _, stopping := exec.readerShutdowns.Load(reader); stopping {
+				if readerInfo := reader.GetTableInfo(); readerInfo != nil && readerInfo.SourceTblId != info.SourceTblId {
+					// The name now refers to another physical table. Stop the
+					// old reader; a later scan starts the replacement after
+					// it has published its final checkpoint.
+					if exec.stopReader(key, reader) {
 						logutil.Info(
-							"cdc.frontend.task.skip_wait_removed_reader_shutdown",
+							"cdc.frontend.task.stop_replaced_reader",
 							zap.String("table", key),
 							zap.Uint64("old-table-id", readerInfo.SourceTblId),
 							zap.Uint64("new-table-id", info.SourceTblId),
 						)
-						continue
 					}
-					logutil.Info(
-						"cdc.frontend.task.wait_old_reader",
-						zap.String("table", key),
-						zap.Uint64("old-table-id", readerInfo.SourceTblId),
-						zap.Uint64("new-table-id", info.SourceTblId),
-					)
-					// A reader published after Pause's first Close pass must not
-					// make this callback block the second pass.
-					if !exec.isCurrentCallbackGeneration(callbackGeneration) {
-						return nil
-					}
-					reader.Wait()
-					if !exec.isCurrentCallbackGeneration(callbackGeneration) {
-						return nil
-					}
-				} else {
-					continue
 				}
+				continue
 			}
 		}
 
@@ -2284,7 +2268,6 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 			continue
 		}
 
-		info.IdChanged = newTableInfo.IdChanged
 		successCount++
 		logutil.Info(
 			"cdc.frontend.task.add_exec_pipeline_success",
@@ -2512,12 +2495,6 @@ func (exec *CDCTaskExecutor) addExecPipelineForTable(
 	info *cdc.DbTableInfo,
 	txnOp client.TxnOperator,
 ) (err error) {
-	// for ut
-	if objectio.CDCAddExecConsumeTruncateInjected() {
-		info.IdChanged = false
-		return nil
-	}
-
 	if objectio.CDCAddExecErrInjected() {
 		return moerr.NewInternalErrorNoCtx("CDC_AddExecPipelineForTable_ERR")
 	}
@@ -2544,6 +2521,11 @@ func (exec *CDCTaskExecutor) addExecPipelineForTable(
 
 	tableDef, err := cdc.GetTableDef(ctx, txnOp, exec.cnEngine, info.SourceTblId)
 	if err != nil {
+		return
+	}
+	if info.IdChanged, err = cdc.SourceReplacedSince(
+		ctx, exec.cnEngine, txnOp, info, watermark, tableDef, exec.sinkUri.SinkTyp == cdc.CDCSinkType_MO,
+	); err != nil {
 		return
 	}
 

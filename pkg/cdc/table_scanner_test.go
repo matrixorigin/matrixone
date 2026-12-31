@@ -1270,7 +1270,8 @@ func TestTableScanner_UpdateTableInfo(t *testing.T) {
 	accountMap = td.Mp[1]
 	tblInfo = accountMap["db1.tbl1"]
 	assert.Equal(t, uint64(1002), tblInfo.SourceTblId)
-	assert.True(t, tblInfo.IdChanged)
+	// The detector reports facts; the executor compares them with the checkpoint.
+	assert.False(t, tblInfo.IdChanged)
 }
 
 func TestTableScanner_PrintActiveRunners(t *testing.T) {
