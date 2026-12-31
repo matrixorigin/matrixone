@@ -58,7 +58,7 @@ func TestCountManyChunksWhileGrowing(t *testing.T) {
 		exec := newCountStarExec(mp, AggIdOfCountStar, false, nil).(*groupAggExec)
 		defer exec.Free()
 		rng := rand.New(rand.NewSource(7))
-		var want []int64
+		want := make([]int64, 0, 12*AggBatchSize)
 		for step, more := range []int{
 			5, AggBatchSize - 6, 1, 1, 3, 100, AggBatchSize, 1, 3*AggBatchSize - 109, 1, 5*AggBatchSize + 7, 40,
 		} {
@@ -242,7 +242,7 @@ func TestCountManyChunksFromStandby(t *testing.T) {
 			defer done()
 			exec := newCountStarExec(mp, AggIdOfCountStar, false, nil).(*groupAggExec)
 			defer exec.Free()
-			want := make([]int64, tc.active)
+			want := make([]int64, tc.active, 6*AggBatchSize)
 			if tc.active > 0 {
 				require.NoError(t, exec.GroupGrow(tc.active))
 				fillEveryChunk(t, exec, 0, nil, want, true)
@@ -305,7 +305,7 @@ func TestCountManyChunksOfColumns(t *testing.T) {
 			defer vec.Free(mp)
 			exec := newCountColumnExec(mp, tc.aggID, false, []types.Type{typ}).(*groupAggExec)
 			defer exec.Free()
-			var want []int64
+			want := make([]int64, 0, 5*AggBatchSize)
 			for _, more := range []int{2*AggBatchSize + 5, 9, 2 * AggBatchSize} {
 				require.NoError(t, exec.GroupGrow(more))
 				want = append(want, make([]int64, more)...)
