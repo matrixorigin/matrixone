@@ -298,7 +298,9 @@ type txnClient struct {
 
 	// activeTxns is sharded to reduce lock contention.
 	// Use getActiveTxnShard() to get the shard for a given txnID.
-	activeTxns [activeTxnShards]activeTxnShard
+	activeTxns             [activeTxnShards]activeTxnShard
+	admissions             [activeTxnShards]admissionShard
+	admissionShardSequence atomic.Uint32
 
 	lifecycle txnClientLifecycle
 
@@ -1009,8 +1011,18 @@ func (client *txnClient) GCSnapshots(end timestamp.Timestamp, limit int) (
 		}
 		return true
 	}
-	// Queue first. A concurrent promotion may be counted twice, never
-	// missed. Each owner pins the operator generation during the read.
+	// Follow ownership in publication order. End can remove a statement
+	// after New publishes its reader. Never take an admission's own lock
+	// here: the snapshot is immutable and End takes the shard lock last.
+	for i := range client.admissions {
+		s := &client.admissions[i]
+		s.Lock()
+		for a := range s.live {
+			add(a.snapshot)
+		}
+		s.Unlock()
+	}
+	// A concurrent promotion may be counted twice, never missed.
 	client.mu.RLock()
 	for op := client.mu.waitActiveTxns.head; op != nil; op = op.reset.waiter.next {
 		collect(op)
@@ -1051,6 +1063,12 @@ func (client *txnClient) WaitLogTailAppliedAt(
 func (client *txnClient) GetLatestSnapshot(
 	ctx context.Context, minimum timestamp.Timestamp,
 ) (timestamp.Timestamp, error) {
+	return client.getLatestSnapshot(ctx, minimum, nil)
+}
+
+func (client *txnClient) getLatestSnapshot(
+	ctx context.Context, minimum timestamp.Timestamp, admission *SnapshotAdmission,
+) (timestamp.Timestamp, error) {
 	if client.isClosed() {
 		return timestamp.Timestamp{}, moerr.NewClientClosedNoCtx()
 	}
@@ -1082,6 +1100,13 @@ func (client *txnClient) GetLatestSnapshot(
 	}
 	if err := ctx.Err(); err != nil {
 		return timestamp.Timestamp{}, err
+	}
+	if admission != nil {
+		if snapshot.IsEmpty() || !snapshot.Greater(minimum) {
+			return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "snapshot admission has no current snapshot")
+		}
+		admission.publish(snapshot)
+		return admission.snapshot, nil
 	}
 	return snapshot, nil
 }

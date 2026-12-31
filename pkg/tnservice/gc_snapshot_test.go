@@ -54,7 +54,8 @@ func (c *snapshotClient) NewRequest(method query.CmdMethod) *query.Request {
 	return &query.Request{}
 }
 func (c *snapshotClient) Release(*query.Response) { c.released++ }
-func (c *snapshotClient) SendMessage(ctx context.Context, address string, _ *query.Request) (*query.Response, error) {
+func (c *snapshotClient) SendMessage(ctx context.Context, address string, req *query.Request) (*query.Response, error) {
+	require.Nil(c.t, req.GCCheckpointEnd)
 	_, ok := ctx.Deadline()
 	require.True(c.t, ok)
 	var ts types.TS
@@ -261,6 +262,16 @@ func (c *pointClient) Release(resp *query.Response) {
 	clear(resp.MinTimestampResponse.Snapshots)
 }
 
+func TestGCAutomaticProbeRequiresCheckpointEnd(t *testing.T) {
+	s := store{}
+	for _, end := range []types.TS{{}, types.BuildTS(-1, 0)} {
+		points, complete, err := s.activeSnapshots(t.Context(), end)
+		require.ErrorContains(t, err, "invalid automatic GC checkpoint end")
+		require.False(t, complete)
+		require.Nil(t, points)
+	}
+}
+
 func TestGCCollectsSnapshotsAcrossGenerations(t *testing.T) {
 	end := types.BuildTS(77, 3)
 	a, b := end.Prev().Prev().ToTimestamp(), end.Prev().ToTimestamp()
@@ -280,23 +291,29 @@ func TestGCCollectsSnapshotsAcrossGenerations(t *testing.T) {
 	require.Equal(t, []types.TS{end.Prev().Prev(), end.Prev(), end}, points)
 	require.Equal(t, 2, c.released)
 
-	// A minimum-only peer can prove no overlap, but cannot describe an
-	// overlapping window. An old addressed process still needs validation.
-	c.reports["new"] = &query.MinTimestampResponse{CNID: "cn", CNGeneration: 2, MinTimestamp: end.Next().ToTimestamp()}
-	c.reports["old"] = &query.MinTimestampResponse{CNID: "cn", CNGeneration: 1, MinTimestamp: a}
-	points, complete, err = s.activeSnapshots(t.Context(), end)
-	require.NoError(t, err)
-	require.False(t, complete)
-	require.Nil(t, points)
-	c.reports["old"].MinTimestamp = timestamp.Timestamp{}
+	// A complete empty set is valid when every reader is idle or newer.
+	c.reports["new"] = &query.MinTimestampResponse{CNID: "cn", CNGeneration: 2, MinTimestamp: end.Next().ToTimestamp(), SnapshotsComplete: true}
+	c.reports["old"] = &query.MinTimestampResponse{CNID: "cn", CNGeneration: 1, SnapshotsComplete: true}
 	points, complete, err = s.activeSnapshots(t.Context(), end)
 	require.NoError(t, err)
 	require.True(t, complete)
 	require.Empty(t, points)
+
+	// An older peer lacks a completeness proof for any reported minimum.
+	c.reports["old"].SnapshotsComplete = false
+	for _, minimum := range []timestamp.Timestamp{{}, end.Next().ToTimestamp(), a} {
+		c.reports["old"].MinTimestamp = minimum
+		points, complete, err = s.activeSnapshots(t.Context(), end)
+		require.NoError(t, err)
+		require.Falsef(t, complete, "minimum %v", minimum)
+		require.Nil(t, points)
+	}
+
+	// Deferring on the first generation must not hide a failed second probe.
+	c.reports["new"].SnapshotsComplete = false
 	c.reports["old"].CNGeneration = 2
 	_, _, err = s.activeSnapshots(t.Context(), end)
 	require.ErrorContains(t, err, "generation 1")
-	c.reports["new"].MinTimestamp = b
 	delete(c.reports, "old")
 	_, _, err = s.activeSnapshots(t.Context(), end)
 	require.ErrorIs(t, err, context.DeadlineExceeded)

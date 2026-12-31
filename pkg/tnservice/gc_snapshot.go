@@ -48,6 +48,10 @@ type gcReaders struct {
 // A false result means the caller must defer the entire window. A missing
 // reader is an error even if some other reader already requires deferral.
 func (s *store) activeSnapshots(ctx context.Context, end types.TS) ([]types.TS, bool, error) {
+	// An empty bound selects the manual, minimum-only protocol.
+	if end.IsEmpty() || !end.Valid() {
+		return nil, false, moerr.NewInternalError(ctx, "invalid automatic GC checkpoint end")
+	}
 	readers := gcReaders{end: end}
 	if err := s.collectGCReaders(ctx, &readers); err != nil {
 		return nil, false, err
@@ -125,14 +129,14 @@ func (r *gcReaders) add(ctx context.Context, report *query.MinTimestampResponse)
 	if r.end.IsEmpty() {
 		return nil // Manual GC asks only for the minimum.
 	}
-	affected := !ts.IsEmpty() && ts.LE(&r.end)
 	if !report.SnapshotsComplete {
 		if len(report.Snapshots) != 0 {
 			return moerr.NewInternalError(ctx, "partial GC snapshot report")
 		}
-		// Older CNs and overflow replies can only prove the window safe
-		// when even their oldest snapshot is newer than its end.
-		r.deferred = r.deferred || affected
+		// A minimum-only CN cannot attest to queued or superseded views
+		// or logtail progress, even when its active minimum is empty or new.
+		// Keep probing the remaining generations for identity and RPC errors.
+		r.deferred = true
 		return nil
 	}
 	if len(report.Snapshots) > query.MaxGCSnapshots {
@@ -141,6 +145,7 @@ func (r *gcReaders) add(ctx context.Context, report *query.MinTimestampResponse)
 	if len(r.points)+len(report.Snapshots) > maxClusterSnapshots {
 		r.deferred = true
 	}
+	affected := !ts.IsEmpty() && ts.LE(&r.end)
 	foundMin := false
 	for _, snapshot := range report.Snapshots {
 		point := types.TimestampToTS(snapshot)

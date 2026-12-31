@@ -993,12 +993,13 @@ func (tc *txnOperator) snapshotsForGC() (timestamp.Timestamp, statementSnapshots
 func (tc *txnOperator) SetSnapshotTS(ts timestamp.Timestamp) {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
-	tc.setSnapshotTSLocked(ts)
+	tc.setSnapshotTSLocked(ts, nil)
 }
 
-func (tc *txnOperator) setSnapshotTSLocked(ts timestamp.Timestamp) {
+func (tc *txnOperator) setSnapshotTSLocked(ts timestamp.Timestamp, waiter TimestampWaiter) {
 	tc.catalogReadRevision.Add(1)
 	tc.snapshotMu.Lock()
+	ts = snapshotAtPublication(ts, waiter)
 	if prev := tc.mu.txn.SnapshotTS; !prev.IsEmpty() && !prev.Equal(ts) {
 		tc.priorSnapshots.remember(types.TimestampToTS(prev))
 	}
@@ -1079,7 +1080,7 @@ func (tc *txnOperator) updateSnapshot(
 	if err != nil {
 		return err
 	}
-	tc.setSnapshotTSLocked(next)
+	tc.setSnapshotTSLocked(next, tc.timestampWaiter)
 	return nil
 }
 
@@ -1125,7 +1126,7 @@ func (tc *txnOperator) ApplySnapshot(data []byte) error {
 		}
 	}
 	if tc.mu.txn.SnapshotTS.Less(snapshot.Txn.SnapshotTS) {
-		tc.setSnapshotTSLocked(snapshot.Txn.SnapshotTS)
+		tc.setSnapshotTSLocked(snapshot.Txn.SnapshotTS, nil)
 	}
 	if snapshot.Txn.RequireAutoIncrEpochFenceCommit {
 		tc.mu.txn.RequireAutoIncrEpochFenceCommit = true

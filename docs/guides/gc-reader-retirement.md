@@ -8,12 +8,16 @@ Automatic GC protects object versions whose lifetime overlaps a reported
 reader snapshot. An idle transaction can retain the versions visible at
 its snapshot while GC reclaims versions created and retired later. After
 the reader ends, a subsequent eligible global checkpoint can reclaim
-the retained versions. The manual command still uses the minimum.
+the retained versions. A statement keeps its authorization snapshot
+between independent reads, even when it has no open transaction. The
+manual command still uses the minimum, including live admissions.
 
 A missing response, a different process generation at the same address
 or a CN that has yet to apply the checkpoint end prevents reclamation.
-An overlapping minimum without a complete set also defers the pass.
-This can happen during a rolling upgrade, when a CN has over 4,096 old
+An incomplete snapshot report also defers the pass, even if its minimum
+is empty or newer than the checkpoint. Upgrade CNs before the TN. Wait
+for old generations to drain before expecting automatic GC to resume.
+Incomplete reports can also occur when a CN has over 4,096 old
 snapshot points, when the TN receives over 65,536 points, or when a
 statement has advanced too many times to account for every old view.
 Look for GC-deferred-incomplete-reader-snapshots and check old transactions

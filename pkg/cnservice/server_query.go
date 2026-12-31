@@ -491,8 +491,9 @@ func (s *service) handleGetMinTimestamp(ctx context.Context, req *query.Request,
 	resp.MinTimestampResponse = report
 	if end := req.GetGCCheckpointEnd(); end != nil {
 		// New snapshots start at the applied logtail timestamp plus one.
-		// While behind, a CN could admit an old reader after this scan.
-		if s.timestampWaiter != nil && s.timestampWaiter.LatestTS().Less(*end) {
+		// Without proof of progress through end, a CN could admit an old
+		// reader after this scan.
+		if s.timestampWaiter == nil || s.timestampWaiter.LatestTS().Less(*end) {
 			return moerr.NewInternalErrorf(ctx, "GC waiting for CN %s to apply checkpoint end %s", s.cfg.UUID, end.DebugString())
 		}
 		if sampler, ok := s._txnClient.(interface {

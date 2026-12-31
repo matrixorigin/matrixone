@@ -1936,7 +1936,10 @@ func TestGCMinTimestampIncludesBoundedSnapshots(t *testing.T) {
 	require.NoError(t, decoded.Unmarshal(wire))
 	require.Equal(t, &end, decoded.GCCheckpointEnd)
 
-	s := &service{cfg: &Config{UUID: "cn"}, viewMetadataAdmissionGeneration: 17, _txnClient: gcSnapshotSampler{t: t}}
+	s := &service{
+		cfg: &Config{UUID: "cn"}, viewMetadataAdmissionGeneration: 17,
+		_txnClient: gcSnapshotSampler{t: t}, timestampWaiter: gcTimestampWaiter{latest: end},
+	}
 	var resp query.Response
 	require.NoError(t, s.handleGetMinTimestamp(t.Context(), &decoded, &resp, nil))
 	wire, err = resp.Marshal()
@@ -1959,8 +1962,11 @@ func (w gcTimestampWaiter) LatestTS() timestamp.Timestamp { return w.latest }
 func TestGCMinTimestampChecksLogtailBeforeSampling(t *testing.T) {
 	end := timestamp.Timestamp{PhysicalTime: 93, LogicalTime: 3}
 	req := &query.Request{GCCheckpointEnd: &end}
-	s := &service{cfg: &Config{UUID: "cn"}, _txnClient: gcSnapshotSampler{t: t}, timestampWaiter: gcTimestampWaiter{latest: end.Prev()}}
+	s := &service{cfg: &Config{UUID: "cn"}, _txnClient: gcSnapshotSampler{t: t}}
 	var resp query.Response
+	require.ErrorContains(t, s.handleGetMinTimestamp(t.Context(), req, &resp, nil), "apply checkpoint end")
+	require.False(t, resp.MinTimestampResponse.SnapshotsComplete)
+	s.timestampWaiter = gcTimestampWaiter{latest: end.Prev()}
 	require.ErrorContains(t, s.handleGetMinTimestamp(t.Context(), req, &resp, nil), "apply checkpoint end")
 	require.False(t, resp.MinTimestampResponse.SnapshotsComplete)
 	s.timestampWaiter = gcTimestampWaiter{latest: end}
