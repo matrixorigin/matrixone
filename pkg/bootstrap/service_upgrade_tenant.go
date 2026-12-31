@@ -519,15 +519,17 @@ func drainUpgradeTenants(ctx context.Context, fn func() (bool, error)) error {
 	}
 }
 
+// tenantPageSize is the number of accounts for which one transaction adds tasks.
+const tenantPageSize = 1024
+
 func fetchTenantPage(after int32, txn executor.TxnExecutor) ([]int32, error) {
-	const pageSize = 128
-	sql := fmt.Sprintf("select account_id from mo_account where account_id > %d order by account_id limit %d", after, pageSize)
+	sql := fmt.Sprintf("select account_id from mo_account where account_id > %d order by account_id limit %d", after, tenantPageSize)
 	res, err := txn.Exec(sql, executor.StatementOption{})
 	if err != nil {
 		return nil, err
 	}
 	defer res.Close()
-	ids := make([]int32, 0, pageSize)
+	ids := make([]int32, 0, tenantPageSize)
 	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
 		for i := 0; i < rows; i++ {
 			ids = append(ids, vector.GetFixedAtWithTypeCheck[int32](cols[0], i))

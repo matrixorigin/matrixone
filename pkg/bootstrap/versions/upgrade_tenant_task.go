@@ -15,7 +15,9 @@
 package versions
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -30,6 +32,24 @@ func AddUpgradeTenantTask(
 	fromAccountID int32,
 	toAccountID int32,
 	txn executor.TxnExecutor) error {
+	return AddUpgradeTenantTasks(upgradeID, version, [][2]int32{{fromAccountID, toAccountID}}, txn)
+}
+
+// AddUpgradeTenantTasks adds a task for each range of accounts, first and last
+// one included.
+func AddUpgradeTenantTasks(
+	upgradeID uint64,
+	version string,
+	ranges [][2]int32,
+	txn executor.TxnExecutor) error {
+	var values strings.Builder
+	for i, r := range ranges {
+		if i > 0 {
+			values.WriteString(", ")
+		}
+		fmt.Fprintf(&values, "(%d, '%s', %d, %d, %d, current_timestamp(), current_timestamp())",
+			upgradeID, version, r[0], r[1], No)
+	}
 	sql := fmt.Sprintf(`insert into %s (
 			upgrade_id,
 			target_version,
@@ -37,13 +57,9 @@ func AddUpgradeTenantTask(
 			to_account_id,
 			ready,
 			create_at,
-			update_at) values (%d, '%s', %d, %d, %d, current_timestamp(), current_timestamp())`,
+			update_at) values %s`,
 		catalog.MOUpgradeTenantTable,
-		upgradeID,
-		version,
-		fromAccountID,
-		toAccountID,
-		No)
+		values.String())
 	res, err := txn.Exec(sql, executor.StatementOption{})
 	if err != nil {
 		return err
@@ -300,7 +316,9 @@ func UpgradeTenantVersion(
 }
 
 func IsConflictError(err error) bool {
-	return moerr.IsMoErrCode(err, moerr.ErrLockConflict)
+	// The error of the rollback can be joined to the conflict.
+	var e *moerr.Error
+	return errors.As(err, &e) && moerr.IsMoErrCode(e, moerr.ErrLockConflict)
 }
 
 // HasUnreadyTaskOfTenant returns true if the task of the account's range is not
