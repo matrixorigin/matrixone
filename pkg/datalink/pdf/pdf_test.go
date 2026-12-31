@@ -163,3 +163,15 @@ func TestTrimmedTextLimit(t *testing.T) {
 		require.ErrorContains(t, text.write("!", len("一\n 二")), "Data too long for blob")
 	}
 }
+
+func TestTSVEmptyWords(t *testing.T) {
+	const row = "5 1 0 0 0 0 1 2 3 4 100 "
+	for _, blank := range []string{"", "   ", "\t"} {
+		tsv := "header\n" + row + blank + "\n" + row + "a\n" + row + blank + "\n" + row + "b\n" + row + blank + "\n"
+		got, err := readTSV(strings.NewReader(tsv), 4)
+		require.NoError(t, err)
+		require.Equal(t, "a  b", string(got))
+		_, err = readTSV(strings.NewReader(tsv), 3)
+		require.ErrorContains(t, err, "Data too long for blob")
+	}
+}

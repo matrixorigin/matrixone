@@ -272,3 +272,26 @@ func TestBoundedWordTextChunks(t *testing.T) {
 	_, err := readText(strings.NewReader("<p><r><t>ok</t><t>&bogus;</t></r></p>"), 100)
 	require.Error(t, err)
 }
+
+func TestBoundedWordComments(t *testing.T) {
+	// Neither a comment after character data nor a comment between tags
+	// contributes to the text. Exercise the decoder's one-byte lookahead.
+	var compressed bytes.Buffer
+	z := zip.NewWriter(&compressed)
+	w, err := z.Create("word/document.xml")
+	require.NoError(t, err)
+	comment := "<!--" + strings.Repeat("abc-", 1<<15) + "x-->"
+	_, err = io.WriteString(w, "<p>"+comment+"<r><t>a"+comment+"b</t></r></p>")
+	require.NoError(t, err)
+	require.NoError(t, z.Close())
+	got, err := GetPlainTextLimited(compressed.Bytes(), 3)
+	require.NoError(t, err)
+	require.Equal(t, "ab\n", string(got))
+	_, err = GetPlainTextLimited(compressed.Bytes(), 2)
+	require.ErrorContains(t, err, "Data too long for blob")
+
+	for _, suffix := range []string{"--bad-->", ""} {
+		_, err := readText(strings.NewReader("<!--"+strings.Repeat("a", (32<<10)-5)+suffix), 3)
+		require.Error(t, err)
+	}
+}

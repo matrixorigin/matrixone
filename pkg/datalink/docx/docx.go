@@ -171,29 +171,30 @@ func GetPlainTextLimited(data []byte, limit int) ([]byte, error) {
 }
 
 // xml.Decoder buffers a complete token. Split long character data at safe
-// boundaries with an empty comment (or adjacent CDATA sections). The decoder
-// still owns XML validation, entity expansion and CRLF normalization.
+// boundaries with an empty comment, and split long CDATA and comments into
+// adjacent sections. The decoder still validates the XML and expands entities.
 type wordXMLInput struct {
 	*bufio.Reader
-	pending             string
-	offset              int64
-	remaining           int
-	chunk               int
-	data, cdata, entity bool
-	prev                byte
+	pending                      string
+	offset                       int64
+	remaining                    int
+	chunk                        int
+	data, cdata, comment, entity bool
+	prev                         byte
 }
 
 func (r *wordXMLInput) token(d *xml.Decoder, limit int) (xml.Token, error) {
 	// After ordinary character data the decoder may already hold the '<'.
-	prefix := "<![CDATA["
+	prefix, comment := "<![CDATA[", "<!--"
 	if d.InputOffset() < r.offset {
-		prefix = prefix[1:]
+		prefix, comment = prefix[1:], comment[1:]
 	}
-	r.cdata = r.pending == "<![CDATA["
+	r.cdata, r.comment = r.pending == "<![CDATA[", r.pending == "<!--"
 	r.data = false
 	if r.pending == "" {
 		b, _ := r.Peek(len(prefix))
 		r.cdata = string(b) == prefix
+		r.comment = bytes.HasPrefix(b, []byte(comment))
 		r.data = d.InputOffset() == r.offset && len(b) != 0 && b[0] != '<'
 	}
 	r.remaining = max(limit+1, 64<<10)
@@ -203,6 +204,11 @@ func (r *wordXMLInput) token(d *xml.Decoder, limit int) (xml.Token, error) {
 
 // Never split a character, CRLF pair, entity or the CDATA terminator.
 func (r *wordXMLInput) canSplit() bool {
+	if r.comment {
+		// Keep "--" and its following byte together so that the decoder
+		// checks the terminator and rejects malformed comments.
+		return r.prev != '-'
+	}
 	if r.entity || (!r.data && !r.cdata) {
 		return false
 	}
@@ -222,9 +228,12 @@ func (r *wordXMLInput) ReadByte() (byte, error) {
 	}
 	r.remaining--
 	if r.pending == "" && r.chunk >= 32<<10 && r.canSplit() {
-		if r.cdata {
+		switch {
+		case r.comment:
+			r.pending = "--><!--"
+		case r.cdata:
 			r.pending = "]]><![CDATA["
-		} else {
+		default:
 			r.pending = "<!---->"
 		}
 	}

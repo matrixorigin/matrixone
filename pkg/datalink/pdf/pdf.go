@@ -174,8 +174,8 @@ func readTSV(r io.Reader, limit int) ([]byte, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(nil, limit+bufio.MaxScanTokenSize)
 	scanner.Scan() // TSV header
-	var out bytes.Buffer
-	page, newlines := 1, 0
+	var out limitedText
+	page := 1
 	for scanner.Scan() {
 		fields := bytes.Fields(scanner.Bytes())
 		if len(fields) < 11 {
@@ -185,34 +185,31 @@ func readTSV(r io.Reader, limit int) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Match pdftotext.Extract: control rows have confidence -1.
-		// Delay separators until the next word to omit trailing whitespace.
-		if len(fields) >= 12 && !bytes.Equal(fields[10], []byte("-1")) {
-			word := fields[11]
-			space := out.Len() > 0
-			remaining := limit - out.Len()
-			if space {
-				remaining -= 1 + newlines
-			}
-			if len(word) > remaining {
-				return nil, moerr.NewInternalErrorNoCtx("Data too long for blob")
-			}
-			if space {
-				out.WriteByte(' ')
-				for range newlines {
-					out.WriteByte('\n')
+		// Match pdftotext.Extract: every non-control row contributes
+		// a space, even if Fields discarded an empty or whitespace word.
+		confidence, err := strconv.Atoi(string(fields[10]))
+		if err != nil {
+			return nil, err
+		}
+		if confidence != -1 {
+			if len(fields) >= 12 {
+				if err := out.write(string(fields[11]), limit); err != nil {
+					return nil, err
 				}
 			}
-			out.Write(word)
-			newlines = 0
+			if err := out.write(" ", limit); err != nil {
+				return nil, err
+			}
 		}
 		if n != page {
 			page = n
-			newlines++
+			if err := out.write("\n", limit); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	return out.Bytes(), nil
+	return out.bytes(), nil
 }
