@@ -75,6 +75,20 @@ func BenchmarkPartitionStateConcurrentWriteAndIter(b *testing.B) {
 
 }
 
+func TestGetFlushTS(t *testing.T) {
+	state := NewPartitionState("", false, 1, false)
+	require.Equal(t, types.MaxTs(), state.GetFlushTS())
+
+	state.rows.Set(&RowEntry{Time: types.MaxTs()})
+	require.Equal(t, types.MaxTs().Prev(), state.GetFlushTS())
+
+	// The earliest version is a delete, between other rows in index order.
+	state.rows.Set(&RowEntry{RowID: types.Rowid{1}, Time: types.BuildTS(7, 4)})
+	state.rows.Set(&RowEntry{RowID: types.Rowid{1}, Time: types.BuildTS(7, 2), Deleted: true})
+	state.rows.Set(&RowEntry{RowID: types.Rowid{2}, Time: types.BuildTS(8, 0)})
+	require.Equal(t, types.BuildTS(7, 1), state.GetFlushTS())
+}
+
 func TestTruncate(t *testing.T) {
 	partition := NewPartitionState("", true, 42, false)
 	partition.UpdateDuration(types.BuildTS(0, 0), types.MaxTs())
