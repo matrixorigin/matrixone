@@ -46,15 +46,51 @@ func TestBareScalarHavingScope(t *testing.T) {
 }
 
 func TestGroupedScalarHavingNumericDomain(t *testing.T) {
+	ctx := context.Background()
 	unsigned := plan.Type{Id: int32(types.T_uint64), Width: 64}
-	zero := groupedScalarHavingZero(unsigned)
+	zero, err := groupedScalarHavingZero(ctx, unsigned)
+	require.NoError(t, err)
 	require.NotNil(t, zero)
 	require.Equal(t, unsigned.Id, zero.Typ.Id)
 	require.Equal(t, uint64(0), zero.GetLit().GetU64Val())
-	unsigned.Enumvalues = "one,two"
-	require.Nil(t, groupedScalarHavingZero(unsigned))
-	unsigned.Enumvalues = ""
-	unsigned.EnumCollation = 1
-	require.Nil(t, groupedScalarHavingZero(unsigned))
-	require.Nil(t, groupedScalarHavingZero(plan.Type{Id: int32(types.T_enum)}))
+
+	unsignedWithEnum := unsigned
+	unsignedWithEnum.Enumvalues = "one,two"
+	unsignedWithCollation := unsigned
+	unsignedWithCollation.EnumCollation = 1
+	for _, typ := range []plan.Type{
+		unsignedWithEnum,
+		unsignedWithCollation,
+		{Id: int32(types.T_enum)},
+		{Id: int32(types.T_varchar)},
+	} {
+		zero, err = groupedScalarHavingZero(ctx, typ)
+		require.NoError(t, err)
+		require.Nil(t, zero)
+	}
+}
+
+func TestGroupedScalarHavingDecimal256Zero(t *testing.T) {
+	typ := plan.Type{
+		Id:                int32(types.T_decimal256),
+		Width:             39,
+		Scale:             10,
+		NumericAttributes: types.NumericAttributeUnsigned,
+	}
+	zero, err := groupedScalarHavingZero(context.Background(), typ)
+	require.NoError(t, err)
+	require.NotNil(t, zero)
+	want := typ
+	want.NotNullable = true
+	require.Equal(t, want, zero.Typ)
+	cast := zero.GetF()
+	require.NotNil(t, cast)
+	require.Equal(t, "cast", cast.GetFunc().GetObjName())
+	require.Len(t, cast.Args, 2)
+	literal := cast.Args[0].GetLit()
+	require.NotNil(t, literal)
+	require.False(t, literal.Isnull)
+	require.Equal(t, "0", literal.GetSval())
+	require.NotNil(t, cast.Args[1].GetT())
+	require.Equal(t, want, cast.Args[1].Typ)
 }

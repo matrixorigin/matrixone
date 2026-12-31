@@ -15626,11 +15626,18 @@ func isBareScalarHavingWithSimpleGroup(clause *tree.SelectClause) bool {
 	return ok && !sub.Exists
 }
 
-func groupedScalarHavingZero(typ plan.Type) *plan.Expr {
+func groupedScalarHavingZero(ctx context.Context, typ plan.Type) (*plan.Expr, error) {
 	// SET shares the uint64 storage OID. Its enum metadata distinguishes it
 	// from ordinary numerics; never reinterpret a special type's storage.
 	if isEnumOrSetPlanType(&typ) || typ.Enumvalues != "" || typ.EnumCollation != 0 {
-		return nil
+		return nil, nil
+	}
+	zeroType := plan.Type{
+		Id:                typ.Id,
+		Width:             typ.Width,
+		Scale:             typ.Scale,
+		NumericAttributes: typ.NumericAttributes,
+		NotNullable:       true,
 	}
 	lit := &plan.Literal{}
 	// typeswitch:partial only ordinary MySQL integer, floating and decimal domains
@@ -15659,16 +15666,14 @@ func groupedScalarHavingZero(typ plan.Type) *plan.Expr {
 		lit.Value = &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{}}
 	case types.T_decimal128:
 		lit.Value = &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{}}
+	case types.T_decimal256:
+		// The plan literal has no Decimal256 carrier. Bind an exact constant
+		// through the decimal text cast, just as for wide decimal literals.
+		return appendCastBeforeExpr(ctx, makePlan2DecimalSourceExpr("0", false), zeroType)
 	default:
-		return nil
+		return nil, nil
 	}
-	return plan.NewLiteralExpr(plan.Type{
-		Id:                typ.Id,
-		Width:             typ.Width,
-		Scale:             typ.Scale,
-		NumericAttributes: typ.NumericAttributes,
-		NotNullable:       true,
-	}, lit)
+	return plan.NewLiteralExpr(zeroType, lit), nil
 }
 
 func (builder *QueryBuilder) appendAggNode(
@@ -15804,15 +15809,27 @@ func (builder *QueryBuilder) appendAggNodeWithScalarHaving(
 		for _, cond := range preWindowHavingList {
 			sub := cond.GetSub()
 			bareScalar := scalarHaving && len(boundHavingList) == 1 &&
-				sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.Child == nil && sub.RowSize == 1 &&
-				groupedScalarHavingZero(cond.Typ) != nil
+				sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.Child == nil && sub.RowSize == 1
+			if bareScalar {
+				var zero *plan.Expr
+				zero, err = groupedScalarHavingZero(builder.GetContext(), cond.Typ)
+				if err != nil {
+					return
+				}
+				bareScalar = zero != nil
+			}
 			if nodeID, expr, err = builder.flattenFilterSubqueriesGuarded(nodeID, cond, ctx, len(boundHavingList) > 1); err != nil {
 				return
 			}
 			if bareScalar && expr != nil {
 				// Consume the flattened scalar exactly once. Its existing NULL
 				// result (including no row) and cardinality checks stay intact.
-				if zero := groupedScalarHavingZero(expr.Typ); zero != nil {
+				var zero *plan.Expr
+				zero, err = groupedScalarHavingZero(builder.GetContext(), expr.Typ)
+				if err != nil {
+					return
+				}
+				if zero != nil {
 					expr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "<>", []*plan.Expr{expr, zero})
 					if err != nil {
 						return

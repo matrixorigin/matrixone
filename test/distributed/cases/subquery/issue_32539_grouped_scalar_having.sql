@@ -24,9 +24,9 @@ order by sum(col1);
 
 -- Groups 1/2 have nonzero values, 3 has zero, 4 has NULL, and 5 has no match.
 create table grouped_rows (k int not null);
-create table scalar_rows (k int not null, v int, d decimal(30,10));
+create table scalar_rows (k int not null, v int, d decimal(38,10), d256 decimal(39,10));
 insert into grouped_rows values (1),(1),(2),(3),(4),(5);
-insert into scalar_rows values (1,7,0.0000000001),(2,-7,-0.0000000001),(3,0,0),(4,null,null);
+insert into scalar_rows values (1,7,0.0000000001,'98765432109876543210987654321.1234567890'),(2,-7,-0.0000000001,-0.0000000001),(3,0,0,0),(4,null,null,null);
 select g.k from grouped_rows g group by g.k
 having (select s.v from scalar_rows s where s.k = g.k)
 order by g.k;
@@ -37,11 +37,19 @@ select g.k from grouped_rows g group by g.k
 having (select s.d from scalar_rows s where s.k = g.k)
 order by g.k;
 select g.k from grouped_rows g group by g.k
-having (select s.d from scalar_rows s where s.k = g.k) <> 0
+having (select s.d from scalar_rows s where s.k = g.k) <> cast(0 as decimal(38,10))
+order by g.k;
+
+-- The first DECIMAL256 coefficient exceeds the DECIMAL128 physical range.
+select g.k from grouped_rows g group by g.k
+having (select s.d256 from scalar_rows s where s.k = g.k)
+order by g.k;
+select g.k from grouped_rows g group by g.k
+having (select s.d256 from scalar_rows s where s.k = g.k) <> cast(0 as decimal(39,10))
 order by g.k;
 
 -- A zero-valued duplicate must still count toward the scalar cardinality error.
-insert into scalar_rows values (1,0,0);
+insert into scalar_rows values (1,0,0,0);
 select g.k from grouped_rows g group by g.k
 having (select s.v from scalar_rows s where s.k = g.k);
 select g.k from grouped_rows g group by g.k
