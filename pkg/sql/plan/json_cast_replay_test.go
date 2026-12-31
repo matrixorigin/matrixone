@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -322,5 +323,63 @@ func TestShowCreateLoweredJSONComparisons(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, generatedOriginExprEqual(ctx, saved.Expr, FindColumn(fresh.Cols, "g").GeneratedCol.Expr), ddl)
 		})
+	}
+}
+
+func TestJSONStringEqualityViewBinding(t *testing.T) {
+	opt := NewMockOptimizer(true)
+	cc := opt.CurrentContext().(*MockCompilerContext)
+	db := cc.DefaultDatabase()
+	cc.objects["j"] = &ObjectRef{SchemaName: db, ObjName: "j"}
+	cc.tables["j"] = &TableDef{Name: "j", DbName: db, TableType: catalog.SystemOrdinaryRel,
+		Cols: []*ColDef{
+			{Name: "doc", Typ: Type{Id: int32(types.T_json)}},
+			{Name: "s", Typ: Type{Id: int32(types.T_varchar), Width: 10}},
+		}}
+
+	for _, legacy := range []bool{true, false} {
+		const ddl = "create view v as select doc, s, doc = s as matched from j"
+		ctx := &restoreViewMockCompilerContext{
+			MockCompilerContext: cc,
+			rootSQL:             ddl,
+			mode:                ViewBindingMode{LegacyJSONStringEquality: legacy},
+		}
+		stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+		require.NoError(t, err)
+		built, err := BuildPlan(ctx, stmt, false)
+		stmt.Free()
+		require.NoError(t, err)
+		view := built.GetDdl().GetCreateView().TableDef
+		var data ViewData
+		require.NoError(t, json.Unmarshal([]byte(view.ViewSql.View), &data))
+		require.Equal(t, !legacy, data.JSONStringScalarEquality)
+		view.DbName, view.TableType = db, catalog.SystemViewRel
+		cc.objects["v"] = &ObjectRef{SchemaName: db, ObjName: "v"}
+		cc.tables["v"] = view
+
+		// The outer comparison must use the current rule even when v is old.
+		q, err := runOneStmt(opt, t, "select matched, doc <> s from v")
+		require.NoError(t, err)
+		domains := make(map[int32]types.T)
+		for _, node := range q.GetQuery().Nodes {
+			for _, expr := range node.ProjectList {
+				walkPlanExpr(expr, func(e *Expr) {
+					fn := e.GetF()
+					if fn == nil {
+						return
+					}
+					id, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
+					if id == function.EQUAL || id == function.NOT_EQUAL {
+						domains[id] = types.T(fn.Args[0].Typ.Id)
+					}
+				})
+			}
+		}
+		require.Equal(t, types.T_json, domains[function.NOT_EQUAL])
+		if legacy {
+			require.Equal(t, types.T_varchar, domains[function.EQUAL])
+		} else {
+			require.Equal(t, types.T_json, domains[function.EQUAL])
+		}
 	}
 }

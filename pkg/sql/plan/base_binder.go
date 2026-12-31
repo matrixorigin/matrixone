@@ -300,7 +300,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		if useExplicitCastOverload(b.GetContext(), exprImpl.Type) {
 			castCtx := b.GetContext()
-			if b.builder != nil && b.builder.legacyIntegerCast {
+			if b.builder != nil && b.builder.viewBindingMode.LegacyIntegerCast {
 				castCtx = context.WithValue(castCtx, legacyIntegerCastBindingKey{}, true)
 			}
 			expr, err = appendExplicitCastBeforeExpr(castCtx, expr, typ)
@@ -6191,7 +6191,7 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	legacyEpoch := false
 	if name == "unix_timestamp" || name == "from_unixtime" {
 		legacyEpoch, _ = ctx.Value(legacyEpochBindingKey{}).(bool)
-		legacyEpoch = legacyEpoch || (builder != nil && builder.legacyEpoch)
+		legacyEpoch = legacyEpoch || (builder != nil && builder.viewBindingMode.LegacyEpoch)
 	}
 	if legacyEpoch {
 		fGet, err = function.GetLegacyEpochFunction(ctx, name, argsType)

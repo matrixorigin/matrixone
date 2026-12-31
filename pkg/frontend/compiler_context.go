@@ -304,42 +304,15 @@ func (tcc *TxnCompilerContext) GetRestoreViewSecurityType() string {
 	return execCtx.input.restoreView.securityType
 }
 
-// GetRestoreViewLegacyRightJoinUsingStar reports whether a restored view was
-// persisted before MySQL 8.0 RIGHT JOIN USING star ordering took effect.
-func (tcc *TxnCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
+// GetRestoreViewBindingMode applies only while replaying stored CREATE VIEW SQL.
+func (tcc *TxnCompilerContext) GetRestoreViewBindingMode() plan2.ViewBindingMode {
 	tcc.mu.Lock()
 	defer tcc.mu.Unlock()
 	execCtx := tcc.execCtx
 	if execCtx == nil || execCtx.input == nil || execCtx.input.restoreView == nil {
-		return false
+		return plan2.ViewBindingMode{}
 	}
-	return execCtx.input.restoreView.legacyRightJoinUsingStar
-}
-
-func (tcc *TxnCompilerContext) GetRestoreViewLegacyNaturalJoinStar() bool {
-	tcc.mu.Lock()
-	defer tcc.mu.Unlock()
-	execCtx := tcc.execCtx
-	if execCtx == nil || execCtx.input == nil || execCtx.input.restoreView == nil {
-		return false
-	}
-	return execCtx.input.restoreView.legacyNaturalJoinStar
-}
-
-// GetRestoreViewLegacyIntegerCast applies only while replaying stored CREATE VIEW SQL.
-func (tcc *TxnCompilerContext) GetRestoreViewLegacyIntegerCast() bool {
-	tcc.mu.Lock()
-	defer tcc.mu.Unlock()
-	execCtx := tcc.execCtx
-	return execCtx != nil && execCtx.input != nil && execCtx.input.restoreView != nil && execCtx.input.restoreView.legacyIntegerCast
-}
-
-// GetRestoreViewLegacyEpoch applies only while replaying stored CREATE VIEW SQL.
-func (tcc *TxnCompilerContext) GetRestoreViewLegacyEpoch() bool {
-	tcc.mu.Lock()
-	defer tcc.mu.Unlock()
-	execCtx := tcc.execCtx
-	return execCtx != nil && execCtx.input != nil && execCtx.input.restoreView != nil && execCtx.input.restoreView.legacyEpoch
+	return execCtx.input.restoreView.bindingMode
 }
 
 func (tcc *TxnCompilerContext) GetAccountId() (uint32, error) {

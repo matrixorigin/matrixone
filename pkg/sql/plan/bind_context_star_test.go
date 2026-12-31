@@ -124,23 +124,16 @@ func TestUnqualifiedStarJoinUsingOrder(t *testing.T) {
 	}
 }
 
-type restoreViewOrderMockCompilerContext struct {
+type restoreViewMockCompilerContext struct {
 	*MockCompilerContext
-	rootSQL                  string
-	legacyRightJoinUsingStar bool
-	legacyNaturalJoinStar    bool
+	rootSQL string
+	mode    ViewBindingMode
 }
 
-func (c *restoreViewOrderMockCompilerContext) GetRootSql() string {
-	return c.rootSQL
-}
+func (c *restoreViewMockCompilerContext) GetRootSql() string { return c.rootSQL }
 
-func (c *restoreViewOrderMockCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
-	return c.legacyRightJoinUsingStar
-}
-
-func (c *restoreViewOrderMockCompilerContext) GetRestoreViewLegacyNaturalJoinStar() bool {
-	return c.legacyNaturalJoinStar
+func (c *restoreViewMockCompilerContext) GetRestoreViewBindingMode() ViewBindingMode {
+	return c.mode
 }
 
 func TestRightJoinUsingViewUpgradeCompatibility(t *testing.T) {
@@ -236,7 +229,7 @@ func TestRightJoinUsingViewUpgradeCompatibility(t *testing.T) {
 	t.Run("natural join preserves saved positions across restore", func(t *testing.T) {
 		const sql = "create view v_natural (x,y) as select * from l natural join r"
 		for _, legacy := range []bool{true, false} {
-			ctx := &restoreViewOrderMockCompilerContext{MockCompilerContext: newTables(), rootSQL: sql, legacyNaturalJoinStar: legacy}
+			ctx := &restoreViewMockCompilerContext{MockCompilerContext: newTables(), rootSQL: sql, mode: ViewBindingMode{LegacyNaturalJoinStar: legacy}}
 			ctx.tables["l"].Cols[1].Name = "v"
 			ctx.tables["r"].Cols[1].Name = "v"
 			cols := ctx.tables["r"].Cols
@@ -275,7 +268,7 @@ func TestRightJoinUsingViewUpgradeCompatibility(t *testing.T) {
 
 	t.Run("fresh view creation stamps flag and uses MySQL 8.0 order", func(t *testing.T) {
 		const createSQL = "create view v_fresh (id, right_value, left_value) as select * from l right join r using (id)"
-		ctx := &restoreViewOrderMockCompilerContext{
+		ctx := &restoreViewMockCompilerContext{
 			MockCompilerContext: newTables(),
 			rootSQL:             createSQL,
 		}
@@ -302,10 +295,10 @@ func TestRightJoinUsingViewUpgradeCompatibility(t *testing.T) {
 
 	t.Run("restore of legacy view keeps legacy order and omits flag", func(t *testing.T) {
 		const createSQL = "create view v_restored as select * from l right join r using (id)"
-		ctx := &restoreViewOrderMockCompilerContext{
-			MockCompilerContext:      newTables(),
-			rootSQL:                  createSQL,
-			legacyRightJoinUsingStar: true,
+		ctx := &restoreViewMockCompilerContext{
+			MockCompilerContext: newTables(),
+			rootSQL:             createSQL,
+			mode:                ViewBindingMode{LegacyRightJoinUsingStar: true},
 		}
 		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, createSQL, 1)
 		require.NoError(t, err)

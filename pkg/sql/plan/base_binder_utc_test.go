@@ -749,21 +749,16 @@ func TestUnixTimestampFormattedEndpoint(t *testing.T) {
 	}
 }
 
-type epochViewContext struct {
-	*MockCompilerContext
-	ddl    string
-	legacy bool
-}
-
-func (c *epochViewContext) GetRestoreViewLegacyEpoch() bool { return c.legacy }
-func (c *epochViewContext) GetRootSql() string              { return c.ddl }
-
 func TestUnixTimestampViewBinding(t *testing.T) {
 	const ddl = "create view epoch_v as select unix_timestamp(ts) as u, unix_timestamp('2024-02-29') as i," +
 		" unix_timestamp(s) as d, from_unixtime(x) as dt from epoch_t"
 	for _, legacy := range []bool{true, false} {
 		t.Run(fmt.Sprintf("legacy_%t", legacy), func(t *testing.T) {
-			ctx := &epochViewContext{NewMockCompilerContext(true), ddl, legacy}
+			ctx := &restoreViewMockCompilerContext{
+				MockCompilerContext: NewMockCompilerContext(true),
+				rootSQL:             ddl,
+				mode:                ViewBindingMode{LegacyEpoch: legacy},
+			}
 			db := ctx.DefaultDatabase()
 			ctx.objects["epoch_t"] = &ObjectRef{SchemaName: db, ObjName: "epoch_t"}
 			ctx.tables["epoch_t"] = &TableDef{Name: "epoch_t", DbName: db, TableType: catalog.SystemOrdinaryRel,
@@ -795,7 +790,7 @@ func TestUnixTimestampViewBinding(t *testing.T) {
 				require.EqualValues(t, 3, view.Cols[0].Typ.Scale)
 				require.EqualValues(t, 6, view.Cols[3].Typ.Scale)
 			}
-			ctx.legacy = false
+			ctx.mode = ViewBindingMode{}
 			view.DbName, view.TableType = db, catalog.SystemViewRel
 			ctx.objects["epoch_v"] = &ObjectRef{SchemaName: db, ObjName: "epoch_v"}
 			ctx.tables["epoch_v"] = view

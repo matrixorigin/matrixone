@@ -34,6 +34,11 @@ select id from t where doc->'$.a'='1' order by id;
 select id from t where '1'<=>doc->'$.a' order by id;
 ➤ id[4,32,0]  𝄀
 3
+create view v_json_text as select id from t where doc->'$.a'='1';
+select id from v_json_text order by id;
+➤ id[4,32,0]  𝄀
+3
+drop view v_json_text;
 prepare p from 'select id from t where json_extract(doc,''$.a'')=? order by id';
 set @v=1;
 execute p using @v;
