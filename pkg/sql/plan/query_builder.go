@@ -14983,14 +14983,6 @@ func cloneTreeValueCapture(value reflect.Value, visited map[treeClonePointer]ref
 	}
 
 	switch value.Kind() {
-	case reflect.Interface:
-		if value.IsNil() {
-			return reflect.Zero(value.Type())
-		}
-		cloned := cloneTreeValueCapture(value.Elem(), visited, selectOrigins)
-		result := reflect.New(value.Type()).Elem()
-		result.Set(cloned)
-		return result
 	case reflect.Pointer:
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
@@ -15022,13 +15014,8 @@ func cloneTreeValueCapture(value reflect.Value, visited map[treeClonePointer]ref
 				}
 			}
 		} else {
-			result.Elem().Set(cloneTreeValueCapture(value.Elem(), visited, selectOrigins))
+			cloneTreeValueInto(result.Elem(), value.Elem(), visited, selectOrigins)
 		}
-		return result
-	case reflect.Struct:
-		result := reflect.New(value.Type()).Elem()
-		result.Set(value)
-		cloneTreeStructFields(result, value, visited, selectOrigins)
 		return result
 	case reflect.Slice:
 		if value.IsNil() {
@@ -15036,7 +15023,7 @@ func cloneTreeValueCapture(value reflect.Value, visited map[treeClonePointer]ref
 		}
 		result := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
 		for i := 0; i < value.Len(); i++ {
-			result.Index(i).Set(cloneTreeValueCapture(value.Index(i), visited, selectOrigins))
+			cloneTreeValueInto(result.Index(i), value.Index(i), visited, selectOrigins)
 		}
 		return result
 	case reflect.Map:
@@ -15053,11 +15040,9 @@ func cloneTreeValueCapture(value reflect.Value, visited map[treeClonePointer]ref
 			result.SetMapIndex(cloneTreeValueCapture(iter.Key(), visited, selectOrigins), cloneTreeValueCapture(iter.Value(), visited, selectOrigins))
 		}
 		return result
-	case reflect.Array:
+	case reflect.Interface, reflect.Struct, reflect.Array:
 		result := reflect.New(value.Type()).Elem()
-		for i := 0; i < value.Len(); i++ {
-			result.Index(i).Set(cloneTreeValueCapture(value.Index(i), visited, selectOrigins))
-		}
+		cloneTreeValueInto(result, value, visited, selectOrigins)
 		return result
 	default:
 		return value
@@ -15069,7 +15054,29 @@ func cloneTreeStructFields(dst, src reflect.Value, visited map[treeClonePointer]
 		if src.Type().Field(i).PkgPath != "" {
 			continue
 		}
-		dst.Field(i).Set(cloneTreeValueCapture(src.Field(i), visited, selectOrigins))
+		cloneTreeValueInto(dst.Field(i), src.Field(i), visited, selectOrigins)
+	}
+}
+
+// cloneTreeValueInto sets dst, which is settable and of the type of src, to a clone
+// of src. It needs no intermediate value for structs, arrays, and interfaces.
+func cloneTreeValueInto(dst, src reflect.Value, visited map[treeClonePointer]reflect.Value, selectOrigins *map[*tree.SelectClause]*tree.SelectClause) {
+	switch src.Kind() {
+	case reflect.Interface:
+		if src.IsNil() {
+			dst.SetZero()
+			return
+		}
+		dst.Set(cloneTreeValueCapture(src.Elem(), visited, selectOrigins))
+	case reflect.Struct:
+		dst.Set(src)
+		cloneTreeStructFields(dst, src, visited, selectOrigins)
+	case reflect.Array:
+		for i := 0; i < src.Len(); i++ {
+			cloneTreeValueInto(dst.Index(i), src.Index(i), visited, selectOrigins)
+		}
+	default:
+		dst.Set(cloneTreeValueCapture(src, visited, selectOrigins))
 	}
 }
 

@@ -156,6 +156,13 @@ func GetTransferFS(fs *fileservice.TmpFileService) (fileservice.FileService, err
 }
 
 func NewTransferHashPage(id *ID, ts time.Time, _ bool, fs *fileservice.TmpFileService, ttl, diskTTL time.Duration, createdObjIDs []*objectio.ObjectId) *TransferHashPage {
+	// The IDs are often a part of an object entry. A pointer to one would keep the
+	// entry, its table and its transaction in memory as long as the page.
+	objects := make([]*objectio.ObjectId, len(createdObjIDs))
+	for i, objectID := range createdObjIDs {
+		copied := *objectID
+		objects[i] = &copied
+	}
 
 	transferFS, err := GetTransferFS(fs)
 	if err != nil {
@@ -166,7 +173,7 @@ func NewTransferHashPage(id *ID, ts time.Time, _ bool, fs *fileservice.TmpFileSe
 		fs:      transferFS,
 		ttl:     ttl,
 		diskTTL: diskTTL,
-		objects: createdObjIDs,
+		objects: objects,
 	}
 
 	page.bornTS.Store(&ts)

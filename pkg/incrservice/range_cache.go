@@ -14,13 +14,26 @@
 
 package incrservice
 
-import "github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+import (
+	"slices"
+
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+)
 
 type ranges struct {
 	step        uint64
 	values      []uint64
 	allocatedAt []timestamp.Timestamp
 	minCanAdded uint64
+}
+
+func (r *ranges) clone() *ranges {
+	return &ranges{
+		step:        r.step,
+		values:      slices.Clone(r.values),
+		allocatedAt: slices.Clone(r.allocatedAt),
+		minCanAdded: r.minCanAdded,
+	}
 }
 
 func (r *ranges) rangeCount() int {

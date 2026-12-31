@@ -30,6 +30,7 @@ import (
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -1063,6 +1064,216 @@ func TestIdleCachesAreDropped(t *testing.T) {
 			require.Equal(t, []uint64{keyless, visible, uncommitted}, cached())
 			require.NoError(t, ops[1].Rollback(ctx))
 		})
+}
+
+// The cache of an idle table with a visible column goes, and the next insert goes
+// on with the values that it reserved.
+func TestIdleVisibleColumnKeepsItsValues(t *testing.T) {
+	runServiceTests(
+		t,
+		2,
+		func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+			s, other := ss[0], ss[1]
+			const table = 1
+			require.NoError(t, s.Create(ctx, table, []AutoColumn{{ColName: "id", Step: 1}}, ops[0]))
+			require.NoError(t, ops[0].Commit(ctx))
+			mp := mpool.MustNew(t.Name())
+			defer mpool.DeleteMPool(mp)
+			defer func() { require.Zero(t, mp.CurrNB()) }()
+			tryInsert := func(s *service, epoch uint32) (uint64, error) {
+				v := vector.NewVec(types.T_uint64.ToType(), mp)
+				defer v.Free(mp)
+				if err := vector.AppendFixed[uint64](v, 0, true, mp); err != nil {
+					return 0, err
+				}
+				if _, err := s.InsertValues(ctx, table, epoch, nil, []*vector.Vector{v}, 1, 0); err != nil {
+					return 0, err
+				}
+				return vector.MustFixedColWithTypeCheck[uint64](v)[0], nil
+			}
+			insert := func(s *service, epoch uint32) uint64 {
+				value, err := tryInsert(s, epoch)
+				require.NoError(t, err)
+				return value
+			}
+			parked := func() bool {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				_, ok := s.mu.tables[table].(*parkedTableCache)
+				return ok
+			}
+			park := func() {
+				// A prefetch in the background can delay it.
+				require.Eventually(t, func() bool { s.sweepIdleCaches(); return parked() }, time.Minute, time.Millisecond)
+			}
+
+			last := insert(s, 0)
+			for range 3 {
+				park()
+				next := insert(s, 0)
+				require.Equal(t, last+1, next)
+				require.False(t, parked())
+				last = next
+			}
+			ts, err := s.GetLastAllocateTS(ctx, table, 0, nil, 0)
+			require.NoError(t, err)
+			park()
+			same, err := s.GetLastAllocateTS(ctx, table, 0, nil, 0)
+			require.NoError(t, err)
+			require.Equal(t, ts, same)
+
+			park()
+			elsewhere := insert(other, 0)
+			require.Greater(t, elsewhere, last+1, "the values stay reserved")
+			value, err := s.CurrentValue(ctx, table, 0)
+			require.NoError(t, err)
+			require.Equal(t, last+1, value)
+
+			// Many users at once get one cache, and each value once.
+			park()
+			values := make([]uint64, 20)
+			var wg sync.WaitGroup
+			for i := range values {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if value, err := tryInsert(s, 0); err == nil {
+						values[i] = value
+					}
+				}()
+			}
+			wg.Wait()
+			slices.Sort(values)
+			require.Equal(t, last+1, values[0])
+			require.Len(t, slices.Compact(slices.Clone(values)), len(values))
+			require.NotContains(t, values, elsewhere)
+
+			// ALTER TABLE AUTO_INCREMENT makes a new epoch, and the values are void.
+			park()
+			require.Greater(t, insert(s, 1), elsewhere)
+			_, err = s.acquireTableCacheForEpoch(ctx, table, 0, nil)
+			require.Error(t, err)
+
+			// So does Reload.
+			park()
+			require.NoError(t, s.Reload(ctx, table))
+			require.False(t, parked())
+		})
+}
+
+// Another CN can take the last values of the column while the values of this CN are
+// parked. This CN still owns them, and must use them all before the column is full.
+func TestIdleVisibleColumnAtTheEndOfItsRange(t *testing.T) {
+	const table, size, end = 1, 8, uint64(math.MaxUint64)
+	for _, idle := range []bool{true, false} {
+		t.Run(fmt.Sprintf("idle=%v", idle), func(t *testing.T) {
+			runServiceTests(t, 2, func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+				first, second := ss[0], ss[1]
+				first.cfg.CountPerAllocate, first.cfg.LowCapacity = size, 0
+				require.NoError(t, first.Create(ctx, table, []AutoColumn{{ColName: "id", Step: 1, Offset: end - size - 1}}, ops[0]))
+				require.NoError(t, ops[0].Commit(ctx))
+				mp := mpool.MustNew(t.Name())
+				defer mpool.DeleteMPool(mp)
+				defer func() { require.Zero(t, mp.CurrNB()) }()
+				insert := func(s *service) (uint64, error) {
+					v := vector.NewVec(types.T_uint64.ToType(), mp)
+					defer v.Free(mp)
+					if err := vector.AppendFixed[uint64](v, 0, true, mp); err != nil {
+						return 0, err
+					}
+					if _, err := s.InsertValues(ctx, table, 0, nil, []*vector.Vector{v}, 1, 0); err != nil {
+						return 0, err
+					}
+					return vector.MustFixedColWithTypeCheck[uint64](v)[0], nil
+				}
+				value, err := insert(first)
+				require.NoError(t, err)
+				require.Equal(t, end-size, value)
+				if idle {
+					require.Eventually(t, func() bool {
+						first.sweepIdleCaches()
+						first.mu.Lock()
+						defer first.mu.Unlock()
+						_, ok := first.mu.tables[table].(*parkedTableCache)
+						return ok
+					}, 5*time.Second, time.Millisecond)
+				}
+				value, err = insert(second)
+				require.NoError(t, err)
+				require.Equal(t, end, value)
+
+				for want := end - size + 1; want < end; want++ {
+					value, err = insert(first)
+					require.NoError(t, err)
+					require.Equal(t, want, value)
+				}
+				for _, s := range ss {
+					_, err = insert(s)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "got %v", err)
+				}
+			})
+		})
+	}
+}
+
+// TRUNCATE and DELETE without a condition replace the table. With keep, the counter
+// goes on with the next value, also if the cache was idle and only its values stay.
+func TestResetOfIdleTable(t *testing.T) {
+	const oldTable, newTable = 1, 2
+	for _, c := range []struct {
+		name         string
+		keep, commit bool
+	}{{"keep", true, true}, {"keep, rollback", true, false}, {"start again", false, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			runServiceTests(t, 2, func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+				s := ss[0]
+				s.cfg.CountPerAllocate = 100
+				require.NoError(t, s.Create(ctx, oldTable, []AutoColumn{{ColName: "id", Step: 1}}, ops[0]))
+				require.NoError(t, ops[0].Commit(ctx))
+				mp := mpool.MustNew(t.Name())
+				defer mpool.DeleteMPool(mp)
+				defer func() { require.Zero(t, mp.CurrNB()) }()
+				insert := func(table uint64) uint64 {
+					v := vector.NewVec(types.T_uint64.ToType(), mp)
+					defer v.Free(mp)
+					require.NoError(t, vector.AppendFixed[uint64](v, 0, true, mp))
+					_, err := s.InsertValues(ctx, table, 0, nil, []*vector.Vector{v}, 1, 0)
+					require.NoError(t, err)
+					return vector.MustFixedColWithTypeCheck[uint64](v)[0]
+				}
+				require.EqualValues(t, 1, insert(oldTable))
+				require.EqualValues(t, 2, insert(oldTable))
+				require.Eventually(t, func() bool {
+					s.sweepIdleCaches()
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					_, ok := s.mu.tables[oldTable].(*parkedTableCache)
+					return ok
+				}, 5*time.Second, time.Millisecond)
+
+				// A transaction sees the committed counters, but not in this store.
+				store := s.store.(*memStore)
+				store.Lock()
+				offset := store.caches[oldTable][0].Offset
+				_, err := store.getOrCloneTxnTableLocked(ctx, oldTable, ops[1])
+				store.Unlock()
+				require.NoError(t, err)
+				require.Greater(t, offset, uint64(2), "there are reserved values")
+				require.NoError(t, s.Reset(ctx, oldTable, newTable, c.keep, ops[1]))
+				if !c.commit {
+					require.NoError(t, ops[1].Rollback(ctx))
+					require.EqualValues(t, 3, insert(oldTable))
+					return
+				}
+				require.NoError(t, ops[1].Commit(ctx))
+				want := uint64(1)
+				if c.keep {
+					want = 3
+				}
+				require.Equal(t, want, insert(newTable))
+			})
+		})
+	}
 }
 
 func TestSetOffsetDoesNotReadCommittedColumns(t *testing.T) {

@@ -1692,9 +1692,10 @@ func (backSes *backSession) GetSessionSysVar(name string) (interface{}, error) {
 			return backSes.parentBackSession.GetSessionSysVar(name)
 		}
 		return int64(process.WarningDiagnosticDefaultRetentionLimit), nil
-	case "experimental_hnsw_index", "mo_pk_check_by_cn":
+	case "experimental_hnsw_index", "mo_pk_check_by_cn", "max_dop":
 		// Procedure statements run through frontend back sessions and must
-		// see the owning connection's current planning settings.
+		// see the owning connection's current planning settings. The CPU limit
+		// of a statement also applies to the statements that it runs.
 		if backSes.upstream != nil {
 			return backSes.upstream.GetSessionSysVar(name)
 		}

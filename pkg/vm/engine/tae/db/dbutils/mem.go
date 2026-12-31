@@ -22,70 +22,29 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/shirou/gopsutil/v3/mem"
 )
 
+// The pools keep idle vectors up to their limits for as long as the TN runs, so
+// the limits are small: 80 MB for small vectors and 64 MB for transient ones. A
+// larger vector, or one more than the pool has, is allocated and freed.
 func MakeDefaultSmallPool(name string) *vector.VectorPool {
-	var (
-		limit            int
-		memtableCapacity int
-	)
-	memStats, err := mem.VirtualMemory()
-	if err != nil {
-		panic(err)
-	}
-	if memStats.Total > mpool.GB*20 {
-		limit = mpool.KB * 64
-		memtableCapacity = 10240
-	} else if memStats.Total > mpool.GB*10 {
-		limit = mpool.KB * 32
-		memtableCapacity = 10240
-	} else if memStats.Total > mpool.GB*5 {
-		limit = mpool.KB * 16
-		memtableCapacity = 10240
-	} else {
-		limit = mpool.KB * 8
-		memtableCapacity = 10240
-	}
-
 	return vector.NewVectorPool(
 		name,
-		memtableCapacity,
-		vector.WithAllocationLimit(limit),
+		10240,
+		vector.WithAllocationLimit(8*mpool.KB),
 		vector.WithMPool(engine.SmallAllocator),
 	)
 }
 
 func MakeDefaultTransientPool(name string) *vector.VectorPool {
-	var (
-		limit            int
-		trasientCapacity int
-	)
-	memStats, err := mem.VirtualMemory()
-	if err != nil {
-		panic(err)
-	}
-	if memStats.Total > mpool.GB*20 {
-		limit = mpool.MB
-		trasientCapacity = 512
-	} else if memStats.Total > mpool.GB*10 {
-		limit = mpool.KB * 512
-		trasientCapacity = 512
-	} else if memStats.Total > mpool.GB*5 {
-		limit = mpool.KB * 256
-		trasientCapacity = 512
-	} else {
-		limit = mpool.KB * 256
-		trasientCapacity = 256
-	}
-
 	return vector.NewVectorPool(
 		name,
-		trasientCapacity,
-		vector.WithAllocationLimit(limit),
+		128,
+		vector.WithAllocationLimit(512*mpool.KB),
 		vector.WithMPool(engine.SmallAllocator),
 	)
 }
+
 func FormatMemStats(memstats runtime.MemStats) string {
 	return fmt.Sprintf(
 		"TotalAlloc:%dMB Sys:%dMB HeapAlloc:%dMB HeapSys:%dMB HeapIdle:%dMB HeapReleased:%dMB HeapInuse:%dMB NextGC:%dMB NumGC:%d PauseNs:%d",

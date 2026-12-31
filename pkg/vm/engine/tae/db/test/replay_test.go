@@ -15,6 +15,7 @@
 package test
 
 import (
+	"bytes"
 	"context"
 	"math/rand"
 	"sync"
@@ -23,7 +24,9 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -33,10 +36,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReplayCatalog1(t *testing.T) {
@@ -1253,23 +1258,39 @@ func TestReplay10(t *testing.T) {
 	// t.Log(tae.Catalog.SimplePPString(common.PPL1))
 	txn, rel := testutil.GetDefaultRelation(t, tae, schema.Name)
 	testutil.CheckAllColRowsByScan(t, rel, bat.Length(), false)
+	// The TN does not load the expressions, but CNs read them from mo_columns.
+	system, err := tae.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	require.NoError(t, err)
+	columns, err := system.GetTableEntryByID(pkgcatalog.MO_COLUMNS_ID)
+	require.NoError(t, err)
+	column := func(b *batch.BatchWithDeletes, name string) *vector.Vector {
+		return b.Vecs[columns.GetLastestSchema(false).GetColIdx(name)]
+	}
+	var defaults, updates [3][]byte
+	require.NoError(t, tables.ScanSysTable(ctx, columns, txn, func(b *batch.BatchWithDeletes, row int) error {
+		num := vector.GetFixedAtNoTypeCheck[int32](column(b, pkgcatalog.SystemColAttr_Num), row)
+		if column(b, pkgcatalog.SystemColAttr_RelName).GetStringAt(row) == schema.Name && num <= 3 {
+			defaults[num-1] = bytes.Clone(column(b, pkgcatalog.SystemColAttr_DefaultExpr).GetBytesAt(row))
+			updates[num-1] = bytes.Clone(column(b, pkgcatalog.SystemColAttr_Update).GetBytesAt(row))
+		}
+		return nil
+	}))
 	assert.NoError(t, txn.Commit(context.Background()))
-	schema1 := rel.Schema(false).(*catalog.Schema)
 
 	d1 := &plan.Default{}
-	assert.NoError(t, types.Decode(schema1.ColDefs[1].Default, d1))
+	assert.NoError(t, types.Decode(defaults[1], d1))
 	buf, _ := d1.Expr.Marshal()
 	assert.Equal(t, exprbuf, buf)
 	u1 := &plan.OnUpdate{}
-	assert.NoError(t, types.Decode(schema1.ColDefs[1].OnUpdate, u1))
+	assert.NoError(t, types.Decode(updates[1], u1))
 	buf, _ = u1.Expr.Marshal()
 	assert.Equal(t, exprbuf, buf)
 
 	d2 := &plan.Default{}
-	assert.NoError(t, types.Decode(schema1.ColDefs[2].Default, d2))
+	assert.NoError(t, types.Decode(defaults[2], d2))
 	assert.Nil(t, d2.Expr)
 	u2 := &plan.OnUpdate{}
-	assert.NoError(t, types.Decode(schema1.ColDefs[2].OnUpdate, u2))
+	assert.NoError(t, types.Decode(updates[2], u2))
 	assert.Nil(t, u2.Expr)
 	assert.True(t, d2.NullAbility)
 }

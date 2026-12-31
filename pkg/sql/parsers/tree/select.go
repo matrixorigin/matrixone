@@ -1910,6 +1910,18 @@ type AliasedTableExpr struct {
 }
 
 func (node *AliasedTableExpr) Format(ctx *FmtCtx) {
+	if ctx.visitQueryAlias != nil {
+		inner := node.Expr
+		if derived, ok := inner.(*ParenTableExpr); ok {
+			inner = derived.Expr
+		}
+		switch query := inner.(type) {
+		case *Select:
+			ctx.visitQueryAlias(query, &node.As)
+		case *Subquery:
+			ctx.visitQueryAlias(query.Select, &node.As)
+		}
+	}
 	node.Expr.Format(ctx)
 	if node.As.Alias != "" {
 		ctx.WriteString(" as ")

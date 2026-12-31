@@ -408,10 +408,11 @@ func waitHAKeeperRunning(client logservice.CNHAKeeperClient) error {
 }
 
 func waitAnyShardReady(client logservice.CNHAKeeperClient) error {
-	ctx, cancel := context.WithTimeoutCause(context.TODO(), time.Second*30, moerr.CauseWaitAnyShardReady)
+	ctx, cancel := context.WithTimeoutCause(context.TODO(), time.Minute*2, moerr.CauseWaitAnyShardReady)
 	defer cancel()
 
-	// wait shard ready
+	// The TN is ready after it replayed the log. That takes longer if there was no
+	// checkpoint for some time.
 	for attempt := 0; ; attempt++ {
 		if ok, err := func() (bool, error) {
 			details, err := client.GetClusterDetails(ctx)
