@@ -293,7 +293,7 @@ func (u *ivfpqCreateState) start(tf *TableFunction, proc *process.Process, nthRo
 		if cfgVec.GetType().Oid != types.T_varchar || !cfgVec.IsConst() {
 			return moerr.NewInvalidInput(proc.Ctx, "IndexTableConfig must be a string constant")
 		}
-		cfgstr := constStringArg(cfgVec)
+		cfgstr := cfgVec.UnsafeGetStringAt(0)
 		cfg, policy, err := admitVectorIndexMaintenance(proc, tf, "ivfpq_create", cfgstr, u.admittedConfig, u.inited, ivfpqrt.MaintenanceOperands)
 		if err != nil {
 			return err
@@ -749,11 +749,7 @@ func (u *ivfpqCreateState) start(tf *TableFunction, proc *process.Process, nthRo
 	// A row the index cannot store does not advance it, like a NULL vector.
 	srcPos := u.rowsSeen
 
-	idVec := tf.ctr.argVecs[1]
-	if idVec.IsConstNull() {
-		return moerr.NewInvalidInput(proc.Ctx, "second argument (pkid) cannot be NULL")
-	}
-	id := vector.GetFixedAtNoTypeCheck[int64](idVec, nthRow)
+	id := vector.GetFixedAtNoTypeCheck[int64](tf.ctr.argVecs[1], nthRow)
 
 	// Decode the base vector to its native type. f32 base -> []float32 (used by
 	// the f32 path and the CDC tail). f16 base -> native []cuvs.Float16 for the
