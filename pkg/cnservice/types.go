@@ -225,6 +225,9 @@ type Config struct {
 	// RPC rpc config used to build txn sender
 	RPC rpc.Config `toml:"rpc"`
 
+	// Security has the certificate files for mutual TLS with the TN.
+	Security morpc.SecurityConfig `toml:"security"`
+
 	// Cluster configuration
 	Cluster struct {
 		// RefreshInterval refresh cluster info from hakeeper interval
@@ -710,6 +713,7 @@ type service struct {
 	responsePool   *sync.Pool
 	logger         *zap.Logger
 	server         morpc.RPCServer
+	security       *morpc.Security
 	requestHandler func(ctx context.Context,
 		cnAddr string,
 		message morpc.Message,

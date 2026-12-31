@@ -174,6 +174,7 @@ func (s *store) newTAEStorage(
 		LogtailCollectInterval: s.cfg.LogtailServer.LogtailCollectInterval.Duration,
 		ResponseSendTimeout:    s.cfg.LogtailServer.LogtailResponseSendTimeout.Duration,
 		PullWorkerPoolSize:     int64(s.cfg.LogtailServer.PullWorkerPoolSize),
+		Security:               s.security,
 	}
 
 	opt := &options.Options{
