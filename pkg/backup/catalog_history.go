@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"path"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -142,69 +141,81 @@ func backupPITR(ctx context.Context, exec executor.SQLExecutor, cut types.TS) (*
 	return history, nil
 }
 
-// Snapshot replay uses the last global at or before the requested time.
-// Its entry can disappear from later metadata while its own file is still
-// selectable. Include the predecessor of the policy window and every global
-// in the window, plus the latest incremental metadata for the suffix.
-func pitrRoots(copied []*taeFile, floor, cut types.TS) ([]ioutil.TSRangeFile, types.TS) {
-	var latest ioutil.TSRangeFile
-	var compacted types.TS
-	var globals []ioutil.TSRangeFile
-	// The archive listing is ordered by file name, not by end timestamp.
-	for _, f := range copied {
-		m := ioutil.DecodeTSRangeFile(path.Base(f.path))
-		if m.GetEnd().GT(&cut) {
-			continue
-		}
-		if m.IsCompactExt() {
-			if m.GetEnd().GT(&compacted) {
-				compacted = *m.GetEnd()
-			}
-		} else if m.IsMetadataFile() {
-			if latest.GetName() == "" || m.GetEnd().GT(latest.GetEnd()) {
-				latest = m
-			}
-			if m.GetStart().IsEmpty() {
-				globals = append(globals, m)
-			}
-		}
-	}
-	slices.SortFunc(globals, func(a, b ioutil.TSRangeFile) int { return a.GetEnd().Compare(b.GetEnd()) })
-	for len(globals) > 1 && globals[1].GetEnd().LE(&floor) {
-		globals = globals[1:]
-	}
-	for len(globals) > 0 && globals[0].GetEnd().LE(&compacted) {
-		globals = globals[1:]
-	}
-	if len(globals) > 0 && latest.GetName() != globals[len(globals)-1].GetName() {
-		globals = append(globals, latest)
-	}
-	return globals, compacted
+// GC starts at the roots selected by normal recovery. PITR also needs
+// earlier global checkpoints that a historical reader can still select.
+type backupCheckpoints struct {
+	entries   []*checkpoint.CheckpointEntry
+	compacted ioutil.TSRangeFile
 }
 
-func addPITRPrefix(
-	ctx context.Context, sid string, dst fileservice.FileService,
-	copied []*taeFile, pitr *logtail.BackupPITR, cut types.TS,
-) error {
-	roots, compacted := pitrRoots(copied, pitr.HistoryStart(), cut)
-	for _, root := range roots {
-		entries, err := checkpoint.ReadEntriesFromMeta(ctx, sid, ioutil.GetCheckpointDir(), root.GetName(), 0, nil, common.CheckpointAllocator, dst)
-		if err != nil {
-			return err
+// Use the metadata selected and ordered by copyCheckpointDir. The order
+// of the destination manifest is independent of checkpoint time.
+func splitCheckpointMetadata(copied []ioutil.TSRangeFile) ([]ioutil.TSRangeFile, ioutil.TSRangeFile) {
+	var compacted ioutil.TSRangeFile
+	metas := make([]ioutil.TSRangeFile, 0, len(copied))
+	for _, m := range copied {
+		if m.IsCompactExt() {
+			compacted = m
+		} else if m.IsMetadataFile() {
+			metas = append(metas, m)
 		}
-		for _, e := range entries {
+	}
+	return metas, compacted
+}
+
+// Filter the replay scratch slice in place. Keep the last global at or
+// before the policy floor and all later globals above the compacted prefix.
+func filterPITRGlobals(metas []ioutil.TSRangeFile, floor, compacted types.TS) []ioutil.TSRangeFile {
+	roots := metas[:0]
+	for _, m := range metas {
+		if !m.GetStart().IsEmpty() || !m.GetEnd().GT(&compacted) {
+			continue
+		}
+		if m.GetEnd().LE(&floor) {
+			roots = roots[:0]
+		}
+		roots = append(roots, m)
+	}
+	return roots
+}
+
+func readBackupCheckpoints(
+	ctx context.Context, sid string, dst fileservice.FileService,
+	copied []ioutil.TSRangeFile, cut types.TS, pitr *logtail.BackupPITR,
+) (backupCheckpoints, error) {
+	metas, compacted := splitCheckpointMetadata(copied)
+	entries, _, err := checkpoint.ReadReplayEntries(ctx, sid, ioutil.GetCheckpointDir(), metas, dst)
+	if err != nil {
+		return backupCheckpoints{}, err
+	}
+	replay := backupCheckpoints{entries: entries, compacted: compacted}
+	if pitr == nil {
+		return replay, nil
+	}
+	roots := filterPITRGlobals(metas, pitr.HistoryStart(), *compacted.GetEnd())
+	for i, root := range roots {
+		// Recovery already read the newest global and the latest suffix.
+		// Only the historical roots require additional metadata reads.
+		rows := entries
+		if i < len(roots)-1 {
+			rows, err = checkpoint.ReadEntriesFromMeta(ctx, sid, ioutil.GetCheckpointDir(), root.GetName(), 0, nil, common.CheckpointAllocator, dst)
+			if err != nil {
+				return backupCheckpoints{}, err
+			}
+		}
+		for _, e := range rows {
 			end := e.GetEnd()
-			// A metadata batch can also mention older, expired globals.
-			global := e.IsGlobal() && root.GetStart().IsEmpty() && end.EQ(root.GetEnd())
-			if !(e.IsIncremental() || e.IsBackup() || global) || !end.GT(&compacted) || end.GT(&cut) {
+			// A metadata batch can also mention expired globals.
+			global := e.IsGlobal() && end.EQ(root.GetEnd())
+			if !(e.IsIncremental() || e.IsBackup() || global) || !end.GT(compacted.GetEnd()) || end.GT(&cut) {
 				continue
 			}
 			loc := e.GetLocation()
 			if loc.IsEmpty() {
-				return moerr.NewInternalError(ctx, "missing PITR checkpoint location")
+				return backupCheckpoints{}, moerr.NewInternalError(ctx, "missing PITR checkpoint location")
 			}
 			pitr.AddCheckpoint(loc, e.GetVersion(), nil)
 		}
 	}
-	return nil
+	return replay, nil
 }

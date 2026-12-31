@@ -325,7 +325,7 @@ func TestMergeTableInfo(t *testing.T) {
 	sm := &SnapshotMeta{
 		tables:       make(map[uint32]map[uint64]*tableInfo),
 		tableIDIndex: make(map[uint64]*tableInfo),
-		objects:      make(map[uint64]map[objectio.Segmentid]*objectInfo),
+		objects:      make(map[uint64]objectIndex),
 	}
 
 	// Setup test tables
@@ -545,9 +545,9 @@ func TestSnapshotMetaDroppedAccountCatalog(t *testing.T) {
 	ordinary := write("same", "user", SnapshotTypeAccount, uint64(owner))
 	add := func(sm *SnapshotMeta, id uint64, obj objectio.ObjectStats) {
 		if sm.objects[id] == nil {
-			sm.objects[id] = make(map[objectio.Segmentid]*objectInfo)
+			sm.objects[id] = make(objectIndex)
 		}
-		sm.objects[id][obj.ObjectName().SegmentId()] = &objectInfo{stats: obj}
+		sm.objects[id][*obj.ObjectName().ObjectId()] = &objectInfo{stats: obj}
 	}
 	makeMeta := func() *SnapshotMeta {
 		sm := NewSnapshotMeta()
@@ -628,8 +628,8 @@ func TestSnapshotMetaDroppedAccountCatalog(t *testing.T) {
 		sm := makeMeta()
 		id := objectio.NewObjectid()
 		tombstone := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
-		sm.tombstones[100] = map[objectio.Segmentid]*objectInfo{
-			tombstone.ObjectName().SegmentId(): {stats: *tombstone},
+		sm.tombstones[100] = objectIndex{
+			*tombstone.ObjectName().ObjectId(): {stats: *tombstone},
 		}
 		require.Equal(t, []types.TS{ts}, scan(t, sm).account[owner])
 	})

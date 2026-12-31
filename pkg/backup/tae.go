@@ -432,12 +432,12 @@ func execBackup(
 	if err != nil {
 		return err
 	}
-	files = selectBackupObjects(oNames, start, nil, nil, retention)
+	files = selectBackupObjects(oNames, start, retention)
 
 	// Pin the metadata and copy the exact predecessor's history before the
 	// potentially long data copy. These root-level index objects are not part
 	// of LoadCheckpointEntriesFromKey or the ckp directory itself.
-	checkpointMetaFiles, minTs, err := copyFiles.copyCheckpointDir(ctx, srcFs, dstFs, "ckp", start)
+	checkpointMetaFiles, metadata, err := copyFiles.copyCheckpointDir(ctx, srcFs, dstFs, "ckp", start)
 	if err != nil {
 		return err
 	}
@@ -448,13 +448,21 @@ func execBackup(
 		return err
 	}
 
+	checkpoints, err := readBackupCheckpoints(ctx, sid, dstFs, metadata, start, pitr)
+	if err != nil {
+		return err
+	}
 	if pitr != nil {
-		if err := addPITRPrefix(ctx, sid, dstFs, checkpointMetaFiles, pitr, start); err != nil {
-			return err
-		}
 		if err := pitr.AddFiles(ctx, sid, srcFs, files); err != nil {
 			return err
 		}
+	}
+	gcFiles, catalog, err := copyFiles.copyGCDir(ctx, srcFs, dstFs, "gc", start, lastFullCheckpoint(metadata))
+	if err != nil {
+		return err
+	}
+	if err = catalog.addReplayFiles(ctx, sid, srcFs, dstFs, checkpoints, gcFiles, files); err != nil {
+		return err
 	}
 	markReusableBackupFiles(files, dstHave, globalIndex)
 
@@ -466,13 +474,8 @@ func execBackup(
 
 	taeFileList = append(taeFileList, checkpointMetaFiles...)
 	taeFileList = append(taeFileList, historyFiles...)
-	// copy gc meta
-	sizeList, err := copyFiles.copyGCDir(ctx, srcFs, dstFs, "gc", start, minTs)
-	if err != nil {
-		return err
-	}
 	copyDuration += time.Since(startTime)
-	taeFileList = append(taeFileList, sizeList...)
+	taeFileList = append(taeFileList, gcFiles...)
 	startTime = time.Now()
 	if trimString != "" {
 		cnLocation, err := objectio.StringToLocation(cnLoc)
@@ -821,8 +824,6 @@ func collectBackupTableIDFiles(
 func selectBackupObjects(
 	oNames []*objectio.BackupObject,
 	restoreTS types.TS,
-	dstHave map[string]bool,
-	globalIndex *GlobalFileIndex,
 	retention *backupObjectRetention,
 ) map[string]*objectio.BackupObject {
 	// Incremental checkpoints can contain separate create/delete rows for one
@@ -873,12 +874,11 @@ func selectBackupObjects(
 			files[objName].NeedCopy = files[objName].NeedCopy || oName.NeedCopy
 		}
 	}
-	markReusableBackupFiles(files, dstHave, globalIndex)
 	return files
 }
 
-// Apply local resume and backup-chain reuse after all required references
-// have been collected, including the PITR replay dependencies.
+// Resolve local and backup-chain reuse once, after snapshot, PITR and GC
+// have contributed all their dependencies.
 func markReusableBackupFiles(files map[string]*objectio.BackupObject, dstHave map[string]bool, globalIndex *GlobalFileIndex) {
 	if len(dstHave) == 0 && globalIndex == nil {
 		return
@@ -970,7 +970,88 @@ func CopyGCDir(
 	dir string,
 	backup, min types.TS,
 ) ([]*taeFile, error) {
-	return (backupFileCopier{}).copyGCDir(ctx, srcFs, dstFs, dir, backup, min)
+	files, _, err := (backupFileCopier{}).copyGCDir(ctx, srcFs, dstFs, dir, backup, min)
+	return files, err
+}
+
+type backupCatalog struct{ start, end types.TS }
+
+// A copied window may have lost either dependency. In that case GC will
+// rebuild from checkpoints and needs all retained catalog objects.
+func (c backupCatalog) pending(ctx context.Context, fs fileservice.FileService, files []*taeFile) ([]objectio.Location, types.TS, error) {
+	if c.end.IsEmpty() {
+		return nil, types.TS{}, nil
+	}
+	snap := ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(c.start, c.end))
+	acct := ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(c.start, c.end))
+	copied := func(name string) bool {
+		return slices.ContainsFunc(files, func(f *taeFile) bool { return f.path == name })
+	}
+	if !copied(snap) || !copied(acct) {
+		return nil, types.TS{}, nil
+	}
+	locations, committed, err := logtail.LoadPendingCatalogLocations(ctx, snap, fs)
+	if err != nil || !committed {
+		return nil, types.TS{}, err
+	}
+	return locations, c.end, nil
+}
+
+// A full backup selects the global and later checkpoints for database
+// replay. Disk GC resumes independently and also needs the intervening
+// checkpoint files and catalog objects needed to rebuild its history.
+func (c backupCatalog) addReplayFiles(
+	ctx context.Context, sid string, src, dst fileservice.FileService,
+	checkpoints backupCheckpoints, gcFiles []*taeFile, files logtail.BackupFiles,
+) error {
+	pending, through, err := c.pending(ctx, dst, gcFiles)
+	if err != nil {
+		return err
+	}
+	for _, loc := range pending {
+		files.Require(loc)
+	}
+
+	entries, compacted := checkpoints.entries, checkpoints.compacted
+	// Without a usable scan through the compacted prefix, the cleaner
+	// rebuilds from this root before consuming the retained increments.
+	if compacted.GetEnd().GT(&through) {
+		prefix, err := checkpoint.ReadEntriesFromMeta(
+			ctx, sid, ioutil.GetCheckpointDir(), compacted.GetName(), 0, nil, common.CheckpointAllocator, dst,
+		)
+		if err != nil {
+			return err
+		}
+		if len(prefix) != 1 || !prefix[0].IsCompact() || prefix[0].GetEnd() != *compacted.GetEnd() {
+			return moerr.NewInternalErrorf(ctx, "invalid compacted checkpoint %s", compacted.GetName())
+		}
+		entries = append(entries, prefix[0])
+	}
+	for _, entry := range entries {
+		end := entry.GetEnd()
+		suffix := (entry.IsIncremental() || entry.IsBackup()) && end.GT(compacted.GetEnd())
+		if !entry.IsCompact() && !suffix {
+			continue
+		}
+		loc := entry.GetLocation()
+		if loc.IsEmpty() {
+			return moerr.NewInternalError(ctx, "missing checkpoint location for GC replay")
+		}
+		replayCatalog := end.GT(&through)
+		if file := files[loc.Name().String()]; !replayCatalog && file != nil && file.NeedCopy {
+			continue
+		}
+		mode := logtail.GCCheckpointOnly
+		if entry.IsCompact() {
+			mode = logtail.GCCompactedCatalog
+		} else if replayCatalog {
+			mode = logtail.GCIncrementalCatalog
+		}
+		if err := logtail.VisitGCBackupFiles(ctx, src, loc, entry.GetVersion(), mode, files.Require); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c backupFileCopier) copyGCDir(
@@ -978,14 +1059,15 @@ func (c backupFileCopier) copyGCDir(
 	srcFs, dstFs fileservice.FileService,
 	dir string,
 	backup, min types.TS,
-) ([]*taeFile, error) {
+) ([]*taeFile, backupCatalog, error) {
+	var catalog backupCatalog
 	var checksum []byte
 
 	taeFiles, metaFiles, files, err := c.copyFileAndGetMetaFiles(
 		ctx, srcFs, dstFs, dir, backup, ioutil.DecodeGCMetadataName, false,
 	)
 	if err != nil {
-		return nil, err
+		return nil, backupCatalog{}, err
 	}
 
 	copyFiles := make([]ioutil.TSRangeFile, 0)
@@ -994,7 +1076,7 @@ func (c backupFileCopier) copyGCDir(
 		window := gc.NewGCWindow(common.DebugAllocator, srcFs)
 		err = window.ReadTable(ctx, metaFile.GetGCFullName(), srcFs)
 		if err != nil {
-			return nil, err
+			return nil, backupCatalog{}, err
 		}
 		defer window.Close()
 		objects := window.GetObjectStats()
@@ -1010,7 +1092,7 @@ func (c backupFileCopier) copyGCDir(
 			}
 			entry, err := dstFs.StatFile(ctx, objectName)
 			if err != nil {
-				return nil, err
+				return nil, backupCatalog{}, err
 			}
 			filesList = append(filesList, &taeFile{
 				path:     objectName,
@@ -1021,6 +1103,10 @@ func (c backupFileCopier) copyGCDir(
 			})
 		}
 		if needCopy {
+			start, end := window.CatalogRange()
+			if end.GT(&catalog.end) {
+				catalog = backupCatalog{start, end}
+			}
 			copyFiles = append(copyFiles, metaFile)
 			taeFiles = append(taeFiles, filesList...)
 		}
@@ -1030,16 +1116,14 @@ func (c backupFileCopier) copyGCDir(
 		name := metaFile.GetName()
 		if i == len(copyFiles)-1 {
 			if !min.IsEmpty() && metaFile.GetEnd().LT(&min) {
-				// It means that the gc consumption is too slow, and the gc water level needs to be raised.
-				// Otherwise, the gc will not work after the cluster is restored because it cannot find the checkpoint.
-				// The gc water level is determined by the name of the meta,
-				// so the name of the last gc meta needs to be modified.
+				// Preserve the legacy filename watermark. GC replay uses the
+				// embedded catalog range to decide which history is still needed.
 				name = ioutil.InheritGCMetadataName(name, metaFile.GetEnd(), &min)
 			}
 		}
 		checksum, err = c.copyFileWithRetry(ctx, srcFs, dstFs, metaFile.GetName(), dir, name)
 		if err != nil {
-			return nil, err
+			return nil, backupCatalog{}, err
 		}
 		taeFiles = append(taeFiles, &taeFile{
 			path:     dir + string(os.PathSeparator) + name,
@@ -1049,7 +1133,7 @@ func (c backupFileCopier) copyGCDir(
 			ts:       backup,
 		})
 	}
-	return taeFiles, nil
+	return taeFiles, catalog, nil
 }
 
 func CopyCheckpointDir(
@@ -1057,36 +1141,30 @@ func CopyCheckpointDir(
 	srcFs, dstFs fileservice.FileService,
 	dir string, backup types.TS,
 ) ([]*taeFile, types.TS, error) {
-	return (backupFileCopier{}).copyCheckpointDir(ctx, srcFs, dstFs, dir, backup)
+	files, metadata, err := (backupFileCopier{}).copyCheckpointDir(ctx, srcFs, dstFs, dir, backup)
+	return files, lastFullCheckpoint(metadata), err
+}
+
+// GC inherits the end of the last copied zero-start checkpoint, including
+// compacted checkpoints. The copied metadata is already sorted by end time.
+func lastFullCheckpoint(metadata []ioutil.TSRangeFile) types.TS {
+	for i := len(metadata) - 1; i >= 0; i-- {
+		if metadata[i].GetStart().IsEmpty() {
+			return *metadata[i].GetEnd()
+		}
+	}
+	return types.TS{}
 }
 
 func (c backupFileCopier) copyCheckpointDir(
 	ctx context.Context,
 	srcFs, dstFs fileservice.FileService,
 	dir string, backup types.TS,
-) ([]*taeFile, types.TS, error) {
-	decoder := func(name string) ioutil.TSRangeFile {
-		meta := ioutil.DecodeCKPMetaName(name)
-		meta.SetExt("")
-		return meta
-	}
+) ([]*taeFile, []ioutil.TSRangeFile, error) {
 	taeFiles, metaFiles, _, err := c.copyFileAndGetMetaFiles(
-		ctx, srcFs, dstFs, dir, backup, decoder, true,
+		ctx, srcFs, dstFs, dir, backup, ioutil.DecodeCKPMetaName, true,
 	)
-	if err != nil {
-		return nil, types.TS{}, err
-	}
-
-	// minTs is the end of the last global checkpoint, which is needed when copying gc meta
-	minTs := types.TS{}
-	for i := len(metaFiles) - 1; i >= 0; i-- {
-		ckpStart := metaFiles[i].GetStart()
-		if ckpStart.IsEmpty() {
-			minTs = *metaFiles[i].GetEnd()
-			break
-		}
-	}
-	return taeFiles, minTs, nil
+	return taeFiles, metaFiles, err
 }
 
 type copiedObjectChecksumError struct {
