@@ -6918,12 +6918,14 @@ func TestReadSeveralStreamEntries(t *testing.T) {
 			var r1, r2 io.ReadCloser
 			var w bytes.Buffer
 			var first [1]byte
-			require.NoError(t, fs.Read(ctx, &IOVector{FilePath: name, Policy: policy, Entries: []IOEntry{
+			vector := IOVector{FilePath: name, Policy: policy, Entries: []IOEntry{
 				{Size: 1, Data: first[:]},
 				{Offset: 1, Size: 100, ReadCloserForRead: &r1},
 				{Offset: 101, Size: 100, WriterForRead: &w},
 				{Offset: 201, Size: 100, ReadCloserForRead: &r2},
-			}}))
+			}}
+			require.NoError(t, fs.Read(ctx, &vector))
+			defer vector.Release()
 			require.Equal(t, data[:1], first[:])
 			require.Equal(t, data[101:201], w.Bytes())
 			for i, r := range []io.ReadCloser{r1, r2} {
