@@ -15,6 +15,8 @@
 package function
 
 import (
+	"fmt"
+	"math/rand"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -39,6 +41,160 @@ func TestOperatorStrInRetainsOwnedKeys(t *testing.T) {
 			require.True(t, op.containsKey(probe))
 			require.False(t, op.containsKey(tuple.GetBytesAt(0)))
 		})
+	}
+}
+
+// A short list must answer as the map does, for every probe the two paths can
+// see and after the list vector is gone.
+func TestShortStringMembership(t *testing.T) {
+	varchar, char := types.T_varchar.ToType(), types.New(types.T_char, 64, 0)
+	text, binary := types.T_text.ToType(), types.T_varbinary.ToType()
+	unicode := types.NewWithCharset(types.T_varchar, 64, 0, types.CharsetUTF8MB4UnicodeCI)
+	long := []string{"12345678", "ab      ", "ab                 ", "ab" + fmt.Sprintf("%40s", ""), fmt.Sprintf("%40s", "ab"), "1234567" + fmt.Sprintf("%30s", "")}
+	short := []string{"", "a", "ab", "abc", "ab\x00", "\x00", "\x00\x00", "1234567", "123456", " ", " ab", "ab ", "é", "\xff\xff\xff\xff\xff\xff\xff", "A"}
+	probes := append(append([]string{}, long...), short...)
+	for _, c := range []struct {
+		name        string
+		probe, list types.Type
+		members     []string
+		nullMember  bool
+		fast        bool
+	}{
+		{"varchar", varchar, varchar, short[:8], false, true},
+		{"varchar rest", varchar, varchar, short[7:], false, true},
+		{"empty string", varchar, varchar, []string{""}, false, true},
+		{"text", text, text, []string{"ab", "1234567", "ab"}, false, true},
+		{"varbinary", binary, binary, []string{"\x00", "ab\x00"}, false, true},
+		{"char", char, char, []string{"ab", "", "1234567"}, false, true},
+		{"char probe", char, varchar, []string{"ab   ", " ab", "1234567 "}, false, true},
+		{"char list", varchar, char, []string{"ab", " ", "\x00"}, false, true},
+		{"long member", varchar, varchar, []string{"ab", "12345678"}, false, false},
+		{"nine members", varchar, varchar, short[:9], false, false},
+		{"null member", varchar, varchar, []string{"ab", "abc"}, true, false},
+		{"unicode probe", unicode, varchar, []string{"a", "ab"}, false, false},
+		{"unicode list", varchar, unicode, []string{"a", "ab"}, false, false},
+	} {
+		for _, negate := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%t", c.name, negate), func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				list, probe := vector.NewVec(c.list, proc.Mp()), vector.NewVec(c.probe, proc.Mp())
+				defer list.Free(proc.Mp())
+				defer probe.Free(proc.Mp())
+				for _, v := range c.members {
+					require.NoError(t, vector.AppendBytes(list, []byte(v), false, proc.Mp()))
+				}
+				if c.nullMember {
+					require.NoError(t, vector.AppendBytes(list, nil, true, proc.Mp()))
+				}
+				const rows = 200
+				for i := range rows {
+					require.NoError(t, vector.AppendBytes(probe, []byte(probes[i%len(probes)]), false, proc.Mp()))
+				}
+				values, _ := vector.MustVarlenaRawData(probe)
+				for i := 5; i < rows; i += 9 {
+					// The descriptor of a NULL row may point anywhere.
+					probe.GetNulls().Add(uint64(i))
+					values[i].SetOffsetLen(1<<30, 1<<20)
+				}
+				op, byMap := newOpOperatorStrIn(), newOpOperatorStrIn()
+				op.init(probe, list)
+				byMap.init(probe, list)
+				byMap.short = false
+				for i := range list.Length() {
+					// The operators own their keys.
+					clear(list.GetBytesAt(i))
+				}
+				got := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+				defer got.Free()
+				want := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+				defer want.Free()
+				for _, n := range []int{rows, 100, 64, 63, 1, 0, 128} {
+					// NULL bits past a shortened length stay in the probe.
+					probe.SetLength(n)
+					require.NoError(t, got.PreExtendAndReset(n))
+					require.NoError(t, want.PreExtendAndReset(n))
+					args := []*vector.Vector{probe, nil}
+					eval, reference := op.operatorIn, byMap.operatorIn
+					if negate {
+						eval, reference = op.operatorNotIn, byMap.operatorNotIn
+					}
+					require.NoError(t, eval(args, got, proc, n))
+					require.NoError(t, reference(args, want, proc, n))
+					require.Equal(t, want.GetResultVector().GetNulls().Count(), got.GetResultVector().GetNulls().Count())
+					for i := range n {
+						require.Equal(t, want.GetResultVector().IsNull(uint64(i)), got.GetResultVector().IsNull(uint64(i)))
+						if !want.GetResultVector().IsNull(uint64(i)) {
+							require.Equal(t, vector.GetFixedAtWithTypeCheck[bool](want.GetResultVector(), i),
+								vector.GetFixedAtWithTypeCheck[bool](got.GetResultVector(), i), "rows %d row %d %q", n, i, probes[i%len(probes)])
+						}
+					}
+				}
+				require.Equal(t, c.fast, op.set != nil)
+			})
+		}
+	}
+}
+
+// Constant and dictionary probes, small batches and a long list of few
+// distinct values stay on the map.
+func TestShortStringMembershipKeepsMap(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	typ := types.T_varchar.ToType()
+	list := vector.NewVec(typ, proc.Mp())
+	defer list.Free(proc.Mp())
+	for i := range 1000 {
+		require.NoError(t, vector.AppendBytes(list, []byte{'a' + byte(i%2)}, false, proc.Mp()))
+	}
+	op := newOpOperatorStrIn()
+	op.init(nil, list)
+	require.False(t, op.short)
+	list.SetLength(8)
+	op.init(nil, list)
+	require.True(t, op.short)
+
+	constant, err := vector.NewConstBytes(typ, []byte("a"), 100, proc.Mp())
+	require.NoError(t, err)
+	defer constant.Free(proc.Mp())
+	require.False(t, op.useShortSet(constant))
+	flat, dict := vector.NewVec(typ, proc.Mp()), vector.NewVec(typ, proc.Mp())
+	defer flat.Free(proc.Mp())
+	defer dict.Free(proc.Mp())
+	for i := range 1000 {
+		require.NoError(t, vector.AppendBytes(flat, []byte{'a' + byte(i%4)}, false, proc.Mp()))
+	}
+	encoded, err := vector.EncodeDict(dict, flat, proc.Mp())
+	require.NoError(t, err)
+	require.True(t, encoded)
+	require.False(t, op.useShortSet(dict))
+	out := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+	defer out.Free()
+	for _, rows := range []int{minShortStringRows - 1, minShortStringRows} {
+		require.Nil(t, op.set)
+		require.NoError(t, out.PreExtendAndReset(rows))
+		require.NoError(t, op.operatorIn([]*vector.Vector{flat, nil}, out, proc, rows))
+	}
+	require.NotNil(t, op.set)
+}
+
+// Every list of short members should find its multiplier, whatever its keys
+// have in common.
+func TestShortStringSetFindsSlots(t *testing.T) {
+	rnd := rand.New(rand.NewSource(1))
+	for i := range 20000 {
+		members := make(map[string]bool)
+		size := 1 + i%maxShortStringLen
+		for len(members) < maxShortStringIn {
+			member := make([]byte, size)
+			for j := range member {
+				member[j] = 'x'
+			}
+			// Members differ in one or two bytes only.
+			member[rnd.Intn(size)] = byte(rnd.Intn(256))
+			member[rnd.Intn(size)] = byte('0' + rnd.Intn(10))
+			members[string(member)] = true
+		}
+		set := newShortStringSet(members)
+		require.NotNil(t, set, "%q", members)
 	}
 }
 
