@@ -7598,29 +7598,30 @@ func SubStringWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	lens := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2])
 	uniformBinary := isBinaryStringVector(ivecs[0], result.ArgumentIsBin(0))
 
-	// Constant bounds are read once per batch.
-	var s, l int64
-	var null2, null3 bool
-	constBounds := ivecs[1].IsConst() && ivecs[2].IsConst()
-	if constBounds {
-		s, null2 = starts.GetValue(0)
-		l, null3 = lens.GetValue(0)
+	appendRow := func(i uint64, start, size int64, boundsNull bool) error {
+		v, null := vs.GetStrValue(i)
+		if null || boundsNull {
+			return rs.AppendBytes(nil, true)
+		}
+		return rs.AppendBytes(substringByDomain(v, start, size, true, uniformBinary), false)
+	}
+
+	if ivecs[1].IsConst() && ivecs[2].IsConst() {
+		start, startNull := starts.GetValue(0)
+		size, sizeNull := lens.GetValue(0)
+		boundsNull := startNull || sizeNull
+		for i := uint64(0); i < uint64(length); i++ {
+			if err := appendRow(i, start, size, boundsNull); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	for i := uint64(0); i < uint64(length); i++ {
-		v, null1 := vs.GetStrValue(i)
-		if !constBounds {
-			s, null2 = starts.GetValue(i)
-			l, null3 = lens.GetValue(i)
-		}
-		if null1 || null2 || null3 {
-			if err = rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-		binary := uniformBinary
-		if err = rs.AppendBytes(substringByDomain(v, s, l, true, binary), false); err != nil {
+		start, startNull := starts.GetValue(i)
+		size, sizeNull := lens.GetValue(i)
+		if err := appendRow(i, start, size, startNull || sizeNull); err != nil {
 			return err
 		}
 	}
