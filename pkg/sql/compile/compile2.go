@@ -884,6 +884,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		attemptOpen = false
 		warnings.finish(false, nil)
 		localJoined = false
+		// prepareRetryTransition joined the failed attempt. Its original
+		// Compile can outlive every retry, but the domain buffers must not.
+		runC.closeLocalRuntimeDomains()
 		if runC != c {
 			releaseRetryCompile(runC)
 		}

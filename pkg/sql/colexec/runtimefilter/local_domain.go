@@ -47,6 +47,7 @@ const (
 )
 
 type LocalDomainSnapshot struct {
+	Ordered       *OrderedBitmapStats
 	EstimatedRows int64
 	ObservedRows  int64
 	FilterBytes   uint64
@@ -104,6 +105,8 @@ type LocalDomain struct {
 	bitmap           localDomainBitmap
 	exactJoin        bool
 	fallbackReplaced bool
+	// ordered retains both representations for sorted and unordered blocks.
+	ordered *orderedBitmap
 }
 
 // LocalDomainBinding is immutable compile-owned routing metadata. It contains no
@@ -213,6 +216,9 @@ func (d *LocalDomain) reserve(proc *process.Process, g *process.ExecutionResourc
 			return moerr.NewInvalidStateNoCtx("local domain generation mismatch")
 		}
 		return d.err
+	}
+	if o := d.ordered; o != nil && o.reservation != nil && o.generation != g {
+		return moerr.NewInvalidStateNoCtx("ordered bitmap generation mismatch")
 	}
 	d.generation, d.board = g, proc.GetMessageBoard()
 	var err error
@@ -408,6 +414,10 @@ func (d *LocalDomain) Enabled() bool {
 }
 
 func (d *LocalDomain) Begin(proc *process.Process, id, count int) (*LocalDomainSource, error) {
+	var begin time.Time
+	if d.ordered != nil {
+		begin = time.Now()
+	}
 	if err := d.prepare(proc); err != nil {
 		return nil, err
 	}
@@ -415,6 +425,13 @@ func (d *LocalDomain) Begin(proc *process.Process, id, count int) (*LocalDomainS
 	defer d.mu.Unlock()
 	if d.closed || count <= 0 || count > d.maxSources || id < 0 || id >= count {
 		return nil, moerr.NewInvalidStateNoCtx("invalid local domain source identity")
+	}
+	// Measure actual overlap, excluding ordinary admission and allocation.
+	if o := d.ordered; o != nil && o.end.After(begin) {
+		if begin.Before(o.start) {
+			begin = o.start
+		}
+		o.wait += o.end.Sub(begin)
 	}
 	if d.expected == 0 {
 		d.expected = count
@@ -439,6 +456,7 @@ func (d *LocalDomain) disableLocked(reason LocalDomainPassReason) {
 	}
 	d.pass = true
 	if !d.sealed {
+		d.ordered.close()
 		d.sealed = true
 		close(d.done)
 	}
@@ -461,11 +479,16 @@ func (p *LocalDomainSource) AddVector(ctx context.Context, vec *vector.Vector, r
 	// (TPC-H Q7's 10 builds of 1.2M keys each into one 16 MiB filter).
 	d.mu.RLock()
 	reason, err := p.addVectorShared(vec, rows)
+	o := d.ordered
+	discard := o != nil && o.filter != nil && o.failed.Load()
 	d.mu.RUnlock()
-	if reason != LocalDomainActive {
+	if reason != LocalDomainActive || discard {
 		d.mu.Lock()
-		if !d.closed {
+		if reason != LocalDomainActive && !d.closed {
 			d.disableLocked(reason)
+		} else if discard && !d.sealed {
+			// No add can still be writing, and no probe has seen the set.
+			o.close()
 		}
 		d.mu.Unlock()
 	}
@@ -487,13 +510,17 @@ func (p *LocalDomainSource) addVectorShared(vec *vector.Vector, rows int) (Local
 		return LocalDomainUnsupported, nil
 	}
 	if rows == 0 || vec.IsConstNull() {
+		if rows > 0 && d.ordered != nil {
+			d.ordered.failed.Store(true)
+		}
 		return LocalDomainActive, nil
 	}
 	keys := rows
 	if !vec.IsConst() {
 		keys -= vec.GetNulls().CountRange(0, uint64(rows))
 	}
-	if float64(d.buildRows.Add(int64(keys)))/d.maxProbeNDV >= d.maxPass {
+	total := d.buildRows.Add(int64(keys))
+	if float64(total)/d.maxProbeNDV >= d.maxPass {
 		// PASS needs no complete-domain proof. Stop optional work as soon
 		// as every target is already unprofitable; normal query work continues.
 		return LocalDomainUnprofitable, nil
@@ -511,6 +538,9 @@ func (p *LocalDomainSource) addVectorShared(vec *vector.Vector, rows int) (Local
 	d.buildTime.Add(int64(time.Since(start)))
 	if !added {
 		return LocalDomainUnsupported, nil
+	}
+	if d.ordered != nil {
+		d.ordered.add(vec, total)
 	}
 	if keys > 0 {
 		d.nonempty.Store(true)
@@ -566,6 +596,12 @@ func (p *LocalDomainSource) Complete(pass bool) time.Duration {
 		if keys+fpr*(1-keys) >= d.maxPass {
 			d.disableLocked(LocalDomainUnprofitable)
 			return flushTime
+		}
+		if o := d.ordered; o != nil {
+			o.ready = d.nonempty.Load() && o.filter != nil && !o.failed.Load()
+			if !o.ready {
+				o.close()
+			}
 		}
 		d.sealed = true
 		close(d.done)
@@ -634,7 +670,17 @@ func (d *LocalDomain) Snapshot() LocalDomainSnapshot {
 	if d.bloom != nil {
 		bytes = d.bloom.Bytes()
 	}
-	return LocalDomainSnapshot{EstimatedRows: d.estimatedRows, ObservedRows: d.buildRows.Load(),
+	var ordered *OrderedBitmapStats
+	if o := d.ordered; o != nil && o.attempted {
+		ordered = &OrderedBitmapStats{}
+		// A completed clear records admission even if an invalid build
+		// has since returned the unused payload and reservation.
+		if !o.end.IsZero() {
+			ordered.Charge, ordered.Ready = o.charge, o.ready
+			ordered.Clear, ordered.Wait, ordered.Fill = o.end.Sub(o.start), o.wait, time.Duration(o.fill.Load())
+		}
+	}
+	return LocalDomainSnapshot{Ordered: ordered, EstimatedRows: d.estimatedRows, ObservedRows: d.buildRows.Load(),
 		FilterBytes: bytes, PeakBytes: d.peak, Expected: d.expected, Finished: d.finished, PassReason: d.passReason}
 }
 
@@ -644,6 +690,7 @@ func (d *LocalDomain) Close() {
 	if d.closed {
 		return
 	}
+	d.ordered.close()
 	d.closed = true
 	d.disableLocked(LocalDomainClosed)
 	if d.bitmap.filter != nil {

@@ -1520,6 +1520,9 @@ type ReaderMembershipFilter struct {
 	Select                ReaderSelection
 	InputRows, OutputRows int64
 	scratch               *ReaderMembershipScratch
+	// SortedBlock, when requested, applies only during Select on the
+	// current persisted block. The scan proves it tests the leading key.
+	SortedBlock *bool
 }
 
 // ReaderMembershipScratch belongs to the sequential prepared scan, never to a

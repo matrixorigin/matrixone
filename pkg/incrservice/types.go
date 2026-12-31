@@ -246,6 +246,9 @@ type AutoColumn struct {
 	// narrow identifies user-visible TINYINT/SMALLINT allocator columns.
 	// Their default reservation is demand-only, not a 10000-ID block.
 	narrow bool
+	// reserved has the values that an earlier cache of the column reserved and did
+	// not use, or is nil.
+	reserved *ranges
 }
 
 // ValidateAutoColumnOffset rejects allocator offsets that cannot be represented

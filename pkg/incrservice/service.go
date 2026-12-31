@@ -1006,9 +1006,12 @@ func (s *service) getCommittedTableCacheForEpoch(
 		}
 		c, ok := s.mu.tables[tableID]
 		if ok && (anyEpoch || c.epoch() == autoIncrEpoch) {
-			c.acquire()
-			s.mu.Unlock()
-			return c, nil
+			if _, parked := c.(*parkedTableCache); !parked {
+				c.acquire()
+				s.mu.Unlock()
+				return c, nil
+			}
+			autoIncrEpoch = c.epoch()
 		}
 		if ok && c.epoch() > autoIncrEpoch {
 			s.mu.Unlock()
@@ -1096,7 +1099,13 @@ func (s *service) buildCommittedTableCacheForEpoch(
 		return nil, err
 	}
 	var previous incrTableCache
-	if current, ok := s.mu.tables[tableID]; ok {
+	// The sweep of idle caches leaves out tables with a build, so this is the
+	// parked cache that the caller found.
+	parked, _ := s.mu.tables[tableID].(*parkedTableCache)
+	if parked != nil && parked.epochID != autoIncrEpoch {
+		parked = nil
+	}
+	if current, ok := s.mu.tables[tableID]; ok && parked == nil {
 		if anyEpoch || current.epoch() == autoIncrEpoch {
 			current.acquire()
 			s.finishCommittedTableCacheBuildLocked(tableID, build, nil)
@@ -1113,6 +1122,9 @@ func (s *service) buildCommittedTableCacheForEpoch(
 	}
 	s.mu.Unlock()
 
+	if parked != nil {
+		parked.restore(cols)
+	}
 	replacement, err := newTableCache(
 		ctx,
 		s.sid,
@@ -1160,7 +1172,7 @@ func (s *service) buildCommittedTableCacheForEpoch(
 		_ = replacement.close()
 		return nil, err
 	}
-	if current, ok := s.mu.tables[tableID]; ok {
+	if current, ok := s.mu.tables[tableID]; ok && (parked == nil || current != incrTableCache(parked)) {
 		if anyEpoch || current.epoch() == autoIncrEpoch {
 			current.acquire()
 			s.finishCommittedTableCacheBuildLocked(tableID, build, nil)
@@ -1370,7 +1382,15 @@ func (s *service) sweepIdleCaches() {
 			!c.sweepIdle() {
 			continue
 		}
-		delete(s.mu.tables, id)
+		parked, ok := c.park()
+		if !ok {
+			continue
+		}
+		if parked != nil {
+			s.mu.tables[id] = parked
+		} else {
+			delete(s.mu.tables, id)
+		}
 		idle = append(idle, c)
 	}
 	s.mu.Unlock()

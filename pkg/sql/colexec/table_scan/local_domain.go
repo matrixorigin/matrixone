@@ -426,6 +426,9 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 		// executable chain here rather than relying on earlier logical filters.
 		PredicatesTotal: plan2.LocalDomainPredicatesAreTotal(tableScan.FilterExprs) && plan2.LocalDomainPredicatesAreTotal(tableScan.RuntimeFilterExprs),
 	}
+	if len(tableScan.ctr.domainProbes) == 1 {
+		request.Membership.SortedBlock = tableScan.ctr.domainProbes[0].probe.SortedBlockHint()
+	}
 	if request.Membership.PredicatesTotal && request.Exact != nil {
 		// Keep the exact program for its mask, without copying payload for
 		// rows the domain will reject. Retirement restores the ordinary read.
@@ -689,6 +692,23 @@ func (tableScan *TableScan) recordLocalDomainSnapshot(snapshot runtimefilter.Loc
 	stats.AddExtraStat("RuntimeDomainPeakReservedBytes", int64(snapshot.PeakBytes))
 	stats.AddExtraStat("RuntimeDomainExpectedSources", int64(snapshot.Expected))
 	stats.AddExtraStat("RuntimeDomainFinishedSources", int64(snapshot.Finished))
+	if o := snapshot.Ordered; o != nil {
+		if o.Charge == 0 {
+			stats.AddExtraStat("RuntimeDomainOrderedRefused", 1)
+		} else {
+			stats.AddExtraStat("RuntimeDomainOrderedBytes", int64(o.Charge))
+			stats.AddExtraStat("RuntimeDomainOrderedClearNs", int64(o.Clear))
+			stats.AddExtraStat("RuntimeDomainOrderedFillNs", int64(o.Fill))
+			stats.AddExtraStat("RuntimeDomainOrderedWaitNs", int64(o.Wait))
+			// ExtraStats omits zero values. Report a positive confirmation too.
+			if o.Wait == 0 {
+				stats.AddExtraStat("RuntimeDomainOrderedNoWait", 1)
+			}
+			if o.Ready {
+				stats.AddExtraStat("RuntimeDomainOrderedReady", 1)
+			}
+		}
+	}
 	stats.AddExtraStat("RuntimeDomainPassReason", int64(snapshot.PassReason))
 	if ndv > 0 {
 		value := int64(math.MaxInt64)

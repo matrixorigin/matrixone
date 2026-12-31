@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -474,17 +475,9 @@ func TestTableStatsExecutorDetachesStockFromAlphaTask(t *testing.T) {
 	fillStock := func(d *dynamicCtx, pairs int) {
 		d.Lock()
 		defer d.Unlock()
-		d.tableStock.tbls = make([]tablePair, 0, pairs)
+		d.tableStock.tbls = make([]changedTable, 0, pairs)
 		for i := range pairs {
-			d.tableStock.tbls = append(d.tableStock.tbls, tablePair{
-				valid:        true,
-				onlyUpdateTS: true,
-				acc:          int64(i + 1),
-				db:           2,
-				tbl:          3,
-				dbName:       "d",
-				tblName:      fmt.Sprintf("t%d", i),
-			})
+			d.tableStock.tbls = append(d.tableStock.tbls, changedTable{uint64(i + 1), 2, 3})
 		}
 	}
 
@@ -495,11 +488,7 @@ func TestTableStatsExecutorDetachesStockFromAlphaTask(t *testing.T) {
 		d.cleanTableStock()
 		for i := range pairs {
 			d.Lock()
-			d.tableStock.tbls = append(d.tableStock.tbls, tablePair{
-				valid:        true,
-				onlyUpdateTS: true,
-				acc:          int64(100 + i),
-			})
+			d.tableStock.tbls = append(d.tableStock.tbls, changedTable{acc: uint64(100 + i)})
 			d.Unlock()
 		}
 	}
@@ -517,7 +506,7 @@ func TestTableStatsExecutorDetachesStockFromAlphaTask(t *testing.T) {
 		roundCtx, roundCancel := context.WithCancel(ctx)
 		done := make(chan roundResult, 1)
 		go func() {
-			timeout, err := d.runStatsCollectionRound(roundCtx, "")
+			timeout, err := d.runStatsCollectionRound(roundCtx, "", onlyTSPairs)
 			done <- roundResult{timeout: timeout, err: err}
 			close(done)
 		}()
@@ -553,19 +542,15 @@ func TestTableStatsExecutorDetachesStockFromAlphaTask(t *testing.T) {
 		}
 	}
 
-	// stockAfter asserts the post-round stock under the collector's locking
-	// discipline: no alpha write may have escaped into it - a worker element
-	// write landing in tableStock is the lost-update half of the reported bug.
+	// stockAfter asserts under the collector's locking discipline that the
+	// round left the stock of the overlapping collector alone.
 	stockAfter := func(t *testing.T, d *dynamicCtx, pairs int) {
 		d.Lock()
-		stock := append([]tablePair(nil), d.tableStock.tbls...)
+		stock := slices.Clone(d.tableStock.tbls)
 		d.Unlock()
 		require.Len(t, stock, pairs)
 		for i := range stock {
-			require.Zero(t, stock[i].alphaOrder)
-			require.Nil(t, stock[i].errChan)
-			require.True(t, stock[i].valid)
-			require.True(t, stock[i].onlyUpdateTS)
+			require.Equal(t, changedTable{acc: uint64(100 + i)}, stock[i])
 		}
 	}
 
@@ -647,10 +632,19 @@ func TestNewTableStatsLogging(t *testing.T) {
 	}
 }
 
+func onlyTSPairs(tables []changedTable) ([]tablePair, error) {
+	pairs := make([]tablePair, len(tables))
+	for i, t := range tables {
+		pairs[i] = tablePair{valid: true, onlyUpdateTS: true, acc: int64(t.acc), db: int64(t.db), tbl: int64(t.tbl)}
+	}
+	return pairs, nil
+}
+
 // A round with many tables handles each table once, in small batches, and does
-// not keep the list.
+// not keep the list. It reads the definitions of one part at a time, without
+// d.Lock, and skips a part without tables.
 func TestStatsCollectionRoundInParts(t *testing.T) {
-	const pairs = alphaTablesPerTask + 5
+	const pairs = 2*alphaTablesPerTask + 5
 	eng := &Engine{}
 	require.NoError(t, initMoTableStatsConfig(context.Background(), eng))
 	defer func() { require.NoError(t, eng.Close()) }()
@@ -659,7 +653,7 @@ func TestStatsCollectionRoundInParts(t *testing.T) {
 	d.Lock()
 	d.beta.running = true // this test takes the pairs
 	for i := range pairs {
-		d.tableStock.tbls = append(d.tableStock.tbls, tablePair{valid: true, onlyUpdateTS: true, tbl: int64(pairs - i)})
+		d.tableStock.tbls = append(d.tableStock.tbls, changedTable{tbl: uint64(pairs - i)})
 	}
 	d.Unlock()
 
@@ -670,8 +664,29 @@ func TestStatsCollectionRoundInParts(t *testing.T) {
 		err     error
 	}
 	done := make(chan result, 1)
+	exited := make(chan struct{})
+	var parts []int
+	defer func() { // before the engine is closed
+		cancel()
+		select {
+		case <-exited:
+		case <-time.After(time.Minute):
+			t.Error("the round did not stop")
+		}
+	}()
 	go func() {
-		timeout, err := d.runStatsCollectionRound(ctx, "")
+		defer close(exited)
+		timeout, err := d.runStatsCollectionRound(ctx, "", func(part []changedTable) ([]tablePair, error) {
+			if !d.TryLock() {
+				return nil, moerr.NewInternalErrorNoCtx("the definitions are read under the lock")
+			}
+			defer d.Unlock()
+			parts = append(parts, len(part))
+			if len(parts) == 2 {
+				return nil, nil // all dropped
+			}
+			return onlyTSPairs(part)
+		})
 		done <- result{timeout, err}
 	}()
 
@@ -691,13 +706,16 @@ func TestStatsCollectionRoundInParts(t *testing.T) {
 		case r := <-done:
 			require.NoError(t, r.err)
 			require.False(t, r.timeout)
-			require.Len(t, seen, pairs)
+			require.Equal(t, []int{alphaTablesPerTask, alphaTablesPerTask, 5}, parts)
+			require.Len(t, seen, alphaTablesPerTask+5)
 			for id, n := range seen {
 				require.Equal(t, 1, n, "table %d", id)
 			}
 			require.Equal(t, alphaBackgroundBatch, largest)
 			require.Nil(t, d.tableStock.tbls)
 			return
+		case <-ctx.Done():
+			require.FailNow(t, "the round did not end in time")
 		}
 	}
 }

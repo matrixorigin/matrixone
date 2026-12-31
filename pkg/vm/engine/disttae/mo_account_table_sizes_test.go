@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -84,7 +85,8 @@ func TestQueryAccountTableSizesNormal(t *testing.T) {
 			} {
 				require.Contains(t, sql, fragment)
 			}
-			require.NotContains(t, sql, "relkind", "size includes all live catalog tables, not the displayed table-count subset")
+			require.Equal(t, 1, strings.Count(sql, "relkind"), "size includes all live catalog tables, not the displayed table-count subset")
+			require.Contains(t, sql, "and m.relkind <> '"+catalog.SystemTemporaryTable+"'")
 			require.NotContains(t, sql, "table_id in")
 			require.NotContains(t, sql, "database_id in")
 			return accountSizeResult{rows: [][]any{
@@ -99,6 +101,41 @@ func TestQueryAccountTableSizesNormal(t *testing.T) {
 	require.Equal(t, map[uint64]uint64{7: 1<<53 + 1, 9: 0}, sizes)
 	require.NotContains(t, sizes, uint64(11), "no live tables must not erase the TN fallback")
 	require.Equal(t, 1, calls, "normal queries must not enumerate table IDs first")
+}
+
+// With many accounts, the filter for temporary tables is left out if it finds none.
+func TestQueryAccountTableSizesOfManyAccounts(t *testing.T) {
+	sentinel := errors.New("no catalog")
+	for _, test := range []struct {
+		old uint64
+		err error
+	}{{old: 0}, {old: 1}, {err: sentinel}} {
+		d := &dynamicCtx{}
+		var queries []string
+		d.executorPool.New = func() any {
+			return accountSizeExecutor{query: func(ctx context.Context, sql string) ie.InternalExecResult {
+				queries = append(queries, sql)
+				if len(queries) == 1 {
+					require.True(t, defines.HasTemporaryTableAccess(ctx))
+					return accountSizeResult{rows: [][]any{{test.old}}, err: test.err}
+				}
+				require.Equal(t, test.old == 0, defines.HasTemporaryTableAccess(ctx))
+				return accountSizeResult{rows: [][]any{{uint64(7), uint64(12), uint64(2)}}}
+			}}
+		}
+		sizes, ok, err := d.QueryAccountTableSizes(t.Context(), make([]uint64, accountsWithoutTemporaryFilter), false)
+		require.Equal(t, catalog.OldTemporaryNameCountSQL, queries[0])
+		if test.err != nil {
+			require.ErrorIs(t, err, sentinel)
+			require.False(t, ok)
+			require.Len(t, queries, 1)
+			continue
+		}
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, map[uint64]uint64{7: 12}, sizes)
+		require.Len(t, queries, 2)
+	}
 }
 
 func TestQueryAccountTableSizesAdmission(t *testing.T) {
