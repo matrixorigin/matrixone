@@ -2372,6 +2372,9 @@ var supportedOperators = []FuncNew{
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			// cast-operator should check param types strictly
 			if len(inputs) == 2 {
+				if isTemporalTextSource(inputs[0].Oid) && inputs[1].Oid == types.T_time {
+					return newCheckResultWithSuccess(int(TextTimeCastOverload))
+				}
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {
 					return newCheckResultWithSuccess(0)
 				}
@@ -2385,7 +2388,7 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				eval: NewCast,
+				eval: legacyImplicitCast,
 			},
 			{
 				overloadId: 1,
@@ -2459,7 +2462,12 @@ var supportedOperators = []FuncNew{
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				eval:       exactDecimalAggregateCast,
 			},
-			// Slots 12 and 13 are reserved by 4.2-dev.
+			TextTimeCastOverload: {
+				overloadId: int(TextTimeCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				eval:       NewCast,
+			},
+			// Slot 13 remains unregistered on main.
 			CompactDateCastOverload: {
 				overloadId: int(CompactDateCastOverload),
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },

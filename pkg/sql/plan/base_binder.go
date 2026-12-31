@@ -11018,7 +11018,7 @@ func bindFuncExprImplByPlanExpr(
 				if literal := source.GetLit(); literal != nil && !literal.Isnull {
 					if text, ok := literal.GetValue().(*plan.Literal_Sval); ok && strings.TrimSpace(text.Sval) == "" {
 						returnType.Scale = 0
-					} else if fsp, ok := timestampPairLiteralFSP(source, false); ok {
+					} else if fsp, ok := temporalLiteralFSP(source, false, function.ParseTimeExpressionText); ok {
 						returnType.Scale = fsp
 					}
 				}
@@ -12540,6 +12540,10 @@ func temporalFunctionFSPFromPlanExpr(expr *Expr) (int32, bool) {
 }
 
 func timestampPairLiteralFSP(expr *Expr, datetime bool) (int32, bool) {
+	return temporalLiteralFSP(expr, datetime, types.ParseTime)
+}
+
+func temporalLiteralFSP(expr *Expr, datetime bool, parseTime func(string, int32) (types.Time, error)) (int32, bool) {
 	literal := expr.GetLit()
 	if literal == nil || literal.Isnull {
 		return 0, false
@@ -12583,7 +12587,7 @@ func timestampPairLiteralFSP(expr *Expr, datetime bool) (int32, bool) {
 				}
 			}
 			if !dateTimeText {
-				if _, err := types.ParseTime(parseText, 6); err != nil {
+				if _, err := parseTime(parseText, 6); err != nil {
 					return 0, false
 				}
 			}
@@ -14900,6 +14904,12 @@ func isPadSpaceComparisonFunction(name string) bool {
 	}
 }
 
+// Short duration literals retain overload zero in both eras. They cannot
+// identify a historical binding when mixed with a fresh TIME expression.
+func shortTimeLiteral(expr *Expr) bool {
+	return expr.GetLit() != nil && len(expr.GetLit().GetSval()) < 14
+}
+
 func appendCastBeforeExprWithOverload(
 	ctx context.Context, expr *Expr, toType Type, overloadID int32, isBin ...bool,
 ) (*Expr, error) {
@@ -14953,12 +14963,18 @@ func appendCastBeforeExprWithOverload(
 		},
 	}
 	args := []*Expr{expr, targetArg}
-	typ.NotNullable = function.DeduceNotNullableForBinding(ctx, fGet.GetEncodedOverloadID(), args)
+	id := fGet.GetEncodedOverloadID()
+	// A short literal cannot contain YYYYMMDDhhmmss. Keep its existing
+	// catalog identity so unchanged duration constants round-trip exactly.
+	if id == function.EncodeOverloadID(function.CAST, function.TextTimeCastOverload) && shortTimeLiteral(expr) {
+		id = function.EncodeOverloadID(function.CAST, 0)
+	}
+	typ.NotNullable = function.DeduceNotNullableForBinding(ctx, id, args)
 	targetArg.Typ.NotNullable = typ.NotNullable
 	return &Expr{
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
-				Func: getFunctionObjRef(fGet.GetEncodedOverloadID(), "cast"),
+				Func: getFunctionObjRef(id, "cast"),
 				Args: args,
 			},
 		},

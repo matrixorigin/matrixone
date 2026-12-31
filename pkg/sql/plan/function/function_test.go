@@ -1467,8 +1467,8 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 		// Actual slice positions, not legacy overloadId labels, form wire IDs.
 		for index, ov := range fn.Overloads {
 			id := EncodeOverloadID(int32(fn.functionId), int32(index))
-			if fn.functionId == CAST && (index == 12 || index == 13) {
-				// These positions belong to 4.2-dev, not main's registry.
+			if fn.functionId == CAST && index == 13 {
+				// Slot 13 is unregistered on main.
 				_, known := GetFunctionValueUnstableByID(id)
 				require.False(t, known, "reserved CAST overload %d must not dispatch", index)
 				continue
@@ -2399,12 +2399,20 @@ func TestCompactDateCastOverloadRegistration(t *testing.T) {
 	args := []types.Type{types.T_varchar.ToType(), types.T_date.ToType()}
 	ordinary := mustResolveFunction(t, ctx, "cast", args)
 	require.Equal(t, EncodeOverloadID(CAST, 0), ordinary.GetEncodedOverloadID())
-	for _, slot := range []int32{12, 13} {
-		_, err := GetFunctionByNameWithOverload(ctx, "cast", args, slot)
-		require.Error(t, err)
-		_, err = GetFunctionById(ctx, EncodeOverloadID(CAST, slot))
-		require.Error(t, err)
-	}
+	_, err := GetFunctionByNameWithOverload(ctx, "cast", args, 13)
+	require.Error(t, err)
+	_, err = GetFunctionById(ctx, EncodeOverloadID(CAST, 13))
+	require.Error(t, err)
+
+	_, err = GetFunctionByNameWithOverload(ctx, "cast", args, TextTimeCastOverload)
+	require.Error(t, err)
+	timeArgs := []types.Type{types.T_varchar.ToType(), types.T_time.ToType()}
+	timeCast, err := GetFunctionByNameWithOverload(ctx, "cast", timeArgs, TextTimeCastOverload)
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(CAST, 12), timeCast.GetEncodedOverloadID())
+	_, err = GetFunctionById(ctx, timeCast.GetEncodedOverloadID())
+	require.NoError(t, err)
+
 	resolved, err := GetFunctionByNameWithOverload(ctx, "cast", args, CompactDateCastOverload)
 	require.NoError(t, err)
 	require.Equal(t, EncodeOverloadID(CAST, 14), resolved.GetEncodedOverloadID())

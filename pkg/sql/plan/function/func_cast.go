@@ -983,6 +983,9 @@ type castMode uint8
 // rather than applying the public CAST precision rules.
 const ExactDecimalCastOverload int32 = 11
 
+// TextTimeCastOverload keeps saved CAST(0) bindings on duration semantics.
+const TextTimeCastOverload int32 = 12
+
 // CompactDateCastOverload is a new persisted identity for explicit text-to-DATE
 // casts. Keep CAST.0 unchanged for released generated columns and defaults.
 const CompactDateCastOverload int32 = 14
@@ -1002,6 +1005,7 @@ const (
 	castModeAssignmentIgnore
 	castModeComparison
 	castModeSetOperation
+	castModeLegacyTime
 	castModeCompactDate
 )
 
@@ -10041,6 +10045,14 @@ func strToTime(
 	to *vector.FunctionResult[types.Time], length int, mode castMode) error {
 	ctx := proc.Ctx
 	isBinary := to.ArgumentIsBin(0)
+	legacy := mode == castModeLegacyTime
+	if legacy {
+		mode = castModeNormal
+	}
+	parse := types.ParseTime
+	if !legacy && mode == castModeNormal && !isBinary && isTemporalTextSource(from.GetType().Oid) {
+		parse = ParseTimeExpressionText
+	}
 	var i uint64
 	var l = uint64(length)
 	var dft types.Time
@@ -10083,7 +10095,7 @@ func strToTime(
 				}
 				s = truncateTemporalFractionForParse(s, 6)
 			}
-			val, err := types.ParseTime(s, parseScale)
+			val, err := parse(s, parseScale)
 			if err != nil {
 				if mode.isAssignment() {
 					if isCompactTimeText(s) {
@@ -10141,6 +10153,12 @@ func strToTime(
 			}
 			if truncateFractional {
 				val = val.TruncateToScaleWithoutRounding(totype.Scale)
+			}
+			if legacy && isCompactDatetimeText(strings.TrimSpace(s)) {
+				if err = to.Append(val, false); err != nil {
+					return err
+				}
+				continue
 			}
 			val, err = mysqlTimeForCast(ctx, proc, val, mode, totype.Scale, i)
 			if err != nil {
