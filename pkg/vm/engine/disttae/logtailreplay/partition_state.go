@@ -57,8 +57,7 @@ const (
 )
 
 type PartitionState struct {
-	service  string
-	prefetch bool
+	service string
 
 	// also modify the Copy method if adding fields
 	tid uint64
@@ -93,16 +92,12 @@ type PartitionState struct {
 	dataObjectTSIndex       *btree.BTreeG[ObjectIndexByTSEntry]
 	tombstoneObjectDTSIndex *btree.BTreeG[objectio.ObjectEntry]
 
+	prefetch bool
 	// noData indicates whether to retain data batch
 	// for primary key dedup, reading data is not required
 	noData bool
 
 	lastFlushTimestamp types.TS
-
-	// some data need to be shared between all states
-	// should have been in the Partition structure, but doing that requires much more codes changes
-	// so just put it here.
-	shared *sharedStates
 }
 
 // ContentVersion describes the latest potentially content-changing publication.
@@ -853,7 +848,6 @@ func (p *PartitionState) Copy() *PartitionState {
 		noData:                    p.noData,
 		dataObjectTSIndex:         p.dataObjectTSIndex.Copy(),
 		tombstoneObjectDTSIndex:   p.tombstoneObjectDTSIndex.Copy(),
-		shared:                    p.shared,
 		lastFlushTimestamp:        p.lastFlushTimestamp,
 		start:                     p.start,
 		end:                       p.end,
@@ -921,7 +915,6 @@ func NewPartitionState(
 		inMemTombstoneRowIdIndex:  btree.NewBTreeGOptions((*PrimaryIndexEntry).Less, opts),
 		dataObjectTSIndex:         btree.NewBTreeGOptions(ObjectIndexByTSEntry.Less, opts),
 		tombstoneObjectDTSIndex:   btree.NewBTreeGOptions(objectio.ObjectEntry.ObjectDTSIndexLess, opts),
-		shared:                    new(sharedStates),
 		start:                     types.MaxTs(),
 		prefetch:                  prefetch,
 	}
