@@ -84,5 +84,15 @@ insert into tmp(v) values (3);
 select v, id from tmp;
 drop temporary table tmp;
 drop sequence renamed;
-drop database seq_dep_peer;
+
+-- The other session drops the selected database. A qualified view still
+-- has a valid target schema. Reject a reference to the missing source.
+-- @session:id=3{
 drop database seq_dep;
+-- @session}
+create view seq_dep_peer.stale as select nextval('gone') as n;
+create or replace view seq_dep_peer.v as select nextval('gone') as n;
+alter view seq_dep_peer.v as select nextval('gone') as n;
+use seq_dep_peer;
+select * from v;
+drop database seq_dep_peer;

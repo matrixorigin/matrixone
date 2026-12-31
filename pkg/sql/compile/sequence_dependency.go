@@ -75,6 +75,11 @@ func (c *Compile) validateSequenceReferences(owner string, def *plan.TableDef) e
 	}
 	db, err := c.e.Database(ctx, dbName, c.proc.GetTxnOperator())
 	if err != nil {
+		// The target of CREATE VIEW can still exist after another session
+		// drops the database selected by USE.
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			return moerr.NewBadDB(ctx, dbName)
+		}
 		return err
 	}
 	// Keep each name pinned until commit so that removal cannot race a
@@ -202,10 +207,16 @@ func (c *Compile) rewriteSequenceDependent(actor uint32, ref sequenceDependent, 
 	}
 	db, err := c.e.Database(ctx, ref.database, c.proc.GetTxnOperator())
 	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
 		return err
 	}
 	rel, err := db.Relation(ctx, ref.name, nil)
 	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
 		return err
 	}
 	live := rel.GetTableDef(ctx)

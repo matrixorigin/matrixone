@@ -2085,6 +2085,16 @@ func TestValidateSequenceReferences(t *testing.T) {
 	require.NoError(t, c.validateSequenceReferences("peer", view))
 	require.Equal(t, []string{"owner", "owner.a"}, locks)
 
+	// Another session can drop the selected database while the target
+	// schema of a qualified view still exists.
+	eng.dbErr = moerr.GetOkExpectedEOB()
+	err := c.validateSequenceReferences("peer", view)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadDB), err)
+	require.Contains(t, err.Error(), "owner")
+	eng.dbErr = moerr.NewInternalErrorNoCtx("catalog read failed")
+	require.ErrorIs(t, c.validateSequenceReferences("peer", view), eng.dbErr)
+	eng.dbErr = nil
+
 	for _, name := range []string{"ordinary", "missing"} {
 		err := c.validateSequenceReferences("owner", &plan2.TableDef{Cols: []*plan2.ColDef{col(name)}})
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchSequence), err)
@@ -2145,8 +2155,16 @@ func TestSequenceDependentRejectsStaleOwnership(t *testing.T) {
 	stubs.Stub(&lockMoDatabase, func(*Compile, string, lock.LockMode) error { return nil })
 	stubs.Stub(&lockMoTable, func(*Compile, string, string, lock.LockMode) error { return nil })
 	ref := sequenceDependent{id: 42, database: "db", name: "t", version: 2, ownership: &viewCatalogOwnership{owner: 7}}
-	err := c.rewriteSequenceDependent(0, ref, nil, "renamed")
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), err)
+	checkRetry := func() {
+		t.Helper()
+		err := c.rewriteSequenceDependent(0, ref, nil, "renamed")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), err)
+	}
+	checkRetry()
+	delete(db.rels, "t")
+	checkRetry()
+	eng.dbErr = moerr.GetOkExpectedEOB()
+	checkRetry()
 }
 
 func TestSequenceDependentOwnershipScope(t *testing.T) {

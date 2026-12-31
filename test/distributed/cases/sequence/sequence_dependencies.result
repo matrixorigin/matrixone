@@ -103,5 +103,15 @@ select v, id from tmp;
 3  ¦  50
 drop temporary table tmp;
 drop sequence renamed;
-drop database seq_dep_peer;
 drop database seq_dep;
+create view seq_dep_peer.stale as select nextval('gone') as n;
+Unknown database seq_dep
+create or replace view seq_dep_peer.v as select nextval('gone') as n;
+Unknown database seq_dep
+alter view seq_dep_peer.v as select nextval('gone') as n;
+Unknown database seq_dep
+use seq_dep_peer;
+select * from v;
+➤ n[-5,64,0]  𝄀
+1
+drop database seq_dep_peer;
