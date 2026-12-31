@@ -16,14 +16,171 @@ package plan
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPublicDateCastReplayTimestampAssignment(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		hours        int
+	}{
+		{"direct_positive_offset", "'990101'", 8},
+		{"concat_negative_offset", "concat('99','0101')", -3},
+		{"direct_utc", "'990101'", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestCompiler(t, false)
+			ctx.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
+				switch name {
+				case "explicit_defaults_for_timestamp":
+					return true, nil
+				case "sql_mode":
+					return "STRICT_TRANS_TABLES,NO_ZERO_DATE", nil
+				default:
+					return nil, nil
+				}
+			}
+			session := ctx.GetProcess().GetSessionInfo()
+			session.SqlMode = "STRICT_TRANS_TABLES,NO_ZERO_DATE"
+			creation := time.FixedZone("creation", tc.hours*3600)
+			session.TimeZone = creation
+			def := tableDumpDDLCreate(t, ctx, "create table t (id int primary key,d timestamp null default (cast("+tc.source+" as date)))")
+			col := tableDumpDDLColumn(t, def, "d")
+			require.Equal(t, int32(types.T_timestamp), col.Typ.Id)
+			require.True(t, col.Default.NullAbility)
+			require.True(t, isGeneratedExpressionDefault(col.Default))
+			lit := col.Default.Expr.GetLit()
+			require.NotNil(t, lit)
+			require.False(t, lit.GetIsnull())
+			require.IsType(t, &plan.Literal_Timestampval{}, lit.GetValue())
+			midnight := time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+			require.Equal(t, midnight-int64(tc.hours*3600), types.Timestamp(lit.GetTimestampval()).Unix())
+			t.Run("creation_zone", func(t *testing.T) {
+				requirePublicDateReplayRejection(t, ctx, def, "default for column d")
+				require.Same(t, creation, session.TimeZone)
+			})
+			t.Run("different_zone", func(t *testing.T) {
+				show := time.FixedZone("show", 3*3600)
+				session.TimeZone = show
+				requirePublicDateReplayRejection(t, ctx, def, "default for column d")
+				require.Same(t, show, session.TimeZone)
+			})
+		})
+	}
+}
+
+func TestPublicDateCastReplayTimestampControls(t *testing.T) {
+	for _, tc := range []struct{ name, ddl string }{
+		{"ordinary_source", "create table t (id int primary key,d timestamp null default (cast('19990101' as date)))"},
+		{"executable_source", "create table t (id int primary key,v varchar(12),d timestamp null default (cast(v as date)))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestCompiler(t, false)
+			ctx.GetProcess().GetSessionInfo().TimeZone = time.UTC
+			def := tableDumpDDLCreate(t, ctx, tc.ddl)
+			want := tableDumpDDLColumn(t, def, "d").Default
+			if tc.name == "executable_source" {
+				require.NotNil(t, want.Expr.GetF())
+			}
+			for _, withContext := range []bool{true, false} {
+				rebuilt := publicDateReplayRoundTrip(t, ctx, def, withContext)
+				got := tableDumpDDLColumn(t, rebuilt, "d").Default
+				require.Equal(t, want.NullAbility, got.NullAbility)
+				require.True(t, sameTableDumpBoundExpression(want.Expr, got.Expr))
+			}
+		})
+	}
+}
+
+func TestPublicDateCastReplayMixedCheck(t *testing.T) {
+	const ddl = "create table t (id int primary key,v varchar(64),w varchar(64),d date,constraint ck check (%s))"
+	for _, tc := range []struct {
+		name, expression string
+		explicit         int
+		mixed            bool
+	}{
+		{"explicit_left", "cast(v as date) = w", 0, true},
+		{"explicit_right", "w = cast(v as date)", 1, true},
+		{"only_explicit", "cast(v as date) = d", 0, false},
+		{"only_implicit", "d = w", -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestCompiler(t, false)
+			def := tableDumpDDLCreate(t, ctx, fmt.Sprintf(ddl, tc.expression))
+			require.Len(t, def.Checks, 1)
+			check := def.Checks[0]
+			require.NotEmpty(t, check.OriginSql)
+			args := check.Check.GetF().GetArgs()
+			require.Len(t, args, 2)
+			if tc.explicit >= 0 {
+				cast := args[tc.explicit]
+				require.True(t, isTextDateCast(cast, function.CompactDateCastOverload))
+				require.True(t, cast.GetF().GetSyntaxExplicitCast())
+				require.EqualValues(t, 1, cast.GetF().Args[0].GetCol().GetColPos())
+			}
+			if tc.mixed || tc.explicit == -1 {
+				implicit := 1
+				if tc.explicit == 1 {
+					implicit = 0
+				}
+				cast := args[implicit]
+				require.True(t, isTextDateCast(cast, 0))
+				require.False(t, cast.GetF().GetSyntaxExplicitCast())
+				require.EqualValues(t, 2, cast.GetF().Args[0].GetCol().GetColPos())
+			}
+			before := proto.Clone(def).(*plan.TableDef)
+			for _, entry := range []struct {
+				name        string
+				withContext bool
+			}{{"with_context", true}, {"direct", false}} {
+				t.Run(entry.name, func(t *testing.T) {
+					rebuilt := publicDateReplayRoundTrip(t, ctx, def, entry.withContext)
+					require.Len(t, rebuilt.Checks, 1)
+					require.Equal(t, check.Name, rebuilt.Checks[0].Name)
+					require.True(t, sameTableDumpBoundExpression(check.Check, rebuilt.Checks[0].Check))
+					require.True(t, proto.Equal(before, def))
+				})
+			}
+		})
+	}
+}
+
+func TestPublicDateCastReplayMixedCheckUnproved(t *testing.T) {
+	const ddl = "create table t (id int primary key,v varchar(64),w varchar(64),constraint ck check (cast(v as date) = w))"
+	ctx := newTestCompiler(t, false)
+	current := tableDumpDDLCreate(t, ctx, ddl)
+	missing := proto.Clone(current).(*plan.TableDef)
+	missing.Checks[0].Check = nil
+	requirePublicDateReplayRejection(t, ctx, missing, "CHECK constraint ck")
+
+	// The same text authored by the legacy binding policy is a separate
+	// decision from the current statement. Release bytes are checked separately.
+	binding := ctx.GetContext()
+	ctx.SetContext(context.WithValue(binding, dateCastBindingKey{}, dateCastBinding{legacy: true}))
+	legacy := tableDumpDDLCreate(t, ctx, ddl)
+	ctx.SetContext(binding)
+	legacyCast := legacy.Checks[0].Check.GetF().Args[0]
+	require.True(t, isTextDateCast(legacyCast, 0))
+	requirePublicDateReplayRejection(t, ctx, legacy, "CHECK constraint ck")
+	legacyCast.GetF().SyntaxExplicitCast = false
+	requirePublicDateReplayRejection(t, ctx, legacy, "CHECK constraint ck")
+
+	// A current explicit CAST in one position does not prove the other
+	// operand can be reconstructed from the declaration.
+	changed := proto.Clone(current).(*plan.TableDef)
+	changed.Checks[0].Check.GetF().Args[1].GetF().Args[0].GetCol().ColPos = 1
+	requirePublicDateReplayRejection(t, ctx, changed, "CHECK constraint ck")
+}
 
 func requirePublicDateReplayRejection(t *testing.T, ctx CompilerContext, def *plan.TableDef, owner string) {
 	t.Helper()

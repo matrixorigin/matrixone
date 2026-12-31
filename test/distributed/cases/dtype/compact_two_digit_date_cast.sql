@@ -114,5 +114,42 @@ insert into t_char_out(id) values(1);
 insert into t_char_out values(2, default);
 select id,d from t_char_out order by id;
 
+-- A standalone definition cannot carry the creation time zone of a folded TIMESTAMP.
+set @saved_time_zone = @@session.time_zone;
+set @saved_explicit_timestamp = @@session.explicit_defaults_for_timestamp;
+set session explicit_defaults_for_timestamp = on;
+set session time_zone = '+08:00';
+create table t_ts_out (id int primary key, d timestamp null default (cast('990101' as date)));
+show create table t_ts_out;
+set session time_zone = '-03:00';
+create table t_ts_concat (id int primary key, d timestamp null default (cast(concat('99','0101') as date)));
+show create table t_ts_concat;
+set session time_zone = '+00:00';
+show create table t_ts_out;
+insert into t_ts_out(id) values(1);
+insert into t_ts_out values(2, default);
+select id,d,unix_timestamp(d) from t_ts_out order by id;
+insert into t_ts_concat(id) values(1);
+insert into t_ts_concat values(2, default);
+select id,d,unix_timestamp(d) from t_ts_concat order by id;
+set session explicit_defaults_for_timestamp = @saved_explicit_timestamp;
+set session time_zone = @saved_time_zone;
+
+-- A CHECK can combine an explicit DATE cast with an implicit DATE comparison.
+create table t_check_mix (id int primary key, v varchar(64), w varchar(64),
+    constraint ck_mix check (cast(v as date) = w));
+show create table t_check_mix;
+insert into t_check_mix values (1,'990101','1999-01-01'), (2,null,'1999-01-02');
+insert into t_check_mix values (3,'990101','1999-01-02');
+update t_check_mix set w='1999-01-02' where id=1;
+select id,v,w from t_check_mix order by id;
+create table t_check_commuted (id int primary key, v varchar(64), w varchar(64),
+    constraint ck_commuted check (w = cast(v as date)));
+show create table t_check_commuted;
+insert into t_check_commuted values (1,'990101','1999-01-01'), (2,'990101',null);
+insert into t_check_commuted values (3,'990101','1999-01-02');
+update t_check_commuted set w='1999-01-02' where id=1;
+select id,v,w from t_check_commuted order by id;
+
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
