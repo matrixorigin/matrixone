@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -464,8 +465,8 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 			// However, preserve retryable state if error is a pause/cancel control signal
 			s.stateMu.Lock()
 			if s.cleanupRollbackErr != nil {
-				// Mark as non-retryable unless it's a pause/cancel control signal
-				if !IsPauseOrCancelError(err.Error()) {
+				// Mark as non-retryable unless it's a pause/cancel/lease-loss control signal
+				if !isStreamControlError(err) {
 					s.retryable = false
 				}
 			}
@@ -507,8 +508,8 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 				// Ensure cleanup is called before stopping (processWithTxn's defer should have already called it,
 				// but we call it again here to be safe, especially for the case where retryCount > maxRetryCount)
 				// This ensures sinker errors are cleared even if we stop due to exceeding max retry count.
-				// Skip cleanup for control signals (pause/cancel) — the stream is shutting down intentionally.
-				if !IsPauseOrCancelError(err.Error()) {
+				// Skip cleanup for control signals (pause/cancel/lease-loss) — the stream is shutting down intentionally.
+				if !isStreamControlError(err) {
 					_ = s.txnManager.EnsureCleanup(streamCtx)
 				}
 
@@ -656,7 +657,7 @@ func (s *TableChangeStream) cleanup(ctx context.Context) {
 	if lastError != nil {
 		errorCtx := &ErrorContext{
 			IsRetryable:     retryable,
-			IsPauseOrCancel: IsPauseOrCancelError(lastError.Error()),
+			IsPauseOrCancel: isStreamControlError(lastError),
 		}
 
 		if err := s.watermarkUpdater.UpdateWatermarkErrMsg(ctx, s.watermarkKey, lastError.Error(), errorCtx); err != nil {
@@ -812,8 +813,8 @@ func (s *TableChangeStream) processOneRound(ctx context.Context, ar *ActiveRouti
 	// However, preserve retryable state if error is a pause/cancel control signal
 	if cleanupRollbackErr != nil {
 		s.stateMu.Lock()
-		// Mark as non-retryable unless it's a pause/cancel control signal
-		if err == nil || !IsPauseOrCancelError(err.Error()) {
+		// Mark as non-retryable unless it's a pause/cancel/lease-loss control signal
+		if err == nil || !isStreamControlError(err) {
 			s.retryable = false
 		}
 		s.stateMu.Unlock()
@@ -864,7 +865,7 @@ func (s *TableChangeStream) updateErrorState(err error) {
 	// If retryable is already true (e.g., from successful StaleRead recovery),
 	// and new error is a control signal (pause/cancel), preserve the retryable state.
 	// This ensures that successful recovery states are not overwritten by control signals.
-	if s.retryable && IsPauseOrCancelError(err.Error()) {
+	if s.retryable && isStreamControlError(err) {
 		// Preserve retryable = true, but still update lastError
 		s.lastError = err
 		return
@@ -1062,6 +1063,7 @@ func (s *TableChangeStream) classifyErrorType(err error) string {
 		moerr.IsMoErrCode(err, moerr.ErrClientClosed) ||
 		moerr.IsMoErrCode(err, moerr.ErrBackendClosed) ||
 		moerr.IsMoErrCode(err, moerr.ErrServiceUnavailable) ||
+		errors.Is(err, taskservice.ErrTaskLeaseUnverified) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		strings.Contains(errMsg, "connection") ||
 		strings.Contains(errMsg, "timeout") ||
@@ -1289,7 +1291,7 @@ func (s *TableChangeStream) processWithTxn(
 
 	defer func() {
 		if err != nil || ctx.Err() != nil {
-			if err != nil && IsPauseOrCancelError(err.Error()) {
+			if isStreamControlError(err) {
 				return // Skip cleanup for control signals; caller handles shutdown
 			}
 			if cleanupErr := s.txnManager.EnsureCleanup(ctx); cleanupErr != nil {

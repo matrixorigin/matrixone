@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cdc/retry"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/mysql"
 	"go.uber.org/zap"
@@ -225,6 +226,9 @@ func (e *Executor) BeginTx(ctx context.Context) error {
 	if e.tx != nil {
 		return moerr.NewInternalError(ctx, "transaction already active")
 	}
+	if err := checkTaskLease(ctx); err != nil {
+		return err
+	}
 
 	if err := e.ensureConnection(ctx); err != nil {
 		return err
@@ -251,6 +255,12 @@ func (e *Executor) BeginTx(ctx context.Context) error {
 func (e *Executor) CommitTx(ctx context.Context) error {
 	if e.tx == nil {
 		return nil // Idempotent
+	}
+	if err := checkTaskLease(ctx); err != nil {
+		_ = e.tx.Rollback()
+		e.tx = nil
+		e.resetRecordedTxn()
+		return err
 	}
 
 	err := e.tx.Commit()
@@ -342,6 +352,25 @@ func (e *Executor) ExecSQL(
 	return e.execWithRetry(ctx, ar, execFunc)
 }
 
+func checkTaskLease(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if lease := taskservice.TaskLeaseFromContext(ctx); lease != nil {
+		return lease.EnsureValid(ctx)
+	}
+	return nil
+}
+
+func isExecutorStopError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, taskservice.ErrTaskLeaseLost) ||
+		errors.Is(err, taskservice.ErrTaskLeaseUnverified)
+}
+
 func checkExecutorStop(ctx context.Context, ar *ActiveRoutine) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -355,7 +384,7 @@ func checkExecutorStop(ctx context.Context, ar *ActiveRoutine) error {
 		default:
 		}
 	}
-	return nil
+	return checkTaskLease(ctx)
 }
 
 func (e *Executor) execWithRetry(
@@ -387,11 +416,13 @@ func (e *Executor) execWithRetry(
 	start := time.Now()
 	attempt := 0
 	var lastErr error
+	var stopErr error
 
 	err := policy.Do(ctx, func() error {
 		attempt++
 
 		if err := checkExecutorStop(ctx, ar); err != nil {
+			stopErr = err
 			return err
 		}
 
@@ -408,6 +439,10 @@ func (e *Executor) execWithRetry(
 			}
 			lastErr = nil
 			return nil
+		}
+		if isExecutorStopError(err) || IsPauseOrCancelError(err.Error()) {
+			stopErr = err
+			return err
 		}
 
 		reason := classifyRetryReason(err)
@@ -470,6 +505,14 @@ func (e *Executor) execWithRetry(
 		)
 		v2.CdcSinkerRetryCounter.WithLabelValues(sinkLabel, reason, "exhausted").Inc()
 		return moerr.NewInternalError(ctx, "retry limit exceeded")
+	}
+
+	if stopErr != nil {
+		return stopErr
+	}
+
+	if errors.Is(err, context.Canceled) {
+		return err
 	}
 
 	if lastErr != nil {
@@ -667,6 +710,9 @@ func (e *Executor) GetMaxAllowedPacket() (uint64, error) {
 func (e *Executor) ExecSimpleSQL(ctx context.Context, sql string) error {
 	if e.tx != nil {
 		return moerr.NewInternalError(ctx, "cannot execute simple SQL while transaction is active")
+	}
+	if err := checkTaskLease(ctx); err != nil {
+		return err
 	}
 
 	_, err := e.conn.ExecContext(ctx, sql)

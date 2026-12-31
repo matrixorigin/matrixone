@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -808,10 +809,43 @@ const (
 	InsertDataKeyFormat = "replace into mo_catalog.mo_data_key (account_id, key_id, encrypted_key) values (%d, '%s', '%s')"
 )
 
-var AesKey string
+var (
+	aesKeyMu sync.RWMutex
+	AesKey   string
+)
+
+func GetAesKey() string {
+	aesKeyMu.RLock()
+	key := AesKey
+	aesKeyMu.RUnlock()
+	return key
+}
+
+func SetAesKey(key string) {
+	aesKeyMu.Lock()
+	AesKey = key
+	aesKeyMu.Unlock()
+}
+
+func EnsureAesKey(load func() (string, error)) error {
+	if len(GetAesKey()) > 0 {
+		return nil
+	}
+	aesKeyMu.Lock()
+	defer aesKeyMu.Unlock()
+	if len(AesKey) > 0 {
+		return nil
+	}
+	key, err := load()
+	if err != nil {
+		return err
+	}
+	AesKey = key
+	return nil
+}
 
 func AesCFBEncode(data []byte) (string, error) {
-	return aesCFBEncodeWithKey(data, []byte(AesKey))
+	return aesCFBEncodeWithKey(data, []byte(GetAesKey()))
 }
 
 func AesCFBEncodeWithKey(data []byte, aesKey []byte) (string, error) {
@@ -838,7 +872,7 @@ func aesCFBEncodeWithKey(data []byte, aesKey []byte) (string, error) {
 }
 
 func AesCFBDecode(ctx context.Context, data string) (string, error) {
-	return AesCFBDecodeWithKey(ctx, data, []byte(AesKey))
+	return AesCFBDecodeWithKey(ctx, data, []byte(GetAesKey()))
 }
 
 var AesCFBDecodeWithKey = func(ctx context.Context, data string, aesKey []byte) (string, error) {

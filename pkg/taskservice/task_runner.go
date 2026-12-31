@@ -155,6 +155,8 @@ type taskRunner struct {
 	// A daemon can still own an accepted downstream write after its
 	// executor and the control handlers have been canceled.
 	daemonHeartbeat *stopper.Stopper
+	leaseBaseCtx    context.Context
+	leaseBaseCancel context.CancelFunc
 
 	started atomic.Bool
 	stopMu  sync.Mutex
@@ -229,6 +231,7 @@ func NewTaskRunner(runnerID string, service TaskService, claimFn func(string) bo
 	r.logger = logutil.Adjust(r.logger).Named("task-runner").With(zap.String("runner-id", r.runnerID))
 	r.stopper = *stopper.NewStopper("task-runner", stopper.WithLogger(r.logger))
 	r.daemonHeartbeat = stopper.NewStopper("daemon-heartbeat", stopper.WithLogger(r.logger))
+	r.leaseBaseCtx, r.leaseBaseCancel = context.WithCancel(context.Background())
 	r.parallelismC = make(chan struct{}, r.options.parallelism)
 	r.waitTasksC = make(chan runningTask, r.options.maxWaitTasks)
 	r.doneC = make(chan runningTask, r.options.maxWaitTasks)
@@ -318,6 +321,9 @@ func (r *taskRunner) Stop() error {
 	r.stopper.Stop()
 	err := r.joinDaemonRoutines()
 	r.daemonHeartbeat.Stop()
+	if r.leaseBaseCancel != nil {
+		r.leaseBaseCancel()
+	}
 	close(r.waitTasksC)
 	close(r.parallelismC)
 	close(r.doneC)

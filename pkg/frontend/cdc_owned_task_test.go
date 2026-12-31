@@ -714,3 +714,20 @@ func TestCDCStaleRestartGenerationCannotClear(t *testing.T) {
 	require.ErrorAs(t, exec.clearTableErrors(t.Context(), stale, true), &conflict)
 	require.False(t, exec.ie.(*captureCDCExecutor).tableErrorsAreCleared())
 }
+
+type stubTaskLease struct{}
+
+func (stubTaskLease) EnsureValid(context.Context) error { return nil }
+
+func TestCDCBindLifecycleContextPreservesTaskLease(t *testing.T) {
+	lease := stubTaskLease{}
+	rootCtx := taskservice.WithTaskLease(t.Context(), lease)
+	rootCtx = taskservice.WithRestartAdmission(rootCtx)
+	exec := &CDCTaskExecutor{}
+	exec.bindLifecycleContext(rootCtx)
+	defer exec.cancelLifecycleContext()
+
+	replCtx := exec.replacementStartContext()
+	require.Equal(t, lease, taskservice.TaskLeaseFromContext(replCtx), "replacement generations must retain the active daemon lease")
+	require.False(t, taskservice.IsRestartAdmission(replCtx), "attempt-specific restart admission must not leak to replacements")
+}

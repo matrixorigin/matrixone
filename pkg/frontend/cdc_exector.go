@@ -289,7 +289,11 @@ func (exec *CDCTaskExecutor) bindLifecycleContext(rootCtx context.Context) {
 	if rootCtx == nil {
 		rootCtx = context.Background()
 	}
-	exec.lifecycleCtx, exec.lifecycleCancel = context.WithCancel(context.Background())
+	baseCtx := context.Background()
+	if lease := taskservice.TaskLeaseFromContext(rootCtx); lease != nil {
+		baseCtx = taskservice.WithTaskLease(baseCtx, lease)
+	}
+	exec.lifecycleCtx, exec.lifecycleCancel = context.WithCancel(baseCtx)
 	exec.lifecycleRootStop = context.AfterFunc(rootCtx, exec.lifecycleCancel)
 	exec.lifecycleTaskScheduler = taskservice.TaskExecutorTaskSchedulerFromContext(rootCtx)
 }
@@ -1682,29 +1686,26 @@ func (exec *CDCTaskExecutor) stopReader(key any, reader cdc.ChangeReader) bool {
 	return true
 }
 
-func (exec *CDCTaskExecutor) initAesKeyByInternalExecutor(ctx context.Context, accountId uint32) (err error) {
-	if len(cdc.AesKey) > 0 {
-		return nil
-	}
+func (exec *CDCTaskExecutor) initAesKeyByInternalExecutor(ctx context.Context, accountId uint32) error {
+	return cdc.EnsureAesKey(func() (string, error) {
+		querySql := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(accountId), cdc.InitKeyId)
+		res := exec.ie.Query(ctx, querySql, ie.SessionOverrideOptions{})
+		if res.Error() != nil {
+			return "", res.Error()
+		} else if res.RowCount() < 1 {
+			return "", moerr.NewInternalErrorf(ctx, "no data key record for account %d", accountId)
+		}
 
-	querySql := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(accountId), cdc.InitKeyId)
-	res := exec.ie.Query(ctx, querySql, ie.SessionOverrideOptions{})
-	if res.Error() != nil {
-		return res.Error()
-	} else if res.RowCount() < 1 {
-		return moerr.NewInternalErrorf(ctx, "no data key record for account %d", accountId)
-	}
+		encryptedKey, err := res.GetString(ctx, 0, 0)
+		if err != nil {
+			return "", err
+		}
 
-	encryptedKey, err := res.GetString(ctx, 0, 0)
-	if err != nil {
-		return err
-	}
-
-	cdc.AesKey, err = cdc.AesCFBDecodeWithKey(
-		ctx, encryptedKey,
-		[]byte(getGlobalPuWrapper(exec.cnUUID).SV.KeyEncryptionKey),
-	)
-	return
+		return cdc.AesCFBDecodeWithKey(
+			ctx, encryptedKey,
+			[]byte(getGlobalPuWrapper(exec.cnUUID).SV.KeyEncryptionKey),
+		)
+	})
 }
 
 func (exec *CDCTaskExecutor) updateErrMsg(ctx context.Context, errMsg string) (err error) {
@@ -2264,8 +2265,8 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 				zap.String("table", key),
 				zap.Error(err),
 			)
-			// Persist error to database for this table
-			if exec.watermarkUpdater != nil {
+			// Persist error to database for this table (skip lease-loss control signals)
+			if exec.watermarkUpdater != nil && !errors.Is(err, taskservice.ErrTaskLeaseLost) {
 				retryable, _ := cdc.ClassifyRetryableError(err)
 				errorCtx := &cdc.ErrorContext{
 					IsRetryable: retryable,
