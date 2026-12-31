@@ -14,11 +14,19 @@
 package pdf
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"io"
+	"os/exec"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	pdftotext "github.com/cpegeric/pdftotext-go"
 	gopdf "github.com/dslipak/pdf"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
 var PDFTOTEXT_EXISTS bool = false
@@ -26,6 +34,9 @@ var PDFTOTEXT_EXISTS bool = false
 // stub function for UT
 var pdftotext_extract = pdftotext.Extract
 var pdftotext_check_version = pdftotext.CheckPopplerVersion
+var pdftotext_command = func(ctx context.Context) *exec.Cmd {
+	return exec.CommandContext(ctx, "pdftotext", "-tsv", "-", "-")
+}
 
 func init() {
 	PDFTOTEXT_EXISTS = check_pdftotext()
@@ -51,7 +62,7 @@ func GetPlainTextFromPdfToText(data []byte) ([]byte, error) {
 		buf.WriteString(p.Content)
 	}
 
-	return []byte(strings.TrimSpace(buf.String())), nil
+	return bytes.TrimSpace(buf.Bytes()), nil
 }
 
 func GetPlainText(data []byte) ([]byte, error) {
@@ -64,7 +75,47 @@ func GetPlainText(data []byte) ([]byte, error) {
 }
 
 func GetPlainTextFromDslipakPdf(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
+	return readPages(context.Background(), data, -1)
+}
+
+// Keep potential interior whitespace up to the limit. Extra trailing space
+// only counts if a later glyph makes it part of the trimmed text.
+type limitedText struct {
+	buf              bytes.Buffer
+	trailingOverflow bool
+}
+
+func (t *limitedText) write(s string, limit int) error {
+	if t.buf.Len() == 0 {
+		s = strings.TrimLeftFunc(s, unicode.IsSpace)
+	}
+	if limit >= 0 && (t.trailingOverflow || len(s) > limit-t.buf.Len()) {
+		n := limit - t.buf.Len()
+		if t.trailingOverflow {
+			n = 0
+		}
+		if len(strings.TrimRightFunc(s, unicode.IsSpace)) > n {
+			return moerr.NewInternalErrorNoCtx("Data too long for blob")
+		}
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
+		t.trailingOverflow = true
+	}
+	t.buf.WriteString(s)
+	return nil
+}
+
+func (t *limitedText) bytes() []byte {
+	return bytes.TrimSpace(t.buf.Bytes())
+}
+
+func readPages(ctx context.Context, data []byte, limit int) ([]byte, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var buf limitedText
 	pdfr, err := gopdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, err
@@ -72,28 +123,106 @@ func GetPlainTextFromDslipakPdf(data []byte) ([]byte, error) {
 
 	npage := pdfr.NumPage()
 	for i := 1; i <= npage; i++ {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 
 		p := pdfr.Page(i)
 		texts := p.Content().Text
 		var lastY = 0.0
-		line := ""
-
 		for _, text := range texts {
-			if lastY != text.Y {
-				if lastY > 0 {
-					buf.WriteString(line + "\n")
-					line = text.S
-				} else {
-					line += text.S
+			if lastY != text.Y && lastY > 0 {
+				if err := buf.write("\n", limit); err != nil {
+					return nil, err
 				}
-			} else {
-				line += text.S
 			}
-
+			if err := buf.write(text.S, limit); err != nil {
+				return nil, err
+			}
 			lastY = text.Y
 		}
-		buf.WriteString(line)
 	}
+	return buf.bytes(), nil
+}
 
-	return []byte(strings.TrimSpace(buf.String())), nil
+// GetPlainTextLimited consumes Poppler's TSV incrementally. pdftotext.Extract
+// retains all output, rows and pages before returning the first byte of text.
+func GetPlainTextLimited(ctx context.Context, data []byte, limit int) ([]byte, error) {
+	if !PDFTOTEXT_EXISTS {
+		return readPages(ctx, data, limit)
+	}
+	parentCtx := ctx
+	childCtx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+	cmd := pdftotext_command(childCtx)
+	cmd.Stdin = bytes.NewReader(data)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	out, err := readTSV(stdout, limit)
+	if err != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if err != nil {
+		if parentCtx.Err() != nil {
+			return nil, parentCtx.Err()
+		}
+		return nil, err
+	}
+	if waitErr != nil {
+		if parentCtx.Err() != nil {
+			return nil, parentCtx.Err()
+		}
+		return nil, moerr.NewInternalErrorf(parentCtx, "error executing pdftotext binary: %v", waitErr)
+	}
+	return out, nil
+}
+
+func readTSV(r io.Reader, limit int) ([]byte, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(nil, limit+bufio.MaxScanTokenSize)
+	scanner.Scan() // TSV header
+	var out limitedText
+	page := 1
+	for scanner.Scan() {
+		fields := bytes.Fields(scanner.Bytes())
+		if len(fields) < 11 {
+			return nil, moerr.NewInternalErrorNoCtx("invalid pdftotext row")
+		}
+		n, err := strconv.Atoi(string(fields[1]))
+		if err != nil {
+			return nil, err
+		}
+		// Match pdftotext.Extract: every non-control row contributes
+		// a space, even if Fields discarded an empty or whitespace word.
+		confidence, err := strconv.Atoi(string(fields[10]))
+		if err != nil {
+			return nil, err
+		}
+		if confidence != -1 {
+			if len(fields) >= 12 {
+				if err := out.write(string(fields[11]), limit); err != nil {
+					return nil, err
+				}
+			}
+			if err := out.write(" ", limit); err != nil {
+				return nil, err
+			}
+		}
+		if n != page {
+			page = n
+			if err := out.write("\n", limit); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return out.bytes(), nil
 }

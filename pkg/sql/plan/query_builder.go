@@ -1348,7 +1348,7 @@ func isSetOperation(nodeType plan.Node_NodeType) bool {
 }
 
 // These untagged nodes preserve their child's logical output schema before remapping.
-func isSetOperationInputWrapper(node *plan.Node) bool {
+func isSchemaPreservingWrapper(node *plan.Node) bool {
 	if len(node.BindingTags) != 0 || len(node.Children) != 1 {
 		return false
 	}
@@ -1361,7 +1361,7 @@ func isSetOperationInputWrapper(node *plan.Node) bool {
 
 func (builder *QueryBuilder) setOperationInput(nodeID int32) *plan.Node {
 	node := builder.qry.Nodes[nodeID]
-	for isSetOperationInputWrapper(node) {
+	for isSchemaPreservingWrapper(node) {
 		node = builder.qry.Nodes[node.Children[0]]
 	}
 	return node
@@ -4511,6 +4511,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.addBoundedDeleteIndexRuntimeFilters(rootID)
 		if standaloneSelect {
 			builder.fetchGroupColumnsLate(rootID)
+			builder.groupByLabelKey(rootID)
 		}
 		// after this ,never call ReCalcNodeStats again !!!
 
@@ -14983,14 +14984,6 @@ func cloneTreeValueCapture(value reflect.Value, visited map[treeClonePointer]ref
 	}
 
 	switch value.Kind() {
-	case reflect.Interface:
-		if value.IsNil() {
-			return reflect.Zero(value.Type())
-		}
-		cloned := cloneTreeValueCapture(value.Elem(), visited, selectOrigins)
-		result := reflect.New(value.Type()).Elem()
-		result.Set(cloned)
-		return result
 	case reflect.Pointer:
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
@@ -15022,13 +15015,8 @@ func cloneTreeValueCapture(value reflect.Value, visited map[treeClonePointer]ref
 				}
 			}
 		} else {
-			result.Elem().Set(cloneTreeValueCapture(value.Elem(), visited, selectOrigins))
+			cloneTreeValueInto(result.Elem(), value.Elem(), visited, selectOrigins)
 		}
-		return result
-	case reflect.Struct:
-		result := reflect.New(value.Type()).Elem()
-		result.Set(value)
-		cloneTreeStructFields(result, value, visited, selectOrigins)
 		return result
 	case reflect.Slice:
 		if value.IsNil() {
@@ -15036,7 +15024,7 @@ func cloneTreeValueCapture(value reflect.Value, visited map[treeClonePointer]ref
 		}
 		result := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
 		for i := 0; i < value.Len(); i++ {
-			result.Index(i).Set(cloneTreeValueCapture(value.Index(i), visited, selectOrigins))
+			cloneTreeValueInto(result.Index(i), value.Index(i), visited, selectOrigins)
 		}
 		return result
 	case reflect.Map:
@@ -15053,11 +15041,9 @@ func cloneTreeValueCapture(value reflect.Value, visited map[treeClonePointer]ref
 			result.SetMapIndex(cloneTreeValueCapture(iter.Key(), visited, selectOrigins), cloneTreeValueCapture(iter.Value(), visited, selectOrigins))
 		}
 		return result
-	case reflect.Array:
+	case reflect.Interface, reflect.Struct, reflect.Array:
 		result := reflect.New(value.Type()).Elem()
-		for i := 0; i < value.Len(); i++ {
-			result.Index(i).Set(cloneTreeValueCapture(value.Index(i), visited, selectOrigins))
-		}
+		cloneTreeValueInto(result, value, visited, selectOrigins)
 		return result
 	default:
 		return value
@@ -15069,7 +15055,29 @@ func cloneTreeStructFields(dst, src reflect.Value, visited map[treeClonePointer]
 		if src.Type().Field(i).PkgPath != "" {
 			continue
 		}
-		dst.Field(i).Set(cloneTreeValueCapture(src.Field(i), visited, selectOrigins))
+		cloneTreeValueInto(dst.Field(i), src.Field(i), visited, selectOrigins)
+	}
+}
+
+// cloneTreeValueInto sets dst, which is settable and of the type of src, to a clone
+// of src. It needs no intermediate value for structs, arrays, and interfaces.
+func cloneTreeValueInto(dst, src reflect.Value, visited map[treeClonePointer]reflect.Value, selectOrigins *map[*tree.SelectClause]*tree.SelectClause) {
+	switch src.Kind() {
+	case reflect.Interface:
+		if src.IsNil() {
+			dst.SetZero()
+			return
+		}
+		dst.Set(cloneTreeValueCapture(src.Elem(), visited, selectOrigins))
+	case reflect.Struct:
+		dst.Set(src)
+		cloneTreeStructFields(dst, src, visited, selectOrigins)
+	case reflect.Array:
+		for i := 0; i < src.Len(); i++ {
+			cloneTreeValueInto(dst.Index(i), src.Index(i), visited, selectOrigins)
+		}
+	default:
+		dst.Set(cloneTreeValueCapture(src, visited, selectOrigins))
 	}
 }
 
@@ -15996,30 +16004,7 @@ func (builder *QueryBuilder) appendWindowNode(
 	}
 
 	for i, w := range ctx.windows {
-		e := w.GetW()
-		if len(e.PartitionBy) > 0 {
-			partitionBy := make([]*plan.OrderBySpec, 0, len(e.PartitionBy))
-			for _, p := range e.PartitionBy {
-				partitionBy = append(partitionBy, &plan.OrderBySpec{
-					Expr: p,
-					Flag: plan.OrderBySpec_INTERNAL,
-				})
-			}
-			nodeID = builder.appendNode(&plan.Node{
-				NodeType:    plan.Node_PARTITION,
-				Children:    []int32{nodeID},
-				OrderBy:     partitionBy,
-				BindingTags: []int32{ctx.windowTag},
-			}, ctx)
-		}
-		nodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_WINDOW,
-			Children:    []int32{nodeID},
-			WinSpecList: []*Expr{w},
-			WindowIdx:   int32(i),
-			BindingTags: []int32{ctx.windowTag},
-			SpillMem:    builder.sortSpillMem,
-		}, ctx)
+		nodeID = builder.appendWindowSpec(ctx, nodeID, ctx.windowTag, int32(i), w)
 		builder.userWindowNodes[nodeID] = struct{}{}
 	}
 
@@ -16048,6 +16033,35 @@ func (builder *QueryBuilder) appendWindowNode(
 	}
 	newNodeID = nodeID
 	return
+}
+
+// Partitioned windows consume one group at a time. Keep the partition
+// operator and its window spec together for both SQL and DML windows.
+func (builder *QueryBuilder) appendWindowSpec(ctx *BindContext, nodeID, tag, index int32, w *Expr) int32 {
+	e := w.GetW()
+	if len(e.PartitionBy) > 0 {
+		partitionBy := make([]*plan.OrderBySpec, 0, len(e.PartitionBy))
+		for _, p := range e.PartitionBy {
+			partitionBy = append(partitionBy, &plan.OrderBySpec{
+				Expr: p,
+				Flag: plan.OrderBySpec_INTERNAL,
+			})
+		}
+		nodeID = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_PARTITION,
+			Children:    []int32{nodeID},
+			OrderBy:     partitionBy,
+			BindingTags: []int32{tag},
+		}, ctx)
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_WINDOW,
+		Children:    []int32{nodeID},
+		WinSpecList: []*Expr{w},
+		WindowIdx:   index,
+		BindingTags: []int32{tag},
+		SpillMem:    builder.sortSpillMem,
+	}, ctx)
 }
 
 func splitWindowDependentHavingFilters(boundHavingList []*plan.Expr, windowTag int32) (preWindow []*plan.Expr, postWindow []*plan.Expr) {

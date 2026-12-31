@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/require"
 	usearch "github.com/unum-cloud/usearch/golang"
 )
@@ -531,4 +532,164 @@ func TestExactSearchByKeysFallsBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, scanKeys, keys)
 	require.Equal(t, scanDists, dists)
+}
+
+func TestGetVector(t *testing.T) {
+	idx := createTestIndex(t, 2, usearch.F64)
+	defer func() { require.NoError(t, idx.Destroy()) }()
+	require.NoError(t, idx.Reserve(1))
+	require.NoError(t, idx.Add(7, []float32{1, -2}))
+	out := make([]float64, 2)
+	require.NoError(t, GetVector(idx, 7, out))
+	require.Equal(t, []float64{1, -2}, out)
+	require.ErrorContains(t, GetVector(idx, 7, make([]float32, 2)), "dimension")
+	require.ErrorContains(t, GetVector(idx, 7, out[:1]), "dimension")
+	require.ErrorContains(t, GetVector(idx, 8, out), "not found")
+	require.Error(t, GetVector(nil, 7, out))
+}
+
+func TestFilteredSearch64L2Scan(t *testing.T) {
+	cfg := usearch.DefaultConfig(2)
+	cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
+	idx, err := usearch.NewIndex(cfg)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, idx.Destroy()) }()
+	require.NoError(t, idx.Reserve(4))
+	for i, x := range []float64{1, math.Nextafter(1, 2), 3, 1e200} {
+		v := []float64{x, 0}
+		require.NoError(t, idx.AddUnsafe(usearch.Key(i+1), unsafe.Pointer(&v[0])))
+	}
+
+	// A nil membership with exact=true forces a scan instead of by-keys.
+	q := []float64{0, 0}
+	ptr := unsafe.Pointer(&q[0])
+	keys, _, err := FilteredSearch64(idx, ptr, 1, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, []usearch.Key{1}, keys)
+	// A non-finite score is an error only if the row survives the cutoff.
+	keys, _, err = FilteredSearch64(idx, ptr, 3, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, []usearch.Key{1, 2, 3}, keys)
+	_, _, err = FilteredSearch64(idx, ptr, 4, nil, true)
+	require.Error(t, err)
+}
+
+func TestFilteredSearch64L2Budget(t *testing.T) {
+	cfg := usearch.DefaultConfig(2)
+	cfg.Quantization, cfg.Metric, cfg.ExpansionSearch = usearch.F64, usearch.L2sq, 8
+	idx, err := usearch.NewIndex(cfg)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, idx.Destroy()) }()
+	const n = 64
+	require.NoError(t, idx.Reserve(n))
+	members := make([]int64, n)
+	for i := range members {
+		members[i] = int64(i + 1)
+		v := []float64{1, 0}
+		require.NoError(t, idx.AddUnsafe(usearch.Key(i+1), unsafe.Pointer(&v[0])))
+	}
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	f := buildMembership(t, mp, members)
+	defer f.Free()
+	q := []float64{0, 0}
+	for _, filter := range []docfilter.MembershipFilter{nil, f} {
+		for _, exact := range []bool{false, true} {
+			keys, scores, err := FilteredSearch64(idx, unsafe.Pointer(&q[0]), 1, filter, exact)
+			require.NoError(t, err)
+			require.Len(t, keys, 1)
+			require.Equal(t, []float64{1}, scores)
+		}
+	}
+}
+
+// Check the native score before Go readback can mask a different reduction.
+// Exercise block boundaries, multiple accumulations and scalar tails.
+func TestFilteredSearch64L2MatchesSQL(t *testing.T) {
+	rng := rand.New(rand.NewSource(17))
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	f := buildMembership(t, mp, []int64{1})
+	defer f.Free()
+	for _, n := range []int{1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 79, 768, 769} {
+		checkL2MatchesSQL(t, rng, f, n)
+	}
+}
+
+func checkL2MatchesSQL(t *testing.T, rng *rand.Rand, f docfilter.MembershipFilter, n int) {
+	t.Helper()
+	cfg := usearch.DefaultConfig(uint(n))
+	cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
+	idx, err := usearch.NewIndex(cfg)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, idx.Destroy()) }()
+	require.NoError(t, idx.Reserve(1))
+	v, q := make([]float64, n), make([]float64, n)
+	for i := range v {
+		v[i] = rng.NormFloat64()
+	}
+	require.NoError(t, idx.AddUnsafe(1, unsafe.Pointer(&v[0])))
+	for range 16 {
+		for i := range q {
+			q[i] = rng.NormFloat64()
+		}
+		want, err := metric.L2DistanceSq(q, v)
+		require.NoError(t, err)
+		for _, filter := range []docfilter.MembershipFilter{nil, f} {
+			_, got, err := FilteredSearch64(idx, unsafe.Pointer(&q[0]), 1, filter, true)
+			require.NoError(t, err)
+			require.Equal(t, []float64{want}, got, "dimension %d", n)
+		}
+	}
+}
+
+// The two squared distances reverse order when amd64 fuses the second
+// square of each pair. A Go rescore cannot recover a discarded winner.
+func TestFilteredSearch64L2FusedCutoff(t *testing.T) {
+	for _, vectors := range [][][]float64{{
+		{0.08544456782884936, 0.27752924203497065, 0.5342467865054034, 0.7938873451269304, 0, 0, 0, 0},
+		{0.5463350835092154, 0.21154159597669278, 0.444688030085919, 0.6775106534932991, 0, 0, 0, 0},
+	}, {
+		// Debug builds can fuse the tail but leave the first pair unfused.
+		{0.3035983769307029, 0.9528001286364773, 0, 0, 0, 0, 0, 0},
+		{0.12264681628418012, 0.992450410882075, 0, 0, 0, 0, 0, 0},
+	}} {
+		checkL2Cutoff(t, vectors)
+	}
+}
+
+func checkL2Cutoff(t *testing.T, vectors [][]float64) {
+	t.Helper()
+	cfg := usearch.DefaultConfig(8)
+	cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
+	idx, err := usearch.NewIndex(cfg)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, idx.Destroy()) }()
+	require.NoError(t, idx.Reserve(2))
+	q := make([]float64, 8)
+	var scores [2]float64
+	for i, v := range vectors {
+		require.NoError(t, idx.AddUnsafe(usearch.Key(i+1), unsafe.Pointer(&v[0])))
+		scores[i], err = metric.L2DistanceSq(q, v)
+		require.NoError(t, err)
+	}
+	best := 0
+	if scores[1] < scores[0] {
+		best = 1
+	}
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	f := buildMembership(t, mp, []int64{1, 2})
+	defer f.Free()
+	for _, filter := range []docfilter.MembershipFilter{f, nil} {
+		for _, exact := range []bool{true, false} {
+			keys, got, err := FilteredSearch64(idx, unsafe.Pointer(&q[0]), 1, filter, exact)
+			require.NoError(t, err)
+			// Only exact membership promises key order for ties.
+			if scores[0] != scores[1] || (filter != nil && exact) {
+				require.Equal(t, []usearch.Key{usearch.Key(best + 1)}, keys)
+			}
+			require.Equal(t, []float64{scores[best]}, got)
+		}
+	}
 }

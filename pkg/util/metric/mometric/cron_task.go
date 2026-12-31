@@ -227,7 +227,7 @@ func CalculateStorageUsage(
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
-	queryOpts := ie.NewOptsBuilder().Database(MetricDBConst).Internal(true).Finish()
+	queryOpts := ie.NewOptsBuilder().Database(MetricDBConst).Internal(true).MaxDop(ie.BackgroundMaxDop).Finish()
 	for {
 		select {
 		case <-ctx.Done():

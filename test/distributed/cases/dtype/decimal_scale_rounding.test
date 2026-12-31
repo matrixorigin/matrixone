@@ -35,3 +35,46 @@ from issue28772_decimal_rounding
 where (id = 1 and (d128 <> 1 or d256 <> 1))
    or (id = 2 and (d128 <> -1 or d256 <> -1));
 drop table issue28772_decimal_rounding;
+
+-- Negative ROUND precision beyond the Decimal128 coefficient range.
+select
+    round(cast('50000000' as decimal(38,30)), -9) as r38,
+    round(cast('50000000' as decimal(39,30)), -9) as r39,
+    truncate(cast('50000000' as decimal(38,30)), -9) as t38,
+    round(cast('50000000000000000000000000000000000000' as decimal(38,0)), -39) as r38_integral;
+
+select
+    round(cast('50000000' as decimal(38,30)), -8) as positive_half,
+    round(cast('-50000000' as decimal(38,30)), -8) as negative_half,
+    round(cast('499999999' as decimal(39,30)), -9) as wider_below_half,
+    round(cast('500000000' as decimal(39,30)), -9) as wider_positive_half,
+    round(cast('-500000000' as decimal(39,30)), -9) as wider_negative_half,
+    round(cast('500000001' as decimal(39,30)), -9) as wider_above_half;
+
+drop table if exists decimal_round_coarse;
+create table decimal_round_coarse (id int primary key, x decimal(38,30), d int);
+insert into decimal_round_coarse values
+    (1,50000000,-9), (2,-50000001,-9), (3,15000000,-7),
+    (4,0,-10), (5,null,-9), (6,50000000,null);
+
+select id, round(x,-9) as fixed_round, round(x,d) as row_round,
+    truncate(x,-9) as fixed_truncate, truncate(x,d) as row_truncate
+from decimal_round_coarse order by id;
+select count(*) as nonzero_fixed from decimal_round_coarse where round(x,-9) <> 0;
+select id from decimal_round_coarse where round(x,-9) = 0 order by id;
+select id from decimal_round_coarse where round(x,d) <> 0 order by id;
+select id from decimal_round_coarse where round(x,d) = 0 order by id;
+
+prepare round_coarse_digits from
+    'select id, round(x,?) as r from decimal_round_coarse where id in (1,3) order by id';
+set @round_coarse_digits = -9;
+execute round_coarse_digits using @round_coarse_digits;
+set @round_coarse_digits = -7;
+execute round_coarse_digits using @round_coarse_digits;
+set @round_coarse_digits = null;
+execute round_coarse_digits using @round_coarse_digits;
+set @round_coarse_digits = -9;
+execute round_coarse_digits using @round_coarse_digits;
+deallocate prepare round_coarse_digits;
+set @round_coarse_digits = null;
+drop table decimal_round_coarse;

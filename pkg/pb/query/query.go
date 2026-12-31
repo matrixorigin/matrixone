@@ -22,6 +22,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
+// MaxGCSnapshots bounds a single CN's automatic GC response.
+const MaxGCSnapshots = 4096
+
 type WrappedResponse struct {
 	*Response
 	ReleaseFunc func()

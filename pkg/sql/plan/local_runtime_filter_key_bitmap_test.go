@@ -53,6 +53,60 @@ func setLocalDomainBitmapFaster(t *testing.T, faster bool) {
 	t.Cleanup(func() { localDomainBitmapFaster = old })
 }
 
+func TestOrderedDomainRange(t *testing.T) {
+	setLocalDomainBitmapFaster(t, true)
+	q, _ := keyBitmapTestQuery()
+	d := joinBuildLocalDomain(q, 2, func(*planpb.Node, string) float64 { return 1e6 })
+	require.NotNil(t, d)
+	for _, scan := range q.Nodes[:2] {
+		scan.TableDef.Pkey = &planpb.PrimaryKeyDef{PkeyColName: "key", Names: []string{"key"}}
+	}
+	declined := func() {
+		t.Helper()
+		lo, hi, unique := OrderedDomainRange(q, d)
+		require.Zero(t, lo)
+		require.Zero(t, hi)
+		require.False(t, unique)
+	}
+	declined() // direct scan
+	q.Nodes = append(q.Nodes, &planpb.Node{NodeType: planpb.Node_JOIN, NodeId: 4, Children: []int32{1, 5},
+		ProjectList: []*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0)}},
+		&planpb.Node{NodeType: planpb.Node_TABLE_SCAN, NodeId: 5})
+	q.Nodes[2].Children[1] = 4
+	declined() // missing statistics
+	q.Nodes[1].Stats.HashmapStats = &planpb.HashMapStats{ShuffleType: planpb.ShuffleType_Range, ShuffleColIdx: int32(types.T_int64), ShuffleColMin: 1, ShuffleColMax: 600e6}
+	lo, hi, unique := OrderedDomainRange(q, d)
+	require.Zero(t, lo)
+	require.EqualValues(t, 603979775, hi)
+	require.True(t, unique)
+	q.Nodes[0].FilterList = []*planpb.Expr{makePlan2BoolConstExprWithType(true)}
+	q.Nodes[0].Stats.Cost = 8192
+	q.Nodes[0].Stats.Outcnt = 2048
+	declined()
+	q.Nodes[0].Stats.Outcnt = 4096
+	_, hi, _ = OrderedDomainRange(q, d)
+	require.EqualValues(t, 603979775, hi)
+	q.Nodes[0].FilterList = nil
+	q.Nodes[1].Stats.HashmapStats.ShuffleColMin = 2e6
+	q.Nodes[1].Stats.HashmapStats.ShuffleColMax = 591e6
+	q.Nodes[0].TableDef.Pkey.Names = []string{"key", "other"}
+	lo, hi, unique = OrderedDomainRange(q, d)
+	require.Zero(t, lo)
+	require.EqualValues(t, 603979775, hi)
+	require.False(t, unique)
+	q.Nodes[0].TableDef.ClusterBy = &planpb.ClusterByDef{Name: "other"}
+	declined()
+	q.Nodes[0].TableDef.ClusterBy = nil
+	q.Nodes[2].JoinType = planpb.Node_SEMI
+	declined()
+	q.Nodes[2].JoinType = planpb.Node_INNER
+	d.KeyBitmap = true
+	declined()
+	d.KeyBitmap = false
+	q.Nodes[3].Limit = GetColExpr(planpb.Type{Id: int32(types.T_uint64)}, 0, 0)
+	declined()
+}
+
 // Without a measurement for the machine's CPUs every domain keeps its bloom filter.
 func TestKeyBitmapNeedsAMeasuredArchitecture(t *testing.T) {
 	for _, faster := range []bool{false, true} {

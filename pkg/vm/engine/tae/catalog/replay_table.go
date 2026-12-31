@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
@@ -49,7 +50,12 @@ type replayedTable struct {
 	err     error
 }
 
-const replayTableLoads = 32
+const (
+	replayTableLoads = 32
+	// A worker keeps the blocks that it read last. It needs less than 10 MB for
+	// the blocks of one table.
+	replayRecentBytes = 16 << 20
+)
 
 // StartReplayTables makes the replay of the log load tables that are not in the
 // catalog. From now on, the catalog does not have all tables.
@@ -109,13 +115,16 @@ func (r *replayTables) prefetch(db *DBEntry, id uint64) {
 // are sorted by account and database, so tables of a range are in the same blocks,
 // and different workers read different blocks.
 func (r *replayTables) work() {
+	recent := fileservice.NewRecentCache(replayRecentBytes)
+	defer recent.Close(r.ctx)
+	ctx := fileservice.WithRecentCache(r.ctx, recent)
 	for {
 		tables := r.nextRange()
 		if tables == nil {
 			return
 		}
 		for _, table := range tables {
-			r.loadOnce(table, "")
+			r.loadOnce(ctx, table, "")
 		}
 	}
 }
@@ -143,7 +152,7 @@ func (r *replayTables) nextRange() []*replayedTable {
 }
 
 // loadOnce loads the table, or does nothing if someone else does.
-func (r *replayTables) loadOnce(table *replayedTable, name string) {
+func (r *replayTables) loadOnce(ctx context.Context, table *replayedTable, name string) {
 	r.mu.Lock()
 	started := table.started
 	table.started = true
@@ -152,7 +161,7 @@ func (r *replayTables) loadOnce(table *replayedTable, name string) {
 		return
 	}
 	defer close(table.done)
-	table.entry, table.err = r.load(r.ctx, table.db, name, table.id)
+	table.entry, table.err = r.load(ctx, table.db, name, table.id)
 }
 
 // get returns the loaded table. It does not wait for the tables before it.
@@ -164,7 +173,7 @@ func (r *replayTables) get(db *DBEntry, name string, id uint64) *replayedTable {
 		r.tables[id] = table
 	}
 	r.mu.Unlock()
-	r.loadOnce(table, name)
+	r.loadOnce(r.ctx, table, name)
 	<-table.done
 	return table
 }

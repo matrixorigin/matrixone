@@ -194,7 +194,7 @@ func (c *Compile) claimCheckConstraintNames(database string, checks []*plan.Chec
 		if i > 0 && name == names[i-1] {
 			continue
 		}
-		if err = c.lockCheckConstraintName(rel, actor, database, name); err != nil {
+		if err = c.lockCatalogNameForAdmission(rel, actor, []string{database, "CHECK_CONSTRAINT", name}, lock.LockMode_Exclusive); err != nil {
 			return err
 		}
 	}
@@ -207,8 +207,8 @@ func (c *Compile) claimCheckConstraintNames(database string, checks []*plan.Chec
 	return c.advanceLifecycleAdmissionSnapshot()
 }
 
-func (c *Compile) lockCheckConstraintName(rel engine.Relation, actor uint32, database, name string) error {
-	keys, err := getLockBatch(c.proc, actor, []string{database, "CHECK_CONSTRAINT", name})
+func (c *Compile) lockCatalogNameForAdmission(rel engine.Relation, actor uint32, names []string, mode lock.LockMode) error {
+	keys, err := getLockBatch(c.proc, actor, names)
 	if err != nil {
 		return err
 	}
@@ -218,7 +218,7 @@ func (c *Compile) lockCheckConstraintName(rel engine.Relation, actor uint32, dat
 		admit = lockop.LockRowsForFixedSnapshotAdmissionResult
 	}
 	_, err = admit(c.proc.Ctx, c.e, c.proc, rel.GetTableID(c.proc.Ctx),
-		keys, 0, *keys.GetVector(0).GetType(), lock.LockMode_Exclusive, actor, lock.WaitPolicy_Wait)
+		keys, 0, *keys.GetVector(0).GetType(), mode, actor, lock.WaitPolicy_Wait)
 	return err
 }
 

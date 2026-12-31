@@ -205,9 +205,12 @@ func constructCacheData(ctx context.Context, reader io.Reader, data []byte, allo
 
 	// lz4 compress
 	if splitColumnWorthTrying(int(size), allocator) {
-		scratch := getSplitColumnScratch(int(size))
+		scratch, err := getSplitColumnScratch(int(size))
+		if err != nil {
+			return nil, err
+		}
 		defer putSplitColumnScratch(scratch)
-		bs, err := compress.Decompress(data, *scratch, compress.Lz4)
+		bs, err := compress.Decompress(data, scratch.buf, compress.Lz4)
 		if err != nil {
 			return nil, err
 		}

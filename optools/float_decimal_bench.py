@@ -133,16 +133,31 @@ def main():
     args = ap.parse_args()
     if not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', args.database):
         ap.error('database must be a simple lowercase identifier')
-    if args.pilot and args.pilot.exists():
-        ap.error('refusing to overwrite an existing pilot plan')
-    if args.output.exists() or (args.pilot and args.output.resolve() == args.pilot.resolve()):
-        ap.error('output must be a new file distinct from the pilot plan')
     try:
+        # A missing component in "new/../keep" can hide an existing file.
+        pilot = args.pilot.resolve() if args.pilot else None
+        output = args.output.resolve()
+        if pilot and pilot.exists():
+            ap.error("refusing to overwrite an existing pilot plan")
+        if output.exists():
+            ap.error("output must be a new file")
+        # mkdir traverses the original parents, including "p" in "p/../p".
+        paths = (args.output, args.pilot) if args.pilot else (args.output,)
+        if output == pilot or any(
+            parent.resolve() in (output, pilot)
+            for path in paths
+            for parent in path.parents
+        ):
+            ap.error(
+                "output files must be distinct from each other and their parent directories"
+            )
         plan = load_plan(args.plan) if args.plan else {}
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        if args.pilot:
+            args.pilot.parent.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError) as exc:
         ap.error(str(exc))
     report = {'protocol': {'warmups': WARMUPS, 'samples': SAMPLES, 'timeout_s': TIMEOUT, 'shortest_path': args.shortest_path}, 'cohorts': []}
-    args.output.parent.mkdir(parents=True, exist_ok=True)
 
     def save():
         args.output.write_text(json.dumps(report, indent=2, default=str) + '\n')

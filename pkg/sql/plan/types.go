@@ -409,6 +409,9 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	// guardedPaginationTags identifies row numbers used to guard computed
+	// scalar results until their correlation keys have matched.
+	guardedPaginationTags map[int32]bool
 	// quantifiedSubqueries counts the IN, ANY and ALL subqueries bound for
 	// this statement, each reference of a view or CTE again. NOT IN gets its
 	// NULL-correct join only when it is the only one (markNullAwareAnti).
@@ -480,6 +483,7 @@ type QueryBuilder struct {
 	pendingExistentials     map[uint64]*pendingExistential
 	hadPendingExistentials  bool
 	existentialGateProjects map[int32]struct{}
+	scalarSampleProjects    map[int32]struct{} // keyed by projection binding tag
 	discardedExistenceAggs  map[[2]int32]bool
 	inSubquerySorts         []inSubquerySortCandidate
 	// DML projects that must export physical columns for downstream consumers,
@@ -685,6 +689,10 @@ type QueryBuilder struct {
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
+
+	// Number of physical partitions sharing each multi-key REPLACE
+	// validation scan's exact-key filter, including colocated indexes.
+	replaceProbePartitions map[*plan.Node]int32
 
 	// Only the snapshot PK/UNIQUE lookup joins generated for a single
 	// VALUES row. Each lookup can match at most one stored identity.

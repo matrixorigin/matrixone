@@ -59,6 +59,12 @@ func newTaskScheduler(db *DB, asyncWorkers int, ioWorkers int) *taskScheduler {
 	flushHandler.Start()
 	jobDispatcher.RegisterHandler(tasks.FlushTableTailTask, flushHandler)
 
+	// A small flush mostly waits for the disk and needs little memory. There can be
+	// very many of them, one for each table that a load writes to.
+	smallFlushHandler := tasks.NewPoolHandler(db.Opts.Ctx, max(asyncWorkers, min(4*asyncWorkers, 100)))
+	smallFlushHandler.Start()
+	jobDispatcher.RegisterHandler(tasks.FlushSmallTableTailTask, smallFlushHandler)
+
 	ckpDispatcher := tasks.NewBaseScopedDispatcher(tasks.DefaultScopeSharder)
 	for i := 0; i < 4; i++ {
 		handler := tasks.NewSingleWorkerHandler(db.Opts.Ctx, fmt.Sprintf("[ckpworker-%d]", i))
@@ -160,7 +166,8 @@ func (s *taskScheduler) ScheduleScopedFn(ctx *tasks.Context, taskType tasks.Task
 
 func (s *taskScheduler) Schedule(task tasks.Task) (err error) {
 	taskType := task.Type()
-	if taskType == tasks.DataCompactionTask || taskType == tasks.FlushTableTailTask {
+	if taskType == tasks.DataCompactionTask || taskType == tasks.FlushTableTailTask ||
+		taskType == tasks.FlushSmallTableTailTask {
 		dispatcher := s.Dispatchers[tasks.DataCompactionTask].(*asyncJobDispatcher)
 		return dispatcher.TryDispatch(task)
 	}

@@ -18,6 +18,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	planutil "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -175,6 +176,10 @@ func (s *Scope) createSessionTemporaryTable(c *Compile, owner process.TemporaryT
 	}
 	opts := executor.Options{}.WithAccountID(account).WithDatabase(db).
 		WithTimeZone(c.proc.GetSessionInfo().TimeZone).WithWaitCommittedLogApplied()
+
+	if len(tableDefaultSequenceNames(qry.GetTableDef())) != 0 {
+		opts = opts.WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC)
+	}
 
 	// Failed schema work or CTAS transfers its exact generation to cleanup.
 	// This also covers an ambiguous schema commit and a CTAS panic.
