@@ -2930,6 +2930,26 @@ func TestSetAutocommitStatusInResponse(t *testing.T) {
 	})
 }
 
+func TestSequenceDefaultRequiresPessimisticMode(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"create table t(a int default 1)", false},
+		{"create table t(a varchar(50) default 'nextval(''s'')')", false},
+		{"create table t(a bigint default nextval('s'))", true},
+		{"create table t(a bigint default coalesce(currval('s'), 0))", true},
+		{"create table t like src", true},
+		{"create table t as select * from src", true},
+		{"create temporary table t(a bigint default nextval('s'))", false},
+	} {
+		stmt := parseSingleStatement(t, tc.sql)
+		require.Equal(t, tc.want, requiresPessimisticLifecycleModeTxn(nil, stmt, ""), tc.sql)
+		require.False(t, requiresPessimisticObjectLifecycleTxn(nil, stmt, ""), tc.sql)
+		stmt.Free()
+	}
+}
+
 func TestRequiresPessimisticObjectLifecycleTxn(t *testing.T) {
 	persistent := tree.NewTableName(tree.Identifier("persistent"), tree.ObjectNamePrefix{
 		SchemaName: tree.Identifier("db"), ExplicitSchema: true,

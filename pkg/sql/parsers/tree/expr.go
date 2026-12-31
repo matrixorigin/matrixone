@@ -985,6 +985,9 @@ type FuncExpr struct {
 }
 
 func (node *FuncExpr) Format(ctx *FmtCtx) {
+	if ctx.visitFunction != nil {
+		ctx.visitFunction(node)
+	}
 	if ctx.viewDefinition {
 		if value, ok := viewNameConstValue(node); ok {
 			// NAME_CONST returns its literal value. Keep the view export

@@ -1,0 +1,107 @@
+drop database if exists seq_dep;
+drop database if exists seq_dep_peer;
+create database seq_dep;
+create database seq_dep_peer;
+use seq_dep;
+create table bad (id bigint default nextval('missing'));
+no such sequence seq_dep.missing
+create view bad_v as select nextval('missing') as n;
+no such sequence seq_dep.missing
+create table t (v int);
+create view bad_kind as select nextval('t') as n;
+no such sequence seq_dep.t
+alter table t add column id bigint default nextval('missing');
+no such sequence seq_dep.missing
+create sequence s start with 10;
+alter table t add column id bigint default nextval('S');
+create view seq_dep_peer.v as select nextval('s') as n, 's' as tag;
+alter table t alter column id set default nextval('missing');
+no such sequence seq_dep.missing
+alter sequence s increment by 2;
+insert into t(v) values (1);
+select v, id from t;
+➤ v[4,32,0]  ¦  id[-5,64,0]  𝄀
+1  ¦  10
+drop sequence if exists s;
+invalid input: sequence seq_dep.s is referenced by table seq_dep.t
+select currval('s') as n;
+➤ n[12,65535,0]  𝄀
+10
+alter table s rename to s_live;
+show create table t;
+➤ Table[12,1,0]  ¦  Create Table[12,84,0]  𝄀
+t  ¦  CREATE TABLE `t` (
+  `v` int DEFAULT NULL,
+  `id` bigint DEFAULT nextval('s_live')
+)
+create sequence s start with 90;
+insert into t(v) values (2);
+select v, id from t order by v;
+➤ v[4,32,0]  ¦  id[-5,64,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  12
+select * from seq_dep_peer.v;
+➤ n[12,65535,0]  ¦  tag[12,1,0]  𝄀
+14  ¦  s
+select last_seq_num, is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+90  ¦  0
+drop sequence s;
+drop sequence s_live;
+invalid input: sequence seq_dep.s_live is referenced by table seq_dep.t
+drop table t;
+use seq_dep_peer;
+create sequence s_live;
+drop sequence s_live;
+drop sequence seq_dep.s_live;
+invalid input: sequence seq_dep.s_live is referenced by view seq_dep_peer.v
+rename table seq_dep.s_live to seq_dep.s2;
+show create view v;
+➤ View[12,1,0]  ¦  Create View[12,75,0]  ¦  character_set_client[12,7,0]  ¦  collation_connection[12,18,0]  𝄀
+v  ¦  create view `seq_dep_peer`.`v` as select nextval('s2') as `n`, 's' as `tag`  ¦  utf8mb4  ¦  utf8mb4_general_ci
+create or replace view v as select nextval('missing') as n;
+no such sequence seq_dep_peer.missing
+alter view v as select nextval('missing') as n;
+no such sequence seq_dep_peer.missing
+select * from v;
+➤ n[12,65535,0]  ¦  tag[12,1,0]  𝄀
+16  ¦  s
+drop sequence seq_dep.s2;
+invalid input: sequence seq_dep.s2 is referenced by view seq_dep_peer.v
+alter view v as select 1 as n;
+drop sequence seq_dep.s2;
+use seq_dep;
+create sequence unused;
+create table txt (s varchar(40) default 'nextval(''unused'')');
+create view txt_v as select 'nextval(''unused'')' as s;
+create table src (id bigint default nextval('unused'));
+create view projected as select id from src;
+alter table src alter column id drop default;
+drop sequence unused;
+create sequence pinned start with 40;
+begin;
+create view pending as select nextval('pinned') as n;
+drop sequence seq_dep.pinned;
+invalid input: sequence seq_dep.pinned is referenced by view seq_dep.pending
+commit;
+select * from pending;
+➤ n[12,65535,0]  𝄀
+40
+drop view pending;
+begin;
+create table pending_t (id bigint default nextval('pinned'));
+drop sequence seq_dep.pinned;
+rollback;
+create sequence pinned start with 50;
+create temporary table tmp (v int, id bigint default nextval('pinned'));
+drop sequence pinned;
+invalid input: sequence seq_dep.pinned is referenced by a column default
+alter table pinned rename to renamed;
+insert into tmp(v) values (3);
+select v, id from tmp;
+➤ v[4,32,0]  ¦  id[-5,64,0]  𝄀
+3  ¦  50
+drop temporary table tmp;
+drop sequence renamed;
+drop database seq_dep_peer;
+drop database seq_dep;

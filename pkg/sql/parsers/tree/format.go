@@ -50,12 +50,21 @@ type FmtCtx struct {
 	stringLiteralPositions        *[]StringLiteralPosition
 	parameterCount                *int
 	caseExpressions               *[]*CaseExpr
+	visitFunction                 func(*FuncExpr)
 	// compactArgLists joins expression-list items with "," instead of ", ".
 	// It is for single-expression diagnostic text where the reader (a human or
 	// an oracle with a substring expectation) matches the authored spelling;
 	// persistence rendering must NOT use it, because its output is re-parsed
 	// and compared canonically.
 	compactArgLists bool
+}
+
+// VisitFunctionCalls walks calls in the original syntax, including nested
+// SELECTs and expressions that optimization may later remove.
+func VisitFunctionCalls(node NodeFormatter, visit func(*FuncExpr)) {
+	ctx := NewFmtCtx(dialect.MYSQL)
+	ctx.visitFunction = visit
+	node.Format(ctx)
 }
 
 // CaseExpressions enumerates syntax producers before binding can duplicate or

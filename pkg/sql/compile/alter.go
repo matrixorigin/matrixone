@@ -1696,6 +1696,9 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	if isTemp && originRel.GetTableID(c.proc.Ctx) != qry.TableDef.TblId {
 		return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
 	}
+	if err := c.validateSequenceReferences(dbName, qry.GetCopyTableDef()); err != nil {
+		return err
+	}
 	if !isTemp {
 		// The replica is a trusted physical replacement, but ADD CHECK still
 		// authors new logical identities. Validate them before any replica or

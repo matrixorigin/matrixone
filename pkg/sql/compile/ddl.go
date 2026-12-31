@@ -785,6 +785,10 @@ func (s *Scope) AlterView(c *Compile) error {
 		return err
 	}
 
+	if err := c.validateSequenceReferences(dbName, qry.GetTableDef()); err != nil {
+		return err
+	}
+
 	// Drop view table.
 	if err := dbSource.Delete(c.proc.Ctx, tblName); err != nil {
 		return err
@@ -1298,6 +1302,10 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		}
 	}
 
+	if err := c.validateSequenceReferences(dbName, qry.GetCopyTableDef()); err != nil {
+		return err
+	}
+
 	initialForeignKeyParents := foreignKeyParentIDs(oTableDef.Fkeys)
 
 	var hasUpdateConstraints bool
@@ -1763,6 +1771,11 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 			}
 		case *plan.AlterTable_Action_AlterName:
 			oldName, newName := act.AlterName.OldName, act.AlterName.NewName
+			if !isTemp && oldName != newName && rel.GetTableDef(c.proc.Ctx).GetTableType() == catalog.SystemSequenceRel {
+				if err := c.updateSequenceDependents(dbName, oldName, newName); err != nil {
+					return err
+				}
+			}
 			if isTemp {
 				if _, exists := c.proc.GetSession().GetTempTable(dbName, newName); exists {
 					return moerr.NewTableAlreadyExists(c.proc.Ctx, newName)
@@ -2239,6 +2252,14 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 				zap.String("tableName", qry.GetTableDef().GetName()),
 				zap.Error(err),
 			)
+			return err
+		}
+	}
+
+	// A clone can precede its sibling sequences in the destination schema.
+	// ALTER COPY validates the authored definition before creating its replica.
+	if clone == nil && c.replacementTable.LogicalID == 0 {
+		if err := c.validateSequenceReferences(dbName, qry.GetTableDef()); err != nil {
 			return err
 		}
 	}
@@ -3351,6 +3372,10 @@ func (s *Scope) CreateView(c *Compile) error {
 		if err = lockMoTable(c, dbName, name, lock.LockMode_Exclusive); err != nil {
 			return err
 		}
+	}
+
+	if err := c.validateSequenceReferences(dbName, qry.GetTableDef()); err != nil {
+		return err
 	}
 
 	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
@@ -4689,6 +4714,13 @@ func (s *Scope) DropSequence(c *Compile) error {
 	// Sequence grants resolve through mo_tables and therefore use the same
 	// logical object identity as table/view grants.
 	droppedObjectID := plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx))
+	// ALTER SEQUENCE replaces storage in this transaction without removing
+	// the logical sequence or changing its name.
+	if c.replacementTable.LogicalID == 0 || c.replacementTable.LogicalID != droppedObjectID {
+		if err := c.updateSequenceDependents(dbName, tblName, ""); err != nil {
+			return err
+		}
+	}
 
 	id := rel.GetTableID(c.proc.Ctx)
 	// Delete the stored session value using the same stable identity as
