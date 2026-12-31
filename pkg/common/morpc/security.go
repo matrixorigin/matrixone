@@ -22,7 +22,6 @@ import (
 	"net/netip"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/fagongzi/goetty/v2"
@@ -37,10 +36,14 @@ const (
 	cnCertName = "cn.matrixone.internal"
 
 	resolvePeerTimeout = 2 * time.Second
+	// certExpiryWarning is the remaining time that causes a warning at startup.
+	certExpiryWarning = 30 * 24 * time.Hour
 )
 
 // SecurityConfig is the security section in the config of the TN and of a CN. The
 // zero value keeps plain connections.
+//
+// The files are read once, when the service starts.
 type SecurityConfig struct {
 	// TrustedNetworks are the addresses and CIDR ranges that connect to the TN
 	// without TLS. Only for the TN.
@@ -57,7 +60,7 @@ type SecurityConfig struct {
 // docs/design/tn_connection_security.md. A nil Security keeps plain connections.
 type Security struct {
 	trusted []netip.Prefix
-	certs   *certFiles // nil without certificate files
+	certs   *certificates // nil without certificate files
 	// refusePlain refuses plain connections that are not from a trusted address.
 	refusePlain bool
 	// peer returns the name to expect in the certificate of the server at the
@@ -67,7 +70,7 @@ type Security struct {
 
 // NewTNSecurity returns the Security of a TN, or nil if nothing is configured.
 func NewTNSecurity(cfg SecurityConfig) (*Security, error) {
-	certs, err := newCertFiles(cfg)
+	certs, err := loadCertificates(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +95,7 @@ func NewCNSecurity(cfg SecurityConfig, isTN func(address string) bool) (*Securit
 	if len(cfg.TrustedNetworks) != 0 {
 		return nil, moerr.NewBadConfigNoCtx("trusted-networks is a setting of the TN, not of a CN")
 	}
-	certs, err := newCertFiles(cfg)
+	certs, err := loadCertificates(cfg)
 	if err != nil || certs == nil {
 		return nil, err
 	}
@@ -204,25 +207,23 @@ func (s *Security) clientOption(address string) (goetty.Option, error) {
 		return nil, moerr.NewInternalErrorNoCtxf(
 			"cannot connect to %s: the address is not in trusted-networks, and there are no certificate files", address)
 	}
-	_, pool := s.certs.get()
 	return goetty.WithSessionTLS(&tls.Config{
 		MinVersion: tls.VersionTLS13,
-		// A backend can connect again after the certificate was renewed.
+		// Unlike Certificates, this also sends a certificate that the server will
+		// refuse, so that the server logs the reason.
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			cert, _ := s.certs.get()
-			return cert, nil
+			return &s.certs.cert, nil
 		},
-		RootCAs:    pool,
+		RootCAs:    s.certs.pool,
 		ServerName: name,
 	}), nil
 }
 
-func (s *Security) serverConfig(*tls.ClientHelloInfo) (*tls.Config, error) {
-	cert, pool := s.certs.get()
+func (s *Security) serverConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion:             tls.VersionTLS13,
-		Certificates:           []tls.Certificate{*cert},
-		ClientCAs:              pool,
+		Certificates:           []tls.Certificate{s.certs.cert},
+		ClientCAs:              s.certs.pool,
 		ClientAuth:             tls.RequireAndVerifyClientCert,
 		SessionTicketsDisabled: true,
 		VerifyConnection: func(state tls.ConnectionState) error {
@@ -233,87 +234,49 @@ func (s *Security) serverConfig(*tls.ClientHelloInfo) (*tls.Config, error) {
 			}
 			return err
 		},
-	}, nil
+	}
 }
 
 func isUnixAddress(address string) bool {
 	return len(address) >= 5 && strings.EqualFold(address[:5], "unix:")
 }
 
-// certFiles reads the certificate files again when they change.
-type certFiles struct {
-	names [3]string // CA, certificate, key
-
-	mu    sync.Mutex
-	stamp [3]fileStamp
-	cert  *tls.Certificate
-	pool  *x509.CertPool
+// certificates has the content of the certificate files.
+type certificates struct {
+	cert tls.Certificate
+	pool *x509.CertPool
 }
 
-type fileStamp struct {
-	modified time.Time
-	size     int64
-}
-
-func newCertFiles(cfg SecurityConfig) (*certFiles, error) {
-	f := &certFiles{names: [3]string{cfg.CAFile, cfg.CertFile, cfg.KeyFile}}
-	if f.names == [3]string{} {
+// loadCertificates returns nil if no file is configured.
+func loadCertificates(cfg SecurityConfig) (*certificates, error) {
+	if cfg.CAFile == "" && cfg.CertFile == "" && cfg.KeyFile == "" {
 		return nil, nil
 	}
-	for _, name := range f.names {
-		if name == "" {
-			return nil, moerr.NewBadConfigNoCtx("ca-file, cert-file and key-file must be set together")
-		}
+	if cfg.CAFile == "" || cfg.CertFile == "" || cfg.KeyFile == "" {
+		return nil, moerr.NewBadConfigNoCtx("ca-file, cert-file and key-file must be set together")
 	}
-	stamp, err := f.stat()
+	ca, err := os.ReadFile(cfg.CAFile)
 	if err != nil {
 		return nil, err
 	}
-	return f, f.load(stamp)
-}
-
-func (f *certFiles) stat() (stamp [3]fileStamp, err error) {
-	for i, name := range f.names {
-		info, err := os.Stat(name)
-		if err != nil {
-			return stamp, err
-		}
-		stamp[i] = fileStamp{modified: info.ModTime(), size: info.Size()}
-	}
-	return stamp, nil
-}
-
-// load keeps the old values if it fails.
-func (f *certFiles) load(stamp [3]fileStamp) error {
-	ca, err := os.ReadFile(f.names[0])
-	if err != nil {
-		return err
-	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(ca) {
-		return moerr.NewBadConfigNoCtxf("no certificate in ca-file %s", f.names[0])
+		return nil, moerr.NewBadConfigNoCtxf("no certificate in ca-file %s", cfg.CAFile)
 	}
-	cert, err := tls.LoadX509KeyPair(f.names[1], f.names[2])
+	cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
 	if err != nil {
-		return moerr.NewBadConfigNoCtxf("cannot load cert-file %s and key-file %s: %v", f.names[1], f.names[2], err)
+		return nil, moerr.NewBadConfigNoCtxf("cannot load cert-file %s and key-file %s: %v", cfg.CertFile, cfg.KeyFile, err)
 	}
-	f.stamp, f.cert, f.pool = stamp, &cert, pool
-	getLogger("").RawLogger().Info("certificate loaded",
-		zap.String("file", f.names[1]),
+	fields := []zap.Field{
+		zap.String("file", cfg.CertFile),
 		zap.Stringer("subject", cert.Leaf.Subject),
-		zap.Time("not-after", cert.Leaf.NotAfter))
-	return nil
-}
-
-func (f *certFiles) get() (*tls.Certificate, *x509.CertPool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	stamp, err := f.stat()
-	if err == nil && stamp != f.stamp {
-		err = f.load(stamp)
+		zap.Stringer("issuer", cert.Leaf.Issuer),
+		zap.Time("not-after", cert.Leaf.NotAfter),
 	}
-	if err != nil {
-		getLogger("").RawLogger().Error("cannot load the new certificate files, keep the old ones", zap.Error(err))
+	logger := getLogger("").RawLogger()
+	logger.Info("certificate loaded", fields...)
+	if time.Until(cert.Leaf.NotAfter) < certExpiryWarning {
+		logger.Warn("certificate expires soon: replace it and restart the service", fields...)
 	}
-	return f.cert, f.pool
+	return &certificates{cert: cert, pool: pool}, nil
 }

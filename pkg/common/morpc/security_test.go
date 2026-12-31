@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -272,34 +273,56 @@ func TestSecurityIdleTrustedConnection(t *testing.T) {
 	require.Equal(t, "hello", string(got))
 }
 
-func TestSecurityFilesChange(t *testing.T) {
-	ca, next := testcert.NewCA(t), testcert.NewCA(t)
+// A running service keeps the files that it read when it started.
+func TestSecurityFilesReadOnce(t *testing.T) {
+	ca := testcert.NewCA(t)
 	tnConfig, cnConfig := nodeConfig(t, ca, tnCertName), nodeConfig(t, ca, cnCertName)
-	tn, cn := tnSecurity(t, tnConfig), cnSecurity(t, cnConfig)
-	address := startSecureServer(t, tn)
+	address, cn := startSecureServer(t, tnSecurity(t, tnConfig)), cnSecurity(t, cnConfig)
+	for _, file := range []string{ca.File, tnConfig.CertFile, tnConfig.KeyFile, cnConfig.CertFile, cnConfig.KeyFile} {
+		require.NoError(t, os.WriteFile(file, []byte("not a certificate"), 0600))
+	}
 	require.NoError(t, echo(t, address, cn))
+	_, err := NewTNSecurity(tnConfig)
+	require.Error(t, err)
+}
 
-	// Files that do not match: the old certificate stays.
-	oldKey, err := os.ReadFile(tnConfig.KeyFile)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(tnConfig.KeyFile, []byte("half a file"), 0600))
-	require.NoError(t, echo(t, address, cn))
-	require.NoError(t, os.WriteFile(tnConfig.KeyFile, oldKey, 0600))
-
-	// Both CAs, then new certificates, then only the new CA.
-	oldCA, err := os.ReadFile(ca.File)
+// A planned change of the CA restarts the nodes one after the other in each step.
+// So nodes of two neighboring steps must connect in both directions.
+func TestSecurityChangeCA(t *testing.T) {
+	old, next := testcert.NewCA(t), testcert.NewCA(t)
+	oldCA, err := os.ReadFile(old.File)
 	require.NoError(t, err)
 	newCA, err := os.ReadFile(next.File)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(ca.File, append(newCA, oldCA...), 0600))
-	require.NoError(t, echo(t, address, cn))
-	next.IssueTo(t, tnConfig.CertFile, tnConfig.KeyFile, tnCertName)
-	require.NoError(t, echo(t, address, cn))
-	stolen := nodeConfig(t, ca, cnCertName)
-	next.IssueTo(t, cnConfig.CertFile, cnConfig.KeyFile, cnCertName)
-	require.NoError(t, os.WriteFile(ca.File, newCA, 0600))
-	require.NoError(t, echo(t, address, cn))
-	require.Error(t, echo(t, address, cnSecurity(t, stolen)))
+	both := filepath.Join(t.TempDir(), "ca.crt")
+	require.NoError(t, os.WriteFile(both, append(newCA, oldCA...), 0600))
+
+	node := func(ca *testcert.CA, caFile, name string) SecurityConfig {
+		cfg := nodeConfig(t, ca, name)
+		cfg.CAFile = caFile
+		return cfg
+	}
+	addresses := make([]string, 0, 4)
+	clients := make([]*Security, 0, 4)
+	for _, step := range []struct {
+		ca     *testcert.CA
+		caFile string
+	}{{old, old.File}, {old, both}, {next, both}, {next, next.File}} {
+		addresses = append(addresses, startSecureServer(t, tnSecurity(t, node(step.ca, step.caFile, tnCertName))))
+		clients = append(clients, cnSecurity(t, node(step.ca, step.caFile, cnCertName)))
+	}
+	for i, address := range addresses {
+		for j, client := range clients {
+			err := echo(t, address, client)
+			switch {
+			case i-j <= 1 && j-i <= 1:
+				require.NoError(t, err, "server in step %d, client in step %d", i, j)
+			case i+j == 3:
+				// The old state and the final state.
+				require.Error(t, err, "server in step %d, client in step %d", i, j)
+			}
+		}
+	}
 }
 
 func BenchmarkSecurity(b *testing.B) {

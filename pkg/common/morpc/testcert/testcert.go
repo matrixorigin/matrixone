@@ -64,12 +64,6 @@ func NewCA(t testing.TB) *CA {
 func (ca *CA) Issue(t testing.TB, dnsName string, options ...func(*x509.Certificate)) (certFile, keyFile string) {
 	dir := t.TempDir()
 	certFile, keyFile = filepath.Join(dir, "node.crt"), filepath.Join(dir, "node.key")
-	ca.IssueTo(t, certFile, keyFile, dnsName, options...)
-	return certFile, keyFile
-}
-
-// IssueTo is Issue with the names of the files.
-func (ca *CA) IssueTo(t testing.TB, certFile, keyFile, dnsName string, options ...func(*x509.Certificate)) {
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
 		Subject:      pkix.Name{CommonName: "test node"},
@@ -89,6 +83,7 @@ func (ca *CA) IssueTo(t testing.TB, certFile, keyFile, dnsName string, options .
 	der, err = x509.MarshalPKCS8PrivateKey(key)
 	require.NoError(t, err)
 	writePEM(t, keyFile, "PRIVATE KEY", der)
+	return certFile, keyFile
 }
 
 func newKey(t testing.TB) *ecdsa.PrivateKey {

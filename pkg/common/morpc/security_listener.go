@@ -188,10 +188,7 @@ func (c *secureConn) negotiate() (net.Conn, error) {
 	if c.timer == nil {
 		c.limitHandshake()
 	}
-	tlsConn := tls.Server(conn, &tls.Config{
-		MinVersion:         tls.VersionTLS13,
-		GetConfigForClient: c.listener.security.serverConfig,
-	})
+	tlsConn := tls.Server(conn, c.listener.security.serverConfig())
 	if err := tlsConn.HandshakeContext(context.Background()); err != nil {
 		return nil, err
 	}
