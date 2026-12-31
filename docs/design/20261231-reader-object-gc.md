@@ -1,0 +1,84 @@
+# Reclaiming objects while transactions remain open
+
+Review revision 1. Scope is main, #37109 and the protection added in #36125.
+The targeted failure modes are whole-window deferral for a confirmed reader
+and avoidable loss of the final drain during an orderly termination.
+We keep the original rule for an unconfirmed process.
+
+## Contract
+
+A reader at S may still need any physical object whose recorded lifetime
+contains S, including data and tombstones, for any database. Keep both
+endpoints to cover the exclusive transaction read boundary. A single idle
+BEGIN can retain its view but cannot require versions born and retired
+strictly after that view. A statement can run for days. We impose no
+wall-clock limit and do not infer safety from BEGIN, CPU activity or the
+absence of SQL traffic. Idle and busy SI transactions can both read again
+at S. Existing snapshot admission and lifetime rules still apply. A remote
+fragment relies on its coordinator holding the statement snapshot through
+completion. Historical reads still require their existing snapshot/PITR
+guards. This change does not allow arbitrary backdated admission.
+
+## One probe per CN per eligible automatic pass
+
+* Use the exact global checkpoint end E chosen for deletion. Extend the
+  existing MinTimestamp request with an optional upper bound. A capable
+  CN returns its usual minimum and the complete set of distinct assigned
+  snapshots through E, from the same scan. No new transaction RPC, lease,
+  timer, wall clock, session tracking or per-object pin registry.
+* Include assigned admission waiters. Inspect the queue before scanning
+  active shards, pinning each generation during the snapshot read. Make
+  queued-to-active publication continuous for this scan. Keep the
+  uncontended creation and close paths free of new synchronization.
+  Ignore unassigned snapshots as in the existing minimum calculation.
+* Bound each CN report at 4096 distinct old timestamps and the TN collection
+  at 65536 before deduplication. An incomplete report with an affected
+  minimum, including overflow or a minimum-only peer, defers the pass just
+  as before. No partial set authorizes deletion. Validate identity, generation,
+  timestamps, bound and minimum agreement before accepting a report. Copy
+  values before returning pooled RPC storage. Old TNs and manual GC still
+  use the existing minimum. Mixed deployments can roll back independently.
+* Check all current, draining and retained generations. Empty membership,
+  legacy fences, failed probes or invalid reports prevent deletion and
+  watermark advancement. Include the expected identity in probe errors.
+  No new HAKeeper state, command, durable format or settings.
+
+## GC and lifetime
+
+TN sorts and deduplicates the points once. Attach them to the current GC
+pass only. Before selecting a candidate for deletion, check all candidate
+aliases of its physical name across tables. Keep the entire file if any
+lifetime contains a protected point. Treat an unknown drop as open ended
+and ambiguous metadata conservatively. Avoid a per-row linear walk over
+snapshots or quadratic work over aliases. Keep protected entries in the
+surviving GC window, hence in the merge bloom filter. Preserve dropped
+table metadata required by a protected view. Keep snapshot accounting,
+PITR, backup and sync protection independent. Existing checkpoint merge,
+window persistence, retry and delete ordering still apply. A subsequent
+eligible global checkpoint can reclaim the retained files after the last
+reader ends. Manual force GC keeps its conservative watermark check.
+
+## Process exit and recovery
+
+Give the shutdown waiter exclusive ownership of the termination signal.
+Stop periodic profiling on a separate channel. On SIGTERM, start service
+shutdown without blocking on final profile collection. Preserve interactive
+SIGINT diagnostics. Publish the final drain only after existing shutdown
+checks succeed. This reduces avoidable missed drains. It cannot guarantee
+exit before SIGKILL or prove historical signal delivery. For a crash or
+network partition use the existing generation-specific fenced retirement
+procedure after independent confirmation. Expiring an old process by age,
+IP reuse or a replacement heartbeat could delete files under a live reader.
+
+## Verification and limits
+
+Test queue handoff and release, old/minimum-only peers, exact boundaries,
+multiple distinct snapshots, caps, mixed generations, cancellation, dropped
+tables, physical aliases, and repeated passes. Exercise termination with
+profiling enabled. Use the actual binary with short retention, merges and
+readers on another CN to verify contents and physical reclamation. Compare
+with the starting revision. Run targeted race checks. Inspect GC watermarks,
+errors and file deletion counts during rollout. A high count of genuinely
+old snapshots may defer a pass, and a reader may retain unrelated objects
+visible at its snapshot. No table access prediction or hard crash recovery
+by timeout is attempted.
