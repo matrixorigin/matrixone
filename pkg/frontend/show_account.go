@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -156,6 +157,25 @@ func buildShowAccountsSQL(
 		sa.Like == nil &&
 		database == mometric.MetricDBConst
 	return getSqlForAccountInfo(like, accountID, needObjectCount), needObjectCount
+}
+
+// withoutTemporaryTableFilter returns a context in which a query of mo_tables does
+// not look for temporary tables, if catalog.OldTemporaryNameCountSQL allows it. The
+// query must select the kinds of tables itself.
+func withoutTemporaryTableFilter(ctx context.Context, bh BackgroundExec) (context.Context, error) {
+	allTables := defines.AttachTemporaryTableAccess(ctx)
+	bh.ClearExecResultBatches()
+	if err := bh.Exec(allTables, catalog.OldTemporaryNameCountSQL); err != nil {
+		return nil, err
+	}
+	for _, bat := range bh.GetExecResultBatches() {
+		for _, count := range vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]) {
+			if count > 0 {
+				return ctx, nil
+			}
+		}
+	}
+	return allTables, nil
 }
 
 func buildAccountInfoClause(like *tree.ComparisonExpr, accId int64) string {
@@ -688,6 +708,11 @@ func getAccountInfo(ctx context.Context,
 	var accountIds [][]int64
 	var rsOfMoAccount []*batch.Batch
 
+	if ctx, err = withoutTemporaryTableFilter(ctx, bh); err != nil {
+		return nil, nil, err
+	}
+	// The result has the columns of the last query only.
+	bh.ClearExecResultSet()
 	bh.ClearExecResultBatches()
 	err = bh.Exec(ctx, sql)
 	if err != nil {

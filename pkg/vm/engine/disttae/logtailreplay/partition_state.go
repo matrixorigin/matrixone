@@ -1309,7 +1309,7 @@ func NewPartitionState(
 		NoLocks: true,
 	}
 
-	ps := &PartitionState{
+	return &PartitionState{
 		service:                   service,
 		tid:                       tid,
 		noData:                    noData,
@@ -1324,13 +1324,6 @@ func NewPartitionState(
 		start:                     types.MaxTs(),
 		prefetch:                  prefetch,
 	}
-	logutil.Info(
-		"partition.state.created",
-		zap.Uint64("table-id", tid),
-		zap.String("service", service),
-		zap.String("addr", fmt.Sprintf("%p", ps)),
-	)
-	return ps
 }
 
 // A GC cutoff is not a coverage boundary. In particular, a quiet table can

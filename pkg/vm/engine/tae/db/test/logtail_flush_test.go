@@ -127,3 +127,60 @@ func testLogtailThatEndsBeforeFlush(t *testing.T, blockRows uint32) {
 	// After the flush there are only objects.
 	require.Empty(t, collect(types.TS{}, tae.TxnMgr.Now()))
 }
+
+// An object is created before its first rows. If it is flushed without rows, there
+// is no file, and a logtail that ends before the flush must not look for it.
+func TestLogtailThatEndsBeforeFlushOfEmptyObject(t *testing.T) {
+	for _, filled := range []bool{true, false} {
+		t.Run(map[bool]string{true: "filled", false: "empty"}[filled], func(t *testing.T) {
+			ctx := context.Background()
+			tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+			defer tae.Close()
+			schema := catalog.MockSchemaAll(5, 2)
+			tae.BindSchema(schema)
+			bat := testutils.MockSchemaBatch(schema, 20)
+			defer bat.Close()
+			bats := bat.Split(2)
+			tae.CreateRelAndAppend(bats[0], true)
+			tae.CompactBlocks(false)
+
+			start := tae.TxnMgr.Now()
+			txn, rel := tae.GetRelation()
+			table := &api.TableID{DbId: rel.GetMeta().(*catalog.TableEntry).GetDB().ID, TbId: rel.ID()}
+			object, err := rel.CreateObject(false)
+			require.NoError(t, err)
+			created := object.GetMeta().(*catalog.ObjectEntry)
+			require.NoError(t, object.Close())
+			require.NoError(t, txn.Commit(ctx))
+			rows := 0
+			if filled {
+				tae.DoAppend(bats[1])
+				rows = bats[1].Length()
+			}
+			end := tae.TxnMgr.Now()
+			require.NoError(t, tae.BGFlusher.ForceFlush(ctx, end))
+			flushed := created.GetLatestNode()
+			require.True(t, flushed.HasDropCommitted() && flushed.DeletedAt.GT(&end))
+			if !filled {
+				require.Zero(t, flushed.ObjectStats.BlkCnt())
+			}
+
+			resp, closeResp, err := logtail.HandleSyncLogTailReq(ctx, new(dummyCpkGetter), tae.LogtailMgr, tae.Catalog,
+				api.SyncLogTailReq{CnHave: totsp(start.Next()), CnWant: totsp(end), Table: table}, true)
+			if closeResp != nil {
+				defer closeResp()
+			}
+			require.NoError(t, err)
+			got := 0
+			for _, entry := range resp.Commands {
+				if entry.EntryType != api.Entry_Insert && entry.EntryType != api.Entry_Delete {
+					continue
+				}
+				view, err := batch.ViewBinary(entry.Bat.Bytes())
+				require.NoError(t, err)
+				got += view.RowCount()
+			}
+			require.Equal(t, rows, got)
+		})
+	}
+}

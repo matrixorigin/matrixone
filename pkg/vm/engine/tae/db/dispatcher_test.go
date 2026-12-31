@@ -16,11 +16,13 @@ package db
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
 
@@ -61,4 +63,38 @@ func TestDispatcherScopeConflicts(t *testing.T) {
 	finish(otherTask)
 	require.NotContains(t, dispatcher.actives, uint64(1))
 	require.NoError(t, start(newTask(table1)))
+}
+
+// Small flushes run although large ones keep all their workers busy, and more of
+// them at the same time.
+func TestSmallFlushesHaveTheirOwnWorkers(t *testing.T) {
+	const workers = 2
+	s := newTaskScheduler(&DB{Opts: &options.Options{Ctx: t.Context()}}, workers, 1)
+	defer s.Stop()
+	release := make(chan struct{})
+	defer close(release)
+	start := func(table uint64, taskType tasks.TaskType) <-chan struct{} {
+		started := make(chan struct{})
+		require.NoError(t, s.Schedule(tasks.NewMultiScopedFnTask(nil, taskType, []model.ID{{TableID: table}}, func() error {
+			close(started)
+			<-release
+			return nil
+		})))
+		return started
+	}
+	waitFor := func(started <-chan struct{}) {
+		select {
+		case <-started:
+		case <-time.After(time.Minute):
+			require.FailNow(t, "the flush did not start")
+		}
+	}
+	for table := range uint64(workers) {
+		waitFor(start(table, tasks.FlushTableTailTask))
+	}
+	for table := range uint64(4 * workers) {
+		waitFor(start(100+table, tasks.FlushSmallTableTailTask))
+	}
+	blocked := tasks.NewMultiScopedFnTask(nil, tasks.FlushTableTailTask, []model.ID{{TableID: 100}}, func() error { return nil })
+	require.ErrorIs(t, s.Schedule(blocked), tasks.ErrScheduleScopeConflict, "both kinds have the same scopes")
 }

@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/yanyiwu/gojieba"
@@ -191,9 +192,25 @@ func (t *JiebaTokenizer) Tokenize(input []byte) iter.Seq2[Token, error] {
 		i := 0
 		for i < len(input) {
 			ascii := input[i] < 0x80
-			j := i + 1
-			for j < len(input) && (input[j] < 0x80) == ascii {
-				j++
+			j := i
+			if ascii {
+				for j < len(input) && input[j] < utf8.RuneSelf {
+					j++
+				}
+			} else {
+				// cppjieba discards a whole span on a decoding error. Split only at
+				// malformed bytes, retaining both original offsets and valid U+FFFD.
+				for j < len(input) && input[j] >= utf8.RuneSelf {
+					_, size := utf8.DecodeRune(input[j:])
+					if size == 1 {
+						break
+					}
+					j += size
+				}
+				if i == j {
+					i++
+					continue
+				}
 			}
 			chunk := input[i:j]
 			chunkOff := int32(i)
