@@ -355,7 +355,7 @@ func TestOptionalMemoryBackingRetirement(t *testing.T) {
 	defer c.Close()
 	registry, err := a.AllocationAccountRegistry()
 	require.NoError(t, err)
-	account, err := registry.OpenWithController(11, a)
+	account, err := registry.OpenWithController(retired, a)
 	require.NoError(t, err)
 	defer func() {
 		account.Seal()
