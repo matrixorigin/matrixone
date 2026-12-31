@@ -49,7 +49,8 @@ const (
 	DefaultGCCheckpointInterval          = time.Minute
 	DefaultOverallFlushMemControl        = mpool.GB
 
-	DefaultScanGCInterval    = time.Minute * 30
+	DefaultScanGCInterval    = time.Minute * 5
+	DefaultOpenTablesBudget  = 1 << 30
 	DefaultGCTTL             = time.Hour
 	DefaultGCInMemoryTTL     = time.Hour
 	DefaultGCMergeCount      = 40

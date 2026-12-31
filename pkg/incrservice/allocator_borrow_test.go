@@ -40,6 +40,9 @@ type borrowedAllocatorStore struct {
 func (s *borrowedAllocatorStore) Allocate(ctx context.Context, _ uint64, _ string, _ int, _ client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
 	return 1, 3, timestamp.Timestamp{}, s.run(ctx)
 }
+func (s *borrowedAllocatorStore) AllocatePlanned(ctx context.Context, _ uint64, _ string, _ offsetPlan, _ client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	return 1, 3, timestamp.Timestamp{}, s.run(ctx)
+}
 func (s *borrowedAllocatorStore) UpdateMinValue(ctx context.Context, _ uint64, _ string, _ uint64, _ client.TxnOperator) error {
 	return s.run(ctx)
 }
@@ -83,7 +86,7 @@ func releaseQueuedAllocatorBorrow(a *allocator) {
 }
 
 func TestAllocatorBorrowedTxnSurvivesCallerCancellation(t *testing.T) {
-	for _, method := range []string{"async", "allocate", "update", "force"} {
+	for _, method := range []string{"async", "allocate", "planned", "update", "force"} {
 		t.Run(method, func(t *testing.T) {
 			client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
 				ctx, cancel := context.WithCancel(defines.AttachAccountId(t.Context(), catalog.System_Account))
@@ -113,6 +116,8 @@ func TestAllocatorBorrowedTxnSurvivesCallerCancellation(t *testing.T) {
 					case "allocate":
 						_, _, _, err := a.allocate(ctx, 42, "id", 2, op)
 						result <- err
+					case "planned":
+						result <- a.allocatePlanned(ctx, 42, "id", func(current, _ uint64) (uint64, error) { return current + 2, nil }, op)
 					case "update":
 						result <- a.updateMinValue(ctx, 42, "id", 2, op)
 					case "force":

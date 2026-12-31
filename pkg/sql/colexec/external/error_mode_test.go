@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -316,6 +317,31 @@ func TestJSONLineWithoutErrorColumnsStillFails(t *testing.T) {
 		`{"a":1,"s":"alpha"}`+"\nthis is not json\n")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not a well-formed json object")
+}
+
+func TestJSONLineLoadMissingFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, shape, input string
+		offset             int64
+		want               string
+	}{
+		{"short object", tree.OBJECT, `{"a":1}`, 0, `JSON object starting at line 1 is missing column "s"`},
+		{"unknown key", tree.OBJECT, `{"other":1,"s":"ok"}`, 0, `JSON object starting at line 1 is missing column "a"`},
+		{"multiline after batch", tree.OBJECT, "{\"a\":1,\"s\":\"ok\"}\r\n\r\n{\"a\":\r\n2}\r\n", 0, `JSON object starting at line 3 is missing column "s"`},
+		{"byte range", tree.OBJECT, `{}`, 4096, `JSON object starting at line 1 of the input range starting at byte 4096 is missing column "a"`},
+		{"empty array", tree.ARRAY, `[]`, 0, `JSON array starting at line 1 is missing column "a" at position 1`},
+		{"short array", tree.ARRAY, `[1]`, 0, `JSON array starting at line 1 is missing column "s" at position 2`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.shape, colLine)
+			param.Extern.ExternType = int32(plan.ExternType_LOAD)
+			param.FileOffset = []int64{tc.offset, -1}
+			param.maxBatchSize = 1
+			err := readAllText(t, param, proc, bat, tc.input)
+			require.EqualError(t, err, tc.want)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrWrongValueCountOnRow))
+		})
+	}
 }
 
 func TestJSONLineWhitespaceRecords(t *testing.T) {

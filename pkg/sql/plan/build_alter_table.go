@@ -349,9 +349,12 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		affectedCols             = make([]string, 0, len(tableDef.Cols))
 		affectedIndexes          = make([]string, 0, len(tableDef.Indexes))
 		rebuildIndexNames        = make(map[string]struct{})
+		pairedIndexDrops         = copyIndexDropsPairedWithColumns(ctx, tableDef, validAlterSpecs, bindings)
+		consumedIndexDrops       = make(map[int]struct{})
 		pendingAddIndexes        = make([]tree.TableDef, 0)
 		generatedDependencySeeds = make(map[string]struct{})
 		pendingForeignKeys       = make([]*tree.ForeignKey, 0)
+		pendingPrimaryKey        *pendingCopyPrimaryKey
 		unsupportedErrorFmt      = "unsupported alter option in copy mode: %s"
 		copyFakePKCol            = catalog.IsFakePkName(tableDef.Pkey.PkeyColName)
 	)
@@ -381,7 +384,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				// Names and drops were applied before column mutations. Bind
 				// surviving new expressions against the final schema below.
 			case *tree.PrimaryKeyIndex:
-				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				if pendingPrimaryKey != nil {
+					return nil, moerr.NewErrMultiplePriKey(ctx)
+				}
+				pendingPrimaryKey, err = preparePendingCopyPrimaryKey(cctx, copyTableDef, optionAdd)
+				if err == nil && pendingPrimaryKey == nil {
+					err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				}
 				affectedAllIdxCols()
 			case *tree.ForeignKey:
 				// Bind foreign keys after column mutations so the combined
@@ -402,38 +411,27 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 			case tree.AlterTableDropCheck:
 				// Already applied by prepareAlterCopyChecks.
 			case tree.AlterTableDropIndex, tree.AlterTableDropKey:
-				found := false
-				for i, index := range copyTableDef.Indexes {
-					if !IndexNamesEqual(index.IndexName, string(option.Name)) {
-						continue
-					}
-					cols := functionalIndexColumns(copyTableDef, index)
-					if len(cols) == 0 {
-						return nil, moerr.NewNotSupported(ctx, "combined COPY DROP INDEX requires a functional index")
-					}
-					// A same-statement DROP/ADD can reuse the index name while
-					// changing its key expression. The replacement must be rebuilt
-					// from base rows; cloning the old hidden index table by name
-					// would retain stale keys from the dropped definition.
-					rebuildIndexNames[indexNameKey(index.IndexName)] = struct{}{}
-					copyTableDef.Indexes = append(copyTableDef.Indexes[:i], copyTableDef.Indexes[i+1:]...)
-					for _, col := range cols {
-						if err = handleDropColumnPosition(ctx, copyTableDef, col); err != nil {
-							return nil, err
-						}
-						delete(alterTableCtx.alterColMap, col.Name)
-						delete(alterTableCtx.changColDefMap, col.ColId)
-					}
-					found = true
-					break
-				}
-				if !found {
-					return nil, moerr.NewErrCantDropFieldOrKey(ctx, string(option.Name))
+				if _, consumed := consumedIndexDrops[ordinal]; !consumed {
+					_, allowOrdinary := pairedIndexDrops[indexNameKey(string(option.Name))]
+					err = dropAlterCopyIndex(cctx, copyTableDef, alterTableCtx, string(option.Name), allowOrdinary, rebuildIndexNames)
 				}
 			case tree.AlterTableDropColumn:
+				// Explicitly dropping a dependent index and its source column
+				// has the same final schema in either clause order. Retire
+				// only that dependency before the column handler sees it.
+				if err = dropCopyIndexDependencies(cctx, copyTableDef, alterTableCtx, validAlterSpecs, ordinal, string(option.Name), pairedIndexDrops, bindings.explicitIndexDrops, consumedIndexDrops, rebuildIndexNames); err != nil {
+					return nil, err
+				}
 				clausePkAffected, err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx, bindings.clauses[ordinal].preserveIndexes)
 				affectedCols = append(affectedCols, string(option.Name))
 			case tree.AlterTableDropPrimaryKey:
+				// An explicit key transition ends the pending key's lifetime.
+				if pendingPrimaryKey != nil {
+					if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+						return nil, err
+					}
+					pendingPrimaryKey = nil
+				}
 				err = DropPrimaryKey(cctx, alterTablePlan, alterTableCtx)
 				affectedAllIdxCols()
 			default:
@@ -508,7 +506,25 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		if err != nil {
 			return nil, err
 		}
+		if pendingPrimaryKey != nil {
+			if err = pendingPrimaryKey.validateColumnMutation(cctx, copyTableDef, spec); err != nil {
+				return nil, err
+			}
+			pendingPrimaryKey.observe(spec)
+			if len(pendingPrimaryKey.parts) == 0 {
+				pendingPrimaryKey = nil
+			} else if copyTableDef.Pkey != nil && copyTableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName {
+				// An inline PRIMARY KEY must not coexist with a pending key.
+				return nil, moerr.NewErrMultiplePriKey(ctx)
+			}
+		}
 		pkAffected = pkAffected || clausePkAffected
+	}
+	if pendingPrimaryKey != nil {
+		if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+			return nil, err
+		}
+		affectedAllIdxCols()
 	}
 	conversion, conversionErr := alterTableCharsetConversion(cctx, stmt.Options)
 	if conversionErr != nil {
@@ -640,6 +656,11 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	// same-statement ADD UNIQUE on the same columns can supply the surviving
 	// key regardless of SQL clause order (review 5691776262).
 	if err = applyAlterCopyPrimaryRebind(cctx, copyTableDef, alterTableCtx); err != nil {
+		return nil, err
+	}
+	// A paired UNIQUE removal is also a deferred referenced-key transition.
+	// Resolve only after every surviving or newly added index is known.
+	if err = applyAlterCopyIndexRebinds(cctx, copyTableDef, alterTableCtx); err != nil {
 		return nil, err
 	}
 	// Foreign keys bind to the final index set. Materialize every pending index
@@ -1144,6 +1165,9 @@ type AlterTableContext struct {
 	// pendingPrimaryRebind holds a DROP PRIMARY KEY's key columns until the
 	// COPY's final key set is assembled (see applyAlterCopyPrimaryRebind).
 	pendingPrimaryRebind []string
+	// Retain the key identity and ordered column IDs before an explicit COPY
+	// index removal. The columns may subsequently be renamed or dropped.
+	pendingIndexRebinds []pendingCopyIndexRebind
 }
 
 // originalAlterSourceColumn resolves the original source column currently
@@ -1651,20 +1675,26 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if err := applyAlterTableCharsetDefault(ctx, &effectiveTableDef, stmt.Options); err != nil {
 		return nil, err
 	}
-	algorithm, err := ResolveAlterTableAlgorithm(tableRuneRemap(ctx, &effectiveTableDef), stmt.Options, &effectiveTableDef)
+	instant, rejection, err := canPlanInstantAdd(ctx, objRef, &effectiveTableDef, schemaName, accountId, stmt.Options)
+	if err != nil {
+		return nil, err
+	}
+	algorithm, err := resolveAlterTableAlgorithm(tableRuneRemap(ctx, &effectiveTableDef), stmt.Options, &effectiveTableDef, instant, rejection)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := resolveAndValidateLock(ctx.GetContext(), stmt.Options, algorithm); err != nil {
+	if err := resolveAndValidateLock(ctx.GetContext(), stmt.Options, algorithm, instant); err != nil {
 		return nil, err
 	}
 
 	if algorithm == plan.AlterTable_COPY {
 		return buildAlterTableCopy(stmt, ctx, tableDef, bindings, pureAddColumns)
-	} else {
-		return buildAlterTableInplace(stmt, ctx, tableDef)
 	}
+	if algorithm == plan.AlterTable_INSTANT && instant {
+		return buildInstantAddColumn(stmt, ctx, schemaName, tableDef)
+	}
+	return buildAlterTableInplace(stmt, ctx, tableDef)
 }
 
 // Only the validated algorithm/lock hints may accompany a pure ADD certificate.
@@ -1868,6 +1898,16 @@ func ResolveAlterTableAlgorithm(
 	ctx context.Context,
 	validAlterSpecs []tree.AlterTableOption,
 	tableDef *TableDef,
+) (plan.AlterTable_AlgorithmType, error) {
+	return resolveAlterTableAlgorithm(ctx, validAlterSpecs, tableDef, false, "")
+}
+
+func resolveAlterTableAlgorithm(
+	ctx context.Context,
+	validAlterSpecs []tree.AlterTableOption,
+	tableDef *TableDef,
+	instant bool,
+	instantRejection string,
 ) (algorithm plan.AlterTable_AlgorithmType, err error) {
 	algorithm = plan.AlterTable_COPY
 	functionalCopy := false
@@ -1912,7 +1952,11 @@ Loop:
 			case *tree.PrimaryKeyIndex:
 				algorithm = plan.AlterTable_COPY
 			case *tree.ForeignKey:
-				algorithm = plan.AlterTable_INPLACE
+				if tableDef != nil && features.IsSchemaEvolved(tableDef.FeatureFlag) {
+					algorithm = plan.AlterTable_COPY
+				} else {
+					algorithm = plan.AlterTable_INPLACE
+				}
 			case *tree.UniqueIndex:
 				algorithm = plan.AlterTable_INPLACE
 			case *tree.Index:
@@ -2003,6 +2047,9 @@ Loop:
 	if functionalCopy {
 		algorithm = plan.AlterTable_COPY
 	}
+	if instant {
+		algorithm = plan.AlterTable_INSTANT
+	}
 	requiredAlgorithm := algorithm // stable baseline for hint validation; algorithm is mutated below
 
 	// Second pass: apply ALGORITHM hint (takes precedence over operation-based resolution).
@@ -2014,6 +2061,9 @@ Loop:
 		userAlg := resolveAlgorithmHint(alg.Type)
 		if userAlg == plan.AlterTable_DEFAULT {
 			continue
+		}
+		if userAlg == plan.AlterTable_INSTANT && requiredAlgorithm == plan.AlterTable_COPY && instantRejection != "" {
+			return algorithm, InstantAddUnsupported(ctx, instantRejection)
 		}
 		if requiredAlgorithm == plan.AlterTable_COPY && userAlg != plan.AlterTable_COPY {
 			return algorithm, moerr.NewInvalidInputf(ctx,
@@ -2043,6 +2093,7 @@ func resolveAndValidateLock(
 	ctx context.Context,
 	options []tree.AlterTableOption,
 	algorithm plan.AlterTable_AlgorithmType,
+	instantAdd ...bool,
 ) error {
 	// MySQL uses the last LOCK clause if multiple are specified.
 	lockType := ""
@@ -2054,6 +2105,11 @@ func resolveAndValidateLock(
 	if lockType == "NONE" && algorithm == plan.AlterTable_COPY {
 		return moerr.NewInvalidInputf(ctx,
 			"LOCK=NONE is not supported. Reason: COPY algorithm requires an exclusive lock. Try LOCK=SHARED.")
+	}
+	isInstantAdd := len(instantAdd) > 0 && instantAdd[0]
+	if lockType == "NONE" && algorithm == plan.AlterTable_INSTANT && isInstantAdd {
+		return moerr.NewInvalidInput(ctx,
+			"LOCK=NONE is not supported. Reason: INSTANT algorithm requires an exclusive table lock. Try LOCK=DEFAULT.")
 	}
 	return nil
 }
@@ -2171,7 +2227,7 @@ func storageAgnosticType(
 	}
 
 	if nTy.Id == int32(types.T_varchar) || nTy.Id == int32(types.T_char) {
-		ok = oTy.Width <= nTy.Width
+		ok = oTy.Width == nTy.Width || types.T(oTy.Id).IsVarlenaWidthIncrease(oTy.Width, nTy.Width)
 		return
 	}
 
@@ -2225,68 +2281,17 @@ func storageAgnosticAttrs(
 }
 
 func buildNotNullColumnVal(col *ColDef) string {
-	var defaultValue string
-	// SET uses T_uint64 as its underlying OID, so this check must come before
-	// the integer branch below to avoid treating SET columns as plain uint64.
+	// SET uses uint64 physically, and geometry's SQL literal depends on subtype/SRID.
 	if isSetPlanType(&col.Typ) {
-		defaultValue = "''"
-	} else if isGeometryPlanType(&col.Typ) {
-		defaultValue = buildGeometryNotNullColumnVal(col)
-	} else if col.Typ.Id == int32(types.T_int8) ||
-		col.Typ.Id == int32(types.T_int16) ||
-		col.Typ.Id == int32(types.T_int32) ||
-		col.Typ.Id == int32(types.T_int64) ||
-		col.Typ.Id == int32(types.T_uint8) ||
-		col.Typ.Id == int32(types.T_uint16) ||
-		col.Typ.Id == int32(types.T_uint32) ||
-		col.Typ.Id == int32(types.T_uint64) ||
-		col.Typ.Id == int32(types.T_float32) ||
-		col.Typ.Id == int32(types.T_float64) ||
-		types.T(col.Typ.Id).IsLowPrecisionFloat() ||
-		col.Typ.Id == int32(types.T_decimal64) ||
-		col.Typ.Id == int32(types.T_decimal128) ||
-		col.Typ.Id == int32(types.T_decimal256) ||
-		col.Typ.Id == int32(types.T_bool) ||
-		col.Typ.Id == int32(types.T_bit) {
-		defaultValue = "0"
-	} else if col.Typ.Id == int32(types.T_varchar) ||
-		col.Typ.Id == int32(types.T_char) ||
-		types.T(col.Typ.Id).IsRune() ||
-		col.Typ.Id == int32(types.T_text) ||
-		col.Typ.Id == int32(types.T_datalink) ||
-		col.Typ.Id == int32(types.T_binary) ||
-		col.Typ.Id == int32(types.T_blob) {
-		defaultValue = "''"
-	} else if col.Typ.Id == int32(types.T_date) {
-		defaultValue = "'0001-01-01'"
-	} else if col.Typ.Id == int32(types.T_datetime) {
-		defaultValue = "'0001-01-01 00:00:00'"
-	} else if col.Typ.Id == int32(types.T_time) {
-		defaultValue = "'00:00:00'"
-	} else if col.Typ.Id == int32(types.T_timestamp) {
-		defaultValue = "'0001-01-01 00:00:00'"
-	} else if col.Typ.Id == int32(types.T_json) {
-		//defaultValue = "null"
-		defaultValue = "'{}'"
-	} else if isEnumPlanType(&col.Typ) {
-		// The implicit ENUM value is the first member, regardless of its bytes.
-		defaultValue = "1"
-	} else if types.T(col.Typ.Id).IsArray() {
-		// IsArray covers every vector type, including vecf8/vecf4. Enumerating only f32/f64
-		// here made ALTER TABLE ... ADD v VECF16(n) NOT NULL fall through to
-		// "null" below — an invalid backfill for a NOT NULL column, where the
-		// same statement on vecf32 synthesized a zero vector.
-		if col.Typ.Width > 0 {
-			zerosWithCommas := strings.Repeat("0,", int(col.Typ.Width)-1)
-			arrayAsString := zerosWithCommas + "0" // final zero
-			defaultValue = fmt.Sprintf("'[%s]'", arrayAsString)
-		} else {
-			defaultValue = "'[]'"
-		}
-	} else {
-		defaultValue = "null"
+		return "''"
 	}
-	return defaultValue
+	if isGeometryPlanType(&col.Typ) {
+		return buildGeometryNotNullColumnVal(col)
+	}
+	if isEnumPlanType(&col.Typ) {
+		return "1"
+	}
+	return types.AlterCopyBackfillLiteral(types.T(col.Typ.Id), col.Typ.Width)
 }
 
 func buildGeometryNotNullColumnVal(col *ColDef) string {

@@ -50,6 +50,11 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 	mergeCTE.ctr.curNodeCnt = int32(mergeCTE.NodeCnt)
 	mergeCTE.ctr.status = sendInitial
 	mergeCTE.ctr.dedupKeys = mergeCTE.DedupKeys
+	// A prepared statement can run with a different limit on every EXECUTE.
+	// Suppressing a repeated key could hide a whole round (and its error).
+	if FirstVisitEnabled(proc, mergeCTE.FirstVisitBound) {
+		mergeCTE.ctr.dedupKeys = mergeCTE.FirstVisitKeys
+	}
 	if err := mergeCTE.ctr.bindMemory(proc); err != nil {
 		return err
 	}
@@ -58,6 +63,23 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 		mergeCTE.ctr.dedupWorkers = mergeCTE.Workers
 	}
 	return nil
+}
+
+// FirstVisitEnabled checks the current execution's limit for both the
+// coordinator's MIN projection and its recursive producer.
+func FirstVisitEnabled(proc *process.Process, bound int64) bool {
+	return bound > 0 && bound <= int64(recursionLimit(proc))
+}
+
+func recursionLimit(proc *process.Process) int {
+	if resolve := proc.GetResolveVariableFunc(); resolve != nil {
+		if val, err := resolve("cte_max_recursion_depth", true, false); err == nil {
+			if v, ok := val.(int64); ok {
+				return int(v)
+			}
+		}
+	}
+	return moDefaultRecursionMax
 }
 
 // checkRecursionDepth counts a round that added rows against
@@ -75,15 +97,7 @@ func (mergeCTE *MergeCTE) checkRecursionDepth(proc *process.Process) error {
 		return nil
 	}
 	nextLevel := mergeCTE.ctr.recursiveLevel + 1
-	maxRecursion := moDefaultRecursionMax
-	if resolveFunc := proc.GetResolveVariableFunc(); resolveFunc != nil {
-		if val, err := resolveFunc("cte_max_recursion_depth", true, false); err == nil {
-			if v, ok := val.(int64); ok {
-				maxRecursion = int(v)
-			}
-		}
-	}
-	if nextLevel > maxRecursion {
+	if nextLevel > recursionLimit(proc) {
 		return moerr.NewCheckRecursiveLevel(proc.Ctx)
 	}
 	mergeCTE.ctr.recursiveLevel = nextLevel

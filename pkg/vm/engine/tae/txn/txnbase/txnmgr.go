@@ -407,7 +407,9 @@ func (mgr *TxnManager) loadAndDeleteTxn(
 ) (txnif.AsyncTxn, bool) {
 	if res, ok := mgr.txns.store.LoadAndDelete(id); ok {
 		mgr.txns.waiter.Done()
-		return res.(txnif.AsyncTxn), true
+		txn := res.(txnif.AsyncTxn)
+		txn.GetStore().ReleaseTables()
+		return txn, true
 	}
 	return nil, false
 }

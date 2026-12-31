@@ -142,6 +142,8 @@ type service struct {
 	// Cold publication can observe membership ahead of the keeper. Coalesce
 	// those publications into one scan so a fast join/leave is not missed.
 	idleRouteScanRequested atomic.Bool
+	// See observeForgottenDefChange.
+	forgottenDefChange atomic.Pointer[timestamp.Timestamp]
 }
 
 type txnClosureAdmission struct {
@@ -2663,6 +2665,7 @@ func (s *service) observeAllocatorStateLocked(
 	hasRequestAllocator bool,
 	holders *lockTableHolders,
 ) (int, bool) {
+	s.observeForgottenDefChange(observed.forgottenDefChange)
 	if observed.version == 0 && observed.id == "" {
 		return 0, true
 	}
@@ -2878,13 +2881,15 @@ func (s *service) createLockTableByBind(bind pb.LockTable) lockTable {
 	)
 
 	if bind.ServiceID == s.serviceID {
-		return newLocalLockTable(
+		l := newLocalLockTable(
 			bind,
 			s.events,
 			s.clock,
 			s.activeTxnHolder,
 			s.logger,
 		)
+		l.(*localLockTable).mu.tableDefChangedAt = s.forgottenDefChange.Load()
+		return l
 	} else {
 		remote := newRemoteLockTable(
 			s.serviceID,
@@ -3395,33 +3400,44 @@ func (h *mapBasedTxnHolder) getTimeoutRemoveTxn(
 	var cannotCommit []pb.OrphanTxn
 	cannotCommitServices := make(map[string]int)
 	for sid := range timeoutServices {
-		// skip maybe valid services
+		delete(timeoutServices, sid)
 		if ok, err := h.valid(sid); ok && err == nil {
-			delete(timeoutServices, sid)
-		} else {
-			// any error will be considered the txn cannot commit.
-			delete(timeoutServices, sid)
-			cannotCommit = append(cannotCommit, pb.OrphanTxn{Service: sid})
-			cannotCommitServices[sid] = len(cannotCommit) - 1
+			continue
 		}
+		cannotCommitServices[sid] = len(cannotCommit)
+		cannotCommit = append(cannotCommit, pb.OrphanTxn{Service: sid})
 	}
 
-	// all txns in the timeout services need to be removed
+	if len(cannotCommit) == 0 {
+		return needRemoved
+	}
+	// Collect candidates without holding h.mu: a remote Lock takes the
+	// transaction shard before registering a new remote service.
 	for i := range h.activeTxns {
 		shard := &h.activeTxns[i]
 		shard.RLock()
 		for txnKey, entry := range shard.txns {
 			if idx, ok := cannotCommitServices[entry.remoteService]; ok {
 				cannotCommit[idx].Txn = append(cannotCommit[idx].Txn, []byte(txnKey))
-				continue
-			}
-
-			if _, ok := timeoutServices[entry.remoteService]; ok {
-				needRemoved = append(needRemoved, []byte(txnKey))
 			}
 		}
 		shard.RUnlock()
 	}
+
+	// Validation and the shard scan can both race a new Lock or heartbeat.
+	// Recheck against the original cutoff *after* collecting IDs, so a
+	// delayed validation failure cannot fence a newer transaction at TN.
+	cutoff := now.Add(-maxKeepInterval)
+	h.mu.RLock()
+	stale := cannotCommit[:0]
+	for _, candidate := range cannotCommit {
+		e := h.mu.remoteServices[candidate.Service]
+		if e != nil && !e.Value.(*remote).time.After(cutoff) {
+			stale = append(stale, candidate)
+		}
+	}
+	h.mu.RUnlock()
+	cannotCommit = stale
 
 	if len(cannotCommit) > 0 {
 		// found txn1 cannot commit, but txn1 is still running in other cn.
@@ -3435,19 +3451,19 @@ func (h *mapBasedTxnHolder) getTimeoutRemoveTxn(
 		if committing, err := h.notify(cannotCommit); err == nil {
 			if !committing.FenceTS.IsEmpty() {
 				committingTxns := committing.CommittingTxn
-				for sid, idx := range cannotCommitServices {
+				for _, candidate := range cannotCommit {
 					if len(committingTxns) == 0 {
-						needRemoved = append(needRemoved, cannotCommit[idx].Txn...)
-						for _, txn := range cannotCommit[idx].Txn {
+						needRemoved = append(needRemoved, candidate.Txn...)
+						for _, txn := range candidate.Txn {
 							fenceTSByTxn[util.UnsafeBytesToString(txn)] = committing.FenceTS
 						}
-						timeoutServices[sid] = struct{}{}
+						timeoutServices[candidate.Service] = struct{}{}
 					} else {
 						m := make(map[string]struct{}, len(committingTxns))
 						for _, v := range committingTxns {
 							m[util.UnsafeBytesToString(v)] = struct{}{}
 						}
-						for _, v := range cannotCommit[idx].Txn {
+						for _, v := range candidate.Txn {
 							if _, ok := m[util.UnsafeBytesToString(v)]; !ok {
 								needRemoved = append(needRemoved, v)
 								fenceTSByTxn[util.UnsafeBytesToString(v)] = committing.FenceTS
@@ -3459,10 +3475,11 @@ func (h *mapBasedTxnHolder) getTimeoutRemoveTxn(
 		}
 	}
 
-	// clear
+	// A heartbeat during notify does not undo the returned TN fence, but
+	// deleting the renewed peer would lose its next timeout check.
 	h.mu.Lock()
 	for k := range timeoutServices {
-		if e, ok := h.mu.remoteServices[k]; ok {
+		if e := h.mu.remoteServices[k]; e != nil && !e.Value.(*remote).time.After(cutoff) {
 			delete(h.mu.remoteServices, k)
 			h.mu.dequeue.Remove(e)
 		}
@@ -3599,6 +3616,14 @@ func (m *lockTableHolders) get(group uint32, id uint64) lockTable {
 	return m.mustGetHolder(group).get(id)
 }
 
+// peek is get without counting as a use of the table.
+func (m *lockTableHolders) peek(group uint32, id uint64) lockTable {
+	h := m.mustGetHolder(group)
+	h.RLock()
+	defer h.RUnlock()
+	return h.tables[id]
+}
+
 func (m *lockTableHolders) set(group uint32, id uint64, new lockTable) lockTable {
 	result := m.mustGetHolder(group).set(id, new)
 	if result.changed {
@@ -3730,7 +3755,11 @@ type lockTableHolderSetResult struct {
 func (m *lockTableHolder) get(id uint64) lockTable {
 	m.RLock()
 	defer m.RUnlock()
-	return m.tables[id]
+	table := m.tables[id]
+	if idle := lockTableIdle(table); idle != nil && idle.Load() != 0 {
+		idle.Store(0)
+	}
+	return table
 }
 
 func (m *lockTableHolder) set(

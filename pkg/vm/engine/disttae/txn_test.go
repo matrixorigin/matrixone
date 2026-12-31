@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -225,7 +226,7 @@ func newCatalogCreateTxnForTest(t *testing.T) *Transaction {
 		tablesInVain:    make(map[uint64]int),
 		batchSelectList: make(map[*batch.Batch][]int64),
 	}
-	txn.op = newTxnOperatorForTestWithWorkspace(t, txn)
+	txn.op = newWriteTxnOperatorForTest(t, txn)
 	txn.haveDDL.Store(true)
 	t.Cleanup(func() {
 		cleanTxnWritesForTest(txn)
@@ -1364,7 +1365,16 @@ func TestWriteFileLockedMarksPKCheckReady(t *testing.T) {
 }
 
 func newTxnOperatorForTest(t *testing.T) *mock_frontend.MockTxnOperator {
-	return newTxnOperatorForTestWithWorkspace(t, nil)
+	return newWriteTxnOperatorForTest(t, nil)
+}
+
+// Workspace inserts sample the transaction snapshot. Keep the default on
+// write fixtures only so it cannot shadow a reader's explicit expectation.
+func newWriteTxnOperatorForTest(t testing.TB, workspace client.Workspace) *mock_frontend.MockTxnOperator {
+	t.Helper()
+	op := newTxnOperatorForTestWithWorkspace(t, workspace)
+	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+	return op
 }
 
 func newTxnOperatorForTestWithWorkspace(
@@ -1386,6 +1396,11 @@ func newTransactionWithActivePKTableForTest(
 	pkName string,
 ) *Transaction {
 	t.Helper()
+	return newTransactionWithActivePKTableAt(t, pkName, timestamp.Timestamp{})
+}
+
+func newTransactionWithActivePKTableAt(t testing.TB, pkName string, snapshot timestamp.Timestamp) *Transaction {
+	t.Helper()
 	proc := testutil.NewProc(t)
 	txn := &Transaction{
 		proc:        proc,
@@ -1394,6 +1409,7 @@ func newTransactionWithActivePKTableForTest(
 		databaseOps: newDbOps(),
 	}
 	op := newTxnOperatorForTestWithWorkspace(t, txn)
+	op.EXPECT().SnapshotTS().Return(snapshot).AnyTimes()
 	txn.op = op
 
 	db := &txnDatabase{
@@ -2520,6 +2536,62 @@ func TestTableCreationViewExpiresWithStatementRollback(t *testing.T) {
 	require.False(t, txn.IsTableCreatedInTxn(11))
 }
 
+func TestComposeAlterColumnRenames(t *testing.T) {
+	rename := func(seq uint32, oldName, newName string) *api.AlterTableReq {
+		return api.NewRenameColumnReqWithChecks(1, 2, oldName, newName, seq, nil)
+	}
+	for _, tc := range []struct {
+		name string
+		reqs []*api.AlterTableReq
+		want map[string]string
+	}{
+		{
+			name: "single",
+			reqs: []*api.AlterTableReq{api.NewUpdateCommentReq(1, 2, "comment"), rename(0, "a", "x")},
+			want: map[string]string{"a": "x"},
+		},
+		{
+			name: "distinct visible columns share a hidden column",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "x"), rename(8, "key_ab", "key_xb"),
+				rename(1, "b", "y"), rename(8, "key_xb", "key_xy"),
+			},
+			want: map[string]string{"a": "x", "b": "y", "key_ab": "key_xy"},
+		},
+		{
+			name: "one visible column renamed twice",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "x"), rename(8, "key_ab", "key_xb"),
+				rename(0, "x", "y"), rename(8, "key_xb", "key_yb"),
+			},
+			want: map[string]string{"a": "y", "key_ab": "key_yb"},
+		},
+		{
+			name: "reuse an old name while swapping two columns",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "tmp"), rename(1, "b", "a"), rename(0, "tmp", "b"),
+			},
+			want: map[string]string{"a": "b", "b": "a"},
+		},
+		{
+			name: "reuse an intermediate name for a different column",
+			reqs: []*api.AlterTableReq{
+				rename(0, "a", "tmp"), rename(0, "tmp", "x"),
+				rename(1, "b", "tmp"), rename(1, "tmp", "y"),
+			},
+			want: map[string]string{"a": "x", "b": "y"},
+		},
+		{
+			name: "round trip",
+			reqs: []*api.AlterTableReq{rename(0, "a", "tmp"), rename(0, "tmp", "a")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, composeAlterColumnRenames(tc.reqs))
+		})
+	}
+}
+
 func TestAlterTransferPreservesPartialDeletes(t *testing.T) {
 	txn, _ := newIssue26796Txn(t)
 	issue26796InsertBatch(t, txn, 7, 3, 9, 12)
@@ -2537,6 +2609,28 @@ func TestAlterTransferPreservesPartialDeletes(t *testing.T) {
 	bat := txn.writes[2].bat
 	require.NotNil(t, bat)
 	require.Equal(t, []int64{7, 9}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[1]))
+}
+
+func TestTableWritePreservesSchemaSequenceAcrossBlocks(t *testing.T) {
+	for _, rows := range []int{options.DefaultBlockMaxRows, options.DefaultBlockMaxRows + 1} {
+		txn := newTransactionWithActivePKTableAt(t, "pk", timestamp.Timestamp{PhysicalTime: 42})
+		txn.tnStores = []DNStore{{}}
+		txn.writeWorkspaceThreshold = math.MaxUint64
+		txn.op.(*mock_frontend.MockTxnOperator).EXPECT().IsSnapOp().Return(false)
+		tbl := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
+		tbl.extraInfo = &api.SchemaExtra{NextColSeqnum: 17}
+		input := newInt64BatchForTest(t, txn.proc, []string{"pk"}, make([]int64, rows))
+		err := tbl.Write(t.Context(), input, []string{"pk"})
+		input.Clean(txn.proc.Mp())
+		require.NoError(t, err)
+		require.Len(t, txn.writes, (rows+options.DefaultBlockMaxRows-1)/options.DefaultBlockMaxRows)
+		require.Equal(t, int64(42), txn.pendingInsertMinSnapshotTS.PhysicalTime)
+		for _, entry := range txn.writes {
+			require.Equal(t, uint32(17), entry.writtenNextColSeqnum)
+			entry.bat.Clean(txn.workspaceMP())
+		}
+		txn.closeWorkspaceAllocation()
+	}
 }
 
 func TestTableWriteKeepsWorkspaceRowOffsetsBlockLocal(t *testing.T) {

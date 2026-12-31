@@ -631,7 +631,9 @@ results = client.vector_ops.similarity_search(
 # ⭐ CRITICAL: Monitor IVF index health for production
 stats = client.vector_ops.get_ivf_stats('documents', 'embedding')
 counts = stats['distribution']['centroid_count']
-balance_ratio = max(counts) / min(counts) if min(counts) > 0 else float('inf')
+balance_ratio = (
+    max(counts) / min(counts) if counts and min(counts) > 0 else float('inf')
+)
 
 print(f"Index Health: {len(counts)} centroids, balance ratio: {balance_ratio:.2f}")
 if balance_ratio > 2.5:

@@ -306,3 +306,36 @@ func TestWitnessSpillOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestWitnessReusesRunBounds(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := witnessBatch(mp)
+	defer b.Clean(mp)
+	input := &witnessInput{marked: true}
+	readers := []engine.Reader{input}
+	WrapWitnessReaders(readers, witnessSpec, nil)
+	r := readers[0].(*witnessReader)
+	defer r.Close()
+	// Only the first and last keys in each block must wait for reconciliation.
+	// Reuse a full scratch slice, then cross its capacity.
+	const total = 129 + 129 + 513
+	want := make([]int64, 0, total)
+	got := make([]int64, 0, total)
+	next := int64(0)
+	for _, groups := range []int{129, 129, 513, 0} {
+		for range groups {
+			input.rows = append(input.rows, [5]int64{next, 1, 1, 0, 0}, [5]int64{next, 2, 0, 0, 0})
+			want = append(want, next)
+			next++
+		}
+		end, err := r.Read(t.Context(), []string{"k", "v", "x", "y"}, nil, mp, b)
+		require.NoError(t, err)
+		require.False(t, end)
+		if groups > 0 {
+			require.Equal(t, groups-2, b.RowCount())
+		}
+		got = append(got, vector.MustFixedColNoTypeCheck[int64](b.Vecs[0])...)
+	}
+	require.ElementsMatch(t, want, got)
+}

@@ -170,7 +170,7 @@ func ConvertScalarWithContext(ctx context.Context, value bytejson.ByteJson, targ
 		}
 	}
 
-	text, err := safeScalarText(value)
+	text, err := safeScalarText(value, target.Oid)
 	if err != nil {
 		return Result{Status: StatusStatementError, Err: err}
 	}
@@ -519,7 +519,7 @@ func validJSONScalar(tp byte, data []byte) bool {
 	return validJSONValue(bytejson.ByteJson{Type: bytejson.TpCode(tp), Data: data})
 }
 
-func safeScalarText(value bytejson.ByteJson) (text string, err error) {
+func safeScalarText(value bytejson.ByteJson, target types.T) (text string, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = moerr.NewInvalidInputNoCtxf("invalid ByteJson scalar: %v", recovered)
@@ -527,10 +527,19 @@ func safeScalarText(value bytejson.ByteJson) (text string, err error) {
 		}
 	}()
 	if value.Type == bytejson.TpCodeLiteral && len(value.Data) == 1 {
+		// Float and decimal parsers consume text. Only JSON literals get
+		// numeric spellings, so strings like "true" still fail conversion.
+		numeric := target.IsFloat() || target.IsDecimal()
 		switch value.Data[0] {
 		case bytejson.LiteralTrue:
+			if numeric {
+				return "1", nil
+			}
 			return "true", nil
 		case bytejson.LiteralFalse:
+			if numeric {
+				return "0", nil
+			}
 			return "false", nil
 		}
 	}

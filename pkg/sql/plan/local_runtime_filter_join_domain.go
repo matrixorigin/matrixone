@@ -75,7 +75,7 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 		return nil
 	}
 	probe := q.Nodes[n.Children[0]]
-	if !joinBuildDomainProbe(probe, n) {
+	if !joinBuildDomainProbe(probe, n, ndv == nil) {
 		return nil
 	}
 
@@ -161,7 +161,7 @@ func joinBuildDomainNode(node *planpb.Node) bool {
 // predicates and projections run: neither can raise an error that the
 // rejection would hide. The scan may carry only runtime filters of this join
 // that the planner expects to PASS; a filter expected to filter is left alone.
-func joinBuildDomainProbe(probe, join *planpb.Node) bool {
+func joinBuildDomainProbe(probe, join *planpb.Node, revalidate bool) bool {
 	if probe.NodeType != planpb.Node_TABLE_SCAN || probe.TableDef == nil || probe.Stats == nil || probe.Stats.Outcnt <= 0 ||
 		probe.Limit != nil || probe.Offset != nil ||
 		!LocalDomainPredicatesAreTotal(probe.FilterList) || !LocalDomainPredicatesAreTotal(probe.BlockFilterList) {
@@ -182,7 +182,18 @@ func joinBuildDomainProbe(probe, join *planpb.Node) bool {
 		}
 	}
 	for _, projected := range probe.ProjectList {
-		if projected == nil || projected.GetCol() == nil {
+		if projected.GetCol() != nil {
+			continue
+		}
+		// Only revalidation sees a prefix guard moved after costing. Keep
+		// initial domain selection unchanged for computed projections.
+		if !revalidate || !totalProbePrefix(projected) {
+			return false
+		}
+		arg := projected.GetF().Args[0]
+		pos := arg.GetCol().ColPos
+		if int(pos) >= len(probe.TableDef.Cols) || probe.TableDef.Cols[pos] == nil ||
+			probe.TableDef.Cols[pos].Typ.Id != arg.Typ.Id || probe.TableDef.Cols[pos].Typ.Charset != arg.Typ.Charset {
 			return false
 		}
 	}

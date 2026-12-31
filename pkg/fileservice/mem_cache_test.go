@@ -1109,58 +1109,59 @@ func TestMemCacheSkipsStalePostEvictAfterReinsert(t *testing.T) {
 	}
 }
 
-// A removal notified after its key was set again is stale and not passed on: the key's
-// notification lock is held while the removal and the reinsert both happen, so the removal is
-// delivered after the reinsert is cached.
+// Removing the active PostSet generation defers its eviction. A replacement
+// published before handoff makes that deferred eviction stale.
 func TestMemCacheSuppressesStaleEvictNotice(t *testing.T) {
-	ctx := context.Background()
-	var mu sync.Mutex
-	events := make(map[fscache.CacheKey][]string)
-	record := func(event string) CacheCallbackFunc {
-		return func(key fscache.CacheKey, _ fscache.Data) {
-			mu.Lock()
-			events[key] = append(events[key], event)
-			mu.Unlock()
-		}
-	}
-	cache := NewMemCache(
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	key := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1}
+	events := make(chan string, 4)
+	var workers sync.WaitGroup
+	secondSetDone := make(chan error, 1)
+	var firstSet atomic.Bool
+	var cache *MemCache
+	cache = NewMemCache(
 		fscache.ConstCapacity(1<<20),
 		&CacheCallbacks{
-			PostSet:   []CacheCallbackFunc{record("set")},
-			PostEvict: []CacheCallbackFunc{record("evict")},
+			PostSet: []CacheCallbackFunc{func(key fscache.CacheKey, _ fscache.Data) {
+				events <- "set"
+				if !firstSet.CompareAndSwap(false, true) {
+					return
+				}
+				cache.cache.DeletePaths(ctx, []string{key.Path})
+				workers.Go(func() {
+					_, err := cache.cache.Set(ctx, key, staticTestData([]byte("c")))
+					secondSetDone <- err
+				})
+				require.Eventually(t, func() bool {
+					_, cached := cache.cache.(*s3fifo.DataCache).CurrentSeq(key)
+					return cached
+				}, 5*time.Second, time.Millisecond, "key set again")
+			}},
+			PostEvict: []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) {
+				events <- "evict"
+			}},
 		},
 		nil,
 		"",
 	)
 	defer cache.Close(ctx)
-
-	key := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1}
+	defer workers.Wait()
 	requireDataCacheSet(t, cache.cache, ctx, key, staticTestData([]byte("a")))
-	cached := func() bool {
-		_, ok := cache.cache.(*s3fifo.DataCache).CurrentSeq(key)
-		return ok
+	select {
+	case err := <-secondSetDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("replacement Set did not finish")
 	}
-
-	lock := cache.callbacksLock(key)
-	lock.Lock()
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		cache.cache.DeletePaths(ctx, []string{key.Path})
-	}()
-	require.Eventually(t, func() bool { return !cached() }, 5*time.Second, time.Millisecond, "key removed")
-	go func() {
-		defer wg.Done()
-		_, _ = cache.cache.Set(ctx, key, staticTestData([]byte("c")))
-	}()
-	require.Eventually(t, cached, 5*time.Second, time.Millisecond, "key set again")
-	lock.Unlock()
-	wg.Wait()
-
-	mu.Lock()
-	defer mu.Unlock()
-	assert.Equal(t, []string{"set", "set"}, events[key], "the stale removal is not passed on")
+	require.Len(t, events, 2)
+	require.Equal(t, "set", <-events)
+	require.Equal(t, "set", <-events)
+	select {
+	case event := <-events:
+		t.Fatalf("stale eviction was delivered: %s", event)
+	default:
+	}
 }
 
 func TestMemCacheSerializesSameKeyCallbacks(t *testing.T) {
@@ -1220,22 +1221,32 @@ func TestMemCacheSerializesSameKeyCallbacks(t *testing.T) {
 	}()
 
 	<-evictStarted
+	// Make the replacement win admission. The cache can now evict
+	// unannounced replacements before the original callback returns.
+	for range 10 {
+		if d, ok := cache.cache.Get(ctx, key1); ok {
+			d.Release()
+		}
+	}
 	secondSetDone := make(chan error, 1)
 	go func() {
 		_, err := cache.cache.Set(ctx, key1, staticTestData([]byte("c")))
 		secondSetDone <- err
 	}()
 
+	// The publisher must be free to finish its I/O merge, but its
+	// notification must still follow the in-progress eviction.
 	select {
 	case err := <-secondSetDone:
 		assert.NoError(t, err)
-		t.Fatal("same-key post-set callback was not serialized behind post-evict")
-	default:
+	case <-time.After(5 * time.Second):
+		close(evictUnblock)
+		t.Fatal("same-key publication waited for PostEvict")
 	}
-
+	assert.Empty(t, events)
 	close(evictUnblock)
 	assert.NoError(t, <-firstSetDone)
-	assert.NoError(t, <-secondSetDone)
+	require.Len(t, events, 2)
 	assert.Equal(t, "evict", <-events)
 	assert.Equal(t, "set", <-events)
 }

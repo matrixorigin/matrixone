@@ -1,0 +1,67 @@
+drop database if exists txn_chain;
+create database txn_chain;
+use txn_chain;
+create table t (id int primary key);
+start transaction;
+insert into t values (1);
+commit and chain;
+insert into t values (2);
+use txn_chain;
+select id from t order by id;
+➤ id[4,32,0]  𝄀
+1
+rollback;
+select id from t order by id;
+➤ id[4,32,0]  𝄀
+1
+start transaction;
+insert into t values (3);
+rollback and chain;
+insert into t values (4);
+rollback;
+select id from t order by id;
+➤ id[4,32,0]  𝄀
+1
+start transaction read only;
+commit and chain no release;
+insert into t values (5);
+Cannot execute statement in a READ ONLY transaction.
+rollback and chain;
+insert into t values (6);
+Cannot execute statement in a READ ONLY transaction.
+commit and no chain;
+insert into t values (7);
+rollback;
+select id from t order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+7
+set session completion_type = 'CHAIN';
+begin;
+insert into t values (8);
+commit;
+insert into t values (9);
+rollback;
+insert into t values (10);
+use txn_chain;
+select id from t where id >= 8 order by id;
+➤ id[4,32,0]  𝄀
+8
+rollback and no chain;
+insert into t values (11);
+rollback work and no chain;
+select id from t where id >= 8 order by id;
+➤ id[4,32,0]  𝄀
+8  𝄀
+11
+set session completion_type = 'RELEASE';
+begin;
+commit work and chain no release;
+insert into t values (12);
+rollback work no release;
+set session completion_type = 'NO_CHAIN';
+select id from t where id >= 8 order by id;
+➤ id[4,32,0]  𝄀
+8  𝄀
+11
+drop database txn_chain;

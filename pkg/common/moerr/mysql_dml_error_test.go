@@ -41,3 +41,15 @@ func TestMySQLDMLCompatibilityErrors(t *testing.T) {
 	require.Equal(t, "42000", fieldSpecifiedTwice.SqlState())
 	require.Equal(t, "Column 'ItemID' specified twice", fieldSpecifiedTwice.Error())
 }
+
+func TestWrongValueCountOnRowDiagnostic(t *testing.T) {
+	err := NewWrongValueCountOnRowf(t.Context(), "missing column %q at line %d", "a", 3)
+	data, marshalErr := err.MarshalBinary()
+	require.NoError(t, marshalErr)
+	var decoded Error
+	require.NoError(t, decoded.UnmarshalBinary(data))
+	require.Equal(t, ErrWrongValueCountOnRow, decoded.ErrorCode())
+	require.Equal(t, ER_WRONG_VALUE_COUNT_ON_ROW, decoded.MySQLCode())
+	require.Equal(t, "21S01", decoded.SqlState())
+	require.EqualError(t, &decoded, `missing column "a" at line 3`)
+}

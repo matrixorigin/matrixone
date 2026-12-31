@@ -1,0 +1,90 @@
+drop database if exists comment_value_36677;
+create database comment_value_36677;
+use comment_value_36677;
+set @comment_value_saved_mode = @@sql_mode;
+set sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION';
+create table t (id int primary key, v varchar(30) default 'it''s' comment 'it''s', key ix(v) comment 'it''s') comment='O''Brien';
+insert into t(id) values(1);
+select hex(column_comment) from information_schema.columns where table_schema=database() and table_name='t' and column_name='v';
+➤ hex(column_comment)[12,16384,0]  𝄀
+69742773
+select hex(table_comment) from information_schema.tables where table_schema=database() and table_name='t';
+➤ hex(table_comment)[-1,16383,0]  𝄀
+4F27427269656E
+select hex(index_comment) from information_schema.statistics where table_schema=database() and table_name='t' and index_name='ix';
+➤ hex(index_comment)[12,16384,0]  𝄀
+69742773
+select hex(v) from t;
+➤ hex(v)[12,240,0]  𝄀
+69742773
+show full columns from t;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Collation[12,64,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Privileges[12,154,0]  ¦  Comment[-1,6144,0]  𝄀
+id  ¦  int  ¦  null  ¦  NO  ¦  PRI  ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+v  ¦  varchar(30)  ¦  utf8mb4_general_ci  ¦  YES  ¦  MUL  ¦  it's  ¦    ¦  select,insert,update,references  ¦  it's
+show create table t;
+➤ Table[12,1,0]  ¦  Create Table[12,166,0]  𝄀
+t  ¦  CREATE TABLE `t` (
+  `id` int NOT NULL,
+  `v` varchar(30) DEFAULT 'it''s' COMMENT 'it''s',
+  PRIMARY KEY (`id`),
+  KEY `ix` (`v`) COMMENT 'it''s'
+) COMMENT='O''Brien'
+alter table t add pad int default 2 first;
+select hex(column_comment) from information_schema.columns where table_schema=database() and table_name='t' and column_name='v';
+➤ hex(column_comment)[12,16384,0]  𝄀
+69742773
+select hex(table_comment) from information_schema.tables where table_schema=database() and table_name='t';
+➤ hex(table_comment)[-1,16383,0]  𝄀
+4F27427269656E
+create table replay like t;
+select hex(column_comment) from information_schema.columns where table_schema=database() and table_name='replay' and column_name='v';
+➤ hex(column_comment)[12,16384,0]  𝄀
+69742773
+select hex(table_comment) from information_schema.tables where table_schema=database() and table_name='replay';
+➤ hex(table_comment)[-1,16383,0]  𝄀
+4F27427269656E
+set sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES';
+alter table t modify v varchar(40) default 'it''s' comment '中文''\edge';
+alter table t comment='''''end';
+select hex(column_comment) from information_schema.columns where table_schema=database() and table_name='t' and column_name='v';
+➤ hex(column_comment)[12,16384,0]  𝄀
+E4B8ADE69687275C65646765
+select hex(table_comment) from information_schema.tables where table_schema=database() and table_name='t';
+➤ hex(table_comment)[-1,16383,0]  𝄀
+2727656E64
+select hex(index_comment) from information_schema.statistics where table_schema=database() and table_name='t' and index_name='ix';
+➤ hex(index_comment)[12,16384,0]  𝄀
+69742773
+select hex(v) from t;
+➤ hex(v)[12,320,0]  𝄀
+69742773
+show create table t;
+➤ Table[12,1,0]  ¦  Create Table[12,192,0]  𝄀
+t  ¦  CREATE TABLE `t` (
+  `pad` int DEFAULT 2,
+  `id` int NOT NULL,
+  `v` varchar(40) DEFAULT 'it''s' COMMENT '中文''\edge',
+  PRIMARY KEY (`id`),
+  KEY `ix` (`v`) COMMENT 'it''s'
+) COMMENT='''''end'
+create table empty_comments(id int comment '') comment='';
+select hex(column_comment) from information_schema.columns where table_schema=database() and table_name='empty_comments' and column_name='id';
+➤ hex(column_comment)[12,16384,0]  𝄀
+
+select hex(table_comment) from information_schema.tables where table_schema=database() and table_name='empty_comments';
+➤ hex(table_comment)[-1,16383,0]  𝄀
+
+create table case_comments(a int comment 'Ab',b int comment 'ab',c int comment 'ab ');
+select column_name,hex(column_comment),column_comment='ab',column_comment='ab ',collation(column_comment) from information_schema.columns where table_schema=database() and table_name='case_comments' and column_name in('a','b','c') order by column_name;
+➤ column_name[12,256,0]  ¦  hex(column_comment)[12,16384,0]  ¦  column_comment = ab[-6,8,0]  ¦  column_comment = ab [-6,8,0]  ¦  collation(column_comment)[12,65535,0]  𝄀
+a  ¦  4162  ¦  0  ¦  0  ¦  utf8_general_ci  𝄀
+b  ¦  6162  ¦  1  ¦  0  ¦  utf8_general_ci  𝄀
+c  ¦  616220  ¦  0  ¦  1  ¦  utf8_general_ci
+select count(distinct column_comment) from information_schema.columns where table_schema=database() and table_name='case_comments' and column_name in('a','b','c');
+➤ count(distinct column_comment)[-5,64,0]  𝄀
+3
+set sql_mode = @comment_value_saved_mode;
+drop database comment_value_36677;
+select count(*) from mo_catalog.mo_database where datname='comment_value_36677';
+➤ count(*)[-5,64,0]  𝄀
+0

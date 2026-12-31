@@ -1,0 +1,252 @@
+// Copyright 2021 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package logtail
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
+)
+
+// moTablesRow is a create or a drop of the table with this ID at this time. A drop
+// has the row that it deletes.
+type moTablesRow struct {
+	tid uint64
+	ts  int64
+	row types.Rowid
+}
+
+// moTablesObject is an appendable object of mo_tables.
+type moTablesObject struct {
+	kind         int8
+	stats        objectio.ObjectStats
+	create, drop int64
+}
+
+type moTablesTest struct {
+	t  *testing.T
+	fs fileservice.FileService
+	mp *mpool.MPool
+	sm *SnapshotMeta
+	// live has the tables that are not dropped at the end of the last checkpoint.
+	live []liveTable
+}
+
+// deleteOf returns the delete of a row of a data object.
+func (o moTablesObject) deleteOf(row uint32, tid uint64, ts int64) moTablesRow {
+	block := objectio.NewBlockidWithObjectID(o.stats.ObjectName().ObjectId(), 0)
+	return moTablesRow{tid: tid, ts: ts, row: types.NewRowid(&block, row)}
+}
+
+func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow) moTablesObject {
+	typs := []types.Type{objectio.RowidType, types.T_varchar.ToType()}
+	if kind == ckputil.ObjectType_Data {
+		typs = catalog.MoTablesTypes
+	}
+	seqnums := make([]uint16, len(typs), len(typs)+1)
+	for i := range seqnums {
+		seqnums[i] = uint16(i)
+	}
+	bat := batch.NewWithSize(len(typs) + 1)
+	defer bat.Clean(m.mp)
+	for i, typ := range append(append([]types.Type{}, typs...), objectio.TSType) {
+		bat.Vecs[i] = vector.NewVec(typ, m.mp)
+	}
+	packer := types.NewPacker()
+	defer packer.Close()
+	for _, row := range rows {
+		packer.Reset()
+		packer.EncodeUint32(1)
+		packer.EncodeStringType([]byte("db"))
+		packer.EncodeStringType([]byte(fmt.Sprintf("t%d", row.tid)))
+		for i := range typs {
+			var value any
+			switch {
+			case kind == ckputil.ObjectType_Tombstone && i == 0:
+				value = row.row
+			case kind == ckputil.ObjectType_Tombstone, i == catalog.MO_TABLES_CPKEY_IDX:
+				value = packer.Bytes()
+			case i == catalog.MO_TABLES_REL_ID_IDX:
+				value = row.tid
+			case i == catalog.MO_TABLES_RELDATABASE_ID_IDX:
+				value = uint64(100)
+			case i == catalog.MO_TABLES_ACCOUNT_ID_IDX:
+				value = uint32(1)
+			}
+			require.NoError(m.t, vector.AppendAny(bat.Vecs[i], value, value == nil, m.mp))
+		}
+		require.NoError(m.t, vector.AppendFixed(bat.Vecs[len(typs)], types.BuildTS(row.ts, 0), false, m.mp))
+	}
+	bat.SetRowCount(len(rows))
+	writer := ioutil.ConstructWriter(
+		0, append(seqnums, objectio.SEQNUM_COMMITTS), -1, false, kind == ckputil.ObjectType_Tombstone, m.fs)
+	writer.SetAppendable()
+	_, err := writer.WriteBatch(bat)
+	require.NoError(m.t, err)
+	_, _, err = writer.Sync(m.t.Context())
+	require.NoError(m.t, err)
+	return moTablesObject{kind: kind, stats: writer.GetObjectStats(objectio.WithAppendable()), create: create, drop: drop}
+}
+
+// scan consumes a checkpoint. Like a real one, it has an object only if it was
+// created or dropped in the interval.
+func (m *moTablesTest) scan(start, end int64, objects ...moTablesObject) {
+	ctx := m.t.Context()
+	bat := ckputil.NewObjectListBatch(m.mp)
+	defer bat.Clean(m.mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	add := func(object moTablesObject, drop types.TS) {
+		packer.Reset()
+		ckputil.EncodeCluser(packer, catalog.MO_TABLES_ID, object.kind, object.stats.ObjectName().ObjectId(), !drop.IsEmpty())
+		for i, value := range []any{uint32(0), uint64(catalog.MO_CATALOG_ID), uint64(catalog.MO_TABLES_ID), object.kind,
+			object.stats[:], types.BuildTS(object.create, 0), drop, packer.Bytes()} {
+			require.NoError(m.t, vector.AppendAny(bat.Vecs[i], value, false, m.mp))
+		}
+		bat.SetRowCount(bat.Vecs[0].Length())
+	}
+	for _, object := range objects {
+		if object.create >= start && object.create <= end {
+			add(object, types.TS{})
+		}
+		if object.drop >= start && object.drop <= end {
+			add(object, types.BuildTS(object.drop, 0))
+		}
+	}
+	sinker := ckputil.NewDataSinker(m.mp, m.fs)
+	defer sinker.Close()
+	require.NoError(m.t, sinker.Write(ctx, bat))
+	location, _, err := NewCheckpointDataWithSinker(sinker, m.mp).Sync(ctx, m.fs)
+	require.NoError(m.t, err)
+	reader := NewCKPReader(CheckpointCurrentVersion, location, m.mp, m.fs)
+	require.NoError(m.t, reader.ReadMeta(ctx))
+	require.NoError(m.t, m.sm.updateTableInfo(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0)))
+}
+
+// protected tells if GC keeps the files of the table for a snapshot of its account.
+// Like a GC run, it forgets the dropped tables that nothing protects.
+func (m *moTablesTest) protected(end int64, tid uint64, snapshot int64) bool {
+	snapshots, calls := NewSnapshotInfo(), 0
+	snapshots.account[1] = []types.TS{types.BuildTS(snapshot, 0)}
+	tables := m.sm.TableSnapshots(snapshots, NewPitrInfo(), scanOf(m.t, &calls, m.live...))
+	found, _, err := tables.Get(m.t.Context(), 100, tid)
+	require.NoError(m.t, err)
+	require.NoError(m.t, tables.PruneDroppedTables(m.t.Context(), types.BuildTS(end, 0)))
+	return len(found) > 0
+}
+
+func (m *moTablesTest) dropAt(tid uint64) types.TS {
+	ts, _ := m.sm.GetTableDropAt(tid)
+	return ts
+}
+
+func (m *moTablesTest) setLive(tids ...uint64) {
+	m.live = nil
+	for _, tid := range tids {
+		m.live = append(m.live, liveTable{id: tid, db: 100, account: 1, name: fmt.Sprintf("t%d", tid)})
+	}
+}
+
+func newMoTablesTest(t *testing.T) *moTablesTest {
+	fs, err := fileservice.NewMemoryFS("mo-tables", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	return &moTablesTest{t: t, fs: fs, mp: engine.DebugAllocator, sm: NewSnapshotMeta()}
+}
+
+// The objects of mo_tables are flushed late: they are open for the whole second
+// checkpoint, so only the first and the third have them. GC must know in time which
+// tables were dropped. Otherwise it deletes files of a table that a snapshot has.
+func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		m := newMoTablesTest(t)
+		data := m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{tid: 1001, ts: 5}, moTablesRow{tid: 1002, ts: 13}, moTablesRow{tid: 1003, ts: 14})
+		objects := []moTablesObject{data, m.object(ckputil.ObjectType_Tombstone, 8, 25, data.deleteOf(1, 1002, 17), data.deleteOf(0, 1001, 18))}
+		scan := func(start, end int64) {
+			m.scan(start, end, objects...)
+			if restart {
+				file := fmt.Sprintf("gc/tables%d", end)
+				_, err := m.sm.SaveTableInfo(file, m.fs)
+				require.NoError(t, err)
+				m.sm = NewSnapshotMeta()
+				require.NoError(t, m.sm.ReadTableInfo(t.Context(), file, m.fs))
+			}
+		}
+		scan(1, 10)
+		m.setLive(1001)
+		// The later drops are kept: a snapshot of that time is not known yet.
+		require.True(t, m.protected(10, 1001, 9))
+		require.Equal(t, types.BuildTS(18, 0), m.dropAt(1001))
+
+		scan(11, 20)
+		m.setLive(1003)
+		require.True(t, m.protected(20, 1001, 15))
+		require.True(t, m.protected(20, 1002, 15))
+		require.True(t, m.protected(20, 1003, 15))
+		require.Equal(t, types.BuildTS(18, 0), m.dropAt(1001))
+		require.Equal(t, types.BuildTS(17, 0), m.dropAt(1002))
+		// After the snapshot is dropped, only the live table is left.
+		m.protected(20, 1002, 19)
+		require.False(t, m.protected(20, 1001, 19))
+		require.False(t, m.protected(20, 1002, 19))
+		require.True(t, m.protected(20, 1003, 19))
+
+		// The objects are in the third checkpoint, but no row counts twice.
+		scan(21, 30)
+		m.protected(30, 1003, 26)
+		require.Empty(t, m.sm.tableIDIndex)
+	}
+}
+
+// ALTER deletes the row of a table and writes a new one. If the new row was in an
+// earlier checkpoint than the delete, or if a flush moved the delete, the table looks
+// dropped. But it is live, and a table of snapshots must keep its objects.
+func TestLiveTableThatLooksDropped(t *testing.T) {
+	m := newMoTablesTest(t)
+	m.sm.snapshotTableIDs[1002] = struct{}{}
+	m.sm.objects[1002] = map[objectio.Segmentid]*objectInfo{{}: {}}
+	data := m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{tid: 1001, ts: 5}, moTablesRow{tid: 1002, ts: 6},
+		moTablesRow{tid: 1001, ts: 12}, moTablesRow{tid: 1002, ts: 12})
+	drops := m.object(ckputil.ObjectType_Tombstone, 11, 25, data.deleteOf(0, 1001, 12), data.deleteOf(1, 1002, 12), data.deleteOf(1, 1002, 13))
+	m.setLive(1001, 1002)
+	m.scan(1, 10, data, drops)
+	m.scan(11, 20, data, drops)
+	require.Equal(t, types.BuildTS(12, 0), m.dropAt(1001))
+	require.Equal(t, types.BuildTS(13, 0), m.dropAt(1002))
+
+	// Also without any snapshot.
+	calls := 0
+	require.NoError(t, m.sm.TableSnapshots(NewSnapshotInfo(), NewPitrInfo(), scanOf(t, &calls, m.live...)).
+		PruneDroppedTables(t.Context(), types.BuildTS(20, 0)))
+	require.Equal(t, 1, calls)
+	require.NotContains(t, m.sm.tableIDIndex, uint64(1001))
+	require.Contains(t, m.sm.tableIDIndex, uint64(1002))
+	require.Equal(t, types.TS{}, m.dropAt(1002))
+	require.Contains(t, m.sm.objects, uint64(1002))
+	require.True(t, m.protected(20, 1001, 19))
+}
