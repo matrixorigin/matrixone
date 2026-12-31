@@ -198,7 +198,7 @@ func (p *publicDateCastSyntax) Enter(expr tree.Expr) (tree.Expr, bool) {
 	default:
 		p.unsafeToFold = true
 	}
-	return expr, true
+	return expr, false
 }
 
 func (*publicDateCastSyntax) Exit(expr tree.Expr) (tree.Expr, bool) {
