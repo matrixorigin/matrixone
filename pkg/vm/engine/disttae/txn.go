@@ -144,6 +144,29 @@ func (txn *Transaction) appendWorkspaceEntryLocked(entry Entry) {
 	}
 }
 
+// renameWorkspaceWritesLocked keeps DML and object summaries bound to the
+// same physical table when that table's lookup name changes.
+func (txn *Transaction) renameWorkspaceWritesLocked(
+	accountID uint32, databaseID, tableID uint64, oldName, newName string,
+) {
+	for i := range txn.writes {
+		entry := &txn.writes[i]
+		if (entry.typ == INSERT || entry.typ == DELETE) &&
+			entry.accountId == accountID && entry.databaseId == databaseID &&
+			entry.tableId == tableID && entry.tableName == oldName {
+			entry.tableName = newName
+		}
+	}
+	objects := txn.cnObjsSummary[tableID]
+	for id, summary := range objects {
+		if summary.accountId == accountID && summary.databaseId == databaseID &&
+			summary.tableId == tableID && summary.tbName == oldName {
+			summary.tbName = newName
+			objects[id] = summary
+		}
+	}
+}
+
 // transferWorkspaceWritesForAlterLocked duplicates every live in-memory
 // write entry of the given table onto the table's post-ALTER identity (the
 // ALTER recreation drops the metadata rows of the in-txn creation, so the
