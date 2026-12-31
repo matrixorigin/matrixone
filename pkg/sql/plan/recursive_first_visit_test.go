@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
 
@@ -93,6 +94,58 @@ func TestFindRecursiveFirstVisit(t *testing.T) {
 				require.Empty(t, keys)
 				require.Zero(t, bound)
 			}
+		})
+	}
+}
+
+func TestRecursiveMinimumBound(t *testing.T) {
+	const prefix = `with recursive r(s,v,d) as (
+        select a,a,0 from bvt_test1.t1 where a in (1,3)
+        union select s,e.a,d+1 from r join bvt_test1.t1 e on e.b=v where d<5
+    ) `
+	const histogram = "select z,count(*) from (select min(d) z from r group by s,v) f group by z order by z"
+	change := func(from, to string) string { return strings.Replace(prefix+histogram, from, to, 1) }
+	for _, tc := range []struct {
+		name, sql string
+		want      int64
+	}{
+		{"complete", prefix + histogram, 5},
+		{"partial", change("by s,v", "by v"), 0},
+		{"reordered", change("by s,v", "by v,s"), 0},
+		{"repeated", change("by s,v", "by s,s"), 0},
+		{"having", change("by s,v", "by s,v having min(d)>0"), 0},
+		{"limited", change("by s,v", "by s,v limit 3"), 0},
+		{"walks", change("union", "union all"), 0},
+		{"depth in middle", `with recursive r(s,d,v) as (
+            select a,0,a from bvt_test1.t1 where a in (1,3)
+            union select s,d+1,e.a from r join bvt_test1.t1 e on e.b=v where d<5
+        ) ` + histogram, 0},
+		{"additional reader", prefix + strings.TrimSuffix(histogram, " order by z") + " union all select d,count(*) from r group by d", 0},
+		{"computed count", change("count(*)", "starcount(z+1)"), 0},
+		{"user lock", change("count(*)", "starcount(get_lock(if(z=0,'min_probe',NULL),0))"), 0},
+		{"other aggregate", change("count(*)", "sum(z)"), 0},
+		{"no outer count", prefix + "select min(d) from r group by s,v", 0},
+		{"target", prefix + "select min(d) from r where v=17", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := planWithDedupKeys(t, tc.sql, statementWith)
+			require.NoError(t, err)
+			var found int64
+			for _, n := range q.Nodes {
+				if n.NodeType != plan.Node_AGG {
+					continue
+				}
+				bound := RecursiveMinimumBound(q, n)
+				found += bound
+				if bound != 0 {
+					n.GroupingFlag = []bool{true, false}
+					require.Zero(t, RecursiveMinimumBound(q, n))
+					n.GroupingFlag = nil
+					n.GroupByHashKey = []int32{0}
+					require.Zero(t, RecursiveMinimumBound(q, n))
+				}
+			}
+			require.Equal(t, tc.want, found)
 		})
 	}
 }

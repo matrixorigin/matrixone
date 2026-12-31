@@ -1043,3 +1043,38 @@ func Test_Executor1(t *testing.T) {
 	assert.Equal(t, err, ErrCheckpointDisabled)
 	executor.StopWithCause(nil)
 }
+
+func TestGlobalCheckpointMaxInterval(t *testing.T) {
+	r := NewRunner(context.Background(), nil, nil, nil, nil, nil)
+	defer r.StopExecutor(ErrStopRunner)
+	executor := r.executor.Load()
+	runs := 0
+	executor.runGCKPFunc = func(context.Context, *gckpContext, *runner) error {
+		runs++
+		return nil
+	}
+	var start types.TS
+	at := func(minutes int) *CheckpointEntry {
+		end := types.BuildTS(int64(time.Duration(minutes+1)*time.Minute), 0)
+		entry := NewCheckpointEntry("", start, end, ET_Incremental)
+		entry.SetState(ST_Finished)
+		assert.True(t, r.store.AddICKPFinishedEntry(entry))
+		start = end.Next()
+		return entry
+	}
+	for _, c := range []struct{ minutes, runs int }{{0, 0}, {29, 0}, {30, 1}} {
+		entry := at(c.minutes)
+		executor.onGCKPEntries(&gckpContext{end: entry.GetEnd(), predecessor: entry})
+		assert.Equal(t, c.runs, runs, "after %d minutes", c.minutes)
+	}
+
+	// The time counts from the last global checkpoint.
+	global := NewCheckpointEntry("", types.TS{}, r.store.MaxIncrementalCheckpoint().GetEnd(), ET_Global)
+	global.SetState(ST_Finished)
+	assert.True(t, r.store.AddGCKPFinishedEntry(global))
+	for _, c := range []struct{ minutes, runs int }{{59, 1}, {60, 2}} {
+		entry := at(c.minutes)
+		executor.onGCKPEntries(&gckpContext{end: entry.GetEnd(), predecessor: entry})
+		assert.Equal(t, c.runs, runs, "after %d minutes", c.minutes)
+	}
+}

@@ -259,8 +259,8 @@ func (l *lockTableAllocator) releaseLockTables(
 			l.waitForBindCommit(old) != nil {
 			continue
 		}
-		delete(l.mu.lockTables[table.Group], table.Table)
-		delete(b.groupTables[table.Group], table.Table)
+		deleteFromGroup(l.mu.lockTables, table)
+		deleteFromGroup(b.groupTables, table)
 		l.mu.nextVersion = max(l.mu.nextVersion, old.Version+1)
 	}
 }
