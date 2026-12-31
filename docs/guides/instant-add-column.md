@@ -30,6 +30,10 @@ ineligible. Published views can also exclude other tables in the database.
 Check both directions before changing a publication or attaching a consumer
 to an evolved table. The server rechecks the committed switch and coverage
 at execution, including on an existing connection to another compute node.
+The read barrier during admission determines which committed setting applies.
+An OFF committed before that barrier prevents Instant ADD. An ADD already
+past the barrier can finish after OFF returns. Drain outstanding DDL before
+assuming that all Instant ADD activity has stopped.
 
 ## Enable for one account and verify
 
@@ -85,7 +89,7 @@ Independent compaction can replace objects.
 Use a private Linux x86-64 host with Python 3.11+, PyMySQL, and an empty
 scratch directory. Use the same [motr fixture](https://github.com/matrixorigin/motr/blob/5f05d4afd048b0c7e180dd5a3fa0d1799a9ef6a4/.github/qa/issue_31433_upgrade.py)
 as the account upgrade test. Put that revision's `.github/qa` on
-`PYTHONPATH`. Reserve ports 26701–26790 and run one test at a time. Both
+`PYTHONPATH`. Reserve ports 26701–26790 and run one test at a time. The
 scripts start their own processes and leave the synthetic data, service
 logs and `checks.jsonl` under the working directory. Use a short path for
 Unix sockets. No existing cluster is required.
@@ -99,6 +103,7 @@ paths and `SHA` to the full target build commit.
 
 ```sh
 python3 "$MO/test/manual/issue33035/recovery.py" "$OLD" "$NEW" "$SHA"
+python3 "$MO/test/manual/issue33035/admission.py" "$NEW" "$SHA"
 python3 "$MO/test/manual/issue33035/benchmark.py" "$NEW" "$SHA" 15
 ```
 
@@ -110,6 +115,11 @@ rejoins the node and restarts the deployment. Two independent full physical
 backups bracket ADD. Each restore uses a fresh DISK-V2 directory, the
 checksummed TAE manifest and HAKeeper backup. A later marker row must be
 absent. These steps exercise a local multi-process deployment.
+
+The admission test pauses ADD before and after the admission lock and read
+barrier. A second compute node commits OFF while the first remains paused.
+It checks both the explicit error before admission and the stored row after
+a successful ADD. Fault injection runs only on the disposable cluster.
 
 Run the benchmark on an idle host. Each shape has the same rows and final
 columns in the ordinary and evolved cases. It checks live object statistics,
