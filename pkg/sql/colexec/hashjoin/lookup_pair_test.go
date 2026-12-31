@@ -138,6 +138,10 @@ func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
 				p.Free()
 				require.Zero(t, p.Mp().CurrNB())
 			}()
+			// The child can borrow a sibling lookup and the parent can lend
+			// one. Both need iterators even if a bitmap would fit.
+			require.False(t, inner.arg.CanProbeExactKeySet(outer.arg))
+			require.False(t, outer.arg.CanProbeExactKeySet(nil))
 			pruned := false
 			for {
 				r, err := vm.Exec(outer.arg, p)

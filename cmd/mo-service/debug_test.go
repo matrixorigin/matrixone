@@ -17,63 +17,57 @@ package main
 import (
 	"context"
 	"io"
-	"os"
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
-func Test_saveProfile(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	fs, err := fileservice.NewLocalETLFS(defines.ETLFileServiceName, dir)
-	assert.Nil(t, err)
-	defer fs.Close(ctx)
-	globalEtlFS = fs
-	saveCpuProfile(time.Second)
-	saveProfiles()
-}
-
-func Test_saveProfile2(t *testing.T) {
-	ctx := context.Background()
-	fs, err := fileservice.NewMemoryFS("memory", fileservice.DisabledCacheConfig, nil)
-	assert.NoError(t, err)
-	defer fs.Close(ctx)
-	globalEtlFS = fs
-	saveCpuProfile(time.Second)
-}
-
-func Test_saveProfile3(t *testing.T) {
-	ctx := context.Background()
-	sigs := make(chan os.Signal, 1)
-	close(sigs)
-	*profileInterval = time.Second * 10
-	dir := t.TempDir()
-	fs, err := fileservice.NewLocalETLFS(defines.ETLFileServiceName, dir)
-	assert.Nil(t, err)
-	defer fs.Close(ctx)
-	globalEtlFS = fs
-	saveProfilesLoop(sigs)
-}
-
-func Test_saveProfile4(t *testing.T) {
-	saveProfileWithType("cpu", func(writer io.Writer) error {
-		return context.DeadlineExceeded
-	})
-}
-
-func Test_saveMallocProfile5(t *testing.T) {
+func setProfileFS(t *testing.T, fs fileservice.FileService) {
+	t.Helper()
 	previous := globalEtlFS
-	fs := testutil.NewFS(t)
 	t.Cleanup(func() {
 		globalEtlFS = previous
 		fs.Close(context.Background())
 	})
 	globalEtlFS = fs
-	saveMallocProfile()
+}
+
+func Test_saveProfile(t *testing.T) {
+	fs, err := fileservice.NewLocalETLFS(defines.ETLFileServiceName, t.TempDir())
+	require.NoError(t, err)
+	setProfileFS(t, fs)
+	saveCpuProfile(t.Context(), time.Second)
+	saveProfiles(t.Context())
+}
+
+func Test_saveProfile2(t *testing.T) {
+	fs, err := fileservice.NewMemoryFS("memory", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	setProfileFS(t, fs)
+	saveCpuProfile(t.Context(), time.Second)
+}
+
+func Test_saveProfile3(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	saveProfilesLoop(ctx, time.Second)
+}
+
+func Test_saveProfile4(t *testing.T) {
+	setProfileFS(t, testutil.NewFS(t))
+	path := saveProfileWithType(t.Context(), "cpu", func(writer io.Writer) error {
+		return context.DeadlineExceeded
+	})
+	require.Empty(t, path)
+}
+
+func Test_saveMallocProfile5(t *testing.T) {
+	setProfileFS(t, testutil.NewFS(t))
+	require.NotEmpty(t, saveProfileWithType(t.Context(), "malloc", malloc.WriteProfileData))
 }

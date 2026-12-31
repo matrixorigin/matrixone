@@ -89,6 +89,24 @@ func (builder *QueryBuilder) determineWindowPartitionAlgorithmsWithMode(
 	if node.NodeType != planpb.Node_WINDOW || len(node.Children) != 1 {
 		return
 	}
+	if _, bounded := builder.partitionTopNWindowNodes[nodeID]; bounded && builder.qry.StmtType == planpb.Query_UPDATE {
+		// Single-target UPDATE selects a whole source row per target row ID.
+		// Install the bound after costing so it cannot cap the whole UPDATE
+		// at one row. The bounded partition emits winners in batches, which
+		// lets SET expressions such as NEXTVAL allocate a batch at a time.
+		partition := builder.qry.Nodes[node.Children[0]]
+		if partition.NodeType == planpb.Node_PARTITION && len(partition.OrderBy) == 1 && partition.Limit == nil {
+			partition.PartitionByCount = 1
+			partition.Limit = makePlan2Uint64ConstExprWithType(1)
+			// PARTITION and WINDOW remap their keys separately. A constant
+			// order key leaves the choice among duplicate matches unspecified.
+			partition.OrderBy = []*planpb.OrderBySpec{
+				DeepCopyOrderBySpec(partition.OrderBy[0]),
+				{Expr: makePlan2Int64ConstExprWithType(0), Flag: planpb.OrderBySpec_INTERNAL},
+			}
+			return
+		}
+	}
 	if algorithm == windowPartitionAlgorithmSort {
 		forceWindowSortPartition(builder, node)
 		return

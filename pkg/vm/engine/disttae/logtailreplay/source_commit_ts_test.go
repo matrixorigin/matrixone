@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -467,4 +468,45 @@ func TestMaxCommitTSFromZonemapRequiresFS(t *testing.T) {
 func TestMaxCommitTSInAppendableObjectRequiresFS(t *testing.T) {
 	_, err := maxCommitTSInAppendableObject(context.Background(), types.TS{}, nil, objectio.ObjectEntry{}, nil)
 	require.Error(t, err)
+}
+
+// Disk GC deletes the files of dropped objects while the state still has them.
+func TestSourceCommitTSAtTombstoneFileDeletedByGC(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	fs := newSourceCommitTSFS(t)
+	defer fs.Close(ctx)
+
+	for _, appendable := range []bool{true, false} {
+		state := NewPartitionState("", true, 42, false)
+		state.UpdateDuration(types.BuildTS(1, 0), types.MaxTs())
+		object := writeTombstoneObjectWithCommitTS(
+			t, mp, fs, []types.TS{types.BuildTS(150, 0)}, types.Rowid{}, appendable,
+		)
+		object.CreateTime = types.BuildTS(150, 0)
+		require.NoError(t, state.HandleObjectEntry(ctx, fs, object, true))
+		require.NoError(t, fs.Delete(ctx, object.ObjectName().String()))
+
+		// A live object must have its file.
+		snapshot := types.BuildTS(300, 0)
+		_, err := state.SourceCommitTSAt(ctx, snapshot, fs, mp, types.BuildTS(200, 0))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), err)
+
+		object.DeleteTime = types.BuildTS(190, 0)
+		require.NoError(t, state.HandleObjectEntry(ctx, fs, object, true))
+		for _, c := range []struct{ mustExceed, want types.TS }{
+			{types.BuildTS(200, 0), types.TS{}},
+			{object.DeleteTime, types.TS{}},
+			{types.BuildTS(100, 0), object.DeleteTime},
+			{types.TS{}, object.DeleteTime},
+		} {
+			info, err := state.SourceCommitTSAt(ctx, snapshot, fs, mp, c.mustExceed)
+			require.NoError(t, err)
+			require.Equal(t, c.want, info.Tombstone)
+		}
+		// It was still live at an older snapshot.
+		_, err = state.SourceCommitTSAt(ctx, types.BuildTS(180, 0), fs, mp, types.TS{})
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), err)
+	}
 }

@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -70,8 +71,12 @@ func newShuffleForTest(seed int64) *rand.Rand {
 // engine packer pool for canonical key encoding.
 func newIssue26796Txn(t testing.TB) (*Transaction, *fileservice.Pool[*types.Packer]) {
 	t.Helper()
-	txn, pool := newIssue26796TxnWithTable(t, issue26796Table, issue26796TblID, issue26796TableDef())
-	return txn, pool
+	return newIssue26796TxnAt(t, timestamp.Timestamp{})
+}
+
+func newIssue26796TxnAt(t testing.TB, snapshot timestamp.Timestamp) (*Transaction, *fileservice.Pool[*types.Packer]) {
+	t.Helper()
+	return newIssue26796TxnWithTable(t, issue26796Table, issue26796TblID, issue26796TableDef(), snapshot)
 }
 
 // newIssue26796TxnWithTable registers one table under the given id and
@@ -82,7 +87,26 @@ func newIssue26796TxnWithTable(
 	tableName string,
 	tableID uint64,
 	tableDef *pbplan.TableDef,
+	snapshot timestamp.Timestamp,
 ) (*Transaction, *fileservice.Pool[*types.Packer]) {
+	t.Helper()
+	return newIssue26796TxnWithTablesAt(t, snapshot, issue26796TableSpec{id: tableID, name: tableName, def: tableDef})
+}
+
+// issue26796TableSpec names one fixture table registered as created in the
+// transaction.
+type issue26796TableSpec struct {
+	id   uint64
+	name string
+	def  *pbplan.TableDef
+}
+
+func newIssue26796TxnWithTables(t testing.TB, specs ...issue26796TableSpec) (*Transaction, *fileservice.Pool[*types.Packer]) {
+	t.Helper()
+	return newIssue26796TxnWithTablesAt(t, timestamp.Timestamp{}, specs...)
+}
+
+func newIssue26796TxnWithTablesAt(t testing.TB, snapshot timestamp.Timestamp, specs ...issue26796TableSpec) (*Transaction, *fileservice.Pool[*types.Packer]) {
 	t.Helper()
 	packerPool := fileservice.NewPool(
 		4,
@@ -100,7 +124,15 @@ func newIssue26796TxnWithTable(
 		batchSelectList: make(map[*batch.Batch][]int64),
 	}
 	op := newTxnOperatorForTestWithWorkspace(t, txn)
+	op.EXPECT().SnapshotTS().Return(snapshot).AnyTimes()
 	txn.op = op
+	t.Cleanup(func() {
+		// Merges and ALTER can move or retire entries before teardown.
+		for i := range txn.writes {
+			txn.releaseWorkspaceEntryBatchLocked(i)
+		}
+		require.Zero(t, proc.Mp().CurrNB())
+	})
 
 	db := &txnDatabase{
 		op:           op,
@@ -108,17 +140,22 @@ func newIssue26796TxnWithTable(
 		databaseName: issue26796DB,
 	}
 	txn.databaseOps.addCreateDatabase(genDatabaseKey(1, issue26796DB), 0, db)
-	txn.tableOps.addCreateTable(
-		genTableKey(1, tableName, issue26796DBID, issue26796DB),
-		0,
-		&txnTable{
-			accountId: 1,
-			tableId:   tableID,
-			tableName: tableName,
-			db:        db,
-			tableDef:  tableDef,
-		},
-	)
+	for _, spec := range specs {
+		if spec.def == nil {
+			spec.def = issue26796TableDef()
+		}
+		txn.tableOps.addCreateTable(
+			genTableKey(1, spec.name, issue26796DBID, issue26796DB),
+			0,
+			&txnTable{
+				accountId: 1,
+				tableId:   spec.id,
+				tableName: spec.name,
+				db:        db,
+				tableDef:  spec.def,
+			},
+		)
+	}
 	return txn, packerPool
 }
 
@@ -127,37 +164,25 @@ func newIssue26796TxnWithTable(
 // per statement.
 func issue26796InsertOne(t *testing.T, txn *Transaction, pk, value int64) {
 	t.Helper()
-	bat := batch.NewWithSize(2)
-	batAttrs := []string{issue26796PKName, "value"}
-	bat.SetVector(0, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
-	bat.SetVector(1, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
-	require.NoError(t, vector.AppendFixed(bat.GetVector(0), pk, false, txn.proc.Mp()))
-	require.NoError(t, vector.AppendFixed(bat.GetVector(1), value, false, txn.proc.Mp()))
-	bat.SetRowCount(1)
-	_, err := txn.WriteBatch(
-		INSERT, "", 1, issue26796DBID, issue26796TblID,
-		issue26796DB, issue26796Table, bat, batAttrs, DNStore{},
-	)
-	require.NoError(t, err)
+	issue26796WriteRows(t, txn, issue26796TblID, issue26796Table, []int64{pk}, []int64{value})
 }
 
-// issue26796InsertBatch appends one multi-row insert entry with the given
-// primary keys; values mirror the primary keys.
 func issue26796InsertBatch(t *testing.T, txn *Transaction, pks ...int64) {
 	t.Helper()
-	bat := batch.NewWithSize(2)
-	batAttrs := []string{issue26796PKName, "value"}
-	bat.SetVector(0, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
-	bat.SetVector(1, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
-	for _, pk := range pks {
-		require.NoError(t, vector.AppendFixed(bat.GetVector(0), pk, false, txn.proc.Mp()))
-		require.NoError(t, vector.AppendFixed(bat.GetVector(1), pk, false, txn.proc.Mp()))
-	}
-	bat.SetRowCount(len(pks))
-	_, err := txn.WriteBatch(
-		INSERT, "", 1, issue26796DBID, issue26796TblID,
-		issue26796DB, issue26796Table, bat, batAttrs, DNStore{},
-	)
+	issue26796InsertBatchInto(t, txn, issue26796TblID, issue26796Table, pks...)
+}
+
+func issue26796InsertBatchInto(t *testing.T, txn *Transaction, id uint64, name string, pks ...int64) {
+	t.Helper()
+	issue26796WriteRows(t, txn, id, name, pks, pks)
+}
+
+func issue26796WriteRows(t *testing.T, txn *Transaction, id uint64, name string, keys, values []int64) {
+	t.Helper()
+	attrs := []string{issue26796PKName, "value"}
+	bat := newInt64BatchForTest(t, txn.proc, attrs, keys, values)
+	defer bat.Clean(txn.proc.Mp())
+	_, err := txn.WriteBatch(INSERT, "", 1, issue26796DBID, id, issue26796DB, name, bat, attrs, DNStore{})
 	require.NoError(t, err)
 }
 
@@ -265,12 +290,42 @@ func issue26796PointRead(
 	return issue26796PointReadTable(t, txn, filter, issue26796DBID, issue26796TblID, issue26796Table)
 }
 
+func TestWorkspacePendingDeleteVisibility(t *testing.T) {
+	txn, pool := newIssue26796Txn(t)
+	issue26796InsertBatch(t, txn, 10, 20, 30)
+	bat := txn.writes[0].bat
+	read := func(base readutil.BasePKFilter) []int64 {
+		values, _ := issue26796PointRead(t, txn, issue26796Filter(t, pool, base))
+		return values
+	}
+	point := func(key int64) []int64 {
+		return read(readutil.BasePKFilter{Valid: true, Op: function.EQUAL, Oid: types.T_int64, LB: types.EncodeFixed(key)})
+	}
+	scan := func() []int64 { return read(readutil.BasePKFilter{}) }
+
+	// Warm the point index before a nested write deletes one row.
+	require.Equal(t, []int64{20}, point(20))
+	txn.addBatchSelectionsLocked(bat, []int64{1})
+	require.Empty(t, point(20))
+	require.Equal(t, []int64{30}, point(30))
+	require.Equal(t, []int64{10, 30}, scan())
+
+	txn.addBatchSelectionsLocked(bat, []int64{2, 0})
+	require.Empty(t, point(10))
+	require.Empty(t, scan())
+
+	// Discarding pending marks restores both views of the original batch.
+	delete(txn.batchSelectList, bat)
+	require.Equal(t, []int64{20}, point(20))
+	require.Equal(t, []int64{10, 20, 30}, scan())
+}
+
 // One SQL point can have two physical keys. A warm probe must collect both
 // offsets without re-encoding the batch or treating an ordinary range as points.
 func TestWorkspaceSignedZeroPointRead(t *testing.T) {
 	def := issue26796TableDef()
 	def.Cols[0].Typ.Id = int32(types.T_float64)
-	txn, pool := newIssue26796TxnWithTable(t, issue26796Table, issue26796TblID, def)
+	txn, pool := newIssue26796TxnWithTable(t, issue26796Table, issue26796TblID, def, timestamp.Timestamp{})
 	mp := txn.proc.Mp()
 	bat := batch.NewWithSize(2)
 	bat.SetVector(0, vector.NewVec(types.T_float64.ToType(), mp))
@@ -283,7 +338,6 @@ func TestWorkspaceSignedZeroPointRead(t *testing.T) {
 	_, err := txn.WriteBatch(INSERT, "", 1, issue26796DBID, issue26796TblID,
 		issue26796DB, issue26796Table, bat, []string{issue26796PKName, "value"}, DNStore{})
 	require.NoError(t, err)
-	defer txn.releaseWorkspaceEntryBatchLocked(0)
 
 	read := func(op int, lo, hi float64, want []int64) issue26796Counters {
 		t.Helper()

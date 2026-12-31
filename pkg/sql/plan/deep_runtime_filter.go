@@ -38,9 +38,13 @@ func newDeepRuntimeFilterTree(query *planpb.Query, root int32) *deepRuntimeFilte
 	return newSelectRuntimeFilterTree(query, root, deepRuntimeFilterTreeNode)
 }
 
+func supportsSelectRuntimeFilterTree(query *planpb.Query) bool {
+	return query != nil && query.StmtType == planpb.Query_SELECT &&
+		query.Correlation == nil && len(query.Params) == 0 && len(query.BackgroundQueries) == 0
+}
+
 func newSelectRuntimeFilterTree(query *planpb.Query, root int32, allowed func(*planpb.Node) bool) *deepRuntimeFilterTree {
-	if query == nil || query.StmtType != planpb.Query_SELECT ||
-		query.Correlation != nil || len(query.Params) != 0 || len(query.BackgroundQueries) != 0 {
+	if !supportsSelectRuntimeFilterTree(query) {
 		return nil
 	}
 	return newRuntimeFilterTree(query, runtimeFilterTreeRoot(query, root), allowed)

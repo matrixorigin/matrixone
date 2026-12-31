@@ -95,10 +95,16 @@ func TestDispatchRemoteSendsReuseOperatorBuffer(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	var first, second []int64
 	d := newRemoteDispatch(recordingReceiver(t, ctrl, nil, &first), recordingReceiver(t, ctrl, nil, &second))
+	d.OpAnalyzer = process.NewAnalyzer(0, false, false, "dispatch")
+	var encodedBytes, sentBytes int64
 
 	for i := int64(0); i < 4; i++ {
 		bat := newSendTestBatch(t, proc, i*100)
-		_, err := sendToAllRemoteFunc(bat, d, proc)
+		encoded, err := bat.MarshalBinary()
+		require.NoError(t, err)
+		encodedBytes += int64(len(encoded))
+		sentBytes += 2 * int64(len(encoded))
+		_, err = sendToAllRemoteFunc(bat, d, proc)
 		require.NoError(t, err)
 		bat.Clean(proc.Mp())
 		if i == 0 {
@@ -111,13 +117,24 @@ func TestDispatchRemoteSendsReuseOperatorBuffer(t *testing.T) {
 
 	// SendToAny marshals into the same buffer.
 	bat := newSendTestBatch(t, proc, 900)
-	_, err := sendToAnyRemoteFunc(bat, d, proc)
+	encoded, err := bat.MarshalBinary()
+	require.NoError(t, err)
+	encodedBytes += int64(len(encoded))
+	sentBytes += int64(len(encoded))
+	_, err = sendToAnyRemoteFunc(bat, d, proc)
 	require.NoError(t, err)
 	bat.Clean(proc.Mp())
 	require.Equal(t, int64(1), mp.Stats().NumAlloc.Load())
 
 	// The operator keeps the buffer past an execution's Reset.
 	d.Reset(proc, false, nil)
+	stats := d.OpAnalyzer.GetOpStats().ExtraStats
+	require.Equal(t, encodedBytes, stats["ExchangeSerializedBytes"])
+	require.Equal(t, sentBytes, stats["ExchangeRemotePayloadBytes"])
+	require.EqualValues(t, 9, stats["ExchangeRemoteMessages"])
+	require.EqualValues(t, 9, stats["ExchangeRemoteBatches"])
+	require.Positive(t, stats["ExchangeSerializeNanos"])
+	require.Positive(t, stats["ExchangeRemoteWriteNanos"])
 	require.NotZero(t, mp.CurrNB())
 	d.Free(proc, false, nil)
 	require.Zero(t, mp.CurrNB(), "Free frees it")
@@ -125,6 +142,7 @@ func TestDispatchRemoteSendsReuseOperatorBuffer(t *testing.T) {
 
 	// A later execution allocates again; Release frees it.
 	d.ctr = newRemoteDispatch(recordingReceiver(t, ctrl, nil, &first)).ctr
+	require.Zero(t, d.ctr.observation.remote.bytes)
 	bat = newSendTestBatch(t, proc, 5)
 	_, err = sendToAllRemoteFunc(bat, d, proc)
 	require.NoError(t, err)

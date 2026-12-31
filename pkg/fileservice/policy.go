@@ -49,6 +49,10 @@ const (
 	// fetch a bounded column-relative tile within IOEntry.PrefetchBounds. It has no
 	// effect without ColumnPrefetch or when ExactRead is set.
 	BoundedColumnPrefetch
+	// SplitExpensiveRanges allows a wide, uncached block read to trade extra
+	// range requests for fewer bytes. Unlike ExactRead it keeps dense reads
+	// and small gaps in a single request.
+	SplitExpensiveRanges
 )
 
 const (

@@ -109,6 +109,39 @@ func TestPreInsertNormal(t *testing.T) {
 	require.Equal(t, int64(0), proc.GetMPool().CurrNB())
 }
 
+func TestPreInsertConstructColBufAlignsAttrsAcrossHiddenColumn(t *testing.T) {
+	proc := testutil.NewProc(t)
+	defer proc.Free()
+	mp := proc.Mp()
+
+	bat := batch.NewWithSize(2)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], int64(2), false, mp))
+	bat.SetRowCount(1)
+	defer bat.Clean(mp)
+
+	// Hidden column at Cols[1] separates Attrs[0]="a" from Attrs[1]="C" (AutoIncr=true).
+	op := &PreInsert{
+		ctr: container{
+			canFreeVecIdx: make(map[int]bool),
+		},
+		TableDef: &plan.TableDef{
+			Cols: []*plan.ColDef{
+				{Name: "a", OriginName: "a", Typ: i64typ},
+				{Name: catalog.CPrimaryKeyColName, Hidden: true, Typ: varchartyp},
+				{Name: "c", OriginName: "C", Typ: i32typ},
+			},
+		},
+		Attrs: []string{"a", "C"},
+	}
+	require.NoError(t, op.constructColBuf(proc, bat, true))
+	defer op.Free(proc, false, nil)
+	require.False(t, op.ctr.canFreeVecIdx[0])
+	require.True(t, op.ctr.canFreeVecIdx[1], "AutoIncr flag must resolve by attr name across hidden column")
+}
+
 func TestTargetSelectedRows(t *testing.T) {
 	proc := testutil.NewProc(t)
 	bat := batch.NewWithSize(3)

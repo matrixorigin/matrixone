@@ -44,7 +44,6 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -93,7 +92,6 @@ func newR32MaterializingFixture(
 	txn.tableOps.addCreateTable(genTableKey(1, "r32tbl", 7, "db"), 0, tbl)
 	op, ok := txn.op.(*mock_frontend.MockTxnOperator)
 	require.True(t, ok, "fixture must expose the mock operator")
-	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 	// The ACTUAL exported reader constructor (round-33 finding 1's
 	// regression drives it) asks the snapshot-op question when it picks
 	// the reader's write boundary.

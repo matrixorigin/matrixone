@@ -43,6 +43,9 @@ const defaultFulltext2PostingCapacity int64 = 8_000_000
 // (per the index parser), and turns into tag=1 CdcTail frames. Binary (typed pk)
 // because a fulltext2 pk is `any` (int64 OR varchar).
 type Fulltext2SqlWriter struct {
+	// MERGE locks hidden tables in TableDef.Indexes order.
+	metadataFirst bool
+
 	cfg       fulltext2.TableConfig // DbName + ftv2_index (storage) + ftv2_meta (metadata) + parser
 	pkType    int32                 // types.T of the source primary key
 	pkPos     int32                 // pk column index in the extracted row
@@ -174,12 +177,14 @@ func NewFulltext2SqlWriter(algo string, jobID JobID, info *ConsumerInfo, tablede
 	idxdef := indexdef[0]
 
 	var storage, meta string
+	var metadataFirst bool
 	for _, idx := range indexdef {
 		switch idx.IndexAlgoTableType {
 		case catalog.FullText2Index_TblType_Storage:
 			storage = idx.IndexTableName
 		case catalog.FullText2Index_TblType_Metadata:
 			meta = idx.IndexTableName
+			metadataFirst = storage == ""
 		}
 	}
 	if storage == "" || meta == "" {
@@ -251,6 +256,7 @@ func NewFulltext2SqlWriter(algo string, jobID JobID, info *ConsumerInfo, tablede
 	cdc := fulltext2.NewCdc(int32(pkTyp.Id))
 	cdc.IncludeTypes = includeTypes
 	return &Fulltext2SqlWriter{
+		metadataFirst: metadataFirst,
 		cfg: fulltext2.TableConfig{
 			DbName: info.DBName, IndexTable: storage, MetadataTable: meta,
 			Parser:       flat["parser"],

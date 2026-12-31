@@ -112,6 +112,31 @@ func int64ChunkVV(op int32, x, y, dst []int64) uint64 {
 	return 1
 }
 
+// DecimalInt64MulDictChunk multiplies x by the coefficients indexed by
+// codes. As in DecimalInt64Chunk, a nonzero result requires replay in the
+// declared types. The read-only table must be separate from dst.
+func DecimalInt64MulDictChunk(x []int64, table *[256]int64, codes []uint8, dst []int64) uint64 {
+	x, codes = x[:len(dst)], codes[:len(dst)]
+	var bad uint64
+	// Combine four overflow flags per iteration. Keep the stores in
+	// row order, including when dst aliases x.
+	i := 0
+	for ; i <= len(dst)-4; i += 4 {
+		var b0, b1, b2, b3 uint64
+		dst[i], b0 = mulFits(x[i], table[codes[i]])
+		dst[i+1], b1 = mulFits(x[i+1], table[codes[i+1]])
+		dst[i+2], b2 = mulFits(x[i+2], table[codes[i+2]])
+		dst[i+3], b3 = mulFits(x[i+3], table[codes[i+3]])
+		bad |= b0 | b1 | b2 | b3
+	}
+	for ; i < len(dst); i++ {
+		t, b := mulFits(x[i], table[codes[i]])
+		bad |= b
+		dst[i] = t
+	}
+	return bad
+}
+
 func int64ChunkVC(op int32, x []int64, b int64, dst []int64) uint64 {
 	x = x[:len(dst)]
 	var bad uint64

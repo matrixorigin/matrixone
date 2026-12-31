@@ -386,6 +386,89 @@ func TestLocalDomainFitsFilterToObservedKeys(t *testing.T) {
 	}
 }
 
+// The same 48K keys fit in 64 KiB. An extra size class cuts false
+// positives when these keys cover little of the probe domain.
+func TestLocalDomainSelectiveFilterFit(t *testing.T) {
+	const rows = 6 * LocalDomainBatchRows
+	const estimate = 250_000
+	const limit = 128 << 10
+	for _, tc := range []struct {
+		name             string
+		count, estimated int
+		ndv, maxPass     float64
+		bitmap           bool
+		want             uint64
+	}{
+		{name: "selective", count: rows, estimated: estimate, ndv: rows*200 + 1, want: limit},
+		// 0.5% actual keys plus the observed false positives fit below
+		// 0.6%. Using the padded count for admission would exceed it.
+		{name: "actual keys determine admission", count: rows, estimated: estimate, ndv: rows*200 + 1, maxPass: 0.006, want: limit},
+		{name: "at density cutoff", count: rows, estimated: estimate, ndv: rows * 200, want: limit / 2},
+		{name: "no spare capacity", count: rows, estimated: rows, ndv: 20e6, want: limit / 2},
+		{name: "bitmap trial", count: rows, estimated: estimate, ndv: 20e6, bitmap: true, want: limit / 2},
+		{name: "already enough bits", count: 5 * LocalDomainBatchRows, estimated: estimate, ndv: 20e6, want: limit / 2},
+		{name: "at size cutoff", count: 1 << 16, estimated: estimate, ndv: 20e6, want: limit},
+		{name: "larger filter keeps normal sizing", count: 2 * rows, estimated: estimate, ndv: 20e6, want: limit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc, g := localDomainTestProcess(t, 16<<20)
+			d, peak := NewLocalDomain(types.T_int64, int64(tc.estimated), 1, 1, tc.ndv)
+			require.NotNil(t, d)
+			t.Cleanup(d.Close)
+			if tc.maxPass > 0 {
+				d.SetMaxPass(tc.maxPass)
+			}
+			if tc.bitmap {
+				d.PlanBitmap()
+			}
+			source, err := d.Begin(proc, 0, 1)
+			require.NoError(t, err)
+			storage := d.bloom.Storage()
+			// Build on even keys. Probe the adjacent absent odd keys too.
+			keys := func(start, parity int) *vector.Vector {
+				values := make([]int64, LocalDomainBatchRows)
+				for i := range values {
+					values[i] = int64(2*(i+start) + parity)
+				}
+				v := testutil.MakeInt64Vector(values, nil, proc.Mp())
+				t.Cleanup(func() { v.Free(proc.Mp()) })
+				return v
+			}
+			added := make([]*vector.Vector, 0, tc.count/LocalDomainBatchRows)
+			for offset := 0; offset < tc.count; offset += LocalDomainBatchRows {
+				v := keys(offset, 0)
+				require.NoError(t, source.AddVector(proc.Ctx, v, v.Length()))
+				added = append(added, v)
+			}
+			source.Complete(false)
+			bloom, empty, err := d.Wait(proc.Ctx)
+			require.NoError(t, err)
+			require.False(t, empty)
+			require.NotNil(t, bloom)
+			require.Equal(t, tc.want, bloom.Bytes())
+			require.Same(t, &storage[0], &bloom.Storage()[0])
+			require.Equal(t, int64(tc.count), d.Snapshot().ObservedRows)
+			require.Equal(t, peak, g.Snapshot().Used)
+			mask := make([]uint8, LocalDomainBatchRows)
+			falsePositives := 0
+			for i, v := range added {
+				require.True(t, bloom.TestFixedVectorInto(v, mask))
+				require.NotContains(t, mask, uint8(0))
+				require.True(t, bloom.TestFixedVectorInto(keys(i*LocalDomainBatchRows, 1), mask))
+				for _, hit := range mask {
+					falsePositives += int(hit)
+				}
+			}
+			if tc.count == rows && tc.want == limit {
+				require.Less(t, falsePositives, rows/1000)
+				require.Less(t, bloom.FalsePositiveRate(), 0.001)
+			}
+			d.Close()
+			require.Zero(t, g.Snapshot().Used)
+		})
+	}
+}
+
 func TestLocalDomainUnprofitableSourcePassesEarly(t *testing.T) {
 	proc, _ := localDomainTestProcess(t, 16<<20)
 	d, _ := NewLocalDomain(types.T_int64, 20, 2, 2, 100)

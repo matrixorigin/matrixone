@@ -163,6 +163,7 @@ func TestLocalDomainBitmapReplacesBloom(t *testing.T) {
 			t.Cleanup(func() { vec.Free(b.mp) })
 			p, late := b.NewProbe(b.bloom), (*LocalDomainProbe)(nil)
 			mask := make([]uint8, vec.Length())
+			require.False(t, p.TestSelected(vec, []int64{1}, mask), "trial")
 			for range localDomainDecideBatches + 1 {
 				require.True(t, b.check(t, p, vec, mask))
 			}
@@ -172,6 +173,7 @@ func TestLocalDomainBitmapReplacesBloom(t *testing.T) {
 			require.Equal(t, LocalDomainFillDone, s.Reason)
 			require.Positive(t, s.Rows)
 			require.Positive(t, s.Bytes)
+			require.False(t, p.TestSelected(vec, []int64{1}, mask), "bitmap owns the bloom storage")
 			require.LessOrEqual(t, s.Bytes, int64(len(b.bloom.Storage())))
 			b.free() // the bitmap needs the tables no more
 			late = b.NewProbe(b.bloom)
@@ -358,6 +360,9 @@ func TestLocalDomainWaitForFill(t *testing.T) {
 	cancel()
 	idle := &idleRecorder{}
 	mask := make([]uint8, 8192)
+	if canceled.TestSelected(vec, []int64{1}, mask) {
+		t.Error("read keys from the bloom filter during a fill")
+	}
 	require.Equal(t, LocalDomainStopped, canceled.Test(ctx, vec, mask, 8192, idle))
 	require.Equal(t, 1, idle.waits)
 	tested := make(chan bool)
@@ -801,4 +806,79 @@ func BenchmarkLocalDomainFiltersInTurn(b *testing.B) {
 // the mask and the row list: table_scan checks its own part.
 func TestLocalDomainProbeSize(t *testing.T) {
 	require.EqualValues(t, 64, reflect.TypeFor[LocalDomainProbe]().Size())
+}
+
+func TestLocalDomainPreferSelected(t *testing.T) {
+	const n = 1027 // both limits round down
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	for _, tc := range []struct {
+		name              string
+		bytes, run, limit int
+	}{
+		{"small", 1 << 20, 1, n / 4},
+		{"large", 2 << 20, 1, n / 3},
+		{"hot", 8 << 20, 1, n / 3},
+		{"pairs", 2 << 20, 2, n / 4},
+		{"long runs", 8 << 20, 16, n / 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bloom, ok := bloomfilter.NewBlockedFilter(int64(tc.bytes / 2))
+			require.True(t, ok)
+			defer bloom.Free()
+			require.EqualValues(t, tc.bytes, bloom.Bytes())
+			probe := &LocalDomainProbe{bloom: bloom, bloomForGood: true}
+			input := make([]int32, n)
+			for i := range input {
+				input[i] = int32(i / tc.run)
+				if tc.name == "hot" {
+					input[i] %= 128
+				}
+			}
+			keys := testutil.MakeInt32Vector(input, nil, mp)
+			defer keys.Free(mp)
+			require.True(t, probe.PreferSelected(keys, tc.limit))
+			require.False(t, probe.PreferSelected(keys, tc.limit+1))
+		})
+	}
+}
+
+func TestLocalDomainPreferSelectedBorrowedNulls(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	bloom, ok := bloomfilter.NewBlockedFilter(1 << 20)
+	require.True(t, ok)
+	defer bloom.Free()
+	require.EqualValues(t, 2<<20, bloom.Bytes())
+	probe := &LocalDomainProbe{bloom: bloom, bloomForGood: true}
+
+	// A NULL beyond the sample still gives the reader a full read-only bitmap.
+	const n = 8192
+	for _, runs := range []int{512, 513} {
+		t.Run(fmt.Sprint(runs), func(t *testing.T) {
+			input := make([]int64, n)
+			for i := range input {
+				input[i] = int64(i / 2)
+			}
+			if runs == 513 {
+				input[1023]++
+			}
+			src := testutil.MakeInt64Vector(input, []uint64{n - 1}, mp)
+			defer src.Free(mp)
+			data, err := src.MarshalBinary()
+			require.NoError(t, err)
+			var keys vector.Vector
+			require.NoError(t, keys.UnmarshalBinary(data))
+			defer keys.Free(mp)
+			require.True(t, keys.IsReadOnly())
+			require.True(t, keys.IsNull(n-1))
+
+			var selected bool
+			allocs := testing.AllocsPerRun(100, func() {
+				selected = probe.PreferSelected(&keys, n/4+1)
+			})
+			require.Equal(t, runs == 513, selected)
+			require.Zero(t, allocs)
+		})
+	}
 }

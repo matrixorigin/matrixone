@@ -18,6 +18,7 @@ import (
 	"container/heap"
 	"context"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1897,4 +1898,132 @@ func TestManualVacuumFinalRetryAfterBusySlot(t *testing.T) {
 			require.Empty(t, sched.pendingOneShots)
 		})
 	}
+}
+
+func TestLaunchPadCanMerge(t *testing.T) {
+	pad := newLaunchPad(newFakeClock())
+	stats := newTestObjectStats(t, 1, 2, 1, 1, 0, nil, 0)
+	require.False(t, pad.canMerge())
+	pad.leveledObjects[0] = append(pad.leveledObjects[0], stats)
+	require.False(t, pad.canMerge())
+	pad.tombstoneStats = append(pad.tombstoneStats, stats)
+	require.True(t, pad.canMerge())
+	pad.Reset()
+	require.False(t, pad.canMerge())
+	pad.leveledObjects[1] = append(pad.leveledObjects[1], stats, stats)
+	require.True(t, pad.canMerge())
+}
+
+// Tables can be unloaded only after the scheduler checked them, so it must check
+// them also when there is no memory for merges.
+func TestLowMemoryDoesNotStopChecks(t *testing.T) {
+	clock := newFakeClock()
+	tables := make([]catalog.MergeTable, 300)
+	entries := make([]*catalog.TableEntry, len(tables))
+	for i := range tables {
+		table := promotionTable(uint64(9100 + i))
+		tables[i], entries[i] = table, table.(catalog.TNMergeTable).TableEntry
+	}
+	sched := NewMergeScheduler(time.Minute, &dummyCatalogSource{initTables: tables}, &dummyExecutor{}, clock)
+	sched.PatchTestRscController(newTestRscController(0))
+	sched.Start()
+	t.Cleanup(sched.Stop)
+	for _, table := range tables {
+		sched.OnTableNeedsCheck(table)
+	}
+	require.Eventually(t, func() bool {
+		return !slices.ContainsFunc(entries, func(entry *catalog.TableEntry) bool { return !entry.MergeIdle() })
+	}, 5*time.Second, time.Millisecond)
+}
+
+type tombstoneItem struct{ *catalog.ObjectEntry }
+
+func (tombstoneItem) ForeachRowid(context.Context, any, func(types.Rowid, bool, int) error) error {
+	return nil
+}
+
+func (tombstoneItem) MakeBufferBatch() (any, func()) { return nil, func() {} }
+
+// openingTable opens other tables when the scheduler checks where it comes from,
+// as an index table does with its parent.
+type openingTable struct {
+	catalog.TNMergeTable
+	open func()
+}
+
+func (t *openingTable) IsFromPublication() bool {
+	t.open()
+	return true
+}
+
+func (t *openingTable) IterTombstoneItem() iter.Seq[catalog.MergeTombstoneItem] {
+	return func(yield func(catalog.MergeTombstoneItem) bool) {
+		yield(tombstoneItem{catalog.MockObjEntryWithTbl(t.TableEntry, 1, true)})
+	}
+}
+
+// The main loop must not wait for itself when it opens a table, and commits must
+// not wait for the main loop.
+func TestRegisterTablesDuringCheck(t *testing.T) {
+	sched := NewMergeScheduler(time.Hour, &dummyCatalogSource{}, &dummyExecutor{}, NewStdClock())
+	const count = 10000 // more than messages fit into the queue
+	tables := make([]catalog.MergeTable, count)
+	for i := range tables {
+		tables[i] = promotionTable(uint64(20000 + i))
+	}
+	opened := make(chan struct{})
+	table := &openingTable{
+		TNMergeTable: promotionTable(9999).(catalog.TNMergeTable),
+		open: sync.OnceFunc(func() {
+			for _, table := range tables {
+				sched.OnCreateTableCommit(table)
+			}
+			close(opened)
+		}),
+	}
+	sched.OnCreateTableCommit(table)
+	sched.OnTableNeedsCheck(table)
+	sched.Start()
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the scheduler waits for itself")
+	}
+	t.Cleanup(sched.Stop)
+	require.False(t, requireQuery(t, sched, tables[count-1]).NotExists)
+
+	// A table that is unloaded before it was registered stays forgotten.
+	sched.Stop()
+	require.Len(t, sched.supps, count+1)
+	sched.pendingUnloads = map[uint64]catalog.MergeTable{table.ID(): table}
+	sched.drainCatalogRequests()
+	require.Len(t, sched.supps, count)
+}
+
+type tableWithObjects struct {
+	catalog.TNMergeTable
+	objects []catalog.MergeDataItem
+}
+
+func (t tableWithObjects) IterDataItem() iter.Seq[catalog.MergeDataItem] {
+	return slices.Values(t.objects)
+}
+
+// A flush writes large objects with level 0. Merges must take them too.
+func TestLargeFlushedObjectsAreMerged(t *testing.T) {
+	const large = options.DefaultMinOsizeQualifiedBytes + 1
+	table := tableWithObjects{TNMergeTable: promotionTable(9998).(catalog.TNMergeTable)}
+	for i := range int32(4) {
+		table.objects = append(table.objects, newSortedTestObjectEntry(t, i, 100+i, large))
+	}
+	table.objects = append(table.objects, newSortedTestObjectEntry(t, 1, 100, 1))
+
+	pad := newLaunchPad(NewStdClock())
+	pad.InitWithTrigger(NewMMsgTaskTrigger(table).WithL0(NewLayerZeroOpts()).WithLn(1, MAX_LV, NewOverlapOptions()), time.Time{})
+	require.Len(t, pad.leveledObjects[0], 1)
+	require.Len(t, pad.leveledObjects[1], 4)
+	tasks, err := GatherOverlapMergeTasks(t.Context(), pad.leveledObjects[1], NewOverlapOptions(), 1)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Len(t, tasks[0].objs, 4)
 }

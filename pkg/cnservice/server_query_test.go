@@ -1916,3 +1916,60 @@ func TestGCMinTimestampReportsProcessGeneration(t *testing.T) {
 	require.NoError(t, decoded.Unmarshal(data))
 	require.Equal(t, &query.MinTimestampResponse{MinTimestamp: ts, CNID: "cn", CNGeneration: 17}, decoded.MinTimestampResponse)
 }
+
+type gcSnapshotSampler struct {
+	client.TxnClient
+	t *testing.T
+}
+
+func (s gcSnapshotSampler) GCSnapshots(end timestamp.Timestamp, limit int) (timestamp.Timestamp, []timestamp.Timestamp, bool) {
+	require.Equal(s.t, query.MaxGCSnapshots, limit)
+	return end.Prev(), []timestamp.Timestamp{end.Prev(), end}, true
+}
+
+func TestGCMinTimestampIncludesBoundedSnapshots(t *testing.T) {
+	end := timestamp.Timestamp{PhysicalTime: 90, LogicalTime: 3}
+	req := &query.Request{CmdMethod: query.CmdMethod_MinTimestamp, GCCheckpointEnd: &end}
+	wire, err := req.Marshal()
+	require.NoError(t, err)
+	var decoded query.Request
+	require.NoError(t, decoded.Unmarshal(wire))
+	require.Equal(t, &end, decoded.GCCheckpointEnd)
+
+	s := &service{
+		cfg: &Config{UUID: "cn"}, viewMetadataAdmissionGeneration: 17,
+		_txnClient: gcSnapshotSampler{t: t}, timestampWaiter: gcTimestampWaiter{latest: end},
+	}
+	var resp query.Response
+	require.NoError(t, s.handleGetMinTimestamp(t.Context(), &decoded, &resp, nil))
+	wire, err = resp.Marshal()
+	require.NoError(t, err)
+	var reply query.Response
+	require.NoError(t, reply.Unmarshal(wire))
+	require.Equal(t, &query.MinTimestampResponse{
+		CNID: "cn", CNGeneration: 17, MinTimestamp: end.Prev(),
+		Snapshots: []timestamp.Timestamp{end.Prev(), end}, SnapshotsComplete: true,
+	}, reply.MinTimestampResponse)
+}
+
+type gcTimestampWaiter struct {
+	client.TimestampWaiter
+	latest timestamp.Timestamp
+}
+
+func (w gcTimestampWaiter) LatestTS() timestamp.Timestamp { return w.latest }
+
+func TestGCMinTimestampChecksLogtailBeforeSampling(t *testing.T) {
+	end := timestamp.Timestamp{PhysicalTime: 93, LogicalTime: 3}
+	req := &query.Request{GCCheckpointEnd: &end}
+	s := &service{cfg: &Config{UUID: "cn"}, _txnClient: gcSnapshotSampler{t: t}}
+	var resp query.Response
+	require.ErrorContains(t, s.handleGetMinTimestamp(t.Context(), req, &resp, nil), "apply checkpoint end")
+	require.False(t, resp.MinTimestampResponse.SnapshotsComplete)
+	s.timestampWaiter = gcTimestampWaiter{latest: end.Prev()}
+	require.ErrorContains(t, s.handleGetMinTimestamp(t.Context(), req, &resp, nil), "apply checkpoint end")
+	require.False(t, resp.MinTimestampResponse.SnapshotsComplete)
+	s.timestampWaiter = gcTimestampWaiter{latest: end}
+	require.NoError(t, s.handleGetMinTimestamp(t.Context(), req, &resp, nil))
+	require.True(t, resp.MinTimestampResponse.SnapshotsComplete)
+}

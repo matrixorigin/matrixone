@@ -769,7 +769,7 @@ func TestGroupAdaptiveSpillChunkChecksReuseTheLastLimit(t *testing.T) {
 	require.True(t, spill, "the rest of a spilled build is flushed at EOF")
 	ctr.currentSpillBkt = nil
 	ctr.releaseMemoryGrowthParticipant()
-	ctr.setSpillMem(16 << 10)
+	ctr.setSpillMem(16<<10, 0)
 	spill, err = ctr.shouldSpillAtBoundary(analyzer, true, true)
 	require.NoError(t, err)
 	require.True(t, spill, "explicit threshold still applies")

@@ -767,7 +767,8 @@ func getFunctionByName(
 		return r, moerr.NewNYIf(ctx, "should implement the function %s", name)
 	}
 
-	check := f.checkArgumentTypesWidening(args, stringDomainModes)
+	checkInputs := mixedBitIntegerOperands(ctx, r.fid, args)
+	check := f.checkArgumentTypesWidening(checkInputs, stringDomainModes)
 	releasedRandomBytes := r.fid == RANDOM_BYTES && V42TableDumpBinding(ctx)
 	if releasedRandomBytes {
 		// v4.2 bound the signed and unsigned overloads with ordinary casts.
@@ -830,7 +831,7 @@ func getFunctionByName(
 		// condition admission - JSON conditions reject, and ENUM/SET display
 		// operands keep their ordinary string-typed handling without the
 		// storage-truth admission.
-		if legacy, ok := legacyConditionalBooleanCheck(r.fid, f.Overloads, args); ok {
+		if legacy, ok := legacyConditionalBooleanCheck(r.fid, f.Overloads, checkInputs); ok {
 			check = legacy
 		}
 	}
@@ -845,6 +846,14 @@ func getFunctionByName(
 		// pre-contract bind result byte-identically: base had no such cast
 		// pair, and the failure below produces the same bind error base gave.
 		check = newCheckResultWithFailure(failedFunctionParametersWrong)
+	}
+	// Historical dump replay must reproduce both the stored identity
+	// and the nullability of the pre-compact TIME binding.
+	if r.fid == CAST && check.idx == int(TextTimeCastOverload) && LegacyTimeDuration(ctx) {
+		check.idx = 0
+	}
+	if r.fid == TIME && check.idx >= 11 && check.idx <= 14 && (LegacyTimeDuration(ctx) || LegacyTemporalNullability(ctx) || LegacyTimeNullability(ctx)) {
+		check.idx -= 6
 	}
 	check = legacyFloatStringCheck(ctx, check, args)
 	switch check.status {
@@ -925,7 +934,7 @@ func GetFunctionByNameWithoutError(name string, args []types.Type) (r FuncGetRes
 		return FuncGetResult{}, false
 	}
 
-	check := f.checkArgumentTypesWidening(args, nil)
+	check := f.checkArgumentTypesWidening(mixedBitIntegerOperands(context.Background(), r.fid, args), nil)
 	switch check.status {
 	case succeedMatched:
 		r.overloadId = int32(check.idx)
@@ -968,6 +977,11 @@ func GetFunctionByNameWithOverload(
 	r, err = GetFunctionByName(ctx, name, args)
 	if err != nil {
 		return r, err
+	}
+	// The binder requests zero for ordinary implicit casts. Keep the
+	// type-selected text-to-TIME ID even on this explicit dispatch path.
+	if r.fid == CAST && overloadID == 0 && r.overloadId == TextTimeCastOverload {
+		return r, nil
 	}
 	f := allSupportedFunctions[r.fid]
 	if overloadID < 0 || int(overloadID) >= len(f.Overloads) {
@@ -1145,7 +1159,7 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 		// their pre-8dd published NOT NULL metadata, and the intermediate
 		// post-8dd era that predates the NULL synthesis change kept TIME
 		// NOT NULL while DATE conversions were already nullable.
-		if oid >= 5 && oid <= 8 && !LegacyTemporalNullability(ctx) && !LegacyTimeNullability(ctx) {
+		if oid >= 11 && oid <= 14 || (oid >= 5 && oid <= 8 && !LegacyTemporalNullability(ctx) && !LegacyTimeNullability(ctx)) {
 			return false
 		}
 	case CAST:

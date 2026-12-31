@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -28,6 +30,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -114,7 +118,7 @@ func TestBuildBloomfilter(t *testing.T) {
 	}
 }
 
-// gcTableExistenceRunner hands buildTableExistenceMap the real catalog while
+// gcTableExistenceRunner hands makeTableExists the real catalog while
 // letting the rest of the checkpoint.Runner surface stay inert. The racing
 // chain under test is entirely real: catalog entries, their MVCC chains, the
 // published iterators and the drop writer path.
@@ -125,8 +129,8 @@ type gcTableExistenceRunner struct {
 
 func (r *gcTableExistenceRunner) GetCatalog() *catalog.Catalog { return r.cat }
 
-// TestBuildTableExistenceMapConcurrentCatalogDrop is the owner
-// regression for the UT race on PR CI job 134540016566: buildTableExistenceMap
+// TestTableExistsConcurrentCatalogDrop is the owner
+// regression for the UT race on PR CI job 134540016566: the GC
 // read each table entry's MVCC chain head / payload / delete TS through
 // GetDeleteAtLocked without the entry lock while DBEntry.DropTableEntryByID
 // (handle DropRelationByID) inserts the delete node under the entry write
@@ -138,7 +142,7 @@ func (r *gcTableExistenceRunner) GetCatalog() *catalog.Catalog { return r.cat }
 // loop exercises the racing window; it is not a claim of a deterministic
 // interleaving, and under -race the pre-fix unlocked read fires on the very
 // chains this test mutates.
-func TestBuildTableExistenceMapConcurrentCatalogDrop(t *testing.T) {
+func TestTableExistsConcurrentCatalogDrop(t *testing.T) {
 	cat := catalog.MockCatalog(nil)
 	t.Cleanup(func() { require.NoError(t, cat.Close()) })
 	txnMgr := txnbase.NewTxnManager(
@@ -200,7 +204,21 @@ func TestBuildTableExistenceMapConcurrentCatalogDrop(t *testing.T) {
 
 	runner := &gcTableExistenceRunner{cat: cat}
 	build := func(t *testing.T) (map[uint64]bool, error) {
-		return buildTableExistenceMap(logtail.NewSnapshotMeta(), runner)
+		exists := makeTableExists(newTableSnapshots(nil), runner)
+		m := make(map[uint64]bool)
+		for _, id := range append(append([]uint64{1 << 40}, liveIDs...), victims...) {
+			ok, err := exists(t.Context(), dbEntry.ID, id)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				m[id] = true
+			}
+		}
+		if ok, err := exists(t.Context(), 1<<40, liveIDs[0]); err != nil || ok || m[1<<40] {
+			return nil, errors.New("unknown table exists")
+		}
+		return m, nil
 	}
 
 	// Warm boundary: before any drop every live and victim table is present.
@@ -309,6 +327,127 @@ func (r *gcObjectReader) Read(_ context.Context, _ []string, _ *plan.Expr, mp *m
 	return false, nil
 }
 
+// Read one row per batch so the coarse scan cannot reorder records from
+// successive checkpoints or assume that aliases occupy the same batch.
+type gcHistoryReader []ObjectEntry
+
+func (r *gcHistoryReader) Close() error { return nil }
+
+func (r *gcHistoryReader) Read(_ context.Context, _ []string, _ *plan.Expr, mp *mpool.MPool, bat *batch.Batch) (bool, error) {
+	if len(*r) == 0 {
+		return true, nil
+	}
+	entry := &(*r)[0]
+	*r = (*r)[1:]
+	if err := addObjectToBatch(bat, entry.stats, entry, mp); err != nil {
+		return false, err
+	}
+	bat.SetRowCount(1)
+	return false, nil
+}
+
+func TestActiveSnapshotsAcrossGCWindows(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-readers", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	stats := func(id byte) *objectio.ObjectStats {
+		key := types.Objectid{id}
+		return objectio.NewObjectStatsWithObjectID(&key, id == 2, false, false)
+	}
+	row := func(id byte, tid uint64, start, end int64) ObjectEntry {
+		return ObjectEntry{stats: stats(id), db: 7, table: tid, createTS: ts(start), dropTS: ts(end)}
+	}
+	// Include an appendable tombstone as collected from an incremental checkpoint.
+	tombstone := writeScanCheckpointOf(t, fs, mp, 0, 15, scanObject{
+		stats: *stats(2), kind: ckputil.ObjectType_Tombstone, create: 10, drop: 12, dropped: true,
+	})
+	reader := logtail.NewCKPReader(tombstone.GetVersion(), tombstone.GetLocation(), mp, fs)
+	require.NoError(t, reader.ReadMeta(ctx))
+	objects := make(map[string]map[uint64]*ObjectEntry)
+	require.NoError(t, collectObjectsFromCheckpointData(ctx, reader, objects))
+	input := gcHistoryReader{
+		row(1, 101, 1, 2), row(1, 102, 19, 20), // only the second alias needs protection
+		row(3, 101, 11, 19),                  // unreferenced between two points
+		row(4, 101, 19, 0),                   // unknown drop in a dropped table
+		row(5, 101, 21, 0),                   // born after both readers
+		row(6, 101, 1, 0), row(6, 101, 1, 2), // known drop, create first
+		row(7, 101, 1, 2), row(7, 101, 1, 0), // known drop, create last
+		row(8, 101, 1, 2), row(8, 101, 1, 3), // conflicting drops
+		row(9, 101, 1, 30), row(9, 102, 35, 40), // both outside the first pass
+	}
+	for _, aliases := range objects {
+		for _, entry := range aliases {
+			input = append(input, *entry)
+		}
+	}
+	run := func(source engine.BaseReader, end int64, points ...types.TS) ([]string, []objectio.ObjectStats) {
+		t.Helper()
+		ckp := writeScanCheckpoint(t, fs, mp, 0, end, *stats(99))
+		until := ckp.GetEnd()
+		tables := newTableSnapshots(nil)
+		tables.SetActiveSnapshots(points)
+		job := NewCheckpointBasedGCJob(
+			&until, ckp.GetLocation(), ckp.GetVersion(), source, tables, nil,
+			&gcTableExistenceRunner{}, nil, MakeGCWindowBuffer(mpool.MB), true, mp, fs,
+			WithGCJobCoarseConfig(64, 0.000001, mpool.MB),
+		)
+		defer job.Close()
+		require.NoError(t, job.Execute(ctx))
+		candidates, retained := job.Result()
+		defer candidates.Free(mp)
+		names := make([]string, candidates.Length())
+		for i := range names {
+			names[i] = string(candidates.GetBytesAt(i))
+		}
+		return names, retained
+	}
+	names := func(ids ...byte) []string {
+		result := make([]string, len(ids))
+		for i, id := range ids {
+			result[i] = stats(id).ObjectName().String()
+		}
+		return result
+	}
+	deleted, retained := run(&input, 30, ts(10), ts(20))
+	require.ElementsMatch(t, names(3, 5, 6, 6, 7, 7), deleted)
+	require.NotEmpty(t, retained)
+	// Reopen the surviving window after both readers exit. In particular,
+	// both rows for each shared file must have survived the first pass.
+	window := NewGCWindow(mp, fs)
+	defer window.Close()
+	window.files = retained
+	window.tsRange.start, window.tsRange.end = ts(1), ts(40)
+	deleted, retained = run(window.MakeFilesReader(ctx, fs), 50)
+	require.ElementsMatch(t, names(1, 1, 2, 4, 8, 8, 9, 9), deleted)
+	require.Empty(t, retained)
+
+	// Alternatively, against checkpoint 40, the second alias of file 9 is
+	// visible at 36 and excluded by the coarse filter (drop == end). Its
+	// surviving row must veto physical deletion by the first alias.
+	ckp := writeScanCheckpoint(t, fs, mp, 0, 40, *stats(99))
+	tables := newTableSnapshots(nil)
+	tables.SetActiveSnapshots([]types.TS{ts(36)})
+	buffer := MakeGCWindowBuffer(mpool.MB)
+	defer buffer.Close(mp)
+	var submitted []string
+	files, _, err := window.ExecuteGlobalCheckpointBasedGC(ctx, ckp, tables, nil,
+		&gcTableExistenceRunner{}, nil, buffer, mpool.MB, 64, 0.000001, mp, fs,
+		func(batch []string) error {
+			submitted = append(submitted, batch...)
+			return nil
+		})
+	require.NoError(t, err)
+	require.ElementsMatch(t, files, submitted)
+	// The open lifetime of 4 and the conflicting drops of 8 are still
+	// protected while there is any reader at or after their creation.
+	require.ElementsMatch(t, names(1, 2), files)
+}
+
 func TestGCSpillCleanupPreservesFilterError(t *testing.T) {
 	ctx := t.Context()
 	fs, err := fileservice.NewMemoryFS("gc-spill", fileservice.DisabledCacheConfig, nil)
@@ -360,7 +499,7 @@ func TestCheckpointGCDiscardsCandidatesOnFinalSyncError(t *testing.T) {
 	faultFS := &scanFaultFS{FileService: fs}
 	job := NewCheckpointBasedGCJob(
 		&ts, ckp.GetLocation(), ckp.GetVersion(), source,
-		logtail.NewPitrInfo(), logtail.NewSnapshotInfo(), nil, logtail.NewSnapshotMeta(),
+		newTableSnapshots(nil), nil,
 		&gcTableExistenceRunner{}, nil, MakeGCWindowBuffer(mpool.MB), true, mp, faultFS,
 		WithGCJobCoarseConfig(64, 0.000001, mpool.MB),
 	)
@@ -376,4 +515,66 @@ func TestCheckpointGCDiscardsCandidatesOnFinalSyncError(t *testing.T) {
 	candidates, retained := job.Result()
 	require.Nil(t, candidates)
 	require.Empty(t, retained)
+}
+
+// newTableSnapshots returns a lookup without live tables, or with an error.
+func newTableSnapshots(err error) *logtail.TableSnapshots {
+	return logtail.NewSnapshotMeta().TableSnapshots(logtail.NewSnapshotInfo(), logtail.NewPitrInfo(),
+		func(context.Context, []uint16, func(*batch.Batch, int) error) error { return err })
+}
+
+type tableIDSource struct {
+	catalog.TableSource
+	ids   *roaring64.Bitmap
+	err   error
+	calls int
+}
+
+func (s *tableIDSource) TableIDs(context.Context) (*roaring64.Bitmap, error) {
+	s.calls++
+	return s.ids, s.err
+}
+
+// Files of a table that is not open must not be deleted, also if it is not
+// known whether the table exists.
+func TestTableExistsIfNotOpen(t *testing.T) {
+	cat := catalog.MockCatalog(nil)
+	defer cat.Close()
+	source := &tableIDSource{ids: roaring64.New()}
+	cat.SetTableSource(source)
+	db, err := cat.CreateDBEntry("db", "", "", nil)
+	require.NoError(t, err)
+	ids := make([]uint64, 0, 3)
+	for i := range 3 {
+		schema := catalog.MockSchema(2, 0)
+		schema.Name = string(rune('a' + i))
+		table, err := db.CreateTableEntry(schema, nil, nil)
+		require.NoError(t, err)
+		ids = append(ids, table.ID)
+	}
+	runner := &gcTableExistenceRunner{cat: cat}
+	unload := func(id uint64) {
+		table, err := db.GetTableEntryByID(id)
+		require.NoError(t, err)
+		require.True(t, db.UnloadTable(table))
+	}
+	unload(ids[1])
+	unload(ids[2])
+	source.ids.Add(ids[1]) // the last one was dropped
+
+	exists := makeTableExists(newTableSnapshots(nil), runner)
+	for i, want := range []bool{true, true, false} {
+		got, err := exists(t.Context(), db.ID, ids[i])
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	require.Equal(t, 1, source.calls)
+
+	source.err = errors.New("cannot read mo_tables")
+	_, err = makeTableExists(newTableSnapshots(nil), runner)(t.Context(), db.ID, ids[1])
+	require.ErrorIs(t, err, source.err)
+
+	failure := errors.New("cannot read the checkpoints")
+	_, err = makeTableExists(newTableSnapshots(failure), runner)(t.Context(), db.ID, ids[0])
+	require.ErrorIs(t, err, failure)
 }

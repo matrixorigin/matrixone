@@ -133,6 +133,25 @@ func (builder *QueryBuilder) removeSimpleProjections(nodeID int32, parentType pl
 	return builder.removeSimpleProjectionsUnder(nodeID, parentType, false, flag, colRefCnt)
 }
 
+func (builder *QueryBuilder) preserveJoinProjection(join *plan.Node, child int) bool {
+	if !nodeNullExtendsChild(join, child) {
+		return false
+	}
+	if join.JoinType != plan.Node_SINGLE {
+		return true
+	}
+
+	// LIMIT 0 can move from the scalar projection to its scan or sort.
+	// Inlining COALESCE (or even a constant) above SINGLE would then
+	// evaluate it on the null-extended row instead of returning NULL.
+	node := builder.qry.Nodes[join.Children[child]]
+	for isTransparentSubqueryRoot(node) {
+		node = builder.qry.Nodes[node.Children[0]]
+	}
+	limit, literal := getLiteralUint64(node.Limit)
+	return literal && limit == 0
+}
+
 // removeSimpleProjectionsUnder is removeSimpleProjections with matchAbove: the parent is a
 // PROJECT whose select list calls fulltext_match, a column pass-through PROJECT with
 // matchAbove, or a SORT with matchAbove under a PROJECT. The PROJECT that calls
@@ -147,9 +166,8 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 
 	switch node.NodeType {
 	case plan.Node_JOIN:
-		leftFlag := flag || node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_OUTER
-		rightFlag := flag || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_OUTER ||
-			node.JoinType == plan.Node_ASOF_LEFT
+		leftFlag := flag || builder.preserveJoinProjection(node, 0)
+		rightFlag := flag || builder.preserveJoinProjection(node, 1)
 
 		newChildID, childProjMap := builder.removeSimpleProjectionsUnder(node.Children[0], plan.Node_JOIN, false, leftFlag, colRefCnt)
 		node.Children[0] = newChildID
@@ -213,8 +231,9 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 
 	default:
 		childParentType := node.NodeType
-		if isSetOperation(parentType) && isSetOperationInputWrapper(node) {
-			// Keep the operand's positional schema boundary through identity wrappers.
+		if needsPositionalProject(parentType) && isSchemaPreservingWrapper(node) {
+			// Remapping an ASSERT's expressions cannot restore the column order
+			// that PRE_INSERT uses for constraints and composite keys.
 			childParentType = parentType
 		}
 		childMatchAbove := node.NodeType == plan.Node_SORT && parentType == plan.Node_PROJECT && matchAbove
@@ -276,6 +295,11 @@ func increaseRefCntForColRefList(cols []plan.ColRef, inc int, colRefCnt map[[2]i
 	}
 }
 
+// These consumers depend on input ordinals even across untagged wrappers.
+func needsPositionalProject(parentType plan.Node_NodeType) bool {
+	return parentType == plan.Node_PRE_INSERT || isSetOperation(parentType)
+}
+
 // FIXME: We should remove PROJECT node for more cases, but keep them now to avoid intricate issues.
 func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, node *plan.Node, matchAbove bool) bool {
 	if builder.isFullTextBooleanScoreProject(node) {
@@ -299,13 +323,7 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 	if parentType == plan.Node_DISTINCT || parentType == plan.Node_UNKNOWN {
 		return false
 	}
-	if parentType == plan.Node_UNION || parentType == plan.Node_UNION_ALL || parentType == plan.Node_VECTOR_QUERY_TOP {
-		return false
-	}
-	if parentType == plan.Node_MINUS || parentType == plan.Node_MINUS_ALL {
-		return false
-	}
-	if parentType == plan.Node_INTERSECT || parentType == plan.Node_INTERSECT_ALL {
+	if needsPositionalProject(parentType) || parentType == plan.Node_VECTOR_QUERY_TOP {
 		return false
 	}
 	if parentType == plan.Node_FUNCTION_SCAN || parentType == plan.Node_EXTERNAL_FUNCTION {
@@ -314,7 +332,7 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 	if parentType == plan.Node_DELETE {
 		return false
 	}
-	if parentType == plan.Node_INSERT || parentType == plan.Node_PRE_INSERT || parentType == plan.Node_PRE_INSERT_UK || parentType == plan.Node_PRE_INSERT_SK {
+	if parentType == plan.Node_INSERT || parentType == plan.Node_PRE_INSERT_UK || parentType == plan.Node_PRE_INSERT_SK {
 		return false
 	}
 	for _, expr := range node.ProjectList {
@@ -760,7 +778,7 @@ func (builder *QueryBuilder) remapWindowClause(
 	return nil
 }
 
-// if join cond is a=b and a=c, we can remove a=c to improve join performance
+// Remove join equalities implied by previously retained equalities.
 func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2]int32]int, colGroup []int) []int {
 	if builder.optimizerHints != nil && builder.optimizerHints.removeRedundantJoinCond != 0 {
 		return colGroup
@@ -795,73 +813,76 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		return colGroup
 	}
 
-	// MARK and ANTI preserve input equalities even when ON is false or
-	// unknown. Only the deductions made in this ON list must stay local.
-	var inputMap map[[2]int32]int
+	// MARK and ANTI can distinguish FALSE from UNKNOWN. For example,
+	// a = b AND b = c does not make a = c redundant when b is NULL.
+	// Deduplicate pairs using input equalities, without merging their
+	// groups or publishing new columns from this ON list.
+	var local map[[2]int32]int
+	var compared map[[2]int]struct{}
 	if node.NodeType == plan.Node_JOIN && (node.JoinType == plan.Node_MARK || node.JoinType == plan.Node_ANTI) {
-		inputMap, parentColGroup = colMap, colGroup
-		colMap, colGroup = make(map[[2]int32]int), nil
+		local = make(map[[2]int32]int)
+		compared = make(map[[2]int]struct{})
 	}
 
-	// Copy only referenced groups, so a chain of MARK joins doesn't copy
-	// every earlier input at each step. Path compression below is local.
-	localRoots := make(map[int]int)
-	groupFor := func(col *plan.ColRef) int {
+	groupFor := func(col *plan.ColRef) (int, bool) {
 		key := [2]int32{col.RelPos, col.ColPos}
 		if id, ok := colMap[key]; ok {
-			return id
+			for id != colGroup[id] {
+				colGroup[id] = colGroup[colGroup[id]]
+				id = colGroup[id]
+			}
+			return id, true
+		}
+		if local != nil {
+			id, ok := local[key]
+			if !ok {
+				id = len(colGroup) + len(local)
+				local[key] = id
+			}
+			return id, false
 		}
 		id := len(colGroup)
-		if root, ok := inputMap[key]; ok {
-			for parentColGroup[root] != root {
-				root = parentColGroup[root]
-			}
-			if local, ok := localRoots[root]; ok {
-				colMap[key] = local
-				return local
-			}
-			localRoots[root] = id
-		}
 		colMap[key] = id
 		colGroup = append(colGroup, id)
-		return id
+		return id, false
 	}
 
-	newOnList := make([]*plan.Expr, 0)
+	newOnList := make([]*plan.Expr, 0, len(node.OnList))
 	for _, expr := range node.OnList {
-		if exprf := expr.GetF(); exprf != nil {
-			if IsEqualFunc(exprf.Func.GetObj()) && !isJSONNumericComparisonArgs(exprf.Args) {
-				leftcol := exprf.Args[0].GetCol()
-				rightcol := exprf.Args[1].GetCol()
-				if leftcol != nil && rightcol != nil {
-					left, right := groupFor(leftcol), groupFor(rightcol)
-					for colGroup[left] != colGroup[colGroup[left]] {
-						colGroup[left] = colGroup[colGroup[left]]
-					}
-					for colGroup[right] != colGroup[colGroup[right]] {
-						colGroup[right] = colGroup[colGroup[right]]
-					}
-					if colGroup[left] == colGroup[right] {
-						continue
-					}
-					newOnList = append(newOnList, expr)
-					colGroup[colGroup[left]] = colGroup[right]
-				} else {
-					newOnList = append(newOnList, expr)
-				}
-			} else {
-				newOnList = append(newOnList, expr)
-			}
-		} else {
+		fn := expr.GetF()
+		if fn == nil || !IsEqualFunc(fn.Func.GetObj()) || isJSONNumericComparisonArgs(fn.Args) {
 			newOnList = append(newOnList, expr)
+			continue
 		}
+		leftCol, rightCol := fn.Args[0].GetCol(), fn.Args[1].GetCol()
+		if leftCol == nil || rightCol == nil {
+			newOnList = append(newOnList, expr)
+			continue
+		}
+		left, leftKnown := groupFor(leftCol)
+		right, rightKnown := groupFor(rightCol)
+		// A new singleton group cannot prove x = x. That predicate
+		// rejects NULL (including null-extended rows) and NaN.
+		if leftKnown && rightKnown && left == right {
+			continue
+		}
+		if compared != nil {
+			pair := [2]int{min(left, right), max(left, right)}
+			if _, duplicate := compared[pair]; duplicate {
+				continue
+			}
+			compared[pair] = struct{}{}
+		} else {
+			colGroup[left] = right
+		}
+		newOnList = append(newOnList, expr)
 	}
 	node.OnList = newOnList
 	if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_INNER {
 		node.OnList = removeImpliedIntegerJoinConditions(node.OnList)
 	}
 
-	if outerJoin || inputMap != nil {
+	if outerJoin {
 		return parentColGroup
 	}
 	return colGroup

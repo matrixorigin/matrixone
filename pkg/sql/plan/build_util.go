@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -223,6 +224,15 @@ func getDeclaredColumnTypeFromAst(
 	replay *persistedDDLReplay,
 ) (plan.Type, error) {
 	astType, isVarchar := column.Type.(*tree.T)
+	if astType != nil && astType.InternalType.Zerofill && !isTableDumpV1IntegerZerofillReplay(ctx) {
+		switch defines.MysqlType(astType.InternalType.Oid) {
+		// MEDIUMINT/INT3 already supports ZEROFILL's unsigned 24-bit
+		// domain. Keep that existing DDL contract.
+		case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT,
+			defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_LONGLONG:
+			return plan.Type{}, moerr.NewNotSupportedf(ctx, "ZEROFILL for integer column '%s'; use UNSIGNED if zero padding is not needed", column.Name.ColNameOrigin())
+		}
+	}
 	isVarchar = isVarchar && strings.EqualFold(astType.InternalType.FamilyString, "varchar")
 	internal := defines.IsInternalExecutor(ctx)
 	parseType := column.Type
@@ -1416,7 +1426,7 @@ func buildDefaultExprWithColumnsForceDomain(
 	// default on replay. Only the original AST can tell the two apart.
 	originString := signedNumericDefaultOrigin(originExpr)
 	if originString == "" {
-		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifierIf(mysql.IdentifierNeedsQuoting))
 		fmtCtx.PrintExpr(originExpr, originExpr, false)
 		originString = fmtCtx.String()
 	}
@@ -1641,7 +1651,7 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 		return nil, err
 	}
 
-	fmtOpts := []tree.FmtCtxOption{tree.WithSingleQuoteString()}
+	fmtOpts := []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifierIf(mysql.IdentifierNeedsQuoting)}
 	if astContainsDefaultFunc(genAttr.Expr) {
 		fmtOpts = append(fmtOpts, tree.WithQuoteIdentifier())
 	}
@@ -1765,12 +1775,43 @@ func isTemporalBigIntAssignmentWrapper(expr *plan.Expr) bool {
 		len(f.Args) == 2 && f.Args[0] != nil && isTemporalBigIntAssignment(f.Args[0].Typ, expr.Typ)
 }
 
+// Compare syntax independently of binding. Quote every identifier so a
+// column named `x-y` cannot match subtraction, even after constant folding.
+func generatedOperandSQL(ctx context.Context, sql string) (string, bool) {
+	stmt, expr, _, err := parseTableDumpExpression(ctx, sql, "")
+	if err != nil {
+		return "", false
+	}
+	defer stmt.Free()
+	return tree.StringWithOpts(unwrapParenExpr(expr), dialect.MYSQL,
+		tree.WithQuoteIdentifier(), tree.WithSingleQuoteString()), true
+}
+
+// generatedReferences resolves each occurrence in traversal order. The parsed
+// SQL comparison owns explicit casts, literals and operators. Rebinding may
+// insert alignment casts or select different overloads without changing references.
+func generatedReferences(expr *plan.Expr, cols []*ColDef) ([]string, bool) {
+	var names []string
+	valid := true
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		if col := node.GetCol(); col != nil {
+			if col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(cols) || cols[col.ColPos] == nil {
+				valid = false
+				return nil
+			}
+			names = append(names, cols[col.ColPos].Name)
+		}
+		return nil
+	})
+	return names, valid
+}
+
 // MODIFY and COPY's internal CREATE can bind the same generated SQL again.
 // Keep the catalog's assignment semantics while using the freshly bound
 // operand, whose column positions or input types may have changed.
-func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, bound *plan.GeneratedCol) error {
+func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, bound *plan.GeneratedCol, src, dst []*ColDef) error {
 	if !isTemporalBigIntAssignmentWrapper(bound.GetExpr()) ||
-		source.GetOriginString() == "" || source.OriginString != bound.OriginString ||
+		source.GetOriginString() == "" ||
 		source.IsStored != bound.IsStored {
 		return nil
 	}
@@ -1779,6 +1820,18 @@ func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, boun
 		len(old.Args) != 2 || old.Args[0] == nil ||
 		!isTemporalBigIntAssignment(old.Args[0].Typ, source.Expr.Typ) {
 		return nil
+	}
+	if source.OriginString != bound.OriginString {
+		before, ok := generatedOperandSQL(ctx, source.OriginString)
+		after, valid := generatedOperandSQL(ctx, bound.OriginString)
+		if !ok || !valid || before != after {
+			return nil
+		}
+		oldRefs, oldOK := generatedReferences(old.Args[0], src)
+		newRefs, newOK := generatedReferences(bound.Expr.GetF().Args[0], dst)
+		if !oldOK || !newOK || len(oldRefs) == 0 || !slices.Equal(oldRefs, newRefs) {
+			return nil
+		}
 	}
 	expr, err := makePlan2CastExpr(ctx, bound.Expr.GetF().Args[0], bound.Expr.Typ)
 	if err != nil {
@@ -3823,127 +3876,6 @@ func genSqlsForCheckFKSelfRefer(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		ret = append(ret, sql)
-	}
-	return ret, nil
-}
-
-// genPreCheckSqlsForReplaceFKSelfRefer generates pre-check SQLs that verify
-// no other row references the PK values being replaced (parent→child safety).
-// These run BEFORE the REPLACE execution to enforce RESTRICT semantics.
-func genPreCheckSqlsForReplaceFKSelfRefer(
-	ctx context.Context,
-	dbName, tblName string,
-	cols []*plan.ColDef,
-	fkeys []*plan.ForeignKeyDef,
-	stmt *tree.Replace,
-) ([]string, error) {
-	if stmt.Rows == nil {
-		return nil, nil
-	}
-	valuesClause, ok := stmt.Rows.Select.(*tree.ValuesClause)
-	if !ok {
-		return nil, nil
-	}
-
-	ret := make([]string, 0, len(fkeys))
-	for _, fkey := range fkeys {
-		if fkey.ForeignTbl != 0 {
-			continue
-		}
-		// Only RESTRICT / NO_ACTION need a parent→child pre-check.
-		// CASCADE / SET_NULL / SET_DEFAULT semantics allow the operation to
-		// proceed and let the cascading action handle the children, so a
-		// pre-check would incorrectly block valid REPLACEs.
-		if fkey.OnDelete != plan.ForeignKeyDef_RESTRICT &&
-			fkey.OnDelete != plan.ForeignKeyDef_NO_ACTION {
-			continue
-		}
-		fkCols, err := colIdsToNames(ctx, fkey.Cols, cols)
-		if err != nil {
-			return nil, err
-		}
-		referCols, err := colIdsToNames(ctx, fkey.ForeignCols, cols)
-		if err != nil {
-			return nil, err
-		}
-		if len(referCols) != 1 || len(fkCols) != 1 {
-			continue
-		}
-
-		// Build column name → position in the Replace column list.
-		// Names are stored lower-cased in ColDef.Name; the user-supplied
-		// AST identifiers may use any casing, so normalize both sides.
-		colNameToPos := make(map[string]int)
-		if len(stmt.Columns) > 0 {
-			for i, col := range stmt.Columns {
-				colNameToPos[strings.ToLower(string(col))] = i
-			}
-		} else {
-			// Implicit column list: same visible-column rule as
-			// getInsertColsFromStmt — skip hidden cols (e.g. composite PK
-			// helper, fake PK, cluster-by composite, Row_ID), since the
-			// user VALUES list never supplies them.
-			pos := 0
-			for _, col := range cols {
-				if col.Hidden {
-					continue
-				}
-				colNameToPos[col.Name] = pos
-				pos++
-			}
-		}
-
-		refPos, ok := colNameToPos[referCols[0]]
-		if !ok {
-			continue
-		}
-
-		// The pre-check SQL embeds referenced PK values directly into a
-		// background statement. That is only semantics-preserving for
-		// static literals (NumVal/StrVal, including NULL via NumVal
-		// P_null). Non-literals such as prepared-statement parameters
-		// (ParamExpr "?"), function calls (rand(), uuid(), now()),
-		// subqueries, arithmetic, etc. would be re-evaluated when the
-		// pre-check runs and may not match the value actually written
-		// by REPLACE — skip pre-check generation in those cases.
-		//
-		// Trade-off: prepared REPLACE on RESTRICT self-ref FK tables and
-		// REPLACE with non-literal PK expressions lose the parent-row
-		// safety check. The full fix needs to defer pre-check generation
-		// to compile time after parameters/expressions are evaluated,
-		// which is a larger change left for follow-up work.
-		isSimpleLiteralExpr := func(expr tree.Expr) bool {
-			switch expr.(type) {
-			case *tree.NumVal, *tree.StrVal:
-				return true
-			default:
-				return false
-			}
-		}
-
-		hasUnsafeRefExpr := false
-		var valStrs []string
-		for _, row := range valuesClause.Rows {
-			if refPos >= len(row) {
-				continue
-			}
-			if !isSimpleLiteralExpr(row[refPos]) {
-				hasUnsafeRefExpr = true
-				break
-			}
-			valStrs = append(valStrs, tree.String(row[refPos], dialect.MYSQL))
-		}
-		if hasUnsafeRefExpr || len(valStrs) == 0 {
-			continue
-		}
-
-		inList := strings.Join(valStrs, ",")
-		tableClause := fmt.Sprintf("`%s`.`%s`", dbName, tblName)
-		sql := fmt.Sprintf(
-			"select count(*) = 0 from %s where `%s` in (%s) and `%s` is not null and `%s` not in (%s)",
-			tableClause, fkCols[0], inList, fkCols[0], referCols[0], inList,
-		)
 		ret = append(ret, sql)
 	}
 	return ret, nil

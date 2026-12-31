@@ -123,6 +123,9 @@ func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Con
 	if function.LegacyTemporalNullability(ctx.GetContext()) {
 		bound = function.WithLegacyTemporalNullability(bound)
 	}
+	if function.LegacyTimeDuration(ctx.GetContext()) {
+		bound = function.WithLegacyTimeDuration(bound)
+	}
 	if function.LegacyTimeNullability(ctx.GetContext()) {
 		bound = function.WithLegacyTimeNullability(bound)
 	}
@@ -1345,7 +1348,7 @@ func isSetOperation(nodeType plan.Node_NodeType) bool {
 }
 
 // These untagged nodes preserve their child's logical output schema before remapping.
-func isSetOperationInputWrapper(node *plan.Node) bool {
+func isSchemaPreservingWrapper(node *plan.Node) bool {
 	if len(node.BindingTags) != 0 || len(node.Children) != 1 {
 		return false
 	}
@@ -1358,7 +1361,7 @@ func isSetOperationInputWrapper(node *plan.Node) bool {
 
 func (builder *QueryBuilder) setOperationInput(nodeID int32) *plan.Node {
 	node := builder.qry.Nodes[nodeID]
-	for isSetOperationInputWrapper(node) {
+	for isSchemaPreservingWrapper(node) {
 		node = builder.qry.Nodes[node.Children[0]]
 	}
 	return node
@@ -3831,7 +3834,14 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		}
 		childProjList := builder.qry.Nodes[node.Children[0]].ProjectList
 		selectorOutputPos := [3]int32{-1, -1, -1}
-		for i, globalRef := range childRemapping.localToGlobal {
+		hasHiddenKey := node.PreInsertCtx.CompPkeyExpr != nil || node.PreInsertCtx.ClusterByExpr != nil
+		oldUpdateTrailingRowID := node.PreInsertCtx.IsOldUpdate && hasHiddenKey && len(childRemapping.localToGlobal) > 0
+		inputLimit := len(childRemapping.localToGlobal)
+		if oldUpdateTrailingRowID {
+			inputLimit--
+		}
+		for i := 0; i < inputLimit; i++ {
+			globalRef := childRemapping.localToGlobal[i]
 			if colRefCnt[globalRef] == 0 {
 				continue
 			}
@@ -3868,6 +3878,14 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			remapping.addColRef(globalRef)
 
 			node.ProjectList = append(node.ProjectList, GetColExpr(node.PreInsertCtx.ClusterByExpr.Typ, -1, 0))
+		}
+		if oldUpdateTrailingRowID {
+			lastIdx := len(childRemapping.localToGlobal) - 1
+			rowIDRef := childRemapping.localToGlobal[lastIdx]
+			if colRefCnt[rowIDRef] > 0 {
+				remapping.addColRef(rowIDRef)
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[lastIdx].Typ, 0, int32(lastIdx), builder.nameByColRef[rowIDRef]))
+			}
 		}
 		if node.PreInsertCtx.TrackAutoIncrementGenerated || node.PreInsertCtx.TrackOdkuResult {
 			markerRef := [2]int32{
@@ -4427,6 +4445,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		// The build side depends on the columns that are read above a join.
 		builder.qry.Steps[i] = rootID
 		builder.determineBuildAndProbeSide(rootID, true)
+		if builder.graphArrival != nil && i == len(builder.qry.Steps)-1 {
+			builder.buildGraphArrival(rootID)
+		}
 		builder.disableMemoryUnsafeRightDedup(rootID)
 
 		// XXX: This will be removed soon, after merging implementation of all hash-join operators
@@ -10492,7 +10513,18 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			return
 		}
 	} else if len(ctx.groups) > 0 || len(ctx.aggregates) > 0 {
-		if nodeID, postTimeWindowHavingList, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter); err != nil {
+		// The frontend passes the executable SELECT owner only to the initial
+		// bind. Nested SELECTs, write sources and persisted definitions remain
+		// on the existing HAVING path.
+		scalarHaving := isRoot && owner != nil && owner == stmt &&
+			!stmt.IsPerform && stmt.Ep == nil && len(stmt.IntoVars) == 0 && !stmt.DeprecatedInto &&
+			effectiveSelectLockInfo == nil && astTimeWindow == nil && astRankOption == nil &&
+			len(ctx.windows) == 0 && !rollupFilter &&
+			!builder.matrixOneNativeMode && builder.zeroScalarPolicy == zeroScalarExecutable &&
+			builder.queryPublication == nil && isBareScalarHavingWithSimpleGroup(expandedSelectClause) &&
+			!defines.IsNoEvaluationViewBinding(builder.GetContext()) &&
+			builder.GetContext().Value(viewSchemaContextKey{}) == nil
+		if nodeID, postTimeWindowHavingList, err = builder.appendAggNodeWithScalarHaving(ctx, nodeID, boundHavingList, rollupFilter, scalarHaving); err != nil {
 			return
 		}
 		if expandedSelectClause != nil && astLimit == nil && astRankOption == nil {
@@ -11112,6 +11144,27 @@ func numericProjectionUsingColumns(
 			name := strings.ToLower(string(col))
 			if !catalog.ContainExternalHidenCol(name) {
 				columns = append(columns, name)
+			}
+		}
+		if len(columns) <= 1 {
+			return columns, true
+		}
+		switch join.JoinType {
+		case "", tree.JOIN_TYPE_INNER, tree.JOIN_TYPE_LEFT, tree.JOIN_TYPE_RIGHT, tree.JOIN_TYPE_CROSS, tree.JOIN_TYPE_STRAIGHT:
+			// RIGHT has already swapped the operands in numericProjectionStarOutputs.
+			pending := make(map[string]bool, len(columns))
+			for _, name := range columns {
+				pending[name] = true
+			}
+			columns = columns[:0]
+			for _, output := range left {
+				if pending[output.name] {
+					columns = append(columns, output.name)
+					delete(pending, output.name)
+				}
+			}
+			if len(pending) != 0 {
+				return nil, false
 			}
 		}
 		return columns, true
@@ -15578,11 +15631,84 @@ func (builder *QueryBuilder) appendSampleNode(
 	return
 }
 
+func isBareScalarHavingWithSimpleGroup(clause *tree.SelectClause) bool {
+	if clause == nil || clause.GroupBy == nil || clause.Having == nil || len(clause.Windows) != 0 {
+		return false
+	}
+	group := clause.GroupBy
+	if group.Apart || group.Cube || group.GroupingSets || group.Rollup ||
+		len(group.GroupByExprsList) != 1 || len(group.GroupByExprsList[0]) == 0 {
+		return false
+	}
+	sub, ok := unwrapParenExpr(clause.Having.Expr).(*tree.Subquery)
+	return ok && !sub.Exists
+}
+
+func groupedScalarHavingZero(ctx context.Context, typ plan.Type) (*plan.Expr, error) {
+	// SET shares the uint64 storage OID. Its enum metadata distinguishes it
+	// from ordinary numerics; never reinterpret a special type's storage.
+	if isEnumOrSetPlanType(&typ) || typ.Enumvalues != "" || typ.EnumCollation != 0 {
+		return nil, nil
+	}
+	zeroType := plan.Type{
+		Id:                typ.Id,
+		Width:             typ.Width,
+		Scale:             typ.Scale,
+		NumericAttributes: typ.NumericAttributes,
+		NotNullable:       true,
+	}
+	lit := &plan.Literal{}
+	// typeswitch:partial only ordinary MySQL integer, floating and decimal domains
+	switch types.T(typ.Id) {
+	case types.T_int8:
+		lit.Value = &plan.Literal_I8Val{}
+	case types.T_int16:
+		lit.Value = &plan.Literal_I16Val{}
+	case types.T_int32:
+		lit.Value = &plan.Literal_I32Val{}
+	case types.T_int64:
+		lit.Value = &plan.Literal_I64Val{}
+	case types.T_uint8:
+		lit.Value = &plan.Literal_U8Val{}
+	case types.T_uint16:
+		lit.Value = &plan.Literal_U16Val{}
+	case types.T_uint32:
+		lit.Value = &plan.Literal_U32Val{}
+	case types.T_uint64:
+		lit.Value = &plan.Literal_U64Val{}
+	case types.T_float32:
+		lit.Value = &plan.Literal_Fval{}
+	case types.T_float64:
+		lit.Value = &plan.Literal_Dval{}
+	case types.T_decimal64:
+		lit.Value = &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{}}
+	case types.T_decimal128:
+		lit.Value = &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{}}
+	case types.T_decimal256:
+		// The plan literal has no Decimal256 carrier. Bind an exact constant
+		// through the decimal text cast, just as for wide decimal literals.
+		return appendCastBeforeExpr(ctx, makePlan2DecimalSourceExpr("0", false), zeroType)
+	default:
+		return nil, nil
+	}
+	return plan.NewLiteralExpr(zeroType, lit), nil
+}
+
 func (builder *QueryBuilder) appendAggNode(
 	ctx *BindContext,
 	nodeID int32,
 	boundHavingList []*plan.Expr,
 	rollupFilter bool,
+) (int32, []*plan.Expr, error) {
+	return builder.appendAggNodeWithScalarHaving(ctx, nodeID, boundHavingList, rollupFilter, false)
+}
+
+func (builder *QueryBuilder) appendAggNodeWithScalarHaving(
+	ctx *BindContext,
+	nodeID int32,
+	boundHavingList []*plan.Expr,
+	rollupFilter bool,
+	scalarHaving bool,
 ) (newNodeID int32, postTimeWindowHavingList []*plan.Expr, err error) {
 	if ctx.bindingRecurQueryBlock() {
 		err = moerr.NewInternalError(builder.GetContext(), "not support aggregate function recursive cte")
@@ -15699,8 +15825,34 @@ func (builder *QueryBuilder) appendAggNode(
 		var expr *plan.Expr
 
 		for _, cond := range preWindowHavingList {
+			sub := cond.GetSub()
+			bareScalar := scalarHaving && len(boundHavingList) == 1 &&
+				sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.Child == nil && sub.RowSize == 1
+			if bareScalar {
+				var zero *plan.Expr
+				zero, err = groupedScalarHavingZero(builder.GetContext(), cond.Typ)
+				if err != nil {
+					return
+				}
+				bareScalar = zero != nil
+			}
 			if nodeID, expr, err = builder.flattenFilterSubqueriesGuarded(nodeID, cond, ctx, len(boundHavingList) > 1); err != nil {
 				return
+			}
+			if bareScalar && expr != nil {
+				// Consume the flattened scalar exactly once. Its existing NULL
+				// result (including no row) and cardinality checks stay intact.
+				var zero *plan.Expr
+				zero, err = groupedScalarHavingZero(builder.GetContext(), expr.Typ)
+				if err != nil {
+					return
+				}
+				if zero != nil {
+					expr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "<>", []*plan.Expr{expr, zero})
+					if err != nil {
+						return
+					}
+				}
 			}
 
 			newFilterList = append(newFilterList, expr)
@@ -15844,30 +15996,7 @@ func (builder *QueryBuilder) appendWindowNode(
 	}
 
 	for i, w := range ctx.windows {
-		e := w.GetW()
-		if len(e.PartitionBy) > 0 {
-			partitionBy := make([]*plan.OrderBySpec, 0, len(e.PartitionBy))
-			for _, p := range e.PartitionBy {
-				partitionBy = append(partitionBy, &plan.OrderBySpec{
-					Expr: p,
-					Flag: plan.OrderBySpec_INTERNAL,
-				})
-			}
-			nodeID = builder.appendNode(&plan.Node{
-				NodeType:    plan.Node_PARTITION,
-				Children:    []int32{nodeID},
-				OrderBy:     partitionBy,
-				BindingTags: []int32{ctx.windowTag},
-			}, ctx)
-		}
-		nodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_WINDOW,
-			Children:    []int32{nodeID},
-			WinSpecList: []*Expr{w},
-			WindowIdx:   int32(i),
-			BindingTags: []int32{ctx.windowTag},
-			SpillMem:    builder.sortSpillMem,
-		}, ctx)
+		nodeID = builder.appendWindowSpec(ctx, nodeID, ctx.windowTag, int32(i), w)
 		builder.userWindowNodes[nodeID] = struct{}{}
 	}
 
@@ -15896,6 +16025,35 @@ func (builder *QueryBuilder) appendWindowNode(
 	}
 	newNodeID = nodeID
 	return
+}
+
+// Partitioned windows consume one group at a time. Keep the partition
+// operator and its window spec together for both SQL and DML windows.
+func (builder *QueryBuilder) appendWindowSpec(ctx *BindContext, nodeID, tag, index int32, w *Expr) int32 {
+	e := w.GetW()
+	if len(e.PartitionBy) > 0 {
+		partitionBy := make([]*plan.OrderBySpec, 0, len(e.PartitionBy))
+		for _, p := range e.PartitionBy {
+			partitionBy = append(partitionBy, &plan.OrderBySpec{
+				Expr: p,
+				Flag: plan.OrderBySpec_INTERNAL,
+			})
+		}
+		nodeID = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_PARTITION,
+			Children:    []int32{nodeID},
+			OrderBy:     partitionBy,
+			BindingTags: []int32{tag},
+		}, ctx)
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_WINDOW,
+		Children:    []int32{nodeID},
+		WinSpecList: []*Expr{w},
+		WindowIdx:   index,
+		BindingTags: []int32{tag},
+		SpillMem:    builder.sortSpillMem,
+	}, ctx)
 }
 
 func splitWindowDependentHavingFilters(boundHavingList []*plan.Expr, windowTag int32) (preWindow []*plan.Expr, postWindow []*plan.Expr) {
@@ -15945,7 +16103,19 @@ func (builder *QueryBuilder) appendProjectionNode(
 	nodeID int32,
 	notCacheable bool,
 ) (newNodeID int32, err error) {
+	update := ctx.joinedUpdate
+	if update != nil {
+		// FROM and WHERE define candidates. A SET subquery can itself add joins.
+		nodeID, err = builder.selectJoinedUpdateRows(ctx, nodeID)
+		if err != nil {
+			return
+		}
+		defer func() { update.current = nil }()
+	}
 	for i, proj := range ctx.projects {
+		if update != nil {
+			update.current = update.assignments[i]
+		}
 		// Restrict Iceberg MERGE clause demand to this projection slot.
 		savedActive := ctx.icebergMergeClauseActive
 		ctx.icebergMergeClauseActive = ctx.icebergMergeClauseSlots != nil && ctx.icebergMergeClauseSlots[i]
@@ -18986,6 +19156,63 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 	return nil
 }
 
+// bindUsing keeps equality predicates and errors in SQL order. Only the
+// merged columns of an unqualified star follow the chosen operand's order.
+func (builder *QueryBuilder) bindUsing(
+	ctx, left, right *BindContext, cond *tree.UsingJoinCond, joinType plan.Node_JoinType, predicates []*plan.Expr,
+) ([]*plan.Expr, error) {
+	for _, col := range cond.Cols {
+		expr, err := ctx.addUsingCol(string(col), joinType, left, right)
+		if err != nil {
+			return nil, err
+		}
+		predicates = append(predicates, expr)
+	}
+
+	using := ctx.bindingTree.using
+	if len(using) < 2 || (joinType != plan.Node_INNER && joinType != plan.Node_LEFT && joinType != plan.Node_RIGHT) {
+		return predicates, nil
+	}
+	// Stored views with unexpanded stars assigned column aliases in USING
+	// list order. Fresh CREATE expands stars before persisting the SQL.
+	binding := builder.compCtx.GetContext()
+	if defines.IsPersistentViewBinding(binding) || binding.Value(restoredUsingOrderKey{}) == true {
+		return predicates, nil
+	}
+	first := left
+	if joinType == plan.Node_RIGHT {
+		first = right
+	}
+	accountID, err := builder.compCtx.GetAccountId()
+	if err != nil {
+		return nil, err
+	}
+	_, names, _, err := first.unfoldStar(builder.GetContext(), "", accountID == catalog.System_Account)
+	if err != nil {
+		return nil, err
+	}
+	pending := make(map[string]NameTuple, len(using))
+	for _, key := range using {
+		pending[key.col] = key
+	}
+	ordered := make([]NameTuple, 0, len(using))
+	for _, name := range names {
+		name = strings.ToLower(name)
+		if key, ok := pending[name]; ok {
+			ordered = append(ordered, key)
+			delete(pending, name)
+		}
+	}
+	// A bound key can be hidden from the operand's star.
+	for _, key := range using {
+		if _, ok := pending[key.col]; ok {
+			ordered = append(ordered, key)
+		}
+	}
+	ctx.bindingTree.using = ordered
+	return predicates, nil
+}
+
 // naturalJoinUsingColumns follows the operands' visible schemas, not their
 // underlying bindings: a nested USING/NATURAL join has already merged and
 // reordered its common columns. RIGHT JOIN treats its preserved operand first.
@@ -19123,12 +19350,9 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 					}
 				}
 			case *tree.UsingJoinCond:
-				for _, col := range cond.Cols {
-					filter, err := ctx.addUsingCol(string(col), joinType, leftCtx, rightCtx)
-					if err != nil {
-						return 0, err
-					}
-					filters = append(filters, filter)
+				filters, err = builder.bindUsing(ctx, leftCtx, rightCtx, cond, joinType, filters)
+				if err != nil {
+					return 0, err
 				}
 			default:
 				if tbl.JoinType == tree.JOIN_TYPE_NATURAL || tbl.JoinType == tree.JOIN_TYPE_NATURAL_LEFT {
@@ -19281,12 +19505,9 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 				node.OnList = append(node.OnList, expr)
 			}
 		} else {
-			for _, col := range cond.Cols {
-				expr, err := ctx.addUsingCol(string(col), joinType, leftCtx, rightCtx)
-				if err != nil {
-					return 0, err
-				}
-				node.OnList = append(node.OnList, expr)
+			node.OnList, err = builder.bindUsing(ctx, leftCtx, rightCtx, cond, joinType, node.OnList)
+			if err != nil {
+				return 0, err
 			}
 		}
 	default:

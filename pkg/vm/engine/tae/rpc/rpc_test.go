@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
@@ -168,6 +169,97 @@ func TestHandleCommitStaleTableGenerationRequestsDefinitionRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Each kind of request finds its table in storage if it is not in the catalog,
+// and leaves no pin.
+func TestRequestsOpenTheirTables(t *testing.T) {
+	ctx := context.Background()
+	h := mockTAEHandle(ctx, t, config.WithLongScanAndCKPOpts(nil))
+	defer h.HandleClose(ctx)
+
+	schema := catalog.MockSchemaAll(3, 1)
+	schema.Name = "opened"
+	rows := testutils.MockSchemaBatch(schema, 20)
+	defer rows.Close()
+	batches := rows.Split(2)
+	create, err := h.db.StartTxn(nil)
+	require.NoError(t, err)
+	created, err := testutil.CreateDatabase2(ctx, create, testutil.DefaultTestDB)
+	require.NoError(t, err)
+	rel, err := testutil.CreateRelation2(ctx, create, created, schema)
+	require.NoError(t, err)
+	require.NoError(t, create.Commit(ctx))
+	table := rel.GetMeta().(*catalog.TableEntry)
+	db := table.GetDB()
+
+	unload := func() {
+		for range 2 {
+			require.NoError(t, h.db.ForceCheckpoint(ctx, h.db.TxnMgr.Now()))
+		}
+		table, err := db.PinTable(table.ID)
+		require.NoError(t, err)
+		table.Unpin()
+		require.True(t, db.UnloadTable(table), "the table is still pinned")
+	}
+	commit := func(entry *api.Entry) error {
+		payload, err := (&api.PrecommitWriteCmd{EntryList: []*api.Entry{entry}}).MarshalBinary()
+		require.NoError(t, err)
+		_, err = h.HandleCommit(ctx, mock1PCTxn(h.db), nil, &txnpb.TxnCommitRequest{Payload: []*txnpb.TxnRequest{{
+			CNRequest: &txnpb.CNOpRequest{OpCode: uint32(api.OpCode_OpPreCommit), Payload: payload},
+		}}})
+		return err
+	}
+
+	insert, err := makePBEntry(INSERT, db.ID, table.ID, testutil.DefaultTestDB, schema.Name, "", batches[0].AsBatch(), schema.Attrs())
+	require.NoError(t, err)
+	unload()
+	require.NoError(t, commit(insert))
+	unload()
+	require.Error(t, commit(insert), "the loaded table does not see its rows")
+
+	unload()
+	txn, err := h.db.StartTxn(nil)
+	require.NoError(t, err)
+	missing := objectio.NewObjectid()
+	require.NoError(t, h.HandleSoftDeleteObject(ctx, txn, &cmd_util.WriteReq{
+		DatabaseId: db.ID, TableID: table.ID, TableName: schema.Name, ObjectID: &missing,
+	}))
+	require.NoError(t, txn.Rollback(ctx))
+
+	unload()
+	to := h.db.TxnMgr.Now().ToTimestamp()
+	var tail api.SyncLogTailResp
+	closeTail, err := h.HandleGetLogTail(ctx, txnpb.TxnMeta{}, &api.SyncLogTailReq{
+		CnHave: &timestamp.Timestamp{}, CnWant: &to, Table: &api.TableID{DbId: db.ID, TbId: table.ID},
+	}, &tail)
+	require.NoError(t, err)
+	if closeTail != nil {
+		closeTail()
+	}
+
+	unload()
+	txn, err = h.db.StartTxn(nil)
+	require.NoError(t, err)
+	require.NoError(t, h.HandleAlterTable(ctx, txn, api.NewUpdateCommentReq(db.ID, table.ID, "changed")))
+	opened, err := db.PinTable(table.ID)
+	require.NoError(t, err)
+	opened.Unpin()
+	require.False(t, db.UnloadTable(opened), "the transaction has no pin")
+	require.NoError(t, txn.Rollback(ctx))
+
+	unload()
+	rowids, keys := vector.NewVec(types.T_Rowid.ToType(), h.m), vector.NewVec(types.T_varchar.ToType(), h.m)
+	txn, err = h.db.StartTxn(nil)
+	require.NoError(t, err)
+	require.NoError(t, h.HandleDropRelation(ctx, txn, &catalog2.DropTableReq{
+		TableBat: &batch.Batch{Vecs: []*vector.Vector{rowids, keys}},
+		Cmds:     []catalog2.DropTable{{IsDrop: true, Id: table.ID, Name: schema.Name, DatabaseId: db.ID, DatabaseName: testutil.DefaultTestDB}},
+	}))
+	require.NoError(t, txn.Commit(ctx))
+	opened, err = db.GetTableEntryByID(table.ID)
+	require.NoError(t, err)
+	require.True(t, opened.HasDropCommitted())
 }
 
 func TestHandleSoftDeleteObjectMarksCNProvenance(t *testing.T) {
@@ -678,4 +770,76 @@ func TestAppendDataToTableChecksColumns(t *testing.T) {
 	require.NoError(t, AppendDataToTable(ctx, rel, bat.AsBatch(), attrs))
 	require.NoError(t, txn.Commit(ctx))
 	testutil.CheckAllColRowsByScan(t, func() handle.Relation { _, r := testutil.GetDefaultRelation(t, h.db, schema.Name); return r }(), 2, true)
+}
+
+func TestInstantAddAdvancedRCSnapshotUsesTNWriteBinding(t *testing.T) {
+	ctx := t.Context()
+	h := mockTAEHandle(ctx, t, config.WithLongScanAndCKPOpts(nil))
+	defer h.HandleClose(ctx)
+	schema := catalog.MockSchema(2, 0)
+	schema.Name = "instant_add_rc_binding"
+	_, rel := testutil.CreateRelation(t, h.db, testutil.DefaultTestDB, schema, true)
+	table := rel.GetMeta().(*catalog.TableEntry)
+	dbID := table.GetDB().ID
+	bat := testutils.MockSchemaBatch(schema, 1)
+	defer bat.Close()
+
+	memory, err := makePBEntry(INSERT, dbID, rel.ID(), testutil.DefaultTestDB,
+		schema.Name, "", bat.AsBatch(), schema.Attrs())
+	require.NoError(t, err)
+	objectID := objectio.NewObjectid()
+	name := objectio.BuildObjectNameWithObjectID(&objectID)
+	writer, err := ioutil.NewBlockWriterNew(h.db.Runtime.Fs, name, 0, []uint16{0, 1}, false)
+	require.NoError(t, err)
+	writer.SetPrimaryKey(0)
+	_, err = writer.WriteBatch(bat.AsBatch())
+	require.NoError(t, err)
+	_, _, err = writer.Sync(ctx)
+	require.NoError(t, err)
+	stats := writer.GetObjectStats()
+	statsBatch := batch.NewWithSize(1)
+	statsBatch.Vecs[0] = vector.NewVec(types.T_varbinary.ToType(), h.m)
+	defer statsBatch.Clean(h.m)
+	require.NoError(t, vector.AppendBytes(statsBatch.Vecs[0], stats[:], false, h.m))
+	statsBatch.SetRowCount(1)
+	object, err := makePBEntry(INSERT, dbID, rel.ID(), testutil.DefaultTestDB,
+		schema.Name, name.String(), statsBatch, []string{catalog2.ObjectMeta_ObjectStats})
+	require.NoError(t, err)
+
+	writes := []*api.Entry{memory, object}
+	bound := make([]*txnpb.TxnMeta, len(writes))
+	for i := range writes {
+		bound[i] = mock1PCTxn(h.db)
+		tn, err := h.db.GetOrCreateTxnWithMeta(nil, bound[i].ID, types.TimestampToTS(bound[i].SnapshotTS))
+		require.NoError(t, err)
+		tnDB, err := tn.GetDatabaseByID(dbID)
+		require.NoError(t, err)
+		_, err = tnDB.GetRelationByID(rel.ID())
+		require.NoError(t, err)
+	}
+	ddl, target := testutil.GetDefaultRelation(t, h.db, schema.Name)
+	require.NoError(t, target.AlterTable(ctx, api.NewAddColumnDefReq(dbID, rel.ID(), &plan.ColDef{
+		Name: "note", Seqnum: schema.Extra.NextColSeqnum, Typ: types.T_int32.ToType().PlanType(),
+		Default: &plan.Default{NullAbility: true},
+	}, 2)))
+	require.NoError(t, ddl.Commit(ctx))
+
+	for i, label := range []string{"memory", "object"} {
+		t.Run(label, func(t *testing.T) {
+			advanced := mock1PCTxn(h.db)
+			advanced.Mode, advanced.Isolation = txnpb.TxnMode_Pessimistic, txnpb.TxnIsolation_RC
+			bound[i].Mode, bound[i].Isolation, bound[i].SnapshotTS = advanced.Mode, advanced.Isolation, advanced.SnapshotTS
+			payload, err := (&api.PrecommitWriteCmd{EntryList: []*api.Entry{writes[i]}}).MarshalBinary()
+			require.NoError(t, err)
+			req := &txnpb.TxnCommitRequest{Payload: []*txnpb.TxnRequest{{
+				CNRequest: &txnpb.CNOpRequest{OpCode: uint32(api.OpCode_OpPreCommit), Payload: payload},
+			}}}
+			_, err = h.HandleCommit(ctx, bound[i], nil, req)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+			_, err = h.HandleCommit(ctx, advanced, nil, req)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+			require.Zero(t, table.GetRows())
+			require.Zero(t, table.ObjectCnt(false))
+		})
+	}
 }
