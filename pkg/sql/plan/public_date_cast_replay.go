@@ -360,6 +360,7 @@ func matchesPublicDateDefault(text string, saved *plan.Expr) (matches, known boo
 	if lit.Isnull || candidate == types.ZeroDate {
 		return false, true
 	}
+	// typeswitch:partial Other temporal targets need the full assignment proof.
 	switch types.T(saved.Typ.Id) {
 	case types.T_date:
 		value, ok := lit.Value.(*plan.Literal_Dateval)
