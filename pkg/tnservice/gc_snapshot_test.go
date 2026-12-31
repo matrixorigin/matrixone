@@ -27,6 +27,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/stretchr/testify/require"
 )
@@ -53,7 +54,8 @@ func (c *snapshotClient) NewRequest(method query.CmdMethod) *query.Request {
 	return &query.Request{}
 }
 func (c *snapshotClient) Release(*query.Response) { c.released++ }
-func (c *snapshotClient) SendMessage(ctx context.Context, address string, _ *query.Request) (*query.Response, error) {
+func (c *snapshotClient) SendMessage(ctx context.Context, address string, req *query.Request) (*query.Response, error) {
+	require.Nil(c.t, req.GCCheckpointEnd)
 	_, ok := ctx.Deadline()
 	require.True(c.t, ok)
 	var ts types.TS
@@ -237,4 +239,107 @@ func TestLegacy42GCReaderBlocksTNReclamation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, types.BuildTS(10, 5), got)
 	require.Equal(t, 1, cli.released)
+}
+
+type pointClient struct {
+	snapshotClient
+	reports map[string]*query.MinTimestampResponse
+	end     types.TS
+}
+
+func (c *pointClient) SendMessage(_ context.Context, address string, req *query.Request) (*query.Response, error) {
+	require.NotNil(c.t, req.GCCheckpointEnd)
+	require.Equal(c.t, c.end, types.TimestampToTS(*req.GCCheckpointEnd))
+	report := c.reports[address]
+	if report == nil {
+		return nil, context.DeadlineExceeded
+	}
+	return &query.Response{MinTimestampResponse: report}, nil
+}
+
+func (c *pointClient) Release(resp *query.Response) {
+	c.released++
+	clear(resp.MinTimestampResponse.Snapshots)
+}
+
+func TestGCAutomaticProbeRequiresCheckpointEnd(t *testing.T) {
+	s := store{}
+	for _, end := range []types.TS{{}, types.BuildTS(-1, 0)} {
+		points, complete, err := s.activeSnapshots(t.Context(), end)
+		require.ErrorContains(t, err, "invalid automatic GC checkpoint end")
+		require.False(t, complete)
+		require.Nil(t, points)
+	}
+}
+
+func TestGCCollectsSnapshotsAcrossGenerations(t *testing.T) {
+	end := types.BuildTS(77, 3)
+	a, b := end.Prev().Prev().ToTimestamp(), end.Prev().ToTimestamp()
+	current := pb.CNStore{UUID: "cn", ViewMetadataAdmissionGeneration: 2, QueryAddress: "new"}
+	retained := pb.CNStore{UUID: "cn", ViewMetadataAdmissionGeneration: 1, QueryAddress: "old"}
+	m := snapshotMembership{ClusterDetails: pb.ClusterDetails{
+		CNStores: []pb.CNStore{current}, RetainedGCReaders: []pb.CNStore{retained},
+	}}
+	c := &pointClient{snapshotClient: snapshotClient{t: t}, end: end, reports: map[string]*query.MinTimestampResponse{
+		"new": {CNID: "cn", CNGeneration: 2, MinTimestamp: b, SnapshotsComplete: true, Snapshots: []timestamp.Timestamp{end.ToTimestamp(), b}},
+		"old": {CNID: "cn", CNGeneration: 1, MinTimestamp: a, SnapshotsComplete: true, Snapshots: []timestamp.Timestamp{b, a}},
+	}}
+	s := store{hakeeperClient: m, queryClient: c}
+	points, complete, err := s.activeSnapshots(t.Context(), end)
+	require.NoError(t, err)
+	require.True(t, complete)
+	require.Equal(t, []types.TS{end.Prev().Prev(), end.Prev(), end}, points)
+	require.Equal(t, 2, c.released)
+
+	// A complete empty set is valid when every reader is idle or newer.
+	c.reports["new"] = &query.MinTimestampResponse{CNID: "cn", CNGeneration: 2, MinTimestamp: end.Next().ToTimestamp(), SnapshotsComplete: true}
+	c.reports["old"] = &query.MinTimestampResponse{CNID: "cn", CNGeneration: 1, SnapshotsComplete: true}
+	points, complete, err = s.activeSnapshots(t.Context(), end)
+	require.NoError(t, err)
+	require.True(t, complete)
+	require.Empty(t, points)
+
+	// An older peer lacks a completeness proof for any reported minimum.
+	c.reports["old"].SnapshotsComplete = false
+	for _, minimum := range []timestamp.Timestamp{{}, end.Next().ToTimestamp(), a} {
+		c.reports["old"].MinTimestamp = minimum
+		points, complete, err = s.activeSnapshots(t.Context(), end)
+		require.NoError(t, err)
+		require.Falsef(t, complete, "minimum %v", minimum)
+		require.Nil(t, points)
+	}
+
+	// Deferring on the first generation must not hide a failed second probe.
+	c.reports["new"].SnapshotsComplete = false
+	c.reports["old"].CNGeneration = 2
+	_, _, err = s.activeSnapshots(t.Context(), end)
+	require.ErrorContains(t, err, "generation 1")
+	delete(c.reports, "old")
+	_, _, err = s.activeSnapshots(t.Context(), end)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "cn generation 1 at old")
+}
+
+func TestGCRejectsInconsistentSnapshotsAndDefersOnClusterLimit(t *testing.T) {
+	end := types.BuildTS(20, 1)
+	first := end.Prev().ToTimestamp()
+	for _, report := range []query.MinTimestampResponse{
+		{MinTimestamp: first, SnapshotsComplete: true},
+		{MinTimestamp: first, SnapshotsComplete: true, Snapshots: []timestamp.Timestamp{end.ToTimestamp()}},
+		{MinTimestamp: first, SnapshotsComplete: true, Snapshots: []timestamp.Timestamp{first, end.Next().ToTimestamp()}},
+		{MinTimestamp: end.ToTimestamp(), SnapshotsComplete: true, Snapshots: []timestamp.Timestamp{first, end.ToTimestamp()}},
+		{SnapshotsComplete: true, Snapshots: []timestamp.Timestamp{first}},
+		{Snapshots: []timestamp.Timestamp{first}},
+		{MinTimestamp: first, SnapshotsComplete: true, Snapshots: make([]timestamp.Timestamp, query.MaxGCSnapshots+1)},
+	} {
+		readers := gcReaders{end: end}
+		require.Error(t, readers.add(t.Context(), &report))
+	}
+	readers := gcReaders{end: end, points: make([]types.TS, maxClusterSnapshots-1, maxClusterSnapshots)}
+	report := &query.MinTimestampResponse{MinTimestamp: first, SnapshotsComplete: true, Snapshots: []timestamp.Timestamp{first}}
+	require.NoError(t, readers.add(t.Context(), report))
+	require.False(t, readers.deferred)
+	require.NoError(t, readers.add(t.Context(), report))
+	require.True(t, readers.deferred)
+	require.Len(t, readers.points, maxClusterSnapshots)
 }

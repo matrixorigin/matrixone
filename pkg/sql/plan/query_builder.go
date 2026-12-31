@@ -1348,7 +1348,7 @@ func isSetOperation(nodeType plan.Node_NodeType) bool {
 }
 
 // These untagged nodes preserve their child's logical output schema before remapping.
-func isSetOperationInputWrapper(node *plan.Node) bool {
+func isSchemaPreservingWrapper(node *plan.Node) bool {
 	if len(node.BindingTags) != 0 || len(node.Children) != 1 {
 		return false
 	}
@@ -1361,7 +1361,7 @@ func isSetOperationInputWrapper(node *plan.Node) bool {
 
 func (builder *QueryBuilder) setOperationInput(nodeID int32) *plan.Node {
 	node := builder.qry.Nodes[nodeID]
-	for isSetOperationInputWrapper(node) {
+	for isSchemaPreservingWrapper(node) {
 		node = builder.qry.Nodes[node.Children[0]]
 	}
 	return node
@@ -10513,7 +10513,18 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			return
 		}
 	} else if len(ctx.groups) > 0 || len(ctx.aggregates) > 0 {
-		if nodeID, postTimeWindowHavingList, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter); err != nil {
+		// The frontend passes the executable SELECT owner only to the initial
+		// bind. Nested SELECTs, write sources and persisted definitions remain
+		// on the existing HAVING path.
+		scalarHaving := isRoot && owner != nil && owner == stmt &&
+			!stmt.IsPerform && stmt.Ep == nil && len(stmt.IntoVars) == 0 && !stmt.DeprecatedInto &&
+			effectiveSelectLockInfo == nil && astTimeWindow == nil && astRankOption == nil &&
+			len(ctx.windows) == 0 && !rollupFilter &&
+			!builder.matrixOneNativeMode && builder.zeroScalarPolicy == zeroScalarExecutable &&
+			builder.queryPublication == nil && isBareScalarHavingWithSimpleGroup(expandedSelectClause) &&
+			!defines.IsNoEvaluationViewBinding(builder.GetContext()) &&
+			builder.GetContext().Value(viewSchemaContextKey{}) == nil
+		if nodeID, postTimeWindowHavingList, err = builder.appendAggNodeWithScalarHaving(ctx, nodeID, boundHavingList, rollupFilter, scalarHaving); err != nil {
 			return
 		}
 		if expandedSelectClause != nil && astLimit == nil && astRankOption == nil {
@@ -15620,11 +15631,84 @@ func (builder *QueryBuilder) appendSampleNode(
 	return
 }
 
+func isBareScalarHavingWithSimpleGroup(clause *tree.SelectClause) bool {
+	if clause == nil || clause.GroupBy == nil || clause.Having == nil || len(clause.Windows) != 0 {
+		return false
+	}
+	group := clause.GroupBy
+	if group.Apart || group.Cube || group.GroupingSets || group.Rollup ||
+		len(group.GroupByExprsList) != 1 || len(group.GroupByExprsList[0]) == 0 {
+		return false
+	}
+	sub, ok := unwrapParenExpr(clause.Having.Expr).(*tree.Subquery)
+	return ok && !sub.Exists
+}
+
+func groupedScalarHavingZero(ctx context.Context, typ plan.Type) (*plan.Expr, error) {
+	// SET shares the uint64 storage OID. Its enum metadata distinguishes it
+	// from ordinary numerics; never reinterpret a special type's storage.
+	if isEnumOrSetPlanType(&typ) || typ.Enumvalues != "" || typ.EnumCollation != 0 {
+		return nil, nil
+	}
+	zeroType := plan.Type{
+		Id:                typ.Id,
+		Width:             typ.Width,
+		Scale:             typ.Scale,
+		NumericAttributes: typ.NumericAttributes,
+		NotNullable:       true,
+	}
+	lit := &plan.Literal{}
+	// typeswitch:partial only ordinary MySQL integer, floating and decimal domains
+	switch types.T(typ.Id) {
+	case types.T_int8:
+		lit.Value = &plan.Literal_I8Val{}
+	case types.T_int16:
+		lit.Value = &plan.Literal_I16Val{}
+	case types.T_int32:
+		lit.Value = &plan.Literal_I32Val{}
+	case types.T_int64:
+		lit.Value = &plan.Literal_I64Val{}
+	case types.T_uint8:
+		lit.Value = &plan.Literal_U8Val{}
+	case types.T_uint16:
+		lit.Value = &plan.Literal_U16Val{}
+	case types.T_uint32:
+		lit.Value = &plan.Literal_U32Val{}
+	case types.T_uint64:
+		lit.Value = &plan.Literal_U64Val{}
+	case types.T_float32:
+		lit.Value = &plan.Literal_Fval{}
+	case types.T_float64:
+		lit.Value = &plan.Literal_Dval{}
+	case types.T_decimal64:
+		lit.Value = &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{}}
+	case types.T_decimal128:
+		lit.Value = &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{}}
+	case types.T_decimal256:
+		// The plan literal has no Decimal256 carrier. Bind an exact constant
+		// through the decimal text cast, just as for wide decimal literals.
+		return appendCastBeforeExpr(ctx, makePlan2DecimalSourceExpr("0", false), zeroType)
+	default:
+		return nil, nil
+	}
+	return plan.NewLiteralExpr(zeroType, lit), nil
+}
+
 func (builder *QueryBuilder) appendAggNode(
 	ctx *BindContext,
 	nodeID int32,
 	boundHavingList []*plan.Expr,
 	rollupFilter bool,
+) (int32, []*plan.Expr, error) {
+	return builder.appendAggNodeWithScalarHaving(ctx, nodeID, boundHavingList, rollupFilter, false)
+}
+
+func (builder *QueryBuilder) appendAggNodeWithScalarHaving(
+	ctx *BindContext,
+	nodeID int32,
+	boundHavingList []*plan.Expr,
+	rollupFilter bool,
+	scalarHaving bool,
 ) (newNodeID int32, postTimeWindowHavingList []*plan.Expr, err error) {
 	if ctx.bindingRecurQueryBlock() {
 		err = moerr.NewInternalError(builder.GetContext(), "not support aggregate function recursive cte")
@@ -15741,8 +15825,34 @@ func (builder *QueryBuilder) appendAggNode(
 		var expr *plan.Expr
 
 		for _, cond := range preWindowHavingList {
+			sub := cond.GetSub()
+			bareScalar := scalarHaving && len(boundHavingList) == 1 &&
+				sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.Child == nil && sub.RowSize == 1
+			if bareScalar {
+				var zero *plan.Expr
+				zero, err = groupedScalarHavingZero(builder.GetContext(), cond.Typ)
+				if err != nil {
+					return
+				}
+				bareScalar = zero != nil
+			}
 			if nodeID, expr, err = builder.flattenFilterSubqueriesGuarded(nodeID, cond, ctx, len(boundHavingList) > 1); err != nil {
 				return
+			}
+			if bareScalar && expr != nil {
+				// Consume the flattened scalar exactly once. Its existing NULL
+				// result (including no row) and cardinality checks stay intact.
+				var zero *plan.Expr
+				zero, err = groupedScalarHavingZero(builder.GetContext(), expr.Typ)
+				if err != nil {
+					return
+				}
+				if zero != nil {
+					expr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "<>", []*plan.Expr{expr, zero})
+					if err != nil {
+						return
+					}
+				}
 			}
 
 			newFilterList = append(newFilterList, expr)
@@ -15886,30 +15996,7 @@ func (builder *QueryBuilder) appendWindowNode(
 	}
 
 	for i, w := range ctx.windows {
-		e := w.GetW()
-		if len(e.PartitionBy) > 0 {
-			partitionBy := make([]*plan.OrderBySpec, 0, len(e.PartitionBy))
-			for _, p := range e.PartitionBy {
-				partitionBy = append(partitionBy, &plan.OrderBySpec{
-					Expr: p,
-					Flag: plan.OrderBySpec_INTERNAL,
-				})
-			}
-			nodeID = builder.appendNode(&plan.Node{
-				NodeType:    plan.Node_PARTITION,
-				Children:    []int32{nodeID},
-				OrderBy:     partitionBy,
-				BindingTags: []int32{ctx.windowTag},
-			}, ctx)
-		}
-		nodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_WINDOW,
-			Children:    []int32{nodeID},
-			WinSpecList: []*Expr{w},
-			WindowIdx:   int32(i),
-			BindingTags: []int32{ctx.windowTag},
-			SpillMem:    builder.sortSpillMem,
-		}, ctx)
+		nodeID = builder.appendWindowSpec(ctx, nodeID, ctx.windowTag, int32(i), w)
 		builder.userWindowNodes[nodeID] = struct{}{}
 	}
 
@@ -15938,6 +16025,35 @@ func (builder *QueryBuilder) appendWindowNode(
 	}
 	newNodeID = nodeID
 	return
+}
+
+// Partitioned windows consume one group at a time. Keep the partition
+// operator and its window spec together for both SQL and DML windows.
+func (builder *QueryBuilder) appendWindowSpec(ctx *BindContext, nodeID, tag, index int32, w *Expr) int32 {
+	e := w.GetW()
+	if len(e.PartitionBy) > 0 {
+		partitionBy := make([]*plan.OrderBySpec, 0, len(e.PartitionBy))
+		for _, p := range e.PartitionBy {
+			partitionBy = append(partitionBy, &plan.OrderBySpec{
+				Expr: p,
+				Flag: plan.OrderBySpec_INTERNAL,
+			})
+		}
+		nodeID = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_PARTITION,
+			Children:    []int32{nodeID},
+			OrderBy:     partitionBy,
+			BindingTags: []int32{tag},
+		}, ctx)
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_WINDOW,
+		Children:    []int32{nodeID},
+		WinSpecList: []*Expr{w},
+		WindowIdx:   index,
+		BindingTags: []int32{tag},
+		SpillMem:    builder.sortSpillMem,
+	}, ctx)
 }
 
 func splitWindowDependentHavingFilters(boundHavingList []*plan.Expr, windowTag int32) (preWindow []*plan.Expr, postWindow []*plan.Expr) {

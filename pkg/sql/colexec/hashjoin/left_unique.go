@@ -22,7 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
-// A LEFT join and a left SINGLE join whose build keys are distinct and that
+// LEFT, FULL OUTER and left SINGLE joins whose build keys are distinct and that
 // have no other condition give exactly one output row per probe row, in probe
 // order: the build row of its key, or NULLs where it has none. The row path
 // (appendOutputRow) copies such output one value per row and column; this
@@ -46,7 +46,14 @@ import (
 // path above. The probe decides the rest per call: distinct build keys, no
 // other condition, no output area checks.
 func leftUniqueJoin(hashJoin *HashJoin) bool {
-	if hashJoin.IsRightJoin || (hashJoin.JoinType != plan.Node_LEFT && hashJoin.JoinType != plan.Node_SINGLE) {
+	switch hashJoin.JoinType {
+	case plan.Node_LEFT, plan.Node_SINGLE:
+		if hashJoin.IsRightJoin {
+			return false
+		}
+	case plan.Node_OUTER:
+		// Both orientations preserve every probe row.
+	default:
 		return false
 	}
 	for _, rp := range hashJoin.ResultCols {
@@ -60,6 +67,16 @@ func leftUniqueJoin(hashJoin *HashJoin) bool {
 // appendLeftUniqueChunk appends the output rows of the next count probe rows
 // of the current Find chunk, from ctr.lastIdx and ctr.vsIdx on.
 func (ctr *container) appendLeftUniqueChunk(hashJoin *HashJoin, resMP *mpool.MPool, count int) error {
+	// FULL OUTER emits unmatched build rows in finalize, even when no
+	// build columns are projected. Mark only this call's part of the chunk.
+	if ctr.probeTrackBuildMatches {
+		for i := range count {
+			pos := ctr.vsIdx + i
+			if ctr.zvs[pos] != 0 && ctr.vs[pos] != 0 {
+				ctr.rightRowsMatched.Add(ctr.vs[pos] - 1)
+			}
+		}
+	}
 	if ctr.leftUniqueRows == 0 {
 		ctr.leftUniqueFirst = ctr.lastIdx
 	}

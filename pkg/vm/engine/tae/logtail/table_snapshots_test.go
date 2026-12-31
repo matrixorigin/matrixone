@@ -199,6 +199,37 @@ func TestProtectionOfLiveTables(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestActiveSnapshotsRetainOnlyVisibleDroppedTables(t *testing.T) {
+	ctx := t.Context()
+	ts := func(i int64) types.TS { return types.BuildTS(i, 1) }
+	sm := NewSnapshotMeta()
+	add := func(id uint64, start, end int64) {
+		sm.addTableLocked(&tableInfo{accountID: 1, dbID: 100, tid: id, createAt: ts(start), deleteAt: ts(end)})
+	}
+	add(1001, 1, 10)
+	add(1002, 11, 19)
+	add(1003, 20, 21)
+	add(1004, 21, 22)
+	lookup := sm.TableSnapshots(NewSnapshotInfo(), NewPitrInfo(), noLiveTables)
+	lookup.SetActiveSnapshots([]types.TS{ts(10), ts(20)})
+	// No extra durable snapshots are exposed, even for catalog tables.
+	points, pitr, err := lookup.Get(ctx, catalog2.MO_CATALOG_ID, catalog2.MO_TABLES_ID)
+	require.NoError(t, err)
+	require.Empty(t, points)
+	require.Nil(t, pitr)
+	first := ts(10)
+	require.False(t, lookup.ActiveSnapshotRefers(first.Next(), ts(20).Prev()))
+	require.True(t, lookup.ActiveSnapshotRefers(ts(21), ts(20)))
+	require.NoError(t, lookup.PruneDroppedTables(ctx, types.MaxTs()))
+	for _, id := range []uint64{1001, 1002, 1003, 1004} {
+		_, ok := sm.GetTableDropAt(id)
+		require.Equal(t, id == 1001 || id == 1003, ok, id)
+	}
+	next := sm.TableSnapshots(NewSnapshotInfo(), NewPitrInfo(), noLiveTables)
+	require.NoError(t, next.PruneDroppedTables(ctx, types.MaxTs()))
+	require.Empty(t, sm.tableIDIndex)
+}
+
 // Older versions wrote all live tables to the file.
 func TestReadTableInfoOfOlderVersion(t *testing.T) {
 	ctx := t.Context()

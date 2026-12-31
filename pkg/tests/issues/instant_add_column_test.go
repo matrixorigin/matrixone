@@ -485,7 +485,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		exec(cn1, "create table instant_add_pr2.fakepk_t (a int)")
 		exec(cn1, "insert into instant_add_pr2.fakepk_t values (10)")
 		fkID, _ := readTable("fakepk_t")
-		require.NoError(t, pauseInstantAdd(t, ctx, cn2, "fakepk_t",
+		require.NoError(t, pauseInstantAdd(t, ctx, cluster, cn2, "fakepk_t",
 			"alter table instant_add_pr2.fakepk_t add column b int, algorithm=instant", func() {
 				exec(cn1, "insert into instant_add_pr2.fakepk_t values (20)")
 			}))
@@ -511,18 +511,33 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			defer restoreOpt()
 			optConn := open(1)
 
+			// CN2 needs the CREATE before BEGIN and the final ALTER or RENAME
+			// before advancing the same transaction's RC snapshot.
+			beginWrite := func(stmt string) {
+				t.Helper()
+				waitForAuthCatalogReplay(t, ctx, cluster)
+				exec(optConn, "begin")
+				exec(optConn, stmt)
+			}
+			requireStaleWriteRejected := func(table string) {
+				t.Helper()
+				waitForAuthCatalogReplay(t, ctx, cluster)
+				query := "select count(*) from instant_add_pr2." + table
+				_, err := optConn.ExecContext(ctx, query)
+				require.ErrorContains(t, err, "txn need retry in rc mode, def changed")
+				_, err = optConn.ExecContext(ctx, "commit")
+				require.ErrorContains(t, err, "txn need retry in rc mode, def changed")
+				_, _ = optConn.ExecContext(ctx, "rollback")
+				var rows int
+				require.NoError(t, cn1.QueryRowContext(ctx, query).Scan(&rows))
+				require.Zero(t, rows, "stale write to %s must not be committed", table)
+			}
+
 			// 1) In-memory uncommitted Fake-PK INSERT across Instant ADD.
 			exec(cn1, "create table instant_add_pr2.opt_rc_mem (a int, payload varchar(64))")
-			exec(optConn, "begin")
-			exec(optConn, "insert into instant_add_pr2.opt_rc_mem values (1, 'stale_mem')")
+			beginWrite("insert into instant_add_pr2.opt_rc_mem values (1, 'stale_mem')")
 			exec(cn1, "alter table instant_add_pr2.opt_rc_mem add column extra int, algorithm=instant")
-			_, advErr := optConn.ExecContext(ctx, "select count(*) from instant_add_pr2.opt_rc_mem")
-			require.ErrorContains(t, advErr, "txn need retry in rc mode, def changed")
-			_, commitErr := optConn.ExecContext(ctx, "commit")
-			require.ErrorContains(t, commitErr, "txn need retry in rc mode, def changed")
-			_, _ = optConn.ExecContext(ctx, "rollback")
-			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*) from instant_add_pr2.opt_rc_mem").Scan(&total))
-			require.Zero(t, total, "stale uncommitted row must not be committed")
+			requireStaleWriteRejected("opt_rc_mem")
 			exec(cn1, "insert into instant_add_pr2.opt_rc_mem values (2, 'fresh_mem', 42)")
 			var memExtra int
 			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*), count(extra) from instant_add_pr2.opt_rc_mem").Scan(&total, &memExtra))
@@ -536,17 +551,10 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			for key := 1; key <= 600; key++ {
 				fmt.Fprintf(&spillCSV, "%d,%s\\n", key, spillPad)
 			}
-			exec(optConn, "begin")
-			exec(optConn, "load data inline format='csv', data='"+spillCSV.String()+
+			beginWrite("load data inline format='csv', data='" + spillCSV.String() +
 				"' into table instant_add_pr2.opt_rc_s3 fields terminated by ',' (a,payload)")
 			exec(cn1, "alter table instant_add_pr2.opt_rc_s3 add column extra int, algorithm=instant")
-			_, advErr = optConn.ExecContext(ctx, "select count(*) from instant_add_pr2.opt_rc_s3")
-			require.ErrorContains(t, advErr, "txn need retry in rc mode, def changed")
-			_, commitErr = optConn.ExecContext(ctx, "commit")
-			require.ErrorContains(t, commitErr, "txn need retry in rc mode, def changed")
-			_, _ = optConn.ExecContext(ctx, "rollback")
-			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*) from instant_add_pr2.opt_rc_s3").Scan(&total))
-			require.Zero(t, total, "stale uncommitted S3 object must not be committed")
+			requireStaleWriteRejected("opt_rc_s3")
 			exec(cn1, "insert into instant_add_pr2.opt_rc_s3 values (999, 'fresh_s3', 88)")
 			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*), count(extra) from instant_add_pr2.opt_rc_s3").Scan(&total, &memExtra))
 			require.Equal(t, 1, total)
@@ -555,17 +563,10 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			// 3) Uncommitted INSERT across Instant ADD + RENAME TABLE -> failed
 			// advance -> statement rollback -> direct COMMIT (live M01 check).
 			exec(cn1, "create table instant_add_pr2.opt_rc_ren (a int primary key, payload varchar(64))")
-			exec(optConn, "begin")
-			exec(optConn, "insert into instant_add_pr2.opt_rc_ren values (1, 'stale_ren')")
+			beginWrite("insert into instant_add_pr2.opt_rc_ren values (1, 'stale_ren')")
 			exec(cn1, "alter table instant_add_pr2.opt_rc_ren add column extra int, algorithm=instant")
 			exec(cn1, "rename table instant_add_pr2.opt_rc_ren to instant_add_pr2.opt_rc_ren_after")
-			_, advErr = optConn.ExecContext(ctx, "select count(*) from instant_add_pr2.opt_rc_ren_after")
-			require.ErrorContains(t, advErr, "txn need retry in rc mode, def changed")
-			_, commitErr = optConn.ExecContext(ctx, "commit")
-			require.ErrorContains(t, commitErr, "txn need retry in rc mode, def changed")
-			_, _ = optConn.ExecContext(ctx, "rollback")
-			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*) from instant_add_pr2.opt_rc_ren_after").Scan(&total))
-			require.Zero(t, total, "stale uncommitted row across rename must not be committed")
+			requireStaleWriteRejected("opt_rc_ren_after")
 			exec(cn1, "insert into instant_add_pr2.opt_rc_ren_after values (2, 'fresh_ren', 77)")
 			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*), count(extra) from instant_add_pr2.opt_rc_ren_after").Scan(&total, &memExtra))
 			require.Equal(t, 1, total)
@@ -584,7 +585,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			exec(cn1, "create table instant_add_pr2."+tc.name+" (a int primary key)")
 			exec(cn1, "insert into instant_add_pr2."+tc.name+" values (10)")
 			originalID, _ := readTable(tc.name)
-			err := pauseInstantAdd(t, ctx, cn2, tc.name, "alter table instant_add_pr2."+tc.name+" add column b int"+tc.suffix, func() {
+			err := pauseInstantAdd(t, ctx, cluster, cn2, tc.name, "alter table instant_add_pr2."+tc.name+" add column b int"+tc.suffix, func() {
 				exec(cn1, "set global enable_instant_add_column=0")
 			})
 			currentID, extra := readTable(tc.name)
@@ -602,7 +603,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		exec(cn1, "set global enable_instant_add_column=1")
 		exec(cn1, "create table instant_add_pr2.writes (a int primary key, payload varchar(2048))")
 		exec(cn1, "insert into instant_add_pr2.writes values (1,'remove')")
-		require.NoError(t, pauseInstantAdd(t, ctx, cn2, "writes",
+		require.NoError(t, pauseInstantAdd(t, ctx, cluster, cn2, "writes",
 			"alter table instant_add_pr2.writes add b int, algorithm=instant", func() {
 				exec(cn1, "insert into instant_add_pr2.writes values (2,'small')")
 				exec(cn1, "update instant_add_pr2.writes set payload='updated' where a=2")
@@ -616,7 +617,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		for key := 100; key < 100+importedRows; key++ {
 			fmt.Fprintf(&data, "%d,%s\\n", key, payload)
 		}
-		require.NoError(t, pauseInstantAdd(t, ctx, cn2, "writes",
+		require.NoError(t, pauseInstantAdd(t, ctx, cluster, cn2, "writes",
 			"alter table instant_add_pr2.writes add c int, algorithm=instant", func() {
 				result, err := cn1.ExecContext(ctx, "load data inline format='csv', data='"+data.String()+
 					"' into table instant_add_pr2.writes fields terminated by ',' (a,payload)")
@@ -666,7 +667,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		// Publication & published-view & implicit COPY fallback under concurrent publication.
 		exec(cn1, "create account instant_add_subscriber admin_name 'admin' identified by '111'")
 		exec(cn1, "create publication instant_add_pub database instant_add_pr2 table explicit_add account instant_add_subscriber")
-		err = pauseInstantAdd(t, ctx, cn2, "implicit_add", "alter table instant_add_pr2.implicit_add add column c int, algorithm=instant", func() {
+		err = pauseInstantAdd(t, ctx, cluster, cn2, "implicit_add", "alter table instant_add_pr2.implicit_add add column c int, algorithm=instant", func() {
 			exec(cn1, "alter publication instant_add_pub table explicit_add,implicit_add")
 		})
 		require.ErrorContains(t, err, "ALGORITHM=INSTANT is not supported")
@@ -680,7 +681,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		exec(cn1, "create table instant_add_pr2.pub_fallback (a int primary key)")
 		exec(cn1, "insert into instant_add_pr2.pub_fallback values (5)")
 		pubFbID, _ := readTable("pub_fallback")
-		require.NoError(t, pauseInstantAdd(t, ctx, cn2, "pub_fallback", "alter table instant_add_pr2.pub_fallback add column b int", func() {
+		require.NoError(t, pauseInstantAdd(t, ctx, cluster, cn2, "pub_fallback", "alter table instant_add_pr2.pub_fallback add column b int", func() {
 			exec(cn1, "alter publication instant_add_pub table explicit_add,implicit_add,pub_fallback")
 		}))
 		pubFbAfterID, pubFbExtra := readTable("pub_fallback")
@@ -695,6 +696,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		exec(cn1, "create view pub_v as select a from private_base")
 		exec(cn1, "use instant_add_pr2")
 		exec(cn1, "create publication instant_add_view_pub database instant_add_view_db table pub_v account instant_add_subscriber")
+		waitForAuthCatalogReplay(t, ctx, cluster)
 		_, err = cn2.ExecContext(ctx, "alter table instant_add_view_db.private_base add column b int, algorithm=instant")
 		require.ErrorContains(t, err, "ALGORITHM=INSTANT is not supported")
 
@@ -732,7 +734,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			return fmt.Sprintf("create cdc %s '%s' 'matrixone' '%s' 'instant_add_pr2.%s:instant_add_pr2.cdc_sink' {'Level'='table','NoFull'='true'}",
 				task, uri, uri, source)
 		}
-		err = pauseInstantAdd(t, ctx, cn2, "cdc_source", "alter table instant_add_pr2.cdc_source add column b int, algorithm=instant", func() {
+		err = pauseInstantAdd(t, ctx, cluster, cn2, "cdc_source", "alter table instant_add_pr2.cdc_source add column b int, algorithm=instant", func() {
 			_, taskErr := cn1.ExecContext(ctx, createTask("instant_add_cdc", "cdc_source"))
 			require.NoError(t, taskErr, "start fixture CDC task")
 		})
@@ -745,7 +747,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		require.ErrorContains(t, err, "CDC does not support schema-evolved source table")
 		exec(cn1, "create table instant_add_pr2.cdc_wait_source (a int primary key)")
 		waitingCDC := make(chan error, 1)
-		require.NoError(t, pauseInstantAddAt(t, ctx, cn2, "instant-add-after-admission-lock:cdc_wait_source",
+		require.NoError(t, pauseInstantAddAt(t, ctx, cluster, cn2, "instant-add-after-admission-lock:cdc_wait_source",
 			"alter table instant_add_pr2.cdc_wait_source add b int, algorithm=instant", func() {
 				go func() {
 					_, err := cn1.ExecContext(ctx, createTask("instant_add_waiting_cdc", "cdc_wait_source"))
@@ -816,13 +818,16 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 	})
 }
 
-func pauseInstantAdd(t *testing.T, ctx context.Context, conn *sql.Conn, name, stmt string, whilePaused func()) error {
+func pauseInstantAdd(t *testing.T, ctx context.Context, cluster embed.Cluster, conn *sql.Conn, name, stmt string, whilePaused func()) error {
 	t.Helper()
-	return pauseInstantAddAt(t, ctx, conn, "instant-add-after-plan:"+name, stmt, whilePaused)
+	return pauseInstantAddAt(t, ctx, cluster, conn, "instant-add-after-plan:"+name, stmt, whilePaused)
 }
 
-func pauseInstantAddAt(t *testing.T, ctx context.Context, conn *sql.Conn, point, stmt string, whilePaused func()) error {
+func pauseInstantAddAt(t *testing.T, ctx context.Context, cluster embed.Cluster, conn *sql.Conn, point, stmt string, whilePaused func()) error {
 	t.Helper()
+	// The ADD runs on a different CN from setup and verification. Order
+	// those handoffs without serializing the work inside the pause.
+	waitForAuthCatalogReplay(t, ctx, cluster)
 	if fault.Enable() {
 		defer fault.Disable()
 	}
@@ -836,15 +841,28 @@ func pauseInstantAddAt(t *testing.T, ctx context.Context, conn *sql.Conn, point,
 		_, err := conn.ExecContext(ctx, stmt)
 		done <- err
 	}()
-	require.Eventually(t, func() bool {
-		n, _, ok := fault.TriggerFault(waiters)
-		return ok && n == 1
-	}, 15*time.Second, 10*time.Millisecond, "ADD did not reach its INSTANT test barrier")
+	barrierCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if n, _, ok := fault.TriggerFault(waiters); ok && n == 1 {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("ADD returned before reaching %s: %v", point, err)
+		case <-barrierCtx.Done():
+			t.Fatalf("waiting for ADD at %s: %v", point, barrierCtx.Err())
+		case <-tick.C:
+		}
+	}
 	whilePaused()
 	_, err := fault.RemoveFaultPoint(ctx, point)
 	require.NoError(t, err)
 	select {
 	case err := <-done:
+		waitForAuthCatalogReplay(t, ctx, cluster)
 		return err
 	case <-ctx.Done():
 		t.Fatal("ADD failed to terminate")
@@ -895,6 +913,7 @@ func TestInstantAddRespectsTenantGlobalValue(t *testing.T) {
 			t.Cleanup(func() { _ = conn.Close() })
 			return conn
 		}
+		waitForAuthCatalogReplay(t, ctx, cluster)
 		first, second := open(cn1.GetServiceConfig().CN.Frontend.Port), open(cn2.GetServiceConfig().CN.Frontend.Port)
 		_, err = second.ExecContext(ctx, "set global enable_instant_add_column=1")
 		require.NoError(t, err)
@@ -908,7 +927,7 @@ func TestInstantAddRespectsTenantGlobalValue(t *testing.T) {
 		var enabled int
 		require.NoError(t, second.QueryRowContext(ctx, "select @@global.enable_instant_add_column").Scan(&enabled))
 		require.Equal(t, 1, enabled)
-		err = pauseInstantAdd(t, ctx, second, "t", "alter table gate_tenant.t add b int, algorithm=instant", func() {
+		err = pauseInstantAdd(t, ctx, cluster, second, "t", "alter table gate_tenant.t add b int, algorithm=instant", func() {
 			_, err := first.ExecContext(ctx, "set global enable_instant_add_column=0")
 			require.NoError(t, err)
 		})
