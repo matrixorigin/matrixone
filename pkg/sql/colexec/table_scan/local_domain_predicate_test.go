@@ -57,9 +57,9 @@ func TestLocalDomainPredicateFirst(t *testing.T) {
 			if tc.changing {
 				blocks = changing
 			}
-			run := func(plain bool) []string {
+			run := func(plain, bitmap bool) []string {
 				proc := domainOnlyProcess(t)
-				scan, domain := domainOnlyScan(t, proc, 3, 12)
+				scan, domain := domainScanWithKeySet(t, proc, 3, 12, bitmap)
 				t.Cleanup(domain.Close)
 				t.Cleanup(func() { scan.Free(proc, false, nil); scan.Release() })
 				reader := &storedBlocksReader{fs: fs, blocks: blocks, columns: 3, deleted: tc.deleted}
@@ -84,7 +84,13 @@ func TestLocalDomainPredicateFirst(t *testing.T) {
 						out = append(out, result.Batch.Vecs[0].RowToString(i)+"|"+result.Batch.Vecs[2].RowToString(i))
 					}
 				}
-				if !plain {
+				if bitmap {
+					// The full probe owns the bitmap counters, even on blocks
+					// where a Bloom probe would run the predicate first.
+					require.Zero(t, scan.ctr.domainProbes[0].exactFirst)
+					scan.Reset(proc, false, nil)
+					require.EqualValues(t, rows, scan.OpAnalyzer.GetOpStats().ExtraStats["RuntimeDomainBitmapRows"])
+				} else if !plain {
 					require.EqualValues(t, len(blocks)*rows-len(tc.deleted), scan.OpAnalyzer.GetOpStats().InputRows)
 					require.EqualValues(t, tc.exact, scan.ctr.domainProbes[0].exactFirst)
 					require.EqualValues(t, tc.tested, scan.ctr.domainProbes[0].tested)
@@ -95,11 +101,14 @@ func TestLocalDomainPredicateFirst(t *testing.T) {
 				}
 				return out
 			}
-			want := run(true)
+			want := run(true, false)
 			if tc.tested > 0 {
 				require.NotEmpty(t, want)
 			}
-			require.Equal(t, want, run(false))
+			require.Equal(t, want, run(false, false))
+			if tc.name == "sparse" {
+				require.Equal(t, want, run(false, true))
+			}
 		})
 	}
 }

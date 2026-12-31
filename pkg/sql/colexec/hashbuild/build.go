@@ -22,6 +22,7 @@ import (
 	"os"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -682,16 +683,35 @@ func (hashBuild *HashBuild) build(
 		}
 	}
 
-	// Every input key is in the domain: release its probe scans before the map
-	// is built.
-	hashBuild.completeLocalDomain(false)
+	// A key-only local build can finish its scan filter and join map
+	// together. Other builds still release scans before finishing copies.
+	candidate := ctr.domainSource.WantsExactKeySet() && !spillMode && !hashBuild.IsShuffle &&
+		hashBuild.HashOnPK && !hashBuild.NeedBatches && hashBuild.RuntimeFilterSpec == nil &&
+		hashBuild.MembershipGroup == nil && !hashBuild.NeedAllocateSels
+	if !candidate {
+		hashBuild.completeLocalDomain(false)
+	}
 	if err := ctr.hashmapBuilder.Batches.FinishCopies(); err != nil {
 		return err
+	}
+	if candidate {
+		start := time.Now()
+		var err error
+		col := int(hashBuild.Conditions[0].GetCol().ColPos)
+		ctr.joinMembership, err = ctr.domainSource.TryExactKeySet(proc.Ctx, ctr.hashmapBuilder.Batches.Buf, col)
+		ctr.domainElapsed += time.Since(start)
+		if err != nil {
+			return err
+		}
+		hashBuild.completeLocalDomain(false)
+		if ctr.joinMembership != nil {
+			analyzer.GetOpStats().AddExtraStat("HashBuildExactKeySet", 1)
+		}
 	}
 	if err := hashBuild.buildMembershipFromKeys(proc); err != nil {
 		return err
 	}
-	replaced := hashBuild.membershipReplacesHashMap()
+	replaced := ctr.joinMembership != nil || hashBuild.membershipReplacesHashMap()
 	if !replaced && hashBuild.membershipOnly() {
 		if err := hashBuild.emptyMembershipBuild(); err != nil {
 			return err
