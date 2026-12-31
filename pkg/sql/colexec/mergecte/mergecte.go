@@ -52,7 +52,7 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 	mergeCTE.ctr.dedupKeys = mergeCTE.DedupKeys
 	// A prepared statement can run with a different limit on every EXECUTE.
 	// Suppressing a repeated key could hide a whole round (and its error).
-	if mergeCTE.FirstVisitBound > 0 && mergeCTE.FirstVisitBound <= int64(recursionLimit(proc)) {
+	if FirstVisitEnabled(proc, mergeCTE.FirstVisitBound) {
 		mergeCTE.ctr.dedupKeys = mergeCTE.FirstVisitKeys
 	}
 	if err := mergeCTE.ctr.bindMemory(proc); err != nil {
@@ -63,6 +63,12 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 		mergeCTE.ctr.dedupWorkers = mergeCTE.Workers
 	}
 	return nil
+}
+
+// FirstVisitEnabled checks the current execution's limit for both the
+// coordinator's MIN projection and its recursive producer.
+func FirstVisitEnabled(proc *process.Process, bound int64) bool {
+	return bound > 0 && bound <= int64(recursionLimit(proc))
 }
 
 func recursionLimit(proc *process.Process) int {
