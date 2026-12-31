@@ -570,7 +570,7 @@ func TestFulltext2WriterJSONValueBoundaries(t *testing.T) {
 	}
 	updated := fulltext2.NewIndex(append([]*fulltext2.Segment{legacy}, tails...), nil)
 	check(updated)
-	var docs []fulltext2.TokenizedDoc
+	docs := make([]fulltext2.TokenizedDoc, 0, updated.NumDocs())
 	for doc, err := range updated.ReconstructLiveDocs(false) {
 		require.NoError(t, err)
 		docs = append(docs, doc)
