@@ -293,26 +293,41 @@ func resolveGeneratedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColD
 	return candidate, true
 }
 
-// generatedColumnOriginCandidate shares the verified replay path with the
-// write-time CAST provenance check. On a failed rebind it exposes only the
-// token recovery based on bound column identities, not unverified AST edits.
+// generatedColumnOriginCandidate retains the ALTER/SHOW replay fallback for
+// parseable legacy SQL whose spelling does not bind to the archived expression.
 func generatedColumnOriginCandidate(ctx context.Context, col *ColDef, cols []*ColDef, verifySource bool) (string, bool) {
-	gen := col.GeneratedCol
-	origin := gen.OriginString
-	ctx = schemaExprRebindContext(ctx, gen.Expr)
-	names := make(map[string]string)
-	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
+	names, err := generatedColumnOriginNames(ctx, col.GeneratedCol.Expr, cols)
+	if err != nil {
+		return col.GeneratedCol.OriginString, false
+	}
+	return generatedColumnOriginCandidateWithNames(ctx, col, cols, names, verifySource, true)
+}
+
+// Only names referenced by the persisted expression can recover lost delimiters.
+func generatedColumnOriginNames(ctx context.Context, expr *Expr, cols []*ColDef) (map[string]string, error) {
+	var names map[string]string
+	err := visitGeneratedColumnRefs(expr, func(ref *plan.ColRef, _ *Expr) error {
 		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(cols) {
 			return moerr.NewInternalError(ctx, "invalid generated column reference")
 		}
 		name := cols[ref.ColPos].GetOriginCaseName()
 		if quoteGeneratedIdentifier(name) {
+			if names == nil {
+				names = make(map[string]string)
+			}
 			names[sqlcompat.ToLower(name)] = name
 		}
 		return nil
-	}); err != nil {
-		return origin, false
-	}
+	})
+	return names, err
+}
+
+// Write-time provenance must also recover parseable names: the archived
+// spelling can imitate a completely different expression, including CAST.
+func generatedColumnOriginCandidateWithNames(ctx context.Context, col *ColDef, cols []*ColDef, names map[string]string, verifySource, preserveParseableFallback bool) (string, bool) {
+	gen := col.GeneratedCol
+	origin := gen.OriginString
+	ctx = schemaExprRebindContext(ctx, gen.Expr)
 	hasLegacyRegMatch := strings.Contains(sqlcompat.ToLower(origin), "reg_match")
 	if len(names) == 0 && !verifySource && !hasLegacyRegMatch {
 		return origin, true
@@ -330,44 +345,50 @@ func generatedColumnOriginCandidate(ctx context.Context, col *ColDef, cols []*Co
 	// expressions, such as a legacy column name "a-b" parsed as subtraction.
 	// Complete-name recovery repairs lexical loss; preserve that fallback
 	// when the archive already has valid expression syntax.
-	stmt, _, parseErr := parseGeneratedColumnOrigin(ctx, origin, gen.IsStored)
-	if parseErr == nil {
-		stmt.Free()
-		for name := range names {
-			if !mysql.IsKeyword(name) {
-				delete(names, name)
+	var parseErr error
+	if preserveParseableFallback {
+		var stmt *tree.CreateTable
+		stmt, _, parseErr = parseGeneratedColumnOrigin(ctx, origin, gen.IsStored)
+		if parseErr == nil {
+			stmt.Free()
+			for name := range names {
+				if !mysql.IsKeyword(name) {
+					delete(names, name)
+				}
 			}
 		}
 	}
-	candidate, literals := quoteGeneratedKeywordTokens(origin, names)
-	if candidate != origin && matches(candidate) {
-		return candidate, true
-	}
-	stmt, spec, err := parseGeneratedColumnOrigin(ctx, candidate, gen.IsStored)
-	if err != nil && parseErr != nil && len(names) != 0 {
-		// Lost delimiters can pair up across two operands and look like a
-		// complete literal. Try splitting those tokens only after the
-		// literal-preserving spelling fails to parse.
-		recovered, recoveredLiterals := quoteGeneratedTokens(origin, names, true)
-		if recovered != candidate {
-			if matches(recovered) {
-				return recovered, true
-			}
-			if recoveredStmt, recoveredSpec, recoveredErr := parseGeneratedColumnOrigin(ctx, recovered, gen.IsStored); recoveredErr == nil {
-				// The recovered syntax can establish assignment provenance
-				// even when legacy integer alias widths prevent an exact rebind.
-				candidate, literals = recovered, recoveredLiterals
-				stmt, spec = recoveredStmt, recoveredSpec
-			}
+	verifyCandidate := func(candidate string, literals bool) (string, bool, error) {
+		if candidate != origin && matches(candidate) {
+			return candidate, true, nil
 		}
-	}
-	if stmt != nil {
+		stmt, spec, err := parseGeneratedColumnOrigin(ctx, candidate, gen.IsStored)
+		if err != nil {
+			return candidate, false, err
+		}
 		defer stmt.Free()
 		if literals {
 			attr := extractGeneratedAttr(spec)
 			attr.Expr = recoverGeneratedKeywordLiterals(attr.Expr, gen.Expr, cols)
 			if recovered := formatReplayableGeneratedColumnExpr(attr.Expr); matches(recovered) {
-				return recovered, true
+				return recovered, true, nil
+			}
+		}
+		return candidate, false, nil
+	}
+	candidate, literals := quoteGeneratedKeywordTokens(origin, names)
+	candidate, verified, err := verifyCandidate(candidate, literals)
+	if verified {
+		return candidate, true
+	}
+	if len(names) != 0 && (!preserveParseableFallback || err != nil && parseErr != nil) {
+		// Splitting complete literals requires a verified binding unless
+		// the literal-preserving candidate has no valid syntax.
+		recovered, recoveredLiterals := quoteGeneratedTokens(origin, names, true)
+		if recovered != candidate {
+			recovered, verified, recoveredErr := verifyCandidate(recovered, recoveredLiterals)
+			if verified || err != nil && recoveredErr == nil {
+				return recovered, verified
 			}
 		}
 	}
@@ -404,59 +425,70 @@ func quoteGeneratedTokens(origin string, names map[string]string, allowLiteralCo
 	scanner := mysql.NewScanner(dialect.MYSQL, origin)
 	defer mysql.PutScanner(scanner)
 	var tokens []token
+	// Both scan phases use the same complete-name and word-boundary rules.
+	// minEnd expresses how much of the current SQL token must be consumed.
+	matchComplexName := func(prePos, offset, minEnd int) bool {
+		for _, name := range complexNames {
+			spelling := names[name]
+			leadingWS := len(spelling) - len(strings.TrimLeft(spelling, " \t\r\n"))
+			start := offset - leadingWS
+			end := start + len(spelling)
+			if start < prePos || end > len(origin) || end < minEnd ||
+				leadingWS == 0 && start > 0 && generatedIdentifierWordByte(origin[start-1]) ||
+				end < len(origin) && generatedIdentifierWordByte(origin[end]) ||
+				sqlcompat.ToLower(origin[start:end]) != name {
+				continue
+			}
+			tokens = append(tokens, token{kind: mysql.QUOTE_ID, start: start, end: end, replacement: sqlquote.Ident(spelling)})
+			scanner.Pos = end
+			scanner.CommentFlag = false
+			return true
+		}
+		return false
+	}
 	for {
 		prePos := scanner.Pos
-		kind, word := scanner.ScanWithComments()
-		if kind <= 0 || kind == mysql.EofChar() {
+		offset := len(origin) - len(strings.TrimLeft(origin[prePos:], " \t\r\n"))
+		if offset >= len(origin) {
 			break
 		}
-		// Executable comments are scanned recursively, which advances PrePos
-		// beyond the opening delimiter. A bound name may include that prefix.
-		if !strings.HasPrefix(strings.TrimLeft(origin[prePos:], " \t\r\n"), "/*!") {
-			prePos = scanner.PrePos
-		}
-		offset := len(origin) - len(strings.TrimLeft(origin[prePos:], " \t\r\n"))
 		var prev int
 		if len(tokens) > 0 {
 			prev = tokens[len(tokens)-1].kind
 		}
-		// Only operand positions can contain a lost column delimiter. In
-		// particular, a comment after a complete value stays a comment.
-		var replacement string
-		if canPrecedeGeneratedColumnOperand(prev) {
-			for _, name := range complexNames {
-				spelling := names[name]
-				leadingWS := len(spelling) - len(strings.TrimLeft(spelling, " \t\r\n"))
-				start := offset - leadingWS
-				end := start + len(spelling)
-				if start < prePos || end > len(origin) ||
-					leadingWS == 0 && start > 0 && generatedIdentifierWordByte(origin[start-1]) ||
-					end < len(origin) && generatedIdentifierWordByte(origin[end]) {
-					continue
+		operand := len(complexNames) > 0 && canPrecedeGeneratedColumnOperand(prev)
+		// An executable comment can recursively scan past its terminator
+		// to the next token or EOF. Recover any bound comment-shaped name
+		// before letting the scanner interpret the opening delimiter.
+		if operand && (strings.HasPrefix(origin[offset:], "/*") || strings.HasPrefix(origin[offset:], "#") ||
+			strings.HasPrefix(origin[offset:], "--") || strings.HasPrefix(origin[offset:], "//")) &&
+			matchComplexName(prePos, offset, offset) {
+			continue
+		}
+		kind, word := scanner.ScanWithComments()
+		if kind <= 0 || kind == mysql.EofChar() {
+			break
+		}
+		if operand {
+			prePos = scanner.PrePos
+			offset = len(origin) - len(strings.TrimLeft(origin[prePos:], " \t\r\n"))
+			minEnd := scanner.Pos
+			switch kind {
+			case mysql.COMMENT, mysql.LEX_ERROR:
+				// The scanner may consume the whole remaining expression.
+				minEnd = offset
+			case mysql.STRING, mysql.QUOTE_ID, mysql.HEXNUM, mysql.BIT_LITERAL:
+				if allowLiteralCollision {
+					minEnd = offset
+				} else {
+					minEnd++
 				}
-				switch kind {
-				case mysql.COMMENT, mysql.LEX_ERROR:
-					// The scanner may consume the whole remaining expression.
-				case mysql.STRING, mysql.QUOTE_ID, mysql.HEXNUM, mysql.BIT_LITERAL:
-					if !allowLiteralCollision && end <= scanner.Pos {
-						continue
-					}
-				default:
-					if end < scanner.Pos {
-						continue
-					}
-				}
-				if sqlcompat.ToLower(origin[start:end]) != name {
-					continue
-				}
-				replacement = sqlquote.Ident(spelling)
-				tokens = append(tokens, token{kind: mysql.QUOTE_ID, start: start, end: end, replacement: replacement})
-				scanner.Pos = end
-				scanner.CommentFlag = false
-				break
+			}
+			if matchComplexName(prePos, offset, minEnd) {
+				continue
 			}
 		}
-		if replacement != "" || kind == mysql.COMMENT {
+		if kind == mysql.COMMENT {
 			continue
 		}
 		if kind == mysql.LEX_ERROR {

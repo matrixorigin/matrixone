@@ -506,7 +506,7 @@ func TestIntegerAssignment15345GeneratedReservedArchiveBinding(t *testing.T) {
 	require.NoError(t, err)
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
-	require.Len(t, fixtures, 82)
+	require.Len(t, fixtures, 106)
 	for _, storage := range []string{"STORED", "VIRTUAL"} {
 		for _, tc := range []struct{ name, expression, archive string }{
 			{"c5b", "`order`", "order"},
@@ -640,6 +640,18 @@ func TestIntegerAssignment15345GeneratedReleaseProvenance(t *testing.T) {
 			{"c8_literal", "`# total` BIGINT", "TINYINT UNSIGNED", "CAST('# total' AS TINYINT UNSIGNED)", "cast('# total' as tinyint unsigned)", false, 8},
 			{"c8_castname_paren", "`cast(x as tinyint unsigned)` BIGINT", "TINYINT UNSIGNED", "((`cast(x as tinyint unsigned)`))", "((cast(x as tinyint unsigned)))", true, 8},
 			{"c8_pair_alias", "`'a` BIGINT", "BIGINT UNSIGNED", "CAST(`'a` + `'a` AS UNSIGNED INT)", "cast('a + 'a as int unsigned)", false, 64},
+			{"c9_gap", "`/*!50000 */` BIGINT", "TINYINT UNSIGNED", "1 + `/*!50000 */`", "(1 + /*!50000 */)", true, 8},
+			{"c9_gap_cast", "`/*!50000 */` BIGINT", "TINYINT UNSIGNED", "CAST(1 + `/*!50000 */` AS TINYINT UNSIGNED)", "cast(1 + /*!50000 */ as tinyint unsigned)", false, 8},
+			{"c9_gap_bare_cast", "`/*!50000 */` BIGINT", "TINYINT UNSIGNED", "CAST(`/*!50000 */` AS TINYINT UNSIGNED)", "cast(/*!50000 */ as tinyint unsigned)", false, 8},
+			{"c9_gap_bare", "`/*!50000 */` BIGINT", "TINYINT UNSIGNED", "`/*!50000 */`", "/*!50000 */", true, 8},
+			{"c9_gap_ws", "` /*!50000 */` BIGINT", "TINYINT UNSIGNED", "1 + ` /*!50000 */`", "(1 +  /*!50000 */)", true, 8},
+			{"c9_gap_pair", "`/*!50000` BIGINT, `*/` BIGINT", "TINYINT UNSIGNED", "`/*!50000` + `*/`", "(/*!50000 + */)", true, 8},
+			{"c9_castgap", "`cast(x` BIGINT, `y as tinyint unsigned)` BIGINT", "TINYINT UNSIGNED", "`cast(x` + `y as tinyint unsigned)`", "(cast(x + y as tinyint unsigned))", true, 8},
+			{"c9_castgap_real", "`cast(x` BIGINT, `y as tinyint unsigned)` BIGINT, x BIGINT, y BIGINT", "TINYINT UNSIGNED", "`cast(x` + `y as tinyint unsigned)`", "(cast(x + y as tinyint unsigned))", true, 8},
+			{"c9_inv", "`x as tinyint unsigned) + cast(y` BIGINT", "TINYINT UNSIGNED", "CAST(`x as tinyint unsigned) + cast(y` AS TINYINT UNSIGNED)", "cast(x as tinyint unsigned) + cast(y as tinyint unsigned)", false, 8},
+			{"c9_alias_gap", "`cast(x` BIGINT, `y as unsigned integer)` BIGINT", "BIGINT UNSIGNED", "`cast(x` + `y as unsigned integer)`", "(cast(x + y as unsigned integer))", true, 64},
+			{"c9_alias_inv", "`x as int unsigned) + cast(y` BIGINT", "BIGINT UNSIGNED", "CAST(`x as int unsigned) + cast(y` AS UNSIGNED INTEGER)", "cast(x as int unsigned) + cast(y as integer unsigned)", false, 64},
+			{"c9_ab", "`a-b` BIGINT, a BIGINT, b BIGINT", "TINYINT UNSIGNED", "`a-b`", "a-b", true, 8},
 		} {
 			t.Run(storage+"/"+tc.name, func(t *testing.T) {
 				mock := NewMockOptimizer(false)
@@ -647,6 +659,16 @@ func TestIntegerAssignment15345GeneratedReleaseProvenance(t *testing.T) {
 				require.NoError(t, err)
 				table := ddl.GetDdl().GetCreateTable().TableDef
 				col := FindColumn(table.Cols, "g")
+				if strings.HasPrefix(tc.name, "c9_") {
+					t.Run("fresh", func(t *testing.T) {
+						got := generatedArchiveInsertProjection(t, mock, table, col, true)
+						if tc.assignment {
+							require.Equal(t, "cast_ignore", got.GetF().GetFunc().GetObjName())
+						} else {
+							require.Equal(t, col.GeneratedCol.Expr, got)
+						}
+					})
+				}
 				var released planpb.GeneratedCol
 				fixture := fixtures[strings.ToLower(storage)+"_"+tc.name]
 				require.NotEmpty(t, fixture)
@@ -655,7 +677,7 @@ func TestIntegerAssignment15345GeneratedReleaseProvenance(t *testing.T) {
 				require.Equal(t, storage == "STORED", released.IsStored)
 				require.Equal(t, tc.width, released.Expr.Typ.Width)
 				overload := int32(0)
-				if tc.name == "c8_hash_alias" {
+				if tc.name == "c8_hash_alias" || tc.name == "c9_alias_inv" {
 					overload = 1
 				}
 				require.Equal(t, function.EncodeOverloadID(function.CAST, overload), released.Expr.GetF().GetFunc().GetObj())
@@ -779,6 +801,15 @@ func TestIntegerAssignment15345GeneratedLexicalRecovery(t *testing.T) {
 		{" total", "(total + 1)", "(total + 1)"},
 		{"/*!50000 total */", "/*!50000 total */ + 'a'", "`/*!50000 total */` + 'a'"},
 		{"/*!50000 total", "/*!50000 total + 1", "`/*!50000 total` + 1"},
+		{"/*!50000 */", "(1 + /*!50000 */)", "(1 + `/*!50000 */`)"},
+		{"/*!50000 */", "1 + /*!50000 */", "1 + `/*!50000 */`"},
+		{"/*!50000 */", "/*!50000 */", "`/*!50000 */`"},
+		{" /*!50000 */", "(1 +  /*!50000 */)", "(1 + ` /*!50000 */`)"},
+		{"/*!50000 */", "1 + /*!50000 2 */", "1 + /*!50000 2 */"},
+		{"/*!50000 */", "x /*!50000 */", "x /*!50000 */"},
+		{"/*!50000 */", "cast(x as tinyint unsigned) /*!50000 */", "cast(x as tinyint unsigned) /*!50000 */"},
+		{"/*!50000 */", "/* note */ x", "/* note */ x"},
+		{"/*!50000 */", "(1 + /*!50000 */x)", "(1 + /*!50000 */x)"},
 		{"# total", "x <= # total", "x <= `# total`"},
 		{"# total", "x <=> # total", "x <=> `# total`"},
 		{"# total", "x IS NOT # total", "x IS NOT `# total`"},
@@ -824,6 +855,48 @@ func TestIntegerAssignment15345GeneratedLexicalReplay(t *testing.T) {
 			require.Equal(t, tc.want, origin)
 		})
 	}
+}
+
+// These archived spellings exercise the parser fallback independently of
+// release catalog fixtures. In particular, already valid comment syntax must
+// be retained even when a referenced column has the spelling of the comment.
+func TestIntegerAssignment15345GeneratedProvenanceRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		column, expression, origin string
+		assignment                 bool
+	}{
+		{"/*!50000 */", "`/*!50000 */` + 1", "`/*!50000 */` + 1 /*!50000 */", true},
+		{"/*!50000 */", "`/*!50000 */` + 2", "`/*!50000 */` + /*!50000 2 */", true},
+		{"/*!50000 */", "CAST(`/*!50000 */` AS TINYINT UNSIGNED)", "cast(`/*!50000 */` as tinyint unsigned) /*!50000 */", false},
+		{"/* note */", "`/* note */` + 1", "/* note */ `/* note */` + 1", true},
+		{"'a'", "`'a'` + 1", "('a' + 1)", true},
+		{"x", "x", "x +", false},
+		{"order total", "`order total`", "order total +", false},
+	} {
+		t.Run(tc.origin, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			ddl, err := buildSingleStmt(mock, t, "CREATE TABLE origin_archive (id INT PRIMARY KEY, `"+tc.column+"` BIGINT, g TINYINT UNSIGNED AS ("+tc.expression+") STORED)")
+			require.NoError(t, err)
+			table := ddl.GetDdl().GetCreateTable().TableDef
+			col := FindColumn(table.Cols, "g")
+			col.GeneratedCol.OriginString = tc.origin
+			require.Equal(t, tc.assignment, isGeneratedIntegerAssignmentCast(t.Context(), col, table.Cols))
+		})
+	}
+	t.Run("invalid archived column ordinal", func(t *testing.T) {
+		mock := NewMockOptimizer(false)
+		ddl, err := buildSingleStmt(mock, t, "CREATE TABLE origin_archive (id INT PRIMARY KEY, x BIGINT, g TINYINT UNSIGNED AS (CAST(x AS TINYINT UNSIGNED)) STORED)")
+		require.NoError(t, err)
+		table := ddl.GetDdl().GetCreateTable().TableDef
+		col := FindColumn(table.Cols, "g")
+		ref := col.GeneratedCol.Expr.GetF().Args[0].GetCol()
+		require.NotNil(t, ref)
+		ref.ColPos = int32(len(table.Cols))
+		origin, verified := generatedColumnOrigin(t.Context(), col, table.Cols)
+		require.False(t, verified)
+		require.Equal(t, col.GeneratedCol.OriginString, origin)
+		require.False(t, isGeneratedIntegerAssignmentCast(t.Context(), col, table.Cols))
+	})
 }
 
 // Use the INSERT projection builder with identity inputs, preserving the

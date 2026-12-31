@@ -1357,7 +1357,7 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 	require.NoError(t, err)
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
-	require.Len(t, fixtures, 82)
+	require.Len(t, fixtures, 106)
 	withCastWarningConn(t, func(ctx context.Context, cn ServiceOperator, dbName string, conn *sql.Conn, wire *castWarningWireConn) {
 		exec := func(t *testing.T, sql string) {
 			t.Helper()
@@ -1538,6 +1538,141 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 								var value, g string
 								require.NoError(t, conn.QueryRowContext(ctx, "SELECT "+column+",g FROM composed WHERE id=1").Scan(&value, &g))
 								require.Equal(t, wantValue, value)
+								require.Equal(t, wantG, g)
+							}
+						})
+					}
+				})
+			}
+		}
+	})
+}
+
+// Test exact release catalog expressions whose unquoted origin can look like
+// executable comments, explicit CAST syntax, or an unrelated arithmetic expression.
+func TestIntegerAssignment15345GeneratedCollisionWire(t *testing.T) {
+	data, err := os.ReadFile("../sql/plan/testdata/integer_assignment_15345_v429.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	withCastWarningConn(t, func(ctx context.Context, cn ServiceOperator, dbName string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		exec(t, "SET sql_mode='STRICT_ALL_TABLES'")
+		for _, storage := range []string{"STORED", "VIRTUAL"} {
+			for _, tc := range []struct {
+				name, source, target, expression, archive         string
+				columns, input, seed, seedG, clamp, explicitValue string
+				assignment                                        bool
+			}{
+				{"c9_gap", "`/*!50000 */` BIGINT", "TINYINT UNSIGNED", "1 + `/*!50000 */`", "(1 + /*!50000 */)", "`/*!50000 */`", "300", "1", "2", "255", "", true},
+				{"c9_gap_cast", "`/*!50000 */` BIGINT", "TINYINT UNSIGNED", "CAST(1 + `/*!50000 */` AS TINYINT UNSIGNED)", "cast(1 + /*!50000 */ as tinyint unsigned)", "`/*!50000 */`", "300", "1", "2", "255", "", false},
+				{"c9_gap_bare_cast", "`/*!50000 */` BIGINT", "TINYINT UNSIGNED", "CAST(`/*!50000 */` AS TINYINT UNSIGNED)", "cast(/*!50000 */ as tinyint unsigned)", "`/*!50000 */`", "300", "1", "1", "255", "", false},
+				{"c9_gap_bare", "`/*!50000 */` BIGINT", "TINYINT UNSIGNED", "`/*!50000 */`", "/*!50000 */", "`/*!50000 */`", "300", "1", "1", "255", "", true},
+				{"c9_gap_ws", "` /*!50000 */` BIGINT", "TINYINT UNSIGNED", "1 + ` /*!50000 */`", "(1 +  /*!50000 */)", "` /*!50000 */`", "300", "1", "2", "255", "", true},
+				{"c9_gap_pair", "`/*!50000` BIGINT, `*/` BIGINT", "TINYINT UNSIGNED", "`/*!50000` + `*/`", "(/*!50000 + */)", "`/*!50000`,`*/`", "150,150", "1,1", "2", "255", "", true},
+				{"c9_castgap", "`cast(x` BIGINT, `y as tinyint unsigned)` BIGINT", "TINYINT UNSIGNED", "`cast(x` + `y as tinyint unsigned)`", "(cast(x + y as tinyint unsigned))", "`cast(x`,`y as tinyint unsigned)`", "150,150", "1,1", "2", "255", "", true},
+				{"c9_castgap_real", "`cast(x` BIGINT, `y as tinyint unsigned)` BIGINT, x BIGINT, y BIGINT", "TINYINT UNSIGNED", "`cast(x` + `y as tinyint unsigned)`", "(cast(x + y as tinyint unsigned))", "`cast(x`,`y as tinyint unsigned)`,x,y", "150,150,3,4", "1,1,1,1", "2", "255", "", true},
+				{"c9_inv", "`x as tinyint unsigned) + cast(y` BIGINT", "TINYINT UNSIGNED", "CAST(`x as tinyint unsigned) + cast(y` AS TINYINT UNSIGNED)", "cast(x as tinyint unsigned) + cast(y as tinyint unsigned)", "`x as tinyint unsigned) + cast(y`", "300", "1", "1", "255", "", false},
+				{"c9_alias_gap", "`cast(x` BIGINT, `y as unsigned integer)` BIGINT", "BIGINT UNSIGNED", "`cast(x` + `y as unsigned integer)`", "(cast(x + y as unsigned integer))", "`cast(x`,`y as unsigned integer)`", "-1,-1", "1,1", "2", "0", "", true},
+				{"c9_alias_inv", "`x as int unsigned) + cast(y` BIGINT", "BIGINT UNSIGNED", "CAST(`x as int unsigned) + cast(y` AS UNSIGNED INTEGER)", "cast(x as int unsigned) + cast(y as integer unsigned)", "`x as int unsigned) + cast(y`", "-1", "1", "1", "255", "18446744073709551615", false},
+				{"c9_ab", "`a-b` BIGINT, a BIGINT, b BIGINT", "TINYINT UNSIGNED", "`a-b`", "a-b", "`a-b`,a,b", "300,5,4", "1,1,1", "1", "255", "", true},
+			} {
+				t.Run(storage+"/"+tc.name, func(t *testing.T) {
+					var ordinary *mysql.MySQLError
+					if !tc.assignment {
+						exec(t, "CREATE TABLE ordinary_source ("+tc.source+")")
+						defer exec(t, "DROP TABLE ordinary_source")
+						exec(t, "INSERT INTO ordinary_source VALUES ("+tc.input+")")
+						var value string
+						err := conn.QueryRowContext(ctx, "SELECT "+tc.expression+" FROM ordinary_source").Scan(&value)
+						if tc.explicitValue == "" {
+							require.ErrorAs(t, err, &ordinary)
+						} else {
+							require.NoError(t, err)
+							require.Equal(t, tc.explicitValue, value)
+						}
+					}
+					ddl := "CREATE TABLE composed (id INT PRIMARY KEY, " + tc.source + ", g " + tc.target + " AS (" + tc.expression + ") " + storage + ")"
+					exec(t, strings.Replace(ddl, "TABLE composed", "TABLE template", 1))
+					defer exec(t, "DROP TABLE template")
+					fixture := fixtures[strings.ToLower(storage)+"_"+tc.name]
+					require.NotEmpty(t, fixture)
+					createStoredLegacyGeneratedTable(t, ctx, cn, dbName, ddl, fixture)
+					defer exec(t, "DROP TABLE composed")
+					var tableID uint64
+					require.NoError(t, conn.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE account_id=0 AND reldatabase=? AND relname='composed'", dbName).Scan(&tableID))
+					checkCatalog := func(t *testing.T) {
+						t.Helper()
+						var currentID uint64
+						require.NoError(t, conn.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE account_id=0 AND reldatabase=? AND relname='composed'", dbName).Scan(&currentID))
+						require.Equal(t, tableID, currentID)
+						var raw []byte
+						require.NoError(t, conn.QueryRowContext(ctx, "SELECT attr_generated FROM mo_catalog.mo_columns WHERE account_id=0 AND att_database=? AND att_relname_id=? AND attname='g'", dbName, tableID).Scan(&raw))
+						require.Equal(t, fixture, raw)
+						var gen plan.GeneratedCol
+						require.NoError(t, gen.Unmarshal(raw))
+						require.Equal(t, tc.archive, gen.OriginString)
+						require.Equal(t, storage == "STORED", gen.IsStored)
+					}
+					checkCatalog(t)
+					// Each source column is quoted in the DML and the resulting row is
+					// checked in full, including the unrelated x/y control columns.
+					columns := strings.Split(tc.columns, ",")
+					inputs := strings.Split(tc.input, ",")
+					sets := make([]string, len(columns))
+					for i, column := range columns {
+						sets[i] = column + "=" + inputs[i]
+					}
+					for _, operation := range []string{"INSERT", "INSERT IGNORE", "UPDATE", "UPDATE IGNORE"} {
+						t.Run(operation, func(t *testing.T) {
+							exec(t, "DELETE FROM composed WHERE id=1")
+							update := strings.HasPrefix(operation, "UPDATE")
+							query := operation + " INTO composed(id," + tc.columns + ") VALUES (1," + tc.input + ")"
+							if update {
+								exec(t, "INSERT INTO composed(id,"+tc.columns+") VALUES (1,"+tc.seed+")")
+								require.Zero(t, wire.LastWarningCount(t))
+								query = operation + " composed SET " + strings.Join(sets, ",") + " WHERE id=1"
+							}
+							_, err := conn.ExecContext(ctx, query)
+							wantCount, wantValues, wantG := 1, tc.input, tc.clamp
+							if tc.assignment && strings.HasSuffix(operation, "IGNORE") {
+								require.NoError(t, err, query)
+								require.EqualValues(t, 1, wire.LastWarningCount(t))
+								warnings := readShowWarnings(t, ctx, conn)
+								require.Len(t, warnings, 1)
+								require.EqualValues(t, 1264, warnings[0].Code)
+								require.Contains(t, warnings[0].Message, "'g'")
+							} else if tc.explicitValue != "" {
+								require.NoError(t, err, query)
+								require.Zero(t, wire.LastWarningCount(t))
+								wantG = tc.explicitValue
+							} else {
+								var actual *mysql.MySQLError
+								require.ErrorAs(t, err, &actual, query)
+								if tc.assignment {
+									require.EqualValues(t, 1264, actual.Number)
+								} else {
+									require.Equal(t, ordinary.Number, actual.Number)
+									require.Equal(t, ordinary.Message, actual.Message)
+								}
+								if update {
+									wantValues, wantG = tc.seed, tc.seedG
+								} else {
+									wantCount = 0
+								}
+							}
+							checkCatalog(t)
+							var count int
+							require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM composed").Scan(&count))
+							require.Equal(t, wantCount, count)
+							if count == 1 {
+								var values, g string
+								require.NoError(t, conn.QueryRowContext(ctx, "SELECT CONCAT_WS(',',"+tc.columns+"),g FROM composed WHERE id=1").Scan(&values, &g))
+								require.Equal(t, wantValues, values)
 								require.Equal(t, wantG, g)
 							}
 						})

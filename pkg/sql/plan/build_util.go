@@ -1450,29 +1450,33 @@ func (builder *QueryBuilder) generatedColumnAssignmentExpr(col *ColDef, isIgnore
 func isGeneratedIntegerAssignmentCast(ctx context.Context, col *ColDef, cols []*ColDef) bool {
 	gen := col.GeneratedCol
 	origin := gen.OriginString
-	// The released formatter can make a bare column name look like CAST
-	// syntax. The persisted operand identifies the actual referenced column.
-	if fn := gen.Expr.GetF(); fn != nil && len(fn.Args) == 2 {
-		if ref := fn.Args[0].GetCol(); ref != nil && ref.RelPos == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(cols) {
-			name := cols[ref.ColPos].GetOriginCaseName()
-			if generatedBareColumnOriginMatches(origin, name) {
-				return true
+	names, err := generatedColumnOriginNames(ctx, gen.Expr, cols)
+	if err != nil {
+		return false
+	}
+	resolved, verified := origin, false
+	if len(names) != 0 {
+		// A parseable origin is ambiguous until it is bound against the
+		// actual referenced columns. Fresh quoted SQL verifies immediately.
+		resolved, verified = generatedColumnOriginCandidateWithNames(ctx, col, cols, names, false, false)
+	}
+	stmt, spec, err := parseGeneratedColumnOrigin(ctx, resolved, gen.IsStored)
+	if err != nil && !verified {
+		if len(names) == 0 {
+			// Ordinary column names need no rebind on the parse fast path.
+			// Legacy reg_match spelling can still require token recovery.
+			resolved, _ = generatedColumnOriginCandidateWithNames(ctx, col, cols, names, false, false)
+			if resolved != origin {
+				stmt, spec, err = parseGeneratedColumnOrigin(ctx, resolved, gen.IsStored)
 			}
+		} else if resolved != origin {
+			// Width loss in legacy aliases can prevent exact rebind. Use
+			// the original syntax if the recovered spelling cannot parse.
+			stmt, spec, err = parseGeneratedColumnOrigin(ctx, origin, gen.IsStored)
 		}
 	}
-	stmt, spec, err := parseGeneratedColumnOrigin(ctx, origin, gen.IsStored)
 	if err != nil {
-		// Reuse the replay path's bound-column-aware token recovery. The
-		// candidate can be sufficient for root provenance even when the
-		// archived integer aliases cannot be rebound to the exact widths.
-		recovered, _ := generatedColumnOriginCandidate(ctx, col, cols, false)
-		if recovered == origin {
-			return false
-		}
-		stmt, spec, err = parseGeneratedColumnOrigin(ctx, recovered, gen.IsStored)
-		if err != nil {
-			return false
-		}
+		return false
 	}
 	defer stmt.Free()
 	ast := unwrapParenExpr(extractGeneratedAttr(spec).Expr)
@@ -1489,22 +1493,6 @@ func isGeneratedIntegerAssignmentCast(ctx context.Context, col *ColDef, cols []*
 		return false
 	}
 	return matchesGeneratedCastChain(ctx, cast, fn.Args[0])
-}
-
-// Parentheses in released SQL can surround a delimiter-stripped bare name.
-// Check the exact name at every outer parenthesis depth, without treating a
-// CAST wrapper around that name as another bare column reference.
-func generatedBareColumnOriginMatches(origin, name string) bool {
-	for {
-		if SameColumnName(origin, name) || SameColumnName(strings.TrimSpace(origin), name) {
-			return true
-		}
-		origin = strings.TrimSpace(origin)
-		if len(origin) < 2 || origin[0] != '(' || origin[len(origin)-1] != ')' {
-			return false
-		}
-		origin = origin[1 : len(origin)-1]
-	}
 }
 
 // matchesGeneratedCastChain aligns only leading explicit integer conversions.
