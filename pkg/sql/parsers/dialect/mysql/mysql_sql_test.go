@@ -71,6 +71,21 @@ func (tc sqlFormatCase) check(t *testing.T, lower int64, opts ...tree.FmtCtxOpti
 	}
 }
 
+func TestTransactionCompletionOptions(t *testing.T) {
+	for _, verb := range []string{"commit", "rollback"} {
+		for _, suffix := range []string{
+			" and chain", " and chain no release", " and no chain",
+			" and no chain release", " and no chain no release", " release", " no release",
+		} {
+			formatsAs(verb+" work"+suffix, verb+suffix).check(t, 1)
+		}
+		for _, suffix := range []string{" work work", " and chain release", " work and chain release", " release and chain"} {
+			_, err := ParseOne(t.Context(), verb+suffix, 1)
+			require.Error(t, err, verb+suffix)
+		}
+	}
+}
+
 func TestUseWithoutDatabase(t *testing.T) {
 	formatsAs("use ", "use").check(t, 1)
 }
@@ -3900,8 +3915,8 @@ func TestValid(t *testing.T) {
 		formatsAs("alter account config set MYSQL_COMPATIBILITY_MODE a = 1", "set global a = 1"),
 		roundTripSQL("set a = 1"),
 		roundTripSQL("rollback"),
-		formatsAs("rollback and chain no release", "rollback"),
-		formatsAs("commit and chain no release", "commit"),
+		roundTripSQL("rollback and chain no release"),
+		roundTripSQL("commit and chain no release"),
 		roundTripSQL("commit"),
 		roundTripSQL("start transaction read only"),
 		roundTripSQL("start transaction read write"),

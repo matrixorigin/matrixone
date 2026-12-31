@@ -10390,20 +10390,29 @@ func TestOnlyFullGroupByEnumColumnValidation(t *testing.T) {
 
 func TestTcl(t *testing.T) {
 	mock := newTestOptimizer(t)
-	// should pass
-	sqls := []string{
-		"start transaction",
-		"start transaction read write",
-		"begin",
-		"commit and chain",
-		"commit and chain no release",
-		"rollback and chain",
+	runTestShouldPass(mock, t, []string{"start transaction", "start transaction read write", "begin"}, false, false)
+	for _, tc := range []struct {
+		suffix string
+		want   plan.TransationCompletionType
+	}{
+		{"", plan.TransationCompletionType_NO_CHAIN},
+		{" and chain", plan.TransationCompletionType_CHAIN},
+		{" and chain no release", plan.TransationCompletionType_CHAIN},
+		{" work and no chain release", plan.TransationCompletionType_RELEASE},
+		{" no release", plan.TransationCompletionType_NO_CHAIN},
+	} {
+		for _, verb := range []string{"commit", "rollback"} {
+			t.Run(verb+tc.suffix, func(t *testing.T) {
+				p, err := runOneStmt(mock, t, verb+tc.suffix)
+				require.NoError(t, err)
+				if verb == "commit" {
+					require.Equal(t, tc.want, p.GetTcl().GetCommit().CompletionType)
+				} else {
+					require.Equal(t, tc.want, p.GetTcl().GetRollback().CompletionType)
+				}
+			})
+		}
 	}
-	runTestShouldPass(mock, t, sqls, false, false)
-
-	// should error
-	sqls = []string{}
-	runTestShouldError(mock, t, sqls)
 }
 
 func TestDdl(t *testing.T) {

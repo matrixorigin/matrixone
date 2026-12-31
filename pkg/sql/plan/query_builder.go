@@ -123,6 +123,9 @@ func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Con
 	if function.LegacyTemporalNullability(ctx.GetContext()) {
 		bound = function.WithLegacyTemporalNullability(bound)
 	}
+	if function.LegacyTimeDuration(ctx.GetContext()) {
+		bound = function.WithLegacyTimeDuration(bound)
+	}
 	if function.LegacyTimeNullability(ctx.GetContext()) {
 		bound = function.WithLegacyTimeNullability(bound)
 	}
