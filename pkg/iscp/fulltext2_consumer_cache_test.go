@@ -222,6 +222,7 @@ func TestRunFulltext2RefreshesIdleCacheAfterNonEmptyCDCFlush(t *testing.T) {
 	cnEngine := mock_frontend.NewMockEngine(ctrl)
 	txnClient := mock_frontend.NewMockTxnClient(ctrl)
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Optimistic})
 	cnEngine.EXPECT().LatestLogtailAppliedTime().Return(timestamp.Timestamp{})
 	txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(txnOp, nil)
 	cnEngine.EXPECT().New(gomock.Any(), txnOp).Return(nil)

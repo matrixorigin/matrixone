@@ -146,22 +146,22 @@ func NewRenameTableReq(did, tid uint64, old, new string) *AlterTableReq {
 }
 
 func NewAddColumnReq(did, tid uint64, name string, typ plan.Type, insertAt int32) *AlterTableReq {
+	return NewAddColumnDefReq(did, tid, &plan.ColDef{
+		Name:       strings.ToLower(name),
+		OriginName: name,
+		Typ:        typ,
+		Default:    &plan.Default{NullAbility: true},
+	}, insertAt)
+}
+
+func NewAddColumnDefReq(did, tid uint64, column *plan.ColDef, insertAt int32) *AlterTableReq {
 	return &AlterTableReq{
 		DbId:    did,
 		TableId: tid,
 		Kind:    AlterKind_AddColumn,
 		Operation: &AlterTableReq_AddColumn{
 			&AlterTableAddColumn{
-				Column: &plan.ColDef{
-					Name:       strings.ToLower(name),
-					OriginName: name,
-					Typ:        typ,
-					Default: &plan.Default{
-						NullAbility:  true,
-						Expr:         nil,
-						OriginString: "",
-					},
-				},
+				Column:         column,
 				InsertPosition: insertAt,
 			},
 		},

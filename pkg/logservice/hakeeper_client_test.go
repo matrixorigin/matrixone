@@ -1568,6 +1568,7 @@ func TestHAKeeperClientRetryableError(t *testing.T) {
 		{name: "connection reset text is not a transport error", err: errors.New("connection reset by peer"), want: false},
 		{name: "context canceled", err: context.Canceled, want: false},
 		{name: "context deadline", err: context.DeadlineExceeded, want: false},
+		{name: "absent shard", err: dragonboat.ErrShardNotFound, want: false},
 		{name: "raft timeout", err: dragonboat.ErrTimeout, want: false},
 		{name: "invalid input", err: moerr.NewInvalidInput(ctx, "invalid"), want: false},
 	}
@@ -1624,6 +1625,52 @@ func TestAllocateIDRetriesPrepareClientError(t *testing.T) {
 	require.Equal(t, uint64(42), firstID)
 	require.Equal(t, 2, attempts)
 	require.Equal(t, 1, sendCalls)
+}
+
+func TestAllocateIDRetriesPendingHAKeeperDiscovery(t *testing.T) {
+	s := newPendingHAKeeperService(t)
+	var sends atomic.Int32
+	ready := startMembershipPeer(t, func(req pb.Request) pb.Response {
+		switch req.Method {
+		case pb.CHECK_HAKEEPER:
+			return pb.Response{IsHAKeeper: true}
+		case pb.CN_ALLOCATE_ID:
+			sends.Add(1)
+			assert.Equal(t, &pb.CNAllocateID{Batch: 2}, req.CNAllocateID)
+			return pb.Response{AllocateID: &pb.AllocateIDResponse{FirstID: 42}}
+		default:
+			t.Errorf("unexpected method %s", req.Method)
+			return pb.Response{ErrorCode: uint32(moerr.ErrNotSupported)}
+		}
+	})
+
+	original := newHAKeeperClientFunc
+	t.Cleanup(func() { newHAKeeperClientFunc = original })
+	var attempts int
+	var discoveryErr error
+	newHAKeeperClientFunc = func(ctx context.Context, sid string, cfg HAKeeperClientConfig) (*hakeeperClient, error) {
+		attempts++
+		if attempts == 1 {
+			client, err := newHAKeeperClient(ctx, sid, cfg)
+			discoveryErr = err
+			return client, err
+		}
+		return connectToHAKeeper(ctx, sid, []string{ready}, cfg)
+	}
+
+	c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{
+		DiscoveryAddress: s.cfg.LogServiceServiceAddr(),
+		AllocateIDBatch:  2,
+	}}
+	defer func() { assert.NoError(t, c.Close()) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	id, err := c.AllocateID(ctx)
+	require.NoError(t, err, "prepares=%d sends=%d", attempts, sends.Load())
+	require.True(t, moerr.IsMoErrCode(discoveryErr, moerr.ErrNoHAKeeper), "first discovery: %v", discoveryErr)
+	require.Equal(t, 2, attempts)
+	require.Equal(t, int32(1), sends.Load())
+	require.Equal(t, uint64(42), id)
 }
 
 func TestAllocateIDRetriesPrepareClientErrorUntilContextDone(t *testing.T) {

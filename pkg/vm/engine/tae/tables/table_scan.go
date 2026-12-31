@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -35,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 type preservePhysicalRowsKey struct{}
@@ -360,8 +362,11 @@ func ScanSysTableByKey(
 				// Read the other columns only if the key is there.
 				sorted := schema.ColDefs[keyIdx].IsSortKey() && obj.IsSorted()
 				var err error
-				if from, to, err = rowsWithKey(scanCtx, entry, readTxn, schema, keyIdx, &blkid, key, sorted); err != nil {
-					return err
+				var found bool
+				if from, to, found = inMemoryRowsWithKey(obj, readTxn, schema.ColDefs[keyIdx], key); !found {
+					if from, to, err = rowsWithKey(scanCtx, entry, readTxn, schema, keyIdx, &blkid, key, sorted); err != nil {
+						return err
+					}
 				}
 				if from == to {
 					continue
@@ -482,6 +487,21 @@ func blocksByKey(ctx context.Context, obj *catalog.ObjectEntry, col *catalog.Col
 	}, nil
 }
 
+// inMemoryRowsWithKey is rowsWithKey for objects in memory that have an index on
+// the column. It returns false for others.
+func inMemoryRowsWithKey(obj *catalog.ObjectEntry, txn txnif.TxnReader, col *catalog.ColDef, key []byte) (from, to int, ok bool) {
+	object, ok := obj.GetObjectData().(*aobject)
+	if !ok {
+		return 0, 0, false
+	}
+	node := object.PinNode()
+	defer node.Unref()
+	if node.IsPersisted() {
+		return 0, 0, false
+	}
+	return node.MustMNode().rowsWithKey(txn, col, key)
+}
+
 // rowsWithKey returns a range that has all rows of the block with the key. It is
 // empty if no row that is visible has the key. In a block that is sorted by the
 // column, all rows of the range have the key.
@@ -570,18 +590,27 @@ func SysTableColumnMax(ctx context.Context, entry *catalog.TableEntry, readTxn t
 	}
 	it := entry.MakeDataVisibleObjectIt(readTxn)
 	defer it.Release()
+	var lock sync.Mutex
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(16)
 	for it.Next() {
 		obj := it.Item()
-		location := obj.ObjectLocation()
-		meta, err := objectio.FastLoadObjectMeta(ctx, &location, false, obj.GetObjectData().GetFs())
-		if err != nil {
-			return 0, err
-		}
-		zm := meta.MustDataMeta().MustGetColumn(schema.ColDefs[idx].SeqNum).ZoneMap()
-		if !zm.IsInited() || zm.GetType() != types.T_uint64 {
-			return 0, moerr.NewInternalErrorf(ctx, "object %s has no range of column %s", obj.ID().String(), column)
-		}
-		value = max(value, types.DecodeUint64(zm.GetMaxBuf()))
+		group.Go(func() error {
+			location := obj.ObjectLocation()
+			meta, err := objectio.FastLoadObjectMeta(groupCtx, &location, false, obj.GetObjectData().GetFs())
+			if err != nil {
+				return err
+			}
+			zm := meta.MustDataMeta().MustGetColumn(schema.ColDefs[idx].SeqNum).ZoneMap()
+			if !zm.IsInited() || zm.GetType() != types.T_uint64 {
+				return moerr.NewInternalErrorf(ctx, "object %s has no range of column %s", obj.ID().String(), column)
+			}
+			lock.Lock()
+			defer lock.Unlock()
+			value = max(value, types.DecodeUint64(zm.GetMaxBuf()))
+			return nil
+		})
 	}
-	return value, nil
+	err = group.Wait()
+	return value, err
 }

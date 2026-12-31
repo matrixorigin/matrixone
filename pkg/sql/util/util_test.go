@@ -67,6 +67,18 @@ func TestBuildTableScanAccountFilter(t *testing.T) {
 	}
 }
 
+// A scan finds the blocks of the accounts only by a condition on them that is not
+// inside of an "or".
+func TestCatalogFiltersNameTheAccounts(t *testing.T) {
+	for _, table := range []string{catalog.MO_DATABASE, catalog.MO_TABLES, catalog.MO_COLUMNS} {
+		filter := BuildTableScanAccountFilter(7, catalog.MO_CATALOG, table, "")
+		require.Regexp(t, `^account_id in \(0, 7\) and \(.* or .*\)$`, tree.String(filter, dialect.MYSQL))
+	}
+	require.Equal(t, "t.account_id in (0, 7) and (t.account_id = 7 or (t.account_id = 0 and (a = 1 or b = 2)))",
+		AccountClause("t.", 7, "a = 1 or b = 2"))
+	require.Equal(t, "account_id = 0", AccountClause("", 0, "a = 1"))
+}
+
 func TestBuildTableScanTemporaryFilter(t *testing.T) {
 	filter := BuildTableScanTemporaryFilter("00112233-4455-6677-8899-aabbccddeeff")
 	require.NotNil(t, filter)

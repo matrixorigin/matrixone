@@ -314,7 +314,10 @@ func evalScalarExpression(
 	// The derived SELECT disables the session limit. A following statement
 	// in the same COM_QUERY reuses this process without rebuilding SessionInfo.
 	previousSelectLimit := proc.Base.SessionInfo.ApplySQLSelectLimit
-	tempExecCtx := ExecCtx{reqCtx: execCtx.reqCtx, ses: execution, proc: proc, remapDb: remap}
+	tempExecCtx := ExecCtx{
+		reqCtx: execCtx.reqCtx, ses: execution, proc: proc, remapDb: remap,
+		stagedUserVariables: execCtx.stagedUserVariables,
+	}
 	defer func() {
 		compiler.SetDatabase(previousDB)
 		compiler.SetExecCtx(execCtx)
@@ -416,7 +419,7 @@ func evalScalarExpression(
 		// but SET @dst = @src must copy its logical source domain. In
 		// particular, an untyped NULL must remain ANY for the next consumer.
 		if source, ok := e.(*tree.VarExpr); ok && !source.System {
-			variable, getErr := ses.GetUserDefinedVar(source.Name)
+			variable, getErr := compiler.lookupUserDefinedVar(source.Name)
 			if getErr == nil && variable != nil {
 				resultType = variable.Type
 			}

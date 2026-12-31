@@ -416,6 +416,8 @@ type QueryBuilder struct {
 	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
 	// It is allocated by the first GRAPH_TABLE the statement binds.
 	graphBudget *graphPlanBudget
+	// A single unfiltered shortest-path search feeding a result aggregate.
+	graphArrival *graphArrival
 	// graphScans holds the table references a GRAPH_TABLE generated for its
 	// base tables. A graph is declared over persistent tables, so such a
 	// reference never binds to a session temporary table of the same name.

@@ -16,7 +16,11 @@ null  ¦  null
 select floor(cast('1.00000000000000000001' as decimal(38,20)),-17) as floor_pos_neg17, floor(cast('-1.00000000000000000001' as decimal(38,20)),-17) as floor_neg_neg17;
 ➤ floor_pos_neg17[3,19,0]  ¦  floor_neg_neg17[3,19,0]  𝄀
 0  ¦  -100000000000000000
-select floor(cast('1.00000000000000000001' as decimal(38,20)),-18) as floor_overflow;
-Data truncation: data out of range: data type decimal128, floor(decimal128(38,20),-18)
-select floor(cast('1.00000000000000000001' as decimal(38,20)),-2147483649) as floor_overflow_int64;
+select floor(cast('1.00000000000000000001' as decimal(38,20)),-18) as floor_zero;
+➤ floor_zero[3,19,0]  𝄀
+0
+select floor(cast('1.00000000000000000001' as decimal(38,20)),-2147483649) as floor_zero_int64;
+➤ floor_zero_int64[3,38,0]  𝄀
+0
+select floor(cast('-1.00000000000000000001' as decimal(38,20)),-2147483649) as floor_overflow_int64;
 Data truncation: data out of range: data type decimal128, floor(decimal128(38,20),-2147483649)
