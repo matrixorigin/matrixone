@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	logservicepb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
@@ -183,6 +184,9 @@ type Config struct {
 	// where tripping the only CN makes new connections fast-fail during the
 	// cooldown. Default is 2. Values < 1 fall back to the default.
 	CNHealthCheckFailThreshold int `toml:"cn-health-check-fail-threshold" user_setting:"advanced"`
+
+	// Security has the certificate files for mutual TLS with HAKeeper.
+	Security morpc.SecurityConfig `toml:"security"`
 
 	// HAKeeper is the configuration of HAKeeper.
 	HAKeeper struct {

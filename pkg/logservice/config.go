@@ -26,6 +26,7 @@ import (
 	"github.com/lni/dragonboat/v4"
 	"github.com/lni/vfs"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	logservicepb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/util"
@@ -84,6 +85,9 @@ type Config struct {
 	DeploymentID uint64 `toml:"deployment-id"`
 	// UUID is the UUID of the log service node. UUID value must be set.
 	UUID string `toml:"uuid" user_setting:"basic"`
+	// Security sets which connections to this node use mutual TLS. The raft and
+	// gossip ports do not use it.
+	Security morpc.SecurityConfig `toml:"security"`
 	// RTTMillisecond is the average round trip time between log service nodes in
 	// milliseconds.
 	RTTMillisecond uint64 `toml:"rttmillisecond"`
@@ -304,6 +308,7 @@ func (c *Config) GetHAKeeperClientConfig() HAKeeperClientConfig {
 		DiscoveryAddress:   c.HAKeeperClientConfig.DiscoveryAddress,
 		ServiceAddresses:   saddr,
 		BackendReadTimeout: c.HAKeeperClientConfig.BackendReadTimeout,
+		BackendOptions:     c.HAKeeperClientConfig.BackendOptions,
 	}
 }
 
@@ -661,6 +666,9 @@ type HAKeeperClientConfig struct {
 	// without a response before replacing the connection. Caller contexts
 	// independently bound individual requests.
 	BackendReadTimeout toml.Duration `toml:"backend-read-timeout"`
+	// BackendOptions extra options of the connections. The options of the context
+	// come after them.
+	BackendOptions []morpc.BackendOption `toml:"-" json:"-"`
 }
 
 func (c HAKeeperClientConfig) backendReadTimeout() time.Duration {
@@ -705,6 +713,9 @@ type ClientConfig struct {
 	MaxMessageSize int
 	// EnableCompress enable compress
 	EnableCompress bool
+	// BackendOptions extra options of the connections. The options of the context
+	// come after them.
+	BackendOptions []morpc.BackendOption
 }
 
 // ValidateClient validates the ClientConfig.

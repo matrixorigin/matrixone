@@ -239,6 +239,9 @@ func (op *operator) StartContext(parent context.Context) (err error) {
 	if err := op.cfg.validateClockConfiguration(); err != nil {
 		return err
 	}
+	if err := op.cfg.initHAKeeperSecurity(op.serviceType); err != nil {
+		return err
+	}
 	// Authentication validation applies frontend defaults. Preserve an explicit
 	// testing socket choice, including empty (TCP-only), on either outcome.
 	unixAddress := op.cfg.CN.Frontend.UnixSocketAddress

@@ -29,12 +29,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc/testcert"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
 )
 
-// TestClusterWithMutualTLS runs a cluster whose TN trusts no address, so every
-// connection between the CNs and the TN must use TLS, in both directions.
+// TestClusterWithMutualTLS runs a cluster whose TN and log service trust no
+// address, so every connection to them and from the TN to a CN must use TLS.
 //
 // It needs a private cluster, because the setting is startup config of all nodes.
 // Two CNs are needed for a lock conflict that the TN resolves.
@@ -53,6 +55,8 @@ func TestClusterWithMutualTLS(t *testing.T) {
 	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), embed.WithPreStart(func(op embed.ServiceOperator) {
 		op.Adjust(func(cfg *embed.ServiceConfig) {
 			switch op.ServiceType() {
+			case metadata.ServiceType_LOG:
+				cfg.LogService.Security = security("log.matrixone.internal")
 			case metadata.ServiceType_TN:
 				tn := cfg.TN_please_use_getTNServiceConfig
 				if tn == nil {
@@ -114,12 +118,33 @@ func TestClusterWithMutualTLS(t *testing.T) {
 	}
 	exec(conns[1], "select mo_ctl('dn','flush','secure.t')")
 
-	// The TN closes a plain connection on each of its ports.
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
+	cn0 := cn.GetServiceConfig()
+	// A proxy finds HAKeeper through a discovery address.
+	client := cn0.HAKeeperClient
+	client.DiscoveryAddress, client.ServiceAddresses = client.ServiceAddresses[0], nil
+	proxy, err := morpc.NewProxySecurity(security("proxy.matrixone.internal"))
+	require.NoError(t, err)
+	client.BackendOptions = proxy.ForLog().BackendOptions()
+	hakeeper, err := logservice.NewProxyHAKeeperClient(ctx, cn.ServiceID(), client)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, hakeeper.Close()) }()
+	details, err := hakeeper.GetClusterDetails(ctx)
+	require.NoError(t, err)
+	require.Len(t, details.CNStores, 2)
+	// The answer of the log service shows that it accepted the connection.
+	_, err = logservice.InjectFault(ctx, cn.ServiceID(), hakeeper.(logservice.CNHAKeeperClient),
+		client.DiscoveryAddress, fault.StatusFault, "")
+	require.ErrorContains(t, err, "logservice fault injection is")
+	client.BackendOptions = nil
+	_, err = logservice.NewProxyHAKeeperClient(ctx, cn.ServiceID(), client)
+	require.Error(t, err)
+
+	// The TN and the log service close plain connections.
 	tns := clusterservice.GetMOCluster(cn.ServiceID()).GetAllTNServices()
 	require.Len(t, tns, 1)
-	for _, address := range []string{tns[0].TxnServiceAddress, tns[0].LogTailServiceAddress, tns[0].LockServiceAddress} {
+	for _, address := range []string{cn0.HAKeeperClient.ServiceAddresses[0], tns[0].TxnServiceAddress, tns[0].LogTailServiceAddress, tns[0].LockServiceAddress} {
 		conn, err := net.Dial("tcp4", address)
 		require.NoError(t, err)
 		defer conn.Close()

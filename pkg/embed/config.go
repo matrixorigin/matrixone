@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -442,6 +443,26 @@ func (c *ServiceConfig) createFileService(
 
 	created = true
 	return fs, nil
+}
+
+// initHAKeeperSecurity makes the HAKeeper and log service clients of the service
+// use its certificate files.
+func (c *ServiceConfig) initHAKeeperSecurity(st metadata.ServiceType) error {
+	var security *morpc.Security
+	var err error
+	switch st {
+	case metadata.ServiceType_CN:
+		security, err = morpc.NewCNSecurity(c.CN.Security, func(string) bool { return false })
+	case metadata.ServiceType_TN:
+		security, err = morpc.NewTNSecurity(c.getTNServiceConfig().Security)
+	case metadata.ServiceType_LOG:
+		security, err = morpc.NewLogSecurity(c.LogService.Security)
+	}
+	if err != nil {
+		return err
+	}
+	c.HAKeeperClient.BackendOptions = security.ForLog().BackendOptions()
+	return nil
 }
 
 func (c *ServiceConfig) getLogServiceConfig() logservice.Config {

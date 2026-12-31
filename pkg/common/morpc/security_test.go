@@ -166,6 +166,30 @@ func TestSecurityFromTNToCN(t *testing.T) {
 	require.ErrorContains(t, err, "no certificate files")
 }
 
+// The log service accepts every kind of node. The TN does not accept a proxy.
+func TestSecurityLogService(t *testing.T) {
+	ca := testcert.NewCA(t)
+	security := func(create func(SecurityConfig) (*Security, error), name string) *Security {
+		s, err := create(nodeConfig(t, ca, name))
+		require.NoError(t, err)
+		return s
+	}
+	log, tn := security(NewLogSecurity, logCertName), security(NewTNSecurity, tnCertName)
+	proxy, cn := security(NewProxySecurity, proxyCertName), cnSecurity(t, nodeConfig(t, ca, cnCertName))
+	address, tnAddress := startSecureServer(t, log), startSecureServer(t, tn)
+	for _, client := range []*Security{log, tn, cn, proxy} {
+		require.NoError(t, echo(t, address, client.ForLog()))
+		// The TN is not the log service.
+		require.Error(t, echo(t, tnAddress, client.ForLog()))
+	}
+	require.Error(t, echo(t, address, nil))
+	require.Error(t, echo(t, address, cnSecurity(t, nodeConfig(t, ca, "web.example.com")).ForLog()))
+	require.Error(t, echo(t, tnAddress, proxy.ForTN()))
+
+	require.Len(t, proxy.BackendOptions(), 1)
+	require.Empty(t, (*Security)(nil).ForLog().BackendOptions())
+}
+
 func TestSecurityPeer(t *testing.T) {
 	ca := testcert.NewCA(t)
 	tn := tnSecurity(t, trust(nodeConfig(t, ca, tnCertName), "10.1.0.0/16", "127.0.0.1"))
