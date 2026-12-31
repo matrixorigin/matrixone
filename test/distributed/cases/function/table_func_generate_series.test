@@ -180,3 +180,36 @@ select n.result as outer_n, g.nth, g.f64
 from (select 2 as result union all select 0 union all select 1) n
 cross apply generate_random_float64(n.result, 42) g
 order by n.result, g.nth;
+
+-- #37185: a NULL argument from an outer query or a constant NULL column
+-- behaves like a NULL argument read from a table column.
+drop table if exists issue_37185;
+create table issue_37185(id int primary key, k int);
+insert into issue_37185 values (1, 2), (2, 1), (3, 5), (4, null);
+select o.id, (select sum(n) from (select sum(s.result) as n from generate_series(1, o.k) s) t) as s
+from issue_37185 o where o.id < 4 order by o.id;
+select o.id, (select sum(n) from (select sum(s.result) as n from generate_series(1, o.k) s) t) as s
+from issue_37185 o where o.id = 4;
+select o.id, g.result from issue_37185 o cross apply generate_series(1, o.k) g where o.id = 4;
+drop table issue_37185;
+select g.result from (select 3 as k) o cross apply generate_series(1, o.k) g order by g.result;
+select g.result from (select cast(null as int) as k) o cross apply generate_series(o.k) g;
+select g.result from (select cast(null as int) as k) o cross apply generate_series(o.k, 3) g;
+select g.result from (select cast(null as bigint) as k) o cross apply generate_series(1, o.k) g;
+select g.result from (select cast(null as int) as k) o outer apply generate_series(1, o.k) g;
+select g.result from (select cast(null as int) as k) o cross apply generate_series(1, 3, o.k) g;
+select g.result from (select cast(null as datetime) as k) o
+cross apply generate_series(o.k, cast('2020-01-05' as datetime), '1 day') g;
+select g.result from (select cast(null as datetime) as k) o
+cross apply generate_series(cast('2020-01-05' as datetime), o.k, '1 day') g;
+select g.result from (select cast(null as varchar) as k) o
+cross apply generate_series(cast('2020-01-05' as datetime), cast('2020-01-05' as datetime), o.k) g;
+select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(o.k, 42) g;
+select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(3, o.k) g;
+select count(*) as n from (select cast(null as varchar) as k) o cross apply generate_random_int64(3, 42, o.k) g;
+select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(3, 42, 'int64n', o.k) g;
+select u.value from (select cast(null as json) as k) o cross apply unnest(o.k) u;
+select u.value from (select cast(null as varchar) as k) o cross apply unnest(o.k) u;
+select u.value from (select cast(null as json) as k) o outer apply unnest(o.k) u;
+select g.chunk_id from (select cast(null as varchar) as k) o cross apply load_file_chunks(o.k, 10) g;
+select g.chunk_id from (select cast(null as int) as k) o cross apply load_file_chunks('file:///unused', o.k) g;

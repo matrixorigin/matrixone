@@ -366,7 +366,7 @@ func requiredTableChangesString(
 	row int,
 	name string,
 ) (string, error) {
-	if vec == nil || vec.GetNulls().Contains(uint64(row)) {
+	if vec == nil || vec.IsNull(uint64(row)) {
 		return "", moerr.NewInvalidInputf(proc.Ctx, "table_changes %s cannot be NULL", name)
 	}
 	switch vec.GetType().Oid {

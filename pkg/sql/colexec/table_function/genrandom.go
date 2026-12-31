@@ -119,7 +119,7 @@ func (st *genRandomState) start(tf *TableFunction, proc *process.Process, nthRow
 		if methodVec.GetType().Oid != types.T_varchar {
 			return moerr.NewInvalidInput(proc.Ctx, "gen_random method must be varchar")
 		}
-		if !methodVec.GetNulls().Contains(uint64(nthRow)) {
+		if !methodVec.IsNull(uint64(nthRow)) {
 			method = methodVec.GetStringAt(nthRow)
 		}
 	}

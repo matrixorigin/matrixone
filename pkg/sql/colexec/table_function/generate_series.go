@@ -54,7 +54,7 @@ type generateSeriesArg struct {
 }
 
 func getInt64Value(proc *process.Process, vec *vector.Vector, nth int, nullOK bool, errMsg string) (int64, bool, error) {
-	if vec.GetNulls().Contains(uint64(nth)) {
+	if vec.IsNull(uint64(nth)) {
 		if nullOK {
 			return 0, false, nil
 		} else {
@@ -114,7 +114,7 @@ func initDateTimeStep(gs *genDatetimeState,
 	if stepVec == nil || stepVec.GetType().Oid != types.T_varchar {
 		return moerr.NewInvalidInput(proc.Ctx, "generate_series datetime must specify step using varchar")
 	}
-	if stepVec.GetNulls().Contains(uint64(nthRow)) {
+	if stepVec.IsNull(uint64(nthRow)) {
 		return moerr.NewInvalidInput(proc.Ctx, "generate_series datetime step can't be NULL")
 	}
 	stepStr := stepVec.GetStringAt(nthRow)
@@ -138,11 +138,11 @@ func initDateTimeStep(gs *genDatetimeState,
 
 func initStartAndEndDatetime(gs *genDatetimeState,
 	proc *process.Process, startVec, endVec *vector.Vector, nthRow int) error {
-	if startVec.GetNulls().Contains(uint64(nthRow)) {
+	if startVec.IsNull(uint64(nthRow)) {
 		return moerr.NewInvalidInput(proc.Ctx, "generate_series datetime start can't be NULL")
 	}
 	gs.start = vector.GetFixedAtWithTypeCheck[types.Datetime](startVec, nthRow)
-	if endVec.GetNulls().Contains(uint64(nthRow)) {
+	if endVec.IsNull(uint64(nthRow)) {
 		return moerr.NewInvalidInput(proc.Ctx, "generate_series datetime end can't be NULL")
 	}
 	gs.end = vector.GetFixedAtWithTypeCheck[types.Datetime](endVec, nthRow)
