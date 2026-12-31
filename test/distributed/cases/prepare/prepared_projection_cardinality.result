@@ -86,4 +86,20 @@ SELECT task_id, label FROM saved_events ORDER BY task_id;
 1  ¦  created  𝄀
 2  ¦  created
 DEALLOCATE PREPARE capture_labels;
+CREATE TABLE fallback_rows(id INT PRIMARY KEY, d INT, hit INT);
+INSERT INTO fallback_rows VALUES (1, 7, 0), (2, 8, 0);
+PREPARE fill_hits FROM 'UPDATE fallback_rows SET hit = COALESCE(?, d)';
+SET @p = 19;
+EXECUTE fill_hits USING @p;
+SELECT hit FROM fallback_rows ORDER BY id;
+➤ hit[4,32,0]  𝄀
+19  𝄀
+19
+SET @p = NULL;
+EXECUTE fill_hits USING @p;
+SELECT hit FROM fallback_rows ORDER BY id;
+➤ hit[4,32,0]  𝄀
+7  𝄀
+8
+DEALLOCATE PREPARE fill_hits;
 DROP DATABASE prepared_projection_cardinality;

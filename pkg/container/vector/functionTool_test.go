@@ -256,6 +256,34 @@ func TestPreExtendAndReset(t *testing.T) {
 	require.Equal(t, int64(0), mp.CurrNB())
 }
 
+func TestPreExtendAndResetExpandsFoldedFixedResult(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+	result := MustFunctionResult[int64](NewFunctionResultWrapper(types.T_int64.ToType(), mp))
+	t.Cleanup(result.Free)
+
+	require.NoError(t, result.PreExtendAndReset(1))
+	require.NoError(t, result.Append(19, false))
+	result.vec.ToConst()
+	// Broadcast beyond the physical capacity, then materialize the same row count.
+	rows := result.vec.Capacity() + 1
+	result.vec.SetLength(rows)
+
+	require.NoError(t, result.PreExtendAndReset(rows))
+	require.False(t, result.vec.IsConst())
+	require.GreaterOrEqual(t, result.vec.Capacity(), rows)
+	require.Len(t, result.cols, rows)
+	for i := range rows {
+		require.NoError(t, result.Append(int64(i), false))
+	}
+	values := MustFixedColWithTypeCheck[int64](result.vec)
+	require.Len(t, values, rows)
+	require.Equal(t, int64(rows-1), values[rows-1])
+}
+
 func TestAppendByteJsonEncoded(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
 	wrapper := NewFunctionResultWrapper(types.T_json.ToType(), mp)
