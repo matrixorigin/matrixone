@@ -66,9 +66,16 @@ func (c *Compile) localDomainPlacement() bool {
 // filtering on a local placement, even when the query was classified for
 // multiple CNs before scheduling. Runtime admission may still yield PASS.
 func (c *Compile) probePrefixQuery(q *plan.Query) *plan.Query {
+	if !c.canSpecializeLocalDomains(q) {
+		return q
+	}
+	return plan2.WithProbePrefix(q)
+}
+
+func (c *Compile) canSpecializeLocalDomains(q *plan.Query) bool {
 	if !c.canBindRuntimeDomains(q) || !c.localDomainPlacement() || c.pn.GetIsPrepare() ||
 		c.pn.GetQuery() != q || c.witness != nil {
-		return q
+		return false
 	}
 	stmt := c.stmt
 	switch s := stmt.(type) {
@@ -77,10 +84,15 @@ func (c *Compile) probePrefixQuery(q *plan.Query) *plan.Query {
 	case *tree.ExplainPhyPlan:
 		stmt = s.Statement
 	}
-	if _, direct := stmt.(*tree.Select); !direct {
-		return q
+	_, direct := stmt.(*tree.Select)
+	return direct
+}
+
+func (c *Compile) closeLocalRuntimeDomains() {
+	for _, domain := range c.localRuntimeDomains {
+		domain.Close()
 	}
-	return plan2.WithProbePrefix(q)
+	c.localRuntimeDomains = nil
 }
 
 func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
@@ -262,6 +274,7 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		}
 	}
 	var baseline, preferredDomains []*runtimefilter.LocalDomain
+	first := len(c.localRuntimeDomains) == 0
 	for _, admissions := range admitted {
 		for _, a := range admissions {
 			c.localRuntimeDomains = append(c.localRuntimeDomains, a.domain)
@@ -290,6 +303,45 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		for _, pair := range replaced {
 			admission.Replace(pair[0], pair[1:]...)
 		}
+	}
+	if first && c.canSpecializeLocalDomains(q) {
+		planOrderedBitmap(q, domains, scans, builds)
+	}
+}
+
+// Choose one domain after ordinary admission. An unbound build, a shared
+// target or an active fallback must keep the ordinary filtering policy.
+func planOrderedBitmap(q *plan.Query, domains []*plan.LocalRuntimeFilterDomain, scans map[int32][]localDomainScan, builds map[int32][]localDomainBuild) {
+	var best runtimefilter.OrderedBitmapPlan
+	var owner *runtimefilter.LocalDomain
+	var id int32
+	for _, descriptor := range domains {
+		source := descriptor.SourceScanNodeId
+		if len(builds[source]) == 0 || len(descriptor.Targets) != 1 {
+			continue
+		}
+		d := builds[source][0].build.LocalDomain
+		target := descriptor.Targets[0].ScanNodeId
+		if d == nil || len(scans[target]) != 1 {
+			continue
+		}
+		probes := scans[target][0].scan.LocalDomainProbes
+		if len(probes) != 1 || probes[0].Domain != d || probes[0].Unless != nil {
+			continue
+		}
+		lo, hi, unique := plan2.OrderedDomainRange(q, descriptor)
+		if hi <= lo {
+			continue
+		}
+		// OrderedDomainRange excludes scans likely to probe only selected
+		// rows. Cost counts input rows after block pruning.
+		p := d.OrderedBitmapCost(lo, hi, q.Nodes[target].GetStats().GetCost(), joinBuildDomainRows(q, descriptor), unique)
+		if p.Score > best.Score || p.Score > 0 && p.Score == best.Score && source < id {
+			best, owner, id = p, d, source
+		}
+	}
+	if owner != nil {
+		owner.PlanOrderedBitmap(best)
 	}
 }
 
