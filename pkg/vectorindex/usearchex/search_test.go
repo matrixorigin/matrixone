@@ -536,7 +536,7 @@ func TestExactSearchByKeysFallsBack(t *testing.T) {
 
 func TestGetVector(t *testing.T) {
 	idx := createTestIndex(t, 2, usearch.F64)
-	defer idx.Destroy()
+	defer func() { require.NoError(t, idx.Destroy()) }()
 	require.NoError(t, idx.Reserve(1))
 	require.NoError(t, idx.Add(7, []float32{1, -2}))
 	out := make([]float64, 2)
@@ -553,7 +553,7 @@ func TestFilteredSearch64L2Scan(t *testing.T) {
 	cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
 	idx, err := usearch.NewIndex(cfg)
 	require.NoError(t, err)
-	defer idx.Destroy()
+	defer func() { require.NoError(t, idx.Destroy()) }()
 	require.NoError(t, idx.Reserve(4))
 	for i, x := range []float64{1, math.Nextafter(1, 2), 3, 1e200} {
 		v := []float64{x, 0}
@@ -579,7 +579,7 @@ func TestFilteredSearch64L2Budget(t *testing.T) {
 	cfg.Quantization, cfg.Metric, cfg.ExpansionSearch = usearch.F64, usearch.L2sq, 8
 	idx, err := usearch.NewIndex(cfg)
 	require.NoError(t, err)
-	defer idx.Destroy()
+	defer func() { require.NoError(t, idx.Destroy()) }()
 	const n = 64
 	require.NoError(t, idx.Reserve(n))
 	members := make([]int64, n)
@@ -588,7 +588,9 @@ func TestFilteredSearch64L2Budget(t *testing.T) {
 		v := []float64{1, 0}
 		require.NoError(t, idx.AddUnsafe(usearch.Key(i+1), unsafe.Pointer(&v[0])))
 	}
-	f := buildMembership(t, mpool.MustNewZero(), members)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	f := buildMembership(t, mp, members)
 	defer f.Free()
 	q := []float64{0, 0}
 	for _, filter := range []docfilter.MembershipFilter{nil, f} {
@@ -605,32 +607,39 @@ func TestFilteredSearch64L2Budget(t *testing.T) {
 // Exercise block boundaries, multiple accumulations and scalar tails.
 func TestFilteredSearch64L2MatchesSQL(t *testing.T) {
 	rng := rand.New(rand.NewSource(17))
-	f := buildMembership(t, mpool.MustNewZero(), []int64{1})
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	f := buildMembership(t, mp, []int64{1})
 	defer f.Free()
 	for _, n := range []int{1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 79, 768, 769} {
-		cfg := usearch.DefaultConfig(uint(n))
-		cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
-		idx, err := usearch.NewIndex(cfg)
+		checkL2MatchesSQL(t, rng, f, n)
+	}
+}
+
+func checkL2MatchesSQL(t *testing.T, rng *rand.Rand, f docfilter.MembershipFilter, n int) {
+	t.Helper()
+	cfg := usearch.DefaultConfig(uint(n))
+	cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
+	idx, err := usearch.NewIndex(cfg)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, idx.Destroy()) }()
+	require.NoError(t, idx.Reserve(1))
+	v, q := make([]float64, n), make([]float64, n)
+	for i := range v {
+		v[i] = rng.NormFloat64()
+	}
+	require.NoError(t, idx.AddUnsafe(1, unsafe.Pointer(&v[0])))
+	for range 16 {
+		for i := range q {
+			q[i] = rng.NormFloat64()
+		}
+		want, err := metric.L2DistanceSq(q, v)
 		require.NoError(t, err)
-		require.NoError(t, idx.Reserve(1))
-		v, q := make([]float64, n), make([]float64, n)
-		for i := range v {
-			v[i] = rng.NormFloat64()
-		}
-		require.NoError(t, idx.AddUnsafe(1, unsafe.Pointer(&v[0])))
-		for range 16 {
-			for i := range q {
-				q[i] = rng.NormFloat64()
-			}
-			want, err := metric.L2DistanceSq(q, v)
+		for _, filter := range []docfilter.MembershipFilter{nil, f} {
+			_, got, err := FilteredSearch64(idx, unsafe.Pointer(&q[0]), 1, filter, true)
 			require.NoError(t, err)
-			for _, filter := range []docfilter.MembershipFilter{nil, f} {
-				_, got, err := FilteredSearch64(idx, unsafe.Pointer(&q[0]), 1, filter, true)
-				require.NoError(t, err)
-				require.Equal(t, []float64{want}, got, "dimension %d", n)
-			}
+			require.Equal(t, []float64{want}, got, "dimension %d", n)
 		}
-		require.NoError(t, idx.Destroy())
 	}
 }
 
@@ -655,7 +664,7 @@ func checkL2Cutoff(t *testing.T, vectors [][]float64) {
 	cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
 	idx, err := usearch.NewIndex(cfg)
 	require.NoError(t, err)
-	defer idx.Destroy()
+	defer func() { require.NoError(t, idx.Destroy()) }()
 	require.NoError(t, idx.Reserve(2))
 	q := make([]float64, 8)
 	var scores [2]float64
@@ -668,7 +677,9 @@ func checkL2Cutoff(t *testing.T, vectors [][]float64) {
 	if scores[1] < scores[0] {
 		best = 1
 	}
-	f := buildMembership(t, mpool.MustNewZero(), []int64{1, 2})
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	f := buildMembership(t, mp, []int64{1, 2})
 	defer f.Free()
 	for _, filter := range []docfilter.MembershipFilter{f, nil} {
 		for _, exact := range []bool{true, false} {

@@ -992,6 +992,7 @@ func TestHnswSearchNearZeroQuantizedIP(t *testing.T) {
 func scoreMembership(t *testing.T, ids ...int64) docfilter.MembershipFilter {
 	t.Helper()
 	m := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(m) })
 	members := vector.NewVec(types.T_int64.ToType(), m)
 	t.Cleanup(func() { members.Free(m) })
 	for _, id := range ids {
@@ -1263,7 +1264,7 @@ func TestHnswSearchIPMinusOneFloat32(t *testing.T) {
 	s := NewHnswSearch[float32](cfg, vectorindex.IndexTableConfig{})
 	index, err := usearch.NewIndex(cfg.Usearch)
 	require.NoError(t, err)
-	defer index.Destroy()
+	defer func() { require.NoError(t, index.Destroy()) }()
 	idx := &HnswModel[float32]{Index: index}
 	s.Indexes = append(s.Indexes, idx)
 	idx.Id = "test" + minusOneSuffix
