@@ -243,7 +243,7 @@ func L2DistanceSqFloat64(a, b []float64) (float64, error) {
 	}
 
 	if i < n {
-		sum = l2Scalar(sum, a[i:], b[i:])
+		sum = l2ScalarFloat64(sum, a[i:], b[i:])
 	}
 	return sum, nil
 }

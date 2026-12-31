@@ -39,16 +39,22 @@ func L2DistanceSqUnrolled[T types.RealNumbers](p, q []T) (T, error) {
 	if len(p) != len(q) {
 		return T(0), moerr.NewInternalErrorNoCtx("vector dimension not matched")
 	}
+	if pf64, ok := any(p).([]float64); ok {
+		return T(l2ScalarFloat64(0, pf64, any(q).([]float64))), nil
+	}
 
-	return l2Scalar(T(0), p, q), nil
+	return l2ScalarGeneric(p, q), nil
 }
 
-// l2Scalar also finishes the SIMD prefix. Float64 HNSW ranks candidates
-// before Go can rescore them, so round each square before adding it, even
-// when the compiler could fuse the operations. Keep other types unchanged.
-func l2Scalar[T types.RealNumbers](sum T, p, q []T) T {
-	_, f64 := any(sum).(float64)
+// l2ScalarFloat64 also finishes the SIMD prefix for float64 L2. Float64 HNSW
+// ranks candidates before Go can rescore them, so round each square before
+// adding it, even when the compiler could fuse the operations.
+func l2ScalarFloat64(sum float64, p, q []float64) float64 {
 	n := len(p)
+	if n == 0 {
+		return sum
+	}
+	q = q[:n:n]
 	i := 0
 
 	for i <= n-8 {
@@ -64,21 +70,51 @@ func l2Scalar[T types.RealNumbers](sum T, p, q []T) T {
 		d6 := pp[6] - qq[6]
 		d7 := pp[7] - qq[7]
 
-		if f64 {
-			sum += (T(d0*d0) + T(d1*d1)) + (T(d2*d2) + T(d3*d3)) + (T(d4*d4) + T(d5*d5)) + (T(d6*d6) + T(d7*d7))
-		} else {
-			sum += (d0*d0 + d1*d1) + (d2*d2 + d3*d3) + (d4*d4 + d5*d5) + (d6*d6 + d7*d7)
-		}
+		sum += (float64(d0*d0) + float64(d1*d1)) +
+			(float64(d2*d2) + float64(d3*d3)) +
+			(float64(d4*d4) + float64(d5*d5)) +
+			(float64(d6*d6) + float64(d7*d7))
 		i += 8
 	}
 
 	for i < n {
 		diff := p[i] - q[i]
-		if f64 {
-			sum += T(diff * diff)
-		} else {
-			sum += diff * diff
-		}
+		sum += float64(diff * diff)
+		i++
+	}
+
+	return sum
+}
+
+func l2ScalarGeneric[T types.RealNumbers](p, q []T) T {
+	var sum T
+	n := len(p)
+	if n == 0 {
+		return sum
+	}
+	q = q[:n:n]
+	i := 0
+
+	for i <= n-8 {
+		pp := p[i : i+8 : i+8]
+		qq := q[i : i+8 : i+8]
+
+		d0 := pp[0] - qq[0]
+		d1 := pp[1] - qq[1]
+		d2 := pp[2] - qq[2]
+		d3 := pp[3] - qq[3]
+		d4 := pp[4] - qq[4]
+		d5 := pp[5] - qq[5]
+		d6 := pp[6] - qq[6]
+		d7 := pp[7] - qq[7]
+
+		sum += (d0*d0 + d1*d1) + (d2*d2 + d3*d3) + (d4*d4 + d5*d5) + (d6*d6 + d7*d7)
+		i += 8
+	}
+
+	for i < n {
+		diff := p[i] - q[i]
+		sum += diff * diff
 		i++
 	}
 

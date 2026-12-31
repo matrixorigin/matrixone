@@ -217,4 +217,13 @@ func TestL2ScalarRounding(t *testing.T) {
 			}
 		}
 	}
+	// A non-zero prefix followed by a single scalar remainder element must not fuse either.
+	p, q := make([]float64, 33), make([]float64, 33)
+	p[0], p[32] = 1, 0.4
+	got, err := L2DistanceSqUnrolled(p, q)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	got, err = L2DistanceSq(p, q)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
