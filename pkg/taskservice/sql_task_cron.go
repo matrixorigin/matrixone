@@ -153,13 +153,13 @@ func (s *taskService) addSQLTask(ctx context.Context, sqlTask SQLTask) {
 		s.rt.Logger().ErrorEvent(sqlTaskCronAddFailed, zap.Uint64("task-id", sqlTask.TaskID), zap.Error(err))
 		return
 	}
-	if sqlTask.NextFireTime > 0 && time.Now().After(time.UnixMilli(sqlTask.NextFireTime)) {
+	if sqlTaskDue(sqlTask, time.Now()) {
 		finished := observeSQLTaskCatchUpForTest(s, sqlTask.TaskID)
 		if err := s.sqlCrons.stopper.RunTask(func(context.Context) {
 			if finished != nil {
 				defer finished()
 			}
-			job.Run()
+			job.run(true)
 		}); err != nil {
 			if finished != nil {
 				finished()
@@ -215,7 +215,15 @@ func (j *sqlTaskCronJob) setTask(sqlTask SQLTask) {
 	j.task = sqlTask
 }
 
+func sqlTaskDue(sqlTask SQLTask, now time.Time) bool {
+	return sqlTask.NextFireTime > 0 && sqlTask.NextFireTime <= now.UnixMilli()
+}
+
 func (j *sqlTaskCronJob) Run() {
+	j.run(false)
+}
+
+func (j *sqlTaskCronJob) run(catchUp bool) {
 	if j.ctx.Err() != nil || !j.state.canRun() {
 		return
 	}
@@ -241,6 +249,11 @@ func (j *sqlTaskCronJob) Run() {
 	}
 	current := tasks[0]
 	if !current.Enabled || current.CronExpr == "" {
+		return
+	}
+	// The refresh may have read its row before another run triggered the task.
+	// Catch up only if the stored fire time is still due.
+	if catchUp && !sqlTaskDue(current, now) {
 		return
 	}
 
