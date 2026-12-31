@@ -589,6 +589,9 @@ func TestWatermarkUpdater_EvictTaskLocalStateForOwnerPreservesReplacement(t *tes
 	key := WatermarkKey{AccountId: 1, TaskId: "claim-loss-task", DBName: "db", TableName: "tbl"}
 	oldFence := NewOwnerFenceForGeneration(time.UnixMicro(10), func(context.Context) error { return nil })
 	newFence := NewOwnerFenceForGeneration(time.UnixMicro(20), func(context.Context) error { return nil })
+	replacementKey := key
+	replacementKey.TableName = "other"
+	const sourceTableID uint64 = 7
 	oldTS := types.BuildTS(10, 1)
 	newTS := types.BuildTS(20, 1)
 
@@ -596,11 +599,17 @@ func TestWatermarkUpdater_EvictTaskLocalStateForOwnerPreservesReplacement(t *tes
 	// A stale buffered write must be evicted, while B's newer committed
 	// checkpoint and active owner remain available to a fresh reader.
 	updater.cacheUncommitted[key] = oldTS
-	updater.cacheUncommittedGeneration[key] = oldFence.GenerationToken()
+	updater.cacheUncommittedGeneration[key] = sourceTableID
 	updater.cacheUncommittedFence[key] = oldFence
 	updater.cacheCommitted[key] = newTS
-	updater.cacheCommittedGeneration[key] = newFence.GenerationToken()
+	updater.cacheCommittedGeneration[key] = sourceTableID
 	updater.activeWatermarkFence[key] = newFence
+	// A replacement reader can buffer a confirmed commit while the old
+	// owner drains its queue. Both readers may have the same source table ID.
+	updater.activeWatermarkFence[replacementKey] = newFence
+	updater.cacheUncommitted[replacementKey] = newTS
+	updater.cacheUncommittedGeneration[replacementKey] = sourceTableID
+	updater.cacheUncommittedFence[replacementKey] = newFence
 	updater.Unlock()
 
 	require.NoError(t, updater.EvictTaskLocalStateForOwner(
@@ -610,12 +619,14 @@ func TestWatermarkUpdater_EvictTaskLocalStateForOwnerPreservesReplacement(t *tes
 	_, staleBuffered := updater.cacheUncommitted[key]
 	checkpoint, checkpointPresent := updater.cacheCommitted[key]
 	checkpointGeneration := updater.cacheCommittedGeneration[key]
+	replacementTS := updater.cacheUncommitted[replacementKey]
 	activeFence := updater.activeWatermarkFence[key]
 	updater.RUnlock()
 	require.False(t, staleBuffered)
 	require.True(t, checkpointPresent)
 	require.Equal(t, newTS, checkpoint)
-	require.Equal(t, newFence.GenerationToken(), checkpointGeneration)
+	require.Equal(t, sourceTableID, checkpointGeneration)
+	require.Equal(t, newTS, replacementTS)
 	require.Same(t, newFence, activeFence)
 }
 

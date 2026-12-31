@@ -2682,20 +2682,11 @@ func (u *CDCWatermarkUpdater) EvictTaskLocalStateForOwner(
 
 	removedMetrics := make([]WatermarkKey, 0, len(keys))
 	for key := range keys {
-		newerOwner := false
-		if fence := u.activeWatermarkFence[key]; fence != nil {
-			newerOwner = fence.GenerationToken() > ownerGeneration
-		}
-		for _, generation := range []uint64{
-			u.cacheUncommittedGeneration[key],
-			u.cacheCommittingGeneration[key],
-			u.cacheCommittedGeneration[key],
-		} {
-			if generation > ownerGeneration {
-				newerOwner = true
-				break
-			}
-		}
+		// The generation maps contain source table IDs. Only daemon fences
+		// identify the owner that admitted each checkpoint.
+		newerOwner := u.activeWatermarkFence[key].GenerationToken() > ownerGeneration ||
+			u.cacheUncommittedFence[key].GenerationToken() > ownerGeneration ||
+			u.cacheCommittingFence[key].GenerationToken() > ownerGeneration
 
 		if !newerOwner {
 			u.invalidateProgressReadLocked(key, true)
@@ -2730,8 +2721,7 @@ func (u *CDCWatermarkUpdater) EvictTaskLocalStateForOwner(
 			{u.cacheUncommitted, u.cacheUncommittedGeneration, u.cacheUncommittedFence},
 			{u.cacheCommitting, u.cacheCommittingGeneration, u.cacheCommittingFence},
 		} {
-			generation := state.generations[key]
-			if generation == 0 || generation <= ownerGeneration {
+			if state.fences[key].GenerationToken() <= ownerGeneration {
 				delete(state.cache, key)
 				delete(state.generations, key)
 				delete(state.fences, key)
