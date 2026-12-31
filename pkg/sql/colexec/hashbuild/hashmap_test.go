@@ -962,6 +962,7 @@ func TestDedupBuildKeepLastForReplace(t *testing.T) {
 	bat.Clean(proc.Mp())
 
 	require.NoError(t, hb.BuildHashmap(false, false, false, proc))
+	require.EqualValues(t, 1, proc.GetODKUResultSummary().ReplaceDisplacements)
 	require.Equal(t, 2, hb.InputBatchRowCount)
 	require.Equal(t, 2, hb.Batches.RowCount())
 	require.Equal(t, uint64(2), hb.GetGroupCount())

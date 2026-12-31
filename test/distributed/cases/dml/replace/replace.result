@@ -740,10 +740,23 @@ id    parent_id
 1    1
 delete from t_replace_self_cascade;
 insert into t_replace_self_cascade values (1, null), (2, 1);
+begin;
+replace into t_replace_self_cascade values (1, null);
+select row_count();
+row_count()
+2
+select * from t_replace_self_cascade order by id;
+id    parent_id
+1    null
+replace into t_replace_self_cascade values (2, 1);
+select row_count();
+row_count()
+1
+rollback;
 replace into t_replace_self_cascade values (1, null), (2, 1);
 select row_count();
 row_count()
-4
+3
 select * from t_replace_self_cascade order by id;
 id    parent_id
 1    null
@@ -766,7 +779,7 @@ delete from t_replace_subquery_target;
 replace into t_replace_subquery_target (id, v, note) values (1, (select max(v) from t_replace_subquery_source), 'first'), (1, (select min(v) from t_replace_subquery_source), 'last');
 select row_count();
 row_count()
-1
+3
 select id, v, note from t_replace_subquery_target order by id;
 id    v    note
 1    101    last
@@ -819,7 +832,17 @@ set @replace_subquery_min_param = 2;
 execute ps_replace_subquery_multi_values using @replace_subquery_max_param, @replace_subquery_min_param;
 select row_count();
 row_count()
-3
+4
+select id, v, note from t_replace_subquery_target order by id;
+id    v    note
+1    101    prepared-last
+2    404    single-subquery
+3    null    empty-subquery
+insert into t_replace_subquery_target values (4, 0, 'prepared-first');
+execute ps_replace_subquery_multi_values using @replace_subquery_max_param, @replace_subquery_min_param;
+select row_count();
+row_count()
+5
 select id, v, note from t_replace_subquery_target order by id;
 id    v    note
 1    101    prepared-last
