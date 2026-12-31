@@ -82,6 +82,7 @@ func TestSQLTaskExecutorPreparesAccount(t *testing.T) {
 		sqlTask := mustAddSQLTaskForExecutorTest(t, store, func(task *SQLTask) {
 			task.GateCondition = "1"
 			task.SQLBody = "select 1"
+			task.RetryLimit = 0
 		})
 		fakeIE := &fakeInternalExecutor{queryValues: []any{true}}
 		prepared := 0

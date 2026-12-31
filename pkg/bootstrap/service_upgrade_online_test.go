@@ -17,6 +17,7 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -432,4 +433,12 @@ func onlineRows[T int32 | uint64](cols ...[]T) executor.Result {
 		executor.AppendFixedRows(res, i, col)
 	}
 	return res.GetResult()
+}
+
+func TestDefaultUpgradeTenantTasks(t *testing.T) {
+	defer goruntime.GOMAXPROCS(goruntime.GOMAXPROCS(0))
+	for procs, want := range map[int]int{1: 4, 16: 4, 24: 6, 48: 12, 256: 16} {
+		goruntime.GOMAXPROCS(procs)
+		require.Equal(t, want, defaultUpgradeTenantTasks(), "%d cores", procs)
+	}
 }

@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	goruntime "runtime"
 	"time"
 
 	"go.uber.org/zap"
@@ -38,8 +39,20 @@ var (
 	defaultUpgradeTenantBatch         = 16
 	defaultCheckUpgradeDuration       = time.Second * 5
 	defaultCheckUpgradeTenantDuration = time.Second * 10
-	defaultUpgradeTenantTasks         = 4
 )
+
+const (
+	minUpgradeTenantTasks = 4
+	maxUpgradeTenantTasks = 16
+)
+
+// defaultUpgradeTenantTasks is the number of accounts that a CN upgrades at the
+// same time. It leaves most of the CPU to the SQL of an online upgrade: a worker
+// keeps between one and two cores busy, mostly to read and bind the views of an
+// account. All CNs share one TN, so a large CN does not start more than the maximum.
+func defaultUpgradeTenantTasks() int {
+	return min(max(goruntime.GOMAXPROCS(0)/4, minUpgradeTenantTasks), maxUpgradeTenantTasks)
+}
 
 // Each catalog transaction needs its own deadline. A complete upgrade may
 // contain many transactions and remains governed by its caller's context.
@@ -983,7 +996,7 @@ func (s *service) adjustUpgrade() {
 		s.upgrade.checkUpgradeTenantDuration = defaultCheckUpgradeTenantDuration
 	}
 	if s.upgrade.upgradeTenantTasks == 0 {
-		s.upgrade.upgradeTenantTasks = defaultUpgradeTenantTasks
+		s.upgrade.upgradeTenantTasks = defaultUpgradeTenantTasks()
 	}
 	s.logger.Info("upgrade config",
 		zap.Duration("check-upgrade-duration", s.upgrade.checkUpgradeDuration),
