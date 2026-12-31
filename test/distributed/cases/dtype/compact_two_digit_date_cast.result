@@ -76,5 +76,41 @@ invalid argument operator cast, bad value [DECIMAL64 DATE]
 select cast(cast(990101 as decimal(6,0)) as time);
 ➤ cast(cast(990101 as decimal(6)) as time)[92,10,0]  𝄀
 99:01:01
+create table date_default_replay (id int primary key,
+d date default (cast('990101' as date)),
+plain date default (cast('1999-01-01' as date)));
+show create table date_default_replay;
+➤ Table[12,19,0]  ¦  Create Table[12,178,0]  𝄀
+date_default_replay  ¦  CREATE TABLE `date_default_replay` (
+  `id` int NOT NULL,
+  `d` date DEFAULT (cast('990101' as date)),
+  `plain` date DEFAULT (cast('1999-01-01' as date)),
+  PRIMARY KEY (`id`)
+)
+insert into date_default_replay (id) values (1);
+insert into date_default_replay values (2, default, default);
+select * from date_default_replay order by id;
+➤ id[4,32,0]  ¦  d[91,10,0]  ¦  plain[91,10,0]  𝄀
+1  ¦  1999-01-01  ¦  1999-01-01  𝄀
+2  ¦  1999-01-01  ¦  1999-01-01
+create table date_check_replay (id int primary key, v varchar(12),
+constraint ck_date_null check (cast(v as date) is null));
+show create table date_check_replay;
+➤ Table[12,17,0]  ¦  Create Table[12,173,0]  𝄀
+date_check_replay  ¦  CREATE TABLE `date_check_replay` (
+  `id` int NOT NULL,
+  `v` varchar(12) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_date_null` CHECK (cast(`v` as date) is null)
+)
+insert into date_check_replay values (1, null), (2, '010229');
+insert into date_check_replay values (3, '990101');
+constraint violation: Check constraint 'ck_date_null' is violated
+update date_check_replay set v = '1999-01-01' where id = 1;
+constraint violation: Check constraint 'ck_date_null' is violated
+select * from date_check_replay order by id;
+➤ id[4,32,0]  ¦  v[12,12,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  010229
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
