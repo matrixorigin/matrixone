@@ -19,6 +19,8 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,4 +73,62 @@ func TestSessionMaybeUpgradeTenant(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpgradeRestoreTarget(t *testing.T) {
+	const lookup = getAccountIdNamesSql + " and account_name = 'acc'"
+	upgradeErr := moerr.NewInternalErrorNoCtx("upgrade failed")
+	for _, test := range []struct {
+		name    string
+		tenant  uint32
+		target  string
+		missing bool
+		want    []int64
+	}{
+		{name: "to another account", target: "acc", want: []int64{7}},
+		{name: "no target", want: nil},
+		{name: "not sys", tenant: 5, target: "acc", want: nil},
+		{name: "unknown target", target: "acc", missing: true, want: nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var upgraded []int64
+			ses := newTestSession(t)
+			defer ses.Close()
+			ses.rm = &RoutineManager{baseService: &loginTenantUpgradeService{check: func(_ context.Context, id int64) error {
+				upgraded = append(upgraded, id)
+				return upgradeErr
+			}}}
+			name := sysAccountName
+			if test.tenant != 0 {
+				name = "other"
+			}
+			ses.SetTenantInfo(&TenantInfo{Tenant: name, TenantID: test.tenant})
+			bh := &backgroundExecTest{}
+			bh.init()
+			var rows [][]interface{}
+			if !test.missing {
+				rows = [][]interface{}{{int64(7)}}
+			}
+			bh.sql2result[lookup] = newMrsForAccountID(rows)
+			err := upgradeRestoreTarget(t.Context(), ses, bh, &tree.RestoreSnapShot{ToAccountName: tree.Identifier(test.target)})
+			require.Equal(t, test.want, upgraded)
+			if test.want != nil {
+				require.ErrorIs(t, err, upgradeErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func newMrsForAccountID(rows [][]interface{}) *MysqlResultSet {
+	mrs := &MysqlResultSet{}
+	col := &MysqlColumn{}
+	col.SetName("account_id")
+	col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	mrs.AddColumn(col)
+	for _, row := range rows {
+		mrs.AddRow(row)
+	}
+	return mrs
 }

@@ -73,6 +73,40 @@ func TestSQLTaskExecutorExecuteContext(t *testing.T) {
 	require.True(t, runs[0].GateResult)
 }
 
+// The account of a task is prepared before its first statement.
+func TestSQLTaskExecutorPreparesAccount(t *testing.T) {
+	for _, prepareErr := range []error{nil, moerr.NewInternalErrorNoCtx("upgrade failed")} {
+		store := NewMemTaskStorage().(*memTaskStorage)
+		ts := NewTaskService(runtime.DefaultRuntime(), store)
+		defer func() { require.NoError(t, ts.Close()) }()
+		sqlTask := mustAddSQLTaskForExecutorTest(t, store, func(task *SQLTask) {
+			task.GateCondition = "1"
+			task.SQLBody = "select 1"
+		})
+		fakeIE := &fakeInternalExecutor{queryValues: []any{true}}
+		prepared := 0
+		executor := NewSQLTaskExecutor(func() ie.InternalExecutor { return fakeIE }, ts, "cn-test").
+			WithAccountPreparation(func(_ context.Context, account uint32) error {
+				prepared++
+				require.Equal(t, sqlTask.AccountID, account)
+				require.Empty(t, fakeIE.querySQLs)
+				return prepareErr
+			})
+		err := executor.ExecuteContext(context.Background(), newSQLTaskContextForTest(sqlTask, SQLTaskTriggerManual), true)
+		require.Equal(t, 1, prepared)
+		if prepareErr == nil {
+			require.NoError(t, err)
+			require.Len(t, fakeIE.execSQLs, 1)
+		} else {
+			require.ErrorContains(t, err, "upgrade failed")
+			require.Empty(t, fakeIE.querySQLs)
+			require.Empty(t, fakeIE.execSQLs)
+			runs := mustGetTestSQLTaskRun(t, store, 1, WithTaskIDCond(EQ, sqlTask.TaskID))
+			require.Equal(t, SQLTaskStatusFailed, runs[0].Status)
+		}
+	}
+}
+
 type sqlTaskAdmissionFailureStore struct {
 	TaskStorage
 	err error

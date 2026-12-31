@@ -973,6 +973,21 @@ func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, a
 	})
 }
 
+// upgradeRestoreTarget upgrades the catalog of another account before a restore
+// into it. The snapshot can have catalog tables that the account only gets by its
+// upgrade, and no login to it may have done that yet. The transaction of the
+// restore must not have begun, because the upgrade is a transaction of its own.
+func upgradeRestoreTarget(ctx context.Context, ses *Session, bh BackgroundExec, stmt *tree.RestoreSnapShot) error {
+	if len(stmt.ToAccountName) == 0 || !ses.GetTenantInfo().IsSysTenant() {
+		return nil
+	}
+	id, err := getAccountId(ctx, bh, string(stmt.ToAccountName))
+	if err != nil {
+		return nil // The restore reports it.
+	}
+	return ses.rm.baseService.CheckTenantUpgrade(ctx, int64(id))
+}
+
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
 	ctx, _ = compile.WithSchemaEvolutionDeferredBatch(ctx)
@@ -997,14 +1012,8 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	var restoreAccount uint32
 	var toAccountId uint32
 	var retiredMongoDBAccountIDs []uint32
-	if len(stmt.ToAccountName) != 0 && ses.GetTenantInfo().IsSysTenant() {
-		// The snapshot can have catalog tables that the target account only gets by
-		// its upgrade. The restore reports a target that does not exist.
-		if id, lookupErr := getAccountId(ctx, bh, string(stmt.ToAccountName)); lookupErr == nil {
-			if err = ses.rm.baseService.CheckTenantUpgrade(ctx, int64(id)); err != nil {
-				return stats, err
-			}
-		}
+	if err = upgradeRestoreTarget(ctx, ses, bh, stmt); err != nil {
+		return stats, err
 	}
 	// restore as a txn
 	if err = bh.Exec(ctx, "begin;"); err != nil {
