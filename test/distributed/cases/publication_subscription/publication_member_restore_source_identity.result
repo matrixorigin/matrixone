@@ -1,0 +1,61 @@
+drop snapshot if exists pub_restore_foreign_sys_before;
+drop snapshot if exists pub_restore_foreign_tenant_before;
+drop publication if exists pub_restore_foreign;
+drop database if exists pub_restore_foreign_db;
+drop account if exists pub_restore_foreign_owner;
+create account pub_restore_foreign_owner admin_name 'admin' identified by '111';
+set @saved_ft = @@session.experimental_fulltext_index;
+set experimental_fulltext_index = 1;
+create database pub_restore_foreign_db;
+use pub_restore_foreign_db;
+create table docs(id int primary key, body text);
+insert into docs values (1, 'hello');
+create fulltext index ft on docs(body);
+create view v as select id from docs where match(body) against('hello');
+create snapshot pub_restore_foreign_tenant_before for table pub_restore_foreign_db v;
+alter view v as select id + 1 as id from docs;
+drop index ft on docs;
+create publication pub_restore_foreign database pub_restore_foreign_db table v account pub_restore_foreign_owner;
+create database pub_restore_foreign_sub from sys publication pub_restore_foreign;
+select id from pub_restore_foreign_sub.v;
+➤ id[-5,12,0]  𝄀
+2
+set @saved_ft = @@session.experimental_fulltext_index;
+set experimental_fulltext_index = 1;
+create database pub_restore_foreign_db;
+use pub_restore_foreign_db;
+create table docs(id int primary key, body text);
+insert into docs values (1, 'hello');
+create fulltext index ft on docs(body);
+create view v as select id from docs where match(body) against('hello');
+create snapshot pub_restore_foreign_sys_before for table pub_restore_foreign_db v;
+alter view v as select id + 2 as id from docs;
+drop index ft on docs;
+select id from v;
+➤ id[-5,12,0]  𝄀
+3
+restore table pub_restore_foreign_db.v{snapshot='pub_restore_foreign_sys_before'};
+select id from pub_restore_foreign_db.v;
+SQL parser error: table "v" does not exist
+select table_list from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'pub_restore_foreign';
+➤ table_list[-1,16383,0]  𝄀
+v
+select id from pub_restore_foreign_sub.v;
+➤ id[-5,12,0]  𝄀
+2
+restore table pub_restore_foreign_db.v{snapshot='pub_restore_foreign_tenant_before'};
+internal error: restore did not preserve the published object pub_restore_foreign_db.v
+select id from pub_restore_foreign_db.v;
+➤ id[-5,12,0]  𝄀
+2
+select id from pub_restore_foreign_sub.v;
+➤ id[-5,12,0]  𝄀
+2
+drop database pub_restore_foreign_sub;
+drop snapshot pub_restore_foreign_tenant_before;
+set experimental_fulltext_index = @saved_ft;
+drop snapshot pub_restore_foreign_sys_before;
+drop publication pub_restore_foreign;
+drop database pub_restore_foreign_db;
+drop account pub_restore_foreign_owner;
+set experimental_fulltext_index = @saved_ft;

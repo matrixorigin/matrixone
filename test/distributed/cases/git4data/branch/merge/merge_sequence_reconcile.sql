@@ -109,22 +109,21 @@ insert into ta(v) values (60);
 select id, v from ta order by id;
 drop database seq_merge_br;
 
--- v12-review F1: a same-named ordinary table wearing the seven sequence
--- columns is never touched by reconciliation. Replacing the destination
--- sequence with such a table fails the merge atomically: no row applied,
--- sentinel row untouched; a repaired merge then reconciles normally.
+-- Clone just t so the destination can have an ordinary table named s.
+-- A live default now prevents dropping the sequence to set up this case.
+-- Reconciliation must leave the seven-column sentinel and t untouched
+-- on failure. Replacing the sentinel with a sequence permits a retry.
 drop database if exists ms_ord_src;
 drop database if exists ms_ord_br;
 create database ms_ord_src;
-use ms_ord_src;
+create database ms_ord_br;
+use ms_ord_br;
 create sequence s as bigint increment by 1 start with 1 no cycle;
 create table t (id bigint primary key default nextval('s'), v int);
 insert into t(v) values (10);
-data branch create database ms_ord_br from ms_ord_src;
-use ms_ord_br;
+create table ms_ord_src.t clone ms_ord_br.t;
 insert into t(v) values (20);
 use ms_ord_src;
-drop sequence s;
 create table s (last_seq_num bigint, min_value bigint, max_value bigint, start_value bigint, increment_value bigint, cycle boolean, is_called boolean);
 insert into s values (111, 1, 1000, 1, 1, false, true);
 -- @regex("sequence", true)
