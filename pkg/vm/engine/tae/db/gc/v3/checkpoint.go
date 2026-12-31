@@ -1758,9 +1758,10 @@ func (c *checkpointCleaner) scanPendingCheckpointsLocked(
 		logutil.Error(
 			"GC-SCAN-WINDOW-ERROR",
 			zap.Error(err),
-			zap.String("checkpoint", candidates[0].String()),
+			zap.String("start", candidates[0].GetStart().ToString()),
+			zap.String("end", candidates[len(candidates)-1].GetEnd().ToString()),
 		)
-		return
+		return err, false
 	}
 	c.mutAddScannedLocked(window)
 	c.updateScanWaterMark(candidates[len(candidates)-1])

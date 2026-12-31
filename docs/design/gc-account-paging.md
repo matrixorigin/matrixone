@@ -96,6 +96,32 @@ survives a filtered global and restart while protected, then becomes
 collectible after expiry. Check backup restore and malformed snapshots
 separately, and compare snapshot cost for empty and dense ownership maps.
 
+### Restoring a 4.2.9 physical backup
+
+A backup taken after a global checkpoint but before the first compacted
+checkpoint may list earlier incrementals without copying their files.
+The GC window name may also have been advanced to the global end.
+The database can open from the global checkpoint while disk GC still
+needs those files. Skipping them can lose the owner of a retired index
+and allow deletion of data protected by table PITR.
+
+Before cutover, restore to an isolated copy. To request a GC cycle there,
+run `SELECT mo_ctl('dn', 'DiskCleaner', 'force_gc');`. The request is
+asynchronous. Check `end-scan-watermark` in the TN's `GC-TRACE-PROCESS`
+logs for progress through the backup boundary and verify that a compacted
+checkpoint is produced. This can take several cycles.
+
+`GC-SCAN-WINDOW-ERROR` reports the missing file and the checkpoint being
+read. The failed scan publishes nothing. Disk usage can keep growing until
+the history is restored. A new global checkpoint cannot fill the gap.
+
+If the archive is incomplete, take a new full backup with 4.2.10 or later
+from the intact source and verify the new restore. To preserve the original
+recovery point, recover the exact missing files and their dependencies from
+that same backup cut. A new backup represents a later point and cannot
+recover missing history from the incomplete copy. Keep the source and any
+post-restore writes until the replacement has been verified.
+
 ### Publishing after fallback
 
 On shutdown upgrade from 4.2.9 a scan-only window may coexist with a new

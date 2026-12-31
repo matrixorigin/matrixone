@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -269,6 +271,22 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	return filesToGC, metaFile, nil
 }
 
+// A global checkpoint can restore live data without the history needed by
+// disk GC. Report the exact input that failed, including in a multi-entry scan.
+func checkpointReadError(entry *checkpoint.CheckpointEntry, err error) error {
+	source, ok := err.(*moerr.Error)
+	if !ok || source.ErrorCode() != moerr.ErrFileNotFound {
+		return err
+	}
+	// File service errors can be shared. Preserve the code and original detail.
+	report := *source
+	report.SetDetail(strings.TrimSpace(fmt.Sprintf(
+		"%s Disk GC cannot rebuild history at %s. Restore the missing file from the original source. "+
+			"For an incomplete archive, take a new full backup from the intact source after upgrade.",
+		source.Detail(), entry)))
+	return &report
+}
+
 // ScanCheckpoints will load data from the `checkpointEntries` one by one and
 // update `w.tsRange` and `w.files`
 // At the end, it will save the metadata into a specified file as the finish of scan
@@ -307,18 +325,19 @@ func (w *GCWindow) ScanCheckpoints(
 		if len(checkpointEntries) == 0 {
 			return true, nil
 		}
-		ckpReader, err := getCkpReader(ctx, checkpointEntries[0])
+		entry := checkpointEntries[0]
+		ckpReader, err := getCkpReader(ctx, entry)
 		if err != nil {
-			return false, err
+			return false, checkpointReadError(entry, err)
 		}
 		if processCkpData != nil {
-			if err = processCkpData(checkpointEntries[0], ckpReader); err != nil {
-				return false, err
+			if err = processCkpData(entry, ckpReader); err != nil {
+				return false, checkpointReadError(entry, err)
 			}
 		}
 		objects := make(map[string]map[uint64]*ObjectEntry)
 		if err := collectObjectsFromCheckpointData(ctx, ckpReader, objects); err != nil {
-			return false, err
+			return false, checkpointReadError(entry, err)
 		}
 		if err = collectMapData(objects, bat, mp); err != nil {
 			return false, err
@@ -336,10 +355,6 @@ func (w *GCWindow) ScanCheckpoints(
 		buffer,
 		w.mp,
 	); err != nil {
-		logutil.Error(
-			"GCWindow-createInput-SINK-ERROR",
-			zap.Error(err),
-		)
 		return
 	}
 

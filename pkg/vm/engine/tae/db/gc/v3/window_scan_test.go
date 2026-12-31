@@ -939,6 +939,61 @@ func scanBatch(t *testing.T, c *checkpointCleaner, buffer *containers.OneSchemaB
 	return allowed
 }
 
+func TestCheckpointReplayRequiresPreGlobalHistory(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-restore", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	// A 4.2.9 backup may list incrementals before the global without copying
+	// their files. Its GC filename was advanced to the global end.
+	first := writeCatalogCheckpoint(t, fs, mp, 0, 10, 1010)
+	missing := writeCatalogCheckpoint(t, fs, mp, 10, 20, 1020)
+	tail := writeCatalogCheckpoint(t, fs, mp, 20, 30, 1030)
+	globalEnd := types.BuildTS(20, 1)
+	runner := &compactedScanRunner{
+		scanCheckpointRunner: &scanCheckpointRunner{entries: []*checkpoint.CheckpointEntry{first, missing, tail}},
+		global:               checkpoint.NewCheckpointEntry("", types.TS{}, globalEnd, checkpoint.ET_Global),
+	}
+	runner.global.SetLocation(first.GetLocation(), first.GetLocation())
+	window := NewGCWindow(mp, fs)
+	window.tsRange.start, window.tsRange.end = first.GetEnd(), globalEnd
+	_, err = window.writeMetaForRemainings(ctx, nil)
+	window.Close()
+	require.NoError(t, err)
+
+	name := missing.GetLocation().Name().String()
+	file := fileservice.IOVector{FilePath: name, Entries: []fileservice.IOEntry{{Size: -1}}}
+	require.NoError(t, fs.Read(ctx, &file))
+	defer file.Release()
+	require.NoError(t, fs.Delete(ctx, name))
+
+	c := replayScanCleaner(t, fs, mp, runner, 3)
+	defer c.Stop()
+	c.EnableGC()
+	for range 2 {
+		err = c.Process(ctx, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+		require.ErrorContains(t, err, name)
+		require.ErrorContains(t, err, missing.String())
+		require.ErrorContains(t, err, "full backup")
+		require.Nil(t, c.GetScanWaterMark())
+		require.Nil(t, c.GetGCWaterMark())
+		require.Empty(t, c.mutation.snapshotMeta.GetAllTableIDs())
+	}
+
+	// Retry with the exact bytes from the source. The failed scan must
+	// neither have published the first table nor have skipped the second.
+	file.Entries[0].Size = int64(len(file.Entries[0].Data))
+	require.NoError(t, fs.Write(ctx, file))
+	require.NoError(t, c.Process(ctx, nil))
+	require.Same(t, tail, c.GetScanWaterMark())
+	require.True(t, c.catalogCaughtUpLocked())
+	require.Equal(t, map[uint64]bool{1010: true, 1020: true, 1030: true}, c.mutation.snapshotMeta.GetAllTableIDs())
+}
+
 func TestCheckpointScanStopsAtGap(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
