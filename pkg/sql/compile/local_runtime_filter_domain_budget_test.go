@@ -16,12 +16,15 @@ package compile
 
 import (
 	"math"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -349,4 +352,87 @@ func localDomainSplitQuery(source, build, unrelated float64) *plan.Query {
 	q.Steps = []int32{9}
 	q.Nodes = append(q.Nodes, laterSource, laterTarget, later, top)
 	return q
+}
+
+// Rebind the same plan with a different estimate. Only the first execution
+// retires the fallback, so only that build can overwrite the filter.
+func TestExactKeySetFallbackPerExecution(t *testing.T) {
+	q := localDomainSplitQuery(2e6, 1.5e6, 0)
+	q.Nodes[4].OnList = q.Nodes[4].OnList[1:]
+	q.LocalRuntimeFilterDomains = plan2.LocalRuntimeFilterDomains(q, func(*plan.Node, string) float64 { return 250e6 })
+	require.Len(t, plan2.LocalDomainDisplaced(q, q.LocalRuntimeFilterDomains), 1)
+	c := Compile{affectRows: &atomic.Uint64{}}
+	var last *runtimefilter.LocalDomain
+	for _, ndv := range []float64{15e6, 250e6} {
+		for _, d := range q.LocalRuntimeFilterDomains {
+			d.KeyBitmap = true
+			for _, target := range d.Targets {
+				target.ProbeNdv = ndv
+			}
+		}
+		proc := testutil.NewProcess(t)
+		proc.SetMessageBoard(message.NewMessageBoard())
+		g, err := process.MustNewExecutionResourceBudget(64<<20, 64<<20).OpenGeneration(1)
+		require.NoError(t, err)
+		t.Cleanup(g.Close)
+		require.NoError(t, proc.SetExecutionResourceBudgetForTesting(g))
+		cn := engine.Node{Addr: "local", Mcpu: 1}
+		c.addr, c.cnList, c.proc, c.execType = cn.Addr, engine.Nodes{cn}, proc, plan2.ExecTypeAP_ONECN
+		c.MessageBoard = proc.GetMessageBoard()
+		scan := func(id int32) *Scope {
+			op := table_scan.NewArgument()
+			t.Cleanup(op.Release)
+			op.SetAnalyzeControl(int(id), true)
+			return &Scope{Magic: Normal, NodeInfo: cn, Proc: proc, RootOp: op, DataSource: &Source{node: q.Nodes[id]}}
+		}
+		probe, source := scan(0), scan(1)
+		build, join := hashbuild.NewArgument(), hashjoin.NewArgument()
+		t.Cleanup(build.Release)
+		t.Cleanup(join.Release)
+		build.SetAnalyzeControl(2, true)
+		join.SetAnalyzeControl(2, true)
+		build.NeedHashMap, build.HashOnPK = true, true
+		build.Conditions = []*plan.Expr{plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)}
+		join.JoinType, join.HashOnPK = plan.Node_INNER, true
+		join.EqConds = [][]*plan.Expr{build.Conditions, build.Conditions}
+		join.AppendChild(probe.RootOp)
+		probe.Magic, probe.RootOp = Remote, join
+		probe.PreScopes = []*Scope{source, {Magic: Merge, NodeInfo: cn, Proc: proc, RootOp: build}}
+		c.bindLocalRuntimeFilterDomains(q, []*Scope{probe})
+		d := build.LocalDomain
+		require.NotNil(t, d)
+		if last != nil {
+			require.NotSame(t, last, d)
+			_, err := last.Begin(proc, 0, 1)
+			require.Error(t, err)
+		}
+		src, err := d.Begin(proc, 0, 1)
+		require.NoError(t, err)
+		require.True(t, src.WantsExactKeySet())
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 3}, nil, proc.Mp())
+		b.SetRowCount(2)
+		require.NoError(t, src.AddVector(proc.Ctx, b.Vecs[0], 2))
+		set, err := src.TryExactKeySet(proc.Ctx, []*batch.Batch{b}, 0)
+		require.NoError(t, err)
+		src.Complete(false)
+		shared := source.RootOp.(*table_scan.TableScan).LocalDomainBuilds[0].Domain
+		if last == nil {
+			require.Equal(t, runtimefilter.LocalDomainReplaced, shared.Snapshot().PassReason)
+			require.NotNil(t, set)
+			set.Free()
+		} else {
+			require.True(t, shared.Enabled())
+			require.Nil(t, set)
+			bloom, _, err := d.Wait(proc.Ctx)
+			require.NoError(t, err)
+			require.NotNil(t, bloom)
+			var mask [2]byte
+			require.True(t, bloom.TestFixedVectorInto(b.Vecs[0], mask[:]))
+			require.Equal(t, [2]byte{1, 1}, mask)
+		}
+		b.Clean(proc.Mp())
+		last = d
+		c.clear()
+	}
 }

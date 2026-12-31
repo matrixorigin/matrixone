@@ -2519,6 +2519,17 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		defer txn.Unlock()
 		return txn.transferWorkspaceWritesForAlterLocked(tbl.tableId, tbl.tableName, renameColMap)
 	}
+	if tbl.tableName != oldTableName && (tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel) &&
+		tbl.partitioned == 0 && !catalog.IsSystemTable(tbl.tableId) {
+		accountID, databaseID, tableID := tbl.accountId, tbl.db.databaseId, tbl.tableId
+		newTableName := tbl.tableName
+		txn.Lock()
+		txn.renameWorkspaceWritesLocked(accountID, databaseID, tableID, oldTableName, newTableName)
+		txn.restoreTxnTableFunc = append(txn.restoreTxnTableFunc, func() {
+			txn.renameWorkspaceWritesLocked(accountID, databaseID, tableID, newTableName, oldTableName)
+		})
+		txn.Unlock()
+	}
 
 	return nil
 }

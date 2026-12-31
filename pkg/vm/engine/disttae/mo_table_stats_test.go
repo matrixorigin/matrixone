@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
@@ -643,5 +644,110 @@ func TestNewTableStatsLogging(t *testing.T) {
 		fields := entries[0].ContextMap()
 		require.EqualValues(t, count, fields["cnt"])
 		require.Equal(t, context.Canceled.Error(), fields["error"])
+	}
+}
+
+// A round with many tables handles each table once, in small batches, and does
+// not keep the list.
+func TestStatsCollectionRoundInParts(t *testing.T) {
+	const pairs = alphaTablesPerTask + 5
+	eng := &Engine{}
+	require.NoError(t, initMoTableStatsConfig(context.Background(), eng))
+	defer func() { require.NoError(t, eng.Close()) }()
+	d := &eng.dynamicCtx
+	d.launchTask = func(string) {}
+	d.Lock()
+	d.beta.running = true // this test takes the pairs
+	for i := range pairs {
+		d.tableStock.tbls = append(d.tableStock.tbls, tablePair{valid: true, onlyUpdateTS: true, tbl: int64(pairs - i)})
+	}
+	d.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	type result struct {
+		timeout bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		timeout, err := d.runStatsCollectionRound(ctx, "")
+		done <- result{timeout, err}
+	}()
+
+	seen := make(map[int64]int, pairs)
+	batch, largest := 0, 0
+	for {
+		select {
+		case tbl := <-d.tblQueue:
+			if !tbl.valid {
+				batch = 0
+				continue
+			}
+			batch++
+			largest = max(largest, batch)
+			seen[tbl.tbl]++
+			tbl.Done(nil)
+		case r := <-done:
+			require.NoError(t, r.err)
+			require.False(t, r.timeout)
+			require.Len(t, seen, pairs)
+			for id, n := range seen {
+				require.Equal(t, 1, n, "table %d", id)
+			}
+			require.Equal(t, alphaBackgroundBatch, largest)
+			require.Nil(t, d.tableStock.tbls)
+			return
+		}
+	}
+}
+
+// A table that cannot be subscribed, such as a dropped one, has a result too. The
+// task must not wait for it until its time limit.
+func TestAlphaTaskSubscribeError(t *testing.T) {
+	fault.Enable()
+	defer fault.Disable()
+	removeFault, err := objectio.InjectLogging(objectio.FJ_CNSubscribeTableFail, "db", "dropped", 0, true)
+	require.NoError(t, err)
+	defer removeFault()
+
+	eng := &Engine{}
+	require.NoError(t, initMoTableStatsConfig(context.Background(), eng))
+	defer func() { require.NoError(t, eng.Close()) }()
+	d := &eng.dynamicCtx
+	d.launchTask = func(string) {}
+	d.Lock()
+	d.beta.running = true // this test takes the pairs
+	d.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	consumed := make(chan struct{})
+	defer func() {
+		cancel()
+		<-consumed
+	}()
+	go func() {
+		defer close(consumed)
+		for {
+			select {
+			case tbl := <-d.tblQueue:
+				tbl.Done(nil)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	tbls := []tablePair{
+		{valid: true, tbl: 1, dbName: "db", tblName: "dropped"},
+		{valid: true, tbl: 2, onlyUpdateTS: true},
+	}
+	timeout, err := d.alphaTask(ctx, "", tbls, t.Name())
+	require.NoError(t, err)
+	require.False(t, timeout)
+	for _, tbl := range tbls {
+		require.False(t, tbl.valid)
+		require.Nil(t, tbl.errChan, "the list must not keep the queue")
+		require.Nil(t, tbl.pState)
 	}
 }
