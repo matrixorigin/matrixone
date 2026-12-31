@@ -112,5 +112,47 @@ select * from date_check_replay order by id;
 ➤ id[4,32,0]  ¦  v[12,12,0]  𝄀
 1  ¦  null  𝄀
 2  ¦  010229
+create table date_default_domains (id int primary key,
+compact_value varchar(20) default (cast(990101 as date)),
+ordinary_value varchar(20) default (cast(19990101 as date)),
+temporal_value date default (cast(cast('1999-01-01 00:00:00' as datetime) as date)));
+show create table date_default_domains;
+➤ Table[12,20,0]  ¦  Create Table[12,297,0]  𝄀
+date_default_domains  ¦  CREATE TABLE `date_default_domains` (
+  `id` int NOT NULL,
+  `compact_value` varchar(20) DEFAULT (cast(990101 as date)),
+  `ordinary_value` varchar(20) DEFAULT (cast(19990101 as date)),
+  `temporal_value` date DEFAULT (cast(cast('1999-01-01 00:00:00' as datetime) as date)),
+  PRIMARY KEY (`id`)
+)
+insert into date_default_domains (id) values (1);
+insert into date_default_domains values (2, default, default, default);
+select * from date_default_domains order by id;
+➤ id[4,32,0]  ¦  compact_value[12,20,0]  ¦  ordinary_value[12,20,0]  ¦  temporal_value[91,10,0]  𝄀
+1  ¦  1999-01-01  ¦  1999-01-01  ¦  1999-01-01  𝄀
+2  ¦  1999-01-01  ¦  1999-01-01  ¦  1999-01-01
+set @saved_time_zone = @@session.time_zone;
+create table date_default_variables (id int primary key,
+v varchar(64) default @@time_zone,
+w varchar(64) default (@@time_zone),
+z varchar(64) default '@@time_zone');
+show create table date_default_variables;
+➤ Table[12,22,0]  ¦  Create Table[12,204,0]  𝄀
+date_default_variables  ¦  CREATE TABLE `date_default_variables` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT @@time_zone,
+  `w` varchar(64) DEFAULT (@@time_zone),
+  `z` varchar(64) DEFAULT '@@time_zone',
+  PRIMARY KEY (`id`)
+)
+set session time_zone = '+08:00';
+insert into date_default_variables (id) values (1);
+set session time_zone = '+03:00';
+insert into date_default_variables values (2, default, default, default);
+select * from date_default_variables order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  ¦  z[12,64,0]  𝄀
+1  ¦  +08:00  ¦  +08:00  ¦  @@time_zone  𝄀
+2  ¦  +03:00  ¦  +03:00  ¦  @@time_zone
+set session time_zone = @saved_time_zone;
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
