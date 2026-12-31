@@ -948,15 +948,26 @@ func TestBlockingSourceProvesAllNull(t *testing.T) {
 	for _, tc := range []struct {
 		batches []*batch.Batch
 		ok      bool
-	}{{[]*batch.Batch{empty}, true}, {[]*batch.Batch{empty, hit}, false}, {[]*batch.Batch{empty, empty, empty}, false}} {
+		nonNull int
+		valid   bool
+	}{
+		{[]*batch.Batch{empty}, true, 0, true},
+		{[]*batch.Batch{empty, hit}, false, 1, true},
+		{[]*batch.Batch{empty, empty, empty}, false, 0, false},
+	} {
 		require.NoError(t, source.Begin(mp, budget.config(testSpillFactory(t.TempDir()))))
 		for _, b := range tc.batches {
 			require.NoError(t, source.Append(b))
 		}
 		require.False(t, source.ProvesAllNull(0, types.T_int64))
+		_, valid := source.CountNonNull(0, types.T_int64)
+		require.False(t, valid)
 		source.Finish(nil)
 		require.False(t, source.ProvesAllNull(0, types.T_Rowid))
 		require.Equal(t, tc.ok, source.ProvesAllNull(0, types.T_int64))
+		n, valid := source.CountNonNull(0, types.T_int64)
+		require.Equal(t, tc.valid, valid)
+		require.Equal(t, tc.nonNull, n)
 		for range tc.batches {
 			b, end, err := source.NextShared(t.Context(), 0)
 			require.NoError(t, err)

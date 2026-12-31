@@ -202,6 +202,31 @@ func TestReplaceForeignKeyActions(t *testing.T) {
 		exec("replace into pairs values (1,2,3),(1,2,4)")
 		check("select count(*) from dependent", 1)
 		check("select count(*) from dependent where b is null", 1)
+
+		// Three-table chain with downstream CASCADE: distinct new rows skip
+		// delete actions, while a sparse stored hit still cascades cleanly.
+		exec("create table mid_cas(k varchar(24) primary key, r int, foreign key(r) references region(id))")
+		exec("create table leaf_cas(id int primary key, p varchar(24), foreign key(p) references mid_cas(k) on delete cascade)")
+		exec("insert into mid_cas values ('seed',1)")
+		exec("insert into leaf_cas values (1,'seed')")
+		exec("replace into mid_cas select concat('k',result),1 from generate_series(1,500) g")
+		check("select count(*) from mid_cas", 501)
+		check("select count(*) from leaf_cas", 1)
+		exec("replace into mid_cas select if(result=500,'seed',concat('m',result)),1 from generate_series(1,500) g order by result")
+		check("select count(*) from mid_cas", 1000)
+		check("select count(*) from leaf_cas", 0)
+
+		// Read-only grandchild chain on a composite PK stays batched.
+		exec("create table gp(a int, b int, v int, primary key(a,b))")
+		exec("create table gc_mid(id int primary key, a int, b int, foreign key(a,b) references gp(a,b) on delete restrict)")
+		exec("create table gc_leaf(id int primary key, mid int, foreign key(mid) references gc_mid(id) on delete restrict)")
+		exec("insert into gp values (0,0,1)")
+		exec("insert into gc_mid values (1,0,0)")
+		exec("insert into gc_leaf values (1,1)")
+		exec("replace into gp select result,result,2 from generate_series(1,500) g")
+		check("select count(*) from gp", 501)
+		restrict("replace into gp select if(result=500,0,result+1000),if(result=500,0,result+1000),3 from generate_series(1,500) g order by result")
+		check("select count(*) from gp", 501)
 	})
 }
 

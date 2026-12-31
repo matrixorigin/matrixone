@@ -21,8 +21,6 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/collation"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -40,7 +38,8 @@ type replaceInput struct {
 	rows       *batch.Batch
 	start, end int
 	probe      string
-	consume    func(*materialized.Source) error
+	consume    func(*materialized.Source, uint64) (bool, error)
+	committed  bool
 	actions    *materialized.Source
 	actionStep int32
 	indirect   uint64 // stored matches already deleted by an earlier cascade
@@ -53,7 +52,9 @@ func (c *Compile) runFKReplace() error {
 	source := c.replaceSource
 	defer source.ReleaseReader(0)
 	if c.replaceInput != nil && c.replaceInput.consume != nil {
-		return c.replaceInput.consume(source)
+		committed, err := c.replaceInput.consume(source, c.proc.GetODKUResultSummary().ReplaceDisplacements)
+		c.replaceInput.committed = committed
+		return err
 	}
 	writer := plan2.DeepCopyPlan(c.pn)
 	writer.IsPrepare = false
@@ -89,16 +90,16 @@ func (c *Compile) runFKReplace() error {
 }
 
 type replaceReferences struct {
-	target           string
-	cols             []*plan.ColDef
-	keys             []replaceReference
-	batchKeys        []replaceBatchKey
-	probeKeys        []replaceBatchKey
-	probes           []string
-	dependencyChecks []string
-	victimQueries    []string
-	workspaceClear   bool
-	cascadeOnly      bool
+	target             string
+	cols               []*plan.ColDef
+	keys               []replaceReference
+	batchKeys          []replaceBatchKey
+	probes             []string
+	dependencyChecks   []string
+	independentDeletes bool
+	workspaceChecked   bool
+	workspaceClear     bool
+	cascadeOnly        bool
 }
 
 // MATCH SIMPLE exempts a reference with any NULL component.
@@ -118,20 +119,15 @@ func (key replaceReference) present(rows *batch.Batch, row int) bool {
 
 func newReplaceReferences(sink *plan.Node) (*replaceReferences, error) {
 	refs := &replaceReferences{
-		target: sqlquote.QualifiedIdent(sink.ObjRef.SchemaName, sink.TableDef.Name),
-		cols:   sink.TableDef.Cols,
+		target:             sqlquote.QualifiedIdent(sink.ObjRef.SchemaName, sink.TableDef.Name),
+		cols:               sink.TableDef.Cols,
+		independentDeletes: true,
 		// Compacting away an input would also skip any external child assertion.
 		cascadeOnly: len(sink.TableDef.Fkeys) > 0 && !slices.ContainsFunc(sink.TableDef.Fkeys, func(fk *plan.ForeignKeyDef) bool {
 			return (fk.ForeignTbl != 0 && fk.ForeignTbl != sink.TableDef.TblId) || fk.OnDelete != plan.ForeignKeyDef_CASCADE
 		}),
 	}
 	refs.batchKeys = replaceBatchKeys(sink)
-	// The range proof additionally needs a direct mapping from each FK
-	// to an integer column. Keep the assigned keys for the hash proof even
-	// if a composite reference later rules out that mapping.
-	if len(refs.batchKeys) > 0 && canProbeReplaceKeys(sink.TableDef) {
-		refs.probeKeys = refs.batchKeys
-	}
 	if err := refs.addChildTable(sink.TableDef, sink.TableDef, refs.target); err != nil {
 		return nil, err
 	}
@@ -149,12 +145,15 @@ func mutatesReplaceChild(fk *plan.ForeignKeyDef) bool {
 	return fk.OnDelete != plan.ForeignKeyDef_RESTRICT && fk.OnDelete != plan.ForeignKeyDef_NO_ACTION
 }
 
-func independentReplaceChild(table *plan.TableDef) bool {
-	// Different leaf tables cannot change each other's rows. Within one
-	// table a mutating action can remove a later RESTRICT witness, but
-	// any number of read-only checks commute.
-	return len(table.RefChildTbls) == 0 &&
-		(len(table.Fkeys) == 1 || !slices.ContainsFunc(table.Fkeys, mutatesReplaceChild))
+func independentReplaceChild(parent, table *plan.TableDef) bool {
+	// Read-only edges (RESTRICT/NO ACTION) never modify any table, so they
+	// commute regardless of grandchildren, upstream FKs or sibling edges.
+	if !slices.ContainsFunc(table.Fkeys, mutatesReplaceChild) {
+		return true
+	}
+	// A mutating child is independent only when it is a single-FK leaf and the
+	// parent has no upstream FKs whose witness could be altered by the mutation.
+	return len(table.RefChildTbls) == 0 && len(table.Fkeys) == 1 && len(parent.Fkeys) == 0
 }
 
 // Every referencing table participates in the dependency proof. Only
@@ -170,10 +169,7 @@ func (refs *replaceReferences) addChildTable(parent, table *plan.TableDef, name 
 	column := func(cols []*plan.ColDef, id uint64) int {
 		return slices.IndexFunc(cols, func(col *plan.ColDef) bool { return col.ColId == id })
 	}
-	// An external parent assertion reads the offered image before winner
-	// selection. It cannot change a downstream RESTRICT witness. A self
-	// reference or a cascading write can change what a later row observes.
-	independent := !self && len(refs.keys) == 0 && independentReplaceChild(table)
+	independentTable := !self && len(refs.keys) == 0 && independentReplaceChild(parent, table)
 	var predicates []string
 	for _, fk := range table.Fkeys {
 		if fk.ForeignTbl != parent.TblId && !(self && fk.ForeignTbl == 0) {
@@ -203,26 +199,15 @@ func (refs *replaceReferences) addChildTable(parent, table *plan.TableDef, name 
 			}
 			match = append(match, "v."+refs.column(target)+" = "+col)
 		}
-		// A self reference sees our own writes. A mutating child can also
-		// change a table the writer needs for upstream validation.
-		interacts := self || (len(parent.Fkeys) > 0 && mutatesReplaceChild(fk))
+		edgeIndependent := independentTable && fk.OnDelete != plan.ForeignKeyDef_SET_DEFAULT
+		if !edgeIndependent {
+			refs.independentDeletes = false
+		}
 		// On an independent edge only a pre-existing orphan can acquire
 		// a parent and lose it again within this batch.
-		orphanOnly := independent && !interacts && compatible && fk.OnDelete != plan.ForeignKeyDef_SET_DEFAULT
+		orphanOnly := edgeIndependent && compatible
 		if orphanOnly {
 			parts = append(parts, "not exists (select 1 from "+refs.target+" v where "+strings.Join(match, " and ")+")")
-		} else if interacts || !compatible || parent.Pkey.GetPkeyColName() == catalog.CPrimaryKeyColName {
-			// Every edge must admit the proof. The query also cannot project
-			// a hidden composite PK or reproduce mixed endpoint conversions.
-			refs.probeKeys = nil
-			refs.victimQueries = nil
-		} else if len(refs.probeKeys) > 0 && mutatesReplaceChild(fk) {
-			// Without a mutation no RESTRICT witness can disappear.
-			// The writer still checks all read-only edges on actual victims.
-			cols := strings.Join(refs.keyProjection(refs.probeKeys), ",")
-			// Count parents, not child fan-out, against the result bound.
-			refs.victimQueries = append(refs.victimQueries, "select "+cols+" from "+refs.target+
-				" v where exists (select 1 from "+name+" c where "+strings.Join(match, " and ")+")")
 		}
 		predicates = append(predicates, strings.Join(parts, " and "))
 		if self {
@@ -321,33 +306,6 @@ func replaceBatchKeys(sink *plan.Node) []replaceBatchKey {
 	return order
 }
 
-// replaceBatchKeys has verified the projected slots. A secondary index
-// may still truncate or encode the source value. Use only key domains
-// where hashing the assigned column preserves every possible conflict.
-func canProbeReplaceKeys(table *plan.TableDef) bool {
-	if pk := table.Pkey.GetPkeyColName(); pk != catalog.FakePrimaryKeyColName && types.T(table.Cols[table.Name2ColIndex[pk]].Typ.Id).IsFloat() {
-		return false
-	}
-	for _, idx := range table.Indexes {
-		if !idx.Unique {
-			continue
-		}
-		typ := table.Cols[table.Name2ColIndex[idx.Parts[0]]].Typ
-		oid := types.T(typ.Id)
-		if oid.IsInteger() || oid.IsDecimal() {
-			continue
-		}
-		if oid != types.T_varchar || idx.KeyFormat != collation.KeyFormatLegacy || typ.Charset != uint32(types.CharsetLegacy) {
-			return false
-		}
-		prefixes, err := catalog.IndexPrefixLengthsFromParamsWithError(idx.IndexAlgoParams)
-		if err != nil || len(prefixes) != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func (c *Compile) replaceHasRows(sql string) (bool, error) {
 	res, err := c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithDisableLog())
 	if err != nil {
@@ -357,66 +315,25 @@ func (c *Compile) replaceHasRows(sql string) (bool, error) {
 	return slices.ContainsFunc(res.Batches, func(b *batch.Batch) bool { return b.RowCount() > 0 }), nil
 }
 
-// An input can delete an earlier input only by sharing a conflict key.
-// Distinct offers rule out acquiring and then losing an orphan's parent.
-// For interacting actions exclude every key of a stored mutation target.
-func (refs *replaceReferences) withDistinctOffers(c *Compile, rows *batch.Batch, apply func([]hashmap.Iterator) (bool, error)) (bool, error) {
-	probes := make([]hashmap.Iterator, len(refs.probeKeys))
-	for i, key := range refs.probeKeys {
-		keys, err := hashmap.NewStrHashMap(false, c.proc.Mp())
+func (refs *replaceReferences) checkWorkspaceClear(c *Compile) (bool, error) {
+	if refs.workspaceChecked {
+		return refs.workspaceClear, nil
+	}
+	refs.workspaceChecked = true
+	refs.workspaceClear = true
+	for _, query := range refs.dependencyChecks {
+		found, err := c.replaceHasRows(query)
 		if err != nil {
+			refs.workspaceChecked = false
+			refs.workspaceClear = false
 			return false, err
 		}
-		defer keys.Free()
-		// A successful proof needs one group per non-NULL offer.
-		nonNull := rows.RowCount() - rows.Vecs[key.pos].NullCount()
-		if err := keys.PreAlloc(uint64(nonNull)); err != nil {
-			return false, err
-		}
-		it := keys.NewIterator()
-		col := rows.Vecs[key.pos : key.pos+1]
-		for start := 0; start < rows.RowCount(); start += hashmap.UnitLimit {
-			count := min(hashmap.UnitLimit, rows.RowCount()-start)
-			if _, _, err := it.Insert(start, count, col); err != nil {
-				return false, err
-			}
-		}
-		if keys.GroupCount() != uint64(nonNull) {
-			return false, nil
-		}
-		probes[i] = it
-	}
-	return apply(probes)
-}
-
-// A truncated result cannot prove that all referenced parents are disjoint.
-// Bound materialized candidates per edge by the current input size.
-func (c *Compile) replaceVictimHit(query string, probes []hashmap.Iterator, remaining int) (bool, error) {
-	query += fmt.Sprintf(" limit %d", remaining+1)
-	res, err := c.runSqlWithResultAndOptions(query, NoAccountId, executor.StatementOption{}.WithDisableLog())
-	if err != nil {
-		return false, err
-	}
-	defer res.Close()
-	for _, b := range res.Batches {
-		remaining -= b.RowCount()
-		if remaining < 0 || len(b.Vecs) != len(probes) {
-			return true, nil
-		}
-		for start := 0; start < b.RowCount(); start += hashmap.UnitLimit {
-			count := min(hashmap.UnitLimit, b.RowCount()-start)
-			for i, keys := range probes {
-				ids, _, err := keys.Find(start, count, b.Vecs[i:i+1])
-				if err != nil {
-					return false, err
-				}
-				if slices.ContainsFunc(ids, func(id uint64) bool { return id != 0 }) {
-					return true, nil
-				}
-			}
+		if found {
+			refs.workspaceClear = false
+			break
 		}
 	}
-	return false, nil
+	return refs.workspaceClear, nil
 }
 
 // Without incoming child references, a batch can use the ordinary writer
@@ -434,86 +351,38 @@ func (refs *replaceReferences) bulkPrefix(c *Compile, rows *batch.Batch) (int, e
 		prefixEnd++
 	}
 	if prefixEnd > 1 && !refs.workspaceClear {
-		refs.workspaceClear = true
-		for _, query := range refs.dependencyChecks {
-			found, err := c.replaceHasRows(query)
-			if err != nil {
-				return 0, err
-			}
-			if found {
-				refs.workspaceClear = false
-				break
-			}
+		if _, err := refs.checkWorkspaceClear(c); err != nil {
+			return 0, err
 		}
 	}
 	if !refs.workspaceClear {
 		prefixEnd = 0
 	}
 	if prefixEnd < rows.RowCount() {
+		refs.workspaceChecked = false
 		refs.workspaceClear = false
 	}
 	return prefixEnd, nil
 }
 
-// Distinct offers all survive. Elide only the owner-count join, never
-// the stored victim lookups or the checks on the resulting actions.
-// The writer is private to this statement but reused across batches.
-func (c *Compile) applyDistinctReplace(writer *plan.Plan, rows *batch.Batch, queries []string, probes []hashmap.Iterator) (bool, error) {
-	q := writer.GetQuery()
-	for i, n := range q.Nodes {
-		if n.ExtraOptions != plan2.ReplaceWinnersOption {
-			continue
-		}
-		if projection := distinctReplaceProjection(q, n); projection != nil {
-			q.Nodes[i] = projection
-			defer func() { q.Nodes[i] = n }()
-		}
-		break
-	}
-	input := replaceInput{rows: rows, end: rows.RowCount()}
-	apply := func(input replaceInput) (bool, error) {
-		for _, query := range queries {
-			blocked, err := c.replaceVictimHit(query, probes, rows.RowCount())
-			if err != nil || blocked {
-				return false, err
-			}
-		}
-		return true, c.applyReplaceInput(writer, input)
-	}
-	step, rowID, ok := replaceActionStream(q)
-	if !ok || len(queries) == 0 {
-		return apply(input)
-	}
-
-	// Distinct inputs can only delete stored rows. Decide whether the
-	// action steps are needed after the lookup and before any writes.
-	// Both paths consume the same evaluated rows, including spilled ones.
-	done := false
-	input.consume = func(source *materialized.Source) error {
-		write := replaceInput{actions: source, actionStep: int32(step)}
-		if !source.ProvesAllNull(rowID, types.T_Rowid) {
-			var err error
-			done, err = apply(write)
-			return err
-		}
-		// Keep the lock step and the regular writer. The lookup still
-		// owns its plan, so only the nested writer gets a shorter step list.
-		inserts := *q
-		inserts.Steps = append(q.Steps[:step+2:step+2], q.Steps[len(q.Steps)-1])
-		done = true
-		return c.applyReplaceInput(&plan.Plan{Plan: &plan.Plan_Query{Query: &inserts}}, write)
-	}
-	err := c.applyReplaceInput(writer, input)
-	return done, err
-}
-
-// The binder marks only regular parent plans. The locked sink preserves
-// the evaluated projection. Resolve the physical RowID from the writer
-// and decline plans with other consumers after the FK actions.
+// The binder marks non-self regular parent plans. The pre-lock sink holds the
+// complete evaluated action stream (after upstream assertions, winner selection
+// and stored-victim lookup). Resolve the physical RowID from the writer and
+// decline plans with extra consumers after the FK actions.
 func replaceActionStream(q *plan.Query) (int, int32, bool) {
-	step := plan2.ReplaceFKStep(q) + 1
+	fkStep := plan2.ReplaceFKStep(q)
 	last := len(q.Steps) - 1
-	if step <= 0 || step+2 >= last || q.Nodes[q.Steps[step]].ExtraOptions != plan2.ReplaceFKActions {
+	if fkStep < 0 {
+		return 0, 0, false
+	}
+	step := -1
+	for i := fkStep + 1; i+2 < last; i++ {
+		if q.Nodes[q.Steps[i]].ExtraOptions == plan2.ReplaceFKActions {
+			step = i
+			break
+		}
+	}
+	if step < 0 {
 		return 0, 0, false
 	}
 	main := q.Nodes[q.Steps[last]]
@@ -533,46 +402,82 @@ func replaceActionStream(q *plan.Query) (int, int32, bool) {
 	return step, rowID, rowID >= 0 && int(rowID) < len(cols) && types.T(cols[rowID].Typ.Id) == types.T_Rowid
 }
 
-// Follow the physical column mapping through the winner filter and its
-// LEFT join. Only a direct FK reader can run without the owner branch.
-func distinctReplaceProjection(q *plan.Query, filter *plan.Node) *plan.Node {
-	if filter.NodeType != plan.Node_FILTER || len(filter.Children) != 1 || len(filter.FilterList) != 1 {
+// Execute a non-self parent window [start, end) using the writer's own exact
+// lookup phase. When no row is deleted, or when all downstream actions commute
+// and no orphan can be adopted and deleted, write the entire window in one
+// batch regardless of key types. When conflicts or interacting victims are
+// sparse, bisect so unrelated ranges remain batched instead of compiling every
+// row individually.
+func (c *Compile) applyStagedWindow(writer *plan.Plan, refs *replaceReferences, rows *batch.Batch, start, end, step int, rowID int32) error {
+	n := end - start
+	if n <= 1 {
+		return c.applyOrderedRows(writer, refs, rows, start, end)
+	}
+	q := writer.GetQuery()
+	var (
+		committed     bool
+		displacements uint64
+		victims       int
+		complete      bool
+	)
+	input := replaceInput{
+		rows:       rows,
+		start:      start,
+		end:        end,
+		actionStep: int32(step),
+		consume: func(source *materialized.Source, disp uint64) (bool, error) {
+			displacements = disp
+			victims, complete = source.CountNonNull(rowID, types.T_Rowid)
+			write := replaceInput{actions: source, actionStep: int32(step)}
+			if disp == 0 && complete && victims == 0 {
+				// Zero intra-batch deletes and zero stored victims: no
+				// downstream parent action can fire for any key type or schema.
+				inserts := *q
+				inserts.Steps = append(q.Steps[:step+2:step+2], q.Steps[len(q.Steps)-1])
+				committed = true
+				return true, c.applyReplaceInput(&plan.Plan{Plan: &plan.Plan_Query{Query: &inserts}}, write)
+			}
+			if disp == 0 && refs.independentDeletes {
+				// Distinct inputs cannot adopt-and-delete an orphan, and all
+				// downstream edges commute across stored victims.
+				committed = true
+				return true, c.applyReplaceInput(writer, write)
+			}
+			if refs.independentDeletes {
+				clear, err := refs.checkWorkspaceClear(c)
+				if err != nil {
+					return false, err
+				}
+				if clear {
+					committed = true
+					return true, c.applyReplaceInput(writer, write)
+				}
+			}
+			return false, nil
+		},
+	}
+	if err := c.applyReplaceInput(writer, input); err != nil {
+		return err
+	}
+	if committed {
 		return nil
 	}
-	join := q.Nodes[filter.Children[0]]
-	if join.NodeType != plan.Node_JOIN || join.JoinType != plan.Node_LEFT || len(join.Children) != 2 {
-		return nil
-	}
-	scan := q.Nodes[join.Children[0]]
-	if scan.NodeType != plan.Node_SINK_SCAN || len(scan.SourceStep) != 1 || int(scan.SourceStep[0]) != plan2.ReplaceFKStep(q) {
-		return nil
-	}
-	cols := make([]*plan.Expr, len(filter.ProjectList))
-	for i, expr := range filter.ProjectList {
-		out := expr.GetCol()
-		if out == nil || out.RelPos != 0 || out.ColPos < 0 || int(out.ColPos) >= len(join.ProjectList) {
-			return nil
+	conflicts := int(displacements) + victims
+	if complete && n >= 4 && conflicts > 0 && conflicts*8 < n {
+		mid := start + n/2
+		if err := c.applyStagedWindow(writer, refs, rows, start, mid, step, rowID); err != nil {
+			return err
 		}
-		in := join.ProjectList[out.ColPos].GetCol()
-		if in == nil || in.RelPos != 0 || in.ColPos < 0 || int(in.ColPos) >= len(scan.ProjectList) {
-			return nil
-		}
-		cols[i] = plan2.GetColExpr(expr.Typ, 0, in.ColPos)
+		return c.applyStagedWindow(writer, refs, rows, mid, end, step, rowID)
 	}
-	return &plan.Node{
-		NodeType: plan.Node_PROJECT, NodeId: filter.NodeId, Stats: filter.Stats,
-		Children: []int32{join.Children[0]}, ProjectList: cols,
-	}
+	return c.applyOrderedRows(writer, refs, rows, start, end)
 }
 
 func (c *Compile) applyReplaceBatch(writer *plan.Plan, refs *replaceReferences, rows *batch.Batch) error {
 	defer rows.Clean(c.replaceSource.ReaderMP())
-	if !refs.workspaceClear && rows.RowCount() > 1 && len(refs.probeKeys) > 0 && !refs.canIndexOffers(rows) {
-		done, err := refs.withDistinctOffers(c, rows, func(probes []hashmap.Iterator) (bool, error) {
-			return c.applyDistinctReplace(writer, rows, refs.victimQueries, probes)
-		})
-		if err != nil || done {
-			return err
+	if len(refs.keys) == 0 && rows.RowCount() > 1 {
+		if step, rowID, ok := replaceActionStream(writer.GetQuery()); ok {
+			return c.applyStagedWindow(writer, refs, rows, 0, rows.RowCount(), step, rowID)
 		}
 	}
 	prefixEnd, err := refs.bulkPrefix(c, rows)
@@ -593,7 +498,11 @@ func (c *Compile) applyReplaceBatch(writer *plan.Plan, refs *replaceReferences, 
 			return err
 		}
 	}
-	for row := prefixEnd; row < rows.RowCount(); row++ {
+	return c.applyOrderedRows(writer, refs, rows, prefixEnd, rows.RowCount())
+}
+
+func (c *Compile) applyOrderedRows(writer *plan.Plan, refs *replaceReferences, rows *batch.Batch, start, end int) error {
+	for row := start; row < end; row++ {
 		// Earlier matches can change later keys. Run their deletes first,
 		// leaving the last lookup together with the insert.
 		input := replaceInput{rows: rows, start: row, end: row + 1}
@@ -697,6 +606,9 @@ func (c *Compile) applyReplaceInput(writer *plan.Plan, input replaceInput) error
 	result, err := child.Run(0)
 	if err != nil {
 		return err
+	}
+	if input.consume != nil && !input.committed {
+		return nil
 	}
 	if result.AffectRows < input.indirect {
 		return moerr.NewInternalErrorNoCtx("inconsistent REPLACE cascade count")

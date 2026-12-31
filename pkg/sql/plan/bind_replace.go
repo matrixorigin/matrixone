@@ -973,7 +973,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			builder.preserveSinkProjection = make(map[int32]struct{})
 		}
 		builder.preserveSinkProjection[evaluatedSinkID] = struct{}{}
-		if fkStep >= 0 && len(tableDef.Fkeys) == 0 && len(irregularIndexes) == 0 {
+		if fkStep >= 0 && !fk.self && len(irregularIndexes) == 0 {
 			builder.qry.Nodes[evaluatedSinkID].ExtraOptions = ReplaceFKActions
 		}
 		evaluatedStep := builder.appendStep(evaluatedSinkID)

@@ -142,48 +142,38 @@ action may also change an upstream witness. In either case the distinct-key
 proof alone cannot authorize the batch.
 
 Separate leaf tables with one FK each cannot change one another's rows. On a given leaf, RESTRICT and NO ACTION checks only
-observe rows. A single CASCADE or SET NULL removes the reference on its
-first hit. A child with several edges including a mutation needs more
-care. A cascade through one edge can remove the only witness that would
-block a later delete through another edge. SET DEFAULT can reparent a
+Read-only edges (RESTRICT and NO ACTION) never mutate any table and commute
+regardless of grandchildren, upstream FKs or sibling edges. A single
+CASCADE or SET NULL on a leaf child with no upstream parent FK removes the
+reference on its first hit. A child with several edges including a mutation
+needs more care. A cascade through one edge can remove the only witness that
+would block a later delete through another edge. SET DEFAULT can reparent a
 child and also needs the conservative path.
 
-For independent actions, only a pre-existing orphan can acquire a parent
-and lose it again in one batch. Direct integer keys use the lifetime
-analysis to restrict orphan probes to possible displacements. For other
-directly comparable keys, hash the assigned PK and each UNIQUE column
-separately. Compare each distinct count with its non-NULL input count.
-A duplicate on any key invalidates the distinctness proof. A hidden
-composite PK can use its assigned serialization for this step. Prefix
-and unsupported encoded indexes stay with the ordinary writer.
+For a regular non-self parent (including tables with upstream external FKs,
+composite PKs, floating-point PKs, collations and prefix indexes), finish the
+writer's own lookup phase up to the pre-lock sink before starting locks or
+referential actions. That lookup runs upstream assertions, exact winner
+arbitration (recording displacements) and stored-victim lookup (recording
+non-NULL old RowIDs) using the engine's real comparators.
 
-For interacting actions, distinct inputs can still delete stored
-parents. If no mutating edge reaches a stored victim, no action can
-remove a RESTRICT witness. The writer still checks read-only edges on
-all actual victims. Use EXISTS once per mutating edge to select the
-referenced parents, even if many children reference the same parent.
-Check every projected conflict key against its input hash table. Integer range probes likewise check
-actual keys before treating an apparent match in a gap as a conflict.
-Each probe returns at most one more candidate than the input size.
-Overflow, a hit or unsupported equality requires a stronger workspace
-check or ordered replay.
+1. When displacements and non-NULL old RowIDs are both zero in an unspilled
+   result, no row is deleted. Run only the lock and main write steps, skipping
+   parent delete-action steps regardless of key types or downstream schemas.
+2. When displacements are zero and every downstream edge is independent, run
+   the full continuation on the same evaluated stream.
+3. When every downstream edge is independent and a workspace check rules out
+   pre-existing orphans, displaced inputs can also consume the same stream.
+4. Otherwise discard the evaluated stream (before any locks, writes or
+   affected-row updates). When conflicts (displacements plus stored victims)
+   are sparse relative to the window, bisect the window so unrelated ranges
+   stay batched and only conflicting rows replay in order. Dense conflicts or
+   spilled streams fall directly to ordered row-by-row replay.
 
-A direct FK replay scan can supply the assigned columns and ordinal to
-each reader without another materialization. Keep the intermediate step
-when the input has a child assertion. With a distinctness proof, project
-the assigned columns directly in place of the owner-count join if all
-outputs map to the FK reader. The writer still checks stored matches and
-performs the normal locking and referential actions.
-
-For interacting external actions on a regular parent, finish the writer's
-conflict lookup before starting the lock step. The evaluated sink retains
-the complete action stream. If every old RowID is NULL, distinct inputs
-can only insert. Run the lock and main write steps without child actions.
-When a victim exists or the result spilled, run the dependency probes.
-An independent write consumes the same evaluated stream. A blocked
-write discards that stream before replaying the original inputs in order.
-The lookup owns the stream until the nested writer returns. Plans with
-additional index-maintenance steps keep their complete execution graph.
+A direct FK replay scan can supply the assigned columns and ordinal to each
+reader without another materialization. Keep the intermediate step when the
+input has a child assertion. Plans with irregular index-maintenance steps
+keep their complete execution graph.
 
 Input proofs expire at the batch boundary. An empty workspace check
 can be reused while parent writes cannot introduce an orphan or add a

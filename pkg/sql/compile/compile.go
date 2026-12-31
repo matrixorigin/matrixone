@@ -1619,7 +1619,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 			// A staged writer first resolves conflicts up to the pre-lock
 			// sink. Its continuation reads that result without redoing lookups.
 			if c.replaceInput.consume != nil {
-				lastStep = firstStep
+				lastStep = int(c.replaceInput.actionStep)
 			} else if c.replaceInput.actions != nil {
 				firstStep = int(c.replaceInput.actionStep) + 1
 			}

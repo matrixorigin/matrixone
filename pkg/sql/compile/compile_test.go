@@ -33,7 +33,6 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -5242,6 +5241,16 @@ func TestReplaceActionStream(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 1, step)
 	require.Equal(t, int32(1), col)
+
+	// Intermediate lookup steps (e.g. multi-key + upstream FK) shift actionStep past fkStep+1.
+	qMulti := &plan.Query{StmtType: plan.Query_INSERT, HasForeignKeyAction: true, Steps: []int32{0, 6, 1, 2, 3, 5},
+		Nodes: []*plan.Node{{NodeType: plan.Node_SINK, ExtraOptions: plan2.ReplaceFKInput}, actions, {NodeType: plan.Node_SINK}, {NodeType: plan.Node_DELETE},
+			{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{3}, ProjectList: []*plan.Expr{plan2.GetColExpr(id, 0, 1)}}, main, {NodeType: plan.Node_SINK}}}
+	step, col, ok = replaceActionStream(qMulti)
+	require.True(t, ok)
+	require.Equal(t, 2, step)
+	require.Equal(t, int32(1), col)
+
 	scan.SourceStep[0] = 3
 	_, _, ok = replaceActionStream(q)
 	require.False(t, ok, "keep intermediate writer dependencies")
@@ -5251,30 +5260,7 @@ func TestReplaceActionStream(t *testing.T) {
 	require.False(t, ok, "never infer a miss from a nullable payload")
 }
 
-func TestDistinctReplaceProjection(t *testing.T) {
-	col := func(side, pos int32) *plan.Expr {
-		return plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, side, pos)
-	}
-	scan := &plan.Node{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ProjectList: []*plan.Expr{col(0, 0), col(0, 1)}}
-	join := &plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_LEFT, Children: []int32{1, 2},
-		ProjectList: []*plan.Expr{col(0, 1), col(1, 0), col(0, 0)}}
-	filter := &plan.Node{NodeType: plan.Node_FILTER, ExtraOptions: plan2.ReplaceWinnersOption, Children: []int32{3},
-		FilterList: []*plan.Expr{col(0, 1)}, ProjectList: []*plan.Expr{col(0, 2), col(0, 0)}}
-	q := &plan.Query{StmtType: plan.Query_INSERT, HasForeignKeyAction: true, Steps: []int32{0},
-		Nodes: []*plan.Node{{NodeType: plan.Node_SINK, ExtraOptions: plan2.ReplaceFKInput}, scan, {NodeType: plan.Node_AGG}, join, filter}}
-	project := distinctReplaceProjection(q, filter)
-	require.NotNil(t, project)
-	require.Equal(t, []int32{1}, project.Children)
-	require.Equal(t, int32(0), project.ProjectList[0].GetCol().ColPos)
-	require.Equal(t, int32(1), project.ProjectList[1].GetCol().ColPos)
-	scan.SourceStep[0] = 1
-	require.Nil(t, distinctReplaceProjection(q, filter), "preserve intermediate assertions")
-	scan.SourceStep[0] = 0
-	filter.ProjectList[0] = col(0, 1)
-	require.Nil(t, distinctReplaceProjection(q, filter), "the result needs the owner count")
-}
-
-func TestReplaceIndependentOffers(t *testing.T) {
+func TestReplaceIndependentDeletes(t *testing.T) {
 	parent := &plan.TableDef{
 		Name: "parent", TblId: 1, RefChildTbls: []uint64{2, 3},
 		Cols:          []*plan.ColDef{{Name: "k", ColId: 7, Typ: plan.Type{Id: int32(types.T_varchar)}}, {Name: "u", ColId: 8, Typ: plan.Type{Id: int32(types.T_int64)}}},
@@ -5288,45 +5274,31 @@ func TestReplaceIndependentOffers(t *testing.T) {
 			Fkeys: []*plan.ForeignKeyDef{{ForeignTbl: 1, Cols: []uint64{9}, ForeignCols: []uint64{7}, OnDelete: action}}}
 	}
 	a, b := child(2, plan.ForeignKeyDef_CASCADE), child(3, plan.ForeignKeyDef_RESTRICT)
+
+	// Separate leaf CASCADE + RESTRICT children are mutually independent.
 	refs, err := newReplaceReferences(sink)
 	require.NoError(t, err)
 	require.NoError(t, refs.addChildTable(parent, a, "`a`"))
 	require.NoError(t, refs.addChildTable(parent, b, "`b`"))
-	require.Empty(t, refs.victimQueries)
+	require.True(t, refs.independentDeletes)
 	require.Len(t, refs.dependencyChecks, 2)
 
-	c := &Compile{proc: testutil.NewProcess(t)}
-	offers := func(u []int64, nulls []bool) bool {
-		t.Helper()
-		mp := c.proc.Mp()
-		rows := batch.NewWithTypes([]types.Type{types.T_varchar.ToType(), types.T_int64.ToType()}, mp)
-		defer rows.Clean(mp)
-		for _, key := range []string{"a", "b", "c"} {
-			require.NoError(t, vector.AppendBytes(rows.Vecs[0], []byte(key), false, mp))
-		}
-		require.NoError(t, vector.AppendFixedList(rows.Vecs[1], u, nulls, mp))
-		rows.SetRowCount(3)
-		ok, err := refs.withDistinctOffers(c, rows, func([]hashmap.Iterator) (bool, error) { return true, nil })
-		require.NoError(t, err)
-		return ok
-	}
-	require.True(t, offers([]int64{1, 0, 0}, []bool{false, true, true}))
-	require.False(t, offers([]int64{1, 2, 1}, nil), "a later UNIQUE offer can displace an input")
-
-	// The writer still checks all upstream references. A read-only
-	// downstream edge does not invalidate the distinct-offer proof.
+	// Read-only RESTRICT remains independent even with grandchildren and upstream FKs.
+	b.RefChildTbls = []uint64{99}
 	parent.Fkeys = []*plan.ForeignKeyDef{{ForeignTbl: 4, Cols: []uint64{8}, ForeignCols: []uint64{10}}}
 	refs, err = newReplaceReferences(sink)
 	require.NoError(t, err)
 	require.NoError(t, refs.addChildTable(parent, b, "`b`"))
-	require.Len(t, refs.probeKeys, 2)
+	require.True(t, refs.independentDeletes)
 	require.Contains(t, refs.dependencyChecks[0], "not exists")
-	require.True(t, offers([]int64{1, 2, 3}, nil))
-	require.NoError(t, refs.addChildTable(parent, a, "`a`"))
-	require.Empty(t, refs.probeKeys, "a cascade can change an upstream witness")
-	parent.Fkeys = nil
 
-	// A single shared child changes the proof regardless of registration order.
+	// A mutating child with an upstream parent FK cannot commute stored deletes.
+	require.NoError(t, refs.addChildTable(parent, a, "`a`"))
+	require.False(t, refs.independentDeletes)
+	parent.Fkeys = nil
+	b.RefChildTbls = nil
+
+	// A single shared child with CASCADE + RESTRICT interacts regardless of order.
 	a.Fkeys = append(a.Fkeys, b.Fkeys[0])
 	for _, tables := range [][]*plan.TableDef{{a, b}, {b, a}} {
 		refs, err := newReplaceReferences(sink)
@@ -5334,14 +5306,8 @@ func TestReplaceIndependentOffers(t *testing.T) {
 		for _, tbl := range tables {
 			require.NoError(t, refs.addChildTable(parent, tbl, "`child`"))
 		}
-		require.Len(t, refs.victimQueries, 1, "only CASCADE can remove a RESTRICT witness")
-		require.Contains(t, refs.victimQueries[0], "select v.`k`,v.`u`")
+		require.False(t, refs.independentDeletes)
 	}
-	parent.Indexes[0].Parts = []string{"k"}
-	parent.Indexes[0].IndexAlgoParams = `{"prefix_lengths":"k:1"}`
-	refs, err = newReplaceReferences(sink)
-	require.NoError(t, err)
-	require.Empty(t, refs.probeKeys)
 }
 
 func TestReplaceChildCheckKeepsAssignedTimePrecision(t *testing.T) {
