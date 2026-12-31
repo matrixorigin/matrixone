@@ -458,15 +458,17 @@ func TestAlterConstraintUsesFinalCopyNamespace(t *testing.T) {
 			}
 		})
 	}
-	// Ordinary COPY DROP INDEX remains unsupported. Resolution must still
-	// select the right constraint before the COPY owner rejects execution.
+	// Unrelated ordinary COPY DROP INDEX remains unsupported, while an
+	// explicit index/source-column removal is supported in COPY. Resolution
+	// must still select the right constraint in both cases.
 	for _, test := range []struct {
 		name, definition, clause string
 		want                     tree.AlterTableDropType
+		supported                bool
 	}{
-		{"earlier source index drop removes ambiguity", "id int primary key,a int,v int,unique key u(a),constraint u check(v>0)", "drop index u,drop constraint u", tree.AlterTableDropCheck},
-		{"earlier inline index drop removes ambiguity", "id int primary key,v int,constraint w check(v>0)", "add column w int unique,drop index w,drop constraint w", tree.AlterTableDropCheck},
-		{"unique drop precedes future column removal", "id int primary key,a int,v int,unique key u(a)", "drop constraint u,drop column a", tree.AlterTableDropIndex},
+		{"earlier source index drop removes ambiguity", "id int primary key,a int,v int,unique key u(a),constraint u check(v>0)", "drop index u,drop constraint u", tree.AlterTableDropCheck, false},
+		{"earlier inline index drop removes ambiguity", "id int primary key,v int,constraint w check(v>0)", "add column w int unique,drop index w,drop constraint w", tree.AlterTableDropCheck, false},
+		{"unique drop precedes future column removal", "id int primary key,a int,v int,unique key u(a)", "drop constraint u,drop column a", tree.AlterTableDropIndex, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			mock := newCheckAlterOptimizer(t, "create table check_t("+test.definition+")")
@@ -483,9 +485,16 @@ func TestAlterConstraintUsesFinalCopyNamespace(t *testing.T) {
 						require.Equal(t, test.want, options[i].(*tree.AlterOptionDrop).Typ)
 					}
 				}
-				_, err = BuildPlan(&mock.ctxt, stmt, false, nil)
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
-				require.ErrorContains(t, err, "combined COPY DROP INDEX requires a functional index")
+				p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
+				if test.supported {
+					require.NoError(t, err)
+					copy := p.GetDdl().GetAlterTable().CopyTableDef
+					require.Empty(t, copy.Indexes)
+					require.Nil(t, FindColumn(copy.Cols, "a"))
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+					require.ErrorContains(t, err, "combined COPY DROP INDEX requires a functional index")
+				}
 				require.Equal(t, before, source)
 				require.Equal(t, astBefore, tree.String(stmt, dialect.MYSQL))
 			}

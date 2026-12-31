@@ -19,6 +19,7 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -76,6 +77,9 @@ type DBEntry struct {
 	// nameNodes[ABC] is a linked list of all table entries had been once named as ABC
 	nameNodes map[string]*nodeList[*TableEntry]
 	link      *linkedlist.GenericSortedDList[*TableEntry]
+	// mapSize is the largest size of entries since the maps were made. A map keeps
+	// its memory when entries are deleted.
+	mapSize int
 
 	nodesMu    sync.RWMutex
 	nameOrder  uint64 // protected by the DB lock
@@ -601,7 +605,21 @@ func (e *DBEntry) removeEntryLocked(table *TableEntry, node *linkedlist.GenericD
 	removeName(table.GetFullName())
 	e.link.Delete(node)
 	delete(e.entries, table.ID)
+	e.shrinkMapsLocked()
 	table.retireAObjectMetrics()
+}
+
+// shrinkMapsLocked makes new maps if the old ones were much larger once. Otherwise
+// a database would keep memory for all its tables after they are unloaded.
+func (e *DBEntry) shrinkMapsLocked() {
+	if e.mapSize < 32 || len(e.entries) > e.mapSize/4 {
+		return
+	}
+	entries := make(map[uint64]*linkedlist.GenericDLNode[*TableEntry], len(e.entries))
+	maps.Copy(entries, e.entries)
+	names := make(map[string]*nodeList[*TableEntry], len(e.nameNodes))
+	maps.Copy(names, e.nameNodes)
+	e.entries, e.nameNodes, e.mapSize = entries, names, len(entries)
 }
 
 // Catalog entry is created in following steps:
@@ -630,6 +648,7 @@ func (e *DBEntry) AddEntryLocked(table *TableEntry, txn txnif.TxnReader, skipDed
 	}
 	n := e.link.Insert(table)
 	e.entries[table.ID] = n
+	e.mapSize = max(e.mapSize, len(e.entries))
 	e.addNameIndexLocked(fullName, table.ID)
 	return
 }
