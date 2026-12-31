@@ -1696,6 +1696,8 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	if isTemp && originRel.GetTableID(c.proc.Ctx) != qry.TableDef.TblId {
 		return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
 	}
+	// Keep sequence-name locks ahead of source-table locks, as sequence
+	// rename/drop takes the sequence lock before rewriting dependents.
 	if err := c.validateSequenceReferences(dbName, qry.GetCopyTableDef()); err != nil {
 		return err
 	}

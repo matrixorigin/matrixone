@@ -44,8 +44,47 @@ func tableDefaultSequenceNames(def *plan.TableDef) []string {
 // Defaults use the owning database, while a view captures the database that
 // was current when it was authored. Restore can replay objects out of order.
 func (c *Compile) validateSequenceReferences(owner string, def *plan.TableDef) error {
-	if def == nil || c.proc.GetSessionInfo().IsRestore {
+	dbName, names, err := c.pinSequenceReferences(owner, def)
+	if err != nil {
+		return err
+	}
+	return c.validatePinnedSequenceReferences(dbName, names)
+}
+
+func (c *Compile) validatePinnedSequenceReferences(dbName string, names []string) error {
+	if len(names) == 0 {
 		return nil
+	}
+	db, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
+	if err != nil {
+		// The target of CREATE VIEW can still exist after another session
+		// drops the database selected by USE.
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			return moerr.NewBadDB(c.proc.Ctx, dbName)
+		}
+		return err
+	}
+	for _, name := range names {
+		rel, err := db.Relation(c.proc.Ctx, name, nil)
+		if err != nil {
+			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+				return moerr.NewNoSuchSequence(c.proc.Ctx, dbName, name)
+			}
+			return err
+		}
+		if rel.GetTableDef(c.proc.Ctx).GetTableType() != catalog.SystemSequenceRel {
+			return moerr.NewNoSuchSequence(c.proc.Ctx, dbName, name)
+		}
+	}
+	return nil
+}
+
+// pinSequenceReferences acquires the name and database locks without looking
+// up the sequence rows. CREATE TABLE uses this before reserving the new
+// relation name, then validates existence only after its IF NOT EXISTS check.
+func (c *Compile) pinSequenceReferences(owner string, def *plan.TableDef) (string, []string, error) {
+	if def == nil || c.proc.GetSessionInfo().IsRestore {
+		return "", nil, nil
 	}
 	ctx := c.proc.Ctx
 	dbName := owner
@@ -54,33 +93,24 @@ func (c *Compile) validateSequenceReferences(owner string, def *plan.TableDef) e
 		var err error
 		dbName, names, err = plan2.ViewSequenceNames(ctx, view.GetView(), c.getLower())
 		if err != nil {
-			return err
+			return "", nil, err
 		}
 	} else {
 		names = tableDefaultSequenceNames(def)
 	}
 	if len(names) == 0 {
-		return nil
+		return "", nil, nil
 	}
 	if dbName == "" {
-		return moerr.NewNoDB(ctx)
+		return "", nil, moerr.NewNoDB(ctx)
 	}
 	if !c.disableLock && !c.proc.GetTxnOperator().Txn().IsPessimistic() {
-		return moerr.NewNotSupported(ctx, "named sequence dependencies require a pessimistic transaction")
+		return "", nil, moerr.NewNotSupported(ctx, "named sequence dependencies require a pessimistic transaction")
 	}
 	if !c.disableLock && dbName != owner {
 		if err := lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
-			return err
+			return "", nil, err
 		}
-	}
-	db, err := c.e.Database(ctx, dbName, c.proc.GetTxnOperator())
-	if err != nil {
-		// The target of CREATE VIEW can still exist after another session
-		// drops the database selected by USE.
-		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
-			return moerr.NewBadDB(ctx, dbName)
-		}
-		return err
 	}
 	// Keep each name pinned until commit so that removal cannot race a
 	// definition that has passed validation but is not yet visible.
@@ -88,7 +118,9 @@ func (c *Compile) validateSequenceReferences(owner string, def *plan.TableDef) e
 		names[i] = function.SequenceRelationName(c.proc, name)
 	}
 	slices.Sort(names)
-	for _, name := range slices.Compact(names) {
+	names = slices.Compact(names)
+	var err error
+	for _, name := range names {
 		if !c.disableLock {
 			if c.isLifecycleRC() {
 				err = lockMoTable(c, dbName, name, lock.LockMode_Shared)
@@ -96,21 +128,11 @@ func (c *Compile) validateSequenceReferences(owner string, def *plan.TableDef) e
 				err = c.lockSequenceNameAtFixedSnapshot(dbName, name, lock.LockMode_Shared)
 			}
 			if err != nil {
-				return err
+				return "", nil, err
 			}
-		}
-		rel, err := db.Relation(ctx, name, nil)
-		if err != nil {
-			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
-				return moerr.NewNoSuchSequence(ctx, dbName, name)
-			}
-			return err
-		}
-		if rel.GetTableDef(ctx).GetTableType() != catalog.SystemSequenceRel {
-			return moerr.NewNoSuchSequence(ctx, dbName, name)
 		}
 	}
-	return nil
+	return dbName, names, nil
 }
 
 // SI can see a sequence already dropped before this statement took its

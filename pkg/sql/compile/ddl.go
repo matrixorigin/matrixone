@@ -781,11 +781,13 @@ func (s *Scope) AlterView(c *Compile) error {
 	oldRelationID := oldRelation.GetTableID(c.proc.Ctx)
 	oldLogicalID := plan2.SnapshotTableID(oldRelation.GetTableDef(c.proc.Ctx))
 
-	if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
+	// Pin sequence names before the target view lock. Sequence rename/drop
+	// takes the sequence-name lock before locking dependent views.
+	if err := c.validateSequenceReferences(dbName, qry.GetTableDef()); err != nil {
 		return err
 	}
 
-	if err := c.validateSequenceReferences(dbName, qry.GetTableDef()); err != nil {
+	if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
 		return err
 	}
 
@@ -1127,8 +1129,19 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 	if err := validateAlterForeignKeyNameActions(c.proc.Ctx, oldFkNames, qry.Actions); err != nil {
 		return err
 	}
-
 	pessimistic := c.proc.GetTxnOperator().Txn().IsPessimistic()
+	if pessimistic {
+		// Keep the owner database lock ahead of sequence-name pins.
+		if err = lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
+			return err
+		}
+	}
+	// Pin sequence names before the table metadata/data locks below. Sequence
+	// rename/drop takes the sequence-name lock before dependent-table locks.
+	if err := c.validateSequenceReferences(dbName, qry.GetCopyTableDef()); err != nil {
+		return err
+	}
+
 	if !pessimistic {
 		// The frontend already selects pessimistic mode for ALTER TABLE.
 		// Internal SQL must also lock the ignored table before publishing a
@@ -1144,10 +1157,6 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 	}
 	if pessimistic {
 		var retryErr error
-		// 0. lock origin database metadata in catalog
-		if err = lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
-			return err
-		}
 
 		// A rename changes both name-to-ID mappings. Lock them in the same
 		// order for opposing rename attempts and CDC identity guards.
@@ -1300,10 +1309,6 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		if retryErr != nil {
 			return retryErr
 		}
-	}
-
-	if err := c.validateSequenceReferences(dbName, qry.GetCopyTableDef()); err != nil {
-		return err
 	}
 
 	initialForeignKeyParents := foreignKeyParentIDs(oTableDef.Fkeys)
@@ -2177,9 +2182,20 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 
 	tblName := qry.GetTableDef().GetName()
 
+	// Reserve sequence names before CREATE's schema-name admission. The row
+	// lookup stays below the IF NOT EXISTS check to preserve its no-op behavior.
+	var pinnedSequenceDB string
+	var pinnedSequenceNames []string
+	if clone == nil && c.replacementTable.LogicalID == 0 {
+		pinnedSequenceDB, pinnedSequenceNames, err = c.pinSequenceReferences(dbName, qry.GetTableDef())
+		if err != nil {
+			return err
+		}
+	}
 	if err := c.admitCreateNames(qry, dbName); err != nil {
 		return err
 	}
+
 	if !c.disableLock && !c.createNamePinsAdmitted {
 		if err := lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
 			return err
@@ -2256,10 +2272,9 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 		}
 	}
 
-	// A clone can precede its sibling sequences in the destination schema.
-	// ALTER COPY validates the authored definition before creating its replica.
+	// Validate under the name pins after the IF NOT EXISTS short-circuit.
 	if clone == nil && c.replacementTable.LogicalID == 0 {
-		if err := c.validateSequenceReferences(dbName, qry.GetTableDef()); err != nil {
+		if err := c.validatePinnedSequenceReferences(pinnedSequenceDB, pinnedSequenceNames); err != nil {
 			return err
 		}
 	}
@@ -3368,14 +3383,16 @@ func (s *Scope) CreateView(c *Compile) error {
 	if qry.GetTableDef().GetViewSql() != nil && !needSkipDbs[dbName] {
 		lockNames = SchemaEvolutionMemberLockNames(lockNames)
 	}
+	// Pin sequence names before the view name so concurrent sequence rename
+	// and view replacement use the same lock order.
+	if err := c.validateSequenceReferences(dbName, qry.GetTableDef()); err != nil {
+		return err
+	}
+
 	for _, name := range lockNames {
 		if err = lockMoTable(c, dbName, name, lock.LockMode_Exclusive); err != nil {
 			return err
 		}
-	}
-
-	if err := c.validateSequenceReferences(dbName, qry.GetTableDef()); err != nil {
-		return err
 	}
 
 	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
