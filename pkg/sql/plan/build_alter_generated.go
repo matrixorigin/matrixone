@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -595,8 +596,9 @@ func generatedKeywordSyntax(word string, prev, next int) bool {
 }
 
 type schemaExprRecovery struct {
-	cols          []*ColDef
-	jsonTextCasts map[*Expr]bool
+	cols              []*ColDef
+	jsonTextCasts     map[*Expr]bool
+	foldedLiteralZone *time.Location
 }
 
 // Walk the SQL AST and the stored plan together. A lowering that duplicates
@@ -606,10 +608,28 @@ func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 	if ast == nil || bound == nil {
 		return ast
 	}
+	if r.foldedLiteralZone != nil && bound.GetLit() != nil && bound.GetLit().Src == nil {
+		switch ast.(type) {
+		case *tree.NumVal:
+			return ast
+		case *tree.ParenExpr:
+			// Keep the parentheses that distinguish an expression default.
+		default:
+			lit := planLiteralToAST(bound.GetLit(), bound.Typ, r.foldedLiteralZone)
+			if lit == nil {
+				return ast
+			}
+			// A string literal alone would acquire its byte length as width.
+			if bound.Typ.Id == int32(types.T_varchar) && bound.Typ.Width > 0 {
+				return schemaVarcharCast(lit, bound)
+			}
+			return lit
+		}
+	}
 	if r.jsonTextCasts[bound] {
 		cast, ok := unwrapParenExpr(ast).(*tree.CastExpr)
 		if !ok || cast.Type.(*tree.T).InternalType.Family != tree.StringFamily {
-			return schemaJSONTextCast(r.rewrite(ast, bound.GetF().Args[0]), bound)
+			return schemaVarcharCast(r.rewrite(ast, bound.GetF().Args[0]), bound)
 		}
 	}
 	for {
@@ -776,7 +796,7 @@ func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 	return ast
 }
 
-func schemaJSONTextCast(expr tree.Expr, bound *Expr) tree.Expr {
+func schemaVarcharCast(expr tree.Expr, bound *Expr) tree.Expr {
 	target := *tree.TYPE_VARCHAR
 	target.InternalType.FamilyString = "varchar"
 	target.InternalType.DisplayWith = bound.Typ.Width
@@ -817,7 +837,7 @@ func (r schemaExprRecovery) rewriteCaseConditions(node *tree.CaseExpr, args []*E
 	for i, when := range node.Whens {
 		left := operand
 		if bound := args[2*i].GetF().Args[0]; r.jsonTextCasts[bound] {
-			left = schemaJSONTextCast(left, bound)
+			left = schemaVarcharCast(left, bound)
 		}
 		when.Cond = tree.NewComparisonExpr(tree.EQUAL, left, when.Cond)
 	}

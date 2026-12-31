@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -380,6 +381,105 @@ func TestJSONStringEqualityViewBinding(t *testing.T) {
 			require.Equal(t, types.T_varchar, domains[function.EQUAL])
 		} else {
 			require.Equal(t, types.T_json, domains[function.EQUAL])
+		}
+	}
+}
+
+func TestJSONStringEqualityDefaultReplay(t *testing.T) {
+	const sql = `create table d (
+		id int primary key,
+		flag bool default (json_extract('{"a":1}', '$.a') = '1'),
+		n int default (case json_extract('{"a":1}', '$.a') when '1' then 7 else 8 end),
+		r int default (if(json_extract('{"a":1}', '$.a') = '1', 11, 19) + floor(rand() * 2)),
+		dyn bool default (cast(if(rand() >= 0, '1', '2') as json) = '1'),
+		e enum('yes','no') default (cast_value_to_index('yes,no', if(json_extract('{"a":1}', '$.a') = '1', 'yes', 'no')))
+	)`
+	ctx := t.Context()
+	old := NewMockOptimizer(false)
+	old.ctxt.GetProcess().Ctx = context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
+	released, err := buildTestCreateTableStmt(old, sql)
+	require.NoError(t, err)
+	storeReleasedJSONCast(t, FindColumn(released.Cols, "dyn").Default.Expr)
+	mock := NewMockOptimizer(false)
+	fresh, err := buildTestCreateTableStmt(mock, sql)
+	require.NoError(t, err)
+	require.Equal(t, FindColumn(released.Cols, "flag").Default.OriginString,
+		FindColumn(fresh.Cols, "flag").Default.OriginString)
+
+	// Exercise the omitted-column path. RAND() is always non-negative,
+	// so dyn has a predictable value while its comparison remains dynamic.
+	omitted := func(table *TableDef) []string {
+		t.Helper()
+		var values []string
+		for _, name := range []string{"flag", "n", "dyn", "e"} {
+			expr, err := assignmentDefault(ctx, FindColumn(table.Cols, name), false)
+			require.NoError(t, err)
+			value, err := evalConstantExpr(t, expr)
+			require.NoError(t, err)
+			values = append(values, value)
+		}
+		return values
+	}
+	require.Equal(t, []string{"true", "7", "true", "1"}, omitted(released))
+	require.Equal(t, []string{"false", "8", "false", "2"}, omitted(fresh))
+	for _, source := range []*TableDef{released, fresh} {
+		before := proto.Clone(source)
+		for _, compiler := range []CompilerContext{&mock.ctxt, nil} {
+			ddl, stmt, err := ConstructCreateTableSQL(compiler, source, nil, false, nil)
+			require.NoError(t, err)
+			if stmt != nil {
+				stmt.Free()
+			}
+			rebuilt, err := buildTestCreateTableStmt(mock, ddl)
+			require.NoError(t, err)
+			require.Equal(t, omitted(source), omitted(rebuilt), ddl)
+			random := FindColumn(rebuilt.Cols, "r").Default.Expr
+			require.NotNil(t, random.GetF())
+			require.True(t, generatedOriginExprEqual(ctx, FindColumn(source.Cols, "r").Default.Expr, random), ddl)
+		}
+		require.True(t, proto.Equal(before, source))
+	}
+
+	FindColumn(released.Cols, "n").Default.OriginString = "(case json_extract('1', '$') when '1' then 9 else 10 end)"
+	_, _, err = constructShowCreateTableSQL(&mock.ctxt, released, nil)
+	require.ErrorContains(t, err, "cannot preserve JSON comparison")
+}
+
+func TestJSONStringEqualityDefaultTimeZone(t *testing.T) {
+	const sql = `create table t (
+		v timestamp(6) default (if(json_extract('{"a":1}', '$.a') = '1',
+			'2025-03-12 22:00:00.123456', '2026-04-30 11:00:00.654321')),
+		w varchar(64) default (concat(from_unixtime(if(json_extract('{"a":1}', '$.a') = '1',
+			1741788000, 1777518000), '%Y-%m-%d %H:%i:%s'), rand()))
+	)`
+	for _, legacy := range []bool{true, false} {
+		writer := NewMockOptimizer(false)
+		proc := writer.ctxt.GetProcess()
+		proc.Ctx = context.WithValue(t.Context(), legacyJSONStringEqualityKey{}, legacy)
+		proc.GetSessionInfo().TimeZone = time.FixedZone("writer", 8*3600)
+		source, err := buildTestCreateTableStmt(writer, sql)
+		require.NoError(t, err)
+		reader := NewMockOptimizer(false)
+		reader.ctxt.GetProcess().GetSessionInfo().TimeZone = time.UTC
+		for _, compiler := range []CompilerContext{&reader.ctxt, nil} {
+			ddl, stmt, err := ConstructCreateTableSQL(compiler, source, nil, false, nil)
+			require.NoError(t, err)
+			if stmt != nil {
+				stmt.Free()
+			}
+			target := reader
+			if compiler == nil {
+				target = NewMockOptimizer(false)
+				target.ctxt.GetProcess().GetSessionInfo().TimeZone = time.FixedZone("subscriber", -6*3600)
+			}
+			rebuilt, err := buildTestCreateTableStmt(target, ddl)
+			require.NoError(t, err)
+			saved := FindColumn(source.Cols, "v").Default.Expr
+			require.NotNil(t, saved.GetLit())
+			require.True(t, generatedOriginExprEqual(t.Context(), saved, FindColumn(rebuilt.Cols, "v").Default.Expr), ddl)
+			dynamic := FindColumn(source.Cols, "w").Default.Expr
+			require.NotNil(t, dynamic.GetF())
+			require.True(t, generatedOriginExprEqual(t.Context(), dynamic, FindColumn(rebuilt.Cols, "w").Default.Expr), ddl)
 		}
 	}
 }

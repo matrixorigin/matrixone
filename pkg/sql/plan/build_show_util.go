@@ -22,10 +22,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -41,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // ConstructCreateTableSQL renders replay DDL with the catalog's stored defaults.
@@ -468,17 +471,11 @@ func constructCreateTableSQLWithAutoIncrement(
 					}
 				}
 			} else if len(col.Default.OriginString) > 0 {
-				defaultSQL := strings.TrimSpace(col.Default.OriginString)
+				var defaultSQL string
 				if legacySchemaHash {
 					defaultSQL = formatDefaultExpr(col.Default.OriginString)
-				} else if noBackslashEscapes && strings.Contains(defaultSQL, "\\") {
-					defaultSQL, err = formatExprWithoutBackslashEscapes(defaultSQL)
-					if err != nil {
-						return "", nil, err
-					}
-				}
-				if !legacySchemaHash {
-					defaultSQL, err = renderReleasedEnumDefault(col, defaultSQL, noBackslashEscapes)
+				} else {
+					defaultSQL, err = replayDefaultSQL(catalogCtx, ctx, col, noBackslashEscapes)
 					if err != nil {
 						return "", nil, err
 					}
@@ -1632,10 +1629,135 @@ func formatDDLString(value string, noBackslashEscapes bool) string {
 	return formatStrLit(value)
 }
 
+func replayDefaultSQL(ctx context.Context, compiler CompilerContext, col *ColDef, noBackslashEscapes bool) (string, error) {
+	// Restore the assignment before checking its input. Catalog expressions
+	// use ordinary escaping, regardless of the reader's SQL mode.
+	origin, err := renderReleasedEnumDefault(col, strings.TrimSpace(col.Default.OriginString))
+	if err != nil {
+		return "", err
+	}
+	sql, err := standaloneDefaultExprSQL(ctx, compiler, col, origin)
+	if err != nil {
+		return "", err
+	}
+	if noBackslashEscapes && strings.Contains(sql, "\\") {
+		return formatExprWithoutBackslashEscapes(sql, tree.WithReplayableComparisonOps())
+	}
+	return sql, nil
+}
+
+// Defaults retain the result of constant folding. Find affected comparisons
+// before folding, then verify the entire reconstructed assignment against
+// the saved expression, including any parts still evaluated at insert time.
+func standaloneDefaultExprSQL(ctx context.Context, compiler CompilerContext, col *ColDef, origin string) (string, error) {
+	saved := col.Default.Expr
+	if saved == nil || !strings.Contains(origin, "(") {
+		return origin, nil
+	}
+	// DEFAULT has no column inputs. Only calls and casts can produce JSON,
+	// and equality can also be implicit in IN, simple CASE and NULLIF.
+	if !strings.ContainsAny(origin, "=<>") && !containsKeywordOutsideQuotes(origin, "IN") &&
+		!containsKeywordOutsideQuotes(origin, "CASE") && !containsKeywordOutsideQuotes(origin, "NULLIF") {
+		return origin, nil
+	}
+	stmt, err := mysql.ParseOne(ctx, "select "+origin, 1)
+	if err != nil {
+		return origin, nil
+	}
+	defer stmt.Free()
+	ast := schemaSelectExpr(stmt)
+	if ast == nil {
+		return origin, nil
+	}
+	ctx, _ = schemaExprBindings(ctx, saved)
+	legacy := context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
+	binder := NewDefaultBinder(legacy, nil, nil, storedExprType(col.Typ), nil)
+	released, err := binder.BindExpr(unwrapParenExpr(ast), 0, false)
+	if err != nil {
+		return origin, nil
+	}
+	_, casts := schemaExprBindings(ctx, released)
+	if len(casts) == 0 {
+		return origin, nil
+	}
+
+	var proc *process.Process
+	if compiler != nil {
+		proc = compiler.GetProcess()
+	}
+	offline := proc == nil
+	if offline {
+		// CDC and publication DDL have no destination session. Verify in UTC.
+		mp := mpool.MustNew("default-replay")
+		defer mpool.DeleteMPool(mp)
+		proc = process.NewTopProcess(ctx, mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		defer proc.Free()
+		proc.GetSessionInfo().TimeZone = time.UTC
+	} else {
+		proc = proc.NewNoContextChildProc(0)
+		proc.Ctx = ctx
+	}
+	// Use the same assignment and folding rules as CREATE, without
+	// evaluating dynamic parts or changing the caller's binding context.
+	matches := func(expr tree.Expr) bool {
+		def := &tree.ColumnTableDef{
+			Name:       tree.NewUnresolvedColName(col.Name),
+			Attributes: []tree.ColumnAttribute{&tree.AttributeDefault{Expr: expr}},
+		}
+		rebound, err := buildDefaultExpr(def, col.Typ, proc)
+		return err == nil && generatedOriginExprEqual(ctx, saved, rebound.Expr)
+	}
+	matchesSQL := func(sql string) bool {
+		replay, err := mysql.ParseOne(ctx, "select "+sql, 1)
+		if err != nil {
+			return false
+		}
+		defer replay.Free()
+		expr := schemaSelectExpr(replay)
+		return expr != nil && matches(expr)
+	}
+	// A TIMESTAMP is an instant. Without a destination session a wall
+	// time has no unambiguous meaning. Keep all six fractional digits.
+	ts, isTimestamp := saved.GetLit().GetValue().(*plan.Literal_Timestampval)
+	if offline && isTimestamp && saved.GetLit().Src == nil && types.Timestamp(ts.Timestampval) != types.ZeroTimestamp {
+		epoch, err := types.Timestamp(ts.Timestampval).UnixToDecimal64()
+		if err != nil {
+			return "", err
+		}
+		sql := "(from_unixtime(cast('" + epoch.Format(6) + "' as decimal(20,6))))"
+		if !matchesSQL(sql) {
+			return "", moerr.NewInvalidInputf(ctx, "cannot preserve timestamp default for column %s", col.Name)
+		}
+		return sql, nil
+	}
+	candidate := origin
+	if !matches(ast) {
+		ast = schemaExprRecovery{jsonTextCasts: casts}.rewrite(ast, released)
+		candidate = generatedExprSQL(ast, tree.WithReplayableComparisonOps())
+		if !matchesSQL(candidate) {
+			candidate = ""
+		}
+	}
+	// Other folds can also depend on the creation session. Prefer
+	// saved constants when exporting to an unknown session, and when
+	// explicit casts alone cannot reproduce the stored expression.
+	if offline || candidate == "" {
+		recovery := schemaExprRecovery{foldedLiteralZone: proc.GetSessionInfo().TimeZone}
+		sql := generatedExprSQL(recovery.rewrite(ast, saved), tree.WithReplayableComparisonOps())
+		if matchesSQL(sql) {
+			return sql, nil
+		}
+	}
+	if candidate == "" {
+		return "", moerr.NewInvalidInputf(ctx, "cannot preserve JSON comparison in default for column %s", col.Name)
+	}
+	return candidate, nil
+}
+
 // renderReleasedEnumDefault makes a 4.2.9 persisted assignment replayable.
 // Literal defaults can be written as ordinals; dynamic defaults must retain
 // the released conversion because their value is not known at DDL time.
-func renderReleasedEnumDefault(col *plan.ColDef, origin string, noBackslashEscapes bool) (string, error) {
+func renderReleasedEnumDefault(col *plan.ColDef, origin string) (string, error) {
 	if col.Typ.Id != int32(types.T_enum) || col.Default == nil || col.Default.Expr == nil {
 		return origin, nil
 	}
@@ -1681,7 +1803,7 @@ func renderReleasedEnumDefault(col *plan.ColDef, origin string, noBackslashEscap
 			}
 		}
 	}
-	args := formatDDLString(payload.Sval, noBackslashEscapes) + ", " + origin
+	args := formatStrLit(payload.Sval) + ", " + origin
 	if len(f.Args) == 3 {
 		args += ", " + strconv.FormatInt(encoding, 10)
 	}
