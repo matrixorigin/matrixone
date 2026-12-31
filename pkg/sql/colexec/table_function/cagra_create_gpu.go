@@ -283,7 +283,7 @@ func (u *cagraCreateState) start(tf *TableFunction, proc *process.Process, nthRo
 		if cfgVec.GetType().Oid != types.T_varchar || !cfgVec.IsConst() {
 			return moerr.NewInvalidInput(proc.Ctx, "IndexTableConfig must be a string constant")
 		}
-		cfgstr := cfgVec.UnsafeGetStringAt(0)
+		cfgstr := constStringArg(cfgVec)
 		cfg, policy, err := admitVectorIndexMaintenance(proc, tf, "cagra_create", cfgstr, u.admittedConfig, u.inited, cagrart.MaintenanceOperands)
 		if err != nil {
 			return err
@@ -678,7 +678,11 @@ func (u *cagraCreateState) start(tf *TableFunction, proc *process.Process, nthRo
 	// A row the index cannot store does not advance it, like a NULL vector.
 	srcPos := u.rowsSeen
 
-	id := vector.GetFixedAtNoTypeCheck[int64](tf.ctr.argVecs[1], nthRow)
+	idVec := tf.ctr.argVecs[1]
+	if idVec.IsConstNull() {
+		return moerr.NewInvalidInput(proc.Ctx, "second argument (pkid) cannot be NULL")
+	}
+	id := vector.GetFixedAtNoTypeCheck[int64](idVec, nthRow)
 
 	// Decode the base vector to its native type (see ivfpq_create_gpu.go for the
 	// rationale). f16 base -> native []cuvs.Float16 for both the direct (half)

@@ -83,14 +83,14 @@ func (u *fulltext2CompactState) start(tf *TableFunction, proc *process.Process, 
 		}
 	}
 	u.tblcfg = fulltext2.TableConfig{
-		DbName:        tf.ctr.argVecs[0].UnsafeGetStringAt(0),
-		IndexTable:    tf.ctr.argVecs[1].UnsafeGetStringAt(0),
-		MetadataTable: tf.ctr.argVecs[2].UnsafeGetStringAt(0),
+		DbName:        constStringArg(tf.ctr.argVecs[0]),
+		IndexTable:    constStringArg(tf.ctr.argVecs[1]),
+		MetadataTable: constStringArg(tf.ctr.argVecs[2]),
 	}
 	if u.tblcfg.DbName == "" || u.tblcfg.IndexTable == "" || u.tblcfg.MetadataTable == "" {
 		return moerr.NewInternalError(proc.Ctx, "fulltext2_compact: db/store/meta must be non-empty")
 	}
-	c, err := strconv.ParseInt(tf.ctr.argVecs[3].UnsafeGetStringAt(0), 10, 64)
+	c, err := strconv.ParseInt(constStringArg(tf.ctr.argVecs[3]), 10, 64)
 	if err != nil {
 		return moerr.NewInvalidInput(proc.Ctx, "fulltext2_compact: capacity must be an integer")
 	}
@@ -99,14 +99,14 @@ func (u *fulltext2CompactState) start(tf *TableFunction, proc *process.Process, 
 	// position-free index's MERGE rebuilds position-free (no re-added positions).
 	if len(tf.ctr.argVecs) > 4 {
 		if pv := tf.ctr.argVecs[4]; pv != nil && pv.IsConst() && pv.Length() > 0 {
-			u.tblcfg.PositionFree = pv.UnsafeGetStringAt(0) == "true"
+			u.tblcfg.PositionFree = constStringArg(pv) == "true"
 		}
 	}
 	// Optional 6th arg: posting_capacity (max_postings_capacity). Absent ⇒ 0, floored
 	// to DefaultPostingCapacity in CompactSegments so the fresh base stays memory-bounded.
 	if len(tf.ctr.argVecs) > 5 {
 		if cv := tf.ctr.argVecs[5]; cv != nil && cv.IsConst() && cv.Length() > 0 {
-			if pc, perr := strconv.ParseInt(cv.UnsafeGetStringAt(0), 10, 64); perr == nil {
+			if pc, perr := strconv.ParseInt(constStringArg(cv), 10, 64); perr == nil {
 				u.postingCap = pc
 			}
 		}
