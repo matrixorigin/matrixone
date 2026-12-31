@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -564,10 +565,89 @@ func (obj *baseObject) ScanInMemory(
 	node := obj.PinNode()
 	defer node.Unref()
 	if node.IsPersisted() {
+		if flushed, _ := ctx.Value(scanFlushedRowsKey{}).(bool); flushed {
+			return obj.collectFlushedRows(ctx, batches, start, end, mp)
+		}
 		return nil
 	}
 	mnode := node.MustMNode()
 	return mnode.getDataWindowOnWriteSchema(ctx, batches, start, end, mp)
+}
+
+// collectFlushedRows adds the rows committed in [start, end] to batches, as the
+// memory node does, from the file that replaced it. A flush replaces the node
+// when it commits, but a reader whose range ends before that does not see the
+// objects made by the flush, so it needs the rows of this one.
+func (obj *baseObject) collectFlushedRows(
+	ctx context.Context,
+	batches map[uint32]*containers.BatchWithVersion,
+	start, end types.TS,
+	mp *mpool.MPool,
+) error {
+	meta := obj.meta.Load()
+	// The flush of an object without rows writes no file.
+	if !meta.IsAppendable() || meta.ObjectStats.BlkCnt() == 0 {
+		return nil
+	}
+	schema := meta.GetSchema()
+	colIdxes := make([]int, 0, len(schema.ColDefs)+1)
+	for i := range schema.ColDefs {
+		colIdxes = append(colIdxes, i)
+	}
+	colIdxes = append(colIdxes, objectio.SEQNUM_COMMITTS)
+
+	id := meta.AsCommonID()
+	for blk := 0; blk < meta.BlockCnt(); blk++ {
+		id.SetBlockOffset(uint16(blk))
+		location, err := obj.buildMetalocation(uint16(blk))
+		if err != nil {
+			return err
+		}
+		// With the end as the timestamp, the deletes are the later rows.
+		vecs, deletes, _, err := LoadPersistedColumnData(
+			ctx, schema, obj.rt, id, colIdxes, location, mp, &end, true, meta.IsTombstone)
+		if err != nil {
+			return err
+		}
+		rows := containers.NewBatch()
+		rows.Deletes = deletes
+		for i, vec := range vecs {
+			// A column that is not in the file, because it was added later, is a
+			// constant. The rows of other objects cannot be appended to that.
+			if flat := vec.TryConvertConst(); flat != vec {
+				vec.Close()
+				vec = flat
+			}
+			if i < len(schema.ColDefs) {
+				rows.AddVector(schema.ColDefs[i].Name, vec)
+			} else {
+				rows.AddVector(objectio.TombstoneAttr_CommitTs_Attr, vec)
+			}
+		}
+		commits := vector.MustFixedColNoTypeCheck[types.TS](
+			rows.Vecs[len(schema.ColDefs)].GetDownstreamVector())
+		for row := range commits {
+			if commits[row].LT(&start) {
+				rows.Delete(row)
+			}
+		}
+		rows.Compact()
+		if rows.Length() == 0 {
+			rows.Close()
+			continue
+		}
+		if dest, ok := batches[schema.Version]; ok {
+			dest.Extend(rows)
+			continue
+		}
+		batches[schema.Version] = &containers.BatchWithVersion{
+			Version:    schema.Version,
+			NextSeqnum: uint16(schema.Extra.NextColSeqnum),
+			Seqnums:    append(schema.AllSeqnums(), objectio.SEQNUM_COMMITTS),
+			Batch:      rows,
+		}
+	}
+	return nil
 }
 
 func (obj *baseObject) CollectObjectTombstoneInRange(
