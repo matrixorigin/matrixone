@@ -26,22 +26,39 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-func (window *Window) canStreamRowNumber() bool {
+type rankingStreamMode uint8
+
+const (
+	streamDisabled rankingStreamMode = iota
+	streamRowNumber
+	streamRank
+)
+
+func (window *Window) rankingStreamMode() rankingStreamMode {
 	if len(window.WinSpecList) != 1 || len(window.Aggs) != 1 || window.PartitionTopN {
-		return false
+		return streamDisabled
 	}
 	spec := window.WinSpecList[0].GetW()
-	return spec != nil && spec.Name == "row_number" &&
-		len(spec.PartitionBy) == 0 && len(spec.OrderBy) == 0 &&
-		window.Aggs[0].GetAggID() == aggexec.WinIdOfRowNumber &&
-		!window.Aggs[0].IsDistinct() && len(window.Aggs[0].GetArgExpressions()) == 0
+	ag := window.Aggs[0]
+	if spec == nil || len(spec.PartitionBy) != 0 || len(spec.OrderBy) != 0 ||
+		ag.IsDistinct() || len(ag.GetArgExpressions()) != 0 {
+		return streamDisabled
+	}
+	switch {
+	case spec.Name == "row_number" && ag.GetAggID() == aggexec.WinIdOfRowNumber:
+		return streamRowNumber
+	case spec.Name == "rank" && ag.GetAggID() == aggexec.WinIdOfRank:
+		return streamRank
+	default:
+		return streamDisabled
+	}
 }
 
-func (ctr *container) resetRowNumber() {
-	ctr.streamRowNumber = false
-	ctr.rowNumberInput = nil
+func (ctr *container) resetStream() {
+	ctr.streamMode = streamDisabled
+	ctr.streamInput = nil
 	ctr.rowNumberCounter = 0
-	ctr.rowNumberChildDone = false
+	ctr.streamChildDone = false
 	ctr.emitOffset = 0
 }
 
@@ -49,18 +66,23 @@ func (ctr *container) resetRowNumber() {
 // input when neither partitioning nor ordering is requested. Borrowed child
 // vectors stay valid until the next child Call. ODKU lookup joins still require
 // the subsequent global SORT to restore this order before arbitration.
-func (window *Window) callRowNumber(proc *process.Process) (vm.CallResult, error) {
+func (window *Window) callStreamingRank(proc *process.Process) (vm.CallResult, error) {
 	ctr := &window.ctr
 	for {
 		if err, canceled := vm.CancelCheck(proc); canceled {
 			return vm.CancelResult, err
 		}
-		if ctr.rowNumberInput != nil {
+		if ctr.streamInput != nil {
 			start := ctr.emitOffset
-			end := min(start+colexec.DefaultBatchSize, ctr.rowNumberInput.RowCount())
+			end := min(start+colexec.DefaultBatchSize, ctr.streamInput.RowCount())
 			count := end - start
-			if uint64(count) > math.MaxUint64-ctr.rowNumberCounter {
-				return vm.NewCallResult(), moerr.NewInternalErrorNoCtx("ROW_NUMBER overflow")
+			// All rows are peers for unordered RANK. Only ROW_NUMBER advances.
+			value, step := uint64(1), uint64(0)
+			if ctr.streamMode == streamRowNumber {
+				if uint64(count) > math.MaxUint64-ctr.rowNumberCounter {
+					return vm.NewCallResult(), moerr.NewInternalErrorNoCtx("ROW_NUMBER overflow")
+				}
+				value, step = ctr.rowNumberCounter+1, 1
 			}
 			vec, err := ctr.allocation.NewVector(proc, types.T_uint64.ToType())
 			if err != nil {
@@ -82,9 +104,10 @@ func (window *Window) callRowNumber(proc *process.Process) (vm.CallResult, error
 					ctr.allocation.FreeVector(proc, vec)
 					return vm.CancelResult, err
 				}
-				values[i] = ctr.rowNumberCounter + uint64(i) + 1
+				values[i] = value
+				value += step
 			}
-			output, err := ctr.rowNumberInput.Window(start, end)
+			output, err := ctr.streamInput.Window(start, end)
 			if err != nil {
 				ctr.allocation.FreeVector(proc, vec)
 				return vm.NewCallResult(), err
@@ -93,15 +116,17 @@ func (window *Window) callRowNumber(proc *process.Process) (vm.CallResult, error
 			output.Vecs = append(output.Vecs, vec)
 			window.OpAnalyzer.Alloc(int64(vec.Size()))
 			ctr.rBat = output
-			ctr.rowNumberCounter += uint64(count)
+			if ctr.streamMode == streamRowNumber {
+				ctr.rowNumberCounter += uint64(count)
+			}
 			ctr.emitOffset = end
-			if end == ctr.rowNumberInput.RowCount() {
-				ctr.rowNumberInput = nil
+			if end == ctr.streamInput.RowCount() {
+				ctr.streamInput = nil
 				ctr.emitOffset = 0
 			}
 			return vm.CallResult{Batch: output, Status: vm.ExecNext}, nil
 		}
-		if ctr.rowNumberChildDone {
+		if ctr.streamChildDone {
 			return vm.CallResult{Status: vm.ExecStop}, nil
 		}
 		result, err := vm.ChildrenCall(window.GetChildren(0), proc, window.OpAnalyzer)
@@ -111,10 +136,10 @@ func (window *Window) callRowNumber(proc *process.Process) (vm.CallResult, error
 		if result.Status == vm.ExecYield {
 			return result, nil
 		}
-		ctr.rowNumberChildDone = result.Status == vm.ExecStop || result.Batch == nil
+		ctr.streamChildDone = result.Status == vm.ExecStop || result.Batch == nil
 		if result.Batch == nil || result.Batch.IsEmpty() {
 			continue
 		}
-		ctr.rowNumberInput = result.Batch
+		ctr.streamInput = result.Batch
 	}
 }

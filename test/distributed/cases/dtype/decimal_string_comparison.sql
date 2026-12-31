@@ -66,11 +66,30 @@ WHERE d NOT IN ('9007199254740992.0001') ORDER BY id;
 SELECT id FROM boundary_values
 WHERE '9007199254740992.0001' IN (d) ORDER BY id;
 
--- Multiple string candidates retain their common approximate domain.
+-- Decimal text constants share one lossless type across the list or range.
 SELECT id FROM boundary_values
 WHERE d IN ('9007199254740992.0001', '9007199254740992.9999') ORDER BY id;
 SELECT id FROM boundary_values
+WHERE d IN ('0.0e-76', '9007199254740992.0001') ORDER BY id;
+SELECT id FROM boundary_values
 WHERE d NOT IN ('9007199254740992.0001', '9007199254740992.9999') ORDER BY id;
+SELECT id FROM boundary_values
+WHERE (d IN ('9007199254740992.0001', CAST(NULL AS CHAR))) IS NULL ORDER BY id;
+SELECT id FROM boundary_values
+WHERE d NOT BETWEEN '9007199254740992.0001' AND '9007199254740992.0001' ORDER BY id;
+BEGIN;
+UPDATE boundary_values SET s = 'matched' WHERE d IN ('9007199254740992.0001', ABS(42));
+SELECT id FROM boundary_values WHERE s = 'matched' ORDER BY id;
+DELETE FROM boundary_values WHERE d BETWEEN '9007199254740992.0001' AND '9007199254740992.0001';
+SELECT id FROM boundary_values ORDER BY id;
+ROLLBACK;
+
+-- Zero needs no integral digit alongside a scale-76 value.
+SELECT CAST(0.1 AS DECIMAL(18,18)) IN ('0', '0.1000000000000000000000000000000000000000000000000000000000000000000000000001') AS matched;
+
+-- A binary candidate keeps the entire mixed list in the approximate domain.
+SELECT id FROM boundary_values
+WHERE d IN ('9007199254740992.0001', _binary '42') ORDER BY id;
 
 -- A runtime VARCHAR expression remains in the generic approximate domain.
 SELECT id FROM boundary_values
@@ -83,6 +102,17 @@ INSERT INTO scale_values VALUES (1, 1.2345), (2, 1.2346);
 SELECT id FROM scale_values WHERE d < '1.23456' ORDER BY id;
 SELECT id FROM scale_values
 WHERE d < CAST('1.23456' AS DECIMAL(10,5)) ORDER BY id;
+
+-- Only representable values can match at the column scale.
+INSERT INTO scale_values VALUES (3, -1.2345), (4, -1.2346), (5, NULL);
+SELECT id FROM scale_values WHERE d BETWEEN '-1.23459' AND '1.23459' ORDER BY id;
+SELECT id FROM scale_values WHERE d BETWEEN '1.23451' AND '1.23459' ORDER BY id;
+SELECT id FROM scale_values WHERE d BETWEEN '-1.23469' AND '-1.23451' ORDER BY id;
+SELECT id FROM scale_values WHERE d NOT IN ('1.23451', '-1.23459', '1.2346') ORDER BY id;
+SELECT id FROM scale_values WHERE (d IN ('1.23451', '-1.23459')) IS NULL ORDER BY id;
+SELECT id FROM scale_values WHERE d NOT IN ('1.23451', '-1.23459') ORDER BY id;
+SELECT id FROM scale_values WHERE d BETWEEN '999999.99991' AND '999999.99999' ORDER BY id;
+SELECT id FROM scale_values WHERE (d IN ('1.23451', '1.2346', NULL)) IS NULL ORDER BY id;
 
 CREATE TABLE wide_values (
   id INT PRIMARY KEY,
@@ -193,6 +223,18 @@ SELECT COUNT(*), MIN(d), MAX(d) FROM adjusted_values;
 DROP TABLE adjusted_values;
 
 SET @decimal_string_old_sql_mode = @@session.sql_mode;
+-- A failed range conversion must leave the target name free for a valid retry.
+SET SESSION sql_mode = 'STRICT_TRANS_TABLES';
+PREPARE range_ctas FROM
+  'CREATE TABLE filtered AS SELECT id FROM token_values WHERE d BETWEEN ? AND ''100''';
+SET @lower_bound = '100suffix';
+EXECUTE range_ctas USING @lower_bound;
+SET @lower_bound = '16.5';
+EXECUTE range_ctas USING @lower_bound;
+SELECT id FROM filtered ORDER BY id;
+DEALLOCATE PREPARE range_ctas;
+DROP TABLE filtered;
+SET @lower_bound = NULL;
 SET SESSION sql_mode = 'MATRIXONE_NATIVE';
 SELECT id FROM token_values WHERE d = CONCAT('0x', '10') ORDER BY id;
 SELECT id FROM token_values WHERE d = CONCAT('1e2', 'suffix') ORDER BY id;

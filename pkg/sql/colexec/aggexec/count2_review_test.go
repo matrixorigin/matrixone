@@ -384,3 +384,62 @@ func TestCountDistinctLegacyMergeFromFixedSource(t *testing.T) {
 	finishTestAggregateAllocation(t, registry, account)
 	require.Zero(t, mp.CurrNB())
 }
+
+func TestCountDistinctFixedAdmissionMixedCapacity(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	registry, account, allocation := newTestAggregateAllocation(t)
+	defer finishTestAggregateAllocation(t, registry, account)
+	exec := newCountColumnExec(mp, AggIdOfCountColumn, true, []types.Type{types.T_int64.ToType()}).(*groupAggExec)
+	require.NoError(t, exec.SetAllocationAccount(allocation))
+	defer func() {
+		exec.Free()
+		require.NoError(t, exec.ClearAllocationAccount(allocation))
+	}()
+	require.NoError(t, exec.GroupGrow(AggBatchSize+1))
+
+	// The first chunk has room for the next unit. The second has a full
+	// log even though its hash table still has spare slots.
+	const last = AggBatchSize + 1
+	seed := make([]int64, distinctFixedIndexInitialSlots)
+	ids := make([]uint64, len(seed))
+	for i := range seed {
+		seed[i] = int64(i)
+		ids[i] = last
+	}
+	fill := func(groups []uint64, values []int64, nulls []bool, check func()) {
+		t.Helper()
+		vec := testutil.NewInt64Vector(len(values), types.T_int64.ToType(), mp, false, nulls, values)
+		defer vec.Free(mp)
+		args := []*vector.Vector{vec}
+		require.NoError(t, exec.PreflightBatchFill(0, groups, args))
+		if check != nil {
+			check()
+			// A retry before publication must see the same resident keys.
+			require.NoError(t, exec.PreflightBatchFill(0, groups, args))
+			check()
+		}
+		require.NoError(t, exec.BatchFill(0, groups, args))
+	}
+	fill(ids, seed, nil, nil)
+	fill([]uint64{1}, []int64{7}, nil, nil)
+	groups := []uint64{1, last, 1, 1, last, 1, GroupNotMatched, 2}
+	values := []int64{7, 7, 8, 8, 8, 9, 9, 7}
+	nulls := []bool{false, false, false, false, false, true, false, false}
+	fill(groups, values, nulls, func() {
+		require.Equal(t, []bool{true, false, true, true, false, false, false, true}, exec.distinctFixedAdmission.publish[:len(groups)])
+		require.EqualValues(t, 1, exec.state[0].distinctIndex.count)
+		require.EqualValues(t, len(seed), exec.state[1].distinctIndex.count)
+		require.Len(t, exec.state[1].distinctIndex.logKeys, len(seed))
+	})
+	fill([]uint64{last, last}, []int64{int64(len(seed)), int64(len(seed))}, nil, nil)
+	result, err := exec.Flush()
+	require.NoError(t, err)
+	for _, v := range result {
+		defer v.Free(v.MPool())
+	}
+	require.Len(t, result, 2)
+	require.Equal(t, int64(2), vector.GetFixedAtNoTypeCheck[int64](result[0], 0))
+	require.Equal(t, int64(1), vector.GetFixedAtNoTypeCheck[int64](result[0], 1))
+	require.Equal(t, int64(len(seed)+1), vector.GetFixedAtNoTypeCheck[int64](result[1], 0))
+}

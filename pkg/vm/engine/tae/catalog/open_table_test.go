@@ -17,6 +17,7 @@ package catalog
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -31,6 +32,7 @@ import (
 // blockedSource loads a table when finish is closed, or fails when the load is
 // canceled.
 type blockedSource struct {
+	TableSource
 	finish  chan struct{}
 	started atomic.Int32
 	ended   atomic.Int32
@@ -150,4 +152,36 @@ func TestStopLoading(t *testing.T) {
 		require.NoError(t, (<-open(context.Background(), 1000)).err)
 		catalog.StopLoading()
 	})
+}
+
+// A database must not keep the memory of its largest number of open tables.
+func TestDatabaseShrinksAfterUnload(t *testing.T) {
+	db := NewDBEntryWithID(MockCatalog(nil), "db", "", "", 1000, nil)
+	empty := db.MemorySize()
+	tables := make([]*TableEntry, 300)
+	for i := range tables {
+		tables[i] = MockTableEntryWithDB(db, uint64(2000+i))
+		schema := MockSchema(1, 0)
+		schema.Name = fmt.Sprintf("t%d", i)
+		tables[i].schema.Store(schema)
+		tables[i].CreateWithTSLocked(types.BuildTS(1, 0), &TableMVCCNode{Schema: schema})
+		db.Lock()
+		require.NoError(t, db.AddEntryLocked(tables[i], nil, true))
+		db.Unlock()
+	}
+	full := db.MemorySize()
+	require.Greater(t, full, empty+300*50)
+
+	for _, table := range tables[10:] {
+		require.True(t, db.UnloadTable(table))
+	}
+	require.Less(t, db.MemorySize(), full/4)
+	require.Len(t, db.nameNodes, 10)
+	for _, table := range tables[:10] {
+		found, err := db.GetTableEntryByID(table.ID)
+		require.NoError(t, err)
+		require.Same(t, table, found)
+		require.Same(t, table, db.nameNodes[table.GetFullName()].GetNode().GetPayload())
+	}
+	require.Equal(t, 10, db.CoarseTableCnt())
 }

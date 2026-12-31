@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
@@ -133,6 +134,18 @@ func (s *sqlStore) Allocate(
 	count int,
 	txnOp client.TxnOperator,
 ) (uint64, uint64, timestamp.Timestamp, error) {
+	return s.AllocatePlanned(ctx, tableID, colName, func(current, step uint64) (uint64, error) {
+		return getNext(current, count, step), nil
+	}, txnOp)
+}
+
+func (s *sqlStore) AllocatePlanned(
+	ctx context.Context,
+	tableID uint64,
+	colName string,
+	plan offsetPlan,
+	txnOp client.TxnOperator,
+) (uint64, uint64, timestamp.Timestamp, error) {
 	var current, next, step uint64
 	ok := false
 
@@ -204,7 +217,13 @@ func (s *sqlStore) Allocate(
 					}
 				}
 
-				next = getNext(current, count, step)
+				next, err = plan(current, step)
+				if err != nil {
+					return err
+				}
+				if next < current {
+					return moerr.NewInternalError(ctx, "AUTO_INCREMENT allocation plan moved the offset backwards")
+				}
 				if next == current {
 					// No reservation advanced the locked offset.
 					ok = true
@@ -536,9 +555,13 @@ func (s *sqlStore) GetColumns(
 	internalSQL := fmt.Sprintf(`(select count(*) = 1 and max(att_is_hidden) = 1
 		from mo_columns where att_relname_id = %d and attname = '%s')`,
 		policyTableID, sqlquote.EscapeString(catalog.FakePrimaryKeyColName))
+	// The replacement schema, when present, owns the allocator type policy.
+	// Resolve the type in the same cold-load snapshot as the allocator offset.
 	fetchSQL := fmt.Sprintf(`select col_name, col_index, offset, step,
-		%s as table_extra, %s as fake_pk_hidden from %s where table_id = %d order by col_index`,
-		policySQL, internalSQL, incrTableName, tableID)
+		%s as table_extra, %s as fake_pk_hidden, c.atttyp
+		from %s left join mo_columns c on c.att_relname_id = %d and c.attnum = col_index + 1 and c.att_is_auto_increment = 1 and c.att_is_hidden = 0
+		where table_id = %d order by col_index`,
+		policySQL, internalSQL, incrTableName, policyTableID, tableID)
 	res, err := s.exec.Exec(ctx, fetchSQL, autoColumnReadOptions(txnOp))
 	if err != nil {
 		return nil, err
@@ -549,6 +572,7 @@ func (s *sqlStore) GetColumns(
 	var indexes []int32
 	var offsets []uint64
 	var steps []uint64
+	var narrow []bool
 	var extra api.SchemaExtra
 	var metadataRead bool
 	var metadataErr error
@@ -576,6 +600,16 @@ func (s *sqlStore) GetColumns(
 		indexes = append(indexes, executor.GetFixedRows[int32](cols[1])...)
 		offsets = append(offsets, executor.GetFixedRows[uint64](cols[2])...)
 		steps = append(steps, executor.GetFixedRows[uint64](cols[3])...)
+		for i := 0; i < rows; i++ {
+			// Legacy/missing type metadata keeps the existing policy.
+			var typ types.Type
+			if len(cols) > 6 && !cols[6].IsNull(uint64(i)) {
+				if metadataErr = typ.Unmarshal(cols[6].GetBytesAt(i)); metadataErr != nil {
+					return false
+				}
+			}
+			narrow = append(narrow, narrowAutoColumn(typ.Oid))
+		}
 		return true
 	})
 
@@ -598,6 +632,7 @@ func (s *sqlStore) GetColumns(
 			Step:       steps[idx],
 			CacheSize:  extra.AutoIdCache,
 			isInternal: colName == catalog.FakePrimaryKeyColName && internalFakePK,
+			narrow:     narrow[idx],
 		}
 	}
 	return cols, nil

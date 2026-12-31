@@ -389,6 +389,7 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.executionGeneration = 0
 	c.runSqlToken = 0
 	c.createNamePinsAdmitted = false
+	c.disableRetry = false
 	c.retryTimes = 0
 	c.resultMetadataFrozen.Store(false)
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
@@ -591,6 +592,7 @@ func (c *Compile) clear() {
 	c.executionGeneration = 0
 	c.runSqlToken = 0
 	c.createNamePinsAdmitted = false
+	c.disableRetry = false
 	c.retryTimes = 0
 	c.affectRows.Store(0)
 	c.addr = ""
@@ -1594,6 +1596,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	}
 
 	c.initAnalyzeModule(qry)
+	// Decide after worker placement. Any private nodes must share the
+	// AnalyzeInfo counters just initialized on the logical plan.
+	qry = c.probePrefixQuery(qry)
 	firstStep := c.firstStepToCompile(qry)
 	// Deal with sink scans first. A final literal LIMIT 0 has no demand for
 	// producer steps; compiling recursive CTE producers would otherwise leave
@@ -9242,15 +9247,19 @@ func (c *Compile) compileMergeGroup(
 			op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], false, 0, c.proc)
 			op.LocalAutoSpillShares = shares
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-			ss[i].setRootOperator(op)
 
 			if i == 0 {
 				aggs = op.Aggs
 				groupingAware = op.ProducesGroupingSets()
 				hashMode, keyNullable = op.PartialHashMode()
 			}
+			if len(ss) == 1 && c.fuseShuffledCount(node, ns[node.Children[0]], ss[i], op) {
+				op.Release()
+			} else {
+				ss[i].setRootOperator(op)
+				c.anal.isFirst = false
+			}
 		}
-		c.anal.isFirst = false
 
 		if final := c.tryPartitionFinalDistinct(node, ns[node.Children[0]], ss); final != nil {
 			return []*Scope{final}

@@ -433,8 +433,9 @@ func (l *store) checkZombieReplicas(
 			committed, epoch, err := getCommittedShardMembershipFn(
 				probeCtx, l.cfg.UUID, address, rec.ShardID)
 			cancelProbe()
-			if err != nil {
-				// Loss of quorum is unknown, never proof that a voter was removed.
+			if err != nil || len(committed) == 0 {
+				// Neither an unavailable quorum nor an empty reply proves removal.
+				// Let the next peer supply a committed configuration.
 				continue
 			}
 			owner, present := committed[rec.ReplicaID]

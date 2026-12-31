@@ -53,7 +53,10 @@ select @@TIME_ZONE;
 SET TIME_ZONE='SYSTEM';
 select @@TIME_ZONE;
 
+SET @saved_cs_client = 'before';
 SET @saved_cs_client = xxx;
+select @saved_cs_client;
+SET @saved_cs_client = 'xxx';
 select @saved_cs_client;
 SET character_set_client  = xxx;
 select @@character_set_client;
