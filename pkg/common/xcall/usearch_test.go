@@ -94,10 +94,18 @@ func TestUsearchWideResultsRequireWideSDK(t *testing.T) {
 	withFuncs(t, func(f *sdkFuncs) { f.usearchSearch64 = 0 }, func() {
 		var s UsearchSearch
 		scores := []float64{123}
-		_, err := UsearchFilteredSearch64(&s, nil, make([]uint64, 1), scores)
-		require.ErrorContains(t, err, "has no XCUsearch_FilteredSearch64")
+		_, err := UsearchFilteredSearch64(&s, nil, make([]uint64, 1), scores, false)
+		require.ErrorContains(t, err, "has no XCUsearch_RankWithKernel64")
 		require.Equal(t, 123.0, scores[0])
-		_, err = UsearchFilteredSearch64(&s, nil, make([]uint64, 2), scores)
+		_, err = UsearchFilteredSearch64(&s, nil, make([]uint64, 2), scores, false)
 		require.ErrorContains(t, err, "needs result slots")
+	})
+}
+
+func TestUsearchGetWithoutTheSymbol(t *testing.T) {
+	withFuncs(t, func(f *sdkFuncs) { f.usearchGet = 0 }, func() {
+		var s UsearchSearch
+		s.Index = Ptr(&s).p
+		require.ErrorContains(t, UsearchGet(&s, 1, make([]float32, 1)), "has no XCUsearch_Get")
 	})
 }
