@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -169,22 +170,91 @@ func GetPlainTextLimited(data []byte, limit int) ([]byte, error) {
 	return nil, nil
 }
 
+// xml.Decoder buffers a complete token. Split long character data at safe
+// boundaries with an empty comment (or adjacent CDATA sections). The decoder
+// still owns XML validation, entity expansion and CRLF normalization.
+type wordXMLInput struct {
+	*bufio.Reader
+	pending             string
+	offset              int64
+	remaining           int
+	chunk               int
+	data, cdata, entity bool
+	prev                byte
+}
+
+func (r *wordXMLInput) token(d *xml.Decoder, limit int) (xml.Token, error) {
+	// After ordinary character data the decoder may already hold the '<'.
+	prefix := "<![CDATA["
+	if d.InputOffset() < r.offset {
+		prefix = prefix[1:]
+	}
+	r.cdata = r.pending == "<![CDATA["
+	r.data = false
+	if r.pending == "" {
+		b, _ := r.Peek(len(prefix))
+		r.cdata = string(b) == prefix
+		r.data = d.InputOffset() == r.offset && len(b) != 0 && b[0] != '<'
+	}
+	r.remaining = max(limit+1, 64<<10)
+	r.chunk, r.prev, r.entity = 0, 0, false
+	return d.Token()
+}
+
+// Never split a character, CRLF pair, entity or the CDATA terminator.
+func (r *wordXMLInput) canSplit() bool {
+	if r.entity || (!r.data && !r.cdata) {
+		return false
+	}
+	next, _ := r.Peek(2)
+	if len(next) == 0 || !utf8.RuneStart(next[0]) {
+		return false
+	}
+	if r.prev == ']' {
+		return next[0] != '>' && !bytes.HasPrefix(next, []byte("]>"))
+	}
+	return r.prev != '\r' || next[0] != '\n'
+}
+
+func (r *wordXMLInput) ReadByte() (byte, error) {
+	if r.remaining == 0 {
+		return 0, moerr.NewInternalErrorNoCtx("Data too long for blob")
+	}
+	r.remaining--
+	if r.pending == "" && r.chunk >= 32<<10 && r.canSplit() {
+		if r.cdata {
+			r.pending = "]]><![CDATA["
+		} else {
+			r.pending = "<!---->"
+		}
+	}
+	if r.pending != "" {
+		b := r.pending[0]
+		r.pending = r.pending[1:]
+		r.offset++
+		return b, nil
+	}
+	b, err := r.Reader.ReadByte()
+	if err == nil {
+		r.offset++
+		r.chunk++
+		r.prev = b
+		if r.data && (b == '&' || b == ';') {
+			r.entity = b == '&'
+		}
+	}
+	return b, err
+}
+
 func readText(r io.Reader, limit int) ([]byte, error) {
-	// encoding/xml buffers an entire token. Limit each token too, so a
-	// single enormous text node cannot inflate without bound inside Token.
-	src := &io.LimitedReader{R: r}
-	br := bufio.NewReader(src)
-	d := xml.NewDecoder(br)
+	src := &wordXMLInput{Reader: bufio.NewReader(r)}
+	d := xml.NewDecoder(src)
 	var out bytes.Buffer
 	var depth, paragraph, row, text int
 	var first bool
 	for {
-		src.N = int64(max(limit+1, 64<<10) - br.Buffered())
-		tok, err := d.Token()
+		tok, err := src.token(d, limit)
 		if err != nil {
-			if src.N == 0 {
-				return nil, moerr.NewInternalErrorNoCtx("Data too long for blob")
-			}
 			if err == io.EOF {
 				return out.Bytes(), nil
 			}

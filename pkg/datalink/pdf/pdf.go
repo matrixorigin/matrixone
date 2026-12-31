@@ -20,6 +20,9 @@ import (
 	"io"
 	"os/exec"
 	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	pdftotext "github.com/cpegeric/pdftotext-go"
 	gopdf "github.com/dslipak/pdf"
@@ -72,8 +75,41 @@ func GetPlainTextFromDslipakPdf(data []byte) ([]byte, error) {
 	return readPages(data, -1)
 }
 
+// Keep potential interior whitespace up to the limit. Extra trailing space
+// only counts if a later glyph makes it part of the trimmed text.
+type limitedText struct {
+	buf              bytes.Buffer
+	trailingOverflow bool
+}
+
+func (t *limitedText) write(s string, limit int) error {
+	if t.buf.Len() == 0 {
+		s = strings.TrimLeftFunc(s, unicode.IsSpace)
+	}
+	if limit >= 0 && (t.trailingOverflow || len(s) > limit-t.buf.Len()) {
+		n := limit - t.buf.Len()
+		if t.trailingOverflow {
+			n = 0
+		}
+		if len(strings.TrimRightFunc(s, unicode.IsSpace)) > n {
+			return moerr.NewInternalErrorNoCtx("Data too long for blob")
+		}
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
+		t.trailingOverflow = true
+	}
+	t.buf.WriteString(s)
+	return nil
+}
+
+func (t *limitedText) bytes() []byte {
+	return bytes.TrimSpace(t.buf.Bytes())
+}
+
 func readPages(data []byte, limit int) ([]byte, error) {
-	var buf bytes.Buffer
+	var buf limitedText
 	pdfr, err := gopdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, err
@@ -86,18 +122,18 @@ func readPages(data []byte, limit int) ([]byte, error) {
 		texts := p.Content().Text
 		var lastY = 0.0
 		for _, text := range texts {
-			newLine := lastY != text.Y && lastY > 0
-			if limit >= 0 && (len(text.S) > limit-buf.Len() || (newLine && len(text.S) == limit-buf.Len())) {
-				return nil, moerr.NewInternalErrorNoCtx("Data too long for blob")
+			if lastY != text.Y && lastY > 0 {
+				if err := buf.write("\n", limit); err != nil {
+					return nil, err
+				}
 			}
-			if newLine {
-				buf.WriteByte('\n')
+			if err := buf.write(text.S, limit); err != nil {
+				return nil, err
 			}
-			buf.WriteString(text.S)
 			lastY = text.Y
 		}
 	}
-	return bytes.TrimSpace(buf.Bytes()), nil
+	return buf.bytes(), nil
 }
 
 // GetPlainTextLimited consumes Poppler's TSV incrementally. pdftotext.Extract

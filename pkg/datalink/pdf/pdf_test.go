@@ -142,3 +142,24 @@ func TestBoundedPDFText(t *testing.T) {
 	_, err = readTSV(strings.NewReader(tsv), 7)
 	require.ErrorContains(t, err, "Data too long for blob")
 }
+
+func TestTrimmedTextLimit(t *testing.T) {
+	var short limitedText
+	require.NoError(t, short.write(" a\u3000", 2))
+	require.Equal(t, "a", string(short.bytes()))
+	require.ErrorContains(t, short.write("b", 2), "Data too long for blob")
+
+	var empty limitedText
+	require.NoError(t, empty.write(" \n", 0))
+	require.Empty(t, empty.bytes())
+	require.ErrorContains(t, empty.write("a", 0), "Data too long for blob")
+
+	for _, tail := range []string{"", "   ", "\t", "\u3000"} {
+		var text limitedText
+		for _, part := range []string{"  ", "一", "\n ", "二", tail} {
+			require.NoError(t, text.write(part, len("一\n 二")))
+		}
+		require.Equal(t, "一\n 二", string(text.bytes()))
+		require.ErrorContains(t, text.write("!", len("一\n 二")), "Data too long for blob")
+	}
+}

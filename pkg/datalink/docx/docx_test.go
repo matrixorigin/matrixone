@@ -251,3 +251,24 @@ func TestBoundedWordDocument(t *testing.T) {
 	_, err = readText(strings.NewReader(doc), len(want)-1)
 	require.ErrorContains(t, err, "Data too long for blob")
 }
+
+func TestBoundedWordTextChunks(t *testing.T) {
+	const n = 20000
+	for _, tc := range []struct{ input, want string }{
+		{strings.Repeat("]", 4*n), strings.Repeat("]", 4*n)},
+		{strings.Repeat("\r\n", 3*n), strings.Repeat("\n", 3*n)},
+		{strings.Repeat("&amp;", n), strings.Repeat("&", n)},
+		{strings.Repeat("汉&#x5b57;\r\n", n), strings.Repeat("汉字\n", n)},
+		{"<![CDATA[" + strings.Repeat("字\r\n&<", n) + "]]>", strings.Repeat("字\n&<", n)},
+	} {
+		doc := "<doc>" + strings.Repeat(" ", 1<<17) + "<p><r><t>" + tc.input + "</t><t>x</t></r></p></doc>"
+		want := tc.want + "\nx\n"
+		got, err := readText(strings.NewReader(doc), len(want))
+		require.NoError(t, err)
+		require.Equal(t, want, string(got))
+		_, err = readText(strings.NewReader(doc), len(want)-1)
+		require.ErrorContains(t, err, "Data too long for blob")
+	}
+	_, err := readText(strings.NewReader("<p><r><t>ok</t><t>&bogus;</t></r></p>"), 100)
+	require.Error(t, err)
+}
