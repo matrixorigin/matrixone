@@ -88,6 +88,34 @@ scan stops at the start of group 257 so it can process the first 256 groups
 together. [Boundary tests](../../pkg/sql/colexec/table_scan/run_bounds_test.go)
 check boundary positions and surviving rows around this limit.
 
+### Checking short groups
+
+For flat columns without NULLs, the [reader](../../pkg/sql/colexec/table_scan/witness_groups.go)
+can pack the results of `x > y` into one bit per row. It widens both operands
+to 64 bits before taking the sign of `y - x`, so even opposite INT extremes
+compare correctly. A single 64-bit load from the byte containing the first
+row covers up to 57 rows at any bit offset. The reader masks out neighboring
+groups and checks longer groups row by row.
+
+For a complete group, no set bits means no candidates. Two different values
+at the first two set bits rule out the entire group. The reader also needs
+evidence of a different value somewhere in the group. Unequal endpoints
+prove this immediately. When the endpoints match, the reader checks the
+interior. For example, in `7, 9, 7` with only the two 7s passing, the middle
+row makes both 7s eligible. The reader emits one or two surviving rows
+in input order. If more than two rows pass and the group is still undecided,
+the reader switches to the scalar loop for that group. A later row may
+add a duplicate or disqualify the group.
+
+Packing evaluates every row, so it can cost more when most groups fail
+immediately. The reader considers packing only for batches of 512 to 8,192
+rows with more than one key change per 16 rows, excluding batches of pure
+singletons. It samples four interior groups in each half of the group list.
+A group counts as an early rejection if it has one row or if its first two
+rows both pass with different values. Seven or eight early rejections select
+the scalar loop, six retain the reader's previous choice, and fewer select
+packing. The choice affects only how the reader checks complete groups.
+
 ## Verification
 
 `EXPLAIN PHYPLAN ANALYZE` reports `WitnessInputRows`, `WitnessInputBytes`,
@@ -95,6 +123,9 @@ check boundary positions and surviving rows around this limit.
 [Integration tests](../../pkg/tests/sqlintegration/shared_exists_scan_test.go)
 check physical selection. [SQL cases](../../test/distributed/cases/subquery/paired_exists.sql)
 cover duplicates, NULLs, outer joins and transaction changes.
+[Reader tests](../../pkg/sql/colexec/table_scan/witness_groups_test.go) compare
+selected row indices with independent checks of both predicates. They cover
+split groups, duplicates, the 57-row limit and every tail length.
 
 In [#36641](https://github.com/matrixorigin/matrixone/pull/36641), four mirrored
 starts per build on ten cores at TPC-H SF100 reduced Q21 from 1,097.9 ms
@@ -110,3 +141,9 @@ With the shared boundary loop in [#36899](https://github.com/matrixorigin/matrix
 Q18 went from 477.6 to 417.1 ms and Q21 from 463.7 to 410.2 ms. The SF100
 comparison used four mirrored starts per build and five warm runs per start
 on ten ARM64 cores. Only ARM64 was measured.
+
+With packed comparisons in [#37080](https://github.com/matrixorigin/matrixone/pull/37080),
+Q21 fell from 413.5 to 369.3 ms (10.7%) under the same SF100 protocol on
+ARM64. The paired 95% interval for time saved was 17.7 to 70.7 ms. Only Q21
+used the paired scan. The sum of all 22 query means rose by 13.3 ms (0.14%),
+within measurement noise. No other architecture was timed.

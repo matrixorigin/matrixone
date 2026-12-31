@@ -6821,6 +6821,7 @@ func (builder *QueryBuilder) applyIndicesForJoins(nodeID int32, node *plan.Node,
 
 	leftChild := builder.qry.Nodes[node.Children[0]]
 	if leftChild.NodeType != plan.Node_TABLE_SCAN {
+		builder.considerRecursiveIndex(node, colRefCnt)
 		return nodeID, nil
 	}
 	if builder.isScanProtected(leftChild.NodeId) || builder.isVectorRowFetchScan(leftChild.NodeId) {
