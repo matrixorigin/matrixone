@@ -181,6 +181,14 @@ func TestFulltext2CompactStartOptionalArgs(t *testing.T) {
 	require.Equal(t, vm.CancelResult, res)
 	st.reset(tf, proc)
 	st.free(tf, proc, false, nil)
+
+	// A NULL posting_capacity counts as absent.
+	st = &fulltext2CompactState{}
+	tf.ctr.argVecs[5] = vector.NewConstNull(types.T_varchar.ToType(), 1, mp)
+	require.NoError(t, st.start(tf, proc, 0, nil))
+	require.True(t, st.tblcfg.PositionFree)
+	require.Zero(t, st.postingCap)
+	st.free(tf, proc, false, nil)
 }
 
 func TestFulltext2CompactEndNotInited(t *testing.T) {

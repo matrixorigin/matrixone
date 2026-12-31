@@ -99,7 +99,12 @@ func (u *fulltext2CompactState) start(tf *TableFunction, proc *process.Process, 
 	// position-free index's MERGE rebuilds position-free (no re-added positions).
 	if len(tf.ctr.argVecs) > 4 {
 		if pv := tf.ctr.argVecs[4]; pv != nil && pv.IsConst() && pv.Length() > 0 {
-			u.tblcfg.PositionFree = constStringArg(pv) == "true"
+			// A merge with the wrong format drops the index content, so a NULL must
+			// not count as positional.
+			if pv.IsConstNull() {
+				return moerr.NewInvalidInput(proc.Ctx, "fulltext2_compact: position_free cannot be NULL")
+			}
+			u.tblcfg.PositionFree = pv.UnsafeGetStringAt(0) == "true"
 		}
 	}
 	// Optional 6th arg: posting_capacity (max_postings_capacity). Absent ⇒ 0, floored

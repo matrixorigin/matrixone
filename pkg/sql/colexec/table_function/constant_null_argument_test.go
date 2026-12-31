@@ -91,6 +91,13 @@ func TestConstantNullArguments(t *testing.T) {
 			constOnly: true,
 		},
 		{
+			name:      "fulltext2_compact position_free",
+			newState:  func() tvfState { return new(fulltext2CompactState) },
+			args:      []any{"db", "store", "meta", "1", varchar},
+			wantErr:   "position_free cannot be NULL",
+			constOnly: true,
+		},
+		{
 			name:      "hnsw_create config",
 			newState:  func() tvfState { return new(hnswCreateState) },
 			params:    `{"op_type":"vector_l2_ops","m":"16"}`,

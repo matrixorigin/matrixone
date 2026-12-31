@@ -53,6 +53,10 @@ select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_comp
 internal error: fulltext2_compact: db/store/meta must be non-empty
 select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_compact('a', 'b', 'c', o.k) g;
 invalid input: fulltext2_compact: capacity must be an integer
+select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_compact('a', 'b', 'c', '1', o.k) g;
+invalid input: fulltext2_compact: position_free cannot be NULL
+select g.* from fulltext2_compact('a', 'b', 'c', '1', cast(null as varchar)) g;
+invalid input: fulltext2_compact: position_free cannot be NULL
 select g.* from (select cast(null as varchar) as k) o cross apply hnsw_create('{"op_type":"vector_l2_ops","m":"16"}', o.k) g;
 invalid input: IndexTableConfig is empty
 select g.* from (select cast(null as varchar) as k) o cross apply ivf_create('{"lists":"1","op_type":"vector_l2_ops"}', o.k) g;
