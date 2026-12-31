@@ -1186,3 +1186,190 @@ func TestInstantAddHiddenColumnOrderWritesAndLoad(t *testing.T) {
 		})
 	})
 }
+
+func TestInstantAddForeignKeyAndLegacyDMLOrder(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+		defer cancel()
+		cn1, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		const dbName = "instant_add_fk_legacy_dml_test"
+		_, _ = conn.ExecContext(ctx, "drop database if exists "+dbName)
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			if _, cleanupErr := conn.ExecContext(cleanup, "drop database if exists "+dbName); cleanupErr != nil {
+				t.Errorf("cleanup drop database failed: %v", cleanupErr)
+			}
+			if _, cleanupErr := conn.ExecContext(cleanup, "set global enable_instant_add_column = 0"); cleanupErr != nil {
+				t.Errorf("cleanup switch reset failed: %v", cleanupErr)
+			}
+		}()
+
+		for _, stmt := range []string{
+			"set session transaction_isolation = 'READ-COMMITTED'",
+			"set global enable_instant_add_column = 1",
+			"create database " + dbName,
+			"use " + dbName,
+		} {
+			_, err = conn.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+
+		t.Run("H1_evolved_child_add_fk_cpk", func(t *testing.T) {
+			for _, stmt := range []string{
+				"create table p_cpk (id int primary key)",
+				"create table c_cpk (a int, b int, pid int, primary key (a, b))",
+				"insert into p_cpk values (1), (2)",
+				"insert into c_cpk values (1, 1, 1)",
+				"alter table c_cpk add column n int, algorithm=instant",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+
+			var beforeID uint64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select rel_id from mo_catalog.mo_tables where reldatabase = ? and relname = 'c_cpk'", dbName).Scan(&beforeID))
+
+			// Explicit ALGORITHM=INPLACE must be rejected on an evolved table.
+			_, err := conn.ExecContext(ctx,
+				"alter table c_cpk add constraint fk_c_cpk foreign key (pid) references p_cpk(id) on delete set null, algorithm=inplace")
+			require.Error(t, err, "explicit INPLACE ADD FOREIGN KEY must fail on evolved table")
+
+			// Default ADD FOREIGN KEY must rebuild via COPY (new rel_id, canonical layout).
+			_, err = conn.ExecContext(ctx,
+				"alter table c_cpk add constraint fk_c_cpk foreign key (pid) references p_cpk(id) on delete set null")
+			require.NoError(t, err)
+
+			var afterID uint64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select rel_id from mo_catalog.mo_tables where reldatabase = ? and relname = 'c_cpk'", dbName).Scan(&afterID))
+			require.NotEqual(t, beforeID, afterID, "ADD FOREIGN KEY on evolved table must rebuild via COPY")
+
+			for _, stmt := range []string{
+				"insert into c_cpk values (2, 2, 2, 10)",
+				"delete from p_cpk where id = 2",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+
+			var pid sql.NullInt64
+			var n sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select pid, n from c_cpk where a = 2 and b = 2").Scan(&pid, &n))
+			require.False(t, pid.Valid, "expected ON DELETE SET NULL to set pid=NULL")
+			require.True(t, n.Valid && n.Int64 == 10, "expected n=10 preserved")
+
+			// Once c_cpk has an FK, subsequent instant ADD COLUMN must be rejected.
+			_, err = conn.ExecContext(ctx, "alter table c_cpk add column x int, algorithm=instant")
+			require.Error(t, err)
+			require.ErrorContains(t, err, "foreign keys")
+
+			// Non-evolved table must still allow INPLACE ADD FOREIGN KEY without changing rel_id.
+			for _, stmt := range []string{
+				"create table c_plain (a int, b int, pid int, primary key (a, b))",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			var plainBefore, plainAfter uint64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select rel_id from mo_catalog.mo_tables where reldatabase = ? and relname = 'c_plain'", dbName).Scan(&plainBefore))
+			_, err = conn.ExecContext(ctx,
+				"alter table c_plain add constraint fk_c_plain foreign key (pid) references p_cpk(id) on delete set null, algorithm=inplace")
+			require.NoError(t, err)
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select rel_id from mo_catalog.mo_tables where reldatabase = ? and relname = 'c_plain'", dbName).Scan(&plainAfter))
+			require.Equal(t, plainBefore, plainAfter, "ordinary table ADD FOREIGN KEY must remain INPLACE")
+		})
+
+		t.Run("H1_evolved_child_add_fk_cluster_by", func(t *testing.T) {
+			for _, stmt := range []string{
+				"create table p_cb (id int primary key)",
+				"create table c_cb (a int, b int, pid int) cluster by (a, b)",
+				"create table c_cb_plain (a int, b int, pid int, foreign key (pid) references p_cb(id) on delete set null) cluster by (a, b)",
+				"insert into p_cb values (1), (2)",
+				"alter table c_cb add column n int, algorithm=instant",
+				"alter table c_cb add constraint fk_c_cb foreign key (pid) references p_cb(id) on delete set null",
+				"insert into c_cb values (1, 1, 1, 42)",
+				"insert into c_cb_plain values (2, 2, 2)",
+				"delete from p_cb where id in (1, 2)",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			var pid, n sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select pid, n from c_cb where a = 1 and b = 1").Scan(&pid, &n))
+			require.False(t, pid.Valid)
+			require.True(t, n.Valid && n.Int64 == 42)
+			var plainPid sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select pid from c_cb_plain where a = 2 and b = 2").Scan(&plainPid))
+			require.False(t, plainPid.Valid)
+		})
+
+		t.Run("H1_evolved_parent_referenced_by_child", func(t *testing.T) {
+			for _, stmt := range []string{
+				"create table p_evol (a int, b int, primary key (a, b))",
+				"insert into p_evol values (1, 1), (2, 2)",
+				"alter table p_evol add column n int, algorithm=instant",
+				"create table c_ref (id int primary key, pa int, pb int, foreign key (pa, pb) references p_evol(a, b) on delete set null on update cascade)",
+				"insert into c_ref values (1, 1, 1), (2, 2, 2)",
+				"update p_evol set a = 10, n = 77 where a = 1 and b = 1",
+				"delete from p_evol where a = 2 and b = 2",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			var pa1, pb1 sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select pa, pb from c_ref where id = 1").Scan(&pa1, &pb1))
+			require.True(t, pa1.Valid && pa1.Int64 == 10 && pb1.Valid && pb1.Int64 == 1)
+			var pa2, pb2 sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select pa, pb from c_ref where id = 2").Scan(&pa2, &pb2))
+			require.False(t, pa2.Valid, "expected pa=NULL after ON DELETE SET NULL")
+			require.False(t, pb2.Valid, "expected pb=NULL after ON DELETE SET NULL")
+			var pN sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select n from p_evol where a = 10 and b = 1").Scan(&pN))
+			require.True(t, pN.Valid && pN.Int64 == 77, "expected updated n=77 on evolved parent")
+		})
+
+		t.Run("M1_cluster_by_no_pk_odku", func(t *testing.T) {
+			for _, stmt := range []string{
+				"create table cb_odku (a int, b int) cluster by (a, b)",
+				"insert into cb_odku values (1, 2)",
+				"alter table cb_odku add column c int, algorithm=instant",
+				"insert into cb_odku values (3, 4, 5) on duplicate key update c = 6",
+				"insert into cb_odku values (7, 8, null) on duplicate key update c = 9",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			rows, err := conn.QueryContext(ctx, "select a, b, c from cb_odku order by a, b")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got []string
+			for rows.Next() {
+				var a, b int
+				var c sql.NullInt64
+				require.NoError(t, rows.Scan(&a, &b, &c))
+				cStr := "NULL"
+				if c.Valid {
+					cStr = fmt.Sprintf("%d", c.Int64)
+				}
+				got = append(got, fmt.Sprintf("%d,%d,%s", a, b, cStr))
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []string{"1,2,NULL", "3,4,5", "7,8,NULL"}, got)
+		})
+	})
+}
