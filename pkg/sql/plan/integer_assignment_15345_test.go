@@ -506,7 +506,7 @@ func TestIntegerAssignment15345GeneratedReservedArchiveBinding(t *testing.T) {
 	require.NoError(t, err)
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
-	require.Len(t, fixtures, 20)
+	require.Len(t, fixtures, 82)
 	for _, storage := range []string{"STORED", "VIRTUAL"} {
 		for _, tc := range []struct{ name, expression, archive string }{
 			{"c5b", "`order`", "order"},
@@ -609,6 +609,37 @@ func TestIntegerAssignment15345GeneratedReleaseProvenance(t *testing.T) {
 			{"c6b_literal", "`order total` BIGINT", "TINYINT UNSIGNED", "IF('order total' = 'order total', `order total`, 0)", "IF('order total' = 'order total', order total, 0)", true, 8},
 			{"c6b_punct", "`order-total` BIGINT", "TINYINT UNSIGNED", "`order-total` + 1", "(order-total + 1)", true, 8},
 			{"c6b_tick", "`order``total` BIGINT", "TINYINT UNSIGNED", "`order``total` + 1", "(order`total + 1)", true, 8},
+			{"c8_hash", "`# total` BIGINT", "TINYINT UNSIGNED", "`# total`", "# total", true, 8},
+			{"c8_hash_plus", "`# total` BIGINT", "TINYINT UNSIGNED", "`# total` + 1", "(# total + 1)", true, 8},
+			{"c8_hash_cast", "`# total` BIGINT", "TINYINT UNSIGNED", "CAST(`# total` AS TINYINT UNSIGNED)", "cast(# total as tinyint unsigned)", false, 8},
+			{"c8_hash_alias", "`# total` BIGINT", "BIGINT UNSIGNED", "CAST(`# total` AS UNSIGNED INTEGER)", "cast(# total as integer unsigned)", false, 64},
+			{"c8_dash", "`-- total` BIGINT", "TINYINT UNSIGNED", "`-- total`", "-- total", true, 8},
+			{"c8_block", "`/* total */` BIGINT", "TINYINT UNSIGNED", "`/* total */`", "/* total */", true, 8},
+			{"c8_openblock", "`/* total` BIGINT", "TINYINT UNSIGNED", "`/* total`", "/* total", true, 8},
+			{"c8_slash", "`// total` BIGINT", "TINYINT UNSIGNED", "`// total`", "// total", true, 8},
+			{"c8_quote", "`'total` BIGINT", "TINYINT UNSIGNED", "`'total`", "'total", true, 8},
+			{"c8_double_open", "`\"total` BIGINT", "TINYINT UNSIGNED", "`\"total`", "\"total", true, 8},
+			{"c8_tick_open", "```total` BIGINT", "TINYINT UNSIGNED", "```total`", "`total", true, 8},
+			{"c8_pair", "`'a` BIGINT", "TINYINT UNSIGNED", "`'a` + `'a`", "('a + 'a)", true, 8},
+			{"c8_double_pair", "`\"a` BIGINT", "TINYINT UNSIGNED", "`\"a` + `\"a`", "(\"a + \"a)", true, 8},
+			{"c8_tick_pair", "```a` BIGINT", "TINYINT UNSIGNED", "```a` + ```a`", "(`a + `a)", true, 8},
+			{"c8_prefix", "`'a' b` BIGINT", "TINYINT UNSIGNED", "`'a' b`", "'a' b", true, 8},
+			{"c8_double_prefix", "`\"a\" b` BIGINT", "TINYINT UNSIGNED", "`\"a\" b`", "\"a\" b", true, 8},
+			{"c8_tick_prefix", "```a`` b` BIGINT", "TINYINT UNSIGNED", "```a`` b`", "`a` b", true, 8},
+			{"c8_hex_prefix", "`0x10 b` BIGINT", "TINYINT UNSIGNED", "`0x10 b`", "0x10 b", true, 8},
+			{"c8_bit_prefix", "`b'1' b` BIGINT", "TINYINT UNSIGNED", "`b'1' b`", "b'1' b", true, 8},
+			{"c8_leading", "` order` BIGINT", "TINYINT UNSIGNED", "` order`", " order", true, 8},
+			{"c8_leading_plain", "` total` BIGINT", "TINYINT UNSIGNED", "` total`", " total", true, 8},
+			{"c8_castname", "`cast(x as tinyint unsigned)` BIGINT", "TINYINT UNSIGNED", "`cast(x as tinyint unsigned)`", "cast(x as tinyint unsigned)", true, 8},
+			{"c8_castname_explicit", "`cast(x as tinyint unsigned)` BIGINT", "TINYINT UNSIGNED", "CAST(`cast(x as tinyint unsigned)` AS TINYINT UNSIGNED)", "cast(cast(x as tinyint unsigned) as tinyint unsigned)", false, 8},
+			{"c8_executable", "`/*!50000 total */` BIGINT", "TINYINT UNSIGNED", "`/*!50000 total */`", "/*!50000 total */", true, 8},
+			{"c8_paren", "`# total` BIGINT", "TINYINT UNSIGNED", "((`# total`))", "((# total))", true, 8},
+			{"c8_unary", "`# total` BIGINT", "TINYINT UNSIGNED", "-`# total`", "(-# total)", true, 8},
+			{"c8_coalesce", "`# total` BIGINT", "TINYINT UNSIGNED", "COALESCE(`# total`,1)", "COALESCE(# total, 1)", true, 8},
+			{"c8_mixed", "`# total` BIGINT", "TINYINT UNSIGNED", "IF(`# total` > 0, '# total', `# total`)", "IF(# total > 0, '# total', # total)", true, 8},
+			{"c8_literal", "`# total` BIGINT", "TINYINT UNSIGNED", "CAST('# total' AS TINYINT UNSIGNED)", "cast('# total' as tinyint unsigned)", false, 8},
+			{"c8_castname_paren", "`cast(x as tinyint unsigned)` BIGINT", "TINYINT UNSIGNED", "((`cast(x as tinyint unsigned)`))", "((cast(x as tinyint unsigned)))", true, 8},
+			{"c8_pair_alias", "`'a` BIGINT", "BIGINT UNSIGNED", "CAST(`'a` + `'a` AS UNSIGNED INT)", "cast('a + 'a as int unsigned)", false, 64},
 		} {
 			t.Run(storage+"/"+tc.name, func(t *testing.T) {
 				mock := NewMockOptimizer(false)
@@ -623,11 +654,25 @@ func TestIntegerAssignment15345GeneratedReleaseProvenance(t *testing.T) {
 				require.Equal(t, tc.archive, released.OriginString)
 				require.Equal(t, storage == "STORED", released.IsStored)
 				require.Equal(t, tc.width, released.Expr.Typ.Width)
-				require.Equal(t, function.EncodeOverloadID(function.CAST, 0), released.Expr.GetF().GetFunc().GetObj())
+				overload := int32(0)
+				if tc.name == "c8_hash_alias" {
+					overload = 1
+				}
+				require.Equal(t, function.EncodeOverloadID(function.CAST, overload), released.Expr.GetF().GetFunc().GetObj())
 				require.False(t, released.Expr.GetF().GetSyntaxExplicitCast())
 				col.Typ.Width = tc.width
 				col.GeneratedCol = &released
 				archived := DeepCopyGeneratedCol(col.GeneratedCol)
+				switch tc.name {
+				case "c8_pair", "c8_double_pair", "c8_tick_pair", "c8_hash_plus", "c8_hash_cast", "c8_hash_alias", "c8_pair_alias":
+					t.Run("recovery", func(t *testing.T) {
+						candidate, _ := generatedColumnOriginCandidate(t.Context(), col, table.Cols, false)
+						stmt, _, err := parseGeneratedColumnOrigin(t.Context(), candidate, released.IsStored)
+						require.NoError(t, err)
+						stmt.Free()
+						require.Contains(t, candidate, tc.source[:strings.LastIndexByte(tc.source, ' ')])
+					})
+				}
 				for _, ignore := range []bool{false, true} {
 					name := "cast_assign"
 					if ignore {
@@ -702,6 +747,81 @@ func TestIntegerAssignment15345GeneratedArchiveNameRecovery(t *testing.T) {
 		t.Run(tc.origin, func(t *testing.T) {
 			got, _ := quoteGeneratedKeywordTokens(tc.origin, names)
 			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestIntegerAssignment15345GeneratedLexicalRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, origin, want string
+	}{
+		{"# total", "# total + 1", "`# total` + 1"},
+		{"# total", "x # total", "x # total"},
+		{"# total", "cast(x as tinyint unsigned) # total", "cast(x as tinyint unsigned) # total"},
+		{"# total", "/* note */ x", "/* note */ x"},
+		{"# total", "IF(# total > 0, '# total', # total)", "IF(`# total` > 0, '# total', `# total`)"},
+		{"# total", "CAST('# total' AS TINYINT UNSIGNED)", "CAST('# total' AS TINYINT UNSIGNED)"},
+		{"-- total", "-- total + 1", "`-- total` + 1"},
+		{"/* total */", "/* total */ + 1", "`/* total */` + 1"},
+		{"/* total */", "x /* total */", "x /* total */"},
+		{"/* total", "/* total + 1", "`/* total` + 1"},
+		{"// total", "// total + 1", "`// total` + 1"},
+		{"'total", "'total + 1", "`'total` + 1"},
+		{"'a' b", "'a' b + 1", "`'a' b` + 1"},
+		{"'a'", "'a' + 1", "'a' + 1"},
+		{"`a` b", "`a` b + 1", "```a`` b` + 1"},
+		{"0x10 b", "0x10 b + 1", "`0x10 b` + 1"},
+		{"0x10", "0x10 + 1", "0x10 + 1"},
+		{"b'1' b", "b'1' b + 1", "`b'1' b` + 1"},
+		{"b'1'", "b'1' + 1", "b'1' + 1"},
+		{" order", "( order + 1)", "(` order` + 1)"},
+		{" total", "(  total + 1)", "( ` total` + 1)"},
+		{" total", "(total + 1)", "(total + 1)"},
+		{"/*!50000 total */", "/*!50000 total */ + 'a'", "`/*!50000 total */` + 'a'"},
+		{"/*!50000 total", "/*!50000 total + 1", "`/*!50000 total` + 1"},
+		{"# total", "x <= # total", "x <= `# total`"},
+		{"# total", "x <=> # total", "x <=> `# total`"},
+		{"# total", "x IS NOT # total", "x IS NOT `# total`"},
+		{"# total", "x COLLATE # total", "x COLLATE # total"},
+		{"# total", "x::# total", "x::# total"},
+		{"# total", "cast(x as # total)", "cast(x as # total)"},
+		{"# total", "'x' # total", "'x' # total"},
+		{"# total", "1 # total", "1 # total"},
+		{"# total", "NULL # total", "NULL # total"},
+	} {
+		t.Run(tc.origin, func(t *testing.T) {
+			got, _ := quoteGeneratedKeywordTokens(tc.origin, map[string]string{tc.name: tc.name})
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestIntegerAssignment15345GeneratedLexicalReplay(t *testing.T) {
+	for _, tc := range []struct {
+		column, expression, origin, want string
+		verified                         bool
+	}{
+		{"'a", "`'a` + `'a`", "('a + 'a)", "(`'a` + `'a`)", true},
+		{"\"a", "`\"a` + `\"a`", "(\"a + \"a)", "(`\"a` + `\"a`)", true},
+		{"`a", "```a` + ```a`", "(`a + `a)", "(```a` + ```a`)", true},
+		{"'a", "`'a` + `'a`", "('a + 'a +)", "('a + 'a +)", false},
+		{" order", "` order` + 1", "( order + 1)", "(` order` + 1)", true},
+		{"# total", "`# total` + 1", "(# total + 1)", "(`# total` + 1)", true},
+		{"/* note */", "`/* note */` + x", "/* note */ `/* note */` + x", "/* note */ `/* note */` + x", true},
+		{"# total", "`# total` + x", "`# total` + x # total\n", "`# total` + x # total\n", true},
+		{"a-b", "`a-b`", "a-b", "a-b", false},
+	} {
+		t.Run(tc.origin, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			ident := "`" + strings.ReplaceAll(tc.column, "`", "``") + "`"
+			ddl, err := buildSingleStmt(mock, t, "CREATE TABLE replay_archive (id INT PRIMARY KEY, x BIGINT, "+ident+" BIGINT, g BIGINT AS ("+tc.expression+") STORED)")
+			require.NoError(t, err)
+			table := ddl.GetDdl().GetCreateTable().TableDef
+			col := FindColumn(table.Cols, "g")
+			col.GeneratedCol.OriginString = tc.origin
+			origin, verified := generatedColumnOrigin(t.Context(), col, table.Cols)
+			require.Equal(t, tc.verified, verified)
+			require.Equal(t, tc.want, origin)
 		})
 	}
 }

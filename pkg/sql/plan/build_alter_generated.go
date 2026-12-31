@@ -330,7 +330,8 @@ func generatedColumnOriginCandidate(ctx context.Context, col *ColDef, cols []*Co
 	// expressions, such as a legacy column name "a-b" parsed as subtraction.
 	// Complete-name recovery repairs lexical loss; preserve that fallback
 	// when the archive already has valid expression syntax.
-	if stmt, _, err := parseGeneratedColumnOrigin(ctx, origin, gen.IsStored); err == nil {
+	stmt, _, parseErr := parseGeneratedColumnOrigin(ctx, origin, gen.IsStored)
+	if parseErr == nil {
 		stmt.Free()
 		for name := range names {
 			if !mysql.IsKeyword(name) {
@@ -342,10 +343,27 @@ func generatedColumnOriginCandidate(ctx context.Context, col *ColDef, cols []*Co
 	if candidate != origin && matches(candidate) {
 		return candidate, true
 	}
-	if literals {
-		stmt, spec, err := parseGeneratedColumnOrigin(ctx, candidate, gen.IsStored)
-		if err == nil {
-			defer stmt.Free()
+	stmt, spec, err := parseGeneratedColumnOrigin(ctx, candidate, gen.IsStored)
+	if err != nil && parseErr != nil && len(names) != 0 {
+		// Lost delimiters can pair up across two operands and look like a
+		// complete literal. Try splitting those tokens only after the
+		// literal-preserving spelling fails to parse.
+		recovered, recoveredLiterals := quoteGeneratedTokens(origin, names, true)
+		if recovered != candidate {
+			if matches(recovered) {
+				return recovered, true
+			}
+			if recoveredStmt, recoveredSpec, recoveredErr := parseGeneratedColumnOrigin(ctx, recovered, gen.IsStored); recoveredErr == nil {
+				// The recovered syntax can establish assignment provenance
+				// even when legacy integer alias widths prevent an exact rebind.
+				candidate, literals = recovered, recoveredLiterals
+				stmt, spec = recoveredStmt, recoveredSpec
+			}
+		}
+	}
+	if stmt != nil {
+		defer stmt.Free()
+		if literals {
 			attr := extractGeneratedAttr(spec)
 			attr.Expr = recoverGeneratedKeywordLiterals(attr.Expr, gen.Expr, cols)
 			if recovered := formatReplayableGeneratedColumnExpr(attr.Expr); matches(recovered) {
@@ -359,6 +377,10 @@ func generatedColumnOriginCandidate(ctx context.Context, col *ColDef, cols []*Co
 // Bare literal keywords survive parsing. Leave them for the AST walk. Other
 // reserved column names cannot be parsed in operand positions without quotes.
 func quoteGeneratedKeywordTokens(origin string, names map[string]string) (string, bool) {
+	return quoteGeneratedTokens(origin, names, false)
+}
+
+func quoteGeneratedTokens(origin string, names map[string]string, allowLiteralCollision bool) (string, bool) {
 	type token struct {
 		kind, start, end int
 		word             string
@@ -383,43 +405,58 @@ func quoteGeneratedKeywordTokens(origin string, names map[string]string) (string
 	defer mysql.PutScanner(scanner)
 	var tokens []token
 	for {
+		prePos := scanner.Pos
 		kind, word := scanner.ScanWithComments()
 		if kind <= 0 || kind == mysql.EofChar() {
 			break
 		}
-		if kind == mysql.COMMENT {
-			continue
+		// Executable comments are scanned recursively, which advances PrePos
+		// beyond the opening delimiter. A bound name may include that prefix.
+		if !strings.HasPrefix(strings.TrimLeft(origin[prePos:], " \t\r\n"), "/*!") {
+			prePos = scanner.PrePos
 		}
-		offset := len(origin) - len(strings.TrimLeft(origin[scanner.PrePos:], " \t\r\n"))
-		var replacement string
+		offset := len(origin) - len(strings.TrimLeft(origin[prePos:], " \t\r\n"))
 		var prev int
 		if len(tokens) > 0 {
 			prev = tokens[len(tokens)-1].kind
 		}
-		// The lexer has already consumed any quoted identifier or literal
-		// in its entirety. A recovered name must start outside those tokens
-		// and cannot consume a CAST type or COLLATE name.
-		switch kind {
-		case mysql.STRING, mysql.QUOTE_ID, mysql.HEXNUM, mysql.BIT_LITERAL:
-		default:
-			if prev != mysql.AS && prev != mysql.COLLATE && prev != mysql.TYPECAST {
-				for _, name := range complexNames {
-					end := offset + len(names[name])
-					if end < scanner.Pos || end > len(origin) ||
-						offset > 0 && generatedIdentifierWordByte(origin[offset-1]) ||
-						end < len(origin) && generatedIdentifierWordByte(origin[end]) ||
-						sqlcompat.ToLower(origin[offset:end]) != name {
+		// Only operand positions can contain a lost column delimiter. In
+		// particular, a comment after a complete value stays a comment.
+		var replacement string
+		if canPrecedeGeneratedColumnOperand(prev) {
+			for _, name := range complexNames {
+				spelling := names[name]
+				leadingWS := len(spelling) - len(strings.TrimLeft(spelling, " \t\r\n"))
+				start := offset - leadingWS
+				end := start + len(spelling)
+				if start < prePos || end > len(origin) ||
+					leadingWS == 0 && start > 0 && generatedIdentifierWordByte(origin[start-1]) ||
+					end < len(origin) && generatedIdentifierWordByte(origin[end]) {
+					continue
+				}
+				switch kind {
+				case mysql.COMMENT, mysql.LEX_ERROR:
+					// The scanner may consume the whole remaining expression.
+				case mysql.STRING, mysql.QUOTE_ID, mysql.HEXNUM, mysql.BIT_LITERAL:
+					if !allowLiteralCollision && end <= scanner.Pos {
 						continue
 					}
-					replacement = sqlquote.Ident(names[name])
-					scanner.Pos = end
-					kind = mysql.QUOTE_ID
-					break
+				default:
+					if end < scanner.Pos {
+						continue
+					}
 				}
+				if sqlcompat.ToLower(origin[start:end]) != name {
+					continue
+				}
+				replacement = sqlquote.Ident(spelling)
+				tokens = append(tokens, token{kind: mysql.QUOTE_ID, start: start, end: end, replacement: replacement})
+				scanner.Pos = end
+				scanner.CommentFlag = false
+				break
 			}
 		}
-		if replacement != "" {
-			tokens = append(tokens, token{kind: kind, start: offset, end: scanner.Pos, replacement: replacement})
+		if replacement != "" || kind == mysql.COMMENT {
 			continue
 		}
 		if kind == mysql.LEX_ERROR {
@@ -476,6 +513,22 @@ func quoteGeneratedKeywordTokens(origin string, names map[string]string) (string
 	}
 	sql.WriteString(origin[start:])
 	return sql.String(), literals
+}
+
+// These are the expression tokens after which an operand can begin.
+func canPrecedeGeneratedColumnOperand(prev int) bool {
+	switch prev {
+	case 0, '(', ',', '+', '-', '*', '/', '%', '=', '<', '>', '!', '&', '|', '^', '~',
+		mysql.NE, mysql.LE, mysql.GE, mysql.NULL_SAFE_EQUAL, mysql.SHIFT_LEFT, mysql.SHIFT_RIGHT,
+		mysql.PIPE_CONCAT, mysql.ARROW, mysql.LONG_ARROW, mysql.ASSIGNMENT,
+		mysql.AND, mysql.OR, mysql.XOR, mysql.NOT, mysql.IS, mysql.IN, mysql.LIKE, mysql.ILIKE,
+		mysql.REGEXP, mysql.BETWEEN, mysql.DIV, mysql.MOD, mysql.BINARY, mysql.INTERVAL,
+		mysql.CASE, mysql.WHEN, mysql.THEN, mysql.ELSE, mysql.ESCAPE, mysql.FROM,
+		mysql.DISTINCT, mysql.DISTINCTROW, mysql.SEPARATOR:
+		return true
+	default:
+		return false
+	}
 }
 
 // Use byte boundaries so a recovered name cannot match part of a word,

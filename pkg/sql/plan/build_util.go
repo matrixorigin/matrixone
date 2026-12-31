@@ -1450,6 +1450,16 @@ func (builder *QueryBuilder) generatedColumnAssignmentExpr(col *ColDef, isIgnore
 func isGeneratedIntegerAssignmentCast(ctx context.Context, col *ColDef, cols []*ColDef) bool {
 	gen := col.GeneratedCol
 	origin := gen.OriginString
+	// The released formatter can make a bare column name look like CAST
+	// syntax. The persisted operand identifies the actual referenced column.
+	if fn := gen.Expr.GetF(); fn != nil && len(fn.Args) == 2 {
+		if ref := fn.Args[0].GetCol(); ref != nil && ref.RelPos == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(cols) {
+			name := cols[ref.ColPos].GetOriginCaseName()
+			if generatedBareColumnOriginMatches(origin, name) {
+				return true
+			}
+		}
+	}
 	stmt, spec, err := parseGeneratedColumnOrigin(ctx, origin, gen.IsStored)
 	if err != nil {
 		// Reuse the replay path's bound-column-aware token recovery. The
@@ -1479,6 +1489,22 @@ func isGeneratedIntegerAssignmentCast(ctx context.Context, col *ColDef, cols []*
 		return false
 	}
 	return matchesGeneratedCastChain(ctx, cast, fn.Args[0])
+}
+
+// Parentheses in released SQL can surround a delimiter-stripped bare name.
+// Check the exact name at every outer parenthesis depth, without treating a
+// CAST wrapper around that name as another bare column reference.
+func generatedBareColumnOriginMatches(origin, name string) bool {
+	for {
+		if SameColumnName(origin, name) || SameColumnName(strings.TrimSpace(origin), name) {
+			return true
+		}
+		origin = strings.TrimSpace(origin)
+		if len(origin) < 2 || origin[0] != '(' || origin[len(origin)-1] != ')' {
+			return false
+		}
+		origin = origin[1 : len(origin)-1]
+	}
 }
 
 // matchesGeneratedCastChain aligns only leading explicit integer conversions.

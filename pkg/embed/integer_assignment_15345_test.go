@@ -1357,7 +1357,7 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 	require.NoError(t, err)
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
-	require.Len(t, fixtures, 20)
+	require.Len(t, fixtures, 82)
 	withCastWarningConn(t, func(ctx context.Context, cn ServiceOperator, dbName string, conn *sql.Conn, wire *castWarningWireConn) {
 		exec := func(t *testing.T, sql string) {
 			t.Helper()
@@ -1385,17 +1385,53 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 				{"c6b_literal", "`order total` BIGINT", "TINYINT UNSIGNED", "IF('order total' = 'order total', `order total`, 0)", "IF('order total' = 'order total', order total, 0)", "300", "300", "255", "1"},
 				{"c6b_punct", "`order-total` BIGINT", "TINYINT UNSIGNED", "`order-total` + 1", "(order-total + 1)", "300", "300", "255", "2"},
 				{"c6b_tick", "`order``total` BIGINT", "TINYINT UNSIGNED", "`order``total` + 1", "(order`total + 1)", "300", "300", "255", "2"},
+				{"c8_hash", "`# total` BIGINT", "TINYINT UNSIGNED", "`# total`", "# total", "300", "300", "255", "1"},
+				{"c8_hash_plus", "`# total` BIGINT", "TINYINT UNSIGNED", "`# total` + 1", "(# total + 1)", "300", "300", "255", "2"},
+				{"c8_hash_cast", "`# total` BIGINT", "TINYINT UNSIGNED", "CAST(`# total` AS TINYINT UNSIGNED)", "cast(# total as tinyint unsigned)", "300", "300", "", "1"},
+				{"c8_hash_alias", "`# total` BIGINT", "BIGINT UNSIGNED", "CAST(`# total` AS UNSIGNED INTEGER)", "cast(# total as integer unsigned)", "-1", "-1", "", "1"},
+				{"c8_dash", "`-- total` BIGINT", "TINYINT UNSIGNED", "`-- total`", "-- total", "300", "300", "255", "1"},
+				{"c8_block", "`/* total */` BIGINT", "TINYINT UNSIGNED", "`/* total */`", "/* total */", "300", "300", "255", "1"},
+				{"c8_openblock", "`/* total` BIGINT", "TINYINT UNSIGNED", "`/* total`", "/* total", "300", "300", "255", "1"},
+				{"c8_slash", "`// total` BIGINT", "TINYINT UNSIGNED", "`// total`", "// total", "300", "300", "255", "1"},
+				{"c8_quote", "`'total` BIGINT", "TINYINT UNSIGNED", "`'total`", "'total", "300", "300", "255", "1"},
+				{"c8_double_open", "`\"total` BIGINT", "TINYINT UNSIGNED", "`\"total`", "\"total", "300", "300", "255", "1"},
+				{"c8_tick_open", "```total` BIGINT", "TINYINT UNSIGNED", "```total`", "`total", "300", "300", "255", "1"},
+				{"c8_pair", "`'a` BIGINT", "TINYINT UNSIGNED", "`'a` + `'a`", "('a + 'a)", "300", "300", "255", "2"},
+				{"c8_double_pair", "`\"a` BIGINT", "TINYINT UNSIGNED", "`\"a` + `\"a`", "(\"a + \"a)", "300", "300", "255", "2"},
+				{"c8_tick_pair", "```a` BIGINT", "TINYINT UNSIGNED", "```a` + ```a`", "(`a + `a)", "300", "300", "255", "2"},
+				{"c8_prefix", "`'a' b` BIGINT", "TINYINT UNSIGNED", "`'a' b`", "'a' b", "300", "300", "255", "1"},
+				{"c8_double_prefix", "`\"a\" b` BIGINT", "TINYINT UNSIGNED", "`\"a\" b`", "\"a\" b", "300", "300", "255", "1"},
+				{"c8_tick_prefix", "```a`` b` BIGINT", "TINYINT UNSIGNED", "```a`` b`", "`a` b", "300", "300", "255", "1"},
+				{"c8_hex_prefix", "`0x10 b` BIGINT", "TINYINT UNSIGNED", "`0x10 b`", "0x10 b", "300", "300", "255", "1"},
+				{"c8_bit_prefix", "`b'1' b` BIGINT", "TINYINT UNSIGNED", "`b'1' b`", "b'1' b", "300", "300", "255", "1"},
+				{"c8_leading", "` order` BIGINT", "TINYINT UNSIGNED", "` order`", " order", "300", "300", "255", "1"},
+				{"c8_leading_plain", "` total` BIGINT", "TINYINT UNSIGNED", "` total`", " total", "300", "300", "255", "1"},
+				{"c8_castname", "`cast(x as tinyint unsigned)` BIGINT", "TINYINT UNSIGNED", "`cast(x as tinyint unsigned)`", "cast(x as tinyint unsigned)", "300", "300", "255", "1"},
+				{"c8_castname_explicit", "`cast(x as tinyint unsigned)` BIGINT", "TINYINT UNSIGNED", "CAST(`cast(x as tinyint unsigned)` AS TINYINT UNSIGNED)", "cast(cast(x as tinyint unsigned) as tinyint unsigned)", "300", "300", "", "1"},
+				{"c8_executable", "`/*!50000 total */` BIGINT", "TINYINT UNSIGNED", "`/*!50000 total */`", "/*!50000 total */", "300", "300", "255", "1"},
+				{"c8_paren", "`# total` BIGINT", "TINYINT UNSIGNED", "((`# total`))", "((# total))", "300", "300", "255", "1"},
+				{"c8_unary", "`# total` BIGINT", "TINYINT UNSIGNED", "-`# total`", "(-# total)", "-300", "-300", "255", "1"},
+				{"c8_coalesce", "`# total` BIGINT", "TINYINT UNSIGNED", "COALESCE(`# total`,1)", "COALESCE(# total, 1)", "300", "300", "255", "1"},
+				{"c8_mixed", "`# total` BIGINT", "TINYINT UNSIGNED", "IF(`# total` > 0, '# total', `# total`)", "IF(# total > 0, '# total', # total)", "-300", "-300", "0", "0"},
+				{"c8_literal", "`# total` BIGINT", "TINYINT UNSIGNED", "CAST('# total' AS TINYINT UNSIGNED)", "cast('# total' as tinyint unsigned)", "300", "300", "", ""},
+				{"c8_castname_paren", "`cast(x as tinyint unsigned)` BIGINT", "TINYINT UNSIGNED", "((`cast(x as tinyint unsigned)`))", "((cast(x as tinyint unsigned)))", "300", "300", "255", "1"},
+				{"c8_pair_alias", "`'a` BIGINT", "BIGINT UNSIGNED", "CAST(`'a` + `'a` AS UNSIGNED INT)", "cast('a + 'a as int unsigned)", "-1", "-1", "", "2"},
 			} {
 				t.Run(storage+"/"+tc.name, func(t *testing.T) {
 					column := tc.source[:strings.LastIndexByte(tc.source, ' ')]
 					var ordinary *mysql.MySQLError
-					if tc.name == "c5a-explicit-error" || tc.name == "c6a" || tc.name == "c6a-fresh" || tc.name == "c6a-nested" || tc.name == "c6b_cast" {
+					var ordinaryValue string
+					if tc.name == "c5a-explicit-error" || tc.name == "c6a" || tc.name == "c6a-fresh" || tc.name == "c6a-nested" || tc.name == "c6b_cast" || strings.HasPrefix(tc.name, "c8_") && tc.clamp == "" {
 						exec(t, "CREATE TABLE ordinary_source ("+tc.source+")")
 						defer exec(t, "DROP TABLE ordinary_source")
 						exec(t, "INSERT INTO ordinary_source VALUES ("+tc.input+")")
-						var got string
-						err := conn.QueryRowContext(ctx, "SELECT "+tc.expression+" FROM ordinary_source").Scan(&got)
-						require.ErrorAs(t, err, &ordinary)
+						err := conn.QueryRowContext(ctx, "SELECT "+tc.expression+" FROM ordinary_source").Scan(&ordinaryValue)
+						if tc.name == "c8_hash_alias" {
+							require.NoError(t, err)
+							require.Equal(t, "18446744073709551615", ordinaryValue)
+						} else {
+							require.ErrorAs(t, err, &ordinary)
+						}
 					}
 					ddl := "CREATE TABLE composed (id INT PRIMARY KEY, " + tc.source + ", g " + tc.target + " AS (" + tc.expression + ") " + storage + ")"
 					var fixture []byte
@@ -1407,7 +1443,7 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 						key := strings.ToLower(storage) + "_order"
 						if tc.name == "c5b-plus" {
 							key = strings.ToLower(storage) + "_plus"
-						} else if strings.HasPrefix(tc.name, "c6") {
+						} else if strings.HasPrefix(tc.name, "c6") || strings.HasPrefix(tc.name, "c8_") {
 							key = strings.ToLower(storage) + "_" + tc.name
 						}
 						fixture = fixtures[key]
@@ -1423,17 +1459,32 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 						require.Equal(t, fixture, raw)
 						require.Equal(t, tc.archive, gen.OriginString)
 						require.Equal(t, storage == "STORED", gen.IsStored)
-						require.Equal(t, function.EncodeOverloadID(function.CAST, 0), gen.Expr.GetF().GetFunc().GetObj())
+						overload := int32(0)
+						if tc.name == "c8_hash_alias" {
+							overload = 1
+						}
+						require.Equal(t, function.EncodeOverloadID(function.CAST, overload), gen.Expr.GetF().GetFunc().GetObj())
 					}
 					var tableID uint64
 					require.NoError(t, conn.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE account_id=0 AND reldatabase=? AND relname='composed'", dbName).Scan(&tableID))
-					for _, operation := range []string{"INSERT", "INSERT IGNORE", "UPDATE", "UPDATE IGNORE"} {
+					operations := []string{"INSERT", "INSERT IGNORE", "UPDATE", "UPDATE IGNORE"}
+					if tc.name == "c8_literal" {
+						operations = operations[:2]
+					}
+					seedInput := "1"
+					switch tc.name {
+					case "c8_unary":
+						seedInput = "-1"
+					case "c8_mixed":
+						seedInput = "0"
+					}
+					for _, operation := range operations {
 						t.Run(operation, func(t *testing.T) {
 							exec(t, "DELETE FROM composed WHERE id=1")
 							update := strings.HasPrefix(operation, "UPDATE")
 							query := operation + " INTO composed(id," + column + ") VALUES (1," + tc.input + ")"
 							if update {
-								exec(t, "INSERT INTO composed(id,"+column+") VALUES (1,'1')")
+								exec(t, "INSERT INTO composed(id,"+column+") VALUES (1,'"+seedInput+"')")
 								require.Zero(t, wire.LastWarningCount(t))
 								query = operation + " composed SET " + column + "=" + tc.input
 							}
@@ -1442,6 +1493,9 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 							if ordinary == nil && tc.clamp == "" {
 								require.NoError(t, err, query)
 								require.Zero(t, wire.LastWarningCount(t))
+								if tc.name == "c8_hash_alias" {
+									wantG = ordinaryValue
+								}
 							} else if ordinary == nil && strings.HasSuffix(operation, "IGNORE") {
 								require.NoError(t, err, query)
 								require.EqualValues(t, 1, wire.LastWarningCount(t))
@@ -1455,12 +1509,13 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 								require.ErrorAs(t, err, &actual, query)
 								if ordinary == nil {
 									require.EqualValues(t, 1264, actual.Number)
+
 								} else {
 									require.Equal(t, ordinary.Number, actual.Number)
 									require.Equal(t, ordinary.Message, actual.Message)
 								}
 								if update {
-									wantValue, wantG = "1", tc.seed
+									wantValue, wantG = seedInput, tc.seed
 								} else {
 									wantCount = 0
 								}
@@ -1518,7 +1573,9 @@ func createStoredLegacyGeneratedTable(t *testing.T, ctx context.Context, cn Serv
 	gen := new(plan.GeneratedCol)
 	require.NoError(t, gen.Unmarshal(fixture))
 	require.Equal(t, col.GeneratedCol.IsStored, gen.IsStored)
-	require.Equal(t, function.EncodeOverloadID(function.CAST, 0), gen.Expr.GetF().GetFunc().GetObj())
+	id, overload := function.DecodeOverloadID(gen.Expr.GetF().GetFunc().GetObj())
+	require.EqualValues(t, function.CAST, id)
+	require.Contains(t, []int32{0, 1}, overload)
 	require.Equal(t, col.GeneratedCol.Expr.Typ.Id, gen.Expr.Typ.Id)
 	// Preserve the release column display width along with the generated expression.
 	col.Typ.Width = gen.Expr.Typ.Width
