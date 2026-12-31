@@ -183,8 +183,6 @@ type LayerZeroStats struct {
 	AvgRows   int
 	HistoSize [8]int // <1MB, 1-2MB, 2-4MB, 4-8MB, 8-16MB, 16-32MB, 32-64MB, 64-128MB
 	Tolerance int
-
-	isValid func(stat *objectio.ObjectStats) bool
 }
 
 func (s *LayerZeroStats) String() string {
@@ -237,16 +235,16 @@ func CalculateLayerZeroStats(ctx context.Context,
 	lastMergeTimeAgo time.Duration,
 	opts *LayerZeroOpts,
 ) *LayerZeroStats {
-	stats := &LayerZeroStats{
-		isValid: func(stat *objectio.ObjectStats) bool {
-			return IsValidLayerZeroSmallObj(stat, opts)
-		},
-		Tolerance: opts.CalcTolerance(lastMergeTimeAgo),
-	}
+	stats := opts.calculateStats(statsList, lastMergeTimeAgo)
+	return &stats
+}
+
+func (o *LayerZeroOpts) calculateStats(statsList []*objectio.ObjectStats, age time.Duration) LayerZeroStats {
+	stats := LayerZeroStats{Tolerance: o.CalcTolerance(age)}
 	sumSize := 0
 	sumRows := 0
 	for _, stat := range statsList {
-		if stats.isValid(stat) {
+		if IsValidLayerZeroSmallObj(stat, o) {
 			stats.Count++
 			sumSize += int(stat.OriginSize())
 			stats.HistoSize[sizeLevel(stat.OriginSize(), len(stats.HistoSize)-1)]++
@@ -266,22 +264,26 @@ func GatherLayerZeroMergeTasks(ctx context.Context,
 	opts *LayerZeroOpts,
 ) []mergeTask {
 	stats := CalculateLayerZeroStats(ctx, objList, lastMergeTimeAgo, opts)
-	if stats.Count == 0 {
+	return stats.gatherTasks(objList, opts)
+}
+
+func (s *LayerZeroStats) gatherTasks(objList []*objectio.ObjectStats, opts *LayerZeroOpts) []mergeTask {
+	if s.Count == 0 {
 		return nil
 	}
 
-	if stats.Tolerance < stats.Count ||
-		stats.AvgSize*stats.Count > common.DefaultMaxOsizeObjBytes {
+	if s.Tolerance < s.Count ||
+		s.AvgSize*s.Count > common.DefaultMaxOsizeObjBytes {
 		var note string
-		if stats.Tolerance < stats.Count {
-			note = fmt.Sprintf(NoteByTolerance, stats.Tolerance)
+		if s.Tolerance < s.Count {
+			note = fmt.Sprintf(NoteByTolerance, s.Tolerance)
 		} else {
 			note = fmt.Sprintf(
 				NoteBySize,
-				common.HumanReadableBytes(stats.AvgSize*stats.Count),
+				common.HumanReadableBytes(s.AvgSize*s.Count),
 			)
 		}
-		objs := make([]*objectio.ObjectStats, 0, stats.Count)
+		objs := make([]*objectio.ObjectStats, 0, s.Count)
 		typ := objList[0].SortKeyZoneMap().GetType()
 		scale := objList[0].SortKeyZoneMap().GetScale()
 		if typ != types.T_any {

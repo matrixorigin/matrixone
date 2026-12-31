@@ -2231,7 +2231,7 @@ func (s *gatherStats) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 	return nil
 }
 
-func (p *launchPad) logGather(l0 *LayerZeroOpts, tasks int) {
+func (p *launchPad) logGather(l0 *LayerZeroStats, tasks int) {
 	event := "MergeExecutorEvent-GatherStats"
 	if tasks > 0 {
 		event = "MergeExecutorEvent-L0Gather"
@@ -2251,7 +2251,7 @@ func (p *launchPad) logGather(l0 *LayerZeroOpts, tasks int) {
 		stats.levels[i] = len(p.leveledObjects[i])
 	}
 	if l0 != nil {
-		stats.tolerance = l0.CalcTolerance(p.lastMergeTime)
+		stats.tolerance = l0.Tolerance
 	}
 	entry.Write(zap.Inline(&stats))
 }
@@ -2263,12 +2263,16 @@ func (p *launchPad) gatherByTrigger(ctx context.Context,
 ) []mergeTask {
 	p.Reset()
 	p.InitWithTrigger(trigger, lastMergeTime)
-	// L0 admission requires at least two objects, even with a custom policy.
+	// Log the selected candidates before admission. A custom policy can
+	// select a single object even though admission requires at least two.
+	var l0 *LayerZeroStats
 	var l0Tasks []mergeTask
-	if trigger.l0 != nil && len(p.leveledObjects[0]) >= 2 {
-		l0Tasks = GatherLayerZeroMergeTasks(ctx, p.leveledObjects[0], p.lastMergeTime, trigger.l0)
+	if trigger.l0 != nil {
+		objects := p.leveledObjects[0]
+		l0 = CalculateLayerZeroStats(ctx, objects, p.lastMergeTime, trigger.l0)
+		l0Tasks = l0.gatherTasks(objects, trigger.l0)
 	}
-	p.logGather(trigger.l0, len(l0Tasks))
+	p.logGather(l0, len(l0Tasks))
 	if len(l0Tasks) > 0 {
 		p.revisedResults = append(p.revisedResults, controlTaskMemInPlace(l0Tasks, rc, 2)...)
 	}
