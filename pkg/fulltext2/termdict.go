@@ -164,6 +164,7 @@ func (s *Segment) forEachPrefixPosting(prefix string, fn func(string, *termPosti
 	if s.dict == nil {
 		for _, term := range s.PrefixRange(prefix) {
 			if pl, ok := s.lookup(term); ok {
+				s.trace.expanded()
 				fn(term, pl)
 			}
 		}
@@ -178,6 +179,7 @@ func (s *Segment) forEachPrefixPosting(prefix string, fn func(string, *termPosti
 		term, off := it.Current()
 		if off < uint64(len(s.ranking)) {
 			if pl, valid := s.decodeTermEntry(int(off)); valid {
+				s.trace.expanded()
 				fn(string(term), pl)
 			}
 		}
@@ -216,7 +218,8 @@ func (s *Segment) forEachPrefixSourceIndexedUntil(prefix string, stop func() boo
 				return errStreamStopped
 			}
 			if tp, ok := s.terms[term]; ok {
-				if !fn(idx, util.UnsafeStringToBytes(term), sourceOf(tp)) {
+				s.trace.expanded()
+				if !fn(idx, util.UnsafeStringToBytes(term), s.sourceOf(tp)) {
 					return nil
 				}
 				idx++
@@ -236,7 +239,8 @@ func (s *Segment) forEachPrefixSourceIndexedUntil(prefix string, stop func() boo
 		}
 		term, off := it.Current()
 		if dir, valid := s.validatedPhraseDirectoryAt(off); valid {
-			if !fn(idx, term, termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}) {
+			s.trace.expanded()
+			if !fn(idx, term, termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}) {
 				return nil
 			}
 		}

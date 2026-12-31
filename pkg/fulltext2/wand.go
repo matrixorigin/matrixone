@@ -44,6 +44,7 @@ import (
 // posting list held in memory (build-side), or a loaded segment's validated encoded
 // directory, read in place without allocating per-block metadata.
 type termSource struct {
+	trace     *queryTrace
 	tp        *termPostings       // in-memory postings; nil when dir is used
 	dir       termDirectoryReader // loaded: positioned at block 0, every entry validated
 	df        int
@@ -51,8 +52,8 @@ type termSource struct {
 	minDocLen int32
 }
 
-func sourceOf(tp *termPostings) termSource {
-	return termSource{tp: tp, df: tp.df(), maxTf: tp.maxTf, minDocLen: tp.minDocLen}
+func (s *Segment) sourceOf(tp *termPostings) termSource {
+	return termSource{trace: s.trace, tp: tp, df: tp.df(), maxTf: tp.maxTf, minDocLen: tp.minDocLen}
 }
 
 // lookupSource resolves a term with at least one posting. A loaded entry is used
@@ -63,13 +64,13 @@ func (s *Segment) lookupSource(term string) (termSource, bool) {
 		if !ok || tp.df() == 0 {
 			return termSource{}, false
 		}
-		return sourceOf(tp), true
+		return s.sourceOf(tp), true
 	}
 	dir, ok := s.validatedPhraseDirectory(term)
 	if !ok || dir.df == 0 {
 		return termSource{}, false
 	}
-	return termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, true
+	return termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, true
 }
 
 // lookupRanking resolves a term for a ranking cursor. A loaded term of at most
@@ -95,13 +96,13 @@ func (s *Segment) lookupRanking(term string) (termSource, *wandBuf, bool) {
 			putWandBuf(buf)
 			return termSource{}, nil, false
 		}
-		return sourceOf(&buf.table), buf, true
+		return s.sourceOf(&buf.table), buf, true
 	}
 	dir, ok := s.validatedPhraseDirectoryAt(off)
 	if !ok {
 		return termSource{}, nil, false
 	}
-	return termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, nil, true
+	return termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, nil, true
 }
 
 // eachBlock decodes the term's doc IDs and capped tfs one block at a time into
@@ -110,6 +111,7 @@ func (src termSource) eachBlock(docs []int64, tfs []uint8, fn func(docs []int64,
 	if src.tp != nil {
 		for b := range src.tp.nblk() {
 			n := src.tp.fillBlock(b, docs, tfs)
+			src.trace.visit(n, 0)
 			if !fn(docs[:n], tfs[:n]) {
 				return
 			}
@@ -120,6 +122,7 @@ func (src termSource) eachBlock(docs []int64, tfs []uint8, fn func(docs []int64,
 	for b := range r.blockCount {
 		block, _ := r.next()
 		n := fillBlockData(block.docs, block.prevDoc, min(BlockSize, src.df-b*BlockSize), docs, tfs)
+		src.trace.visit(n, 0)
 		if !fn(docs[:n], tfs[:n]) {
 			return
 		}
@@ -131,7 +134,9 @@ func (src termSource) eachBlock(docs []int64, tfs []uint8, fn func(docs []int64,
 func (src termSource) eachBlockDocs(buf []int64, fn func(docs []int64) bool) {
 	if src.tp != nil {
 		for b := range src.tp.nblk() {
-			if !fn(buf[:src.tp.fillBlockDocs(b, buf)]) {
+			n := src.tp.fillBlockDocs(b, buf)
+			src.trace.visit(n, 0)
+			if !fn(buf[:n]) {
 				return
 			}
 		}
@@ -141,6 +146,7 @@ func (src termSource) eachBlockDocs(buf []int64, fn func(docs []int64) bool) {
 	for b := range r.blockCount {
 		block, _ := r.next()
 		n := decodeBlockDocs(block.docs, block.prevDoc, buf[:min(BlockSize, src.df-b*BlockSize)])
+		src.trace.visit(n, 0)
 		if !fn(buf[:n]) {
 			return
 		}
@@ -245,9 +251,10 @@ func (it *wandIter) fill(b int) {
 	if it.tp != nil {
 		it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
 		it.curBlk = b
-		return
+	} else {
+		it.fillDir(b)
 	}
-	it.fillDir(b)
+	it.src.trace.visit(it.blen, 0)
 }
 
 // fillDir is fill for a directory cursor.
@@ -320,18 +327,16 @@ func (it *wandIter) skipTo(d int64) {
 	} else {
 		b = it.dirBlockIndexAt(d)
 	}
+	if it.src.trace != nil {
+		it.src.trace.visit(0, b-it.curBlk-1)
+	}
 	if b >= it.nblk() {
 		it.idx = it.df // past the last posting → exhausted
 		it.cur = math.MaxInt64
 		return
 	}
 	if b != it.curBlk {
-		if it.tp != nil {
-			it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
-			it.curBlk = b
-		} else {
-			it.fillDir(b)
-		}
+		it.fill(b)
 	}
 	// d <= lastDoc(b) = bDocs[blen-1], so the lower bound is within the block
 	// and never moves the cursor backward (d >= current doc). Inline lower-bound

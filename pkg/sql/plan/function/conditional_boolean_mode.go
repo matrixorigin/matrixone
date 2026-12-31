@@ -31,6 +31,10 @@ type mysqlConditionalBooleanContextKey struct{}
 // decision D11: one scalar resolved from the session flag, carried on the
 // BindContext and attached here from ddlExpressionContext).
 func WithMySQLConditionalBooleanContracts(ctx context.Context, enabled bool) context.Context {
+	// Binders call this for every expression.
+	if MySQLConditionalBooleanContracts(ctx) == enabled {
+		return ctx
+	}
 	return context.WithValue(ctx, mysqlConditionalBooleanContextKey{}, enabled)
 }
 

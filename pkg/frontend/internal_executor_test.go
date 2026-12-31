@@ -56,6 +56,23 @@ func TestIe(t *testing.T) {
 			sess := executor.newCmdSession(ctx, ie.NewOptsBuilder().Database("mo_catalog").Internal(true).Finish())
 			assert.Equal(t, "dump", sess.GetResponser().GetStr(USERNAME))
 
+			// The CPU limit applies to the statement and to those that it runs.
+			maxDop := func(opts ie.SessionOverrideOptions) (any, any) {
+				sess := executor.newCmdSession(ctx, opts)
+				defer sess.Close()
+				own, err := sess.GetSessionSysVar("max_dop")
+				require.NoError(t, err)
+				back, err := (&backSession{feSessionImpl: feSessionImpl{upstream: sess}}).GetSessionSysVar("max_dop")
+				require.NoError(t, err)
+				return own, back
+			}
+			own, back := maxDop(ie.NewOptsBuilder().MaxDop(ie.BackgroundMaxDop).Finish())
+			require.Equal(t, int64(ie.BackgroundMaxDop), own)
+			require.Equal(t, own, back)
+			own, back = maxDop(ie.NewOptsBuilder().Finish())
+			require.Equal(t, int64(0), own)
+			require.Equal(t, own, back)
+
 			err := executor.Exec(ctx, "whatever", ie.NewOptsBuilder().Finish())
 			assert.Error(t, err)
 			res := executor.Query(ctx, "whatever", ie.NewOptsBuilder().Finish())

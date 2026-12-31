@@ -943,6 +943,25 @@ func (e *Engine) GetOrCreateLatestPart(
 	return partition
 }
 
+// HasPartition is only for tests.
+func (e *Engine) HasPartition(databaseID, tableID uint64) bool {
+	e.RLock()
+	defer e.RUnlock()
+	return e.partitions[[2]uint64{databaseID, tableID}] != nil
+}
+
+// unsubscribedState returns the state of a table that this CN does not need to
+// subscribe to. It does not add a partition: only an unsubscription removes them.
+func (e *Engine) unsubscribedState(databaseID, tableID uint64) *logtailreplay.PartitionState {
+	e.RLock()
+	partition := e.partitions[[2]uint64{databaseID, tableID}]
+	e.RUnlock()
+	if partition != nil {
+		return partition.Snapshot()
+	}
+	return logtailreplay.NewPartitionState(e.service, false, tableID, false)
+}
+
 func (e *Engine) LazyLoadLatestCkp(
 	ctx context.Context,
 	accId uint64,

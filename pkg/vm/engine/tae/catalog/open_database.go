@@ -207,7 +207,7 @@ func (l *TableLoader) findDatabase(
 		return err
 	}
 	txnNode := &txnbase.TxnMVCCNode{Start: checkpointCatalogTS, Prepare: checkpointCatalogTS, End: checkpointCatalogTS}
-	return l.Scan(ctx, databases, txn, column, key, func(rows *batch.BatchWithDeletes, row int) error {
+	return l.Scan(ctx, databases, txn, nil, column, key, func(rows *batch.BatchWithDeletes, row int) error {
 		db, err := c.newCheckpointDatabase(replayBatch{rows, databases.GetLastestSchema(false)}, row, txnNode)
 		if err == nil {
 			visit(db)

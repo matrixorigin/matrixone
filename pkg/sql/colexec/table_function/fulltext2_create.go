@@ -385,7 +385,7 @@ func fulltext2SourceColumnBytes(vec *vector.Vector, proc *process.Process, row i
 		if err != nil {
 			return nil, false, fulltext2.DatalinkError(url, err)
 		}
-		text, err := dl.GetPlainText(proc)
+		text, err := dl.GetPlainTextLimited(proc, types.MaxBlobLen)
 		return text, false, fulltext2.DatalinkError(url, err)
 	}
 	if vec.GetType().Oid == types.T_json {

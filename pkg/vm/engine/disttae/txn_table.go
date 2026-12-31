@@ -3450,8 +3450,7 @@ func (tbl *txnTable) getLatestPartitionState(ctx context.Context) (*logtailrepla
 		return nil, false, err
 	}
 	if createdInTxn || catalog.IsCatalogOnlyRelation(tbl.relKind) {
-		ps := tbl.getTxn().engine.GetOrCreateLatestPart(ctx, uint64(tbl.accountId), tbl.db.databaseId, tbl.tableId).Snapshot()
-		return ps, true, nil
+		return tbl.getTxn().engine.unsubscribedState(tbl.db.databaseId, tbl.tableId), true, nil
 	}
 	eng := tbl.eng.(*Engine)
 	var pending bool

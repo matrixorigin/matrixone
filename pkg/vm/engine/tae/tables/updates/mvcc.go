@@ -53,7 +53,8 @@ func MockTxnWithStartTS(ts types.TS) *txnbase.Txn {
 type AppendMVCCHandle struct {
 	*sync.RWMutex
 	writerGate priorityWriterGate
-	meta       *catalog.ObjectEntry
+	// meta is the latest version. An older one can still have its transaction.
+	meta atomic.Pointer[catalog.ObjectEntry]
 	// sealed is protected by RWMutex. Once set, the handle must never accept
 	// another AppendNode. finalizedCommit is published only after every node
 	// present at sealing has reached commit or rollback.
@@ -78,10 +79,10 @@ type appendFinalizedCommit struct {
 func NewAppendMVCCHandle(meta *catalog.ObjectEntry) *AppendMVCCHandle {
 	node := &AppendMVCCHandle{
 		RWMutex:               &sync.RWMutex{},
-		meta:                  meta,
 		appendHistoryComplete: true,
 		rows:                  make([]*AppendNode, 0),
 	}
+	node.meta.Store(meta)
 	node.writerGate.init()
 	return node
 }
@@ -529,7 +530,7 @@ func (n *AppendMVCCHandle) AddAppendNodeLocked(
 	if last == nil || !last.IsSameTxn(txn) || last.maxRow != startRow {
 		// if the appends is empty or the last appendnode is not of the same txn,
 		// create a new appendnode and append it to the list.
-		an = NewAppendNode(txn, startRow, maxRow, n.meta.IsTombstone, n)
+		an = NewAppendNode(txn, startRow, maxRow, n.meta.Load().IsTombstone, n)
 		n.insertRowLocked(an)
 		created = true
 	} else {
@@ -564,7 +565,12 @@ func (n *AppendMVCCHandle) GetLatestAppendPrepareTSLocked() types.TS {
 	return latest
 }
 func (n *AppendMVCCHandle) GetMeta() *catalog.ObjectEntry {
-	return n.meta
+	return n.meta.Load()
+}
+
+// SetMeta is called with each new version of the entry.
+func (n *AppendMVCCHandle) SetMeta(meta *catalog.ObjectEntry) {
+	n.meta.Store(meta)
 }
 
 // check if all appendnodes are committed.
@@ -658,5 +664,5 @@ func (n *AppendMVCCHandle) GetTotalRow() uint32 {
 }
 
 func (n *AppendMVCCHandle) GetID() *model.ID {
-	return n.meta.AsCommonID()
+	return n.meta.Load().AsCommonID()
 }

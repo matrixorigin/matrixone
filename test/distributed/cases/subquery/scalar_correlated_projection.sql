@@ -232,5 +232,24 @@ SELECT `a`.`id` FROM `Author` AS `a` WHERE EXISTS (SELECT 1 WHERE EXISTS (SELECT
 SELECT `a`.`id` FROM `Author` AS `a` WHERE EXISTS (SELECT 1 WHERE EXISTS (SELECT 1 FROM `Post` AS `p` WHERE EXISTS (SELECT 1 FROM (SELECT `a2`.`id` FROM `Author` AS `a2` WHERE `a2`.`id` = `a`.`id`) AS `d`)));
 SELECT `a`.`id` FROM `Author` AS `a` WHERE EXISTS (SELECT 1 FROM `Post` AS `p` WHERE EXISTS (SELECT 1 WHERE EXISTS (SELECT 1 FROM (SELECT `a2`.`id` FROM `Author` AS `a2` WHERE `a2`.`id` = `p`.`authorId`) AS `d`)));
 
+-- @case
+-- @desc:Grouped scalar projections distinguish a missing group from a NULL aggregate input
+-- @label:bvt
+select p.id, (select 1 from child_agg c where c.corr_key = p.corr_key group by c.corr_key) as present from parent_agg p order by p.id;
+select p.id from parent_agg p where (select 1 from child_agg c where c.corr_key = p.corr_key group by c.corr_key) = 1 order by p.id;
+select p.id, (select cast(coalesce(sum(c.v), 0) as signed) from child_agg c where c.corr_key = p.corr_key group by c.corr_key) as grouped_value from parent_agg p order by p.id;
+select p.id from parent_agg p where (select coalesce(sum(c.v), 0) from child_agg c where c.corr_key = p.corr_key group by c.corr_key) is null order by p.id;
+select p.id from parent_agg p where (select ifnull(max(c.v), -1) from child_agg c where c.corr_key = p.corr_key group by c.corr_key) = -1 order by p.id;
+select p.id, (select cast(coalesce(sum(c.v), 0) as signed) from child_agg c where c.corr_key = p.corr_key group by c.corr_key having count(*) > 1) as kept from parent_agg p order by p.id;
+select p.id, (select cast(coalesce(sum(c.v), 0) as signed) from child_agg c where c.corr_key = p.corr_key group by c.corr_key having count(*) > (select min(id) from parent_agg)) as kept from parent_agg p order by p.id;
+select p.id, cast((1,5) = (select 1, sample(c.v, 1 rows) from child_agg c where c.v = 5 and p.id = 1 group by c.corr_key) as signed) as sampled from parent_agg p order by p.id;
+select p.id from parent_agg p where (select coalesce(sum(c.v), 0) from child_agg c where c.corr_key = p.corr_key group by c.corr_key having count(*) > 1) is not null order by p.id;
+-- The unmatched group containing the smallest BIGINT must not evaluate ABS.
+select o.id, (select coalesce(abs(min(a.id)), 0) from null_ext_a a where a.id = o.id group by a.id) as v from null_ext_o o order by o.id;
+-- A NULL key can match. Different group sizes must not split DISTINCT values.
+insert into parent_agg values (5, null);
+insert into child_agg values (10, 5), (null, 8);
+select p.id, (select distinct 1 from child_agg c where c.corr_key <=> p.corr_key group by c.v) as present from parent_agg p order by p.id;
+
 -- @teardown
 drop database test_subq_corr_project;
