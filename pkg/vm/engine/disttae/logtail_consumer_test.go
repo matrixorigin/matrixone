@@ -3256,7 +3256,7 @@ func TestFailedCheckpointReplayRetiresSubscriptionBeforeRetry(t *testing.T) {
 	require.False(t, c.subscribed.m[tableID].retrySubscribe)
 
 	// A canceled replay of the observed response must retire its own entry.
-	_, err = c.replayObservedCheckpoint(ctx, 0, tableID, "t", dbID, "db", c.subscribed.m[tableID])
+	_, err = c.replayObservedCheckpoint(ctx, 0, tableID, "t", dbID, "db", false, c.subscribed.m[tableID])
 	require.ErrorIs(t, err, context.Canceled)
 	require.True(t, c.subscribed.m[tableID].retrySubscribe)
 
@@ -4536,10 +4536,10 @@ func (s *subscribedTable) clearTable(_, tableID uint64) {
 	delete(s.m, tableID)
 }
 
-// Pass the observed entry to checkpoint replay as the subscription loop does.
+// Pass the observed entry to checkpoint replay as the subscription loop does for a job.
 func (c *PushClient) loadAndConsumeLatestCkp(ctx context.Context, accID, tableID uint64, name string, dbID uint64, dbName string) (SubscribeState, error) {
 	_, expected := c.subscribed.pollEntry(tableID, nil)
-	return c.replayObservedCheckpoint(ctx, accID, tableID, name, dbID, dbName, expected)
+	return c.replayObservedCheckpoint(ctx, accID, tableID, name, dbID, dbName, false, expected)
 }
 
 func TestUnsubscribeTableSharesEnqueueResult(t *testing.T) {
@@ -4706,7 +4706,7 @@ func TestSubscriptionLostBeforeSnapshot(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					ps, err = c.toSubscribeTable(ctx, 0, tableID, "t", dbID, "db", &pending)
+					ps, err = c.subscribeTable(ctx, 0, tableID, "t", dbID, "db", false, nil, &pending)
 				}()
 				<-gate
 				synctest.Wait()

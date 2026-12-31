@@ -3205,12 +3205,50 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 				return moerr.NewParseError(c.proc.Ctx,
 					fmt.Sprintf("not an ALTER TABLE statement: %s", qry.RawSQL))
 			}
-			return finishRenamedEvolved(c.alterPartitionTables(
-				alterPartitionStmt,
-				metadata.Partitions,
-				hasAlterAutoIncrementReset(qry.Actions),
-				cleanup,
-			))
+			// The new table name belongs to the primary table. Partition tables
+			// derive their names from it, so the partition service renames them.
+			alterPartitionStmt.Options = slices.DeleteFunc(
+				alterPartitionStmt.Options,
+				func(option tree.AlterTableOption) bool {
+					_, ok := option.(*tree.AlterOptionTableName)
+					return ok
+				},
+			)
+			// ALGORITHM and LOCK only say how to run the other options. On their
+			// own there is nothing to replay, and planning them would fail.
+			if slices.ContainsFunc(
+				alterPartitionStmt.Options,
+				func(option tree.AlterTableOption) bool {
+					switch option.(type) {
+					case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
+						return false
+					}
+					return true
+				},
+			) {
+				if err := c.alterPartitionTables(
+					alterPartitionStmt,
+					metadata.Partitions,
+					hasAlterAutoIncrementReset(qry.Actions),
+					cleanup,
+				); err != nil {
+					return err
+				}
+			}
+			for _, action := range qry.Actions {
+				if rename := action.GetAlterName(); rename != nil {
+					if err := ps.Rename(
+						c.proc.Ctx,
+						qry.TableDef.TblId,
+						rename.OldName,
+						rename.NewName,
+						c.proc.GetTxnOperator(),
+					); err != nil {
+						return err
+					}
+				}
+			}
+			return finishRenamedEvolved(nil)
 		}
 	}
 

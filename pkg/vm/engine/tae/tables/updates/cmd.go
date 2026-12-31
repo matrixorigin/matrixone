@@ -84,7 +84,7 @@ func NewAppendCmd(id uint32, app *AppendNode) *UpdateCmd {
 		append:  app,
 		cmdType: IOET_WALTxnCommand_AppendNode,
 		version: IOET_WALTxnCommand_AppendNode_CurrVer,
-		dest:    app.mvcc.meta.AsCommonID(),
+		dest:    app.mvcc.meta.Load().AsCommonID(),
 	}
 	impl.BaseCustomizedCmd = txnbase.NewBaseCustomizedCmd(id, impl)
 	return impl

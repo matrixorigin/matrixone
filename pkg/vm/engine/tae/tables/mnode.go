@@ -547,6 +547,9 @@ func (node *memoryNode) ApplyAppendAtLocked(bat *batch.BatchWithDeletes, offset 
 			continue
 		}
 		src := sourceVector(col)
+		if err := reserveAppend(data.Vecs[idx], src, end); err != nil {
+			return err
+		}
 		if canInstallAppendInPlace(data.Vecs[idx], src, end) {
 			continue
 		}
@@ -593,6 +596,43 @@ func extendAppendVector(dest *vector.Vector, end int) error {
 	return nil
 }
 
+// reserveAppend makes room in dst to install src with canInstallAppendInPlace.
+// It changes no value and not the length, so the rows stay valid if it fails.
+func reserveAppend(dst, src *vector.Vector, end int) error {
+	if dst.IsConst() || dst.IsDict() {
+		return nil
+	}
+	if words := dst.GetNulls().GetBitmap().CapWords(); words < (end+63)/64 {
+		// It must not grow by one word at a time, because that copies it each time.
+		if err := dst.GetNulls().GetBitmap().Reserve(max(end, 2*64*words)); err != nil {
+			return err
+		}
+	}
+	return dst.PreExtendWithArea(max(end-dst.Length(), 0), appendAreaSize(src), dst.MPool())
+}
+
+// appendAreaSize returns how many bytes the values of src need in an area.
+func appendAreaSize(src *vector.Vector) int {
+	if src == nil || src.IsConstNull() || len(src.GetArea()) == 0 {
+		return 0
+	}
+	if src.IsConst() {
+		if size := len(src.GetBytesAt(0)); size > types.VarlenaInlineSize {
+			return size * src.Length()
+		}
+		return 0
+	}
+	total := 0
+	for row := range src.Length() {
+		if !src.IsNull(uint64(row)) {
+			if size := len(src.GetBytesAt(row)); size > types.VarlenaInlineSize {
+				total += size
+			}
+		}
+	}
+	return total
+}
+
 // A patch can use the live vector if its row slots, NULL bitmap and varlena
 // area already have enough capacity. The payload owns separate source backing.
 func canInstallAppendInPlace(dst, src *vector.Vector, end int) bool {
@@ -606,25 +646,7 @@ func canInstallAppendInPlace(dst, src *vector.Vector, end int) bool {
 	if !hasBitmapRoom && (src.IsConstNull() || src.GetNulls().Any()) {
 		return false
 	}
-	if len(src.GetArea()) == 0 {
-		return true
-	}
-	area := dst.GetArea()
-	remaining := cap(area) - len(area)
-	if src.IsConst() {
-		return len(src.GetBytesAt(0)) <= remaining/src.Length()
-	}
-	for row := range src.Length() {
-		if !src.IsNull(uint64(row)) {
-			if size := len(src.GetBytesAt(row)); size > types.VarlenaInlineSize {
-				remaining -= size
-				if remaining < 0 {
-					return false
-				}
-			}
-		}
-	}
-	return true
+	return appendAreaSize(src) <= cap(dst.GetArea())-len(dst.GetArea())
 }
 
 func copyAppendRows(dst, src *vector.Vector, offset int) error {

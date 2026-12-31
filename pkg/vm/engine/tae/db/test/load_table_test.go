@@ -38,7 +38,13 @@ import (
 // describeTable has everything that a table entry gets from storage.
 func describeTable(t *testing.T, table *catalog.TableEntry) (schema string, objects []string) {
 	for _, tombstone := range []bool{false, true} {
-		text, err := json.Marshal(table.GetLastestSchema(tombstone))
+		// A loaded table does not have what the TN does not use.
+		used := table.GetLastestSchema(tombstone).Clone()
+		used.Createsql, used.View, used.Partition, used.Constraint = "", "", "", nil
+		for _, col := range used.ColDefs {
+			col.Comment, col.EnumValues, col.Default, col.OnUpdate, col.GeneratedCol = "", "", nil, nil, nil
+		}
+		text, err := json.Marshal(used)
 		require.NoError(t, err)
 		schema += string(text) + "\n"
 	}

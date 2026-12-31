@@ -37,7 +37,7 @@ func WithDivPrecisionIncrement(ctx context.Context, increment int32) context.Con
 		ctx = context.Background()
 	}
 	increment = clampDivPrecisionIncrement(increment)
-	if current, ok := ctx.Value(divPrecisionIncrementKey{}).(int32); ok && current == increment {
+	if getDivPrecisionIncrement(ctx) == increment {
 		return ctx
 	}
 	return context.WithValue(ctx, divPrecisionIncrementKey{}, increment)

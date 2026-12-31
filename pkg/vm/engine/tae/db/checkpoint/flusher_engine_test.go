@@ -48,7 +48,7 @@ type stagedFlushScheduler struct {
 func (s *stagedFlushScheduler) ScheduleMultiScopedTxnTask(
 	_ *tasks.Context, taskType tasks.TaskType, scopes []model.ID, factory tasks.TxnTaskFactory,
 ) (tasks.Task, error) {
-	if taskType != tasks.FlushTableTailTask {
+	if taskType != tasks.FlushTableTailTask && taskType != tasks.FlushSmallTableTailTask {
 		panic("unexpected task type")
 	}
 	s.admitted = append(s.admitted, stagedFlush{scopes: scopes, factory: factory})

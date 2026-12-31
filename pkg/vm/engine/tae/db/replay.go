@@ -486,11 +486,11 @@ func (replayer *WalReplayer) OnReplayTxn(cmd txnif.TxnCmd, lsn uint64) {
 }
 
 type replayCommitter interface {
-	Commit(context.Context) error
+	CommitReplay(context.Context) error
 }
 
 func commitReplayTxn(ctx context.Context, txn replayCommitter) {
-	if err := txn.Commit(ctx); err != nil {
+	if err := txn.CommitReplay(ctx); err != nil {
 		panic(err)
 	}
 }
