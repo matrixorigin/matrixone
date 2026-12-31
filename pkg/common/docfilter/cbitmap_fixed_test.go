@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,6 +93,7 @@ func TestCbitmapFixedVectors(t *testing.T) {
 
 func TestCbitmapAddInt64Atomic(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	buf := make([]uint64, 5)
 	f, err := NewCbitmapFilterIn(types.EncodeSlice(buf), 17, 129)
 	require.NoError(t, err)
@@ -111,15 +113,18 @@ func TestCbitmapAddInt64Atomic(t *testing.T) {
 	}
 	done := make(chan bool, len(writers))
 	start := make(chan struct{})
+	// Join the writers on every exit, before the bitmap and vectors are freed.
+	var running sync.WaitGroup
+	defer running.Wait()
 	for _, v := range writers {
-		go func() {
+		running.Go(func() {
 			select {
 			case <-start:
 				done <- f.AddInt64Atomic(v)
 			case <-time.After(30 * time.Second):
 				done <- false
 			}
-		}()
+		})
 	}
 	close(start)
 	for range writers {

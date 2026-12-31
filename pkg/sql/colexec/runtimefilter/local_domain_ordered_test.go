@@ -17,6 +17,7 @@ package runtimefilter
 import (
 	"context"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,8 +69,11 @@ func TestOrderedBitmapPublication(t *testing.T) {
 		writers[i] = s
 	}
 	done := make(chan error, len(writers))
+	// Join the writers on every exit, before the domain and process are freed.
+	var running sync.WaitGroup
+	defer running.Wait()
 	for i, s := range writers {
-		go func() {
+		running.Go(func() {
 			// Duplicates and a word shared by all writers.
 			var err error
 			defer func() { done <- err }()
@@ -77,7 +81,7 @@ func TestOrderedBitmapPublication(t *testing.T) {
 			defer v.Free(proc.Mp())
 			err = s.AddVector(proc.Ctx, v, 4)
 			s.Complete(err != nil)
-		}()
+		})
 	}
 	for range writers {
 		select {
@@ -163,13 +167,14 @@ func TestOrderedBitmapRefusalLeavesAdmissionLazy(t *testing.T) {
 }
 
 func TestOrderedBitmapPhysicalHeadroom(t *testing.T) {
-	for _, ample := range []bool{false, true} {
-		func() {
-			available := uint64(100 << 20)
-			if ample {
-				available = 256 << 20
-			}
-			budget := process.NewMemoryHeadroomBudgetForTesting(256<<20, 0, func() (uint64, bool) { return available, true })
+	for _, tc := range []struct {
+		name            string
+		available       uint64
+		measured, ample bool
+	}{{"low", 100 << 20, true, false}, {"ample", 256 << 20, true, true}, {"unavailable", 256 << 20, false, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ample := tc.ample
+			budget := process.NewMemoryHeadroomBudgetForTesting(256<<20, 0, func() (uint64, bool) { return tc.available, tc.measured })
 			g, err := budget.OpenGeneration(1)
 			require.NoError(t, err)
 			defer g.Close()
@@ -192,7 +197,7 @@ func TestOrderedBitmapPhysicalHeadroom(t *testing.T) {
 			require.Equal(t, peak, g.Used())
 			d.Close()
 			require.Zero(t, g.Used())
-		}()
+		})
 	}
 }
 

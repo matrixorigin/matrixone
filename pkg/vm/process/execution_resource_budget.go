@@ -1456,7 +1456,9 @@ type OptionalMemoryReservation struct {
 // ReserveOptionalMemory checks the query, CN and physical sample under the
 // same lock as the charge. Do not reclaim recovery slack or count another
 // optional request's headroom as free. A nil token without error means the
-// extra work would consume the margin and should be skipped.
+// extra work would consume the margin and should be skipped. So does a
+// configured physical measurement which is currently unavailable: ordinary
+// work must proceed on the ledger alone, optional work need not.
 func (g *ExecutionResourceGeneration) ReserveOptionalMemory(size, headroom uint64) (*OptionalMemoryReservation, error) {
 	if g == nil || g.budget == nil || size == 0 || headroom > math.MaxUint64-size {
 		return nil, ErrExecutionResourceInvalid
@@ -1475,6 +1477,9 @@ func (g *ExecutionResourceGeneration) ReserveOptionalMemory(size, headroom uint6
 	// MPool can retire backing credit before taking b.mu to return the
 	// charge. Compare the entire requirement against one observation.
 	free, measured, _ := b.physicalGrowthHeadroomLocked()
+	if !measured && b.memoryHeadroomProvider != nil {
+		return nil, nil
+	}
 	return g.reserveOptionalMemoryLocked(size, headroom, free, measured), nil
 }
 

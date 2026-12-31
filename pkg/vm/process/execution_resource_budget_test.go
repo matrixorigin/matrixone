@@ -363,6 +363,7 @@ func TestOptionalMemoryBackingRetirement(t *testing.T) {
 		require.NoError(t, err)
 	}()
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	buf, err := mp.AllocAccounted(retired, account, 1, 1)
 	require.NoError(t, err)
 	freeBuffer := sync.OnceFunc(func() { mp.Free(buf) })
@@ -375,6 +376,9 @@ func TestOptionalMemoryBackingRetirement(t *testing.T) {
 	// Recreate the two observations of the old decision. Retiring MPool
 	// backing needs no budget lock. Returning its charge does.
 	done := make(chan struct{})
+	// Join the free on every exit, before the deferred releases above.
+	var freeing sync.WaitGroup
+	defer freeing.Wait()
 	func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -382,10 +386,10 @@ func TestOptionalMemoryBackingRetirement(t *testing.T) {
 		require.True(t, measured)
 		require.Equal(t, initial-optionalPayload, before)
 		require.Greater(t, before, optionalRequired)
-		go func() {
+		freeing.Go(func() {
 			defer close(done)
 			freeBuffer()
-		}()
+		})
 		require.Eventually(t, func() bool {
 			return b.memoryHeadroomBacking.RetainedCapacity() == 0
 		}, 30*time.Second, time.Millisecond)
@@ -466,6 +470,42 @@ func TestOptionalMemoryHeadroom(t *testing.T) {
 			require.Zero(t, b.optionalHeadroom)
 		})
 	}
+}
+
+// A failed measurement is neither exhausted nor ample memory. Ordinary work
+// continues on the ledger. Optional work waits for a valid observation.
+func TestOptionalMemoryUnavailableMeasurement(t *testing.T) {
+	available, measured := uint64(math.MaxUint64), false
+	b := NewMemoryHeadroomBudgetForTesting(512<<20, 0, func() (uint64, bool) { return available, measured })
+	g, err := b.OpenGeneration(1)
+	require.NoError(t, err)
+	defer g.Close()
+	reserve := func(admit bool) {
+		t.Helper()
+		r, err := g.ReserveOptionalMemory(optionalPayload, optionalMargin)
+		defer r.Release()
+		require.NoError(t, err)
+		require.Equal(t, admit, r != nil)
+		if !admit {
+			require.Zero(t, g.Used())
+			require.Zero(t, b.optionalHeadroom)
+		}
+	}
+	reserve(false)
+	ordinary, err := g.ReserveTransientMemory(optionalPayload)
+	defer ordinary.Release()
+	require.NoError(t, err)
+	require.True(t, ordinary.Release())
+	measured, available = true, optionalRequired
+	reserve(true)
+	available--
+	reserve(false)
+	// Losing the measurement again must not reuse the last valid sample.
+	available = math.MaxUint64
+	reserve(true)
+	measured = false
+	reserve(false)
+	require.Zero(t, g.Used())
 }
 
 func TestOptionalMemoryOverflow(t *testing.T) {
