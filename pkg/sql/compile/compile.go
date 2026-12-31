@@ -8942,6 +8942,14 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
+		// Recursive CTEs use AP scopes, rebuilt for each EXECUTE. Never
+		// bake the session limit into a reusable TP pipeline. The caller
+		// still compiles the aggregate projection over the sink scan.
+		if ns[node.Children[0]].NodeType == plan.Node_SINK_SCAN && !c.isPrepare &&
+			!c.IsTpQuery() && c.scopesRunOnCoordinator(ss) &&
+			mergecte.FirstVisitEnabled(c.proc, plan2.RecursiveMinimumBound(c.anal.qry, node)) {
+			return ss
+		}
 		c.applyHavingInScan(node, ns[node.Children[0]], ss[0], nil)
 		op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], true, 0, c.proc)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)

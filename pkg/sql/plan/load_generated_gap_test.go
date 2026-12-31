@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -83,4 +84,215 @@ func TestImplicitLoadScanSkipsGeneratedColumns(t *testing.T) {
 			require.Equal(t, tc.writable, slots)
 		})
 	}
+}
+
+// Issue #33035: Instant ADD appends new visible columns after hidden key or
+// cluster columns (__mo_fake_pk_col, __mo_cpkey_col, __mo_cluster_by). Without
+// a column list, LOAD DATA must exclude hidden columns from the scan table copy
+// so scan column indices, TbColToDataCol field slots, and downstream ColExpr
+// positions all stay aligned across both bindLoad and legacy buildLoad.
+func TestImplicitLoadScanSkipsHiddenColumnsBeforeInstantAdded(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		create   string
+		added    []string
+		writable []string
+	}{
+		{
+			name:     "fake_pk_one_and_two_added",
+			create:   "create table load_evol(a int)",
+			added:    []string{"b", "c"},
+			writable: []string{"a", "b", "c"},
+		},
+		{
+			name:     "composite_pk_two_added",
+			create:   "create table load_evol(a int, b int, primary key (a, b))",
+			added:    []string{"c", "d"},
+			writable: []string{"a", "b", "c", "d"},
+		},
+		{
+			name:     "composite_cluster_by_two_added",
+			create:   "create table load_evol(a int, b int) cluster by (a, b)",
+			added:    []string{"c", "d"},
+			writable: []string{"a", "b", "c", "d"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestCompiler(t, true)
+			ddl := mustPlanWithContext(t, t.Context(), ctx, tc.create)
+			table := ddl.GetDdl().GetCreateTable().TableDef
+			table.TblId = 990335
+			// Simulate Instant ADD inserting new visible columns right before __mo_rowid
+			// (i.e. after __mo_fake_pk_col / __mo_cpkey_col / __mo_cluster_by).
+			insertPos := len(table.Cols)
+			for i, col := range table.Cols {
+				if col.Name == "__mo_rowid" {
+					insertPos = i
+					break
+				}
+			}
+			for _, name := range tc.added {
+				newCol := &planpb.ColDef{
+					Name:       name,
+					OriginName: name,
+					Typ:        planpb.Type{Id: int32(types.T_int32), Width: 32},
+					Default:    &planpb.Default{NullAbility: true},
+				}
+				table.Cols = append(table.Cols[:insertPos], append([]*planpb.ColDef{newCol}, table.Cols[insertPos:]...)...)
+				insertPos++
+			}
+			table.Name2ColIndex = make(map[string]int32, len(table.Cols))
+			for i, col := range table.Cols {
+				table.Name2ColIndex[col.Name] = int32(i)
+			}
+			ctx.tables["load_evol"] = table
+			ctx.objects["load_evol"] = &planpb.ObjectRef{Obj: int64(table.TblId), SchemaName: "tpch", ObjName: "load_evol"}
+
+			// Verify bindLoad (modern path)
+			load := mustParseStmt(t, t.Context(),
+				"load data inline format='csv', data='1,2,3,4\n' into table load_evol fields terminated by ','")
+			defer load.Free()
+			builder := NewQueryBuilder(planpb.Query_INSERT, ctx, false, true)
+			bindCtx := NewBindContext(builder, nil)
+			_, insertColToExpr, err := builder.bindExternalScan(load.(*tree.Load), bindCtx, NewDMLContext(), false)
+			require.NoError(t, err)
+
+			var scan *planpb.Node
+			for _, node := range builder.qry.Nodes {
+				if node.NodeType == planpb.Node_EXTERNAL_SCAN {
+					scan = node
+				}
+			}
+			require.NotNil(t, scan)
+			require.Len(t, scan.TableDef.Cols, len(tc.writable))
+			for i, wantName := range tc.writable {
+				col := scan.TableDef.Cols[i]
+				require.False(t, col.Hidden, "hidden column %s must be excluded from LOAD scan", col.Name)
+				require.Equal(t, wantName, col.Name)
+				require.Equal(t, int32(types.T_int32), col.Typ.Id)
+				require.Equal(t, int32(i), scan.ExternScan.TbColToDataCol[wantName])
+				expr := insertColToExpr[wantName]
+				require.NotNil(t, expr)
+				require.NotNil(t, expr.GetCol())
+				require.Equal(t, int32(i), expr.GetCol().ColPos, "column %s ColPos must match scan table index", wantName)
+				require.Equal(t, int32(types.T_int32), expr.Typ.Id)
+			}
+
+			// Verify legacy getNormalExternalProject matches the same contract.
+			load2 := mustParseStmt(t, t.Context(),
+				"load data inline format='csv', data='1,2,3,4\n' into table load_evol fields terminated by ','")
+			defer load2.Free()
+			extProj, colToIdx, tbColToDataCol, scanDef, err := getNormalExternalProject(load2.(*tree.Load), ctx, table, "load_evol")
+			require.NoError(t, err)
+			require.Len(t, scanDef.Cols, len(tc.writable))
+			require.Len(t, extProj, len(tc.writable))
+			for i, wantName := range tc.writable {
+				require.Equal(t, wantName, scanDef.Cols[i].Name)
+				require.Equal(t, int32(i), colToIdx[wantName])
+				require.Equal(t, int32(i), tbColToDataCol[wantName])
+				require.Equal(t, int32(i), extProj[i].GetCol().ColPos)
+				require.Equal(t, int32(types.T_int32), extProj[i].Typ.Id)
+			}
+		})
+	}
+}
+
+func TestLegacyBuildLoadRejectsGeneratedColumnsOnSelfFKFallback(t *testing.T) {
+	t.Run("visible_stored_generated", func(t *testing.T) {
+		ctx := newTestCompiler(t, true)
+		ddl := mustPlanWithContext(t, t.Context(), ctx,
+			"create table self_fk_gen (id int unique, parent_id int, g int as (id + 1) stored)")
+		table := ddl.GetDdl().GetCreateTable().TableDef
+		table.TblId = 990336
+		table.Fkeys = []*planpb.ForeignKeyDef{{
+			Name:        "fk_self",
+			Cols:        []uint64{table.Cols[1].ColId},
+			ForeignTbl:  0, // self-referencing FK forces legacy buildLoad fallback
+			ForeignCols: []uint64{table.Cols[0].ColId},
+		}}
+		// Simulate Instant ADD appending a visible column after hidden __mo_fake_pk_col.
+		insertPos := len(table.Cols)
+		for i, col := range table.Cols {
+			if col.Name == "__mo_rowid" {
+				insertPos = i
+				break
+			}
+		}
+		added := &planpb.ColDef{
+			Name:       "extra",
+			OriginName: "extra",
+			Typ:        planpb.Type{Id: int32(types.T_int32), Width: 32},
+			Default:    &planpb.Default{NullAbility: true},
+		}
+		table.Cols = append(table.Cols[:insertPos], append([]*planpb.ColDef{added}, table.Cols[insertPos:]...)...)
+		table.Name2ColIndex = make(map[string]int32, len(table.Cols))
+		for i, col := range table.Cols {
+			table.Name2ColIndex[col.Name] = int32(i)
+		}
+		ctx.tables["self_fk_gen"] = table
+		ctx.objects["self_fk_gen"] = &planpb.ObjectRef{Obj: int64(table.TblId), SchemaName: "tpch", ObjName: "self_fk_gen"}
+
+		load := mustParseStmt(t, t.Context(),
+			"load data inline format='csv', data='1,1,999,2\n' into table self_fk_gen fields terminated by ','")
+		defer load.Free()
+		_, err := bindAndOptimizeLoadQuery(ctx, load.(*tree.Load), false, true)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err.Error())
+		require.ErrorContains(t, err, "legacy LOAD planner does not support generated columns")
+	})
+
+	t.Run("hidden_functional_index_generated", func(t *testing.T) {
+		ctx := issue32437Context(t)
+		ddl, err := issue32437Build(t, ctx,
+			"create table self_fk_fi (id int unique, parent_id int, name varchar(32), index idx_lower ((lower(name))))")
+		require.NoError(t, err)
+		table := ddl.GetDdl().GetCreateTable().TableDef
+		table.TblId = 990337
+		table.Fkeys = []*planpb.ForeignKeyDef{{
+			Name:        "fk_self",
+			Cols:        []uint64{table.Cols[1].ColId},
+			ForeignTbl:  0, // self-referencing FK forces legacy buildLoad fallback
+			ForeignCols: []uint64{table.Cols[0].ColId},
+		}}
+		// Confirm the table carries a hidden functional-index generated column
+		// (stripped by getDmlTableInfo before buildLoad sees tableDefs[0].Cols).
+		hasHiddenGenerated := false
+		for _, col := range table.Cols {
+			if col.Hidden && col.GeneratedCol != nil {
+				hasHiddenGenerated = true
+				break
+			}
+		}
+		require.True(t, hasHiddenGenerated, "expected hidden functional-index generated column")
+
+		// Simulate Instant ADD appending a visible column after hidden columns.
+		insertPos := len(table.Cols)
+		for i, col := range table.Cols {
+			if col.Name == "__mo_rowid" {
+				insertPos = i
+				break
+			}
+		}
+		added := &planpb.ColDef{
+			Name:       "extra",
+			OriginName: "extra",
+			Typ:        planpb.Type{Id: int32(types.T_int32), Width: 32},
+			Default:    &planpb.Default{NullAbility: true},
+		}
+		table.Cols = append(table.Cols[:insertPos], append([]*planpb.ColDef{added}, table.Cols[insertPos:]...)...)
+		table.Name2ColIndex = make(map[string]int32, len(table.Cols))
+		for i, col := range table.Cols {
+			table.Name2ColIndex[col.Name] = int32(i)
+		}
+		ctx.tables["self_fk_fi"] = table
+		ctx.objects["self_fk_fi"] = &planpb.ObjectRef{Obj: int64(table.TblId), SchemaName: "tpch", ObjName: "self_fk_fi"}
+
+		load := mustParseStmt(t, t.Context(),
+			"load data inline format='csv', data='1,1,Alice,2\n' into table self_fk_fi fields terminated by ','")
+		defer load.Free()
+		_, err = bindAndOptimizeLoadQuery(ctx, load.(*tree.Load), false, true)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err.Error())
+		require.ErrorContains(t, err, "legacy LOAD planner does not support generated columns")
+	})
 }
