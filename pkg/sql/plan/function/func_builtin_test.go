@@ -20,9 +20,12 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -37,6 +40,7 @@ import (
 
 func Test_BuiltIn_CurrentSessionInfo(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	proc.Ctx = defines.AttachAccountId(proc.Ctx, 246)
 	proc.Ctx = defines.AttachRoleId(proc.Ctx, 147)
 	proc.Ctx = defines.AttachUserId(proc.Ctx, 135)
@@ -47,100 +51,24 @@ func Test_BuiltIn_CurrentSessionInfo(t *testing.T) {
 		Role:    "test_role3",
 	}
 
-	{
-		tc := tcTemp{
-			info:   "select current_user_id()",
-			inputs: []FunctionTestInput{},
-			expect: NewFunctionTestResult(
-				types.T_uint32.ToType(), false,
-				[]uint32{135}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInCurrentUserID)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInCurrentUserID, wantColumn(types.T_uint32, []uint32{135}))
 
-	{
-		tc := tcTemp{
-			info:   "select current_user_name()",
-			inputs: []FunctionTestInput{},
-			expect: NewFunctionTestResult(
-				types.T_varchar.ToType(), false,
-				[]string{"test_user1"}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInCurrentUserName)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInCurrentUserName, wantColumn(types.T_varchar, []string{"test_user1"}))
 
-	{
-		tc := tcTemp{
-			info:   "select current_account_id()",
-			inputs: []FunctionTestInput{},
-			expect: NewFunctionTestResult(
-				types.T_uint32.ToType(), false,
-				[]uint32{246}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInCurrentAccountID)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInCurrentAccountID, wantColumn(types.T_uint32, []uint32{246}))
 
-	{
-		tc := tcTemp{
-			info:   "select current_account_name()",
-			inputs: []FunctionTestInput{},
-			expect: NewFunctionTestResult(
-				types.T_varchar.ToType(), false,
-				[]string{"test_account2"}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInCurrentAccountName)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInCurrentAccountName, wantColumn(types.T_varchar, []string{"test_account2"}))
 
-	{
-		tc := tcTemp{
-			info:   "select current_role_id()",
-			inputs: []FunctionTestInput{},
-			expect: NewFunctionTestResult(
-				types.T_uint32.ToType(), false,
-				[]uint32{147}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInCurrentRoleID)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInCurrentRoleID, wantColumn(types.T_uint32, []uint32{147}))
 
-	{
-		tc := tcTemp{
-			info:   "select current_role_name()",
-			inputs: []FunctionTestInput{},
-			expect: NewFunctionTestResult(
-				types.T_varchar.ToType(), false,
-				[]string{"test_role3"}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInCurrentRoleName)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInCurrentRoleName, wantColumn(types.T_varchar, []string{"test_role3"}))
 
-	{
-		tc := tcTemp{
-			info:   "select current_role()",
-			inputs: []FunctionTestInput{},
-			expect: NewFunctionTestResult(
-				types.T_varchar.ToType(), false,
-				[]string{"test_role3"}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInCurrentRole)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInCurrentRole, wantColumn(types.T_varchar, []string{"test_role3"}))
 }
 
 func TestBuiltInInternalCharSizeUsesEncodedWidth(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	typesToEncode := []types.Type{
 		types.New(types.T_char, 8, 0),
 		types.New(types.T_varchar, 128, 0),
@@ -157,25 +85,14 @@ func TestBuiltInInternalCharSizeUsesEncodedWidth(t *testing.T) {
 		encoded[i] = string(data)
 	}
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), encoded, nil),
-		},
-		NewFunctionTestResult(
-			types.T_int64.ToType(),
-			false,
-			[]int64{32, 512, 0, 8, 128, 0, 0},
-			[]bool{false, false, false, false, false, false, true},
-		),
-		builtInInternalCharSize,
-	)
-	ok, info := tc.Run()
-	require.True(t, ok, info)
+	requireFunction(t, proc, builtInInternalCharSize,
+		wantColumn(types.T_int64, []int64{32, 512, 0, 8, 128, 0, 0}, 6),
+		NewFunctionTestInput(types.T_varchar.ToType(), encoded, nil))
 }
 
 func TestBuiltInNameConst(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	for _, tc := range []struct {
 		name   string
@@ -185,32 +102,30 @@ func TestBuiltInNameConst(t *testing.T) {
 		{
 			name: "int values",
 			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"col_a", "col_a", "col_a"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 2, 3}, nil),
+				constColumn(types.T_varchar, []string{"col_a", "col_a", "col_a"}),
+				int64Col(1, 2, 3),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 2, 3}, nil),
+			expect: wantColumn(types.T_int64, []int64{1, 2, 3}),
 		},
 		{
 			name: "string values with null",
 			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"col_b", "col_b", "col_b"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "", "c"}, []bool{false, true, false}),
+				constColumn(types.T_varchar, []string{"col_b", "col_b", "col_b"}),
+				inputColumn(types.T_varchar, []string{"a", "", "c"}, 1),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"a", "", "c"}, []bool{false, true, false}),
+			expect: wantColumn(types.T_varchar, []string{"a", "", "c"}, 1),
 		},
 		{
 			name: "const value repeats",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"col_c", "col_c", "col_c"}, nil),
-				NewFunctionTestConstInput(types.T_int32.ToType(), []int32{7}, nil),
+				varcharCol("col_c", "col_c", "col_c"),
+				constColumn(types.T_int32, []int32{7}),
 			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false, []int32{7, 7, 7}, nil),
+			expect: wantColumn(types.T_int32, []int32{7, 7, 7}),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcase := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInNameConst)
-			succeed, info := tcase.Run()
-			require.True(t, succeed, info)
+			requireFunction(t, proc, builtInNameConst, tc.expect, tc.inputs...)
 		})
 	}
 
@@ -226,251 +141,109 @@ func TestBuiltInNameConst(t *testing.T) {
 }
 
 func Test_BuiltIn_Rpad(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	{
-		tc := tcTemp{
-			info: "test rpad('hello', num, '#') with num = 0, 1, 10",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello", "hello", "hello"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0, 1, 10}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"#", "#", "#"}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"", "h", "hello#####"}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInRpad)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test rpad('hello', num, '#@&') with num = 15",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{15}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"#@&"}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"hello#@&#@&#@&#"}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInRpad)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test rpad('hello', num, '#@&') with num = 15, -1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello", "hello"}, []bool{false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{15, -1}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"#@&", "#@&"}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"hello#@&#@&#@&#", ""}, []bool{false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInRpad)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test rpad('你好', num, '再见') with num = 10",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"你好"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"再见"}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"你好再见再见再见再见"}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInRpad)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, builtInRpad, []functionCase{
+		newFunctionCase("test rpad('hello', num, '#') with num = 0, 1, 10",
+			wantColumn(types.T_varchar, []string{"", "h", "hello#####"}),
+			varcharCol("hello", "hello", "hello"),
+			int64Col(0, 1, 10),
+			varcharCol("#", "#", "#")),
+		newFunctionCase("test rpad('hello', num, '#@&') with num = 15",
+			wantColumn(types.T_varchar, []string{"hello#@&#@&#@&#"}),
+			varcharCol("hello"),
+			int64Col(15),
+			varcharCol("#@&")),
+		newFunctionCase("test rpad('hello', num, '#@&') with num = 15, -1",
+			wantColumn(types.T_varchar, []string{"hello#@&#@&#@&#", ""}, 1),
+			varcharCol("hello", "hello"),
+			int64Col(15, -1),
+			varcharCol("#@&", "#@&")),
+		newFunctionCase("test rpad('你好', num, '再见') with num = 10",
+			wantColumn(types.T_varchar, []string{"你好再见再见再见再见"}),
+			varcharCol("你好"),
+			int64Col(10),
+			varcharCol("再见")),
+	})
 }
 
 func Test_BuiltIn_Lpad(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	{
-		tc := tcTemp{
-			info: "test lpad('hello', num, '#') with num = 1, 10 \n" +
-				"test lpad('hello', num, '#@&') with num = 15",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello", "hello", "hello"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1, 10, 15}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"#", "#", "#@&"}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"h", "#####hello", "#@&#@&#@&#hello"}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLpad)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test lpad('12345678', num, 'abcdefgh') with num = 10",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"12345678"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefgh"}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"ab12345678"}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLpad)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test lpad('你好', num, '再见') with num = 10",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"你好"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"再见"}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"再见再见再见再见你好"}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLpad)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, builtInLpad, []functionCase{
+		newFunctionCase("test lpad('hello', num, '#') with num = 1, 10 \n"+
+			"test lpad('hello', num, '#@&') with num = 15",
+			wantColumn(types.T_varchar, []string{"h", "#####hello", "#@&#@&#@&#hello"}),
+			varcharCol("hello", "hello", "hello"),
+			int64Col(1, 10, 15),
+			varcharCol("#", "#", "#@&")),
+		newFunctionCase("test lpad('12345678', num, 'abcdefgh') with num = 10",
+			wantColumn(types.T_varchar, []string{"ab12345678"}),
+			varcharCol("12345678"),
+			int64Col(10),
+			varcharCol("abcdefgh")),
+		newFunctionCase("test lpad('你好', num, '再见') with num = 10",
+			wantColumn(types.T_varchar, []string{"再见再见再见再见你好"}),
+			varcharCol("你好"),
+			int64Col(10),
+			varcharCol("再见")),
+	})
 }
 
 func Test_BuiltIn_Interval(t *testing.T) {
-	testCases := []tcTemp{
-		{
-			info: "mysql example with middle match",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{23}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{15}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{17}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{30}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{44}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{200}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{3}, []bool{false}),
-		},
-		{
-			info: "mysql example with equality",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{100}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1000}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2}, []bool{false}),
-		},
-		{
-			info: "mysql example with first threshold",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{22}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{23}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{30}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{44}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{200}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{false}),
-		},
-		{
-			info: "null search value returns -1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-1}, []bool{false}),
-		},
-		{
-			info: "vectorized rows",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 5, 10, 11, 100}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1, 1, 1, 1}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{10, 10, 10, 10, 10}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{100, 100, 100, 100, 100}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 1, 2, 2, 3}, []bool{false, false, false, false, false}),
-		},
-		{
-			info: "float search value compares without integer rounding",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{2.9}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{3}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{4}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2}, []bool{false}),
-		},
-		{
-			info: "string decimal values compare in numeric context",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"10.9"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"1"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"10"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"100"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2}, []bool{false}),
-		},
-		{
-			info: "decimal search value compares exactly against integer thresholds",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal128.ToTypeWithScale(1), []types.Decimal128{mustDecimal128(t, "2.9", 38, 1)}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{3}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{4}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2}, []bool{false}),
-		},
-		{
-			info: "null thresholds are skipped",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{10}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{100}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2}, []bool{false}),
-		},
-	}
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInInterval)
-		ok, info := tcc.Run()
-		require.True(t, ok, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	runFunctionCases(t, builtInInterval, []functionCase{
+		newFunctionCase("mysql example with middle match", wantColumn(types.T_int64, []int64{3}),
+			int64Col(23),
+			int64Col(1),
+			int64Col(15),
+			int64Col(17),
+			int64Col(30),
+			int64Col(44),
+			int64Col(200)),
+		newFunctionCase("mysql example with equality", wantColumn(types.T_int64, []int64{2}),
+			int64Col(10),
+			int64Col(1),
+			int64Col(10),
+			int64Col(100),
+			int64Col(1000)),
+		newFunctionCase("mysql example with first threshold",
+			wantColumn(types.T_int64, []int64{0}),
+			int64Col(22),
+			int64Col(23),
+			int64Col(30),
+			int64Col(44),
+			int64Col(200)),
+		newFunctionCase("null search value returns -1", wantColumn(types.T_int64, []int64{-1}),
+			inputColumn(types.T_int64, []int64{0}, 0),
+			int64Col(1),
+			int64Col(10)),
+		newFunctionCase("vectorized rows", wantColumn(types.T_int64, []int64{0, 1, 2, 2, 3}),
+			int64Col(0, 5, 10, 11, 100),
+			int64Col(1, 1, 1, 1, 1),
+			int64Col(10, 10, 10, 10, 10),
+			int64Col(100, 100, 100, 100, 100)),
+		newFunctionCase("float search value compares without integer rounding",
+			wantColumn(types.T_int64, []int64{2}),
+			inputColumn(types.T_float64, []float64{2.9}),
+			int64Col(1),
+			int64Col(2),
+			int64Col(3),
+			int64Col(4)),
+		newFunctionCase("string decimal values compare in numeric context",
+			wantColumn(types.T_int64, []int64{2}),
+			varcharCol("10.9"),
+			varcharCol("1"),
+			varcharCol("10"),
+			varcharCol("100")),
+		newFunctionCase("decimal search value compares exactly against integer thresholds",
+			wantColumn(types.T_int64, []int64{2}),
+			NewFunctionTestInput(types.T_decimal128.ToTypeWithScale(1), []types.Decimal128{mustDecimal128(t, "2.9", 38, 1)}, nil),
+			int64Col(1),
+			int64Col(2),
+			int64Col(3),
+			int64Col(4)),
+		newFunctionCase("null thresholds are skipped", wantColumn(types.T_int64, []int64{2}),
+			int64Col(10),
+			int64Col(1),
+			inputColumn(types.T_int64, []int64{0}, 0),
+			int64Col(100)),
+	})
 }
 
 func mustDecimal128(t *testing.T, v string, width, scale int32) types.Decimal128 {
@@ -747,67 +520,31 @@ func Test_MakeIntervalParamAny(t *testing.T) {
 
 func TestBuiltInConvertUsingUTF8InvalidBytes(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := tcTemp{
-		info: "convert using utf8mb4 returns null for invalid utf8 bytes",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"AZ", string([]byte{0xff}), ""},
-				[]bool{false, false, true}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"utf8mb4", "utf8mb4", "utf8mb4"},
-				[]bool{false, false, false}),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-			[]string{"AZ", "", ""},
-			[]bool{false, true, true}),
-	}
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInConvertUsingCharset)
-	s, info := fcTC.Run()
-	require.True(t, s, info)
+	defer proc.Free()
+	requireFunction(t, proc, builtInConvertUsingCharset,
+		wantColumn(types.T_varchar, []string{"AZ", "", ""}, 1, 2),
+		inputColumn(types.T_varchar, []string{"AZ", string([]byte{0xff}), ""}, 2),
+		varcharCol("utf8mb4", "utf8mb4", "utf8mb4"))
 }
 
 func TestBuiltInConvertUsingCharsetBranches(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	invalidUTF8 := string([]byte{0xff})
 
-	tc := tcTemp{
-		info: "convert using charset validates only utf8 charset names",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{invalidUTF8, invalidUTF8, "AZ", "你好", "charset null"},
-				[]bool{false, false, false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"utf8", "latin1", "UTF8MB4", "utf8", ""},
-				[]bool{false, false, false, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-			[]string{"", invalidUTF8, "AZ", "你好", ""},
-			[]bool{true, false, false, false, true}),
-	}
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInConvertUsingCharset)
-	s, info := fcTC.Run()
-	require.True(t, s, info)
+	requireFunction(t, proc, builtInConvertUsingCharset,
+		wantColumn(types.T_varchar, []string{"", invalidUTF8, "AZ", "你好", ""}, 0, 4),
+		varcharCol(invalidUTF8, invalidUTF8, "AZ", "你好", "charset null"),
+		inputColumn(types.T_varchar, []string{"utf8", "latin1", "UTF8MB4", "utf8", ""}, 4))
 }
 
 func TestBuiltInConvertUsingCharsetConstArgs(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := tcTemp{
-		info: "convert using charset handles const value and charset arguments",
-		inputs: []FunctionTestInput{
-			NewFunctionTestConstInput(types.T_varchar.ToType(),
-				[]string{"AZ"},
-				[]bool{false}),
-			NewFunctionTestConstInput(types.T_varchar.ToType(),
-				[]string{"utf8mb4"},
-				[]bool{false}),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-			[]string{"AZ"},
-			[]bool{false}),
-	}
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInConvertUsingCharset)
-	s, info := fcTC.Run()
-	require.True(t, s, info)
+	defer proc.Free()
+	requireFunction(t, proc, builtInConvertUsingCharset,
+		wantColumn(types.T_varchar, []string{"AZ"}),
+		constColumn(types.T_varchar, []string{"AZ"}),
+		constColumn(types.T_varchar, []string{"utf8mb4"}))
 }
 
 func TestBuiltInConvertUsingCharsetSelectList(t *testing.T) {
@@ -815,12 +552,8 @@ func TestBuiltInConvertUsingCharsetSelectList(t *testing.T) {
 	invalidUTF8 := string([]byte{0xff})
 	fcTC := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"ok", invalidUTF8, invalidUTF8},
-				[]bool{false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"utf8mb4", "utf8mb4", "utf8mb4"},
-				[]bool{false, false, false}),
+			varcharCol("ok", invalidUTF8, invalidUTF8),
+			varcharCol("utf8mb4", "utf8mb4", "utf8mb4"),
 		},
 		NewFunctionTestResult(types.T_varchar.ToType(), false, nil, nil),
 		builtInConvertUsingCharset)
@@ -845,12 +578,8 @@ func TestBuiltInConvertUsingCharsetIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	fcTC := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"a", "b", "c"},
-				[]bool{false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"utf8mb4", "utf8mb4", "utf8mb4"},
-				[]bool{false, false, false}),
+			varcharCol("a", "b", "c"),
+			varcharCol("utf8mb4", "utf8mb4", "utf8mb4"),
 		},
 		NewFunctionTestResult(types.T_varchar.ToType(), false, nil, nil),
 		builtInConvertUsingCharset)
@@ -955,23 +684,19 @@ func TestBuiltInMoShowVisibleBinDefaultNulls(t *testing.T) {
 			inputNulls = append(inputNulls, false, true)
 			wanted = append(wanted, "", "")
 			wantedNulls = append(wantedNulls, true, true)
-			testCase := NewFunctionTestCase(proc, []FunctionTestInput{
+			requireFunction(t, proc, builtInMoShowVisibleBin,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, wanted, wantedNulls),
 				NewFunctionTestInput(types.T_varchar.ToType(), encoded, inputNulls),
-				NewFunctionTestConstInput(types.T_uint8.ToType(), []uint8{mode.id}, nil),
-			}, NewFunctionTestResult(types.T_varchar.ToType(), false, wanted, wantedNulls), builtInMoShowVisibleBin)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
+				constColumn(types.T_uint8, []uint8{mode.id}))
 		})
 	}
 
 	t.Run("malformed_default", func(t *testing.T) {
 		proc := testutil.NewProcess(t)
-		testCase := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{string([]byte{0xff})}, nil),
-			NewFunctionTestConstInput(types.T_uint8.ToType(), []uint8{defaultExpr}, nil),
-		}, NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, nil), builtInMoShowVisibleBin)
-		ok, info := testCase.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, builtInMoShowVisibleBin,
+			NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, nil),
+			varcharCol(string([]byte{0xff})),
+			constColumn(types.T_uint8, []uint8{defaultExpr}))
 	})
 }
 
@@ -980,38 +705,26 @@ func Test_BuiltIn_MoShowVisibleBinGeometry(t *testing.T) {
 	typeBytes, err := types.Encode(&types.Type{Oid: types.T_geometry})
 	require.NoError(t, err)
 
-	tc := tcTemp{
-		info: "show visible bin geometry",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{string(typeBytes)}, nil),
-			NewFunctionTestInput(types.T_uint8.ToType(), []uint8{typNormal}, nil),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"GEOMETRY"}, nil),
-	}
+	tc := newFunctionCase("show visible bin geometry",
+		wantColumn(types.T_varchar, []string{"GEOMETRY"}),
+		varcharCol(string(typeBytes)),
+		inputColumn(types.T_uint8, []uint8{typNormal}))
 	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInMoShowVisibleBin)
 	succeed, info := tcc.Run()
 	require.True(t, succeed, tc.info, info)
 
-	tc = tcTemp{
-		info: "show visible bin geometry with subtype metadata",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{string(typeBytes)}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"POINT"}, nil),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"POINT"}, nil),
-	}
+	tc = newFunctionCase("show visible bin geometry with subtype metadata",
+		wantColumn(types.T_varchar, []string{"POINT"}),
+		varcharCol(string(typeBytes)),
+		varcharCol("POINT"))
 	tcc = NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInMoShowVisibleBinEnum)
 	succeed, info = tcc.Run()
 	require.True(t, succeed, tc.info, info)
 
-	tc = tcTemp{
-		info: "show visible bin geometry with srid metadata",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{string(typeBytes), string(typeBytes)}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"POINT;SRID=4326", "SRID=0"}, nil),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"POINT SRID 4326", "GEOMETRY SRID 0"}, nil),
-	}
+	tc = newFunctionCase("show visible bin geometry with srid metadata",
+		wantColumn(types.T_varchar, []string{"POINT SRID 4326", "GEOMETRY SRID 0"}),
+		varcharCol(string(typeBytes), string(typeBytes)),
+		varcharCol("POINT;SRID=4326", "SRID=0"))
 	tcc = NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInMoShowVisibleBinEnum)
 	succeed, info = tcc.Run()
 	require.True(t, succeed, tc.info, info)
@@ -1019,20 +732,14 @@ func Test_BuiltIn_MoShowVisibleBinGeometry(t *testing.T) {
 
 func Test_BuiltIn_MoShowVisibleBinArrayMetadata(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	typeBytes, err := types.Encode(&types.Type{Oid: types.T_json})
 	require.NoError(t, err)
 
-	tc := tcTemp{
-		info: "show visible bin array metadata",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{string(typeBytes)}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"array(varchar(20))"}, nil),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"array(varchar(20))"}, nil),
-	}
-	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInMoShowVisibleBinEnum)
-	succeed, info := tcc.Run()
-	require.True(t, succeed, tc.info, info)
+	requireFunction(t, proc, builtInMoShowVisibleBinEnum,
+		wantColumn(types.T_varchar, []string{"array(varchar(20))"}),
+		varcharCol(string(typeBytes)),
+		varcharCol("array(varchar(20))"))
 }
 
 func Test_BuiltIn_MoShowVisibleBinEnumAndSetPayload(t *testing.T) {
@@ -1078,9 +785,9 @@ func Test_BuiltIn_MoShowVisibleBinEnumAndSetPayload(t *testing.T) {
 						want = typ.name + "('UP','Down word','O''Brien','Back\\slash','Back\\''quote')"
 					}
 					tc := NewFunctionTestCase(proc, []FunctionTestInput{
-						NewFunctionTestInput(types.T_varchar.ToType(), []string{string(encoded)}, nil),
-						NewFunctionTestInput(types.T_varchar.ToType(), []string{strings.Join(members, ",")}, nil),
-					}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{want}, nil), builtInMoShowVisibleBinEnum)
+						varcharCol(string(encoded)),
+						varcharCol(strings.Join(members, ",")),
+					}, wantColumn(types.T_varchar, []string{want}), builtInMoShowVisibleBinEnum)
 					t.Cleanup(tc.Free)
 					succeed, info := tc.Run()
 					require.True(t, succeed, info)
@@ -1098,20 +805,14 @@ func Test_BuiltIn_MoShowVisibleBinEnumAndSetPayload(t *testing.T) {
 
 func Test_BuiltIn_MoShowVisibleBinGeometryWithLen(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	typeBytes, err := types.Encode(&types.Type{Oid: types.T_geometry})
 	require.NoError(t, err)
 
-	tc := tcTemp{
-		info: "show visible bin geometry with len uses geometry without synthetic width",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{string(typeBytes)}, nil),
-			NewFunctionTestInput(types.T_uint8.ToType(), []uint8{typWithLen}, nil),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"GEOMETRY"}, nil),
-	}
-	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInMoShowVisibleBin)
-	succeed, info := tcc.Run()
-	require.True(t, succeed, tc.info, info)
+	requireFunction(t, proc, builtInMoShowVisibleBin,
+		wantColumn(types.T_varchar, []string{"GEOMETRY"}),
+		varcharCol(string(typeBytes)),
+		inputColumn(types.T_uint8, []uint8{typWithLen}))
 }
 
 func Test_BuiltIn_MoShowVisibleBinIntegerMetadata(t *testing.T) {
@@ -1157,14 +858,10 @@ func Test_BuiltIn_MoShowVisibleBinIntegerMetadata(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			typeBytes, err := types.Encode(&tc.typ)
 			require.NoError(t, err)
-			input := tcTemp{
-				info: "show visible bin metadata",
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{string(typeBytes)}, nil),
-					NewFunctionTestInput(types.T_uint8.ToType(), []uint8{typWithLen}, nil),
-				},
-				expect: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil),
-			}
+			input := newFunctionCase("show visible bin metadata",
+				wantColumn(types.T_varchar, []string{tc.want}),
+				varcharCol(string(typeBytes)),
+				inputColumn(types.T_uint8, []uint8{typWithLen}))
 			tcc := NewFunctionTestCase(proc, input.inputs, input.expect, builtInMoShowVisibleBin)
 			succeed, info := tcc.RunAndFree()
 			require.True(t, succeed, input.info, info)
@@ -1173,40 +870,16 @@ func Test_BuiltIn_MoShowVisibleBinIntegerMetadata(t *testing.T) {
 }
 
 func Test_BuiltIn_Repeat(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	{
-		tc := tcTemp{
-			info: "test repeat('ab', num) with num = -1, 0, 1, 3, null, 1000000000000",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(),
-					[]string{"ab"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-1, 0, 1, 3, 0, 1000000000000}, []bool{false, false, false, false, true, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"", "", "ab", "ababab", "", ""}, []bool{false, false, false, false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInRepeat)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test repeat(null, num) with num = -1, 0, 1, 3, null, 1000000000000",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"", "", "", "", "", ""}, []bool{true, true, true, true, true, true}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-1, 0, 1, 3, 0, 1000000000000}, []bool{false, false, false, false, true, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"", "", "", "", "", ""}, []bool{true, true, true, true, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInRepeat)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, builtInRepeat, []functionCase{
+		newFunctionCase("test repeat('ab', num) with num = -1, 0, 1, 3, null, 1000000000000",
+			wantColumn(types.T_varchar, []string{"", "", "ab", "ababab", "", ""}, 4, 5),
+			constColumn(types.T_varchar, []string{"ab"}),
+			inputColumn(types.T_int64, []int64{-1, 0, 1, 3, 0, 1000000000000}, 4)),
+		newFunctionCase("test repeat(null, num) with num = -1, 0, 1, 3, null, 1000000000000",
+			wantColumn(types.T_varchar, []string{"", "", "", "", "", ""}, 0, 1, 2, 3, 4, 5),
+			inputColumn(types.T_varchar, []string{"", "", "", "", "", ""}, 0, 1, 2, 3, 4, 5),
+			inputColumn(types.T_int64, []int64{-1, 0, 1, 3, 0, 1000000000000}, 4)),
+	})
 }
 
 func Test_BuiltIn_Serial(t *testing.T) {
@@ -1216,17 +889,12 @@ func Test_BuiltIn_Serial(t *testing.T) {
 		input1 := []bool{true, false}
 		input2 := []int8{10, 1}
 
-		tc := tcTemp{
-			info: "test serial(bool, int8)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bool.ToType(),
-					input1, nil),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					input2, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"serial(true, 10)", "serial(false, 1)"}, nil),
-		}
+		tc := newFunctionCase("test serial(bool, int8)",
+			wantColumn(types.T_varchar, []string{"serial(true, 10)", "serial(false, 1)"}),
+			NewFunctionTestInput(types.T_bool.ToType(),
+				input1, nil),
+			NewFunctionTestInput(types.T_int8.ToType(),
+				input2, nil))
 		opSerial := newOpSerial()
 		defer opSerial.Close()
 		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerial)
@@ -1263,17 +931,13 @@ func Test_BuiltIn_Serial(t *testing.T) {
 		}
 		input2 := []bool{true, false}
 
-		tc := tcTemp{
-			info: "test serial(uuid, bool)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uuid.ToType(),
-					input1, nil),
-				NewFunctionTestInput(types.T_bool.ToType(),
-					input2, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}, nil),
-		}
+		tc := newFunctionCase("test serial(uuid, bool)",
+			wantColumn(types.T_varchar,
+				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}),
+			NewFunctionTestInput(types.T_uuid.ToType(),
+				input1, nil),
+			NewFunctionTestInput(types.T_bool.ToType(),
+				input2, nil))
 		opSerial := newOpSerial()
 		defer opSerial.Close()
 		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerial)
@@ -1313,17 +977,13 @@ func Test_BuiltIn_Serial(t *testing.T) {
 		}
 		input2 := []bool{true, false}
 
-		tc := tcTemp{
-			info: "test serial(uuid, bool)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uuid.ToType(),
-					input1, []bool{false, true}),
-				NewFunctionTestInput(types.T_bool.ToType(),
-					input2, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}, nil),
-		}
+		tc := newFunctionCase("test serial(uuid, bool)",
+			wantColumn(types.T_varchar,
+				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}),
+			NewFunctionTestInput(types.T_uuid.ToType(),
+				input1, []bool{false, true}),
+			NewFunctionTestInput(types.T_bool.ToType(),
+				input2, nil))
 		opSerial := newOpSerial()
 		defer opSerial.Close()
 		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerial)
@@ -1362,15 +1022,11 @@ func Test_BuiltIn_SerialFull(t *testing.T) {
 		input2 := []int8{10, 1, 120, -1}
 		input2Nulls := []bool{false, true, false, true}
 
-		tc := tcTemp{
-			info: "test serial_full(input1, input2)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bool.ToType(), input1, input1Nulls),
-				NewFunctionTestInput(types.T_int8.ToType(), input2, input2Nulls),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"serial_full(null, 10)", "serial_full(false, null)", "serial_full(null, 120)", "serial_full(null, null)"}, nil),
-		}
+		tc := newFunctionCase("test serial_full(input1, input2)",
+			wantColumn(types.T_varchar,
+				[]string{"serial_full(null, 10)", "serial_full(false, null)", "serial_full(null, 120)", "serial_full(null, null)"}),
+			NewFunctionTestInput(types.T_bool.ToType(), input1, input1Nulls),
+			NewFunctionTestInput(types.T_int8.ToType(), input2, input2Nulls))
 		opSerial := newOpSerial()
 		defer opSerial.Close()
 		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerialFull)
@@ -1422,17 +1078,13 @@ func Test_BuiltIn_SerialFull(t *testing.T) {
 		}
 		input2 := []bool{true, false}
 
-		tc := tcTemp{
-			info: "test serial(uuid, bool)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uuid.ToType(),
-					input1, nil),
-				NewFunctionTestInput(types.T_bool.ToType(),
-					input2, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}, nil),
-		}
+		tc := newFunctionCase("test serial(uuid, bool)",
+			wantColumn(types.T_varchar,
+				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}),
+			NewFunctionTestInput(types.T_uuid.ToType(),
+				input1, nil),
+			NewFunctionTestInput(types.T_bool.ToType(),
+				input2, nil))
 		opSerial := newOpSerial()
 		defer opSerial.Close()
 		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerialFull)
@@ -1472,17 +1124,13 @@ func Test_BuiltIn_SerialFull(t *testing.T) {
 		}
 		input2 := []bool{true, false}
 
-		tc := tcTemp{
-			info: "test serial(uuid, bool)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uuid.ToType(),
-					input1, nil),
-				NewFunctionTestInput(types.T_bool.ToType(),
-					input2, []bool{false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}, nil),
-		}
+		tc := newFunctionCase("test serial(uuid, bool)",
+			wantColumn(types.T_varchar,
+				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}),
+			NewFunctionTestInput(types.T_uuid.ToType(),
+				input1, nil),
+			NewFunctionTestInput(types.T_bool.ToType(),
+				input2, []bool{false, true}))
 		opSerial := newOpSerial()
 		defer opSerial.Close()
 		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerialFull)
@@ -1519,15 +1167,10 @@ func Test_BuiltIn_SerialFullGeometry(t *testing.T) {
 	input1 := []string{"POINT(1 2)", "POINT(1 2)"}
 	input2 := []int64{1, 2}
 
-	tc := tcTemp{
-		info: "test serial_full(geometry, int64)",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_geometry.ToType(), input1, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), input2, nil),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-			[]string{"serial_full('POINT(1 2)', 1)", "serial_full('POINT(1 2)', 2)"}, nil),
-	}
+	tc := newFunctionCase("test serial_full(geometry, int64)",
+		wantColumn(types.T_varchar, []string{"serial_full('POINT(1 2)', 1)", "serial_full('POINT(1 2)', 2)"}),
+		NewFunctionTestInput(types.T_geometry.ToType(), input1, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), input2, nil))
 	opSerial := newOpSerial()
 	defer opSerial.Close()
 	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerialFull)
@@ -1553,52 +1196,29 @@ func Test_BuiltIn_SerialFullGeometry(t *testing.T) {
 	}
 }
 
-func initSerialExtractTestCase() []tcTemp {
+func initSerialExtractTestCase() []functionCase {
 	ps := types.NewPacker()
 	defer ps.Close()
 	ps.EncodeInt8(10)
 	ps.EncodeStringType([]byte("adam"))
 
-	return []tcTemp{
-		{
-			info: "test serial_extract( serial(10,'adam'), 0 as Int8)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{convertByteSliceToString(ps.Bytes())}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0}, nil),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{0}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{10}, nil),
-		},
-		{
-			info: "test serial_extract( serial(10,'adam'), 1 as varchar)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{convertByteSliceToString(ps.Bytes())}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
+	return []functionCase{
+		newFunctionCase("test serial_extract( serial(10,'adam'), 0 as Int8)",
+			wantColumn(types.T_int8, []int8{10}),
+			varcharCol(convertByteSliceToString(ps.Bytes())),
+			int64Col(0),
+			inputColumn(types.T_int8, []int8{0})),
+		newFunctionCase("test serial_extract( serial(10,'adam'), 1 as varchar)",
+			wantColumn(types.T_varchar, []string{"adam"}),
+			varcharCol(convertByteSliceToString(ps.Bytes())),
+			int64Col(1),
+			varcharCol("")),
+		newFunctionCase("test serial_extract( serial(10,'adam'), 2 as varchar)",
+			NewFunctionTestResult(types.T_varchar.ToType(), true,
 				[]string{"adam"}, nil),
-		},
-		{
-			info: "test serial_extract( serial(10,'adam'), 2 as varchar)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{convertByteSliceToString(ps.Bytes())}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{2}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), true,
-				[]string{"adam"}, nil),
-		},
+			varcharCol(convertByteSliceToString(ps.Bytes())),
+			int64Col(2),
+			varcharCol("")),
 	}
 }
 
@@ -1650,7 +1270,7 @@ func TestSerialExtractBinaryBytes(t *testing.T) {
 	for _, constantIndex := range []bool{false, true} {
 		index := NewFunctionTestInput(types.T_int64.ToType(), make([]int64, len(values)), nil)
 		if constantIndex {
-			index = NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, nil)
+			index = constColumn(types.T_int64, []int64{0})
 		}
 		fc := NewFunctionTestCase(proc, []FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), packed, nil),
@@ -1686,74 +1306,21 @@ func TestSerialExtractConstIndex(t *testing.T) {
 
 	proc := testutil.NewProcess(t)
 
-	{
-		tc := tcTemp{
-			info: "test serial_extract with const index 0 as Int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{serialized},
-					[]bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{0},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{10},
-				[]bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSerialExtract)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	requireFunction(t, proc, builtInSerialExtract, wantColumn(types.T_int8, []int8{10}),
+		varcharCol(serialized),
+		constColumn(types.T_int64, []int64{0}),
+		inputColumn(types.T_int8, []int8{0}))
 
-	{
-		tc := tcTemp{
-			info: "test serial_extract with const index 1 as varchar",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{serialized},
-					[]bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{1},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"adam"},
-				[]bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSerialExtract)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	requireFunction(t, proc, builtInSerialExtract,
+		wantColumn(types.T_varchar, []string{"adam"}),
+		varcharCol(serialized),
+		constColumn(types.T_int64, []int64{1}),
+		varcharCol(""))
 
-	{
-		tc := tcTemp{
-			info: "test serial_extract with const index and null p1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{serialized},
-					[]bool{true}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{0},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{0},
-				[]bool{true}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSerialExtract)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	requireFunction(t, proc, builtInSerialExtract, wantColumn(types.T_int8, []int8{0}, 0),
+		inputColumn(types.T_varchar, []string{serialized}, 0),
+		constColumn(types.T_int64, []int64{0}),
+		inputColumn(types.T_int8, []int8{0}))
 
 	{
 		ps2 := types.NewPacker()
@@ -1762,26 +1329,11 @@ func TestSerialExtractConstIndex(t *testing.T) {
 		ps2.EncodeStringType([]byte("val"))
 		serialized2 := convertByteSliceToString(ps2.Bytes())
 
-		tc := tcTemp{
-			info: "test serial_extract with const index on nil element as varchar",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{serialized2},
-					[]bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
-				[]bool{true}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSerialExtract)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		requireFunction(t, proc, builtInSerialExtract,
+			wantColumn(types.T_varchar, []string{""}, 0),
+			varcharCol(serialized2),
+			constColumn(types.T_int64, []int64{0}),
+			varcharCol(""))
 	}
 
 	{
@@ -1791,50 +1343,17 @@ func TestSerialExtractConstIndex(t *testing.T) {
 		ps3.EncodeInt8(5)
 		serialized3 := convertByteSliceToString(ps3.Bytes())
 
-		tc := tcTemp{
-			info: "test serial_extract with const index on nil element as int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{serialized3},
-					[]bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{0},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{0},
-				[]bool{true}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSerialExtract)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		requireFunction(t, proc, builtInSerialExtract, wantColumn(types.T_int8, []int8{0}, 0),
+			varcharCol(serialized3),
+			constColumn(types.T_int64, []int64{0}),
+			inputColumn(types.T_int8, []int8{0}))
 	}
 
-	{
-		tc := tcTemp{
-			info: "test serial_extract with const index, null p1, varchar result",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{serialized},
-					[]bool{true}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{1},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
-				[]bool{true}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSerialExtract)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	requireFunction(t, proc, builtInSerialExtract,
+		wantColumn(types.T_varchar, []string{""}, 0),
+		inputColumn(types.T_varchar, []string{serialized}, 0),
+		constColumn(types.T_int64, []int64{1}),
+		varcharCol(""))
 }
 
 func TestSerialExtractUUID(t *testing.T) {
@@ -1856,11 +1375,11 @@ func TestSerialExtractUUID(t *testing.T) {
 	}{
 		{
 			name:  "constant index",
-			input: NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0, 0}, nil),
+			input: constColumn(types.T_int64, []int64{0, 0}),
 		},
 		{
 			name:  "row index",
-			input: NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 0}, nil),
+			input: int64Col(0, 0),
 		},
 	}
 
@@ -1928,11 +1447,11 @@ func testSerialExtractNamedType[T types.Enum | types.MoYear](
 	}{
 		{
 			name:  "constant index",
-			input: NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0, 0}, nil),
+			input: constColumn(types.T_int64, []int64{0, 0}),
 		},
 		{
 			name:  "row index",
-			input: NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 0}, nil),
+			input: int64Col(0, 0),
 		},
 	}
 
@@ -2023,246 +1542,105 @@ func Test_BuiltIn_Math(t *testing.T) {
 	})
 }
 
-// TestBuiltInCurrentTimestamp_ScaleValidation tests scale validation for builtInCurrentTimestamp
 func TestBuiltInCurrentTimestamp_ScaleValidation(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// Test valid scales (0-6)
-	for scale := int64(0); scale <= 6; scale++ {
-		t.Run(fmt.Sprintf("valid_scale_%d", scale), func(t *testing.T) {
-			// For time-related functions, we can't check exact values, but we can verify
-			// that the function executes successfully and returns the correct type with scale
-			// We'll create a dummy value just to satisfy the test framework
-			dummyTs := types.Timestamp(0)
-			tc := tcTemp{
-				info: fmt.Sprintf("select now(%d)", scale),
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{scale}, []bool{false}),
-				},
-				expect: NewFunctionTestResult(
-					types.New(types.T_timestamp, 0, int32(scale)), false,
-					[]types.Timestamp{dummyTs}, []bool{false}), // Dummy value, we only check type and scale
-			}
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInCurrentTimestamp)
-			succeed, info := tcc.Run()
-			// For time-related functions, we mainly verify that execution succeeds
-			// The actual value check might fail due to timing, so we just check for success
-			if !succeed {
-				// If it failed, it might be due to value mismatch, but that's OK for time functions
-				// We just need to ensure it's not a type or scale error
-				require.NotContains(t, info, "type mismatch", "Type or scale mismatch for scale %d", scale)
-			}
-		})
-	}
-
-	// Test invalid scale: negative
-	t.Run("invalid_scale_negative", func(t *testing.T) {
-		// For error cases, we set wantErr to true and check that the function returns an error
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1}, []bool{false}),
-		}
-		// Create a test case that expects an error
-		expectType := types.New(types.T_timestamp, 0, 6)
-		dummyTs := types.Timestamp(0)
-		expect := NewFunctionTestResult(expectType, true, []types.Timestamp{dummyTs}, []bool{true})
-
-		tcc := NewFunctionTestCase(proc, inputs, expect, builtInCurrentTimestamp)
-		succeed, _ := tcc.Run()
-		// When wantErr is true and function returns error, Run() returns true
-		require.True(t, succeed, "Expected error case to be handled correctly for scale -1")
-		// Use DebugRun to get the actual error
-		_, err := tcc.DebugRun()
-		require.Error(t, err, "Expected error for scale -1")
-		require.Contains(t, err.Error(), "Too-big precision")
-		require.Contains(t, err.Error(), "now")
-	})
-
-	// Test invalid scale: greater than 6
-	t.Run("invalid_scale_too_large", func(t *testing.T) {
-		// For error cases, we set wantErr to true and check that the function returns an error
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{7}, []bool{false}),
-		}
-		// Create a test case that expects an error
-		expectType := types.New(types.T_timestamp, 0, 6)
-		dummyTs := types.Timestamp(0)
-		expect := NewFunctionTestResult(expectType, true, []types.Timestamp{dummyTs}, []bool{true})
-
-		tcc := NewFunctionTestCase(proc, inputs, expect, builtInCurrentTimestamp)
-		succeed, _ := tcc.Run()
-		// When wantErr is true and function returns error, Run() returns true
-		require.True(t, succeed, "Expected error case to be handled correctly for scale 7")
-		// Use DebugRun to get the actual error
-		_, err := tcc.DebugRun()
-		require.Error(t, err, "Expected error for scale 7")
-		require.Contains(t, err.Error(), "Too-big precision")
-		require.Contains(t, err.Error(), "now")
-		require.Contains(t, err.Error(), "Maximum is 6")
+	testClockScales(t, "now", builtInCurrentTimestamp, types.T_timestamp, func(precision time.Duration) any {
+		statement := time.Unix(0, utcFunctionTestUnixNano).Truncate(precision)
+		return []types.Timestamp{types.UnixNanoToTimestamp(statement.UnixNano())}
 	})
 }
 
-// TestBuiltInSysdate_ScaleValidation tests scale validation for builtInSysdate
 func TestBuiltInSysdate_ScaleValidation(t *testing.T) {
-	proc := testutil.NewProcess(t)
+	testClockScales(t, "sysdate", builtInSysdate, types.T_timestamp, func(precision time.Duration) any {
+		// SYSDATE rounds wall time, independently of the statement clock.
+		time.Sleep(987654 * time.Microsecond)
+		return []types.Timestamp{types.UnixNanoToTimestamp(time.Now().Round(precision).UnixNano())}
+	})
+}
 
-	// Test valid scales (0-6)
+func testClockScales(t *testing.T, name string, fn fEvalFn, oid types.T, want func(time.Duration) any) {
+	t.Helper()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.Base.UnixTime = utcFunctionTestUnixNano
+	proc.GetSessionInfo().TimeZone = time.FixedZone("UTC+8", 8*60*60)
+
+	precision := time.Second
 	for scale := int64(0); scale <= 6; scale++ {
 		t.Run(fmt.Sprintf("valid_scale_%d", scale), func(t *testing.T) {
-			// For time-related functions, we can't check exact values, but we can verify
-			// that the function executes successfully and returns the correct type with scale
-			// We'll create a dummy value just to satisfy the test framework
-			dummyTs := types.Timestamp(0)
-			tc := tcTemp{
-				info: fmt.Sprintf("select sysdate(%d)", scale),
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{scale}, []bool{false}),
-				},
-				expect: NewFunctionTestResult(
-					types.New(types.T_timestamp, 0, int32(scale)), false,
-					[]types.Timestamp{dummyTs}, []bool{false}), // Dummy value, we only check type and scale
+			synctest.Test(t, func(t *testing.T) {
+				// Start at a different scale so that a missing type update is observable.
+				typ := types.New(oid, 0, int32(scale+1)%7)
+				expected := NewFunctionTestResult(typ, false, want(precision), nil)
+				fc := NewFunctionTestCase(proc, []FunctionTestInput{constColumn(types.T_int64, []int64{scale})}, expected, fn)
+				defer fc.Free()
+				ok, info := fc.Run()
+				require.True(t, ok, "%s", info)
+				require.Equal(t, int32(scale), fc.GetResultVectorDirectly().GetType().Scale)
+			})
+		})
+		precision /= 10
+	}
+	for _, tc := range []struct {
+		label string
+		scale int64
+	}{
+		{"invalid_scale_negative", -1},
+		{"invalid_scale_too_large", 7},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			err := requireFunctionError(t, proc, fn, oid, constColumn(types.T_int64, []int64{tc.scale}))
+			require.ErrorContains(t, err, name)
+			if name == "utc_timestamp" && tc.scale < 0 {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg))
+				require.ErrorContains(t, err, "negative precision -1")
+				return
 			}
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSysdate)
-			succeed, info := tcc.Run()
-			// For time-related functions, we mainly verify that execution succeeds
-			// The actual value check might fail due to timing, so we just check for success
-			if !succeed {
-				// If it failed, it might be due to value mismatch, but that's OK for time functions
-				// We just need to ensure it's not a type or scale error
-				require.NotContains(t, info, "type mismatch", "Type or scale mismatch for scale %d", scale)
-			}
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTooBigPrecision))
+			require.ErrorContains(t, err, "Too-big precision")
+			require.ErrorContains(t, err, "Maximum is 6")
 		})
 	}
-
-	// Test invalid scale: negative
-	t.Run("invalid_scale_negative", func(t *testing.T) {
-		// For error cases, we set wantErr to true and check that the function returns an error
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1}, []bool{false}),
-		}
-		// Create a test case that expects an error
-		expectType := types.New(types.T_timestamp, 0, 6)
-		dummyTs := types.Timestamp(0)
-		expect := NewFunctionTestResult(expectType, true, []types.Timestamp{dummyTs}, []bool{true})
-
-		tcc := NewFunctionTestCase(proc, inputs, expect, builtInSysdate)
-		succeed, _ := tcc.Run()
-		// When wantErr is true and function returns error, Run() returns true
-		require.True(t, succeed, "Expected error case to be handled correctly for scale -1")
-		// Use DebugRun to get the actual error
-		_, err := tcc.DebugRun()
-		require.Error(t, err, "Expected error for scale -1")
-		require.Contains(t, err.Error(), "Too-big precision")
-		require.Contains(t, err.Error(), "sysdate")
-	})
-
-	// Test invalid scale: greater than 6
-	t.Run("invalid_scale_too_large", func(t *testing.T) {
-		// For error cases, we set wantErr to true and check that the function returns an error
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{7}, []bool{false}),
-		}
-		// Create a test case that expects an error
-		expectType := types.New(types.T_timestamp, 0, 6)
-		dummyTs := types.Timestamp(0)
-		expect := NewFunctionTestResult(expectType, true, []types.Timestamp{dummyTs}, []bool{true})
-
-		tcc := NewFunctionTestCase(proc, inputs, expect, builtInSysdate)
-		succeed, _ := tcc.Run()
-		// When wantErr is true and function returns error, Run() returns true
-		require.True(t, succeed, "Expected error case to be handled correctly for scale 7")
-		// Use DebugRun to get the actual error
-		_, err := tcc.DebugRun()
-		require.Error(t, err, "Expected error for scale 7")
-		require.Contains(t, err.Error(), "Too-big precision")
-		require.Contains(t, err.Error(), "sysdate")
-		require.Contains(t, err.Error(), "Maximum is 6")
-	})
 }
 
 func TestBuiltInUUIDFunctions(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	u := "6ccd780c-baba-1026-9564-5b8c656024db"
 	noDash := "6ccd780cbaba102695645b8c656024db"
 	braced := "{6ccd780c-baba-1026-9564-5b8c656024db}"
 
-	{
-		tc := tcTemp{
-			info: "is_uuid accepts documented UUID string forms",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{u, noDash, braced, "urn:uuid:" + u, "not-a-uuid", "", u},
-					[]bool{false, false, false, false, false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true, false, false, false, false},
-				[]bool{false, false, false, false, false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInIsUUID)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInIsUUID,
+		wantColumn(types.T_bool, []bool{true, true, true, false, false, false, false}, 6),
+		inputColumn(types.T_varchar, []string{u, noDash, braced, "urn:uuid:" + u, "not-a-uuid", "", u}, 6))
 
-	{
-		tc := tcTemp{
-			info: "uuid_to_bin without swap",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{u, u}, []bool{false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_varbinary.ToType(), false,
-				[]string{string([]byte{
-					0x6c, 0xcd, 0x78, 0x0c, 0xba, 0xba, 0x10, 0x26,
-					0x95, 0x64, 0x5b, 0x8c, 0x65, 0x60, 0x24, 0xdb,
-				}), ""},
-				[]bool{false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInUUIDToBin)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInUUIDToBin,
+		wantColumn(types.T_varbinary, []string{string([]byte{
+			0x6c, 0xcd, 0x78, 0x0c, 0xba, 0xba, 0x10, 0x26,
+			0x95, 0x64, 0x5b, 0x8c, 0x65, 0x60, 0x24, 0xdb,
+		}), ""}, 1),
+		inputColumn(types.T_varchar, []string{u, u}, 1))
 
-	{
-		tc := tcTemp{
-			info: "uuid_to_bin with int64 swap flag",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{u}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varbinary.ToType(), false,
-				[]string{string([]byte{
-					0x10, 0x26, 0xba, 0xba, 0x6c, 0xcd, 0x78, 0x0c,
-					0x95, 0x64, 0x5b, 0x8c, 0x65, 0x60, 0x24, 0xdb,
-				})},
-				[]bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInUUIDToBin)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInUUIDToBin,
+		wantColumn(types.T_varbinary, []string{string([]byte{
+			0x10, 0x26, 0xba, 0xba, 0x6c, 0xcd, 0x78, 0x0c,
+			0x95, 0x64, 0x5b, 0x8c, 0x65, 0x60, 0x24, 0xdb,
+		})}),
+		varcharCol(u),
+		int64Col(1))
 
-	{
-		tc := tcTemp{
-			info: "uuid_to_bin with int32 swap flag",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{u, u}, []bool{false, false}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{0, 1}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varbinary.ToType(), false,
-				[]string{
-					string([]byte{
-						0x6c, 0xcd, 0x78, 0x0c, 0xba, 0xba, 0x10, 0x26,
-						0x95, 0x64, 0x5b, 0x8c, 0x65, 0x60, 0x24, 0xdb,
-					}),
-					string([]byte{
-						0x10, 0x26, 0xba, 0xba, 0x6c, 0xcd, 0x78, 0x0c,
-						0x95, 0x64, 0x5b, 0x8c, 0x65, 0x60, 0x24, 0xdb,
-					}),
-				},
-				[]bool{false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInUUIDToBin)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInUUIDToBin,
+		wantColumn(types.T_varbinary, []string{
+			string([]byte{
+				0x6c, 0xcd, 0x78, 0x0c, 0xba, 0xba, 0x10, 0x26,
+				0x95, 0x64, 0x5b, 0x8c, 0x65, 0x60, 0x24, 0xdb,
+			}),
+			string([]byte{
+				0x10, 0x26, 0xba, 0xba, 0x6c, 0xcd, 0x78, 0x0c,
+				0x95, 0x64, 0x5b, 0x8c, 0x65, 0x60, 0x24, 0xdb,
+			}),
+		}),
+		varcharCol(u, u),
+		inputColumn(types.T_int32, []int32{0, 1}))
 
 	{
 		bin := string([]byte{
@@ -2273,46 +1651,19 @@ func TestBuiltInUUIDFunctions(t *testing.T) {
 			0x10, 0x26, 0xba, 0xba, 0x6c, 0xcd, 0x78, 0x0c,
 			0x95, 0x64, 0x5b, 0x8c, 0x65, 0x60, 0x24, 0xdb,
 		})
-		tc := tcTemp{
-			info: "bin_to_uuid with and without swap",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varbinary.ToType(), []string{bin, swapped, ""}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 1, 0}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{u, u, ""},
-				[]bool{false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInBinToUUID)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, builtInBinToUUID,
+			wantColumn(types.T_varchar, []string{u, u, ""}, 2),
+			inputColumn(types.T_varbinary, []string{bin, swapped, ""}, 2),
+			int64Col(0, 1, 0))
 	}
 
-	{
-		tc := tcTemp{
-			info: "uuid_to_bin invalid uuid returns error",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-a-uuid"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varbinary.ToType(), true, []string{""}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInUUIDToBin)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInUUIDToBin,
+		NewFunctionTestResult(types.T_varbinary.ToType(), true, []string{""}, []bool{true}),
+		varcharCol("not-a-uuid"))
 
-	{
-		tc := tcTemp{
-			info: "bin_to_uuid invalid length returns error",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varbinary.ToType(), []string{"short"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInBinToUUID)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, builtInBinToUUID,
+		NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, []bool{true}),
+		inputColumn(types.T_varbinary, []string{"short"}))
 }
 
 func TestBuiltInUUIDSwapFlagIntegerTypes(t *testing.T) {
@@ -2342,32 +1693,20 @@ func TestBuiltInUUIDSwapFlagIntegerTypes(t *testing.T) {
 		{"uint64", types.T_uint64.ToType(), []uint64{0, 1, 1}},
 	} {
 		t.Run(tc.name+"/uuid_to_bin", func(t *testing.T) {
-			ftc := tcTemp{
-				info: "uuid_to_bin with " + tc.name + " swap flag",
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{u, u, u}, []bool{false, false, false}),
-					NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, true}),
-				},
-				expect: NewFunctionTestResult(types.T_varbinary.ToType(), false,
-					[]string{bin, swapped, ""},
-					[]bool{false, false, true}),
-			}
+			ftc := newFunctionCase("uuid_to_bin with "+tc.name+" swap flag",
+				wantColumn(types.T_varbinary, []string{bin, swapped, ""}, 2),
+				varcharCol(u, u, u),
+				NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, true}))
 			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInUUIDToBin)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, ftc.info, info)
 		})
 
 		t.Run(tc.name+"/bin_to_uuid", func(t *testing.T) {
-			ftc := tcTemp{
-				info: "bin_to_uuid with " + tc.name + " swap flag",
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varbinary.ToType(), []string{bin, swapped, swapped}, []bool{false, false, false}),
-					NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, true}),
-				},
-				expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-					[]string{u, u, ""},
-					[]bool{false, false, true}),
-			}
+			ftc := newFunctionCase("bin_to_uuid with "+tc.name+" swap flag",
+				wantColumn(types.T_varchar, []string{u, u, ""}, 2),
+				inputColumn(types.T_varbinary, []string{bin, swapped, swapped}),
+				NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, true}))
 			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInBinToUUID)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, ftc.info, info)
@@ -2403,32 +1742,20 @@ func TestBuiltInUUIDSwapFlagBoolCoercion(t *testing.T) {
 		{"decimal64", decType, decimalValues},
 	} {
 		t.Run(tc.name+"/uuid_to_bin", func(t *testing.T) {
-			ftc := tcTemp{
-				info: "uuid_to_bin with " + tc.name + " bool-coerced swap flag",
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{u, u, u, u}, []bool{false, false, false, false}),
-					NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, false, true}),
-				},
-				expect: NewFunctionTestResult(types.T_varbinary.ToType(), false,
-					[]string{bin, swapped, swapped, ""},
-					[]bool{false, false, false, true}),
-			}
+			ftc := newFunctionCase("uuid_to_bin with "+tc.name+" bool-coerced swap flag",
+				wantColumn(types.T_varbinary, []string{bin, swapped, swapped, ""}, 3),
+				varcharCol(u, u, u, u),
+				NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, false, true}))
 			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInUUIDToBin)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, ftc.info, info)
 		})
 
 		t.Run(tc.name+"/bin_to_uuid", func(t *testing.T) {
-			ftc := tcTemp{
-				info: "bin_to_uuid with " + tc.name + " bool-coerced swap flag",
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varbinary.ToType(), []string{bin, swapped, swapped, swapped}, []bool{false, false, false, false}),
-					NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, false, true}),
-				},
-				expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-					[]string{u, u, u, ""},
-					[]bool{false, false, false, true}),
-			}
+			ftc := newFunctionCase("bin_to_uuid with "+tc.name+" bool-coerced swap flag",
+				wantColumn(types.T_varchar, []string{u, u, u, ""}, 3),
+				inputColumn(types.T_varbinary, []string{bin, swapped, swapped, swapped}),
+				NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, false, true}))
 			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInBinToUUID)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, ftc.info, info)
@@ -2465,14 +1792,10 @@ func TestBuiltInUUIDSwapFlagStringStrictCoercion(t *testing.T) {
 			for i := range uuids {
 				uuids[i] = u
 			}
-			ftc := tcTemp{
-				info: "uuid_to_bin with " + tc.name,
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), uuids, nulls),
-					NewFunctionTestInput(types.T_varchar.ToType(), tc.values, nulls),
-				},
-				expect: NewFunctionTestResult(types.T_varbinary.ToType(), false, tc.want, nulls),
-			}
+			ftc := newFunctionCase("uuid_to_bin with "+tc.name,
+				NewFunctionTestResult(types.T_varbinary.ToType(), false, tc.want, nulls),
+				NewFunctionTestInput(types.T_varchar.ToType(), uuids, nulls),
+				NewFunctionTestInput(types.T_varchar.ToType(), tc.values, nulls))
 			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInUUIDToBin)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, ftc.info, info)
@@ -2488,16 +1811,12 @@ func TestBuiltInUUIDSwapFlagStringStrictCoercion(t *testing.T) {
 					bins[i] = swapped
 				}
 			}
-			ftc := tcTemp{
-				info: "bin_to_uuid with " + tc.name,
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varbinary.ToType(), bins, nulls),
-					NewFunctionTestInput(types.T_varchar.ToType(), tc.values, nulls),
-				},
-				expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
+			ftc := newFunctionCase("bin_to_uuid with "+tc.name,
+				NewFunctionTestResult(types.T_varchar.ToType(), false,
 					[]string{u, u, u, u, u, u},
 					nulls),
-			}
+				NewFunctionTestInput(types.T_varbinary.ToType(), bins, nulls),
+				NewFunctionTestInput(types.T_varchar.ToType(), tc.values, nulls))
 			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInBinToUUID)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, ftc.info, info)
@@ -2515,28 +1834,20 @@ func TestBuiltInUUIDSwapFlagStringStrictCoercion(t *testing.T) {
 		{name: "prefix decimal string", value: "0.4x"},
 	} {
 		t.Run(tc.name+"/uuid_to_bin", func(t *testing.T) {
-			ftc := tcTemp{
-				info: "uuid_to_bin rejects " + tc.name + " swap flag",
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{u}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.value}, []bool{false}),
-				},
-				expect: NewFunctionTestResult(types.T_varbinary.ToType(), true, []string{""}, []bool{true}),
-			}
+			ftc := newFunctionCase("uuid_to_bin rejects "+tc.name+" swap flag",
+				NewFunctionTestResult(types.T_varbinary.ToType(), true, []string{""}, []bool{true}),
+				varcharCol(u),
+				varcharCol(tc.value))
 			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInUUIDToBin)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, ftc.info, info)
 		})
 
 		t.Run(tc.name+"/bin_to_uuid", func(t *testing.T) {
-			ftc := tcTemp{
-				info: "bin_to_uuid rejects " + tc.name + " swap flag",
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varbinary.ToType(), []string{swapped}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.value}, []bool{false}),
-				},
-				expect: NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, []bool{true}),
-			}
+			ftc := newFunctionCase("bin_to_uuid rejects "+tc.name+" swap flag",
+				NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, []bool{true}),
+				inputColumn(types.T_varbinary, []string{swapped}),
+				varcharCol(tc.value))
 			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInBinToUUID)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, ftc.info, info)
@@ -2701,6 +2012,7 @@ func TestSerialExtractRejectsInvalidIndex(t *testing.T) {
 
 func Test_BuiltIn_MoShowVisibleBinBooleanMetadata(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	encoded := make([]string, 0, 7)
 	for _, typ := range []types.Type{
 		types.New(types.T_bool, 0, 0), types.New(types.T_bool, 64, 3), types.New(types.T_bool, -1, 0),
@@ -2719,14 +2031,10 @@ func Test_BuiltIn_MoShowVisibleBinBooleanMetadata(t *testing.T) {
 		{typWithLen, []string{"BOOL(0)", "BOOL(64)", "BOOL(-1)", "INT(32)", "DECIMAL(10,2)", "enum('')", "", ""}},
 	} {
 		t.Run(fmt.Sprint(tc.mode), func(t *testing.T) {
-			inputs := []FunctionTestInput{
+			requireFunction(t, proc, builtInMoShowVisibleBin,
+				NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, []bool{false, false, false, false, false, false, true, true}),
 				NewFunctionTestInput(types.T_varchar.ToType(), encoded, []bool{false, false, false, false, false, false, true, false}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{tc.mode}, nil),
-			}
-			want := NewFunctionTestResult(types.T_varchar.ToType(), false, tc.want, []bool{false, false, false, false, false, false, true, true})
-			testCase := NewFunctionTestCase(proc, inputs, want, builtInMoShowVisibleBin)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
+				inputColumn(types.T_uint8, []uint8{tc.mode}))
 		})
 	}
 }
@@ -2745,8 +2053,8 @@ func Test_BuiltIn_MoShowVisibleBinInvalidInput(t *testing.T) {
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			testCase := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.input}, nil),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{tc.mode}, nil),
+				varcharCol(tc.input),
+				inputColumn(types.T_uint8, []uint8{tc.mode}),
 			}, NewFunctionTestResult(types.T_varchar.ToType(), false, nil, nil), builtInMoShowVisibleBin)
 			t.Cleanup(testCase.Free)
 			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
@@ -2773,9 +2081,9 @@ func TestEnumFramedNativeMetadata(t *testing.T) {
 			encoded, err := types.Encode(&typ)
 			require.NoError(t, err)
 			check := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{string(encoded)}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.payload}, nil),
-			}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, nil), builtInMoShowVisibleBinEnum)
+				varcharCol(string(encoded)),
+				varcharCol(tc.payload),
+			}, wantColumn(types.T_varchar, []string{""}), builtInMoShowVisibleBinEnum)
 			// Run the actual formatter, then use the independent SQL parser as oracle.
 			defer check.Free()
 			require.NoError(t, check.result.PreExtendAndReset(1))
@@ -2851,8 +2159,8 @@ func TestBuiltInInternalCharacterSetTableDefault(t *testing.T) {
 	}
 	check := NewFunctionTestCase(proc, []FunctionTestInput{
 		NewFunctionTestInput(types.T_varchar.ToType(), encoded, nil),
-		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{string(data)}, nil),
-	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1001, 1, 3, 0}, []bool{false, false, false, true}),
+		constColumn(types.T_varchar, []string{string(data)}),
+	}, wantColumn(types.T_int64, []int64{1001, 1, 3, 0}, 3),
 		builtInInternalCharacterSet)
 	defer check.Free()
 	ok, diagnostic := check.Run()
@@ -2884,9 +2192,9 @@ func TestCharUsingUTF8Warnings(t *testing.T) {
 						want[0], want[1], want[3] = "", "", ""
 					}
 					inputs := []FunctionTestInput{
-						NewFunctionTestInput(types.T_varchar.ToType(), []string{bad, incomplete, fourByte, fourByte, bad, "", replacement}, []bool{false, false, false, false, false, true, false}),
-						NewFunctionTestInput(types.T_varchar.ToType(), []string{"utf8mb4", "UTF8MB4", "utf8mb4", "utf8", "binary", "utf8mb4", "utf8mb4"}, nil),
-						NewFunctionTestInput(types.T_bool.ToType(), []bool{true, true, true, true, true, true, true}, nil),
+						inputColumn(types.T_varchar, []string{bad, incomplete, fourByte, fourByte, bad, "", replacement}, 5),
+						varcharCol("utf8mb4", "UTF8MB4", "utf8mb4", "utf8", "binary", "utf8mb4", "utf8mb4"),
+						inputColumn(types.T_bool, []bool{true, true, true, true, true, true, true}),
 					}
 					tc := NewFunctionTestCase(proc, inputs[:arity], NewFunctionTestResult(types.T_varchar.ToType(), false, want, nulls), builtInConvertUsingCharset)
 					defer tc.result.Free()
@@ -2925,7 +2233,7 @@ func TestBuiltInInternalCharacterSetUnmarkedOverride(t *testing.T) {
 		NewFunctionTestConstInput(typ, []string{string(data)}, nil),
 		NewFunctionTestInput(typ, []string{ddl, ddl, ddl, ddl, ddl, ddl, ddl, ddl, "CREATE TABLE t (b VARCHAR(20)) DEFAULT CHARSET=latin1"}, nil),
 		NewFunctionTestInput(typ, []string{"a", "B", "C", "d", "e", "f", "g", "h", "b"}, nil),
-	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1001, 1002, 0, 1003, 1004, 0, 1003, 1004, 1001}, nil), builtInInternalCharacterSet)
+	}, wantColumn(types.T_int64, []int64{1001, 1002, 0, 1003, 1004, 0, 1003, 1004, 1001}), builtInInternalCharacterSet)
 	defer check.Free()
 	ok, diagnostic := check.Run()
 	require.True(t, ok, diagnostic)

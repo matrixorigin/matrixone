@@ -16,7 +16,6 @@ package function
 
 import (
 	"context"
-	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -28,398 +27,114 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func initLeastTestCase() []tcTemp {
-	return []tcTemp{
-		// Test int8
-		{
-			info: "test least int8",
-			typ:  types.T_int8,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{1, 5, -3, 10, -5},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{2, 3, -1, 5, -10},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{3, 1, 0, 8, -2},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{1, 1, -3, 5, -10},
-				[]bool{false, false, false, false, false}),
-		},
-		// Test int64
-		{
-			info: "test least int64",
-			typ:  types.T_int64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{100, -50, 0, 200, -100},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{50, -30, -10, 150, -200},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{50, -50, -10, 150, -200},
-				[]bool{false, false, false, false, false}),
-		},
-		// Test uint64
-		{
-			info: "test least uint64",
-			typ:  types.T_uint64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{100, 50, 200, 10, 5},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{50, 30, 150, 20, 15},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{50, 30, 150, 10, 5},
-				[]bool{false, false, false, false, false}),
-		},
-		// Test float64
-		{
-			info: "test least float64",
-			typ:  types.T_float64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.5, -2.3, 0.0, 10.5, -5.7},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2.5, -1.3, 0.5, 8.5, -10.7},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{1.5, -2.3, 0.0, 8.5, -10.7},
-				[]bool{false, false, false, false, false}),
-		},
-		// Test bool
-		{
-			info: "test least bool",
-			typ:  types.T_bool,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bool.ToType(),
-					[]bool{true, false, true, false},
-					[]bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_bool.ToType(),
-					[]bool{false, true, false, true},
-					[]bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, false, false},
-				[]bool{false, false, false, false}),
-		},
-		// Test varchar
-		{
-			info: "test least varchar",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"apple", "banana", "cherry", "date"},
-					[]bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"zebra", "ant", "dog", "cat"},
-					[]bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"apple", "ant", "cherry", "cat"},
-				[]bool{false, false, false, false}),
-		},
-		// Test date
-		{
-			info: "test least date",
-			typ:  types.T_date,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{types.Date(1000), types.Date(2000), types.Date(1500)},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{types.Date(1200), types.Date(1800), types.Date(1400)},
-					[]bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_date.ToType(), false,
-				[]types.Date{types.Date(1000), types.Date(1800), types.Date(1400)},
-				[]bool{false, false, false}),
-		},
-		// Test with nulls
-		{
-			info: "test least with nulls",
-			typ:  types.T_int64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 30},
-					[]bool{false, true, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, 15, 25},
-					[]bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{5, 15, 25},
-				[]bool{false, true, true}),
-		},
-		// Test single argument
-		{
-			info: "test least single argument",
-			typ:  types.T_int64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{42, 100, -50},
-					[]bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{42, 100, -50},
-				[]bool{false, false, false}),
-		},
-		// Test three arguments
-		{
-			info: "test least three arguments",
-			typ:  types.T_int64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 30},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, 15, 25},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{8, 12, 35},
-					[]bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{5, 12, 25},
-				[]bool{false, false, false}),
-		},
-	}
-}
-
 func TestLeast(t *testing.T) {
-	testCases := initLeastTestCase()
-	proc := testutil.NewProcess(t)
-
-	for _, tc := range testCases {
-		var fcTC FunctionTestCase
-		switch tc.typ {
-		case types.T_int8:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, leastFn)
-		case types.T_int64:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, leastFn)
-		case types.T_uint64:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, leastFn)
-		case types.T_float64:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, leastFn)
-		case types.T_bool:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, leastFn)
-		case types.T_varchar:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, leastFn)
-		case types.T_date:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, leastFn)
-		default:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, leastFn)
-		}
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info '%s'", tc.info, info))
-	}
-}
-
-func initGreatestTestCase() []tcTemp {
-	return []tcTemp{
+	runFunctionCases(t, leastFn, []functionCase{
 		// Test int8
-		{
-			info: "test greatest int8",
-			typ:  types.T_int8,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{1, 5, -3, 10, -5},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{2, 3, -1, 5, -10},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{3, 1, 0, 8, -2},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{3, 5, 0, 10, -2},
-				[]bool{false, false, false, false, false}),
-		},
+		newFunctionCase("test least int8", wantColumn(types.T_int8, []int8{1, 1, -3, 5, -10}),
+			inputColumn(types.T_int8, []int8{1, 5, -3, 10, -5}),
+			inputColumn(types.T_int8, []int8{2, 3, -1, 5, -10}),
+			inputColumn(types.T_int8, []int8{3, 1, 0, 8, -2})),
 		// Test int64
-		{
-			info: "test greatest int64",
-			typ:  types.T_int64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{100, -50, 0, 200, -100},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{50, -30, -10, 150, -200},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{100, -30, 0, 200, -100},
-				[]bool{false, false, false, false, false}),
-		},
+		newFunctionCase("test least int64",
+			wantColumn(types.T_int64, []int64{50, -50, -10, 150, -200}),
+			int64Col(100, -50, 0, 200, -100),
+			int64Col(50, -30, -10, 150, -200)),
 		// Test uint64
-		{
-			info: "test greatest uint64",
-			typ:  types.T_uint64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{100, 50, 200, 10, 5},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{50, 30, 150, 20, 15},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{100, 50, 200, 20, 15},
-				[]bool{false, false, false, false, false}),
-		},
+		newFunctionCase("test least uint64",
+			wantColumn(types.T_uint64, []uint64{50, 30, 150, 10, 5}),
+			inputColumn(types.T_uint64, []uint64{100, 50, 200, 10, 5}),
+			inputColumn(types.T_uint64, []uint64{50, 30, 150, 20, 15})),
 		// Test float64
-		{
-			info: "test greatest float64",
-			typ:  types.T_float64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.5, -2.3, 0.0, 10.5, -5.7},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2.5, -1.3, 0.5, 8.5, -10.7},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{2.5, -1.3, 0.5, 10.5, -5.7},
-				[]bool{false, false, false, false, false}),
-		},
+		newFunctionCase("test least float64",
+			wantColumn(types.T_float64, []float64{1.5, -2.3, 0.0, 8.5, -10.7}),
+			inputColumn(types.T_float64, []float64{1.5, -2.3, 0.0, 10.5, -5.7}),
+			inputColumn(types.T_float64, []float64{2.5, -1.3, 0.5, 8.5, -10.7})),
 		// Test bool
-		{
-			info: "test greatest bool",
-			typ:  types.T_bool,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bool.ToType(),
-					[]bool{true, false, true, false},
-					[]bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_bool.ToType(),
-					[]bool{false, true, false, true},
-					[]bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true, true},
-				[]bool{false, false, false, false}),
-		},
+		newFunctionCase("test least bool",
+			wantColumn(types.T_bool, []bool{false, false, false, false}),
+			inputColumn(types.T_bool, []bool{true, false, true, false}),
+			inputColumn(types.T_bool, []bool{false, true, false, true})),
 		// Test varchar
-		{
-			info: "test greatest varchar",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"apple", "banana", "cherry", "date"},
-					[]bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"zebra", "ant", "dog", "cat"},
-					[]bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"zebra", "banana", "dog", "date"},
-				[]bool{false, false, false, false}),
-		},
+		newFunctionCase("test least varchar",
+			wantColumn(types.T_varchar, []string{"apple", "ant", "cherry", "cat"}),
+			varcharCol("apple", "banana", "cherry", "date"),
+			varcharCol("zebra", "ant", "dog", "cat")),
 		// Test date
-		{
-			info: "test greatest date",
-			typ:  types.T_date,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{types.Date(1000), types.Date(2000), types.Date(1500)},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{types.Date(1200), types.Date(1800), types.Date(1400)},
-					[]bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_date.ToType(), false,
-				[]types.Date{types.Date(1200), types.Date(2000), types.Date(1500)},
-				[]bool{false, false, false}),
-		},
+		newFunctionCase("test least date",
+			wantColumn(types.T_date, []types.Date{types.Date(1000), types.Date(1800), types.Date(1400)}),
+			inputColumn(types.T_date, []types.Date{types.Date(1000), types.Date(2000), types.Date(1500)}),
+			inputColumn(types.T_date, []types.Date{types.Date(1200), types.Date(1800), types.Date(1400)})),
 		// Test with nulls
-		{
-			info: "test greatest with nulls",
-			typ:  types.T_int64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 30},
-					[]bool{false, true, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, 15, 25},
-					[]bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{10, 15, 25},
-				[]bool{false, true, true}),
-		},
+		newFunctionCase("test least with nulls",
+			wantColumn(types.T_int64, []int64{5, 15, 25}, 1, 2),
+			inputColumn(types.T_int64, []int64{10, 20, 30}, 1),
+			inputColumn(types.T_int64, []int64{5, 15, 25}, 2)),
 		// Test single argument
-		{
-			info: "test greatest single argument",
-			typ:  types.T_int64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{42, 100, -50},
-					[]bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{42, 100, -50},
-				[]bool{false, false, false}),
-		},
+		newFunctionCase("test least single argument",
+			wantColumn(types.T_int64, []int64{42, 100, -50}),
+			int64Col(42, 100, -50)),
 		// Test three arguments
-		{
-			info: "test greatest three arguments",
-			typ:  types.T_int64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 30},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, 15, 25},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{8, 12, 35},
-					[]bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{10, 20, 35},
-				[]bool{false, false, false}),
-		},
-	}
+		newFunctionCase("test least three arguments",
+			wantColumn(types.T_int64, []int64{5, 12, 25}),
+			int64Col(10, 20, 30),
+			int64Col(5, 15, 25),
+			int64Col(8, 12, 35)),
+	})
 }
 
 func TestGreatest(t *testing.T) {
-	testCases := initGreatestTestCase()
-	proc := testutil.NewProcess(t)
-
-	for _, tc := range testCases {
-		var fcTC FunctionTestCase
-		switch tc.typ {
-		case types.T_int8:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, greatestFn)
-		case types.T_int64:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, greatestFn)
-		case types.T_uint64:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, greatestFn)
-		case types.T_float64:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, greatestFn)
-		case types.T_bool:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, greatestFn)
-		case types.T_varchar:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, greatestFn)
-		case types.T_date:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, greatestFn)
-		default:
-			fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, greatestFn)
-		}
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	runFunctionCases(t, greatestFn, []functionCase{
+		// Test int8
+		newFunctionCase("test greatest int8", wantColumn(types.T_int8, []int8{3, 5, 0, 10, -2}),
+			inputColumn(types.T_int8, []int8{1, 5, -3, 10, -5}),
+			inputColumn(types.T_int8, []int8{2, 3, -1, 5, -10}),
+			inputColumn(types.T_int8, []int8{3, 1, 0, 8, -2})),
+		// Test int64
+		newFunctionCase("test greatest int64",
+			wantColumn(types.T_int64, []int64{100, -30, 0, 200, -100}),
+			int64Col(100, -50, 0, 200, -100),
+			int64Col(50, -30, -10, 150, -200)),
+		// Test uint64
+		newFunctionCase("test greatest uint64",
+			wantColumn(types.T_uint64, []uint64{100, 50, 200, 20, 15}),
+			inputColumn(types.T_uint64, []uint64{100, 50, 200, 10, 5}),
+			inputColumn(types.T_uint64, []uint64{50, 30, 150, 20, 15})),
+		// Test float64
+		newFunctionCase("test greatest float64",
+			wantColumn(types.T_float64, []float64{2.5, -1.3, 0.5, 10.5, -5.7}),
+			inputColumn(types.T_float64, []float64{1.5, -2.3, 0.0, 10.5, -5.7}),
+			inputColumn(types.T_float64, []float64{2.5, -1.3, 0.5, 8.5, -10.7})),
+		// Test bool
+		newFunctionCase("test greatest bool",
+			wantColumn(types.T_bool, []bool{true, true, true, true}),
+			inputColumn(types.T_bool, []bool{true, false, true, false}),
+			inputColumn(types.T_bool, []bool{false, true, false, true})),
+		// Test varchar
+		newFunctionCase("test greatest varchar",
+			wantColumn(types.T_varchar, []string{"zebra", "banana", "dog", "date"}),
+			varcharCol("apple", "banana", "cherry", "date"),
+			varcharCol("zebra", "ant", "dog", "cat")),
+		// Test date
+		newFunctionCase("test greatest date",
+			wantColumn(types.T_date, []types.Date{types.Date(1200), types.Date(2000), types.Date(1500)}),
+			inputColumn(types.T_date, []types.Date{types.Date(1000), types.Date(2000), types.Date(1500)}),
+			inputColumn(types.T_date, []types.Date{types.Date(1200), types.Date(1800), types.Date(1400)})),
+		// Test with nulls
+		newFunctionCase("test greatest with nulls",
+			wantColumn(types.T_int64, []int64{10, 15, 25}, 1, 2),
+			inputColumn(types.T_int64, []int64{10, 20, 30}, 1),
+			inputColumn(types.T_int64, []int64{5, 15, 25}, 2)),
+		// Test single argument
+		newFunctionCase("test greatest single argument",
+			wantColumn(types.T_int64, []int64{42, 100, -50}),
+			int64Col(42, 100, -50)),
+		// Test three arguments
+		newFunctionCase("test greatest three arguments",
+			wantColumn(types.T_int64, []int64{10, 20, 35}),
+			int64Col(10, 20, 30),
+			int64Col(5, 15, 25),
+			int64Col(8, 12, 35)),
+	})
 }
 
 // TestLeastGreatestCheck verifies the type-promotion behavior of the
@@ -1094,7 +809,7 @@ func TestLeastGreatestYearNumericExecutor(t *testing.T) {
 	}
 
 	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{2020, 2022}, nil),
+		inputColumn(types.T_year, []types.MoYear{2020, 2022}),
 		NewFunctionTestInput(decimalType, parseDecimal("2019.5", "2022.5"), nil),
 	}
 
@@ -1114,17 +829,17 @@ func TestLeastGreatestYearNumericExecutor(t *testing.T) {
 
 	t.Run("double target", func(t *testing.T) {
 		inputs := []FunctionTestInput{
-			NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{2020, 2022}, nil),
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{2019.5, 2022.5}, nil),
+			inputColumn(types.T_year, []types.MoYear{2020, 2022}),
+			inputColumn(types.T_float64, []float64{2019.5, 2022.5}),
 		}
 		greatest := NewFunctionTestCase(proc, inputs,
-			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{2020, 2022.5}, nil),
+			wantColumn(types.T_float64, []float64{2020, 2022.5}),
 			greatestYearNumericFn)
 		ok, info := greatest.Run()
 		require.True(t, ok, info)
 
 		least := NewFunctionTestCase(proc, inputs,
-			NewFunctionTestResult(types.T_float64.ToType(), false, []float64{2019.5, 2022}, nil),
+			wantColumn(types.T_float64, []float64{2019.5, 2022}),
 			leastYearNumericFn)
 		ok, info = least.Run()
 		require.True(t, ok, info)
@@ -1132,17 +847,17 @@ func TestLeastGreatestYearNumericExecutor(t *testing.T) {
 
 	t.Run("bit target", func(t *testing.T) {
 		inputs := []FunctionTestInput{
-			NewFunctionTestInput(types.T_year.ToType(), []types.MoYear{2020, 2022}, nil),
-			NewFunctionTestInput(types.T_bit.ToType(), []uint64{2019, 2023}, nil),
+			inputColumn(types.T_year, []types.MoYear{2020, 2022}),
+			inputColumn(types.T_bit, []uint64{2019, 2023}),
 		}
 		greatest := NewFunctionTestCase(proc, inputs,
-			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{2020, 2023}, nil),
+			wantColumn(types.T_uint64, []uint64{2020, 2023}),
 			greatestYearNumericFn)
 		ok, info := greatest.Run()
 		require.True(t, ok, info)
 
 		least := NewFunctionTestCase(proc, inputs,
-			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{2019, 2022}, nil),
+			wantColumn(types.T_uint64, []uint64{2019, 2022}),
 			leastYearNumericFn)
 		ok, info = least.Run()
 		require.True(t, ok, info)
@@ -1235,10 +950,9 @@ func TestLeastGreatestTemporalExecutor(t *testing.T) {
 	tcConstDate := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
 			NewFunctionTestConstInput(dateTyp, []types.Date{d1, d1, d1}, nil),
-			NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{dt0, dt1, dt2}, nil),
+			inputColumn(types.T_datetime, []types.Datetime{dt0, dt1, dt2}),
 		},
-		NewFunctionTestResult(types.T_datetime.ToType(), false,
-			[]types.Datetime{d1.ToDatetime(), dt1, dt2}, nil),
+		wantColumn(types.T_datetime, []types.Datetime{d1.ToDatetime(), dt1, dt2}),
 		greatestTemporalFn)
 	ok, info = tcConstDate.Run()
 	require.True(t, ok, info)
@@ -1330,6 +1044,7 @@ func BenchmarkLeastGreatestTemporalFixedReaders(b *testing.B) {
 
 func TestLeastGreatestMixedTemporalExecutorPreservesMaxScale(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	loc := time.FixedZone("UTC", 0)
 	proc.GetSessionInfo().TimeZone = loc
 	stmtProfile := &process.StmtProfile{}
@@ -1423,30 +1138,27 @@ func TestLeastGreatestMixedTemporalExecutorPreservesMaxScale(t *testing.T) {
 			expected: "2020-01-01 00:00:00.123457",
 		},
 		{
-			name: "greatest date time varchar preserves time peer",
-			fn:   greatestTemporalFn,
-			first: NewFunctionTestInput(types.T_date.ToType(),
-				[]types.Date{parseDate("2024-05-05")}, nil),
+			name:  "greatest date time varchar preserves time peer",
+			fn:    greatestTemporalFn,
+			first: inputColumn(types.T_date, []types.Date{parseDate("2024-05-05")}),
 			second: NewFunctionTestInput(timeScale6,
 				[]types.Time{parseTime("12:00:00.500000", 6)}, nil),
 			text:     "2024-05-06 13:00:00.250000",
 			expected: "2024-05-06 13:00:00.250000",
 		},
 		{
-			name: "least date time varchar preserves time peer",
-			fn:   leastTemporalFn,
-			first: NewFunctionTestInput(types.T_date.ToType(),
-				[]types.Date{parseDate("2024-05-07")}, nil),
+			name:  "least date time varchar preserves time peer",
+			fn:    leastTemporalFn,
+			first: inputColumn(types.T_date, []types.Date{parseDate("2024-05-07")}),
 			second: NewFunctionTestInput(timeScale6,
 				[]types.Time{parseTime("12:00:00.500000", 6)}, nil),
 			text:     "2024-05-06 11:00:00.250000",
 			expected: "2024-05-06 11:00:00.250000",
 		},
 		{
-			name: "greatest json date time preserves time peer",
-			fn:   greatestJSONTemporalFn,
-			first: NewFunctionTestInput(types.T_date.ToType(),
-				[]types.Date{parseDate("2024-05-05")}, nil),
+			name:  "greatest json date time preserves time peer",
+			fn:    greatestJSONTemporalFn,
+			first: inputColumn(types.T_date, []types.Date{parseDate("2024-05-05")}),
 			second: NewFunctionTestInput(timeScale6,
 				[]types.Time{parseTime("12:00:00.500000", 6)}, nil),
 			text:     "2024-05-06 13:00:00.250000",
@@ -1504,15 +1216,11 @@ func TestLeastGreatestMixedTemporalExecutorPreservesMaxScale(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ftc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					tc.first,
-					tc.second,
-					NewFunctionTestInput(varcharType, []string{tc.text}, nil),
-				},
-				NewFunctionTestResult(varcharType, false, []string{tc.expected}, nil), tc.fn)
-			ok, info := ftc.Run()
-			require.True(t, ok, info)
+			requireFunction(t, proc, tc.fn,
+				NewFunctionTestResult(varcharType, false, []string{tc.expected}, nil),
+				tc.first,
+				tc.second,
+				NewFunctionTestInput(varcharType, []string{tc.text}, nil))
 		})
 	}
 }
@@ -1524,6 +1232,7 @@ func TestLeastGreatestPackedDateRejectsTimeFallback(t *testing.T) {
 
 func TestLeastGreatestPackedDateFallsBackToLocalTimezone(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = nil
 
 	date, err := types.ParseDateCast("2020-01-01")
@@ -1532,34 +1241,23 @@ func TestLeastGreatestPackedDateFallsBackToLocalTimezone(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("stored timestamp", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(), []types.Date{date}, nil),
-				NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestamp}, nil),
-			},
-			NewFunctionTestResult(types.T_datetime.ToType(), false,
-				[]types.Datetime{timestamp.ToDatetime(time.Local)}, nil),
-			greatestTemporalFn)
-		ok, info := tc.Run()
-		require.True(t, ok, info)
+		requireFunction(t, proc, greatestTemporalFn,
+			wantColumn(types.T_datetime, []types.Datetime{timestamp.ToDatetime(time.Local)}),
+			inputColumn(types.T_date, []types.Date{date}),
+			inputColumn(types.T_timestamp, []types.Timestamp{timestamp}))
 	})
 
 	t.Run("timestamp string peer", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestamp}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"2020-01-03 00:00:00"}, nil),
-			},
-			NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"2020-01-03 00:00:00"}, nil),
-			greatestTemporalFn)
-		ok, info := tc.Run()
-		require.True(t, ok, info)
+		requireFunction(t, proc, greatestTemporalFn,
+			wantColumn(types.T_varchar, []string{"2020-01-03 00:00:00"}),
+			inputColumn(types.T_timestamp, []types.Timestamp{timestamp}),
+			varcharCol("2020-01-03 00:00:00"))
 	})
 }
 
 func TestLeastGreatestPackedDateUsesStatementStartForTime(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	loc := time.FixedZone("UTC+8", 8*60*60)
 	proc.GetSessionInfo().TimeZone = loc
 	stmtProfile := &process.StmtProfile{}
@@ -1572,16 +1270,11 @@ func TestLeastGreatestPackedDateUsesStatementStartForTime(t *testing.T) {
 	require.NoError(t, err)
 
 	resultType := types.T_datetime.ToType()
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_date.ToType(), []types.Date{date}, nil),
-			NewFunctionTestInput(types.T_time.ToType(), []types.Time{timeValue}, nil),
-		},
+	requireFunction(t, proc, greatestTemporalFn,
 		NewFunctionTestResult(resultType, false,
 			[]types.Datetime{types.DatetimeFromClock(2024, 5, 6, 12, 34, 56, 0)}, nil),
-		greatestTemporalFn)
-	ok, info := tc.Run()
-	require.True(t, ok, info)
+		inputColumn(types.T_date, []types.Date{date}),
+		inputColumn(types.T_time, []types.Time{timeValue}))
 }
 
 func TestLeastGreatestNormalExecutorRestoresTemporalScale(t *testing.T) {

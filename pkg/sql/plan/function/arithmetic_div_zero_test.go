@@ -15,7 +15,6 @@
 package function
 
 import (
-	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -28,281 +27,146 @@ import (
 
 // TestIntegerDivSmallTypes tests DIV operator with INT8/INT16/INT32/UINT8/UINT16/UINT32
 func TestIntegerDivSmallTypes(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	testCases := []tcTemp{
+	runFunctionCases(t, integerDivFn, []functionCase{
 		// INT8
-		{
-			info: "INT8: 10 DIV 3 = 3",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{10}, []bool{false}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{3}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{3}, []bool{false}),
-		},
-		{
-			info: "INT8: 10 DIV 0 = NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{10}, []bool{false}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-		},
-		{
-			info: "INT8: NULL DIV 3 = NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{0}, []bool{true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{3}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-		},
+		newFunctionCase("INT8: 10 DIV 3 = 3", wantColumn(types.T_int64, []int64{3}),
+			inputColumn(types.T_int8, []int8{10}),
+			inputColumn(types.T_int8, []int8{3})),
+		newFunctionCase("INT8: 10 DIV 0 = NULL", wantColumn(types.T_int64, []int64{0}, 0),
+			inputColumn(types.T_int8, []int8{10}),
+			inputColumn(types.T_int8, []int8{0})),
+		newFunctionCase("INT8: NULL DIV 3 = NULL", wantColumn(types.T_int64, []int64{0}, 0),
+			inputColumn(types.T_int8, []int8{0}, 0),
+			inputColumn(types.T_int8, []int8{3})),
 		// INT16
-		{
-			info: "INT16: 100 DIV 7 = 14",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{100}, []bool{false}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{7}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{14}, []bool{false}),
-		},
-		{
-			info: "INT16: 100 DIV 0 = NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{100}, []bool{false}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-		},
+		newFunctionCase("INT16: 100 DIV 7 = 14", wantColumn(types.T_int64, []int64{14}),
+			inputColumn(types.T_int16, []int16{100}),
+			inputColumn(types.T_int16, []int16{7})),
+		newFunctionCase("INT16: 100 DIV 0 = NULL", wantColumn(types.T_int64, []int64{0}, 0),
+			inputColumn(types.T_int16, []int16{100}),
+			inputColumn(types.T_int16, []int16{0})),
 		// INT32
-		{
-			info: "INT32: 1000 DIV 13 = 76",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{1000}, []bool{false}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{13}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{76}, []bool{false}),
-		},
-		{
-			info: "INT32: 1000 DIV 0 = NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{1000}, []bool{false}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-		},
+		newFunctionCase("INT32: 1000 DIV 13 = 76", wantColumn(types.T_int64, []int64{76}),
+			inputColumn(types.T_int32, []int32{1000}),
+			inputColumn(types.T_int32, []int32{13})),
+		newFunctionCase("INT32: 1000 DIV 0 = NULL", wantColumn(types.T_int64, []int64{0}, 0),
+			inputColumn(types.T_int32, []int32{1000}),
+			inputColumn(types.T_int32, []int32{0})),
 		// UINT8
-		{
-			info: "UINT8: 20 DIV 3 = 6",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{20}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{3}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{6}, []bool{false}),
-		},
-		{
-			info: "UINT8: 20 DIV 0 = NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{20}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-		},
+		newFunctionCase("UINT8: 20 DIV 3 = 6", wantColumn(types.T_int64, []int64{6}),
+			inputColumn(types.T_uint8, []uint8{20}),
+			inputColumn(types.T_uint8, []uint8{3})),
+		newFunctionCase("UINT8: 20 DIV 0 = NULL", wantColumn(types.T_int64, []int64{0}, 0),
+			inputColumn(types.T_uint8, []uint8{20}),
+			inputColumn(types.T_uint8, []uint8{0})),
 		// UINT16
-		{
-			info: "UINT16: 200 DIV 9 = 22",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{200}, []bool{false}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{9}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{22}, []bool{false}),
-		},
-		{
-			info: "UINT16: 200 DIV 0 = NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{200}, []bool{false}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-		},
+		newFunctionCase("UINT16: 200 DIV 9 = 22", wantColumn(types.T_int64, []int64{22}),
+			inputColumn(types.T_uint16, []uint16{200}),
+			inputColumn(types.T_uint16, []uint16{9})),
+		newFunctionCase("UINT16: 200 DIV 0 = NULL", wantColumn(types.T_int64, []int64{0}, 0),
+			inputColumn(types.T_uint16, []uint16{200}),
+			inputColumn(types.T_uint16, []uint16{0})),
 		// UINT32
-		{
-			info: "UINT32: 2000 DIV 17 = 117",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{2000}, []bool{false}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{17}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{117}, []bool{false}),
-		},
-		{
-			info: "UINT32: 2000 DIV 0 = NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{2000}, []bool{false}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-		},
-	}
-
-	for _, tc := range testCases {
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+		newFunctionCase("UINT32: 2000 DIV 17 = 117", wantColumn(types.T_int64, []int64{117}),
+			inputColumn(types.T_uint32, []uint32{2000}),
+			inputColumn(types.T_uint32, []uint32{17})),
+		newFunctionCase("UINT32: 2000 DIV 0 = NULL", wantColumn(types.T_int64, []int64{0}, 0),
+			inputColumn(types.T_uint32, []uint32{2000}),
+			inputColumn(types.T_uint32, []uint32{0})),
+	})
 }
 
 // Test division by zero returns NULL
 func TestDivisionByZeroReturnsNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Integer division by zero (integers are converted to decimal)
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "10.0 / 0.0 should return NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{10.0}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{0.0}, []bool{false}),
+				inputColumn(types.T_float64, []float64{10.0}),
+				inputColumn(types.T_float64, []float64{0.0}),
 			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, []bool{true}), // NULL
+			expect: wantColumn(types.T_float64, []float64{0}, 0), // NULL
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, divFn)
 	}
 
 	// Float division by zero
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "10.5 / 0.0 should return NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{10.5}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{0.0}, []bool{false}),
+				inputColumn(types.T_float64, []float64{10.5}),
+				inputColumn(types.T_float64, []float64{0.0}),
 			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, []bool{true}), // NULL
+			expect: wantColumn(types.T_float64, []float64{0}, 0), // NULL
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, divFn)
 	}
 
 	// Modulo by zero
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "10 % 0 should return NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0}, []bool{false}),
+				int64Col(10),
+				int64Col(0),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0}, []bool{true}), // NULL
+			expect: wantColumn(types.T_int64, []int64{0}, 0), // NULL
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, modFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, modFn)
 	}
 }
 
 // Test integer DIV operator
 func TestIntegerDivOperator(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Signed integer DIV
-	{
-		tc := tcTemp{
-			info: "10 DIV 3 = 3",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, -10, 10}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{3, 3, -3}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{3, -3, -3}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, integerDivFn, wantColumn(types.T_int64, []int64{3, -3, -3}),
+		int64Col(10, -10, 10),
+		int64Col(3, 3, -3))
 
 	// Unsigned integer DIV (returns int64, not uint64)
-	{
-		tc := tcTemp{
-			info: "10 DIV 3 = 3 (unsigned)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{10, 20, 100}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{3, 7, 9}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{3, 2, 11}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, integerDivFn, wantColumn(types.T_int64, []int64{3, 2, 11}),
+		inputColumn(types.T_uint64, []uint64{10, 20, 100}),
+		inputColumn(types.T_uint64, []uint64{3, 7, 9}))
 
 	// Float DIV
-	{
-		tc := tcTemp{
-			info: "10.5 DIV 3.0 = 3",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{10.5, 20.9, 15.1}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{3.0, 7.0, 4.0}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{3, 2, 3}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, integerDivFn, wantColumn(types.T_int64, []int64{3, 2, 3}),
+		inputColumn(types.T_float64, []float64{10.5, 20.9, 15.1}),
+		inputColumn(types.T_float64, []float64{3.0, 7.0, 4.0}))
 
 	// Decimal64 DIV
 	{
 		typ := types.T_decimal64.ToType()
 		typ.Scale = 2
-		tc := tcTemp{
+		tc := functionCase{
 			info: "DECIMAL(10.00) DIV DECIMAL(3.00) = 3",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ,
-					[]types.Decimal64{1000, 2100}, []bool{false, false}), // 10.00, 21.00
-				NewFunctionTestInput(typ,
-					[]types.Decimal64{300, 700}, []bool{false, false}), // 3.00, 7.00
+				NewFunctionTestInput(typ, []types.Decimal64{1000, 2100}, nil), // 10.00, 21.00
+				NewFunctionTestInput(typ, []types.Decimal64{300, 700}, nil),   // 3.00, 7.00
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{3, 3}, []bool{false, false}),
+			expect: wantColumn(types.T_int64, []int64{3, 3}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, integerDivFn)
 	}
 
 	// DIV by zero returns NULL
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "10 DIV 0 should return NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0}, []bool{false}),
+				int64Col(10),
+				int64Col(0),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0}, []bool{true}), // NULL
+			expect: wantColumn(types.T_int64, []int64{0}, 0), // NULL
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, integerDivFn)
 	}
 }
 
@@ -345,24 +209,20 @@ func TestIntegerDivOperatorSupports(t *testing.T) {
 // Test boundary values
 func TestIntegerDivBoundary(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// INT64 min/max - overflow case
 	// MySQL 8.4: MIN_INT64 DIV -1 raises ERROR 1690 (BIGINT value is out of range)
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "INT64 boundary: MIN_INT64 DIV -1 (overflow)",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-9223372036854775808}, []bool{false}), // MIN_INT64
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-1}, []bool{false}),
+				int64Col(-9223372036854775808), // MIN_INT64
+				int64Col(-1),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), true,
-				[]int64{0}, []bool{false}),
+			expect: NewFunctionTestResult(types.T_int64.ToType(), true, []int64{0}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, integerDivFn)
 	}
 
 	// UINT64 overflow (should error per MySQL 8.0 behavior)
@@ -375,97 +235,57 @@ func TestIntegerDivBoundary(t *testing.T) {
 		typ.Scale = 10
 		d1, _ := types.Decimal128FromFloat64(123456789.123456789, 38, 10)
 		d2, _ := types.Decimal128FromFloat64(3.0, 38, 10)
-		tc := tcTemp{
-			info: "DECIMAL128 with scale 10",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ,
-					[]types.Decimal128{d1}, []bool{false}),
-				NewFunctionTestInput(typ,
-					[]types.Decimal128{d2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{41152263}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, integerDivFn, wantColumn(types.T_int64, []int64{41152263}),
+			NewFunctionTestInput(typ, []types.Decimal128{d1}, nil),
+			NewFunctionTestInput(typ, []types.Decimal128{d2}, nil))
 	}
 
 	// Very small divisor
-	{
-		tc := tcTemp{
-			info: "1 DIV 1 = 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, integerDivFn, wantColumn(types.T_int64, []int64{1}), int64Col(1), int64Col(1))
 }
 
 // Test NULL handling
 func TestIntegerDivNullHandling(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// NULL dividend
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "NULL DIV 3 = NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0}, []bool{true}), // NULL
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{3}, []bool{false}),
+				inputColumn(types.T_int64, []int64{0}, 0), // NULL
+				int64Col(3),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0}, []bool{true}), // NULL
+			expect: wantColumn(types.T_int64, []int64{0}, 0), // NULL
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, integerDivFn)
 	}
 
 	// NULL divisor
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "10 DIV NULL = NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0}, []bool{true}), // NULL
+				int64Col(10),
+				inputColumn(types.T_int64, []int64{0}, 0), // NULL
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0}, []bool{true}), // NULL
+			expect: wantColumn(types.T_int64, []int64{0}, 0), // NULL
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, integerDivFn)
 	}
 
 	// Both NULL
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "NULL DIV NULL = NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0}, []bool{true}), // NULL
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0}, []bool{true}), // NULL
+				inputColumn(types.T_int64, []int64{0}, 0), // NULL
+				inputColumn(types.T_int64, []int64{0}, 0), // NULL
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0}, []bool{true}), // NULL
+			expect: wantColumn(types.T_int64, []int64{0}, 0), // NULL
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, integerDivFn)
 	}
 }
 
@@ -547,40 +367,28 @@ func TestIntegerDivNullDividendByZeroStrictMode(t *testing.T) {
 	defer atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, -1)
 
 	// NULL DIV 0 must not raise; the row is NULL.
-	signedNullOverZero := tcTemp{
-		info: "int64: NULL DIV 0 = NULL (strict)",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
-		},
-		expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-	}
+	signedNullOverZero := newFunctionCase("int64: NULL DIV 0 = NULL (strict)",
+		wantColumn(types.T_int64, []int64{0}, 0),
+		inputColumn(types.T_int64, []int64{0}, 0),
+		int64Col(0))
 	tcc := NewFunctionTestCase(proc, signedNullOverZero.inputs, signedNullOverZero.expect, integerDivFn)
 	succeed, info := tcc.Run()
 	require.True(t, succeed, signedNullOverZero.info, info)
 
 	// Unsigned NULL DIV 0 must not raise either.
-	unsignedNullOverZero := tcTemp{
-		info: "uint64: NULL DIV 0 = NULL (strict)",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0}, []bool{true}),
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0}, []bool{false}),
-		},
-		expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-	}
+	unsignedNullOverZero := newFunctionCase("uint64: NULL DIV 0 = NULL (strict)",
+		wantColumn(types.T_int64, []int64{0}, 0),
+		inputColumn(types.T_uint64, []uint64{0}, 0),
+		inputColumn(types.T_uint64, []uint64{0}))
 	tcc = NewFunctionTestCase(proc, unsignedNullOverZero.inputs, unsignedNullOverZero.expect, integerDivFn)
 	succeed, info = tcc.Run()
 	require.True(t, succeed, unsignedNullOverZero.info, info)
 
 	// Mixed batch: a non-NULL 5 DIV 0 in the same batch must still error.
-	nonNullOverZero := tcTemp{
-		info: "int64: [NULL, 5] DIV [0, 0] errors on the non-null row (strict)",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 5}, []bool{true, false}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 0}, []bool{false, false}),
-		},
-		expect: NewFunctionTestResult(types.T_int64.ToType(), true, []int64{0, 0}, []bool{true, false}),
-	}
+	nonNullOverZero := newFunctionCase("int64: [NULL, 5] DIV [0, 0] errors on the non-null row (strict)",
+		NewFunctionTestResult(types.T_int64.ToType(), true, []int64{0, 0}, []bool{true, false}),
+		inputColumn(types.T_int64, []int64{0, 5}, 0),
+		int64Col(0, 0))
 	tcc = NewFunctionTestCase(proc, nonNullOverZero.inputs, nonNullOverZero.expect, integerDivFn)
 	succeed, info = tcc.Run()
 	require.True(t, succeed, nonNullOverZero.info, info)
@@ -621,64 +429,64 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 		{
 			name: "signed integer divide",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{false}),
+				inputColumn(types.T_int64, []int64{0, 0}, 0, 1),
+				constColumn(types.T_int64, []int64{0}),
 			},
 			resultType: types.T_int64.ToType(), fn: integerDivFn,
 		},
 		{
 			name: "unsigned integer divide",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(types.T_uint64.ToType(), []uint64{0}, []bool{false}),
+				inputColumn(types.T_uint64, []uint64{0, 0}, 0, 1),
+				constColumn(types.T_uint64, []uint64{0}),
 			},
 			resultType: types.T_int64.ToType(), fn: integerDivFn,
 		},
 		{
 			name: "float32 divide",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(types.T_float32.ToType(), []float32{0}, []bool{false}),
+				inputColumn(types.T_float32, []float32{0, 0}, 0, 1),
+				constColumn(types.T_float32, []float32{0}),
 			},
 			resultType: types.T_float32.ToType(), fn: divFn,
 		},
 		{
 			name: "float32 integer divide",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(types.T_float32.ToType(), []float32{0}, []bool{false}),
+				inputColumn(types.T_float32, []float32{0, 0}, 0, 1),
+				constColumn(types.T_float32, []float32{0}),
 			},
 			resultType: types.T_int64.ToType(), fn: integerDivFn,
 		},
 		{
 			name: "float32 modulo",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(types.T_float32.ToType(), []float32{0}, []bool{false}),
+				inputColumn(types.T_float32, []float32{0, 0}, 0, 1),
+				constColumn(types.T_float32, []float32{0}),
 			},
 			resultType: types.T_float32.ToType(), fn: modFn,
 		},
 		{
 			name: "float64 divide",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(types.T_float64.ToType(), []float64{0}, []bool{false}),
+				inputColumn(types.T_float64, []float64{0, 0}, 0, 1),
+				constColumn(types.T_float64, []float64{0}),
 			},
 			resultType: types.T_float64.ToType(), fn: divFn,
 		},
 		{
 			name: "float64 integer divide",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(types.T_float64.ToType(), []float64{0}, []bool{false}),
+				inputColumn(types.T_float64, []float64{0, 0}, 0, 1),
+				constColumn(types.T_float64, []float64{0}),
 			},
 			resultType: types.T_int64.ToType(), fn: integerDivFn,
 		},
 		{
 			name: "float64 modulo",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(types.T_float64.ToType(), []float64{0}, []bool{false}),
+				inputColumn(types.T_float64, []float64{0, 0}, 0, 1),
+				constColumn(types.T_float64, []float64{0}),
 			},
 			resultType: types.T_float64.ToType(), fn: modFn,
 		},
@@ -686,7 +494,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			name: "decimal64 divide",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(decimal64Type, []types.Decimal64{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, []bool{false}),
+				NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, nil),
 			},
 			resultType: decimal64DivType, fn: divFn,
 		},
@@ -694,7 +502,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			name: "decimal64 integer divide",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(decimal64Type, []types.Decimal64{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, []bool{false}),
+				NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, nil),
 			},
 			resultType: types.T_int64.ToType(), fn: integerDivFn,
 		},
@@ -702,7 +510,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			name: "decimal64 modulo",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(decimal64Type, []types.Decimal64{0, 0}, []bool{true, true}),
-				NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, []bool{false}),
+				NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, nil),
 			},
 			resultType: decimal64Type, fn: modFn,
 		},
@@ -710,7 +518,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			name: "decimal128 divide",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(decimal128Type, []types.Decimal128{{}, {}}, []bool{true, true}),
-				NewFunctionTestConstInput(decimal128Type, []types.Decimal128{{}}, []bool{false}),
+				NewFunctionTestConstInput(decimal128Type, []types.Decimal128{{}}, nil),
 			},
 			resultType: decimal128DivType, fn: divFn,
 		},
@@ -718,7 +526,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			name: "decimal128 integer divide",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(decimal128Type, []types.Decimal128{{}, {}}, []bool{true, true}),
-				NewFunctionTestConstInput(decimal128Type, []types.Decimal128{{}}, []bool{false}),
+				NewFunctionTestConstInput(decimal128Type, []types.Decimal128{{}}, nil),
 			},
 			resultType: types.T_int64.ToType(), fn: integerDivFn,
 		},
@@ -726,7 +534,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			name: "decimal128 modulo",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(decimal128Type, []types.Decimal128{{}, {}}, []bool{true, true}),
-				NewFunctionTestConstInput(decimal128Type, []types.Decimal128{{}}, []bool{false}),
+				NewFunctionTestConstInput(decimal128Type, []types.Decimal128{{}}, nil),
 			},
 			resultType: decimal128Type, fn: modFn,
 		},
@@ -734,7 +542,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			name: "decimal256 divide",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(decimal256Type, []types.Decimal256{{}, {}}, []bool{true, true}),
-				NewFunctionTestConstInput(decimal256Type, []types.Decimal256{{}}, []bool{false}),
+				NewFunctionTestConstInput(decimal256Type, []types.Decimal256{{}}, nil),
 			},
 			resultType: decimal256DivType, fn: divFn,
 		},
@@ -742,7 +550,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			name: "decimal256 integer divide",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(decimal256Type, []types.Decimal256{{}, {}}, []bool{true, true}),
-				NewFunctionTestConstInput(decimal256Type, []types.Decimal256{{}}, []bool{false}),
+				NewFunctionTestConstInput(decimal256Type, []types.Decimal256{{}}, nil),
 			},
 			resultType: types.T_int64.ToType(), fn: integerDivFn,
 		},
@@ -750,7 +558,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			name: "decimal256 modulo",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(decimal256Type, []types.Decimal256{{}, {}}, []bool{true, true}),
-				NewFunctionTestConstInput(decimal256Type, []types.Decimal256{{}}, []bool{false}),
+				NewFunctionTestConstInput(decimal256Type, []types.Decimal256{{}}, nil),
 			},
 			resultType: decimal256Type, fn: modFn,
 		},
@@ -775,8 +583,8 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 	maskSecondRow := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}}
 	maskedTC := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{0, 5}, []bool{true, false}),
-			NewFunctionTestConstInput(types.T_float64.ToType(), []float64{0}, []bool{false}),
+			inputColumn(types.T_float64, []float64{0, 5}, 0),
+			constColumn(types.T_float64, []float64{0}),
 		},
 		NewFunctionTestResult(types.T_float64.ToType(), false, nil, nil), divFn)
 	require.NoError(t, maskedTC.result.PreExtendAndReset(2))
@@ -788,7 +596,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 	mixedTC := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(decimal64Type, []types.Decimal64{0, 500}, []bool{true, false}),
-			NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, []bool{false}),
+			NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, nil),
 		},
 		NewFunctionTestResult(types.T_decimal128.ToType(), false, nil, nil), divFn)
 	require.NoError(t, mixedTC.result.PreExtendAndReset(2))
@@ -799,7 +607,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 	nonStrictTC := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(decimal64Type, []types.Decimal64{0, 500}, []bool{true, false}),
-			NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, []bool{false}),
+			NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, nil),
 		},
 		NewFunctionTestResult(types.T_decimal128.ToType(), false, nil, nil), divFn)
 	require.NoError(t, nonStrictTC.result.PreExtendAndReset(2))
@@ -809,75 +617,44 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 
 // TestIntegerDivConstantVector tests DIV with constant vectors (column DIV constant, constant DIV column)
 func TestIntegerDivConstantVector(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	testCases := []tcTemp{
+	runFunctionCases(t, integerDivFn, []functionCase{
 		// Column DIV Constant (INT8)
-		{
-			info: "INT8 column DIV constant: [10,20,30] DIV 3",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{10, 20, 30}, []bool{false, false, false}),
-				NewFunctionTestConstInput(types.T_int8.ToType(), []int8{3}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{3, 6, 10}, []bool{false, false, false}),
-		},
+		newFunctionCase("INT8 column DIV constant: [10,20,30] DIV 3",
+			wantColumn(types.T_int64, []int64{3, 6, 10}),
+			inputColumn(types.T_int8, []int8{10, 20, 30}),
+			constColumn(types.T_int8, []int8{3})),
 		// Constant DIV Column (INT16)
-		{
-			info: "INT16 constant DIV column: 100 DIV [2,4,5]",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_int16.ToType(), []int16{100}, []bool{false}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{2, 4, 5}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{50, 25, 20}, []bool{false, false, false}),
-		},
+		newFunctionCase("INT16 constant DIV column: 100 DIV [2,4,5]",
+			wantColumn(types.T_int64, []int64{50, 25, 20}),
+			constColumn(types.T_int16, []int16{100}),
+			inputColumn(types.T_int16, []int16{2, 4, 5})),
 		// Column DIV Constant 0 (INT32)
-		{
-			info: "INT32 column DIV 0: [10,20,30] DIV 0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{10, 20, 30}, []bool{false, false, false}),
-				NewFunctionTestConstInput(types.T_int32.ToType(), []int32{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 0}, []bool{true, true, true}),
-		},
+		newFunctionCase("INT32 column DIV 0: [10,20,30] DIV 0",
+			wantColumn(types.T_int64, []int64{0, 0, 0}, 0, 1, 2),
+			inputColumn(types.T_int32, []int32{10, 20, 30}),
+			constColumn(types.T_int32, []int32{0})),
 		// Constant DIV Column with 0 (UINT8)
-		{
-			info: "UINT8 constant DIV column with 0: 100 DIV [2,0,5]",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_uint8.ToType(), []uint8{100}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{2, 0, 5}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{50, 0, 20}, []bool{false, true, false}),
-		},
+		newFunctionCase("UINT8 constant DIV column with 0: 100 DIV [2,0,5]",
+			wantColumn(types.T_int64, []int64{50, 0, 20}, 1),
+			constColumn(types.T_uint8, []uint8{100}),
+			inputColumn(types.T_uint8, []uint8{2, 0, 5})),
 		// Constant DIV Constant (UINT16)
-		{
-			info: "UINT16 constant DIV constant: 200 DIV 7",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_uint16.ToType(), []uint16{200}, []bool{false}),
-				NewFunctionTestConstInput(types.T_uint16.ToType(), []uint16{7}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{28}, []bool{false}),
-		},
+		newFunctionCase("UINT16 constant DIV constant: 200 DIV 7",
+			wantColumn(types.T_int64, []int64{28}),
+			constColumn(types.T_uint16, []uint16{200}),
+			constColumn(types.T_uint16, []uint16{7})),
 		// Large batch with constant (UINT32)
-		{
-			info: "UINT32 large batch DIV constant: [1000,2000,3000,4000] DIV 100",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{1000, 2000, 3000, 4000}, []bool{false, false, false, false}),
-				NewFunctionTestConstInput(types.T_uint32.ToType(), []uint32{100}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{10, 20, 30, 40}, []bool{false, false, false, false}),
-		},
-	}
-
-	for _, tc := range testCases {
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+		newFunctionCase("UINT32 large batch DIV constant: [1000,2000,3000,4000] DIV 100",
+			wantColumn(types.T_int64, []int64{10, 20, 30, 40}),
+			inputColumn(types.T_uint32, []uint32{1000, 2000, 3000, 4000}),
+			constColumn(types.T_uint32, []uint32{100})),
+	})
 }
 
 // TestDecimal128NegativeDivision tests negative Decimal128 DIV operations
 func TestDecimal128NegativeDivision(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	typ := types.T_decimal128.ToType()
 	typ.Scale = 2
@@ -892,59 +669,38 @@ func TestDecimal128NegativeDivision(t *testing.T) {
 	d8, _ := types.ParseDecimal128("-7.00", 38, 2)
 	d9, _ := types.ParseDecimal128("-98.00", 38, 2) // -98 / -7 = 14 exactly
 
-	testCases := []tcTemp{
-		{
-			info: "Negative DECIMAL128: -12.00 DIV 3.00 = -4",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal128{d1}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal128{d2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-4}, []bool{false}),
-		},
-		{
-			info: "Negative DECIMAL128: -20.00 DIV 4.00 = -5",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal128{d3}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal128{d4}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-5}, []bool{false}),
-		},
-		{
-			info: "Negative DECIMAL128: -98.00 DIV 7.00 = -14",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal128{d5}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal128{d6}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-14}, []bool{false}),
-		},
-		{
-			info: "Positive DIV Negative DECIMAL128: 98.00 DIV -7.00 = -14",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal128{d7}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal128{d8}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-14}, []bool{false}),
-		},
-		{
-			info: "Negative DIV Negative DECIMAL128: -98.00 DIV -7.00 = 14",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal128{d9}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal128{d8}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{14}, []bool{false}),
-		},
+	testCases := []functionCase{
+		newFunctionCase("Negative DECIMAL128: -12.00 DIV 3.00 = -4",
+			wantColumn(types.T_int64, []int64{-4}),
+			NewFunctionTestInput(typ, []types.Decimal128{d1}, nil),
+			NewFunctionTestInput(typ, []types.Decimal128{d2}, nil)),
+		newFunctionCase("Negative DECIMAL128: -20.00 DIV 4.00 = -5",
+			wantColumn(types.T_int64, []int64{-5}),
+			NewFunctionTestInput(typ, []types.Decimal128{d3}, nil),
+			NewFunctionTestInput(typ, []types.Decimal128{d4}, nil)),
+		newFunctionCase("Negative DECIMAL128: -98.00 DIV 7.00 = -14",
+			wantColumn(types.T_int64, []int64{-14}),
+			NewFunctionTestInput(typ, []types.Decimal128{d5}, nil),
+			NewFunctionTestInput(typ, []types.Decimal128{d6}, nil)),
+		newFunctionCase("Positive DIV Negative DECIMAL128: 98.00 DIV -7.00 = -14",
+			wantColumn(types.T_int64, []int64{-14}),
+			NewFunctionTestInput(typ, []types.Decimal128{d7}, nil),
+			NewFunctionTestInput(typ, []types.Decimal128{d8}, nil)),
+		newFunctionCase("Negative DIV Negative DECIMAL128: -98.00 DIV -7.00 = 14",
+			wantColumn(types.T_int64, []int64{14}),
+			NewFunctionTestInput(typ, []types.Decimal128{d9}, nil),
+			NewFunctionTestInput(typ, []types.Decimal128{d8}, nil)),
 	}
 
 	for _, tc := range testCases {
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, integerDivFn)
 	}
 }
 
 // TestDecimal64NegativeDivision tests negative Decimal64 DIV operations
 func TestDecimal64NegativeDivision(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	typ := types.T_decimal64.ToType()
 	typ.Scale = 2
@@ -958,53 +714,31 @@ func TestDecimal64NegativeDivision(t *testing.T) {
 	d7, _ := types.ParseDecimal64("98.00", 10, 2)
 	d8, _ := types.ParseDecimal64("-7.00", 10, 2)
 
-	testCases := []tcTemp{
-		{
-			info: "Negative DECIMAL64: -12.00 DIV 3.00 = -4",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal64{d1}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal64{d2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-4}, []bool{false}),
-		},
-		{
-			info: "Negative DECIMAL64: -20.00 DIV 4.00 = -5",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal64{d3}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal64{d4}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-5}, []bool{false}),
-		},
-		{
-			info: "Negative DECIMAL64: -98.00 DIV 7.00 = -14",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal64{d5}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal64{d6}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-14}, []bool{false}),
-		},
-		{
-			info: "Positive DIV Negative DECIMAL64: 98.00 DIV -7.00 = -14",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal64{d7}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal64{d8}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-14}, []bool{false}),
-		},
-		{
-			info: "Negative DIV Negative DECIMAL64: -98.00 DIV -7.00 = 14",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(typ, []types.Decimal64{d5}, []bool{false}),
-				NewFunctionTestInput(typ, []types.Decimal64{d8}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{14}, []bool{false}),
-		},
+	testCases := []functionCase{
+		newFunctionCase("Negative DECIMAL64: -12.00 DIV 3.00 = -4",
+			wantColumn(types.T_int64, []int64{-4}),
+			NewFunctionTestInput(typ, []types.Decimal64{d1}, nil),
+			NewFunctionTestInput(typ, []types.Decimal64{d2}, nil)),
+		newFunctionCase("Negative DECIMAL64: -20.00 DIV 4.00 = -5",
+			wantColumn(types.T_int64, []int64{-5}),
+			NewFunctionTestInput(typ, []types.Decimal64{d3}, nil),
+			NewFunctionTestInput(typ, []types.Decimal64{d4}, nil)),
+		newFunctionCase("Negative DECIMAL64: -98.00 DIV 7.00 = -14",
+			wantColumn(types.T_int64, []int64{-14}),
+			NewFunctionTestInput(typ, []types.Decimal64{d5}, nil),
+			NewFunctionTestInput(typ, []types.Decimal64{d6}, nil)),
+		newFunctionCase("Positive DIV Negative DECIMAL64: 98.00 DIV -7.00 = -14",
+			wantColumn(types.T_int64, []int64{-14}),
+			NewFunctionTestInput(typ, []types.Decimal64{d7}, nil),
+			NewFunctionTestInput(typ, []types.Decimal64{d8}, nil)),
+		newFunctionCase("Negative DIV Negative DECIMAL64: -98.00 DIV -7.00 = 14",
+			wantColumn(types.T_int64, []int64{14}),
+			NewFunctionTestInput(typ, []types.Decimal64{d5}, nil),
+			NewFunctionTestInput(typ, []types.Decimal64{d8}, nil)),
 	}
 
 	for _, tc := range testCases {
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, integerDivFn)
 	}
 }
 
@@ -1012,6 +746,7 @@ func TestDecimal64NegativeDivision(t *testing.T) {
 // This tests the actual function implementation, not Go's native division
 func TestUint64DivConsistency(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	testCases := []struct {
 		name     string
 		v1       uint64
@@ -1025,21 +760,9 @@ func TestUint64DivConsistency(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			tc := tcTemp{
-				info: fmt.Sprintf("uint64 DIV: %d DIV %d = %d", tc.v1, tc.v2, tc.expected),
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_uint64.ToType(),
-						[]uint64{tc.v1}, []bool{false}),
-					NewFunctionTestInput(types.T_uint64.ToType(),
-						[]uint64{tc.v2}, []bool{false}),
-				},
-				expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-					[]int64{tc.expected},
-					[]bool{false}),
-			}
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, tc.info, info)
+			requireFunction(t, proc, integerDivFn, wantColumn(types.T_int64, []int64{tc.expected}),
+				inputColumn(types.T_uint64, []uint64{tc.v1}),
+				inputColumn(types.T_uint64, []uint64{tc.v2}))
 		})
 	}
 }

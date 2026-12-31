@@ -104,8 +104,18 @@ func Test_BuiltIn_RegularLike(t *testing.T) {
 
 }
 
+func requireIllegalRegexpArgument(t *testing.T, err error) {
+	t.Helper()
+	var moErr *moerr.Error
+	require.ErrorAs(t, err, &moErr)
+	require.Equal(t, uint16(3685), moErr.MySQLCode())
+	require.Equal(t, "HY000", moErr.SqlState())
+	require.Equal(t, "Illegal argument to a regular expression.", moErr.Error())
+}
+
 func Test_BuiltIn_RegexpLikeRejectsEmptyPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	for _, tc := range []struct {
 		name   string
@@ -114,42 +124,29 @@ func Test_BuiltIn_RegexpLikeRejectsEmptyPattern(t *testing.T) {
 		{
 			name: "two_arguments",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{false}),
+				varcharCol("abc"),
+				varcharCol(""),
 			},
 		},
 		{
 			name: "three_arguments",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"i"}, []bool{false}),
+				varcharCol("abc"),
+				varcharCol(""),
+				varcharCol("i"),
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(
-				proc,
-				tc.inputs,
-				NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, []bool{false}),
-				newOpBuiltInRegexp().builtInRegexpLike,
-			)
-
-			require.NoError(t, tcc.result.PreExtendAndReset(tcc.fnLength))
-			_, err := tcc.DebugRun()
-			require.Error(t, err)
-
-			var moErr *moerr.Error
-			require.ErrorAs(t, err, &moErr)
-			require.Equal(t, uint16(3685), moErr.MySQLCode())
-			require.Equal(t, "HY000", moErr.SqlState())
-			require.Equal(t, "Illegal argument to a regular expression.", moErr.Error())
+			err := requireFunctionError(t, proc, newOpBuiltInRegexp().builtInRegexpLike, types.T_bool, tc.inputs...)
+			requireIllegalRegexpArgument(t, err)
 		})
 	}
 }
 
 func Test_BuiltIn_RegMatchRejectsEmptyPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	for _, tc := range []struct {
 		name string
@@ -159,43 +156,18 @@ func Test_BuiltIn_RegMatchRejectsEmptyPattern(t *testing.T) {
 		{name: "not_reg_match", fn: newOpBuiltInRegexp().builtInNotRegMatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc"}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, []bool{false}),
-				tc.fn,
-			)
-
-			require.NoError(t, tcc.result.PreExtendAndReset(tcc.fnLength))
-			_, err := tcc.DebugRun()
-			require.Error(t, err)
-
-			var moErr *moerr.Error
-			require.ErrorAs(t, err, &moErr)
-			require.Equal(t, uint16(3685), moErr.MySQLCode())
-			require.Equal(t, "HY000", moErr.SqlState())
-			require.Equal(t, "Illegal argument to a regular expression.", moErr.Error())
+			err := requireFunctionError(t, proc, tc.fn, types.T_bool, varcharCol("abc"), varcharCol(""))
+			requireIllegalRegexpArgument(t, err)
 		})
 	}
 }
 
 func Test_BuiltIn_RegMatchPreservesNullPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tcc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc"}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
-		newOpBuiltInRegexp().builtInRegMatch,
-	)
-
-	succeed, errInfo := tcc.Run()
-	require.True(t, succeed, errInfo)
+	requireFunction(t, proc, newOpBuiltInRegexp().builtInRegMatch,
+		wantColumn(types.T_bool, []bool{false}, 0),
+		varcharCol("abc"),
+		inputColumn(types.T_varchar, []string{""}, 0))
 }
 
 func Test_BuiltIn_RegMatchPreservesValidPatterns(t *testing.T) {
@@ -211,18 +183,9 @@ func Test_BuiltIn_RegMatchPreservesValidPatterns(t *testing.T) {
 		{name: "not_reg_match", pattern: "^z", expected: true, fn: newOpBuiltInRegexp().builtInNotRegMatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc"}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.pattern}, []bool{false}),
-				},
-				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.expected}, []bool{false}),
-				tc.fn,
-			)
-
-			succeed, errInfo := tcc.Run()
-			require.True(t, succeed, errInfo)
+			requireFunction(t, proc, tc.fn, wantColumn(types.T_bool, []bool{tc.expected}),
+				varcharCol("abc"),
+				varcharCol(tc.pattern))
 		})
 	}
 }
@@ -297,79 +260,79 @@ func Test_BuiltIn_LikeWithEscape(t *testing.T) {
 		{
 			name: "constant escape",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a_b", "axb"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a!_b", "a!_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"!", "!"}, nil),
+				varcharCol("a_b", "axb"),
+				constColumn(types.T_varchar, []string{"a!_b", "a!_b"}),
+				constColumn(types.T_varchar, []string{"!", "!"}),
 			},
-			expected: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, nil),
+			expected: wantColumn(types.T_bool, []bool{true, false}),
 			fn:       newOpBuiltInRegexp().likeFn,
 		},
 		{
 			name: "empty escape",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"axb"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, nil),
+				varcharCol("axb"),
+				constColumn(types.T_varchar, []string{"a_b"}),
+				constColumn(types.T_varchar, []string{""}),
 			},
-			expected: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
+			expected: wantColumn(types.T_bool, []bool{true}),
 			fn:       newOpBuiltInRegexp().likeFn,
 		},
 		{
 			name: "null escape disables escaping",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"axb"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+				varcharCol("axb"),
+				constColumn(types.T_varchar, []string{"a_b"}),
+				constColumn(types.T_varchar, []string{""}, 0),
 			},
-			expected: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
+			expected: wantColumn(types.T_bool, []bool{true}),
 			fn:       newOpBuiltInRegexp().likeFn,
 		},
 		{
 			name: "null escape leaves escape byte literal",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a!_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+				varcharCol("a_b"),
+				constColumn(types.T_varchar, []string{"a!_b"}),
+				constColumn(types.T_varchar, []string{""}, 0),
 			},
-			expected: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, nil),
+			expected: wantColumn(types.T_bool, []bool{false}),
 			fn:       newOpBuiltInRegexp().likeFn,
 		},
 		{
 			name: "null escape preserves null value propagation",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+				inputColumn(types.T_varchar, []string{""}, 0),
+				constColumn(types.T_varchar, []string{"a_b"}),
+				constColumn(types.T_varchar, []string{""}, 0),
 			},
-			expected: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
+			expected: wantColumn(types.T_bool, []bool{false}, 0),
 			fn:       newOpBuiltInRegexp().likeFn,
 		},
 		{
 			name: "null escape preserves null pattern propagation",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"axb"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+				varcharCol("axb"),
+				constColumn(types.T_varchar, []string{""}, 0),
+				constColumn(types.T_varchar, []string{""}, 0),
 			},
-			expected: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
+			expected: wantColumn(types.T_bool, []bool{false}, 0),
 			fn:       newOpBuiltInRegexp().likeFn,
 		},
 		{
 			name: "ilike null escape disables escaping",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"AXB"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+				varcharCol("AXB"),
+				constColumn(types.T_varchar, []string{"a_b"}),
+				constColumn(types.T_varchar, []string{""}, 0),
 			},
-			expected: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
+			expected: wantColumn(types.T_bool, []bool{true}),
 			fn:       newOpBuiltInRegexp().iLikeFn,
 		},
 		{
 			name: "nonconstant escape",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a!_b"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"!"}, nil),
+				varcharCol("a_b"),
+				constColumn(types.T_varchar, []string{"a!_b"}),
+				varcharCol("!"),
 			},
 			expected: NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
 			fn:       newOpBuiltInRegexp().likeFn,
@@ -377,9 +340,9 @@ func Test_BuiltIn_LikeWithEscape(t *testing.T) {
 		{
 			name: "multicharacter escape",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a!_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"!!"}, nil),
+				varcharCol("a_b"),
+				constColumn(types.T_varchar, []string{"a!_b"}),
+				constColumn(types.T_varchar, []string{"!!"}),
 			},
 			expected: NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
 			fn:       newOpBuiltInRegexp().likeFn,
@@ -387,20 +350,18 @@ func Test_BuiltIn_LikeWithEscape(t *testing.T) {
 		{
 			name: "ilike preserves case-sensitive escape recognition",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"A_B", "AXB"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"aX_b", "aX_b"}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"X", "X"}, nil),
+				varcharCol("A_B", "AXB"),
+				constColumn(types.T_varchar, []string{"aX_b", "aX_b"}),
+				constColumn(types.T_varchar, []string{"X", "X"}),
 			},
-			expected: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, nil),
+			expected: wantColumn(types.T_bool, []bool{true, false}),
 			fn:       newOpBuiltInRegexp().iLikeFn,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, tc.inputs, tc.expected, tc.fn)
-			succeed, errInfo := tcc.Run()
-			require.True(t, succeed, errInfo)
+			requireFunction(t, proc, tc.fn, tc.expected, tc.inputs...)
 		})
 	}
 }
@@ -433,18 +394,11 @@ func Test_BuiltIn_LikeWithEscapeSQLMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			tc.configure(proc)
-			tcc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"axb"}, nil),
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, nil),
-				},
+			requireFunction(t, proc, newOpBuiltInRegexp().likeFn,
 				NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
-				newOpBuiltInRegexp().likeFn,
-			)
-			succeed, errInfo := tcc.Run()
-			require.True(t, succeed, errInfo)
+				varcharCol("axb"),
+				constColumn(types.T_varchar, []string{"a_b"}),
+				constColumn(types.T_varchar, []string{""}))
 		})
 	}
 }
@@ -457,18 +411,11 @@ func Test_BuiltIn_LikeWithNullEscapeSQLMode(t *testing.T) {
 		resolverCalled = true
 		return "NO_BACKSLASH_ESCAPES", nil
 	})
-	tcc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"axb"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_b"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
-		newOpBuiltInRegexp().likeFn,
-	)
-	succeed, errInfo := tcc.Run()
-	require.True(t, succeed, errInfo)
+	requireFunction(t, proc, newOpBuiltInRegexp().likeFn,
+		wantColumn(types.T_bool, []bool{true}),
+		varcharCol("axb"),
+		constColumn(types.T_varchar, []string{"a_b"}),
+		constColumn(types.T_varchar, []string{""}, 0))
 	require.False(t, resolverCalled, "NULL ESCAPE must bypass explicit-empty SQL-mode validation")
 }
 
@@ -612,9 +559,10 @@ func TestMixedCaseMatchM4A(t *testing.T) {
 		typ := types.T_varchar.ToType()
 		typ.Charset = charset
 		for _, fn := range []fEvalFn{newOpBuiltInRegexp().builtInRegMatch, newOpBuiltInRegexp().likeFn} {
-			tc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(typ, []string{"AbC"}, nil), NewFunctionTestInput(typ, []string{"abc"}, nil)}, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{charset == types.CharsetUTF8}, nil), fn)
-			ok, info := tc.Run()
-			require.True(t, ok, info)
+			requireFunction(t, proc, fn,
+				wantColumn(types.T_bool, []bool{charset == types.CharsetUTF8}),
+				NewFunctionTestInput(typ, []string{"AbC"}, nil),
+				NewFunctionTestInput(typ, []string{"abc"}, nil))
 		}
 	}
 }
@@ -666,8 +614,7 @@ func TestLikeUnderscoreConsumesCharacterInBinCollation(t *testing.T) {
 					check := NewFunctionTestCase(proc, []FunctionTestInput{
 						NewFunctionTestInput(subject, []string{tc.value, "", tc.value}, []bool{false, false, true}),
 						pattern,
-					}, NewFunctionTestResult(types.T_bool.ToType(), false,
-						[]bool{charset == types.CharsetUTF8MB4Bin, false, false}, []bool{false, false, true}),
+					}, wantColumn(types.T_bool, []bool{charset == types.CharsetUTF8MB4Bin, false, false}, 2),
 						newOpBuiltInRegexp().likeFn)
 					ok, info := check.RunAndFree()
 					require.True(t, ok, "charset %d constant %v: %s", charset, constant, info)
@@ -704,10 +651,9 @@ func TestRegexpLikeUsesEffectiveCollationUnlessOverridden(t *testing.T) {
 			if tc.flags != nil {
 				args = append(args, NewFunctionTestConstInput(text, []string{*tc.flags}, nil))
 			}
-			check := NewFunctionTestCase(proc, args, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.want}, nil),
-				newOpBuiltInRegexp().builtInRegexpLike)
-			ok, info := check.RunAndFree()
-			require.True(t, ok, info)
+			requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpLike,
+				wantColumn(types.T_bool, []bool{tc.want}),
+				args...)
 		})
 	}
 }
@@ -920,9 +866,6 @@ func Test_BuiltIn_RegexpMatchTypeParser(t *testing.T) {
 func Test_BuiltIn_RegexpInstrMatchType(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
-	str := types.T_varchar.ToType()
-	i64 := types.T_int64.ToType()
-	i8 := types.T_int8.ToType()
 
 	for _, tc := range []struct {
 		name     string
@@ -969,56 +912,45 @@ func Test_BuiltIn_RegexpInstrMatchType(t *testing.T) {
 			subjNulls := []bool{tc.nullSubj}
 			mtNulls := []bool{tc.nullMT}
 			resNulls := []bool{tc.nullMT || tc.nullSubj}
-			check := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(str, []string{tc.subject}, subjNulls),
-				NewFunctionTestInput(str, []string{tc.pattern}, nil),
-				NewFunctionTestInput(i64, []int64{tc.pos}, nil),
-				NewFunctionTestInput(i64, []int64{tc.occ}, nil),
-				NewFunctionTestInput(i8, []int8{tc.retOpt}, nil),
-				NewFunctionTestInput(str, []string{tc.mt}, mtNulls),
-			}, NewFunctionTestResult(i64, tc.wantErr, []int64{tc.want}, resNulls),
-				newOpBuiltInRegexp().builtInRegexpInstr)
-			ok, info := check.RunAndFree()
-			require.True(t, ok, info)
+			requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+				NewFunctionTestResult(types.T_int64.ToType(), tc.wantErr, []int64{tc.want}, resNulls),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.subject}, subjNulls),
+				varcharCol(tc.pattern),
+				int64Col(tc.pos),
+				int64Col(tc.occ),
+				inputColumn(types.T_int8, []int8{tc.retOpt}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.mt}, mtNulls))
 		})
 	}
 
 	// Non-const per-row match_type vector including NULL row.
 	t.Run("non_const_per_row_match_type", func(t *testing.T) {
-		check := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{"Abc abc", "Abc abc", "a\nb", "a\nb", "Abc abc", "Abc abc"}, nil),
-			NewFunctionTestInput(str, []string{"abc", "abc", "^b", "a.b", "abc", "abc"}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1, 1, 1, 1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1, 1, 1, 1, 1}, nil),
-			NewFunctionTestInput(i8, []int8{0, 0, 0, 0, 0, 0}, nil),
-			NewFunctionTestInput(str, []string{"i", "c", "mu", "n", "", ""}, []bool{false, false, false, false, false, true}),
-		}, NewFunctionTestResult(i64, false, []int64{1, 5, 3, 1, 5, 0}, []bool{false, false, false, false, false, true}),
-			newOpBuiltInRegexp().builtInRegexpInstr)
-		ok, info := check.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+			wantColumn(types.T_int64, []int64{1, 5, 3, 1, 5, 0}, 5),
+			varcharCol("Abc abc", "Abc abc", "a\nb", "a\nb", "Abc abc", "Abc abc"),
+			varcharCol("abc", "abc", "^b", "a.b", "abc", "abc"),
+			int64Col(1, 1, 1, 1, 1, 1),
+			int64Col(1, 1, 1, 1, 1, 1),
+			inputColumn(types.T_int8, []int8{0, 0, 0, 0, 0, 0}),
+			inputColumn(types.T_varchar, []string{"i", "c", "mu", "n", "", ""}, 5))
 	})
 
 	// Const NULL match_type fast path.
 	t.Run("const_null_match_type", func(t *testing.T) {
-		check := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{"Abc", "Def"}, nil),
-			NewFunctionTestInput(str, []string{"[", "["}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i8, []int8{0, 0}, nil),
-			NewFunctionTestConstInput(str, []string{""}, []bool{true}),
-		}, NewFunctionTestResult(i64, false, []int64{0, 0}, []bool{true, true}),
-			newOpBuiltInRegexp().builtInRegexpInstr)
-		ok, info := check.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+			wantColumn(types.T_int64, []int64{0, 0}, 0, 1),
+			varcharCol("Abc", "Def"),
+			varcharCol("[", "["),
+			int64Col(1, 1),
+			int64Col(1, 1),
+			inputColumn(types.T_int8, []int8{0, 0}),
+			constColumn(types.T_varchar, []string{""}, 0))
 	})
 }
 
 func Test_BuiltIn_RegexpSubstrMatchType(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
-	str := types.T_varchar.ToType()
-	i64 := types.T_int64.ToType()
 
 	for _, tc := range []struct {
 		name     string
@@ -1055,50 +987,39 @@ func Test_BuiltIn_RegexpSubstrMatchType(t *testing.T) {
 		{name: "huge_occurrence_no_oom", subject: "abc", pattern: "a", pos: 1, occ: 1 << 40, mt: "i", wantNull: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			check := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(str, []string{tc.subject}, []bool{tc.nullSubj}),
-				NewFunctionTestInput(str, []string{tc.pattern}, nil),
-				NewFunctionTestInput(i64, []int64{tc.pos}, nil),
-				NewFunctionTestInput(i64, []int64{tc.occ}, nil),
-				NewFunctionTestInput(str, []string{tc.mt}, []bool{tc.nullMT}),
-			}, NewFunctionTestResult(str, tc.wantErr, []string{tc.want}, []bool{tc.wantNull}),
-				newOpBuiltInRegexp().builtInRegexpSubstr)
-			ok, info := check.RunAndFree()
-			require.True(t, ok, info)
+			requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpSubstr,
+				NewFunctionTestResult(types.T_varchar.ToType(), tc.wantErr, []string{tc.want}, []bool{tc.wantNull}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.subject}, []bool{tc.nullSubj}),
+				varcharCol(tc.pattern),
+				int64Col(tc.pos),
+				int64Col(tc.occ),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.mt}, []bool{tc.nullMT}))
 		})
 	}
 
 	// Non-const per-row match_type vector including NULL row and const NULL fast path.
 	t.Run("non_const_and_const_null_match_type", func(t *testing.T) {
-		check := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{"Abc", "Abc", "a\nb", "Abc"}, nil),
-			NewFunctionTestInput(str, []string{"abc", "abc", "^b", "abc"}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1, 3, 1}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1, 1, 1}, nil),
-			NewFunctionTestInput(str, []string{"i", "c", "m", ""}, []bool{false, false, false, true}),
-		}, NewFunctionTestResult(str, false, []string{"Abc", "", "b", ""}, []bool{false, true, false, true}),
-			newOpBuiltInRegexp().builtInRegexpSubstr)
-		ok, info := check.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpSubstr,
+			wantColumn(types.T_varchar, []string{"Abc", "", "b", ""}, 1, 3),
+			varcharCol("Abc", "Abc", "a\nb", "Abc"),
+			varcharCol("abc", "abc", "^b", "abc"),
+			int64Col(1, 1, 3, 1),
+			int64Col(1, 1, 1, 1),
+			inputColumn(types.T_varchar, []string{"i", "c", "m", ""}, 3))
 
-		constNull := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{"Abc", "Def"}, nil),
-			NewFunctionTestInput(str, []string{"[", "["}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestConstInput(str, []string{""}, []bool{true}),
-		}, NewFunctionTestResult(str, false, []string{"", ""}, []bool{true, true}),
-			newOpBuiltInRegexp().builtInRegexpSubstr)
-		ok, info = constNull.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpSubstr,
+			wantColumn(types.T_varchar, []string{"", ""}, 0, 1),
+			varcharCol("Abc", "Def"),
+			varcharCol("[", "["),
+			int64Col(1, 1),
+			int64Col(1, 1),
+			constColumn(types.T_varchar, []string{""}, 0))
 	})
 }
 
 func Test_BuiltIn_RegexpReplaceMatchTypeAndCaptures(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
-	str := types.T_varchar.ToType()
-	i64 := types.T_int64.ToType()
 
 	for _, tc := range []struct {
 		name     string
@@ -1161,17 +1082,14 @@ func Test_BuiltIn_RegexpReplaceMatchTypeAndCaptures(t *testing.T) {
 		{name: "null_match_type_skips_bad_pattern", subject: "", pattern: "[", repl: "X", pos: 1, occ: 0, nullSubj: true, nullMT: true, wantNull: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			check := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(str, []string{tc.subject}, []bool{tc.nullSubj}),
-				NewFunctionTestInput(str, []string{tc.pattern}, nil),
-				NewFunctionTestInput(str, []string{tc.repl}, nil),
-				NewFunctionTestInput(i64, []int64{tc.pos}, nil),
-				NewFunctionTestInput(i64, []int64{tc.occ}, nil),
-				NewFunctionTestInput(str, []string{tc.mt}, []bool{tc.nullMT}),
-			}, NewFunctionTestResult(str, tc.wantErr, []string{tc.want}, []bool{tc.wantNull}),
-				newOpBuiltInRegexp().builtInRegexpReplace)
-			ok, info := check.RunAndFree()
-			require.True(t, ok, info)
+			requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+				NewFunctionTestResult(types.T_varchar.ToType(), tc.wantErr, []string{tc.want}, []bool{tc.wantNull}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.subject}, []bool{tc.nullSubj}),
+				varcharCol(tc.pattern),
+				varcharCol(tc.repl),
+				int64Col(tc.pos),
+				int64Col(tc.occ),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.mt}, []bool{tc.nullMT}))
 		})
 	}
 
@@ -1244,66 +1162,48 @@ func Test_BuiltIn_RegexpReplaceMatchTypeAndCaptures(t *testing.T) {
 
 	// Non-const per-row match_type & const NULL match_type.
 	t.Run("non_const_and_const_null_match_type", func(t *testing.T) {
-		check := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{"Abc abc", "Abc abc", "a\nb", "Abc"}, nil),
-			NewFunctionTestInput(str, []string{"abc", "abc", "^b", "abc"}, nil),
-			NewFunctionTestInput(str, []string{"X", "X", "X", "X"}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1, 3, 1}, nil),
-			NewFunctionTestInput(i64, []int64{0, 0, 1, 0}, nil),
-			NewFunctionTestInput(str, []string{"i", "c", "m", ""}, []bool{false, false, false, true}),
-		}, NewFunctionTestResult(str, false, []string{"X X", "Abc X", "a\nX", ""}, []bool{false, false, false, true}),
-			newOpBuiltInRegexp().builtInRegexpReplace)
-		ok, info := check.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+			wantColumn(types.T_varchar, []string{"X X", "Abc X", "a\nX", ""}, 3),
+			varcharCol("Abc abc", "Abc abc", "a\nb", "Abc"),
+			varcharCol("abc", "abc", "^b", "abc"),
+			varcharCol("X", "X", "X", "X"),
+			int64Col(1, 1, 3, 1),
+			int64Col(0, 0, 1, 0),
+			inputColumn(types.T_varchar, []string{"i", "c", "m", ""}, 3))
 
-		constNull := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{"Abc", "Def"}, nil),
-			NewFunctionTestInput(str, []string{"[", "["}, nil),
-			NewFunctionTestInput(str, []string{"X", "X"}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{0, 0}, nil),
-			NewFunctionTestConstInput(str, []string{""}, []bool{true}),
-		}, NewFunctionTestResult(str, false, []string{"", ""}, []bool{true, true}),
-			newOpBuiltInRegexp().builtInRegexpReplace)
-		ok, info = constNull.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+			wantColumn(types.T_varchar, []string{"", ""}, 0, 1),
+			varcharCol("Abc", "Def"),
+			varcharCol("[", "["),
+			varcharCol("X", "X"),
+			int64Col(1, 1),
+			int64Col(0, 0),
+			constColumn(types.T_varchar, []string{""}, 0))
 	})
 }
 
 func Test_BuiltIn_RegexpLikeMatchTypeParity(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
-	str := types.T_varchar.ToType()
-	boolType := types.T_bool.ToType()
 
 	// Per-row match_type with 'u', 'mu', 'ci', 'ic', NULL.
-	check := NewFunctionTestCase(proc, []FunctionTestInput{
-		NewFunctionTestInput(str, []string{"a\nb", "a\rb", "Abc", "Abc", "Abc"}, nil),
-		NewFunctionTestInput(str, []string{"^b", "^b", "abc", "abc", "["}, nil),
-		NewFunctionTestInput(str, []string{"mu", "mu", "ci", "ic", ""}, []bool{false, false, false, false, true}),
-	}, NewFunctionTestResult(boolType, false, []bool{true, false, true, false, false}, []bool{false, false, false, false, true}),
-		newOpBuiltInRegexp().builtInRegexpLike)
-	ok, info := check.RunAndFree()
-	require.True(t, ok, info)
+	requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpLike,
+		wantColumn(types.T_bool, []bool{true, false, true, false, false}, 4),
+		varcharCol("a\nb", "a\rb", "Abc", "Abc", "Abc"),
+		varcharCol("^b", "^b", "abc", "abc", "["),
+		inputColumn(types.T_varchar, []string{"mu", "mu", "ci", "ic", ""}, 4))
 
 	// Invalid match_type fails even when subject is NULL.
-	bad := NewFunctionTestCase(proc, []FunctionTestInput{
-		NewFunctionTestInput(str, []string{""}, []bool{true}),
-		NewFunctionTestInput(str, []string{"a"}, nil),
-		NewFunctionTestInput(str, []string{"z"}, nil),
-	}, NewFunctionTestResult(boolType, true, []bool{false}, nil),
-		newOpBuiltInRegexp().builtInRegexpLike)
-	ok, info = bad.RunAndFree()
-	require.True(t, ok, info)
+	requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpLike,
+		NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
+		inputColumn(types.T_varchar, []string{""}, 0),
+		varcharCol("a"),
+		varcharCol("z"))
 }
 
 func Test_BuiltIn_RegexpHonorsSelectList(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
-	str := types.T_varchar.ToType()
-	i64 := types.T_int64.ToType()
-	i8 := types.T_int8.ToType()
-	boolType := types.T_bool.ToType()
 
 	maskedSecond := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}}
 	maskedAll := &FunctionSelectList{AnyNull: true, AllNull: true}
@@ -1317,110 +1217,110 @@ func Test_BuiltIn_RegexpHonorsSelectList(t *testing.T) {
 		{
 			name: "instr_6",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"Abc abc", "a"}, nil),
-				NewFunctionTestInput(str, []string{"abc", "["}, nil),
-				NewFunctionTestInput(i64, []int64{1, 1}, nil),
-				NewFunctionTestInput(i64, []int64{1, 1}, nil),
-				NewFunctionTestInput(i8, []int8{0, 0}, nil),
-				NewFunctionTestInput(str, []string{"i", "invalid"}, nil),
+				varcharCol("Abc abc", "a"),
+				varcharCol("abc", "["),
+				int64Col(1, 1),
+				int64Col(1, 1),
+				inputColumn(types.T_int8, []int8{0, 0}),
+				varcharCol("i", "invalid"),
 			},
-			expected: NewFunctionTestResult(i64, false, []int64{1, 0}, []bool{false, true}),
+			expected: wantColumn(types.T_int64, []int64{1, 0}, 1),
 			fn:       newOpBuiltInRegexp().builtInRegexpInstr,
 		},
 		{
 			name: "instr_3",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"abc", "a"}, nil),
-				NewFunctionTestInput(str, []string{"b", "["}, nil),
-				NewFunctionTestInput(i64, []int64{1, 0}, nil),
+				varcharCol("abc", "a"),
+				varcharCol("b", "["),
+				int64Col(1, 0),
 			},
-			expected: NewFunctionTestResult(i64, false, []int64{2, 0}, []bool{false, true}),
+			expected: wantColumn(types.T_int64, []int64{2, 0}, 1),
 			fn:       newOpBuiltInRegexp().builtInRegexpInstr,
 		},
 		{
 			name: "instr_4",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"abc", "a"}, nil),
-				NewFunctionTestInput(str, []string{"b", "["}, nil),
-				NewFunctionTestInput(i64, []int64{1, 0}, nil),
-				NewFunctionTestInput(i64, []int64{1, 0}, nil),
+				varcharCol("abc", "a"),
+				varcharCol("b", "["),
+				int64Col(1, 0),
+				int64Col(1, 0),
 			},
-			expected: NewFunctionTestResult(i64, false, []int64{2, 0}, []bool{false, true}),
+			expected: wantColumn(types.T_int64, []int64{2, 0}, 1),
 			fn:       newOpBuiltInRegexp().builtInRegexpInstr,
 		},
 		{
 			name: "substr_5",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"Abc abc", "a"}, nil),
-				NewFunctionTestInput(str, []string{"abc", "["}, nil),
-				NewFunctionTestInput(i64, []int64{1, 1}, nil),
-				NewFunctionTestInput(i64, []int64{1, 1}, nil),
-				NewFunctionTestInput(str, []string{"i", "invalid"}, nil),
+				varcharCol("Abc abc", "a"),
+				varcharCol("abc", "["),
+				int64Col(1, 1),
+				int64Col(1, 1),
+				varcharCol("i", "invalid"),
 			},
-			expected: NewFunctionTestResult(str, false, []string{"Abc", ""}, []bool{false, true}),
+			expected: wantColumn(types.T_varchar, []string{"Abc", ""}, 1),
 			fn:       newOpBuiltInRegexp().builtInRegexpSubstr,
 		},
 		{
 			name: "substr_2",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"abc", "a"}, nil),
-				NewFunctionTestInput(str, []string{"b", "["}, nil),
+				varcharCol("abc", "a"),
+				varcharCol("b", "["),
 			},
-			expected: NewFunctionTestResult(str, false, []string{"b", ""}, []bool{false, true}),
+			expected: wantColumn(types.T_varchar, []string{"b", ""}, 1),
 			fn:       newOpBuiltInRegexp().builtInRegexpSubstr,
 		},
 		{
 			name: "substr_3",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"abc", "a"}, nil),
-				NewFunctionTestInput(str, []string{"b", "["}, nil),
-				NewFunctionTestInput(i64, []int64{1, 0}, nil),
+				varcharCol("abc", "a"),
+				varcharCol("b", "["),
+				int64Col(1, 0),
 			},
-			expected: NewFunctionTestResult(str, false, []string{"b", ""}, []bool{false, true}),
+			expected: wantColumn(types.T_varchar, []string{"b", ""}, 1),
 			fn:       newOpBuiltInRegexp().builtInRegexpSubstr,
 		},
 		{
 			name: "replace_6",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"Abc abc", "a"}, nil),
-				NewFunctionTestInput(str, []string{"abc", "["}, nil),
-				NewFunctionTestInput(str, []string{"X", "X"}, nil),
-				NewFunctionTestInput(i64, []int64{1, 1}, nil),
-				NewFunctionTestInput(i64, []int64{0, 0}, nil),
-				NewFunctionTestInput(str, []string{"i", "invalid"}, nil),
+				varcharCol("Abc abc", "a"),
+				varcharCol("abc", "["),
+				varcharCol("X", "X"),
+				int64Col(1, 1),
+				int64Col(0, 0),
+				varcharCol("i", "invalid"),
 			},
-			expected: NewFunctionTestResult(str, false, []string{"X X", ""}, []bool{false, true}),
+			expected: wantColumn(types.T_varchar, []string{"X X", ""}, 1),
 			fn:       newOpBuiltInRegexp().builtInRegexpReplace,
 		},
 		{
 			name: "replace_3",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"abc", "a"}, nil),
-				NewFunctionTestInput(str, []string{"b", "["}, nil),
-				NewFunctionTestInput(str, []string{"X", "X"}, nil),
+				varcharCol("abc", "a"),
+				varcharCol("b", "["),
+				varcharCol("X", "X"),
 			},
-			expected: NewFunctionTestResult(str, false, []string{"aXc", ""}, []bool{false, true}),
+			expected: wantColumn(types.T_varchar, []string{"aXc", ""}, 1),
 			fn:       newOpBuiltInRegexp().builtInRegexpReplace,
 		},
 		{
 			name: "replace_4",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"abc", "a"}, nil),
-				NewFunctionTestInput(str, []string{"b", "["}, nil),
-				NewFunctionTestInput(str, []string{"X", "X"}, nil),
-				NewFunctionTestInput(i64, []int64{1, 0}, nil),
+				varcharCol("abc", "a"),
+				varcharCol("b", "["),
+				varcharCol("X", "X"),
+				int64Col(1, 0),
 			},
-			expected: NewFunctionTestResult(str, false, []string{"aXc", ""}, []bool{false, true}),
+			expected: wantColumn(types.T_varchar, []string{"aXc", ""}, 1),
 			fn:       newOpBuiltInRegexp().builtInRegexpReplace,
 		},
 		{
 			name: "like_3",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"Abc", "a"}, nil),
-				NewFunctionTestInput(str, []string{"abc", "["}, nil),
-				NewFunctionTestInput(str, []string{"i", "invalid"}, nil),
+				varcharCol("Abc", "a"),
+				varcharCol("abc", "["),
+				varcharCol("i", "invalid"),
 			},
-			expected: NewFunctionTestResult(boolType, false, []bool{true, false}, []bool{false, true}),
+			expected: wantColumn(types.T_bool, []bool{true, false}, 1),
 			fn:       newOpBuiltInRegexp().builtInRegexpLike,
 		},
 	} {
@@ -1441,49 +1341,49 @@ func Test_BuiltIn_RegexpHonorsSelectList(t *testing.T) {
 		{
 			name: "all_masked_instr",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"a"}, nil),
-				NewFunctionTestInput(str, []string{"["}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i8, []int8{0}, nil),
-				NewFunctionTestInput(str, []string{"invalid"}, nil),
+				varcharCol("a"),
+				varcharCol("["),
+				int64Col(1),
+				int64Col(1),
+				inputColumn(types.T_int8, []int8{0}),
+				varcharCol("invalid"),
 			},
-			expected: NewFunctionTestResult(i64, false, []int64{0}, []bool{true}),
+			expected: wantColumn(types.T_int64, []int64{0}, 0),
 			fn:       newOpBuiltInRegexp().builtInRegexpInstr,
 		},
 		{
 			name: "all_masked_substr",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"a"}, nil),
-				NewFunctionTestInput(str, []string{"["}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(str, []string{"invalid"}, nil),
+				varcharCol("a"),
+				varcharCol("["),
+				int64Col(1),
+				int64Col(1),
+				varcharCol("invalid"),
 			},
-			expected: NewFunctionTestResult(str, false, []string{""}, []bool{true}),
+			expected: wantColumn(types.T_varchar, []string{""}, 0),
 			fn:       newOpBuiltInRegexp().builtInRegexpSubstr,
 		},
 		{
 			name: "all_masked_replace",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"a"}, nil),
-				NewFunctionTestInput(str, []string{"["}, nil),
-				NewFunctionTestInput(str, []string{"X"}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i64, []int64{0}, nil),
-				NewFunctionTestInput(str, []string{"invalid"}, nil),
+				varcharCol("a"),
+				varcharCol("["),
+				varcharCol("X"),
+				int64Col(1),
+				int64Col(0),
+				varcharCol("invalid"),
 			},
-			expected: NewFunctionTestResult(str, false, []string{""}, []bool{true}),
+			expected: wantColumn(types.T_varchar, []string{""}, 0),
 			fn:       newOpBuiltInRegexp().builtInRegexpReplace,
 		},
 		{
 			name: "all_masked_like",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"a"}, nil),
-				NewFunctionTestInput(str, []string{"["}, nil),
-				NewFunctionTestInput(str, []string{"invalid"}, nil),
+				varcharCol("a"),
+				varcharCol("["),
+				varcharCol("invalid"),
 			},
-			expected: NewFunctionTestResult(boolType, false, []bool{false}, []bool{true}),
+			expected: wantColumn(types.T_bool, []bool{false}, 0),
 			fn:       newOpBuiltInRegexp().builtInRegexpLike,
 		},
 	} {
@@ -1523,10 +1423,6 @@ func Test_BuiltIn_RegexpCacheEvictionAndSyntaxEmptyCheck(t *testing.T) {
 func Test_BuiltIn_RegexpWideMultilineSeparatorMatrix(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
-	str := types.T_varchar.ToType()
-	i64 := types.T_int64.ToType()
-	i8 := types.T_int8.ToType()
-	boolType := types.T_bool.ToType()
 
 	type sepCase struct {
 		name      string
@@ -1552,11 +1448,6 @@ func Test_BuiltIn_RegexpWideMultilineSeparatorMatrix(t *testing.T) {
 	substrOp := newOpBuiltInRegexp()
 	replaceOp := newOpBuiltInRegexp()
 
-	runCase := func(inputs []FunctionTestInput, expected FunctionTestResult, fn fEvalFn) (bool, string) {
-		c := NewFunctionTestCase(proc, inputs, expected, fn)
-		return c.RunAndFree()
-	}
-
 	for _, sc := range separators {
 		subject := "a" + sc.sep + "b"
 		t.Run(sc.name, func(t *testing.T) {
@@ -1576,45 +1467,34 @@ func Test_BuiltIn_RegexpWideMultilineSeparatorMatrix(t *testing.T) {
 					wantReplace = "a" + sc.sep + "X"
 				}
 
-				ok, info := runCase([]FunctionTestInput{
-					NewFunctionTestInput(str, []string{subject}, nil),
-					NewFunctionTestInput(str, []string{"^b"}, nil),
-					NewFunctionTestInput(str, []string{mode}, nil),
-				}, NewFunctionTestResult(boolType, false, []bool{wantMatch}, nil),
-					likeOp.builtInRegexpLike)
-				require.True(t, ok, "like %s/%s: %s", sc.name, mode, info)
+				newFunctionCase("like "+mode, wantColumn(types.T_bool, []bool{wantMatch}),
+					varcharCol(subject),
+					varcharCol("^b"),
+					varcharCol(mode)).check(t, proc, likeOp.builtInRegexpLike)
 
-				ok, info = runCase([]FunctionTestInput{
-					NewFunctionTestInput(str, []string{subject}, nil),
-					NewFunctionTestInput(str, []string{"^b"}, nil),
-					NewFunctionTestInput(i64, []int64{1}, nil),
-					NewFunctionTestInput(i64, []int64{1}, nil),
-					NewFunctionTestInput(i8, []int8{0}, nil),
-					NewFunctionTestInput(str, []string{mode}, nil),
-				}, NewFunctionTestResult(i64, false, []int64{wantInstr}, nil),
-					instrOp.builtInRegexpInstr)
-				require.True(t, ok, "instr %s/%s: %s", sc.name, mode, info)
+				newFunctionCase("instr "+mode, wantColumn(types.T_int64, []int64{wantInstr}),
+					varcharCol(subject),
+					varcharCol("^b"),
+					int64Col(1),
+					int64Col(1),
+					inputColumn(types.T_int8, []int8{0}),
+					varcharCol(mode)).check(t, proc, instrOp.builtInRegexpInstr)
 
-				ok, info = runCase([]FunctionTestInput{
-					NewFunctionTestInput(str, []string{subject}, nil),
-					NewFunctionTestInput(str, []string{"^b"}, nil),
-					NewFunctionTestInput(i64, []int64{1}, nil),
-					NewFunctionTestInput(i64, []int64{1}, nil),
-					NewFunctionTestInput(str, []string{mode}, nil),
-				}, NewFunctionTestResult(str, false, []string{wantSubstr}, []bool{wantSubstrNull}),
-					substrOp.builtInRegexpSubstr)
-				require.True(t, ok, "substr %s/%s: %s", sc.name, mode, info)
+				newFunctionCase("substr "+mode,
+					NewFunctionTestResult(types.T_varchar.ToType(), false, []string{wantSubstr}, []bool{wantSubstrNull}),
+					varcharCol(subject),
+					varcharCol("^b"),
+					int64Col(1),
+					int64Col(1),
+					varcharCol(mode)).check(t, proc, substrOp.builtInRegexpSubstr)
 
-				ok, info = runCase([]FunctionTestInput{
-					NewFunctionTestInput(str, []string{subject}, nil),
-					NewFunctionTestInput(str, []string{"^b"}, nil),
-					NewFunctionTestInput(str, []string{"X"}, nil),
-					NewFunctionTestInput(i64, []int64{1}, nil),
-					NewFunctionTestInput(i64, []int64{0}, nil),
-					NewFunctionTestInput(str, []string{mode}, nil),
-				}, NewFunctionTestResult(str, false, []string{wantReplace}, nil),
-					replaceOp.builtInRegexpReplace)
-				require.True(t, ok, "replace %s/%s: %s", sc.name, mode, info)
+				newFunctionCase("replace "+mode, wantColumn(types.T_varchar, []string{wantReplace}),
+					varcharCol(subject),
+					varcharCol("^b"),
+					varcharCol("X"),
+					int64Col(1),
+					int64Col(0),
+					varcharCol(mode)).check(t, proc, replaceOp.builtInRegexpReplace)
 
 				// Dollar end-of-line anchor before every separator.
 				wantEndMatch := mode == "m" || sc.sep == "\n" || sc.sep == "\r\n"
@@ -1622,13 +1502,10 @@ func Test_BuiltIn_RegexpWideMultilineSeparatorMatrix(t *testing.T) {
 					// In Unix LF-only mode, a$ does not match before CR in "a\r\nb".
 					wantEndMatch = false
 				}
-				ok, info = runCase([]FunctionTestInput{
-					NewFunctionTestInput(str, []string{subject}, nil),
-					NewFunctionTestInput(str, []string{"a$"}, nil),
-					NewFunctionTestInput(str, []string{mode}, nil),
-				}, NewFunctionTestResult(boolType, false, []bool{wantEndMatch}, nil),
-					likeOp.builtInRegexpLike)
-				require.True(t, ok, "end-anchor %s/%s: %s", sc.name, mode, info)
+				newFunctionCase("end-anchor "+mode, wantColumn(types.T_bool, []bool{wantEndMatch}),
+					varcharCol(subject),
+					varcharCol("a$"),
+					varcharCol(mode)).check(t, proc, likeOp.builtInRegexpLike)
 			}
 		})
 	}
@@ -1644,45 +1521,37 @@ func Test_BuiltIn_RegexpWideMultilineSeparatorMatrix(t *testing.T) {
 		opt0 := []int8{0, 0, 0, 0, 0, 0}
 		repls := []string{"X", "X", "X", "X", "X", "X"}
 
-		ok, info := runCase([]FunctionTestInput{
-			NewFunctionTestInput(str, subjects, nil),
-			NewFunctionTestInput(str, patterns, nil),
-			NewFunctionTestInput(str, modes, nil),
-		}, NewFunctionTestResult(boolType, false, []bool{true, false, true, false, true, false}, nil),
-			newOpBuiltInRegexp().builtInRegexpLike)
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpLike,
+			wantColumn(types.T_bool, []bool{true, false, true, false, true, false}),
+			NewFunctionTestInput(types.T_varchar.ToType(), subjects, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), patterns, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), modes, nil))
 
-		ok, info = runCase([]FunctionTestInput{
-			NewFunctionTestInput(str, subjects, nil),
-			NewFunctionTestInput(str, patterns, nil),
-			NewFunctionTestInput(i64, pos1, nil),
-			NewFunctionTestInput(i64, occ1, nil),
-			NewFunctionTestInput(i8, opt0, nil),
-			NewFunctionTestInput(str, modes, nil),
-		}, NewFunctionTestResult(i64, false, []int64{3, 0, 3, 0, 3, 0}, nil),
-			newOpBuiltInRegexp().builtInRegexpInstr)
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+			wantColumn(types.T_int64, []int64{3, 0, 3, 0, 3, 0}),
+			NewFunctionTestInput(types.T_varchar.ToType(), subjects, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), patterns, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), pos1, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), occ1, nil),
+			NewFunctionTestInput(types.T_int8.ToType(), opt0, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), modes, nil))
 
-		ok, info = runCase([]FunctionTestInput{
-			NewFunctionTestInput(str, subjects, nil),
-			NewFunctionTestInput(str, patterns, nil),
-			NewFunctionTestInput(i64, pos1, nil),
-			NewFunctionTestInput(i64, occ1, nil),
-			NewFunctionTestInput(str, modes, nil),
-		}, NewFunctionTestResult(str, false, []string{"b", "", "b", "", "b", ""}, []bool{false, true, false, true, false, true}),
-			newOpBuiltInRegexp().builtInRegexpSubstr)
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpSubstr,
+			wantColumn(types.T_varchar, []string{"b", "", "b", "", "b", ""}, 1, 3, 5),
+			NewFunctionTestInput(types.T_varchar.ToType(), subjects, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), patterns, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), pos1, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), occ1, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), modes, nil))
 
-		ok, info = runCase([]FunctionTestInput{
-			NewFunctionTestInput(str, subjects, nil),
-			NewFunctionTestInput(str, patterns, nil),
-			NewFunctionTestInput(str, repls, nil),
-			NewFunctionTestInput(i64, pos1, nil),
-			NewFunctionTestInput(i64, occ0, nil),
-			NewFunctionTestInput(str, modes, nil),
-		}, NewFunctionTestResult(str, false, []string{"a\rX", "a\rb", "a\u0085X", "a\u0085b", "a\u2028X", "a\u2028b"}, nil),
-			newOpBuiltInRegexp().builtInRegexpReplace)
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+			wantColumn(types.T_varchar, []string{"a\rX", "a\rb", "a\u0085X", "a\u0085b", "a\u2028X", "a\u2028b"}),
+			NewFunctionTestInput(types.T_varchar.ToType(), subjects, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), patterns, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), repls, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), pos1, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), occ0, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), modes, nil))
 	})
 
 	// Atomic CRLF, scoped (?-m:...), whole-subject anchors, NFA large input,
@@ -1711,28 +1580,24 @@ func Test_BuiltIn_RegexpWideMultilineSeparatorMatrix(t *testing.T) {
 		}
 
 		// Positioned SUBSTR and REPLACE with capture expansion after CR.
-		ok, info := runCase([]FunctionTestInput{
-			NewFunctionTestInput(str, []string{"a\rb", "a\rb"}, nil),
-			NewFunctionTestInput(str, []string{"^(b)", "^(b)"}, nil),
-			NewFunctionTestInput(str, []string{"<$1>", "<$1>"}, nil),
-			NewFunctionTestInput(i64, []int64{3, 3}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(str, []string{"m", "mu"}, nil),
-		}, NewFunctionTestResult(str, false, []string{"a\r<b>", "a\rb"}, nil),
-			newOpBuiltInRegexp().builtInRegexpReplace)
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+			wantColumn(types.T_varchar, []string{"a\r<b>", "a\rb"}),
+			varcharCol("a\rb", "a\rb"),
+			varcharCol("^(b)", "^(b)"),
+			varcharCol("<$1>", "<$1>"),
+			int64Col(3, 3),
+			int64Col(1, 1),
+			varcharCol("m", "mu"))
 
 		// Suffix-relative INSTR at pos=2 on "a\rb" ("\rb") matches under m, not mu.
-		ok, info = runCase([]FunctionTestInput{
-			NewFunctionTestInput(str, []string{"a\rb", "a\rb"}, nil),
-			NewFunctionTestInput(str, []string{"^b", "^b"}, nil),
-			NewFunctionTestInput(i64, []int64{2, 2}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i8, []int8{0, 0}, nil),
-			NewFunctionTestInput(str, []string{"m", "mu"}, nil),
-		}, NewFunctionTestResult(i64, false, []int64{3, 0}, nil),
-			newOpBuiltInRegexp().builtInRegexpInstr)
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+			wantColumn(types.T_int64, []int64{3, 0}),
+			varcharCol("a\rb", "a\rb"),
+			varcharCol("^b", "^b"),
+			int64Col(2, 2),
+			int64Col(1, 1),
+			inputColumn(types.T_int8, []int8{0, 0}),
+			varcharCol("m", "mu"))
 	})
 
 	// Extended regexp2 predicate fallback honors m (wide) vs mu (LF-only) and cache separation.
@@ -1769,7 +1634,6 @@ func Test_BuiltIn_RegexpMatchTypeRawPatternValidationAndPrecedence(t *testing.T)
 	t.Cleanup(proc.Free)
 	str := types.T_varchar.ToType()
 	i64 := types.T_int64.ToType()
-	i8 := types.T_int8.ToType()
 	boolType := types.T_bool.ToType()
 
 	// 1. Empty pattern on all 3 new match_type arities MUST return MySQL 3685 illegal argument.
@@ -1778,113 +1642,100 @@ func Test_BuiltIn_RegexpMatchTypeRawPatternValidationAndPrecedence(t *testing.T)
 		fn         fEvalFn
 		inputs     []FunctionTestInput
 		resultType types.Type
-		zeroVal    any
 	}{
 		{
 			name: "instr_6_empty_pattern",
 			fn:   newOpBuiltInRegexp().builtInRegexpInstr,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"abc"}, nil),
-				NewFunctionTestInput(str, []string{""}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i8, []int8{0}, nil),
-				NewFunctionTestInput(str, []string{"i"}, nil),
+				varcharCol("abc"),
+				varcharCol(""),
+				int64Col(1),
+				int64Col(1),
+				inputColumn(types.T_int8, []int8{0}),
+				varcharCol("i"),
 			},
 			resultType: i64,
-			zeroVal:    []int64{0},
 		},
 		{
 			name: "substr_5_empty_pattern",
 			fn:   newOpBuiltInRegexp().builtInRegexpSubstr,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"abc"}, nil),
-				NewFunctionTestInput(str, []string{""}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(str, []string{"i"}, nil),
+				varcharCol("abc"),
+				varcharCol(""),
+				int64Col(1),
+				int64Col(1),
+				varcharCol("i"),
 			},
 			resultType: str,
-			zeroVal:    []string{""},
 		},
 		{
 			name: "replace_6_empty_pattern",
 			fn:   newOpBuiltInRegexp().builtInRegexpReplace,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{"abc"}, nil),
-				NewFunctionTestInput(str, []string{""}, nil),
-				NewFunctionTestInput(str, []string{"X"}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i64, []int64{0}, nil),
-				NewFunctionTestInput(str, []string{"i"}, nil),
+				varcharCol("abc"),
+				varcharCol(""),
+				varcharCol("X"),
+				int64Col(1),
+				int64Col(0),
+				varcharCol("i"),
 			},
 			resultType: str,
-			zeroVal:    []string{""},
 		},
 		{
 			name: "instr_6_empty_pattern_null_subject",
 			fn:   newOpBuiltInRegexp().builtInRegexpInstr,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{""}, []bool{true}),
-				NewFunctionTestInput(str, []string{""}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i8, []int8{0}, nil),
-				NewFunctionTestInput(str, []string{"i"}, nil),
+				inputColumn(types.T_varchar, []string{""}, 0),
+				varcharCol(""),
+				int64Col(1),
+				int64Col(1),
+				inputColumn(types.T_int8, []int8{0}),
+				varcharCol("i"),
 			},
 			resultType: i64,
-			zeroVal:    []int64{0},
 		},
 		{
 			name: "substr_5_empty_pattern_null_subject",
 			fn:   newOpBuiltInRegexp().builtInRegexpSubstr,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{""}, []bool{true}),
-				NewFunctionTestInput(str, []string{""}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(str, []string{"i"}, nil),
+				inputColumn(types.T_varchar, []string{""}, 0),
+				varcharCol(""),
+				int64Col(1),
+				int64Col(1),
+				varcharCol("i"),
 			},
 			resultType: str,
-			zeroVal:    []string{""},
 		},
 		{
 			name: "replace_6_empty_pattern_null_subject",
 			fn:   newOpBuiltInRegexp().builtInRegexpReplace,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(str, []string{""}, []bool{true}),
-				NewFunctionTestInput(str, []string{""}, nil),
-				NewFunctionTestInput(str, []string{"X"}, nil),
-				NewFunctionTestInput(i64, []int64{1}, nil),
-				NewFunctionTestInput(i64, []int64{0}, nil),
-				NewFunctionTestInput(str, []string{"i"}, nil),
+				inputColumn(types.T_varchar, []string{""}, 0),
+				varcharCol(""),
+				varcharCol("X"),
+				int64Col(1),
+				int64Col(0),
+				varcharCol("i"),
 			},
 			resultType: str,
-			zeroVal:    []string{""},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(proc, tc.inputs, NewFunctionTestResult(tc.resultType, true, tc.zeroVal, nil), tc.fn)
-			require.NoError(t, tcc.result.PreExtendAndReset(tcc.fnLength))
-			_, err := tcc.DebugRun()
-			tcc.Free()
-			require.Error(t, err)
-			var moErr *moerr.Error
-			require.ErrorAs(t, err, &moErr)
-			require.Equal(t, uint16(3685), moErr.MySQLCode())
+			err := requireFunctionError(t, proc, tc.fn, tc.resultType.Oid, tc.inputs...)
+			requireIllegalRegexpArgument(t, err)
 		})
 	}
 
 	// 2. Non-NULL malformed pattern validated BEFORE nullable-result shortcuts.
-	nullStr := NewFunctionTestInput(str, []string{""}, []bool{true})
-	nullI64 := NewFunctionTestInput(i64, []int64{0}, []bool{true})
-	nullI8 := NewFunctionTestInput(i8, []int8{0}, []bool{true})
-	okStr := NewFunctionTestInput(str, []string{"abc"}, nil)
-	badPat := NewFunctionTestInput(str, []string{"["}, nil)
-	iFlag := NewFunctionTestInput(str, []string{"i"}, nil)
-	oneI64 := NewFunctionTestInput(i64, []int64{1}, nil)
-	zeroI64 := NewFunctionTestInput(i64, []int64{0}, nil)
-	zeroI8 := NewFunctionTestInput(i8, []int8{0}, nil)
+	nullStr := inputColumn(types.T_varchar, []string{""}, 0)
+	nullI64 := inputColumn(types.T_int64, []int64{0}, 0)
+	nullI8 := inputColumn(types.T_int8, []int8{0}, 0)
+	okStr := varcharCol("abc")
+	badPat := varcharCol("[")
+	iFlag := varcharCol("i")
+	oneI64 := int64Col(1)
+	zeroI64 := int64Col(0)
+	zeroI8 := inputColumn(types.T_int8, []int8{0})
 
 	for _, tc := range []struct {
 		name       string
@@ -1905,12 +1756,10 @@ func Test_BuiltIn_RegexpMatchTypeRawPatternValidationAndPrecedence(t *testing.T)
 		{"replace_6_null_pos_bad_pat", newOpBuiltInRegexp().builtInRegexpReplace, []FunctionTestInput{okStr, badPat, okStr, nullI64, zeroI64, iFlag}, str, []string{""}},
 		{"replace_6_null_occ_bad_pat", newOpBuiltInRegexp().builtInRegexpReplace, []FunctionTestInput{okStr, badPat, okStr, oneI64, nullI64, iFlag}, str, []string{""}},
 		{"like_3_null_subject_bad_pat", newOpBuiltInRegexp().builtInRegexpLike, []FunctionTestInput{nullStr, badPat, iFlag}, boolType, []bool{false}},
-		{"like_3_null_subject_empty_pat", newOpBuiltInRegexp().builtInRegexpLike, []FunctionTestInput{nullStr, NewFunctionTestInput(str, []string{""}, nil), iFlag}, boolType, []bool{false}},
+		{"like_3_null_subject_empty_pat", newOpBuiltInRegexp().builtInRegexpLike, []FunctionTestInput{nullStr, varcharCol(""), iFlag}, boolType, []bool{false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := NewFunctionTestCase(proc, tc.inputs, NewFunctionTestResult(tc.resultType, true, tc.zeroVal, nil), tc.fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			requireFunction(t, proc, tc.fn, NewFunctionTestResult(tc.resultType, true, tc.zeroVal, nil), tc.inputs...)
 		})
 	}
 
@@ -1930,15 +1779,15 @@ func Test_BuiltIn_RegexpMatchTypeRawPatternValidationAndPrecedence(t *testing.T)
 		{"replace_6_null_pat", newOpBuiltInRegexp().builtInRegexpReplace, []FunctionTestInput{okStr, nullStr, okStr, oneI64, zeroI64, iFlag}, str, []string{""}},
 		{"replace_6_valid_pat_null_subj", newOpBuiltInRegexp().builtInRegexpReplace, []FunctionTestInput{nullStr, okStr, okStr, oneI64, zeroI64, iFlag}, str, []string{""}},
 		{"like_3_null_pat", newOpBuiltInRegexp().builtInRegexpLike, []FunctionTestInput{okStr, nullStr, iFlag}, boolType, []bool{false}},
-		{"like_3_valid_extended_pat_null_subj", newOpBuiltInRegexp().builtInRegexpLike, []FunctionTestInput{nullStr, NewFunctionTestInput(str, []string{"a(?=b)"}, nil), iFlag}, boolType, []bool{false}},
+		{"like_3_valid_extended_pat_null_subj", newOpBuiltInRegexp().builtInRegexpLike, []FunctionTestInput{nullStr, varcharCol("a(?=b)"), iFlag}, boolType, []bool{false}},
 		// Legacy 4.2-dev BVT controls: 2-arg and 4-arg REGEXP_SUBSTR with empty pattern stay NULL.
-		{"legacy_substr_2_empty_pat_null", newOpBuiltInRegexp().builtInRegexpSubstr, []FunctionTestInput{okStr, NewFunctionTestInput(str, []string{""}, nil)}, str, []string{""}},
-		{"legacy_substr_4_empty_pat_null", newOpBuiltInRegexp().builtInRegexpSubstr, []FunctionTestInput{okStr, NewFunctionTestInput(str, []string{""}, nil), oneI64, oneI64}, str, []string{""}},
+		{"legacy_substr_2_empty_pat_null", newOpBuiltInRegexp().builtInRegexpSubstr, []FunctionTestInput{okStr, varcharCol("")}, str, []string{""}},
+		{"legacy_substr_4_empty_pat_null", newOpBuiltInRegexp().builtInRegexpSubstr, []FunctionTestInput{okStr, varcharCol(""), oneI64, oneI64}, str, []string{""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := NewFunctionTestCase(proc, tc.inputs, NewFunctionTestResult(tc.resultType, false, tc.zeroVal, []bool{true}), tc.fn)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			requireFunction(t, proc, tc.fn,
+				NewFunctionTestResult(tc.resultType, false, tc.zeroVal, []bool{true}),
+				tc.inputs...)
 		})
 	}
 }
@@ -1948,8 +1797,6 @@ func Test_BuiltIn_RegexpR3CRLFExtendedAndPrecedence(t *testing.T) {
 	t.Cleanup(proc.Free)
 	str := types.T_varchar.ToType()
 	i64 := types.T_int64.ToType()
-	i8 := types.T_int8.ToType()
-	boolType := types.T_bool.ToType()
 
 	// R2-F1a: #31125 CRLF candidate policy across all four SQL functions and extended regexp2.
 	t.Run("r2_f1a_crlf_candidate_policy_all_four_functions", func(t *testing.T) {
@@ -1958,49 +1805,37 @@ func Test_BuiltIn_RegexpR3CRLFExtendedAndPrecedence(t *testing.T) {
 		crlfLFXB := "a\r\n\nxb"
 
 		// Exempt literal run ^\nx on a\r\nxb under 'm': LIKE=1, INSTR=3, SUBSTR="\nx", REPLACE="a\rZb".
-		cLike := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{crlfB, crlfXB, crlfLFXB, crlfLFXB}, nil),
-			NewFunctionTestInput(str, []string{`^\n`, `^\nx`, `^\n$\nx`, `^\n\nx`}, nil),
-			NewFunctionTestInput(str, []string{"m", "m", "m", "m"}, nil),
-		}, NewFunctionTestResult(boolType, false, []bool{false, true, false, true}, nil),
-			newOpBuiltInRegexp().builtInRegexpLike)
-		ok, info := cLike.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpLike,
+			wantColumn(types.T_bool, []bool{false, true, false, true}),
+			varcharCol(crlfB, crlfXB, crlfLFXB, crlfLFXB),
+			varcharCol(`^\n`, `^\nx`, `^\n$\nx`, `^\n\nx`),
+			varcharCol("m", "m", "m", "m"))
 
-		cInstr := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{crlfB, crlfXB}, nil),
-			NewFunctionTestInput(str, []string{`^\n`, `^\nx`}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i8, []int8{0, 0}, nil),
-			NewFunctionTestInput(str, []string{"m", "m"}, nil),
-		}, NewFunctionTestResult(i64, false, []int64{0, 3}, nil),
-			newOpBuiltInRegexp().builtInRegexpInstr)
-		ok, info = cInstr.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+			wantColumn(types.T_int64, []int64{0, 3}),
+			varcharCol(crlfB, crlfXB),
+			varcharCol(`^\n`, `^\nx`),
+			int64Col(1, 1),
+			int64Col(1, 1),
+			inputColumn(types.T_int8, []int8{0, 0}),
+			varcharCol("m", "m"))
 
-		cSubstr := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{crlfB, crlfXB}, nil),
-			NewFunctionTestInput(str, []string{`^\n`, `^\nx`}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(str, []string{"m", "m"}, nil),
-		}, NewFunctionTestResult(str, false, []string{"", "\nx"}, []bool{true, false}),
-			newOpBuiltInRegexp().builtInRegexpSubstr)
-		ok, info = cSubstr.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpSubstr,
+			wantColumn(types.T_varchar, []string{"", "\nx"}, 0),
+			varcharCol(crlfB, crlfXB),
+			varcharCol(`^\n`, `^\nx`),
+			int64Col(1, 1),
+			int64Col(1, 1),
+			varcharCol("m", "m"))
 
-		cReplace := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{crlfB, crlfXB}, nil),
-			NewFunctionTestInput(str, []string{`^\n`, `^\nx`}, nil),
-			NewFunctionTestInput(str, []string{"Z", "Z"}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{0, 0}, nil),
-			NewFunctionTestInput(str, []string{"m", "m"}, nil),
-		}, NewFunctionTestResult(str, false, []string{crlfB, "a\rZb"}, nil),
-			newOpBuiltInRegexp().builtInRegexpReplace)
-		ok, info = cReplace.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+			wantColumn(types.T_varchar, []string{crlfB, "a\rZb"}),
+			varcharCol(crlfB, crlfXB),
+			varcharCol(`^\n`, `^\nx`),
+			varcharCol("Z", "Z"),
+			int64Col(1, 1),
+			int64Col(0, 0),
+			varcharCol("m", "m"))
 
 		// Extended regexp2 fallback shares the exact same CRLF candidate policy.
 		op := newOpBuiltInRegexp()
@@ -2155,10 +1990,15 @@ func Test_BuiltIn_RegexpR3CRLFExtendedAndPrecedence(t *testing.T) {
 
 		// 5. Legacy regular RE2 path stays unconstrained by the regexp2 fallback budget.
 		opRE2 := newOpBuiltInRegexp()
-		re2Large := strings.Repeat("a", maxBytes+16)
+		// One character class keeps the raw pattern over budget without
+		// compiling a separate instruction for every byte.
+		re2Large := "[" + strings.Repeat("x", maxBytes+14) + "]"
 		matched, err = opRE2.regMap.regularLike(re2Large, "a", "c", false)
 		require.NoError(t, err)
 		require.False(t, matched)
+		matched, err = opRE2.regMap.regularLike(re2Large, "x", "c", false)
+		require.NoError(t, err)
+		require.True(t, matched)
 	})
 
 	// Low #1: retained regexp2 compiled source must not alias a mutable zero-copy vector buffer.
@@ -2183,10 +2023,6 @@ func Test_BuiltIn_RegexpR3CRLFExtendedAndPrecedence(t *testing.T) {
 func Test_BuiltIn_RegexpR4ClassifierParityAndEscapes(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
-	str := types.T_varchar.ToType()
-	i64 := types.T_int64.ToType()
-	i8 := types.T_int8.ToType()
-	boolType := types.T_bool.ToType()
 
 	// R3-F1a: exact #31125 classifier parity (C1 singleton class, E2 complemented singleton,
 	// X1 \v seal, V1 plus vs V2 counted open interval, B1/B3 backrefs, named group prologue).
@@ -2194,49 +2030,37 @@ func Test_BuiltIn_RegexpR4ClassifierParityAndEscapes(t *testing.T) {
 		crlfXB := "a\r\nxb"
 		c1Pat := `^[\n]x`
 
-		cLike := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{crlfXB, crlfXB}, nil),
-			NewFunctionTestInput(str, []string{c1Pat, c1Pat}, nil),
-			NewFunctionTestInput(str, []string{"m", "mu"}, nil),
-		}, NewFunctionTestResult(boolType, false, []bool{true, false}, nil),
-			newOpBuiltInRegexp().builtInRegexpLike)
-		ok, info := cLike.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpLike,
+			wantColumn(types.T_bool, []bool{true, false}),
+			varcharCol(crlfXB, crlfXB),
+			varcharCol(c1Pat, c1Pat),
+			varcharCol("m", "mu"))
 
-		cInstr := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{crlfXB, crlfXB}, nil),
-			NewFunctionTestInput(str, []string{c1Pat, c1Pat}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i8, []int8{0, 0}, nil),
-			NewFunctionTestInput(str, []string{"m", "mu"}, nil),
-		}, NewFunctionTestResult(i64, false, []int64{3, 0}, nil),
-			newOpBuiltInRegexp().builtInRegexpInstr)
-		ok, info = cInstr.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+			wantColumn(types.T_int64, []int64{3, 0}),
+			varcharCol(crlfXB, crlfXB),
+			varcharCol(c1Pat, c1Pat),
+			int64Col(1, 1),
+			int64Col(1, 1),
+			inputColumn(types.T_int8, []int8{0, 0}),
+			varcharCol("m", "mu"))
 
-		cSubstr := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{crlfXB, crlfXB}, nil),
-			NewFunctionTestInput(str, []string{c1Pat, c1Pat}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(str, []string{"m", "mu"}, nil),
-		}, NewFunctionTestResult(str, false, []string{"\nx", ""}, []bool{false, true}),
-			newOpBuiltInRegexp().builtInRegexpSubstr)
-		ok, info = cSubstr.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpSubstr,
+			wantColumn(types.T_varchar, []string{"\nx", ""}, 1),
+			varcharCol(crlfXB, crlfXB),
+			varcharCol(c1Pat, c1Pat),
+			int64Col(1, 1),
+			int64Col(1, 1),
+			varcharCol("m", "mu"))
 
-		cReplace := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(str, []string{crlfXB, crlfXB}, nil),
-			NewFunctionTestInput(str, []string{c1Pat, c1Pat}, nil),
-			NewFunctionTestInput(str, []string{"Z", "Z"}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{0, 0}, nil),
-			NewFunctionTestInput(str, []string{"m", "mu"}, nil),
-		}, NewFunctionTestResult(str, false, []string{"a\rZb", crlfXB}, nil),
-			newOpBuiltInRegexp().builtInRegexpReplace)
-		ok, info = cReplace.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+			wantColumn(types.T_varchar, []string{"a\rZb", crlfXB}),
+			varcharCol(crlfXB, crlfXB),
+			varcharCol(c1Pat, c1Pat),
+			varcharCol("Z", "Z"),
+			int64Col(1, 1),
+			int64Col(0, 0),
+			varcharCol("m", "mu"))
 	})
 
 	t.Run("r3_f1a_descriptor_rows_re2_and_extended", func(t *testing.T) {
@@ -2370,7 +2194,6 @@ func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
 	str := types.T_varchar.ToType()
 	i64 := types.T_int64.ToType()
 	i8 := types.T_int8.ToType()
-	boolType := types.T_bool.ToType()
 
 	type flagCase struct {
 		name    string
@@ -2421,40 +2244,31 @@ func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
 				wantLikeAbc = true
 			}
 
-			cInstr := NewFunctionTestCase(proc, []FunctionTestInput{
+			requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+				wantColumn(types.T_int64, []int64{wantInstr}),
 				NewFunctionTestInput(subjType, []string{"Abc abc"}, nil),
-				NewFunctionTestConstInput(str, []string{"abc"}, nil),
-				NewFunctionTestConstInput(i64, []int64{1}, nil),
-				NewFunctionTestConstInput(i64, []int64{1}, nil),
-				NewFunctionTestConstInput(i8, []int8{0}, nil),
-				NewFunctionTestConstInput(str, []string{tc.flags}, nil),
-			}, NewFunctionTestResult(i64, false, []int64{wantInstr}, nil),
-				newOpBuiltInRegexp().builtInRegexpInstr)
-			ok, info := cInstr.RunAndFree()
-			require.True(t, ok, "instr: %s", info)
+				constColumn(types.T_varchar, []string{"abc"}),
+				constColumn(types.T_int64, []int64{1}),
+				constColumn(types.T_int64, []int64{1}),
+				constColumn(types.T_int8, []int8{0}),
+				constColumn(types.T_varchar, []string{tc.flags}))
 
-			cSubstr := NewFunctionTestCase(proc, []FunctionTestInput{
+			requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpSubstr,
+				wantColumn(types.T_varchar, []string{wantSubstr}),
 				NewFunctionTestInput(subjType, []string{"Abc abc"}, nil),
-				NewFunctionTestConstInput(str, []string{"abc"}, nil),
-				NewFunctionTestConstInput(i64, []int64{1}, nil),
-				NewFunctionTestConstInput(i64, []int64{1}, nil),
-				NewFunctionTestConstInput(str, []string{tc.flags}, nil),
-			}, NewFunctionTestResult(str, false, []string{wantSubstr}, nil),
-				newOpBuiltInRegexp().builtInRegexpSubstr)
-			ok, info = cSubstr.RunAndFree()
-			require.True(t, ok, "substr: %s", info)
+				constColumn(types.T_varchar, []string{"abc"}),
+				constColumn(types.T_int64, []int64{1}),
+				constColumn(types.T_int64, []int64{1}),
+				constColumn(types.T_varchar, []string{tc.flags}))
 
-			cReplace := NewFunctionTestCase(proc, []FunctionTestInput{
+			requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+				wantColumn(types.T_varchar, []string{wantReplace}),
 				NewFunctionTestInput(subjType, []string{"Abc abc"}, nil),
-				NewFunctionTestConstInput(str, []string{"abc"}, nil),
-				NewFunctionTestConstInput(str, []string{"X"}, nil),
-				NewFunctionTestConstInput(i64, []int64{1}, nil),
-				NewFunctionTestConstInput(i64, []int64{0}, nil),
-				NewFunctionTestConstInput(str, []string{tc.flags}, nil),
-			}, NewFunctionTestResult(str, false, []string{wantReplace}, nil),
-				newOpBuiltInRegexp().builtInRegexpReplace)
-			ok, info = cReplace.RunAndFree()
-			require.True(t, ok, "replace: %s", info)
+				constColumn(types.T_varchar, []string{"abc"}),
+				constColumn(types.T_varchar, []string{"X"}),
+				constColumn(types.T_int64, []int64{1}),
+				constColumn(types.T_int64, []int64{0}),
+				constColumn(types.T_varchar, []string{tc.flags}))
 
 			// Test flag precedence with compatible operand domains. Mixed
 			// binary/text operands fail before flag processing (3995).
@@ -2462,14 +2276,11 @@ func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
 			if tc.charset == types.CharsetBinary {
 				patternType.Charset = types.CharsetBinary
 			}
-			cLike := NewFunctionTestCase(proc, []FunctionTestInput{
+			requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpLike,
+				wantColumn(types.T_bool, []bool{wantLikeAbc}),
 				NewFunctionTestInput(subjType, []string{"Abc"}, nil),
 				NewFunctionTestConstInput(patternType, []string{"abc"}, nil),
-				NewFunctionTestConstInput(str, []string{tc.flags}, nil),
-			}, NewFunctionTestResult(boolType, false, []bool{wantLikeAbc}, nil),
-				newOpBuiltInRegexp().builtInRegexpLike)
-			ok, info = cLike.RunAndFree()
-			require.True(t, ok, "like: %s", info)
+				constColumn(types.T_varchar, []string{tc.flags}))
 		})
 	}
 
@@ -2486,40 +2297,31 @@ func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
 		opt0 := []int8{0, 0, 0, 0, 0, 0, 0}
 		flags := []string{"u", "c", "ic", "ci", "m", "n", ""}
 
-		cInstr := NewFunctionTestCase(proc, []FunctionTestInput{
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+			wantColumn(types.T_int64, []int64{1, 5, 5, 1, 1, 1, 1}),
 			NewFunctionTestInput(ciType, subjs, nil),
-			NewFunctionTestInput(str, pats, nil),
-			NewFunctionTestInput(i64, pos1, nil),
-			NewFunctionTestInput(i64, occ1, nil),
-			NewFunctionTestInput(i8, opt0, nil),
-			NewFunctionTestInput(str, flags, nil),
-		}, NewFunctionTestResult(i64, false, []int64{1, 5, 5, 1, 1, 1, 1}, nil),
-			newOpBuiltInRegexp().builtInRegexpInstr)
-		ok, info := cInstr.RunAndFree()
-		require.True(t, ok, info)
+			NewFunctionTestInput(types.T_varchar.ToType(), pats, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), pos1, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), occ1, nil),
+			NewFunctionTestInput(types.T_int8.ToType(), opt0, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), flags, nil))
 
-		cSubstr := NewFunctionTestCase(proc, []FunctionTestInput{
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpSubstr,
+			wantColumn(types.T_varchar, []string{"Abc", "abc", "abc", "Abc", "Abc", "Abc", "Abc"}),
 			NewFunctionTestInput(ciType, subjs, nil),
-			NewFunctionTestInput(str, pats, nil),
-			NewFunctionTestInput(i64, pos1, nil),
-			NewFunctionTestInput(i64, occ1, nil),
-			NewFunctionTestInput(str, flags, nil),
-		}, NewFunctionTestResult(str, false, []string{"Abc", "abc", "abc", "Abc", "Abc", "Abc", "Abc"}, nil),
-			newOpBuiltInRegexp().builtInRegexpSubstr)
-		ok, info = cSubstr.RunAndFree()
-		require.True(t, ok, info)
+			NewFunctionTestInput(types.T_varchar.ToType(), pats, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), pos1, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), occ1, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), flags, nil))
 
-		cReplace := NewFunctionTestCase(proc, []FunctionTestInput{
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+			wantColumn(types.T_varchar, []string{"X X", "Abc X", "Abc X", "X X", "X X", "X X", "X X"}),
 			NewFunctionTestInput(ciType, subjs, nil),
-			NewFunctionTestInput(str, pats, nil),
-			NewFunctionTestInput(str, repls, nil),
-			NewFunctionTestInput(i64, pos1, nil),
-			NewFunctionTestInput(i64, occ0, nil),
-			NewFunctionTestInput(str, flags, nil),
-		}, NewFunctionTestResult(str, false, []string{"X X", "Abc X", "Abc X", "X X", "X X", "X X", "X X"}, nil),
-			newOpBuiltInRegexp().builtInRegexpReplace)
-		ok, info = cReplace.RunAndFree()
-		require.True(t, ok, info)
+			NewFunctionTestInput(types.T_varchar.ToType(), pats, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), repls, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), pos1, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), occ0, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), flags, nil))
 	})
 
 	// Binary flags on subject or pattern override general_ci -> case-sensitive;
@@ -2638,40 +2440,31 @@ func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
 		ciType := str
 		ciType.Charset = types.CharsetUTF8
 
-		cInstr := NewFunctionTestCase(proc, []FunctionTestInput{
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+			wantColumn(types.T_int64, []int64{3, 0, 3}),
 			NewFunctionTestInput(ciType, []string{"a\rB", "a\rB", "a\nB"}, nil),
-			NewFunctionTestInput(str, []string{"^b", "^b", "^b"}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1, 1}, nil),
-			NewFunctionTestInput(i8, []int8{0, 0, 0}, nil),
-			NewFunctionTestInput(str, []string{"m", "mu", "mu"}, nil),
-		}, NewFunctionTestResult(i64, false, []int64{3, 0, 3}, nil),
-			newOpBuiltInRegexp().builtInRegexpInstr)
-		ok, info := cInstr.RunAndFree()
-		require.True(t, ok, info)
+			varcharCol("^b", "^b", "^b"),
+			int64Col(1, 1, 1),
+			int64Col(1, 1, 1),
+			inputColumn(types.T_int8, []int8{0, 0, 0}),
+			varcharCol("m", "mu", "mu"))
 
-		cSubstr := NewFunctionTestCase(proc, []FunctionTestInput{
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpSubstr,
+			wantColumn(types.T_varchar, []string{"B", "", "B"}, 1),
 			NewFunctionTestInput(ciType, []string{"a\rB", "a\rB", "a\nB"}, nil),
-			NewFunctionTestInput(str, []string{"^b", "^b", "^b"}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1, 1}, nil),
-			NewFunctionTestInput(str, []string{"m", "mu", "mu"}, nil),
-		}, NewFunctionTestResult(str, false, []string{"B", "", "B"}, []bool{false, true, false}),
-			newOpBuiltInRegexp().builtInRegexpSubstr)
-		ok, info = cSubstr.RunAndFree()
-		require.True(t, ok, info)
+			varcharCol("^b", "^b", "^b"),
+			int64Col(1, 1, 1),
+			int64Col(1, 1, 1),
+			varcharCol("m", "mu", "mu"))
 
-		cReplace := NewFunctionTestCase(proc, []FunctionTestInput{
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+			wantColumn(types.T_varchar, []string{"a\rX", "a\rB", "a\nX"}),
 			NewFunctionTestInput(ciType, []string{"a\rB", "a\rB", "a\nB"}, nil),
-			NewFunctionTestInput(str, []string{"^b", "^b", "^b"}, nil),
-			NewFunctionTestInput(str, []string{"X", "X", "X"}, nil),
-			NewFunctionTestInput(i64, []int64{1, 1, 1}, nil),
-			NewFunctionTestInput(i64, []int64{0, 0, 0}, nil),
-			NewFunctionTestInput(str, []string{"m", "mu", "mu"}, nil),
-		}, NewFunctionTestResult(str, false, []string{"a\rX", "a\rB", "a\nX"}, nil),
-			newOpBuiltInRegexp().builtInRegexpReplace)
-		ok, info = cReplace.RunAndFree()
-		require.True(t, ok, info)
+			varcharCol("^b", "^b", "^b"),
+			varcharCol("X", "X", "X"),
+			int64Col(1, 1, 1),
+			int64Col(0, 0, 0),
+			varcharCol("m", "mu", "mu"))
 	})
 
 	// Legacy arities without match_type keep historical case-sensitive semantics.
@@ -2679,37 +2472,28 @@ func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
 		ciType := str
 		ciType.Charset = types.CharsetUTF8
 
-		cInstr := NewFunctionTestCase(proc, []FunctionTestInput{
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpInstr,
+			wantColumn(types.T_int64, []int64{5}),
 			NewFunctionTestInput(ciType, []string{"Abc abc"}, nil),
-			NewFunctionTestConstInput(str, []string{"abc"}, nil),
-			NewFunctionTestConstInput(i64, []int64{1}, nil),
-			NewFunctionTestConstInput(i64, []int64{1}, nil),
-			NewFunctionTestConstInput(i8, []int8{0}, nil),
-		}, NewFunctionTestResult(i64, false, []int64{5}, nil),
-			newOpBuiltInRegexp().builtInRegexpInstr)
-		ok, info := cInstr.RunAndFree()
-		require.True(t, ok, info)
+			constColumn(types.T_varchar, []string{"abc"}),
+			constColumn(types.T_int64, []int64{1}),
+			constColumn(types.T_int64, []int64{1}),
+			constColumn(types.T_int8, []int8{0}))
 
-		cSubstr := NewFunctionTestCase(proc, []FunctionTestInput{
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpSubstr,
+			wantColumn(types.T_varchar, []string{"abc"}),
 			NewFunctionTestInput(ciType, []string{"Abc abc"}, nil),
-			NewFunctionTestConstInput(str, []string{"abc"}, nil),
-			NewFunctionTestConstInput(i64, []int64{1}, nil),
-			NewFunctionTestConstInput(i64, []int64{1}, nil),
-		}, NewFunctionTestResult(str, false, []string{"abc"}, nil),
-			newOpBuiltInRegexp().builtInRegexpSubstr)
-		ok, info = cSubstr.RunAndFree()
-		require.True(t, ok, info)
+			constColumn(types.T_varchar, []string{"abc"}),
+			constColumn(types.T_int64, []int64{1}),
+			constColumn(types.T_int64, []int64{1}))
 
-		cReplace := NewFunctionTestCase(proc, []FunctionTestInput{
+		requireFunction(t, proc, newOpBuiltInRegexp().builtInRegexpReplace,
+			wantColumn(types.T_varchar, []string{"Abc X"}),
 			NewFunctionTestInput(ciType, []string{"Abc abc"}, nil),
-			NewFunctionTestConstInput(str, []string{"abc"}, nil),
-			NewFunctionTestConstInput(str, []string{"X"}, nil),
-			NewFunctionTestConstInput(i64, []int64{1}, nil),
-			NewFunctionTestConstInput(i64, []int64{0}, nil),
-		}, NewFunctionTestResult(str, false, []string{"Abc X"}, nil),
-			newOpBuiltInRegexp().builtInRegexpReplace)
-		ok, info = cReplace.RunAndFree()
-		require.True(t, ok, info)
+			constColumn(types.T_varchar, []string{"abc"}),
+			constColumn(types.T_varchar, []string{"X"}),
+			constColumn(types.T_int64, []int64{1}),
+			constColumn(types.T_int64, []int64{0}))
 	})
 }
 

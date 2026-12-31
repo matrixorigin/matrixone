@@ -23,73 +23,31 @@ import (
 )
 
 func TestPrefixEq(t *testing.T) {
-	tcs := []tcTemp{
-		{
-			info: "& test prefix_eq",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa12", "bb22", "aa33", "aa44"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true, true}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_eq with null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa12", "bb22", "aa33", "aa44"}, []bool{false, false, true, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, true}, []bool{false, false, true, false}),
-		},
-		{
-			info: "& test prefix_eq with empty prefix",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa12", "bb22", "cc33", "dd44"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true, true}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_eq with single char prefix",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"a1", "a2", "b3", "b4"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"a"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, false, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_eq all no match",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"xx11", "yy22", "zz33", "ww44"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, false, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_eq with exact match",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa", "bb", "cc", "dd"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, false}, []bool{false, false, false, false}),
-		},
+	tcs := []functionCase{
+		newFunctionCase("& test prefix_eq",
+			wantColumn(types.T_bool, []bool{true, false, true, true}),
+			varcharCol("aa12", "bb22", "aa33", "aa44"),
+			varcharCol("aa")),
+		newFunctionCase("& test prefix_eq with null",
+			wantColumn(types.T_bool, []bool{true, false, false, true}, 2),
+			inputColumn(types.T_varchar, []string{"aa12", "bb22", "aa33", "aa44"}, 2),
+			varcharCol("aa")),
+		newFunctionCase("& test prefix_eq with empty prefix",
+			wantColumn(types.T_bool, []bool{true, true, true, true}),
+			varcharCol("aa12", "bb22", "cc33", "dd44"),
+			varcharCol("")),
+		newFunctionCase("& test prefix_eq with single char prefix",
+			wantColumn(types.T_bool, []bool{true, true, false, false}),
+			varcharCol("a1", "a2", "b3", "b4"),
+			varcharCol("a")),
+		newFunctionCase("& test prefix_eq all no match",
+			wantColumn(types.T_bool, []bool{false, false, false, false}),
+			varcharCol("xx11", "yy22", "zz33", "ww44"),
+			varcharCol("aa")),
+		newFunctionCase("& test prefix_eq with exact match",
+			wantColumn(types.T_bool, []bool{true, false, false, false}),
+			varcharCol("aa", "bb", "cc", "dd"),
+			varcharCol("aa")),
 	}
 
 	proc := testutil.NewProcess(t)
@@ -102,62 +60,26 @@ func TestPrefixEq(t *testing.T) {
 }
 
 func TestPrefixIn(t *testing.T) {
-	tcs := []tcTemp{
-		{
-			info: "& test prefix_in",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa12", "ab23", "bb34"}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa", "bb", "ss"}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true}, []bool{false, false, false}),
-		},
-		{
-			info: "& test prefix_in propagates null when no non-null candidate matches",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa12", "ab23", "bb34"}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa", "bb", "ss"}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false}, []bool{false, true, true}),
-		},
-		{
-			info: "& test prefix_in with multiple prefixes match",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abc123", "def456", "abx789", "defx000"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"ab", "def"}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true, true}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_in no match",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"xyz", "uvw", "rst", "opq"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa", "bb", "cc"}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, false, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_in with single prefix",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"a123", "b456", "a789"}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"a"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true}, []bool{false, false, false}),
-		},
+	tcs := []functionCase{
+		newFunctionCase("& test prefix_in", wantColumn(types.T_bool, []bool{true, false, true}),
+			varcharCol("aa12", "ab23", "bb34"),
+			varcharCol("aa", "bb", "ss")),
+		newFunctionCase("& test prefix_in propagates null when no non-null candidate matches",
+			wantColumn(types.T_bool, []bool{true, false, false}, 1, 2),
+			inputColumn(types.T_varchar, []string{"aa12", "ab23", "bb34"}, 2),
+			inputColumn(types.T_varchar, []string{"aa", "bb", "ss"}, 2)),
+		newFunctionCase("& test prefix_in with multiple prefixes match",
+			wantColumn(types.T_bool, []bool{true, true, true, true}),
+			varcharCol("abc123", "def456", "abx789", "defx000"),
+			varcharCol("ab", "def")),
+		newFunctionCase("& test prefix_in no match",
+			wantColumn(types.T_bool, []bool{false, false, false, false}),
+			varcharCol("xyz", "uvw", "rst", "opq"),
+			varcharCol("aa", "bb", "cc")),
+		newFunctionCase("& test prefix_in with single prefix",
+			wantColumn(types.T_bool, []bool{true, false, true}),
+			varcharCol("a123", "b456", "a789"),
+			varcharCol("a")),
 	}
 
 	proc := testutil.NewProcess(t)
@@ -170,72 +92,32 @@ func TestPrefixIn(t *testing.T) {
 }
 
 func TestPrefixBetween(t *testing.T) {
-	tcs := []tcTemp{
-		{
-			info: "& test prefix_between",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "aa22", "bb22", "ss34"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"kk"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_between with null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "aa22", "bb22", "ss34"}, []bool{false, true, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"kk"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true, false}, []bool{false, true, false, false}),
-		},
-		{
-			info: "& test prefix_between with equal bounds",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "aa22", "bb22", "ss34"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, false, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_between all out of range",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"zz11", "zz22", "zz33", "zz44"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"mm"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, false, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_between all in range",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"mm11", "mm22", "mm33", "mm44"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"zz"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true, true}, []bool{false, false, false, false}),
-		},
+	tcs := []functionCase{
+		newFunctionCase("& test prefix_between",
+			wantColumn(types.T_bool, []bool{true, true, true, false}),
+			varcharCol("aa11", "aa22", "bb22", "ss34"),
+			varcharCol("aa"),
+			varcharCol("kk")),
+		newFunctionCase("& test prefix_between with null",
+			wantColumn(types.T_bool, []bool{true, false, true, false}, 1),
+			inputColumn(types.T_varchar, []string{"aa11", "aa22", "bb22", "ss34"}, 1),
+			varcharCol("aa"),
+			varcharCol("kk")),
+		newFunctionCase("& test prefix_between with equal bounds",
+			wantColumn(types.T_bool, []bool{true, true, false, false}),
+			varcharCol("aa11", "aa22", "bb22", "ss34"),
+			varcharCol("aa"),
+			varcharCol("aa")),
+		newFunctionCase("& test prefix_between all out of range",
+			wantColumn(types.T_bool, []bool{false, false, false, false}),
+			varcharCol("zz11", "zz22", "zz33", "zz44"),
+			varcharCol("aa"),
+			varcharCol("mm")),
+		newFunctionCase("& test prefix_between all in range",
+			wantColumn(types.T_bool, []bool{true, true, true, true}),
+			varcharCol("mm11", "mm22", "mm33", "mm44"),
+			varcharCol("aa"),
+			varcharCol("zz")),
 	}
 
 	proc := testutil.NewProcess(t)
@@ -248,112 +130,49 @@ func TestPrefixBetween(t *testing.T) {
 }
 
 func TestPrefixInRange(t *testing.T) {
-	tcs := []tcTemp{
-		{
-			info: "& test prefix_in_range []",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "aa22", "bb22", "ss34"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"kk"}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_in_range [] with null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "aa22", "bb22", "ss34"}, []bool{false, true, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"kk"}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true, false}, []bool{false, true, false, false}),
-		},
-		{
-			info: "& test prefix_in_range ()",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "aa22", "bb22", "ss34"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"kk"}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{3}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, true, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_in_range () with null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "aa22", "bb22", "ss34"}, []bool{false, true, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"kk"}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{3}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, true, false}, []bool{false, true, false, false}),
-		},
-		{
-			info: "& test prefix_in_range (] flag=1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "aa22", "bb22", "ss34"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"kk"}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, true, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_in_range [) flag=2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "aa22", "bb22", "ss34"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"kk"}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_in_range with equal bounds",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "aa22", "bb22", "ss34"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, false, false}, []bool{false, false, false, false}),
-		},
+	tcs := []functionCase{
+		newFunctionCase("& test prefix_in_range []",
+			wantColumn(types.T_bool, []bool{true, true, true, false}),
+			varcharCol("aa11", "aa22", "bb22", "ss34"),
+			varcharCol("aa"),
+			varcharCol("kk"),
+			inputColumn(types.T_uint8, []uint8{0})),
+		newFunctionCase("& test prefix_in_range [] with null",
+			wantColumn(types.T_bool, []bool{true, false, true, false}, 1),
+			inputColumn(types.T_varchar, []string{"aa11", "aa22", "bb22", "ss34"}, 1),
+			varcharCol("aa"),
+			varcharCol("kk"),
+			inputColumn(types.T_uint8, []uint8{0})),
+		newFunctionCase("& test prefix_in_range ()",
+			wantColumn(types.T_bool, []bool{false, false, true, false}),
+			varcharCol("aa11", "aa22", "bb22", "ss34"),
+			varcharCol("aa"),
+			varcharCol("kk"),
+			inputColumn(types.T_uint8, []uint8{3})),
+		newFunctionCase("& test prefix_in_range () with null",
+			wantColumn(types.T_bool, []bool{false, false, true, false}, 1),
+			inputColumn(types.T_varchar, []string{"aa11", "aa22", "bb22", "ss34"}, 1),
+			varcharCol("aa"),
+			varcharCol("kk"),
+			inputColumn(types.T_uint8, []uint8{3})),
+		newFunctionCase("& test prefix_in_range (] flag=1",
+			wantColumn(types.T_bool, []bool{false, false, true, false}),
+			varcharCol("aa11", "aa22", "bb22", "ss34"),
+			varcharCol("aa"),
+			varcharCol("kk"),
+			inputColumn(types.T_uint8, []uint8{1})),
+		newFunctionCase("& test prefix_in_range [) flag=2",
+			wantColumn(types.T_bool, []bool{true, true, true, false}),
+			varcharCol("aa11", "aa22", "bb22", "ss34"),
+			varcharCol("aa"),
+			varcharCol("kk"),
+			inputColumn(types.T_uint8, []uint8{2})),
+		newFunctionCase("& test prefix_in_range with equal bounds",
+			wantColumn(types.T_bool, []bool{true, true, false, false}),
+			varcharCol("aa11", "aa22", "bb22", "ss34"),
+			varcharCol("aa"),
+			varcharCol("aa"),
+			inputColumn(types.T_uint8, []uint8{0})),
 	}
 
 	proc := testutil.NewProcess(t)
@@ -366,18 +185,11 @@ func TestPrefixInRange(t *testing.T) {
 }
 
 func TestPrefixEqEmptyInput(t *testing.T) {
-	tcs := []tcTemp{
-		{
-			info: "& test prefix_eq all nulls",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa12", "bb22", "cc33", "dd44"}, []bool{true, true, true, true}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, false, false}, []bool{true, true, true, true}),
-		},
+	tcs := []functionCase{
+		newFunctionCase("& test prefix_eq all nulls",
+			wantColumn(types.T_bool, []bool{false, false, false, false}, 0, 1, 2, 3),
+			inputColumn(types.T_varchar, []string{"aa12", "bb22", "cc33", "dd44"}, 0, 1, 2, 3),
+			varcharCol("aa")),
 	}
 
 	proc := testutil.NewProcess(t)
@@ -390,40 +202,20 @@ func TestPrefixEqEmptyInput(t *testing.T) {
 }
 
 func TestPrefixInAdvanced(t *testing.T) {
-	tcs := []tcTemp{
-		{
-			info: "& test prefix_in with overlapping prefixes",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abc", "abcd", "abcde", "xyz"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abc", "abcd"}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true, false}, []bool{false, false, false, false}),
-		},
-		{
-			info: "& test prefix_in multiple nulls",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa12", "bb22", "cc33"}, []bool{true, true, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa", "bb", "cc"}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, true}, []bool{true, true, false}),
-		},
-		{
-			info: "& test prefix_in with empty prefix set",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa12", "bb22", "cc33"}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, false}, []bool{false, false, false}),
-		},
+	tcs := []functionCase{
+		newFunctionCase("& test prefix_in with overlapping prefixes",
+			wantColumn(types.T_bool, []bool{true, true, true, false}),
+			varcharCol("abc", "abcd", "abcde", "xyz"),
+			varcharCol("abc", "abcd")),
+		newFunctionCase("& test prefix_in multiple nulls",
+			wantColumn(types.T_bool, []bool{false, false, true}, 0, 1),
+			inputColumn(types.T_varchar, []string{"aa12", "bb22", "cc33"}, 0, 1),
+			varcharCol("aa", "bb", "cc")),
+		newFunctionCase("& test prefix_in with empty prefix set",
+			wantColumn(types.T_bool, []bool{false, false, false}),
+			varcharCol("aa12", "bb22", "cc33"),
+			NewFunctionTestInput(types.T_varchar.ToType(),
+				[]string{}, []bool{})),
 	}
 
 	proc := testutil.NewProcess(t)
@@ -436,20 +228,12 @@ func TestPrefixInAdvanced(t *testing.T) {
 }
 
 func TestPrefixBetweenReversed(t *testing.T) {
-	tcs := []tcTemp{
-		{
-			info: "& test prefix_between reversed bounds",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "mm22", "zz33", "ss34"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"zz"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, false, false}, []bool{false, false, false, false}),
-		},
+	tcs := []functionCase{
+		newFunctionCase("& test prefix_between reversed bounds",
+			wantColumn(types.T_bool, []bool{false, false, false, false}),
+			varcharCol("aa11", "mm22", "zz33", "ss34"),
+			varcharCol("zz"),
+			varcharCol("aa")),
 	}
 
 	proc := testutil.NewProcess(t)
@@ -462,52 +246,25 @@ func TestPrefixBetweenReversed(t *testing.T) {
 }
 
 func TestPrefixInRangeAdvanced(t *testing.T) {
-	tcs := []tcTemp{
-		{
-			info: "& test prefix_in_range reversed bounds with flag=0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"mm11", "mm22", "mm33"}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"zz"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, false}, []bool{false, false, false}),
-		},
-		{
-			info: "& test prefix_in_range all match with flag=2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"mm11", "mm22", "mm33"}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"zz"}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true}, []bool{false, false, false}),
-		},
-		{
-			info: "& test prefix_in_range with multiple nulls",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"aa11", "bb22", "cc33"}, []bool{true, false, true}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"a"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"c"}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, true, false}, []bool{true, false, true}),
-		},
+	tcs := []functionCase{
+		newFunctionCase("& test prefix_in_range reversed bounds with flag=0",
+			wantColumn(types.T_bool, []bool{false, false, false}),
+			varcharCol("mm11", "mm22", "mm33"),
+			varcharCol("zz"),
+			varcharCol("aa"),
+			inputColumn(types.T_uint8, []uint8{0})),
+		newFunctionCase("& test prefix_in_range all match with flag=2",
+			wantColumn(types.T_bool, []bool{true, true, true}),
+			varcharCol("mm11", "mm22", "mm33"),
+			varcharCol("aa"),
+			varcharCol("zz"),
+			inputColumn(types.T_uint8, []uint8{2})),
+		newFunctionCase("& test prefix_in_range with multiple nulls",
+			wantColumn(types.T_bool, []bool{false, true, false}, 0, 2),
+			inputColumn(types.T_varchar, []string{"aa11", "bb22", "cc33"}, 0, 2),
+			varcharCol("a"),
+			varcharCol("c"),
+			inputColumn(types.T_uint8, []uint8{0})),
 	}
 
 	proc := testutil.NewProcess(t)

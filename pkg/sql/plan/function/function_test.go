@@ -119,9 +119,9 @@ func TestBitwiseAggregateCastNumericBoundaries(t *testing.T) {
 		want     []int64
 		wantCode uint16
 	}{
-		{"float32 ties to even", NewFunctionTestInput(types.T_float32.ToType(), []float32{2.5, 3.5}, nil), []int64{2, 4}, 0},
-		{"float64 saturates", NewFunctionTestInput(types.T_float64.ToType(), []float64{math.Inf(-1), math.Inf(1)}, nil), []int64{math.MinInt64, math.MaxInt64}, 0},
-		{"float64 NaN rejected", NewFunctionTestInput(types.T_float64.ToType(), []float64{math.NaN()}, nil), nil, moerr.ErrInvalidInput},
+		{"float32 ties to even", inputColumn(types.T_float32, []float32{2.5, 3.5}), []int64{2, 4}, 0},
+		{"float64 saturates", inputColumn(types.T_float64, []float64{math.Inf(-1), math.Inf(1)}), []int64{math.MinInt64, math.MaxInt64}, 0},
+		{"float64 NaN rejected", inputColumn(types.T_float64, []float64{math.NaN()}), nil, moerr.ErrInvalidInput},
 		{"decimal128 high scale", NewFunctionTestInput(decimal128, []types.Decimal128{belowHalf, atHalf}, nil), []int64{0, -1}, 0},
 		{"decimal256 preserves bits", NewFunctionTestInput(decimal256, []types.Decimal256{maxBits, negativeHalf}, nil), []int64{-1, -2}, 0},
 		{"decimal256 rounds past uint64", NewFunctionTestInput(decimal256, []types.Decimal256{overflow}, nil), nil, moerr.ErrOutOfRange},
@@ -667,11 +667,9 @@ func TestUnixTimestampTemporalReturnScale(t *testing.T) {
 		stamp, err := types.ParseTimestamp(time.UTC, "2024-02-29 23:59:59."+fraction, scale)
 		require.NoError(t, err)
 		expect := mustDecimal128(t, "1709251199."+fraction, 38, 6)
-		check := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(ts, []types.Timestamp{stamp}, nil),
-		}, NewFunctionTestResult(catalogDecimal, false, []types.Decimal128{expect}, nil), builtInUnixTimestamp)
-		ok, info := check.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, builtInUnixTimestamp,
+			NewFunctionTestResult(catalogDecimal, false, []types.Decimal128{expect}, nil),
+			NewFunctionTestInput(ts, []types.Timestamp{stamp}, nil))
 	}
 
 	for _, oid := range []types.T{types.T_char, types.T_varchar, types.T_text} {
@@ -1218,21 +1216,12 @@ func TestCastNanoToTimestamp(t *testing.T) {
 
 }
 
-func initCastNanoToTimestampTestCase(inputs []string, outputs []int64) []tcTemp {
-	res := make([]tcTemp, len(inputs))
+func initCastNanoToTimestampTestCase(inputs []string, outputs []int64) []functionCase {
+	res := make([]functionCase, len(inputs))
 	for i := range inputs {
-		res[i] = tcTemp{
-			info: fmt.Sprintf("case %d", i),
-			typ:  types.T_int64,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{outputs[i]},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{inputs[i]},
-				[]bool{false}),
-		}
+		res[i] = newFunctionCase(fmt.Sprintf("case %d", i),
+			wantColumn(types.T_varchar, []string{inputs[i]}),
+			int64Col(outputs[i]))
 	}
 	return res
 }

@@ -45,579 +45,194 @@ import (
 
 func Test_IntegerDivFn_Int64Boundary(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// MinInt64 DIV ±1 overflows BIGINT (MySQL ERROR 1690, unsigned-magnitude rule)
 	for _, divisor := range []int64{-1, 1} {
-		tc := tcTemp{
-			info: "select min_int64_col DIV ±1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{math.MinInt64}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{divisor}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), true,
-				[]int64{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		requireFunction(t, proc, integerDivFn,
+			NewFunctionTestResult(types.T_int64.ToType(), true, []int64{0}, nil),
+			int64Col(math.MinInt64),
+			int64Col(divisor))
 	}
 
 	// Neighboring values stay in range
-	{
-		tc := tcTemp{
-			info: "select int64_col DIV int64_col2 near boundary",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{math.MinInt64 + 1, math.MinInt64, math.MinInt64, -7}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-1, 2, -2, 2}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{math.MaxInt64, -4611686018427387904, 4611686018427387904, -3}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, integerDivFn,
+		wantColumn(types.T_int64, []int64{math.MaxInt64, -4611686018427387904, 4611686018427387904, -3}),
+		int64Col(math.MinInt64+1, math.MinInt64, math.MinInt64, -7),
+		int64Col(-1, 2, -2, 2))
 
 	// Smaller signed widths are computed in int64 and cannot overflow BIGINT
-	{
-		tc := tcTemp{
-			info: "select min_int8_col DIV -1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{math.MinInt8}, []bool{false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{-1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{128}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, integerDivFn, wantColumn(types.T_int64, []int64{128}),
+		inputColumn(types.T_int8, []int8{math.MinInt8}),
+		inputColumn(types.T_int8, []int8{-1}))
 
 	// uint64 quotient above MaxInt64 overflows BIGINT
-	{
-		tc := tcTemp{
-			info: "select max_uint64_col DIV 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{math.MaxUint64}, []bool{false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), true,
-				[]int64{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-	{
-		tc := tcTemp{
-			info: "select max_uint64_col DIV 2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{math.MaxUint64}, []bool{false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{math.MaxInt64}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, integerDivFn,
+		NewFunctionTestResult(types.T_int64.ToType(), true, []int64{0}, nil),
+		inputColumn(types.T_uint64, []uint64{math.MaxUint64}),
+		inputColumn(types.T_uint64, []uint64{1}))
+	requireFunction(t, proc, integerDivFn, wantColumn(types.T_int64, []int64{math.MaxInt64}),
+		inputColumn(types.T_uint64, []uint64{math.MaxUint64}),
+		inputColumn(types.T_uint64, []uint64{2}))
 }
 
 func Test_IntegerDivFn_FloatOverflow(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// float64 quotient above BIGINT range errors (MySQL: SELECT 1e308 DIV 1 -> ERROR 1690)
-	{
-		tc := tcTemp{
-			info: "select 1e308 DIV 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1e308}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), true,
-				[]int64{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// negative overflow
-	{
-		tc := tcTemp{
-			info: "select -1e19 DIV 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{-1e19}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), true,
-				[]int64{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// a float quotient of exactly -2^63 errors like MySQL (unsigned-magnitude rule)
-	{
-		tc := tcTemp{
-			info: "select -9.223372036854775808e18 DIV 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{-float64(1 << 63)}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), true,
-				[]int64{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// in-range quotients truncate toward zero
-	{
-		tc := tcTemp{
-			info: "select float64_col DIV float64_col2 in range",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{float64(1 << 62), -9e18, 7.9, -7.9}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1, 1, 2, 2}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1 << 62, -9000000000000000000, 3, -3}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// float32 overflow and normal case
-	{
-		tc := tcTemp{
-			info: "select 3.4e38_float32 DIV 1",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{3.4e38}, []bool{false}),
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), true,
-				[]int64{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-	{
-		tc := tcTemp{
-			info: "select float32_col DIV 3",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{100.5, 0}, []bool{false, false}),
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{3, 3}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{33, 0}, []bool{false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// float DIV 0 returns NULL (non-strict SELECT behavior)
-	{
-		tc := tcTemp{
-			info: "select float64_col DIV 0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{10}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, integerDivFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, integerDivFn, []functionCase{
+		newFunctionCase("select 1e308 DIV 1",
+			NewFunctionTestResult(types.T_int64.ToType(), true, []int64{0}, nil),
+			inputColumn(types.T_float64, []float64{1e308}),
+			inputColumn(types.T_float64, []float64{1})),
+		newFunctionCase("select -1e19 DIV 1",
+			NewFunctionTestResult(types.T_int64.ToType(), true, []int64{0}, nil),
+			inputColumn(types.T_float64, []float64{-1e19}),
+			inputColumn(types.T_float64, []float64{1})),
+		newFunctionCase("select -9.223372036854775808e18 DIV 1",
+			NewFunctionTestResult(types.T_int64.ToType(), true, []int64{0}, nil),
+			inputColumn(types.T_float64, []float64{-float64(1 << 63)}),
+			inputColumn(types.T_float64, []float64{1})),
+		newFunctionCase("select float64_col DIV float64_col2 in range",
+			wantColumn(types.T_int64, []int64{1 << 62, -9000000000000000000, 3, -3}),
+			inputColumn(types.T_float64, []float64{float64(1 << 62), -9e18, 7.9, -7.9}),
+			inputColumn(types.T_float64, []float64{1, 1, 2, 2})),
+		newFunctionCase("select 3.4e38_float32 DIV 1",
+			NewFunctionTestResult(types.T_int64.ToType(), true, []int64{0}, nil),
+			inputColumn(types.T_float32, []float32{3.4e38}),
+			inputColumn(types.T_float32, []float32{1})),
+		newFunctionCase("select float32_col DIV 3", wantColumn(types.T_int64, []int64{33, 0}),
+			inputColumn(types.T_float32, []float32{100.5, 0}),
+			inputColumn(types.T_float32, []float32{3, 3})),
+		newFunctionCase("select float64_col DIV 0", wantColumn(types.T_int64, []int64{0}, 0),
+			inputColumn(types.T_float64, []float64{10}),
+			inputColumn(types.T_float64, []float64{0})),
+	})
 }
 
 func Test_ModFn_IntegerBoundary(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// MinInt64 MOD -1 = 0 (matches MySQL, no overflow error for MOD)
-	{
-		tc := tcTemp{
-			info: "select int64 boundary MOD cases",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{math.MinInt64, math.MinInt64, 7, -7}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-1, 1, 3, 3}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0, 0, 1, -1}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, modFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, modFn, wantColumn(types.T_int64, []int64{0, 0, 1, -1}),
+		int64Col(math.MinInt64, math.MinInt64, 7, -7),
+		int64Col(-1, 1, 3, 3))
 
 	// MOD by zero returns NULL (non-strict SELECT behavior)
-	{
-		tc := tcTemp{
-			info: "select int64_col MOD 0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 7}, []bool{false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0, 3}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0, 1}, []bool{true, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, modFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, modFn, wantColumn(types.T_int64, []int64{0, 1}, 0), int64Col(10, 7), int64Col(0, 3))
 
 	// const MOD const (covers the const/const template branch)
-	{
-		tc := tcTemp{
-			info: "select 10 MOD 3",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{10}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{3}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, modFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-	{
-		tc := tcTemp{
-			info: "select 10 MOD 0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{10}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, modFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, modFn, wantColumn(types.T_int64, []int64{1}),
+		constColumn(types.T_int64, []int64{10}),
+		constColumn(types.T_int64, []int64{3}))
+	requireFunction(t, proc, modFn, wantColumn(types.T_int64, []int64{0}, 0),
+		constColumn(types.T_int64, []int64{10}),
+		constColumn(types.T_int64, []int64{0}))
 
 	// const MOD vector (with zero divisor and null)
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "select 10 MOD int64_col",
 			inputs: []FunctionTestInput{
 				// the test harness takes the row count from the first parameter,
 				// so the const input carries one value per row
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{10, 10, 10}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{3, 0, 4}, []bool{false, false, true}),
+				constColumn(types.T_int64, []int64{10, 10, 10}),
+				inputColumn(types.T_int64, []int64{3, 0, 4}, 2),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 0, 0}, []bool{false, true, true}),
+			expect: wantColumn(types.T_int64, []int64{1, 0, 0}, 1, 2),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, modFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, modFn)
 	}
 
 	// vector MOD const (with null in dividend)
-	{
-		tc := tcTemp{
-			info: "select int64_col MOD 3",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 0}, []bool{false, true}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{3}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 0}, []bool{false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, modFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, modFn, wantColumn(types.T_int64, []int64{1, 0}, 1),
+		inputColumn(types.T_int64, []int64{10, 0}, 1),
+		constColumn(types.T_int64, []int64{3}))
 
 	// vector MOD const zero -> all NULL
-	{
-		tc := tcTemp{
-			info: "select int64_col MOD 0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 7}, []bool{false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0, 0}, []bool{true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, modFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, modFn, wantColumn(types.T_int64, []int64{0, 0}, 0, 1),
+		int64Col(10, 7),
+		constColumn(types.T_int64, []int64{0}))
 }
 
 func Test_ModFn_FloatSemantics(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// float MOD keeps the sign of the dividend (MySQL: -7.5 MOD 2 -> -1.5)
-	{
-		tc := tcTemp{
-			info: "select float64 MOD cases",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{7.5, -7.5}, []bool{false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2, 2}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{1.5, -1.5}, []bool{false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, modFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// float MOD 0 returns NULL
-	{
-		tc := tcTemp{
-			info: "select float64_col MOD 0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{7.5}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, modFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, modFn, []functionCase{
+		newFunctionCase("select float64 MOD cases",
+			wantColumn(types.T_float64, []float64{1.5, -1.5}),
+			inputColumn(types.T_float64, []float64{7.5, -7.5}),
+			inputColumn(types.T_float64, []float64{2, 2})),
+		newFunctionCase("select float64_col MOD 0", wantColumn(types.T_float64, []float64{0}, 0),
+			inputColumn(types.T_float64, []float64{7.5}),
+			inputColumn(types.T_float64, []float64{0})),
+	})
 }
 
 // Branch coverage for specialTemplateForDivFunction with error-returning kernels.
 func Test_DivFn_TemplateBranches(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// const / const
-	{
-		tc := tcTemp{
-			info: "select 10.0 / 2.0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{10}, []bool{false}),
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{5}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, divFn, wantColumn(types.T_float64, []float64{5}),
+		constColumn(types.T_float64, []float64{10}),
+		constColumn(types.T_float64, []float64{2}))
 
 	// const / const overflow
-	{
-		tc := tcTemp{
-			info: "select 1e308 / 1e-308",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{1e308}, []bool{false}),
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{1e-308}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), true,
-				[]float64{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, divFn,
+		NewFunctionTestResult(types.T_float64.ToType(), true, []float64{0}, nil),
+		constColumn(types.T_float64, []float64{1e308}),
+		constColumn(types.T_float64, []float64{1e-308}))
 
 	// const / vector (with null and zero divisor)
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "select 10.0 / float64_col",
 			inputs: []FunctionTestInput{
 				// the test harness takes the row count from the first parameter,
 				// so the const input carries one value per row
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{10, 10, 10}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2, 0, 4}, []bool{false, false, true}),
+				constColumn(types.T_float64, []float64{10, 10, 10}),
+				inputColumn(types.T_float64, []float64{2, 0, 4}, 2),
 			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{5, 0, 0}, []bool{false, true, true}),
+			expect: wantColumn(types.T_float64, []float64{5, 0, 0}, 1, 2),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, divFn)
 	}
 
 	// const / vector without nulls, overflow in loop
-	{
-		tc := tcTemp{
-			info: "select 1e308 / float64_col overflow",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{1e308, 1e308}, []bool{false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2, 1e-308}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), true,
-				[]float64{0, 0}, []bool{false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, divFn,
+		NewFunctionTestResult(types.T_float64.ToType(), true, []float64{0, 0}, nil),
+		constColumn(types.T_float64, []float64{1e308, 1e308}),
+		inputColumn(types.T_float64, []float64{2, 1e-308}))
 
 	// NULL const / vector
-	{
-		tc := tcTemp{
-			info: "select NULL / float64_col",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{0, 0}, []bool{true, true}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2, 4}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0, 0}, []bool{true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, divFn, wantColumn(types.T_float64, []float64{0, 0}, 0, 1),
+		constColumn(types.T_float64, []float64{0, 0}, 0, 1),
+		inputColumn(types.T_float64, []float64{2, 4}))
 
 	// vector / const (zero divisor -> all NULL)
-	{
-		tc := tcTemp{
-			info: "select float64_col / 0.0",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1, 2}, []bool{false, false}),
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{0}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0, 0}, []bool{true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, divFn, wantColumn(types.T_float64, []float64{0, 0}, 0, 1),
+		inputColumn(types.T_float64, []float64{1, 2}),
+		constColumn(types.T_float64, []float64{0}))
 
 	// vector with nulls / const
-	{
-		tc := tcTemp{
-			info: "select float64_col / 2.0 with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1, 0}, []bool{false, true}),
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0.5, 0}, []bool{false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, divFn, wantColumn(types.T_float64, []float64{0.5, 0}, 1),
+		inputColumn(types.T_float64, []float64{1, 0}, 1),
+		constColumn(types.T_float64, []float64{2}))
 
 	// vector / const overflow
-	{
-		tc := tcTemp{
-			info: "select float64_col / 1e-308 overflow",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1, 1e308}, []bool{false, false}),
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{1e-308}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), true,
-				[]float64{0, 0}, []bool{false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, divFn,
+		NewFunctionTestResult(types.T_float64.ToType(), true, []float64{0, 0}, nil),
+		inputColumn(types.T_float64, []float64{1, 1e308}),
+		constColumn(types.T_float64, []float64{1e-308}))
 
 	// vector / vector with nulls and zero divisor
-	{
-		tc := tcTemp{
-			info: "select float64_col1 / float64_col2 mixed",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{10, 10, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2, 0, 5}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{5, 0, 0}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, divFn, wantColumn(types.T_float64, []float64{5, 0, 0}, 1, 2),
+		inputColumn(types.T_float64, []float64{10, 10, 0}, 2),
+		inputColumn(types.T_float64, []float64{2, 0, 5}))
 
 	// vector / vector overflow
-	{
-		tc := tcTemp{
-			info: "select float64_col1 / float64_col2 overflow",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1e308}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1e-308}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), true,
-				[]float64{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, divFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, divFn,
+		NewFunctionTestResult(types.T_float64.ToType(), true, []float64{0}, nil),
+		inputColumn(types.T_float64, []float64{1e308}),
+		inputColumn(types.T_float64, []float64{1e-308}))
 }
 
 // Rows masked by selectList (e.g. short-circuited by CASE/IF) must not be
@@ -646,10 +261,8 @@ func Test_DivFn_SelectListSkipsMaskedRows(t *testing.T) {
 		rsVec := runMasked("select case when .. then float64_col / 1e-308 end",
 			divFn,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1, 1e308}, []bool{false, false}),
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{1e-308, 1e-308}, []bool{false, false}),
+				inputColumn(types.T_float64, []float64{1, 1e308}),
+				constColumn(types.T_float64, []float64{1e-308, 1e-308}),
 			},
 			types.T_float64.ToType())
 		require.Equal(t, 1e308, vector.MustFixedColNoTypeCheck[float64](rsVec)[0])
@@ -661,10 +274,8 @@ func Test_DivFn_SelectListSkipsMaskedRows(t *testing.T) {
 		rsVec := runMasked("select case when .. then float64_col DIV 1 end",
 			integerDivFn,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{7, 1e19}, []bool{false, false}),
-				NewFunctionTestConstInput(types.T_float64.ToType(),
-					[]float64{1, 1}, []bool{false, false}),
+				inputColumn(types.T_float64, []float64{7, 1e19}),
+				constColumn(types.T_float64, []float64{1, 1}),
 			},
 			types.T_int64.ToType())
 		require.Equal(t, int64(7), vector.MustFixedColNoTypeCheck[int64](rsVec)[0])
@@ -675,10 +286,8 @@ func Test_DivFn_SelectListSkipsMaskedRows(t *testing.T) {
 		rsVec := runMasked("select case when .. then float64_col1 / float64_col2 end",
 			divFn,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1, 1e308}, []bool{false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2, 1e-308}, []bool{false, false}),
+				inputColumn(types.T_float64, []float64{1, 1e308}),
+				inputColumn(types.T_float64, []float64{2, 1e-308}),
 			},
 			types.T_float64.ToType())
 		require.Equal(t, 0.5, vector.MustFixedColNoTypeCheck[float64](rsVec)[0])
@@ -689,10 +298,8 @@ func Test_DivFn_SelectListSkipsMaskedRows(t *testing.T) {
 		rsVec := runMasked("select case when .. then int64_col DIV 1 end",
 			integerDivFn,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{7, math.MinInt64}, []bool{false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(),
-					[]int64{1, 1}, []bool{false, false}),
+				int64Col(7, math.MinInt64),
+				constColumn(types.T_int64, []int64{1, 1}),
 			},
 			types.T_int64.ToType())
 		require.Equal(t, int64(7), vector.MustFixedColNoTypeCheck[int64](rsVec)[0])
@@ -703,10 +310,8 @@ func Test_DivFn_SelectListSkipsMaskedRows(t *testing.T) {
 		rsVec := runMasked("select case when .. then int64_col1 DIV int64_col2 end",
 			integerDivFn,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{7, math.MinInt64}, []bool{false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1, -1}, []bool{false, false}),
+				int64Col(7, math.MinInt64),
+				int64Col(1, -1),
 			},
 			types.T_int64.ToType())
 		require.Equal(t, int64(7), vector.MustFixedColNoTypeCheck[int64](rsVec)[0])
@@ -717,10 +322,8 @@ func Test_DivFn_SelectListSkipsMaskedRows(t *testing.T) {
 		rsVec := runMasked("select case when .. then uint64_col1 DIV uint64_col2 end",
 			integerDivFn,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{7, math.MaxUint64}, []bool{false, false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1, 1}, []bool{false, false}),
+				inputColumn(types.T_uint64, []uint64{7, math.MaxUint64}),
+				inputColumn(types.T_uint64, []uint64{1, 1}),
 			},
 			types.T_int64.ToType())
 		require.Equal(t, int64(7), vector.MustFixedColNoTypeCheck[int64](rsVec)[0])
@@ -734,10 +337,8 @@ func Test_DivFn_SelectListSkipsMaskedRows(t *testing.T) {
 		rsVec := runMasked("select case when .. then int64_col1 DIV int64_col2 end",
 			integerDivFn,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{7, 5}, []bool{false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1, 0}, []bool{false, false}),
+				int64Col(7, 5),
+				int64Col(1, 0),
 			},
 			types.T_int64.ToType())
 		require.Equal(t, int64(7), vector.MustFixedColNoTypeCheck[int64](rsVec)[0])

@@ -56,27 +56,17 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			inputs := []FunctionTestInput{
+			requireFunction(t, proc, test.fn, wantColumn(types.T_bool, []bool{test.want, false}, 1),
 				NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{datetime, datetime}, []bool{false, true}),
-				NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{secondFoldTimestamp, secondFoldTimestamp}, nil),
-			}
-			expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{test.want, false}, []bool{false, true})
-			testCase := NewFunctionTestCase(proc, inputs, expect, test.fn)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
+				NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{secondFoldTimestamp, secondFoldTimestamp}, nil))
 		})
 	}
 
 	t.Run("reversed operands", func(t *testing.T) {
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{secondFoldTimestamp}, []bool{false}),
-			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{datetime}, []bool{false}),
-		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{secondFoldTimestamp > datetimeAsTimestamp}, []bool{false})
-		testCase := NewFunctionTestCase(proc, inputs, expect, greatThanFn)
-		ok, info := testCase.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, greatThanFn,
+			wantColumn(types.T_bool, []bool{secondFoldTimestamp > datetimeAsTimestamp}),
+			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{secondFoldTimestamp}, nil),
+			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{datetime}, nil))
 	})
 
 	t.Run("datetime microseconds survive a lower timestamp scale", func(t *testing.T) {
@@ -87,12 +77,12 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{preciseDatetime}, nil),
 			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{millisecondTimestamp}, nil),
 		}
-		legacy := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil)
+		legacy := wantColumn(types.T_bool, []bool{true})
 		testCase := NewFunctionTestCase(proc, inputs, legacy, equalFn)
 		ok, info := testCase.RunAndFree()
 		require.True(t, ok, info)
 
-		precise := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, nil)
+		precise := wantColumn(types.T_bool, []bool{false})
 		bound, err := GetFunctionByName(proc.Ctx, "=", []types.Type{types.T_datetime.ToTypeWithScale(6), types.T_timestamp.ToTypeWithScale(3)})
 		require.NoError(t, err)
 		require.True(t, IsFullPrecisionTemporalComparison(bound.GetEncodedOverloadID()))
@@ -129,26 +119,16 @@ func TestJsonOrderingOperatorsUseExactComparison(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			inputs := []FunctionTestInput{
-				NewFunctionTestInput(types.T_json.ToType(), []string{encode(t, test.left)}, []bool{false}),
-				NewFunctionTestInput(types.T_json.ToType(), []string{encode(t, test.right)}, []bool{false}),
-			}
-			expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, []bool{false})
-			testCase := NewFunctionTestCase(proc, inputs, expect, test.fn)
-			ok, info := testCase.Run()
-			require.True(t, ok, info)
+			requireFunction(t, proc, test.fn, wantColumn(types.T_bool, []bool{true}),
+				inputColumn(types.T_json, []string{encode(t, test.left)}),
+				inputColumn(types.T_json, []string{encode(t, test.right)}))
 		})
 	}
 
 	t.Run("null propagates", func(t *testing.T) {
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(), []string{encode(t, "0")}, []bool{true}),
-			NewFunctionTestInput(types.T_json.ToType(), []string{encode(t, "1")}, []bool{false}),
-		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true})
-		testCase := NewFunctionTestCase(proc, inputs, expect, lessThanFn)
-		ok, info := testCase.Run()
-		require.True(t, ok, info)
+		requireFunction(t, proc, lessThanFn, wantColumn(types.T_bool, []bool{false}, 0),
+			inputColumn(types.T_json, []string{encode(t, "0")}, 0),
+			inputColumn(types.T_json, []string{encode(t, "1")}))
 	})
 }
 
@@ -164,14 +144,9 @@ func TestJSONBinaryEqualityUsesSubtypeAndRawPayload(t *testing.T) {
 	}
 	run := func(t *testing.T, fn fEvalFn, left, right bytejson.ByteJson, want bool) {
 		t.Helper()
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(), []string{encode(t, left)}, []bool{false}),
-			NewFunctionTestInput(types.T_json.ToType(), []string{encode(t, right)}, []bool{false}),
-		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{want}, []bool{false})
-		testCase := NewFunctionTestCase(proc, inputs, expect, fn)
-		ok, info := testCase.Run()
-		require.True(t, ok, info)
+		requireFunction(t, proc, fn, wantColumn(types.T_bool, []bool{want}),
+			inputColumn(types.T_json, []string{encode(t, left)}),
+			inputColumn(types.T_json, []string{encode(t, right)}))
 	}
 
 	legacyBlob := newTypedByteJson(bytejson.TpCodeBlob, "AA==")
@@ -189,17 +164,9 @@ func TestOperatorOpBitAndUint64Fn(t *testing.T) {
 	// 1 & 2 = 0
 	// max uint64 & 2 = 2
 	// null & 2 = null
-	tc := tcTemp{
-		info: "& test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{1, math.MaxUint64, 0}, []bool{false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, 2}, []bool{false, false, false}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{0, 2, 0}, []bool{false, false, true}),
-	}
+	tc := newFunctionCase("& test", wantColumn(types.T_uint64, []uint64{0, 2, 0}, 2),
+		inputColumn(types.T_uint64, []uint64{1, math.MaxUint64, 0}, 2),
+		inputColumn(types.T_uint64, []uint64{2, 2, 2}))
 
 	proc := testutil.NewProcess(t)
 	fcTC := NewFunctionTestCase(proc,
@@ -212,17 +179,9 @@ func TestOperatorOpBitOrUint64Fn(t *testing.T) {
 	// 1 | 2 = 3
 	// max uint64 | 2 = max uint64
 	// null | 2 = null
-	tc := tcTemp{
-		info: "| test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{1, math.MaxUint64, 0}, []bool{false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, 2}, []bool{false, false, false}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{3, math.MaxUint64, 0}, []bool{false, false, true}),
-	}
+	tc := newFunctionCase("| test", wantColumn(types.T_uint64, []uint64{3, math.MaxUint64, 0}, 2),
+		inputColumn(types.T_uint64, []uint64{1, math.MaxUint64, 0}, 2),
+		inputColumn(types.T_uint64, []uint64{2, 2, 2}))
 
 	proc := testutil.NewProcess(t)
 	fcTC := NewFunctionTestCase(proc,
@@ -235,17 +194,10 @@ func TestOperatorOpBitXorUint64Fn(t *testing.T) {
 	// 1 ^ 2 = 3
 	// max uint64 ^ 2 = max uint64 - 2
 	// null ^ 2 = null
-	tc := tcTemp{
-		info: "^ test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{1, math.MaxUint64, 0}, []bool{false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, 2}, []bool{false, false, false}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{3, math.MaxUint64 - 2, 0}, []bool{false, false, true}),
-	}
+	tc := newFunctionCase("^ test",
+		wantColumn(types.T_uint64, []uint64{3, math.MaxUint64 - 2, 0}, 2),
+		inputColumn(types.T_uint64, []uint64{1, math.MaxUint64, 0}, 2),
+		inputColumn(types.T_uint64, []uint64{2, 2, 2}))
 
 	proc := testutil.NewProcess(t)
 	fcTC := NewFunctionTestCase(proc,
@@ -259,17 +211,10 @@ func TestOperatorOpBitRightShiftUint64Fn(t *testing.T) {
 	// (max uint64 - 4) >> 2 = 4611686018427387902
 	// 2 >> max uint64 = 0
 	// null >> 2 = null
-	tc := tcTemp{
-		info: ">> test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{1024, math.MaxUint64 - 4, 2, 0}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, math.MaxUint64, 2}, []bool{false, false, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{256, (math.MaxUint64 - 4) >> 2, 0, 0}, []bool{false, false, false, true}),
-	}
+	tc := newFunctionCase(">> test",
+		wantColumn(types.T_uint64, []uint64{256, (math.MaxUint64 - 4) >> 2, 0, 0}, 3),
+		inputColumn(types.T_uint64, []uint64{1024, math.MaxUint64 - 4, 2, 0}, 3),
+		inputColumn(types.T_uint64, []uint64{2, 2, math.MaxUint64, 2}, 3))
 
 	proc := testutil.NewProcess(t)
 	fcTC := NewFunctionTestCase(proc,
@@ -283,17 +228,10 @@ func TestOperatorOpBitLeftShiftUint64Fn(t *testing.T) {
 	// max uint64 << 2 = max uint64 - 3
 	// 2 << max uint64 = 0
 	// null << 2 = null
-	tc := tcTemp{
-		info: ">> test",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{1, math.MaxUint64, 2, 0}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_uint64.ToType(),
-				[]uint64{2, 2, math.MaxUint64, 2}, []bool{false, false, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{4, math.MaxUint64 - 3, 0, 0}, []bool{false, false, false, true}),
-	}
+	tc := newFunctionCase(">> test",
+		wantColumn(types.T_uint64, []uint64{4, math.MaxUint64 - 3, 0, 0}, 3),
+		inputColumn(types.T_uint64, []uint64{1, math.MaxUint64, 2, 0}, 3),
+		inputColumn(types.T_uint64, []uint64{2, 2, math.MaxUint64, 2}, 3))
 
 	proc := testutil.NewProcess(t)
 	fcTC := NewFunctionTestCase(proc,
@@ -320,26 +258,18 @@ func TestNullSafeGeometryDomain(t *testing.T) {
 }
 
 // Cover both operand orders for NULL and a non-NULL integer.
-func nullSafeInteger[T types.Ints | types.UInts | types.Enum](oid types.T) tcTemp {
-	return tcTemp{
-		info: oid.OidString(),
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(oid.ToType(), []T{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
-			NewFunctionTestInput(oid.ToType(), []T{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false, true}, nil),
-	}
+func nullSafeInteger[T types.Ints | types.UInts | types.Enum](oid types.T) functionCase {
+	return newFunctionCase(oid.OidString(),
+		wantColumn(types.T_bool, []bool{true, false, false, false, true}),
+		NewFunctionTestInput(oid.ToType(), []T{1, 1, 1, 0, 0}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(oid.ToType(), []T{1, 0, 0, 1, 0}, []bool{false, false, true, false, true}))
 }
 
-func nullSafePair[T any](oid types.T, a, b T) tcTemp {
-	return tcTemp{
-		info: oid.OidString(),
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(oid.ToType(), []T{a, a, a, b}, []bool{false, false, false, true}),
-			NewFunctionTestInput(oid.ToType(), []T{a, b, b, b}, []bool{false, false, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
-	}
+func nullSafePair[T any](oid types.T, a, b T) functionCase {
+	return newFunctionCase(oid.OidString(),
+		wantColumn(types.T_bool, []bool{true, false, false, true}),
+		NewFunctionTestInput(oid.ToType(), []T{a, a, a, b}, []bool{false, false, false, true}),
+		NewFunctionTestInput(oid.ToType(), []T{a, b, b, b}, []bool{false, false, true, true}))
 }
 
 func TestNullSafeEqualFn(t *testing.T) {
@@ -373,7 +303,7 @@ func TestNullSafeEqualFn(t *testing.T) {
 	require.NoError(t, err)
 	scaled := types.T_float32.ToType()
 	scaled.Scale = 2
-	runFunctionCases(t, nullSafeEqualFn, []tcTemp{
+	runFunctionCases(t, nullSafeEqualFn, []functionCase{
 		nullSafeInteger[int8](types.T_int8),
 		nullSafeInteger[int16](types.T_int16),
 		nullSafeInteger[int32](types.T_int32),
@@ -402,30 +332,15 @@ func TestNullSafeEqualFn(t *testing.T) {
 		nullSafePair(types.T_array_float16, types.Float32ToFloat16Slice([]float32{1, 2}), types.Float32ToFloat16Slice([]float32{3, 4})),
 		nullSafePair(types.T_array_int8, []int8{1, 2}, []int8{3, 4}),
 		nullSafePair(types.T_array_uint8, []uint8{1, 2}, []uint8{3, 4}),
-		{
-			info: "varchar",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a", "a", ""}, []bool{false, false, false, true}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b", "", ""}, []bool{false, false, true, true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, true}, nil),
-		},
-		{
-			info: "float32 with scale",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(scaled, []float32{1.111, 1.114, 1.115}, nil),
-				NewFunctionTestInput(scaled, []float32{1.11, 1.11, 1.12}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true}, nil),
-		},
-		{
-			info: "JSON and SQL NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_json.ToType(), []string{`{"a":1}`, `{"a":1}`}, []bool{false, true}),
-				NewFunctionTestInput(types.T_json.ToType(), []string{`{"a":1}`, `{"a":1}`}, []bool{false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true}, nil),
-		},
+		newFunctionCase("varchar", wantColumn(types.T_bool, []bool{true, false, false, true}),
+			inputColumn(types.T_varchar, []string{"a", "a", "a", ""}, 3),
+			inputColumn(types.T_varchar, []string{"a", "b", "", ""}, 2, 3)),
+		newFunctionCase("float32 with scale", wantColumn(types.T_bool, []bool{true, true, true}),
+			NewFunctionTestInput(scaled, []float32{1.111, 1.114, 1.115}, nil),
+			NewFunctionTestInput(scaled, []float32{1.11, 1.11, 1.12}, nil)),
+		newFunctionCase("JSON and SQL NULL", wantColumn(types.T_bool, []bool{true, true}),
+			inputColumn(types.T_json, []string{`{"a":1}`, `{"a":1}`}, 1),
+			inputColumn(types.T_json, []string{`{"a":1}`, `{"a":1}`}, 1)),
 	})
 }
 
@@ -445,14 +360,12 @@ func TestJSONNumericComparison(t *testing.T) {
 		}
 		inputs := []FunctionTestInput{
 			NewFunctionTestInput(types.T_json.ToType(), docs, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 9007199254740992, 1}, []bool{false, false, false, false, false, false, false, false, true, true, false, false}),
+			inputColumn(types.T_int64, []int64{1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 9007199254740992, 1}, 8, 9),
 			NewFunctionTestInput(types.T_int64.ToType(), modes, nil),
 		}
 		null := mode != JSONCompareNullSafe
 		want := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, -1}, []bool{false, false, false, false, false, false, false, null, null, null, false, false})
-		tc := NewFunctionTestCase(proc, inputs, want, jsonNumericCompare)
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+		requireFunction(t, proc, jsonNumericCompare, want, inputs...)
 	}
 }
 
