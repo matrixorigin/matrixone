@@ -81,6 +81,13 @@ func (tc *txnOperator) AppendEventCallback(
 func (tc *txnOperator) BeginStatementCallbacks() {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
+	// The previous statement has quiesced. Retain the current snapshot
+	// but release any superseded child views. Writers already hold mu.
+	if !tc.priorSnapshots.first.IsEmpty() {
+		tc.snapshotMu.Lock()
+		tc.priorSnapshots = statementSnapshots{}
+		tc.snapshotMu.Unlock()
+	}
 	if tc.mu.callbacks == nil {
 		tc.mu.statementCallbackStart = 0
 		return

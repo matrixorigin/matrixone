@@ -1390,6 +1390,9 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				extra.IndexTables = newIndexes
 			}
 		case *plan.AlterTable_Action_AddFk:
+			if err := checkLiveRelationSchemaEvolvedAddFkAllowed(c.proc.Ctx, rel, oTableDef); err != nil {
+				return err
+			}
 			hasUpdateConstraints = true
 			oTableDef.Fkeys = append(oTableDef.Fkeys, nil)
 			copy(oTableDef.Fkeys[addedForeignKeyCount+1:], oTableDef.Fkeys[addedForeignKeyCount:])
@@ -5177,8 +5180,8 @@ func (s *Scope) dropTableSingleResolved(
 		}
 	}
 
-	// if dbSource is a pub, update tableList
-	if !c.ignorePublish {
+	// RESTORE can retain membership for the exact persistent object it replaces.
+	if !c.ignorePublish && (isTemp || !preservesRestorePublication(c.proc.Ctx, dbName, tblName, droppedTableDef.GetTableType())) {
 		if err = updatePubTableList(c.proc.Ctx, c, dbName, tblName); err != nil {
 			return err
 		}
@@ -5616,6 +5619,28 @@ type restoreCloneReceiptKey struct{}
 
 func WithRestoreCloneReceipt(ctx context.Context, receipt *RestoreCloneReceipt) context.Context {
 	return context.WithValue(ctx, restoreCloneReceiptKey{}, receipt)
+}
+
+func checkLiveRelationSchemaEvolvedAddFkAllowed(
+	ctx context.Context,
+	rel engine.Relation,
+	tableDef *plan.TableDef,
+) error {
+	if !isRelationSchemaEvolved(ctx, rel, tableDef) {
+		return nil
+	}
+	name := ""
+	if tableDef != nil {
+		name = tableDef.Name
+	}
+	if name == "" && rel != nil {
+		name = rel.GetTableName()
+	}
+	return moerr.NewNotSupportedf(
+		ctx,
+		"adding foreign key in-place on schema-evolved table %q is not supported in v1 (run ALTER TABLE %s ALGORITHM=COPY first)",
+		name, name,
+	)
 }
 
 func checkLiveRelationSchemaEvolvedAddIndexAllowed(

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
@@ -37,6 +38,8 @@ type container struct {
 	// so the next Call or teardown can idempotently reclaim any remaining vector
 	// storage without accumulating one handle per materialized input batch.
 	materializedBatch *batch.Batch
+	winners           *replaceWinners
+	winnerAccount     *mpool.AllocationAccount
 }
 
 type Merge struct {
@@ -46,6 +49,7 @@ type Merge struct {
 	StartIDX int32 // if partial, listening on receivers[start:end]
 	EndIDX   int32
 
+	ReplaceWinners       bool
 	MaterializedSource   *materialized.Source
 	MaterializedReaderID int
 	ConsumerRetire       func()
@@ -122,6 +126,7 @@ func (merge *Merge) Release() {
 }
 
 func (merge *Merge) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	merge.freeWinners()
 	if merge.MaterializedSource != nil {
 		merge.cleanMaterializedBatch(proc)
 		if !merge.ctr.materializedReleased {
@@ -174,6 +179,7 @@ func (merge *Merge) waitEnd(proc *process.Process, pipelineFailed bool) bool {
 }
 
 func (merge *Merge) Free(proc *process.Process, pipelineFailed bool, err error) {
+	merge.freeWinners()
 	if merge.MaterializedSource != nil {
 		merge.cleanMaterializedBatch(proc)
 		if !merge.ctr.materializedReleased {

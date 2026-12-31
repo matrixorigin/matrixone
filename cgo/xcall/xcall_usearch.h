@@ -58,9 +58,13 @@ _Static_assert(sizeof(XCUsearchSearch) == 72, "XCUsearchSearch layout");
 XC_EXPORT int32_t XCUsearch_FilteredSearch(XCUsearchSearch *s, uint64_t size, const void *query,
                                         usearch_key_t *keys, usearch_distance_t *distances);
 
-// Same request layout, with double output slots. A separate symbol keeps an
-// older SDK from interpreting the wider buffer as packed floats.
-XC_EXPORT int32_t XCUsearch_FilteredSearch64(XCUsearchSearch *s, uint64_t size, const void *query,
-                                            usearch_key_t *keys, double *distances);
+// Floating inner products are -dot, byte inner products remain 1-dot.
+// A distinct symbol prevents loading an older SDK with different score units.
+XC_EXPORT int32_t XCUsearch_RankWithKernel64(XCUsearchSearch *s, uint64_t size, const void *query,
+                                            usearch_key_t *keys, double *distances, uint64_t simd_l2);
+
+/* Returns NULL on success or a borrowed error message. */
+XC_EXPORT const char *XCUsearch_Get(usearch_index_t index, usearch_key_t key, void *dst,
+                                    uint64_t bytes, usearch_scalar_kind_t kind);
 
 #endif

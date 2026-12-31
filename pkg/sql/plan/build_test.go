@@ -6288,66 +6288,35 @@ func TestReplaceScalarSubqueriesInValuesAndSet(t *testing.T) {
 	}
 	require.True(t, ordinalDropped)
 
-	containsNode := func(rootID, targetID int32) bool {
-		visited := make(map[int32]struct{})
-		var visit func(int32) bool
-		visit = func(nodeID int32) bool {
-			if nodeID == targetID {
-				return true
-			}
-			if nodeID < 0 || int(nodeID) >= len(query.Nodes) {
-				return false
-			}
-			if _, ok := visited[nodeID]; ok {
-				return false
-			}
-			visited[nodeID] = struct{}{}
-			for _, childID := range query.Nodes[nodeID].Children {
-				if visit(childID) {
-					return true
-				}
-			}
-			return false
+	// Input order must be restored below the window assigning REPLACE
+	// positions. A later sort cannot repair positions assigned out of order.
+	source := replaceValuesSource(t, query)
+	require.Contains(t, source, valuesSortID)
+}
+
+// Only the subtree below the input ordinal belongs to VALUES expansion.
+// The conflict plan has its own UNION ALLs for owners and physical actions.
+func replaceValuesSource(t *testing.T, q *plan.Query) map[int32]*plan.Node {
+	t.Helper()
+	nodes := make(map[int32]*plan.Node)
+	var visit func(int32)
+	visit = func(id int32) {
+		if nodes[id] != nil {
+			return
 		}
-		return visit(rootID)
-	}
-	containsDedup := func(rootID int32) bool {
-		visited := make(map[int32]struct{})
-		var visit func(int32) bool
-		visit = func(nodeID int32) bool {
-			if nodeID < 0 || int(nodeID) >= len(query.Nodes) {
-				return false
-			}
-			if _, ok := visited[nodeID]; ok {
-				return false
-			}
-			visited[nodeID] = struct{}{}
-			node := query.Nodes[nodeID]
-			if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_DEDUP &&
-				node.DedupJoinCtx != nil && node.DedupJoinCtx.DedupBuildKeepLast {
-				return true
-			}
-			for _, childID := range node.Children {
-				if visit(childID) {
-					return true
-				}
-			}
-			return false
-		}
-		return visit(rootID)
-	}
-	orderStep, arbitrationStep := -1, -1
-	for step, rootID := range query.Steps {
-		if containsNode(rootID, valuesSortID) {
-			orderStep = step
-		}
-		if containsDedup(rootID) {
-			arbitrationStep = step
+		nodes[id] = q.Nodes[id]
+		for _, child := range q.Nodes[id].Children {
+			visit(child)
 		}
 	}
-	require.NotEqual(t, -1, orderStep, "VALUES order boundary must be materialized in a query step")
-	require.NotEqual(t, -1, arbitrationStep, "REPLACE plan must contain keep-last arbitration")
-	require.Less(t, orderStep, arbitrationStep, "VALUES order must be restored before keep-last arbitration")
+	for _, n := range q.Nodes {
+		if n.NodeType == plan.Node_WINDOW && len(n.WinSpecList) == 1 && n.WinSpecList[0].GetW().GetName() == "row_number" {
+			require.Len(t, n.Children, 1)
+			visit(n.Children[0])
+		}
+	}
+	require.NotEmpty(t, nodes)
+	return nodes
 }
 
 func makeReplaceValuesWithSingleSubquery(rowCount int) string {
@@ -6385,12 +6354,16 @@ func TestReplaceScalarSubqueryLargeValuesBatchesLiterals(t *testing.T) {
 	)
 	logicPlan := mustPlanSQL(t, makeReplaceValuesWithSingleSubquery(rowCount))
 	query := logicPlan.GetQuery()
-	require.LessOrEqual(t, len(query.Nodes), maxPlanNodes,
+	small, err := runOneStmt(newTestOptimizer(t), t, makeReplaceValuesWithSingleSubquery(3))
+	require.NoError(t, err)
+	require.Len(t, query.Nodes, len(small.GetQuery().Nodes), "literal row count must not grow the scheduled plan")
+	source := replaceValuesSource(t, query)
+	require.LessOrEqual(t, len(source), maxPlanNodes,
 		"one subquery must not expand every literal VALUES row into a scheduled branch")
 
 	unionAllCount := 0
 	literalBatchRows := int32(0)
-	for _, node := range query.Nodes {
+	for _, node := range source {
 		if node.NodeType == plan.Node_UNION_ALL {
 			unionAllCount++
 			require.Len(t, node.Children, 2, "source UNION ALL must have one subquery and one literal batch")
@@ -6411,7 +6384,7 @@ func TestReplaceScalarSubqueryValuesBranchLimit(t *testing.T) {
 	require.LessOrEqual(t, len(query.Nodes), 320)
 
 	unionAllCount := 0
-	for _, node := range query.Nodes {
+	for _, node := range replaceValuesSource(t, query) {
 		if node.NodeType == plan.Node_UNION_ALL {
 			unionAllCount++
 		}
@@ -7611,14 +7584,14 @@ func findDedupBuildKeepLastFlags(query *plan.Query) []bool {
 func TestDedupBuildKeepLastOnlyForReplace(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	replacePlan, err := runOneStmt(mock, t, "REPLACE INTO dept VALUES (1, 'Sales', 'NY')")
+	replacePlan, err := runOneStmt(mock, t, "REPLACE INTO self_ref VALUES (1, NULL, 'a'),(1,NULL,'b')")
 	if err != nil {
 		t.Fatalf("%+v", err)
 	}
 	replaceFlags := findDedupBuildKeepLastFlags(replacePlan.GetQuery())
 	assert.NotEmpty(t, replaceFlags, "REPLACE plan should contain DEDUP JOIN nodes")
 	for _, flag := range replaceFlags {
-		assert.True(t, flag, "REPLACE DEDUP JOIN should keep the last duplicate build row")
+		assert.True(t, flag, "single-key REPLACE DEDUP JOIN should keep the last duplicate build row")
 	}
 
 	updatePlan, err := runOneStmt(mock, t, "update dept set deptno = '50' where loc = 'NEW YORK'")
@@ -8152,34 +8125,32 @@ func TestReplaceSelfRefCascade(t *testing.T) {
 	}
 }
 
-func TestReplaceDetectSqls(t *testing.T) {
-	mock := newTestOptimizer(t)
+func TestReplaceSelfFKChecksUseAssignedRows(t *testing.T) {
+	for _, stmt := range []string{
+		"REPLACE INTO self_ref VALUES (1, NULL, 'root')",
+		"REPLACE INTO self_ref (NAME, ID, PARENT_ID) VALUES ('root', 1, NULL)",
+		"REPLACE INTO self_ref VALUES (rand(), NULL, 'r')",
+		"REPLACE INTO self_ref SELECT id, parent_id, name FROM self_ref",
+		"REPLACE INTO self_ref VALUES (1, NULL, 'a'), (2, 1, 'b'), (1, NULL, 'c')",
+	} {
+		t.Run(stmt, func(t *testing.T) {
+			mock := newTestOptimizer(t)
+			mock.ctxt.tables["self_ref"].RefChildTbls = []uint64{0}
+			logicPlan, err := runOneStmt(mock, t, stmt)
+			require.NoError(t, err)
 
-	// REPLACE on a RESTRICT self-ref FK table must generate a
-	// REPLACE_PARENT_CHK: pre-check SQL that references both the FK column
-	// and the referred PK column, embedding the user-supplied PK value.
-	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO self_ref VALUES (1, NULL, 'root')")
-	if err != nil {
-		t.Fatalf("%+v", err)
+			query := logicPlan.GetQuery()
+			require.True(t, query.HasForeignKeyAction)
+			step := ReplaceFKStep(query)
+			require.GreaterOrEqual(t, step, 0)
+			sink := query.Nodes[query.Steps[step]]
+			require.Equal(t, "self_ref", sink.TableDef.Name)
+			require.Len(t, sink.TableDef.Fkeys, 1)
+			require.True(t, queryHasFKAssert(query), "RESTRICT must check the actual victims")
+			assertReplaceParentPlanMarker(t, query)
+			require.Len(t, query.DetectSqls, 2, "only the txn mode guard and final table check")
+		})
 	}
-
-	query := logicPlan.GetQuery()
-	assert.NotNil(t, query)
-	assert.True(t, query.GetHasForeignKeyAction(), "FK-sensitive REPLACE must not be cached")
-
-	var preCheck string
-	for _, sql := range query.DetectSqls {
-		if strings.HasPrefix(sql, "REPLACE_PARENT_CHK:") {
-			preCheck = strings.TrimPrefix(sql, "REPLACE_PARENT_CHK:")
-			break
-		}
-	}
-	assert.NotEmpty(t, preCheck,
-		"RESTRICT self-ref FK REPLACE should generate a REPLACE_PARENT_CHK: pre-check SQL")
-	assert.Contains(t, preCheck, "self_ref", "pre-check SQL should target self_ref table")
-	assert.Contains(t, preCheck, "parent_id", "pre-check SQL should reference the FK column")
-	assert.Contains(t, preCheck, "`id`", "pre-check SQL should reference the referred PK column")
-	assert.Contains(t, preCheck, "(1)", "pre-check SQL should embed the supplied PK value")
 }
 
 func TestReplaceForeignKeyPlanRemainsSensitiveWhenChecksDisabled(t *testing.T) {
@@ -8194,10 +8165,17 @@ func TestReplaceForeignKeyPlanRemainsSensitiveWhenChecksDisabled(t *testing.T) {
 			return nil, moerr.NewInternalError(context.Background(), "unexpected variable")
 		}
 	}
-	logicPlan := mustPlan(t, mock, "REPLACE INTO replace_fk_cp VALUES (1, 'new')")
-	query := logicPlan.GetQuery()
-	require.True(t, query.GetHasForeignKeyAction())
-	require.Empty(t, query.GetDetectSqls())
+	for _, stmt := range []string{
+		"REPLACE INTO replace_fk_cp VALUES (1, 'new')",
+		"REPLACE INTO self_ref VALUES (1, 42, 'child'), (1, NULL, 'root')",
+	} {
+		logicPlan, err := runOneStmt(mock, t, stmt)
+		require.NoError(t, err)
+		query := logicPlan.GetQuery()
+		require.True(t, query.GetHasForeignKeyAction())
+		require.Empty(t, query.GetDetectSqls())
+		require.Negative(t, ReplaceFKStep(query))
+	}
 }
 
 func TestChildInsertSkipsForeignKeyLockBarrierInOptimisticMode(t *testing.T) {
@@ -8267,83 +8245,6 @@ func TestDeepCopyQueryKeepsReplaceDetectionSQLIndependent(t *testing.T) {
 	require.Equal(t, original.DetectSqls, copied.DetectSqls)
 	copied.DetectSqls[0] = "changed"
 	assert.Equal(t, "REPLACE_PARENT_LOCK:select 1 for update", original.DetectSqls[0])
-}
-
-func TestReplaceDetectSqlsExplicitColumnsCaseInsensitive(t *testing.T) {
-	mock := newTestOptimizer(t)
-
-	// User-supplied column names use mixed case; lookup must be
-	// case-insensitive so the pre-check is still generated.
-	logicPlan, err := runOneStmt(mock, t,
-		"REPLACE INTO self_ref (ID, PARENT_ID, NAME) VALUES (1, NULL, 'root')")
-	if err != nil {
-		t.Fatalf("%+v", err)
-	}
-
-	query := logicPlan.GetQuery()
-	assert.NotNil(t, query)
-
-	hasPreCheck := false
-	for _, sql := range query.DetectSqls {
-		if strings.HasPrefix(sql, "REPLACE_PARENT_CHK:") {
-			hasPreCheck = true
-			break
-		}
-	}
-	assert.True(t, hasPreCheck,
-		"pre-check should be generated even when explicit columns use mixed case")
-}
-
-func TestReplaceDetectSqlsNonLiteralSkip(t *testing.T) {
-	mock := newTestOptimizer(t)
-
-	// Function calls (rand(), uuid(), now(), ...) cannot be safely
-	// embedded into the pre-check SQL because they would be
-	// re-evaluated and produce a different value than what REPLACE
-	// actually writes. The generator must skip pre-check generation in
-	// that case rather than emit an unsafe SQL.
-	logicPlan, err := runOneStmt(mock, t,
-		"REPLACE INTO self_ref VALUES (rand(), NULL, 'r')")
-	if err != nil {
-		t.Fatalf("%+v", err)
-	}
-
-	query := logicPlan.GetQuery()
-	assert.NotNil(t, query)
-
-	for _, sql := range query.DetectSqls {
-		assert.False(t, strings.HasPrefix(sql, "REPLACE_PARENT_CHK:"),
-			"pre-check must NOT be generated for non-literal PK expressions, got: %s", sql)
-	}
-}
-
-func TestReplaceDetectSqlsMultipleRows(t *testing.T) {
-	mock := newTestOptimizer(t)
-
-	// Multi-row REPLACE: every row's referenced PK value must be
-	// embedded into the same pre-check IN list.
-	logicPlan, err := runOneStmt(mock, t,
-		"REPLACE INTO self_ref VALUES (1, NULL, 'a'), (2, 1, 'b'), (3, 2, 'c')")
-	if err != nil {
-		t.Fatalf("%+v", err)
-	}
-
-	query := logicPlan.GetQuery()
-	assert.NotNil(t, query)
-
-	var preCheck string
-	for _, sql := range query.DetectSqls {
-		if strings.HasPrefix(sql, "REPLACE_PARENT_CHK:") {
-			preCheck = strings.TrimPrefix(sql, "REPLACE_PARENT_CHK:")
-			break
-		}
-	}
-	assert.NotEmpty(t, preCheck,
-		"multi-row RESTRICT self-ref REPLACE should generate a pre-check SQL")
-	// All PK values must show up in the IN list.
-	assert.Contains(t, preCheck, "1", "pre-check IN list should contain row 1's PK")
-	assert.Contains(t, preCheck, "2", "pre-check IN list should contain row 2's PK")
-	assert.Contains(t, preCheck, "3", "pre-check IN list should contain row 3's PK")
 }
 
 func assertReplaceParentPlanMarker(t *testing.T, query *plan.Query) {
@@ -8417,9 +8318,6 @@ func assertLockTargetTypesMatchInput(t *testing.T, query *plan.Query) {
 func TestReplaceParentSideFKRestrict(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	// REPLACE on a parent table whose PK is referenced by a child with
-	// ON DELETE RESTRICT must generate a REPLACE_PARENT_CHK: pre-check SQL
-	// against the child table (issue #24951, 3.2 RESTRICT case).
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO replace_fk_p VALUES (1, 'p1_new')")
 	if err != nil {
 		t.Fatalf("%+v", err)
@@ -8436,9 +8334,6 @@ func TestReplaceParentSideFKRestrict(t *testing.T) {
 func TestReplaceParentSideFKCascade(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	// REPLACE on a parent table whose PK is referenced by a child with
-	// ON DELETE CASCADE must generate a REPLACE_PARENT_ACTION: delete SQL
-	// against the child table (issue #24951, 3.2 CASCADE case).
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO replace_fk_cp VALUES (1, 'p1_new')")
 	if err != nil {
 		t.Fatalf("%+v", err)
@@ -8472,8 +8367,6 @@ func TestReplaceParentSideFKExplicitColumns(t *testing.T) {
 func TestReplaceParentSideFKNoAction(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	// ON DELETE NO ACTION behaves like RESTRICT: it must generate a
-	// REPLACE_PARENT_CHK: pre-check, not a CASCADE/SET NULL action.
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO replace_fk_np VALUES (1, 'p1_new')")
 	if err != nil {
 		t.Fatalf("%+v", err)
@@ -8504,8 +8397,6 @@ func TestReplaceParentSideFKSetDefault(t *testing.T) {
 func TestReplaceParentSideFKMultiRow(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	// Multi-row REPLACE: every literal PK value must be embedded into the same
-	// parent-side action IN list (issue #24951 data-integrity case).
 	logicPlan, err := runOneStmt(mock, t,
 		"REPLACE INTO replace_fk_cp VALUES (1, 'a'), (2, 'b')")
 	if err != nil {
@@ -8516,6 +8407,7 @@ func TestReplaceParentSideFKMultiRow(t *testing.T) {
 	assert.NotNil(t, query)
 
 	assertReplaceParentPlanMarker(t, query)
+	require.GreaterOrEqual(t, ReplaceFKStep(query), 0)
 	assert.True(t, queryDeletesTable(query, "replace_fk_cc"))
 }
 
@@ -8530,9 +8422,6 @@ func TestReplaceParentSideFKMixedLiteralRows(t *testing.T) {
 func TestReplaceParentSideFKSetNull(t *testing.T) {
 	mock := newTestOptimizer(t)
 
-	// REPLACE on a parent table whose PK is referenced by a child with
-	// ON DELETE SET NULL must generate a REPLACE_PARENT_ACTION: update SQL
-	// that nulls the child FK column.
 	logicPlan, err := runOneStmt(mock, t, "REPLACE INTO replace_fk_sp VALUES (1, 'p1_new')")
 	if err != nil {
 		t.Fatalf("%+v", err)
@@ -8778,7 +8667,7 @@ func TestReplaceRecursiveCascadeLocksReferencedUniqueIndexKey(t *testing.T) {
 		"recursive cascade must lock the hidden UNIQUE namespace referenced by the grandchild")
 }
 
-func TestReplaceParentSideFKNonLiteralSkip(t *testing.T) {
+func TestReplaceParentSideFKExpression(t *testing.T) {
 	mock := newTestOptimizer(t)
 
 	// Non-literal expressions are evaluated by the main REPLACE row image.
@@ -8786,7 +8675,7 @@ func TestReplaceParentSideFKNonLiteralSkip(t *testing.T) {
 	assertReplaceParentPlanMarker(t, logicPlan.GetQuery())
 }
 
-func TestReplaceParentSideFKUnsupportedSources(t *testing.T) {
+func TestReplaceParentSideFKPreparedAndSelect(t *testing.T) {
 	mock := newTestOptimizer(t)
 	preparedSQL := "REPLACE INTO replace_fk_p VALUES (?, 'x')"
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), preparedSQL, 1)
@@ -10390,20 +10279,29 @@ func TestOnlyFullGroupByEnumColumnValidation(t *testing.T) {
 
 func TestTcl(t *testing.T) {
 	mock := newTestOptimizer(t)
-	// should pass
-	sqls := []string{
-		"start transaction",
-		"start transaction read write",
-		"begin",
-		"commit and chain",
-		"commit and chain no release",
-		"rollback and chain",
+	runTestShouldPass(mock, t, []string{"start transaction", "start transaction read write", "begin"}, false, false)
+	for _, tc := range []struct {
+		suffix string
+		want   plan.TransationCompletionType
+	}{
+		{"", plan.TransationCompletionType_NO_CHAIN},
+		{" and chain", plan.TransationCompletionType_CHAIN},
+		{" and chain no release", plan.TransationCompletionType_CHAIN},
+		{" work and no chain release", plan.TransationCompletionType_RELEASE},
+		{" no release", plan.TransationCompletionType_NO_CHAIN},
+	} {
+		for _, verb := range []string{"commit", "rollback"} {
+			t.Run(verb+tc.suffix, func(t *testing.T) {
+				p, err := runOneStmt(mock, t, verb+tc.suffix)
+				require.NoError(t, err)
+				if verb == "commit" {
+					require.Equal(t, tc.want, p.GetTcl().GetCommit().CompletionType)
+				} else {
+					require.Equal(t, tc.want, p.GetTcl().GetRollback().CompletionType)
+				}
+			})
+		}
 	}
-	runTestShouldPass(mock, t, sqls, false, false)
-
-	// should error
-	sqls = []string{}
-	runTestShouldError(mock, t, sqls)
 }
 
 func TestDdl(t *testing.T) {

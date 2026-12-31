@@ -294,6 +294,13 @@ type VectorIndexSearch struct {
 	stale       atomic.Bool // set by the IsStale freshness check; reclaimed next sweep. Separate from
 	// ExpireAt so a concurrent Search's extend() (sliding TTL) can't un-mark a stale entry.
 	evicting atomic.Bool
+	// ready is closed once initial loading reaches any terminal state (LOADED, ERROR,
+	// DESTROYED). nil on legacy struct-literal test entries built without newVectorIndexSearch.
+	ready        chan struct{}
+	readyOnce    sync.Once
+	evictingCh   chan struct{}
+	evictingOnce sync.Once
+	loadErr      atomic.Pointer[error]
 	// destroyed is closed once this wrapper's Algo teardown has finished, so a caller about to
 	// REUSE that Algo in a fresh wrapper can wait for the old one to let go of it. See
 	// awaitDestroyed.
@@ -322,10 +329,105 @@ type VectorIndexSearch struct {
 // newVectorIndexSearch wraps algo for the cache. Both retry loops build every attempt through
 // here, so each attempt's wrapper has its own teardown signal.
 func newVectorIndexSearch(algo VectorIndexSearchIf) *VectorIndexSearch {
-	s := &VectorIndexSearch{Algo: algo, destroyed: make(chan struct{})}
-	// use RLocker to let Cond.Wait() to use Rlock() and RUnlock()
+	s := &VectorIndexSearch{
+		Algo:       algo,
+		ready:      make(chan struct{}),
+		evictingCh: make(chan struct{}),
+		destroyed:  make(chan struct{}),
+	}
+	// Keep Cond initialized on RLocker for external tests and legacy struct-literal callers.
 	s.Cond = sync.NewCond(s.Mutex.RLocker())
 	return s
+}
+
+func (s *VectorIndexSearch) broadcastCond() {
+	if s.Cond != nil {
+		s.Cond.Broadcast()
+	}
+}
+
+func (s *VectorIndexSearch) markReady() {
+	if s.ready != nil {
+		s.readyOnce.Do(func() { close(s.ready) })
+	}
+}
+
+func (s *VectorIndexSearch) markEvicting() {
+	if s.evictingCh != nil {
+		s.evictingOnce.Do(func() { close(s.evictingCh) })
+	}
+}
+
+func (s *VectorIndexSearch) storeLoadErr(err error) {
+	if err == nil {
+		return
+	}
+	errCopy := err
+	s.loadErr.Store(&errCopy)
+}
+
+func (s *VectorIndexSearch) terminalLoadError() error {
+	if p := s.loadErr.Load(); p != nil && *p != nil {
+		return *p
+	}
+	return moerr.NewInternalErrorNoCtx("Load index error")
+}
+
+func cancelErr(ctx context.Context, done <-chan struct{}) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if done != nil {
+		select {
+		case <-done:
+			return context.Canceled
+		default:
+		}
+	}
+	return nil
+}
+
+// awaitReady waits without holding s.Mutex or s.ttlMu until initial loading publishes a
+// terminal state, the entry begins eviction, or the caller is cancelled (via ctx or done).
+func (s *VectorIndexSearch) awaitReady(ctx context.Context, done <-chan struct{}) error {
+	if err := cancelErr(ctx, done); err != nil {
+		return err
+	}
+	if s.Status.Load() != STATUS_NOT_INIT || s.ready == nil {
+		return nil
+	}
+	select {
+	case <-s.ready:
+		return cancelErr(ctx, done)
+	default:
+	}
+	if s.evicting.Load() {
+		return errIndexDestroyed
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	s.loadWaiters.Add(1)
+	defer s.loadWaiters.Add(-1)
+	select {
+	case <-s.ready:
+		return cancelErr(ctx, done)
+	case <-s.evictingCh:
+		if err := cancelErr(ctx, done); err != nil {
+			return err
+		}
+		return errIndexDestroyed
+	case <-ctxDone:
+		return ctx.Err()
+	case <-done:
+		if err := cancelErr(ctx, done); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
 }
 
 // markDestroyed publishes that Algo teardown is complete. Idempotent, and a no-op on a wrapper
@@ -376,18 +478,34 @@ func searchCtx(sqlproc *sqlexec.SqlProcess) context.Context {
 // in-flight native search, unable to honour its own deadline, for an entry it shares nothing
 // with. It returns ctx.Err() in that case; the caller is being abandoned anyway.
 func (s *VectorIndexSearch) awaitDestroyed(ctx context.Context) error {
+	return s.awaitDestroyedWithDone(ctx, nil)
+}
+
+func (s *VectorIndexSearch) awaitDestroyedWithDone(ctx context.Context, done <-chan struct{}) error {
 	if s.destroyed == nil {
 		return nil
 	}
-	if ctx == nil {
+	if err := cancelErr(ctx, done); err != nil {
+		return err
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	if ctxDone == nil && done == nil {
 		<-s.destroyed
 		return nil
 	}
 	select {
 	case <-s.destroyed:
 		return nil
-	case <-ctx.Done():
+	case <-ctxDone:
 		return ctx.Err()
+	case <-done:
+		if err := cancelErr(ctx, done); err != nil {
+			return err
+		}
+		return context.Canceled
 	}
 }
 
@@ -442,34 +560,36 @@ func (s *VectorIndexSearch) beginEviction(recheckTTL bool) bool {
 			return false
 		}
 	}
-	return s.evicting.CompareAndSwap(false, true)
+	if !s.evicting.CompareAndSwap(false, true) {
+		return false
+	}
+	s.markEvicting()
+	return true
+}
+
+func (s *VectorIndexSearch) destroyLocked(reason string) {
+	defer func() {
+		s.Status.Store(STATUS_DESTROYED)
+		s.Mutex.Unlock()
+		s.markDestroyed()
+		s.markReady()
+		s.broadcastCond()
+	}()
+	// A failing invalidation hook must not skip releasing the native handle.
+	defer s.Algo.Destroy()
+	s.notifyCacheInvalidated(reason)
 }
 
 // destroyClaimed destroys an entry whose search lock the caller ALREADY holds via
 // tryClaimIdle, and releases it. Same work as DestroyWithReason, minus the acquire it would
 // deadlock on.
 func (s *VectorIndexSearch) destroyClaimed(reason string) {
-	defer func() {
-		s.Mutex.Unlock()
-		s.Cond.Broadcast()
-	}()
-	s.notifyCacheInvalidated(reason)
-	s.Algo.Destroy()
-	s.Status.Store(STATUS_DESTROYED)
-	s.markDestroyed()
+	s.destroyLocked(reason)
 }
 
 func (s *VectorIndexSearch) DestroyWithReason(reason string) {
 	s.Mutex.Lock()
-	defer func() {
-		s.Mutex.Unlock()
-		s.Cond.Broadcast()
-	}()
-	s.notifyCacheInvalidated(reason)
-	s.Algo.Destroy()
-	// destroyed
-	s.Status.Store(STATUS_DESTROYED)
-	s.markDestroyed()
+	s.destroyLocked(reason)
 }
 
 // destroyFailedLoad releases an entry whose load failed after the caller has
@@ -481,14 +601,82 @@ func (s *VectorIndexSearch) DestroyWithReason(reason string) {
 // lock still serializes destruction with waiters/searchers.
 func (s *VectorIndexSearch) destroyFailedLoad() {
 	s.Mutex.Lock()
-	defer func() {
-		s.Mutex.Unlock()
-		s.Cond.Broadcast()
-	}()
-	s.notifyCacheInvalidated("")
-	s.Algo.Destroy()
-	s.Status.Store(STATUS_DESTROYED)
-	s.markDestroyed()
+	s.destroyLocked("")
+}
+
+// acquireLoadLock acquires s.Mutex.Lock() for Preload/Load while remaining responsive
+// to concurrent eviction (returning errIndexDestroyed) and caller cancellation (via ctx
+// or done). Without this, an eviction that wins s.Mutex.Lock() in the gap between Preload
+// and Load (or before Preload) would block the loader on s.Mutex.Lock() for the entire
+// duration of Destroy, bypassing awaitDestroyedWithDone's cancellation checks.
+func (s *VectorIndexSearch) acquireLoadLock(ctx context.Context, done <-chan struct{}) error {
+	if s.evicting.Load() || s.Status.Load() != STATUS_NOT_INIT {
+		return errIndexDestroyed
+	}
+	if err := cancelErr(ctx, done); err != nil {
+		return err
+	}
+	if s.Mutex.TryLock() {
+		if s.evicting.Load() || s.Status.Load() != STATUS_NOT_INIT {
+			s.Mutex.Unlock()
+			return errIndexDestroyed
+		}
+		return nil
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	for attempt := 0; ; attempt++ {
+		if s.evicting.Load() || s.Status.Load() != STATUS_NOT_INIT {
+			return errIndexDestroyed
+		}
+		if err := cancelErr(ctx, done); err != nil {
+			return err
+		}
+		if s.Mutex.TryLock() {
+			if s.evicting.Load() || s.Status.Load() != STATUS_NOT_INIT {
+				s.Mutex.Unlock()
+				return errIndexDestroyed
+			}
+			return nil
+		}
+		if attempt == 0 {
+			runtime.Gosched()
+			continue
+		}
+		delay := time.Millisecond
+		if attempt > 4 {
+			delay = 5 * time.Millisecond
+		}
+		timer := time.NewTimer(delay)
+		stopTimer := func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		select {
+		case <-s.evictingCh:
+			stopTimer()
+			return errIndexDestroyed
+		case <-s.destroyed:
+			stopTimer()
+			return errIndexDestroyed
+		case <-ctxDone:
+			stopTimer()
+			return ctx.Err()
+		case <-done:
+			stopTimer()
+			if err := cancelErr(ctx, done); err != nil {
+				return err
+			}
+			return context.Canceled
+		case <-timer.C:
+		}
+	}
 }
 
 // Preload runs the algorithm's measuring half under the same lock discipline as Load. It is a
@@ -497,19 +685,34 @@ func (s *VectorIndexSearch) destroyFailedLoad() {
 // and would run the governor's catalog read under a lock held across a whole index load).
 //
 // Releasing the lock in the gap is safe. Only the LoadOrStore winner ever reaches here, so no
-// second loader can interleave; searchers wait on Status via Cond and simply keep waiting; and
+// second loader can interleave; searchers wait on ready/evictingCh without holding locks; and
 // an eviction claimed in the gap is caught by Load's evicting check, which sends the caller
 // around the retry loop.
 func (s *VectorIndexSearch) Preload(sqlproc *sqlexec.SqlProcess) error {
-	s.Mutex.Lock()
-	defer s.Mutex.Unlock()
-	if s.evicting.Load() {
-		return errIndexDestroyed
+	return s.preload(sqlproc, nil)
+}
+
+func (s *VectorIndexSearch) preload(sqlproc *sqlexec.SqlProcess, done <-chan struct{}) error {
+	if err := s.acquireLoadLock(searchCtx(sqlproc), done); err != nil {
+		return err
 	}
+	finished := false
+	defer func() {
+		if !finished && s.Status.Load() == STATUS_NOT_INIT {
+			s.Status.Store(STATUS_ERROR)
+		}
+		s.Mutex.Unlock()
+		if s.Status.Load() != STATUS_NOT_INIT {
+			s.markReady()
+			s.broadcastCond()
+		}
+	}()
 	if err := s.Algo.Preload(sqlproc); err != nil {
+		finished = true
 		return err
 	}
 	s.captureSize()
+	finished = true
 	return nil
 }
 
@@ -538,14 +741,24 @@ func (s *VectorIndexSearch) deviceResidency() map[int]int64 {
 }
 
 func (s *VectorIndexSearch) Load(sqlproc *sqlexec.SqlProcess) error {
-	s.Mutex.Lock()
-	defer func() {
-		s.Mutex.Unlock()
-		s.Cond.Broadcast()
-	}()
-	if s.evicting.Load() {
-		return errIndexDestroyed
+	return s.load(sqlproc, nil, nil)
+}
+
+func (s *VectorIndexSearch) load(sqlproc *sqlexec.SqlProcess, done <-chan struct{}, emptyGen *bool) error {
+	if err := s.acquireLoadLock(searchCtx(sqlproc), done); err != nil {
+		return err
 	}
+	finished := false
+	defer func() {
+		if !finished && s.Status.Load() == STATUS_NOT_INIT {
+			s.Status.Store(STATUS_ERROR)
+		}
+		s.Mutex.Unlock()
+		if s.Status.Load() != STATUS_NOT_INIT {
+			s.markReady()
+		}
+		s.broadcastCond()
+	}()
 
 	err := s.Algo.Load(sqlproc)
 	if aware, ok := s.Algo.(loadWaiterAware); ok {
@@ -557,20 +770,30 @@ func (s *VectorIndexSearch) Load(sqlproc *sqlexec.SqlProcess) error {
 	if err != nil {
 		// Superseded loads are retryable for both the initiating caller and
 		// waiters already blocked on this entry. Publish the destroyed state
-		// before Broadcast so every waiter takes the retry path. Other load
+		// before markReady/Broadcast so every waiter takes the retry path. Other load
 		// errors, including ordinary ErrInvalidState, remain terminal.
 		if IsRetryableLoadError(err) {
 			s.Status.Store(STATUS_DESTROYED)
 		} else {
+			s.storeLoadErr(err)
 			s.Status.Store(STATUS_ERROR)
 		}
+		finished = true
 		return err
 	}
 	// Replace Preload's estimate with what the load actually claimed, still under this lock.
 	s.captureSize()
+	// Cancellation can prevent the loader from ever acquiring the read lock.
+	// Snapshot emptiness under the load lock so it can still retire this generation.
+	if emptyGen != nil {
+		*emptyGen = algoEmptyGeneration(s)
+	}
+	// Publish ExpireAt/LastUpdate before STATUS_LOADED so lock-free Status readers
+	// (e.g. governor snapshotResidentsByDevice) never observe a zero ExpireAt.
+	s.extend(true)
 	// Loaded
 	s.Status.Store(STATUS_LOADED)
-	s.extend(true)
+	finished = true
 	return nil
 }
 
@@ -617,49 +840,186 @@ func (s *VectorIndexSearch) extendForSearch() bool {
 	return true
 }
 
+// acquireReadLock waits cancellably for initial load completion, acquires s.Mutex.RLock,
+// checks terminal status, and renews the sliding TTL under s.ttlMu.
+//
+// Lock order is strictly Mutex -> ttlMu (matching evictIdleEntry and Load), avoiding the
+// AB-BA deadlock that acquiring ttlMu before Mutex.RLock would cause. On a nil-ready entry
+// (struct-literal unit tests), it falls back to Cond.Wait for compatibility.
+// When it returns nil, the caller owns s.Mutex.RLock and MUST call s.Mutex.RUnlock.
+func (s *VectorIndexSearch) acquireReadLock(ctx context.Context, done <-chan struct{}) error {
+	if s.ready == nil {
+		if err := cancelErr(ctx, done); err != nil {
+			return err
+		}
+		preloadWaiter := s.Status.Load() == STATUS_NOT_INIT
+		if preloadWaiter {
+			s.loadWaiters.Add(1)
+		}
+		s.Mutex.RLock()
+		if preloadWaiter {
+			s.loadWaiters.Add(-1)
+		}
+		if s.evicting.Load() {
+			s.Mutex.RUnlock()
+			return errIndexDestroyed
+		}
+		for s.Status.Load() == STATUS_NOT_INIT {
+			if s.Cond == nil {
+				s.Mutex.RUnlock()
+				return s.terminalLoadError()
+			}
+			s.loadWaiters.Add(1)
+			s.Cond.Wait()
+			s.loadWaiters.Add(-1)
+		}
+		status := s.Status.Load()
+		if status >= STATUS_DESTROYED {
+			s.Mutex.RUnlock()
+			if status == STATUS_DESTROYED {
+				return errIndexDestroyed
+			}
+			return s.terminalLoadError()
+		}
+		if !s.extendForSearch() {
+			s.Mutex.RUnlock()
+			return errIndexDestroyed
+		}
+		return nil
+	}
+
+	if err := s.awaitReady(ctx, done); err != nil {
+		return err
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	for attempt := 0; ; attempt++ {
+		if err := cancelErr(ctx, done); err != nil {
+			return err
+		}
+		if s.evicting.Load() {
+			return errIndexDestroyed
+		}
+		if status := s.Status.Load(); status >= STATUS_DESTROYED {
+			if status == STATUS_DESTROYED {
+				return errIndexDestroyed
+			}
+			return s.terminalLoadError()
+		}
+		if s.Mutex.TryRLock() {
+			if s.evicting.Load() {
+				s.Mutex.RUnlock()
+				return errIndexDestroyed
+			}
+			status := s.Status.Load()
+			if status >= STATUS_DESTROYED {
+				s.Mutex.RUnlock()
+				if status == STATUS_DESTROYED {
+					return errIndexDestroyed
+				}
+				return s.terminalLoadError()
+			}
+			if status == STATUS_NOT_INIT {
+				s.Mutex.RUnlock()
+				if err := s.awaitReady(ctx, done); err != nil {
+					return err
+				}
+				continue
+			}
+			if !s.extendForSearch() {
+				s.Mutex.RUnlock()
+				return errIndexDestroyed
+			}
+			return nil
+		}
+		if s.evicting.Load() {
+			return errIndexDestroyed
+		}
+		if status := s.Status.Load(); status >= STATUS_DESTROYED {
+			if status == STATUS_DESTROYED {
+				return errIndexDestroyed
+			}
+			return s.terminalLoadError()
+		}
+		if attempt == 0 {
+			runtime.Gosched()
+			continue
+		}
+		delay := time.Millisecond
+		if attempt > 4 {
+			delay = 5 * time.Millisecond
+		}
+		timer := time.NewTimer(delay)
+		stopTimer := func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		select {
+		case <-s.evictingCh:
+			stopTimer()
+			if err := cancelErr(ctx, done); err != nil {
+				return err
+			}
+			return errIndexDestroyed
+		case <-s.destroyed:
+			stopTimer()
+			if err := cancelErr(ctx, done); err != nil {
+				return err
+			}
+			return errIndexDestroyed
+		case <-ctxDone:
+			stopTimer()
+			return ctx.Err()
+		case <-done:
+			stopTimer()
+			if err := cancelErr(ctx, done); err != nil {
+				return err
+			}
+			return context.Canceled
+		case <-timer.C:
+		}
+	}
+}
+
 func (s *VectorIndexSearch) Search(sqlproc *sqlexec.SqlProcess, newalgo VectorIndexSearchIf, query any, rt vectorindex.RuntimeConfig) (keys any, distances []float64, err error) {
-	return s.read(rt, func(algo VectorIndexSearchIf) (any, []float64, error) {
+	return s.read(searchCtx(sqlproc), rt, func(algo VectorIndexSearchIf) (any, []float64, error) {
 		return algo.Search(sqlproc, query, rt)
 	})
 }
 
-func (s *VectorIndexSearch) read(rt vectorindex.RuntimeConfig, read func(VectorIndexSearchIf) (any, []float64, error)) (keys any, distances []float64, err error) {
-
-	preloadWaiter := s.Status.Load() == STATUS_NOT_INIT
-	if preloadWaiter {
-		s.loadWaiters.Add(1)
+func clearSearchOutput(out *vectorindex.SearchOutput) {
+	if out == nil {
+		return
 	}
-	s.Cond.L.Lock()
-	defer s.Cond.L.Unlock()
-	if preloadWaiter {
-		s.loadWaiters.Add(-1)
+	if out.Keys != nil {
+		out.Keys.Reset()
 	}
-	if s.evicting.Load() {
-		return nil, nil, errIndexDestroyed
-	}
-	for s.Status.Load() == 0 {
-		s.loadWaiters.Add(1)
-		s.Cond.Wait()
-		s.loadWaiters.Add(-1)
-	}
-
-	// entry may be removed already
-	status := s.Status.Load()
-	if status >= STATUS_DESTROYED {
-		if status == STATUS_DESTROYED {
-			return nil, nil, errIndexDestroyed
-		} else {
-			return nil, nil, moerr.NewInternalErrorNoCtx("Load index error")
+	out.Dists = out.Dists[:0]
+	for _, col := range out.Include {
+		if col != nil {
+			col.Reset()
 		}
 	}
+	out.Include = out.Include[:0]
+}
+
+func (s *VectorIndexSearch) read(ctx context.Context, rt vectorindex.RuntimeConfig, read func(VectorIndexSearchIf) (any, []float64, error)) (keys any, distances []float64, err error) {
+	if err = s.acquireReadLock(ctx, rt.EmitDone); err != nil {
+		return nil, nil, err
+	}
+	defer s.Mutex.RUnlock()
 
 	// The cached index's configuration is immutable for its lifetime (a config change
 	// evicts the entry via Cache.Remove), so there is nothing to refresh from newalgo
 	// here. Search is therefore pure-read under the shared read lock — no mutation of the
 	// cached algo, so concurrent searches on one entry cannot race on its config.
-	if !s.extendForSearch() {
-		return nil, nil, errIndexDestroyed
-	}
+	//
 	// Publish the generation being searched to the caller UNDER this lock, atomic with the search,
 	// so a follow-up bounded to it (the fulltext2 json-probe tail) cannot bind a newer generation a
 	// concurrent evict+reload publishes after this returns. See RuntimeConfig.SearchedBuildTS.
@@ -670,39 +1030,26 @@ func (s *VectorIndexSearch) read(rt vectorindex.RuntimeConfig, read func(VectorI
 	if rt.EmptyGeneration != nil {
 		*rt.EmptyGeneration = algoEmptyGeneration(s)
 	}
-	return keys, distances, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return keys, distances, nil
 }
 
 // SearchInto mirrors Search but routes to the box-free SearchInto (caller-owned out
 // SearchResult). Same shared-read-lock / status discipline.
 func (s *VectorIndexSearch) SearchInto(sqlproc *sqlexec.SqlProcess, query any, rt vectorindex.RuntimeConfig, out *vectorindex.SearchOutput) error {
-	preloadWaiter := s.Status.Load() == STATUS_NOT_INIT
-	if preloadWaiter {
-		s.loadWaiters.Add(1)
-	}
-	s.Cond.L.Lock()
-	defer s.Cond.L.Unlock()
-	if preloadWaiter {
-		s.loadWaiters.Add(-1)
-	}
-	if s.evicting.Load() {
-		return errIndexDestroyed
-	}
-	for s.Status.Load() == 0 {
-		s.loadWaiters.Add(1)
-		s.Cond.Wait()
-		s.loadWaiters.Add(-1)
-	}
-	status := s.Status.Load()
-	if status >= STATUS_DESTROYED {
-		if status == STATUS_DESTROYED {
-			return errIndexDestroyed
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			clearSearchOutput(out)
 		}
-		return moerr.NewInternalErrorNoCtx("Load index error")
+	}()
+	if err := s.acquireReadLock(searchCtx(sqlproc), rt.EmitDone); err != nil {
+		return err
 	}
-	if !s.extendForSearch() {
-		return errIndexDestroyed
-	}
+	defer s.Mutex.RUnlock()
+
 	// See Search: publish the searched generation under this lock for a bounded follow-up.
 	if rt.SearchedBuildTS != nil {
 		*rt.SearchedBuildTS = s.buildTS.Load()
@@ -711,7 +1058,11 @@ func (s *VectorIndexSearch) SearchInto(sqlproc *sqlexec.SqlProcess, query any, r
 	if rt.EmptyGeneration != nil {
 		*rt.EmptyGeneration = algoEmptyGeneration(s)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	succeeded = true
+	return nil
 }
 
 // implementation of VectorIndexCache
@@ -1003,13 +1354,7 @@ func (c *VectorIndexCache) Once() {
 }
 
 func (c *VectorIndexCache) evictEntry(key string, expected *VectorIndexSearch, reason string) bool {
-	algo, done, ok := c.claimForEviction(key, expected, reason)
-	if !ok {
-		return false
-	}
-	defer c.finishEviction(done)
-	algo.Destroy()
-	return true
+	return c.evict(key, expected, reason, false)
 }
 
 // afterIdleClaim runs, when set, in the instant between deciding a victim is idle and
@@ -1027,38 +1372,32 @@ var serveStartBarrier func()
 // removal and destroy so the entry cannot become busy in between. Returns false if a search
 // holds it, or if it lost the same races evictEntry can lose.
 func (c *VectorIndexCache) evictIdleEntry(key string, expected *VectorIndexSearch, reason string) bool {
-	if expected == nil {
-		return false
-	}
-	if !expected.tryClaimIdle() {
-		return false
-	}
-	if afterIdleClaim != nil {
-		afterIdleClaim(key)
-	}
-	algo, done, ok := c.claimForEviction(key, expected, reason)
-	if !ok {
-		expected.releaseClaim()
-		return false
-	}
-	defer c.finishEviction(done)
-	algo.destroyClaimed(reason)
-	return true
+	return c.evict(key, expected, reason, true)
 }
 
-// claimForEviction wins the right to destroy key's entry: it must still be the expected entry,
-// must not already be evicting, and must survive removal from the map. It publishes the
-// invalidation while the old entry still occupies the key -- a replacement can only be inserted
-// after CompareAndDelete, so it cannot observe a later generation bump from the old entry's
-// blocked destroy.
-func (c *VectorIndexCache) claimForEviction(key string, expected *VectorIndexSearch, reason string) (*VectorIndexSearch, chan struct{}, bool) {
+// evict publishes invalidation while the old generation still occupies the key.
+// Only the winner of CompareAndDelete owns its teardown, including on panic.
+func (c *VectorIndexCache) evict(key string, expected *VectorIndexSearch, reason string, idle bool) (removed bool) {
+	if idle {
+		if expected == nil || !expected.tryClaimIdle() {
+			return false
+		}
+		defer func() {
+			if !removed {
+				expected.releaseClaim()
+			}
+		}()
+		if afterIdleClaim != nil {
+			afterIdleClaim(key)
+		}
+	}
 	value, loaded := c.IndexMap.Load(key)
 	if !loaded {
-		return nil, nil, false
+		return false
 	}
 	algo, ok := value.(*VectorIndexSearch)
 	if !ok || (expected != nil && algo != expected) || !algo.beginEviction(reason == "ttl_expired") {
-		return nil, nil, false
+		return false
 	}
 	// Publish this eviction as in-flight BEFORE removing the entry from the map, so a concurrent
 	// evictor that later finds the entry already gone can wait on `done` rather than reporting a
@@ -1067,17 +1406,27 @@ func (c *VectorIndexCache) claimForEviction(key string, expected *VectorIndexSea
 	// signal. The winning caller closes+clears it via finishEviction after Destroy.
 	done := make(chan struct{})
 	c.evictInFlight.Store(done, key)
+	defer c.finishEviction(done)
 	value, loaded = c.IndexMap.Load(key)
 	if !loaded || value != algo {
-		c.finishEviction(done)
-		return nil, nil, false
+		return false
 	}
+	// The hook runs before removal so a replacement cannot see a late
+	// invalidation. If it panics, still drain readers and destroy the entry
+	// before either completion signal can let a loader reuse the algorithm.
+	defer func() {
+		removed = c.IndexMap.CompareAndDelete(key, algo)
+		if !removed {
+			return
+		}
+		if idle {
+			algo.destroyClaimed(reason)
+		} else {
+			algo.Destroy()
+		}
+	}()
 	algo.notifyCacheInvalidated(reason)
-	if !c.IndexMap.CompareAndDelete(key, algo) {
-		c.finishEviction(done)
-		return nil, nil, false
-	}
-	return algo, done, true
+	return
 }
 
 // finishEviction publishes that this in-flight eviction is complete: it drops its own registry entry
@@ -1109,7 +1458,7 @@ func (c *VectorIndexCache) discardFailedLoad(key string, algo *VectorIndexSearch
 // the REINDEX builds the base, or an empty table); ivfflat: the NULL-vector centroid
 // placeholder only; hnsw: no populated model; ivfpq/cagra: no sub-index and no CDC overflow.
 // An algorithm that does not implement the optional interface is cached as before. Callers
-// must hold the entry's read lock: it reads algo.Algo state that DestroyWithReason mutates
+// must hold the entry's read or write lock: it reads algo.Algo state that DestroyWithReason mutates
 // under the write lock.
 func algoEmptyGeneration(algo *VectorIndexSearch) bool {
 	e, ok := algo.Algo.(interface{ EmptyGeneration() bool })
@@ -1227,9 +1576,11 @@ func (c *VectorIndexCache) checkStale() {
 		}
 		stale, err := e.sc.IsStale()
 		if err != nil {
-			// A query error usually means the index was dropped/rebuilt out from under us —
-			// IsStale returns stale=true so the dead entry is reclaimed; log the cause.
-			logutil.Warnf("[veccache] IsStale for index %v errored (treating as stale): %v", e.key, err)
+			if stale {
+				logutil.Warnf("[veccache] IsStale for index %v reported missing relation (marking stale): %v", e.key, err)
+			} else {
+				logutil.Warnf("[veccache] IsStale for index %v hit transient error (keeping cached entry): %v", e.key, err)
+			}
 		}
 		if stale {
 			logutil.Infof("[veccache] index %v is stale — marking for eviction on next sweep", e.key)
@@ -1271,7 +1622,7 @@ func (c *VectorIndexCache) Search(sqlproc *sqlexec.SqlProcess, key string, newal
 // must return owned results and may not retain references into the index.
 func (c *VectorIndexCache) Read(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf, read func(VectorIndexSearchIf) error) error {
 	_, _, err := c.use(sqlproc, key, newalgo, vectorindex.RuntimeConfig{}, func(entry *VectorIndexSearch, rt vectorindex.RuntimeConfig) (any, []float64, error) {
-		return entry.read(rt, func(algo VectorIndexSearchIf) (any, []float64, error) { return nil, nil, read(algo) })
+		return entry.read(searchCtx(sqlproc), rt, func(algo VectorIndexSearchIf) (any, []float64, error) { return nil, nil, read(algo) })
 	})
 	return err
 }
@@ -1287,11 +1638,97 @@ func (c *VectorIndexCache) ReadIfLoaded(key string, read func(VectorIndexSearchI
 	if entry.Status.Load() != STATUS_LOADED {
 		return false, nil
 	}
-	_, _, err := entry.read(vectorindex.RuntimeConfig{}, func(algo VectorIndexSearchIf) (any, []float64, error) { return nil, nil, read(algo) })
+	_, _, err := entry.read(context.Background(), vectorindex.RuntimeConfig{}, func(algo VectorIndexSearchIf) (any, []float64, error) { return nil, nil, read(algo) })
 	if errors.Is(err, errIndexDestroyed) {
 		return false, nil
 	}
 	return true, err
+}
+
+// loadNewEntry runs the Preload -> makeRoom -> Load -> chargeAndEnforce lifecycle for an
+// entry this caller just published into IndexMap. Because it is a standalone function rather
+// than inline inside the caller's retry loop, its defer executes on this attempt's exit and
+// guarantees the entry is never left stranded at STATUS_NOT_INIT if any step panics.
+func (c *VectorIndexCache) loadNewEntry(sqlproc *sqlexec.SqlProcess, key string, algo *VectorIndexSearch, done <-chan struct{}, emptyGen *bool) (retry bool, err error) {
+	settled := false
+	defer func() {
+		if !settled {
+			c.discardFailedLoad(key, algo)
+		}
+	}()
+
+	// Measure first, reclaim room for what it will cost, then load. The reclaim
+	// runs in the gap between the two locked sections -- see Preload.
+	if perr := algo.preload(sqlproc, done); perr != nil {
+		if algo.evicting.Load() {
+			// Another goroutine is tearing this wrapper down, and the next
+			// attempt re-wraps the SAME algo -- wait for it to let go first.
+			settled = true
+			if werr := algo.awaitDestroyedWithDone(searchCtx(sqlproc), done); werr != nil {
+				return false, werr
+			}
+			return true, nil
+		}
+		if IsRetryableLoadError(perr) {
+			// discardFailedLoad only tears down when its CompareAndDelete
+			// wins; if another goroutine took the entry first it is mid
+			// teardown of the algo this loop reuses. Already-closed when we
+			// did the destroying ourselves, so this is free in that case.
+			c.discardFailedLoad(key, algo)
+			settled = true
+			if werr := algo.awaitDestroyedWithDone(searchCtx(sqlproc), done); werr != nil {
+				return false, werr
+			}
+			return true, nil
+		}
+		c.discardFailedLoad(key, algo)
+		settled = true
+		return false, perr
+	}
+
+	// Overload: nothing idle left to reclaim, and live queries are not preempted
+	// for an arrival. Refuse before Load allocates anything, tearing this entry
+	// down exactly as a failed load would.
+	release, rerr := c.gov().makeRoom(sqlproc, key, algo)
+	if rerr != nil {
+		c.discardFailedLoad(key, algo)
+		settled = true
+		return false, rerr
+	}
+	// Remove only this exact failed entry, then destroy it without a
+	// key-wide invalidation hook; the loader owns reusable-state rollback.
+	// The admission reservation is released on EVERY exit from Load --
+	// success, any failure branch below, or a panic -- because one left
+	// behind holds budget for a load that is not coming.
+	lerr := func() error {
+		defer release()
+		return algo.load(sqlproc, done, emptyGen)
+	}()
+	if lerr != nil {
+		if algo.evicting.Load() {
+			// Another goroutine is tearing this wrapper down, and the next
+			// attempt re-wraps the SAME algo -- wait for it to let go first.
+			settled = true
+			if werr := algo.awaitDestroyedWithDone(searchCtx(sqlproc), done); werr != nil {
+				return false, werr
+			}
+			return true, nil
+		}
+		if IsRetryableLoadError(lerr) {
+			c.discardFailedLoad(key, algo)
+			settled = true
+			if werr := algo.awaitDestroyedWithDone(searchCtx(sqlproc), done); werr != nil {
+				return false, werr
+			}
+			return true, nil
+		}
+		c.discardFailedLoad(key, algo)
+		settled = true
+		return false, lerr
+	}
+	settled = true
+	c.gov().chargeAndEnforce(sqlproc, key, algo)
+	return false, nil
 }
 
 func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf, rt vectorindex.RuntimeConfig,
@@ -1299,10 +1736,10 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 	var emptyGen bool
 	rt.EmptyGeneration = &emptyGen
 	for {
-		// Per ITERATION, not per call: the flag describes the generation THIS attempt searched,
-		// and a retry searches a different one. VectorIndexSearch.Search writes it only after
-		// the algo ran, so an attempt that returns before that (a torn-down entry, a failed
-		// load) must not be judged on the previous attempt's generation.
+		if cerr := cancelErr(searchCtx(sqlproc), rt.EmitDone); cerr != nil {
+			return nil, nil, cerr
+		}
+		// A retry must not inherit the previous generation's load or search snapshot.
 		emptyGen = false
 		value, loaded := c.IndexMap.Load(key)
 		var floor *timestamp.Timestamp
@@ -1337,72 +1774,13 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 		}
 		algo := value.(*VectorIndexSearch)
 		if !loaded {
-			// Measure first, reclaim room for what it will cost, then load. The reclaim
-			// runs in the gap between the two locked sections -- see Preload.
-			if perr := algo.Preload(sqlproc); perr != nil {
-				if algo.evicting.Load() {
-					// Another goroutine is tearing this wrapper down, and the next
-					// attempt re-wraps the SAME algo -- wait for it to let go first.
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
-						return nil, nil, werr
-					}
-					continue
-				}
-				if IsRetryableLoadError(perr) {
-					// discardFailedLoad only tears down when its CompareAndDelete
-					// wins; if another goroutine took the entry first it is mid
-					// teardown of the algo this loop reuses. Already-closed when we
-					// did the destroying ourselves, so this is free in that case.
-					c.discardFailedLoad(key, algo)
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
-						return nil, nil, werr
-					}
-					continue
-				}
-				c.discardFailedLoad(key, algo)
-				return nil, nil, perr
+			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone, &emptyGen)
+			if retry {
+				continue
 			}
-			// Overload: nothing idle left to reclaim, and live queries are not preempted
-			// for an arrival. Refuse before Load allocates anything, tearing this entry
-			// down exactly as a failed load would.
-			release, rerr := c.gov().makeRoom(sqlproc, key, algo)
-			if rerr != nil {
-				c.discardFailedLoad(key, algo)
-				return nil, nil, rerr
+			if lerr != nil {
+				return nil, nil, lerr
 			}
-			// Remove only this exact failed entry, then destroy it without a
-			// key-wide invalidation hook; the loader owns reusable-state rollback.
-			// The admission reservation is released on EVERY exit from Load --
-			// success, any failure branch below, or a panic -- because one left
-			// behind holds budget for a load that is not coming.
-			err := func() error {
-				defer release()
-				return algo.Load(sqlproc)
-			}()
-			if err != nil {
-				if algo.evicting.Load() {
-					// Another goroutine is tearing this wrapper down, and the next
-					// attempt re-wraps the SAME algo -- wait for it to let go first.
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
-						return nil, nil, werr
-					}
-					continue
-				}
-				if IsRetryableLoadError(err) {
-					// discardFailedLoad only tears down when its CompareAndDelete
-					// wins; if another goroutine took the entry first it is mid
-					// teardown of the algo this loop reuses. Already-closed when we
-					// did the destroying ourselves, so this is free in that case.
-					c.discardFailedLoad(key, algo)
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
-						return nil, nil, werr
-					}
-					continue
-				}
-				c.discardFailedLoad(key, algo)
-				return nil, nil, err
-			}
-			c.gov().chargeAndEnforce(sqlproc, key, algo)
 		}
 		keys, distances, err = use(algo, rt)
 		if err != nil {
@@ -1418,10 +1796,10 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 				// evictEntry removes the key from the map BEFORE the blocking Destroy, so the
 				// retry finds it gone and loads afresh.
 				if !loaded && algo.evicting.Load() {
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
+					if werr := algo.awaitDestroyedWithDone(searchCtx(sqlproc), rt.EmitDone); werr != nil {
 						return nil, nil, werr
 					}
-				} else if cerr := searchCtx(sqlproc).Err(); cerr != nil {
+				} else if cerr := cancelErr(searchCtx(sqlproc), rt.EmitDone); cerr != nil {
 					return nil, nil, cerr
 				} else if loaded {
 					runtime.Gosched()
@@ -1451,21 +1829,23 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 // destroyed, since it is never counted as a resident in IndexMap.
 func (c *VectorIndexCache) useUncached(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf,
 	rt vectorindex.RuntimeConfig, use func(*VectorIndexSearch, vectorindex.RuntimeConfig) (any, []float64, error)) (any, []float64, error) {
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	entry := newVectorIndexSearch(newalgo)
+	defer entry.Destroy()
 	if err := entry.Preload(sqlproc); err != nil {
-		entry.Destroy()
 		return nil, nil, err
 	}
 	privateKey := fmt.Sprintf("%s@uncached-%p", key, entry)
-	release, err := c.gov().makeRoom(sqlproc, privateKey, entry)
+	var err error
+	release, err = c.gov().makeRoom(sqlproc, privateKey, entry)
 	if err != nil {
-		entry.Destroy()
 		return nil, nil, err
 	}
-	defer func() {
-		entry.Destroy()
-		release()
-	}()
 	if err := entry.Load(sqlproc); err != nil {
 		return nil, nil, err
 	}
@@ -1477,76 +1857,31 @@ func (c *VectorIndexCache) useUncached(sqlproc *sqlexec.SqlProcess, key string, 
 // Same LoadOrStore / retryable-load discipline as Search.
 func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf,
 	query any, rt vectorindex.RuntimeConfig, out *vectorindex.SearchOutput) error {
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			clearSearchOutput(out)
+		}
+	}()
 	var emptyGen bool
 	rt.EmptyGeneration = &emptyGen
 	for {
-		// Per ITERATION, not per call: the flag describes the generation THIS attempt searched,
-		// and a retry searches a different one. VectorIndexSearch.Search writes it only after
-		// the algo ran, so an attempt that returns before that (a torn-down entry, a failed
-		// load) must not be judged on the previous attempt's generation.
+		if cerr := cancelErr(searchCtx(sqlproc), rt.EmitDone); cerr != nil {
+			return cerr
+		}
+		// A retry must not inherit the previous generation's load or search snapshot.
 		emptyGen = false
 		s := newVectorIndexSearch(newalgo)
 		value, loaded := c.IndexMap.LoadOrStore(key, s)
 		algo := value.(*VectorIndexSearch)
 		if !loaded {
-			if perr := algo.Preload(sqlproc); perr != nil {
-				if algo.evicting.Load() {
-					// Another goroutine is tearing this wrapper down, and the next
-					// attempt re-wraps the SAME algo -- wait for it to let go first.
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
-						return werr
-					}
-					continue
-				}
-				if IsRetryableLoadError(perr) {
-					// discardFailedLoad only tears down when its CompareAndDelete
-					// wins; if another goroutine took the entry first it is mid
-					// teardown of the algo this loop reuses. Already-closed when we
-					// did the destroying ourselves, so this is free in that case.
-					c.discardFailedLoad(key, algo)
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
-						return werr
-					}
-					continue
-				}
-				c.discardFailedLoad(key, algo)
-				return perr
+			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone, &emptyGen)
+			if retry {
+				continue
 			}
-			// See Search: refuse rather than preempt a live query.
-			release, rerr := c.gov().makeRoom(sqlproc, key, algo)
-			if rerr != nil {
-				c.discardFailedLoad(key, algo)
-				return rerr
+			if lerr != nil {
+				return lerr
 			}
-			// Released on every exit from Load; see Search.
-			lerr := func() error {
-				defer release()
-				return algo.Load(sqlproc)
-			}()
-			if err := lerr; err != nil {
-				if algo.evicting.Load() {
-					// Another goroutine is tearing this wrapper down, and the next
-					// attempt re-wraps the SAME algo -- wait for it to let go first.
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
-						return werr
-					}
-					continue
-				}
-				if IsRetryableLoadError(err) {
-					// discardFailedLoad only tears down when its CompareAndDelete
-					// wins; if another goroutine took the entry first it is mid
-					// teardown of the algo this loop reuses. Already-closed when we
-					// did the destroying ourselves, so this is free in that case.
-					c.discardFailedLoad(key, algo)
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
-						return werr
-					}
-					continue
-				}
-				c.discardFailedLoad(key, algo)
-				return err
-			}
-			c.gov().chargeAndEnforce(sqlproc, key, algo)
 		}
 		err := algo.SearchInto(sqlproc, query, rt, out)
 		if err != nil {
@@ -1555,10 +1890,10 @@ func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, n
 				// Algo.SearchInto itself is the algorithm's own error and is terminal.
 				// See Search: only the loader waits.
 				if !loaded && algo.evicting.Load() {
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
+					if werr := algo.awaitDestroyedWithDone(searchCtx(sqlproc), rt.EmitDone); werr != nil {
 						return werr
 					}
-				} else if cerr := searchCtx(sqlproc).Err(); cerr != nil {
+				} else if cerr := cancelErr(searchCtx(sqlproc), rt.EmitDone); cerr != nil {
 					return cerr
 				} else if loaded {
 					runtime.Gosched()
@@ -1572,6 +1907,7 @@ func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, n
 		// Do not retain a vector-less generation; see Search. out already holds the (empty)
 		// result and is caller-owned, so the teardown frees nothing it references.
 		c.retireEmptyGeneration(key, algo, loaded, emptyGen)
+		succeeded = true
 		return nil
 	}
 }

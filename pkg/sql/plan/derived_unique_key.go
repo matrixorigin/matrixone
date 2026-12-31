@@ -20,6 +20,7 @@ import (
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
 // attachUniqueDerivedDimensions makes a derived table a dimension of a table
@@ -69,14 +70,44 @@ func (builder *QueryBuilder) attachUniqueDerivedDimensions(vertices []*joinVerte
 			}
 		}
 	}
+	// Do not give up early filtering for a runtime filter the query rules out.
+	// The final tree and build size are checked later by generateRuntimeFilters.
+	allowDeepFilter := supportsSelectRuntimeFilterTree(builder.qry) &&
+		(builder.optimizerHints == nil || builder.optimizerHints.runtimeFilter == 0)
 	pairs := slices.SortedFunc(maps.Keys(candidates), func(a, b [2]int32) int { return slices.Compare(a[:], b[:]) })
 	for _, pair := range pairs {
 		derived, dimension := pair[0], pair[1]
-		if vertices[derived].parent == -1 && builder.rowsUniqueOn(vertices[derived].node.NodeId, keys[pair]) &&
+		if vertices[derived].parent != -1 {
+			continue
+		}
+		parent := vertices[dimension].parent
+		if allowDeepFilter && len(keys[pair]) == 1 && maps.Equal(keys[pair], keys[[2]int32{derived, parent}]) &&
+			vertices[parent].node.Stats.Outcnt >= vertices[dimension].node.Stats.Outcnt &&
+			canPruneParentOnSharedKey(vertices[parent].node, keys[[2]int32{parent, derived}], keys[[2]int32{parent, dimension}]) {
+			continue
+		}
+		if builder.rowsUniqueOn(vertices[derived].node.NodeId, keys[pair]) &&
 			builder.dimensionsKeepRows(derived, vertices, keys) {
 			setParent(derived, dimension, vertices)
 		}
 	}
+}
+
+// Keep the derived table independent when its single key can prune the
+// larger parent scan on its leading sort column. Attaching it below a
+// multi-key join can lose that filter: deep runtime filters need one key.
+func canPruneParentOnSharedKey(parent *planpb.Node, direct, viaDimension map[[2]int32]bool) bool {
+	if len(direct) != 1 || len(viaDimension) < 2 || parent.NodeType != planpb.Node_TABLE_SCAN ||
+		len(parent.BindingTags) != 1 || parent.TableDef == nil || parent.TableDef.Pkey == nil {
+		return false
+	}
+	for key := range direct {
+		pos := key[1]
+		return viaDimension[key] && key[0] == parent.BindingTags[0] &&
+			pos >= 0 && int(pos) < len(parent.TableDef.Cols) && parent.TableDef.Cols[pos] != nil &&
+			sqlutil.GetSortOrder(parent.TableDef, pos) == 0
+	}
+	return false
 }
 
 // dimensionsKeepRows reports whether joining a vertex with its dimensions, and

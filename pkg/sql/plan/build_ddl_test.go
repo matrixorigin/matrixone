@@ -1227,6 +1227,83 @@ func TestBuildTruncateMalformedMongoDBExternalTableReturnsCatalogError(t *testin
 	require.Equal(t, "invalid input: MongoDB external table is missing its catalog envelope", err.Error())
 }
 
+func TestBuildAlterRenameCompositeClusterBy(t *testing.T) {
+	keyAB := util.BuildCompositeClusterByColumnName([]string{"a", "b"})
+	keyXB := util.BuildCompositeClusterByColumnName([]string{"x", "b"})
+	keyXY := util.BuildCompositeClusterByColumnName([]string{"x", "y"})
+	keyYB := util.BuildCompositeClusterByColumnName([]string{"y", "b"})
+	type rename = plan.AlterRenameColumn
+
+	for _, tc := range []struct {
+		name, alter, key string
+		renames          []*rename
+	}{
+		{"unrelated", "rename column c to z", keyAB, []*rename{{OldName: "c", NewName: "z", SequenceNum: 22}}},
+		{"case_only", "rename column a to A", keyAB, []*rename{{OldName: "a", NewName: "A", SequenceNum: 20}}},
+		{"both_members", "rename column a to x, rename column b to y", keyXY, []*rename{
+			{OldName: "a", NewName: "x", SequenceNum: 20},
+			{OldName: keyAB, NewName: keyXB, SequenceNum: 100},
+			{OldName: "b", NewName: "y", SequenceNum: 21},
+			{OldName: keyXB, NewName: keyXY, SequenceNum: 100},
+		}},
+		{"chain", "rename column a to x, rename column x to y", keyYB, []*rename{
+			{OldName: "a", NewName: "x", SequenceNum: 20},
+			{OldName: keyAB, NewName: keyXB, SequenceNum: 100},
+			{OldName: "x", NewName: "y", SequenceNum: 20},
+			{OldName: keyXB, NewName: keyYB, SequenceNum: 100},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestCompiler(t, false)
+			src := mustPlanWithContext(t, t.Context(), ctx,
+				"create table key_rename (a int, b varchar(20), c int) cluster by (a,b)").
+				GetDdl().GetCreateTable().GetTableDef()
+			src.Name2ColIndex = make(map[string]int32, len(src.Cols))
+			for i, col := range src.Cols {
+				col.Seqnum = uint32(20 + i)
+				src.Name2ColIndex[col.Name] = int32(i)
+			}
+			require.Contains(t, src.Name2ColIndex, keyAB)
+			hiddenPos := src.Name2ColIndex[keyAB]
+			srcHidden := src.Cols[hiddenPos]
+			srcHidden.Seqnum = 100
+			require.Equal(t, keyAB, srcHidden.Name)
+			srcHidden.OriginName, srcHidden.ClusterBy = keyAB, true
+			ctx.tables[src.Name] = src
+			ctx.objects[src.Name] = &ObjectRef{SchemaName: "tpch", ObjName: src.Name}
+
+			stmt := mustParseStmt(t, t.Context(), "alter table key_rename "+tc.alter)
+			defer stmt.Free()
+			alter := mustBuildPlan(t, ctx, stmt).GetDdl().GetAlterTable()
+			require.Equal(t, plan.AlterTable_INPLACE, alter.GetAlgorithmType())
+			var actions []*rename
+			for _, action := range alter.GetActions() {
+				if r := action.GetAlterRenameColumn(); r != nil {
+					actions = append(actions, r)
+				}
+			}
+			require.Equal(t, tc.renames, actions)
+
+			result := alter.GetCopyTableDef()
+			require.Equal(t, tc.key, result.ClusterBy.Name)
+			require.Contains(t, result.Name2ColIndex, tc.key)
+			require.Equal(t, hiddenPos, result.Name2ColIndex[tc.key])
+			resHidden := result.Cols[hiddenPos]
+			wantHidden := DeepCopyColDef(srcHidden)
+			wantHidden.Name, wantHidden.OriginName = tc.key, tc.key
+			require.Equal(t, wantHidden, resHidden)
+			require.Equal(t, resHidden, result.ClusterBy.CompCbkeyCol)
+			if tc.key != keyAB {
+				require.Same(t, resHidden, result.ClusterBy.CompCbkeyCol)
+				require.NotContains(t, result.Name2ColIndex, keyAB)
+			}
+			require.Equal(t, keyAB, srcHidden.Name)
+			require.Equal(t, keyAB, src.ClusterBy.Name)
+			require.Contains(t, src.Name2ColIndex, keyAB)
+		})
+	}
+}
+
 func TestBuildAlterRenameColumnCarriesRewrittenChecks(t *testing.T) {
 	stmt := mustParseStmt(t, t.Context(), "alter table nation rename column n_nationkey to nation_id")
 	defer stmt.Free()
@@ -6517,6 +6594,8 @@ func TestCreateTableAsSelectWithTimeFunctionPrecision(t *testing.T) {
 		expression string
 		wantFSP    int32
 	}{
+		{name: "compact datetime", expression: "time('30000101235959')", wantFSP: 0},
+		{name: "fractional compact datetime", expression: "time('30000101235959.12')", wantFSP: 2},
 		{name: "typed time", expression: "time(cast('00:00:00.123456' as time(6)))", wantFSP: 6},
 		{name: "decimal256", expression: "time(cast(123.1234567 as decimal(65,7)))", wantFSP: 6},
 		{name: "validated literal", expression: "time('00:00:00.1234')", wantFSP: 4},

@@ -383,9 +383,6 @@ func BuildSegmentFromDocsParser(id string, pkType int32, docs []Doc, parser stri
 // ngrams. Distinct SHOULD operands still OR together (boolean semantics), and a
 // word* prefix / ( ) group behave as their operators dictate.
 func (idx *Index) SearchQuery(pattern []byte, boolean bool, parser string, algo ScoreAlgo, k int, filter *prefilter) ([]Result, error) {
-	if k <= 0 || idx.globalN == 0 {
-		return nil, nil
-	}
 	pat := string(pattern)
 	p := normalizeParser(parser)
 
@@ -393,6 +390,12 @@ func (idx *Index) SearchQuery(pattern []byte, boolean bool, parser string, algo 
 		q, err := buildBooleanQuery(pat, p)
 		if err != nil {
 			return nil, err
+		}
+		if streamCanceled(idx.streamDone) {
+			return nil, errStreamStopped
+		}
+		if k <= 0 || idx.globalN == 0 {
+			return nil, nil
 		}
 		return idx.SearchBoolean(q, algo, k, filter)
 	}
@@ -406,7 +409,16 @@ func (idx *Index) SearchQuery(pattern []byte, boolean bool, parser string, algo 
 	if err != nil {
 		return nil, err
 	}
-	return idx.SearchPhrase(slots, algo, k, filter), nil
+	if len(slots) > MaxPhraseSlots {
+		return nil, errPhraseTooLong(len(slots))
+	}
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
+	}
+	if k <= 0 || idx.globalN == 0 {
+		return nil, nil
+	}
+	return idx.searchPhrase(slots, algo, k, filter)
 }
 
 // SearchBagOfWords is the IN BM25 MODE path: it tokenizes the whole pattern and runs a
@@ -416,6 +428,9 @@ func (idx *Index) SearchQuery(pattern []byte, boolean bool, parser string, algo 
 // scores every doc containing 我家/有/三个/人 in any order), so it works on a
 // POSITION_FREE index. Positions are never touched.
 func (idx *Index) SearchBagOfWords(pattern []byte, parser string, algo ScoreAlgo, k int, filter *prefilter, dfCutoff float64) ([]Result, error) {
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
+	}
 	if k <= 0 || idx.globalN == 0 {
 		return nil, nil
 	}
@@ -597,7 +612,11 @@ func tokenizePhraseSlots(tok tokenizer.Tokenizer, text []byte) []phraseSlot {
 // OR-group of its ngrams (which would over-match any doc sharing a single ngram).
 func buildBooleanQuery(query, parser string) (BoolQuery, error) {
 	var q BoolQuery
-	for _, rc := range scanBoolean(query) {
+	raws, err := scanBoolean(query)
+	if err != nil {
+		return q, err
+	}
+	for _, rc := range raws {
 		c, ok, err := rawToClauseParser(rc, parser)
 		if err != nil {
 			return q, err
@@ -630,6 +649,9 @@ func phraseClause(text, parser string, w float32) (clause, bool, error) {
 	}
 	if len(slots) == 0 {
 		return clause{}, false, nil
+	}
+	if len(slots) > MaxPhraseSlots {
+		return clause{}, false, errPhraseTooLong(len(slots))
 	}
 	return clause{kind: clausePhrase, phrase: slots, weight: w}, true, nil
 }
