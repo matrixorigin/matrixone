@@ -5180,8 +5180,8 @@ func (s *Scope) dropTableSingleResolved(
 		}
 	}
 
-	// if dbSource is a pub, update tableList
-	if !c.ignorePublish {
+	// RESTORE can retain membership for the exact persistent object it replaces.
+	if !c.ignorePublish && (isTemp || !preservesRestorePublication(c.proc.Ctx, dbName, tblName, droppedTableDef.GetTableType())) {
 		if err = updatePubTableList(c.proc.Ctx, c, dbName, tblName); err != nil {
 			return err
 		}
