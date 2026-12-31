@@ -20,6 +20,7 @@ import (
 	"crypto/cipher"
 	cryptorand "crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -44,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -631,8 +633,7 @@ var OpenDbConn = func(ctx context.Context, user, password string, ip string, por
 		return nil, err
 	}
 	for i := 0; i < 3; i++ {
-		if db, err = tryConn(ctx, cfg); err == nil {
-			// TODO check table existence
+		if db, err = tryConn(ctx, cfg); err == nil || isTaskLeaseError(err) {
 			return
 		}
 		v2.CdcMysqlConnErrorCounter.Inc()
@@ -669,17 +670,43 @@ func makeMysqlConfig(user, password string, ip string, port int, timeout string)
 	return cfg, nil
 }
 
-var openDbWithConnector = sql.OpenDB
+// database/sql may reconnect inside ExecContext or BeginTx. Recheck the
+// owner's lease after the handshake, before the pool can use the connection.
+type leasedConnector struct {
+	driver.Connector
+	lease taskservice.TaskLease
+}
+
+func (c leasedConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.lease.EnsureValid(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func newSinkDB(ctx context.Context, connector driver.Connector) *sql.DB {
+	// The pool may open a connection using its own background context.
+	if lease := taskservice.TaskLeaseFromContext(ctx); lease != nil {
+		connector = leasedConnector{Connector: connector, lease: lease}
+	}
+	db := sql.OpenDB(connector)
+	db.SetConnMaxLifetime(3 * time.Minute)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return db
+}
 
 var tryConn = func(ctx context.Context, cfg *mysql.Config) (*sql.DB, error) {
 	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
 		return nil, err
 	}
-	db := openDbWithConnector(connector)
-	db.SetConnMaxLifetime(time.Minute * 3)
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
+	db := newSinkDB(ctx, connector)
 	timer := time.NewTimer(time.Millisecond * 100)
 	defer timer.Stop()
 	select {
@@ -689,9 +716,7 @@ var tryConn = func(ctx context.Context, cfg *mysql.Config) (*sql.DB, error) {
 	case <-timer.C:
 	}
 
-	//ping opens the connection
-	err = db.PingContext(ctx)
-	if err != nil {
+	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}

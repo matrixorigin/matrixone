@@ -315,8 +315,7 @@ func (e *Executor) ExecSQL(
 	e.recordTxnSQL(sqlBuf)
 
 	execFunc := func() error {
-		// Validate once per send, after reconnect or retry backoff. Renewal
-		// can block, so observe any pause that arrived while it ran.
+		// Renewal can block, so observe any pause that arrived while it ran.
 		if err := checkTaskLease(ctx); err != nil {
 			return err
 		}
@@ -331,7 +330,7 @@ func (e *Executor) ExecSQL(
 			_, err = e.conn.ExecContext(ctx, v2FakeSql, reuseQueryArg)
 		}
 
-		if err != nil {
+		if err != nil && !isTaskLeaseError(err) {
 			v2.CdcMysqlSinkErrorCounter.Inc()
 			e.logFailedSQL(err, sqlBuf)
 		}
@@ -358,12 +357,8 @@ func checkTaskLease(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func isExecutorStopError(err error) bool {
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, context.Canceled) ||
-		errors.Is(err, taskservice.ErrTaskLeaseLost) ||
+func isTaskLeaseError(err error) bool {
+	return errors.Is(err, taskservice.ErrTaskLeaseLost) ||
 		errors.Is(err, taskservice.ErrTaskLeaseUnverified)
 }
 
@@ -436,7 +431,7 @@ func (e *Executor) execWithRetry(
 			lastErr = nil
 			return nil
 		}
-		if isExecutorStopError(err) || IsPauseOrCancelError(err.Error()) {
+		if errors.Is(err, context.Canceled) || isTaskLeaseError(err) || IsPauseOrCancelError(err.Error()) {
 			stopErr = err
 			return err
 		}
@@ -616,15 +611,13 @@ func (e *Executor) Close() error {
 	return nil
 }
 
-// retryWithBackoff retries a function with exponential backoff
-// ensureConnection makes sure executor has an active DB connection.
+// ensureConnection opens the pool if necessary. database/sql owns reconnects.
 func (e *Executor) ensureConnection(ctx context.Context) error {
 	if e.conn != nil {
 		return nil
 	}
 
-	// An expired owner should not start a reconnect. Check again before
-	// sending the statement because opening the connection can block.
+	// Avoid opening a pool for a superseded owner.
 	if err := checkTaskLease(ctx); err != nil {
 		return err
 	}

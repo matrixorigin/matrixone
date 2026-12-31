@@ -551,6 +551,84 @@ func TestExecutorChecksLeaseAfterReconnect(t *testing.T) {
 	require.Nil(t, exec.tx)
 }
 
+// The first idle connection fails validation. database/sql opens its
+// replacement inside the same ExecContext or BeginTx call.
+type reconnectTarget struct {
+	leaseTargetConnector
+	onReplace     func()
+	opens, closes int
+}
+
+func (c *reconnectTarget) Connect(context.Context) (driver.Conn, error) {
+	c.opens++
+	if c.opens == 2 {
+		c.onReplace()
+	}
+	return &reconnectConn{&leaseTargetConn{store: c.store, owner: c.owner}, c}, nil
+}
+
+type reconnectConn struct {
+	*leaseTargetConn
+	target *reconnectTarget
+}
+
+func (c *reconnectConn) ResetSession(context.Context) error {
+	if c.target.opens == 1 {
+		return driver.ErrBadConn
+	}
+	return nil
+}
+
+func (c *reconnectConn) Close() error {
+	c.target.closes++
+	return nil
+}
+
+func TestExecutorLeaseDuringPoolReconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		begin bool
+		err   error
+	}{
+		{"valid", false, nil},
+		{"lost_before_write", false, taskservice.ErrTaskLeaseLost},
+		{"lost_before_begin", true, taskservice.ErrTaskLeaseLost},
+		{"unverified", false, taskservice.ErrTaskLeaseUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lease := &controlledLease{}
+			ctx := taskservice.WithTaskLease(t.Context(), lease)
+			target := &reconnectTarget{
+				leaseTargetConnector: leaseTargetConnector{store: newLeaseTargetStore(), owner: "old"},
+				onReplace:            func() { lease.setErr(tc.err) },
+			}
+			db := newSinkDB(ctx, target)
+			defer db.Close()
+			require.NoError(t, db.PingContext(ctx))
+			exec := newLeaseTestExecutor(t, db, 3)
+			defer exec.RollbackTx(ctx)
+			var err error
+			if tc.begin {
+				err = exec.BeginTx(ctx)
+			} else {
+				err = exec.ExecSQL(ctx, nil, []byte("     REPLACE INTO t VALUES (1)"), true)
+			}
+			require.Equal(t, 2, target.opens)
+			require.Zero(t, exec.circuitBreaker.failureCount)
+			if tc.err == nil {
+				require.NoError(t, err)
+				require.Equal(t, map[int]bool{1: true}, target.store.rows())
+				require.Equal(t, 1, target.closes)
+				return
+			}
+			require.ErrorIs(t, err, tc.err)
+			require.False(t, exec.HasActiveTx())
+			require.Zero(t, target.store.stmtCount("old"))
+			require.Equal(t, 2, target.closes, "the rejected connection must be closed")
+		})
+	}
+}
+
 func TestExecutorRetryBlockedOnExpiredLease(t *testing.T) {
 	target := newLeaseTargetStore()
 	lease := &controlledLease{}

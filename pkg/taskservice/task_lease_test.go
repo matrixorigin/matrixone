@@ -49,6 +49,7 @@ func TestDaemonTaskLeaseLifecycleAndSingleflight(t *testing.T) {
 
 		advance(time.Second) // The exact expiry is outside the safe window.
 		require.NoError(t, lease.EnsureValid(t.Context()))
+		require.Equal(t, 1, calls)
 		advance(2 * time.Second)
 		require.NoError(t, lease.EnsureValid(t.Context()))
 		require.Equal(t, 1, calls)
