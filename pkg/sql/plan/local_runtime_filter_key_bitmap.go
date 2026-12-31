@@ -58,7 +58,8 @@ func OrderedDomainRange(q *planpb.Query, d *planpb.LocalRuntimeFilterDomain) (lo
 	// A selective predicate can run first and send only its survivors
 	// to TestSelected. PreferSelected accepts at most a third of a block.
 	// Do not pay for a full bitmap on that estimate or an unknown one.
-	if len(scan.FilterList) != 0 && !(scan.GetStats().GetOutcnt() > scan.GetStats().GetCost()/3) {
+	scanStats := scan.GetStats()
+	if len(scan.FilterList) != 0 && !(scanStats.GetOutcnt() > scanStats.GetCost()/3) {
 		return
 	}
 	if len(scan.RuntimeFilterProbeList) != 0 || util.GetSortOrderByName(scan.TableDef, target.ColumnName) != 0 ||

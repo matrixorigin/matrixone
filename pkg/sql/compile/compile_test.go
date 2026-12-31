@@ -541,7 +541,8 @@ func TestCompileRunPartialAnalysisPreparedReuse(t *testing.T) {
 }
 
 func TestOrderedBitmapReturnedBeforeRecompiling(t *testing.T) {
-	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(context.Background(), catalog.System_Account), 30*time.Second)
+	defer cancel()
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	proc.Base.TxnClient, proc.Base.TxnOperator = newTier2AutocommitRCTxn(t)
@@ -578,6 +579,7 @@ func TestOrderedBitmapReturnedBeforeRecompiling(t *testing.T) {
 	// Exercise the real retry boundary with a first-attempt domain. The
 	// original Compile remains alive until after both recompilations.
 	d, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 2, 2, 1e6)
+	defer d.Close()
 	d.PlanOrderedBitmap(d.OrderedBitmapCost(1, 4096, 10e6, 1000, false))
 	c.localRuntimeDomains = append(c.localRuntimeDomains, d)
 	c.SetBuildPlanFunc(func(context.Context) (*plan.Plan, error) {

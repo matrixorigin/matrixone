@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -367,14 +368,18 @@ func TestOrderedBitmapMixedBlocks(t *testing.T) {
 	d.PlanOrderedBitmap(d.OrderedBitmapCost(1, 4096, 10e6, 1000, false))
 	require.NoError(t, d.PrepareOrderedBitmap(proc))
 	for i := range 2 {
-		s, err := d.Begin(proc, i, 2)
-		require.NoError(t, err)
-		v := testutil.MakeInt64Vector([]int64{42}, nil, proc.Mp())
-		require.NoError(t, s.AddVector(proc.Ctx, v, 1))
-		v.Free(proc.Mp())
-		s.Complete(false)
+		func() {
+			s, err := d.Begin(proc, i, 2)
+			require.NoError(t, err)
+			v := testutil.MakeInt64Vector([]int64{42}, nil, proc.Mp())
+			defer v.Free(proc.Mp())
+			require.NoError(t, s.AddVector(proc.Ctx, v, 1))
+			s.Complete(false)
+		}()
 	}
-	b, _, err := d.Wait(proc.Ctx)
+	ctx, cancel := context.WithTimeout(proc.Ctx, 30*time.Second)
+	defer cancel()
+	b, _, err := d.Wait(ctx)
 	require.NoError(t, err)
 	input := batch.NewWithSize(1)
 	t.Cleanup(func() { input.Clean(proc.Mp()) })
@@ -413,34 +418,36 @@ func TestOrderedBitmapMixedBlocks(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(values, int32(i), false, proc.Mp()))
 	}
 	for _, limit := range []int32{256, 512} {
-		scan := &TableScan{ctr: container{domainRows: make([]int64, 0, len(keys)),
-			domainProbes: []localDomainProbeState{{domain: d, probe: d.NewProbe(b), bloom: b, snapshot: d.Snapshot(), mask: make([]byte, len(keys))}}}}
-		scan.resetAnalyzer()
-		scan.Types = []plan.Type{{Id: int32(types.T_int64)}, {Id: int32(types.T_int32)}}
-		scan.FilterExprs = []*plan.Expr{lateTestCompare(t, "<", 1, limit)}
-		scan.ctr.allFilterExecutors = []colexec.ExpressionExecutor{nil}
-		scan.ctr.readerFilter = &engine.ReaderFilterRequest{
-			Select: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) { return engine.ReaderFilterResult{}, nil },
-			Exact:  objectio.NewExactScanState(compileExactScanFilter(scan.FilterExprs, scan.Types)),
-		}
-		scan.prepareReaderMembership(proc)
-		member := scan.ctr.readerFilter.Membership
-		require.NotNil(t, member.SelectBoth)
-		require.NotNil(t, member.SortedBlock)
-		*member.SortedBlock = true
-		rows, tested, ok := member.SelectBoth(input, []int{0, 1})
-		if limit == 256 {
-			require.True(t, ok)
-			require.Equal(t, int(limit), tested)
-			require.Contains(t, rows, int64(42))
-			require.Zero(t, scan.ctr.domainProbes[0].probe.Stats().Rows)
-		} else {
-			require.False(t, ok)
-			_, err := member.Select(input, []int{0, 1})
-			require.NoError(t, err)
-			require.EqualValues(t, len(keys), scan.ctr.domainProbes[0].probe.Stats().Rows)
-		}
-		scan.releaseLocalDomains()
+		func() {
+			scan := &TableScan{ctr: container{domainRows: make([]int64, 0, len(keys)),
+				domainProbes: []localDomainProbeState{{domain: d, probe: d.NewProbe(b), bloom: b, snapshot: d.Snapshot(), mask: make([]byte, len(keys))}}}}
+			defer scan.releaseLocalDomains()
+			scan.resetAnalyzer()
+			scan.Types = []plan.Type{{Id: int32(types.T_int64)}, {Id: int32(types.T_int32)}}
+			scan.FilterExprs = []*plan.Expr{lateTestCompare(t, "<", 1, limit)}
+			scan.ctr.allFilterExecutors = []colexec.ExpressionExecutor{nil}
+			scan.ctr.readerFilter = &engine.ReaderFilterRequest{
+				Select: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) { return engine.ReaderFilterResult{}, nil },
+				Exact:  objectio.NewExactScanState(compileExactScanFilter(scan.FilterExprs, scan.Types)),
+			}
+			scan.prepareReaderMembership(proc)
+			member := scan.ctr.readerFilter.Membership
+			require.NotNil(t, member.SelectBoth)
+			require.NotNil(t, member.SortedBlock)
+			*member.SortedBlock = true
+			rows, tested, ok := member.SelectBoth(input, []int{0, 1})
+			if limit == 256 {
+				require.True(t, ok)
+				require.Equal(t, int(limit), tested)
+				require.Contains(t, rows, int64(42))
+				require.Zero(t, scan.ctr.domainProbes[0].probe.Stats().Rows)
+			} else {
+				require.False(t, ok)
+				_, err := member.Select(input, []int{0, 1})
+				require.NoError(t, err)
+				require.EqualValues(t, len(keys), scan.ctr.domainProbes[0].probe.Stats().Rows)
+			}
+		}()
 	}
 }
 

@@ -101,17 +101,16 @@ func (f *CbitmapFilter) AddInt64Atomic(v *vector.Vector) bool {
 		len(f.words) == 0 || uintptr(util.UnsafePointer(&f.words[0]))&7 != 0 {
 		return false
 	}
-	data := v.GetData()
-	if v.Length() > len(data)/8 {
+	data, n := v.GetData(), v.Length()
+	if n > len(data)/8 {
 		return false
 	}
 	words, base, width := f.words, f.base, f.nbits
-	for _, k := range types.DecodeSlice[uint64](data)[:v.Length()] {
-		// The constructor checks that the inclusive range cannot wrap.
-		off := k - base
-		if off >= width {
+	for _, k := range types.DecodeSlice[uint64](data)[:n] {
+		if k < base || k-base >= width {
 			return false
 		}
+		off := k - base
 		atomic.OrUint64(&words[off>>6], 1<<(off&63))
 	}
 	return true

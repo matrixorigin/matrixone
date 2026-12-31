@@ -512,10 +512,10 @@ func TestSpillWriterFailedAdmissionReturnsResources(t *testing.T) {
 func TestOrderedBitmapDirectSpill(t *testing.T) {
 	h := newSpillTestHarness(t, 128<<20)
 	t.Cleanup(func() {
+		defer h.close(t)
 		h.op.ctr.hashmapBuilder.Free(h.proc)
 		h.op.ctr.dropSpillScratchBuffers()
 		require.NoError(t, h.op.releaseRecoveryCapacity(h.account, true))
-		h.close(t)
 	})
 	h.proc.SetMessageBoard(message.NewMessageBoard())
 	require.NoError(t, h.proc.SetExecutionResourceBudgetForTesting(h.generation))

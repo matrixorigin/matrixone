@@ -17,8 +17,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"sync"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -29,10 +29,10 @@ import (
 func fixedTestVector[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](
 	t testing.TB, mp *mpool.MPool, typ types.T, rows int, nullEvery int, next func() T) *vector.Vector {
 	v := vector.NewVec(typ.ToType(), mp)
+	t.Cleanup(func() { v.Free(mp) })
 	for i := range rows {
 		require.NoError(t, vector.AppendFixed(v, next(), nullEvery > 0 && i%nullEvery == 0, mp))
 	}
-	t.Cleanup(func() { v.Free(mp) })
 	return v
 }
 
@@ -104,21 +104,33 @@ func TestCbitmapAddInt64Atomic(t *testing.T) {
 		})
 	}
 	require.True(t, f.AddInt64Atomic(makeVec()))
-	var wg sync.WaitGroup
-	var added [64]bool
-	start := make(chan struct{})
-	for i := range added {
+	var writers [64]*vector.Vector
+	for i := range writers {
 		// All writers share the first word and duplicate the last key.
-		v := makeVec(17+int64(i), 145, 145)
-		wg.Go(func() {
-			<-start
-			added[i] = f.AddInt64Atomic(v)
-		})
+		writers[i] = makeVec(17+int64(i), 145, 145)
+	}
+	done := make(chan bool, len(writers))
+	start := make(chan struct{})
+	for _, v := range writers {
+		go func() {
+			select {
+			case <-start:
+				done <- f.AddInt64Atomic(v)
+			case <-time.After(30 * time.Second):
+				done <- false
+			}
+		}()
 	}
 	close(start)
-	wg.Wait()
-	for _, ok := range added {
-		require.True(t, ok)
+	for range writers {
+		select {
+		case ok := <-done:
+			if !ok {
+				t.Error("concurrent fill failed")
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("concurrent fill did not finish")
+		}
 	}
 	require.Equal(t, []uint64{math.MaxUint64, 0, 1}, buf[2:])
 	for _, k := range []int64{math.MinInt64, -1, 16, 146, math.MaxInt64} {

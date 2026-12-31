@@ -18,6 +18,7 @@ import (
 	"context"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -60,23 +61,37 @@ func TestOrderedBitmapPublication(t *testing.T) {
 	require.NoError(t, d.PrepareOrderedBitmap(proc))
 	require.Equal(t, plan.charge, g.Used())
 	require.Nil(t, d.bloom)
-	done := make(chan error, 10)
-	for i := range 10 {
-		s, err := d.Begin(proc, i, 10)
+	var writers [10]*LocalDomainSource
+	for i := range writers {
+		s, err := d.Begin(proc, i, len(writers))
 		require.NoError(t, err)
-		// Duplicates and a word shared by all writers.
-		v := testutil.MakeInt64Vector([]int64{1, 1, int64(2 + i), 4096}, nil, proc.Mp())
-		defer v.Free(proc.Mp())
+		writers[i] = s
+	}
+	done := make(chan error, len(writers))
+	for i, s := range writers {
 		go func() {
-			err := s.AddVector(proc.Ctx, v, 4)
+			// Duplicates and a word shared by all writers.
+			var err error
+			defer func() { done <- err }()
+			v := testutil.MakeInt64Vector([]int64{1, 1, int64(2 + i), 4096}, nil, proc.Mp())
+			defer v.Free(proc.Mp())
+			err = s.AddVector(proc.Ctx, v, 4)
 			s.Complete(err != nil)
-			done <- err
 		}()
 	}
-	for range 10 {
-		require.NoError(t, <-done)
+	for range writers {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("bitmap writers did not finish")
+		}
 	}
-	b, empty, err := d.Wait(proc.Ctx)
+	waitCtx, stop := context.WithTimeout(proc.Ctx, 30*time.Second)
+	defer stop()
+	b, empty, err := d.Wait(waitCtx)
 	require.NoError(t, err)
 	require.False(t, empty)
 	stats := d.Snapshot().Ordered
@@ -101,6 +116,12 @@ func TestOrderedBitmapPublication(t *testing.T) {
 	require.EqualValues(t, len(keys), p.Stats().Rows)
 	require.Equal(t, LocalDomainTested, p.Test(proc.Ctx, v, mask, 0, nil))
 	require.EqualValues(t, len(keys), p.Stats().Rows, "unknown order uses Bloom")
+	keys[0] = -1
+	crossing := testutil.MakeInt64Vector(keys, nil, proc.Mp())
+	defer crossing.Free(proc.Mp())
+	require.True(t, p.testOrdered(crossing, mask))
+	require.Zero(t, mask[0])
+	require.EqualValues(t, 1, mask[1])
 	keys[0], keys[len(keys)-1] = math.MinInt64, math.MaxInt64
 	sparse := testutil.MakeInt64Vector(keys, nil, proc.Mp())
 	defer sparse.Free(proc.Mp())
@@ -115,54 +136,63 @@ func TestOrderedBitmapPublication(t *testing.T) {
 
 func TestOrderedBitmapRefusalLeavesAdmissionLazy(t *testing.T) {
 	for _, limit := range []uint64{4096, LocalDomainQueryCap} {
-		proc, g := localDomainTestProcess(t, 128<<20)
-		d, peak := NewLocalDomain(types.T_int64, 1000, 2, 2, 1e6)
-		d.PlanOrderedBitmap(d.OrderedBitmapCost(1, 4096, 10e6, 1000, false))
-		NewLocalDomainAdmission([]*LocalDomain{d}, nil)
-		hold, err := g.ReserveTransientMemory(g.Cap() - limit)
-		require.NoError(t, err)
-		require.NoError(t, d.PrepareOrderedBitmap(proc))
-		require.Zero(t, d.Snapshot().Ordered.Charge)
-		require.Nil(t, d.bloom)
-		require.Nil(t, d.reservation)
-		hold.Release()
-		require.Zero(t, g.Used())
-		require.NoError(t, d.PrepareProbe(proc))
-		require.Equal(t, peak, g.Used())
-		require.NotNil(t, d.bloom)
-		d.Close()
-		require.Zero(t, g.Used())
+		func() {
+			proc, g := localDomainTestProcess(t, 128<<20)
+			d, peak := NewLocalDomain(types.T_int64, 1000, 2, 2, 1e6)
+			defer d.Close()
+			d.PlanOrderedBitmap(d.OrderedBitmapCost(1, 4096, 10e6, 1000, false))
+			NewLocalDomainAdmission([]*LocalDomain{d}, nil)
+			capacity := g.Cap()
+			require.GreaterOrEqual(t, capacity, limit)
+			hold, err := g.ReserveTransientMemory(capacity - limit)
+			defer hold.Release()
+			require.NoError(t, err)
+			require.NoError(t, d.PrepareOrderedBitmap(proc))
+			require.Zero(t, d.Snapshot().Ordered.Charge)
+			require.Nil(t, d.bloom)
+			require.Nil(t, d.reservation)
+			hold.Release()
+			require.Zero(t, g.Used())
+			require.NoError(t, d.PrepareProbe(proc))
+			require.Equal(t, peak, g.Used())
+			require.NotNil(t, d.bloom)
+			d.Close()
+			require.Zero(t, g.Used())
+		}()
 	}
 }
 
 func TestOrderedBitmapPhysicalHeadroom(t *testing.T) {
 	for _, ample := range []bool{false, true} {
-		available := uint64(100 << 20)
-		if ample {
-			available = 256 << 20
-		}
-		budget := process.NewMemoryHeadroomBudgetForTesting(256<<20, 0, func() (uint64, bool) { return available, true })
-		g, err := budget.OpenGeneration(1)
-		require.NoError(t, err)
-		t.Cleanup(g.Close)
-		proc := testutil.NewProcess(t)
-		t.Cleanup(proc.Free)
-		proc.SetMessageBoard(message.NewMessageBoard())
-		require.NoError(t, proc.SetExecutionResourceBudgetForTesting(g))
-		d, peak := NewLocalDomain(types.T_int64, 26_843_545, 10, 10, 150e6)
-		plan := d.OrderedBitmapCost(0, 603979775, 150e6, 120e6, true)
-		d.PlanOrderedBitmap(plan)
-		require.NoError(t, d.PrepareOrderedBitmap(proc))
-		require.Equal(t, ample, g.Used() != 0)
-		require.NoError(t, d.PrepareProbe(proc))
-		require.NotNil(t, d.bloom)
-		if ample {
-			require.Equal(t, peak+plan.charge, g.Used())
-		}
-		d.Disable()
-		require.Equal(t, peak, g.Used())
-		d.Close()
-		require.Zero(t, g.Used())
+		func() {
+			available := uint64(100 << 20)
+			if ample {
+				available = 256 << 20
+			}
+			budget := process.NewMemoryHeadroomBudgetForTesting(256<<20, 0, func() (uint64, bool) { return available, true })
+			g, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			defer g.Close()
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			proc.SetMessageBoard(message.NewMessageBoard())
+			require.NoError(t, proc.SetExecutionResourceBudgetForTesting(g))
+			d, peak := NewLocalDomain(types.T_int64, 26_843_545, 10, 10, 150e6)
+			defer d.Close()
+			plan := d.OrderedBitmapCost(0, 603979775, 150e6, 120e6, true)
+			d.PlanOrderedBitmap(plan)
+			require.NoError(t, d.PrepareOrderedBitmap(proc))
+			require.Equal(t, ample, g.Used() != 0)
+			require.NoError(t, d.PrepareProbe(proc))
+			require.NotNil(t, d.bloom)
+			if ample {
+				require.Equal(t, peak+plan.charge, g.Used())
+			}
+			d.Disable()
+			require.Equal(t, peak, g.Used())
+			d.Close()
+			require.Zero(t, g.Used())
+		}()
 	}
 }
 
@@ -186,7 +216,10 @@ func TestOrderedBitmapPreservesBloom(t *testing.T) {
 			d.PlanOrderedBitmap(plan)
 			require.NoError(t, d.PrepareProbe(proc))
 			if tc.name == "budget" {
-				hold, err := g.ReserveTransientMemory(g.Cap() - peak)
+				capacity := g.Cap()
+				require.GreaterOrEqual(t, capacity, peak)
+				hold, err := g.ReserveTransientMemory(capacity - peak)
+				defer hold.Release()
 				require.NoError(t, err)
 				require.NoError(t, d.PrepareOrderedBitmap(proc))
 				hold.Release()
@@ -214,7 +247,9 @@ func TestOrderedBitmapPreservesBloom(t *testing.T) {
 			other, err := d.Begin(proc, 1, 2)
 			require.NoError(t, err)
 			other.Complete(false)
-			b, empty, err := d.Wait(proc.Ctx)
+			waitCtx, stop := context.WithTimeout(proc.Ctx, 30*time.Second)
+			defer stop()
+			b, empty, err := d.Wait(waitCtx)
 			require.NoError(t, err)
 			require.False(t, empty)
 			require.NotNil(t, b)
@@ -262,7 +297,9 @@ func TestOrderedBitmapIncomplete(t *testing.T) {
 				d.Close()
 			}
 			other.Complete(mode != "empty")
-			b, empty, err := d.Wait(proc.Ctx)
+			waitCtx, stop := context.WithTimeout(proc.Ctx, 30*time.Second)
+			defer stop()
+			b, empty, err := d.Wait(waitCtx)
 			require.NoError(t, err)
 			require.Equal(t, mode == "empty", empty)
 			if mode != "empty" {

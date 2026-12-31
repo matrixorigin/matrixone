@@ -1471,35 +1471,35 @@ func (g *ExecutionResourceGeneration) ReserveOptionalMemory(size, headroom uint6
 	if g.closed || b.closed {
 		return nil, ErrExecutionResourceClosed
 	}
+	g.syncRecoverySlackLocked()
+	// MPool can retire backing credit before taking b.mu to return the
+	// charge. Compare the entire requirement against one observation.
+	free, measured, _ := b.physicalGrowthHeadroomLocked()
+	return g.reserveOptionalMemoryLocked(size, headroom, free, measured), nil
+}
+
+func (g *ExecutionResourceGeneration) reserveOptionalMemoryLocked(size, headroom, free uint64, measured bool) *OptionalMemoryReservation {
+	b := g.budget
 	required := size + headroom
-	if !g.memoryFitsLocked(required) || b.optionalHeadroom > b.aggregateCap-b.aggregateUsed-required {
-		return nil, nil
+	if g.used > g.cap || required > g.cap-g.used || b.optionalHeadroom > math.MaxUint64-required {
+		return nil
 	}
-	if free, measured, _ := b.physicalGrowthHeadroomLocked(); measured && b.optionalHeadroom > free-required {
-		return nil, nil
+	shared := required + b.optionalHeadroom
+	if b.aggregateUsed > b.aggregateCap || shared > b.aggregateCap-b.aggregateUsed || measured && shared > free {
+		return nil
 	}
-	// The checks above already allow the charge without any refresh.
-	if _, err := g.acquireMemoryLocked(size, true, false, false); err != nil {
-		return nil, err
-	}
+	g.chargeMemoryLocked(size, false)
 	b.optionalHeadroom += headroom
 	observeExecutionResourceBudget("memory", "reserve", "query", size)
 	observeExecutionResourceBudget("memory", "reserve", "cn", size)
 	return &OptionalMemoryReservation{
 		charge:   ExecutionTransientMemoryReservation{budget: b, generation: g, size: size},
 		headroom: headroom,
-	}, nil
+	}
 }
 
 func (r *OptionalMemoryReservation) Release() bool {
-	if r == nil || !r.charge.Release() {
-		return false
-	}
-	b := r.charge.budget
-	b.mu.Lock()
-	b.optionalHeadroom -= r.headroom
-	b.mu.Unlock()
-	return true
+	return r != nil && r.charge.release(r.headroom)
 }
 
 // TransientMemoryAdmissionGuard serializes a transient-memory decision with
@@ -1542,6 +1542,10 @@ func (g *ExecutionResourceGeneration) ReserveTransientMemoryGuarded(
 }
 
 func (r *ExecutionTransientMemoryReservation) Release() bool {
+	return r.release(0)
+}
+
+func (r *ExecutionTransientMemoryReservation) release(optionalHeadroom uint64) bool {
 	if r == nil || r.budget == nil || r.generation == nil || r.size == 0 ||
 		!r.state.CompareAndSwap(0, 1) {
 		return false
@@ -1549,12 +1553,13 @@ func (r *ExecutionTransientMemoryReservation) Release() bool {
 	b := r.budget
 	b.mu.Lock()
 	r.generation.syncRecoverySlackLocked()
-	if r.generation.committedLocked() < r.size || b.committedLocked() < r.size {
+	if r.generation.committedLocked() < r.size || b.committedLocked() < r.size || b.optionalHeadroom < optionalHeadroom {
 		b.mu.Unlock()
 		panic("execution transient memory reservation release underflow")
 	}
 	r.generation.used -= r.size
 	b.aggregateUsed -= r.size
+	b.optionalHeadroom -= optionalHeadroom
 	r.generation.releaseCount++
 	b.mu.Unlock()
 	observeExecutionResourceBudget("memory", "release", "query", r.size)
@@ -1766,14 +1771,20 @@ func (g *ExecutionResourceGeneration) acquireMemoryLocked(
 		}
 		return memoryAdmissionRefreshAggregate, newAdmissionError(size, b.aggregateUsed, b.aggregateCap)
 	}
-	b.aggregateUsed += size
 	if g.used > g.cap || size > g.cap-g.used {
-		// Roll back the complete CN charge before returning the rejection.
-		b.aggregateUsed -= size
 		g.rejectCount++
 		observeExecutionResourceBudget("memory", "reject", "query", size)
 		return memoryAdmissionComplete, newAdmissionError(size, g.used, g.cap)
 	}
+	g.chargeMemoryLocked(size, recoveryReserve)
+	return memoryAdmissionComplete, nil
+}
+
+// chargeMemoryLocked records an admitted charge without rechecking the
+// physical sample. The caller holds b.mu continuously from admission.
+func (g *ExecutionResourceGeneration) chargeMemoryLocked(size uint64, recoveryReserve bool) {
+	b := g.budget
+	b.aggregateUsed += size
 	g.used += size
 	if recoveryReserve {
 		g.recoveryCapacityUnused += size
@@ -1783,7 +1794,6 @@ func (g *ExecutionResourceGeneration) acquireMemoryLocked(
 	if used := g.committedLocked(); used > g.peakUsed {
 		g.peakUsed = used
 	}
-	return memoryAdmissionComplete, nil
 }
 
 // borrowRecoveryCapacity converts a pre-admitted, non-physical recovery floor

@@ -333,9 +333,19 @@ func TestExecutionResourceBudgetAllocationAccountIsSoleOwner(t *testing.T) {
 	}
 }
 
-func TestOptionalMemoryHeadroom(t *testing.T) {
-	const payload, margin = 72 << 20, 136 << 20
-	available := uint64(281 << 20)
+const (
+	optionalPayload  uint64 = 75_502_224
+	optionalMargin          = 64<<20 + optionalPayload
+	optionalRequired        = optionalPayload + optionalMargin
+)
+
+func TestOptionalMemoryBackingRetirement(t *testing.T) {
+	const (
+		retired  = 2 << 20
+		ordinary = 35_610_368
+		initial  = 281 << 20
+	)
+	available := uint64(initial)
 	b := NewMemoryHeadroomBudgetForTesting(512<<20, 0, func() (uint64, bool) { return available, true })
 	a, err := b.OpenGeneration(1)
 	require.NoError(t, err)
@@ -343,38 +353,138 @@ func TestOptionalMemoryHeadroom(t *testing.T) {
 	c, err := b.OpenGeneration(2)
 	require.NoError(t, err)
 	defer c.Close()
-	// Both optional decisions see the same sample. Only one can leave the
-	// other enough room for its ordinary filter after the native clear.
-	r, err := a.ReserveOptionalMemory(payload, margin)
+	registry, err := a.AllocationAccountRegistry()
 	require.NoError(t, err)
-	require.NotNil(t, r)
-	other, err := c.ReserveOptionalMemory(payload, margin)
+	account, err := registry.OpenWithController(11, a)
 	require.NoError(t, err)
-	require.Nil(t, other)
-	require.Zero(t, c.Used())
-	available -= payload
-	for _, g := range []*ExecutionResourceGeneration{a, c} {
-		ordinary, err := g.ReserveTransientMemory(34 << 20)
+	defer func() {
+		account.Seal()
+		_, err := registry.Finalize(account)
 		require.NoError(t, err)
-		require.True(t, ordinary.Release())
+	}()
+	mp := mpool.MustNewZero()
+	buf, err := mp.AllocAccounted(retired, account, 1, 1)
+	require.NoError(t, err)
+	freeBuffer := sync.OnceFunc(func() { mp.Free(buf) })
+	defer freeBuffer()
+	first, err := a.ReserveOptionalMemory(optionalPayload, optionalMargin)
+	defer first.Release()
+	require.NoError(t, err)
+	require.NotNil(t, first)
+
+	// Recreate the two observations of the old decision. Retiring MPool
+	// backing needs no budget lock. Returning its charge does.
+	done := make(chan struct{})
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		before, measured, _ := b.physicalGrowthHeadroomLocked()
+		require.True(t, measured)
+		require.Equal(t, initial-optionalPayload, before)
+		require.Greater(t, before, optionalRequired)
+		go func() {
+			defer close(done)
+			freeBuffer()
+		}()
+		require.Eventually(t, func() bool {
+			return b.memoryHeadroomBacking.RetainedCapacity() == 0
+		}, 30*time.Second, time.Millisecond)
+		after, measured, _ := b.physicalGrowthHeadroomLocked()
+		require.True(t, measured)
+		require.Equal(t, initial-optionalPayload-retired, after)
+		require.Less(t, after, optionalRequired)
+		require.Equal(t, optionalPayload+retired, b.aggregateUsed)
+		// Neither snapshot admits both margins. The old second check
+		// subtracted optionalRequired from after and admitted the bitmap.
+		for _, free := range []uint64{before, after} {
+			r := c.reserveOptionalMemoryLocked(optionalPayload, optionalMargin, free, true)
+			t.Cleanup(func() { r.Release() })
+			require.Nil(t, r)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("MPool charge was not returned")
 	}
-	require.True(t, r.Release())
-	require.False(t, r.Release())
-	available = 512 << 20
-	r, err = a.ReserveOptionalMemory(payload, margin)
+	second, err := c.ReserveOptionalMemory(optionalPayload, optionalMargin)
+	defer second.Release()
 	require.NoError(t, err)
-	require.NotNil(t, r)
-	other, err = c.ReserveOptionalMemory(payload, margin)
+	require.Nil(t, second)
+	require.Zero(t, c.Used())
+	// Next OS sample sees the first bitmap. Both ordinary domains must
+	// remain admitted together, even without native backing credit.
+	available = initial - optionalPayload
+	left, err := a.ReserveTransientMemory(ordinary)
+	defer left.Release()
 	require.NoError(t, err)
-	require.NotNil(t, other)
-	require.True(t, r.Release())
-	require.True(t, other.Release())
+	right, err := c.ReserveTransientMemory(ordinary)
+	defer right.Release()
+	require.NoError(t, err)
+	require.Equal(t, optionalPayload+2*ordinary, b.aggregateUsed)
+	require.True(t, left.Release())
+	require.True(t, right.Release())
+	require.True(t, first.Release())
+	require.False(t, first.Release())
 	require.Zero(t, b.optionalHeadroom)
 	require.Zero(t, b.aggregateUsed)
-	_, err = a.ReserveOptionalMemory(1, math.MaxUint64)
+}
+
+func TestOptionalMemoryHeadroom(t *testing.T) {
+	const shared = 2 * optionalRequired
+	for _, tc := range []struct {
+		name                string
+		query, cn, physical uint64
+		admit               bool
+	}{
+		{"exact", optionalRequired, shared, shared, true},
+		{"query", optionalRequired - 1, shared, shared, false},
+		{"cn", optionalRequired, shared - 1, shared, false},
+		{"physical", optionalRequired, shared, shared - 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewMemoryHeadroomBudgetForTesting(tc.cn, 0, func() (uint64, bool) { return tc.physical, true })
+			a, err := b.OpenGeneration(1)
+			require.NoError(t, err)
+			defer a.Close()
+			c, err := b.OpenGenerationWithCap(2, tc.query)
+			require.NoError(t, err)
+			defer c.Close()
+			first, err := a.ReserveOptionalMemory(optionalPayload, optionalMargin)
+			defer first.Release()
+			require.NoError(t, err)
+			require.NotNil(t, first)
+			second, err := c.ReserveOptionalMemory(optionalPayload, optionalMargin)
+			defer second.Release()
+			require.NoError(t, err)
+			require.Equal(t, tc.admit, second != nil)
+			require.Equal(t, tc.admit, second.Release())
+			require.Zero(t, c.Used())
+			require.Equal(t, optionalMargin, b.optionalHeadroom)
+			require.True(t, first.Release())
+			require.Zero(t, b.aggregateUsed)
+			require.Zero(t, b.optionalHeadroom)
+		})
+	}
+}
+
+func TestOptionalMemoryOverflow(t *testing.T) {
+	b := MustNewExecutionResourceBudget(math.MaxUint64, math.MaxUint64)
+	g, err := b.OpenGeneration(1)
+	require.NoError(t, err)
+	defer g.Close()
+	first, err := g.ReserveOptionalMemory(1, math.MaxUint64-1)
+	defer first.Release()
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	second, err := g.ReserveOptionalMemory(2, 0)
+	defer second.Release()
+	require.NoError(t, err)
+	require.Nil(t, second)
+	_, err = g.ReserveOptionalMemory(1, math.MaxUint64)
 	require.ErrorIs(t, err, ErrExecutionResourceInvalid)
-	c.Close()
-	_, err = c.ReserveOptionalMemory(1, 0)
+	g.Close()
+	_, err = g.ReserveOptionalMemory(1, 0)
 	require.ErrorIs(t, err, ErrExecutionResourceClosed)
 }
 

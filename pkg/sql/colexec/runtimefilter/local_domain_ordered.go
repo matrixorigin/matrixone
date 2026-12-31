@@ -56,7 +56,7 @@ func (d *LocalDomain) OrderedBitmapCost(lo, hi int64, rows, buildRows float64, u
 	}
 	backing, err := malloc.BackingSize(malloc.GetDefault(nil), size)
 	metadata := 4096 + uint64(d.bitmap.workers)*64 // view, ownership and worker snapshots
-	if err != nil || backing > orderedBitmapCap-metadata {
+	if err != nil || metadata > orderedBitmapCap || backing > orderedBitmapCap-metadata {
 		return OrderedBitmapPlan{}
 	}
 	charge := backing + metadata
@@ -158,7 +158,7 @@ func (o *orderedBitmap) close() {
 // single unsupported batch or missed bound permanently invalidates only
 // the second representation. Writers can still be inside AddInt64Atomic.
 func (o *orderedBitmap) add(v *vector.Vector, total int64) {
-	if o.filter == nil || o.failed.Load() {
+	if o.filter == nil {
 		return
 	}
 	start := time.Now()
@@ -186,12 +186,19 @@ func (p *LocalDomainProbe) SortedBlockHint() *bool {
 // testOrdered tests only a dense run of the leading sort key. The
 // endpoints decide locality, never membership. Each key is range checked.
 func (p *LocalDomainProbe) testOrdered(v *vector.Vector, mask []uint8) bool {
-	if v.Length() < 1024 || v.GetType().Oid != types.T_int64 || v.IsConst() || v.IsDict() || v.HasNull() || v.Length() > len(v.GetData())/8 {
+	n := v.Length()
+	if n < 1024 || v.GetType().Oid != types.T_int64 || v.IsConst() || v.IsDict() || v.HasNull() {
 		return false
 	}
-	keys := types.DecodeSlice[int64](v.GetData())[:v.Length()]
-	lo, hi := keys[0], keys[len(keys)-1]
-	if hi < lo || uint64(hi)-uint64(lo) > 8*uint64(len(keys)) || !p.ordered.TestFixedVectorInto(v, mask) {
+	data := v.GetData()
+	if n > len(data)/8 {
+		return false
+	}
+	// Bias the signed endpoints so a run crossing zero has an unsigned,
+	// non-wrapping distance even at the extremes of int64.
+	keys := types.DecodeSlice[uint64](data)[:n]
+	lo, hi := keys[0]^(1<<63), keys[n-1]^(1<<63)
+	if hi < lo || hi-lo > 8*uint64(n) || !p.ordered.TestFixedVectorInto(v, mask) {
 		return false
 	}
 	p.rows += int64(len(keys))
