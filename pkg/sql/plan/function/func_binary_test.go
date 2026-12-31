@@ -980,6 +980,144 @@ func TestDirectedRoundDecimal128Batch(t *testing.T) {
 	}
 }
 
+func TestDecimal256DirectedPrecision(t *testing.T) {
+	proc := testutil.NewPlanProcess(t)
+	t.Cleanup(func() {
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+
+	p39 := types.New(types.T_decimal256, 39, 20)
+	p65 := types.New(types.T_decimal256, 65, 20)
+	s65 := types.New(types.T_decimal256, 65, 65)
+	s76 := types.New(types.T_decimal256, 76, 76)
+	int64Type := types.T_int64.ToType()
+	constDigits := func(d int64) FunctionTestInput {
+		return NewFunctionTestConstInput(int64Type, []int64{d}, nil)
+	}
+	parse := func(t *testing.T, typ types.Type, values ...string) []types.Decimal256 {
+		t.Helper()
+		coefficients := make([]types.Decimal256, len(values))
+		for i, value := range values {
+			var err error
+			coefficients[i], err = types.ParseDecimal256(value, typ.Width, typ.Scale)
+			require.NoError(t, err)
+		}
+		return coefficients
+	}
+	const a = "1.00000000000000000001"
+	batch := []string{a, "-" + a, "0", "9"}
+	batchNulls := []bool{false, false, false, true}
+	tiny65 := "0." + strings.Repeat("0", 64) + "1"
+	tiny76 := "0." + strings.Repeat("0", 75) + "1"
+	quantum44 := "1" + strings.Repeat("0", 44)
+
+	for _, direction := range []struct {
+		name string
+		fn   executeLogicOfOverload
+	}{
+		{"floor", FloorDecimal256},
+		{"ceil", CeilDecimal256},
+	} {
+		t.Run(direction.name, func(t *testing.T) {
+			pick := func(floor, ceil []string) []string {
+				if direction.name == "ceil" {
+					return ceil
+				}
+				return floor
+			}
+			check := func(name string, source FunctionTestInput, output types.Type, expected []string, digits ...FunctionTestInput) {
+				t.Run(name, func(t *testing.T) {
+					fc := NewFunctionTestCase(proc, append([]FunctionTestInput{source}, digits...),
+						NewFunctionTestResult(output, false, parse(t, output, expected...), source.nullList), direction.fn)
+					defer fc.Free()
+
+					input := fc.parameters[0]
+					original := append([]types.Decimal256(nil), vector.MustFixedColWithTypeCheck[types.Decimal256](input)...)
+					for range 2 {
+						ok, reason := fc.Run()
+						require.True(t, ok, "%s", reason)
+						require.Equal(t, original, vector.MustFixedColWithTypeCheck[types.Decimal256](input))
+						for row, wantNull := range source.nullList {
+							require.Equal(t, wantNull, input.GetNulls().Contains(uint64(row)))
+						}
+					}
+				})
+			}
+			checkError := func(name string, source FunctionTestInput, digits FunctionTestInput, code uint16) {
+				t.Run(name, func(t *testing.T) {
+					fc := NewFunctionTestCase(proc, []FunctionTestInput{source, digits},
+						wantFunctionError(source.typ), direction.fn)
+					defer fc.Free()
+
+					_, err := fc.DebugRun()
+					var got *moerr.Error
+					require.ErrorAs(t, err, &got)
+					require.Equal(t, code, got.ErrorCode())
+					if code == moerr.ErrOutOfRange {
+						require.EqualValues(t, 1690, got.MySQLCode())
+						require.Equal(t, "22003", got.SqlState())
+						require.Equal(t, fmt.Sprintf("data out of range: data type decimal256, %s(decimal256(65,%d),%d)",
+							direction.name, source.typ.Scale, digits.values.([]int64)[0]), got.Error())
+					} else {
+						require.EqualValues(t, 1105, got.MySQLCode())
+						require.Equal(t, "HY000", got.SqlState())
+						require.Equal(t, "invalid argument the second argument of the "+direction.name+", bad value not const", got.Error())
+					}
+				})
+			}
+
+			x39 := NewFunctionTestInput(p39, parse(t, p39, batch...), batchNulls)
+			x65 := NewFunctionTestInput(p65, parse(t, p65, batch...), batchNulls)
+			for _, d := range []int64{20, 40, 2147483647, 2147483648, 2147483649, 4294967251, 4294967252, 4294967296, math.MaxInt64} {
+				check(fmt.Sprintf("p39_d%d", d), x39, p39, batch, constDigits(d))
+			}
+			check("p65_d2147483648", x65, p65, batch, constDigits(2147483648))
+
+			xConst := NewFunctionTestConstInput(p39, parse(t, p39, "1.25"), nil)
+			xNull := NewFunctionTestConstInput(p39, parse(t, p39, "9"), []bool{true})
+			check("const39", xConst, p39, []string{"1.25"}, constDigits(2147483648))
+			check("null39", xNull, p39, []string{"0"}, constDigits(2147483648))
+
+			xScale65 := NewFunctionTestConstInput(s65, parse(t, s65, tiny65), nil)
+			check("s65_max", xScale65, s65, []string{tiny65}, constDigits(math.MaxInt64))
+			checkError("s65_explicit_zero", xScale65, constDigits(0), moerr.ErrOutOfRange)
+
+			xLiteral := NewFunctionTestConstInput(s76, parse(t, s76, tiny76), nil)
+			require.Equal(t, types.Decimal256{B0_63: 1}, xLiteral.values.([]types.Decimal256)[0])
+			check("literal76_big", xLiteral, s76, []string{tiny76}, constDigits(2147483648))
+			check("literal76_same", xLiteral, s76, []string{tiny76}, constDigits(76))
+			check("literal76_round", xLiteral, s65, pick([]string{"0"}, []string{tiny65}), constDigits(65))
+
+			check("last_digit", x39, types.New(types.T_decimal256, 39, 19),
+				pick([]string{"1", "-1.0000000000000000001", "0", "0"}, []string{"1.0000000000000000001", "-1", "0", "0"}), constDigits(19))
+			xPair := NewFunctionTestInput(p39, parse(t, p39, "1.25", "-1.25"), nil)
+			tenths := pick([]string{"1.2", "-1.3"}, []string{"1.3", "-1.2"})
+			check("tenths", xPair, types.New(types.T_decimal256, 21, 1), tenths, constDigits(1))
+			check("runtime_tenths", xPair, p65, tenths, constDigits(1))
+			check("unary", xPair, types.New(types.T_decimal256, 20, 0),
+				pick([]string{"1", "-2"}, []string{"2", "-1"}))
+			check("last_allowed", xPair, types.New(types.T_decimal256, 45, 0),
+				pick([]string{"0", "-" + quantum44}, []string{quantum44, "0"}), constDigits(-44))
+			checkError("first_rejected", xPair, constDigits(-45), moerr.ErrOutOfRange)
+			checkError("past_limit", xPair, constDigits(-46), moerr.ErrOutOfRange)
+
+			xAway := NewFunctionTestConstInput(p65, parse(t, p65, pick([]string{"-1.25"}, []string{"1.25"})...), nil)
+			checkError("min32", xAway, constDigits(math.MinInt32), moerr.ErrOutOfRange)
+			checkError("below_min32", xAway, constDigits(math.MinInt32-1), moerr.ErrOutOfRange)
+			checkError("min64", xAway, constDigits(math.MinInt64), moerr.ErrOutOfRange)
+
+			integerType := types.New(types.T_decimal256, 65, 0)
+			xUnit := NewFunctionTestConstInput(integerType, parse(t, integerType, pick([]string{"-1"}, []string{"1"})...), nil)
+			checkError("quantum_overflow", xUnit, constDigits(-65), moerr.ErrOutOfRange)
+			checkError("null_bad_digits", xNull, constDigits(-45), moerr.ErrOutOfRange)
+			checkError("null_digits", xConst, NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}), moerr.ErrInvalidArg)
+			checkError("varying", xPair, NewFunctionTestInput(int64Type, []int64{1, 2}, nil), moerr.ErrInvalidArg)
+			checkError("varying_bad_first", xPair, NewFunctionTestInput(int64Type, []int64{-45, 1}, nil), moerr.ErrOutOfRange)
+		})
+	}
+}
+
 func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
