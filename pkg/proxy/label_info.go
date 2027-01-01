@@ -43,6 +43,9 @@ type labelInfo struct {
 	// It is part of the hash, so connections to different groups never share
 	// cached connections or rebalancing.
 	ComputeGroup string `json:",omitempty"`
+	// Group is the group that ComputeGroup meant at the login. The connection keeps
+	// it, even if the account gets its own group with the name of a shared one.
+	Group *clusterservice.ComputeGroup `json:",omitempty"`
 }
 
 // clientInfo contains the information of client, e.g. Tenant of the client
@@ -175,6 +178,9 @@ func (l *labelInfo) tenantName() string {
 func (l *labelInfo) findComputeGroup(mc clusterservice.MOCluster) (clusterservice.ComputeGroup, bool) {
 	if l.ComputeGroup == "" {
 		return clusterservice.ComputeGroup{}, true
+	}
+	if l.Group != nil {
+		return *l.Group, true
 	}
 	return clusterservice.FindComputeGroup(mc, l.tenantName(), l.ComputeGroup)
 }

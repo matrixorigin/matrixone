@@ -62,6 +62,11 @@ matching.
 Without `compute_group`, the proxy chooses among CNs that have no group, with
 the same rules as today.
 
+A connection keeps the group that it got at its login: both the account and the
+name. If acc1 later gets its own group `analytics`, new connections use it, and
+the connections in the shared group stay there. The proxy moves them only to
+other CNs of the shared group.
+
 The account name is not verified yet when the proxy routes. This is safe: the
 CN authenticates the user and then checks the account itself, as below.
 
@@ -173,7 +178,8 @@ would remove the first limit.
    service user.
 5. A multi-CN query from a group, and one from a CN without a group: EXPLAIN and
    the execution trace show only the expected CNs.
-6. Transfer, rebalancing and cached connections stay in the group.
+6. Transfer, rebalancing and cached connections stay in the group, also after
+   the account gets its own group with the name of the shared one.
 7. The first CN of a group joins and leaves a running cluster. A CN restarted
    with another group: new connections follow the new value.
 8. `mo_ctl` label update: the group does not change.

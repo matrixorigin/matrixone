@@ -126,7 +126,7 @@ func TestComputeGroupRouting(t *testing.T) {
 
 	// Another account's group looks the same as a group that does not exist.
 	for _, c := range []clientInfo{groupClient(t, "acc3", "g"), groupClient(t, "acc1", "x"), groupClient(t, "sys", "g")} {
-		_, err := f.ru.Route(t.Context(), "", c, nil)
+		err := f.ru.resolveComputeGroup(t.Context(), &c)
 		require.ErrorContains(t, err, "compute group '"+c.ComputeGroup+
 			"' does not exist or is not available to account '"+string(c.Tenant)+"'")
 		require.Equal(t, codeAuthFailed, getErrorCode(err))
@@ -185,6 +185,66 @@ func TestComputeGroupTransferAndCachedConnection(t *testing.T) {
 	f.setState(t, metadata.WorkState_Draining, "a2")
 	_, err = f.ru.routeForTransfer(t.Context(), c, source, nil, nil)
 	require.Error(t, err)
+}
+
+// loginRouter stops a login after the choice of the group.
+type loginRouter struct{ *router }
+
+func (loginRouter) Route(context.Context, string, clientInfo, func(string) bool) (*CNServer, error) {
+	return nil, noCNServerErr
+}
+
+// A connection uses a shared group. Then its account gets its own group with the
+// same name, which only new connections use.
+func TestComputeGroupOfConnectionIsFixed(t *testing.T) {
+	f := newComputeGroupFixture(t)
+	login := func(r Router) clientInfo {
+		c := &clientConn{ctx: t.Context(), log: runtime.DefaultRuntime().Logger(), router: r, clientInfo: groupClient(t, "acc1", "s")}
+		_, err := c.connectToBackendContext(t.Context(), transferSource{})
+		require.ErrorIs(t, err, noCNServerErr)
+		return c.clientInfo
+	}
+	established := login(loginRouter{f.ru})
+	require.Equal(t, established.Group, login(newPluginRouter("", loginRouter{f.ru}, &mockPlugin{
+		mockRecommendCNFn: func(context.Context, clientInfo) (*pluginpb.Recommendation, error) {
+			return &pluginpb.Recommendation{Action: pluginpb.Bypass}, nil
+		}})).Group)
+
+	tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), newCounterSet())
+	t.Cleanup(func() { _ = tun.Close() })
+	f.re.connManager.connect(&CNServer{uuid: "s1", addr: "s1-addr", reqLabel: established.labelInfo, hash: established.hash}, tun)
+	f.setGroup("s2", "", "s")
+	f.setGroup("own", "acc1", "s")
+	f.mc.ForceRefresh(true)
+
+	later := login(loginRouter{f.ru})
+	require.Equal(t, clusterservice.ComputeGroup{Account: "acc1", Name: "s"}, *later.Group)
+	require.NotEqual(t, established.hash, later.hash)
+	require.Equal(t, []string{"own"}, candidateIDs(f.ru.routeCandidates("", later, nil)))
+	require.False(t, f.ru.CanReuseCachedCN(&CNServer{uuid: "s1"}, later))
+
+	require.ElementsMatch(t, []string{"s1", "s2"}, candidateIDs(f.ru.routeCandidates("", established, nil)))
+	require.True(t, f.ru.CanReuseCachedCN(&CNServer{uuid: "s1"}, established))
+	// Its CN is still right, so nothing moves the connection away.
+	require.Empty(t, f.re.collectRebalanceRequests(t.Context(), established.hash, f.re.startRebalancePass()))
+	_, err := f.ru.routeForTransfer(t.Context(), established, transferSource{addr: "s1-addr", typ: transferByEvacuation}, nil, nil)
+	require.Error(t, err)
+	// It can only move to the other shared CN, also if a plugin wants another one.
+	own := &metadata.CNService{ServiceID: "own", SQLAddress: "own-addr"}
+	for _, recommended := range []*metadata.CNService{nil, own} {
+		cn, err := f.ru.routeForTransfer(t.Context(), established, transferSource{addr: "s1-addr", typ: transferByRebalance}, nil, recommended)
+		require.NoError(t, err)
+		require.Equal(t, "s2", cn.uuid)
+		require.Equal(t, established.hash, cn.hash)
+	}
+	f.setState(t, metadata.WorkState_Draining, "s1")
+	scaling := transferSource{addr: "s1-addr", typ: transferByScaling}
+	cn, err := f.ru.routeForTransfer(t.Context(), established, scaling, nil, own)
+	require.NoError(t, err)
+	require.Equal(t, "s2", cn.uuid)
+	f.setState(t, metadata.WorkState_Draining, "s2")
+	_, err = f.ru.routeForTransfer(t.Context(), established, scaling, nil, own)
+	require.ErrorIs(t, err, noCNServerErr)
 }
 
 func TestComputeGroupPlugin(t *testing.T) {

@@ -96,6 +96,13 @@ func (r *pluginRouter) ConnectRouteSelected(
 	return r.Router.Connect(cn, handshakeResp, t)
 }
 
+func (r *pluginRouter) resolveComputeGroup(ctx context.Context, c *clientInfo) error {
+	if rr, ok := r.Router.(computeGroupResolver); ok {
+		return rr.resolveComputeGroup(ctx, c)
+	}
+	return nil
+}
+
 func (r *pluginRouter) ConnectContext(
 	ctx context.Context, cn *CNServer, handshakeResp *frontend.Packet, t *tunnel,
 ) (ServerConn, []byte, error) {

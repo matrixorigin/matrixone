@@ -145,6 +145,13 @@ type transferRouter interface {
 	RouteForTransfer(ctx context.Context, sid string, client clientInfo, source transferSource, filter func(string) bool) (*CNServer, error)
 }
 
+// computeGroupResolver is implemented by routers that know the compute groups. It
+// sets the group that the client names, and the hash that includes it. This is
+// done once for a connection, before it gets its first CN.
+type computeGroupResolver interface {
+	resolveComputeGroup(ctx context.Context, c *clientInfo) error
+}
+
 // transferSource identifies the current backend and why the reservation wants
 // to move it. addr is the socket peer. cn holds the CN's advertised address.
 // The zero value is used when establishing a session.
@@ -418,18 +425,26 @@ func (r *router) workingCNs() []metadata.CNService {
 	return cns
 }
 
-// checkComputeGroup returns an error if the client names a group that its
-// account cannot use. The error does not tell whether another account has it.
-func (r *router) checkComputeGroup(c clientInfo) error {
-	if c.ComputeGroup == "" {
+// resolveComputeGroup implements computeGroupResolver. The error does not tell
+// whether another account has the group.
+func (r *router) resolveComputeGroup(ctx context.Context, c *clientInfo) error {
+	if c.ComputeGroup == "" || c.Group != nil {
 		return nil
 	}
-	if _, ok := c.findComputeGroup(r.moCluster); ok {
-		return nil
+	group, ok := c.findComputeGroup(r.moCluster)
+	if !ok {
+		// A CN that has just started is not known before the next refresh.
+		r.refreshCluster(ctx)
+		if group, ok = c.findComputeGroup(r.moCluster); !ok {
+			return withCode(moerr.NewInvalidInputNoCtxf(
+				"compute group '%s' does not exist or is not available to account '%s'",
+				c.ComputeGroup, c.tenantName()), codeAuthFailed)
+		}
 	}
-	return withCode(moerr.NewInvalidInputNoCtxf(
-		"compute group '%s' does not exist or is not available to account '%s'",
-		c.ComputeGroup, c.tenantName()), codeAuthFailed)
+	c.Group = &group
+	var err error
+	c.hash, err = c.getHash()
+	return err
 }
 
 // Route implements the Router interface.
@@ -445,9 +460,6 @@ func (r *router) Route(ctx context.Context, sid string, c clientInfo, filter fun
 		WithLabelValues(string(c.Tenant)).Set(float64(cnCount))
 
 	if cnCount == 0 {
-		if err := r.checkComputeGroup(c); err != nil {
-			return nil, err
-		}
 		return nil, noCNServerErr
 	}
 
