@@ -267,6 +267,8 @@ enum MethodType {
   READ_LSN = 27;
   UPDATE_LEASEHOLDER_ID = 28;
   CLAIM_TN_LEASE = 29;
+  // Linearizable Raft membership read used by the startup removal check.
+  GET_COMMITTED_SHARD_MEMBERSHIP = 34;
   FAULT_INJECT = 35;
 };
 

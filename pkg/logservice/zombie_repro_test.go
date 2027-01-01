@@ -63,6 +63,29 @@ func buildZombieCluster(t *testing.T, zlog *zap.Logger) (
 	cfg1, cfg2, cfg3 Config,
 ) {
 	t.Helper()
+	return buildZombieClusterWith(t, zlog, nil)
+}
+
+// buildZombieClusterWith hands each service to register as soon as it exists.
+// Without register, services that were created are closed if setup fails before
+// the helper returns them.
+func buildZombieClusterWith(t *testing.T, zlog *zap.Logger, register func(*Service, vfs.FS)) (
+	svc1, svc2, svc3 *Service,
+	cfg1, cfg2, cfg3 Config,
+) {
+	t.Helper()
+	var unowned []*Service
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		for _, s := range unowned {
+			if err := s.Close(); err != nil {
+				t.Errorf("close partially built zombie cluster: %v", err)
+			}
+		}
+	}()
 
 	newCfg := func(dataDir string, logPort, raftPort, gossipPort int, seeds []string) Config {
 		c := DefaultConfig()
@@ -114,6 +137,11 @@ func buildZombieCluster(t *testing.T, zlog *zap.Logger) (
 			WithRuntime(rt),
 		)
 		require.NoError(t, err)
+		if register != nil {
+			register(s, c.FS)
+		} else {
+			unowned = append(unowned, s)
+		}
 		return s
 	}
 	svc1 = mkSvc(cfg1, rt1)
@@ -128,6 +156,7 @@ func buildZombieCluster(t *testing.T, zlog *zap.Logger) (
 	require.NoError(t, svc1.store.startHAKeeperReplica(1, peers, false))
 	require.NoError(t, svc2.store.startHAKeeperReplica(2, peers, false))
 	require.NoError(t, svc3.store.startHAKeeperReplica(3, peers, false))
+	returned = true
 	return
 }
 

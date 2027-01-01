@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -251,6 +252,10 @@ type zombieKey struct {
 // HAKeeper has no elected leader.
 var getShardMembershipFn = getShardMembership
 
+// getCommittedShardMembershipFn is overridable in tests. A successful reply is
+// a linearizable Raft membership read, unlike the gossip view above.
+var getCommittedShardMembershipFn = getCommittedShardMembership
+
 type startupAbsence struct {
 	epoch uint64
 	// genesisPrefixOnly applies to the configured HAKeeper voter with a
@@ -293,13 +298,24 @@ var zombieSelfCheckTimeout = 2 * time.Second
 // existing L/Kill path is still free to clean it up later via the normal
 // recovery flow.
 //
+// Unanimous absence across the peers that answered is still not proof for a
+// replica with local MatrixOne metadata: a single stale gossip reply plus an
+// unreachable peer would satisfy it. Such a persisted replica is skipped only
+// when a quorum-backed Raft membership read from a peer confirms that the
+// replica is no longer a member. If no peer can serve that read (no quorum,
+// older peer, or budget exhausted), the replica is kept and HAKeeper remains
+// responsible for cleanup. Records listed in bare have Raft files but no
+// MatrixOne metadata; they keep the gossip-only classification.
+//
 // The check is best-effort: if no peer answers authoritatively (RPC
 // failure, address is self, or every peer reports "shard unknown"), the
 // shard is treated as "not a zombie" so legitimate cold-start scenarios
 // are not blocked. The whole sweep is bounded by zombieSelfCheckTimeout;
 // if the budget expires, any replicas not already classified are treated as
 // not-a-zombie and normal startup continues.
-func (l *store) checkZombieReplicas(ctx context.Context, shards []metadata.LogShard) map[zombieKey]startupAbsence {
+func (l *store) checkZombieReplicas(
+	ctx context.Context, shards []metadata.LogShard, bare map[zombieKey]struct{},
+) map[zombieKey]startupAbsence {
 	zombies := make(map[zombieKey]startupAbsence)
 	if len(shards) == 0 {
 		return zombies
@@ -352,11 +368,53 @@ func (l *store) checkZombieReplicas(ctx context.Context, shards []metadata.LogSh
 			absence.genesisPrefixOnly = absence.genesisPrefixOnly &&
 				pb.IsInitialMembershipPrefix(initial, members, nil, epoch)
 		}
-		if authoritative > 0 && presentReplies == 0 {
-			zombies[zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}] = absence
+		if authoritative == 0 || presentReplies != 0 {
+			continue
 		}
+		key := zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}
+		if _, ok := bare[key]; !ok {
+			var removed bool
+			if absence, removed = l.confirmRemoval(ctx, addresses, rec, absence); !removed {
+				logger.Warn("zombie self-check: keep persisted replica, removal not confirmed by Raft membership",
+					zap.Uint64("shardID", rec.ShardID),
+					zap.Uint64("replicaID", rec.ReplicaID))
+				continue
+			}
+		}
+		zombies[key] = absence
 	}
 	return zombies
+}
+
+// confirmRemoval asks peers for a quorum-backed Raft membership read. The
+// first successful reply decides. Errors, including loss of quorum, leave the
+// removal unconfirmed.
+func (l *store) confirmRemoval(
+	ctx context.Context,
+	addresses []string,
+	rec metadata.LogShard,
+	absence startupAbsence,
+) (startupAbsence, bool) {
+	for _, address := range addresses {
+		if ctx.Err() != nil {
+			return absence, false
+		}
+		members, epoch, err := getCommittedShardMembershipFn(ctx, l.cfg.UUID, address, rec.ShardID)
+		if err != nil {
+			l.runtime.Logger().Warn("zombie self-check: committed membership read failed",
+				zap.String("address", address),
+				zap.Uint64("shardID", rec.ShardID),
+				zap.Uint64("replicaID", rec.ReplicaID),
+				zap.Error(err))
+			continue
+		}
+		if _, present := members[rec.ReplicaID]; present {
+			return absence, false
+		}
+		absence.epoch = max(absence.epoch, epoch)
+		return absence, true
+	}
+	return absence, false
 }
 
 // zombieCheckAddresses returns the ordered list of concrete peer addresses to
@@ -514,16 +572,42 @@ func (l *store) startReplicas(ctx context.Context) error {
 	}
 	// Kill and stale cleanup can leave bootstrap records behind. Include
 	// their voting membership in the existing bounded startup check.
+	bare := make(map[zombieKey]struct{})
 	for _, node := range l.nh.GetNodeHostInfo(dragonboat.DefaultNodeHostInfoOption).LogInfo {
-		if _, ok := local[zombieKey{shardID: node.ShardID, replicaID: node.ReplicaID}]; !ok {
+		key := zombieKey{shardID: node.ShardID, replicaID: node.ReplicaID}
+		if _, ok := local[key]; !ok {
+			bare[key] = struct{}{}
 			probes = append(probes, metadata.LogShard{
 				LogShardRecord: metadata.LogShardRecord{ShardID: node.ShardID}, ReplicaID: node.ReplicaID,
 			})
 		}
 	}
-	zombies := l.checkZombieReplicas(ctx, probes)
+	zombies := l.checkZombieReplicas(ctx, probes, bare)
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// A store cannot run two replicas of one shard, whatever their roles.
+	// A replacement leaves the old record behind until cleanup, and without
+	// a quorum its removal cannot be confirmed. HAKeeper never adds a store
+	// that is already a member, so the replica started last on this store is
+	// the current one. Records are appended when a replica first starts and
+	// are never reordered. Replica IDs are not a valid order: each HAKeeper
+	// leader allocates from its own cached range, so a replacement can get a
+	// smaller ID than the replica it replaces.
+	newest := make(map[uint64]uint64)
+	for _, rec := range shards {
+		newest[rec.ShardID] = rec.ReplicaID
+	}
+	for _, rec := range shards {
+		key := zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}
+		if _, zombie := zombies[key]; !zombie && rec.ReplicaID != newest[rec.ShardID] {
+			l.runtime.Logger().Warn("skip superseded replica during restart",
+				zap.Uint64("shardID", rec.ShardID),
+				zap.Uint64("replicaID", rec.ReplicaID),
+				zap.Uint64("newestReplicaID", newest[rec.ShardID]))
+			// No later membership epoch can make an older ID valid again.
+			zombies[key] = startupAbsence{epoch: math.MaxUint64}
+		}
 	}
 	l.mu.Lock()
 	l.mu.skippedZombies = zombies
