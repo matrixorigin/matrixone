@@ -223,6 +223,14 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if err != nil {
 			return
 		}
+		if types.T(typ.Id) == types.T_int64 && useExplicitCastOverload(exprImpl.Type) &&
+			!function.LegacyPersistedRadixBinding(b.GetContext()) {
+			if value, ok := signedHexLiteral(exprImpl.Expr); ok {
+				typ.NotNullable = true
+				expr = &Expr{Typ: typ, Expr: makePlan2Int64ConstExpr(value)}
+				return
+			}
+		}
 		if types.T(typ.Id).IsDecimal() && !function.LegacyPersistedRadixBinding(b.GetContext()) {
 			// A syntax-owned HEX/BIT operand denotes an unsigned magnitude in
 			// a new explicit DECIMAL cast. Historical stored definitions choose
@@ -537,6 +545,30 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	}
 
 	return
+}
+
+// CAST AS SIGNED interprets a full-width hex literal as a two's complement
+// value. Handle the high bit before binding the bytes or applying unary minus.
+func signedHexLiteral(src tree.Expr) (int64, bool) {
+	src = unwrapParenExpr(src)
+	unary, isUnary := src.(*tree.UnaryExpr)
+	negative := isUnary && unary.Op == tree.UNARY_MINUS
+	if negative {
+		src = unwrapParenExpr(unary.Expr)
+	}
+	lit, ok := src.(*tree.NumVal)
+	if !ok || lit.ValType != tree.P_hexnum || len(lit.String()) != len("0x0000000000000000") {
+		return 0, false
+	}
+	u, err := util.HexToInt(lit.String())
+	if err != nil || u <= math.MaxInt64 {
+		return 0, false
+	}
+	// Only -2^63 fits when the unsigned magnitude exceeds MaxInt64.
+	if negative && u != 1<<63 {
+		return 0, false
+	}
+	return int64(u), true
 }
 
 func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {

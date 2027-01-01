@@ -11388,6 +11388,12 @@ func Test_getExplainOption(t *testing.T) {
 	require.Nil(t, err)
 	require.Equal(t, option.Format, explain.EXPLAIN_FORMAT_TEXT)
 
+	for _, format := range []string{"TREE", "'TrEe'"} {
+		option, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: format}})
+		require.NoError(t, err)
+		require.Equal(t, explain.EXPLAIN_FORMAT_TEXT, option.Format)
+	}
+
 	option, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "json"}})
 	require.Nil(t, err)
 	require.Equal(t, option.Format, explain.EXPLAIN_FORMAT_JSON)

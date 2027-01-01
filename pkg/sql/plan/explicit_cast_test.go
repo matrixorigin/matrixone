@@ -26,6 +26,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCastHexAsSigned(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want int64
+	}{
+		{"select cast(0x8fffffffffffffff as signed)", -8070450532247928833},
+		{"select cast(-0x8000000000000000 as signed)", -9223372036854775808},
+		{"select cast(0x8000000000000000 as signed)", -9223372036854775808},
+		{"select cast((0XFFFFFFFFFFFFFFFF) as signed integer)", -1},
+		{"select cast(X'FFFFFFFFFFFFFFFE' as signed)", -2},
+		{"select cast((-(0x8000000000000000)) as signed)", -9223372036854775808},
+	} {
+		q := mustPlanSQL(t, tc.sql).GetQuery()
+		result := q.Nodes[q.Steps[0]].ProjectList[0]
+		require.Equal(t, int32(types.T_int64), result.Typ.Id, tc.sql)
+		require.Equal(t, int32(64), result.Typ.Width, tc.sql)
+		require.True(t, result.Typ.NotNullable, tc.sql)
+		require.NotNil(t, result.GetLit(), tc.sql)
+		require.Equal(t, tc.want, result.GetLit().GetI64Val(), tc.sql)
+	}
+}
+
 func TestTemporalIntegerCastWrapperPolicy(t *testing.T) {
 	ctx := context.Background()
 	temporal := types.T_datetime.ToTypeWithScale(6)

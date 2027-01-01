@@ -4342,7 +4342,7 @@ func getExplainOption(reqCtx context.Context, options []tree.OptionElem) (*expla
 			value = strings.Trim(value, string('"'))
 			value = strings.ToUpper(value)
 			switch value {
-			case "TEXT":
+			case "TEXT", "TREE":
 				es.Format = explain.EXPLAIN_FORMAT_TEXT
 			case "JSON":
 				es.Format = explain.EXPLAIN_FORMAT_JSON
