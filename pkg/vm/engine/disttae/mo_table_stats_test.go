@@ -83,6 +83,24 @@ func TestGetChangedTableListWithNoTN(t *testing.T) {
 	})
 }
 
+func TestStatsRefreshTargets(t *testing.T) {
+	// Repeated IDs in another database or account must not share an update time.
+	accounts := []uint64{1, 1, 1, 2, 1}
+	databases := []uint64{10, 10, 20, 10, 10}
+	tables := []uint64{101, 101, 101, 101, 202}
+	ids, positions := statsRefreshTargets(accounts, databases, tables)
+	require.Equal(t, []uint64{1, 1, 2, 1}, ids.accounts)
+	require.Equal(t, []uint64{10, 20, 10, 10}, ids.databases)
+	require.Equal(t, []uint64{101, 101, 101, 202}, ids.tables)
+	expanded := make([]int, len(tables))
+	for i, id := range tables {
+		pos, ok := positions[statsTableKey{accounts[i], databases[i], id}]
+		require.True(t, ok)
+		expanded[i] = pos
+	}
+	require.Equal(t, []int{0, 0, 1, 2, 3}, expanded)
+}
+
 func TestGetChangedTableListMixedTimestamps(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -107,19 +125,22 @@ func TestGetChangedTableListMixedTimestamps(t *testing.T) {
 		var to, oldest types.TS
 		var got []int64
 		err := GetChangedTableList(t.Context(), "", eng,
-			[]uint64{1, 2, 1, 1, 2}, []uint64{10, 20, 10, 10, 20}, []uint64{101, 202, 999, 101, 202},
-			[]timestamp.Timestamp{{PhysicalTime: 1}, {}, {}, {}, {}}, &to, &oldest, cmd_util.CheckChanged,
+			[]uint64{1, 2, 1, 1, 2, 2}, []uint64{10, 20, 10, 10, 20, 20}, []uint64{101, 202, 999, 101, 202, 202},
+			[]timestamp.Timestamp{{PhysicalTime: 1}, {}, {}, {}, {}, {PhysicalTime: 3}}, &to, &oldest, cmd_util.CheckChanged,
 			func(_, _, id int64, _, _, _ string, _ int, snapshot types.TS) {
 				require.Equal(t, to, snapshot)
 				got = append(got, id)
 			},
 			func(_ context.Context, _ txn.TxnMeta, req *cmd_util.GetChangedTableListReq, resp *cmd_util.GetChangedTableListResp) (func(), error) {
-				require.Equal(t, []uint64{101}, req.TableIds)
+				require.Equal(t, []uint64{101, 202}, req.TableIds)
+				require.Equal(t, []uint64{1, 2}, req.AccIds)
+				require.Equal(t, []uint64{10, 20}, req.DatabaseIds)
+				require.Equal(t, []*timestamp.Timestamp{{PhysicalTime: 1}, {PhysicalTime: 3}}, req.TS)
 				resp.AccIds, resp.DatabaseIds, resp.TableIds = req.AccIds, req.DatabaseIds, req.TableIds
 				return nil, nil
 			})
 		require.NoError(t, err)
-		require.Equal(t, []int64{202, 101, 202, 101}, got)
+		require.Equal(t, []int64{202, 101, 202, 101, 202}, got)
 	})
 }
 
