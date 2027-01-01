@@ -2016,6 +2016,18 @@ func getSqlForInsertRolePrivs(roleId int64, roleName, objType string, objId, pri
 }
 
 func getSqlForDeleteRolePrivs(role *verifiedRole, objType objectType, objID int64, privilege PrivilegeType, level privilegeLevelType) string {
+	// ALL clears the grant set at the resolved scope, including privileges
+	// granted separately. Only a concrete relation has a shared table/view ID.
+	if privilege == PrivilegeTypeTableAll {
+		objects := fmt.Sprintf(`"%s"`, objType)
+		if level == privilegeLevelTable || level == privilegeLevelDatabaseTable {
+			objects = `"table","view"`
+		}
+		return fmt.Sprintf(`delete from mo_catalog.mo_role_privs
+			where role_id = %d and obj_type in (%s) and obj_id = %d
+			and privilege_level in (%s);`, role.id, objects, objID, scopedPrivilegeLevelsSQL(level))
+	}
+
 	// Direct table grants are checked by resolved object ID. Both t and d.t
 	// (likewise * and d.*) can already be stored for the same scope.
 	var levels string

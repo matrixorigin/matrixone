@@ -3079,6 +3079,25 @@ func TestDirectTableGrantEquivalentRevokeLevels(t *testing.T) {
 	}
 }
 
+func TestRevokeAllRelationScope(t *testing.T) {
+	role := &verifiedRole{typ: roleType, id: 7}
+	for _, tc := range []struct {
+		obj             objectType
+		level           privilegeLevelType
+		objects, levels string
+	}{
+		{objectTypeTable, privilegeLevelDatabaseTable, `"table","view"`, `"d.t","t"`},
+		{objectTypeView, privilegeLevelTable, `"table","view"`, `"t","d.t"`},
+		{objectTypeTable, privilegeLevelDatabaseStar, `"table"`, `"d.*","*"`},
+		{objectTypeView, privilegeLevelStar, `"view"`, `"*","d.*"`},
+		{objectTypeTable, privilegeLevelStarStar, `"table"`, `"*.*"`},
+	} {
+		sql := getSqlForDeleteRolePrivs(role, tc.obj, 91, PrivilegeTypeTableAll, tc.level)
+		want := fmt.Sprintf(`delete from mo_catalog.mo_role_privs where role_id = 7 and obj_type in (%s) and obj_id = 91 and privilege_level in (%s);`, tc.objects, tc.levels)
+		require.Equal(t, want, strings.Join(strings.Fields(sql), " "))
+	}
+}
+
 func TestRefreshStatementRoleIdentity(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
