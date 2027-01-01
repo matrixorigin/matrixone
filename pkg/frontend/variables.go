@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	bits2 "math/bits"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1248,7 +1249,27 @@ func hintVariable(scope Scope, typ SystemVariableType, value any) SystemVariable
 
 var gSysVarsDefs = systemVariableDefinitions()
 
+// mysqlCompileTarget uses MySQL spellings for the binary's build target.
+// Keep the Go target names when there is no known equivalent.
+func mysqlCompileTarget(goos, goarch string) (machine, system string) {
+	machine, system = goarch, goos
+	if goarch == "amd64" {
+		machine = "x86_64"
+	}
+	switch goos {
+	case "linux":
+		system = "Linux"
+		if goarch == "arm64" {
+			machine = "aarch64"
+		}
+	case "darwin":
+		system = "Darwin"
+	}
+	return machine, system
+}
+
 func systemVariableDefinitions() map[string]SystemVariable {
+	machine, system := mysqlCompileTarget(runtime.GOOS, runtime.GOARCH)
 	// Both SQL names share a domain and default. canonicalSystemVariableName
 	// resolves them to the same stored value.
 	lockWait := hintVariable(ScopeBoth, intRange(1, 31536000), defaultLockWaitTimeoutSeconds)
@@ -1648,8 +1669,8 @@ func systemVariableDefinitions() map[string]SystemVariable {
 		"unique_checks":                        dynamicVariable(ScopeBoth, SystemVariableBoolType{}, int64(1)),
 		"updatable_views_with_limit":           dynamicVariable(ScopeBoth, SystemVariableBoolType{}, int64(1)),
 		"use_secondary_engine":                 readOnlyVariable(ScopeGlobal, enumValues("OFF", "ON", "FORCED"), "ON"),
-		"version_compile_machine":              readOnlyVariable(ScopeGlobal, SystemVariableStringType{}, ""),
-		"version_compile_os":                   readOnlyVariable(ScopeGlobal, SystemVariableStringType{}, ""),
+		"version_compile_machine":              readOnlyVariable(ScopeGlobal, SystemVariableStringType{}, machine),
+		"version_compile_os":                   readOnlyVariable(ScopeGlobal, SystemVariableStringType{}, system),
 		"version_compile_zlib":                 readOnlyVariable(ScopeGlobal, SystemVariableStringType{}, ""),
 		"window_partition_algorithm":           dynamicVariable(ScopeSession, enumValues("COST", "SORT", "HASH"), "SORT"),
 		"rollup_algorithm":                     dynamicVariable(ScopeSession, enumValues("COST", "SORT", "HASH"), "COST"),

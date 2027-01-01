@@ -589,6 +589,9 @@ func TestWatermarkUpdater_EvictTaskLocalStateForOwnerPreservesReplacement(t *tes
 	key := WatermarkKey{AccountId: 1, TaskId: "claim-loss-task", DBName: "db", TableName: "tbl"}
 	oldFence := NewOwnerFenceForGeneration(time.UnixMicro(10), func(context.Context) error { return nil })
 	newFence := NewOwnerFenceForGeneration(time.UnixMicro(20), func(context.Context) error { return nil })
+	replacementKey := key
+	replacementKey.TableName = "other"
+	const sourceTableID uint64 = 7
 	oldTS := types.BuildTS(10, 1)
 	newTS := types.BuildTS(20, 1)
 
@@ -596,11 +599,17 @@ func TestWatermarkUpdater_EvictTaskLocalStateForOwnerPreservesReplacement(t *tes
 	// A stale buffered write must be evicted, while B's newer committed
 	// checkpoint and active owner remain available to a fresh reader.
 	updater.cacheUncommitted[key] = oldTS
-	updater.cacheUncommittedGeneration[key] = oldFence.GenerationToken()
+	updater.cacheUncommittedGeneration[key] = sourceTableID
 	updater.cacheUncommittedFence[key] = oldFence
 	updater.cacheCommitted[key] = newTS
-	updater.cacheCommittedGeneration[key] = newFence.GenerationToken()
+	updater.cacheCommittedGeneration[key] = sourceTableID
 	updater.activeWatermarkFence[key] = newFence
+	// A replacement reader can buffer a confirmed commit while the old
+	// owner drains its queue. Both readers may have the same source table ID.
+	updater.activeWatermarkFence[replacementKey] = newFence
+	updater.cacheUncommitted[replacementKey] = newTS
+	updater.cacheUncommittedGeneration[replacementKey] = sourceTableID
+	updater.cacheUncommittedFence[replacementKey] = newFence
 	updater.Unlock()
 
 	require.NoError(t, updater.EvictTaskLocalStateForOwner(
@@ -610,12 +619,14 @@ func TestWatermarkUpdater_EvictTaskLocalStateForOwnerPreservesReplacement(t *tes
 	_, staleBuffered := updater.cacheUncommitted[key]
 	checkpoint, checkpointPresent := updater.cacheCommitted[key]
 	checkpointGeneration := updater.cacheCommittedGeneration[key]
+	replacementTS := updater.cacheUncommitted[replacementKey]
 	activeFence := updater.activeWatermarkFence[key]
 	updater.RUnlock()
 	require.False(t, staleBuffered)
 	require.True(t, checkpointPresent)
 	require.Equal(t, newTS, checkpoint)
-	require.Equal(t, newFence.GenerationToken(), checkpointGeneration)
+	require.Equal(t, sourceTableID, checkpointGeneration)
+	require.Equal(t, newTS, replacementTS)
 	require.Same(t, newFence, activeFence)
 }
 
@@ -1050,6 +1061,70 @@ func TestWatermarkUpdater_ForceFlushRetryIntegration(t *testing.T) {
 	require.False(t, exists)
 	_, opened := updater.commitCircuitOpen[key]
 	require.False(t, opened)
+}
+
+func TestReaderCleanupPreservesCheckpointForPauseRetry(t *testing.T) {
+	for _, cancelReader := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled=%t", cancelReader), func(t *testing.T) {
+			ctx := t.Context()
+			store := &retryableMockExecutor{}
+			updater := NewCDCWatermarkUpdater(t.Name(), store, WithCronJobInterval(time.Hour))
+			require.NoError(t, updater.Start(ctx))
+			defer updater.Stop()
+			key := WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "ev"}
+			from, to := types.BuildTS(100, 1), types.BuildTS(200, 1)
+			require.NoError(t, updater.UpdateWatermarkOnly(ctx, &key, &from))
+			require.NoError(t, updater.ForceFlush(ctx))
+			require.NoError(t, updater.UpdateWatermarkOnly(ctx, &key, &to))
+			readerCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if cancelReader {
+				cancel()
+			} else {
+				store.mu.Lock()
+				store.failRemaining = 1
+				store.mu.Unlock()
+			}
+			require.Error(t, updater.RemoveCachedWM(readerCtx, &key, WatermarkCleanupAll))
+			// Discovery can inspect the old checkpoint without admitting a reader.
+			_, err := updater.GetOrAddCommitted(ctx, &key, &from)
+			require.NoError(t, err)
+			owner := NewOwnerFenceForGeneration(time.UnixMicro(42), func(context.Context) error { return nil })
+			_, _, err = updater.ClaimWatermarkOwner(ctx, &key, owner)
+			require.ErrorIs(t, err, ErrWatermarkRetiring)
+			require.NoError(t, updater.ForceFlush(ctx))
+			_, err = updater.GetFromCache(ctx, &key)
+			require.ErrorIs(t, err, ErrNoWatermarkFound)
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			require.Contains(t, store.lastSQL, to.ToString())
+		})
+	}
+}
+
+func TestFlushPausedTaskChecksSkippedTable(t *testing.T) {
+	ctx := t.Context()
+	updater := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{}, WithCronJobInterval(time.Hour))
+	require.NoError(t, updater.Start(ctx))
+	defer updater.Stop()
+	paused := WatermarkKey{AccountId: 1, TaskId: "paused", DBName: "db", TableName: "ev"}
+	other := WatermarkKey{AccountId: 1, TaskId: "running", DBName: "db", TableName: "ev"}
+	ts := types.BuildTS(200, 1)
+	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &paused, &ts))
+	updater.Lock()
+	updater.commitCircuitOpen[paused] = time.Now()
+	updater.Unlock()
+	// The shared SQL batch succeeds for the running table on both calls.
+	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &other, &ts))
+	require.NoError(t, updater.FlushPausedTask(ctx, other.TaskId))
+	// Only the unrelated task has work on this flush, and its circuit is open.
+	require.NoError(t, updater.FlushPausedTask(ctx, other.TaskId))
+	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &other, &ts))
+	require.Error(t, updater.FlushPausedTask(ctx, paused.TaskId))
+	updater.Lock()
+	delete(updater.commitCircuitOpen, paused)
+	updater.Unlock()
+	require.NoError(t, updater.FlushPausedTask(ctx, paused.TaskId))
 }
 
 func TestWatermarkUpdater_ForceFlushCircuitBreakerIntegration(t *testing.T) {
@@ -1646,26 +1721,17 @@ func TestCDCWatermarkUpdater_cronRun(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Add one uncommitted watermark and synchronously exercise the successful
-	// move-to-committing path.
+	// The timer queues a flush. A scheduler that only acknowledges the job
+	// must leave progress pending for the persistence worker.
 	err := u.UpdateWatermarkOnly(ctx, new(WatermarkKey), new(types.TS))
 	assert.NoError(t, err)
 	u.cronRun(ctx)
-
 	u.RLock()
-	committingCount := len(u.cacheCommitting)
-	uncommittedCount := len(u.cacheUncommitted)
+	assert.Empty(t, u.cacheCommitting)
+	assert.Len(t, u.cacheUncommitted, 1)
 	u.RUnlock()
-	assert.Equal(t, 1, committingCount)
-	assert.Equal(t, 0, uncommittedCount)
 	assert.Equal(t, uint64(1), passTimes.Load())
 	assert.Equal(t, uint64(0), executeErrTimes.Load())
-
-	// Clear the committing cache and exercise the error completion path. The
-	// direct cronRun calls make this phase change race-free.
-	u.Lock()
-	u.cacheCommitting = make(map[WatermarkKey]types.TS)
-	u.Unlock()
 
 	phase = 1
 	err = u.UpdateWatermarkOnly(ctx, new(WatermarkKey), new(types.TS))

@@ -267,6 +267,9 @@ type CDCTaskExecutor struct {
 	cnEngine    engine.Engine
 	fileService fileservice.FileService
 
+	// claimFenceRun is the daemon LastRun that created claimFence.
+	claimFenceRun time.Time
+
 	spec *task.CreateCdcDetails
 
 	mp         *mpool.MPool
@@ -799,6 +802,10 @@ func (exec *CDCTaskExecutor) prepareGenerationAdmission(
 		return state, moerr.NewInternalError(ctx, "generation-aware CDC has no owner fence")
 	}
 	watermark, generation, err := exec.watermarkUpdater.ClaimWatermarkOwner(ctx, key, fence)
+	if errors.Is(err, cdc.ErrWatermarkRetiring) {
+		state.deferred = true
+		return state, nil
+	}
 	if err != nil {
 		return state, err
 	}
@@ -1014,28 +1021,57 @@ func (exec *CDCTaskExecutor) sourceTableDefAt(
 // fences after taskservice has durably installed a Resume/Restart generation.
 func (exec *CDCTaskExecutor) UpdateDaemonTaskClaim(claim task.DaemonTask) {
 	exec.claimMu.Lock()
+	defer exec.claimMu.Unlock()
 	if exec.claimTask != nil &&
 		exec.claimTask.ID == claim.ID &&
 		exec.claimTask.TaskRunner == claim.TaskRunner &&
-		exec.claimTask.LastRun.Equal(claim.LastRun) {
+		(exec.claimTask.LastRun.Equal(claim.LastRun) || exec.adoptsRunningResumeClaimLocked(claim)) {
 		// Status is an authority phase within one immutable generation. Keep the
 		// same fence pointer (existing pipelines own it), but advance the snapshot
 		// used by future durable checks, notably RestartRequested -> Running.
 		claimCopy := claim
 		exec.claimTask = &claimCopy
-		exec.claimMu.Unlock()
 		return
 	}
+	exec.installDaemonClaimFenceLocked(claim)
+}
+
+// adoptsRunningResumeClaimLocked reports whether a new ResumeRequested
+// generation from this runner continues the pipelines that are already
+// running. Resume of a Running executor only clears table errors and starts
+// no replacement readers, so retiring their fence would discard checkpoints
+// for sink transactions they have already committed. A later PAUSE then
+// reaches Paused with the older watermark and RESUME replays visible rows.
+func (exec *CDCTaskExecutor) adoptsRunningResumeClaimLocked(claim task.DaemonTask) bool {
+	return claim.TaskStatus == task.TaskStatus_ResumeRequested &&
+		exec.claimFence != nil &&
+		exec.stateMachine != nil &&
+		exec.stateMachine.State() == StateRunning
+}
+
+// renewDaemonClaimFenceForReplacement gives replacement readers a fence for
+// the current durable generation when a Running executor adopted a resume
+// claim and then failed or paused before Resume started a new generation.
+func (exec *CDCTaskExecutor) renewDaemonClaimFenceForReplacement() {
+	exec.claimMu.Lock()
+	defer exec.claimMu.Unlock()
+	if exec.claimTask != nil && exec.claimFence != nil &&
+		!exec.claimFenceRun.Equal(exec.claimTask.LastRun) {
+		exec.installDaemonClaimFenceLocked(*exec.claimTask)
+	}
+}
+
+func (exec *CDCTaskExecutor) installDaemonClaimFenceLocked(claim task.DaemonTask) {
 	claimCopy := claim
 	service := exec.taskService
 	var fence *cdc.OwnerFence
 	if service != nil {
-		fence = cdc.NewOwnerFenceForGeneration(claimCopy.LastRun, func(ctx context.Context) error {
+		fence = cdc.NewDrainingOwnerFence(claimCopy.LastRun, func(ctx context.Context, checkpoint bool) error {
 			// Resume/Restart on this CN publishes a new immutable fence before
 			// starting replacement work. Reject a delayed old pipeline locally.
 			// taskservice canonicalizes and monotonically advances the persisted
-			// microsecond last_run token, so status-only publication is the only
-			// path that intentionally retains this fence pointer.
+			// microsecond last_run token. Only status-only publication and an
+			// in-place resume of running pipelines retain this fence pointer.
 			exec.claimMu.RLock()
 			currentFence := exec.claimFence
 			currentClaim := exec.claimTask
@@ -1049,12 +1085,30 @@ func (exec *CDCTaskExecutor) UpdateDaemonTaskClaim(claim task.DaemonTask) {
 			}
 			fenceCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			return service.ValidateDaemonTask(fenceCtx, validationClaim)
+			err := service.ValidateDaemonTask(fenceCtx, validationClaim)
+			if !checkpoint || !moerr.IsMoErrCode(err, moerr.ErrInvalidTask) {
+				return err
+			}
+			// A running claim can receive RESUME followed immediately by PAUSE.
+			// In either phase it may finish checkpointing completed work until
+			// the runner installs a replacement generation.
+			rows, queryErr := service.QueryDaemonTask(fenceCtx,
+				taskservice.WithTaskIDCond(taskservice.EQ, validationClaim.ID),
+				taskservice.WithTaskRunnerCond(taskservice.EQ, validationClaim.TaskRunner),
+				taskservice.WithLastRun(validationClaim.LastRun),
+				taskservice.WithTaskStatusCond(task.TaskStatus_PauseRequested, task.TaskStatus_ResumeRequested))
+			if queryErr != nil {
+				return queryErr
+			}
+			if len(rows) == 1 {
+				return nil
+			}
+			return err
 		})
 	}
 	exec.claimTask = &claimCopy
 	exec.claimFence = fence
-	exec.claimMu.Unlock()
+	exec.claimFenceRun = claimCopy.LastRun
 }
 
 func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
@@ -1381,6 +1435,7 @@ func (exec *CDCTaskExecutor) Resume() error {
 	if !exec.previousReaderGenerationStoppedLocked(stateBeforeResume) {
 		return moerr.NewInternalErrorNoCtx("cannot resume: previous CDC reader generation is still stopping")
 	}
+	exec.renewDaemonClaimFenceForReplacement()
 	// Paused and table-error Failed executions both resume from their recorded
 	// watermarks. Other failure recovery remains the explicit RESTART command.
 	if err := exec.stateMachine.Transition(TransitionResume); err != nil {
@@ -1820,11 +1875,8 @@ func (exec *CDCTaskExecutor) Pause() error {
 	}
 	exec.callbackMu.Unlock()
 
-	// FIX: Mark task as paused ASAP to maximize blocking window
-	// This prevents watermark updates from commits that start after pause signal
-	// Trade-off: May block legitimate commits during stopAllReaders (causing data duplication)
-	// but prevents data loss which is more severe
-	// CDC design: duplication is acceptable (handled by downstream), loss is not
+	// Fence ordinary progress before stopping readers. Only a confirmed sink
+	// COMMIT may still publish its completed range while readers drain.
 	if exec.watermarkUpdater != nil {
 		exec.watermarkUpdater.MarkTaskPaused(exec.spec.TaskId)
 	}
@@ -1856,10 +1908,6 @@ func (exec *CDCTaskExecutor) Pause() error {
 			}
 			return moerr.NewInternalErrorNoCtx("pause timed out waiting for readers to stop")
 		}
-
-		// Note: task was marked as paused earlier (before ClosePause) to maximize blocking window
-		// This may cause some watermark updates during stopAllReaders to be blocked,
-		// leading to minor data duplication on resume, but prevents data loss
 	}
 
 	// FIX: Force flush watermarks with timeout
@@ -1873,7 +1921,7 @@ func (exec *CDCTaskExecutor) Pause() error {
 		)
 		defer cancel()
 
-		if err := exec.watermarkUpdater.ForceFlush(flushCtx); err != nil {
+		if err := exec.watermarkUpdater.FlushPausedTask(flushCtx, exec.spec.TaskId); err != nil {
 			logutil.Error(
 				"cdc.frontend.task.pause_force_flush_failed",
 				zap.String("task-id", exec.spec.TaskId),

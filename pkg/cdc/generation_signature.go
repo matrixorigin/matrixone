@@ -642,7 +642,8 @@ func CDCColumnTypedDigestFromColDef(col *plan.ColDef, ordinal int32) (uint64, bo
 	return h.h.Sum64(), true
 }
 
-// classifyShowColumnsOrdinary proves ordinary for a GENERATION-FREE source
+// verifyShowColumns checks physical BOOL and TINYINT types. A non-nil
+// contract also requests ordinary generation proof for a generation-free source
 // mapping through the guarded SHOW metadata on the caller's already-held
 // verify transaction. SHOW COLUMNS is object-privileged (#30304) - the sink
 // role holds INSERT on the permitted target - and builds exactly what
@@ -660,7 +661,7 @@ func CDCColumnTypedDigestFromColDef(col *plan.ColDef, ordinal int32) (uint64, bo
 // ordinary, and nothing is ever inferred from an error - there is no
 // error-keyed fallback. A proven ordinary layout derives zero per-DML
 // generation reads.
-func classifyShowColumnsOrdinary(
+func verifyShowColumns(
 	ctx context.Context,
 	queryer interface {
 		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -668,34 +669,39 @@ func classifyShowColumnsOrdinary(
 	info *DbTableInfo,
 	visible []*plan.ColDef,
 	contract *CDCTargetGenerationContract,
-) (*CDCTargetGenerationContract, error) {
+) error {
 	rows, err := queryer.QueryContext(ctx, fmt.Sprintf(
 		"SHOW FULL COLUMNS FROM %s.%s",
 		quoteSQLIdentifier(info.SinkDbName), quoteSQLIdentifier(info.SinkTblName)))
 	if err != nil {
-		return nil, retryableCDCTargetMetadataError(err)
+		return retryableCDCTargetMetadataError(err)
 	}
 	defer rows.Close()
 	headers, err := rows.Columns()
 	if err != nil {
-		return nil, moerr.NewInternalErrorf(ctx,
+		return moerr.NewInternalErrorf(ctx,
 			"CDC target %s.%s SHOW metadata headers cannot be read: %v; explicit recovery is required",
 			info.SinkDbName, info.SinkTblName, err)
 	}
-	fieldIdx, extraIdx := -1, -1
+	fieldIdx, extraIdx, typeIdx := -1, -1, -1
 	fieldSeen, extraSeen := false, false
 	for i, h := range headers {
 		switch h {
+		case "Type":
+			if typeIdx >= 0 {
+				return moerr.NewInternalErrorf(ctx, "CDC target %s.%s SHOW metadata repeats the Type header", info.SinkDbName, info.SinkTblName)
+			}
+			typeIdx = i
 		case "Field":
 			if fieldSeen {
-				return nil, moerr.NewInternalErrorf(ctx,
+				return moerr.NewInternalErrorf(ctx,
 					"CDC target %s.%s SHOW metadata repeats the Field header (%v); explicit recovery is required",
 					info.SinkDbName, info.SinkTblName, headers)
 			}
 			fieldSeen, fieldIdx = true, i
 		case "Extra":
 			if extraSeen {
-				return nil, moerr.NewInternalErrorf(ctx,
+				return moerr.NewInternalErrorf(ctx,
 					"CDC target %s.%s SHOW metadata repeats the Extra header (%v); explicit recovery is required",
 					info.SinkDbName, info.SinkTblName, headers)
 			}
@@ -703,7 +709,7 @@ func classifyShowColumnsOrdinary(
 		}
 	}
 	if fieldIdx < 0 || extraIdx < 0 {
-		return nil, moerr.NewInternalErrorf(ctx,
+		return moerr.NewInternalErrorf(ctx,
 			"CDC target %s.%s SHOW metadata header variant is unsupported: %v; explicit recovery is required",
 			info.SinkDbName, info.SinkTblName, headers)
 	}
@@ -715,16 +721,16 @@ func classifyShowColumnsOrdinary(
 	ordinal := 0
 	for rows.Next() {
 		if err = rows.Scan(dest...); err != nil {
-			return nil, moerr.NewInternalErrorf(ctx,
+			return moerr.NewInternalErrorf(ctx,
 				"CDC target %s.%s SHOW metadata cannot be scanned: %v", info.SinkDbName, info.SinkTblName, err)
 		}
 		if ordinal >= len(visible) {
-			return nil, moerr.NewInternalErrorf(ctx,
+			return moerr.NewInternalErrorf(ctx,
 				"CDC target %s.%s SHOW metadata reports an unexpected column layout at position %d",
 				info.SinkDbName, info.SinkTblName, ordinal+1)
 		}
 		if !scan[fieldIdx].Valid {
-			return nil, moerr.NewInternalErrorf(ctx,
+			return moerr.NewInternalErrorf(ctx,
 				"CDC target %s.%s SHOW metadata reports an invalid column field at position %d; explicit recovery is required",
 				info.SinkDbName, info.SinkTblName, ordinal+1)
 		}
@@ -736,12 +742,22 @@ func classifyShowColumnsOrdinary(
 		// with the original OriginName). No case-insensitive or artificial
 		// mapping exists here: a case drift is a conflicting identity.
 		if name != visible[ordinal].GetOriginCaseName() {
-			return nil, moerr.NewInternalErrorf(ctx,
+			return moerr.NewInternalErrorf(ctx,
 				"CDC target %s.%s SHOW metadata reports conflicting column identity %q at position %d",
 				info.SinkDbName, info.SinkTblName, name, ordinal+1)
 		}
+		source := visible[ordinal].Typ
+		if types.T(source.Id) == types.T_bool || types.T(source.Id) == types.T_int8 {
+			if typeIdx < 0 || !scan[typeIdx].Valid || !cdcTargetColumnTypeMatches(source, scan[typeIdx].String, CDCSinkType_MO, sql.NullInt64{}) {
+				return moerr.NewInternalErrorf(ctx, "CDC target %s.%s column %d differs from source physical type", info.SinkDbName, info.SinkTblName, ordinal+1)
+			}
+		}
+		if contract == nil {
+			ordinal++
+			continue
+		}
 		if !scan[extraIdx].Valid {
-			return nil, moerr.NewInternalErrorf(ctx,
+			return moerr.NewInternalErrorf(ctx,
 				"CDC target %s.%s column %s has an unknown SHOW generation state: explicit recovery is required",
 				info.SinkDbName, info.SinkTblName, name)
 		}
@@ -751,14 +767,14 @@ func classifyShowColumnsOrdinary(
 			// The verified native ordinary states: build_show renders
 			// exactly these and can never mask generated state.
 		case "STORED GENERATED", "VIRTUAL GENERATED":
-			return nil, moerr.NewNotSupportedf(ctx,
+			return moerr.NewNotSupportedf(ctx,
 				"CDC target %s.%s column %s is generated while the source column is not: pre-create an ordinary writable column instead",
 				info.SinkDbName, info.SinkTblName, name)
 		default:
 			// An unrecognized or malformed Extra state - including any
 			// case variant of a generated lexeme - is never admitted as
 			// ordinary; it fails closed without speculation.
-			return nil, moerr.NewInternalErrorf(ctx,
+			return moerr.NewInternalErrorf(ctx,
 				"CDC target %s.%s column %s reports an unsupported SHOW state %q; explicit recovery is required",
 				info.SinkDbName, info.SinkTblName, name, extra)
 		}
@@ -768,16 +784,15 @@ func classifyShowColumnsOrdinary(
 		ordinal++
 	}
 	if err := rows.Err(); err != nil {
-		return nil, &targetGenerationError{
+		return &targetGenerationError{
 			msg:   fmt.Sprintf("CDC target %s.%s SHOW metadata cannot be read", info.SinkDbName, info.SinkTblName),
 			cause: err,
 		}
 	}
 	if ordinal != len(visible) {
-		return nil, moerr.NewInternalErrorf(ctx,
+		return moerr.NewInternalErrorf(ctx,
 			"CDC target %s.%s SHOW metadata is incomplete: %d of %d visible columns reported; explicit recovery is required",
 			info.SinkDbName, info.SinkTblName, ordinal, len(visible))
 	}
-	contract.ProjectionSensitive = false
-	return contract, nil
+	return nil
 }
