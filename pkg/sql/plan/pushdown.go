@@ -626,10 +626,18 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		case plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE:
 			if len(node.OnList) > 0 {
 				var newOnList []*plan.Expr
+				hasOtherJoinCond := false
+				for _, cond := range node.OnList {
+					if getJoinSideForPushdown(cond, leftTags, rightTags, markTag) != JoinSideRight {
+						hasOtherJoinCond = true
+						break
+					}
+				}
 
 				for _, cond := range node.OnList {
 					joinSide := getJoinSideForPushdown(cond, leftTags, rightTags, markTag)
-					if joinSide == JoinSideRight && !evaluationCountMatters(cond) {
+					if joinSide == JoinSideRight && !evaluationCountMatters(cond) &&
+						(!hasOtherJoinCond || existsLocalFilterSafe(cond)) {
 						rightPushdown = append(rightPushdown, cond)
 					} else {
 						newOnList = append(newOnList, cond)
