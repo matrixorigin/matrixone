@@ -98,5 +98,19 @@ The labels on CN server need to be set through mo_ctl in local env or yaml file 
 Common labels also is supported by mysql client:
 
 mysql -h127.0.0.1 -udump?k1:v1,k2:v2 -P6009 -p111
+
+3. Compute groups
+
+A CN can have a compute group in its config file. It is not a label.
+
+[cn]
+compute-group = "analytics"
+compute-group-account = "acc1"
+
+The account is optional. Without it, all accounts can use the group. A client
+names the group in the user name or in the connection attributes:
+
+mysql -h127.0.0.1 -u'acc1:root?compute_group=analytics' -P6009 -p111
+jdbc:mysql://localhost:6009/db123?connectionAttributes=compute_group:analytics
 */
 package proxy

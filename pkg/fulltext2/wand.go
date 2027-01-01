@@ -16,6 +16,8 @@ package fulltext2
 
 import (
 	"math"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
 // WAND (Weak-AND, Broder et al. 2003) disjunctive top-k for a pure OR of single
@@ -50,6 +52,7 @@ type termSource struct {
 	df        int
 	maxTf     uint8
 	minDocLen int32
+	docLimit  int64 // segment document count for block ordinal bounds checking
 }
 
 func (s *Segment) sourceOf(tp *termPostings) termSource {
@@ -70,7 +73,14 @@ func (s *Segment) lookupSource(term string) (termSource, bool) {
 	if !ok || dir.df == 0 {
 		return termSource{}, false
 	}
-	return termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, true
+	return termSource{
+		trace:     s.trace,
+		dir:       dir,
+		df:        dir.df,
+		maxTf:     dir.maxTf,
+		minDocLen: dir.minDocLen,
+		docLimit:  int64(s.numDocs()),
+	}, true
 }
 
 // lookupRanking resolves a term for a ranking cursor. A loaded term of at most
@@ -96,37 +106,106 @@ func (s *Segment) lookupRanking(term string) (termSource, *wandBuf, bool) {
 			putWandBuf(buf)
 			return termSource{}, nil, false
 		}
-		return s.sourceOf(&buf.table), buf, true
+		src := s.sourceOf(&buf.table)
+		src.docLimit = int64(s.numDocs())
+		return src, buf, true
 	}
 	dir, ok := s.validatedPhraseDirectoryAt(off)
 	if !ok {
 		return termSource{}, nil, false
 	}
-	return termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, nil, true
+	return termSource{
+		trace:     s.trace,
+		dir:       dir,
+		df:        dir.df,
+		maxTf:     dir.maxTf,
+		minDocLen: dir.minDocLen,
+		docLimit:  int64(s.numDocs()),
+	}, nil, true
 }
 
-// eachBlock decodes the term's doc IDs and capped tfs one block at a time into
-// docs and tfs (cap BlockSize) until fn returns false.
-func (src termSource) eachBlock(docs []int64, tfs []uint8, fn func(docs []int64, tfs []uint8) bool) {
+// eachBlockChecked decodes the term's doc IDs and capped tfs one block at a time,
+// returning an error if any block is truncated or yields an out-of-range ordinal.
+func (src termSource) eachBlockChecked(docs []int64, tfs []uint8, fn func(docs []int64, tfs []uint8) bool) error {
 	if src.tp != nil {
 		for b := range src.tp.nblk() {
+			want := src.tp.blockLen(b)
 			n := src.tp.fillBlock(b, docs, tfs)
+			if n != want {
+				return moerr.NewInternalErrorNoCtxf("fulltext2: truncated posting block %d (decoded %d/%d docs)", b, n, want)
+			}
+			if src.docLimit > 0 && n > 0 && (docs[0] < 0 || docs[n-1] >= src.docLimit) {
+				return moerr.NewInternalErrorNoCtxf("fulltext2: posting block %d ordinal out of range [0,%d)", b, src.docLimit)
+			}
 			src.trace.visit(n, 0)
 			if !fn(docs[:n], tfs[:n]) {
-				return
+				return nil
 			}
 		}
-		return
+		return nil
 	}
 	r := src.dir
 	for b := range r.blockCount {
-		block, _ := r.next()
-		n := fillBlockData(block.docs, block.prevDoc, min(BlockSize, src.df-b*BlockSize), docs, tfs)
+		block, ok := r.next()
+		if !ok {
+			return moerr.NewInternalErrorNoCtxf("fulltext2: truncated posting directory at block %d", b)
+		}
+		want := min(BlockSize, src.df-b*BlockSize)
+		n := fillBlockData(block.docs, block.prevDoc, want, docs, tfs)
+		if n != want {
+			return moerr.NewInternalErrorNoCtxf("fulltext2: truncated posting block %d (decoded %d/%d docs)", b, n, want)
+		}
+		if src.docLimit > 0 && n > 0 && (docs[0] < 0 || docs[n-1] >= src.docLimit) {
+			return moerr.NewInternalErrorNoCtxf("fulltext2: posting block %d ordinal out of range [0,%d)", b, src.docLimit)
+		}
 		src.trace.visit(n, 0)
 		if !fn(docs[:n], tfs[:n]) {
-			return
+			return nil
 		}
 	}
+	return nil
+}
+
+// eachBlockDocsChecked decodes the term's doc IDs one block at a time,
+// returning an error if any block is truncated or yields an out-of-range ordinal.
+func (src termSource) eachBlockDocsChecked(buf []int64, fn func(docs []int64) bool) error {
+	if src.tp != nil {
+		for b := range src.tp.nblk() {
+			want := src.tp.blockLen(b)
+			n := src.tp.fillBlockDocs(b, buf)
+			if n != want {
+				return moerr.NewInternalErrorNoCtxf("fulltext2: truncated posting block %d (decoded %d/%d docs)", b, n, want)
+			}
+			if src.docLimit > 0 && n > 0 && (buf[0] < 0 || buf[n-1] >= src.docLimit) {
+				return moerr.NewInternalErrorNoCtxf("fulltext2: posting block %d ordinal out of range [0,%d)", b, src.docLimit)
+			}
+			src.trace.visit(n, 0)
+			if !fn(buf[:n]) {
+				return nil
+			}
+		}
+		return nil
+	}
+	r := src.dir
+	for b := range r.blockCount {
+		block, ok := r.next()
+		if !ok {
+			return moerr.NewInternalErrorNoCtxf("fulltext2: truncated posting directory at block %d", b)
+		}
+		want := min(BlockSize, src.df-b*BlockSize)
+		n := decodeBlockDocs(block.docs, block.prevDoc, buf[:want])
+		if n != want {
+			return moerr.NewInternalErrorNoCtxf("fulltext2: truncated posting block %d (decoded %d/%d docs)", b, n, want)
+		}
+		if src.docLimit > 0 && n > 0 && (buf[0] < 0 || buf[n-1] >= src.docLimit) {
+			return moerr.NewInternalErrorNoCtxf("fulltext2: posting block %d ordinal out of range [0,%d)", b, src.docLimit)
+		}
+		src.trace.visit(n, 0)
+		if !fn(buf[:n]) {
+			return nil
+		}
+	}
+	return nil
 }
 
 // eachBlockDocs decodes the term's doc IDs one block at a time into buf (cap
@@ -180,6 +259,8 @@ type wandIter struct {
 	metaIdx   int                 // block index of metaBlk (-1 = none)
 	decBlk    termDirectoryBlock
 	metaBlk   termDirectoryBlock
+	// sticky decode error: set on partial/corrupt block decode and checked at search boundaries
+	err error
 }
 
 // newWandIterBuf creates one block-decoding posting cursor over src with the buffer
@@ -245,9 +326,18 @@ func (it *wandIter) nblk() int {
 	return it.src.dir.blockCount
 }
 
+func (it *wandIter) setCorrupt(err error) {
+	if it.err == nil {
+		it.err = err
+	}
+	it.idx = it.df
+	it.cur = math.MaxInt64
+}
+
 // fill decodes block b into bDocs/bTfs. The cursor only moves forward, so the
 // directory reader of a loaded term only moves forward too.
 func (it *wandIter) fill(b int) {
+	expected := min(BlockSize, it.df-b*BlockSize)
 	if it.tp != nil {
 		it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
 		it.curBlk = b
@@ -255,6 +345,13 @@ func (it *wandIter) fill(b int) {
 		it.fillDir(b)
 	}
 	it.src.trace.visit(it.blen, 0)
+	if it.blen != expected {
+		it.setCorrupt(moerr.NewInternalErrorNoCtxf("fulltext2: truncated posting block %d (decoded %d/%d docs)", b, it.blen, expected))
+		return
+	}
+	if it.src.docLimit > 0 && it.blen > 0 && (it.bDocs[0] < 0 || it.bDocs[it.blen-1] >= it.src.docLimit) {
+		it.setCorrupt(moerr.NewInternalErrorNoCtxf("fulltext2: posting block %d ordinal out of range [0,%d)", b, it.src.docLimit))
+	}
 }
 
 // fillDir is fill for a directory cursor.
@@ -304,23 +401,45 @@ func (it *wandIter) doc() int64 { return it.cur }
 
 // refresh recomputes cur after idx changes (construction/advance/skipTo).
 func (it *wandIter) refresh() {
-	if it.atEnd() {
+	if it.err != nil || it.atEnd() {
 		it.cur = math.MaxInt64
 		return
 	}
 	it.ensure()
-	it.cur = it.bDocs[it.idx%BlockSize]
+	if it.err != nil {
+		return
+	}
+	off := it.idx % BlockSize
+	if off >= it.blen {
+		it.setCorrupt(moerr.NewInternalErrorNoCtxf("fulltext2: posting cursor offset %d exceeds decoded block length %d", off, it.blen))
+		return
+	}
+	it.cur = it.bDocs[off]
 }
 
 // tf returns the current posting's capped term frequency.
 func (it *wandIter) tf() uint8 {
+	if it.err != nil {
+		return 0
+	}
 	it.ensure()
-	return it.bTfs[it.idx%BlockSize]
+	if it.err != nil {
+		return 0
+	}
+	off := it.idx % BlockSize
+	if off >= it.blen {
+		it.setCorrupt(moerr.NewInternalErrorNoCtxf("fulltext2: posting tf offset %d exceeds decoded block length %d", off, it.blen))
+		return 0
+	}
+	return it.bTfs[off]
 }
 
 // skipTo advances the cursor to the first doc >= d: locate the block from the block
 // bounds (no decode), then binary-search within that one block.
 func (it *wandIter) skipTo(d int64) {
+	if it.err != nil {
+		return
+	}
 	var b int
 	if it.tp != nil {
 		b = it.tableBlockIndexAt(d)
@@ -337,6 +456,9 @@ func (it *wandIter) skipTo(d int64) {
 	}
 	if b != it.curBlk {
 		it.fill(b)
+		if it.err != nil {
+			return
+		}
 	}
 	// d <= lastDoc(b) = bDocs[blen-1], so the lower bound is within the block
 	// and never moves the cursor backward (d >= current doc). Inline lower-bound
@@ -350,6 +472,10 @@ func (it *wandIter) skipTo(d int64) {
 		} else {
 			hi = mid
 		}
+	}
+	if lo >= it.blen {
+		it.setCorrupt(moerr.NewInternalErrorNoCtxf("fulltext2: posting block %d did not reach target doc %d", b, d))
+		return
 	}
 	it.idx = b*BlockSize + lo
 	it.cur = it.bDocs[lo]
@@ -592,7 +718,7 @@ func (s *Segment) queryCeilingWAND(clauses []clause, algo ScoreAlgo, gs *globalS
 
 // buildWandIters returns one cursor per present term. With w the cursors and the
 // returned slice reuse the worker's storage and stay valid until its next segment.
-func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64, w *segScratch) []*wandIter {
+func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64, w *segScratch) ([]*wandIter, error) {
 	stop := gs.stopFn()
 	var iters []*wandIter
 	if w != nil {
@@ -606,7 +732,7 @@ func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalSta
 			if w != nil {
 				w.ptrs = iters[:0]
 			}
-			return nil
+			return nil, nil
 		}
 		src, buf, ok := s.lookupRanking(c.terms[0])
 		if !ok {
@@ -618,7 +744,7 @@ func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalSta
 			if w != nil {
 				w.ptrs = iters[:0]
 			}
-			return nil
+			return nil, nil
 		}
 		var it *wandIter
 		if w != nil {
@@ -626,6 +752,15 @@ func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalSta
 			initWandIter(it, src, buf)
 		} else {
 			it = newWandIterBuf(src, buf)
+		}
+		if it.err != nil {
+			err := it.err
+			iters = append(iters, it)
+			releaseWandIters(iters)
+			if w != nil {
+				w.ptrs = iters[:0]
+			}
+			return nil, err
 		}
 		it.idf2 = idf2
 		it.weight = c.weight
@@ -635,7 +770,7 @@ func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalSta
 	if w != nil {
 		w.ptrs = iters
 	}
-	return iters
+	return iters, nil
 }
 
 func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) error {
@@ -645,7 +780,10 @@ func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow 
 	}
 	avgDocLen := gs.avgdl(s)
 
-	iters := s.buildWandIters(clauses, algo, gs, avgDocLen, w)
+	iters, err := s.buildWandIters(clauses, algo, gs, avgDocLen, w)
+	if err != nil {
+		return err
+	}
 	defer releaseWandIters(iters) // recycle the per-cursor block buffers
 	if stop != nil && stop() {
 		return errStreamStopped
@@ -752,7 +890,11 @@ func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow 
 			if next <= pivotDoc {
 				next = pivotDoc + 1 // guarantee forward progress
 			}
-			iters[chooseSkip(iters, pivot, next)].skipTo(next)
+			skipIt := iters[chooseSkip(iters, pivot, next)]
+			skipIt.skipTo(next)
+			if skipIt.err != nil {
+				return skipIt.err
+			}
 			continue
 		}
 
@@ -766,7 +908,11 @@ func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow 
 					if it.doc() == pivotDoc {
 						// tf-aware, matching the full-scan evalClause scorer so WAND returns the
 						// identical ranking (fulltext2 keeps real tf; see termMaxImpact).
-						score += it.weight * s.scoreTerm(algo, float64(it.tf()), it.idf2, pivotDoc, avgDocLen)
+						tf := it.tf()
+						if it.err != nil {
+							return it.err
+						}
+						score += it.weight * s.scoreTerm(algo, float64(tf), it.idf2, pivotDoc, avgDocLen)
 					}
 				}
 				// FastMaxHeap.Push fills until full, then admits iff -score < root
@@ -790,11 +936,23 @@ func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow 
 				if it.doc() == pivotDoc {
 					it.idx++
 					it.refresh()
+					if it.err != nil {
+						return it.err
+					}
 				}
 			}
 		} else {
 			// Not aligned: move a lagging cursor (before the pivot) up to pivotDoc.
-			iters[chooseSkip(iters, pivot, pivotDoc)].skipTo(pivotDoc)
+			skipIt := iters[chooseSkip(iters, pivot, pivotDoc)]
+			skipIt.skipTo(pivotDoc)
+			if skipIt.err != nil {
+				return skipIt.err
+			}
+		}
+	}
+	for _, it := range iters {
+		if it.err != nil {
+			return it.err
 		}
 	}
 	if stop != nil && stop() {

@@ -157,10 +157,10 @@ func updateRenameColumnInTableDef(
 				indexAffected = true
 				if prefixMetadataAffected {
 					sqls = append(sqls, fmt.Sprintf(
-						"update `mo_catalog`.`mo_indexes` set algo_params = '%s' where table_id = %d and name = '%s' ; ",
+						"update `mo_catalog`.`mo_indexes` set algo_params = '%s' where table_id = %d and index_table_name = '%s' ; ",
 						sqlquote.EscapeString(indexInfo.IndexAlgoParams),
 						tableDef.TblId,
-						sqlquote.EscapeString(indexInfo.IndexName),
+						sqlquote.EscapeString(indexInfo.IndexTableName),
 					))
 				}
 			}

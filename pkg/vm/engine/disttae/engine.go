@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1141,6 +1142,20 @@ func (e *Engine) ResolveQueryCandidatePool(
 	if !request.FallbackPolicy.Valid() {
 		return engine.ResolvedQueryPool{}, moerr.NewInvalidInput(ctx, "invalid query pool fallback policy")
 	}
+	// A query stays on the CNs with the same compute group as this CN. For a CN
+	// without a group, these are the other CNs without one.
+	group := clusterservice.LocalComputeGroup(e.service)
+	candidates = queryCandidatesInComputeGroup(candidates, group)
+	if !group.IsEmpty() {
+		nodes, err := queryCandidateNodes(ctx, candidates)
+		identity := string(engine.QueryPoolResolutionComputeGroup) + ":" + group.String()
+		return engine.ResolvedQueryPool{
+			Nodes:             nodes,
+			RequestedIdentity: identity,
+			Identity:          identity,
+			Resolution:        engine.QueryPoolResolutionComputeGroup,
+		}, err
+	}
 	if len(request.CNLabel) == 0 {
 		if request.FallbackPolicy == engine.QueryPoolFallbackStrict {
 			identity := request.RequestedPool
@@ -1232,6 +1247,18 @@ func (e *Engine) ResolveQueryCandidatePool(
 		Fallback:          fallback,
 		FallbackReason:    fallbackReason(fallback, routeResolution),
 	}, nil
+}
+
+func queryCandidatesInComputeGroup(
+	candidates engine.QueryCandidates, group clusterservice.ComputeGroup,
+) engine.QueryCandidates {
+	outside := func(c engine.QueryCandidate) bool {
+		return clusterservice.ComputeGroupOf(c.Service) != group
+	}
+	if !slices.ContainsFunc(candidates, outside) {
+		return candidates
+	}
+	return slices.DeleteFunc(slices.Clone(candidates), outside)
 }
 
 func toQueryPoolResolution(resolution route.PoolResolution) engine.QueryPoolResolution {

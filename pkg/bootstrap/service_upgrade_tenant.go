@@ -94,7 +94,19 @@ func (s *service) MaybeUpgradeTenant(
 				// Check the persisted account version, not the serving CN's version.
 				currentCN := s.getFinalVersionHandle().Metadata()
 				if currentCN.Version == version {
-					return nil
+					pending, err := s.offsetUpgradePending(tenantID, txn)
+					if err != nil || !pending {
+						return err
+					}
+					// Wait for a worker that has the account.
+					if _, err = versions.GetTenantCreateVersionForUpdate(tenantID, txn); err != nil {
+						return err
+					}
+					start := time.Now()
+					err = s.getFinalVersionHandle().HandleTenantUpgrade(ctx, tenantID, txn)
+					logTenantUpgradeVersion(txn, tenantID, version, start, err)
+					upgraded = err == nil
+					return err
 				} else if versions.Compare(currentCN.Version, version) < 0 {
 					// tenant create at 1.4.0, current tenant version 1.5.0, it must be cannot work
 					return moerr.NewInvalidInputNoCtxf("tenant version %s is greater than current cn version %s",
@@ -246,6 +258,7 @@ func (s *service) newTenantUpgradePass(ctx context.Context) func() (bool, error)
 		hasUpgradeTenants := false
 		resetCursor := false
 		var selected *tenantUpgradeSelection
+		var online *versions.VersionUpgrade
 		opts := executor.Options{}.
 			WithDatabase(catalog.MO_CATALOG).
 			WithMinCommittedTS(s.now()).
@@ -278,6 +291,11 @@ func (s *service) newTenantUpgradePass(ctx context.Context) func() (bool, error)
 					s.logger.Info("skip upgrade tenant",
 						zap.String("final", v),
 						zap.String("to", upgrade.ToVersion))
+					return nil
+				}
+
+				if s.getVersionHandle(upgrade.ToVersion).Metadata().TenantUpgradeOnline {
+					online = &upgrade
 					return nil
 				}
 
@@ -443,6 +461,9 @@ func (s *service) newTenantUpgradePass(ctx context.Context) func() (bool, error)
 			return false, err
 		}
 		cancel()
+		if online != nil {
+			return s.upgradeTenantsOnline(passCtx, *online)
+		}
 		if selected != nil {
 			if err := s.upgradeV407TenantRange(passCtx, *selected); err != nil {
 				return false, err
@@ -498,15 +519,17 @@ func drainUpgradeTenants(ctx context.Context, fn func() (bool, error)) error {
 	}
 }
 
+// tenantPageSize is the number of accounts for which one transaction adds tasks.
+const tenantPageSize = 1024
+
 func fetchTenantPage(after int32, txn executor.TxnExecutor) ([]int32, error) {
-	const pageSize = 128
-	sql := fmt.Sprintf("select account_id from mo_account where account_id > %d order by account_id limit %d", after, pageSize)
+	sql := fmt.Sprintf("select account_id from mo_account where account_id > %d order by account_id limit %d", after, tenantPageSize)
 	res, err := txn.Exec(sql, executor.StatementOption{})
 	if err != nil {
 		return nil, err
 	}
 	defer res.Close()
-	ids := make([]int32, 0, pageSize)
+	ids := make([]int32, 0, tenantPageSize)
 	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
 		for i := 0; i < rows; i++ {
 			ids = append(ids, vector.GetFixedAtWithTypeCheck[int32](cols[0], i))

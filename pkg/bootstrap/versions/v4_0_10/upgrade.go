@@ -37,6 +37,9 @@ func (*versionHandle) Metadata() versions.Version {
 		UpgradeTenant:           versions.Yes,
 		VersionOffset:           5,
 		RequiredProtocolVersion: defines.MORPCVersion126,
+		// The new objects are mo_hive_catalogs and views of information_schema.
+		// Only statements of the account itself use them.
+		TenantUpgradeOnline: true,
 	}
 }
 

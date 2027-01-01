@@ -150,8 +150,10 @@ type service struct {
 		checkUpgradeTenantDuration time.Duration
 		upgradeTenantTasks         int
 		finalVersionCompleted      atomic.Bool
-		failure                    atomic.Pointer[upgradeFailure]
-		kek                        string
+		// sqlReady is set when only accounts of an online step remain.
+		sqlReady atomic.Bool
+		failure  atomic.Pointer[upgradeFailure]
+		kek      string
 	}
 }
 

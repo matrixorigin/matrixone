@@ -193,6 +193,7 @@ func defaultRPCServerFactory(
 
 	rpc, err := morpc.NewRPCServer(LogtailServiceRPCName, address, codec,
 		morpc.WithServerLogger(logtailServer.logger.RawLogger()),
+		morpc.WithServerSecurity(logtailServer.cfg.Security),
 		morpc.WithServerGoettyOptions(
 			goetty.WithSessionReleaseMsgFunc(func(v interface{}) {
 				msg := v.(morpc.RPCMessage)

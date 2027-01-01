@@ -1326,8 +1326,14 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 		// DECIMAL256 reuses the packed temporal conversion for all modes.
 		// Only explicit temporal casts may clamp an out-of-range result.
 		wideTemporal := toType.Oid == types.T_decimal256 && isTemporalContextSource(fromType.Oid)
-		if wideTemporal || mode == castModeExplicit || (mode.isAssignment() && (fromType.IsNumeric() || fromType.Oid == types.T_bool)) {
+		numeric := fromType.IsNumeric() || fromType.Oid == types.T_bool
+		if wideTemporal || mode == castModeExplicit || (mode.isAssignment() && numeric) {
 			strict := mode == castModeStrictStringWidth || (wideTemporal && mode != castModeExplicit)
+			if mode == castModeExplicit && numeric {
+				// Check the CAST's own range before a wider assignment or
+				// subsequent arithmetic can hide an overflow.
+				strict = explicitCastMustErrorOnStrictDML(proc)
+			}
 			if handled, err := explicitNumericToDecimal(from, *toType, result, length, proc, strict, mode.isAssignment()); handled {
 				return err
 			}
@@ -8537,12 +8543,8 @@ func appendExplicitDecimalCastWarning(proc *process.Process, value string) {
 	}
 }
 
-// explicitCastMustErrorOnStrictDML reports whether an explicit CAST lexical
-// conversion failure must stay a hard error: while executing a data-modifying
-// statement under strict sql_mode, MySQL escalates the conversion warning to
-// an error unless the statement carries IGNORE (sql-mode docs / bug 78127).
-// Mirrors the diagnoseFloatText gate; SELECT leniency and IGNORE/loose
-// sessions are unaffected (issue #30417).
+// Explicit conversion errors abort strict writes. SELECT, IGNORE and
+// non-strict writes keep the adjusted result and warning.
 func explicitCastMustErrorOnStrictDML(proc *process.Process) bool {
 	return proc != nil && proc.IsDMLStatement() && isStrictSqlMode(proc) && !statementIgnore(proc)
 }

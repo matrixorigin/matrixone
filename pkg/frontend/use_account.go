@@ -93,6 +93,9 @@ func handleUseAccount(ses *Session, execCtx *ExecCtx, name string) error {
 		}
 		if targetID == sysAccountID {
 			target = nil
+		} else if err = ses.rm.baseService.CheckTenantUpgrade(ctx, int64(targetID)); err != nil {
+			// No login to the account may have upgraded its catalog yet.
+			return err
 		}
 	}
 	current := ses.executionAccount.Load()

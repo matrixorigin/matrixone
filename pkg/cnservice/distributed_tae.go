@@ -90,6 +90,8 @@ func (s *service) initDistributedTAE(
 			return frontend.MoServerIsStarted(s.cfg.UUID)
 		}),
 	)
+	s.storeEngine.(*disttae.Engine).PushClient().LogtailRPCClientFactory =
+		disttae.NewLogtailRPCClientFactory(s.security.ForTN())
 	pu.StorageEngine = s.storeEngine
 
 	// internal sql executor.

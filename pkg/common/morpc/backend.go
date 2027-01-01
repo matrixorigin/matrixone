@@ -22,6 +22,7 @@ import (
 	"math"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,6 +148,13 @@ func WithBackendGoettyOptions(options ...goetty.Option) BackendOption {
 	}
 }
 
+// WithBackendSecurity sets which connections use mutual TLS.
+func WithBackendSecurity(security *Security) BackendOption {
+	return func(rb *remoteBackend) {
+		rb.options.security = security
+	}
+}
+
 // WithBackendReadTimeout set read timeout for read loop.
 func WithBackendReadTimeout(value time.Duration) BackendOption {
 	return func(rb *remoteBackend) {
@@ -212,6 +220,7 @@ type remoteBackend struct {
 	rateLimitLogger *logutil.RateLimitedLogger
 	codec           Codec
 	conn            goetty.IOSession
+	plainOptions    []goetty.Option // for a plain connection if the remote has no TLS
 	writeC          chan *Future
 	waitWriteC      chan struct{}
 	stopWriteC      chan struct{}
@@ -231,6 +240,7 @@ type remoteBackend struct {
 	options struct {
 		hasPayloadResponse    bool
 		goettyOptions         []goetty.Option
+		security              *Security
 		connectTimeout        time.Duration
 		connectAttemptTimeout time.Duration
 		initialDialTimeout    time.Duration
@@ -345,6 +355,16 @@ func NewRemoteBackend(
 	if rb.options.hasPayloadResponse {
 		rb.options.goettyOptions = append(rb.options.goettyOptions,
 			goetty.WithSessionDisableAutoResetInBuffer())
+	}
+	if secure, plainFallback, err := rb.options.security.clientOption(remote); err != nil {
+		rb.logger.Error("connect to remote failed", append(rb.logFields(), zap.Error(err))...)
+		return nil, err
+	} else if secure != nil {
+		if plainFallback {
+			rb.plainOptions = rb.options.goettyOptions
+		}
+		// The slice can be shared with the backends of other addresses.
+		rb.options.goettyOptions = append(slices.Clone(rb.options.goettyOptions), secure)
 	}
 	rb.conn = goetty.NewIOSession(rb.options.goettyOptions...)
 
@@ -1332,6 +1352,15 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 			retryWait = connectRetryTick
 		}
 		err := rb.conn.Connect(rb.remote, attemptTimeout)
+		if err != nil && phase == initialConnect && rb.plainOptions != nil && hasNoTLS(err) {
+			// No other goroutine uses the backend yet.
+			rb.logger.Info("remote has no TLS, use a plain connection to the trusted address",
+				append(rb.logFields(), zap.NamedError("handshake", err))...)
+			_ = rb.conn.Close()
+			rb.conn = goetty.NewIOSession(rb.plainOptions...)
+			rb.plainOptions = nil
+			err = rb.conn.Connect(rb.remote, attemptTimeout)
+		}
 		finished := rb.options.connectNow()
 		rb.metrics.observeConnectAttempt(phase, finished.Sub(dialStart), err)
 		attemptFields := func() []zap.Field {

@@ -39,6 +39,8 @@ import (
 	commonruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/tests"
 	"github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission"
@@ -47,6 +49,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/txn/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -458,11 +461,29 @@ func TestClusterLifecycleAndCNExpansion(t *testing.T) {
 	require.False(t, cn.GetServiceConfig().CN.AutomaticUpgrade)
 	require.Equal(t, 0, cn.GetServiceConfig().CN.Txn.Trace.BufferSize)
 
+	// Keep a handle to the CN ledger to verify that shutdown retires it.
+	id := cn.ServiceID()
+	proc := &process.Process{Base: &process.BaseProcess{
+		LockService: lockservice.GetLockServiceByServiceID(id),
+	}}
+	generation, err := proc.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	defer generation.Close()
+
+	// A late rollback of an older operator must leave the live CN alone.
+	stale := &operator{sid: id, serviceType: metadata.ServiceType_CN}
+	stale.reset.rt = commonruntime.DefaultRuntime()
+	require.NoError(t, stale.Close())
+	require.True(t, frontend.MoServerIsStarted(id))
+	require.False(t, generation.Closed())
+
 	services := c.(*cluster).services
 	for _, svc := range services {
 		require.NotNil(t, commonruntime.ServiceRuntime(svc.ServiceID()))
 	}
 	require.NoError(t, c.Close())
+	assert.False(t, frontend.MoServerIsStarted(id))
+	assert.True(t, generation.Closed())
 	for _, svc := range services {
 		require.Nil(t, commonruntime.ServiceRuntime(svc.ServiceID()), "closed service %s retained runtime", svc.ServiceID())
 		require.Nil(t, svc.reset.rt)

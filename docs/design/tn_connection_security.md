@@ -6,17 +6,16 @@
 ## Goal
 
 Today the RPC connections between nodes are plain TCP, without encryption or
-authentication. The TN and the log service, which runs HAKeeper, should accept
-two kinds of connections:
+authentication. The TN, the log service, which runs HAKeeper, and the CNs should
+accept two kinds of connections:
 
 1. From a **trusted network**: no encryption and no authentication, as today.
 2. From **any other address**: encrypted, and both sides prove who they are.
 
 A cluster that configures nothing behaves exactly as it does today.
 
-The first part of this document is the design.
-[Connections between CNs](#open-question-connections-between-cns) are an open
-question. The last part,
+The first part of this document is the design. The rules for a CN that connects to
+another CN are in [Connections between CNs](#connections-between-cns). The last part,
 [How to get a certificate](#how-to-get-a-certificate), is for operators.
 
 ## Configuration
@@ -43,10 +42,12 @@ cert-file = "/etc/mo/tls/cn.crt"
 key-file  = "/etc/mo/tls/cn.key"
 ```
 
-A proxy has the three files in `[proxy.security]`. A CN or proxy inside a trusted
+A proxy has the three files in `[proxy.security]`. If only some CNs have files, the
+CNs with files and the proxies with files also need `trusted-networks`, see
+[Connections between CNs](#connections-between-cns). A CN or proxy inside a trusted
 network needs no configuration.
 
-What the TN and the log service accept:
+What the TN, the log service and a CN accept:
 
 | `trusted-networks` | Certificate files | Trusted address | Other address |
 |---|---|---|---|
@@ -63,8 +64,7 @@ What the TN and the log service accept:
   connections.
 - The three files belong together. A service does not start if only some of them
   are set, if a file cannot be loaded, or if an entry of `trusted-networks` is
-  invalid. `trusted-networks` in `[cn.security]` or `[proxy.security]` is also an
-  error.
+  invalid.
 
 ## Authentication
 
@@ -114,9 +114,7 @@ first request to a `discovery-address`.
 
 The TN also opens connections to CNs, mainly to the lock service. They carry the
 same kind of data, so they follow the same rule: **plain if the address of the CN
-is in `trusted-networks`, otherwise TLS**. For this, a CN with certificate files
-accepts TLS on its lock, query and shard listeners. It still accepts plain
-connections there, because the other CNs use them.
+is in `trusted-networks`, otherwise TLS**.
 
 ## How it works
 
@@ -153,16 +151,19 @@ The choice is made when a connection is opened:
 
 - The transaction and logtail clients of a CN only talk to the TN. With
   certificate files they always use TLS.
-- The lock, query and shard clients of a CN talk to the TN and to other CNs. They
-  use TLS if the address belongs to a TN in the cluster information.
+- The lock, query and shard clients of a CN talk to the TN and to other CNs. If the
+  address belongs to a TN in the cluster information, they expect the certificate
+  of a TN, otherwise that of a CN. The pipeline client and the client of the remote
+  file cache only talk to CNs.
 - The clients of HAKeeper and the log only talk to the log service. With
   certificate files, CNs and proxies always use TLS for them.
 - The clients of the TN and of the log nodes compare the address with
   `trusted-networks`. A host name is resolved first, and all of its addresses must
   be trusted. Otherwise, and if it cannot be resolved, they use TLS.
 
-There is no fallback from TLS to plain. If the handshake fails, the connection
-fails.
+There is no fallback from TLS to plain, except between CNs and from a proxy to a CN
+[at a trusted address](#step-1-mutual-tls-between-all-cns). Otherwise, if the
+handshake fails, the connection fails.
 
 ### Certificate files
 
@@ -187,12 +188,15 @@ service uses.
    now accepts plain and TLS connections from every IPv4 and IPv6 address. With
    only the first entry, a client that connects over IPv6 without TLS is refused.
 3. On each CN and proxy outside the trusted networks, set the certificate files
-   and restart it. It now uses TLS.
-4. Look for `rpc connection accepted` with `"tls": false` in the log of the TN and
-   the log nodes. These should come only from the networks to be trusted.
+   and the same `trusted-networks` as in step 2, and restart it. It now uses TLS to
+   every node that supports it. CNs with a compute group need the group in their
+   certificate.
+4. Look for `rpc connection accepted` with `"tls": false` in the log of the TN, the
+   log nodes and the CNs. These should come only from the networks to be trusted.
+   The TN still uses plain connections to CNs until step 5.
    If nodes have IPv4 and IPv6 addresses, look for both.
-5. Set `trusted-networks` to its final value on the TN and the log nodes, and
-   restart them one after the other. A trusted node with both kinds of address
+5. Set `trusted-networks` to its final value, and restart the nodes one after the
+   other: first the log nodes and the TN, then the CNs and proxies. A trusted node with both kinds of address
    needs an entry for each. The change is complete when the log has no
    `rpc connection refused` for a node of the cluster.
 
@@ -213,9 +217,9 @@ does not connect to a log node or TN without them.
 - **The raft and gossip ports of the log nodes do not change** (32000 and 32002).
   They are only used between log nodes. Keep these nodes in one private network,
   and do not open these ports to others.
-- **Other connections do not change:** between CNs (see the open question below),
-  from the proxy to CNs, the gossip between CNs, and the HTTP status and metrics
-  ports. MySQL connections have their own TLS settings.
+- **Other connections do not change:** the gossip between CNs, which has the keys of
+  cached data but not the data, and the HTTP status and metrics ports. MySQL
+  connections, also those from the proxy to a CN, have their own TLS settings.
 - **Tools that connect to HAKeeper**, such as an operator on Kubernetes, must run
   at a trusted address until they support certificates.
 - **The log service can be a client of the TN.** Its data sync module, if used,
@@ -225,33 +229,87 @@ does not connect to a log node or TN without them.
   [Replacing the CA](#replacing-the-ca).
 - **A renewed certificate needs a restart.** Certificates with a short lifetime, such
   as days or weeks, are therefore not practical.
-- **TLS says which role a node has, not what it may do.** A CN with a valid
-  certificate can do everything that a CN can do today.
+- **TLS says which role and group a node has, not what it may do.** A CN with a valid
+  certificate can do everything that a CN can do today, except join another group.
 
-## Open question: connections between CNs
+## Connections between CNs
 
-This is not decided and not part of this design. Connections between CNs stay
-plain.
+This has two steps. The first needs no new files. The second only matters for CNs
+with a [compute group](cn_compute_group.md).
 
-**The goal.** With compute groups
-([#37184](https://github.com/matrixorigin/matrixone/pull/37184)), a CN should only
-authenticate CNs of its own group. CNs without a group authenticate each other.
+### Step 1: mutual TLS between all CNs
 
-**What makes it hard**
+A CN has listeners for query fragments (pipeline), locks, queries of its state and
+shards. They follow the rule of the TN: plain from a trusted network, and mutual TLS
+from any other address. They accept the certificates of CNs, the TN and proxies, and
+the pipeline listener accepts only CNs.
 
-- **Some traffic must cross groups.** Query fragments stay in a group. But any CN
-  can manage the locks of a table, `KILL` and `SHOW PROCESSLIST` go to all CNs, and
-  shards are only on CNs without a group.
-- **Somebody must confirm the group.** If a CN only declares its group, any CN can
-  claim any group.
+`trusted-networks` in `[cn.security]` has the networks from which a CN accepts plain
+connections. **Use the same list on the TN, the CNs and the proxies.** The TN uses a
+plain connection to a CN in its list, and the CN must accept it.
 
-**Ideas so far**
+As a client of another CN, a CN or proxy chooses as follows:
 
-| Idea | Open points |
+| Certificate files | Address of the CN | Connection |
+|---|---|---|
+| set | not trusted | TLS only |
+| set | trusted | TLS, or plain if the other CN has no TLS |
+| not set | trusted, or no `trusted-networks` | plain |
+| not set | not trusted | none, with an error |
+
+The second row lets a running cluster change one CN at a time. It falls back to
+plain only if the other CN does not answer with TLS. A wrong certificate never
+causes it. Somebody in the trusted network can force a plain connection, but
+plain connections are allowed there anyway.
+
+### Step 2: the compute group in the certificate
+
+Without this step, a CN gets the group that its config file names. The CA now
+confirms it: the certificate of a CN with a group also has the group as a URI.
+
+| Group of the CN | URI (SAN) in the certificate |
 |---|---|
-| The CA writes the group into the certificate of a CN | Moving a CN to another group needs a new certificate. |
-| HAKeeper gives each CN a token, and the other CN checks the token and the IP address | HAKeeper must first know which group a CN may join. Without TLS, a token can be copied on the network. An address check fails behind NAT. |
+| `analytics` of account `acc1` | `matrixone://compute-group/acc1/analytics` |
+| shared group `analytics` | `matrixone://compute-group/analytics` |
+| none | none, as before |
+
+It is a URI because account names can have characters that a DNS name cannot have.
+Such characters are percent-encoded. The DNS name `cn.matrixone.internal` stays. CNs
+of a group can share one certificate or have one each.
+
+The group is checked in three places. The account and the name must both match, and a
+certificate without a group matches only a CN without a group.
+
+1. **At startup.** A CN whose certificate is for another group does not start.
+2. **When a CN joins.** HAKeeper refuses its heartbeat, so the CN does not become
+   part of the cluster.
+3. **When a query runs on several CNs.** Both sides of a pipeline connection check
+   that the other one is in their group.
+
+Other connections between CNs cross groups, so only the role is checked there. The
+owner of the lock of a table can be any CN, `KILL`, `SHOW PROCESSLIST` and `mo_ctl`
+go to all CNs, and shards are only on CNs without a group.
+
+A plain connection from a trusted network has no certificate, so **the group is not
+checked there**.
+
+To move a CN to another group, give it a new certificate together with the new
+setting and restart it.
+
+### What this does not do
+
+It controls who can join a group, and it prevents mistakes. It does not isolate
+accounts from a CN that somebody has taken over. Each CN can still read the shared
+storage and connect to the TN, which have the data of all accounts.
+
+### Alternatives for the group
+
+| Alternative | Why not |
+|---|---|
+| One certificate that all CNs of a group must share | A stolen key affects the whole group, and the log cannot tell the CNs apart. It is possible, but not required. |
+| HAKeeper gives each CN a token | HAKeeper must first know which group a CN may join. It is a second kind of secret, and an address check fails behind NAT. |
 | HAKeeper issues short-lived certificates, as SPIFFE/SPIRE does | HAKeeper must first know which group a CN may join. It also becomes a CA, with a signing key to protect and to replace. |
+| One CA for each group | Locks and commands cross groups, so each node would need the CAs of all groups. |
 
 ## Alternatives
 
@@ -269,8 +327,10 @@ authenticate CNs of its own group. CNs without a group authenticate each other.
   client, and the loading of files. The result is part of `morpc.Config`, so
   clients and servers that are built from it need no change.
 - `pkg/tnservice`, `pkg/cnservice`, `pkg/logservice`, `pkg/proxy`: the `security`
-  section and its validation.
-- `cmd/mo-service`: gives the setting to all HAKeeper clients of a process.
+  section and its validation. `pkg/cnservice` also gives the setting to the pipeline
+  server and client, and `pkg/logservice` checks the group in the heartbeat of a CN.
+- `cmd/mo-service`: gives the setting to all HAKeeper clients of a process, and to
+  the client of the remote file cache.
 - `pkg/txn/rpc`, `pkg/vm/engine/tae/logtail/service`, `pkg/vm/engine/disttae`: the
   transaction server and the logtail server and client build their RPC endpoints
   themselves, and need the setting passed to them.
@@ -289,11 +349,17 @@ If the section is missing, none of this code runs for a connection.
    files does not start. In a planned change of the CA, nodes before and after each
    restart connect in both directions, and at the end the old certificates are
    refused.
-5. A cluster in which the TN and the log service trust no address: DDL, writes,
-   reads and locks work, a proxy finds HAKeeper through a discovery address, and
-   the ports of the TN and the log service close plain connections.
+5. A cluster in which no node trusts an address, with one CN without a group and two
+   in a group: DDL, writes and reads work, locks cross groups, a query runs on both
+   CNs of the group, a proxy finds HAKeeper through a discovery address, and the
+   ports of all nodes close plain connections.
 6. TPC-H and a write test, with plain and with TLS connections, to measure the
    cost.
+7. Each pair of states that two CNs can have during the change, and no fallback to
+   plain after a wrong certificate or group.
+8. Groups: a CN with the certificate of another group, of another account with the
+   same group name, or without a group cannot join or receive query fragments. Locks
+   and commands still cross groups.
 
 ## How to get a certificate
 
@@ -317,6 +383,8 @@ Requirements for a certificate:
 - issued by the CA of this cluster
 - the DNS name (SAN) of the role: `cn`, `tn`, `log` or `proxy`, followed by
   `.matrixone.internal`
+- for a CN with a compute group, the URI (SAN) of the
+  [group](#step-2-the-compute-group-in-the-certificate)
 - extended key usage `serverAuth` **and** `clientAuth`
 - PEM format, key without a passphrase
 
@@ -353,6 +421,15 @@ Send `cn.csr` to the CA machine. It is not secret, but make sure that it really
 comes from this CN.
 
 #### 3. Sign the request on the CA machine
+
+For a CN with a compute group, the last line of `cn.ext` also needs the
+group:
+
+```
+subjectAltName = DNS:cn.matrixone.internal, URI:matrixone://compute-group/acc1/analytics
+```
+
+Check that this CN may be in the group before you sign: this is what gives it access.
 
 ```bash
 cat > cn.ext <<EOF
@@ -426,7 +503,12 @@ spec:
 ```
 
 Create a `Certificate` in the same way for the TN, the log nodes and the proxies,
-each with its own DNS name.
+each with its own DNS name. For the CNs of a compute group, create one with another
+name and secret, and add the group:
+
+```yaml
+  uris: ["matrixone://compute-group/acc1/analytics"]
+```
 
 cert-manager replaces the certificate after one year. The pods use the new one
 after their next restart, so **restart all pods at least once in the following
@@ -510,7 +592,9 @@ The reason is in the log of one of the two nodes:
 | `certificate is valid for ..., not tn.matrixone.internal` (or `log`) | wrong DNS name, or the address belongs to another kind of node |
 | `certificate has expired or is not yet valid` | expired, renewed without a restart, or the clock of a node is wrong |
 | `incompatible key usage` | `serverAuth` or `clientAuth` is missing |
-| `first record does not look like a TLS handshake` | the TN or log node has no certificate files, or an old version |
+| `first record does not look like a TLS handshake` | the other node has no certificate files, or an old version |
+| `the certificate is for ..., not for ...` | the compute group in the certificate is not the one in the config file, or the two CNs are in different groups |
+| `cannot connect to ...: the address is not in trusted-networks, and there are no certificate files` | set the three files on this node, or add the address of the other one |
 | `bad certificate` (on the client) | the server refused the certificate; its log has the reason |
 | `plain connection from an address that is not in trusted-networks` (on the server) | the client has no certificate files, or its address is missing in the list |
 | `TLS connection, but this node has no certificate files` | set the three files on this node |

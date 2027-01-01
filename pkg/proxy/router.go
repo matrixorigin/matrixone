@@ -145,6 +145,13 @@ type transferRouter interface {
 	RouteForTransfer(ctx context.Context, sid string, client clientInfo, source transferSource, filter func(string) bool) (*CNServer, error)
 }
 
+// computeGroupResolver is implemented by routers that know the compute groups. It
+// sets the group that the client names, and the hash that includes it. This is
+// done once for a connection, before it gets its first CN.
+type computeGroupResolver interface {
+	resolveComputeGroup(ctx context.Context, c *clientInfo) error
+}
+
 // transferSource identifies the current backend and why the reservation wants
 // to move it. addr is the socket peer. cn holds the CN's advertised address.
 // The zero value is used when establishing a session.
@@ -395,12 +402,49 @@ func (r *router) selectForCommonTenant(
 
 func (r *router) routeCandidates(sid string, c clientInfo, filter func(string) bool) []*CNServer {
 	var cns []*CNServer
-	if c.isSuperTenant() {
+	if c.ComputeGroup != "" {
+		_ = c.visitCNs(context.Background(), r.moCluster, r.workingCNs(), nil, c.username, func(s *metadata.CNService) {
+			if filter == nil || !filter(s.SQLAddress) {
+				cns = append(cns, cnForClient(c, s))
+			}
+		})
+	} else if c.isSuperTenant() {
 		cns = r.selectForSuperTenant(sid, c, filter)
 	} else {
 		cns = r.selectForCommonTenant(sid, c, filter)
 	}
 	return cns
+}
+
+func (r *router) workingCNs() []metadata.CNService {
+	var cns []metadata.CNService
+	r.moCluster.GetCNService(clusterservice.NewSelector(), func(cn metadata.CNService) bool {
+		cns = append(cns, cn)
+		return true
+	})
+	return cns
+}
+
+// resolveComputeGroup implements computeGroupResolver. The error does not tell
+// whether another account has the group.
+func (r *router) resolveComputeGroup(ctx context.Context, c *clientInfo) error {
+	if c.ComputeGroup == "" || c.Group != nil {
+		return nil
+	}
+	group, ok := c.findComputeGroup(r.moCluster)
+	if !ok {
+		// A CN that has just started is not known before the next refresh.
+		r.refreshCluster(ctx)
+		if group, ok = c.findComputeGroup(r.moCluster); !ok {
+			return withCode(moerr.NewInvalidInputNoCtxf(
+				"compute group '%s' does not exist or is not available to account '%s'",
+				c.ComputeGroup, c.tenantName()), codeAuthFailed)
+		}
+	}
+	c.Group = &group
+	var err error
+	c.hash, err = c.getHash()
+	return err
 }
 
 // Route implements the Router interface.
@@ -474,7 +518,8 @@ func (r *router) routeForTransfer(
 			}
 			if serving {
 				working = append(working, cn)
-				if recommended != nil && recommended.ServiceID == cn.ServiceID && recommended.SQLAddress == cn.SQLAddress {
+				if recommended != nil && recommended.ServiceID == cn.ServiceID && recommended.SQLAddress == cn.SQLAddress &&
+					c.inComputeGroup(r.moCluster, cn) {
 					if source.typ == transferByEvacuation && source.isCurrentBackend(cn.ServiceID, cn.SQLAddress) {
 						// The plugin currently selects this serving backend. Excluding
 						// it as a transfer destination must not turn a valid source
@@ -502,7 +547,7 @@ func (r *router) routeForTransfer(
 	plan := plannedMove(ctx)
 	var pool []string
 	var tierCount int
-	err = visitPreferredCNs(ctx, working, c, func(cn *metadata.CNService) {
+	err = c.visitCNs(ctx, r.moCluster, working, nil, c.username, func(cn *metadata.CNService) {
 		tierCount++
 		if plan != nil {
 			pool = append(pool, cn.ServiceID)
@@ -580,14 +625,7 @@ func (r *router) CanReuseCachedCN(cn *CNServer, client clientInfo) bool {
 		return false
 	}
 
-	candidates := make([]metadata.CNService, 0)
-	r.moCluster.GetCNService(
-		clusterservice.NewSelector(),
-		func(service metadata.CNService) bool {
-			candidates = append(candidates, service)
-			return true
-		},
-	)
+	candidates := r.workingCNs()
 	if len(candidates) == 0 {
 		return false
 	}
@@ -597,21 +635,13 @@ func (r *router) CanReuseCachedCN(cn *CNServer, client clientInfo) bool {
 	// CNs form priority tiers: whether a cached fallback remains eligible can
 	// change when another CN is added or removed.
 	eligible := false
-	err := visitPreferredCNs(context.Background(), candidates, client, func(service *metadata.CNService) {
+	err := client.visitCNs(context.Background(), r.moCluster, candidates, nil, client.username, func(service *metadata.CNService) {
 		if service.ServiceID == cn.uuid &&
 			service.ViewMetadataAdmissionGeneration == cn.admissionGeneration {
 			eligible = true
 		}
 	})
 	return err == nil && eligible
-}
-
-func visitPreferredCNs(ctx context.Context, candidates []metadata.CNService, client clientInfo, visit func(*metadata.CNService)) error {
-	selector := client.labelInfo.genSelector(clusterservice.EQ_Globbing)
-	if client.isSuperTenant() {
-		return route.RouteForSuperTenantCandidates(ctx, candidates, selector, client.username, nil, visit)
-	}
-	return route.RouteForCommonTenantCandidates(ctx, candidates, selector, nil, visit)
 }
 
 func cnForClient(client clientInfo, cn *metadata.CNService) *CNServer {
