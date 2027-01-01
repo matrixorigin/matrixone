@@ -16,10 +16,13 @@ package embed
 
 import (
 	"context"
+	"os"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc/testcert"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
@@ -398,6 +401,48 @@ func TestSiriusConfigurationUsesOnlyCurrentSchema(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+// The certificate files can change between the setup of the HAKeeper clients and
+// the construction of the service. Both must use the same files.
+func TestSecurityFilesLoadedOncePerStart(t *testing.T) {
+	ca := testcert.NewCA(t)
+	newSecurity := func(name string) morpc.SecurityConfig {
+		cert, key := ca.Issue(t, name)
+		return morpc.SecurityConfig{CAFile: ca.File, CertFile: cert, KeyFile: key}
+	}
+	isTN := func(string) bool { return false }
+	var cfg ServiceConfig
+	cfg.CN.Security = newSecurity("cn.matrixone.internal")
+	cfg.LogService.Security = newSecurity("log.matrixone.internal")
+	cfg.TNCompatible = &tnservice.Config{Security: newSecurity("tn.matrixone.internal")}
+	for _, test := range []struct {
+		st     metadata.ServiceType
+		files  morpc.SecurityConfig
+		create func() (*morpc.Security, error)
+	}{
+		{metadata.ServiceType_CN, cfg.CN.Security, func() (*morpc.Security, error) {
+			return morpc.NewCNSecurity(cfg.getCNServiceConfig().Security, isTN)
+		}},
+		{metadata.ServiceType_TN, cfg.TNCompatible.Security, func() (*morpc.Security, error) {
+			return morpc.NewTNSecurity(cfg.getTNServiceConfig().Security)
+		}},
+		{metadata.ServiceType_LOG, cfg.LogService.Security, func() (*morpc.Security, error) {
+			return morpc.NewLogSecurity(cfg.getLogServiceConfig().Security)
+		}},
+	} {
+		t.Run(test.st.String(), func(t *testing.T) {
+			require.NoError(t, cfg.initHAKeeperSecurity(test.st))
+			require.Len(t, cfg.HAKeeperClient.BackendOptions, 1)
+			require.NoError(t, os.WriteFile(test.files.KeyFile, []byte("not a key"), 0600))
+			security, err := test.create()
+			require.NoError(t, err)
+			require.NotNil(t, security)
+			// The next start reads the files again.
+			require.Error(t, cfg.initHAKeeperSecurity(test.st))
+			require.Empty(t, cfg.HAKeeperClient.BackendOptions)
 		})
 	}
 }

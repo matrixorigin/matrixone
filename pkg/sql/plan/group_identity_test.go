@@ -15,8 +15,11 @@
 package plan
 
 import (
+	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -87,4 +90,45 @@ func TestGroupingSetRewrittenColumnIdentity(t *testing.T) {
 	_, err := builder.bindGroupBy(ctx, clause, nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, []bool{true, false}, ctx.groupingFlag)
+}
+
+func TestGroupingSetEnumSetColumnIdentity(t *testing.T) {
+	mysql := newMySQLSpecialOrderMock(t)
+	native, _ := nativeModeOptimizer(t)
+	for _, sql := range []string{
+		"select t.e, grouping(t.e), count(*) from enum_order_t t group by grouping sets ((t.e, t.id), (t.E))",
+		"select t.s, grouping(t.s), count(*) from enum_order_t t group by grouping sets ((t.s, t.id), (t.S))",
+	} {
+		// Only id is rolled up in the second set. The hidden storage key,
+		// when present, must stay active alongside the displayed value.
+		q := mustPlan(t, mysql, sql).GetQuery()
+		require.Contains(t, collectGroupingFlags(q, q.Steps...), []bool{true, true, false}, sql)
+		q = mustPlan(t, native, sql).GetQuery()
+		require.Contains(t, collectGroupingFlags(q, q.Steps...), []bool{true, false}, sql)
+	}
+}
+
+func procedureGroupingContext(t *testing.T, typ types.T) (*QueryBuilder, *BindContext) {
+	t.Helper()
+	builder, ctx := genBuilderAndCtxWithColumnType(t, typ, "x")
+	scopes := []map[string]any{{"x": int64(7)}}
+	sysCtx := context.WithValue(t.Context(), defines.VarScopeKey{}, &scopes)
+	builder.compCtx.SetContext(context.WithValue(sysCtx, defines.InSp{}, true))
+	ctx.binder = NewWhereBinder(builder, ctx)
+	return builder, ctx
+}
+
+func TestGroupingSetProcedureLocal(t *testing.T) {
+	builder, ctx := procedureGroupingContext(t, types.T_enum)
+	ctx.bindingByCol["x"].types[0].Enumvalues = "red,blue"
+	stmt := mustParseStmt(t, builder.GetContext(), "select x, bind_select.x group by grouping sets ((x, bind_select.x), (x))")
+	defer stmt.Free()
+	clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
+	clause.GroupBy.Apart, clause.GroupBy.GroupingSet = true, clause.GroupBy.GroupByExprsList[1]
+	_, err := builder.bindGroupBy(ctx, clause.GroupBy, clause.Exprs, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, bindProjectionList(ctx, NewProjectionBinder(builder, ctx, nil), clause.Exprs))
+	require.Equal(t, StoredProcedureVariablePrefix+"x", ctx.projects[0].GetV().GetName())
+	require.Equal(t, []bool{true, false, false}, ctx.groupingFlag)
+	require.Equal(t, int32(1), ctx.projects[1].GetCol().GetColPos())
 }

@@ -16,6 +16,7 @@ package fulltext2
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -644,4 +645,46 @@ func tailChunkBatch(mp *mpool.MPool, chunks []TailChunk) *batch.Batch {
 	}
 	b.SetRowCount(len(chunks))
 	return b
+}
+
+func TestLoadBudgetOverflowSafe(t *testing.T) {
+	cfg := testStorageCfg()
+	// Near-MaxUint64 memTotal must divide before multiplying and never wrap negative.
+	avail := availHeapBudget(math.MaxUint64, 1<<20)
+	require.Positive(t, avail)
+	require.Equal(t, int64(math.MaxInt64)-(1<<20), avail)
+
+	// Zero memTotal must produce non-positive budget and reject positive doc loads.
+	require.LessOrEqual(t, availHeapBudget(0, 1<<20), int64(0))
+	require.Error(t, checkBaseLoadBudgetWithMem(context.Background(), cfg, 1, 0, 1<<20))
+	require.NoError(t, checkBaseLoadBudgetWithMem(context.Background(), cfg, 0, 0, 0))
+
+	// Negative or overflowing ndoc must never wrap below avail and admit a doomed load.
+	require.Error(t, checkBaseLoadBudgetWithMem(context.Background(), cfg, -1, 16<<30, 0))
+	require.Error(t, checkBaseLoadBudgetWithMem(context.Background(), cfg, math.MaxInt64/estBytesPerDocLoad+1, 16<<30, 0))
+	require.Error(t, checkBaseLoadBudgetWithMem(context.Background(), cfg, math.MaxInt64, 16<<30, 0))
+
+	// Normal within-budget and over-budget base loads behave as expected.
+	require.NoError(t, checkBaseLoadBudgetWithMem(context.Background(), cfg, 1000, 8<<30, 1<<30))
+	require.Error(t, checkBaseLoadBudgetWithMem(context.Background(), cfg, (8<<30)/estBytesPerDocLoad, 8<<30, 0))
+
+	// Tail budget with huge reservedAhead or MaxUint64 memTotal must not overflow.
+	sp, mp := mockSqlProc(t)
+	swapRunSql(t, func(_ *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+		if strings.Contains(sql, "COUNT(*)") {
+			return executor.Result{Mp: mp, Batches: []*batch.Batch{docsAndBytesBatch(mp, 1, 0)}}, nil
+		}
+		return executor.Result{Mp: mp, Batches: []*batch.Batch{docsAndBytesBatch(mp, 1<<20, 1)}}, nil
+	})
+	origTotal, origGo := memTotalFn, memGolangFn
+	t.Cleanup(func() { memTotalFn, memGolangFn = origTotal, origGo })
+
+	memTotalFn = func() uint64 { return math.MaxUint64 }
+	memGolangFn = func() int { return 0 }
+	require.NoError(t, checkTailLoadBudget(sp, cfg, 0))
+	require.Error(t, checkTailLoadBudget(sp, cfg, math.MaxInt64))
+
+	memTotalFn = func() uint64 { return 0 }
+	memGolangFn = func() int { return 1 << 20 }
+	require.Error(t, checkTailLoadBudget(sp, cfg, 0))
 }

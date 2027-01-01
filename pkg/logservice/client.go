@@ -862,7 +862,7 @@ func newClient(
 
 func logServiceAddresses(ctx context.Context, sid string, cfg ClientConfig) ([]string, error) {
 	if cfg.DiscoveryAddress != "" {
-		si, ok, err := getShardInfoWithContext(ctx, sid, cfg.DiscoveryAddress, cfg.LogShardID, true)
+		si, ok, err := getShardInfoWithContext(addBackendOptions(ctx, cfg.BackendOptions), sid, cfg.DiscoveryAddress, cfg.LogShardID, true)
 		if err != nil {
 			return nil, err
 		}
@@ -902,6 +902,7 @@ func connectToLogServiceAddress(
 	cfg ClientConfig,
 	mode connectLeaseMode,
 ) (*client, error) {
+	ctx = addBackendOptions(ctx, cfg.BackendOptions)
 	pool := &sync.Pool{}
 	pool.New = func() interface{} {
 		return &RPCRequest{pool: pool}

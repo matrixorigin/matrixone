@@ -209,7 +209,10 @@ drop index vi on t_ft2;
 select id, match(body) against('special') as score from t_ft2
  where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
 -- five-row boundary: one needle row has no projected term; compare exact controls
+-- Build a fresh index over all five rows so scoring never races the CDC tail.
+drop index fi on t_ft2;
 insert into t_ft2 values (5,'needle only','[0,0]');
+create fulltext2 index fi on t_ft2(body) with parser ngram;
 select id, match(body) against('special') as score from t_ft2
  where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3;
 create index vi using hnsw on t_ft2(v);
