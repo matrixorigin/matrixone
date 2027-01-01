@@ -367,5 +367,93 @@ select id,v,w from t_check_and_not_null order by id;
 ➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  𝄀
 1  ¦  990101  ¦  1999-01-01  𝄀
 2  ¦  null  ¦  1999-01-02
+create table t_check_is_true (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+constraint ck_is_true check ((cast(v as date) = w) or (flag is true)));
+show create table t_check_is_true;
+➤ Table[12,15,0]  ¦  Create Table[12,252,0]  𝄀
+t_check_is_true  ¦  CREATE TABLE `t_check_is_true` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  `flag` boolean DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_is_true` CHECK ((cast(`v` as date) = `w`) or (`flag` is true))
+)
+insert into t_check_is_true values (1,'990101','1999-01-01',null), (2,'990101',null,null),
+(3,'990101','1999-01-02',true);
+insert into t_check_is_true values (4,'990101','1999-01-02',null);
+constraint violation: Check constraint 'ck_is_true' is violated
+update t_check_is_true set w='1999-01-02' where id=1;
+constraint violation: Check constraint 'ck_is_true' is violated
+select id,v,w,flag from t_check_is_true order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  ¦  flag[-7,1,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  ¦  null  𝄀
+2  ¦  990101  ¦  null  ¦  null  𝄀
+3  ¦  990101  ¦  1999-01-02  ¦  1
+create table t_check_is_false (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+constraint ck_is_false check ((w = cast(v as date)) and (flag is false)));
+show create table t_check_is_false;
+➤ Table[12,16,0]  ¦  Create Table[12,256,0]  𝄀
+t_check_is_false  ¦  CREATE TABLE `t_check_is_false` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  `flag` boolean DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_is_false` CHECK ((`w` = cast(`v` as date)) and (`flag` is false))
+)
+insert into t_check_is_false values (1,'990101','1999-01-01',false), (2,null,'1999-01-02',false);
+insert into t_check_is_false values (3,'990101',null,null);
+constraint violation: Check constraint 'ck_is_false' is violated
+insert into t_check_is_false values (4,'990101','1999-01-02',null);
+constraint violation: Check constraint 'ck_is_false' is violated
+update t_check_is_false set flag=null where id=1;
+constraint violation: Check constraint 'ck_is_false' is violated
+select id,v,w,flag from t_check_is_false order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  ¦  flag[-7,1,0]  𝄀
+1  ¦  990101  ¦  1999-01-01  ¦  0  𝄀
+2  ¦  null  ¦  1999-01-02  ¦  0
+create table t_check_is_not_true (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+constraint ck_is_not_true check ((cast(v as date) = w) or (flag is not true)));
+show create table t_check_is_not_true;
+➤ Table[12,19,0]  ¦  Create Table[12,264,0]  𝄀
+t_check_is_not_true  ¦  CREATE TABLE `t_check_is_not_true` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  `flag` boolean DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_is_not_true` CHECK ((cast(`v` as date) = `w`) or (`flag` is not true))
+)
+insert into t_check_is_not_true values (1,'990101','1999-01-02',null), (2,'990101',null,true);
+insert into t_check_is_not_true values (3,'990101','1999-01-02',true);
+constraint violation: Check constraint 'ck_is_not_true' is violated
+update t_check_is_not_true set flag=true where id=1;
+constraint violation: Check constraint 'ck_is_not_true' is violated
+select id,v,w,flag from t_check_is_not_true order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  ¦  flag[-7,1,0]  𝄀
+1  ¦  990101  ¦  1999-01-02  ¦  null  𝄀
+2  ¦  990101  ¦  null  ¦  1
+create table t_check_is_not_false (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+constraint ck_is_not_false check ((cast(v as date) = w) or (flag is not false)));
+show create table t_check_is_not_false;
+➤ Table[12,20,0]  ¦  Create Table[12,267,0]  𝄀
+t_check_is_not_false  ¦  CREATE TABLE `t_check_is_not_false` (
+  `id` int NOT NULL,
+  `v` varchar(64) DEFAULT NULL,
+  `w` varchar(64) DEFAULT NULL,
+  `flag` boolean DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `ck_is_not_false` CHECK ((cast(`v` as date) = `w`) or (`flag` is not false))
+)
+insert into t_check_is_not_false values (1,'990101','1999-01-02',null), (2,'990101',null,false);
+insert into t_check_is_not_false values (3,'990101','1999-01-02',false);
+constraint violation: Check constraint 'ck_is_not_false' is violated
+update t_check_is_not_false set flag=false where id=1;
+constraint violation: Check constraint 'ck_is_not_false' is violated
+select id,v,w,flag from t_check_is_not_false order by id;
+➤ id[4,32,0]  ¦  v[12,64,0]  ¦  w[12,64,0]  ¦  flag[-7,1,0]  𝄀
+1  ¦  990101  ¦  1999-01-02  ¦  null  𝄀
+2  ¦  990101  ¦  null  ¦  0
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
