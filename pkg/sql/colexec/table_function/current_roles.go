@@ -37,8 +37,6 @@ const (
 
 type currentRoleSQLRunner func(*process.Process, string) (executor.Result, error)
 
-type currentRoleFrontierExpander func(*process.Process, []int64, func(int64) error) error
-
 // validateCurrentRoleContext rejects absent or cross-account statement identities.
 // Catalog identity and role membership must still be checked in the query transaction.
 func validateCurrentRoleContext(ctx context.Context, identity process.CurrentRoleContext) error {
@@ -102,7 +100,7 @@ func checkCurrentRoleClosureCanceled(proc *process.Process) error {
 	return proc.Ctx.Err()
 }
 
-func expandCurrentRoleFrontierWithRunner(
+func expandCurrentRoleFrontier(
 	proc *process.Process,
 	frontier []int64,
 	visit func(int64) error,
@@ -129,57 +127,94 @@ func expandCurrentRoleFrontierWithRunner(
 	return nil
 }
 
-func expandCurrentRoleFrontier(proc *process.Process, frontier []int64, visit func(int64) error) error {
-	return expandCurrentRoleFrontierWithRunner(proc, frontier, visit, runCurrentRolesSQL)
-}
-
-func currentRoleClosure(
-	proc *process.Process,
-	roots []int64,
-	expand currentRoleFrontierExpander,
-) ([]int64, error) {
-	visited := make(map[int64]struct{})
-	frontier := make([]int64, 0, len(roots))
-	for _, root := range roots {
-		if _, ok := visited[root]; ok {
-			continue
-		}
-		if len(visited) >= currentRoleClosureMaxRoles {
-			return nil, moerr.NewInvalidInputNoCtxf("current role closure exceeds the %d-role query limit", currentRoleClosureMaxRoles)
-		}
-		visited[root] = struct{}{}
-		frontier = append(frontier, root)
+// A complete, bounded grant graph avoids a catalog round trip per level.
+// Never traverse a truncated graph. Larger tenants use the selective frontier
+// queries in the same transaction for the remainder of this execution.
+func loadCurrentRoleGraph(proc *process.Process, run currentRoleSQLRunner) (map[int64][]int64, error) {
+	sql := "SELECT cast(grantee_id AS bigint), cast(granted_id AS bigint) FROM mo_catalog.mo_role_grant LIMIT " +
+		strconv.Itoa(currentRoleClosureMaxRoles+1)
+	result, err := run(proc, sql)
+	defer result.Close()
+	if err != nil {
+		return nil, err
 	}
-	for len(frontier) > 0 {
+	n := 0
+	for _, batch := range result.Batches {
+		n += batch.RowCount()
+		if n > currentRoleClosureMaxRoles {
+			return nil, nil
+		}
+	}
+	graph := make(map[int64][]int64)
+	for _, batch := range result.Batches {
 		if err := checkCurrentRoleClosureCanceled(proc); err != nil {
 			return nil, err
 		}
-		next := make([]int64, 0)
-		if err := expand(proc, frontier, func(grantedID int64) error {
-			if err := checkCurrentRoleClosureCanceled(proc); err != nil {
-				return err
-			}
-			if _, ok := visited[grantedID]; ok {
-				return nil
-			}
-			if len(visited) >= currentRoleClosureMaxRoles {
-				return moerr.NewInvalidInputNoCtxf(
-					"current role closure exceeds the %d-role query limit",
-					currentRoleClosureMaxRoles)
-			}
-			visited[grantedID] = struct{}{}
-			next = append(next, grantedID)
+		if batch.RowCount() == 0 {
+			continue
+		}
+		from := executor.GetFixedRows[int64](batch.Vecs[0])
+		to := executor.GetFixedRows[int64](batch.Vecs[1])
+		for i := 0; i < batch.RowCount(); i++ {
+			graph[from[i]] = append(graph[from[i]], to[i])
+		}
+	}
+	return graph, nil
+}
+
+func currentRoleClosure(proc *process.Process, roots []int64, run currentRoleSQLRunner) ([]int64, error) {
+	visited := make(map[int64]struct{})
+	roles := make([]int64, 0, len(roots))
+	visit := func(id int64) error {
+		if err := checkCurrentRoleClosureCanceled(proc); err != nil {
+			return err
+		}
+		if _, ok := visited[id]; ok {
 			return nil
-		}); err != nil {
+		}
+		if len(roles) >= currentRoleClosureMaxRoles {
+			return moerr.NewInvalidInputNoCtxf("current role closure exceeds the %d-role query limit", currentRoleClosureMaxRoles)
+		}
+		visited[id] = struct{}{}
+		roles = append(roles, id)
+		return nil
+	}
+	for _, id := range roots {
+		if err := visit(id); err != nil {
 			return nil, err
 		}
-		sort.Slice(next, func(i, j int) bool { return next[i] < next[j] })
-		frontier = next
 	}
-
-	roles := make([]int64, 0, len(visited))
-	for roleID := range visited {
-		roles = append(roles, roleID)
+	// Keep the selective first lookup for sessions without inherited roles.
+	n := len(roles)
+	if err := expandCurrentRoleFrontier(proc, roles, visit, run); err != nil {
+		return nil, err
+	}
+	var graph map[int64][]int64
+	if n < len(roles) {
+		var err error
+		graph, err = loadCurrentRoleGraph(proc, run)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for n < len(roles) {
+		if graph == nil {
+			frontier := roles[n:]
+			n = len(roles)
+			if err := expandCurrentRoleFrontier(proc, frontier, visit, run); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		for _, grant := range graph[roles[n]] {
+			if err := visit(grant); err != nil {
+				return nil, err
+			}
+		}
+		n++
+	}
+	if err := checkCurrentRoleClosureCanceled(proc); err != nil {
+		return nil, err
 	}
 	sort.Slice(roles, func(i, j int) bool { return roles[i] < roles[j] })
 	return roles, nil
