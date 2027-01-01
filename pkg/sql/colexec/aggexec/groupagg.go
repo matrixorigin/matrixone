@@ -660,6 +660,7 @@ func (exec *groupAggExec) Flush() (_ []*vector.Vector, retErr error) {
 	if err := exec.applySeed(); err != nil {
 		return nil, err
 	}
+	exec.countChunks = nil
 	results := make([]*vector.Vector, 0, len(exec.state))
 	defer func() {
 		if retErr != nil {

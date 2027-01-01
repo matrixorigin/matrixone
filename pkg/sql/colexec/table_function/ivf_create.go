@@ -279,7 +279,7 @@ func (u *ivfCreateState) start(tf *TableFunction, proc *process.Process, nthRow 
 		if !cfgVec.IsConst() {
 			return moerr.NewInternalError(proc.Ctx, "IndexTableConfig must be a String constant")
 		}
-		cfgstr := cfgVec.UnsafeGetStringAt(0)
+		cfgstr := constStringArg(cfgVec)
 		cfg, policy, err := admitVectorIndexMaintenance(proc, tf, "ivf_create", cfgstr, u.admittedConfig, u.inited, ivfflatrt.MaintenanceOperands)
 		if err != nil {
 			return err

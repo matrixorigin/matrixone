@@ -4634,7 +4634,60 @@ func appendOneFixed[T any](vec *Vector, val T, isNull bool, mp *mpool.MPool) err
 	return nil
 }
 
+// appendInline appends a value that its descriptor holds completely to the
+// already reserved rows of an owned FLAT vector. It cannot fail and writes
+// neither the area nor the null bitmap, so it needs no checkpoint. When it
+// returns false nothing has changed and the caller takes the general append,
+// which grows, flattens a DICT vector or reports the error.
+//
+// The descriptor is complete in registers before the slot is written, so val
+// may point into v itself.
+func (v *Vector) appendInline(val []byte, mp *mpool.MPool) bool {
+	start := v.length * types.VarlenaSize
+	if len(val) > types.VarlenaInlineSize || v.class != FLAT || v.mp != mp || mp == nil ||
+		start+types.VarlenaSize > len(v.data) {
+		return false
+	}
+	w0, w1, w2 := inlineVarlenaWords(val)
+	slot := v.data[start : start+types.VarlenaSize]
+	binary.LittleEndian.PutUint64(slot[0:], w0)
+	binary.LittleEndian.PutUint64(slot[8:], w1)
+	binary.LittleEndian.PutUint64(slot[16:], w2)
+	v.length++
+	return true
+}
+
+// inlineVarlenaWords returns the inline descriptor of val, at most
+// VarlenaInlineSize bytes, as three little-endian words: the length byte, the
+// value, zeros. Loads of one value may overlap but stay inside it.
+func inlineVarlenaWords(val []byte) (w0, w1, w2 uint64) {
+	n := len(val)
+	w0 = uint64(n)
+	switch {
+	case n >= 16:
+		a, b := binary.LittleEndian.Uint64(val), binary.LittleEndian.Uint64(val[8:])
+		c := binary.LittleEndian.Uint64(val[n-8:]) >> (8 * uint(24-n))
+		return w0 | a<<8, a>>56 | b<<8, b>>56 | c<<8
+	case n >= 8:
+		a := binary.LittleEndian.Uint64(val)
+		b := binary.LittleEndian.Uint64(val[n-8:]) >> (8 * uint(16-n))
+		return w0 | a<<8, a>>56 | b<<8, 0
+	case n >= 4:
+		a := uint64(binary.LittleEndian.Uint32(val))
+		b := uint64(binary.LittleEndian.Uint32(val[n-4:])) << (8 * uint(n-4))
+		return w0 | (a|b)<<8, 0, 0
+	case n > 0:
+		// first, middle and last byte cover one to three bytes
+		a := uint64(val[0]) | uint64(val[n>>1])<<(8*uint(n>>1)) | uint64(val[n-1])<<(8*uint(n-1))
+		return w0 | a<<8, 0, 0
+	}
+	return 0, 0, 0
+}
+
 func appendOneBytes(vec *Vector, val []byte, isNull bool, mp *mpool.MPool) (err error) {
+	if !isNull && len(val) <= types.VarlenaInlineSize && vec.appendInline(val, mp) {
+		return nil
+	}
 	var va types.Varlena
 	if vec.IsConst() {
 		return moerr.NewInternalErrorNoCtx("append to const vector")
