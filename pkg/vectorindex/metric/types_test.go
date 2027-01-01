@@ -15,6 +15,7 @@
 package metric
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -132,8 +133,46 @@ func TestDistanceTransformHnsw(t *testing.T) {
 	// -a·b for a·b = 200 is -200; usearch hands us 1 - 200 = -199.
 	require.InDelta(t, -200.0, DistanceTransformHnsw(-199.0, Metric_InnerProduct, usearch.InnerProduct), 1e-9)
 
-	// Cosine already agrees with cosine_distance (both 1 - cos_sim) — no rescale.
-	require.Equal(t, in, DistanceTransformHnsw(in, Metric_CosineDistance, usearch.Cosine))
+	// In-domain cosine already agrees with cosine_distance (both 1 - cos_sim) — no rescale.
+	require.Equal(t, 0.75, DistanceTransformHnsw(0.75, Metric_CosineDistance, usearch.Cosine))
+}
+
+func TestDistanceTransformHnswCosineBounds(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  float64
+		want float64
+	}{
+		{name: "reported vec32 self distance", raw: -1.1920928955078125e-07, want: 0},
+		{name: "reported vec64 self distance", raw: -2.220446049250313e-16, want: 0},
+		{name: "negative interior", raw: -0.5, want: 0},
+		{name: "zero", raw: 0, want: 0},
+		{name: "small positive", raw: 1e-45, want: float64(float32(1e-45))},
+		{name: "interior", raw: 0.75, want: 0.75},
+		{name: "one", raw: 1, want: 1},
+		{name: "upper boundary", raw: 2, want: 2},
+		{name: "above upper boundary", raw: 2.000000238418579, want: 2},
+		{name: "large positive", raw: 3, want: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := DistanceTransformHnsw(tt.raw, Metric_CosineDistance, usearch.Cosine)
+			require.Equal(t, tt.want, got)
+		})
+	}
+
+	// Out-of-range finite scores are rounding repairs only. Nonfinite values must
+	// reach the existing overflow/error handling instead of being hidden by a clamp.
+	t.Run("NaN remains visible", func(t *testing.T) {
+		got := DistanceTransformHnsw(math.NaN(), Metric_CosineDistance, usearch.Cosine)
+		require.True(t, math.IsNaN(got))
+	})
+	for _, raw := range []float64{math.Inf(-1), math.Inf(1)} {
+		t.Run(fmt.Sprintf("infinity %v remains visible", raw), func(t *testing.T) {
+			got := DistanceTransformHnsw(raw, Metric_CosineDistance, usearch.Cosine)
+			require.Equal(t, raw, got)
+		})
+	}
 }
 
 func TestDistanceTransformIvfflat(t *testing.T) {

@@ -229,6 +229,431 @@ func TestHnswSearchCosineRejected(t *testing.T) {
 	require.Empty(t, dists)
 }
 
+func testHnswSearchCosineExactIdentity[T types.ArrayElement](t *testing.T, query, neighbor []T) {
+	t.Helper()
+	m := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
+	sqlproc := sqlexec.NewSqlProcess(proc)
+
+	idxcfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(2)}
+	idxcfg.Usearch.Metric = usearch.Cosine
+	idxcfg.Usearch.Quantization = usearch.F32
+	if _, ok := any(query).([]float64); ok {
+		idxcfg.Usearch.Quantization = usearch.F64
+	}
+	uidx, err := usearch.NewIndex(idxcfg.Usearch)
+	require.NoError(t, err)
+	defer uidx.Destroy()
+	require.NoError(t, uidx.Reserve(2))
+	model := &HnswModel[T]{Id: "identity", Index: uidx}
+	require.NoError(t, model.Add(1, query))
+	require.NoError(t, model.Add(2, neighbor))
+
+	// The raw self score may be negative, zero, or tiny positive on different kernels.
+	// Use raw results only for selection and the independent positive-neighbor oracle.
+	rawKeys, rawDistances, err := model.SearchWithMembership(query, 2, nil, false)
+	require.NoError(t, err)
+	require.Len(t, rawDistances, 2)
+	rawIDs := make([]int64, len(rawKeys))
+	rawDistanceByID := make(map[int64]float32, len(rawKeys))
+	for i, key := range rawKeys {
+		rawIDs[i] = int64(key)
+		rawDistanceByID[rawIDs[i]] = rawDistances[i]
+	}
+	require.ElementsMatch(t, []int64{1, 2}, rawIDs)
+	require.Positive(t, rawDistanceByID[2], "distinct neighbor must have a positive raw score")
+
+	s := NewHnswSearch[T](idxcfg, vectorindex.IndexTableConfig{})
+	s.Indexes = []*HnswModel[T]{model}
+	keysAny, distances, err := s.Search(sqlproc, query, vectorindex.RuntimeConfig{
+		Limit: 2, OrigFuncName: metric.DistFn_CosineDistance,
+	})
+	require.NoError(t, err)
+	require.ElementsMatch(t, rawIDs, keysAny, "identity correction must preserve raw top-k selection")
+	require.Equal(t, []int64{1, 2}, keysAny, "published distances must be ascending")
+	require.Len(t, distances, 2)
+	require.LessOrEqual(t, distances[0], distances[1])
+	require.Zero(t, distances[0], "provably identical input must have exact zero self distance")
+	require.Equal(t, float64(rawDistanceByID[2]), distances[1], "distinct positive neighbor must be unchanged")
+	require.Positive(t, distances[1])
+}
+
+func TestHnswSearchCosineExactIdentityFloat32(t *testing.T) {
+	norm := float32(math.Sqrt(5))
+	query := []float32{1 / norm, 2 / norm}
+	x, y := float32(1.01), float32(2)
+	neighborNorm := float32(math.Sqrt(float64(x*x + y*y)))
+	neighbor := []float32{x / neighborNorm, y / neighborNorm}
+	testHnswSearchCosineExactIdentity(t, query, neighbor)
+}
+
+func TestHnswSearchCosineExactIdentityFloat64(t *testing.T) {
+	norm := math.Sqrt(5)
+	query := []float64{1 / norm, 2 / norm}
+	x, y := 1.01, 2.0
+	neighborNorm := math.Sqrt(x*x + y*y)
+	neighbor := []float64{x / neighborNorm, y / neighborNorm}
+	testHnswSearchCosineExactIdentity(t, query, neighbor)
+}
+
+func newHnswCosineTestModel[T types.ArrayElement](t *testing.T, id string, kind usearch.Quantization, key int64, vec []T) *HnswModel[T] {
+	t.Helper()
+	cfg := usearch.DefaultConfig(2)
+	cfg.Metric = usearch.Cosine
+	cfg.Quantization = kind
+	uidx, err := usearch.NewIndex(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, uidx.Destroy()) })
+	require.NoError(t, uidx.Reserve(4))
+	model := &HnswModel[T]{Id: id, Index: uidx}
+	require.NoError(t, model.Add(key, vec))
+	return model
+}
+
+func TestHnswTransformCosineIdentityControlledRaw(t *testing.T) {
+	norm := float32(math.Sqrt(5))
+	query := []float32{1 / norm, 2 / norm}
+	model := newHnswCosineTestModel(t, "identity", usearch.F32, 1, query)
+	s := NewHnswSearch[float32](vectorindex.IndexConfig{Type: "hnsw", Usearch: model.Index.GetConfig()}, vectorindex.IndexTableConfig{})
+	for _, raw := range []float64{-1.1920928955078125e-07, 0, 5.960464477539063e-08, 3} {
+		results := []*hnswSearchResult[float32]{{
+			SearchResult: vectorindex.SearchResult{Id: 1, Distance: raw},
+			model:        model,
+		}}
+		require.NoError(t, s.transformHnswResults(context.Background(), query, results, metric.DistFn_CosineDistance, metric.DistanceTransformHnsw), raw)
+		require.Zero(t, results[0].Distance, "exact identity must be independent of the supplied raw self sign: %g", raw)
+	}
+}
+
+type hnswCheckSequenceContext struct {
+	context.Context
+	nilErrs int
+	err     error
+}
+
+func (c *hnswCheckSequenceContext) Err() error {
+	if c.nilErrs > 0 {
+		c.nilErrs--
+		return nil
+	}
+	return c.err
+}
+
+func TestHnswTransformCosineRequestContext(t *testing.T) {
+	norm := float32(math.Sqrt(5))
+	query := []float32{1 / norm, 2 / norm}
+	model := newHnswCosineTestModel(t, "request-context", usearch.F32, 1, query)
+	s := NewHnswSearch[float32](vectorindex.IndexConfig{Type: "hnsw", Usearch: model.Index.GetConfig()}, vectorindex.IndexTableConfig{})
+	for _, tt := range []struct {
+		name    string
+		nilErrs int
+		wantErr error
+	}{
+		// Entry and per-candidate checks succeed; the next check follows the only Get.
+		{name: "cancel after final Get", nilErrs: 2, wantErr: context.Canceled},
+		{name: "deadline after final Get", nilErrs: 2, wantErr: context.DeadlineExceeded},
+		// The after-Get check also succeeds; the final helper check rejects publication.
+		{name: "cancel before return", nilErrs: 3, wantErr: context.Canceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			results := []*hnswSearchResult[float32]{{
+				SearchResult: vectorindex.SearchResult{Id: 1, Distance: 0.5}, model: model,
+			}}
+			ctx := &hnswCheckSequenceContext{Context: context.Background(), nilErrs: tt.nilErrs, err: tt.wantErr}
+			err := s.transformHnswResults(ctx, query, results, metric.DistFn_CosineDistance, metric.DistanceTransformHnsw)
+			require.ErrorIs(t, err, tt.wantErr)
+		})
+	}
+
+	// An active request retains the original exact-identity result.
+	results := []*hnswSearchResult[float32]{{
+		SearchResult: vectorindex.SearchResult{Id: 1, Distance: 0.5}, model: model,
+	}}
+	require.NoError(t, s.transformHnswResults(context.Background(), query, results, metric.DistFn_CosineDistance, metric.DistanceTransformHnsw))
+	require.Zero(t, results[0].Distance)
+}
+
+func TestHnswSearchCosineRequestContextErrors(t *testing.T) {
+	norm := float32(math.Sqrt(5))
+	query := []float32{1 / norm, 2 / norm}
+	model := newHnswCosineTestModel(t, "request-errors", usearch.F32, 1, query)
+	s := NewHnswSearch[float32](vectorindex.IndexConfig{Type: "hnsw", Usearch: model.Index.GetConfig()}, vectorindex.IndexTableConfig{})
+	s.Indexes = []*HnswModel[float32]{model}
+	sqlproc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+
+	keys, distances, err := s.searchOnce(sqlproc, query, []uint{1}, 1, nil, false, metric.DistFn_CosineDistance)
+	require.NoError(t, err)
+	require.Equal(t, []int64{1}, keys)
+	require.Equal(t, []float64{0}, distances)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sqlproc.Proc.Ctx = ctx
+	keys, distances, err = s.searchOnce(sqlproc, query, []uint{1}, 1, nil, false, metric.DistFn_CosineDistance)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, keys)
+	require.Nil(t, distances)
+
+	deadlineCtx, deadlineCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer deadlineCancel()
+	sqlproc.Proc.Ctx = deadlineCtx
+	keys, distances, err = s.searchOnce(sqlproc, query, []uint{1}, 1, nil, false, metric.DistFn_CosineDistance)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, keys)
+	require.Nil(t, distances)
+}
+
+func TestHnswTransformCosineNonfiniteRawSkipsIdentity(t *testing.T) {
+	norm := float32(math.Sqrt(5))
+	query := []float32{1 / norm, 2 / norm}
+	cfg := usearch.DefaultConfig(2)
+	cfg.Metric = usearch.Cosine
+	cfg.Quantization = usearch.F32
+	uidx, err := usearch.NewIndex(cfg)
+	require.NoError(t, err)
+	destroyed := false
+	t.Cleanup(func() {
+		if !destroyed {
+			_ = uidx.Destroy()
+		}
+	})
+	require.NoError(t, uidx.Reserve(1))
+	model := &HnswModel[float32]{Id: "nonfinite", Index: uidx}
+	require.NoError(t, model.Add(1, query))
+	s := NewHnswSearch[float32](vectorindex.IndexConfig{Type: "hnsw", Usearch: cfg}, vectorindex.IndexTableConfig{})
+
+	// A live index proves the finite identity control.
+	results := []*hnswSearchResult[float32]{{
+		SearchResult: vectorindex.SearchResult{Id: 1, Distance: 0.5},
+		model:        model,
+	}}
+	require.NoError(t, s.transformHnswResults(context.Background(), query, results, metric.DistFn_CosineDistance, metric.DistanceTransformHnsw))
+	require.Zero(t, results[0].Distance)
+
+	checkRaw := func(raw float64) {
+		results = []*hnswSearchResult[float32]{{
+			SearchResult: vectorindex.SearchResult{Id: 1, Distance: raw},
+			model:        model,
+		}}
+		var transformErr error
+		require.NotPanics(t, func() {
+			transformErr = s.transformHnswResults(context.Background(), query, results, metric.DistFn_CosineDistance, metric.DistanceTransformHnsw)
+		}, raw)
+		require.NoError(t, transformErr, raw)
+		if math.IsNaN(raw) {
+			require.True(t, math.IsNaN(results[0].Distance), "NaN must be preserved")
+		} else {
+			require.Equal(t, raw, results[0].Distance, "infinity must be preserved")
+		}
+	}
+
+	// Exact identity on a live index must never rewrite a nonfinite score to zero.
+	for _, raw := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		checkRaw(raw)
+	}
+
+	// Any Get after Destroy is invalid. Nonfinite scores must not probe identity at all.
+	err = uidx.Destroy()
+	destroyed = true
+	require.NoError(t, err)
+	for _, raw := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		checkRaw(raw)
+	}
+}
+
+func TestHnswTransformCosineSingletonNativeKey(t *testing.T) {
+	norm := float32(math.Sqrt(5))
+	query := []float32{1 / norm, 2 / norm}
+	singleton := newHnswCosineTestModel(t, "singleton"+minusOneSuffix, usearch.F32, -1, query)
+	zero := newHnswCosineTestModel(t, "zero", usearch.F32, 0, query)
+	distinctZero := newHnswCosineTestModel(t, "distinct-zero", usearch.F32, 0, []float32{1, 0})
+	s := NewHnswSearch[float32](vectorindex.IndexConfig{Type: "hnsw", Usearch: singleton.Index.GetConfig()}, vectorindex.IndexTableConfig{})
+
+	// The native index stores the singleton under 0 but returns logical -1. Use a controlled
+	// nonzero raw score so this regression does not depend on the host kernel's self-score sign.
+	native, ok := singleton.nativeKey(-1)
+	require.True(t, ok)
+	require.Zero(t, native)
+	stored, err := singleton.Index.Get(native, 1)
+	require.NoError(t, err)
+	require.Equal(t, query, stored)
+	rawKeys, rawDistances, err := singleton.SearchWithMembership(query, 1, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, []usearch.Key{^usearch.Key(0)}, rawKeys)
+	require.Len(t, rawDistances, 1)
+
+	for _, tt := range []struct {
+		name  string
+		model *HnswModel[float32]
+		key   int64
+		want  float64
+	}{
+		{name: "singleton logical minus one", model: singleton, key: -1, want: 0},
+		{name: "genuine zero", model: zero, key: 0, want: 0},
+		{name: "zero is not a singleton logical key", model: singleton, key: 0, want: 0.5},
+		{name: "minus one is not an ordinary logical key", model: zero, key: -1, want: 0.5},
+		{name: "same native key from another owner", model: distinctZero, key: 0, want: 0.5},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			results := []*hnswSearchResult[float32]{{
+				SearchResult: vectorindex.SearchResult{Id: tt.key, Distance: 0.5},
+				model:        tt.model,
+			}}
+			require.NoError(t, s.transformHnswResults(context.Background(), query, results, metric.DistFn_CosineDistance, metric.DistanceTransformHnsw))
+			require.Equal(t, tt.want, results[0].Distance)
+		})
+	}
+}
+
+func TestHnswSearchCosineSingletonMembership(t *testing.T) {
+	norm := float32(math.Sqrt(5))
+	query := []float32{1 / norm, 2 / norm}
+	singleton := newHnswCosineTestModel(t, "singleton"+minusOneSuffix, usearch.F32, -1, query)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	s := NewHnswSearch[float32](vectorindex.IndexConfig{Type: "hnsw", Usearch: singleton.Index.GetConfig()}, vectorindex.IndexTableConfig{})
+	s.Indexes = []*HnswModel[float32]{singleton}
+
+	for _, exact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exact=%t", exact), func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			keys := vector.NewVec(types.T_int64.ToType(), mp)
+			require.NoError(t, vector.AppendFixed(keys, int64(-1), false, mp))
+			membership, err := docfilter.NewForC(keys, nil)
+			keys.Free(mp)
+			require.NoError(t, err)
+			defer membership.Free()
+			rt := vectorindex.RuntimeConfig{
+				Limit: 1, Membership: membership, MembershipCount: 1,
+				OrigFuncName: metric.DistFn_CosineDistance,
+			}
+			if exact {
+				rt.ExactThreshold = 1
+			}
+			keysAny, distances, err := s.Search(sqlproc, query, rt)
+			require.NoError(t, err)
+			require.Equal(t, []int64{-1}, keysAny)
+			require.Equal(t, []float64{0}, distances)
+		})
+	}
+}
+
+func TestHnswTransformCosineDistinctRawControls(t *testing.T) {
+	norm := float32(math.Sqrt(5))
+	query := []float32{1 / norm, 2 / norm}
+	model := newHnswCosineTestModel(t, "distinct", usearch.F32, 1, []float32{1, 0})
+	s := NewHnswSearch[float32](vectorindex.IndexConfig{Type: "hnsw", Usearch: model.Index.GetConfig()}, vectorindex.IndexTableConfig{})
+	for _, tt := range []struct {
+		raw  float64
+		want float64
+	}{
+		{raw: -0.5, want: 0},
+		{raw: 0, want: 0},
+		{raw: 1e-45, want: float64(float32(1e-45))},
+		{raw: 0.75, want: 0.75},
+		{raw: 3, want: 2},
+	} {
+		results := []*hnswSearchResult[float32]{{
+			SearchResult: vectorindex.SearchResult{Id: 1, Distance: tt.raw},
+			model:        model,
+		}}
+		require.NoError(t, s.transformHnswResults(context.Background(), query, results, metric.DistFn_CosineDistance, metric.DistanceTransformHnsw), tt.raw)
+		require.Equal(t, tt.want, results[0].Distance, tt.raw)
+	}
+
+	// A missing key cannot prove identity and must leave the transformed score alone.
+	results := []*hnswSearchResult[float32]{{
+		SearchResult: vectorindex.SearchResult{Id: 42, Distance: 0.75},
+		model:        model,
+	}}
+	require.NoError(t, s.transformHnswResults(context.Background(), query, results, metric.DistFn_CosineDistance, metric.DistanceTransformHnsw))
+	require.Equal(t, 0.75, results[0].Distance)
+}
+
+func TestHnswTransformCosineIdentityOwnerRoutingAndNearTie(t *testing.T) {
+	norm := float32(math.Sqrt(5))
+	query := []float32{1 / norm, 2 / norm}
+	identityModel := newHnswCosineTestModel(t, "identity", usearch.F32, 1, query)
+	neighborModel := newHnswCosineTestModel(t, "neighbor", usearch.F32, 1, []float32{1, 0})
+	s := NewHnswSearch[float32](vectorindex.IndexConfig{Type: "hnsw", Usearch: identityModel.Index.GetConfig()}, vectorindex.IndexTableConfig{})
+
+	// Counterexample: raw order is neighbor(0.25), identity(0.5). Correcting identity to zero
+	// must preserve the selected entries but publish them in nondecreasing distance order.
+	// The duplicate key also proves that the producing model, not the key alone, routes identity.
+	results := []*hnswSearchResult[float32]{
+		{SearchResult: vectorindex.SearchResult{Id: 1, Distance: 0.25}, model: neighborModel},
+		{SearchResult: vectorindex.SearchResult{Id: 1, Distance: 0.5}, model: identityModel},
+	}
+	require.NoError(t, s.transformHnswResults(context.Background(), query, results, metric.DistFn_CosineDistance, metric.DistanceTransformHnsw))
+	require.Len(t, results, 2)
+	require.Same(t, identityModel, results[0].model)
+	require.Zero(t, results[0].Distance)
+	require.Same(t, neighborModel, results[1].model)
+	require.Equal(t, 0.25, results[1].Distance)
+}
+
+func TestHnswCosineIdentityMutationAndMissingKey(t *testing.T) {
+	norm := float32(math.Sqrt(5))
+	query := []float32{1 / norm, 2 / norm}
+	model := newHnswCosineTestModel(t, "lifecycle", usearch.F32, 1, query)
+	s := NewHnswSearch[float32](vectorindex.IndexConfig{Type: "hnsw", Usearch: model.Index.GetConfig()}, vectorindex.IndexTableConfig{})
+	identical, err := s.hasExactFloat32CosineIdentity(query, model, 1)
+	require.NoError(t, err)
+	require.True(t, identical)
+	identical, err = s.hasExactFloat32CosineIdentity(query, model, 42)
+	require.NoError(t, err)
+	require.False(t, identical)
+
+	require.NoError(t, model.Remove(1))
+	identical, err = s.hasExactFloat32CosineIdentity(query, model, 1)
+	require.NoError(t, err)
+	require.False(t, identical, "deleted values must not establish identity")
+	require.NoError(t, model.Add(2, []float32{1, 0}))
+	identical, err = s.hasExactFloat32CosineIdentity(query, model, 2)
+	require.NoError(t, err)
+	require.False(t, identical, "mutated content must not establish identity")
+	require.NoError(t, model.Add(3, query))
+	identical, err = s.hasExactFloat32CosineIdentity(query, model, 3)
+	require.NoError(t, err)
+	require.True(t, identical)
+}
+
+func TestHnswSearchCosineIdentityRejectsLossyStorage(t *testing.T) {
+	idxcfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(2)}
+	idxcfg.Usearch.Metric = usearch.Cosine
+	idxcfg.Usearch.Quantization = usearch.F16
+	uidx, err := usearch.NewIndex(idxcfg.Usearch)
+	require.NoError(t, err)
+	defer uidx.Destroy()
+	require.NoError(t, uidx.Reserve(1))
+	query := []float32{1, 0}
+	model := &HnswModel[float32]{Id: "lossy", Index: uidx}
+	require.NoError(t, model.Add(1, query))
+
+	// Even though the narrowed values compare equal after Get, they cannot prove that the
+	// original float32 inputs were identical, so the identity repair must remain disabled.
+	stored, err := uidx.Get(1, 1)
+	require.NoError(t, err)
+	require.Equal(t, query, stored)
+	s := NewHnswSearch[float32](idxcfg, vectorindex.IndexTableConfig{})
+	identical, err := s.hasExactFloat32CosineIdentity(query, model, 1)
+	require.NoError(t, err)
+	require.False(t, identical)
+}
+
+func TestHnswSearchCosineIdentityRejectsNarrowedFloat64(t *testing.T) {
+	query := []float64{0.1, 0.2}
+	model := newHnswCosineTestModel(t, "narrowed-f64", usearch.F64, 1, query)
+	stored, err := model.Index.Get(1, 1)
+	require.NoError(t, err)
+	require.Equal(t, []float32{0.1, 0.2}, stored)
+	require.NotEqual(t, query[0], float64(stored[0]), "float64-to-float32 narrowing must not prove exact input identity")
+	s := NewHnswSearch[float64](vectorindex.IndexConfig{Type: "hnsw", Usearch: model.Index.GetConfig()}, vectorindex.IndexTableConfig{})
+	identical, err := s.hasExactFloat32CosineIdentity(query, model, 1)
+	require.NoError(t, err)
+	require.False(t, identical)
+}
+
 // A cosine query is checked in the element type the index stores: a query that is normal in
 // float32 but zero once narrowed to float16 is rejected; bfloat16 keeps the float32 exponent.
 func TestHnswSearchCosineNarrowedQuery(t *testing.T) {
