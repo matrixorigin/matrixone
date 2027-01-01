@@ -9818,6 +9818,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	}
 	defer leaveBinding()
 	ctx.queryBlockOwner = ctx
+	defer ctx.restoreExpandedAliases()
 	if ctx.bindingRecurStmt() && ctx.cteState.recursiveRefQueryBlock == nil {
 		ctx.cteState.recursiveRefQueryBlock = ctx
 	}

@@ -1014,6 +1014,14 @@ type aliasItem struct {
 	astExpr tree.Expr
 }
 
+// aliasExpansion describes a wrapper that stands for a select item where the
+// query names it. name is the written name, nil when the wrapper is not stored
+// in the query's AST.
+type aliasExpansion struct {
+	projectPos int32
+	name       *tree.UnresolvedName
+}
+
 // headingPart keeps the syntax provenance needed when a CTAS heading is
 // normalized. Identifier text is lower-cased, while SQL string literals keep
 // their spelling because format strings are case-sensitive. Keeping the
@@ -1339,7 +1347,7 @@ type BindContext struct {
 	// HAVING alias is expanded and retains the selected projection position.
 	// Binders can therefore resolve a cloned alias expression to its exact
 	// projection instead of relying on an AST-wide aggregate cache.
-	aliasExpandedExprs map[*tree.ParenExpr]int32
+	aliasExpandedExprs map[*tree.ParenExpr]aliasExpansion
 	// groupConcatByExpr records the physical aggregate slot for each GROUP_CONCAT
 	// AST node. HAVING is bound before SELECT, so an alias may materialize the
 	// aggregate first; the later SELECT occurrence must reuse that exact slot.
