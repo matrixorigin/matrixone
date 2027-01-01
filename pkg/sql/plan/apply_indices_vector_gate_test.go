@@ -69,12 +69,118 @@ func TestVectorIndexSupportsContext(t *testing.T) {
 func TestVectorIndexSupportsContextProjectedMatch(t *testing.T) {
 	builder, scanID, projID := buildWrappedMatchGuardPlan(t, true)
 	scan, proj := builder.qry.Nodes[scanID], builder.qry.Nodes[projID]
-	for _, algo := range []string{catalog.MoIndexIvfFlatAlgo.ToString(), catalog.MoIndexHnswAlgo.ToString()} {
+	for _, algo := range []string{
+		catalog.MoIndexIvfFlatAlgo.ToString(),
+		catalog.MoIndexHnswAlgo.ToString(),
+		catalog.MoIndexCagraAlgo.ToString(),
+		catalog.MoIndexIvfpqAlgo.ToString(),
+	} {
 		require.False(t, builder.vectorIndexSupportsContext(&vectorSortContext{scanNode: scan, projNode: proj}, algo), algo)
 		require.False(t, builder.vectorIndexSupportsContext(&vectorSortContext{scanNode: scan, childNode: proj}, algo), algo)
 	}
 	plainProj := &planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{scanID}}
 	require.True(t, builder.vectorIndexSupportsContext(&vectorSortContext{scanNode: scan, projNode: plainProj}, catalog.MoIndexHnswAlgo.ToString()))
+}
+
+// A projected MATCH in projNode that references scanNode columns through a detachable
+// childNode must be resolved into scanNode's binding space before checking coverage.
+func TestVectorIndexSupportsContextChildProjectMatch(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_SELECT, newFullTextJoinMockCompilerContext(t), false, true)
+	ctx := NewBindContext(builder, nil)
+	scanTag := builder.genNewBindTag()
+	childTag := builder.genNewBindTag()
+	projTag := builder.genNewBindTag()
+
+	tableDef := makeFullTextJoinTestTableDef("ft", true)
+	needleFilter := makeFullTextMatchExpr("needle", 0, tableDef, scanTag, []int32{2, 3})
+	scanID := builder.appendNode(makeFullTextJoinTestScan(tableDef, scanTag, []*planpb.Expr{needleFilter}), ctx)
+	scan := builder.qry.Nodes[scanID]
+
+	childProj := &planpb.Node{
+		NodeType:    planpb.Node_PROJECT,
+		Children:    []int32{scanID},
+		BindingTags: []int32{childTag},
+		ProjectList: []*planpb.Expr{
+			ftjColExpr(tableDef, scanTag, 0),
+			ftjColExpr(tableDef, scanTag, 2), // title at child ColPos 1
+			ftjColExpr(tableDef, scanTag, 3), // body  at child ColPos 2
+		},
+	}
+	childID := builder.appendNode(childProj, ctx)
+
+	makeChildMatch := func(term string) *planpb.Node {
+		titleRef := &planpb.Expr{
+			Typ:  tableDef.Cols[2].Typ,
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: childTag, ColPos: 1, Name: "title"}},
+		}
+		bodyRef := &planpb.Expr{
+			Typ:  tableDef.Cols[3].Typ,
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: childTag, ColPos: 2, Name: "body"}},
+		}
+		matchExpr := &planpb.Expr{
+			Typ: planpb.Type{Id: 10},
+			Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{ObjName: "fulltext_match"},
+				Args: []*planpb.Expr{
+					makePlan2StringConstExprWithType(term, false),
+					makePlan2Int64ConstExprWithType(0),
+					titleRef,
+					bodyRef,
+				},
+			}},
+		}
+		return &planpb.Node{
+			NodeType:    planpb.Node_PROJECT,
+			Children:    []int32{childID},
+			BindingTags: []int32{projTag},
+			ProjectList: []*planpb.Expr{matchExpr},
+		}
+	}
+
+	indepProj := makeChildMatch("special")
+	coveredProj := makeChildMatch("needle")
+	for _, algo := range []string{
+		catalog.MoIndexIvfFlatAlgo.ToString(),
+		catalog.MoIndexHnswAlgo.ToString(),
+		catalog.MoIndexCagraAlgo.ToString(),
+		catalog.MoIndexIvfpqAlgo.ToString(),
+	} {
+		require.False(t, builder.vectorIndexSupportsContext(&vectorSortContext{
+			scanNode: scan, childNode: childProj, projNode: indepProj,
+		}, algo), "independent MATCH through childNode must decline %s", algo)
+		require.True(t, builder.vectorIndexSupportsContext(&vectorSortContext{
+			scanNode: scan, childNode: childProj, projNode: coveredProj,
+		}, algo), "covered MATCH through childNode must allow %s", algo)
+	}
+}
+
+func BenchmarkVectorIndexSupportsContextPlain(b *testing.B) {
+	algo := catalog.MoIndexHnswAlgo.ToString()
+	for _, withFT := range []bool{false, true} {
+		name := "no_fulltext_index"
+		if withFT {
+			name = "hybrid_no_match"
+		}
+		b.Run(name, func(b *testing.B) {
+			builder := &QueryBuilder{}
+			tableDef := makeFullTextJoinTestTableDef("vec_plain", withFT)
+			scan := makeFullTextJoinTestScan(tableDef, 1, []*planpb.Expr{
+				ftjColExpr(tableDef, 1, 0),
+			})
+			proj := &planpb.Node{
+				NodeType:    planpb.Node_PROJECT,
+				ProjectList: []*planpb.Expr{ftjColExpr(tableDef, 1, 0)},
+			}
+			vctx := &vectorSortContext{scanNode: scan, projNode: proj}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if !builder.vectorIndexSupportsContext(vctx, algo) {
+					b.Fatal("expected plain vector context to be supported")
+				}
+			}
+		})
+	}
 }
 
 func TestCheckVectorSearchMode(t *testing.T) {
