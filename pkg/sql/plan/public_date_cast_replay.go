@@ -235,7 +235,8 @@ func (s *publicDateCheckSyntax) Enter(expr tree.Expr) (tree.Expr, bool) {
 		s.supported = s.supported && isPublicDateCast(node)
 	case *tree.UnresolvedName, *tree.NumVal, *tree.ParenExpr,
 		*tree.AndExpr, *tree.OrExpr, *tree.NotExpr,
-		*tree.IsNullExpr, *tree.IsNotNullExpr, *tree.IsUnknownExpr, *tree.IsNotUnknownExpr:
+		*tree.IsNullExpr, *tree.IsNotNullExpr, *tree.IsUnknownExpr, *tree.IsNotUnknownExpr,
+		*tree.IsTrueExpr, *tree.IsFalseExpr, *tree.IsNotTrueExpr, *tree.IsNotFalseExpr:
 	default:
 		s.supported = false
 	}
