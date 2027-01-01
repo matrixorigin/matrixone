@@ -273,7 +273,7 @@ func TestCastSignedGeneratedColumnShowCreateRoundTrip(t *testing.T) {
 	proc := mock.CurrentContext().GetProcess()
 	input := batch.NewWithSize(1)
 	defer input.Clean(proc.Mp())
-	input.Vecs[0] = vector.NewVec(types.T_time.ToTypeWithScale(6))
+	input.Vecs[0] = vector.NewVec(types.T_time.ToTypeWithScale(6), proc.Mp())
 	values := []types.Time{
 		types.TimeFromClock(false, 12, 34, 56, 499999),
 		types.TimeFromClock(false, 12, 34, 56, 500000),
