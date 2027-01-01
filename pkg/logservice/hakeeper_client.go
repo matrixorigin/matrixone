@@ -1376,7 +1376,9 @@ func connectByReverseProxy(
 	discoveryAddress string,
 	cfg HAKeeperClientConfig,
 ) (*hakeeperClient, error) {
-	si, ok, err := GetShardInfo(sid, discoveryAddress, hakeeper.DefaultHAKeeperShardID)
+	// As GetShardInfo, with the options of the connection.
+	si, ok, err := getShardInfoWithContext(addBackendOptions(context.Background(), cfg.BackendOptions),
+		sid, discoveryAddress, hakeeper.DefaultHAKeeperShardID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1405,6 +1407,7 @@ func connectToHAKeeper(
 	if len(targets) == 0 {
 		return nil, nil
 	}
+	ctx = addBackendOptions(ctx, cfg.BackendOptions)
 
 	pool := &sync.Pool{}
 	pool.New = func() interface{} {

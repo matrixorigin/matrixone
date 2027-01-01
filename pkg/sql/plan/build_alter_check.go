@@ -145,6 +145,10 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 				column = opt.NewColumn
 			case *tree.AlterTableRenameColumnClause:
 				renameAlterPrimaryColumn(livePrimary, opt.OldColumnName.ColName(), opt.NewColumnName.ColName())
+			case *tree.AlterOptionRenameIndex:
+				if old, ok := resolveIndexName(current.Indexes, opt.OldName); ok {
+					ApplyIndexRename(current.Indexes, old, opt.NewName)
+				}
 			case *tree.AlterOptionAdd:
 				switch def := opt.Def.(type) {
 				case *tree.CheckIndex:
@@ -285,6 +289,14 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 			applyInlineConstraints(option)
 		case *tree.AlterTableRenameColumnClause:
 			renameAlterPrimaryColumn(primaryColumns, opt.OldColumnName.ColName(), opt.NewColumnName.ColName())
+		case *tree.AlterOptionRenameIndex:
+			old, next := indexNameKey(opt.OldName), indexNameKey(opt.NewName)
+			for _, names := range []map[string]bool{indexNames, unique, pendingUniqueNames} {
+				if names[old] {
+					delete(names, old)
+					names[next] = true
+				}
+			}
 		case *tree.AlterOptionAdd:
 			switch def := opt.Def.(type) {
 			case *tree.CheckIndex:

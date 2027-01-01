@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/chaos"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/xcall"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -468,6 +469,26 @@ func (c *Config) createFileServiceWithCreator(
 
 	completed = true
 	return fs, nil
+}
+
+// initHAKeeperSecurity reads the certificate files of the service, for the service
+// and for its HAKeeper and log service clients.
+func (c *Config) initHAKeeperSecurity(st metadata.ServiceType) error {
+	var security *morpc.SecurityConfig
+	switch st {
+	case metadata.ServiceType_CN:
+		security = &c.CN.Security
+	case metadata.ServiceType_TN:
+		c.getTNServiceConfig() // merges the two TN sections
+		if c.TN_please_use_getTNServiceConfig != nil {
+			security = &c.TN_please_use_getTNServiceConfig.Security
+		}
+	case metadata.ServiceType_LOG:
+		security = &c.LogService.Security
+	case metadata.ServiceType_PROXY:
+		security = &c.ProxyConfig.Security
+	}
+	return c.HAKeeperClient.InitSecurity(st, security)
 }
 
 func (c *Config) getLogServiceConfig() logservice.Config {
