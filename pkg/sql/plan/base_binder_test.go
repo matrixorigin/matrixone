@@ -368,6 +368,32 @@ func TestIsPositiveIntegerLiteral(t *testing.T) {
 	}
 }
 
+func TestRegexpInstrReturnOptionBinding(t *testing.T) {
+	for _, tc := range []struct {
+		option  string
+		wantErr uint16
+	}{
+		{"abs(-2)", moerr.ErrWrongArguments},
+		{"1.5", moerr.ErrWrongArguments},
+		{"cast(18446744073709551615 as unsigned)", moerr.ErrWrongArguments},
+		{"if(true,18446744073709551615,0)", moerr.ErrWrongArguments},
+		{"case when false then 1 else cast(18446744073709551615 as unsigned) + 1 end", moerr.ErrOutOfRange},
+		{"if(false,18446744073709551615,1)", 0},
+		{"'1.9'", 0},
+		{"if(true, null, 2)", 0},
+		{"n_regionkey", 0},
+		{"?", 0},
+	} {
+		sql := "select regexp_instr(n_name, 'b', 1, 1, " + tc.option + ") from nation limit 0"
+		_, err := runOneStmt(newTestOptimizer(t), t, "prepare stmt from '"+strings.ReplaceAll(sql, "'", "''")+"'")
+		if tc.wantErr == 0 {
+			require.NoError(t, err, sql)
+		} else {
+			require.True(t, moerr.IsMoErrCode(err, tc.wantErr), "%s: %v", sql, err)
+		}
+	}
+}
+
 func TestValidateNthValueArgsRejectsInvalidShape(t *testing.T) {
 	err := validateNthValueArgs(context.Background(), nil, nil)
 	require.Error(t, err)

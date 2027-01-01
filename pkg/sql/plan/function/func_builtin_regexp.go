@@ -1384,7 +1384,7 @@ func (op *opBuiltInRegexp) builtInRegexpPredicate(
 			// MySQL validates a present match_type before a NULL pattern or
 			// subject can determine the row result.
 			var err error
-			pureMatchType, err = getPureMatchType(matchTypeString)
+			pureMatchType, err = getPureMatchType("regexp_like", matchTypeString)
 			if err != nil {
 				return err
 			}
@@ -1563,7 +1563,7 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 					continue
 				}
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(matchType))
+				pureMatchType, err = getPureMatchType("regexp_substr", functionUtil.QuickBytesToStr(matchType))
 				if err != nil {
 					return err
 				}
@@ -1712,7 +1712,15 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 	case 5, 6:
 		positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
 		occurrences := vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
-		resultOption := vector.GenerateFunctionFixedTypeParameter[int8](parameters[4])
+		// Previously bound plans may still carry an INT8 return option.
+		var resultOption vector.FunctionParameterWrapper[int64]
+		var legacyOption vector.FunctionParameterWrapper[int8]
+		if parameters[4].GetType().Oid == types.T_int8 {
+			legacyOption = vector.GenerateFunctionFixedTypeParameter[int8](parameters[4])
+		} else {
+			resultOption = vector.GenerateFunctionFixedTypeParameter[int64](parameters[4])
+		}
+		constantOption := parameters[4].IsConst()
 		var matchTypes vector.FunctionParameterWrapper[types.Varlena]
 		if len(parameters) == 6 {
 			matchTypes = vector.GenerateFunctionStrParameter(parameters[5])
@@ -1722,7 +1730,23 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 			v2, null2 := p2.GetStrValue(i)
 			pos, null3 := positions.GetValue(i)
 			ocur, null4 := occurrences.GetValue(i)
-			resOp, null5 := resultOption.GetValue(i)
+			var option int64
+			var null5 bool
+			if legacyOption != nil {
+				v, null := legacyOption.GetValue(i)
+				option, null5 = int64(v), null
+			} else {
+				option, null5 = resultOption.GetValue(i)
+			}
+			// MySQL checks constant options before matching. A row expression
+			// chooses the end position for any nonzero value.
+			var resOp int8
+			if !null5 && option != 0 {
+				if constantOption && !ValidRegexpInstrReturnOption(option) {
+					return moerr.NewRegexpReturnOptionError(moerr.Context())
+				}
+				resOp = 1
+			}
 			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			pureMatchType := ""
 			if len(parameters) == 6 {
@@ -1734,7 +1758,7 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 					continue
 				}
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(matchType))
+				pureMatchType, err = getPureMatchType("regexp_instr", functionUtil.QuickBytesToStr(matchType))
 				if err != nil {
 					return err
 				}
@@ -1881,7 +1905,7 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 					continue
 				}
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(matchType))
+				pureMatchType, err = getPureMatchType("regexp_replace", functionUtil.QuickBytesToStr(matchType))
 				if err != nil {
 					return err
 				}
@@ -2660,6 +2684,7 @@ func (rs *regexpSet) regularSubstrWithMatchType(
 	subjectIsBinary bool,
 	pureMatchType string,
 ) (match bool, substr string, err error) {
+	occurrence = max(1, occurrence)
 	if rs.requiresRegexp2(pat, pureMatchType, subjectIsBinary) {
 		return rs.regexp2SubstrWithMatchType(
 			pat, str, pos, occurrence, subjectIsBinary, pureMatchType)
@@ -2672,11 +2697,7 @@ func (rs *regexpSet) regularSubstrWithMatchType(
 	// check position
 	startByte, ok := regexpSearchStartByte(str, pos, subjectIsBinary)
 	if !ok {
-		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, regexpSubjectLength(str, subjectIsBinary))
-	}
-	// check occurrence
-	if occurrence < 1 {
-		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
+		return false, "", regexpPositionError("regexp_substr", pos)
 	}
 	selected, found, err := rs.regexpNthMatchAtOrAfterWithMatchType(
 		reg, pat, str, startByte, subjectIsBinary, occurrence, pureMatchType)
@@ -2708,6 +2729,10 @@ func (rs *regexpSet) regularReplaceWithMatchType(
 	if err = validateRegexpPattern(pat); err != nil {
 		return "", err
 	}
+	// Zero replaces every match; negative values select the first.
+	if occurrence < 0 {
+		occurrence = 1
+	}
 	if rs.requiresRegexp2(pat, pureMatchType, subjectIsBinary) {
 		return rs.regexp2ReplaceWithMatchType(
 			pat, str, repl, pos, occurrence, subjectIsBinary, pureMatchType)
@@ -2720,11 +2745,7 @@ func (rs *regexpSet) regularReplaceWithMatchType(
 	// check position
 	startByte, ok := regexpSearchStartByte(str, pos, subjectIsBinary)
 	if !ok {
-		return "", moerr.NewInvalidInputNoCtxf("regexp_replace: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, regexpSubjectLength(str, subjectIsBinary))
-	}
-	// check occurrence
-	if occurrence < 0 {
-		return "", moerr.NewInvalidInputNoCtxf("regexp_replace have Index out of bounds in regular expression search, return occurrence %d", occurrence)
+		return "", regexpPositionError("regexp_replace", pos)
 	}
 
 	// MySQL returns an empty subject unchanged, even for a regexp such as ^$
@@ -2810,6 +2831,10 @@ func (rs *regexpSet) regularInstrWithMatchType(
 	subjectIsBinary bool,
 	pureMatchType string,
 ) (index int64, err error) {
+	if !ValidRegexpInstrReturnOption(int64(retOption)) {
+		return 0, moerr.NewRegexpReturnOptionError(moerr.Context())
+	}
+	occurrence = max(1, occurrence)
 	if rs.requiresRegexp2(pat, pureMatchType, subjectIsBinary) {
 		return rs.regexp2InstrWithMatchType(
 			pat, str, pos, occurrence, retOption, subjectIsBinary, pureMatchType)
@@ -2822,15 +2847,7 @@ func (rs *regexpSet) regularInstrWithMatchType(
 	// check position
 	startByte, ok := regexpInstrSearchStartByte(str, pos, subjectIsBinary)
 	if !ok {
-		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, regexpSubjectLength(str, subjectIsBinary))
-	}
-	// check occurrence
-	if occurrence < 1 {
-		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
-	}
-	// check retOption
-	if retOption < 0 || retOption > 1 {
-		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr have Index out of bounds in regular expression search, return option %d", retOption)
+		return 0, moerr.NewRegexpIndexOutOfBoundsNoCtx()
 	}
 
 	// MySQL REGEXP_INSTR rebases its matcher subject at pos. This is
@@ -2850,6 +2867,19 @@ func (rs *regexpSet) regularInstrWithMatchType(
 	matchOffset := match[retOption]
 	return regexpSuffixByteOffsetToPosition(
 		searchSubject, pos, matchOffset, subjectIsBinary), nil
+}
+
+// ValidRegexpInstrReturnOption checks a constant option before it is narrowed
+// to the matcher's start/end index. Row expressions accept any nonzero value.
+func ValidRegexpInstrReturnOption(option int64) bool {
+	return option == 0 || option == 1
+}
+
+func regexpPositionError(function string, pos int64) error {
+	if pos < 1 {
+		return moerr.NewWrongParametersToNativeFctNoCtx(function)
+	}
+	return moerr.NewRegexpIndexOutOfBoundsNoCtx()
 }
 
 // regexpSearchStartByte 将 SQL 的一基起点转换为字节偏移，包含原串末尾。
@@ -3518,7 +3548,7 @@ func regexpMatchCompiled(reg *regexp.Regexp, str string, binary, binaryCaseFold 
 }
 
 func (rs *regexpSet) regularLikeWithMode(pat string, str string, matchType string, binary bool) (bool, error) {
-	pureMatchType, err := getPureMatchType(matchType)
+	pureMatchType, err := getPureMatchType("regexp_like", matchType)
 	if err != nil {
 		return false, err
 	}
@@ -3550,7 +3580,7 @@ func (rs *regexpSet) regularLikeWithMode(pat string, str string, matchType strin
 // Binary operands default to case-sensitive matching, but an explicit i or c
 // still overrides that default.  The rightmost case flag wins in both domains;
 // high bytes use MySQL's Windows-1252 binary facade while explicit i is active.
-func getPureMatchType(input string) (string, error) {
+func getPureMatchType(function, input string) (string, error) {
 	retstring := ""
 	caseType := ""
 	foundn := false
@@ -3584,7 +3614,7 @@ func getPureMatchType(input string) (string, error) {
 				foundu = true
 			}
 		default:
-			return "", moerr.NewInvalidInputNoCtx("regexp_like got invalid match_type input!")
+			return "", moerr.NewWrongArguments(moerr.Context(), function)
 		}
 	}
 
