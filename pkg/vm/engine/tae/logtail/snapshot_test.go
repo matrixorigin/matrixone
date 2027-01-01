@@ -981,20 +981,26 @@ func TestSnapshotMetaDroppedAccountCatalog(t *testing.T) {
 	defer fs.Close(ctx)
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
+	defer func() {
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, mp.OnHeapCurrNB())
+	}()
 	const owner uint32 = 42
 	ts := types.BuildTS(20, 0)
 	drop := types.BuildTS(30, 1)
 	// Use real objects so column selection, old layouts and mixed sources
 	// exercise the same path as a checkpoint scan.
-	write := func(name, kind string, level types.Enum, targets ...uint64) objectio.ObjectStats {
+	write := func(t *testing.T, name, kind string, level types.Enum, targets ...uint64) objectio.ObjectStats {
 		t.Helper()
 		cols := []uint16{ColSName, ColTS, ColLevel, ColObjId}
 		if kind != "" {
 			cols = append(cols, ColKind)
 		}
 		writer := ioutil.ConstructWriter(0, cols, -1, false, false, fs)
-		for _, target := range targets {
+		writeBlock := func(target uint64) {
+			t.Helper()
 			b := batch.NewWithSize(len(cols))
+			defer b.Clean(mp)
 			for i, col := range cols {
 				typ := types.T_varchar.ToType()
 				if int(col) < len(snapshotSchemaTypes) {
@@ -1011,14 +1017,16 @@ func TestSnapshotMetaDroppedAccountCatalog(t *testing.T) {
 			}
 			b.SetRowCount(1)
 			_, err := writer.WriteBatch(b)
-			b.Clean(mp)
 			require.NoError(t, err)
+		}
+		for _, target := range targets {
+			writeBlock(target)
 		}
 		_, _, err := writer.Sync(ctx)
 		require.NoError(t, err)
 		return writer.GetObjectStats()
 	}
-	ordinary := write("same", "user", SnapshotTypeAccount, uint64(owner))
+	ordinary := write(t, "same", "user", SnapshotTypeAccount, uint64(owner))
 	add := func(sm *SnapshotMeta, id uint64, obj objectio.ObjectStats) {
 		if sm.objects[id] == nil {
 			sm.objects[id] = make(map[objectio.Segmentid]*objectInfo)
@@ -1055,7 +1063,7 @@ func TestSnapshotMetaDroppedAccountCatalog(t *testing.T) {
 	})
 	t.Run("mixed targets in separate blocks", func(t *testing.T) {
 		sm := makeMeta()
-		mixed := write("mixed", "user", SnapshotTypeAccount, uint64(owner), 77)
+		mixed := write(t, "mixed", "user", SnapshotTypeAccount, uint64(owner), 77)
 		require.Equal(t, uint32(2), mixed.BlkCnt())
 		add(sm, 100, mixed)
 		result := scan(t, sm)
@@ -1065,7 +1073,7 @@ func TestSnapshotMetaDroppedAccountCatalog(t *testing.T) {
 	t.Run("catalog read failure", func(t *testing.T) {
 		sm := makeMeta()
 		sm.tableIDIndex[200] = &tableInfo{tid: 200, accountID: catalog.System_Account}
-		add(sm, 200, write("retained", "user", SnapshotTypeAccount, 77))
+		add(sm, 200, write(t, "retained", "user", SnapshotTypeAccount, 77))
 		loc := ordinary.ObjectLocation()
 		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
 		require.NoError(t, err)
@@ -1148,7 +1156,7 @@ func TestSnapshotMetaDroppedAccountCatalog(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sm := makeMeta()
-			add(sm, 100, write(tc.name, tc.kind, tc.level, tc.target))
+			add(sm, 100, write(t, tc.name, tc.kind, tc.level, tc.target))
 			result := scan(t, sm)
 			require.NotEmpty(t, result.account[owner])
 			if tc.level == SnapshotTypeTable {
