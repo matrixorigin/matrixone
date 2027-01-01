@@ -213,7 +213,7 @@ func TestCorrelatedRollupEnumSetColumnIdentity(t *testing.T) {
 			defer stmt.Free()
 			clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
 			expandRollupGroupByForTest(clause.GroupBy)
-			var projected []bool
+			projected := make([]bool, 0, len(clause.GroupBy.GroupByExprsList))
 			for _, set := range clause.GroupBy.GroupByExprsList {
 				ctx := NewBindContext(builder, outer)
 				branch := *clause.GroupBy
