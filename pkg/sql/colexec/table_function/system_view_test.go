@@ -146,7 +146,7 @@ func Test_gettingInfo(t *testing.T) {
 			qt qclient.QueryClient,
 			genRequest func() *query.Request,
 			handleValidResponse func(string, *query.Response),
-			handleInvalidResponse func(string)) error {
+			handleInvalidResponse func(string, error)) error {
 			req := genRequest()
 			fmt.Println(">>>>>", *req)
 			resp := &query.Response{

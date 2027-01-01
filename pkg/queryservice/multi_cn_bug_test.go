@@ -24,6 +24,7 @@ import (
 	"github.com/lni/goutils/leaktest"
 	"github.com/stretchr/testify/assert"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
@@ -89,22 +90,6 @@ func TestRequestMultipleCn_Bug1_NodeConnectionFailed(t *testing.T) {
 	})
 }
 
-// TestRequestMultipleCn_ContextTimeout verifies that when context times out
-// while waiting for CN responses, RequestMultipleCn correctly returns a
-// context deadline exceeded error.
-//
-// This tests the error path at query_service.go:203-209:
-//
-//	case <-ctx.Done():
-//	    retErr = moerr.NewInternalError(ctx, "RequestMultipleCn : context deadline exceeded")
-//	    failedNodes = append(failedNodes, fmt.Sprintf("%d nodes timeout", nodesLeft))
-//	    break loop
-//
-// Real-world scenarios:
-// - Long-running distributed queries timeout
-// - Slow CN nodes cause query timeout
-// - Network latency causes timeout
-// - Verifies error summary log includes timeout information
 func TestRequestMultipleCn_ContextTimeout(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
@@ -152,9 +137,6 @@ func TestRequestMultipleCn_ContextTimeout(t *testing.T) {
 		}
 
 		// Verify context timeout is correctly handled
-		// Note: When using cancel(), the error may be "context canceled",
-		// but the code path at line 309 sets "context deadline exceeded".
-		// Both indicate context termination, which is what we're testing.
 		assert.Error(t, err, "Should return error when context times out")
 		// Accept both "context canceled" (from cancel()) and "context deadline exceeded" (from timeout)
 		errStr := err.Error()
@@ -190,7 +172,7 @@ func TestRequestMultipleCn_HandlerPanic(t *testing.T) {
 			panic("intentional panic for testing")
 		}
 
-		handleInvalidResponse := func(nodeAddr string) {
+		handleInvalidResponse := func(nodeAddr string, _ error) {
 			invalidCallCount++
 			invalidNodes = append(invalidNodes, nodeAddr)
 		}
@@ -248,7 +230,7 @@ func TestRequestMultipleCn_MixedFailures(t *testing.T) {
 			}
 		}
 
-		handleInvalidResponse := func(nodeAddr string) {
+		handleInvalidResponse := func(nodeAddr string, _ error) {
 			invalidNodes = append(invalidNodes, nodeAddr)
 		}
 
@@ -466,7 +448,7 @@ func TestRequestMultipleCn_InvalidResponseCallback(t *testing.T) {
 			// Normal processing
 		}
 
-		handleInvalidResponse := func(nodeAddr string) {
+		handleInvalidResponse := func(nodeAddr string, _ error) {
 			invalidNodes = append(invalidNodes, nodeAddr)
 		}
 
@@ -506,7 +488,7 @@ func TestRequestMultipleCn_FailedNodesOnlyRealAddresses(t *testing.T) {
 			// Won't be called due to timeout
 		}
 
-		handleInvalidResponse := func(nodeAddr string) {
+		handleInvalidResponse := func(nodeAddr string, _ error) {
 			capturedFailedNodes = append(capturedFailedNodes, nodeAddr)
 		}
 
@@ -530,9 +512,6 @@ func TestRequestMultipleCn_FailedNodesOnlyRealAddresses(t *testing.T) {
 		}
 
 		// Verify error
-		// Note: When using cancel(), the error may be "context canceled",
-		// but the code path at line 309 sets "context deadline exceeded".
-		// Both indicate context termination, which is what we're testing.
 		assert.Error(t, err, "Should return error on timeout")
 		// Accept both "context canceled" (from cancel()) and "context deadline exceeded" (from timeout)
 		errStr := err.Error()
@@ -552,146 +531,48 @@ func TestRequestMultipleCn_FailedNodesOnlyRealAddresses(t *testing.T) {
 	})
 }
 
-// TestRequestMultipleCn_TimeoutOverrideLogging verifies that when context times out
-// after a connection error has been recorded, the timeout override is logged.
-//
-// This test covers the code path at query_service.go:302-308 where a timeout error
-// overrides a previous connection error and logs the override for debugging.
-//
-// The test uses event-based synchronization (no sleep/random factors) to ensure:
-// 1. A connection error occurs first (sets retErr)
-// 2. Then context is canceled (triggers <-ctx.Done())
-// 3. The timeout override logging path is executed (retErr != nil branch)
-func TestRequestMultipleCn_TimeoutOverrideLogging(t *testing.T) {
-	defer leaktest.AfterTest(t)()
-
-	cn := metadata.CNService{ServiceID: "test_timeout_override"}
-	runTestWithQueryService(t, cn, nil, func(cli client.QueryClient, addr string) {
-		// Use WithTimeout with a very long deadline to avoid timing issues on slow systems.
-		// The actual cancellation is controlled precisely via events, not by timeout.
-		// morpc's Future requires a deadline, but we cancel immediately after connection error,
-		// so the long timeout will never be reached.
-		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Hour)
-		defer cancel()
-
-		// Simulate 2 CN nodes:
-		// - node1: valid address (will succeed)
-		// - node2: non-existent socket (will fail immediately, setting retErr)
-		// Strategy: Cancel context immediately after node2 fails, before node1's response
-		// is processed. This ensures that when <-ctx.Done() is triggered, retErr != nil.
-		node1 := addr
-		node2 := fmt.Sprintf("unix:///tmp/nonexistent-%d.sock", time.Now().Nanosecond())
-
-		// Event-based synchronization: signal when connection error is processed by main loop
-		// Use a buffered channel to avoid blocking if signal is sent before we wait
-		connectionErrorProcessed := make(chan struct{}, 1)
-
-		var successCount int
-		genRequest := func() *pb.Request {
-			req := cli.NewRequest(pb.CmdMethod_GetCacheInfo)
-			req.GetCacheInfoRequest = &pb.GetCacheInfoRequest{}
-			return req
-		}
-
-		// Normal response handling - no blocking needed
-		handleValidResponse := func(nodeAddr string, rsp *pb.Response) {
-			if rsp != nil && rsp.GetCacheInfoResponse != nil {
-				successCount++
-			}
-		}
-
-		// Monitor connection errors: signal when node2's error is processed by main loop
-		// This happens in query_service.go:226, after the error response is received
-		handleInvalidResponse := func(nodeAddr string) {
-			if nodeAddr == node2 {
-				// Connection error has been processed, retErr is now set
-				// Signal that retErr is set (non-blocking due to buffered channel)
-				select {
-				case connectionErrorProcessed <- struct{}{}:
-				default:
-					// Channel already has signal, ignore
-				}
-			}
-		}
-
-		// Start RequestMultipleCn in a goroutine
-		var err error
-		done := make(chan struct{})
-		go func() {
-			err = RequestMultipleCn(ctx, []string{node1, node2}, cli, genRequest, handleValidResponse, handleInvalidResponse)
-			close(done)
-		}()
-
-		// Step 1: Wait for connection error to be processed (node2 fails, retErr is set)
-		// This is event-based synchronization - we wait for handleInvalidResponse to be called
-		// which happens after the error response is processed by the main loop at line 226.
-		// This ensures retErr is set before we cancel the context.
-		select {
-		case <-connectionErrorProcessed:
-			// Connection error processed, retErr is now set
-		case <-done:
-			// RequestMultipleCn completed before connection error was processed
-			// This can happen if node1 responds very quickly and node2 error happens later
-			// In this case, the test still verifies the error handling, but timeout override
-			// path may not be executed. We accept this as it's still a valid scenario.
-		case <-time.After(10 * time.Second):
-			t.Fatal("Connection error not processed within 10s - test protection timeout")
-		}
-
-		// Step 2: Cancel context immediately to trigger <-ctx.Done()
-		// At this point:
-		// - retErr is set (connection error from node2 has been processed)
-		// - node1's response may or may not have arrived yet
-		// - If node1's response hasn't arrived: main loop is waiting, <-ctx.Done() triggers with retErr != nil
-		// - If node1's response has arrived: it may be processed, but <-ctx.Done() can still trigger
-		//   in the next iteration if responsesReceived < validNodes
-		// The key is: when <-ctx.Done() is triggered, retErr != nil, so the logging path is executed
-		cancel()
-
-		// Wait for RequestMultipleCn to complete with 10s protection
-		select {
-		case <-done:
-			// Test completed
-		case <-time.After(10 * time.Second):
-			t.Fatal("Test hung - 10s protection triggered")
-		}
-
-		// Verify that an error is returned
-		assert.Error(t, err, "Should return error")
-		// The code path at line 302-308 should be covered because:
-		// 1. retErr != nil (connection error from node2)
-		// 2. <-ctx.Done() triggered (context canceled)
-		// 3. When <-ctx.Done() is selected, retErr != nil, so the logging branch is executed
-	})
+type failedQueryClient struct {
+	err      error
+	response *pb.Response
+	released []*pb.Response
 }
 
-type deadlineExceededQueryClient struct{}
+func (*failedQueryClient) ServiceID() string { return "failed-query-test" }
 
-var _ client.QueryClient = deadlineExceededQueryClient{}
-
-func (deadlineExceededQueryClient) ServiceID() string { return "deadline-exceeded-test" }
-
-func (deadlineExceededQueryClient) SendMessage(
-	context.Context,
-	string,
-	*pb.Request,
-) (*pb.Response, error) {
-	return nil, context.DeadlineExceeded
+func (c *failedQueryClient) SendMessage(context.Context, string, *pb.Request) (*pb.Response, error) {
+	return c.response, c.err
 }
 
-func (deadlineExceededQueryClient) NewRequest(method pb.CmdMethod) *pb.Request {
+func (*failedQueryClient) NewRequest(method pb.CmdMethod) *pb.Request {
 	return &pb.Request{CmdMethod: method}
 }
 
-func (deadlineExceededQueryClient) Release(*pb.Response) {}
+func (c *failedQueryClient) Release(r *pb.Response) { c.released = append(c.released, r) }
+func (*failedQueryClient) Close() error             { return nil }
 
-func (deadlineExceededQueryClient) Close() error { return nil }
+func TestRequestMultipleCn_CancelAfterFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// RefreshSessionAuth can return both a response and an error.
+	qc := &failedQueryClient{err: moerr.NewBackendCannotConnectNoCtx(), response: &pb.Response{}}
+	err := RequestMultipleCn(ctx, []string{"cn"}, qc,
+		func() *pb.Request { return qc.NewRequest(pb.CmdMethod_RefreshSessionAuth) },
+		func(string, *pb.Response) { t.Error("unexpected success") },
+		func(addr string, cause error) {
+			assert.Equal(t, "cn", addr)
+			assert.Same(t, qc.err, cause)
+			// Cancel only after the transport failure has reached the collector.
+			cancel()
+		})
+	assert.EqualError(t, err, "internal error: RequestMultipleCn : context canceled")
+	assert.Equal(t, []*pb.Response{qc.response}, qc.released)
+}
 
 // TestRequestMultipleCn_ResponseErrorWithDeadlineExceeded verifies that a
 // deadline error returned by QueryClient is promoted to the distributed
 // request's deadline error, even when the caller context is still active.
 func TestRequestMultipleCn_ResponseErrorWithDeadlineExceeded(t *testing.T) {
-	qt := deadlineExceededQueryClient{}
+	qt := &failedQueryClient{err: context.DeadlineExceeded}
 	var successCount int
 
 	err := RequestMultipleCn(

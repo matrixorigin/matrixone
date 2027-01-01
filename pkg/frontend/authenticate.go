@@ -4517,7 +4517,7 @@ func postDropSuspendAccount(
 		}
 	}
 
-	handleInvalidResponse := func(nodeAddr string) {
+	handleInvalidResponse := func(nodeAddr string, _ error) {
 		retErr = moerr.NewInternalError(ctx,
 			fmt.Sprintf("kill connection for account %s failed on node %s", accountName, nodeAddr))
 	}
@@ -12589,7 +12589,7 @@ func postAlterSessionStatus(
 		}
 	}
 
-	handleInvalidResponse := func(nodeAddr string) {
+	handleInvalidResponse := func(nodeAddr string, _ error) {
 		retErr = moerr.NewInternalError(ctx,
 			fmt.Sprintf("alter account status for account %s failed on node %s", accountName, nodeAddr))
 	}

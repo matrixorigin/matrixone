@@ -15,13 +15,17 @@
 package table_function
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,4 +56,103 @@ func TestMySQLProcessListRows(t *testing.T) {
 	require.True(t, s.batch.Vecs[2].GetNulls().Contains(1))
 	require.Equal(t, "select 1", s.batch.Vecs[3].GetStringAt(0))
 	require.True(t, s.batch.Vecs[3].GetNulls().Contains(1))
+}
+
+type processListClient struct {
+	mockQueryService
+}
+
+func (*processListClient) NewRequest(method query.CmdMethod) *query.Request {
+	return &query.Request{CmdMethod: method}
+}
+
+func (*processListClient) SendMessage(ctx context.Context, addr string, req *query.Request) (*query.Response, error) {
+	if req.CmdMethod != query.CmdMethod_ShowProcessList || req.ShowProcessListRequest == nil {
+		return nil, moerr.NewInternalError(ctx, "missing process list request")
+	}
+	switch addr {
+	case "offline", "down":
+		return nil, moerr.NewBackendCannotConnectNoCtx()
+	case "denied":
+		return nil, moerr.NewInternalError(ctx, "access denied")
+	case "malformed":
+		return &query.Response{}, nil
+	case "timeout":
+		return nil, context.DeadlineExceeded
+	}
+	list := &query.ShowProcessListResponse{}
+	if addr == "healthy" {
+		list.Sessions = []*status.Session{
+			{Account: "other", ConnID: 2, SessionStart: time.Unix(2, 0)},
+			{Account: "tenant", ConnID: 1, SessionStart: time.Unix(1, 0)},
+		}
+	}
+	return &query.Response{ShowProcessListResponse: list}, nil
+}
+
+func TestProcessListPartialResults(t *testing.T) {
+	for _, tc := range []struct {
+		tenant string
+		format query.ProcessListFormat
+		want   []uint32
+	}{
+		{"sys", query.ProcessListFormat_MySQLFullProcessList, []uint32{1, 2}},
+		{"tenant", query.ProcessListFormat_MySQLProcessList, []uint32{1}},
+		{"empty", query.ProcessListFormat_MySQLProcessList, nil},
+	} {
+		t.Run(tc.tenant, func(t *testing.T) {
+			proc := testutil.NewProc(t, testutil.WithQueryClient(&processListClient{}))
+			defer proc.Free()
+			proc.GetSessionInfo().Account = tc.tenant
+			warnings := process.NewWarningDiagnosticBatch(8, true, process.NewWarningDiagnosticBudget(4096))
+			proc.SetWarningDiagnosticBatch(warnings)
+			healthy, err := fetchSessions(proc, []string{"healthy"}, tc.format)
+			require.NoError(t, err)
+			require.False(t, warnings.Warned())
+			got, err := fetchSessions(proc, []string{"offline", "healthy", "down"}, tc.format)
+			require.NoError(t, err)
+			require.Equal(t, healthy, got)
+			require.Len(t, got, len(tc.want))
+			for i, id := range tc.want {
+				require.EqualValues(t, id, got[i].ConnID)
+			}
+			total, records, budget, charge, _ := warnings.Take()
+			defer budget.Release(charge)
+			require.EqualValues(t, 1, total)
+			require.Len(t, records, 1)
+			require.Equal(t, moerr.ErrServiceUnavailable, records[0].Code)
+			require.Contains(t, records[0].Message, "2 of 3 CNs")
+			if tc.tenant == "sys" {
+				require.Contains(t, records[0].Message, "down, offline")
+			} else {
+				require.NotContains(t, records[0].Message, "offline")
+			}
+		})
+	}
+}
+
+func TestProcessListRejectsIncompleteSnapshots(t *testing.T) {
+	proc := testutil.NewProc(t, testutil.WithQueryClient(&processListClient{}))
+	defer proc.Free()
+	proc.GetSessionInfo().Account = "sys"
+	const show = query.ProcessListFormat_MySQLProcessList
+	partial := []string{"healthy", "offline"}
+	_, err := fetchSessions(proc, partial, show)
+	require.Error(t, err, "cannot publish partial results without a warning sink")
+
+	warnings := process.NewWarningProbe()
+	proc.SetWarningDiagnosticBatch(warnings)
+	_, err = fetchSessions(proc, partial, query.ProcessListFormat_LegacyProcessList)
+	require.Error(t, err)
+	for _, nodes := range [][]string{nil, {""}, {"offline"}, {"offline", "healthy", "denied"}, {"healthy", "malformed"}, {"healthy", "timeout"}} {
+		rows, err := fetchSessions(proc, nodes, show)
+		require.Error(t, err, "%v", nodes)
+		require.Empty(t, rows)
+	}
+	ctx, cancel := context.WithCancel(proc.Ctx)
+	cancel()
+	proc.Ctx = ctx
+	_, err = fetchSessions(proc, partial, show)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, warnings.Warned())
 }
