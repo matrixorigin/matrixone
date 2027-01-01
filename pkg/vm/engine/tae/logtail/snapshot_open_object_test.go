@@ -37,9 +37,11 @@ import (
 // moTablesRow is a create or a drop of the table with this ID at this time. A drop
 // has the row that it deletes.
 type moTablesRow struct {
-	tid uint64
-	ts  int64
-	row types.Rowid
+	tid, dbID    uint64
+	account      uint32
+	dbName, name string
+	ts           int64
+	row          types.Rowid
 }
 
 // moTablesObject is an appendable object of mo_tables.
@@ -47,6 +49,7 @@ type moTablesObject struct {
 	kind         int8
 	stats        objectio.ObjectStats
 	create, drop int64
+	rows         []moTablesRow
 }
 
 type moTablesTest struct {
@@ -58,10 +61,13 @@ type moTablesTest struct {
 	live []liveTable
 }
 
-// deleteOf returns the delete of a row of a data object.
-func (o moTablesObject) deleteOf(row uint32, tid uint64, ts int64) moTablesRow {
+// A tombstone must carry the same catalog key as its target row.
+func (o moTablesObject) deleteOf(row uint32, ts int64) moTablesRow {
 	block := objectio.NewBlockidWithObjectID(o.stats.ObjectName().ObjectId(), 0)
-	return moTablesRow{tid: tid, ts: ts, row: types.NewRowid(&block, row)}
+	target := o.rows[row]
+	target.ts = ts
+	target.row = types.NewRowid(&block, row)
+	return target
 }
 
 func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow) moTablesObject {
@@ -75,17 +81,20 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 	}
 	bat := batch.NewWithSize(len(typs) + 2)
 	defer bat.Clean(m.mp)
-	for i, typ := range append(append([]types.Type{}, typs...), objectio.TSType) {
+	for i, typ := range append(append([]types.Type{}, typs...), objectio.TSType, types.T_bool.ToType()) {
 		bat.Vecs[i] = vector.NewVec(typ, m.mp)
 	}
-	bat.Vecs[len(typs)+1] = vector.NewConstNull(types.T_bool.ToType(), len(rows), m.mp)
 	packer := types.NewPacker()
 	defer packer.Close()
 	for _, row := range rows {
+		if row.dbID == 0 {
+			row.account, row.dbID = 1, 100
+			row.dbName, row.name = "db", fmt.Sprintf("t%d", row.tid)
+		}
 		packer.Reset()
-		packer.EncodeUint32(1)
-		packer.EncodeStringType([]byte("db"))
-		packer.EncodeStringType([]byte(fmt.Sprintf("t%d", row.tid)))
+		packer.EncodeUint32(row.account)
+		packer.EncodeStringType([]byte(row.dbName))
+		packer.EncodeStringType([]byte(row.name))
 		for i := range typs {
 			var value any
 			switch {
@@ -95,14 +104,19 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 				value = packer.Bytes()
 			case i == catalog.MO_TABLES_REL_ID_IDX:
 				value = row.tid
+			case i == catalog.MO_TABLES_REL_NAME_IDX:
+				value = []byte(row.name)
+			case i == catalog.MO_TABLES_RELDATABASE_IDX:
+				value = []byte(row.dbName)
 			case i == catalog.MO_TABLES_RELDATABASE_ID_IDX:
-				value = uint64(100)
+				value = row.dbID
 			case i == catalog.MO_TABLES_ACCOUNT_ID_IDX:
-				value = uint32(1)
+				value = row.account
 			}
 			require.NoError(m.t, vector.AppendAny(bat.Vecs[i], value, value == nil, m.mp))
 		}
 		require.NoError(m.t, vector.AppendFixed(bat.Vecs[len(typs)], types.BuildTS(row.ts, 0), false, m.mp))
+		require.NoError(m.t, vector.AppendFixed(bat.Vecs[len(typs)+1], false, false, m.mp))
 	}
 	bat.SetRowCount(len(rows))
 	seqnums = append(seqnums, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT)
@@ -112,17 +126,19 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 	require.NoError(m.t, err)
 	_, _, err = writer.Sync(m.t.Context())
 	require.NoError(m.t, err)
-	return moTablesObject{kind: kind, stats: writer.GetObjectStats(objectio.WithAppendable()), create: create, drop: drop}
+	return moTablesObject{kind: kind, stats: writer.GetObjectStats(objectio.WithAppendable()), create: create, drop: drop, rows: rows}
 }
 
 // scan consumes a checkpoint. Like a real one, it has an object only if it was
 // created or dropped in the interval.
-func (m *moTablesTest) scan(start, end int64, objects ...moTablesObject) {
+func (m *moTablesTest) scan(start, end int64, objects ...moTablesObject) CheckpointLocation {
 	m.t.Helper()
-	require.NoError(m.t, m.update(start, end, objects...))
+	ckp, err := m.update(start, end, objects...)
+	require.NoError(m.t, err)
+	return ckp
 }
 
-func (m *moTablesTest) update(start, end int64, objects ...moTablesObject) error {
+func (m *moTablesTest) update(start, end int64, objects ...moTablesObject) (CheckpointLocation, error) {
 	ctx := m.t.Context()
 	bat := ckputil.NewObjectListBatch(m.mp)
 	defer bat.Clean(m.mp)
@@ -152,7 +168,22 @@ func (m *moTablesTest) update(start, end int64, objects ...moTablesObject) error
 	require.NoError(m.t, err)
 	reader := NewCKPReader(CheckpointCurrentVersion, location, m.mp, m.fs)
 	require.NoError(m.t, reader.ReadMeta(ctx))
-	return m.sm.Update(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0), m.t.Name())
+	err = m.sm.Update(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0), m.t.Name())
+	return CheckpointLocation{Version: CheckpointCurrentVersion, Location: location.Clone()}, err
+}
+
+func (m *moTablesTest) restart(end int64) {
+	m.t.Helper()
+	snapFile := fmt.Sprintf("gc/snap%d", end)
+	acctFile := fmt.Sprintf("gc/acct%d", end)
+	_, err := m.sm.SaveMeta(snapFile, m.fs)
+	require.NoError(m.t, err)
+	_, err = m.sm.SaveTableInfo(acctFile, m.fs)
+	require.NoError(m.t, err)
+	m.sm = NewSnapshotMeta()
+	require.NoError(m.t, m.sm.ReadTableInfo(m.t.Context(), acctFile, m.fs))
+	require.NoError(m.t, m.sm.ReadMeta(m.t.Context(), snapFile, m.fs))
+	m.sm.SetCatalogEnd(types.BuildTS(end, 0))
 }
 
 // protected tells if GC keeps the files of the table for a snapshot of its account.
@@ -193,20 +224,11 @@ func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		m := newMoTablesTest(t)
 		data := m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{tid: 1001, ts: 5}, moTablesRow{tid: 1002, ts: 13}, moTablesRow{tid: 1003, ts: 14})
-		objects := []moTablesObject{data, m.object(ckputil.ObjectType_Tombstone, 8, 25, data.deleteOf(1, 1002, 17), data.deleteOf(0, 1001, 18))}
+		objects := []moTablesObject{data, m.object(ckputil.ObjectType_Tombstone, 8, 25, data.deleteOf(1, 17), data.deleteOf(0, 18))}
 		scan := func(start, end int64) {
 			m.scan(start, end, objects...)
 			if restart {
-				snapFile := fmt.Sprintf("gc/snap%d", end)
-				acctFile := fmt.Sprintf("gc/acct%d", end)
-				_, err := m.sm.SaveMeta(snapFile, m.fs)
-				require.NoError(t, err)
-				_, err = m.sm.SaveTableInfo(acctFile, m.fs)
-				require.NoError(t, err)
-				m.sm = NewSnapshotMeta()
-				require.NoError(t, m.sm.ReadTableInfo(t.Context(), acctFile, m.fs))
-				require.NoError(t, m.sm.ReadMeta(t.Context(), snapFile, m.fs))
-				m.sm.SetCatalogEnd(types.BuildTS(end, 0))
+				m.restart(end)
 			}
 		}
 		scan(1, 10)
@@ -235,11 +257,69 @@ func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
 	}
 }
 
+func TestLiveTablePITRSurvivesCatalogNameCollision(t *testing.T) {
+	// ("a,b", "c") and ("a", "b,c") both print as (7,a,b,c). Their
+	// catalog keys are distinct and must behave like the unambiguous control.
+	for _, dbName := range []string{"a,b", "a_b"} {
+		t.Run(dbName, func(t *testing.T) {
+			ctx := t.Context()
+			m := newMoTablesTest(t)
+			first := moTablesRow{tid: 1001, account: 7, dbID: 70, dbName: dbName, name: "c", ts: 10}
+			second := moTablesRow{tid: 1002, account: 7, dbID: 71, dbName: "a", name: "b,c", ts: 20}
+			firstData := m.object(ckputil.ObjectType_Data, first.ts, 0, first)
+			secondData := m.object(ckputil.ObjectType_Data, second.ts, 0, second)
+			checkpoints := make([]CheckpointLocation, 0, 3)
+			checkpoints = append(checkpoints, m.scan(1, 10, firstData))
+			checkpoints = append(checkpoints, m.scan(11, 40, secondData))
+			pitr := NewPitrInfo()
+			limit := types.BuildTS(30, 0)
+			pitr.database[first.dbID] = []types.TS{limit}
+
+			check := func(end int64, secondDrop types.TS) {
+				t.Helper()
+				require.Equal(t, types.TS{}, m.dropAt(first.tid))
+				require.Equal(t, secondDrop, m.dropAt(second.tid))
+				at := types.BuildTS(end, 0)
+				tables := func() *TableSnapshots {
+					return m.sm.TableSnapshots(NewSnapshotInfo(), pitr, NewScanMoTables(checkpoints, at, m.fs, m.mp))
+				}
+				require.NoError(t, tables().PruneDroppedTables(ctx, at))
+				// Start a new GC run so cached lookups cannot mask lost protection.
+				next := tables()
+				account, found, err := next.Account(ctx, first.dbID, first.tid)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, first.account, account)
+				_, bound, err := next.Get(ctx, first.dbID, first.tid)
+				require.NoError(t, err)
+				require.Equal(t, &limit, bound)
+
+				account, found, err = next.Account(ctx, second.dbID, second.tid)
+				require.NoError(t, err)
+				require.Equal(t, secondDrop.IsEmpty(), found)
+				if found {
+					require.Equal(t, second.account, account)
+					_, bound, err = next.Get(ctx, second.dbID, second.tid)
+					require.NoError(t, err)
+					require.Equal(t, &types.TS{}, bound)
+				}
+			}
+
+			check(40, types.TS{})
+			m.restart(40)
+			check(40, types.TS{})
+			drop := m.object(ckputil.ObjectType_Tombstone, 50, 0, secondData.deleteOf(0, 50))
+			checkpoints = append(checkpoints, m.scan(41, 60, drop))
+			check(60, types.BuildTS(50, 0))
+		})
+	}
+}
+
 func TestPendingDeleteRequiresTargetAtCommit(t *testing.T) {
 	ctx := t.Context()
 	m := newMoTablesTest(t)
 	data := m.object(ckputil.ObjectType_Data, 5, 0, moTablesRow{tid: 1001, ts: 5})
-	drops := m.object(ckputil.ObjectType_Tombstone, 8, 0, data.deleteOf(0, 1001, 17))
+	drops := m.object(ckputil.ObjectType_Tombstone, 8, 0, data.deleteOf(0, 17))
 	m.scan(1, 10, data, drops)
 
 	// Neither object appears in the next checkpoint. Once the delete is due,
@@ -251,7 +331,7 @@ func TestPendingDeleteRequiresTargetAtCommit(t *testing.T) {
 	require.NoError(t, m.fs.Read(ctx, &file))
 	defer file.Release()
 	require.NoError(t, m.fs.Delete(ctx, file.FilePath))
-	err := m.update(11, 17)
+	_, err := m.update(11, 17)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), err)
 	require.Equal(t, types.TS{}, m.dropAt(1001))
 
@@ -265,7 +345,7 @@ func TestSnapshotMetaRestoreReloadsPendingCatalogProjection(t *testing.T) {
 	data := m.object(ckputil.ObjectType_Data, 5, 25,
 		moTablesRow{tid: 1001, ts: 5}, moTablesRow{tid: 1002, ts: 13}, moTablesRow{tid: 1003, ts: 14})
 	drops := m.object(ckputil.ObjectType_Tombstone, 8, 25,
-		data.deleteOf(1, 1002, 17), data.deleteOf(0, 1001, 18))
+		data.deleteOf(1, 17), data.deleteOf(0, 18))
 	objects := []moTablesObject{data, drops}
 
 	m.scan(1, 10, objects...)
@@ -291,7 +371,7 @@ func TestLiveTableThatLooksDropped(t *testing.T) {
 	m.sm.objects[1002] = map[objectio.Segmentid]*objectInfo{{}: {}}
 	data := m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{tid: 1001, ts: 5}, moTablesRow{tid: 1002, ts: 6},
 		moTablesRow{tid: 1001, ts: 12}, moTablesRow{tid: 1002, ts: 12})
-	drops := m.object(ckputil.ObjectType_Tombstone, 11, 25, data.deleteOf(0, 1001, 12), data.deleteOf(1, 1002, 12), data.deleteOf(1, 1002, 13))
+	drops := m.object(ckputil.ObjectType_Tombstone, 11, 25, data.deleteOf(0, 12), data.deleteOf(1, 12), data.deleteOf(1, 13))
 	m.setLive(1001, 1002)
 	m.scan(1, 10, data, drops)
 	m.scan(11, 20, data, drops)
