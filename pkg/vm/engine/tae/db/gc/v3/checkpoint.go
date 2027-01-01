@@ -474,7 +474,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		}
 		sm.SetCatalogEnd(*snapshot.GetEnd())
 	}
-	if err := c.replayCatalogThrough(ctx, compacted, *snapshot.GetEnd(), maxConsumedEnd); err != nil {
+	if err := c.replayCatalogThrough(ctx, *snapshot.GetEnd(), maxConsumedEnd); err != nil {
 		return err
 	}
 	var snapshots *logtail.SnapshotInfo
@@ -522,11 +522,11 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 
 // Backup can advance the physical GC window to a full checkpoint. Only
 // publish that watermark after the catalog has consumed the missing history.
-func (c *checkpointCleaner) replayCatalogThrough(ctx context.Context, compacted *checkpoint.CheckpointEntry, covered, through types.TS) error {
+func (c *checkpointCleaner) replayCatalogThrough(ctx context.Context, covered, through types.TS) error {
 	if !covered.LT(&through) {
 		return nil
 	}
-	for _, entry := range c.checkpointCli.GetAllCheckpointsForBackup(compacted) {
+	for _, entry := range c.checkpointCli.CheckpointsForReplay(covered, through) {
 		start, end := entry.GetStart(), entry.GetInclusiveEnd()
 		if !end.GT(&covered) || end.GT(&through) {
 			continue

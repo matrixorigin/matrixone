@@ -76,6 +76,10 @@ func (r *scanCheckpointRunner) ICKPSeekLT(ts types.TS, limit int) []*checkpoint.
 	return entries
 }
 
+func (r *scanCheckpointRunner) CheckpointsForReplay(types.TS, types.TS) []*checkpoint.CheckpointEntry {
+	return r.entries
+}
+
 func (r *scanCheckpointRunner) GetAllCheckpointsForBackup(*checkpoint.CheckpointEntry) []*checkpoint.CheckpointEntry {
 	return r.entries
 }

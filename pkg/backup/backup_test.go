@@ -1175,13 +1175,16 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		require.Equal(t, value, string(got))
 	}
 	restored.BindSchema(schema)
-	cleaner := restored.DiskCleaner.GetCleaner()
-	cleaner.EnableGC()
-	require.Eventually(t, func() bool { return cleaner.GetScanWaterMark() != nil }, 10*time.Second, 10*time.Millisecond)
-	require.NoError(t, cleaner.Process(ctx, allowScan))
-	gcScanEnd := cleaner.GetScanWaterMark().GetEnd()
-	require.True(t, gcScanEnd.GE(&sourceGlobalEnd))
-	require.NotNil(t, cleaner.GetCheckpointGCWaterMark())
+	// The inherited GC window is ahead of its catalog pair. Recover the
+	// catalog in memory, then publish a newer global before GC can scan.
+	checkReplay := func() {
+		t.Helper()
+		cleaner := restored.DiskCleaner.GetCleaner()
+		require.NoError(t, cleaner.Replay(ctx))
+		require.NotNil(t, cleaner.GetScanWaterMark())
+		require.Equal(t, sourceGlobalEnd.Prev(), cleaner.GetScanWaterMark().GetEnd())
+	}
+	checkReplay()
 	require.NoError(t, restored.ForceGlobalCheckpoint(ctx, restored.TxnMgr.Now(), time.Second))
 	global := restored.BGCheckpointRunner.MaxGlobalCheckpoint()
 	predecessor := restored.BGCheckpointRunner.MaxIncrementalCheckpoint()
@@ -1252,6 +1255,15 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 	require.Equal(t, globalEnd, incremental.GetStart())
 	require.Equal(t, incrementalEnd, incremental.GetEnd())
 	require.Equal(t, incrementalLSN, incremental.LSN())
+
+	// Cold replay must stop at the inherited cut, even with a newer global
+	// available. Only a successful scan may advance it to the latest ICKP.
+	checkReplay()
+	cleaner := restored.DiskCleaner.GetCleaner()
+	cleaner.EnableGC()
+	require.NoError(t, cleaner.Process(ctx, allowScan))
+	require.Equal(t, incrementalEnd, cleaner.GetScanWaterMark().GetEnd())
+	require.NotNil(t, cleaner.GetCheckpointGCWaterMark())
 	txn, rel := restored.GetRelation()
 	readComplete := false
 	defer func() {

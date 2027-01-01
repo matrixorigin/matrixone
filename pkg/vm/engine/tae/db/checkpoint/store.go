@@ -537,22 +537,33 @@ func (s *runnerStore) GetAllCheckpointsForBackup(compact *CheckpointEntry) []*Ch
 		}
 		ckps = append(ckps, g)
 	}
-	pivot := NewCheckpointEntry(s.sid, ts.Next(), ts.Next(), ET_Incremental)
-	iter := tree.Iter()
-	defer iter.Release()
-	if ok := iter.Seek(pivot); ok {
-		for {
-			e := iter.Item()
-			if !e.IsFinished() {
-				break
-			}
-			ckps = append(ckps, e)
-			if !iter.Next() {
-				break
-			}
-		}
+	return appendIncrementals(ckps, tree, ts, types.MaxTs())
+}
+
+// snapshotThrough pins a finished global and the incremental history at the
+// same instant. An exact global needs no copy of the incremental tree.
+func (s *runnerStore) snapshotThrough(through types.TS) (*CheckpointEntry, *btree.BTreeG[*CheckpointEntry]) {
+	s.Lock()
+	defer s.Unlock()
+	global := s.finishedGlobalThroughLocked(through)
+	if global != nil && global.GetInclusiveEnd() == through {
+		return global, nil
 	}
-	return ckps
+	return global, s.incrementals.Copy()
+}
+
+func appendIncrementals(entries []*CheckpointEntry, tree *btree.BTreeG[*CheckpointEntry], covered, through types.TS) []*CheckpointEntry {
+	if !covered.LT(&through) {
+		return entries
+	}
+	tree.Ascend(&CheckpointEntry{end: covered.Next()}, func(entry *CheckpointEntry) bool {
+		if entry.end.GT(&through) || !entry.IsFinished() {
+			return false
+		}
+		entries = append(entries, entry)
+		return true
+	})
+	return entries
 }
 
 func (s *runnerStore) GetAllCheckpoints() []*CheckpointEntry {
@@ -560,22 +571,29 @@ func (s *runnerStore) GetAllCheckpoints() []*CheckpointEntry {
 }
 
 func (s *runnerStore) MaxFinishedGlobalCheckpointLocked() *CheckpointEntry {
-	entry, ok := s.globals.Max()
+	return s.finishedGlobalThroughLocked(types.MaxTs())
+}
+
+// The tree is ordered by the exclusive global end. A later global cannot
+// answer a historical read, even if it is the newest finished checkpoint.
+func (s *runnerStore) finishedGlobalThroughLocked(end types.TS) *CheckpointEntry {
+	limit := end.Next()
+	latest, ok := s.globals.Max()
 	if !ok {
 		return nil
 	}
-	if entry.IsFinished() {
-		return entry
+	if latest.end.LE(&limit) && latest.IsFinished() {
+		return latest
 	}
-	it := s.globals.Iter()
-	defer it.Release()
-	it.Seek(entry)
-	for it.Prev() {
-		if it.Item().IsFinished() {
-			return it.Item()
+	var found *CheckpointEntry
+	s.globals.Descend(&CheckpointEntry{end: limit}, func(entry *CheckpointEntry) bool {
+		if !entry.IsFinished() {
+			return true
 		}
-	}
-	return nil
+		found = entry
+		return false
+	})
+	return found
 }
 
 // GetIncrementalCountAfterGlobal returns the number of incremental checkpoints that are not covered by the latest global checkpoint.
