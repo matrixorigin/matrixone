@@ -57,8 +57,12 @@ select * from bool_dst_narrow;
 insert into bool_dst_narrow select b from bool_src;
 -- @regex("^invalid input: 1 beyond the range, can't be converted to Decimal64\(1,1\)\.",true)
 insert into bool_dst_narrow values (true);
--- The explicit CAST keeps its clamp-and-warning behavior on the same target.
+-- An explicit CAST checks its own range in a strict write, and no row is stored.
+-- @regex("^invalid input: 1 beyond the range, can't be converted to Decimal64\(1,1\)\.",true)
 insert into bool_dst_narrow select cast(b as decimal(1,1)) from bool_src;
+select * from bool_dst_narrow;
+-- With IGNORE it stores the nearest value instead.
+insert ignore into bool_dst_narrow select cast(b as decimal(1,1)) from bool_src;
 select * from bool_dst_narrow;
 drop table bool_src;
 drop table bool_dst_wide;
