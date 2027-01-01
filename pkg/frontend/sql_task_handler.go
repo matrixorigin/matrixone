@@ -172,6 +172,21 @@ func handleAlterSQLTask(ctx context.Context, ses *Session, stmt *tree.AlterSQLTa
 				return err
 			}
 		}
+		if reschedule && observed.Enabled && observed.TriggerCount > 0 &&
+			sqlTask.NextFireTime > 0 && sqlTask.NextFireTime < observed.NextFireTime {
+			// Even the initial read can see a firing ahead of the CN clock.
+			if action == taskservice.SQLTaskResume {
+				sqlTask.NextFireTime = observed.NextFireTime
+			} else {
+				// A new schedule can fire earlier. Check the old schedule
+				// inclusively at the candidate for a possibly consumed tick.
+				before := time.UnixMilli(sqlTask.NextFireTime - 1)
+				next, err := taskservice.NextSQLTaskFireTime(newSQLTaskCronParser(), observed.CronExpr, observed.Timezone, before)
+				if err != nil || next < observed.NextFireTime {
+					break
+				}
+			}
+		}
 		affected, err := store.AlterSQLTask(ctx, observed, sqlTask, action)
 		if err != nil {
 			return err
