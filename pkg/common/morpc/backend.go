@@ -22,6 +22,7 @@ import (
 	"math"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,6 +148,13 @@ func WithBackendGoettyOptions(options ...goetty.Option) BackendOption {
 	}
 }
 
+// WithBackendSecurity sets which connections use mutual TLS.
+func WithBackendSecurity(security *Security) BackendOption {
+	return func(rb *remoteBackend) {
+		rb.options.security = security
+	}
+}
+
 // WithBackendReadTimeout set read timeout for read loop.
 func WithBackendReadTimeout(value time.Duration) BackendOption {
 	return func(rb *remoteBackend) {
@@ -231,6 +239,7 @@ type remoteBackend struct {
 	options struct {
 		hasPayloadResponse    bool
 		goettyOptions         []goetty.Option
+		security              *Security
 		connectTimeout        time.Duration
 		connectAttemptTimeout time.Duration
 		initialDialTimeout    time.Duration
@@ -345,6 +354,13 @@ func NewRemoteBackend(
 	if rb.options.hasPayloadResponse {
 		rb.options.goettyOptions = append(rb.options.goettyOptions,
 			goetty.WithSessionDisableAutoResetInBuffer())
+	}
+	if secure, err := rb.options.security.clientOption(remote); err != nil {
+		rb.logger.Error("connect to remote failed", append(rb.logFields(), zap.Error(err))...)
+		return nil, err
+	} else if secure != nil {
+		// The slice can be shared with the backends of other addresses.
+		rb.options.goettyOptions = append(slices.Clone(rb.options.goettyOptions), secure)
 	}
 	rb.conn = goetty.NewIOSession(rb.options.goettyOptions...)
 
