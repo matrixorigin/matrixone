@@ -149,15 +149,13 @@ const (
 
 	getUpdateTSSQL = `
 				select
-					table_id, update_time
+					account_id, database_id, table_id, update_time
 				from
 					%s.%s
 				where
 					account_id in (%v) and
 				    database_id in (%v) and
-				    table_id in (%v)
-				group by
-				    account_id, database_id, table_id, update_time;`
+				    table_id in (%v);`
 
 	findNewTableSQL = `
 				select
@@ -1174,6 +1172,36 @@ func (d *dynamicCtx) executeSQL(ctx context.Context, sql string, hint string) ie
 	return ret
 }
 
+type statsTableKey struct{ account, database, table uint64 }
+
+type statsTableIDs struct {
+	accounts, databases, tables []uint64
+}
+
+func newStatsTableIDs(n int) statsTableIDs {
+	return statsTableIDs{make([]uint64, n), make([]uint64, n), make([]uint64, n)}
+}
+
+// Refresh each mo_table_stats primary key once. Keep the original slices for
+// normalQuery, which must return one value per input position.
+func statsRefreshTargets(accs, dbs, tbls []uint64) (statsTableIDs, map[statsTableKey]int) {
+	positions := make(map[statsTableKey]int, len(tbls))
+	for i, id := range tbls {
+		key := statsTableKey{accs[i], dbs[i], id}
+		if _, seen := positions[key]; !seen {
+			positions[key] = len(positions)
+		}
+	}
+	if len(positions) == len(tbls) {
+		return statsTableIDs{accs, dbs, tbls}, positions
+	}
+	ids := newStatsTableIDs(len(positions))
+	for k, i := range positions {
+		ids.accounts[i], ids.databases[i], ids.tables[i] = k.account, k.database, k.table
+	}
+	return ids, positions
+}
+
 func (d *dynamicCtx) forceUpdateQuery(
 	ctx context.Context,
 	wantedStatsIdxes []int,
@@ -1186,64 +1214,49 @@ func (d *dynamicCtx) forceUpdateQuery(
 		return
 	}
 
-	var (
-		to      types.TS
-		val     any
-		stdTime time.Time
-		pairs   = make([]tablePair, 0, len(tbls))
-		oldTS   = make([]timestamp.Timestamp, len(tbls))
-	)
-
-	if !resetUpdateTime {
-
-		accStr, release1 := intsJoin(accs, ",")
-		dbStr, release2 := intsJoin(dbs, ",")
-		tblStr, release3 := intsJoin(tbls, ",")
-
-		defer func() {
-			release1()
-			release2()
-			release3()
-		}()
-
+	var to types.TS
+	var pairs []tablePair
+	ids, positions := statsRefreshTargets(accs, dbs, tbls)
+	if resetUpdateTime {
+		to = types.TimestampToTS(d.de.LatestLogtailAppliedTime())
+		if pairs, err = buildTablePairs(ctx, d.de, ids.accounts, ids.databases, ids.tables, to, false); err != nil {
+			return nil, err
+		}
+	} else {
+		accStr, release1 := intsJoin(ids.accounts, ",")
+		dbStr, release2 := intsJoin(ids.databases, ",")
+		tblStr, release3 := intsJoin(ids.tables, ",")
 		sql := fmt.Sprintf(getUpdateTSSQL, catalog.MO_CATALOG, catalog.MO_TABLE_STATS, accStr, dbStr, tblStr)
-
+		release1()
+		release2()
+		release3()
 		sqlRet := d.executeSQL(ctx, sql, "force update query")
 		if sqlRet.Error() != nil {
 			return nil, sqlRet.Error()
 		}
-
+		oldTS := make([]timestamp.Timestamp, len(ids.tables))
 		for i := range sqlRet.RowCount() {
-			if val, err = sqlRet.Value(ctx, i, 0); err != nil {
-				return
-			}
-
-			tblId := val.(int64)
-
-			if val, err = sqlRet.Value(ctx, i, 1); err != nil {
+			row, err := sqlRet.Row(ctx, i)
+			if err != nil {
 				return nil, err
 			}
-
-			if stdTime, err = time.Parse("2006-01-02 15:04:05.000000", val.(string)); err != nil {
-				return
+			// The independent IN lists can also match an unrequested combination.
+			key := statsTableKey{uint64(row[0].(int64)), uint64(row[1].(int64)), uint64(row[2].(int64))}
+			idx, ok := positions[key]
+			if !ok {
+				continue
 			}
-
-			idx := slices.Index(tbls, uint64(tblId))
-			oldTS[idx] = timestamp.Timestamp{PhysicalTime: stdTime.UnixNano()}
+			updated, err := time.Parse("2006-01-02 15:04:05.000000", row[3].(string))
+			if err != nil {
+				return nil, err
+			}
+			oldTS[idx].PhysicalTime = updated.UnixNano()
 		}
-
-		minTS := types.TS{}
+		var minTS types.TS
 		if err = getChangedTableList(
-			ctx, d.de.service, d.de,
-			accs, dbs, tbls,
-			oldTS, &pairs, &to, &minTS, cmd_util.CheckChanged, nil); err != nil {
-			return
-		}
-
-	} else {
-		to = types.TimestampToTS(d.de.LatestLogtailAppliedTime())
-
-		if pairs, err = buildTablePairs(ctx, d.de, accs, dbs, tbls, to, false); err != nil {
+			ctx, d.de.service, d.de, ids.accounts, ids.databases, ids.tables,
+			oldTS, &pairs, &to, &minTS, cmd_util.CheckChanged, nil,
+		); err != nil {
 			return nil, err
 		}
 	}
@@ -3212,7 +3225,7 @@ func GetChangedTableList(
 		resp *cmd_util.GetChangedTableListResp,
 	) (func(), error),
 ) (err error) {
-	pairs := make([]tablePair, 0, len(accs))
+	var pairs []tablePair
 	err = getChangedTableList(ctx, service, eng, accs, dbs, tbls, ts, &pairs, to, minTS, typ, handleFn)
 	if err != nil {
 		return
@@ -3221,6 +3234,40 @@ func GetChangedTableList(
 		forEachTable(tbl.acc, tbl.db, tbl.tbl, tbl.tblName, tbl.dbName, tbl.relKind, tbl.pkSequence, tbl.snapshot)
 	}
 	return
+}
+
+// Partition once per request. The payload callback can run once per TN shard.
+func changedTableRequest(
+	typ cmd_util.ChangedListType, accs, dbs, tbls []uint64, ts []timestamp.Timestamp,
+) (*cmd_util.GetChangedTableListReq, statsTableIDs) {
+	req := &cmd_util.GetChangedTableListReq{Type: typ}
+	if typ == cmd_util.CollectChanged {
+		req.TS = []*timestamp.Timestamp{&ts[0], &ts[1]}
+		return req, statsTableIDs{}
+	}
+	n := 0
+	for i := range tbls {
+		if !ts[i].IsEmpty() {
+			n++
+		}
+	}
+	if n == 0 {
+		return req, statsTableIDs{accs, dbs, tbls}
+	}
+	local := newStatsTableIDs(len(tbls) - n)
+	remote := newStatsTableIDs(n)
+	req.TS = make([]*timestamp.Timestamp, 0, n)
+	for i, id := range tbls {
+		j := len(req.TS)
+		if ts[i].IsEmpty() {
+			local.accounts[i-j], local.databases[i-j], local.tables[i-j] = accs[i], dbs[i], id
+			continue
+		}
+		remote.accounts[j], remote.databases[j], remote.tables[j] = accs[i], dbs[i], id
+		req.TS = append(req.TS, &ts[i])
+	}
+	req.AccIds, req.DatabaseIds, req.TableIds = remote.accounts, remote.databases, remote.tables
+	return req, local
 }
 
 func getChangedTableList(
@@ -3243,45 +3290,7 @@ func getChangedTableList(
 	) (func(), error),
 ) (err error) {
 
-	req := &cmd_util.GetChangedTableListReq{
-		Type: typ,
-	}
-
-	// Keep input positions for tables that bypass TN and resolve them at
-	// the same snapshot as the response, preserving order and duplicates.
-	var nullTSAcc, nullTSDB, nullTSTbl []uint64
-
-	whichTN := func(string) ([]uint64, error) { return nil, nil }
-	payload := func(tnShardID uint64, parameter string, proc *process.Process) ([]byte, error) {
-		if typ == cmd_util.CollectChanged {
-			req.TS = append(req.TS, &ts[0])
-			req.TS = append(req.TS, &ts[1])
-		} else {
-			for i := range tbls {
-				if ts[i].IsEmpty() {
-					nullTSAcc = append(nullTSAcc, accs[i])
-					nullTSDB = append(nullTSDB, dbs[i])
-					nullTSTbl = append(nullTSTbl, tbls[i])
-				} else {
-					req.AccIds = append(req.AccIds, accs[i])
-					req.DatabaseIds = append(req.DatabaseIds, dbs[i])
-					req.TableIds = append(req.TableIds, tbls[i])
-					req.TS = append(req.TS, &ts[i])
-				}
-			}
-		}
-
-		return req.Marshal()
-	}
-
-	responseUnmarshaler := func(payload []byte) (any, error) {
-		list := &cmd_util.GetChangedTableListResp{}
-		if err = list.Unmarshal(payload); err != nil {
-			return nil, err
-		}
-		return list, nil
-	}
-
+	req, local := changedTableRequest(typ, accs, dbs, tbls, ts)
 	var (
 		newCtx = ctx
 		cancel context.CancelFunc
@@ -3306,21 +3315,35 @@ func getChangedTableList(
 		}
 	}()
 
-	proc := process.NewTopProcess(
-		newCtx,
-		de.mp, de.cli, txnOperator,
-		de.fs, de.ls,
-		de.qc, de.hakeeper,
-		de.us, nil, nil,
-	)
-
 	var resp *cmd_util.GetChangedTableListResp
-
 	if handleFn != nil {
 		resp = &cmd_util.GetChangedTableListResp{}
-		payload(0, "", proc)
-		handleFn(ctx, txn.TxnMeta{}, req, resp)
+		release, err := handleFn(newCtx, txn.TxnMeta{}, req, resp)
+		if release != nil {
+			defer release()
+		}
+		if err != nil {
+			return err
+		}
 	} else {
+		proc := process.NewTopProcess(
+			newCtx,
+			de.mp, de.cli, txnOperator,
+			de.fs, de.ls,
+			de.qc, de.hakeeper,
+			de.us, nil, nil,
+		)
+
+		whichTN := func(string) ([]uint64, error) { return nil, nil }
+		payload := func(uint64, string, *process.Process) ([]byte, error) { return req.Marshal() }
+
+		responseUnmarshaler := func(payload []byte) (any, error) {
+			list := &cmd_util.GetChangedTableListResp{}
+			if err := list.Unmarshal(payload); err != nil {
+				return nil, err
+			}
+			return list, nil
+		}
 
 		handler := ctl.GetTNHandlerFunc(api.OpCode_OpGetChangedTableList, whichTN, payload, responseUnmarshaler)
 		ret, err := handler(proc, "DN", "", ctl.MoCtlTNCmdSender)
@@ -3343,18 +3366,23 @@ func getChangedTableList(
 		return
 	}
 
-	found, err := buildTablePairs(ctx, de, nullTSAcc, nullTSDB, nullTSTbl, *to, false)
+	// Resolve both groups at one snapshot, with the local positions first.
+	if len(local.tables) == 0 {
+		local = statsTableIDs{resp.AccIds, resp.DatabaseIds, resp.TableIds}
+	} else if len(resp.TableIds) > 0 {
+		local.accounts = slices.Concat(local.accounts, resp.AccIds)
+		local.databases = slices.Concat(local.databases, resp.DatabaseIds)
+		local.tables = slices.Concat(local.tables, resp.TableIds)
+	}
+	found, err := buildTablePairs(ctx, de, local.accounts, local.databases, local.tables, *to, false)
 	if err != nil {
 		return err
 	}
-	*pairs = append(*pairs, found...)
-
-	// a table in the response means there exists updates,
-	// need calculate the size/rows...
-	if found, err = buildTablePairs(ctx, de, resp.AccIds, resp.DatabaseIds, resp.TableIds, *to, false); err != nil {
-		return err
+	if *pairs == nil {
+		*pairs = found
+	} else {
+		*pairs = append(*pairs, found...)
 	}
-	*pairs = append(*pairs, found...)
 
 	return
 }

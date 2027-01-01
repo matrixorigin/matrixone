@@ -83,6 +83,45 @@ func TestGetChangedTableListWithNoTN(t *testing.T) {
 	})
 }
 
+func TestStatsRefreshTargets(t *testing.T) {
+	// Repeated IDs in another database or account must not share an update time.
+	accounts := []uint64{1, 1, 1, 2, 1}
+	databases := []uint64{10, 10, 20, 10, 10}
+	tables := []uint64{101, 101, 101, 101, 202}
+	ids, positions := statsRefreshTargets(accounts, databases, tables)
+	require.Equal(t, []uint64{1, 1, 2, 1}, ids.accounts)
+	require.Equal(t, []uint64{10, 20, 10, 10}, ids.databases)
+	require.Equal(t, []uint64{101, 101, 101, 202}, ids.tables)
+	expanded := make([]int, len(tables))
+	for i, id := range tables {
+		pos, ok := positions[statsTableKey{accounts[i], databases[i], id}]
+		require.True(t, ok)
+		expanded[i] = pos
+	}
+	require.Equal(t, []int{0, 0, 1, 2, 3}, expanded)
+}
+
+func TestGetChangedTableListHandlerError(t *testing.T) {
+	client.RunTxnTests(func(cli client.TxnClient, _ rpc.TxnSender) {
+		eng := &Engine{cli: cli}
+		want := errors.New("failed to read checkpoint")
+		to, oldest := types.MaxTs(), types.MaxTs()
+		var pairs []tablePair
+		releases := 0
+		err := getChangedTableList(t.Context(), "", eng, nil, nil, nil,
+			[]timestamp.Timestamp{{PhysicalTime: 1}, {PhysicalTime: 2}},
+			&pairs, &to, &oldest, cmd_util.CollectChanged,
+			func(_ context.Context, _ txn.TxnMeta, _ *cmd_util.GetChangedTableListReq, resp *cmd_util.GetChangedTableListResp) (func(), error) {
+				resp.Oldest = &timestamp.Timestamp{PhysicalTime: 1}
+				return func() { releases++ }, want
+			})
+		require.ErrorIs(t, err, want)
+		require.Equal(t, 1, releases)
+		require.Equal(t, types.MaxTs(), to)
+		require.Equal(t, types.MaxTs(), oldest)
+	})
+}
+
 func TestGetChangedTableListMixedTimestamps(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -106,20 +145,28 @@ func TestGetChangedTableListMixedTimestamps(t *testing.T) {
 		eng.cli = cli
 		var to, oldest types.TS
 		var got []int64
+		releases := 0
 		err := GetChangedTableList(t.Context(), "", eng,
-			[]uint64{1, 2, 1, 1, 2}, []uint64{10, 20, 10, 10, 20}, []uint64{101, 202, 999, 101, 202},
-			[]timestamp.Timestamp{{PhysicalTime: 1}, {}, {}, {}, {}}, &to, &oldest, cmd_util.CheckChanged,
+			[]uint64{1, 2, 1, 1, 2, 2}, []uint64{10, 20, 10, 10, 20, 20}, []uint64{101, 202, 999, 101, 202, 202},
+			[]timestamp.Timestamp{{PhysicalTime: 1}, {}, {}, {}, {}, {PhysicalTime: 3}}, &to, &oldest, cmd_util.CheckChanged,
 			func(_, _, id int64, _, _, _ string, _ int, snapshot types.TS) {
 				require.Equal(t, to, snapshot)
 				got = append(got, id)
 			},
 			func(_ context.Context, _ txn.TxnMeta, req *cmd_util.GetChangedTableListReq, resp *cmd_util.GetChangedTableListResp) (func(), error) {
-				require.Equal(t, []uint64{101}, req.TableIds)
+				require.Equal(t, []uint64{101, 202}, req.TableIds)
+				require.Equal(t, []uint64{1, 2}, req.AccIds)
+				require.Equal(t, []uint64{10, 20}, req.DatabaseIds)
+				require.Equal(t, []*timestamp.Timestamp{{PhysicalTime: 1}, {PhysicalTime: 3}}, req.TS)
 				resp.AccIds, resp.DatabaseIds, resp.TableIds = req.AccIds, req.DatabaseIds, req.TableIds
-				return nil, nil
+				return func() {
+					releases++
+					resp.Reset()
+				}, nil
 			})
 		require.NoError(t, err)
-		require.Equal(t, []int64{202, 101, 202, 101}, got)
+		require.Equal(t, 1, releases)
+		require.Equal(t, []int64{202, 101, 202, 101, 202}, got)
 	})
 }
 
