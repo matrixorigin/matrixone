@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
@@ -1062,15 +1063,11 @@ func (sinker *Sinker) drainPipeline() error {
 	return sinker.pipe.result.getError()
 }
 
-// A single sorted block needs no merge. Check before sorting, which
-// invalidates the vector's disjoint-area flag even for a permutation.
-// WriteOwned may supply broadcast constants or shared varlen payloads
-// that still need the merge path to materialize the logical rows.
-func (sinker *Sinker) canSpillSingleBlock() bool {
-	if sinker.pipe.enabled || sinker.config.dedupAll || len(sinker.staged.inMemory) != 1 {
-		return false
-	}
-	for _, v := range sinker.staged.inMemory[0].Vecs {
+// Check before sorting, which invalidates the disjoint-area flag even
+// for a permutation. WriteOwned may supply constants or shared payloads
+// that have to be materialized by the merge.
+func spillBlockMaterialized(b *batch.Batch) bool {
+	for _, v := range b.Vecs {
 		if v.IsConst() || v.NeedDup() {
 			return false
 		}
@@ -1084,6 +1081,45 @@ func (sinker *Sinker) canSpillSingleBlock() bool {
 		if v.Length() != 1 || vector.VarlenaPayloadSize(v, 0) != int64(area) {
 			return false
 		}
+	}
+	return true
+}
+
+// A streaming merge packs full blocks except for its final block. Keep
+// that layout even when byte limits split the input into smaller batches.
+func (sinker *Sinker) canSpillWithoutRepacking() bool {
+	if sinker.pipe.enabled || sinker.config.dedupAll {
+		return false
+	}
+	for i, b := range sinker.staged.inMemory {
+		if i+1 < len(sinker.staged.inMemory) && b.RowCount() != objectio.BlockMaxRows {
+			return false
+		}
+		if !spillBlockMaterialized(b) {
+			return false
+		}
+	}
+	return true
+}
+
+// Compare endpoints after sorting each block. Leave ties to the merge heap
+// and avoid inferring float order from endpoints in the presence of NaNs.
+func (sinker *Sinker) blocksInOrder() bool {
+	blocks := sinker.staged.inMemory
+	if len(blocks) < 2 {
+		return true
+	}
+	var prev *vector.Vector
+	for _, b := range blocks {
+		key := b.Vecs[sinker.schema.sortKeyIdx]
+		typ := key.GetType()
+		if key.Length() == 0 || key.HasNull() || typ.Oid == types.T_float32 || typ.Oid == types.T_float64 {
+			return false
+		}
+		if prev != nil && compute.Compare(prev.GetRawBytesAt(prev.Length()-1), key.GetRawBytesAt(0), typ.Oid, typ.Scale, typ.Scale) >= 0 {
+			return false
+		}
+		prev = key
 	}
 	return true
 }
@@ -1126,13 +1162,13 @@ func (sinker *Sinker) trySpill(ctx context.Context) error {
 	}()
 	defer sinker.cleanupInMemoryStaged()
 
-	needsMerge := sinker.schema.sortKeyIdx != -1 && !sinker.canSpillSingleBlock()
+	direct := sinker.schema.sortKeyIdx == -1 || sinker.canSpillWithoutRepacking()
 	sortStart := time.Now()
 	if err := sinker.trySortInMemoryStaged(ctx); err != nil {
 		return err
 	}
 
-	if needsMerge {
+	if sinker.schema.sortKeyIdx != -1 && (!direct || !sinker.blocksInOrder()) {
 		if sinker.config.dedupAll {
 			fSinker := sinker.getStageFileSinker()
 			defer sinker.resetFileSinker()
@@ -1184,7 +1220,7 @@ func (sinker *Sinker) trySpill(ctx context.Context) error {
 		return sinker.pipelineSubmit(ctx, jobData)
 	}
 
-	// No sort key or a single materialized, sorted block.
+	// No sort key, or the staged blocks already form the sorted output.
 	fSinker := sinker.getStageFileSinker()
 	defer sinker.resetFileSinker()
 	if fs, ok := fSinker.(*FSinkerImpl); ok && workspace != nil {

@@ -209,7 +209,7 @@ func (node *memoryNode) getDataWindowLocked(
 				continue
 			}
 			colDef := readSchema.ColDefs[colIdx]
-			idx, ok := node.writeSchema.SeqnumMap[colDef.SeqNum]
+			idx, ok := node.writeSchema.GetColIdxBySeqnum(colDef.SeqNum)
 			var vec containers.Vector
 			if !ok {
 				vec = node.object.rt.VectorPool.Transient.GetVector(&colDef.Type) // TODO
@@ -227,7 +227,7 @@ func (node *memoryNode) getDataWindowLocked(
 				continue
 			}
 			colDef := readSchema.ColDefs[colIdx]
-			idx, ok := node.writeSchema.SeqnumMap[colDef.SeqNum]
+			idx, ok := node.writeSchema.GetColIdxBySeqnum(colDef.SeqNum)
 			var vec containers.Vector
 			if !ok {
 				vec = containers.NewConstNullVector(colDef.Type, int(to-from), mp)

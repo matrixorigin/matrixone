@@ -15,6 +15,7 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"fmt"
@@ -478,16 +479,82 @@ func TestObject1(t *testing.T) {
 	t.Log(tb.String())
 }
 
+func requireSeqnum(t *testing.T, schema *Schema, seq uint16, want int) {
+	t.Helper()
+	idx, ok := schema.GetColIdxBySeqnum(seq)
+	require.Equal(t, want >= 0, ok, "sequence %d", seq)
+	if ok {
+		require.Equal(t, want, idx, "sequence %d", seq)
+	}
+}
+
+func TestSchemaSeqnumLookup(t *testing.T) {
+	const rowID = objectio.SEQNUM_ROWID
+	check := func(s *Schema, want ...uint16) {
+		t.Helper()
+		require.Len(t, s.ColDefs, len(want))
+		for idx, seq := range want {
+			requireSeqnum(t, s, seq, idx)
+		}
+		requireSeqnum(t, s, objectio.SEQNUM_COMMITTS, -1)
+	}
+
+	s := MockSchema(2, 0)
+	require.Nil(t, s.seqnumMap)
+	check(s, 0, 1, rowID)
+	requireSeqnum(t, s, 2, -1) // RowID's position is not its sequence.
+
+	add := func(name string, pos int32) {
+		t.Helper()
+		require.NoError(t, s.ApplyAlterTable(api.NewAddColumnReq(0, 0, name, types.NewProtoType(types.T_int32), pos)))
+	}
+	add("first", 0)
+	check(s, 2, 0, 1, rowID)
+	require.NoError(t, s.ApplyAlterTable(api.NewRenameColumnReq(0, 0, "first", "renamed", 2)))
+	clone := s.Clone()
+	check(clone, 2, 0, 1, rowID)
+	require.Equal(t, "renamed", clone.ColDefs[0].Name)
+
+	// Dropping the added column restores ordinal positions but not the high water mark.
+	require.NoError(t, s.ApplyAlterTable(api.NewRemoveColumnReq(0, 0, 0, 2)))
+	require.Nil(t, s.seqnumMap)
+	check(s, 0, 1, rowID)
+	requireSeqnum(t, s, 2, -1)
+	add("last", -1)
+	check(s, 0, 1, 3, rowID)
+	requireSeqnum(t, s, 2, -1)
+	check(clone, 2, 0, 1, rowID)
+
+	var buf bytes.Buffer
+	_, err := (&TableMVCCNode{Schema: s}).WriteTo(&buf)
+	require.NoError(t, err)
+	var restored TableMVCCNode
+	_, err = restored.ReadFromWithVersion(&buf, IOET_WALTxnCommand_Table_CurrVer)
+	require.NoError(t, err)
+	check(restored.Schema, 0, 1, 3, rowID)
+	requireSeqnum(t, restored.Schema, 2, -1)
+}
+
+func TestSchemaRejectsDuplicateSeqnums(t *testing.T) {
+	for _, seq := range []uint16{0, objectio.SEQNUM_ROWID} {
+		s := MockSchema(2, 0)
+		s.ColDefs[1].SeqNum = seq
+		require.ErrorContains(t, s.Finalize(true), "duplicate column sequence")
+	}
+	s := MockSchema(2, 0)
+	s.ColDefs[1].PhyAddr = true
+	require.ErrorContains(t, s.Finalize(true), "multiple physical row IDs")
+}
+
 func TestAlterSchema(t *testing.T) {
 	schema := MockSchema(10, 5)
 	req := api.NewAddColumnReq(0, 0, "xyz", types.NewProtoType(types.T_int32), 2)
 	require.NoError(t, schema.ApplyAlterTable(req))
 	require.Equal(t, 12, len(schema.NameMap))
-	require.Equal(t, 12, len(schema.SeqnumMap))
 
 	require.Equal(t, 2, schema.GetColIdx("xyz"))
 	require.Equal(t, uint16(10), schema.GetSeqnum("xyz"))
-	require.Equal(t, 2, schema.SeqnumMap[10])
+	requireSeqnum(t, schema, 10, 2)
 	require.Equal(t, 6, schema.GetColIdx("mock_5"))
 	require.Equal(t, uint16(5), schema.GetSeqnum("mock_5"))
 	require.Equal(t, 11, schema.GetColIdx(PhyAddrColumnName))
@@ -499,13 +566,13 @@ func TestAlterSchema(t *testing.T) {
 	require.Equal(t, 6, schema.GetSingleSortKeyIdx())
 
 	req = api.NewRemoveColumnReq(0, 0, 4, 3)
-	schema.ApplyAlterTable(req)
+	require.NoError(t, schema.ApplyAlterTable(req))
+	requireSeqnum(t, schema, 3, -1)
 	require.Equal(t, 11, len(schema.NameMap))
-	require.Equal(t, 11, len(schema.SeqnumMap))
 
 	require.Equal(t, 2, schema.GetColIdx("xyz"))
 	require.Equal(t, uint16(10), schema.GetSeqnum("xyz"))
-	require.Equal(t, 2, schema.SeqnumMap[10])
+	requireSeqnum(t, schema, 10, 2)
 	require.Equal(t, 5, schema.GetColIdx("mock_5"))
 	require.Equal(t, uint16(5), schema.GetSeqnum("mock_5"))
 	require.Equal(t, 10, schema.GetColIdx(PhyAddrColumnName))

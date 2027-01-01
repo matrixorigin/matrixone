@@ -3342,7 +3342,7 @@ begin_stmt:
 use_stmt:
     USE db_name_ident
     {
-        name := $2
+        name := tree.NewCStr(yylex.(*Lexer).GetDbOrTblName($2.Origin()), 0)
         secondaryRole := false
         var secondaryRoleType tree.SecondaryRoleType = 0
         var role *tree.Role
@@ -5950,13 +5950,13 @@ drop_view_stmt:
 drop_database_stmt:
     DROP DATABASE exists_opt db_name_ident
     {
-        var name = tree.Identifier($4.Compare())
+        var name = tree.Identifier(yylex.(*Lexer).GetDbOrTblName($4.Origin()))
         var ifExists = $3
         $$ = tree.NewDropDatabase(name, ifExists)
     }
 |   DROP SCHEMA exists_opt db_name_ident
     {
-        var name = tree.Identifier($4.Compare())
+        var name = tree.Identifier(yylex.(*Lexer).GetDbOrTblName($4.Origin()))
         var ifExists = $3
         $$ = tree.NewDropDatabase(name, ifExists)
     }

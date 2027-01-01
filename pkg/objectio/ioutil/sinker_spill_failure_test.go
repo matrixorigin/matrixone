@@ -418,6 +418,61 @@ func (*contentCheckingSink) Sync(context.Context) (*objectio.ObjectStats, error)
 func (*contentCheckingSink) Reset()       {}
 func (*contentCheckingSink) Close() error { return nil }
 
+func TestSpillSortedBlockBoundaries(t *testing.T) {
+	const block = int(objectio.BlockMaxRows)
+	// Descending within the first block: only the sorted endpoints can
+	// establish whether appending the short final block preserves order.
+	for _, tc := range []struct {
+		name  string
+		tail  int
+		merge bool
+	}{
+		{"disjoint", block, false},
+		{"equal", block - 1, true},
+		{"overlap", block / 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZeroNoFixed()
+			defer mpool.DeleteMPool(mp)
+			attrs, typs, _ := mockSchema(2, 1)
+			pool := &panicFetchBuffer{ownershipBuffer: &ownershipBuffer{
+				IBatchBuffer: containers.NewOneSchemaBatchBuffer(mpool.MB, attrs, typs, true),
+				active:       make(map[*batch.Batch]bool), t: t,
+			}, remaining: 2}
+			file := &contentCheckingSink{}
+			s := NewSinker(1, attrs, typs, func(*mpool.MPool, fileservice.FileService) FileSinker { return file },
+				mp, nil, WithBuffer(pool, true), WithTailSizeCap(0))
+			defer func() { require.NoError(t, s.Close()) }()
+			data := containers.MockBatch(typs, block+1, 1, nil)
+			defer data.Close()
+			input := containers.ToCNBatch(data)
+			for col, v := range input.Vecs {
+				values := vector.MustFixedColNoTypeCheck[int32](v)
+				for i := range block {
+					values[i] = int32((block-1-i)*10 + col)
+				}
+				values[block] = int32(tc.tail*10 + col)
+			}
+			ctx := context.Background()
+			require.NoError(t, s.Write(ctx, input))
+			require.Len(t, pool.active, 2)
+			pool.remaining = 1
+			require.NoError(t, s.Sync(ctx))
+			require.Equal(t, tc.merge, pool.remaining == 0)
+			require.Empty(t, pool.active)
+			require.Equal(t, 2, file.calls)
+			require.Len(t, file.rows, block+1)
+			for i, row := range file.rows {
+				key := i
+				if i > tc.tail {
+					key--
+				}
+				require.Equal(t, []int32{int32(key * 10), int32(key*10 + 1)}, row)
+			}
+		})
+	}
+}
+
 func TestStreamingMultiBlockContentAndReset(t *testing.T) {
 	for _, offHeap := range []bool{false, true} {
 		for _, mode := range []string{"success", "error", "panic"} {

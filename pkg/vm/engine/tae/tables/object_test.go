@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
@@ -193,4 +194,46 @@ func TestApplyAppendLockedPadsMissingColumnsForUpgradedSchema(t *testing.T) {
 		win := mnode.data.CloneWindowWithPool(0, bat.Length(), pool)
 		win.Close()
 	})
+}
+
+func TestMemoryNodeReadsAcrossSchemaVersions(t *testing.T) {
+	old := catalog.MockSchema(2, 0)
+	current := old.Clone()
+	require.NoError(t, current.ApplyAlterTable(api.NewAddColumnReq(0, 0, "added", types.NewProtoType(types.T_int32), 1)))
+
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() {
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, mp.OnHeapCurrNB())
+	}()
+	pool := containers.NewVectorPool(t.Name(), 4, containers.WithMPool(mp))
+	defer pool.Close()
+	rt := &dbutils.Runtime{}
+	rt.VectorPool.Transient = pool
+	var out *containers.Batch
+	defer func() {
+		if out != nil {
+			out.Close()
+		}
+	}()
+	read := func(schema *catalog.Schema, values ...int32) {
+		t.Helper()
+		data := containers.NewBatchWithCapacity(len(values))
+		defer data.Close()
+		for i, val := range values {
+			def := schema.ColDefs[i]
+			vec := containers.MakeVector(def.Type, mp)
+			data.AddVector(def.Name, vec)
+			vec.Append(val, false)
+		}
+		node := memoryNode{object: &baseObject{rt: rt}, writeSchema: schema, data: data}
+		require.NoError(t, node.getDataWindowLocked(&out, current, []int{0, 1, 2}, 0, 1, mp))
+	}
+	read(old, 10, 11)
+	read(current, 20, 22, 21)
+	require.True(t, out.Vecs[1].IsNull(0))
+	require.Equal(t, int32(11), out.Vecs[2].Get(0))
+	require.Equal(t, int32(22), out.Vecs[1].Get(1))
+	require.Equal(t, int32(21), out.Vecs[2].Get(1))
 }
