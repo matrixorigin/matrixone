@@ -577,7 +577,10 @@ func classifyCDCTargetGeneration(
 		// revalidation. Denied, absent, unknown, incomplete, ambiguous or
 		// generated SHOW states fail closed before the first acknowledgement.
 		if !CDCSourceHasGeneratedColumn(visible) {
-			return classifyShowColumnsOrdinary(ctx, queryer, info, visible, contract)
+			if err := verifyShowColumns(ctx, queryer, info, visible, contract); err != nil {
+				return nil, err
+			}
+			return contract, nil
 		}
 		rows, err := queryer.QueryContext(ctx, fmt.Sprintf(
 			"CALL mo_cdc_target_generation_signature('%s', '%s')",
@@ -1006,6 +1009,7 @@ func verifyCDCTargetTableWithQuery(
 	if err != nil {
 		return retryableCDCTargetMetadataError(err)
 	}
+	var ambiguousTinyInt bool
 	columnCount := 0
 	for rows.Next() {
 		var name, typ string
@@ -1014,13 +1018,23 @@ func verifyCDCTargetTableWithQuery(
 		if err = rows.Scan(&name, &typ, &collation, &numericScale); err != nil {
 			break
 		}
-		if columnCount >= len(visible) || name != visible[columnCount].GetOriginCaseName() ||
-			!cdcTargetColumnTypeMatches(visible[columnCount].Typ, typ, sinkType, numericScale) {
+		if columnCount >= len(visible) || name != visible[columnCount].GetOriginCaseName() {
 			err = moerr.NewInternalErrorf(ctx, "CDC target %s.%s column %d differs from source generation %d",
 				info.SinkDbName, info.SinkTblName, columnCount+1, info.SourceTblId)
 			break
 		}
-		if expected := expectedCDCTargetCollation(visible[columnCount].Typ); expected != "" &&
+		source := visible[columnCount].Typ
+		// MO exposes both BOOL and signed TINYINT(1) as tinyint(1).
+		// Defer only this ambiguity to the physical type in SHOW.
+		if sinkType == CDCSinkType_MO && strings.EqualFold(strings.TrimSpace(typ), "tinyint(1)") &&
+			(types.T(source.Id) == types.T_bool || types.T(source.Id) == types.T_int8) {
+			ambiguousTinyInt = true
+		} else if !cdcTargetColumnTypeMatches(source, typ, sinkType, numericScale) {
+			err = moerr.NewInternalErrorf(ctx, "CDC target %s.%s column %d differs from source generation %d",
+				info.SinkDbName, info.SinkTblName, columnCount+1, info.SourceTblId)
+			break
+		}
+		if expected := expectedCDCTargetCollation(source); expected != "" &&
 			(!collation.Valid || !strings.EqualFold(collation.String, expected)) {
 			err = moerr.NewInternalErrorf(ctx, "CDC target %s.%s column %d collation differs from source generation %d",
 				info.SinkDbName, info.SinkTblName, columnCount+1, info.SourceTblId)
@@ -1041,6 +1055,14 @@ func verifyCDCTargetTableWithQuery(
 	if columnCount != len(visible) {
 		return moerr.NewInternalErrorf(ctx, "CDC target %s.%s has %d columns; expected %d",
 			info.SinkDbName, info.SinkTblName, columnCount, len(visible))
+	}
+	// Ordinary tables already read SHOW during generation classification.
+	// Generated tables use a signature instead, so resolve ambiguous types
+	// once under the same target lock before checking that signature.
+	if ambiguousTinyInt && CDCSourceHasGeneratedColumn(visible) {
+		if err := verifyShowColumns(ctx, queryer, info, visible, nil); err != nil {
+			return err
+		}
 	}
 	contract, err := classifyCDCTargetGeneration(ctx, queryer, info, sinkType, visible)
 	if err != nil {
@@ -1329,18 +1351,6 @@ func cdcTargetColumnTypeMatches(source plan.Type, target, sinkType string, numer
 		}
 		return source.Scale < 0 && !numericScale.Valid ||
 			source.Scale >= 0 && numericScale.Valid && numericScale.Int64 == int64(source.Scale)
-	}
-	// A current-generation MO target renders its physical-BOOL COLUMN_TYPE as
-	// the raw alias tinyint(1) (issue #31749), while a native MO integer
-	// target never renders a display width: types.FormatSQLColumnType ignores
-	// integer widths. The exact raw token therefore identifies a physical
-	// BOOL target alone, and it must be gated before the normalized want==got
-	// comparison, which strips the display width and would admit every
-	// tinyint source as a false positive. Only a native BOOL source may sink
-	// into the alias; legacy MO 'boolean'/'bool' spellings keep the normalized
-	// path below, and MySQL keeps its display-width-tolerant final arm.
-	if sinkType == CDCSinkType_MO && strings.EqualFold(strings.TrimSpace(target), "tinyint(1)") {
-		return types.T(source.Id) == types.T_bool
 	}
 	if want == got {
 		return true
