@@ -370,7 +370,15 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// numeric cast is, however, a numeric operand contract in MySQL and
 		// must start from the stored ordinal/bitmap instead of that string.
 		if makeTypeByPlan2Type(typ).IsNumeric() {
-			expr, _ = storedMySQLSpecialTypeExpr(expr)
+			// Ordinary GROUP BY binds a display column with a hidden storage
+			// key. Keep the display input for WITH ROLLUP (as in MySQL) and
+			// for BIT and SET targets, which IsNumeric also includes.
+			if raw := b.ctx.mysqlSpecialGroupStorageSlotFor(expr); raw != nil &&
+				!b.ctx.groupingFuncAllowed && types.T(typ.Id) != types.T_bit && !isSetPlanType(&typ) {
+				expr = raw
+			} else {
+				expr, _ = storedMySQLSpecialTypeExpr(expr)
+			}
 		} else if types.T(typ.Id) == types.T_bool {
 			// The explicit CAST ... AS BOOL shares the boolean-truth storage
 			// contract: a projected display label (GROUP BY / DISTINCT /
