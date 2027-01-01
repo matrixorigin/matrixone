@@ -64,13 +64,11 @@ func callSkipProbeProjection(arg *HashJoin, proc *process.Process, input *batch.
 	return arg.Call(proc)
 }
 
-func makeSkipProbeInt64Vector(t testing.TB, values []int64, mp *mpool.MPool) *vector.Vector {
+func fillSkipProbeInt64Vector(t testing.TB, vec *vector.Vector, values []int64, mp *mpool.MPool) {
 	t.Helper()
-	vec := vector.NewVec(types.T_int64.ToType(), mp)
 	for _, value := range values {
 		require.NoError(t, vector.AppendFixed(vec, value, false, mp))
 	}
-	return vec
 }
 
 func TestHashJoinSkipProbeIdentityProjection(t *testing.T) {
@@ -81,15 +79,17 @@ func TestHashJoinSkipProbeIdentityProjection(t *testing.T) {
 		{Rel: 0, Pos: 1},
 	})
 	input := batch.NewWithSize(len(leftTypes))
-	input.Vecs[0] = makeSkipProbeInt64Vector(t, []int64{10, 11, 12}, proc.Mp())
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	fillSkipProbeInt64Vector(t, input.Vecs[0], []int64{10, 11, 12}, proc.Mp())
 	input.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	for row, value := range []string{"ten", "eleven", "twelve"} {
 		require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte(value), row == 1, proc.Mp()))
 	}
-	input.Vecs[2] = makeSkipProbeInt64Vector(t, []int64{20, 21, 22}, proc.Mp())
+	input.Vecs[2] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	fillSkipProbeInt64Vector(t, input.Vecs[2], []int64{20, 21, 22}, proc.Mp())
 	input.SetRowCount(3)
 	input.Vecs[0].SetSorted(true)
-	t.Cleanup(func() { input.Clean(proc.Mp()) })
 
 	res, err := callSkipProbeProjection(arg, proc, input)
 	require.NoError(t, err)
@@ -131,21 +131,23 @@ func TestHashJoinSkipProbeIdentityProjectionMultiBatch(t *testing.T) {
 	leftTypes := []types.Type{types.T_int64.ToType()}
 	arg, proc, _ := newSkipProbeProjectionFixture(t, leftTypes, []colexec.ResultPos{{Rel: 0, Pos: 0}})
 	first := batch.NewWithSize(1)
-	first.Vecs[0] = makeSkipProbeInt64Vector(t, []int64{1, 2}, proc.Mp())
+	t.Cleanup(func() { first.Clean(proc.Mp()) })
+	first.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	fillSkipProbeInt64Vector(t, first.Vecs[0], []int64{1, 2}, proc.Mp())
 	first.SetRowCount(2)
 	second := batch.NewWithSize(1)
-	second.Vecs[0] = makeSkipProbeInt64Vector(t, []int64{3}, proc.Mp())
+	t.Cleanup(func() { second.Clean(proc.Mp()) })
+	second.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	fillSkipProbeInt64Vector(t, second.Vecs[0], []int64{3}, proc.Mp())
 	second.SetRowCount(1)
-	t.Cleanup(func() {
-		first.Clean(proc.Mp())
-		second.Clean(proc.Mp())
-	})
 
 	res, err := callSkipProbeProjection(arg, proc, first)
 	require.NoError(t, err)
 	retained, err := res.Batch.Clone(proc.Mp())
+	if retained != nil {
+		t.Cleanup(func() { retained.Clean(proc.Mp()) })
+	}
 	require.NoError(t, err)
-	t.Cleanup(func() { retained.Clean(proc.Mp()) })
 	require.Same(t, first.Vecs[0], res.Batch.Vecs[0])
 	require.Nil(t, arg.ctr.resBat)
 
@@ -165,13 +167,14 @@ func TestHashJoinSkipProbeIdentityProjectionSelection(t *testing.T) {
 	leftTypes := []types.Type{types.T_int64.ToType()}
 	arg, proc, _ := newSkipProbeProjectionFixture(t, leftTypes, []colexec.ResultPos{{Rel: 0, Pos: 0}})
 	input := batch.NewWithSize(1)
-	input.Vecs[0] = makeSkipProbeInt64Vector(t, []int64{10, 11, 12, 13}, proc.Mp())
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	fillSkipProbeInt64Vector(t, input.Vecs[0], []int64{10, 11, 12, 13}, proc.Mp())
 	selection, err := input.OwnSelection(proc.Mp(), 4)
 	require.NoError(t, err)
 	selection.Add(1)
 	selection.Add(3)
 	input.SetSelection(selection)
-	t.Cleanup(func() { input.Clean(proc.Mp()) })
 
 	res, err := callSkipProbeProjection(arg, proc, input)
 	require.NoError(t, err)
@@ -194,16 +197,16 @@ func TestHashJoinSkipProbeIdentityProjectionDictionaryFallback(t *testing.T) {
 	leftTypes := []types.Type{types.T_int64.ToType()}
 	arg, proc, _ := newSkipProbeProjectionFixture(t, leftTypes, []colexec.ResultPos{{Rel: 0, Pos: 0}})
 	values := make([]int64, 100)
-	flat := makeSkipProbeInt64Vector(t, values, proc.Mp())
-	dictionary := vector.NewVec(types.T_int64.ToType(), proc.Mp())
-	encoded, err := vector.EncodeDict(dictionary, flat, proc.Mp())
+	flat := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	defer flat.Free(proc.Mp())
+	fillSkipProbeInt64Vector(t, flat, values, proc.Mp())
+	input := batch.NewWithSize(1)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	encoded, err := vector.EncodeDict(input.Vecs[0], flat, proc.Mp())
 	require.NoError(t, err)
 	require.True(t, encoded)
-	flat.Free(proc.Mp())
-	input := batch.NewWithSize(1)
-	input.Vecs[0] = dictionary
 	input.SetRowCount(len(values))
-	t.Cleanup(func() { input.Clean(proc.Mp()) })
 
 	res, err := callSkipProbeProjection(arg, proc, input)
 	require.NoError(t, err)
@@ -220,6 +223,7 @@ func BenchmarkHashJoinSkipProbeIdentityProjection(b *testing.B) {
 			leftTypes := []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}
 			arg, proc, account := newSkipProbeProjectionFixture(b, leftTypes, []colexec.ResultPos{{Rel: 0, Pos: 0}, {Rel: 0, Pos: 1}})
 			input := batch.NewWithSize(2)
+			b.Cleanup(func() { input.Clean(proc.Mp()) })
 			input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 			input.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 			payload := make([]byte, 256)
@@ -228,7 +232,6 @@ func BenchmarkHashJoinSkipProbeIdentityProjection(b *testing.B) {
 				require.NoError(b, vector.AppendBytes(input.Vecs[1], payload, false, proc.Mp()))
 			}
 			input.SetRowCount(rows)
-			b.Cleanup(func() { input.Clean(proc.Mp()) })
 
 			var resultBytes uint64
 			b.ReportAllocs()
