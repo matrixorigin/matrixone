@@ -397,3 +397,28 @@ func TestObjectListReplayTimestampReordersDropEntry(t *testing.T) {
 	require.Same(t, updatedDrop.prevVersion, nodes[1])
 	require.Empty(t, collectVisibleObjectMarkers(list))
 }
+
+func TestObjectListLookupDuringCreateTSUpdates(t *testing.T) {
+	list := NewObjectList(false)
+	entry := makeObjectListOrderTestEntry(1, ObjectListGroupNonAppendableCreate, 1)
+	list.Set(entry)
+	id := *entry.ID()
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for range 500 {
+				if obj := list.GetLastestNode(&id); obj == nil || !obj.ID().EQ(&id) {
+					t.Error("lost object during timestamp change")
+					return
+				}
+			}
+		})
+	}
+	for ts := int64(2); ts <= 101; ts++ {
+		_, err := list.UpdateCreateTS(&id, types.BuildTS(ts, 0))
+		require.NoError(t, err)
+	}
+	readers.Wait()
+	require.NoError(t, list.DeleteAllEntries(&id))
+	require.Nil(t, list.GetLastestNode(&id))
+}

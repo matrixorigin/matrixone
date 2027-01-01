@@ -129,21 +129,19 @@ func (l *ObjectList) loadTree() *btree.BTreeG[*ObjectEntry] {
 
 //// read part
 
-func getObjectEntry(it *btree.IterG[*ObjectEntry], pivot *ObjectEntry) *ObjectEntry {
-	ok := it.Seek(pivot)
+func (index objectListIndex) lookup(tree *btree.BTreeG[*ObjectEntry], id *objectio.ObjectId) *ObjectEntry {
+	key := acquireObjectListSeekKey(index.group, index.ts, id)
+	obj, ok := tree.Get(key)
+	releaseObjectListSeekKey(key)
 	if !ok {
-		logutil.Errorf("object not found seek: %s", pivot.ID().ShortStringEx())
-		return nil
-	}
-	obj := it.Item()
-	if !obj.ID().EQ(pivot.ID()) {
-		logutil.Errorf("object not found cmp: %s %s", obj.ID().ShortStringEx(), pivot.ID().ShortStringEx())
+		logutil.Errorf("indexed object not found: %s", id.ShortStringEx())
 		return nil
 	}
 	return obj
 }
 
-func (l *ObjectList) getNodes(id *objectio.ObjectId, latestOnly bool) []*ObjectEntry {
+func (l *ObjectList) GetLastestNode(id *objectio.ObjectId) *ObjectEntry {
+	// Capture the sort key and its matching immutable tree together.
 	l.RLock()
 	index, ok := l.objectID_index[*id]
 	tree := l.loadTree()
@@ -151,49 +149,24 @@ func (l *ObjectList) getNodes(id *objectio.ObjectId, latestOnly bool) []*ObjectE
 	if !ok {
 		return nil
 	}
-	return l.getNodesSnap(tree, index, id, latestOnly)
-}
-
-// getNodes returns the create and delete (if exists) entries of the object with the given objectID
-func (l *ObjectList) getNodesSnap(
-	tree *btree.BTreeG[*ObjectEntry],
-	index objectListIndex,
-	id *objectio.ObjectId,
-	latestOnly bool,
-) []*ObjectEntry {
-	it := tree.Iter()
-	defer it.Release()
-
-	var key ObjectEntry
-	initObjectListKey(&key, index.group, index.ts, id)
-
-	obj := getObjectEntry(&it, &key)
-	if obj == nil {
-		return nil
-	}
-
-	ret := []*ObjectEntry{obj}
-
-	// the obj is a del Entry, try to find the create entry
-	if !latestOnly && obj.prevVersion != nil {
-		if !obj.prevVersion.ID().EQ(id) {
-			panic("logic error")
-		}
-		ret = append(ret, obj.prevVersion)
-	}
-	return ret
-}
-
-func (l *ObjectList) GetLastestNode(id *objectio.ObjectId) *ObjectEntry {
-	nodes := l.getNodes(id, true)
-	if len(nodes) == 0 {
-		return nil
-	}
-	return nodes[0]
+	return index.lookup(tree, id)
 }
 
 func (l *ObjectList) GetAllNodes(id *objectio.ObjectId) []*ObjectEntry {
-	return l.getNodes(id, false)
+	return objectVersions(l.GetLastestNode(id))
+}
+
+func objectVersions(obj *ObjectEntry) []*ObjectEntry {
+	if obj == nil {
+		return nil
+	}
+	if obj.prevVersion == nil {
+		return []*ObjectEntry{obj}
+	}
+	if !obj.prevVersion.ID().EQ(obj.ID()) {
+		panic("logic error")
+	}
+	return []*ObjectEntry{obj, obj.prevVersion}
 }
 
 func (l *ObjectList) GetObjectByID(objectID *objectio.ObjectId) (obj *ObjectEntry, err error) {
@@ -401,8 +374,7 @@ func (l *ObjectList) dropObjectIfCurrent(
 	if !ok {
 		return nil, false, moerr.GetOkExpectedEOB()
 	}
-	current := l.getNodesSnap(l.loadTree(), index, objectID, true)
-	if len(current) == 0 || current[0] != obj {
+	if index.lookup(l.loadTree(), objectID) != obj {
 		return nil, false, txnif.ErrTxnWWConflict
 	}
 	if obj.IsCreating() && obj.CreateNode.Txn != nil && txn.GetID() == obj.CreateNode.Txn.GetID() {
@@ -451,8 +423,7 @@ func (l *ObjectList) DeleteAllEntries(id *objectio.ObjectId) error {
 	}
 	oldTrees := l.loadTrees()
 	newTree, newVisibleTree := oldTrees.copyForWrite()
-	objs := l.getNodesSnap(newTree, index, id, false)
-	for _, obj := range objs {
+	for _, obj := range objectVersions(index.lookup(newTree, id)) {
 		newTree.Delete(obj)
 		if !obj.IsDEntry() {
 			newVisibleTree.Delete(obj)
@@ -478,11 +449,11 @@ func (l *ObjectList) UpdateCreateTS(id *objectio.ObjectId, ts types.TS) (*Object
 	}
 	oldTrees := l.loadTrees()
 	newTree, newVisibleTree := oldTrees.copyForWrite()
-	nodes := l.getNodesSnap(newTree, oldIndex, id, true)
-	if len(nodes) == 0 {
+	oldNode := oldIndex.lookup(newTree, id)
+	if oldNode == nil {
 		return nil, moerr.GetOkExpectedEOB()
 	}
-	oldNode := nodes[0]
+
 	newNode := oldNode.Clone()
 	if oldNode.IsDEntry() {
 		newPrev := oldNode.prevVersion.Clone()
