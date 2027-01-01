@@ -15,7 +15,7 @@
 package table_function
 
 import (
-	"context"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
-	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -49,8 +48,13 @@ func (s *processlistState) start(tf *TableFunction, proc *process.Process, nthRo
 	s.startPreamble(tf, proc, nthRow)
 	bat := s.batch
 
-	// get all sessions
-	sessions, err := fetchSessions(proc.Ctx, proc.GetSessionInfo().Account, proc.Base.QueryClient, s.format)
+	var nodes []string
+	clusterservice.GetMOCluster(proc.Base.QueryClient.ServiceID()).GetCNService(clusterservice.NewSelectAll(),
+		func(cn metadata.CNService) bool {
+			nodes = append(nodes, cn.QueryAddress)
+			return true
+		})
+	sessions, err := fetchSessions(proc, nodes, s.format)
 	if err != nil {
 		return err
 	}
@@ -200,55 +204,75 @@ func (s *processlistState) fillMySQLRows(tf *TableFunction, proc *process.Proces
 	return nil
 }
 
-// isSysTenant return true if the tenant is sys.
-func isSysTenant(tenant string) bool {
-	return strings.ToLower(tenant) == "sys"
-}
-
-// fetchSessions get sessions all nodes which the tenant has privilege to access.
-func fetchSessions(
-	ctx context.Context,
-	tenant string,
-	qc qclient.QueryClient,
-	format query.ProcessListFormat,
-) ([]*status.Session, error) {
-	var nodes []string
-	sysTenant := isSysTenant(tenant)
-	clusterservice.GetMOCluster(qc.ServiceID()).GetCNService(clusterservice.NewSelectAll(),
-		func(s metadata.CNService) bool {
-			nodes = append(nodes, s.QueryAddress)
-			return true
-		})
-
-	var retErr error
-	var sessions []*status.Session
-
+func fetchSessions(proc *process.Process, nodes []string, format query.ProcessListFormat) ([]*status.Session, error) {
+	ctx, qc := proc.Ctx, proc.Base.QueryClient
+	tenant := proc.GetSessionInfo().Account
+	sysTenant := strings.ToLower(tenant) == "sys"
 	genRequest := func() *query.Request {
 		req := qc.NewRequest(query.CmdMethod_ShowProcessList)
 		req.ShowProcessListRequest = &query.ShowProcessListRequest{
-			Tenant:    tenant,
-			SysTenant: sysTenant,
-			Format:    format,
+			Tenant: tenant, SysTenant: sysTenant, Format: format,
 		}
 		return req
 	}
 
-	handleValidResponse := func(nodeAddr string, rsp *query.Response) {
-		if rsp != nil && rsp.ShowProcessListResponse != nil {
-			for _, ss := range rsp.ShowProcessListResponse.Sessions {
-				if sysTenant || strings.EqualFold(ss.Account, tenant) {
-					sessions = append(sessions, ss)
-				}
+	var sessions []*status.Session
+	var fatalErr error
+	responded := 0
+	collect := func(addr string, rsp *query.Response) {
+		if rsp.ShowProcessListResponse == nil {
+			fatalErr = moerr.NewInternalErrorf(ctx, "missing process list from %s", addr)
+			return
+		}
+		responded++
+		for _, ss := range rsp.ShowProcessListResponse.Sessions {
+			if ss == nil {
+				fatalErr = moerr.NewInternalErrorf(ctx, "invalid session from %s", addr)
+				return
+			}
+			if sysTenant || strings.EqualFold(ss.Account, tenant) {
+				sessions = append(sessions, ss)
 			}
 		}
 	}
-
-	retErr = queryservice.RequestMultipleCn(ctx, nodes, qc, genRequest, handleValidResponse, nil)
-
-	// Sort by session start time.
+	var unavailable []string
+	failed := func(addr string, err error) {
+		if moerr.IsConnectionRelatedRPCError(err) {
+			unavailable = append(unavailable, addr)
+		} else {
+			fatalErr = err
+		}
+	}
+	err := queryservice.RequestMultipleCn(ctx, nodes, qc, genRequest, collect, failed)
+	if cause := ctx.Err(); cause != nil {
+		return nil, cause
+	}
+	if fatalErr != nil {
+		return nil, fatalErr
+	}
+	// The fan-out skips empty addresses. Count replies, not rows, so an
+	// empty tenant snapshot is distinguishable from an unreachable cluster.
+	if err == nil && (responded == 0 || responded < len(nodes)) {
+		err = moerr.NewServiceUnavailable(ctx, "missing CN query address for process list")
+	}
+	if err != nil {
+		// Only SHOW is diagnostic. SQL consumers of processlist(), including
+		// proxy connection lookup, require a complete snapshot.
+		warnings := proc.GetWarningDiagnosticBatch()
+		if format == query.ProcessListFormat_LegacyProcessList || warnings == nil || responded == 0 {
+			return nil, err
+		}
+		warnings.AddWarning(moerr.ErrServiceUnavailable, func() string {
+			msg := fmt.Sprintf("Incomplete process list: %d of %d CNs unavailable", len(nodes)-responded, len(nodes))
+			if sysTenant && len(unavailable) > 0 {
+				slices.Sort(unavailable)
+				msg += " (" + strings.Join(unavailable, ", ") + ")"
+			}
+			return msg
+		})
+	}
 	slices.SortFunc(sessions, func(a, b *status.Session) int {
 		return a.SessionStart.Compare(b.SessionStart)
 	})
-
-	return sessions, retErr
+	return sessions, nil
 }

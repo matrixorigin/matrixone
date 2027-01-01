@@ -384,7 +384,7 @@ func TestRequestMultipleCn(t *testing.T) {
 		qs                    QueryService
 		genRequest            func() *pb.Request
 		handleValidResponse   func(string, *pb.Response)
-		handleInvalidResponse func(string)
+		handleInvalidResponse func(string, error)
 	}
 
 	cn := metadata.CNService{ServiceID: "test_request_multi_cn"}
@@ -534,7 +534,7 @@ func TestRequestMultipleCn2(t *testing.T) {
 		qs                    QueryService
 		genRequest            func() *pb.Request
 		handleValidResponse   func(string, *pb.Response)
-		handleInvalidResponse func(string)
+		handleInvalidResponse func(string, error)
 	}
 
 	cn := metadata.CNService{ServiceID: "test_request_multi_cn"}

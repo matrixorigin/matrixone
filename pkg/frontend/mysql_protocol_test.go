@@ -1879,7 +1879,9 @@ func TestSelectResultTerminatorWarningCount(t *testing.T) {
 	defer proc.Free()
 	for _, total := range []uint64{0, 0x102, 65536} {
 		ses.errInfo = &errInfo{total: total}
-		requireSelectTerminatorWarnings(t, ses, proc, uint16(min(total, 65535)))
+		for _, stmt := range []tree.Statement{&tree.Select{}, &tree.ShowProcessList{}} {
+			requireTerminatorWarnings(t, ses, proc, stmt, uint16(min(total, 65535)))
+		}
 	}
 }
 
@@ -1927,10 +1929,10 @@ func TestGroupConcatOrderByWireWarningCount(t *testing.T) {
 	}
 	ses.PublishWarningDiagnosticBatch(warnings)
 	require.Empty(t, ses.errInfo.records)
-	requireSelectTerminatorWarnings(t, ses, proc, 1)
+	requireTerminatorWarnings(t, ses, proc, &tree.Select{}, 1)
 }
 
-func requireSelectTerminatorWarnings(t *testing.T, ses *Session, proc *process.Process, expected uint16) {
+func requireTerminatorWarnings(t *testing.T, ses *Session, proc *process.Process, stmt tree.Statement, expected uint16) {
 	t.Helper()
 	wire := &prepareResponseCaptureConn{}
 	ioSession, err := NewIOSession(wire, getPu(""), "")
@@ -1938,7 +1940,7 @@ func requireSelectTerminatorWarnings(t *testing.T, ses *Session, proc *process.P
 	defer ioSession.Close()
 	proto := NewMysqlClientProtocol("", 42, ioSession, 1024, getPu("").SV)
 	proto.SetSession(ses)
-	exec := &ExecCtx{reqCtx: proc.Ctx, stmt: &tree.Select{}, proc: proc, isLastStmt: true}
+	exec := &ExecCtx{reqCtx: proc.Ctx, stmt: stmt, proc: proc, isLastStmt: true}
 	resp := NewMysqlResp(proto)
 	for _, cap := range []uint32{CLIENT_PROTOCOL_41, CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF} {
 		proto.capability = cap
