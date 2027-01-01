@@ -36,6 +36,7 @@ const exactJSONDecimalCastOverload = 14
 const ReleasedJSONDecimalCastOverload = 15
 
 type legacyJSONDecimalBindingKey struct{}
+type persistedJSONDecimalBindingKey struct{}
 type preExactJSONDecimalFoldKey struct{}
 
 // WithPreExactJSONDecimalFold replays main's intermediate conversion only
@@ -50,12 +51,52 @@ func WithLegacyJSONDecimalBinding(ctx context.Context) context.Context {
 	return context.WithValue(ctx, legacyJSONDecimalBindingKey{}, true)
 }
 
+// WithPersistedJSONDecimalBinding scopes JSON-to-DECIMAL CAST binding to one
+// stored SQL definition. Passing legacy=false overrides an enclosing legacy
+// view scope when entering a freshly authored nested view or routine.
+func WithPersistedJSONDecimalBinding(ctx context.Context, legacy bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, persistedJSONDecimalBindingKey{}, legacy)
+}
+
+// PersistedJSONDecimalBinding reports whether a stored SQL definition
+// explicitly scoped JSON-to-DECIMAL binding.
+func PersistedJSONDecimalBinding(ctx context.Context) (legacy, present bool) {
+	if ctx != nil {
+		legacy, present = ctx.Value(persistedJSONDecimalBindingKey{}).(bool)
+	}
+	return
+}
+
+// WithBoundJSONDecimalBinding preserves a bound JSON-to-DECIMAL CAST overload
+// when a prepared call is resolved again against execution-time arguments.
+func WithBoundJSONDecimalBinding(ctx context.Context, boundOverload int64) context.Context {
+	fid, overload := DecodeOverloadID(boundOverload)
+	if fid != CAST || (overload != exactJSONDecimalCastOverload && overload != ReleasedJSONDecimalCastOverload) {
+		return ctx
+	}
+	legacy := overload == ReleasedJSONDecimalCastOverload
+	if cur, present := PersistedJSONDecimalBinding(ctx); present && cur == legacy {
+		return ctx
+	}
+	return WithPersistedJSONDecimalBinding(ctx, legacy)
+}
+
 func legacyJSONDecimalBinding(ctx context.Context) bool {
 	return ctx != nil && (V42TableDumpBinding(ctx) || ctx.Value(legacyJSONDecimalBindingKey{}) != nil)
 }
 
+// IsJSONDecimalTarget reports the decimal destination types whose JSON cast
+// changed from float64-backed rounding to exact decimal conversion.
+func IsJSONDecimalTarget(to types.T) bool {
+	// typeswitch:partial DECIMAL256 already parses JSON strings and integers directly, never via float64
+	return to == types.T_decimal64 || to == types.T_decimal128
+}
+
 func isJSONDecimalCast(from, to types.T) bool {
-	return from == types.T_json && (to == types.T_decimal64 || to == types.T_decimal128)
+	return from == types.T_json && IsJSONDecimalTarget(to)
 }
 
 type jsonDecimalEra uint8

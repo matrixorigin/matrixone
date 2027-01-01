@@ -6685,12 +6685,20 @@ func bindFuncExprImplUdf(
 		// The call arguments already belong to the caller. Only the SQL body
 		// receives the UDF's persisted policy, including its child query binder.
 		caller := b.sysCtx
-		b.sysCtx = function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(caller, udf.LegacyPower), !udf.RadixMagnitude)
+		udfSysCtx := function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(caller, udf.LegacyPower), !udf.RadixMagnitude)
+		if legacy, explicit := function.PersistedJSONDecimalBinding(udfSysCtx); explicit && legacy {
+			udfSysCtx = function.WithPersistedJSONDecimalBinding(udfSysCtx, false)
+		}
+		b.sysCtx = udfSysCtx
 		defer func() { b.sysCtx = caller }()
 		if b.builder != nil && b.builder.compCtx != nil {
 			cc := b.builder.compCtx
 			previous := cc.GetContext()
-			cc.SetContext(function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude))
+			udfCompCtx := function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude)
+			if legacy, explicit := function.PersistedJSONDecimalBinding(udfCompCtx); explicit && legacy {
+				udfCompCtx = function.WithPersistedJSONDecimalBinding(udfCompCtx, false)
+			}
+			cc.SetContext(udfCompCtx)
 			defer cc.SetContext(previous)
 		}
 		if !queryBody {
@@ -9531,6 +9539,7 @@ func rebindFuncExprImplByPlanExpr(
 ) (*Expr, error) {
 	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
 	ctx = function.WithBoundTrimBinding(ctx, original.GetFunc().GetObj())
+	ctx = function.WithBoundJSONDecimalBinding(ctx, original.GetFunc().GetObj())
 	bound, err := bindFuncExprImplByPlanExpr(
 		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)
 	if err == nil && plan.IsGuardedLiteralCase(original) {

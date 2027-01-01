@@ -357,8 +357,12 @@ func (builder *QueryBuilder) buildSQLTableUdf(name string, udf *function.Udf, ct
 	builder.isForUpdate = false
 	defer func() { builder.isForUpdate = savedIsForUpdate }()
 	previous := builder.compCtx.GetContext()
-	builder.compCtx.SetContext(function.WithPersistedRadixBinding(
-		function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude))
+	udfCtx := function.WithPersistedRadixBinding(
+		function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude)
+	if legacy, explicit := function.PersistedJSONDecimalBinding(udfCtx); explicit && legacy {
+		udfCtx = function.WithPersistedJSONDecimalBinding(udfCtx, false)
+	}
+	builder.compCtx.SetContext(udfCtx)
 	defer builder.compCtx.SetContext(previous)
 
 	nodeID, err := builder.bindSelect(sel, bodyCtx, false)

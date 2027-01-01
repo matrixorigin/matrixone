@@ -770,8 +770,14 @@ func getFunctionByName(
 
 	checkInputs := mixedBitIntegerOperands(ctx, r.fid, args)
 	check := f.checkArgumentTypesWidening(checkInputs, stringDomainModes)
-	if r.fid == CAST && check.idx == exactJSONDecimalCastOverload && legacyJSONDecimalBinding(ctx) {
-		check.idx = 0
+	if r.fid == CAST && check.idx == exactJSONDecimalCastOverload {
+		if legacy, explicit := PersistedJSONDecimalBinding(ctx); explicit {
+			if legacy {
+				check.idx = ReleasedJSONDecimalCastOverload
+			}
+		} else if legacyJSONDecimalBinding(ctx) {
+			check.idx = 0
+		}
 	}
 	releasedRandomBytes := r.fid == RANDOM_BYTES && V42TableDumpBinding(ctx)
 	if releasedRandomBytes {
@@ -988,9 +994,9 @@ func GetFunctionByNameWithOverload(
 		return r, nil
 	}
 	f := allSupportedFunctions[r.fid]
-	// The binder requests either the ordinary or explicit cast. Both
-	// forms need the new wire ID for fresh JSON decimal conversions.
-	if r.fid == CAST && r.overloadId == exactJSONDecimalCastOverload && (overloadID == 0 || overloadID == 1) {
+	// The binder requests either the ordinary or explicit cast. Both forms
+	// keep the exact or persisted-release wire ID for JSON decimal conversions.
+	if r.fid == CAST && (r.overloadId == exactJSONDecimalCastOverload || r.overloadId == ReleasedJSONDecimalCastOverload) && (overloadID == 0 || overloadID == 1) {
 		return r, nil
 	}
 	if !validFunctionOverloadID(r.fid, overloadID) || r.fid == CAST && overloadID == ReleasedJSONDecimalCastOverload {

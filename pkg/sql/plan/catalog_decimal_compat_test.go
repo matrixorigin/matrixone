@@ -1747,3 +1747,393 @@ func TestJSONDecimalDefaultScaleAndTypeRetarget(t *testing.T) {
 		}
 	})
 }
+
+func TestStoredViewJSONDecimalV429(t *testing.T) {
+	data, err := os.ReadFile("testdata/json_decimal_view_v429.json")
+	require.NoError(t, err)
+	var fixture struct {
+		Commit       string
+		TableSQL     string
+		ViewSQL      string
+		ViewDef      string
+		ViewTableDef []byte
+		Inputs       []string
+		Rows         map[string][]string
+	}
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	require.Equal(t, "6c05e42f9f660a207077b050b8ec285ccf3f8103", fixture.Commit)
+	require.NotContains(t, fixture.ViewDef, "exact_json_decimal")
+
+	releasedTableDef := new(pb.TableDef)
+	require.NoError(t, releasedTableDef.Unmarshal(fixture.ViewTableDef))
+	require.Equal(t, fixture.ViewDef, releasedTableDef.GetViewSql().GetView())
+
+	compiler := newTestCompiler(t, false)
+	compiler.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
+	baseTable := mustPlanWithContext(t, t.Context(), compiler, fixture.TableSQL).GetDdl().GetCreateTable().GetTableDef()
+	baseTable.Name = "json_prices"
+	baseTable.TableType = catalog.SystemOrdinaryRel
+	baseTable.TblId = 9001
+	compiler.tables["json_prices"] = baseTable
+	compiler.objects["json_prices"] = &ObjectRef{SchemaName: "tpch", ObjName: "json_prices", Obj: int64(baseTable.TblId)}
+
+	registerView := func(name string, def *pb.TableDef) {
+		t.Helper()
+		cloned := DeepCopyTableDef(def, true)
+		cloned.Name = name
+		cloned.TableType = catalog.SystemViewRel
+		cloned.TblId = uint64(9100 + len(compiler.tables))
+		compiler.tables[name] = cloned
+		compiler.objects[name] = &ObjectRef{SchemaName: "tpch", ObjName: name, Obj: int64(cloned.TblId)}
+	}
+	buildViewWithRootSQL := func(ctx context.Context, sql string) *Plan {
+		t.Helper()
+		prevCtx := compiler.GetContext()
+		compiler.SetContext(ctx)
+		defer compiler.SetContext(prevCtx)
+		carrier := &rootSQLCompilerContext{MockCompilerContext: compiler, rootSQL: sql}
+		stmt := mustParseStmt(t, ctx, sql)
+		defer stmt.Free()
+		return mustBuildPlan(t, carrier, stmt)
+	}
+
+	// 1. Register the authentic v4.2.9 view verbatim.
+	registerView("v_released", releasedTableDef)
+
+	// 2. Author a fresh exact-definition view control (CREATE VIEW).
+	const freshViewSQL = "create view v_fresh as select cast(j as decimal(18,2)) as a, cast(j as decimal(30,2)) as b from json_prices"
+	freshTableDef := buildViewWithRootSQL(t.Context(), freshViewSQL).GetDdl().GetCreateView().GetTableDef()
+	require.Contains(t, freshTableDef.GetViewSql().GetView(), `"exact_json_decimal":true`)
+	registerView("v_fresh", freshTableDef)
+
+	// 3. Verify ALTER VIEW and CREATE OR REPLACE VIEW stamp exact_json_decimal.
+	const alterViewSQL = "alter view v_released as select cast(j as decimal(18,2)) as a, cast(j as decimal(30,2)) as b from json_prices"
+	alteredTableDef := buildViewWithRootSQL(t.Context(), alterViewSQL).GetDdl().GetAlterView().GetTableDef()
+	require.Contains(t, alteredTableDef.GetViewSql().GetView(), `"exact_json_decimal":true`)
+	const replaceViewSQL = "create or replace view v_released as select cast(j as decimal(18,2)) as a, cast(j as decimal(30,2)) as b from json_prices"
+	replacedTableDef := buildViewWithRootSQL(t.Context(), replaceViewSQL).GetDdl().GetCreateView().GetTableDef()
+	require.Contains(t, replacedTableDef.GetViewSql().GetView(), `"exact_json_decimal":true`)
+
+	// 4. Verify RegenerateViewDefinition carries the distinction for both views.
+	regenReleased, err := RegenerateViewDefinition(compiler, releasedTableDef.GetViewSql().GetView())
+	require.NoError(t, err)
+	require.NotContains(t, regenReleased.TableDef.GetViewSql().GetView(), "exact_json_decimal")
+	registerView("v_released_regen", regenReleased.TableDef)
+
+	regenFresh, err := RegenerateViewDefinition(compiler, freshTableDef.GetViewSql().GetView())
+	require.NoError(t, err)
+	require.Contains(t, regenFresh.TableDef.GetViewSql().GetView(), `"exact_json_decimal":true`)
+	registerView("v_fresh_regen", regenFresh.TableDef)
+
+	// 5. Verify restore/replay (WithRestoredViewDefinition) carries the distinction for both views.
+	const replayReleasedSQL = "create view v_released_replay as select cast(j as decimal(18,2)) as a, cast(j as decimal(30,2)) as b from json_prices"
+	restoreReleasedCtx := WithRestoredViewDefinition(t.Context(), "tpch", "v_released_replay", releasedTableDef.GetViewSql().GetView(), replayReleasedSQL)
+	restoredReleased := buildViewWithRootSQL(restoreReleasedCtx, replayReleasedSQL).GetDdl().GetCreateView().GetTableDef()
+	require.NotContains(t, restoredReleased.GetViewSql().GetView(), "exact_json_decimal")
+	registerView("v_released_replay", restoredReleased)
+
+	const replayFreshSQL = "create view v_fresh_replay as select cast(j as decimal(18,2)) as a, cast(j as decimal(30,2)) as b from json_prices"
+	restoreFreshCtx := WithRestoredViewDefinition(t.Context(), "tpch", "v_fresh_replay", freshTableDef.GetViewSql().GetView(), replayFreshSQL)
+	restoredFresh := buildViewWithRootSQL(restoreFreshCtx, replayFreshSQL).GetDdl().GetCreateView().GetTableDef()
+	require.Contains(t, restoredFresh.GetViewSql().GetView(), `"exact_json_decimal":true`)
+	registerView("v_fresh_replay", restoredFresh)
+
+	// 6. Verify DescribeViewColumns succeeds for both and restores caller context.
+	callerCtx := t.Context()
+	compiler.SetContext(callerCtx)
+	for _, viewDef := range []string{releasedTableDef.GetViewSql().GetView(), freshTableDef.GetViewSql().GetView()} {
+		cols, descErr := DescribeViewColumns(compiler, viewDef)
+		require.NoError(t, descErr)
+		require.Len(t, cols, 2)
+		require.Same(t, callerCtx, compiler.GetContext())
+	}
+
+	// 7. Verify SHOW CREATE VIEW emits original SQL for both released and fresh views.
+	for name, wantStmt := range map[string]string{
+		"v_released": fixture.ViewSQL,
+		"v_fresh":    freshViewSQL,
+	} {
+		showPlan := mustPlanWithContext(t, t.Context(), compiler, "show create view "+name)
+		var foundStmt bool
+		for _, node := range showPlan.GetQuery().GetNodes() {
+			for _, expr := range node.ProjectList {
+				if expr.GetLit().GetSval() == wantStmt {
+					foundStmt = true
+				}
+			}
+		}
+		require.True(t, foundStmt, "SHOW CREATE VIEW %s must emit original SQL", name)
+	}
+
+	// Helper to collect JSON->DECIMAL cast expressions from reachable plan nodes
+	// starting at q.Steps[0], plus resolve a column ref through child projections.
+	reachableNodes := func(q *pb.Query) []*pb.Node {
+		if q == nil || len(q.Steps) == 0 {
+			return nil
+		}
+		var out []*pb.Node
+		visited := map[int32]bool{}
+		var walk func(id int32)
+		walk = func(id int32) {
+			if visited[id] || id < 0 || int(id) >= len(q.Nodes) {
+				return
+			}
+			visited[id] = true
+			node := q.Nodes[id]
+			out = append(out, node)
+			for _, child := range node.Children {
+				walk(child)
+			}
+		}
+		walk(q.Steps[0])
+		return out
+	}
+	collectJSONDecimalCasts := func(q *pb.Query) []*pb.Expr {
+		var casts []*pb.Expr
+		for _, node := range reachableNodes(q) {
+			for _, expr := range node.ProjectList {
+				_ = pb.VisitExprTree(expr, func(e *pb.Expr) error {
+					if isJSONDecimalConversion(e) {
+						casts = append(casts, e)
+					}
+					return nil
+				})
+			}
+		}
+		return casts
+	}
+	resolveExprToCast := func(q *pb.Query, node *pb.Node, expr *pb.Expr) *pb.Expr {
+		curNode, curExpr := node, expr
+		for curExpr != nil {
+			if isJSONDecimalConversion(curExpr) {
+				return curExpr
+			}
+			col := curExpr.GetCol()
+			if col == nil || len(curNode.Children) == 0 {
+				return nil
+			}
+			child := q.Nodes[curNode.Children[0]]
+			if int(col.ColPos) >= len(child.ProjectList) {
+				return nil
+			}
+			curNode, curExpr = child, child.ProjectList[col.ColPos]
+		}
+		return nil
+	}
+
+	// Helper to evaluate a JSON->DECIMAL cast expression over a JSON batch.
+	evalCastOverInputs := func(t *testing.T, proc *process.Process, castExpr *pb.Expr, docs []string) []string {
+		t.Helper()
+		expr := DeepCopyExpr(castExpr)
+		require.NoError(t, pb.VisitExprTree(expr, func(e *pb.Expr) error {
+			if col := e.GetCol(); col != nil {
+				col.RelPos, col.ColPos = 0, 0
+			}
+			return nil
+		}))
+		in := jsonDecimalInput(t, proc, docs...)
+		exec := mustNewExecutor(t, proc, expr)
+		defer exec.Free()
+		out, evalErr := exec.Eval(proc, []*batch.Batch{in}, nil)
+		require.NoError(t, evalErr)
+		got := make([]string, len(docs))
+		for row := range docs {
+			require.False(t, out.IsNull(uint64(row)))
+			if out.GetType().Oid == types.T_decimal128 {
+				got[row] = vector.GetFixedAtWithTypeCheck[types.Decimal128](out, row).Format(2)
+			} else {
+				got[row] = vector.GetFixedAtWithTypeCheck[types.Decimal64](out, row).Format(2)
+			}
+		}
+		return got
+	}
+
+	// 8. Verify actual projected values and downstream grouping for released (original,
+	// regenerated, restored) vs fresh (original, regenerated, restored) views.
+	proc := testutil.NewPlanProcess(t)
+	freshRows := []string{"1000000000000000.01", "1000000000000000.02", "2.50", "-1.01"}
+	groupInputs := fixture.Inputs[:3] // "1000000000000000.01", "1000000000000000.02", "2.50"
+
+	for _, tc := range []struct {
+		view       string
+		wantLegacy bool
+		wantRows   []string
+		wantGroups map[string]int
+	}{
+		{
+			view:       "v_released",
+			wantLegacy: true,
+			wantRows:   fixture.Rows["a"],
+			wantGroups: map[string]int{"1000000000000000.00": 2, "2.50": 1},
+		},
+		{
+			view:       "v_released_regen",
+			wantLegacy: true,
+			wantRows:   fixture.Rows["a"],
+			wantGroups: map[string]int{"1000000000000000.00": 2, "2.50": 1},
+		},
+		{
+			view:       "v_released_replay",
+			wantLegacy: true,
+			wantRows:   fixture.Rows["a"],
+			wantGroups: map[string]int{"1000000000000000.00": 2, "2.50": 1},
+		},
+		{
+			view:       "v_fresh",
+			wantLegacy: false,
+			wantRows:   freshRows,
+			wantGroups: map[string]int{"1000000000000000.01": 1, "1000000000000000.02": 1, "2.50": 1},
+		},
+		{
+			view:       "v_fresh_regen",
+			wantLegacy: false,
+			wantRows:   freshRows,
+			wantGroups: map[string]int{"1000000000000000.01": 1, "1000000000000000.02": 1, "2.50": 1},
+		},
+		{
+			view:       "v_fresh_replay",
+			wantLegacy: false,
+			wantRows:   freshRows,
+			wantGroups: map[string]int{"1000000000000000.01": 1, "1000000000000000.02": 1, "2.50": 1},
+		},
+	} {
+		t.Run(tc.view, func(t *testing.T) {
+			// Projection check: SELECT a, b FROM <view>
+			selQuery := mustPlanWithContext(t, t.Context(), compiler, "select a, b from "+tc.view).GetQuery()
+			casts := collectJSONDecimalCasts(selQuery)
+			require.Len(t, casts, 2)
+			for _, c := range casts {
+				if tc.wantLegacy {
+					require.True(t, isCastOverload(c, function.ReleasedJSONDecimalCastOverload))
+				} else {
+					require.False(t, hasLegacyJSONDecimalCast(c))
+				}
+				require.Equal(t, tc.wantRows, evalCastOverInputs(t, proc, c, fixture.Inputs))
+			}
+
+			// Downstream grouping check: SELECT a, COUNT(*) FROM <view> GROUP BY a
+			grpQuery := mustPlanWithContext(t, t.Context(), compiler, "select a, count(*) from "+tc.view+" group by a").GetQuery()
+			var aggNode *pb.Node
+			for _, node := range reachableNodes(grpQuery) {
+				if node.NodeType == pb.Node_AGG {
+					aggNode = node
+					break
+				}
+			}
+			require.NotNil(t, aggNode)
+			require.Len(t, aggNode.GroupBy, 1)
+
+			// Resolve the exact JSON->DECIMAL cast feeding aggNode.GroupBy[0].
+			keyCast := resolveExprToCast(grpQuery, aggNode, aggNode.GroupBy[0])
+			require.NotNil(t, keyCast)
+			if tc.wantLegacy {
+				require.True(t, isCastOverload(keyCast, function.ReleasedJSONDecimalCastOverload))
+			} else {
+				require.False(t, hasLegacyJSONDecimalCast(keyCast))
+			}
+			keys := evalCastOverInputs(t, proc, keyCast, groupInputs)
+			gotGroups := map[string]int{}
+			for _, k := range keys {
+				gotGroups[k]++
+			}
+			require.Equal(t, tc.wantGroups, gotGroups)
+		})
+	}
+
+	// 9. Verify nested view isolation in BOTH directions (outer legacy -> inner fresh,
+	// and outer fresh -> inner legacy) plus outer query mixing legacy view and fresh CAST.
+	const innerFreshWithJSQL = "create view v_inner_fresh as select j, cast(j as decimal(18,2)) as d_inner from json_prices"
+	innerFreshWithJ := buildViewWithRootSQL(t.Context(), innerFreshWithJSQL).GetDdl().GetCreateView().GetTableDef()
+	registerView("v_inner_fresh", innerFreshWithJ)
+
+	const outerLegacySQL = "create view v_outer_legacy as select d_inner, cast(j as decimal(18,2)) as d_outer from v_inner_fresh"
+	outerLegacyDef := buildViewWithRootSQL(t.Context(), outerLegacySQL).GetDdl().GetCreateView().GetTableDef()
+	outerLegacyJSON, err := json.Marshal(ViewData{
+		Stmt:            outerLegacySQL,
+		DefaultDatabase: "tpch",
+		SecurityType:    "DEFINER",
+	})
+	require.NoError(t, err)
+	outerLegacyDef.ViewSql.View = string(outerLegacyJSON)
+	registerView("v_outer_legacy", outerLegacyDef)
+
+	nestedLegacyToFresh := mustPlanWithContext(t, t.Context(), compiler, "select d_inner, d_outer from v_outer_legacy").GetQuery()
+	rootLegacyToFresh := nestedLegacyToFresh.Nodes[nestedLegacyToFresh.Steps[0]]
+	require.Len(t, rootLegacyToFresh.ProjectList, 2)
+	innerCast := resolveExprToCast(nestedLegacyToFresh, rootLegacyToFresh, rootLegacyToFresh.ProjectList[0])
+	outerCast := resolveExprToCast(nestedLegacyToFresh, rootLegacyToFresh, rootLegacyToFresh.ProjectList[1])
+	require.NotNil(t, innerCast)
+	require.NotNil(t, outerCast)
+	require.False(t, hasLegacyJSONDecimalCast(innerCast), "inner fresh view must override enclosing legacy scope")
+	require.True(t, isCastOverload(outerCast, function.ReleasedJSONDecimalCastOverload), "outer legacy view must retain released conversion")
+	require.Equal(t, freshRows, evalCastOverInputs(t, proc, innerCast, fixture.Inputs))
+	require.Equal(t, fixture.Rows["a"], evalCastOverInputs(t, proc, outerCast, fixture.Inputs))
+
+	const innerLegacyWithJSQL = "create view v_inner_legacy as select j, cast(j as decimal(18,2)) as d_inner from json_prices"
+	innerLegacyDef := buildViewWithRootSQL(t.Context(), innerLegacyWithJSQL).GetDdl().GetCreateView().GetTableDef()
+	innerLegacyJSON, err := json.Marshal(ViewData{
+		Stmt:            innerLegacyWithJSQL,
+		DefaultDatabase: "tpch",
+		SecurityType:    "DEFINER",
+	})
+	require.NoError(t, err)
+	innerLegacyDef.ViewSql.View = string(innerLegacyJSON)
+	registerView("v_inner_legacy", innerLegacyDef)
+
+	const outerFreshSQL = "create view v_outer_fresh as select d_inner, cast(j as decimal(18,2)) as d_outer from v_inner_legacy"
+	outerFreshDef := buildViewWithRootSQL(t.Context(), outerFreshSQL).GetDdl().GetCreateView().GetTableDef()
+	registerView("v_outer_fresh", outerFreshDef)
+
+	for _, qSQL := range []string{
+		"select d_inner, d_outer from v_outer_fresh",
+		"select d_inner, cast(j as decimal(18,2)) as d_outer from v_inner_legacy",
+	} {
+		q := mustPlanWithContext(t, t.Context(), compiler, qSQL).GetQuery()
+		root := q.Nodes[q.Steps[0]]
+		require.Len(t, root.ProjectList, 2, qSQL)
+		inC := resolveExprToCast(q, root, root.ProjectList[0])
+		outC := resolveExprToCast(q, root, root.ProjectList[1])
+		require.NotNil(t, inC, qSQL)
+		require.NotNil(t, outC, qSQL)
+		require.True(t, isCastOverload(inC, function.ReleasedJSONDecimalCastOverload), qSQL)
+		require.False(t, hasLegacyJSONDecimalCast(outC), qSQL)
+		require.Equal(t, fixture.Rows["a"], evalCastOverInputs(t, proc, inC, fixture.Inputs), qSQL)
+		require.Equal(t, freshRows, evalCastOverInputs(t, proc, outC, fixture.Inputs), qSQL)
+	}
+
+	// 10. Verify rebindExplicitPreparedCast preserves CAST 15 on a released-view cast
+	// and upgrades a provisional CAST 1 to exact CAST 14 when runtime arg becomes JSON.
+	jsonExpr := &pb.Expr{
+		Typ:  pb.Type{Id: int32(types.T_json)},
+		Expr: &pb.Expr_Col{Col: &pb.ColRef{}},
+	}
+	decTarget := &pb.Expr{
+		Typ:  pb.Type{Id: int32(types.T_decimal64), Width: 18, Scale: 2},
+		Expr: &pb.Expr_T{T: &pb.TargetType{}},
+	}
+	releasedCast := &pb.Expr{
+		Typ: decTarget.Typ,
+		Expr: &pb.Expr_F{F: &pb.Function{
+			Func:               &pb.ObjectRef{Obj: function.EncodeOverloadID(function.CAST, function.ReleasedJSONDecimalCastOverload), ObjName: "cast"},
+			Args:               []*pb.Expr{jsonExpr, decTarget},
+			SyntaxExplicitCast: true,
+		}},
+	}
+	reboundReleased, err := rebindExplicitPreparedCast(t.Context(), releasedCast, []*pb.Expr{jsonExpr, decTarget})
+	require.NoError(t, err)
+	require.True(t, isCastOverload(reboundReleased, function.ReleasedJSONDecimalCastOverload))
+
+	provisionalCast := &pb.Expr{
+		Typ: decTarget.Typ,
+		Expr: &pb.Expr_F{F: &pb.Function{
+			Func:               &pb.ObjectRef{Obj: function.EncodeOverloadID(function.CAST, 1), ObjName: "cast"},
+			Args:               []*pb.Expr{{Typ: pb.Type{Id: int32(types.T_varchar)}}, decTarget},
+			SyntaxExplicitCast: true,
+		}},
+	}
+	reboundExact, err := rebindExplicitPreparedCast(t.Context(), provisionalCast, []*pb.Expr{jsonExpr, decTarget})
+	require.NoError(t, err)
+	require.False(t, hasLegacyJSONDecimalCast(reboundExact))
+	require.Equal(t, []string{"1000000000000000.01", "1000000000000000.02", "2.50", "-1.01"},
+		evalCastOverInputs(t, proc, reboundExact, fixture.Inputs))
+}

@@ -241,6 +241,7 @@ func inferViewColumns(
 			previous = stored.CompilerContext.GetContext()
 		}
 		binding := function.WithPersistedRadixBinding(previous, hasStoredDefinition && !stored.radixMagnitude)
+		binding = function.WithPersistedJSONDecimalBinding(binding, hasStoredDefinition && !stored.exactJSONDecimal)
 		if hasStoredDefinition {
 			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
 			// The definition's own generation preserves its binding ambient:
@@ -436,8 +437,10 @@ func genViewTableDef(
 	forAuthoring bool,
 ) (*plan.TableDef, error) {
 	radixMagnitude := true
+	exactJSONDecimal := true
 	if stored, ok := ctx.(*viewRegenerationContext); ok {
 		radixMagnitude = stored.radixMagnitude
+		exactJSONDecimal = stored.exactJSONDecimal
 	}
 	inferred, err := inferViewColumns(ctx, stmt, colNames, viewDatabase, viewName, forAuthoring)
 	if err != nil {
@@ -503,6 +506,7 @@ func genViewTableDef(
 		Dependencies:            inferred.dependencies,
 		PowerNullOnNonFinite:    true,
 		RadixMagnitude:          radixMagnitude,
+		ExactJSONDecimal:        exactJSONDecimal,
 		RequiredProtocolVersion: persistedRequiredProtocol,
 		// Fresh authoring (CREATE/ALTER/CREATE-OR-REPLACE and restore) always
 		// stamps the current CTE lexical generation; only definitions written
@@ -2800,7 +2804,8 @@ func bindLegacyChecks(
 	tableDef *plan.TableDef,
 	sqlMode string,
 ) ([]*plan.CheckDef, bool, error) {
-	binding := function.WithPersistedRadixBinding(ctx.GetContext(), true)
+	binding := function.WithPersistedJSONDecimalBinding(
+		function.WithPersistedRadixBinding(ctx.GetContext(), true), true)
 	stmt, err := parsers.ParseOneWithSQLMode(
 		ctx.GetContext(),
 		dialect.MYSQL,
@@ -5404,6 +5409,9 @@ func bindCheckDef(
 	bindCtx := ddlExpressionContext(ctx, binding)
 	if legacy, explicit := function.PersistedRadixBinding(binding); explicit {
 		bindCtx = function.WithPersistedRadixBinding(bindCtx, legacy)
+	}
+	if legacy, explicit := function.PersistedJSONDecimalBinding(binding); explicit {
+		bindCtx = function.WithPersistedJSONDecimalBinding(bindCtx, legacy)
 	}
 	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()

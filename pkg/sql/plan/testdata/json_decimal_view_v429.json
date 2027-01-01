@@ -1,0 +1,27 @@
+{
+  "Commit": "6c05e42f9f660a207077b050b8ec285ccf3f8103",
+  "TableSQL": "create table json_prices (j json)",
+  "ViewSQL": "create view v_json_prices as select cast(j as decimal(18,2)) as a, cast(j as decimal(30,2)) as b from json_prices",
+  "ViewDef": "{\"Stmt\":\"create view v_json_prices as select cast(j as decimal(18,2)) as a, cast(j as decimal(30,2)) as b from json_prices\",\"DefaultDatabase\":\"tpch\",\"sql_mode\":\"ONLY_FULL_GROUP_BY\",\"security_type\":\"DEFINER\"}",
+  "ViewTableDef": "CKpGEg12X2pzb25fcHJpY2VzIhESAWEgASoGCCEgEigCOgIYASIREgFiIAEqBgghIB4oAjoCGAEqAXbCAdIBCs8BeyJTdG10IjoiY3JlYXRlIHZpZXcgdl9qc29uX3ByaWNlcyBhcyBzZWxlY3QgY2FzdChqIGFzIGRlY2ltYWwoMTgsMikpIGFzIGEsIGNhc3QoaiBhcyBkZWNpbWFsKDMwLDIpKSBhcyBiIGZyb20ganNvbl9wcmljZXMiLCJEZWZhdWx0RGF0YWJhc2UiOiJ0cGNoIiwic3FsX21vZGUiOiJPTkxZX0ZVTExfR1JPVVBfQlkiLCJzZWN1cml0eV90eXBlIjoiREVGSU5FUiJ9ygGWAQqTAQoMCgdyZWxraW5kEgF2CoIBCg1yZWxfY3JlYXRlc3FsEnFjcmVhdGUgdmlldyB2X2pzb25fcHJpY2VzIGFzIHNlbGVjdCBjYXN0KGogYXMgZGVjaW1hbCgxOCwyKSkgYXMgYSwgY2FzdChqIGFzIGRlY2ltYWwoMzAsMikpIGFzIGIgZnJvbSBqc29uX3ByaWNlcw==",
+  "Inputs": [
+    "\"1000000000000000.01\"",
+    "\"1000000000000000.02\"",
+    "\"2.50\"",
+    "\"-1.005\""
+  ],
+  "Rows": {
+    "a": [
+      "1000000000000000.00",
+      "1000000000000000.00",
+      "2.50",
+      "-1.00"
+    ],
+    "b": [
+      "1000000000000000.00",
+      "1000000000000000.00",
+      "2.50",
+      "-1.00"
+    ]
+  }
+}

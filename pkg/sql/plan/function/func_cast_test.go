@@ -4904,8 +4904,33 @@ func TestJSONDecimalCastBindings(t *testing.T) {
 				require.True(t, out.IsNull(2))
 			}
 		}
+		// Persisted view/definition scopes bind directly to CAST 15 when legacy
+		// and override an enclosing legacy scope back to CAST 14 when fresh.
+		legacyViewCtx := WithPersistedJSONDecimalBinding(proc.Ctx, true)
+		freshNestedCtx := WithPersistedJSONDecimalBinding(legacyViewCtx, false)
+		for _, id := range []int32{0, 1} {
+			releasedView, err := GetFunctionByNameWithOverload(legacyViewCtx, "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, ReleasedJSONDecimalCastOverload), releasedView.GetEncodedOverloadID())
+			freshNested, err := GetFunctionByNameWithOverload(freshNestedCtx, "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, exactJSONDecimalCastOverload), freshNested.GetEncodedOverloadID())
+
+			// Prepared rebinding preserves whichever JSON-decimal overload was bound.
+			reboundReleased, err := GetFunctionByNameWithOverload(
+				WithBoundJSONDecimalBinding(proc.Ctx, releasedView.GetEncodedOverloadID()), "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, ReleasedJSONDecimalCastOverload), reboundReleased.GetEncodedOverloadID())
+			reboundFresh, err := GetFunctionByNameWithOverload(
+				WithBoundJSONDecimalBinding(legacyViewCtx, freshNested.GetEncodedOverloadID()), "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, exactJSONDecimalCastOverload), reboundFresh.GetEncodedOverloadID())
+		}
+		// Direct explicit selection of ReleasedJSONDecimalCastOverload remains rejected.
+		_, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", args, ReleasedJSONDecimalCastOverload)
+		require.Error(t, err)
 		// CAST 13 remains reserved for 4.2-dev (CAST 12 is TextTimeCastOverload on main).
-		_, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", args, 13)
+		_, err = GetFunctionByNameWithOverload(proc.Ctx, "cast", args, 13)
 		require.Error(t, err)
 	}
 }

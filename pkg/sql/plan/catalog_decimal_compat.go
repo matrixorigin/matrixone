@@ -284,7 +284,7 @@ func isJSONDecimalConversion(expr *plan.Expr) bool {
 	fn := expr.GetF()
 	return fn != nil && fn.Func != nil && fn.Func.ObjName == "cast" &&
 		len(fn.Args) == 2 && fn.Args[0] != nil && fn.Args[0].Typ.Id == int32(types.T_json) &&
-		(expr.Typ.Id == int32(types.T_decimal64) || expr.Typ.Id == int32(types.T_decimal128))
+		function.IsJSONDecimalTarget(types.T(expr.Typ.Id))
 }
 
 func exprHasJSONDecimalConversion(expr *plan.Expr) bool {
@@ -391,8 +391,8 @@ func foldedDefaultUsesJSONDecimal(
 	if planExpr.Typ.Id != int32(types.T_json) {
 		return false
 	}
-	if (oldCol.Typ.Id != int32(types.T_decimal64) && oldCol.Typ.Id != int32(types.T_decimal128)) ||
-		(targetType.Id != int32(types.T_decimal64) && targetType.Id != int32(types.T_decimal128)) ||
+	if !function.IsJSONDecimalTarget(types.T(oldCol.Typ.Id)) ||
+		!function.IsJSONDecimalTarget(types.T(targetType.Id)) ||
 		oldCol.Typ.Scale != targetType.Scale {
 		return false
 	}
