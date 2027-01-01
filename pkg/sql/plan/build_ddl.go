@@ -1568,7 +1568,10 @@ func viewTableExprWithExpandedStars(
 ) (tree.TableExpr, bool) {
 	switch tableExpr := table.(type) {
 	case *tree.Select:
-		return viewSelectWithExpandedStars(tableExpr, expandedSelectLists)
+		if stable, rewritten := viewSelectWithExpandedStars(tableExpr, expandedSelectLists); rewritten {
+			return stable, true
+		}
+		return tableExpr, false
 	case *tree.Subquery:
 		stableSubquery := *tableExpr
 		stableStatement, rewritten := viewSelectStatementWithExpandedStars(tableExpr.Select, expandedSelectLists)
