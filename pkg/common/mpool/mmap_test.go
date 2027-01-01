@@ -152,3 +152,45 @@ func TestMmapNoLockTeardownUnmaps(t *testing.T) {
 	require.Equal(t, mappings, liveMappings())
 	require.Panics(t, func() { mp.Munmap(bs) })
 }
+
+// A reserved mapping takes nothing from a pool or the global cap, and the two
+// kinds of mapping cannot be released as each other.
+func TestMmapReserved(t *testing.T) {
+	mp := MustNewNoLock("mmap-reserved")
+	mappings, used := liveMappings(), globalOffHeapUsed.Load()
+	const n = 1 << 18 // 2 MiB
+	words, err := MmapReserved[uint64](n)
+	require.NoError(t, err)
+	require.Len(t, words, n)
+	require.Equal(t, n, cap(words))
+	if huge := HugePageSize(); huge > 0 && huge <= 8*n {
+		require.Zero(t, reflect.ValueOf(words).Pointer()%uintptr(huge))
+	}
+	for _, w := range words {
+		require.Zero(t, w)
+	}
+	words[n-1] = 1
+	require.Equal(t, mappings+1, liveMappings())
+	require.Equal(t, used, globalOffHeapUsed.Load())
+	require.Panics(t, func() { MunmapSlice(mp, words) })
+	require.Panics(t, func() { MunmapReserved(words[1:]) })
+	require.Equal(t, mappings+1, liveMappings(), "a refused release changes nothing")
+
+	pooled, err := MmapSlice[uint64](n, mp)
+	require.NoError(t, err)
+	require.Panics(t, func() { MunmapReserved(pooled) })
+	// The teardown of a pool unmaps its own regions only.
+	DeleteMPool(mp)
+	require.Equal(t, mappings+1, liveMappings())
+	require.EqualValues(t, 1, words[n-1])
+
+	MunmapReserved(words[:1])
+	require.Equal(t, mappings, liveMappings())
+	require.Panics(t, func() { MunmapReserved(words) })
+	MunmapReserved[uint64](nil)
+	words, err = MmapReserved[uint64](0)
+	require.NoError(t, err)
+	require.Nil(t, words)
+	_, err = MmapReserved[uint64](-1)
+	require.Error(t, err)
+}

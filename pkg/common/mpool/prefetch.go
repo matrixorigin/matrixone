@@ -107,7 +107,7 @@ func (mp *MPool) liveRanges() (ranges [][2]uintptr) {
 	}
 	mappedRegions.Lock()
 	for ptr, region := range mappedRegions.m {
-		if region.pool.id == mp.id {
+		if region.ownedBy(mp) {
 			add(uintptr(ptr), region.size)
 		}
 	}

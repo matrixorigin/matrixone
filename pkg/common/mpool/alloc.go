@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,10 +31,10 @@ import (
 //
 // Mmap maps memory directly from the OS. It is only for the few allocations
 // that need properties malloc cannot give: today huge pages, for large
-// structures that are accessed at random (hash table cells), where TLB misses
-// and page faults are a real cost, and only where the statement asked for
-// them (the enable_huge_pages session variable); later perhaps memory
-// registered for RDMA and the like. Never use it as a general allocator. A mapped region is charged, accounted and profiled like an
+// structures that are accessed at random (hash table cells and the blocks of
+// join key filters), where TLB misses and page faults are a real cost, and
+// only where the statement asked for them (the enable_huge_pages session
+// variable); later perhaps memory registered for RDMA and the like. Never use it as a general allocator. A mapped region is charged, accounted and profiled like an
 // allocation, but it is not one: it must be released with Munmap, never with
 // Free, and an allocation must never be released with Munmap. Each side
 // keeps its own registry, so a mismatched release panics instead of handing
@@ -42,11 +43,14 @@ import (
 
 // mappedRegion is the registry entry of one live mapping.
 type mappedRegion struct {
-	pool  *MPool
+	pool  *MPool // nil for MmapReserved
 	size  int64
 	kind  uint8 // memKindOffHeap, memKindAccountedOffHeap or memKindAdmittedOffHeap
 	lease allocationLease
 }
+
+// ownedBy reports whether r is mp's: a reserved mapping is no pool's.
+func (r mappedRegion) ownedBy(mp *MPool) bool { return r.pool != nil && r.pool.id == mp.id }
 
 var mappedRegions = struct {
 	sync.Mutex
@@ -123,13 +127,7 @@ func (mp *MPool) MmapAccounted(
 // anything else panics.
 func (mp *MPool) Munmap(bs []byte) {
 	ptr := unsafe.Pointer(unsafe.SliceData(bs))
-	mappedRegions.Lock()
-	region, ok := mappedRegions.m[ptr]
-	delete(mappedRegions.m, ptr)
-	mappedRegions.Unlock()
-	if !ok {
-		panic(moerr.NewInternalErrorNoCtx("munmap of memory that is not a live mapping"))
-	}
+	region := takeMappedRegion(ptr, false)
 	owner := region.pool
 	owner.stats.RecordFree(owner.tag, region.size)
 	globalStats.RecordFree("global", region.size)
@@ -137,6 +135,60 @@ func (mp *MPool) Munmap(bs []byte) {
 	owner.releaseOffHeapCapacity(region.size)
 	region.release(ptr)
 }
+
+// takeMappedRegion removes the region at ptr from the registry. It panics,
+// changing nothing, unless a live region starts there that was mapped the way
+// it is released: by MmapReserved or for a pool.
+func takeMappedRegion(ptr unsafe.Pointer, reserved bool) mappedRegion {
+	mappedRegions.Lock()
+	defer mappedRegions.Unlock()
+	region, ok := mappedRegions.m[ptr]
+	if !ok || (region.pool == nil) != reserved {
+		panic(moerr.NewInternalErrorNoCtx("munmap of memory that is not a live mapping"))
+	}
+	delete(mappedRegions.m, ptr)
+	return region
+}
+
+// MmapReserved maps n zeroed T values, as MmapSlice does, for a caller that
+// already holds a reservation for them outside any pool, such as an
+// execution's transient memory reservation. The mapping takes no capacity
+// from a pool or the global cap, which would count the memory twice and
+// could fail an unrelated allocation. Release it with MunmapReserved, and the
+// reservation after that.
+func MmapReserved[T any](n int) ([]T, error) {
+	size, err := sliceBytes[T](n)
+	if err != nil || size == 0 {
+		return nil, err
+	}
+	bs, err := mapRegion(int64(size))
+	if err != nil {
+		return nil, moerr.NewMPoolCapacityNoCtxf("mmap of %d bytes failed: %v", size, err)
+	}
+	ptr := unsafe.Pointer(&bs[0])
+	mappedRegions.Lock()
+	mappedRegions.m[ptr] = mappedRegion{size: int64(size), kind: memKindOffHeap}
+	mappedRegions.Unlock()
+	reservedMappingsGauge.Add(float64(size))
+	profileRecordAlloc(2, uintptr(ptr), int64(size))
+	return unsafe.Slice((*T)(ptr), n), nil
+}
+
+// MunmapReserved releases a slice from MmapReserved. Like Munmap it needs only
+// the start of the slice, and panics on anything else.
+func MunmapReserved[T any](s []T) {
+	if cap(s) == 0 {
+		return
+	}
+	ptr := unsafe.Pointer(unsafe.SliceData(s))
+	region := takeMappedRegion(ptr, true)
+	region.release(ptr)
+	reservedMappingsGauge.Sub(float64(region.size))
+}
+
+// reservedMappingsGauge reports the bytes of MmapReserved, which no pool's
+// statistics hold.
+var reservedMappingsGauge = v2.OffHeapInuseGauge.WithLabelValues("mapped-reserved")
 
 // MmapSlice is the typed form of Mmap.
 func MmapSlice[T any](n int, mp *MPool) ([]T, error) {
@@ -296,7 +348,7 @@ func (mp *MPool) unmapAll() {
 	var mine []unsafe.Pointer
 	var regions []mappedRegion
 	for ptr, r := range mappedRegions.m {
-		if r.pool.id == mp.id {
+		if r.ownedBy(mp) {
 			mine = append(mine, ptr)
 			regions = append(regions, r)
 			delete(mappedRegions.m, ptr)

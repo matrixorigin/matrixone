@@ -198,7 +198,7 @@ func (d *LocalDomain) prepare(proc *process.Process) error {
 	if err := d.reserve(proc, g, d.peak); err != nil {
 		return err
 	}
-	d.allocate()
+	d.allocate(proc)
 	return nil
 }
 
@@ -235,15 +235,21 @@ func (d *LocalDomain) reserve(proc *process.Process, g *process.ExecutionResourc
 	return nil
 }
 
-// allocate creates the filter of a reserved domain that is still to run.
-func (d *LocalDomain) allocate() {
+// allocate creates the filter of a reserved domain that is still to run, on
+// huge pages if the statement asked for them. The domain's reservation covers
+// the filter either way.
+func (d *LocalDomain) allocate(proc *process.Process) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.pass || d.closed || d.bloom != nil || d.reservation == nil {
 		return
 	}
 	var ok bool
-	d.bloom, ok = bloomfilter.NewBlockedFilter(d.filterKeys)
+	if proc.HugePagesEnabled() {
+		d.bloom, ok = bloomfilter.NewHugeBlockedFilter(d.filterKeys)
+	} else {
+		d.bloom, ok = bloomfilter.NewBlockedFilter(d.filterKeys)
+	}
 	if !ok {
 		d.refused = true
 		d.disableLocked(LocalDomainAllocationRefused)
@@ -339,7 +345,7 @@ func (r *localDomainReplacement) admit(proc *process.Process, g *process.Executi
 		use := min(credit, d.peak)
 		credit -= use
 		if d.reserve(proc, g, d.peak-use) == nil {
-			d.allocate()
+			d.allocate(proc)
 		}
 		covered = covered && d.Enabled()
 	}
@@ -395,11 +401,11 @@ func (a *LocalDomainAdmission) admit(proc *process.Process, g *process.Execution
 	// Reserving again is a no-op for the domains of a replacement.
 	for _, d := range a.preferred {
 		if d.reserve(proc, g, d.peak) == nil {
-			d.allocate()
+			d.allocate(proc)
 		}
 	}
 	for _, d := range a.baseline {
-		d.allocate()
+		d.allocate(proc)
 	}
 }
 

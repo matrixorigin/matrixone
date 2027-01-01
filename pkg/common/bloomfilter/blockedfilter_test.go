@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 type blockedFilterKey interface {
@@ -307,6 +308,137 @@ func TestBlockedFilterSizing(t *testing.T) {
 	require.False(t, ok)
 	_, ok = NewBlockedFilter(maxBlockedFilterKeys + 1)
 	require.False(t, ok)
+}
+
+// liveMappings returns the mapped regions of the process and their bytes.
+func liveMappings() [2]int64 {
+	count, bytes := mpool.MappedRegions()
+	return [2]int64{int64(count), bytes}
+}
+
+// A filter on huge pages holds the same bits as an allocated one at every
+// step of its life. Only a filter that fills huge pages is mapped, and Free
+// returns all of it, once.
+func TestHugeBlockedFilter(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	rng := rand.New(rand.NewPCG(5, 6))
+	values := make([]int64, 8192)
+	for i := range values {
+		values[i] = rng.Int64()
+	}
+	vec := blockedFilterVector(t, mp, types.T_int64, values, nil)
+	mappings := liveMappings()
+	for _, size := range []int64{1 << 20, 2 << 20, 8 << 20} {
+		t.Run(fmt.Sprintf("%dMiB", size>>20), func(t *testing.T) {
+			keys := size * 8 / blockedFilterBitsPerKey
+			plain := newTestBlockedFilter(t, keys)
+			huge, ok := NewHugeBlockedFilter(keys)
+			require.True(t, ok)
+			defer huge.Free()
+			mapped := int64(0)
+			if page := mpool.HugePageSize(); page > 0 && size%page == 0 {
+				mapped = size
+			}
+			require.Equal(t, mapped > 0, huge.mapped)
+			require.Equal(t, mappings[1]+mapped, liveMappings()[1])
+			admitted, ok := BlockedFilterBytes(keys)
+			require.True(t, ok)
+			require.LessOrEqual(t, uint64(len(huge.Storage())), admitted)
+
+			require.True(t, plain.AddVector(vec))
+			require.True(t, huge.AddVector(vec))
+			require.True(t, slices.Equal(plain.blocks, huge.blocks))
+			plain.Shrink(int64(len(values)))
+			huge.Shrink(int64(len(values)))
+			require.True(t, slices.Equal(plain.blocks, huge.blocks))
+			require.Len(t, huge.Storage(), int(size), "Shrink keeps the memory")
+			clear(huge.Storage())
+
+			huge.Free()
+			huge.Free()
+			require.Equal(t, mappings, liveMappings())
+		})
+	}
+	_, ok := NewHugeBlockedFilter(maxBlockedFilterKeys + 1)
+	require.False(t, ok)
+}
+
+// A mapping that is refused costs the filter nothing but its huge pages.
+func TestHugeBlockedFilterFallsBack(t *testing.T) {
+	asked := false
+	mapBlocks := mapHugeBlocks
+	t.Cleanup(func() { mapHugeBlocks = mapBlocks })
+	mapHugeBlocks = func(int) ([][8]uint32, error) {
+		asked = true
+		return nil, unix.ENOMEM
+	}
+	mappings := liveMappings()
+	f, ok := NewHugeBlockedFilter(1_000_000)
+	require.True(t, ok)
+	page := mpool.HugePageSize()
+	require.Equal(t, page > 0 && 2<<20%page == 0, asked)
+	require.False(t, f.mapped)
+	require.EqualValues(t, 2<<20, f.Bytes())
+	require.Equal(t, mappings, liveMappings())
+	f.Free()
+	require.Nil(t, f.blocks)
+}
+
+// BenchmarkHugeBlockedFilter compares a filter on ordinary and on huge pages
+// (the same on a host without them): probes of random keys that were not
+// added, from one goroutine, and a whole life of allocate, add, shrink and
+// free.
+func BenchmarkHugeBlockedFilter(b *testing.B) {
+	rng := rand.New(rand.NewPCG(1, 1))
+	const batch = 8192
+	// Added keys are even and probed keys are odd.
+	keys, absent := make([]int64, 1024*batch), make([]int64, 1024*batch)
+	for i := range keys {
+		keys[i], absent[i] = rng.Int64()&^1, rng.Int64()|1
+	}
+	create := func(b *testing.B, size int64, huge bool) *BlockedFilter {
+		var f *BlockedFilter
+		var ok bool
+		if huge {
+			f, ok = NewHugeBlockedFilter(size * 8 / blockedFilterBitsPerKey)
+		} else {
+			f, ok = NewBlockedFilter(size * 8 / blockedFilterBitsPerKey)
+		}
+		if !ok {
+			b.Fatal("alloc")
+		}
+		return f
+	}
+	for _, size := range []int64{1 << 20, 2 << 20, 8 << 20, 16 << 20, 32 << 20} {
+		for _, huge := range []bool{false, true} {
+			name := fmt.Sprintf("%dMiB/huge=%t", size>>20, huge)
+			b.Run("probe/"+name, func(b *testing.B) {
+				f := create(b, size, huge)
+				defer f.Free()
+				blockedFilterAdd(f.blocks, keys[:min(int64(len(keys)), size*8/blockedFilterBitsPerKey)], nil)
+				var result [batch]uint8
+				i := 0
+				for b.Loop() {
+					blockedFilterTest(f.blocks, absent[i:i+batch], result[:])
+					i = (i + batch) % len(absent)
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/key")
+			})
+			// Full, and sized for far more keys than arrive.
+			for _, share := range []int64{1, 64} {
+				n := min(int64(len(keys)), size*8/blockedFilterBitsPerKey/share)
+				b.Run(fmt.Sprintf("life/%s/fill=1in%d", name, share), func(b *testing.B) {
+					for b.Loop() {
+						f := create(b, size, huge)
+						blockedFilterAdd(f.blocks, keys[:n], nil)
+						f.Shrink(n)
+						f.Free()
+					}
+				})
+			}
+		}
+	}
 }
 
 // Check the multipliers loaded by ARM64 probes against the scalar build
