@@ -2556,6 +2556,7 @@ message AlterCopyOpt {
   string target_table_name = 3;
   map<string, bool> skip_indexes_copy = 4;
   map<string, bool> new_plugin_indexes = 5;
+  bool rename_indexes_only = 6;
 }
 
 message AlterTable {
@@ -2584,6 +2585,7 @@ message AlterTable {
       AlterRenameColumn alter_rename_column = 12;
       AlterTableAlterAutoUpdate alter_auto_update = 13;
       AlterTableAutoIncrement alter_auto_increment = 14;
+      AlterTableName rename_index = 16;
     }
   }
   string database = 1;

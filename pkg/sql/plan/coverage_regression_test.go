@@ -515,6 +515,7 @@ func TestUpdateRenameColumnInTableDefRenamesPrefixLengthMetadata(t *testing.T) {
 		Indexes: []*planpb.IndexDef{
 			{
 				IndexName:       "uq_title",
+				IndexTableName:  "hidden_uq_title",
 				IndexAlgo:       catalog.MoIndexDefaultAlgo.ToString(),
 				IndexAlgoParams: singleParams,
 				Parts:           []string{"title"},
@@ -522,6 +523,7 @@ func TestUpdateRenameColumnInTableDefRenamesPrefixLengthMetadata(t *testing.T) {
 			},
 			{
 				IndexName:       "idx_title_note",
+				IndexTableName:  "hidden_idx_title_note",
 				IndexAlgo:       catalog.MoIndexDefaultAlgo.ToString(),
 				IndexAlgoParams: compositeParams,
 				Parts:           []string{"title", "note", "id"},
@@ -562,8 +564,8 @@ func TestUpdateRenameColumnInTableDefRenamesPrefixLengthMetadata(t *testing.T) {
 	allSQL := strings.Join(sqls, "\n")
 	require.Len(t, sqls, 3)
 	require.Contains(t, allSQL, "set column_name = 'headline'")
-	require.Contains(t, allSQL, "set algo_params = '{\"prefix_lengths\":\"headline:4\"}' where table_id = 42 and name = 'uq_title'")
-	require.Contains(t, allSQL, "set algo_params = '{\"comment\":\"keep\",\"prefix_lengths\":\"headline:4,note:2\"}' where table_id = 42 and name = 'idx_title_note'")
+	require.Contains(t, allSQL, "set algo_params = '{\"prefix_lengths\":\"headline:4\"}' where table_id = 42 and index_table_name = 'hidden_uq_title'")
+	require.Contains(t, allSQL, "set algo_params = '{\"comment\":\"keep\",\"prefix_lengths\":\"headline:4,note:2\"}' where table_id = 42 and index_table_name = 'hidden_idx_title_note'")
 	require.NotContains(t, allSQL, "name = 'idx_note'")
 
 	// Renaming a PK column that appears both as a declared prefix part and as an

@@ -39,12 +39,23 @@ const functionalColumnPrefix = "__mo_fi_"
 
 func functionalColumnName(indexName string, ordinal ...int) string {
 	sum := sha256.Sum256([]byte(indexNameKey(indexName)))
-	name := fmt.Sprintf("%s%x", functionalColumnPrefix, sum[:16])
-	if len(ordinal) != 0 && ordinal[0] != 0 {
-		name += fmt.Sprintf("_%d", ordinal[0])
+	base := fmt.Sprintf("%s%x", functionalColumnPrefix, sum[:16])
+	if len(ordinal) == 0 {
+		return base
 	}
-	return name
+	return functionalPartName(base, ordinal[0])
 }
+
+func functionalPartName(base string, ordinal int) string {
+	if ordinal == 0 {
+		return base
+	}
+	return fmt.Sprintf("%s_%d", base, ordinal)
+}
+
+// The generated prefix and 128-bit identifier remain stable across RENAME.
+// The suffix still proves the expression's position in a composite key.
+const functionalBaseLen = len(functionalColumnPrefix) + 32
 
 func hasFunctionalKey(parts []*tree.KeyPart) bool {
 	for _, part := range parts {
@@ -78,8 +89,11 @@ func functionalIndexPartColumn(table *TableDef, index *pb.IndexDef, ordinal int)
 		return nil
 	}
 	name := index.Parts[ordinal]
+	if len(name) < functionalBaseLen || name != functionalPartName(name[:functionalBaseLen], ordinal) {
+		return nil
+	}
 	for _, col := range table.Cols {
-		if isFunctionalColumn(col) && col.Name == name && name == functionalColumnName(index.IndexName, ordinal) {
+		if isFunctionalColumn(col) && col.Name == name {
 			return col
 		}
 	}
@@ -412,16 +426,23 @@ func lowerFunctionalIndex(ctx CompilerContext, table *TableDef, index *tree.Inde
 	copy.KeyParts = append([]*tree.KeyPart(nil), index.KeyParts...)
 	// Bind every expression against the original user schema, not siblings
 	// appended by this index. Publish columns only after all parts validate.
+	// A renamed index can still own all or part of its original name
+	// space. Allocate one free base for the whole group, including positions
+	// that a future DROP COLUMN might move an expression into.
+	base := functionalColumnName(index.Name)
+	for i := 1; slices.ContainsFunc(table.Cols, func(col *ColDef) bool {
+		return isFunctionalColumn(col) && strings.HasPrefix(col.Name, base)
+	}); i++ {
+		base = functionalColumnName(fmt.Sprintf("%s\x00%d", index.Name, i))
+	}
 	added := make([]*ColDef, 0, len(index.KeyParts))
 	for ordinal, key := range index.KeyParts {
 		if key.Expr == nil {
 			continue
 		}
-		name := functionalColumnName(index.Name, ordinal)
-		for _, col := range table.Cols {
-			if col.Name == name {
-				return nil, moerr.NewInvalidInput(ctx.GetContext(), "functional index backing column already exists")
-			}
+		name := functionalPartName(base, ordinal)
+		if FindColumn(table.Cols, name) != nil {
+			return nil, moerr.NewInvalidInput(ctx.GetContext(), "functional index backing column already exists")
 		}
 		bindCtx := ddlExpressionContext(ctx, ctx.GetContext())
 		expr, err := NewGeneratedColBinder(bindCtx, names, typs).bindPersistedExpr(key.Expr, 0, false)
@@ -655,8 +676,8 @@ func rewriteFunctionalColumnDependency(ctx context.Context, col *ColDef, names [
 		return nil, err
 	}
 	visitor := &renameCheckColumnVisitor{oldName: oldName, newName: newName}
-	rewritten, ok := expr.Accept(visitor)
-	if !ok || !visitor.changed {
+	rewritten := rewriteFunctionalIndexExpr(expr, visitor)
+	if !visitor.changed {
 		return nil, moerr.NewInvalidInput(ctx, "functional index source cannot be renamed")
 	}
 	bound, err := NewGeneratedColBinder(ctx, names, types).BindExpr(rewritten, 0, true)
@@ -693,29 +714,44 @@ func sameFunctionalValueType(a, b Type) bool {
 // definitions) and canonicalizes the two LONGLONG-family CAST spellings whose
 // textual rendering would otherwise re-bind a narrower target.
 func renderFunctionalIndexOriginString(expr tree.Expr) string {
-	return tree.StringWithOpts(canonicalizeFunctionalIndexCastSpellings(expr), dialect.MYSQL, tree.WithViewDefinition())
+	return tree.StringWithOpts(rewriteFunctionalIndexExpr(expr, nil), dialect.MYSQL, tree.WithViewDefinition())
 }
 
-// canonicalizeFunctionalIndexCastSpellings rewrites, copy-on-write, the two
-// CAST targets that bind int64/uint64 but render a narrowed textual target:
-// `AS SIGNED INTEGER` persists as `AS SIGNED` and `AS UNSIGNED INTEGER` as
-// `AS UNSIGNED` — the same bound targets in a lossless rendering. Every other
-// CAST head renders verbatim. On a miss the input tree is returned unchanged;
-// the lowering round-trip assertion is the fail-closed backstop for any
-// future spelling this rule does not cover.
-func canonicalizeFunctionalIndexCastSpellings(expr tree.Expr) tree.Expr {
+// Rewrite only the expression forms supported by functional indexes. This
+// also runs on pending, unbound expressions: unsupported AST nodes may not
+// implement Accept, so leave their diagnostics to the binder. Without a
+// column rename, canonicalize CAST spellings for persisted SQL.
+func rewriteFunctionalIndexExpr(expr tree.Expr, rename *renameCheckColumnVisitor) tree.Expr {
 	switch e := expr.(type) {
+	case *tree.UnresolvedName:
+		if rename != nil {
+			updated, _ := rename.Enter(e)
+			return updated
+		}
+		return e
 	case *tree.FuncExpr:
-		args, changed := canonicalizeFunctionalIndexCastArgs(e.Exprs)
-		if !changed {
+		var args tree.Exprs
+		for i, arg := range e.Exprs {
+			next := rewriteFunctionalIndexExpr(arg, rename)
+			if next != arg {
+				if args == nil {
+					args = slices.Clone(e.Exprs)
+				}
+				args[i] = next
+			}
+		}
+		if args == nil {
 			return e
 		}
 		rewrite := *e
 		rewrite.Exprs = args
 		return &rewrite
 	case *tree.CastExpr:
-		inner := canonicalizeFunctionalIndexCastSpellings(e.Expr)
-		target, canonicalized := canonicalizeFunctionalIndexCastTarget(e.Type)
+		inner := rewriteFunctionalIndexExpr(e.Expr, rename)
+		target, canonicalized := e.Type, false
+		if rename == nil {
+			target, canonicalized = canonicalizeFunctionalIndexCastTarget(e.Type)
+		}
 		if inner == e.Expr && !canonicalized {
 			return e
 		}
@@ -724,8 +760,8 @@ func canonicalizeFunctionalIndexCastSpellings(expr tree.Expr) tree.Expr {
 		rewrite.Type = target
 		return &rewrite
 	case *tree.BinaryExpr:
-		left := canonicalizeFunctionalIndexCastSpellings(e.Left)
-		right := canonicalizeFunctionalIndexCastSpellings(e.Right)
+		left := rewriteFunctionalIndexExpr(e.Left, rename)
+		right := rewriteFunctionalIndexExpr(e.Right, rename)
 		if left == e.Left && right == e.Right {
 			return e
 		}
@@ -733,7 +769,7 @@ func canonicalizeFunctionalIndexCastSpellings(expr tree.Expr) tree.Expr {
 		rewrite.Left, rewrite.Right = left, right
 		return &rewrite
 	case *tree.UnaryExpr:
-		inner := canonicalizeFunctionalIndexCastSpellings(e.Expr)
+		inner := rewriteFunctionalIndexExpr(e.Expr, rename)
 		if inner == e.Expr {
 			return e
 		}
@@ -741,7 +777,7 @@ func canonicalizeFunctionalIndexCastSpellings(expr tree.Expr) tree.Expr {
 		rewrite.Expr = inner
 		return &rewrite
 	case *tree.ParenExpr:
-		inner := canonicalizeFunctionalIndexCastSpellings(e.Expr)
+		inner := rewriteFunctionalIndexExpr(e.Expr, rename)
 		if inner == e.Expr {
 			return e
 		}
@@ -751,18 +787,6 @@ func canonicalizeFunctionalIndexCastSpellings(expr tree.Expr) tree.Expr {
 	default:
 		return expr
 	}
-}
-
-func canonicalizeFunctionalIndexCastArgs(exprs tree.Exprs) (tree.Exprs, bool) {
-	rewritten := make(tree.Exprs, len(exprs))
-	changed := false
-	for i, arg := range exprs {
-		rewritten[i] = canonicalizeFunctionalIndexCastSpellings(arg)
-		if rewritten[i] != arg {
-			changed = true
-		}
-	}
-	return rewritten, changed
 }
 
 // canonicalizeFunctionalIndexCastTarget narrows the SIGNED/UNSIGNED family's

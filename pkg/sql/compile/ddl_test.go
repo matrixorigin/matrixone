@@ -181,7 +181,7 @@ func TestValidateAlterForeignKeyNameActionsUsesSequentialState(t *testing.T) {
 		}}
 	}
 
-	existing := map[string]bool{"fk_x": true}
+	existing := []*plan2.ForeignKeyDef{{Name: "fk_x"}}
 	require.NoError(t, validateAlterForeignKeyNameActions(
 		context.Background(), existing,
 		[]*plan2.AlterTable_Action{dropFK("fk_x"), addFK("fk_x")},
