@@ -370,6 +370,33 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 					!ctr.checkBuildArea && needsOutputAreaCheck(hashJoin.ResultCols, bat, 0, probePayloadCopiedOnce)
 			}
 
+			if ctr.skipProbe {
+				forward := true
+				for _, rp := range hashJoin.ResultCols {
+					if rp.Rel != 0 || ctr.leftBat.Vecs[rp.Pos].IsDict() {
+						forward = false
+						break
+					}
+				}
+				if forward {
+					// Direct probe columns can be forwarded for the usual
+					// until-next-Call lifetime. Dictionary vectors retain the copy
+					// fallback because whole-column reads may flatten them in place.
+					input := ctr.leftBat
+					result.Batch = batch.NewWithSize(len(hashJoin.ResultCols))
+					for i, rp := range hashJoin.ResultCols {
+						result.Batch.Vecs[i] = input.Vecs[rp.Pos]
+					}
+					if input.HasSelection() {
+						result.Batch.SetSelection(input.Selection())
+					} else {
+						result.Batch.SetRowCount(input.RowCount())
+					}
+					ctr.leftBat = nil
+					return result, nil
+				}
+			}
+
 			if err = hashJoin.resetResultBat(proc); err != nil {
 				return result, err
 			}
