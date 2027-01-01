@@ -1071,23 +1071,40 @@ func TestSnapshotMetaReads4210TableOwnerSchema(t *testing.T) {
 	writeEmptyCatalog(writer)
 	owners := batch.NewWithTypes(tableOwnerSchemaTypes, engine.DebugAllocator)
 	defer owners.Clean(engine.DebugAllocator)
-	for _, row := range [][3]uint64{{12, 11, 10}, {14, 13, 10}} {
+	for _, row := range [][3]uint64{{12, 11, 10}, {13, 11, 0}, {14, 13, 10}} {
 		for i, value := range row {
 			require.NoError(t, vector.AppendFixed[uint64](owners.Vecs[i], value, false, engine.DebugAllocator))
 		}
 	}
-	owners.SetRowCount(2)
+	owners.SetRowCount(owners.Vecs[0].Length())
 	_, _, err = writer.WriteSubBlock(owners, objectio.ConvertToSchemaType(tableOwnerSchema))
 	require.NoError(t, err)
 	_, err = writer.WriteEnd(ctx)
 	require.NoError(t, err)
 
+	// Failure after applying valid owner rows must not poison a retry on
+	// the same account index.
+	bad, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "duplicate.snap", fs)
+	require.NoError(t, err)
+	writeEmptyCatalog(bad)
+	for i, value := range [...]uint64{12, 11, 10} {
+		require.NoError(t, vector.AppendFixed(owners.Vecs[i], value, false, engine.DebugAllocator))
+	}
+	owners.SetRowCount(owners.Vecs[0].Length())
+	_, _, err = bad.WriteSubBlock(owners, objectio.ConvertToSchemaType(tableOwnerSchema))
+	require.NoError(t, err)
+	_, err = bad.WriteEnd(ctx)
+	require.NoError(t, err)
+
 	restored := NewSnapshotMeta()
 	require.NoError(t, restored.ReadTableInfo(ctx, "4.2.acct", fs))
+	require.ErrorContains(t, restored.ReadMeta(ctx, "duplicate.snap", fs), "duplicate GC ownership")
 	require.NoError(t, restored.ReadMeta(ctx, "4.2.snap", fs))
 	require.Equal(t, pitrOwnership{parentID: 11, logicalID: 10}, restored.tableIDIndex[12].owner)
 	require.Equal(t, pitrOwnership{parentID: 13, logicalID: 10}, restored.tableIDIndex[14].owner)
 	require.NotContains(t, restored.tableIDIndex, uint64(13))
+
+	require.ErrorContains(t, NewSnapshotMeta().ReadMeta(ctx, "4.2.snap", fs), "missing GC table ownership target")
 
 	// Main accepts only the complete 4.2.10 metadata layout.
 	missingOwnerWriter, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "4.2.pending-only.snap", fs)
@@ -1131,6 +1148,67 @@ func TestSnapshotMetaReadMetaRestoresSpecialTableTombstones(t *testing.T) {
 	require.NoError(t, restored.ReadMeta(ctx, "special-tombstones.snap", fs))
 	require.Equal(t, meta.pitr.tombstones, restored.pitr.tombstones)
 	require.Equal(t, meta.iscp.tombstones, restored.iscp.tombstones)
+}
+
+func TestReadPagedAccountMetadata(t *testing.T) {
+	ctx := t.Context()
+	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
+	mp := engine.DebugAllocator
+	empty := batch.NewWithTypes(tableInfoSchemaTypes, mp)
+	defer empty.Clean(mp)
+	deletes := batch.NewWithTypes(aObjectDelSchemaTypes, mp)
+	defer deletes.Clean(mp)
+	page := func(id uint64) *batch.Batch {
+		t.Helper()
+		bat := batch.NewWithTypes(tableInfoSchemaTypes, mp)
+		t.Cleanup(func() { bat.Clean(mp) })
+		for i, v := range []any{uint32(1), uint64(2), id, types.BuildTS(3, 0), types.BuildTS(4, 0), []byte("pk")} {
+			require.NoError(t, vector.AppendAny(bat.Vecs[i], v, false, mp))
+		}
+		bat.SetRowCount(1)
+		return bat
+	}
+	first := page(10)
+	for _, tc := range []struct {
+		name    string
+		last    *batch.Batch
+		wantErr string
+	}{
+		{"continuation", page(11), ""},
+		{"duplicate", first, "duplicate GC account table"},
+		{"bad-schema", deletes, "column count"},
+		{"truncated", nil, "incomplete GC account metadata"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := tc.name + ".acct"
+			writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
+			require.NoError(t, err)
+			blocks := []*batch.Batch{first, empty, deletes, empty}
+			if tc.last != nil {
+				blocks = append(blocks, empty, tc.last)
+			}
+			for _, block := range blocks {
+				_, err = writer.WriteWithoutSeqnum(block)
+				require.NoError(t, err)
+			}
+			_, err = writer.WriteEnd(ctx)
+			require.NoError(t, err)
+			meta := NewSnapshotMeta()
+			err = meta.ReadTableInfo(ctx, name, fs)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Empty(t, meta.tableIDIndex)
+				return
+			}
+			require.NoError(t, err)
+			for _, id := range []uint64{10, 11} {
+				at, ok := meta.GetTableDropAt(id)
+				require.True(t, ok)
+				require.Equal(t, types.BuildTS(4, 0), at)
+			}
+		})
+	}
 }
 
 func TestSaveTableInfoKeepsFixedBlocksPastPageBoundary(t *testing.T) {

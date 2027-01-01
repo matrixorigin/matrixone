@@ -359,6 +359,25 @@ func TestMoTablesScanReleasesFilteredTombstones(t *testing.T) {
 	}
 }
 
+func TestPendingCatalogUsesLastAppliedCommit(t *testing.T) {
+	m := newMoTablesTest(t)
+	data := m.object(ckputil.ObjectType_Data, 5, 0,
+		moTablesRow{tid: 1001, ts: 5}, moTablesRow{tid: 1001, ts: 15})
+	mixed := m.object(ckputil.ObjectType_Data, 6, 0, moTablesRow{tid: 1002, ts: 6},
+		moTablesRow{tid: 1003, dbID: catalog.MO_CATALOG_ID, dbName: catalog.MO_CATALOG, name: catalog.MO_PITR, ts: 16})
+	drops := m.object(ckputil.ObjectType_Tombstone, 8, 0, data.deleteOf(0, 15), mixed.deleteOf(0, 17))
+	m.scan(1, 10, data, mixed, drops)
+	require.Zero(t, m.sm.pitr.tid)
+
+	// No new object events. The next checkpoint starts after the queued
+	// commits. Apply the ALTER, special-table creation and DROP exactly once.
+	m.scan(21, 30)
+	require.Equal(t, types.TS{}, m.dropAt(1001))
+	require.Equal(t, types.BuildTS(17, 0), m.dropAt(1002))
+	require.Equal(t, uint64(1003), m.sm.pitr.tid)
+	require.Equal(t, types.BuildTS(16, 0), m.sm.tableIDIndex[1003].createAt)
+}
+
 func TestSnapshotMetaRestoreReloadsPendingCatalogProjection(t *testing.T) {
 	m := newMoTablesTest(t)
 	data := m.object(ckputil.ObjectType_Data, 5, 25,

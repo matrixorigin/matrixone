@@ -16,7 +16,6 @@ package logtail
 
 import (
 	"context"
-	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -33,60 +32,41 @@ var tableOwnerSchemaTypes = []types.Type{
 	types.New(types.T_uint64, 0, 0),
 }
 
-type tableOwnerLink struct {
-	tid   uint64
-	owner pitrOwnership
-}
-
-// writeTableOwners stores links for rows that survive ReadTableInfo. Live
-// ordinary tables are rediscovered from mo_tables after restart.
+// The owner block is keyed by physical ID, independent of account row order.
 func (sm *SnapshotMeta) writeTableOwners(writer *objectio.ObjectWriter) error {
-	sm.RLock()
-	links := make([]tableOwnerLink, 0)
-	for id, table := range sm.tableIDIndex {
-		if table == nil || (table.deleteAt.IsEmpty() && !sm.isSpecialLocked(id)) {
-			continue
-		}
-		owner := table.owner
-		if owner.logicalID == id {
-			owner.logicalID = 0
-		}
-		if owner != (pitrOwnership{}) {
-			links = append(links, tableOwnerLink{tid: id, owner: owner})
-		}
-	}
-	sm.RUnlock()
-	slices.SortFunc(links, func(a, b tableOwnerLink) int {
-		if a.tid < b.tid {
-			return -1
-		}
-		if a.tid > b.tid {
-			return 1
-		}
-		return 0
-	})
-
-	owners := batch.NewWithSize(len(tableOwnerSchemaTypes))
+	owners := batch.NewWithTypes(tableOwnerSchemaTypes, engine.DebugAllocator)
 	defer owners.Clean(engine.DebugAllocator)
-	for i, typ := range tableOwnerSchemaTypes {
-		owners.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
-		if err := owners.Vecs[i].PreExtend(len(links), engine.DebugAllocator); err != nil {
-			return err
-		}
+	if err := sm.appendTableOwners(owners); err != nil {
+		return err
 	}
-	for _, link := range links {
-		for i, value := range [...]uint64{link.tid, link.owner.parentID, link.owner.logicalID} {
-			if err := vector.AppendFixed[uint64](owners.Vecs[i], value, false, engine.DebugAllocator); err != nil {
-				return err
-			}
-		}
-	}
-	owners.SetRowCount(len(links))
+	owners.SetRowCount(owners.Vecs[0].Length())
 	_, _, err := writer.WriteSubBlock(owners, objectio.ConvertToSchemaType(tableOwnerSchema))
 	return err
 }
 
-func readTableOwners(ctx context.Context, reader *ioutil.BlockReader) (map[uint64]pitrOwnership, error) {
+func (sm *SnapshotMeta) appendTableOwners(owners *batch.Batch) error {
+	sm.RLock()
+	defer sm.RUnlock()
+	for id, table := range sm.tableIDIndex {
+		owner := table.owner
+		if owner.logicalID == id {
+			owner.logicalID = 0
+		}
+		if owner == (pitrOwnership{}) {
+			continue
+		}
+		for i, value := range [...]uint64{id, owner.parentID, owner.logicalID} {
+			if err := vector.AppendFixed(owners.Vecs[i], value, false, engine.DebugAllocator); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ReadTableInfo has already built the physical ID index. Each entry starts
+// without an owner, so the index also detects duplicate links during replay.
+func (sm *SnapshotMeta) restoreTableOwners(ctx context.Context, reader *ioutil.BlockReader) (err error) {
 	batches, release, err := reader.LoadSubColumns(
 		ctx,
 		[]uint16{0, 1, 2},
@@ -97,35 +77,57 @@ func readTableOwners(ctx context.Context, reader *ioutil.BlockReader) (map[uint6
 	if release != nil {
 		defer release()
 	}
+	for _, bat := range batches {
+		if bat != nil {
+			defer bat.Clean(engine.DebugAllocator)
+		}
+	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(batches) != 1 || batches[0] == nil {
-		return nil, moerr.NewInternalError(ctx, "incomplete GC table ownership")
+		return moerr.NewInternalError(ctx, "incomplete GC table ownership")
 	}
 	ownerBatch := batches[0]
-	defer ownerBatch.Clean(engine.DebugAllocator)
 	if len(ownerBatch.Vecs) != len(tableOwnerSchemaTypes) {
-		return nil, moerr.NewInternalError(ctx, "incomplete GC table ownership columns")
+		return moerr.NewInternalError(ctx, "incomplete GC table ownership columns")
 	}
 	for i, vec := range ownerBatch.Vecs {
 		if vec == nil || vec.GetType().Oid != types.T_uint64 || vec.Length() != ownerBatch.RowCount() || vec.HasNull() {
-			return nil, moerr.NewInternalErrorf(ctx, "invalid GC table ownership column %d", i)
+			return moerr.NewInternalErrorf(ctx, "invalid GC table ownership column %d", i)
 		}
 	}
-	ids := vector.MustFixedColWithTypeCheck[uint64](ownerBatch.Vecs[0])
-	parents := vector.MustFixedColWithTypeCheck[uint64](ownerBatch.Vecs[1])
-	logical := vector.MustFixedColWithTypeCheck[uint64](ownerBatch.Vecs[2])
-	owners := make(map[uint64]pitrOwnership, len(ids))
-	for i, id := range ids {
-		owner := pitrOwnership{parentID: parents[i], logicalID: logical[i]}
+	ids, parents, logical := ownerBatch.Vecs[0], ownerBatch.Vecs[1], ownerBatch.Vecs[2]
+	sm.Lock()
+	defer sm.Unlock()
+	// The decoded ID column doubles as an undo list. A failed restore can
+	// retry against the same account index without a second map of all IDs.
+	applied := 0
+	defer func() {
+		if err != nil {
+			for i := range applied {
+				sm.tableIDIndex[vector.GetFixedAtNoTypeCheck[uint64](ids, i)].owner = pitrOwnership{}
+			}
+		}
+	}()
+	for i := range ownerBatch.RowCount() {
+		id := vector.GetFixedAtNoTypeCheck[uint64](ids, i)
+		owner := pitrOwnership{
+			parentID:  vector.GetFixedAtNoTypeCheck[uint64](parents, i),
+			logicalID: vector.GetFixedAtNoTypeCheck[uint64](logical, i),
+		}
 		if id == 0 || owner == (pitrOwnership{}) {
-			return nil, moerr.NewInternalErrorf(ctx, "invalid GC ownership for table %d", id)
+			return moerr.NewInternalErrorf(ctx, "invalid GC ownership for table %d", id)
 		}
-		if _, duplicate := owners[id]; duplicate {
-			return nil, moerr.NewInternalErrorf(ctx, "duplicate GC ownership for table %d", id)
+		table := sm.tableIDIndex[id]
+		if table == nil {
+			return moerr.NewInternalErrorf(ctx, "missing GC table ownership target %d", id)
 		}
-		owners[id] = owner
+		if table.owner != (pitrOwnership{}) {
+			return moerr.NewInternalErrorf(ctx, "duplicate GC ownership for table %d", id)
+		}
+		table.owner = owner
+		applied++
 	}
-	return owners, context.Cause(ctx)
+	return context.Cause(ctx)
 }

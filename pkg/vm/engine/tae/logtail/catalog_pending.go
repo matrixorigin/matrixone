@@ -21,7 +21,6 @@ import (
 
 	catalog2 "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -50,10 +49,9 @@ var catalogRowColumns = [...]uint16{
 }
 
 type catalogProjection struct {
-	data    *batch.Batch
-	rows    int
-	aborts  *vector.Vector
-	memSize int64
+	data   *batch.Batch
+	width  int
+	aborts *vector.Vector
 }
 
 func (p *catalogProjection) close() {
@@ -62,11 +60,28 @@ func (p *catalogProjection) close() {
 	}
 }
 
+// Ordinary mo_tables rows only cancel a DROP at the same or an earlier
+// timestamp. Keep their IDs and visibility columns across checkpoint scans.
+// A block containing catalog or explicitly registered tables needs all fields.
+func (p *catalogProjection) trimTableRows(sm *SnapshotMeta) {
+	for row := 0; row < p.data.RowCount(); row++ {
+		if p.data.Vecs[4].UnsafeGetStringAt(row) == catalog2.MO_CATALOG ||
+			sm.isSpecialLocked(vector.GetFixedAtNoTypeCheck[uint64](p.data.Vecs[0], row)) {
+			return
+		}
+	}
+	for _, col := range p.data.Vecs[1:p.width] {
+		col.Free(engine.DebugAllocator)
+	}
+	p.data.Vecs = slices.Delete(p.data.Vecs, 1, p.width)
+	p.width = 1
+}
+
 func (p *catalogProjection) visit(
 	start, end types.TS,
-	apply func(*batch.Batch, int, types.TS) error,
+	apply func([]*vector.Vector, int, types.TS) error,
 ) (bool, error) {
-	commit := p.data.Vecs[p.rows]
+	commit := p.data.Vecs[p.width]
 	pending := false
 	for row := 0; row < p.data.RowCount(); row++ {
 		if p.aborts != nil && vector.GetFixedAtNoTypeCheck[bool](p.aborts, row) {
@@ -78,7 +93,7 @@ func (p *catalogProjection) visit(
 			continue
 		}
 		if !at.LT(&start) {
-			if err := apply(p.data, row, at); err != nil {
+			if err := apply(p.data.Vecs[:p.width], row, at); err != nil {
 				return false, err
 			}
 		}
@@ -154,7 +169,7 @@ func readCatalogProjection(
 			abortVec = nil
 		}
 	}
-	return &catalogProjection{data: bat, rows: len(columns), aborts: abortVec, memSize: int64(bat.Size())}, nil
+	return &catalogProjection{data: bat, width: len(columns), aborts: abortVec}, nil
 }
 
 func closeUnusedCatalogProjections(
@@ -184,41 +199,60 @@ func recordCatalogObject(index catalogObjectIndex, stats objectio.ObjectStats, c
 	}
 }
 
-func appendPendingCatalogObjects(bat *batch.Batch, index catalogObjectIndex) error {
-	stats := bat.Vecs[0]
-	created := bat.Vecs[1]
-	deleted := bat.Vecs[2]
-	delta := bat.Vecs[3]
-	tids := bat.Vecs[4]
-	for _, info := range index {
-		if err := vector.AppendBytes(stats, info.stats[:], false, engine.DebugAllocator); err != nil {
-			return err
+// Snapshot objects and pending catalog objects share the same persisted
+// columns. Column 3 is reserved for a delta location and is never consulted.
+func appendGCObject(bat *batch.Batch, tid uint64, info *objectInfo) error {
+	mp := engine.DebugAllocator
+	if err := vector.AppendBytes(bat.Vecs[0], info.stats[:], false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(bat.Vecs[1], info.createAt, false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(bat.Vecs[2], info.deleteAt, false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendBytes(bat.Vecs[3], nil, true, mp); err != nil {
+		return err
+	}
+	return vector.AppendFixed(bat.Vecs[4], tid, false, mp)
+}
+
+func visitGCObjects(ctx context.Context, bat *batch.Batch, visit func(uint64, *objectInfo) error) error {
+	if bat == nil || len(bat.Vecs) != len(objectInfoSchemaTypes) {
+		return moerr.NewInternalError(ctx, "invalid GC object block")
+	}
+	for _, col := range [...]int{0, 1, 2, 4} {
+		v := bat.Vecs[col]
+		if v == nil || v.Length() != bat.RowCount() || v.GetType().Oid != objectInfoSchemaTypes[col].Oid || v.HasNull() {
+			return moerr.NewInternalErrorf(ctx, "invalid GC object column %d", col)
 		}
-		if err := vector.AppendFixed[types.TS](created, info.createAt, false, engine.DebugAllocator); err != nil {
-			return err
+	}
+	for row := 0; row < bat.RowCount(); row++ {
+		raw := bat.Vecs[0].GetBytesAt(row)
+		if len(raw) != len(objectio.ObjectStats{}) {
+			return moerr.NewInternalErrorf(ctx, "invalid GC object stats at row %d", row)
 		}
-		if err := vector.AppendFixed[types.TS](deleted, info.deleteAt, false, engine.DebugAllocator); err != nil {
-			return err
+		info := &objectInfo{
+			stats:    objectio.ObjectStats(raw),
+			createAt: vector.GetFixedAtNoTypeCheck[types.TS](bat.Vecs[1], row),
+			deleteAt: vector.GetFixedAtNoTypeCheck[types.TS](bat.Vecs[2], row),
 		}
-		if err := vector.AppendBytes(delta, nil, true, engine.DebugAllocator); err != nil {
-			return err
-		}
-		if err := vector.AppendFixed[uint64](tids, catalog2.MO_TABLES_ID, false, engine.DebugAllocator); err != nil {
+		if err := visit(vector.GetFixedAtNoTypeCheck[uint64](bat.Vecs[4], row), info); err != nil {
 			return err
 		}
 	}
-	return nil
+	return context.Cause(ctx)
 }
 
 func writePendingCatalog(writer *objectio.ObjectWriter, pending pendingCatalogInfo) error {
 	for _, index := range []catalogObjectIndex{pending.objects, pending.tombstones} {
-		bat := batch.NewWithSize(len(objectInfoSchemaTypes))
-		for i, typ := range objectInfoSchemaTypes {
-			bat.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
-		}
-		if err := appendPendingCatalogObjects(bat, index); err != nil {
-			bat.Clean(engine.DebugAllocator)
-			return err
+		bat := batch.NewWithTypes(objectInfoSchemaTypes, engine.DebugAllocator)
+		for _, info := range index {
+			if err := appendGCObject(bat, catalog2.MO_TABLES_ID, info); err != nil {
+				bat.Clean(engine.DebugAllocator)
+				return err
+			}
 		}
 		bat.SetRowCount(bat.Vecs[0].Length())
 		_, _, err := writer.WriteSubBlock(bat, objectio.ConvertToSchemaType(pendingCatalogSchema))
@@ -231,23 +265,16 @@ func writePendingCatalog(writer *objectio.ObjectWriter, pending pendingCatalogIn
 }
 
 func readPendingCatalog(ctx context.Context, reader *ioutil.BlockReader) (pendingCatalogInfo, error) {
-	return readPendingCatalogWithAllocator(ctx, reader, engine.DebugAllocator)
-}
-
-func readPendingCatalogWithAllocator(
-	ctx context.Context, reader *ioutil.BlockReader, mp *mpool.MPool,
-) (pendingCatalogInfo, error) {
-	pending := pendingCatalogInfo{}
-	pending.init()
-	idxes := make([]uint16, len(objectInfoSchemaTypes))
-	for i := range idxes {
-		idxes[i] = uint16(i)
-	}
 	batches, release, err := reader.LoadSubColumns(
-		ctx, idxes, objectInfoSchemaTypes, pendingCatalogSchema, mp,
+		ctx, []uint16{0, 1, 2, 3, 4}, objectInfoSchemaTypes, pendingCatalogSchema, engine.DebugAllocator,
 	)
 	if release != nil {
 		defer release()
+	}
+	for _, bat := range batches {
+		if bat != nil {
+			defer bat.Clean(engine.DebugAllocator)
+		}
 	}
 	if err != nil {
 		return pendingCatalogInfo{}, err
@@ -255,53 +282,26 @@ func readPendingCatalogWithAllocator(
 	if len(batches) != 2 {
 		return pendingCatalogInfo{}, moerr.NewInternalErrorf(ctx, "incomplete pending catalog: got %d blocks", len(batches))
 	}
-	for block, bat := range batches {
-		if bat == nil || len(bat.Vecs) != len(objectInfoSchemaTypes) {
-			return pendingCatalogInfo{}, moerr.NewInternalErrorf(ctx, "invalid pending catalog block %d", block)
-		}
-		defer bat.Clean(mp)
-		for col, vec := range bat.Vecs {
-			if vec == nil || vec.Length() != bat.RowCount() || vec.GetType().Oid != objectInfoSchemaTypes[col].Oid {
-				return pendingCatalogInfo{}, moerr.NewInternalErrorf(ctx, "invalid pending catalog column %d in block %d", col, block)
+	var pending pendingCatalogInfo
+	pending.init()
+	for i, index := range []catalogObjectIndex{pending.objects, pending.tombstones} {
+		err := visitGCObjects(ctx, batches[i], func(tid uint64, info *objectInfo) error {
+			stats := &info.stats
+			id := stats.ObjectName().ObjectId()
+			if tid != catalog2.MO_TABLES_ID || !stats.GetAppendable() || stats.BlkCnt() != 1 || id == nil {
+				return moerr.NewInternalErrorf(ctx, "invalid pending mo_tables object in block %d", i)
 			}
-		}
-		if bat.Vecs[0].GetType().Oid != types.T_varchar ||
-			bat.Vecs[1].GetType().Oid != types.T_TS || bat.Vecs[2].GetType().Oid != types.T_TS ||
-			bat.Vecs[4].GetType().Oid != types.T_uint64 {
-			return pendingCatalogInfo{}, moerr.NewInternalErrorf(ctx, "invalid pending catalog schema in block %d", block)
-		}
-		if bat.Vecs[0].HasNull() || bat.Vecs[1].HasNull() || bat.Vecs[2].HasNull() || bat.Vecs[4].HasNull() {
-			return pendingCatalogInfo{}, moerr.NewInternalErrorf(ctx, "null pending catalog value in block %d", block)
-		}
-		index := pending.objects
-		if block == 1 {
-			index = pending.tombstones
-		}
-		stats := bat.Vecs[0]
-		created := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[1])
-		deleted := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[2])
-		tids := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[4])
-		for row := 0; row < bat.RowCount(); row++ {
-			if tids[row] != catalog2.MO_TABLES_ID || stats.GetType().Oid != types.T_varchar {
-				return pendingCatalogInfo{}, moerr.NewInternalErrorf(ctx, "invalid pending mo_tables object in block %d", block)
+			if index[*id] != nil {
+				return moerr.NewInternalErrorf(ctx, "duplicate pending object %s", stats.ObjectName().String())
 			}
-			raw := stats.GetBytesAt(row)
-			if len(raw) != len(objectio.ObjectStats{}) {
-				return pendingCatalogInfo{}, moerr.NewInternalErrorf(ctx, "invalid pending object stats in block %d", block)
-			}
-			objectStats := objectio.ObjectStats(raw)
-			objectID := objectStats.ObjectName().ObjectId()
-			if !objectStats.GetAppendable() || objectStats.BlkCnt() == 0 || objectID == nil {
-				return pendingCatalogInfo{}, moerr.NewInternalErrorf(ctx, "invalid pending object %s", objectStats.ObjectName().String())
-			}
-			id := *objectID
-			if _, duplicate := index[id]; duplicate {
-				return pendingCatalogInfo{}, moerr.NewInternalErrorf(ctx, "duplicate pending object %s", objectStats.ObjectName().String())
-			}
-			index[id] = &objectInfo{stats: objectStats, createAt: created[row], deleteAt: deleted[row]}
+			index[*id] = info
+			return nil
+		})
+		if err != nil {
+			return pendingCatalogInfo{}, err
 		}
 	}
-	return pending, context.Cause(ctx)
+	return pending, nil
 }
 
 // SetCatalogEnd marks the checkpoint boundary represented by the paired .snap

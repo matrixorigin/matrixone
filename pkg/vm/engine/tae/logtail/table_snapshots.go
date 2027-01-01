@@ -423,21 +423,29 @@ func (t *TableSnapshots) databaseSnapshotsLocked(dbID uint64) []types.TS {
 	return t.byDatabase[dbID]
 }
 
+func (t *TableSnapshots) parentLocked(table *tableInfo) *tableInfo {
+	if table.owner.parentID == 0 {
+		return nil
+	}
+	parent := t.infoLocked(table.dbID, table.owner.parentID)
+	if parent == nil || parent.dbID != table.dbID || parent.accountID != table.accountID {
+		return nil
+	}
+	return parent
+}
+
 func (t *TableSnapshots) pitrOfTableLocked(table *tableInfo) *types.TS {
 	dbID, accountID := table.dbID, table.accountID
 	ts := t.pitr.GetTS(accountID, dbID, table.tid)
 	// Legacy table policies used the stable logical ID. A physical index
 	// can also inherit its partition's or the partitioned table's policy.
-	for depth := 0; depth <= 2 && table != nil && table.dbID == dbID && table.accountID == accountID; depth++ {
+	for depth := 0; depth <= 2 && table != nil; depth++ {
 		for _, id := range []uint64{table.tid, table.owner.logicalID} {
 			if bounds := t.pitr.tables[id]; id != 0 && len(bounds) > 0 && (ts.IsEmpty() || bounds[0].LT(&ts)) {
 				ts = bounds[0]
 			}
 		}
-		if table.owner.parentID == 0 {
-			break
-		}
-		table = t.infoLocked(dbID, table.owner.parentID)
+		table = t.parentLocked(table)
 	}
 	return &ts
 }
@@ -482,9 +490,24 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 		}
 		catalogPITR := t.minPitr
 		hasDatabaseHistory := !catalogPITR.IsEmpty()
+		// An index can outlive its partition and the physical table that
+		// links it to a logical PITR. Keep that path until its last user expires.
+		parents := make(map[uint64]struct{})
+		keepParents := func(child *tableInfo) {
+			for parent := t.parentLocked(child); parent != nil; parent = t.parentLocked(parent) {
+				if _, kept := parents[parent.tid]; kept {
+					break
+				}
+				parents[parent.tid] = struct{}{}
+			}
+		}
+		for _, table := range t.live.infos {
+			keepParents(table)
+		}
 		var drop []*tableInfo
 		for _, table := range sm.tableIDIndex {
 			if table.deleteAt.IsEmpty() || table.deleteAt.GT(&end) {
+				keepParents(table)
 				continue
 			}
 			if t.live.ids.Contains(table.tid) {
@@ -498,6 +521,7 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 				continue
 			}
 			if t.ActiveSnapshotRefers(table.createAt, table.deleteAt) {
+				keepParents(table)
 				continue
 			}
 			snapshots, ts := slices.Concat(
@@ -517,11 +541,16 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 				snapshots = append(append(snapshots, catalogs...), t.snapshots.unscopedDatabaseCatalog...)
 				ts = &catalogPITR
 			}
-			if !isSnapshotRefers(table, sortAndDedupTS(snapshots), ts) {
+			if isSnapshotRefers(table, sortAndDedupTS(snapshots), ts) {
+				keepParents(table)
+			} else {
 				drop = append(drop, table)
 			}
 		}
 		for _, table := range drop {
+			if _, kept := parents[table.tid]; kept {
+				continue
+			}
 			sm.removeTableLocked(table)
 			if len(sm.objects[table.tid]) > 0 {
 				if sm.pendingSnapshotTables == nil {
