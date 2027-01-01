@@ -61,7 +61,7 @@ func requireSampledSpillCaps(t *testing.T, g *ExecutionResourceGeneration, free,
 func TestMemoryOnlyBudgetPromotesBeforeSpill(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		t.Run(map[bool]string{false: "automatic", true: "explicit"}[explicit], func(t *testing.T) {
-			service := isolateSpillLedger(t)
+			service := isolateLocalCNBudget(t)
 			path := t.TempDir()
 			local, err := fileservice.NewLocalFS(context.Background(), defines.LocalFileServiceName, path, fileservice.DisabledCacheConfig, nil)
 			require.NoError(t, err)
@@ -131,14 +131,7 @@ func TestMemoryOnlyBudgetPromotesBeforeSpill(t *testing.T) {
 }
 
 func TestIndependentMemoryGenerationNeverSamplesOrSpills(t *testing.T) {
-	const service = "__process_local_cn__"
-	previous, present := executionResourceCNBudgets.LoadAndDelete(service)
-	t.Cleanup(func() {
-		executionResourceCNBudgets.Delete(service)
-		if present {
-			executionResourceCNBudgets.Store(service, previous)
-		}
-	})
+	isolateLocalCNBudget(t)
 	path := t.TempDir()
 	local, err := fileservice.NewLocalFS(context.Background(), defines.LocalFileServiceName, path, fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
@@ -190,14 +183,7 @@ func TestIndependentMemoryGenerationNeverSamplesOrSpills(t *testing.T) {
 }
 
 func TestMemoryOnlyBudgetRejectsClosedGenerationPromotion(t *testing.T) {
-	const service = "__process_local_cn__"
-	previous, present := executionResourceCNBudgets.LoadAndDelete(service)
-	t.Cleanup(func() {
-		executionResourceCNBudgets.Delete(service)
-		if present {
-			executionResourceCNBudgets.Store(service, previous)
-		}
-	})
+	isolateLocalCNBudget(t)
 	proc := &Process{Base: &BaseProcess{Lim: Limitation{Size: 2 << 20}}}
 	admit, err := proc.GetExecutionTransientMemoryAdmission()
 	require.NoError(t, err)
@@ -217,14 +203,7 @@ func TestMemoryOnlyBudgetRejectsClosedGenerationPromotion(t *testing.T) {
 }
 
 func TestMemoryOnlyBudgetPromotionPreservesInvalidatedSpillSample(t *testing.T) {
-	const service = "__process_local_cn__"
-	previous, present := executionResourceCNBudgets.LoadAndDelete(service)
-	t.Cleanup(func() {
-		executionResourceCNBudgets.Delete(service)
-		if present {
-			executionResourceCNBudgets.Store(service, previous)
-		}
-	})
+	isolateLocalCNBudget(t)
 	path := t.TempDir()
 	local, err := fileservice.NewLocalFS(context.Background(), defines.LocalFileServiceName, path, fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
@@ -257,7 +236,7 @@ func TestMemoryOnlyBudgetPromotionPreservesInvalidatedSpillSample(t *testing.T) 
 func (fs *spillRefreshTestFS) RootPath() string { return fs.root() }
 
 func TestGetExecutionResourceBudgetSamplesSharedSpillLedger(t *testing.T) {
-	service := isolateSpillLedger(t)
+	service := isolateLocalCNBudget(t)
 	path := t.TempDir()
 	local, err := fileservice.NewLocalFS(context.Background(), defines.LocalFileServiceName, path, fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
