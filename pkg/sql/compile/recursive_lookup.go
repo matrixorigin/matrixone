@@ -16,6 +16,7 @@ package compile
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lookupjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
@@ -23,11 +24,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // compileRecursiveLookupJoin compiles a join of a recursive CTE's previous
-// round, in probe, with a table whose leading key it joins on: each round reads
+// round, in probe, with a table it can look up: each round reads
 // the rows its keys select instead of building a hash table on the whole table.
 // It returns false, and leaves probe alone, when the join does not qualify.
 func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node, curNodeIdx int32, probe []*Scope) (bool, error) {
@@ -43,11 +45,54 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 		return false, nil
 	}
 
-	scanScope, scan, err := c.compileLookupScan(right, node.Children[1])
+	if lookup.NonLeading {
+		// Reject remote placement before compiling a scan: materializing
+		// remote workers may already collect and sort all tombstones.
+		workers := c.scheduledQueryWorkers()
+		if probe[0].Magic != Merge || probe[0].LazyPreScopes || len(workers) != 1 || !c.canUseLocalExecutionRoute(workers[0]) {
+			return false, nil
+		}
+	}
+	filtered := right
+	if name := right.IndexScanInfo.IndexTableName; lookup.NonLeading && name != "" {
+		index := &plan.Node{ObjRef: right.ObjRef, TableDef: &plan.TableDef{Name: name}}
+		rel, _, ctx, err := c.handleDbRelContext(index, false)
+		if err != nil {
+			return false, nil
+		}
+		filtered = lookup.CoveringScan(ctx, right, rel.GetTableDef(ctx))
+		if filtered == nil {
+			return false, nil
+		}
+		c.appendMetaTables(right.ObjRef)
+	}
+	var widths disttae.LookupWidths
+	if lookup.NonLeading {
+		widths = disttae.LookupWidths{Full: lookupRowWidth(right), Filtered: lookupRowWidth(filtered)}
+		// Keep the eager parallel build when even four blocks are unlikely
+		// to fit. The storage engine enforces the limit from the snapshot.
+		if widths.BlockBudget(uint64(right.Stats.TableCnt)) < 4 {
+			return false, nil
+		}
+	}
+	scanScope, scan, err := c.compileLookupScan(filtered, node.Children[1])
 	if err != nil || scan == nil {
 		return false, err
 	}
 
+	var full []*Scope
+	if lookup.NonLeading {
+		// Retain the ordinary scan placement and fan-in. Remote plans
+		// stay on the ordinary path without a deferred local dependency.
+		full, err = c.compileTableScan(right)
+		if err != nil || len(full) != 1 || !sameExecutionAddr(full[0].NodeInfo.Addr, c.addr) {
+			ReleaseScopes(full)
+			scanScope.release()
+			return false, err
+		}
+		full = c.compileTableScanFiltersAndProjection(right, full)
+		c.setAnalyzeCurrent(full, int(curNodeIdx))
+	}
 	updateScopesLastFlag([]*Scope{scanScope})
 	c.setAnalyzeCurrent(probe, int(curNodeIdx))
 	join := constructHashJoin(node, left, projectedTypes(left), projectedTypes(right), c.proc)
@@ -57,6 +102,20 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 	op := lookupjoin.New(probe[0].RootOp, join, build, scan)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	op.ProbeKey, op.TableKey = lookup.ProbeKey, lookup.TableKey
+	op.PrimaryKey = !lookup.NotOnPk
+	op.NonLeading, op.MatchPrefix = lookup.NonLeading, lookup.MatchPrefix
+	if lookup.NonLeading {
+		if !c.IsSingleScope(full) {
+			full = []*Scope{c.newMergeScope(full)}
+			mergeSmallInputBatches(full[0])
+		}
+		ordinary := constructBroadcastHashBuild(join, c.proc, 1)
+		ordinary.JoinMapTag = op.FullBuildTag()
+		ordinary.SetAnalyzeControl(c.anal.curNodeIdx, true)
+		full[0].setRootOperator(ordinary)
+		full[0].lookupBuild = op
+		probe[0].PreScopes = append(probe[0].PreScopes, full[0])
+	}
 	op.TableBlocks, op.TableRows = int(right.Stats.BlockNum), int(right.Stats.TableCnt)
 	// For a single equality on an unfiltered leading key, estimated
 	// join rows per probe reflect the table's average rows per key.
@@ -68,7 +127,7 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 		op.RowsPerKey = node.Stats.Outcnt / left.Stats.Outcnt
 	}
 	op.Open = func(proc *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
-		return scanScope.openLookupScan(c, proc, scan, key, lookup.NotOnPk)
+		return scanScope.openLookupScan(c, proc, scan, key, lookup.NotOnPk, op, widths)
 	}
 	op.ReleaseScan = func() {
 		// The operator tree releases the scan itself.
@@ -78,6 +137,16 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 	probe[0].RootOp = op
 	c.anal.isFirst = false
 	return true, nil
+}
+
+// compileTableScanDataSource reads every remaining column before projection.
+// The planner admits only integers and inline packed keys on this path.
+func lookupRowWidth(scan *plan.Node) uint64 {
+	var width uint64
+	for _, col := range scan.TableDef.Cols {
+		width += uint64(types.T(col.Typ.Id).TypeLen())
+	}
+	return width
 }
 
 // lastLookupRound recognizes a single recursive member that increments
@@ -175,7 +244,7 @@ func (c *Compile) compileLookupScan(node *plan.Node, nodeIdx int32) (*Scope, *ta
 // whole table, and returns the number of blocks it can read. The data source is
 // built anew every time: it binds the statement's transaction and parameters,
 // and the previous round has added its key to the reader filter.
-func (s *Scope) openLookupScan(c *Compile, proc *process.Process, scan *table_scan.TableScan, key *plan.Expr, notOnPk bool) (int, error) {
+func (s *Scope) openLookupScan(c *Compile, proc *process.Process, scan *table_scan.TableScan, key *plan.Expr, notOnPk bool, op *lookupjoin.LookupJoin, widths disttae.LookupWidths) (int, error) {
 	s.Proc, s.TxnOffset = proc, c.TxnOffset
 	if err := c.compileTableScanDataSource(s); err != nil {
 		return 0, err
@@ -195,11 +264,26 @@ func (s *Scope) openLookupScan(c *Compile, proc *process.Process, scan *table_sc
 	if err != nil {
 		return 0, err
 	}
-	if err = s.getRelData(c, blockFilters); err != nil {
-		return 0, err
+	var blocks int
+	ctx := proc.Ctx
+	if op.NonLeading {
+		// A handful of blocks must not trigger whole-object prefetch,
+		// even for a covering index or a two-column base table.
+		scan.ReadPolicy = scanReadPolicy(s.DataSource.node) | fileservice.ColumnPrefetch | fileservice.SkipFullFilePreloads
+		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|scan.ReadPolicy)
+		data, err := disttae.TryLookupRanges(ctx, s.DataSource.Rel, blockFilters, widths, op.ScannedBlocks())
+		if err != nil || data == nil {
+			return 0, err
+		}
+		s.NodeInfo.Data = data
+		blocks = data.DataCnt() - 1 // the in-memory marker was proved empty
+	} else {
+		if err = s.getRelData(c, blockFilters); err != nil {
+			return 0, err
+		}
+		blocks = s.NodeInfo.Data.DataCnt()
 	}
-	blocks := s.NodeInfo.Data.DataCnt()
-	readers, err := s.DataSource.Rel.BuildReaders(proc.Ctx, c.proc, s.DataSource.FilterExpr, s.NodeInfo.Data, 1,
+	readers, err := s.DataSource.Rel.BuildReaders(ctx, c.proc, s.DataSource.FilterExpr, s.NodeInfo.Data, 1,
 		s.TxnOffset, false, engine.Policy_CheckAll, engine.FilterHint{})
 	s.NodeInfo.Data = nil
 	if err != nil {

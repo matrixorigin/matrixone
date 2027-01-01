@@ -1592,6 +1592,13 @@ func doSetVar(
 		}
 	}
 	evaluateAssignment := func(index int, assign *tree.VarAssignmentExpr) (evaluatedAssignment, error) {
+		// System SET accepts bare values such as character_set_results=utf8.
+		// A user variable RHS instead resolves a bare name as a column.
+		if !assign.System && !assign.SetNames {
+			if col, ok := assign.Value.(*tree.UnresolvedName); ok && col.NumParts == 1 {
+				return evaluatedAssignment{}, moerr.NewBadFieldError(execCtx.reqCtx, col.ColNameOrigin(), "field list")
+			}
+		}
 		isBin := false
 		var value interface{}
 		var valueType plan.Type
@@ -6298,8 +6305,8 @@ func executeStmtWithWorkspace(ses FeSession,
 
 	//7. pass or commit or rollback txn
 	// Admission errors occur before StartStatement and must not roll back the
-	// previous workspace statement. Enable transaction finalization only for an
-	// explicit COMMIT/ROLLBACK or after transaction admission succeeds.
+	// previous workspace statement. Defer finalization only after admission.
+	// Explicit COMMIT and ROLLBACK complete their transaction directly.
 	finishTxnOnReturn := false
 	defer func() {
 		if e := recover(); e != nil {
@@ -6363,18 +6370,10 @@ func executeStmtWithWorkspace(ses FeSession,
 		beginStmt = true
 	case *tree.CommitTransaction:
 		execCtx.txnOpt.byCommit = true
-		if stmt.Type == tree.COMPLETION_TYPE_CHAIN {
-			return finishAndChainTxn(ses, execCtx)
-		}
-		finishTxnOnReturn = true
-		return nil
+		return finishExplicitTxn(ses, execCtx, stmt.Type)
 	case *tree.RollbackTransaction:
 		execCtx.txnOpt.byRollback = true
-		if stmt.Type == tree.COMPLETION_TYPE_CHAIN {
-			return finishAndChainTxn(ses, execCtx)
-		}
-		finishTxnOnReturn = true
-		return nil
+		return finishExplicitTxn(ses, execCtx, stmt.Type)
 	case *tree.SavePoint, *tree.ReleaseSavePoint:
 		return nil
 	case *tree.RollbackToSavePoint:
@@ -7625,6 +7624,11 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		ses.ClearDDLOwnerRoleID()
 		if err != nil {
 			return err
+		}
+		if execCtx.releaseConnection {
+			// RELEASE already sent the terminal OK. Do not execute or even
+			// stage another statement from this request.
+			return nil
 		}
 		if _, ok := stmt.(*tree.CallStmt); ok &&
 			isTopLevelClientStatement(ses, execCtx, currentInput) &&

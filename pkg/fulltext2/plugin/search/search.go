@@ -127,11 +127,23 @@ func (Hooks) NewReader(proc *process.Process, spec *plan.IndexSearchScan, req se
 	}, nil
 }
 
-// EmptyScan checks the zero-relevance guard of a search that does not run: a
-// NULL pattern or a dropped runtime filter returns no rows.
-func (Hooks) EmptyScan(proc *process.Process, _ *plan.IndexSearchScan, req searchplugin.Request) error {
+// EmptyScan checks the zero-relevance guard and BOOLEAN structural limits of a
+// search that does not run: a NULL pattern returns no rows, while a non-empty
+// BOOLEAN pattern dropped by a runtime filter still rejects invalid syntax limits.
+func (Hooks) EmptyScan(proc *process.Process, spec *plan.IndexSearchScan, req searchplugin.Request) error {
 	guard, _ := req.AlgoValue(fulltext.ZeroRelevanceGuardExpr)
-	return fulltext.CheckZeroRelevanceGuard(proc.Ctx, guard)
+	if err := fulltext.CheckZeroRelevanceGuard(proc.Ctx, guard); err != nil {
+		return err
+	}
+	if spec != nil && len(spec.AlgoOptions) > 0 && len(req.QueryPayload) > 0 {
+		if opts, err := ft2plan.DecodeScanOptions(spec.AlgoOptions); err == nil &&
+			opts.Mode == int64(tree.FULLTEXT_BOOLEAN) {
+			if err := fulltext2.ValidateBooleanPattern(string(req.QueryPayload)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // reader answers a MATCH over a fulltext2 index: it loads the
@@ -252,6 +264,22 @@ func (*reader) GetOrderBy() []*plan.OrderBySpec      { return nil }
 func (*reader) SetIndexParam(*plan.IndexReaderParam) {}
 func (*reader) SetFilterZM(objectio.ZoneMap)         {}
 
+func clearSearchOutput(out *vectorindex.SearchOutput) {
+	if out == nil {
+		return
+	}
+	if out.Keys != nil {
+		out.Keys.Reset()
+	}
+	out.Dists = out.Dists[:0]
+	for _, col := range out.Include {
+		if col != nil {
+			col.Reset()
+		}
+	}
+	out.Include = out.Include[:0]
+}
+
 // Read emits the next batch of the search result into out; it returns true at
 // the end of the result.
 func (u *reader) Read(_ context.Context, attrs []string, _ *plan.Expr, mp *mpool.MPool, out *batch.Batch) (bool, error) {
@@ -260,18 +288,25 @@ func (u *reader) Read(_ context.Context, attrs []string, _ *plan.Expr, mp *mpool
 	}
 	if !u.inited {
 		if err := u.init(attrs); err != nil {
+			if out != nil {
+				out.CleanOnlyData()
+			}
 			return false, err
 		}
 	}
 	if !u.started {
 		u.started = true
 		if err := u.start(); err != nil {
+			if out != nil {
+				out.CleanOnlyData()
+			}
 			return false, err
 		}
 	}
 	out.CleanOnlyData()
 	n, err := u.next(mp, out)
 	if err != nil {
+		out.CleanOnlyData()
 		return false, err
 	}
 	if n == 0 {
@@ -336,8 +371,14 @@ func (u *reader) next(mp *mpool.MPool, out *batch.Batch) (int, error) {
 		case b, ok := <-u.streamCh:
 			if !ok {
 				// producer finished; surface any search error (sent before close).
+				// Call cancel() before dropping it so the derived WithCancel context
+				// releases its resources on the normal EOF path.
 				u.done = true
-				u.cancel = nil
+				u.streamCh = nil
+				if u.cancel != nil {
+					u.cancel()
+					u.cancel = nil
+				}
 				if e := <-u.errCh; e != nil {
 					return 0, e
 				}
@@ -468,8 +509,10 @@ func (u *reader) emitProbeTail(mp *mpool.MPool, out *batch.Batch) (int, error) {
 					return 0, nil
 				}
 			}
-			n, err := u.appendTailResult(&res, mp, out)
-			res.Close()
+			n, err := func() (int, error) {
+				defer res.Close()
+				return u.appendTailResult(&res, mp, out)
+			}()
 			if err != nil {
 				return 0, err
 			}
@@ -590,16 +633,30 @@ func (u *reader) probeTailSpansSchema(searched int64) bool {
 // startProbeStream launches sql on tailSp (which carries the read's snapshot/tenant) as a stream that
 // emitProbeTail drains. On abort, closeProbeTail cancels this context and drains to the producer's close.
 func (u *reader) startProbeStream(sql string) error {
-	u.tailStreamCh = make(chan executor.Result, 8)
-	u.tailErrCh = make(chan error, 2)
+	tailStreamCh := make(chan executor.Result, 8)
+	tailErrCh := make(chan error, 2)
+	u.tailStreamCh = tailStreamCh
+	u.tailErrCh = tailErrCh
 	ctx, cancel := context.WithCancel(u.proc.Ctx)
 	u.tailCancel = cancel
+	tailSp := u.tailSp
 	go func() {
-		_, e := runStreamingSql(ctx, u.tailSp, sql, "applyIndices=1", u.tailStreamCh, u.tailErrCh)
-		if e != nil {
-			u.tailErrCh <- e // buffered(2): send before close so emitProbeTail reads it after drain
-		}
-		close(u.tailStreamCh)
+		var e error
+		defer func() {
+			if e != nil {
+				// Non-blocking send: sql_executor may already have buffered an error into
+				// tailErrCh (cap 2), so never block closing tailStreamCh in defer.
+				select {
+				case tailErrCh <- e:
+				default:
+				}
+			}
+			close(tailStreamCh)
+		}()
+		e = fulltext2.RunRecovered(ctx, "probe tail producer", func() error {
+			_, err := runStreamingSql(ctx, tailSp, sql, "applyIndices=1", tailStreamCh, tailErrCh)
+			return err
+		})
 	}()
 	return nil
 }
@@ -685,7 +742,13 @@ func (u *reader) applyMembership() error {
 }
 
 // start runs the query.
-func (u *reader) start() (err error) {
+func (u *reader) start() error {
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			clearSearchOutput(u.out)
+		}
+	}()
 	proc := u.proc
 	u.offset = 0
 	u.limit = u.plannedLimit
@@ -700,6 +763,12 @@ func (u *reader) start() (err error) {
 	}
 
 	pattern := string(u.req.QueryPayload)
+	mode := u.opts.Mode
+	if mode == int64(tree.FULLTEXT_BOOLEAN) {
+		if err := fulltext2.ValidateBooleanPattern(pattern); err != nil {
+			return err
+		}
+	}
 
 	// Prefilter pushdown: when the WHERE clause is pushed down as a membership
 	// runtime filter, use its docfilter membership. Applied INSIDE the WAND
@@ -724,7 +793,6 @@ func (u *reader) start() (err error) {
 		cacheKey = veccache.SnapshotKey(u.tblcfg.IndexTable, *ets)
 	}
 
-	mode := u.opts.Mode
 	// INCLUDE/pk prefilter predicate JSON: the planner peels a WHERE predicate on
 	// INCLUDE columns / the pk into this ivfpq-aligned JSON, which the engine evaluates
 	// against the stored per-doc values inside the WAND walk.
@@ -781,13 +849,15 @@ func (u *reader) start() (err error) {
 		// per invocation and the upstream ORDER BY score node ranks. cancel/ctx let
 		// Close stop the producer and release the cache read-lock it holds.
 		u.streaming = true
-		u.streamCh = make(chan *vectorindex.SearchOutput, 4)
-		u.errCh = make(chan error, 1)
+		streamCh := make(chan *vectorindex.SearchOutput, 4)
+		errCh := make(chan error, 1)
+		u.streamCh = streamCh
+		u.errCh = errCh
 		ctx, cancel := context.WithCancel(proc.Ctx)
 		u.cancel = cancel
 		rt := vectorindex.RuntimeConfig{SearchDFCutoff: u.opts.SearchDFCutoff, NThreads: uint(u.opts.ThreadsSearch), Emit: func(out *vectorindex.SearchOutput) error {
 			select {
-			case u.streamCh <- out:
+			case streamCh <- out:
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()
@@ -802,19 +872,30 @@ func (u *reader) start() (err error) {
 		if u.probeTail {
 			rt.SearchedBuildTS = &u.tailSearchedBuildTS // captured under the cache lock during the search
 		}
-		streamCh, errCh := u.streamCh, u.errCh
 		go func() {
-			_, _, serr := veccache.Cache.Search(sp, cacheKey, newsearch, q, rt)
-			errCh <- serr // buffered(1): send before close so Read reads it after drain
-			close(streamCh)
+			var serr error
+			defer func() {
+				errCh <- serr // buffered(1): send exactly once before close so Read reads it after drain
+				close(streamCh)
+			}()
+			serr = fulltext2.RunRecovered(ctx, "stream producer", func() error {
+				_, _, err := veccache.Cache.Search(sp, cacheKey, newsearch, q, rt)
+				return err
+			})
 		}()
+		succeeded = true
 		return nil
 	}
 
 	// With a pushed LIMIT: WAND top-K, filled box-free into the caller-owned u.out via
 	// SearchInto (pk/scores/includes as reusable ColumnBuffers) — no []any keys; Read
 	// pages u.out via u.offset.
-	rt := vectorindex.RuntimeConfig{Limit: uint(u.limit), SearchDFCutoff: u.opts.SearchDFCutoff, NThreads: uint(u.opts.ThreadsSearch)}
+	rt := vectorindex.RuntimeConfig{
+		Limit:          uint(u.limit),
+		SearchDFCutoff: u.opts.SearchDFCutoff,
+		NThreads:       uint(u.opts.ThreadsSearch),
+		EmitDone:       proc.Ctx.Done(),
+	}
 	if len(u.includeNames) > 0 {
 		// Request the covered INCLUDE columns; SearchInto fills u.out.Include (box-free,
 		// column-major, whole result set), which Read pages by segPos.
@@ -826,7 +907,11 @@ func (u *reader) start() (err error) {
 	if u.probeTail {
 		rt.SearchedBuildTS = &u.tailSearchedBuildTS // captured under the cache lock during the search
 	}
-	return veccache.Cache.SearchInto(sp, cacheKey, newsearch, q, rt, u.out)
+	if err := veccache.Cache.SearchInto(sp, cacheKey, newsearch, q, rt, u.out); err != nil {
+		return err
+	}
+	succeeded = true
+	return nil
 }
 
 // scoreAlgo resolves the relevance formula from fulltext2's OWN session

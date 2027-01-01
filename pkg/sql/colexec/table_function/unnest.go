@@ -17,6 +17,7 @@ package table_function
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -64,10 +65,19 @@ var (
 )
 
 type unnestState struct {
-	inited bool
-	param  unnestParam
-	path   bytejson.Path
-	outer  bool
+	param unnestParam
+
+	// Of the current input batch: the document is a constant NULL, and the path
+	// and the outer flag are constants.
+	docNull   bool
+	constArgs bool
+
+	// The path and the outer flag of the current row. path is pathStr parsed,
+	// and pathStr is a copy, because path refers to its bytes.
+	path       bytejson.Path
+	pathStr    string
+	pathParsed bool
+	outer      bool
 
 	called bool
 	// holding one call batch, unnestState owns it.
@@ -149,8 +159,9 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 	var err error
 	jsonVec := tf.ctr.argVecs[0]
 
-	if !u.inited {
-		// do some typecheck craziness.  This really should have been done in prepare.
+	if nthRow == 0 {
+		// do some typecheck craziness.  This really should have been done in prepare,
+		// but the types may differ between input batches, too.
 		if jsonVec.GetType().Oid != types.T_json && jsonVec.GetType().Oid != types.T_varchar {
 			return moerr.NewInvalidInput(proc.Ctx, fmt.Sprintf("unnest: first argument must be json or string, but got %s", jsonVec.GetType().String()))
 		}
@@ -165,17 +176,18 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 			return moerr.NewInvalidInput(proc.Ctx, fmt.Sprintf("unnest: third argument must be bool, but got %s", outerVec.GetType().String()))
 		}
 
-		if !pathVec.IsConst() || !outerVec.IsConst() {
-			return moerr.NewInvalidInput(proc.Ctx, "unnest: second and third arguments must be scalar")
+		u.docNull = jsonVec.IsConstNull()
+		u.constArgs = pathVec.IsConst() && outerVec.IsConst()
+		if u.batch == nil {
+			u.batch = tf.createResultBatch(proc.Mp())
 		}
+	}
 
-		if u.path, err = types.ParseStringToPath(pathVec.UnsafeGetStringAt(0)); err != nil {
+	// Every input batch starts at row 0 and brings its own arguments.
+	if nthRow == 0 || !u.constArgs {
+		if err = u.readPathAndOuter(proc, tf.ctr.argVecs[1], tf.ctr.argVecs[2], nthRow); err != nil {
 			return err
 		}
-
-		u.outer = vector.MustFixedColWithTypeCheck[bool](outerVec)[0]
-		u.batch = tf.createResultBatch(proc.Mp())
-		u.inited = true
 	}
 
 	u.called = false
@@ -185,6 +197,10 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 		u.batch.Vecs[i].SetClass(vector.FLAT)
 	}
 
+	// A NULL document has no rows.
+	if u.docNull || jsonVec.GetNulls().Contains(uint64(nthRow)) {
+		return nil
+	}
 	switch jsonVec.GetType().Oid {
 	case types.T_json:
 		err = handle(u.batch, jsonVec, nthRow, &u.path, u.outer, &u.param, tf, proc, parseJson)
@@ -196,13 +212,31 @@ func (u *unnestState) start(tf *TableFunction, proc *process.Process, nthRow int
 	return err
 }
 
+// readPathAndOuter sets the path and the outer flag for nthRow.
+func (u *unnestState) readPathAndOuter(proc *process.Process, pathVec, outerVec *vector.Vector, nthRow int) error {
+	if pathVec.IsNull(uint64(nthRow)) {
+		return moerr.NewInvalidInput(proc.Ctx, "unnest: second argument can't be NULL")
+	}
+	str := pathVec.UnsafeGetStringAt(nthRow)
+	if !u.pathParsed || str != u.pathStr {
+		str = strings.Clone(str)
+		path, err := types.ParseStringToPath(str)
+		if err != nil {
+			return err
+		}
+		u.path, u.pathStr, u.pathParsed = path, str, true
+	}
+
+	// A NULL flag is not true.
+	u.outer = !outerVec.IsNull(uint64(nthRow)) && vector.GetFixedAtNoTypeCheck[bool](outerVec, nthRow)
+	return nil
+}
+
+// handle appends the rows of the document in nthRow, which is not NULL.
 func handle(bat *batch.Batch, jsonVec *vector.Vector, nthRow int,
 	path *bytejson.Path, outer bool, param *unnestParam, arg *TableFunction,
 	proc *process.Process, fn func(dt []byte) (bytejson.ByteJson, error)) error {
 	// nthRow is the row number in the input batch, const batch is handled correctly in GetBytesAt
-	if jsonVec.GetNulls().Contains(uint64(nthRow)) {
-		return nil
-	}
 	json, err := fn(jsonVec.GetBytesAt(nthRow))
 	if err != nil {
 		return err

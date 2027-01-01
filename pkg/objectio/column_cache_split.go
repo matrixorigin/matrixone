@@ -95,20 +95,42 @@ func toColumnCacheData(ctx context.Context, encoded []byte, allocator fileservic
 	return allocator.CopyToCacheData(ctx, encoded)
 }
 
-// splitColumnScratch holds decompression buffers, reused across reads.
-var splitColumnScratch = sync.Pool{New: func() any { return new([]byte) }}
+// maxPooledScratch is the size of the largest scratch buffer that is kept for
+// the next read. The metadata of a large checkpoint has columns of tens of
+// megabytes, and the pool would keep one for each P.
+const maxPooledScratch = 1 << 20
 
-func getSplitColumnScratch(size int) *[]byte {
-	buf := splitColumnScratch.Get().(*[]byte)
-	if cap(*buf) < size {
-		*buf = make([]byte, size)
-	}
-	*buf = (*buf)[:size]
-	return buf
+// columnScratch is a decompression buffer. free is set if it is not pooled.
+type columnScratch struct {
+	buf  []byte
+	free malloc.Deallocator
 }
 
-func putSplitColumnScratch(buf *[]byte) {
-	splitColumnScratch.Put(buf)
+// splitColumnScratch holds decompression buffers, reused across reads.
+var splitColumnScratch = sync.Pool{New: func() any { return new(columnScratch) }}
+
+func getSplitColumnScratch(size int) (*columnScratch, error) {
+	if size > maxPooledScratch {
+		buf, free, err := malloc.GetDefault(nil).Allocate(uint64(size), malloc.NoClear)
+		if err != nil {
+			return nil, err
+		}
+		return &columnScratch{buf: buf, free: free}, nil
+	}
+	scratch := splitColumnScratch.Get().(*columnScratch)
+	if cap(scratch.buf) < size {
+		scratch.buf = make([]byte, size)
+	}
+	scratch.buf = scratch.buf[:size]
+	return scratch, nil
+}
+
+func putSplitColumnScratch(scratch *columnScratch) {
+	if scratch.free != nil {
+		scratch.free.Deallocate()
+		return
+	}
+	splitColumnScratch.Put(scratch)
 }
 
 // splitColumn returns the parts of a split column: head the IOEntry and vector

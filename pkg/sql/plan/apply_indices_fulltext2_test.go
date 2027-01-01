@@ -15,10 +15,13 @@
 package plan
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	fulltext2engine "github.com/matrixorigin/matrixone/pkg/fulltext2"
+	ft2plan "github.com/matrixorigin/matrixone/pkg/fulltext2/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -127,4 +130,43 @@ func TestBuildFulltext2SearchCfg(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(cfg), &matchCfg))
 	_, hasProbeTail := matchCfg["probe_tail"]
 	require.False(t, hasProbeTail)
+}
+
+func TestFulltext2PlanRejectsExcessiveBooleanNesting(t *testing.T) {
+	b := newSelectBuilder(t)
+	node := ft2ScanNode("ft2idx", "__store", "__meta")
+	idxdef := &plan.IndexDef{
+		IndexName: "ft2idx",
+		IndexAlgo: catalog.MoIndexFullText2Algo.ToString(),
+	}
+	deep := strings.Repeat("(", fulltext2engine.MaxBooleanNestingDepth+1) + "alpha" +
+		strings.Repeat(")", fulltext2engine.MaxBooleanNestingDepth+1)
+	deepLit := &plan.Expr{
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: deep}}},
+	}
+
+	// Planner candidate-limit eligibility check must fail safely without stack overflow.
+	huge := strings.Repeat("(", 100_000)
+	matchExpr := &plan.Expr{
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Args: []*plan.Expr{
+				{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: huge}}}},
+				{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: int64(tree.FULLTEXT_BOOLEAN)}}}},
+			},
+		}},
+	}
+	require.False(t, fulltext2ConjunctiveCandidateLimitEligible(matchExpr, idxdef))
+
+	// buildFulltext2SearchScan rejects over-deep BOOLEAN literals at plan time.
+	_, err := b.buildFulltext2SearchScan(
+		NewBindContext(b, nil),
+		node,
+		idxdef,
+		ft2plan.ScanOptions{Config: `{"index":"__store"}`, Mode: int64(tree.FULLTEXT_BOOLEAN)},
+		deepLit,
+		nil,
+		ft2SearchBaseColDefs(),
+	)
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
 }

@@ -100,6 +100,43 @@ visible row to establish which values occur under a key. A runtime filter
 from another join may reject a candidate that still matters to both tests.
 The shared scan applies that filter only after the group is complete.
 
+### Projecting a prefix test before a local shuffle
+
+In TPC-H Q14 the only use of the part type above the join is
+`SUM(CASE WHEN p_type LIKE 'PROMO%' THEN ... ELSE ... END)`. The probe
+scan can evaluate the predicate after applying the join's build-key filter.
+The shuffle and join then carry a nullable boolean. The join still emits
+every match, including duplicates. The aggregate keeps the original
+`CASE`, its treatment of NULL and all decimal arithmetic.
+
+[The compiler](../../pkg/sql/compile/local_runtime_filter_domain.go) makes
+this choice after scheduling. A logical filter alone gives no assurance
+that the workers can install it. A direct, single-step SELECT needs one
+local CN, a message board and one valid join-build domain targeting the
+probe scan of a shuffled inner equijoin. A distributed shuffle or a
+prepared plan keeps the string. The compiler copies the scan, join and
+aggregate for this compilation and rechecks the domain. The copies share
+the original analysis counters. A retry starts from the original plan.
+
+[The projection rule](../../pkg/sql/plan/probe_prefix.go) checks that the
+string has a single use at each step, including hidden references. It
+accepts the evaluator's `general_ci` VARCHAR prefix path with a nonempty
+ASCII literal prefix, one trailing `%` and no other wildcard or escape.
+This matters because a row that fails the join can still reach the
+projection. Evaluating the prefix on such a row cannot introduce a
+data-dependent error.
+
+The rule estimates surviving probe rows from the build cardinality and
+probe key distinct count. It moves the test only if that estimate fits
+within the estimated join output. If the runtime filter passes every
+row through, the scan can evaluate more prefixes than expected. The exact
+join still decides which rows contribute to the sum.
+
+In the single-CN SF100 comparison for [#36924](https://github.com/matrixorigin/matrixone/pull/36924),
+Q14 shuffle output fell from 339.41 to 172.58 MiB and mean elapsed time
+from 367.11 to 301.03 ms across four paired starts. Those savings depend
+on placement and filter selectivity.
+
 ## One domain, one physical filter
 
 Each execution generation owns one split-block Bloom filter (`BlockedFilter`)
@@ -119,6 +156,8 @@ Before allocating the filter, reserve its backing memory, coordinator state
 and bounded build and probe scratch within the execution budget and the 64 MiB
 query cap. Underestimating cardinality can reduce effectiveness but must never
 cause false negatives.
+The [bitmap for ordered join keys](#testing-ordered-join-keys-against-a-bitmap)
+is the one allocation outside this cap and has its own limit.
 
 ### Concurrent Bloom filter construction
 
@@ -147,6 +186,35 @@ An incomplete producer calls `Complete(true)` to switch the domain to PASS.
 Producers discard pending hashes on PASS or after close. Repeated completion
 does no work.
 
+### Sizing a small, selective Bloom filter
+
+At ten bits per key, about 1% of absent keys can pass the Bloom filter.
+When the build covers less than 0.5% of the estimated distinct probe
+keys, false positives can outnumber true matches. Each extra candidate
+can cost the reader a row copy and the join another lookup.
+
+[PR #36945](https://github.com/matrixorigin/matrixone/pull/36945) lets
+the last producer retain more active blocks in this case. The build must
+have at most 65,536 rows and no planned bitmap trial. For sizing only,
+`LocalDomain.fitBloom` adds a quarter of the observed row count, rounded
+down, to the argument of `Shrink`. This targets 12.5 bits per key
+when the existing allocation permits it. The profitability check still
+uses the actual build count and the resulting false-positive rate.
+
+Block counts round up to powers of two. The larger target may round to
+the same size, as in TPC-H Q17, where both 20,031 and 25,038 fit in
+32 KiB. When the target crosses a boundary, the filter can retain twice
+as many active blocks, up to 128 KiB. Probes can touch more cache lines.
+The backing array and peak reservation stay unchanged.
+`TestLocalDomainSelectiveFilterFit` covers the thresholds, bitmap trials
+and the original allocation limit.
+
+In the single-CN SF100 comparison, Q19 was the only query with a change
+in active bytes. Its 48,185 build keys used 128 KiB instead of 64 KiB.
+Of 600,037,902 probes, 1,606,166 passed, down from 6,621,171. The exact
+join still checks every candidate. Mean Q19 time across four paired
+starts fell from 257.35 to 228.92 ms.
+
 ### Probing repeated join keys
 
 On the Bloom path, `LocalDomainProbe.Test` calls
@@ -174,6 +242,152 @@ run number in a group cannot exceed the first row's index in the chunk,
 so a 16-byte read from that position fits in the full answer array.
 Subtracting the first run number modulo 256 gives offsets from 0 to 15
 even across a byte boundary. The scalar loop handles any remaining rows.
+
+### Probing four integer keys at a time on ARM64
+
+With Go 1.27 SIMD on ARM64, the blocked Bloom probe checks four keys
+at a time when a call contains at least 40 keys
+([#37104](https://github.com/matrixorigin/matrixone/pull/37104)).
+The count is taken after run compaction or after gathering selected
+rows. For example, a selection of 257 rows sends 256 keys to the first
+call and one to the second. Short calls and the last one to three keys
+of a longer call use the single-key loop.
+
+Each key still selects its own block. Three pairwise unsigned maximum
+instructions reduce the missing bits to one 32-bit word per key in input
+order. A zero word means all required bits were present. Testing for
+zero before narrowing the answers to bytes ensures that a missing bit
+at position 31 still rejects the key.
+
+The gain depends on the workload. With ten workers continuously probing
+one 32 MiB filter, captured Q9 keys took 16.68 ns per row, up from
+11.80 ns. In a separate SF100 comparison with four concurrent Q9
+sessions on ten cores, mean query latency fell from 6,293 to 6,139 ms
+across six paired server starts.
+
+### Sharing an exact bitmap between a scan and its join
+
+In TPC-H Q3, the customer join only asks whether an order belongs to a
+customer in the selected segment. A Bloom hit can be a false positive.
+An exact bitmap answers the question with one bit per key in the build
+range. [PR #37108](https://github.com/matrixorigin/matrixone/pull/37108)
+lets the scan and join share that bitmap and skip the customer hash table.
+
+[The compiler](../../pkg/sql/compile/local_runtime_filter_domain.go)
+requires one local build source and checks
+[every join that consumes its map](../../pkg/sql/colexec/hashjoin/exact_key_set.go).
+Each must compare two integer columns of the same type for equality,
+return only probe columns and have no other join condition. For an
+inner join, `HashOnPK` guarantees at most one match per probe row. A left
+semi join needs only existence but uses the same uniqueness check. Shuffle,
+separate runtime filters and adjacent joins that can share lookup
+iterators keep the ordinary build.
+
+At the end of input, a candidate build finishes copying keys before
+releasing the scan. Under the domain lock,
+[`TryExactKeySet`](../../pkg/sql/colexec/runtimefilter/exact_key_set.go)
+checks the non-NULL count against the domain and measures the key range
+before writing any bitmap bits. It visits batches from both ends so an
+outlier in the last batch can rule out the bitmap early. An empty set, a
+count mismatch or a range that fails `bitmapFits` leaves the ordinary
+build available. Spill, budget refusal and a live scan fallback also
+prevent replacement.
+
+The builder fills the bitmap in the reserved Bloom storage. Only after
+the last write does it mark the bitmap ready. `Complete` then wakes the
+scan workers. A failed fill wakes them with PASS and propagates the
+failure. The domain and join map hold separate references to the same
+immutable bitmap. The scan can stop filtering at any batch, so the join
+tests every incoming key. NULL never matches. Two orders for the same
+matching customer still produce two rows.
+
+`Join Key Bitmap` in verbose EXPLAIN marks a candidate. In
+`EXPLAIN PHYPLAN ANALYZE`, `HashBuildExactKeySet` counts builds that
+skipped the hash table. Across four paired starts on one CN at SF100,
+mean Q3 time fell from 667.52 to 568.39 ms, saving 99.13 ms (14.85%).
+
+### Testing ordered join keys against a bitmap
+
+A Bloom filter spreads neighboring keys over all its blocks, up to 32 MiB,
+even when the scan reads the keys in order. In a bitmap, neighboring keys
+share cache lines. Since
+[#37173](https://github.com/matrixorigin/matrixone/pull/37173)
+(commit `28f813fac7`), one domain per query can build an exact bitmap in
+addition to its complete Bloom filter. Unlike the
+[bitmap shared with the join](#sharing-an-exact-bitmap-between-a-scan-and-its-join),
+it only filters the scan. The hash table is still built and the join still
+checks every match.
+
+**Planning.** After binding the ordinary domains,
+[`planOrderedBitmap`](../../pkg/sql/compile/local_runtime_filter_domain.go)
+picks the domain with the largest estimated gain. A candidate needs all of
+these:
+
+- ARM64, and a direct, unprepared SELECT placed on one CN.
+- An INNER join on one non-negative BIGINT key that leads the sort order of
+  both the probe table and the table supplying the build key. The build side
+  is itself a join, and build and scan each have at least two workers.
+- One target scan with this domain as its only filter. No other bitmap may
+  be planned for the domain.
+- A scan that runs to the end and is expected to keep more than a third of
+  its rows after its own filters.
+- Range-shuffle statistics for the build key. The sampled minimum and
+  maximum, rounded outward, set the bitmap's range.
+
+[`OrderedBitmapCost`](../../pkg/sql/colexec/runtimefilter/local_domain_ordered.go)
+weighs the estimated probe saving against clearing and filling the bitmap.
+It also derives the number of build rows at which the gain is used up.
+
+**Admission.** `PrepareOrderedBitmap` allocates and clears the bitmap before
+any pipeline starts. The charge, including metadata, is at most 80 MiB. That
+covers a range of about 640 million key values. It comes on top of the
+64 MiB cap for ordinary domains, so the worst case is 144 MiB per query.
+
+[`ReserveOptionalMemory`](../../pkg/vm/process/execution_resource_budget.go)
+requires room for the charge plus a margin of 64 MiB and a second charge.
+The query budget must have that much left. The CN budget and the measured
+free memory must also cover the margins of other admitted bitmaps. All
+limits are checked against one memory sample under the budget lock. If a
+configured free-memory measurement is unavailable, the bitmap is refused.
+Only other bitmaps see the margin: ordinary requests can still use it.
+
+**Build and fallback.** Producers add every batch to the Bloom filter and
+set bitmap bits with atomic ORs. The bitmap is discarded if a batch contains
+NULLs or is constant, a key falls outside the range, or the build reaches
+the row limit. Stale statistics can therefore cost the optimization but not
+a match. The last producer publishes the bitmap together with the Bloom
+filter. A refused or discarded bitmap leaves the Bloom filter in use, and
+PASS for the domain also drops the bitmap.
+
+**Probe.** The scan uses the bitmap for a flat, non-NULL batch of at least
+1,024 rows from a sorted block whose first and last keys differ by at most
+eight times the row count. Each key is range checked. All other batches,
+including rows already selected by an earlier predicate, use the Bloom
+filter.
+
+**Results.** TPC-H SF100 on Linux ARM64, warm data, one CN and ten cores,
+four paired starts with ten runs each:
+
+| Query | Before (ms) | After (ms) | Change (ms) | 95% interval (ms) | Change |
+|---|---:|---:|---:|---:|---:|
+| Q3 | 546.2 | 402.0 | -144.2 | -151.9 to -136.5 | -26.4% |
+| Q5 | 502.5 | 423.5 | -79.0 | -95.8 to -62.2 | -15.7% |
+| Q9 | 1,637.1 | 1,536.9 | -100.2 | -113.5 to -86.8 | -6.1% |
+
+Each of the three charged 75.5 MB and spent 11.6 to 14.2 ms clearing the
+bitmap, which the times include. The six control queries did not use it.
+Their changes ranged from -11.9 to +4.0 ms. With admission forced to refuse
+the bitmap, Q3 took 546.4 ms against 552.3 ms before the change.
+
+**Limits.** Block order and density are known only during the scan. If no
+block qualifies, the query pays for clearing and filling without a gain.
+Ordinary work can also use up the margin after admission and still come
+under memory pressure.
+
+`EXPLAIN PHYPLAN ANALYZE` shows `RuntimeDomainOrderedRefused` when admission
+fails. Otherwise it shows `RuntimeDomainOrderedBytes`, `ClearNs`, `FillNs`,
+`WaitNs` or `NoWait`, and `Ready` with the same prefix. `Ready` means that
+the bitmap was published, not that any batch used it.
 
 ### Domain state transitions
 

@@ -24,7 +24,6 @@ import (
 	"time"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -35,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
@@ -319,9 +319,7 @@ func (reader *CKPReader) ReadMeta(
 			)
 			// TODO new reader
 		} else {
-			reader.ckpDataObjectStats, err = readMeta(
-				ctx, reader.location, reader.mp, reader.fs,
-			)
+			reader.ckpDataObjectStats, err = readMeta(ctx, reader.location, reader.fs)
 			reader.ckpDataReader = newObjectReader(
 				ctx,
 				reader.ckpDataObjectStats,
@@ -437,39 +435,30 @@ func readMetaForV12WithTableID(
 	return
 }
 
+// readMetaBatch borrows the range index until release. Keep dictionary-coded
+// stats encoded: flattening a file's stats once per range can exceed 2 GiB.
 func readMetaBatch(
 	ctx context.Context,
 	location objectio.Location,
-	mp *mpool.MPool,
 	fs fileservice.FileService,
-) (metaBatch *batch.Batch, release func(), err error) {
-	bat := batch.NewWithVectors(len(ckputil.MetaAttrs))
-	if _, release, _, err = ioutil.LoadColumnsData(
-		ctx,
-		ckputil.MetaSeqnums,
-		ckputil.MetaTypes,
-		fs,
-		location,
-		bat,
-		mp,
-		0,
-	); err != nil {
-		return
+) (*batch.Batch, func(), error) {
+	vecs, release, err := ioutil.BorrowColumns(ctx, ckputil.MetaSeqnums, ckputil.MetaTypes, fs, location, 0)
+	if err != nil {
+		return nil, nil, err
 	}
-	metaBatch = bat
-	return
+	bat := &batch.Batch{Vecs: vecs}
+	bat.SetRowCount(vecs[0].Length())
+	return bat, release, nil
 }
 
 func readMeta(
 	ctx context.Context,
 	location objectio.Location,
-	mp *mpool.MPool,
 	fs fileservice.FileService,
-) (objects []objectio.ObjectStats, err error) {
-	var metaBatch *batch.Batch
-	var release func()
-	if metaBatch, release, err = readMetaBatch(ctx, location, mp, fs); err != nil {
-		return
+) ([]objectio.ObjectStats, error) {
+	metaBatch, release, err := readMetaBatch(ctx, location, fs)
+	if err != nil {
+		return nil, err
 	}
 	defer release()
 	return ckputil.ScanObjectStats(metaBatch), nil
@@ -526,25 +515,52 @@ func readMetaWithTableID(
 	for end < len(ids) && ids[end] == tableID {
 		end++
 	}
-	var rows bitmap.Bitmap
-	defer rows.Free()
-	if err = rows.InitWithSize(int64(end), mp); err != nil {
-		return
-	}
-	rows.AddRange(uint64(start), uint64(end))
 
-	metaBatch := ckputil.NewMetaBatch(mp)
-	defer metaBatch.Clean(mp)
-	if _, _, err = ioutil.LoadColumnsDataInto(
-		ctx, ckputil.MetaSeqnums, ckputil.MetaTypes, fs, location,
-		metaBatch.Vecs, &rows, nil, mp, 0,
-	); err != nil {
-		return
+	// Read the few rows of the table in place. A copy with a mask of rows would
+	// walk the mask, which has a bit for each table of the checkpoint.
+	metaBatch, releaseMeta, err := readMetaBatch(ctx, location, fs)
+	if err != nil {
+		return nil, nil, err
 	}
-	metaBatch.SetRowCount(end - start)
-	dataRanges = ckputil.ExportToTableRangesByFilter(metaBatch, tableID, ckputil.ObjectType_Data)
-	tombstoneRanges = ckputil.ExportToTableRangesByFilter(metaBatch, tableID, ckputil.ObjectType_Tombstone)
+	defer releaseMeta()
+	for i := start; i < end; i++ {
+		tableRange := ckputil.TableRange{
+			TableID:     tableID,
+			ObjectType:  vector.GetFixedAtNoTypeCheck[int8](metaBatch.Vecs[1], i),
+			Start:       vector.GetFixedAtNoTypeCheck[types.Rowid](metaBatch.Vecs[2], i),
+			End:         vector.GetFixedAtNoTypeCheck[types.Rowid](metaBatch.Vecs[3], i),
+			ObjectStats: objectio.ObjectStats(metaBatch.Vecs[4].GetBytesAt(i)),
+		}
+		switch tableRange.ObjectType {
+		case ckputil.ObjectType_Data:
+			dataRanges = append(dataRanges, tableRange)
+		case ckputil.ObjectType_Tombstone:
+			tombstoneRanges = append(tombstoneRanges, tableRange)
+		}
+	}
 	return
+}
+
+// CacheCheckpointMeta reads the table ranges of a checkpoint into the cache. With
+// millions of tables this takes most of a second, and the first table that is
+// opened after a new checkpoint would wait for it, together with all others.
+//
+// A full cache keeps a value only if it was looked up more often than the one that
+// it replaces, so one read is not enough. The result tells if the ranges are cached.
+func CacheCheckpointMeta(ctx context.Context, location objectio.Location, fs fileservice.FileService) (cached bool, err error) {
+	const maxReads = 16 // the most that the cache counts
+	for range maxReads {
+		var counters perfcounter.CounterSet
+		_, release, err := readMetaBatch(perfcounter.WithCounterSet(ctx, &counters), location, fs)
+		if err != nil {
+			return false, err
+		}
+		release()
+		if memory := &counters.FileService.Cache.Memory; memory.Read.Load() == memory.Hit.Load() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (reader *CKPReader) GetLocations() []objectio.Location {

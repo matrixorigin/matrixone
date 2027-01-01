@@ -48,6 +48,7 @@ import (
 	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -2195,6 +2196,10 @@ func tempTableSQLExecutor(ctx context.Context, service string) (executor.SQLExec
 func dropPhysicalTempTable(
 	ctx context.Context, exec executor.SQLExecutor, opts executor.Options, db, name string,
 ) error {
+	// Physical DROP takes the lineage lifecycle lock. Cleanup runs outside
+	// the user transaction and must release any sequence dependencies even
+	// when the CN defaults to optimistic transactions.
+	opts = opts.WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC)
 	// These are stored catalog names. Preserve their spelling during parsing.
 	lowerCaseTableNames := int64(0)
 	res, err := exec.Exec(ctx, "DROP TABLE IF EXISTS "+sqlquote.QualifiedIdent(db, name),

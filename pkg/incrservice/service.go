@@ -35,8 +35,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
 
+// idleCacheSweeps is the number of sweeps without a use after which a cache goes.
+const idleCacheSweeps = 10
+
 var (
 	lazyDeleteInterval                    = time.Second * 10
+	idleCacheSweepInterval                = time.Minute
 	errCommittedTableCacheBuildSuperseded = moerr.NewInternalErrorNoCtx("committed table cache build superseded")
 )
 
@@ -162,6 +166,9 @@ func NewIncrService(
 	s.mu.createdResets = make(map[privateResetKey]incrTableCache)
 	s.mu.creates = make(map[privateResetKey]*createCallback, 1024)
 	if err := s.stopper.RunTask(s.destroyTables); err != nil {
+		panic(err)
+	}
+	if err := s.stopper.RunTask(s.dropIdleCaches); err != nil {
 		panic(err)
 	}
 	return s
@@ -348,7 +355,7 @@ func (s *service) GetLastAllocateTS(
 		// commit after this transaction snapshot (private ones use that snapshot).
 		// Keep the existing pre-generation probe without scanning from TS zero.
 		if txnOp == nil || txnOp.SnapshotTS().IsEmpty() {
-			return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "AUTO_ID_CACHE=1 requires a transaction snapshot for the allocation probe")
+			return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "demand-only AUTO_INCREMENT requires a transaction snapshot for the allocation probe")
 		}
 		return txnOp.SnapshotTS(), nil
 	}
@@ -399,7 +406,7 @@ func (s *service) CurrentValue(
 func tableColumnDemandOnly(cache incrTableCache, colIndex int) bool {
 	for _, col := range cache.columns() {
 		if col.ColIndex == colIndex {
-			return col.CacheSize == 1
+			return col.demandOnly()
 		}
 	}
 	return false
@@ -999,9 +1006,12 @@ func (s *service) getCommittedTableCacheForEpoch(
 		}
 		c, ok := s.mu.tables[tableID]
 		if ok && (anyEpoch || c.epoch() == autoIncrEpoch) {
-			c.acquire()
-			s.mu.Unlock()
-			return c, nil
+			if _, parked := c.(*parkedTableCache); !parked {
+				c.acquire()
+				s.mu.Unlock()
+				return c, nil
+			}
+			autoIncrEpoch = c.epoch()
 		}
 		if ok && c.epoch() > autoIncrEpoch {
 			s.mu.Unlock()
@@ -1089,7 +1099,13 @@ func (s *service) buildCommittedTableCacheForEpoch(
 		return nil, err
 	}
 	var previous incrTableCache
-	if current, ok := s.mu.tables[tableID]; ok {
+	// The sweep of idle caches leaves out tables with a build, so this is the
+	// parked cache that the caller found.
+	parked, _ := s.mu.tables[tableID].(*parkedTableCache)
+	if parked != nil && parked.epochID != autoIncrEpoch {
+		parked = nil
+	}
+	if current, ok := s.mu.tables[tableID]; ok && parked == nil {
 		if anyEpoch || current.epoch() == autoIncrEpoch {
 			current.acquire()
 			s.finishCommittedTableCacheBuildLocked(tableID, build, nil)
@@ -1106,6 +1122,9 @@ func (s *service) buildCommittedTableCacheForEpoch(
 	}
 	s.mu.Unlock()
 
+	if parked != nil {
+		parked.restore(cols)
+	}
 	replacement, err := newTableCache(
 		ctx,
 		s.sid,
@@ -1153,7 +1172,7 @@ func (s *service) buildCommittedTableCacheForEpoch(
 		_ = replacement.close()
 		return nil, err
 	}
-	if current, ok := s.mu.tables[tableID]; ok {
+	if current, ok := s.mu.tables[tableID]; ok && (parked == nil || current != incrTableCache(parked)) {
 		if anyEpoch || current.epoch() == autoIncrEpoch {
 			current.acquire()
 			s.finishCommittedTableCacheBuildLocked(tableID, build, nil)
@@ -1336,6 +1355,50 @@ func (s *service) destroyTables(ctx context.Context) {
 				cancel()
 			}
 		}
+	}
+}
+
+// dropIdleCaches forgets the caches of tables that nobody inserts into, as there
+// can be millions. The next insert builds the cache again.
+func (s *service) dropIdleCaches(ctx context.Context) {
+	ticker := time.NewTicker(idleCacheSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.sweepIdleCaches()
+		}
+	}
+}
+
+func (s *service) sweepIdleCaches() {
+	s.mu.Lock()
+	var idle []*tableCache
+	for id, cache := range s.mu.tables {
+		c, ok := cache.(*tableCache)
+		if !ok || s.mu.pendingCommits[id] != nil || s.mu.generationBuilds[id] > 0 ||
+			!c.sweepIdle() {
+			continue
+		}
+		parked, ok := c.park()
+		if !ok {
+			continue
+		}
+		if parked != nil {
+			s.mu.tables[id] = parked
+		} else {
+			delete(s.mu.tables, id)
+		}
+		idle = append(idle, c)
+	}
+	s.mu.Unlock()
+	for _, c := range idle {
+		c.retire()
+	}
+	if len(idle) > 0 {
+		s.logger.Info("incrservice.idle.caches.dropped", zap.Int("count", len(idle)))
 	}
 }
 

@@ -504,7 +504,7 @@ func (l *LocalETLFS) deleteSingle(ctx context.Context, filePath string) error {
 	if err != nil {
 		return err
 	}
-	return removeLocalFile(l.toNativeFilePath(path.File))
+	return removeLocalFiles(l.toNativeFilePath(path.File))
 }
 
 var _ ReaderWriterFileService = new(LocalETLFS)

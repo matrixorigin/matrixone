@@ -138,9 +138,17 @@ const maxProbeTermExpansion = 4096
 // The streaming path does NOT use this — see streamJSONProbeDocs, which visits
 // one term at a time and never builds this list.
 func (idx *Index) resolveJSONProbeTerms(p JSONProbePayload) ([]string, error) {
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
+	}
 	seen := make(map[string]struct{}, len(p.Terms))
 	out := make([]string, 0, len(p.Terms))
+	steps := 0
 	add := func(t string) (bool, error) {
+		if steps&63 == 0 && streamCanceled(idx.streamDone) {
+			return false, errStreamStopped
+		}
+		steps++
 		if t == "" {
 			return true, nil
 		}
@@ -162,10 +170,16 @@ func (idx *Index) resolveJSONProbeTerms(p JSONProbePayload) ([]string, error) {
 	}
 	for _, r := range p.Ranges {
 		for _, seg := range idx.segments {
+			if streamCanceled(idx.streamDone) {
+				return nil, errStreamStopped
+			}
 			if err := seg.forEachTermInRange(r[0], r[1], add); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
 	}
 	return out, nil
 }
@@ -186,15 +200,25 @@ func (idx *Index) resolveJSONProbeTerms(p JSONProbePayload) ([]string, error) {
 // over this scan (addJSONFulltextProbes), not to a second bespoke copy of it
 // here. The aggregate already spills and is already tested.
 func (idx *Index) streamJSONProbeDocs(p JSONProbePayload, filter *prefilter, sink *streamSink) error {
+	defer func() {
+		PutColumnBuffer(sink.keys)
+		sink.keys = nil
+	}()
+	if streamCanceled(idx.streamDone) {
+		return errStreamStopped
+	}
 	var docs [BlockSize]int64
 	for si, seg := range idx.segments {
+		if streamCanceled(idx.streamDone) {
+			return errStreamStopped
+		}
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
 
 		// emit walks ONE term's postings a block at a time, and reports whether
 		// the walk should go on — the sink stops on cancellation or a full
 		// downstream, and that is an ordinary end, not an error to unwind with.
 		emit := func(term string) (bool, error) {
-			if sink.stopped {
+			if sink.stopped || streamCanceled(idx.streamDone) {
 				return false, nil
 			}
 			src, ok := seg.lookupSource(term)
@@ -202,6 +226,9 @@ func (idx *Index) streamJSONProbeDocs(p JSONProbePayload, filter *prefilter, sin
 				return true, sink.err
 			}
 			src.eachBlockDocs(docs[:], func(block []int64) bool {
+				if streamCanceled(idx.streamDone) {
+					return false
+				}
 				for _, ord := range block {
 					if !allowed(allow, ord) {
 						continue
@@ -215,7 +242,7 @@ func (idx *Index) streamJSONProbeDocs(p JSONProbePayload, filter *prefilter, sin
 				}
 				return true
 			})
-			if sink.stopped {
+			if sink.stopped || streamCanceled(idx.streamDone) {
 				return false, nil
 			}
 			return true, sink.err
@@ -227,12 +254,23 @@ func (idx *Index) streamJSONProbeDocs(p JSONProbePayload, filter *prefilter, sin
 		if sink.err != nil {
 			return sink.err
 		}
+		if streamCanceled(idx.streamDone) {
+			return errStreamStopped
+		}
 		if sink.stopped {
 			break
 		}
 	}
-	sink.flush()
-	return sink.err
+	if !streamCanceled(idx.streamDone) && !sink.stopped {
+		sink.flush()
+	}
+	if sink.err != nil {
+		return sink.err
+	}
+	if streamCanceled(idx.streamDone) {
+		return errStreamStopped
+	}
+	return nil
 }
 
 // probeWalk visits every term the probe selects in one segment: its exact terms,
@@ -278,6 +316,9 @@ func (idx *Index) buildJSONProbeQuery(pattern []byte) (BoolQuery, error) {
 
 // SearchJSONProbe answers a probe with a top-k search.
 func (idx *Index) SearchJSONProbe(pattern []byte, algo ScoreAlgo, k int, filter *prefilter) ([]Result, error) {
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
+	}
 	if k <= 0 || idx.globalN == 0 {
 		return nil, nil
 	}
@@ -302,6 +343,9 @@ func (idx *Index) SearchJSONProbe(pattern []byte, algo ScoreAlgo, k int, filter 
 // so the probe matches the other stream entry points.
 func (idx *Index) StreamJSONProbe(pattern []byte, _ ScoreAlgo, filter *prefilter, wantInclude bool,
 	emit func(out *vectorindex.SearchOutput) error) error {
+	if streamCanceled(idx.streamDone) {
+		return errStreamStopped
+	}
 	if idx.globalN == 0 {
 		return nil
 	}

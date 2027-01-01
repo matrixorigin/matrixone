@@ -53,6 +53,7 @@ const (
 type tableSubscription struct {
 	state      TableState
 	generation uint64
+	tableID    uint64
 }
 
 var (
@@ -621,6 +622,7 @@ func (ss *Session) RegisterWithGeneration(id TableID, table api.TableID) (bool, 
 	ss.tables[id] = tableSubscription{
 		state:      TableOnSubscription,
 		generation: ss.nextGeneration,
+		tableID:    table.TbId,
 	}
 	return false, ss.nextGeneration
 }
@@ -1035,6 +1037,14 @@ func (ss *Session) Tables() map[TableID]TableState {
 		tables[k] = v.state
 	}
 	return tables
+}
+
+func (ss *Session) addTableIDs(ids map[uint64]struct{}) {
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
+	for _, entry := range ss.tables {
+		ids[entry.tableID] = struct{}{}
+	}
 }
 
 func (ss *Session) TableCount() int {

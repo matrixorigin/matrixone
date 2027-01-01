@@ -187,7 +187,12 @@ type incrTableCache interface {
 	close() error
 }
 
+// offsetPlan computes a nondecreasing durable watermark while the store owns
+// the allocator row lock. Implementations may retry the plan.
+type offsetPlan = func(current, step uint64) (uint64, error)
+
 type valueAllocator interface {
+	allocatePlanned(ctx context.Context, tableID uint64, col string, plan offsetPlan, txnOp client.TxnOperator) error
 	allocate(ctx context.Context, tableID uint64, col string, count int, txnOp client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error)
 	asyncAllocate(ctx context.Context, tableID uint64, col string, count int, txnOp client.TxnOperator, cb func(uint64, uint64, timestamp.Timestamp, error)) error
 	updateMinValue(ctx context.Context, tableID uint64, col string, minValue uint64, txnOp client.TxnOperator) error
@@ -208,6 +213,9 @@ type IncrValueStore interface {
 	// step in uint64 arithmetic). A successful result with both bounds equal
 	// to MaxUint64 means the store was already exhausted.
 	Allocate(ctx context.Context, tableID uint64, col string, count int, txnOp client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error)
+	// AllocatePlanned advances the allocator atomically after computing its next
+	// watermark from the locked current offset, without a speculative suffix.
+	AllocatePlanned(ctx context.Context, tableID uint64, col string, plan offsetPlan, txnOp client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error)
 	// UpdateMinValue update auto column min value to specified value.
 	UpdateMinValue(ctx context.Context, tableID uint64, col string, minValue uint64, txnOp client.TxnOperator) error
 	// SetOffset updates the offset of an auto-increment column, only raising it when the new
@@ -235,6 +243,12 @@ type AutoColumn struct {
 	// isInternal is authoritative hidden fake-PK ownership from the table
 	// definition, not inferred from a name supplied by a SQL-visible column.
 	isInternal bool
+	// narrow identifies user-visible TINYINT/SMALLINT allocator columns.
+	// Their default reservation is demand-only, not a 10000-ID block.
+	narrow bool
+	// reserved has the values that an earlier cache of the column reserved and did
+	// not use, or is nil.
+	reserved *ranges
 }
 
 // ValidateAutoColumnOffset rejects allocator offsets that cannot be represented
@@ -295,6 +309,23 @@ func GetInternalAutoColumnFromDef(def *plan.TableDef) []AutoColumn {
 	return getAutoColumnsFromDef(def, func(col *plan.ColDef) bool { return col.Hidden })
 }
 
+func (c AutoColumn) demandOnly() bool {
+	return c.CacheSize == 1 || c.defaultNarrowDemand()
+}
+
+func (c AutoColumn) defaultNarrowDemand() bool {
+	return c.CacheSize == 0 && c.narrow && !c.isInternal
+}
+
+func narrowAutoColumn(oid types.T) bool {
+	switch oid {
+	case types.T_int8, types.T_uint8, types.T_int16, types.T_uint16:
+		return true
+	default:
+		return false
+	}
+}
+
 func getAutoColumnsFromDef(def *plan.TableDef, include func(*plan.ColDef) bool) []AutoColumn {
 	var cols []AutoColumn
 	for i, col := range def.Cols {
@@ -307,6 +338,7 @@ func getAutoColumnsFromDef(def *plan.TableDef, include func(*plan.ColDef) bool) 
 				ColIndex:   i,
 				CacheSize:  def.AutoIdCache,
 				isInternal: col.Hidden && col.Name == catalog.FakePrimaryKeyColName,
+				narrow:     !col.Hidden && narrowAutoColumn(types.T(col.Typ.Id)),
 			})
 		}
 	}

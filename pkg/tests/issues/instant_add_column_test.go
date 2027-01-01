@@ -485,7 +485,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		exec(cn1, "create table instant_add_pr2.fakepk_t (a int)")
 		exec(cn1, "insert into instant_add_pr2.fakepk_t values (10)")
 		fkID, _ := readTable("fakepk_t")
-		require.NoError(t, pauseInstantAdd(t, ctx, cn2, "fakepk_t",
+		require.NoError(t, pauseInstantAdd(t, ctx, cluster, cn2, "fakepk_t",
 			"alter table instant_add_pr2.fakepk_t add column b int, algorithm=instant", func() {
 				exec(cn1, "insert into instant_add_pr2.fakepk_t values (20)")
 			}))
@@ -511,18 +511,33 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			defer restoreOpt()
 			optConn := open(1)
 
+			// CN2 needs the CREATE before BEGIN and the final ALTER or RENAME
+			// before advancing the same transaction's RC snapshot.
+			beginWrite := func(stmt string) {
+				t.Helper()
+				waitForAuthCatalogReplay(t, ctx, cluster)
+				exec(optConn, "begin")
+				exec(optConn, stmt)
+			}
+			requireStaleWriteRejected := func(table string) {
+				t.Helper()
+				waitForAuthCatalogReplay(t, ctx, cluster)
+				query := "select count(*) from instant_add_pr2." + table
+				_, err := optConn.ExecContext(ctx, query)
+				require.ErrorContains(t, err, "txn need retry in rc mode, def changed")
+				_, err = optConn.ExecContext(ctx, "commit")
+				require.ErrorContains(t, err, "txn need retry in rc mode, def changed")
+				_, _ = optConn.ExecContext(ctx, "rollback")
+				var rows int
+				require.NoError(t, cn1.QueryRowContext(ctx, query).Scan(&rows))
+				require.Zero(t, rows, "stale write to %s must not be committed", table)
+			}
+
 			// 1) In-memory uncommitted Fake-PK INSERT across Instant ADD.
 			exec(cn1, "create table instant_add_pr2.opt_rc_mem (a int, payload varchar(64))")
-			exec(optConn, "begin")
-			exec(optConn, "insert into instant_add_pr2.opt_rc_mem values (1, 'stale_mem')")
+			beginWrite("insert into instant_add_pr2.opt_rc_mem values (1, 'stale_mem')")
 			exec(cn1, "alter table instant_add_pr2.opt_rc_mem add column extra int, algorithm=instant")
-			_, advErr := optConn.ExecContext(ctx, "select count(*) from instant_add_pr2.opt_rc_mem")
-			require.ErrorContains(t, advErr, "txn need retry in rc mode, def changed")
-			_, commitErr := optConn.ExecContext(ctx, "commit")
-			require.ErrorContains(t, commitErr, "txn need retry in rc mode, def changed")
-			_, _ = optConn.ExecContext(ctx, "rollback")
-			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*) from instant_add_pr2.opt_rc_mem").Scan(&total))
-			require.Zero(t, total, "stale uncommitted row must not be committed")
+			requireStaleWriteRejected("opt_rc_mem")
 			exec(cn1, "insert into instant_add_pr2.opt_rc_mem values (2, 'fresh_mem', 42)")
 			var memExtra int
 			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*), count(extra) from instant_add_pr2.opt_rc_mem").Scan(&total, &memExtra))
@@ -536,17 +551,10 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			for key := 1; key <= 600; key++ {
 				fmt.Fprintf(&spillCSV, "%d,%s\\n", key, spillPad)
 			}
-			exec(optConn, "begin")
-			exec(optConn, "load data inline format='csv', data='"+spillCSV.String()+
+			beginWrite("load data inline format='csv', data='" + spillCSV.String() +
 				"' into table instant_add_pr2.opt_rc_s3 fields terminated by ',' (a,payload)")
 			exec(cn1, "alter table instant_add_pr2.opt_rc_s3 add column extra int, algorithm=instant")
-			_, advErr = optConn.ExecContext(ctx, "select count(*) from instant_add_pr2.opt_rc_s3")
-			require.ErrorContains(t, advErr, "txn need retry in rc mode, def changed")
-			_, commitErr = optConn.ExecContext(ctx, "commit")
-			require.ErrorContains(t, commitErr, "txn need retry in rc mode, def changed")
-			_, _ = optConn.ExecContext(ctx, "rollback")
-			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*) from instant_add_pr2.opt_rc_s3").Scan(&total))
-			require.Zero(t, total, "stale uncommitted S3 object must not be committed")
+			requireStaleWriteRejected("opt_rc_s3")
 			exec(cn1, "insert into instant_add_pr2.opt_rc_s3 values (999, 'fresh_s3', 88)")
 			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*), count(extra) from instant_add_pr2.opt_rc_s3").Scan(&total, &memExtra))
 			require.Equal(t, 1, total)
@@ -555,17 +563,10 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			// 3) Uncommitted INSERT across Instant ADD + RENAME TABLE -> failed
 			// advance -> statement rollback -> direct COMMIT (live M01 check).
 			exec(cn1, "create table instant_add_pr2.opt_rc_ren (a int primary key, payload varchar(64))")
-			exec(optConn, "begin")
-			exec(optConn, "insert into instant_add_pr2.opt_rc_ren values (1, 'stale_ren')")
+			beginWrite("insert into instant_add_pr2.opt_rc_ren values (1, 'stale_ren')")
 			exec(cn1, "alter table instant_add_pr2.opt_rc_ren add column extra int, algorithm=instant")
 			exec(cn1, "rename table instant_add_pr2.opt_rc_ren to instant_add_pr2.opt_rc_ren_after")
-			_, advErr = optConn.ExecContext(ctx, "select count(*) from instant_add_pr2.opt_rc_ren_after")
-			require.ErrorContains(t, advErr, "txn need retry in rc mode, def changed")
-			_, commitErr = optConn.ExecContext(ctx, "commit")
-			require.ErrorContains(t, commitErr, "txn need retry in rc mode, def changed")
-			_, _ = optConn.ExecContext(ctx, "rollback")
-			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*) from instant_add_pr2.opt_rc_ren_after").Scan(&total))
-			require.Zero(t, total, "stale uncommitted row across rename must not be committed")
+			requireStaleWriteRejected("opt_rc_ren_after")
 			exec(cn1, "insert into instant_add_pr2.opt_rc_ren_after values (2, 'fresh_ren', 77)")
 			require.NoError(t, cn1.QueryRowContext(ctx, "select count(*), count(extra) from instant_add_pr2.opt_rc_ren_after").Scan(&total, &memExtra))
 			require.Equal(t, 1, total)
@@ -584,7 +585,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			exec(cn1, "create table instant_add_pr2."+tc.name+" (a int primary key)")
 			exec(cn1, "insert into instant_add_pr2."+tc.name+" values (10)")
 			originalID, _ := readTable(tc.name)
-			err := pauseInstantAdd(t, ctx, cn2, tc.name, "alter table instant_add_pr2."+tc.name+" add column b int"+tc.suffix, func() {
+			err := pauseInstantAdd(t, ctx, cluster, cn2, tc.name, "alter table instant_add_pr2."+tc.name+" add column b int"+tc.suffix, func() {
 				exec(cn1, "set global enable_instant_add_column=0")
 			})
 			currentID, extra := readTable(tc.name)
@@ -602,7 +603,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		exec(cn1, "set global enable_instant_add_column=1")
 		exec(cn1, "create table instant_add_pr2.writes (a int primary key, payload varchar(2048))")
 		exec(cn1, "insert into instant_add_pr2.writes values (1,'remove')")
-		require.NoError(t, pauseInstantAdd(t, ctx, cn2, "writes",
+		require.NoError(t, pauseInstantAdd(t, ctx, cluster, cn2, "writes",
 			"alter table instant_add_pr2.writes add b int, algorithm=instant", func() {
 				exec(cn1, "insert into instant_add_pr2.writes values (2,'small')")
 				exec(cn1, "update instant_add_pr2.writes set payload='updated' where a=2")
@@ -616,7 +617,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		for key := 100; key < 100+importedRows; key++ {
 			fmt.Fprintf(&data, "%d,%s\\n", key, payload)
 		}
-		require.NoError(t, pauseInstantAdd(t, ctx, cn2, "writes",
+		require.NoError(t, pauseInstantAdd(t, ctx, cluster, cn2, "writes",
 			"alter table instant_add_pr2.writes add c int, algorithm=instant", func() {
 				result, err := cn1.ExecContext(ctx, "load data inline format='csv', data='"+data.String()+
 					"' into table instant_add_pr2.writes fields terminated by ',' (a,payload)")
@@ -666,7 +667,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		// Publication & published-view & implicit COPY fallback under concurrent publication.
 		exec(cn1, "create account instant_add_subscriber admin_name 'admin' identified by '111'")
 		exec(cn1, "create publication instant_add_pub database instant_add_pr2 table explicit_add account instant_add_subscriber")
-		err = pauseInstantAdd(t, ctx, cn2, "implicit_add", "alter table instant_add_pr2.implicit_add add column c int, algorithm=instant", func() {
+		err = pauseInstantAdd(t, ctx, cluster, cn2, "implicit_add", "alter table instant_add_pr2.implicit_add add column c int, algorithm=instant", func() {
 			exec(cn1, "alter publication instant_add_pub table explicit_add,implicit_add")
 		})
 		require.ErrorContains(t, err, "ALGORITHM=INSTANT is not supported")
@@ -680,7 +681,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		exec(cn1, "create table instant_add_pr2.pub_fallback (a int primary key)")
 		exec(cn1, "insert into instant_add_pr2.pub_fallback values (5)")
 		pubFbID, _ := readTable("pub_fallback")
-		require.NoError(t, pauseInstantAdd(t, ctx, cn2, "pub_fallback", "alter table instant_add_pr2.pub_fallback add column b int", func() {
+		require.NoError(t, pauseInstantAdd(t, ctx, cluster, cn2, "pub_fallback", "alter table instant_add_pr2.pub_fallback add column b int", func() {
 			exec(cn1, "alter publication instant_add_pub table explicit_add,implicit_add,pub_fallback")
 		}))
 		pubFbAfterID, pubFbExtra := readTable("pub_fallback")
@@ -695,6 +696,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		exec(cn1, "create view pub_v as select a from private_base")
 		exec(cn1, "use instant_add_pr2")
 		exec(cn1, "create publication instant_add_view_pub database instant_add_view_db table pub_v account instant_add_subscriber")
+		waitForAuthCatalogReplay(t, ctx, cluster)
 		_, err = cn2.ExecContext(ctx, "alter table instant_add_view_db.private_base add column b int, algorithm=instant")
 		require.ErrorContains(t, err, "ALGORITHM=INSTANT is not supported")
 
@@ -732,7 +734,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 			return fmt.Sprintf("create cdc %s '%s' 'matrixone' '%s' 'instant_add_pr2.%s:instant_add_pr2.cdc_sink' {'Level'='table','NoFull'='true'}",
 				task, uri, uri, source)
 		}
-		err = pauseInstantAdd(t, ctx, cn2, "cdc_source", "alter table instant_add_pr2.cdc_source add column b int, algorithm=instant", func() {
+		err = pauseInstantAdd(t, ctx, cluster, cn2, "cdc_source", "alter table instant_add_pr2.cdc_source add column b int, algorithm=instant", func() {
 			_, taskErr := cn1.ExecContext(ctx, createTask("instant_add_cdc", "cdc_source"))
 			require.NoError(t, taskErr, "start fixture CDC task")
 		})
@@ -745,7 +747,7 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		require.ErrorContains(t, err, "CDC does not support schema-evolved source table")
 		exec(cn1, "create table instant_add_pr2.cdc_wait_source (a int primary key)")
 		waitingCDC := make(chan error, 1)
-		require.NoError(t, pauseInstantAddAt(t, ctx, cn2, "instant-add-after-admission-lock:cdc_wait_source",
+		require.NoError(t, pauseInstantAddAt(t, ctx, cluster, cn2, "instant-add-after-admission-lock:cdc_wait_source",
 			"alter table instant_add_pr2.cdc_wait_source add b int, algorithm=instant", func() {
 				go func() {
 					_, err := cn1.ExecContext(ctx, createTask("instant_add_waiting_cdc", "cdc_wait_source"))
@@ -816,13 +818,16 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 	})
 }
 
-func pauseInstantAdd(t *testing.T, ctx context.Context, conn *sql.Conn, name, stmt string, whilePaused func()) error {
+func pauseInstantAdd(t *testing.T, ctx context.Context, cluster embed.Cluster, conn *sql.Conn, name, stmt string, whilePaused func()) error {
 	t.Helper()
-	return pauseInstantAddAt(t, ctx, conn, "instant-add-after-plan:"+name, stmt, whilePaused)
+	return pauseInstantAddAt(t, ctx, cluster, conn, "instant-add-after-plan:"+name, stmt, whilePaused)
 }
 
-func pauseInstantAddAt(t *testing.T, ctx context.Context, conn *sql.Conn, point, stmt string, whilePaused func()) error {
+func pauseInstantAddAt(t *testing.T, ctx context.Context, cluster embed.Cluster, conn *sql.Conn, point, stmt string, whilePaused func()) error {
 	t.Helper()
+	// The ADD runs on a different CN from setup and verification. Order
+	// those handoffs without serializing the work inside the pause.
+	waitForAuthCatalogReplay(t, ctx, cluster)
 	if fault.Enable() {
 		defer fault.Disable()
 	}
@@ -836,15 +841,28 @@ func pauseInstantAddAt(t *testing.T, ctx context.Context, conn *sql.Conn, point,
 		_, err := conn.ExecContext(ctx, stmt)
 		done <- err
 	}()
-	require.Eventually(t, func() bool {
-		n, _, ok := fault.TriggerFault(waiters)
-		return ok && n == 1
-	}, 15*time.Second, 10*time.Millisecond, "ADD did not reach its INSTANT test barrier")
+	barrierCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if n, _, ok := fault.TriggerFault(waiters); ok && n == 1 {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("ADD returned before reaching %s: %v", point, err)
+		case <-barrierCtx.Done():
+			t.Fatalf("waiting for ADD at %s: %v", point, barrierCtx.Err())
+		case <-tick.C:
+		}
+	}
 	whilePaused()
 	_, err := fault.RemoveFaultPoint(ctx, point)
 	require.NoError(t, err)
 	select {
 	case err := <-done:
+		waitForAuthCatalogReplay(t, ctx, cluster)
 		return err
 	case <-ctx.Done():
 		t.Fatal("ADD failed to terminate")
@@ -895,6 +913,7 @@ func TestInstantAddRespectsTenantGlobalValue(t *testing.T) {
 			t.Cleanup(func() { _ = conn.Close() })
 			return conn
 		}
+		waitForAuthCatalogReplay(t, ctx, cluster)
 		first, second := open(cn1.GetServiceConfig().CN.Frontend.Port), open(cn2.GetServiceConfig().CN.Frontend.Port)
 		_, err = second.ExecContext(ctx, "set global enable_instant_add_column=1")
 		require.NoError(t, err)
@@ -908,7 +927,7 @@ func TestInstantAddRespectsTenantGlobalValue(t *testing.T) {
 		var enabled int
 		require.NoError(t, second.QueryRowContext(ctx, "select @@global.enable_instant_add_column").Scan(&enabled))
 		require.Equal(t, 1, enabled)
-		err = pauseInstantAdd(t, ctx, second, "t", "alter table gate_tenant.t add b int, algorithm=instant", func() {
+		err = pauseInstantAdd(t, ctx, cluster, second, "t", "alter table gate_tenant.t add b int, algorithm=instant", func() {
 			_, err := first.ExecContext(ctx, "set global enable_instant_add_column=0")
 			require.NoError(t, err)
 		})
@@ -922,5 +941,454 @@ func TestInstantAddRespectsTenantGlobalValue(t *testing.T) {
 		require.NoError(t, err)
 		_, err = first.ExecContext(ctx, "alter table gate_tenant.t add b int, algorithm=instant")
 		require.ErrorContains(t, err, "covered by CDC or a publication")
+	})
+}
+
+func TestInstantAddHiddenColumnOrderWritesAndLoad(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+		defer cancel()
+		cn1, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		const dbName = "instant_add_hidden_order_test"
+		_, _ = conn.ExecContext(ctx, "drop database if exists "+dbName)
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			if _, cleanupErr := conn.ExecContext(cleanup, "drop database if exists "+dbName); cleanupErr != nil {
+				t.Errorf("cleanup drop database failed: %v", cleanupErr)
+			}
+			if _, cleanupErr := conn.ExecContext(cleanup, "set global enable_instant_add_column = 0"); cleanupErr != nil {
+				t.Errorf("cleanup switch reset failed: %v", cleanupErr)
+			}
+		}()
+
+		for _, stmt := range []string{
+			"set session transaction_isolation = 'READ-COMMITTED'",
+			"set global enable_instant_add_column = 1",
+			"create database " + dbName,
+			"use " + dbName,
+		} {
+			_, err = conn.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+
+		// P0-1: composite PK table with Instant ADD COLUMN places the new visible
+		// column after hidden __mo_cpkey_col. NULL writes to the new column must
+		// succeed across INSERT, INSERT..SELECT, REPLACE, ODKU, LOAD DATA, CLONE,
+		// and DATA BRANCH MERGE, while NOT NULL key violations are still rejected.
+		t.Run("P0_1_composite_pk_instant_add_writes", func(t *testing.T) {
+			for _, stmt := range []string{
+				"create table cpk_t (a int not null, b int not null, primary key (a, b))",
+				"insert into cpk_t values (1, 1)",
+				"alter table cpk_t add column c int, algorithm=instant",
+				"alter table cpk_t add column d varchar(16), algorithm=instant",
+				"insert into cpk_t (a, b) values (2, 2)",
+				"insert into cpk_t values (3, 3, null, 'hi')",
+				"create table cpk_src (a int, b int)",
+				"insert into cpk_src values (4, 4)",
+				"insert into cpk_t (a, b) select a, b from cpk_src",
+				"replace into cpk_t (a, b, c) values (1, 1, null)",
+				"insert into cpk_t (a, b, c) values (2, 2, null) on duplicate key update d = 'odku'",
+				"update cpk_t set c = 99 where a = 3",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+
+			// Verify intermediate INSERT..SELECT row (4,4) and UPDATE value (3,3,99)
+			// before mutating/deleting them so no-op bugs cannot hide.
+			var c3 sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select c from cpk_t where a = 3 and b = 3").Scan(&c3))
+			require.True(t, c3.Valid && c3.Int64 == 99, "expected updated c=99 for (3,3)")
+			var cnt4 int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from cpk_t where a = 4 and b = 4 and c is null and d is null").Scan(&cnt4))
+			require.Equal(t, 1, cnt4, "expected INSERT..SELECT row (4,4,NULL,NULL)")
+
+			for _, stmt := range []string{
+				"update cpk_t set c = null where a = 3",
+				"delete from cpk_t where a = 4",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+
+			// NOT NULL primary key column must still reject NULL with MySQL 1048.
+			_, err := conn.ExecContext(ctx, "insert into cpk_t values (null, 5, 1, 'x')")
+			require.ErrorContains(t, err, "1048")
+			require.ErrorContains(t, err, "Column 'a' cannot be null")
+
+			// CLONE preserves evolved layout and must also accept NULL writes.
+			for _, stmt := range []string{
+				"create table cpk_clone clone cpk_t",
+				"insert into cpk_clone (a, b) values (6, 6)",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			var cloneCnt int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from cpk_clone where a = 6 and b = 6 and c is null and d is null").Scan(&cloneCnt))
+			require.Equal(t, 1, cloneCnt)
+
+			// Mixed-case composite PK columns exercise OriginName matching in
+			// BatchDataNotNullCheck when hidden __mo_cpkey_col sits before C.
+			for _, stmt := range []string{
+				"create table cpk_mixed (A int not null, B int not null, primary key (A, B))",
+				"alter table cpk_mixed add column C int, algorithm=instant",
+				"insert into cpk_mixed (A, B) values (1, 1)",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			var mA, mB int
+			var mC sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select A, B, C from cpk_mixed where A = 1 and B = 1").Scan(&mA, &mB, &mC))
+			require.Equal(t, 1, mA)
+			require.Equal(t, 1, mB)
+			require.False(t, mC.Valid)
+
+			// DATA BRANCH MERGE on composite PK evolved table.
+			for _, stmt := range []string{
+				"data branch create table cpk_br from cpk_t",
+				"insert into cpk_br (a, b) values (7, 7)",
+				"data branch merge cpk_br into cpk_t",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+
+			rows, err := conn.QueryContext(ctx, "select a, b, c, d from cpk_t order by a, b")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got []string
+			for rows.Next() {
+				var a, b int
+				var c sql.NullInt64
+				var d sql.NullString
+				require.NoError(t, rows.Scan(&a, &b, &c, &d))
+				cStr := "NULL"
+				if c.Valid {
+					cStr = fmt.Sprintf("%d", c.Int64)
+				}
+				dStr := "NULL"
+				if d.Valid {
+					dStr = d.String
+				}
+				got = append(got, fmt.Sprintf("%d,%d,%s,%s", a, b, cStr, dStr))
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []string{
+				"1,1,NULL,NULL",
+				"2,2,NULL,odku",
+				"3,3,NULL,hi",
+				"7,7,NULL,NULL",
+			}, got)
+		})
+
+		// P0-2: LOAD DATA without a column list on evolved tables whose hidden
+		// key/cluster column precedes newly added visible columns (fake PK,
+		// composite PK, composite CLUSTER BY), across 1 and 2 added columns and
+		// both CSV and JSONLINE formats.
+		t.Run("P0_2_load_data_without_column_list", func(t *testing.T) {
+			// Fake-PK (no explicit PK) table with 1 and 2 instant-added columns.
+			for _, stmt := range []string{
+				"create table load_fake (a int)",
+				"alter table load_fake add column b int, algorithm=instant",
+				`load data inline format='csv', data='1,10\n2,\\N\n' into table load_fake fields terminated by ','`,
+				"alter table load_fake add column c varchar(16), algorithm=instant",
+				`load data inline format='csv', data='3,30,three\n4,\\N,\\N\n' into table load_fake fields terminated by ','`,
+				`load data inline format='jsonline', data='{"a":5,"b":50,"c":"five"}\n', jsontype='object' into table load_fake`,
+				`load data inline format='csv', data='6,60\n' into table load_fake fields terminated by ',' (a, b)`,
+				`load data inline format='csv', data='7,0,seven\n' into table load_fake fields terminated by ',' set b = nullif(b, 0)`,
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+
+			rows, err := conn.QueryContext(ctx, "select a, b, c from load_fake order by a")
+			require.NoError(t, err)
+			defer rows.Close()
+			var gotFake []string
+			for rows.Next() {
+				var a int
+				var b sql.NullInt64
+				var c sql.NullString
+				require.NoError(t, rows.Scan(&a, &b, &c))
+				bStr, cStr := "NULL", "NULL"
+				if b.Valid {
+					bStr = fmt.Sprintf("%d", b.Int64)
+				}
+				if c.Valid {
+					cStr = c.String
+				}
+				gotFake = append(gotFake, fmt.Sprintf("%d,%s,%s", a, bStr, cStr))
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []string{
+				"1,10,NULL",
+				"2,NULL,NULL",
+				"3,30,three",
+				"4,NULL,NULL",
+				"5,50,five",
+				"6,60,NULL",
+				"7,NULL,seven",
+			}, gotFake)
+
+			// Composite PK table with 2 instant-added columns.
+			for _, stmt := range []string{
+				"create table load_cpk (a int, b int, primary key (a, b))",
+				"alter table load_cpk add column c int, algorithm=instant",
+				"alter table load_cpk add column d varchar(16), algorithm=instant",
+				`load data inline format='csv', data='1,2,3,ok\n4,5,\\N,\\N\n' into table load_cpk fields terminated by ','`,
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			rows2, err := conn.QueryContext(ctx, "select a, b, c, d from load_cpk order by a, b")
+			require.NoError(t, err)
+			defer rows2.Close()
+			var gotCPK []string
+			for rows2.Next() {
+				var a, b int
+				var c sql.NullInt64
+				var d sql.NullString
+				require.NoError(t, rows2.Scan(&a, &b, &c, &d))
+				cStr, dStr := "NULL", "NULL"
+				if c.Valid {
+					cStr = fmt.Sprintf("%d", c.Int64)
+				}
+				if d.Valid {
+					dStr = d.String
+				}
+				gotCPK = append(gotCPK, fmt.Sprintf("%d,%d,%s,%s", a, b, cStr, dStr))
+			}
+			require.NoError(t, rows2.Err())
+			require.Equal(t, []string{"1,2,3,ok", "4,5,NULL,NULL"}, gotCPK)
+
+			// Composite CLUSTER BY table with 2 instant-added columns.
+			for _, stmt := range []string{
+				"create table load_cb (a int, b int) cluster by (a, b)",
+				"alter table load_cb add column c int, algorithm=instant",
+				"alter table load_cb add column d varchar(16), algorithm=instant",
+				`load data inline format='csv', data='10,20,30,cb\n40,50,\\N,\\N\n' into table load_cb fields terminated by ','`,
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			rows3, err := conn.QueryContext(ctx, "select a, b, c, d from load_cb order by a, b")
+			require.NoError(t, err)
+			defer rows3.Close()
+			var gotCB []string
+			for rows3.Next() {
+				var a, b int
+				var c sql.NullInt64
+				var d sql.NullString
+				require.NoError(t, rows3.Scan(&a, &b, &c, &d))
+				cStr, dStr := "NULL", "NULL"
+				if c.Valid {
+					cStr = fmt.Sprintf("%d", c.Int64)
+				}
+				if d.Valid {
+					dStr = d.String
+				}
+				gotCB = append(gotCB, fmt.Sprintf("%d,%d,%s,%s", a, b, cStr, dStr))
+			}
+			require.NoError(t, rows3.Err())
+			require.Equal(t, []string{"10,20,30,cb", "40,50,NULL,NULL"}, gotCB)
+		})
+	})
+}
+
+func TestInstantAddForeignKeyAndLegacyDMLOrder(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+		defer cancel()
+		cn1, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", issue27487DSN(cn1.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		const dbName = "instant_add_fk_legacy_dml_test"
+		_, _ = conn.ExecContext(ctx, "drop database if exists "+dbName)
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			if _, cleanupErr := conn.ExecContext(cleanup, "drop database if exists "+dbName); cleanupErr != nil {
+				t.Errorf("cleanup drop database failed: %v", cleanupErr)
+			}
+			if _, cleanupErr := conn.ExecContext(cleanup, "set global enable_instant_add_column = 0"); cleanupErr != nil {
+				t.Errorf("cleanup switch reset failed: %v", cleanupErr)
+			}
+		}()
+
+		for _, stmt := range []string{
+			"set session transaction_isolation = 'READ-COMMITTED'",
+			"set global enable_instant_add_column = 1",
+			"create database " + dbName,
+			"use " + dbName,
+		} {
+			_, err = conn.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+
+		t.Run("H1_evolved_child_add_fk_cpk", func(t *testing.T) {
+			for _, stmt := range []string{
+				"create table p_cpk (id int primary key)",
+				"create table c_cpk (a int, b int, pid int, primary key (a, b))",
+				"insert into p_cpk values (1), (2)",
+				"insert into c_cpk values (1, 1, 1)",
+				"alter table c_cpk add column n int, algorithm=instant",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+
+			var beforeID uint64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select rel_id from mo_catalog.mo_tables where reldatabase = ? and relname = 'c_cpk'", dbName).Scan(&beforeID))
+
+			// Explicit ALGORITHM=INPLACE must be rejected on an evolved table.
+			_, err := conn.ExecContext(ctx,
+				"alter table c_cpk add constraint fk_c_cpk foreign key (pid) references p_cpk(id) on delete set null, algorithm=inplace")
+			require.Error(t, err, "explicit INPLACE ADD FOREIGN KEY must fail on evolved table")
+
+			// Default ADD FOREIGN KEY must rebuild via COPY (new rel_id, canonical layout).
+			_, err = conn.ExecContext(ctx,
+				"alter table c_cpk add constraint fk_c_cpk foreign key (pid) references p_cpk(id) on delete set null")
+			require.NoError(t, err)
+
+			var afterID uint64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select rel_id from mo_catalog.mo_tables where reldatabase = ? and relname = 'c_cpk'", dbName).Scan(&afterID))
+			require.NotEqual(t, beforeID, afterID, "ADD FOREIGN KEY on evolved table must rebuild via COPY")
+
+			for _, stmt := range []string{
+				"insert into c_cpk values (2, 2, 2, 10)",
+				"delete from p_cpk where id = 2",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+
+			var pid sql.NullInt64
+			var n sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select pid, n from c_cpk where a = 2 and b = 2").Scan(&pid, &n))
+			require.False(t, pid.Valid, "expected ON DELETE SET NULL to set pid=NULL")
+			require.True(t, n.Valid && n.Int64 == 10, "expected n=10 preserved")
+
+			// Once c_cpk has an FK, subsequent instant ADD COLUMN must be rejected.
+			_, err = conn.ExecContext(ctx, "alter table c_cpk add column x int, algorithm=instant")
+			require.Error(t, err)
+			require.ErrorContains(t, err, "foreign keys")
+
+			// Non-evolved table must still allow INPLACE ADD FOREIGN KEY without changing rel_id.
+			for _, stmt := range []string{
+				"create table c_plain (a int, b int, pid int, primary key (a, b))",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			var plainBefore, plainAfter uint64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select rel_id from mo_catalog.mo_tables where reldatabase = ? and relname = 'c_plain'", dbName).Scan(&plainBefore))
+			_, err = conn.ExecContext(ctx,
+				"alter table c_plain add constraint fk_c_plain foreign key (pid) references p_cpk(id) on delete set null, algorithm=inplace")
+			require.NoError(t, err)
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select rel_id from mo_catalog.mo_tables where reldatabase = ? and relname = 'c_plain'", dbName).Scan(&plainAfter))
+			require.Equal(t, plainBefore, plainAfter, "ordinary table ADD FOREIGN KEY must remain INPLACE")
+		})
+
+		t.Run("H1_evolved_child_add_fk_cluster_by", func(t *testing.T) {
+			for _, stmt := range []string{
+				"create table p_cb (id int primary key)",
+				"create table c_cb (a int, b int, pid int) cluster by (a, b)",
+				"create table c_cb_plain (a int, b int, pid int, foreign key (pid) references p_cb(id) on delete set null) cluster by (a, b)",
+				"insert into p_cb values (1), (2)",
+				"alter table c_cb add column n int, algorithm=instant",
+				"alter table c_cb add constraint fk_c_cb foreign key (pid) references p_cb(id) on delete set null",
+				"insert into c_cb values (1, 1, 1, 42)",
+				"insert into c_cb_plain values (2, 2, 2)",
+				"delete from p_cb where id in (1, 2)",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			var pid, n sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select pid, n from c_cb where a = 1 and b = 1").Scan(&pid, &n))
+			require.False(t, pid.Valid)
+			require.True(t, n.Valid && n.Int64 == 42)
+			var plainPid sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select pid from c_cb_plain where a = 2 and b = 2").Scan(&plainPid))
+			require.False(t, plainPid.Valid)
+		})
+
+		t.Run("H1_evolved_parent_referenced_by_child", func(t *testing.T) {
+			for _, stmt := range []string{
+				"create table p_evol (a int, b int, primary key (a, b))",
+				"insert into p_evol values (1, 1), (2, 2)",
+				"alter table p_evol add column n int, algorithm=instant",
+				"create table c_ref (id int primary key, pa int, pb int, foreign key (pa, pb) references p_evol(a, b) on delete set null on update cascade)",
+				"insert into c_ref values (1, 1, 1), (2, 2, 2)",
+				"update p_evol set a = 10, n = 77 where a = 1 and b = 1",
+				"delete from p_evol where a = 2 and b = 2",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			var pa1, pb1 sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select pa, pb from c_ref where id = 1").Scan(&pa1, &pb1))
+			require.True(t, pa1.Valid && pa1.Int64 == 10 && pb1.Valid && pb1.Int64 == 1)
+			var pa2, pb2 sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select pa, pb from c_ref where id = 2").Scan(&pa2, &pb2))
+			require.False(t, pa2.Valid, "expected pa=NULL after ON DELETE SET NULL")
+			require.False(t, pb2.Valid, "expected pb=NULL after ON DELETE SET NULL")
+			var pN sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select n from p_evol where a = 10 and b = 1").Scan(&pN))
+			require.True(t, pN.Valid && pN.Int64 == 77, "expected updated n=77 on evolved parent")
+		})
+
+		t.Run("M1_cluster_by_no_pk_odku", func(t *testing.T) {
+			for _, stmt := range []string{
+				"create table cb_odku (a int, b int) cluster by (a, b)",
+				"insert into cb_odku values (1, 2)",
+				"alter table cb_odku add column c int, algorithm=instant",
+				"insert into cb_odku values (3, 4, 5) on duplicate key update c = 6",
+				"insert into cb_odku values (7, 8, null) on duplicate key update c = 9",
+			} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			rows, err := conn.QueryContext(ctx, "select a, b, c from cb_odku order by a, b")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got []string
+			for rows.Next() {
+				var a, b int
+				var c sql.NullInt64
+				require.NoError(t, rows.Scan(&a, &b, &c))
+				cStr := "NULL"
+				if c.Valid {
+					cStr = fmt.Sprintf("%d", c.Int64)
+				}
+				got = append(got, fmt.Sprintf("%d,%d,%s", a, b, cStr))
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []string{"1,2,NULL", "3,4,5", "7,8,NULL"}, got)
+		})
 	})
 }

@@ -260,7 +260,25 @@ func TestParseDateCastComponents(t *testing.T) {
 	}
 }
 
+func TestWeekAtStartOfYearOne(t *testing.T) {
+	for _, tc := range []struct {
+		day  uint8
+		want [4]int
+	}{
+		{1, [4]int{0, 1, 1, 1}},
+		{6, [4]int{0, 1, 1, 1}},
+		{7, [4]int{1, 1, 2, 1}},
+		{8, [4]int{1, 2, 2, 2}},
+	} {
+		date := DateFromCalendar(1, 1, tc.day)
+		for i, mode := range []int{0, 1, 4, 5} {
+			assert.Equal(t, tc.want[i], date.Week(mode), "day %d, mode %d", tc.day, mode)
+		}
+	}
+}
+
 func TestValidCalendarDateYearZero(t *testing.T) {
+	require.Equal(t, 0, WeekFromCalendar(0, 1, 1, 0))
 	require.Equal(t, 0, WeekFromCalendar(1, 1, 1, 0))
 	require.True(t, ValidCalendarDate(0, 1, 1))
 	require.False(t, ValidCalendarDate(0, 2, 29))

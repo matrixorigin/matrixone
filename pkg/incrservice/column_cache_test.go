@@ -783,7 +783,7 @@ func TestOldestAllocateAtFollowsConsumableRange(t *testing.T) {
 				Step:    1,
 			}
 			cc := &columnCache{
-				logger:      getLogger(sid),
+				sid:         sid,
 				col:         col,
 				cfg:         Config{CountPerAllocate: 100},
 				ranges:      &ranges{step: 1, values: make([]uint64, 0, 1)},
@@ -826,7 +826,7 @@ func TestLastAllocateAtEmptyInitial(t *testing.T) {
 				Step:    1,
 			}
 			cc := &columnCache{
-				logger:      getLogger(sid),
+				sid:         sid,
 				col:         col,
 				cfg:         Config{CountPerAllocate: 100},
 				ranges:      &ranges{step: 1, values: make([]uint64, 0, 1)},

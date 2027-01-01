@@ -231,8 +231,15 @@ func (job *checkpointJob) doGlobalCheckpoint(
 	}
 
 	entry.SetLocation(location, location)
-
 	files = append(files, location.Name().String())
+
+	// Before the checkpoint is visible, so that no opened table waits for it.
+	cached, cacheErr := logtail.CacheCheckpointMeta(job.executor.ctx, location, runner.rt.Fs)
+	if cacheErr != nil {
+		logutil.Warn("GCKP-Cache-Meta-Error", zap.Error(cacheErr))
+	}
+	fields = append(fields, zap.Bool("meta-cached", cached))
+
 	var name string
 	if name, err = runner.saveCheckpoint(entry.start, entry.end); err != nil {
 		runner.store.RemoveGCKPIntent()
@@ -643,7 +650,7 @@ type checkpointExecutor struct {
 
 	// checkpoint policy
 	incrementalPolicy *timeBasedPolicy
-	globalPolicy      *countBasedPolicy
+	globalPolicy      *globalPolicy
 
 	ctx         context.Context
 	cancel      context.CancelCauseFunc
@@ -680,7 +687,7 @@ func newCheckpointExecutor(
 	e.fillDefaults()
 
 	e.incrementalPolicy = &timeBasedPolicy{interval: e.cfg.IncrementalInterval}
-	e.globalPolicy = &countBasedPolicy{minCount: int(e.cfg.GlobalMinCount)}
+	e.globalPolicy = &globalPolicy{minCount: int(e.cfg.GlobalMinCount), maxInterval: e.cfg.GlobalMaxInterval}
 
 	e.ickpQueue = sm.NewSafeQueue(1000, 100, e.onICKPEntries)
 	e.gckpQueue = sm.NewSafeQueue(1000, 100, e.onGCKPEntries)

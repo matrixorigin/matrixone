@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
@@ -266,6 +268,23 @@ func TestAlphaTask(t *testing.T) {
 		eng.dynamicCtx.alphaTask(ctx, "", tps, t.Name())
 	})
 
+	t.Run("order of the catalog", func(t *testing.T) {
+		eng := &Engine{}
+		initMoTableStatsConfig(ctx, eng)
+		eng.dynamicCtx.beta.forbidden = true
+		tps := make([]tablePair, 0, 4)
+		for _, ids := range [][3]int64{{2, 5, 9}, {1, 7, 8}, {2, 5, 3}, {1, 6, 10}} {
+			tps = append(tps, tablePair{onlyUpdateTS: true, acc: ids[0], db: ids[1], tbl: ids[2]})
+		}
+		_, err := eng.dynamicCtx.alphaTask(ctx, "", tps, t.Name())
+		require.NoError(t, err)
+		order := make([]int64, 0, len(tps))
+		for i, tp := range tps {
+			require.Equal(t, i, tp.alphaOrder)
+			order = append(order, tp.tbl)
+		}
+		require.Equal(t, []int64{10, 8, 3, 9}, order)
+	})
 }
 
 // Distinct query errors make the executor's owner observable without a second
@@ -456,17 +475,9 @@ func TestTableStatsExecutorDetachesStockFromAlphaTask(t *testing.T) {
 	fillStock := func(d *dynamicCtx, pairs int) {
 		d.Lock()
 		defer d.Unlock()
-		d.tableStock.tbls = make([]tablePair, 0, pairs)
+		d.tableStock.tbls = make([]changedTable, 0, pairs)
 		for i := range pairs {
-			d.tableStock.tbls = append(d.tableStock.tbls, tablePair{
-				valid:        true,
-				onlyUpdateTS: true,
-				acc:          int64(i + 1),
-				db:           2,
-				tbl:          3,
-				dbName:       "d",
-				tblName:      fmt.Sprintf("t%d", i),
-			})
+			d.tableStock.tbls = append(d.tableStock.tbls, changedTable{uint64(i + 1), 2, 3})
 		}
 	}
 
@@ -477,11 +488,7 @@ func TestTableStatsExecutorDetachesStockFromAlphaTask(t *testing.T) {
 		d.cleanTableStock()
 		for i := range pairs {
 			d.Lock()
-			d.tableStock.tbls = append(d.tableStock.tbls, tablePair{
-				valid:        true,
-				onlyUpdateTS: true,
-				acc:          int64(100 + i),
-			})
+			d.tableStock.tbls = append(d.tableStock.tbls, changedTable{acc: uint64(100 + i)})
 			d.Unlock()
 		}
 	}
@@ -499,7 +506,7 @@ func TestTableStatsExecutorDetachesStockFromAlphaTask(t *testing.T) {
 		roundCtx, roundCancel := context.WithCancel(ctx)
 		done := make(chan roundResult, 1)
 		go func() {
-			timeout, err := d.runStatsCollectionRound(roundCtx, "")
+			timeout, err := d.runStatsCollectionRound(roundCtx, "", onlyTSPairs)
 			done <- roundResult{timeout: timeout, err: err}
 			close(done)
 		}()
@@ -535,19 +542,15 @@ func TestTableStatsExecutorDetachesStockFromAlphaTask(t *testing.T) {
 		}
 	}
 
-	// stockAfter asserts the post-round stock under the collector's locking
-	// discipline: no alpha write may have escaped into it - a worker element
-	// write landing in tableStock is the lost-update half of the reported bug.
+	// stockAfter asserts under the collector's locking discipline that the
+	// round left the stock of the overlapping collector alone.
 	stockAfter := func(t *testing.T, d *dynamicCtx, pairs int) {
 		d.Lock()
-		stock := append([]tablePair(nil), d.tableStock.tbls...)
+		stock := slices.Clone(d.tableStock.tbls)
 		d.Unlock()
 		require.Len(t, stock, pairs)
 		for i := range stock {
-			require.Zero(t, stock[i].alphaOrder)
-			require.Nil(t, stock[i].errChan)
-			require.True(t, stock[i].valid)
-			require.True(t, stock[i].onlyUpdateTS)
+			require.Equal(t, changedTable{acc: uint64(100 + i)}, stock[i])
 		}
 	}
 
@@ -626,5 +629,143 @@ func TestNewTableStatsLogging(t *testing.T) {
 		fields := entries[0].ContextMap()
 		require.EqualValues(t, count, fields["cnt"])
 		require.Equal(t, context.Canceled.Error(), fields["error"])
+	}
+}
+
+func onlyTSPairs(tables []changedTable) ([]tablePair, error) {
+	pairs := make([]tablePair, len(tables))
+	for i, t := range tables {
+		pairs[i] = tablePair{valid: true, onlyUpdateTS: true, acc: int64(t.acc), db: int64(t.db), tbl: int64(t.tbl)}
+	}
+	return pairs, nil
+}
+
+// A round with many tables handles each table once, in small batches, and does
+// not keep the list. It reads the definitions of one part at a time, without
+// d.Lock, and skips a part without tables.
+func TestStatsCollectionRoundInParts(t *testing.T) {
+	const pairs = 2*alphaTablesPerTask + 5
+	eng := &Engine{}
+	require.NoError(t, initMoTableStatsConfig(context.Background(), eng))
+	defer func() { require.NoError(t, eng.Close()) }()
+	d := &eng.dynamicCtx
+	d.launchTask = func(string) {}
+	d.Lock()
+	d.beta.running = true // this test takes the pairs
+	for i := range pairs {
+		d.tableStock.tbls = append(d.tableStock.tbls, changedTable{tbl: uint64(pairs - i)})
+	}
+	d.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	type result struct {
+		timeout bool
+		err     error
+	}
+	done := make(chan result, 1)
+	exited := make(chan struct{})
+	var parts []int
+	defer func() { // before the engine is closed
+		cancel()
+		select {
+		case <-exited:
+		case <-time.After(time.Minute):
+			t.Error("the round did not stop")
+		}
+	}()
+	go func() {
+		defer close(exited)
+		timeout, err := d.runStatsCollectionRound(ctx, "", func(part []changedTable) ([]tablePair, error) {
+			if !d.TryLock() {
+				return nil, moerr.NewInternalErrorNoCtx("the definitions are read under the lock")
+			}
+			defer d.Unlock()
+			parts = append(parts, len(part))
+			if len(parts) == 2 {
+				return nil, nil // all dropped
+			}
+			return onlyTSPairs(part)
+		})
+		done <- result{timeout, err}
+	}()
+
+	seen := make(map[int64]int, pairs)
+	batch, largest := 0, 0
+	for {
+		select {
+		case tbl := <-d.tblQueue:
+			if !tbl.valid {
+				batch = 0
+				continue
+			}
+			batch++
+			largest = max(largest, batch)
+			seen[tbl.tbl]++
+			tbl.Done(nil)
+		case r := <-done:
+			require.NoError(t, r.err)
+			require.False(t, r.timeout)
+			require.Equal(t, []int{alphaTablesPerTask, alphaTablesPerTask, 5}, parts)
+			require.Len(t, seen, alphaTablesPerTask+5)
+			for id, n := range seen {
+				require.Equal(t, 1, n, "table %d", id)
+			}
+			require.Equal(t, alphaBackgroundBatch, largest)
+			require.Nil(t, d.tableStock.tbls)
+			return
+		case <-ctx.Done():
+			require.FailNow(t, "the round did not end in time")
+		}
+	}
+}
+
+// A table that cannot be subscribed, such as a dropped one, has a result too. The
+// task must not wait for it until its time limit.
+func TestAlphaTaskSubscribeError(t *testing.T) {
+	fault.Enable()
+	defer fault.Disable()
+	removeFault, err := objectio.InjectLogging(objectio.FJ_CNSubscribeTableFail, "db", "dropped", 0, true)
+	require.NoError(t, err)
+	defer removeFault()
+
+	eng := &Engine{}
+	require.NoError(t, initMoTableStatsConfig(context.Background(), eng))
+	defer func() { require.NoError(t, eng.Close()) }()
+	d := &eng.dynamicCtx
+	d.launchTask = func(string) {}
+	d.Lock()
+	d.beta.running = true // this test takes the pairs
+	d.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	consumed := make(chan struct{})
+	defer func() {
+		cancel()
+		<-consumed
+	}()
+	go func() {
+		defer close(consumed)
+		for {
+			select {
+			case tbl := <-d.tblQueue:
+				tbl.Done(nil)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	tbls := []tablePair{
+		{valid: true, tbl: 1, dbName: "db", tblName: "dropped"},
+		{valid: true, tbl: 2, onlyUpdateTS: true},
+	}
+	timeout, err := d.alphaTask(ctx, "", tbls, t.Name())
+	require.NoError(t, err)
+	require.False(t, timeout)
+	for _, tbl := range tbls {
+		require.False(t, tbl.valid)
+		require.Nil(t, tbl.errChan, "the list must not keep the queue")
+		require.Nil(t, tbl.pState)
 	}
 }

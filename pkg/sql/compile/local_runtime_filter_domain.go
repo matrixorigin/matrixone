@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -47,9 +48,55 @@ type localDomainBuild struct {
 	workers int
 }
 
+type localDomainJoin struct {
+	*hashjoin.HashJoin
+	parent *hashjoin.HashJoin
+}
+
+func (c *Compile) canBindRuntimeDomains(q *plan.Query) bool {
+	return !c.isPrepare && !c.IsTpQuery() && len(q.LocalRuntimeFilterDomains) != 0 &&
+		c.proc != nil && c.proc.GetMessageBoard() != nil
+}
+
+func (c *Compile) localDomainPlacement() bool {
+	return len(c.cnList) == 1 && c.cnList[0].Addr == c.addr
+}
+
+// A distributed shuffle cannot install a join-build domain. Only credit
+// filtering on a local placement, even when the query was classified for
+// multiple CNs before scheduling. Runtime admission may still yield PASS.
+func (c *Compile) probePrefixQuery(q *plan.Query) *plan.Query {
+	if !c.canSpecializeLocalDomains(q) {
+		return q
+	}
+	return plan2.WithProbePrefix(q)
+}
+
+func (c *Compile) canSpecializeLocalDomains(q *plan.Query) bool {
+	if !c.canBindRuntimeDomains(q) || !c.localDomainPlacement() || c.pn.GetIsPrepare() ||
+		c.pn.GetQuery() != q || c.witness != nil {
+		return false
+	}
+	stmt := c.stmt
+	switch s := stmt.(type) {
+	case *tree.ExplainAnalyze:
+		stmt = s.Statement
+	case *tree.ExplainPhyPlan:
+		stmt = s.Statement
+	}
+	_, direct := stmt.(*tree.Select)
+	return direct
+}
+
+func (c *Compile) closeLocalRuntimeDomains() {
+	for _, domain := range c.localRuntimeDomains {
+		domain.Close()
+	}
+	c.localRuntimeDomains = nil
+}
+
 func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
-	if c.isPrepare || c.IsTpQuery() || len(q.LocalRuntimeFilterDomains) == 0 ||
-		c.proc == nil || c.proc.GetMessageBoard() == nil {
+	if !c.canBindRuntimeDomains(q) {
 		return
 	}
 	domains := plan2.ValidLocalRuntimeFilterDomains(q)
@@ -60,14 +107,14 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		c.bindDistributedJoinDomains(q, roots, domains)
 		return
 	}
-	if len(c.cnList) != 1 || c.cnList[0].Addr != c.addr {
+	if !c.localDomainPlacement() {
 		return
 	}
 	scans := make(map[int32][]localDomainScan)
 	// Hash builds by join node: a join-build domain's sources.
 	builds := make(map[int32][]localDomainBuild)
 	// Hash joins by join node: a bound join-build domain changes them too.
-	joins := make(map[int32][]*hashjoin.HashJoin)
+	joins := make(map[int32][]localDomainJoin)
 	visited := make(map[*Scope]bool)
 	// Only these independently scheduled build receivers can close a local
 	// source's bounded connector edge. Ambiguous registers remain inadmissible.
@@ -95,7 +142,7 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 				}
 			}
 		}
-		_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+		_ = vm.HandleAllOp(s.RootOp, func(parent vm.Operator, op vm.Operator) error {
 			if build, ok := op.(*hashbuild.HashBuild); ok {
 				workers := 1
 				if s.isTableScan() || s.IsLoad || s.IsTbFunc {
@@ -106,7 +153,8 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 			}
 			if join, ok := op.(*hashjoin.HashJoin); ok {
 				id := int32(join.GetIdx())
-				joins[id] = append(joins[id], join)
+				p, _ := parent.(*hashjoin.HashJoin)
+				joins[id] = append(joins[id], localDomainJoin{join, p})
 			}
 			if scan, ok := op.(*table_scan.TableScan); ok {
 				workers := 1
@@ -226,6 +274,7 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		}
 	}
 	var baseline, preferredDomains []*runtimefilter.LocalDomain
+	first := len(c.localRuntimeDomains) == 0
 	for _, admissions := range admitted {
 		for _, a := range admissions {
 			c.localRuntimeDomains = append(c.localRuntimeDomains, a.domain)
@@ -254,6 +303,45 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		for _, pair := range replaced {
 			admission.Replace(pair[0], pair[1:]...)
 		}
+	}
+	if first && c.canSpecializeLocalDomains(q) {
+		planOrderedBitmap(q, domains, scans, builds)
+	}
+}
+
+// Choose one domain after ordinary admission. An unbound build, a shared
+// target or an active fallback must keep the ordinary filtering policy.
+func planOrderedBitmap(q *plan.Query, domains []*plan.LocalRuntimeFilterDomain, scans map[int32][]localDomainScan, builds map[int32][]localDomainBuild) {
+	var best runtimefilter.OrderedBitmapPlan
+	var owner *runtimefilter.LocalDomain
+	var id int32
+	for _, descriptor := range domains {
+		source := descriptor.SourceScanNodeId
+		if len(builds[source]) == 0 || len(descriptor.Targets) != 1 {
+			continue
+		}
+		d := builds[source][0].build.LocalDomain
+		target := descriptor.Targets[0].ScanNodeId
+		if d == nil || len(scans[target]) != 1 {
+			continue
+		}
+		probes := scans[target][0].scan.LocalDomainProbes
+		if len(probes) != 1 || probes[0].Domain != d || probes[0].Unless != nil {
+			continue
+		}
+		lo, hi, unique := plan2.OrderedDomainRange(q, descriptor)
+		if hi <= lo {
+			continue
+		}
+		// OrderedDomainRange excludes scans likely to probe only selected
+		// rows. Cost counts input rows after block pruning.
+		p := d.OrderedBitmapCost(lo, hi, q.Nodes[target].GetStats().GetCost(), joinBuildDomainRows(q, descriptor), unique)
+		if p.Score > best.Score || p.Score > 0 && p.Score == best.Score && source < id {
+			best, owner, id = p, d, source
+		}
+	}
+	if owner != nil {
+		owner.PlanOrderedBitmap(best)
 	}
 }
 
@@ -335,7 +423,7 @@ func fitLocalDomains(room uint64, admissions ...localDomainAdmission) ([]localDo
 // prepareLocalDomain checks that a planned domain can run on the compiled
 // scopes and sizes it, without binding it to any operator.
 func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain, scans map[int32][]localDomainScan,
-	builds map[int32][]localDomainBuild, joins map[int32][]*hashjoin.HashJoin, receivers map[*process.WaitRegister]*Scope) localDomainAdmission {
+	builds map[int32][]localDomainBuild, joins map[int32][]localDomainJoin, receivers map[*process.WaitRegister]*Scope) localDomainAdmission {
 	probes, maxProbeNDV, ok := localDomainTargets(q, descriptor, scans)
 	if !ok {
 		return localDomainAdmission{}
@@ -352,6 +440,14 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 			domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
 			if descriptor.KeyBitmap {
 				domain.PlanBitmap()
+				// A union of several builds can filter a scan, but cannot
+				// answer a lookup for an individual partition.
+				consumers := joins[descriptor.SourceScanNodeId]
+				if maxSources == 1 && len(consumers) > 0 && !slices.ContainsFunc(consumers, func(j localDomainJoin) bool {
+					return j.JoinMapTag != sources[0].build.JoinMapTag || !j.CanProbeExactKeySet(j.parent)
+				}) {
+					domain.PlanExactKeySet()
+				}
 			}
 			return localDomainAdmission{domain: domain, peak: peak, bind: func() {
 				for i, source := range sources {

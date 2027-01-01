@@ -359,7 +359,9 @@ func TestDAATPrefixReplayBoundary(t *testing.T) {
 		q.should, q.must = q.must, nil
 		gs := idx.newGlobalStats()
 		h := newTopKHeap(3, idx.globalN)
-		require.Equal(t, n == 64, idx.collectPrefixPhrase(q.should[0], TfIdf, nil, gs, 1, h))
+		handled, err := idx.collectPrefixPhrase(q.should[0], TfIdf, nil, gs, 1, nil, h)
+		require.NoError(t, err)
+		require.Equal(t, n == 64, handled)
 		if n > 64 {
 			require.Zero(t, h.Len())
 			require.Equal(t, n, gs.phraseDfCache[slotsKey(q.should[0].phrase)])

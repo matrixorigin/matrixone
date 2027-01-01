@@ -115,3 +115,10 @@ func UnsafeSizeOf[T any]() uintptr {
 func UnsafeSlice[T any](ptr unsafe.Pointer, len int) []T {
 	return unsafe.Slice((*T)(ptr), len)
 }
+
+// UnsafeAt returns the address of element i of the array whose first element
+// p points to. Nothing checks i: the caller must know that the array has more
+// than i elements. It is for loops where that check costs too much.
+func UnsafeAt[T any](p *T, i uint64) *T {
+	return (*T)(unsafe.Add(unsafe.Pointer(p), uintptr(i)*unsafe.Sizeof(*p)))
+}

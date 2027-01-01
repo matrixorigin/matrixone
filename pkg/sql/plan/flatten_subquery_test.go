@@ -448,6 +448,66 @@ func TestCorrelatedZeroLimitKeepsComputedScalarBelowJoin(t *testing.T) {
 	require.Zero(t, limit)
 }
 
+func TestCorrelatedPaginationOuterJoinKey(t *testing.T) {
+	query := mustPlanSQL(t, `
+		SELECT d.id FROM (
+			SELECT n1.N_NATIONKEY AS id,
+			       (SELECT cosh(n2.N_REGIONKEY) FROM NATION n2
+			        WHERE n2.N_NATIONKEY = n1.N_NATIONKEY LIMIT 1) AS v
+			FROM NATION n1
+		) d JOIN REGION r ON d.v = r.R_REGIONKEY`).GetQuery()
+
+	for _, node := range query.Nodes {
+		if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_INNER {
+			continue
+		}
+		for _, cond := range node.OnList {
+			if cond.GetF().GetFunc().GetObjName() == "=" && exprContainsFunc(cond, "cosh") {
+				return
+			}
+		}
+	}
+	t.Fatal("expected the guarded scalar equality on the enclosing inner join")
+}
+
+func TestCorrelatedPaginationFilterAfterMatch(t *testing.T) {
+	query := mustPlanSQL(t, `
+		SELECT n1.N_NATIONKEY FROM NATION n1
+		WHERE n1.N_REGIONKEY > 0 AND
+		      (SELECT cosh(n2.N_REGIONKEY) FROM NATION n2
+		       WHERE n2.N_NATIONKEY = n1.N_NATIONKEY LIMIT 1) = 1`).GetQuery()
+
+	var sawWindow, sawScalar, sawScanFilter bool
+	var visit func(int32) bool
+	visit = func(id int32) bool {
+		node := query.Nodes[id]
+		afterJoin := false
+		for _, child := range node.Children {
+			if visit(child) {
+				afterJoin = true
+			}
+		}
+		if node.NodeType == plan.Node_WINDOW {
+			sawWindow = true
+		}
+		if node.NodeType == plan.Node_TABLE_SCAN && len(node.FilterList) > 0 {
+			sawScanFilter = true
+		}
+		for _, expr := range node.FilterList {
+			if exprContainsFunc(expr, "cosh") {
+				require.True(t, afterJoin, "unmatched partitions can overflow before the join")
+				sawScalar = true
+			}
+		}
+		return afterJoin || node.NodeType == plan.Node_JOIN
+	}
+	require.Len(t, query.Steps, 1)
+	require.True(t, visit(query.Steps[0]))
+	require.True(t, sawWindow)
+	require.True(t, sawScalar)
+	require.True(t, sawScanFilter, "the independent outer predicate should still push down")
+}
+
 func TestCorrelatedPaginationGuardsComputedScalar(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
@@ -494,6 +554,57 @@ func TestCorrelatedPaginationGuardsComputedScalar(t *testing.T) {
 			require.True(t, guard.Args[1].GetLit().GetIsnull())
 			require.True(t, isSameColumnType(result.Typ, guard.Args[1].Typ))
 			require.NotNil(t, guard.Args[2].GetF(), "the scalar should remain in the selected IF arm")
+		})
+	}
+}
+
+func TestGroupedScalarSample(t *testing.T) {
+	p := mustPlanSQL(t, "select (1,5) = (select 1, sample(n2.N_NATIONKEY, 1 rows) from nation n2 "+
+		"where n2.N_NATIONKEY = 5 and n1.N_NATIONKEY = 1 group by n2.N_REGIONKEY) from nation n1")
+	for _, node := range reachableFlattenSubqueryNodes(p.GetQuery()) {
+		if node.NodeType == plan.Node_PROJECT && len(node.ProjectList) >= 2 && node.ProjectList[0].GetLit() != nil {
+			return
+		}
+	}
+	t.Fatal("sample literal must stay below the scalar join")
+}
+
+func TestGroupedScalarProjectionGuard(t *testing.T) {
+	for _, tt := range []struct {
+		name, expression, predicate, suffix string
+		guard, extraMarker                  bool
+	}{
+		{"constant", "1", "=", "", true, false},
+		{"fallback with having", "coalesce(sum(n2.N_REGIONKEY), 0)", "=", "having count(*) > 1", true, false},
+		{"fallback with scalar having", "coalesce(sum(n2.N_REGIONKEY), 0)", "=", "having count(*) > (select max(n3.N_REGIONKEY) from nation n3)", true, true},
+		{"nullable equality", "coalesce(max(n2.N_REGIONKEY), 0)", "<=>", "", true, true},
+		{"bare aggregate", "sum(n2.N_REGIONKEY)", "<=>", "", false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := mustPlanSQL(t, "select (select "+tt.expression+" from nation n2 where n2.N_REGIONKEY "+
+				tt.predicate+" n1.N_REGIONKEY group by n2.N_REGIONKEY "+tt.suffix+") from nation n1")
+			q := p.GetQuery()
+			result := q.Nodes[q.Steps[0]].ProjectList[0]
+			require.False(t, result.Typ.NotNullable)
+			if !tt.guard {
+				require.NotNil(t, result.GetCol())
+			} else {
+				guard := result.GetF()
+				require.Equal(t, "if", guard.GetFunc().GetObjName())
+				require.Equal(t, "isnull", guard.Args[0].GetF().GetFunc().GetObjName())
+				require.NotNil(t, guard.Args[0].GetF().Args[0].GetCol())
+				require.True(t, guard.Args[1].GetLit().GetIsnull())
+				require.True(t, isSameColumnType(result.Typ, guard.Args[1].Typ))
+			}
+			var markers int
+			for _, node := range reachableFlattenSubqueryNodes(q) {
+				for _, agg := range node.AggList {
+					if IsBuiltinFunction(agg.GetF(), function.MIN) && agg.GetF().Args[0].GetLit() != nil {
+						markers++
+					}
+				}
+			}
+			require.Equal(t, tt.extraMarker, markers > 0)
 		})
 	}
 }

@@ -122,7 +122,11 @@ func (catalog *Catalog) OpenDatabaseByName(ctx context.Context, account uint32, 
 }
 
 // MemorySize estimates the memory of the entry without its tables.
-func (e *DBEntry) MemorySize() int { return 1<<10 + len(e.createSql) }
+func (e *DBEntry) MemorySize() int {
+	e.RLock()
+	defer e.RUnlock()
+	return 1<<10 + len(e.createSql) + 72*e.mapSize
+}
 
 // UnloadDatabases removes entries of the candidates from the catalog, but not the
 // databases, until their estimated memory is at least size. It skips databases that
@@ -203,7 +207,7 @@ func (l *TableLoader) findDatabase(
 		return err
 	}
 	txnNode := &txnbase.TxnMVCCNode{Start: checkpointCatalogTS, Prepare: checkpointCatalogTS, End: checkpointCatalogTS}
-	return l.Scan(ctx, databases, txn, column, key, func(rows *batch.BatchWithDeletes, row int) error {
+	return l.Scan(ctx, databases, txn, nil, column, key, func(rows *batch.BatchWithDeletes, row int) error {
 		db, err := c.newCheckpointDatabase(replayBatch{rows, databases.GetLastestSchema(false)}, row, txnNode)
 		if err == nil {
 			visit(db)

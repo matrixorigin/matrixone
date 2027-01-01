@@ -1,0 +1,97 @@
+-- An explicitly removed index must not obstruct dropping its source column.
+drop database if exists alter_copy_drop_index_column;
+create database alter_copy_drop_index_column;
+use alter_copy_drop_index_column;
+create table t(id int primary key,v int,z int,key ix(v),key keep_idx(z));
+insert into t values(1,10,11),(2,20,22);
+alter table t drop index ix,drop column v;
+select id,z from t order by id;
+select count(*) from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name='ix';
+select id,z from t force index(keep_idx) where z=22;
+drop table t;
+create table t(id int primary key,v int,z int,unique key ix(v,z),key keep_idx(z));
+insert into t values(1,10,11),(2,20,22);
+alter table t drop column v,drop key ix;
+select id,z from t order by id;
+select count(*) from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name='ix';
+select id,z from t force index(keep_idx) where z=22;
+drop table t;
+create table t(id int primary key,v varchar(20),z int,key ix((lower(v))),key keep_idx(z));
+insert into t values(1,'ABC',11),(2,'DEF',22);
+alter table t drop column v,drop index ix;
+select column_name from information_schema.columns where table_schema='alter_copy_drop_index_column' and table_name='t' order by ordinal_position;
+select id,z from t force index(keep_idx) where z>=0 order by id;
+drop table t;
+create table t(id int primary key,v varchar(20),z int,key ix((lower(v))),key keep_idx(z));
+insert into t values(1,'ABC',11),(2,'DEF',22);
+alter table t drop index ix,drop column v;
+select column_name from information_schema.columns where table_schema='alter_copy_drop_index_column' and table_name='t' order by ordinal_position;
+select id,z from t order by id;
+drop table t;
+-- Reusing the dropped index name must rebuild the new key, not clone its old data.
+create table t(id int primary key,v int,z int,key ix(v));
+insert into t values(1,10,11),(2,20,22);
+alter table t drop column v,drop index ix,add index ix(z);
+select index_name,column_name from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name='ix' order by seq_in_index;
+select id,z from t force index(ix) where z=22;
+drop table t;
+-- Ordered column identity survives an earlier rename.
+create table t(id int primary key,v int,z int,key ix(v),key keep_idx(z));
+insert into t values(1,10,11),(2,20,22);
+alter table t rename column v to x,drop column x,drop index ix;
+select id,z from t force index(keep_idx) where z>=0 order by id;
+drop table t;
+-- A surviving functional dependency and an unknown/duplicate DROP remain invalid.
+create table t(id int primary key,v int,z int,key ix((v+1)),key peer((v+2)));
+insert into t values(1,10,11),(2,20,22);
+alter table t drop column v,drop index ix;
+select id,v,z from t order by id;
+select index_name,count(*) from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name in ('ix','peer') group by index_name order by index_name;
+drop table t;
+create table t(id int primary key,v int,z int,key ix(v));
+insert into t values(1,10,11),(2,20,22);
+alter table t drop column v,drop index missing;
+alter table t drop column v,drop index ix,drop index ix;
+select id,v,z from t order by id;
+select count(*) from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name='ix';
+-- An explicit DROP consumed by the old source must not consume the later inline UNIQUE's namespace.
+drop table if exists paired_namespace;
+create table paired_namespace(id int primary key,v int,z int,unique key ix(v,z),constraint ix check(z>0));
+insert into paired_namespace values(1,10,20);
+alter table paired_namespace drop column v,add column ix int unique,drop index ix,drop constraint ix;
+select * from paired_namespace;
+select constraint_name from information_schema.table_constraints where table_schema=database() and table_name='paired_namespace' and constraint_name='ix' order by constraint_type;
+alter table paired_namespace drop column v,add column ix int unique,drop index ix,drop check ix;
+select * from paired_namespace;
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='paired_namespace' order by index_name,seq_in_index;
+drop table paired_namespace;
+create table paired_namespace(id int primary key,v int,z int,unique key ix(v,z),constraint ix_2 check(z>0));
+insert into paired_namespace values(1,10,20);
+alter table paired_namespace drop column v,add column ix int unique,drop index ix,drop constraint ix_2;
+select * from paired_namespace;
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='paired_namespace' order by index_name,seq_in_index;
+drop table paired_namespace;
+-- Generic UNIQUE retirement frees its name at its own ordinal, not earlier.
+create table generic_namespace(id int primary key,v int,z int,unique key ix(v,z),constraint ix_2 check(z>0));
+insert into generic_namespace values(1,10,20),(2,11,21);
+alter table generic_namespace drop constraint ix,add column ix int unique,drop column v,drop constraint ix_2;
+select * from generic_namespace order by id;
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='generic_namespace' order by index_name,seq_in_index;
+drop table generic_namespace;
+-- A newly named inline UNIQUE makes a later same-name CHECK drop ambiguous.
+create table generic_namespace(id int primary key,v int,z int,unique key ix(v));
+insert into generic_namespace values(1,10,20);
+alter table generic_namespace drop constraint ix,add column ix int unique,rename column v to vx,drop column vx,add constraint ix check(z>0),drop constraint ix;
+select * from generic_namespace;
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='generic_namespace' order by index_name,seq_in_index;
+drop table generic_namespace;
+-- A deferred UNIQUE is named after the surviving inline replacement: ix_2.
+create table generic_namespace(id int primary key,v int,z int,unique key ix(v,z),constraint ix_2 check(z>0));
+insert into generic_namespace values(1,10,20);
+alter table generic_namespace drop constraint ix,add unique(ix),add column ix int unique,drop column v,drop constraint ix_2;
+select * from generic_namespace;
+alter table generic_namespace drop index ix,add column ix int unique,add unique(ix),drop column v,drop constraint ix_2;
+select * from generic_namespace;
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='generic_namespace' order by index_name,seq_in_index;
+drop table generic_namespace;
+drop database alter_copy_drop_index_column;

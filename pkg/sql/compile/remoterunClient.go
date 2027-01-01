@@ -1138,6 +1138,7 @@ func (sender *messageSenderOnClient) dealRemoteTerminalWithResult(data []byte, p
 			LastSuccessfulID:      envelope.ODKUResult.LastSuccessfulID,
 			UnknownSetNumber:      envelope.ODKUResult.UnknownSetNumber,
 			UnknownEnumNumber:     envelope.ODKUResult.UnknownEnumNumber,
+			ReplaceDisplacements:  envelope.ODKUResult.ReplaceDisplacements,
 		}, sender.odkuGeneration)
 	}
 	if len(envelope.LocalScope) > 0 {

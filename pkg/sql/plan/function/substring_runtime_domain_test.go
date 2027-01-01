@@ -16,6 +16,7 @@ package function
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -45,6 +46,68 @@ func TestSubstringASCIIFastPath(t *testing.T) {
 	})
 	require.Equal(t, "abcdefabcd", string(output))
 	require.Zero(t, allocs, "ASCII substring must not materialize temporary runes or strings")
+}
+
+// TestSubstringPrefixAndConstantBounds compares every bound pair, constant and
+// per row, with the rune-based definition.
+func TestSubstringPrefixAndConstantBounds(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	mp := proc.Mp()
+	values := []string{"", "a", "ab", "abc", "ab你c", "你ab", "ab\xff", "\xffab", "ab\xe4\xbd", "13-345-678-9012", strings.Repeat("abcdef", 8), strings.Repeat("ab", 20) + "é"}
+	n := len(values)
+	input := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer input.Free(mp)
+	for _, v := range values {
+		require.NoError(t, vector.AppendBytes(input, []byte(v), false, mp))
+	}
+	require.NoError(t, vector.AppendBytes(input, nil, true, mp))
+	bounds := []int64{math.MinInt64, -3, -1, 0, 1, 2, 3, 4, 15, 16, 41, 42, math.MaxInt64}
+	for _, start := range bounds {
+		for _, length := range bounds {
+			for _, constant := range []bool{true, false} {
+				func() {
+					var args [2]*vector.Vector
+					for i, bound := range []int64{start, length} {
+						var err error
+						if constant {
+							args[i], err = vector.NewConstFixed(types.T_int64.ToType(), bound, n+1, mp)
+							require.NoError(t, err)
+							defer args[i].Free(mp)
+						} else {
+							args[i] = vector.NewVec(types.T_int64.ToType(), mp)
+							defer args[i].Free(mp)
+							require.NoError(t, vector.AppendMultiFixed(args[i], bound, false, n+1, mp))
+						}
+					}
+					result := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), mp)
+					defer result.Free()
+					require.NoError(t, result.PreExtendAndReset(n+1))
+					require.NoError(t, SubStringWith3Args([]*vector.Vector{input, args[0], args[1]}, result, proc, n+1))
+					got := result.GetResultVector()
+					require.Equal(t, n+1, got.Length())
+					require.True(t, got.IsNull(uint64(n)))
+					for i, v := range values {
+						runes := []rune(v)
+						left, right := substringBounds(len(runes), start, length, true)
+						require.Equal(t, string(runes[left:right]), string(got.GetBytesAt(i)), "%q %d %d", v, start, length)
+					}
+				}()
+			}
+		}
+	}
+	// A NULL constant bound makes every row NULL.
+	null := vector.NewConstNull(types.T_int64.ToType(), n, mp)
+	defer null.Free(mp)
+	two, err := vector.NewConstFixed(types.T_int64.ToType(), int64(2), n, mp)
+	require.NoError(t, err)
+	defer two.Free(mp)
+	result := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), mp)
+	defer result.Free()
+	for _, args := range [][]*vector.Vector{{input, null, two}, {input, two, null}} {
+		require.NoError(t, result.PreExtendAndReset(n))
+		require.NoError(t, SubStringWith3Args(args, result, proc, n))
+		require.Equal(t, n, result.GetResultVector().GetNulls().Count())
+	}
 }
 
 func BenchmarkSubstringASCII(b *testing.B) {
