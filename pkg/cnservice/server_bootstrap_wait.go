@@ -21,7 +21,8 @@ import (
 )
 
 // waitForBootstrapUpgrade keeps external SQL and pipeline entry points closed
-// until the upgrade owner has committed the final catalog version.
+// until the upgrade owner has committed the final catalog version, or until only
+// accounts remain that can be upgraded online.
 func (s *service) waitForBootstrapUpgrade() error {
 	ctx := s.bootstrapUpgradeContext
 	if ctx == nil {

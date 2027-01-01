@@ -40,6 +40,15 @@ type SQLTaskExecutor struct {
 	ieFactory   func() ie.InternalExecutor
 	taskService TaskService
 	runnerCN    string
+	prepare     func(ctx context.Context, accountID uint32) error
+}
+
+// WithAccountPreparation sets a function that runs before the SQL of a task. A
+// task runs in its account without a login, so nothing else may have upgraded the
+// catalog of that account yet.
+func (e *SQLTaskExecutor) WithAccountPreparation(prepare func(ctx context.Context, accountID uint32) error) *SQLTaskExecutor {
+	e.prepare = prepare
+	return e
 }
 
 func NewSQLTaskExecutor(
@@ -261,7 +270,14 @@ func (e *SQLTaskExecutor) executeContext(ctx context.Context, spec *task.SQLTask
 			}
 			return err
 		}
-		allowed, err := e.evaluateGate(ctx, sqlTask)
+		var allowed bool
+		var err error
+		if e.prepare != nil {
+			err = e.prepare(ctx, sqlTask.AccountID)
+		}
+		if err == nil {
+			allowed, err = e.evaluateGate(ctx, sqlTask)
+		}
 		if err == nil && !allowed {
 			run.Status = SQLTaskStatusSkipped
 			run.GateResult = false

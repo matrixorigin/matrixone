@@ -320,6 +320,47 @@ func TestExplicitCastNumericDecimalRangeDiagnostics(t *testing.T) {
 	}
 }
 
+func TestExplicitNumericDecimalCastWriteMode(t *testing.T) {
+	for _, tc := range []struct {
+		name, stmt, mode string
+		ignore, reject   bool
+	}{
+		{"insert", "Insert", "STRICT_TRANS_TABLES", false, true},
+		{"replace", "Replace", "STRICT_ALL_TABLES", false, true},
+		{"ignore", "Insert", "STRICT_TRANS_TABLES", true, false},
+		{"loose", "Insert", "", false, false},
+		{"select", "Select", "STRICT_TRANS_TABLES", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.Base.StmtProfile = &process.StmtProfile{}
+			proc.GetStmtProfile().SetStatementRuntimeProfile(tc.stmt, "", tc.ignore)
+			proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return tc.mode, nil })
+			sink := &numericWarningSession{}
+			proc.WarningSink = sink
+			// Only the last row overflows, after rounding. A NULL cannot cause a diagnostic.
+			src := types.New(types.T_decimal64, 6, 5)
+			dst := types.New(types.T_decimal64, 5, 4)
+			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(src, []types.Decimal64{999994, 999995, 999995}, []bool{false, true, false}),
+				NewFunctionTestInput(dst, []types.Decimal64{}, nil),
+			}, NewFunctionTestResult(dst, false, nil, nil), NewExplicitCast)
+			t.Cleanup(fc.Free)
+			got, err := fc.DebugRun()
+			if tc.reject {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "expected range error, got %v", err)
+				require.Empty(t, sink.warnings)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "9.9999", explicitCastDecimalTestValue(got, 0))
+			require.True(t, got.IsNull(1))
+			require.Equal(t, "9.9999", explicitCastDecimalTestValue(got, 2))
+			require.Equal(t, []numericWarning{{1264, "Out of range value for column 'decimal' at row 3"}}, sink.warnings)
+		})
+	}
+}
+
 func explicitCastDecimalTestValue(vec *vector.Vector, row int) string {
 	switch vec.GetType().Oid {
 	case types.T_decimal64:

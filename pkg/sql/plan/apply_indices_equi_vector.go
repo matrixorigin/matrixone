@@ -80,6 +80,14 @@ func (builder *QueryBuilder) buildVectorEquiJoinContext(proj *plan.Node) *vector
 		if builder.directScanWithVectorIndex(scan) == nil || scan.TableDef.Pkey == nil {
 			continue
 		}
+		// applyVectorIndexForEquiJoin replaces scan with a candidate PROJECT
+		// exporting only scan.TableDef.Cols under a fresh scan binding, so it
+		// cannot pass a fulltext score column from scan up to proj or child.
+		if builder.projectionHasIndependentFullTextMatch(&vectorSortContext{
+			projNode: proj, childNode: child, scanNode: scan,
+		}, nil) {
+			continue
+		}
 		for arg, expr := range fn.Args {
 			col := expr.GetCol()
 			if col == nil || col.RelPos != scan.BindingTags[0] || !builder.isNonNullVectorProviderArg(scan, expr) ||

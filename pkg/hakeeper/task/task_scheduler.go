@@ -154,9 +154,8 @@ func allocateTask(
 	t task.AsyncTask,
 	cnPool *cnPool,
 ) {
-	var rules []rule
+	rules := []rule{allowsTask(t.Metadata.Options.Labels)}
 	if len(t.Metadata.Options.Labels) != 0 {
-		rules = make([]rule, 0, len(t.Metadata.Options.Labels))
 		for key, label := range t.Metadata.Options.Labels {
 			rules = append(rules, containsLabel(key, label))
 		}
