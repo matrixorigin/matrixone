@@ -119,7 +119,7 @@ func (st *genRandomState) start(tf *TableFunction, proc *process.Process, nthRow
 		if methodVec.GetType().Oid != types.T_varchar {
 			return moerr.NewInvalidInput(proc.Ctx, "gen_random method must be varchar")
 		}
-		if !methodVec.GetNulls().Contains(uint64(nthRow)) {
+		if !methodVec.IsNull(uint64(nthRow)) {
 			method = methodVec.GetStringAt(nthRow)
 		}
 	}
@@ -167,6 +167,10 @@ func (st *genRandomState) start(tf *TableFunction, proc *process.Process, nthRow
 		st.iMax, _, err = getInt64Value(proc, iMaxVec, nthRow, false, "gen_random iMax")
 		if err != nil {
 			return err
+		}
+		// Int63n panics on such a maximum. Without rows it is never called.
+		if st.iMax <= 0 && st.total > 0 {
+			return moerr.NewInvalidInput(proc.Ctx, "gen_random iMax must be positive")
 		}
 	} else {
 		if st.method == rMethodInt64N {
