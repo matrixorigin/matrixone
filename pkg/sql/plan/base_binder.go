@@ -2989,10 +2989,10 @@ func (b *baseBinder) numericColumnTypeInContext(
 
 // resolveTableBinding preserves the lazy default-database lookup for rewritten
 // tables. Qualified namespace matching belongs to BindContext.
-func (b *QueryBuilder) resolveTableBinding(ctx *BindContext, db, table string) (*Binding, bool) {
+func (builder *QueryBuilder) resolveTableBinding(ctx *BindContext, db, table string) (*Binding, bool) {
 	binding, ambiguous := ctx.resolveTableBinding(db, table)
-	if binding == nil && !ambiguous && db == "" && ctx.remapOption != nil && b != nil {
-		return ctx.resolveTableBinding(b.compCtx.DefaultDatabase(), table)
+	if binding == nil && !ambiguous && db == "" && ctx.remapOption != nil && builder != nil {
+		return ctx.resolveTableBinding(builder.compCtx.DefaultDatabase(), table)
 	}
 	return binding, ambiguous
 }
