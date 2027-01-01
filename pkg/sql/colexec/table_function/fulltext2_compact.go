@@ -81,6 +81,11 @@ func (u *fulltext2CompactState) start(tf *TableFunction, proc *process.Process, 
 		if !v.IsConst() {
 			return moerr.NewInternalError(proc.Ctx, "fulltext2_compact: args must be string constants")
 		}
+		// A constant NULL from an outer query has no value to read. Do not take
+		// it for a default: a merge with the wrong format drops the index content.
+		if len(v.GetData()) == 0 {
+			return moerr.NewInvalidInput(proc.Ctx, "fulltext2_compact: args cannot be NULL")
+		}
 	}
 	u.tblcfg = fulltext2.TableConfig{
 		DbName:        tf.ctr.argVecs[0].UnsafeGetStringAt(0),
