@@ -15,9 +15,9 @@
 package mock_executor
 
 import (
-	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -41,7 +41,7 @@ func NewResultPool(t testing.TB) *mpool.MPool {
 // Int64Result transfers ownership of one complete batch to the caller.
 func Int64Result(mp *mpool.MPool, cols ...[]int64) (executor.Result, error) {
 	if len(cols) == 0 {
-		return executor.Result{}, fmt.Errorf("mock result requires at least one column")
+		return executor.Result{}, moerr.NewInvalidInputNoCtx("mock result requires at least one column")
 	}
 	b := batch.NewWithSize(len(cols))
 	complete := false
@@ -53,7 +53,7 @@ func Int64Result(mp *mpool.MPool, cols ...[]int64) (executor.Result, error) {
 	b.SetRowCount(len(cols[0]))
 	for i, col := range cols {
 		if len(col) != b.RowCount() {
-			return executor.Result{}, fmt.Errorf("column %d has %d rows, expected %d", i, len(col), b.RowCount())
+			return executor.Result{}, moerr.NewInvalidInputNoCtxf("column %d has %d rows, expected %d", i, len(col), b.RowCount())
 		}
 		b.Vecs[i] = vector.NewVec(types.T_int64.ToType())
 		if err := vector.AppendFixedList(b.Vecs[i], col, nil, mp); err != nil {
