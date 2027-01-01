@@ -419,13 +419,8 @@ func initMoTableStatsConfig(
 
 		eng.dynamicCtx.de = eng
 
-		if eng.dynamicCtx.alphaTaskPool, err = ants.NewPool(
-			runtime.NumCPU(),
-			ants.WithNonblocking(false)); err != nil {
-			return
-		}
-
 		eng.dynamicCtx.conf = eng.config.statsConf
+		eng.dynamicCtx.scheduleChanged = make(chan struct{})
 
 		eng.dynamicCtx.conf.StatsUsingOldImpl = eng.dynamicCtx.conf.StatsUsingOldImpl || eng.dynamicCtx.conf.DisableStatsTask
 
@@ -460,8 +455,6 @@ func initMoTableStatsConfig(
 			},
 		}
 
-		eng.dynamicCtx.tblQueue = make(chan tablePair, options.DefaultBlockMaxRows*2)
-
 		eng.dynamicCtx.cleanDeletesQueue = make(chan struct{})
 		eng.dynamicCtx.updateForgottenQueue = make(chan struct{})
 		eng.dynamicCtx.insertNewTableQueue = make(chan struct{})
@@ -473,31 +466,10 @@ func initMoTableStatsConfig(
 
 		eng.dynamicCtx.tableStock.tbls = make([]tablePair, 0, 1)
 
-		{
-			eng.dynamicCtx.beta.executor = eng.dynamicCtx.betaTask
-			eng.dynamicCtx.gama.executor = eng.dynamicCtx.gamaTask
-
-			if eng.dynamicCtx.beta.taskPool, err = ants.NewPool(
-				runtime.NumCPU(),
-				ants.WithNonblocking(false),
-				ants.WithPanicHandler(func(e interface{}) {
-					logutil.Error(
-						logHeader,
-						zap.String("action", "beta.panic.handler"),
-						zap.Any("error", e))
-				})); err != nil {
-				return
-			}
-
-			if eng.dynamicCtx.gama.taskPool, err = ants.NewPool(
-				runtime.NumCPU(),
-				ants.WithNonblocking(false),
-				ants.WithPanicHandler(func(e interface{}) {
-					logutil.Error(
-						logHeader,
-						zap.String("action", "gama.panic.handler"),
-						zap.Any("error", e))
-				})); err != nil {
+		eng.dynamicCtx.beta.executor = eng.dynamicCtx.betaTask
+		eng.dynamicCtx.gama.executor = eng.dynamicCtx.gamaTask
+		if !eng.dynamicCtx.conf.DisableStatsTask {
+			if err = eng.dynamicCtx.initStatsPoolsLocked(); err != nil {
 				return
 			}
 		}
@@ -533,11 +505,14 @@ func initMoTableStatsConfig(
 
 		// beta task expect to be running on every cn.
 		// gama task expect to be running only on one cn.
-		eng.dynamicCtx.launchTask = func(name string) {
+		eng.dynamicCtx.launchTask = func(name string) error {
 			eng.dynamicCtx.Lock()
 			defer eng.dynamicCtx.Unlock()
 			if eng.dynamicCtx.closing || ctx.Err() != nil {
-				return
+				return context.Canceled
+			}
+			if err := eng.dynamicCtx.initStatsPoolsLocked(); err != nil {
+				return err
 			}
 
 			switch name {
@@ -547,47 +522,25 @@ func initMoTableStatsConfig(
 			case betaTaskName:
 				launch("beta task", &eng.dynamicCtx.beta)
 			}
+			return nil
 		}
 
 		eng.dynamicCtx.workers.Add(1)
 		go func() {
 			defer eng.dynamicCtx.workers.Done()
-			var (
-				start           = time.Now()
-				moServerStarted time.Time
-			)
-
-			defer func() {
-				logutil.Info(
-					logHeader,
-					zap.String("action", "wait.mo.service.started"),
-					zap.Duration("takes", moServerStarted.Sub(start)),
-				)
-			}()
-
+			start := time.Now()
 			newCtx := turn2SysCtx(ctx)
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-newCtx.Done():
+			for eng.dynamicCtx.waitStatsTick(newCtx, time.Second) == nil {
+				if eng.config.moServerStateChecker == nil || !eng.config.moServerStateChecker() {
+					continue
+				}
+				if !start.IsZero() {
+					logutil.Info(logHeader, zap.String("action", "wait.mo.service.started"), zap.Duration("takes", time.Since(start)))
+					start = time.Time{}
+				}
+				if eng.dynamicCtx.initCronTask(newCtx) {
+					eng.dynamicCtx.moStatsCronTaskInit.Store(true)
 					return
-				case <-ticker.C:
-					if eng.config.moServerStateChecker == nil || !eng.config.moServerStateChecker() {
-						continue
-					}
-
-					if moServerStarted.IsZero() {
-						moServerStarted = time.Now()
-					}
-
-					if eng.dynamicCtx.initCronTask(newCtx) {
-						eng.dynamicCtx.moStatsCronTaskInit.Store(true)
-						return
-					}
-
-					ticker.Reset(time.Second)
 				}
 			}
 		}()
@@ -597,6 +550,37 @@ func initMoTableStatsConfig(
 		eng.dynamicCtx.Close()
 	}
 	return err
+}
+
+// A disabled engine can still receive explicit recomputations. Allocate the
+// queue and pools once on first use and keep them until Close drains workers.
+func (d *dynamicCtx) initStatsPoolsLocked() error {
+	if d.alphaTaskPool != nil {
+		return nil
+	}
+	newPool := func(name string) (*ants.Pool, error) {
+		return ants.NewPool(runtime.NumCPU(), ants.WithPanicHandler(func(e any) {
+			logutil.Error(logHeader, zap.String("action", name+".panic.handler"), zap.Any("error", e))
+		}))
+	}
+	alpha, err := ants.NewPool(runtime.NumCPU())
+	if err != nil {
+		return err
+	}
+	beta, err := newPool("beta")
+	if err != nil {
+		alpha.Release()
+		return err
+	}
+	gama, err := newPool("gama")
+	if err != nil {
+		alpha.Release()
+		beta.Release()
+		return err
+	}
+	d.alphaTaskPool, d.beta.taskPool, d.gama.taskPool = alpha, beta, gama
+	d.tblQueue = make(chan tablePair, options.DefaultBlockMaxRows*2)
+	return nil
 }
 
 func (d *dynamicCtx) isBetaRun() bool {
@@ -679,12 +663,13 @@ func (ts taskState) String() string {
 type dynamicCtx struct {
 	sync.RWMutex
 
-	once      sync.Once
-	closeOnce sync.Once
-	workers   sync.WaitGroup
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closing   bool
+	once            sync.Once
+	closeOnce       sync.Once
+	workers         sync.WaitGroup
+	ctx             context.Context
+	cancel          context.CancelFunc
+	closing         bool
+	scheduleChanged chan struct{}
 
 	defaultConf MoTableStatsConfig
 	conf        MoTableStatsConfig
@@ -708,7 +693,7 @@ type dynamicCtx struct {
 	isMainRunner bool
 
 	beta, gama taskState
-	launchTask func(name string)
+	launchTask func(name string) error
 
 	alphaTaskPool *ants.Pool
 
@@ -755,6 +740,7 @@ func (d *dynamicCtx) Close() {
 	d.closeOnce.Do(func() {
 		d.Lock()
 		d.closing = true
+		d.notifyStatsScheduleLocked()
 		if d.cancel != nil {
 			d.cancel()
 		}
@@ -923,19 +909,45 @@ func (d *dynamicCtx) recomputing(ctx context.Context, para string) (string, erro
 	}
 }
 
-func (d *dynamicCtx) checkMoveOnTask() bool {
-	d.Lock()
-	defer d.Unlock()
+// Broadcast transitions to both cron initialization and collection. Read the
+// switch and its notification channel under the same lock to avoid lost wakeups.
+func (d *dynamicCtx) notifyStatsScheduleLocked() {
+	if d.scheduleChanged != nil {
+		close(d.scheduleChanged)
+		d.scheduleChanged = make(chan struct{})
+	}
+}
 
-	disable := d.conf.DisableStatsTask
+func (d *dynamicCtx) periodicStatsEnabled() bool {
+	d.RLock()
+	defer d.RUnlock()
+	return !d.closing && !d.conf.DisableStatsTask
+}
 
-	logutil.Info(
-		logHeader,
-		zap.String("action", "check.move.on"),
-		zap.Bool("state", disable),
-	)
-
-	return disable
+func (d *dynamicCtx) waitStatsTick(ctx context.Context, delay time.Duration) error {
+	for {
+		d.RLock()
+		disabled, changed, closing := d.conf.DisableStatsTask, d.scheduleChanged, d.closing
+		d.RUnlock()
+		if closing {
+			return context.Canceled
+		}
+		var tick <-chan time.Time
+		if !disabled {
+			tick = time.After(delay)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+			// Resume promptly even if the previous collection interval was long.
+			delay = time.Second
+		case <-tick:
+			if d.periodicStatsEnabled() {
+				return ctx.Err()
+			}
+		}
+	}
 }
 
 func (d *dynamicCtx) echoCurrentSetting(ok bool) string {
@@ -960,6 +972,9 @@ func (d *dynamicCtx) restoreDefaultSetting(ok bool) string {
 	d.Lock()
 	defer d.Unlock()
 
+	if d.conf.DisableStatsTask != d.defaultConf.DisableStatsTask {
+		d.notifyStatsScheduleLocked()
+	}
 	d.conf = d.defaultConf
 
 	return fmt.Sprintf("move_on(%v), use_old_impl(%v), force_update(%v)",
@@ -973,7 +988,10 @@ func (d *dynamicCtx) setMoveOnTask(newVal bool) string {
 	defer d.Unlock()
 
 	oldState := !d.conf.DisableStatsTask
-	d.conf.DisableStatsTask = !newVal
+	if oldState != newVal {
+		d.conf.DisableStatsTask = !newVal
+		d.notifyStatsScheduleLocked()
+	}
 
 	ret := fmt.Sprintf("move on: %v to %v", oldState, newVal)
 	logutil.Info(
@@ -1921,9 +1939,11 @@ func turn2SysCtx(ctx context.Context) context.Context {
 	return newCtx
 }
 
-func (d *dynamicCtx) LaunchMTSTasksForUT() {
-	d.launchTask(gamaTaskName)
-	d.launchTask(betaTaskName)
+func (d *dynamicCtx) LaunchMTSTasksForUT() error {
+	if err := d.launchTask(gamaTaskName); err != nil {
+		return err
+	}
+	return d.launchTask(betaTaskName)
 }
 
 func (d *dynamicCtx) cleanTableStock() {
@@ -1963,61 +1983,43 @@ func (d *dynamicCtx) tableStatsExecutor(
 			zap.String("exit by", fmt.Sprintf("%v", err)))
 	}()
 
-	var (
-		timeout bool
-		newCtx  = turn2SysCtx(ctx)
-
-		tickerDur     = time.Second
-		executeTicker = time.NewTicker(tickerDur)
-	)
-
+	newCtx := turn2SysCtx(ctx)
+	delay := time.Second
 	for {
-		select {
-		case <-newCtx.Done():
-			err = newCtx.Err()
-			return
-
-		case <-executeTicker.C:
-
-			if !d.moStatsCronTaskInit.Load() {
-				logutil.Info(logHeader,
-					zap.String("action", "table.stats.executor"),
-					zap.String("state", "waiting mo stats cron task init"))
-				continue
-			}
-
-			if d.checkMoveOnTask() {
-				continue
-			}
-
-			if err = d.prepare(newCtx, service, eng); err != nil {
-				return err
-			}
-
-			if timeout, err = d.runStatsCollectionRound(newCtx, service); err != nil {
-				logutil.Info(logHeader,
-					zap.String("source", "table stats top executor"),
-					zap.String("exit by alpha err", err.Error()))
-				return err
-			}
-
-			d.Lock()
-
-			executeTicker.Reset(d.conf.UpdateDuration)
-			if len(d.tableStock.tbls) > 0 && !timeout && err == nil {
-				// if alpha timeout, this round should mark as failed,
-				// skip the update of the special stats start.
-				if _, err = d.updateSpecialStatsStart(
-					ctx, service, eng, d.tableStock.specialTo, d.tableStock.specialFrom); err != nil {
-					d.Unlock()
-					return err
-				}
-			}
-
-			d.Unlock()
-
-			d.cleanTableStock()
+		if err = d.waitStatsTick(newCtx, delay); err != nil {
+			return err
 		}
+		if !d.moStatsCronTaskInit.Load() {
+			continue
+		}
+		if err = d.prepare(newCtx, service, eng); err != nil {
+			return err
+		}
+
+		timeout, err := d.runStatsCollectionRound(newCtx, service)
+		if err != nil {
+			logutil.Info(logHeader,
+				zap.String("source", "table stats top executor"),
+				zap.String("exit by alpha err", err.Error()))
+			return err
+		}
+
+		d.Lock()
+
+		delay = d.conf.UpdateDuration
+		if len(d.tableStock.tbls) > 0 && !timeout {
+			// if alpha timeout, this round should mark as failed,
+			// skip the update of the special stats start.
+			if _, err = d.updateSpecialStatsStart(
+				ctx, service, eng, d.tableStock.specialTo, d.tableStock.specialFrom); err != nil {
+				d.Unlock()
+				return err
+			}
+		}
+
+		d.Unlock()
+
+		d.cleanTableStock()
 	}
 }
 
@@ -2036,7 +2038,9 @@ func (d *dynamicCtx) prepare(
 ) (err error) {
 
 	// gama task running only on a specified cn
-	d.launchTask(gamaTaskName)
+	if err := d.launchTask(gamaTaskName); err != nil {
+		return err
+	}
 
 	d.Lock()
 	defer d.Unlock()
@@ -2183,7 +2187,9 @@ func (d *dynamicCtx) alphaTask(
 		return
 	}
 	// Start beta only when the retry contains work.
-	d.launchTask(betaTaskName)
+	if err := d.launchTask(betaTaskName); err != nil {
+		return false, err
+	}
 
 	wg := sync.WaitGroup{}
 
@@ -2871,9 +2877,11 @@ func (d *dynamicCtx) gamaTask(
 			return
 
 		case <-tickerA.C:
-			d.gama.taskPool.Submit(func() {
-				d.gamaUpdateForgotten(ctx, service, de, gamaLimit)
-			})
+			if d.periodicStatsEnabled() {
+				d.gama.taskPool.Submit(func() {
+					d.gamaUpdateForgotten(ctx, service, de, gamaLimit)
+				})
+			}
 			tickerA.Reset(randDuration(baseFactory))
 
 		case <-d.updateForgottenQueue:
@@ -2883,9 +2891,11 @@ func (d *dynamicCtx) gamaTask(
 			tickerA.Reset(randDuration(baseFactory))
 
 		case <-tickerB.C:
-			d.gama.taskPool.Submit(func() {
-				d.gamaCleanDeletes(ctx, de)
-			})
+			if d.periodicStatsEnabled() {
+				d.gama.taskPool.Submit(func() {
+					d.gamaCleanDeletes(ctx, de)
+				})
+			}
 			tickerB.Reset(randDuration(baseFactory))
 
 		case <-d.cleanDeletesQueue:
@@ -2896,9 +2906,11 @@ func (d *dynamicCtx) gamaTask(
 			tickerB.Reset(randDuration(baseFactory))
 
 		case <-tickerC.C:
-			d.gama.taskPool.Submit(func() {
-				d.gamaInsertNewTables(ctx, service, de)
-			})
+			if d.periodicStatsEnabled() {
+				d.gama.taskPool.Submit(func() {
+					d.gamaInsertNewTables(ctx, service, de)
+				})
+			}
 			tickerC.Reset(randDuration(baseFactory))
 
 		case <-d.insertNewTableQueue:
