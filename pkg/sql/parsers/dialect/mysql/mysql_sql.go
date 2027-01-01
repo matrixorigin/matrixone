@@ -21968,7 +21968,7 @@ yydefault:
 		var yyLOCAL tree.Statement
 //line mysql_sql.y:3724
 		{
-			name := yyDollar[2].cstrUnion()
+			name := tree.NewCStr(yylex.(*Lexer).GetDbOrTblName(yyDollar[2].cstrUnion().Origin()), 0)
 			secondaryRole := false
 			var secondaryRoleType tree.SecondaryRoleType = 0
 			var role *tree.Role
