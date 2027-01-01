@@ -49,8 +49,11 @@ var nextRoutineManagerTestServiceID atomic.Uint64
 
 func newRoutineManagerTestService(t *testing.T) string {
 	t.Helper()
-	return t.Name() + "/routine-manager-" +
+	service := t.Name() + "/routine-manager-" +
 		strconv.FormatUint(nextRoutineManagerTestServiceID.Add(1), 10)
+	// Register first so connections and the manager finish before their service is removed.
+	t.Cleanup(func() { serverVarsMap.Delete(service) })
+	return service
 }
 
 func newTestRoutineManager(t *testing.T, ctx context.Context) *RoutineManager {
