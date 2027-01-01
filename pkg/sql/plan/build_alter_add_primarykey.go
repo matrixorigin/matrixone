@@ -341,6 +341,10 @@ func applyAlterCopyKeyRebind(
 	if err != nil {
 		return err
 	}
+	return applyCopyForeignKeyRebinds(cctx, copyTableDef, alterCtx, rebinds)
+}
+
+func applyCopyForeignKeyRebinds(cctx CompilerContext, copyTableDef *TableDef, alterCtx *AlterTableContext, rebinds []foreignKeyBoundIndexRebind) error {
 	for _, rebind := range rebinds {
 		// Self-referencing children are recorded against the COPY's temporary
 		// name, but the rows that survive the relation transfer live under the
