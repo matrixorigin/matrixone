@@ -448,13 +448,11 @@ func TestRangeMarkConstantBuild(t *testing.T) {
 	}
 }
 
-func TestMarkProbeCheckedArithmetic(t *testing.T) {
+func TestMarkProbeFallibleResiduals(t *testing.T) {
 	keys := make([]int32, 33)
 	for i := range keys {
 		keys[i] = int32(i + 1)
 	}
-	want := make([]bool, len(keys))
-	want[0] = true
 	col := func(pos int32) *plan.Expr {
 		return &plan.Expr{
 			Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
@@ -472,26 +470,41 @@ func TestMarkProbeCheckedArithmetic(t *testing.T) {
 		{"+", math.MaxInt64, 1},
 		{"-", math.MinInt64, 1},
 		{"*", math.MaxInt64, 2},
+		{"time", math.MaxInt64, 0},
 	} {
 		for _, tc := range []struct {
 			name     string
 			window   int
 			buildKey int32
+			valid    bool
 		}{
-			{"indexed/excluded", 33, 99},
-			{"split/excluded", 32, 99},
-			{"indexed/matched", 33, 33},
-			{"split/matched", 32, 33},
+			{"indexed/excluded", 33, 99, false},
+			{"split/excluded", 32, 99, false},
+			{"indexed/matched", 33, 33, false},
+			{"split/matched", 32, 33, false},
+			{"indexed/valid", 33, 33, true},
+			{"split/valid", 32, 33, true},
 		} {
 			t.Run(op.name+"/"+tc.name, func(t *testing.T) {
 				join, proc, _ := markProbeWithBuild(t, keys, true, [][]int32{{1, tc.buildKey}})
 				build := join.ctr.mp.GetBatches()[0]
+				left, right := op.left, op.right
+				if tc.valid {
+					left, right = 3, 2
+				}
 				build.Vecs = append(build.Vecs,
-					testutil.MakeInt64Vector([]int64{3, op.left}, nil, proc.Mp()),
-					testutil.MakeInt64Vector([]int64{2, op.right}, nil, proc.Mp()))
+					testutil.MakeInt64Vector([]int64{3, left}, nil, proc.Mp()),
+					testutil.MakeInt64Vector([]int64{2, right}, nil, proc.Mp()))
 				join.RightTypes = append(join.RightTypes, types.T_int64.ToType(), types.T_int64.ToType())
-				value := markCall(t, op.name, col(1), col(2))
-				residual := markCall(t, "istrue", markCall(t, ">", value, zero))
+				var lhs, rhs *plan.Expr
+				if op.name == "time" {
+					lhs, rhs = markCall(t, "time", col(1)), markCall(t, "time", col(2))
+				} else {
+					lhs, rhs = markCall(t, op.name, col(1), col(2)), zero
+				}
+				residual := markCall(t, "istrue", markCall(t, ">", lhs, rhs))
+				want := make([]bool, len(keys))
+				want[0], want[32] = true, tc.valid
 				join.NonEqCond = colexec.RewriteFilterExprList([]*plan.Expr{join.NonEqCond, residual})
 				// One INT key and one boolean marker per output row.
 				join.ctr.resultBatchByteLimit = tc.window * 5
@@ -502,7 +515,7 @@ func TestMarkProbeCheckedArithmetic(t *testing.T) {
 					end := min(start+tc.window, len(keys))
 					res, err := vm.Exec(join, proc)
 					require.Equal(t, tc.window == 33, counter.evals == 0, "unexpected probe path")
-					if tc.buildKey == 33 && end == len(keys) {
+					if !tc.valid && tc.buildKey == 33 && end == len(keys) {
 						require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "got %v", err)
 						return
 					}

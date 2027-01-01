@@ -152,6 +152,18 @@ func TestCorrelatedExistsGuardedCast(t *testing.T) {
 			require.ErrorContains(t, queryErr(query), "out of range")
 		})
 
+		t.Run("TimeConversion", func(t *testing.T) {
+			exec(t, "CREATE TABLE o_time (k INT NOT NULL)")
+			exec(t, "CREATE TABLE i_time (k INT NOT NULL, v BIGINT NOT NULL, t TIME NOT NULL)")
+			exec(t, "INSERT INTO o_time VALUES (1), (2)")
+			exec(t, "INSERT INTO i_time VALUES (1, 123456, '00:00:00'), (99, 9223372036854775807, '00:00:00')")
+
+			const query = "SELECT EXISTS (SELECT 1 FROM i_time WHERE TIME(i_time.v) > i_time.t AND i_time.k = o_time.k) FROM o_time ORDER BY o_time.k"
+			require.Equal(t, []bool{true, false}, queryExistsColumn[bool](t, ctx, conn, query))
+			exec(t, "INSERT INTO o_time VALUES (99)")
+			require.ErrorContains(t, queryErr(query), "out of range")
+		})
+
 		// Indexed LoopJoin MARK residual path (>32 outer rows) + empty tables.
 		t.Run("IndexedMarkAndEmptyTables", func(t *testing.T) {
 			exec(t, "CREATE TABLE o_big (id INT PRIMARY KEY, k INT)")

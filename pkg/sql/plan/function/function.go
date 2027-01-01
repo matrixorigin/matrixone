@@ -559,6 +559,19 @@ func HasExecutionSideEffects(fid int32) bool {
 	return fid >= 0 && fid < int32(len(executionEffectIDs)) && executionEffectIDs[fid]
 }
 
+// IsTotalPredicateOperator reports whether the operator itself is safe on
+// every row. Its arguments still need their own checks in both the planner
+// and the expression executor.
+func IsTotalPredicateOperator(name string) bool {
+	switch name {
+	case "coalesce", "ifnull", "case", "isnull", "isnotnull", "istrue", "isnottrue", "isfalse", "isnotfalse", "not",
+		"and", "or", "=", "<=>", "<>", "!=", "<", "<=", ">", ">=":
+		return true
+	default:
+		return false
+	}
+}
+
 // EvaluationCountMatters reports calls for which evaluating once per input
 // row instead of once per matching pair can change observable behavior.
 // CannotFold also covers stable conversions and session inputs, so it

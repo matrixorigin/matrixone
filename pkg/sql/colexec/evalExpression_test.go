@@ -2553,20 +2553,18 @@ func TestLogicalShortCircuitFallibleOperands(t *testing.T) {
 	lit2 := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}}}
 	lit0 := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}}}
 
-	t.Run("AND guards signed ABS overflow only on excluded rows", func(t *testing.T) {
-		colV := &plan.Expr{Typ: colK.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
+	checkGuard := func(t *testing.T, values *vector.Vector, rhs *plan.Expr) {
+		t.Helper()
+		bat := batch.NewWithSize(2)
+		defer bat.Clean(proc.Mp())
+		bat.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2}, nil, proc.Mp())
+		bat.Vecs[1] = values
+		bat.SetRowCount(2)
+
 		guard := bindCall(t, "<", colK, lit2)
-		rhs := bindCall(t, ">", bindCall(t, "abs", colV), lit0)
 		exec, err := NewExpressionExecutor(proc, bindCall(t, "and", guard, rhs))
 		require.NoError(t, err)
 		defer exec.Free()
-
-		bat := batch.NewWithSize(2)
-		bat.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2}, nil, proc.Mp())
-		bat.Vecs[1] = testutil.MakeInt64Vector([]int64{-1, math.MinInt64}, nil, proc.Mp())
-		bat.SetRowCount(2)
-		defer bat.Clean(proc.Mp())
-
 		out, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
 		require.NoError(t, err)
 		require.Equal(t, []bool{true, false}, vector.MustFixedColNoTypeCheck[bool](out))
@@ -2574,6 +2572,18 @@ func TestLogicalShortCircuitFallibleOperands(t *testing.T) {
 		vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])[1] = 1
 		_, err = exec.Eval(proc, []*batch.Batch{bat}, nil)
 		require.Error(t, err)
+	}
+
+	t.Run("AND guards signed ABS overflow only on excluded rows", func(t *testing.T) {
+		colV := &plan.Expr{Typ: colK.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
+		rhs := bindCall(t, ">", bindCall(t, "abs", colV), lit0)
+		checkGuard(t, testutil.MakeInt64Vector([]int64{-1, math.MinInt64}, nil, proc.Mp()), rhs)
+	})
+
+	t.Run("AND guards string to DATE conversion", func(t *testing.T) {
+		colV := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
+		rhs := bindCall(t, "isnotnull", bindCall(t, "date", colV))
+		checkGuard(t, testutil.MakeVarcharVector([]string{"2026-01-01", "invalid"}, nil, proc.Mp()), rhs)
 	})
 
 	t.Run("AND skips invalid explicit signed cast on false and NULL keys", func(t *testing.T) {

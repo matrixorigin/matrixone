@@ -231,9 +231,9 @@ func NewExpressionExecutorWithAllocation(
 			switch {
 			case executor.rowScopedDiagnostics:
 				executor.effects = rowDiagnostics
-			case function.HasExecutionSideEffects(executor.fid):
+			case function.EvaluationCountMatters(overloadID, t.F.Args...):
 				executor.effects = executionSideEffect
-			case executor.diagnosticIntegerCast || functionMayFailOnRow(executor.fid, t.F):
+			case executor.diagnosticIntegerCast || !operatorIsTotal(executor.fid, t.F):
 				executor.effects = fallibleOperation
 			}
 			executor.evalFn, executor.resetFn, executor.freeFn, executor.retainedBytesFn = overload.GetExecuteMethod()
@@ -290,41 +290,23 @@ func executorEffects(executor ExpressionExecutor) logicalEffects {
 	}
 }
 
-// functionMayFailOnRow identifies arithmetic and conversion errors that
-// require logical short-circuiting even without row-scoped diagnostics.
-func functionMayFailOnRow(fid int32, fn *plan.Function) bool {
+// Only proven total operators can run on rows rejected by an earlier
+// conjunct. Defaulting new conversions to eager evaluation made errors
+// depend on whether a MARK probe used the index or the ordinary scan.
+func operatorIsTotal(fid int32, fn *plan.Function) bool {
 	switch fid {
-	case function.PLUS, function.MINUS, function.MULTI, function.DIV, function.INTEGER_DIV, function.MOD:
-		// Binary arithmetic can overflow even when both inputs are non-NULL.
-		return true
-	case function.ABS:
-		// Negating the minimum signed integer overflows.
-		return fn != nil && len(fn.Args) == 1 && types.T(fn.Args[0].Typ.Id).IsSignedInt()
-	case function.CAST, function.CAST_STRICT, function.CAST_ASSIGN:
-		if fn == nil || len(fn.Args) != 2 {
-			return true
+	case function.LOWER, function.UPPER, function.LENGTH, function.LENGTH_UTF8, function.REVERSE:
+		return len(fn.Args) == 1 && types.T(fn.Args[0].Typ.Id).IsMySQLString()
+	case function.CAST:
+		if len(fn.Args) != 2 || fn.Args[1].GetT() == nil {
+			return false
 		}
 		from := types.T(fn.Args[0].Typ.Id)
 		to := types.T(fn.Args[1].Typ.Id)
-		if from == to && !to.IsMySQLString() &&
-			to != types.T_decimal64 && to != types.T_decimal128 && to != types.T_decimal256 && to != types.T_bit {
-			return false
-		}
-		if from.IsInteger() && (to == types.T_float32 || to == types.T_float64) {
-			return false
-		}
-		if from.IsSignedInt() && to.IsSignedInt() && to.TypeLen() >= from.TypeLen() {
-			return false
-		}
-		if from.IsUnsignedInt() && to.IsUnsignedInt() && to.TypeLen() >= from.TypeLen() {
-			return false
-		}
-		if from.IsUnsignedInt() && to.IsSignedInt() && to.TypeLen() > from.TypeLen() {
-			return false
-		}
-		return true
+		return from.IsInteger() && to.IsInteger() &&
+			from.IsSignedInt() == to.IsSignedInt() && from.TypeLen() <= to.TypeLen()
 	default:
-		return false
+		return function.IsTotalPredicateOperator(fn.GetFunc().GetObjName())
 	}
 }
 
