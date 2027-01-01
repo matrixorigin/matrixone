@@ -44,5 +44,22 @@ id  ¦  int  ¦  YES  ¦    ¦  null
 execute meta_tables;
 ➤ Tables_in_show_meta_db[12,-1,0]  𝄀
 allowed
+create role meta_parent, meta_leaf;
+grant meta_parent to show_meta_role;
+grant meta_leaf to meta_parent;
+create database other_meta_db;
+grant show tables on database other_meta_db to meta_leaf;
+execute meta_tables;
+➤ Tables_in_show_meta_db[12,-1,0]  𝄀
+allowed
+grant show tables on database show_meta_db to meta_leaf;
+execute meta_tables;
+➤ Tables_in_show_meta_db[12,-1,0]  𝄀
+allowed  𝄀
+denied
+revoke meta_leaf from meta_parent;
+execute meta_tables;
+➤ Tables_in_show_meta_db[12,-1,0]  𝄀
+allowed
 deallocate prepare meta_tables;
 drop account show_meta_acc;
