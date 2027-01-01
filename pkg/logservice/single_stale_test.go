@@ -25,6 +25,7 @@ import (
 	"github.com/lni/goutils/leaktest"
 	"github.com/lni/vfs"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
@@ -34,20 +35,12 @@ import (
 func TestRestartKeepsLiveReplicaWithOneStaleReply(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	logger, _ := captureLogger()
-	s1, s2, s3, cfg1, cfg2, cfg3 := buildZombieCluster(t, logger)
-	services := []*Service{s1, s2, s3}
-	configs := []Config{cfg1, cfg2, cfg3}
-	closed := [3]bool{}
-	defer func() {
-		for i, s := range services {
-			if !closed[i] {
-				require.NoError(t, s.Close())
-			}
-			vfs.ReportLeakedFD(configs[i].FS, t)
-		}
-	}()
+	// Registered after leaktest, so every service closes before the leak check.
+	f := newZombieFixture(t)
+	defer f.closeAll()
+	s1, s2, s3, cfg1, cfg2, cfg3 := buildZombieClusterWith(t, logger, f.add)
 	peers := map[uint64]dragonboat.Target{1: s1.ID(), 2: s2.ID(), 3: s3.ID()}
-	for i, s := range services {
+	for i, s := range []*Service{s1, s2, s3} {
 		require.NoError(t, s.store.startReplica(1, uint64(i+1), peers, false))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -59,8 +52,7 @@ func TestRestartKeepsLiveReplicaWithOneStaleReply(t *testing.T) {
 		return err == nil && len(membership.Nodes) == 3
 	}, 5*time.Second, 20*time.Millisecond)
 	require.Contains(t, membership.Nodes, uint64(3), "replica 3 is a committed voting member")
-	require.NoError(t, s3.Close())
-	closed[2] = true
+	f.close(s3)
 
 	original := getShardMembershipFn
 	defer func() { getShardMembershipFn = original }()
@@ -74,9 +66,7 @@ func TestRestartKeepsLiveReplicaWithOneStaleReply(t *testing.T) {
 		}
 		return nil, 0, false, context.DeadlineExceeded
 	}
-	s3b := restartService3(t, cfg3, logger)
-	services[2] = s3b
-	closed[2] = false
+	s3b := f.restart(cfg3, logger)
 
 	require.False(t, s3b.store.isSkippedZombie(1, 3))
 
@@ -95,24 +85,14 @@ func TestRestartKeepsLiveReplicaWithOneStaleReply(t *testing.T) {
 func TestHAKeeperRestartWithSingleStaleSeedRegainsQuorum(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	logger, _ := captureLogger()
-	s1, s2, s3, cfg1, cfg2, cfg3 := buildZombieCluster(t, logger)
-	services := []*Service{s1, s2, s3}
-	configs := []Config{cfg1, cfg2, cfg3}
-	closed := [3]bool{}
-	defer func() {
-		for i, s := range services {
-			if !closed[i] {
-				require.NoError(t, s.Close())
-			}
-			vfs.ReportLeakedFD(configs[i].FS, t)
-		}
-	}()
+	// Registered after leaktest, so every service closes before the leak check.
+	f := newZombieFixture(t)
+	defer f.closeAll()
+	s1, s2, s3, cfg1, cfg2, cfg3 := buildZombieClusterWith(t, logger, f.add)
 	waitLeader(t, []*store{s1.store, s2.store, s3.store}, 10*time.Second)
 	transferLeaderTo(t, s2.store, 2)
-	require.NoError(t, s3.Close())
-	closed[2] = true
-	require.NoError(t, s1.Close())
-	closed[0] = true
+	f.close(s3)
+	f.close(s1)
 
 	cfg3.HAKeeperClientConfig.ServiceAddresses = []string{cfg2.LogServiceServiceAddr()}
 	original := getShardMembershipFn
@@ -128,9 +108,7 @@ func TestHAKeeperRestartWithSingleStaleSeedRegainsQuorum(t *testing.T) {
 		require.Equal(t, cfg1.LogServiceServiceAddr(), address)
 		return nil, 0, false, context.DeadlineExceeded
 	}
-	s3b := restartService3(t, cfg3, logger)
-	services[2] = s3b
-	closed[2] = false
+	s3b := f.restart(cfg3, logger)
 	getShardMembershipFn = original
 	require.False(t, s3b.store.isSkippedZombie(hakeeper.DefaultHAKeeperShardID, 3))
 
@@ -155,20 +133,12 @@ func TestHAKeeperRestartWithSingleStaleSeedRegainsQuorum(t *testing.T) {
 func TestRestartSkipsDataReplicaRemovedFromRaft(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	logger, _ := captureLogger()
-	s1, s2, s3, cfg1, cfg2, cfg3 := buildZombieCluster(t, logger)
-	services := []*Service{s1, s2, s3}
-	configs := []Config{cfg1, cfg2, cfg3}
-	closed := [3]bool{}
-	defer func() {
-		for i, s := range services {
-			if !closed[i] {
-				require.NoError(t, s.Close())
-			}
-			vfs.ReportLeakedFD(configs[i].FS, t)
-		}
-	}()
+	// Registered after leaktest, so every service closes before the leak check.
+	f := newZombieFixture(t)
+	defer f.closeAll()
+	s1, s2, s3, cfg1, cfg2, cfg3 := buildZombieClusterWith(t, logger, f.add)
 	peers := map[uint64]dragonboat.Target{1: s1.ID(), 2: s2.ID(), 3: s3.ID()}
-	for i, s := range services {
+	for i, s := range []*Service{s1, s2, s3} {
 		require.NoError(t, s.store.startReplica(1, uint64(i+1), peers, false))
 	}
 	require.Eventually(t, func() bool {
@@ -177,8 +147,7 @@ func TestRestartSkipsDataReplicaRemovedFromRaft(t *testing.T) {
 		membership, err := s1.store.nh.SyncGetShardMembership(ctx, 1)
 		return err == nil && len(membership.Nodes) == 3
 	}, 5*time.Second, 20*time.Millisecond)
-	require.NoError(t, s3.Close())
-	closed[2] = true
+	f.close(s3)
 
 	require.Eventually(t, func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -205,9 +174,7 @@ func TestRestartSkipsDataReplicaRemovedFromRaft(t *testing.T) {
 		}
 		return nil, 0, false, context.DeadlineExceeded
 	}
-	s3b := restartService3(t, cfg3, logger)
-	services[2] = s3b
-	closed[2] = false
+	s3b := f.restart(cfg3, logger)
 
 	require.True(t, s3b.store.isSkippedZombie(1, 3), "a replica removed from Raft must stay stopped")
 	_, active := s3b.store.startedReplicaIDs()[1][3]
@@ -237,22 +204,14 @@ func TestRestartResumesNewestLocalReplica(t *testing.T) {
 func testRestartResumesNewestLocalReplica(t *testing.T, shardID uint64, replacements []uint64) {
 	defer leaktest.AfterTest(t)()
 	logger, _ := captureLogger()
-	s1, s2, s3, cfg1, cfg2, cfg3 := buildZombieCluster(t, logger)
-	services := []*Service{s1, s2, s3}
-	configs := []Config{cfg1, cfg2, cfg3}
-	closed := [3]bool{}
-	defer func() {
-		for i, s := range services {
-			if !closed[i] {
-				require.NoError(t, s.Close())
-			}
-			vfs.ReportLeakedFD(configs[i].FS, t)
-		}
-	}()
+	// Registered after leaktest, so every service closes before the leak check.
+	f := newZombieFixture(t)
+	defer f.closeAll()
+	s1, s2, s3, cfg1, _, cfg3 := buildZombieClusterWith(t, logger, f.add)
 	store3 := s3.ID()
 	peers := map[uint64]dragonboat.Target{1: s1.ID(), 2: s2.ID(), 3: store3}
 	if shardID != hakeeper.DefaultHAKeeperShardID {
-		for i, s := range services {
+		for i, s := range []*Service{s1, s2, s3} {
 			require.NoError(t, s.store.startReplica(shardID, uint64(i+1), peers, false))
 		}
 	}
@@ -279,9 +238,9 @@ func testRestartResumesNewestLocalReplica(t *testing.T, shardID uint64, replacem
 	}
 	replaced := make([]uint64, 0, len(replacements))
 	active := uint64(3)
+	store3Svc := s3
 	for _, next := range replacements {
-		require.NoError(t, services[2].Close())
-		closed[2] = true
+		f.close(store3Svc)
 		// Replace the active replica on store 3 with the next ID.
 		require.Eventually(t, func() bool {
 			m, err := membership(s1)
@@ -308,9 +267,8 @@ func testRestartResumesNewestLocalReplica(t *testing.T, shardID uint64, replacem
 		getShardMembershipFn = func(_ context.Context, _, _ string, querying uint64) (map[uint64]string, uint64, bool, error) {
 			return view(querying), 1, true, nil
 		}
-		s3b := restartService3(t, cfg3, logger)
-		services[2] = s3b
-		closed[2] = false
+		s3b := f.restart(cfg3, logger)
+		store3Svc = s3b
 		getShardMembershipFn = original
 		for _, id := range replaced {
 			require.True(t, s3b.store.isSkippedZombie(shardID, id), "a quorum confirms replica %d was removed", id)
@@ -329,10 +287,8 @@ func testRestartResumesNewestLocalReplica(t *testing.T, shardID uint64, replacem
 			return present
 		}, 10*time.Second, 50*time.Millisecond, "replica %d should join", next)
 	}
-	require.NoError(t, services[2].Close())
-	closed[2] = true
-	require.NoError(t, s2.Close())
-	closed[1] = true
+	f.close(store3Svc)
+	f.close(s2)
 
 	// Voter 2 is down, so no peer can confirm that the older replicas were
 	// removed.
@@ -342,9 +298,7 @@ func testRestartResumesNewestLocalReplica(t *testing.T, shardID uint64, replacem
 		}
 		return view(querying), 1, true, nil
 	}
-	s3c := restartService3(t, cfg3, logger)
-	services[2] = s3c
-	closed[2] = false
+	s3c := f.restart(cfg3, logger)
 	getShardMembershipFn = original
 
 	for _, id := range replaced {
@@ -365,4 +319,64 @@ func testRestartResumesNewestLocalReplica(t *testing.T, shardID uint64, replacem
 		_, running := s3c.store.startedReplicaIDs()[shardID][active]
 		return running
 	}, 5*time.Second, 20*time.Millisecond)
+}
+
+// zombieFixture owns every service a restart test starts. Each service is
+// registered as soon as NewService returns it. An explicit close records the
+// release before checking its result, and closeAll attempts every outstanding
+// close, reporting failures without stopping, so one failed close or assertion
+// cannot leak the remaining services.
+type zombieFixture struct {
+	t    *testing.T
+	svcs []*Service
+	open []bool
+	fss  []vfs.FS
+}
+
+func newZombieFixture(t *testing.T) *zombieFixture {
+	return &zombieFixture{t: t}
+}
+
+func (f *zombieFixture) add(s *Service, fs vfs.FS) {
+	f.svcs = append(f.svcs, s)
+	f.open = append(f.open, true)
+	for _, known := range f.fss {
+		if known == fs {
+			return
+		}
+	}
+	f.fss = append(f.fss, fs)
+}
+
+func (f *zombieFixture) close(s *Service) {
+	f.t.Helper()
+	for i, owned := range f.svcs {
+		if owned == s && f.open[i] {
+			f.open[i] = false
+			require.NoError(f.t, s.Close())
+			return
+		}
+	}
+	f.t.Fatalf("service %s is not open in this fixture", s.ID())
+}
+
+func (f *zombieFixture) restart(cfg Config, zlog *zap.Logger) *Service {
+	f.t.Helper()
+	s := restartService3(f.t, cfg, zlog)
+	f.add(s, cfg.FS)
+	return s
+}
+
+func (f *zombieFixture) closeAll() {
+	for i, s := range f.svcs {
+		if f.open[i] {
+			f.open[i] = false
+			if err := s.Close(); err != nil {
+				f.t.Errorf("close service %d: %v", i, err)
+			}
+		}
+	}
+	for _, fs := range f.fss {
+		vfs.ReportLeakedFD(fs, f.t)
+	}
 }
