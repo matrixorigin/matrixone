@@ -4904,10 +4904,9 @@ func TestJSONDecimalCastBindings(t *testing.T) {
 				require.True(t, out.IsNull(2))
 			}
 		}
-		for _, reserved := range []int32{12, 13} {
-			_, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", args, reserved)
-			require.Error(t, err)
-		}
+		// CAST 13 remains reserved for 4.2-dev (CAST 12 is TextTimeCastOverload on main).
+		_, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", args, 13)
+		require.Error(t, err)
 	}
 }
 

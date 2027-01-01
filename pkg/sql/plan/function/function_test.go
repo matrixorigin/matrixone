@@ -1474,7 +1474,7 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 			wantStable := temporalScalar || stable[int32(fn.functionId)] && ov.IsVolatile()
 			require.Equal(t, wantStable, ov.executionStable, "function %d overload %d", fn.functionId, index)
 			unstable, known := GetFunctionValueUnstableByID(id)
-			if fn.functionId == CAST && (index == 12 || index == 13) {
+			if fn.functionId == CAST && index == 13 {
 				require.False(t, known, "4.2-only cast overload %d", index)
 				continue
 			}
