@@ -236,7 +236,9 @@ func callTaskStorage[T any](s *refreshableTaskStorage, ctx context.Context, call
 		return zero, address, ErrNotReady
 	}
 	defer h.release()
-	if err := h.store.PingContext(ctx); err != nil {
+	// The operation itself checks connectivity. A preflight may use another
+	// pooled connection and cannot establish that the operation will succeed.
+	if err := ctx.Err(); err != nil {
 		return zero, address, err
 	}
 	value, err := call(h.store)
@@ -442,8 +444,8 @@ func (s *refreshableTaskStorage) withCDCLease(ctx context.Context, call func(Tas
 		err = cdcTaskStorageError(ErrNotReady, false)
 	} else {
 		defer h.release()
-		if pingErr := h.store.PingContext(ctx); pingErr != nil {
-			err = cdcTaskStorageError(pingErr, false)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = cdcTaskStorageError(ctxErr, false)
 		} else {
 			ok, err = call(h.store)
 		}

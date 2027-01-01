@@ -268,7 +268,7 @@ func TestMoTableStatsMoCtl2(t *testing.T) {
 	defer p.Close()
 
 	e := p.D.Engine
-	e.LaunchMTSTasksForUT()
+	require.NoError(t, e.LaunchMTSTasksForUT())
 
 	ret := requireMoStatsControl(t, e, "recomputing:0")
 	fmt.Println(ret)

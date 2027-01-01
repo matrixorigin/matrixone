@@ -52,7 +52,7 @@ func TestTableStatsExecutorDetachesStockFromAlphaTask(t *testing.T) {
 		// consumes d.tblQueue: betaTask's own onlyUpdateTS batch path sends a
 		// second Done per such pair, a separate latent behavior this test
 		// avoids.
-		eng.dynamicCtx.launchTask = func(string) {}
+		eng.dynamicCtx.launchTask = func(string) error { return nil }
 		// With no beta reported running, alphaTask returns timeout=true one
 		// tick after a tiny batch (the not-running-beta shortcut in its
 		// len(tbls)==0 branch), and a descheduled test goroutine would turn
@@ -356,7 +356,7 @@ func newStockRoundFixture(t *testing.T, size, slack int) (*dynamicCtx, []tablePa
 	require.NoError(t, initMoTableStatsConfig(t.Context(), eng))
 	t.Cleanup(func() { require.NoError(t, eng.Close()) })
 	d := &eng.dynamicCtx
-	d.launchTask = func(string) {}
+	d.launchTask = func(string) error { return nil }
 	d.Lock()
 	d.beta.running = true
 	d.tableStock.tbls = make([]tablePair, size, size+slack)

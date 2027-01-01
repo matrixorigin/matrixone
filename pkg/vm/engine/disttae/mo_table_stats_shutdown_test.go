@@ -17,8 +17,11 @@ package disttae
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -191,4 +194,128 @@ func TestMoTableStatsOnlyTimestampAcknowledgedOnce(t *testing.T) {
 		t.Fatal("timestamp update was acknowledged twice")
 	default:
 	}
+}
+
+func TestMoTableStatsDisabledSchedule(t *testing.T) {
+	oldRows, oldSize := function.GetMoTableRowsFunc.Load(), function.GetMoTableSizeFunc.Load()
+	defer function.GetMoTableRowsFunc.Store(oldRows)
+	defer function.GetMoTableSizeFunc.Store(oldSize)
+	synctest.Test(t, func(t *testing.T) {
+		e := &Engine{}
+		e.config.statsConf.DisableStatsTask = true
+		checks := 0
+		e.config.moServerStateChecker = func() bool { checks++; return false }
+		require.NoError(t, initMoTableStatsConfig(t.Context(), e))
+		defer e.CloseStats()
+		d := &e.dynamicCtx
+		require.Nil(t, d.alphaTaskPool)
+		require.Nil(t, d.beta.taskPool)
+		require.Nil(t, d.gama.taskPool)
+		require.Nil(t, d.tblQueue)
+
+		// Cron initialization and collection must both observe each transition.
+		ticks := make(chan error, 1)
+		wait := func() { ticks <- d.waitStatsTick(t.Context(), time.Hour) }
+		go wait()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.Zero(t, checks)
+		require.Empty(t, ticks)
+		for i := 1; i <= 2; i++ {
+			d.setMoveOnTask(true)
+			synctest.Wait()
+			time.Sleep(500 * time.Millisecond)
+			d.setMoveOnTask(true)
+			time.Sleep(600 * time.Millisecond)
+			synctest.Wait()
+			require.Equal(t, i, checks)
+			require.Len(t, ticks, 1)
+			require.NoError(t, <-ticks)
+			go wait()
+			synctest.Wait()
+			d.restoreDefaultSetting(true)
+			time.Sleep(2 * time.Hour)
+			synctest.Wait()
+			require.Equal(t, i, checks)
+			require.Empty(t, ticks)
+		}
+		// The task runner supplies its own context. Engine shutdown must
+		// also wake a paused collector when that context is still live.
+		done := make(chan error, 1)
+		go func() { done <- d.tableStatsExecutor(t.Context(), e.service, e) }()
+		synctest.Wait()
+		e.CloseStats()
+		require.ErrorIs(t, <-ticks, context.Canceled)
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+}
+
+func TestMoTableStatsDisabledExplicitWork(t *testing.T) {
+	oldRows, oldSize := function.GetMoTableRowsFunc.Load(), function.GetMoTableSizeFunc.Load()
+	defer function.GetMoTableRowsFunc.Store(oldRows)
+	defer function.GetMoTableSizeFunc.Store(oldSize)
+	e := &Engine{}
+	e.config.statsConf.DisableStatsTask = true
+	e.config.ieFactory = func() ie.InternalExecutor {
+		return statsDispatchExecutor{err: errors.New("explicit update reached storage")}
+	}
+	require.NoError(t, initMoTableStatsConfig(t.Context(), e))
+	defer e.CloseStats()
+	d := &e.dynamicCtx
+	_, err := d.alphaTask(t.Context(), e.service, []tablePair{{valid: true, onlyUpdateTS: true}}, "explicit")
+	require.ErrorContains(t, err, "explicit update reached storage")
+	require.False(t, d.periodicStatsEnabled())
+	require.True(t, d.isBetaRun())
+	pool := d.beta.taskPool
+	require.NoError(t, d.LaunchMTSTasksForUT())
+	require.Same(t, pool, d.beta.taskPool)
+	e.CloseStats()
+	require.ErrorIs(t, d.LaunchMTSTasksForUT(), context.Canceled)
+}
+
+func TestMoTableStatsResumeCollectionAndMaintenance(t *testing.T) {
+	oldRows, oldSize := function.GetMoTableRowsFunc.Load(), function.GetMoTableSizeFunc.Load()
+	defer function.GetMoTableRowsFunc.Store(oldRows)
+	defer function.GetMoTableSizeFunc.Store(oldSize)
+	synctest.Test(t, func(t *testing.T) {
+		e := &Engine{}
+		d := &e.dynamicCtx
+		e.config.statsConf.DisableStatsTask = true
+		e.config.statsConf.CorrectionDuration = time.Minute
+		e.config.moServerStateChecker = func() bool { return true }
+		var queries atomic.Int64
+		failed := errors.New("collection reached storage")
+		e.config.ieFactory = func() ie.InternalExecutor {
+			return accountSizeExecutor{query: func(_ context.Context, sql string) ie.InternalExecResult {
+				queries.Add(1)
+				if strings.Contains(sql, "sys_cron_task") {
+					return accountSizeResult{rows: [][]any{{int64(1)}}}
+				}
+				return accountSizeResult{err: failed}
+			}}
+		}
+		require.NoError(t, initMoTableStatsConfig(t.Context(), e))
+		defer e.CloseStats()
+		done := make(chan error, 1)
+		go func() { done <- d.tableStatsExecutor(t.Context(), e.service, e) }()
+		time.Sleep(time.Minute)
+		require.Zero(t, queries.Load())
+		d.setMoveOnTask(true)
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		require.Len(t, done, 1)
+		require.ErrorIs(t, <-done, failed)
+		require.Equal(t, int64(2), queries.Load())
+
+		// Gama is already running. Let all three jittered maintenance
+		// intervals elapse while paused, then resume without relaunching it.
+		d.setMoveOnTask(false)
+		time.Sleep(61 * time.Minute)
+		synctest.Wait()
+		require.Equal(t, int64(2), queries.Load())
+		d.setMoveOnTask(true)
+		time.Sleep(61 * time.Minute)
+		synctest.Wait()
+		require.Greater(t, queries.Load(), int64(2))
+	})
 }

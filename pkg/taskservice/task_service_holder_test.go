@@ -597,7 +597,7 @@ func TestRefreshTaskStoragePingHeartbeatAndUpdateCdc(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	store := NewMemTaskStorage()
+	store := &leaseRefreshStorage{TaskStorage: NewMemTaskStorage()}
 	stores := map[string]TaskStorage{
 		"s1": store,
 	}
@@ -630,6 +630,11 @@ func TestRefreshTaskStoragePingHeartbeatAndUpdateCdc(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, affected)
 	require.Equal(t, "s1", *lastAddress)
+	_, err = s.QueryAsyncTask(ctx)
+	require.NoError(t, err)
+	_, err = s.ClaimCDCRestart(ctx, dt, "", time.Time{})
+	require.NoError(t, err)
+	require.Equal(t, int32(1), store.pings.Load(), "only explicit PingContext should ping")
 }
 
 func TestRefreshTaskStorageErrNotReadyBranches(t *testing.T) {
@@ -712,11 +717,15 @@ func (f *testStorageFactory) Create(address string) (TaskStorage, error) {
 
 type leaseRefreshStorage struct {
 	TaskStorage
+	pings  atomic.Int32
 	err    error
 	closes atomic.Int32
 }
 
-func (s *leaseRefreshStorage) PingContext(ctx context.Context) error { return ctx.Err() }
+func (s *leaseRefreshStorage) PingContext(ctx context.Context) error {
+	s.pings.Add(1)
+	return ctx.Err()
+}
 
 func (s *leaseRefreshStorage) UpdateOwnedCDCTask(ctx context.Context, _ CDCTaskOwner, _ CDCTaskTransition, mutate func(context.Context, SqlExecutor) error) error {
 	if mutate != nil {
@@ -934,6 +943,15 @@ func TestCanceledTaskCallsDoNotRefresh(t *testing.T) {
 		require.ErrorIs(t, err, ctx.Err())
 		_, err = s.UpdateCDCTask(ctx, task.TaskStatus_Running, nil)
 		require.ErrorIs(t, err, ctx.Err())
+		err = s.UpdateOwnedCDCTask(ctx, CDCTaskOwner{}, CDCTaskTransition{}, func(context.Context, SqlExecutor) error {
+			t.Fatal("a canceled lease must not execute the mutation")
+			return nil
+		})
+		var storageErr *CDCTaskStorageError
+		require.ErrorAs(t, err, &storageErr)
+		require.ErrorIs(t, err, ctx.Err())
+		require.False(t, storageErr.CommitUnknown)
+		require.Zero(t, store.pings.Load())
 		require.Empty(t, s.refreshC)
 	}
 }
@@ -952,4 +970,27 @@ func TestCanceledTaskBeforeFirstInstallation(t *testing.T) {
 	_, err = s.QueryDaemonTask(t.Context())
 	require.ErrorIs(t, err, ErrNotReady)
 	require.Len(t, s.refreshC, 1)
+}
+
+func TestRefreshTaskStorageAfterWriteFailure(t *testing.T) {
+	failed := errors.New("connection lost")
+	first := &updateCDCTaskStorage{TaskStorage: NewMemTaskStorage(), errs: []error{failed}}
+	next := &updateCDCTaskStorage{TaskStorage: NewMemTaskStorage()}
+	address := "first"
+	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) { return address, nil },
+		&testStorageFactory{stores: map[string]TaskStorage{"first": first, "next": next}},
+	).(*refreshableTaskStorage)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+	token := s.mu.lastAddress
+	address = "next"
+	_, err := s.UpdateCDCTask(t.Context(), task.TaskStatus_Canceled, nil)
+	require.ErrorIs(t, err, failed)
+	waitForStorageReplacement(t, s, token)
+	require.Equal(t, 1, first.calls)
+	require.Zero(t, next.calls, "a failed write must not be replayed")
+	_, err = s.UpdateCDCTask(t.Context(), task.TaskStatus_Canceled, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, next.calls)
 }
