@@ -15,6 +15,7 @@
 package versions
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -365,4 +366,12 @@ func buildUpgradeTenantRows(tenantIDs []int32, createVersions []string) executor
 	executor.AppendFixedRows(memRes, 0, tenantIDs)
 	executor.AppendStringRows(memRes, 1, createVersions)
 	return memRes.GetResult()
+}
+
+func TestIsConflictErrorWithRollbackError(t *testing.T) {
+	conflict := moerr.NewLockConflictNoCtx()
+	require.True(t, IsConflictError(conflict))
+	require.True(t, IsConflictError(errors.Join(conflict, moerr.NewTxnClosedNoCtx(nil))))
+	require.False(t, IsConflictError(moerr.NewTxnClosedNoCtx(nil)))
+	require.False(t, IsConflictError(nil))
 }

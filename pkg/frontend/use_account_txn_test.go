@@ -23,6 +23,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -48,7 +49,9 @@ func setupExecutionAccountTxn(t *testing.T) (*Session, *testTxnOp, *AccountRouti
 	rt.setSession(ses)
 	ses.setRoutine(rt)
 	ar := &AccountRoutineManager{killIdQueue: make(map[int64]KillRecord)}
-	ses.setRoutineManager(&RoutineManager{accountRoutine: ar})
+	ses.setRoutineManager(&RoutineManager{accountRoutine: ar, baseService: &loginTenantUpgradeService{
+		check: func(context.Context, int64) error { return nil },
+	}})
 	eng := mock_frontend.NewMockEngine(ctrl)
 	eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
 	th := ses.GetTxnHandler()
@@ -335,6 +338,15 @@ func TestUseAccountSelectionLifecycle(t *testing.T) {
 		return executionAccountRow(t, ses, 3, tree.AccountStatusOpen.String()), nil
 	}
 	require.ErrorContains(t, handleUseAccount(ses, exec, " "), "invalid account name")
+	base := ses.rm.baseService.(*loginTenantUpgradeService)
+	var upgradeErr error = moerr.NewInternalErrorNoCtx("upgrade failed")
+	base.check = func(_ context.Context, id int64) error {
+		require.Equal(t, int64(42), id)
+		return upgradeErr
+	}
+	require.ErrorIs(t, handleUseAccount(ses, exec, "ua"), upgradeErr, "the account is not upgraded")
+	require.Nil(t, ses.executionAccount.Load())
+	upgradeErr = nil
 	require.NoError(t, handleUseAccount(ses, exec, "ua"))
 	require.Empty(t, ses.GetDatabaseName())
 	require.Equal(t, uint32(42), ses.GetAccountId())

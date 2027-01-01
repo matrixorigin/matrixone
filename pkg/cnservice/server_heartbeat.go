@@ -239,6 +239,8 @@ func (s *service) newCNStoreHeartbeat() logservicepb.CNStoreHeartbeat {
 			MemAvailable: system.MemoryAvailable(),
 		},
 		CommitID:                           version.CommitID,
+		ComputeGroup:                       s.cfg.ComputeGroup,
+		ComputeGroupAccount:                s.cfg.ComputeGroupAccount,
 		AckedCommandBatchID:                s.ackedCommandBatchID.Load(),
 		CommandDeliveryAckSupported:        true,
 		RegisterGCReader:                   s.viewMetadataAdmissionGeneration != 0,

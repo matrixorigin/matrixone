@@ -133,7 +133,6 @@ func (s *service) createSQLLogger(command *logservicepb.CreateTaskService) {
 }
 
 func (s *service) canClaimDaemonTask(taskAccount string) bool {
-	const accountKey = "account"
 	ctx, cancel := context.WithTimeoutCause(context.Background(), time.Second*3, moerr.CauseCanClaimDaemonTask)
 	defer cancel()
 
@@ -141,12 +140,20 @@ func (s *service) canClaimDaemonTask(taskAccount string) bool {
 	if err != nil {
 		return false
 	}
-	stores := state.CNState.Stores
+	return cnCanClaimDaemonTask(state.CNState.Stores, s.cfg.UUID, taskAccount)
+}
 
-	info, ok := stores[s.cfg.UUID]
+func cnCanClaimDaemonTask(stores map[string]logservicepb.CNStoreInfo, uuid, taskAccount string) bool {
+	const accountKey = "account"
+	info, ok := stores[uuid]
 	// 1. Cannot find current CN service UUID in cluster state.
 	if !ok {
 		return false
+	}
+
+	// A CN with a compute group runs only the tasks of its own account.
+	if info.ComputeGroup != "" {
+		return info.ComputeGroupAccount != "" && info.ComputeGroupAccount == taskAccount
 	}
 
 	// We assume that the runner is a shard runner.
@@ -167,6 +174,10 @@ func (s *service) canClaimDaemonTask(taskAccount string) bool {
 
 	var taskHasRunner bool
 	for _, store := range stores {
+		if store.ComputeGroup != "" {
+			taskHasRunner = taskHasRunner || store.ComputeGroupAccount == taskAccount
+			continue
+		}
 		for key, labelInfo := range store.Labels {
 			if strings.EqualFold(accountKey, key) {
 				for _, label := range labelInfo.Labels {
@@ -397,7 +408,10 @@ func (s *service) registerExecutorsLocked() {
 
 	s.task.runner.RegisterExecutor(
 		task.TaskCode_SQLTask,
-		taskservice.NewSQLTaskExecutor(ieFactory, ts, s.cfg.UUID).TaskExecutor(),
+		taskservice.NewSQLTaskExecutor(ieFactory, ts, s.cfg.UUID).
+			WithAccountPreparation(func(ctx context.Context, accountID uint32) error {
+				return s.CheckTenantUpgrade(ctx, int64(accountID))
+			}).TaskExecutor(),
 	)
 	s.task.runner.RegisterExecutor(
 		task.TaskCode_DataBranchLineageGC,

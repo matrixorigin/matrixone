@@ -157,6 +157,8 @@ func (s *CNState) Update(hb CNStoreHeartbeat, tick uint64) {
 	}
 	storeInfo.Resource = hb.Resource
 	storeInfo.CommitID = hb.CommitID
+	storeInfo.ComputeGroup = hb.ComputeGroup
+	storeInfo.ComputeGroupAccount = hb.ComputeGroupAccount
 	storeInfo.CommandDeliveryAckSupported = hb.CommandDeliveryAckSupported
 	storeInfo.ViewMetadataAdmissionSupported = hb.ViewMetadataAdmissionSupported
 	storeInfo.ViewMetadataAdmissionGeneration = hb.ViewMetadataAdmissionGeneration
