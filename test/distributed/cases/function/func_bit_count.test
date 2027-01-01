@@ -3,6 +3,15 @@
 -- @desc:test for function bit_count()
 -- @label:bvt
 
+DROP TABLE IF EXISTS bit_count_members;
+CREATE TABLE bit_count_members (id INT, e ENUM('7','A','9007199254740993'), s SET('7','A','9007199254740993'));
+INSERT INTO bit_count_members VALUES (1,'7','7'), (2,'A','7,A'), (3,NULL,NULL);
+SELECT BIT_COUNT(e) AS ec, BIT_COUNT(s) AS sc FROM bit_count_members ORDER BY id;
+SELECT BIT_COUNT(CAST(e AS CHAR)) AS ec, BIT_COUNT(CAST(s AS CHAR)) AS sc FROM bit_count_members WHERE id=1;
+INSERT INTO bit_count_members VALUES (4,'9007199254740993','9007199254740993');
+SELECT BIT_COUNT(e) AS direct_e, BIT_COUNT((SELECT e FROM bit_count_members WHERE id=4)) AS scalar_e, BIT_COUNT((SELECT s FROM bit_count_members WHERE id=4)) AS scalar_s FROM bit_count_members WHERE id=4;
+DROP TABLE bit_count_members;
+
 # Basic examples
 # hex: 64 = 0x0040; BINARY 64 = 0x3634
 SELECT BIT_COUNT(64), BIT_COUNT(BINARY 64);
