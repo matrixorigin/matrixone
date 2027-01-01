@@ -3161,10 +3161,7 @@ func (rs *regexpSet) regexp2ReplaceWithMatchType(
 	}
 	startByte, ok := regexpSearchStartByte(str, pos, subjectIsBinary)
 	if !ok {
-		return "", regexp2InvalidInputf("regexp_replace: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, regexpSubjectLength(str, subjectIsBinary))
-	}
-	if occurrence < 0 {
-		return "", regexp2InvalidInputf("regexp_replace have Index out of bounds in regular expression search, return occurrence %d", occurrence)
+		return "", regexpPositionError("regexp_replace", pos)
 	}
 	if len(str) == 0 {
 		return str, nil
@@ -3454,10 +3451,7 @@ func (rs *regexpSet) regexp2SubstrWithMatchType(
 	}
 	startByte, ok := regexpSearchStartByte(str, pos, subjectIsBinary)
 	if !ok {
-		return false, "", regexp2InvalidInputf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, regexpSubjectLength(str, subjectIsBinary))
-	}
-	if occurrence < 1 {
-		return false, "", regexp2InvalidInputf("regexp_substr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
+		return false, "", regexpPositionError("regexp_substr", pos)
 	}
 	match, found, err := rs.regexp2NthMatchAtOrAfterWithMatchType(
 		matcher, str, startByte, subjectIsBinary, pureMatchType, occurrence)
@@ -3489,13 +3483,7 @@ func (rs *regexpSet) regexp2InstrWithMatchType(
 	}
 	startByte, ok := regexpInstrSearchStartByte(str, pos, subjectIsBinary)
 	if !ok {
-		return 0, regexp2InvalidInputf("regexp_instr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, regexpSubjectLength(str, subjectIsBinary))
-	}
-	if occurrence < 1 {
-		return 0, regexp2InvalidInputf("regexp_instr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
-	}
-	if retOption < 0 || retOption > 1 {
-		return 0, regexp2InvalidInputf("regexp_instr have Index out of bounds in regular expression search, return option %d", retOption)
+		return 0, moerr.NewRegexpIndexOutOfBoundsNoCtx()
 	}
 	searchSubject := str[startByte:]
 	match, found, err := rs.regexp2NthMatchAtOrAfterWithMatchType(
