@@ -74,7 +74,10 @@ var DefaultClientConnStatus = SERVER_STATUS_AUTOCOMMIT
 
 var serverVersion atomic.Value
 
-const defaultSaltReadTimeout = time.Millisecond * 200
+const (
+	defaultSaltReadTimeout = time.Millisecond * 200
+	mysqlSaltLength        = 20
+)
 
 const charsetBinary = 0x3f
 const charsetVarchar = 0x21
@@ -4045,45 +4048,29 @@ func (mp *MysqlProtocolImpl) MakeEOFPayload(warnings, status uint16) []byte {
 	return mp.makeEOFPayload(warnings, mp.responseStatus(status))
 }
 
-// receiveExtraInfo tries to receive salt and labels read from proxy module.
-func (mp *MysqlProtocolImpl) receiveExtraInfo(rs *Conn) {
-	// TODO(volgariver6): when proxy is stable, remove this deadline setting.
-	if err := rs.RawConn().SetReadDeadline(time.Now().Add(defaultSaltReadTimeout)); err != nil {
-		mp.ses.Debugf(mp.ctx, "failed to set deadline for salt updating: %v", err)
-		return
+// Direct clients wait for the greeting even on a proxy-enabled CN.
+// Keep the probe deadline local to the preface, including on decode errors.
+func readProxyExtraInfo(conn net.Conn, logger *zap.Logger) *proxy.ExtraInfo {
+	if err := conn.SetReadDeadline(time.Now().Add(defaultSaltReadTimeout)); err != nil {
+		logger.Debug("failed to set deadline for salt updating", zap.Error(err))
+		return nil
 	}
 	defer func() {
-		if err := rs.RawConn().SetReadDeadline(time.Time{}); err != nil {
-			mp.ses.Debugf(mp.ctx, "failed to clear deadline for salt updating: %v", err)
+		if err := conn.SetReadDeadline(time.Time{}); err != nil {
+			logger.Debug("failed to clear deadline for salt updating", zap.Error(err))
 		}
 	}()
-	var i proxy.ExtraInfo
-	reader := bufio.NewReader(rs.RawConn())
-	if err := i.Decode(reader); err != nil {
-		// If the error is timeout, we treat it as normal case and do not update extra info.
-		if err, ok := err.(net.Error); ok && err.Timeout() {
-			mp.ses.Debug(mp.ctx, "cannot get salt, maybe not use proxy",
-				zap.Error(err))
-		} else {
-			mp.ses.Error(mp.ctx, "failed to get extra info",
-				zap.Error(err))
-		}
-		return
-	}
 
-	// must from proxy if extraInfo is received
-	mp.GetSession().fromProxy = true
-	mp.SetSalt(i.Salt)
-	mp.connectionID = i.ConnectionID
-	ses := mp.GetSession()
-	ses.requestLabel = i.Label
-	if i.InternalConn {
-		ses.connType = ConnTypeInternal
-	} else {
-		ses.connType = ConnTypeExternal
+	var info proxy.ExtraInfo
+	if err := info.Decode(bufio.NewReader(conn)); err != nil {
+		if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+			logger.Debug("cannot get salt, maybe not use proxy", zap.Error(err))
+		} else {
+			logger.Error("failed to get extra info", zap.Error(err))
+		}
+		return nil
 	}
-	ses.clientAddr = i.ClientAddr
-	ses.proxyAddr = mp.Peer()
+	return &info
 }
 
 func generate_salt(n int) []byte {
@@ -4098,8 +4085,12 @@ func generate_salt(n int) []byte {
 	}
 	return buf
 }
+
 func NewMysqlClientProtocol(sid string, connectionID uint32, tcp *Conn, maxBytesToFlush int, SV *config.FrontendParameters) *MysqlProtocolImpl {
-	salt := generate_salt(20)
+	return newMysqlClientProtocol(sid, connectionID, tcp, SV, generate_salt(mysqlSaltLength))
+}
+
+func newMysqlClientProtocol(sid string, connectionID uint32, tcp *Conn, SV *config.FrontendParameters, salt []byte) *MysqlProtocolImpl {
 	mysql := &MysqlProtocolImpl{
 		sid:              sid,
 		io:               gIO,
