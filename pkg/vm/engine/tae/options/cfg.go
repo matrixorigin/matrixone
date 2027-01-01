@@ -17,6 +17,7 @@ package options
 import (
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 )
 
@@ -102,6 +103,8 @@ type LogtailServerCfg struct {
 	// Means there are x pull workers working at most.
 	// Default value is defaultPullWorkerPoolSize=50.
 	PullWorkerPoolSize int64
+	// Security sets which connections must use mutual TLS.
+	Security *morpc.Security
 }
 
 func NewDefaultLogtailServerCfg() *LogtailServerCfg {

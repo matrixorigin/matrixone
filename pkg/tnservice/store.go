@@ -17,6 +17,7 @@ package tnservice
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -127,6 +128,7 @@ func WithConfigData(data map[string]*logservicepb.ConfigItem) Option {
 
 type store struct {
 	cfg                 *Config
+	security            *morpc.Security
 	rt                  runtime.Runtime
 	sender              rpc.TxnSender
 	server              rpc.TxnServer
@@ -276,9 +278,14 @@ func NewService(
 	if publish == nil {
 		return nil, moerr.NewInvalidStateNoCtx("TN service requires an owner")
 	}
+	security, err := morpc.NewTNSecurity(cfg.Security)
+	if err != nil {
+		return nil, err
+	}
 
 	configKVMap, _ := dumpTnConfig(*cfg)
 	opts = append(opts, WithConfigData(configKVMap))
+	security.Apply(&cfg.RPC)
 
 	// start common stuff
 	engine.InitTAEMPool()
@@ -291,6 +298,7 @@ func NewService(
 
 	s := &store{
 		cfg:                 cfg,
+		security:            security,
 		rt:                  rt,
 		fileService:         fileService,
 		metadataFileService: metadataFS,
@@ -632,8 +640,10 @@ func (s *store) initTxnSender() error {
 		morpc.WithBackendFilter(func(m morpc.Message, backendAddr string) bool {
 			return s.options.backendFilter == nil || s.options.backendFilter(m.(*txn.TxnRequest), backendAddr)
 		}))
+	cfg := s.cfg.RPC
+	cfg.BackendOptions = append(slices.Clone(cfg.BackendOptions), morpc.WithBackendSecurity(s.security.ForTN()))
 	sender, err := rpc.NewSender(
-		s.cfg.RPC,
+		cfg,
 		s.rt,
 		rpc.WithSenderLocalDispatch(s.dispatchLocalRequest))
 	if err != nil {
@@ -651,6 +661,7 @@ func (s *store) initTxnServer(sender rpc.TxnSender) error {
 		rpc.WithServerQueueWorkers(s.cfg.RPC.ServerWorkers),
 		rpc.WithServerMaxMessageSize(int(s.cfg.RPC.MaxMessageSize)),
 		rpc.WithServerEnableCompress(s.cfg.RPC.EnableCompress),
+		rpc.WithServerSecurity(s.security),
 		rpc.WithTxnSender(sender))
 	if err != nil {
 		return err
