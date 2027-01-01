@@ -1036,11 +1036,10 @@ func (writer *s3WriterDelegate) flushTailAndWriteToOutput(proc *process.Process,
 		}
 	}
 
-	// Logical ODKU counts are independent of physical blocks: a pure no-op can
-	// have a non-zero CLIENT_FOUND_ROWS result, and parallel writers may be
-	// hidden below merge PreScopes. Emit one control record from the shared
-	// pending owner; the first flushable writer drains it and later writers see
-	// zero. The final FlushS3Info operator then counts it exactly once.
+	// Logical affected rows are independent of physical blocks, and writer
+	// counters may be hidden below merge PreScopes. Emit one control record
+	// from the pending owner; the first flushable delegate drains it and
+	// later delegates see zero. The final FlushS3Info counts it exactly once.
 	if writer.takeAffectedRows != nil {
 		if affectedRows := writer.takeAffectedRows(); affectedRows > 0 {
 			if err = writer.addAffectedRowsToOutput(mp, affectedRows); err != nil {
