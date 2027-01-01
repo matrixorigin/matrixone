@@ -94,7 +94,7 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 		resultMP := mpool.MustNewZero()
 		sqlExec := executortest.NewMockSQLExecutor(ctrl)
 		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, sqlExec)
-		var queries []string
+		var queries atomic.Int32
 		var expectedTxnID []byte
 		var blockQuery atomic.Bool
 		var failQuery atomic.Bool
@@ -118,7 +118,7 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 					return executor.Result{}, context.Canceled
 				}
 			}
-			queries = append(queries, sql)
+			queries.Add(1)
 			var rows []int64
 			switch {
 			case strings.Contains(sql, "mo_account"):
@@ -131,8 +131,14 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 				rows = []int64{9}
 			case strings.Contains(sql, "grantee_id IN (9)"):
 				rows = []int64{10}
-			case strings.Contains(sql, "grantee_id IN (10)"):
-				rows = []int64{9}
+			case strings.Contains(sql, "FROM mo_catalog.mo_role_grant LIMIT"):
+				require.Equal(t, uint32(7), opts.AccountID())
+				// The third role requires the graph read. Ignore the disconnected edge.
+				result := executor.NewMemResult([]types.Type{types.T_int64.ToType(), types.T_int64.ToType()}, resultMP)
+				result.NewBatchWithRowCount(4)
+				require.NoError(t, executor.AppendFixedRows(result, 0, []int64{9, 10, 11, 12}))
+				require.NoError(t, executor.AppendFixedRows(result, 1, []int64{10, 11, 9, 13}))
+				return result.GetResult(), nil
 			default:
 				t.Errorf("unexpected SQL: %s", sql)
 			}
@@ -306,7 +312,7 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 					require.Equal(t, pipeline.Method_BatchMessage, response.Cmd)
 					bat := new(batch.Batch)
 					require.NoError(t, bat.UnmarshalBinary(response.Data))
-					require.Equal(t, []int64{9, 10}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
+					require.Equal(t, []int64{9, 10, 11}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}
@@ -331,12 +337,12 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 				} else if i >= 4 {
 					require.False(t, ok)
 					require.Equal(t, pipeline.StreamTeardownMode_FinishAck, response.AcceptedTeardownMode)
-					require.Len(t, queries, (i-3)*5)
+					require.Equal(t, int32(5), queries.Swap(0), "three identity checks, one frontier and one graph read per execution")
 					require.Zero(t, resultMP.CurrNB())
 				} else {
 					require.True(t, ok)
 					require.ErrorContains(t, remoteErr, wantError)
-					require.Empty(t, queries, "rejected requests must not read the catalog")
+					require.Zero(t, queries.Load(), "rejected requests must not read the catalog")
 				}
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
