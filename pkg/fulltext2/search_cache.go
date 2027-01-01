@@ -417,14 +417,18 @@ func (s *Fulltext2Search) prepare(proc *sqlexec.SqlProcess, query any, rt vector
 		empty = true
 		return
 	}
-	// rt.Limit is uint; a value past MaxInt32 (an absurd pushed LIMIT) would wrap negative
-	// in int(...), and 0 means "no pushed LIMIT" — return the whole result set (the TVF
-	// paginates). Mirror bm25's clamp.
-	k = int(rt.Limit)
-	if rt.Limit > uint(math.MaxInt32) {
-		k = math.MaxInt32
-	} else if k <= 0 {
-		k = int(s.idx.NumDocs())
+	// rt.Limit is uint; 0 means "no pushed LIMIT" and values past MaxInt32 fall back to
+	// unbounded (all live docs) rather than silently clamping to MaxInt32 and truncating
+	// deep-pagination results.
+	if rt.Limit == 0 || rt.Limit > uint(math.MaxInt32) {
+		n := s.idx.NumDocs()
+		if n > int64(math.MaxInt) {
+			k = math.MaxInt
+		} else {
+			k = int(n)
+		}
+	} else {
+		k = int(rt.Limit)
 	}
 	if q.Filter != nil || len(q.IncludePredsJSON) > 0 || q.ScoreRange != nil {
 		pf = &prefilter{scoreRange: q.ScoreRange}

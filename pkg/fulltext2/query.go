@@ -274,7 +274,7 @@ func JSONValueTokenize(text []byte) []WordPos {
 // (The old form flattened the whole joined multi-column blob once with binary=false,
 // which produced zero tokens for a T_json column and mis-parsed multi-column json — so
 // CDC-inserted json rows were unsearchable.)
-func CdcTokenizer(parser string, filters ...tokenfilter.TokenFilter) (func(string) []WordPos, error) {
+func CdcTokenizer(parser string, filters ...tokenfilter.TokenFilter) (func(string) ([]WordPos, error), error) {
 	return CdcTokenizerWithJSONOptions(parser, JSONTermOptions{}, filters...)
 }
 
@@ -284,15 +284,15 @@ func CdcTokenizer(parser string, filters ...tokenfilter.TokenFilter) (func(strin
 // carrier, so there is nothing to tokenize here — the terms are decoded back
 // verbatim. Tokenizing that carrier as text would corrupt it: the terms are raw
 // packed bytes.
-func CdcTokenizerWithJSONOptions(parser string, opt JSONTermOptions, filters ...tokenfilter.TokenFilter) (func(string) []WordPos, error) {
+func CdcTokenizerWithJSONOptions(parser string, opt JSONTermOptions, filters ...tokenfilter.TokenFilter) (func(string) ([]WordPos, error), error) {
 	if IsJSONParser(parser) && !IsJSONValueParser(parser) && opt.IncludeKeys {
-		return DecodeJSONTermCarrier, nil
+		return func(text string) ([]WordPos, error) { return DecodeJSONTermCarrier(text), nil }, nil
 	}
 	if IsJSONValueParser(parser) {
 		// json_value: the CDC writer (rowText) already flattened each json column to its
 		// '\n'-joined whole values, so here we just recover them as atomic tokens — NOT
 		// ngram — matching the create/base build.
-		return func(text string) []WordPos { return JSONValueTokenize([]byte(text)) }, nil
+		return func(text string) ([]WordPos, error) { return JSONValueTokenize([]byte(text)), nil }, nil
 	}
 	tok, err := DocTokenizer(parser)
 	if err != nil {
@@ -300,7 +300,7 @@ func CdcTokenizerWithJSONOptions(parser string, opt JSONTermOptions, filters ...
 	}
 	// Apply the token_filter chain (stop) so CDC drops the same tokens as create/query.
 	tok = tokenfilter.Apply(tok, filters)
-	return func(text string) []WordPos { return tokenizeWords(tok, []byte(text)) }, nil
+	return func(text string) ([]WordPos, error) { return tokenizeWords(tok, []byte(text)) }, nil
 }
 
 // ParseTokenFilterNames splits a persisted token_filter algo_param ("stop", or a
@@ -315,17 +315,18 @@ type WordPos struct {
 	Pos  int32
 }
 
-// tokenizeWords flattens a tokenizer stream into ordered (word, byte-position) pairs.
-func tokenizeWords(tok tokenizer.Tokenizer, text []byte) []WordPos {
+// tokenizeWords flattens a tokenizer stream into ordered (word, byte-position) pairs,
+// propagating any tokenizer error instead of silently truncating the document.
+func tokenizeWords(tok tokenizer.Tokenizer, text []byte) ([]WordPos, error) {
 	// token count is unknown up front; estimate from input length to avoid regrowth.
 	words := make([]WordPos, 0, len(text)/4)
 	for tk, err := range tok.Tokenize(text) {
 		if err != nil {
-			break
+			return nil, err
 		}
 		words = append(words, WordPos{tokenWord(tk), tk.BytePos})
 	}
-	return words
+	return words, nil
 }
 
 // BuildSegmentFromDocsParser builds a segment from docs under parser, selecting
@@ -486,7 +487,7 @@ func phraseSlots(pattern, parser string, filters ...tokenfilter.TokenFilter) ([]
 		if err != nil {
 			return nil, err
 		}
-		return tokenizePhraseSlots(tok, []byte(pattern)), nil
+		return tokenizePhraseSlots(tok, []byte(pattern))
 	}
 	return ngramPhraseSlots(pattern), nil
 }
@@ -593,17 +594,20 @@ func slotsKey(slots []phraseSlot) string {
 
 // tokenizePhraseSlots tokenizes text into (word, byte-position) TEXT slots — for gojieba
 // NL and boolean-mode explicit "phrases".
-func tokenizePhraseSlots(tok tokenizer.Tokenizer, text []byte) []phraseSlot {
-	wps := tokenizeWords(tok, text)
+func tokenizePhraseSlots(tok tokenizer.Tokenizer, text []byte) ([]phraseSlot, error) {
+	wps, err := tokenizeWords(tok, text)
+	if err != nil {
+		return nil, err
+	}
 	if len(wps) == 0 {
-		return nil
+		return nil, nil
 	}
 	base := wps[0].Pos
 	slots := make([]phraseSlot, len(wps))
 	for i, wp := range wps {
 		slots[i] = phraseSlot{term: wp.Word, off: wp.Pos - base}
 	}
-	return slots
+	return slots, nil
 }
 
 // buildBooleanQuery parses a boolean-mode query parser-aware: gojieba/Latin

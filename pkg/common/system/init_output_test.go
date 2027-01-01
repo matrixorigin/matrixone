@@ -76,30 +76,69 @@ func TestInitQuotaFailuresGoToStderr(t *testing.T) {
 
 	for _, tc := range []struct {
 		name    string
+		initMem uint64
 		src     quotaSources
 		want    string
 		wantCPU int32
 		wantMem uint64
 	}{
 		{
-			name: "container without controllers or host stats",
-			src:  quotaSources{inContainer: true, cpuStats: failCPU, memLimit: failMem, hostMemory: failHost},
+			name:    "container without controllers or host stats",
+			initMem: 0,
+			src:     quotaSources{inContainer: true, cpuStats: failCPU, memLimit: failMem, hostMemory: failHost},
 			want: "matrixone: failed to get cgroup cpu stats: no cgroup controller\n" +
 				"matrixone: failed to get cgroup mem limit: no cgroup controller\n" +
 				"matrixone: failed to get host memory stats: no host memory stats\n",
 			wantCPU: 3,
-			wantMem: 5,
+			wantMem: 0,
 		},
 		{
-			name: "container without controllers falls back to host memory",
-			src:  quotaSources{inContainer: true, cpuStats: failCPU, memLimit: failMem, hostMemory: host},
+			name:    "container without controllers falls back to host memory at init",
+			initMem: 0,
+			src:     quotaSources{inContainer: true, cpuStats: failCPU, memLimit: failMem, hostMemory: host},
 			want: "matrixone: failed to get cgroup cpu stats: no cgroup controller\n" +
 				"matrixone: failed to get cgroup mem limit: no cgroup controller\n",
 			wantCPU: 3,
 			wantMem: NormalizeMemoryCapacity(hostTotal),
 		},
 		{
+			name:    "container preserves known quota on transient cgroup read error",
+			initMem: 4 << 30,
+			src:     quotaSources{inContainer: true, cpuStats: failCPU, memLimit: failMem, hostMemory: host},
+			want: "matrixone: failed to get cgroup cpu stats: no cgroup controller\n" +
+				"matrixone: failed to get cgroup mem limit: no cgroup controller\n",
+			wantCPU: 3,
+			wantMem: 4 << 30,
+		},
+		{
+			name:    "container preserves known quota on zero cgroup reading",
+			initMem: 4 << 30,
+			src: quotaSources{
+				inContainer: true,
+				cpuStats:    failCPU,
+				memLimit:    func(int) (int64, error) { return 0, nil },
+				hostMemory:  host,
+			},
+			want:    "matrixone: failed to get cgroup cpu stats: no cgroup controller\n",
+			wantCPU: 3,
+			wantMem: 4 << 30,
+		},
+		{
+			name:    "container explicit unlimited cgroup falls back to host memory",
+			initMem: 4 << 30,
+			src: quotaSources{
+				inContainer: true,
+				cpuStats:    failCPU,
+				memLimit:    func(int) (int64, error) { return int64(cgroupV1Unlimited), nil },
+				hostMemory:  host,
+			},
+			want:    "matrixone: failed to get cgroup cpu stats: no cgroup controller\n",
+			wantCPU: 3,
+			wantMem: NormalizeMemoryCapacity(hostTotal),
+		},
+		{
 			name:    "host without memory stats",
+			initMem: 5,
 			src:     quotaSources{hostMemory: failHost},
 			want:    "matrixone: failed to get host memory stats: no host memory stats\n",
 			wantCPU: int32(runtime.NumCPU()),
@@ -108,7 +147,7 @@ func TestInitQuotaFailuresGoToStderr(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cpuNum.Store(3)
-			memoryTotal.Store(5)
+			memoryTotal.Store(tc.initMem)
 			var stderr bytes.Buffer
 			refreshQuotaConfigFrom(tc.src, stderrQuotaReport(&stderr))
 			require.Equal(t, tc.want, stderr.String())
