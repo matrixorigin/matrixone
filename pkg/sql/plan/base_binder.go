@@ -224,6 +224,14 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if err != nil {
 			return
 		}
+		if types.T(typ.Id) == types.T_int64 && tree.IsSignedCastTarget(exprImpl.Type) &&
+			!function.LegacyPersistedRadixBinding(b.GetContext()) {
+			if value, ok := signedRadixLiteral(exprImpl.Expr); ok {
+				typ.NotNullable = true
+				expr = &Expr{Typ: typ, Expr: makePlan2Int64ConstExpr(value)}
+				return
+			}
+		}
 		if types.T(typ.Id).IsDecimal() && !function.LegacyPersistedRadixBinding(b.GetContext()) {
 			// A syntax-owned HEX/BIT operand denotes an unsigned magnitude in
 			// a new explicit DECIMAL cast. Historical stored definitions choose
@@ -546,6 +554,64 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	}
 
 	return
+}
+
+// CAST/CONVERT AS SIGNED [INT|INTEGER] interprets a full-width 64-bit hex or
+// bit literal as a two's complement signed integer. Handle the high bit before
+// binding the raw bytes or applying unary +/-.
+func signedRadixLiteral(src tree.Expr) (int64, bool) {
+	negative := false
+	for {
+		src = unwrapParenExpr(src)
+		unary, ok := src.(*tree.UnaryExpr)
+		if !ok {
+			break
+		}
+		switch unary.Op {
+		case tree.UNARY_PLUS:
+			src = unary.Expr
+		case tree.UNARY_MINUS:
+			if negative {
+				// Double negation over 2^63 overflows signed 64-bit just like -(-2^63).
+				return 0, false
+			}
+			negative = true
+			src = unary.Expr
+		default:
+			return 0, false
+		}
+	}
+	lit, ok := src.(*tree.NumVal)
+	if !ok {
+		return 0, false
+	}
+	raw := lit.String()
+	var (
+		u   uint64
+		err error
+	)
+	switch lit.ValType {
+	case tree.P_hexnum:
+		if len(raw) != len("0x0000000000000000") {
+			return 0, false
+		}
+		u, err = util.HexToInt(raw)
+	case tree.P_bit:
+		if len(raw) != len("0b")+64 {
+			return 0, false
+		}
+		u, err = util.BinaryToInt(raw)
+	default:
+		return 0, false
+	}
+	if err != nil || u <= math.MaxInt64 {
+		return 0, false
+	}
+	// Only -2^63 fits when the unsigned magnitude exceeds MaxInt64.
+	if negative && u != 1<<63 {
+		return 0, false
+	}
+	return int64(u), true
 }
 
 func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {
