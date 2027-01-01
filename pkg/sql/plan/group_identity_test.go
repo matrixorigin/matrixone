@@ -88,3 +88,58 @@ func TestGroupingSetRewrittenColumnIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []bool{true, false}, ctx.groupingFlag)
 }
+
+func TestCorrelatedRollupColumnIdentity(t *testing.T) {
+	builder, outer := genBuilderAndCtx(t)
+	outer.binder = NewWhereBinder(builder, outer)
+	ctx := NewBindContext(builder, outer)
+	id := tree.NewUnresolvedColName("a")
+	qualified := tree.NewUnresolvedName(tree.NewCStr("bind_select", 1), tree.NewCStr("a", 1))
+	clause := &tree.GroupByClause{
+		Apart:            true,
+		GroupByExprsList: []tree.Exprs{{qualified, id}, {qualified}},
+		GroupingSet:      tree.Exprs{qualified},
+	}
+	_, err := builder.bindGroupBy(ctx, clause, nil, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []bool{true}, ctx.groupingFlag)
+	pos, ok := lookupGroupByAst(ctx, id, semanticAstKey(id))
+	require.True(t, ok)
+	require.Zero(t, pos)
+	// A scalar one level down must read this group's result, including a
+	// rolled-up NULL, even though the source belongs to the outer query.
+	ctx.groupTag = 23
+	ctx.binder = NewProjectionBinder(builder, ctx, nil)
+	child := NewBindContext(builder, ctx)
+	withDB := func(db string) *tree.UnresolvedName {
+		return tree.NewUnresolvedName(tree.NewCStr(db, 1), tree.NewCStr("bind_select", 1), tree.NewCStr("a", 1))
+	}
+	for _, ref := range []*tree.UnresolvedName{id, qualified, withDB("select_test")} {
+		bound, err := NewWhereBinder(builder, child).BindColRef(ref, 0, false)
+		require.NoError(t, err)
+		require.NotNil(t, bound.GetCorr())
+		require.Equal(t, ctx.groupTag, bound.GetCorr().RelPos)
+		require.Equal(t, int32(1), bound.GetCorr().Depth)
+	}
+	// Even an exact spelling cannot override a failed explicit database lookup.
+	wrongDB := withDB("wrong_db")
+	ctx.groupByAst[semanticAstKey(wrongDB)] = pos
+	_, err = NewWhereBinder(builder, child).BindColRef(wrongDB, 0, false)
+	require.Error(t, err)
+
+	// The merged value of a FULL JOIN USING is distinct from its first arm.
+	outer.outerUsingCols["a"] = []string{"bind_select", "other"}
+	_, ok = lookupGroupByAst(ctx, id, semanticAstKey(id))
+	require.False(t, ok)
+	delete(outer.outerUsingCols, "a")
+	// An ambiguous local column must not fall through to the parent.
+	ctx.bindingByCol["a"] = nil
+	_, ok = lookupGroupByAst(ctx, id, semanticAstKey(id))
+	require.False(t, ok)
+}
+
+func TestNestedCorrelatedGroupKey(t *testing.T) {
+	mustPlanSQL(t, "select (select (select n_regionkey) group by a.n_regionkey) from nation a")
+	mustPlanSQL(t, "select (select count(*) from (select (select a.n_regionkey) as k "+
+		"group by a.n_regionkey with rollup) x) from nation a")
+}

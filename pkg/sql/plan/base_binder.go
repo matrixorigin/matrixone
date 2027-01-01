@@ -1174,7 +1174,11 @@ func (b *baseBinder) correlatedGroupByColPos(depth int32, ref *tree.UnresolvedNa
 	if group.GetCorr() == nil && displayWrappedCorrColRef(group) == nil {
 		return 0, false
 	}
-	return pos, ref.DbName() == ""
+	// An exact key alone cannot establish an explicit database match.
+	if ref.DbName() != "" {
+		_, _, ok = resolveGroupingColumn(b.ctx, ref)
+	}
+	return pos, ok
 }
 
 func (b *baseBinder) correlatedFullGroupByAggregateRef(relPos, colPos int32, col string, typ *plan.Type) (int32, int32, bool) {

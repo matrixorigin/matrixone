@@ -47,7 +47,7 @@ func canonicalGroupByAstKey(ctx *BindContext, astExpr tree.Expr) string {
 			if _, isFunctionName := functionNames[node]; isFunctionName {
 				return true
 			}
-			if binding, colPos, ok := resolveColumnIdentity(ctx, node); ok {
+			if binding, colPos, ok := resolveGroupingColumn(ctx, node); ok {
 				node.NumParts = 1
 				node.CStrParts = tree.CStrParts{}
 				node.CStrParts[0] = tree.NewCStr("__mo_resolved_group_by_column", 0)
@@ -69,6 +69,29 @@ func canonicalGroupByAstKey(ctx *BindContext, astExpr tree.Expr) string {
 		return true
 	})
 	return semanticAstKey(normalized) + "\x00resolved-columns" + resolvedColumns.String()
+}
+
+// Correlated grouping keys are registered after binding has identified a
+// parent reference. Never bypass a locally ambiguous name or a SELECT alias.
+func resolveGroupingColumn(ctx *BindContext, ref *tree.UnresolvedName) (*Binding, int32, bool) {
+	for scope := ctx; scope != nil; scope = scope.parentQuery() {
+		// A FULL JOIN USING name represents COALESCE of both inputs.
+		if ref.NumParts == 1 && len(scope.outerUsingCols[ref.ColName()]) >= 2 {
+			return nil, 0, false
+		}
+		binding, pos, ok := resolveColumnIdentity(scope, ref)
+		if ok || !ctx.isCorrelated || ref.Star || ref.NumParts == 0 {
+			return binding, pos, ok
+		}
+		if ref.TblName() == "" {
+			if _, exists := scope.bindingByCol[ref.ColName()]; exists || scope.aliasMap[ref.ColName()] != nil {
+				break
+			}
+		} else if table, ambiguous := scope.builder.resolveTableBinding(scope, ref.DbName(), ref.TblName()); table != nil || ambiguous {
+			break
+		}
+	}
+	return nil, 0, false
 }
 
 func lookupGroupByAst(ctx *BindContext, astExpr tree.Expr, astKey string) (int32, bool) {
@@ -343,7 +366,7 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			canonicalKey := canonicalGroupByAstKey(b.ctx, astExpr)
 			// A grouping-set arm activates one slot per source column. Keep
 			// alternate spellings on the canonical lookup path.
-			if _, direct := astExpr.(*tree.UnresolvedName); direct && expr.GetCol() != nil {
+			if _, direct := astExpr.(*tree.UnresolvedName); direct && (expr.GetCol() != nil || expr.GetCorr() != nil) {
 				if _, exists := b.ctx.groupByCanonicalAst[canonicalKey]; exists {
 					return nil, nil
 				}
