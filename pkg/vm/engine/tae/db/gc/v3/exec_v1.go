@@ -431,6 +431,7 @@ func MakeSnapshotAndPitrFineFilter(
 		v2.GCSnapshotCollectDurationHistogram.Observe(duration)
 	}()
 	tableExists := makeTableExists(tables, checkpointCli)
+	pending := tables.PendingSnapshotTables()
 	return func(
 		ctx context.Context,
 		bm *bitmap.Bitmap,
@@ -443,9 +444,13 @@ func MakeSnapshotAndPitrFineFilter(
 		tableIDs := vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[4])
 		for i := 0; i < bat.Vecs[0].Length(); i++ {
 			buf := bat.Vecs[0].GetRawBytesAt(i)
+			tableID := tableIDs[i]
+			// Keep the row in the window so a later scan can reclaim it.
+			if pending != nil && pending[tableID] {
+				continue
+			}
 			stats := (objectio.ObjectStats)(buf)
 			name := stats.ObjectName().UnsafeString()
-			tableID := tableIDs[i]
 			createTS := createTSs[i]
 			deleteTS := deleteTSs[i]
 
