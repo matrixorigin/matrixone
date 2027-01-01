@@ -101,6 +101,10 @@ func NewService(
 	if err != nil {
 		return nil, err
 	}
+	group := morpc.CertGroup{Account: cfg.ComputeGroupAccount, Name: cfg.ComputeGroup}
+	if err := security.CheckOwnGroup(group); err != nil {
+		return nil, err
+	}
 	security.Apply(&cfg.RPC)
 
 	//set frontend parameters
@@ -284,7 +288,8 @@ func NewService(
 				}
 			}),
 		),
-		morpc.WithServerDisableAutoCancelContext())
+		morpc.WithServerDisableAutoCancelContext(),
+		morpc.WithServerSecurity(security.ForQueries(group)))
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +300,7 @@ func NewService(
 	c, err := cnclient.NewPipelineClient(
 		cfg.UUID,
 		srv.pipelineServiceServiceAddr(),
-		&cnclient.PipelineConfig{RPC: cfg.RPC},
+		&cnclient.PipelineConfig{RPC: cfg.RPC, Security: security.ForQueries(group)},
 	)
 	if err != nil {
 		return nil, err
