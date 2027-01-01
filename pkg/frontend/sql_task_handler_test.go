@@ -983,8 +983,25 @@ func TestSQLTaskFiresDuringAlter(t *testing.T) {
 		{"schedule", tree.AlterSQLTask{Action: tree.AlterTaskSetSchedule, CronExpr: "0 0 */1 * * *", Timezone: "UTC"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses, service, store := newSQLTaskHandlerTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			defer ses.Close()
+			conn := ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).GetTcpConnection()
+			allocator, ok := conn.allocator.allocator.(*LeakCheckAllocator)
+			t.Cleanup(func() {
+				require.True(t, ok, "expected a leak-check allocator")
+				require.True(t, allocator.CheckBalance())
+			})
+			t.Cleanup(func() { require.NoError(t, conn.Close()) })
+			require.NoError(t, ses.SetSessionSysVar(t.Context(), "save_query_result", int8(0)))
+			ses.SetDatabaseName("testdb")
+
+			store := &delayedAlterStorage{TaskStorage: taskservice.NewMemTaskStorage()}
+			service := taskservice.NewTaskService(runtime.DefaultRuntime(), store)
+			t.Cleanup(func() { require.NoError(t, service.Close()) })
+			pu := getPu(ses.GetService())
+			defer pu.SetTaskService(pu.GetTaskService())
+			pu.SetTaskService(service)
+
 			synctest.Test(t, func(t *testing.T) {
 				ctx := t.Context()
 				const name = "firing"
@@ -994,8 +1011,6 @@ func TestSQLTaskFiresDuringAlter(t *testing.T) {
 				row, err := getSQLTaskByName(ctx, store, name, ses.GetAccountId())
 				require.NoError(t, err)
 				due := time.UnixMilli(row.NextFireTime)
-				delay := &delayedAlterStorage{TaskStorage: store}
-				getPu(ses.GetService()).SetTaskService(&alterTestTaskService{TaskService: service, store: delay})
 				service.StartScheduleSQLTask()
 				defer service.StopScheduleSQLTask()
 
@@ -1010,7 +1025,7 @@ func TestSQLTaskFiresDuringAlter(t *testing.T) {
 				row, err = getSQLTaskByName(ctx, store, name, ses.GetAccountId())
 				require.NoError(t, err)
 				require.Equal(t, due.Add(time.Hour).UnixMilli(), row.NextFireTime)
-				require.Equal(t, 2, delay.calls)
+				require.Equal(t, 2, store.calls)
 				if tc.stmt.Action == tree.AlterTaskSetSchedule {
 					require.Equal(t, tc.stmt.CronExpr, row.CronExpr)
 				}
