@@ -18,7 +18,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -78,8 +77,7 @@ func TestSetParameterNumberBounds(t *testing.T) {
 }
 
 func TestEnumParameterComparison(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	t.Cleanup(proc.Free)
+	proc := newCollationTestProcess(t)
 	text := types.T_varchar.ToType()
 	for _, tc := range []struct {
 		name     string
@@ -121,15 +119,14 @@ func TestEnumParameterComparison(t *testing.T) {
 }
 
 func TestEnumCollationOperators(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newCollationTestProcess(t)
 	text := types.T_varchar.ToType()
 
 	compare := NewFunctionTestCase(proc, []FunctionTestInput{
 		NewFunctionTestInput(text, []string{"é", "a", "a\t", ""}, []bool{false, false, false, true}),
 		NewFunctionTestInput(text, []string{"E ", "a\t", "a", "a"}, nil),
 	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 1, -1, 0}, []bool{false, false, false, true}), enumGeneralCICompare)
-	ok, info := compare.Run()
+	ok, info := compare.RunAndFree()
 	require.True(t, ok, info)
 
 	ci := text
@@ -139,20 +136,19 @@ func TestEnumCollationOperators(t *testing.T) {
 		NewFunctionTestInput(text, []string{"e", "AX_b", "AX_b", "%"}, nil),
 		NewFunctionTestConstInput(text, []string{"X", "X", "X", "X"}, nil),
 	}, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, false, false}, []bool{false, false, false, true}), newOpBuiltInRegexp().likeFn)
-	ok, info = like.Run()
+	ok, info = like.RunAndFree()
 	require.True(t, ok, info)
 
 	unequal := NewFunctionTestCase(proc, []FunctionTestInput{
 		NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{1, 1, 0, 0}, []bool{false, false, false, true}),
 		NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{1, 2, 1, 0}, nil),
 	}, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, true, true, false}, []bool{false, false, false, true}), notEqualFn)
-	ok, info = unequal.Run()
+	ok, info = unequal.RunAndFree()
 	require.True(t, ok, info)
 }
 
 func TestEnumLikeBinaryPattern(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newCollationTestProcess(t)
 	ci := types.T_varchar.ToType()
 	ci.Charset = uint8(types.EnumCollationGeneralCI)
 	text := types.T_varchar.ToType()
@@ -179,8 +175,7 @@ func TestEnumLikeBinaryPattern(t *testing.T) {
 }
 
 func TestEnumLikeCollationConstantPatterns(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	t.Cleanup(proc.Free)
+	proc := newCollationTestProcess(t)
 	ci := types.T_varchar.ToType()
 	ci.Charset = uint8(types.EnumCollationGeneralCI)
 	text := types.T_varchar.ToType()
@@ -208,8 +203,7 @@ func TestEnumLikeCollationConstantPatterns(t *testing.T) {
 }
 
 func TestSetParameterComparison(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	t.Cleanup(proc.Free)
+	proc := newCollationTestProcess(t)
 	for _, tc := range []struct {
 		name  string
 		value string
