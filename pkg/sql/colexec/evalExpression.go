@@ -291,14 +291,15 @@ func executorNeedsLogicalShortCircuit(executor ExpressionExecutor) bool {
 	}
 }
 
-// functionMayFailOnRow reports calls that can raise a data-dependent error on
-// individual rows even when they are not tagged with row-scoped diagnostics.
-// Logical AND/OR must short-circuit these operands so excluded rows are never
-// converted or divided.
+// functionMayFailOnRow identifies arithmetic and conversion errors that
+// require logical short-circuiting even without row-scoped diagnostics.
 func functionMayFailOnRow(fid int32, fn *plan.Function) bool {
 	switch fid {
 	case function.DIV, function.INTEGER_DIV, function.MOD:
 		return true
+	case function.ABS:
+		// Negating the minimum signed integer overflows.
+		return fn != nil && len(fn.Args) == 1 && types.T(fn.Args[0].Typ.Id).IsSignedInt()
 	case function.CAST, function.CAST_STRICT, function.CAST_ASSIGN:
 		if fn == nil || len(fn.Args) != 2 {
 			return true

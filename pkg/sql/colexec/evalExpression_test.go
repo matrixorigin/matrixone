@@ -2501,11 +2501,11 @@ func TestIntegerAssignment15345SelectedRows(t *testing.T) {
 	require.EqualValues(t, 10, proc.WarningRowOffset)
 }
 
-func TestLogicalShortCircuitFallibleCastAndDiv(t *testing.T) {
+func TestLogicalShortCircuitFallibleOperands(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 
-	bindCall := func(name string, args ...*plan.Expr) *plan.Expr {
+	bindCall := func(t *testing.T, name string, args ...*plan.Expr) *plan.Expr {
 		t.Helper()
 		argTypes := make([]types.Type, len(args))
 		for i, a := range args {
@@ -2524,11 +2524,7 @@ func TestLogicalShortCircuitFallibleCastAndDiv(t *testing.T) {
 	}
 
 	makeExplicitCast := func(colPos int32, target types.T) *plan.Expr {
-		t.Helper()
-		fn, err := function.GetFunctionByName(proc.Ctx, "cast", []types.Type{types.T_varchar.ToType(), target.ToType()})
-		require.NoError(t, err)
 		castID := function.EncodeOverloadID(function.CAST, 1)
-		_ = fn
 		targetTyp := plan.Type{Id: int32(target)}
 		if target == types.T_decimal64 {
 			targetTyp.Width = 10
@@ -2551,11 +2547,34 @@ func TestLogicalShortCircuitFallibleCastAndDiv(t *testing.T) {
 	lit2 := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}}}
 	lit0 := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}}}
 
+	t.Run("AND guards signed ABS overflow only on excluded rows", func(t *testing.T) {
+		colV := &plan.Expr{Typ: colK.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
+		guard := bindCall(t, "<", colK, lit2)
+		rhs := bindCall(t, ">", bindCall(t, "abs", colV), lit0)
+		exec, err := NewExpressionExecutor(proc, bindCall(t, "and", guard, rhs))
+		require.NoError(t, err)
+		defer exec.Free()
+
+		bat := batch.NewWithSize(2)
+		bat.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2}, nil, proc.Mp())
+		bat.Vecs[1] = testutil.MakeInt64Vector([]int64{-1, math.MinInt64}, nil, proc.Mp())
+		bat.SetRowCount(2)
+		defer bat.Clean(proc.Mp())
+
+		out, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []bool{true, false}, vector.MustFixedColNoTypeCheck[bool](out))
+
+		vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])[1] = 1
+		_, err = exec.Eval(proc, []*batch.Batch{bat}, nil)
+		require.Error(t, err)
+	})
+
 	t.Run("AND skips invalid explicit signed cast on false and NULL keys", func(t *testing.T) {
-		guard := bindCall("istrue", bindCall("<", colK, lit2))
+		guard := bindCall(t, "istrue", bindCall(t, "<", colK, lit2))
 		castExpr := makeExplicitCast(1, types.T_int64)
-		rhs := bindCall("istrue", bindCall(">", castExpr, lit0))
-		andExpr := bindCall("and", guard, rhs)
+		rhs := bindCall(t, "istrue", bindCall(t, ">", castExpr, lit0))
+		andExpr := bindCall(t, "and", guard, rhs)
 
 		exec, err := NewExpressionExecutor(proc, andExpr)
 		require.NoError(t, err)
@@ -2593,14 +2612,14 @@ func TestLogicalShortCircuitFallibleCastAndDiv(t *testing.T) {
 	})
 
 	t.Run("AND skips invalid explicit decimal cast on excluded rows", func(t *testing.T) {
-		guard := bindCall("istrue", bindCall("<", colK, lit2))
+		guard := bindCall(t, "istrue", bindCall(t, "<", colK, lit2))
 		castExpr := makeExplicitCast(1, types.T_decimal64)
 		zeroDec := &plan.Expr{
 			Typ:  plan.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2, NotNullable: true},
 			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: 0}}}},
 		}
-		rhs := bindCall("istrue", bindCall(">", castExpr, zeroDec))
-		andExpr := bindCall("and", guard, rhs)
+		rhs := bindCall(t, "istrue", bindCall(t, ">", castExpr, zeroDec))
+		andExpr := bindCall(t, "and", guard, rhs)
 
 		exec, err := NewExpressionExecutor(proc, andExpr)
 		require.NoError(t, err)
@@ -2618,9 +2637,9 @@ func TestLogicalShortCircuitFallibleCastAndDiv(t *testing.T) {
 	})
 
 	t.Run("OR skips invalid explicit signed cast on true rows", func(t *testing.T) {
-		guard := bindCall("istrue", bindCall("=", colK, lit2))
-		rhs := bindCall("istrue", bindCall(">", makeExplicitCast(1, types.T_int64), lit0))
-		orExpr := bindCall("or", guard, rhs)
+		guard := bindCall(t, "istrue", bindCall(t, "=", colK, lit2))
+		rhs := bindCall(t, "istrue", bindCall(t, ">", makeExplicitCast(1, types.T_int64), lit0))
+		orExpr := bindCall(t, "or", guard, rhs)
 
 		exec, err := NewExpressionExecutor(proc, orExpr)
 		require.NoError(t, err)

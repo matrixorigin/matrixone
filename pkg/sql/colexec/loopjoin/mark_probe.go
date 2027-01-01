@@ -88,46 +88,43 @@ func (k markColumn) vector(bat *batch.Batch, pos int32) *vector.Vector {
 // column pairs whose complete tuple fits the integer hash map. Preserve
 // the expression executor for casts, residuals and other SQL comparisons.
 func markColumns(expr *plan.Expr) []markColumn {
-	keys, residuals := splitMarkProbe(expr)
-	if len(residuals) > 0 {
+	spec := splitMarkProbe(expr)
+	if len(spec.residuals) > 0 {
 		return nil
 	}
-	return keys
+	return spec.keys
 }
 
-// splitMarkProbe separates hashable integer equality terms from deterministic,
-// non-nullable, build-only residual terms (such as guarded EXISTS predicates
-// like ISTRUE(CAST(i.v AS SIGNED) > 0)). Any other residual keeps the ordinary
-// expression executor path.
-func splitMarkProbe(expr *plan.Expr) ([]markColumn, []*plan.Expr) {
+type markProbeSpec struct {
+	keys            []markColumn
+	residuals       []*plan.Expr
+	needsUniqueKeys bool
+}
+
+// Hashable keys identify candidate rows. A build-only residual may still
+// need one evaluation per probe row to preserve its diagnostics.
+func splitMarkProbe(expr *plan.Expr) markProbeSpec {
 	terms := colexec.SplitAndExprs([]*plan.Expr{expr})
-	if len(terms) == 0 {
-		return nil, nil
-	}
-	keys := make([]markColumn, 0, len(terms))
-	var residuals []*plan.Expr
+	spec := markProbeSpec{keys: make([]markColumn, 0, len(terms))}
 	width := 0
 	for _, term := range terms {
 		fn, id, qualified := markComparison(term)
 		if id == function.EQUAL {
-			if key, ok := markPair(fn, qualified); ok && len(keys) < 8 && width+key.typ.TypeLen() <= 8 {
+			if key, ok := markPair(fn, qualified); ok && len(spec.keys) < 8 && width+key.typ.TypeLen() <= 8 {
 				width += key.typ.TypeLen()
-				keys = append(keys, key)
+				spec.keys = append(spec.keys, key)
 				continue
 			}
 		}
-		if term == nil || !term.Typ.NotNullable || !markResidualBuildOnly(term) {
-			return nil, nil
+		if term == nil || !term.Typ.NotNullable || !spec.acceptResidual(term) {
+			return markProbeSpec{}
 		}
-		residuals = append(residuals, term)
+		spec.residuals = append(spec.residuals, term)
 	}
-	if len(keys) == 0 {
-		return nil, nil
-	}
-	return keys, residuals
+	return spec
 }
 
-func markResidualBuildOnly(expr *plan.Expr) bool {
+func (spec *markProbeSpec) acceptResidual(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
 	}
@@ -140,8 +137,11 @@ func markResidualBuildOnly(expr *plan.Expr) bool {
 		if e.F == nil || e.F.Func == nil || function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) {
 			return false
 		}
+		if function.MayWarnOnIntegerCast(e.F) {
+			spec.needsUniqueKeys = true
+		}
 		for _, arg := range e.F.Args {
-			if !markResidualBuildOnly(arg) {
+			if !spec.acceptResidual(arg) {
 				return false
 			}
 		}
@@ -151,7 +151,7 @@ func markResidualBuildOnly(expr *plan.Expr) bool {
 			return false
 		}
 		for _, item := range e.List.List {
-			if !markResidualBuildOnly(item) {
+			if !spec.acceptResidual(item) {
 				return false
 			}
 		}
@@ -210,7 +210,8 @@ func (ctr *container) indexMarkProbe(ap *LoopJoin, proc *process.Process, build 
 	if ctr.probeScanValid || ctr.inBat.RowCount()-ctr.probeIdx <= minRows {
 		return nil, nil
 	}
-	keys, residuals := splitMarkProbe(ap.NonEqCond)
+	spec := splitMarkProbe(ap.NonEqCond)
+	keys := spec.keys
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -218,28 +219,9 @@ func (ctr *container) indexMarkProbe(ap *LoopJoin, proc *process.Process, build 
 	if !markVectors(keys, ctr.inBat, true, vecs) {
 		return nil, nil
 	}
-	if len(residuals) > 0 {
-		// Verify every build batch up front without overwriting probe vecs so we
-		// never fall back after evaluating a residual predicate on an earlier batch.
-		buildVecs := make([]*vector.Vector, len(keys))
-		for _, bat := range build {
-			if !markVectors(keys, bat, false, buildVecs) {
-				return nil, nil
-			}
-		}
-	}
 	n := ctr.emptyProbeChunk(ap, ctr.probeIdx)
 	if n <= minRows {
 		return nil, nil
-	}
-	var residualExec colexec.ExpressionExecutor
-	if len(residuals) > 0 {
-		residualExpr := colexec.RewriteFilterExprList(residuals)
-		residualExec, err = colexec.NewExpressionExecutorWithAllocation(proc, residualExpr, ap.conditionAllocation)
-		if err != nil {
-			return nil, nil
-		}
-		defer residualExec.Free()
 	}
 	alloc, err := hashtable.NewAllocationAccountSelection(ap.allocationAccount, hashbuild.HashBuildAllocationOwner,
 		hashbuild.HashBuildAllocationSiteHashCell, hashbuild.HashBuildAllocationSiteHashDescriptor)
@@ -280,8 +262,8 @@ func (ctr *container) indexMarkProbe(ap *LoopJoin, proc *process.Process, build 
 			if slots[g].first == 0 {
 				slots[g].first = uint32(start + i + 1)
 				remaining++
-			} else if !ctr.sameMarkTuple(keys, slots[g].first, vecs, ctr.probeIdx+start+i) {
-				// Distinct probe tuples in the same group need separate answers.
+			} else if spec.needsUniqueKeys || !ctr.sameMarkTuple(keys, slots[g].first, vecs, ctr.probeIdx+start+i) {
+				// Fall back before evaluation if this group cannot share one result.
 				return nil, nil
 			}
 		}
@@ -289,86 +271,86 @@ func (ctr *container) indexMarkProbe(ap *LoopJoin, proc *process.Process, build 
 	if remaining == 0 {
 		return slots, nil
 	}
-	var matchMask []bool
-	var matchedRows []int
-	var matchedGroups []uint32
-	var dummyLeft *batch.Batch
-	if residualExec != nil {
-		dummyLeft = batch.NewWithSize(0)
+
+	type match struct {
+		row, group uint32
+	}
+	var residual colexec.ExpressionExecutor
+	var left *batch.Batch
+	var mask []bool
+	var matches []match
+	if len(spec.residuals) > 0 {
+		// Validate before emitting any diagnostics. The ordinary scan can
+		// stop between condition windows, so never combine them here.
+		for _, bat := range build {
+			if !markVectors(keys, bat, false, vecs) || bat.RowCount() > conditionWindowRowLimit(bat) {
+				return nil, nil
+			}
+		}
+		cond := colexec.RewriteFilterExprList(spec.residuals)
+		residual, err = colexec.NewExpressionExecutorWithAllocation(proc, cond, ap.conditionAllocation)
+		if err != nil {
+			return nil, nil
+		}
+		defer residual.Free()
+		left = batch.NewWithSize(0)
 	}
 	for _, bat := range build {
 		if !markVectors(keys, bat, false, vecs) {
 			return nil, nil
 		}
-		if residualExec == nil {
-			for start := 0; start < bat.RowCount(); start += hashmap.UnitLimit {
-				if err, canceled := vm.CancelCheck(proc); canceled {
-					return nil, err
-				}
-				groups, valid, err := it.Find(start, min(hashmap.UnitLimit, bat.RowCount()-start), vecs)
-				if err != nil {
-					return nil, nil
-				}
-				for i, g := range groups {
-					if valid[i] != 0 && g != 0 && !slots[g].found && ctr.sameMarkTuple(keys, slots[g].first, vecs, start+i) {
-						slots[g].found = true
-						remaining--
-						if remaining == 0 {
-							// A later UNKNOWN cannot change a positive match.
-							return slots, nil
-						}
-					}
-				}
-			}
-			continue
-		}
-
-		// Collect hash-matched build rows for this batch, then evaluate the
-		// build-only residual only on those masked rows so unmatched rows are
-		// never converted or diagnosed.
 		rowCount := bat.RowCount()
-		if len(matchMask) < rowCount {
-			matchMask = make([]bool, rowCount)
+		if residual != nil {
+			if cap(mask) < rowCount {
+				mask = make([]bool, rowCount)
+			}
+			mask = mask[:rowCount]
+			clear(mask)
+			matches = matches[:0]
 		}
-		mask := matchMask[:rowCount]
-		clear(mask)
-		matchedRows = matchedRows[:0]
-		matchedGroups = matchedGroups[:0]
 		for start := 0; start < rowCount; start += hashmap.UnitLimit {
 			if err, canceled := vm.CancelCheck(proc); canceled {
 				return nil, err
 			}
 			groups, valid, err := it.Find(start, min(hashmap.UnitLimit, rowCount-start), vecs)
 			if err != nil {
+				if residual != nil {
+					return nil, err
+				}
 				return nil, nil
 			}
 			for i, g := range groups {
-				if valid[i] != 0 && g != 0 && !slots[g].found && ctr.sameMarkTuple(keys, slots[g].first, vecs, start+i) {
-					row := start + i
+				row := start + i
+				if valid[i] == 0 || g == 0 || slots[g].found || !ctr.sameMarkTuple(keys, slots[g].first, vecs, row) {
+					continue
+				}
+				if residual != nil {
 					mask[row] = true
-					matchedRows = append(matchedRows, row)
-					matchedGroups = append(matchedGroups, uint32(g))
+					matches = append(matches, match{uint32(row), uint32(g)})
+					continue
+				}
+				slots[g].found = true
+				remaining--
+				if remaining == 0 {
+					return slots, nil
 				}
 			}
 		}
-		if len(matchedRows) == 0 {
+		if len(matches) == 0 {
 			continue
 		}
-		dummyLeft.SetRowCount(rowCount)
-		resVec, evalErr := residualExec.Eval(proc, []*batch.Batch{dummyLeft, bat}, mask)
-		if evalErr != nil {
-			return nil, evalErr
+		left.SetRowCount(rowCount)
+		resVec, err := residual.Eval(proc, []*batch.Batch{left, bat}, mask)
+		if err != nil {
+			return nil, err
 		}
-		resValues := vector.GenerateFunctionFixedTypeParameter[bool](resVec)
-		for idx, row := range matchedRows {
-			if keep, isNull := resValues.GetValue(uint64(row)); !isNull && keep {
-				g := matchedGroups[idx]
-				if !slots[g].found {
-					slots[g].found = true
-					remaining--
-					if remaining == 0 {
-						return slots, nil
-					}
+		values := vector.GenerateFunctionFixedTypeParameter[bool](resVec)
+		for _, m := range matches {
+			if keep, isNull := values.GetValue(uint64(m.row)); !isNull && keep && !slots[m.group].found {
+				slots[m.group].found = true
+				remaining--
+				if remaining == 0 {
+					return slots, nil
 				}
 			}
 		}
