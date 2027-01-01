@@ -199,6 +199,32 @@ func TestProtectionOfLiveTables(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestPrunePreservesInheritedPITR(t *testing.T) {
+	ctx := t.Context()
+	ts := func(i int64) types.TS { return types.BuildTS(i, 0) }
+	sm := NewSnapshotMeta()
+	add := func(id, parent, logical uint64, drop int64) {
+		sm.addTableLocked(&tableInfo{tid: id, accountID: 7, dbID: 50, createAt: ts(10), deleteAt: ts(drop),
+			owner: pitrOwnership{parentID: parent, logicalID: logical}})
+	}
+	add(2000, 0, 1500, 20)
+	add(2500, 2000, 0, 20)
+	add(3000, 2500, 0, 30)
+	add(3001, 2500, 0, 20)
+	pitr := NewPitrInfo()
+	pitr.tables[1500] = []types.TS{ts(25)}
+	lookup := func() *TableSnapshots { return sm.TableSnapshots(NewSnapshotInfo(), pitr, noLiveTables) }
+	require.NoError(t, lookup().PruneDroppedTables(ctx, ts(40)))
+	_, bound, err := lookup().Get(ctx, 50, 3000)
+	require.NoError(t, err)
+	require.Equal(t, ts(25), *bound)
+	require.NotContains(t, sm.tableIDIndex, uint64(3001))
+
+	pitr.tables[1500] = []types.TS{ts(31)}
+	require.NoError(t, lookup().PruneDroppedTables(ctx, ts(41)))
+	require.Empty(t, sm.tableIDIndex)
+}
+
 func TestActiveSnapshotsRetainOnlyVisibleDroppedTables(t *testing.T) {
 	ctx := t.Context()
 	ts := func(i int64) types.TS { return types.BuildTS(i, 1) }
@@ -230,8 +256,8 @@ func TestActiveSnapshotsRetainOnlyVisibleDroppedTables(t *testing.T) {
 	require.Empty(t, sm.tableIDIndex)
 }
 
-// Older versions wrote all live tables to the file.
-func TestReadTableInfoOfOlderVersion(t *testing.T) {
+// Restore validates live owner links before handing ordinary tables to mo_tables.
+func TestRestoreLiveCatalogRows(t *testing.T) {
 	ctx := t.Context()
 	fs, err := fileservice.NewMemoryFS("old-table-info", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
@@ -244,11 +270,15 @@ func TestReadTableInfoOfOlderVersion(t *testing.T) {
 		old.addTableLocked(&tableInfo{accountID: uint32(tid % 3), dbID: 7, tid: tid + 1, createAt: ts(1), pk: "pk"})
 	}
 	old.tableIDIndex[50].deleteAt = ts(9)
+	old.tableIDIndex[51].owner = pitrOwnership{parentID: 52}
+	_, err = old.SaveMeta("gc/snap", fs)
+	require.NoError(t, err)
 	_, err = old.SaveTableInfo("gc/old", fs)
 	require.NoError(t, err)
 
 	sm := NewSnapshotMeta()
 	require.NoError(t, sm.ReadTableInfo(ctx, "gc/old", fs))
+	require.NoError(t, sm.ReadMeta(ctx, "gc/snap", fs))
 	require.Len(t, sm.tableIDIndex, 4)
 	for _, tid := range []uint64{1, 2, 3, 50} {
 		require.Contains(t, sm.tableIDIndex, tid)

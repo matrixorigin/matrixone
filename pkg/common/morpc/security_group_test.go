@@ -17,11 +17,13 @@ package morpc
 import (
 	"context"
 	"crypto/x509"
+	"io"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/fagongzi/goetty/v2"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc/testcert"
 	"github.com/stretchr/testify/require"
 )
@@ -203,4 +205,33 @@ func TestSecurityCheckPeerGroup(t *testing.T) {
 
 	require.NoError(t, (*Security)(nil).CheckPeerGroup(nil, group))
 	require.Error(t, log.CheckPeerGroup(nil, group))
+}
+
+// noTLSSession is a connection whose handshake fails because the server has no TLS.
+type noTLSSession struct {
+	*testIOSession
+	handshake func()
+}
+
+func (s *noTLSSession) Connect(string, time.Duration) error {
+	s.handshake()
+	return io.EOF
+}
+
+// The plain connection after a failed handshake does not extend the time limit.
+func TestSecurityPlainFallbackDeadline(t *testing.T) {
+	address := startSecureServer(t, nil)
+	for _, c := range []struct {
+		handshake time.Duration
+		ok        bool
+	}{{100 * time.Millisecond, true}, {time.Second, false}, {2 * time.Second, false}} {
+		rb, fake, clock := newConnectTimeoutTestBackend(t, time.Second, 0)
+		rb.remote = address
+		t.Cleanup(func() { rb.closeConn(true) })
+		rb.conn = &noTLSSession{fake.testIOSession, func() { clock.Advance(c.handshake) }}
+		rb.plainOptions = []goetty.Option{goetty.WithSessionCodec(newTestCodec())}
+		err := rb.resetConn(initialConnect)
+		require.Equal(t, c.ok, err == nil, "%s: %v", c.handshake, err)
+		require.Equal(t, c.ok, rb.conn.Connected())
+	}
 }
