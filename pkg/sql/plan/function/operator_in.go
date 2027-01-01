@@ -20,6 +20,7 @@ import (
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -47,10 +48,10 @@ type opOperatorStrIn struct {
 	padSpace bool
 	// short marks a list that may fit a shortStringSet. The first large batch
 	// builds the set from the owned keys of mp, or clears the mark.
-	short bool
-	typ   types.Type
-	mp    map[string]bool
-	set   *shortStringSet
+	short       bool
+	mp          map[string]bool
+	set         *shortStringSet
+	containsKey func([]byte) bool
 }
 
 func newOpOperatorFixedIn[T TGenericOfIn]() *opOperatorFixedIn[T] {
@@ -105,73 +106,148 @@ func (op *opOperatorFixedIn[T]) init(tuple *vector.Vector) {
 func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 	op.ready = true
 	op.hasNull = false
-	op.short, op.set = false, nil
-	op.typ = *tuple.GetType()
+	op.short, op.set, op.mp = false, nil, nil
+	typ := *tuple.GetType()
 	// The left operand is the resolved comparison domain for an IN
 	// expression. A prepared/literal list can arrive with the transport
 	// charset, so deriving the key type from the list alone silently drops a
 	// native Unicode collation. Keep a Unicode type from either side and prefer
 	// the left operand when both sides already agree on the domain.
 	if left != nil && (types.IsUnicodeCollation(left.GetType().Charset) ||
-		!types.IsUnicodeCollation(op.typ.Charset)) {
-		op.typ = *left.GetType()
+		!types.IsUnicodeCollation(typ.Charset)) {
+		typ = *left.GetType()
 	}
-	op.padSpace = op.typ.Oid == types.T_char || tuple.GetType().Oid == types.T_char
-
+	op.padSpace = typ.Oid == types.T_char || tuple.GetType().Oid == types.T_char
 	if tuple.IsConstNull() {
 		op.hasNull = true
-		op.mp = make(map[string]bool)
+		op.containsKey = func([]byte) bool { return false }
 		return
 	}
-	p := vector.GenerateFunctionStrParameter(tuple)
-
+	n := tuple.Length()
 	if tuple.IsConst() {
-		v, null := p.GetStrValue(0)
-		if null {
-			op.hasNull = true
-			op.mp = make(map[string]bool)
-			return
-		}
-		op.mp = make(map[string]bool, 1)
-		op.mp[string(op.keyBytes(v))] = true
-		return
+		n = 1
 	}
-
-	op.mp = make(map[string]bool)
-	for i := uint64(0); i < uint64(tuple.Length()); i++ {
+	insert, contains, keys := bindInKeys(typ, op.padSpace, n)
+	op.containsKey = contains
+	op.mp = keys
+	p := vector.GenerateFunctionStrParameter(tuple)
+	for i := uint64(0); i < uint64(n); i++ {
 		v, null := p.GetStrValue(i)
 		if null {
 			op.hasNull = true
 			continue
 		}
-		op.mp[string(op.keyBytes(v))] = true
+		insert(v)
 	}
 	// Check the original size, not just the number of distinct keys, as for
 	// decimals: a duplicate-heavy list can leave a large, sparse map.
 	// The set compares bytes, which is not how vector elements compare.
-	op.short = !op.hasNull && tuple.Length() <= maxShortStringIn &&
-		!types.IsUnicodeCollation(op.typ.Charset) && !op.typ.Oid.IsArray()
+	op.short = !op.hasNull && !tuple.IsConst() && tuple.Length() <= maxShortStringIn &&
+		!types.IsUnicodeCollation(typ.Charset) && !typ.Oid.IsArray()
 }
 
-func (op *opOperatorStrIn) keyBytes(value []byte) []byte {
-	if op.padSpace {
-		value = bytes.TrimRight(value, " ")
+func bindInKeys(typ types.Type, padSpace bool, n int) (insert func([]byte), contains func([]byte) bool, keys map[string]bool) {
+	// A pair of alternatives is common after OR-to-IN. Compare short lists
+	// directly, avoiding a canonical copy and a map lookup for every row.
+	if n <= 2 {
+		// typeswitch:partial Other vector types use the bound codec below.
+		switch typ.Oid {
+		case types.T_array_float32:
+			insert, contains = bindShortVectorIn[float32](4)
+			return insert, contains, nil
+		case types.T_array_float64:
+			insert, contains = bindShortVectorIn[float64](8)
+			return insert, contains, nil
+		}
 	}
-	if types.IsUnicodeCollation(op.typ.Charset) {
-		// IN/NOT IN must use the same tagged comparison domain as equality and
-		// grouping. In particular, an invalid/repertoire-invalid value gets a
-		// distinct marker instead of being inserted as an untagged raw key that
-		// can collide with a valid UCA weight string.
-		value = types.CollationKeyOrOriginal(op.typ.Charset, value)
+	keys = make(map[string]bool)
+	if typ.Oid.IsArray() {
+		appendKey := keycodec.BindCanonicalValue(typ).Append
+		var scratch []byte
+		keyBytes := func(v []byte) []byte {
+			scratch = appendKey(scratch[:0], v)
+			return scratch
+		}
+		// Only list values need the extra check. A skipped NaN is a miss,
+		// not a SQL NULL. Insertions own their keys and probes borrow scratch.
+		selfEqual := BindVectorSelfEqual(typ)
+		insert = func(v []byte) {
+			if selfEqual(v) {
+				keys[string(keyBytes(v))] = true
+			}
+		}
+		return insert, func(v []byte) bool { return keys[string(keyBytes(v))] }, keys
 	}
-	return value
+	keyBytes := bindStringInKey(typ.Charset, padSpace)
+	return func(v []byte) { keys[string(keyBytes(v))] = true },
+		func(v []byte) bool { return keys[string(keyBytes(v))] },
+		keys
 }
 
-func (op *opOperatorStrIn) containsKey(value []byte) bool {
-	// A lookup borrows the normalized bytes only for this expression. Map
-	// insertion above retains an owned string; probes need no owned copy.
-	_, ok := op.mp[string(op.keyBytes(value))]
-	return ok
+func bindShortVectorIn[T constraints.Float](size int) (insert func([]byte), contains func([]byte) bool) {
+	var list [][]T
+	insert = func(v []byte) {
+		if len(v)%size == 0 {
+			list = append(list, slices.Clone(types.BytesToArray[T](v)))
+		}
+	}
+	contains = func(v []byte) bool {
+		if len(v)%size != 0 {
+			return false
+		}
+		probe := types.BytesToArray[T](v)
+		for _, candidate := range list {
+			if floatArrayEqual(probe, candidate) {
+				return true
+			}
+		}
+		return false
+	}
+	return insert, contains
+}
+
+func bindStringInKey(charset uint8, padSpace bool) func([]byte) []byte {
+	if types.IsUnicodeCollation(charset) {
+		// Keep the same tagged domain as equality, including invalid inputs.
+		return func(v []byte) []byte {
+			if padSpace {
+				v = bytes.TrimRight(v, " ")
+			}
+			return types.CollationKeyOrOriginal(charset, v)
+		}
+	}
+	if padSpace {
+		return func(v []byte) []byte { return bytes.TrimRight(v, " ") }
+	}
+	return func(v []byte) []byte { return v }
+}
+
+// BindVectorSelfEqual checks whether a vector can participate in a SQL
+// equality key. Unlike grouping, element-wise equality never matches NaN.
+func BindVectorSelfEqual(typ types.Type) func([]byte) bool {
+	// typeswitch:partial Only floating arrays that admit NaN need a guard.
+	switch typ.Oid {
+	case types.T_array_float32:
+		return vectorSelfEqual(typ, floatArrayEqual[float32])
+	case types.T_array_float64:
+		return vectorSelfEqual(typ, floatArrayEqual[float64])
+	case types.T_array_bf16:
+		return vectorSelfEqual(typ, narrowFloatArrayEqual[types.BF16])
+	case types.T_array_float16:
+		return vectorSelfEqual(typ, narrowFloatArrayEqual[types.Float16])
+	}
+	return func([]byte) bool { return true }
+}
+
+func vectorSelfEqual[T types.ArrayElement](typ types.Type, equal func([]T, []T) bool) func([]byte) bool {
+	size := typ.GetArrayElementSize()
+	return func(v []byte) bool {
+		if len(v)%size != 0 {
+			return false
+		}
+		values := types.BytesToArray[T](v)
+		return equal(values, values)
+	}
 }
 
 func (op *opOperatorFixedIn[T]) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {

@@ -136,6 +136,25 @@ func IsNullIntegerArgumentCast(expr *plan.Expr) bool {
 		fn.Args[0].GetLit().GetIsnull()
 }
 
+// CompactInList only sorts and deduplicates values when ordering is safe
+// for membership. Keep nullable lists intact so their bitmap stays aligned.
+func CompactInList(vec *vector.Vector, proc *process.Process) error {
+	if vec.IsConstNull() || vec.GetNulls().Any() {
+		return nil
+	}
+	if vec.GetType().Oid.IsArray() && vec.Length() > 1 {
+		// The array comparator can tie [NaN, 0] with [1, 0]. Compacting
+		// that pair could drop the finite key before IN skips the NaN.
+		selfEqual := function.BindVectorSelfEqual(*vec.GetType())
+		for i := 0; i < vec.Length(); i++ {
+			if !selfEqual(vec.GetBytesAt(i)) {
+				return nil
+			}
+		}
+	}
+	return vec.InplaceSortAndCompact(proc.Mp())
+}
+
 func (r *ConstantFold) constantFold(expr *plan.Expr, proc *process.Process) *plan.Expr {
 	return r.foldExpr(expr, proc, false, false)
 }
@@ -197,11 +216,8 @@ func (r *ConstantFold) foldExpr(expr *plan.Expr, proc *process.Process, spatialC
 			}
 			defer vec.Free(proc.Mp())
 
-			// Nullable IN-lists must keep their null bitmap aligned with values.
-			if !vec.IsConstNull() && !vec.GetNulls().Any() {
-				if err := vec.InplaceSortAndCompact(proc.Mp()); err != nil {
-					return expr
-				}
+			if err := CompactInList(vec, proc); err != nil {
+				return expr
 			}
 
 			data, err := vec.MarshalBinary()

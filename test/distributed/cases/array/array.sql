@@ -259,5 +259,41 @@ prepare s1 from 'SELECT id, cosine_similarity(vector, ?) FROM vector_test';
 set @a="[1,2,3]";
 execute s1 using @a;
 
+-- Vector comparison must preserve signed-zero equality across OR-to-IN and domain rewrites.
+create table vec_pred (id int primary key, v vecf32(2));
+insert into vec_pred values (1,'[1,0]'),(2,'[0,1]'),(3,'[-1,0]'),(4,'[1,-0]'),(5,'[2,1]');
+select id from vec_pred where v = cast('[1,0]' as vecf32(2)) order by id;
+select id from vec_pred where v = cast('[1,0]' as vecf32(2)) or v = cast('[2,1]' as vecf32(2)) order by id;
+insert into vec_pred values (6,null);
+select id from vec_pred where v = cast('[2,1]' as vecf32(2)) or v = cast('[1,0]' as vecf32(2)) order by id;
+select id from vec_pred where v = cast('[1,-0]' as vecf32(2)) or v = cast('[2,1]' as vecf32(2)) or v = cast('[0,1]' as vecf32(2)) order by id;
+select id from vec_pred where v = cast('[1,0]' as vecf32(2)) and v = cast('[1,-0]' as vecf32(2)) order by id;
+select id from vec_pred where v = cast('[1,0]' as vecf32(2)) and v <> cast('[1,-0]' as vecf32(2)) order by id;
+select id from vec_pred where not (v = cast('[1,0]' as vecf32(2)) or v = cast('[2,1]' as vecf32(2))) order by id;
+select id from vec_pred where v in (cast('[1,-0]' as vecf32(2)), cast('[2,1]' as vecf32(2))) order by id;
+select id from vec_pred where v = cast('[1,0]' as vecf32(2)) or v = cast('[2,1]' as vecf32(2)) order by id;
+delete from vec_pred where v = cast('[1,0]' as vecf32(2)) or v = cast('[2,1]' as vecf32(2));
+select id from vec_pred order by id;
+
+-- A BLOB can carry a NaN. It never compares equal, even after OR-to-IN.
+truncate table vec_pred;
+insert into vec_pred values (1,cast(unhex('0100c07f00000000') as blob)),(2,'[2,1]'),(3,'[1,0]'),(4,'[1,-0]'),(5,null);
+select id from vec_pred where v = cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)) order by id;
+select id from vec_pred where v = cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)) or v = cast('[2,1]' as vecf32(2)) order by id;
+select id from vec_pred where v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[2,1]' as vecf32(2))) order by id;
+select id from vec_pred where not (v = cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)) or v = cast('[2,1]' as vecf32(2))) order by id;
+select id from vec_pred where (v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[2,1]' as vecf32(2)), cast(null as vecf32(2)))) is null order by id;
+-- A NaN must not displace a finite candidate with the same trailing elements.
+select id from vec_pred where v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) and v = cast('[1,-0]' as vecf32(2)) order by id;
+select id from vec_pred where v = cast('[1,0]' as vecf32(2)) and v in (cast('[1,-0]' as vecf32(2)), cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2))) order by id;
+select id from vec_pred where v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) and v in (cast('[1,-0]' as vecf32(2)), cast('[2,1]' as vecf32(2))) order by id;
+select id from vec_pred where v = cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)) or v = cast('[1,0]' as vecf32(2)) order by id;
+select id from vec_pred where not (v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2)))) order by id;
+delete from vec_pred where v = cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)) or v = cast('[2,1]' as vecf32(2));
+select id from vec_pred order by id;
+delete from vec_pred where v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) and v = cast('[1,-0]' as vecf32(2));
+select id from vec_pred order by id;
+drop table vec_pred;
+
 -- post
 drop database vecdb;

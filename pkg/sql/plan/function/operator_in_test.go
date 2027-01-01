@@ -16,6 +16,7 @@ package function
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 
@@ -24,6 +25,129 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOperatorVectorInSignedZero(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	negZero := math.Copysign(0, -1)
+	for _, tc := range []struct {
+		oid                       types.T
+		positive, negative, other []byte
+	}{
+		{
+			types.T_array_float32,
+			types.ArrayToBytes([]float32{1, 0}),
+			types.ArrayToBytes([]float32{1, float32(negZero)}),
+			types.ArrayToBytes([]float32{1, 2}),
+		},
+		{
+			types.T_array_float64,
+			types.ArrayToBytes([]float64{0, 1}),
+			types.ArrayToBytes([]float64{negZero, 1}),
+			types.ArrayToBytes([]float64{2, 1}),
+		},
+	} {
+		t.Run(tc.oid.String(), func(t *testing.T) {
+			typ := types.New(tc.oid, 2, 0)
+			tuple := vector.NewVec(typ, proc.Mp())
+			defer tuple.Free(proc.Mp())
+			require.NoError(t, vector.AppendBytes(tuple, tc.negative, false, proc.Mp()))
+			op := newOpOperatorStrIn()
+			op.init(nil, tuple)
+			require.True(t, op.containsKey(tc.positive))
+			require.False(t, op.containsKey(tc.other))
+			require.True(t, op.containsKey(tc.negative))
+			require.Equal(t, tc.negative, tuple.GetBytesAt(0))
+			require.NotEqual(t, tc.positive, tc.negative)
+		})
+	}
+}
+
+func TestOperatorVectorInShortAndHashed(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	typ := types.New(types.T_array_float32, 2, 0)
+	negative := types.ArrayToBytes([]float32{1, math.Float32frombits(1 << 31)})
+	positive := types.ArrayToBytes([]float32{1, 0})
+	nan := types.ArrayToBytes([]float32{1, float32(math.NaN())})
+	other := types.ArrayToBytes([]float32{2, 1})
+	op := newOpOperatorStrIn()
+	for _, tc := range []struct {
+		values                         [][]byte
+		matchZero, matchOther, hasNull bool
+	}{
+		{[][]byte{nan, negative}, true, false, false},
+		{[][]byte{other, negative, nan, nil}, true, true, true},
+		{[][]byte{other, nil}, false, true, true},
+	} {
+		list := vector.NewVec(typ, proc.Mp())
+		defer list.Free(proc.Mp())
+		for _, v := range tc.values {
+			require.NoError(t, vector.AppendBytes(list, v, v == nil, proc.Mp()))
+		}
+		op.init(nil, list)
+		// The probe must be independent of both list storage and earlier bindings.
+		for i, v := range tc.values {
+			if v != nil {
+				clear(list.GetBytesAt(i))
+			}
+		}
+		require.Equal(t, tc.hasNull, op.hasNull)
+		require.Equal(t, tc.matchZero, op.containsKey(positive))
+		require.Equal(t, tc.matchZero, op.containsKey(negative))
+		require.Equal(t, tc.matchOther, op.containsKey(other))
+		require.False(t, op.containsKey(nan))
+		require.False(t, op.containsKey(other[:3]))
+	}
+}
+
+func TestOperatorVectorInNaN(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		oid        types.T
+		nan, other []byte
+	}{
+		{
+			types.T_array_float32,
+			types.ArrayToBytes([]float32{1, math.Float32frombits(0x7fc00001)}),
+			types.ArrayToBytes([]float32{1, math.Float32frombits(0x7fc00002)}),
+		},
+		{
+			types.T_array_float64,
+			types.ArrayToBytes([]float64{1, math.NaN()}),
+			types.ArrayToBytes([]float64{1, math.Float64frombits(0x7ff8000000000002)}),
+		},
+		{
+			types.T_array_float16,
+			types.ArrayToBytes([]types.Float16{0, 0x7e01}),
+			types.ArrayToBytes([]types.Float16{0, 0x7e02}),
+		},
+		{
+			types.T_array_bf16,
+			types.ArrayToBytes([]types.BF16{0, 0x7fc1}),
+			types.ArrayToBytes([]types.BF16{0, 0x7fc2}),
+		},
+	} {
+		t.Run(tc.oid.String(), func(t *testing.T) {
+			typ := types.New(tc.oid, 2, 0)
+			tuple, err := vector.NewConstBytes(typ, tc.nan, 1, proc.Mp())
+			require.NoError(t, err)
+			defer tuple.Free(proc.Mp())
+			op := newOpOperatorStrIn()
+			op.init(nil, tuple)
+			require.False(t, op.hasNull)
+			require.False(t, op.containsKey(tc.nan))
+			require.False(t, op.containsKey(tc.other))
+
+			list := vector.NewVec(typ, proc.Mp())
+			defer list.Free(proc.Mp())
+			require.NoError(t, vector.AppendBytes(list, tc.nan, false, proc.Mp()))
+			require.NoError(t, vector.AppendBytes(list, nil, true, proc.Mp()))
+			op.init(nil, list)
+			require.True(t, op.hasNull)
+			require.False(t, op.containsKey(tc.nan))
+			require.False(t, op.containsKey(tc.other))
+		})
+	}
+}
 
 func TestOperatorStrInRetainsOwnedKeys(t *testing.T) {
 	proc := testutil.NewProcess(t)
@@ -202,10 +326,11 @@ func TestShortStringSetFindsSlots(t *testing.T) {
 
 func TestOperatorStrInBinaryProbeAllocations(t *testing.T) {
 	key := "membership key longer than the compiler's short-string buffer"
-	op := &opOperatorStrIn{typ: types.T_varchar.ToType(), mp: map[string]bool{key: true}}
+	insert, contains, _ := bindInKeys(types.T_varchar.ToType(), false, 1)
+	insert([]byte(key))
 	probe := []byte(key)
 	require.Zero(t, testing.AllocsPerRun(1000, func() {
-		if !op.containsKey(probe) {
+		if !contains(probe) {
 			t.Fatal("known key was not found")
 		}
 	}))
@@ -213,12 +338,13 @@ func TestOperatorStrInBinaryProbeAllocations(t *testing.T) {
 
 func BenchmarkOperatorStrInBinaryProbe(b *testing.B) {
 	key := "membership key longer than the compiler's short-string buffer"
-	op := &opOperatorStrIn{typ: types.T_varchar.ToType(), mp: map[string]bool{key: true}}
+	insert, contains, _ := bindInKeys(types.T_varchar.ToType(), false, 1)
+	insert([]byte(key))
 	probe := []byte(key)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if !op.containsKey(probe) {
+		if !contains(probe) {
 			b.Fatal("known key was not found")
 		}
 	}
