@@ -46,7 +46,19 @@ revoke if exists create table,select,insert on database * from revoke_role_2,rev
 revoke all on account * from revoke_role_2,revoke_role_3;
 revoke if exists all on account * from revoke_role_2,revoke_role_3;
 
+-- Exact and wildcard grants on the same table must be revoked independently.
+create table revoke_db_01.scope_check(i int);
+grant select on table revoke_db_01.scope_check to revoke_role_8;
+grant all on table revoke_db_01.scope_check to revoke_role_8;
+grant select on table revoke_db_01.* to revoke_role_8;
+revoke all on table revoke_db_01.scope_check from revoke_role_8;
+select privilege_name, privilege_level from mo_catalog.mo_role_privs where role_name='revoke_role_8';
+revoke all on table revoke_db_01.* from revoke_role_8;
+select count(*) from mo_catalog.mo_role_privs where role_name='revoke_role_8';
+drop table revoke_db_01.scope_check;
+
 --revoke一个权限from多个role
+grant select on table *.* to revoke_role_4;
 grant all on table *.* to revoke_role_4,revoke_role_5 with grant option;
 grant create table,drop table,alter table on database *.* to revoke_role_5;
 grant revoke_role_4 to revoke_user_4 with grant option;
