@@ -2412,6 +2412,26 @@ func DefaultNewRpcStreamToTnLogTailService(
 	serviceAddr string,
 	rpcClient morpc.RPCClient,
 ) (morpc.RPCClient, morpc.Stream, error) {
+	return newRPCStreamToLogtailService(ctx, sid, serviceAddr, rpcClient, nil)
+}
+
+// NewLogtailRPCClientFactory returns the factory of the logtail connection with
+// the security of the CN.
+func NewLogtailRPCClientFactory(
+	security *morpc.Security,
+) func(context.Context, string, string, morpc.RPCClient) (morpc.RPCClient, morpc.Stream, error) {
+	return func(ctx context.Context, sid, serviceAddr string, rpcClient morpc.RPCClient) (morpc.RPCClient, morpc.Stream, error) {
+		return newRPCStreamToLogtailService(ctx, sid, serviceAddr, rpcClient, security)
+	}
+}
+
+func newRPCStreamToLogtailService(
+	ctx context.Context,
+	sid string,
+	serviceAddr string,
+	rpcClient morpc.RPCClient,
+	security *morpc.Security,
+) (morpc.RPCClient, morpc.Stream, error) {
 	created := rpcClient == nil
 	if created {
 		logger := logutil.GetGlobalLogger().Named("cn-log-tail-client")
@@ -2427,6 +2447,7 @@ func DefaultNewRpcStreamToTnLogTailService(
 			),
 			morpc.WithBackendLogger(logger),
 			morpc.WithBackendReadTimeout(defaultRPCReadTimeout),
+			morpc.WithBackendSecurity(security),
 		)
 
 		c, err := morpc.NewClient(
