@@ -241,7 +241,10 @@ func inferViewColumns(
 			previous = stored.CompilerContext.GetContext()
 		}
 		binding := function.WithPersistedRadixBinding(previous, hasStoredDefinition && !stored.radixMagnitude)
-		binding = context.WithValue(binding, dateCastBindingKey{}, dateCastBinding{legacy: hasStoredDefinition && !stored.compactDateCast})
+		binding = context.WithValue(binding, dateCastBindingKey{}, dateCastBinding{
+			legacy:      hasStoredDefinition && !stored.compactDateCast,
+			checkReplay: hasStoredDefinition && stored.checkDateCastReplay,
+		})
 		if hasStoredDefinition {
 			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
 			// The definition's own generation preserves its binding ambient:

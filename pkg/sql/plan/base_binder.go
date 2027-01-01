@@ -14751,8 +14751,9 @@ func appendExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType Type) 
 // caller uses an older generation. Only released archives lack syntax metadata.
 type dateCastBindingKey struct{}
 type dateCastBinding struct {
-	legacy     bool
-	omitSyntax bool
+	legacy      bool
+	omitSyntax  bool
+	checkReplay bool
 }
 
 // appendSyntaxExplicitCastBeforeExpr records syntax provenance and selects a
@@ -14775,6 +14776,11 @@ func appendSyntaxExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType 
 	cast, err := appendCastBeforeExprWithOverload(ctx, expr, toType, overload)
 	if err != nil {
 		return nil, err
+	}
+	// Check the owning view's actual operand before folding or pruning can
+	// hide it. A nested view installs its own binding, just as for a query.
+	if binding.checkReplay && !canReplayViewDateCast(ctx, cast) {
+		return nil, moerr.NewNotSupported(ctx, "standalone SQL cannot preserve a legacy text-to-DATE cast")
 	}
 	if fn := cast.GetF(); fn != nil && fn.Func != nil && fn.Func.GetObjName() == "cast" {
 		// Release-era bindings predate the syntax marker. Reproduce it on

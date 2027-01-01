@@ -155,6 +155,14 @@ func describeViewForMetadata(
 		// a VALUES plan must not survive an untracked function replacement.
 		return columns, viewMetadataDependencyRefs(dependencies, caller), true, nil
 	}
+	return bindViewForMetadata(ctx, def, obj, accountID, nil, false)
+}
+
+// SHOW CREATE must check casts before folding. Cached output columns do not
+// reveal casts in predicates or the original operand types.
+func bindViewForMetadata(
+	ctx CompilerContext, def *TableDef, obj *ObjectRef, accountID uint32, snapshot *Snapshot, checkDateCastReplay bool,
+) ([]*ColDef, []*ObjectRef, bool, error) {
 	if provider, ok := ctx.(ViewDescriptionContextProvider); ok {
 		child, cleanup, err := provider.NewViewDescriptionCompilerContext(ctx.GetContext())
 		if err != nil {
@@ -166,10 +174,14 @@ func describeViewForMetadata(
 	} else if obj.GetPubInfo() != nil {
 		return nil, nil, false, moerr.NewNotSupported(ctx.GetContext(), "subscription View description requires an isolated binding context")
 	}
+	if snapshot != nil {
+		defer ctx.SetSnapshot(ctx.GetSnapshot())
+		ctx.SetSnapshot(snapshot)
+	}
 	dependencies := &viewDescriptionDependencyContext{CompilerContext: ctx}
 	dependencies.publisherBinding = obj.GetPubInfo() != nil
 	dependencies.publisherAccountID = accountID
-	cols, err := DescribeResolvedViewColumns(dependencies, obj, def)
+	cols, err := describePersistedViewColumns(dependencies, def.ViewSql.View, obj, def, checkDateCastReplay)
 	if err != nil {
 		return nil, nil, false, err
 	}

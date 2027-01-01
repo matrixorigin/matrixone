@@ -24,10 +24,58 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
+
+// NeedsDateCastReplayCheck keeps SHOW independent of the source catalog
+// for current views and legacy SQL without a possible explicit DATE cast.
+// This is only a prefilter. The binder determines the operand's actual type.
+func (viewData *ViewData) NeedsDateCastReplayCheck() bool {
+	if viewData.CompactDateCast {
+		return false
+	}
+	mode := legacyViewParserSQLMode
+	if viewData.SQLMode != nil {
+		mode = *viewData.SQLMode
+	}
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, viewData.Stmt, mysql.ParseSQLModeFlags(mode))
+	defer mysql.PutScanner(scanner)
+	previous, sawCast := 0, false
+	for {
+		afterBrace := previous == '{'
+		token, value := scanSQLToken(scanner, &previous)
+		// ODBC {d expr} produces a DATE cast without either keyword.
+		if afterBrace && strings.EqualFold(value, "d") {
+			return true
+		}
+		switch token {
+		case 0:
+			return false
+		case mysql.LEX_ERROR:
+			return true
+		case mysql.CAST, mysql.CONVERT, mysql.TYPECAST:
+			sawCast = true
+		case mysql.DATE:
+			if sawCast {
+				return true
+			}
+		}
+	}
+}
+
+func canReplayViewDateCast(ctx context.Context, cast *plan.Expr) bool {
+	args := cast.GetF().GetArgs()
+	if len(args) != 2 || args[0].GetLit().GetSrc() != nil || !stableBoundDateCastSource(args[0]) {
+		return false
+	}
+	// A zero or invalid literal may give the same value but different
+	// nullability. Compare the two overloads before advertising portable SQL.
+	current := function.EncodeOverloadID(function.CAST, function.CompactDateCastOverload)
+	return cast.Typ.NotNullable == function.DeduceNotNullableForBinding(ctx, current, args)
+}
 
 func validatePublicDateCastReplay(ctx CompilerContext, def *plan.TableDef, sqlMode string) error {
 	bindCtx := context.Background()

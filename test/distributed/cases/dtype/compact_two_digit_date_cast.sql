@@ -23,6 +23,12 @@ prepare compact_date_param from 'select cast(? as date) as param_date';
 set @compact_date_value = '990101';
 execute compact_date_param using @compact_date_value;
 deallocate prepare compact_date_param;
+-- Both SHOW forms expose the same standalone definition for a current view.
+create view date_view as select id, cast(v as date) as parsed from dates;
+show create view date_view;
+show create table date_view;
+select id, parsed from date_view order by id;
+drop view date_view;
 -- An explicit CAST is a separate contract from assignment conversion.
 update dates set d = cast(v as date) where id = 1;
 select d from dates where id = 1;
