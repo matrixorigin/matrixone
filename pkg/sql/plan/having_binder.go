@@ -207,6 +207,13 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 				b.corrColRefTargetsCurrentQueryInput(corrRef) {
 				return expr, nil
 			}
+			// A projected outer column used directly in HAVING is not an
+			// aggregate argument. Validate it in its owning query block.
+			if b.bindingHaving && b.bindingProjectedAlias && !b.insideAgg && depth == 0 &&
+				b.builder.mysqlFullGroupByCompat &&
+				(b.corrColRefTargetsGroup(corrRef) || b.corrColRefAllowedByTargetQuery(corrRef)) {
+				return expr, nil
+			}
 			if b.bindingHaving && depth > 0 && b.builder.mysqlFullGroupByCompat &&
 				(b.corrColRefTargetsCurrentGroup(corrRef) ||
 					b.corrColRefAllowedByCurrentQuery(corrRef) ||

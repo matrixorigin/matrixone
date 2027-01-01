@@ -1042,6 +1042,20 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 			col := exprImpl.ColName()
 			if having, ok := bc.binder.(*HavingBinder); ok &&
 				expandAlias == AliasAfterColumn && having.resolvesAggregateAliases() {
+				// An outer GROUP BY key is visible to HAVING by its bare name,
+				// before output aliases and unrelated local input columns.
+				if key, grouped := bc.correlatedGroupByName[col]; grouped && len(bc.outerUsingCols[col]) < 2 &&
+					!bc.isSQLUdfArgument(col) && storedProcedureVariableScope(having.GetContext(), strings.ToLower(col)) < 0 {
+					if key == nil {
+						return nil, ambiguousHavingColumn(having.GetContext(), col)
+					}
+					if source, local := bc.bindingOfColumn(col); local {
+						if _, alsoGrouped := lookupGroupByAst(bc, exprImpl, semanticAstKey(exprImpl)); source == nil || alsoGrouped {
+							return nil, ambiguousHavingColumn(having.GetContext(), col)
+						}
+					}
+					return cloneTreeExpr(key), nil
+				}
 				if _, candidate := bc.aliasMap[col]; candidate {
 					// HavingBinder checks GROUP BY identity before the output name.
 					// Qualifying here would irreversibly choose the source column.

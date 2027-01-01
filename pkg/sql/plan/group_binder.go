@@ -74,13 +74,17 @@ func canonicalGroupByAstKey(ctx *BindContext, astExpr tree.Expr) string {
 // Correlated grouping keys are registered after binding has identified a
 // parent reference. Never bypass a locally ambiguous name or a SELECT alias.
 func resolveGroupingColumn(ctx *BindContext, ref *tree.UnresolvedName) (*Binding, int32, bool) {
+	return resolveGroupingSource(ctx, ref, ctx != nil && ctx.isCorrelated)
+}
+
+func resolveGroupingSource(ctx *BindContext, ref *tree.UnresolvedName, allowOuter bool) (*Binding, int32, bool) {
 	for scope := ctx; scope != nil; scope = scope.parentQuery() {
 		// A FULL JOIN USING name represents COALESCE of both inputs.
 		if ref.NumParts == 1 && len(scope.outerUsingCols[ref.ColName()]) >= 2 {
 			return nil, 0, false
 		}
 		binding, pos, ok := resolveColumnIdentity(scope, ref)
-		if ok || !ctx.isCorrelated || ref.Star || ref.NumParts == 0 {
+		if ok || !allowOuter || ref.Star || ref.NumParts == 0 {
 			return binding, pos, ok
 		}
 		if ref.TblName() == "" {
@@ -366,9 +370,20 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			canonicalKey := canonicalGroupByAstKey(b.ctx, astExpr)
 			// A grouping-set arm activates one slot per source column. Keep
 			// alternate spellings on the canonical lookup path.
-			if _, direct := astExpr.(*tree.UnresolvedName); direct && (expr.GetCol() != nil || expr.GetCorr() != nil) {
-				if _, exists := b.ctx.groupByCanonicalAst[canonicalKey]; exists {
+			if name, direct := astExpr.(*tree.UnresolvedName); direct {
+				outer := expr.GetCorr() != nil || displayWrappedCorrColRef(expr) != nil
+				if _, exists := b.ctx.groupByCanonicalAst[canonicalKey]; exists && (expr.GetCol() != nil || outer) {
 					return nil, nil
+				}
+				if outer {
+					if b.ctx.correlatedGroupByName == nil {
+						b.ctx.correlatedGroupByName = make(map[string]*tree.UnresolvedName)
+					}
+					col := name.ColName()
+					if _, exists := b.ctx.correlatedGroupByName[col]; exists {
+						name = nil
+					}
+					b.ctx.correlatedGroupByName[col] = name
 				}
 			}
 			pos := int32(len(b.ctx.groups))
@@ -442,6 +457,31 @@ func collectGroupByParamPositions(expr *plan.Expr, positions *[]int32) {
 			collectGroupByParamPositions(arg, positions)
 		}
 	}
+}
+
+// Match only direct projected columns. Different tables can expose the
+// same name, even when just one of the SELECT items is qualified.
+func (b *GroupBinder) projectedSourcePosition(name *tree.UnresolvedName) (int32, error) {
+	pos := int32(-1)
+	var source *Binding
+	for i, field := range b.selectList {
+		if i >= len(b.selectList)-b.ctx.groupingSetOrderHiddenCount {
+			break
+		}
+		ref, direct := unwrapParenExpr(field.Expr).(*tree.UnresolvedName)
+		if !direct || ref.Star || ref.ColName() != name.ColName() {
+			continue
+		}
+		binding, _, ok := resolveGroupingSource(b.ctx, ref, true)
+		if !ok {
+			continue
+		}
+		if source != nil && source != binding {
+			return -1, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference to '%s'", name.ColNameOrigin())
+		}
+		source, pos = binding, int32(i)
+	}
+	return pos, nil
 }
 
 func (b *GroupBinder) BindProjectionExpr(pos int32) (*plan.Expr, error) {

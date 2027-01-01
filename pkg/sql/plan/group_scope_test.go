@@ -1,0 +1,123 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/stretchr/testify/require"
+)
+
+// Bind through HAVING so a successful plan alone cannot hide a wrong scope.
+func bindGroupScope(t *testing.T, builder *QueryBuilder, parent *BindContext, sql string) (*BindContext, []*Expr, error) {
+	t.Helper()
+	stmt := mustParseStmt(t, t.Context(), sql)
+	t.Cleanup(stmt.Free)
+	ctx := NewBindContext(builder, parent)
+	ctx.groupTag = builder.genNewBindTag()
+	ctx.aggregateTag = builder.genNewBindTag()
+	ctx.projectTag = builder.genNewBindTag()
+	clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
+	_, _, _, _, _, _, predicates, err := builder.bindSelectClause(ctx, clause, nil, nil, nil, nil, 0, false, false, false)
+	return ctx, predicates, err
+}
+
+func TestCorrelatedGroupBySelectScope(t *testing.T) {
+	builder := newSelectBuilder(t)
+	outer, _, err := bindGroupScope(t, builder, nil, "select a from select_test.bind_select o")
+	require.NoError(t, err)
+	middle, _, err := bindGroupScope(t, builder, outer, "select a from select_test.bind_select m")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		sql           string
+		depth, column int32
+	}{
+		{"select o.a as x group by a", 2, 0},
+		{"select o.a group by (A)", 2, 0},
+		{"select o.a as x, o.b as a group by a", 2, 1},
+		{"select o.a + 1 as x group by a", 1, 0},
+		{"select o.a as x group by m.a", 1, 0},
+		{"select m.a, a group by a", 1, 0},
+	} {
+		ctx, _, err := bindGroupScope(t, builder, middle, tc.sql)
+		require.NoError(t, err, tc.sql)
+		require.Len(t, ctx.groups, 1)
+		corr := ctx.groups[0].GetCorr()
+		require.NotNil(t, corr)
+		require.Equal(t, tc.depth, corr.Depth, tc.sql)
+		require.Equal(t, tc.column, corr.ColPos, tc.sql)
+	}
+	for _, sql := range []string{
+		"select o.a, a group by a",
+		"select a, o.a group by a",
+	} {
+		_, _, err := bindGroupScope(t, builder, middle, sql)
+		require.ErrorContains(t, err, "ambiguous", sql)
+	}
+	local, _, err := bindGroupScope(t, builder, middle, "select o.a as x from select_test.bind_select l group by a")
+	require.NoError(t, err)
+	require.Equal(t, local.bindingByTable["l"].tag, local.groups[0].GetCol().RelPos)
+}
+
+func TestCorrelatedHavingGroupScope(t *testing.T) {
+	builder := newSelectBuilder(t)
+	outer, _, err := bindGroupScope(t, builder, nil, "select a from select_test.bind_select o")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		sql string
+		pos int32
+	}{
+		{"select o.a as b, o.b as bb group by o.a, o.b having b is null", 1},
+		{"select o.a from select_test.bind_select l group by o.a having a is null", 0},
+	} {
+		ctx, predicates, err := bindGroupScope(t, builder, outer, tc.sql)
+		require.NoError(t, err, tc.sql)
+		require.Len(t, predicates, 1)
+		col := predicates[0].GetF().Args[0].GetCol()
+		require.NotNil(t, col)
+		require.Equal(t, ctx.groupTag, col.RelPos, tc.sql)
+		require.Equal(t, tc.pos, col.ColPos, tc.sql)
+	}
+	_, _, err = bindGroupScope(t, builder, outer, "select o.a from select_test.bind_select l group by o.a, l.a having a is null")
+	require.ErrorContains(t, err, "ambiguous")
+	_, _, err = bindGroupScope(t, builder, outer, "select o.a from select_test.bind_select l group by o.a having l.a is null")
+	require.ErrorContains(t, err, "must appear in the GROUP BY clause")
+}
+
+func TestCorrelatedHavingProjectedColumn(t *testing.T) {
+	builder := newSelectBuilder(t)
+	outer, _, err := bindGroupScope(t, builder, nil, "select a from select_test.bind_select o")
+	require.NoError(t, err)
+	for _, sql := range []string{
+		"select o.a group by o.b having a is null",
+		"select o.a as x group by o.b having x is null",
+	} {
+		ctx, predicates, err := bindGroupScope(t, builder, outer, sql)
+		require.NoError(t, err, sql)
+		require.Empty(t, ctx.aggregates)
+		corr := predicates[0].GetF().Args[0].GetCorr()
+		require.NotNil(t, corr)
+		require.Equal(t, outer.bindingByTable["o"].tag, corr.RelPos)
+		require.Zero(t, corr.ColPos)
+	}
+	for _, sql := range []string{
+		"select o.a group by o.b having sum(o.a) > 0",
+		"select sum(o.a) as x group by o.b having x > 0",
+	} {
+		_, _, err := bindGroupScope(t, builder, outer, sql)
+		require.ErrorContains(t, err, "correlated columns in aggregate function", sql)
+	}
+}

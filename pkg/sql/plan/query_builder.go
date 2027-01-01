@@ -13776,6 +13776,19 @@ func (builder *QueryBuilder) bindGroupBy(
 				_, bindErr := groupBinder.BindProjectionExpr(alias.idx)
 				return bindErr
 			}
+			// A directly selected column remains visible by its source name,
+			// even when renamed. Search it before an enclosing FROM scope.
+			if !sourceColumn && !aliasExists && ctx.parentQuery() != nil && !ctx.isSQLUdfArgument(col) &&
+				storedProcedureVariableScope(builder.GetContext(), strings.ToLower(col)) < 0 {
+				pos, bindErr := groupBinder.projectedSourcePosition(name)
+				if bindErr != nil {
+					return bindErr
+				}
+				if pos >= 0 {
+					_, bindErr = groupBinder.BindProjectionExpr(pos)
+					return bindErr
+				}
+			}
 		}
 		// ROLLUP prefixes and repeated CTE references share grouping AST nodes.
 		// Resolve registration and active-set marking without changing that template.
