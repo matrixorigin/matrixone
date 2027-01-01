@@ -328,6 +328,7 @@ func (l *store) checkZombieReplicas(
 	for _, rec := range shards {
 		localCount[rec.ShardID]++
 	}
+	ctx = addBackendOptions(ctx, l.cfg.HAKeeperClientConfig.BackendOptions)
 	ctx, cancel := context.WithTimeout(ctx, zombieSelfCheckTimeout)
 	defer cancel()
 	addresses := l.zombieCheckAddresses()

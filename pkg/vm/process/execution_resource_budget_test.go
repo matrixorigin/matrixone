@@ -27,6 +27,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 )
 
 // testPhysicalAllocation exercises the capacity controller at the same
@@ -923,10 +924,39 @@ func TestSetExecutionResourceBudgetForTesting(t *testing.T) {
 	require.ErrorIs(t, (&Process{Base: &BaseProcess{}}).SetExecutionResourceBudgetForTesting(generation), ErrExecutionResourceInvalid)
 }
 
+type budgetLockService struct {
+	lockservice.LockService
+	id string
+}
+
+func (ls budgetLockService) GetConfig() lockservice.Config {
+	return lockservice.Config{ServiceID: ls.id}
+}
+
+func TestNamedCNBudgetIndependentOfLocalBudget(t *testing.T) {
+	const id = "__process_local_cn__"
+	isolateLocalCNBudget(t)
+	local := &Process{Base: &BaseProcess{}}
+	named := &Process{Base: &BaseProcess{LockService: budgetLockService{id: id}}}
+	localGen, err := local.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	defer localGen.Close()
+	namedGen, err := named.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	defer namedGen.Close()
+	ReleaseCNExecutionResourceBudget("")
+	require.False(t, localGen.Closed())
+	ReleaseCNExecutionResourceBudget(id)
+	require.True(t, namedGen.Closed())
+	require.False(t, localGen.Closed())
+	require.NotSame(t, localGen.budget, namedGen.budget)
+	token, err := localGen.ReserveTransientMemory(1)
+	require.NoError(t, err)
+	token.Release()
+}
+
 func TestGetExecutionResourceBudgetInitializesAndReusesCNAggregate(t *testing.T) {
-	const localService = "__process_local_cn__"
-	executionResourceCNBudgets.Delete(localService)
-	t.Cleanup(func() { executionResourceCNBudgets.Delete(localService) })
+	isolateLocalCNBudget(t)
 
 	first := &Process{Base: &BaseProcess{Lim: Limitation{Size: 2 << 20, SpillSize: 4 << 20}}}
 	firstGeneration, err := first.GetExecutionResourceBudget()
