@@ -249,6 +249,15 @@ func (tableFunction *TableFunction) cleanForPrepare(proc *process.Process) {
 	}
 }
 
+// constStringArg returns the value of a constant string argument, or "" for
+// NULL: a constant NULL may hold no data to read.
+func constStringArg(vec *vector.Vector) string {
+	if vec.IsConstNull() {
+		return ""
+	}
+	return vec.UnsafeGetStringAt(0)
+}
+
 func (tableFunction *TableFunction) createResultBatch(mp *mpool.MPool) *batch.Batch {
 	bat := batch.NewWithSize(len(tableFunction.Attrs))
 	for i := range tableFunction.ctr.retSchema {
