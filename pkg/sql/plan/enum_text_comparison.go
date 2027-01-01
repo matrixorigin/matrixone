@@ -524,11 +524,35 @@ func enumComparisonOrdinal(expr *Expr, bindCtx *BindContext, builder *QueryBuild
 		!isEnumPlanType(bindCtx.mysqlSpecialNumericTypeForExpr(expr)) {
 		return nil, false, nil
 	}
-	return builder.projectedEnumOrdinal(expr, bindCtx.mysqlSpecialNumericTypeForExpr(expr))
+	return builder.projectedMemberValue(expr, bindCtx.mysqlSpecialNumericTypeForExpr(expr))
+}
+
+// Keep the logical domain until the parameter selects storage or display.
+func memberComparisonValue(ctx context.Context, expr *Expr, bindCtx *BindContext, builder *QueryBuilder) (*Expr, bool, error) {
+	if isEnumOrSetPlanType(&expr.Typ) {
+		return expr, true, nil
+	}
+	if isSetDisplayValueExpr(expr) {
+		return expr.GetF().Args[1], true, nil
+	}
+	if domain := bindCtx.mysqlSpecialNumericTypeForExpr(expr); isSetPlanType(domain) {
+		if builder != nil && expr.GetCol() != nil {
+			if raw, ok, err := builder.projectedMemberValue(expr, domain); ok || err != nil {
+				return raw, ok, err
+			}
+		}
+		// A GROUP BY can expose only the display value. Recover the bitmap
+		// only when the column definition proves the conversion lossless.
+		if mysqlSpecialOrderTypeReversible(domain) {
+			raw, err := makeMySQLSpecialOrderKey(ctx, expr, domain)
+			return raw, err == nil, err
+		}
+		return nil, false, nil
+	}
+	return enumComparisonOrdinal(expr, bindCtx, builder)
 }
 
 // A parameter retains its runtime kind; a text literal has a fixed text kind.
-// Both can compare directly with an ordinal without generating collation keys.
 func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder, binary, allowLiteral bool) ([]*Expr, bool, error) {
 	if len(args) != 2 {
 		return nil, false, nil
@@ -546,7 +570,7 @@ func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, 
 		if !isParameter && (!allowLiteral || !isEnumPlanType(&args[column].Typ) || !enumPlainTextLiteral(args[1-column])) {
 			continue
 		}
-		raw, ok, err := enumComparisonOrdinal(args[column], bindCtx, builder)
+		raw, ok, err := memberComparisonValue(ctx, args[column], bindCtx, builder)
 		if err != nil {
 			return nil, false, err
 		}
@@ -554,7 +578,7 @@ func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, 
 			continue
 		}
 		identity, found := enumComparisonIdentity(args, bindCtx)
-		if !found || (!isParameter && (binary || identity != types.EnumCollationGeneralCI)) {
+		if (!found && !isSetPlanType(&raw.Typ)) || (!isParameter && (binary || identity != types.EnumCollationGeneralCI)) {
 			continue
 		}
 		collationID := int64(identity)
@@ -573,9 +597,19 @@ func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, 
 				warningID = int64(builder.qry.WarningExpressionCount)
 			}
 		}
+		// Decoding the stored value uses the column's domain. The comparison
+		// itself can have a different collation (for example, explicit COLLATE).
+		var definition *Expr
+		var tag uint32
+		if isSetPlanType(&raw.Typ) {
+			definition, tag = mysqlSpecialDomainConst(raw.Typ.Enumvalues), raw.Typ.EnumCollation
+			raw = setStorageBitmap(raw)
+		} else {
+			definition, tag = builder.enumDomainLiteral(&raw.Typ), raw.Typ.EnumEncoding
+		}
 		cmp, err := BindFuncExprImplByPlanExpr(ctx, "_enum_param_compare", []*Expr{
-			raw, value, builder.enumDomainLiteral(&raw.Typ),
-			makePlan2Int64ConstExprWithType(int64(raw.Typ.EnumEncoding)),
+			raw, value, definition,
+			makePlan2Int64ConstExprWithType(int64(tag)),
 			makePlan2Int64ConstExprWithType(collationID),
 			makePlan2BoolConstExprWithType(name == "<=>"),
 			makePlan2Int64ConstExprWithType(boundKind),
@@ -746,7 +780,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 						// Keep the operands intact; the IN binder expands runtime
 						// parameters into individually typed comparisons.
 						if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct && !isEnumPlanType(&args[0].Typ) {
-							raw, ok, err := enumComparisonOrdinal(args[0], bindCtx, builder)
+							raw, ok, err := memberComparisonValue(ctx, args[0], bindCtx, builder)
 							if err != nil {
 								return nil, err
 							}

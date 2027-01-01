@@ -12,6 +12,7 @@
 package function
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -105,151 +106,136 @@ func collationUTF8BinCompare(args []*vector.Vector, result vector.FunctionResult
 	return nil
 }
 
-// enumParamNumber describes a runtime numeric parameter relative to the
-// uint16 ordinal domain. Parsing happens once for a constant parameter.
-type enumParamNumber struct {
-	outside    int // -1 below zero, +1 above the largest ordinal
+// A SET bitmap is an unsigned integer, so its integer and DECIMAL comparisons
+// must stay exact across all 64 bits. ENUM vs DECIMAL uses DOUBLE, as does a
+// floating-point parameter with either type.
+type memberParamNumber struct {
 	integer    uint64
 	fractional bool
+	outside    int // -1 below zero, +1 above MaxUint64
+	double     float64
+	asDouble   bool
 }
 
-func parseEnumParamNumber(input string, kind vector.PrepareParamKind) (enumParamNumber, error) {
-	if kind == vector.PrepareParamBoolean {
+func parseMemberParamNumber(input string, kind vector.PrepareParamKind, isSet bool) (memberParamNumber, error) {
+	switch kind {
+	case vector.PrepareParamBoolean:
 		value, _, err := preparedBooleanToBit(input)
-		return enumParamNumber{integer: value}, err
-	}
-	if kind == vector.PrepareParamFloat || kind == vector.PrepareParamFloat32 || kind == vector.PrepareParamDecimal {
-		if kind == vector.PrepareParamDecimal && !validDecimalParameter(input) {
-			return enumParamNumber{}, moerr.NewInvalidInputNoCtx("invalid numeric ENUM comparison parameter")
+		return memberParamNumber{integer: value}, err
+	case vector.PrepareParamInteger:
+		negative := strings.HasPrefix(input, "-")
+		if negative || strings.HasPrefix(input, "+") {
+			input = input[1:]
 		}
+		if input == "" {
+			break
+		}
+		// ParseUint can report range before examining a malformed suffix.
+		for i := 0; i < len(input); i++ {
+			if !isASCIIDigit(input[i]) {
+				return memberParamNumber{}, moerr.NewInvalidInputNoCtx("invalid integer comparison parameter")
+			}
+		}
+		return exactMemberNumber(strings.TrimLeft(input, "0"), 0, negative), nil
+	case vector.PrepareParamDecimal:
+		if !validDecimalParameter(input) {
+			break
+		}
+		if isSet {
+			return exactMemberNumber(decimalPrefixParts(input, int64(len(input))+64)), nil
+		}
+		fallthrough
+	case vector.PrepareParamFloat, vector.PrepareParamFloat32:
 		v, err := parsePreparedFloat(input, kind)
-		if (err != nil && !errors.Is(err, strconv.ErrRange)) || math.IsNaN(v) {
-			return enumParamNumber{}, moerr.NewInvalidInputNoCtx("invalid numeric ENUM comparison parameter")
-		}
-		if v < 0 {
-			return enumParamNumber{outside: -1}, nil
-		}
-		if v > float64(types.MaxEnumLen) {
-			return enumParamNumber{outside: 1}, nil
-		}
-		integer := uint64(v)
-		return enumParamNumber{integer: integer, fractional: v != float64(integer)}, nil
-	}
-	if kind != vector.PrepareParamInteger {
-		return enumParamNumber{}, moerr.NewInvalidInputNoCtx("unsupported numeric ENUM comparison parameter")
-	}
-	// Scan the integer rather than allocating a potentially unbounded number
-	// from a client-supplied parameter; every valid ordinal fits in uint16.
-	negative := false
-	if strings.HasPrefix(input, "-") || strings.HasPrefix(input, "+") {
-		negative = input[0] == '-'
-		input = input[1:]
-	}
-	var integer uint64
-	var digits int
-	var nonzero, tooLarge bool
-	for i := 0; i < len(input); i++ {
-		c := input[i]
-		if c < '0' || c > '9' {
-			return enumParamNumber{}, moerr.NewInvalidInputNoCtx("invalid numeric ENUM comparison parameter")
-		}
-		digits++
-		nonzero = nonzero || c != '0'
-		if !tooLarge {
-			integer = integer*10 + uint64(c-'0')
-			tooLarge = integer > uint64(types.MaxEnumLen)
+		if (err == nil || errors.Is(err, strconv.ErrRange)) && !math.IsNaN(v) {
+			return memberParamNumber{double: v, asDouble: true}, nil
 		}
 	}
-	if digits == 0 {
-		return enumParamNumber{}, moerr.NewInvalidInputNoCtx("invalid numeric ENUM comparison parameter")
-	}
-	if negative && nonzero {
-		return enumParamNumber{outside: -1}, nil
-	}
-	if tooLarge {
-		return enumParamNumber{outside: 1}, nil
-	}
-	return enumParamNumber{integer: integer}, nil
+	return memberParamNumber{}, moerr.NewInvalidInputNoCtx("invalid numeric ENUM/SET comparison parameter")
 }
 
-// DECIMAL parameters are text on the wire. Validate decimal syntax before
-// ParseFloat so Go-specific numeric forms cannot change SQL semantics.
 func validDecimalParameter(s string) bool {
-	i := 0
-	if i < len(s) && (s[i] == '-' || s[i] == '+') {
-		i++
-	}
-	digits, dot := 0, false
-	for i < len(s) {
-		c := s[i]
-		if c >= '0' && c <= '9' {
-			digits++
-			i++
-			continue
-		}
-		if c == '.' && !dot {
-			dot = true
-			i++
-			continue
-		}
-		break
-	}
-	if digits == 0 {
-		return false
-	}
-	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
-		i++
-		if i < len(s) && (s[i] == '-' || s[i] == '+') {
-			i++
-		}
-		start := i
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-		if i == start {
-			return false
-		}
-	}
-	return i == len(s)
+	prefix, _, ok := scanDecimalFloatPrefix(s)
+	return ok && len(prefix) == len(s)
 }
 
-func (n enumParamNumber) compare(ordinal types.Enum) int64 {
+// digits has no leading zeroes. Only the whole part (at most 20 digits) and
+// whether a nonzero remainder exists are needed to order an unsigned value.
+func exactMemberNumber(digits string, power int64, negative bool) memberParamNumber {
+	if digits == "" {
+		return memberParamNumber{}
+	}
+	if negative {
+		return memberParamNumber{outside: -1}
+	}
+	places := int64(len(digits)) + power
+	if places > 20 {
+		return memberParamNumber{outside: 1}
+	}
+	if places <= 0 {
+		return memberParamNumber{fractional: true}
+	}
+	fractional := false
+	if power < 0 {
+		fractional = strings.TrimRight(digits[places:], "0") != ""
+		digits = digits[:places]
+	} else if power > 0 {
+		digits += strings.Repeat("0", int(power))
+	}
+	whole, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil {
+		return memberParamNumber{outside: 1}
+	}
+	return memberParamNumber{integer: whole, fractional: fractional}
+}
+
+func (n memberParamNumber) compare(value uint64) int64 {
+	if n.asDouble {
+		return int64(cmp.Compare(float64(value), n.double))
+	}
 	if n.outside != 0 {
 		return -int64(n.outside)
 	}
-	if uint64(ordinal) < n.integer {
+	if value == n.integer && n.fractional {
 		return -1
 	}
-	if uint64(ordinal) > n.integer {
-		return 1
-	}
-	if n.fractional {
-		return -1
-	}
-	return 0
+	return int64(cmp.Compare(value, n.integer))
 }
 
 // A numeric user variable may be assigned text after PREPARE. Its numeric
 // comparison uses the string's DOUBLE prefix, including zero for non-numbers.
-func parseEnumNumericString(input string) (enumParamNumber, bool, error) {
+func parseMemberNumericString(input string) (memberParamNumber, bool, error) {
 	prefix, _, ok := scanDecimalFloatPrefix(input)
 	if !ok {
-		return enumParamNumber{}, true, nil
+		return memberParamNumber{}, true, nil
 	}
 	truncated := skipASCIISpace(input, skipASCIISpace(input, 0)+len(prefix)) != len(input)
-	number, err := parseEnumParamNumber(prefix, vector.PrepareParamFloat)
+	number, err := parseMemberParamNumber(prefix, vector.PrepareParamFloat, false)
 	return number, truncated, err
 }
 
-// enumParamCompare keeps the source category of a prepared parameter until
-// execution: numeric parameters compare with the ordinal, text parameters
-// compare with the displayed label under its resolved collation. The final
-// boolean operator compares this three-way result with zero.
-func enumParamCompare(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int, selected *FunctionSelectList) error {
+// The definition and its storage collation are plan constants, independent
+// of the comparison collation. Decode them once per text batch.
+func comparisonSetDomain(args []*vector.Vector) (*types.SetDomain, error) {
+	if !args[2].IsConst() || !args[3].IsConst() {
+		return nil, moerr.NewInvalidInputNoCtx("SET comparison requires a constant domain")
+	}
+	definition, null := vector.GenerateFunctionStrParameter(args[2]).GetStrValue(0)
+	identity, null, err := newSetCollationArg(args, 3).get(0, null)
+	if err != nil || null {
+		return nil, err
+	}
+	return types.GetSetDomain(functionUtil.QuickBytesToStr(definition), identity)
+}
+
+// A member comparison selects its domain once the parameter kind is known.
+// Numeric inputs need neither a domain lookup nor label formatting. The SQL
+// operator compares the three-way result with zero.
+func memberParamCompare[T types.Enum | uint64](args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int, selected *FunctionSelectList) error {
 	if rows == 0 {
 		return nil
 	}
-	ordinals := vector.GenerateFunctionFixedTypeParameter[types.Enum](args[0])
+	values := vector.GenerateFunctionFixedTypeParameter[T](args[0])
 	parameters := vector.GenerateFunctionStrParameter(args[1])
 	identities := vector.GenerateFunctionFixedTypeParameter[int64](args[4])
 	nullSafe := vector.GenerateFunctionFixedTypeParameter[bool](args[5])
@@ -263,34 +249,43 @@ func enumParamCompare(args []*vector.Vector, result vector.FunctionResultWrapper
 	}
 	coerceNumericText := !boundNull && boundKind >= 0 && !vector.PrepareParamKind(boundKind).IsString() && kind.IsString()
 	warningID, _ := warningIDs.GetValue(0)
+	isSet := args[0].GetType().Oid == types.T_uint64
+	text := kind.IsString() && !coerceNumericText
 	var domain enumDomainParameter
-	if kind.IsString() && !coerceNumericText {
-		if err := domain.initVectors(args[2], args[3], rows); err != nil {
+	var set *types.SetDomain
+	if text {
+		if isSet {
+			var err error
+			set, err = comparisonSetDomain(args)
+			if err != nil {
+				return err
+			}
+		} else if err := domain.initVectors(args[2], args[3], rows); err != nil {
 			return err
 		}
 	}
-	var cached enumParamNumber
+	var cached memberParamNumber
 	hasCached := false
 	for row := uint64(0); row < uint64(rows); row++ {
-		ordinal, ordinalNull := ordinals.GetValue(row)
+		value, valueNull := values.GetValue(row)
 		param, paramNull := parameters.GetStrValue(row)
 		identity, identityNull := identities.GetValue(row)
 		safe, safeNull := nullSafe.GetValue(row)
 		null := selected.Contains(row) || identityNull || safeNull || boundNull
 		var cmp int64
-		if ordinalNull || paramNull {
+		if valueNull || paramNull {
 			if !safe {
 				null = true
-			} else if ordinalNull != paramNull {
+			} else if valueNull != paramNull {
 				cmp = 1
 			}
-		} else if !null && (!kind.IsString() || coerceNumericText) {
+		} else if !null && !text {
 			if !hasCached || !args[1].IsConst() {
 				var err error
 				input := functionUtil.QuickBytesToStr(param)
 				if coerceNumericText {
 					var truncated bool
-					cached, truncated, err = parseEnumNumericString(input)
+					cached, truncated, err = parseMemberNumericString(input)
 					if truncated && err == nil && warningID > 0 && warningID <= math.MaxUint32 && proc != nil {
 						if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
 							warnings.AddExpressionWarning(uint32(warningID), moerr.ER_TRUNCATED_WRONG_VALUE, func() string {
@@ -299,31 +294,31 @@ func enumParamCompare(args []*vector.Vector, result vector.FunctionResultWrapper
 						}
 					}
 				} else {
-					cached, err = parseEnumParamNumber(input, kind)
+					cached, err = parseMemberParamNumber(input, kind, isSet)
 				}
 				if err != nil {
 					return err
 				}
 				hasCached = args[1].IsConst()
 			}
-			cmp = cached.compare(ordinal)
+			cmp = cached.compare(uint64(value))
 		} else if !null {
-			members, domainNull, err := domain.get(row)
+			var left string
+			var err error
+			if isSet {
+				null = set == nil
+				if !null {
+					left, err = set.FormatValue(uint64(value))
+				}
+			} else {
+				var members types.EnumMembers
+				members, null, err = domain.get(row)
+				if err == nil && !null && value != 0 {
+					left, err = members.Value(types.Enum(value))
+				}
+			}
 			if err != nil {
 				return err
-			}
-			if domainNull {
-				if err := out.Append(0, true); err != nil {
-					return err
-				}
-				continue
-			}
-			left := ""
-			if ordinal != 0 {
-				left, err = members.Value(ordinal)
-				if err != nil {
-					return err
-				}
 			}
 			right := functionUtil.QuickBytesToStr(param)
 			// SQL EXECUTE binds a string marker to its resolved collation.

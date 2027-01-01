@@ -4223,7 +4223,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			if !isEnumPlanType(domain) {
 				continue
 			}
-			if _, _, err := builder.projectedEnumOrdinal(output, domain); err != nil {
+			if _, _, err := builder.projectedMemberValue(output, domain); err != nil {
 				return 0, err
 			}
 		}
