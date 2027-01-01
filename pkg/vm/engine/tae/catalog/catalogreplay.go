@@ -529,9 +529,6 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 		if table.schema.PhyAddrKey == nil || table.schema.PhyAddrKey.Type.Oid != types.T_Rowid {
 			return moerr.NewInternalErrorNoCtxf("catalog replay table %d has no valid physical row ID column", table.id)
 		}
-		if len(table.schema.SeqnumMap) != len(table.schema.ColDefs) {
-			return moerr.NewInternalErrorNoCtxf("catalog replay table %d has duplicate column sequence numbers", table.id)
-		}
 	}
 	for _, table := range tables {
 		if err := ctx.Err(); err != nil {
