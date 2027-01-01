@@ -981,9 +981,9 @@ func upgradeRestoreTarget(ctx context.Context, ses *Session, bh BackgroundExec, 
 	if len(stmt.ToAccountName) == 0 || !ses.GetTenantInfo().IsSysTenant() {
 		return nil
 	}
-	id, err := getAccountId(ctx, bh, string(stmt.ToAccountName))
-	if err != nil {
-		return nil // The restore reports it.
+	id, found, err := findAccountId(ctx, bh, string(stmt.ToAccountName))
+	if err != nil || !found {
+		return err // The restore reports a missing account.
 	}
 	return ses.rm.baseService.CheckTenantUpgrade(ctx, int64(id))
 }
@@ -3508,25 +3508,28 @@ func getAccountIdHelper(
 	sql string,
 	accountName string,
 ) (uint32, error) {
+	accountId, found, err := queryAccountId(ctx, bh, sql)
+	if err == nil && !found {
+		err = moerr.NewInternalErrorf(ctx, "no such account, account name: %v", accountName)
+	}
+	return accountId, err
+}
+
+func queryAccountId(ctx context.Context, bh BackgroundExec, sql string) (id uint32, found bool, err error) {
 	bh.ClearExecResultSet()
-	if err := bh.Exec(ctx, sql); err != nil {
-		return 0, err
+	if err = bh.Exec(ctx, sql); err != nil {
+		return 0, false, err
 	}
 
 	erArray, err := getResultSet(ctx, bh)
+	if err != nil || !execResultArrayHasData(erArray) {
+		return 0, false, err
+	}
+	accountId, err := erArray[0].GetInt64(ctx, 0, 0)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-
-	if execResultArrayHasData(erArray) {
-		var accountId int64
-		if accountId, err = erArray[0].GetInt64(ctx, 0, 0); err != nil {
-			return 0, err
-		}
-		return uint32(accountId), nil
-	}
-
-	return 0, moerr.NewInternalErrorf(ctx, "no such account, account name: %v", accountName)
+	return uint32(accountId), true, nil
 }
 
 func getAccountId(
@@ -3534,14 +3537,21 @@ func getAccountId(
 	bh BackgroundExec,
 	accountName string,
 ) (uint32, error) {
+	accountId, found, err := findAccountId(ctx, bh, accountName)
+	if err == nil && !found {
+		err = moerr.NewInternalErrorf(ctx, "no such account, account name: %v", accountName)
+	}
+	return accountId, err
+}
 
+// findAccountId is getAccountId, but a missing account is not an error.
+func findAccountId(ctx context.Context, bh BackgroundExec, accountName string) (id uint32, found bool, err error) {
 	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 	sql := getAccountIdNamesSql
 	if len(accountName) > 0 {
 		sql += fmt.Sprintf(" and account_name = '%s'", accountName)
 	}
-
-	return getAccountIdHelper(ctx, bh, sql, accountName)
+	return queryAccountId(ctx, bh, sql)
 }
 
 func getFkDeps(

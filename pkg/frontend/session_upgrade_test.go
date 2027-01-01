@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 )
 
@@ -117,6 +118,44 @@ func TestUpgradeRestoreTarget(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+// If it is not known whether the target exists, the restore must not begin: it
+// could find the account later and restore into a catalog that is not upgraded.
+func TestRestoreStopsIfTargetLookupFails(t *testing.T) {
+	const lookup = getAccountIdNamesSql + " and account_name = 'acc'"
+	lookupErr := moerr.NewInternalErrorNoCtx("lookup failed")
+	for _, test := range []struct {
+		name string
+		fail func(*backgroundExecTest)
+		want error
+	}{
+		{"query", func(bh *backgroundExecTest) { bh.sql2err = map[string]error{lookup: lookupErr} }, lookupErr},
+		{"result", func(bh *backgroundExecTest) {
+			bh.sql2result[lookup] = newMrsForAccountID([][]interface{}{{"not a number"}})
+		}, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ses := newTestSession(t)
+			defer ses.Close()
+			ses.rm = &RoutineManager{baseService: &loginTenantUpgradeService{check: func(context.Context, int64) error {
+				t.Error("upgrade of an unknown account")
+				return nil
+			}}}
+			ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName})
+			bh := &backgroundExecTest{}
+			bh.init()
+			test.fail(bh)
+			stub := gostub.StubFunc(&NewBackgroundExec, bh)
+			defer stub.Reset()
+			_, err := doRestoreSnapshot(t.Context(), ses, &tree.RestoreSnapShot{ToAccountName: "acc"})
+			require.Error(t, err)
+			if test.want != nil {
+				require.ErrorIs(t, err, test.want)
+			}
+			require.Equal(t, []string{lookup}, bh.executedSQLs)
 		})
 	}
 }
