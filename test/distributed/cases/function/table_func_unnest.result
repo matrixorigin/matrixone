@@ -283,3 +283,50 @@ id	result
 3	2
 3	3
 drop table lat;
+select group_concat(u.value order by u.value) as v
+from (select '$.a' as k union all select '$.b') o
+cross apply unnest('{"a":[1],"b":[2]}', o.k) u;
+v
+1,2
+select count(*) as cnt
+from (select false as k union all select true) o
+cross apply unnest('[]', '$', o.k) u;
+cnt
+1
+drop table if exists unnest_args;
+create table unnest_args (id int primary key, doc json, path varchar(20), keep bool);
+insert into unnest_args values
+(1, '{"a":[1],"b":[2,3]}', '$.a', false),
+(2, '{"a":[4],"b":[]}', '$.b', true),
+(3, '{"a":[5],"b":[]}', '$.b', false),
+(4, '{"a":[6],"b":[]}', '$.b', null),
+(5, null, '$.a', true);
+select o.id, u.seq, u.path, u.value from unnest_args o cross apply unnest(o.doc, o.path, o.keep) u order by o.id, u.seq;
+id	seq	path	value
+1	0	$.a[0]	1
+2	0	$.b	null
+select o.id, u.seq, u.path, u.value from unnest_args o outer apply unnest(o.doc, o.path) u order by o.id, u.seq;
+id	seq	path	value
+1	0	$.a[0]	1
+2	null	null	null
+3	null	null	null
+4	null	null	null
+5	null	null	null
+select u.value from (select cast(null as json) as k) o cross apply unnest(o.k) u;
+value
+select count(*) as cnt from (select cast(null as json) as k union all select cast('[1,2]' as json)) o cross apply unnest(o.k) u;
+cnt
+2
+select count(*) as cnt from (select cast('[1]' as json) as k union all select '[2]') o cross apply unnest(o.k) u;
+invalid input: unnest: first argument must be json or string, but got TEXT
+select count(*) as cnt from (select cast(null as bool) as k) o cross apply unnest('[]', '$', o.k) u;
+cnt
+0
+select count(*) as cnt from (select cast(null as varchar) as k) o cross apply unnest('[]', o.k) u;
+invalid input: unnest: second argument can't be NULL
+select count(*) as cnt from (select cast(null as json) as j, cast(null as varchar) as k) o cross apply unnest(o.j, o.k) u;
+invalid input: unnest: second argument can't be NULL
+insert into unnest_args values (6, '[1]', null, true);
+select o.id, u.value from unnest_args o cross apply unnest(o.doc, o.path) u;
+invalid input: unnest: second argument can't be NULL
+drop table unnest_args;

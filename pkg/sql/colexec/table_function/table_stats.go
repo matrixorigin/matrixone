@@ -60,17 +60,21 @@ func (s *tableStatsState) start(tf *TableFunction, proc *process.Process, nthRow
 	s.startPreamble(tf, proc, nthRow)
 
 	// Parse arguments: table_stats(table_path, command, args)
-	tablePath := tf.ctr.argVecs[0].GetStringAt(nthRow)
+	pathVec := tf.ctr.argVecs[0]
+	if pathVec.IsNull(uint64(nthRow)) {
+		return moerr.NewInvalidInput(proc.Ctx, "table_stats table path cannot be NULL")
+	}
+	tablePath := pathVec.GetStringAt(nthRow)
 
 	// command defaults to "get"
 	command := CmdGet
-	if len(tf.ctr.argVecs) > 1 && !tf.ctr.argVecs[1].IsConstNull() {
+	if len(tf.ctr.argVecs) > 1 && !tf.ctr.argVecs[1].IsNull(uint64(nthRow)) {
 		command = strings.ToLower(tf.ctr.argVecs[1].GetStringAt(nthRow))
 	}
 
 	// args JSON (optional)
 	var argsJSON string
-	if len(tf.ctr.argVecs) > 2 && !tf.ctr.argVecs[2].IsConstNull() {
+	if len(tf.ctr.argVecs) > 2 && !tf.ctr.argVecs[2].IsNull(uint64(nthRow)) {
 		argsJSON = tf.ctr.argVecs[2].GetStringAt(nthRow)
 	}
 
