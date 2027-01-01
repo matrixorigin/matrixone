@@ -62,6 +62,7 @@ type tableDumpExpressionVisitor struct {
 	hasIntegerDivision          bool
 	hasSpecial                  bool
 	hasPower                    bool
+	hasPeriod                   bool
 	hasBinary                   bool
 	hasBitCount                 bool
 	hasRandomBytes              bool
@@ -136,6 +137,8 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 			v.hasSpecial = true
 		case "pow", "power":
 			v.hasPower = true
+		case "period_add", "period_diff":
+			v.hasPeriod = true
 		case "binary":
 			v.hasBinary = true
 		case "random_bytes":
@@ -389,6 +392,13 @@ func tableDumpEnumSetOrdinalBinding(ctx context.Context) bool {
 func tableDumpPreDatetimeFractionalComparison(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(tableDumpPreDatetimeFractionalComparisonKey{}) != nil
 }
+
+// One whole-tree candidate per historical PERIOD argument contract.
+const (
+	tableDumpBindingPreMainPeriod tableDumpBindingMode = 1 << 39
+	tableDumpBindingV42Period     tableDumpBindingMode = 1 << 40
+	tableDumpBindingV42DevPeriod  tableDumpBindingMode = 1 << 41
+)
 
 const tableDumpBindingLegacyFloat tableDumpBindingMode = 1 << 11
 const tableDumpBindingLegacyFloatFormatting tableDumpBindingMode = 1 << 12
@@ -683,6 +693,14 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		}
 		mode &^= tableDumpBindingLegacyBinary | tableDumpBindingV42Binary
 	}
+	switch {
+	case mode&tableDumpBindingPreMainPeriod != 0:
+		bindCtx = function.WithPeriodBinding(bindCtx, function.PeriodBindingPreMain)
+	case mode&tableDumpBindingV42Period != 0:
+		bindCtx = function.WithPeriodBinding(bindCtx, function.PeriodBindingV42)
+	case mode&tableDumpBindingV42DevPeriod != 0:
+		bindCtx = function.WithPeriodBinding(bindCtx, function.PeriodBindingV42Dev)
+	}
 	if mode&(tableDumpBindingPreMixedBitInteger|tableDumpBindingReleasedMixedBitInteger) != 0 {
 		bindCtx = function.WithLegacyMixedBitIntegerBinding(bindCtx)
 		mode &^= tableDumpBindingPreMixedBitInteger | tableDumpBindingReleasedMixedBitInteger
@@ -756,6 +774,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	if mode&tableDumpBindingPreIncompleteTemporal != 0 {
 		bindCtx = function.WithLegacyIncompleteTemporalStrings(bindCtx)
 	}
+	baseMode &^= tableDumpBindingPreMainPeriod | tableDumpBindingV42Period | tableDumpBindingV42DevPeriod
 	switch baseMode {
 	case tableDumpBindingLegacyTimestampAdd:
 		bindCtx = function.WithLegacyTimestampAddSecond(bindCtx)
@@ -1179,6 +1198,32 @@ func matchTableDumpTimestampDefault(want, candidate *planpb.Expr, zone *time.Loc
 // to SQL-only manifests.
 func AnalyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.TableDef) (bool, error) {
 	return analyzeTableDumpBindingsWithCandidateVisitLimit(ctx, target, supplied, tableDumpMaxCandidateVisits)
+}
+
+// verifyCopyPeriodBindings is the publication guard for COPY's reconstructed
+// CREATE. Verify the actual output tree using the same complete witnesses as
+// DUMP, including the catalog nullability that Attribute.PlanType will add.
+// A physical slot may remain executable yet no longer be selected by any
+// historical binder over the new column declarations. In that case COPY must
+// reject it before the replacement table can be created.
+func verifyCopyPeriodBindings(ctx CompilerContext, def *planpb.TableDef) error {
+	for item := range persistedTableExpressions(def) {
+		if !requiresPeriodReplay(item.expr) {
+			continue
+		}
+		catalogScope := *def
+		catalogScope.Cols = append([]*planpb.ColDef(nil), def.Cols...)
+		for i, col := range catalogScope.Cols {
+			if col != nil {
+				copy := *col
+				copy.Typ.NotNullable = replayPeriodColumnNotNullable(col)
+				catalogScope.Cols[i] = &copy
+			}
+		}
+		_, err := AnalyzeTableDumpBindings(ctx, &catalogScope, &catalogScope)
+		return err
+	}
+	return nil
 }
 
 // AnalyzeTableDumpWriteBindings reports whether a complete historical BIT
@@ -1943,11 +1988,19 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 	if parent == nil {
 		return false, moerr.NewInternalError(ctx.GetContext(), "table dump expression binding requires a process")
 	}
-	proc := newTableDumpProofProcess(ctx)
+	// A proof must independently bind the SQL even when called from an
+	// internal CREATE. In particular, bindCheckDef must not read COPY's
+	// already-replayed CHECK tree as its own verification witness.
+	proof := tableDumpBindContext{
+		CompilerContext: ctx,
+		ctx:             context.WithValue(ctx.GetContext(), persistedDDLReplayKey{}, (*persistedDDLReplay)(nil)),
+	}
+	proc := newTableDumpProofProcess(proof)
 	defer proc.Free()
 	locale := function.TemporalLocaleNameForProcess(proc)
 	zone := proc.GetSessionInfo().TimeZone
-	ctx = tableDumpBindContext{CompilerContext: ctx, ctx: ctx.GetContext(), proc: proc}
+	proof.proc = proc
+	ctx = proof
 	budget := &tableDumpBindingBudget{}
 	timeZones := newTableDumpTimeZones(time.LoadLocation)
 	var sensitive bool
@@ -2079,6 +2132,20 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				sensitive = true
 			}
 			var releasedModes tableDumpBindingMode
+			if visit.hasPeriod {
+				// The SQL and schema fingerprint do not distinguish the two
+				// 4.2 kernels or the two main kernels. Pin a verified tree for
+				// new dumps and require producer evidence for SQL-only LOAD.
+				switch {
+				case verifiedRelease:
+					releasedModes |= tableDumpBindingV42Period
+				case recovery != nil:
+					stmt.Free()
+					return false, moerr.NewInvalidInput(ctx.GetContext(), "unqualified LOAD TABLE cannot verify the historical PERIOD binding; create a new dump or use WITH RELEASE with the verified producer release and manifest SHA-256")
+				default:
+					sensitive = true
+				}
+			}
 			if proveReleasedClock {
 				releasedModes |= tableDumpBindingLegacyClock
 			}
@@ -2271,6 +2338,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			} else if visit.hasPower {
 				for _, mode := range modes {
 					modes = append(modes, mode|tableDumpBindingPrePowerNullResults)
+				}
+			}
+			if visit.hasPeriod && !verifiedRelease {
+				// Compare complete trees, including the conversion and NULL
+				// metadata, without projecting away the supplied overload.
+				for _, mode := range slices.Clone(modes) {
+					modes = append(modes, mode|tableDumpBindingPreMainPeriod,
+						mode|tableDumpBindingV42Period, mode|tableDumpBindingV42DevPeriod)
 				}
 			}
 			if containsLegacyBinary(want) || recovery != nil && visit.hasBinary && recovery.randomBytesEra != TableDumpV1RandomBytesReleased {

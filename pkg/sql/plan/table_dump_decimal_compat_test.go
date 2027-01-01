@@ -50,6 +50,11 @@ func TestTableDumpBindingModeFlagsAreIndependent(t *testing.T) {
 		tableDumpBindingPreDatetimeFractionalComparison,
 		tableDumpBindingLegacyBinary,
 		tableDumpBindingV42Binary,
+		tableDumpBindingPreMixedBitInteger,
+		tableDumpBindingReleasedMixedBitInteger,
+		tableDumpBindingPreMainPeriod,
+		tableDumpBindingV42Period,
+		tableDumpBindingV42DevPeriod,
 	}
 	var seen tableDumpBindingMode
 	for _, flag := range flags {

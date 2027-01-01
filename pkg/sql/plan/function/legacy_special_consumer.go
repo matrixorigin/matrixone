@@ -101,6 +101,73 @@ func PersistedRadixBinding(ctx context.Context) (legacy, present bool) {
 	return
 }
 
+// PeriodBinding selects a complete pair of argument and execution policies.
+// Only dump verification reproduces historical NOT NULL annotations. Reparsed
+// SQL definitions must still admit a NULL result from either kernel.
+type PeriodBinding uint8
+
+const (
+	PeriodBindingCurrent PeriodBinding = iota
+	periodBindingLegacyDefinition
+	PeriodBindingPreMain
+	PeriodBindingV42
+	PeriodBindingV42Dev
+)
+
+type periodBindingKey struct{}
+type periodBindingProbeKey struct{}
+
+// WithPeriodBindingProbe records PERIOD resolution even when an expression
+// later folds into a constant (for example a LIST partition bound).
+func WithPeriodBindingProbe(ctx context.Context, resolved *bool) context.Context {
+	return context.WithValue(ctx, periodBindingProbeKey{}, resolved)
+}
+
+// UsesReleasedArguments reports whether the binding uses the original seven
+// physical signatures with ordinary casts instead of integer parameters.
+func (binding PeriodBinding) UsesReleasedArguments() bool {
+	switch binding {
+	case periodBindingLegacyDefinition, PeriodBindingV42, PeriodBindingV42Dev:
+		return true
+	}
+	return false
+}
+
+func WithPeriodBinding(ctx context.Context, binding PeriodBinding) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, periodBindingKey{}, binding)
+}
+
+func PeriodBindingFromContext(ctx context.Context) PeriodBinding {
+	if ctx == nil {
+		return PeriodBindingCurrent
+	}
+	binding, _ := ctx.Value(periodBindingKey{}).(PeriodBinding)
+	return binding
+}
+
+// WithPersistedPeriodBinding scopes both argument and execution policy to one
+// stored SQL body. Markerless definitions keep the released signatures and
+// conversions; the current marker selects the integer parameter contract.
+func WithPersistedPeriodBinding(ctx context.Context, legacy bool) context.Context {
+	if legacy {
+		return WithPeriodBinding(ctx, periodBindingLegacyDefinition)
+	}
+	return WithPeriodBinding(ctx, PeriodBindingCurrent)
+}
+
+// WithBoundPeriodBinding keeps a prepared call in the body owner's epoch
+// when EXECUTE resolves the argument types outside that binding scope.
+func WithBoundPeriodBinding(ctx context.Context, boundOverload int64) context.Context {
+	if !IsPeriodOverload(boundOverload) {
+		return ctx
+	}
+	_, slot := DecodeOverloadID(boundOverload)
+	return WithPersistedPeriodBinding(ctx, slot < PeriodCurrentOverload)
+}
+
 type persistedPowerContextKey struct{}
 
 // WithPersistedPowerBinding scopes POW binding to one stored SQL definition.

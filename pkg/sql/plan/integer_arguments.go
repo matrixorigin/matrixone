@@ -431,6 +431,8 @@ func usesReleasedIntegerArguments(ctx context.Context, name string) bool {
 		return function.LegacySpecialConsumers(ctx)
 	case "random_bytes":
 		return function.V42TableDumpBinding(ctx)
+	case "period_add", "period_diff":
+		return function.PeriodBindingFromContext(ctx).UsesReleasedArguments()
 	}
 	return false
 }

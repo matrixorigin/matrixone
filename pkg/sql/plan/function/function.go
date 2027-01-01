@@ -783,6 +783,27 @@ func getFunctionByName(
 	if r.fid == BINARY && LegacyBinaryForTableDump(ctx) {
 		check = fixedTypeMatch(f.Overloads[:1], args)
 	}
+	if r.fid == PERIOD_ADD || r.fid == PERIOD_DIFF {
+		if ctx != nil {
+			if resolved, ok := ctx.Value(periodBindingProbeKey{}).(*bool); ok {
+				*resolved = true
+			}
+		}
+		binding := PeriodBindingFromContext(ctx)
+		if binding.UsesReleasedArguments() {
+			// Released definitions used ordinary casts and all seven physical
+			// signatures. #35113 moved new 4.2-dev calls to the second set.
+			check = fixedTypeMatch(f.Overloads[:PeriodCurrentOverload], args)
+			if binding == PeriodBindingV42Dev &&
+				(check.status == succeedMatched || check.status == succeedWithCast) {
+				check.idx += int(PeriodCurrentOverload)
+			}
+		} else if binding == PeriodBindingPreMain &&
+			(check.status == succeedMatched || check.status == succeedWithCast) {
+			// Pre-PR main already used INT64 arguments with the old kernel.
+			check.idx = 0
+		}
+	}
 	if legacyIntegerDecimalCoercions(ctx) {
 		check = legacyIntegerDecimalCheck(r.fid, args, check)
 	} else if LegacyDecimalIntermediatePrecision(ctx) {
@@ -1123,6 +1144,12 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 		// Tolerant string extractors may reject a non-NULL value. Typed field
 		// extraction remains non-NULL, including its zero-calendar fields.
 		if len(args) == 1 && types.T(args[0].Typ.Id).IsMySQLString() {
+			return false
+		}
+	case PERIOD_ADD, PERIOD_DIFF:
+		// Only historical DUMP witnesses used the generic STRICT inference.
+		// Both kernels can reject a period even with non-NULL arguments.
+		if binding := PeriodBindingFromContext(ctx); binding != PeriodBindingV42 && binding != PeriodBindingPreMain {
 			return false
 		}
 	case LAST_DAY, WEEK, WEEKOFYEAR, WEEKDAY, YEARWEEK, DAYOFWEEK, DAYOFYEAR, DAYNAME, MONTHNAME, FROM_DAYS:

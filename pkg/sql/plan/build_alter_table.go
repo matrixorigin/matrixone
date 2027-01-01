@@ -582,7 +582,9 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	}
 
 	for _, col := range copyTableDef.Cols {
-		if !retainedGeneratedPower(col) {
+		legacyPower := retainedGeneratedPower(col)
+		storedPeriod := retainedGeneratedPeriod(col)
+		if !legacyPower && !storedPeriod {
 			continue
 		}
 		if replay == nil {
@@ -590,7 +592,10 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		}
 		if replay == nil || replay.columns[strings.ToLower(col.Name)] == nil ||
 			replay.columns[strings.ToLower(col.Name)].generated == nil {
-			return nil, retainedGeneratedPowerReplayError(ctx, col.Name)
+			if legacyPower {
+				return nil, retainedGeneratedPowerReplayError(ctx, col.Name)
+			}
+			return nil, retainedGeneratedPeriodReplayError(ctx, col.Name)
 		}
 	}
 
@@ -2361,7 +2366,14 @@ func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, original, table
 	bindCtx := ddlExpressionContext(cctx, ctx)
 	proc := cctx.GetProcess()
 	var rebound, changedDefaults []string
-	var oldByName map[string]*ColDef
+	var oldByID map[uint64]*ColDef
+	// An unassigned ID in a synthetic definition cannot identify a column.
+	originalColumn := func(col *ColDef) *ColDef {
+		if col.ColId == 0 {
+			return FindColumn(original.Cols, col.Name)
+		}
+		return oldByID[col.ColId]
+	}
 	for _, col := range tableDef.Cols {
 		if col == nil || col.GeneratedCol == nil || col.GeneratedCol.OriginString == "" {
 			continue
@@ -2377,25 +2389,34 @@ func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, original, table
 		// types during persisted DDL replay. Only DEFAULT references disappear
 		// from the bound tree. Rebinding an unaffected tree here would replace
 		// its original session semantics (for example, decimal division scale).
-		if oldByName == nil {
-			oldByName = make(map[string]*ColDef, len(original.Cols))
+		if oldByID == nil {
+			oldByID = make(map[uint64]*ColDef, len(original.Cols))
 			for _, old := range original.Cols {
 				if old != nil {
-					oldByName[old.Name] = old
+					oldByID[old.ColId] = old
 				}
 			}
 			for _, next := range tableDef.Cols {
-				if next != nil && !sameGeneratedDefaultInput(oldByName[next.Name], next) {
+				if next != nil && !sameGeneratedDefaultInput(originalColumn(next), next) {
 					changedDefaults = append(changedDefaults, next.Name)
 				}
 			}
 		}
-		old := oldByName[col.Name]
+		// A rename retains the column and its authored expression. A new
+		// ColId (DROP + ADD) or rewritten expression is a new declaration.
+		old := originalColumn(col)
 		if old != nil && old.ColId == col.ColId && old.GeneratedCol != nil &&
-			old.GeneratedCol.OriginString == col.GeneratedCol.OriginString &&
-			!slices.ContainsFunc(changedDefaults, func(name string) bool { return astFindDefaultFunc(expr, name) }) {
-			stmt.Free()
-			continue
+			old.GeneratedCol.OriginString == col.GeneratedCol.OriginString {
+			if !slices.ContainsFunc(changedDefaults, func(name string) bool { return astFindDefaultFunc(expr, name) }) {
+				stmt.Free()
+				continue
+			}
+			// A changed DEFAULT needs a new binding. Keep the stored overload
+			// contract until the generated expression is explicitly reauthored.
+			if requiresPeriodReplay(old.GeneratedCol.Expr) {
+				stmt.Free()
+				return nil, retainedGeneratedPeriodReplayError(ctx, col.Name)
+			}
 		}
 		genExpr, err := bindGeneratedExprAST(bindCtx, expr, col.Name, col.Typ, tableDef.Cols, schemaName, proc)
 		stmt.Free()

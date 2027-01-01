@@ -10,6 +10,30 @@ diff_negative_11_months
 SELECT PERIOD_DIFF(200802, 200802) AS diff_zero;
 diff_zero
 0
+SELECT PERIOD_DIFF(9912, 0001) AS period_value;
+period_value
+-1
+SELECT PERIOD_DIFF(0001, 9912) AS period_value;
+period_value
+1
+SELECT PERIOD_DIFF(0012, 200012) AS period_value;
+period_value
+0
+SELECT PERIOD_DIFF(6912, 7001) AS period_value;
+period_value
+1199
+SELECT PERIOD_DIFF(1, 202413) AS period_value;
+period_value
+null
+SELECT PERIOD_DIFF(-1, 1) AS period_value;
+period_value
+null
+SELECT PERIOD_DIFF(0, NULL) AS period_value;
+period_value
+null
+SELECT COALESCE(PERIOD_DIFF(202413, 202312), 0) AS period_value;
+period_value
+0
 SELECT PERIOD_DIFF(0802, 0703) AS yymm_format;
 yymm_format
 11

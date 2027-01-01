@@ -241,6 +241,7 @@ func inferViewColumns(
 			previous = stored.CompilerContext.GetContext()
 		}
 		binding := function.WithPersistedRadixBinding(previous, hasStoredDefinition && !stored.radixMagnitude)
+		binding = function.WithPersistedPeriodBinding(binding, hasStoredDefinition && !stored.numericPeriod)
 		if hasStoredDefinition {
 			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
 			// The definition's own generation preserves its binding ambient:
@@ -436,8 +437,10 @@ func genViewTableDef(
 	forAuthoring bool,
 ) (*plan.TableDef, error) {
 	radixMagnitude := true
+	numericPeriod := true
 	if stored, ok := ctx.(*viewRegenerationContext); ok {
 		radixMagnitude = stored.radixMagnitude
+		numericPeriod = stored.numericPeriod
 	}
 	inferred, err := inferViewColumns(ctx, stmt, colNames, viewDatabase, viewName, forAuthoring)
 	if err != nil {
@@ -503,6 +506,7 @@ func genViewTableDef(
 		Dependencies:            inferred.dependencies,
 		PowerNullOnNonFinite:    true,
 		RadixMagnitude:          radixMagnitude,
+		NumericPeriod:           numericPeriod,
 		RequiredProtocolVersion: persistedRequiredProtocol,
 		// Fresh authoring (CREATE/ALTER/CREATE-OR-REPLACE and restore) always
 		// stamps the current CTE lexical generation; only definitions written
@@ -3677,6 +3681,12 @@ func buildCreateTable(
 		}
 	}
 
+	if replay := ddlReplayForTable(ctx.GetContext(), tableName); replay != nil && replay.copyAlter {
+		if err = verifyCopyPeriodBindings(ctx, createTable.TableDef); err != nil {
+			return nil, err
+		}
+	}
+
 	return &Plan{
 		Plan: &plan.Plan_Ddl{
 			Ddl: &plan.DataDefinition{
@@ -4264,9 +4274,14 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						return err
 					}
 				} else {
-					if replay != nil && replay.target != nil &&
-						retainedDefaultBinary(FindColumn(replay.target.Cols, colName)) {
-						return retainedDefaultBinaryReplayError(ctx.GetContext(), colNameOrigin)
+					if replay != nil && replay.target != nil {
+						targetCol := FindColumn(replay.target.Cols, colName)
+						if retainedDefaultBinary(targetCol) {
+							return retainedDefaultBinaryReplayError(ctx.GetContext(), colNameOrigin)
+						}
+						if requiresPeriodReplay(targetCol.GetDefault().GetExpr()) {
+							return retainedDefaultPeriodReplayError(ctx.GetContext(), colNameOrigin)
+						}
 					}
 					explicitOnUpdate := false
 					for _, attr := range def.Attributes {
@@ -4627,6 +4642,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				}
 				if retainedGeneratedPower(targetCol) {
 					return retainedGeneratedPowerReplayError(ctx.GetContext(), pg.colNameOrigin)
+				}
+				if retainedGeneratedPeriod(targetCol) {
+					return retainedGeneratedPeriodReplayError(ctx.GetContext(), pg.colNameOrigin)
 				}
 			}
 			bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
@@ -10368,8 +10386,9 @@ func constructAddedPartitionDefs(
 		}
 		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
 		partitionBinder.stored = true
-		var mixed bool
+		var mixed, period bool
 		partitionBinder.sysCtx = function.WithMixedBitIntegerBindingProbe(partitionBinder.sysCtx, &mixed)
+		partitionBinder.sysCtx = function.WithPeriodBindingProbe(partitionBinder.sysCtx, &period)
 		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
 		if err != nil {
 			return nil, err
@@ -10378,15 +10397,25 @@ func constructAddedPartitionDefs(
 		if originCnt > len(allDefs.PartitionDefs) {
 			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definition state")
 		}
-		if mixed {
+		if mixed || period {
 			// ADD keeps the existing physical predicates and materializes only
-			// the suffix. Rebinding the key in a different numeric domain can
-			// leave gaps or overlaps even when every individual predicate binds.
-			proc := ctx.GetProcess()
-			if proc == nil || !proc.GetPartitionService().Enabled() {
-				return nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot verify existing partition predicates for mixed BIT and signed integer ADD PARTITION")
+			// the suffix. Rebinding the key in a different numeric domain or
+			// PERIOD epoch can leave gaps or overlaps even when each binds.
+			contract := "mixed BIT and signed integer"
+			if period {
+				contract = "PERIOD"
 			}
-			meta, err := proc.GetPartitionService().GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
+			proc := ctx.GetProcess()
+			// Require the actual metadata owner. The process fallback sentinel
+			// has no storage even if its configuration reports enabled.
+			var service partitionservice.PartitionService
+			if proc != nil && proc.Base != nil {
+				service = proc.Base.PartitionService
+			}
+			if service == nil || service == partitionservice.DisabledService || !service.Enabled() {
+				return nil, moerr.NewInvalidInputf(ctx.GetContext(), "cannot verify existing partition predicates for %s ADD PARTITION", contract)
+			}
+			meta, err := service.GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
 			if err != nil {
 				return nil, err
 			}
@@ -10404,6 +10433,9 @@ func constructAddedPartitionDefs(
 				return true
 			}
 			if !matchesPrefix(allDefs) {
+				if !mixed {
+					return nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot preserve existing partition predicates for PERIOD ADD PARTITION")
+				}
 				// The immediately preceding BIT coercion rule is a valid
 				// alternative only if it independently reproduces *every*
 				// stored prefix predicate. Do not change a newly authored
@@ -10413,7 +10445,7 @@ func constructAddedPartitionDefs(
 				legacyBinder.sysCtx = function.WithLegacyMixedBitIntegerBinding(legacyBinder.sysCtx)
 				legacy, legacyErr := legacyBinder.buildPartitionDefs(ctx.GetContext(), combined)
 				if !boundsProved || mixedNewBound || legacyErr != nil || !matchesPrefix(legacy) {
-					return nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot preserve existing partition predicates for mixed BIT and signed integer ADD PARTITION")
+					return nil, moerr.NewInvalidInputf(ctx.GetContext(), "cannot preserve existing partition predicates for %s ADD PARTITION", contract)
 				}
 				allDefs = legacy
 			}

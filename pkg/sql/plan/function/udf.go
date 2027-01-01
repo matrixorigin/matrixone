@@ -68,6 +68,7 @@ type Udf struct {
 	ReturnDescriptor string       `json:"-"`
 	LegacyPower      bool         `json:"-"`
 	RadixMagnitude   bool         `json:"-"`
+	NumericPeriod    bool         `json:"-"`
 	ArgsType         []types.Type `json:"-"`
 	// PythonArgTypes and PythonReturnType preserve the exact SQL declaration
 	// for Python's Arrow contract. The legacy catalog's args/rettype columns
@@ -107,8 +108,21 @@ func (u *Udf) SetCatalogBody(raw string) error {
 			u.NativeReturnType = &typ
 		}
 	}
-	u.Body, u.LegacyPower, u.RadixMagnitude = DecodeUdfCatalogBodyWithRadix(u.Language, raw)
+	u.Body, u.LegacyPower, u.RadixMagnitude, u.NumericPeriod = raw, false, false, false
+	if u.Language == string(tree.SQL) {
+		var nullOnNonFinite bool
+		u.Body, nullOnNonFinite, u.RadixMagnitude, u.NumericPeriod = decodeSQLUdfBody(raw)
+		u.LegacyPower = !nullOnNonFinite
+	}
 	return nil
+}
+
+// SQLBodyContext applies a stored definition's policies to its body only.
+// Arguments are bound in the caller's context before expanding the call.
+func (u *Udf) SQLBodyContext(ctx context.Context) context.Context {
+	ctx = WithPersistedPowerBinding(ctx, u.LegacyPower)
+	ctx = WithPersistedRadixBinding(ctx, !u.RadixMagnitude)
+	return WithPersistedPeriodBinding(ctx, !u.NumericPeriod)
 }
 
 // This header cannot start a valid SQL expression or SELECT. Mark only new
@@ -134,13 +148,24 @@ func DecodeSQLRadixBody(body string) (string, bool) {
 	return strings.CutPrefix(body, sqlRadixMagnitudeHeader)
 }
 
-// DecodeSQLUdfBodyWithRadix returns the SQL and its two independent policies.
-// The outer radix marker wraps the optional older POW marker; the values of a
-// multi-value function, when present, wrap both.
-func DecodeSQLUdfBodyWithRadix(body string) (sql string, nullOnNonFinite, magnitude bool) {
+const sqlUdfNumericPeriodHeader = "{mo_sql_udf_numeric_period_v1}\n"
+
+func EncodeSQLPeriodBody(body string) string {
+	return sqlUdfNumericPeriodHeader + body
+}
+
+// The optional multi-value descriptor wraps the independent radix, POW
+// and PERIOD markers. No marker is inferred from another one.
+func decodeSQLUdfBody(body string) (sql string, nullOnNonFinite, magnitude, numericPeriod bool) {
 	body, _ = cutSQLReturnsHeader(body)
 	body, magnitude = DecodeSQLRadixBody(body)
-	sql, nullOnNonFinite = strings.CutPrefix(body, sqlUdfPowerNullHeader)
+	body, nullOnNonFinite = strings.CutPrefix(body, sqlUdfPowerNullHeader)
+	sql, numericPeriod = strings.CutPrefix(body, sqlUdfNumericPeriodHeader)
+	return
+}
+
+func DecodeSQLUdfBodyWithRadix(body string) (sql string, nullOnNonFinite, magnitude bool) {
+	sql, nullOnNonFinite, magnitude, _ = decodeSQLUdfBody(body)
 	return
 }
 

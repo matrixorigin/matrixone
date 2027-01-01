@@ -104,9 +104,10 @@ func TableDumpSchemaReplay(ctx context.Context) (TableDumpCheckOrdinals, bool) {
 type persistedDDLReplay struct {
 	tableName string
 	// target is borrowed and remains immutable while this replay is active.
-	target  *planpb.TableDef
-	columns map[string]*replayedColumnExpressions
-	checks  map[string]*planpb.CheckDef
+	target    *planpb.TableDef
+	copyAlter bool
+	columns   map[string]*replayedColumnExpressions
+	checks    map[string]*planpb.CheckDef
 	// Inverse of the visible CREATE coordinates, used by in-place MODIFY.
 	rawPositions map[int32]int32
 	err          error
@@ -268,12 +269,21 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 			return nil
 		}
 		copy := DeepCopyExpr(expr)
-		var valid func(*planpb.Expr, bool) bool
-		valid = func(e *planpb.Expr, legacyPowerOperand bool) bool {
+		storedPeriod := requiresPeriodReplay(expr)
+		// Only an immediate column or its compiler-generated conversion can
+		// adapt to a retained physical argument. Outside PERIOD, rebind the
+		// affected sibling path without re-authoring the retained subtree.
+		var valid func(*planpb.Expr, bool, types.T, bool) bool
+		valid = func(e *planpb.Expr, legacyPowerOperand bool, periodTarget types.T, sibling bool) bool {
 			if e == nil {
 				return true
 			}
 			if ref := e.GetCol(); ref != nil && ref.RelPos == 0 {
+				if rawPos, ok := rawPositions[ref.ColPos]; ok && storedPeriod && compatible[ref.ColPos] {
+					// A declaration may gain NOT NULL after the expression was
+					// bound. Retain its original scope and only revoke a proof.
+					e.Typ.NotNullable = e.Typ.NotNullable && replayPeriodColumnNotNullable(target.Cols[rawPos])
+				}
 				if !compatible[ref.ColPos] {
 					if typ, ok := characterTypes[ref.ColPos]; ok {
 						e.Typ.Charset = typ.Charset
@@ -286,6 +296,11 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 						// need an explicitly re-authored CHECK.
 						typ := target.Cols[rawPos].Typ
 						e.Typ.Id, e.Typ.Width, e.Typ.Scale = typ.Id, typ.Width, typ.Scale
+					} else if rawPos, ok := rawPositions[ref.ColPos]; ok &&
+						exactPeriodReplayColumn(e.Typ, original.Cols[ref.ColPos], target.Cols[rawPos], periodTarget, sibling) {
+						wasNotNull := e.Typ.NotNullable
+						e.Typ = target.Cols[rawPos].Typ
+						e.Typ.NotNullable = wasNotNull && replayPeriodColumnNotNullable(target.Cols[rawPos])
 					} else {
 						return false
 					}
@@ -296,8 +311,13 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 				fid, overload := function.DecodeOverloadID(f.GetFunc().GetObj())
 				legacyPower := retainLegacyPower && fid == function.POW && overload == 0
 				legacyBinary := legacyBinaryOverload(f)
+				period := periodReplayCall(f)
+				implicitCast := periodReplayImplicitCast(f)
+				periodCast := implicitCast && periodTarget != 0 && types.T(e.Typ.Id) == periodTarget &&
+					exactPeriodInput(types.T(f.Args[0].Typ.Id), periodTarget)
+				sibling = sibling && !function.IsPeriodOverload(f.GetFunc().GetObj()) && !f.SyntaxExplicitCast
 				changed := false
-				for _, arg := range f.Args {
+				for i, arg := range f.Args {
 					if arg == nil {
 						continue
 					}
@@ -314,19 +334,78 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 						}
 					}
 					before := arg.Typ
+					beforeFunc := arg.GetF()
 					var beforeList *planpb.Expr
 					if arg.GetList() != nil {
 						beforeList = DeepCopyExpr(arg)
 						// Coordinate-only remapping is not a new operand type contract.
 						remapGeneratedColExprPositions(beforeList, positions)
 					}
-					if !valid(arg, legacyPower) {
+					var input types.T
+					if period {
+						input = types.T(before.Id)
+					} else if periodCast && i == 0 {
+						input = periodTarget
+					}
+					if !valid(arg, legacyPower, input, sibling) {
 						return false
 					}
+					if period && before.Id != arg.Typ.Id {
+						// A formerly direct column may now need a physical cast.
+						// Its target is the overload's conversion type, not the
+						// former column declaration (which carries storage width).
+						sourceType := makeTypeByPlan2Expr(arg)
+						castType := types.T(before.Id).ToType()
+						function.SetTargetScaleFromSource(&sourceType, &castType)
+						bound, err := appendCastBeforeExpr(ctx, arg, makePlan2Type(&castType))
+						if err != nil {
+							replay.err = err
+							return false
+						}
+						f.Args[i] = bound
+					}
 					changed = changed || !proto.Equal(&before, &arg.Typ) ||
+						(sibling && periodReplayImplicitCast(beforeFunc) && beforeFunc != arg.GetF()) ||
 						(beforeList != nil && !proto.Equal(beforeList, arg))
 				}
-				if changed && f.Func != nil {
+				if changed && period {
+					// Old STRICT annotations cannot survive a nullable input.
+					for _, arg := range f.Args {
+						e.Typ.NotNullable = e.Typ.NotNullable && arg.Typ.NotNullable
+					}
+				}
+				if changed && implicitCast &&
+					(periodCast && f.Args[0].Typ.Id == e.Typ.Id || sibling && !periodCast && e != copy) {
+					// PERIOD's physical boundary omits identity casts. On a
+					// sibling path, an inferred conversion belongs to its
+					// consuming operator. Let that operator infer a new
+					// conversion over the changed storage domain.
+					*e = *f.Args[0]
+					return true
+				}
+				if changed && sibling && implicitCast && e == copy {
+					// Keep the declared assignment domain while rebuilding
+					// its conversion over the rebound child.
+					bound, err := makePlan2CastExprWithName(ctx, f.Args[0], e.Typ, f.Func.ObjName)
+					if err != nil {
+						replay.err = err
+						return false
+					}
+					*e = *bound
+					return true
+				}
+				if changed && periodCast {
+					// Verify that the old CAST still accepts the new input;
+					// retaining its identity keeps its original coercion policy.
+					e.Typ.NotNullable = e.Typ.NotNullable && f.Args[0].Typ.NotNullable
+					f.Args[1].Typ.NotNullable = e.Typ.NotNullable
+					args := []types.Type{makeTypeByPlan2Expr(f.Args[0]), makeTypeByPlan2Expr(f.Args[1])}
+					if _, err := function.GetFunctionByNameWithOverload(ctx, f.Func.ObjName, args, overload); err != nil {
+						replay.err = err
+						return false
+					}
+				}
+				if changed && f.Func != nil && !period {
 					// Name-based binding selects the current, uncapped BINARY overload.
 					// Only the direct VARCHAR widening above can retain the released
 					// byte-capped contract; every other change must fail closed.
@@ -338,6 +417,10 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 					// follow their changed input; root assignment has its own owner.
 					cast := len(f.Args) == 2 && f.Args[1].GetT() != nil &&
 						IsAssignmentCastFamilyName(f.Func.ObjName)
+					if cast && storedPeriod && !f.Args[0].Typ.NotNullable {
+						e.Typ.NotNullable = false
+						f.Args[1].Typ.NotNullable = false
+					}
 					if cast && isPersistedCharacterCoercion(e) {
 						bound, err := refreshedPersistedCharacterCoercion(ctx, e)
 						if err != nil {
@@ -347,6 +430,13 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 						e.Expr, e.Typ = bound.Expr, bound.Typ
 					} else if !cast {
 						for i, arg := range f.Args {
+							if sibling && periodReplayImplicitCast(arg.GetF()) {
+								// Inferred coercions on the other operands also belong to
+								// the old operator signature. Rebind over the original
+								// operands so an old literal cast cannot dictate the new
+								// comparison or arithmetic domain.
+								arg = arg.GetF().Args[0]
+							}
 							var err error
 							f.Args[i], err = refreshedPersistedCharacterCoercion(ctx, arg)
 							if err != nil {
@@ -370,14 +460,17 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 			}
 			if list := e.GetList(); list != nil {
 				for _, item := range list.List {
-					if !valid(item, false) {
+					if !valid(item, false, 0, sibling) {
 						return false
 					}
 				}
 			}
 			return true
 		}
-		if !valid(copy, false) {
+		if storedPeriod && !checkReferencesPreservedByColID(expr, original.Cols, originalIsCluster, targetByID) {
+			return nil
+		}
+		if !valid(copy, false, 0, storedPeriod) {
 			return nil
 		}
 		return copy
@@ -394,6 +487,15 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 		remapGeneratedColExprPositions(unchanged, rawPositions)
 		if proto.Equal(raw, target) || proto.Equal(unchanged, target) {
 			visible := copyExpression(source, visiblePositions, retainLegacyPower)
+			if requiresPeriodReplay(source) && !isSameColumnType(raw.Typ, source.Typ) {
+				// A changed operator can introduce an assignment boundary
+				// that the original expression did not require.
+				converted, err := convertedPersistedAssignment(ctx, visible, typ)
+				if err != nil {
+					replay.err = err
+				}
+				return converted
+			}
 			// The CONVERT skeleton still carries the old expression. Retarget
 			// its binary assignment without rebinding the typed computation.
 			if (typ.Id == int32(types.T_binary) || typ.Id == int32(types.T_varbinary)) &&
@@ -492,6 +594,7 @@ func WithAlterTableDDLReplay(ctx context.Context, database string, original, tar
 		return nil, err
 	}
 	ctx = withReplacementDDLReplay(ctx, original, target)
+	ddlReplayForTable(ctx, target.Name).copyAlter = true
 	if count := userColumnCount(target.Cols, util.TableIsClusterTable(target.TableType)); count > TableColumnCountLimit {
 		ctx = defines.WithAlterCopyColumnLimit(ctx, database, target.Name, count)
 	}
@@ -556,6 +659,9 @@ func retainedCheckReplayError(ctx context.Context, check *planpb.CheckDef) error
 	if containsLegacyBinary(check.GetCheck()) {
 		return moerr.NewNotSupported(ctx, "changing a check constraint with legacy BINARY requires explicitly redefining the constraint")
 	}
+	if requiresPeriodReplay(check.GetCheck()) {
+		return moerr.NewNotSupported(ctx, "changing a check constraint with a stored PERIOD overload requires explicitly redefining the constraint")
+	}
 	return nil
 }
 
@@ -565,6 +671,84 @@ func retainedGeneratedPower(col *planpb.ColDef) bool {
 
 func retainedGeneratedPowerReplayError(ctx context.Context, name string) error {
 	return moerr.NewNotSupportedf(ctx, "changing a generated column with legacy POW requires explicitly redefining column '%s'", name)
+}
+
+// replayPeriodColumnNotNullable uses the same declaration as the catalog's
+// Attribute.PlanType. A modified ColDef may not yet carry its catalog proof.
+func replayPeriodColumnNotNullable(col *planpb.ColDef) bool {
+	return col.Default != nil && !col.Default.NullAbility
+}
+
+// exactPeriodInput compares the complete new input domain with the stored
+// physical signature, independently of whether an implicit CAST was present.
+func exactPeriodInput(input, target types.T) bool {
+	// typeswitch:partial stored PERIOD replay recognizes only BIGINT, UNSIGNED BIGINT and DOUBLE targets.
+	switch target {
+	case types.T_int64:
+		return input.IsSignedInt() || (input.IsUnsignedInt() && input != types.T_uint64)
+	case types.T_uint64:
+		return input.IsUnsignedInt()
+	case types.T_float64:
+		// typeswitch:partial the stored DOUBLE signature admits only FLOAT and DOUBLE input domains.
+		return input == types.T_float32 || input == types.T_float64
+	}
+	return false
+}
+
+func exactPeriodReplayColumn(ref planpb.Type, old, next *planpb.ColDef, target types.T, sibling bool) bool {
+	if old.ColId != next.ColId || ref.Id != old.Typ.Id || old.Typ.AutoIncr != next.Typ.AutoIncr {
+		return false
+	}
+	from, to := types.T(ref.Id), types.T(next.Typ.Id)
+	if sibling {
+		// Rebind widening siblings bottom-up, stopping at the original
+		// result domain. Never grant this exception inside a PERIOD call.
+		return from != to && exactPeriodInput(from, to)
+	}
+	return exactPeriodInput(to, target)
+}
+
+// Explicit integer casts can use overload 1 without the syntax marker.
+// Ordinary and main integer-argument conversions are inferred boundaries.
+func periodReplayImplicitCast(fn *planpb.Function) bool {
+	if fn == nil || fn.Func == nil || fn.SyntaxExplicitCast || len(fn.Args) != 2 {
+		return false
+	}
+	fid, slot := function.DecodeOverloadID(fn.Func.Obj)
+	return fid == function.CAST && (slot == 0 || slot == function.IntegerArgumentCastOverload) &&
+		fn.Args[0] != nil && fn.Args[1].GetT() != nil
+}
+
+func periodReplayCall(fn *planpb.Function) bool {
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	_, slot := function.DecodeOverloadID(fn.Func.Obj)
+	return slot != function.PeriodCurrentOverload && function.IsPeriodOverload(fn.Func.Obj)
+}
+
+// Only the current canonical INT64 overload binds from SQL on main. Retained
+// expressions with another physical overload cannot fall back to that binder
+// when a source type change prevents an exact replay.
+func requiresPeriodReplay(expr *planpb.Expr) bool {
+	found := false
+	_ = planpb.VisitExprTree(expr, func(node *planpb.Expr) error {
+		found = found || periodReplayCall(node.GetF())
+		return nil
+	})
+	return found
+}
+
+func retainedGeneratedPeriod(col *planpb.ColDef) bool {
+	return requiresPeriodReplay(col.GetGeneratedCol().GetExpr())
+}
+
+func retainedGeneratedPeriodReplayError(ctx context.Context, name string) error {
+	return moerr.NewNotSupportedf(ctx, "changing a generated column with a stored PERIOD overload requires explicitly redefining column '%s'", name)
+}
+
+func retainedDefaultPeriodReplayError(ctx context.Context, name string) error {
+	return moerr.NewNotSupportedf(ctx, "changing a default expression with a stored PERIOD overload requires explicitly redefining column '%s'", name)
 }
 
 func legacyBinaryOverload(fn *planpb.Function) bool {
