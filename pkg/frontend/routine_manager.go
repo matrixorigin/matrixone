@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/proxy"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
@@ -555,16 +556,41 @@ func (rm *RoutineManager) GetAccountRoutineManager() *AccountRoutineManager {
 	return rm.accountRoutine
 }
 
-func (rm *RoutineManager) Created(rs *Conn) error {
-	logutil.Debugf("get the connection from %s", rs.RemoteAddress())
-	createdStart := time.Now()
+// Proxy and CN reserve from the same ID namespace. Choose the identity
+// before creating a session so a proxy never waits for a CN refill.
+func (rm *RoutineManager) newClientProtocol(rs *Conn) (*MysqlProtocolImpl, *proxy.ExtraInfo, error) {
+	if err := rm.ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	sv := rm.pu.SV
+	if sv.ProxyEnabled {
+		info := readProxyExtraInfo(rs.RawConn(), getLogger(rm.service).RawLogger())
+		if err := rm.ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if info != nil {
+			if info.ConnectionID == 0 || len(info.Salt) != mysqlSaltLength {
+				return nil, nil, moerr.NewInternalErrorNoCtx("invalid proxy connection ID or salt length")
+			}
+			return newMysqlClientProtocol(rm.service, info.ConnectionID, rs, sv, info.Salt), info, nil
+		}
+	}
+
 	connID, err := rm.getConnID()
 	if err != nil {
 		logutil.Errorf("failed to get connection ID from HAKeeper: %v", err)
+		return nil, nil, err
+	}
+	return NewMysqlClientProtocol(rm.service, connID, rs, int(sv.MaxBytesInOutbufToFlush), sv), nil, nil
+}
+
+func (rm *RoutineManager) Created(rs *Conn) error {
+	logutil.Debugf("get the connection from %s", rs.RemoteAddress())
+	createdStart := time.Now()
+	pro, info, err := rm.newClientProtocol(rs)
+	if err != nil {
 		return err
 	}
-	sid := rm.service
-	pro := NewMysqlClientProtocol(sid, connID, rs, int(rm.pu.SV.MaxBytesInOutbufToFlush), rm.pu.SV)
 	routine := NewRoutine(rm.getCtx(), pro, rm.pu.SV)
 	v2.CreatedRoutineCounter.Inc()
 
@@ -576,11 +602,22 @@ func (rm *RoutineManager) Created(rs *Conn) error {
 	// XXX MPOOL pass in a nil mpool.
 	// XXX MPOOL can choose to use a Mid sized mpool, if, we know
 	// this mpool will be deleted.  Maybe in the following Closed method.
-	ses := NewSession(cancelCtx, sid, routine.getProtocol(), nil)
+	ses := NewSession(cancelCtx, rm.service, routine.getProtocol(), nil)
 	ses.SetFromRealUser(true)
 	ses.setRoutineManager(rm)
 	ses.setRoutine(routine)
-	ses.clientAddr = pro.Peer()
+	if info == nil {
+		ses.clientAddr = pro.Peer()
+	} else {
+		ses.fromProxy = true
+		ses.clientAddr = info.ClientAddr
+		ses.proxyAddr = pro.Peer()
+		ses.requestLabel = info.Label
+		ses.connType = ConnTypeExternal
+		if info.InternalConn {
+			ses.connType = ConnTypeInternal
+		}
+	}
 
 	ses.timestampMap[TSCreatedStart] = createdStart
 	defer func() {
@@ -596,10 +633,6 @@ func (rm *RoutineManager) Created(rs *Conn) error {
 
 	ses.Debugf(cancelCtx, "have done some preparation for the connection %s", rs.RemoteAddress())
 
-	// With proxy module enabled, we try to update salt value and label info from proxy.
-	if rm.pu.SV.ProxyEnabled {
-		pro.receiveExtraInfo(rs)
-	}
 	if err := rm.setRoutine(rs, pro.connectionID, routine); err != nil {
 		routine.cancelRoutineFunc()
 		ses.ReserveConn()
