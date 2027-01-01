@@ -33,7 +33,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/publication"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -67,7 +66,8 @@ func newPublicationFixture(t *testing.T, source uint32) *publicationFixture {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	sourceCtx := context.WithValue(ctx, defines.TenantIDKey{}, source)
-	e, tae, agent, _ := testutil.CreateEngines(sourceCtx, testutil.TestOptions{}, t)
+	e, tae, agent, engineMP := testutil.CreateEngines(sourceCtx, testutil.TestOptions{}, t)
+	t.Cleanup(func() { mpool.DeleteMPool(engineMP) })
 	t.Cleanup(func() {
 		e.Close(sourceCtx)
 		tae.Close(true)
@@ -130,48 +130,59 @@ func (f *publicationFixture) createCatalogs() {
 	f.createTableCatalog(f.dst)
 }
 
-// Seed the same ten rows before exercising replication, DDL or retries.
-func (f *publicationFixture) seedTable(dbName, tableName string) (*catalog2.Schema, *containers.Batch) {
-	t, ctx := f.t, f.src
+func (f *publicationFixture) withTxn(ctx context.Context, fn func(client.TxnOperator)) {
+	t := f.t
 	t.Helper()
-	schema := catalog2.MockSchemaAll(4, 3)
-	schema.Name = tableName
 	txn, err := f.engine.NewTxnOperator(ctx, f.engine.Now())
 	require.NoError(t, err)
+	committed := false
 	defer func() {
-		if txn.Status() == pbtxn.TxnStatus_Active {
-			_ = txn.Rollback(ctx)
+		if !committed {
+			rollbackWorkspaceTestTxn(t, context.WithoutCancel(ctx), txn.Rollback)
 		}
 	}()
-	require.NoError(t, f.engine.Engine.Create(ctx, dbName, txn))
-	db, err := f.engine.Engine.Database(ctx, dbName, txn)
-	require.NoError(t, err)
+
+	fn(txn)
+	require.NoError(t, txn.Commit(ctx))
+	committed = true
+}
+
+func (f *publicationFixture) createSourceTable(db engine.Database, schema *catalog2.Schema, rows int) *containers.Batch {
+	t := f.t
+	t.Helper()
 	defs, err := testutil.EngineTableDefBySchema(schema)
 	require.NoError(t, err)
-	require.NoError(t, db.Create(ctx, tableName, defs))
-	rel, err := db.Relation(ctx, tableName, nil)
+	require.NoError(t, db.Create(f.src, schema.Name, defs))
+	rel, err := db.Relation(f.src, schema.Name, nil)
 	require.NoError(t, err)
-	bat := catalog2.MockBatch(schema, 10)
+	bat := catalog2.MockBatch(schema, rows)
 	t.Cleanup(bat.Close)
-	require.NoError(t, rel.Write(ctx, containers.ToCNBatch(bat)))
-	require.NoError(t, txn.Commit(ctx))
+	require.NoError(t, rel.Write(f.src, containers.ToCNBatch(bat)))
+	return bat
+}
+
+// Seed the same ten rows before exercising replication, DDL or retries.
+func (f *publicationFixture) seedTable(dbName, tableName string) (*catalog2.Schema, *containers.Batch) {
+	f.t.Helper()
+	schema := catalog2.MockSchemaAll(4, 3)
+	schema.Name = tableName
+	var bat *containers.Batch
+	f.withTxn(f.src, func(txn client.TxnOperator) {
+		require.NoError(f.t, f.engine.Engine.Create(f.src, dbName, txn))
+		db, err := f.engine.Engine.Database(f.src, dbName, txn)
+		require.NoError(f.t, err)
+		bat = f.createSourceTable(db, schema, 10)
+	})
 	return schema, bat
 }
 
 func (f *publicationFixture) dropSourceTable(dbName, tableName string) {
-	t := f.t
-	t.Helper()
-	txn, err := f.engine.NewTxnOperator(f.src, f.engine.Now())
-	require.NoError(t, err)
-	defer func() {
-		if txn.Status() == pbtxn.TxnStatus_Active {
-			_ = txn.Rollback(f.src)
-		}
-	}()
-	db, err := f.engine.Engine.Database(f.src, dbName, txn)
-	require.NoError(t, err)
-	require.NoError(t, db.Delete(f.src, tableName))
-	require.NoError(t, txn.Commit(f.src))
+	f.t.Helper()
+	f.withTxn(f.src, func(txn client.TxnOperator) {
+		db, err := f.engine.Engine.Database(f.src, dbName, txn)
+		require.NoError(f.t, err)
+		require.NoError(f.t, db.Delete(f.src, tableName))
+	})
 }
 
 func (f *publicationFixture) subscribe(name, level, db, table string) {
@@ -184,14 +195,9 @@ func (f *publicationFixture) subscribe(name, level, db, table string) {
 		publication.SubscriptionStateRunning, publication.IterationStateRunning))
 }
 
-func testUpstreamSQLHelper(txn client.TxnOperator, eng engine.Engine, id uint32, exec executor.SQLExecutor, tc client.TxnClient) publication.UpstreamSQLHelper {
-	return NewUpstreamSQLHelper(txn, eng, id, exec, tc)
-}
-
 type checkpointUTHelper struct {
-	f    *publicationFixture
-	done chan struct{}
-	wg   sync.WaitGroup
+	f  *publicationFixture
+	wg sync.WaitGroup
 }
 
 func (h *checkpointUTHelper) OnSnapshotCreated(ctx context.Context, _ string, _ types.TS) error {
@@ -204,8 +210,6 @@ func (h *checkpointUTHelper) OnSnapshotCreated(ctx context.Context, _ string, _ 
 		defer ticker.Stop()
 		for {
 			select {
-			case <-h.done:
-				return
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
@@ -223,17 +227,25 @@ func (f *publicationFixture) iterate(lsn uint64) error {
 }
 
 func (f *publicationFixture) run(lsn uint64, failures *sqlFailUTHelper, protection *publication.SyncProtectionRetryOption, retry ...*publication.SQLExecutorRetryOption) error {
-	h := &checkpointUTHelper{f: f, done: make(chan struct{})}
+	f.t.Helper()
+	// ExecuteIteration rejects deadlines. Forward the fixture timeout as cancellation.
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(f.sys, cancel)
+	h := &checkpointUTHelper{f: f}
 	defer func() {
-		close(h.done)
+		stop()
+		cancel()
 		h.wg.Wait()
+		if err := f.sys.Err(); err != nil {
+			f.t.Errorf("iteration %d exceeded the fixture deadline: %v", lsn, err)
+		}
 	}()
 	var hook publication.UTHelper = h
 	if failures != nil {
 		failures.checkpointUTHelper = h
 		hook = failures
 	}
-	return publication.ExecuteIteration(context.Background(), "", f.engine.Engine, f.engine.GetTxnClient(),
+	return publication.ExecuteIteration(ctx, "", f.engine.Engine, f.engine.GetTxnClient(),
 		f.taskID, lsn, testUpstreamSQLHelper, f.mp, hook, 100*time.Millisecond, nil, nil, nil, nil, protection, retry...)
 }
 
@@ -248,27 +260,21 @@ func (f *publicationFixture) queryOne(ctx context.Context, sql string, width int
 	t.Helper()
 	v, ok := runtime.ServiceRuntime("").GetGlobalVariables(runtime.InternalSQLExecutor)
 	require.True(t, ok)
-	txn, err := f.engine.NewTxnOperator(ctx, f.engine.Now())
-	require.NoError(t, err)
-	defer func() {
-		if txn.Status() == pbtxn.TxnStatus_Active {
-			_ = txn.Rollback(ctx)
-		}
-	}()
-	result, err := v.(executor.SQLExecutor).Exec(ctx, sql, executor.Options{}.WithTxn(txn))
-	require.NoError(t, err)
-	defer result.Close()
-	seen := false
-	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
-		require.False(t, seen, "multiple batches for %s", sql)
-		require.Equal(t, 1, rows, "%s", sql)
-		require.Len(t, cols, width)
-		read(cols)
-		seen = true
-		return true
+	f.withTxn(ctx, func(txn client.TxnOperator) {
+		result, err := v.(executor.SQLExecutor).Exec(ctx, sql, executor.Options{}.WithTxn(txn))
+		require.NoError(t, err)
+		defer result.Close()
+		seen := false
+		result.ReadRows(func(rows int, cols []*vector.Vector) bool {
+			require.False(t, seen, "multiple batches for %s", sql)
+			require.Equal(t, 1, rows, "%s", sql)
+			require.Len(t, cols, width)
+			read(cols)
+			seen = true
+			return true
+		})
+		require.True(t, seen, "no result for %s", sql)
 	})
-	require.True(t, seen, "no result for %s", sql)
-	require.NoError(t, txn.Commit(ctx))
 }
 
 func (f *publicationFixture) record() iterationRecord {
@@ -370,13 +376,19 @@ func TestExecuteIteration1(t *testing.T) {
 	f.requireRows(srcDBName, srcTableName, 10)
 
 	// Delete some rows from source table
-	txn4, taeRel := testutil2.GetRelation(t, f.account, f.tae.GetDB(), srcDBName, srcTableName)
+	txn, taeRel := testutil2.GetRelation(t, f.account, f.tae.GetDB(), srcDBName, srcTableName)
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackWorkspaceTestTxn(t, context.WithoutCancel(f.src), txn.Rollback)
+		}
+	}()
 	for row := range 3 {
 		pk := bat.Vecs[schema.GetPrimaryKey().Idx].Get(row)
 		require.NoError(t, taeRel.DeleteByFilter(f.src, handle.NewEQFilter(pk)))
 	}
-
-	require.NoError(t, txn4.Commit(f.src))
+	require.NoError(t, txn.Commit(f.src))
+	committed = true
 
 	iterationLSN3 := uint64(2)
 	f.startIteration(iterationLSN3)
@@ -402,52 +414,13 @@ func TestExecuteIterationDatabaseLevel(t *testing.T) {
 	schema2 := catalog2.MockSchemaAll(5, 4)
 	schema2.Name = srcTable2Name
 
-	// Create database and tables in source account
-	txn, err := f.engine.NewTxnOperator(f.src, f.engine.Now())
-	require.NoError(t, err)
-
-	err = f.engine.Engine.Create(f.src, srcDBName, txn)
-	require.NoError(t, err)
-
-	db, err := f.engine.Engine.Database(f.src, srcDBName, txn)
-	require.NoError(t, err)
-
-	// Create first table
-	defs1, err := testutil.EngineTableDefBySchema(schema1)
-	require.NoError(t, err)
-
-	err = db.Create(f.src, srcTable1Name, defs1)
-	require.NoError(t, err)
-
-	rel1, err := db.Relation(f.src, srcTable1Name, nil)
-	require.NoError(t, err)
-
-	// Insert data into first source table
-	// Create a batch with 10 rows
-	bat1 := catalog2.MockBatch(schema1, 10)
-	defer bat1.Close()
-	err = rel1.Write(f.src, containers.ToCNBatch(bat1))
-	require.NoError(t, err)
-
-	// Create second table
-	defs2, err := testutil.EngineTableDefBySchema(schema2)
-	require.NoError(t, err)
-
-	err = db.Create(f.src, srcTable2Name, defs2)
-	require.NoError(t, err)
-
-	rel2, err := db.Relation(f.src, srcTable2Name, nil)
-	require.NoError(t, err)
-
-	// Insert data into second source table
-	// Create a batch with 15 rows
-	bat2 := catalog2.MockBatch(schema2, 15)
-	defer bat2.Close()
-	err = rel2.Write(f.src, containers.ToCNBatch(bat2))
-	require.NoError(t, err)
-
-	err = txn.Commit(f.src)
-	require.NoError(t, err)
+	f.withTxn(f.src, func(txn client.TxnOperator) {
+		require.NoError(t, f.engine.Engine.Create(f.src, srcDBName, txn))
+		db, err := f.engine.Engine.Database(f.src, srcDBName, txn)
+		require.NoError(t, err)
+		f.createSourceTable(db, schema1, 10)
+		f.createSourceTable(db, schema2, 15)
+	})
 
 	iterationLSN := uint64(0)
 	f.subscribe("test_subscription_db", "database", srcDBName, "")
@@ -613,32 +586,12 @@ func TestCCPRAlterTable(t *testing.T) {
 
 	f.dropSourceTable(srcDBName, srcTableName)
 
-	// Recreate the source table with new data
-	txnRecreate, err := f.engine.NewTxnOperator(f.src, f.engine.Now())
-	require.NoError(t, err)
-
-	db, err := f.engine.Engine.Database(f.src, srcDBName, txnRecreate)
-	require.NoError(t, err)
-
-	// Create table again with same schema
-	defs, err := testutil.EngineTableDefBySchema(schema)
-	require.NoError(t, err)
-
-	err = db.Create(f.src, srcTableName, defs)
-	require.NoError(t, err)
-
-	rel, err := db.Relation(f.src, srcTableName, nil)
-	require.NoError(t, err)
-
-	// Insert new data into recreated source table
-	// Create a batch with 15 rows (different from first iteration)
-	bat2 := catalog2.MockBatch(schema, 15)
-	defer bat2.Close()
-	err = rel.Write(f.src, containers.ToCNBatch(bat2))
-	require.NoError(t, err)
-
-	err = txnRecreate.Commit(f.src)
-	require.NoError(t, err)
+	// Recreate the table with the same schema and a different row count.
+	f.withTxn(f.src, func(txn client.TxnOperator) {
+		db, err := f.engine.Engine.Database(f.src, srcDBName, txn)
+		require.NoError(t, err)
+		f.createSourceTable(db, schema, 15)
+	})
 
 	iterationLSN2 := uint64(1)
 	f.startIteration(iterationLSN2)
@@ -695,14 +648,9 @@ func TestCCPRDDLAccountLevel(t *testing.T) {
 	f.exec(f.src, frontend.MoCatalogMoIndexesDDL, frontend.MoCatalogMoAccountDDL, frontend.MoCatalogMoSnapshotsDDL)
 	f.createTableCatalog(f.dst)
 	srcDBName := "test_account_db"
-	txn, err := f.engine.NewTxnOperator(f.src, f.engine.Now())
-	require.NoError(t, err)
-
-	err = f.engine.Engine.Create(f.src, srcDBName, txn)
-	require.NoError(t, err)
-
-	err = txn.Commit(f.src)
-	require.NoError(t, err)
+	f.withTxn(f.src, func(txn client.TxnOperator) {
+		require.NoError(t, f.engine.Engine.Create(f.src, srcDBName, txn))
+	})
 
 	iterationLSN1 := uint64(0)
 	f.subscribe("test_subscription_account", "account", "", "")
@@ -710,45 +658,25 @@ func TestCCPRDDLAccountLevel(t *testing.T) {
 	require.NoError(t, f.iterate(iterationLSN1))
 	f.requireCompleted(iterationLSN1)
 
-	// Check that downstream database exists after iteration
-	queryDestCtx := f.dst
-	txn, err = f.engine.NewTxnOperator(queryDestCtx, f.engine.Now())
-	require.NoError(t, err)
+	f.withTxn(f.dst, func(txn client.TxnOperator) {
+		db, err := f.engine.Engine.Database(f.dst, srcDBName, txn)
+		require.NoError(t, err, "downstream database should exist after iteration")
+		require.NotNil(t, db)
+	})
 
-	db, err := f.engine.Engine.Database(queryDestCtx, srcDBName, txn)
-	require.NoError(t, err, "downstream database should exist after iteration")
-	require.NotNil(t, db, "downstream database should not be nil")
-
-	err = txn.Commit(queryDestCtx)
-	require.NoError(t, err)
-
-	// Delete the source database
-	txnDelete, err := f.engine.NewTxnOperator(f.src, f.engine.Now())
-	require.NoError(t, err)
-
-	err = f.engine.Engine.Delete(f.src, srcDBName, txnDelete)
-	require.NoError(t, err)
-
-	err = txnDelete.Commit(f.src)
-	require.NoError(t, err)
+	f.withTxn(f.src, func(txn client.TxnOperator) {
+		require.NoError(t, f.engine.Engine.Delete(f.src, srcDBName, txn))
+	})
 
 	iterationLSN2 := uint64(1)
 	f.startIteration(iterationLSN2)
 	require.NoError(t, f.iterate(iterationLSN2))
 	f.requireCompleted(iterationLSN2)
 
-	// Check that downstream database does NOT exist after iteration
-	queryDestCtx2 := f.dst
-	txn3, err := f.engine.NewTxnOperator(queryDestCtx2, f.engine.Now())
-	require.NoError(t, err)
-
-	_, err = f.engine.Engine.Database(queryDestCtx2, srcDBName, txn3)
-	require.Error(t, err, "downstream database should not exist after iteration (database was deleted)")
-	// Check that the error is the expected "does not exist" error
-	require.Contains(t, err.Error(), "ExpectedEOB", "error should indicate database does not exist")
-
-	err = txn3.Commit(queryDestCtx2)
-	require.NoError(t, err)
+	f.withTxn(f.dst, func(txn client.TxnOperator) {
+		_, err := f.engine.Engine.Database(f.dst, srcDBName, txn)
+		require.ErrorContains(t, err, "ExpectedEOB", "downstream database should have been deleted")
+	})
 }
 
 type sqlFailUTHelper struct {

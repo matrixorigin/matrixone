@@ -54,7 +54,8 @@ func TestCheckIterationStatus(t *testing.T) {
 	defer cancel()
 
 	// Start cluster only once
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -250,7 +251,8 @@ func TestGetObjectChunk(t *testing.T) {
 	defer cancel()
 
 	// Start cluster
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -369,6 +371,10 @@ func TestGetObjectChunk(t *testing.T) {
 	require.Equal(t, largeContent[0:partialSize], partialChunk)
 }
 
+func testUpstreamSQLHelper(txn client.TxnOperator, eng engine.Engine, id uint32, exec executor.SQLExecutor, tc client.TxnClient) publication.UpstreamSQLHelper {
+	return NewUpstreamSQLHelper(txn, eng, id, exec, tc)
+}
+
 func TestCCPRGC(t *testing.T) {
 	catalog.SetupDefines("")
 
@@ -384,7 +390,8 @@ func TestCCPRGC(t *testing.T) {
 	defer cancelTimeout()
 
 	// Start cluster
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(ctx)
 		taeHandler.Close(true)
@@ -673,7 +680,8 @@ func TestCCPRExecutorWithGC(t *testing.T) {
 	defer cancelDestTimeout()
 
 	// Create engines with source account context
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(srcCtx, testutil.TestOptions{}, t)
+	disttaeEngine, taeHandler, rpcAgent, engineMP := testutil.CreateEngines(srcCtx, testutil.TestOptions{}, t)
+	defer mpool.DeleteMPool(engineMP)
 	defer func() {
 		disttaeEngine.Close(srcCtx)
 		taeHandler.Close(true)
@@ -824,6 +832,7 @@ func TestCCPRExecutorWithGC(t *testing.T) {
 	// Create mpool for executor
 	mp, err := mpool.NewMPool("test_ccpr_executor_gc", 0, mpool.NoFixed)
 	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
 
 	// Step 3: Create and start publication executor
 	executorCtx, executorCancel := context.WithCancel(context.Background())
