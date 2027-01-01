@@ -917,20 +917,31 @@ func (c backupFileCopier) copyGCDir(
 	}
 	taeFiles := make([]*taeFile, 0, len(files))
 	var copyFiles []ioutil.TSRangeFile
+	var through types.TS
 	var hasWindow bool
 	for _, metaFile := range metaFiles {
 		if !metaFile.IsCKPFile() && !metaFile.IsFullGCExt() {
 			continue
 		}
 		hasWindow = true
-		filesList, needCopy, err := c.copyGCWindowObjects(ctx, srcFs, dstFs, metaFile, backup)
+		window := gc.NewGCWindow(engine.DebugAllocator, srcFs)
+		if err := window.ReadTable(ctx, metaFile.GetGCFullName(), srcFs); err != nil {
+			return nil, gc.CatalogFiles{}, err
+		}
+		end := window.ScanEnd()
+		filesList, needCopy, err := c.copyGCWindowObjects(ctx, srcFs, dstFs, window.GetObjectStats(), backup)
+		window.Close()
 		if err != nil {
 			return nil, gc.CatalogFiles{}, err
 		}
-		if needCopy {
-			copyFiles = append(copyFiles, metaFile)
-			taeFiles = append(taeFiles, filesList...)
+		if !needCopy {
+			continue
 		}
+		if end.GT(&through) {
+			through = end
+		}
+		copyFiles = append(copyFiles, metaFile)
+		taeFiles = append(taeFiles, filesList...)
 	}
 
 	for i, metaFile := range copyFiles {
@@ -956,14 +967,10 @@ func (c backupFileCopier) copyGCDir(
 			ts:       backup,
 		})
 	}
-	// A complete catalog can be durable before the first window. If there
-	// are windows, only trust the original range of those actually copied.
-	var through types.TS
-	if hasWindow {
-		if len(copyFiles) == 0 {
-			return taeFiles, catalog, nil
-		}
-		through = *copyFiles[len(copyFiles)-1].GetEnd()
+	// A catalog can precede the first window, but never use a skipped
+	// window or the widened name of a copied window as proof of progress.
+	if hasWindow && len(copyFiles) == 0 {
+		return taeFiles, catalog, nil
 	}
 	catalog, err = gc.LatestCatalogPair(ctx, metaFiles, through)
 	if err != nil {
@@ -983,15 +990,8 @@ func (c backupFileCopier) copyGCDir(
 
 func (c backupFileCopier) copyGCWindowObjects(
 	ctx context.Context, srcFs, dstFs fileservice.FileService,
-	metaFile ioutil.TSRangeFile, backup types.TS,
+	objects []objectio.ObjectStats, backup types.TS,
 ) ([]*taeFile, bool, error) {
-	window := gc.NewGCWindow(engine.DebugAllocator, srcFs)
-	defer window.Close()
-	if err := window.ReadTable(ctx, metaFile.GetGCFullName(), srcFs); err != nil {
-		return nil, false, err
-	}
-
-	objects := window.GetObjectStats()
 	files := make([]*taeFile, 0, len(objects))
 	for _, object := range objects {
 		name := object.ObjectName().String()

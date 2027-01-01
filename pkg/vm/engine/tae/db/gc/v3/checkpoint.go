@@ -449,8 +449,8 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		logutil.Info("GC-REPLAY-READ-TABLE",
 			zap.String("name", meta.GetName()), zap.Duration("duration", time.Since(start)))
 		c.mutAddScannedLocked(window)
-		if meta.GetEnd().GT(&maxConsumedEnd) {
-			maxConsumedStart, maxConsumedEnd = *meta.GetStart(), *meta.GetEnd()
+		if window.tsRange.end.GT(&maxConsumedEnd) {
+			maxConsumedStart, maxConsumedEnd = window.tsRange.start, window.tsRange.end
 		}
 	}
 	catalog, err := LatestCatalogPair(ctx, tsFiles, maxConsumedEnd)

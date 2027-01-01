@@ -445,6 +445,77 @@ func TestCheckpointReplayCatalogPublication(t *testing.T) {
 	require.Equal(t, later, replay().GetScanWaterMark().GetEnd())
 }
 
+// A 4.2 filesystem backup can rename an incremental GC window to the raw
+// global end. The second block still identifies the scan that actually ran.
+func TestReplayInheritedScanRange(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-inherited", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(ctx) })
+	mp := engine.CheckpointAllocator
+	start, scanned, global := types.TS{}, types.BuildTS(10, 0), types.BuildTS(20, 1)
+	name := ioutil.MakeGCFullName(ioutil.EncodeGCMetadataName(scanned, global))
+	write := func(end types.TS) {
+		t.Helper()
+		writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
+		require.NoError(t, err)
+		stats := batch.NewWithTypes(ObjectTableMetaTypes, mp)
+		defer stats.Clean(mp)
+		_, err = writer.WriteWithoutSeqnum(stats)
+		require.NoError(t, err)
+		proof := batch.NewWithTypes([]types.Type{types.T_varchar.ToType(), types.T_TS.ToType()}, mp)
+		defer proof.Clean(mp)
+		raw := append([]byte("GCS1"), start[:]...)
+		require.NoError(t, vector.AppendBytes(proof.Vecs[0], append(raw, end[:]...), false, mp))
+		require.NoError(t, vector.AppendFixed(proof.Vecs[1], start, false, mp))
+		proof.SetRowCount(1)
+		_, err = writer.WriteWithoutSeqnum(proof)
+		require.NoError(t, err)
+		_, err = writer.WriteEnd(ctx)
+		require.NoError(t, err)
+	}
+
+	meta := logtail.NewSnapshotMeta()
+	_, err = meta.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(start, scanned)), fs)
+	require.NoError(t, err)
+	_, err = meta.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(start, scanned)), fs)
+	require.NoError(t, err)
+	runner := &scanCheckpointRunner{}
+	open := func() *checkpointCleaner {
+		c := NewCheckpointCleaner(ctx, "gc-inherited", fs, nil, runner, WithMaxScanCheckpointCount(2)).(*checkpointCleaner)
+		t.Cleanup(c.Stop)
+		return c
+	}
+	c := open()
+	write(global.Next())
+	require.ErrorContains(t, c.Replay(ctx), "invalid GC scan proof range")
+	require.Nil(t, c.GetScanWaterMark())
+	require.NoError(t, fs.Delete(ctx, name))
+
+	write(scanned)
+	require.NoError(t, c.Replay(ctx))
+	require.Equal(t, scanned, c.GetScanWaterMark().GetEnd())
+
+	// Do not cross a real gap, even when the next increment starts at G.
+	tail := writeScanEntry(t, fs, mp, checkpoint.ET_Incremental, global, types.BuildTS(30, 0))
+	runner.entries = []*checkpoint.CheckpointEntry{tail}
+	buffer := MakeGCWindowBuffer(mpool.MB)
+	defer buffer.Close(mp)
+	err, _ = c.tryScanLocked(ctx, buffer, nil)
+	require.ErrorContains(t, err, "GC catalog history gap")
+	require.Equal(t, scanned, c.GetScanWaterMark().GetEnd())
+	runner.entries = []*checkpoint.CheckpointEntry{writeScanCheckpointOf(t, fs, mp, 10, 20), tail}
+	err, _ = c.tryScanLocked(ctx, buffer, nil)
+	require.NoError(t, err)
+	require.Equal(t, tail.GetEnd(), c.GetScanWaterMark().GetEnd())
+
+	// Without the old history, a cold restart needs the newly persisted pair.
+	runner.entries = nil
+	restarted := open()
+	require.NoError(t, restarted.Replay(ctx))
+	require.Equal(t, tail.GetEnd(), restarted.GetScanWaterMark().GetEnd())
+}
+
 // scanObject is an object in a checkpoint.
 type scanObject struct {
 	stats        objectio.ObjectStats

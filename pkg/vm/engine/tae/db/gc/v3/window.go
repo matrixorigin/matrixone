@@ -712,49 +712,83 @@ func (w *GCWindow) rebuildTable(bat *batch.Batch) {
 	}
 }
 
-func (w *GCWindow) replayData(
-	ctx context.Context,
-	bs []objectio.BlockObject,
-	reader *ioutil.BlockReader) (*batch.Batch, func(), error) {
-	idxes := []uint16{0}
-	bat, release, err := reader.LoadColumns(ctx, idxes, nil, bs[0].GetID(), w.mp)
-	if err != nil {
-		return nil, nil, err
-	}
-	return bat, release, nil
+// ScanEnd is the last timestamp covered by the window, which may be
+// earlier than the end in a physical backup's filename.
+func (w *GCWindow) ScanEnd() types.TS {
+	return w.tsRange.end
 }
 
-// ReadTable reads an s3 file and replays a GCWindow in memory
+// ReadTable loads a persisted window. Native windows use the inclusive
+// filename range. A 4.2 backup can widen the name without changing the
+// embedded scan range, so the latter takes precedence when present.
 func (w *GCWindow) ReadTable(ctx context.Context, name string, fs fileservice.FileService) error {
-	select {
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	default:
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
-
-	var release1 func()
-	var buffer *batch.Batch
-	defer func() {
-		if release1 != nil {
-			release1()
-		}
-	}()
-	meta := ioutil.DecodeGCMetadataName(name)
-	w.tsRange.start = *meta.GetStart()
-	w.tsRange.end = *meta.GetEnd()
 	reader, err := ioutil.NewFileReaderNoCache(fs, name)
 	if err != nil {
 		return err
 	}
-	bs, err := reader.LoadAllBlocks(ctx, w.mp)
+	blocks, err := reader.LoadAllBlocks(ctx, w.mp)
 	if err != nil {
 		return err
 	}
-	buffer, release1, err = w.replayData(ctx, bs, reader)
+	if len(blocks) != 1 && len(blocks) != 2 {
+		return moerr.NewInternalErrorf(ctx, "invalid GC window block count %d", len(blocks))
+	}
+	stats, release, err := reader.LoadColumns(ctx, []uint16{0}, nil, blocks[0].GetID(), w.mp)
 	if err != nil {
 		return err
 	}
-	w.rebuildTable(buffer)
+	defer release()
+	meta := ioutil.DecodeGCMetadataName(name)
+	if len(blocks) == 1 {
+		w.tsRange.start, w.tsRange.end = *meta.GetStart(), *meta.GetEnd()
+	} else if err := w.readScanRange(ctx, reader, blocks[1], *meta.GetEnd()); err != nil {
+		return err
+	}
+	w.rebuildTable(stats)
+	return nil
+}
+
+func (w *GCWindow) readScanRange(
+	ctx context.Context, reader *ioutil.BlockReader, block objectio.BlockObject, limit types.TS,
+) error {
+	const magic = "GCS1"
+	n := block.GetColumnCount()
+	if n != 1 && n != 2 {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof column count")
+	}
+	proof, release, err := reader.LoadColumns(ctx, []uint16{0, 1}[:n], nil, block.GetID(), w.mp)
+	if err != nil {
+		return err
+	}
+	defer release()
+	v := proof.Vecs[0]
+	if v.Length() != 1 || v.GetType().Oid != types.T_varchar || v.IsNull(0) {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof")
+	}
+	raw := v.GetBytesAt(0)
+	var start, end types.TS
+	if len(raw) != len(magic)+len(start)+len(end) || string(raw[:len(magic)]) != magic {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof encoding")
+	}
+	copy(start[:], raw[len(magic):])
+	copy(end[:], raw[len(magic)+len(start):])
+	if end.IsEmpty() || start.GT(&end) || end.GT(&limit) {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof range")
+	}
+	if n == 2 {
+		catalog := proof.Vecs[1]
+		if catalog.Length() != 1 || catalog.GetType().Oid != types.T_TS || catalog.IsNull(0) {
+			return moerr.NewInternalError(ctx, "invalid GC catalog start")
+		}
+		first := vector.GetFixedAtNoTypeCheck[types.TS](catalog, 0)
+		if first.GT(&end) {
+			return moerr.NewInternalError(ctx, "invalid GC catalog range")
+		}
+	}
+	w.tsRange.start, w.tsRange.end = start, end
 	return nil
 }
 
