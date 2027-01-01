@@ -15,7 +15,6 @@
 package gc
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -628,123 +627,36 @@ func (c *checkpointCleaner) CloneMetaFilesLocked() map[string]ioutil.TSRangeFile
 }
 
 func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
-	var (
-		maxSnapEnd  types.TS
-		maxSnapFile string
-
-		maxAcctEnd  types.TS
-		maxAcctFile string
-
-		err error
-	)
-
-	metaFiles := c.CloneMetaFilesLocked()
-
-	prevNum := len(metaFiles)
-
-	doDeleteFileFn := func(
-		thisFile string, thisTS *types.TS,
-		maxFile string, maxTS *types.TS,
-	) (
-		newMaxFile string,
-		newMaxTS types.TS,
-		err error,
-	) {
-		if maxFile == "" {
-			newMaxFile = thisFile
-			newMaxTS = *thisTS
-			logutil.Info(
-				"GC-TRACE-DELETE-SNAPSHOT-FILE",
-				zap.String("task", c.TaskNameLocked()),
-				zap.String("max-file", newMaxFile),
-				zap.String("max-ts", newMaxTS.ToString()),
-			)
-			return
+	// Replay selects the newest file of each kind independently. Choose both
+	// before deleting anything, irrespective of map iteration order.
+	var snapEnd, acctEnd types.TS
+	for _, file := range c.mutation.metaFiles {
+		switch {
+		case file.IsSnapshotExt() && snapEnd.LT(file.GetEnd()):
+			snapEnd = *file.GetEnd()
+		case file.IsAcctExt() && acctEnd.LT(file.GetEnd()):
+			acctEnd = *file.GetEnd()
 		}
-		if maxTS.LT(thisTS) {
-			newMaxFile = thisFile
-			newMaxTS = *thisTS
-			if err = c.fs.Delete(c.ctx, ioutil.MakeGCFullName(maxFile)); err != nil {
-				logutil.Error(
-					"GC-DELETE-SNAPSHOT-FILE-ERROR",
-					zap.String("task", c.TaskNameLocked()),
-					zap.String("file", maxFile),
-					zap.Error(err),
-					zap.String("new-max-file", newMaxFile),
-					zap.String("new-max-ts", newMaxTS.ToString()),
-				)
-				v2.GCErrorIOErrorCounter.Inc()
-				return
-			}
-			// Record snapshot file deletion
-			v2.GCSnapshotFileDeletionCounter.Inc()
-			logutil.Info(
-				"GC-TRACE-DELETE-SNAPSHOT-FILE",
-				zap.String("task", c.TaskNameLocked()),
-				zap.String("max-file", newMaxFile),
-				zap.String("max-ts", newMaxTS.ToString()),
-			)
-			// TODO: seem to be a bug
-			delete(metaFiles, maxFile)
-			return
+	}
+	for name, file := range c.mutation.metaFiles {
+		expired := file.IsSnapshotExt() && file.GetEnd().LT(&snapEnd) ||
+			file.IsAcctExt() && file.GetEnd().LT(&acctEnd)
+		if !expired {
+			continue
 		}
-
-		// thisTS <= maxTS: this file is expired and should be deleted
-		if err = c.fs.Delete(c.ctx, ioutil.MakeGCFullName(thisFile)); err != nil {
-			logutil.Error(
-				"GC-DELETE-SNAPSHOT-FILE-ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.String("file", ioutil.MakeGCFullName(thisFile)),
-				zap.Error(err),
-				zap.String("max-file", maxFile),
-				zap.String("max-ts", maxTS.ToString()),
-			)
+		if err := c.fs.Delete(c.ctx, file.GetGCFullName()); err != nil {
+			logutil.Error("GC-DELETE-SNAPSHOT-FILE-ERROR",
+				zap.String("task", c.TaskNameLocked()), zap.String("file", name), zap.Error(err))
 			v2.GCErrorIOErrorCounter.Inc()
-		} else {
-			// Record snapshot file deletion
-			v2.GCSnapshotFileDeletionCounter.Inc()
+			return err
 		}
-		logutil.Info(
-			"GC-TRACE-DELETE-SNAPSHOT-FILE",
-			zap.String("task", c.TaskNameLocked()),
-			zap.String("max-file", thisFile),
-			zap.String("max-ts", thisTS.ToString()),
-		)
-		delete(metaFiles, thisFile)
-
-		return
+		delete(c.mutation.metaFiles, name)
+		v2.GCSnapshotFileDeletionCounter.Inc()
+		logutil.Info("GC-TRACE-DELETE-SNAPSHOT-FILE",
+			zap.String("task", c.TaskNameLocked()), zap.String("file", name),
+			zap.String("snapshot-end", snapEnd.ToString()), zap.String("account-end", acctEnd.ToString()))
 	}
-
-	for _, metaFile := range metaFiles {
-		switch metaFile.GetExt() {
-		case ioutil.SnapshotExt:
-			if maxSnapFile, maxSnapEnd, err = doDeleteFileFn(
-				metaFile.GetName(), metaFile.GetEnd(), maxSnapFile, &maxSnapEnd,
-			); err != nil {
-				return err
-			}
-		case ioutil.AcctExt:
-			if maxAcctFile, maxAcctEnd, err = doDeleteFileFn(
-				metaFile.GetName(), metaFile.GetEnd(), maxAcctFile, &maxAcctEnd,
-			); err != nil {
-				return err
-			}
-		}
-	}
-	if len(metaFiles) != prevNum {
-		var w bytes.Buffer
-		for _, v := range metaFiles {
-			w.WriteString(fmt.Sprintf("%s,", v.AsString("GCFile")))
-		}
-		logutil.Info(
-			"GC-TRACE-DELETE-SNAPSHOT-FILES",
-			zap.String("task", c.TaskNameLocked()),
-			zap.Int("left-len", len(metaFiles)),
-			zap.String("left-files", w.String()),
-		)
-	}
-
-	return c.mutSetNewMetaFilesLocked(metaFiles)
+	return nil
 }
 
 // when call this function: at least one incremental checkpoint has been scanned
@@ -2509,6 +2421,8 @@ func (c *checkpointCleaner) tryScanLocked(
 		return
 	}
 
+	c.mutation.snapshotMeta.SnapshotScanCommitted()
+
 	// Cleanup soft-deleted sync protections when checkpoint watermark > validTS
 	// This ensures protections are only removed after the checkpoint has recorded the commit
 	scanWaterMarkEntry := c.GetScanWaterMark()
@@ -2717,47 +2631,22 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 			return
 		default:
 		}
-		name := ioutil.EncodeSnapshotMetadataName(
-			ckps[0].GetStart(), ckps[len(ckps)-1].GetEnd(),
-		)
-		if snapSize, err2 = c.mutation.snapshotMeta.SaveMeta(
-			ioutil.MakeGCFullName(name),
-			c.fs,
-		); err2 != nil {
-			logutil.Error(
-				"GC-SAVE-SNAPSHOT-META-ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Error(err2),
-			)
+		start, end := ckps[0].GetStart(), ckps[len(ckps)-1].GetEnd()
+		snapshotFile = ioutil.NewTSRangeFile(ioutil.EncodeSnapshotMetadataName(start, end), ioutil.SnapshotExt, start, end)
+		if snapSize, err2 = c.mutation.snapshotMeta.SaveMeta(snapshotFile.GetGCFullName(), c.fs); err2 != nil {
+			logutil.Error("GC-SAVE-SNAPSHOT-META-ERROR", zap.String("task", c.TaskNameLocked()), zap.Error(err2))
 			return
 		}
-		newFiles = append(newFiles, ioutil.MakeGCFullName(name))
-		snapshotFile = ioutil.NewTSRangeFile(
-			name,
-			ioutil.SnapshotExt,
-			ckps[0].GetStart(),
-			ckps[len(ckps)-1].GetEnd(),
-		)
-		name = ioutil.EncodeAcctMetadataName(
-			ckps[0].GetStart(), ckps[len(ckps)-1].GetEnd(),
-		)
-		if tableSize, err2 = c.mutation.snapshotMeta.SaveTableInfo(
-			ioutil.MakeGCFullName(name),
-			c.fs,
-		); err2 != nil {
-			logutil.Error(
-				"GC-SAVE-TABLE-META-ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Error(err2),
-			)
+		// SaveMeta skips unchanged empty catalogs. Only an actual file can
+		// supersede the last durable snapshot in the WAL and stale-file GC.
+		if snapSize > 0 {
+			newFiles = append(newFiles, snapshotFile.GetGCFullName())
 		}
-		newFiles = append(newFiles, ioutil.MakeGCFullName(name))
-		accountFile = ioutil.NewTSRangeFile(
-			name,
-			ioutil.AcctExt,
-			ckps[0].GetStart(),
-			ckps[len(ckps)-1].GetEnd(),
-		)
+		accountFile = ioutil.NewTSRangeFile(ioutil.EncodeAcctMetadataName(start, end), ioutil.AcctExt, start, end)
+		if tableSize, err2 = c.mutation.snapshotMeta.SaveTableInfo(accountFile.GetGCFullName(), c.fs); err2 != nil {
+			logutil.Error("GC-SAVE-TABLE-META-ERROR", zap.String("task", c.TaskNameLocked()), zap.Error(err2))
+		}
+		newFiles = append(newFiles, accountFile.GetGCFullName())
 		return
 	}
 
@@ -2793,7 +2682,9 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 		return
 	}
 	newFiles = append(newFiles, ioutil.MakeFullName(gcWindow.dir, gcMetaFile))
-	c.mutAddMetaFileLocked(snapshotFile.GetName(), snapshotFile)
+	if snapSize > 0 {
+		c.mutAddMetaFileLocked(snapshotFile.GetName(), snapshotFile)
+	}
 	c.mutAddMetaFileLocked(accountFile.GetName(), accountFile)
 	c.mutAddMetaFileLocked(
 		gcMetaFile,

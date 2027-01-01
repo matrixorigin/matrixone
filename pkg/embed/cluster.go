@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -306,6 +307,12 @@ func (c *cluster) shutdown(releasePorts bool) error {
 		portErr := c.releasePortLeaseLocked()
 		c.logTestSetup("port-lease-release", time.Since(started), portErr)
 		err = errors.Join(err, portErr)
+	}
+	if c.options.testing {
+		// A test process starts many clusters one after the other. The Go runtime
+		// keeps the memory of the closed ones for a while, and a CN refuses work
+		// if the machine or its cgroup has less than 1 GiB left.
+		debug.FreeOSMemory()
 	}
 	return err
 }
