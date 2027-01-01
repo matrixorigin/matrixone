@@ -39,6 +39,7 @@ import (
 // Two CNs are needed for a lock conflict that the TN resolves.
 func TestClusterWithMutualTLS(t *testing.T) {
 	require.NoError(t, embed.CloseBaseClusterTests())
+	require.NoError(t, embed.CloseSingleCNBaseClusterTests())
 	ca := testcert.NewCA(t)
 	security := func(name string) morpc.SecurityConfig {
 		cert, key := ca.Issue(t, name)
