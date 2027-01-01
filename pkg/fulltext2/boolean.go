@@ -814,16 +814,34 @@ var maxScratchPool = sync.Pool{New: func() any { return new(maxScratch) }}
 // does not leave a large buffer behind.
 const maxScratchPoolDocs = 1 << 20
 
-// prefixDFMergeThreshold is the per-segment term-expansion count at which
+// prefixDFMergeThreshold is the per-segment short-term expansion count at which
 // evalPrefixInto switches from memoized per-term dfBytes lookups to a single
 // cross-segment S-way ordered merge anchored at the current term. Narrow
 // short-term prefixes stay on dfBytes with zero merge setup; switching at the
 // threshold seeks each segment's merge cursor directly to startKey so terms
-// already scored via dfBytes are not re-scanned; long terms (> maxTermBytes)
-// trigger a full-prefix merge immediately to avoid S^2 rescans and raw key
-// retention. Pure in-memory indexes (no loaded FST segments) keep short terms
-// on O(1) map lookups and still switch immediately on long terms.
-const prefixDFMergeThreshold = 32
+// already scored via dfBytes are not re-scanned.
+//
+// longPrefixDFMergeThreshold is the per-segment long-term (> maxTermBytes)
+// expansion count at which loaded/mixed scans switch from the bounded narrow
+// long-term DF cache (SHA-256 digest map for loaded segments, zero-copy map for
+// in-memory segments) to a full-prefix S-way ordered merge. Keeping narrow long
+// scans on the bounded cache avoids opening a second vellum FSTIterator over
+// 4-128 KiB keys (which allocates O(keyLen) nodes per segment), while switching
+// at longPrefixDFMergeThreshold (or when the bounded cache reaches
+// maxLongPrefixDFCacheEntries) eliminates any cardinality cliff and bounds
+// retention. Pure in-memory indexes keep short terms on O(1) map lookups and
+// switch to S-way merge only if longDFEntries reaches maxLongPrefixDFCacheEntries.
+const (
+	prefixDFMergeThreshold     = 32
+	longPrefixDFMergeThreshold = 128
+)
+
+func shouldStartPrefixMerge(termLen, entryIdx, longSeen, shortThreshold, longThreshold int, gs *globalStats) bool {
+	if termLen <= maxTermBytes {
+		return entryIdx-longSeen >= shortThreshold
+	}
+	return longSeen >= longThreshold || gs.longDFEntries.Load() >= maxLongPrefixDFCacheEntries
+}
 
 func resolvePrefixMergeBase(s *Segment, prefix, mergeStartKey string, entryIdx int, t []byte) (int, error) {
 	if mergeStartKey == prefix {
@@ -870,7 +888,9 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 	prefix := c.terms[0]
 	singleSeg := gs != nil && gs.idx != nil && len(gs.idx.segments) == 1 && gs.idx.segments[0] == s
 	singleLive := singleSeg && gs.idx.liveOrd[0] == nil
-	mergeThreshold := prefixDFMergeThreshold
+	shortThreshold := prefixDFMergeThreshold
+	longThreshold := longPrefixDFMergeThreshold
+	longSeen := 0
 	err := s.forEachPrefixSourceIndexedUntil(prefix, stop, func(entryIdx int, t []byte, valid bool, src termSource) bool {
 		var idf2 float64
 		if scored {
@@ -921,7 +941,7 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 							}
 						}
 					}
-					if !dfsResolved && (entryIdx >= mergeThreshold || len(t) > maxTermBytes) {
+					if !dfsResolved && shouldStartPrefixMerge(len(t), entryIdx, longSeen, shortThreshold, longThreshold, gs) {
 						startKey := prefix
 						if len(t) <= maxTermBytes {
 							startKey = string(t)
@@ -938,13 +958,25 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 							}
 						}
 					}
+					if hasPrecomputed && mergeBase < 0 && shouldStartPrefixMerge(len(t), entryIdx, longSeen, shortThreshold, longThreshold, gs) {
+						dfs, mergeStartKey, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(prefix, prefix, s, stop)
+						if mergeErr != nil {
+							return false
+						}
+						if hasPrecomputed {
+							mergeBase, mergeErr = resolvePrefixMergeBase(s, prefix, mergeStartKey, entryIdx, t)
+							if mergeErr != nil {
+								return false
+							}
+						}
+					}
 				} else if hasPrecomputed && mergeBase < 0 {
 					if bytes.Compare(t, util.UnsafeStringToBytes(mergeStartKey)) >= 0 {
 						mergeBase = entryIdx
-					} else if entryIdx >= mergeThreshold || len(t) > maxTermBytes {
+					} else if shouldStartPrefixMerge(len(t), entryIdx, longSeen, shortThreshold, longThreshold, gs) {
 						// Another segment triggered a partial merge at a later startKey,
-						// while this segment has many or long terms strictly before it.
-						// Upgrade once to a full-prefix merge.
+						// while this segment has many terms strictly before it or the narrow
+						// long-term DF cache is full. Upgrade once to a full-prefix merge.
 						dfs, mergeStartKey, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(prefix, prefix, s, stop)
 						if mergeErr != nil {
 							return false
@@ -967,6 +999,9 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 						idf2 = idfSquared(gs.n, gs.dfBytes(t))
 					}
 				} else {
+					if len(t) > maxTermBytes {
+						longSeen++
+					}
 					idf2 = idfSquared(gs.n, gs.dfBytes(t))
 				}
 				if stop != nil && stop() {
@@ -1031,11 +1066,14 @@ func (s *Segment) evalInMemPrefixInto(c clause, algo ScoreAlgo, avgDocLen float6
 	prefix := c.terms[0]
 	singleSeg := gs != nil && gs.idx != nil && len(gs.idx.segments) == 1 && gs.idx.segments[0] == s
 	singleLive := singleSeg && gs.idx.liveOrd[0] == nil
-	mergeThreshold := prefixDFMergeThreshold
+	shortThreshold := prefixDFMergeThreshold
+	longThreshold := longPrefixDFMergeThreshold
 	if scored && gs != nil && !singleSeg && gs.idx != nil && !gs.idx.hasLoadedSegment() {
-		mergeThreshold = math.MaxInt
+		shortThreshold = math.MaxInt
+		longThreshold = math.MaxInt
 	}
 	entryIdx := 0
+	longSeen := 0
 	for _, term := range s.PrefixRange(prefix) {
 		if stop != nil && stop() {
 			return errStreamStopped
@@ -1069,7 +1107,7 @@ func (s *Segment) evalInMemPrefixInto(c clause, algo ScoreAlgo, avgDocLen float6
 							}
 						}
 					}
-					if !dfsResolved && (entryIdx >= mergeThreshold || len(term) > maxTermBytes) {
+					if !dfsResolved && shouldStartPrefixMerge(len(term), entryIdx, longSeen, shortThreshold, longThreshold, gs) {
 						startKey := prefix
 						if len(term) <= maxTermBytes {
 							startKey = term
@@ -1087,10 +1125,23 @@ func (s *Segment) evalInMemPrefixInto(c clause, algo ScoreAlgo, avgDocLen float6
 							}
 						}
 					}
+					if hasPrecomputed && mergeBase < 0 && shouldStartPrefixMerge(len(term), entryIdx, longSeen, shortThreshold, longThreshold, gs) {
+						var err error
+						dfs, mergeStartKey, hasPrecomputed, err = gs.prefixDFsForSegment(prefix, prefix, s, stop)
+						if err != nil {
+							return err
+						}
+						if hasPrecomputed {
+							mergeBase, err = resolvePrefixMergeBase(s, prefix, mergeStartKey, entryIdx, util.UnsafeStringToBytes(term))
+							if err != nil {
+								return err
+							}
+						}
+					}
 				} else if hasPrecomputed && mergeBase < 0 {
 					if term >= mergeStartKey {
 						mergeBase = entryIdx
-					} else if entryIdx >= mergeThreshold || len(term) > maxTermBytes {
+					} else if shouldStartPrefixMerge(len(term), entryIdx, longSeen, shortThreshold, longThreshold, gs) {
 						var err error
 						dfs, mergeStartKey, hasPrecomputed, err = gs.prefixDFsForSegment(prefix, prefix, s, stop)
 						if err != nil {
@@ -1110,12 +1161,13 @@ func (s *Segment) evalInMemPrefixInto(c clause, algo ScoreAlgo, avgDocLen float6
 					} else if len(term) <= maxTermBytes {
 						idf2 = idfSquared(gs.n, gs.dfShortString(term))
 					} else {
-						idf2 = idfSquared(gs.n, gs.dfBytes(util.UnsafeStringToBytes(term)))
+						idf2 = idfSquared(gs.n, gs.dfLongString(term))
 					}
 				} else if len(term) <= maxTermBytes {
 					idf2 = idfSquared(gs.n, gs.dfShortString(term))
 				} else {
-					idf2 = idfSquared(gs.n, gs.dfBytes(util.UnsafeStringToBytes(term)))
+					longSeen++
+					idf2 = idfSquared(gs.n, gs.dfLongString(term))
 				}
 				if stop != nil && stop() {
 					return errStreamStopped

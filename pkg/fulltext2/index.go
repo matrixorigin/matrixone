@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"hash/maphash"
 	"iter"
@@ -25,6 +26,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -475,11 +477,12 @@ type globalStats struct {
 	phraseDFLimit    int // shared stream ceiling, zero for ranked queries
 	phraseDFReserved int
 	phraseDFSlots    int
-	// mu guards dfCache/prefixDFs/phraseDfCache. The serial search path never contends; the
-	// parallel multi-segment search (SearchBoolean with threadsSearch) shares ONE gs
-	// across worker goroutines, so every cache read/write is taken under mu. Each df/
-	// phraseDf is still computed at most once (the lock is held across the compute).
-	// Lock ordering: prefixDFEntry.mu may acquire gs.mu on cleanup, never vice versa.
+	// mu guards dfCache/prefixDFs/phraseDfCache/longDFCache/longInMemDFCache. The serial
+	// search path never contends; the parallel multi-segment search (SearchBoolean with
+	// threadsSearch) shares ONE gs across worker goroutines, so every cache read/write is
+	// taken under mu. Each df/phraseDf is still computed at most once (the lock is held
+	// across the compute). Lock ordering: prefixDFEntry.mu may acquire gs.mu on cleanup,
+	// never vice versa.
 	mu        sync.Mutex
 	dfCache   map[string]int
 	prefixDFs map[string]*prefixDFEntry
@@ -497,6 +500,14 @@ type globalStats struct {
 	// global k-th is ever dropped and the merged top-k is identical with or without it
 	// (and across worker counts). Atomic because the parallel search shares one gs.
 	minScore atomic.Uint32
+
+	// Narrow long-term (> maxTermBytes) prefix DF caches, placed after hot short-term
+	// fields so short-term scans keep identical cache-line layout. Guarded by mu
+	// (longDFEntries and hasLongDFDigest are also read lock-free via atomics).
+	longDFCache      map[[32]byte]int
+	longInMemDFCache map[string]int
+	longDFEntries    atomic.Int32
+	hasLongDFDigest  atomic.Bool
 }
 
 func (idx *Index) newGlobalStats() *globalStats {
@@ -634,15 +645,26 @@ func (gs *globalStats) idfFor(seg *Segment, term string, pl *termPostings) float
 	return idfSquared(gs.n, gs.df(term))
 }
 
+// maxLongPrefixDFCacheEntries bounds the narrow-scan long-term (> maxTermBytes)
+// prefix DF caches per query. Loaded segments key by SHA-256 [32]byte digest
+// (zero raw leaf bytes retained); in-memory segments reuse zero-copy string
+// headers already owned by Segment.sortedTerms. Exceeding either the per-segment
+// long-term merge threshold or this cap switches to the S-way ordered merge.
+const maxLongPrefixDFCacheEntries = 4096
+
 // dfBytes is df for a term held as bytes. Keys <= maxTermBytes share dfCache
 // (zero-copy map lookup on hit). Longer keys (> maxTermBytes) reuse any
-// explicit-term entry already in dfCache and otherwise compute live DF directly
-// without pinning raw long dictionary strings in dfCache. Scored clausePrefix
-// evaluation uses prefixDFsForSegment (S-way ordered merge) so this fallback is
-// only reached by direct callers or segments outside gs.idx.segments.
+// explicit-term entry already in dfCache and otherwise memoize in the bounded
+// SHA-256 digest cache (longDFCache) without pinning raw long dictionary strings
+// in globalStats. Broad prefix expansions switch to prefixDFsForSegment (S-way
+// ordered merge) once a segment exceeds the merge threshold or the bounded cache
+// fills.
 func (gs *globalStats) dfBytes(term []byte) int {
 	if gs.stop != nil && gs.stop() {
 		return 0
+	}
+	if len(term) > maxTermBytes {
+		return gs.dfLongBytes(term)
 	}
 	gs.mu.Lock()
 	d, ok := gs.dfCache[string(term)]
@@ -673,14 +695,142 @@ func (gs *globalStats) dfBytesSlow(term []byte) int {
 		gs.mu.Unlock()
 		return 0
 	}
-	if len(term) <= maxTermBytes {
-		if gs.dfCache == nil {
-			gs.dfCache = make(map[string]int)
-		}
-		gs.dfCache[key] = d
+	if gs.dfCache == nil {
+		gs.dfCache = make(map[string]int)
 	}
+	gs.dfCache[key] = d
 	gs.mu.Unlock()
 	return d
+}
+
+// dfLongBytes computes and memoizes live DF for a loaded-segment long term
+// (> maxTermBytes) keyed by its SHA-256 digest (computed outside gs.mu), so
+// narrow long-term prefix scans avoid both repeated S-segment walks and a
+// redundant vellum FSTIterator pass without retaining raw leaf strings.
+func (gs *globalStats) dfLongBytes(term []byte) int {
+	stop := gs.stop
+	if stop != nil && stop() {
+		return 0
+	}
+	digest := sha256.Sum256(term)
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	if stop != nil && stop() {
+		return 0
+	}
+	if d, ok := gs.longDFCache[digest]; ok {
+		return d
+	}
+	if d, ok := gs.dfCache[string(term)]; ok {
+		return d
+	}
+	if d, ok := gs.longInMemDFCache[string(term)]; ok {
+		return d
+	}
+	key := string(term)
+	d, ok := gs.sumLiveDF(key, stop)
+	if !ok {
+		return 0
+	}
+	if gs.longDFEntries.Load() < maxLongPrefixDFCacheEntries {
+		if gs.longDFCache == nil {
+			gs.longDFCache = make(map[[32]byte]int)
+		}
+		gs.longDFCache[digest] = d
+		gs.longDFEntries.Add(1)
+		gs.hasLongDFDigest.Store(true)
+	}
+	return d
+}
+
+// dfLongString computes and memoizes live DF for a long (> maxTermBytes) term
+// already held as an immutable Go string in an in-memory segment's sortedTerms,
+// avoiding both heap copies and SHA-256 hashing unless a loaded segment has
+// already populated longDFCache. Callers must enforce stop checks around the call.
+func (gs *globalStats) dfLongString(term string) int {
+	gs.mu.Lock()
+	if d, ok := gs.longInMemDFCache[term]; ok {
+		gs.mu.Unlock()
+		return d
+	}
+	if d, ok := gs.dfCache[term]; ok {
+		gs.mu.Unlock()
+		return d
+	}
+	gs.mu.Unlock()
+	return gs.dfLongStringSlow(term)
+}
+
+func (gs *globalStats) dfLongStringSlow(term string) int {
+	stop := gs.stop
+	if stop != nil && stop() {
+		return 0
+	}
+	var (
+		digest    [32]byte
+		hasDigest bool
+	)
+	if gs.hasLongDFDigest.Load() {
+		digest = sha256.Sum256(util.UnsafeStringToBytes(term))
+		hasDigest = true
+	}
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	if stop != nil && stop() {
+		return 0
+	}
+	if d, ok := gs.longInMemDFCache[term]; ok {
+		return d
+	}
+	if d, ok := gs.dfCache[term]; ok {
+		return d
+	}
+	if hasDigest {
+		if d, ok := gs.longDFCache[digest]; ok {
+			if gs.longDFEntries.Load() < maxLongPrefixDFCacheEntries {
+				if gs.longInMemDFCache == nil {
+					gs.longInMemDFCache = make(map[string]int)
+				}
+				gs.longInMemDFCache[term] = d
+				gs.longDFEntries.Add(1)
+			}
+			return d
+		}
+	}
+	d, ok := gs.sumLiveDF(term, stop)
+	if !ok {
+		return 0
+	}
+	if gs.longDFEntries.Load() < maxLongPrefixDFCacheEntries {
+		if gs.longInMemDFCache == nil {
+			gs.longInMemDFCache = make(map[string]int)
+		}
+		gs.longInMemDFCache[term] = d
+		gs.longDFEntries.Add(1)
+	}
+	return d
+}
+
+// evictLongInMemPrefix drops in-memory long-term map headers covered by a
+// published full-prefix S-way merge. Caller must NOT hold entry.mu or gs.mu.
+func (gs *globalStats) evictLongInMemPrefix(prefix string) {
+	gs.mu.Lock()
+	if len(gs.longInMemDFCache) > 0 {
+		var removed int32
+		for k := range gs.longInMemDFCache {
+			if strings.HasPrefix(k, prefix) {
+				delete(gs.longInMemDFCache, k)
+				removed++
+			}
+		}
+		if len(gs.longInMemDFCache) == 0 {
+			gs.longInMemDFCache = nil
+		}
+		if removed > 0 {
+			gs.longDFEntries.Add(-removed)
+		}
+	}
+	gs.mu.Unlock()
 }
 
 // dfShortString is dfBytes for a short (<= maxTermBytes) term already held as
@@ -768,24 +918,27 @@ func (gs *globalStats) prefixDFsForSegment(prefix, startKey string, seg *Segment
 	gs.mu.Unlock()
 
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
 	if stop != nil && stop() {
 		if !entry.ready.Load() {
 			gs.dropUnfinishedPrefixDF(prefix, entry)
 		}
+		entry.mu.Unlock()
 		return nil, "", false, errStreamStopped
 	}
 	if entry.ready.Load() {
 		dfs, ok := entry.dfsFor(seg)
+		entry.mu.Unlock()
 		return dfs, entry.startKey, ok, nil
 	}
 	if gs.idx == nil || !slices.Contains(gs.idx.segments, seg) {
 		gs.dropUnfinishedPrefixDF(prefix, entry)
+		entry.mu.Unlock()
 		return nil, "", false, nil
 	}
 	segs, dfs, ok, err := gs.computePrefixDFs(prefix, entry.startKey, stop)
 	if err != nil || !ok {
 		gs.dropUnfinishedPrefixDF(prefix, entry)
+		entry.mu.Unlock()
 		return nil, "", false, err
 	}
 	entry.segs = segs
@@ -793,6 +946,10 @@ func (gs *globalStats) prefixDFsForSegment(prefix, startKey string, seg *Segment
 	entry.ready.Store(true)
 	gs.hasPrefixDFs.Store(true)
 	segDFs, found := entry.dfsFor(seg)
+	entry.mu.Unlock()
+	if entry.startKey == prefix && gs.longDFEntries.Load() > 0 {
+		gs.evictLongInMemPrefix(prefix)
+	}
 	return segDFs, entry.startKey, found, nil
 }
 
