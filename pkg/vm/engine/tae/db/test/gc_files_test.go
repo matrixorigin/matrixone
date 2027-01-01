@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -26,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 )
@@ -108,6 +110,98 @@ func TestGCDeletesFilesAfterRestart(t *testing.T) {
 	require.NoError(t, tae.DiskCleaner.GetCleaner().Process(ctx, all))
 	for _, file := range files {
 		require.False(t, exists(file), file)
+	}
+}
+
+func TestGCProtectsPendingTableDrop(t *testing.T) {
+	ctx := t.Context()
+	opts := config.WithLongScanAndCKPOpts(nil)
+	opts.CheckpointCfg.GlobalVersionInterval = time.Nanosecond
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
+	defer tae.Close()
+	schema := catalog.MockSchemaAll(3, 1)
+	tae.BindSchema(schema)
+	const rows = 40
+	bat := catalog.MockBatch(schema, rows)
+	defer bat.Close()
+	// Include the system catalog rows needed for recovery after restart.
+	tae.CreateRelAndAppend2(bat, true)
+	require.NoError(t, tae.DB.ForceFlush(ctx, tae.TxnMgr.Now()))
+
+	withTxn := func(run func(txnif.AsyncTxn) error) {
+		t.Helper()
+		txn, err := tae.StartTxn(nil)
+		require.NoError(t, err)
+		defer func() {
+			// Commit and Rollback both unregister the transaction, even on some errors.
+			if tae.TxnMgr.GetTxn(txn.GetID()) != nil {
+				assert.NoError(t, txn.Rollback(ctx))
+			}
+		}()
+		require.NoError(t, run(txn))
+	}
+
+	var files []string
+	withTxn(func(txn txnif.AsyncTxn) error {
+		rel := tae.GetRelationWithTxn(txn)
+		it := rel.GetMeta().(*catalog.TableEntry).MakeDataObjectIt()
+		defer it.Release()
+		for it.Next() {
+			obj := it.Item()
+			if !obj.HasDropCommitted() && obj.GetObjectStats().BlkCnt() > 0 {
+				files = append(files, obj.ObjectName().String())
+			}
+		}
+		return txn.Commit(ctx)
+	})
+	require.NotEmpty(t, files)
+
+	dropTable := func(txn txnif.AsyncTxn) {
+		t.Helper()
+		db, err := txn.GetDatabase(testutil.DefaultTestDB)
+		require.NoError(t, err)
+		require.NoError(t, testutil.DropRelation2(ctx, txn, db, schema.Name))
+	}
+	collect := func(cut types.TS) {
+		t.Helper()
+		require.NoError(t, tae.DB.ForceGlobalCheckpoint(ctx, cut, time.Nanosecond))
+		cleaner := tae.DiskCleaner.GetCleaner()
+		before := cleaner.GetCheckpointGCWaterMark()
+		require.NoError(t, cleaner.Process(ctx, func(*checkpoint.CheckpointEntry) bool { return true }))
+		after := cleaner.GetCheckpointGCWaterMark()
+		require.NotNil(t, after)
+		require.True(t, before == nil || after.GT(before), "checkpoint GC did not advance")
+	}
+
+	// The checkpoint predates the DROP, but GC observes the pending intent.
+	require.NoError(t, tae.DB.ForceCheckpoint(ctx, tae.TxnMgr.Now()))
+	cut := tae.TxnMgr.Now()
+	withTxn(func(txn txnif.AsyncTxn) error {
+		dropTable(txn)
+		collect(cut)
+		for _, file := range files {
+			_, err := tae.Opts.Fs.StatFile(ctx, file)
+			require.NoError(t, err, file)
+		}
+		return txn.Rollback(ctx)
+	})
+	tae.CheckRowsByScan(rows, true)
+	tae.Restart(ctx)
+	tae.CheckRowsByScan(rows, true)
+
+	// The first pass retires the dropped table from snapshot metadata.
+	// The next pass can reclaim the files it no longer protects.
+	withTxn(func(txn txnif.AsyncTxn) error {
+		dropTable(txn)
+		return txn.Commit(ctx)
+	})
+	for range 2 {
+		require.NoError(t, tae.DB.ForceCheckpoint(ctx, tae.TxnMgr.Now()))
+		collect(tae.TxnMgr.Now())
+	}
+	for _, file := range files {
+		_, err := tae.Opts.Fs.StatFile(ctx, file)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%s: %v", file, err)
 	}
 }
 
