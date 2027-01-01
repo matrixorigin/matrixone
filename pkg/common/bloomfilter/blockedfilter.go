@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -55,7 +56,10 @@ var blockedFilterSalt = [8]uint32{
 //
 // Adding is not safe for concurrent use. Testing is, once adding has stopped.
 type BlockedFilter struct {
-	blocks  [][8]uint32
+	blocks [][8]uint32
+	// The blocks come from mapHugeBlocks when mapped is set, and otherwise
+	// from the allocator behind dealloc.
+	mapped  bool
 	dealloc malloc.Deallocator
 }
 
@@ -79,8 +83,9 @@ func blockedFilterRequest(keys int64) (uint64, bool) {
 
 // BlockedFilterBytes returns the memory NewBlockedFilter allocates for keys
 // expected keys: the allocator's backing for the request, which is what a
-// caller must admit. ok is false when keys is too large to size or the
-// allocator cannot state its backing size.
+// caller must admit. A filter that NewHugeBlockedFilter maps takes the request
+// alone, which is never more. ok is false when keys is too large to size or
+// the allocator cannot state its backing size.
 func BlockedFilterBytes(keys int64) (bytes uint64, ok bool) {
 	request, ok := blockedFilterRequest(keys)
 	if !ok {
@@ -113,9 +118,38 @@ func NewBlockedFilter(keys int64) (*BlockedFilter, bool) {
 	}, true
 }
 
-// Free releases the filter, which must no longer be in use.
+// NewHugeBlockedFilter is NewBlockedFilter for a statement that asked for huge
+// pages. Keys hit random blocks, so in a large filter nearly every add and
+// probe misses the TLB on ordinary pages. Blocks that fill whole huge pages
+// are mapped on them. A smaller filter, a host without huge pages and a
+// mapping that the OS refuses get NewBlockedFilter's allocation. Either way the
+// caller must have admitted BlockedFilterBytes: no pool is charged.
+func NewHugeBlockedFilter(keys int64) (*BlockedFilter, bool) {
+	if _, ok := blockedFilterRequest(keys); !ok {
+		return nil, false
+	}
+	if n := int(blockedFilterBlocks(keys)); mpool.FillsHugePages[[8]uint32](n) {
+		if blocks, err := mapHugeBlocks(n); err == nil {
+			return &BlockedFilter{blocks: blocks, mapped: true}, true
+		}
+	}
+	return NewBlockedFilter(keys)
+}
+
+// mapHugeBlocks is a variable so that tests can refuse the mapping.
+var mapHugeBlocks = mpool.MmapReserved[[8]uint32]
+
+// Free releases the filter, which must no longer be in use. The blocks of a
+// mapped filter are unmapped at once: a late read faults.
 func (f *BlockedFilter) Free() {
-	if f != nil && f.dealloc != nil {
+	if f == nil {
+		return
+	}
+	if f.mapped {
+		mpool.MunmapReserved(f.blocks)
+		f.blocks, f.mapped = nil, false
+	}
+	if f.dealloc != nil {
 		f.blocks = nil
 		f.dealloc.Deallocate()
 		f.dealloc = nil
