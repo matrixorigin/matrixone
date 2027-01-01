@@ -24,6 +24,7 @@ package plan
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -31,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -531,4 +533,35 @@ func TestBuildFullText2Compact_OK(t *testing.T) {
 func TestFullText2Compact_Registered(t *testing.T) {
 	_, ok := planplugin.TableFunc(FullText2CompactFuncName)
 	require.True(t, ok)
+}
+
+func TestBuildFullTextIndexDefs_IncludeCapAndStorageCompPkey(t *testing.T) {
+	colMap := textColMap("id", "body")
+	incNames := make([]*tree.UnresolvedName, 0, fulltext2.MaxIncludeCols+1)
+	for i := 0; i <= fulltext2.MaxIncludeCols; i++ {
+		name := fmt.Sprintf("c%02d", i)
+		colMap[name] = &plan.ColDef{Name: name, Typ: plan.Type{Id: int32(types.T_int32)}}
+		incNames = append(incNames, tree.NewUnresolvedName(tree.NewCStr(name, 0)))
+	}
+
+	// 65 INCLUDE columns must be rejected at DDL to match codec MaxIncludeCols.
+	idx65 := ftIndex("ft65", "body")
+	idx65.IndexOption = &tree.IndexOption{IncludeColumns: incNames}
+	_, _, err := Hooks{}.BuildFullTextIndexDefs(newStubCompilerContext(), idx65, colMap, nil, "id")
+	require.Error(t, err)
+	require.ErrorContains(t, err, fmt.Sprintf("at most %d INCLUDE columns", fulltext2.MaxIncludeCols))
+
+	// 64 INCLUDE columns must succeed, and storage table CompPkeyCol must point to storePk.
+	idx64 := ftIndex("ft64", "body")
+	idx64.IndexOption = &tree.IndexOption{IncludeColumns: incNames[:fulltext2.MaxIncludeCols]}
+	idxDefs, tblDefs, err := Hooks{}.BuildFullTextIndexDefs(newStubCompilerContext(), idx64, colMap, nil, "id")
+	require.NoError(t, err)
+	require.Len(t, idxDefs, 3)
+	require.Len(t, tblDefs, 3)
+	storeTbl := tblDefs[0]
+	require.Equal(t, catalog.FullText2Index_TblType_Storage, storeTbl.TableType)
+	require.NotNil(t, storeTbl.Pkey)
+	require.NotNil(t, storeTbl.Pkey.CompPkeyCol)
+	require.Equal(t, catalog.CPrimaryKeyColName, storeTbl.Pkey.CompPkeyCol.Name)
+	require.Same(t, storeTbl.Cols[len(storeTbl.Cols)-1], storeTbl.Pkey.CompPkeyCol)
 }

@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/gossip"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -42,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/tnservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/util/status"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type operator struct {
@@ -172,7 +174,12 @@ func (op *operator) Close() error {
 		op.reset.fs = nil
 	}
 	if op.reset.rt != nil {
-		runtime.CompareAndDeleteServiceBasedRuntime(op.sid, op.reset.rt)
+		// The operator serializes restart. Only the owner that finished draining
+		// the CN may retire its service-ID keyed state, including on rollback.
+		if runtime.CompareAndDeleteServiceBasedRuntime(op.sid, op.reset.rt) && op.serviceType == metadata.ServiceType_CN {
+			frontend.ReleaseServerLevelVars(op.sid)
+			process.ReleaseCNExecutionResourceBudget(op.sid)
+		}
 		op.reset.rt = nil
 	}
 	op.reset.shutdownC = nil
