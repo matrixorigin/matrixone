@@ -64,7 +64,7 @@ func (s *SampleFuncCtx) BindSampleColumn(ctx *BindContext, binder *ProjectionBin
 	for _, se := range sampleList {
 		astStr := semanticAstKey(se.Expr)
 
-		_, grouped := ctx.groupByAst[astStr]
+		_, grouped := lookupGroupByAst(ctx, se.Expr, astStr)
 		_, elidedGroup := ctx.sampleGroupByAst[astStr]
 		if grouped || elidedGroup {
 			return nil, moerr.NewInternalErrorNoCtx("cannot sample the group by column.")

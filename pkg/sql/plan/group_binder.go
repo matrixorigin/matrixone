@@ -47,6 +47,9 @@ func canonicalGroupByAstKey(ctx *BindContext, astExpr tree.Expr) string {
 			if _, isFunctionName := functionNames[node]; isFunctionName {
 				return true
 			}
+			if ctx != nil && node.NumParts == 1 && !node.Star && ctx.isRoutineVariable(node.ColName()) {
+				return true
+			}
 			if binding, colPos, ok := resolveColumnIdentity(ctx, node); ok {
 				node.NumParts = 1
 				node.CStrParts = tree.CStrParts{}
@@ -340,10 +343,19 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			if _, ok := b.ctx.groupByAst[astStr]; ok {
 				return nil, nil
 			}
+			canonicalKey := canonicalGroupByAstKey(b.ctx, astExpr)
+			_, registered := b.ctx.groupByCanonicalAst[canonicalKey]
+			// A direct ENUM/SET name binds to a display call. Reuse both the
+			// display key and its storage sibling without folding explicit casts.
+			if _, direct := astExpr.(*tree.UnresolvedName); direct && registered {
+				_, wrapped := binderInjectedMySQLSpecialTypeDisplayRef(expr)
+				if expr.GetCol() != nil || wrapped {
+					return nil, nil
+				}
+			}
 			pos := int32(len(b.ctx.groups))
 			b.ctx.groupByAst[astStr] = pos
-			canonicalKey := canonicalGroupByAstKey(b.ctx, astExpr)
-			if _, ok := b.ctx.groupByCanonicalAst[canonicalKey]; !ok {
+			if !registered {
 				b.ctx.groupByCanonicalAst[canonicalKey] = pos
 			}
 		}
