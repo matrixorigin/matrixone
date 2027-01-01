@@ -610,6 +610,14 @@ func loadNameByIdFromStorage(
 }
 
 func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tableId uint64) (dbName, tableName string, rel engine.Relation, err error) {
+	return e.getRelationByID(ctx, op, tableId, false)
+}
+
+// Index cleanup can open a hidden table after its parent was dropped in this
+// transaction. Only that lookup may treat the tombstone as an absent parent.
+func (e *Engine) getRelationByID(
+	ctx context.Context, op client.TxnOperator, tableId uint64, allowDeletedParent bool,
+) (dbName, tableName string, rel engine.Relation, err error) {
 	if catalog.IsSystemTable(tableId) {
 		dbName = catalog.MO_CATALOG
 		db := &txnDatabase{
@@ -635,6 +643,9 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 	// readFound returns the version that the catalog has at the snapshot.
 	var readFound func() (*cache.TableItem, error)
 	if tableName == "" && deleted {
+		if allowDeletedParent {
+			return "", "", nil, nil
+		}
 		return "", "", nil, moerr.NewInternalErrorf(ctx, "can not find table by id %d: accountId: %d. Deleted in txn", tableId, accountId)
 	}
 

@@ -195,6 +195,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/version"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
@@ -947,4 +948,34 @@ func TestIsDeleteDatabaseRelationDeletedInTxnUsesSystemAccount(t *testing.T) {
 
 	txn.tableOps.addDeleteTable(genTableKey(catalog.System_Account, tableName, catalog.MO_CATALOG_ID, catalog.MO_CATALOG), 0, catalog.MO_TABLES_ID)
 	require.True(t, isDeleteDatabaseRelationDeletedInTxn(db, uint32(99), tableName))
+}
+
+func TestDeletedIndexParentLookupDoesNotReport(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 7)
+	txn := &Transaction{tableOps: newTableOps()}
+	op := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+	op.EXPECT().GetWorkspace().Return(txn).Times(2)
+	const id = 12345
+	txn.tableOps.addDeleteTable(genTableKey(7, "parent", 11, "db"), 0, id)
+
+	previous := errutil.GetReportErrorFunc()
+	defer errutil.SetErrorReporter(previous)
+	var reports int
+	errutil.SetErrorReporter(func(c context.Context, err error, depth int) {
+		if c == ctx {
+			reports++
+			return
+		}
+		previous(c, err, depth)
+	})
+
+	eng := new(Engine)
+	_, _, parent, err := eng.getRelationByID(ctx, op, id, true)
+	require.NoError(t, err)
+	require.Nil(t, parent)
+	require.Zero(t, reports)
+
+	_, _, _, err = eng.GetRelationById(ctx, op, id)
+	require.ErrorContains(t, err, "Deleted in txn")
+	require.Equal(t, 1, reports)
 }
