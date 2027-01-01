@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice/cnclient"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -91,10 +90,10 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 		engine := mock_frontend.NewMockEngine(ctrl)
 		center := &message.MessageCenter{StmtIDToBoard: make(map[uuid.UUID]*message.MessageBoard), RwMutex: &sync.Mutex{}}
 		engine.EXPECT().GetMessageCenter().Return(center).AnyTimes()
-		resultMP := mpool.MustNewZero()
+		resultMP := executortest.NewResultPool(t)
 		sqlExec := executortest.NewMockSQLExecutor(ctrl)
 		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, sqlExec)
-		var queries []string
+		var queries atomic.Int32
 		var expectedTxnID []byte
 		var blockQuery atomic.Bool
 		var failQuery atomic.Bool
@@ -118,7 +117,7 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 					return executor.Result{}, context.Canceled
 				}
 			}
-			queries = append(queries, sql)
+			queries.Add(1)
 			var rows []int64
 			switch {
 			case strings.Contains(sql, "mo_account"):
@@ -131,15 +130,14 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 				rows = []int64{9}
 			case strings.Contains(sql, "grantee_id IN (9)"):
 				rows = []int64{10}
-			case strings.Contains(sql, "grantee_id IN (10)"):
-				rows = []int64{9}
+			case strings.Contains(sql, "FROM mo_catalog.mo_role_grant LIMIT"):
+				require.Equal(t, uint32(7), opts.AccountID())
+				// The third role requires the graph read. Ignore the disconnected edge.
+				return executortest.Int64Result(resultMP, []int64{9, 10, 11, 12}, []int64{10, 11, 9, 13})
 			default:
 				t.Errorf("unexpected SQL: %s", sql)
 			}
-			result := executor.NewMemResult([]types.Type{types.T_int64.ToType()}, resultMP)
-			result.NewBatchWithRowCount(len(rows))
-			require.NoError(t, executor.AppendFixedRows(result, 0, rows))
-			return result.GetResult(), nil
+			return executortest.Int64Result(resultMP, rows)
 		}).AnyTimes()
 		lock := mock_lock.NewMockLockService(ctrl)
 		lock.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: t.Name()}).AnyTimes()
@@ -295,7 +293,7 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 					t.Fatal(ctx.Err())
 				}
 				require.Empty(t, center.StmtIDToBoard)
-				require.Zero(t, resultMP.CurrNB())
+				require.Zero(t, resultMP.AllocatedBytes())
 				require.NoError(t, original.Rollback(context.Background()))
 				break
 			}
@@ -306,7 +304,7 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 					require.Equal(t, pipeline.Method_BatchMessage, response.Cmd)
 					bat := new(batch.Batch)
 					require.NoError(t, bat.UnmarshalBinary(response.Data))
-					require.Equal(t, []int64{9, 10}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
+					require.Equal(t, []int64{9, 10, 11}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}
@@ -331,12 +329,12 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 				} else if i >= 4 {
 					require.False(t, ok)
 					require.Equal(t, pipeline.StreamTeardownMode_FinishAck, response.AcceptedTeardownMode)
-					require.Len(t, queries, (i-3)*5)
-					require.Zero(t, resultMP.CurrNB())
+					require.Equal(t, int32(5), queries.Swap(0), "three identity checks, one frontier and one graph read per execution")
+					require.Zero(t, resultMP.AllocatedBytes())
 				} else {
 					require.True(t, ok)
 					require.ErrorContains(t, remoteErr, wantError)
-					require.Empty(t, queries, "rejected requests must not read the catalog")
+					require.Zero(t, queries.Load(), "rejected requests must not read the catalog")
 				}
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())

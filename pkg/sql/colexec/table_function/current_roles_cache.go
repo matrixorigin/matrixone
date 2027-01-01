@@ -195,7 +195,7 @@ func getCurrentRoles(proc *process.Process) ([]int64, error) {
 		if err != nil {
 			return nil, err
 		}
-		return currentRoleClosure(child, roots, expandCurrentRoleFrontier)
+		return currentRoleClosure(child, roots, runCurrentRolesSQL)
 	}
 	cache, _ := proc.Ctx.Value(currentRolesCacheContextKey{}).(*CurrentRolesExecutionCache)
 	if cache == nil {
