@@ -31,6 +31,7 @@ import (
 	"github.com/lni/goutils/leaktest"
 	"github.com/lni/vfs"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
@@ -2035,6 +2036,36 @@ func TestCheckZombieReplicas_ReplicaPresent(t *testing.T) {
 	}}
 	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
 	assert.Empty(t, zombies)
+}
+
+// The requests to the other log nodes must use the certificate of this node.
+func TestCheckZombieReplicas_BackendOptions(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	orig, origCommitted := getShardMembershipFn, getCommittedShardMembershipFn
+	defer func() { getShardMembershipFn, getCommittedShardMembershipFn = orig, origCommitted }()
+	options := make(map[string]int)
+	getShardMembershipFn = func(ctx context.Context, _, _ string, _ uint64) (map[uint64]string, uint64, bool, error) {
+		options["gossip"] = len(GetBackendOptions(ctx))
+		return map[uint64]string{7: "127.0.0.1:1"}, 1, true, nil
+	}
+	getCommittedShardMembershipFn = func(ctx context.Context, _, _ string, _ uint64) (map[uint64]string, uint64, error) {
+		options["committed"] = len(GetBackendOptions(ctx))
+		return map[uint64]string{7: "uuid-1"}, 1, nil
+	}
+
+	l := &store{runtime: runtime.DefaultRuntime(), cfg: Config{
+		UUID: "uuid-1",
+		HAKeeperClientConfig: HAKeeperClientConfig{
+			ServiceAddresses: []string{"127.0.0.1:1"},
+			BackendOptions:   []morpc.BackendOption{morpc.WithBackendSecurity(nil)},
+		},
+	}}
+	shards := []metadata.LogShard{{
+		LogShardRecord: metadata.LogShardRecord{ShardID: 3},
+		ReplicaID:      7,
+	}}
+	assert.Empty(t, l.checkZombieReplicas(context.Background(), shards, nil, nil))
+	assert.Equal(t, map[string]int{"gossip": 1, "committed": 1}, options)
 }
 
 func TestCheckZombieReplicas_ReplicaAbsent(t *testing.T) {

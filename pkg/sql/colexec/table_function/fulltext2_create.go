@@ -25,6 +25,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -33,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
+	"github.com/matrixorigin/matrixone/pkg/datalink/pdf"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2/tokenfilter"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
@@ -385,7 +388,19 @@ func fulltext2SourceColumnBytes(vec *vector.Vector, proc *process.Process, row i
 		if err != nil {
 			return nil, false, fulltext2.DatalinkError(url, err)
 		}
-		text, err := dl.GetPlainTextLimited(proc, types.MaxBlobLen)
+		var text []byte
+		if dl.Url != nil && strings.ToLower(filepath.Ext(dl.Url.Path)) == ".pdf" && !pdf.PDFTOTEXT_EXISTS {
+			// Guard pure-Go dslipak/pdf panics through fulltext2's approved panic
+			// boundary so sync CREATE FULLTEXT2 INDEX records corrupt PDFs under
+			// MAX_BAD_RECORDS just like CDC's SELECT load_text(...) path.
+			err = fulltext2.RunRecovered(proc.Ctx, "datalink-pdf", func() error {
+				var perr error
+				text, perr = dl.GetPlainTextLimited(proc, types.MaxBlobLen)
+				return perr
+			})
+		} else {
+			text, err = dl.GetPlainTextLimited(proc, types.MaxBlobLen)
+		}
 		return text, false, fulltext2.DatalinkError(url, err)
 	}
 	if vec.GetType().Oid == types.T_json {

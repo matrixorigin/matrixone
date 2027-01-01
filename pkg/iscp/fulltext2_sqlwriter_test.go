@@ -15,7 +15,10 @@
 package iscp
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"testing"
 
@@ -23,6 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/datalink/docx"
+	"github.com/matrixorigin/matrixone/pkg/datalink/pdf"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -83,7 +88,9 @@ func TestFulltext2WriterRowText(t *testing.T) {
 	require.Equal(t, "alpha\n\nbeta", txt)
 	tok, err := fulltext2.CdcTokenizer(fulltext2.ParserNgram)
 	require.NoError(t, err)
-	require.Equal(t, []fulltext2.WordPos{{Word: "alpha", Pos: 0}, {Word: "beta", Pos: 7}}, tok(txt))
+	gotWords, err := tok(txt)
+	require.NoError(t, err)
+	require.Equal(t, []fulltext2.WordPos{{Word: "alpha", Pos: 0}, {Word: "beta", Pos: 7}}, gotWords)
 	txt, err = w.rowText(context.Background(), []any{int64(1), nil, "alpha"})
 	require.NoError(t, err)
 	require.Equal(t, "alpha", txt)
@@ -242,7 +249,9 @@ func TestFulltext2WriterJSONValueSkipsNullColumn(t *testing.T) {
 	require.Equal(t, "left\nright", txt)
 	tok, err := fulltext2.CdcTokenizer(fulltext2.ParserJSONValue)
 	require.NoError(t, err)
-	require.Equal(t, []fulltext2.WordPos{{Word: "left", Pos: 0}, {Word: "right", Pos: 5}}, tok(txt))
+	gotWords, err := tok(txt)
+	require.NoError(t, err)
+	require.Equal(t, []fulltext2.WordPos{{Word: "left", Pos: 0}, {Word: "right", Pos: 5}}, gotWords)
 
 	// JSON literal null has no value term, while the JSON string "null" is a
 	// searchable whole value. A SQL NULL sibling must not change either result.
@@ -319,7 +328,9 @@ func TestFulltext2WriterJSONFlatNullColumnMatrix(t *testing.T) {
 	require.NoError(t, err)
 	tok, err := fulltext2.CdcTokenizerWithJSONOptions(fulltext2.ParserJSON, fulltext2.JSONTermOptions{})
 	require.NoError(t, err)
-	require.Equal(t, []fulltext2.WordPos{{Word: "left", Pos: 0}, {Word: "right", Pos: 5}}, tok(txt))
+	gotWords, err := tok(txt)
+	require.NoError(t, err)
+	require.Equal(t, []fulltext2.WordPos{{Word: "left", Pos: 0}, {Word: "right", Pos: 5}}, gotWords)
 
 	// The same value-mode rows must survive the writer codec and TailBuilder.
 	w.Reset()
@@ -398,7 +409,9 @@ func TestFulltext2WriterPartialNullRoundTrip(t *testing.T) {
 	require.Equal(t, "right", cdc.Events[0].Text)
 	words, err := fulltext2.CdcTokenizer(fulltext2.ParserNgram)
 	require.NoError(t, err)
-	require.Equal(t, []fulltext2.WordPos{{Word: "right", Pos: 0}}, words(cdc.Events[0].Text))
+	gotWords, err := words(cdc.Events[0].Text)
+	require.NoError(t, err)
+	require.Equal(t, []fulltext2.WordPos{{Word: "right", Pos: 0}}, gotWords)
 
 	w.Reset()
 	require.NoError(t, w.Upsert(context.Background(), []any{int64(1), nil, nil}))
@@ -658,4 +671,133 @@ func TestNewFulltext2SqlWriter(t *testing.T) {
 	}
 	_, err = NewFulltext2SqlWriter("fulltext2", JobID{}, info, tabledef, bad)
 	require.ErrorContains(t, err, "no source column")
+}
+
+func malformedPdfWithBadTjOperator() []byte {
+	stream := "BT (a) (b) Tj ET\n"
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	offsets := make([]int, 5)
+	writeObj := func(id int, body string) {
+		offsets[id] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", id, body)
+	}
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	writeObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+	writeObj(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>")
+	writeObj(4, fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(stream), stream))
+	xrefPos := b.Len()
+	b.WriteString("xref\n0 5\n0000000000 65535 f \n")
+	for i := 1; i <= 4; i++ {
+		fmt.Fprintf(&b, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xrefPos)
+	return b.Bytes()
+}
+
+func TestFulltext2SqlWriterUpsertDatalinkClassification(t *testing.T) {
+	pkTyp := types.T_int64.ToType()
+	newWriter := func(resolver func(context.Context, string) ([]byte, error)) (*Fulltext2SqlWriter, *ignoredRows) {
+		ig := &ignoredRows{
+			pkType:  &pkTyp,
+			limit:   10,
+			changes: make(map[any]ignoredChange),
+			ctx:     context.Background(),
+		}
+		w := newFT2Writer(fulltext2.ParserNgram)
+		w.textTypes = []int32{int32(types.T_datalink)}
+		w.datalinkPos = true
+		w.datalinkResolver = resolver
+		w.setIgnored(ig)
+		return w, ig
+	}
+
+	// Transient ErrInternal / policy / resolve-panic / joined rollback errors must NOT
+	// be treated as permanent bad rows and must NOT emit a cdcDelete removing old entries.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"transient backend ErrInternal", moerr.NewInternalErrorNoCtx("transient backend timeout")},
+		{"pdftotext SIGKILL ErrInternal", moerr.NewInternalErrorNoCtx("error executing pdftotext binary: signal: killed")},
+		{"sql file access policy denial", moerr.NewInternalErrorNoCtx("only the sys account moadmin role can access SQL file paths")},
+		{"resolve panic ErrInternal", moerr.NewInternalErrorNoCtx("fulltext2 datalink resolve panic for \"stage://s/a.pdf\": boom")},
+		{"joined permanent + transient rollback", errors.Join(moerr.NewInvalidInputNoCtx("bad doc"), moerr.NewTxnClosedNoCtx(nil))},
+	} {
+		t.Run("transient/"+tc.name, func(t *testing.T) {
+			w, ig := newWriter(func(context.Context, string) ([]byte, error) {
+				return nil, tc.err
+			})
+			err := w.Upsert(context.Background(), []any{int64(7), "stage://s/a.pdf"})
+			require.Error(t, err)
+			require.False(t, moerr.IsMoErrCode(err, moerr.ErrIndexDatalink))
+			require.Empty(t, ig.changes, "transient error must not record row in ignored table")
+			require.Zero(t, w.cdc.Len(), "transient error on upsert must not delete existing indexed row")
+		})
+	}
+
+	// Deterministic per-row failures (including malformed PDF triggering dslipak/pdf panic,
+	// oversize blob, malformed docx XML, and legacy negative range) MUST record the row in
+	// ignored and emit a delete on upsert so CDC advances past the bad row.
+	origPDFToText := pdf.PDFTOTEXT_EXISTS
+	pdf.PDFTOTEXT_EXISTS = false
+	t.Cleanup(func() { pdf.PDFTOTEXT_EXISTS = origPDFToText })
+
+	for _, tc := range []struct {
+		name     string
+		resolver func(context.Context, string) ([]byte, error)
+	}{
+		{
+			name: "malformed PDF panic recovered as permanent",
+			resolver: func(ctx context.Context, _ string) ([]byte, error) {
+				// Mirrors Compile.Run converting a dslipak/pdf panic during SELECT load_text(...)
+				// via moerr.ConvertPanicError with the live github.com/dslipak/pdf stack frame.
+				var out []byte
+				err := fulltext2.RunRecovered(ctx, "load-text-pdf", func() error {
+					var perr error
+					out, perr = pdf.GetPlainTextLimited(ctx, malformedPdfWithBadTjOperator(), 64<<20)
+					return perr
+				})
+				return out, err
+			},
+		},
+		{
+			name: "oversize blob DataTruncated",
+			resolver: func(context.Context, string) ([]byte, error) {
+				return nil, moerr.NewDataTruncatedNoCtx("blob", "Data too long for blob")
+			},
+		},
+		{
+			name: "pdftotext crash signal ErrInvalidInput",
+			resolver: func(context.Context, string) ([]byte, error) {
+				return nil, moerr.NewInvalidInputNoCtx("error executing pdftotext binary: signal: segmentation fault")
+			},
+		},
+		{
+			name: "malformed docx archive",
+			resolver: func(context.Context, string) ([]byte, error) {
+				return docx.GetPlainTextLimited([]byte("not-a-zip"), 64<<20)
+			},
+		},
+		{
+			name: "truncated docx XML unexpected EOF",
+			resolver: func(context.Context, string) ([]byte, error) {
+				return nil, moerr.NewInvalidInputNoCtx("unexpected EOF in XML attribute")
+			},
+		},
+		{
+			name: "legacy negative range ErrInternal",
+			resolver: func(context.Context, string) ([]byte, error) {
+				return nil, moerr.NewInternalErrorNoCtx("offset cannot be negative")
+			},
+		},
+	} {
+		t.Run("permanent/"+tc.name, func(t *testing.T) {
+			w, ig := newWriter(tc.resolver)
+			err := w.Upsert(context.Background(), []any{int64(9), "stage://s/bad.pdf"})
+			require.NoError(t, err, "permanent row error within max_bad_records must advance CDC")
+			require.Len(t, ig.changes, 1)
+			require.Equal(t, 1, w.cdc.Len(), "permanent row error on upsert must delete stale indexed entry")
+		})
+	}
 }

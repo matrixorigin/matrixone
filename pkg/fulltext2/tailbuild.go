@@ -71,7 +71,7 @@ type TailBuilder struct {
 	pkType     int32
 	capacity   int64 // doc cap (max_index_capacity)
 	postingCap int64 // posting cap (max_postings_capacity); seal on whichever is hit first
-	tokenize   func(string) []WordPos
+	tokenize   func(string) ([]WordPos, error)
 	dir        string
 	seq        int
 	cur        *Builder       // open INSERT segment (nil between insert runs)
@@ -96,7 +96,7 @@ type TailBuilder struct {
 // no-fileservice callers). Pass WithPositionFree() so a position-free index's CDC tail
 // stays position-free. capacity is max_index_capacity (docs), postingCap is
 // max_postings_capacity (postings); each non-positive value falls back to its default.
-func NewTailBuilder(pkType int32, capacity, postingCap int64, spillDir string, tokenize func(string) []WordPos, opts ...BuildOpt) (*TailBuilder, error) {
+func NewTailBuilder(pkType int32, capacity, postingCap int64, spillDir string, tokenize func(string) ([]WordPos, error), opts ...BuildOpt) (*TailBuilder, error) {
 	if capacity < 1 {
 		capacity = defaultTailCapacity
 	}
@@ -165,7 +165,10 @@ func (t *TailBuilder) AddBatch(cdc *Cdc) error {
 		e := &cdc.Events[i]
 		switch e.Op {
 		case cdcInsert, cdcUpsert:
-			words := t.tokenize(e.Text)
+			words, err := t.tokenize(e.Text)
+			if err != nil {
+				return err
+			}
 			// An INSERT of empty / zero-token text has nothing to index and no prior version to
 			// shadow, so skip it (matches the base build, which drops empty docs). An UPSERT of
 			// empty / NULL text MUST still emit a doc so it shadows the old indexed version —

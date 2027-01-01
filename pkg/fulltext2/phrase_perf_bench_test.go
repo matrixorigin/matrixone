@@ -36,13 +36,20 @@ func loadedBooleanPhraseCorpus(t testing.TB, nseg, docsPerSegment int) *Index {
 	if err != nil {
 		t.Fatal(err)
 	}
-	texts := [][]WordPos{
-		tokenize("alpha gap beta"),
-		tokenize("other"),
-		tokenize("alpha beta"),
-		tokenize("alpha beta alpha beta alpha beta"),
+	mustTok := func(s string) []WordPos {
+		wps, err := tokenize(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wps
 	}
-	selective := tokenize("alpha gap beta rare match")
+	texts := [][]WordPos{
+		mustTok("alpha gap beta"),
+		mustTok("other"),
+		mustTok("alpha beta"),
+		mustTok("alpha beta alpha beta alpha beta"),
+	}
+	selective := mustTok("alpha gap beta rare match")
 	segments := make([]*Segment, 0, nseg)
 	for si := range nseg {
 		b := NewBuilder("phrase-bench", int32(types.T_int64), WithIncludeTypes([]int32{int32(types.T_varchar)}))

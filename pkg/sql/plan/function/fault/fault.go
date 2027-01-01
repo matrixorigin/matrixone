@@ -134,7 +134,7 @@ func LogFaultInject(pods []string, command, parameter string, proc *process.Proc
 				result.ErrorStr = "LogStore not found in cluster details"
 			} else {
 				perNodeCtx, nodeCancel := context.WithTimeout(ctx, 5*time.Second)
-				value, err := logservice.InjectFault(perNodeCtx, proc.GetService(), address, command, parameter)
+				value, err := logservice.InjectFault(perNodeCtx, proc.GetService(), proc.GetHaKeeper(), address, command, parameter)
 				nodeCancel()
 				if err != nil {
 					result.ErrorStr = err.Error()
