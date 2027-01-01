@@ -577,6 +577,27 @@ func TestSnapshotMetaDroppedAccountCatalog(t *testing.T) {
 		sm := makeMeta()
 		require.Empty(t, scan(t, sm).account)
 	})
+	t.Run("dropped catalog metadata is replaced before releasing its source", func(t *testing.T) {
+		sm := makeMeta()
+		require.NoError(t, sm.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
+		require.Equal(t, map[uint64]bool{100: true}, sm.PendingSnapshotTables())
+
+		// A dropped tenant's snapshot table can be the last object represented
+		// in snapshot metadata. Persist an empty generation so cold replay does
+		// not select an older .snap that still references the removed object.
+		const name = "gc/pending-snapshot-metadata"
+		size, err := sm.SaveMeta(name, fs)
+		require.NoError(t, err)
+		require.NotZero(t, size)
+		cold := NewSnapshotMeta()
+		require.NoError(t, cold.ReadMeta(ctx, name, fs))
+		require.Empty(t, cold.objects)
+
+		// The caller clears this marker only after publishing the replacement
+		// snapshot and registering the scan files with WAL.
+		sm.SnapshotScanCommitted()
+		require.Empty(t, sm.PendingSnapshotTables())
+	})
 	t.Run("catalog read failure", func(t *testing.T) {
 		sm := makeMeta()
 		sm.tableIDIndex[200] = &tableInfo{tid: 200, accountID: catalog.System_Account}
