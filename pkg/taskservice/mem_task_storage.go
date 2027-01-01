@@ -269,6 +269,10 @@ func (s *memTaskStorage) AlterSQLTask(ctx context.Context, observed, updated SQL
 	if !ok || current.AccountID != observed.AccountID {
 		return 0, nil
 	}
+	// Only RESUME and SET SCHEDULE write a deadline computed before the lock.
+	if (action == SQLTaskResume || action == SQLTaskSetSchedule) && current.TriggerCount != observed.TriggerCount {
+		return 0, nil
+	}
 	switch action {
 	case SQLTaskSuspend, SQLTaskSetSchedule:
 		if current.ScheduleGeneration != observed.ScheduleGeneration {

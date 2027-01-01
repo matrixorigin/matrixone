@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -958,4 +959,68 @@ func TestHandleSQLTaskSuspendAfterTrigger(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, got.Enabled)
 	require.Equal(t, got.ScheduleGeneration, got.TriggerCount)
+}
+
+type delayedAlterStorage struct {
+	taskservice.TaskStorage
+	calls int
+}
+
+func (s *delayedAlterStorage) AlterSQLTask(ctx context.Context, observed, updated taskservice.SQLTask, action taskservice.SQLTaskAlterAction) (int, error) {
+	s.calls++
+	if s.calls == 1 {
+		time.Sleep(2 * time.Second)
+	}
+	return s.TaskStorage.AlterSQLTask(ctx, observed, updated, action)
+}
+
+func TestSQLTaskFiresDuringAlter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stmt tree.AlterSQLTask
+	}{
+		{"resume", tree.AlterSQLTask{Action: tree.AlterTaskResume}},
+		{"schedule", tree.AlterSQLTask{Action: tree.AlterTaskSetSchedule, CronExpr: "0 0 */1 * * *", Timezone: "UTC"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses, service, store := newSQLTaskHandlerTestSession(t, gomock.NewController(t))
+			defer ses.Close()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				const name = "firing"
+				require.NoError(t, handleCreateSQLTask(ctx, ses, &tree.CreateSQLTask{
+					Name: name, CronExpr: "0 0 * * * *", Timezone: "UTC", SQLBody: "select 1;",
+				}))
+				row, err := getSQLTaskByName(ctx, store, name, ses.GetAccountId())
+				require.NoError(t, err)
+				due := time.UnixMilli(row.NextFireTime)
+				delay := &delayedAlterStorage{TaskStorage: store}
+				getPu(ses.GetService()).SetTaskService(&alterTestTaskService{TaskService: service, store: delay})
+				service.StartScheduleSQLTask()
+				defer service.StopScheduleSQLTask()
+
+				time.Sleep(time.Until(due.Add(-time.Second)))
+				tc.stmt.Name = name
+				require.NoError(t, handleAlterSQLTask(ctx, ses, &tc.stmt))
+				time.Sleep(time.Until(due.Add(20 * time.Second)))
+				synctest.Wait()
+				runs, err := store.QueryAsyncTask(ctx)
+				require.NoError(t, err)
+				require.Len(t, runs, 1)
+				row, err = getSQLTaskByName(ctx, store, name, ses.GetAccountId())
+				require.NoError(t, err)
+				require.Equal(t, due.Add(time.Hour).UnixMilli(), row.NextFireTime)
+				require.Equal(t, 2, delay.calls)
+				if tc.stmt.Action == tree.AlterTaskSetSchedule {
+					require.Equal(t, tc.stmt.CronExpr, row.CronExpr)
+				}
+
+				time.Sleep(time.Hour)
+				synctest.Wait()
+				runs, err = store.QueryAsyncTask(ctx)
+				require.NoError(t, err)
+				require.Len(t, runs, 2)
+			})
+		})
+	}
 }

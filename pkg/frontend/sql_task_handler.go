@@ -134,7 +134,6 @@ func handleAlterSQLTask(ctx context.Context, ses *Session, stmt *tree.AlterSQLTa
 		return err
 	}
 
-	now := time.Now()
 	observed := sqlTask
 	var action taskservice.SQLTaskAlterAction
 	switch stmt.Action {
@@ -144,21 +143,10 @@ func handleAlterSQLTask(ctx context.Context, ses *Session, stmt *tree.AlterSQLTa
 	case tree.AlterTaskResume:
 		action = taskservice.SQLTaskResume
 		sqlTask.Enabled = true
-		nextFire, err := taskservice.NextSQLTaskFireTime(newSQLTaskCronParser(), sqlTask.CronExpr, sqlTask.Timezone, now)
-		if err != nil {
-			return err
-		}
-		sqlTask.NextFireTime = nextFire
 	case tree.AlterTaskSetSchedule:
 		action = taskservice.SQLTaskSetSchedule
-		timezone := normalizeSQLTaskTimezone(stmt.Timezone)
-		nextFire, err := taskservice.NextSQLTaskFireTime(newSQLTaskCronParser(), stmt.CronExpr, timezone, now)
-		if err != nil {
-			return err
-		}
 		sqlTask.CronExpr = stmt.CronExpr
-		sqlTask.Timezone = timezone
-		sqlTask.NextFireTime = nextFire
+		sqlTask.Timezone = normalizeSQLTaskTimezone(stmt.Timezone)
 	case tree.AlterTaskSetWhen:
 		action = taskservice.SQLTaskSetGate
 		sqlTask.GateCondition = stmt.GateCondition
@@ -175,16 +163,38 @@ func handleAlterSQLTask(ctx context.Context, ses *Session, stmt *tree.AlterSQLTa
 	default:
 		return moerr.NewInvalidInputNoCtx("unknown sql task alter action")
 	}
-	sqlTask.UpdatedAt = now
-	affected, err := store.AlterSQLTask(ctx, observed, sqlTask, action)
-	if err != nil {
-		return err
+	reschedule := action == taskservice.SQLTaskResume || action == taskservice.SQLTaskSetSchedule
+	for attempt := range 2 {
+		sqlTask.UpdatedAt = time.Now()
+		if reschedule {
+			sqlTask.NextFireTime, err = taskservice.NextSQLTaskFireTime(newSQLTaskCronParser(), sqlTask.CronExpr, sqlTask.Timezone, sqlTask.UpdatedAt)
+			if err != nil {
+				return err
+			}
+		}
+		affected, err := store.AlterSQLTask(ctx, observed, sqlTask, action)
+		if err != nil {
+			return err
+		}
+		if affected != 0 {
+			warnSQLTaskVisibility(ctx, ses)
+			return nil
+		}
+		// Recompute once if a scheduled firing won the race with ALTER.
+		if !reschedule || attempt != 0 {
+			break
+		}
+		fresh, err := getSQLTaskByName(ctx, store, observed.TaskName, observed.AccountID)
+		if err != nil {
+			return err
+		}
+		if fresh.TaskID != observed.TaskID || fresh.TriggerCount <= observed.TriggerCount ||
+			fresh.ScheduleGeneration != observed.ScheduleGeneration {
+			break
+		}
+		observed = fresh
 	}
-	if affected == 0 {
-		return moerr.NewInvalidStateNoCtx("sql task changed or was removed during alter; retry the operation")
-	}
-	warnSQLTaskVisibility(ctx, ses)
-	return nil
+	return moerr.NewInvalidStateNoCtx("sql task changed or was removed during alter; retry the operation")
 }
 
 func handleDropSQLTask(ctx context.Context, ses *Session, stmt *tree.DropSQLTask) error {
