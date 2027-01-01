@@ -1519,9 +1519,7 @@ func (node *CastExpr) Format(ctx *FmtCtx) {
 		node.Expr.Format(ctx)
 	}
 	ctx.WriteString(" as ")
-	if !typ.CastCharsetSpecified {
-		typ.Format(ctx)
-	} else {
+	if typ.CastCharsetSpecified {
 		// CHAR without a length is represented internally as VARCHAR for cast
 		// width semantics. Keep the original CHAR target in formatted SQL so the
 		// CHARACTER SET suffix remains parseable and round-trips.
@@ -1537,8 +1535,24 @@ func (node *CastExpr) Format(ctx *FmtCtx) {
 		} else {
 			ctx.WriteString(typ.CastCharsetName)
 		}
+	} else if (ctx.singleQuoteString || ctx.quoteString) && isSignedInt64CastType(typ) {
+		// SIGNED INTEGER and SIGNED INT parse to a signed 64-bit target whose
+		// FamilyString retains the trailing "integer"/"int" token. Emitting bare
+		// "integer"/"int" in replayable SQL would reparse as 32-bit INT. Emit
+		// "signed" so persisted/replayed SQL preserves the signed 64-bit target
+		// while default result headings keep their existing spelling.
+		ctx.WriteString("signed")
+	} else {
+		typ.Format(ctx)
 	}
 	ctx.WriteByte(')')
+}
+
+func isSignedInt64CastType(typ InternalType) bool {
+	return typ.Family == IntFamily &&
+		typ.Oid == uint32(defines.MYSQL_TYPE_LONGLONG) &&
+		!typ.Unsigned &&
+		(strings.EqualFold(typ.FamilyString, "integer") || strings.EqualFold(typ.FamilyString, "int"))
 }
 
 // Accept implements NodeChecker interface

@@ -18,13 +18,231 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCastHexAsSigned(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want int64
+	}{
+		{"select cast(0x8fffffffffffffff as signed)", -8070450532247928833},
+		{"select cast(0x8fffffffffffffff as signed int)", -8070450532247928833},
+		{"select cast(0x8fffffffffffffff as signed integer)", -8070450532247928833},
+		{"select convert(0x8fffffffffffffff, signed)", -8070450532247928833},
+		{"select convert(0x8fffffffffffffff, signed int)", -8070450532247928833},
+		{"select convert(0x8fffffffffffffff, signed integer)", -8070450532247928833},
+		{"select cast(+0x8fffffffffffffff as signed)", -8070450532247928833},
+		{"select cast(+(0x8fffffffffffffff) as signed int)", -8070450532247928833},
+		{"select cast(-0x8000000000000000 as signed)", -9223372036854775808},
+		{"select cast(-0x8000000000000000 as signed int)", -9223372036854775808},
+		{"select cast(-0x8000000000000000 as signed integer)", -9223372036854775808},
+		{"select convert(-0x8000000000000000, signed)", -9223372036854775808},
+		{"select convert(-0x8000000000000000, signed int)", -9223372036854775808},
+		{"select convert(-0x8000000000000000, signed integer)", -9223372036854775808},
+		{"select cast(0x8000000000000000 as signed)", -9223372036854775808},
+		{"select cast((0XFFFFFFFFFFFFFFFF) as signed integer)", -1},
+		{"select cast((0XFFFFFFFFFFFFFFFF) as signed int)", -1},
+		{"select cast(X'FFFFFFFFFFFFFFFE' as signed)", -2},
+		{"select cast((-(0x8000000000000000)) as signed)", -9223372036854775808},
+		{"select cast(+(-0x8000000000000000) as signed)", -9223372036854775808},
+		{"select cast(-(+0x8000000000000000) as signed int)", -9223372036854775808},
+		{"select cast(0b1000000000000000000000000000000000000000000000000000000000000000 as signed)", -9223372036854775808},
+		{"select cast(-0b1000000000000000000000000000000000000000000000000000000000000000 as signed int)", -9223372036854775808},
+		{"select cast(b'1111111111111111111111111111111111111111111111111111111111111111' as signed integer)", -1},
+	} {
+		q := mustPlanSQL(t, tc.sql).GetQuery()
+		result := q.Nodes[q.Steps[0]].ProjectList[0]
+		require.Equal(t, int32(types.T_int64), result.Typ.Id, tc.sql)
+		require.Equal(t, int32(64), result.Typ.Width, tc.sql)
+		require.True(t, result.Typ.NotNullable, tc.sql)
+		require.NotNil(t, result.GetLit(), tc.sql)
+		require.Equal(t, tc.want, result.GetLit().GetI64Val(), tc.sql)
+	}
+}
+
+func TestCastHexAsSignedBoundariesAndControls(t *testing.T) {
+	mock := newTestOptimizer(t)
+	proc := mock.CurrentContext().GetProcess()
+	assertOutOfRange := func(ctx CompilerContext, sql string) {
+		t.Helper()
+		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
+		require.NoError(t, err, sql)
+		p, err := BuildPlan(ctx, stmt, false, nil)
+		if err != nil {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "%s: %v", sql, err)
+			return
+		}
+		q := p.GetQuery()
+		result := q.Nodes[q.Steps[0]].ProjectList[0]
+		require.Nil(t, result.GetLit(), "%s should not fold to a literal", sql)
+		executor, err := colexec.NewExpressionExecutor(proc, result)
+		require.NoError(t, err, sql)
+		defer executor.Free()
+		_, err = executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "%s: %v", sql, err)
+	}
+
+	for _, sql := range []string{
+		"select cast(-0x8000000000000001 as signed)",
+		"select cast(-0x8000000000000001 as signed int)",
+		"select convert(-0x8000000000000001, signed integer)",
+		"select cast(-0xffffffffffffffff as signed)",
+		"select cast(--0x8000000000000000 as signed)",
+		"select cast(0x10000000000000000 as signed)",
+		"select cast(0x008000000000000000 as signed)",
+		"select cast(X'11111111111111111111111111' as signed)",
+		"select cast(0b10000000000000000000000000000000000000000000000000000000000000000 as signed)",
+		"select cast(-0b1000000000000000000000000000000000000000000000000000000000000001 as signed)",
+		"select cast(0x8fffffffffffffff as bigint)",
+		"select cast(0x8fffffffffffffff as int)",
+		"select cast(0x8fffffffffffffff as integer)",
+	} {
+		assertOutOfRange(mock.CurrentContext(), sql)
+	}
+
+	// Historical persisted radix binding keeps rejecting high-bit hex literals.
+	legacyCtx := mock.CurrentContext()
+	origCtx := legacyCtx.GetContext()
+	legacyCtx.SetContext(function.WithPersistedRadixBinding(origCtx, true))
+	assertOutOfRange(legacyCtx, "select cast(0x8fffffffffffffff as signed)")
+	legacyCtx.SetContext(origCtx)
+
+	// In-range positive/negative hex literals and unsigned target stay intact.
+	evalInt64 := func(expr *Expr) int64 {
+		t.Helper()
+		executor, err := colexec.NewExpressionExecutor(proc, expr)
+		require.NoError(t, err)
+		defer executor.Free()
+		vec, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+		require.NoError(t, err)
+		return vector.GetFixedAtNoTypeCheck[int64](vec, 0)
+	}
+	evalUint64 := func(expr *Expr) uint64 {
+		t.Helper()
+		executor, err := colexec.NewExpressionExecutor(proc, expr)
+		require.NoError(t, err)
+		defer executor.Free()
+		vec, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+		require.NoError(t, err)
+		return vector.GetFixedAtNoTypeCheck[uint64](vec, 0)
+	}
+	q := mustPlanSQL(t, "select cast(0x7fffffffffffffff as signed), cast(-0x7fffffffffffffff as signed), cast(0x8fffffffffffffff as unsigned)").GetQuery()
+	proj := q.Nodes[q.Steps[0]].ProjectList
+	require.Len(t, proj, 3)
+	require.Equal(t, int64(0x7fffffffffffffff), evalInt64(proj[0]))
+	require.Equal(t, int64(-0x7fffffffffffffff), evalInt64(proj[1]))
+	require.Equal(t, uint64(0x8fffffffffffffff), evalUint64(proj[2]))
+}
+
+func TestIsSignedCastTarget(t *testing.T) {
+	tests := []struct {
+		name string
+		typ  tree.InternalType
+		want bool
+	}{
+		{name: "signed", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "signed"}, want: true},
+		{name: "signed upper", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "SIGNED"}, want: true},
+		{name: "signed integer", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "integer"}, want: true},
+		{name: "signed int", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "int"}, want: true},
+		{name: "signed int upper", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "INT"}, want: true},
+		{name: "bigint", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "bigint"}},
+		{name: "int8", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "int8"}},
+		{name: "int 32", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONG), FamilyString: "int"}},
+		{name: "integer 32", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONG), FamilyString: "integer"}},
+		{name: "unsigned", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), Unsigned: true}},
+		{name: "unsigned integer", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "integer", Unsigned: true}},
+		{name: "unsigned int", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "int", Unsigned: true}},
+		{name: "bigint unsigned", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "bigint", Unsigned: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isSignedCastTarget(&tree.T{InternalType: tc.typ}))
+		})
+	}
+}
+
+func TestCastSignedGeneratedColumnShowCreateRoundTrip(t *testing.T) {
+	mock := newTestOptimizer(t)
+	origDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE signed_hex_gen_rt (
+		id INT PRIMARY KEY,
+		g_si BIGINT GENERATED ALWAYS AS (CAST(0xffffffffffffffff AS SIGNED INTEGER)) STORED,
+		g_sint BIGINT GENERATED ALWAYS AS (CAST(0x8fffffffffffffff AS SIGNED INT)) VIRTUAL,
+		g_conv_min BIGINT GENERATED ALWAYS AS (CONVERT(-0x8000000000000000, SIGNED INTEGER)) STORED,
+		g_conv_int BIGINT GENERATED ALWAYS AS (CONVERT(0xfffffffffffffffe, SIGNED INT)) VIRTUAL,
+		g_int32 INT GENERATED ALWAYS AS (CAST(1 AS INTEGER)) STORED,
+		g_bare_int INT GENERATED ALWAYS AS (CAST(1 AS INT)) STORED,
+		g_bigint BIGINT GENERATED ALWAYS AS (CAST(1 AS BIGINT)) STORED,
+		g_unsigned BIGINT UNSIGNED GENERATED ALWAYS AS (CAST(0xffffffffffffffff AS UNSIGNED)) STORED
+	)`)
+	require.NoError(t, err)
+
+	emittedDDL, _, err := constructCreateTableSQL(
+		&mock.ctxt, origDef, nil, true, nil, true, nil,
+		false, "", nil, nil, nil,
+	)
+	require.NoError(t, err)
+
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0xffffffffffffffff as signed)) STORED")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0x8fffffffffffffff as signed)) VIRTUAL")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(-0x8000000000000000 as signed)) STORED")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0xfffffffffffffffe as signed)) VIRTUAL")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(1 as integer)) STORED")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(1 as int)) STORED")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(1 as bigint)) STORED")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0xffffffffffffffff as unsigned)) STORED")
+
+	reboundDef, err := buildTestCreateTableStmt(mock, emittedDDL)
+	require.NoError(t, err)
+
+	findCol := func(def *TableDef, name string) *ColDef {
+		for _, col := range def.Cols {
+			if col.Name == name {
+				return col
+			}
+		}
+		t.Fatalf("column %s not found", name)
+		return nil
+	}
+
+	for _, tc := range []struct {
+		name string
+		want int64
+	}{
+		{"g_si", -1},
+		{"g_sint", -8070450532247928833},
+		{"g_conv_min", -9223372036854775808},
+		{"g_conv_int", -2},
+	} {
+		origCol := findCol(origDef, tc.name)
+		reboundCol := findCol(reboundDef, tc.name)
+		require.Equal(t, origCol.Typ, reboundCol.Typ, tc.name)
+		require.Equal(t, origCol.GeneratedCol.IsStored, reboundCol.GeneratedCol.IsStored, tc.name)
+		require.Equal(t, origCol.GeneratedCol.OriginString, reboundCol.GeneratedCol.OriginString, tc.name)
+		require.Equal(t, origCol.GeneratedCol.Expr.Typ, reboundCol.GeneratedCol.Expr.Typ, tc.name)
+		require.Equal(t, tc.want, origCol.GeneratedCol.Expr.GetLit().GetI64Val(), tc.name)
+		require.Equal(t, tc.want, reboundCol.GeneratedCol.Expr.GetLit().GetI64Val(), tc.name)
+	}
+
+	for _, name := range []string{"g_int32", "g_bare_int", "g_bigint", "g_unsigned"} {
+		origCol := findCol(origDef, name)
+		reboundCol := findCol(reboundDef, name)
+		require.Equal(t, origCol.Typ, reboundCol.Typ, name)
+		require.Equal(t, origCol.GeneratedCol.OriginString, reboundCol.GeneratedCol.OriginString, name)
+		require.Equal(t, origCol.GeneratedCol.Expr.Typ, reboundCol.GeneratedCol.Expr.Typ, name)
+	}
+}
 
 func TestTemporalIntegerCastWrapperPolicy(t *testing.T) {
 	ctx := context.Background()
