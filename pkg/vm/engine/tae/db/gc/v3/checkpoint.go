@@ -652,6 +652,11 @@ func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
 		if (!file.IsSnapshotExt() && !file.IsAcctExt()) || name == snapshot.GetName() || name == account.GetName() {
 			continue
 		}
+		// A later catalog may already be durable while publication of
+		// its window is unresolved. Only retire files covered by this scan.
+		if !through.IsEmpty() && file.GetEnd().GT(&through) {
+			continue
+		}
 		if err := c.fs.Delete(c.ctx, file.GetGCFullName()); err != nil && !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
 			v2.GCErrorIOErrorCounter.Inc()
 			return err

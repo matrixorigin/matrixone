@@ -299,7 +299,7 @@ func TestCheckpointScanFailureReplay(t *testing.T) {
 	}
 }
 
-func TestCheckpointReplayRestoresCatalogMetadataWithoutGCWindow(t *testing.T) {
+func TestCheckpointReplayCatalogPublication(t *testing.T) {
 	ctx := t.Context()
 	fs, err := fileservice.NewMemoryFS("gc-replay-catalog", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
@@ -325,24 +325,36 @@ func TestCheckpointReplayRestoresCatalogMetadataWithoutGCWindow(t *testing.T) {
 	// or the account index durable before its snapshot. Replay the newest
 	// matching pair and let later GC windows advance it.
 	next := logtail.NewSnapshotMeta()
-	_, err = next.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(
-		types.BuildTS(11, 0), types.BuildTS(20, 0),
-	)), fs)
+	nextStart, later := types.BuildTS(11, 0), types.BuildTS(20, 0)
+	nextSnap := ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(nextStart, later))
+	_, err = next.SaveMeta(nextSnap, fs)
 	require.NoError(t, err)
 	_, err = next.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(
-		types.BuildTS(12, 0), types.BuildTS(20, 0),
+		types.BuildTS(12, 0), later,
 	)), fs)
 	require.NoError(t, err)
 
-	runner := &scanCheckpointRunner{}
-	cleaner := NewCheckpointCleaner(ctx, "gc-replay-catalog", fs, nil, runner).(*checkpointCleaner)
-	cleaner.mp = mp
-	t.Cleanup(cleaner.Stop)
-	require.NoError(t, cleaner.Replay(ctx))
+	replay := func() *checkpointCleaner {
+		t.Helper()
+		cleaner := NewCheckpointCleaner(ctx, "gc-replay-catalog", fs, nil, &scanCheckpointRunner{}).(*checkpointCleaner)
+		cleaner.mp = mp
+		t.Cleanup(cleaner.Stop)
+		require.NoError(t, cleaner.Replay(ctx))
+		return cleaner
+	}
+	publish := func(through types.TS) {
+		window := NewGCWindow(mp, fs)
+		defer window.Close()
+		window.tsRange.start, window.tsRange.end = start, through
+		_, err := window.writeMetaForRemainings(ctx, nil)
+		require.NoError(t, err)
+	}
+
+	// No window yet. Only the first pair is complete.
+	cleaner := replay()
+	require.Nil(t, cleaner.GetScanWaterMark())
 	require.Contains(t, cleaner.mutation.snapshotMeta.TableInfoString(), "tableID: 1001")
 
-	// Cleanup must retain the same pair that survived replay. Selecting the
-	// latest file of each kind separately would keep two unrelated halves.
 	require.NoError(t, cleaner.deleteStaleSnapshotFilesLocked())
 	files, err := ioutil.ListTSRangeFilesInGCDir(ctx, fs)
 	require.NoError(t, err)
@@ -351,6 +363,30 @@ func TestCheckpointReplayRestoresCatalogMetadataWithoutGCWindow(t *testing.T) {
 		_, err := fs.StatFile(ctx, name)
 		require.NoError(t, err)
 	}
+
+	// The next pair can reach storage before its window. The previous
+	// window neither consumes it nor authorizes its deletion.
+	publish(end)
+	_, err = next.SaveMeta(nextSnap, fs)
+	require.NoError(t, err)
+	_, err = next.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(nextStart, later)), fs)
+	require.NoError(t, err)
+	cleaner = replay()
+	require.Equal(t, end, cleaner.GetScanWaterMark().GetEnd())
+	require.Contains(t, cleaner.mutation.snapshotMeta.TableInfoString(), "tableID: 1001")
+	require.NoError(t, cleaner.deleteStaleSnapshotFilesLocked())
+
+	// No checkpoint history is available to fill a hole left by cleanup.
+	publish(later)
+	cleaner = replay()
+	require.Equal(t, later, cleaner.GetScanWaterMark().GetEnd())
+	require.NotContains(t, cleaner.mutation.snapshotMeta.TableInfoString(), "tableID: 1001")
+	require.NoError(t, cleaner.deleteStaleSnapshotFilesLocked())
+	for _, name := range []string{acctName, snapName} {
+		_, err := fs.StatFile(ctx, name)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+	}
+	require.Equal(t, later, replay().GetScanWaterMark().GetEnd())
 }
 
 // scanObject is an object in a checkpoint.
