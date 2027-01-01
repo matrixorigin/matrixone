@@ -25,6 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 func TestReplayTablesAreLoadedOnce(t *testing.T) {
@@ -60,8 +62,8 @@ func TestReplayTablesAreLoadedOnce(t *testing.T) {
 		// several times.
 		go func() {
 			for i, id := range order {
-				replay.prefetch(dbOf(id), uint64(id))
-				replay.prefetch(dbOf(order[i/2]), uint64(order[i/2]))
+				replay.prefetch(dbOf(id), "", uint64(id))
+				replay.prefetch(dbOf(order[i/2]), "", uint64(order[i/2]))
 			}
 		}()
 		for _, id := range order {
@@ -86,7 +88,7 @@ func TestReplayTablesAreLoadedOnce(t *testing.T) {
 		require.Empty(t, replay.pending)
 
 		// Workers start again for a table that comes later.
-		replay.prefetch(dbs[0], 1<<20)
+		replay.prefetch(dbs[0], "", 1<<20)
 		require.NoError(t, replay.get(dbs[0], "", 1<<20).err)
 		synctest.Wait()
 		require.Equal(t, 1, loads[1<<20])
@@ -127,4 +129,40 @@ func TestReplayRangesAreSorted(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A table that was only altered or dropped is not in the changed tables of the
+// transaction. It must be loaded ahead too.
+func TestPrefetchReplayTablesOfCommands(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := MockCatalog(nil)
+		defer c.Close()
+		db := NewReplayDBEntry()
+		db.ID, db.DBNode, db.catalog = 1000, &DBNode{name: "db"}, c
+		require.NoError(t, c.AddEntryLocked(db, nil, true))
+		command := func(database, table uint64, name string) txnif.TxnCmd {
+			return &EntryCommand[*TableMVCCNode, *TableNode]{
+				ID:       &model.ID{DbID: database, TableID: table},
+				mvccNode: &MVCCNode[*TableMVCCNode]{BaseNode: &TableMVCCNode{Schema: &Schema{Name: name}}},
+			}
+		}
+		changed := model.NewTree()
+		changed.AddTable(db.ID, 2)
+		changed.AddTable(db.ID, 3)
+
+		cmds := []txnif.TxnCmd{command(db.ID, 1, "dropped"), command(db.ID, 2, "both"), command(db.ID+1, 4, "new database")}
+		c.PrefetchReplayTables(cmds, changed) // The log is not replayed.
+		var mu sync.Mutex
+		loaded := make(map[uint64]string)
+		c.StartReplayTables(t.Context(), func(_ context.Context, _ *DBEntry, name string, id uint64) (*TableEntry, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			loaded[id] = name
+			return nil, moerr.GetOkExpectedEOB()
+		})
+		c.PrefetchReplayTables(cmds, nil)
+		c.PrefetchReplayTables(nil, changed)
+		require.Equal(t, 3, c.StopReplayTables())
+		require.Equal(t, map[uint64]string{1: "dropped", 2: "both", 3: ""}, loaded)
+	})
 }

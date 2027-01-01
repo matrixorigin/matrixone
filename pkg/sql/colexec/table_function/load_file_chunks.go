@@ -74,7 +74,7 @@ func (st *loadFileChunksState) start(tf *TableFunction, proc *process.Process, n
 	}
 
 	srcVec := tf.ctr.argVecs[0]
-	if srcVec.GetNulls().Contains(uint64(nthRow)) {
+	if srcVec.IsNull(uint64(nthRow)) {
 		return nil
 	}
 
@@ -206,7 +206,7 @@ func (st *loadFileChunksState) call(tf *TableFunction, proc *process.Process) (v
 }
 
 func getInt64FromVector(proc *process.Process, vec *vector.Vector, nthRow int) (int64, error) {
-	if vec.GetNulls().Contains(uint64(nthRow)) {
+	if vec.IsNull(uint64(nthRow)) {
 		return 0, moerr.NewInvalidInput(proc.Ctx, "load_file_chunks: chunk_size cannot be NULL")
 	}
 	switch vec.GetType().Oid {

@@ -351,3 +351,116 @@ func TestSchedulerRestartDoesNotReviveOldCallbacks(t *testing.T) {
 		})
 	}
 }
+
+// stopDuringDiscoveryStorage returns the first discovery result only after the
+// scheduler has started to stop, like a query that completes just before its
+// context is canceled.
+type stopDuringDiscoveryStorage struct {
+	TaskStorage
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{} // Closed by cleanup, so a missed cancel cannot block the join.
+}
+
+func (s *stopDuringDiscoveryStorage) holdUntilStop(ctx context.Context) {
+	s.once.Do(func() {
+		close(s.entered)
+		select {
+		case <-ctx.Done():
+		case <-s.release:
+		}
+	})
+}
+
+func (s *stopDuringDiscoveryStorage) QueryCronTask(ctx context.Context, conds ...Condition) ([]task.CronTask, error) {
+	values, err := s.TaskStorage.QueryCronTask(ctx, conds...)
+	s.holdUntilStop(ctx)
+	return values, err
+}
+
+func (s *stopDuringDiscoveryStorage) QuerySQLTask(ctx context.Context, conds ...Condition) ([]SQLTask, error) {
+	values, err := s.TaskStorage.QuerySQLTask(ctx, conds...)
+	s.holdUntilStop(ctx)
+	return values, err
+}
+
+// joinWithin runs a stop or close that joins scheduler goroutines and reports
+// whether it returned before the deadline.
+func joinWithin(timeout time.Duration, join func()) bool {
+	done := make(chan struct{})
+	go func() { join(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+func TestSchedulerStopDuringOverdueDiscovery(t *testing.T) {
+	old := fetchInterval
+	fetchInterval = time.Hour
+	t.Cleanup(func() { fetchInterval = old })
+	for _, sqlTask := range []bool{false, true} {
+		name := "cron"
+		if sqlTask {
+			name = "sql"
+		}
+		t.Run(name, func(t *testing.T) {
+			mem := NewMemTaskStorage().(*memTaskStorage)
+			storage := &stopDuringDiscoveryStorage{TaskStorage: mem, entered: make(chan struct{}), release: make(chan struct{})}
+			s := NewTaskService(runtime.DefaultRuntime(), storage).(*taskService)
+			t.Cleanup(func() {
+				close(storage.release)
+				var closeErr error
+				if !joinWithin(10*time.Second, func() { closeErr = s.Close() }) {
+					t.Error("scheduler fixture did not join")
+					return
+				}
+				require.NoError(t, closeErr)
+			})
+
+			overdue := time.Now().Add(-time.Minute).UnixMilli()
+			stop := s.StopScheduleCronTask
+			start := func() {
+				s.StartScheduleCronTask()
+				require.NoError(t, s.crons.stopper.RunTask(s.fetchCronTasksOnce))
+			}
+			if sqlTask {
+				stop = s.StopScheduleSQLTask
+				start = func() {
+					s.StartScheduleSQLTask()
+					require.NoError(t, s.sqlCrons.stopper.RunTask(s.loadSQLTasks))
+				}
+				v := newTestSQLTask("stop", 1)
+				v.CronExpr = "0 0 0 1 1 *"
+				v.Timezone = "UTC"
+				v.NextFireTime = overdue
+				mustAddTestSQLTask(t, mem, 1, v)
+			} else {
+				v := newTestCronTask("stop", "0 0 0 1 1 *")
+				v.NextTime = overdue
+				mustAddTestCronTask(t, mem, 1, v)
+			}
+
+			start()
+			select {
+			case <-storage.entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("discovery did not query storage")
+			}
+			require.True(t, joinWithin(10*time.Second, stop), "scheduler did not stop during discovery")
+			values, err := mem.QueryAsyncTask(t.Context())
+			require.NoError(t, err)
+			require.Empty(t, values, "a stopping scheduler must not trigger the task")
+
+			// The skipped catch-up is not lost: the next scheduler runs it.
+			start()
+			require.Eventually(t, func() bool {
+				values, err := mem.QueryAsyncTask(t.Context())
+				return err == nil && len(values) == 1
+			}, 10*time.Second, 10*time.Millisecond)
+			require.True(t, joinWithin(10*time.Second, stop), "restarted scheduler did not stop")
+		})
+	}
+}

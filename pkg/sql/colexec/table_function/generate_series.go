@@ -54,18 +54,24 @@ type generateSeriesArg struct {
 }
 
 func getInt64Value(proc *process.Process, vec *vector.Vector, nth int, nullOK bool, errMsg string) (int64, bool, error) {
-	if vec.GetNulls().Contains(uint64(nth)) {
+	// Vector.IsNull, inlined because this runs for every input row: a constant
+	// NULL may have no data and no bit in its null bitmap.
+	row, constant := nth, vec.IsConst()
+	if constant {
+		row = 0
+	}
+	if vec.GetNulls().Contains(uint64(row)) || constant && len(vec.GetData()) == 0 {
 		if nullOK {
 			return 0, false, nil
-		} else {
-			return 0, false, moerr.NewInvalidInputf(proc.Ctx, "the value of %s can't be NULL", errMsg)
 		}
+		return 0, false, moerr.NewInvalidInputf(proc.Ctx, "the value of %s can't be NULL", errMsg)
 	}
-	if vec.GetType().Oid == types.T_int32 {
-		return int64(vector.GetFixedAtNoTypeCheck[int32](vec, nth)), true, nil
-	} else if vec.GetType().Oid == types.T_int64 {
-		return vector.GetFixedAtNoTypeCheck[int64](vec, nth), true, nil
-	} else {
+	switch vec.GetType().Oid {
+	case types.T_int32:
+		return int64(vector.GetFixedAtNoTypeCheck[int32](vec, row)), true, nil
+	case types.T_int64:
+		return vector.GetFixedAtNoTypeCheck[int64](vec, row), true, nil
+	default:
 		return 0, false, moerr.NewInvalidInputf(proc.Ctx, "the type of %s must be int32 or int64", errMsg)
 	}
 }
@@ -114,7 +120,7 @@ func initDateTimeStep(gs *genDatetimeState,
 	if stepVec == nil || stepVec.GetType().Oid != types.T_varchar {
 		return moerr.NewInvalidInput(proc.Ctx, "generate_series datetime must specify step using varchar")
 	}
-	if stepVec.GetNulls().Contains(uint64(nthRow)) {
+	if stepVec.IsNull(uint64(nthRow)) {
 		return moerr.NewInvalidInput(proc.Ctx, "generate_series datetime step can't be NULL")
 	}
 	stepStr := stepVec.GetStringAt(nthRow)
@@ -138,11 +144,11 @@ func initDateTimeStep(gs *genDatetimeState,
 
 func initStartAndEndDatetime(gs *genDatetimeState,
 	proc *process.Process, startVec, endVec *vector.Vector, nthRow int) error {
-	if startVec.GetNulls().Contains(uint64(nthRow)) {
+	if startVec.IsNull(uint64(nthRow)) {
 		return moerr.NewInvalidInput(proc.Ctx, "generate_series datetime start can't be NULL")
 	}
 	gs.start = vector.GetFixedAtWithTypeCheck[types.Datetime](startVec, nthRow)
-	if endVec.GetNulls().Contains(uint64(nthRow)) {
+	if endVec.IsNull(uint64(nthRow)) {
 		return moerr.NewInvalidInput(proc.Ctx, "generate_series datetime end can't be NULL")
 	}
 	gs.end = vector.GetFixedAtWithTypeCheck[types.Datetime](endVec, nthRow)
@@ -228,10 +234,9 @@ func (g *generateSeriesArg) start(tf *TableFunction, proc *process.Process, nthR
 		return moerr.NewNotSupportedf(proc.Ctx, "generate_series not support type %s", resTyp.Oid.String())
 	}
 
+	// call cleans the batch before it fills it.
 	if g.batch == nil {
 		g.batch = tf.createResultBatch(proc.Mp())
-	} else {
-		g.batch.CleanOnlyData()
 	}
 
 	return nil
