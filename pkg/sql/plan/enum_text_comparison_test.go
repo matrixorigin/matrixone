@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -51,6 +52,33 @@ func TestEnumLikeRespectsBinaryOperands(t *testing.T) {
 			require.Len(t, found, 1)
 			require.Equal(t, tc.want, found[0].GetF().Args[0].Typ.EnumEncoding)
 		})
+	}
+}
+
+func TestEnumLiteralListUsesStoredOrdinals(t *testing.T) {
+	for _, tc := range []struct {
+		sql, op   string
+		collation uint32
+		want      []types.Enum
+	}{
+		{"select e in ('high', 'low ') from enum_order_t", "in", types.EnumCollationUTF8Bin, []types.Enum{1, 3}},
+		{"select e not in ('LOW', 'mid', 'low') from enum_order_t", "not_in", types.EnumCollationGeneralCI, []types.Enum{1, 2}},
+	} {
+		mock := newMySQLSpecialOrderMock()
+		mock.ctxt.tables["enum_order_t"].Cols[1].Typ.EnumCollation = tc.collation
+		p, err := runOneStmt(mock, t, tc.sql)
+		require.NoError(t, err)
+		found := groupedNumericFunctions(p, tc.op)
+		require.Len(t, found, 1)
+		args := found[0].GetF().Args
+		require.NotNil(t, args[0].GetCol())
+		require.Equal(t, int32(types.T_enum), args[0].Typ.Id)
+		list, err := ConstantFold(nil, args[1], mock.ctxt.GetProcess(), false, true)
+		require.NoError(t, err)
+		require.NotNil(t, list.GetVec())
+		keys := vector.NewVec(types.T_any.ToType())
+		require.NoError(t, keys.UnmarshalBinary(list.GetVec().Data))
+		require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[types.Enum](keys))
 	}
 }
 

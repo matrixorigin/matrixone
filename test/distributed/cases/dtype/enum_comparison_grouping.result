@@ -19,6 +19,13 @@ select id,e in ('missing',1),e not in ('missing',1),e in ('missing',1,null) from
 3  ¦  0  ¦  1  ¦  null  𝄀
 4  ¦  0  ¦  1  ¦  null  𝄀
 5  ¦  null  ¦  null  ¦  null
+select id,e in ('A','missing') as h,e not in ('','missing') as n,e in ('a',null) as u from labels order by id;
+➤ id[4,32,0]  ¦  h[-7,1,0]  ¦  n[-7,1,0]  ¦  u[-7,1,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  1  ¦  1  ¦  1  𝄀
+3  ¦  0  ¦  0  ¦  null  𝄀
+4  ¦  0  ¦  0  ¦  null  𝄀
+5  ¦  null  ¦  null  ¦  null
 select count(distinct e),count(*) from labels;
 ➤ count(distinct e)[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
 3  ¦  5
