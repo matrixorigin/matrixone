@@ -366,13 +366,17 @@ func requiredTableChangesString(
 	row int,
 	name string,
 ) (string, error) {
-	if vec == nil || vec.GetNulls().Contains(uint64(row)) {
+	if vec == nil {
 		return "", moerr.NewInvalidInputf(proc.Ctx, "table_changes %s cannot be NULL", name)
 	}
 	switch vec.GetType().Oid {
 	case types.T_varchar, types.T_char, types.T_text:
+		if vec.IsNull(uint64(row)) {
+			return "", moerr.NewInvalidInputf(proc.Ctx, "table_changes %s cannot be NULL", name)
+		}
 		return vec.GetStringAt(row), nil
 	default:
+		// An untyped NULL literal also ends here.
 		return "", moerr.NewInvalidInputf(proc.Ctx, "table_changes %s must be a string", name)
 	}
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
@@ -44,7 +45,8 @@ type replayTables struct {
 type replayedTable struct {
 	db      *DBEntry
 	id      uint64
-	started bool // guarded by the mutex of replayTables
+	name    string // can be empty or out of date
+	started bool   // guarded by the mutex of replayTables
 	done    chan struct{}
 	entry   *TableEntry
 	err     error
@@ -81,28 +83,42 @@ func (catalog *Catalog) StopReplayTables() int {
 }
 
 // PrefetchReplayTables starts to load the tables that a transaction changed.
+// changed has the tables whose data changed. A table that was only altered or
+// dropped is not in it, but in a command.
 // It can be called while an earlier part of the log is applied.
-func (catalog *Catalog) PrefetchReplayTables(changed *model.Tree) {
-	if catalog.replayTables == nil || changed == nil {
+func (catalog *Catalog) PrefetchReplayTables(cmds []txnif.TxnCmd, changed *model.Tree) {
+	if catalog.replayTables == nil {
+		return
+	}
+	for _, cmd := range cmds {
+		if table, ok := cmd.(*EntryCommand[*TableMVCCNode, *TableNode]); ok {
+			catalog.prefetchReplayTable(table.ID.DbID, table.ID.TableID, table.mvccNode.BaseNode.Schema.Name)
+		}
+	}
+	if changed == nil {
 		return
 	}
 	for id, record := range changed.Tables {
-		// A database that is created later in the log has no table to load.
-		if db, err := catalog.GetDatabaseByID(record.DbID); err == nil {
-			if _, err = db.GetTableEntryByID(id); err != nil {
-				catalog.replayTables.prefetch(db, id)
-			}
+		catalog.prefetchReplayTable(record.DbID, id, "")
+	}
+}
+
+func (catalog *Catalog) prefetchReplayTable(dbID, id uint64, name string) {
+	// A database that is created later in the log has no table to load.
+	if db, err := catalog.GetDatabaseByID(dbID); err == nil {
+		if _, err = db.GetTableEntryByID(id); err != nil {
+			catalog.replayTables.prefetch(db, name, id)
 		}
 	}
 }
 
-func (r *replayTables) prefetch(db *DBEntry, id uint64) {
+func (r *replayTables) prefetch(db *DBEntry, name string, id uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.tables[id] != nil {
 		return
 	}
-	table := &replayedTable{db: db, id: id, done: make(chan struct{})}
+	table := &replayedTable{db: db, id: id, name: name, done: make(chan struct{})}
 	r.tables[id] = table
 	r.pending = append(r.pending, table)
 	if r.workers < replayTableLoads {
@@ -124,7 +140,7 @@ func (r *replayTables) work() {
 			return
 		}
 		for _, table := range tables {
-			r.loadOnce(ctx, table, "")
+			r.loadOnce(ctx, table, table.name)
 		}
 	}
 }
