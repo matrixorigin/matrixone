@@ -26,6 +26,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
@@ -54,7 +55,15 @@ func (tx *lineageGCCountingTxn) Exec(sql string, opt executor.StatementOption) (
 }
 
 func TestAlterLineageGCTenantReads(t *testing.T) {
-	cluster, err := StartTestCluster(WithCNCount(1))
+	// Keep the scheduled GC from reclaiming the fixtures between discovery
+	// and the locked recheck performed by the counting executor.
+	cluster, err := StartTestCluster(WithCNCount(1), WithPreStart(func(svc ServiceOperator) {
+		if svc.ServiceType() == metadata.ServiceType_CN {
+			svc.Adjust(func(cfg *ServiceConfig) {
+				cfg.CN.TaskRunner.FetchInterval.Duration = time.Hour
+			})
+		}
+	}))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, cluster.Close()) }()
 	cn, err := cluster.GetCNService(0)
