@@ -90,6 +90,16 @@ func (*processListClient) SendMessage(ctx context.Context, addr string, req *que
 	return &query.Response{ShowProcessListResponse: list}, nil
 }
 
+func newProcessListProc(ctx context.Context, tenant string) *process.Process {
+	return &process.Process{
+		Ctx: ctx,
+		Base: &process.BaseProcess{
+			SessionInfo: process.SessionInfo{Account: tenant},
+			QueryClient: &processListClient{},
+		},
+	}
+}
+
 func TestProcessListPartialResults(t *testing.T) {
 	for _, tc := range []struct {
 		tenant string
@@ -101,10 +111,9 @@ func TestProcessListPartialResults(t *testing.T) {
 		{"empty", query.ProcessListFormat_MySQLProcessList, nil},
 	} {
 		t.Run(tc.tenant, func(t *testing.T) {
-			proc := testutil.NewProc(t, testutil.WithQueryClient(&processListClient{}))
-			defer proc.Free()
-			proc.GetSessionInfo().Account = tc.tenant
+			proc := newProcessListProc(t.Context(), tc.tenant)
 			warnings := process.NewWarningDiagnosticBatch(8, true, process.NewWarningDiagnosticBudget(4096))
+			defer warnings.Discard()
 			proc.SetWarningDiagnosticBatch(warnings)
 			healthy, err := fetchSessions(proc, []string{"healthy"}, tc.format)
 			require.NoError(t, err)
@@ -132,9 +141,7 @@ func TestProcessListPartialResults(t *testing.T) {
 }
 
 func TestProcessListRejectsIncompleteSnapshots(t *testing.T) {
-	proc := testutil.NewProc(t, testutil.WithQueryClient(&processListClient{}))
-	defer proc.Free()
-	proc.GetSessionInfo().Account = "sys"
+	proc := newProcessListProc(t.Context(), "sys")
 	const show = query.ProcessListFormat_MySQLProcessList
 	partial := []string{"healthy", "offline"}
 	_, err := fetchSessions(proc, partial, show)

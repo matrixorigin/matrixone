@@ -218,10 +218,11 @@ func RequestMultipleCn(ctx context.Context,
 		}
 		recordFailure(res.nodeAddr, err)
 	}
+	// A ready response can win the race with cancellation in the RPC client.
+	if err := ctx.Err(); err != nil {
+		retErr = moerr.NewInternalErrorf(ctx, "RequestMultipleCn : %s", err)
+	}
 	if retErr != nil {
-		if err := ctx.Err(); err != nil {
-			retErr = moerr.NewInternalErrorf(ctx, "RequestMultipleCn : %s", err)
-		}
 		logger.GetLogger("RequestMultipleCn").Errorf(
 			"[request failed] %s distributed request to %d nodes: %d succeeded, %d failed, failed nodes: %v, error: %v",
 			qc.ServiceID(), pending, pending-len(failedNodes), len(failedNodes), failedNodes, retErr,

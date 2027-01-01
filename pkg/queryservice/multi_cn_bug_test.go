@@ -531,48 +531,86 @@ func TestRequestMultipleCn_FailedNodesOnlyRealAddresses(t *testing.T) {
 	})
 }
 
-type failedQueryClient struct {
-	err      error
-	response *pb.Response
-	released []*pb.Response
+type stubQueryClient struct {
+	beforeReply func()
+	err         error
+	response    *pb.Response
+	released    []*pb.Response
 }
 
-func (*failedQueryClient) ServiceID() string { return "failed-query-test" }
+func (*stubQueryClient) ServiceID() string { return "query-test" }
 
-func (c *failedQueryClient) SendMessage(context.Context, string, *pb.Request) (*pb.Response, error) {
+func (c *stubQueryClient) SendMessage(context.Context, string, *pb.Request) (*pb.Response, error) {
+	if c.beforeReply != nil {
+		c.beforeReply()
+	}
 	return c.response, c.err
 }
 
-func (*failedQueryClient) NewRequest(method pb.CmdMethod) *pb.Request {
+func (*stubQueryClient) NewRequest(method pb.CmdMethod) *pb.Request {
 	return &pb.Request{CmdMethod: method}
 }
 
-func (c *failedQueryClient) Release(r *pb.Response) { c.released = append(c.released, r) }
-func (*failedQueryClient) Close() error             { return nil }
+func (c *stubQueryClient) Release(r *pb.Response) { c.released = append(c.released, r) }
+func (*stubQueryClient) Close() error             { return nil }
 
-func TestRequestMultipleCn_CancelAfterFailure(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	// RefreshSessionAuth can return both a response and an error.
-	qc := &failedQueryClient{err: moerr.NewBackendCannotConnectNoCtx(), response: &pb.Response{}}
-	err := RequestMultipleCn(ctx, []string{"cn"}, qc,
-		func() *pb.Request { return qc.NewRequest(pb.CmdMethod_RefreshSessionAuth) },
-		func(string, *pb.Response) { t.Error("unexpected success") },
-		func(addr string, cause error) {
-			assert.Equal(t, "cn", addr)
-			assert.Same(t, qc.err, cause)
-			// Cancel only after the transport failure has reached the collector.
-			cancel()
+func TestRequestMultipleCn_Cancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"before successful reply", nil},
+		{"after failure", moerr.NewBackendCannotConnectNoCtx()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			// RefreshSessionAuth can return both a response and an error.
+			qc := &stubQueryClient{err: tc.cause, response: &pb.Response{}}
+			if tc.cause == nil {
+				// A ready RPC reply can win the race with ctx.Done().
+				qc.beforeReply = cancel
+			}
+			var received *pb.Response
+			var failedAddr string
+			var cause error
+			done := make(chan error, 1)
+			go func() {
+				done <- RequestMultipleCn(ctx, []string{"cn"}, qc,
+					func() *pb.Request { return qc.NewRequest(pb.CmdMethod_RefreshSessionAuth) },
+					func(_ string, rsp *pb.Response) { received = rsp },
+					func(addr string, err error) {
+						failedAddr, cause = addr, err
+						cancel()
+					})
+			}()
+			select {
+			case err := <-done:
+				assert.EqualError(t, err, "internal error: RequestMultipleCn : context canceled")
+			case <-time.After(10 * time.Second):
+				t.Fatal("RequestMultipleCn did not finish after cancellation")
+			}
+			if tc.cause == nil {
+				assert.Same(t, qc.response, received)
+				assert.Empty(t, failedAddr)
+				assert.NoError(t, cause)
+			} else {
+				assert.Nil(t, received)
+				assert.Equal(t, "cn", failedAddr)
+				assert.Same(t, tc.cause, cause)
+			}
+			if assert.Len(t, qc.released, 1) {
+				assert.Same(t, qc.response, qc.released[0])
+			}
 		})
-	assert.EqualError(t, err, "internal error: RequestMultipleCn : context canceled")
-	assert.Equal(t, []*pb.Response{qc.response}, qc.released)
+	}
 }
 
 // TestRequestMultipleCn_ResponseErrorWithDeadlineExceeded verifies that a
 // deadline error returned by QueryClient is promoted to the distributed
 // request's deadline error, even when the caller context is still active.
 func TestRequestMultipleCn_ResponseErrorWithDeadlineExceeded(t *testing.T) {
-	qt := &failedQueryClient{err: context.DeadlineExceeded}
+	qt := &stubQueryClient{err: context.DeadlineExceeded}
 	var successCount int
 
 	err := RequestMultipleCn(
