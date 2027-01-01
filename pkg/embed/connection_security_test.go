@@ -111,6 +111,8 @@ func TestClusterWithMutualTLS(t *testing.T) {
 	for range conns {
 		require.NoError(t, <-done)
 	}
+	// A CN can read before it gets the last commit of the other CN.
+	exec(conns[0], "select mo_ctl('cn', 'SYNCCOMMIT', '')")
 	for _, conn := range conns {
 		var b int
 		require.NoError(t, conn.QueryRowContext(ctx, "select b from secure.t").Scan(&b))
