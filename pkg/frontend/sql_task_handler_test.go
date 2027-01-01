@@ -16,7 +16,10 @@ package frontend
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -25,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/constant"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -82,6 +86,7 @@ func TestHandleSQLTaskCreateAlterDrop(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, sqlTask.Enabled)
 	require.Greater(t, sqlTask.NextFireTime, int64(1))
+	stale := sqlTask
 
 	require.NoError(t, handleAlterSQLTask(context.Background(), ses, &tree.AlterSQLTask{
 		Name:     tree.Identifier("task_a"),
@@ -93,7 +98,21 @@ func TestHandleSQLTaskCreateAlterDrop(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "0 */5 * * * *", sqlTask.CronExpr)
 	require.Equal(t, "UTC", sqlTask.Timezone)
-	require.Equal(t, uint64(0), sqlTask.TriggerCount)
+	require.Equal(t, uint64(6), sqlTask.TriggerCount)
+
+	// A trigger that read the previous schedule must lose the reverse race too.
+	stale.TriggerCount++
+	n, err := store.TriggerSQLTask(t.Context(), stale, task.AsyncTask{Metadata: task.TaskMetadata{ID: "stale"}})
+	require.NoError(t, err)
+	require.Zero(t, n)
+
+	sqlTask.TriggerCount = math.MaxInt64 - 1
+	n, err = store.UpdateSQLTask(t.Context(), []taskservice.SQLTask{sqlTask}, taskservice.WithTaskIDCond(taskservice.EQ, sqlTask.TaskID))
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.ErrorContains(t, handleAlterSQLTask(t.Context(), ses, &tree.AlterSQLTask{
+		Name: "task_a", Action: tree.AlterTaskSetSchedule, CronExpr: "0 0 * * * *", Timezone: "UTC",
+	}), "trigger sequence exhausted")
 
 	require.NoError(t, handleDropSQLTask(context.Background(), ses, &tree.DropSQLTask{
 		Name: tree.Identifier("task_a"),
@@ -620,4 +639,126 @@ func mustGetTestSQLTasksForFrontend(t *testing.T, store taskservice.TaskStorage,
 	tasks, err := store.QuerySQLTask(context.Background(), conds...)
 	require.NoError(t, err)
 	return tasks
+}
+
+type delayedAlterStorage struct {
+	taskservice.TaskStorage
+	calls int
+}
+
+func (s *delayedAlterStorage) UpdateSQLTask(ctx context.Context, rows []taskservice.SQLTask, conds ...taskservice.Condition) (int, error) {
+	s.calls++
+	if s.calls == 1 {
+		time.Sleep(2 * time.Second)
+	}
+	return s.TaskStorage.UpdateSQLTask(ctx, rows, conds...)
+}
+
+func newDelayedAlterSession(t *testing.T) (*Session, taskservice.TaskService, *delayedAlterStorage) {
+	t.Helper()
+	ses := newTestSession(t, gomock.NewController(t))
+	conn := ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).GetTcpConnection()
+	allocator, ok := conn.allocator.allocator.(*LeakCheckAllocator)
+	t.Cleanup(func() {
+		require.True(t, ok, "expected a leak-check allocator")
+		require.True(t, allocator.CheckBalance())
+	})
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	t.Cleanup(ses.Close)
+	require.NoError(t, ses.SetSessionSysVar(t.Context(), "save_query_result", int8(0)))
+	ses.SetDatabaseName("testdb")
+
+	store := &delayedAlterStorage{TaskStorage: taskservice.NewMemTaskStorage()}
+	service := taskservice.NewTaskService(runtime.DefaultRuntime(), store)
+	t.Cleanup(func() { require.NoError(t, service.Close()) })
+	pu := getPu(ses.GetService())
+	previous := pu.GetTaskService()
+	t.Cleanup(func() { pu.SetTaskService(previous) })
+	pu.SetTaskService(service)
+	return ses, service, store
+}
+
+func TestSQLTaskScheduleWithRetainedID(t *testing.T) {
+	ses, service, store := newDelayedAlterSession(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		const name = "retained"
+		require.NoError(t, handleCreateSQLTask(ctx, ses, &tree.CreateSQLTask{
+			Name: name, CronExpr: "0 0 * * * *", Timezone: "UTC", SQLBody: "select 1;",
+		}))
+		row, err := getSQLTaskByName(ctx, store, name, ses.GetAccountId())
+		require.NoError(t, err)
+		require.Zero(t, row.TriggerCount)
+		parent := fmt.Sprintf("sql-task:%d", row.TaskID)
+		n, err := store.AddAsyncTask(ctx, task.AsyncTask{
+			Metadata:     task.TaskMetadata{ID: parent + ":2", Executor: task.TaskCode_SQLTask},
+			ParentTaskID: parent, Status: task.TaskStatus_Completed,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		alter := &tree.AlterSQLTask{Name: name, Action: tree.AlterTaskSetSchedule, CronExpr: "0 0 */1 * * *", Timezone: "UTC"}
+		require.NoError(t, handleAlterSQLTask(ctx, ses, alter))
+		service.StartScheduleSQLTask()
+		defer service.StopScheduleSQLTask()
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		runs, err := store.QueryAsyncTask(ctx, taskservice.WithTaskParentTaskIDCond(taskservice.EQ, parent))
+		require.NoError(t, err)
+		require.Len(t, runs, 2)
+		require.Equal(t, parent+":2", runs[0].Metadata.ID)
+		require.NotEqual(t, runs[0].Metadata.ID, runs[1].Metadata.ID)
+		require.LessOrEqual(t, len(runs[1].Metadata.ID), 50)
+		got, err := getSQLTaskByName(ctx, store, name, ses.GetAccountId())
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), got.TriggerCount)
+		require.Equal(t, row.NextFireTime+time.Hour.Milliseconds(), got.NextFireTime)
+	})
+}
+
+func TestSQLTaskFiresDuringAlter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stmt tree.AlterSQLTask
+	}{
+		{"resume", tree.AlterSQLTask{Action: tree.AlterTaskResume}},
+		{"schedule", tree.AlterSQLTask{Action: tree.AlterTaskSetSchedule, CronExpr: "0 0 */1 * * *", Timezone: "UTC"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses, service, store := newDelayedAlterSession(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				const name = "firing"
+				require.NoError(t, handleCreateSQLTask(ctx, ses, &tree.CreateSQLTask{
+					Name: name, CronExpr: "0 0 * * * *", Timezone: "UTC", SQLBody: "select 1;",
+				}))
+				row, err := getSQLTaskByName(ctx, store, name, ses.GetAccountId())
+				require.NoError(t, err)
+				due := time.UnixMilli(row.NextFireTime)
+				service.StartScheduleSQLTask()
+				defer service.StopScheduleSQLTask()
+
+				time.Sleep(time.Until(due.Add(-time.Second)))
+				tc.stmt.Name = name
+				require.NoError(t, handleAlterSQLTask(ctx, ses, &tc.stmt))
+				time.Sleep(time.Until(due.Add(20 * time.Second)))
+				synctest.Wait()
+				runs, err := store.QueryAsyncTask(ctx)
+				require.NoError(t, err)
+				require.Len(t, runs, 1)
+				row, err = getSQLTaskByName(ctx, store, name, ses.GetAccountId())
+				require.NoError(t, err)
+				require.Equal(t, due.Add(time.Hour).UnixMilli(), row.NextFireTime)
+				require.Equal(t, 2, store.calls)
+				if tc.stmt.Action == tree.AlterTaskSetSchedule {
+					require.Equal(t, tc.stmt.CronExpr, row.CronExpr)
+				}
+
+				time.Sleep(time.Hour)
+				synctest.Wait()
+				runs, err = store.QueryAsyncTask(ctx)
+				require.NoError(t, err)
+				require.Len(t, runs, 2)
+			})
+		})
+	}
 }

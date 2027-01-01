@@ -680,6 +680,10 @@ func (s *memTaskStorage) filterSQLTask(c *conditions, task SQLTask) bool {
 			if !cond.eval(task.AccountID) {
 				return false
 			}
+		case CondSQLTaskTriggerCount:
+			if !cond.eval(task.TriggerCount) {
+				return false
+			}
 		case CondSQLTaskEnabled:
 			if !cond.eval(task.Enabled) {
 				return false

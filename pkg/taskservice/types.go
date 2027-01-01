@@ -463,6 +463,7 @@ const (
 	CondSQLTaskRunStatus
 	CondSQLTaskTriggerType
 	CondSQLTaskRunner
+	CondSQLTaskTriggerCount
 )
 
 var (
@@ -604,6 +605,22 @@ func WithTaskName(op Op, value string) Condition {
 func WithLabels(op Op, labels *CnLabels) Condition {
 	return func(c *conditions) {
 		(*c)[CondCnLabels] = &cnLabelsCond{op: op, labels: labels}
+	}
+}
+
+type sqlTaskTriggerCountCond uint64
+
+func (c sqlTaskTriggerCountCond) eval(v any) bool {
+	return v == uint64(c)
+}
+
+func (c sqlTaskTriggerCountCond) sql() string {
+	return fmt.Sprintf("trigger_count=%d", c)
+}
+
+func WithSQLTaskTriggerCount(count uint64) Condition {
+	return func(c *conditions) {
+		(*c)[CondSQLTaskTriggerCount] = sqlTaskTriggerCountCond(count)
 	}
 }
 
