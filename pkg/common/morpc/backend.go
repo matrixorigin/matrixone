@@ -1359,7 +1359,10 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 			_ = rb.conn.Close()
 			rb.conn = goetty.NewIOSession(rb.plainOptions...)
 			rb.plainOptions = nil
-			err = rb.conn.Connect(rb.remote, attemptTimeout)
+			// Without time left, keep the error: a dial timeout of 0 means no limit.
+			if left := deadline.Sub(rb.options.connectNow()); left > 0 {
+				err = rb.conn.Connect(rb.remote, min(attemptTimeout, left))
+			}
 		}
 		finished := rb.options.connectNow()
 		rb.metrics.observeConnectAttempt(phase, finished.Sub(dialStart), err)
