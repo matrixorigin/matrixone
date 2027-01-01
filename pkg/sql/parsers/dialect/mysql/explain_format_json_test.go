@@ -60,61 +60,61 @@ func TestExplainFormatTreeGrammarAndRoundTrip(t *testing.T) {
 }
 
 func TestSignedIntegerCastReplayFormatPreservesInt64Target(t *testing.T) {
+	castType := func(stmt tree.Statement) *tree.InternalType {
+		sel := stmt.(*tree.Select).Select.(*tree.SelectClause)
+		cast := sel.Exprs[0].Expr.(*tree.CastExpr)
+		return &cast.Type.(*tree.T).InternalType
+	}
+
 	for _, tc := range []struct {
-		sql           string
-		wantHeading   string
-		wantReplay    string
-		wantReparsedT int32
+		sql         string
+		wantHeading string
+		wantReplay  string
+		wantWidth   int32
 	}{
 		{
-			sql:           "SELECT CAST(0xffffffffffffffff AS SIGNED INTEGER)",
-			wantHeading:   "select cast(0xffffffffffffffff as integer)",
-			wantReplay:    "select cast(0xffffffffffffffff as signed)",
-			wantReparsedT: 64,
+			"SELECT CAST(0xffffffffffffffff AS SIGNED INTEGER)",
+			"select cast(0xffffffffffffffff as integer)",
+			"select cast(0xffffffffffffffff as signed integer)", 64,
 		},
 		{
-			sql:           "SELECT CAST(0xffffffffffffffff AS SIGNED INT)",
-			wantHeading:   "select cast(0xffffffffffffffff as int)",
-			wantReplay:    "select cast(0xffffffffffffffff as signed)",
-			wantReparsedT: 64,
+			"SELECT CAST(0xffffffffffffffff AS SIGNED INT)",
+			"select cast(0xffffffffffffffff as int)",
+			"select cast(0xffffffffffffffff as signed int)", 64,
 		},
 		{
-			sql:           "SELECT CONVERT(-0x8000000000000000, SIGNED INTEGER)",
-			wantHeading:   "select cast(-0x8000000000000000 as integer)",
-			wantReplay:    "select cast(-0x8000000000000000 as signed)",
-			wantReparsedT: 64,
+			"SELECT CONVERT(-0x8000000000000000, SIGNED INTEGER)",
+			"select cast(-0x8000000000000000 as integer)",
+			"select cast(-0x8000000000000000 as signed integer)", 64,
 		},
-		{
-			sql:           "SELECT CAST(1 AS INTEGER)",
-			wantHeading:   "select cast(1 as integer)",
-			wantReplay:    "select cast(1 as integer)",
-			wantReparsedT: 32,
-		},
-		{
-			sql:           "SELECT CAST(1 AS INT)",
-			wantHeading:   "select cast(1 as int)",
-			wantReplay:    "select cast(1 as int)",
-			wantReparsedT: 32,
-		},
-		{
-			sql:           "SELECT CAST(1 AS BIGINT)",
-			wantHeading:   "select cast(1 as bigint)",
-			wantReplay:    "select cast(1 as bigint)",
-			wantReparsedT: 64,
-		},
+		{"SELECT 1::SIGNED INT", "select cast(1 as int)", "select cast(1 as signed int)", 64},
+		{"SELECT CAST(1 AS SIGNED)", "select cast(1 as signed)", "select cast(1 as signed)", 64},
+		{"SELECT CAST(1 AS INTEGER)", "select cast(1 as integer)", "select cast(1 as integer)", 32},
+		{"SELECT CAST(1 AS INT)", "select cast(1 as int)", "select cast(1 as int)", 32},
+		{"SELECT CAST(1 AS BIGINT)", "select cast(1 as bigint)", "select cast(1 as bigint)", 64},
 	} {
-		stmt := mustParseStatement(t, context.Background(), tc.sql)
-		require.Equal(t, tc.wantHeading, tree.String(stmt, dialect.MYSQL), tc.sql)
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt := mustParseStatement(t, context.Background(), tc.sql)
+			defer stmt.Free()
+			heading := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithResultHeading())
+			require.Equal(t, tc.wantHeading, heading)
 
-		for _, opt := range []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteString(true)} {
-			replay := tree.StringWithOpts(stmt, dialect.MYSQL, opt)
-			require.Equal(t, tc.wantReplay, replay, tc.sql)
+			replay := tree.String(stmt, dialect.MYSQL)
+			require.Equal(t, tc.wantReplay, replay)
+			for _, opt := range []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteString(true)} {
+				require.Equal(t, replay, tree.StringWithOpts(stmt, dialect.MYSQL, opt))
+			}
 
+			// Width alone cannot distinguish SIGNED INT from SIGNED INTEGER.
+			before := castType(stmt)
 			roundTrip := mustParseStatement(t, context.Background(), replay)
-			sel := roundTrip.(*tree.Select).Select.(*tree.SelectClause)
-			cast := sel.Exprs[0].Expr.(*tree.CastExpr)
-			require.Equal(t, tc.wantReparsedT, cast.Type.(*tree.T).InternalType.Width, tc.sql)
-		}
+			defer roundTrip.Free()
+			after := castType(roundTrip)
+			require.Equal(t, tc.wantWidth, after.Width)
+			require.Equal(t, before.Oid, after.Oid)
+			require.Equal(t, before.Unsigned, after.Unsigned)
+			require.Equal(t, strings.ToLower(before.FamilyString), strings.ToLower(after.FamilyString))
+		})
 	}
 }
 
