@@ -105,7 +105,25 @@ func CgroupMemoryLimit() uint64 {
 // physical host cannot have a finite memory capacity anywhere near this
 // sentinel, so values at or above it are unambiguously invalid for sizing.
 func NormalizeMemoryCapacity(limit uint64) uint64 {
-	if limit == 0 || limit >= cgroupV1Unlimited {
+	return normalizeMemoryCapacity(limit, uint64(os.Getpagesize()))
+}
+
+func normalizeMemoryCapacity(limit, pageSize uint64) uint64 {
+	if limit == 0 {
+		return 0
+	}
+	if pageSize == 0 || pageSize&(pageSize-1) != 0 {
+		pageSize = 4096
+	}
+	// cgroup v1 PAGE_COUNTER_MAX in bytes is LONG_MAX rounded down to the
+	// kernel page boundary (4 KiB, 16 KiB, or 64 KiB). Cap against both
+	// the runtime page size and the 4 KiB sentinel so values at or above
+	// either unlimited marker are normalized to 0.
+	unlimited := uint64(math.MaxInt64) &^ (pageSize - 1)
+	if unlimited > cgroupV1Unlimited {
+		unlimited = cgroupV1Unlimited
+	}
+	if limit >= unlimited {
 		return 0
 	}
 	return limit
@@ -119,7 +137,7 @@ func NormalizeMemoryCapacity(limit uint64) uint64 {
 // limit, and MemoryAvailableIncludingCache's second tier still derived a budget
 // from it.
 func normalizeCgroupLimit(limit int64) uint64 {
-	if limit <= 0 || uint64(limit) >= cgroupV1Unlimited {
+	if limit <= 0 {
 		return 0
 	}
 	return NormalizeMemoryCapacity(uint64(limit))
@@ -458,13 +476,20 @@ func MemoryAvailable() uint64 {
 			logutil.Errorf("failed to get memory usage: %v", err)
 			return 0
 		}
-		return memoryTotal.Load() - uint64(used)
+		return saturatingAvailableMemory(memoryTotal.Load(), used)
 	}
 	mem, err := hostMemoryStats()
 	if err != nil {
 		logutil.Errorf("failed to get memory stats: %v", err)
 	}
 	return mem.Free
+}
+
+func saturatingAvailableMemory(total uint64, used int64) uint64 {
+	if used < 0 || uint64(used) >= total {
+		return 0
+	}
+	return total - uint64(used)
 }
 
 // MemoryAvailableIncludingCache returns memory that could be allocated on this
@@ -793,25 +818,30 @@ func refreshQuotaConfigFrom(src quotaSources, report quotaReport) {
 			}
 		}
 		limit, err := src.memLimit(pid)
-		if err != nil {
-			report("cgroup mem limit", err)
-			if total, ok := hostMemoryTotal(); ok {
-				if normalized := NormalizeMemoryCapacity(total); normalized > 0 {
-					memoryTotal.Store(normalized)
+		if err != nil || limit <= 0 {
+			if err != nil {
+				report("cgroup mem limit", err)
+			}
+			// Transient cgroup read errors and zero/negative readings must
+			// preserve an already-discovered container quota. Only fall back
+			// to host memory during initial bootstrap (memoryTotal == 0).
+			if memoryTotal.Load() == 0 {
+				if total, ok := hostMemoryTotal(); ok {
+					if normalized := NormalizeMemoryCapacity(total); normalized > 0 {
+						memoryTotal.CompareAndSwap(0, normalized)
+					}
 				}
 			}
+		} else if normalized := normalizeCgroupLimit(limit); normalized > 0 {
+			memoryTotal.Store(normalized)
 		} else {
-			if normalized := normalizeCgroupLimit(limit); normalized > 0 {
-				memoryTotal.Store(normalized)
-			} else {
-				// An unlimited cgroup is not a 9.2 EB machine. Keep the host
-				// capacity as the total so automatic consumers still have a
-				// finite sizing input; CgroupMemoryLimit independently remains
-				// zero and therefore does not impose a bound.
-				if total, ok := hostMemoryTotal(); ok {
-					if effective := effectiveContainerMemoryTotal(limit, total); effective > 0 {
-						memoryTotal.Store(effective)
-					}
+			// An unlimited cgroup is not a 9.2 EB machine. Keep the host
+			// capacity as the total so automatic consumers still have a
+			// finite sizing input; CgroupMemoryLimit independently remains
+			// zero and therefore does not impose a bound.
+			if total, ok := hostMemoryTotal(); ok {
+				if effective := effectiveContainerMemoryTotal(limit, total); effective > 0 {
+					memoryTotal.Store(effective)
 				}
 			}
 		}

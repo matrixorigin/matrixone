@@ -1,0 +1,138 @@
+set experimental_fulltext2_index = 1;
+drop database if exists fulltext2_bounds_guard;
+create database fulltext2_bounds_guard;
+use fulltext2_bounds_guard;
+create table dup_tbl (id bigint primary key, body text, fulltext2 f2a(body), fulltext2 f2b(body));
+not supported: fulltext2 index are not allowed to use the same column
+create table dup_alter (id bigint primary key, body text);
+alter table dup_alter add fulltext2 f2a(body), add fulltext2 f2b(body);
+not supported: fulltext2 index are not allowed to use the same column
+show tables;
+➤ Tables_in_fulltext2_bounds_guard[12,5000,0]  𝄀
+dup_alter
+drop table dup_alter;
+create table slot_tbl (
+id bigint primary key,
+body text not null,
+__mo_ft_score int not null,
+__mo_ft_doc_id varchar(20) not null
+);
+insert into slot_tbl values
+(1, 'slotcheck filler filler', 101, 'tag_one'),
+(2, 'slotcheck slotcheck filler', 202, 'tag_two'),
+(3, 'background filler filler', 303, 'tag_three');
+create fulltext2 index slot_idx on slot_tbl (body) include (__mo_ft_score, __mo_ft_doc_id);
+explain select id, __mo_ft_score, __mo_ft_doc_id from slot_tbl where match(body) against('slotcheck');
+-- @regex("Fulltext Index Scan", true)
+-- @regex("JOIN", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+        ->  Fulltext Index Scan on slot_idx  𝄀
+              Fulltext Index: slot_idx
+select id, __mo_ft_score, __mo_ft_doc_id from slot_tbl where match(body) against('slotcheck') order by id;
+➤ id[-5,64,0]  ¦  __mo_ft_score[4,32,0]  ¦  __mo_ft_doc_id[12,20,0]  𝄀
+1  ¦  101  ¦  tag_one  𝄀
+2  ¦  202  ¦  tag_two
+select __mo_ft_score, __mo_ft_doc_id from slot_tbl where match(body) against('slotcheck') and __mo_ft_score = 202;
+➤ __mo_ft_score[4,32,0]  ¦  __mo_ft_doc_id[12,20,0]  𝄀
+202  ¦  tag_two
+select id, __mo_ft_score, match(body) against('slotcheck') > 0 as has_score from slot_tbl where match(body) against('slotcheck') order by match(body) against('slotcheck') desc, id;
+➤ id[-5,64,0]  ¦  __mo_ft_score[4,32,0]  ¦  has_score[-6,8,0]  𝄀
+2  ¦  202  ¦  1  𝄀
+1  ¦  101  ¦  1
+drop table slot_tbl;
+create table cap_tbl (
+id bigint primary key, body text not null,
+c01 int, c02 int, c03 int, c04 int, c05 int, c06 int, c07 int, c08 int,
+c09 int, c10 int, c11 int, c12 int, c13 int, c14 int, c15 int, c16 int,
+c17 int, c18 int, c19 int, c20 int, c21 int, c22 int, c23 int, c24 int,
+c25 int, c26 int, c27 int, c28 int, c29 int, c30 int, c31 int, c32 int,
+c33 int, c34 int, c35 int, c36 int, c37 int, c38 int, c39 int, c40 int,
+c41 int, c42 int, c43 int, c44 int, c45 int, c46 int, c47 int, c48 int,
+c49 int, c50 int, c51 int, c52 int, c53 int, c54 int, c55 int, c56 int,
+c57 int, c58 int, c59 int, c60 int, c61 int, c62 int, c63 int, c64 int,
+c65 int
+);
+insert into cap_tbl values (1, 'captest learning', 1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16, 17,18,19,20,21,22,23,24, 25,26,27,28,29,30,31,32, 33,34,35,36,37,38,39,40, 41,42,43,44,45,46,47,48, 49,50,51,52,53,54,55,56, 57,58,59,60,61,62,63,64, 65);
+create fulltext2 index gc65 on cap_tbl (body) include (c01,c02,c03,c04,c05,c06,c07,c08,c09,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19,c20,c21,c22,c23,c24,c25,c26,c27,c28,c29,c30,c31,c32,c33,c34,c35,c36,c37,c38,c39,c40,c41,c42,c43,c44,c45,c46,c47,c48,c49,c50,c51,c52,c53,c54,c55,c56,c57,c58,c59,c60,c61,c62,c63,c64,c65);
+invalid input: fulltext2 index supports at most 64 INCLUDE columns, got 65
+create fulltext2 index gc64 on cap_tbl (body) include (c01,c02,c03,c04,c05,c06,c07,c08,c09,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19,c20,c21,c22,c23,c24,c25,c26,c27,c28,c29,c30,c31,c32,c33,c34,c35,c36,c37,c38,c39,c40,c41,c42,c43,c44,c45,c46,c47,c48,c49,c50,c51,c52,c53,c54,c55,c56,c57,c58,c59,c60,c61,c62,c63,c64);
+select id, c01, c64 from cap_tbl where match(body) against('captest') and c64 = 64;
+➤ id[-5,64,0]  ¦  c01[4,32,0]  ¦  c64[4,32,0]  𝄀
+1  ¦  1  ¦  64
+drop table cap_tbl;
+create table deep_page (
+id bigint primary key,
+body text not null,
+category int not null,
+payload varchar(10) not null
+);
+insert into deep_page values
+(1, 'needle filler filler', 1, 'p1'),
+(2, 'needle needle filler', 1, 'p2'),
+(3, 'needle needle needle', 1, 'p3'),
+(4, 'other filler filler',  0, 'p4');
+create fulltext2 index dp_idx on deep_page (body) include (category);
+explain select id, payload from deep_page where match(body) against('needle') order by match(body) against('needle') desc limit 10 offset 2147483647;
+-- @regex("Candidate Limit", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+        Limit: 10, Offset: 2147483647  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (deep_page.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on fulltext2_bounds_guard.deep_page  𝄀
+                    Runtime Filter Probe: deep_page.id  𝄀
+              ->  Fulltext Index Scan on dp_idx  𝄀
+                    Fulltext Index: dp_idx
+explain select id, payload from deep_page where match(body) against('needle') order by match(body) against('needle') desc limit 2147483648;
+-- @regex("Candidate Limit", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+        Limit: 2147483648  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (deep_page.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on fulltext2_bounds_guard.deep_page  𝄀
+                    Runtime Filter Probe: deep_page.id  𝄀
+              ->  Fulltext Index Scan on dp_idx  𝄀
+                    Fulltext Index: dp_idx
+explain select id, match(body) against('needle' in natural language mode) as sc from deep_page where match(body) against('needle' in natural language mode) and category = 1 order by sc desc limit 10 offset 2147483647;
+-- @regex("Candidate Limit", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+        Limit: 10, Offset: 2147483647  𝄀
+        ->  Fulltext Index Scan on dp_idx  𝄀
+              Fulltext Index: dp_idx
+select id, payload from deep_page where match(body) against('needle') order by id limit 2147483648;
+➤ id[-5,64,0]  ¦  payload[12,10,0]  𝄀
+1  ¦  p1  𝄀
+2  ¦  p2  𝄀
+3  ¦  p3
+select id, payload from deep_page where match(body) against('needle') order by id limit 10 offset 2147483647;
+➤ id[-5,64,0]  ¦  payload[12,10,0]
+select id from deep_page where match(body) against('needle' in natural language mode) and category = 1 order by id limit 2147483648;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+prepare ft_deep_lim from 'select id from deep_page where match(body) against(''needle'') order by id limit ?';
+set @deep_lim = 2147483648;
+execute ft_deep_lim using @deep_lim;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+deallocate prepare ft_deep_lim;
+drop table deep_page;
+drop database fulltext2_bounds_guard;
