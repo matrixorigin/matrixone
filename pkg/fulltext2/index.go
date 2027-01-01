@@ -432,6 +432,41 @@ func (v *prefixDFVec) at(i int) uint32 {
 	return v.chunks[j>>prefixDFChunkShift][j&prefixDFChunkMask]
 }
 
+// resolveFrom replaces dense term IDs stored in [from, v.n) with their
+// accumulated global live DF values in-place. Returns false if any DF
+// overflows uint32.
+func (v *prefixDFVec) resolveFrom(from int, globalDFByID []int64) bool {
+	if from >= v.n {
+		return true
+	}
+	inlineEnd := min(v.n, prefixDFInlineCap)
+	for i := from; i < inlineEnd; i++ {
+		df := globalDFByID[v.inline[i]]
+		if df < 0 || uint64(df) > math.MaxUint32 {
+			return false
+		}
+		v.inline[i] = uint32(df)
+	}
+	if v.n <= prefixDFInlineCap {
+		return true
+	}
+	chunkStart := max(0, from-prefixDFInlineCap)
+	ci := chunkStart >> prefixDFChunkShift
+	off := chunkStart & prefixDFChunkMask
+	for ; ci < len(v.chunks); ci++ {
+		chunk := v.chunks[ci]
+		for j := off; j < len(chunk); j++ {
+			df := globalDFByID[chunk[j]]
+			if df < 0 || uint64(df) > math.MaxUint32 {
+				return false
+			}
+			chunk[j] = uint32(df)
+		}
+		off = 0
+	}
+	return true
+}
+
 // prefixDFEntry stores per-segment global live DF vectors for one query-owned prefix
 // string, built once by an S-way ordered merge across all segments' prefix streams.
 // Storing only uint32 counts aligned with each segment's dictionary order avoids
@@ -888,14 +923,18 @@ func (gs *globalStats) readyPrefixDFsForSegment(prefix string, seg *Segment) (*p
 
 // prefixDFsForSegment returns the precomputed global live DF slice aligned 1-to-1
 // with seg's dictionary-order scan for prefix starting at the returned startKey.
-// The first caller for prefix performs one S-way ordered merge across all
+// The first caller for prefix precomputes global live DFs across all
 // gs.idx.segments from [startKey, prefixSuccessor(prefix)) and caches only the
-// per-segment uint32 DF slices keyed by the query-owned prefix string. If a
-// subsequent segment encounters a long term or exceeds the merge threshold before
-// an existing entry's startKey, requesting startKey == prefix upgrades once to a
+// per-segment uint32 DF slices keyed by the query-owned prefix string. When
+// simultaneous loaded-segment FSTIterator key capacity fits within
+// maxPrefixMergeIterKeyBytes, it runs a zero-hash S-way ordered merge; larger
+// key×segment combinations switch to a sequential single-reused-FSTIterator scan
+// so peak heap stays O(1 iterator) independent of segment count. If a subsequent
+// segment encounters a long term or exceeds the merge threshold before an
+// existing entry's startKey, requesting startKey == prefix upgrades once to a
 // full-prefix entry without mutating any already-published entry. Returns
 // ok=false, err=nil when seg is outside gs.idx.segments or a DF exceeds uint32.
-func (gs *globalStats) prefixDFsForSegment(prefix, startKey string, seg *Segment, stop func() bool) (*prefixDFVec, string, bool, error) {
+func (gs *globalStats) prefixDFsForSegment(prefix, startKey string, hintKeyLen int, seg *Segment, stop func() bool) (*prefixDFVec, string, bool, error) {
 	if stop == nil {
 		stop = gs.stopFn()
 	}
@@ -935,7 +974,7 @@ func (gs *globalStats) prefixDFsForSegment(prefix, startKey string, seg *Segment
 		entry.mu.Unlock()
 		return nil, "", false, nil
 	}
-	segs, dfs, ok, err := gs.computePrefixDFs(prefix, entry.startKey, stop)
+	segs, dfs, ok, err := gs.computePrefixDFs(prefix, entry.startKey, hintKeyLen, stop)
 	if err != nil || !ok {
 		gs.dropUnfinishedPrefixDF(prefix, entry)
 		entry.mu.Unlock()
@@ -1097,30 +1136,81 @@ func (gs *globalStats) cursorLiveDF(c *prefixMergeCursor, stop func() bool, dirt
 	return gs.idx.liveTermDFUntil(c.si, c.tp, stop)
 }
 
-func (gs *globalStats) computePrefixDFs(prefix, startKey string, stop func() bool) ([]*Segment, []prefixDFVec, bool, error) {
+// maxPrefixMergeIterKeyBytes caps the total key-buffer capacity held across
+// simultaneously open loaded-segment vellum.FSTIterators during S-way prefix
+// DF merging. Each key byte in an FSTIterator allocates ~250 bytes of vellum
+// state/stack memory (~32 MiB per iterator for 128 KiB json_value leaves), so
+// opening S iterators simultaneously spikes O(S * keyLen) heap. Keeping
+// simultaneous loaded iterators under 16 KiB caps S-way iterator heap to ~4 MiB
+// while preserving zero-hash S-way merges for short and 128B broad scans; larger
+// key×segment combinations switch to computePrefixDFsSequentialInto, which
+// reuses a single FSTIterator one segment at a time.
+const maxPrefixMergeIterKeyBytes = 16 << 10
+
+func (c *prefixMergeCursor) release() {
+	if c.pooled != nil {
+		c.seg.dict.releasePrefixIter(c.pooled, c.maxKeyCap, c.iterErr)
+		c.pooled = nil
+	}
+	c.it = nil
+	c.key = nil
+}
+
+func detachLargestIter(cursors []prefixMergeCursor) *vellum.FSTIterator {
+	best := -1
+	for i := range cursors {
+		if cursors[i].it != nil && (best < 0 || cursors[i].maxKeyCap > cursors[best].maxKeyCap) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return nil
+	}
+	it := cursors[best].it
+	cursors[best].it = nil
+	cursors[best].pooled = nil
+	cursors[best].key = nil
+	return it
+}
+
+func (gs *globalStats) computePrefixDFs(prefix, startKey string, hintKeyLen int, stop func() bool) ([]*Segment, []prefixDFVec, bool, error) {
 	if stop != nil && stop() {
 		return nil, nil, false, errStreamStopped
 	}
 	segs := gs.idx.segments
 	nseg := len(segs)
 	dfs := make([]prefixDFVec, nseg)
+
+	loadedSegs := 0
+	for _, seg := range segs {
+		if seg.dict != nil {
+			loadedSegs++
+		}
+	}
+	if loadedSegs > 1 && hintKeyLen > maxPrefixMergeIterKeyBytes/loadedSegs {
+		return gs.computePrefixDFsSequentialInto(prefix, startKey, dfs, nil, stop)
+	}
+
 	cursors := make([]prefixMergeCursor, nseg)
 	usedCursors := 0
-	defer func() {
+	releaseCursors := func() {
 		for i := 0; i < usedCursors; i++ {
-			c := &cursors[i]
-			if c.pooled != nil {
-				c.seg.dict.releasePrefixIter(c.pooled, c.maxKeyCap, c.iterErr)
-			}
+			cursors[i].release()
 		}
-	}()
+		usedCursors = 0
+	}
+	defer releaseCursors()
 
 	h := make([]*prefixMergeCursor, 0, nseg)
+	loadedSeen := 0
+	openLoadedCursors := 0
+	openLoadedKeyBytes := 0
 	for si, seg := range segs {
 		if stop != nil && stop() {
 			return nil, nil, false, errStreamStopped
 		}
 		if seg.dict != nil {
+			loadedSeen++
 			p, ok, err := seg.dict.acquirePrefixFromIter(startKey, prefix)
 			if err != nil {
 				return nil, nil, false, err
@@ -1129,6 +1219,7 @@ func (gs *globalStats) computePrefixDFs(prefix, startKey string, stop func() boo
 				continue
 			}
 			term, off := p.it.Current()
+			keyCap := max(len(startKey), cap(term))
 			c := &cursors[usedCursors]
 			usedCursors++
 			*c = prefixMergeCursor{
@@ -1136,9 +1227,16 @@ func (gs *globalStats) computePrefixDFs(prefix, startKey string, stop func() boo
 				seg:       seg,
 				pooled:    p,
 				it:        p.it,
-				maxKeyCap: max(len(startKey), cap(term)),
+				maxKeyCap: keyCap,
 				key:       term,
 				off:       off,
+			}
+			openLoadedCursors++
+			openLoadedKeyBytes += keyCap
+			if (openLoadedCursors > 1 || loadedSeen < loadedSegs) && openLoadedKeyBytes > maxPrefixMergeIterKeyBytes {
+				reuseIter := detachLargestIter(cursors[:usedCursors])
+				releaseCursors()
+				return gs.computePrefixDFsSequentialInto(prefix, startKey, dfs, reuseIter, stop)
 			}
 			h = append(h, c)
 			continue
@@ -1180,13 +1278,32 @@ func (gs *globalStats) computePrefixDFs(prefix, startKey string, stop func() boo
 			}
 			globalDF += int64(df)
 			tiedSegs = append(tiedSegs, c.si)
+			prevCap := c.maxKeyCap
+			wasLoaded := c.it != nil
 			more, err := c.advance()
 			if err != nil {
 				return nil, nil, false, err
 			}
 			if more {
+				if wasLoaded && c.maxKeyCap > prevCap {
+					openLoadedKeyBytes += c.maxKeyCap - prevCap
+				}
 				siftDownPrefixCursors(h, 0, prefixLen)
+				if openLoadedCursors > 1 && openLoadedKeyBytes > maxPrefixMergeIterKeyBytes {
+					// Budget tripped mid-merge before appending tiedSegs for scratchKey:
+					// dfs[si] holds exact global DFs for [startKey, prefix+scratchKey).
+					// Hand off [prefix+scratchKey, prefixSucc) to sequential scan.
+					resumeKey := prefix + string(scratchKey)
+					reuseIter := detachLargestIter(cursors[:usedCursors])
+					releaseCursors()
+					return gs.computePrefixDFsSequentialInto(prefix, resumeKey, dfs, reuseIter, stop)
+				}
 			} else {
+				if wasLoaded {
+					openLoadedKeyBytes -= prevCap
+					openLoadedCursors--
+				}
+				c.release()
 				last := len(h) - 1
 				h[0] = h[last]
 				h[last] = nil
@@ -1223,8 +1340,137 @@ func (gs *globalStats) computePrefixDFs(prefix, startKey string, stop func() boo
 				return nil, nil, false, err
 			}
 			if !more {
+				c.release()
 				break
 			}
+		}
+	}
+	if stop != nil && stop() {
+		return nil, nil, false, errStreamStopped
+	}
+	return segs, dfs, true, nil
+}
+
+// computePrefixDFsSequentialInto computes global live DFs for [startKey, prefixSucc)
+// across all gs.idx.segments while holding at most ONE vellum.FSTIterator at a time,
+// reusing that single iterator's preallocated state stack across loaded segments via
+// Reset (and discarding it on return). Each segment's matching terms are appended to
+// dfs[si] as dense term IDs indexed by SHA-256 suffix digest, then resolved in-place
+// to uint32 global DFs once all segments finish.
+func (gs *globalStats) computePrefixDFsSequentialInto(
+	prefix, startKey string,
+	dfs []prefixDFVec,
+	reuseIter *vellum.FSTIterator,
+	stop func() bool,
+) ([]*Segment, []prefixDFVec, bool, error) {
+	if stop != nil && stop() {
+		return nil, nil, false, errStreamStopped
+	}
+	segs := gs.idx.segments
+	nseg := len(segs)
+	baseLen := make([]int, nseg)
+	for si := range dfs {
+		baseLen[si] = dfs[si].len()
+	}
+
+	prefixLen := len(prefix)
+	startBuf := []byte(startKey)
+	endBuf := prefixSuccessor(util.UnsafeStringToBytes(prefix))
+
+	var globalDFByID []int64
+	{
+		termIDByDigest := make(map[[32]byte]uint32)
+		var dirtyDocs [BlockSize]int64
+		it := reuseIter
+
+		recordTerm := func(si int, key []byte, df int) bool {
+			digest := sha256.Sum256(key[prefixLen:])
+			id, ok := termIDByDigest[digest]
+			if !ok {
+				if uint64(len(globalDFByID)) > math.MaxUint32 {
+					return false
+				}
+				id = uint32(len(globalDFByID))
+				termIDByDigest[digest] = id
+				globalDFByID = append(globalDFByID, int64(df))
+			} else {
+				globalDFByID[id] += int64(df)
+			}
+			dfs[si].append(id)
+			return true
+		}
+
+		for si, seg := range segs {
+			if stop != nil && stop() {
+				return nil, nil, false, errStreamStopped
+			}
+			if seg.dict != nil {
+				if it == nil {
+					it = new(vellum.FSTIterator)
+				}
+				err := it.Reset(seg.dict.fst, startBuf, endBuf, nil)
+				if err == vellum.ErrIteratorDone {
+					continue
+				}
+				if err != nil {
+					return nil, nil, false, err
+				}
+				for {
+					if stop != nil && stop() {
+						return nil, nil, false, errStreamStopped
+					}
+					term, off := it.Current()
+					var (
+						df int
+						ok bool
+					)
+					if gs.idx.liveOrd[si] == nil {
+						df, _ = seg.termDFAt(off)
+						ok = true
+					} else {
+						df, ok = gs.idx.liveLoadedDFAt(si, seg, off, stop, &dirtyDocs)
+					}
+					if !ok {
+						return nil, nil, false, errStreamStopped
+					}
+					if !recordTerm(si, term, df) {
+						return nil, nil, false, nil
+					}
+					err = it.Next()
+					if err == vellum.ErrIteratorDone {
+						break
+					}
+					if err != nil {
+						return nil, nil, false, err
+					}
+				}
+				continue
+			}
+			for _, term := range seg.prefixRangeFrom(startKey, prefix) {
+				if stop != nil && stop() {
+					return nil, nil, false, errStreamStopped
+				}
+				tp, ok := seg.terms[term]
+				if !ok {
+					continue
+				}
+				df, liveOK := gs.idx.liveTermDFUntil(si, tp, stop)
+				if !liveOK {
+					return nil, nil, false, errStreamStopped
+				}
+				if !recordTerm(si, util.UnsafeStringToBytes(term), df) {
+					return nil, nil, false, nil
+				}
+			}
+		}
+	}
+
+	for si := range dfs {
+		if stop != nil && stop() {
+			return nil, nil, false, errStreamStopped
+		}
+		if !dfs[si].resolveFrom(baseLen[si], globalDFByID) {
+			return nil, nil, false, nil
 		}
 	}
 	if stop != nil && stop() {

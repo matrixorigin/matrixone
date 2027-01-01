@@ -824,16 +824,18 @@ const maxScratchPoolDocs = 1 << 20
 // longPrefixDFMergeThreshold is the per-segment long-term (> maxTermBytes)
 // expansion count at which loaded/mixed scans switch from the bounded narrow
 // long-term DF cache (SHA-256 digest map for loaded segments, zero-copy map for
-// in-memory segments) to a full-prefix S-way ordered merge. Keeping narrow long
-// scans on the bounded cache avoids opening a second vellum FSTIterator over
-// 4-128 KiB keys (which allocates O(keyLen) nodes per segment), while switching
-// at longPrefixDFMergeThreshold (or when the bounded cache reaches
-// maxLongPrefixDFCacheEntries) eliminates any cardinality cliff and bounds
-// retention. Pure in-memory indexes keep short terms on O(1) map lookups and
-// switch to S-way merge only if longDFEntries reaches maxLongPrefixDFCacheEntries.
+// in-memory segments) to a full-prefix cross-segment precomputation. Keeping
+// narrow long scans (< 32 terms/seg) on the bounded cache avoids opening a
+// second vellum FSTIterator over 4-128 KiB keys, while switching at 32 (or when
+// the bounded cache reaches maxLongPrefixDFCacheEntries) leverages the single-
+// reused-iterator sequential scan in computePrefixDFsSequentialInto so broad
+// long-key prefixes are both faster than repeated O(S * keyLen) lookups and
+// O(1) in simultaneous FSTIterators. Pure in-memory indexes keep short terms on
+// O(1) map lookups and switch to merge only if longDFEntries reaches
+// maxLongPrefixDFCacheEntries.
 const (
 	prefixDFMergeThreshold     = 32
-	longPrefixDFMergeThreshold = 128
+	longPrefixDFMergeThreshold = 32
 )
 
 func shouldStartPrefixMerge(termLen, entryIdx, longSeen, shortThreshold, longThreshold int, gs *globalStats) bool {
@@ -946,7 +948,7 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 						if len(t) <= maxTermBytes {
 							startKey = string(t)
 						}
-						dfs, mergeStartKey, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(prefix, startKey, s, stop)
+						dfs, mergeStartKey, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(prefix, startKey, len(t), s, stop)
 						dfsResolved = true
 						if mergeErr != nil {
 							return false
@@ -959,7 +961,7 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 						}
 					}
 					if hasPrecomputed && mergeBase < 0 && shouldStartPrefixMerge(len(t), entryIdx, longSeen, shortThreshold, longThreshold, gs) {
-						dfs, mergeStartKey, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(prefix, prefix, s, stop)
+						dfs, mergeStartKey, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(prefix, prefix, len(t), s, stop)
 						if mergeErr != nil {
 							return false
 						}
@@ -977,7 +979,7 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 						// Another segment triggered a partial merge at a later startKey,
 						// while this segment has many terms strictly before it or the narrow
 						// long-term DF cache is full. Upgrade once to a full-prefix merge.
-						dfs, mergeStartKey, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(prefix, prefix, s, stop)
+						dfs, mergeStartKey, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(prefix, prefix, len(t), s, stop)
 						if mergeErr != nil {
 							return false
 						}
@@ -1113,7 +1115,7 @@ func (s *Segment) evalInMemPrefixInto(c clause, algo ScoreAlgo, avgDocLen float6
 							startKey = term
 						}
 						var err error
-						dfs, mergeStartKey, hasPrecomputed, err = gs.prefixDFsForSegment(prefix, startKey, s, stop)
+						dfs, mergeStartKey, hasPrecomputed, err = gs.prefixDFsForSegment(prefix, startKey, len(term), s, stop)
 						dfsResolved = true
 						if err != nil {
 							return err
@@ -1127,7 +1129,7 @@ func (s *Segment) evalInMemPrefixInto(c clause, algo ScoreAlgo, avgDocLen float6
 					}
 					if hasPrecomputed && mergeBase < 0 && shouldStartPrefixMerge(len(term), entryIdx, longSeen, shortThreshold, longThreshold, gs) {
 						var err error
-						dfs, mergeStartKey, hasPrecomputed, err = gs.prefixDFsForSegment(prefix, prefix, s, stop)
+						dfs, mergeStartKey, hasPrecomputed, err = gs.prefixDFsForSegment(prefix, prefix, len(term), s, stop)
 						if err != nil {
 							return err
 						}
@@ -1143,7 +1145,7 @@ func (s *Segment) evalInMemPrefixInto(c clause, algo ScoreAlgo, avgDocLen float6
 						mergeBase = entryIdx
 					} else if shouldStartPrefixMerge(len(term), entryIdx, longSeen, shortThreshold, longThreshold, gs) {
 						var err error
-						dfs, mergeStartKey, hasPrecomputed, err = gs.prefixDFsForSegment(prefix, prefix, s, stop)
+						dfs, mergeStartKey, hasPrecomputed, err = gs.prefixDFsForSegment(prefix, prefix, len(term), s, stop)
 						if err != nil {
 							return err
 						}

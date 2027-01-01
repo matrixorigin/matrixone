@@ -19,11 +19,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -1230,6 +1232,379 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		} {
 			require.Equal(t, uint32(idx+1), v.at(idx))
 		}
+
+		// resolveFrom must resolve partial tails across inline and chunk boundaries
+		// without mutating entries before from, and reject uint32 overflows.
+		for _, from := range []int{0, 5, prefixDFInlineCap, prefixDFInlineCap + 1, prefixDFInlineCap + prefixDFChunkSize, total} {
+			var rv prefixDFVec
+			globalDF := make([]int64, total)
+			for i := 0; i < total; i++ {
+				if i < from {
+					rv.append(uint32(900_000 + i))
+				} else {
+					rv.append(uint32(i))
+				}
+				globalDF[i] = int64(i*3 + 7)
+			}
+			require.True(t, rv.resolveFrom(from, globalDF))
+			for i := 0; i < total; i++ {
+				if i < from {
+					require.Equal(t, uint32(900_000+i), rv.at(i))
+				} else {
+					require.Equal(t, uint32(i*3+7), rv.at(i))
+				}
+			}
+		}
+		var ov prefixDFVec
+		ov.append(0)
+		require.False(t, ov.resolveFrom(0, []int64{math.MaxUint32 + 1}))
+		var ovChunk prefixDFVec
+		for i := 0; i <= prefixDFInlineCap; i++ {
+			ovChunk.append(0)
+		}
+		require.False(t, ovChunk.resolveFrom(prefixDFInlineCap, []int64{math.MaxUint32 + 1}))
+	})
+
+	t.Run("sequential_large_key_peak_memory_and_parity", func(t *testing.T) {
+		// Regression test for R5 F1: >=16 loaded segments with >=64 KiB keys and
+		// >128 expanded terms must precompute global DFs using at most ONE reused
+		// FSTIterator at a time instead of holding S simultaneous iterators.
+		const (
+			numLoadedSegs = 16
+			numTerms      = 132 // > 128 expanded terms
+			keyLen        = 64 << 10
+		)
+		basePrefix := "p" + strings.Repeat("k", keyLen-8) // + 7-digit suffix = 65536 bytes
+		sharedTerms := make([]string, numTerms)
+		for i := range sharedTerms {
+			sharedTerms[i] = fmt.Sprintf("%s%07d", basePrefix, i)
+		}
+		// Build 2 real serialized 64 KiB FST templates (even/odd parity-unique terms +
+		// 132 shared terms) and deserialize 16 independent loaded Segments with distinct
+		// PKs written into each segment's own docmap buffer, plus 1 in-memory segment
+		// and a tombstone on seg 0 so clean (termDFAt), dirty (liveLoadedDFAt), and
+		// in-memory paths are all exercised without 16x redundant FST build cost under -race.
+		blobs := make([][]byte, 2)
+		for ti := range blobs {
+			b := NewBuilder("seq-tpl-"+strconv.Itoa(ti), int32(types.T_int64))
+			for i, term := range sharedTerms {
+				if err := b.Add(term, 0, int64(i+1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			uniq := fmt.Sprintf("%su%06d", basePrefix, ti)
+			require.NoError(t, b.Add(uniq, 0, int64(900)))
+			rawSeg, err := b.Finish()
+			require.NoError(t, err)
+			blob, err := rawSeg.Serialize()
+			rawSeg.Free()
+			require.NoError(t, err)
+			blobs[ti] = blob
+		}
+		rewriteInt64PKs := func(seg *Segment, basePK int64) {
+			for ord := int64(0); ord < seg.N; ord++ {
+				off := int(seg.pkOffsets[ord])
+				l := int(binary.LittleEndian.Uint32(seg.pkRaw[off:]))
+				enc, err := encodePk(seg.PkType, basePK+ord+1)
+				require.NoError(t, err)
+				require.Equal(t, l, len(enc))
+				copy(seg.pkRaw[off+4:off+4+l], enc)
+			}
+		}
+
+		segs := make([]*Segment, 0, numLoadedSegs+1)
+		tombstones := make(map[any]int64)
+		for si := 0; si < numLoadedSegs; si++ {
+			loaded, err := Deserialize("seq-mem-"+strconv.Itoa(si), bytes.NewReader(blobs[si%len(blobs)]))
+			require.NoError(t, err)
+			rewriteInt64PKs(loaded, int64(si*1000))
+			loaded.Recency = int64(si + 1)
+			segs = append(segs, loaded)
+		}
+		// Mark seg 0's first doc dead so seg 0 is dirty while segs 1..15 remain clean.
+		tombstones[int64(1)] = int64(numLoadedSegs + 10)
+		// Add one in-memory segment sharing the first 5 long terms.
+		imB := NewBuilder("seq-inmem", int32(types.T_int64))
+		for i := 0; i < 5; i++ {
+			require.NoError(t, imB.Add(sharedTerms[i], 0, int64(90000+i)))
+		}
+		imSeg, err := imB.Finish()
+		require.NoError(t, err)
+		imSeg.Recency = int64(numLoadedSegs + 1)
+		segs = append(segs, imSeg)
+
+		memIdx := NewIndex(segs, tombstones)
+		defer memIdx.Free()
+		require.NotNil(t, memIdx.liveOrd[0])
+		require.Nil(t, memIdx.liveOrd[1])
+		q, err := buildBooleanQuery("p*", ParserJSONValue)
+		require.NoError(t, err)
+
+		// 1. Deterministic allocation check on computePrefixDFs directly:
+		// 16 simultaneous 64 KiB FSTIterators allocate >250 MiB; 1 reused iterator
+		// allocates ~16-24 MiB total across all 16 segments.
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		probeGS := memIdx.newGlobalStats()
+		gotSegs, gotDFs, ok, err := probeGS.computePrefixDFs("p", "p", keyLen, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Len(t, gotSegs, len(segs))
+		runtime.ReadMemStats(&after)
+		allocDeltaMiB := float64(after.TotalAlloc-before.TotalAlloc) / (1 << 20)
+		t.Logf("16x64KiB computePrefixDFs TotalAlloc delta: %.1f MiB", allocDeltaMiB)
+		require.Less(t, allocDeltaMiB, 96.0,
+			"16x64KiB computePrefixDFs must reuse 1 FSTIterator (~20 MiB), not open 16 simultaneously (>250 MiB); got %.1f MiB",
+			allocDeltaMiB)
+
+		// Verify exact DF values for every entry across all 16 loaded + 1 in-mem segments
+		// against exact closed-form live counts, plus sumLiveDF spot checks.
+		require.Len(t, gotDFs, len(segs))
+		for si := 0; si < numLoadedSegs; si++ {
+			require.Equal(t, numTerms+1, gotDFs[si].len())
+			for pos := 0; pos < numTerms; pos++ {
+				want := uint32(numLoadedSegs)
+				if pos >= 1 && pos < 5 {
+					want = uint32(numLoadedSegs + 1) // 16 loaded + 1 in-mem
+				}
+				// pos == 0: 15 live loaded (seg 0 pk=1 tombstoned) + 1 in-mem = 16.
+				// pos >= 5: 16 live loaded + 0 in-mem = 16.
+				require.Equal(t, want, gotDFs[si].at(pos), "seg=%d pos=%d", si, pos)
+			}
+			// parity-unique term sorts after sharedTerms ('u' > '0'..'9'): df = 8.
+			require.Equal(t, uint32(numLoadedSegs/2), gotDFs[si].at(numTerms), "seg=%d uniq", si)
+		}
+		require.Equal(t, 5, gotDFs[numLoadedSegs].len())
+		require.Equal(t, uint32(numLoadedSegs), gotDFs[numLoadedSegs].at(0))
+		for pos := 1; pos < 5; pos++ {
+			require.Equal(t, uint32(numLoadedSegs+1), gotDFs[numLoadedSegs].at(pos))
+		}
+		for _, tc := range []struct {
+			term string
+			want int
+		}{
+			{sharedTerms[0], numLoadedSegs},
+			{sharedTerms[1], numLoadedSegs + 1},
+			{sharedTerms[5], numLoadedSegs},
+			{fmt.Sprintf("%su%06d", basePrefix, 0), numLoadedSegs / 2},
+			{fmt.Sprintf("%su%06d", basePrefix, 1), numLoadedSegs / 2},
+		} {
+			gotOracle, ok := probeGS.sumLiveDF(tc.term, nil)
+			require.True(t, ok)
+			require.Equal(t, tc.want, gotOracle)
+		}
+
+		// 2. End-to-end SearchBoolean peak HeapAlloc check + serial/parallel bit-identical parity.
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		var peakHeap atomic.Uint64
+		peakHeap.Store(before.HeapAlloc)
+		stopSample := make(chan struct{})
+		doneSample := make(chan struct{})
+		go func() {
+			defer close(doneSample)
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			var ms runtime.MemStats
+			for {
+				select {
+				case <-stopSample:
+					return
+				case <-ticker.C:
+					runtime.ReadMemStats(&ms)
+					for {
+						cur := peakHeap.Load()
+						if ms.HeapAlloc <= cur || peakHeap.CompareAndSwap(cur, ms.HeapAlloc) {
+							break
+						}
+					}
+				}
+			}
+		}()
+		memIdx.threadsSearch = 1
+		serialHits, err := memIdx.SearchBoolean(q, BM25, 50, nil)
+		close(stopSample)
+		<-doneSample
+		require.NoError(t, err)
+		require.NotEmpty(t, serialHits)
+		peakDeltaMiB := float64(peakHeap.Load()-min(peakHeap.Load(), before.HeapAlloc)) / (1 << 20)
+		t.Logf("16x64KiB SearchBoolean peak HeapAlloc delta: %.1f MiB", peakDeltaMiB)
+		require.Less(t, peakDeltaMiB, 180.0,
+			"16x64KiB SearchBoolean peak HeapAlloc delta must stay bounded (O(1) iterators); got %.1f MiB",
+			peakDeltaMiB)
+
+		// Compare serial and parallel SearchBoolean against single-segment sumLiveDF oracle.
+		memIdx.threadsSearch = 4
+		parallelHits, err := memIdx.SearchBoolean(q, BM25, 50, nil)
+		require.NoError(t, err)
+		require.Equal(t, serialHits, parallelHits)
+
+		// Detaching gs.idx after seg0 triggers full-prefix sequential merge (via cap)
+		// proves segs 1..16 reuse precomputed prefixDFs with zero cross-segment rescans.
+		gs := memIdx.newGlobalStats()
+		gs.longDFEntries.Store(maxLongPrefixDFCacheEntries)
+		_, err = segs[0].SearchBoolean(q, BM25, 50, nil, gs)
+		require.NoError(t, err)
+		require.Contains(t, gs.prefixDFs, "p")
+		require.Equal(t, "p", gs.prefixDFs["p"].startKey)
+		savedIdx := gs.idx
+		gs.idx = nil
+		for _, seg := range segs[1:] {
+			_, err := seg.SearchBoolean(q, BM25, 50, nil, gs)
+			require.NoError(t, err)
+		}
+		gs.idx = savedIdx
+	})
+
+	t.Run("sequential_dynamic_fallback_open_and_mid_merge_parity", func(t *testing.T) {
+		longBody := strings.Repeat("L", 32<<10)
+		checkOracle := func(t *testing.T, testIdx *Index, prefix string, q BoolQuery) {
+			t.Helper()
+			refGS := testIdx.newGlobalStats()
+			wantByPk := make(map[int64]float32)
+			for si, seg := range testIdx.segments {
+				best := make(map[int64]float32)
+				var docs [BlockSize]int64
+				var tfs [BlockSize]uint8
+				require.NoError(t, seg.forEachPrefixSourceUntil(prefix, nil, func(term []byte, src termSource) {
+					df, ok := refGS.sumLiveDF(string(term), nil)
+					require.True(t, ok)
+					idf2 := idfSquared(refGS.n, df)
+					src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+						for i, ord := range d {
+							if !testIdx.isLive(si, ord) {
+								continue
+							}
+							sc := seg.scoreTerm(BM25, float64(f[i]), idf2, ord, refGS.avgdl(seg))
+							if cur, seen := best[ord]; !seen || sc > cur {
+								best[ord] = sc
+							}
+						}
+						return true
+					})
+				}))
+				for ord, sc := range best {
+					wantByPk[seg.pk(ord).(int64)] = sc
+				}
+			}
+			for _, threads := range []int{1, 4} {
+				testIdx.threadsSearch = threads
+				got, err := testIdx.SearchBoolean(q, BM25, len(wantByPk)+10, nil)
+				require.NoError(t, err)
+				require.Len(t, got, len(wantByPk))
+				for _, h := range got {
+					require.Equal(t, math.Float32bits(wantByPk[h.Pk.(int64)]), math.Float32bits(h.Score),
+						"pk=%v threads=%d", h.Pk, threads)
+				}
+			}
+		}
+
+		// Case A: Mid-cursor-open fallback — seg0 triggers partial merge on short "pa32"
+		// (hint=4), seg1..3 open directly onto 32 KiB keys >= "pa32", tripping budget during open.
+		t.Run("mid_open", func(t *testing.T) {
+			b0 := NewBuilder("mo-0", int32(types.T_int64))
+			for i := 0; i < prefixDFMergeThreshold+4; i++ {
+				require.NoError(t, b0.Add(fmt.Sprintf("pa%02d", i), 0, int64(100+i)))
+			}
+			segs := []*Segment{loadedSeg(t, b0)}
+			for si := 1; si <= 3; si++ {
+				bi := NewBuilder("mo-"+strconv.Itoa(si), int32(types.T_int64))
+				require.NoError(t, bi.Add("pb"+longBody+"shared", 0, int64(si*1000+1)))
+				require.NoError(t, bi.Add("pb"+longBody+strconv.Itoa(si), 0, int64(si*1000+2)))
+				segs = append(segs, loadedSeg(t, bi))
+			}
+			moIdx := NewIndex(segs, nil)
+			defer moIdx.Free()
+			q, err := buildBooleanQuery("p*", ParserJSONValue)
+			require.NoError(t, err)
+			checkOracle(t, moIdx, "p", q)
+		})
+
+		// Case B: Mid-merge tie-group fallback — all segments share short keys "pa00".."pa36",
+		// followed by shared and unique 32 KiB keys "pz...". Partial merge opens all 4 loaded
+		// cursors cleanly at "pa32", merges "pa32".."pa35", then trips budget inside "pa36"'s
+		// tie group on the first cursor advancing to "pz...", handing ["pa36", "q") to sequential.
+		t.Run("mid_merge_tie_group", func(t *testing.T) {
+			segs := make([]*Segment, 0, 5)
+			for si := 0; si < 4; si++ {
+				bi := NewBuilder("mm-"+strconv.Itoa(si), int32(types.T_int64))
+				for i := 0; i < prefixDFMergeThreshold+5; i++ {
+					require.NoError(t, bi.Add(fmt.Sprintf("pa%02d", i), 0, int64(si*1000+i+1)))
+				}
+				require.NoError(t, bi.Add("pz"+longBody+"shared", 0, int64(si*1000+500)))
+				require.NoError(t, bi.Add("pz"+longBody+strconv.Itoa(si), 0, int64(si*1000+501)))
+				s := loadedSeg(t, bi)
+				s.Recency = int64(si + 1)
+				segs = append(segs, s)
+			}
+			// Mixed in-memory segment sharing both short and long terms.
+			imB := NewBuilder("mm-inmem", int32(types.T_int64))
+			require.NoError(t, imB.Add("pa36", 0, int64(9001)))
+			require.NoError(t, imB.Add("pz"+longBody+"shared", 0, int64(9002)))
+			imSeg, err := imB.Finish()
+			require.NoError(t, err)
+			imSeg.Recency = 5
+			segs = append(segs, imSeg)
+
+			mmIdx := NewIndex(segs, map[any]int64{int64(500): 10, int64(37): 10})
+			defer mmIdx.Free()
+			q, err := buildBooleanQuery("p*", ParserJSONValue)
+			require.NoError(t, err)
+			checkOracle(t, mmIdx, "p", q)
+
+			// Direct empty-prefix ("") and 0xFF-prefix checks on sequential path.
+			gs := mmIdx.newGlobalStats()
+			_, dfsEmpty, ok, err := gs.computePrefixDFs("", "", len(longBody), nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			for si, seg := range segs {
+				pos := 0
+				require.NoError(t, seg.forEachPrefixSourceUntil("", nil, func(term []byte, _ termSource) {
+					want, liveOK := gs.sumLiveDF(string(term), nil)
+					require.True(t, liveOK)
+					require.Equal(t, uint32(want), dfsEmpty[si].at(pos))
+					pos++
+				}))
+				require.Equal(t, pos, dfsEmpty[si].len())
+			}
+
+			// Cancellation mid-sequential scan must return errStreamStopped and keep prefixDFs clean.
+			cancelGS := mmIdx.newGlobalStats()
+			var calls atomic.Int32
+			cancelGS.stop = func() bool { return calls.Add(1) >= 6 }
+			_, _, _, err = cancelGS.prefixDFsForSegment("p", "p", len(longBody), segs[0], cancelGS.stop)
+			require.ErrorIs(t, err, errStreamStopped)
+			require.Empty(t, cancelGS.prefixDFs)
+		})
+
+		// Case C: All-0xFF prefix (prefixSuccessor == nil) on sequential path.
+		t.Run("all_0xff_prefix_sequential", func(t *testing.T) {
+			ffPrefix := "\xff\xff"
+			segs := make([]*Segment, 0, 3)
+			for si := 0; si < 3; si++ {
+				bi := NewBuilder("ff-"+strconv.Itoa(si), int32(types.T_int64))
+				require.NoError(t, bi.Add(ffPrefix+longBody+"a", 0, int64(si*10+1)))
+				require.NoError(t, bi.Add(ffPrefix+longBody+strconv.Itoa(si), 0, int64(si*10+2)))
+				segs = append(segs, loadedSeg(t, bi))
+			}
+			ffIdx := NewIndex(segs, nil)
+			defer ffIdx.Free()
+			gs := ffIdx.newGlobalStats()
+			_, dfsFF, ok, err := gs.computePrefixDFs(ffPrefix, ffPrefix, len(longBody), nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			for si, seg := range segs {
+				pos := 0
+				require.NoError(t, seg.forEachPrefixSourceUntil(ffPrefix, nil, func(term []byte, _ termSource) {
+					want, liveOK := gs.sumLiveDF(string(term), nil)
+					require.True(t, liveOK)
+					require.Equal(t, uint32(want), dfsFF[si].at(pos))
+					pos++
+				}))
+				require.Equal(t, pos, dfsFF[si].len())
+			}
+		})
 	})
 
 	t.Run("single_segment_live_skips_prefix_cache", func(t *testing.T) {
@@ -1915,4 +2290,28 @@ func BenchmarkBroadPrefixMultiSegment(b *testing.B) {
 			b.StopTimer()
 		})
 	}
+
+	b.Run("broad_long_16seg_64k_129", func(b *testing.B) {
+		const (
+			numSegs  = 16
+			numTerms = 129
+			keyLen   = 64 << 10
+		)
+		basePrefix := "p" + strings.Repeat("k", keyLen-8)
+		terms := make([]string, numTerms)
+		for i := range terms {
+			terms[i] = fmt.Sprintf("%s%07d", basePrefix, i)
+		}
+		idx := buildLoaded(b, numSegs, numTerms, terms)
+		defer idx.Free()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			hits, err := idx.SearchBoolean(longQuery, BM25, 10, nil)
+			if err != nil || len(hits) != 10 {
+				b.Fatalf("unexpected result: len=%d err=%v", len(hits), err)
+			}
+		}
+		b.StopTimer()
+	})
 }
