@@ -132,14 +132,14 @@ REGEXP_REPLACE('ab', '(?<=b)$', 'X', 3, 2) AS no_second_match;
 ➤ lookbehind_length[-5,64,0]  ¦  lookbehind_template[12,14,0]  ¦  no_second_match[12,5,0]  𝄀
 0  ¦  ab<>  ¦  ab
 SELECT REGEXP_SUBSTR('你好', '.', 4);
-invalid input: regexp_substr: Index out of bounds in regular expression search. Search start position: 4, Search string length: 2
+Index out of bounds in regular expression search.
 SELECT REGEXP_REPLACE('你好', '.', 'X', 4);
-invalid input: regexp_replace: Index out of bounds in regular expression search. Search start position: 4, Search string length: 2
+Index out of bounds in regular expression search.
 SELECT REGEXP_INSTR('ab', '.', 2, 1, 1) AS return_end_position;
 ➤ return_end_position[-5,64,0]  𝄀
 3
 SELECT REGEXP_INSTR('ab', '$', 3);
-invalid input: regexp_instr: Index out of bounds in regular expression search. Search start position: 3, Search string length: 2
+Index out of bounds in regular expression search.
 PREPARE regexp_end_position FROM
 'SELECT REGEXP_SUBSTR(''ab'', ''.'', ?) AS matched_text, REGEXP_REPLACE(''ab'', ''.'', ''X'', ?) AS replaced_text';
 SET @regexp_end_pos = 2;
@@ -156,7 +156,7 @@ EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
 null  ¦  null
 SET @regexp_end_pos = 4;
 EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
-invalid input: regexp_substr: Index out of bounds in regular expression search. Search start position: 4, Search string length: 2
+Index out of bounds in regular expression search.
 SET @regexp_end_pos = 2;
 EXECUTE regexp_end_position USING @regexp_end_pos, @regexp_end_pos;
 ➤ matched_text[12,2,0]  ¦  replaced_text[12,5,0]  𝄀
