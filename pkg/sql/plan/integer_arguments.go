@@ -18,10 +18,13 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // bindIntegerArgumentAst binds selecting expressions in their consumer's
@@ -214,6 +217,40 @@ func isIntegerArgumentCast(expr *Expr) bool {
 	}
 	_, overload := function.DecodeOverloadID(fn.Func.Obj)
 	return function.IsIntegerArgumentCastOverload(overload)
+}
+
+// integerArgumentConversionOverflow is only called after a constant argument
+// overflows. The binder puts the implicit cast inside each result arm. Follow
+// just the selected arm and keep the original error if its source also fails.
+func integerArgumentConversionOverflow(proc *process.Process, arg *Expr) bool {
+	for isIntegerSelector(arg) {
+		args := arg.GetF().Args
+		arg = args[len(args)-1]
+		for i := 0; i+1 < len(args); i += 2 {
+			cond, free, _, err := rule.EvaluateConstantExpression(proc, args[i], batch.EmptyForConstFoldBatch)
+			if err != nil {
+				return false
+			}
+			match, err := function.IffConditionTruthyAt(cond, 0, false, function.CompatibilityModeFromProcess(proc))
+			free()
+			if err != nil {
+				return false
+			}
+			if match {
+				arg = args[i+1]
+				break
+			}
+		}
+	}
+	if !isIntegerArgumentCast(arg) {
+		return false
+	}
+	_, free, _, err := rule.EvaluateConstantExpression(proc, arg.GetF().Args[0], batch.EmptyForConstFoldBatch)
+	if err != nil {
+		return false
+	}
+	free()
+	return true
 }
 
 // The parameter's actual source domain belongs to EXECUTE, not to the integer
@@ -446,9 +483,6 @@ func bindIntegerFunctionArguments(ctx context.Context, name string, args []*Expr
 		if !ok && !dependent {
 			continue
 		}
-		if raw, direct := storedMySQLSpecialTypeExpr(arg); direct {
-			arg = raw
-		}
 		var bound *Expr
 		var err error
 		if dependent {
@@ -486,6 +520,9 @@ func bindIntegerFunctionArguments(ctx context.Context, name string, args []*Expr
 // arrays rather than an integer domain.
 func appendSourceDependentIntegerArgument(ctx context.Context, source *Expr, name string, position int) (*Expr, error) {
 	if raw, ok := storedMySQLSpecialTypeExpr(source); ok {
+		if function.IntegerArgumentUsesDisplayLabels(name, position) {
+			return source, nil
+		}
 		source = raw
 	}
 	bitSources := function.IntegerArgumentUsesBitSources(name, position)

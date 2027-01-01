@@ -822,7 +822,7 @@ func (s *TableChangeStream) cleanup(ctx context.Context) {
 	// that this stream has already retired.
 	removeStart := time.Now()
 	if err := s.watermarkUpdater.RemoveCachedWM(
-		ctx, s.watermarkKey, cleanupMode); err != nil {
+		s.withWatermarkOwnerFence(ctx), s.watermarkKey, cleanupMode); err != nil {
 		logutil.Error(
 			"cdc.table_stream.remove_cached_watermark_failed",
 			zap.String("table", s.tableInfo.String()),

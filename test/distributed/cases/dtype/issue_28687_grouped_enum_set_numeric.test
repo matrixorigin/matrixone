@@ -28,6 +28,12 @@ select id, e + 0, s + 0 from grouped_values order by id;
 select e, e + 0, count(*) from grouped_values group by e order by e + 0;
 select s, s + 0, count(*) from grouped_values group by s order by s + 0;
 
+-- #35799: numeric casts read the stored group key while the projection keeps its label.
+select e, cast(e as unsigned) as idx, cast(e as decimal(5,0)) as dec_idx, count(*) as n
+from grouped_values group by e order by idx desc;
+select s, cast(s as signed) as bits, cast(s as double) as dbl_bits
+from grouped_values group by s having cast(s as unsigned) >= 3 order by bits;
+
 select e, e in (1, 2), e not in (1, 2)
 from grouped_values group by e order by e + 0;
 

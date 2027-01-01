@@ -2934,3 +2934,33 @@ func TestAstFindDefaultFuncLikeEscape(t *testing.T) {
 	require.True(t, astFindDefaultFunc(exprList, "a"))
 	require.False(t, astFindDefaultFunc(exprList, "b"))
 }
+
+func TestAlterTinyIntDisplayWidthWithForeignKey(t *testing.T) {
+	for _, change := range [][2]string{{"tinyint", "tinyint(1)"}, {"tinyint(1)", "tinyint"}} {
+		for _, col := range []string{"id", "pid"} {
+			mock := newTestOptimizer(t)
+			table, err := buildTestCreateTableStmt(mock, "create table tiny_fk(id "+change[0]+" primary key, pid "+change[0]+")")
+			require.NoError(t, err)
+			table.Cols[0].ColId, table.Cols[1].ColId = 1, 2
+			table.Fkeys = []*plan.ForeignKeyDef{{Name: "fk", Cols: []uint64{2}, ForeignCols: []uint64{1}}}
+			table.RefChildTbls = []uint64{0}
+			mock.ctxt.tables["tiny_fk"] = table
+			mock.ctxt.objects["tiny_fk"] = &ObjectRef{SchemaName: "tpch", ObjName: "tiny_fk"}
+			sql := "alter table tiny_fk modify " + col + " " + change[1]
+			if col == "id" {
+				sql += " not null"
+			}
+			for _, algorithm := range []string{"inplace", "copy"} {
+				stmt := sql + ", algorithm=" + algorithm
+				p, err := buildSingleStmt(mock, t, stmt)
+				require.NoError(t, err, stmt)
+				if algorithm == "copy" {
+					target := FindColumn(p.GetDdl().GetAlterTable().CopyTableDef.Cols, col)
+					require.NotEqual(t, FindColumn(table.Cols, col).Typ.Width, target.Typ.Width, stmt)
+				}
+			}
+			_, err = buildSingleStmt(mock, t, "alter table tiny_fk modify pid tinyint unsigned, algorithm=copy")
+			require.ErrorContains(t, err, "foreign key")
+		}
+	}
+}

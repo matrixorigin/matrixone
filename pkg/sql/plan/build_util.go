@@ -254,6 +254,11 @@ func getDeclaredColumnTypeFromAst(
 		}
 		return plan.Type{}, err
 	}
+	// JDBC uses the declared width of signed TINYINT(1) to select its
+	// boolean mapping. Keep the physical integer type and its full range.
+	if typ.Id == int32(types.T_int8) && astType != nil && astType.InternalType.DisplayWith == 1 {
+		typ.Width = 1
+	}
 	// Reconstructed DDL already has a target schema. When its domain matches,
 	// reuse that column's identity rather than re-inheriting a table default.
 	var replayedEnum *ColDef

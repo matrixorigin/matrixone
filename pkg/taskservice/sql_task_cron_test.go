@@ -216,13 +216,22 @@ func TestLoadSQLTasksAddsReplacesAndRemoves(t *testing.T) {
 	require.Equal(t, sqlTask.CronExpr, ts.sqlCrons.jobs[sqlTask.TaskID].taskSnapshot().CronExpr)
 
 	updated := sqlTask
-	updated.CronExpr = "0 */2 * * * *"
+	updated.CronExpr = "0 0 0 1 7 *"
+	updated.Timezone = "Asia/Shanghai"
 	_, err := store.AlterSQLTask(context.Background(), sqlTask, updated, SQLTaskSetSchedule)
 	require.NoError(t, err)
+	// The old timer fires after ALTER but before discovery sees the new spec.
+	job := ts.sqlCrons.jobs[sqlTask.TaskID]
+	job.Run()
 	sqlTask = mustGetTestSQLTask(t, store, 1, WithTaskIDCond(EQ, sqlTask.TaskID))[0]
+	mustGetTestAsyncTask(t, store, 1)
+	require.Equal(t, sqlTask.TriggerCount, job.taskSnapshot().TriggerCount)
+	require.Equal(t, sqlTask.NextFireTime, job.taskSnapshot().NextFireTime)
 	ts.loadSQLTasks(context.Background())
 	require.Len(t, ts.sqlCrons.jobs, 1)
-	require.Equal(t, "0 */2 * * * *", ts.sqlCrons.jobs[sqlTask.TaskID].taskSnapshot().CronExpr)
+	refreshed := ts.sqlCrons.jobs[sqlTask.TaskID]
+	next := refreshed.cron.Entry(refreshed.entry).Schedule.Next(time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC))
+	require.Equal(t, time.Date(2026, 6, 30, 16, 0, 0, 0, time.UTC), next)
 
 	_, err = store.AlterSQLTask(context.Background(), sqlTask, sqlTask, SQLTaskSuspend)
 	require.NoError(t, err)

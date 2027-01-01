@@ -284,7 +284,7 @@ func isSupportedDDLTargetJSONCast(source types.T) bool {
 // the foreign keys of the table itself and being dependent on foreign keys of other tables
 func checkColumnForeignkeyConstraint(ctx CompilerContext, tbInfo *TableDef, originalCol, newCol *ColDef) error {
 	keyValuesMayChange := alterCopyForeignKeyColumnMayChangeValues(originalCol.Typ, newCol.Typ)
-	if !keyValuesMayChange && newCol.Typ.Width == originalCol.Typ.Width &&
+	if !keyValuesMayChange && alterStorageWidth(&newCol.Typ) == alterStorageWidth(&originalCol.Typ) &&
 		newCol.Typ.SameCollation(originalCol.Typ) &&
 		newCol.Typ.AutoIncr == originalCol.Typ.AutoIncr {
 		return nil
@@ -321,8 +321,8 @@ func checkColumnForeignkeyConstraint(ctx CompilerContext, tbInfo *TableDef, orig
 					return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), originalCol.Name, fkInfo.Name)
 				}
 
-				if newCol.Typ.GetWidth() < referCol.Typ.GetWidth() ||
-					newCol.Typ.GetWidth() < originalCol.Typ.GetWidth() {
+				if alterStorageWidth(&newCol.Typ) < alterStorageWidth(&referCol.Typ) ||
+					alterStorageWidth(&newCol.Typ) < alterStorageWidth(&originalCol.Typ) {
 					return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), originalCol.Name, fkInfo.Name)
 				}
 			}

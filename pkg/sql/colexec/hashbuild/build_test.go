@@ -22,6 +22,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
@@ -162,13 +163,22 @@ func TestHashBuildRepeatedResetFinalizesRuntimeFilterOnce(t *testing.T) {
 
 func TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget(t *testing.T) {
 	tc := newTestCase(t, []types.Type{types.T_int32.ToType()}, []*plan.Expr{newExpr(0, types.T_int32.ToType())})
+	tc.arg.NeedBatches = true
+	tc.arg.SpillThreshold = 1
 	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 110, UseMembershipFilter: true, Expr: tc.arg.Conditions[0]}
 	budget := installTestProcessExecutionResourceBudget(t, tc.arg, tc.proc)
 	account := tc.arg.ctr.hashmapBuilder.mapAllocationAccount
 	require.NotNil(t, account)
+	var buildErr error
+	defer func() { tc.arg.Free(tc.proc, true, buildErr) }()
 	tc.arg.SetChildren([]vm.Operator{tc.marg})
 	require.NoError(t, tc.marg.Prepare(tc.proc))
 	require.NoError(t, tc.arg.Prepare(tc.proc))
+
+	// Cross the soft spill threshold while the first batch still fits. The
+	// single-consumer broadcast must stay resident until hard admission fails.
+	first := newBatch(tc.types, tc.proc, 64)
+	tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(first, nil, tc.proc.Mp())
 
 	// testutil's process limit is 1 MiB. The build input itself belongs to the
 	// upstream operator; adopting a copy larger than that must fail before the
@@ -177,18 +187,30 @@ func TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget(t *testing.T) {
 	tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(bat, nil, tc.proc.Mp())
 	tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(nil, nil, tc.proc.Mp())
 
-	_, buildErr := vm.Exec(tc.arg, tc.proc)
+	// Merge owns both direct inputs. Drain the receiver even on a fatal assertion.
+	defer func() {
+		tc.arg.Reset(tc.proc, true, buildErr)
+		tc.marg.Reset(tc.proc, true, buildErr)
+		assert.Zero(t, account.Snapshot().Used)
+		assert.Zero(t, budget.Used())
+		assert.Zero(t, budget.SpillDiskUsed())
+		assert.Zero(t, budget.SpillFDUsed())
+	}()
+
+	_, buildErr = vm.Exec(tc.arg, tc.proc)
+	require.Zero(t, tc.arg.OpAnalyzer.GetOpStats().ExtraStats["HashBuildSpillStarts"])
+	require.Nil(t, tc.arg.ctr.spillBundle)
 	require.Error(t, buildErr)
 	require.True(t, moerr.IsMoErrCode(buildErr, moerr.ErrOOM))
 	require.Contains(t, buildErr.Error(), "hash build memory budget exceeded")
 	require.Contains(t, buildErr.Error(), "requested=")
 	require.Contains(t, buildErr.Error(), "processLimitationSize")
 	require.NotErrorIs(t, buildErr, process.ErrExecutionResourceAdmission)
-	require.Zero(t, tc.arg.OpAnalyzer.GetOpStats().ExtraStats["HashBuildSpillStarts"])
-	require.Nil(t, tc.arg.ctr.spillBundle)
 
+	ctx, cancel := context.WithTimeoutCause(tc.proc.Ctx, 5*time.Second, context.DeadlineExceeded)
+	defer cancel()
 	terminal, receiveErr := message.ReceiveJoinMapResult(
-		tc.arg.JoinMapTag, false, 0, tc.proc.GetMessageBoard(), tc.proc.Ctx)
+		tc.arg.JoinMapTag, false, 0, tc.proc.GetMessageBoard(), ctx)
 	require.NoError(t, receiveErr)
 	require.True(t, terminal.IsBuildError())
 	require.Equal(t, buildErr.Error(), terminal.BuildError().AsMoErr().Error())
@@ -201,15 +223,6 @@ func TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget(t *testing.T) {
 	require.NotNil(t, filter.BuildError)
 	require.Equal(t, moerr.ErrOOM, filter.BuildError.ErrorCode())
 	require.EqualError(t, filter.BuildError.AsError(), buildErr.Error())
-	tc.arg.Reset(tc.proc, true, buildErr)
-	require.Zero(t, account.Snapshot().Used)
-	require.Zero(t, budget.Used())
-	require.Zero(t, budget.SpillDiskUsed())
-	require.Zero(t, budget.SpillFDUsed())
-
-	bat.Clean(tc.proc.Mp())
-	tc.marg.Reset(tc.proc, true, buildErr)
-	tc.arg.Free(tc.proc, true, buildErr)
 }
 
 func TestHashBuildPrepareConvertsTerminalBudgetAdmission(t *testing.T) {
