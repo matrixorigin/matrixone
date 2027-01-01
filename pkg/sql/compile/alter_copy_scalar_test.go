@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -379,4 +380,134 @@ func TestAlterCopyRefreshColumns(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScopedAlterCopyHistoryRouting(t *testing.T) {
+	makeAddPKPlan := func() *plan.AlterTable {
+		id := &plan.ColDef{Name: "id", ColId: 1, Typ: plan.Type{Id: int32(types.T_int32)}}
+		v := &plan.ColDef{Name: "v", ColId: 2, Typ: plan.Type{Id: int32(types.T_int32)}}
+		pkID := plan2.DeepCopyColDef(id)
+		pkID.Primary = true
+		return &plan.AlterTable{
+			AlgorithmType: plan.AlterTable_COPY,
+			Database:      "db",
+			TableDef: &plan.TableDef{
+				Name:           "t",
+				TableType:      catalog.SystemOrdinaryRel,
+				DefaultCharset: uint32(types.CharsetUTF8),
+				Cols:           []*plan.ColDef{id, v},
+			},
+			CopyTableDef: &plan.TableDef{
+				Name:           "t_copy",
+				TableType:      catalog.SystemOrdinaryRel,
+				DefaultCharset: uint32(types.CharsetUTF8),
+				Cols:           []*plan.ColDef{pkID, plan2.DeepCopyColDef(v)},
+				Pkey:           &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+			},
+		}
+	}
+	makeDropPKPlan := func() *plan.AlterTable {
+		q := makeAddPKPlan()
+		q.TableDef, q.CopyTableDef = q.CopyTableDef, q.TableDef
+		q.TableDef.Name, q.CopyTableDef.Name = "t", "t_copy"
+		return q
+	}
+	makeDropColPlan := func() *plan.AlterTable {
+		q := scalarAlterCopyTestPlan()
+		q.TableDef, q.CopyTableDef = q.CopyTableDef, q.TableDef
+		q.TableDef.Name, q.CopyTableDef.Name = "t", "t_copy"
+		q.Actions = []*plan.AlterTable_Action{{Action: &plan.AlterTable_Action_Drop{Drop: &plan.AlterTableDrop{Name: "d"}}}}
+		return q
+	}
+	makeModifyColPlan := func() *plan.AlterTable {
+		id := &plan.ColDef{Name: "id", ColId: 1, Typ: plan.Type{Id: int32(types.T_int32)}}
+		v := &plan.ColDef{Name: "v", ColId: 2, Typ: plan.Type{Id: int32(types.T_int32)}}
+		vBig := &plan.ColDef{Name: "v", ColId: 2, Typ: plan.Type{Id: int32(types.T_int64)}}
+		return &plan.AlterTable{
+			AlgorithmType: plan.AlterTable_COPY,
+			Database:      "db",
+			TableDef: &plan.TableDef{
+				Name:           "t",
+				TableType:      catalog.SystemOrdinaryRel,
+				DefaultCharset: uint32(types.CharsetUTF8),
+				Cols:           []*plan.ColDef{id, v},
+			},
+			CopyTableDef: &plan.TableDef{
+				Name:           "t_copy",
+				TableType:      catalog.SystemOrdinaryRel,
+				DefaultCharset: uint32(types.CharsetUTF8),
+				Cols:           []*plan.ColDef{plan2.DeepCopyColDef(id), vBig},
+			},
+		}
+	}
+	makeIndexedAddColPlan := func() *plan.AlterTable {
+		q := scalarAlterCopyTestPlan()
+		idx := &plan.IndexDef{IndexName: "idx_id", TableExist: true}
+		q.TableDef.Indexes = []*plan.IndexDef{idx}
+		q.CopyTableDef.Indexes = []*plan.IndexDef{plan2.DeepCopyIndexDef(idx)}
+		return q
+	}
+
+	for _, tc := range []struct {
+		name             string
+		plan             func() *plan.AlterTable
+		participates     bool
+		onlyAlterHistory bool
+		want             bool
+	}{
+		{name: "fresh_add_pk", plan: makeAddPKPlan, participates: false, onlyAlterHistory: false, want: true},
+		{name: "fresh_drop_pk", plan: makeDropPKPlan, participates: false, onlyAlterHistory: false, want: true},
+		{name: "fresh_drop_col", plan: makeDropColPlan, participates: false, onlyAlterHistory: false, want: true},
+		{name: "fresh_modify_col", plan: makeModifyColPlan, participates: false, onlyAlterHistory: false, want: true},
+		{name: "fresh_add_col_stays_scalar", plan: scalarAlterCopyTestPlan, participates: false, onlyAlterHistory: false, want: false},
+		{name: "fresh_indexed_add_col_stays_scalar_family", plan: makeIndexedAddColPlan, participates: false, onlyAlterHistory: false, want: false},
+		{name: "plain_alter_history_add_col", plan: scalarAlterCopyTestPlan, participates: true, onlyAlterHistory: true, want: true},
+		{name: "plain_alter_history_add_pk", plan: makeAddPKPlan, participates: true, onlyAlterHistory: true, want: true},
+		{name: "logical_branch_add_pk_stays_broad", plan: makeAddPKPlan, participates: true, onlyAlterHistory: false, want: false},
+		{name: "logical_branch_drop_pk_stays_broad", plan: makeDropPKPlan, participates: true, onlyAlterHistory: false, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := tc.plan()
+			require.Equal(t, tc.want, scopedAlterCopyHistoryEligible(q, q.TableDef, tc.participates, tc.onlyAlterHistory))
+		})
+	}
+}
+
+type retireReplicaSpyExecutor struct {
+	executor.SQLExecutor
+	sql  string
+	opts executor.StatementOption
+}
+
+func (e *retireReplicaSpyExecutor) Exec(_ context.Context, sql string, opts executor.Options) (executor.Result, error) {
+	e.sql = sql
+	e.opts = opts.StatementOption()
+	return executor.Result{}, nil
+}
+
+func TestRetireAlterCopyReplicaPreservesReplacementIdentity(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	spy := &retireReplicaSpyExecutor{}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spy)
+	op := mock_frontend.NewMockTxnOperator(ctrl)
+	op.EXPECT().GetWorkspace().Return(creationViewWorkspace{created: map[uint64]bool{2: true}})
+	c.proc.Base.TxnOperator = op
+	db := mock_frontend.NewMockDatabase(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	identity := defines.TableIdentity{LogicalID: 100, OwnerRoleID: 7}
+	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(2)).AnyTimes()
+	rel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: 2, LogicalId: 100}).AnyTimes()
+	rel.EXPECT().GetExtraInfo().Return(nil).AnyTimes()
+	rel.EXPECT().GetTableIdentity().Return(identity)
+	db.EXPECT().Relation(gomock.Any(), "replica", nil).Return(rel, nil)
+
+	err := c.retireAlterCopyReplica(db, "test", "replica", rel, 1, newAlterAutoIncrementResetCleanup(c))
+	require.NoError(t, err)
+	require.Equal(t, "drop table `test`.`replica`", spy.sql)
+	require.Equal(t, identity, spy.opts.ReplacementTable(),
+		"retiring a stale private replica must preserve ReplacementTable so dropTable does not deactivate active table PITR")
+	require.True(t, spy.opts.DisableLock())
+	require.True(t, spy.opts.IgnoreForeignKey())
+	require.True(t, spy.opts.IgnorePublish())
+	require.True(t, spy.opts.SkipDataBranchReclaim())
 }

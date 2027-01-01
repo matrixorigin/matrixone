@@ -112,6 +112,7 @@ func NewPipelineClient(
 		// on earlier backends for this CN. Retry the first timeout promptly.
 		morpc.WithBackendInitialDialTimeout(cfg.ConnectAttemptTimeout),
 		morpc.WithBackendLogger(logger),
+		morpc.WithBackendSecurity(cfg.Security),
 	)
 
 	clientOptions := make([]morpc.ClientOption, 0, 2)

@@ -200,14 +200,26 @@ func (c *Compile) scalarAlterCopyEligible(q *plan.AlterTable, rel engine.Relatio
 	return !protected && err == nil, err
 }
 
-// The scoped COPY protocol preserves snapshot owners for explicit transactions
-// and for independent autocommit tables with physical ALTER history. Check
-// unresolved catalog FKs as well as materialized relation dependencies.
+// scopedAlterCopyHistoryEligible aligns preflight autocommit routing with the
+// K-locked publication check (component.OnlyAlterHistory admits both plain
+// physical ALTER chains and fresh tables without lineage). Fresh autocommit
+// add-columns-only plans stay on the scalar path so its CREATE receipt and
+// promotion contracts remain unchanged.
+func scopedAlterCopyHistoryEligible(
+	q *plan.AlterTable, source *plan.TableDef, participates, onlyAlterHistory bool,
+) bool {
+	return onlyAlterHistory || (!participates && !addColumnsOnlyCopyPlan(q, source))
+}
+
+// The scoped COPY protocol preserves snapshot owners for explicit transactions,
+// independent autocommit tables with plain physical ALTER history, and fresh
+// autocommit tables running non-add-columns-only COPY ALTERs. Check unresolved
+// catalog FKs as well as materialized relation dependencies.
 func (c *Compile) lineageAlterCopyEligible(
-	q *plan.AlterTable, rel engine.Relation, source *plan.TableDef, database string, onlyAlterHistory bool,
+	q *plan.AlterTable, rel engine.Relation, source *plan.TableDef, database string, scopedHistory bool,
 ) (bool, error) {
 	opts := c.proc.GetTxnOperator().TxnOptions()
-	if !opts.UserTxn() || (!onlyAlterHistory && !isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit())) ||
+	if !opts.UserTxn() || (!scopedHistory && !isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit())) ||
 		plan2.IsFkBannedDatabase(database) || q.IsClusterTable || q.AlterPartition != nil ||
 		len(q.UpdateFkSqls) != 0 || len(q.DetectSqls) != 0 ||
 		!scopedAlterCopyDefinition(source) || !scopedAlterCopyDefinition(q.CopyTableDef) {
