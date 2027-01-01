@@ -788,10 +788,14 @@ func TestIssue28319FreshAutocommitAddPKLateOwnerFalsifier(t *testing.T) {
 					clean, stop := context.WithTimeout(context.Background(), 20*time.Second)
 					defer stop()
 					if mode == "late_pitr" {
-						_, _ = db.ExecContext(clean, "drop pitr if exists "+pitrName)
+						if _, err := db.ExecContext(clean, "drop pitr if exists "+pitrName); err != nil {
+							t.Errorf("pitr cleanup: %v", err)
+						}
 					}
 					if mode == "late_snapshot" {
-						_, _ = db.ExecContext(clean, "drop snapshot if exists "+snapName)
+						if _, err := db.ExecContext(clean, "drop snapshot if exists "+snapName); err != nil {
+							t.Errorf("snapshot cleanup: %v", err)
+						}
 					}
 					if _, err := db.ExecContext(clean, "drop database if exists "+dbName); err != nil {
 						t.Errorf("database cleanup: %v", err)
@@ -807,10 +811,17 @@ func TestIssue28319FreshAutocommitAddPKLateOwnerFalsifier(t *testing.T) {
 				require.Zero(t, queryIssue277xxInt(t, ctx, db,
 					"select count(*) from mo_catalog.mo_branch_metadata where table_id=? or p_table_id=?", oldID, oldID))
 
+				alterConn := testutils.RequireConn(t, ctx, db)
+				defer func() {
+					if err := alterConn.Close(); err != nil {
+						t.Errorf("alter connection cleanup: %v", err)
+					}
+				}()
+				testutils.RequireExec(t, ctx, alterConn, "set session lock_wait_timeout = 5")
+
 				paused, resume := make(chan struct{}), make(chan struct{})
 				var once sync.Once
 				release := func() { once.Do(func() { close(resume) }) }
-				defer release()
 				var workers sync.WaitGroup
 				defer func() { release(); cancel(); workers.Wait() }()
 
@@ -829,10 +840,6 @@ func TestIssue28319FreshAutocommitAddPKLateOwnerFalsifier(t *testing.T) {
 					}
 				}
 				observer.hooksMu.Unlock()
-
-				alterConn := testutils.RequireConn(t, ctx, db)
-				defer alterConn.Close()
-				testutils.RequireExec(t, ctx, alterConn, "set session lock_wait_timeout = 5")
 
 				alterDone := make(chan error, 1)
 				workers.Add(1)
@@ -941,9 +948,11 @@ func TestIssue28319FreshAutocommitAddPKLateOwnerFalsifier(t *testing.T) {
 
 func BenchmarkIssue28319ConcurrentAutocommitCopyPK(b *testing.B) {
 	cluster, err := embed.NewCluster(embed.WithCNCount(2))
+	if cluster != nil {
+		b.Cleanup(func() { require.NoError(b, cluster.Close()) })
+	}
 	require.NoError(b, err)
 	require.NoError(b, cluster.Start())
-	defer func() { _ = cluster.Close() }()
 
 	ctx, cancel := context.WithTimeout(b.Context(), 5*time.Minute)
 	defer cancel()
@@ -953,10 +962,10 @@ func BenchmarkIssue28319ConcurrentAutocommitCopyPK(b *testing.B) {
 	require.NoError(b, err)
 	db0, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn0.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(b, err)
-	defer db0.Close()
+	b.Cleanup(func() { require.NoError(b, db0.Close()) })
 	db1, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn1.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(b, err)
-	defer db1.Close()
+	b.Cleanup(func() { require.NoError(b, db1.Close()) })
 
 	const (
 		dbName  = "issue28319_bench_pk"
