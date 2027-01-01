@@ -210,7 +210,6 @@ func TestSQLTaskCronJobEdges(t *testing.T) {
 	sqlTask.Enabled = true
 	sqlTask.CronExpr = "bad cron"
 	mustUpdateTestSQLTask(t, store, 1, []SQLTask{sqlTask}, WithTaskIDCond(EQ, sqlTask.TaskID))
-	job.task = sqlTask
 	job.Run()
 	tasks, err = store.QueryAsyncTask(context.Background())
 	require.NoError(t, err)
@@ -338,6 +337,60 @@ func TestSQLTaskRegistrationDeadline(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, runs, 1)
 				require.Equal(t, uint64(1), mustGetTestSQLTask(t, store, 1)[0].TriggerCount)
+			})
+		})
+	}
+}
+
+// Delay the first registration acknowledgement across a second boundary,
+// after cron has already calculated its first tick.
+type slowSQLTaskRegistration struct {
+	cron.Logger
+	once sync.Once
+}
+
+func (l *slowSQLTaskRegistration) Info(msg string, args ...interface{}) {
+	if msg == "schedule" {
+		l.once.Do(func() { time.Sleep(3 * time.Millisecond) })
+	}
+}
+
+func TestSQLTaskCatchUpPreservesTimerPhase(t *testing.T) {
+	for _, expr := range []string{"@every 10s", "*/10 * * * * *"} {
+		t.Run(expr, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := NewMemTaskStorage().(*memTaskStorage)
+				ts := NewTaskService(runtime.DefaultRuntime(), store).(*taskService)
+				startSQLTaskTestScheduler(t, ts)
+				ts.sqlCrons.cron = cron.New(cron.WithParser(ts.cronParser), cron.WithLogger(&slowSQLTaskRegistration{Logger: cron.DiscardLogger}))
+				start := time.Now()
+				time.Sleep(998 * time.Millisecond)
+				row := newTestSQLTask("overdue", 1)
+				row.CronExpr = expr
+				row.NextFireTime = start.UnixMilli()
+				mustAddTestSQLTask(t, store, 1, row)
+				ts.loadSQLTasks(t.Context())
+				require.GreaterOrEqual(t, time.Since(start), time.Second)
+				for i := 1; i <= 4; i++ {
+					synctest.Wait()
+					current := mustGetTestSQLTask(t, store, 1)[0]
+					require.Equal(t, uint64(i), current.TriggerCount)
+					require.Equal(t, start.Add(time.Duration(i)*10*time.Second).UnixMilli(), current.NextFireTime)
+					runs, err := store.QueryAsyncTask(t.Context())
+					require.NoError(t, err)
+					require.Len(t, runs, i)
+					if i == 3 {
+						// A new scheduler must resume at the persisted deadline,
+						// even if it starts partway through an interval.
+						ts.StopScheduleSQLTask()
+						time.Sleep(2 * time.Second)
+						ts.StartScheduleSQLTask()
+						ts.loadSQLTasks(t.Context())
+					}
+					if i < 4 {
+						time.Sleep(time.Until(start.Add(time.Duration(i)*10*time.Second + 100*time.Millisecond)))
+					}
+				}
 			})
 		})
 	}

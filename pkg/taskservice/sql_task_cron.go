@@ -39,7 +39,9 @@ type sqlTaskCrons struct {
 type sqlTaskCronJob struct {
 	runMu    sync.Mutex // excludes overlapping triggers and drains an entry on removal
 	retired  bool
-	progress sync.Mutex // protects committed progress without holding a lock across storage I/O
+	progress sync.Mutex // protects the armed deadline and committed progress
+	schedule cron.Schedule
+	next     time.Time
 	ctx      context.Context
 	s        *taskService
 	task     SQLTask
@@ -106,7 +108,7 @@ func (s *taskService) loadSQLTasks(ctx context.Context) {
 
 func (s *taskService) syncSQLTasks(ctx context.Context, tasks []SQLTask) {
 	current := make(map[uint64]struct{}, len(tasks))
-	var added []*SQLTask
+	added := make([]*SQLTask, 0, max(0, len(tasks)-len(s.sqlCrons.jobs)))
 	for i := range tasks {
 		t := &tasks[i]
 		if t.CronExpr == "" {
@@ -119,14 +121,16 @@ func (s *taskService) syncSQLTasks(ctx context.Context, tasks []SQLTask) {
 			}
 			s.removeSQLTask(t.TaskID)
 		}
-		job := &sqlTaskCronJob{s: s, ctx: ctx, task: *t}
-		spec := BuildSQLTaskCronSpec(t.CronExpr, t.Timezone)
-		entry, err := s.sqlCrons.cron.AddJob(spec, job)
+		schedule, err := ParseSQLTaskSchedule(s.cronParser, t.CronExpr, t.Timezone)
 		if err != nil {
 			s.rt.Logger().Error("failed to add sql task cron", zap.Uint64("task-id", t.TaskID), zap.Error(err))
 			continue
 		}
-		job.entry = entry
+		job := &sqlTaskCronJob{s: s, ctx: ctx, task: *t, schedule: schedule}
+		if t.NextFireTime > 0 {
+			job.next = time.UnixMilli(t.NextFireTime)
+		}
+		job.entry = s.sqlCrons.cron.Schedule(job, job)
 		s.sqlCrons.jobs[t.TaskID] = job
 		added = append(added, t)
 	}
@@ -172,6 +176,18 @@ func sqlTaskDue(t SQLTask, now time.Time) bool {
 	return t.NextFireTime > 0 && t.NextFireTime <= now.UnixMilli()
 }
 
+// Next shares one deadline between the timer and the durable trigger.
+// Relative schedules advance from their input time, so computing them twice
+// from different clocks can put the stored deadline after the armed tick.
+func (j *sqlTaskCronJob) Next(now time.Time) time.Time {
+	j.progress.Lock()
+	defer j.progress.Unlock()
+	if !j.next.After(now) {
+		j.next = j.schedule.Next(now)
+	}
+	return j.next
+}
+
 func (j *sqlTaskCronJob) Run() {
 	j.run(false)
 }
@@ -207,14 +223,18 @@ func (j *sqlTaskCronJob) run(catchUp bool) {
 		return
 	}
 
-	nextFireTime, err := NextSQLTaskFireTime(j.s.cronParser, current.CronExpr, current.Timezone, now)
-	if err != nil {
-		j.s.rt.Logger().Error("parse sql task cron failed", zap.Uint64("task-id", current.TaskID), zap.Error(err))
-		return
+	if current.CronExpr == j.task.CronExpr && current.Timezone == j.task.Timezone {
+		current.NextFireTime = j.Next(now).UnixMilli()
+	} else {
+		// Discovery has not yet replaced this edited definition.
+		current.NextFireTime, err = NextSQLTaskFireTime(j.s.cronParser, current.CronExpr, current.Timezone, now)
+		if err != nil {
+			j.s.rt.Logger().Error("parse sql task cron failed", zap.Uint64("task-id", current.TaskID), zap.Error(err))
+			return
+		}
 	}
 
 	current.TriggerCount++
-	current.NextFireTime = nextFireTime
 	current.UpdatedAt = now
 
 	spec := &task.SQLTaskContext{
