@@ -435,7 +435,6 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	if err != nil || len(tsFiles) == 0 {
 		return err
 	}
-	var maxConsumedStart, maxConsumedEnd types.TS
 	for _, meta := range tsFiles {
 		c.mutation.metaFiles[meta.GetName()] = meta
 		if !meta.IsCKPFile() && !meta.IsFullGCExt() {
@@ -449,11 +448,9 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		logutil.Info("GC-REPLAY-READ-TABLE",
 			zap.String("name", meta.GetName()), zap.Duration("duration", time.Since(start)))
 		c.mutAddScannedLocked(window)
-		if window.tsRange.end.GT(&maxConsumedEnd) {
-			maxConsumedStart, maxConsumedEnd = window.tsRange.start, window.tsRange.end
-		}
 	}
-	catalog, err := LatestCatalogPair(ctx, tsFiles, maxConsumedEnd)
+	scanned := c.mutation.scanned.Range()
+	catalog, err := scanned.LatestCatalogPair(ctx, tsFiles)
 	if err != nil {
 		return err
 	}
@@ -474,7 +471,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		}
 		sm.SetCatalogEnd(*snapshot.GetEnd())
 	}
-	if err := c.replayCatalogThrough(ctx, *snapshot.GetEnd(), maxConsumedEnd); err != nil {
+	if err := c.replayCatalogThrough(ctx, *snapshot.GetEnd(), scanned.end); err != nil {
 		return err
 	}
 	var snapshots *logtail.SnapshotInfo
@@ -498,7 +495,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	if c.mutation.scanned == nil {
 		return nil
 	}
-	c.updateScanWaterMark(checkpoint.NewCheckpointEntry(c.sid, maxConsumedStart, maxConsumedEnd, checkpoint.ET_Incremental))
+	c.updateScanWaterMark(checkpoint.NewCheckpointEntry(c.sid, scanned.start, scanned.end, checkpoint.ET_Incremental))
 	if compacted != nil {
 		start := time.Now()
 		end := compacted.GetEnd()
@@ -615,7 +612,8 @@ type CatalogFiles struct {
 
 // LatestCatalogPair selects the same scan for replay, backup and cleanup.
 // A merged window can start earlier and an inherited window can end later.
-func LatestCatalogPair(ctx context.Context, files []ioutil.TSRangeFile, through types.TS) (CatalogFiles, error) {
+func (r WindowRange) LatestCatalogPair(ctx context.Context, files []ioutil.TSRangeFile) (CatalogFiles, error) {
+	through := r.end
 	type interval struct{ start, end types.TS }
 	accounts := make(map[interval]ioutil.TSRangeFile)
 	var latest types.TS
@@ -633,6 +631,11 @@ func LatestCatalogPair(ctx context.Context, files []ioutil.TSRangeFile, through 
 	var pair CatalogFiles
 	for _, file := range files {
 		if !file.IsSnapshotExt() {
+			continue
+		}
+		// A retry can leave both files at the right end but a different
+		// start. Such a pair was not committed by this window.
+		if r.hasCatalogStart && *file.GetEnd() == through && *file.GetStart() != r.catalogStart {
 			continue
 		}
 		acct, ok := accounts[interval{*file.GetStart(), *file.GetEnd()}]
@@ -685,11 +688,8 @@ func (f CatalogFiles) ValidateHistory(ctx context.Context, covered types.TS, ent
 
 func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
 	files := c.mutation.metaFiles
-	var through types.TS
-	if mark := c.GetScanWaterMark(); mark != nil {
-		through = mark.GetInclusiveEnd()
-	}
-	catalog, err := LatestCatalogPair(c.ctx, slices.Collect(maps.Values(files)), through)
+	scanned := c.mutation.scanned.Range()
+	catalog, err := scanned.LatestCatalogPair(c.ctx, slices.Collect(maps.Values(files)))
 	if err != nil || catalog.Snapshot.GetName() == "" {
 		return err
 	}
@@ -699,7 +699,7 @@ func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
 		}
 		// A later catalog may already be durable while publication of
 		// its window is unresolved. Only retire files covered by this scan.
-		if !through.IsEmpty() && file.GetEnd().GT(&through) {
+		if !scanned.end.IsEmpty() && file.GetEnd().GT(&scanned.end) {
 			continue
 		}
 		if err := c.fs.Delete(c.ctx, file.GetGCFullName()); err != nil && !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
@@ -1202,6 +1202,12 @@ func (c *checkpointCleaner) tryGCLocked(
 		}
 	}
 
+	// Rewriting an inherited window in native format drops its catalog
+	// identity. Retire competing pairs first so a crash cannot promote one.
+	if err = c.deleteStaleSnapshotFilesLocked(); err != nil {
+		return err
+	}
+
 	if err = c.tryGCAgainstGCKPLocked(
 		ctx, maxGlobalCKP, memoryBuffer, points,
 	); err != nil {
@@ -1223,14 +1229,6 @@ func (c *checkpointCleaner) tryGCLocked(
 		)
 	}
 
-	if err = c.deleteStaleSnapshotFilesLocked(); err != nil {
-		logutil.Error(
-			"GC-TRY-DELETE-STALE-SNAPSHOT-FILES-ERROR",
-			zap.Error(err),
-			zap.String("task", c.TaskNameLocked()),
-			zap.String("checkpoint", maxGlobalCKP.String()),
-		)
-	}
 	return
 }
 

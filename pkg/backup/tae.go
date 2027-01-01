@@ -917,7 +917,7 @@ func (c backupFileCopier) copyGCDir(
 	}
 	taeFiles := make([]*taeFile, 0, len(files))
 	var copyFiles []ioutil.TSRangeFile
-	var through types.TS
+	var scanned gc.WindowRange
 	var hasWindow bool
 	for _, metaFile := range metaFiles {
 		if !metaFile.IsCKPFile() && !metaFile.IsFullGCExt() {
@@ -928,7 +928,7 @@ func (c backupFileCopier) copyGCDir(
 		if err := window.ReadTable(ctx, metaFile.GetGCFullName(), srcFs); err != nil {
 			return nil, gc.CatalogFiles{}, err
 		}
-		end := window.ScanEnd()
+		windowRange := window.Range()
 		filesList, needCopy, err := c.copyGCWindowObjects(ctx, srcFs, dstFs, window.GetObjectStats(), backup)
 		window.Close()
 		if err != nil {
@@ -937,9 +937,7 @@ func (c backupFileCopier) copyGCDir(
 		if !needCopy {
 			continue
 		}
-		if end.GT(&through) {
-			through = end
-		}
+		scanned.Merge(windowRange)
 		copyFiles = append(copyFiles, metaFile)
 		taeFiles = append(taeFiles, filesList...)
 	}
@@ -972,7 +970,7 @@ func (c backupFileCopier) copyGCDir(
 	if hasWindow && len(copyFiles) == 0 {
 		return taeFiles, catalog, nil
 	}
-	catalog, err = gc.LatestCatalogPair(ctx, metaFiles, through)
+	catalog, err = scanned.LatestCatalogPair(ctx, metaFiles)
 	if err != nil {
 		return nil, gc.CatalogFiles{}, err
 	}

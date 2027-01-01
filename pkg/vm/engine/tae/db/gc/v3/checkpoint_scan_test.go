@@ -355,6 +355,18 @@ func TestCheckpointReplayInterruptedFirstCatalog(t *testing.T) {
 	require.Equal(t, meta.TableInfoString(), restarted.mutation.snapshotMeta.TableInfoString())
 }
 
+func scanCatalogWithTable(t *testing.T, fs fileservice.FileService, mp *mpool.MPool) *logtail.SnapshotMeta {
+	t.Helper()
+	ctx := t.Context()
+	object := writeScanCatalogRow(t, fs, mp, 1001, 5)
+	entry := writeScanCheckpoint(t, fs, mp, 0, 10, object)
+	meta := logtail.NewSnapshotMeta()
+	reader := logtail.NewCKPReader(entry.GetVersion(), entry.GetLocation(), mp, fs)
+	require.NoError(t, reader.ReadMeta(ctx))
+	require.NoError(t, meta.Update(ctx, fs, reader, entry.GetStart(), entry.GetEnd(), t.Name()))
+	return meta
+}
+
 func TestCheckpointReplayCatalogPublication(t *testing.T) {
 	ctx := t.Context()
 	fs, err := fileservice.NewMemoryFS("gc-replay-catalog", fileservice.DisabledCacheConfig, nil)
@@ -362,12 +374,7 @@ func TestCheckpointReplayCatalogPublication(t *testing.T) {
 	defer fs.Close(ctx)
 
 	mp := engine.CheckpointAllocator
-	object := writeScanCatalogRow(t, fs, mp, 1001, 5)
-	entry := writeScanCheckpoint(t, fs, mp, 0, 10, object)
-	meta := logtail.NewSnapshotMeta()
-	reader := logtail.NewCKPReader(entry.GetVersion(), entry.GetLocation(), mp, fs)
-	require.NoError(t, reader.ReadMeta(ctx))
-	require.NoError(t, meta.Update(ctx, fs, reader, entry.GetStart(), entry.GetEnd(), t.Name()))
+	meta := scanCatalogWithTable(t, fs, mp)
 
 	start, end := types.BuildTS(1, 0), types.BuildTS(10, 0)
 	acctName := ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(start, end))
@@ -449,11 +456,11 @@ func TestCheckpointReplayCatalogPublication(t *testing.T) {
 // global end. The second block still identifies the scan that actually ran.
 func TestReplayInheritedScanRange(t *testing.T) {
 	ctx := t.Context()
-	fs, err := fileservice.NewMemoryFS("gc-inherited", fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
+	fs := newPendingDeleteFS(t)
 	t.Cleanup(func() { fs.Close(ctx) })
 	mp := engine.CheckpointAllocator
 	start, scanned, global := types.TS{}, types.BuildTS(10, 0), types.BuildTS(20, 1)
+	catalogStart := types.BuildTS(2, 0)
 	name := ioutil.MakeGCFullName(ioutil.EncodeGCMetadataName(scanned, global))
 	write := func(end types.TS) {
 		t.Helper()
@@ -467,7 +474,7 @@ func TestReplayInheritedScanRange(t *testing.T) {
 		defer proof.Clean(mp)
 		raw := append([]byte("GCS1"), start[:]...)
 		require.NoError(t, vector.AppendBytes(proof.Vecs[0], append(raw, end[:]...), false, mp))
-		require.NoError(t, vector.AppendFixed(proof.Vecs[1], start, false, mp))
+		require.NoError(t, vector.AppendFixed(proof.Vecs[1], catalogStart, false, mp))
 		proof.SetRowCount(1)
 		_, err = writer.WriteWithoutSeqnum(proof)
 		require.NoError(t, err)
@@ -475,12 +482,19 @@ func TestReplayInheritedScanRange(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	meta := logtail.NewSnapshotMeta()
-	_, err = meta.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(start, scanned)), fs)
-	require.NoError(t, err)
-	_, err = meta.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(start, scanned)), fs)
-	require.NoError(t, err)
-	runner := &scanCheckpointRunner{}
+	// A merged window starts before its final scan batch. A retry can
+	// leave another complete pair ending at the same tick.
+	committed := ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(catalogStart, scanned))
+	for first, meta := range map[types.TS]*logtail.SnapshotMeta{
+		catalogStart:        scanCatalogWithTable(t, fs, mp),
+		catalogStart.Next(): logtail.NewSnapshotMeta(),
+	} {
+		_, err := meta.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(first, scanned)), fs)
+		require.NoError(t, err)
+		_, err = meta.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(first, scanned)), fs)
+		require.NoError(t, err)
+	}
+	runner := &snapshotReplayRunner{}
 	open := func() *checkpointCleaner {
 		c := NewCheckpointCleaner(ctx, "gc-inherited", fs, nil, runner, WithMaxScanCheckpointCount(2)).(*checkpointCleaner)
 		t.Cleanup(c.Stop)
@@ -494,13 +508,23 @@ func TestReplayInheritedScanRange(t *testing.T) {
 
 	write(scanned)
 	require.NoError(t, c.Replay(ctx))
+	require.Contains(t, c.mutation.snapshotMeta.TableInfoString(), "tableID: 1001")
+	buffer := MakeGCWindowBuffer(mpool.MB)
+	defer buffer.Close(mp)
+	runner.global = writeScanEntry(t, fs, mp, checkpoint.ET_Global, start, global)
+	failure := errors.New("cannot retire competing catalog")
+	fs.setDeleteHook(func(context.Context, []string, fileservice.FileService) error { return failure })
+	require.ErrorIs(t, c.tryGCLocked(ctx, buffer), failure)
+	require.Nil(t, c.GetGCWaterMark())
+	fs.setDeleteHook(nil)
+	require.NoError(t, c.deleteStaleSnapshotFilesLocked())
+	_, err := fs.StatFile(ctx, committed)
+	require.NoError(t, err)
 	require.Equal(t, scanned, c.GetScanWaterMark().GetEnd())
 
 	// Do not cross a real gap, even when the next increment starts at G.
 	tail := writeScanEntry(t, fs, mp, checkpoint.ET_Incremental, global, types.BuildTS(30, 0))
 	runner.entries = []*checkpoint.CheckpointEntry{tail}
-	buffer := MakeGCWindowBuffer(mpool.MB)
-	defer buffer.Close(mp)
 	err, _ = c.tryScanLocked(ctx, buffer, nil)
 	require.ErrorContains(t, err, "GC catalog history gap")
 	require.Equal(t, scanned, c.GetScanWaterMark().GetEnd())
