@@ -17,6 +17,7 @@ package taskservice
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -29,25 +30,31 @@ import (
 )
 
 type sqlTaskCrons struct {
-	state   cronServiceState
+	mu      sync.Mutex // serializes start and stop; only the refresh loop edits jobs
+	cron    *cron.Cron
 	stopper *stopper.Stopper
 	jobs    map[uint64]*sqlTaskCronJob
 }
 
 type sqlTaskCronJob struct {
-	state cronJobState
-	s     *taskService
-	task  SQLTask
-	cron  *cron.Cron
-	entry cron.EntryID
+	runMu    sync.Mutex // excludes overlapping triggers and drains an entry on removal
+	retired  bool
+	progress sync.Mutex // protects the armed deadline and committed progress
+	schedule cron.Schedule
+	next     time.Time
+	ctx      context.Context
+	s        *taskService
+	task     SQLTask
+	entry    cron.EntryID
 }
 
 func (s *taskService) StartScheduleSQLTask() {
-	if !s.sqlCrons.state.canStart() {
-		s.rt.Logger().Debug("sql task scheduler started or is stopping")
+	s.sqlCrons.mu.Lock()
+	defer s.sqlCrons.mu.Unlock()
+	if s.sqlCrons.stopper != nil {
 		return
 	}
-
+	s.sqlCrons.cron = cron.New(cron.WithParser(s.cronParser), cron.WithLogger(logutil.GetCronLogger(false)))
 	s.sqlCrons.stopper = stopper.NewStopper("sql-task-crons")
 	s.sqlCrons.jobs = make(map[uint64]*sqlTaskCronJob)
 	if err := s.sqlCrons.stopper.RunTask(s.refreshSQLTasks); err != nil {
@@ -56,20 +63,17 @@ func (s *taskService) StartScheduleSQLTask() {
 }
 
 func (s *taskService) StopScheduleSQLTask() {
-	if !s.sqlCrons.state.canStop() {
-		s.rt.Logger().Debug("sql task scheduler stopped or is stopping")
+	s.sqlCrons.mu.Lock()
+	defer s.sqlCrons.mu.Unlock()
+	if s.sqlCrons.stopper == nil {
 		return
 	}
-
-	if s.sqlCrons.stopper != nil {
-		s.sqlCrons.stopper.Stop()
-	}
-	for id := range s.sqlCrons.jobs {
-		s.removeSQLTask(id)
-	}
+	// Stop discovery and catch-up before joining all scheduled callbacks.
+	s.sqlCrons.stopper.Stop()
+	<-s.sqlCrons.cron.Stop().Done()
+	s.sqlCrons.cron = nil
 	s.sqlCrons.jobs = nil
 	s.sqlCrons.stopper = nil
-	s.sqlCrons.state.endStop()
 }
 
 func (s *taskService) refreshSQLTasks(ctx context.Context) {
@@ -99,44 +103,60 @@ func (s *taskService) loadSQLTasks(ctx context.Context) {
 		return
 	}
 
-	current := make(map[uint64]SQLTask, len(tasks))
-	for _, t := range tasks {
+	s.syncSQLTasks(ctx, tasks)
+}
+
+func (s *taskService) syncSQLTasks(ctx context.Context, tasks []SQLTask) {
+	current := make(map[uint64]struct{}, len(tasks))
+	added := make([]*SQLTask, 0, max(0, len(tasks)-len(s.sqlCrons.jobs)))
+	for i := range tasks {
+		t := &tasks[i]
 		if t.CronExpr == "" {
 			continue
 		}
-		current[t.TaskID] = t
-		if job, ok := s.sqlCrons.jobs[t.TaskID]; !ok {
-			s.addSQLTask(t)
-		} else if job.needsRefresh(t) {
-			s.replaceSQLTask(t)
+		current[t.TaskID] = struct{}{}
+		if job := s.sqlCrons.jobs[t.TaskID]; job != nil {
+			if !job.needsRefresh(*t) {
+				continue
+			}
+			s.removeSQLTask(t.TaskID)
 		}
+		schedule, err := ParseSQLTaskSchedule(s.cronParser, t.CronExpr, t.Timezone)
+		if err != nil {
+			s.rt.Logger().Error("failed to add sql task cron", zap.Uint64("task-id", t.TaskID), zap.Error(err))
+			continue
+		}
+		job := &sqlTaskCronJob{s: s, ctx: ctx, task: *t, schedule: schedule}
+		if t.NextFireTime > 0 {
+			job.next = time.UnixMilli(t.NextFireTime)
+		}
+		job.entry = s.sqlCrons.cron.Schedule(job, job)
+		s.sqlCrons.jobs[t.TaskID] = job
+		added = append(added, t)
 	}
-
 	for id := range s.sqlCrons.jobs {
 		if _, ok := current[id]; !ok {
 			s.removeSQLTask(id)
 		}
 	}
-}
-
-func (s *taskService) addSQLTask(sqlTask SQLTask) {
-	job, err := newSQLTaskCronJob(sqlTask, s)
-	if err != nil {
-		s.rt.Logger().Error("failed to add sql task cron", zap.Uint64("task-id", sqlTask.TaskID), zap.Error(err))
+	if len(added) == 0 {
 		return
 	}
-	if sqlTaskDue(sqlTask, time.Now()) {
-		if err := s.sqlCrons.stopper.RunTask(func(context.Context) { job.run(true) }); err != nil {
-			panic(err)
+	// Batch initial registration before starting the timer loop. Start is idempotent.
+	s.sqlCrons.cron.Start()
+	// Start and AddJob can return before cron computes the first tick.
+	// One snapshot per changed batch waits for the loop to arm every entry
+	// before we sample the catch-up cutoff.
+	s.sqlCrons.cron.Entries()
+	now := time.Now()
+	for _, t := range added {
+		if sqlTaskDue(*t, now) {
+			job := s.sqlCrons.jobs[t.TaskID]
+			if err := s.sqlCrons.stopper.RunTask(func(context.Context) { job.run(true) }); err != nil {
+				return // scheduler is stopping
+			}
 		}
 	}
-	job.cron.Start()
-	s.sqlCrons.jobs[sqlTask.TaskID] = job
-}
-
-func (s *taskService) replaceSQLTask(sqlTask SQLTask) {
-	s.removeSQLTask(sqlTask.TaskID)
-	s.addSQLTask(sqlTask)
 }
 
 func (s *taskService) removeSQLTask(taskID uint64) {
@@ -144,29 +164,28 @@ func (s *taskService) removeSQLTask(taskID uint64) {
 	if !ok {
 		return
 	}
-	job.cron.Remove(job.entry)
-	<-job.cron.Stop().Done()
+	s.sqlCrons.cron.Remove(job.entry)
+	// Remove prevents new dispatches, but a callback may already be queued.
+	job.runMu.Lock()
+	job.retired = true
+	job.runMu.Unlock()
 	delete(s.sqlCrons.jobs, taskID)
-}
-
-func newSQLTaskCronJob(sqlTask SQLTask, s *taskService) (*sqlTaskCronJob, error) {
-	spec := BuildSQLTaskCronSpec(sqlTask.CronExpr, sqlTask.Timezone)
-	cronRunner := cron.New(cron.WithParser(s.cronParser), cron.WithLogger(logutil.GetCronLogger(false)))
-	job := &sqlTaskCronJob{
-		s:    s,
-		task: sqlTask,
-		cron: cronRunner,
-	}
-	entry, err := cronRunner.AddFunc(spec, job.Run)
-	if err != nil {
-		return nil, err
-	}
-	job.entry = entry
-	return job, nil
 }
 
 func sqlTaskDue(t SQLTask, now time.Time) bool {
 	return t.NextFireTime > 0 && t.NextFireTime <= now.UnixMilli()
+}
+
+// Next shares one deadline between the timer and the durable trigger.
+// Relative schedules advance from their input time, so computing them twice
+// from different clocks can put the stored deadline after the armed tick.
+func (j *sqlTaskCronJob) Next(now time.Time) time.Time {
+	j.progress.Lock()
+	defer j.progress.Unlock()
+	if !j.next.After(now) {
+		j.next = j.schedule.Next(now)
+	}
+	return j.next
 }
 
 func (j *sqlTaskCronJob) Run() {
@@ -174,13 +193,16 @@ func (j *sqlTaskCronJob) Run() {
 }
 
 func (j *sqlTaskCronJob) run(catchUp bool) {
-	if !j.state.canRun() {
+	if !j.runMu.TryLock() {
 		return
 	}
-	defer j.state.endRun()
+	defer j.runMu.Unlock()
+	if j.retired || j.ctx.Err() != nil {
+		return
+	}
 
 	now := time.Now()
-	queryCtx, cancel := context.WithTimeoutCause(context.Background(), 10*time.Second, moerr.CauseDoRun)
+	queryCtx, cancel := context.WithTimeoutCause(j.ctx, 10*time.Second, moerr.CauseDoRun)
 	defer cancel()
 
 	tasks, err := j.s.store.QuerySQLTask(queryCtx, WithTaskIDCond(EQ, j.task.TaskID))
@@ -195,20 +217,24 @@ func (j *sqlTaskCronJob) run(catchUp bool) {
 		return
 	}
 
-	// A refresh snapshot can predate a successful trigger. Only a catch-up
-	// needs to prove that the persisted deadline is still due.
-	if catchUp && !sqlTaskDue(current, now) {
+	// Either delivery can arrive after the other committed this deadline.
+	// A zero deadline allows the first timer tick, but never a catch-up.
+	if current.NextFireTime > now.UnixMilli() || (catchUp && current.NextFireTime <= 0) {
 		return
 	}
 
-	nextFireTime, err := NextSQLTaskFireTime(j.s.cronParser, current.CronExpr, current.Timezone, now)
-	if err != nil {
-		j.s.rt.Logger().Error("parse sql task cron failed", zap.Uint64("task-id", current.TaskID), zap.Error(err))
-		return
+	if current.CronExpr == j.task.CronExpr && current.Timezone == j.task.Timezone {
+		current.NextFireTime = j.Next(now).UnixMilli()
+	} else {
+		// Discovery has not yet replaced this edited definition.
+		current.NextFireTime, err = NextSQLTaskFireTime(j.s.cronParser, current.CronExpr, current.Timezone, now)
+		if err != nil {
+			j.s.rt.Logger().Error("parse sql task cron failed", zap.Uint64("task-id", current.TaskID), zap.Error(err))
+			return
+		}
 	}
 
 	current.TriggerCount++
-	current.NextFireTime = nextFireTime
 	current.UpdatedAt = now
 
 	spec := &task.SQLTaskContext{
@@ -239,16 +265,16 @@ func (j *sqlTaskCronJob) run(catchUp bool) {
 	if n > 0 {
 		// Only publish committed progress. The registered cron spec stays
 		// unchanged until the refresh loop replaces this job.
-		j.state.Lock()
+		j.progress.Lock()
 		j.task.TriggerCount = current.TriggerCount
 		j.task.NextFireTime = current.NextFireTime
-		j.state.Unlock()
+		j.progress.Unlock()
 	}
 }
 
 func (j *sqlTaskCronJob) needsRefresh(t SQLTask) bool {
-	j.state.Lock()
-	defer j.state.Unlock()
+	j.progress.Lock()
+	defer j.progress.Unlock()
 	return sqlTaskNeedsRefresh(j.task, t)
 }
 
