@@ -432,10 +432,13 @@ func writeFlushedPrefix(t *testing.T, fs fileservice.FileService, mp *mpool.MPoo
 }
 
 type scanCatalogEntry struct {
-	table uint64 // zero denotes mo_tables
-	stats objectio.ObjectStats
-	kind  int8
-	drop  types.TS
+	table  uint64 // zero denotes mo_tables
+	owner  uint32
+	db     uint64
+	create int64
+	stats  objectio.ObjectStats
+	kind   int8
+	drop   types.TS
 }
 
 func writeCatalogMask(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, data objectio.ObjectStats) objectio.ObjectStats {
@@ -462,15 +465,19 @@ func writeCatalogEntries(t *testing.T, fs fileservice.FileService, mp *mpool.MPo
 	defer packer.Close()
 	for i, object := range objects {
 		packer.Reset()
-		tid, db := object.table, uint64(catalog2.MO_CATALOG_ID)
+		tid, db := object.table, object.db
 		if tid == 0 {
-			tid = catalog2.MO_TABLES_ID
-		} else {
+			tid, db = catalog2.MO_TABLES_ID, catalog2.MO_CATALOG_ID
+		} else if db == 0 {
 			db = 2
 		}
+		create := object.create
+		if create == 0 {
+			create = start + int64(i) + 1
+		}
 		ckputil.EncodeCluser(packer, tid, object.kind, object.stats.ObjectName().ObjectId(), false)
-		values := []any{uint32(0), db, tid, object.kind,
-			object.stats[:], types.BuildTS(start+int64(i)+1, 0), object.drop, packer.Bytes()}
+		values := []any{object.owner, db, tid, object.kind,
+			object.stats[:], types.BuildTS(create, 0), object.drop, packer.Bytes()}
 		for col, value := range values {
 			require.NoError(t, vector.AppendAny(bat.Vecs[col], value, false, mp))
 		}
@@ -1336,11 +1343,16 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 
 func writeCatalogDelete(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, old objectio.ObjectStats, name string, ts int64) objectio.ObjectStats {
 	t.Helper()
+	return writeCatalogTableDelete(t, fs, mp, old, catalog2.Table{DatabaseName: "db", TableName: name}, ts)
+}
+
+func writeCatalogTableDelete(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, old objectio.ObjectStats, table catalog2.Table, ts int64) objectio.ObjectStats {
+	t.Helper()
 	pk := types.NewPacker()
 	defer pk.Close()
-	pk.EncodeUint32(0)
-	pk.EncodeStringType([]byte("db"))
-	pk.EncodeStringType([]byte(name))
+	pk.EncodeUint32(table.AccountId)
+	pk.EncodeStringType([]byte(table.DatabaseName))
+	pk.EncodeStringType([]byte(table.TableName))
 	bid := old.ConstructBlockId(0)
 	b := batch.NewWithSchema(false, []string{"rowid", "pk", "ts"}, []types.Type{types.T_Rowid.ToType(), catalog2.MoTablesTypes[catalog2.MO_TABLES_CPKEY_IDX], objectio.TSType})
 	defer b.Clean(mp)

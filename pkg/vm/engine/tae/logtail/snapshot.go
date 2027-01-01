@@ -524,6 +524,10 @@ type SnapshotMeta struct {
 	// the key of snapshotTableIDs is the table id of a snapshot table
 	// each account has one dedicated snapshot table
 	snapshotTableIDs map[uint64]struct{}
+
+	// The last committed scan can still reference objects from catalogs
+	// pruned in memory. Keep them in the GC window until the next scan.
+	pendingSnapshotTables map[uint64]bool
 }
 
 func NewSnapshotMeta() *SnapshotMeta {
@@ -2558,6 +2562,20 @@ func (sm *SnapshotMeta) GetPitrByTable(
 	return &ts
 }
 
+// PendingSnapshotTables returns a stable set for one GC pass.
+func (sm *SnapshotMeta) PendingSnapshotTables() map[uint64]bool {
+	sm.RLock()
+	defer sm.RUnlock()
+	return maps.Clone(sm.pendingSnapshotTables)
+}
+
+// SnapshotScanCommitted releases the previous scan's references after WAL registration.
+func (sm *SnapshotMeta) SnapshotScanCommitted() {
+	sm.Lock()
+	defer sm.Unlock()
+	sm.pendingSnapshotTables = nil
+}
+
 func (sm *SnapshotMeta) MergeTableInfo(
 	snapshots *SnapshotInfo,
 	pitr *PitrInfo,
@@ -2578,9 +2596,13 @@ func (sm *SnapshotMeta) MergeTableInfo(
 		delete(sm.tables[table.accountID], table.tid)
 		delete(sm.tableIDIndex, table.tid)
 		delete(sm.owners, table.tid)
-		if sm.objects[table.tid] != nil {
-			delete(sm.objects, table.tid)
+		if len(sm.objects[table.tid]) > 0 {
+			if sm.pendingSnapshotTables == nil {
+				sm.pendingSnapshotTables = make(map[uint64]bool)
+			}
+			sm.pendingSnapshotTables[table.tid] = true
 		}
+		delete(sm.objects, table.tid)
 	}
 	for _, tables := range sm.tables {
 		for _, table := range tables {
