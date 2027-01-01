@@ -1,0 +1,34 @@
+set @saved_ft2_score = @@experimental_fulltext2_index;
+set experimental_fulltext2_index = 1;
+drop database if exists ft2_cdc_score;
+create database ft2_cdc_score;
+use ft2_cdc_score;
+create table docs (id bigint primary key, body text);
+insert into docs values (1,'needle special'),(2,'needle special story'),(3,'plain story'),(4,'special story');
+create fulltext2 index fi on docs(body) with parser ngram;
+insert into docs values (5,'needle only');
+set @dml_ns = cast(unix_timestamp(now(6)) * 1000000000 as unsigned);
+select min(cast(substring_index(watermark, '-', 1) as unsigned)) >= @dml_ns as ready
+from mo_catalog.mo_iscp_log
+where table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'docs')
+and drop_at is null;
+➤ ready[-6,8,0]  𝄀
+1
+select id from docs where match(body) against('needle') order by id;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+5
+select id, match(body) against('special') as score from docs where match(body) against('special') order by id;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.051316164  𝄀
+2  ¦  0.042295747  𝄀
+4  ¦  0.051316164
+alter table docs alter reindex fi fulltext2 force_sync;
+select id, match(body) against('special') as score from docs where match(body) against('special') order by id;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.051316164  𝄀
+2  ¦  0.042295747  𝄀
+4  ¦  0.051316164
+drop database ft2_cdc_score;
+set experimental_fulltext2_index = @saved_ft2_score;
