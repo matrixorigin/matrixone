@@ -18,10 +18,14 @@ import (
 	"context"
 	"slices"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -285,6 +289,17 @@ func isJSONDecimalConversion(expr *plan.Expr) bool {
 		(expr.Typ.Id == int32(types.T_decimal64) || expr.Typ.Id == int32(types.T_decimal128))
 }
 
+func exprHasJSONDecimalConversion(expr *plan.Expr) bool {
+	found := false
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		if isJSONDecimalConversion(node) {
+			found = true
+		}
+		return nil
+	})
+	return found
+}
+
 func hasLegacyJSONDecimalCast(expr *plan.Expr) bool {
 	found := false
 	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
@@ -294,6 +309,251 @@ func hasLegacyJSONDecimalCast(expr *plan.Expr) bool {
 		return nil
 	})
 	return found
+}
+
+func isSameDefaultTargetType(a, b plan.Type) bool {
+	return isSameColumnType(a, b) &&
+		a.SameCollation(b) &&
+		a.PadSpace == b.PadSpace &&
+		a.GetNumericAttributes() == b.GetNumericAttributes()
+}
+
+func isFoldedDefaultExpr(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if inner, _, ok := matchUnsignedDecimalAssignmentComposition(expr); ok {
+		expr = inner
+	}
+	return expr.GetLit() != nil
+}
+
+// defaultExprUsesJSONDecimal identifies an unchanged persisted DEFAULT that
+// relies on a JSON-to-DECIMAL conversion, including constant defaults whose
+// original CAST was removed by constant folding.
+func defaultExprUsesJSONDecimal(
+	bindCtx context.Context,
+	oldCol *ColDef,
+	defaultAttr *tree.AttributeDefault,
+	targetType plan.Type,
+	columns []*ColDef,
+) bool {
+	if oldCol == nil || oldCol.Default == nil || oldCol.Default.Expr == nil ||
+		defaultAttr == nil || defaultAttr.Expr == nil {
+		return false
+	}
+	stored := oldCol.Default.Expr
+	if hasLegacyJSONDecimalCast(stored) {
+		// An implicit column-assignment CAST(json_col AS DECIMAL) keeps the
+		// old conversion only when the destination stays DECIMAL at the same scale.
+		if isJSONDecimalConversion(stored) && !stored.GetF().SyntaxExplicitCast &&
+			!hasLegacyJSONDecimalCast(stored.GetF().Args[0]) &&
+			((targetType.Id != int32(types.T_decimal64) && targetType.Id != int32(types.T_decimal128)) ||
+				oldCol.Typ.Scale != targetType.Scale) {
+			return false
+		}
+		return true
+	}
+	if !isFoldedDefaultExpr(stored) {
+		return false
+	}
+	semanticExpr := unwrapParenExpr(defaultAttr.Expr)
+	if semanticExpr == nil || isNullAstExpr(semanticExpr) {
+		return false
+	}
+	switch e := semanticExpr.(type) {
+	case *tree.NumVal, *tree.StrVal:
+		return false
+	case *tree.UnaryExpr:
+		if _, ok := unwrapParenExpr(e.Expr).(*tree.NumVal); ok {
+			return false
+		}
+	}
+	sourceType := oldCol.Typ
+	if types.T(sourceType.Id).IsRune() {
+		str := makeTypeByPlan2Type(sourceType).RuneStringType()
+		sourceType.Id, sourceType.Width, sourceType.Scale = int32(str.Oid), str.Width, str.Scale
+	}
+	binder := NewDefaultBinderWithColumns(bindCtx, sourceType, columns)
+	if isAttributedDecimalPlanType(sourceType) {
+		binder.baseBinder.suppressDefaultValueBindType = true
+	}
+	planExpr, err := binder.bindPersistedExpr(semanticExpr, 0, false)
+	if err != nil {
+		return false
+	}
+	if exprHasJSONDecimalConversion(planExpr) {
+		return true
+	}
+	return planExpr.Typ.Id == int32(types.T_json) &&
+		(sourceType.Id == int32(types.T_decimal64) || sourceType.Id == int32(types.T_decimal128)) &&
+		(targetType.Id == int32(types.T_decimal64) || targetType.Id == int32(types.T_decimal128)) &&
+		sourceType.Scale == targetType.Scale
+}
+
+func retargetPreservedDefaultExpr(
+	bindCtx context.Context,
+	proc *process.Process,
+	stored *plan.Expr,
+	target plan.Type,
+	colNameOrigin string,
+) (*plan.Expr, error) {
+	if stored == nil {
+		return nil, nil
+	}
+	if isSameDefaultTargetType(stored.Typ, target) {
+		return DeepCopyExpr(stored), nil
+	}
+	source := DeepCopyExpr(stored)
+	if inner, _, ok := matchUnsignedDecimalAssignmentComposition(source); ok {
+		source = inner
+	}
+	if types.T(target.Id).IsRune() {
+		declared := target
+		str := makeTypeByPlan2Type(target).RuneStringType()
+		declared.Id, declared.Width, declared.Scale = int32(str.Oid), str.Width, str.Scale
+		retargeted, err := retargetPreservedDefaultExpr(bindCtx, proc, source, declared, colNameOrigin)
+		if err != nil {
+			return nil, err
+		}
+		if lit := retargeted.GetLit(); lit != nil && lit.Isnull {
+			retargeted.Typ = withRuneStorage(retargeted.Typ, target)
+			return retargeted, nil
+		}
+		packed, err := appendCastBeforeExpr(bindCtx, retargeted, target)
+		if err != nil {
+			return nil, err
+		}
+		if proc != nil && function.IsConstant(retargeted, false) {
+			execProc := processForBoundExpr(bindCtx, packed, proc)
+			executor, err := colexec.NewExpressionExecutor(execProc, packed)
+			if err != nil {
+				return nil, err
+			}
+			_, err = executor.Eval(execProc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			executor.Free()
+			if err != nil {
+				return nil, mapDDLAssignmentCastError(bindCtx, target, colNameOrigin, err)
+			}
+		}
+		return packed, nil
+	}
+	if isAttributedDecimalPlanType(target) {
+		if err := validateUnsignedDecimalStrictConstantDefault(bindCtx, proc, target, source, colNameOrigin); err != nil {
+			return nil, err
+		}
+		return makePlan2AssignmentCastExprForColumn(bindCtx, source, target, colNameOrigin)
+	}
+	var converted *plan.Expr
+	var err error
+	if isMediumIntPlanType(target) {
+		converted, err = makePlan2AssignmentCastExprForColumn(bindCtx, source, target, colNameOrigin)
+	} else {
+		converted, err = convertedPersistedAssignment(bindCtx, source, target)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if source.GetLit() == nil {
+		return converted, nil
+	}
+	folded, err := foldBoundConstant(bindCtx, DeepCopyExpr(converted), proc)
+	constantMediumInt := false
+	if err == nil && isMediumIntPlanType(target) && folded.GetLit() == nil {
+		if cast := folded.GetF(); cast != nil && len(cast.Args) > 0 {
+			constantMediumInt = function.IsConstant(cast.Args[0], false)
+		}
+	}
+	if constantMediumInt {
+		cast := folded.GetF()
+		execProc := processForBoundExpr(bindCtx, cast.Args[0], proc)
+		strictExpr, strictErr := forceAssignmentCastExprWithName(bindCtx, cast.Args[0], target, "cast_strict")
+		if strictErr != nil {
+			err = strictErr
+		} else if executor, execErr := colexec.NewExpressionExecutor(execProc, strictExpr); execErr != nil {
+			err = execErr
+		} else {
+			_, err = executor.Eval(execProc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			executor.Free()
+		}
+	}
+	if err != nil {
+		if constantMediumInt && moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+			return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
+		}
+		return nil, mapDDLAssignmentCastError(bindCtx, target, colNameOrigin, err)
+	}
+	return folded, nil
+}
+
+// CHANGE and MODIFY repeat the DEFAULT even for a rename, comment, or type
+// widening. Preserve an unchanged historical JSON-to-DECIMAL computation or
+// folded literal and apply normal destination assignment and range checks.
+func preserveUnchangedJSONDecimalDefault(
+	bindCtx context.Context,
+	oldCol *ColDef,
+	specNewColumn *tree.ColumnTableDef,
+	colType plan.Type,
+	proc *process.Process,
+	columns []*ColDef,
+) (*plan.Default, error) {
+	if oldCol == nil || oldCol.Default == nil || oldCol.Default.Expr == nil {
+		return nil, nil
+	}
+	for _, attr := range specNewColumn.Attributes {
+		a, ok := attr.(*tree.AttributeDefault)
+		if !ok || !defaultAstExprEquals(bindCtx, oldCol.Default.OriginString, a.Expr) {
+			continue
+		}
+		if !defaultExprUsesJSONDecimal(bindCtx, oldCol, a, colType, columns) {
+			return nil, nil
+		}
+		value := *oldCol.Default
+		value.NullAbility = getColumnNullAbility(specNewColumn)
+		var err error
+		value.Expr, err = retargetPreservedDefaultExpr(bindCtx, proc, value.Expr, colType, specNewColumn.Name.ColNameOrigin())
+		if err != nil {
+			return nil, err
+		}
+		return &value, nil
+	}
+	return nil, nil
+}
+
+// replayPreservedJSONDecimalDefault proves folded-literal retargets produced
+// during COPY ALTER so the internal CREATE TABLE preserves the exact converted
+// literal without re-authoring the SQL under fresh exact semantics.
+func replayPreservedJSONDecimalDefault(
+	bindCtx context.Context,
+	replay *persistedDDLReplay,
+	source *ColDef,
+	defaultDef *tree.ColumnTableDef,
+	colType plan.Type,
+	proc *process.Process,
+) (*plan.Default, error) {
+	if replay == nil || replay.original == nil || source == nil || source.Default == nil || source.Default.Expr == nil {
+		return nil, nil
+	}
+	var oldCol *ColDef
+	if source.ColId != 0 {
+		for _, col := range replay.original.Cols {
+			if col != nil && col.ColId == source.ColId {
+				oldCol = col
+				break
+			}
+		}
+	}
+	if oldCol == nil {
+		oldCol = FindColumn(replay.original.Cols, source.Name)
+	}
+	if oldCol == nil || oldCol.Default == nil || !isFoldedDefaultExpr(oldCol.Default.Expr) {
+		return nil, nil
+	}
+	candidate, err := preserveUnchangedJSONDecimalDefault(bindCtx, oldCol, defaultDef, colType, proc, replay.original.Cols)
+	if err != nil || candidate == nil || !proto.Equal(candidate.Expr, source.Default.Expr) {
+		return nil, nil
+	}
+	return candidate, nil
 }
 
 // Both trees bind the same retained expression. Keep newly bound inputs

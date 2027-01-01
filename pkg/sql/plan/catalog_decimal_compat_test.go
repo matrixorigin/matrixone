@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -777,43 +778,101 @@ func checkHistoricalJSONDecimal(t *testing.T, expr *pb.Expr, divergent string) {
 }
 
 func TestStoredJSONDecimalWritePlans(t *testing.T) {
-	mock := newCheckAlterOptimizer(t, "create table json_prices("+jsonPricesColumns+", k json, id int primary key)")
+	fixture := readJSONPrices(t)
 	old := new(pb.TableDef)
-	require.NoError(t, old.Unmarshal(readJSONPrices(t).Table))
-	source := mock.ctxt.tables["json_prices"]
-	// The engine supplies both fields. Without the ordinary relation kind,
-	// INSERT takes the internal index-table path.
-	source.TableType = catalog.SystemOrdinaryRel
-	source.Cols = append(source.Cols, MakeRowIdColDef())
-	source.Name2ColIndex = make(map[string]int32)
-	for i, col := range source.Cols {
-		col.ColId = uint64(i + 1)
-		source.Name2ColIndex[col.Name] = int32(i)
-		if col.GeneratedCol != nil {
-			col.GeneratedCol = FindColumn(old.Cols, col.Name).GeneratedCol
+	require.NoError(t, old.Unmarshal(fixture.Table))
+	freshWant := []string{"1000000000000000.01", "1000000000000000.02", "2.50", "-1.01"}
+	for _, legacy := range []bool{true, false} {
+		mode := "fresh"
+		if legacy {
+			mode = "v429"
 		}
-	}
-	for _, sql := range []string{
-		"insert into json_prices(j,id) select k,id+1 from json_prices",
-		"update json_prices set j=k",
-	} {
-		t.Run(sql, func(t *testing.T) {
-			query := mustPlan(t, mock, sql).GetQuery()
-			var implicit, explicit bool
-			for _, node := range query.Nodes {
-				for _, expr := range node.ProjectList {
-					require.NoError(t, pb.VisitExprTree(expr, func(e *pb.Expr) error {
-						if isJSONDecimalConversion(e) {
-							implicit = implicit || isCastOverload(e, 0)
-							explicit = explicit || isCastOverload(e, 1)
-							require.True(t, isCastOverload(e, 0) || isCastOverload(e, 1))
-						}
-						return nil
-					}))
+		t.Run(mode, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table json_prices("+jsonPricesColumns+", k json, id int primary key)")
+			source := mock.ctxt.tables["json_prices"]
+			// The engine supplies both fields. Without the ordinary relation kind,
+			// INSERT takes the internal index-table path.
+			source.TableType = catalog.SystemOrdinaryRel
+			source.Cols = append(source.Cols, MakeRowIdColDef())
+			source.Name2ColIndex = make(map[string]int32)
+			for i, col := range source.Cols {
+				col.ColId = uint64(i + 1)
+				source.Name2ColIndex[col.Name] = int32(i)
+				if legacy && col.GeneratedCol != nil {
+					col.GeneratedCol = FindColumn(old.Cols, col.Name).GeneratedCol
 				}
 			}
-			require.True(t, implicit)
-			require.True(t, explicit)
+			for _, sql := range []string{
+				"insert into json_prices(j,id) select k,id+1 from json_prices",
+				"update json_prices set j=k",
+			} {
+				t.Run(sql, func(t *testing.T) {
+					query := mustPlan(t, mock, sql).GetQuery()
+					var implicit, explicit bool
+					var conversions []*pb.Expr
+					for _, node := range query.Nodes {
+						for _, expr := range node.ProjectList {
+							require.NoError(t, pb.VisitExprTree(expr, func(e *pb.Expr) error {
+								if isJSONDecimalConversion(e) {
+									conversions = append(conversions, e)
+									if legacy {
+										implicit = implicit || isCastOverload(e, 0)
+										explicit = explicit || isCastOverload(e, 1)
+										require.True(t, isCastOverload(e, 0) || isCastOverload(e, 1))
+									} else {
+										require.False(t, isCastOverload(e, 0) || isCastOverload(e, 1))
+									}
+								}
+								return nil
+							}))
+						}
+					}
+					require.NotEmpty(t, conversions)
+					require.Zero(t, len(conversions)%3)
+					if legacy {
+						require.True(t, implicit)
+						require.True(t, explicit)
+					}
+					// Evaluate each planned write-side conversion against the v4.2.9
+					// fixture inputs and compare against existing v4.2.9 rows vs fresh control.
+					proc := testutil.NewPlanProcess(t)
+					rows := len(fixture.Inputs)
+					if legacy {
+						// Last input (-1.005) diverges between v4.2.9 and pre-exact main.
+						rows--
+					}
+					rawInput := jsonDecimalInput(t, proc, fixture.Inputs[:rows]...)
+					colNames := []string{"a", "b", "c"}
+					for idx, conv := range conversions {
+						colName := colNames[idx%3]
+						expr := DeepCopyExpr(conv)
+						// Bind the conversion's ColRef directly to the single JSON vector.
+						require.NoError(t, pb.VisitExprTree(expr, func(e *pb.Expr) error {
+							if col := e.GetCol(); col != nil {
+								col.RelPos, col.ColPos = 0, 0
+							}
+							return nil
+						}))
+						exec := mustNewExecutor(t, proc, expr)
+						out, err := exec.Eval(proc, []*batch.Batch{rawInput}, nil)
+						require.NoError(t, err)
+						want := freshWant[:rows]
+						if legacy {
+							want = fixture.Rows[colName][:rows]
+						}
+						require.Len(t, want, rows)
+						for row, expected := range want {
+							require.False(t, out.IsNull(uint64(row)))
+							if out.GetType().Oid == types.T_decimal128 {
+								require.Equal(t, expected, vector.GetFixedAtWithTypeCheck[types.Decimal128](out, row).Format(2))
+							} else {
+								require.Equal(t, expected, vector.GetFixedAtWithTypeCheck[types.Decimal64](out, row).Format(2))
+							}
+						}
+						exec.Free()
+					}
+				})
+			}
 		})
 	}
 }
@@ -930,6 +989,338 @@ func TestJSONDecimalRetainedClauses(t *testing.T) {
 				require.Equal(t, tc.want, fmt.Sprint(vector.GetFixedAtWithTypeCheck[bool](out, 0)))
 			} else {
 				require.Equal(t, tc.want, formatDecimalResult(out))
+			}
+		})
+	}
+}
+
+type foldedJSONDecimalFixture struct {
+	label string
+	decl  string
+	table []byte
+}
+
+func loadFoldedJSONDecimalFixtures(t *testing.T) []foldedJSONDecimalFixture {
+	t.Helper()
+	var cases []foldedJSONDecimalFixture
+	{
+		data, err := os.ReadFile("testdata/json_decimal_pre_exact.json")
+		require.NoError(t, err)
+		var items []struct {
+			SQL  string
+			Base []byte
+		}
+		require.NoError(t, json.Unmarshal(data, &items))
+		for i, item := range items {
+			decl := strings.TrimSuffix(strings.SplitN(item.SQL, "prc(a ", 2)[1], ")")
+			cases = append(cases, foldedJSONDecimalFixture{
+				label: fmt.Sprintf("pre_exactBase%d", i),
+				decl:  decl,
+				table: item.Base,
+			})
+		}
+	}
+	{
+		data, err := os.ReadFile("testdata/json_decimal_defaults.json")
+		require.NoError(t, err)
+		var items []struct {
+			SQL, Name     string
+			Release, Base []byte
+		}
+		require.NoError(t, json.Unmarshal(data, &items))
+		for i, item := range items {
+			decl := strings.TrimSuffix(strings.SplitN(item.SQL, "prc(a ", 2)[1], ")")
+			cases = append(cases,
+				foldedJSONDecimalFixture{label: fmt.Sprintf("defaultsRelease%d", i), decl: decl, table: item.Release},
+				foldedJSONDecimalFixture{label: fmt.Sprintf("defaultsBase%d", i), decl: decl, table: item.Base},
+			)
+		}
+	}
+	{
+		data, err := os.ReadFile("testdata/json_decimal_replay.json")
+		require.NoError(t, err)
+		var items map[string][]byte
+		require.NoError(t, json.Unmarshal(data, &items))
+		for _, item := range []struct{ label, decl string }{
+			{"explicit", `decimal(24,0) default (cast(cast('"1e24"' as json) as decimal(24,0)))`},
+			{"implicit", `decimal(24,0) default (json_extract('{"p":"1e24"}', '$.p'))`},
+			{"nested", `decimal(24,0) default (abs(cast(cast('"-1e24"' as json) as decimal(24,0))))`},
+		} {
+			cases = append(cases, foldedJSONDecimalFixture{
+				label: item.label,
+				decl:  item.decl,
+				table: items[item.label],
+			})
+		}
+	}
+	require.Len(t, cases, 14)
+	return cases
+}
+
+func evalDefaultAssignmentValue(t *testing.T, col *pb.ColDef, proc *process.Process) string {
+	t.Helper()
+	expr, err := getDefaultExprForAssignment(t.Context(), col, "tpch", proc, false)
+	require.NoError(t, err)
+	exec := mustNewExecutor(t, proc, DeepCopyExpr(expr))
+	defer exec.Free()
+	out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+	require.NoError(t, err)
+	require.False(t, out.IsNull(0))
+	if out.GetType().Oid.IsDecimal() {
+		return formatDecimalResult(out)
+	}
+	return out.GetStringAt(0)
+}
+
+func prepareSerializedFoldedTable(t *testing.T, raw []byte, decl string) (*MockOptimizer, *pb.TableDef) {
+	t.Helper()
+	mock := newCheckAlterOptimizer(t, "create table prc(a decimal(16,2))")
+	proc := mock.ctxt.GetProcess()
+	def := new(pb.TableDef)
+	require.NoError(t, def.Unmarshal(raw))
+	def.TblId = 25387
+	def.TableType = catalog.SystemOrdinaryRel
+	def.Createsql = "create table prc(a " + decl + ")"
+	def.Name2ColIndex = make(map[string]int32)
+	for i, col := range def.Cols {
+		col.ColId = uint64(i + 1)
+		def.Name2ColIndex[col.Name] = int32(i)
+	}
+	require.NoError(t, MigrateLegacyFloatStringTableDef(&mock.ctxt, def))
+	require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), proc, def))
+	mock.ctxt.tables[def.Name] = def
+	return mock, def
+}
+
+// Verify all 14 authentic serialized folded historical defaults (pre-exact main,
+// v4.2.9 release, and 1e24 overflow fixtures) preserve their stored literal
+// across COPY/INPLACE MODIFY, CHANGE, rename, comment, and unrelated ALTER,
+// while fresh replacement defaults bind under exact decimal semantics.
+func TestJSONDecimalFoldedDefaultAlter(t *testing.T) {
+	cases := loadFoldedJSONDecimalFixtures(t)
+	for _, f := range cases {
+		for _, op := range []string{"copy", "rename", "inplace_modify", "inplace_change", "control", "replace"} {
+			t.Run(f.label+"/"+op, func(t *testing.T) {
+				mock, def := prepareSerializedFoldedTable(t, f.table, f.decl)
+				proc := mock.ctxt.GetProcess()
+				lit := def.Cols[0].Default.Expr.GetLit()
+				require.NotNil(t, lit, "fixture must exercise a folded literal default")
+				require.Nil(t, lit.GetSrc(), "folded decimal literal carries no Src")
+				before := evalDefaultAssignmentValue(t, def.Cols[0], proc)
+
+				colTypeDecl := strings.SplitN(f.decl, " default", 2)[0]
+				var action string
+				switch op {
+				case "copy":
+					action = "algorithm=copy, modify a " + f.decl + " comment 'price'"
+				case "rename":
+					action = "algorithm=copy, change a price " + f.decl
+				case "inplace_modify":
+					action = "algorithm=inplace, modify a " + f.decl + " comment 'price'"
+				case "inplace_change":
+					action = "algorithm=inplace, change a a " + f.decl + " comment 'price'"
+				case "control":
+					action = "algorithm=copy, add column k int"
+				case "replace":
+					action = "algorithm=copy, modify a " + colTypeDecl + ` default (cast(cast('"2.004999999999999999"' as json) as decimal(16,2)))`
+				}
+				alter := mustPlan(t, mock, "alter table prc "+action).GetDdl().GetAlterTable()
+				require.NotNil(t, alter.CopyTableDef)
+
+				tables := []*pb.TableDef{alter.CopyTableDef}
+				if op != "inplace_modify" && op != "inplace_change" {
+					ctx, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), def, alter.CopyTableDef)
+					require.NoError(t, err)
+					mock.ctxt.SetContext(ctx)
+					rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql).GetDdl().GetCreateTable().TableDef
+					tables = append(tables, rebuilt)
+				}
+				colName := "a"
+				if op == "rename" {
+					colName = "price"
+				}
+				for _, tbl := range tables {
+					col := FindColumn(tbl.Cols, colName)
+					require.NotNil(t, col)
+					got := evalDefaultAssignmentValue(t, col, proc)
+					if op == "replace" {
+						want := "2.00"
+						if col.Typ.Scale == 0 {
+							want = "2"
+						}
+						require.Equal(t, want, got)
+					} else {
+						require.Equal(t, before, got)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Verify type-change retargeting and range/domain validation when repeating an
+// unchanged folded historical JSON decimal default in MODIFY or CHANGE.
+func TestJSONDecimalFoldedDefaultRetarget(t *testing.T) {
+	cases := loadFoldedJSONDecimalFixtures(t)
+	byLabel := make(map[string]foldedJSONDecimalFixture, len(cases))
+	for _, c := range cases {
+		byLabel[c.label] = c
+	}
+
+	type retargetCase struct {
+		name      string
+		fixture   string
+		clause    string
+		colName   string
+		want      string
+		wantScale int32
+		wantErr   string
+		notNull   bool
+	}
+	pre0 := byLabel["pre_exactBase0"]
+	pre3 := byLabel["pre_exactBase3"]
+	exp := byLabel["explicit"]
+	imp := byLabel["implicit"]
+	nes := byLabel["nested"]
+
+	tests := []retargetCase{
+		{
+			name:      "widen_decimal64_to_decimal128",
+			fixture:   "pre_exactBase0",
+			clause:    "algorithm=copy, modify a decimal(22,2) " + strings.SplitN(pre0.decl, " ", 2)[1],
+			colName:   "a",
+			want:      "1.01",
+			wantScale: 2,
+		},
+		{
+			name:      "rename_and_widen_scale_explicit_cast",
+			fixture:   "pre_exactBase0",
+			clause:    "algorithm=copy, change a price decimal(22,4) " + strings.SplitN(pre0.decl, " ", 2)[1],
+			colName:   "price",
+			want:      "1.0100",
+			wantScale: 4,
+		},
+		{
+			name:      "not_null_preserves_literal",
+			fixture:   "pre_exactBase0",
+			clause:    "algorithm=copy, modify a decimal(16,2) not null " + strings.SplitN(pre0.decl, " ", 2)[1],
+			colName:   "a",
+			want:      "1.01",
+			wantScale: 2,
+			notNull:   true,
+		},
+		{
+			name:      "unsigned_positive_preserved",
+			fixture:   "pre_exactBase0",
+			clause:    "algorithm=copy, modify a decimal(16,2) unsigned " + strings.SplitN(pre0.decl, " ", 2)[1],
+			colName:   "a",
+			want:      "1.01",
+			wantScale: 2,
+		},
+		{
+			name:    "unsigned_negative_rejected",
+			fixture: "pre_exactBase3",
+			clause:  "algorithm=copy, modify a decimal(16,2) unsigned " + strings.SplitN(pre3.decl, " ", 2)[1],
+			wantErr: "Invalid default value",
+		},
+		{
+			name:    "explicit_cast_to_varchar_preserved",
+			fixture: "pre_exactBase0",
+			clause:  "algorithm=copy, modify a varchar(16) " + strings.SplitN(pre0.decl, " ", 2)[1],
+			colName: "a",
+			want:    "1.01",
+		},
+		{
+			name:    "explicit_cast_to_narrow_varchar_rejected",
+			fixture: "pre_exactBase0",
+			clause:  "algorithm=copy, modify a varchar(2) " + strings.SplitN(pre0.decl, " ", 2)[1],
+			wantErr: "Invalid default value",
+		},
+		{
+			name:      "widen_explicit_overflow_preserved",
+			fixture:   "explicit",
+			clause:    "algorithm=copy, modify a decimal(30,0) " + strings.SplitN(exp.decl, " ", 2)[1],
+			colName:   "a",
+			want:      "999999999999999983222784",
+			wantScale: 0,
+		},
+		{
+			name:      "widen_implicit_overflow_preserved",
+			fixture:   "implicit",
+			clause:    "algorithm=copy, modify a decimal(30,0) " + strings.SplitN(imp.decl, " ", 2)[1],
+			colName:   "a",
+			want:      "999999999999999983222784",
+			wantScale: 0,
+		},
+		{
+			name:      "widen_nested_overflow_preserved",
+			fixture:   "nested",
+			clause:    "algorithm=copy, modify a decimal(30,0) " + strings.SplitN(nes.decl, " ", 2)[1],
+			colName:   "a",
+			want:      "999999999999999983222784",
+			wantScale: 0,
+		},
+		{
+			name:    "narrow_explicit_overflow_rejected",
+			fixture: "explicit",
+			clause:  "algorithm=copy, modify a decimal(16,2) " + strings.SplitN(exp.decl, " ", 2)[1],
+			wantErr: "beyond the range",
+		},
+		{
+			name:    "narrow_implicit_same_scale_overflow_rejected",
+			fixture: "implicit",
+			clause:  "algorithm=copy, modify a decimal(16,0) " + strings.SplitN(imp.decl, " ", 2)[1],
+			wantErr: "beyond the range",
+		},
+		{
+			name:    "narrow_implicit_overflow_rejected",
+			fixture: "implicit",
+			clause:  "algorithm=copy, modify a decimal(16,2) " + strings.SplitN(imp.decl, " ", 2)[1],
+			wantErr: "Decimal64",
+		},
+		{
+			name:    "narrow_nested_overflow_rejected",
+			fixture: "nested",
+			clause:  "algorithm=copy, modify a decimal(16,2) " + strings.SplitN(nes.decl, " ", 2)[1],
+			wantErr: "beyond the range",
+		},
+		{
+			name:    "implicit_to_varchar_rebinds_json_as_text",
+			fixture: "implicit",
+			clause:  "algorithm=copy, modify a varchar(32) " + strings.SplitN(imp.decl, " ", 2)[1],
+			colName: "a",
+			want:    `1e24`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := byLabel[tc.fixture]
+			mock, def := prepareSerializedFoldedTable(t, f.table, f.decl)
+			proc := mock.ctxt.GetProcess()
+			sql := "alter table prc " + tc.clause
+			if tc.wantErr != "" {
+				_, err := runOneStmt(mock, t, sql)
+				require.Error(t, err)
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			alter := mustPlan(t, mock, sql).GetDdl().GetAlterTable()
+			require.NotNil(t, alter.CopyTableDef)
+			ctx, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), def, alter.CopyTableDef)
+			require.NoError(t, err)
+			mock.ctxt.SetContext(ctx)
+			rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql).GetDdl().GetCreateTable().TableDef
+			for _, tbl := range []*pb.TableDef{alter.CopyTableDef, rebuilt} {
+				col := FindColumn(tbl.Cols, tc.colName)
+				require.NotNil(t, col)
+				if tc.notNull {
+					require.False(t, col.Default.NullAbility)
+				}
+				if col.Typ.Id == int32(types.T_decimal64) || col.Typ.Id == int32(types.T_decimal128) {
+					require.Equal(t, tc.wantScale, col.Typ.Scale)
+				}
+				require.Equal(t, tc.want, evalDefaultAssignmentValue(t, col, proc))
 			}
 		})
 	}

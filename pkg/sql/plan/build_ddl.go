@@ -4308,9 +4308,13 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 							defaultDef = &copy
 						}
 						source := crc32CopyColumn(replay, colName)
-						defaultValue, err = buildDefaultExprWithColumns(ddlExpressionContext(ctx, ctx.GetContext()), defaultDef, colType, ctx.GetProcess(), allColDefs, source)
-						if err == nil && source != nil {
-							err = preserveRetainedJSONDecimalCasts(ctx.GetContext(), source.GetDefault().GetExpr(), defaultValue.GetExpr())
+						bindCtx := ddlExpressionContext(ctx, ctx.GetContext())
+						defaultValue, err = replayPreservedJSONDecimalDefault(bindCtx, replay, source, defaultDef, colType, ctx.GetProcess())
+						if err == nil && defaultValue == nil {
+							defaultValue, err = buildDefaultExprWithColumns(bindCtx, defaultDef, colType, ctx.GetProcess(), allColDefs, source)
+							if err == nil && source != nil {
+								err = preserveRetainedJSONDecimalCasts(ctx.GetContext(), source.GetDefault().GetExpr(), defaultValue.GetExpr())
+							}
 						}
 					}
 				}

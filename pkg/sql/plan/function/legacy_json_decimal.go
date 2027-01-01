@@ -26,7 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// v4.2-dev already owns CAST 12 (numeric prefix) and 13 (float widening).
+// CAST 12 is TextTimeCastOverload on main (and numeric prefix on 4.2-dev);
+// CAST 13 is float widening on 4.2-dev.
 // v4.2.9 persisted CAST 0 for assignments and CAST 1 for explicit decimals.
 const exactJSONDecimalCastOverload = 14
 
