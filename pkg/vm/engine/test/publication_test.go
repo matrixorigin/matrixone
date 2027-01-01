@@ -2320,6 +2320,22 @@ func TestExecuteIterationWithCommitFailedInjection(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func withCCPRGCTxn(t *testing.T, ctx context.Context, eng *testutil.TestDisttaeEngine, fn func(client.TxnOperator)) {
+	t.Helper()
+	txn, err := eng.NewTxnOperator(ctx, eng.Now())
+	require.NoError(t, err)
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackWorkspaceTestTxn(t, context.WithoutCancel(ctx), txn.Rollback)
+		}
+	}()
+
+	fn(txn)
+	require.NoError(t, txn.Commit(ctx))
+	committed = true
+}
+
 func TestCCPRGC(t *testing.T) {
 	catalog.SetupDefines("")
 
@@ -2392,6 +2408,7 @@ func TestCCPRGC(t *testing.T) {
 		{"RecentlyDroppedTask", publication.SubscriptionStateDropped, "date_sub(now(), interval 1 hour)", 1},
 		{"DroppedTaskWithoutTimestamp", publication.SubscriptionStateDropped, "NULL", 1},
 		{"RunningTask", publication.SubscriptionStateRunning, "NULL", 1},
+		{"RunningTaskWithOldTimestamp", publication.SubscriptionStateRunning, "date_sub(now(), interval 48 hour)", 1},
 		{"ErrorTask", publication.SubscriptionStateError, "NULL", 1},
 		{"PauseTask", publication.SubscriptionStatePause, "NULL", 1},
 	}
@@ -2432,24 +2449,19 @@ func TestCCPRGC(t *testing.T) {
 				taskID,
 			)
 
-			txn, err := disttaeEngine.NewTxnOperator(ctxWithTimeout, disttaeEngine.Now())
-			require.NoError(t, err)
+			withCCPRGCTxn(t, ctxWithTimeout, disttaeEngine, func(txn client.TxnOperator) {
+				res, err := exec.Exec(ctxWithTimeout, checkRecordSQL, executor.Options{}.WithTxn(txn))
+				require.NoError(t, err)
+				defer res.Close()
 
-			res, err := exec.Exec(ctxWithTimeout, checkRecordSQL, executor.Options{}.WithTxn(txn))
-			require.NoError(t, err)
-			defer res.Close()
-
-			recordCount := int64(-1)
-			res.ReadRows(func(rows int, cols []*vector.Vector) bool {
-				require.Equal(t, 1, rows)
-				recordCount = vector.GetFixedAtWithTypeCheck[int64](cols[0], 0)
-				return true
+				recordCount := int64(-1)
+				res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+					require.Equal(t, 1, rows)
+					recordCount = vector.GetFixedAtWithTypeCheck[int64](cols[0], 0)
+					return true
+				})
+				require.Equal(t, tc.want, recordCount, "remaining mo_ccpr_log rows after GC")
 			})
-
-			require.Equal(t, tc.want, recordCount, "remaining mo_ccpr_log rows after GC")
-
-			err = txn.Commit(ctxWithTimeout)
-			require.NoError(t, err)
 		})
 	}
 }
@@ -4292,32 +4304,21 @@ func TestCCPRExecutorWithGC(t *testing.T) {
 	schema.Name = srcTableName
 
 	// Create database and table in source account
-	txn, err := disttaeEngine.NewTxnOperator(srcCtxWithTimeout, disttaeEngine.Now())
-	require.NoError(t, err)
-
-	err = disttaeEngine.Engine.Create(srcCtxWithTimeout, srcDBName, txn)
-	require.NoError(t, err)
-
-	db, err := disttaeEngine.Engine.Database(srcCtxWithTimeout, srcDBName, txn)
-	require.NoError(t, err)
-
-	defs, err := testutil.EngineTableDefBySchema(schema)
-	require.NoError(t, err)
-
-	err = db.Create(srcCtxWithTimeout, srcTableName, defs)
-	require.NoError(t, err)
-
-	rel, err := db.Relation(srcCtxWithTimeout, srcTableName, nil)
-	require.NoError(t, err)
-
-	// Insert data into source table
 	bat := catalog2.MockBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat))
-	require.NoError(t, err)
+	withCCPRGCTxn(t, srcCtxWithTimeout, disttaeEngine, func(txn client.TxnOperator) {
+		require.NoError(t, disttaeEngine.Engine.Create(srcCtxWithTimeout, srcDBName, txn))
+		db, err := disttaeEngine.Engine.Database(srcCtxWithTimeout, srcDBName, txn)
+		require.NoError(t, err)
 
-	err = txn.Commit(srcCtxWithTimeout)
-	require.NoError(t, err)
+		defs, err := testutil.EngineTableDefBySchema(schema)
+		require.NoError(t, err)
+		require.NoError(t, db.Create(srcCtxWithTimeout, srcTableName, defs))
+
+		rel, err := db.Relation(srcCtxWithTimeout, srcTableName, nil)
+		require.NoError(t, err)
+		require.NoError(t, rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat)))
+	})
 
 	// Force checkpoint after inserting data
 	err = taeHandler.GetDB().ForceCheckpoint(srcCtxWithTimeout, types.TimestampToTS(disttaeEngine.Now()))
@@ -4425,34 +4426,29 @@ func TestCCPRExecutorWithGC(t *testing.T) {
 	startTime := time.Now()
 	var completed bool
 
+	querySQL := fmt.Sprintf(
+		`SELECT iteration_state, iteration_lsn FROM mo_catalog.mo_ccpr_log WHERE task_id = '%s'`,
+		taskID,
+	)
+	querySystemCtx := context.WithValue(destCtxWithTimeout, defines.TenantIDKey{}, catalog.System_Account)
 	for time.Since(startTime) < maxWaitTime {
-		querySQL := fmt.Sprintf(
-			`SELECT iteration_state, iteration_lsn FROM mo_catalog.mo_ccpr_log WHERE task_id = '%s'`,
-			taskID,
-		)
+		withCCPRGCTxn(t, querySystemCtx, disttaeEngine, func(txn client.TxnOperator) {
+			res, err := sqlExec.Exec(querySystemCtx, querySQL, executor.Options{}.WithTxn(txn))
+			require.NoError(t, err)
+			defer res.Close()
 
-		querySystemCtx := context.WithValue(destCtxWithTimeout, defines.TenantIDKey{}, catalog.System_Account)
-		txn, err := disttaeEngine.NewTxnOperator(querySystemCtx, disttaeEngine.Now())
-		require.NoError(t, err)
+			res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+				if rows > 0 {
+					state := vector.GetFixedAtWithTypeCheck[int8](cols[0], 0)
+					lsn := vector.GetFixedAtWithTypeCheck[int64](cols[1], 0)
 
-		res, err := sqlExec.Exec(querySystemCtx, querySQL, executor.Options{}.WithTxn(txn))
-		require.NoError(t, err)
-
-		res.ReadRows(func(rows int, cols []*vector.Vector) bool {
-			if rows > 0 {
-				state := vector.GetFixedAtWithTypeCheck[int8](cols[0], 0)
-				lsn := vector.GetFixedAtWithTypeCheck[int64](cols[1], 0)
-
-				if state == publication.IterationStateCompleted && lsn == int64(iterationLSN+1) {
-					completed = true
+					if state == publication.IterationStateCompleted && lsn == int64(iterationLSN+1) {
+						completed = true
+					}
 				}
-			}
-			return true
+				return true
+			})
 		})
-		res.Close()
-
-		err = txn.Commit(querySystemCtx)
-		require.NoError(t, err)
 
 		if completed {
 			break
