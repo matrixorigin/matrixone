@@ -67,7 +67,7 @@ func TestCatalogReadResultsReleaseBatchOwnership(t *testing.T) {
 				name: "second read error releases first result",
 				exec: func(t *testing.T, call int, firstMP, _ *mpool.MPool) (executor.Result, error) {
 					if call == 1 {
-						return newRowIDResult(t, firstMP, types.RandomRowid()), nil
+						return newAlterRowResult(t, firstMP, types.RandomRowid()), nil
 					}
 					return executor.Result{}, readErr
 				},
@@ -78,7 +78,7 @@ func TestCatalogReadResultsReleaseBatchOwnership(t *testing.T) {
 				name: "panic after second read releases both distinct results",
 				exec: func(t *testing.T, call int, firstMP, secondMP *mpool.MPool) (executor.Result, error) {
 					if call == 1 {
-						return newRowIDResult(t, firstMP, types.RandomRowid()), nil
+						return newAlterRowResult(t, firstMP, types.RandomRowid()), nil
 					}
 					return newRowIDResult(t, secondMP, types.RandomRowid(), types.RandomRowid()), nil
 				},
@@ -89,7 +89,7 @@ func TestCatalogReadResultsReleaseBatchOwnership(t *testing.T) {
 				name: "successful delete retains copied rowids in catalog writes",
 				exec: func(t *testing.T, call int, firstMP, secondMP *mpool.MPool) (executor.Result, error) {
 					if call == 1 {
-						return newRowIDResult(t, firstMP, successTableRowID), nil
+						return newAlterRowResult(t, firstMP, successTableRowID), nil
 					}
 					return newRowIDResult(t, secondMP, successColumnRowID), nil
 				},
@@ -102,7 +102,7 @@ func TestCatalogReadResultsReleaseBatchOwnership(t *testing.T) {
 				name: "write error after second read releases both distinct results",
 				exec: func(t *testing.T, call int, firstMP, secondMP *mpool.MPool) (executor.Result, error) {
 					if call == 1 {
-						return newRowIDResult(t, firstMP, failedWriteTableRowID), nil
+						return newAlterRowResult(t, firstMP, failedWriteTableRowID), nil
 					}
 					return newRowIDResult(t, secondMP, failedWriteColumnRowID), nil
 				},
@@ -134,7 +134,12 @@ func TestCatalogReadResultsReleaseBatchOwnership(t *testing.T) {
 				}
 
 				invoke := func() error {
-					err := db.deleteTable(ctx, "tbl", true, false)
+					var original tableCatalogOwnership
+					err := db.deleteTable(ctx, "tbl", &original, false)
+					if err == nil {
+						require.Equal(t, uint32(17), original.creator)
+						require.Equal(t, types.Timestamp(1234), original.createdTime)
+					}
 					return err
 				}
 				if tt.wantPanic != "" {
@@ -280,6 +285,18 @@ func newResultOwnershipFixture(
 		)
 	}
 	return eng, db, txn, defines.AttachAccountId(context.Background(), 1)
+}
+
+func newAlterRowResult(t *testing.T, mp *mpool.MPool, row types.Rowid) executor.Result {
+	t.Helper()
+	result := executor.NewMemResult([]types.Type{types.T_Rowid.ToType(), types.T_uint32.ToType(), types.T_timestamp.ToType()}, mp)
+	result.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendFixedRows(result, 0, []types.Rowid{row}))
+	require.NoError(t, executor.AppendFixedRows(result, 1, []uint32{17}))
+	require.NoError(t, executor.AppendFixedRows(result, 2, []types.Timestamp{1234}))
+	res := result.GetResult()
+	t.Cleanup(res.Close)
+	return res
 }
 
 func newRowIDResult(t *testing.T, mp *mpool.MPool, rowIDs ...types.Rowid) executor.Result {

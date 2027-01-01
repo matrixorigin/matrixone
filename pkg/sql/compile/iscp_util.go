@@ -246,7 +246,12 @@ func drainIndexCdcTaskConsumer(
 	if tableID == 0 {
 		tableID = tableDef.TblId
 	}
-	key := iscp.NewJobRuntimeKey(accountID, tableID, jobName, jobID)
+	return c.drainIndexJob(iscp.NewJobRuntimeKey(accountID, tableID, jobName, jobID))
+}
+
+func (c *Compile) drainIndexJob(key iscp.JobRuntimeKey) error {
+	accountID, tableID, jobName, jobID := key.AccountID, key.TableID, key.JobName, key.JobID
+	var err error
 	logutil.Infof("drain index cdc task consumer: accountID=%d tableID=%d jobName=%s jobID=%d", accountID, tableID, jobName, jobID)
 	readyCtx, cancel := context.WithTimeout(c.proc.Ctx, iscpDrainReadyTimeout)
 	defer cancel()
