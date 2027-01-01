@@ -363,7 +363,10 @@ func (idx *Index) searchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter
 // SearchText tokenizes query with tok and runs an NL exact-phrase search across
 // the index.
 func (idx *Index) SearchText(query []byte, tok tokenizer.Tokenizer, algo ScoreAlgo, k int, filter *prefilter) ([]Result, error) {
-	slots := tokenizePhraseSlots(tok, query)
+	slots, err := tokenizePhraseSlots(tok, query)
+	if err != nil {
+		return nil, err
+	}
 	if len(slots) > MaxPhraseSlots {
 		return nil, errPhraseTooLong(len(slots))
 	}
@@ -1438,14 +1441,26 @@ func (idx *Index) ReconstructLiveDocs(positionFree bool) iter.Seq2[TokenizedDoc,
 			if len(buckets) == 0 {
 				continue
 			}
+			var decodeErr error
 			err := seg.forEachPosting(func(term string, tp *termPostings) {
-				docs := tp.materializeDocIDs() // docIDs (block-compressed on load)
+				if decodeErr != nil {
+					return
+				}
+				docs, derr := tp.materializeDocIDsChecked(int64(nd))
+				if derr != nil {
+					decodeErr = derr
+					return
+				}
 				if positionFree {
 					// A position-free segment has no positions: reconstruct each doc's terms
 					// from tf — emit the term tf times with a synthetic ascending position.
 					// Order is irrelevant (the position-free rebuild drops positions again),
 					// but tf is preserved so BM25 ranking is unchanged.
-					tfs := tp.materializeTfs()
+					tfs, terr := tp.materializeTfsChecked()
+					if terr != nil {
+						decodeErr = terr
+						return
+					}
 					for i, ord := range docs {
 						if _, ok := buckets[ord]; !ok {
 							continue
@@ -1456,7 +1471,11 @@ func (idx *Index) ReconstructLiveDocs(positionFree bool) iter.Seq2[TokenizedDoc,
 					}
 					return
 				}
-				mat := tp.materializePositions() // decode this term's positions once
+				mat, perr := tp.materializePositionsChecked() // decode this term's positions once
+				if perr != nil {
+					decodeErr = perr
+					return
+				}
 				for i, ord := range docs {
 					if _, ok := buckets[ord]; !ok {
 						continue
@@ -1466,6 +1485,9 @@ func (idx *Index) ReconstructLiveDocs(positionFree bool) iter.Seq2[TokenizedDoc,
 					}
 				}
 			})
+			if err == nil {
+				err = decodeErr
+			}
 			if err != nil {
 				yield(TokenizedDoc{}, err)
 				return

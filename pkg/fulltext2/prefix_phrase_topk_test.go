@@ -84,8 +84,13 @@ func prefixPhraseParityIndex(t *testing.T, loaded bool) (*Index, *prefilter) {
 func prefixPhraseParityIndexWithUpdates(t *testing.T, loaded, dirty bool) (*Index, *prefilter) {
 	tokenize, err := CdcTokenizer(ParserDefault)
 	require.NoError(t, err)
+	mustTok := func(s string) []WordPos {
+		wps, terr := tokenize(s)
+		require.NoError(t, terr)
+		return wps
+	}
 	// Term order puts bard's later byte position before bark's earlier ones.
-	rich := append(tokenize("foo bark barge bark foo foo bard bazooka"),
+	rich := append(mustTok("foo bark barge bark foo foo bard bazooka"),
 		WordPos{Word: "foo", Pos: 100}, WordPos{Word: "中国人", Pos: 104}, WordPos{Word: "bar", Pos: 108})
 	const segmentCount = 8
 	segments := make([]*Segment, 0, segmentCount)
@@ -107,7 +112,7 @@ func prefixPhraseParityIndexWithUpdates(t *testing.T, loaded, dirty bool) (*Inde
 		}
 		add(int64(100+10*si), 1+si%3, status)
 		b.SetDoc(int64(101+10*si), []WordPos{{Word: "barn"}, {Word: "中国文", Pos: 5}}, []any{nil, []byte("keep")})
-		b.SetDoc(int64(102+10*si), tokenize("other unrelated"), []any{nil, nil})
+		b.SetDoc(int64(102+10*si), mustTok("other unrelated"), []any{nil, nil})
 		switch si {
 		case 0:
 			for pk := int64(1); pk <= 4; pk++ {
@@ -503,16 +508,21 @@ func loadedPrefixPhraseCorpus(t testing.TB, segments, docs, fanout int) *Index {
 	t.Helper()
 	tokenize, err := CdcTokenizer(ParserDefault)
 	require.NoError(t, err)
-	texts := [][]WordPos{
-		tokenize("foo bark filler barge"),
-		tokenize("other"),
-		tokenize("foo bard"),
-		tokenize("foo bark foo bard foo barge"),
+	mustTok := func(s string) []WordPos {
+		wps, terr := tokenize(s)
+		require.NoError(t, terr)
+		return wps
 	}
-	selective := tokenize("foo bark rare bard")
+	texts := [][]WordPos{
+		mustTok("foo bark filler barge"),
+		mustTok("other"),
+		mustTok("foo bard"),
+		mustTok("foo bark foo bard foo barge"),
+	}
+	selective := mustTok("foo bark rare bard")
 	fanTerms := make([][]WordPos, fanout)
 	for i := range fanTerms {
-		fanTerms[i] = tokenize(fmt.Sprintf("foo fan%05d", i))
+		fanTerms[i] = mustTok(fmt.Sprintf("foo fan%05d", i))
 	}
 	all := make([]*Segment, segments)
 	for si := range all {

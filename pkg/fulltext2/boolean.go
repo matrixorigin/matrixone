@@ -350,6 +350,9 @@ func (s *Segment) searchConjunctiveTermsInto(clauses []clause, algo ScoreAlgo, k
 		stateByTerm[term] = si
 		clauseTermState[i] = si
 		iters = append(iters, it)
+		if it.err != nil {
+			return it.err
+		}
 		if driver < 0 || src.df < states[driver].it.df {
 			driver = si
 		}
@@ -382,6 +385,9 @@ func (s *Segment) searchConjunctiveTermsInto(clauses []clause, algo ScoreAlgo, k
 		if !allowed(allow, doc) {
 			driverIter.idx++
 			driverIter.refresh()
+			if driverIter.err != nil {
+				return driverIter.err
+			}
 			continue
 		}
 
@@ -389,11 +395,17 @@ func (s *Segment) searchConjunctiveTermsInto(clauses []clause, algo ScoreAlgo, k
 		for _, si := range probeOrder {
 			probe := states[si].it
 			probe.skipTo(doc)
+			if probe.err != nil {
+				return probe.err
+			}
 			if probe.atEnd() {
 				return nil
 			}
 			if probe.doc() != doc {
 				driverIter.skipTo(probe.doc())
+				if driverIter.err != nil {
+					return driverIter.err
+				}
 				matched = false
 				break
 			}
@@ -405,11 +417,21 @@ func (s *Segment) searchConjunctiveTermsInto(clauses []clause, algo ScoreAlgo, k
 		var score float32
 		for i, c := range clauses {
 			it := states[clauseTermState[i]].it
-			score += c.weight * s.scoreTerm(algo, float64(it.tf()), it.idf2, doc, avgDocLen)
+			tf := it.tf()
+			if it.err != nil {
+				return it.err
+			}
+			score += c.weight * s.scoreTerm(algo, float64(tf), it.idf2, doc, avgDocLen)
 		}
 		h.Push(segKey(si, doc), -score)
 		driverIter.idx++
 		driverIter.refresh()
+		if driverIter.err != nil {
+			return driverIter.err
+		}
+	}
+	if driverIter.err != nil {
+		return driverIter.err
 	}
 	if stop != nil && stop() {
 		return errStreamStopped
@@ -564,7 +586,7 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 		var docs [BlockSize]int64
 		var tfs [BlockSize]uint8
 		stopped := false
-		src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+		if err := src.eachBlockChecked(docs[:], tfs[:], func(d []int64, f []uint8) bool {
 			if stop != nil && stop() {
 				stopped = true
 				return false
@@ -577,7 +599,9 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 				emit(ord, w*s.scoreTerm(algo, float64(f[i]), idf2, ord, avgDocLen))
 			}
 			return true
-		})
+		}); err != nil {
+			return err
+		}
 		if stopped || (stop != nil && stop()) {
 			return errStreamStopped
 		}
@@ -633,7 +657,7 @@ func (s *Segment) evalPresenceWithBuf(c clause, gs *globalStats, dst docBitset, 
 			return nil
 		}
 		stopped := false
-		src.eachBlockDocs(docs, func(d []int64) bool {
+		if err := src.eachBlockDocsChecked(docs, func(d []int64) bool {
 			if stop != nil && stop() {
 				stopped = true
 				return false
@@ -642,7 +666,9 @@ func (s *Segment) evalPresenceWithBuf(c clause, gs *globalStats, dst docBitset, 
 				dst.set(int(ord))
 			}
 			return true
-		})
+		}); err != nil {
+			return err
+		}
 		if stopped || (stop != nil && stop()) {
 			return errStreamStopped
 		}
@@ -655,8 +681,12 @@ func (s *Segment) evalPresenceWithBuf(c clause, gs *globalStats, dst docBitset, 
 		}
 	case clausePrefix:
 		stopped := false
+		var decodeErr error
 		err := s.forEachPrefixSourceUntil(c.terms[0], stop, func(_ []byte, src termSource) {
-			src.eachBlockDocs(docs, func(d []int64) bool {
+			if decodeErr != nil {
+				return
+			}
+			if derr := src.eachBlockDocsChecked(docs, func(d []int64) bool {
 				if stop != nil && stop() {
 					stopped = true
 					return false
@@ -665,10 +695,15 @@ func (s *Segment) evalPresenceWithBuf(c clause, gs *globalStats, dst docBitset, 
 					dst.set(int(ord))
 				}
 				return true
-			})
+			}); derr != nil {
+				decodeErr = derr
+			}
 		})
 		if err != nil {
 			return err
+		}
+		if decodeErr != nil {
+			return decodeErr
 		}
 		if stopped || (stop != nil && stop()) {
 			return errStreamStopped
@@ -825,7 +860,11 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 	var docs [BlockSize]int64
 	var tfs [BlockSize]uint8
 	stopped := false
+	var decodeErr error
 	err := s.forEachPrefixSourceUntil(c.terms[0], stop, func(t []byte, src termSource) {
+		if decodeErr != nil {
+			return
+		}
 		var idf2 float64
 		if scored {
 			idf2 = gs.idfForDFBytes(s, t, src.df)
@@ -834,7 +873,7 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 				return
 			}
 		}
-		src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+		if derr := src.eachBlockChecked(docs[:], tfs[:], func(d []int64, f []uint8) bool {
 			if stop != nil && stop() {
 				stopped = true
 				return false
@@ -851,10 +890,15 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 				}
 			}
 			return true
-		})
+		}); derr != nil {
+			decodeErr = derr
+		}
 	})
 	if err != nil {
 		return err
+	}
+	if decodeErr != nil {
+		return decodeErr
 	}
 	if stopped || (stop != nil && stop()) {
 		return errStreamStopped
@@ -1059,7 +1103,10 @@ func rawToClause(rc rawClause, tok tokenizer.Tokenizer) (clause, bool, error) {
 	}
 	switch {
 	case rc.quoted:
-		slots := tokenizePhraseSlots(tok, []byte(rc.text))
+		slots, err := tokenizePhraseSlots(tok, []byte(rc.text))
+		if err != nil {
+			return clause{}, false, err
+		}
 		if len(slots) > MaxPhraseSlots {
 			return clause{}, false, errPhraseTooLong(len(slots))
 		}
@@ -1069,7 +1116,10 @@ func rawToClause(rc rawClause, tok tokenizer.Tokenizer) (clause, bool, error) {
 	case len(terms) == 1:
 		return clause{kind: clauseTerm, terms: terms, weight: w}, true, nil
 	default:
-		slots := tokenizePhraseSlots(tok, []byte(rc.text))
+		slots, err := tokenizePhraseSlots(tok, []byte(rc.text))
+		if err != nil {
+			return clause{}, false, err
+		}
 		if len(slots) > MaxPhraseSlots {
 			return clause{}, false, errPhraseTooLong(len(slots))
 		}
