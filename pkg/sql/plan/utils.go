@@ -8667,7 +8667,9 @@ func refreshPreparedPlanProjectionTypes(
 				switch col.RelPos {
 				case -1:
 					if int(col.ColPos) < len(node.GroupBy) && node.GroupBy[col.ColPos] != nil {
-						return node.GroupBy[col.ColPos].Typ, true
+						// A rolled-up key can emit NULL even when its input is NOT NULL.
+						return groupingFlagOutputType(node.GroupBy[col.ColPos].Typ,
+							node.GroupingFlag, col.ColPos, IsSortRollupOption(node.ExtraOptions)), true
 					}
 				case -2:
 					aggPos := col.ColPos - int32(len(node.GroupBy))
