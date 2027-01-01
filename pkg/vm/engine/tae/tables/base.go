@@ -38,7 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 )
 
 type BlockT[T common.IRef] interface {
@@ -49,49 +48,23 @@ type BlockT[T common.IRef] interface {
 
 type baseObject struct {
 	common.RefHelper
-	*sync.RWMutex
-	rt         *dbutils.Runtime
-	meta       atomic.Pointer[catalog.ObjectEntry]
-	appendMVCC *updates.AppendMVCCHandle
-	impl       data.Object
-
+	sync.RWMutex
+	rt   *dbutils.Runtime
+	meta atomic.Pointer[catalog.ObjectEntry]
 	node atomic.Pointer[Node]
 }
 
-func newBaseObject(
-	impl data.Object,
-	meta *catalog.ObjectEntry,
-	rt *dbutils.Runtime,
-) *baseObject {
-	obj := &baseObject{
-		impl:       impl,
-		rt:         rt,
-		appendMVCC: updates.NewAppendMVCCHandle(meta),
-	}
-	obj.meta.Store(meta)
-	obj.appendMVCC.SetAppendListener(
-		obj.OnApplyAppend)
-	obj.RWMutex = obj.appendMVCC.RWMutex
-	return obj
+func (obj *baseObject) initNode(impl NodeT) {
+	node := NewNode(impl)
+	node.Ref()
+	obj.node.Store(node)
 }
 
-func (obj *baseObject) GetMutex() *sync.RWMutex { return obj.RWMutex }
+func (obj *baseObject) GetMutex() *sync.RWMutex { return &obj.RWMutex }
 func (obj *baseObject) UpdateMeta(meta any) {
 	obj.meta.Store(meta.(*catalog.ObjectEntry))
 }
 
-func (obj *baseObject) OnApplyAppend(n txnif.AppendNode) (err error) {
-	if n.IsTombstone() {
-		obj.meta.Load().GetTable().RemoveRows(
-			uint64(n.GetMaxRow() - n.GetStartRow()),
-		)
-		return
-	}
-	obj.meta.Load().GetTable().AddRows(
-		uint64(n.GetMaxRow() - n.GetStartRow()),
-	)
-	return
-}
 func (obj *baseObject) Close() {
 	// TODO
 }
@@ -140,16 +113,7 @@ func (obj *baseObject) TryUpgrade() (err error) {
 	return
 }
 
-func (obj *baseObject) GetMeta() any { return obj.meta.Load() }
-func (obj *baseObject) CheckFlushTaskRetry(startts types.TS) bool {
-	if obj.meta.Load().HasDropCommitted() {
-		return false
-	}
-	obj.RLock()
-	defer obj.RUnlock()
-	x := obj.appendMVCC.GetLatestAppendPrepareTSLocked()
-	return x.GT(&startts)
-}
+func (obj *baseObject) GetMeta() any                   { return obj.meta.Load() }
 func (obj *baseObject) GetFs() fileservice.FileService { return obj.rt.Fs }
 func (obj *baseObject) GetID() *common.ID              { return obj.meta.Load().AsCommonID() }
 
@@ -509,23 +473,9 @@ func (obj *baseObject) PPString(level common.PPLevel, depth int, prefix string, 
 	if err != nil {
 		logutil.Warnf("get object rows failed, obj: %v, err: %v", obj.meta.Load().ID().String(), err)
 	}
-	s := fmt.Sprintf("%s | [Rows=%d]", obj.meta.Load().PPString(level, depth, prefix), rows)
-	if level >= common.PPL1 {
-		obj.RLock()
-		var appendstr, deletestr string
-		if obj.appendMVCC != nil {
-			appendstr = obj.appendMVCC.StringLocked()
-		}
-		obj.RUnlock()
-		if appendstr != "" {
-			s = fmt.Sprintf("%s\n Appends: %s", s, appendstr)
-		}
-		if deletestr != "" {
-			s = fmt.Sprintf("%s\n Deletes: %s", s, deletestr)
-		}
-	}
-	return s
+	return fmt.Sprintf("%s | [Rows=%d]", obj.meta.Load().PPString(level, depth, prefix), rows)
 }
+
 func (obj *baseObject) Scan(
 	ctx context.Context,
 	bat **containers.Batch,

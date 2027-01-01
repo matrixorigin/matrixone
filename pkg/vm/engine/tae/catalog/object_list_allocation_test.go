@@ -17,9 +17,11 @@
 package catalog
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
 )
@@ -111,5 +113,36 @@ func BenchmarkObjectListDynamicGroupSeeks(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		runObjectListDynamicGroupSeeks(list, from, to)
+	}
+}
+
+func BenchmarkObjectByID(b *testing.B) {
+	for _, size := range []int{128, 4096} {
+		list := NewObjectList(false)
+		ids := make([]objectio.ObjectId, size)
+		for i := range ids {
+			entry := makeObjectListOrderTestEntry(0, ObjectListGroupNonAppendableCreate, int64(i%13+1))
+			ids[i] = objectio.NewObjectid()
+			entry.ObjectStats = *objectio.NewObjectStatsWithObjectID(&ids[i], false, false, false)
+			list.Set(entry)
+		}
+		b.Run(fmt.Sprintf("hit/%d", size), func(b *testing.B) {
+			i := 0
+			for b.Loop() {
+				obj, err := list.GetObjectByID(&ids[i])
+				if err != nil || obj.HasDropCommitted() {
+					b.Fatal(err)
+				}
+				i = (i + 79) % size
+			}
+		})
+		b.Run(fmt.Sprintf("miss/%d", size), func(b *testing.B) {
+			id := objectio.NewObjectid()
+			for b.Loop() {
+				if list.GetLastestNode(&id) != nil {
+					b.Fatal("unexpected hit")
+				}
+			}
+		})
 	}
 }
