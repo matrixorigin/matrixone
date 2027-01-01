@@ -711,7 +711,14 @@ func GetFunctionByIdWithoutError(overloadID int64) (f overload, exists bool) {
 }
 
 func GetFunctionByName(ctx context.Context, name string, args []types.Type) (r FuncGetResult, err error) {
-	return getFunctionByName(ctx, name, args, nil)
+	return getFunctionByName(ctx, name, args, nil, nil)
+}
+
+// GetCaseFunctionByArguments retains literal NULL evidence for CASE value
+// arms. Type-only resolution cannot distinguish a NULL from an unresolved
+// expression with the same T_any type.
+func GetCaseFunctionByArguments(ctx context.Context, inputs []types.Type, args []*plan.Expr) (FuncGetResult, error) {
+	return getFunctionByName(ctx, "case", inputs, nil, args)
 }
 
 // StringDomainCheckMode separates an operand's current string domain from the
@@ -752,11 +759,11 @@ func GetFunctionByNameWithStringDomainCheckModes(
 			ctx, "string domain check mode count %d does not match argument count %d",
 			len(modes), len(args))
 	}
-	return getFunctionByName(ctx, name, args, modes)
+	return getFunctionByName(ctx, name, args, modes, nil)
 }
 
 func getFunctionByName(
-	ctx context.Context, name string, args []types.Type, stringDomainModes []StringDomainCheckMode,
+	ctx context.Context, name string, args []types.Type, stringDomainModes []StringDomainCheckMode, caseArgs []*plan.Expr,
 ) (r FuncGetResult, err error) {
 	r.fid, err = getFunctionIdByName(ctx, name)
 	if err != nil {
@@ -769,6 +776,9 @@ func getFunctionByName(
 
 	checkInputs := mixedBitIntegerOperands(ctx, r.fid, args)
 	check := f.checkArgumentTypesWidening(checkInputs, stringDomainModes)
+	if r.fid == CASE && MySQLConditionalBooleanContracts(ctx) && !V42TableDumpBinding(ctx) {
+		check = caseDateIntegerCheck(checkInputs, caseArgs, check)
+	}
 	releasedRandomBytes := r.fid == RANDOM_BYTES && V42TableDumpBinding(ctx)
 	if releasedRandomBytes {
 		// v4.2 bound the signed and unsigned overloads with ordinary casts.
@@ -934,7 +944,11 @@ func GetFunctionByNameWithoutError(name string, args []types.Type) (r FuncGetRes
 		return FuncGetResult{}, false
 	}
 
-	check := f.checkArgumentTypesWidening(mixedBitIntegerOperands(context.Background(), r.fid, args), nil)
+	checkInputs := mixedBitIntegerOperands(context.Background(), r.fid, args)
+	check := f.checkArgumentTypesWidening(checkInputs, nil)
+	if r.fid == CASE {
+		check = caseDateIntegerCheck(checkInputs, nil, check)
+	}
 	switch check.status {
 	case succeedMatched:
 		r.overloadId = int32(check.idx)

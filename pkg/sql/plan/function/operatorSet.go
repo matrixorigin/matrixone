@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
 )
@@ -845,6 +846,56 @@ func caseCheck(overloads []overload, inputs []types.Type) checkResult {
 
 func caseValueArgument(i, n int) bool {
 	return i%2 == 1 || (n%2 == 1 && i == n-1)
+}
+
+// caseDateIntegerCheck replaces only the value targets after ordinary CASE
+// resolution succeeds. In particular, the original WHEN admission and any
+// widening/retry of a condition must not depend on the result domain.
+func caseDateIntegerCheck(inputs []types.Type, args []*plan.Expr, check checkResult) checkResult {
+	if len(inputs) < 3 || (check.status != succeedMatched && check.status != succeedWithCast) {
+		return check
+	}
+	var hasDate, hasInteger bool
+	var width uint64
+	for i, typ := range inputs {
+		if !caseValueArgument(i, len(inputs)) {
+			continue
+		}
+		switch {
+		case typ.Oid == types.T_date:
+			hasDate = true
+		case typ.Oid.IsInteger():
+			hasInteger = true
+		case typ.Oid == types.T_any && i < len(args) && args[i].GetLit().GetIsnull():
+			// Only a known NULL literal is domainless. An unresolved
+			// parameter or other T_any expression may acquire a third type.
+			continue
+		default:
+			return check
+		}
+		width = max(width, formattedStringByteBound(typ).bytes)
+	}
+	if !hasDate || !hasInteger {
+		return check
+	}
+
+	result := types.New(types.T_varchar, int32(width), 0)
+	// The existing checker already validated the conditions and selected
+	// their targets (including retries after low-precision float widening).
+	// Keep those targets exactly; change only the result arms.
+	finalTypes := append([]types.Type(nil), inputs...)
+	if check.status == succeedWithCast {
+		if len(check.finalType) != len(inputs) {
+			return check
+		}
+		copy(finalTypes, check.finalType)
+	}
+	for i := range finalTypes {
+		if caseValueArgument(i, len(inputs)) {
+			finalTypes[i] = result
+		}
+	}
+	return newCheckResultWithCast(check.idx, finalTypes)
 }
 
 func caseCheckTypes(_ []overload, inputs []types.Type) checkResult {
