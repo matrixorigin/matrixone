@@ -1491,12 +1491,13 @@ type CastExpr struct {
 func (node *CastExpr) Format(ctx *FmtCtx) {
 	typ := node.Type.(*T).InternalType
 	ctx.WriteString("cast(")
+	signedSQL := !ctx.resultHeading && IsSignedCastTarget(node.Type)
 	emptyRadix := ""
 	if typ.Oid == uint32(defines.MYSQL_TYPE_DECIMAL) {
 		// Bare 0x/0b is an identifier when reparsed, not the scanner's
 		// empty quoted literal. Preserve the DECIMAL cast's operand through
-		// catalog SQL, including transparent parentheses. Other cast
-		// targets retain their existing formatting and result headings.
+		// catalog SQL, including transparent parentheses. Other decimal
+		// operands retain their existing formatting and result headings.
 		operand := node.Expr
 		for {
 			wrapper, ok := operand.(*ParenExpr)
@@ -1516,7 +1517,12 @@ func (node *CastExpr) Format(ctx *FmtCtx) {
 	if emptyRadix != "" {
 		ctx.WriteString(emptyRadix)
 	} else {
+		// Dropping _binary turns bytes into a numeric radix literal on replay.
+		// Scope this to the operand so sibling expressions keep their format.
+		preserve := ctx.preserveBinaryHexLiterals
+		ctx.preserveBinaryHexLiterals = preserve || signedSQL
 		node.Expr.Format(ctx)
+		ctx.preserveBinaryHexLiterals = preserve
 	}
 	ctx.WriteString(" as ")
 	if typ.CastCharsetSpecified {
@@ -1539,7 +1545,7 @@ func (node *CastExpr) Format(ctx *FmtCtx) {
 		// The parser retains only the trailing INT or INTEGER token. SQL
 		// needs the SIGNED prefix for width and the suffix for overload
 		// selection. Implicit headings historically show only the suffix.
-		if !ctx.resultHeading && IsSignedCastTarget(node.Type) && !strings.EqualFold(typ.FamilyString, "signed") {
+		if signedSQL && !strings.EqualFold(typ.FamilyString, "signed") {
 			ctx.WriteString("signed ")
 		}
 		typ.Format(ctx)

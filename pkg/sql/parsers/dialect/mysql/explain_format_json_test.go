@@ -87,6 +87,18 @@ func TestSignedIntegerCastReplayFormatPreservesInt64Target(t *testing.T) {
 			"select cast(-0x8000000000000000 as integer)",
 			"select cast(-0x8000000000000000 as signed integer)", 64,
 		},
+		{
+			"SELECT CAST(_binary X'ffffffffffffffff' AS SIGNED INTEGER)",
+			"select cast(0xffffffffffffffff as integer)",
+			"select cast(_binary 0xffffffffffffffff as signed integer)", 64,
+		},
+		{
+			"SELECT CONVERT(_binary X'', SIGNED INT)",
+			"select cast(0x as int)",
+			"select cast(_binary X'' as signed int)", 64,
+		},
+		{"SELECT CAST(X'' AS SIGNED)", "select cast(0x as signed)", "select cast(X'' as signed)", 64},
+		{"SELECT CAST(B'' AS SIGNED)", "select cast(0b as signed)", "select cast(B'' as signed)", 64},
 		{"SELECT 1::SIGNED INT", "select cast(1 as int)", "select cast(1 as signed int)", 64},
 		{"SELECT CAST(1 AS SIGNED)", "select cast(1 as signed)", "select cast(1 as signed)", 64},
 		{"SELECT CAST(1 AS INTEGER)", "select cast(1 as integer)", "select cast(1 as integer)", 32},

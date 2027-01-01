@@ -188,9 +188,19 @@ func NewNumVal[T bool | int64 | uint64 | float64 | string](val T, originString s
 }
 
 func (node *NumVal) Format(ctx *FmtCtx) {
-	if node.ValType == P_ScoreBinaryHexnum && (ctx.preserveBinaryHexLiterals || ctx.ModeIndependentStringLiterals()) {
-		fmt.Fprintf(ctx, "_binary %s", node.origString)
-		return
+	if ctx.preserveBinaryHexLiterals || ctx.ModeIndependentStringLiterals() {
+		if node.ValType == P_ScoreBinaryHexnum {
+			ctx.WriteString("_binary ")
+		}
+		// Bare 0x and 0b reparse as identifiers, even under unary operators.
+		if (node.ValType == P_hexnum || node.ValType == P_ScoreBinaryHexnum) && node.origString == "0x" {
+			ctx.WriteString("X''")
+			return
+		}
+		if node.ValType == P_bit && node.origString == "0b" {
+			ctx.WriteString("B''")
+			return
+		}
 	}
 	if ctx.ModeIndependentStringLiterals() {
 		switch node.ValType {

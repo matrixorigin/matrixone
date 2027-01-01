@@ -202,6 +202,7 @@ func TestCastSignedGeneratedColumnShowCreateRoundTrip(t *testing.T) {
 		g_time_int BIGINT GENERATED ALWAYS AS (CAST(v AS SIGNED INT)) STORED,
 		g_time_integer BIGINT GENERATED ALWAYS AS (CAST(v AS SIGNED INTEGER)) VIRTUAL,
 		g_si BIGINT GENERATED ALWAYS AS (CAST(0xffffffffffffffff AS SIGNED INTEGER)) STORED,
+		g_binary BIGINT GENERATED ALWAYS AS (CAST(_binary 0xffffffffffffffff AS SIGNED)) VIRTUAL,
 		g_sint BIGINT GENERATED ALWAYS AS (CAST(0x8fffffffffffffff AS SIGNED INT)) VIRTUAL,
 		g_conv_min BIGINT GENERATED ALWAYS AS (CONVERT(-0x8000000000000000, SIGNED INTEGER)) STORED,
 		g_conv_int BIGINT GENERATED ALWAYS AS (CONVERT(0xfffffffffffffffe, SIGNED INT)) VIRTUAL,
@@ -219,6 +220,7 @@ func TestCastSignedGeneratedColumnShowCreateRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0xffffffffffffffff as signed integer)) STORED")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(_binary 0xffffffffffffffff as signed)) VIRTUAL")
 	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0x8fffffffffffffff as signed int)) VIRTUAL")
 	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(-0x8000000000000000 as signed integer)) STORED")
 	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0xfffffffffffffffe as signed int)) VIRTUAL")
@@ -281,7 +283,7 @@ func TestCastSignedGeneratedColumnShowCreateRoundTrip(t *testing.T) {
 	}
 	require.NoError(t, vector.AppendFixedList(input.Vecs[0], values, nil, proc.Mp()))
 	input.SetRowCount(len(values))
-	checkTime := func(def *TableDef, name string, want []int64) {
+	checkValues := func(def *TableDef, name string, want []int64) {
 		t.Helper()
 		expr := findCol(def, name).GeneratedCol.Expr
 		exec, err := colexec.NewExpressionExecutor(proc, expr)
@@ -289,12 +291,18 @@ func TestCastSignedGeneratedColumnShowCreateRoundTrip(t *testing.T) {
 		defer exec.Free()
 		out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 		require.NoError(t, err, name)
+		require.Equal(t, len(want), out.Length(), name)
 		require.False(t, out.HasNull(), name)
-		require.Equal(t, want, vector.MustFixedColNoTypeCheck[int64](out), name)
+		for row, value := range want {
+			require.Equal(t, value, vector.GetFixedAtNoTypeCheck[int64](out, row), name)
+		}
 	}
 	for _, def := range []*TableDef{origDef, reboundDef} {
-		checkTime(def, "g_time_int", []int64{123456, 123456, 123456})
-		checkTime(def, "g_time_integer", []int64{123456, 123457, 123457})
+		checkValues(def, "g_time_int", []int64{123456, 123456, 123456})
+		checkValues(def, "g_time_integer", []int64{123456, 123457, 123457})
+		// Identical bytes, different SQL operands. A lost introducer yields -1.
+		checkValues(def, "g_binary", []int64{0, 0, 0})
+		checkValues(def, "g_si", []int64{-1, -1, -1})
 	}
 }
 
