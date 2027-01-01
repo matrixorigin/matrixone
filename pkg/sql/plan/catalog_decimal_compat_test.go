@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1057,6 +1058,19 @@ func loadFoldedJSONDecimalFixtures(t *testing.T) []foldedJSONDecimalFixture {
 	return cases
 }
 
+func formatDefaultEvalResult(out *vector.Vector) string {
+	switch out.GetType().Oid {
+	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+		return formatDecimalResult(out)
+	case types.T_float64:
+		return strconv.FormatFloat(vector.GetFixedAtWithTypeCheck[float64](out, 0), 'g', -1, 64)
+	case types.T_float32:
+		return strconv.FormatFloat(float64(vector.GetFixedAtWithTypeCheck[float32](out, 0)), 'g', -1, 32)
+	default:
+		return out.GetStringAt(0)
+	}
+}
+
 func evalDefaultAssignmentValue(t *testing.T, col *pb.ColDef, proc *process.Process) string {
 	t.Helper()
 	expr, err := getDefaultExprForAssignment(t.Context(), col, "tpch", proc, false)
@@ -1066,10 +1080,7 @@ func evalDefaultAssignmentValue(t *testing.T, col *pb.ColDef, proc *process.Proc
 	out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 	require.NoError(t, err)
 	require.False(t, out.IsNull(0))
-	if out.GetType().Oid.IsDecimal() {
-		return formatDecimalResult(out)
-	}
-	return out.GetStringAt(0)
+	return formatDefaultEvalResult(out)
 }
 
 func prepareSerializedFoldedTable(t *testing.T, raw []byte, decl string) (*MockOptimizer, *pb.TableDef) {
@@ -1193,11 +1204,19 @@ func TestJSONDecimalFoldedDefaultRetarget(t *testing.T) {
 			wantScale: 2,
 		},
 		{
-			name:      "rename_and_widen_scale_explicit_cast",
+			name:      "rename_and_widen_precision_same_scale",
+			fixture:   "pre_exactBase0",
+			clause:    "algorithm=copy, change a price decimal(22,2) " + strings.SplitN(pre0.decl, " ", 2)[1],
+			colName:   "price",
+			want:      "1.01",
+			wantScale: 2,
+		},
+		{
+			name:      "rename_and_widen_scale_rebinds_fresh",
 			fixture:   "pre_exactBase0",
 			clause:    "algorithm=copy, change a price decimal(22,4) " + strings.SplitN(pre0.decl, " ", 2)[1],
 			colName:   "price",
-			want:      "1.0100",
+			want:      "1.0000",
 			wantScale: 4,
 		},
 		{
@@ -1224,11 +1243,11 @@ func TestJSONDecimalFoldedDefaultRetarget(t *testing.T) {
 			wantErr: "Invalid default value",
 		},
 		{
-			name:    "explicit_cast_to_varchar_preserved",
+			name:    "explicit_cast_to_varchar_rebinds_fresh",
 			fixture: "pre_exactBase0",
 			clause:  "algorithm=copy, modify a varchar(16) " + strings.SplitN(pre0.decl, " ", 2)[1],
 			colName: "a",
-			want:    "1.01",
+			want:    "1.00",
 		},
 		{
 			name:    "explicit_cast_to_narrow_varchar_rejected",
@@ -1261,10 +1280,16 @@ func TestJSONDecimalFoldedDefaultRetarget(t *testing.T) {
 			wantScale: 0,
 		},
 		{
-			name:    "narrow_explicit_overflow_rejected",
+			name:    "narrow_explicit_same_scale_overflow_rejected",
+			fixture: "explicit",
+			clause:  "algorithm=copy, modify a decimal(16,0) " + strings.SplitN(exp.decl, " ", 2)[1],
+			wantErr: "beyond the range",
+		},
+		{
+			name:    "narrow_explicit_scale_change_overflow_rejected",
 			fixture: "explicit",
 			clause:  "algorithm=copy, modify a decimal(16,2) " + strings.SplitN(exp.decl, " ", 2)[1],
-			wantErr: "beyond the range",
+			wantErr: "DECIMAL128",
 		},
 		{
 			name:    "narrow_implicit_same_scale_overflow_rejected",
@@ -1279,10 +1304,16 @@ func TestJSONDecimalFoldedDefaultRetarget(t *testing.T) {
 			wantErr: "Decimal64",
 		},
 		{
-			name:    "narrow_nested_overflow_rejected",
+			name:    "narrow_nested_same_scale_overflow_rejected",
+			fixture: "nested",
+			clause:  "algorithm=copy, modify a decimal(16,0) " + strings.SplitN(nes.decl, " ", 2)[1],
+			wantErr: "beyond the range",
+		},
+		{
+			name:    "narrow_nested_scale_change_overflow_rejected",
 			fixture: "nested",
 			clause:  "algorithm=copy, modify a decimal(16,2) " + strings.SplitN(nes.decl, " ", 2)[1],
-			wantErr: "beyond the range",
+			wantErr: "DECIMAL128",
 		},
 		{
 			name:    "implicit_to_varchar_rebinds_json_as_text",
@@ -1324,4 +1355,395 @@ func TestJSONDecimalFoldedDefaultRetarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Verify that folded and non-folded explicit or nested JSON-to-DECIMAL defaults
+// never reuse a post-assignment value rounded to the old column's scale when
+// ALTER changes the column scale or type family (widen, narrow double-rounding,
+// VARCHAR/CHAR/TEXT/DOUBLE, or signed-to-UNSIGNED sign loss), while keeping
+// lossless same-type and same-scale DECIMAL preservation intact.
+func TestJSONDecimalDefaultScaleAndTypeRetarget(t *testing.T) {
+	t.Run("folded", func(t *testing.T) {
+		type foldedCase struct {
+			name    string
+			create  string
+			alter   string
+			fresh   string
+			col     string
+			wantErr string
+			inplace bool
+		}
+		cases := []foldedCase{
+			{
+				name:   "explicit_widen_scale",
+				create: `create table prc(a decimal(16,2) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				alter:  `alter table prc algorithm=copy, modify a decimal(20,5) default (cast(cast('"1.23456"' as json) as decimal(20,5)))`,
+				fresh:  `create table prc2(a decimal(20,5) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				col:    "a",
+			},
+			{
+				name:   "explicit_rename_widen_scale",
+				create: `create table prc(a decimal(16,2) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				alter:  `alter table prc algorithm=copy, change a price decimal(20,5) default (cast(cast('"1.23456"' as json) as decimal(20,5)))`,
+				fresh:  `create table prc2(price decimal(20,5) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				col:    "price",
+			},
+			{
+				name:    "explicit_same_type_comment_inplace",
+				create:  `create table prc(a decimal(16,2) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				alter:   `alter table prc algorithm=inplace, modify a decimal(16,2) default (cast(cast('"1.23456"' as json) as decimal(20,5))) comment 'price'`,
+				fresh:   `create table prc2(a decimal(16,2) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				col:     "a",
+				inplace: true,
+			},
+			{
+				name:   "nested_abs_widen_scale",
+				create: `create table prc(a decimal(16,2) default (abs(cast(cast('"1.23456"' as json) as decimal(20,5)))))`,
+				alter:  `alter table prc algorithm=copy, modify a decimal(20,5) default (abs(cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				fresh:  `create table prc2(a decimal(20,5) default (abs(cast(cast('"1.23456"' as json) as decimal(20,5)))))`,
+				col:    "a",
+			},
+			{
+				name:   "explicit_narrow_scale_no_double_round",
+				create: `create table prc(a decimal(16,2) default (cast(cast('"1.2456"' as json) as decimal(20,4))))`,
+				alter:  `alter table prc algorithm=copy, modify a decimal(16,1) default (cast(cast('"1.2456"' as json) as decimal(20,4)))`,
+				fresh:  `create table prc2(a decimal(16,1) default (cast(cast('"1.2456"' as json) as decimal(20,4))))`,
+				col:    "a",
+			},
+			{
+				name:   "explicit_to_varchar",
+				create: `create table prc(a decimal(16,2) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				alter:  `alter table prc algorithm=copy, modify a varchar(20) default (cast(cast('"1.23456"' as json) as decimal(20,5)))`,
+				fresh:  `create table prc2(a varchar(20) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				col:    "a",
+			},
+			{
+				name:   "explicit_to_char",
+				create: `create table prc(a decimal(16,2) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				alter:  `alter table prc algorithm=copy, modify a char(20) default (cast(cast('"1.23456"' as json) as decimal(20,5)))`,
+				fresh:  `create table prc2(a char(20) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				col:    "a",
+			},
+			{
+				name:   "explicit_to_text",
+				create: `create table prc(a decimal(16,2) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				alter:  `alter table prc algorithm=copy, modify a text default (cast(cast('"1.23456"' as json) as decimal(20,5)))`,
+				fresh:  `create table prc2(a text default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				col:    "a",
+			},
+			{
+				name:   "explicit_to_double",
+				create: `create table prc(a decimal(16,2) default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				alter:  `alter table prc algorithm=copy, modify a double default (cast(cast('"1.23456"' as json) as decimal(20,5)))`,
+				fresh:  `create table prc2(a double default (cast(cast('"1.23456"' as json) as decimal(20,5))))`,
+				col:    "a",
+			},
+			{
+				name:    "explicit_negative_subcent_to_unsigned_rejected",
+				create:  `create table prc(a decimal(16,2) default (cast(cast('"-0.001"' as json) as decimal(20,5))))`,
+				alter:   `alter table prc algorithm=copy, modify a decimal(16,2) unsigned default (cast(cast('"-0.001"' as json) as decimal(20,5)))`,
+				wantErr: "Invalid default value",
+			},
+			{
+				name:    "implicit_negative_subcent_to_unsigned_rejected",
+				create:  `create table prc(a decimal(16,2) default (cast('"-0.001"' as json)))`,
+				alter:   `alter table prc algorithm=copy, modify a decimal(16,2) unsigned default (cast('"-0.001"' as json))`,
+				wantErr: "Invalid default value",
+			},
+			{
+				name:   "lower_expr_scale_to_varchar_no_trailing_zeros",
+				create: `create table prc(a decimal(16,4) default (cast(cast('"1.23"' as json) as decimal(16,2))))`,
+				alter:  `alter table prc algorithm=copy, modify a varchar(20) default (cast(cast('"1.23"' as json) as decimal(16,2)))`,
+				fresh:  `create table prc2(a varchar(20) default (cast(cast('"1.23"' as json) as decimal(16,2))))`,
+				col:    "a",
+			},
+			{
+				name:   "lower_expr_scale_same_col_scale_widen_precision",
+				create: `create table prc(a decimal(16,4) default (cast(cast('"1.23"' as json) as decimal(16,2))))`,
+				alter:  `alter table prc algorithm=copy, modify a decimal(20,4) default (cast(cast('"1.23"' as json) as decimal(16,2)))`,
+				fresh:  `create table prc2(a decimal(20,4) default (cast(cast('"1.23"' as json) as decimal(16,2))))`,
+				col:    "a",
+			},
+			{
+				name:   "float_outer_expr_widen_scale",
+				create: `create table prc(a decimal(16,2) default (cast(cast('"1.23456"' as json) as decimal(20,5)) + 0e0))`,
+				alter:  `alter table prc algorithm=copy, modify a decimal(20,5) default (cast(cast('"1.23456"' as json) as decimal(20,5)) + 0e0)`,
+				fresh:  `create table prc2(a decimal(20,5) default (cast(cast('"1.23456"' as json) as decimal(20,5)) + 0e0))`,
+				col:    "a",
+			},
+			{
+				name:   "default_bind_type_sensitive_to_unsigned",
+				create: `create table prc(a decimal(16,2) default (cast(cast('"1.00"' as json) as decimal(16,2)) + 0.004 + 0.004))`,
+				alter:  `alter table prc algorithm=copy, modify a decimal(16,2) unsigned default (cast(cast('"1.00"' as json) as decimal(16,2)) + 0.004 + 0.004)`,
+				fresh:  `create table prc2(a decimal(16,2) unsigned default (cast(cast('"1.00"' as json) as decimal(16,2)) + 0.004 + 0.004))`,
+				col:    "a",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mock := newCheckAlterOptimizer(t, tc.create)
+				proc := mock.ctxt.GetProcess()
+				def := mock.ctxt.tables["prc"]
+				def.Name2ColIndex = make(map[string]int32)
+				for i, col := range def.Cols {
+					col.ColId = uint64(i + 1)
+					def.Name2ColIndex[col.Name] = int32(i)
+				}
+				if tc.wantErr != "" {
+					_, err := runOneStmt(mock, t, tc.alter)
+					require.Error(t, err)
+					require.ErrorContains(t, err, tc.wantErr)
+					return
+				}
+				freshDef := mustPlan(t, mock, tc.fresh).GetDdl().GetCreateTable().TableDef
+				want := evalDefaultAssignmentValue(t, FindColumn(freshDef.Cols, tc.col), proc)
+
+				alter := mustPlan(t, mock, tc.alter).GetDdl().GetAlterTable()
+				require.NotNil(t, alter.CopyTableDef)
+				tables := []*pb.TableDef{alter.CopyTableDef}
+				if !tc.inplace {
+					ctx, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), def, alter.CopyTableDef)
+					require.NoError(t, err)
+					mock.ctxt.SetContext(ctx)
+					rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql).GetDdl().GetCreateTable().TableDef
+					tables = append(tables, rebuilt)
+				}
+				for _, tbl := range tables {
+					col := FindColumn(tbl.Cols, tc.col)
+					require.NotNil(t, col)
+					require.Equal(t, want, evalDefaultAssignmentValue(t, col, proc))
+				}
+			})
+		}
+	})
+
+	t.Run("non_folded", func(t *testing.T) {
+		pinLegacyOverload := func(expr *pb.Expr, overload int32) {
+			_ = pb.VisitExprTree(expr, func(node *pb.Expr) error {
+				if isJSONDecimalConversion(node) {
+					node.GetF().Func.Obj = function.EncodeOverloadID(function.CAST, overload)
+				}
+				return nil
+			})
+		}
+		evalRowDefault := func(t *testing.T, tbl *pb.TableDef, colName, doc string, kVal *int64) string {
+			t.Helper()
+			proc := testutil.NewPlanProcess(t)
+			col := FindColumn(tbl.Cols, colName)
+			require.NotNil(t, col)
+			input := batch.NewWithSize(len(tbl.Cols))
+			input.SetRowCount(1)
+			defer input.Clean(proc.Mp())
+			for i, c := range tbl.Cols {
+				switch c.Name {
+				case "j":
+					jb, err := types.ParseStringToByteJson(doc)
+					require.NoError(t, err)
+					raw, err := jb.Marshal()
+					require.NoError(t, err)
+					v := vector.NewVec(types.T_json.ToType(), proc.Mp())
+					require.NoError(t, vector.AppendBytes(v, raw, false, proc.Mp()))
+					input.Vecs[i] = v
+				case "k":
+					v := vector.NewVec(types.T_int32.ToType(), proc.Mp())
+					kv := int32(0)
+					if kVal != nil {
+						kv = int32(*kVal)
+					}
+					require.NoError(t, vector.AppendFixed(v, kv, false, proc.Mp()))
+					input.Vecs[i] = v
+				default:
+					v := vector.NewConstNull(types.T(c.Typ.Id).ToType(), 1, proc.Mp())
+					input.Vecs[i] = v
+				}
+			}
+			exec := mustNewExecutor(t, proc, DeepCopyExpr(col.Default.Expr))
+			defer exec.Free()
+			out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+			require.NoError(t, err)
+			require.False(t, out.IsNull(0))
+			return formatDefaultEvalResult(out)
+		}
+
+		type nonFoldedCase struct {
+			name       string
+			create     string
+			alter      string
+			col        string
+			overload   int32
+			doc        string
+			kVal       *int64
+			want       string
+			wantLegacy bool
+			inplace    bool
+		}
+		one := int64(1)
+		cases := []nonFoldedCase{
+			{
+				name:       "explicit_wider_same_type_preserves_legacy",
+				create:     `create table prc(j json, a decimal(16,2) default (cast(j as decimal(20,5))))`,
+				alter:      `alter table prc algorithm=inplace, modify a decimal(16,2) default (cast(j as decimal(20,5))) comment 'price'`,
+				col:        "a",
+				overload:   1,
+				doc:        `"1.23456"`,
+				want:       "1.23",
+				wantLegacy: true,
+				inplace:    true,
+			},
+			{
+				name:       "explicit_widen_scale_rebinds_losslessly",
+				create:     `create table prc(j json, a decimal(16,2) default (cast(j as decimal(20,5))))`,
+				alter:      `alter table prc algorithm=copy, modify a decimal(20,5) default (cast(j as decimal(20,5)))`,
+				col:        "a",
+				overload:   1,
+				doc:        `"1.23456"`,
+				want:       "1.23456",
+				wantLegacy: false,
+			},
+			{
+				name:       "explicit_narrow_scale_no_double_round",
+				create:     `create table prc(j json, a decimal(16,2) default (cast(j as decimal(20,4))))`,
+				alter:      `alter table prc algorithm=copy, modify a decimal(16,1) default (cast(j as decimal(20,4)))`,
+				col:        "a",
+				overload:   1,
+				doc:        `"1.2456"`,
+				want:       "1.2",
+				wantLegacy: false,
+			},
+			{
+				name:       "explicit_to_varchar_rebinds_losslessly",
+				create:     `create table prc(j json, a decimal(16,2) default (cast(j as decimal(20,5))))`,
+				alter:      `alter table prc algorithm=copy, modify a varchar(20) default (cast(j as decimal(20,5)))`,
+				col:        "a",
+				overload:   1,
+				doc:        `"1.23456"`,
+				want:       "1.23456",
+				wantLegacy: false,
+			},
+			{
+				name:       "explicit_to_double_rebinds_losslessly",
+				create:     `create table prc(j json, a decimal(16,2) default (cast(j as decimal(20,5))))`,
+				alter:      `alter table prc algorithm=copy, modify a double default (cast(j as decimal(20,5)))`,
+				col:        "a",
+				overload:   1,
+				doc:        `"1.23456"`,
+				want:       "1.23456",
+				wantLegacy: false,
+			},
+			{
+				name:       "dependent_same_scale_widen_preserves_legacy_without_replay_error",
+				create:     `create table prc(j json, k int, a decimal(16,2) default (cast(j as decimal(16,2)) + k))`,
+				alter:      `alter table prc algorithm=copy, modify a decimal(22,2) default (cast(j as decimal(16,2)) + k)`,
+				col:        "a",
+				overload:   1,
+				doc:        `"1.234999999999999999"`,
+				kVal:       &one,
+				want:       "2.24",
+				wantLegacy: true,
+			},
+			{
+				name:       "dependent_scale_change_rebinds_without_replay_error",
+				create:     `create table prc(j json, k int, a decimal(16,2) default (cast(j as decimal(16,2)) + k))`,
+				alter:      `alter table prc algorithm=copy, modify a decimal(20,5) default (cast(j as decimal(16,2)) + k)`,
+				col:        "a",
+				overload:   1,
+				doc:        `"1.234999999999999999"`,
+				kVal:       &one,
+				want:       "2.23000",
+				wantLegacy: false,
+			},
+			{
+				name:       "implicit_same_type_preserves_legacy",
+				create:     `create table prc(j json, a decimal(16,2) default (j))`,
+				alter:      `alter table prc algorithm=copy, modify a decimal(16,2) default (j) comment 'price'`,
+				col:        "a",
+				overload:   0,
+				doc:        `"1.234999999999999999"`,
+				want:       "1.24",
+				wantLegacy: true,
+			},
+			{
+				name:       "implicit_widen_precision_rebinds_without_old_overflow_wrapper",
+				create:     `create table prc(j json, a decimal(16,2) default (j))`,
+				alter:      `alter table prc algorithm=copy, modify a decimal(22,2) default (j)`,
+				col:        "a",
+				overload:   0,
+				doc:        `"100000000000000.01"`,
+				want:       "100000000000000.01",
+				wantLegacy: false,
+			},
+			{
+				name:       "implicit_widen_scale_rebinds",
+				create:     `create table prc(j json, a decimal(16,2) default (j))`,
+				alter:      `alter table prc algorithm=copy, modify a decimal(20,5) default (j)`,
+				col:        "a",
+				overload:   0,
+				doc:        `"1.23456"`,
+				want:       "1.23456",
+				wantLegacy: false,
+			},
+			{
+				name:       "add_column_first_remaps_colpos_and_preserves_legacy",
+				create:     `create table prc(j json, a decimal(16,2) default (cast(j as decimal(16,2))))`,
+				alter:      `alter table prc algorithm=copy, add column x int first, modify a decimal(16,2) default (cast(j as decimal(16,2)))`,
+				col:        "a",
+				overload:   1,
+				doc:        `"1.234999999999999999"`,
+				want:       "1.24",
+				wantLegacy: true,
+			},
+			{
+				name:       "explicit_wider_same_scale_precision_change_rebinds_without_old_wrapper",
+				create:     `create table prc(j json, a decimal(16,2) default (cast(j as decimal(20,5))))`,
+				alter:      `alter table prc algorithm=copy, modify a decimal(22,2) default (cast(j as decimal(20,5)))`,
+				col:        "a",
+				overload:   1,
+				doc:        `"1.23456"`,
+				want:       "1.23",
+				wantLegacy: false,
+			},
+			{
+				name:       "explicit_to_unsigned_same_scale_preserves_legacy",
+				create:     `create table prc(j json, a decimal(16,2) default (cast(j as decimal(16,2))))`,
+				alter:      `alter table prc algorithm=copy, modify a decimal(16,2) unsigned default (cast(j as decimal(16,2)))`,
+				col:        "a",
+				overload:   1,
+				doc:        `"1.234999999999999999"`,
+				want:       "1.24",
+				wantLegacy: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mock := newCheckAlterOptimizer(t, tc.create)
+				def := mock.ctxt.tables["prc"]
+				def.Name2ColIndex = make(map[string]int32)
+				for i, col := range def.Cols {
+					col.ColId = uint64(i + 1)
+					def.Name2ColIndex[col.Name] = int32(i)
+				}
+				pinLegacyOverload(FindColumn(def.Cols, "a").Default.Expr, tc.overload)
+				require.True(t, hasLegacyJSONDecimalCast(FindColumn(def.Cols, "a").Default.Expr))
+
+				alter := mustPlan(t, mock, tc.alter).GetDdl().GetAlterTable()
+				require.NotNil(t, alter.CopyTableDef)
+				tables := []*pb.TableDef{alter.CopyTableDef}
+				if !tc.inplace {
+					ctx, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), def, alter.CopyTableDef)
+					require.NoError(t, err)
+					mock.ctxt.SetContext(ctx)
+					rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql).GetDdl().GetCreateTable().TableDef
+					tables = append(tables, rebuilt)
+				}
+				for _, tbl := range tables {
+					col := FindColumn(tbl.Cols, tc.col)
+					require.NotNil(t, col)
+					require.Equal(t, tc.wantLegacy, hasLegacyJSONDecimalCast(col.Default.Expr))
+					require.Equal(t, tc.want, evalRowDefault(t, tbl, tc.col, tc.doc, tc.kVal))
+				}
+			})
+		}
+	})
 }

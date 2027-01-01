@@ -174,10 +174,13 @@ func buildColumnAndConstraint(
 			return nil, err
 		}
 		// CHANGE and MODIFY repeat the DEFAULT even for a rename or comment.
-		// Retarget the assignment without re-authoring the stored computation.
+		// Preserve an unchanged folded historical JSON-to-DECIMAL literal when
+		// lossless for the destination, or bind fresh and restore surviving
+		// historical JSON-to-DECIMAL casts for non-folded defaults.
+		bindCtx := ddlExpressionContext(ctx, ctx.GetContext())
 		if unchanged.GetDefault() == nil {
-			preservedDefault, err := preserveUnchangedJSONDecimalDefault(
-				ddlExpressionContext(ctx, ctx.GetContext()),
+			preservedDefault, err := preserveUnchangedFoldedJSONDecimalDefault(
+				bindCtx,
 				oldCol,
 				specNewColumn,
 				colType,
@@ -191,14 +194,18 @@ func buildColumnAndConstraint(
 				return preservedDefault, nil
 			}
 		}
-		return buildDefaultExprWithColumns(
-			ddlExpressionContext(ctx, ctx.GetContext()),
+		defaultValue, err := buildDefaultExprWithColumns(
+			bindCtx,
 			specNewColumn,
 			colType,
 			ctx.GetProcess(),
 			defaultScope,
 			unchanged,
 		)
+		if err == nil && unchanged.GetDefault() == nil {
+			restoreUnchangedJSONDecimalDefaultCasts(bindCtx, oldCol, specNewColumn, colType, defaultValue)
+		}
+		return defaultValue, err
 	}
 
 	// If the column null property is not specified, it defaults to allowing null
