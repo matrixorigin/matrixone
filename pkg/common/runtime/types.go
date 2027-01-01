@@ -70,6 +70,9 @@ const (
 	// BackgroundCNSelector is the labels of the CN handing the background requests, including mo-logger, task-service.
 	BackgroundCNSelector = "background-cn-selector"
 
+	// ComputeGroup is the clusterservice.ComputeGroup of the CN.
+	ComputeGroup = "compute-group"
+
 	PipelineClient = "pipeline-client"
 	// EnablePipelineStreamReuse controls FIN/FIN_ACK teardown for clean remote
 	// pipeline streams. Setting it to false provides a rolling rollback gate;
