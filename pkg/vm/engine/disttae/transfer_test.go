@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	rt "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -30,12 +32,96 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/stretchr/testify/require"
 )
+
+func TestIndexDeleteTransferAfterAccountEviction(t *testing.T) {
+	const account, tableID = 4, 777
+	eng := &Engine{service: t.Name()}
+	cc := cache.NewCatalog()
+	cc.UpdateDuration(types.BuildTS(20, 0), types.BuildTS(30, 0))
+	cc.LoadAccountsOnDemand(func(context.Context, uint32, timestamp.Timestamp) (cache.AccountRows, error) {
+		return cache.AccountRows{At: timestamp.Timestamp{PhysicalTime: 30}}, nil
+	}, nil)
+	eng.catalog.Store(cc)
+	op, txn := newResetTxnForTest(t, eng)
+	op.SetSnapshotTS(timestamp.Timestamp{PhysicalTime: 10})
+	require.True(t, op.Txn().IsRCIsolation())
+	service := txn.proc.GetService()
+	original := rt.ServiceRuntime(service)
+	testRT := rt.DefaultRuntime()
+	rt.SetupServiceBasedRuntime(service, testRT)
+	t.Cleanup(func() { rt.SetupServiceBasedRuntime(service, original) })
+	testRT.SetGlobalVariables(rt.InternalSQLExecutor, queryPublicationFenceExecutor{
+		read: func(_ context.Context, sql string, opts executor.Options) (executor.Result, error) {
+			require.Contains(t, sql, "mo_indexes")
+			_, err := client.TryEnterRunSqlWithTokenAndSQL(opts.Txn(), nil, sql)
+			return executor.Result{}, err
+		},
+	})
+	db := &txnDatabase{op: op, databaseId: catalog.MO_CATALOG_ID, databaseName: catalog.MO_CATALOG}
+	tbl := &txnTable{db: db, tableId: tableID, tableName: catalog.MO_INDEXES, accountId: account}
+	key := genTableKey(account, tbl.tableName, db.databaseId, db.databaseName)
+	txn.tableCache.Store(key, &txnTableDelegate{origin: tbl})
+	bat := batch.NewWithSize(0)
+	bat.SetRowCount(1)
+	txn.writes = []Entry{{typ: DELETE, accountId: account, databaseId: db.databaseId, databaseName: db.databaseName,
+		tableId: tableID, tableName: tbl.tableName, bat: bat}}
+	calls := 0
+	// Exercise the real admission gate after commit seals new SQL, before
+	// sending the synthetic batch to TN. No external SQL may enter here.
+	stop := errors.New("stop before sending test writes to TN")
+	op.AppendEventCallback(client.CommitEvent, client.TxnEventCallback{Func: func(
+		context.Context, client.TxnOperator, client.TxnEvent, any,
+	) error {
+		txn.Lock()
+		defer txn.Unlock()
+		if err := txn.forEachTableHasDeletesLocked(false, func(got *txnTable) error {
+			require.Same(t, tbl, got)
+			calls++
+			return nil
+		}); err != nil {
+			return err
+		}
+		_, err := client.TryEnterRunSqlWithTokenAndSQL(op, nil, "select 1")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnClosed))
+		return stop
+	}})
+	require.ErrorIs(t, op.Commit(t.Context()), stop)
+	require.Equal(t, 1, calls)
+}
+
+func TestIndexDeleteTransferRequiresOriginalRelation(t *testing.T) {
+	op, txn := newResetTxnForTest(t, &Engine{})
+	db := &txnDatabase{op: op, databaseId: catalog.MO_CATALOG_ID, databaseName: catalog.MO_CATALOG}
+	tbl := &txnTable{db: db, accountId: 4, tableId: 777, tableName: catalog.MO_INDEXES}
+	key := genTableKey(tbl.accountId, tbl.tableName, db.databaseId, db.databaseName)
+	e := Entry{typ: DELETE, accountId: tbl.accountId, databaseId: db.databaseId, databaseName: db.databaseName,
+		tableId: tbl.tableId, tableName: tbl.tableName}
+	require.Nil(t, txn.indexDeleteTransferTable(e))
+	txn.tableCache.Store(key, &txnTableDelegate{origin: tbl})
+	require.Same(t, tbl, txn.indexDeleteTransferTable(e))
+	other := e
+	other.accountId++
+	require.Nil(t, txn.indexDeleteTransferTable(other))
+	other = e
+	other.tableId++
+	require.Nil(t, txn.indexDeleteTransferTable(other))
+	other = e
+	other.tableName = "user_table"
+	require.Nil(t, txn.indexDeleteTransferTable(other))
+	txn.tableOps.addDeleteTable(key, 1, tbl.tableId)
+	require.Nil(t, txn.indexDeleteTransferTable(e))
+	txn.tableOps.addCreateTable(key, 2, &txnTable{tableId: 778})
+	require.Nil(t, txn.indexDeleteTransferTable(e))
+}
 
 // Record actual prefetch completions; metadata reads deliberately fail before
 // row relocation, so this control needs no real object files.

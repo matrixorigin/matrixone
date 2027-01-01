@@ -2887,6 +2887,32 @@ func collectObjectStatsFromEntry(entry Entry) []objectio.ObjectStats {
 	return statsList
 }
 
+// An index DELETE already targets physical row IDs. Reopening mo_indexes by
+// name after tenant catalog eviction can issue internal SQL on a transaction
+// whose commit has sealed SQL admission. Only use the writing transaction's
+// exact physical relation for transfer, never for a new statement lookup.
+func (txn *Transaction) indexDeleteTransferTable(e Entry) *txnTable {
+	if e.databaseId != catalog.MO_CATALOG_ID || e.databaseName != catalog.MO_CATALOG ||
+		e.tableName != catalog.MO_INDEXES || e.tableId == 0 {
+		return nil
+	}
+	key := genTableKey(e.accountId, e.tableName, e.databaseId, e.databaseName)
+	if txn.tableOps.existAndDeleted(key) || txn.tableOps.existAndActive(key) != nil {
+		return nil
+	}
+	v, ok := txn.tableCache.Load(key)
+	if !ok {
+		return nil
+	}
+	tbl := v.(*txnTableDelegate).origin
+	if tbl.db.op != txn.op || tbl.accountId != e.accountId || tbl.tableId != e.tableId ||
+		tbl.db.databaseId != e.databaseId || tbl.db.databaseName != e.databaseName || tbl.tableName != e.tableName {
+		return nil
+	}
+	tbl.proc.Store(txn.proc)
+	return tbl
+}
+
 // TODO:: refactor in next PR, to make it more efficient and include persisted deletes in S3
 func (txn *Transaction) forEachTableHasDeletesLocked(
 	isObject bool,
@@ -2901,6 +2927,10 @@ func (txn *Transaction) forEachTableHasDeletesLocked(
 		}
 
 		if _, ok := tables[e.tableId]; ok {
+			continue
+		}
+		if tbl := txn.indexDeleteTransferTable(e); tbl != nil {
+			tables[e.tableId] = tbl
 			continue
 		}
 		ctx := context.WithValue(txn.proc.Ctx, defines.TenantIDKey{}, e.accountId)
