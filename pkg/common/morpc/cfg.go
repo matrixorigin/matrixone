@@ -85,6 +85,8 @@ type Config struct {
 	ClientOptions []ClientOption `toml:"-"`
 	// CodecOptions extra codec options
 	CodecOptions []CodecOption `toml:"-"`
+	// ServerOptions extra server options
+	ServerOptions []ServerOption `toml:"-"`
 }
 
 // Adjust adjust config, fill default value
@@ -231,6 +233,7 @@ func (c Config) NewServer(
 				responseReleaseFunc(m.Message)
 			}
 		})))
+	opts = append(opts, c.ServerOptions...)
 	return NewRPCServer(
 		name,
 		address,

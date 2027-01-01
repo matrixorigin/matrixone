@@ -17,6 +17,7 @@ package util
 import (
 	"context"
 	"math/rand"
+	"slices"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
@@ -67,6 +68,13 @@ func AddressFunc(
 					labeled_cns = append(labeled_cns, cn)
 				}
 			}
+		}
+		// Internal connections use a CN with a compute group only if there is no
+		// other CN.
+		hasGroup := func(cn pb.CNStore) bool { return cn.ComputeGroup != "" }
+		if slices.ContainsFunc(cns, func(cn pb.CNStore) bool { return !hasGroup(cn) }) {
+			cns = slices.DeleteFunc(cns, hasGroup)
+			labeled_cns = slices.DeleteFunc(labeled_cns, hasGroup)
 		}
 		if len(cns) == 0 {
 			return "", moerr.NewInvalidState(ctx, "no CN in the cluster")

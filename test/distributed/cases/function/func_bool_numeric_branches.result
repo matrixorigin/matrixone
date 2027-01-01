@@ -107,6 +107,13 @@ insert into bool_dst_narrow values (true);
 -- @regex("^invalid input: 1 beyond the range, can't be converted to Decimal64\(1,1\)\.", true)
 invalid input: 1 beyond the range, can't be converted to Decimal64(1,1).
 insert into bool_dst_narrow select cast(b as decimal(1,1)) from bool_src;
+-- @regex("^invalid input: 1 beyond the range, can't be converted to Decimal64\(1,1\)\.", true)
+invalid input: 1 beyond the range, can't be converted to Decimal64(1,1).
+select * from bool_dst_narrow;
+➤ d[3,1,1]  𝄀
+0.0  𝄀
+null
+insert ignore into bool_dst_narrow select cast(b as decimal(1,1)) from bool_src;
 select * from bool_dst_narrow;
 ➤ d[3,1,1]  𝄀
 0.0  𝄀

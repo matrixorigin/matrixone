@@ -69,7 +69,7 @@ func (r *pluginRouter) admittedPluginCN(
 			return false
 		},
 	)
-	if !found {
+	if !found || !ci.inComputeGroup(base.moCluster, current) {
 		return nil, false
 	}
 	cn := cnForClient(ci, &current)
@@ -94,6 +94,13 @@ func (r *pluginRouter) ConnectRouteSelected(
 		return rr.ConnectRouteSelected(cn, handshakeResp, t)
 	}
 	return r.Router.Connect(cn, handshakeResp, t)
+}
+
+func (r *pluginRouter) resolveComputeGroup(ctx context.Context, c *clientInfo) error {
+	if rr, ok := r.Router.(computeGroupResolver); ok {
+		return rr.resolveComputeGroup(ctx, c)
+	}
+	return nil
 }
 
 func (r *pluginRouter) ConnectContext(
@@ -293,12 +300,15 @@ func newRPCPlugin(sid string, backend string, timeout time.Duration) (*rpcPlugin
 }
 
 func (p *rpcPlugin) RecommendCN(ctx context.Context, ci clientInfo) (*plugin.Recommendation, error) {
-
+	labels := ci.labelInfo.allLabels()
+	if ci.ComputeGroup != "" {
+		labels[clusterservice.ComputeGroupKey] = ci.ComputeGroup
+	}
 	resp, err := p.request(ctx, &plugin.Request{ClientInfo: &plugin.ClientInfo{
 		Tenant:        string(ci.Tenant),
 		Username:      ci.username,
 		OriginIP:      ci.originIP.String(),
-		LabelSelector: ci.labelInfo.allLabels(),
+		LabelSelector: labels,
 	}})
 	if err != nil {
 		return nil, err

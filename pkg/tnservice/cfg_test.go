@@ -19,6 +19,7 @@ import (
 	"time"
 
 	btoml "github.com/BurntSushi/toml"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
@@ -110,4 +111,29 @@ func TestLogServiceMaxWALRecordSizeConfig(t *testing.T) {
 	_, err := btoml.Decode("[LogService]\nmax-wal-record-size = '64MiB'", &cfg)
 	assert.NoError(t, err)
 	assert.Equal(t, toml.ByteSize(64*1024*1024), cfg.LogService.MaxWALRecordSize)
+}
+
+func TestSecurityConfigFromTOML(t *testing.T) {
+	var file struct {
+		TN Config `toml:"tn"`
+	}
+	_, err := btoml.Decode(`
+[tn.security]
+trusted-networks = ["10.0.0.0/16", "192.168.5.7"]
+ca-file = "ca.crt"
+cert-file = "tn.crt"
+key-file = "tn.key"
+`, &file)
+	assert.NoError(t, err)
+	assert.Equal(t, morpc.SecurityConfig{
+		TrustedNetworks: []string{"10.0.0.0/16", "192.168.5.7"},
+		CAFile:          "ca.crt",
+		CertFile:        "tn.crt",
+		KeyFile:         "tn.key",
+	}, file.TN.Security)
+
+	// Files that cannot be loaded stop the service before it starts anything.
+	file.TN.UUID = "tn"
+	_, err = NewService(&file.TN, nil, nil, func(Service) {})
+	assert.ErrorContains(t, err, "ca.crt")
 }
