@@ -79,7 +79,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, exprImpl.typ)
 		}
 	case *tree.NumVal:
-		expr, err = b.bindNumVal(exprImpl, b.numValDefaultBindType(exprImpl))
+		expr, err = b.bindNumVal(exprImpl, b.numValDefaultBindType(exprImpl, isRoot))
 	case *tree.TimeUnitExpr:
 		numVal := tree.NewNumVal(exprImpl.Unit, exprImpl.Unit, false, tree.P_char)
 		expr, err = b.bindNumVal(numVal, b.defaultValueBindType())
@@ -349,14 +349,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			// the explicit cast can apply its own conversion contract
 			// (invalid UTF-8 -> NULL + Warning 1300) — including literals
 			// nested inside source expressions such as IFNULL/COALESCE/CONCAT.
-			// Protection is a leaf-level gate (numValDefaultBindType): only
-			// binary-domain NumVal leaves (hex, bit and the _binary
-			// introducer forms) skip pre-coercion, so string literals, plain
-			// numeric literals, columns and non-literal expressions bind
-			// identically either way and keep the historical pre-coercion
-			// (CAST(X'3132' AS SIGNED) in VALUES stays 12, plain numeric text
-			// defaults keep folding). The innermost explicit cast owns its
-			// source subtree, except that a byte-preserving nested cast whose
+			// This guard only affects binary-domain NumVal leaves (hex, bit
+			// and the _binary introducer forms). The innermost explicit cast
+			// owns its source subtree, except that a byte-preserving nested cast whose
 			// target stays in the binary domain (CAST(... AS BINARY), binary-
 			// charset CHAR) is transparent: it does not change the bytes an
 			// enclosing text cast converts, so an inherited guard passes
@@ -633,16 +628,9 @@ func binarySourceGuardForCastSource(inherited bool, typ Type) bool {
 	return inherited && explicitCastKeepsBinaryDomain(typ)
 }
 
-// numValDefaultBindType applies the INSERT/REPLACE destination-column
-// pre-coercion to numeric literals, except that a binary-domain literal
-// (hex, bit, or a _binary introducer form) bound in the source subtree of an
-// explicit CAST into non-binary-charset text keeps its raw binary bytes:
-// defaultValueBindType would rewrite those leaves to the destination column
-// type and erase the binary domain before the explicit cast's conversion
-// contract (invalid UTF-8 -> NULL + Warning 1300) could apply. Plain numeric
-// literals, string literals and non-literal expressions are unaffected, so
-// folded text defaults and numeric-target casts keep the historical coercion.
-func (b *baseBinder) numValDefaultBindType(astExpr *tree.NumVal) Type {
+// numValDefaultBindType selects the binding type for a literal independently
+// of the outer numeric context used for parameter inference.
+func (b *baseBinder) numValDefaultBindType(astExpr *tree.NumVal, isRoot bool) Type {
 	if b.binaryLiteralUnderExplicitTextCast &&
 		(astExpr.ValType == tree.P_hexnum || astExpr.ValType == tree.P_bit ||
 			astExpr.ValType == tree.P_ScoreBinary || astExpr.ValType == tree.P_ScoreBinaryHexnum) {
@@ -653,7 +641,15 @@ func (b *baseBinder) numValDefaultBindType(astExpr *tree.NumVal) Type {
 		// conversion contract could apply.
 		return Type{}
 	}
-	return b.defaultValueBindType()
+	typ := b.defaultValueBindType()
+	// A VALUES operand must keep its own precision until the expression
+	// is evaluated. Only the final assignment owns the column's scale.
+	if !isRoot && b.builder != nil && b.builder.isBindingDMLWrite &&
+		(astExpr.ValType == tree.P_float64 || astExpr.ValType == tree.P_decimal) &&
+		types.T(typ.Id).IsDecimal() && !isAttributedDecimalPlanType(typ) {
+		return Type{}
+	}
+	return typ
 }
 
 func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
