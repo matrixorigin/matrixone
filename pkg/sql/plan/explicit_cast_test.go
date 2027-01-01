@@ -79,6 +79,7 @@ func TestCastHexAsSignedBoundariesAndControls(t *testing.T) {
 		t.Helper()
 		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err, sql)
+		defer stmt.Free()
 		p, err := BuildPlan(ctx, stmt, false, nil)
 		if err != nil {
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "%s: %v", sql, err)
@@ -168,15 +169,38 @@ func TestIsSignedCastTarget(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, isSignedCastTarget(&tree.T{InternalType: tc.typ}))
+			require.Equal(t, tc.want, tree.IsSignedCastTarget(&tree.T{InternalType: tc.typ}))
 		})
 	}
+}
+
+func TestSignedCastResultHeadings(t *testing.T) {
+	ctx := newDateFormatCompilerContext(t)
+	q := mustPlanWithContext(t, context.Background(), ctx, `select
+		cast(date_format(col2, '%Y') as signed integer),
+		cast(time_format(time_col, '%H') as signed int),
+		cast(1 as signed int), cast(2 as signed integer), cast(3 as signed)
+		from time01`).GetQuery()
+	require.Equal(t, []string{
+		"cast(date_format(col2, '%Y') as integer)",
+		"cast(time_format(time_col, '%H') as int)",
+		"cast(1 as int)", "cast(2 as integer)", "cast(3 as signed)",
+	}, q.Headings)
+
+	// A view needs both an executable cast and the original implicit name.
+	stmt := mustParseStmt(t, context.Background(), "select cast(1 as signed int)")
+	defer stmt.Free()
+	view := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithViewDefinition())
+	require.Contains(t, view, "cast(1 as signed int) as `cast(1 as int)`")
 }
 
 func TestCastSignedGeneratedColumnShowCreateRoundTrip(t *testing.T) {
 	mock := newTestOptimizer(t)
 	origDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE signed_hex_gen_rt (
+		v TIME(6),
 		id INT PRIMARY KEY,
+		g_time_int BIGINT GENERATED ALWAYS AS (CAST(v AS SIGNED INT)) STORED,
+		g_time_integer BIGINT GENERATED ALWAYS AS (CAST(v AS SIGNED INTEGER)) VIRTUAL,
 		g_si BIGINT GENERATED ALWAYS AS (CAST(0xffffffffffffffff AS SIGNED INTEGER)) STORED,
 		g_sint BIGINT GENERATED ALWAYS AS (CAST(0x8fffffffffffffff AS SIGNED INT)) VIRTUAL,
 		g_conv_min BIGINT GENERATED ALWAYS AS (CONVERT(-0x8000000000000000, SIGNED INTEGER)) STORED,
@@ -194,10 +218,10 @@ func TestCastSignedGeneratedColumnShowCreateRoundTrip(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0xffffffffffffffff as signed)) STORED")
-	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0x8fffffffffffffff as signed)) VIRTUAL")
-	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(-0x8000000000000000 as signed)) STORED")
-	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0xfffffffffffffffe as signed)) VIRTUAL")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0xffffffffffffffff as signed integer)) STORED")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0x8fffffffffffffff as signed int)) VIRTUAL")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(-0x8000000000000000 as signed integer)) STORED")
+	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(0xfffffffffffffffe as signed int)) VIRTUAL")
 	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(1 as integer)) STORED")
 	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(1 as int)) STORED")
 	require.Contains(t, emittedDDL, "GENERATED ALWAYS AS (cast(1 as bigint)) STORED")
@@ -207,6 +231,7 @@ func TestCastSignedGeneratedColumnShowCreateRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	findCol := func(def *TableDef, name string) *ColDef {
+		t.Helper()
 		for _, col := range def.Cols {
 			if col.Name == name {
 				return col
@@ -241,6 +266,35 @@ func TestCastSignedGeneratedColumnShowCreateRoundTrip(t *testing.T) {
 		require.Equal(t, origCol.Typ, reboundCol.Typ, name)
 		require.Equal(t, origCol.GeneratedCol.OriginString, reboundCol.GeneratedCol.OriginString, name)
 		require.Equal(t, origCol.GeneratedCol.Expr.Typ, reboundCol.GeneratedCol.Expr.Typ, name)
+	}
+
+	// SIGNED INT truncates TIME, while SIGNED INTEGER rounds it. Exercise
+	// the bound column expressions on both sides of the replay boundary.
+	proc := mock.CurrentContext().GetProcess()
+	input := batch.NewWithSize(1)
+	defer input.Clean(proc.Mp())
+	input.Vecs[0] = vector.NewVec(types.T_time.ToTypeWithScale(6))
+	values := []types.Time{
+		types.TimeFromClock(false, 12, 34, 56, 499999),
+		types.TimeFromClock(false, 12, 34, 56, 500000),
+		types.TimeFromClock(false, 12, 34, 56, 600000),
+	}
+	require.NoError(t, vector.AppendFixedList(input.Vecs[0], values, nil, proc.Mp()))
+	input.SetRowCount(len(values))
+	checkTime := func(def *TableDef, name string, want []int64) {
+		t.Helper()
+		expr := findCol(def, name).GeneratedCol.Expr
+		exec, err := colexec.NewExpressionExecutor(proc, expr)
+		require.NoError(t, err, name)
+		defer exec.Free()
+		out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+		require.NoError(t, err, name)
+		require.False(t, out.HasNull(), name)
+		require.Equal(t, want, vector.MustFixedColNoTypeCheck[int64](out), name)
+	}
+	for _, def := range []*TableDef{origDef, reboundDef} {
+		checkTime(def, "g_time_int", []int64{123456, 123456, 123456})
+		checkTime(def, "g_time_integer", []int64{123456, 123457, 123457})
 	}
 }
 

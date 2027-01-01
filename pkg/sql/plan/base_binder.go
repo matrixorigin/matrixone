@@ -224,7 +224,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if err != nil {
 			return
 		}
-		if types.T(typ.Id) == types.T_int64 && isSignedCastTarget(exprImpl.Type) &&
+		if types.T(typ.Id) == types.T_int64 && tree.IsSignedCastTarget(exprImpl.Type) &&
 			!function.LegacyPersistedRadixBinding(b.GetContext()) {
 			if value, ok := signedRadixLiteral(exprImpl.Expr); ok {
 				typ.NotNullable = true
@@ -554,23 +554,6 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	}
 
 	return
-}
-
-// isSignedCastTarget reports whether typ is an explicit MySQL SIGNED,
-// SIGNED INT, or SIGNED INTEGER 64-bit cast target (excluding BIGINT, INT8,
-// 32-bit INT/INTEGER, and UNSIGNED targets).
-func isSignedCastTarget(typ tree.ResolvableTypeReference) bool {
-	t, ok := typ.(*tree.T)
-	if !ok {
-		return false
-	}
-	internal := t.InternalType
-	if defines.MysqlType(internal.Oid) != defines.MYSQL_TYPE_LONGLONG || internal.Unsigned {
-		return false
-	}
-	return strings.EqualFold(internal.FamilyString, "signed") ||
-		strings.EqualFold(internal.FamilyString, "integer") ||
-		strings.EqualFold(internal.FamilyString, "int")
 }
 
 // CAST/CONVERT AS SIGNED [INT|INTEGER] interprets a full-width 64-bit hex or

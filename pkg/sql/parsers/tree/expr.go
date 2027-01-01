@@ -1535,24 +1535,30 @@ func (node *CastExpr) Format(ctx *FmtCtx) {
 		} else {
 			ctx.WriteString(typ.CastCharsetName)
 		}
-	} else if (ctx.singleQuoteString || ctx.quoteString) && isSignedInt64CastType(typ) {
-		// SIGNED INTEGER and SIGNED INT parse to a signed 64-bit target whose
-		// FamilyString retains the trailing "integer"/"int" token. Emitting bare
-		// "integer"/"int" in replayable SQL would reparse as 32-bit INT. Emit
-		// "signed" so persisted/replayed SQL preserves the signed 64-bit target
-		// while default result headings keep their existing spelling.
-		ctx.WriteString("signed")
 	} else {
+		// The parser retains only the trailing INT or INTEGER token. SQL
+		// needs the SIGNED prefix for width and the suffix for overload
+		// selection. Implicit headings historically show only the suffix.
+		if !ctx.resultHeading && IsSignedCastTarget(node.Type) && !strings.EqualFold(typ.FamilyString, "signed") {
+			ctx.WriteString("signed ")
+		}
 		typ.Format(ctx)
 	}
 	ctx.WriteByte(')')
 }
 
-func isSignedInt64CastType(typ InternalType) bool {
-	return typ.Family == IntFamily &&
-		typ.Oid == uint32(defines.MYSQL_TYPE_LONGLONG) &&
-		!typ.Unsigned &&
-		(strings.EqualFold(typ.FamilyString, "integer") || strings.EqualFold(typ.FamilyString, "int"))
+// IsSignedCastTarget recognizes SIGNED [INT | INTEGER] without treating
+// BIGINT or a bare 32-bit INT as the same cast syntax.
+func IsSignedCastTarget(target ResolvableTypeReference) bool {
+	t, ok := target.(*T)
+	if !ok || t == nil {
+		return false
+	}
+	typ := &t.InternalType
+	return typ.Oid == uint32(defines.MYSQL_TYPE_LONGLONG) && !typ.Unsigned &&
+		(strings.EqualFold(typ.FamilyString, "signed") ||
+			strings.EqualFold(typ.FamilyString, "int") ||
+			strings.EqualFold(typ.FamilyString, "integer"))
 }
 
 // Accept implements NodeChecker interface
