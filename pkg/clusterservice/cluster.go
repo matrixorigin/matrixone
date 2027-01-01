@@ -678,6 +678,8 @@ func newCNService(cn logpb.CNStore) metadata.CNService {
 		ShardServiceAddress:    cn.ShardServiceAddress,
 		WorkState:              cn.WorkState,
 		Labels:                 cn.Labels,
+		ComputeGroup:           cn.ComputeGroup,
+		ComputeGroupAccount:    cn.ComputeGroupAccount,
 		QueryAddress:           cn.QueryAddress,
 		CommitID:               cn.CommitID,
 		// why set this cfg, cc https://github.com/matrixorigin/matrixone/issues/16537
