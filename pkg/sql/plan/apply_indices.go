@@ -2265,21 +2265,25 @@ func (builder *QueryBuilder) detectVectorGuardFromSort(sortNode *plan.Node) []in
 // fulltext MATCH filter on the scan restricts the Top-K to a key set. An algorithm without
 // the membership capability (indexplugin.SupportsMembership) only post-filters its
 // candidates, which can drop rows of that Top-K, so it leaves such a query to the exact
-// sort. A MATCH only in the projection of the Top-K is served by the fulltext rewrite of that
-// projection, which needs the scan directly under it, so no algorithm rewrites the scan.
+// sort. An independent MATCH in the projection of the Top-K is served by the fulltext rewrite
+// of that projection, which needs the scan directly under it, so no algorithm rewrites the scan.
 func (builder *QueryBuilder) vectorIndexSupportsContext(vecCtx *vectorSortContext, algo string) bool {
 	if vecCtx == nil || vecCtx.scanNode == nil {
 		return true
 	}
-	if scanHasFullTextBooleanComposition(vecCtx.scanNode) {
+	var drivers []*plan.Function
+	if exprListCallsFullTextMatch(vecCtx.scanNode.FilterList) {
+		if scanHasFullTextBooleanComposition(vecCtx.scanNode) {
+			return false
+		}
+		drivers = builder.scanFullTextDrivers(vecCtx.scanNode)
+	}
+	if builder.projectionHasIndependentFullTextMatch(vecCtx, drivers) {
 		return false
 	}
 	membership := indexplugin.SupportsMembership(algo)
-	if builder.scanHasMatchedFullTextFilter(vecCtx.scanNode) {
+	if len(drivers) > 0 {
 		return membership
-	}
-	if builder.projectionMatchesScan(vecCtx) {
-		return false
 	}
 	return membership || !vecCtx.hasMembership
 }
@@ -2327,13 +2331,85 @@ func setIndexSearchScanKnobs(spec *plan.IndexSearchScan, vecCtx *vectorSortConte
 	spec.MaxNprobe = vecCtx.rankOption.MaxNprobe
 }
 
-// projectionMatchesScan reports whether the project above or below the Top-K of vecCtx
-// holds a MATCH the fulltext rewrite serves from vecCtx's scan.
-func (builder *QueryBuilder) projectionMatchesScan(vecCtx *vectorSortContext) bool {
-	for _, proj := range []*plan.Node{vecCtx.projNode, vecCtx.childNode} {
-		if proj != nil && proj.NodeType == plan.Node_PROJECT &&
-			containsInt32(builder.detectFullTextGuard(proj), vecCtx.scanNode.NodeId) {
+func tableHasFullTextIndex(tableDef *plan.TableDef) bool {
+	if tableDef == nil {
+		return false
+	}
+	for _, idx := range tableDef.Indexes {
+		if idx != nil && idx.TableExist &&
+			(catalog.IsFullTextIndexAlgo(idx.IndexAlgo) || catalog.IsFullText2IndexAlgo(idx.IndexAlgo)) {
 			return true
+		}
+	}
+	return false
+}
+
+// scanFullTextDrivers returns the fulltext_match calls in scanNode.FilterList that drive
+// fulltext index scans (bare filters and membership-implying wrapped filters).
+func (builder *QueryBuilder) scanFullTextDrivers(scanNode *plan.Node) []*plan.Function {
+	if scanNode == nil || len(scanNode.FilterList) == 0 || !tableHasFullTextIndex(scanNode.TableDef) {
+		return nil
+	}
+	filterids, _ := builder.getFullTextMatchFiltersFromScanNode(scanNode)
+	wrappedExprs, _ := builder.getWrappedFullTextMatches(nil, scanNode, filterids, nil)
+	if len(filterids) == 0 && len(wrappedExprs) == 0 {
+		return nil
+	}
+	return fullTextDriverFuncs(scanNode, filterids, wrappedExprs)
+}
+
+func (builder *QueryBuilder) fullTextMatchCoveredByDrivers(fn *plan.Function, drivers []*plan.Function) bool {
+	for _, driver := range drivers {
+		if builder.equalsFullTextMatchFuncSameTable(fn, driver) {
+			return true
+		}
+	}
+	return false
+}
+
+// projectionHasIndependentFullTextMatch reports whether the project above or below the
+// Top-K of vecCtx holds a MATCH on vecCtx's scan that no driver in drivers already serves.
+// A covered MATCH can reuse its filter's score after the vector rewrite. An independent one
+// needs the fulltext projection rewrite directly above the scan, so the vector rewrite must
+// leave the exact plan in place. Passing drivers == nil treats every MATCH served by
+// scanNode's fulltext index as independent (for rewrites that wrap scanNode in a projection
+// that drops score columns).
+func (builder *QueryBuilder) projectionHasIndependentFullTextMatch(
+	vecCtx *vectorSortContext,
+	drivers []*plan.Function,
+) bool {
+	if vecCtx == nil || vecCtx.scanNode == nil || !tableHasFullTextIndex(vecCtx.scanNode.TableDef) {
+		return false
+	}
+	scanNode := vecCtx.scanNode
+	var childMap map[[2]int32]*plan.Expr
+	var matches []*plan.Expr
+	for _, proj := range []*plan.Node{vecCtx.projNode, vecCtx.childNode} {
+		if proj == nil || proj.NodeType != plan.Node_PROJECT || !exprListCallsFullTextMatch(proj.ProjectList) {
+			continue
+		}
+		matches = matches[:0]
+		for _, expr := range proj.ProjectList {
+			matches = collectNestedFullTextMatches(expr, matches)
+		}
+		// Resolve projNode's column references through a detachable childNode so
+		// MATCH expressions are inspected in scanNode's binding space, matching
+		// vectorRemapForChildProject.
+		remap := proj == vecCtx.projNode && vecCtx.childNode != nil
+		if remap && childMap == nil {
+			childMap = buildIvfChildProjectionMap(vecCtx.childNode)
+		}
+		for _, match := range matches {
+			if remap && len(childMap) > 0 {
+				match = replaceColumnsForExpr(DeepCopyExpr(match), childMap)
+			}
+			fn := match.GetF()
+			if builder.findMatchFullTextIndex(fn, scanNode) == nil {
+				continue
+			}
+			if !builder.fullTextMatchCoveredByDrivers(fn, drivers) {
+				return true
+			}
 		}
 	}
 	return false
