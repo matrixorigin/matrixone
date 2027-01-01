@@ -36,8 +36,17 @@ class _Vecf64Type(VectorType):
         super().__init__(dimension=dimension, precision=VectorPrecision.F64)
 
 
-# Extend MySQL's ischema_names with MatrixOne-specific types
-_mo_ischema_names = mysql_ischema_names.copy()
+class _ReflectedTypes(dict):
+    """Views use DESCRIBE spelling. Normalize only the type name, never its arguments."""
+
+    def __missing__(self, name):
+        key = name.lower()
+        if key == name:
+            raise KeyError(name)
+        return self[key]
+
+
+_mo_ischema_names = _ReflectedTypes(mysql_ischema_names)
 _mo_ischema_names["vecf32"] = _Vecf32Type
 _mo_ischema_names["vecf64"] = _Vecf64Type
 _mo_ischema_names["bool"] = mysql_ischema_names["boolean"]

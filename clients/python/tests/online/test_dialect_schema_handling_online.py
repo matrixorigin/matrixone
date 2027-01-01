@@ -246,6 +246,35 @@ class TestMatrixOneDialectSchemaHandlingOnline:
             except:
                 pass
 
+    def test_reflect_table_and_view_types(self, engine):
+        from sqlalchemy.dialects.mysql import ENUM, SET
+
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE sdk_reflect_types (i INT, s VARCHAR(17), d DECIMAL(12,3), "
+                    "b BOOL, e ENUM('small','LARGE'), tags SET('One','two'))"
+                )
+            )
+            view_created = False
+            try:
+                conn.execute(text("CREATE VIEW sdk_reflect_view AS SELECT * FROM sdk_reflect_types"))
+                view_created = True
+                inspector = sqlalchemy.inspect(conn)
+                for name in ("sdk_reflect_types", "sdk_reflect_view"):
+                    types = {col["name"]: col["type"] for col in inspector.get_columns(name)}
+                    assert isinstance(types["i"], Integer)
+                    assert isinstance(types["s"], String) and types["s"].length == 17
+                    assert isinstance(types["d"], Numeric)
+                    assert (types["d"].precision, types["d"].scale) == (12, 3)
+                    assert isinstance(types["b"], Boolean)
+                    assert isinstance(types["e"], ENUM) and types["e"].enums == ["small", "LARGE"]
+                    assert isinstance(types["tags"], SET) and tuple(types["tags"].values) == ("One", "two")
+            finally:
+                if view_created:
+                    conn.execute(text("DROP VIEW sdk_reflect_view"))
+                conn.execute(text("DROP TABLE sdk_reflect_types"))
+
     def test_get_columns_with_vector_types_online(self, engine):
         """Test get_columns correctly reflects vecf32/vecf64 columns without TypeError."""
         try:
