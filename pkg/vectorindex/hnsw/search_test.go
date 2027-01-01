@@ -516,11 +516,11 @@ func TestHnswSearchCosineSingletonMembership(t *testing.T) {
 
 	for _, exact := range []bool{false, true} {
 		t.Run(fmt.Sprintf("exact=%t", exact), func(t *testing.T) {
-			mp := mpool.MustNewZero()
+			mp := proc.Mp()
 			keys := vector.NewVec(types.T_int64.ToType(), mp)
+			defer keys.Free(mp)
 			require.NoError(t, vector.AppendFixed(keys, int64(-1), false, mp))
 			membership, err := docfilter.NewForC(keys, nil)
-			keys.Free(mp)
 			require.NoError(t, err)
 			defer membership.Free()
 			rt := vectorindex.RuntimeConfig{
