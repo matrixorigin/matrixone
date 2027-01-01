@@ -19,10 +19,11 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/common/stopper"
+	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,15 +65,7 @@ func TestScheduleSQLTaskCatchUpPersistsTriggerState(t *testing.T) {
 func TestSQLTaskCatchUpAfterStaleRefresh(t *testing.T) {
 	store := NewMemTaskStorage().(*memTaskStorage)
 	ts := NewTaskService(runtime.DefaultRuntime(), store).(*taskService)
-	ts.sqlCrons.jobs = make(map[uint64]*sqlTaskCronJob)
-	ts.sqlCrons.stopper = stopper.NewStopper("sql-task-crons")
-	defer func() {
-		ts.sqlCrons.stopper.Stop()
-		for id := range ts.sqlCrons.jobs {
-			ts.removeSQLTask(id)
-		}
-		require.NoError(t, ts.Close())
-	}()
+	startSQLTaskTestScheduler(t, ts)
 
 	row := newTestSQLTask("stale-refresh", 1)
 	row.CronExpr = "0 0 0 1 1 *"
@@ -81,10 +74,11 @@ func TestSQLTaskCatchUpAfterStaleRefresh(t *testing.T) {
 	stale := mustGetTestSQLTask(t, store, 1)[0]
 
 	// The first catch-up commits after the refresh query but before replacement.
-	ts.addSQLTask(stale)
+	ts.syncSQLTasks(t.Context(), []SQLTask{stale})
 	waitHasTasks(t, store, 5*time.Second)
-	ts.replaceSQLTask(stale)
-	ts.sqlCrons.stopper.Stop() // Join the catch-up before checking both writes.
+	stale.Timezone = "Asia/Shanghai" // Force replacement even before progress is published.
+	ts.syncSQLTasks(t.Context(), []SQLTask{stale})
+	ts.StopScheduleSQLTask() // Join the catch-up before checking both writes.
 
 	updated := mustGetTestSQLTask(t, store, 1)[0]
 	require.Equal(t, uint64(1), updated.TriggerCount)
@@ -143,13 +137,7 @@ func TestScheduleSQLTaskStartStopNoop(t *testing.T) {
 func TestLoadSQLTasksAddsReplacesAndRemoves(t *testing.T) {
 	store := NewMemTaskStorage().(*memTaskStorage)
 	ts := NewTaskService(runtime.DefaultRuntime(), store).(*taskService)
-	defer func() {
-		for id := range ts.sqlCrons.jobs {
-			ts.removeSQLTask(id)
-		}
-		require.NoError(t, ts.Close())
-	}()
-	ts.sqlCrons.jobs = make(map[uint64]*sqlTaskCronJob)
+	startSQLTaskTestScheduler(t, ts)
 
 	sqlTask := newTestSQLTask("task-refresh", 1)
 	sqlTask.CronExpr = "0 0 0 1 1 *"
@@ -174,9 +162,11 @@ func TestLoadSQLTasksAddsReplacesAndRemoves(t *testing.T) {
 	ts.loadSQLTasks(context.Background())
 	require.Len(t, ts.sqlCrons.jobs, 1)
 	refreshed := ts.sqlCrons.jobs[sqlTask.TaskID]
-	schedule := refreshed.cron.Entry(refreshed.entry).Schedule
+	schedule := ts.sqlCrons.cron.Entry(refreshed.entry).Schedule
 	require.Equal(t, time.July, schedule.Next(time.Now().UTC()).Month())
 
+	job.Run() // A late callback from the retired schedule must do nothing.
+	require.Equal(t, uint64(1), mustGetTestSQLTask(t, store, 1)[0].TriggerCount)
 	sqlTask.Enabled = false
 	mustUpdateTestSQLTask(t, store, 1, []SQLTask{sqlTask}, WithTaskIDCond(EQ, sqlTask.TaskID))
 	ts.loadSQLTasks(context.Background())
@@ -186,12 +176,10 @@ func TestLoadSQLTasksAddsReplacesAndRemoves(t *testing.T) {
 func TestSQLTaskCronJobEdges(t *testing.T) {
 	store := NewMemTaskStorage().(*memTaskStorage)
 	ts := NewTaskService(runtime.DefaultRuntime(), store).(*taskService)
-	defer func() {
-		require.NoError(t, ts.Close())
-	}()
+	startSQLTaskTestScheduler(t, ts)
 
-	_, err := newSQLTaskCronJob(SQLTask{CronExpr: "bad cron"}, ts)
-	require.Error(t, err)
+	ts.syncSQLTasks(t.Context(), []SQLTask{{CronExpr: "bad cron"}})
+	require.Empty(t, ts.sqlCrons.jobs)
 
 	oldTask := newTestSQLTask("task-old", 1)
 	newTask := oldTask
@@ -199,7 +187,7 @@ func TestSQLTaskCronJobEdges(t *testing.T) {
 	newTask.Timezone = "Asia/Shanghai"
 	require.True(t, sqlTaskNeedsRefresh(oldTask, newTask))
 
-	job := &sqlTaskCronJob{s: ts, task: SQLTask{TaskID: 999}}
+	job := &sqlTaskCronJob{ctx: t.Context(), s: ts, task: SQLTask{TaskID: 999}}
 	job.Run()
 
 	sqlTask := newTestSQLTask("task-disabled", 1)
@@ -221,4 +209,91 @@ func TestSQLTaskCronJobEdges(t *testing.T) {
 	tasks, err = store.QueryAsyncTask(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, tasks)
+}
+
+func startSQLTaskTestScheduler(t *testing.T, ts *taskService) {
+	t.Helper()
+	old := fetchInterval
+	fetchInterval = time.Hour // drive refresh explicitly
+	ts.StartScheduleSQLTask()
+	t.Cleanup(func() {
+		ts.StopScheduleSQLTask()
+		fetchInterval = old
+		require.NoError(t, ts.Close())
+	})
+}
+
+func TestSQLTaskSharedCronLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := NewMemTaskStorage().(*memTaskStorage)
+		ts := NewTaskService(runtime.DefaultRuntime(), store).(*taskService)
+		for _, zone := range []string{"UTC", "Asia/Shanghai"} {
+			row := newTestSQLTask(zone, 1)
+			row.CronExpr = "0 1 0 * * *"
+			row.Timezone = zone
+			row.NextFireTime = time.Now().Add(time.Minute).UnixMilli()
+			if zone == "Asia/Shanghai" {
+				row.NextFireTime += int64(16 * time.Hour / time.Millisecond)
+			}
+			mustAddTestSQLTask(t, store, 1, row)
+		}
+		// The fake clock starts at midnight UTC. Let discovery register both entries.
+		ts.StartScheduleSQLTask()
+		defer ts.Close()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.Len(t, ts.sqlCrons.cron.Entries(), 2)
+		get := func(zone string) SQLTask { return mustGetTestSQLTask(t, store, 1, WithTaskName(EQ, zone))[0] }
+		utc := get("UTC")
+		require.Equal(t, uint64(1), utc.TriggerCount)
+		require.Zero(t, get("Asia/Shanghai").TriggerCount)
+		n, err := store.DeleteSQLTask(t.Context(), WithTaskIDCond(EQ, utc.TaskID))
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		time.Sleep(fetchInterval)
+		synctest.Wait()
+		require.Len(t, ts.sqlCrons.cron.Entries(), 1)
+		ts.StopScheduleSQLTask()
+		time.Sleep(16 * time.Hour)
+		synctest.Wait()
+		require.Zero(t, get("Asia/Shanghai").TriggerCount)
+		ts.StartScheduleSQLTask()
+		time.Sleep(2 * fetchInterval)
+		synctest.Wait()
+		require.Equal(t, uint64(1), get("Asia/Shanghai").TriggerCount)
+	})
+}
+
+type blockingSQLTriggerStore struct {
+	TaskStorage
+	calls int
+	err   error
+}
+
+func (s *blockingSQLTriggerStore) TriggerSQLTask(ctx context.Context, _ SQLTask, _ task.AsyncTask) (int, error) {
+	s.calls++
+	<-ctx.Done()
+	s.err = ctx.Err()
+	return 0, s.err
+}
+
+func TestSQLTaskStopCancelsActiveTrigger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem := NewMemTaskStorage().(*memTaskStorage)
+		store := &blockingSQLTriggerStore{TaskStorage: mem}
+		ts := NewTaskService(runtime.DefaultRuntime(), store).(*taskService)
+		defer ts.Close()
+		row := newTestSQLTask("busy", 1)
+		row.CronExpr = "* * * * * *"
+		row.NextFireTime = 0
+		mustAddTestSQLTask(t, mem, 1, row)
+		ts.StartScheduleSQLTask()
+		time.Sleep(fetchInterval + 2*time.Second)
+		synctest.Wait()
+		// A second tick must not overlap the blocked storage call.
+		require.Equal(t, 1, store.calls)
+		ts.StopScheduleSQLTask()
+		require.ErrorIs(t, store.err, context.Canceled)
+		require.Zero(t, mustGetTestSQLTask(t, mem, 1)[0].TriggerCount)
+	})
 }
