@@ -680,6 +680,9 @@ func TestEnumAndSetNumericContractsUseStoredValues(t *testing.T) {
 		sql         string
 		wantDisplay bool
 	}{
+		{name: "enum HEX reads label", typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b"}, sql: "select hex(n_name) from nation", wantDisplay: true},
+		{name: "set HEX reads labels", typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}, sql: "select hex(n_name) from nation", wantDisplay: true},
+		{name: "set HEX after numeric coercion", typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}, sql: "select hex(n_name+0) from nation"},
 		{
 			name: "enum explicit numeric cast",
 			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},

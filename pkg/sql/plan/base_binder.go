@@ -5198,12 +5198,17 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 				if function.IntegerArgumentUsesBitSources(name, idx) {
 					expr, err = b.bindIntegerSourceAst(arg, depth, types.T_int64, name, idx)
 				} else {
-					// A numeric-only role retains ordinary string/array selectors.
+					// The argument selects its own overload. A numeric parent
+					// consumes the result, not the underlying ENUM/SET value.
+					labels := function.IntegerArgumentUsesDisplayLabels(name, idx)
+					raw := b.bindRawMySQLSpecialType
+					b.bindRawMySQLSpecialType = raw && !labels
 					previous := b.integerArgumentSourceContext
 					b.integerArgumentSourceContext = true
 					expr, err = b.impl.BindExpr(arg, depth, false)
 					b.integerArgumentSourceContext = previous
-					if err == nil {
+					b.bindRawMySQLSpecialType = raw
+					if err == nil && !labels {
 						expr, err = b.integerArgumentStorageSource(expr)
 					}
 				}
