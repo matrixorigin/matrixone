@@ -66,11 +66,9 @@ const (
 // spilling.
 const executionResourceBudgetCapRefreshTTL = 100 * time.Millisecond
 
-const processLocalCN = "__process_local_cn__"
-
 var (
 	executionResourceGenerationSequence atomic.Uint64
-	executionResourceCNBudgets          sync.Map // service ID -> *ExecutionResourceBudget
+	executionResourceCNBudgets          sync.Map // service ID (empty for unnamed processes) -> *ExecutionResourceBudget
 	executionResourceBudgetObservers    = newExecutionResourceBudgetObservers()
 	// Execution treats physical process memory as a startup contract. Keeping
 	// this snapshot process-local avoids cgroup filesystem reads on query
@@ -673,7 +671,7 @@ func (b *ExecutionResourceBudget) Closed() bool {
 // ReleaseCNExecutionResourceBudget retires a drained CN's shared ledger and
 // allocation registry. The unnamed process-wide budget has no CN owner.
 func ReleaseCNExecutionResourceBudget(service string) {
-	if service == "" || service == processLocalCN {
+	if service == "" {
 		return
 	}
 	if value, ok := executionResourceCNBudgets.LoadAndDelete(service); ok {
@@ -2356,9 +2354,6 @@ func (proc *Process) getExecutionResourceBudget(sampleSpill func() uint64) (*Exe
 
 	var aggregate *ExecutionResourceBudget
 	service := proc.GetService()
-	if service == "" {
-		service = processLocalCN
-	}
 	value, loaded := executionResourceCNBudgets.Load(service)
 	if !loaded {
 		candidate := func() *ExecutionResourceBudget {
