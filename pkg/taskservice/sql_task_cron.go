@@ -317,7 +317,10 @@ func (j *sqlTaskCronJob) run(catchUp bool) {
 	if updated == 0 {
 		return
 	}
-	j.setTask(current)
+	// Keep the registered spec until refresh replaces the cron entry.
+	scheduled.TriggerCount = current.TriggerCount
+	scheduled.NextFireTime = current.NextFireTime
+	j.setTask(scheduled)
 }
 
 func sqlTaskNeedsRefresh(oldTask, newTask SQLTask) bool {
