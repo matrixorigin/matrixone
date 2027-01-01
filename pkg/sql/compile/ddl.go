@@ -909,12 +909,14 @@ func indexBaseColumnType(tableDef *plan.TableDef, indexDef *plan.IndexDef) types
 
 func validateAlterForeignKeyNameActions(
 	ctx context.Context,
-	existing map[string]bool,
+	existing []*plan.ForeignKeyDef,
 	actions []*plan.AlterTable_Action,
 ) error {
 	current := make(map[string]bool, len(existing))
-	for name := range existing {
-		current[name] = true
+	for _, fk := range existing {
+		if fk.Name != "" {
+			current[fk.Name] = true
+		}
 	}
 
 	for _, action := range actions {
@@ -1152,32 +1154,25 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		Cts: []engine.Constraint{},
 	}
 
-	if qry.GetCopyTableDef() != nil {
-		oldCt = engine.PlanDefToCstrDef(qry.GetCopyTableDef())
+	// A replacement already contains the final constraints. Validate ADD and
+	// DROP against the original schema, before applying either action.
+	var originalFKs []*plan.ForeignKeyDef
+	if qry.CopyTableDef != nil {
+		oldCt = engine.PlanDefToCstrDef(qry.CopyTableDef)
+		originalFKs = oTableDef.Fkeys
 	} else {
 		oldCt, err = GetConstraintDef(c.proc.Ctx, rel)
 		if err != nil {
 			return err
 		}
-	}
-
-	/*
-		collect old fk names.
-		ForeignKeyDef.Name may be empty in previous design.
-		So, we only use ForeignKeyDef.Name that is no empty.
-	*/
-	oldFkNames := make(map[string]bool)
-	for _, ct := range oldCt.Cts {
-		switch t := ct.(type) {
-		case *engine.ForeignKeyDef:
-			for _, fkey := range t.Fkeys {
-				if len(fkey.Name) != 0 {
-					oldFkNames[fkey.Name] = true
-				}
+		for _, ct := range oldCt.Cts {
+			if fk, ok := ct.(*engine.ForeignKeyDef); ok {
+				originalFKs = fk.Fkeys
+				break
 			}
 		}
 	}
-	if err := validateAlterForeignKeyNameActions(c.proc.Ctx, oldFkNames, qry.Actions); err != nil {
+	if err := validateAlterForeignKeyNameActions(c.proc.Ctx, originalFKs, qry.Actions); err != nil {
 		return err
 	}
 	pessimistic := c.proc.GetTxnOperator().Txn().IsPessimistic()

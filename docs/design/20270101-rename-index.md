@@ -39,8 +39,13 @@ Published relations, replicas and temporary tables follow their existing
 ALTER admission rules.
 
 A child FK follows the same physical UNIQUE key through name swaps.
-A new self-reference starts from the key selected at its ADD clause. Only
-subsequent changes can move that binding.
+A new self-reference starts from the key selected at its ADD clause,
+including a UNIQUE declared earlier in the statement. Pending FK columns
+on the altered table follow column renames. COPY validates the chosen key
+against the final schema. If no key was available or the chosen key was
+removed, COPY resolves the reference against the surviving keys. Check
+constraint names in clause order from the original schema. Both algorithms
+check existing rows using the final table and column names.
 REINDEX remains a standalone statement and resolves the current name.
 The existing table-row lookup for ALTER also reads the creator and creation
 time. The engine still supplies the owner for replacement operations.

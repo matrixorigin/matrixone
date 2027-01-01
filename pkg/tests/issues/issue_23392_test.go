@@ -250,6 +250,45 @@ func TestIssue23392RenameIndex(t *testing.T) {
 			_, err := db.ExecContext(ctx, "insert into refs values(3,13,23,11,11)")
 			issue289RequireMySQLError(t, err, 1452)
 		})
+		// Both keys cover x. The first FK selects a and follows it to z.
+		// The second selects b in the new namespace of the same statement.
+		for _, algorithm := range []string{"copy", "inplace"} {
+			t.Run("self reference order "+algorithm, func(t *testing.T) {
+				table := "refs_" + algorithm
+				exec(t, "create table "+table+"(id int primary key, x int, y int, c1 int, c2 int, unique a(x), unique b(x,y))")
+				exec(t, "alter table "+table+
+					" add constraint "+table+"_first foreign key(c1) references "+table+"(x),"+
+					" rename key a to z,"+
+					" add constraint "+table+"_second foreign key(c2) references "+table+"(x), algorithm="+algorithm)
+				binding := "select referenced_index_name from mo_catalog.mo_foreign_keys where db_name=database() and table_name='" + table + "' and constraint_name='"
+				require.Equal(t, "z", scalar(t, binding+table+"_first'"))
+				require.Equal(t, "b", scalar(t, binding+table+"_second'"))
+			})
+		}
+		t.Run("pending foreign key follows column identity", func(t *testing.T) {
+			exec(t, "create table fk_cols(id int primary key, x int, y int, child int, unique b(x,y))")
+			exec(t, "insert into fk_cols values(1,11,21,null)")
+			exec(t, "alter table fk_cols add unique a(x),"+
+				" add constraint fk_cols_ref foreign key(child) references fk_cols(x),"+
+				" rename key a to z, rename column x to v, rename column y to x,"+
+				" add unique c(x), change child parent_id int, algorithm=copy")
+			require.Equal(t, "z", scalar(t, "select referenced_index_name from mo_catalog.mo_foreign_keys"+
+				" where db_name=database() and table_name='fk_cols' and constraint_name='fk_cols_ref'"))
+			exec(t, "insert into fk_cols values(2,12,22,11)")
+			_, err := db.ExecContext(ctx, "insert into fk_cols values(3,13,23,21)")
+			issue289RequireMySQLError(t, err, 1452)
+		})
+		t.Run("check existing rows after inplace rename", func(t *testing.T) {
+			exec(t, "create table fk_check(id int primary key, x int, child int, unique a(x))")
+			exec(t, "insert into fk_check values(1,11,null),(2,12,99)")
+			const ddl = "alter table fk_check add constraint fk_check_ref foreign key(child) references fk_check(x)," +
+				" rename key a to z, rename column x to v, algorithm=inplace"
+			_, err := db.ExecContext(ctx, ddl)
+			issue289RequireMySQLError(t, err, 1452)
+			exec(t, "update fk_check set child=11 where id=2")
+			exec(t, ddl)
+			require.Equal(t, "12", scalar(t, "select v from fk_check force index(z) where v=12"))
+		})
 		t.Run("bound unique", func(t *testing.T) {
 			exec(t, "create table parent(id int primary key, k int, unique key pu(k))")
 			exec(t, "create table child(id int primary key, k int, constraint fk foreign key(k) references parent(k))")
