@@ -688,12 +688,14 @@ where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
 ➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
 1  ¦  0.016431252  𝄀
 2  ¦  0.013573641
+drop index fi on t_ft2;
 insert into t_ft2 values (5,'needle only','[0,0]');
+create fulltext2 index fi on t_ft2(body) with parser ngram;
 select id, match(body) against('special') as score from t_ft2
 where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3;
 ➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
-1  ¦  0.016431252  𝄀
-2  ¦  0.013573641
+1  ¦  0.051316164  𝄀
+2  ¦  0.042295747
 create index vi using hnsw on t_ft2(v);
 explain select id, match(body) against('special') as score from t_ft2
 where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3;
@@ -721,14 +723,14 @@ Project  𝄀
 select id, match(body) against('special') as score from t_ft2
 where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3;
 ➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
-1  ¦  0.016431252  𝄀
-2  ¦  0.013573641
+1  ¦  0.051316164  𝄀
+2  ¦  0.042295747
 select id, match(body) against('special') as score from t_ft2
 where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3
 by rank with option 'mode=force';
 ➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
-1  ¦  0.016431252  𝄀
-2  ¦  0.013573641
+1  ¦  0.051316164  𝄀
+2  ¦  0.042295747
 drop index vi on t_ft2;
 drop database meow_36319_vector_score;
 set experimental_fulltext_index = 0;
