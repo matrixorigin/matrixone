@@ -127,6 +127,7 @@ func (c *logClient) prepare(ctx context.Context) error {
 				LogShardID:       c.shardID,
 				DiscoveryAddress: c.common.haKeeperConfig.DiscoveryAddress,
 				ServiceAddresses: c.common.haKeeperConfig.ServiceAddresses,
+				BackendOptions:   c.common.haKeeperConfig.BackendOptions,
 			},
 		)
 	}

@@ -273,6 +273,10 @@ func startService(
 		return nil
 	}
 
+	if err := cfg.initHAKeeperSecurity(st); err != nil {
+		return err
+	}
+
 	setupServiceRuntime(cfg, stopper)
 
 	malloc.SetDefaultConfig(cfg.Malloc)
