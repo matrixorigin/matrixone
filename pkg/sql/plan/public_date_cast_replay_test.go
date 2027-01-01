@@ -281,6 +281,160 @@ func TestPublicDateCastReplayMixedCheckUnknownUnproved(t *testing.T) {
 	}
 }
 
+const publicDateBooleanCheckDDL = "create table t (id int primary key,v varchar(64),w varchar(64),flag boolean null,constraint ck check (%s))"
+
+func TestPublicDateCastReplayMixedCheckBoolean(t *testing.T) {
+	for _, predicate := range []struct{ function, sql string }{
+		{"istrue", "flag is true"},
+		{"isfalse", "flag is false"},
+		{"isnottrue", "flag is not true"},
+		{"isnotfalse", "flag is not false"},
+	} {
+		for _, shape := range []struct {
+			logic, expression string
+			explicit          int
+		}{
+			{"or", "(cast(v as date) = w) or (%s)", 0},
+			{"and", "(w = cast(v as date)) and (%s)", 1},
+		} {
+			t.Run(predicate.function+"/"+shape.logic, func(t *testing.T) {
+				checkPublicDateBooleanReplay(t, fmt.Sprintf(shape.expression, predicate.sql),
+					predicate.sql, shape.logic, predicate.function, 0, shape.explicit)
+			})
+		}
+	}
+	t.Run("predicate_left_not", func(t *testing.T) {
+		checkPublicDateBooleanReplay(t, "(not (flag is true)) or (cast(v as date) = w)",
+			"flag is true", "or", "istrue", 1, 0)
+	})
+	t.Run("null_guard_control", func(t *testing.T) {
+		checkPublicDateBooleanReplay(t, "(cast(v as date) = w) or (flag is not null and flag)",
+			"flag is not null", "or", "", 0, 0)
+	})
+}
+
+func checkPublicDateBooleanReplay(t *testing.T, expression, origin, root, predicate string, comparison, explicit int) {
+	t.Helper()
+	for _, entry := range []struct {
+		name        string
+		withContext bool
+	}{{"with_context", true}, {"direct", false}} {
+		t.Run(entry.name, func(t *testing.T) {
+			ctx := newTestCompiler(t, false)
+			def := tableDumpDDLCreate(t, ctx, fmt.Sprintf(publicDateBooleanCheckDDL, expression))
+			require.Len(t, def.Checks, 1)
+			saved := def.Checks[0]
+			require.Equal(t, "ck", saved.Name)
+			require.Zero(t, saved.GeneratedNameOrdinal)
+			require.Contains(t, strings.ReplaceAll(strings.ToLower(saved.OriginSql), "`", ""), origin)
+			logic := saved.Check.GetF()
+			require.Equal(t, root, logic.GetFunc().GetObjName())
+			require.Len(t, logic.GetArgs(), 2)
+			equality := logic.Args[comparison].GetF()
+			require.Equal(t, "=", equality.GetFunc().GetObjName())
+			require.Len(t, equality.GetArgs(), 2)
+			explicitCast, implicitCast := equality.Args[explicit], equality.Args[1-explicit]
+			require.True(t, isTextDateCast(explicitCast, function.CompactDateCastOverload))
+			require.True(t, explicitCast.GetF().GetSyntaxExplicitCast())
+			require.EqualValues(t, 1, explicitCast.GetF().Args[0].GetCol().GetColPos())
+			require.True(t, isTextDateCast(implicitCast, 0))
+			require.False(t, implicitCast.GetF().GetSyntaxExplicitCast())
+			require.EqualValues(t, 2, implicitCast.GetF().Args[0].GetCol().GetColPos())
+			if predicate != "" {
+				bound := logic.Args[1-comparison].GetF()
+				if comparison == 1 {
+					require.Equal(t, "not", bound.GetFunc().GetObjName())
+					require.Len(t, bound.GetArgs(), 1)
+					bound = bound.Args[0].GetF()
+				}
+				require.Equal(t, predicate, bound.GetFunc().GetObjName())
+				require.Len(t, bound.GetArgs(), 1)
+				flag := bound.Args[0]
+				require.NotNil(t, flag.GetCol())
+				require.EqualValues(t, 3, flag.GetCol().GetColPos())
+				require.EqualValues(t, types.T_bool, flag.Typ.Id)
+				require.False(t, flag.Typ.NotNullable)
+			}
+			before := proto.Clone(def).(*plan.TableDef)
+			rebuilt := publicDateReplayRoundTrip(t, ctx, def, entry.withContext)
+			require.Len(t, rebuilt.Checks, 1)
+			require.True(t, proto.Equal(saved, rebuilt.Checks[0]))
+			require.True(t, proto.Equal(before, def))
+		})
+	}
+}
+
+func TestPublicDateCastReplayMixedCheckBooleanUnproved(t *testing.T) {
+	const mixed = "(cast(v as date) = w) or (flag is true)"
+	for _, tc := range []struct {
+		name string
+		edit func(*plan.CheckDef)
+	}{
+		{"missing_binding", func(check *plan.CheckDef) { check.Check = nil }},
+		{"invalid_sql", func(check *plan.CheckDef) { check.OriginSql = "cast(v as date) =" }},
+		{"missing_column", func(check *plan.CheckDef) {
+			check.OriginSql = "(cast(v as date) = w) or (missing_flag is true)"
+		}},
+		{"wrong_column_position", func(check *plan.CheckDef) {
+			check.Check.GetF().Args[0].GetF().Args[1].GetF().Args[0].GetCol().ColPos = 1
+		}},
+		{"changed_predicate", func(check *plan.CheckDef) {
+			check.OriginSql = "(cast(v as date) = w) or (flag is false)"
+		}},
+		{"changed_root", func(check *plan.CheckDef) {
+			check.OriginSql = "(cast(v as date) = w) and (flag is true)"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestCompiler(t, false)
+			def := tableDumpDDLCreate(t, ctx, fmt.Sprintf(publicDateBooleanCheckDDL, mixed))
+			require.Len(t, def.Checks, 1)
+			tc.edit(def.Checks[0])
+			requirePublicDateReplayRejection(t, ctx, def, "CHECK constraint ck")
+		})
+	}
+	t.Run("legacy_binding", func(t *testing.T) {
+		ctx := newTestCompiler(t, false)
+		binding := ctx.GetContext()
+		ctx.SetContext(context.WithValue(binding, dateCastBindingKey{}, dateCastBinding{legacy: true}))
+		defer ctx.SetContext(binding)
+		legacy := tableDumpDDLCreate(t, ctx, fmt.Sprintf(publicDateBooleanCheckDDL, mixed))
+		ctx.SetContext(binding)
+		require.Len(t, legacy.Checks, 1)
+		cast := legacy.Checks[0].Check.GetF().Args[0].GetF().Args[0]
+		require.True(t, isTextDateCast(cast, 0))
+		require.True(t, cast.GetF().GetSyntaxExplicitCast())
+		requirePublicDateReplayRejection(t, ctx, legacy, "CHECK constraint ck")
+		unmarked := proto.Clone(legacy).(*plan.TableDef)
+		unmarked.Checks[0].Check.GetF().Args[0].GetF().Args[0].GetF().SyntaxExplicitCast = false
+		requirePublicDateReplayRejection(t, ctx, unmarked, "CHECK constraint ck")
+	})
+}
+
+func TestPublicDateCastReplayMixedCheckBooleanSyntaxBoundary(t *testing.T) {
+	for _, tc := range []struct{ name, expression string }{
+		{"true_function", "(cast(v as date) = w) or (abs(id) is true)"},
+		{"false_variable", "(cast(v as date) = w) or (@@session.time_zone is false)"},
+		{"not_true_function", "(cast(v as date) = w) or (abs(id) is not true)"},
+		{"not_false_variable", "(cast(v as date) = w) or (@@session.time_zone is not false)"},
+		{"unsupported_sibling", "((cast(v as date) = w) or (flag is true)) and (abs(id) = 1)"},
+		{"unsupported_earlier_sibling", "(abs(id) = 1) and ((cast(v as date) = w) or (flag is false))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestCompiler(t, false)
+			def := tableDumpDDLCreate(t, ctx, fmt.Sprintf(publicDateBooleanCheckDDL, "(cast(v as date) = w) or (flag is true)"))
+			stmt, ast, _, err := parseTableDumpExpression(ctx.GetContext(), tc.expression, "")
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = rebindPublicDateCheck(ctx.GetContext(), def, ast)
+			require.ErrorContains(t, err, "session-independent DATE comparisons")
+
+			def.Checks[0].OriginSql = tc.expression
+			requirePublicDateReplayRejection(t, ctx, def, "CHECK constraint ck")
+		})
+	}
+}
+
 func requirePublicDateReplayRejection(t *testing.T, ctx CompilerContext, def *plan.TableDef, owner string) {
 	t.Helper()
 	before := proto.Clone(def).(*plan.TableDef)

@@ -193,5 +193,42 @@ insert into t_check_and_not_null values (4,'990101','1999-01-02');
 update t_check_and_not_null set w='1999-01-02' where id=1;
 select id,v,w from t_check_and_not_null order by id;
 
+-- Boolean tests on a nullable flag preserve the mixed DATE comparison.
+create table t_check_is_true (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+    constraint ck_is_true check ((cast(v as date) = w) or (flag is true)));
+show create table t_check_is_true;
+insert into t_check_is_true values (1,'990101','1999-01-01',null), (2,'990101',null,null),
+    (3,'990101','1999-01-02',true);
+insert into t_check_is_true values (4,'990101','1999-01-02',null);
+update t_check_is_true set w='1999-01-02' where id=1;
+select id,v,w,flag from t_check_is_true order by id;
+
+-- UNKNOWN equality passes AND with a true predicate, but fails with a false one.
+create table t_check_is_false (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+    constraint ck_is_false check ((w = cast(v as date)) and (flag is false)));
+show create table t_check_is_false;
+insert into t_check_is_false values (1,'990101','1999-01-01',false), (2,null,'1999-01-02',false);
+insert into t_check_is_false values (3,'990101',null,null);
+insert into t_check_is_false values (4,'990101','1999-01-02',null);
+update t_check_is_false set flag=null where id=1;
+select id,v,w,flag from t_check_is_false order by id;
+
+-- A NULL flag satisfies each negated Boolean test even when the dates differ.
+create table t_check_is_not_true (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+    constraint ck_is_not_true check ((cast(v as date) = w) or (flag is not true)));
+show create table t_check_is_not_true;
+insert into t_check_is_not_true values (1,'990101','1999-01-02',null), (2,'990101',null,true);
+insert into t_check_is_not_true values (3,'990101','1999-01-02',true);
+update t_check_is_not_true set flag=true where id=1;
+select id,v,w,flag from t_check_is_not_true order by id;
+
+create table t_check_is_not_false (id int primary key, v varchar(64), w varchar(64), flag boolean null,
+    constraint ck_is_not_false check ((cast(v as date) = w) or (flag is not false)));
+show create table t_check_is_not_false;
+insert into t_check_is_not_false values (1,'990101','1999-01-02',null), (2,'990101',null,false);
+insert into t_check_is_not_false values (3,'990101','1999-01-02',false);
+update t_check_is_not_false set flag=false where id=1;
+select id,v,w,flag from t_check_is_not_false order by id;
+
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
