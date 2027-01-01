@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,10 +41,18 @@ func TestCDCMySQLPauseCommitTrigger(t *testing.T) {
 		_, err := db.ExecContext(ctx, stmt)
 		require.NoError(t, err)
 	}
+	// Each drop gets its own bounded context, independent of the setup
+	// deadline, and reports failure without stopping the remaining cleanup.
+	drop := func(table string) {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err := db.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS "+table)
+		assert.NoError(t, err, "drop %s", table)
+	}
 	exec("CREATE TABLE cdc_pause_ev (id INT PRIMARY KEY, rev INT) ENGINE=InnoDB")
-	defer db.ExecContext(context.Background(), "DROP TABLE cdc_pause_ev")
+	defer drop("cdc_pause_ev")
 	exec("CREATE TABLE cdc_pause_ledger (id INT, rev INT) ENGINE=InnoDB")
-	defer db.ExecContext(context.Background(), "DROP TABLE cdc_pause_ledger")
+	defer drop("cdc_pause_ledger")
 	exec("CREATE TRIGGER cdc_pause_watch AFTER UPDATE ON cdc_pause_ev FOR EACH ROW INSERT INTO cdc_pause_ledger VALUES (NEW.id, NEW.rev)")
 	exec("INSERT INTO cdc_pause_ev VALUES (6,0),(7,0),(8,0),(9,0),(10,0),(11,0),(12,0)")
 

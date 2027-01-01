@@ -89,7 +89,7 @@ var errWatermarkCircuitSkip = moerr.NewInternalErrorNoCtx("watermark commit skip
 
 // ErrWatermarkRetiring defers reader admission until the previous reader's
 // final checkpoint has drained. The detector can retry on its next scan.
-var ErrWatermarkRetiring = errors.New("CDC watermark retirement is pending")
+var ErrWatermarkRetiring = moerr.NewInternalErrorNoCtx("CDC watermark retirement is pending")
 var ErrNoWatermarkFound = moerr.NewInternalErrorNoCtx("no watermark found")
 
 const (

@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,17 +66,23 @@ func TestRunningResumeThenPauseCheckpointsConfirmedCommit(t *testing.T) {
 	to := types.BuildTS(200, 0)
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	openDB := cdc.OpenDbConn
-	cdc.OpenDbConn = func(context.Context, string, string, string, int, string) (*sql.DB, error) { return db, nil }
-	target, err := cdc.NewExecutor(ctx, "", "", "", 0, 0, 0, "", false)
-	cdc.OpenDbConn = openDB
+	// The sink takes over the database below; until then this cleanup owns
+	// it, so a failed setup assertion cannot leak it.
+	sinkOwnsDB := false
+	defer func() {
+		if !sinkOwnsDB {
+			assert.NoError(t, db.Close())
+		}
+	}()
+	target, err := newExecutorWithDB(ctx, db)
 	require.NoError(t, err)
 	sink := cdc.NewMysqlSinker2(target, 1, "task", &cdc.DbTableInfo{}, updater, nil, ar)
+	sinkOwnsDB = true
 	go sink.Run(ctx, ar)
 	defer func() {
 		mock.ExpectClose()
 		sink.Close()
-		require.NoError(t, mock.ExpectationsWereMet())
+		assert.NoError(t, mock.ExpectationsWereMet())
 	}()
 	txn := cdc.NewTransactionManager(sink, updater, 1, "task", "src", "ev")
 	txn.SetOwnerFence(owner)
@@ -171,4 +178,14 @@ func TestResumeClaimFenceAdoptionRequiresRunningExecutor(t *testing.T) {
 			require.Same(t, renewed, exec.currentDaemonClaimFence())
 		})
 	}
+}
+
+// newExecutorWithDB builds a sink executor over db. The package-level
+// connection factory is swapped only for this call and restored by defer,
+// even if NewExecutor panics.
+func newExecutorWithDB(ctx context.Context, db *sql.DB) (*cdc.Executor, error) {
+	openDB := cdc.OpenDbConn
+	defer func() { cdc.OpenDbConn = openDB }()
+	cdc.OpenDbConn = func(context.Context, string, string, string, int, string) (*sql.DB, error) { return db, nil }
+	return cdc.NewExecutor(ctx, "", "", "", 0, 0, 0, "", false)
 }

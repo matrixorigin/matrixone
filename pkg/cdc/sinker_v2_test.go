@@ -704,11 +704,20 @@ func TestMysqlSinker2_PauseCheckpointsOnlySuccessfulCommit(t *testing.T) {
 			ctx := t.Context()
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
+			// The sink takes over the database below; until then this
+			// cleanup owns it, so a failed startup assertion cannot leak it.
+			sinkOwnsDB := false
+			defer func() {
+				if !sinkOwnsDB {
+					assert.NoError(t, db.Close())
+				}
+			}()
 			updater := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{}, WithCronJobInterval(time.Hour))
 			require.NoError(t, updater.Start(ctx))
 			defer updater.Stop()
 			ar := NewCdcActiveRoutine()
 			sink := NewMysqlSinker2(&Executor{conn: db}, 1, "task", &DbTableInfo{}, updater, nil, ar)
+			sinkOwnsDB = true
 			go sink.Run(ctx, ar)
 			defer func() {
 				mock.ExpectClose()
