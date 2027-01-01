@@ -205,9 +205,7 @@ func NewExpressionExecutorWithAllocation(
 				return nil, paramErr
 			}
 			executor.SetParameter(i, subExecutor)
-			if executorHasRowScopedDiagnostics(subExecutor) {
-				executor.subtreeRowScopedDiagnostics = true
-			}
+			executor.effects |= executorEffects(subExecutor)
 		}
 		return executor, nil
 
@@ -229,8 +227,15 @@ func NewExpressionExecutorWithAllocation(
 			executor.volatile, executor.timeDependent = overload.CannotFold(), overload.IsRealTimeRelated()
 			executor.rowScopedDiagnostics = overload.HasRowScopedDiagnostics()
 			executor.diagnosticIntegerCast = overload.IsDiagnosticIntegerCast()
-			executor.subtreeRowScopedDiagnostics = executor.rowScopedDiagnostics
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
+			switch {
+			case executor.rowScopedDiagnostics:
+				executor.effects = rowDiagnostics
+			case function.EvaluationCountMatters(overloadID, t.F.Args...):
+				executor.effects = executionSideEffect
+			case executor.diagnosticIntegerCast || !operatorIsTotal(executor.fid, t.F):
+				executor.effects = fallibleOperation
+			}
 			executor.evalFn, executor.resetFn, executor.freeFn, executor.retainedBytesFn = overload.GetExecuteMethod()
 		}
 		typ := expressionRuntimeType(planExpr.Typ)
@@ -247,11 +252,10 @@ func NewExpressionExecutorWithAllocation(
 				return nil, paramErr
 			}
 			executor.SetParameter(i, subExecutor)
-			if executorHasRowScopedDiagnostics(subExecutor) {
-				executor.subtreeRowScopedDiagnostics = true
-				if i > 0 && (executor.fid == function.AND || executor.fid == function.OR) {
-					executor.shortCircuitLogical = true
-				}
+			effects := executorEffects(subExecutor)
+			executor.effects |= effects
+			if i > 0 && (executor.fid == function.AND || executor.fid == function.OR) && effects.needsMask() {
+				executor.shortCircuitLogical = true
 			}
 		}
 		return executor, nil
@@ -260,14 +264,49 @@ func NewExpressionExecutorWithAllocation(
 	return nil, moerr.NewNYI(proc.Ctx, fmt.Sprintf("unsupported expression executor for %v now", planExpr))
 }
 
-func executorHasRowScopedDiagnostics(executor ExpressionExecutor) bool {
+// Logical operands inherit the effects of their arguments. A conversion
+// around a stateful call (e.g. CAST(NEXTVAL(...) AS SIGNED)) must not
+// make that call conditional. Keep the existing row-diagnostic contract.
+type logicalEffects uint8
+
+const (
+	rowDiagnostics logicalEffects = 1 << iota
+	executionSideEffect
+	fallibleOperation
+)
+
+func (e logicalEffects) needsMask() bool {
+	return e&rowDiagnostics != 0 || e == fallibleOperation
+}
+
+func executorEffects(executor ExpressionExecutor) logicalEffects {
 	switch expr := executor.(type) {
 	case *FunctionExpressionExecutor:
-		return expr.subtreeRowScopedDiagnostics
+		return expr.effects
 	case *ListExpressionExecutor:
-		return expr.subtreeRowScopedDiagnostics
+		return expr.effects
 	default:
-		return false
+		return 0
+	}
+}
+
+// Only proven total operators can run on rows rejected by an earlier
+// conjunct. Defaulting new conversions to eager evaluation made errors
+// depend on whether a MARK probe used the index or the ordinary scan.
+func operatorIsTotal(fid int32, fn *plan.Function) bool {
+	switch fid {
+	case function.LOWER, function.UPPER, function.LENGTH, function.LENGTH_UTF8, function.REVERSE:
+		return len(fn.Args) == 1 && types.T(fn.Args[0].Typ.Id).IsMySQLString()
+	case function.CAST:
+		if len(fn.Args) != 2 || fn.Args[1].GetT() == nil {
+			return false
+		}
+		from := types.T(fn.Args[0].Typ.Id)
+		to := types.T(fn.Args[1].Typ.Id)
+		return from.IsInteger() && to.IsInteger() &&
+			from.IsSignedInt() == to.IsSignedInt() && from.TypeLen() <= to.TypeLen()
+	default:
+		return function.IsTotalPredicateOperator(fn.GetFunc().GetObjName())
 	}
 }
 
@@ -673,10 +712,10 @@ type ListExpressionExecutor struct {
 	mp         *mpool.MPool
 	allocation *vector.AllocationAccountSelection
 
-	typ                         types.Type
-	resultVector                *vector.Vector
-	parameterExecutor           []ExpressionExecutor
-	subtreeRowScopedDiagnostics bool
+	typ               types.Type
+	resultVector      *vector.Vector
+	parameterExecutor []ExpressionExecutor
+	effects           logicalEffects
 }
 
 func (expr *ListExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
@@ -1044,15 +1083,16 @@ func (expr *FunctionExpressionExecutor) evalLogical(
 	allSelected := selectedCount == rowCount
 
 	for i := range expr.parameterExecutor {
-		if selectedCount == 0 {
+		child := expr.parameterExecutor[i]
+		effects := executorEffects(child)
+		if selectedCount == 0 && effects&executionSideEffect == 0 {
 			expr.parameterResults[i], err = expr.iffNullResult(0, rowCount)
 			if err != nil {
 				return err
 			}
 			continue
 		}
-		child := expr.parameterExecutor[i]
-		if executorHasRowScopedDiagnostics(child) {
+		if effects.needsMask() {
 			var childDiagMask []bool
 			if !allSelected {
 				childDiagMask = remaining
@@ -1376,7 +1416,7 @@ func (expr *FunctionExpressionExecutor) evalWithMasks(
 	} else if diagSelectList != nil && (expr.fid == function.AND || expr.fid == function.OR) {
 		for i := range expr.parameterExecutor {
 			child := expr.parameterExecutor[i]
-			if executorHasRowScopedDiagnostics(child) {
+			if executorEffects(child).needsMask() {
 				expr.parameterResults[i], err = evalChildWithDiagMask(child, proc, batches, selectList, diagSelectList)
 			} else {
 				expr.parameterResults[i], err = child.Eval(proc, batches, selectList)

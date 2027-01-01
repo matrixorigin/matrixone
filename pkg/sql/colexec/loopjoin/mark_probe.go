@@ -88,28 +88,77 @@ func (k markColumn) vector(bat *batch.Batch, pos int32) *vector.Vector {
 // column pairs whose complete tuple fits the integer hash map. Preserve
 // the expression executor for casts, residuals and other SQL comparisons.
 func markColumns(expr *plan.Expr) []markColumn {
-	terms := colexec.SplitAndExprs([]*plan.Expr{expr})
-	if len(terms) == 0 || len(terms) > 8 {
+	spec := splitMarkProbe(expr)
+	if len(spec.residuals) > 0 {
 		return nil
 	}
-	keys := make([]markColumn, 0, len(terms))
+	return spec.keys
+}
+
+type markProbeSpec struct {
+	keys            []markColumn
+	residuals       []*plan.Expr
+	needsUniqueKeys bool
+}
+
+// Hashable keys identify candidate rows. A build-only residual may still
+// need one evaluation per probe row to preserve its diagnostics.
+func splitMarkProbe(expr *plan.Expr) markProbeSpec {
+	terms := colexec.SplitAndExprs([]*plan.Expr{expr})
+	spec := markProbeSpec{keys: make([]markColumn, 0, len(terms))}
 	width := 0
 	for _, term := range terms {
 		fn, id, qualified := markComparison(term)
-		if id != function.EQUAL {
-			return nil
+		if id == function.EQUAL {
+			if key, ok := markPair(fn, qualified); ok && len(spec.keys) < 8 && width+key.typ.TypeLen() <= 8 {
+				width += key.typ.TypeLen()
+				spec.keys = append(spec.keys, key)
+				continue
+			}
 		}
-		key, ok := markPair(fn, qualified)
-		if !ok {
-			return nil
+		if term == nil || !term.Typ.NotNullable || !spec.acceptResidual(term) {
+			return markProbeSpec{}
 		}
-		width += key.typ.TypeLen()
-		if width > 8 {
-			return nil
-		}
-		keys = append(keys, key)
+		spec.residuals = append(spec.residuals, term)
 	}
-	return keys
+	return spec
+}
+
+func (spec *markProbeSpec) acceptResidual(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.Expr.(type) {
+	case *plan.Expr_Col:
+		return e.Col != nil && e.Col.RelPos == 1
+	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T, *plan.Expr_Vec, *plan.Expr_Max:
+		return true
+	case *plan.Expr_F:
+		if e.F == nil || e.F.Func == nil || function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) {
+			return false
+		}
+		if function.MayWarnOnIntegerCast(e.F) {
+			spec.needsUniqueKeys = true
+		}
+		for _, arg := range e.F.Args {
+			if !spec.acceptResidual(arg) {
+				return false
+			}
+		}
+		return true
+	case *plan.Expr_List:
+		if e.List == nil {
+			return false
+		}
+		for _, item := range e.List.List {
+			if !spec.acceptResidual(item) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // A bare equality may yield UNKNOWN. Even a NULL in a later build
@@ -161,7 +210,8 @@ func (ctr *container) indexMarkProbe(ap *LoopJoin, proc *process.Process, build 
 	if ctr.probeScanValid || ctr.inBat.RowCount()-ctr.probeIdx <= minRows {
 		return nil, nil
 	}
-	keys := markColumns(ap.NonEqCond)
+	spec := splitMarkProbe(ap.NonEqCond)
+	keys := spec.keys
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -212,32 +262,95 @@ func (ctr *container) indexMarkProbe(ap *LoopJoin, proc *process.Process, build 
 			if slots[g].first == 0 {
 				slots[g].first = uint32(start + i + 1)
 				remaining++
-			} else if !ctr.sameMarkTuple(keys, slots[g].first, vecs, ctr.probeIdx+start+i) {
-				// Distinct probe tuples in the same group need separate answers.
+			} else if spec.needsUniqueKeys || !ctr.sameMarkTuple(keys, slots[g].first, vecs, ctr.probeIdx+start+i) {
+				// Fall back before evaluation if this group cannot share one result.
 				return nil, nil
 			}
 		}
+	}
+	if remaining == 0 {
+		return slots, nil
+	}
+
+	type match struct {
+		row, group uint32
+	}
+	var residual colexec.ExpressionExecutor
+	var left *batch.Batch
+	var mask []bool
+	var matches []match
+	if len(spec.residuals) > 0 {
+		// Validate before emitting any diagnostics. The ordinary scan can
+		// stop between condition windows, so never combine them here.
+		for _, bat := range build {
+			if !markVectors(keys, bat, false, vecs) || bat.RowCount() > conditionWindowRowLimit(bat) {
+				return nil, nil
+			}
+		}
+		cond := colexec.RewriteFilterExprList(spec.residuals)
+		residual, err = colexec.NewExpressionExecutorWithAllocation(proc, cond, ap.conditionAllocation)
+		if err != nil {
+			return nil, nil
+		}
+		defer residual.Free()
+		left = batch.NewWithSize(0)
 	}
 	for _, bat := range build {
 		if !markVectors(keys, bat, false, vecs) {
 			return nil, nil
 		}
-		for start := 0; start < bat.RowCount(); start += hashmap.UnitLimit {
+		rowCount := bat.RowCount()
+		if residual != nil {
+			if cap(mask) < rowCount {
+				mask = make([]bool, rowCount)
+			}
+			mask = mask[:rowCount]
+			clear(mask)
+			matches = matches[:0]
+		}
+		for start := 0; start < rowCount; start += hashmap.UnitLimit {
 			if err, canceled := vm.CancelCheck(proc); canceled {
 				return nil, err
 			}
-			groups, valid, err := it.Find(start, min(hashmap.UnitLimit, bat.RowCount()-start), vecs)
+			groups, valid, err := it.Find(start, min(hashmap.UnitLimit, rowCount-start), vecs)
 			if err != nil {
+				if residual != nil {
+					return nil, err
+				}
 				return nil, nil
 			}
 			for i, g := range groups {
-				if valid[i] != 0 && g != 0 && !slots[g].found && ctr.sameMarkTuple(keys, slots[g].first, vecs, start+i) {
-					slots[g].found = true
-					remaining--
-					if remaining == 0 {
-						// A later UNKNOWN cannot change a positive match.
-						return slots, nil
-					}
+				row := start + i
+				if valid[i] == 0 || g == 0 || slots[g].found || !ctr.sameMarkTuple(keys, slots[g].first, vecs, row) {
+					continue
+				}
+				if residual != nil {
+					mask[row] = true
+					matches = append(matches, match{uint32(row), uint32(g)})
+					continue
+				}
+				slots[g].found = true
+				remaining--
+				if remaining == 0 {
+					return slots, nil
+				}
+			}
+		}
+		if len(matches) == 0 {
+			continue
+		}
+		left.SetRowCount(rowCount)
+		resVec, err := residual.Eval(proc, []*batch.Batch{left, bat}, mask)
+		if err != nil {
+			return nil, err
+		}
+		values := vector.GenerateFunctionFixedTypeParameter[bool](resVec)
+		for _, m := range matches {
+			if keep, isNull := values.GetValue(uint64(m.row)); !isNull && keep && !slots[m.group].found {
+				slots[m.group].found = true
+				remaining--
+				if remaining == 0 {
+					return slots, nil
 				}
 			}
 		}

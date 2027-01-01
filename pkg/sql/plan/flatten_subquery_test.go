@@ -3319,3 +3319,171 @@ func TestPullupPreservesConditionalArguments(t *testing.T) {
 		require.Equal(t, !tc.inJoin, inProject, tc.condition)
 	}
 }
+
+func TestCorrelatedExistsGuardsFallibleLocalFilters(t *testing.T) {
+	hasJoinCast := func(p *plan.Plan) (inJoin, inScanFilter, inProject bool, outerScans int) {
+		nodes := p.GetQuery().Nodes
+		visited := make(map[int32]bool)
+		var walk func(id int32)
+		walk = func(id int32) {
+			if visited[id] || id < 0 || int(id) >= len(nodes) {
+				return
+			}
+			visited[id] = true
+			node := nodes[id]
+			if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef != nil && node.TableDef.Name == "lineitem" {
+				outerScans++
+			}
+			for _, pred := range node.OnList {
+				if exprContainsFuncName(pred, "cast") {
+					inJoin = true
+				}
+			}
+			for _, pred := range node.FilterList {
+				if exprContainsFuncName(pred, "cast") {
+					inScanFilter = true
+				}
+			}
+			for _, expr := range node.ProjectList {
+				if exprContainsFuncName(expr, "cast") {
+					inProject = true
+				}
+			}
+			for _, child := range node.Children {
+				walk(child)
+			}
+		}
+		for _, root := range p.GetQuery().Steps {
+			walk(root)
+		}
+		return
+	}
+
+	t.Run("range and equality EXISTS/NOT EXISTS lift fallible CAST in both orders", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			sql      string
+			wantEqui bool
+			joinType plan.Node_JoinType
+		}{
+			{
+				name:     "select exists range corr-first",
+				sql:      "select exists(select 1 from orders where o_orderkey < l_orderkey and cast(o_comment as signed) > 0) from lineitem",
+				joinType: plan.Node_MARK,
+			},
+			{
+				name:     "select exists range cast-first",
+				sql:      "select exists(select 1 from orders where cast(o_comment as signed) > 0 and o_orderkey < l_orderkey) from lineitem",
+				joinType: plan.Node_MARK,
+			},
+			{
+				name:     "select not exists range",
+				sql:      "select not exists(select 1 from orders where o_orderkey < l_orderkey and cast(o_comment as signed) > 0) from lineitem",
+				joinType: plan.Node_MARK,
+			},
+			{
+				name:     "where exists range",
+				sql:      "select l_orderkey from lineitem where exists(select 1 from orders where cast(o_comment as signed) > 0 and o_orderkey < l_orderkey) order by l_orderkey limit 10",
+				joinType: plan.Node_SEMI,
+			},
+			{
+				name:     "where not exists range",
+				sql:      "select l_orderkey from lineitem where not exists(select 1 from orders where cast(o_comment as signed) > 0 and o_orderkey < l_orderkey)",
+				joinType: plan.Node_ANTI,
+			},
+			{
+				name:     "select exists equality corr-first",
+				sql:      "select exists(select 1 from orders where o_orderkey = l_orderkey and cast(o_comment as signed) > 0) from lineitem",
+				joinType: plan.Node_MARK,
+			},
+			{
+				name:     "select exists equality cast-first",
+				sql:      "select exists(select 1 from orders where cast(o_comment as signed) > 0 and o_orderkey = l_orderkey) from lineitem",
+				joinType: plan.Node_MARK,
+			},
+			{
+				name:     "where exists equality uses hash semi",
+				sql:      "select l_orderkey from lineitem where exists(select 1 from orders where cast(o_comment as signed) > 0 and o_orderkey = l_orderkey)",
+				wantEqui: true,
+				joinType: plan.Node_SEMI,
+			},
+			{
+				name:     "where not exists equality uses hash anti",
+				sql:      "select l_orderkey from lineitem where not exists(select 1 from orders where cast(o_comment as signed) > 0 and o_orderkey = l_orderkey)",
+				wantEqui: true,
+				joinType: plan.Node_ANTI,
+			},
+			{
+				name:     "where exists decimal cast stays in join",
+				sql:      "select l_orderkey from lineitem where exists(select 1 from orders where cast(o_comment as decimal(10,2)) > 0 and o_orderkey = l_orderkey)",
+				wantEqui: true,
+				joinType: plan.Node_SEMI,
+			},
+			{
+				name:     "where exists unsigned cast stays in join",
+				sql:      "select l_orderkey from lineitem where exists(select 1 from orders where cast(o_comment as unsigned) > 0 and o_orderkey < l_orderkey)",
+				joinType: plan.Node_SEMI,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := runOneStmt(NewMockOptimizer(false), t, tc.sql)
+				require.NoError(t, err)
+				inJoin, inScanFilter, inProject, outerScans := hasJoinCast(p)
+				require.True(t, inJoin, "CAST must be evaluated in join OnList")
+				require.False(t, inScanFilter, "CAST must not stay on inner scan/filter")
+				require.False(t, inProject, "CAST must not be eagerly projected")
+				require.Equal(t, 1, outerScans, "must not duplicate outer scan")
+
+				var foundJoin *plan.Node
+				for _, node := range p.GetQuery().Nodes {
+					if node.NodeType == plan.Node_JOIN && node.JoinType == tc.joinType {
+						foundJoin = node
+						break
+					}
+				}
+				require.NotNil(t, foundJoin, "expected join type %v", tc.joinType)
+				require.GreaterOrEqual(t, len(foundJoin.OnList), 2)
+				// Correlated predicate must precede the lifted CAST so logical AND short-circuits.
+				require.False(t, exprContainsFuncName(foundJoin.OnList[0], "cast"), "correlated predicate must come before lifted CAST")
+				if tc.wantEqui {
+					require.True(t, IsEquiJoin2(foundJoin.OnList), "equality EXISTS/NOT EXISTS must preserve hash join key")
+				}
+			})
+		}
+	})
+
+	t.Run("safe local predicates stay pushed down and uncorrelated EXISTS stays untouched", func(t *testing.T) {
+		p, err := runOneStmt(NewMockOptimizer(false), t,
+			"select l_orderkey from lineitem where exists(select 1 from orders where o_orderkey < l_orderkey and length(o_comment) > 0 and cast(o_comment as signed) > 0)")
+		require.NoError(t, err)
+		inJoin, inScanFilter, inProject, _ := hasJoinCast(p)
+		require.True(t, inJoin)
+		require.False(t, inScanFilter)
+		require.False(t, inProject)
+
+		var lengthOnScan, lengthOnJoin bool
+		for _, node := range p.GetQuery().Nodes {
+			if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef != nil && node.TableDef.Name == "orders" {
+				for _, f := range node.FilterList {
+					lengthOnScan = lengthOnScan || exprContainsFuncName(f, "length")
+				}
+			}
+			if node.NodeType == plan.Node_JOIN {
+				for _, f := range node.OnList {
+					lengthOnJoin = lengthOnJoin || exprContainsFuncName(f, "length")
+				}
+			}
+		}
+		require.True(t, lengthOnScan, "safe local predicate should remain pushed to inner scan")
+		require.False(t, lengthOnJoin, "safe local predicate should not be lifted to join")
+
+		uncorr, err := runOneStmt(NewMockOptimizer(false), t,
+			"select exists(select 1 from orders where cast(o_comment as signed) > 0) from lineitem")
+		require.NoError(t, err)
+		uJoin, uScan, _, _ := hasJoinCast(uncorr)
+		require.False(t, uJoin, "uncorrelated EXISTS must not lift local CAST")
+		require.True(t, uScan, "uncorrelated EXISTS keeps local CAST on inner scan")
+	})
+}

@@ -1063,12 +1063,16 @@ func (builder *QueryBuilder) flattenSubquery(
 			pagination == nil && (scope == nil || !scope.where) {
 			directProbe = builder.directScalarUnionProbe(subID)
 		}
+		liftGuardedLocal := (subquery.Typ == plan.SubqueryRef_EXISTS || subquery.Typ == plan.SubqueryRef_NOT_EXISTS) &&
+			subCtx.isCorrelated && !rootLimitIsZero && pagination == nil &&
+			builder.subtreeHasCorrelatedFilter(subID)
 		options := predicatePullup{
-			directProbe:   directProbe,
-			empty:         rootLimitIsZero,
-			safeUngrouped: scalarSet && builder.scalarSetHasSharedAggregateInput(subID),
-			demandUnmet:   selective && !guardedPartition && !totalExistence && strictSetKeys,
-			pagination:    pagination, byteKeyBoundary: byteKeyBoundary, preserveBoundary: preserveBoundary,
+			directProbe:      directProbe,
+			empty:            rootLimitIsZero,
+			safeUngrouped:    scalarSet && builder.scalarSetHasSharedAggregateInput(subID),
+			demandUnmet:      selective && !guardedPartition && !totalExistence && strictSetKeys,
+			liftGuardedLocal: liftGuardedLocal,
+			pagination:       pagination, byteKeyBoundary: byteKeyBoundary, preserveBoundary: preserveBoundary,
 		}
 		subID, preds, err = builder.pullupCorrelatedPredicates(subID, subCtx, subquery.Typ, true, options)
 		if err != nil {
@@ -1322,6 +1326,8 @@ func (builder *QueryBuilder) flattenSubquery(
 	case plan.SubqueryRef_EXISTS, plan.SubqueryRef_NOT_EXISTS:
 		if len(joinPreds) == 0 {
 			joinPreds = append(joinPreds, constTrue)
+		} else if len(joinPreds) > 1 {
+			joinPreds = builder.orderExistsJoinPredicates(nodeID, joinPreds)
 		}
 		negated := subquery.Typ == plan.SubqueryRef_NOT_EXISTS
 		var mark *plan.Expr
@@ -3014,8 +3020,70 @@ func splitTotalCorrelatedConjunctions(predicates []*Expr) []*Expr {
 type predicatePullup struct {
 	directProbe                       *plan.Node
 	empty, safeUngrouped, demandUnmet bool
+	liftGuardedLocal                  bool
 	pagination                        *postJoinPagination
 	byteKeyBoundary, preserveBoundary int32
+}
+
+// existsLocalFilterSafe reports whether evaluating an inner-only filter on
+// rows excluded by a correlated EXISTS/NOT EXISTS predicate cannot raise a
+// row-dependent error or emit row-scoped diagnostics.
+func existsLocalFilterSafe(expr *plan.Expr) bool {
+	return scalarPredicateSafe(expr, true) && !evaluationCountMatters(expr)
+}
+
+func nodeTransparentForExistsLocalGuard(node *plan.Node) bool {
+	if node == nil || node.Limit != nil || node.Offset != nil || node.RankOption != nil {
+		return false
+	}
+	switch node.NodeType {
+	case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT:
+		return true
+	case plan.Node_JOIN:
+		return node.JoinType == plan.Node_INNER
+	default:
+		return false
+	}
+}
+
+func (builder *QueryBuilder) subtreeHasCorrelatedFilter(nodeID int32) bool {
+	node := builder.qry.Nodes[nodeID]
+	if !nodeTransparentForExistsLocalGuard(node) {
+		return false
+	}
+	if node.NodeType == plan.Node_FILTER {
+		for _, cond := range node.FilterList {
+			if hasCorrCol(cond) {
+				return true
+			}
+		}
+	}
+	for _, childID := range node.Children {
+		if builder.subtreeHasCorrelatedFilter(childID) {
+			return true
+		}
+	}
+	return false
+}
+
+// orderExistsJoinPredicates places correlated/safe join predicates ahead of
+// lifted fallible inner-only predicates so logical AND short-circuiting skips
+// excluded inner rows regardless of the original SQL conjunct order.
+func (builder *QueryBuilder) orderExistsJoinPredicates(outerID int32, joinPreds []*plan.Expr) []*plan.Expr {
+	outerTags := builder.collectBindingTags(builder.qry.Nodes[outerID])
+	leading := make([]*plan.Expr, 0, len(joinPreds))
+	guarded := make([]*plan.Expr, 0, len(joinPreds))
+	for _, pred := range joinPreds {
+		if !exprRefsAnyTag(pred, outerTags) && !existsLocalFilterSafe(pred) {
+			guarded = append(guarded, pred)
+		} else {
+			leading = append(leading, pred)
+		}
+	}
+	if len(guarded) == 0 || len(leading) == 0 {
+		return joinPreds
+	}
+	return append(leading, guarded...)
 }
 
 func (builder *QueryBuilder) pullupCorrelatedPredicates(
@@ -3068,12 +3136,16 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 			}
 		}
 	}
+	childOpts := opts
+	if childOpts.liftGuardedLocal {
+		childOpts.liftGuardedLocal = nodeTransparentForExistsLocalGuard(node)
+	}
 	var subPreds []*plan.Expr
 	for i, childID := range node.Children {
 		childIsSubqueryRoot := isSubqueryRoot && len(node.Children) == 1 &&
 			node.Limit == nil && node.Offset == nil &&
 			(node.NodeType == plan.Node_PROJECT || node.NodeType == plan.Node_SORT)
-		node.Children[i], subPreds, err = builder.pullupCorrelatedPredicates(childID, ctx, subqueryType, childIsSubqueryRoot, opts)
+		node.Children[i], subPreds, err = builder.pullupCorrelatedPredicates(childID, ctx, subqueryType, childIsSubqueryRoot, childOpts)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -3138,8 +3210,12 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 
 	case plan.Node_PROJECT:
 		projectTag := node.BindingTags[0]
-		for _, pred := range preds {
-			builder.pullupThroughProj(ctx, node, projectTag, pred)
+		for i, pred := range preds {
+			if !hasCorrCol(pred) && !existsLocalFilterSafe(pred) {
+				preds[i] = builder.pullupBranchInputs(ctx, node, projectTag, pred)
+			} else {
+				preds[i] = builder.pullupThroughProj(ctx, node, projectTag, pred)
+			}
 		}
 		if pagination != nil {
 			if pagination.marker != nil {
@@ -3153,7 +3229,8 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		}
 
 	case plan.Node_FILTER:
-		var newFilterList []*plan.Expr
+		var newFilterList, guardedLocal []*plan.Expr
+		liftLocal := opts.liftGuardedLocal && nodeTransparentForExistsLocalGuard(node)
 		for _, cond := range splitTotalCorrelatedConjunctions(node.FilterList) {
 			if hasCorrCol(cond) {
 				// A root LIMIT 0 makes every arm empty as observed by EXISTS.
@@ -3181,9 +3258,14 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 					continue
 				}
 				preds = append(preds, cond)
+			} else if liftLocal && !existsLocalFilterSafe(cond) {
+				guardedLocal = append(guardedLocal, cond)
 			} else {
 				newFilterList = append(newFilterList, cond)
 			}
+		}
+		if len(guardedLocal) > 0 {
+			preds = append(preds, guardedLocal...)
 		}
 
 		if len(newFilterList) == 0 {
@@ -3428,7 +3510,7 @@ func (builder *QueryBuilder) pullupThroughProj(ctx *BindContext, node *plan.Node
 	id, _ := function.DecodeOverloadID(expr.GetF().GetFunc().GetObj())
 	children := scalarExprChildren(expr)
 	for i, arg := range children {
-		if i > 0 && hasSelectiveArgs(id) {
+		if i > 0 && (hasSelectiveArgs(id) || id == function.AND || id == function.OR) {
 			children[i] = builder.pullupBranchInputs(ctx, node, tag, arg)
 		} else {
 			children[i] = builder.pullupThroughProj(ctx, node, tag, arg)
