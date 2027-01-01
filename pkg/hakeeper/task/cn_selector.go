@@ -24,8 +24,22 @@ import (
 
 type rule func(pb.CNStoreInfo) bool
 
+const accountLabel = "account"
+
+// allowsTask keeps other tasks off the CNs that have a compute group. Such a CN
+// runs only tasks of its own account, and none if the group is shared.
+func allowsTask(labels map[string]string) rule {
+	account := labels[accountLabel]
+	return func(info pb.CNStoreInfo) bool {
+		return info.ComputeGroup == "" || account != "" && info.ComputeGroupAccount == account
+	}
+}
+
 func containsLabel(key, label string) func(info pb.CNStoreInfo) bool {
 	return func(info pb.CNStoreInfo) bool {
+		if key == accountLabel && info.ComputeGroup != "" {
+			return info.ComputeGroupAccount == label
+		}
 		return contains(info.Labels[key].Labels, label)
 	}
 }

@@ -315,14 +315,18 @@ func (tcc *TxnCompilerContext) ClientProgramName() string {
 	if ses == nil {
 		return ""
 	}
+	return sessionConnectAttrs(ses)["program_name"]
+}
+
+func sessionConnectAttrs(ses FeSession) map[string]string {
 	resp, ok := ses.GetResponser().(*MysqlResp)
 	if !ok || resp == nil {
-		return ""
+		return nil
 	}
 	if proto, ok := resp.MysqlRrWr().(*MysqlProtocolImpl); ok && proto != nil {
-		return proto.GetConnectAttrs()["program_name"]
+		return proto.GetConnectAttrs()
 	}
-	return ""
+	return nil
 }
 
 func (tcc *TxnCompilerContext) GetTxnHandler() *TxnHandler {

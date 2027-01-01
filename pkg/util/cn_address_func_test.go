@@ -145,3 +145,19 @@ func TestAddressFunc(t *testing.T) {
 		})
 	}
 }
+
+func TestAddressFuncComputeGroup(t *testing.T) {
+	runtime.SetupServiceBasedRuntime("", runtime.NewRuntime(metadata.ServiceType_CN, "test", logutil.GetGlobalLogger()))
+	client := &testHAKeeperClient{}
+	client.addCN(metadata.WorkState_Working, "plain", "grouped")
+	client.value.CNStores[1].ComputeGroup = "g"
+	client.value.CNStores[1].Labels = map[string]metadata.LabelList{}
+	fn := AddressFunc("", func() HAKeeperClient { return client })
+	addr, err := fn(context.Background(), false)
+	assert.NoError(t, err)
+	assert.Equal(t, "plain", addr)
+	client.value.CNStores = client.value.CNStores[1:]
+	addr, err = fn(context.Background(), false)
+	assert.NoError(t, err)
+	assert.Equal(t, "grouped", addr)
+}
