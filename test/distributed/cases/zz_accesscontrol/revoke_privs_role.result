@@ -54,6 +54,20 @@ revoke if exists create table,select,insert on database * from revoke_role_2,rev
 internal error: the privilege "select" can only be granted to the object type "table" or "view"
 revoke all on account * from revoke_role_2,revoke_role_3;
 revoke if exists all on account * from revoke_role_2,revoke_role_3;
+create table revoke_db_01.scope_check(i int);
+grant select on table revoke_db_01.scope_check to revoke_role_8;
+grant all on table revoke_db_01.scope_check to revoke_role_8;
+grant select on table revoke_db_01.* to revoke_role_8;
+revoke all on table revoke_db_01.scope_check from revoke_role_8;
+select privilege_name, privilege_level from mo_catalog.mo_role_privs where role_name='revoke_role_8';
+privilege_name    privilege_level
+select    d.*
+revoke all on table revoke_db_01.* from revoke_role_8;
+select count(*) from mo_catalog.mo_role_privs where role_name='revoke_role_8';
+count(*)
+0
+drop table revoke_db_01.scope_check;
+grant select on table *.* to revoke_role_4;
 grant all on table *.* to revoke_role_4,revoke_role_5 with grant option;
 grant create table,drop table,alter table on database *.* to revoke_role_5;
 grant revoke_role_4 to revoke_user_4 with grant option;
