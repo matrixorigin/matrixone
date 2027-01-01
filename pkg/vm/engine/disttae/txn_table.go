@@ -2483,7 +2483,8 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	//------------------------------------------------------------------------------------------------------------------
 	// 1. delete old table metadata
-	if err := tbl.db.deleteTable(ctx, oldTableName, true, !createdInTxn); err != nil {
+	ownership := tableCatalogOwnership{owner: owner}
+	if err := tbl.db.deleteTable(ctx, oldTableName, &ownership, !createdInTxn); err != nil {
 		return err
 	}
 
@@ -2493,7 +2494,6 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	//------------------------------------------------------------------------------------------------------------------
 	// 2. insert new table metadata
-	ownership := tableCatalogOwnership{creator: defines.GetUserId(ctx), owner: owner}
 	if replaceDefReq != nil && replaceDefReq.GetReplaceDef().GetPreserveOwnership() {
 		ownership = tableCatalogOwnership{
 			creator:     replaceDefReq.GetReplaceDef().GetPreservedCreator(),

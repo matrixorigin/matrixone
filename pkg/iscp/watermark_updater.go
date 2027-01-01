@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	iscpmeta "github.com/matrixorigin/matrixone/pkg/iscp/metadata"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -595,6 +596,61 @@ func LookupJobLog(
 		jobID.JobName,
 	)
 	return
+}
+
+// RenameIndexJob moves an active consumer in the ALTER transaction. Its name
+// is part of the worker identity. Retire the fenced generation and allocate a
+// fresh one even when the destination was previously used by this table.
+func RenameIndexJob(
+	ctx context.Context, service string, txn client.TxnOperator, tableID uint64,
+	old, next string, drain func(JobRuntimeKey) error,
+) error {
+	account, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	src, dst := iscpmeta.IndexJobName(old), iscpmeta.IndexJobName(next)
+	exists, dropped, generation, err := queryIndexLog(ctx, service, txn, account, tableID, src)
+	if err != nil || !exists || dropped {
+		// A replicated table may have no local consumer.
+		return err
+	}
+	exists, dropped, previous, err := queryIndexLog(ctx, service, txn, account, tableID, dst)
+	if err != nil {
+		return err
+	}
+	if (exists && !dropped) || previous+1 == 0 {
+		return moerr.NewInternalErrorf(ctx, "cannot allocate ISCP generation for index %q", next)
+	}
+	if err := drain(NewJobRuntimeKey(account, tableID, src, generation)); err != nil {
+		return err
+	}
+	execOne := func(sql string) error {
+		result, err := ExecWithResult(ctx, sql, service, txn)
+		if err != nil {
+			return err
+		}
+		defer result.Close()
+		if result.AffectedRows != 1 {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		return nil
+	}
+	retire := cdc.CDCSQLBuilder.ISCPLogUpdateDropAtSQL(account, tableID, src, generation)
+	if err := execOne(retire + " AND drop_at IS NULL"); err != nil {
+		return err
+	}
+	// In-flight work resumes at the last committed watermark, as on
+	// takeover. Preserve stopped jobs, the initialization template and status.
+	return execOne(fmt.Sprintf("insert into mo_catalog.mo_iscp_log "+
+		"(account_id,table_id,job_name,job_id,job_spec,job_state,watermark,job_status,create_at,drop_at) "+
+		"select account_id,table_id,%s,%d,json_set(job_spec,'$.IndexName',%s),"+
+		"if(job_state in (%d,%d),%d,job_state),watermark,job_status,create_at,null "+
+		"from mo_catalog.mo_iscp_log where account_id=%d and table_id=%d and job_name=%s and job_id=%d and drop_at is not null",
+		sqlquote.String(dst), previous+1, sqlquote.String(next),
+		ISCPJobState_Pending, ISCPJobState_Running, ISCPJobState_Completed,
+		account, tableID, sqlquote.String(src), generation))
 }
 
 func RenameSrcTable(

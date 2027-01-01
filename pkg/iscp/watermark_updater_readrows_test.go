@@ -354,13 +354,7 @@ func TestUnregisterJobPropagatesRetryableErrorWithoutLocalRetry(t *testing.T) {
 				return result.GetResult(), nil
 			case 2:
 				require.Contains(t, sql, "SELECT drop_at, job_id")
-				result := executor.NewMemResult([]types.Type{types.T_timestamp.ToType(), types.T_uint64.ToType()}, mp)
-				result.NewBatchWithRowCount(1)
-				require.NoError(t, executor.AppendFixedRows(result, 0, []types.Timestamp{0}))
-				require.NoError(t, executor.AppendFixedRows(result, 1, []uint64{13}))
-				res := result.GetResult()
-				res.Batches[0].Vecs[0].SetNull(0)
-				return res, nil
+				return activeIndexJobResult(t, mp, 13), nil
 			case 3:
 				require.Contains(t, sql, "UPDATE mo_catalog.mo_iscp_log SET drop_at = now()")
 				return executor.Result{}, retryErr
@@ -478,6 +472,66 @@ func TestExecWithResultStatementPolicy(t *testing.T) {
 		result, err := ExecWithResult(context.Background(), "update job", sid, txn, options...)
 		require.NoError(t, err)
 		result.Close()
+	}
+}
+
+func activeIndexJobResult(t *testing.T, mp *mpool.MPool, generation uint64) executor.Result {
+	t.Helper()
+	result := executor.NewMemResult(
+		[]types.Type{types.T_timestamp.ToType(), types.T_uint64.ToType()},
+		mp,
+	)
+	result.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendFixedRows(result, 0, []types.Timestamp{0}))
+	require.NoError(t, executor.AppendFixedRows(result, 1, []uint64{generation}))
+	res := result.GetResult()
+	res.Batches[0].Vecs[0].SetNull(0)
+	return res
+}
+
+func TestRenameIndexJobRequiresExclusiveGeneration(t *testing.T) {
+	original := ExecWithResult
+	defer func() { ExecWithResult = original }()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ctx := defines.AttachAccountId(t.Context(), 7)
+	for _, cause := range []string{"destination active", "drain canceled", "source retired"} {
+		t.Run(cause, func(t *testing.T) {
+			var drained bool
+			ExecWithResult = func(_ context.Context, sql, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+				switch {
+				case strings.HasPrefix(sql, "SELECT"):
+					if strings.Contains(sql, "index_before") || cause == "destination active" {
+						return activeIndexJobResult(t, mp, 13), nil
+					}
+				case strings.HasPrefix(sql, "UPDATE"):
+					require.True(t, drained)
+					require.Equal(t, "source retired", cause)
+					// The conditional retirement lost its row. No successor may be published.
+				default:
+					t.Fatalf("unexpected write after failed handoff: %s", sql)
+				}
+				return executor.Result{}, nil
+			}
+			err := RenameIndexJob(ctx, "", nil, 11, "before", "after", func(key JobRuntimeKey) error {
+				require.Equal(t, NewJobRuntimeKey(7, 11, "index_before", 13), key)
+				drained = true
+				if cause == "drain canceled" {
+					return context.Canceled
+				}
+				return nil
+			})
+			switch cause {
+			case "destination active":
+				require.Error(t, err)
+				require.False(t, drained)
+			case "drain canceled":
+				require.ErrorIs(t, err, context.Canceled)
+			case "source retired":
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
+			}
+			require.Zero(t, mp.CurrNB())
+		})
 	}
 }
 

@@ -1507,8 +1507,15 @@ func alterCopyBinaryAssignment(ctx context.Context, target Type) bool {
 	if target.Id != int32(types.T_binary) && target.Id != int32(types.T_varbinary) {
 		return false
 	}
-	option, ok := ctx.Value(defines.AlterCopyOpt{}).(*plan.AlterCopyOpt)
-	return ok && option != nil && option.TargetTableName != ""
+	return alterCopyOptions(ctx) != nil
+}
+
+func alterCopyOptions(ctx context.Context) *plan.AlterCopyOpt {
+	option, _ := ctx.Value(defines.AlterCopyOpt{}).(*plan.AlterCopyOpt)
+	if option == nil || option.TargetTableName == "" {
+		return nil
+	}
+	return option
 }
 
 func assignmentCastFunctionNameForSource(ctx context.Context, expr *Expr, targetType Type, isIgnore bool, proc *process.Process) string {
@@ -1647,12 +1654,12 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	if err != nil || rewritten {
 		return expr, err
 	}
-	if alterCopyBinaryAssignment(builder.GetContext(), targetType) && sourceExpr.GetCol() != nil &&
+	// Pure index renames must not truncate stored TEXT. A general COPY
+	// still enforces assignment bounds, including on recovered TINYTEXT.
+	if sourceExpr.GetCol() != nil &&
+		(alterCopyBinaryAssignment(builder.GetContext(), targetType) ||
+			targetType.Id == int32(types.T_text) && alterCopyOptions(builder.GetContext()).GetRenameIndexesOnly()) &&
 		makeTypeByPlan2Expr(sourceExpr).Eq(makeTypeByPlan2Type(targetType)) {
-		// A direct, same-domain source column carries its stored value unchanged.
-		// Key/index-only COPY must not reinterpret historical binary payloads.
-		// New expressions/type changes and recomputed generated columns still
-		// pass through their strict destination-assignment owners.
 		return expr, nil
 	}
 	if types.T(targetType.Id).IsDecimal() &&

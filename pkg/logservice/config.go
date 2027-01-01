@@ -26,8 +26,10 @@ import (
 	"github.com/lni/dragonboat/v4"
 	"github.com/lni/vfs"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	logservicepb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 )
@@ -84,6 +86,9 @@ type Config struct {
 	DeploymentID uint64 `toml:"deployment-id"`
 	// UUID is the UUID of the log service node. UUID value must be set.
 	UUID string `toml:"uuid" user_setting:"basic"`
+	// Security sets which connections to this node use mutual TLS. The raft and
+	// gossip ports do not use it.
+	Security morpc.SecurityConfig `toml:"security"`
 	// RTTMillisecond is the average round trip time between log service nodes in
 	// milliseconds.
 	RTTMillisecond uint64 `toml:"rttmillisecond"`
@@ -304,6 +309,7 @@ func (c *Config) GetHAKeeperClientConfig() HAKeeperClientConfig {
 		DiscoveryAddress:   c.HAKeeperClientConfig.DiscoveryAddress,
 		ServiceAddresses:   saddr,
 		BackendReadTimeout: c.HAKeeperClientConfig.BackendReadTimeout,
+		BackendOptions:     c.HAKeeperClientConfig.BackendOptions,
 	}
 }
 
@@ -661,6 +667,40 @@ type HAKeeperClientConfig struct {
 	// without a response before replacing the connection. Caller contexts
 	// independently bound individual requests.
 	BackendReadTimeout toml.Duration `toml:"backend-read-timeout"`
+	// BackendOptions extra options of the connections. The options of the context
+	// come after them.
+	BackendOptions []morpc.BackendOption `toml:"-" json:"-"`
+}
+
+// InitSecurity reads the certificate files of a service with the type st when it
+// starts, and makes the clients use them. The service itself must be made from
+// security after that, so that both use the same content of the files. A nil
+// security keeps plain connections.
+func (c *HAKeeperClientConfig) InitSecurity(st metadata.ServiceType, security *morpc.SecurityConfig) error {
+	c.BackendOptions = nil
+	if security == nil {
+		return nil
+	}
+	if err := security.Load(); err != nil {
+		return err
+	}
+	var s *morpc.Security
+	var err error
+	switch st {
+	case metadata.ServiceType_TN:
+		s, err = morpc.NewTNSecurity(*security)
+	case metadata.ServiceType_LOG:
+		s, err = morpc.NewLogSecurity(*security)
+	case metadata.ServiceType_PROXY:
+		s, err = morpc.NewProxySecurity(*security)
+	default:
+		s, err = morpc.NewCNSecurity(*security, func(string) bool { return false })
+	}
+	if err != nil {
+		return err
+	}
+	c.BackendOptions = s.ForLog().BackendOptions()
+	return nil
 }
 
 func (c HAKeeperClientConfig) backendReadTimeout() time.Duration {
@@ -705,6 +745,9 @@ type ClientConfig struct {
 	MaxMessageSize int
 	// EnableCompress enable compress
 	EnableCompress bool
+	// BackendOptions extra options of the connections. The options of the context
+	// come after them.
+	BackendOptions []morpc.BackendOption
 }
 
 // ValidateClient validates the ClientConfig.
