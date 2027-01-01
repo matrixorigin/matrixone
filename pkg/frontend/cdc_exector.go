@@ -267,6 +267,9 @@ type CDCTaskExecutor struct {
 	cnEngine    engine.Engine
 	fileService fileservice.FileService
 
+	// claimFenceRun is the daemon LastRun that created claimFence.
+	claimFenceRun time.Time
+
 	spec *task.CreateCdcDetails
 
 	mp         *mpool.MPool
@@ -1018,18 +1021,47 @@ func (exec *CDCTaskExecutor) sourceTableDefAt(
 // fences after taskservice has durably installed a Resume/Restart generation.
 func (exec *CDCTaskExecutor) UpdateDaemonTaskClaim(claim task.DaemonTask) {
 	exec.claimMu.Lock()
+	defer exec.claimMu.Unlock()
 	if exec.claimTask != nil &&
 		exec.claimTask.ID == claim.ID &&
 		exec.claimTask.TaskRunner == claim.TaskRunner &&
-		exec.claimTask.LastRun.Equal(claim.LastRun) {
+		(exec.claimTask.LastRun.Equal(claim.LastRun) || exec.adoptsRunningResumeClaimLocked(claim)) {
 		// Status is an authority phase within one immutable generation. Keep the
 		// same fence pointer (existing pipelines own it), but advance the snapshot
 		// used by future durable checks, notably RestartRequested -> Running.
 		claimCopy := claim
 		exec.claimTask = &claimCopy
-		exec.claimMu.Unlock()
 		return
 	}
+	exec.installDaemonClaimFenceLocked(claim)
+}
+
+// adoptsRunningResumeClaimLocked reports whether a new ResumeRequested
+// generation from this runner continues the pipelines that are already
+// running. Resume of a Running executor only clears table errors and starts
+// no replacement readers, so retiring their fence would discard checkpoints
+// for sink transactions they have already committed. A later PAUSE then
+// reaches Paused with the older watermark and RESUME replays visible rows.
+func (exec *CDCTaskExecutor) adoptsRunningResumeClaimLocked(claim task.DaemonTask) bool {
+	return claim.TaskStatus == task.TaskStatus_ResumeRequested &&
+		exec.claimFence != nil &&
+		exec.stateMachine != nil &&
+		exec.stateMachine.State() == StateRunning
+}
+
+// renewDaemonClaimFenceForReplacement gives replacement readers a fence for
+// the current durable generation when a Running executor adopted a resume
+// claim and then failed or paused before Resume started a new generation.
+func (exec *CDCTaskExecutor) renewDaemonClaimFenceForReplacement() {
+	exec.claimMu.Lock()
+	defer exec.claimMu.Unlock()
+	if exec.claimTask != nil && exec.claimFence != nil &&
+		!exec.claimFenceRun.Equal(exec.claimTask.LastRun) {
+		exec.installDaemonClaimFenceLocked(*exec.claimTask)
+	}
+}
+
+func (exec *CDCTaskExecutor) installDaemonClaimFenceLocked(claim task.DaemonTask) {
 	claimCopy := claim
 	service := exec.taskService
 	var fence *cdc.OwnerFence
@@ -1038,8 +1070,8 @@ func (exec *CDCTaskExecutor) UpdateDaemonTaskClaim(claim task.DaemonTask) {
 			// Resume/Restart on this CN publishes a new immutable fence before
 			// starting replacement work. Reject a delayed old pipeline locally.
 			// taskservice canonicalizes and monotonically advances the persisted
-			// microsecond last_run token, so status-only publication is the only
-			// path that intentionally retains this fence pointer.
+			// microsecond last_run token. Only status-only publication and an
+			// in-place resume of running pipelines retain this fence pointer.
 			exec.claimMu.RLock()
 			currentFence := exec.claimFence
 			currentClaim := exec.claimTask
@@ -1076,7 +1108,7 @@ func (exec *CDCTaskExecutor) UpdateDaemonTaskClaim(claim task.DaemonTask) {
 	}
 	exec.claimTask = &claimCopy
 	exec.claimFence = fence
-	exec.claimMu.Unlock()
+	exec.claimFenceRun = claimCopy.LastRun
 }
 
 func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
@@ -1403,6 +1435,7 @@ func (exec *CDCTaskExecutor) Resume() error {
 	if !exec.previousReaderGenerationStoppedLocked(stateBeforeResume) {
 		return moerr.NewInternalErrorNoCtx("cannot resume: previous CDC reader generation is still stopping")
 	}
+	exec.renewDaemonClaimFenceForReplacement()
 	// Paused and table-error Failed executions both resume from their recorded
 	// watermarks. Other failure recovery remains the explicit RESTART command.
 	if err := exec.stateMachine.Transition(TransitionResume); err != nil {
