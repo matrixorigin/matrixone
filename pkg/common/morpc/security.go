@@ -45,7 +45,8 @@ const (
 // SecurityConfig is the security section in the config of a service. The zero
 // value keeps plain connections.
 //
-// The files are read once, when the service starts.
+// A service calls Load once when it starts. Without Load, each Security reads the
+// files when it is made.
 type SecurityConfig struct {
 	// TrustedNetworks are the addresses and CIDR ranges that connect without TLS.
 	// Only for the TN and the log service.
@@ -56,6 +57,20 @@ type SecurityConfig struct {
 	// CertFile and KeyFile have the certificate and the key of this node.
 	CertFile string `toml:"cert-file"`
 	KeyFile  string `toml:"key-file"`
+
+	loaded *certificates
+}
+
+// Load reads the files. Each Security that is made from this config or a copy of
+// it then uses this content, even if the files change in the meantime.
+func (c *SecurityConfig) Load() error {
+	c.loaded = nil
+	certs, err := loadCertificates(*c)
+	if err != nil {
+		return err
+	}
+	c.loaded = certs
+	return nil
 }
 
 // Security decides which connections to the TN and the log service, which runs
@@ -284,6 +299,9 @@ type certificates struct {
 
 // loadCertificates returns nil if no file is configured.
 func loadCertificates(cfg SecurityConfig) (*certificates, error) {
+	if cfg.loaded != nil {
+		return cfg.loaded, nil
+	}
 	if cfg.CAFile == "" && cfg.CertFile == "" && cfg.KeyFile == "" {
 		return nil, nil
 	}

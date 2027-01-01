@@ -310,6 +310,41 @@ func TestSecurityFilesReadOnce(t *testing.T) {
 	require.Error(t, err)
 }
 
+// The clients and the server of a service use the same content of the files, even
+// if the files change while the service starts.
+func TestSecurityConfigLoad(t *testing.T) {
+	old, next := testcert.NewCA(t), testcert.NewCA(t)
+	oldServer := startSecureServer(t, tnSecurity(t, nodeConfig(t, old, tnCertName)))
+	newServer := startSecureServer(t, tnSecurity(t, nodeConfig(t, next, tnCertName)))
+	cfg, replacement := nodeConfig(t, old, cnCertName), nodeConfig(t, next, cnCertName)
+
+	require.NoError(t, cfg.Load())
+	first := cnSecurity(t, cfg)
+	for from, to := range map[string]string{
+		replacement.CAFile: cfg.CAFile, replacement.CertFile: cfg.CertFile, replacement.KeyFile: cfg.KeyFile,
+	} {
+		data, err := os.ReadFile(from)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(to, data, 0600))
+	}
+	serviceConfig := cfg
+	for _, security := range []*Security{first, cnSecurity(t, serviceConfig)} {
+		require.NoError(t, echo(t, oldServer, security))
+		require.Error(t, echo(t, newServer, security))
+	}
+
+	// The next start.
+	require.NoError(t, cfg.Load())
+	require.NoError(t, echo(t, newServer, cnSecurity(t, cfg)))
+	require.Error(t, echo(t, oldServer, cnSecurity(t, cfg)))
+
+	// A failed start does not leave the old content.
+	require.NoError(t, os.WriteFile(cfg.KeyFile, []byte("not a key"), 0600))
+	require.Error(t, cfg.Load())
+	_, err := NewTNSecurity(cfg)
+	require.Error(t, err)
+}
+
 // A planned change of the CA restarts the nodes one after the other in each step.
 // So nodes of two neighboring steps must connect in both directions.
 func TestSecurityChangeCA(t *testing.T) {

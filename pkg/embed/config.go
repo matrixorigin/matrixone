@@ -445,24 +445,22 @@ func (c *ServiceConfig) createFileService(
 	return fs, nil
 }
 
-// initHAKeeperSecurity makes the HAKeeper and log service clients of the service
-// use its certificate files.
+// initHAKeeperSecurity reads the certificate files of the service, for the service
+// and for its HAKeeper and log service clients.
 func (c *ServiceConfig) initHAKeeperSecurity(st metadata.ServiceType) error {
-	var security *morpc.Security
-	var err error
+	var security *morpc.SecurityConfig
 	switch st {
 	case metadata.ServiceType_CN:
-		security, err = morpc.NewCNSecurity(c.CN.Security, func(string) bool { return false })
+		security = &c.CN.Security
 	case metadata.ServiceType_TN:
-		security, err = morpc.NewTNSecurity(c.getTNServiceConfig().Security)
+		c.getTNServiceConfig() // merges the two TN sections
+		if c.TN_please_use_getTNServiceConfig != nil {
+			security = &c.TN_please_use_getTNServiceConfig.Security
+		}
 	case metadata.ServiceType_LOG:
-		security, err = morpc.NewLogSecurity(c.LogService.Security)
+		security = &c.LogService.Security
 	}
-	if err != nil {
-		return err
-	}
-	c.HAKeeperClient.BackendOptions = security.ForLog().BackendOptions()
-	return nil
+	return c.HAKeeperClient.InitSecurity(st, security)
 }
 
 func (c *ServiceConfig) getLogServiceConfig() logservice.Config {

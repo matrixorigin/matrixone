@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	logservicepb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 )
@@ -669,6 +670,37 @@ type HAKeeperClientConfig struct {
 	// BackendOptions extra options of the connections. The options of the context
 	// come after them.
 	BackendOptions []morpc.BackendOption `toml:"-" json:"-"`
+}
+
+// InitSecurity reads the certificate files of a service with the type st when it
+// starts, and makes the clients use them. The service itself must be made from
+// security after that, so that both use the same content of the files. A nil
+// security keeps plain connections.
+func (c *HAKeeperClientConfig) InitSecurity(st metadata.ServiceType, security *morpc.SecurityConfig) error {
+	c.BackendOptions = nil
+	if security == nil {
+		return nil
+	}
+	if err := security.Load(); err != nil {
+		return err
+	}
+	var s *morpc.Security
+	var err error
+	switch st {
+	case metadata.ServiceType_TN:
+		s, err = morpc.NewTNSecurity(*security)
+	case metadata.ServiceType_LOG:
+		s, err = morpc.NewLogSecurity(*security)
+	case metadata.ServiceType_PROXY:
+		s, err = morpc.NewProxySecurity(*security)
+	default:
+		s, err = morpc.NewCNSecurity(*security, func(string) bool { return false })
+	}
+	if err != nil {
+		return err
+	}
+	c.BackendOptions = s.ForLog().BackendOptions()
+	return nil
 }
 
 func (c HAKeeperClientConfig) backendReadTimeout() time.Duration {
