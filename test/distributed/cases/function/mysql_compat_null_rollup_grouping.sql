@@ -105,4 +105,20 @@ select k, sample(v, 100 percent) as sampled from t_empty group by rollup(k);
 select k, sample(v, 1 rows) as sampled from t_empty where 1=0 group by rollup(k);
 delete from t_empty;
 
+-- Each spelling of an ENUM or SET column keeps the same key active in both grouping sets.
+create table t (v int primary key, e enum('blue','red'), s set('a','b'));
+insert into t values (1,'red','a'),(2,'red','a'),(3,'blue','a,b');
+select t.e, grouping(t.e), count(*) from t
+group by grouping sets ((t.e,t.v),(t.E)) order by 1,3;
+select t.s, grouping(t.s), count(*) from t
+group by grouping sets ((t.s,t.v),(t.S)) order by 1,3;
+
+-- A repeated outer key survives the detail and subtotal. Only the grand total is NULL.
+select a.v, (select group_concat(coalesce(c,'N') order by c is null separator '~')
+             from (select e as c group by a.e,e with rollup) y) as vals
+from t a order by a.v;
+select a.v, (select group_concat(coalesce(c,'N') order by c is null separator '~')
+             from (select s as c group by a.s,s with rollup) y) as vals
+from t a order by a.v;
+
 drop database mysql_compat_null_rollup_grouping;

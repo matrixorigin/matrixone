@@ -13778,8 +13778,7 @@ func (builder *QueryBuilder) bindGroupBy(
 			}
 			// A directly selected column remains visible by its source name,
 			// even when renamed. Search it before an enclosing FROM scope.
-			if !sourceColumn && !aliasExists && ctx.parentQuery() != nil && !ctx.isSQLUdfArgument(col) &&
-				storedProcedureVariableScope(builder.GetContext(), strings.ToLower(col)) < 0 {
+			if !sourceColumn && !aliasExists && ctx.parentQuery() != nil && !ctx.isRoutineVariable(col) {
 				pos, bindErr := groupBinder.projectedSourcePosition(name)
 				if bindErr != nil {
 					return bindErr

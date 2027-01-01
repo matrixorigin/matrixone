@@ -78,6 +78,9 @@ func resolveGroupingColumn(ctx *BindContext, ref *tree.UnresolvedName) (*Binding
 }
 
 func resolveGroupingSource(ctx *BindContext, ref *tree.UnresolvedName, allowOuter bool) (*Binding, int32, bool) {
+	if ctx != nil && ref.NumParts == 1 && !ref.Star && ctx.isRoutineVariable(ref.ColName()) {
+		return nil, 0, false
+	}
 	for scope := ctx; scope != nil; scope = scope.parentQuery() {
 		// A FULL JOIN USING name represents COALESCE of both inputs.
 		if ref.NumParts == 1 && len(scope.outerUsingCols[ref.ColName()]) >= 2 {
@@ -257,6 +260,11 @@ func (bc *BindContext) appendMySQLSpecialGroupStorageSlot(expr *plan.Expr) {
 	if !ok || raw == nil {
 		return
 	}
+	if raw.GetCorr() != nil && isSetDisplayValueExpr(expr) {
+		// Both keys capture the same SET input. Keep its declared type until
+		// mysqlSpecialGroupStorageSlotFor reads the plain bitmap.
+		raw.Typ.Enumvalues = expr.GetF().Args[1].Typ.Enumvalues
+	}
 	displayPos := int32(len(bc.groups)) - 1
 	if displayPos < 0 {
 		return
@@ -368,12 +376,16 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 				return nil, nil
 			}
 			canonicalKey := canonicalGroupByAstKey(b.ctx, astExpr)
-			// A grouping-set arm activates one slot per source column. Keep
-			// alternate spellings on the canonical lookup path.
+			_, registered := b.ctx.groupByCanonicalAst[canonicalKey]
+			// A direct ENUM/SET name binds to a display call. Reuse both the
+			// display key and its storage sibling without folding explicit casts.
 			if name, direct := astExpr.(*tree.UnresolvedName); direct {
 				outer := expr.GetCorr() != nil || displayWrappedCorrColRef(expr) != nil
-				if _, exists := b.ctx.groupByCanonicalAst[canonicalKey]; exists && (expr.GetCol() != nil || outer) {
-					return nil, nil
+				if registered {
+					_, wrapped := binderInjectedMySQLSpecialTypeDisplayRef(expr)
+					if expr.GetCol() != nil || wrapped || outer {
+						return nil, nil
+					}
 				}
 				if outer {
 					if b.ctx.correlatedGroupByName == nil {
@@ -388,7 +400,7 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			}
 			pos := int32(len(b.ctx.groups))
 			b.ctx.groupByAst[astStr] = pos
-			if _, ok := b.ctx.groupByCanonicalAst[canonicalKey]; !ok {
+			if !registered {
 				b.ctx.groupByCanonicalAst[canonicalKey] = pos
 			}
 		}

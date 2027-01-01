@@ -17,6 +17,7 @@ package plan
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -120,4 +121,14 @@ func TestCorrelatedHavingProjectedColumn(t *testing.T) {
 		_, _, err := bindGroupScope(t, builder, outer, sql)
 		require.ErrorContains(t, err, "correlated columns in aggregate function", sql)
 	}
+}
+
+func TestCorrelatedHavingProcedureLocal(t *testing.T) {
+	builder, outer := procedureGroupingContext(t, types.T_int64)
+	ctx, predicates, err := bindGroupScope(t, builder, outer,
+		"select bind_select.x group by bind_select.x having x is not null and bind_select.x is null")
+	require.NoError(t, err)
+	require.Len(t, predicates, 2)
+	require.Equal(t, StoredProcedureVariablePrefix+"x", predicates[0].GetF().Args[0].GetV().GetName())
+	require.Equal(t, ctx.groupTag, predicates[1].GetF().Args[0].GetCol().GetRelPos())
 }
