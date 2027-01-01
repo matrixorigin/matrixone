@@ -16,6 +16,8 @@ package frontend
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
@@ -801,5 +804,121 @@ func TestInterpreterPreservesAlterIndexAlgoAndCloneRoutine(t *testing.T) {
 			t.Fatalf("unexpected add def %T", add.Def)
 		}
 		reparsed.Free()
+	}
+}
+
+type captureContextBackgroundExec struct {
+	*evalCondBackgroundExec
+	seenLegacy []bool
+}
+
+func (c *captureContextBackgroundExec) Exec(ctx context.Context, sql string) error {
+	c.seenLegacy = append(c.seenLegacy, function.LegacyPersistedJSONDecimalBinding(ctx))
+	return c.evalCondBackgroundExec.Exec(ctx, sql)
+}
+
+func (c *captureContextBackgroundExec) ExecStmt(ctx context.Context, _ tree.Statement) error {
+	c.seenLegacy = append(c.seenLegacy, function.LegacyPersistedJSONDecimalBinding(ctx))
+	return c.evalCondBackgroundExec.Exec(ctx, "")
+}
+
+func TestStoredProcedureJSONDecimalPolicy(t *testing.T) {
+	data, err := os.ReadFile("../sql/plan/testdata/json_decimal_routines_v429.json")
+	require.NoError(t, err)
+	var fixture struct {
+		Commit    string
+		Procedure struct {
+			Name, Args, Lang, Body string
+		}
+		Inputs       []string
+		ReleasedRows []string
+		FreshRows    []string
+	}
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	require.Equal(t, "6c05e42f9f660a207077b050b8ec285ccf3f8103", fixture.Commit)
+
+	for _, tc := range []struct {
+		name       string
+		storedBody string
+		wantExact  bool
+		wantRows   []string
+	}{
+		{
+			name:       "v4.2.9 unmarked procedure preserves released float conversion",
+			storedBody: fixture.Procedure.Body,
+			wantExact:  false,
+			wantRows:   fixture.ReleasedRows,
+		},
+		{
+			name:       "fresh marked procedure uses exact conversion",
+			storedBody: function.EncodeSQLJSONDecimalBody(fixture.Procedure.Body, true),
+			wantExact:  true,
+			wantRows:   fixture.FreshRows,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decodedBody, radix, exact := function.DecodeSQLProcedurePolicy(tc.storedBody)
+			require.Equal(t, fixture.Procedure.Body, decodedBody)
+			require.False(t, radix)
+			require.Equal(t, tc.wantExact, exact)
+
+			ses := newTestSession(t)
+			defer ses.Close()
+			proc := testutil.NewProcess(t)
+			// Enclose with the opposite policy to prove the procedure overrides caller ambient.
+			callerCtx := function.WithPersistedJSONDecimalBinding(t.Context(), tc.wantExact)
+			ses.GetTxnCompileCtx().execCtx = &ExecCtx{reqCtx: callerCtx, proc: proc, ses: ses}
+			proc.SetResolveVariableFunc(ses.GetTxnCompileCtx().ResolveVariable)
+			proc.SetResolveVariableIsBinFunc(ses.GetTxnCompileCtx().ResolveVariableIsBin)
+			proc.SetResolveVariableStringDomainFunc(ses.GetTxnCompileCtx().ResolveVariableStringDomain)
+
+			capture := &captureContextBackgroundExec{evalCondBackgroundExec: &evalCondBackgroundExec{}}
+			valueScopes := []map[string]interface{}{{}}
+			typeScopes := []map[string]plan.Type{{}}
+			interpreter := &Interpreter{
+				ctx:              callerCtx,
+				ses:              ses,
+				bh:               capture,
+				varScope:         &valueScopes,
+				varTypeScope:     &typeScopes,
+				fmtctx:           tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true)),
+				radixMagnitude:   radix,
+				exactJSONDecimal: exact,
+			}
+
+			// 1. Verify DECLARE/SET expression evaluation on all 4 inputs (.01, .02, 2.50, -1.005).
+			var bodyBuilder strings.Builder
+			bodyBuilder.WriteString("begin declare d decimal(18,2); ")
+			for _, input := range fixture.Inputs {
+				bodyBuilder.WriteString("set d = cast(cast('" + input + "' as json) as decimal(18,2)); ")
+			}
+			bodyBuilder.WriteString("end")
+			parsed, parseErr := parsers.ParseOne(callerCtx, dialect.MYSQL, bodyBuilder.String(), 1)
+			require.NoError(t, parseErr)
+			defer parsed.Free()
+			stmts := parsed.(*tree.CompoundStmt).Stmts
+			_, err := interpreter.interpret(stmts[0])
+			require.NoError(t, err)
+			got := make([]string, len(fixture.Inputs))
+			for i := range fixture.Inputs {
+				_, err = interpreter.interpret(stmts[i+1])
+				require.NoError(t, err)
+				got[i] = valueScopes[0]["d"].(string)
+			}
+			require.Equal(t, tc.wantRows, got)
+
+			// 2. Verify executeSQL, EvalCond, and EvalCaseWhenCond all stamp !exactJSONDecimal.
+			capture.seenLegacy = nil
+			selectStmt, err := parsers.ParseOne(callerCtx, dialect.MYSQL, "select 1", 1)
+			require.NoError(t, err)
+			defer selectStmt.Free()
+			_, err = interpreter.executeSQL(selectStmt)
+			require.NoError(t, err)
+			_, err = interpreter.EvalCond("1 = 1")
+			require.NoError(t, err)
+			_, _, err = interpreter.EvalCaseWhenCond("1 = 1")
+			require.NoError(t, err)
+			require.Equal(t, []bool{!tc.wantExact, !tc.wantExact, !tc.wantExact}, capture.seenLegacy)
+		})
 	}
 }

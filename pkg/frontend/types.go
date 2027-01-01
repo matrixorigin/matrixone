@@ -303,7 +303,8 @@ type PrepareStmt struct {
 	defaultDatabase           string
 	// Immutable policy captured when the retained SQL was originally bound.
 	// EXECUTE's caller may be in a different stored-definition generation.
-	legacyRadixBinding bool
+	legacyRadixBinding       bool
+	legacyJSONDecimalBinding bool
 	// A direct tenant-admin read of a physical index was admitted while this
 	// plan was bound. A caller-owned procedure must rebind before using it.
 	directIndexReadAdmitted bool

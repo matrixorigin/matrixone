@@ -15979,6 +15979,109 @@ func TestStoredProcedureRadixDefinitionPolicy(t *testing.T) {
 	}
 }
 
+func TestStoredSQLJSONDecimalDefinitionPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		body, mode string
+		sigJSONDec bool
+		wantExact  bool
+	}{
+		{"select cast($1 as decimal(18,2))", "", false, true},
+		{"select cast($1 as numeric(18,2))", "", false, true},
+		{"select $1::decimal(18,2)", "", false, true},
+		{"select cast(j->'$.a' as char)", "", false, true},
+		{"select json_extract($1, '$.a')", "", false, true},
+		{"select $1", "", true, true},
+		{"select '\n'", "", false, false},
+		{"$1 + $2", "", false, false},
+		{"select \"cast(j as decimal(18,2))\"", "", false, false},
+		{"/* cast(j as decimal(18,2)) */ select $1", "", false, false},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			raw := encodeSQLUdfDefinitionBodyWithSignature(tc.body, tc.mode, tc.sigJSONDec)
+			sql, _, _, exact := function.DecodeSQLUdfBodyPolicy(raw)
+			require.Equal(t, tc.body, sql)
+			require.Equal(t, tc.wantExact, exact)
+			if !tc.wantExact {
+				require.Equal(t, tc.body, raw)
+			}
+			// Released unmarked catalog body always decodes as legacy (!ExactJSONDecimal).
+			u := &function.Udf{Language: string(tree.SQL)}
+			require.NoError(t, u.SetCatalogBody(tc.body))
+			require.Equal(t, tc.body, u.Body)
+			require.False(t, u.ExactJSONDecimal)
+		})
+	}
+
+	// Table UDF return descriptor with DECIMAL column triggers exact marker even when body omits DECIMAL.
+	desc, err := plan2.EncodeTableUdfReturnDescriptor(
+		t.Context(),
+		nil,
+		[]*tree.ReturnColumn{{Name: "a", Type: &tree.T{InternalType: tree.InternalType{
+			Family: tree.FloatFamily, FamilyString: "decimal", Width: 64,
+			Oid: uint32(defines.MYSQL_TYPE_DECIMAL), DisplayWith: 18, Scale: 2,
+		}}}},
+	)
+	require.NoError(t, err)
+	require.True(t, sqlUdfSignatureUsesJSONOrDecimal(nil, "TABLE(1)", nil, desc))
+	require.False(t, sqlUdfSignatureUsesJSONOrDecimal([]string{"int"}, "int", nil, ""))
+}
+
+func TestStoredProcedureJSONDecimalDefinitionPolicy(t *testing.T) {
+	ses := newTestSession(t)
+	defer ses.Close()
+	ses.SetDatabaseName("test_proc_json_dec")
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		wantExact bool
+	}{
+		{
+			name:      "explicit cast to decimal",
+			sql:       "create procedure p_cast() 'begin select cast(j as decimal(18,2)) from json_prices; end'",
+			wantExact: true,
+		},
+		{
+			name:      "implicit DML assignment",
+			sql:       "create procedure p_ins() 'begin insert into t_dec select j from json_prices; end'",
+			wantExact: true,
+		},
+		{
+			name:      "dynamic prepare",
+			sql:       "create procedure p_prep() 'begin prepare s from @sql; execute s; end'",
+			wantExact: true,
+		},
+		{
+			name:      "json parameter",
+			sql:       "create procedure p_arg(in j json) 'begin select j; end'",
+			wantExact: true,
+		},
+		{
+			name:      "unrelated control flow stays marker-free",
+			sql:       "create procedure p_plain() 'begin DECLARE v1 INT; SET v1 = 5; IF v1 > 5 THEN select * from tbh1; ELSE select * from tbh2; END IF; end'",
+			wantExact: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			cp, ok := stmt.(*tree.CreateProcedure)
+			require.True(t, ok)
+			def, err := newStoredProcedureDefinition(t.Context(), ses, cp)
+			require.NoError(t, err)
+			body, _, exact := function.DecodeSQLProcedurePolicy(def.body)
+			require.Equal(t, cp.Body, body)
+			require.Equal(t, tc.wantExact, exact)
+			if !tc.wantExact {
+				require.Equal(t, cp.Body, def.body)
+			}
+			// Released unmarked body decodes as historical (!exactJSONDecimal).
+			_, _, releasedExact := function.DecodeSQLProcedurePolicy(cp.Body)
+			require.False(t, releasedExact)
+		})
+	}
+}
+
 type sqlUDFArgumentCompiler struct{ *plan2.MockCompilerContext }
 
 func (c *sqlUDFArgumentCompiler) ResolveUdf(name string, args []*plan.Expr) (*function.Udf, error) {

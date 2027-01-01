@@ -6685,20 +6685,24 @@ func bindFuncExprImplUdf(
 		// The call arguments already belong to the caller. Only the SQL body
 		// receives the UDF's persisted policy, including its child query binder.
 		caller := b.sysCtx
-		udfSysCtx := function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(caller, udf.LegacyPower), !udf.RadixMagnitude)
-		if legacy, explicit := function.PersistedJSONDecimalBinding(udfSysCtx); explicit && legacy {
-			udfSysCtx = function.WithPersistedJSONDecimalBinding(udfSysCtx, false)
-		}
-		b.sysCtx = udfSysCtx
+		b.sysCtx = function.WithPersistedJSONDecimalBinding(
+			function.WithPersistedRadixBinding(
+				function.WithPersistedPowerBinding(caller, udf.LegacyPower),
+				!udf.RadixMagnitude,
+			),
+			!udf.ExactJSONDecimal,
+		)
 		defer func() { b.sysCtx = caller }()
 		if b.builder != nil && b.builder.compCtx != nil {
 			cc := b.builder.compCtx
 			previous := cc.GetContext()
-			udfCompCtx := function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude)
-			if legacy, explicit := function.PersistedJSONDecimalBinding(udfCompCtx); explicit && legacy {
-				udfCompCtx = function.WithPersistedJSONDecimalBinding(udfCompCtx, false)
-			}
-			cc.SetContext(udfCompCtx)
+			cc.SetContext(function.WithPersistedJSONDecimalBinding(
+				function.WithPersistedRadixBinding(
+					function.WithPersistedPowerBinding(previous, udf.LegacyPower),
+					!udf.RadixMagnitude,
+				),
+				!udf.ExactJSONDecimal,
+			))
 			defer cc.SetContext(previous)
 		}
 		if !queryBody {
@@ -7031,6 +7035,55 @@ func sqlBodyReferencesRadix(body, sqlMode string, allowPrepare bool) bool {
 			return true
 		case mysqlparser.PREPARE:
 			if allowPrepare {
+				return true
+			}
+		}
+	}
+}
+
+// SQLBodyReferencesJSONDecimal conservatively detects SQL UDF text that could
+// evaluate a JSON-to-DECIMAL conversion. Marking an extra routine is harmless;
+// missing one would rebind a freshly authored body under the released policy.
+func SQLBodyReferencesJSONDecimal(body, sqlMode string) bool {
+	return sqlBodyReferencesJSONDecimal(body, sqlMode, false)
+}
+
+// SQLProcedureBodyReferencesJSONDecimal also covers DML/DDL targets (whose
+// DECIMAL column types live only in the catalog) and dynamic PREPARE text.
+func SQLProcedureBodyReferencesJSONDecimal(body, sqlMode string) bool {
+	return sqlBodyReferencesJSONDecimal(body, sqlMode, true)
+}
+
+// SQLMayReplayDifferentJSONDecimalCast reports whether replaying retained
+// prepared SQL text without its historical procedure policy could rebind a
+// JSON-to-DECIMAL cast under exact semantics.
+func SQLMayReplayDifferentJSONDecimalCast(body, sqlMode string) bool {
+	return sqlBodyReferencesJSONDecimal(body, sqlMode, true)
+}
+
+func sqlBodyReferencesJSONDecimal(body, sqlMode string, allowDMLAndPrepare bool) bool {
+	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
+	defer mysqlparser.PutScanner(scanner)
+	previousToken := 0
+	for {
+		token, name := scanSQLToken(scanner, &previousToken)
+		switch token {
+		case 0:
+			return false
+		case mysqlparser.DECIMAL, mysqlparser.NUMERIC,
+			mysqlparser.JSON, mysqlparser.JSON_TABLE,
+			mysqlparser.JSON_ARRAYAGG, mysqlparser.JSON_OBJECTAGG,
+			mysqlparser.ARROW, mysqlparser.LONG_ARROW,
+			mysqlparser.LEX_ERROR:
+			return true
+		case mysqlparser.ID:
+			if strings.HasPrefix(strings.ToLower(name), "json_") {
+				return true
+			}
+		case mysqlparser.INSERT, mysqlparser.UPDATE, mysqlparser.REPLACE,
+			mysqlparser.MERGE, mysqlparser.LOAD, mysqlparser.CREATE,
+			mysqlparser.ALTER, mysqlparser.PREPARE:
+			if allowDMLAndPrepare {
 				return true
 			}
 		}

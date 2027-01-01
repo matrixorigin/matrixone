@@ -129,6 +129,33 @@ func decodeTableUdfReturnDescriptor(ctx context.Context, descriptor string) (tab
 	return desc, nil
 }
 
+// TableUdfReturnDescriptorUsesJSONOrDecimal reports whether a RETURNS TABLE
+// function declares any JSON or DECIMAL argument or output column.
+func TableUdfReturnDescriptorUsesJSONOrDecimal(descriptor string) bool {
+	if descriptor == "" {
+		return false
+	}
+	var desc tableUdfReturnDescriptor
+	if err := json.Unmarshal([]byte(descriptor), &desc); err != nil {
+		return true
+	}
+	isJSONOrDecimal := func(t string) bool {
+		t = strings.ToLower(strings.TrimSpace(t))
+		return strings.HasPrefix(t, "json") || strings.HasPrefix(t, "decimal") || strings.HasPrefix(t, "numeric")
+	}
+	for _, arg := range desc.Args {
+		if isJSONOrDecimal(arg) {
+			return true
+		}
+	}
+	for _, col := range desc.Columns {
+		if isJSONOrDecimal(col.Type) {
+			return true
+		}
+	}
+	return false
+}
+
 // tableUdfColumnType parses a declared column type back into a plan type.
 func tableUdfColumnType(ctx context.Context, text string) (plan.Type, error) {
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select cast(null as "+text+")", 1)
@@ -357,12 +384,13 @@ func (builder *QueryBuilder) buildSQLTableUdf(name string, udf *function.Udf, ct
 	builder.isForUpdate = false
 	defer func() { builder.isForUpdate = savedIsForUpdate }()
 	previous := builder.compCtx.GetContext()
-	udfCtx := function.WithPersistedRadixBinding(
-		function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude)
-	if legacy, explicit := function.PersistedJSONDecimalBinding(udfCtx); explicit && legacy {
-		udfCtx = function.WithPersistedJSONDecimalBinding(udfCtx, false)
-	}
-	builder.compCtx.SetContext(udfCtx)
+	builder.compCtx.SetContext(function.WithPersistedJSONDecimalBinding(
+		function.WithPersistedRadixBinding(
+			function.WithPersistedPowerBinding(previous, udf.LegacyPower),
+			!udf.RadixMagnitude,
+		),
+		!udf.ExactJSONDecimal,
+	))
 	defer builder.compCtx.SetContext(previous)
 
 	nodeID, err := builder.bindSelect(sel, bodyCtx, false)

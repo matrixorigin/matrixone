@@ -497,7 +497,7 @@ func collectCloneRoutineReferences(
 	if isFunction {
 		body, _ = function.DecodeSQLUdfBody(body)
 	} else {
-		body, _ = function.DecodeSQLRadixBody(body)
+		body, _, _ = function.DecodeSQLProcedurePolicy(body)
 	}
 	statements, parseAsExpression, err := parseCloneRoutineBody(ctx, body, sqlMode, lowerCaseTableNames, isFunction)
 	if err != nil {
@@ -1059,7 +1059,7 @@ func rewriteCloneStoredProcedureBodies(
 		if !strings.EqualFold(rewritten[i].lang, string(tree.SQL)) {
 			continue
 		}
-		sql, magnitude := function.DecodeSQLRadixBody(rewritten[i].body)
+		sql, magnitude, exactJSONDecimal := function.DecodeSQLProcedurePolicy(rewritten[i].body)
 		body, err := rewriteCloneSQLRoutineBody(
 			ctx,
 			sql,
@@ -1072,7 +1072,7 @@ func rewriteCloneStoredProcedureBodies(
 		if err != nil {
 			return nil, err
 		}
-		rewritten[i].body = function.EncodeSQLRadixBody(body, magnitude)
+		rewritten[i].body = function.EncodeSQLJSONDecimalBody(function.EncodeSQLRadixBody(body, magnitude), exactJSONDecimal)
 	}
 	return rewritten, nil
 }
@@ -1143,7 +1143,7 @@ func rewriteCloneSQLFunctionBody(
 	dstDBName string,
 	lowerCaseTableNames int64,
 ) (string, error) {
-	sql, nullOnNonFinite, magnitude := function.DecodeSQLUdfBodyWithRadix(body)
+	sql, nullOnNonFinite, magnitude, exactJSONDecimal := function.DecodeSQLUdfBodyPolicy(body)
 	rewritten, err := plan2.RewriteSQLUdfBodyPreservingArguments(sql, sqlMode, dstDBName, func(protected string) (string, error) {
 		return rewriteCloneSQLRoutineBody(ctx, protected, sqlMode, srcDBName, dstDBName, lowerCaseTableNames, true)
 	})
@@ -1153,7 +1153,10 @@ func rewriteCloneSQLFunctionBody(
 	if nullOnNonFinite {
 		rewritten = function.EncodeSQLUdfBody(rewritten)
 	}
-	return function.WithSQLReturnsOf(body, function.EncodeSQLRadixBody(rewritten, magnitude)), nil
+	return function.WithSQLReturnsOf(
+		body,
+		function.EncodeSQLJSONDecimalBody(function.EncodeSQLRadixBody(rewritten, magnitude), exactJSONDecimal),
+	), nil
 }
 
 func rewriteCloneSQLRoutineBody(

@@ -1630,6 +1630,44 @@ func TestCloneSQLRoutineRetainsRadixAuthoringPolicy(t *testing.T) {
 	}
 }
 
+func TestCloneSQLRoutineRetainsJSONDecimalAuthoringPolicy(t *testing.T) {
+	ctx := t.Context()
+	const expression = "select cast(j as decimal(18,2)) from src.json_prices"
+	for _, exactJSONDecimal := range []bool{false, true} {
+		for _, magnitude := range []bool{false, true} {
+			for _, power := range []bool{false, true} {
+				body := expression
+				if power {
+					body = function.EncodeSQLUdfBody(body)
+				}
+				body = function.EncodeSQLRadixBody(body, magnitude)
+				body = function.EncodeSQLJSONDecimalBody(body, exactJSONDecimal)
+				got, err := rewriteCloneSQLFunctionBody(ctx, body, "", "src", "dst", 1)
+				require.NoError(t, err)
+				text, actualPower, actualMagnitude, actualExact := function.DecodeSQLUdfBodyPolicy(got)
+				require.Contains(t, text, "dst")
+				require.NotContains(t, text, "src")
+				require.Equal(t, power, actualPower)
+				require.Equal(t, magnitude, actualMagnitude)
+				require.Equal(t, exactJSONDecimal, actualExact)
+			}
+			body := function.EncodeSQLJSONDecimalBody(function.EncodeSQLRadixBody(expression, magnitude), exactJSONDecimal)
+			got, err := rewriteCloneStoredProcedureBodies(ctx, []storedProcedureDefinition{{lang: "sql", body: body}}, "src", "dst", 1)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			text, actualMagnitude, actualExact := function.DecodeSQLProcedurePolicy(got[0].body)
+			require.Contains(t, text, "dst")
+			require.NotContains(t, text, "src")
+			require.Equal(t, magnitude, actualMagnitude)
+			require.Equal(t, exactJSONDecimal, actualExact)
+			refs, state, err := collectCloneRoutineReferences(ctx, got[0].body, "sql", "", "dst", 1, false)
+			require.NoError(t, err)
+			require.Equal(t, cloneRoutineDependenciesInspected, state)
+			require.Contains(t, refs.tables, cloneDatabaseObjectKey("dst", "json_prices", 1))
+		}
+	}
+}
+
 // A cloned aggregate calls the target database's copies of the source
 // database's UDFs, and other databases' UDFs unchanged. The dependency
 // walker sees the same references.

@@ -70,6 +70,13 @@ func PersistedJSONDecimalBinding(ctx context.Context) (legacy, present bool) {
 	return
 }
 
+// LegacyPersistedJSONDecimalBinding reports whether ctx explicitly carries the
+// historical released JSON-to-DECIMAL policy for a persisted SQL definition.
+func LegacyPersistedJSONDecimalBinding(ctx context.Context) bool {
+	legacy, _ := PersistedJSONDecimalBinding(ctx)
+	return legacy
+}
+
 // WithBoundJSONDecimalBinding preserves a bound JSON-to-DECIMAL CAST overload
 // when a prepared call is resolved again against execution-time arguments.
 func WithBoundJSONDecimalBinding(ctx context.Context, boundOverload int64) context.Context {

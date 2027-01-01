@@ -3339,6 +3339,11 @@ func createPrepareStmtInSession(
 	// Capture the PREPARE request's policy before binding. The compiler uses
 	// this same request when installed above, but need not be initialized yet.
 	legacyRadixBinding := planfunction.LegacyPersistedRadixBinding(execCtx.reqCtx)
+	legacyJSONDecimalBinding := planfunction.LegacyPersistedJSONDecimalBinding(execCtx.reqCtx)
+	preparedBindings := preparedPersistedBindings{
+		legacyRadix:       legacyRadixBinding,
+		legacyJSONDecimal: legacyJSONDecimalBinding,
+	}
 	cloneSQL := preparedCloneSQL(saveStmt, executionSes.GetTxnCompileCtx().DefaultDatabase())
 	executionProc := owner.proc
 	if executionSes.IsBackgroundSession() {
@@ -3412,7 +3417,7 @@ func createPrepareStmtInSession(
 			nil,
 			groupConcatFloor,
 			nil,
-			&legacyRadixBinding,
+			&preparedBindings,
 		)
 		if err != nil {
 			if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
@@ -3446,6 +3451,7 @@ func createPrepareStmtInSession(
 		remapDb:                  maps.Clone(execCtx.remapDb),
 		defaultDatabase:          executionSes.GetTxnCompileCtx().GetDatabase(),
 		legacyRadixBinding:       legacyRadixBinding,
+		legacyJSONDecimalBinding: legacyJSONDecimalBinding,
 		directIndexReadAdmitted:  execCtx.directIndexReadAdmitted,
 		tempTableVersion:         owner.GetTempTableVersion(),
 		ddlVersion:               owner.getDDLVersion(),

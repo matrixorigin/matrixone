@@ -2137,3 +2137,367 @@ func TestStoredViewJSONDecimalV429(t *testing.T) {
 	require.Equal(t, []string{"1000000000000000.01", "1000000000000000.02", "2.50", "-1.01"},
 		evalCastOverInputs(t, proc, reboundExact, fixture.Inputs))
 }
+
+func TestStoredSQLRoutinesJSONDecimalV429(t *testing.T) {
+	data, err := os.ReadFile("testdata/json_decimal_routines_v429.json")
+	require.NoError(t, err)
+	var fixture struct {
+		Commit    string
+		TableSQL  string
+		SQLMode   string
+		ScalarUdf struct {
+			Name, Args, RetType, Language, Body string
+		}
+		ScalarQueryUdf struct {
+			Name, Args, RetType, Language, Body string
+		}
+		TableUdf struct {
+			Name, CreateSQL, Body string
+		}
+		ImplicitTableUdf struct {
+			Name, CreateSQL, Body string
+		}
+		Inputs       []string
+		ReleasedRows []string
+		FreshRows    []string
+	}
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	require.Equal(t, "6c05e42f9f660a207077b050b8ec285ccf3f8103", fixture.Commit)
+
+	viewDataBytes, err := os.ReadFile("testdata/json_decimal_view_v429.json")
+	require.NoError(t, err)
+	var viewFixture struct {
+		ViewDef      string
+		ViewTableDef []byte
+	}
+	require.NoError(t, json.Unmarshal(viewDataBytes, &viewFixture))
+	releasedViewDef := new(pb.TableDef)
+	require.NoError(t, releasedViewDef.Unmarshal(viewFixture.ViewTableDef))
+
+	baseCompiler := newTestCompiler(t, false)
+	baseCompiler.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
+	baseTable := mustPlanWithContext(t, t.Context(), baseCompiler, fixture.TableSQL).GetDdl().GetCreateTable().GetTableDef()
+	baseTable.Name = "json_prices"
+	baseTable.TableType = catalog.SystemOrdinaryRel
+	baseTable.TblId = 9501
+	baseCompiler.tables["json_prices"] = baseTable
+	baseCompiler.objects["json_prices"] = &ObjectRef{SchemaName: "tpch", ObjName: "json_prices", Obj: int64(baseTable.TblId)}
+
+	compiler := &tableUdfMockCompilerContext{
+		MockCompilerContext: baseCompiler,
+		udfs:                map[string]*function.Udf{},
+	}
+
+	sqlMode := fixture.SQLMode
+	makeScalarUdf := func(rawBody, retType string, argsJSON string) *function.Udf {
+		t.Helper()
+		var args []*function.Arg
+		require.NoError(t, json.Unmarshal([]byte(argsJSON), &args))
+		u := &function.Udf{
+			Language: "sql",
+			RetType:  retType,
+			Db:       "tpch",
+			SQLMode:  &sqlMode,
+			Args:     args,
+			ArgsType: []types.Type{types.T_json.ToType()},
+		}
+		require.NoError(t, u.SetCatalogBody(rawBody))
+		return u
+	}
+	makeTableUdf := func(createSQL string, exact bool) *function.Udf {
+		t.Helper()
+		_, u := tableUdf(t, createSQL)
+		u.SQLMode = &sqlMode
+		rawBody := u.Body
+		if exact {
+			rawBody = function.EncodeSQLJSONDecimalBody(rawBody, true)
+		}
+		require.NoError(t, u.SetCatalogBody(rawBody))
+		return u
+	}
+
+	// Register released (unmarked v4.2.9) and fresh (marked) scalar + table SQL UDFs.
+	compiler.udfs["f_released"] = makeScalarUdf(fixture.ScalarUdf.Body, fixture.ScalarUdf.RetType, fixture.ScalarUdf.Args)
+	require.False(t, compiler.udfs["f_released"].ExactJSONDecimal)
+	compiler.udfs["f_fresh"] = makeScalarUdf(function.EncodeSQLJSONDecimalBody(fixture.ScalarUdf.Body, true), fixture.ScalarUdf.RetType, fixture.ScalarUdf.Args)
+	require.True(t, compiler.udfs["f_fresh"].ExactJSONDecimal)
+
+	compiler.udfs["fq_released"] = makeScalarUdf(fixture.ScalarQueryUdf.Body, fixture.ScalarQueryUdf.RetType, fixture.ScalarQueryUdf.Args)
+	require.False(t, compiler.udfs["fq_released"].ExactJSONDecimal)
+	compiler.udfs["fq_fresh"] = makeScalarUdf(function.EncodeSQLJSONDecimalBody(fixture.ScalarQueryUdf.Body, true), fixture.ScalarQueryUdf.RetType, fixture.ScalarQueryUdf.Args)
+	require.True(t, compiler.udfs["fq_fresh"].ExactJSONDecimal)
+
+	compiler.udfs["tf_released"] = makeTableUdf(fixture.TableUdf.CreateSQL, false)
+	require.False(t, compiler.udfs["tf_released"].ExactJSONDecimal)
+	compiler.udfs["tf_fresh"] = makeTableUdf(fixture.TableUdf.CreateSQL, true)
+	require.True(t, compiler.udfs["tf_fresh"].ExactJSONDecimal)
+
+	compiler.udfs["tf_imp_released"] = makeTableUdf(fixture.ImplicitTableUdf.CreateSQL, false)
+	require.False(t, compiler.udfs["tf_imp_released"].ExactJSONDecimal)
+	compiler.udfs["tf_imp_fresh"] = makeTableUdf(fixture.ImplicitTableUdf.CreateSQL, true)
+	require.True(t, compiler.udfs["tf_imp_fresh"].ExactJSONDecimal)
+
+	registerView := func(name string, def *pb.TableDef) {
+		t.Helper()
+		cloned := DeepCopyTableDef(def, true)
+		cloned.Name = name
+		cloned.TableType = catalog.SystemViewRel
+		cloned.TblId = uint64(9600 + len(baseCompiler.tables))
+		baseCompiler.tables[name] = cloned
+		baseCompiler.objects[name] = &ObjectRef{SchemaName: "tpch", ObjName: name, Obj: int64(cloned.TblId)}
+	}
+	registerRawView := func(name, viewSQL string, exact bool) {
+		t.Helper()
+		vd := ViewData{
+			Stmt:             viewSQL,
+			DefaultDatabase:  "tpch",
+			SQLMode:          &sqlMode,
+			SecurityType:     "DEFINER",
+			ExactJSONDecimal: exact,
+		}
+		raw, marshalErr := json.Marshal(vd)
+		require.NoError(t, marshalErr)
+		registerView(name, &pb.TableDef{
+			Name:      name,
+			TableType: catalog.SystemViewRel,
+			ViewSql:   &pb.ViewDef{View: string(raw)},
+		})
+	}
+
+	registerView("v_released", releasedViewDef)
+	registerRawView("v_fresh", "create view v_fresh as select cast(j as decimal(18,2)) as a, cast(j as decimal(30,2)) as b from json_prices", true)
+
+	// Nested view <-> routine combinations in both directions.
+	registerRawView("v_released_calls_fresh_udf", "create view v_released_calls_fresh_udf as select f_fresh(j) as from_udf, cast(j as decimal(18,2)) as from_view from json_prices", false)
+	registerRawView("v_fresh_calls_released_udf", "create view v_fresh_calls_released_udf as select f_released(j) as from_udf, cast(j as decimal(18,2)) as from_view from json_prices", true)
+	registerRawView("v_released_calls_released_udf", "create view v_released_calls_released_udf as select f_released(j) as from_udf, cast(j as decimal(18,2)) as from_view from json_prices", false)
+	registerRawView("v_released_calls_fresh_tvf", "create view v_released_calls_fresh_tvf as select a from tf_fresh()", false)
+	registerRawView("v_fresh_calls_released_tvf", "create view v_fresh_calls_released_tvf as select a from tf_released()", true)
+
+	compiler.udfs["tf_released_reads_fresh_view"] = makeTableUdf(
+		"create function tf_released_reads_fresh_view() returns table(a decimal(18,2)) language sql as 'select a from v_fresh'", false)
+	compiler.udfs["tf_fresh_reads_released_view"] = makeTableUdf(
+		"create function tf_fresh_reads_released_view() returns table(a decimal(18,2)) language sql as 'select a from v_released'", true)
+
+	evalCastOverInputs := func(t *testing.T, proc *process.Process, castExpr *pb.Expr, docs []string) []string {
+		t.Helper()
+		expr := DeepCopyExpr(castExpr)
+		require.NoError(t, pb.VisitExprTree(expr, func(e *pb.Expr) error {
+			if col := e.GetCol(); col != nil {
+				col.RelPos, col.ColPos = 0, 0
+			}
+			return nil
+		}))
+		in := jsonDecimalInput(t, proc, docs...)
+		exec := mustNewExecutor(t, proc, expr)
+		defer exec.Free()
+		out, evalErr := exec.Eval(proc, []*batch.Batch{in}, nil)
+		require.NoError(t, evalErr)
+		got := make([]string, len(docs))
+		for row := range docs {
+			require.False(t, out.IsNull(uint64(row)))
+			if out.GetType().Oid == types.T_decimal128 {
+				got[row] = vector.GetFixedAtWithTypeCheck[types.Decimal128](out, row).Format(2)
+			} else {
+				got[row] = vector.GetFixedAtWithTypeCheck[types.Decimal64](out, row).Format(2)
+			}
+		}
+		return got
+	}
+	resolveExprToCast := func(q *pb.Query, node *pb.Node, expr *pb.Expr) *pb.Expr {
+		curNode, curExpr := node, expr
+		for curExpr != nil {
+			if isJSONDecimalConversion(curExpr) {
+				return curExpr
+			}
+			col := curExpr.GetCol()
+			if col == nil || len(curNode.Children) == 0 {
+				return nil
+			}
+			child := q.Nodes[curNode.Children[0]]
+			if int(col.ColPos) >= len(child.ProjectList) {
+				return nil
+			}
+			curNode, curExpr = child, child.ProjectList[col.ColPos]
+		}
+		return nil
+	}
+	firstCastInQuery := func(q *pb.Query) *pb.Expr {
+		for _, node := range q.Nodes {
+			for _, expr := range node.ProjectList {
+				var found *pb.Expr
+				_ = pb.VisitExprTree(expr, func(e *pb.Expr) error {
+					if found == nil && isJSONDecimalConversion(e) {
+						found = e
+					}
+					return nil
+				})
+				if found != nil {
+					return found
+				}
+			}
+		}
+		return nil
+	}
+
+	proc := testutil.NewPlanProcess(t)
+	groupInputs := fixture.Inputs[:3]
+	releasedGroups := map[string]int{"1000000000000000.00": 2, "2.50": 1}
+	freshGroups := map[string]int{"1000000000000000.01": 1, "1000000000000000.02": 1, "2.50": 1}
+
+	for _, tc := range []struct {
+		name       string
+		sql        string
+		wantLegacy bool
+		wantRows   []string
+		wantGroups map[string]int
+	}{
+		{"scalar_released", "select f_released(j) as d from json_prices", true, fixture.ReleasedRows, releasedGroups},
+		{"scalar_fresh", "select f_fresh(j) as d from json_prices", false, fixture.FreshRows, freshGroups},
+		{"scalar_query_released", "select fq_released(j) as d from json_prices", true, fixture.ReleasedRows, releasedGroups},
+		{"scalar_query_fresh", "select fq_fresh(j) as d from json_prices", false, fixture.FreshRows, freshGroups},
+		{"table_udf_released", "select a from tf_released()", true, fixture.ReleasedRows, releasedGroups},
+		{"table_udf_fresh", "select a from tf_fresh()", false, fixture.FreshRows, freshGroups},
+		{"table_udf_implicit_released", "select a from tf_imp_released()", true, fixture.ReleasedRows, releasedGroups},
+		{"table_udf_implicit_fresh", "select a from tf_imp_fresh()", false, fixture.FreshRows, freshGroups},
+		{"released_view_calls_fresh_tvf", "select a from v_released_calls_fresh_tvf", false, fixture.FreshRows, freshGroups},
+		{"fresh_view_calls_released_tvf", "select a from v_fresh_calls_released_tvf", true, fixture.ReleasedRows, releasedGroups},
+		{"released_tvf_reads_fresh_view", "select a from tf_released_reads_fresh_view()", false, fixture.FreshRows, freshGroups},
+		{"fresh_tvf_reads_released_view", "select a from tf_fresh_reads_released_view()", true, fixture.ReleasedRows, releasedGroups},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := mustPlanWithContext(t, t.Context(), compiler, tc.sql).GetQuery()
+			castExpr := firstCastInQuery(q)
+			require.NotNil(t, castExpr, tc.sql)
+			if tc.wantLegacy {
+				require.True(t, isCastOverload(castExpr, function.ReleasedJSONDecimalCastOverload), tc.sql)
+			} else {
+				require.False(t, hasLegacyJSONDecimalCast(castExpr), tc.sql)
+			}
+			require.Equal(t, tc.wantRows, evalCastOverInputs(t, proc, castExpr, fixture.Inputs))
+			keys := evalCastOverInputs(t, proc, castExpr, groupInputs)
+			gotGroups := map[string]int{}
+			for _, k := range keys {
+				gotGroups[k]++
+			}
+			require.Equal(t, tc.wantGroups, gotGroups)
+		})
+	}
+
+	// Verify mixed two-column view/scalar-UDF isolation in all three combinations.
+	for _, tc := range []struct {
+		view           string
+		udfWantLegacy  bool
+		viewWantLegacy bool
+	}{
+		{"v_released_calls_fresh_udf", false, true},
+		{"v_fresh_calls_released_udf", true, false},
+		{"v_released_calls_released_udf", true, true},
+	} {
+		t.Run(tc.view, func(t *testing.T) {
+			q := mustPlanWithContext(t, t.Context(), compiler, "select from_udf, from_view from "+tc.view).GetQuery()
+			root := q.Nodes[q.Steps[0]]
+			require.Len(t, root.ProjectList, 2)
+			udfCast := resolveExprToCast(q, root, root.ProjectList[0])
+			viewCast := resolveExprToCast(q, root, root.ProjectList[1])
+			require.NotNil(t, udfCast)
+			require.NotNil(t, viewCast)
+			if tc.udfWantLegacy {
+				require.True(t, isCastOverload(udfCast, function.ReleasedJSONDecimalCastOverload))
+				require.Equal(t, fixture.ReleasedRows, evalCastOverInputs(t, proc, udfCast, fixture.Inputs))
+			} else {
+				require.False(t, hasLegacyJSONDecimalCast(udfCast))
+				require.Equal(t, fixture.FreshRows, evalCastOverInputs(t, proc, udfCast, fixture.Inputs))
+			}
+			if tc.viewWantLegacy {
+				require.True(t, isCastOverload(viewCast, function.ReleasedJSONDecimalCastOverload))
+				require.Equal(t, fixture.ReleasedRows, evalCastOverInputs(t, proc, viewCast, fixture.Inputs))
+			} else {
+				require.False(t, hasLegacyJSONDecimalCast(viewCast))
+				require.Equal(t, fixture.FreshRows, evalCastOverInputs(t, proc, viewCast, fixture.Inputs))
+			}
+		})
+	}
+}
+
+func TestRecoverLegacyChecksJSONDecimalV429(t *testing.T) {
+	const checkDDL = "create table legacy_json_chk (j json, constraint chk_price check (cast(j as decimal(18,2)) = 1000000000000000.00))"
+	compiler := newTestCompiler(t, false)
+	compiler.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
+
+	// Build fresh control table with structured CHECK metadata (must bind exact CAST 14).
+	freshTable := mustPlanWithContext(t, t.Context(), compiler, checkDDL).GetDdl().GetCreateTable().GetTableDef()
+	require.Len(t, freshTable.Checks, 1)
+
+	// Build pre-structured-CHECK legacy table: Checks is empty, only Createsql carries CHECK.
+	legacyTable := DeepCopyTableDef(freshTable, true)
+	legacyTable.Checks = nil
+	legacyTable.Createsql = checkDDL
+	require.NoError(t, recoverLegacyChecks(compiler, legacyTable))
+	require.Len(t, legacyTable.Checks, 1)
+
+	findCast := func(expr *pb.Expr) *pb.Expr {
+		var found *pb.Expr
+		_ = pb.VisitExprTree(expr, func(e *pb.Expr) error {
+			if found == nil && isJSONDecimalConversion(e) {
+				found = e
+			}
+			return nil
+		})
+		return found
+	}
+
+	legacyCast := findCast(legacyTable.Checks[0].Check)
+	freshCast := findCast(freshTable.Checks[0].Check)
+	require.NotNil(t, legacyCast)
+	require.NotNil(t, freshCast)
+	require.True(t, isCastOverload(legacyCast, function.ReleasedJSONDecimalCastOverload),
+		"recoverLegacyChecks must bind historical CHECK JSON->DECIMAL casts to CAST 15")
+	require.False(t, hasLegacyJSONDecimalCast(freshCast),
+		"fresh CREATE TABLE CHECK must bind exact CAST 14")
+
+	// Evaluate the full CHECK predicate on divergent inputs plus 2.50 control.
+	proc := testutil.NewPlanProcess(t)
+	docs := []string{`"1000000000000000.01"`, `"1000000000000000.02"`, `"2.50"`, `"-1.005"`}
+	evalCheck := func(checkExpr *pb.Expr) []bool {
+		t.Helper()
+		expr := DeepCopyExpr(checkExpr)
+		require.NoError(t, pb.VisitExprTree(expr, func(e *pb.Expr) error {
+			if col := e.GetCol(); col != nil {
+				col.RelPos, col.ColPos = 0, 0
+			}
+			return nil
+		}))
+		in := jsonDecimalInput(t, proc, docs...)
+		exec := mustNewExecutor(t, proc, expr)
+		defer exec.Free()
+		out, evalErr := exec.Eval(proc, []*batch.Batch{in}, nil)
+		require.NoError(t, evalErr)
+		got := make([]bool, len(docs))
+		for i := range docs {
+			require.False(t, out.IsNull(uint64(i)))
+			got[i] = vector.GetFixedAtWithTypeCheck[bool](out, i)
+		}
+		return got
+	}
+	// Under recovered v4.2.9 CAST 15, .01 and .02 round via float64 to 1000000000000000.00 (CHECK passes).
+	require.Equal(t, []bool{true, true, false, false}, evalCheck(legacyTable.Checks[0].Check))
+	// Under fresh exact CAST 14, .01 and .02 stay distinct from .00 (CHECK rejects them).
+	require.Equal(t, []bool{false, false, false, false}, evalCheck(freshTable.Checks[0].Check))
+
+	// Also verify CREATE TABLE ... LIKE recovers and preserves CAST 15.
+	legacyForLike := DeepCopyTableDef(freshTable, true)
+	legacyForLike.Checks = nil
+	legacyForLike.Createsql = checkDDL
+	legacyForLike.Name = "legacy_json_chk"
+	legacyForLike.TableType = catalog.SystemOrdinaryRel
+	legacyForLike.TblId = 9701
+	compiler.tables["legacy_json_chk"] = legacyForLike
+	compiler.objects["legacy_json_chk"] = &ObjectRef{SchemaName: "tpch", ObjName: "legacy_json_chk", Obj: int64(legacyForLike.TblId)}
+	likeDef := mustPlanWithContext(t, t.Context(), compiler, "create table like_json_chk like legacy_json_chk").GetDdl().GetCreateTable().GetTableDef()
+	require.Len(t, likeDef.Checks, 1)
+	likeCast := findCast(likeDef.Checks[0].Check)
+	require.NotNil(t, likeCast)
+	require.True(t, isCastOverload(likeCast, function.ReleasedJSONDecimalCastOverload))
+	require.Equal(t, []bool{true, true, false, false}, evalCheck(likeDef.Checks[0].Check))
+}
