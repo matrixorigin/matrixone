@@ -22,8 +22,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 )
 
 // failingReadFS fails its read number failAt, counted from 0, after that read has
@@ -110,4 +114,74 @@ func TestReadSubBlockReleasesEarlierBlocksOnError(t *testing.T) {
 			require.Zero(t, fs.refs)
 		})
 	}
+}
+
+func TestReadSubBlockHonorsDataCachePolicy(t *testing.T) {
+	ctx := t.Context()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	dir := t.TempDir()
+	capacity := toml.ByteSize(1 << 20)
+	cached, err := fileservice.NewLocalFS(
+		ctx, "shared", dir, fileservice.CacheConfig{MemoryCapacity: &capacity}, nil,
+	)
+	require.NoError(t, err)
+	defer cached.Close(ctx)
+	publisher, err := fileservice.NewLocalFS(ctx, "shared", dir, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer publisher.Close(ctx)
+
+	const name = "gc/window.snap"
+	var metaExtent Extent
+	write := func(owner uint64) {
+		t.Helper()
+		columns := []types.Type{types.T_uint64.ToType()}
+		base := batch.NewWithTypes(columns, mp)
+		defer base.Clean(mp)
+		require.NoError(t, vector.AppendFixed[uint64](base.Vecs[0], 0, false, mp))
+		base.SetRowCount(1)
+
+		links := batch.NewWithTypes(columns, mp)
+		defer links.Clean(mp)
+		require.NoError(t, vector.AppendFixed[uint64](links.Vecs[0], owner, false, mp))
+		links.SetRowCount(1)
+
+		writer, err := NewObjectWriterSpecial(WriterGC, name, publisher)
+		require.NoError(t, err)
+		_, err = writer.WriteWithoutSeqnum(base)
+		require.NoError(t, err)
+		_, _, err = writer.WriteSubBlock(links, ConvertToSchemaType(0))
+		require.NoError(t, err)
+		written, err := writer.WriteEnd(ctx)
+		require.NoError(t, err)
+		metaExtent = written[0].BlockHeader().MetaLocation()
+	}
+	read := func(policy fileservice.Policy, want uint64) {
+		t.Helper()
+		reader, err := NewObjectReaderWithStr(name, cached,
+			WithMetaCachePolicyOption(fileservice.SkipAllCache),
+			WithDataCachePolicyOption(policy),
+		)
+		require.NoError(t, err)
+		reader.CacheMetaExtent(&metaExtent)
+		vecs, err := reader.ReadSubBlock(ctx, []uint16{0}, nil, 0, mp)
+		for i := range vecs {
+			defer ReleaseIOVector(&vecs[i])
+		}
+		require.NoError(t, err)
+		require.Len(t, vecs, 1)
+		require.Equal(t, policy, vecs[0].Policy)
+		require.Len(t, vecs[0].Entries, 1)
+		data, err := DecodeCached(vecs[0].Entries[0].CachedData, mp)
+		require.NoError(t, err)
+		decoded := data.(*vector.Vector)
+		defer decoded.Free(mp)
+		require.Equal(t, want, vector.GetFixedAtWithTypeCheck[uint64](decoded, 0))
+	}
+
+	write(1001)
+	read(0, 1001)
+	write(1002)
+	read(fileservice.SkipAllCache, 1002)
 }

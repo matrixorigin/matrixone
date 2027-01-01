@@ -288,24 +288,18 @@ func checkpointChain(entries []*CheckpointEntry, end types.TS) (chain []logtail.
 	var next types.TS
 	for i, entry := range entries {
 		start := entry.GetStart()
-		switch {
-		case i == 0 && entry.GetType() == ET_Global:
-			next = entry.GetEnd()
-		case i == 0 && entry.IsCompact() && start.IsEmpty():
-			// Unlike a global checkpoint, it includes its end.
-			entryEnd := entry.GetEnd()
-			next = entryEnd.Next()
-		case entry.IsIncremental() && start.Equal(&next):
-			entryEnd := entry.GetEnd()
-			next = entryEnd.Next()
-		default:
+		root := i == 0 && (entry.IsGlobal() || entry.IsCompact() && start.IsEmpty())
+		increment := entry.IsIncremental() && start.Equal(&next)
+		if !root && !increment {
 			if end.IsEmpty() {
 				return chain
 			}
 			return nil
 		}
+		covered := entry.GetInclusiveEnd()
+		next = covered.Next()
 		chain = append(chain, logtail.CheckpointLocation{Version: entry.GetVersion(), Location: entry.GetLocation()})
-		if last := end.Next(); next.Equal(&last) {
+		if covered.Equal(&end) {
 			return chain
 		}
 	}
@@ -315,28 +309,43 @@ func checkpointChain(entries []*CheckpointEntry, end types.TS) (chain []logtail.
 	return nil
 }
 
+// CheckpointsForReplay returns the missing catalog history in (covered, through].
+// Preserve compacted history before a global. The caller checks continuity
+// against the persisted catalog before publishing the scan watermark.
+func (r *runner) CheckpointsForReplay(covered, through types.TS) []*CheckpointEntry {
+	global, incrementals := r.store.snapshotThrough(through)
+	var entries []*CheckpointEntry
+	for _, root := range []*CheckpointEntry{r.store.GetCompacted(), global} {
+		if root == nil {
+			continue
+		}
+		end := root.GetInclusiveEnd()
+		if end.GT(&covered) && end.LE(&through) {
+			entries = append(entries, root)
+			covered = end
+		}
+	}
+	return appendIncrementals(entries, incrementals, covered, through)
+}
+
 // CheckpointsUpTo returns checkpoints that together have all changes up to end,
 // and none after it. It returns nil if there are none.
 func (r *runner) CheckpointsUpTo(end types.TS) []logtail.CheckpointLocation {
-	r.store.RLock()
-	global, compacted := r.store.MaxFinishedGlobalCheckpointLocked(), r.store.compacted.Load()
-	incrementals := r.store.incrementals.Copy().Items()
-	r.store.RUnlock()
-	for _, base := range []*CheckpointEntry{global, compacted, nil} {
+	global, incrementals := r.store.snapshotThrough(end)
+	if global != nil && global.GetInclusiveEnd() == end {
+		return []logtail.CheckpointLocation{{Version: global.GetVersion(), Location: global.GetLocation()}}
+	}
+	for _, base := range []*CheckpointEntry{global, r.store.GetCompacted(), nil} {
 		var entries []*CheckpointEntry
-		var next types.TS
+		var covered types.TS
 		if base != nil {
+			covered = base.GetInclusiveEnd()
+			if covered.GT(&end) {
+				continue
+			}
 			entries = append(entries, base)
-			if next = base.GetEnd(); base.IsGlobal() && next.Equal(&end) {
-				// It is the last one that GC scanned.
-				return []logtail.CheckpointLocation{{Version: base.GetVersion(), Location: base.GetLocation()}}
-			}
 		}
-		for _, entry := range incrementals {
-			if start := entry.GetStart(); entry.IsFinished() && start.GE(&next) {
-				entries = append(entries, entry)
-			}
-		}
+		entries = appendIncrementals(entries, incrementals, covered, end)
 		if chain := checkpointChain(entries, end); chain != nil {
 			return chain
 		}
