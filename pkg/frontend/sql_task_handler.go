@@ -118,7 +118,8 @@ func handleAlterSQLTask(ctx context.Context, ses *Session, stmt *tree.AlterSQLTa
 			sqlTask.Enabled = true
 		case tree.AlterTaskSetSchedule:
 			// Fence a pending trigger of the old schedule without reusing async IDs.
-			if sqlTask.TriggerCount >= math.MaxInt64 {
+			// Reserve the following scheduled increment as well.
+			if sqlTask.TriggerCount >= math.MaxInt64-1 {
 				return moerr.NewInvalidState(ctx, "sql task trigger sequence exhausted")
 			}
 			sqlTask.TriggerCount++

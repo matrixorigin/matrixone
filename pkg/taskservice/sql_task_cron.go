@@ -16,7 +16,9 @@ package taskservice
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -207,6 +209,10 @@ func (j *sqlTaskCronJob) run(catchUp bool) {
 		return
 	}
 
+	if current.TriggerCount >= math.MaxInt64 {
+		j.s.rt.Logger().Error("sql task trigger sequence exhausted", zap.Uint64("task-id", current.TaskID))
+		return
+	}
 	current.TriggerCount++
 	current.NextFireTime = nextFireTime
 	current.UpdatedAt = now
@@ -232,6 +238,13 @@ func (j *sqlTaskCronJob) run(catchUp bool) {
 	asyncTask.CreateAt = now.UnixMilli()
 
 	n, err := j.s.store.TriggerSQLTask(queryCtx, current, asyncTask)
+	if err == nil && n == 0 {
+		// Older schedule edits reset the count but could leave this ID in use.
+		// Retry once with the same counter guard, so a competing firing still wins.
+		// The parent is at most 29 bytes and task_metadata_id is VARCHAR(50).
+		asyncTask.Metadata.ID = fmt.Sprintf("%s:r%.19s", asyncTask.ParentTaskID, rand.Text())
+		n, err = j.s.store.TriggerSQLTask(queryCtx, current, asyncTask)
+	}
 	if err != nil {
 		j.s.rt.Logger().Error("trigger sql task failed", zap.Uint64("task-id", current.TaskID), zap.Error(moerr.AttachCause(queryCtx, err)))
 		return

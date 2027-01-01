@@ -17,6 +17,7 @@ package taskservice
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -221,4 +222,12 @@ func TestSQLTaskCronJobEdges(t *testing.T) {
 	tasks, err = store.QueryAsyncTask(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, tasks)
+
+	sqlTask.CronExpr = "0 0 * * * *"
+	sqlTask.TriggerCount = math.MaxInt64 - 1
+	mustUpdateTestSQLTask(t, store, 1, []SQLTask{sqlTask}, WithTaskIDCond(EQ, sqlTask.TaskID))
+	job.Run()
+	job.Run()
+	require.Equal(t, uint64(math.MaxInt64), mustGetTestSQLTask(t, store, 1)[0].TriggerCount)
+	mustGetTestAsyncTask(t, store, 1)
 }
