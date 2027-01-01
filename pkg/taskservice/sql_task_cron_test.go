@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -152,6 +153,7 @@ func TestLoadSQLTasksAddsReplacesAndRemoves(t *testing.T) {
 
 	job := ts.sqlCrons.jobs[sqlTask.TaskID]
 	sqlTask.CronExpr = "0 0 0 1 7 *"
+	sqlTask.NextFireTime = time.Now().UnixMilli()
 	mustUpdateTestSQLTask(t, store, 1, []SQLTask{sqlTask}, WithTaskIDCond(EQ, sqlTask.TaskID))
 	// A scheduled run can see the edited row before the refresh loop does.
 	// Seeing its commit does not imply the job has published its progress.
@@ -165,7 +167,11 @@ func TestLoadSQLTasksAddsReplacesAndRemoves(t *testing.T) {
 	schedule := ts.sqlCrons.cron.Entry(refreshed.entry).Schedule
 	require.Equal(t, time.July, schedule.Next(time.Now().UTC()).Month())
 
-	job.Run() // A late callback from the retired schedule must do nothing.
+	// Even when the new schedule is due, a retired callback cannot consume it.
+	sqlTask = mustGetTestSQLTask(t, store, 1)[0]
+	sqlTask.NextFireTime = time.Now().UnixMilli()
+	mustUpdateTestSQLTask(t, store, 1, []SQLTask{sqlTask}, WithTaskIDCond(EQ, sqlTask.TaskID))
+	job.Run()
 	require.Equal(t, uint64(1), mustGetTestSQLTask(t, store, 1)[0].TriggerCount)
 	sqlTask.Enabled = false
 	mustUpdateTestSQLTask(t, store, 1, []SQLTask{sqlTask}, WithTaskIDCond(EQ, sqlTask.TaskID))
@@ -296,4 +302,43 @@ func TestSQLTaskStopCancelsActiveTrigger(t *testing.T) {
 		require.ErrorIs(t, store.err, context.Canceled)
 		require.Zero(t, mustGetTestSQLTask(t, mem, 1)[0].TriggerCount)
 	})
+}
+
+func TestSQLTaskRegistrationDeadline(t *testing.T) {
+	for _, first := range []string{"catch-up", "scheduled"} {
+		t.Run(first, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := NewMemTaskStorage().(*memTaskStorage)
+				ts := NewTaskService(runtime.DefaultRuntime(), store).(*taskService)
+				startSQLTaskTestScheduler(t, ts)
+				// Hold the timer delivery so both orders at the same deadline are deterministic.
+				delivered := make(chan cron.Job, 1)
+				ts.sqlCrons.cron = cron.New(cron.WithParser(ts.cronParser), cron.WithChain(func(j cron.Job) cron.Job {
+					return cron.FuncJob(func() { delivered <- j })
+				}))
+				ts.sqlCrons.cron.Start()
+				row := newTestSQLTask("boundary", 1)
+				row.CronExpr = "* * * * * *"
+				row.NextFireTime = time.Now().Add(time.Second).UnixMilli()
+				mustAddTestSQLTask(t, store, 1, row)
+				ts.loadSQLTasks(t.Context())
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.Len(t, delivered, 1)
+				job := (<-delivered).(*sqlTaskCronJob)
+				// Reconciliation observes the original deadline after it has passed.
+				if first == "catch-up" {
+					job.run(true)
+					job.Run()
+				} else {
+					job.Run()
+					job.run(true)
+				}
+				runs, err := store.QueryAsyncTask(t.Context())
+				require.NoError(t, err)
+				require.Len(t, runs, 1)
+				require.Equal(t, uint64(1), mustGetTestSQLTask(t, store, 1)[0].TriggerCount)
+			})
+		})
+	}
 }

@@ -140,8 +140,10 @@ func (s *taskService) syncSQLTasks(ctx context.Context, tasks []SQLTask) {
 	}
 	// Batch initial registration before starting the timer loop. Start is idempotent.
 	s.sqlCrons.cron.Start()
-	// A deadline may have passed during registration. Use the discovery
-	// snapshot here; the callback rechecks the durable deadline before firing.
+	// Start and AddJob can return before cron computes the first tick.
+	// One snapshot per changed batch waits for the loop to arm every entry
+	// before we sample the catch-up cutoff.
+	s.sqlCrons.cron.Entries()
 	now := time.Now()
 	for _, t := range added {
 		if sqlTaskDue(*t, now) {
@@ -199,9 +201,9 @@ func (j *sqlTaskCronJob) run(catchUp bool) {
 		return
 	}
 
-	// A refresh snapshot can predate a successful trigger. Only a catch-up
-	// needs to prove that the persisted deadline is still due.
-	if catchUp && !sqlTaskDue(current, now) {
+	// Either delivery can arrive after the other committed this deadline.
+	// A zero deadline allows the first timer tick, but never a catch-up.
+	if current.NextFireTime > now.UnixMilli() || (catchUp && current.NextFireTime <= 0) {
 		return
 	}
 
