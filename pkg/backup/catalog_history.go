@@ -36,9 +36,9 @@ import (
 )
 
 type backupCheckpoints struct {
-	entries   []*checkpoint.CheckpointEntry
-	compacted *checkpoint.CheckpointEntry
-	globalEnd types.TS
+	entries     []*checkpoint.CheckpointEntry
+	compacted   *checkpoint.CheckpointEntry
+	rootThrough types.TS
 }
 
 func readBackupCheckpoints(
@@ -71,14 +71,9 @@ func readBackupCheckpoints(
 					continue
 				}
 				found = true
-				if replay.compacted == nil {
-					replay.compacted = entry
-				} else {
-					previous := replay.compacted.GetEnd()
-					if entryEnd.GT(&previous) {
-						replay.compacted = entry
-					}
-				}
+				// Metadata is ordered by end timestamp.
+				replay.compacted = entry
+				break
 			}
 			if !found {
 				return backupCheckpoints{}, moerr.NewInternalErrorf(ctx, "missing compacted checkpoint in %s", meta.GetName())
@@ -89,12 +84,11 @@ func readBackupCheckpoints(
 			if !entry.IsFinished() {
 				continue
 			}
-			if entry.IsGlobal() {
-				end := entry.GetEnd()
-				if end.GT(&replay.globalEnd) {
-					replay.globalEnd = end
-				}
-				continue
+			// Only the full checkpoint's own metadata establishes the cut.
+			// Later files can also mention older globals. The first ICKP
+			// starts at zero, but unlike a global it includes its end.
+			if start, end := entry.GetStart(), entry.GetEnd(); meta.RangeEqual(&start, &end) && start.IsEmpty() {
+				replay.rootThrough = entry.GetInclusiveEnd()
 			}
 			if !entry.IsIncremental() && !entry.IsBackup() {
 				continue
@@ -109,6 +103,11 @@ func readBackupCheckpoints(
 			}
 			seen[key] = struct{}{}
 			replay.entries = append(replay.entries, entry)
+		}
+	}
+	if replay.compacted != nil {
+		if end := replay.compacted.GetInclusiveEnd(); end.GT(&replay.rootThrough) {
+			replay.rootThrough = end
 		}
 	}
 	slices.SortFunc(replay.entries, func(a, b *checkpoint.CheckpointEntry) int {
@@ -146,12 +145,9 @@ func (checkpoints backupCheckpoints) addReplayFiles(
 	var compactedEnd types.TS
 	if checkpoints.compacted != nil {
 		compactedEnd = checkpoints.compacted.GetEnd()
-		if compactedEnd.GT(&baseline) {
-			baseline = compactedEnd
-		}
 	}
-	if checkpoints.globalEnd.GT(&baseline) {
-		baseline = checkpoints.globalEnd
+	if checkpoints.rootThrough.GT(&baseline) {
+		baseline = checkpoints.rootThrough
 	}
 	if err := catalog.ValidateHistory(ctx, baseline, checkpoints.entries); err != nil {
 		return err

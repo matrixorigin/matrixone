@@ -228,7 +228,10 @@ func TestBackupRetainsCompactedCatalogForRebuild(t *testing.T) {
 	writeBackupCheckpointMetadata(t, fs, globalEnd, end, index, checkpoint.ET_Incremental)
 	checkpoints, err = readBackupCheckpoints(ctx, "", fs, []*taeFile{{path: global}, {path: incremental}})
 	require.NoError(t, err)
-	require.Equal(t, globalEnd, checkpoints.globalEnd)
+	gap := backupCheckpoints{rootThrough: checkpoints.rootThrough, entries: []*checkpoint.CheckpointEntry{
+		checkpoint.NewCheckpointEntry("", globalEnd.Next(), end, checkpoint.ET_Incremental),
+	}}
+	require.ErrorContains(t, gap.addReplayFiles(ctx, fs, dst, gc.CatalogFiles{}, nil, nil), "GC catalog history gap")
 	files = logtail.BackupFiles{}
 	require.NoError(t, checkpoints.addReplayFiles(ctx, fs, fs, gc.CatalogFiles{}, nil, files))
 	require.Contains(t, files, appendable)

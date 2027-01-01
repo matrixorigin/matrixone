@@ -527,12 +527,12 @@ func (c *checkpointCleaner) replayCatalogThrough(ctx context.Context, compacted 
 		return nil
 	}
 	for _, entry := range c.checkpointCli.GetAllCheckpointsForBackup(compacted) {
-		start, end := entry.GetStart(), entry.GetEnd()
+		start, end := entry.GetStart(), entry.GetInclusiveEnd()
 		if !end.GT(&covered) || end.GT(&through) {
 			continue
 		}
-		if !catalogContiguous(covered, start) {
-			break
+		if err := checkCatalogContinuity(ctx, covered, start); err != nil {
+			return err
 		}
 		reader, err := c.getCkpReader(ctx, entry)
 		if err != nil {
@@ -653,24 +653,27 @@ func LatestCatalogPair(ctx context.Context, files []ioutil.TSRangeFile, through 
 	return pair, nil
 }
 
-func catalogContiguous(covered, start types.TS) bool {
-	if covered.IsEmpty() {
-		return start.IsEmpty()
+func checkCatalogContinuity(ctx context.Context, covered, start types.TS) error {
+	next := covered
+	if !covered.IsEmpty() {
+		next = covered.Next()
 	}
-	next := covered.Next()
-	return start.LE(&next)
+	if start.GT(&next) {
+		return moerr.NewInternalErrorf(ctx, "GC catalog history gap: covered through %s, next starts at %s", covered.ToString(), start.ToString())
+	}
+	return nil
 }
 
 // ValidateHistory checks ordered checkpoints against the available root.
 // Without a published catalog, even a contiguous prefix can be too short.
 func (f CatalogFiles) ValidateHistory(ctx context.Context, covered types.TS, entries []*checkpoint.CheckpointEntry) error {
 	for _, entry := range entries {
-		start, end := entry.GetStart(), entry.GetEnd()
+		start, end := entry.GetStart(), entry.GetInclusiveEnd()
 		if !end.GT(&covered) {
 			continue
 		}
-		if !catalogContiguous(covered, start) {
-			return moerr.NewInternalErrorf(ctx, "GC catalog history gap: covered through %s, next starts at %s", covered.ToString(), start.ToString())
+		if err := checkCatalogContinuity(ctx, covered, start); err != nil {
+			return err
 		}
 		covered = end
 	}
@@ -684,7 +687,7 @@ func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
 	files := c.mutation.metaFiles
 	var through types.TS
 	if mark := c.GetScanWaterMark(); mark != nil {
-		through = mark.GetEnd()
+		through = mark.GetInclusiveEnd()
 	}
 	catalog, err := LatestCatalogPair(c.ctx, slices.Collect(maps.Values(files)), through)
 	if err != nil || catalog.Snapshot.GetName() == "" {
@@ -1292,7 +1295,7 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 	if !waterMark.GT(&mergeMark) {
 		return nil
 	}
-	scanMark := c.GetScanWaterMark().GetEnd()
+	scanMark := c.GetScanWaterMark().GetInclusiveEnd()
 	if scanMark.IsEmpty() {
 		logutil.Warn("GC-PANIC-SCANMARK-EMPTY",
 			zap.String("task", c.TaskNameLocked()),
@@ -1427,7 +1430,7 @@ func (c *checkpointCleaner) doGCAgainstGlobalCheckpointLocked(
 	// gcWaterMark: GCKP[t200, t400)
 	now = time.Now()
 	c.updateGCWaterMark(gckp)
-	if pruneErr := tables.PruneDroppedTables(ctx, c.GetScanWaterMark().GetEnd()); pruneErr != nil {
+	if pruneErr := tables.PruneDroppedTables(ctx, c.GetScanWaterMark().GetInclusiveEnd()); pruneErr != nil {
 		// The next run does it.
 		logutil.Warn("GC-Prune-Dropped-Tables-Failed", zap.String("task", c.TaskNameLocked()), zap.Error(pruneErr))
 	}
@@ -1489,28 +1492,15 @@ func (c *checkpointCleaner) DoCheck(ctx context.Context) error {
 		logutil.Warnf("MaxCompared is nil, use maxGlobalCkp %v", gCkp.String())
 	}
 
-	for i, checkpoint := range debugCandidates {
-		maxEnd := scanWaterMark.GetEnd()
-		ckpEnd := checkpoint.GetEnd()
-		if ckpEnd.Equal(&maxEnd) {
-			debugCandidates = debugCandidates[:i+1]
-			break
-		}
+	// A global-only scan can have no remaining incremental history.
+	cut := scanWaterMark.GetInclusiveEnd()
+	last := slices.IndexFunc(debugCandidates, func(e *checkpoint.CheckpointEntry) bool {
+		return e.GetEnd() == cut
+	})
+	if last < 0 {
+		return moerr.NewInternalErrorf(ctx, "GC check needs incremental history through %s", cut.ToString())
 	}
-
-	start1 := debugCandidates[len(debugCandidates)-1].GetEnd()
-	start2 := scanWaterMark.GetEnd()
-	if !start1.Equal(&start2) {
-		err := moerr.NewInternalErrorNoCtx("TS Compare not equal")
-		logutil.Error(
-			"GC-COMPRE-ERROR",
-			zap.String("task", c.TaskNameLocked()),
-			zap.Error(err),
-			zap.String("start1", start1.ToString()),
-			zap.String("start2", start2.ToString()),
-		)
-		return err
-	}
+	debugCandidates = debugCandidates[:last+1]
 	buffer := MakeGCWindowBuffer(16 * mpool.MB)
 	defer buffer.Close(c.mp)
 
@@ -1824,7 +1814,7 @@ func (c *checkpointCleaner) Process(
 		}
 		tryGC = tryGC && ok
 		after := c.GetScanWaterMark()
-		if after == nil || (before != nil && after.GetEnd() == before.GetEnd()) {
+		if after == nil || (before != nil && after.GetInclusiveEnd() == before.GetInclusiveEnd()) {
 			break
 		}
 	}
@@ -2370,61 +2360,39 @@ func (c *checkpointCleaner) tryScanLocked(
 	}()
 
 	tryGC = true
-	// get the max scanned timestamp
 	var maxScannedTS types.TS
-	if scanWaterMark := c.GetScanWaterMark(); scanWaterMark != nil {
-		maxScannedTS = scanWaterMark.GetEnd()
-	}
-	candidates := make([]*checkpoint.CheckpointEntry, 0)
-	if maxScannedTS.IsEmpty() {
-		maxGCkp := c.checkpointCli.MaxGlobalCheckpoint()
-		minCkp := c.checkpointCli.MinIncrementalCheckpoint()
-		var start types.TS
-		if minCkp != nil {
-			start = minCkp.GetStart()
-		}
-		if !start.IsEmpty() && maxGCkp != nil {
-			maxScannedTS = maxGCkp.GetEnd()
-			cpt := c.checkpointCli.GetCompacted()
-			if cpt == nil {
-				logutil.Info("GC-PANIC-REBUILD-TABLE",
-					zap.String("max gCkp", maxGCkp.String()),
-					zap.String("start", start.ToString()))
-			} else {
-				candidates = append(candidates, cpt)
+	var root *checkpoint.CheckpointEntry
+	var candidates []*checkpoint.CheckpointEntry
+	if mark := c.GetScanWaterMark(); mark != nil {
+		maxScannedTS = mark.GetInclusiveEnd()
+	} else if global := c.checkpointCli.MaxGlobalCheckpoint(); global != nil {
+		// Prefer the full incremental history when it is still available.
+		first := c.checkpointCli.MinIncrementalCheckpoint()
+		if first == nil || first.GetStart() != (types.TS{}) {
+			if compact := c.checkpointCli.GetCompacted(); compact != nil {
+				candidates = append(candidates, compact)
 			}
-			candidates = append(candidates, maxGCkp)
-			gcWaterMark := c.GetGCWaterMark()
-			if gcWaterMark != nil {
-				logutil.Warn("GC-PANIC-REBUILD-GC-WATER-MARK",
-					zap.String("max gCkp", maxGCkp.String()),
-					zap.String("gcWaterMark", gcWaterMark.String()))
-			}
-			c.updateGCWaterMark(maxGCkp)
+			candidates = append(candidates, global)
+			root = global
+			maxScannedTS = global.GetInclusiveEnd()
 			tryGC = false
 		}
 	}
 
-	// get up to maxScanCheckpointCount incremental checkpoints starting from the max scanned timestamp
 	ckps := c.checkpointCli.ICKPSeekLT(maxScannedTS, c.config.maxScanCheckpointCount)
-
-	// quick return if there is no incremental checkpoint
-	if len(ckps) == 0 && len(candidates) == 0 {
-		return
+	if checker == nil {
+		checker = c.checkExtras
 	}
-
-	// filter out the incremental checkpoints that do not meet the requirements
+	// A watermark certifies a prefix. Never jump over a protected checkpoint.
 	for _, ckp := range ckps {
-		if checker != nil {
-			if !checker(ckp) {
-				continue
-			}
-		} else {
-			if !c.checkExtras(ckp) {
-				continue
-			}
+		if !checker(ckp) {
+			break
+		}
+		if err := checkCatalogContinuity(ctx, maxScannedTS, ckp.GetStart()); err != nil {
+			return err, false
 		}
 		candidates = append(candidates, ckp)
+		maxScannedTS = ckp.GetInclusiveEnd()
 	}
 
 	if len(candidates) == 0 {
@@ -2445,6 +2413,9 @@ func (c *checkpointCleaner) tryScanLocked(
 	// data files. Concurrent cleanup replay can then recognize adopted data.
 	if publishErr := window.Publish(ctx); publishErr != nil {
 		logutil.Warn("GC-UNPUBLISHED-PUBLISH-DEFERRED", zap.Error(publishErr))
+	}
+	if root != nil {
+		c.updateGCWaterMark(root)
 	}
 	c.updateScanWaterMark(candidates[len(candidates)-1])
 	for _, stats := range c.GetScannedWindowLocked().files {
@@ -2487,7 +2458,7 @@ func (c *checkpointCleaner) mutAddMetaFileLocked(
 	return nil
 }
 
-func (c *checkpointCleaner) checkExtras(item any) bool {
+func (c *checkpointCleaner) checkExtras(item *checkpoint.CheckpointEntry) bool {
 	// First check backup protection
 	if !c.checkBackupProtection(item) {
 		return false
@@ -2670,7 +2641,7 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 			return
 		default:
 		}
-		start, end := ckps[0].GetStart(), ckps[len(ckps)-1].GetEnd()
+		start, end := ckps[0].GetStart(), ckps[len(ckps)-1].GetInclusiveEnd()
 		snapshotFile = ioutil.NewTSRangeFile(ioutil.EncodeSnapshotMetadataName(start, end), ioutil.SnapshotExt, start, end)
 		if snapSize, err2 = c.mutation.snapshotMeta.SaveMeta(snapshotFile.GetGCFullName(), c.fs); err2 != nil {
 			logutil.Error("GC-SAVE-SNAPSHOT-META-ERROR", zap.String("task", c.TaskNameLocked()), zap.Error(err2))
@@ -2885,7 +2856,7 @@ func (c *checkpointCleaner) mutUpdateSnapshotMetaLocked(
 		c.fs,
 		data,
 		ckp.GetStart(),
-		ckp.GetEnd(),
+		ckp.GetInclusiveEnd(),
 		c.TaskNameLocked(),
 	)
 }
@@ -2922,7 +2893,7 @@ func (c *checkpointCleaner) tableSnapshots(snapshots *logtail.SnapshotInfo, pitr
 			if watermark == nil {
 				return moerr.NewInternalError(ctx, "GC cannot read the tables before the first scan")
 			}
-			end := watermark.GetEnd()
+			end := watermark.GetInclusiveEnd()
 			checkpoints := c.checkpointCli.CheckpointsUpTo(end)
 			if len(checkpoints) == 0 {
 				return moerr.NewInternalErrorf(ctx, "GC cannot read the tables at %s: no checkpoints up to there", end.ToString())

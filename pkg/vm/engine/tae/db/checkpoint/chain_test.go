@@ -57,3 +57,25 @@ func TestCheckpointChain(t *testing.T) {
 		})
 	}
 }
+
+func TestGlobalBoundarySingleton(t *testing.T) {
+	store := newRunnerStore("", 0, 0)
+	r := &runner{store: store}
+	g := types.BuildTS(20, 1)
+	entry := func(kind EntryType, start, end types.TS) *CheckpointEntry {
+		return NewCheckpointEntry("", start, end, kind, WithStateEntryOption(ST_Finished))
+	}
+	global := entry(ET_Global, types.TS{}, g)
+	store.AddGCKPFinishedEntry(global)
+	require.Len(t, r.CheckpointsUpTo(g.Prev()), 1)
+	require.Empty(t, r.CheckpointsUpTo(g))
+	first := entry(ET_Incremental, g, g)
+	store.AddNewIncrementalEntry(first)
+	require.Equal(t, []*CheckpointEntry{global, first}, store.GetAllCheckpointsForBackup(nil))
+	require.Len(t, r.CheckpointsUpTo(g), 2)
+	require.Len(t, r.FinishedCheckpoints(), 2)
+	require.Equal(t, []*CheckpointEntry{first}, r.ICKPSeekLT(g.Prev(), 1))
+	require.Empty(t, r.ICKPSeekLT(g, 1))
+	compact := entry(ET_Compacted, types.TS{}, g)
+	require.Equal(t, []*CheckpointEntry{compact, global}, store.GetAllCheckpointsForBackup(compact))
+}

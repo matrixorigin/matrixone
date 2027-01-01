@@ -297,7 +297,9 @@ func (w *GCWindow) ScanCheckpoints(
 	}
 	w.cleanupID = uuid.New().String()
 	start := checkpointEntries[0].GetStart()
-	end := checkpointEntries[len(checkpointEntries)-1].GetEnd()
+	// GC files have no checkpoint kind. Persist the last included timestamp
+	// in both the window and its catalog pair so a restart has the same cut.
+	end := checkpointEntries[len(checkpointEntries)-1].GetInclusiveEnd()
 	previousTSRange := w.tsRange
 	w.tsRange.start = start
 	w.tsRange.end = end

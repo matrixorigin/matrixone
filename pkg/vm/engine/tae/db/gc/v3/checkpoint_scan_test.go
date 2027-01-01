@@ -68,8 +68,8 @@ type scanCheckpointRunner struct {
 func (r *scanCheckpointRunner) ICKPSeekLT(ts types.TS, limit int) []*checkpoint.CheckpointEntry {
 	var entries []*checkpoint.CheckpointEntry
 	for _, entry := range r.entries {
-		start := entry.GetStart()
-		if start.GE(&ts) && len(entries) < limit {
+		start, end := entry.GetStart(), entry.GetEnd()
+		if start.GE(&ts) && end.GT(&ts) && len(entries) < limit {
 			entries = append(entries, entry)
 		}
 	}
@@ -151,29 +151,11 @@ func writeScanCatalogTable(
 
 func writeScanCheckpoint(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, start, end int64, objects ...objectio.ObjectStats) *checkpoint.CheckpointEntry {
 	t.Helper()
-	bat := ckputil.NewObjectListBatch(mp)
-	defer bat.Clean(mp)
-	packer := types.NewPacker()
-	defer packer.Close()
-	for i, object := range objects {
-		packer.Reset()
-		ckputil.EncodeCluser(packer, catalog.MO_TABLES_ID, ckputil.ObjectType_Data, object.ObjectName().ObjectId(), false)
-		values := []any{uint32(0), uint64(catalog.MO_CATALOG_ID), uint64(catalog.MO_TABLES_ID), ckputil.ObjectType_Data,
-			object[:], types.BuildTS(start+int64(i)+1, 0), types.TS{}, packer.Bytes()}
-		for col, value := range values {
-			require.NoError(t, vector.AppendAny(bat.Vecs[col], value, false, mp))
-		}
+	rows := make([]scanObject, len(objects))
+	for i, stats := range objects {
+		rows[i] = scanObject{stats: stats, kind: ckputil.ObjectType_Data, create: start + int64(i) + 1}
 	}
-	bat.SetRowCount(len(objects))
-	sinker := ckputil.NewDataSinker(mp, fs, ioutil.WithMemorySizeThreshold(mpool.MB))
-	defer sinker.Close()
-	require.NoError(t, sinker.Write(t.Context(), bat))
-	data := logtail.NewCheckpointDataWithSinker(sinker, mp)
-	location, _, err := data.Sync(t.Context(), fs)
-	require.NoError(t, err)
-	entry := createMockCheckpointEntry(start, end)
-	entry.SetLocation(location, location)
-	return entry
+	return writeScanCheckpointOf(t, fs, mp, start, end, rows...)
 }
 
 // Inspect only the indexes whose alias contract public getters cannot express. This
@@ -469,7 +451,16 @@ type scanObject struct {
 	dropped      bool
 }
 
-func writeScanCheckpointOf(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, start, end int64, objects ...scanObject) *checkpoint.CheckpointEntry {
+func writeScanCheckpointOf(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, previous, end int64, objects ...scanObject) *checkpoint.CheckpointEntry {
+	t.Helper()
+	start := types.BuildTS(previous, 0)
+	if previous != 0 {
+		start = start.Next()
+	}
+	return writeScanEntry(t, fs, mp, checkpoint.ET_Incremental, start, types.BuildTS(end, 0), objects...)
+}
+
+func writeScanEntry(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, kind checkpoint.EntryType, start, end types.TS, objects ...scanObject) *checkpoint.CheckpointEntry {
 	t.Helper()
 	bat := ckputil.NewObjectListBatch(mp)
 	defer bat.Clean(mp)
@@ -498,13 +489,13 @@ func writeScanCheckpointOf(t *testing.T, fs fileservice.FileService, mp *mpool.M
 	data := logtail.NewCheckpointDataWithSinker(sinker, mp)
 	location, _, err := data.Sync(t.Context(), fs)
 	require.NoError(t, err)
-	entry := createMockCheckpointEntry(start, end)
+	entry := checkpoint.NewCheckpointEntry("gc-scan", start, end, kind, checkpoint.WithStateEntryOption(checkpoint.ST_Finished))
 	entry.SetLocation(location, location)
 	return entry
 }
 
 func writeScanCatalogDrop(
-	t *testing.T, fs fileservice.FileService, mp *mpool.MPool, table objectio.ObjectStats, name string, ts int64,
+	t *testing.T, fs fileservice.FileService, mp *mpool.MPool, table objectio.ObjectStats, name string, ts types.TS,
 ) objectio.ObjectStats {
 	t.Helper()
 	bat := batch.NewWithSize(4)
@@ -522,7 +513,7 @@ func writeScanCatalogDrop(
 	}{
 		{objectio.RowidType, types.NewRowid(&block, 0)},
 		{types.T_varchar.ToType(), packer.Bytes()},
-		{objectio.TSType, types.BuildTS(ts, 0)},
+		{objectio.TSType, ts},
 		{types.T_bool.ToType(), false},
 	} {
 		bat.Vecs[i] = vector.NewVec(column.typ, mp)
@@ -551,7 +542,7 @@ func TestScanFindsDropBetweenCheckpoints(t *testing.T) {
 	table := writeScanCatalogRow(t, fs, mp, tid, 5)
 
 	// The drop at 15, in an object that was created at 8 and flushed at 25.
-	drop := writeScanCatalogDrop(t, fs, mp, table, catalog.MO_SNAPSHOTS, 15)
+	drop := writeScanCatalogDrop(t, fs, mp, table, catalog.MO_SNAPSHOTS, types.BuildTS(15, 0))
 
 	meta := logtail.NewSnapshotMeta()
 	noTables := func(context.Context, []uint16, func(*batch.Batch, int) error) error { return nil }
@@ -598,7 +589,7 @@ func TestScanFindsDropBetweenCheckpoints(t *testing.T) {
 		runner := &scanCheckpointRunner{entries: []*checkpoint.CheckpointEntry{middle}}
 		cleaner := NewCheckpointCleaner(ctx, "gc-span", fs, nil, runner).(*checkpointCleaner)
 		defer cleaner.Stop()
-		require.ErrorContains(t, cleaner.Replay(ctx), "incomplete GC catalog history")
+		require.ErrorContains(t, cleaner.Replay(ctx), "GC catalog history gap")
 		require.Nil(t, cleaner.GetScanWaterMark())
 		entry := checkpoint.NewCheckpointEntry("gc-span", start.Next(), end, checkpoint.ET_Incremental,
 			checkpoint.WithStateEntryOption(checkpoint.ST_Finished))
@@ -617,7 +608,7 @@ func TestScanFindsDropBetweenCheckpoints(t *testing.T) {
 	require.Equal(t, types.TS{}, dropAt())
 
 	// The object is listed again when it is flushed, but its rows are not new.
-	scan(writeScanCheckpointOf(t, fs, mp, 21, 30,
+	scan(writeScanCheckpointOf(t, fs, mp, 20, 30,
 		scanObject{stats: drop, kind: ckputil.ObjectType_Tombstone, create: 8, drop: 25, dropped: true}))
 	require.Equal(t, types.TS{}, dropAt())
 }
@@ -627,6 +618,12 @@ type snapshotReplayRunner struct {
 	global *checkpoint.CheckpointEntry
 }
 
+func (r *snapshotReplayRunner) GetAllIncrementalCheckpoints() []*checkpoint.CheckpointEntry {
+	return r.entries
+}
+func (r *snapshotReplayRunner) GetAllGlobalCheckpoints() []*checkpoint.CheckpointEntry {
+	return []*checkpoint.CheckpointEntry{r.global}
+}
 func (r *snapshotReplayRunner) MaxGlobalCheckpoint() *checkpoint.CheckpointEntry { return r.global }
 func (r *snapshotReplayRunner) GetCatalog() *taecatalog.Catalog                  { return nil }
 func (r *snapshotReplayRunner) ICKPRange(*types.TS, *types.TS, int) []*checkpoint.CheckpointEntry {
@@ -669,6 +666,72 @@ func writeScanAccountSnapshot(t *testing.T, fs fileservice.FileService, mp *mpoo
 	return writer.GetObjectStats()
 }
 
+func TestCatalogDropAtGlobalBoundary(t *testing.T) {
+	for _, mode := range []string{"same scan", "restart after global"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := fileservice.NewMemoryFS("gc-boundary", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			mp := engine.CheckpointAllocator
+			const tid = 1001
+			g := types.BuildTS(20, 1)
+			table := writeScanCatalogTable(t, fs, mp, 1, tid, "orders", 5)
+			drop := writeScanCatalogDrop(t, fs, mp, table, "orders", g)
+			global := writeScanEntry(t, fs, mp, checkpoint.ET_Global, types.TS{}, g, scanObject{stats: table, kind: ckputil.ObjectType_Data, create: 4})
+			incr := writeScanEntry(t, fs, mp, checkpoint.ET_Incremental, g, types.BuildTS(30, 0), scanObject{stats: drop, kind: ckputil.ObjectType_Tombstone, create: 20})
+			runner := &snapshotReplayRunner{global: global}
+			open := func() *checkpointCleaner {
+				t.Helper()
+				c := NewCheckpointCleaner(ctx, "gc-boundary", fs, nil, runner, WithMaxScanCheckpointCount(1)).(*checkpointCleaner)
+				t.Cleanup(func() {
+					if window := c.GetScannedWindow(); window != nil {
+						window.Close()
+					}
+					c.Stop()
+				})
+				require.NoError(t, c.Replay(ctx))
+				return c
+			}
+			buffer := MakeGCWindowBuffer(mpool.MB)
+			defer buffer.Close(mp)
+			scan := func(c *checkpointCleaner) error {
+				err, _ := c.tryScanLocked(ctx, buffer, nil)
+				return err
+			}
+			check := func(c *checkpointCleaner) {
+				t.Helper()
+				meta := c.mutation.snapshotMeta
+				at, ok := meta.GetTableDropAt(tid)
+				require.True(t, ok)
+				require.Equal(t, g, at)
+				// No live row remains. Only the recorded DROP can protect the table.
+				floor := types.BuildTS(10, 0)
+				pitr, err := logtail.NewSnapshotMeta().GetSnapshot(ctx, "", fs, mp, floor)
+				require.NoError(t, err)
+				noTables := func(context.Context, []uint16, func(*batch.Batch, int) error) error { return nil }
+				_, bound, err := meta.TableSnapshots(logtail.NewSnapshotInfo(), pitr, noTables).Get(ctx, catalog.MO_CATALOG_ID, tid)
+				require.NoError(t, err)
+				require.Equal(t, &floor, bound)
+			}
+			c := open()
+			if mode == "restart after global" {
+				runner.entries = nil
+				require.NoError(t, scan(c))
+				c = open()
+				require.Equal(t, g.Prev(), c.GetScanWaterMark().GetEnd())
+				require.ErrorContains(t, c.DoCheck(ctx), "needs incremental history")
+			}
+			runner.entries = []*checkpoint.CheckpointEntry{checkpoint.NewCheckpointEntry("", g.Next(), incr.GetEnd(), checkpoint.ET_Incremental)}
+			require.ErrorContains(t, scan(c), "GC catalog history gap")
+			runner.entries[0] = incr
+			require.NoError(t, scan(c))
+			check(c)
+			check(open())
+		})
+	}
+}
+
 // A newer global checkpoint can omit the tenant's snapshot catalog while
 // the incremental scan still rejects the next checkpoint as too young.
 // The last persisted snapshot metadata still references the catalog then.
@@ -693,7 +756,7 @@ func TestDroppedSnapshotCatalogReplay(t *testing.T) {
 			var retained []scanObject
 			for i, table := range []string{catalog.MO_SNAPSHOTS, catalog.MO_USER, "mo_role"} {
 				row := writeScanCatalogTable(t, fs, mp, 1, tid+uint64(i), table, 5)
-				drop := writeScanCatalogDrop(t, fs, mp, row, table, 30)
+				drop := writeScanCatalogDrop(t, fs, mp, row, table, types.BuildTS(30, 0))
 				retained = append(retained,
 					scanObject{stats: row, kind: ckputil.ObjectType_Data, create: 4},
 					scanObject{stats: drop, kind: ckputil.ObjectType_Tombstone, create: 29})
@@ -719,10 +782,7 @@ func TestDroppedSnapshotCatalogReplay(t *testing.T) {
 			defer c.Stop()
 			run := func(end int64, objects []scanObject, watermark *checkpoint.CheckpointEntry) {
 				t.Helper()
-				data := writeScanCheckpointOf(t, fs, mp, 0, end, objects...)
-				runner.global = checkpoint.NewCheckpointEntry("gc-replay", types.TS{}, data.GetEnd(),
-					checkpoint.ET_Global, checkpoint.WithStateEntryOption(checkpoint.ST_Finished))
-				runner.global.SetLocation(data.GetLocation(), data.GetLocation())
+				runner.global = writeScanEntry(t, fs, mp, checkpoint.ET_Global, types.TS{}, types.BuildTS(end, 0), objects...)
 				require.NoError(t, c.Process(ctx, func(e *checkpoint.CheckpointEntry) bool { return e == watermark }))
 				require.Equal(t, watermark.GetEnd(), c.GetScanWaterMark().GetEnd())
 				require.Same(t, runner.global, c.GetGCWaterMark())
@@ -746,7 +806,7 @@ func TestDroppedSnapshotCatalogReplay(t *testing.T) {
 			run(50, first, incr)
 			_, err = fs.StatFile(ctx, path)
 			require.NoError(t, err)
-			next := writeScanCheckpointOf(t, fs, mp, 41, 60)
+			next := writeScanCheckpointOf(t, fs, mp, 40, 60)
 			runner.entries = append(runner.entries, next)
 			run(70, retained, incr)
 			replay()
@@ -775,7 +835,7 @@ func TestDroppedSnapshotCatalogReplay(t *testing.T) {
 
 			// The old file can outlive several scans. An empty scan must not
 			// displace the last durable replacement with a nonexistent file.
-			third := writeScanCheckpointOf(t, fs, mp, 61, 80)
+			third := writeScanCheckpointOf(t, fs, mp, 60, 80)
 			runner.entries = append(runner.entries, third)
 			run(110, retained, third)
 			name := ioutil.EncodeSnapshotMetadataName(third.GetStart(), third.GetEnd())

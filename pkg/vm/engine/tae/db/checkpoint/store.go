@@ -533,7 +533,7 @@ func (s *runnerStore) GetAllCheckpointsForBackup(compact *CheckpointEntry) []*Ch
 	s.Unlock()
 	if g != nil {
 		if ts.IsEmpty() {
-			ts = g.GetEnd()
+			ts = g.GetInclusiveEnd()
 		}
 		ckps = append(ckps, g)
 	}
@@ -556,32 +556,7 @@ func (s *runnerStore) GetAllCheckpointsForBackup(compact *CheckpointEntry) []*Ch
 }
 
 func (s *runnerStore) GetAllCheckpoints() []*CheckpointEntry {
-	ckps := make([]*CheckpointEntry, 0)
-	var ts types.TS
-	s.Lock()
-	g := s.MaxFinishedGlobalCheckpointLocked()
-	tree := s.incrementals.Copy()
-	s.Unlock()
-	if g != nil {
-		ts = g.GetEnd()
-		ckps = append(ckps, g)
-	}
-	pivot := NewCheckpointEntry(s.sid, ts.Next(), ts.Next(), ET_Incremental)
-	iter := tree.Iter()
-	defer iter.Release()
-	if ok := iter.Seek(pivot); ok {
-		for {
-			e := iter.Item()
-			if !e.IsFinished() {
-				break
-			}
-			ckps = append(ckps, e)
-			if !iter.Next() {
-				break
-			}
-		}
-	}
-	return ckps
+	return s.GetAllCheckpointsForBackup(nil)
 }
 
 func (s *runnerStore) MaxFinishedGlobalCheckpointLocked() *CheckpointEntry {
@@ -697,12 +672,14 @@ func (s *runnerStore) ICKPRange(
 	return incrementals
 }
 
+// ICKPSeekLT returns finished increments starting at or after the scan
+// watermark, excluding any checkpoint already covered by that watermark.
 func (s *runnerStore) ICKPSeekLT(ts types.TS, cnt int) []*CheckpointEntry {
 	s.Lock()
 	tree := s.incrementals.Copy()
 	s.Unlock()
 	it := tree.Iter()
-	ok := it.Seek(NewCheckpointEntry(s.sid, ts, ts, ET_Incremental))
+	ok := it.Seek(NewCheckpointEntry(s.sid, ts, ts.Next(), ET_Incremental))
 	incrementals := make([]*CheckpointEntry, 0)
 	if ok {
 		for len(incrementals) < cnt {
