@@ -296,7 +296,7 @@ func TestSQLTaskInSqlMock(t *testing.T) {
 	require.Len(t, tasks, 1)
 	require.True(t, tasks[0].Enabled)
 
-	mock.ExpectExec(updateSQLTask+" AND task_id=1").
+	mock.ExpectExec(updateSQLTask+" AND task_id=1 AND enabled=1 AND trigger_count=0").
 		WithArgs(
 			sqlTask.TaskName,
 			sqlTask.AccountID,
@@ -319,7 +319,8 @@ func TestSQLTaskInSqlMock(t *testing.T) {
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	tasks[0].Timezone = "Asia/Shanghai"
-	affected, err = storage.UpdateSQLTask(context.Background(), tasks, WithTaskIDCond(EQ, 1))
+	affected, err = storage.UpdateSQLTask(context.Background(), tasks, WithTaskIDCond(EQ, 1),
+		WithSQLTaskEnabled(tasks[0].Enabled), WithSQLTaskTriggerCount(tasks[0].TriggerCount))
 	require.NoError(t, err)
 	require.Equal(t, 1, affected)
 

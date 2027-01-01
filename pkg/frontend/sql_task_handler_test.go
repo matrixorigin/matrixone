@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -25,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/constant"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -82,6 +84,7 @@ func TestHandleSQLTaskCreateAlterDrop(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, sqlTask.Enabled)
 	require.Greater(t, sqlTask.NextFireTime, int64(1))
+	stale := sqlTask
 
 	require.NoError(t, handleAlterSQLTask(context.Background(), ses, &tree.AlterSQLTask{
 		Name:     tree.Identifier("task_a"),
@@ -93,7 +96,13 @@ func TestHandleSQLTaskCreateAlterDrop(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "0 */5 * * * *", sqlTask.CronExpr)
 	require.Equal(t, "UTC", sqlTask.Timezone)
-	require.Equal(t, uint64(0), sqlTask.TriggerCount)
+	require.Equal(t, uint64(6), sqlTask.TriggerCount)
+
+	// A trigger that read the previous schedule must lose the reverse race too.
+	stale.TriggerCount++
+	n, err := store.TriggerSQLTask(t.Context(), stale, task.AsyncTask{Metadata: task.TaskMetadata{ID: "stale"}})
+	require.NoError(t, err)
+	require.Zero(t, n)
 
 	require.NoError(t, handleDropSQLTask(context.Background(), ses, &tree.DropSQLTask{
 		Name: tree.Identifier("task_a"),
@@ -620,4 +629,75 @@ func mustGetTestSQLTasksForFrontend(t *testing.T, store taskservice.TaskStorage,
 	tasks, err := store.QuerySQLTask(context.Background(), conds...)
 	require.NoError(t, err)
 	return tasks
+}
+
+type alterTestTaskService struct {
+	taskservice.TaskService
+	store taskservice.TaskStorage
+}
+
+func (s *alterTestTaskService) GetStorage() taskservice.TaskStorage { return s.store }
+
+type delayedAlterStorage struct {
+	taskservice.TaskStorage
+	calls int
+}
+
+func (s *delayedAlterStorage) UpdateSQLTask(ctx context.Context, rows []taskservice.SQLTask, conds ...taskservice.Condition) (int, error) {
+	s.calls++
+	if s.calls == 1 {
+		time.Sleep(2 * time.Second)
+	}
+	return s.TaskStorage.UpdateSQLTask(ctx, rows, conds...)
+}
+
+func TestSQLTaskFiresDuringAlter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stmt tree.AlterSQLTask
+	}{
+		{"resume", tree.AlterSQLTask{Action: tree.AlterTaskResume}},
+		{"schedule", tree.AlterSQLTask{Action: tree.AlterTaskSetSchedule, CronExpr: "0 0 */1 * * *", Timezone: "UTC"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses, service, store := newSQLTaskHandlerTestSession(t, gomock.NewController(t))
+			defer ses.Close()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				const name = "firing"
+				require.NoError(t, handleCreateSQLTask(ctx, ses, &tree.CreateSQLTask{
+					Name: name, CronExpr: "0 0 * * * *", Timezone: "UTC", SQLBody: "select 1;",
+				}))
+				row, err := getSQLTaskByName(ctx, store, name, ses.GetAccountId())
+				require.NoError(t, err)
+				due := time.UnixMilli(row.NextFireTime)
+				delay := &delayedAlterStorage{TaskStorage: store}
+				getPu(ses.GetService()).SetTaskService(&alterTestTaskService{TaskService: service, store: delay})
+				service.StartScheduleSQLTask()
+				defer service.StopScheduleSQLTask()
+
+				time.Sleep(time.Until(due.Add(-time.Second)))
+				tc.stmt.Name = name
+				require.NoError(t, handleAlterSQLTask(ctx, ses, &tc.stmt))
+				time.Sleep(time.Until(due.Add(20 * time.Second)))
+				synctest.Wait()
+				runs, err := store.QueryAsyncTask(ctx)
+				require.NoError(t, err)
+				require.Len(t, runs, 1)
+				row, err = getSQLTaskByName(ctx, store, name, ses.GetAccountId())
+				require.NoError(t, err)
+				require.Equal(t, due.Add(time.Hour).UnixMilli(), row.NextFireTime)
+				require.Equal(t, 2, delay.calls)
+				if tc.stmt.Action == tree.AlterTaskSetSchedule {
+					require.Equal(t, tc.stmt.CronExpr, row.CronExpr)
+				}
+
+				time.Sleep(time.Hour)
+				synctest.Wait()
+				runs, err = store.QueryAsyncTask(ctx)
+				require.NoError(t, err)
+				require.Len(t, runs, 2)
+			})
+		})
+	}
 }

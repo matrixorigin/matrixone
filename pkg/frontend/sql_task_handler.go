@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"time"
 
@@ -108,43 +109,63 @@ func handleAlterSQLTask(ctx context.Context, ses *Session, stmt *tree.AlterSQLTa
 		return err
 	}
 
-	now := time.Now()
-	switch stmt.Action {
-	case tree.AlterTaskSuspend:
-		sqlTask.Enabled = false
-	case tree.AlterTaskResume:
-		sqlTask.Enabled = true
-		nextFire, err := taskservice.NextSQLTaskFireTime(newSQLTaskCronParser(), sqlTask.CronExpr, sqlTask.Timezone, now)
+	for attempt := range 2 {
+		observed := sqlTask
+		switch stmt.Action {
+		case tree.AlterTaskSuspend:
+			sqlTask.Enabled = false
+		case tree.AlterTaskResume:
+			sqlTask.Enabled = true
+		case tree.AlterTaskSetSchedule:
+			// Fence a pending trigger of the old schedule without reusing async IDs.
+			if sqlTask.TriggerCount >= math.MaxInt64 {
+				return moerr.NewInvalidState(ctx, "sql task trigger sequence exhausted")
+			}
+			sqlTask.TriggerCount++
+			sqlTask.CronExpr = stmt.CronExpr
+			sqlTask.Timezone = normalizeSQLTaskTimezone(stmt.Timezone)
+		case tree.AlterTaskSetWhen:
+			sqlTask.GateCondition = stmt.GateCondition
+		case tree.AlterTaskSetRetry:
+			sqlTask.RetryLimit = int(stmt.RetryLimit)
+		case tree.AlterTaskSetTimeout:
+			sqlTask.TimeoutSeconds, err = taskservice.ParseSQLTaskTimeout(stmt.Timeout)
+			if err != nil {
+				return err
+			}
+		}
+		sqlTask.UpdatedAt = time.Now()
+		if stmt.Action == tree.AlterTaskResume || stmt.Action == tree.AlterTaskSetSchedule {
+			sqlTask.NextFireTime, err = taskservice.NextSQLTaskFireTime(newSQLTaskCronParser(), sqlTask.CronExpr, sqlTask.Timezone, sqlTask.UpdatedAt)
+			if err != nil {
+				return err
+			}
+		}
+		affected, err := store.UpdateSQLTask(ctx, []taskservice.SQLTask{sqlTask},
+			taskservice.WithTaskIDCond(taskservice.EQ, observed.TaskID),
+			taskservice.WithSQLTaskEnabled(observed.Enabled),
+			taskservice.WithSQLTaskTriggerCount(observed.TriggerCount))
 		if err != nil {
 			return err
 		}
-		sqlTask.NextFireTime = nextFire
-	case tree.AlterTaskSetSchedule:
-		timezone := normalizeSQLTaskTimezone(stmt.Timezone)
-		nextFire, err := taskservice.NextSQLTaskFireTime(newSQLTaskCronParser(), stmt.CronExpr, timezone, now)
+		if affected != 0 {
+			return syncSQLTaskMetadataCommitTimestamp(ctx, ses)
+		}
+		if attempt != 0 {
+			break
+		}
+		// A firing can advance the row during ALTER. Reapply once to the fresh row.
+		fresh, err := getSQLTaskByName(ctx, store, observed.TaskName, observed.AccountID)
 		if err != nil {
 			return err
 		}
-		sqlTask.CronExpr = stmt.CronExpr
-		sqlTask.Timezone = timezone
-		sqlTask.TriggerCount = 0
-		sqlTask.NextFireTime = nextFire
-	case tree.AlterTaskSetWhen:
-		sqlTask.GateCondition = stmt.GateCondition
-	case tree.AlterTaskSetRetry:
-		sqlTask.RetryLimit = int(stmt.RetryLimit)
-	case tree.AlterTaskSetTimeout:
-		timeoutSeconds, err := taskservice.ParseSQLTaskTimeout(stmt.Timeout)
-		if err != nil {
-			return err
+		if fresh.TaskID != observed.TaskID || fresh.TriggerCount <= observed.TriggerCount ||
+			fresh.Enabled != observed.Enabled || fresh.CronExpr != observed.CronExpr || fresh.Timezone != observed.Timezone {
+			break
 		}
-		sqlTask.TimeoutSeconds = timeoutSeconds
+		sqlTask = fresh
 	}
-	sqlTask.UpdatedAt = now
-	if _, err = store.UpdateSQLTask(ctx, []taskservice.SQLTask{sqlTask}, taskservice.WithTaskIDCond(taskservice.EQ, sqlTask.TaskID)); err != nil {
-		return err
-	}
-	return syncSQLTaskMetadataCommitTimestamp(ctx, ses)
+	return moerr.NewInvalidState(ctx, "sql task changed or was removed during alter; retry the operation")
 }
 
 func handleDropSQLTask(ctx context.Context, ses *Session, stmt *tree.DropSQLTask) error {

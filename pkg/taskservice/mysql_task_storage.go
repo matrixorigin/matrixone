@@ -1381,6 +1381,7 @@ func buildSQLTaskWhereClause(c *conditions) string {
 		CondCdcTaskName,
 		CondAccountID,
 		CondSQLTaskEnabled,
+		CondSQLTaskTriggerCount,
 	})
 }
 

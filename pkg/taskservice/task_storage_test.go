@@ -467,6 +467,27 @@ func TestQueryLatestSQLTaskRun(t *testing.T) {
 	}
 }
 
+func TestSQLTaskRejectsStaleDeadline(t *testing.T) {
+	for name, factory := range storages {
+		t.Run(name, func(t *testing.T) {
+			store := factory(t)
+			defer func() { require.NoError(t, store.Close()) }()
+			mustAddTestSQLTask(t, store, 1, newTestSQLTask("alter", 1))
+			old := mustGetTestSQLTask(t, store, 1)[0]
+			fired := old
+			fired.TriggerCount++
+			fired.NextFireTime += 100
+			n, err := store.TriggerSQLTask(t.Context(), fired, newTestAsyncTask("fired"))
+			require.NoError(t, err)
+			require.Equal(t, 2, n)
+			n, err = store.UpdateSQLTask(t.Context(), []SQLTask{old}, WithTaskIDCond(EQ, old.TaskID), WithSQLTaskTriggerCount(old.TriggerCount))
+			require.NoError(t, err)
+			require.Zero(t, n)
+			require.Equal(t, fired, mustGetTestSQLTask(t, store, 1)[0])
+		})
+	}
+}
+
 func TestTriggerSQLTask(t *testing.T) {
 	for name, factory := range storages {
 		t.Run(name, func(t *testing.T) {
