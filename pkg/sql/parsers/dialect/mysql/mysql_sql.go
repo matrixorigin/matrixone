@@ -18054,7 +18054,7 @@ yydefault:
 		var yyLOCAL tree.Statement
 //line mysql_sql.y:3344
 		{
-			name := yyDollar[2].cstrUnion()
+			name := tree.NewCStr(yylex.(*Lexer).GetDbOrTblName(yyDollar[2].cstrUnion().Origin()), 0)
 			secondaryRole := false
 			var secondaryRoleType tree.SecondaryRoleType = 0
 			var role *tree.Role
@@ -21570,7 +21570,7 @@ yydefault:
 		var yyLOCAL tree.Statement
 //line mysql_sql.y:5952
 		{
-			var name = tree.Identifier(yyDollar[4].cstrUnion().Compare())
+			var name = tree.Identifier(yylex.(*Lexer).GetDbOrTblName(yyDollar[4].cstrUnion().Origin()))
 			var ifExists = yyDollar[3].boolValUnion()
 			yyLOCAL = tree.NewDropDatabase(name, ifExists)
 		}
@@ -21580,7 +21580,7 @@ yydefault:
 		var yyLOCAL tree.Statement
 //line mysql_sql.y:5958
 		{
-			var name = tree.Identifier(yyDollar[4].cstrUnion().Compare())
+			var name = tree.Identifier(yylex.(*Lexer).GetDbOrTblName(yyDollar[4].cstrUnion().Origin()))
 			var ifExists = yyDollar[3].boolValUnion()
 			yyLOCAL = tree.NewDropDatabase(name, ifExists)
 		}
