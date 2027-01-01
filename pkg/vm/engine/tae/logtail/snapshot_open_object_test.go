@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -117,6 +118,11 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 // scan consumes a checkpoint. Like a real one, it has an object only if it was
 // created or dropped in the interval.
 func (m *moTablesTest) scan(start, end int64, objects ...moTablesObject) {
+	m.t.Helper()
+	require.NoError(m.t, m.update(start, end, objects...))
+}
+
+func (m *moTablesTest) update(start, end int64, objects ...moTablesObject) error {
 	ctx := m.t.Context()
 	bat := ckputil.NewObjectListBatch(m.mp)
 	defer bat.Clean(m.mp)
@@ -146,7 +152,7 @@ func (m *moTablesTest) scan(start, end int64, objects ...moTablesObject) {
 	require.NoError(m.t, err)
 	reader := NewCKPReader(CheckpointCurrentVersion, location, m.mp, m.fs)
 	require.NoError(m.t, reader.ReadMeta(ctx))
-	require.NoError(m.t, m.sm.updateTableInfo(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0)))
+	return m.sm.Update(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0), m.t.Name())
 }
 
 // protected tells if GC keeps the files of the table for a snapshot of its account.
@@ -227,6 +233,31 @@ func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
 		m.protected(30, 1003, 26)
 		require.Empty(t, m.sm.tableIDIndex)
 	}
+}
+
+func TestPendingDeleteRequiresTargetAtCommit(t *testing.T) {
+	ctx := t.Context()
+	m := newMoTablesTest(t)
+	data := m.object(ckputil.ObjectType_Data, 5, 0, moTablesRow{tid: 1001, ts: 5})
+	drops := m.object(ckputil.ObjectType_Tombstone, 8, 0, data.deleteOf(0, 1001, 17))
+	m.scan(1, 10, data, drops)
+
+	// Neither object appears in the next checkpoint. Once the delete is due,
+	// a missing target must fail the scan without consuming the pending row.
+	file := fileservice.IOVector{
+		FilePath: data.stats.ObjectName().String(),
+		Entries:  []fileservice.IOEntry{{Size: -1}},
+	}
+	require.NoError(t, m.fs.Read(ctx, &file))
+	defer file.Release()
+	require.NoError(t, m.fs.Delete(ctx, file.FilePath))
+	err := m.update(11, 17)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), err)
+	require.Equal(t, types.TS{}, m.dropAt(1001))
+
+	require.NoError(t, m.fs.Write(ctx, file))
+	m.scan(11, 17)
+	require.Equal(t, types.BuildTS(17, 0), m.dropAt(1001))
 }
 
 func TestSnapshotMetaRestoreReloadsPendingCatalogProjection(t *testing.T) {

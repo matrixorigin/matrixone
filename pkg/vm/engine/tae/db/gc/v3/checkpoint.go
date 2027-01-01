@@ -2402,19 +2402,7 @@ func (c *checkpointCleaner) tryScanLocked(
 		return
 	}
 
-	var window *GCWindow
-	var tmpNewFiles []string
-	window, tmpNewFiles, err = c.scanCheckpointsLocked(ctx, candidates, memoryBuffer)
-	if errors.Is(err, logtail.ErrNotFlushed) {
-		// Only the last checkpoint can have rows that are not flushed. It is left
-		// to the next run. If it is another one, the second scan fails too.
-		last := len(candidates) - 1
-		logutil.Info("GC-SCAN-LATER", zap.String("checkpoint", candidates[last].String()))
-		if candidates = candidates[:last]; last == 0 {
-			return nil, tryGC
-		}
-		window, tmpNewFiles, err = c.scanCheckpointsLocked(ctx, candidates, memoryBuffer)
-	}
+	window, files, err := c.scanCheckpointsLocked(ctx, candidates, memoryBuffer)
 	if err != nil {
 		logutil.Error(
 			"GC-SCAN-WINDOW-ERROR",
@@ -2430,7 +2418,6 @@ func (c *checkpointCleaner) tryScanLocked(
 		logutil.Warn("GC-UNPUBLISHED-PUBLISH-DEFERRED", zap.Error(publishErr))
 	}
 	c.updateScanWaterMark(candidates[len(candidates)-1])
-	files := tmpNewFiles
 	for _, stats := range c.GetScannedWindowLocked().files {
 		files = append(files, stats.ObjectName().String())
 	}
