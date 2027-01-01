@@ -167,10 +167,11 @@ func newTxnTable(
 
 	ps := process.GetPartitionService()
 	if ps.Enabled() && item.IsIndexTable() {
-		_, _, r, err := eng.GetRelationById(
+		_, _, r, err := eng.getRelationByID(
 			ctx,
 			db.op,
 			item.ExtraInfo.ParentTableID,
+			true,
 		)
 		if err != nil && !strings.Contains(err.Error(), "can not find table by id") {
 			return nil, err
