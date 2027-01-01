@@ -111,6 +111,13 @@ func IntegerArgumentKeepsOperandBinding(name string, position int) bool {
 	return ok && parameter.keepsOperandBinding
 }
 
+// IntegerArgumentUsesDisplayLabels reports whether an overloaded consumer
+// accepts ENUM and SET as text, reserving numeric conversion for numbers.
+func IntegerArgumentUsesDisplayLabels(name string, position int) bool {
+	parameter, ok := integerParameterForPosition(name, position)
+	return ok && parameter.mode == numericOnlyIntegerParameter
+}
+
 func IntegerArgumentSourceDependent(name string, position int) bool {
 	parameter, ok := integerParameterForPosition(name, position)
 	return ok && (parameter.mode != fixedIntegerParameter || parameter.temporal || parameter.uuid)
