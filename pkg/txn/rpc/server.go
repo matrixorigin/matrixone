@@ -83,6 +83,13 @@ func WithServerQueueWorkers(value int) ServerOption {
 	}
 }
 
+// WithServerSecurity sets which connections must use mutual TLS.
+func WithServerSecurity(security *morpc.Security) ServerOption {
+	return func(s *server) {
+		s.options.security = security
+	}
+}
+
 func WithTxnSender(sender TxnSender) ServerOption {
 	return func(s *server) {
 		s.handleState.forward.sender = sender
@@ -124,6 +131,7 @@ type server struct {
 		enableCompress       bool
 		maxChannelBufferSize int
 		workers              int
+		security             *morpc.Security
 	}
 
 	handleState struct {
@@ -207,6 +215,7 @@ func NewTxnServer(
 		morpc.NewMessageCodec(rt.ServiceUUID(), s.acquireRequest, codecOpts...),
 		morpc.WithServerLogger(s.rt.Logger().RawLogger()),
 		morpc.WithServerDisableAutoCancelContext(),
+		morpc.WithServerSecurity(s.options.security),
 		morpc.WithServerGoettyOptions(goetty.WithSessionReleaseMsgFunc(func(v interface{}) {
 			m := v.(morpc.RPCMessage)
 			if !m.InternalMessage() {

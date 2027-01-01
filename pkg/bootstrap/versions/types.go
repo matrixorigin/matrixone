@@ -96,6 +96,13 @@ type Version struct {
 	// RequiredProtocolVersion is the writer protocol that must be active on all
 	// services before tenant IDs are snapshotted for this version's upgrades.
 	RequiredProtocolVersion int64
+	// TenantUpgradeOnline allows SQL while the accounts are upgraded to this
+	// version, if it is the last one of the route. Then an account is upgraded
+	// at its first use, or before in the background. The upgrade of an account
+	// must be idempotent, and no statement may need the new objects of an
+	// account that is not its own: a statement of the system account can read
+	// the catalog of an account that is not upgraded yet.
+	TenantUpgradeOnline bool
 }
 
 type VersionUpgrade struct {

@@ -82,6 +82,8 @@ func TestAlterCopyPairedIndexDropBoundaries(t *testing.T) {
 		{"renamed source reverse", "id int primary key,v int,z int,key ix(v),key keep_idx(z)", "rename column v to x,drop column x,drop index ix", true, "keep_idx"},
 		{"replacement index name", "id int primary key,v int,z int,key ix(v)", "drop column v,drop index ix,add index ix(z)", true, "ix"},
 		{"replacement index name reverse", "id int primary key,v int,z int,key ix(v)", "drop index ix,drop column v,add index ix(z)", true, "ix"},
+		{"cancel inline replacement", "i int primary key,v int,z int,unique key ix(v),unique key peer(z)", "rename key ix to tmp,drop key tmp,add column tmp int unique,rename key tmp to fresh,drop column v,drop constraint fresh", true, "peer"},
+		{"renamed peer is not a replacement", "i int primary key,v int,z int,unique key ix(v),unique key peer(z)", "drop key ix,drop column v,rename key peer to ix,drop constraint ix", false, ""},
 		{"functional peer remains", "id int primary key,v int,z int,key ix((v+1)),key peer((v+2))", "drop index ix,drop column v", false, ""},
 		{"functional peer remains reverse", "id int primary key,v int,z int,key ix((v+1)),key peer((v+2))", "drop column v,drop index ix", false, ""},
 		{"standalone functional dependency", "id int primary key,v int,z int,key ix((v+1))", "drop column v", false, ""},
