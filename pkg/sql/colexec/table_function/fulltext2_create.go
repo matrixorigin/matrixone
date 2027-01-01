@@ -140,7 +140,7 @@ func (u *fulltext2CreateState) start(tf *TableFunction, proc *process.Process, n
 		if !cfgVec.IsConst() {
 			return moerr.NewInternalError(proc.Ctx, "fulltext2_create: config must be a string constant")
 		}
-		cfgstr := cfgVec.UnsafeGetStringAt(0)
+		cfgstr := constStringArg(cfgVec)
 		if len(cfgstr) == 0 {
 			return moerr.NewInternalError(proc.Ctx, "fulltext2_create: config is empty")
 		}
