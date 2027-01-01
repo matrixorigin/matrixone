@@ -255,25 +255,31 @@ func (builder *QueryBuilder) buildFulltext2SearchScan(
 // coldef takes the base column's real type (looked up from scanNode.TableDef.Cols by name).
 func (builder *QueryBuilder) ft2CoveredColDefs(scanNode *plan.Node, includeCols []string) ([]*plan.ColDef, error) {
 	colDefs := ft2SearchBaseColDefs()
-	for _, name := range includeCols {
+	for slot, name := range includeCols {
 		colTyp, ok := baseColTypeByName(scanNode, name)
 		if !ok {
 			return nil, moerr.NewInternalErrorf(builder.GetContext(),
 				"fulltext2 covered path: INCLUDE column %q not found on base table %q", name, scanNode.TableDef.Name)
 		}
-		colDefs = append(colDefs, &plan.ColDef{Name: name, Typ: colTyp})
+		// Bind covered INCLUDE output vectors by unambiguous slot identity rather
+		// than raw column name, so user columns named __mo_ft_score / __mo_ft_doc_id
+		// (or Unicode-fold lookalikes) cannot collide with built-in outputs after
+		// column pruning compacts TableDef.Cols.
+		colDefs = append(colDefs, &plan.ColDef{Name: ft2plan.IncludeOutputAttr(slot), Typ: colTyp})
 	}
 	return colDefs, nil
 }
 
 // baseColTypeByName returns the plan type of the named column on scanNode's base table
-// (case-insensitive), and whether it was found.
+// (case-insensitive via strings.ToLower, avoiding strings.EqualFold U+017F folding),
+// and whether it was found.
 func baseColTypeByName(scanNode *plan.Node, name string) (plan.Type, bool) {
 	if scanNode == nil || scanNode.TableDef == nil {
 		return plan.Type{}, false
 	}
+	lowerName := strings.ToLower(name)
 	for _, c := range scanNode.TableDef.Cols {
-		if strings.EqualFold(c.Name, name) {
+		if strings.ToLower(c.Name) == lowerName {
 			return c.Typ, true
 		}
 	}

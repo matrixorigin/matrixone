@@ -656,3 +656,20 @@ func TestProcessResidentMemory(t *testing.T) {
 	require.True(t, ok)
 	require.NotZero(t, resident)
 }
+
+func TestSaturatingAvailableMemory(t *testing.T) {
+	require.Equal(t, uint64(0), saturatingAvailableMemory(8<<30, -1))
+	require.Equal(t, uint64(0), saturatingAvailableMemory(8<<30, 8<<30))
+	require.Equal(t, uint64(0), saturatingAvailableMemory(8<<30, (8<<30)+1))
+	require.Equal(t, uint64(0), saturatingAvailableMemory(0, 1024))
+	require.Equal(t, uint64(3<<30), saturatingAvailableMemory(8<<30, 5<<30))
+}
+
+func TestNormalizeMemoryCapacityPageBoundaries(t *testing.T) {
+	for _, pageSize := range []uint64{4096, 16384, 65536} {
+		sentinel := uint64(1<<63-1) &^ (pageSize - 1)
+		require.Zero(t, normalizeMemoryCapacity(sentinel, pageSize), "pageSize=%d", pageSize)
+		require.Zero(t, normalizeMemoryCapacity(uint64(1<<63-1), pageSize), "pageSize=%d", pageSize)
+		require.Equal(t, uint64(8<<30), normalizeMemoryCapacity(8<<30, pageSize), "pageSize=%d", pageSize)
+	}
+}
