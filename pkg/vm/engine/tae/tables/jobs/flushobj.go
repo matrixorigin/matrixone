@@ -226,7 +226,7 @@ func writeFlushBatch(writer *ioutil.BlockWriter, src *batch.Batch, schema *catal
 		if !v.IsNullOnlyAny() || v.Length() == 0 || i >= len(seqnums) {
 			continue
 		}
-		idx, ok := schema.SeqnumMap[seqnums[i]]
+		idx, ok := schema.GetColIdxBySeqnum(seqnums[i])
 		if !ok {
 			continue
 		}

@@ -166,7 +166,7 @@ type Schema struct {
 
 	// do not write down, reconstruct them when reading
 	NameMap    map[string]int // name(letter case: origin) -> logical idx
-	SeqnumMap  map[uint16]int // seqnum -> logical idx
+	seqnumMap  map[int]int    // nil when ordinary sequence numbers match column positions
 	SortKey    *SortKey
 	PhyAddrKey *ColDef
 
@@ -176,11 +176,10 @@ type Schema struct {
 
 func NewEmptySchema(name string) *Schema {
 	schema := &Schema{
-		Name:      name,
-		ColDefs:   make([]*ColDef, 0),
-		NameMap:   make(map[string]int),
-		SeqnumMap: make(map[uint16]int),
-		Extra:     &apipb.SchemaExtra{},
+		Name:    name,
+		ColDefs: make([]*ColDef, 0),
+		NameMap: make(map[string]int),
+		Extra:   &apipb.SchemaExtra{},
 	}
 	schema.Extra.BlockMaxRows = objectio.BlockMaxRows
 	schema.Extra.ObjectMaxBlocks = uint32(options.DefaultBlocksPerObject)
@@ -284,7 +283,6 @@ func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 
 		newcol := colDefFromPlan(add.Column, logicalIdx, uint16(s.Extra.NextColSeqnum))
 		s.NameMap[newcol.Name] = logicalIdx
-		s.SeqnumMap[newcol.SeqNum] = logicalIdx
 
 		// pending list has at least a rowid column
 		fixed, pending := s.ColDefs[:logicalIdx], s.ColDefs[logicalIdx:]
@@ -311,7 +309,6 @@ func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 		}
 		logutil.Infof("[Alter] drop column %s %d %d", coldef.Name, coldef.Idx, coldef.SeqNum)
 		delete(s.NameMap, coldef.Name)
-		delete(s.SeqnumMap, coldef.SeqNum)
 		fixed, pending := s.ColDefs[:coldef.Idx], s.ColDefs[coldef.Idx+1:]
 		s.ColDefs = fixed
 		for _, col := range pending {
@@ -979,6 +976,8 @@ func (s *Schema) Finalize(withoutPhyAddr bool) (err error) {
 	sortColIdx := make([]int, 0)
 	// check duplicate column names
 	names := make(map[string]bool)
+	dense := true
+	s.PhyAddrKey = nil
 	for idx, def := range s.ColDefs {
 		if idx == objectio.SEQNUM_COMMITTS {
 			panic(fmt.Sprintf("bad column idx %d, table %v", idx, s.Name))
@@ -1006,13 +1005,30 @@ func (s *Schema) Finalize(withoutPhyAddr bool) (err error) {
 			sortColIdx = append(sortColIdx, idx)
 		}
 		if def.IsPhyAddr() {
-			// reading rowid is special, give it uint16Max, do not affect reading normal columns
+			if s.PhyAddrKey != nil {
+				return moerr.NewInvalidInputNoCtx("schema: multiple physical row IDs")
+			}
 			def.SeqNum = objectio.SEQNUM_ROWID
-			s.SeqnumMap[def.SeqNum] = idx
 			s.PhyAddrKey = def
-		} else {
-			s.SeqnumMap[def.SeqNum] = idx
+		} else if int(def.SeqNum) != idx {
+			dense = false
 		}
+	}
+
+	// Ordinal columns are unique by construction. Rebuild from the complete
+	// layout after ALTER, including columns preceding the first mismatch.
+	s.seqnumMap = nil
+	if !dense {
+		// Native integer keys use Go's fast map lookup without widening int-valued slots.
+		index := make(map[int]int, len(s.ColDefs))
+		for idx, def := range s.ColDefs {
+			seq := int(def.SeqNum)
+			if _, exists := index[seq]; exists {
+				return moerr.NewInvalidInputNoCtxf("schema %q: duplicate column sequence number %d", s.Name, def.SeqNum)
+			}
+			index[seq] = idx
+		}
+		s.seqnumMap = index
 	}
 
 	// init column sequence.
@@ -1038,6 +1054,22 @@ func (s *Schema) Finalize(withoutPhyAddr bool) (err error) {
 	}
 	s.isSecondaryIndexTable = strings.Contains(s.Name, "__mo_index_secondary_")
 	return
+}
+
+// GetColIdxBySeqnum resolves a stable sequence number in this schema version.
+func (s *Schema) GetColIdxBySeqnum(seq uint16) (int, bool) {
+	i := int(seq)
+	if s.seqnumMap != nil {
+		idx, ok := s.seqnumMap[i]
+		return idx, ok
+	}
+	if i < len(s.ColDefs) && s.ColDefs[i].SeqNum == seq {
+		return i, true
+	}
+	if seq == objectio.SEQNUM_ROWID && s.PhyAddrKey != nil {
+		return s.PhyAddrKey.Idx, true
+	}
+	return 0, false
 }
 
 // GetColIdx returns column index for the given column name

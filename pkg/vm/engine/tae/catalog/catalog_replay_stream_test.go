@@ -169,18 +169,24 @@ func TestReplaySystemTablesOwnsRowsAcrossBlocks(t *testing.T) {
 		require.Equal(t, "id", schema.ColDefs[0].Name)
 		require.Equal(t, "label", schema.ColDefs[1].Name)
 		require.Equal(t, PhyAddrColumnName, schema.PhyAddrKey.Name)
+		requireSeqnum(t, schema, objectio.SEQNUM_ROWID, 2)
+		requireSeqnum(t, schema, 2, -1)
 		require.Equal(t, integer, schema.ColDefs[0].Type)
 		require.Equal(t, textType, schema.ColDefs[1].Type)
 		if tc.name == "alpha" {
 			require.Equal(t, uint32(128), schema.Extra.BlockMaxRows)
 			require.Equal(t, uint32(8), schema.Extra.ObjectMaxBlocks)
 			require.Equal(t, uint16(3), schema.ColDefs[1].SeqNum)
+			requireSeqnum(t, schema, 3, 1)
+			requireSeqnum(t, schema, 1, -1)
 			require.Equal(t, uint32(4), schema.Extra.NextColSeqnum)
 			var got plan.GeneratedCol
 			require.NoError(t, types.Decode(schema.ColDefs[1].GeneratedCol, &got))
 			require.Equal(t, "id + 1", got.OriginString)
 			require.True(t, got.IsStored)
 		} else {
+			requireSeqnum(t, schema, 1, 1)
+			require.Nil(t, schema.seqnumMap)
 			require.Equal(t, uint32(objectio.BlockMaxRows), schema.Extra.BlockMaxRows)
 			require.Equal(t, uint32(options.DefaultBlocksPerObject), schema.Extra.ObjectMaxBlocks)
 		}

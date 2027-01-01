@@ -34,21 +34,29 @@ func TestFlushLegacyNullColumn(t *testing.T) {
 	require.NoError(t, err)
 	defer fs.Close(t.Context())
 	for _, tc := range []struct {
-		name    string
-		col     catalog.ColDef
-		nonNull bool
+		name     string
+		col      catalog.ColDef
+		nonNull  bool
+		writeSeq uint16
+		wantOK   bool
 	}{
-		{"legacy", catalog.ColDef{Type: types.T_any.ToType()}, false},
-		{"key", catalog.ColDef{Type: types.T_any.ToType(), Primary: true}, false},
-		{"typed", catalog.ColDef{Type: types.T_text.ToType()}, false},
-		{"nonNull", catalog.ColDef{Type: types.T_any.ToType()}, true},
+		{name: "legacy", col: catalog.ColDef{Type: types.T_any.ToType(), SeqNum: 3}, writeSeq: 3, wantOK: true},
+		{name: "ordinal", col: catalog.ColDef{Type: types.T_any.ToType()}, wantOK: true},
+		{name: "dropped", col: catalog.ColDef{Type: types.T_any.ToType(), SeqNum: 3}, writeSeq: 0},
+		{name: "key", col: catalog.ColDef{Type: types.T_any.ToType(), Primary: true, SeqNum: 3}, writeSeq: 3},
+		{name: "typed", col: catalog.ColDef{Type: types.T_text.ToType(), SeqNum: 3}, writeSeq: 3},
+		{name: "nonNull", col: catalog.ColDef{Type: types.T_any.ToType(), SeqNum: 3}, writeSeq: 3, nonNull: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			schema := &catalog.Schema{ColDefs: []*catalog.ColDef{&tc.col}, SeqnumMap: map[uint16]int{3: 0}}
+			schema := catalog.NewEmptySchema("legacy")
+			schema.Extra.NextColSeqnum = uint32(tc.col.SeqNum) + 1
+			require.NoError(t, schema.AppendColDef(&tc.col))
+			require.NoError(t, schema.Finalize(false))
+			seqnums := []uint16{tc.writeSeq}
 			id := objectio.NewObjectid()
 			arena := objectio.NewArena(1024)
 			defer arena.FreeBuffers()
-			writer, err := ioutil.NewBlockWriterWithArena(fs, objectio.BuildObjectNameWithObjectID(&id), 0, []uint16{3}, false, arena)
+			writer, err := ioutil.NewBlockWriterWithArena(fs, objectio.BuildObjectNameWithObjectID(&id), 0, seqnums, false, arena)
 			require.NoError(t, err)
 			bat := batch.NewWithSize(1)
 			defer bat.Clean(common.DefaultAllocator)
@@ -63,8 +71,8 @@ func TestFlushLegacyNullColumn(t *testing.T) {
 			}
 			bat.Vecs[0] = src
 			bat.SetRowCount(2)
-			err = writeFlushBatch(writer, bat, schema, []uint16{3})
-			if tc.name == "legacy" {
+			err = writeFlushBatch(writer, bat, schema, seqnums)
+			if tc.wantOK {
 				require.NoError(t, err)
 				_, _, err = writer.Sync(t.Context())
 				require.NoError(t, err)
