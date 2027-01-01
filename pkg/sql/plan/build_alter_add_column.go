@@ -564,7 +564,7 @@ func handleDropColumnWithIndex(ctx context.Context, colName string, tbInfo *Tabl
 		}
 		for ordinal, part := range indexInfo.Parts {
 			if col := functionalOwners[part]; col != nil {
-				name := functionalColumnName(indexInfo.IndexName, ordinal)
+				name := functionalPartName(part[:functionalBaseLen], ordinal)
 				if name != part {
 					if pos, ok := tbInfo.Name2ColIndex[part]; ok {
 						delete(tbInfo.Name2ColIndex, part)
