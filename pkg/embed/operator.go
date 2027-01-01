@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
@@ -524,7 +525,13 @@ func (op *operator) setupGossip() error {
 	if err != nil {
 		return err
 	}
+	// These clients only connect to other CNs.
+	security, err := morpc.NewCNSecurity(op.cfg.CN.Security, func(string) bool { return false })
+	if err != nil {
+		return err
+	}
 	for i := range op.cfg.FileServices {
+		security.Apply(&op.cfg.FileServices[i].Cache.RPC)
 		op.cfg.FileServices[i].Cache.KeyRouterFactory = gossipNode.DistKeyCacheGetter()
 		op.cfg.FileServices[i].Cache.QueryClient, err = client.NewQueryClient(
 			op.cfg.CN.UUID,

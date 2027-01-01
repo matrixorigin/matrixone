@@ -61,6 +61,14 @@ func NewDivByZeroNoCtx() *Error {
 	return newError(Context(), ErrDivByZero)
 }
 
+func NewRegexpIndexOutOfBoundsNoCtx() *Error {
+	return newError(Context(), ErrRegexpIndexOutOfBounds)
+}
+
+func NewWrongParametersToNativeFctNoCtx(function string) *Error {
+	return newError(Context(), ErrWrongParametersToNativeFct, function)
+}
+
 func NewRegexpIllegalArgumentNoCtx() *Error {
 	return newError(Context(), ErrRegexpIllegalArgument)
 }

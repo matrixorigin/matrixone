@@ -439,13 +439,17 @@ func execBackup(
 	// Pin the metadata and copy the exact predecessor's history before the
 	// potentially long data copy. These root-level index objects are not part
 	// of LoadCheckpointEntriesFromKey or the ckp directory itself.
-	checkpointMetaFiles, minTs, err := copyFiles.copyCheckpointDir(ctx, sid, srcFs, dstFs, "ckp", start, files)
+	checkpointMetaFiles, _, err := copyFiles.copyCheckpointDir(ctx, sid, srcFs, dstFs, "ckp", start, files)
 	if err != nil {
 		return err
 	}
 	previousTableIDLocation, historyFiles, err := copyFiles.copyBackupTableIDHistory(
 		ctx, sid, srcFs, dstFs, start, checkpointMetaFiles,
 	)
+	if err != nil {
+		return err
+	}
+	checkpoints, err := readBackupCheckpoints(ctx, sid, dstFs, checkpointMetaFiles)
 	if err != nil {
 		return err
 	}
@@ -457,6 +461,13 @@ func execBackup(
 		if err := pitr.AddFiles(ctx, sid, srcFs, files); err != nil {
 			return err
 		}
+	}
+	gcFiles, catalog, err := copyFiles.copyGCDir(ctx, srcFs, dstFs, "gc", start, checkpoints.rootThrough)
+	if err != nil {
+		return err
+	}
+	if err = checkpoints.addReplayFiles(ctx, srcFs, dstFs, catalog, gcFiles, logtail.BackupFiles(files)); err != nil {
+		return err
 	}
 	dstHave, err := loadLocalResumeObjects(ctx, dstFs, files, globalIndex)
 	if err != nil {
@@ -481,13 +492,8 @@ func execBackup(
 		return err
 	}
 	taeFileList = append(taeFileList, artifactFiles...)
-	// copy gc meta
-	sizeList, err := copyFiles.copyGCDir(ctx, srcFs, dstFs, "gc", start, minTs)
-	if err != nil {
-		return err
-	}
 	copyDuration += time.Since(startTime)
-	taeFileList = append(taeFileList, sizeList...)
+	taeFileList = append(taeFileList, gcFiles...)
 	startTime = time.Now()
 	if trimString != "" {
 		cnLocation, err := objectio.StringToLocation(cnLoc)
@@ -892,7 +898,8 @@ func CopyGCDir(
 	dir string,
 	backup, min types.TS,
 ) ([]*taeFile, error) {
-	return (backupFileCopier{}).copyGCDir(ctx, srcFs, dstFs, dir, backup, min)
+	files, _, err := (backupFileCopier{}).copyGCDir(ctx, srcFs, dstFs, dir, backup, min)
+	return files, err
 }
 
 func (c backupFileCopier) copyGCDir(
@@ -900,63 +907,39 @@ func (c backupFileCopier) copyGCDir(
 	srcFs, dstFs fileservice.FileService,
 	dir string,
 	backup, min types.TS,
-) ([]*taeFile, error) {
+) ([]*taeFile, gc.CatalogFiles, error) {
 	var checksum []byte
+	var catalog gc.CatalogFiles
 
 	metaFiles, files, err := listBackupMetaFiles(ctx, srcFs, dir, backup)
 	if err != nil {
-		return nil, err
+		return nil, gc.CatalogFiles{}, err
 	}
 	taeFiles := make([]*taeFile, 0, len(files))
-	copyFiles := make([]ioutil.TSRangeFile, 0)
+	var copyFiles []ioutil.TSRangeFile
+	var scanned gc.WindowRange
+	var hasWindow bool
 	for _, metaFile := range metaFiles {
-		if metaFile.IsAcctExt() || metaFile.IsSnapshotExt() {
-			file, err := c.copyMetaFile(ctx, srcFs, dstFs, dir, backup, files[metaFile.GetIdx()])
-			if err != nil {
-				return nil, err
-			}
-			taeFiles = append(taeFiles, file)
-			continue
-		}
 		if !metaFile.IsCKPFile() && !metaFile.IsFullGCExt() {
 			continue
 		}
+		hasWindow = true
 		window := gc.NewGCWindow(engine.DebugAllocator, srcFs)
-		err = window.ReadTable(ctx, metaFile.GetGCFullName(), srcFs)
+		if err := window.ReadTable(ctx, metaFile.GetGCFullName(), srcFs); err != nil {
+			return nil, gc.CatalogFiles{}, err
+		}
+		windowRange := window.Range()
+		filesList, needCopy, err := c.copyGCWindowObjects(ctx, srcFs, dstFs, window.GetObjectStats(), backup)
+		window.Close()
 		if err != nil {
-			return nil, err
+			return nil, gc.CatalogFiles{}, err
 		}
-		defer window.Close()
-		objects := window.GetObjectStats()
-		filesList := make([]*taeFile, 0)
-		needCopy := true
-		for _, object := range objects {
-			objectName := object.ObjectName().String()
-			checksum, err = c.copyFileWithRetry(ctx, srcFs, dstFs, objectName, "")
-			if err != nil {
-				if !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-					return nil, err
-				}
-				logutil.Warnf("[Backup] copy file %v failed", objectName)
-				needCopy = false
-				break
-			}
-			entry, err := dstFs.StatFile(ctx, objectName)
-			if err != nil {
-				return nil, err
-			}
-			filesList = append(filesList, &taeFile{
-				path:     objectName,
-				size:     entry.Size,
-				checksum: checksum,
-				needCopy: true,
-				ts:       backup,
-			})
+		if !needCopy {
+			continue
 		}
-		if needCopy {
-			copyFiles = append(copyFiles, metaFile)
-			taeFiles = append(taeFiles, filesList...)
-		}
+		scanned.Merge(windowRange)
+		copyFiles = append(copyFiles, metaFile)
+		taeFiles = append(taeFiles, filesList...)
 	}
 
 	for i, metaFile := range copyFiles {
@@ -972,7 +955,7 @@ func (c backupFileCopier) copyGCDir(
 		}
 		checksum, err = c.copyFileWithRetry(ctx, srcFs, dstFs, metaFile.GetName(), dir, name)
 		if err != nil {
-			return nil, err
+			return nil, gc.CatalogFiles{}, err
 		}
 		taeFiles = append(taeFiles, &taeFile{
 			path:     dir + string(os.PathSeparator) + name,
@@ -982,7 +965,55 @@ func (c backupFileCopier) copyGCDir(
 			ts:       backup,
 		})
 	}
-	return taeFiles, nil
+	// A catalog can precede the first window, but never use a skipped
+	// window or the widened name of a copied window as proof of progress.
+	if hasWindow && len(copyFiles) == 0 {
+		return taeFiles, catalog, nil
+	}
+	catalog, err = scanned.LatestCatalogPair(ctx, metaFiles)
+	if err != nil {
+		return nil, gc.CatalogFiles{}, err
+	}
+	if catalog.Snapshot.GetName() != "" {
+		for _, file := range []ioutil.TSRangeFile{catalog.Snapshot, catalog.Account} {
+			copied, err := c.copyMetaFile(ctx, srcFs, dstFs, dir, backup, files[file.GetIdx()])
+			if err != nil {
+				return nil, gc.CatalogFiles{}, err
+			}
+			taeFiles = append(taeFiles, copied)
+		}
+	}
+	return taeFiles, catalog, nil
+}
+
+func (c backupFileCopier) copyGCWindowObjects(
+	ctx context.Context, srcFs, dstFs fileservice.FileService,
+	objects []objectio.ObjectStats, backup types.TS,
+) ([]*taeFile, bool, error) {
+	files := make([]*taeFile, 0, len(objects))
+	for _, object := range objects {
+		name := object.ObjectName().String()
+		checksum, err := c.copyFileWithRetry(ctx, srcFs, dstFs, name, "")
+		if err != nil {
+			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+				logutil.Warnf("[Backup] copy file %v failed", name)
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		entry, err := dstFs.StatFile(ctx, name)
+		if err != nil {
+			return nil, false, err
+		}
+		files = append(files, &taeFile{
+			path:     name,
+			size:     entry.Size,
+			checksum: checksum,
+			needCopy: true,
+			ts:       backup,
+		})
+	}
+	return files, true, nil
 }
 
 func CopyCheckpointDir(

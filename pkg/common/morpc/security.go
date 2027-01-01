@@ -18,10 +18,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/fagongzi/goetty/v2"
@@ -49,7 +52,8 @@ const (
 // files when it is made.
 type SecurityConfig struct {
 	// TrustedNetworks are the addresses and CIDR ranges that connect without TLS.
-	// Only for the TN and the log service.
+	// A CN or proxy also uses it as a client: a CN at such an address may have no
+	// TLS.
 	TrustedNetworks []string `toml:"trusted-networks"`
 	// CAFile has the certificates of the CAs that issue the certificates of the
 	// other nodes.
@@ -73,19 +77,26 @@ func (c *SecurityConfig) Load() error {
 	return nil
 }
 
-// Security decides which connections to the TN and the log service, which runs
-// HAKeeper, use mutual TLS. It also covers the connections from the TN to CNs. See
-// docs/design/tn_connection_security.md. A nil Security keeps plain connections.
+// Security decides which connections between the nodes of a cluster use mutual
+// TLS. See docs/design/tn_connection_security.md. A nil Security keeps plain
+// connections.
 type Security struct {
 	trusted []netip.Prefix
 	certs   *certificates // nil without certificate files
-	// refusePlain refuses plain connections that are not from a trusted address.
-	refusePlain bool
 	// clients are the names to accept in the certificate of a client.
 	clients []string
 	// peer returns the name to expect in the certificate of the server at the
 	// address, or "" for a plain connection.
 	peer func(address string) string
+	// plainFallback tells whether a server at the address may have no TLS although
+	// peer returns a name. It is nil if there is no such server.
+	plainFallback func(address string) bool
+	// tlsToServices makes the clients of the TN and the log service use TLS exactly
+	// if there are certificate files, whatever the address is.
+	tlsToServices bool
+	// group is the compute group that the certificate of the other side must have.
+	// It is nil if every group is accepted.
+	group *CertGroup
 }
 
 // NewTNSecurity returns the Security of a TN, or nil if nothing is configured.
@@ -107,7 +118,7 @@ func newServerSecurity(cfg SecurityConfig, clients ...string) (*Security, error)
 	if certs == nil && len(cfg.TrustedNetworks) == 0 {
 		return nil, nil
 	}
-	s := &Security{certs: certs, refusePlain: true, clients: clients}
+	s := &Security{certs: certs, clients: clients}
 	for _, entry := range cfg.TrustedNetworks {
 		prefix, err := parseNetwork(entry)
 		if err != nil {
@@ -122,23 +133,33 @@ func newServerSecurity(cfg SecurityConfig, clients ...string) (*Security, error)
 // NewCNSecurity returns the Security of a CN, or nil if nothing is configured.
 // isTN tells whether an address belongs to a TN.
 func NewCNSecurity(cfg SecurityConfig, isTN func(address string) bool) (*Security, error) {
-	if len(cfg.TrustedNetworks) != 0 {
-		return nil, moerr.NewBadConfigNoCtx("trusted-networks is only a setting of the TN and the log service")
-	}
-	certs, err := loadCertificates(cfg)
-	if err != nil || certs == nil {
+	s, err := newServerSecurity(cfg, cnCertName, tnCertName, proxyCertName)
+	if s == nil || err != nil {
 		return nil, err
 	}
-	return &Security{certs: certs, clients: []string{cnCertName, tnCertName}, peer: func(address string) string {
-		if isTN(address) {
-			return tnCertName
+	s.tlsToServices = true
+	outside := s.peer
+	s.peer = func(address string) string {
+		switch {
+		case isTN(address):
+			return s.serviceName(tnCertName)
+		case s.certs == nil:
+			return outside(address)
+		default:
+			return cnCertName
 		}
-		return ""
-	}}, nil
+	}
+	if s.certs != nil && len(s.trusted) != 0 {
+		// While a cluster changes to TLS, the other CN can still be without it.
+		s.plainFallback = func(address string) bool {
+			return !isTN(address) && s.trustsAddress(address)
+		}
+	}
+	return s, nil
 }
 
 // NewProxySecurity returns the Security of a proxy, or nil if nothing is
-// configured. The proxy only uses it as a client.
+// configured. The proxy only uses it as a client, of CNs and of HAKeeper.
 func NewProxySecurity(cfg SecurityConfig) (*Security, error) {
 	return NewCNSecurity(cfg, func(string) bool { return false })
 }
@@ -154,11 +175,31 @@ func (s *Security) forPeer(name string) *Security {
 		return nil
 	}
 	c := *s
-	if s.refusePlain {
-		c.peer = s.peerOutside(name)
+	c.plainFallback = nil
+	if s.tlsToServices {
+		c.peer = func(string) string { return s.serviceName(name) }
 	} else {
-		c.peer = func(string) string { return name }
+		c.peer = s.peerOutside(name)
 	}
+	return &c
+}
+
+func (s *Security) serviceName(name string) string {
+	if s.certs == nil {
+		return ""
+	}
+	return name
+}
+
+// ForQueries returns the Security for the connections that carry the parts of a
+// query. Both sides must be CNs of the group.
+func (s *Security) ForQueries(group CertGroup) *Security {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	c.clients = []string{cnCertName}
+	c.group = &group
 	return &c
 }
 
@@ -212,50 +253,57 @@ func (s *Security) trusts(addr netip.Addr) bool {
 // a trusted address, and a server with the name elsewhere.
 func (s *Security) peerOutside(name string) func(string) string {
 	return func(address string) string {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil {
-			return name
+		if s.trustsAddress(address) {
+			return ""
 		}
-		addrs := make([]netip.Addr, 0, 1)
-		if addr, err := netip.ParseAddr(host); err == nil {
-			addrs = append(addrs, addr)
-		} else {
-			ctx, cancel := context.WithTimeout(context.Background(), resolvePeerTimeout)
-			defer cancel()
-			// goetty connects with IPv4 unless the address has another scheme.
-			if addrs, err = net.DefaultResolver.LookupNetIP(ctx, "ip4", host); err != nil {
-				return name
-			}
-		}
-		for _, addr := range addrs {
-			if !s.trusts(addr) {
-				return name
-			}
-		}
-		if len(addrs) == 0 {
-			return name
-		}
-		return ""
+		return name
 	}
 }
 
+// trustsAddress resolves the host. All of its addresses must be trusted.
+func (s *Security) trustsAddress(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	addrs := make([]netip.Addr, 0, 1)
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addrs = append(addrs, addr)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), resolvePeerTimeout)
+		defer cancel()
+		// goetty connects with IPv4 unless the address has another scheme.
+		if addrs, err = net.DefaultResolver.LookupNetIP(ctx, "ip4", host); err != nil {
+			return false
+		}
+	}
+	for _, addr := range addrs {
+		if !s.trusts(addr) {
+			return false
+		}
+	}
+	return len(addrs) != 0
+}
+
 // clientOption returns the option that makes a connection to the address use TLS,
-// or nil for a plain connection.
-func (s *Security) clientOption(address string) (goetty.Option, error) {
+// or nil for a plain connection. With plainFallback, the client connects without
+// the option if the server has no TLS, see hasNoTLS.
+func (s *Security) clientOption(address string) (option goetty.Option, plainFallback bool, err error) {
 	if s == nil || isUnixAddress(address) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if _, after, ok := strings.Cut(address, "://"); ok {
 		address = after
 	}
 	name := s.peer(address)
 	if name == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	if s.certs == nil {
-		return nil, moerr.NewInternalErrorNoCtxf(
+		return nil, false, moerr.NewInternalErrorNoCtxf(
 			"cannot connect to %s: the address is not in trusted-networks, and there are no certificate files", address)
 	}
+	plainFallback = s.plainFallback != nil && s.plainFallback(address)
 	return goetty.WithSessionTLS(&tls.Config{
 		MinVersion: tls.VersionTLS13,
 		// Unlike Certificates, this also sends a certificate that the server will
@@ -265,7 +313,20 @@ func (s *Security) clientOption(address string) (goetty.Option, error) {
 		},
 		RootCAs:    s.certs.pool,
 		ServerName: name,
-	}), nil
+		VerifyConnection: func(state tls.ConnectionState) error {
+			return s.verifyGroup(state.PeerCertificates[0])
+		},
+	}), plainFallback, nil
+}
+
+// hasNoTLS tells whether the error of a handshake means that the server does not
+// know TLS or has no certificate files: it closes the connection or sends
+// something else. Every problem with a certificate is another error.
+func hasNoTLS(err error) bool {
+	var header tls.RecordHeaderError
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.As(err, &header)
 }
 
 func (s *Security) serverConfig() *tls.Config {
@@ -279,7 +340,7 @@ func (s *Security) serverConfig() *tls.Config {
 			var err error
 			for _, name := range s.clients {
 				if err = state.PeerCertificates[0].VerifyHostname(name); err == nil {
-					return nil
+					return s.verifyGroup(state.PeerCertificates[0])
 				}
 			}
 			return err

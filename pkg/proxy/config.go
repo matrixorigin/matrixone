@@ -185,7 +185,8 @@ type Config struct {
 	// cooldown. Default is 2. Values < 1 fall back to the default.
 	CNHealthCheckFailThreshold int `toml:"cn-health-check-fail-threshold" user_setting:"advanced"`
 
-	// Security has the certificate files for mutual TLS with HAKeeper.
+	// Security sets which connections to HAKeeper and to the query services of CNs
+	// use mutual TLS.
 	Security morpc.SecurityConfig `toml:"security"`
 
 	// HAKeeper is the configuration of HAKeeper.

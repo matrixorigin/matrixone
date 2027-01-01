@@ -92,7 +92,9 @@ const (
 	// violation (MySQL ER_WARN_DATA_OUT_OF_RANGE, 1264/22003). It carries the
 	// destination column name and statement row, unlike ErrOutOfRange (1690),
 	// which reports a bare conversion range without column context.
-	ErrOutOfRangeValueForColumn uint16 = 20211
+	ErrOutOfRangeValueForColumn   uint16 = 20211
+	ErrRegexpIndexOutOfBounds     uint16 = 20212
+	ErrWrongParametersToNativeFct uint16 = 20213
 
 	// Group 3: invalid input
 	ErrBadConfig            uint16 = 20300
@@ -573,6 +575,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrInvalidArg:                  {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid argument %s, bad value %s"},
 	ErrTruncatedWrongValueForField: {ER_TRUNCATED_WRONG_VALUE_FOR_FIELD, []string{MySQLDefaultSqlState}, "truncated type %s value %s for column %s, %d"},
 	ErrTooBigPrecision:             {ER_TOO_BIG_PRECISION, []string{"42000", "S1009"}, "Too-big precision %d specified for '%-.192s'. Maximum is %d."},
+	ErrRegexpIndexOutOfBounds:      {ER_REGEXP_INDEX_OUTOFBOUNDS_ERROR, []string{MySQLDefaultSqlState}, "Index out of bounds in regular expression search."},
+	ErrWrongParametersToNativeFct:  {ER_WRONG_PARAMETERS_TO_NATIVE_FCT, []string{"42000"}, "Incorrect parameters in the call to native function '%s'"},
 	ErrRegexpIllegalArgument:       {ER_REGEXP_ILLEGAL_ARGUMENT, []string{MySQLDefaultSqlState}, "Illegal argument to a regular expression."},
 	ErrPreparedParamOutOfRange:     {ER_DATA_OUT_OF_RANGE, []string{"22003"}, "%s value is out of range in '%s'"},
 	ErrTruncatedWrongValue:         {ER_TRUNCATED_WRONG_VALUE, []string{"22007"}, "Truncated incorrect %-.64s value: '%-.128s'"},
@@ -1443,6 +1447,10 @@ func NewFtMatchingKeyNotFound(ctx context.Context) *Error {
 
 func NewWrongArguments(ctx context.Context, function string) *Error {
 	return newError(ctx, ErrWrongArguments, function)
+}
+
+func NewRegexpReturnOptionError(ctx context.Context) *Error {
+	return NewWrongArguments(ctx, "regexp_instr: return_option must be 1 or 0.")
 }
 
 func NewUserLockWrongName(ctx context.Context, name string) *Error {
