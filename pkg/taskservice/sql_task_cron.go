@@ -16,6 +16,7 @@ package taskservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -163,6 +164,11 @@ func (s *taskService) addSQLTask(ctx context.Context, sqlTask SQLTask) {
 		}); err != nil {
 			if finished != nil {
 				finished()
+			}
+			if errors.Is(err, stopper.ErrUnavailable) {
+				// The scheduler is stopping. The task stays overdue in storage, so
+				// the next scheduler that starts catches it up.
+				return
 			}
 			panic(err)
 		}
