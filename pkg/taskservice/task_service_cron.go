@@ -16,6 +16,7 @@ package taskservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -159,6 +160,11 @@ func (s *taskService) addCronTask(ctx context.Context, task task.CronTask) {
 			zap.String("cause", "now > next"),
 			zap.String("task", task.DebugString()))
 		if err := s.crons.stopper.RunTask(func(ctx context.Context) { job.Run() }); err != nil {
+			if errors.Is(err, stopper.ErrUnavailable) {
+				// The scheduler is stopping. The task stays overdue in storage, so
+				// the next scheduler that starts catches it up.
+				return
+			}
 			panic(err)
 		}
 	}
