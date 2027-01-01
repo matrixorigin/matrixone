@@ -1303,6 +1303,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err != nil {
 			return stats, err
 		}
+		if restoreLevel == tree.RESTORELEVELTABLE {
+			ctx = partialPrivileges.markPublicationReplacement(ctx, source)
+		}
 	}
 
 	var accountPubs []*pubsub.PubInfo

@@ -13,7 +13,9 @@ and cursors are closed on failure. A disconnect or forced termination can leave
 the database behind: inspect the owned test instance before removing it. Each
 query has a 120-second server/client timeout. A failed sample is saved and ends
 the run; it is never replaced. Plans must retain the configured cohorts, SQL and
-one of the three bounded row counts. Existing output files are refused. Set
+one of the three bounded row counts. The runner creates missing parent
+directories for `--pilot` and `--output` before connecting. Both must name new
+files, and neither path may serve as a directory for the other. Set
 `MYSQL_PWD` for credentials (default test credentials are dump/111).
 
 Build comparison binaries with identical toolchain, compiler/native inputs and

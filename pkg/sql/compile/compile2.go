@@ -887,6 +887,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		attemptOpen = false
 		warnings.finish(false, nil)
 		localJoined = false
+		// prepareRetryTransition joined the failed attempt. Its original
+		// Compile can outlive every retry, but the domain buffers must not.
+		runC.closeLocalRuntimeDomains()
 		if runC != c {
 			releaseRetryCompile(runC)
 		}
@@ -943,7 +946,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	}
 	promotionErr := c.strictWriteGroupConcatCutError(warnings, promoteGroupConcatCut)
 	if promotionErr == nil {
-		promotionErr = runC.unknownLabelError(c.proc.Ctx)
+		queryResult.AffectRows, promotionErr = runC.statementAffectedRows(c.proc.Ctx)
 	}
 	if promotionErr != nil {
 		err = joinAllocationLifecycleErrors(promotionErr, finishAllocationAttempt())
@@ -951,7 +954,6 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		finishCurrentAttempt(false)
 		return nil, err
 	}
-	queryResult.AffectRows = runC.getAffectedRows()
 	queryResult.CreatedTable = runC.createdTable
 	if c.uid != "mo_logger" &&
 		strings.Contains(strings.ToLower(c.sql), "insert") &&

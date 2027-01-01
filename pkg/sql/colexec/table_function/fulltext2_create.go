@@ -137,7 +137,7 @@ func (u *fulltext2CreateState) start(tf *TableFunction, proc *process.Process, n
 		if !cfgVec.IsConst() {
 			return moerr.NewInternalError(proc.Ctx, "fulltext2_create: config must be a string constant")
 		}
-		cfgstr := cfgVec.UnsafeGetStringAt(0)
+		cfgstr := constStringArg(cfgVec)
 		if len(cfgstr) == 0 {
 			return moerr.NewInternalError(proc.Ctx, "fulltext2_create: config is empty")
 		}
@@ -385,7 +385,7 @@ func fulltext2SourceColumnBytes(vec *vector.Vector, proc *process.Process, row i
 		if err != nil {
 			return nil, false, fulltext2.DatalinkError(url, err)
 		}
-		text, err := dl.GetPlainText(proc)
+		text, err := dl.GetPlainTextLimited(proc, types.MaxBlobLen)
 		return text, false, fulltext2.DatalinkError(url, err)
 	}
 	if vec.GetType().Oid == types.T_json {

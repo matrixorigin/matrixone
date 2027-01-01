@@ -424,26 +424,22 @@ func directedRoundDecimal128(name string, up bool, ivecs []*vector.Vector, resul
 	return opUnaryFixedToFixedWithErrorCheck(ivecs, result, proc, length, round)
 }
 
-func ceilDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {
-	if digits > 65 {
-		digits = 65
-	}
-	if digits < -65 {
-		digits = -65
-	}
-	return x.Ceil(scale, int32(digits), isConst)
-}
-
 func CeilDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	scale := ivecs[0].GetType().Scale
+	var target int32
 	if len(ivecs) > 1 {
 		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-65 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal256", "ceil(decimal256(65,%v),%v)", scale, digit[0])
+		if len(digit) > 0 {
+			if digit[0] <= int64(scale)-65 {
+				return moerr.NewOutOfRangef(proc.Ctx, "decimal256", "ceil(decimal256(65,%v),%v)", scale, digit[0])
+			}
+			// Positions at or above the input scale preserve the coefficient.
+			target = int32(min(digit[0], int64(scale)))
 		}
 	}
-	cb := func(x types.Decimal256, digits int64) types.Decimal256 {
-		return ceilDecimal256(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
+	rescale := result.GetResultVector().GetType().Scale != scale
+	cb := func(x types.Decimal256, _ int64) types.Decimal256 {
+		return x.Ceil(scale, target, rescale)
 	}
 	return generalMathMulti("ceil", ivecs, result, proc, length, cb)
 }
@@ -570,26 +566,22 @@ func FloorDecimal128(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 	return directedRoundDecimal128("floor", false, ivecs, result, proc, length)
 }
 
-func floorDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {
-	if digits > 65 {
-		digits = 65
-	}
-	if digits < -65 {
-		digits = -65
-	}
-	return x.Floor(scale, int32(digits), isConst)
-}
-
 func FloorDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	scale := ivecs[0].GetType().Scale
+	var target int32
 	if len(ivecs) > 1 {
 		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-65 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal256", "floor(decimal256(65,%v),%v)", scale, digit[0])
+		if len(digit) > 0 {
+			if digit[0] <= int64(scale)-65 {
+				return moerr.NewOutOfRangef(proc.Ctx, "decimal256", "floor(decimal256(65,%v),%v)", scale, digit[0])
+			}
+			// Positions at or above the input scale preserve the coefficient.
+			target = int32(min(digit[0], int64(scale)))
 		}
 	}
-	cb := func(x types.Decimal256, digits int64) types.Decimal256 {
-		return floorDecimal256(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
+	rescale := result.GetResultVector().GetType().Scale != scale
+	cb := func(x types.Decimal256, _ int64) types.Decimal256 {
+		return x.Floor(scale, target, rescale)
 	}
 
 	return generalMathMulti("floor", ivecs, result, proc, length, cb)
@@ -1234,8 +1226,8 @@ func roundDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool
 	if digits > 39 {
 		digits = 39
 	}
-	if digits < -38 {
-		digits = -38
+	if digits < -39 {
+		digits = -39
 	}
 	return x.Round(scale, int32(digits), isConst)
 }
@@ -7598,18 +7590,30 @@ func SubStringWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	lens := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2])
 	uniformBinary := isBinaryStringVector(ivecs[0], result.ArgumentIsBin(0))
 
-	for i := uint64(0); i < uint64(length); i++ {
-		v, null1 := vs.GetStrValue(i)
-		s, null2 := starts.GetValue(i)
-		l, null3 := lens.GetValue(i)
-		if null1 || null2 || null3 {
-			if err = rs.AppendBytes(nil, true); err != nil {
+	appendRow := func(i uint64, start, size int64, boundsNull bool) error {
+		v, null := vs.GetStrValue(i)
+		if null || boundsNull {
+			return rs.AppendBytes(nil, true)
+		}
+		return rs.AppendBytes(substringByDomain(v, start, size, true, uniformBinary), false)
+	}
+
+	if ivecs[1].IsConst() && ivecs[2].IsConst() {
+		start, startNull := starts.GetValue(0)
+		size, sizeNull := lens.GetValue(0)
+		boundsNull := startNull || sizeNull
+		for i := uint64(0); i < uint64(length); i++ {
+			if err := appendRow(i, start, size, boundsNull); err != nil {
 				return err
 			}
-			continue
 		}
-		binary := uniformBinary
-		if err = rs.AppendBytes(substringByDomain(v, s, l, true, binary), false); err != nil {
+		return nil
+	}
+
+	for i := uint64(0); i < uint64(length); i++ {
+		start, startNull := starts.GetValue(i)
+		size, sizeNull := lens.GetValue(i)
+		if err := appendRow(i, start, size, startNull || sizeNull); err != nil {
 			return err
 		}
 	}
@@ -7619,7 +7623,18 @@ func SubStringWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrap
 func substringByDomain(value []byte, start, length int64, withLength, binary bool) []byte {
 	// Every ASCII code point occupies one byte. Avoid materializing runes and
 	// re-encoding text that can use the existing byte-offset bounds unchanged.
-	if binary || isASCIIBytes(functionUtil.QuickBytesToStr(value)) {
+	// Characters counted from the front do not depend on what follows the last
+	// one wanted, so only the bytes up to there have to be ASCII.
+	ascii := value
+	if total := int64(len(value)); start > 0 && withLength && start <= total {
+		if length <= 0 {
+			return value[:0]
+		}
+		if length <= total-start {
+			ascii = value[:start-1+length]
+		}
+	}
+	if binary || isASCIIBytes(functionUtil.QuickBytesToStr(ascii)) {
 		left, right := substringBounds(len(value), start, length, withLength)
 		return value[left:right]
 	}

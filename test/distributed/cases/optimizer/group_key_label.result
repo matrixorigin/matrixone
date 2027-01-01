@@ -1,0 +1,186 @@
+drop database if exists group_key_label;
+create database group_key_label;
+use group_key_label;
+create table d (id int primary key, label char(25), padded char(10), ci varchar(25) collate utf8mb4_general_ci);
+create table f (fk int, x decimal(38,4), big_x decimal(38,4));
+create table t (n int);
+insert into d values (7,'same','A','Blue'),(9,'same','A ','blue'),(10,null,'B',null),(11,null,'B',null),(12,'empty','C','red');
+insert into f values (7,2,9000000000000000000000000000000000),(7,null,9000000000000000000000000000000000),(9,5,null),(10,1,null),(11,3,null),(12,null,null),(null,77,null),(99,999,null);
+insert into f select 99, null, null from generate_series(1,32768) g;
+insert into t select result from generate_series(1,2048) g;
+select mo_ctl('dn','flush','group_key_label.d');
+➤ mo_ctl(dn, flush, group_key_label.d)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn','flush','group_key_label.f');
+➤ mo_ctl(dn, flush, group_key_label.f)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn','flush','group_key_label.t');
+➤ mo_ctl(dn, flush, group_key_label.t)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select table_cnt from table_stats('group_key_label.f') g;
+➤ table_cnt[8,53,31]  𝄀
+32776.0
+select table_cnt from table_stats('group_key_label.t') g;
+➤ table_cnt[8,53,31]  𝄀
+2048.0
+set optimizer_hints='joinOrdering=1';
+explain select d.label, sum(case when t.n=1 then f.x end) s, min(f.x) lo, max(f.x) hi from f join d on f.fk=d.id cross join t group by d.label order by d.label;
+-- @regex("Group Key: d.id", true)
+-- @regex("Group Key: d.label", true)
+➤ AP QUERY PLAN ON MULTICN(10 core)[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: d.label INTERNAL  𝄀
+        ->  Project  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: d.label  𝄀
+                    Aggregate Functions: sum(#[0,1]), min(#[0,2]), max(#[0,3])  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER  𝄀
+                          Join Cond: (d.id = #[1,0])  𝄀
+                          ->  Table Scan on group_key_label.d  𝄀
+                          ->  Aggregate  𝄀
+                                Group Key: d.id  𝄀
+                                Aggregate Functions: sum(CASE WHEN (t.n = 1) THEN f.x ELSE (null) END), min(f.x), max(f.x)  𝄀
+                                ->  Join  𝄀
+                                      Join Type: INNER  𝄀
+                                      ->  Join  𝄀
+                                            Join Type: INNER   hashOnPK  𝄀
+                                            Join Cond: (f.fk = d.id)  𝄀
+                                            ->  Table Scan on group_key_label.f  𝄀
+                                            ->  Table Scan on group_key_label.d  𝄀
+                                      ->  Table Scan on group_key_label.t
+select d.label, sum(case when t.n=1 then f.x end) s, min(f.x) lo, max(f.x) hi from f join d on f.fk=d.id cross join t group by d.label order by d.label;
+➤ label[1,25,0]  ¦  s[3,60,4]  ¦  lo[3,38,4]  ¦  hi[3,38,4]  𝄀
+null  ¦  4.0000  ¦  1.0000  ¦  3.0000  𝄀
+empty  ¦  null  ¦  null  ¦  null  𝄀
+same  ¦  7.0000  ¦  2.0000  ¦  5.0000
+select d.label, sum(case when t.n=1 then f.x end) s from f join d on f.fk=d.id cross join t group by d.label having s>6 order by s desc limit 1;
+➤ label[1,25,0]  ¦  s[3,60,4]  𝄀
+same  ¦  7.0000
+select d.padded, sum(case when t.n=1 then f.x end) s from f join d on f.fk=d.id cross join t group by d.padded order by d.padded limit 2;
+➤ padded[1,10,0]  ¦  s[3,60,4]  𝄀
+A  ¦  7.0000  𝄀
+B  ¦  4.0000
+select lower(d.ci), sum(case when t.n=1 then f.x end) s from f join d on f.fk=d.id cross join t group by d.ci order by s desc;
+➤ lower(d.ci)[12,25,0]  ¦  s[3,60,4]  𝄀
+blue  ¦  5.0000  𝄀
+null  ¦  4.0000  𝄀
+blue  ¦  2.0000  𝄀
+red  ¦  null
+select d.label, sum(case when t.n=1 then f.big_x end) s from f join d on f.fk=d.id cross join t group by d.label order by d.label;
+➤ label[1,25,0]  ¦  s[3,60,4]  𝄀
+null  ¦  null  𝄀
+empty  ¦  null  𝄀
+same  ¦  18000000000000000000000000000000000.0000
+select d.label, sum(f.x) s from f join d on f.fk=d.id+1000 cross join t group by d.label order by s;
+➤ label[1,25,0]  ¦  s[3,60,4]
+select d.label, d.padded, sum(f.x) s, max(f.fk) m from f join d on f.fk=d.id cross join t group by d.label,d.padded order by 1,2;
+➤ label[1,25,0]  ¦  padded[1,10,0]  ¦  s[3,60,4]  ¦  m[4,32,0]  𝄀
+null  ¦  B  ¦  8192.0000  ¦  11  𝄀
+empty  ¦  C  ¦  null  ¦  12  𝄀
+same  ¦  A  ¦  14336.0000  ¦  9
+select d.label from f join d on f.fk=d.id cross join t group by d.label having sum(f.x)>0 order by sum(f.x) desc limit 1;
+➤ label[1,25,0]  𝄀
+same
+prepare s from 'select d.label, sum(case when t.n=1 then f.x end) s from f join d on f.fk=d.id cross join t group by d.label having s>? order by s desc limit 1';
+set @p=6;
+execute s using @p;
+➤ label[1,25,0]  ¦  s[3,60,4]  𝄀
+same  ¦  7.0000
+update d set label='moved' where id=9;
+set @p=4;
+execute s using @p;
+➤ label[1,25,0]  ¦  s[3,60,4]  𝄀
+moved  ¦  5.0000
+deallocate prepare s;
+update d set label='same' where id=9;
+set optimizer_hints='joinOrdering=1,lateGroupFetch=1';
+explain select d.label, sum(case when t.n=1 then f.x end) s, min(f.x) lo, max(f.x) hi from f join d on f.fk=d.id cross join t group by d.label order by d.label;
+-- @regex("Group Key: d.id", false)
+➤ AP QUERY PLAN ON MULTICN(10 core)[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: d.label INTERNAL  𝄀
+        ->  Aggregate  𝄀
+              Group Key: d.label  𝄀
+              Aggregate Functions: sum(CASE WHEN (t.n = 1) THEN f.x ELSE (null) END), min(f.x), max(f.x)  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER   hashOnPK  𝄀
+                          Join Cond: (f.fk = d.id)  𝄀
+                          ->  Table Scan on group_key_label.f  𝄀
+                          ->  Table Scan on group_key_label.d  𝄀
+                    ->  Table Scan on group_key_label.t
+select d.label, sum(case when t.n=1 then f.x end) s, min(f.x) lo, max(f.x) hi from f join d on f.fk=d.id cross join t group by d.label order by d.label;
+➤ label[1,25,0]  ¦  s[3,60,4]  ¦  lo[3,38,4]  ¦  hi[3,38,4]  𝄀
+null  ¦  4.0000  ¦  1.0000  ¦  3.0000  𝄀
+empty  ¦  null  ¦  null  ¦  null  𝄀
+same  ¦  7.0000  ¦  2.0000  ¦  5.0000
+select d.label, sum(case when t.n=1 then f.x end) s from f join d on f.fk=d.id cross join t group by d.label having s>6 order by s desc limit 1;
+➤ label[1,25,0]  ¦  s[3,60,4]  𝄀
+same  ¦  7.0000
+select d.padded, sum(case when t.n=1 then f.x end) s from f join d on f.fk=d.id cross join t group by d.padded order by d.padded limit 2;
+➤ padded[1,10,0]  ¦  s[3,60,4]  𝄀
+A  ¦  7.0000  𝄀
+B  ¦  4.0000
+select lower(d.ci), sum(case when t.n=1 then f.x end) s from f join d on f.fk=d.id cross join t group by d.ci order by s desc;
+➤ lower(d.ci)[12,25,0]  ¦  s[3,60,4]  𝄀
+blue  ¦  5.0000  𝄀
+null  ¦  4.0000  𝄀
+blue  ¦  2.0000  𝄀
+red  ¦  null
+select d.label, sum(case when t.n=1 then f.big_x end) s from f join d on f.fk=d.id cross join t group by d.label order by d.label;
+➤ label[1,25,0]  ¦  s[3,60,4]  𝄀
+null  ¦  null  𝄀
+empty  ¦  null  𝄀
+same  ¦  18000000000000000000000000000000000.0000
+select d.label, sum(f.x) s from f join d on f.fk=d.id+1000 cross join t group by d.label order by s;
+➤ label[1,25,0]  ¦  s[3,60,4]
+select d.label, d.padded, sum(f.x) s, max(f.fk) m from f join d on f.fk=d.id cross join t group by d.label,d.padded order by 1,2;
+➤ label[1,25,0]  ¦  padded[1,10,0]  ¦  s[3,60,4]  ¦  m[4,32,0]  𝄀
+null  ¦  B  ¦  8192.0000  ¦  11  𝄀
+empty  ¦  C  ¦  null  ¦  12  𝄀
+same  ¦  A  ¦  14336.0000  ¦  9
+select d.label from f join d on f.fk=d.id cross join t group by d.label having sum(f.x)>0 order by sum(f.x) desc limit 1;
+➤ label[1,25,0]  𝄀
+same
+prepare s from 'select d.label, sum(case when t.n=1 then f.x end) s from f join d on f.fk=d.id cross join t group by d.label having s>? order by s desc limit 1';
+set @p=6;
+execute s using @p;
+➤ label[1,25,0]  ¦  s[3,60,4]  𝄀
+same  ¦  7.0000
+update d set label='moved' where id=9;
+set @p=4;
+execute s using @p;
+➤ label[1,25,0]  ¦  s[3,60,4]  𝄀
+moved  ¦  5.0000
+deallocate prepare s;
+update d set label='same' where id=9;
+set optimizer_hints='';
+drop database group_key_label;

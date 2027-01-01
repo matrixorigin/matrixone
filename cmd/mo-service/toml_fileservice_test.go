@@ -378,6 +378,7 @@ func requireSpillFile(t *testing.T, local *fileservice.LocalFS, name string, exp
 		Entries:  []fileservice.IOEntry{{Size: int64(len(expected))}},
 	}
 	require.NoError(t, spill.Read(context.Background(), &vector))
+	defer vector.Release()
 	require.Equal(t, expected, vector.Entries[0].Data)
 }
 

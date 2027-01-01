@@ -88,6 +88,30 @@ func TestDerivedUniqueKeyJoinsItsFactFirst(t *testing.T) {
 	}
 }
 
+// Both equalities imply d.k = s_nationkey. Keep d independent only when
+// it can filter partsupp on its leading sort column.
+func TestDerivedKeyAcrossCompositeJoin(t *testing.T) {
+	const sql = `with d as (select c_nationkey k from customer where c_name = 'a' group by c_nationkey)
+		select ps_suppkey from partsupp join supplier on ps_suppkey = s_suppkey and `
+	for _, tc := range []struct {
+		name, key, hints string
+		prune            bool
+	}{
+		{"leading key", "ps_partkey", "", true},
+		{"other column", "ps_availqty", "", false},
+		{"filters disabled", "ps_partkey", "runtimeFilter=1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &localDomainFoldContext{CompilerContext: newTestCompiler(t, false), hints: tc.hints}
+			query := mustPlanWithContext(t, ctx.GetContext(), ctx, sql+tc.key+" = s_nationkey join d on d.k = "+tc.key).GetQuery()
+			scan, factJoin := outerScan(t, query, "partsupp")
+			_, dimensionJoin := outerScan(t, query, "supplier")
+			require.Equal(t, tc.prune, probesColumn(scan, tc.key))
+			require.Equal(t, tc.prune, factJoin == dimensionJoin)
+		})
+	}
+}
+
 // Every plan shape the proof reads, over a scan (tag 1) with primary key
 // column 0 and a plain column 1.
 func TestRowsUniqueOn(t *testing.T) {

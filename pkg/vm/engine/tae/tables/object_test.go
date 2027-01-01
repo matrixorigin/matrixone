@@ -802,6 +802,42 @@ func TestApplyAppendAtLockedOutOfOrder(t *testing.T) {
 	}
 }
 
+// A restart appends the rows of each transaction of the log. It must not copy a
+// column whenever its bitmap of NULLs needs another word.
+func TestApplySmallAppendsRarelyCopiesColumns(t *testing.T) {
+	schema := catalog.MockSchema(2, 0)
+	schema.ColDefs[1].Type = types.T_varchar.ToType()
+	mnode := &memoryNode{writeSchema: schema}
+	value := []byte(strings.Repeat("value", 10))
+	bat := batch.NewBatchWithDeletesTypes(schema.AllTypes(), engine.DefaultAllocator)
+	defer bat.Close()
+	bat.Vecs[0].MustAppendValue(int32(1), false)
+	bat.Vecs[1].MustAppendValue(value, false)
+	for _, vec := range bat.Vecs[2:] {
+		vec.MustAppendValue(nil, true)
+	}
+
+	const rows = 8192
+	copies := make([]int, 2)
+	first := make([]*byte, 2)
+	for row := range rows {
+		require.NoError(t, mnode.ApplyAppendAtLocked(bat, uint32(row), nil, nil))
+		for i, vec := range mnode.data.Vecs[:2] {
+			if data := &vec.GetData()[0]; data != first[i] {
+				first[i] = data
+				copies[i]++
+			}
+		}
+	}
+	defer mnode.data.Close()
+	for i, vec := range mnode.data.Vecs[:2] {
+		require.Equal(t, rows, vec.Length())
+		require.False(t, vec.GetNulls().Any())
+		require.Less(t, copies[i], 40, "column %d", i)
+	}
+	require.Equal(t, value, mnode.data.Vecs[1].GetBytesAt(rows-1))
+}
+
 func TestFrozenAppenderRejectionDoesNotWaitForSealing(t *testing.T) {
 	schema := catalog.MockSchema(1, 0)
 	c := catalog.MockCatalog(nil)

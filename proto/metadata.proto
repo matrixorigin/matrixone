@@ -144,6 +144,11 @@ message CNService {
   uint64 ViewMetadataAdmissionGeneration = 13;
   bool ViewMetadataAdmissionReady = 14;
   uint64 ViewMetadataObservedEpoch = 15;
+  // ComputeGroup and ComputeGroupAccount come from the config file of the CN.
+  // Label updates do not change them. An empty group means that the CN has no
+  // group. A group with an empty account is shared by all accounts.
+  string ComputeGroup = 16;
+  string ComputeGroupAccount = 17;
 }
 
 // TNService tn service metadata

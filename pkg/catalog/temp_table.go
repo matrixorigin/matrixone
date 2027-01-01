@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -85,6 +86,13 @@ func NonTemporaryTableSQLPredicate(alias string) string {
 		legacyTemporaryTableNameRegexp,
 	)
 }
+
+// OldTemporaryNameCountSQL counts the tables that only the slow part of the filter
+// for temporary tables can find. That part reads the CREATE statement of each table.
+// If the count is 0, a query with defines.AttachTemporaryTableAccess and the
+// predicate relkind <> SystemTemporaryTable sees the same rows as one without both.
+var OldTemporaryNameCountSQL = fmt.Sprintf("select count(*) from %s.%s where %s <> '%s' and startswith(%s, '%s')",
+	MO_CATALOG, MO_TABLES, SystemRelAttr_Kind, SystemTemporaryTable, SystemRelAttr_Name, defines.TempTableNamePrefix)
 
 // MarkTableDefTemporary keeps the in-memory table type and the durable
 // mo_tables.relkind property in sync. The catalog marker, rather than the

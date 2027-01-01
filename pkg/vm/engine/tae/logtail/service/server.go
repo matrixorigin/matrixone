@@ -193,6 +193,7 @@ func defaultRPCServerFactory(
 
 	rpc, err := morpc.NewRPCServer(LogtailServiceRPCName, address, codec,
 		morpc.WithServerLogger(logtailServer.logger.RawLogger()),
+		morpc.WithServerSecurity(logtailServer.cfg.Security),
 		morpc.WithServerGoettyOptions(
 			goetty.WithSessionReleaseMsgFunc(func(v interface{}) {
 				msg := v.(morpc.RPCMessage)
@@ -836,7 +837,7 @@ func (s *LogtailServer) sendSubscription(ctx context.Context, p1, p2 *LogtailPha
 	sub := p1.sub
 	sendCtx, cancel := context.WithTimeoutCause(ctx, sub.timeout, moerr.CauseSendSubscription)
 	defer cancel()
-	tail, cb := newLogtailMerger(p1, p2).Merge()
+	tail, cb := mergeLogtailPhases(p1, p2)
 	completed, err := sub.session.CompleteSubscription(
 		sendCtx, sub.tableID, sub.generation, tail, cb,
 	)

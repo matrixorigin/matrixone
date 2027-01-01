@@ -29,6 +29,49 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDecimal128RoundFoldAndScale(t *testing.T) {
+	input := types.New(types.T_decimal128, 38, 30)
+
+	t.Run("literal", func(t *testing.T) {
+		proc := testutil.NewPlanProcess(t)
+		x, err := types.ParseDecimal128("50000000", input.Width, input.Scale)
+		require.NoError(t, err)
+		expr := mustBindFunction(t, proc.Ctx, "round", []*planpb.Expr{
+			MakePlan2Decimal128ExprWithType(x, ptrTo(makePlan2Type(&input))),
+			makePlan2Int64ConstExprWithType(-9),
+		})
+		require.NotNil(t, expr.GetF())
+		want := types.New(types.T_decimal128, 38, 0)
+		require.Equal(t, makePlan2Type(&want), expr.Typ)
+
+		folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, proc, false, true)
+		require.NoError(t, err)
+		require.Equal(t, makePlan2Type(&want), folded.Typ)
+		lit := folded.GetLit()
+		require.NotNil(t, lit)
+		require.False(t, lit.Isnull)
+		coeff := lit.GetDecimal128Val()
+		require.NotNil(t, coeff)
+		require.Zero(t, coeff.A)
+		require.Zero(t, coeff.B)
+	})
+
+	t.Run("column", func(t *testing.T) {
+		proc := testutil.NewPlanProcess(t)
+		expr := mustBindFunction(t, proc.Ctx, "round", []*planpb.Expr{
+			decimalArithmeticTestColumn(input, 0),
+			decimalArithmeticTestColumn(types.T_int64.ToType(), 1),
+		})
+		require.Equal(t, makePlan2Type(&input), expr.Typ)
+
+		folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, proc, false, true)
+		require.NoError(t, err)
+		require.Equal(t, makePlan2Type(&input), folded.Typ)
+		require.NotNil(t, folded.GetF())
+		require.Nil(t, folded.GetLit())
+	})
+}
+
 func TestDecimalRoundingReturnMetadata(t *testing.T) {
 	decimalArg := func(typ types.Type) *planpb.Expr {
 		return &planpb.Expr{

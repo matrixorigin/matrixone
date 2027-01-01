@@ -1143,7 +1143,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 //%type <resourceOption> conn_option
 %type <updateExpr> update_value
 %type <updateExprs> update_list on_duplicate_key_update on_duplicate_key_update_opt
-%type <completionType> completion_type
+%type <completionType> completion_type completion_options
 %type <str> password_opt
 %type <boolVal> grant_option_opt grant_role_option_opt enforce enforce_opt generated_column_type_opt
 
@@ -3659,16 +3659,19 @@ commit_stmt:
     }
 
 completion_type:
+    completion_options
+|   WORK completion_options
     {
-        $$ = tree.COMPLETION_TYPE_NO_CHAIN
+        $$ = $2
     }
-|    WORK
+
+completion_options:
     {
-        $$ = tree.COMPLETION_TYPE_NO_CHAIN
+        $$ = 0
     }
 |   AND CHAIN NO RELEASE
     {
-        $$ = tree.COMPLETION_TYPE_CHAIN
+        $$ = tree.COMPLETION_TYPE_CHAIN | tree.COMPLETION_TYPE_NO_RELEASE
     }
 |   AND CHAIN
     {
@@ -3676,7 +3679,7 @@ completion_type:
     }
 |   AND NO CHAIN RELEASE
     {
-        $$ = tree.COMPLETION_TYPE_RELEASE
+        $$ = tree.COMPLETION_TYPE_NO_CHAIN | tree.COMPLETION_TYPE_RELEASE
     }
 |   RELEASE
     {
@@ -3684,7 +3687,7 @@ completion_type:
     }
 |   AND NO CHAIN NO RELEASE
     {
-        $$ = tree.COMPLETION_TYPE_NO_CHAIN
+        $$ = tree.COMPLETION_TYPE_NO_CHAIN | tree.COMPLETION_TYPE_NO_RELEASE
     }
 |   AND NO CHAIN
     {
@@ -3692,7 +3695,7 @@ completion_type:
     }
 |   NO RELEASE
     {
-        $$ = tree.COMPLETION_TYPE_NO_CHAIN
+        $$ = tree.COMPLETION_TYPE_NO_RELEASE
     }
 
 begin_stmt:

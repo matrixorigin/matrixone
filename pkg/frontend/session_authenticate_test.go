@@ -26,6 +26,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	mo_config "github.com/matrixorigin/matrixone/pkg/config"
@@ -1057,4 +1058,122 @@ func TestAuthenticateUserBarrierBlocksAuthTransactionsAndObservesPasswordChange(
 	require.Equal(t, totalLogins/2, oldFailed)
 	require.Equal(t, totalLogins/2, newSucceeded)
 	require.EqualValues(t, totalLogins, authTxnStarted.Load())
+}
+
+func TestAuthenticateUserChecksComputeGroup(t *testing.T) {
+	const (
+		accountID = 17043
+		userID    = 7
+	)
+	service := "auth-compute-group"
+	rt := moruntime.NewRuntime(metadata.ServiceType_CN, service, nil,
+		moruntime.WithClock(clock.NewHLCClock(func() int64 { return 100 }, 0)))
+	moruntime.SetupServiceBasedRuntime(service, rt)
+	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion39)
+	InitServerLevelVars(service)
+	frontier := timestamp.Timestamp{PhysicalTime: 500}
+	txnClient := mock_frontend.NewMockTxnClient(gomock.NewController(t))
+	txnClient.EXPECT().WaitLogTailAppliedAt(gomock.Any(), gomock.Any()).Return(frontier, nil).AnyTimes()
+	fp := &mo_config.FrontendParameters{}
+	fp.SetDefaultValues()
+	setPu(service, &mo_config.ParameterUnit{SV: fp, TxnClient: txnClient,
+		StorageEngine: &authenticationBarrierEngine{acquire: func(context.Context) (timestamp.Timestamp, error) {
+			return frontier, nil
+		}}})
+
+	prevExe, prevBh := ExeSqlInBgSes, NewBackgroundExec
+	t.Cleanup(func() {
+		ExeSqlInBgSes, NewBackgroundExec = prevExe, prevBh
+		GSysVarsMgr.Lock()
+		delete(GSysVarsMgr.accountsGlobalSysVarsMap, accountID)
+		GSysVarsMgr.Unlock()
+	})
+	ExeSqlInBgSes = func(context.Context, BackgroundExec, string) ([]ExecResult, error) {
+		return []ExecResult{renameRows(
+			[]interface{}{ConnectionControlFailedConnectionsThreshold, "3"},
+			[]interface{}{ConnectionControlMaxConnectionDelay, "1000"},
+			[]interface{}{DefaultPasswordLifetime, "0"},
+		)}, nil
+	}
+	stored := HashPassWordWithByte([]byte("p"))
+	tenantSQL, err := getSqlForCheckTenant(t.Context(), "acc1")
+	require.NoError(t, err)
+	userSQL, err := getSqlForPasswordOfUser(t.Context(), "alice")
+	require.NoError(t, err)
+	roleSQL, err := getSqlForRoleIdOfRole(t.Context(), publicRoleName)
+	require.NoError(t, err)
+	membershipSQL, err := getSqlForRoleOfUser(t.Context(), userID, publicRoleName)
+	require.NoError(t, err)
+	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
+		now := time.Now().UTC().Format("2006-01-02 15:04:05")
+		bh := newBackgroundExecTest()
+		bh.sql2result[tenantSQL] = renameRows([]interface{}{int64(accountID), "acc1", "open", uint64(1), "", "1.0.0"})
+		bh.sql2result[userSQL] = newMrsForPasswordOfUser([][]interface{}{{int64(userID), stored, int64(publicRoleID)}})
+		bh.sql2result[roleSQL] = renameRows([]interface{}{int64(publicRoleID)})
+		bh.sql2result[membershipSQL] = renameRows([]interface{}{int64(publicRoleID)})
+		bh.sql2result[loginUserStateSQL(userID, false)] = renameRows([]interface{}{userStatusUnlock, uint64(0), now})
+		bh.sql2result[loginUserStateSQL(userID, true)] = renameRows([]interface{}{now})
+		return bh
+	}
+	const specialUser = "compute-group-special"
+	SetSpecialUser(specialUser, []byte("special"))
+	t.Cleanup(func() {
+		specialUsers.Lock()
+		delete(specialUsers.users, specialUser)
+		specialUsers.Unlock()
+	})
+
+	login := func(user string, attrs map[string]string, passwordOK bool) error {
+		proto := &MysqlProtocolImpl{connectAttrs: attrs}
+		routine := &Routine{}
+		routine.protocol.Store(&holder[MysqlRrWr]{value: proto})
+		ses := &Session{
+			feSessionImpl: feSessionImpl{service: service, respr: NewMysqlResp(proto)},
+			rt:            routine,
+			rm: &RoutineManager{accountRoutine: &AccountRoutineManager{
+				accountId2Routine: make(map[int64]map[*Routine]uint64)}},
+			timestampMap: make(map[TS]time.Time),
+		}
+		_, err := ses.AuthenticateUser(t.Context(), user, "", nil, nil,
+			func([]byte, []byte, []byte) bool { return passwordOK })
+		return err
+	}
+	own := clusterservice.ComputeGroup{Account: "acc1", Name: "g"}
+	other := clusterservice.ComputeGroup{Account: "acc2", Name: "g"}
+	shared := clusterservice.ComputeGroup{Name: "g"}
+	const user = "acc1:alice:public"
+	for _, tc := range []struct {
+		name   string
+		group  clusterservice.ComputeGroup
+		user   string
+		attr   string
+		reject string
+	}{
+		{name: "no group", user: user},
+		{name: "no group on this CN", user: user + "?compute_group=g", reject: "not in compute group 'g'"},
+		{name: "own", group: own, user: user},
+		{name: "own by name", group: own, user: user + "?compute_group=G", attr: "g"},
+		{name: "wrong name", group: own, user: user + "?compute_group=h", reject: "not in compute group 'h'"},
+		{name: "wrong attribute", group: own, user: user, attr: "h", reject: "not in compute group 'h'"},
+		{name: "wrong account", group: other, user: user, reject: "does not serve account 'acc1'"},
+		{name: "shared", group: shared, user: user},
+		{name: "internal user", group: other, user: specialUser},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt.SetGlobalVariables(moruntime.ComputeGroup, tc.group)
+			attrs := map[string]string{}
+			if tc.attr != "" {
+				attrs[clusterservice.ComputeGroupKey] = tc.attr
+			}
+			err := login(tc.user, attrs, true)
+			if tc.reject == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.reject)
+			require.True(t, isAuthenticationRejected(err))
+			// A client without the password learns nothing about the CN.
+			require.ErrorContains(t, login(tc.user, attrs, false), "check password failed")
+		})
+	}
 }

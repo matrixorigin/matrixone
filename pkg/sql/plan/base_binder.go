@@ -79,7 +79,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, exprImpl.typ)
 		}
 	case *tree.NumVal:
-		expr, err = b.bindNumVal(exprImpl, b.numValDefaultBindType(exprImpl))
+		expr, err = b.bindNumVal(exprImpl, b.numValDefaultBindType(exprImpl, isRoot))
 	case *tree.TimeUnitExpr:
 		numVal := tree.NewNumVal(exprImpl.Unit, exprImpl.Unit, false, tree.P_char)
 		expr, err = b.bindNumVal(numVal, b.defaultValueBindType())
@@ -349,14 +349,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			// the explicit cast can apply its own conversion contract
 			// (invalid UTF-8 -> NULL + Warning 1300) — including literals
 			// nested inside source expressions such as IFNULL/COALESCE/CONCAT.
-			// Protection is a leaf-level gate (numValDefaultBindType): only
-			// binary-domain NumVal leaves (hex, bit and the _binary
-			// introducer forms) skip pre-coercion, so string literals, plain
-			// numeric literals, columns and non-literal expressions bind
-			// identically either way and keep the historical pre-coercion
-			// (CAST(X'3132' AS SIGNED) in VALUES stays 12, plain numeric text
-			// defaults keep folding). The innermost explicit cast owns its
-			// source subtree, except that a byte-preserving nested cast whose
+			// This guard only affects binary-domain NumVal leaves (hex, bit
+			// and the _binary introducer forms). The innermost explicit cast
+			// owns its source subtree, except that a byte-preserving nested cast whose
 			// target stays in the binary domain (CAST(... AS BINARY), binary-
 			// charset CHAR) is transparent: it does not change the bytes an
 			// enclosing text cast converts, so an inherited guard passes
@@ -633,16 +628,9 @@ func binarySourceGuardForCastSource(inherited bool, typ Type) bool {
 	return inherited && explicitCastKeepsBinaryDomain(typ)
 }
 
-// numValDefaultBindType applies the INSERT/REPLACE destination-column
-// pre-coercion to numeric literals, except that a binary-domain literal
-// (hex, bit, or a _binary introducer form) bound in the source subtree of an
-// explicit CAST into non-binary-charset text keeps its raw binary bytes:
-// defaultValueBindType would rewrite those leaves to the destination column
-// type and erase the binary domain before the explicit cast's conversion
-// contract (invalid UTF-8 -> NULL + Warning 1300) could apply. Plain numeric
-// literals, string literals and non-literal expressions are unaffected, so
-// folded text defaults and numeric-target casts keep the historical coercion.
-func (b *baseBinder) numValDefaultBindType(astExpr *tree.NumVal) Type {
+// numValDefaultBindType selects the binding type for a literal independently
+// of the outer numeric context used for parameter inference.
+func (b *baseBinder) numValDefaultBindType(astExpr *tree.NumVal, isRoot bool) Type {
 	if b.binaryLiteralUnderExplicitTextCast &&
 		(astExpr.ValType == tree.P_hexnum || astExpr.ValType == tree.P_bit ||
 			astExpr.ValType == tree.P_ScoreBinary || astExpr.ValType == tree.P_ScoreBinaryHexnum) {
@@ -653,7 +641,15 @@ func (b *baseBinder) numValDefaultBindType(astExpr *tree.NumVal) Type {
 		// conversion contract could apply.
 		return Type{}
 	}
-	return b.defaultValueBindType()
+	typ := b.defaultValueBindType()
+	// A VALUES operand must keep its own precision until the expression
+	// is evaluated. Only the final assignment owns the column's scale.
+	if !isRoot && b.builder != nil && b.builder.isBindingDMLWrite &&
+		(astExpr.ValType == tree.P_float64 || astExpr.ValType == tree.P_decimal) &&
+		types.T(typ.Id).IsDecimal() && !isAttributedDecimalPlanType(typ) {
+		return Type{}
+	}
+	return typ
 }
 
 func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
@@ -10382,6 +10378,12 @@ func bindFuncExprImplByPlanExpr(
 				}
 			}
 
+			// Use the positive IN comparison for SET bitmaps. A standalone
+			// != can lose its exclusion when scan filters merge numeric domains.
+			// Negate just that comparison to retain per-item AND filtering.
+			mixedSetNotIn := name == "not_in" && (numericInLeft != nil ||
+				isSetDisplayValueExpr(args[0]) && validMySQLSpecialDisplayCall(args[0].GetF()) && isMixedNumericInList(name, args))
+
 			var newExpr *plan.Expr
 
 			if len(inExprList) > 1 || partitionIn {
@@ -10424,7 +10426,15 @@ func bindFuncExprImplByPlanExpr(
 				}
 				left := DeepCopyExpr(source)
 				left.AuxId = source.AuxId
-				comparison, err := bindMixedInListComparison(ctx, operator, left, candidate, exactSingleComparison)
+				op := operator
+				negateBitmap := mixedSetNotIn && isNumericInCandidate(candidate)
+				if negateBitmap {
+					op = "="
+				}
+				comparison, err := bindMixedInListComparison(ctx, op, left, candidate, exactSingleComparison)
+				if err == nil && negateBitmap {
+					comparison, err = BindFuncExprImplByPlanExpr(ctx, "not", []*Expr{comparison})
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -11018,7 +11028,7 @@ func bindFuncExprImplByPlanExpr(
 				if literal := source.GetLit(); literal != nil && !literal.Isnull {
 					if text, ok := literal.GetValue().(*plan.Literal_Sval); ok && strings.TrimSpace(text.Sval) == "" {
 						returnType.Scale = 0
-					} else if fsp, ok := timestampPairLiteralFSP(source, false); ok {
+					} else if fsp, ok := temporalLiteralFSP(source, false, function.ParseTimeExpressionText); ok {
 						returnType.Scale = fsp
 					}
 				}
@@ -12540,6 +12550,10 @@ func temporalFunctionFSPFromPlanExpr(expr *Expr) (int32, bool) {
 }
 
 func timestampPairLiteralFSP(expr *Expr, datetime bool) (int32, bool) {
+	return temporalLiteralFSP(expr, datetime, types.ParseTime)
+}
+
+func temporalLiteralFSP(expr *Expr, datetime bool, parseTime func(string, int32) (types.Time, error)) (int32, bool) {
 	literal := expr.GetLit()
 	if literal == nil || literal.Isnull {
 		return 0, false
@@ -12583,7 +12597,7 @@ func timestampPairLiteralFSP(expr *Expr, datetime bool) (int32, bool) {
 				}
 			}
 			if !dateTimeText {
-				if _, err := types.ParseTime(parseText, 6); err != nil {
+				if _, err := parseTime(parseText, 6); err != nil {
 					return 0, false
 				}
 			}
@@ -14884,6 +14898,12 @@ func isPadSpaceComparisonFunction(name string) bool {
 	}
 }
 
+// Short duration literals retain overload zero in both eras. They cannot
+// identify a historical binding when mixed with a fresh TIME expression.
+func shortTimeLiteral(expr *Expr) bool {
+	return expr.GetLit() != nil && len(expr.GetLit().GetSval()) < 14
+}
+
 func appendCastBeforeExprWithOverload(
 	ctx context.Context, expr *Expr, toType Type, overloadID int32, isBin ...bool,
 ) (*Expr, error) {
@@ -14937,12 +14957,18 @@ func appendCastBeforeExprWithOverload(
 		},
 	}
 	args := []*Expr{expr, targetArg}
-	typ.NotNullable = function.DeduceNotNullableForBinding(ctx, fGet.GetEncodedOverloadID(), args)
+	id := fGet.GetEncodedOverloadID()
+	// A short literal cannot contain YYYYMMDDhhmmss. Keep its existing
+	// catalog identity so unchanged duration constants round-trip exactly.
+	if id == function.EncodeOverloadID(function.CAST, function.TextTimeCastOverload) && shortTimeLiteral(expr) {
+		id = function.EncodeOverloadID(function.CAST, 0)
+	}
+	typ.NotNullable = function.DeduceNotNullableForBinding(ctx, id, args)
 	targetArg.Typ.NotNullable = typ.NotNullable
 	return &Expr{
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
-				Func: getFunctionObjRef(fGet.GetEncodedOverloadID(), "cast"),
+				Func: getFunctionObjRef(id, "cast"),
 				Args: args,
 			},
 		},

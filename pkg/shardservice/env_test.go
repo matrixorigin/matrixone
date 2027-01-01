@@ -45,6 +45,17 @@ func TestAvailable(t *testing.T) {
 	require.False(t, e.Available(1, "cn2"))
 }
 
+func TestAvailableSkipsComputeGroup(t *testing.T) {
+	cluster := clusterservice.NewMOCluster(sid, nil, 0, clusterservice.WithDisableRefresh(),
+		clusterservice.WithServices([]metadata.CNService{
+			{ServiceID: "plain"}, {ServiceID: "grouped", ComputeGroup: "g"},
+		}, nil))
+	defer cluster.Close()
+	e := &env{cluster: cluster}
+	require.True(t, e.Available(1, "plain"))
+	require.False(t, e.Available(1, "grouped"))
+}
+
 // cn:label_name:label_value,cn2:label_name:label_value,cn3
 func initTestCluster(
 	services string,

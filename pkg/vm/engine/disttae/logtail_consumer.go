@@ -146,9 +146,14 @@ type PushClient struct {
 
 	// Record the subscription status of a tables.
 	subscribed subscribedTable
-	// Preserve replay capacity without holding the subscription state lock over I/O.
-	// Initialized under subscribed.rw and retained across transport reconnects.
+	// checkpointReplay lets one background job at a time replay a checkpoint, so a
+	// job that subscribes to many tables does not delay queries. Queries do not
+	// wait for it. Initialized under subscribed.rw and retained across reconnects.
 	checkpointReplay chan struct{}
+	// tableReplays has the tables whose checkpoint is replayed now. Only one replay
+	// of a table runs at a time. Protected by subscribed.rw, but the lock is not
+	// held over I/O.
+	tableReplays map[uint64]*tableReplay
 
 	// timestampWaiter is used to notify the latest commit timestamp
 	timestampWaiter client.TimestampWaiter
@@ -743,7 +748,7 @@ func (c *PushClient) subscribeTable(
 		case Subscribing, Unsubscribing:
 			state, attempt, err = c.waitForSubscriptionChange(ctx, accId, dbID, tableID, state, attempt)
 		case SubRspReceived:
-			state, err = c.replayObservedCheckpoint(ctx, accId, tableID, tableName, dbID, dbName, attempt)
+			state, err = c.replayObservedCheckpoint(ctx, accId, tableID, tableName, dbID, dbName, isUse, attempt)
 			if state != Subscribed && state != Unsubscribing {
 				// A reconnect or another waiter retired this entry during replay.
 				// Rejoin before acting on a different subscription.
@@ -1952,9 +1957,9 @@ func (s *subscribedTable) hasPendingUpdate(dbId, tblId uint64) bool {
 // Reserve a failed subscription's retirement while holding the replay slot,
 // but never hold that slot while waiting for the transport queue.
 func (c *PushClient) replayObservedCheckpoint(
-	ctx context.Context, accID, tableID uint64, tableName string, dbID uint64, dbName string, expected *subEntry,
+	ctx context.Context, accID, tableID uint64, tableName string, dbID uint64, dbName string, isUse bool, expected *subEntry,
 ) (SubscribeState, error) {
-	state, retire, err := c.replaySubscriptionCheckpoint(ctx, accID, tableID, tableName, dbID, dbName, expected)
+	state, retire, err := c.replaySubscriptionCheckpoint(ctx, accID, tableID, tableName, dbID, dbName, isUse, expected)
 	if err != nil || retire == nil {
 		return state, err
 	}
@@ -1964,6 +1969,62 @@ func (c *PushClient) replayObservedCheckpoint(
 	return Unsubscribing, nil
 }
 
+type tableReplay struct {
+	gate  chan struct{}
+	users int // that have or wait for the gate
+}
+
+// beginReplay waits until the caller can replay the checkpoint of the table.
+func (c *PushClient) beginReplay(ctx context.Context, tableID uint64, isUse bool) (release func(), err error) {
+	var background chan struct{}
+	if !isUse {
+		c.subscribed.rw.Lock()
+		if c.checkpointReplay == nil {
+			c.checkpointReplay = make(chan struct{}, 1)
+		}
+		background = c.checkpointReplay
+		c.subscribed.rw.Unlock()
+		select {
+		case background <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	c.subscribed.rw.Lock()
+	replay := c.tableReplays[tableID]
+	if replay == nil {
+		replay = &tableReplay{gate: make(chan struct{}, 1)}
+		if c.tableReplays == nil {
+			c.tableReplays = make(map[uint64]*tableReplay)
+		}
+		c.tableReplays[tableID] = replay
+	}
+	replay.users++
+	c.subscribed.rw.Unlock()
+	leave := func() {
+		c.subscribed.rw.Lock()
+		if replay.users--; replay.users == 0 {
+			delete(c.tableReplays, tableID)
+		}
+		c.subscribed.rw.Unlock()
+		if background != nil {
+			<-background
+		}
+	}
+
+	select {
+	case replay.gate <- struct{}{}:
+		return func() {
+			<-replay.gate
+			leave()
+		}, nil
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
+	}
+}
+
 func (c *PushClient) replaySubscriptionCheckpoint(
 	ctx context.Context,
 	accId uint64,
@@ -1971,28 +2032,22 @@ func (c *PushClient) replaySubscriptionCheckpoint(
 	tableName string,
 	dbID uint64,
 	dbName string,
+	isUse bool,
 	expected *subEntry,
 ) (state SubscribeState, retire *unsubJob, retErr error) {
 
-	c.subscribed.rw.Lock()
-	if c.checkpointReplay == nil {
-		c.checkpointReplay = make(chan struct{}, 1)
-	}
-	gate := c.checkpointReplay
-	c.subscribed.rw.Unlock()
-	select {
-	case gate <- struct{}{}:
-		defer func() {
-			// Publish the failure before another query enters the replay gate.
-			if retErr != nil {
-				c.subscribed.markRetrySubscribeEntry(dbID, tableID, expected)
-			}
-			<-gate
-		}()
-	case <-ctx.Done():
+	release, err := c.beginReplay(ctx, tableID, isUse)
+	if err != nil {
 		c.subscribed.markRetrySubscribeEntry(dbID, tableID, expected)
-		return InvalidSubState, nil, ctx.Err()
+		return InvalidSubState, nil, err
 	}
+	defer func() {
+		// Publish the failure before another query of the table starts its replay.
+		if retErr != nil {
+			c.subscribed.markRetrySubscribeEntry(dbID, tableID, expected)
+		}
+		release()
+	}()
 
 	for {
 		c.subscribed.rw.Lock()
@@ -2357,6 +2412,26 @@ func DefaultNewRpcStreamToTnLogTailService(
 	serviceAddr string,
 	rpcClient morpc.RPCClient,
 ) (morpc.RPCClient, morpc.Stream, error) {
+	return newRPCStreamToLogtailService(ctx, sid, serviceAddr, rpcClient, nil)
+}
+
+// NewLogtailRPCClientFactory returns the factory of the logtail connection with
+// the security of the CN.
+func NewLogtailRPCClientFactory(
+	security *morpc.Security,
+) func(context.Context, string, string, morpc.RPCClient) (morpc.RPCClient, morpc.Stream, error) {
+	return func(ctx context.Context, sid, serviceAddr string, rpcClient morpc.RPCClient) (morpc.RPCClient, morpc.Stream, error) {
+		return newRPCStreamToLogtailService(ctx, sid, serviceAddr, rpcClient, security)
+	}
+}
+
+func newRPCStreamToLogtailService(
+	ctx context.Context,
+	sid string,
+	serviceAddr string,
+	rpcClient morpc.RPCClient,
+	security *morpc.Security,
+) (morpc.RPCClient, morpc.Stream, error) {
 	created := rpcClient == nil
 	if created {
 		logger := logutil.GetGlobalLogger().Named("cn-log-tail-client")
@@ -2372,6 +2447,7 @@ func DefaultNewRpcStreamToTnLogTailService(
 			),
 			morpc.WithBackendLogger(logger),
 			morpc.WithBackendReadTimeout(defaultRPCReadTimeout),
+			morpc.WithBackendSecurity(security),
 		)
 
 		c, err := morpc.NewClient(

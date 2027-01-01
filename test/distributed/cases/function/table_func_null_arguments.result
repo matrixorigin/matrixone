@@ -1,0 +1,64 @@
+drop table if exists null_args;
+create table null_args(id bigint primary key, path varchar(100), cmd varchar(20));
+insert into null_args values (1, 'table_func_null_arguments.null_args', 'get'), (2, null, null);
+select table_name from table_stats(null) g;
+invalid input: table_stats table path cannot be NULL
+select table_name from table_stats(cast(null as varchar)) g;
+invalid input: table_stats table path cannot be NULL
+select table_name from table_stats(cast(null as int)) g;
+invalid input: table_stats table path cannot be NULL
+select g.table_name from (select cast(null as varchar) as k) o cross apply table_stats(o.k) g;
+invalid input: table_stats table path cannot be NULL
+select g.table_name from (select cast(null as varchar) as k) o outer apply table_stats(o.k) g;
+invalid input: table_stats table path cannot be NULL
+select o.id, g.table_name from null_args o cross apply table_stats(o.path) g where o.id = 1;
+➤ id[-5,64,0]  ¦  table_name[12,65535,0]  𝄀
+1  ¦  table_func_null_arguments.null_args
+select o.id, g.table_name from null_args o cross apply table_stats(o.path) g where o.id = 2;
+invalid input: table_stats table path cannot be NULL
+select o.id, g.table_name from null_args o cross apply table_stats('table_func_null_arguments.null_args', o.cmd) g order by o.id;
+➤ id[-5,64,0]  ¦  table_name[12,65535,0]  𝄀
+1  ¦  table_func_null_arguments.null_args  𝄀
+2  ¦  table_func_null_arguments.null_args
+select g.table_name from (select cast(null as varchar) as k) o cross apply table_stats('table_func_null_arguments.null_args', o.k, o.k) g;
+➤ table_name[12,65535,0]  𝄀
+table_func_null_arguments.null_args
+select table_name from table_stats('table_func_null_arguments.null_args', null, null) g;
+➤ table_name[12,65535,0]  𝄀
+table_func_null_arguments.null_args
+select table_name from table_stats('table_func_null_arguments.null_args', cast(null as int), cast(null as int)) g;
+➤ table_name[12,65535,0]  𝄀
+table_func_null_arguments.null_args
+select table_name from table_stats('table_func_null_arguments.null_args', 'patch', null) g;
+internal error: patch command requires args
+select count(*) as n from metadata_scan(null, '*') g;
+invalid input: metadata_scan source cannot be NULL
+select count(*) as n from metadata_scan('table_func_null_arguments.null_args', null) g;
+invalid input: metadata_scan column name cannot be NULL
+select count(*) as n from metadata_scan('table_func_null_arguments.null_args.#', null) g;
+invalid input: metadata_scan column name cannot be NULL
+select g.col_name from (select cast(null as varchar) as k) o cross apply metadata_scan(o.k, 'id') g;
+invalid input: metadata_scan source cannot be NULL
+select g.col_name from (select cast(null as varchar) as k) o cross apply metadata_scan('table_func_null_arguments.null_args', o.k) g;
+invalid input: metadata_scan column name cannot be NULL
+select g.* from (select cast(null as bigint) as k) o cross apply fulltext_index_tokenize('{}', 23, o.k, 'abc') g;
+invalid input: fulltext_index_tokenize document id cannot be NULL
+select g.* from (select 7 as k) o cross apply fulltext_index_tokenize('{}', 23, o.k, 'abc') g;
+➤ doc_id[-5,64,0]  ¦  pos[4,32,0]  ¦  word[12,536870911,0]  𝄀
+7  ¦  0  ¦  abc  𝄀
+7  ¦  1  ¦  __DocLen
+select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_create('{}', o.k, 1, 'a') g;
+internal error: fulltext2_create: config is empty
+select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_compact(o.k, 'a', 'b', '1') g;
+invalid input: fulltext2_compact: args cannot be NULL
+select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_compact('a', 'b', 'c', o.k) g;
+invalid input: fulltext2_compact: args cannot be NULL
+select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_compact('a', 'b', 'c', '1', o.k) g;
+invalid input: fulltext2_compact: args cannot be NULL
+select g.* from (select cast(null as varchar) as k) o cross apply fulltext2_compact('a', 'b', 'c', '1', 'true', o.k) g;
+invalid input: fulltext2_compact: args cannot be NULL
+select g.* from (select cast(null as varchar) as k) o cross apply hnsw_create('{"op_type":"vector_l2_ops","m":"16"}', o.k) g;
+invalid input: IndexTableConfig is empty
+select g.* from (select cast(null as varchar) as k) o cross apply ivf_create('{"lists":"1","op_type":"vector_l2_ops"}', o.k) g;
+invalid input: IndexTableConfig is empty
+drop table null_args;

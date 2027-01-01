@@ -3487,10 +3487,7 @@ func (rs *regexpSet) regexp2InstrWithMatchType(
 	if err := validateRegexp2Subject(str); err != nil {
 		return 0, err
 	}
-	startByte, ok := 0, pos >= 1 && len(str) == 0
-	if len(str) != 0 {
-		startByte, ok = regexpSearchStartByte(str, pos, subjectIsBinary)
-	}
+	startByte, ok := regexpInstrSearchStartByte(str, pos, subjectIsBinary)
 	if !ok {
 		return 0, regexp2InvalidInputf("regexp_instr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, regexpSubjectLength(str, subjectIsBinary))
 	}

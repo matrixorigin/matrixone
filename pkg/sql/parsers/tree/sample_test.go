@@ -32,6 +32,20 @@ func TestSampleExprFormat(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "sample(c, 12.5 percent)", String(percentColumn, dialect.MYSQL))
 
+	for _, tc := range []struct {
+		percent float64
+		want    string
+	}{
+		{0.04, "sample(c, 0.04 percent)"},
+		{12.34, "sample(c, 12.34 percent)"},
+		{99.99, "sample(c, 99.99 percent)"},
+		{12.3, "sample(c, 12.3 percent)"},
+	} {
+		percent, err := NewSamplePercentFuncExpression2(tc.percent, false, Exprs{column})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, String(percent, dialect.MYSQL))
+	}
+
 	rowsBlock, err := NewSampleRowsFuncExpression(10, true, nil, "block")
 	require.NoError(t, err)
 	require.Equal(t, "sample(*, 10 rows)", String(rowsBlock, dialect.MYSQL))

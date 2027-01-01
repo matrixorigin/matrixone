@@ -250,14 +250,15 @@ func TestLateGroupFetchQ10(t *testing.T) {
 	require.False(t, lateGroupFetchApplied(lateGroupFetchTPCHPlan(t, q10, 1, "")))
 }
 
-// Among the 22 TPC-H queries only Q10 changes.
+// Both late rules share a hint. Q10 defers the customer columns after
+// top N. At SF100 Q5 and Q9 also defer a label until after grouping.
 func TestLateGroupFetchTPCHPlansUnchanged(t *testing.T) {
 	for _, sf := range []float64{1, 10, 100} {
 		for n := 1; n <= 22; n++ {
 			sql := lateGroupFetchTPCHQuery(t, n)
 			main := lateGroupFetchPlanText(lateGroupFetchTPCHPlan(t, sql, sf, lateGroupFetchOff))
 			late := lateGroupFetchPlanText(lateGroupFetchTPCHPlan(t, sql, sf, ""))
-			if n == 10 && sf > 1 {
+			if n == 10 && sf > 1 || (n == 5 || n == 9) && sf == 100 {
 				require.NotEqual(t, main, late)
 				continue
 			}

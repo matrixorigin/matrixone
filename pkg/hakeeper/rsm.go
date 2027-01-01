@@ -2239,6 +2239,8 @@ func (s *stateMachine) handleClusterDetailsQuery(cfg Config) *pb.ClusterDetails 
 			State:                           state,
 			WorkState:                       info.WorkState,
 			Labels:                          info.Labels,
+			ComputeGroup:                    info.ComputeGroup,
+			ComputeGroupAccount:             info.ComputeGroupAccount,
 			QueryAddress:                    info.QueryAddress,
 			ConfigData:                      info.ConfigData,
 			Resource:                        info.Resource,

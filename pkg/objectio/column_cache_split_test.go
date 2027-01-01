@@ -314,3 +314,35 @@ func TestCloneCachedVectorSplit(t *testing.T) {
 	defer vector.ReleaseVector(cloned)
 	requireSameDictColumn(t, src, cloned)
 }
+
+// The pool must not keep the buffers of large columns, such as the metadata of
+// a large checkpoint.
+func TestLargeColumnScratchIsNotPooled(t *testing.T) {
+	check := func(size int, pooled bool) {
+		scratch, err := getSplitColumnScratch(size)
+		require.NoError(t, err)
+		defer putSplitColumnScratch(scratch)
+		require.Len(t, scratch.buf, size)
+		require.Equal(t, pooled, scratch.free == nil)
+		require.True(t, !pooled || cap(scratch.buf) <= maxPooledScratch)
+	}
+	check(maxPooledScratch, true)
+	check(maxPooledScratch+1, false)
+	for range 100 {
+		check(1, true)
+	}
+}
+
+func TestReadLargeCompressedColumn(t *testing.T) {
+	encoded := make([]byte, maxPooledScratch+splitColumnMinData)
+	for i := range encoded {
+		encoded[i] = byte(i / 100)
+	}
+	compressed := compressTestColumn(t, encoded)
+	allocator := newSizeClassAllocator()
+	require.True(t, splitColumnWorthTrying(len(encoded), allocator))
+	data, err := constructCacheData(context.Background(), nil, compressed, allocator, int64(len(encoded)), compress.Lz4)
+	require.NoError(t, err)
+	defer data.Release()
+	require.Equal(t, encoded, data.Bytes())
+}

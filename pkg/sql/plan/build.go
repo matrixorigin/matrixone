@@ -401,62 +401,6 @@ func bindAndOptimizeReplaceQuery(ctx CompilerContext, stmt *tree.Replace, isPrep
 		return nil, err
 	}
 
-	// Generate DetectSqls for self-referencing FK constraint checks.
-	tblInfo, err := getDmlTableInfo(ctx, tree.TableExprs{stmt.Table}, nil, nil, "replace")
-	if err != nil {
-		return nil, err
-	}
-	// FK checks/actions are all disabled when foreign_key_checks is off, the
-	// same way MySQL skips foreign-key enforcement. Gate every FK SQL below
-	// (self-referencing checks, the RESTRICT pre-check, and the non-self
-	// parent-side actions) under one guard so the behavior is consistent.
-	fkChecksEnabled, err := IsForeignKeyChecksEnabled(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(tblInfo.tableDefs) == 1 &&
-		(len(tblInfo.tableDefs[0].Fkeys) > 0 || len(tblInfo.tableDefs[0].RefChildTbls) > 0) {
-		// The presence or absence of DetectSqls depends on the session's
-		// foreign_key_checks value. Keep the plan FK-sensitive even when the
-		// variable is currently off, otherwise a cached plan built without the
-		// checks could survive after they are enabled.
-		query.HasForeignKeyAction = true
-	}
-	if fkChecksEnabled && len(tblInfo.tableDefs) == 1 {
-		if len(tblInfo.tableDefs[0].RefChildTbls) > 0 {
-			// Parent-side actions are part of the modern REPLACE plan. Keep a
-			// marker solely for the optimistic-transaction fail-closed guard.
-			query.DetectSqls = append(query.DetectSqls, "REPLACE_PARENT_PLAN:")
-		}
-		sqls, err := genSqlsForCheckFKSelfRefer(
-			ctx.GetContext(),
-			tblInfo.objRef[0].SchemaName,
-			tblInfo.tableDefs[0].Name,
-			tblInfo.tableDefs[0].Cols,
-			tblInfo.tableDefs[0].Fkeys,
-		)
-		if err != nil {
-			return nil, err
-		}
-		query.DetectSqls = append(query.DetectSqls, sqls...)
-
-		// Generate pre-check SQLs for parent→child safety (RESTRICT).
-		preCheckSqls, err := genPreCheckSqlsForReplaceFKSelfRefer(
-			ctx.GetContext(),
-			tblInfo.objRef[0].SchemaName,
-			tblInfo.tableDefs[0].Name,
-			tblInfo.tableDefs[0].Cols,
-			tblInfo.tableDefs[0].Fkeys,
-			stmt,
-		)
-		if err != nil {
-			return nil, err
-		}
-		for _, sql := range preCheckSqls {
-			query.DetectSqls = append(query.DetectSqls, "REPLACE_PARENT_CHK:"+sql)
-		}
-	}
-
 	return &Plan{
 		Plan: &plan.Plan_Query{
 			Query: query,

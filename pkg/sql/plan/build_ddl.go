@@ -9351,7 +9351,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 				alterTable.CopyTableDef.Cols,
 				opt.OldColumnName.ColName(),
 			)
-			if col == nil {
+			if col == nil || col.Hidden {
 				return nil, moerr.NewBadFieldError(
 					ctx.GetContext(),
 					opt.OldColumnName.ColNameOrigin(),
@@ -9366,12 +9366,17 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 				continue
 			}
 
+			oldClusterBy := alterTable.CopyTableDef.ClusterBy.GetName()
 			sqls, err := updateRenameColumnInTableDef(
 				ctx,
 				col,
 				alterTable.CopyTableDef,
 				opt,
 			)
+			if err != nil {
+				return nil, err
+			}
+			clusterByRename, err := renameInplaceCompositeClusterByColumn(ctx.GetContext(), alterTable.CopyTableDef, oldClusterBy)
 			if err != nil {
 				return nil, err
 			}
@@ -9407,6 +9412,11 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					},
 				},
 			)
+			if clusterByRename != nil {
+				alterTable.Actions = append(alterTable.Actions, &plan.AlterTable_Action{
+					Action: &plan.AlterTable_Action_AlterRenameColumn{AlterRenameColumn: clusterByRename},
+				})
+			}
 
 		case *tree.AlterTableAlterColumnClause:
 			if err := checkTableType(ctx.GetContext(), tableDef, ""); err != nil {

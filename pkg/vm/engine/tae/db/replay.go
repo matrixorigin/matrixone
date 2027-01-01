@@ -402,8 +402,12 @@ func (replayer *WalReplayer) MakeReplayHandle(
 		}
 		txnCmd := entry.(*txnbase.TxnCmd)
 		txnCmd.Lsn = lsn
-		if txnCmd.Memo != nil && txnCmd.PrepareTS.GE(&replayer.fromTS) {
-			replayer.db.Catalog.PrefetchReplayTables(txnCmd.Memo.GetDirty())
+		if txnCmd.PrepareTS.GE(&replayer.fromTS) {
+			var changed *model.Tree
+			if txnCmd.Memo != nil {
+				changed = txnCmd.Memo.GetDirty()
+			}
+			replayer.db.Catalog.PrefetchReplayTables(txnCmd.Cmds, changed)
 		}
 		// A transaction that is larger than the window waits until it is alone.
 		task := replayTask{cmd: txnCmd, size: min(int64(len(payload)), replayWindowBytes)}
@@ -486,11 +490,11 @@ func (replayer *WalReplayer) OnReplayTxn(cmd txnif.TxnCmd, lsn uint64) {
 }
 
 type replayCommitter interface {
-	Commit(context.Context) error
+	CommitReplay(context.Context) error
 }
 
 func commitReplayTxn(ctx context.Context, txn replayCommitter) {
-	if err := txn.Commit(ctx); err != nil {
+	if err := txn.CommitReplay(ctx); err != nil {
 		panic(err)
 	}
 }

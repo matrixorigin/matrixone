@@ -34,6 +34,7 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -48,6 +49,7 @@ import (
 	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -2195,6 +2197,10 @@ func tempTableSQLExecutor(ctx context.Context, service string) (executor.SQLExec
 func dropPhysicalTempTable(
 	ctx context.Context, exec executor.SQLExecutor, opts executor.Options, db, name string,
 ) error {
+	// Physical DROP takes the lineage lifecycle lock. Cleanup runs outside
+	// the user transaction and must release any sequence dependencies even
+	// when the CN defaults to optimistic transactions.
+	opts = opts.WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC)
 	// These are stored catalog names. Preserve their spelling during parsing.
 	lowerCaseTableNames := int64(0)
 	res, err := exec.Exec(ctx, "DROP TABLE IF EXISTS "+sqlquote.QualifiedIdent(db, name),
@@ -3697,6 +3703,30 @@ func (ses *Session) selectLoginDatabase(ctx context.Context, db string, bh Backg
 	return nil
 }
 
+// checkComputeGroup checks that the account can use this CN, and that this CN
+// has the compute group that the client names. The proxy routes a connection
+// before the account is authenticated, so its connections need the check too.
+func (ses *Session) checkComputeGroup(ctx context.Context, account, userInput string) error {
+	group := clusterservice.LocalComputeGroup(ses.GetService())
+	if !group.Serves(account) {
+		return moerr.NewInternalErrorf(ctx, "this CN does not serve account '%s'", account)
+	}
+	labels, err := ParseLabel(getLabelPart(userInput))
+	if err != nil {
+		// Labels are for the proxy. A direct login has always ignored bad ones.
+		labels = nil
+	}
+	for _, name := range []string{
+		labels[clusterservice.ComputeGroupKey],
+		sessionConnectAttrs(ses)[clusterservice.ComputeGroupKey],
+	} {
+		if name != "" && !strings.EqualFold(name, group.Name) {
+			return moerr.NewInternalErrorf(ctx, "this CN is not in compute group '%s'", name)
+		}
+	}
+	return nil
+}
+
 // AuthenticateUser Verify the user's password, and if the login information contains the database name, verify if the database exists
 func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbName string, authResponse []byte, salt []byte, checkPassword func(pwd []byte, salt []byte, auth []byte) bool) ([]byte, error) {
 	var (
@@ -4100,6 +4130,10 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		}
 
 		return nil, markAuthenticationRejected(moerr.NewInternalError(tenantCtx, "check password failed"))
+	}
+
+	if err = ses.checkComputeGroup(tenantCtx, tenant.GetTenant(), userInput); err != nil {
+		return nil, markAuthenticationRejected(err)
 	}
 
 	if dbName != "" {

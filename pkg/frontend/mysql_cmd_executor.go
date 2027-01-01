@@ -4234,6 +4234,9 @@ func doShowBackendServers(ses *Session, execCtx *ExecCtx) error {
 		for key, value := range s.Labels {
 			labelStr += fmt.Sprintf("%s:%s;", key, strings.Join(value.Labels, ","))
 		}
+		if group := clusterservice.ComputeGroupOf(*s); !group.IsEmpty() {
+			labelStr += fmt.Sprintf("%s:%s;", clusterservice.ComputeGroupKey, group)
+		}
 		row[3] = labelStr
 		mrs.AddRow(row)
 	}
@@ -4244,11 +4247,21 @@ func doShowBackendServers(ses *Session, execCtx *ExecCtx) error {
 	if err != nil {
 		return err
 	}
+	delete(labels, clusterservice.ComputeGroupKey)
 	labels["account"] = tenant
 	se = clusterservice.NewSelector().SelectByLabel(
 		filterLabels(labels), clusterservice.Contain)
 	moc := clusterservice.GetMOCluster(ses.GetService())
 	moc.ForceRefresh(true)
+	// The label rules leave out the CNs with a compute group.
+	appendGroups := func() {
+		moc.GetCNService(clusterservice.NewSelectAll(), func(s metadata.CNService) bool {
+			if group := clusterservice.ComputeGroupOf(s); !group.IsEmpty() && group.Serves(tenant) {
+				appendFn(&s)
+			}
+			return true
+		})
+	}
 	if isSysTenant(tenant) {
 		u := ses.GetTenantInfo().GetUser()
 		// For super use dump and root, we should list all servers.
@@ -4266,9 +4279,11 @@ func doShowBackendServers(ses *Session, execCtx *ExecCtx) error {
 				nil,
 				appendFn,
 			)
+			appendGroups()
 		}
 	} else {
 		route.RouteForCommonTenant(ses.GetService(), se, nil, appendFn)
+		appendGroups()
 	}
 
 	return trySaveQueryResult(execCtx.reqCtx, ses, mrs)
@@ -6305,8 +6320,8 @@ func executeStmtWithWorkspace(ses FeSession,
 
 	//7. pass or commit or rollback txn
 	// Admission errors occur before StartStatement and must not roll back the
-	// previous workspace statement. Enable transaction finalization only for an
-	// explicit COMMIT/ROLLBACK or after transaction admission succeeds.
+	// previous workspace statement. Defer finalization only after admission.
+	// Explicit COMMIT and ROLLBACK complete their transaction directly.
 	finishTxnOnReturn := false
 	defer func() {
 		if e := recover(); e != nil {
@@ -6370,18 +6385,10 @@ func executeStmtWithWorkspace(ses FeSession,
 		beginStmt = true
 	case *tree.CommitTransaction:
 		execCtx.txnOpt.byCommit = true
-		if stmt.Type == tree.COMPLETION_TYPE_CHAIN {
-			return finishAndChainTxn(ses, execCtx)
-		}
-		finishTxnOnReturn = true
-		return nil
+		return finishExplicitTxn(ses, execCtx, stmt.Type)
 	case *tree.RollbackTransaction:
 		execCtx.txnOpt.byRollback = true
-		if stmt.Type == tree.COMPLETION_TYPE_CHAIN {
-			return finishAndChainTxn(ses, execCtx)
-		}
-		finishTxnOnReturn = true
-		return nil
+		return finishExplicitTxn(ses, execCtx, stmt.Type)
 	case *tree.SavePoint, *tree.ReleaseSavePoint:
 		return nil
 	case *tree.RollbackToSavePoint:
@@ -7632,6 +7639,11 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		ses.ClearDDLOwnerRoleID()
 		if err != nil {
 			return err
+		}
+		if execCtx.releaseConnection {
+			// RELEASE already sent the terminal OK. Do not execute or even
+			// stage another statement from this request.
+			return nil
 		}
 		if _, ok := stmt.(*tree.CallStmt); ok &&
 			isTopLevelClientStatement(ses, execCtx, currentInput) &&

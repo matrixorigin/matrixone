@@ -199,10 +199,12 @@ func constructDictCacheData(
 ) (fscache.Data, error) {
 	raw := data
 	if algo == compress.Lz4 {
-		scratch := getSplitColumnScratch(int(size))
+		scratch, err := getSplitColumnScratch(int(size))
+		if err != nil {
+			return nil, err
+		}
 		defer putSplitColumnScratch(scratch)
-		var err error
-		if raw, err = compress.Decompress(data, *scratch, compress.Lz4); err != nil {
+		if raw, err = compress.Decompress(data, scratch.buf, compress.Lz4); err != nil {
 			return nil, err
 		}
 	}

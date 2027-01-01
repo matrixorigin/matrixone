@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 
@@ -305,17 +306,19 @@ func withoutCopy(ctx context.Context) context.Context {
 // ScanSysTable visits snapshot-visible rows one block at a time. The callback
 // must copy anything it retains; the batch is released before the next block.
 func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
-	return ScanSysTableByKey(ctx, entry, readTxn, "", nil, visit)
+	return ScanSysTableByKey(ctx, entry, readTxn, nil, "", nil, visit)
 }
 
 // ScanSysTableByKey is ScanSysTable for the rows with the given key in a column.
 // For a column of strings the key is a prefix. It reads that column only, in the
 // blocks that can have the key by their zone maps, and the other columns of the
-// blocks that have it.
+// blocks that have it. If columns is not empty, it reads only these, and the
+// other vectors that visit gets are nil.
 func ScanSysTableByKey(
 	ctx context.Context,
 	entry *catalog.TableEntry,
 	readTxn txnif.AsyncTxn,
+	columns []string,
 	column string,
 	key []byte,
 	visit func(*batch.BatchWithDeletes, int) error,
@@ -328,7 +331,7 @@ func ScanSysTableByKey(
 	defer it.Release()
 	colIdxes := make([]int, 0, len(schema.ColDefs))
 	for _, col := range schema.ColDefs {
-		if col.IsPhyAddr() {
+		if col.IsPhyAddr() || len(columns) > 0 && col.Name != column && !slices.Contains(columns, col.Name) {
 			continue
 		}
 		colIdxes = append(colIdxes, col.Idx)
@@ -386,16 +389,26 @@ func ScanSysTableByKey(
 			}
 			err = func() error {
 				defer bat.Close()
+				// The columns stay at their positions in the schema.
+				rows := bat
+				if len(columns) > 0 {
+					rows = &batch.BatchWithDeletes{Deletes: bat.Deletes}
+					rows.Vecs = make([]*vector.Vector, len(schema.ColDefs))
+					for i, idx := range colIdxes {
+						rows.Vecs[idx] = bat.Vecs[i]
+					}
+					rows.SetRowCount(bat.Length())
+				}
 				for row := from; row < min(to, bat.Length()); row++ {
 					if row%1024 == 0 {
 						if err := ctx.Err(); err != nil {
 							return context.Cause(ctx)
 						}
 					}
-					if bat.IsDeleted(row) || keyIdx >= 0 && !bytes.HasPrefix(bat.Vecs[keyIdx].GetRawBytesAt(row), key) {
+					if bat.IsDeleted(row) || keyIdx >= 0 && !bytes.HasPrefix(rows.Vecs[keyIdx].GetRawBytesAt(row), key) {
 						continue
 					}
-					if err := visit(bat, row); err != nil {
+					if err := visit(rows, row); err != nil {
 						return err
 					}
 				}
