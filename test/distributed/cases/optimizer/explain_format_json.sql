@@ -5,6 +5,12 @@ use issue_28301;
 create table t(id int primary key, v int);
 insert into t values (1, 10), (2, 20);
 
+-- TREE and the default format both expose the compact text plan.
+-- @regex("(?s)Project.*Values Scan",true)
+explain format=TREE select 1;
+-- @regex("(?s)Project.*Values Scan",true)
+explain select 1;
+
 -- The SQL result is one row containing a JSON document with both contracts.
 -- @regex("(?s)query_block.*select_id.*matrixone.*schema_version.*table_name.*issue_28301[.]t",true)
 explain format=json select * from t where id = 1;
