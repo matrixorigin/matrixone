@@ -483,19 +483,45 @@ func baseDocCountAndBytes(sqlproc *sqlexec.SqlProcess, cfg TableConfig) (ndoc in
 	return ndoc, bytes, nil
 }
 
-// checkBaseLoadBudgetFor is the budget decision itself, over an already-counted ndoc.
-func checkBaseLoadBudgetFor(sqlproc *sqlexec.SqlProcess, cfg TableConfig, ndoc int64) error {
-	need := ndoc * estBytesPerDocLoad
-	avail := int64(system.MemoryTotal())*8/10 - int64(system.MemoryGolang())
-	if need > avail {
-		return moerr.NewInternalError(sqlproc.GetContext(), fmt.Sprintf(
+// availHeapBudget returns 80% of memTotal minus current Go heap usage without
+// signed int64 multiplication overflow even if memTotal is near MaxUint64.
+func availHeapBudget(memTotal uint64, goHeap int) int64 {
+	budget := memTotal / 10 * 8
+	if budget > math.MaxInt64 {
+		budget = math.MaxInt64
+	}
+	if goHeap < 0 {
+		goHeap = 0
+	}
+	return int64(budget) - int64(goHeap)
+}
+
+func checkBaseLoadBudgetWithMem(ctx context.Context, cfg TableConfig, ndoc int64, memTotal uint64, goHeap int) error {
+	avail := availHeapBudget(memTotal, goHeap)
+	// Compare before multiplying: an overflowing or negative doc count must
+	// never wrap below avail and admit a doomed load.
+	if ndoc < 0 || (ndoc > 0 && (avail <= 0 || ndoc > avail/estBytesPerDocLoad)) {
+		var needMB int64
+		if ndoc > 0 {
+			if ndoc > math.MaxInt64/estBytesPerDocLoad {
+				needMB = math.MaxInt64 >> 20
+			} else {
+				needMB = (ndoc * estBytesPerDocLoad) >> 20
+			}
+		}
+		return moerr.NewInternalError(ctx, fmt.Sprintf(
 			"fulltext2 index %s.%s needs ~%d MB of heap for %d docs' metadata but only ~%d MB is free "+
 				"(MemoryTotal*0.8 - Go heap). If the index has many deleted rows, MERGE "+
 				"(ALTER TABLE ... ALTER REINDEX ... MERGE) reclaims them and may bring it under budget; "+
 				"otherwise the live index is too large for this CN — add memory",
-			cfg.DbName, cfg.IndexTable, need>>20, ndoc, avail>>20))
+			cfg.DbName, cfg.IndexTable, needMB, ndoc, avail>>20))
 	}
 	return nil
+}
+
+// checkBaseLoadBudgetFor is the budget decision itself, over an already-counted ndoc.
+func checkBaseLoadBudgetFor(sqlproc *sqlexec.SqlProcess, cfg TableConfig, ndoc int64) error {
+	return checkBaseLoadBudgetWithMem(sqlproc.GetContext(), cfg, ndoc, memTotalFn(), memGolangFn())
 }
 
 // LoadAllBases loads every tag=0 base sub-index listed in the metadata table.
@@ -774,8 +800,14 @@ func tailLoadBudget(sqlproc *sqlexec.SqlProcess, cfg TableConfig, reservedAhead 
 		return 0, err
 	}
 	promised := max(reservedAhead, 0)
-	avail := int64(memTotalFn())*8/10 - int64(memGolangFn()) - promised
-	if need > avail {
+	baseAvail := availHeapBudget(memTotalFn(), memGolangFn())
+	var avail int64
+	if baseAvail < 0 && promised > baseAvail-math.MinInt64 {
+		avail = math.MinInt64
+	} else {
+		avail = baseAvail - promised
+	}
+	if need < 0 || (need > 0 && (avail <= 0 || need > avail)) {
 		// The figure is EXACT for frames that recorded their size and an UPPER BOUND for any
 		// chunk no frame row covers -- a tail written before the rows existed is bounded at the
 		// cap each chunk was written under, which overstates a tail of many small frames. That

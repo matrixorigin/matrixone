@@ -70,6 +70,17 @@ func (s *streamSink) done() bool {
 	return s.stopped || (s.halt != nil && s.halt.Load())
 }
 
+// fail records a non-emit decode error and stops all workers on this stream.
+func (s *streamSink) fail(err error) {
+	if s.err == nil {
+		s.err = err
+	}
+	s.stopped = true
+	if s.halt != nil {
+		s.halt.Store(true)
+	}
+}
+
 // fork returns a sink with s's output settings that hands its batches to emit.
 func (s *streamSink) fork(emit func(out *vectorindex.SearchOutput) error, halt *atomic.Bool) *streamSink {
 	return &streamSink{emit: emit, pkType: s.pkType, fixedW: s.fixedW, wantInclude: s.wantInclude,
@@ -187,7 +198,11 @@ func (s *Segment) streamWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, 
 		return
 	}
 	avgDocLen := gs.avgdl(s)
-	iters := s.buildWandIters(clauses, algo, gs, avgDocLen, &sink.scratch)
+	iters, err := s.buildWandIters(clauses, algo, gs, avgDocLen, &sink.scratch)
+	if err != nil {
+		sink.fail(err)
+		return
+	}
 	defer releaseWandIters(iters) // recycle the per-cursor block buffers
 	if len(iters) == 0 || sink.done() {
 		return
@@ -207,7 +222,12 @@ func (s *Segment) streamWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, 
 			for _, it := range iters {
 				if it.doc() == minDoc {
 					// tf-aware, same as searchWAND / evalClause (fulltext2 keeps real tf).
-					score += it.weight * s.scoreTerm(algo, float64(it.tf()), it.idf2, minDoc, avgDocLen)
+					tf := it.tf()
+					if it.err != nil {
+						sink.fail(it.err)
+						return
+					}
+					score += it.weight * s.scoreTerm(algo, float64(tf), it.idf2, minDoc, avgDocLen)
 				}
 			}
 			sink.pushPk(s, minDoc, score)
@@ -216,7 +236,17 @@ func (s *Segment) streamWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, 
 			if it.doc() == minDoc {
 				it.idx++
 				it.refresh() // keep the cached doc() in sync with idx
+				if it.err != nil {
+					sink.fail(it.err)
+					return
+				}
 			}
+		}
+	}
+	for _, it := range iters {
+		if it.err != nil {
+			sink.fail(it.err)
+			return
 		}
 	}
 }

@@ -49,7 +49,9 @@ func buildDAATTestSegment(t testing.TB, parser string, docs []daatTestDoc) *Segm
 	for _, doc := range docs {
 		wp, ok := words[doc.text]
 		if !ok {
-			wp = tokenize(doc.text)
+			var err error
+			wp, err = tokenize(doc.text)
+			require.NoError(t, err)
 			words[doc.text] = wp
 		}
 		b.SetDoc(doc.pk, wp, []any{doc.include})

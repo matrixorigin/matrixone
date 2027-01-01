@@ -279,7 +279,8 @@ func TestCreateAndIscpAgreeOnTerms(t *testing.T) {
 		require.NoError(t, err)
 		tokenize, err := CdcTokenizerWithJSONOptions(ParserJSON, opt)
 		require.NoError(t, err)
-		iscp := tokenize(EncodeJSONTermCarrier(iscpTerms))
+		iscp, err := tokenize(EncodeJSONTermCarrier(iscpTerms))
+		require.NoError(t, err)
 
 		require.Equal(t, create, iscp, "CREATE and ISCP must agree (opt=%+v)", opt)
 		require.NotEmpty(t, create)
@@ -323,7 +324,9 @@ func TestNonTupleParsersUnchanged(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, tokenize)
 		// it must NOT be the carrier decoder: plain text still tokenizes as text
-		require.NotEmpty(t, tokenize("hello world"))
+		gotWords, err := tokenize("hello world")
+		require.NoError(t, err)
+		require.NotEmpty(t, gotWords)
 	}
 }
 

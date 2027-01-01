@@ -137,7 +137,7 @@ func readBytes(r io.ReadCloser, limit int) ([]byte, error) {
 		return nil, err
 	}
 	if len(data) > limit {
-		return nil, moerr.NewInternalErrorNoCtx("Data too long for blob")
+		return nil, moerr.NewDataTruncatedNoCtx("blob", "Data too long for blob")
 	}
 	if closeErr != nil {
 		return nil, closeErr
