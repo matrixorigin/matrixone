@@ -19,6 +19,14 @@ select a.id, (select count(*) from (select +id group by grouping sets ((id), ())
 select a.id, (with c as (select +id group by id having id = 2) select count(*) from c c1, c c2) as n from w a order by a.id;
 select a.id, (with c as (select -id as id order by id + 1 limit 1) select count(*) from c c1, c c2) as n from w a order by a.id;
 
+-- the same when the block has repeated aliases
+select a.id, (with c as (select -id as id, 1 as z, 2 as z order by id + 1 limit 1) select count(*) from c c1, c c2) as n from w a order by a.id;
+select a.id, (with c as (select id as id, -id as id from w b where b.id > a.id order by id + 1 limit 1) select count(*) from c c1, c c2) as n from w a order by a.id;
+prepare p from 'select a.id, (select q.m from (select -k as k, b.id as m, 1 as z, 2 as z from (select id from w) b order by k * b.id, m limit 1) q) as n from w a order by a.id';
+execute p;
+execute p;
+deallocate prepare p;
+
 -- a prepared statement that runs twice
 prepare p from 'select a.id, (select count(*) from (select +id group by id having id = 2) q) as n from w a order by a.id';
 execute p;

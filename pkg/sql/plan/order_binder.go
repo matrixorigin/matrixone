@@ -345,9 +345,8 @@ func qualifyOrderExpression(
 		qualified, err := ctx.qualifyColumnNames(qualified, NoAlias)
 		return qualified, orderAliasMap, err
 	}
-	for _, item := range orderAliasMap {
-		item.astExpr = cloneTreeExpr(item.astExpr)
-	}
+	// Expand to the select items themselves, not to copies. A later bind of this
+	// block recognizes the selected output by the identity of its expression.
 	orderCtx := *ctx
 	orderCtx.aliasMap = orderAliasMap
 	qualified, err := orderCtx.qualifyColumnNames(qualified, AliasAfterColumn)

@@ -37,6 +37,12 @@ func TestQueryBlockBoundTwiceKeepsSelectItems(t *testing.T) {
 		{"cte read twice", "select (with c as (" + grouped + " having n_nationkey = 1) select count(*) from c c1, c c2) from nation n"},
 		{"order by in cte read twice", `select (with c as (select -n_nationkey as n_nationkey order by n_nationkey + 1 limit 1)
 			select count(*) from c c1, c c2) from nation n`},
+		{"order by with repeated aliases in cte read twice", `select (with c as (select -n_nationkey as n_nationkey, 1 as z, 2 as z
+			order by n_nationkey + 1 limit 1) select count(*) from c c1, c c2) from nation n`},
+		{"order by a repeated alias in cte read twice", `select (with c as (select n_nationkey as n_nationkey, -n_nationkey as n_nationkey
+			order by n_nationkey + 1 limit 1) select count(*) from c c1, c c2) from nation n`},
+		{"order by with repeated aliases in single block", `select (select count(*) from (select -n_nationkey as n_nationkey, 1 as z, 2 as z
+			order by n_nationkey + 1 limit 1) q) from nation n`},
 		{"single block", "select (select count(*) from (" + grouped + " having n_nationkey = 1) q) from nation n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
