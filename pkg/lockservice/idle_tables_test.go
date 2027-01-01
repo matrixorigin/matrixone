@@ -297,6 +297,70 @@ func TestReleaseBetweenBindAndLock(t *testing.T) {
 	})
 }
 
+// As above, but the other service gives up before it sends the lock. Nobody
+// releases the table again, so the allocator has to forget it by itself. It must
+// not if the owner uses the table again.
+func TestAbandonedRouteIsReleased(t *testing.T) {
+	runLockServiceTests(t, []string{"s1", "s2"}, func(a *lockTableAllocator, s []*service) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		waitCanRelease(t, s...)
+		expireRoutes(a) // of waitCanRelease
+		const abandoned, used, tables = 1, 2, 2
+		lock := func(table uint64, txn string) pb.LockTable {
+			r, err := s[0].Lock(ctx, table, [][]byte{{1}}, []byte(txn), newTestRowExclusiveOptions())
+			require.NoError(t, err)
+			return r.LockedOn
+		}
+		unlock := func(txn string) {
+			require.NoError(t, s[0].Unlock(ctx, []byte(txn), timestamp.Timestamp{}))
+		}
+		deferred := func() int {
+			a.mu.RLock()
+			defer a.mu.RUnlock()
+			return len(a.mu.deferredReleases)
+		}
+		for table := uint64(1); table <= tables; table++ {
+			lock(table, "t1")
+			unlock("t1")
+			_, err := s[1].getLockTableWithCreate(ctx, 0, table, nil, pb.Sharding_None)
+			require.NoError(t, err)
+		}
+		sweepUntilIdle(s[0])
+		sweepUntilIdle(s[1])
+		require.Zero(t, serviceTables(s[0]))
+		require.Zero(t, serviceTables(s[1]))
+		require.Equal(t, tables, deferred())
+
+		// Too early: a lock can still be on its way.
+		a.releaseDeferred(time.Now())
+		require.Equal(t, tables, deferred())
+
+		bind := lock(used, "t2")
+		require.Equal(t, 1, deferred())
+		a.releaseDeferred(time.Now().Add(2 * recentRouteTime))
+		require.Zero(t, deferred())
+		require.False(t, a.GetLatest(0, abandoned).Valid)
+		require.Equal(t, bind, a.GetLatest(0, used))
+		committing := []pb.LockTable{bind}
+		invalid, err := a.Valid(s[0].serviceID, []byte("t2"), committing)
+		require.NoError(t, err)
+		require.Empty(t, invalid)
+		unlock("t2")
+
+		// A release during a commit waits for it in the same way.
+		expireRoutes(a)
+		sweepUntilIdle(s[0])
+		a.releaseDeferred(time.Now())
+		require.Equal(t, 1, deferred())
+		require.Equal(t, bind, a.GetLatest(0, used))
+		a.FinishCommit(s[0].serviceID, []byte("t2"), committing)
+		a.releaseDeferred(time.Now())
+		require.Zero(t, deferred())
+		require.Zero(t, allocatorTables(a))
+	})
+}
+
 func TestRecentRoutes(t *testing.T) {
 	var routes recentRoutes
 	start := time.Unix(1000, 0)

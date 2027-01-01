@@ -283,10 +283,13 @@ func (s *service) observeForgottenDefChange(at timestamp.Timestamp) {
 	}
 }
 
-// releaseLockTables forgets binds that their service no longer uses, but not if
-// another service got one just before and can still send a lock with it. The
+// releaseLockTables forgets binds that their service no longer uses. The
 // version of a later bind of the same table must be higher, so that a delayed
 // commit with the old one stays invalid.
+//
+// If another service got the bind just before, it can still send a lock with it.
+// Such a bind is forgotten later by releaseDeferred, as its owner does not
+// release it again, unless the owner gets it again first.
 func (l *lockTableAllocator) releaseLockTables(
 	b *serviceBinds,
 	tables []pb.LockTable,
@@ -294,8 +297,6 @@ func (l *lockTableAllocator) releaseLockTables(
 ) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b.Lock()
-	defer b.Unlock()
 	if l.mu.services[b.serviceID] != b {
 		return
 	}
@@ -304,15 +305,43 @@ func (l *lockTableAllocator) releaseLockTables(
 	}
 	now := time.Now()
 	for _, table := range tables {
-		old, ok := l.mu.lockTables[table.Group][table.Table]
-		if !ok || !old.Valid || old.Changed(table) || old.ServiceID != b.serviceID ||
-			l.mu.recentRoutes.has(old, now) || l.waitForBindCommit(old) != nil {
-			continue
+		if table.ServiceID == b.serviceID && !l.releaseLocked(table, now) {
+			if l.mu.deferredReleases == nil {
+				l.mu.deferredReleases = make(map[routeKey]pb.LockTable)
+			}
+			l.mu.deferredReleases[routeKey{table.Group, table.Table}] = table
 		}
-		deleteFromGroup(l.mu.lockTables, table)
-		deleteFromGroup(b.groupTables, table)
-		l.mu.nextVersion = max(l.mu.nextVersion, old.Version+1)
 	}
+}
+
+// releaseDeferred forgets the binds that releaseLockTables had to keep.
+func (l *lockTableAllocator) releaseDeferred(now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for key, table := range l.mu.deferredReleases {
+		if l.releaseLocked(table, now) {
+			delete(l.mu.deferredReleases, key)
+		}
+	}
+}
+
+// releaseLocked returns false if the bind has to be kept for now. There is
+// nothing to do if it is no longer the bind of the table.
+func (l *lockTableAllocator) releaseLocked(table pb.LockTable, now time.Time) bool {
+	old, ok := l.mu.lockTables[table.Group][table.Table]
+	b := l.mu.services[table.ServiceID]
+	if !ok || !old.Valid || old.Changed(table) || b == nil {
+		return true
+	}
+	if l.mu.recentRoutes.has(old, now) || l.waitForBindCommit(old) != nil {
+		return false
+	}
+	deleteFromGroup(l.mu.lockTables, table)
+	b.Lock()
+	deleteFromGroup(b.groupTables, table)
+	b.Unlock()
+	l.mu.nextVersion = max(l.mu.nextVersion, old.Version+1)
+	return true
 }
 
 func (l *lockTableAllocator) getForgottenDefChange() timestamp.Timestamp {

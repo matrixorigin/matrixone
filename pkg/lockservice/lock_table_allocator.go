@@ -86,6 +86,7 @@ type lockTableAllocator struct {
 		nextVersion        uint64
 		forgottenDefChange timestamp.Timestamp
 		recentRoutes       recentRoutes
+		deferredReleases   map[routeKey]pb.LockTable
 	}
 	// retiredServices is a fail-closed tombstone for service identities whose
 	// bind object was removed. A missing bind alone is not evidence that a CN
@@ -903,8 +904,13 @@ func (l *lockTableAllocator) registerBind(binds *serviceBinds, req pb.GetBindReq
 	}
 	if old, ok := l.mu.lockTables[req.Group][req.Table]; ok {
 		bind, pending := l.tryRebindLocked(binds, req.Group, old, req.Table)
-		if pending == nil && bind.Valid && bind.ServiceID != binds.serviceID {
-			l.mu.recentRoutes.add(bind, time.Now())
+		if pending == nil && bind.Valid {
+			if bind.ServiceID == binds.serviceID {
+				// The owner uses the table again.
+				delete(l.mu.deferredReleases, routeKey{bind.Group, bind.Table})
+			} else {
+				l.mu.recentRoutes.add(bind, time.Now())
+			}
 		}
 		return bind, pending
 	}
@@ -1012,6 +1018,7 @@ func (l *lockTableAllocator) checkInvalidBinds(ctx context.Context) {
 			l.logger.Debug("check lock service invalid task stopped")
 			return
 		case <-timer.C:
+			l.releaseDeferred(time.Now())
 			timeoutBinds := l.getTimeoutBinds(time.Now())
 			if len(timeoutBinds) > 0 {
 				l.logger.Info("get timeout services",
