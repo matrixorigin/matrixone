@@ -1820,12 +1820,16 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 			stmt, err := mysql.ParseOneWithSQLMode(t.Context(), fmt.Sprintf(`create table scalar_roundtrip (
 				id int primary key, flag bool default null,
 				enabled boolean not null default true, disabled bool default false,
-				n int unsigned, amount decimal(10,2), integer_flag tinyint(1),
+				n int unsigned, amount decimal(10,2), integer_flag tinyint(1), plain_flag tinyint,
 				empty_enum enum(''), enum_flag enum(%s), set_flag set(%s))`, tc.members, tc.members), 1, tc.mode)
 			require.NoError(t, err)
 			t.Cleanup(stmt.Free)
 			p := mustBuildPlan(t, ctx, stmt)
 			original := p.GetDdl().GetCreateTable().GetTableDef()
+			flag := FindColumn(original.Cols, "integer_flag").Typ
+			require.Equal(t, int32(types.T_int8), flag.Id)
+			require.EqualValues(t, 1, flag.Width)
+			require.EqualValues(t, 8, FindColumn(original.Cols, "plain_flag").Typ.Width)
 			enumType := FindColumn(original.Cols, "enum_flag").Typ
 			members, err := types.DecodeEnumMembers(enumType.Enumvalues, enumType.GetEnumEncoding())
 			require.NoError(t, err)
@@ -1843,6 +1847,8 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 					t.Cleanup(rewritten.Free)
 				}
 				require.Contains(t, sql, "`flag` boolean DEFAULT NULL")
+				require.Contains(t, sql, "`integer_flag` tinyint(1) DEFAULT NULL")
+				require.Contains(t, sql, "`plain_flag` tinyint DEFAULT NULL")
 				require.Contains(t, sql, "`empty_enum` enum('')")
 				parsed, err := mysql.ParseOneWithSQLMode(t.Context(), sql, 1, replayMode)
 				require.NoError(t, err)
@@ -1850,7 +1856,7 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 					defer parsed.Free()
 					replayed := mustBuildPlan(t, ctx, parsed)
 					cols := replayed.GetDdl().GetCreateTable().GetTableDef().Cols
-					for _, name := range []string{"flag", "enabled", "disabled", "n", "amount", "integer_flag", "empty_enum", "enum_flag", "set_flag"} {
+					for _, name := range []string{"flag", "enabled", "disabled", "n", "amount", "integer_flag", "plain_flag", "empty_enum", "enum_flag", "set_flag"} {
 						before, after := FindColumn(original.Cols, name), FindColumn(cols, name)
 						require.NotNil(t, after, name)
 						require.Equal(t, before.Typ, after.Typ, name)

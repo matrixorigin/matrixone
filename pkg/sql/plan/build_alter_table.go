@@ -138,6 +138,15 @@ func alterCopyPartitionKeyValuesUnchanged(old, new *TableDef, sourceColumns map[
 	return true
 }
 
+// Signed TINYINT uses Width for JDBC display metadata. ALTER must compare
+// the integer domain without losing that metadata from the column definition.
+func alterStorageWidth(t *Type) int32 {
+	if t.Id == int32(types.T_int8) {
+		return types.T_int8.ToType().Width
+	}
+	return t.Width
+}
+
 func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 	if oldCol == nil || newCol == nil {
 		return false
@@ -154,7 +163,7 @@ func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 		oldTyp.CollationVersion == newTyp.CollationVersion &&
 		oldTyp.NotNullable == newTyp.NotNullable &&
 		oldTyp.AutoIncr == newTyp.AutoIncr &&
-		oldTyp.Width == newTyp.Width &&
+		alterStorageWidth(&oldTyp) == alterStorageWidth(&newTyp) &&
 		oldTyp.Scale == newTyp.Scale &&
 		oldTyp.Table == newTyp.Table &&
 		oldTyp.Enumvalues == newTyp.Enumvalues &&
@@ -1358,7 +1367,7 @@ func AlterCopyAffectedForeignKeyColumns(
 		}
 		// Capacity widening can preserve a direct key while changing the
 		// inferred type and result of a dependent generated expression.
-		if keyValuesMayChange || originalCol.Typ.Width != copyCol.Typ.Width || generatedDefinitionChanged {
+		if keyValuesMayChange || alterStorageWidth(&originalCol.Typ) != alterStorageWidth(&copyCol.Typ) || generatedDefinitionChanged {
 			seeds[originalCol.Name] = struct{}{}
 		}
 	}
@@ -1405,7 +1414,7 @@ func alterCopyForeignKeyColumnMayChangeValues(source, target Type) bool {
 		isAttributedDecimalPlanType(source) != isAttributedDecimalPlanType(target) {
 		return true
 	}
-	if source.Width == target.Width {
+	if alterStorageWidth(&source) == alterStorageWidth(&target) {
 		return false
 	}
 	if source.Width < target.Width {
@@ -2503,7 +2512,7 @@ func storageAgnosticType(
 
 	// For every other type, only a byte-for-byte identical storage layout can
 	// avoid a COPY. Attribute changes are checked separately below.
-	ok = oTy.Width == nTy.Width
+	ok = alterStorageWidth(&oTy) == alterStorageWidth(&nTy)
 	return
 }
 
@@ -2724,7 +2733,7 @@ func alterColumnPreservesDefaultSemantics(
 	}
 	oTy := oCol.Typ
 	if oTy.Id != nTy.Id ||
-		oTy.Width != nTy.Width ||
+		alterStorageWidth(&oTy) != alterStorageWidth(&nTy) ||
 		oTy.Scale != nTy.Scale ||
 		oTy.Enumvalues != nTy.Enumvalues ||
 		oTy.EnumCollation != nTy.EnumCollation ||

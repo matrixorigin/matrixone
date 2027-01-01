@@ -72,7 +72,12 @@ func FormatSQLColumnType(t Type) (string, bool) {
 	case T_rune1, T_rune2, T_rune3, T_rune4:
 		// shown as the CHAR(N) / VARCHAR(N) it stands for
 		return FormatSQLColumnType(t.RuneStringType())
-	case T_int8, T_int16, T_int32, T_int64, T_uint8, T_uint16, T_uint32, T_uint64,
+	case T_int8:
+		if t.Width == 1 {
+			return "TINYINT(1)", true
+		}
+		return name, true
+	case T_int16, T_int32, T_int64, T_uint8, T_uint16, T_uint32, T_uint64,
 		T_date, T_year, T_json, T_uuid, T_datalink:
 		return name, true
 	default:
