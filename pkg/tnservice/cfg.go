@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
@@ -118,6 +119,9 @@ type Config struct {
 
 	// RPC configuration
 	RPC rpc.Config `toml:"rpc"`
+
+	// Security sets which connections between CNs and the TN use mutual TLS.
+	Security morpc.SecurityConfig `toml:"security"`
 
 	Ckp struct {
 		FlushInterval          toml.Duration `toml:"flush-interval"`
