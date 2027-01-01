@@ -3036,3 +3036,33 @@ func TestHAKeeperGCReaderRetirement(t *testing.T) {
 	fence("cn", 3)
 	require.Contains(t, s.state.GCReaders, uint64(3))
 }
+
+func TestCNComputeGroup(t *testing.T) {
+	tsm := NewStateMachine(0, 1).(*stateMachine)
+	heartbeat := func(account, group string) {
+		hb := pb.CNStoreHeartbeat{UUID: "cn1", ComputeGroup: group, ComputeGroupAccount: account}
+		data, err := hb.Marshal()
+		require.NoError(t, err)
+		_, err = tsm.Update(sm.Entry{Cmd: GetCNStoreHeartbeatCmd(data)})
+		require.NoError(t, err)
+	}
+	check := func(account, group string) {
+		t.Helper()
+		details, err := tsm.Lookup(&ClusterDetailsQuery{})
+		require.NoError(t, err)
+		cns := details.(*pb.ClusterDetails).CNStores
+		require.Len(t, cns, 1)
+		require.Equal(t, group, cns[0].ComputeGroup)
+		require.Equal(t, account, cns[0].ComputeGroupAccount)
+	}
+	heartbeat("acc1", "g")
+	check("acc1", "g")
+	tsm.state.CNState.UpdateLabel(pb.CNStoreLabel{UUID: "cn1",
+		Labels: map[string]metadata.LabelList{"account": {Labels: []string{"acc2"}}}})
+	check("acc1", "g")
+	// A restart with another config takes effect, also when it removes the group.
+	heartbeat("", "h")
+	check("", "h")
+	heartbeat("", "")
+	check("", "")
+}

@@ -4234,6 +4234,9 @@ func doShowBackendServers(ses *Session, execCtx *ExecCtx) error {
 		for key, value := range s.Labels {
 			labelStr += fmt.Sprintf("%s:%s;", key, strings.Join(value.Labels, ","))
 		}
+		if group := clusterservice.ComputeGroupOf(*s); !group.IsEmpty() {
+			labelStr += fmt.Sprintf("%s:%s;", clusterservice.ComputeGroupKey, group)
+		}
 		row[3] = labelStr
 		mrs.AddRow(row)
 	}
@@ -4244,11 +4247,21 @@ func doShowBackendServers(ses *Session, execCtx *ExecCtx) error {
 	if err != nil {
 		return err
 	}
+	delete(labels, clusterservice.ComputeGroupKey)
 	labels["account"] = tenant
 	se = clusterservice.NewSelector().SelectByLabel(
 		filterLabels(labels), clusterservice.Contain)
 	moc := clusterservice.GetMOCluster(ses.GetService())
 	moc.ForceRefresh(true)
+	// The label rules leave out the CNs with a compute group.
+	appendGroups := func() {
+		moc.GetCNService(clusterservice.NewSelectAll(), func(s metadata.CNService) bool {
+			if group := clusterservice.ComputeGroupOf(s); !group.IsEmpty() && group.Serves(tenant) {
+				appendFn(&s)
+			}
+			return true
+		})
+	}
 	if isSysTenant(tenant) {
 		u := ses.GetTenantInfo().GetUser()
 		// For super use dump and root, we should list all servers.
@@ -4266,9 +4279,11 @@ func doShowBackendServers(ses *Session, execCtx *ExecCtx) error {
 				nil,
 				appendFn,
 			)
+			appendGroups()
 		}
 	} else {
 		route.RouteForCommonTenant(ses.GetService(), se, nil, appendFn)
+		appendGroups()
 	}
 
 	return trySaveQueryResult(execCtx.reqCtx, ses, mrs)

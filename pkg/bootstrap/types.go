@@ -44,7 +44,9 @@ type Service interface {
 	Bootstrap(ctx context.Context) error
 	// BootstrapUpgrade bootstrap upgrade framework
 	BootstrapUpgrade(ctx context.Context) error
-	// UpgradeStatus reports the final catalog commit or an actionable failure.
+	// UpgradeStatus reports if the catalog allows SQL, or an actionable failure.
+	// That is after the final commit, or before if only accounts remain and they
+	// can be upgraded online.
 	UpgradeStatus() (bool, error)
 	// CheckManualUpgradeReadiness rejects an old catalog when automatic
 	// upgrade is disabled and SQL ingress cannot safely be opened.
