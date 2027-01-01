@@ -70,7 +70,7 @@ func TestBuilderReusedKeyLiveness(t *testing.T) {
 	b.SetDoc(key, nil, []any{int64(30)})
 	key[0] = 'c'
 	require.Equal(t, 2, b.NumPostings())
-	require.Equal(t, int64(18), b.NumDataBytes())
+	require.Equal(t, int64(20), b.NumDataBytes()) // 2 pk + 2 terms ("z","w") + 16 include
 	require.Equal(t, []int32{0, 2}, b.docs[1].Positions)
 	require.Equal(t, []string{"z", "w"}, b.docs[1].Terms)
 	require.ErrorContains(t, b.Add("", 3, key), "fulltext2 builder: empty word")

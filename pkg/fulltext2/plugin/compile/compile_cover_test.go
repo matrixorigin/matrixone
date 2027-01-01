@@ -182,11 +182,18 @@ func TestParserFromParams(t *testing.T) {
 
 // include_keys is the json word breaker's persisted shape; absence means keys on.
 func TestJSONTermShapeFromParams(t *testing.T) {
-	require.False(t, jsonTermShapeFromParams(""))
-	require.False(t, jsonTermShapeFromParams("not json"))
-	require.False(t, jsonTermShapeFromParams(`{}`))
-	require.False(t, jsonTermShapeFromParams(`{"include_keys":"true"}`))
-	require.True(t, jsonTermShapeFromParams(`{"include_keys":"false"}`))
+	for _, params := range []string{"", `{}`, `{"parser":"json_value"}`, `{"parser":"json","include_keys":"true"}`} {
+		noKeys, err := jsonTermShapeFromParams(params)
+		require.NoError(t, err)
+		require.False(t, noKeys)
+	}
+	noKeys, err := jsonTermShapeFromParams(`{"parser":"json","include_keys":"false","session_vars":{"cfg":{}}}`)
+	require.NoError(t, err)
+	require.True(t, noKeys)
+	_, err = jsonTermShapeFromParams("not json")
+	require.Error(t, err)
+	_, err = jsonTermShapeFromParams(`{"parser":"json"}`)
+	require.ErrorContains(t, err, "REBUILD")
 }
 
 func TestResolveFulltext2Capacity(t *testing.T) {

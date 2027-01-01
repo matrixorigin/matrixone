@@ -187,3 +187,44 @@ func TestValidateReindexParamsMergePositionFree(t *testing.T) {
 	require.Equal(t, "stop", got[catalog.IndexAlgoParamTokenFilter])
 	require.Equal(t, "true", got[catalog.IndexAlgoParamPositionFree])
 }
+
+func TestJSONFormatUpgradeRequiresRebuild(t *testing.T) {
+	const key = catalog.IndexAlgoParamJSONIncludeKeys
+	h := Hooks{}
+	ctx := newStubCtx()
+	for _, merge := range []bool{false, true} {
+		err := h.HandleReindex(ctx, indexDefs(`{"parser":"json"}`), true, merge)
+		require.ErrorContains(t, err, "REBUILD")
+		require.Empty(t, ctx.sqls, "must not clear or compact any data before format validation")
+	}
+	for _, marker := range []string{"", "invalid", "true", "false"} {
+		old := map[string]string{"parser": "json", "max_index_capacity": "32"}
+		if marker != "" {
+			old[key] = marker
+		}
+		known := marker == "true" || marker == "false"
+		_, err := h.ValidateReindexParams(old, compileplugin.ReindexParamUpdate{Merge: true})
+		if !known {
+			require.ErrorContains(t, err, "REBUILD")
+		} else {
+			require.NoError(t, err)
+		}
+		params, err := h.ValidateReindexParams(old, compileplugin.ReindexParamUpdate{})
+		require.NoError(t, err)
+		require.Equal(t, marker, old[key], "do not mutate the pre-rebuild catalog")
+		require.Equal(t, "32", params["max_index_capacity"])
+		if known {
+			require.Equal(t, marker, params[key])
+		} else {
+			require.Equal(t, "true", params[key])
+		}
+		encoded, err := json.Marshal(params)
+		require.NoError(t, err)
+		ctx = newStubCtx()
+		require.NoError(t, h.HandleReindex(ctx, indexDefs(string(encoded)), true, false))
+		require.Contains(t, ctx.sqls[len(ctx.sqls)-1], "fulltext2_create")
+	}
+	params, err := h.ValidateReindexParams(map[string]string{"parser": "json_value"}, compileplugin.ReindexParamUpdate{Merge: true})
+	require.NoError(t, err)
+	require.NotContains(t, params, key)
+}

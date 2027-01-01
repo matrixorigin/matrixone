@@ -15,8 +15,10 @@
 package fulltext2
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"hash/maphash"
 	"iter"
@@ -24,10 +26,13 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/blevesearch/vellum"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2/tokenfilter"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -370,6 +375,121 @@ func (idx *Index) SearchText(query []byte, tok tokenizer.Tokenizer, algo ScoreAl
 	return idx.SearchPhrase(slots, algo, k, filter), nil
 }
 
+const (
+	prefixDFInlineCap  = 16
+	prefixDFChunkShift = 12
+	prefixDFChunkSize  = 1 << prefixDFChunkShift // 4096 uint32s = 16 KiB per full chunk
+	prefixDFChunkMask  = prefixDFChunkSize - 1
+)
+
+// prefixDFVec stores one segment's aligned global live DF values. The first
+// prefixDFInlineCap entries live inline (zero extra allocations for small
+// segments); larger scans spill into fixed 16 KiB chunks to avoid multi-megabyte
+// slice-doubling churn on broad multi-segment prefix scans.
+type prefixDFVec struct {
+	inline [prefixDFInlineCap]uint32
+	chunks [][]uint32
+	n      int
+}
+
+func (v *prefixDFVec) append(df uint32) {
+	if v.n < prefixDFInlineCap {
+		v.inline[v.n] = df
+		v.n++
+		return
+	}
+	if len(v.chunks) == 0 {
+		first := make([]uint32, 1, 64)
+		first[0] = df
+		v.chunks = [][]uint32{first}
+		v.n++
+		return
+	}
+	last := len(v.chunks) - 1
+	if len(v.chunks[last]) < prefixDFChunkSize {
+		v.chunks[last] = append(v.chunks[last], df)
+		v.n++
+		return
+	}
+	next := make([]uint32, 1, prefixDFChunkSize)
+	next[0] = df
+	v.chunks = append(v.chunks, next)
+	v.n++
+}
+
+func (v *prefixDFVec) len() int {
+	if v == nil {
+		return 0
+	}
+	return v.n
+}
+
+func (v *prefixDFVec) at(i int) uint32 {
+	if i < prefixDFInlineCap {
+		return v.inline[i]
+	}
+	j := i - prefixDFInlineCap
+	return v.chunks[j>>prefixDFChunkShift][j&prefixDFChunkMask]
+}
+
+// resolveFrom replaces dense term IDs stored in [from, v.n) with their
+// accumulated global live DF values in-place. Returns false if any DF
+// overflows uint32.
+func (v *prefixDFVec) resolveFrom(from int, globalDFByID []int64) bool {
+	if from >= v.n {
+		return true
+	}
+	inlineEnd := min(v.n, prefixDFInlineCap)
+	for i := from; i < inlineEnd; i++ {
+		df := globalDFByID[v.inline[i]]
+		if df < 0 || uint64(df) > math.MaxUint32 {
+			return false
+		}
+		v.inline[i] = uint32(df)
+	}
+	if v.n <= prefixDFInlineCap {
+		return true
+	}
+	chunkStart := max(0, from-prefixDFInlineCap)
+	ci := chunkStart >> prefixDFChunkShift
+	off := chunkStart & prefixDFChunkMask
+	for ; ci < len(v.chunks); ci++ {
+		chunk := v.chunks[ci]
+		for j := off; j < len(chunk); j++ {
+			df := globalDFByID[chunk[j]]
+			if df < 0 || uint64(df) > math.MaxUint32 {
+				return false
+			}
+			chunk[j] = uint32(df)
+		}
+		off = 0
+	}
+	return true
+}
+
+// prefixDFEntry stores per-segment global live DF vectors for one query-owned prefix
+// string, built once by an S-way ordered merge across all segments' prefix streams.
+// Storing only uint32 counts aligned with each segment's dictionary order avoids
+// retaining expanded key bytes (e.g. up to 128 KiB json_value leaves), avoids
+// hashing/map overhead, and keeps global DF computation O(1) per dictionary entry
+// across all segments regardless of prefix cardinality.
+type prefixDFEntry struct {
+	mu       sync.Mutex
+	ready    atomic.Bool
+	startKey string // immutable inclusive lower bound of merged range; always starts with prefix
+	segs     []*Segment
+	dfs      []prefixDFVec
+}
+
+func (e *prefixDFEntry) dfsFor(seg *Segment) (*prefixDFVec, bool) {
+	for i, s := range e.segs {
+		if s == seg {
+			return &e.dfs[i], true
+		}
+	}
+	return nil, false
+}
+
 // globalStats carries the corpus-global scoring inputs (N, average doc length, and
 // per-term document frequency) so a boolean query scores every segment on the SAME
 // scale. Without it each segment used its LOCAL N/df, so appending a CDC tail shifted
@@ -387,16 +507,20 @@ type globalStats struct {
 	// worker releases its scratch on a cache miss before the DF walk starts.
 
 	parallelPhraseDF bool
+	hasPrefixDFs     atomic.Bool
 	prefixDFWorkers  int // admitted positional prefix scans with a serial outer walk
 	phraseDFLimit    int // shared stream ceiling, zero for ranked queries
 	phraseDFReserved int
 	phraseDFSlots    int
-	// mu guards dfCache/phraseDfCache. The serial search path never contends; the
-	// parallel multi-segment search (SearchBoolean with threadsSearch) shares ONE gs
-	// across worker goroutines, so every cache read/write is taken under mu. Each df/
-	// phraseDf is still computed at most once (the lock is held across the compute).
-	mu      sync.Mutex
-	dfCache map[string]int
+	// mu guards dfCache/prefixDFs/phraseDfCache/longDFCache/longInMemDFCache. The serial
+	// search path never contends; the parallel multi-segment search (SearchBoolean with
+	// threadsSearch) shares ONE gs across worker goroutines, so every cache read/write is
+	// taken under mu. Each df/phraseDf is still computed at most once (the lock is held
+	// across the compute). Lock ordering: prefixDFEntry.mu may acquire gs.mu on cleanup,
+	// never vice versa.
+	mu        sync.Mutex
+	dfCache   map[string]int
+	prefixDFs map[string]*prefixDFEntry
 	// phraseDfCache memoizes only the corpus-global phrase COUNT per phrase (an int),
 	// never the per-segment hit slices — see phraseDf. Retaining the slices would defeat
 	// the no-LIMIT streaming O(one segment) bound: a low-selectivity phrase over many
@@ -411,6 +535,14 @@ type globalStats struct {
 	// global k-th is ever dropped and the merged top-k is identical with or without it
 	// (and across worker counts). Atomic because the parallel search shares one gs.
 	minScore atomic.Uint32
+
+	// Narrow long-term (> maxTermBytes) prefix DF caches, placed after hot short-term
+	// fields so short-term scans keep identical cache-line layout. Guarded by mu
+	// (longDFEntries and hasLongDFDigest are also read lock-free via atomics).
+	longDFCache      map[[32]byte]int
+	longInMemDFCache map[string]int
+	longDFEntries    atomic.Int32
+	hasLongDFDigest  atomic.Bool
 }
 
 func (idx *Index) newGlobalStats() *globalStats {
@@ -481,6 +613,41 @@ func (gs *globalStats) df(term string) int {
 	return d
 }
 
+// sumLiveDF computes term's corpus-global live document frequency across all segments.
+// Caller holds gs.mu.
+func (gs *globalStats) sumLiveDF(term string, stop func() bool) (int, bool) {
+	d := 0
+	for si, seg := range gs.idx.segments {
+		if stop != nil && stop() {
+			return 0, false
+		}
+		if seg.dict != nil {
+			if gs.idx.liveOrd[si] == nil {
+				// Fully-live loaded segments only need the raw DF header, without
+				// allocating metadata or visiting any posting blocks.
+				df, _ := seg.lookupLoadedDF(term)
+				d += df
+				continue
+			}
+			df, ok := gs.idx.liveLoadedDF(si, seg, term, stop)
+			if !ok {
+				return 0, false
+			}
+			d += df
+			continue
+		}
+		df, ok := gs.idx.liveSinglePhraseDF(si, seg, term, stop)
+		if !ok {
+			return 0, false
+		}
+		d += df
+	}
+	if stop != nil && stop() {
+		return 0, false
+	}
+	return d, true
+}
+
 func (gs *globalStats) dfUntil(term string, stop func() bool) (int, bool) {
 	if stop == nil {
 		stop = gs.stopFn()
@@ -493,26 +660,12 @@ func (gs *globalStats) dfUntil(term string, stop func() bool) (int, bool) {
 	if d, ok := gs.dfCache[term]; ok {
 		return d, true
 	}
-	d := 0
-	for si, seg := range gs.idx.segments {
-		if stop != nil && stop() {
-			return 0, false
-		}
-		if seg.dict != nil && gs.idx.liveOrd[si] == nil {
-			// Fully-live loaded segments only need the raw DF header, without
-			// allocating metadata or visiting any posting blocks.
-			df, _ := seg.lookupLoadedDF(term)
-			d += df
-			continue
-		}
-		df, ok := gs.idx.liveSinglePhraseDF(si, seg, term, stop)
-		if !ok {
-			return 0, false
-		}
-		d += df
-	}
-	if stop != nil && stop() {
+	d, ok := gs.sumLiveDF(term, stop)
+	if !ok {
 		return 0, false
+	}
+	if gs.dfCache == nil {
+		gs.dfCache = make(map[string]int)
 	}
 	gs.dfCache[term] = d
 	return d, true
@@ -527,23 +680,803 @@ func (gs *globalStats) idfFor(seg *Segment, term string, pl *termPostings) float
 	return idfSquared(gs.n, gs.df(term))
 }
 
-// dfBytes is df for a term held as bytes; only a term not yet cached is copied.
+// maxLongPrefixDFCacheEntries bounds the narrow-scan long-term (> maxTermBytes)
+// prefix DF caches per query. Loaded segments key by SHA-256 [32]byte digest
+// (zero raw leaf bytes retained); in-memory segments reuse zero-copy string
+// headers already owned by Segment.sortedTerms. Exceeding either the per-segment
+// long-term merge threshold or this cap switches to the S-way ordered merge.
+const maxLongPrefixDFCacheEntries = 4096
+
+// dfBytes is df for a term held as bytes. Keys <= maxTermBytes share dfCache
+// (zero-copy map lookup on hit). Longer keys (> maxTermBytes) reuse any
+// explicit-term entry already in dfCache and otherwise memoize in the bounded
+// SHA-256 digest cache (longDFCache) without pinning raw long dictionary strings
+// in globalStats. Broad prefix expansions switch to prefixDFsForSegment (S-way
+// ordered merge) once a segment exceeds the merge threshold or the bounded cache
+// fills.
 func (gs *globalStats) dfBytes(term []byte) int {
+	if gs.stop != nil && gs.stop() {
+		return 0
+	}
+	if len(term) > maxTermBytes {
+		return gs.dfLongBytes(term)
+	}
 	gs.mu.Lock()
 	d, ok := gs.dfCache[string(term)]
 	gs.mu.Unlock()
 	if ok {
 		return d
 	}
-	return gs.df(string(term))
+	return gs.dfBytesSlow(term)
 }
 
-// idfForDFBytes is idfForDF for a term held as bytes.
-func (gs *globalStats) idfForDFBytes(seg *Segment, term []byte, df int) float64 {
-	if gs == nil {
-		return idfSquared(seg.N, df)
+func (gs *globalStats) dfBytesSlow(term []byte) int {
+	stop := gs.stop
+	if stop != nil && stop() {
+		return 0
 	}
-	return idfSquared(gs.n, gs.dfBytes(term))
+	gs.mu.Lock()
+	if stop != nil && stop() {
+		gs.mu.Unlock()
+		return 0
+	}
+	if d, ok := gs.dfCache[string(term)]; ok {
+		gs.mu.Unlock()
+		return d
+	}
+	key := string(term)
+	d, ok := gs.sumLiveDF(key, stop)
+	if !ok {
+		gs.mu.Unlock()
+		return 0
+	}
+	if gs.dfCache == nil {
+		gs.dfCache = make(map[string]int)
+	}
+	gs.dfCache[key] = d
+	gs.mu.Unlock()
+	return d
+}
+
+// dfLongBytes computes and memoizes live DF for a loaded-segment long term
+// (> maxTermBytes) keyed by its SHA-256 digest (computed outside gs.mu), so
+// narrow long-term prefix scans avoid both repeated S-segment walks and a
+// redundant vellum FSTIterator pass without retaining raw leaf strings.
+func (gs *globalStats) dfLongBytes(term []byte) int {
+	stop := gs.stop
+	if stop != nil && stop() {
+		return 0
+	}
+	digest := sha256.Sum256(term)
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	if stop != nil && stop() {
+		return 0
+	}
+	if d, ok := gs.longDFCache[digest]; ok {
+		return d
+	}
+	if d, ok := gs.dfCache[string(term)]; ok {
+		return d
+	}
+	if d, ok := gs.longInMemDFCache[string(term)]; ok {
+		return d
+	}
+	key := string(term)
+	d, ok := gs.sumLiveDF(key, stop)
+	if !ok {
+		return 0
+	}
+	if gs.longDFEntries.Load() < maxLongPrefixDFCacheEntries {
+		if gs.longDFCache == nil {
+			gs.longDFCache = make(map[[32]byte]int)
+		}
+		gs.longDFCache[digest] = d
+		gs.longDFEntries.Add(1)
+		gs.hasLongDFDigest.Store(true)
+	}
+	return d
+}
+
+// dfLongString computes and memoizes live DF for a long (> maxTermBytes) term
+// already held as an immutable Go string in an in-memory segment's sortedTerms,
+// avoiding both heap copies and SHA-256 hashing unless a loaded segment has
+// already populated longDFCache. Callers must enforce stop checks around the call.
+func (gs *globalStats) dfLongString(term string) int {
+	gs.mu.Lock()
+	if d, ok := gs.longInMemDFCache[term]; ok {
+		gs.mu.Unlock()
+		return d
+	}
+	if d, ok := gs.dfCache[term]; ok {
+		gs.mu.Unlock()
+		return d
+	}
+	gs.mu.Unlock()
+	return gs.dfLongStringSlow(term)
+}
+
+func (gs *globalStats) dfLongStringSlow(term string) int {
+	stop := gs.stop
+	if stop != nil && stop() {
+		return 0
+	}
+	var (
+		digest    [32]byte
+		hasDigest bool
+	)
+	if gs.hasLongDFDigest.Load() {
+		digest = sha256.Sum256(util.UnsafeStringToBytes(term))
+		hasDigest = true
+	}
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	if stop != nil && stop() {
+		return 0
+	}
+	if d, ok := gs.longInMemDFCache[term]; ok {
+		return d
+	}
+	if d, ok := gs.dfCache[term]; ok {
+		return d
+	}
+	if hasDigest {
+		if d, ok := gs.longDFCache[digest]; ok {
+			if gs.longDFEntries.Load() < maxLongPrefixDFCacheEntries {
+				if gs.longInMemDFCache == nil {
+					gs.longInMemDFCache = make(map[string]int)
+				}
+				gs.longInMemDFCache[term] = d
+				gs.longDFEntries.Add(1)
+			}
+			return d
+		}
+	}
+	d, ok := gs.sumLiveDF(term, stop)
+	if !ok {
+		return 0
+	}
+	if gs.longDFEntries.Load() < maxLongPrefixDFCacheEntries {
+		if gs.longInMemDFCache == nil {
+			gs.longInMemDFCache = make(map[string]int)
+		}
+		gs.longInMemDFCache[term] = d
+		gs.longDFEntries.Add(1)
+	}
+	return d
+}
+
+// evictLongInMemPrefix drops in-memory long-term map headers covered by a
+// published full-prefix S-way merge. Caller must NOT hold entry.mu or gs.mu.
+func (gs *globalStats) evictLongInMemPrefix(prefix string) {
+	gs.mu.Lock()
+	if len(gs.longInMemDFCache) > 0 {
+		var removed int32
+		for k := range gs.longInMemDFCache {
+			if strings.HasPrefix(k, prefix) {
+				delete(gs.longInMemDFCache, k)
+				removed++
+			}
+		}
+		if len(gs.longInMemDFCache) == 0 {
+			gs.longInMemDFCache = nil
+		}
+		if removed > 0 {
+			gs.longDFEntries.Add(-removed)
+		}
+	}
+	gs.mu.Unlock()
+}
+
+// dfShortString is dfBytes for a short (<= maxTermBytes) term already held as
+// a Go string (from an in-memory segment's sortedTerms), avoiding a heap string
+// copy on dfCache miss. Callers must enforce stop checks around the call.
+func (gs *globalStats) dfShortString(term string) int {
+	gs.mu.Lock()
+	d, ok := gs.dfCache[term]
+	gs.mu.Unlock()
+	if ok {
+		return d
+	}
+	return gs.dfShortStringSlow(term)
+}
+
+func (gs *globalStats) dfShortStringSlow(term string) int {
+	stop := gs.stop
+	if stop != nil && stop() {
+		return 0
+	}
+	gs.mu.Lock()
+	if stop != nil && stop() {
+		gs.mu.Unlock()
+		return 0
+	}
+	if d, ok := gs.dfCache[term]; ok {
+		gs.mu.Unlock()
+		return d
+	}
+	d, ok := gs.sumLiveDF(term, stop)
+	if !ok {
+		gs.mu.Unlock()
+		return 0
+	}
+	if gs.dfCache == nil {
+		gs.dfCache = make(map[string]int)
+	}
+	gs.dfCache[term] = d
+	gs.mu.Unlock()
+	return d
+}
+
+// readyPrefixDFsForSegment returns already-computed per-segment prefix DFs and
+// their inclusive startKey without triggering a merge.
+func (gs *globalStats) readyPrefixDFsForSegment(prefix string, seg *Segment) (*prefixDFVec, string, bool) {
+	gs.mu.Lock()
+	entry := gs.prefixDFs[prefix]
+	gs.mu.Unlock()
+	if entry == nil || !entry.ready.Load() {
+		return nil, "", false
+	}
+	dfs, ok := entry.dfsFor(seg)
+	return dfs, entry.startKey, ok
+}
+
+// prefixDFsForSegment returns the precomputed global live DF slice aligned 1-to-1
+// with seg's dictionary-order scan for prefix starting at the returned startKey.
+// The first caller for prefix precomputes global live DFs across all
+// gs.idx.segments from [startKey, prefixSuccessor(prefix)) and caches only the
+// per-segment uint32 DF slices keyed by the query-owned prefix string. When
+// simultaneous loaded-segment FSTIterator key capacity fits within
+// maxPrefixMergeIterKeyBytes, it runs a zero-hash S-way ordered merge; larger
+// key×segment combinations switch to a sequential single-reused-FSTIterator scan
+// so peak heap stays O(1 iterator) independent of segment count. If a subsequent
+// segment encounters a long term or exceeds the merge threshold before an
+// existing entry's startKey, requesting startKey == prefix upgrades once to a
+// full-prefix entry without mutating any already-published entry. Returns
+// ok=false, err=nil when seg is outside gs.idx.segments or a DF exceeds uint32.
+func (gs *globalStats) prefixDFsForSegment(prefix, startKey string, hintKeyLen int, seg *Segment, stop func() bool) (*prefixDFVec, string, bool, error) {
+	if stop == nil {
+		stop = gs.stopFn()
+	}
+	if stop != nil && stop() {
+		return nil, "", false, errStreamStopped
+	}
+	gs.mu.Lock()
+	entry := gs.prefixDFs[prefix]
+	if entry == nil || (startKey == prefix && entry.startKey != prefix) {
+		if gs.idx == nil || !slices.Contains(gs.idx.segments, seg) {
+			gs.mu.Unlock()
+			return nil, "", false, nil
+		}
+		entry = &prefixDFEntry{startKey: startKey}
+		if gs.prefixDFs == nil {
+			gs.prefixDFs = make(map[string]*prefixDFEntry)
+		}
+		gs.prefixDFs[prefix] = entry
+	}
+	gs.mu.Unlock()
+
+	entry.mu.Lock()
+	if stop != nil && stop() {
+		if !entry.ready.Load() {
+			gs.dropUnfinishedPrefixDF(prefix, entry)
+		}
+		entry.mu.Unlock()
+		return nil, "", false, errStreamStopped
+	}
+	if entry.ready.Load() {
+		dfs, ok := entry.dfsFor(seg)
+		entry.mu.Unlock()
+		return dfs, entry.startKey, ok, nil
+	}
+	if gs.idx == nil || !slices.Contains(gs.idx.segments, seg) {
+		gs.dropUnfinishedPrefixDF(prefix, entry)
+		entry.mu.Unlock()
+		return nil, "", false, nil
+	}
+	segs, dfs, ok, err := gs.computePrefixDFs(prefix, entry.startKey, hintKeyLen, stop)
+	if err != nil || !ok {
+		gs.dropUnfinishedPrefixDF(prefix, entry)
+		entry.mu.Unlock()
+		return nil, "", false, err
+	}
+	entry.segs = segs
+	entry.dfs = dfs
+	entry.ready.Store(true)
+	gs.hasPrefixDFs.Store(true)
+	segDFs, found := entry.dfsFor(seg)
+	entry.mu.Unlock()
+	if entry.startKey == prefix && gs.longDFEntries.Load() > 0 {
+		gs.evictLongInMemPrefix(prefix)
+	}
+	return segDFs, entry.startKey, found, nil
+}
+
+// dropUnfinishedPrefixDF removes an aborted prefixDFEntry so cancellation leaves
+// gs.prefixDFs clean. Caller holds entry.mu (lock order: entry.mu -> gs.mu).
+func (gs *globalStats) dropUnfinishedPrefixDF(prefix string, entry *prefixDFEntry) {
+	gs.mu.Lock()
+	if gs.prefixDFs[prefix] == entry {
+		delete(gs.prefixDFs, prefix)
+	}
+	gs.mu.Unlock()
+}
+
+type prefixMergeCursor struct {
+	si        int
+	seg       *Segment
+	pooled    *pooledPrefixIter
+	it        *vellum.FSTIterator
+	maxKeyCap int
+	iterErr   error
+	terms     []string
+	pos       int
+	key       []byte
+	off       uint64
+	tp        *termPostings
+}
+
+func (c *prefixMergeCursor) advance() (bool, error) {
+	if c.it != nil {
+		err := c.it.Next()
+		if err == vellum.ErrIteratorDone {
+			return false, nil
+		}
+		if err != nil {
+			c.iterErr = err
+			return false, err
+		}
+		c.key, c.off = c.it.Current()
+		if cap(c.key) > c.maxKeyCap {
+			c.maxKeyCap = cap(c.key)
+		}
+		return true, nil
+	}
+	for c.pos < len(c.terms) {
+		term := c.terms[c.pos]
+		c.pos++
+		if tp, ok := c.seg.terms[term]; ok {
+			c.key = util.UnsafeStringToBytes(term)
+			c.tp = tp
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func prefixCursorLess(a, b *prefixMergeCursor, prefixLen int) bool {
+	return bytes.Compare(a.key[prefixLen:], b.key[prefixLen:]) < 0
+}
+
+func siftDownPrefixCursors(h []*prefixMergeCursor, i, prefixLen int) {
+	n := len(h)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			return
+		}
+		smallest := left
+		if right := left + 1; right < n && prefixCursorLess(h[right], h[left], prefixLen) {
+			smallest = right
+		}
+		if !prefixCursorLess(h[smallest], h[i], prefixLen) {
+			return
+		}
+		h[i], h[smallest] = h[smallest], h[i]
+		i = smallest
+	}
+}
+
+func (idx *Index) liveLoadedDirDF(si int, seg *Segment, directory termDirectoryReader, stop func() bool, docs *[BlockSize]int64) (int, bool) {
+	live := idx.liveOrd[si]
+	if live == nil {
+		return directory.df, true
+	}
+	df := 0
+	rem := directory.df
+	for range directory.blockCount {
+		if stop != nil && stop() {
+			return 0, false
+		}
+		block, ok := directory.next()
+		if !ok {
+			break
+		}
+		want := min(BlockSize, rem)
+		n := decodeBlockDocs(block.docs, block.prevDoc, docs[:want])
+		seg.trace.visit(n, 0)
+		for i := 0; i < n; i++ {
+			if stop != nil && stop() {
+				return 0, false
+			}
+			ord := docs[i]
+			if ord >= 0 && ord < seg.N && live.live(ord) {
+				df++
+			}
+		}
+		rem -= want
+	}
+	return df, true
+}
+
+func (idx *Index) hasLoadedSegment() bool {
+	for _, seg := range idx.segments {
+		if seg.dict != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (idx *Index) liveLoadedDF(si int, seg *Segment, term string, stop func() bool) (int, bool) {
+	off, found, err := seg.dict.get(term)
+	if err != nil || !found {
+		return 0, true
+	}
+	var dirtyDocs [BlockSize]int64
+	return idx.liveLoadedDFAt(si, seg, off, stop, &dirtyDocs)
+}
+
+func (idx *Index) liveLoadedDFAt(si int, seg *Segment, off uint64, stop func() bool, docs *[BlockSize]int64) (int, bool) {
+	directory, ok := seg.validatedPhraseDirectoryAt(off)
+	if !ok {
+		return 0, true
+	}
+	return idx.liveLoadedDirDF(si, seg, directory, stop, docs)
+}
+
+func (gs *globalStats) cursorLiveDF(c *prefixMergeCursor, stop func() bool, dirtyDocs *[BlockSize]int64) (int, bool) {
+	if c.it != nil {
+		if gs.idx.liveOrd[c.si] == nil {
+			df, _ := c.seg.termDFAt(c.off)
+			return df, true
+		}
+		return gs.idx.liveLoadedDFAt(c.si, c.seg, c.off, stop, dirtyDocs)
+	}
+	return gs.idx.liveTermDFUntil(c.si, c.tp, stop)
+}
+
+// maxPrefixMergeIterKeyBytes caps the total key-buffer capacity held across
+// simultaneously open loaded-segment vellum.FSTIterators during S-way prefix
+// DF merging. Each key byte in an FSTIterator allocates ~250 bytes of vellum
+// state/stack memory (~32 MiB per iterator for 128 KiB json_value leaves), so
+// opening S iterators simultaneously spikes O(S * keyLen) heap. Keeping
+// simultaneous loaded iterators under 16 KiB caps S-way iterator heap to ~4 MiB
+// while preserving zero-hash S-way merges for short and 128B broad scans; larger
+// key×segment combinations switch to computePrefixDFsSequentialInto, which
+// reuses a single FSTIterator one segment at a time.
+const maxPrefixMergeIterKeyBytes = 16 << 10
+
+func (c *prefixMergeCursor) release() {
+	if c.pooled != nil {
+		c.seg.dict.releasePrefixIter(c.pooled, c.maxKeyCap, c.iterErr)
+		c.pooled = nil
+	}
+	c.it = nil
+	c.key = nil
+}
+
+func detachLargestIter(cursors []prefixMergeCursor) *vellum.FSTIterator {
+	best := -1
+	for i := range cursors {
+		if cursors[i].it != nil && (best < 0 || cursors[i].maxKeyCap > cursors[best].maxKeyCap) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return nil
+	}
+	it := cursors[best].it
+	cursors[best].it = nil
+	cursors[best].pooled = nil
+	cursors[best].key = nil
+	return it
+}
+
+func (gs *globalStats) computePrefixDFs(prefix, startKey string, hintKeyLen int, stop func() bool) ([]*Segment, []prefixDFVec, bool, error) {
+	if stop != nil && stop() {
+		return nil, nil, false, errStreamStopped
+	}
+	segs := gs.idx.segments
+	nseg := len(segs)
+	dfs := make([]prefixDFVec, nseg)
+
+	loadedSegs := 0
+	for _, seg := range segs {
+		if seg.dict != nil {
+			loadedSegs++
+		}
+	}
+	if loadedSegs > 1 && hintKeyLen > maxPrefixMergeIterKeyBytes/loadedSegs {
+		return gs.computePrefixDFsSequentialInto(prefix, startKey, dfs, nil, stop)
+	}
+
+	cursors := make([]prefixMergeCursor, nseg)
+	usedCursors := 0
+	releaseCursors := func() {
+		for i := 0; i < usedCursors; i++ {
+			cursors[i].release()
+		}
+		usedCursors = 0
+	}
+	defer releaseCursors()
+
+	h := make([]*prefixMergeCursor, 0, nseg)
+	loadedSeen := 0
+	openLoadedCursors := 0
+	openLoadedKeyBytes := 0
+	for si, seg := range segs {
+		if stop != nil && stop() {
+			return nil, nil, false, errStreamStopped
+		}
+		if seg.dict != nil {
+			loadedSeen++
+			p, ok, err := seg.dict.acquirePrefixFromIter(startKey, prefix)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if !ok {
+				continue
+			}
+			term, off := p.it.Current()
+			keyCap := max(len(startKey), cap(term))
+			c := &cursors[usedCursors]
+			usedCursors++
+			*c = prefixMergeCursor{
+				si:        si,
+				seg:       seg,
+				pooled:    p,
+				it:        p.it,
+				maxKeyCap: keyCap,
+				key:       term,
+				off:       off,
+			}
+			openLoadedCursors++
+			openLoadedKeyBytes += keyCap
+			if (openLoadedCursors > 1 || loadedSeen < loadedSegs) && openLoadedKeyBytes > maxPrefixMergeIterKeyBytes {
+				reuseIter := detachLargestIter(cursors[:usedCursors])
+				releaseCursors()
+				return gs.computePrefixDFsSequentialInto(prefix, startKey, dfs, reuseIter, stop)
+			}
+			h = append(h, c)
+			continue
+		}
+		terms := seg.prefixRangeFrom(startKey, prefix)
+		c := &cursors[usedCursors]
+		*c = prefixMergeCursor{si: si, seg: seg, terms: terms}
+		ok, _ := c.advance()
+		if !ok {
+			continue
+		}
+		usedCursors++
+		h = append(h, c)
+	}
+
+	prefixLen := len(prefix)
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		siftDownPrefixCursors(h, i, prefixLen)
+	}
+
+	var (
+		scratchBuf [128]byte
+		dirtyDocs  [BlockSize]int64
+	)
+	scratchKey := scratchBuf[:0]
+	tiedSegs := make([]int, 0, len(h))
+	for len(h) > 1 {
+		if stop != nil && stop() {
+			return nil, nil, false, errStreamStopped
+		}
+		scratchKey = append(scratchKey[:0], h[0].key[prefixLen:]...)
+		tiedSegs = tiedSegs[:0]
+		var globalDF int64
+		for len(h) > 0 && bytes.Equal(h[0].key[prefixLen:], scratchKey) {
+			c := h[0]
+			df, ok := gs.cursorLiveDF(c, stop, &dirtyDocs)
+			if !ok {
+				return nil, nil, false, errStreamStopped
+			}
+			globalDF += int64(df)
+			tiedSegs = append(tiedSegs, c.si)
+			prevCap := c.maxKeyCap
+			wasLoaded := c.it != nil
+			more, err := c.advance()
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if more {
+				if wasLoaded && c.maxKeyCap > prevCap {
+					openLoadedKeyBytes += c.maxKeyCap - prevCap
+				}
+				siftDownPrefixCursors(h, 0, prefixLen)
+				if openLoadedCursors > 1 && openLoadedKeyBytes > maxPrefixMergeIterKeyBytes {
+					// Budget tripped mid-merge before appending tiedSegs for scratchKey:
+					// dfs[si] holds exact global DFs for [startKey, prefix+scratchKey).
+					// Hand off [prefix+scratchKey, prefixSucc) to sequential scan.
+					resumeKey := prefix + string(scratchKey)
+					reuseIter := detachLargestIter(cursors[:usedCursors])
+					releaseCursors()
+					return gs.computePrefixDFsSequentialInto(prefix, resumeKey, dfs, reuseIter, stop)
+				}
+			} else {
+				if wasLoaded {
+					openLoadedKeyBytes -= prevCap
+					openLoadedCursors--
+				}
+				c.release()
+				last := len(h) - 1
+				h[0] = h[last]
+				h[last] = nil
+				h = h[:last]
+				if len(h) > 0 {
+					siftDownPrefixCursors(h, 0, prefixLen)
+				}
+			}
+		}
+		if globalDF < 0 || uint64(globalDF) > math.MaxUint32 {
+			return nil, nil, false, nil
+		}
+		df32 := uint32(globalDF)
+		for _, si := range tiedSegs {
+			dfs[si].append(df32)
+		}
+	}
+	if len(h) == 1 {
+		c := h[0]
+		for {
+			if stop != nil && stop() {
+				return nil, nil, false, errStreamStopped
+			}
+			df, ok := gs.cursorLiveDF(c, stop, &dirtyDocs)
+			if !ok {
+				return nil, nil, false, errStreamStopped
+			}
+			if df < 0 || uint64(df) > math.MaxUint32 {
+				return nil, nil, false, nil
+			}
+			dfs[c.si].append(uint32(df))
+			more, err := c.advance()
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if !more {
+				c.release()
+				break
+			}
+		}
+	}
+	if stop != nil && stop() {
+		return nil, nil, false, errStreamStopped
+	}
+	return segs, dfs, true, nil
+}
+
+// computePrefixDFsSequentialInto computes global live DFs for [startKey, prefixSucc)
+// across all gs.idx.segments while holding at most ONE vellum.FSTIterator at a time,
+// reusing that single iterator's preallocated state stack across loaded segments via
+// Reset (and discarding it on return). Each segment's matching terms are appended to
+// dfs[si] as dense term IDs indexed by SHA-256 suffix digest, then resolved in-place
+// to uint32 global DFs once all segments finish.
+func (gs *globalStats) computePrefixDFsSequentialInto(
+	prefix, startKey string,
+	dfs []prefixDFVec,
+	reuseIter *vellum.FSTIterator,
+	stop func() bool,
+) ([]*Segment, []prefixDFVec, bool, error) {
+	if stop != nil && stop() {
+		return nil, nil, false, errStreamStopped
+	}
+	segs := gs.idx.segments
+	nseg := len(segs)
+	baseLen := make([]int, nseg)
+	for si := range dfs {
+		baseLen[si] = dfs[si].len()
+	}
+
+	prefixLen := len(prefix)
+	startBuf := []byte(startKey)
+	endBuf := prefixSuccessor(util.UnsafeStringToBytes(prefix))
+
+	var globalDFByID []int64
+	{
+		termIDByDigest := make(map[[32]byte]uint32)
+		var dirtyDocs [BlockSize]int64
+		it := reuseIter
+
+		recordTerm := func(si int, key []byte, df int) bool {
+			digest := sha256.Sum256(key[prefixLen:])
+			id, ok := termIDByDigest[digest]
+			if !ok {
+				if uint64(len(globalDFByID)) > math.MaxUint32 {
+					return false
+				}
+				id = uint32(len(globalDFByID))
+				termIDByDigest[digest] = id
+				globalDFByID = append(globalDFByID, int64(df))
+			} else {
+				globalDFByID[id] += int64(df)
+			}
+			dfs[si].append(id)
+			return true
+		}
+
+		for si, seg := range segs {
+			if stop != nil && stop() {
+				return nil, nil, false, errStreamStopped
+			}
+			if seg.dict != nil {
+				if it == nil {
+					it = new(vellum.FSTIterator)
+				}
+				err := it.Reset(seg.dict.fst, startBuf, endBuf, nil)
+				if err == vellum.ErrIteratorDone {
+					continue
+				}
+				if err != nil {
+					return nil, nil, false, err
+				}
+				for {
+					if stop != nil && stop() {
+						return nil, nil, false, errStreamStopped
+					}
+					term, off := it.Current()
+					var (
+						df int
+						ok bool
+					)
+					if gs.idx.liveOrd[si] == nil {
+						df, _ = seg.termDFAt(off)
+						ok = true
+					} else {
+						df, ok = gs.idx.liveLoadedDFAt(si, seg, off, stop, &dirtyDocs)
+					}
+					if !ok {
+						return nil, nil, false, errStreamStopped
+					}
+					if !recordTerm(si, term, df) {
+						return nil, nil, false, nil
+					}
+					err = it.Next()
+					if err == vellum.ErrIteratorDone {
+						break
+					}
+					if err != nil {
+						return nil, nil, false, err
+					}
+				}
+				continue
+			}
+			for _, term := range seg.prefixRangeFrom(startKey, prefix) {
+				if stop != nil && stop() {
+					return nil, nil, false, errStreamStopped
+				}
+				tp, ok := seg.terms[term]
+				if !ok {
+					continue
+				}
+				df, liveOK := gs.idx.liveTermDFUntil(si, tp, stop)
+				if !liveOK {
+					return nil, nil, false, errStreamStopped
+				}
+				if !recordTerm(si, util.UnsafeStringToBytes(term), df) {
+					return nil, nil, false, nil
+				}
+			}
+		}
+	}
+
+	for si := range dfs {
+		if stop != nil && stop() {
+			return nil, nil, false, errStreamStopped
+		}
+		if !dfs[si].resolveFrom(baseLen[si], globalDFByID) {
+			return nil, nil, false, nil
+		}
+	}
+	if stop != nil && stop() {
+		return nil, nil, false, errStreamStopped
+	}
+	return segs, dfs, true, nil
 }
 
 // idfForDF is idfFor for a caller that holds only the term's segment df.

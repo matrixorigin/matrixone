@@ -248,20 +248,16 @@ const DefaultBuildCapacity int64 = 1000000
 // doc shape. See ReachedSegmentCap.
 const DefaultPostingCapacity int64 = 8_000_000
 
-// DefaultDataBytesCapacity bounds the retained variable-width PAYLOAD heap — the copied
-// varlena primary-key and INCLUDE-column bytes held in Builder.docs — which neither the doc
-// cap nor the posting cap covers. A corpus of one-token rows (postings ≈ docs) with wide
-// VARCHAR/BLOB pk or INCLUDE values reaches neither of those caps yet can retain up to
-// DefaultBuildCapacity docs' worth of near-max varlena data (tens of GiB) before sealing.
-// 512 MiB keeps that payload heap in the same ~512 MB per-segment envelope as the posting
-// cap, so total build peak stays bounded regardless of doc shape. See ReachedSegmentCap.
+// DefaultDataBytesCapacity bounds the term, primary-key and INCLUDE bytes held in
+// Builder.docs. Neither doc count nor posting count bounds this payload: a single
+// posting can retain a whole JSON string leaf.
 const DefaultDataBytesCapacity int64 = 512 << 20 // 512 MiB
 
 // ReachedSegmentCap reports whether an open streaming Builder has hit any of its three
 // per-segment build-memory bounds: the doc cap (max_index_capacity, bounds the docmap/liveOrd
 // heap for a many-tiny-docs index), the posting cap (max_postings_capacity, bounds the
 // positional posting heap for a few-long-docs index), or the payload-bytes cap (bounds the
-// retained varlena pk + INCLUDE heap for a wide-varlena corpus). Non-positive doc/posting caps
+// retained term, pk and INCLUDE bytes). Non-positive doc/posting caps
 // fall back to their defaults. Every streaming build path (CREATE TVF, CDC TailBuilder,
 // MERGE/REBUILD compaction) seals on this single predicate so peak build memory is one bounded
 // segment.
@@ -294,11 +290,8 @@ type Builder struct {
 	lastOrd  int64
 	docs     []TokenizedDoc
 	postings int64 // total term occurrences Add'd (one Add == one posting)
-	// dataBytes is the retained variable-width payload heap: the copied varlena pk bytes plus
-	// the retained INCLUDE value bytes across all open docs. It is the memory dimension the doc
-	// and posting caps miss (a one-token row with a huge VARCHAR pk/INCLUDE), so ReachedSegmentCap
-	// also seals on it. Kept in lock-step: docOrd adds a new doc's pk bytes; SetDoc/SetInclude
-	// add the new INCLUDE bytes and subtract the superseded ones on replace.
+	// Count each term occurrence, even when MERGE shares a string across docs.
+	// CREATE and CDC can retain a separate allocation for every occurrence.
 	dataBytes int64
 	opts      []BuildOpt // carried into FinishSegments (e.g. WithPositionFree)
 }
@@ -373,6 +366,7 @@ func (b *Builder) Add(word string, pos int32, pk any) error {
 	b.docs[ord].Terms = append(b.docs[ord].Terms, word)
 	b.docs[ord].Positions = append(b.docs[ord].Positions, pos)
 	b.postings++
+	b.dataBytes += int64(len(word))
 	return nil
 }
 
@@ -389,12 +383,18 @@ func (b *Builder) SetDoc(pk any, words []WordPos, include []any) {
 	ord := b.docOrd(pk)
 	d := &b.docs[ord]
 	b.postings -= int64(len(d.Terms)) // drop the prior version's postings before rewriting
+	// A shorter replacement must also release the unused suffix of the slice.
+	for i, word := range d.Terms {
+		b.dataBytes -= int64(len(word))
+		d.Terms[i] = ""
+	}
 	d.Terms = d.Terms[:0]
 	d.Positions = d.Positions[:0]
 	for _, w := range words {
 		if w.Word == "" {
 			continue // never index an empty token (mirrors Add's guard)
 		}
+		b.dataBytes += int64(len(w.Word))
 		d.Terms = append(d.Terms, w.Word)
 		d.Positions = append(d.Positions, w.Pos)
 	}
@@ -418,8 +418,8 @@ func (b *Builder) SetInclude(pk any, include []any) {
 // NumDocs returns the number of distinct documents added so far.
 func (b *Builder) NumDocs() int { return len(b.docs) }
 
-// NumDataBytes returns the retained variable-width payload heap (copied varlena pk + INCLUDE
-// bytes) — the dimension DefaultDataBytesCapacity bounds in ReachedSegmentCap.
+// NumDataBytes returns the retained term, pk and INCLUDE bytes charged to the
+// segment's payload budget.
 func (b *Builder) NumDataBytes() int64 { return b.dataBytes }
 
 // NumPostings returns the number of term occurrences Add'd so far (one Add == one

@@ -132,6 +132,35 @@ func TestBuildFulltext2SearchCfg(t *testing.T) {
 	require.False(t, hasProbeTail)
 }
 
+func TestFulltext2JSONSearchModes(t *testing.T) {
+	b := newSelectBuilder(t)
+	node := ft2ScanNode("ft", "__store", "__meta")
+	tuple := &plan.IndexDef{IndexName: "ft", IndexAlgoParams: `{"parser":"json","include_keys":"true","session_vars":{"cfg":{}}}`}
+	flat := &plan.IndexDef{IndexName: "ft", IndexAlgoParams: `{"parser":"json","include_keys":"false","session_vars":{"cfg":{}}}`}
+	value := &plan.IndexDef{IndexName: "ft", IndexAlgoParams: `{"parser":"json_value"}`}
+	require.True(t, jsonIndexIncludeKeys(tuple))
+	require.False(t, jsonIndexIncludeKeys(flat))
+	for _, mode := range []int64{int64(tree.FULLTEXT_NL), int64(tree.FULLTEXT_BOOLEAN), int64(tree.FULLTEXT_BM25)} {
+		_, err := b.buildFulltext2SearchCfg(node, tuple, mode)
+		require.ErrorContains(t, err, "cannot serve MATCH()")
+		for _, idx := range []*plan.IndexDef{flat, value} {
+			_, err = b.buildFulltext2SearchCfg(node, idx, mode)
+			require.NoError(t, err)
+		}
+	}
+	for _, params := range []string{`{"parser":"json"}`, `{"parser":" JSON "}`, `{"parser":"json","include_keys":"unknown","position_free":"true"}`} {
+		legacy := &plan.IndexDef{IndexName: "ft", IndexAlgoParams: params}
+		for _, mode := range []int64{int64(tree.FULLTEXT_NL), int64(tree.FULLTEXT_BOOLEAN), int64(tree.FULLTEXT_BM25), fulltext2engine.JSONProbeMode} {
+			_, err := b.buildFulltext2SearchCfg(node, legacy, mode)
+			require.ErrorContains(t, err, "REBUILD")
+		}
+	}
+	_, err := b.buildFulltext2SearchCfg(node, flat, fulltext2engine.JSONProbeMode)
+	require.ErrorContains(t, err, "does not contain JSON tuples")
+	_, err = b.buildFulltext2SearchCfg(node, tuple, fulltext2engine.JSONProbeMode)
+	require.NoError(t, err)
+}
+
 func TestFulltext2PlanRejectsExcessiveBooleanNesting(t *testing.T) {
 	b := newSelectBuilder(t)
 	node := ft2ScanNode("ft2idx", "__store", "__meta")

@@ -253,6 +253,11 @@ func buildFullText2Params(idx *tree.FullTextIndex) (string, error) {
 		parser = strings.ToLower(idx.IndexOption.ParserName)
 	}
 	res["parser"] = parser
+	// Persist the encoding on all sibling definitions. The parser name alone
+	// is shared with pre-tuple indexes that contain ordinary text tokens.
+	if parser == "json" {
+		res[catalog.IndexAlgoParamJSONIncludeKeys] = "true"
+	}
 	// Persist INCLUDE column names in algo_params so they survive catalog reload (the
 	// first-class IndexDef.IncludedColumns is repopulated from here via
 	// indexDefIncludedColumns / parseIncludedColumnsFromParams). Mirrors ivfpq's

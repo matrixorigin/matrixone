@@ -462,3 +462,29 @@ func TestFulltext2CreatePipelineErrorNotMaskedByAllBad(t *testing.T) {
 	err := st.end(tfBad, proc)
 	require.ErrorIs(t, err, boom)
 }
+
+func TestFulltext2CreateOversizedJSONValueRejectedAtAdmission(t *testing.T) {
+	for _, threads := range []int64{1, 2} {
+		t.Run("threads="+map[int64]string{1: "1", 2: "2"}[threads], func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			installOrdinaryMaintenanceRelations(t, proc)
+			cfg := ft2IgnoredCfgWithOpts(t, fulltext2.TableConfig{
+				ThreadsBuild: threads, DbName: "db", IndexTable: "__idx", MetadataTable: "__meta",
+				Parser: "json_value", IgnoredTable: "__ign", MaxBadRecords: 5, PKey: "id",
+			})
+			st := &fulltext2CreateState{}
+			tfOk, okVecs := ft2CreateArgVecs(t, mp, cfg, 1, `{"a":"`+strings.Repeat("x", fulltext2.MaxTermDictKeyBytes)+`"}`)
+			freeVecsOnCleanup(t, mp, okVecs)
+			tfBig, bigVecs := ft2CreateArgVecs(t, mp, cfg, 2, `{"a":"`+strings.Repeat("z", fulltext2.MaxTermDictKeyBytes+1)+`"}`)
+			freeVecsOnCleanup(t, mp, bigVecs)
+			t.Cleanup(func() { st.free(tfOk, proc, false, nil) })
+
+			require.NoError(t, st.start(tfOk, proc, 0, nil))
+			err := st.start(tfBig, proc, 0, nil)
+			require.True(t, fulltext2.IsTermDictKeyTooLarge(err), "%v", err)
+			require.False(t, moerr.IsMoErrCode(err, moerr.ErrIndexInvalidJSON), "%v", err)
+			require.Zero(t, st.ignored.spill.Len(), "oversized key must fail explicitly rather than be ignored as invalid JSON")
+		})
+	}
+}

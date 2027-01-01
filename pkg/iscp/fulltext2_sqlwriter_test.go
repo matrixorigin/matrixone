@@ -15,8 +15,10 @@
 package iscp
 
 import (
+	"bytes"
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -224,6 +226,42 @@ func TestFulltext2WriterOutputCarriesIncludeThroughTail(t *testing.T) {
 	require.Empty(t, got)
 }
 
+// A legacy segment holds plain terms, including split or truncated keys. New
+// tail rows must shadow those postings by PK while untouched rows stay readable.
+func TestFulltext2WriterJSONValueLegacyBase(t *testing.T) {
+	prefix := strings.Repeat("a", 127)
+	base, err := fulltext2.BuildSegmentFromTokenized("old", int32(types.T_int64), []fulltext2.TokenizedDoc{
+		{Pk: int64(1), Terms: []string{"x", "y", prefix}},
+		{Pk: int64(2), Terms: []string{"x", prefix}},
+		{Pk: int64(3), Terms: []string{prefix}},
+	})
+	require.NoError(t, err)
+	data, err := base.Serialize()
+	require.NoError(t, err)
+	old, err := fulltext2.Deserialize("old", bytes.NewReader(data))
+	require.NoError(t, err)
+	t.Cleanup(old.Free)
+
+	w := newFT2Writer(fulltext2.ParserJSONValue)
+	w.textPos = []int32{1, 2}
+	w.textTypes = []int32{int32(types.T_json), int32(types.T_text)}
+	bj, err := bytejson.ParseFromString(`{"a":"x\ny"}`)
+	require.NoError(t, err)
+	require.NoError(t, w.Upsert(t.Context(), []any{int64(1), bj, `"` + prefix + `b"`}))
+	tails := writerTailSegments(t, fulltext2.ParserJSONValue, writerCdc(t, w))
+	idx := fulltext2.NewIndex(append([]*fulltext2.Segment{old}, tails...), map[any]int64{int64(3): 2})
+	for q, want := range map[string][]int64{
+		"x": {2}, "y": nil, "x\ny": {1}, prefix: {2}, prefix + "b": {1},
+	} {
+		got, err := idx.SearchQuery([]byte(q), false, fulltext2.ParserJSONValue, fulltext2.BM25, 100, nil)
+		require.NoError(t, err)
+		require.Len(t, got, len(want), q)
+		for i, id := range want {
+			require.Equal(t, id, got[i].Pk, q)
+		}
+	}
+}
+
 func TestFulltext2WriterJSONValueSkipsNullColumn(t *testing.T) {
 	w := newFT2Writer(fulltext2.ParserJSONValue)
 	w.textPos = []int32{1, 2}
@@ -231,15 +269,15 @@ func TestFulltext2WriterJSONValueSkipsNullColumn(t *testing.T) {
 
 	txt, err := w.rowText(context.Background(), []any{int64(1), nil, []byte(`{"k":"right"}`)})
 	require.NoError(t, err)
-	require.Equal(t, "right", txt)
+	require.Equal(t, "\x05\x00\x00\x00right", txt)
 
 	txt, err = w.rowText(context.Background(), []any{int64(1), []byte(`{"k":"left"}`), nil})
 	require.NoError(t, err)
-	require.Equal(t, "left", txt)
+	require.Equal(t, "\x04\x00\x00\x00left", txt)
 
 	txt, err = w.rowText(context.Background(), []any{int64(1), []byte(`{"k":"left"}`), []byte(`{"k":"right"}`)})
 	require.NoError(t, err)
-	require.Equal(t, "left\nright", txt)
+	require.Equal(t, "\x04\x00\x00\x00left\x05\x00\x00\x00right", txt)
 	tok, err := fulltext2.CdcTokenizer(fulltext2.ParserJSONValue)
 	require.NoError(t, err)
 	require.Equal(t, []fulltext2.WordPos{{Word: "left", Pos: 0}, {Word: "right", Pos: 5}}, tok(txt))
@@ -251,7 +289,7 @@ func TestFulltext2WriterJSONValueSkipsNullColumn(t *testing.T) {
 	require.Empty(t, txt)
 	txt, err = w.rowText(context.Background(), []any{int64(1), []byte(`"null"`), nil})
 	require.NoError(t, err)
-	require.Equal(t, "null", txt)
+	require.Equal(t, "\x04\x00\x00\x00null", txt)
 }
 
 func TestFulltext2WriterJSONTupleSkipsNullColumn(t *testing.T) {
@@ -470,7 +508,7 @@ func TestFulltext2WriterDatalinkJSON(t *testing.T) {
 		{name: "flattened", parser: fulltext2.ParserJSON, noKeys: true,
 			wantText: "textleaf\nazure coast silverleaf\nbinaryleaf", queries: []string{"textleaf", "azure", "coast", "silverleaf", "binaryleaf"}},
 		{name: "value", parser: fulltext2.ParserJSONValue,
-			wantText: "textleaf\nazure coast\nsilverleaf\nbinaryleaf", queries: []string{"textleaf", "azure coast", "silverleaf", "binaryleaf"}},
+			wantText: "\x08\x00\x00\x00textleaf\x0b\x00\x00\x00azure coast\x0a\x00\x00\x00silverleaf\x0a\x00\x00\x00binaryleaf", queries: []string{"textleaf", "azure coast", "silverleaf", "binaryleaf"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newFT2Writer(tc.parser)
@@ -647,6 +685,24 @@ func TestNewFulltext2SqlWriter(t *testing.T) {
 	require.Equal(t, []int32{1}, w.textPos)
 	require.Equal(t, defaultFulltext2Capacity, w.capacity)
 
+	// The storage definition is authoritative even when metadata comes
+	// first. An unmarked json index may hold either encoding.
+	reversed := []*plan.IndexDef{indexdef[1], indexdef[0]}
+	indexdef[1].IndexAlgoParams = `{"parser":"json","include_keys":"true"}`
+	for _, params := range []string{`{"parser":"json","session_vars":{"cfg":{}}}`, `{"parser":"json","include_keys":"?"}`} {
+		indexdef[0].IndexAlgoParams = params
+		for _, defs := range [][]*plan.IndexDef{indexdef, reversed} {
+			_, err = NewFulltext2SqlWriter("fulltext2", JobID{}, info, tabledef, defs)
+			require.ErrorContains(t, err, "REBUILD")
+		}
+	}
+	for _, shape := range []string{"true", "false"} {
+		indexdef[0].IndexAlgoParams = `{"parser":"json","include_keys":"` + shape + `"}`
+		wr, err = NewFulltext2SqlWriter("fulltext2", JobID{}, info, tabledef, reversed)
+		require.NoError(t, err)
+		require.Equal(t, shape == "true", wr.(*Fulltext2SqlWriter).cfg.UsesJSONTupleTerms())
+	}
+
 	// missing metadata sibling → error.
 	_, err = NewFulltext2SqlWriter("fulltext2", JobID{}, info, tabledef, indexdef[:1])
 	require.ErrorContains(t, err, "not found")
@@ -658,4 +714,92 @@ func TestNewFulltext2SqlWriter(t *testing.T) {
 	}
 	_, err = NewFulltext2SqlWriter("fulltext2", JobID{}, info, tabledef, bad)
 	require.ErrorContains(t, err, "no source column")
+}
+
+func TestFulltext2WriterOversizedJSONValuePermanentError(t *testing.T) {
+	ctx := context.Background()
+	exact := `{"a":"` + strings.Repeat("a", fulltext2.MaxTermDictKeyBytes) + `"}`
+	oversized := `{"a":"` + strings.Repeat("z", fulltext2.MaxTermDictKeyBytes+1) + `"}`
+	exactBJ, err := bytejson.ParseFromString(exact)
+	require.NoError(t, err)
+	oversizedBJ, err := bytejson.ParseFromString(oversized)
+	require.NoError(t, err)
+
+	for _, withIgnored := range []bool{false, true} {
+		name := "without_ignored"
+		if withIgnored {
+			name = "with_ignored"
+		}
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				kind   string
+				colTyp types.T
+				okVal  any
+				bigVal any
+				setup  func(*Fulltext2SqlWriter)
+			}{
+				{"varchar", types.T_varchar, []byte(exact), []byte(oversized), nil},
+				{"json", types.T_json, exactBJ, oversizedBJ, nil},
+				{"datalink", types.T_datalink, "stage://docs/ok.json", "stage://docs/big.json", func(w *Fulltext2SqlWriter) {
+					w.datalinkResolver = func(_ context.Context, url string) ([]byte, error) {
+						if strings.HasSuffix(url, "ok.json") {
+							return []byte(exact), nil
+						}
+						return []byte(oversized), nil
+					}
+				}},
+			} {
+				t.Run(tc.kind, func(t *testing.T) {
+					w := newFT2Writer(fulltext2.ParserJSONValue)
+					w.textTypes = []int32{int32(tc.colTyp)}
+					var g *ignoredRows
+					if withIgnored {
+						g = &ignoredRows{limit: 5, changes: make(map[any]ignoredChange)}
+						w.setIgnored(g)
+					}
+					if tc.setup != nil {
+						tc.setup(w)
+					}
+
+					require.NoError(t, w.Insert(ctx, []any{int64(1), tc.okVal}))
+					require.Equal(t, 1, w.cdc.Len())
+					w.Reset()
+
+					for _, op := range []struct {
+						name string
+						fn   func(context.Context, []any) error
+					}{
+						{"insert", w.Insert},
+						{"upsert", w.Upsert},
+					} {
+						err := op.fn(ctx, []any{int64(2), tc.bigVal})
+						require.ErrorContains(t, err, "dictionary key is 131073 bytes, maximum is 131072 bytes", op.name)
+						require.True(t, isPermanentError(err), "%s: %v", op.name, err)
+						require.True(t, fulltext2.IsTermDictKeyTooLarge(err), "%s: %v", op.name, err)
+						require.False(t, moerr.IsMoErrCode(err, moerr.ErrIndexInvalidJSON), "%s: %v", op.name, err)
+						require.True(t, w.Empty(), op.name)
+						var status JobStatus
+						status.SetError(err)
+						require.True(t, status.PermanentlyFailed(), op.name)
+						require.Equal(t, err.Error(), status.ErrorMsg, op.name)
+						if g != nil {
+							require.Zero(t, g.count, op.name)
+						}
+					}
+				})
+			}
+
+			// Invalid JSON syntax on json_value still routes through ErrIndexInvalidJSON / ignored.
+			w := newFT2Writer(fulltext2.ParserJSONValue)
+			if withIgnored {
+				g := &ignoredRows{limit: 5, changes: make(map[any]ignoredChange)}
+				w.setIgnored(g)
+				require.NoError(t, w.Insert(ctx, []any{int64(3), []byte("{bad")}))
+				require.Equal(t, int64(1), g.count)
+			} else {
+				err := w.Insert(ctx, []any{int64(3), []byte("{bad")})
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrIndexInvalidJSON), "%v", err)
+			}
+		})
+	}
 }

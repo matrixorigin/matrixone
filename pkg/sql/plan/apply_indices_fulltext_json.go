@@ -21,7 +21,6 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
-	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -733,15 +732,17 @@ func (builder *QueryBuilder) findJSONTupleIndex(scanNode *plan.Node, colPos int3
 // index, never be assumed: an index built without tuple terms and probed for
 // them silently returns nothing.
 func jsonIndexIncludeKeys(idx *plan.IndexDef) bool {
-	return jsonIndexParam(idx, catalog.IndexAlgoParamJSONIncludeKeys) != "false"
+	return jsonIndexParam(idx, catalog.IndexAlgoParamJSONIncludeKeys) == "true"
 }
 
 func jsonIndexParam(idx *plan.IndexDef, key string) string {
 	if idx == nil || idx.IndexAlgoParams == "" {
 		return ""
 	}
-	var m map[string]string
-	if err := json.Unmarshal([]byte(idx.IndexAlgoParams), &m); err != nil {
+	// session_vars is a nested object on a real CREATE. Decoding the whole
+	// blob as map[string]string would silently discard an explicit "false".
+	m, err := catalog.IndexParamsStringToMap(idx.IndexAlgoParams)
+	if err != nil {
 		return ""
 	}
 	return m[key]
