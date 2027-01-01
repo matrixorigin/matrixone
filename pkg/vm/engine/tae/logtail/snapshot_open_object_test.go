@@ -340,6 +340,25 @@ func TestPendingDeleteRequiresTargetAtCommit(t *testing.T) {
 	require.Equal(t, types.BuildTS(17, 0), m.dropAt(1001))
 }
 
+func TestMoTablesScanReleasesFilteredTombstones(t *testing.T) {
+	m := newMoTablesTest(t)
+	data := m.object(ckputil.ObjectType_Data, 1, 0, moTablesRow{tid: 1001, ts: 1}, moTablesRow{tid: 1002, ts: 2})
+	drops := m.object(ckputil.ObjectType_Tombstone, 3, 0, data.deleteOf(0, 5), data.deleteOf(1, 15))
+	ckp := m.scan(1, 10, data, drops)
+	scan := NewScanMoTables([]CheckpointLocation{ckp}, types.BuildTS(10, 0), m.fs, m.mp)
+	for _, stop := range []error{context.Canceled, nil} {
+		before := engine.DebugAllocator.CurrNB()
+		var seen []uint64
+		err := scan(t.Context(), []uint16{catalog.MO_TABLES_REL_ID_IDX}, func(bat *batch.Batch, row int) error {
+			seen = append(seen, vector.GetFixedAtWithTypeCheck[uint64](bat.Vecs[0], row))
+			return stop
+		})
+		require.ErrorIs(t, err, stop)
+		require.Equal(t, []uint64{1002}, seen)
+		require.Equal(t, before, engine.DebugAllocator.CurrNB())
+	}
+}
+
 func TestSnapshotMetaRestoreReloadsPendingCatalogProjection(t *testing.T) {
 	m := newMoTablesTest(t)
 	data := m.object(ckputil.ObjectType_Data, 5, 25,

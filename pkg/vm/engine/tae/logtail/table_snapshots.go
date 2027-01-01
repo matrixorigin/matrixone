@@ -86,6 +86,9 @@ func NewScanMoTables(checkpoints []CheckpointLocation, end types.TS, fs fileserv
 				return err
 			}
 		}
+		// Keep the checkpoint listing across passes, but release the filtered
+		// tombstone batches on every exit, including a failed visitor.
+		defer source.Close()
 		for _, stats := range data {
 			for i := range stats.BlkCnt() {
 				if ctx.Err() != nil {

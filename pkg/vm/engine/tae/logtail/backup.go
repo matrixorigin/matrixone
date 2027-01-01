@@ -228,11 +228,9 @@ func (d *BackupDeltaLocDataSource) String() string {
 func (d *BackupDeltaLocDataSource) SetTS(
 	ts types.TS,
 ) {
+	// Owned batches contain only the deletes visible at the old timestamp.
+	d.Close()
 	d.ts = ts
-	if len(d.tombstones) > 0 {
-		// Those that were loaded have only the deletes that the old timestamp sees.
-		clear(d.ds)
-	}
 }
 
 func (d *BackupDeltaLocDataSource) Next(
