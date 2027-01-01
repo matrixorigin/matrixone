@@ -37,7 +37,7 @@ var _ NodeT = (*memoryNode)(nil)
 
 type memoryNode struct {
 	common.RefHelper
-	object      *baseObject
+	object      *aobject
 	writeSchema *catalog.Schema
 	data        *containers.Batch
 
@@ -45,19 +45,13 @@ type memoryNode struct {
 	pkIndex *indexwrapper.MutIndex
 }
 
-func newMemoryNode(object *baseObject, isTombstone bool) *memoryNode {
-	impl := new(memoryNode)
-	impl.object = object
-
-	// Get the lastest schema, it will not be modified, so just keep the pointer
-	schema := object.meta.Load().GetTable().GetLastestSchemaLocked(isTombstone)
-	impl.writeSchema = schema
-	// impl.data = containers.BuildBatchWithPool(
-	// 	schema.AllNames(), schema.AllTypes(), 0, object.rt.VectorPool.Memtable,
-	// )
-	impl.initPKIndex(schema)
-	impl.OnZeroCB = impl.close
-	return impl
+func newMemoryNode(object *aobject, schema *catalog.Schema) *memoryNode {
+	node := &memoryNode{object: object, writeSchema: schema}
+	if schema.HasPK() {
+		node.pkIndex = indexwrapper.NewMutIndex(schema.GetSingleSortKey().Type)
+	}
+	node.OnZeroCB = node.close
+	return node
 }
 
 func (node *memoryNode) mustData() *containers.Batch {
@@ -72,14 +66,6 @@ func (node *memoryNode) mustData() *containers.Batch {
 		schema.AllNames(), schema.AllTypes(), opts,
 	)
 	return node.data
-}
-
-func (node *memoryNode) initPKIndex(schema *catalog.Schema) {
-	if !schema.HasPK() {
-		return
-	}
-	pkDef := schema.GetSingleSortKey()
-	node.pkIndex = indexwrapper.NewMutIndex(pkDef.Type)
 }
 
 func (node *memoryNode) close() {

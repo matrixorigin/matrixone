@@ -17,6 +17,7 @@ package updates
 import (
 	"bytes"
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -40,7 +41,7 @@ func TestCompactBlockCmd(t *testing.T) {
 	stats := objectio.NewObjectStatsWithObjectID(&noid, true, false, false)
 	obj, _ := table.CreateObject(nil, &objectio.CreateObjOpt{Stats: stats, IsTombstone: false}, nil)
 
-	controller := NewAppendMVCCHandle(obj)
+	controller := NewAppendMVCCHandle(obj, &sync.RWMutex{})
 
 	ts := types.NextGlobalTsForTest()
 	//node := MockAppendNode(341, 0, 2515, controller)
@@ -107,7 +108,7 @@ func TestUpdateCmd_MarshalBinary_LargeBuffer(t *testing.T) {
 	stats := objectio.NewObjectStatsWithObjectID(&noid, true, false, false)
 	obj, _ := table.CreateObject(nil, &objectio.CreateObjOpt{Stats: stats, IsTombstone: false}, nil)
 
-	controller := NewAppendMVCCHandle(obj)
+	controller := NewAppendMVCCHandle(obj, &sync.RWMutex{})
 	ts := types.NextGlobalTsForTest()
 	node := MockAppendNode(ts, 0, 2515, controller)
 	cmd := NewAppendCmd(1, node)
