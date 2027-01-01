@@ -17,6 +17,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os/exec"
 	"strconv"
@@ -95,7 +96,7 @@ func (t *limitedText) write(s string, limit int) error {
 			n = 0
 		}
 		if len(strings.TrimRightFunc(s, unicode.IsSpace)) > n {
-			return moerr.NewInternalErrorNoCtx("Data too long for blob")
+			return moerr.NewDataTruncatedNoCtx("blob", "Data too long for blob")
 		}
 		for n > 0 && !utf8.RuneStart(s[n]) {
 			n--
@@ -118,7 +119,14 @@ func readPages(ctx context.Context, data []byte, limit int) ([]byte, error) {
 	var buf limitedText
 	pdfr, err := gopdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return nil, err
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var moErr *moerr.Error
+		if errors.As(err, &moErr) {
+			return nil, err
+		}
+		return nil, moerr.NewInvalidInputNoCtx(err.Error())
 	}
 
 	npage := pdfr.NumPage()
@@ -158,10 +166,16 @@ func GetPlainTextLimited(ctx context.Context, data []byte, limit int) ([]byte, e
 	cmd.Stdin = bytes.NewReader(data)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		if parentCtx.Err() != nil {
+			return nil, parentCtx.Err()
+		}
+		return nil, moerr.NewInternalErrorf(parentCtx, "error executing pdftotext binary: %v", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		if parentCtx.Err() != nil {
+			return nil, parentCtx.Err()
+		}
+		return nil, moerr.NewInternalErrorf(parentCtx, "error executing pdftotext binary: %v", err)
 	}
 	out, err := readTSV(stdout, limit)
 	if err != nil {
@@ -178,9 +192,24 @@ func GetPlainTextLimited(ctx context.Context, data []byte, limit int) ([]byte, e
 		if parentCtx.Err() != nil {
 			return nil, parentCtx.Err()
 		}
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && isPdftotextInputError(exitErr) {
+			return nil, moerr.NewInvalidInputf(parentCtx, "error executing pdftotext binary: %v", waitErr)
+		}
 		return nil, moerr.NewInternalErrorf(parentCtx, "error executing pdftotext binary: %v", waitErr)
 	}
 	return out, nil
+}
+
+func isPdftotextInputError(exitErr *exec.ExitError) bool {
+	if exitErr == nil {
+		return false
+	}
+	code := exitErr.ExitCode()
+	if code > 0 && code < 126 {
+		return true
+	}
+	return isPdftotextCrashSignal(exitErr.ProcessState)
 }
 
 func readTSV(r io.Reader, limit int) ([]byte, error) {
@@ -192,7 +221,7 @@ func readTSV(r io.Reader, limit int) ([]byte, error) {
 	for scanner.Scan() {
 		fields := bytes.Fields(scanner.Bytes())
 		if len(fields) < 11 {
-			return nil, moerr.NewInternalErrorNoCtx("invalid pdftotext row")
+			return nil, moerr.NewInvalidInputNoCtx("invalid pdftotext row")
 		}
 		n, err := strconv.Atoi(string(fields[1]))
 		if err != nil {

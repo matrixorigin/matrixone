@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -31,12 +32,12 @@ func ParseText(filename string) (string, error) {
 
 	doc, err := openWordFile(filename)
 	if err != nil {
-		return "", moerr.NewInternalErrorNoCtx(fmt.Sprintf("Error opening file %s - %s", filename, err))
+		return "", moerr.NewInvalidInputNoCtx(fmt.Sprintf("Error opening file %s - %s", filename, err))
 	}
 
 	docx, err := Parse(doc)
 	if err != nil {
-		return "", moerr.NewInternalErrorNoCtx(fmt.Sprintf("Error parsing %s - %s", filename, err))
+		return "", moerr.NewInvalidInputNoCtx(fmt.Sprintf("Error parsing %s - %s", filename, err))
 	}
 
 	return docx.AsText(), nil
@@ -104,7 +105,7 @@ func ParseTextFromReader(reader io.ReaderAt, size int64) (string, error) {
 
 	docx, err := Parse(doc)
 	if err != nil {
-		return "", moerr.NewInternalErrorNoCtx(fmt.Sprintf("Error parsing %s", err))
+		return "", moerr.NewInvalidInputNoCtx(fmt.Sprintf("Error parsing %s", err))
 	}
 
 	return docx.AsText(), nil
@@ -154,19 +155,38 @@ func GetPlainText(data []byte) ([]byte, error) {
 func GetPlainTextLimited(data []byte, limit int) ([]byte, error) {
 	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return nil, err
+		return nil, wrapDocxInputError(err)
 	}
 	for _, f := range z.File {
 		if f.Name == "word/document.xml" {
 			r, err := f.Open()
 			if err != nil {
-				return nil, err
+				return nil, wrapDocxInputError(err)
 			}
 			defer r.Close()
-			return readText(r, limit)
+			out, err := readText(r, limit)
+			if err != nil {
+				return nil, wrapDocxInputError(err)
+			}
+			return out, nil
 		}
 	}
 	return nil, nil
+}
+
+// wrapDocxInputError normalizes non-moerr parse/decompression failures on
+// already-downloaded DOCX bytes into ErrInvalidInput so truncated XML or
+// deflate streams ("unexpected EOF") are not misclassified as transient
+// network read errors by downstream datalink retry logic.
+func wrapDocxInputError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var moErr *moerr.Error
+	if errors.As(err, &moErr) {
+		return err
+	}
+	return moerr.NewInvalidInputNoCtx(err.Error())
 }
 
 const wordXMLChunkBytes, maxWordXMLMarkupBytes, maxWordXMLDepth = 32 << 10, 4 << 20, 16 << 10
@@ -199,7 +219,7 @@ func (g *entityGuard) step(r *bufio.Reader, b byte) (byte, error) {
 		g.state = 4
 	}
 	if g.length++; g.length > 64 {
-		return 0, moerr.NewInternalErrorNoCtx("invalid XML character entity")
+		return 0, moerr.NewInvalidInputNoCtx("invalid XML character entity")
 	}
 	return b, nil
 }
@@ -291,7 +311,7 @@ func (r *wordXMLInput) ReadByte() (byte, error) {
 		q := r.quote
 		r.quote = 0
 		if r.markupBytes += 48; r.markupBytes > maxWordXMLMarkupBytes {
-			return 0, moerr.NewInternalErrorNoCtx("word xml markup too large")
+			return 0, moerr.NewInvalidInputNoCtx("word xml markup too large")
 		} else if err := validateAttrValue(r.Reader, q); err != nil {
 			return 0, err
 		}
@@ -349,7 +369,7 @@ func (r *wordXMLInput) ReadByte() (byte, error) {
 		}
 	}
 	if r.markupBytes++; r.markupBytes > maxWordXMLMarkupBytes {
-		return 0, moerr.NewInternalErrorNoCtx("word xml markup too large")
+		return 0, moerr.NewInvalidInputNoCtx("word xml markup too large")
 	}
 	return r.emit(b)
 }
@@ -413,7 +433,7 @@ func validateAttrValue(r *bufio.Reader, q byte) error {
 	for {
 		b, err := r.ReadByte()
 		if err == io.EOF {
-			return moerr.NewInternalErrorNoCtx("unexpected EOF in XML attribute")
+			return moerr.NewInvalidInputNoCtx("unexpected EOF in XML attribute")
 		} else if err != nil {
 			return err
 		}
@@ -479,9 +499,9 @@ func readText(r io.Reader, limit int) ([]byte, error) {
 			frames = append(frames, sp-baseSP)
 			depth := len(frames)
 			if depth > maxWordXMLDepth {
-				return nil, moerr.NewInternalErrorNoCtx("word xml nesting too deep")
+				return nil, moerr.NewInvalidInputNoCtx("word xml nesting too deep")
 			} else if pinned > maxWordXMLMarkupBytes {
-				return nil, moerr.NewInternalErrorNoCtx("word xml markup too large")
+				return nil, moerr.NewInvalidInputNoCtx("word xml markup too large")
 			}
 			if paragraph == 0 && t.Name.Local == "p" {
 				paragraph = depth
@@ -510,7 +530,7 @@ func readText(r io.Reader, limit int) ([]byte, error) {
 			sp, frames = sp-frames[depth-1], frames[:depth-1]
 		}
 		if len(part) > limit-out.Len() {
-			return nil, moerr.NewInternalErrorNoCtx("Data too long for blob")
+			return nil, moerr.NewDataTruncatedNoCtx("blob", "Data too long for blob")
 		}
 		out.Write(part)
 	}

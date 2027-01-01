@@ -144,9 +144,9 @@ func TestAutomaticSpillDiskCapUnavailableSample(t *testing.T) {
 	}), ErrExecutionResourceClosed)
 }
 
-func isolateSpillLedger(t *testing.T) string {
+func isolateLocalCNBudget(t *testing.T) string {
 	t.Helper()
-	const service = "__process_local_cn__"
+	const service = ""
 	previous, present := executionResourceCNBudgets.LoadAndDelete(service)
 	t.Cleanup(func() {
 		executionResourceCNBudgets.Delete(service)
@@ -202,7 +202,7 @@ func TestAutomaticSpillDiskCapOpenAndPromotion(t *testing.T) {
 	} {
 		for _, mode := range []string{"open", "promote"} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
-				service := isolateSpillLedger(t)
+				service := isolateLocalCNBudget(t)
 				proc := &Process{Base: &BaseProcess{Lim: Limitation{Size: 2 << 20}}}
 				var owner ExecutionAllocationBudget
 				if mode == "promote" {

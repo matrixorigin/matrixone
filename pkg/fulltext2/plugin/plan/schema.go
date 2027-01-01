@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	ftv2rt "github.com/matrixorigin/matrixone/pkg/fulltext2/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2/tokenfilter"
 	catalogplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/catalog"
@@ -103,6 +104,11 @@ func (Hooks) BuildFullTextIndexDefs(
 	// column; the plugin's SupportedIncludeColumnTypes() gates the accepted types.
 	var includeCols []string
 	if indexInfo.IndexOption != nil && len(indexInfo.IndexOption.IncludeColumns) > 0 {
+		if len(indexInfo.IndexOption.IncludeColumns) > fulltext2.MaxIncludeCols {
+			return nil, nil, moerr.NewInvalidInputf(ctx.GetContext(),
+				"fulltext2 index supports at most %d INCLUDE columns, got %d",
+				fulltext2.MaxIncludeCols, len(indexInfo.IndexOption.IncludeColumns))
+		}
 		// The indexed text column(s) themselves cannot be INCLUDE columns: they are
 		// tokenized into the postings, and storing the raw text again in the docmap
 		// would bloat the index for no prefilter/coverage benefit. fulltext2 may index
@@ -185,7 +191,7 @@ func (Hooks) BuildFullTextIndexDefs(
 	storeTbl.Pkey = &plan.PrimaryKeyDef{
 		Names:       []string{catalog.FullText2Index_TblCol_Storage_Index_Id, catalog.FullText2Index_TblCol_Storage_Chunk_Id},
 		PkeyColName: catalog.CPrimaryKeyColName,
-		CompPkeyCol: storeTbl.Cols[3],
+		CompPkeyCol: storePk,
 	}
 	storeTbl.Defs = append(storeTbl.Defs, &plan.TableDef_DefType{
 		Def: &plan.TableDef_DefType_Properties{Properties: &plan.PropertiesDef{Properties: []*plan.Property{

@@ -1720,6 +1720,7 @@ func (s *Service) newWALRecoveryClient(
 		ServiceAddresses: serviceAddresses,
 		MaxMessageSize:   int(cfg.RPC.MaxMessageSize),
 		EnableCompress:   cfg.RPC.EnableCompress,
+		BackendOptions:   cfg.HAKeeperClientConfig.BackendOptions,
 	}
 	connectCtx, cancel := context.WithTimeoutCause(ctx, 30*time.Second, moerr.CauseLogServiceBootstrap)
 	defer cancel()

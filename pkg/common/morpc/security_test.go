@@ -166,6 +166,30 @@ func TestSecurityFromTNToCN(t *testing.T) {
 	require.ErrorContains(t, err, "no certificate files")
 }
 
+// The log service accepts every kind of node. The TN does not accept a proxy.
+func TestSecurityLogService(t *testing.T) {
+	ca := testcert.NewCA(t)
+	security := func(create func(SecurityConfig) (*Security, error), name string) *Security {
+		s, err := create(nodeConfig(t, ca, name))
+		require.NoError(t, err)
+		return s
+	}
+	log, tn := security(NewLogSecurity, logCertName), security(NewTNSecurity, tnCertName)
+	proxy, cn := security(NewProxySecurity, proxyCertName), cnSecurity(t, nodeConfig(t, ca, cnCertName))
+	address, tnAddress := startSecureServer(t, log), startSecureServer(t, tn)
+	for _, client := range []*Security{log, tn, cn, proxy} {
+		require.NoError(t, echo(t, address, client.ForLog()))
+		// The TN is not the log service.
+		require.Error(t, echo(t, tnAddress, client.ForLog()))
+	}
+	require.Error(t, echo(t, address, nil))
+	require.Error(t, echo(t, address, cnSecurity(t, nodeConfig(t, ca, "web.example.com")).ForLog()))
+	require.Error(t, echo(t, tnAddress, proxy.ForTN()))
+
+	require.Len(t, proxy.BackendOptions(), 1)
+	require.Empty(t, (*Security)(nil).ForLog().BackendOptions())
+}
+
 func TestSecurityPeer(t *testing.T) {
 	ca := testcert.NewCA(t)
 	tn := tnSecurity(t, trust(nodeConfig(t, ca, tnCertName), "10.1.0.0/16", "127.0.0.1"))
@@ -283,6 +307,41 @@ func TestSecurityFilesReadOnce(t *testing.T) {
 	}
 	require.NoError(t, echo(t, address, cn))
 	_, err := NewTNSecurity(tnConfig)
+	require.Error(t, err)
+}
+
+// The clients and the server of a service use the same content of the files, even
+// if the files change while the service starts.
+func TestSecurityConfigLoad(t *testing.T) {
+	old, next := testcert.NewCA(t), testcert.NewCA(t)
+	oldServer := startSecureServer(t, tnSecurity(t, nodeConfig(t, old, tnCertName)))
+	newServer := startSecureServer(t, tnSecurity(t, nodeConfig(t, next, tnCertName)))
+	cfg, replacement := nodeConfig(t, old, cnCertName), nodeConfig(t, next, cnCertName)
+
+	require.NoError(t, cfg.Load())
+	first := cnSecurity(t, cfg)
+	for from, to := range map[string]string{
+		replacement.CAFile: cfg.CAFile, replacement.CertFile: cfg.CertFile, replacement.KeyFile: cfg.KeyFile,
+	} {
+		data, err := os.ReadFile(from)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(to, data, 0600))
+	}
+	serviceConfig := cfg
+	for _, security := range []*Security{first, cnSecurity(t, serviceConfig)} {
+		require.NoError(t, echo(t, oldServer, security))
+		require.Error(t, echo(t, newServer, security))
+	}
+
+	// The next start.
+	require.NoError(t, cfg.Load())
+	require.NoError(t, echo(t, newServer, cnSecurity(t, cfg)))
+	require.Error(t, echo(t, oldServer, cnSecurity(t, cfg)))
+
+	// A failed start does not leave the old content.
+	require.NoError(t, os.WriteFile(cfg.KeyFile, []byte("not a key"), 0600))
+	require.Error(t, cfg.Load())
+	_, err := NewTNSecurity(cfg)
 	require.Error(t, err)
 }
 

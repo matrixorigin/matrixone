@@ -114,6 +114,10 @@ func NewService(
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	security, err := morpc.NewLogSecurity(cfg.Security)
+	if err != nil {
+		return nil, err
+	}
 	configKVMap, _ := dumpLogConfig(cfg)
 	opts = append(opts, WithConfigData(configKVMap))
 
@@ -204,6 +208,7 @@ func NewService(
 			}
 		})),
 		morpc.WithServerLogger(service.runtime.Logger().RawLogger()),
+		morpc.WithServerSecurity(security),
 	)
 	if err != nil {
 		return nil, err

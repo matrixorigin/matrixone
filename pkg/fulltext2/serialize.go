@@ -113,7 +113,7 @@ func sliceMembers(data []byte) (docmap, fst, ranking, blocks, positions []byte, 
 			return nil, nil, nil, nil, nil, e
 		}
 		off := int64(len(data)) - int64(br.Len()) // tar positions br at the content
-		if off < 0 || off+h.Size > int64(len(data)) {
+		if off < 0 || h.Size < 0 || off > int64(len(data)) || h.Size > int64(len(data))-off {
 			return nil, nil, nil, nil, nil, moerr.NewInternalErrorNoCtx("fulltext2: member out of range")
 		}
 		seg := data[off : off+h.Size]
@@ -193,9 +193,11 @@ const (
 	docmapIncludeTag byte = 0x49 // 'I'
 	includeNotNull   byte = 0    // per-value flag
 	includeNull      byte = 1
-	// maxIncludeCols bounds the decoded column count so a corrupt header can't allocate an
-	// enormous offset table. Well above the DDL-time practical limit.
-	maxIncludeCols = 64
+	// MaxIncludeCols is the shared maximum number of INCLUDE columns enforced by both
+	// fulltext2 DDL and the V6 docmap / CDC codecs, preventing unreadable indexes and
+	// bounding corrupt header allocations.
+	MaxIncludeCols = 64
+	maxIncludeCols = MaxIncludeCols
 )
 
 func (s *Segment) encodeDocmap() ([]byte, error) {
@@ -293,6 +295,14 @@ func (s *Segment) decodeDocmap(data []byte) error {
 	if n < 0 {
 		return moerr.NewInternalErrorNoCtx("fulltext2: docmap negative N")
 	}
+	// Every doc occupies at least 4 bytes (u32 pk len) + 4 bytes (int32 docLen).
+	// Validate before allocating pkOffsets/docLen so a corrupt header declaring huge N
+	// in a small payload cannot trigger a fatal Go OOM abort, while short fixed-width
+	// pk encodings still reach the per-pk width mismatch check below.
+	const minBytesPerDoc = int64(8)
+	if n > int64(len(data)-12)/minBytesPerDoc || n > int64(math.MaxInt) {
+		return moerr.NewInternalErrorNoCtxf("fulltext2: docmap doc count %d exceeds payload size %d", n, len(data))
+	}
 	s.N = n
 	// Build a pk offset table into the (view) docmap bytes rather than materializing N
 	// boxed `any` pks — pk(ord) decodes on demand from pkRaw. pkOffsets[i] is the byte
@@ -312,18 +322,18 @@ func (s *Segment) decodeDocmap(data []byte) error {
 			return moerr.NewInternalErrorNoCtx("fulltext2: docmap pk section exceeds 2GB")
 		}
 		offs[i] = int32(pos)
-		l := int(binary.LittleEndian.Uint32(data[pos:]))
+		l := int64(binary.LittleEndian.Uint32(data[pos:]))
 		// For a fixed-width pk type the stored length MUST equal the type width; a
 		// corrupt smaller length would pass the pos bound below but then make pk(ord)
 		// read past its slice (LittleEndian.Uint64 on <8 bytes panics). Validate here at
 		// load so corruption fails cleanly instead of crashing a query goroutine.
-		if w, fixed := fixedPkByteWidth(s.PkType); fixed && l != w {
+		if w, fixed := fixedPkByteWidth(s.PkType); fixed && l != int64(w) {
 			return moerr.NewInternalErrorNoCtxf("fulltext2: docmap pk %d width %d != expected %d", i, l, w)
 		}
-		pos += 4 + l
-		if pos < 0 || pos > len(data) {
+		if l > int64(len(data)-pos-4) {
 			return moerr.NewInternalErrorNoCtx("fulltext2: docmap truncated pk data")
 		}
+		pos += 4 + int(l)
 	}
 	// Validate pkType ONCE (decodePk rejects unsupported types) so pk(ord) can trust it;
 	// per-pk width was already checked in the loop above for fixed-width types.
@@ -339,7 +349,7 @@ func (s *Segment) decodeDocmap(data []byte) error {
 	s.pkRaw = data // pkOffsets are absolute offsets into data
 
 	// docLen: N contiguous little-endian int32 after the pk section.
-	if pos+int(n)*4 > len(data) {
+	if n > int64(len(data)-pos)/4 {
 		return moerr.NewInternalErrorNoCtx("fulltext2: docmap truncated docLen")
 	}
 	dl := make([]int32, n)
@@ -390,15 +400,20 @@ func (s *Segment) decodeIncludeSection(data []byte, pos int) error {
 
 	// FIXED region: N rows × fixedStride bytes, read directly by stride at query time.
 	fixedStart := pos
-	fixedSize := int(s.N) * lay.fixedStride
-	if fixedSize < 0 || fixedStart+fixedSize > len(data) {
+	if lay.fixedStride > 0 && s.N > int64(len(data)-fixedStart)/int64(lay.fixedStride) {
 		return moerr.NewInternalErrorNoCtx("fulltext2: docmap truncated include fixed region")
 	}
+	fixedSize := int(s.N) * lay.fixedStride
 	pos += fixedSize
 
 	// VARLENA region: build the offset table (only varlena cols cost resident offsets).
+	// Each varlena cell consumes at least 1 byte (its nullFlag), so validate N*nVarlena
+	// against remaining payload before allocating.
 	var varOffs []int32
 	if lay.nVarlena > 0 {
+		if s.N > int64(len(data)-pos)/int64(lay.nVarlena) || s.N > int64(math.MaxInt)/int64(lay.nVarlena) {
+			return moerr.NewInternalErrorNoCtx("fulltext2: docmap truncated include varlena values")
+		}
 		varOffs = make([]int32, int(s.N)*lay.nVarlena)
 		for ord := int64(0); ord < s.N; ord++ {
 			for vi := 0; vi < lay.nVarlena; vi++ {
@@ -420,11 +435,11 @@ func (s *Segment) decodeIncludeSection(data []byte, pos int) error {
 				if pos+4 > len(data) {
 					return moerr.NewInternalErrorNoCtx("fulltext2: docmap truncated include value length")
 				}
-				l := int(binary.LittleEndian.Uint32(data[pos:]))
-				pos += 4 + l
-				if pos < 0 || pos > len(data) {
+				l := int64(binary.LittleEndian.Uint32(data[pos:]))
+				if l > int64(len(data)-pos-4) {
 					return moerr.NewInternalErrorNoCtx("fulltext2: docmap truncated include value data")
 				}
+				pos += 4 + int(l)
 			}
 		}
 	}
@@ -551,6 +566,9 @@ func (s *Segment) decodePostings(ranking, blocks, positions []byte) error {
 	}
 	if ranking[0] != postingsFormatV1 {
 		return moerr.NewInternalErrorNoCtx(fmt.Sprintf("fulltext2: unsupported postings format %d", ranking[0]))
+	}
+	if int64(binary.LittleEndian.Uint64(ranking[1:9])) < 0 {
+		return moerr.NewInternalErrorNoCtx("fulltext2: ranking negative term count")
 	}
 	s.ranking, s.blocks, s.positions = ranking, blocks, positions
 	return nil

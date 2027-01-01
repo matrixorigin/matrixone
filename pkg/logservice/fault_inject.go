@@ -24,7 +24,15 @@ import (
 
 // InjectFault sends one bounded control request to a LogStore. The server
 // accepts it only in a nightly fault-injection build with the runtime flag set.
-func InjectFault(ctx context.Context, sid, address, command, parameter string) (string, error) {
+//
+// The request uses the connection options of hakeeper, the HAKeeper client of the
+// caller.
+func InjectFault(
+	ctx context.Context, sid string, hakeeper CNHAKeeperClient, address, command, parameter string,
+) (string, error) {
+	if c, ok := hakeeper.(*managedHAKeeperClient); ok {
+		ctx = addBackendOptions(ctx, c.cfg.BackendOptions)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	respPool := &sync.Pool{}

@@ -192,7 +192,7 @@ func (s *Segment) forEachPrefixSourceUntil(prefix string, stop func() bool, fn f
 		term, off := it.Current()
 		if dir, valid := s.validatedPhraseDirectoryAt(off); valid {
 			s.trace.expanded()
-			fn(term, termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen})
+			fn(term, termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen, docLimit: int64(s.numDocs())})
 		}
 		if stop != nil && stop() {
 			return errStreamStopped

@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -662,4 +663,25 @@ func TestFulltext2SearchIntoNotLoadedAndEmpty(t *testing.T) {
 	// loaded but empty index → no rows, no error, out emptied.
 	s2 := &Fulltext2Search{idx: NewIndex(nil, nil), loaded: true, cfg: TableConfig{IndexTable: "__store"}}
 	require.NoError(t, s2.SearchInto(proc, Fulltext2Query{Pattern: []byte("x")}, vectorindex.RuntimeConfig{Limit: 10}, out))
+}
+
+func TestFulltext2SearchLimitAboveMaxInt32FallsBackToUnbounded(t *testing.T) {
+	proc := newSearchProc(t)
+	seg, err := BuildSegmentFromDocs("s0", int32(types.T_int64), []Doc{
+		{Pk: int64(1), Text: []byte("needle alpha")},
+		{Pk: int64(2), Text: []byte("needle needle beta")},
+		{Pk: int64(3), Text: []byte("needle needle needle gamma")},
+	}, tokenizer.NewSimpleTokenizer())
+	require.NoError(t, err)
+	s := &Fulltext2Search{idx: NewIndex([]*Segment{seg}, nil), loaded: true, cfg: TableConfig{IndexTable: "__store"}}
+	q := Fulltext2Query{Pattern: []byte("needle"), Algo: BM25}
+
+	_, k, _, free, _, err := s.prepare(proc, q, vectorindex.RuntimeConfig{Limit: uint(math.MaxInt32) + 1})
+	defer free()
+	require.NoError(t, err)
+	require.Equal(t, int(s.idx.NumDocs()), k, "limit > MaxInt32 must fall back to unbounded NumDocs instead of clamping to MaxInt32")
+
+	out := &vectorindex.SearchOutput{}
+	require.NoError(t, s.SearchInto(proc, q, vectorindex.RuntimeConfig{Limit: uint(math.MaxInt32) + 1}, out))
+	require.Equal(t, 3, out.Keys.N)
 }

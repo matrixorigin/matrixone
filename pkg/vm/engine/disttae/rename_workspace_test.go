@@ -80,13 +80,13 @@ func prepareWorkspaceRename(t *testing.T, txn *Transaction, table *txnTable, cat
 		txn.closeWorkspaceAllocation()
 	})
 
-	// Serve catalog row IDs at the internal SQL boundary. The real ALTER
+	// Serve catalog row IDs and creation metadata. The real ALTER
 	// publishes the catalog operations, writes, and rollback callbacks.
 	resultMP := newResultOwnershipMPool(t)
 	exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
 		switch {
 		case strings.Contains(sql, "`"+catalog.MO_TABLES+"`"):
-			return newRowIDResult(t, resultMP, types.RandomRowid()), nil
+			return newAlterRowResult(t, resultMP, types.RandomRowid()), nil
 		case strings.Contains(sql, "`"+catalog.MO_COLUMNS+"`"):
 			return newRowIDResult(t, resultMP, types.RandomRowid(), types.RandomRowid(), types.RandomRowid()), nil
 		case strings.Contains(sql, "`"+catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME+"`"):
