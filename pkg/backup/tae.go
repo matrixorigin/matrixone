@@ -466,7 +466,7 @@ func execBackup(
 	if err != nil {
 		return err
 	}
-	if err = catalog.addReplayFiles(ctx, srcFs, dstFs, checkpoints, gcFiles, logtail.BackupFiles(files)); err != nil {
+	if err = checkpoints.addReplayFiles(ctx, srcFs, dstFs, catalog, gcFiles, logtail.BackupFiles(files)); err != nil {
 		return err
 	}
 	dstHave, err := loadLocalResumeObjects(ctx, dstFs, files, globalIndex)
@@ -907,13 +907,13 @@ func (c backupFileCopier) copyGCDir(
 	srcFs, dstFs fileservice.FileService,
 	dir string,
 	backup, min types.TS,
-) ([]*taeFile, backupCatalog, error) {
+) ([]*taeFile, gc.CatalogFiles, error) {
 	var checksum []byte
-	var catalog backupCatalog
+	var catalog gc.CatalogFiles
 
 	metaFiles, files, err := listBackupMetaFiles(ctx, srcFs, dir, backup)
 	if err != nil {
-		return nil, backupCatalog{}, err
+		return nil, gc.CatalogFiles{}, err
 	}
 	taeFiles := make([]*taeFile, 0, len(files))
 	var copyFiles []ioutil.TSRangeFile
@@ -925,7 +925,7 @@ func (c backupFileCopier) copyGCDir(
 		hasWindow = true
 		filesList, needCopy, err := c.copyGCWindowObjects(ctx, srcFs, dstFs, metaFile, backup)
 		if err != nil {
-			return nil, backupCatalog{}, err
+			return nil, gc.CatalogFiles{}, err
 		}
 		if needCopy {
 			copyFiles = append(copyFiles, metaFile)
@@ -946,7 +946,7 @@ func (c backupFileCopier) copyGCDir(
 		}
 		checksum, err = c.copyFileWithRetry(ctx, srcFs, dstFs, metaFile.GetName(), dir, name)
 		if err != nil {
-			return nil, backupCatalog{}, err
+			return nil, gc.CatalogFiles{}, err
 		}
 		taeFiles = append(taeFiles, &taeFile{
 			path:     dir + string(os.PathSeparator) + name,
@@ -965,16 +965,15 @@ func (c backupFileCopier) copyGCDir(
 		}
 		through = *copyFiles[len(copyFiles)-1].GetEnd()
 	}
-	snapshot, account, err := gc.LatestCatalogPair(ctx, metaFiles, through)
+	catalog, err = gc.LatestCatalogPair(ctx, metaFiles, through)
 	if err != nil {
-		return nil, backupCatalog{}, err
+		return nil, gc.CatalogFiles{}, err
 	}
-	if snapshot.GetName() != "" {
-		catalog = backupCatalog{start: *snapshot.GetStart(), end: *snapshot.GetEnd()}
-		for _, file := range []ioutil.TSRangeFile{snapshot, account} {
+	if catalog.Snapshot.GetName() != "" {
+		for _, file := range []ioutil.TSRangeFile{catalog.Snapshot, catalog.Account} {
 			copied, err := c.copyMetaFile(ctx, srcFs, dstFs, dir, backup, files[file.GetIdx()])
 			if err != nil {
-				return nil, backupCatalog{}, err
+				return nil, gc.CatalogFiles{}, err
 			}
 			taeFiles = append(taeFiles, copied)
 		}

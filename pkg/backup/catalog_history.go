@@ -31,12 +31,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
+	gc "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 )
-
-type backupCatalog struct {
-	start, end types.TS
-}
 
 type backupCheckpoints struct {
 	entries   []*checkpoint.CheckpointEntry
@@ -125,68 +122,30 @@ func readBackupCheckpoints(
 	return replay, nil
 }
 
-func validateBackupCheckpointContinuity(
-	ctx context.Context, baseline types.TS, entries []*checkpoint.CheckpointEntry,
-) error {
-	frontier := baseline
-	anchored := !baseline.IsEmpty()
-	for _, entry := range entries {
-		start, end := entry.GetStart(), entry.GetEnd()
-		if !end.GT(&frontier) {
-			continue
-		}
-		if !anchored {
-			if !start.IsEmpty() {
-				return moerr.NewInternalErrorf(ctx, "GC backup checkpoint history starts at %s without a root", start.ToString())
-			}
-			anchored = true
-		} else {
-			next := frontier.Next()
-			if start.GT(&next) {
-				return moerr.NewInternalErrorf(ctx, "GC backup checkpoint history gap: covered through %s, next starts at %s", frontier.ToString(), start.ToString())
-			}
-		}
-		frontier = end
+func pendingCatalogLocations(
+	ctx context.Context, fs fileservice.FileService, catalog gc.CatalogFiles, files []*taeFile,
+) ([]objectio.Location, error) {
+	if catalog.Snapshot.GetName() == "" {
+		return nil, nil
 	}
-	return nil
+	for _, meta := range []ioutil.TSRangeFile{catalog.Snapshot, catalog.Account} {
+		name := meta.GetGCFullName()
+		if !slices.ContainsFunc(files, func(file *taeFile) bool { return file.path == name }) {
+			return nil, moerr.NewInternalErrorf(ctx, "missing GC catalog metadata %s", name)
+		}
+	}
+	return logtail.LoadPendingCatalogLocations(ctx, catalog.Snapshot.GetGCFullName(), fs)
 }
 
-func (c backupCatalog) pending(
-	ctx context.Context, fs fileservice.FileService, gcFiles []*taeFile,
-) ([]objectio.Location, types.TS, error) {
-	if c.end.IsEmpty() {
-		return nil, types.TS{}, nil
-	}
-	paths := make(map[string]struct{}, len(gcFiles))
-	for _, file := range gcFiles {
-		paths[file.path] = struct{}{}
-	}
-	snapshot := ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(c.start, c.end))
-	account := ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(c.start, c.end))
-	if _, ok := paths[snapshot]; !ok {
-		return nil, types.TS{}, moerr.NewInternalErrorf(ctx, "missing GC snapshot metadata %s", snapshot)
-	}
-	if _, ok := paths[account]; !ok {
-		return nil, types.TS{}, moerr.NewInternalErrorf(ctx, "missing GC account metadata %s", account)
-	}
-	locations, err := logtail.LoadPendingCatalogLocations(ctx, snapshot, fs)
-	if err != nil {
-		return nil, types.TS{}, err
-	}
-	return locations, c.end, nil
-}
-
-func (c backupCatalog) addReplayFiles(
+func (checkpoints backupCheckpoints) addReplayFiles(
 	ctx context.Context, src, dst fileservice.FileService,
-	checkpoints backupCheckpoints, gcFiles []*taeFile, files logtail.BackupFiles,
+	catalog gc.CatalogFiles, gcFiles []*taeFile, files logtail.BackupFiles,
 ) error {
-	pending, through, err := c.pending(ctx, dst, gcFiles)
-	if err != nil {
-		return err
-	}
+	through := *catalog.Snapshot.GetEnd()
 	baseline := through
+	var compactedEnd types.TS
 	if checkpoints.compacted != nil {
-		compactedEnd := checkpoints.compacted.GetEnd()
+		compactedEnd = checkpoints.compacted.GetEnd()
 		if compactedEnd.GT(&baseline) {
 			baseline = compactedEnd
 		}
@@ -194,26 +153,26 @@ func (c backupCatalog) addReplayFiles(
 	if checkpoints.globalEnd.GT(&baseline) {
 		baseline = checkpoints.globalEnd
 	}
-	if err := validateBackupCheckpointContinuity(ctx, baseline, checkpoints.entries); err != nil {
+	if err := catalog.ValidateHistory(ctx, baseline, checkpoints.entries); err != nil {
+		return err
+	}
+	pending, err := pendingCatalogLocations(ctx, dst, catalog, gcFiles)
+	if err != nil {
 		return err
 	}
 	for _, loc := range pending {
 		files.Require(loc)
 	}
 
-	var compactedEnd types.TS
-	if checkpoints.compacted != nil {
-		compactedEnd = checkpoints.compacted.GetEnd()
-		if compactedEnd.GT(&through) {
-			loc := checkpoints.compacted.GetLocation()
-			if loc.IsEmpty() {
-				return moerr.NewInternalError(ctx, "missing compacted checkpoint location for GC replay")
-			}
-			if err := logtail.VisitGCBackupFiles(
-				ctx, src, loc, checkpoints.compacted.GetVersion(), logtail.GCCompactedCatalog, files.Require,
-			); err != nil {
-				return err
-			}
+	if compactedEnd.GT(&through) {
+		loc := checkpoints.compacted.GetLocation()
+		if loc.IsEmpty() {
+			return moerr.NewInternalError(ctx, "missing compacted checkpoint location for GC replay")
+		}
+		if err := logtail.VisitGCBackupFiles(
+			ctx, src, loc, checkpoints.compacted.GetVersion(), logtail.GCCompactedCatalog, files.Require,
+		); err != nil {
+			return err
 		}
 	}
 	for _, entry := range checkpoints.entries {

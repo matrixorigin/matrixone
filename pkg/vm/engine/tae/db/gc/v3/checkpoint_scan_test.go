@@ -80,6 +80,17 @@ func (r *scanCheckpointRunner) GetAllCheckpointsForBackup(*checkpoint.Checkpoint
 	return r.entries
 }
 
+func (*scanCheckpointRunner) MaxGlobalCheckpoint() *checkpoint.CheckpointEntry {
+	return nil
+}
+
+func (r *scanCheckpointRunner) MinIncrementalCheckpoint() *checkpoint.CheckpointEntry {
+	if len(r.entries) == 0 {
+		return nil
+	}
+	return r.entries[0]
+}
+
 func (*scanCheckpointRunner) GetCompacted() *checkpoint.CheckpointEntry {
 	return nil
 }
@@ -297,6 +308,62 @@ func TestCheckpointScanFailureReplay(t *testing.T) {
 			require.Equal(t, after, c.mutation.snapshotMeta.Clone())
 		})
 	}
+}
+
+func TestCheckpointReplayInterruptedFirstCatalog(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewFileService(ctx, fileservice.Config{
+		Name: "gc-first", Backend: "DISK", DataDir: t.TempDir(), Cache: fileservice.DisabledCacheConfig,
+	}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	mp := engine.CheckpointAllocator
+	entry := writeScanCheckpoint(t, fs, mp, 0, 10, writeScanCatalogRow(t, fs, mp, 1001, 5))
+	start, end := entry.GetStart(), entry.GetEnd()
+	meta := logtail.NewSnapshotMeta()
+	reader := logtail.NewCKPReader(entry.GetVersion(), entry.GetLocation(), mp, fs)
+	require.NoError(t, reader.ReadMeta(ctx))
+	require.NoError(t, meta.Update(ctx, fs, reader, start, end, t.Name()))
+	require.Contains(t, meta.TableInfoString(), "tableID: 1001")
+	// Stop after the first durable write, before the account index or window.
+	_, err = meta.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(start, end)), fs)
+	require.NoError(t, err)
+
+	runner := &scanCheckpointRunner{}
+	open := func() *checkpointCleaner {
+		c := NewCheckpointCleaner(ctx, "gc-first", fs, nil, runner, WithMaxScanCheckpointCount(1)).(*checkpointCleaner)
+		t.Cleanup(func() {
+			if c.mutation.scanned != nil {
+				c.mutation.scanned.Close()
+			}
+			c.Stop()
+		})
+		return c
+	}
+	c := open()
+	for _, history := range [][]*checkpoint.CheckpointEntry{
+		nil, {createMockCheckpointEntry(1, 10)}, {createMockCheckpointEntry(0, 9)},
+		{createMockCheckpointEntry(0, 4), createMockCheckpointEntry(5, 10)},
+	} {
+		runner.entries = history
+		require.ErrorContains(t, c.Replay(ctx), "GC catalog history")
+		require.Nil(t, c.GetScanWaterMark())
+	}
+	runner.entries = []*checkpoint.CheckpointEntry{entry}
+	require.NoError(t, c.Replay(ctx))
+	require.Nil(t, c.GetScanWaterMark())
+	require.NotContains(t, c.mutation.snapshotMeta.TableInfoString(), "tableID: 1001")
+	require.NoError(t, c.Process(ctx, nil))
+	require.NotNil(t, c.GetScanWaterMark())
+	require.Equal(t, end, c.GetScanWaterMark().GetEnd())
+	require.Equal(t, meta.TableInfoString(), c.mutation.snapshotMeta.TableInfoString())
+
+	restarted := open()
+	runner.entries = nil
+	require.NoError(t, restarted.Replay(ctx))
+	require.NotNil(t, restarted.GetScanWaterMark())
+	require.Equal(t, end, restarted.GetScanWaterMark().GetEnd())
+	require.Equal(t, meta.TableInfoString(), restarted.mutation.snapshotMeta.TableInfoString())
 }
 
 func TestCheckpointReplayCatalogPublication(t *testing.T) {

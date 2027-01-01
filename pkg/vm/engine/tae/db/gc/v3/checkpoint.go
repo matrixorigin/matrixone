@@ -453,11 +453,17 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			maxConsumedStart, maxConsumedEnd = *meta.GetStart(), *meta.GetEnd()
 		}
 	}
-	snapshot, account, err := LatestCatalogPair(ctx, tsFiles, maxConsumedEnd)
+	catalog, err := LatestCatalogPair(ctx, tsFiles, maxConsumedEnd)
 	if err != nil {
 		return err
 	}
 	compacted := c.checkpointCli.GetCompacted()
+	if !catalog.rebuildThrough.IsEmpty() {
+		// Nothing was published. Check that the normal initial scan can
+		// rebuild the catalog, but do not consume rows or advance GC here.
+		return catalog.ValidateHistory(ctx, types.TS{}, c.checkpointCli.GetAllCheckpointsForBackup(compacted))
+	}
+	snapshot, account := catalog.Snapshot, catalog.Account
 	if snapshot.GetName() != "" {
 		sm := c.mutation.snapshotMeta
 		if err := sm.ReadTableInfo(ctx, account.GetGCFullName(), c.fs); err != nil {
@@ -525,8 +531,7 @@ func (c *checkpointCleaner) replayCatalogThrough(ctx context.Context, compacted 
 		if !end.GT(&covered) || end.GT(&through) {
 			continue
 		}
-		next := covered.Next()
-		if start.GT(&next) || (covered.IsEmpty() && !start.IsEmpty()) {
+		if !catalogContiguous(covered, start) {
 			break
 		}
 		reader, err := c.getCkpReader(ctx, entry)
@@ -601,24 +606,31 @@ func (c *checkpointCleaner) CloneMetaFilesLocked() map[string]ioutil.TSRangeFile
 	return metaFiles
 }
 
-// LatestCatalogPair selects one cumulative catalog for backup, recovery and
-// cleanup. The two files identify the same scan batch. A merged GC window
-// starts earlier, and an inherited window can end later than that batch.
-func LatestCatalogPair(ctx context.Context, files []ioutil.TSRangeFile, through types.TS) (snapshot, account ioutil.TSRangeFile, err error) {
+// CatalogFiles identifies a single cumulative scan. If the first write was
+// interrupted, the fragment is only evidence of how far history must reach.
+type CatalogFiles struct {
+	Snapshot, Account ioutil.TSRangeFile
+	rebuildThrough    types.TS
+}
+
+// LatestCatalogPair selects the same scan for replay, backup and cleanup.
+// A merged window can start earlier and an inherited window can end later.
+func LatestCatalogPair(ctx context.Context, files []ioutil.TSRangeFile, through types.TS) (CatalogFiles, error) {
 	type interval struct{ start, end types.TS }
 	accounts := make(map[interval]ioutil.TSRangeFile)
-	var hasCatalog bool
+	var latest types.TS
 	for _, file := range files {
-		if !through.IsEmpty() && file.GetEnd().GT(&through) {
+		if (!file.IsAcctExt() && !file.IsSnapshotExt()) || (!through.IsEmpty() && file.GetEnd().GT(&through)) {
 			continue
 		}
 		if file.IsAcctExt() {
 			accounts[interval{*file.GetStart(), *file.GetEnd()}] = file
-			hasCatalog = true
-		} else if file.IsSnapshotExt() {
-			hasCatalog = true
+		}
+		if file.GetEnd().GT(&latest) {
+			latest = *file.GetEnd()
 		}
 	}
+	var pair CatalogFiles
 	for _, file := range files {
 		if !file.IsSnapshotExt() {
 			continue
@@ -627,15 +639,45 @@ func LatestCatalogPair(ctx context.Context, files []ioutil.TSRangeFile, through 
 		if !ok {
 			continue
 		}
-		if snapshot.GetName() == "" || file.GetEnd().GT(snapshot.GetEnd()) ||
-			file.GetEnd().EQ(snapshot.GetEnd()) && file.GetStart().GT(snapshot.GetStart()) {
-			snapshot, account = file, acct
+		if pair.Snapshot.GetName() == "" || file.GetEnd().GT(pair.Snapshot.GetEnd()) ||
+			file.GetEnd().EQ(pair.Snapshot.GetEnd()) && file.GetStart().GT(pair.Snapshot.GetStart()) {
+			pair.Snapshot, pair.Account = file, acct
 		}
 	}
-	if hasCatalog && snapshot.GetName() == "" {
-		err = moerr.NewInternalError(ctx, "no consistent GC catalog metadata pair")
+	if pair.Snapshot.GetName() == "" && !latest.IsEmpty() {
+		if !through.IsEmpty() {
+			return CatalogFiles{}, moerr.NewInternalError(ctx, "no consistent GC catalog metadata pair")
+		}
+		pair.rebuildThrough = latest
 	}
-	return
+	return pair, nil
+}
+
+func catalogContiguous(covered, start types.TS) bool {
+	if covered.IsEmpty() {
+		return start.IsEmpty()
+	}
+	next := covered.Next()
+	return start.LE(&next)
+}
+
+// ValidateHistory checks ordered checkpoints against the available root.
+// Without a published catalog, even a contiguous prefix can be too short.
+func (f CatalogFiles) ValidateHistory(ctx context.Context, covered types.TS, entries []*checkpoint.CheckpointEntry) error {
+	for _, entry := range entries {
+		start, end := entry.GetStart(), entry.GetEnd()
+		if !end.GT(&covered) {
+			continue
+		}
+		if !catalogContiguous(covered, start) {
+			return moerr.NewInternalErrorf(ctx, "GC catalog history gap: covered through %s, next starts at %s", covered.ToString(), start.ToString())
+		}
+		covered = end
+	}
+	if covered.LT(&f.rebuildThrough) {
+		return moerr.NewInternalErrorf(ctx, "incomplete GC catalog history: covered through %s, need %s", covered.ToString(), f.rebuildThrough.ToString())
+	}
+	return nil
 }
 
 func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
@@ -644,12 +686,12 @@ func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
 	if mark := c.GetScanWaterMark(); mark != nil {
 		through = mark.GetEnd()
 	}
-	snapshot, account, err := LatestCatalogPair(c.ctx, slices.Collect(maps.Values(files)), through)
-	if err != nil {
+	catalog, err := LatestCatalogPair(c.ctx, slices.Collect(maps.Values(files)), through)
+	if err != nil || catalog.Snapshot.GetName() == "" {
 		return err
 	}
 	for name, file := range files {
-		if (!file.IsSnapshotExt() && !file.IsAcctExt()) || name == snapshot.GetName() || name == account.GetName() {
+		if (!file.IsSnapshotExt() && !file.IsAcctExt()) || name == catalog.Snapshot.GetName() || name == catalog.Account.GetName() {
 			continue
 		}
 		// A later catalog may already be durable while publication of

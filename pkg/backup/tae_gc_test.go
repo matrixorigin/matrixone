@@ -200,8 +200,19 @@ func TestBackupRetainsCompactedCatalogForRebuild(t *testing.T) {
 	writeBackupCheckpointMetadata(t, fs, types.TS{}, end, index, checkpoint.ET_Compacted)
 	checkpoints, err := readBackupCheckpoints(ctx, "", fs, []*taeFile{{path: name}})
 	require.NoError(t, err)
+	// A crash before the first account file must leave backup dependent on
+	// checkpoint history alone. The orphan is neither read nor copied.
+	dst := newBackupMemoryFS(t, "gc-rebuild")
+	defer dst.Close(context.Background())
+	snapshot := ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(types.TS{}, end))
+	require.NoError(t, writeFile(ctx, fs, snapshot, []byte("unpublished")))
+	gcFiles, catalogState, err := (backupFileCopier{}).copyGCDir(ctx, fs, dst, "gc", end, types.TS{})
+	require.NoError(t, err)
+	require.Empty(t, gcFiles)
 	files := logtail.BackupFiles{}
-	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, fs, fs, checkpoints, nil, files))
+	require.ErrorContains(t, (backupCheckpoints{}).addReplayFiles(ctx, fs, dst, catalogState, gcFiles, files), "incomplete GC catalog history")
+	require.Empty(t, files)
+	require.NoError(t, checkpoints.addReplayFiles(ctx, fs, dst, catalogState, gcFiles, files))
 	for _, key := range []string{index.Name().String(), appendable, retired, liveMask} {
 		require.Contains(t, files, key)
 		require.True(t, files[key].NeedCopy)
@@ -219,7 +230,7 @@ func TestBackupRetainsCompactedCatalogForRebuild(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, globalEnd, checkpoints.globalEnd)
 	files = logtail.BackupFiles{}
-	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, fs, fs, checkpoints, nil, files))
+	require.NoError(t, checkpoints.addReplayFiles(ctx, fs, fs, gc.CatalogFiles{}, nil, files))
 	require.Contains(t, files, appendable)
 	require.NotContains(t, files, retired)
 	require.NotContains(t, files, liveMask)
@@ -272,7 +283,7 @@ func TestBackupCheckpointContinuity(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateBackupCheckpointContinuity(t.Context(), tc.baseline, tc.entries)
+			err := (gc.CatalogFiles{}).ValidateHistory(t.Context(), tc.baseline, tc.entries)
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -304,13 +315,21 @@ func TestCopyGCDirPairs4210CatalogMetadata(t *testing.T) {
 
 			gcFiles, catalog, err := (backupFileCopier{}).copyGCDir(ctx, src, dst, "gc", types.TS{}, types.TS{})
 			require.NoError(t, err)
-			require.Equal(t, end, catalog.end)
-			locations, through, err := catalog.pending(ctx, dst, gcFiles)
+			require.Equal(t, end, *catalog.Snapshot.GetEnd())
+			locations, err := pendingCatalogLocations(ctx, dst, catalog, gcFiles)
 			require.NoError(t, err)
-			require.Equal(t, end, through)
 			require.Equal(t, []objectio.Location{object.ObjectLocation()}, locations)
-			_, _, err = catalog.pending(ctx, dst, []*taeFile{{path: "gc/" + snapshot}})
-			require.ErrorContains(t, err, "missing GC account metadata")
+			_, err = pendingCatalogLocations(ctx, dst, catalog, []*taeFile{{path: "gc/" + snapshot}})
+			require.ErrorContains(t, err, account)
+
+			if mode == "merged-window" {
+				// A published window makes an unpaired file a recovery error.
+				require.NoError(t, src.Delete(ctx, "gc/"+account))
+				fresh := newBackupMemoryFS(t, "gc-broken-pair")
+				defer fresh.Close(ctx)
+				_, _, err = (backupFileCopier{}).copyGCDir(ctx, src, fresh, "gc", types.TS{}, types.TS{})
+				require.ErrorContains(t, err, "no consistent GC catalog metadata pair")
+			}
 		})
 	}
 }
@@ -338,7 +357,7 @@ func TestCopyGCDirOmitsCatalogPairWhenWindowObjectIsMissing(t *testing.T) {
 	gcFiles, catalog, err := (backupFileCopier{}).copyGCDir(ctx, src, dst, "gc", types.TS{}, types.TS{})
 	require.NoError(t, err)
 	require.Empty(t, gcFiles)
-	require.Equal(t, backupCatalog{}, catalog)
+	require.Equal(t, gc.CatalogFiles{}, catalog)
 	_, err = dst.StatFile(ctx, ioutil.MakeGCFullName(snapshot))
 	require.Error(t, err)
 	_, err = dst.StatFile(ctx, ioutil.MakeGCFullName(account))
