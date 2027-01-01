@@ -96,7 +96,7 @@ func TestPruneUnreachableOptionalScanRuntimeFilters(t *testing.T) {
 	all := []*plan.RuntimeFilterSpec{localOnly, colocated, required}
 	logical := &plan.Node{NodeType: plan.Node_TABLE_SCAN, RuntimeFilterProbeList: all}
 	qry := &plan.Query{Nodes: []*plan.Node{logical, {
-		NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, RuntimeFilterBuildList: all,
+		NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI, RuntimeFilterBuildList: all,
 	}}}
 	local := &Scope{NodeInfo: cn1, DataSource: &Source{node: logical, RuntimeFilterSpecs: all}}
 	remote := &Scope{NodeInfo: cn2, DataSource: &Source{node: logical, RuntimeFilterSpecs: all}}
@@ -106,13 +106,26 @@ func TestPruneUnreachableOptionalScanRuntimeFilters(t *testing.T) {
 	defer build2.Release()
 	producer3, build3 := makeRuntimeFilterProducerScope(colocated.Tag, cn2)
 	defer build3.Release()
-	pruneUnreachableOptionalScanRuntimeFilters(qry, []*Scope{local, remote, producer1, producer2, producer3})
+	unreachableJoin := hashjoin.NewArgument()
+	unreachableJoin.CanSkipProbe = true
+	unreachableJoin.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{localOnly}
+	defer unreachableJoin.Release()
+	reachableJoin := hashjoin.NewArgument()
+	reachableJoin.CanSkipProbe = true
+	reachableJoin.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{colocated}
+	defer reachableJoin.Release()
+	unreachableJoinScope := &Scope{NodeInfo: cn2, RootOp: unreachableJoin}
+	reachableJoinScope := &Scope{NodeInfo: cn1, RootOp: reachableJoin}
+	joinScopeRoot := &Scope{PreScopes: []*Scope{unreachableJoinScope, reachableJoinScope}}
+	pruneUnreachableOptionalScanRuntimeFilters(qry, []*Scope{local, remote, producer1, producer2, producer3, joinScopeRoot})
 	// Preserve useful filters, required waits, and the logical plan reused by
 	// other scans. Only the remote scan's unreachable optional tag is removed.
 	require.Equal(t, all, local.DataSource.RuntimeFilterSpecs)
 	require.Equal(t, []*plan.RuntimeFilterSpec{colocated, required}, remote.DataSource.RuntimeFilterSpecs)
 	require.Equal(t, remote.DataSource.RuntimeFilterSpecs, remote.DataSource.node.RuntimeFilterProbeList)
 	require.Equal(t, all, logical.RuntimeFilterProbeList)
+	require.False(t, unreachableJoin.CanSkipProbe, "a SEMI join must retain exact probing when its scan filter is unreachable")
+	require.True(t, reachableJoin.CanSkipProbe, "a fully colocated filter keeps the existing shortcut")
 	require.NotNil(t, build1.RuntimeFilterSpec)
 	require.NotNil(t, build2.RuntimeFilterSpec)
 	require.NotNil(t, build3.RuntimeFilterSpec)
