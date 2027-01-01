@@ -8334,11 +8334,7 @@ func determineUserHasPrivilegeSet(ctx context.Context, ses *Session, priv *privi
 // Keep the cold transaction and certificate copy off the warm path: passing
 // its dependency slice through the engine interface makes that copy escape.
 func determineUserHasPrivilegeSetAtSnapshot(ctx context.Context, ses *Session, priv *privilege, snapshot timestamp.Timestamp, enableCache bool) (ret bool, stats statistic.StatsArray, roleID int64, err error) {
-	var erArray []ExecResult
 	var yes bool
-	var roleB int64
-	var ok bool
-	var grantedIds *btree.Set[int64]
 	var matchedRoleID int64
 	stats.Reset()
 	cache := ses.GetPrivilegeCache()
@@ -8386,10 +8382,10 @@ func determineUserHasPrivilegeSetAtSnapshot(ctx context.Context, ses *Session, p
 		}
 	}
 
-	roleSetOfKthIteration := &btree.Set[int64]{}
+	frontier := &btree.Set[int64]{}
 	// step 2: The Set R2 {the roleid granted to the userid}
 	// Validate the selected role and load any enabled secondary roles.
-	err = loadActiveRolesForAuthorization(ctx, bh, ses, roleSetOfKthIteration)
+	err = loadActiveRolesForAuthorization(ctx, bh, ses, frontier)
 	if err != nil {
 		return false, stats, roleID, err
 	}
@@ -8398,36 +8394,14 @@ func determineUserHasPrivilegeSetAtSnapshot(ctx context.Context, ses *Session, p
 		return true, stats, roleID, nil
 	}
 
-	// the set of roles the (k+1) th iteration during the execution
-	roleSetOfKPlusOneThIteration := &btree.Set[int64]{}
-	// the set of roles visited by traversal algorithm
-	roleSetOfVisited := &btree.Set[int64]{}
-	// simple mo_role_grant cache
-	cacheOfMoRoleGrant := &btree.Map[int64, *btree.Set[int64]]{}
-	// roleRoot maps each visited inherited role back to the active role that brought it
-	// into the privilege search. DDL ownership should follow that active role.
-	roleRoot := make(map[int64]int64)
-
-	// init RVisited = Rk
-	roleSetOfKthIteration.Scan(func(roleId int64) bool {
-		roleSetOfVisited.Insert(roleId)
-		roleRoot[roleId] = roleId
-		return true
-	})
-
-	// Call the algorithm 2.
-	// If the result of the algorithm 2 is true, Then return true;
 	// Keep partial grants across inherited-role levels, never across statements.
 	compoundChecks := newCompoundPrivilegeChecks(priv)
-	yes, matchedRoleID, err = determineRoleSetHasPrivilegeSet(ctx, bh, ses, roleSetOfKthIteration, priv, enableCache, compoundChecks)
+	yes, matchedRoleID, err = determineRoleSetHasPrivilegeSet(ctx, bh, ses, frontier, priv, enableCache, compoundChecks)
 	if err != nil {
 		return false, stats, roleID, err
 	}
 	if yes {
-		matchedRoleID = matchedActiveRoleID(priv, matchedRoleID, roleRoot)
-		roleID = matchedRoleID
-		ret = true
-		return ret, stats, roleID, err
+		return true, stats, matchedRoleID, nil
 	}
 	// Direct grants supplement active roles without becoming grantable roles.
 	// They cannot provide ownership or participate in the role graph traversal.
@@ -8439,105 +8413,63 @@ func determineUserHasPrivilegeSetAtSnapshot(ctx context.Context, ses *Session, p
 			return yes, stats, roleID, err
 		}
 	}
-	/*
-		step 3: !!!NOTE all roleid in Rk has been processed by the algorithm 2.
-		RVisited is the set of all roleid that has been processed.
-		RVisited = Rk;
-		For {
-			For roleA in Rk {
-				Find the peer roleB in the table mo_role_grant(granted_id,grantee_id) with grantee_id = roleA;
-				If roleB is not in RVisited, Then add roleB into R(k+1);
-					add roleB into RVisited;
+	// Each role enters the frontier once, including in cyclic or diamond graphs.
+	// The root also identifies the active role that owns any new DDL object.
+	roleRoot := make(map[int64]int64, frontier.Len())
+	frontier.Scan(func(id int64) bool { roleRoot[id] = id; return true })
+	next := &btree.Set[int64]{}
+	var index *databaseRoleIndex
+	var filtered btree.Set[int64]
+	for first := true; ; first = false {
+		if err = ctx.Err(); err != nil {
+			return false, stats, 0, err
+		}
+		next.Clear()
+		for _, parent := range orderedRoleIDsForPrivilegeCheck(ses, frontier, priv.needMatchedRole) {
+			children, err := index.grants(ctx, bh, parent)
+			if err != nil {
+				return false, stats, 0, err
 			}
-
-			If R(k+1) is empty, Then return false;
-			//Call the algorithm 2.
-			If the result of the algorithm 2 is true, Then return true;
-			Rk = R(k+1);
-			R(k+1) = {};
-		}
-	*/
-	for {
-		quit := false
-		select {
-		case <-ctx.Done():
-			quit = true
-		default:
-		}
-		if quit {
-			break
-		}
-
-		roleSetOfKPlusOneThIteration.Clear()
-
-		// get roleB of roleA
-		for _, roleA := range orderedRoleIDsForPrivilegeCheck(ses, roleSetOfKthIteration, priv.needMatchedRole) {
-			rootRoleID := roleRoot[roleA]
-			if rootRoleID == 0 {
-				rootRoleID = roleA
-			}
-			if grantedIds, ok = cacheOfMoRoleGrant.Get(roleA); ok {
-				for _, grantedId := range grantedIds.Keys() {
-					roleSetOfKPlusOneThIteration.Insert(grantedId)
-					if _, exists := roleRoot[grantedId]; !exists {
-						roleRoot[grantedId] = rootRoleID
+			for _, child := range children {
+				if _, seen := roleRoot[child]; !seen {
+					next.Insert(child)
+					root := roleRoot[parent]
+					if root == 0 {
+						root = parent
 					}
+					roleRoot[child] = root
 				}
+			}
+		}
+		if next.Len() == 0 {
+			return false, stats, 0, nil
+		}
+		if first {
+			index, err = loadDatabaseRoleIndex(ctx, bh, priv)
+			if err != nil {
+				return false, stats, 0, err
+			}
+		}
+		frontier, next = next, frontier
+		candidates := frontier
+		if index != nil {
+			filtered.Clear()
+			frontier.Scan(func(id int64) bool {
+				if index.candidates[id] {
+					filtered.Insert(id)
+				}
+				return true
+			})
+			if filtered.Len() == 0 {
 				continue
 			}
-			grantedIds = &btree.Set[int64]{}
-			cacheOfMoRoleGrant.Set(roleA, grantedIds)
-			sqlForInheritedRoleIdOfRoleId := getSqlForInheritedRoleIdOfRoleId(roleA)
-			bh.ClearExecResultSet()
-			err = bh.Exec(ctx, sqlForInheritedRoleIdOfRoleId)
-			if err != nil {
-				return false, stats, roleID, moerr.NewInternalErrorf(ctx, "get inherited role id of the role id. error:%v", err)
-			}
-
-			erArray, err = getResultSet(ctx, bh)
-			if err != nil {
-				return false, stats, roleID, err
-			}
-
-			if execResultArrayHasData(erArray) {
-				for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
-					roleB, err = erArray[0].GetInt64(ctx, i, 0)
-					if err != nil {
-						return false, stats, roleID, err
-					}
-
-					if !roleSetOfVisited.Contains(roleB) {
-						roleSetOfVisited.Insert(roleB)
-						roleSetOfKPlusOneThIteration.Insert(roleB)
-						grantedIds.Insert(roleB)
-						roleRoot[roleB] = rootRoleID
-					}
-				}
-			}
+			candidates = &filtered
 		}
-
-		// no more roleB, it is done
-		if roleSetOfKPlusOneThIteration.Len() == 0 {
-			ret = false
-			return ret, stats, roleID, err
+		yes, matchedRoleID, err = determineRoleSetHasPrivilegeSet(ctx, bh, ses, candidates, priv, enableCache, compoundChecks)
+		if err != nil || yes {
+			return yes, stats, matchedActiveRoleID(priv, matchedRoleID, roleRoot), err
 		}
-
-		// Call the algorithm 2.
-		// If the result of the algorithm 2 is true, Then return true;
-		yes, matchedRoleID, err = determineRoleSetHasPrivilegeSet(ctx, bh, ses, roleSetOfKPlusOneThIteration, priv, enableCache, compoundChecks)
-		if err != nil {
-			return false, stats, roleID, err
-		}
-
-		if yes {
-			matchedRoleID = matchedActiveRoleID(priv, matchedRoleID, roleRoot)
-			roleID = matchedRoleID
-			ret = true
-			return ret, stats, roleID, err
-		}
-		roleSetOfKthIteration, roleSetOfKPlusOneThIteration = roleSetOfKPlusOneThIteration, roleSetOfKthIteration
 	}
-	return ret, stats, roleID, err
 }
 
 func matchedActiveRoleID(priv *privilege, matchedRoleID int64, roleRoot map[int64]int64) int64 {
