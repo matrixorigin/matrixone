@@ -392,10 +392,14 @@ func TestHugeBlockedFilterFallsBack(t *testing.T) {
 func BenchmarkHugeBlockedFilter(b *testing.B) {
 	rng := rand.New(rand.NewPCG(1, 1))
 	const batch = 8192
-	// Added keys are even and probed keys are odd.
-	keys, absent := make([]int64, 1024*batch), make([]int64, 1024*batch)
+	// Added keys, enough to fill the largest filter, are even and probed keys
+	// are odd.
+	keys, absent := make([]int64, 32<<20*8/blockedFilterBitsPerKey), make([]int64, 1024*batch)
 	for i := range keys {
-		keys[i], absent[i] = rng.Int64()&^1, rng.Int64()|1
+		keys[i] = rng.Int64() &^ 1
+	}
+	for i := range absent {
+		absent[i] = rng.Int64() | 1
 	}
 	create := func(b *testing.B, size int64, huge bool) *BlockedFilter {
 		var f *BlockedFilter
@@ -416,7 +420,7 @@ func BenchmarkHugeBlockedFilter(b *testing.B) {
 			b.Run("probe/"+name, func(b *testing.B) {
 				f := create(b, size, huge)
 				defer f.Free()
-				blockedFilterAdd(f.blocks, keys[:min(int64(len(keys)), size*8/blockedFilterBitsPerKey)], nil)
+				blockedFilterAdd(f.blocks, keys[:size*8/blockedFilterBitsPerKey], nil)
 				var result [batch]uint8
 				i := 0
 				for b.Loop() {
@@ -427,7 +431,7 @@ func BenchmarkHugeBlockedFilter(b *testing.B) {
 			})
 			// Full, and sized for far more keys than arrive.
 			for _, share := range []int64{1, 64} {
-				n := min(int64(len(keys)), size*8/blockedFilterBitsPerKey/share)
+				n := size * 8 / blockedFilterBitsPerKey / share
 				b.Run(fmt.Sprintf("life/%s/fill=1in%d", name, share), func(b *testing.B) {
 					for b.Loop() {
 						f := create(b, size, huge)
