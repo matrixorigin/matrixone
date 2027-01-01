@@ -53,6 +53,7 @@ type functionInformationForEval struct {
 	volatile, timeDependent     bool
 	rowScopedDiagnostics        bool
 	subtreeRowScopedDiagnostics bool
+	subtreeShortCircuit         bool
 	shortCircuitLogical         bool
 	diagnosticIntegerCast       bool
 	buildCast                   buildCastState

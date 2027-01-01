@@ -1,0 +1,213 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package embed
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestCorrelatedExistsGuardedCast(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+
+		queryBoolRows := func(query string) []bool {
+			t.Helper()
+			rows, err := conn.QueryContext(ctx, query)
+			require.NoError(t, err, query)
+			defer rows.Close()
+			var out []bool
+			for rows.Next() {
+				var v bool
+				require.NoError(t, rows.Scan(&v))
+				out = append(out, v)
+			}
+			require.NoError(t, rows.Err())
+			return out
+		}
+
+		queryNullIntRows := func(query string) []sql.NullInt64 {
+			t.Helper()
+			rows, err := conn.QueryContext(ctx, query)
+			require.NoError(t, err, query)
+			defer rows.Close()
+			var out []sql.NullInt64
+			for rows.Next() {
+				var v sql.NullInt64
+				require.NoError(t, rows.Scan(&v))
+				out = append(out, v)
+			}
+			require.NoError(t, rows.Err())
+			return out
+		}
+
+		queryErr := func(query string) error {
+			t.Helper()
+			rows, err := conn.QueryContext(ctx, query)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+			}
+			return rows.Err()
+		}
+
+		exec("SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY'")
+
+		// Issue #36498: range-correlated EXISTS/NOT EXISTS must not evaluate CAST on excluded rows.
+		t.Run("RangeCorrelation36498", func(t *testing.T) {
+			exec("CREATE TABLE o_rng (k INT)")
+			exec("CREATE TABLE i_rng (k INT, v VARCHAR(16))")
+			exec("INSERT INTO o_rng VALUES (2)")
+			exec("INSERT INTO i_rng VALUES (1, '1'), (2, 'bad')")
+
+			require.Equal(t, []bool{true}, queryBoolRows(
+				"SELECT EXISTS (SELECT 1 FROM i_rng WHERE i_rng.k < o_rng.k AND CAST(i_rng.v AS SIGNED) > 0) FROM o_rng"))
+			require.Equal(t, []bool{true}, queryBoolRows(
+				"SELECT EXISTS (SELECT 1 FROM i_rng WHERE CAST(i_rng.v AS SIGNED) > 0 AND i_rng.k < o_rng.k) FROM o_rng"))
+			require.Equal(t, []bool{false}, queryBoolRows(
+				"SELECT NOT EXISTS (SELECT 1 FROM i_rng WHERE i_rng.k < o_rng.k AND CAST(i_rng.v AS SIGNED) > 0) FROM o_rng"))
+			require.Equal(t, []bool{false}, queryBoolRows(
+				"SELECT NOT EXISTS (SELECT 1 FROM i_rng WHERE CAST(i_rng.v AS SIGNED) > 0 AND i_rng.k < o_rng.k) FROM o_rng"))
+			require.Equal(t, []sql.NullInt64{{Int64: 2, Valid: true}}, queryNullIntRows(
+				"SELECT o_rng.k FROM o_rng WHERE EXISTS (SELECT 1 FROM i_rng WHERE i_rng.k < o_rng.k AND CAST(i_rng.v AS SIGNED) > 0)"))
+			require.Equal(t, []sql.NullInt64{{Int64: 2, Valid: true}}, queryNullIntRows(
+				"SELECT o_rng.k FROM o_rng WHERE EXISTS (SELECT 1 FROM i_rng WHERE CAST(i_rng.v AS SIGNED) > 0 AND i_rng.k < o_rng.k)"))
+			require.Empty(t, queryNullIntRows(
+				"SELECT o_rng.k FROM o_rng WHERE NOT EXISTS (SELECT 1 FROM i_rng WHERE i_rng.k < o_rng.k AND CAST(i_rng.v AS SIGNED) > 0)"))
+
+			// Matched invalid row (o.k = 3 matches i.k = 2 < 3 with v = 'bad') must raise 20203.
+			exec("INSERT INTO o_rng VALUES (3)")
+			err := queryErr("SELECT EXISTS (SELECT 1 FROM i_rng WHERE i_rng.k < o_rng.k AND CAST(i_rng.v AS SIGNED) > 0) FROM o_rng")
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "cast to int")
+		})
+
+		// Issue #36594: equality-correlated EXISTS/NOT EXISTS must not evaluate CAST on unmatched keys.
+		t.Run("EqualityCorrelation36594", func(t *testing.T) {
+			exec("CREATE TABLE o_eq (k INT)")
+			exec("CREATE TABLE i_eq (k INT, v VARCHAR(16))")
+			exec("INSERT INTO o_eq VALUES (2)")
+			exec("INSERT INTO i_eq VALUES (1, 'bad'), (2, '1')")
+
+			for _, pred := range []string{
+				"i_eq.k = o_eq.k AND CAST(i_eq.v AS SIGNED) > 0",
+				"CAST(i_eq.v AS SIGNED) > 0 AND i_eq.k = o_eq.k",
+				"i_eq.k = o_eq.k AND CAST(i_eq.v AS UNSIGNED) > 0",
+				"i_eq.k = o_eq.k AND CAST(i_eq.v AS DECIMAL(10, 2)) > 0",
+			} {
+				require.Equal(t, []bool{true}, queryBoolRows(
+					"SELECT EXISTS (SELECT 1 FROM i_eq WHERE "+pred+") FROM o_eq"), pred)
+				require.Equal(t, []bool{false}, queryBoolRows(
+					"SELECT NOT EXISTS (SELECT 1 FROM i_eq WHERE "+pred+") FROM o_eq"), pred)
+				require.Equal(t, []sql.NullInt64{{Int64: 2, Valid: true}}, queryNullIntRows(
+					"SELECT o_eq.k FROM o_eq WHERE EXISTS (SELECT 1 FROM i_eq WHERE "+pred+")"), pred)
+				require.Empty(t, queryNullIntRows(
+					"SELECT o_eq.k FROM o_eq WHERE NOT EXISTS (SELECT 1 FROM i_eq WHERE "+pred+")"), pred)
+			}
+
+			// NULL keys, duplicates, and unmatched keys with invalid strings.
+			exec("INSERT INTO o_eq VALUES (NULL), (2), (9)")
+			exec("INSERT INTO i_eq VALUES (NULL, 'bad'), (5, '5x')")
+
+			require.Equal(t, []bool{false, true, true, false}, queryBoolRows(
+				"SELECT EXISTS (SELECT 1 FROM i_eq WHERE i_eq.k = o_eq.k AND CAST(i_eq.v AS SIGNED) > 0) FROM o_eq ORDER BY o_eq.k"))
+			require.EqualValues(t, 0, wire.LastWarningCount(t), "unmatched '5x' must not emit truncation warning")
+			require.Empty(t, readShowWarnings(t, ctx, conn))
+
+			require.Equal(t, []bool{true, false, false, true}, queryBoolRows(
+				"SELECT NOT EXISTS (SELECT 1 FROM i_eq WHERE CAST(i_eq.v AS SIGNED) > 0 AND i_eq.k = o_eq.k) FROM o_eq ORDER BY o_eq.k"))
+			require.Equal(t, []sql.NullInt64{{Int64: 2, Valid: true}, {Int64: 2, Valid: true}}, queryNullIntRows(
+				"SELECT o_eq.k FROM o_eq WHERE EXISTS (SELECT 1 FROM i_eq WHERE i_eq.k = o_eq.k AND CAST(i_eq.v AS SIGNED) > 0) ORDER BY o_eq.k"))
+			require.Equal(t, []sql.NullInt64{{Valid: false}, {Int64: 9, Valid: true}}, queryNullIntRows(
+				"SELECT o_eq.k FROM o_eq WHERE NOT EXISTS (SELECT 1 FROM i_eq WHERE i_eq.k = o_eq.k AND CAST(i_eq.v AS SIGNED) > 0) ORDER BY o_eq.k"))
+
+			// Prepared statement execution.
+			stmt, err := conn.PrepareContext(ctx,
+				"SELECT o_eq.k FROM o_eq WHERE EXISTS (SELECT 1 FROM i_eq WHERE i_eq.k = o_eq.k AND CAST(i_eq.v AS SIGNED) > ?)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			rows, err := stmt.QueryContext(ctx, 0)
+			require.NoError(t, err)
+			defer rows.Close()
+			var count int
+			for rows.Next() {
+				var k int64
+				require.NoError(t, rows.Scan(&k))
+				require.EqualValues(t, 2, k)
+				count++
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, 2, count)
+
+			// Matched invalid row (o.k = 1 matches i.k = 1 with v = 'bad') must still fail.
+			exec("INSERT INTO o_eq VALUES (1)")
+			err = queryErr("SELECT EXISTS (SELECT 1 FROM i_eq WHERE i_eq.k = o_eq.k AND CAST(i_eq.v AS SIGNED) > 0) FROM o_eq")
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "cast to int")
+			err = queryErr("SELECT o_eq.k FROM o_eq WHERE EXISTS (SELECT 1 FROM i_eq WHERE i_eq.k = o_eq.k AND CAST(i_eq.v AS SIGNED) > 0)")
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "cast to int")
+		})
+
+		// Indexed LoopJoin MARK residual path (>32 outer rows) + empty tables.
+		t.Run("IndexedMarkAndEmptyTables", func(t *testing.T) {
+			exec("CREATE TABLE o_big (id INT PRIMARY KEY, k INT)")
+			exec("CREATE TABLE i_big (k INT, v VARCHAR(16))")
+			for id := 1; id <= 64; id++ {
+				if id%8 == 0 {
+					exec(fmt.Sprintf("INSERT INTO o_big VALUES (%d, NULL)", id))
+				} else {
+					exec(fmt.Sprintf("INSERT INTO o_big VALUES (%d, %d)", id, id))
+				}
+			}
+			exec("INSERT INTO i_big VALUES (999, 'bad'), (NULL, 'bad'), (2, '10'), (4, '-5'), (6, '7')")
+
+			got := queryBoolRows(
+				"SELECT EXISTS (SELECT 1 FROM i_big WHERE CAST(i_big.v AS SIGNED) > 0 AND i_big.k = o_big.k) FROM o_big ORDER BY o_big.id")
+			require.Len(t, got, 64)
+			for i, v := range got {
+				id := i + 1
+				require.Equal(t, id == 2 || id == 6, v, "id=%d", id)
+			}
+
+			// Empty outer table must not fail on inner invalid rows.
+			exec("CREATE TABLE o_empty (k INT)")
+			require.Empty(t, queryBoolRows(
+				"SELECT EXISTS (SELECT 1 FROM i_big WHERE i_big.k = o_empty.k AND CAST(i_big.v AS SIGNED) > 0) FROM o_empty"))
+			require.Empty(t, queryNullIntRows(
+				"SELECT o_empty.k FROM o_empty WHERE EXISTS (SELECT 1 FROM i_big WHERE i_big.k < o_empty.k AND CAST(i_big.v AS SIGNED) > 0)"))
+
+			// Small outer vs larger inner exercises RIGHT SEMI / RIGHT ANTI with residual CAST.
+			exec("CREATE TABLE o_small (k INT PRIMARY KEY)")
+			exec("CREATE TABLE i_large (id INT PRIMARY KEY, k INT, v VARCHAR(16))")
+			exec("INSERT INTO o_small VALUES (2), (999)")
+			exec("INSERT INTO i_large SELECT result, result, CASE WHEN result = 2 THEN '10' ELSE 'bad' END FROM generate_series(1, 500) g")
+			require.Equal(t, []sql.NullInt64{{Int64: 2, Valid: true}}, queryNullIntRows(
+				"SELECT o_small.k FROM o_small WHERE EXISTS (SELECT 1 FROM i_large WHERE i_large.k = o_small.k AND CAST(i_large.v AS SIGNED) > 0)"))
+			require.Equal(t, []sql.NullInt64{{Int64: 999, Valid: true}}, queryNullIntRows(
+				"SELECT o_small.k FROM o_small WHERE NOT EXISTS (SELECT 1 FROM i_large WHERE i_large.k = o_small.k AND CAST(i_large.v AS SIGNED) > 0)"))
+		})
+	})
+}

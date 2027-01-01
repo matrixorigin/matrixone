@@ -432,3 +432,123 @@ func TestRangeMarkConstantBuild(t *testing.T) {
 		require.Equal(t, row == 2, unknown)
 	}
 }
+
+func TestMarkProbeIndexedResidualCast(t *testing.T) {
+	makeResidual := func() *plan.Expr {
+		castExpr := &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func:               &plan.ObjectRef{ObjName: "cast", Obj: function.EncodeOverloadID(function.CAST, 1)},
+				SyntaxExplicitCast: true,
+				Args: []*plan.Expr{
+					{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 1}}},
+					{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+				},
+			}},
+		}
+		gtFn, err := function.GetFunctionByName(context.Background(), ">", []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
+		require.NoError(t, err)
+		gtExpr := &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_bool)},
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{ObjName: ">", Obj: gtFn.GetEncodedOverloadID()},
+				Args: []*plan.Expr{
+					castExpr,
+					{Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}}},
+				},
+			}},
+		}
+		isTrueFn, err := function.GetFunctionByName(context.Background(), "istrue", []types.Type{types.T_bool.ToType()})
+		require.NoError(t, err)
+		return &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_bool), NotNullable: true},
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{ObjName: "istrue", Obj: isTrueFn.GetEncodedOverloadID()},
+				Args: []*plan.Expr{gtExpr},
+			}},
+		}
+	}
+
+	buildIndexedFixture := func(t *testing.T, probeVals []int32, probeNulls []uint64, buildKeys []int32, buildStrs []string, buildNulls []uint64) (*LoopJoin, *process.Process, *mpool.AllocationAccount) {
+		t.Helper()
+		join, proc, account := markProbeFixture(t, probeVals, true)
+		probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+		for _, r := range probeNulls {
+			probe.Vecs[0].GetNulls().Add(r)
+		}
+		// Replace build batches with (int32 key, varchar value).
+		for _, b := range join.ctr.mp.GetBatches() {
+			b.Clean(proc.Mp())
+		}
+		join.ctr.mp.Free()
+		b := batch.NewWithSize(2)
+		b.Vecs[0] = testutil.MakeInt32Vector(buildKeys, buildNulls, proc.Mp())
+		b.Vecs[1] = testutil.MakeVarcharVector(buildStrs, nil, proc.Mp())
+		b.SetRowCount(len(buildKeys))
+		join.ctr.mp = message.NewJoinMap(message.GroupSels{}, nil, nil, nil, []*batch.Batch{b}, proc.Mp())
+		join.ctr.mp.IncRef(1)
+		join.RightTypes = []types.Type{types.T_int32.ToType(), types.T_varchar.ToType()}
+		join.NonEqCond = colexec.RewriteFilterExprList([]*plan.Expr{markTerm(t, 0, true), makeResidual()})
+		return join, proc, account
+	}
+
+	t.Run("skips bad cast on unmatched and NULL keys using indexed probe", func(t *testing.T) {
+		const n = 64
+		probeVals := make([]int32, n)
+		want := make([]bool, n)
+		for i := range probeVals {
+			switch i % 4 {
+			case 0:
+				probeVals[i] = 2 // matches (2, "5") -> true
+				want[i] = true
+			case 1:
+				probeVals[i] = 3 // matches (3, "-1") -> false
+			case 2:
+				probeVals[i] = 99 // unmatched key -> false
+			case 3:
+				probeVals[i] = 0 // NULL probe key -> false
+			}
+		}
+		var probeNulls []uint64
+		for i := 3; i < n; i += 4 {
+			probeNulls = append(probeNulls, uint64(i))
+		}
+		// Unmatched key 1 and NULL key have "bad" strings and must never be cast.
+		join, proc, account := buildIndexedFixture(t, probeVals, probeNulls,
+			[]int32{1, 2, 3, 0}, []string{"bad", "5", "-1", "bad"}, []uint64{3})
+		require.NoError(t, join.Prepare(proc))
+		counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
+		join.ctr.expr = counter
+
+		res, err := vm.Exec(join, proc)
+		require.NoError(t, err)
+		require.NotNil(t, res.Batch)
+		require.Equal(t, n, res.Batch.RowCount())
+		require.Equal(t, want, vector.MustFixedColNoTypeCheck[bool](res.Batch.Vecs[1]))
+		require.False(t, res.Batch.Vecs[1].HasNull())
+		require.Zero(t, counter.evals, "indexed mark probe with build-only residual must avoid nested-loop fallback")
+
+		res, err = vm.Exec(join, proc)
+		require.NoError(t, err)
+		require.Nil(t, res.Batch)
+		join.Reset(proc, false, nil)
+		join.Free(proc, false, nil)
+		require.Zero(t, account.Snapshot().Used)
+	})
+
+	t.Run("raises invalid arg when matched build row has bad string", func(t *testing.T) {
+		probeVals := make([]int32, 40)
+		for i := range probeVals {
+			probeVals[i] = 2
+		}
+		join, proc, account := buildIndexedFixture(t, probeVals, nil,
+			[]int32{1, 2}, []string{"10", "bad"}, nil)
+		require.NoError(t, join.Prepare(proc))
+		_, err := vm.Exec(join, proc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "cast to int")
+		join.Reset(proc, false, nil)
+		join.Free(proc, false, nil)
+		require.Zero(t, account.Snapshot().Used)
+	})
+}

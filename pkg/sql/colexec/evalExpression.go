@@ -208,6 +208,9 @@ func NewExpressionExecutorWithAllocation(
 			if executorHasRowScopedDiagnostics(subExecutor) {
 				executor.subtreeRowScopedDiagnostics = true
 			}
+			if executorNeedsLogicalShortCircuit(subExecutor) {
+				executor.subtreeShortCircuit = true
+			}
 		}
 		return executor, nil
 
@@ -231,6 +234,9 @@ func NewExpressionExecutorWithAllocation(
 			executor.diagnosticIntegerCast = overload.IsDiagnosticIntegerCast()
 			executor.subtreeRowScopedDiagnostics = executor.rowScopedDiagnostics
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
+			executor.subtreeShortCircuit = executor.rowScopedDiagnostics ||
+				executor.diagnosticIntegerCast ||
+				functionMayFailOnRow(executor.fid, t.F)
 			executor.evalFn, executor.resetFn, executor.freeFn, executor.retainedBytesFn = overload.GetExecuteMethod()
 		}
 		typ := expressionRuntimeType(planExpr.Typ)
@@ -249,6 +255,9 @@ func NewExpressionExecutorWithAllocation(
 			executor.SetParameter(i, subExecutor)
 			if executorHasRowScopedDiagnostics(subExecutor) {
 				executor.subtreeRowScopedDiagnostics = true
+			}
+			if executorNeedsLogicalShortCircuit(subExecutor) {
+				executor.subtreeShortCircuit = true
 				if i > 0 && (executor.fid == function.AND || executor.fid == function.OR) {
 					executor.shortCircuitLogical = true
 				}
@@ -266,6 +275,53 @@ func executorHasRowScopedDiagnostics(executor ExpressionExecutor) bool {
 		return expr.subtreeRowScopedDiagnostics
 	case *ListExpressionExecutor:
 		return expr.subtreeRowScopedDiagnostics
+	default:
+		return false
+	}
+}
+
+func executorNeedsLogicalShortCircuit(executor ExpressionExecutor) bool {
+	switch expr := executor.(type) {
+	case *FunctionExpressionExecutor:
+		return expr.subtreeShortCircuit
+	case *ListExpressionExecutor:
+		return expr.subtreeShortCircuit
+	default:
+		return false
+	}
+}
+
+// functionMayFailOnRow reports calls that can raise a data-dependent error on
+// individual rows even when they are not tagged with row-scoped diagnostics.
+// Logical AND/OR must short-circuit these operands so excluded rows are never
+// converted or divided.
+func functionMayFailOnRow(fid int32, fn *plan.Function) bool {
+	switch fid {
+	case function.DIV, function.INTEGER_DIV, function.MOD:
+		return true
+	case function.CAST, function.CAST_STRICT, function.CAST_ASSIGN:
+		if fn == nil || len(fn.Args) != 2 {
+			return true
+		}
+		from := types.T(fn.Args[0].Typ.Id)
+		to := types.T(fn.Args[1].Typ.Id)
+		if from == to && !to.IsMySQLString() &&
+			to != types.T_decimal64 && to != types.T_decimal128 && to != types.T_decimal256 && to != types.T_bit {
+			return false
+		}
+		if from.IsInteger() && (to == types.T_float32 || to == types.T_float64) {
+			return false
+		}
+		if from.IsSignedInt() && to.IsSignedInt() && to.TypeLen() >= from.TypeLen() {
+			return false
+		}
+		if from.IsUnsignedInt() && to.IsUnsignedInt() && to.TypeLen() >= from.TypeLen() {
+			return false
+		}
+		if from.IsUnsignedInt() && to.IsSignedInt() && to.TypeLen() > from.TypeLen() {
+			return false
+		}
+		return true
 	default:
 		return false
 	}
@@ -677,6 +733,7 @@ type ListExpressionExecutor struct {
 	resultVector                *vector.Vector
 	parameterExecutor           []ExpressionExecutor
 	subtreeRowScopedDiagnostics bool
+	subtreeShortCircuit         bool
 }
 
 func (expr *ListExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
@@ -1052,7 +1109,7 @@ func (expr *FunctionExpressionExecutor) evalLogical(
 			continue
 		}
 		child := expr.parameterExecutor[i]
-		if executorHasRowScopedDiagnostics(child) {
+		if executorNeedsLogicalShortCircuit(child) {
 			var childDiagMask []bool
 			if !allSelected {
 				childDiagMask = remaining
@@ -1376,7 +1433,7 @@ func (expr *FunctionExpressionExecutor) evalWithMasks(
 	} else if diagSelectList != nil && (expr.fid == function.AND || expr.fid == function.OR) {
 		for i := range expr.parameterExecutor {
 			child := expr.parameterExecutor[i]
-			if executorHasRowScopedDiagnostics(child) {
+			if executorNeedsLogicalShortCircuit(child) {
 				expr.parameterResults[i], err = evalChildWithDiagMask(child, proc, batches, selectList, diagSelectList)
 			} else {
 				expr.parameterResults[i], err = child.Eval(proc, batches, selectList)

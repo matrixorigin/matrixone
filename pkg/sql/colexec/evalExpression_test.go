@@ -2500,3 +2500,140 @@ func TestIntegerAssignment15345SelectedRows(t *testing.T) {
 	require.Contains(t, records[1].Message, "at row 15")
 	require.EqualValues(t, 10, proc.WarningRowOffset)
 }
+
+func TestLogicalShortCircuitFallibleCastAndDiv(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+
+	bindCall := func(name string, args ...*plan.Expr) *plan.Expr {
+		t.Helper()
+		argTypes := make([]types.Type, len(args))
+		for i, a := range args {
+			argTypes[i] = types.T(a.Typ.Id).ToType()
+		}
+		fn, err := function.GetFunctionByName(proc.Ctx, name, argTypes)
+		require.NoError(t, err)
+		ret := fn.GetReturnType()
+		return &plan.Expr{
+			Typ: plan.Type{Id: int32(ret.Oid), Width: ret.Width, Scale: ret.Scale},
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()},
+				Args: args,
+			}},
+		}
+	}
+
+	makeExplicitCast := func(colPos int32, target types.T) *plan.Expr {
+		t.Helper()
+		fn, err := function.GetFunctionByName(proc.Ctx, "cast", []types.Type{types.T_varchar.ToType(), target.ToType()})
+		require.NoError(t, err)
+		castID := function.EncodeOverloadID(function.CAST, 1)
+		_ = fn
+		targetTyp := plan.Type{Id: int32(target)}
+		if target == types.T_decimal64 {
+			targetTyp.Width = 10
+			targetTyp.Scale = 2
+		}
+		return &plan.Expr{
+			Typ: targetTyp,
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func:               &plan.ObjectRef{ObjName: "cast", Obj: castID},
+				SyntaxExplicitCast: true,
+				Args: []*plan.Expr{
+					{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: colPos}}},
+					{Typ: targetTyp, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+				},
+			}},
+		}
+	}
+
+	colK := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+	lit2 := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}}}
+	lit0 := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}}}
+
+	t.Run("AND skips invalid explicit signed cast on false and NULL keys", func(t *testing.T) {
+		guard := bindCall("istrue", bindCall("<", colK, lit2))
+		castExpr := makeExplicitCast(1, types.T_int64)
+		rhs := bindCall("istrue", bindCall(">", castExpr, lit0))
+		andExpr := bindCall("and", guard, rhs)
+
+		exec, err := NewExpressionExecutor(proc, andExpr)
+		require.NoError(t, err)
+		defer exec.Free()
+
+		bat := batch.NewWithSize(2)
+		bat.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2, 0}, []uint64{2}, proc.Mp())
+		bat.Vecs[1] = testutil.MakeVarcharVector([]string{"1", "bad", "bad"}, nil, proc.Mp())
+		bat.SetRowCount(3)
+		defer bat.Clean(proc.Mp())
+
+		warnings := process.NewWarningDiagnosticBatch(4, true, process.NewWarningDiagnosticBudget(4096))
+		proc.SetWarningDiagnosticBatch(warnings)
+		defer func() {
+			proc.SetWarningDiagnosticBatch(nil)
+			warnings.Discard()
+		}()
+
+		out, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []bool{true, false, false}, vector.MustFixedColNoTypeCheck[bool](out))
+		total, _, budget, charge, _ := warnings.Take()
+		budget.Release(charge)
+		require.Zero(t, total)
+
+		// When the guarded row actually matches (k=1 < 2), invalid CAST must still raise 20203.
+		batFail := batch.NewWithSize(2)
+		batFail.Vecs[0] = testutil.MakeInt64Vector([]int64{1}, nil, proc.Mp())
+		batFail.Vecs[1] = testutil.MakeVarcharVector([]string{"bad"}, nil, proc.Mp())
+		batFail.SetRowCount(1)
+		defer batFail.Clean(proc.Mp())
+		_, err = exec.Eval(proc, []*batch.Batch{batFail}, nil)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), "got %v", err)
+	})
+
+	t.Run("AND skips invalid explicit decimal cast on excluded rows", func(t *testing.T) {
+		guard := bindCall("istrue", bindCall("<", colK, lit2))
+		castExpr := makeExplicitCast(1, types.T_decimal64)
+		zeroDec := &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2, NotNullable: true},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: 0}}}},
+		}
+		rhs := bindCall("istrue", bindCall(">", castExpr, zeroDec))
+		andExpr := bindCall("and", guard, rhs)
+
+		exec, err := NewExpressionExecutor(proc, andExpr)
+		require.NoError(t, err)
+		defer exec.Free()
+
+		bat := batch.NewWithSize(2)
+		bat.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2}, nil, proc.Mp())
+		bat.Vecs[1] = testutil.MakeVarcharVector([]string{"1.5", "bad"}, nil, proc.Mp())
+		bat.SetRowCount(2)
+		defer bat.Clean(proc.Mp())
+
+		out, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []bool{true, false}, vector.MustFixedColNoTypeCheck[bool](out))
+	})
+
+	t.Run("OR skips invalid explicit signed cast on true rows", func(t *testing.T) {
+		guard := bindCall("istrue", bindCall("=", colK, lit2))
+		rhs := bindCall("istrue", bindCall(">", makeExplicitCast(1, types.T_int64), lit0))
+		orExpr := bindCall("or", guard, rhs)
+
+		exec, err := NewExpressionExecutor(proc, orExpr)
+		require.NoError(t, err)
+		defer exec.Free()
+
+		bat := batch.NewWithSize(2)
+		bat.Vecs[0] = testutil.MakeInt64Vector([]int64{2, 1}, nil, proc.Mp())
+		bat.Vecs[1] = testutil.MakeVarcharVector([]string{"bad", "1"}, nil, proc.Mp())
+		bat.SetRowCount(2)
+		defer bat.Clean(proc.Mp())
+
+		out, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []bool{true, true}, vector.MustFixedColNoTypeCheck[bool](out))
+	})
+}
