@@ -439,6 +439,14 @@ func (t *TableSnapshots) pitrOfTableLocked(table *tableInfo) *types.TS {
 	return &ts
 }
 
+// PendingSnapshotTables returns a stable set for one GC pass.
+func (t *TableSnapshots) PendingSnapshotTables() map[uint64]bool {
+	sm := t.sm
+	sm.RLock()
+	defer sm.RUnlock()
+	return maps.Clone(sm.pendingSnapshotTables)
+}
+
 // PruneDroppedTables forgets the tables dropped until end that no snapshot and no
 // PITR protects. The snapshots and PITRs are known until end: a table that was dropped
 // later may be in a newer one. It must be called after GC used t for all objects.
@@ -512,6 +520,12 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 		}
 		for _, table := range drop {
 			sm.removeTableLocked(table)
+			if len(sm.objects[table.tid]) > 0 {
+				if sm.pendingSnapshotTables == nil {
+					sm.pendingSnapshotTables = make(map[uint64]bool)
+				}
+				sm.pendingSnapshotTables[table.tid] = true
+			}
 			delete(sm.objects, table.tid)
 		}
 		t.byDatabase = nil

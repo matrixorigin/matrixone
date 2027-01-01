@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -63,6 +64,7 @@ const (
 	ColDatabaseName
 	ColTableName
 	ColObjId
+	ColKind
 )
 
 const (
@@ -546,6 +548,11 @@ type SnapshotMeta struct {
 	// the key of snapshotTableIDs is the table id of a snapshot table
 	// each account has one dedicated snapshot table
 	snapshotTableIDs map[uint64]struct{}
+
+	// Pruning changes memory before the next scan replaces the on-disk
+	// snapshot metadata. Keep these catalog tables in the GC window until
+	// then. A restart recovers the original references from the metadata.
+	pendingSnapshotTables map[uint64]bool
 }
 
 func NewSnapshotMeta() *SnapshotMeta {
@@ -563,14 +570,15 @@ func NewSnapshotMeta() *SnapshotMeta {
 }
 
 type snapshotMetaState struct {
-	objects          map[uint64]map[objectio.Segmentid]*objectInfo
-	tombstones       map[uint64]map[objectio.Segmentid]*objectInfo
-	aobjDelTsMap     map[types.TS]struct{}
-	pitr             specialTableInfo
-	iscp             specialTableInfo
-	tables           map[uint32]map[uint64]*tableInfo
-	tableIDIndex     map[uint64]*tableInfo
-	snapshotTableIDs map[uint64]struct{}
+	objects               map[uint64]map[objectio.Segmentid]*objectInfo
+	tombstones            map[uint64]map[objectio.Segmentid]*objectInfo
+	aobjDelTsMap          map[types.TS]struct{}
+	pitr                  specialTableInfo
+	iscp                  specialTableInfo
+	tables                map[uint32]map[uint64]*tableInfo
+	tableIDIndex          map[uint64]*tableInfo
+	snapshotTableIDs      map[uint64]struct{}
+	pendingSnapshotTables map[uint64]bool
 }
 
 func cloneObjectInfoMaps(
@@ -589,14 +597,15 @@ func cloneObjectInfoMaps(
 
 func (sm *SnapshotMeta) cloneStateLocked() snapshotMetaState {
 	state := snapshotMetaState{
-		objects:          cloneObjectInfoMaps(sm.objects),
-		tombstones:       cloneObjectInfoMaps(sm.tombstones),
-		aobjDelTsMap:     make(map[types.TS]struct{}, len(sm.aobjDelTsMap)),
-		pitr:             *sm.pitr.clone(),
-		iscp:             *sm.iscp.clone(),
-		tables:           make(map[uint32]map[uint64]*tableInfo, len(sm.tables)),
-		tableIDIndex:     make(map[uint64]*tableInfo, len(sm.tableIDIndex)),
-		snapshotTableIDs: make(map[uint64]struct{}, len(sm.snapshotTableIDs)),
+		objects:               cloneObjectInfoMaps(sm.objects),
+		tombstones:            cloneObjectInfoMaps(sm.tombstones),
+		aobjDelTsMap:          make(map[types.TS]struct{}, len(sm.aobjDelTsMap)),
+		pitr:                  *sm.pitr.clone(),
+		iscp:                  *sm.iscp.clone(),
+		tables:                make(map[uint32]map[uint64]*tableInfo, len(sm.tables)),
+		tableIDIndex:          make(map[uint64]*tableInfo, len(sm.tableIDIndex)),
+		snapshotTableIDs:      make(map[uint64]struct{}, len(sm.snapshotTableIDs)),
+		pendingSnapshotTables: maps.Clone(sm.pendingSnapshotTables),
 	}
 	for ts := range sm.aobjDelTsMap {
 		state.aobjDelTsMap[ts] = struct{}{}
@@ -638,6 +647,7 @@ func (sm *SnapshotMeta) restoreStateLocked(state snapshotMetaState) {
 	sm.tables = state.tables
 	sm.tableIDIndex = state.tableIDIndex
 	sm.snapshotTableIDs = state.snapshotTableIDs
+	sm.pendingSnapshotTables = state.pendingSnapshotTables
 }
 
 // Clone returns a consistent snapshot of all state mutated by Update. Callers
@@ -1187,6 +1197,112 @@ func NewSnapshotDataSource(
 	}
 }
 
+// DROP ACCOUNT retires the tenant's snapshot, user and role catalogs in
+// one transaction. Require that exact generation in the checkpoint. A
+// missing table, a catalog replacement or a name reused by another account
+// is not evidence that a snapshot can be retired.
+type droppedSnapshotCatalog struct {
+	owner          uint32
+	since, dropped types.TS
+}
+
+func (sm *SnapshotMeta) droppedSnapshotCatalogLocked(tid uint64, table *tableInfo) (droppedSnapshotCatalog, bool) {
+	var source droppedSnapshotCatalog
+	key := func(name string) string {
+		return (types.Tuple{table.accountID, catalog2.MO_CATALOG, name}).ErrString(nil)
+	}
+	if _, ok := sm.snapshotTableIDs[tid]; !ok || table.accountID == catalog2.System_Account ||
+		table.deleteAt.IsEmpty() || table.deleteAt == types.MaxTs() || table.tid != tid ||
+		sm.tables[table.accountID][tid] != table || table.pk != key(catalog2.MO_SNAPSHOTS) {
+		return source, false
+	}
+	seen := map[string]bool{table.pk: false, key(catalog2.MO_USER): false, key("mo_role"): false}
+	for id, t := range sm.tables[table.accountID] {
+		duplicate, relevant := seen[t.pk]
+		if !relevant {
+			continue
+		}
+		if duplicate || t.accountID != table.accountID || t.dbID != catalog2.MO_CATALOG_ID ||
+			t.tid != id || sm.tableIDIndex[id] != t || t.createAt.IsEmpty() || t.deleteAt != table.deleteAt {
+			return source, false
+		}
+		seen[t.pk] = true
+		if t.createAt.GT(&source.since) {
+			source.since = t.createAt
+		}
+	}
+	for _, found := range seen {
+		if !found {
+			return source, false
+		}
+	}
+	source.owner, source.dropped = table.accountID, table.deleteAt
+	return source, true
+}
+
+// Classify the entire source, never subtract a timestamp from the merged
+// account list. Mixed catalogs must remain readable by subsequent GC passes.
+func (src droppedSnapshotCatalog) selfOwnedOnly(
+	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool,
+	objects map[objectio.Segmentid]*objectInfo,
+) (bool, error) {
+	cols := []uint16{ColTS, ColLevel, ColObjId, ColSName, ColKind}
+	for _, object := range objects {
+		loc := object.stats.ObjectLocation()
+		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+		if err != nil {
+			return false, err
+		}
+		data := meta.MustDataMeta()
+		blocks := data.BlockCount()
+		if blocks == 0 || blocks != object.stats.BlkCnt() {
+			return false, nil
+		}
+		name := loc.Name().String()
+		for i := uint32(0); i < blocks; i++ {
+			// Legacy blocks may have a hidden commit timestamp instead of kind.
+			b := data.GetBlockMeta(i)
+			if b.GetMaxSeqnum() < ColKind || b.GetMetaColumnCount() <= ColKind ||
+				types.T(b.ColumnMeta(ColKind).DataType()) != types.T_varchar ||
+				types.T(b.ColumnMeta(ColSName).DataType()) != types.T_varchar {
+				return false, nil
+			}
+			// Check every physical row. Aborted rows can only veto retirement.
+			bat, err := objectio.ReadOneBlockAllColumns(ctx, &data, name, i, cols, fileservice.SkipAllCache, fs)
+			if err != nil {
+				return false, err
+			}
+			ok := bat.RowCount() > 0 && bat.RowCount() == int(b.GetRows()) && src.onlyUserAccountSnapshots(bat)
+			bat.Clean(mp)
+			if !ok {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+func (src droppedSnapshotCatalog) onlyUserAccountSnapshots(bat *batch.Batch) bool {
+	for i := 0; i < bat.RowCount(); i++ {
+		for _, v := range bat.Vecs {
+			if v.IsNull(uint64(i)) {
+				return false
+			}
+		}
+		ts := types.BuildTS(vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[0], i), 0)
+		name := bat.Vecs[3].UnsafeGetStringAt(i)
+		// CCPR snapshots also have kind=user.
+		if ts.LT(&src.since) || !ts.LT(&src.dropped) ||
+			vector.GetFixedAtWithTypeCheck[types.Enum](bat.Vecs[1], i) != SnapshotTypeAccount ||
+			vector.GetFixedAtWithTypeCheck[uint64](bat.Vecs[2], i) != uint64(src.owner) ||
+			bat.Vecs[4].UnsafeGetStringAt(i) != "user" || name == "" ||
+			strings.HasPrefix(strings.ToLower(name), "ccpr_") {
+			return false
+		}
+	}
+	return true
+}
+
 func (sm *SnapshotMeta) GetSnapshot(
 	ctx context.Context,
 	sid string,
@@ -1213,9 +1329,17 @@ func (sm *SnapshotMeta) GetSnapshot(
 	objects := copyObjectsLocked(sm.objects)
 	tombstones := copyObjectsLocked(sm.tombstones)
 	snapshotOwners := make(map[uint64]uint32, len(objects))
+	dropped := make(map[uint64]droppedSnapshotCatalog)
 	for tid := range objects {
 		if table := sm.tableIDIndex[tid]; table != nil {
 			snapshotOwners[tid] = table.accountID
+			// Leave physical backups and catalogs with pending deletes
+			// entirely on the existing visibility path.
+			if !table.deleteAt.IsEmpty() && len(extraClusterTS) == 0 && len(tombstones[tid]) == 0 {
+				if source, ok := sm.droppedSnapshotCatalogLocked(tid, table); ok {
+					dropped[tid] = source
+				}
+			}
 		}
 	}
 	sm.RUnlock()
@@ -1227,15 +1351,27 @@ func (sm *SnapshotMeta) GetSnapshot(
 			return nil, context.Cause(ctx)
 		default:
 		}
-		tombstonesStats := make([]objectio.ObjectStats, 0)
-		for tombstoneTid, tombstoneMap := range tombstones {
-			if tombstoneTid != tid {
+		if source, ok := dropped[tid]; ok && len(objMap) > 0 {
+			release, inspectErr := source.selfOwnedOnly(ctx, fs, mp, objMap)
+			if inspectErr != nil {
+				if err = context.Cause(ctx); err != nil {
+					return nil, err
+				}
+				// Without proof of ownership, keep this source on the normal
+				// visibility scan. A failure there still aborts the entire pass.
+				logutil.Warn("GC-Snapshot-Catalog-Inspection-Failed",
+					zap.Uint32("owner", source.owner), zap.Uint64("tid", tid),
+					zap.Error(inspectErr))
+			} else if release {
+				logutil.Info("GC-Retired-Snapshot-Catalog",
+					zap.Uint32("owner", source.owner), zap.Uint64("tid", tid),
+					zap.String("dropped", source.dropped.ToString()))
 				continue
 			}
-			for _, object := range tombstoneMap {
-				tombstonesStats = append(tombstonesStats, object.stats)
-			}
-			break
+		}
+		tombstonesStats := make([]objectio.ObjectStats, 0, len(tombstones[tid]))
+		for _, object := range tombstones[tid] {
+			tombstonesStats = append(tombstonesStats, object.stats)
 		}
 		ckpTS := types.BuildTS(time.Now().UTC().UnixNano(), 0)
 		ds := NewSnapshotDataSource(ctx, fs, ckpTS, tombstonesStats)
@@ -1764,8 +1900,18 @@ func attrVector(bat *batch.BatchWithDeletes, attrs []string, attr string) *vecto
 	return bat.Vecs[slices.Index(attrs, attr)]
 }
 
+// SnapshotScanCommitted releases the previous metadata's references only
+// after the replacement snapshot, account file and GC window are published.
+func (sm *SnapshotMeta) SnapshotScanCommitted() {
+	sm.Lock()
+	defer sm.Unlock()
+	sm.pendingSnapshotTables = nil
+}
+
 func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint32, error) {
-	if len(sm.objects) == 0 && len(sm.pitr.objects) == 0 && len(sm.iscp.objects) == 0 {
+	// Replay selects the newest snapshot file independently of the window.
+	// Persist an empty block when removing the very last reference.
+	if len(sm.objects) == 0 && len(sm.pitr.objects) == 0 && len(sm.iscp.objects) == 0 && len(sm.pendingSnapshotTables) == 0 {
 		return 0, nil
 	}
 	bat := batch.NewBatchWithDeletes(0)
