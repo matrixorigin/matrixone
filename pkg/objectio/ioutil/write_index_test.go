@@ -24,9 +24,41 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 )
+
+func TestInspectVectorFixedWidthSketch(t *testing.T) {
+	mp := mpool.MustNewZero()
+	typ := types.T_int64.ToType()
+	flat, nullable := vector.NewVec(typ), vector.NewVec(typ)
+	defer flat.Free(mp)
+	defer nullable.Free(mp)
+	for _, value := range []int64{-5, 0, 1 << 48, -5} {
+		require.NoError(t, vector.AppendFixed(flat, value, false, mp))
+		require.NoError(t, vector.AppendFixed(nullable, value, false, mp))
+	}
+	require.NoError(t, vector.AppendFixed(nullable, int64(42), true, mp))
+	require.NoError(t, vector.AppendFixed(nullable, int64(9), false, mp))
+	constant, err := vector.NewConstFixed(typ, int64(9), 100, mp)
+	require.NoError(t, err)
+	defer constant.Free(mp)
+
+	// Different encodings of the same set must produce identical registers,
+	// even when the object accumulates values across blocks.
+	b := NewObjectColumnMetasBuilder(2)
+	b.InspectVector(0, containers.ToTNVector(flat, mp), false)
+	b.InspectVector(0, containers.ToTNVector(constant, mp), false)
+	b.InspectVector(1, containers.ToTNVector(nullable, mp), false)
+	left, err := b.sks[0].MarshalBinary()
+	require.NoError(t, err)
+	right, err := b.sks[1].MarshalBinary()
+	require.NoError(t, err)
+	require.Equal(t, right, left)
+	require.Zero(t, b.metas[0].NullCnt())
+	require.Equal(t, uint32(1), b.metas[1].NullCnt())
+}
 
 func TestObjectColumnMetasBuilderUpdateZmWithoutInspect(t *testing.T) {
 	mp := mpool.MustNewZero()
