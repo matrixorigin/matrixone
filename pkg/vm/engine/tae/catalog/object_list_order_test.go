@@ -17,6 +17,7 @@ package catalog
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -396,4 +397,52 @@ func TestObjectListReplayTimestampReordersDropEntry(t *testing.T) {
 	require.Same(t, updatedDrop, nodes[0])
 	require.Same(t, updatedDrop.prevVersion, nodes[1])
 	require.Empty(t, collectVisibleObjectMarkers(list))
+}
+
+func TestObjectListLookupDuringCreateTSUpdates(t *testing.T) {
+	// Pause one lookup after it captured the index and tree, before it
+	// compares its key. The writer must be free to publish the next version.
+	var pause atomic.Bool
+	comparing, resume := make(chan struct{}), make(chan struct{})
+	tree := newObjectEntryTreeWithLess(func(a, b *ObjectEntry) bool {
+		if pause.Swap(false) {
+			close(comparing)
+			<-resume
+		}
+		return a.Less(b)
+	})
+	list := NewObjectList(false)
+	list.trees.Store(&objectListTrees{all: tree, visible: newObjectEntryTreeWithLess(visibleObjectEntryLess)})
+	entry := makeObjectListOrderTestEntry(1, ObjectListGroupNonAppendableCreate, 1)
+	list.Set(entry)
+	id := *entry.ID()
+
+	done := make(chan struct{})
+	var got *ObjectEntry
+	release := sync.OnceFunc(func() {
+		close(resume)
+		<-done
+	})
+	defer release()
+	pause.Store(true)
+	go func() {
+		defer close(done)
+		got = list.GetLastestNode(&id)
+	}()
+	select {
+	case <-comparing:
+	case <-done:
+		t.Fatal("lookup returned without comparing the indexed key")
+	}
+	ts := types.BuildTS(2, 0)
+	updated, err := list.UpdateCreateTS(&id, ts)
+	require.NoError(t, err)
+	release()
+
+	require.Same(t, entry, got)
+	require.Equal(t, types.BuildTS(1, 0), got.CreatedAt)
+	require.Same(t, updated, list.GetLastestNode(&id))
+	require.Equal(t, ts, updated.CreatedAt)
+	require.NoError(t, list.DeleteAllEntries(&id))
+	require.Nil(t, list.GetLastestNode(&id))
 }
