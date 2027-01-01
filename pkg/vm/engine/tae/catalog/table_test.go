@@ -176,8 +176,11 @@ func TestObjectList(t *testing.T) {
 
 	t.Log("\n", ll.Show())
 
-	t.Log(ll.getNodes(entry1.ID(), true))
-	t.Log(ll.getNodes(entry1.ID(), false))
+	require.Same(t, entry2, ll.GetLastestNode(entry1.ID()))
+	nodes := ll.GetAllNodes(entry1.ID())
+	require.Len(t, nodes, 2)
+	require.Same(t, entry2, nodes[0])
+	require.Same(t, entry1, nodes[1])
 }
 
 func TestObjectListUpdateCreateTSWithDeleteEntry(t *testing.T) {
