@@ -437,7 +437,7 @@ func (rt *Routine) handleRequest(req *Request) error {
 	if ses.getRoutineManager().baseService != nil {
 		nodeCtx = context.WithValue(cancelRequestCtx, defines.NodeIDKey{}, ses.getRoutineManager().baseService.ID())
 	}
-	tenantCtx := defines.AttachAccount(nodeCtx, tenant.GetTenantID(), tenant.GetUserID(), tenant.GetDefaultRoleID())
+	tenantCtx := defines.AttachAccount(nodeCtx, ses.executionAccountID(tenant.GetTenantID()), tenant.GetUserID(), tenant.GetDefaultRoleID())
 
 	rt.increaseCount(func() {
 		metric.ConnectionCounter(ses.GetTenantInfo().GetTenant(), ses.GetTenantInfo().GetTenantID()).Inc()
@@ -743,6 +743,10 @@ func (rt *Routine) migrateConnectionFromWithContext(
 	if req.Action == query.MigrateConnFromAction_MigrateConnFromEnableUserLevelLockRelease {
 		ses.userLevelLocksMigrated = false
 		return nil
+	}
+	// A switched session or an unreported rollback cannot be replayed on another CN.
+	if ses.executionAccount.Load() != nil || ses.accountRollbackPending.Load() {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	// Migration replays login capabilities. Keep an altered connection on
 	// this CN until its client restores the original negotiation.

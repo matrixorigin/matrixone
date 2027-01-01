@@ -32,6 +32,10 @@ func execInFrontendInBack(backSes *backSession,
 	case *tree.Use:
 		execCtx.ses.EnterFPrint(FPInBackUse)
 		defer execCtx.ses.ExitFPrint(FPInBackUse)
+		if st.Account != "" {
+			err = moerr.NewInternalError(execCtx.reqCtx, "USE ACCOUNT requires a client connection")
+			return
+		}
 		err = handleChangeDB(backSes, execCtx, st.Name.Compare())
 		if err != nil {
 			return

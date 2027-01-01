@@ -51,11 +51,14 @@ func (rt *Routine) handleSessionCommand(req *Request) error {
 func (rt *Routine) resetClientSession(ctx context.Context, old *Session) error {
 	protocol := rt.getProtocol()
 	db := old.GetDatabaseName()
+	if old.executionAccount.Load() != nil {
+		db = ""
+	}
 	candidate := NewSession(rt.getCancelRoutineCtx(), old.GetService(), protocol, nil)
 	candidate.inheritConnectionState(old)
 	candidate.clientAddr = old.clientAddr
 	candidate.tenant = old.GetTenantInfo().Copy()
-	candidate.accountId = old.accountId
+	candidate.accountId = candidate.tenant.GetTenantID()
 	published := false
 	defer func() {
 		if !published {

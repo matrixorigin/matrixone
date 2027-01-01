@@ -2664,6 +2664,12 @@ func createPrepareStmtInSession(
 	stmt tree.Statement,
 	saveStmt tree.Statement,
 	sqlMode string) (*PrepareStmt, error) {
+	// Check the parsed payload of both protocol and SQL PREPARE before planning.
+	if owner != nil && executionSes == owner {
+		if err := owner.checkExecutionAccountStatement(execCtx.reqCtx, saveStmt); err != nil {
+			return nil, err
+		}
+	}
 	// MySQL rejects preparing user DDL with ER_UNSUPPORTED_PS. PDO uses
 	// this specific diagnostic to retry the statement via the text protocol.
 	switch saveStmt.(type) {
@@ -4371,6 +4377,11 @@ func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
 			}
 			proc.Base.SessionInfo.CurrentRoleContext = process.CurrentRoleContext{Mode: mode, AccountID: tenant.TenantID, UserID: tenant.UserID, PrimaryRoleID: tenant.DefaultRoleID, AccountName: tenant.Tenant, UserName: tenant.User}
 			tenant.mu.Unlock()
+			if client, ok := ses.(*Session); ok {
+				if a := client.executionAccount.Load(); a != nil {
+					account = a.name
+				}
+			}
 			proc.Base.SessionInfo.Account = account
 			proc.Base.SessionInfo.Role = role
 		}
@@ -4601,6 +4612,7 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 }
 
 func authenticateStatementRequirement(reqCtx context.Context, ses *Session, stmt tree.Statement, priv *privilege) (statistic.StatsArray, error) {
+	reqCtx = ses.authorizationContext(reqCtx)
 	var stats statistic.StatsArray
 	stats.Reset()
 
@@ -4691,6 +4703,7 @@ func authenticateCanExecuteStatementAndPlan(reqCtx context.Context, ses *Session
 }
 
 func authenticateStatementAndPlan(reqCtx context.Context, ses *Session, stmt tree.Statement, p *plan.Plan, requirement *privilege) (statistic.StatsArray, error) {
+	reqCtx = ses.authorizationContext(reqCtx)
 	var stats statistic.StatsArray
 	stats.Reset()
 
@@ -4724,6 +4737,7 @@ func authenticateUserCanExecutePrepareOrExecute(reqCtx context.Context, ses *Ses
 }
 
 func authenticatePreparedStatement(reqCtx context.Context, ses *Session, stmt tree.Statement, p *plan.Plan, prepared *PrepareStmt) (statistic.StatsArray, error) {
+	reqCtx = ses.authorizationContext(reqCtx)
 	var stats statistic.StatsArray
 	stats.Reset()
 
@@ -5126,6 +5140,12 @@ func executeStmtWithWorkspace(ses FeSession,
 	if ses.IsDerivedStmt() {
 		return
 	}
+	if client, ok := ses.(*Session); ok && client.accountRollbackPending.Load() {
+		client.accountRollbackPending.Store(false)
+		if _, rollingBack := execCtx.stmt.(*tree.RollbackTransaction); !rollingBack {
+			return executionAccountRollback(execCtx.reqCtx)
+		}
+	}
 	execCtx.txnOpt.Close()
 	th := ses.GetTxnHandler()
 	txnStmt := execCtx.stmt
@@ -5229,6 +5249,13 @@ func executeStmtWithWorkspace(ses FeSession,
 		return err
 	}
 
+	if client, ok := ses.(*Session); ok {
+		if u, switching := execCtx.stmt.(*tree.Use); !switching || u.Account == "" {
+			if err = client.enterExecutionAccount(execCtx, client.executionAccount.Load(), false); err != nil {
+				return err
+			}
+		}
+	}
 	//skip BEGIN stmt
 	if beginStmt {
 		return err
@@ -6079,6 +6106,13 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if execute, ok := stmt.(*tree.Execute); ok {
 			if prepared, e := ses.GetPrepareStmt(execCtx.reqCtx, string(execute.Name)); e == nil && prepared != nil {
 				effective = prepared.PrepareStmt
+			}
+		}
+		// Leave missing prepared names to the normal unknown-handler error.
+		if _, unresolved := effective.(*tree.Execute); !unresolved && isTopLevelClientStatement(ses, execCtx, currentInput) {
+			if err = ses.checkExecutionAccountStatement(execCtx.reqCtx, effective); err != nil {
+				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
+				return err
 			}
 		}
 		if held := ses.tableLocks.Load(); held != nil {

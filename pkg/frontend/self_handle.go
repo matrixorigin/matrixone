@@ -52,6 +52,10 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 	case *tree.Use:
 		ses.EnterFPrint(FPUse)
 		defer ses.ExitFPrint(FPUse)
+		if st.Account != "" {
+			err = handleUseAccount(ses, execCtx, st.Account)
+			return
+		}
 		// USE is deliberately NOT affected by remapdb: it switches to the named
 		// database as written. remapdb instead redirects unqualified name
 		// resolution for whatever the current database is (see DefaultDatabase).

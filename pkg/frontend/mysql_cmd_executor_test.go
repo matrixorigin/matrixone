@@ -8166,3 +8166,48 @@ func TestLockTablesRequireExplicitKey(t *testing.T) {
 	require.NoError(t, checkExplicitTableKey(t.Context(), []*engine.Attribute{{Name: "id"}}))
 	require.NoError(t, checkExplicitTableKey(t.Context(), []*engine.Attribute{{Name: catalog.CPrimaryKeyColName}}))
 }
+
+func TestUseAccountKeepsLogin(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	ses := NewSession(ctx, "", &internalProtocol{}, nil)
+	defer ses.Close()
+	login := &TenantInfo{Tenant: sysAccountName, User: dumpName, UserID: dumpID, DefaultRole: moAdminRoleName}
+	ses.SetTenantInfo(login)
+	proc := &process.Process{Base: &process.BaseProcess{}}
+	ses.executionAccount.Store(&executionAccount{id: 42, name: "ua"})
+	refreshStatementScopedSessionInfo(ses, proc)
+	require.Equal(t, uint32(42), ses.executionAccountID(sysAccountID))
+	require.Equal(t, "ua", ses.GetTenantName())
+	require.Equal(t, "ua", proc.Base.SessionInfo.Account)
+	require.Same(t, login, ses.GetTenantInfo())
+	require.Equal(t, sysAccountName, proc.Base.SessionInfo.CurrentRoleContext.AccountName)
+	require.Equal(t, dumpName, proc.Base.SessionInfo.CurrentRoleContext.UserName)
+	ses.executionAccount.Store(nil)
+	refreshStatementScopedSessionInfo(ses, proc)
+	require.Equal(t, sysAccountName, proc.Base.SessionInfo.Account)
+	require.Zero(t, ses.GetAccountId())
+}
+
+func TestUseAccountClientOnly(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
+	setPu("", pu)
+	ses := NewSession(ctx, "", &internalProtocol{}, nil)
+	defer ses.Close()
+	ses.SetCmd(COM_QUERY)
+	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: rootName, UserID: rootID})
+	exec := &ExecCtx{reqCtx: ctx, clientSQLRequest: true, input: &UserInput{}}
+	require.Error(t, handleUseAccount(ses, exec, sysAccountName))
+	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: dumpName, UserID: dumpID})
+	require.NoError(t, handleUseAccount(ses, exec, sysAccountName))
+	exec.clientSQLRequest = false
+	require.Error(t, handleUseAccount(ses, exec, sysAccountName))
+	exec.clientSQLRequest = true
+	ses.SetCmd(COM_STMT_EXECUTE)
+	require.Error(t, handleUseAccount(ses, exec, sysAccountName))
+	ses.SetCmd(COM_QUERY)
+	pu.SV.SkipCheckUser = true
+	defer func() { pu.SV.SkipCheckUser = false }()
+	require.Error(t, handleUseAccount(ses, exec, sysAccountName))
+}

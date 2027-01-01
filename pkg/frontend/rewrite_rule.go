@@ -89,6 +89,7 @@ var captureRoleRuleCache = func(ctx context.Context, ses *Session) (*roleRuleCac
 	if ses.GetTenantInfo() == nil {
 		return &roleRuleCache{}, nil
 	}
+	ctx = ses.authorizationContext(ctx)
 	snapshot, err := readStatementAuthorizationSnapshot(ctx, ses, true)
 	if err != nil {
 		return nil, err
