@@ -578,7 +578,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			runC.proc.BeginGroupConcatAttempt()
 		}
 		expressionCount := runC.pn.GetQuery().GetWarningExpressionCount()
-		if expressionCount > 0 || runC.needsWriteWarnings() {
+		if expressionCount > 0 || runC.needsStatementWarnings() {
 			batch := runC.ensureWarningBatch()
 			if batch != nil {
 				batch.SetExpressionCount(expressionCount)

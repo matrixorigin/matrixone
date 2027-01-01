@@ -483,7 +483,7 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 	}
 
 	switch statement := execCtx.stmt.(type) {
-	case *tree.Select, *tree.ValuesStatement:
+	case *tree.Select, *tree.ValuesStatement, *tree.ShowProcessList:
 		if _, ok := statement.(*tree.Select); ok {
 			ses.AddSeqValues(execCtx.proc)
 			ses.SetSeqLastValue(execCtx.proc)

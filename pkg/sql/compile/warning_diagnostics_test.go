@@ -179,7 +179,7 @@ func TestGroupConcatWritePolicy(t *testing.T) {
 			proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return mode, nil })
 			wantStrict := mode != "" && !tc.ignore
 			require.Equal(t, wantStrict, proc.StrictDataWrite())
-			require.Equal(t, !wantStrict, c.needsWriteWarnings())
+			require.Equal(t, !wantStrict, c.needsStatementWarnings())
 		}
 		proc.Free()
 	}
@@ -196,7 +196,7 @@ func TestGroupConcatWritePolicy(t *testing.T) {
 		wantStrict := mode != ""
 		require.True(t, proc.IsDataWrite())
 		require.Equal(t, wantStrict, proc.StrictDataWrite())
-		require.Equal(t, !wantStrict, c.needsWriteWarnings())
+		require.Equal(t, !wantStrict, c.needsStatementWarnings())
 	}
 }
 

@@ -49,11 +49,13 @@ func StatementIgnoresErrors(statement tree.Statement) bool {
 	return false
 }
 
-func (c *Compile) needsWriteWarnings() bool {
+func (c *Compile) needsStatementWarnings() bool {
 	if c == nil || c.proc == nil {
 		return false
 	}
 	switch c.stmt.(type) {
+	case *tree.ShowProcessList:
+		return true
 	case *tree.Load, *tree.CreateTable, *tree.AlterTable:
 	default:
 		if !c.proc.IsDataWrite() {
