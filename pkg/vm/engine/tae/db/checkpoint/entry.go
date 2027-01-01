@@ -224,6 +224,16 @@ func (e *CheckpointEntry) LSN() uint64 {
 
 func (e *CheckpointEntry) GetStart() types.TS { return e.start }
 func (e *CheckpointEntry) GetEnd() types.TS   { return e.end }
+
+// GetInclusiveEnd returns the last timestamp covered by this checkpoint.
+// A global checkpoint stores the first timestamp of its successor in end.
+func (e *CheckpointEntry) GetInclusiveEnd() types.TS {
+	if e.IsGlobal() {
+		return e.end.Prev()
+	}
+	return e.end
+}
+
 func (e *CheckpointEntry) GetState() State {
 	e.RLock()
 	defer e.RUnlock()

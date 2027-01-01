@@ -20,6 +20,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -116,6 +117,11 @@ func (Hooks) NewReader(proc *process.Process, spec *plan.IndexSearchScan, req se
 	limit := req.ResultLimit
 	if limit != 0 {
 		limit = max(limit, req.CandidateBudget)
+	}
+	// Deep pagination above MaxInt32 falls back to unbounded streaming (limit==0)
+	// instead of silently clamping at MaxInt32 inside the top-K search path.
+	if limit > uint64(math.MaxInt32) {
+		limit = 0
 	}
 	return &reader{
 		proc:         proc,
@@ -324,27 +330,37 @@ func (u *reader) init(attrs []string) error {
 	if err := json.Unmarshal([]byte(u.opts.Config), &u.tblcfg); err != nil {
 		return err
 	}
-	// Name-driven output map. The scan passes one attribute per SURVIVING plan
-	// coldef (column pruning may have dropped/compacted doc_id, score, and/or any
-	// unprojected INCLUDE col), so classify each output vector by its NAME
-	// rather than by a fixed position: the RESERVED __mo_ft_doc_id -> pk, __mo_ft_score
-	// -> score, everything else -> the INCLUDE column of that name (mapped to its
-	// position in the full index include list = segment / decodeInclude order). The pk/
-	// score outputs use reserved names (catalog.FullText2Search_OutCol_*) precisely so an
-	// INCLUDE column named "doc_id"/"score" can't collide with this classification.
+	// Output vector mapping. The planner emits slot-bound attribute names
+	// (__mo_ft_include_<slot>) for covered INCLUDE columns so user columns named
+	// __mo_ft_doc_id / __mo_ft_score (or Unicode-fold lookalikes such as U+017F)
+	// cannot collide with built-in outputs after column pruning compacts attrs.
+	// Raw column names remain supported as a fallback for legacy plans/tests using
+	// strings.ToLower (never strings.EqualFold).
 	u.pkVecIdx, u.scoreVecIdx = -1, -1
 	u.includeOut = nil
 	u.includeNames = nil
 	for vi, name := range attrs {
-		switch {
-		case strings.EqualFold(name, catalog.FullText2Search_OutCol_DocId):
+		if segPos, ok := ft2plan.ParseIncludeOutputAttr(name); ok {
+			if segPos < 0 || segPos >= len(u.tblcfg.IncludeColumns) {
+				return moerr.NewInternalErrorf(u.proc.Ctx,
+					"fulltext2_search: include output slot %d out of range [0,%d)",
+					segPos, len(u.tblcfg.IncludeColumns))
+			}
+			colName := u.tblcfg.IncludeColumns[segPos]
+			u.includeOut = append(u.includeOut, includeOut{vecIdx: vi, segPos: segPos, name: colName})
+			u.includeNames = append(u.includeNames, colName)
+			continue
+		}
+		switch name {
+		case catalog.FullText2Search_OutCol_DocId:
 			u.pkVecIdx = vi
-		case strings.EqualFold(name, catalog.FullText2Search_OutCol_Score):
+		case catalog.FullText2Search_OutCol_Score:
 			u.scoreVecIdx = vi
 		default:
 			segPos := -1
+			lowerName := strings.ToLower(name)
 			for p, full := range u.tblcfg.IncludeColumns {
-				if strings.EqualFold(full, name) {
+				if strings.ToLower(full) == lowerName {
 					segPos = p
 					break
 				}

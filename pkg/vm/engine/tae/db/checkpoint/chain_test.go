@@ -57,3 +57,53 @@ func TestCheckpointChain(t *testing.T) {
 		})
 	}
 }
+
+func TestGlobalBoundarySingleton(t *testing.T) {
+	store := newRunnerStore("", 0, 0)
+	r := &runner{store: store}
+	g := types.BuildTS(20, 1)
+	entry := func(kind EntryType, start, end types.TS) *CheckpointEntry {
+		return NewCheckpointEntry("", start, end, kind, WithStateEntryOption(ST_Finished))
+	}
+	global := entry(ET_Global, types.TS{}, g)
+	store.AddGCKPFinishedEntry(global)
+	require.Len(t, r.CheckpointsUpTo(g.Prev()), 1)
+	require.Empty(t, r.CheckpointsUpTo(g))
+	first := entry(ET_Incremental, g, g)
+	store.AddNewIncrementalEntry(first)
+	require.Equal(t, []*CheckpointEntry{global, first}, store.GetAllCheckpointsForBackup(nil))
+	require.Len(t, r.CheckpointsUpTo(g), 2)
+	require.Len(t, r.FinishedCheckpoints(), 2)
+	require.Equal(t, []*CheckpointEntry{first}, r.ICKPSeekLT(g.Prev(), 1))
+	require.Empty(t, r.ICKPSeekLT(g, 1))
+	compact := entry(ET_Compacted, types.TS{}, g)
+	require.Equal(t, []*CheckpointEntry{compact, global}, store.GetAllCheckpointsForBackup(compact))
+}
+
+func TestHistoricalCheckpointCut(t *testing.T) {
+	store := newRunnerStore("", 0, 0)
+	r := &runner{store: store}
+	a, b, c := types.BuildTS(10, 0), types.BuildTS(20, 0), types.BuildTS(30, 0)
+	finished := WithStateEntryOption(ST_Finished)
+	tail := NewCheckpointEntry("", a.Next(), b, ET_Incremental, finished)
+	store.AddNewIncrementalEntry(tail)
+	store.AddNewIncrementalEntry(NewCheckpointEntry("", b.Next(), c, ET_Incremental, finished))
+
+	// A catalog at a can use the retained suffix without the prefix needed
+	// for a full table lookup. A later checkpoint cannot fill that prefix.
+	pending := NewCheckpointEntry("", types.TS{}, b.Next(), ET_Global)
+	require.True(t, store.AddGCKPIntent(pending))
+	require.Equal(t, []*CheckpointEntry{tail}, r.CheckpointsForReplay(a, b))
+	require.Empty(t, r.CheckpointsUpTo(b))
+	require.True(t, store.RemoveGCKPIntent())
+
+	first := NewCheckpointEntry("", types.TS{}, a.Next(), ET_Global, finished)
+	latest := NewCheckpointEntry("", types.TS{}, c.Next(), ET_Global, finished)
+	store.AddGCKPFinishedEntry(first)
+	store.AddGCKPFinishedEntry(latest)
+	require.Equal(t, []*CheckpointEntry{first}, r.CheckpointsForReplay(types.TS{}, a))
+	require.Len(t, r.CheckpointsUpTo(a), 1)
+	require.Equal(t, []*CheckpointEntry{first, tail}, r.CheckpointsForReplay(types.TS{}, b))
+	require.Len(t, r.CheckpointsUpTo(b), 2)
+	require.Equal(t, []*CheckpointEntry{latest}, store.GetAllCheckpointsForBackup(nil))
+}

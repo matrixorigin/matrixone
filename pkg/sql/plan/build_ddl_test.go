@@ -4294,6 +4294,11 @@ func TestStableViewStarHelpersRewriteNestedTableExpressions(t *testing.T) {
 	}
 
 	selectTable, selectClause := makeStarSelect()
+	// A sibling can expand even when the derived SELECT has no captured
+	// replacement. Its original subtree must still be safe to format.
+	unchanged, changed := viewTableExprWithExpandedStars(selectTable, nil)
+	require.False(t, changed)
+	require.Same(t, selectTable, unchanged)
 	subquerySelect, subqueryClause := makeStarSelect()
 	aliasedSelect, aliasedClause := makeStarSelect()
 	parenSelect, parenClause := makeStarSelect()

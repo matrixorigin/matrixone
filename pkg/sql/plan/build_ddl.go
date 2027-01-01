@@ -1570,7 +1570,10 @@ func viewTableExprWithExpandedStars(
 ) (tree.TableExpr, bool) {
 	switch tableExpr := table.(type) {
 	case *tree.Select:
-		return viewSelectWithExpandedStars(tableExpr, expandedSelectLists)
+		if stable, rewritten := viewSelectWithExpandedStars(tableExpr, expandedSelectLists); rewritten {
+			return stable, true
+		}
+		return tableExpr, false
 	case *tree.Subquery:
 		stableSubquery := *tableExpr
 		stableStatement, rewritten := viewSelectStatementWithExpandedStars(tableExpr.Select, expandedSelectLists)
@@ -6114,6 +6117,7 @@ func buildFullTextIndexTable(createTable *plan.CreateTable, indexInfos []*tree.F
 	if err := checkFulltextEngineConflict(indexInfos, existedIndexes, ctx); err != nil {
 		return err
 	}
+	seenIndexes := append([]*plan.IndexDef(nil), existedIndexes...)
 	for _, indexInfo := range indexInfos {
 		// CREATE FULLTEXT2 INDEX (IsV2) routes to the distinct fulltext2 plugin;
 		// classic CREATE FULLTEXT INDEX to the fulltext plugin.
@@ -6126,7 +6130,7 @@ func buildFullTextIndexTable(createTable *plan.CreateTable, indexInfos []*tree.F
 			return moerr.NewInternalErrorNoCtx(algo + " plugin not registered")
 		}
 		idxDefs, tblDefs, err := p.Plan().BuildFullTextIndexDefs(
-			ctx, indexInfo, colMap, existedIndexes, pkeyName,
+			ctx, indexInfo, colMap, seenIndexes, pkeyName,
 		)
 		if err != nil {
 			return err
@@ -6168,6 +6172,7 @@ func buildFullTextIndexTable(createTable *plan.CreateTable, indexInfos []*tree.F
 			}
 		}
 		setIndexDefsVisibility(idxDefs, indexInfo.IndexOption)
+		seenIndexes = append(seenIndexes, idxDefs...)
 		createTable.IndexTables = append(createTable.IndexTables, tblDefs...)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, idxDefs...)
 	}

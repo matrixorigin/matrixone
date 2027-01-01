@@ -140,7 +140,9 @@ func refSegment(t *testing.T, id string, pkType types.T, seed uint64, pks []int6
 		if pkType == types.T_varchar {
 			key = fmt.Sprintf("k%05d", pk)
 		}
-		b.SetDoc(key, tokenize(refText(r, pk)), []any{refInclude(pk)})
+		wps, err := tokenize(refText(r, pk))
+		require.NoError(t, err)
+		b.SetDoc(key, wps, []any{refInclude(pk)})
 	}
 	seg, err := b.Finish()
 	require.NoError(t, err)

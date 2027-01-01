@@ -102,7 +102,7 @@ type streamConn struct {
 }
 
 func (c *secureConn) plainAllowed() bool {
-	return c.trusted || !c.listener.security.refusePlain
+	return c.trusted
 }
 
 func (c *secureConn) limitHandshake() {
