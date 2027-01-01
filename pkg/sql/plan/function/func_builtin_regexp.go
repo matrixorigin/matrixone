@@ -1992,9 +1992,9 @@ func (rs *regexpSet) regularReplaceWithMatchType(pat string, str string, repl st
 	if pos < 1 || (len(str) == 0 && pos > 1) || (len(str) > 0 && start == len(str)) {
 		return "", moerr.NewRegexpPositionError(context.Background(), "regexp_replace", pos)
 	}
-	// check occurrence
+	// Zero replaces every match; negative values select the first.
 	if occurrence < 0 {
-		return "", moerr.NewInvalidInputNoCtxf("regexp_replace have Index out of bounds in regular expression search, return occurrence %d", occurrence)
+		occurrence = 1
 	}
 
 	// MySQL returns an empty subject unchanged, even for patterns like ^$.
@@ -2063,10 +2063,7 @@ func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occu
 	if pos < 1 || (len(str) == 0 && pos > 1) || (len(str) > 0 && start == len(str)) {
 		return 0, moerr.NewRegexpPositionError(context.Background(), "regexp_instr", pos)
 	}
-	// check occurrence
-	if occurrence < 1 {
-		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
-	}
+	occurrence = max(1, occurrence)
 	// check retOption
 	if retOption < 0 || retOption > 1 {
 		return 0, moerr.NewRegexpReturnOptionError(context.Background())
