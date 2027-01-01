@@ -102,13 +102,17 @@ func TestScheduleSQLTaskCatchUpPersistsTriggerState(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for SQL task catch-up to start")
 	}
-	select {
-	case event := <-catchUp:
-		require.Equal(t, ts.rt.ServiceUUID(), event.serviceID)
-		require.Equal(t, sqlTask.TaskID, event.taskID)
-		require.False(t, event.started)
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for SQL task catch-up to finish")
+	// A refresh that read the row before the trigger can start another catch-up,
+	// which must find nothing to do.
+	for finished := false; !finished; {
+		select {
+		case event := <-catchUp:
+			require.Equal(t, ts.rt.ServiceUUID(), event.serviceID)
+			require.Equal(t, sqlTask.TaskID, event.taskID)
+			finished = !event.started
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for SQL task catch-up to finish")
+		}
 	}
 
 	updated := mustGetTestSQLTask(t, store, 1, WithTaskIDCond(EQ, sqlTask.TaskID))[0]
