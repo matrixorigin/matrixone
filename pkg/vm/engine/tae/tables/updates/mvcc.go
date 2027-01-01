@@ -54,9 +54,10 @@ type AppendMVCCHandle struct {
 	appendListener func(txnif.AppendNode) error
 }
 
-func NewAppendMVCCHandle(meta *catalog.ObjectEntry) *AppendMVCCHandle {
+// Append history and the object's in-memory rows share one lock.
+func NewAppendMVCCHandle(meta *catalog.ObjectEntry, mu *sync.RWMutex) *AppendMVCCHandle {
 	node := &AppendMVCCHandle{
-		RWMutex: &sync.RWMutex{},
+		RWMutex: mu,
 		meta:    meta,
 		appends: txnbase.NewMVCCSlice(NewEmptyAppendNode, CompareAppendNode),
 	}

@@ -38,7 +38,8 @@ import (
 )
 
 type aobject struct {
-	*baseObject
+	baseObject
+	appendMVCC    *updates.AppendMVCCHandle
 	frozen        atomic.Bool
 	freezelock    sync.Mutex
 	firstSnapshot atomic.Bool
@@ -64,26 +65,51 @@ func ClaimFirstSnapshot(obj data.Object) bool {
 	return ok && a.firstSnapshot.CompareAndSwap(true, false)
 }
 
-func newAObject(
-	meta *catalog.ObjectEntry,
-	rt *dbutils.Runtime,
-	isTombstone bool,
-) *aobject {
+func newAObject(meta *catalog.ObjectEntry, rt *dbutils.Runtime) *aobject {
 	obj := &aobject{}
-	obj.baseObject = newBaseObject(obj, meta, rt)
-	if meta.IsForcePNode() || obj.meta.Load().HasDropCommitted() {
-		pnode := newPersistedNode(obj.baseObject)
-		node := NewNode(pnode)
-		node.Ref()
-		obj.node.Store(node)
+	obj.rt = rt
+	obj.meta.Store(meta)
+	obj.appendMVCC = updates.NewAppendMVCCHandle(meta, obj.GetMutex())
+	obj.appendMVCC.SetAppendListener(obj.onApplyAppend)
+	if meta.IsForcePNode() || meta.HasDropCommitted() {
+		obj.initNode(newPersistedNode(&obj.baseObject))
 		obj.FreezeAppend()
 	} else {
-		mnode := newMemoryNode(obj.baseObject, isTombstone)
-		node := NewNode(mnode)
-		node.Ref()
-		obj.node.Store(node)
+		schema := meta.GetTable().GetLastestSchemaLocked(meta.IsTombstone)
+		obj.initNode(newMemoryNode(obj, schema))
 	}
 	return obj
+}
+
+func (obj *aobject) onApplyAppend(n txnif.AppendNode) error {
+	rows := uint64(n.GetMaxRow() - n.GetStartRow())
+	table := obj.meta.Load().GetTable()
+	if n.IsTombstone() {
+		table.RemoveRows(rows)
+	} else {
+		table.AddRows(rows)
+	}
+	return nil
+}
+
+func (obj *aobject) CheckFlushTaskRetry(startts types.TS) bool {
+	if obj.meta.Load().HasDropCommitted() {
+		return false
+	}
+	obj.RLock()
+	defer obj.RUnlock()
+	x := obj.appendMVCC.GetLatestAppendPrepareTSLocked()
+	return x.GT(&startts)
+}
+
+func (obj *aobject) PPString(level common.PPLevel, depth int, prefix string, blkid int) string {
+	s := obj.baseObject.PPString(level, depth, prefix, blkid)
+	if level >= common.PPL1 {
+		obj.RLock()
+		defer obj.RUnlock()
+		s += "\n Appends: " + obj.appendMVCC.StringLocked()
+	}
+	return s
 }
 
 func (obj *aobject) FreezeAppend() {

@@ -16,6 +16,7 @@ package updates
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,7 +39,7 @@ func TestMutationControllerAppend(t *testing.T) {
 	noid := objectio.NewObjectid()
 	stats := objectio.NewObjectStatsWithObjectID(&noid, true, false, false)
 	obj, _ := table.CreateObject(nil, &objectio.CreateObjOpt{Stats: stats}, nil)
-	mc := NewAppendMVCCHandle(obj)
+	mc := NewAppendMVCCHandle(obj, &sync.RWMutex{})
 
 	nodeCnt := 10000
 	rowsPerNode := uint32(5)
@@ -95,7 +96,7 @@ func TestGetVisibleRow(t *testing.T) {
 	noid := objectio.NewObjectid()
 	stats := objectio.NewObjectStatsWithObjectID(&noid, true, false, false)
 	obj, _ := table.CreateObject(nil, &objectio.CreateObjOpt{Stats: stats}, nil)
-	n := NewAppendMVCCHandle(obj)
+	n := NewAppendMVCCHandle(obj, &sync.RWMutex{})
 	an1, _ := n.AddAppendNodeLocked(nil, 0, 1)
 	an1.Start = types.BuildTS(1, 0)
 	an1.Prepare = types.BuildTS(1, 0)
