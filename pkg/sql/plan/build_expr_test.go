@@ -805,6 +805,29 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 		})
 	}
 
+	t.Run("explicit numeric cast reads the grouped storage column", func(t *testing.T) {
+		for _, tc := range []struct {
+			sql  string
+			want types.T
+		}{
+			{"select cast(e as signed) from enum_order_t group by e", types.T_enum},
+			{"select cast(s as signed) from enum_order_t group by s", types.T_uint64},
+			{"select cast(v as signed) from enum_order_t group by v", types.T_varchar},
+			{"select cast(e as bit(8)) from enum_order_t group by e", types.T_varchar},
+			{"select cast(s as bit(24)) from enum_order_t group by s", types.T_varchar},
+			{"select cast(s as set('b','a')) from enum_order_t group by s", types.T_varchar},
+			{"select cast(e as signed) from enum_order_t group by e with rollup", types.T_varchar},
+		} {
+			p := mustPlan(t, newMySQLSpecialOrderMock(t), tc.sql)
+			cast := findPlanFunctionExpr(p, "cast")
+			require.NotEmpty(t, cast.GetF().GetArgs(), tc.sql)
+			source := cast.GetF().Args[0]
+			require.NotNil(t, source.GetCol(), tc.sql)
+			require.Equal(t, tc.want, types.T(source.Typ.Id), tc.sql)
+			require.False(t, isSetPlanType(&source.Typ), tc.sql)
+		}
+	})
+
 	t.Run("tuple IN subquery recovers each side by position", func(t *testing.T) {
 		logicPlan := mustPlan(t, newMySQLSpecialOrderMock(t), "select (e, 1) in (select 1, e from enum_order_t group by e) from enum_order_t group by e")
 		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun),
