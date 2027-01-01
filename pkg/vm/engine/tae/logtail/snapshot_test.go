@@ -1057,28 +1057,20 @@ func TestSnapshotMetaReads4210TableOwnerSchema(t *testing.T) {
 
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "4.2.snap", fs)
 	require.NoError(t, err)
-	newObjectInfoBatch := func() *batch.Batch {
-		b := batch.NewWithSize(len(objectInfoSchemaTypes))
-		for i, typ := range objectInfoSchemaTypes {
-			b.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
-		}
-		return b
-	}
-	data := newObjectInfoBatch()
-	defer data.Clean(engine.DebugAllocator)
-	_, err = writer.WriteWithoutSeqnum(data)
-	require.NoError(t, err)
-	for range 2 {
-		pending := newObjectInfoBatch()
-		_, _, err = writer.WriteSubBlock(pending, objectio.ConvertToSchemaType(pendingCatalogSchema))
-		pending.Clean(engine.DebugAllocator)
+	writeEmptyCatalog := func(w *objectio.ObjectWriter) {
+		t.Helper()
+		empty := batch.NewWithTypes(objectInfoSchemaTypes, engine.DebugAllocator)
+		defer empty.Clean(engine.DebugAllocator)
+		_, err := w.WriteWithoutSeqnum(empty)
 		require.NoError(t, err)
+		for range 2 {
+			_, _, err = w.WriteSubBlock(empty, objectio.ConvertToSchemaType(pendingCatalogSchema))
+			require.NoError(t, err)
+		}
 	}
-	owners := batch.NewWithSize(len(tableOwnerSchemaTypes))
+	writeEmptyCatalog(writer)
+	owners := batch.NewWithTypes(tableOwnerSchemaTypes, engine.DebugAllocator)
 	defer owners.Clean(engine.DebugAllocator)
-	for i, typ := range tableOwnerSchemaTypes {
-		owners.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
-	}
 	for _, row := range [][3]uint64{{12, 11, 10}, {14, 13, 10}} {
 		for i, value := range row {
 			require.NoError(t, vector.AppendFixed[uint64](owners.Vecs[i], value, false, engine.DebugAllocator))
@@ -1100,16 +1092,7 @@ func TestSnapshotMetaReads4210TableOwnerSchema(t *testing.T) {
 	// Main accepts only the complete 4.2.10 metadata layout.
 	missingOwnerWriter, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "4.2.pending-only.snap", fs)
 	require.NoError(t, err)
-	missingOwnerData := newObjectInfoBatch()
-	defer missingOwnerData.Clean(engine.DebugAllocator)
-	_, err = missingOwnerWriter.WriteWithoutSeqnum(missingOwnerData)
-	require.NoError(t, err)
-	for range 2 {
-		pending := newObjectInfoBatch()
-		_, _, err = missingOwnerWriter.WriteSubBlock(pending, objectio.ConvertToSchemaType(pendingCatalogSchema))
-		pending.Clean(engine.DebugAllocator)
-		require.NoError(t, err)
-	}
+	writeEmptyCatalog(missingOwnerWriter)
 	_, err = missingOwnerWriter.WriteEnd(ctx)
 	require.NoError(t, err)
 	missingOwnerRestored := NewSnapshotMeta()
@@ -1187,40 +1170,28 @@ func TestLoadPendingCatalogLocationsReads4210Schema(t *testing.T) {
 	fs := testutil.NewSharedFS()
 	defer fs.Close(ctx)
 
-	newObjectInfoBatch := func() *batch.Batch {
-		b := batch.NewWithSize(len(objectInfoSchemaTypes))
-		for i, typ := range objectInfoSchemaTypes {
-			b.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
-		}
-		return b
-	}
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "4.2.pending.snap", fs)
 	require.NoError(t, err)
-	base := newObjectInfoBatch()
-	defer base.Clean(engine.DebugAllocator)
-	_, err = writer.WriteWithoutSeqnum(base)
+	empty := batch.NewWithTypes(objectInfoSchemaTypes, engine.DebugAllocator)
+	defer empty.Clean(engine.DebugAllocator)
+	_, err = writer.WriteWithoutSeqnum(empty)
 	require.NoError(t, err)
 
 	id := objectio.NewObjectid()
 	stats := objectio.NewObjectStatsWithObjectID(&id, true, false, false)
 	require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
-	for i := range 2 {
-		pending := newObjectInfoBatch()
-		if i == 0 {
-			for col, value := range []any{stats[:], types.BuildTS(10, 0), types.TS{}, []byte(nil), uint64(catalog.MO_TABLES_ID)} {
-				require.NoError(t, vector.AppendAny(pending.Vecs[col], value, false, engine.DebugAllocator))
-			}
-			pending.SetRowCount(1)
-		}
-		_, _, err = writer.WriteSubBlock(pending, objectio.ConvertToSchemaType(pendingCatalogSchema))
-		pending.Clean(engine.DebugAllocator)
+	pending := batch.NewWithTypes(objectInfoSchemaTypes, engine.DebugAllocator)
+	defer pending.Clean(engine.DebugAllocator)
+	for col, value := range []any{stats[:], types.BuildTS(10, 0), types.TS{}, []byte(nil), uint64(catalog.MO_TABLES_ID)} {
+		require.NoError(t, vector.AppendAny(pending.Vecs[col], value, false, engine.DebugAllocator))
+	}
+	pending.SetRowCount(1)
+	for _, block := range []*batch.Batch{pending, empty} {
+		_, _, err = writer.WriteSubBlock(block, objectio.ConvertToSchemaType(pendingCatalogSchema))
 		require.NoError(t, err)
 	}
-	owners := batch.NewWithSize(len(tableOwnerSchemaTypes))
+	owners := batch.NewWithTypes(tableOwnerSchemaTypes, engine.DebugAllocator)
 	defer owners.Clean(engine.DebugAllocator)
-	for i, typ := range tableOwnerSchemaTypes {
-		owners.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
-	}
 	_, _, err = writer.WriteSubBlock(owners, objectio.ConvertToSchemaType(tableOwnerSchema))
 	require.NoError(t, err)
 	_, err = writer.WriteEnd(ctx)
@@ -1230,8 +1201,10 @@ func TestLoadPendingCatalogLocationsReads4210Schema(t *testing.T) {
 	_, err = reader.LoadAllBlocks(ctx, engine.CheckpointAllocator)
 	require.NoError(t, err)
 	batches, release, err := reader.LoadSubColumns(ctx, []uint16{0, 1, 2, 3, 4}, objectInfoSchemaTypes, pendingCatalogSchema, engine.CheckpointAllocator)
+	if release != nil {
+		defer release()
+	}
 	require.NoError(t, err)
-	defer release()
 	require.Len(t, batches, 2)
 	readStats := objectio.ObjectStats(batches[0].Vecs[0].GetBytesAt(0))
 	require.Equal(t, uint32(1), readStats.BlkCnt())
@@ -1244,15 +1217,10 @@ func TestLoadPendingCatalogLocationsReads4210Schema(t *testing.T) {
 	// empty pending set.
 	ownerOnlyWriter, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "owner-only.snap", fs)
 	require.NoError(t, err)
-	ownerOnlyBase := newObjectInfoBatch()
-	defer ownerOnlyBase.Clean(engine.DebugAllocator)
-	_, err = ownerOnlyWriter.WriteWithoutSeqnum(ownerOnlyBase)
+	_, err = ownerOnlyWriter.WriteWithoutSeqnum(empty)
 	require.NoError(t, err)
-	ownerOnly := batch.NewWithSize(len(tableOwnerSchemaTypes))
+	ownerOnly := batch.NewWithTypes(tableOwnerSchemaTypes, engine.DebugAllocator)
 	defer ownerOnly.Clean(engine.DebugAllocator)
-	for i, typ := range tableOwnerSchemaTypes {
-		ownerOnly.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
-	}
 	for i, value := range []uint64{1, 2, 3} {
 		require.NoError(t, vector.AppendFixed[uint64](ownerOnly.Vecs[i], value, false, engine.DebugAllocator))
 	}

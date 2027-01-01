@@ -285,7 +285,9 @@ func TestBackupCheckpointContinuity(t *testing.T) {
 func TestCopyGCDirPairs4210CatalogMetadata(t *testing.T) {
 	ctx := t.Context()
 	src := newBackupMemoryFS(t, "gc-catalog-src")
+	defer src.Close(ctx)
 	dst := newBackupMemoryFS(t, "gc-catalog-dst")
+	defer dst.Close(ctx)
 	start, end := types.BuildTS(1, 0), types.BuildTS(10, 0)
 	snapshot := ioutil.EncodeSnapshotMetadataName(start, end)
 	account := ioutil.EncodeAcctMetadataName(start, end)
@@ -310,8 +312,8 @@ func TestCopyGCDirPairs4210CatalogMetadata(t *testing.T) {
 func TestCopyGCDirOmitsCatalogPairWhenWindowObjectIsMissing(t *testing.T) {
 	ctx := t.Context()
 	src := newBackupMemoryFS(t, "gc-catalog-missing-src")
-	dst := newBackupMemoryFS(t, "gc-catalog-missing-dst")
 	defer src.Close(ctx)
+	dst := newBackupMemoryFS(t, "gc-catalog-missing-dst")
 	defer dst.Close(ctx)
 
 	start, end := types.BuildTS(1, 0), types.BuildTS(10, 0)
@@ -351,34 +353,25 @@ func write4210PendingSnapshot(
 	}
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
 	require.NoError(t, err)
-	base := batch.NewWithSize(len(objectTypes))
-	defer base.Clean(engine.DebugAllocator)
-	for i, typ := range objectTypes {
-		base.Vecs[i] = vector.NewVec(typ, engine.DebugAllocator)
-	}
-	_, err = writer.WriteWithoutSeqnum(base)
+	empty := batch.NewWithTypes(objectTypes, engine.DebugAllocator)
+	defer empty.Clean(engine.DebugAllocator)
+	_, err = writer.WriteWithoutSeqnum(empty)
 	require.NoError(t, err)
-	for i := range 2 {
-		pending := batch.NewWithSize(len(objectTypes))
-		for col, typ := range objectTypes {
-			pending.Vecs[col] = vector.NewVec(typ, engine.DebugAllocator)
-		}
-		if i == 0 {
-			values := []any{stats[:], types.BuildTS(2, 0), types.TS{}, []byte(nil), uint64(catalog.MO_TABLES_ID)}
-			for col, value := range values {
-				require.NoError(t, vector.AppendAny(pending.Vecs[col], value, false, engine.DebugAllocator))
-			}
-			pending.SetRowCount(1)
-		}
-		_, _, err = writer.WriteSubBlock(pending, objectio.ConvertToSchemaType(0))
-		pending.Clean(engine.DebugAllocator)
+	pending := batch.NewWithTypes(objectTypes, engine.DebugAllocator)
+	defer pending.Clean(engine.DebugAllocator)
+	values := []any{stats[:], types.BuildTS(2, 0), types.TS{}, []byte(nil), uint64(catalog.MO_TABLES_ID)}
+	for col, value := range values {
+		require.NoError(t, vector.AppendAny(pending.Vecs[col], value, false, engine.DebugAllocator))
+	}
+	pending.SetRowCount(1)
+	// The two pending blocks hold data objects and tombstones, respectively.
+	for _, block := range []*batch.Batch{pending, empty} {
+		_, _, err = writer.WriteSubBlock(block, objectio.ConvertToSchemaType(0))
 		require.NoError(t, err)
 	}
-	owners := batch.NewWithSize(3)
+	id := types.T_uint64.ToType()
+	owners := batch.NewWithTypes([]types.Type{id, id, id}, engine.DebugAllocator)
 	defer owners.Clean(engine.DebugAllocator)
-	for i := range 3 {
-		owners.Vecs[i] = vector.NewVec(types.New(types.T_uint64, 0, 0), engine.DebugAllocator)
-	}
 	_, _, err = writer.WriteSubBlock(owners, objectio.ConvertToSchemaType(1))
 	require.NoError(t, err)
 	_, err = writer.WriteEnd(ctx)

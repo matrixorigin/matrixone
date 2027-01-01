@@ -120,6 +120,7 @@ func TestReadSubBlockHonorsDataCachePolicy(t *testing.T) {
 	ctx := t.Context()
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
 	dir := t.TempDir()
 	capacity := toml.ByteSize(1 << 20)
 	cached, err := fileservice.NewLocalFS(
@@ -135,17 +136,16 @@ func TestReadSubBlockHonorsDataCachePolicy(t *testing.T) {
 	var metaExtent Extent
 	write := func(owner uint64) {
 		t.Helper()
-		base := batch.NewWithSize(1)
-		base.Vecs[0] = vector.NewVec(types.T_uint64.ToType(), mp)
+		columns := []types.Type{types.T_uint64.ToType()}
+		base := batch.NewWithTypes(columns, mp)
+		defer base.Clean(mp)
 		require.NoError(t, vector.AppendFixed[uint64](base.Vecs[0], 0, false, mp))
 		base.SetRowCount(1)
-		defer base.Clean(mp)
 
-		links := batch.NewWithSize(1)
-		links.Vecs[0] = vector.NewVec(types.T_uint64.ToType(), mp)
+		links := batch.NewWithTypes(columns, mp)
+		defer links.Clean(mp)
 		require.NoError(t, vector.AppendFixed[uint64](links.Vecs[0], owner, false, mp))
 		links.SetRowCount(1)
-		defer links.Clean(mp)
 
 		writer, err := NewObjectWriterSpecial(WriterGC, name, publisher)
 		require.NoError(t, err)
@@ -166,9 +166,11 @@ func TestReadSubBlockHonorsDataCachePolicy(t *testing.T) {
 		require.NoError(t, err)
 		reader.CacheMetaExtent(&metaExtent)
 		vecs, err := reader.ReadSubBlock(ctx, []uint16{0}, nil, 0, mp)
+		for i := range vecs {
+			defer ReleaseIOVector(&vecs[i])
+		}
 		require.NoError(t, err)
 		require.Len(t, vecs, 1)
-		defer ReleaseIOVector(&vecs[0])
 		require.Equal(t, policy, vecs[0].Policy)
 		require.Len(t, vecs[0].Entries, 1)
 		data, err := DecodeCached(vecs[0].Entries[0].CachedData, mp)
