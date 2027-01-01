@@ -483,9 +483,6 @@ func bindIntegerFunctionArguments(ctx context.Context, name string, args []*Expr
 		if !ok && !dependent {
 			continue
 		}
-		if raw, direct := storedMySQLSpecialTypeExpr(arg); direct {
-			arg = raw
-		}
 		var bound *Expr
 		var err error
 		if dependent {
@@ -523,6 +520,9 @@ func bindIntegerFunctionArguments(ctx context.Context, name string, args []*Expr
 // arrays rather than an integer domain.
 func appendSourceDependentIntegerArgument(ctx context.Context, source *Expr, name string, position int) (*Expr, error) {
 	if raw, ok := storedMySQLSpecialTypeExpr(source); ok {
+		if function.IntegerArgumentUsesDisplayLabels(name, position) {
+			return source, nil
+		}
 		source = raw
 	}
 	bitSources := function.IntegerArgumentUsesBitSources(name, position)
