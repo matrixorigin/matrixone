@@ -8123,8 +8123,19 @@ func stringPlusConcatenates(args []*Expr) bool {
 	return len(args) == 2 && args[0].Typ.Id == int32(types.T_varchar) && args[1].Typ.Id == int32(types.T_varchar)
 }
 
-// Resolve from display types so that lexical comparisons remain lexical.
+// Storage recovery can be numeric even when the function accepts text directly.
 func mysqlSpecialNumericFunctionTargets(ctx context.Context, name string, args []*Expr) ([]types.Type, bool) {
+	// BIT_COUNT accepts text directly, so overload resolution alone cannot
+	// expose its integer contract for ENUM ordinals and SET bitmaps.
+	if name == "bit_count" && len(args) == 1 {
+		return []types.Type{types.T_uint64.ToType()}, true
+	}
+	return mysqlSpecialDisplayCastTargets(ctx, name, args)
+}
+
+// A materialized scalar has already lost its storage identity. Only apply
+// conversions required by the overload selected for its display type.
+func mysqlSpecialDisplayCastTargets(ctx context.Context, name string, args []*Expr) ([]types.Type, bool) {
 	displayTypes := make([]types.Type, len(args))
 	for i, arg := range args {
 		displayTypes[i] = makeTypeByPlan2Expr(arg)
