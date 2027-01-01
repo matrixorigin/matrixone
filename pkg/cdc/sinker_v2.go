@@ -1478,8 +1478,13 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 	s.executorMu.Lock()
 	defer s.executorMu.Unlock()
 
+	var err error
+	if cmd.commitDone != nil {
+		defer func() { cmd.commitDone <- normalizeMysqlSinkerError(err) }()
+	}
+
 	// Check error state - skip processing if error exists
-	if err := s.Error(); err != nil {
+	if err = s.Error(); err != nil {
 		logutil.Debug("cdc.mysql_sinker2.command_skipped_due_to_error",
 			zap.String("table", s.dbTblInfo.String()),
 			zap.String("command", cmd.String()),
@@ -1490,7 +1495,7 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 	}
 
 	// Validate command
-	if err := cmd.Validate(); err != nil {
+	if err = cmd.Validate(); err != nil {
 		logutil.Error("cdc.mysql_sinker2.invalid_command",
 			zap.String("table", s.dbTblInfo.String()),
 			zap.String("command", cmd.String()),
@@ -1501,7 +1506,6 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 	}
 
 	// Dispatch to appropriate handler
-	var err error
 	switch cmd.Type {
 	case CmdBegin:
 		logutil.Debug("cdc.mysql_sinker2.processing_begin",
@@ -1509,7 +1513,11 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 			zap.Int32("current-state", s.txnState.Load()))
 		err = s.handleBegin(ctx)
 	case CmdCommit:
-		err = s.handleCommit(ctx)
+		if cmd.commitDone != nil && (s.txnState.Load() != v2TxnStateActive || !s.executor.HasActiveTx()) {
+			err = moerr.NewInternalError(ctx, "CDC commit without an active transaction")
+		} else {
+			err = s.handleCommit(ctx)
+		}
 	case CmdRollback:
 		err = s.handleRollback(ctx)
 	case CmdInsertBatch:
@@ -2073,13 +2081,13 @@ func isWatermarkAheadOfOutput(
 }
 
 // sendCommand sends a command to the consumer goroutine
-func (s *mysqlSinker2) sendCommand(cmd *Command) {
+func (s *mysqlSinker2) sendCommand(cmd *Command) bool {
 	s.closeMutex.RLock()
 	if s.closed {
 		s.closeMutex.RUnlock()
 		// Clean up batch data in dropped commands
 		cmd.Close()
-		return
+		return false
 	}
 	cmdCh := s.cmdCh
 	closeCh := s.closeCh
@@ -2091,10 +2099,11 @@ func (s *mysqlSinker2) sendCommand(cmd *Command) {
 
 	select {
 	case cmdCh <- cmd:
+		return true
 	case <-closeCh:
 		// Clean up batch data in dropped commands
 		cmd.Close()
-		return
+		return false
 	case <-consumerDone:
 		// Run can stop on context/pause/cancel before Close is reached by the
 		// producer. Republish a terminal error here because rollback deliberately
@@ -2102,13 +2111,27 @@ func (s *mysqlSinker2) sendCommand(cmd *Command) {
 		// a command dropped after consumer exit could be mistaken for success.
 		s.setErrorIfNil(errMysqlSinkerConsumerStopped)
 		cmd.Close()
-		return
+		return false
 	}
 }
 
 // SendBegin queues a BEGIN transaction command
 func (s *mysqlSinker2) SendBegin() {
 	s.sendCommand(NewBeginCommand())
+}
+
+// commitAndWait obtains the result before Run can observe a later pause or
+// close signal. After admission the consumer owns completion of the command.
+func (s *mysqlSinker2) commitAndWait() error {
+	cmd := NewCommitCommand()
+	cmd.commitDone = make(chan error, 1)
+	if !s.sendCommand(cmd) {
+		if err := s.Error(); err != nil {
+			return err
+		}
+		return errMysqlSinkerConsumerStopped
+	}
+	return <-cmd.commitDone
 }
 
 // SendCommit queues a COMMIT transaction command
