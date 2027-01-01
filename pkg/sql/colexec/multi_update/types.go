@@ -17,6 +17,7 @@ package multi_update
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -104,8 +105,10 @@ type container struct {
 	updateCtxInfos map[string]*updateCtxInfo
 	sources        map[uint64]engine.Relation
 
-	insertBuf []*batch.Batch
-	deleteBuf []*batch.Batch
+	insertBuf     []*batch.Batch
+	deleteBuf     []*batch.Batch
+	deleteBytes   uint64
+	deleteWriters []deleteWriter
 }
 
 type MultiUpdateCtx struct {
@@ -146,7 +149,15 @@ func (update *MultiUpdate) SetRejectZeroTemporal(reject bool) {
 	}
 }
 
+func (update *MultiUpdate) resetDeleteSpill(proc *process.Process) {
+	if err := update.discardDeleteWriters(proc); err != nil {
+		logutil.Warnf("DELETE tombstone cleanup failed for table %d: %v", update.mainTable, err)
+	}
+	update.ctr.deleteBytes = 0
+}
+
 func (update *MultiUpdate) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	update.resetDeleteSpill(proc)
 	for _, buf := range update.ctr.insertBuf {
 		if buf != nil {
 			buf.CleanOnlyData()
@@ -167,6 +178,7 @@ func (update *MultiUpdate) Reset(proc *process.Process, pipelineFailed bool, err
 }
 
 func (update *MultiUpdate) Free(proc *process.Process, pipelineFailed bool, err error) {
+	update.resetDeleteSpill(proc)
 	mp := proc.GetMPool()
 	for _, buf := range update.ctr.insertBuf {
 		if buf != nil {

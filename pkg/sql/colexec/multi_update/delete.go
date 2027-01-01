@@ -78,6 +78,13 @@ func (update *MultiUpdate) delete_table(
 
 		tableType := update.ctr.updateCtxInfos[updateCtx.TableDef.Name].tableType
 		update.addDeleteAffectRows(tableType, uint64(rowCount))
+		if update.spillDeleteBatch(proc, deleteBatch, idx) {
+			if err = update.writeDeleteBatch(proc, analyzer, idx, deleteBatch); err != nil {
+				return err
+			}
+			analyzer.AddDeletedRows(int64(rowCount))
+			return nil
+		}
 		source := update.ctr.updateCtxInfos[updateCtx.TableDef.Name].Source
 
 		crs := analyzer.GetOpCounterSet()

@@ -811,8 +811,8 @@ func logWaitersAdded(
 	}
 
 	if logger.Enabled(zap.DebugLevel) {
-		txns := make([][]byte, 0, len(holders.txns))
-		for _, txn := range holders.txns {
+		txns := make([][]byte, 0, holders.size())
+		for txn := range holders.iter {
 			txns = append(txns, txn.TxnID)
 		}
 
