@@ -9273,7 +9273,13 @@ var supportedOthersBuiltIns = []FuncNew{
 			volatile:   true,
 			args:       []types.T{types.T_enum, types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_bool, types.T_int64, types.T_int64},
 			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
-			newOp:      func() executeLogicOfOverload { return enumParamCompare },
+			newOp:      func() executeLogicOfOverload { return memberParamCompare[types.Enum] },
+		}, {
+			overloadId: 1,
+			volatile:   true,
+			args:       []types.T{types.T_uint64, types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_bool, types.T_int64, types.T_int64},
+			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:      func() executeLogicOfOverload { return memberParamCompare[uint64] },
 		}},
 	},
 	{

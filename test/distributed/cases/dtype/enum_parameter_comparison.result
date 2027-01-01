@@ -165,6 +165,63 @@ deallocate prepare q;
 deallocate prepare i;
 deallocate prepare n;
 deallocate prepare z;
+create table shipments(id int primary key, flags set('gift','express','cold','5') collate utf8mb4_general_ci, sent int);
+insert into shipments values (1,'gift,cold',0),(2,'5',0),(3,'',0),(4,null,0);
+prepare find_flags from 'select id from shipments where flags=? order by id';
+prepare match_flags from 'select id from (select id,flags from shipments limit 4) d where ? <=> flags order by id';
+set @p=5;
+execute find_flags using @p;
+➤ id[4,32,0]  𝄀
+1
+execute match_flags using @p;
+➤ id[4,32,0]  𝄀
+1
+set @p='5';
+execute find_flags using @p;
+➤ id[4,32,0]  𝄀
+2
+set @p='GIFT,cold';
+execute find_flags using @p;
+➤ id[4,32,0]  𝄀
+1
+set @p=0;
+execute find_flags using @p;
+➤ id[4,32,0]  𝄀
+3
+set @p=null;
+execute match_flags using @p;
+➤ id[4,32,0]  𝄀
+4
+set @p=5;
+execute find_flags using @p;
+➤ id[4,32,0]  𝄀
+1
+prepare grouped_flags from 'select id from (select id,flags from shipments group by id,flags) d where flags>? order by id';
+execute grouped_flags using @p;
+➤ id[4,32,0]  𝄀
+2
+prepare listed_flags from 'select id from shipments where flags in (?,8) order by id';
+execute listed_flags using @p;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+prepare mark_sent from 'update shipments set sent=1 where flags=?';
+start transaction;
+execute mark_sent using @p;
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+1
+select id from shipments where sent=1 order by id;
+➤ id[4,32,0]  𝄀
+1
+rollback;
+select id from shipments where sent=1 order by id;
+➤ id[4,32,0]
+deallocate prepare mark_sent;
+deallocate prepare listed_flags;
+deallocate prepare grouped_flags;
+deallocate prepare match_flags;
+deallocate prepare find_flags;
 set @p=null;
 set @id=null;
 set sql_mode=@enum_saved_mode;

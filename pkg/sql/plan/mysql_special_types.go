@@ -642,18 +642,18 @@ func mysqlSpecialTypeFuncNames(typ *plan.Type) (string, string, string, error) {
 	}
 }
 
-// projectedEnumOrdinal carries a proven ENUM value through transparent
-// projections and set operations that retain its logical type. NULL inputs
-// carry a typed NULL ordinal. A DISTINCT projection cannot be widened here.
-func (builder *QueryBuilder) canProjectEnumOrdinal(col *Expr, domain *plan.Type) bool {
-	if col == nil || col.GetCol() == nil || !isEnumPlanType(domain) {
+// Carry a stored ordinal or bitmap only through projections that retain
+// the same member domain. A hidden bitmap must not widen a DISTINCT or
+// set-operation equality key.
+func (builder *QueryBuilder) canProjectMemberStorage(col *Expr, domain *plan.Type) bool {
+	if col == nil || col.GetCol() == nil || !isEnumOrSetPlanType(domain) {
 		return false
 	}
 	nodeID, ok := builder.tag2NodeID[col.GetCol().RelPos]
 	if !ok {
 		return false
 	}
-	distinctInputs := builder.specialStorageEqualityBoundaries(nodeID, false)
+	distinctInputs := builder.specialStorageEqualityBoundaries(nodeID, isSetPlanType(domain))
 	transparent := func(node *plan.Node, _ int32) bool {
 		_, distinct := distinctInputs[node.NodeId]
 		if distinct {
@@ -667,22 +667,31 @@ func (builder *QueryBuilder) canProjectEnumOrdinal(col *Expr, domain *plan.Type)
 			return false
 		}
 	}
-	isOrdinalColumn := func(e *Expr) bool {
+	isMemberColumn := func(e *Expr) bool {
 		e = unwrapSpecialDisplayWidening(e)
 		if isNullLiteralExpr(e) {
 			return true
 		}
-		raw := enumDisplayColumn(e)
-		return raw.GetCol() != nil && sameTypeMemberDomain(&raw.Typ, domain)
+		raw := mysqlSpecialDisplayColumn(e)
+		return raw.GetCol() != nil && raw.Typ.Id == domain.Id && sameTypeMemberDomain(&raw.Typ, domain)
 	}
-	return builder.projectedExprMatches(col, isOrdinalColumn, true, transparent, nil)
+	return builder.projectedExprMatches(col, isMemberColumn, true, transparent, nil)
 }
 
-func (builder *QueryBuilder) projectedEnumOrdinal(col *Expr, domain *plan.Type) (*Expr, bool, error) {
-	if !builder.canProjectEnumOrdinal(col, domain) {
+func (builder *QueryBuilder) projectedMemberValue(col *Expr, domain *plan.Type) (*Expr, bool, error) {
+	if !builder.canProjectMemberStorage(col, domain) {
 		return nil, false, nil
 	}
-	return builder.materializeProjectedMySQLSpecialStorage(col, nil, nil, domain)
+	nullType := domain
+	if isSetPlanType(domain) {
+		nullType = &Type{Id: int32(types.T_uint64)}
+	}
+	value, ok, err := builder.materializeProjectedMySQLSpecialStorage(col, nil, nil, nullType)
+	if ok && isSetPlanType(domain) {
+		// The hidden slot is a plain uint64. Restore the domain only on this reference.
+		value.Typ.Enumvalues, value.Typ.EnumCollation = domain.Enumvalues, domain.EnumCollation
+	}
+	return value, ok, err
 }
 
 // Preserve the original ordinal when display values cannot recover it.
@@ -693,7 +702,7 @@ func (builder *QueryBuilder) projectedNonReversibleEnumOrdinal(binding *Binding,
 		return nil, nil
 	}
 	col := GetColExpr(*binding.types[pos], binding.tag, pos)
-	ordinal, found, err := builder.projectedEnumOrdinal(col, binding.mysqlSpecialOrderTypes[pos])
+	ordinal, found, err := builder.projectedMemberValue(col, binding.mysqlSpecialOrderTypes[pos])
 	if !found || err != nil {
 		return nil, err
 	}

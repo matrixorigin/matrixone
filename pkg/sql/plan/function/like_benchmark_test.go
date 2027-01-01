@@ -53,7 +53,7 @@ func benchmarkLikePatterns(b *testing.B, cancelable bool) {
 				mode = "constant"
 			}
 			b.Run(tc.name+"/"+mode, func(b *testing.B) {
-				proc := newLikeTestProcess(b)
+				proc := newCollationTestProcess(b)
 				if cancelable {
 					ctx, cancel := context.WithCancel(proc.Ctx)
 					defer cancel()

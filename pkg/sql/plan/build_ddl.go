@@ -390,7 +390,7 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 		// Reuse the logical ENUM type across a transparent projection, such as
 		// an ENUM combined with NULL by a set operation.
 		if domain := bindCtx.mysqlSpecialOrderTypeForProject(int32(i)); isEnumPlanType(domain) &&
-			builder.canProjectEnumOrdinal(expr, domain) {
+			builder.canProjectMemberStorage(expr, domain) {
 			typ = domain
 		}
 		if types.T(typ.Id) == types.T_any {
