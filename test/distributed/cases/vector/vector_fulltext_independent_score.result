@@ -1,0 +1,736 @@
+drop database if exists meow_36319_vector_score;
+create database meow_36319_vector_score;
+use meow_36319_vector_score;
+set experimental_fulltext_index = 1;
+set experimental_fulltext2_index = 1;
+set experimental_hnsw_index = 1;
+create table t_ft(id bigint primary key, body text, v vecf32(2) not null);
+create table t_ft2(id bigint primary key, body text, v vecf32(2) not null);
+insert into t_ft values
+(1,'needle special','[1,0]'),(2,'needle special story','[2,0]'),
+(3,'plain story','[3,0]'),(4,'special story','[4,0]');
+insert into t_ft2 select * from t_ft;
+create fulltext index fi on t_ft(body);
+create fulltext2 index fi on t_ft2(body) with parser ngram;
+select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.015609688  𝄀
+2  ¦  0.015609688
+create index vi using hnsw on t_ft(v);
+explain select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft.id = mo_fulltext_alias_1.doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                    Filter Cond: (t_ft.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.doc_id = mo_fulltext_alias_0.doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.015609688  𝄀
+2  ¦  0.015609688
+select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2
+by rank with option 'mode=force';
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.015609688  𝄀
+2  ¦  0.015609688
+explain select id from t_ft where match(body) against('needle')
+order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", true)
+-- @regex("Join Type: SEMI", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                    Filter Cond: (t_ft.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_ft.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on vi [l2_distance]  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: vi, Metric: l2_distance, Candidate Limit: 2  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: mo_fulltext_alias_0.score DESC  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER  𝄀
+                                Join Cond: (t_ft.id = mo_fulltext_alias_0.doc_id)  𝄀
+                                Runtime Filter Build: #[-1,0]  𝄀
+                                ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                                      Runtime Filter Probe: t_ft.id  𝄀
+                                ->  Fulltext Index Scan on fi  𝄀
+                                      Fulltext Index: fi
+select id from t_ft where match(body) against('needle')
+order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2
+explain select id, match(body) against('needle') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft.id = #[1,0])  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (t_ft.id = mo_fulltext_alias_0.doc_id)  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                          Filter Cond: (t_ft.v IS NOT NULL)  𝄀
+                          Runtime Filter Probe: t_ft.id  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_ft.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on vi [l2_distance]  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: vi, Metric: l2_distance, Candidate Limit: 2  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: mo_fulltext_alias_0.score DESC  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER  𝄀
+                                Join Cond: (t_ft.id = mo_fulltext_alias_0.doc_id)  𝄀
+                                Runtime Filter Build: #[-1,0]  𝄀
+                                ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                                      Runtime Filter Probe: t_ft.id  𝄀
+                                ->  Fulltext Index Scan on fi  𝄀
+                                      Fulltext Index: fi
+select id, match(body) against('needle') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.09061906  𝄀
+2  ¦  0.09061906
+explain select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') and match(body) against('special')
+order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft.id = #[1,0])  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (t_ft.id = mo_fulltext_alias_1.doc_id)  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                          Filter Cond: (t_ft.v IS NOT NULL)  𝄀
+                          Runtime Filter Probe: t_ft.id  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER  𝄀
+                          Join Cond: (mo_fulltext_alias_1.doc_id = mo_fulltext_alias_0.doc_id)  𝄀
+                          ->  Fulltext Index Scan on fi  𝄀
+                                Fulltext Index: fi  𝄀
+                          ->  Fulltext Index Scan on fi  𝄀
+                                Fulltext Index: fi  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_ft.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on vi [l2_distance]  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: vi, Metric: l2_distance, Candidate Limit: 2  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: mo_fulltext_alias_0.score DESC, mo_fulltext_alias_1.score DESC  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER  𝄀
+                                Join Cond: (t_ft.id = mo_fulltext_alias_1.doc_id)  𝄀
+                                Runtime Filter Build: #[-1,0]  𝄀
+                                ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                                      Runtime Filter Probe: t_ft.id  𝄀
+                                ->  Join  𝄀
+                                      Join Type: INNER  𝄀
+                                      Join Cond: (mo_fulltext_alias_1.doc_id = mo_fulltext_alias_0.doc_id)  𝄀
+                                      ->  Fulltext Index Scan on fi  𝄀
+                                            Fulltext Index: fi  𝄀
+                                      ->  Fulltext Index Scan on fi  𝄀
+                                            Fulltext Index: fi
+select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') and match(body) against('special')
+order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.015609688  𝄀
+2  ¦  0.015609688
+explain select id, match(body) against('needle') as covered_score,
+match(body) against('special') as independent_score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft.id = mo_fulltext_alias_1.doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                    Filter Cond: (t_ft.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.doc_id = mo_fulltext_alias_0.doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, match(body) against('needle') as covered_score,
+match(body) against('special') as independent_score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  covered_score[7,5,0]  ¦  independent_score[7,5,0]  𝄀
+1  ¦  0.09061906  ¦  0.015609688  𝄀
+2  ¦  0.09061906  ¦  0.015609688
+explain select id from t_ft order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", false)
+-- @regex("Vector Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                    Filter Cond: (t_ft.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft.id  𝄀
+              ->  Vector Index Scan on vi [l2_distance]  𝄀
+                    Vector Index: vi, Metric: l2_distance, Candidate Limit: 2
+select id from t_ft order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2
+explain select id, round(match(body) against('special'), 9) as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft.id = mo_fulltext_alias_1.doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                    Filter Cond: (t_ft.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.doc_id = mo_fulltext_alias_0.doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, round(match(body) against('special'), 9) as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[8,53,31]  𝄀
+1  ¦  0.015609688  𝄀
+2  ¦  0.015609688
+explain select id, match(body) against('special') as score from t_ft
+where match(body) against('needle' in boolean mode) order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft.id = mo_fulltext_alias_1.doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                    Filter Cond: (t_ft.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.doc_id = mo_fulltext_alias_0.doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, match(body) against('special') as score from t_ft
+where match(body) against('needle' in boolean mode) order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.015609688  𝄀
+2  ¦  0.015609688
+explain select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 1 offset 1;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 1, Offset: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft.id = mo_fulltext_alias_1.doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                    Filter Cond: (t_ft.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.doc_id = mo_fulltext_alias_0.doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 1 offset 1;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+2  ¦  0.015609688
+drop index vi on t_ft;
+select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.015609688  𝄀
+2  ¦  0.015609688
+insert into t_ft values (5,'needle only','[0,0]');
+select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.049216866  𝄀
+2  ¦  0.049216866
+create index vi using hnsw on t_ft(v);
+explain select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft.id = mo_fulltext_alias_1.doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft  𝄀
+                    Filter Cond: (t_ft.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.doc_id = mo_fulltext_alias_0.doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.049216866  𝄀
+2  ¦  0.049216866
+select id, match(body) against('special') as score from t_ft
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3
+by rank with option 'mode=force';
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.049216866  𝄀
+2  ¦  0.049216866
+drop index vi on t_ft;
+select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.016431252  𝄀
+2  ¦  0.013573641
+create index vi using hnsw on t_ft2(v);
+explain select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft2.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2.id = mo_fulltext_alias_1.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                    Filter Cond: (t_ft2.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.016431252  𝄀
+2  ¦  0.013573641
+select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2
+by rank with option 'mode=force';
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.016431252  𝄀
+2  ¦  0.013573641
+explain select id from t_ft2 where match(body) against('needle')
+order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", true)
+-- @regex("Join Type: SEMI", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                    Filter Cond: (t_ft2.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_ft2.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on vi [l2_distance]  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: vi, Metric: l2_distance, Candidate Limit: 2  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER  𝄀
+                                Join Cond: (t_ft2.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                                Runtime Filter Build: #[-1,0]  𝄀
+                                ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                                      Runtime Filter Probe: t_ft2.id  𝄀
+                                ->  Fulltext Index Scan on fi  𝄀
+                                      Fulltext Index: fi
+select id from t_ft2 where match(body) against('needle')
+order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2
+explain select id, match(body) against('needle') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2.id = #[1,0])  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (t_ft2.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                          Filter Cond: (t_ft2.v IS NOT NULL)  𝄀
+                          Runtime Filter Probe: t_ft2.id  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_ft2.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on vi [l2_distance]  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: vi, Metric: l2_distance, Candidate Limit: 2  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER  𝄀
+                                Join Cond: (t_ft2.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                                Runtime Filter Build: #[-1,0]  𝄀
+                                ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                                      Runtime Filter Probe: t_ft2.id  𝄀
+                                ->  Fulltext Index Scan on fi  𝄀
+                                      Fulltext Index: fi
+select id, match(body) against('needle') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.09538849  𝄀
+2  ¦  0.07879918
+explain select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') and match(body) against('special')
+order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2.id = #[1,0])  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (t_ft2.id = mo_fulltext_alias_1.__mo_ft_doc_id)  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                          Filter Cond: (t_ft2.v IS NOT NULL)  𝄀
+                          Runtime Filter Probe: t_ft2.id  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER  𝄀
+                          Join Cond: (mo_fulltext_alias_1.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                          ->  Fulltext Index Scan on fi  𝄀
+                                Fulltext Index: fi  𝄀
+                          ->  Fulltext Index Scan on fi  𝄀
+                                Fulltext Index: fi  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_ft2.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on vi [l2_distance]  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: vi, Metric: l2_distance, Candidate Limit: 2  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC, mo_fulltext_alias_1.__mo_ft_score DESC  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER  𝄀
+                                Join Cond: (t_ft2.id = mo_fulltext_alias_1.__mo_ft_doc_id)  𝄀
+                                Runtime Filter Build: #[-1,0]  𝄀
+                                ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                                      Runtime Filter Probe: t_ft2.id  𝄀
+                                ->  Join  𝄀
+                                      Join Type: INNER  𝄀
+                                      Join Cond: (mo_fulltext_alias_1.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                                      ->  Fulltext Index Scan on fi  𝄀
+                                            Fulltext Index: fi  𝄀
+                                      ->  Fulltext Index Scan on fi  𝄀
+                                            Fulltext Index: fi
+select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') and match(body) against('special')
+order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.016431252  𝄀
+2  ¦  0.013573641
+explain select id, match(body) against('needle') as covered_score,
+match(body) against('special') as independent_score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft2.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2.id = mo_fulltext_alias_1.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                    Filter Cond: (t_ft2.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, match(body) against('needle') as covered_score,
+match(body) against('special') as independent_score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  covered_score[7,5,0]  ¦  independent_score[7,5,0]  𝄀
+1  ¦  0.09538849  ¦  0.016431252  𝄀
+2  ¦  0.07879918  ¦  0.013573641
+explain select id from t_ft2 order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", false)
+-- @regex("Vector Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                    Filter Cond: (t_ft2.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2.id  𝄀
+              ->  Vector Index Scan on vi [l2_distance]  𝄀
+                    Vector Index: vi, Metric: l2_distance, Candidate Limit: 2
+select id from t_ft2 order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2
+explain select id, round(match(body) against('special'), 9) as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft2.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2.id = mo_fulltext_alias_1.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                    Filter Cond: (t_ft2.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, round(match(body) against('special'), 9) as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[8,53,31]  𝄀
+1  ¦  0.016431252  𝄀
+2  ¦  0.013573641
+explain select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle' in boolean mode) order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft2.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2.id = mo_fulltext_alias_1.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                    Filter Cond: (t_ft2.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle' in boolean mode) order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.016431252  𝄀
+2  ¦  0.013573641
+explain select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 1 offset 1;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft2.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 1, Offset: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2.id = mo_fulltext_alias_1.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                    Filter Cond: (t_ft2.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 1 offset 1;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+2  ¦  0.013573641
+drop index vi on t_ft2;
+select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 2;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.016431252  𝄀
+2  ¦  0.013573641
+insert into t_ft2 values (5,'needle only','[0,0]');
+select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.016431252  𝄀
+2  ¦  0.013573641
+create index vi using hnsw on t_ft2(v);
+explain select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3;
+-- @regex("Fulltext Index Scan on", true)
+-- @regex("Vector Index Scan on", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(t_ft2.v, 0x0000000000000000) INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2.id = mo_fulltext_alias_1.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on meow_36319_vector_score.t_ft2  𝄀
+                    Filter Cond: (t_ft2.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2.id  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (mo_fulltext_alias_1.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi  𝄀
+                    ->  Fulltext Index Scan on fi  𝄀
+                          Fulltext Index: fi
+select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3;
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.016431252  𝄀
+2  ¦  0.013573641
+select id, match(body) against('special') as score from t_ft2
+where match(body) against('needle') order by l2_distance(v,'[0,0]') limit 3
+by rank with option 'mode=force';
+➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
+1  ¦  0.016431252  𝄀
+2  ¦  0.013573641
+drop index vi on t_ft2;
+drop database meow_36319_vector_score;
+set experimental_fulltext_index = 0;
+set experimental_fulltext2_index = 0;
+set experimental_hnsw_index = 0;
