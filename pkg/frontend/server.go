@@ -668,6 +668,14 @@ func InitServerLevelVars(service string) {
 	getServerLevelVars(service)
 }
 
+// ReleaseServerLevelVars drops the routine manager and parameter unit of a
+// fully drained CN. Stopping the listener alone is too early for internal SQL.
+func ReleaseServerLevelVars(service string) {
+	if service != "" {
+		serverVarsMap.Delete(service)
+	}
+}
+
 func getOptimizerStatsVars(service string) *ServerLevelVariables {
 	vars := getServerLevelVars(service)
 	if vars == nil {

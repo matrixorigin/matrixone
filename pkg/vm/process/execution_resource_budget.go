@@ -66,6 +66,8 @@ const (
 // spilling.
 const executionResourceBudgetCapRefreshTTL = 100 * time.Millisecond
 
+const processLocalCN = "__process_local_cn__"
+
 var (
 	executionResourceGenerationSequence atomic.Uint64
 	executionResourceCNBudgets          sync.Map // service ID -> *ExecutionResourceBudget
@@ -666,6 +668,17 @@ func (b *ExecutionResourceBudget) Closed() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.closed
+}
+
+// ReleaseCNExecutionResourceBudget retires a drained CN's shared ledger and
+// allocation registry. The unnamed process-wide budget has no CN owner.
+func ReleaseCNExecutionResourceBudget(service string) {
+	if service == "" || service == processLocalCN {
+		return
+	}
+	if value, ok := executionResourceCNBudgets.LoadAndDelete(service); ok {
+		value.(*ExecutionResourceBudget).Close()
+	}
 }
 
 // Close prevents future generations and reservations.  It does not refund
@@ -2344,7 +2357,7 @@ func (proc *Process) getExecutionResourceBudget(sampleSpill func() uint64) (*Exe
 	var aggregate *ExecutionResourceBudget
 	service := proc.GetService()
 	if service == "" {
-		service = "__process_local_cn__"
+		service = processLocalCN
 	}
 	value, loaded := executionResourceCNBudgets.Load(service)
 	if !loaded {
