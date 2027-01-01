@@ -85,6 +85,16 @@ func ResolveForSuperTenantCandidates(
 
 type cnServiceGetter func(clusterservice.Selector, func(metadata.CNService) bool)
 
+// withoutComputeGroup hides the CNs that have a compute group. The label rules
+// never choose them; a client reaches them only by the name of the group.
+func withoutComputeGroup(get cnServiceGetter) cnServiceGetter {
+	return func(selector clusterservice.Selector, apply func(metadata.CNService) bool) {
+		get(selector, func(s metadata.CNService) bool {
+			return !clusterservice.ComputeGroupOf(s).IsEmpty() || apply(s)
+		})
+	}
+}
+
 func routeForSuperTenant(
 	ctx context.Context,
 	getCNService cnServiceGetter,
@@ -96,6 +106,8 @@ func routeForSuperTenant(
 	if err := ctx.Err(); err != nil {
 		return PoolResolutionNoMatch, err
 	}
+
+	getCNService = withoutComputeGroup(getCNService)
 
 	// found is true indicates that we have find some available CN services.
 	var found bool
@@ -252,6 +264,8 @@ func routeForCommonTenant(
 	if err := ctx.Err(); err != nil {
 		return PoolResolutionNoMatch, err
 	}
+
+	getCNService = withoutComputeGroup(getCNService)
 
 	// found is true indicates that there are CN services for the selector.
 	var found bool

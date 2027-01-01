@@ -1250,6 +1250,9 @@ func (r *taskRunner) startTasks(ctx context.Context) []task.DaemonTask {
 						//account list
 						labels.Add(cn, labelList.GetLabels())
 					}
+					if cnInfo.ComputeGroup != "" {
+						labels.Add(cn, []string{cnInfo.ComputeGroupAccount})
+					}
 				}
 			}
 		}

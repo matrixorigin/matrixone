@@ -101,6 +101,7 @@ const (
 	QueryPoolResolutionSharedUnlabeled  QueryPoolResolution = "shared-unlabeled"
 	QueryPoolResolutionPrivilegedAny    QueryPoolResolution = "privileged-any"
 	QueryPoolResolutionNoMatch          QueryPoolResolution = "no-match"
+	QueryPoolResolutionComputeGroup     QueryPoolResolution = "compute-group"
 )
 
 type ResolvedQueryPool struct {

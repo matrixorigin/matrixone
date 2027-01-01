@@ -21,10 +21,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/route"
 )
 
 // loadBalancer is owned by the periodic rebalancer. History is replaced on
@@ -163,14 +161,7 @@ func (r *rebalancer) balancePools(ctx context.Context, pass *rebalancePass) {
 		if !ok {
 			var ids []string
 			visit := func(cn *metadata.CNService) { ids = append(ids, cn.ServiceID) }
-			selector := pass.matcher.Bind(s.label.genSelector(clusterservice.EQ_Globbing))
-			var err error
-			if s.label.isSuperTenant() {
-				err = route.RouteForSuperTenantCandidates(ctx, pass.candidates, selector, s.username, nil, visit)
-			} else {
-				err = route.RouteForCommonTenantCandidates(ctx, pass.candidates, selector, nil, visit)
-			}
-			if err != nil {
+			if err := s.label.visitCNs(ctx, r.mc, pass.candidates, &pass.matcher, s.username, visit); err != nil {
 				return
 			}
 			if len(ids) > 1 {

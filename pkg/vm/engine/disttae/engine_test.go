@@ -701,3 +701,46 @@ func TestIsDeleteDatabaseRelationDeletedInTxnUsesSystemAccount(t *testing.T) {
 	txn.tableOps.addDeleteTable(genTableKey(catalog.System_Account, tableName, catalog.MO_CATALOG_ID, catalog.MO_CATALOG), 0, catalog.MO_TABLES_ID)
 	require.True(t, isDeleteDatabaseRelationDeletedInTxn(db, uint32(99), tableName))
 }
+
+func TestQueryCandidatePoolComputeGroup(t *testing.T) {
+	cn := func(id, account, group string, state metadata.WorkState) logpb.CNStore {
+		s := newEngineNodesCNStore(id, id, nil, state, version.CommitID)
+		s.ComputeGroup, s.ComputeGroupAccount = group, account
+		return s
+	}
+	e := newEngineWithClusterDetails(t, logpb.ClusterDetails{CNStores: []logpb.CNStore{
+		cn("plain", "", "", metadata.WorkState_Working),
+		cn("a1", "acc1", "g", metadata.WorkState_Working),
+		cn("a2", "acc1", "g", metadata.WorkState_Working),
+		cn("b1", "acc2", "g", metadata.WorkState_Working),
+		cn("s1", "", "g", metadata.WorkState_Working),
+	}})
+	rt := moruntime.ServiceRuntime(e.service)
+	candidates, err := e.DiscoverQueryCandidates(t.Context())
+	require.NoError(t, err)
+	require.Len(t, candidates, 5)
+
+	for _, tc := range []struct {
+		group clusterservice.ComputeGroup
+		want  []string
+	}{
+		{clusterservice.ComputeGroup{}, []string{"plain"}},
+		{clusterservice.ComputeGroup{Account: "acc1", Name: "g"}, []string{"a1", "a2"}},
+		{clusterservice.ComputeGroup{Name: "g"}, []string{"s1"}},
+	} {
+		rt.SetGlobalVariables(moruntime.ComputeGroup, tc.group)
+		for _, labels := range []map[string]string{nil, {"account": "acc1"}, {"account": "acc1", "k": "v"}} {
+			pool, err := e.ResolveQueryCandidatePool(t.Context(), candidates,
+				engine.QueryCandidatePoolRequest{Tenant: "acc1", CNLabel: labels})
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.want, nodeAddresses(pool.Nodes), "%v %v", tc.group, labels)
+			if !tc.group.IsEmpty() {
+				require.Equal(t, engine.QueryPoolResolutionComputeGroup, pool.Resolution)
+				require.Equal(t, "compute-group:"+tc.group.String(), pool.Identity)
+				require.False(t, pool.Fallback)
+			}
+		}
+	}
+	rt.SetGlobalVariables(moruntime.ComputeGroup, clusterservice.ComputeGroup{})
+	require.Len(t, candidates, 5, "the inventory must not change")
+}
