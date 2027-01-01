@@ -8491,7 +8491,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			} else if un, ok := sc.Exprs[i].Expr.(*tree.UnresolvedName); ok {
 				heading = un.CStrParts[0]
 			} else {
-				heading = tree.NewCStr(tree.String(sc.Exprs[i].Expr, dialect.MYSQL), 1)
+				heading = tree.NewCStr(tree.StringWithOpts(sc.Exprs[i].Expr, dialect.MYSQL, tree.WithResultHeading()), 1)
 			}
 			if heading == nil || heading.Empty() {
 				return nil, nil, nil, nil, false
@@ -13179,7 +13179,7 @@ func (builder *QueryBuilder) bindSelectClause(
 			}
 			selectList[i].Expr = qualified
 
-			builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = tree.String(selectList[i].Expr, dialect.MYSQL)
+			builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = tree.StringWithOpts(selectList[i].Expr, dialect.MYSQL, tree.WithResultHeading())
 
 			if selectList[i].As != nil && !selectList[i].As.Empty() {
 				ctx.aliasMap[selectList[i].As.Compare()] = &aliasItem{
@@ -16916,47 +16916,17 @@ func legalUTF8GeneratedHeading(s string) string {
 	return strings.ToValidUTF8(s, "�")
 }
 
-// DATE_FORMAT and TIME_FORMAT patterns are case-sensitive SQL string literals.
-// Preserve their spelling in the default result heading; otherwise a pattern
-// such as %M would be displayed as the semantically different %m after CTAS
-// identifier normalization. The first formatter pass is the cheap common path
-// and detects the relevant function while rendering. Only expressions that
-// actually contain one are rendered again with literal positions enabled.
 func formatSelectExpressionHeading(expr tree.Expr) (string, headingProvenance) {
-	for {
-		paren, ok := expr.(*tree.ParenExpr)
-		if !ok {
-			break
-		}
-		expr = paren.Expr
-	}
-
-	detectCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithDateTimeFormatDetection())
-	expr.Format(detectCtx)
-	heading := detectCtx.String()
-	if !detectCtx.HasDateTimeFormatFunction() {
-		return heading, headingProvenance{}
-	}
-
-	var positions []tree.StringLiteralPosition
-	formattedCtx := tree.NewFmtCtx(
-		dialect.MYSQL,
-		tree.WithSingleQuoteString(),
-		tree.WithStringLiteralPositions(&positions),
-	)
-	expr.Format(formattedCtx)
+	expr = unwrapParenExpr(expr)
+	heading, positions := tree.FormatExprHeading(expr)
 	if len(positions) == 0 {
-		// A dynamic format expression has no SQL string literal to preserve.
-		// Returning the first-pass heading keeps the established identifier
-		// normalization for the complete rendered heading.
 		return heading, headingProvenance{}
 	}
-	formatted := formattedCtx.String()
-	provenance := headingProvenanceFromLiteralPositions(formatted, positions)
+	provenance := headingProvenanceFromLiteralPositions(heading, positions)
 	if len(provenance.parts) == 0 {
-		return heading, headingProvenance{}
+		return tree.StringWithOpts(expr, dialect.MYSQL, tree.WithResultHeading()), headingProvenance{}
 	}
-	return formatted, provenance
+	return heading, provenance
 }
 
 func headingProvenanceFromLiteralPositions(

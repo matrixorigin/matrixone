@@ -262,6 +262,7 @@ select (_binary X'31' | NULL) + 0;
 SELECT CAST(X'' AS SIGNED);
 SELECT CAST(X'11111111111111111111111111' AS SIGNED);
 select CAST(0x8fffffffffffffff as signed);
+select CAST(-0x8000000000000000 as signed);
 select CAST(0xffffffffffffffff as unsigned);
 select CAST(0xfffffffffffffffe as signed);
 select cast('-10a' as signed integer);

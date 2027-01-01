@@ -4243,6 +4243,14 @@ explain_option_key:
 explain_format_value:
     JSON
 |   TEXT
+|   ID
+    {
+        if !strings.EqualFold($1, "tree") {
+            yylex.Error("expected JSON, TEXT or TREE")
+            goto ret1
+        }
+        $$ = $1
+    }
 
 prepare_sym:
     PREPARE

@@ -2100,23 +2100,25 @@ func viewOutputHeading(expr Expr) (string, bool) {
 	if heading, ok := NameConstHeading(expr); ok {
 		return heading, true
 	}
-	detectCtx := NewFmtCtx(dialect.MYSQL, WithDateTimeFormatDetection())
-	expr.Format(detectCtx)
-	heading := detectCtx.String()
-	if !detectCtx.HasDateTimeFormatFunction() {
-		return heading, heading != ""
+	heading, _ := FormatExprHeading(expr)
+	return heading, heading != ""
+}
+
+// FormatExprHeading renders the same implicit name for query plans and
+// view aliases. Only DATE_FORMAT and TIME_FORMAT need a second pass to
+// preserve case-sensitive patterns during identifier normalization.
+func FormatExprHeading(expr Expr) (string, []StringLiteralPosition) {
+	ctx := NewFmtCtx(dialect.MYSQL, WithResultHeading(), WithDateTimeFormatDetection())
+	expr.Format(ctx)
+	if !ctx.HasDateTimeFormatFunction() {
+		return ctx.String(), nil
 	}
 
 	var positions []StringLiteralPosition
-	formattedCtx := NewFmtCtx(
-		dialect.MYSQL,
-		WithSingleQuoteString(),
-		WithStringLiteralPositions(&positions),
-	)
-	expr.Format(formattedCtx)
+	quoted := NewFmtCtx(dialect.MYSQL, WithResultHeading(), WithSingleQuoteString(), WithStringLiteralPositions(&positions))
+	expr.Format(quoted)
 	if len(positions) == 0 {
-		return heading, heading != ""
+		return ctx.String(), nil
 	}
-	formatted := formattedCtx.String()
-	return formatted, formatted != ""
+	return quoted.String(), positions
 }
