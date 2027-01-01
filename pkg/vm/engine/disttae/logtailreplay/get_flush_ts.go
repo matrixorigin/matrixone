@@ -14,20 +14,20 @@
 
 package logtailreplay
 
-import (
-	"slices"
-
-	"github.com/matrixorigin/matrixone/pkg/container/types"
-)
+import "github.com/matrixorigin/matrixone/pkg/container/types"
 
 func (p *PartitionState) GetFlushTS() types.TS {
 	if p.rows.Len() == 0 {
 		return types.MaxTs()
 	}
 
-	rows := p.rows.Items()
-	slices.SortFunc(rows, func(a, b *RowEntry) int {
-		return a.Time.Compare(&b.Time)
+	// Rows are ordered by block and row ID, so any row can hold the oldest version.
+	oldest := types.MaxTs()
+	p.rows.Scan(func(row *RowEntry) bool {
+		if row.Time.LT(&oldest) {
+			oldest = row.Time
+		}
+		return true
 	})
-	return rows[0].Time.Prev()
+	return oldest.Prev()
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 )
 
 func BenchmarkPartitonConsumeCheckpoint(b *testing.B) {
@@ -64,6 +65,39 @@ func BenchmarkConcurrentPartitionConsumeCheckpoint(b *testing.B) {
 		}
 	})
 
+}
+
+func TestPartitionIndexSnapshots(t *testing.T) {
+	p := NewPartition("", nil, 0, 1, 42, nil)
+	empty := p.Snapshot()
+	row := &RowEntry{Time: types.BuildTS(2, 0)}
+	it := empty.rows.Iter()
+	defer it.Release()
+	require.False(t, it.Seek(row))
+	require.False(t, it.First())
+	require.False(t, it.Last())
+	require.False(t, it.Prev())
+	require.False(t, it.Next())
+
+	draft, publish := p.MutateState()
+	draft.rows.Delete(row)
+	require.Nil(t, draft.rows.tree)
+	draft.rows.Set(row)
+	publish()
+	full := p.Snapshot()
+	require.Nil(t, empty.rows.tree)
+
+	draft, publish = p.MutateState()
+	draft.rows.Delete(row)
+	publish()
+	cleared := p.Snapshot()
+	require.Nil(t, cleared.rows.tree)
+	draft, _ = p.MutateState()
+	require.Nil(t, draft.rows.tree)
+	draft.rows.Set(row)
+	require.Zero(t, cleared.ApproxInMemRows())
+	require.Equal(t, 1, full.ApproxInMemRows())
+	require.Same(t, cleared, p.Snapshot(), "discarding a draft must leave the published state unchanged")
 }
 
 func TestPartitionContentPublication(t *testing.T) {
@@ -160,4 +194,77 @@ func TestPartitionTruncateWithPendingCheckpoint(t *testing.T) {
 			require.False(t, ok, "GC must resume after checkpoint replay")
 		})
 	}
+}
+
+func TestTruncateLogRows(t *testing.T) {
+	ctx := t.Context()
+	collector := NewTruncateCollector()
+	ids := [2]uint64{1, 42}
+	p := NewPartition("", nil, 0, ids[0], ids[1], nil)
+	p.TableInfo.Name = "table,新\n"
+	start := types.BuildTS(5, 2)
+	p.Snapshot().UpdateDuration(start, types.MaxTs())
+	require.NoError(t, p.Truncate(ctx, ids, start.Next(), collector))
+	s, publish := p.MutateState()
+	s.AppendCheckpoint("pending", p)
+	publish()
+	require.NoError(t, p.Truncate(ctx, ids, start.Next(), collector))
+
+	// Only the first call published a new state. Its ID is available even
+	// before the first logtail has filled in the table metadata.
+	infos := collector.GetAll()
+	require.Len(t, infos, 1)
+	row := infos[0]
+	require.NotEqual(t, row.PrevState, row.NewState)
+	enc := zapcore.NewMapObjectEncoder()
+	require.NoError(t, enc.AddArray("row", &row))
+	require.Equal(t, []any{
+		ids[1], p.TableInfo.Name, row.PrevState, row.NewState, int64(row.Duration), start.ToString(),
+	}, enc.Fields["row"])
+}
+
+func TestPartitionTruncatePreservesPublishedSnapshots(t *testing.T) {
+	p := NewPartition("", nil, 0, 1, 42, nil)
+	ids := [2]uint64{1, 42}
+	created, dropped := types.BuildTS(1, 0), types.BuildTS(3, 0)
+	s, publish := p.MutateState()
+	s.UpdateDuration(created, types.MaxTs())
+	addObject(s, created, dropped)
+	id := objectio.NewObjectid()
+	tomb := objectio.ObjectEntry{
+		ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, true, false),
+		CreateTime:  created, DeleteTime: dropped,
+	}
+	s.tombstoneObjectsNameIndex.Set(tomb)
+	s.tombstoneObjectDTSIndex.Set(tomb)
+	publish()
+
+	// Readers can retain either snapshot through a later GC and logtail.
+	before := p.Snapshot()
+	require.NoError(t, p.Truncate(t.Context(), ids, created, nil))
+	quiet := p.Snapshot()
+	require.NoError(t, p.Truncate(t.Context(), ids, dropped, nil))
+	after := p.Snapshot()
+	s, publish = p.MutateState()
+	s.rows.Set(&RowEntry{Time: dropped.Next()})
+	publish()
+
+	for i, snapshot := range []*PartitionState{before, quiet, after} {
+		version, _ := snapshot.ContentVersion()
+		require.Equal(t, uint64(i), version)
+		require.Zero(t, snapshot.rows.Len())
+	}
+	for _, snapshot := range []*PartitionState{before, quiet} {
+		require.Equal(t, created, snapshot.GetStart())
+		require.Equal(t, 2, snapshot.dataObjectTSIndex.Len())
+		require.Equal(t, 1, snapshot.dataObjectsNameIndex.Len())
+		require.Equal(t, 1, snapshot.tombstoneObjectsNameIndex.Len())
+		require.Equal(t, 1, snapshot.tombstoneObjectDTSIndex.Len())
+	}
+	require.Equal(t, dropped.Next(), after.GetStart())
+	require.Zero(t, after.dataObjectTSIndex.Len())
+	require.Zero(t, after.dataObjectsNameIndex.Len())
+	require.Zero(t, after.tombstoneObjectsNameIndex.Len())
+	require.Zero(t, after.tombstoneObjectDTSIndex.Len())
+	require.Equal(t, 1, p.Snapshot().rows.Len())
 }

@@ -230,35 +230,30 @@ func (t TNMergeTable) isTableFromPublication(entry *TableEntry) bool {
 	return t.isTableFromPublication(parentEntry)
 }
 
+// Merge reads the latest committed view without waiting for transactions.
+// Traverse one published snapshot in the same order as VisibleCommittedObjectIt.
+func (l *ObjectList) scanMergeObjects(yield func(*ObjectEntry) bool) {
+	l.loadTrees().visible.Reverse(func(entry *ObjectEntry) bool {
+		if !entry.visibleWithoutTxn() || !ObjectValid(entry) {
+			return true
+		}
+		return yield(entry)
+	})
+}
+
 func (t TNMergeTable) IterDataItem() iter.Seq[MergeDataItem] {
 	return func(yield func(MergeDataItem) bool) {
-		it := t.TableEntry.MakeDataVisibleObjectIt(txnbase.MockTxnReaderWithNow())
-		defer it.Release()
-		for it.Next() {
-			item := it.Item()
-			if !ObjectValid(item) {
-				continue
-			}
-			if !yield(item) {
-				break
-			}
-		}
+		t.dataObjects.scanMergeObjects(func(item *ObjectEntry) bool {
+			return yield(item)
+		})
 	}
 }
 
 func (t TNMergeTable) IterTombstoneItem() iter.Seq[MergeTombstoneItem] {
 	return func(yield func(MergeTombstoneItem) bool) {
-		it := t.TableEntry.MakeTombstoneVisibleObjectIt(txnbase.MockTxnReaderWithNow())
-		defer it.Release()
-		for it.Next() {
-			item := it.Item()
-			if !ObjectValid(item) {
-				continue
-			}
-			if !yield(TNTombstoneItem{ObjectEntry: item}) {
-				break
-			}
-		}
+		t.tombstoneObjects.scanMergeObjects(func(item *ObjectEntry) bool {
+			return yield(TNTombstoneItem{ObjectEntry: item})
+		})
 	}
 }
 
@@ -407,16 +402,10 @@ func CalcTombstoneDist(
 		levelRaw[lv].Props = append(levelRaw[lv].Props, proportion)
 	}
 
-	it := table.MakeDataVisibleObjectIt(txnbase.MockTxnReaderWithNow())
-	defer it.Release()
-	for it.Next() {
-		item := it.Item()
-		if !ObjectValid(item) {
-			continue
-		}
-		lv := item.GetLevel()
-		levelRaw[lv].Total++
-	}
+	table.dataObjects.scanMergeObjects(func(item *ObjectEntry) bool {
+		levelRaw[item.GetLevel()].Total++
+		return true
+	})
 
 	for lv := range levelRaw {
 		levelDist[lv].Lv = lv

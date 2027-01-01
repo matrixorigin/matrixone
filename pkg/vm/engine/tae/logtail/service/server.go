@@ -312,12 +312,16 @@ func (s *LogtailServer) onMessage(
 	}
 
 	if req := msg.GetSubscribeTable(); req != nil {
-		logger.Debug("on subscription", zap.Any("request", req))
+		if logger.Enabled(zap.DebugLevel) {
+			logger.Debug("on subscription", zap.Any("request", req))
+		}
 		return s.onSubscription(ctx, stream, req)
 	}
 
 	if req := msg.GetUnsubscribeTable(); req != nil {
-		logger.Debug("on unsubscription", zap.Any("request", req))
+		if logger.Enabled(zap.DebugLevel) {
+			logger.Debug("on unsubscription", zap.Any("request", req))
+		}
 		return s.onUnsubscription(ctx, stream, req)
 	}
 
@@ -610,7 +614,9 @@ func (s *LogtailServer) logtailPullWorker(ctx context.Context) {
 // and will release it after this function returns via the deferred release in the spawned goroutine.
 func (s *LogtailServer) pullLogtailsPhase1(ctx context.Context, sub subscription) {
 	v2.LogTailSubscriptionCounter.Inc()
-	s.logger.Info("handle subscription asynchronously", zap.Any("table", sub.req.Table))
+	if s.logger.Enabled(zap.InfoLevel) {
+		s.logger.Info("handle subscription asynchronously", subscriptionLogField("table", sub.req.Table))
+	}
 
 	start := time.Now()
 	// Get logtail of phase1. The 'from' time is zero and the 'to' time is the

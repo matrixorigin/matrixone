@@ -570,6 +570,10 @@ func (l *ObjectList) MakeVisibleCommittedObjectIt(txn txnif.TxnReader) *VisibleC
 	return it
 }
 
+func (entry *ObjectEntry) visibleWithoutTxn() bool {
+	return !entry.IsCreating() && !entry.HasDCounterpart()
+}
+
 func (it *VisibleCommittedObjectIt) Next() bool {
 	var ok bool
 	for {
@@ -584,7 +588,7 @@ func (it *VisibleCommittedObjectIt) Next() bool {
 		}
 		entry := it.iter.Item()
 		if it.isMockTxn {
-			if !entry.IsCreating() && !entry.HasDCounterpart() {
+			if entry.visibleWithoutTxn() {
 				it.curr = entry
 				return true
 			}

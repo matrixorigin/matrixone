@@ -125,13 +125,11 @@ func (p *rowsIter) Close() error {
 }
 
 type primaryKeyIter struct {
-	ts                types.TS
-	spec              PrimaryKeyMatchSpec
-	iter              btree.IterG[*PrimaryIndexEntry]
-	rows              *btree.BTreeG[*RowEntry]
-	primaryIndex      *btree.BTreeG[*PrimaryIndexEntry]
-	tombstoneRowIdIdx *btree.BTreeG[*PrimaryIndexEntry]
-	curRow            *RowEntry
+	ts     types.TS
+	spec   PrimaryKeyMatchSpec
+	iter   btree.IterG[*PrimaryIndexEntry]
+	rows   rowIndex
+	curRow *RowEntry
 
 	specHint struct {
 		isDelIter bool
@@ -149,12 +147,11 @@ type PrimaryKeyMatchSpec struct {
 
 type primaryKeyReplayIter struct {
 	iter        btree.IterG[*PrimaryIndexEntry]
-	rows        *btree.BTreeG[*RowEntry]
-	key         []byte
+	rows        rowIndex
+	pivot       PrimaryIndexEntry
 	start       types.TS
-	end         types.TS
-	iterDeleted bool
 	curRow      *RowEntry
+	iterDeleted bool
 	firstCalled bool
 }
 
@@ -165,11 +162,7 @@ func (p *primaryKeyReplayIter) Next() bool {
 		var ok bool
 		if !p.firstCalled {
 			p.firstCalled = true
-			ok = p.iter.Seek(&PrimaryIndexEntry{
-				Bytes:      p.key,
-				Time:       p.end,
-				RowEntryID: math.MaxInt64,
-			})
+			ok = p.iter.Seek(&p.pivot)
 		} else {
 			ok = p.iter.Next()
 		}
@@ -178,10 +171,10 @@ func (p *primaryKeyReplayIter) Next() bool {
 		}
 
 		entry := p.iter.Item()
-		if !bytes.Equal(entry.Bytes, p.key) {
+		if !bytes.Equal(entry.Bytes, p.pivot.Bytes) {
 			return false
 		}
-		if entry.Time.GT(&p.end) {
+		if entry.Time.GT(&p.pivot.Time) {
 			continue
 		}
 		if entry.Time.LT(&p.start) {
@@ -568,7 +561,7 @@ func InKind(encodes [][]byte, kind int) PrimaryKeyMatchSpec {
 	spec := PrimaryKeyMatchSpec{
 		Name: "InKind",
 		moveInner: func(p *primaryKeyIter) (ret bool) {
-			// TODO: optimize the case where len(encodes) >> p.primaryIndex.Len(), refer to the UT TestPrefixIn
+			// TODO: consider scanning when the input has many more keys than the index (TestPrefixIn).
 			for {
 				switch currentPhase {
 				case seek:
@@ -735,9 +728,8 @@ func (p *PartitionState) NewExactPrimaryKeyReplayIter(
 	return &primaryKeyReplayIter{
 		iter:        p.rowPrimaryKeyIndex.Iter(),
 		rows:        p.rows,
-		key:         key,
+		pivot:       PrimaryIndexEntry{Bytes: key, Time: end, RowEntryID: math.MaxInt64},
 		start:       start,
-		end:         end,
 		iterDeleted: iterDeleted,
 	}
 }
@@ -798,13 +790,11 @@ func (p *PartitionState) NewPrimaryKeyIter(
 	op int,
 	keys [][]byte,
 ) *primaryKeyIter {
-	index := p.rowPrimaryKeyIndex
 	return &primaryKeyIter{
-		ts:           ts,
-		spec:         buildSpec(op, keys),
-		iter:         index.Iter(),
-		primaryIndex: index,
-		rows:         p.rows,
+		ts:   ts,
+		spec: buildSpec(op, keys),
+		iter: p.rowPrimaryKeyIndex.Iter(),
+		rows: p.rows,
 	}
 }
 
@@ -959,15 +949,12 @@ func (p *PartitionState) NewPrimaryKeyDelIter(
 	op int,
 	keys [][]byte,
 ) *primaryKeyDelIter {
-	index := p.rowPrimaryKeyIndex
 	delIter := &primaryKeyDelIter{
 		primaryKeyIter: primaryKeyIter{
-			ts:                *ts,
-			spec:              buildSpec(op, keys),
-			primaryIndex:      index,
-			iter:              index.Iter(),
-			rows:              p.rows,
-			tombstoneRowIdIdx: p.inMemTombstoneRowIdIndex,
+			ts:   *ts,
+			spec: buildSpec(op, keys),
+			iter: p.rowPrimaryKeyIndex.Iter(),
+			rows: p.rows,
 		},
 		bid: *bid,
 	}

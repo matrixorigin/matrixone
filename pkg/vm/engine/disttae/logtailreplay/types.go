@@ -17,17 +17,11 @@ package logtailreplay
 import (
 	"bytes"
 	"fmt"
-	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 )
-
-// sharedStates is shared among all PartitionStates
-type sharedStates struct {
-	sync.Mutex
-}
 
 // RowEntry represents a version of a row
 type RowEntry struct {

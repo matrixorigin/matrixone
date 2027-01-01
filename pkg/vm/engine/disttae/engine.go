@@ -289,17 +289,27 @@ func (e *Engine) SetWorkspaceThreshold(commitThreshold, writeThreshold uint64) (
 	return
 }
 
+type gcPartition struct {
+	ids  [2]uint64
+	part *logtailreplay.Partition
+}
+
+// Take a flat snapshot. GC visits each partition once and must drop the
+// engine lock before taking individual partition locks.
+func (e *Engine) partitionsForGC() []gcPartition {
+	e.RLock()
+	defer e.RUnlock()
+	parts := make([]gcPartition, 0, len(e.partitions))
+	for ids, part := range e.partitions {
+		parts = append(parts, gcPartition{ids: ids, part: part})
+	}
+	return parts
+}
+
 // for UT
 func (e *Engine) ForceGC(ctx context.Context, ts types.TS) {
-	parts := make(map[[2]uint64]*logtailreplay.Partition)
-	e.Lock()
-	for ids, part := range e.partitions {
-		parts[ids] = part
-	}
-	e.Unlock()
-	collector := logtailreplay.NewTruncateCollector()
-	for ids, part := range parts {
-		part.Truncate(ctx, ids, ts, collector)
+	for _, item := range e.partitionsForGC() {
+		item.part.Truncate(ctx, item.ids, ts, nil)
 	}
 	e.catalog.Load().GC(ts.ToTimestamp())
 }

@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 )
 
 type dummyExecutor struct{}
@@ -820,6 +821,41 @@ func TestTaskObserverAdmissionAndCompletionExactlyOnce(t *testing.T) {
 	require.Equal(t, int64(1), calls.Load())
 }
 
+func TestGatherStatsLog(t *testing.T) {
+	stats := gatherStats{
+		table: "42-orders", age: time.Minute, tombstones: 3,
+		levels: [MAX_LV_COUNT]int{1, 0, 7},
+	}
+	encode := func() map[string]any {
+		enc := zapcore.NewMapObjectEncoder()
+		require.NoError(t, stats.MarshalLogObject(enc))
+		require.Equal(t, stats.table, enc.Fields["table"])
+		require.Equal(t, 3, enc.Fields["tombstone"])
+		require.Equal(t, 7, enc.Fields["lv2"])
+		return enc.Fields
+	}
+	// A disabled check and a check that found no work are distinct.
+	disabled := encode()
+	require.NotContains(t, disabled, "l0-tasks")
+	require.NotContains(t, disabled, "l0-ns")
+	stats.checkL0, stats.tolerance = true, 5
+	stats.l0Elapsed = 123 * time.Nanosecond
+	idle := encode()
+	require.Equal(t, time.Minute, idle["lastMerge"])
+	require.Equal(t, 1, idle["lv0"])
+	require.Equal(t, 5, idle["tolerance"])
+	require.Equal(t, 0, idle["l0-tasks"])
+	require.Equal(t, int64(123), idle["l0-ns"])
+
+	stats.levels[0], stats.tasks = 8, 1
+	work := encode()
+	require.Equal(t, time.Minute, work["ago"])
+	require.Equal(t, 8, work["l0count"])
+	require.Equal(t, 5, work["tolerance"])
+	require.Equal(t, 1, work["tasks"])
+	require.Equal(t, int64(123), work["l0-ns"])
+}
+
 func TestLaunchPad(t *testing.T) {
 	pad := newLaunchPad(NewStdClock())
 	cata := catalog.MockCatalog(nil)
@@ -907,6 +943,16 @@ func TestLaunchPad(t *testing.T) {
 	require.Contains(t, tasks[0].note, "test1")
 	require.Contains(t, tasks[0].note, "reduce")
 
+	// A smaller gather must not retain object references from a larger one.
+	pad.Reset()
+	pad.leveledObjects[0] = append(pad.leveledObjects[0], new(objectio.ObjectStats))
+	pad.Reset()
+	for _, level := range pad.leveledObjects {
+		require.Empty(t, level)
+		for _, obj := range level[:cap(level)] {
+			require.Nil(t, obj)
+		}
+	}
 }
 
 func TestXxx(t *testing.T) {

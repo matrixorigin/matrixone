@@ -15,7 +15,11 @@
 package service
 
 import (
-	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/gogo/protobuf/proto"
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 )
@@ -24,5 +28,21 @@ import (
 type TableID string
 
 func MarshalTableID(table *api.TableID) TableID {
-	return TableID(fmt.Sprintf("%d-%d", table.DbId, table.TbId))
+	// Two decimal uint64s and the separator fit in a single stack buffer.
+	var buf [20 + 1 + 20]byte
+	key := strconv.AppendUint(buf[:0], table.DbId, 10)
+	key = append(key, '-')
+	key = strconv.AppendUint(key, table.TbId, 10)
+	return TableID(key)
+}
+
+// subscriptionLogField preserves the generated protobuf String format. Build
+// it once for both log sinks without copying the encoded bytes into a string.
+func subscriptionLogField(key string, msg proto.Message) zap.Field {
+	var text strings.Builder
+	text.Grow(64)
+	if err := proto.CompactText(&text, msg); err != nil {
+		return zap.Stringer(key, msg)
+	}
+	return zap.String(key, text.String())
 }

@@ -30,8 +30,15 @@ var reportMux sync.Mutex
 func TestNoop(t *testing.T) {
 	require.Equal(t, zap.String("span", "{}"), noopContextField(context.Background()))
 	buf, err := noopReportZap(nil, zapcore.Entry{}, nil)
-	require.Equal(t, nil, err)
-	require.Equal(t, "", buf.String())
+	require.NoError(t, err)
+	require.Empty(t, buf.Bytes())
+	buf.AppendString("first")
+	other, err := noopReportZap(nil, zapcore.Entry{}, nil)
+	require.NoError(t, err)
+	require.Empty(t, other.Bytes())
+	require.Equal(t, "first", buf.String())
+	buf.Free()
+	other.Free()
 	require.Equal(t, zap.Bool(MOInternalFiledKeyNoopReport, true), NoReportFiled())
 }
 

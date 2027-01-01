@@ -1380,7 +1380,9 @@ func collectTableStats(
 					}
 				}
 
-				zoneMap := columnMeta.ZoneMap().Clone()
+				// Only the first object's zone map is copied and widened.
+				// Later inputs are read-only. UpdateString copies the prefixes it retains.
+				zoneMap := columnMeta.ZoneMap()
 				if !zoneMap.IsInited() {
 					continue
 				}
@@ -1507,23 +1509,29 @@ func CollectAndCalculateStats(ctx context.Context, req *updateStatsRequest, exec
 	plan2.UpdateStatsInfo(info, baseTableDef, req.statsInfo)
 	plan2.AdjustNDV(info, baseTableDef, req.statsInfo)
 
-	for i, coldef := range baseTableDef.Cols[:len(baseTableDef.Cols)-1] {
+	debug := logutil.GetSkip1Logger().Core().Enabled(zap.DebugLevel)
+	for i, coldef := range baseTableDef.Cols[:lenCols] {
 		colName := coldef.Name
-		overlap := 1.0
-		if req.statsInfo.ShuffleRangeMap[colName] != nil {
-			overlap = req.statsInfo.ShuffleRangeMap[colName].Overlap
-		}
-		if req.statsInfo.MaxValMap[colName] < req.statsInfo.MinValMap[colName] {
+		maxVal := req.statsInfo.MaxValMap[colName]
+		minVal := req.statsInfo.MinValMap[colName]
+		if maxVal < minVal {
 			logutil.Error(
 				"UpdateStats-Error",
 				zap.String("table", baseTableDef.Name),
 				zap.String("col", colName),
-				zap.Float64("max", req.statsInfo.MaxValMap[colName]),
-				zap.Float64("min", req.statsInfo.MinValMap[colName]),
+				zap.Float64("max", maxVal),
+				zap.Float64("min", minVal),
 			)
 		}
+		if !debug {
+			continue
+		}
+		overlap := 1.0
+		if r := req.statsInfo.ShuffleRangeMap[colName]; r != nil {
+			overlap = r.Overlap
+		}
 		logutil.Debugf("debug: table %v tablecnt %v  col %v max %v min %v ndv %v overlap %v maxndv %v maxobj %v ndvinmaxobj %v minobj %v ndvinminobj %v",
-			baseTableDef.Name, info.TableRowCount, colName, req.statsInfo.MaxValMap[colName], req.statsInfo.MinValMap[colName],
+			baseTableDef.Name, info.TableRowCount, colName, maxVal, minVal,
 			req.statsInfo.NdvMap[colName], overlap, info.MaxNDVs[i], info.MaxObjectRowCount, info.NDVinMaxObject[i], info.MinObjectRowCount, info.NDVinMinObject[i])
 	}
 	return actualSamplingRatio, nil

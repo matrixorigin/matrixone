@@ -243,6 +243,8 @@ func TestSession(t *testing.T) {
 	require.Equal(t, 0, len(ss.ListSubscribedTable()))
 
 	/* ---- 4. filter logtail ---- */
+	require.Equal(t, 2, ss.TableCount())
+	require.Empty(t, ss.FilterLogtail(mockWrapLogtail(tableA), mockWrapLogtail(tableB)))
 	// promote state for table A
 	ss.AdvanceState(idA)
 	require.Equal(t, 1, len(ss.ListSubscribedTable()))

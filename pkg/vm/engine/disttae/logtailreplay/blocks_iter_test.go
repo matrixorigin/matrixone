@@ -31,6 +31,63 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTombstoneIteratorLowerBound(t *testing.T) {
+	state := NewPartitionState("", false, 1, false)
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	state.UpdateDuration(ts(1), types.MaxTs())
+	// The middle snapshot lands on a deletion exactly at the boundary.
+	// The next entry must still be visited once.
+	for _, end := range []int64{4, 6, 8} {
+		state.tombstoneObjectDTSIndex.Set(objectio.ObjectEntry{CreateTime: ts(1), DeleteTime: ts(end)})
+	}
+	for _, tc := range []struct {
+		at   int64
+		want []types.TS
+	}{
+		{2, []types.TS{ts(4), ts(6), ts(8)}},
+		{5, []types.TS{ts(6), ts(8)}},
+		{6, []types.TS{ts(8)}},
+		{9, nil},
+	} {
+		iter, err := state.NewObjectsIter(ts(tc.at), true, true)
+		require.NoError(t, err)
+		var got []types.TS
+		for iter.Next() {
+			got = append(got, iter.Entry().DeleteTime)
+		}
+		require.NoError(t, iter.Close())
+		require.Equal(t, tc.want, got)
+		got = nil
+		err = state.VisitVisibleTombstoneObjects(t.Context(), ts(tc.at), func(entry objectio.ObjectEntry) {
+			got = append(got, entry.DeleteTime)
+		})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+	}
+}
+
+func TestBlockPersistedUsesExactObjectName(t *testing.T) {
+	state := NewPartitionState("", false, 1, false)
+	id := objectio.NewObjectid()
+	block := types.NewBlockidWithObjectID(&id, 17)
+	require.False(t, state.BlockPersisted(&block))
+
+	entry := objectio.ObjectEntry{
+		ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, false, false),
+		CreateTime:  types.BuildTS(2, 0),
+		DeleteTime:  types.BuildTS(3, 0),
+	}
+	state.dataObjectsNameIndex.Set(entry)
+	require.True(t, state.BlockPersisted(&block))
+	got, ok := state.GetObject(*objectio.ShortName(&block))
+	require.True(t, ok)
+	require.Equal(t, entry, got)
+
+	other := id.Copy(id.Offset() + 1)
+	missing := types.NewBlockidWithObjectID(&other, 17)
+	require.False(t, state.BlockPersisted(&missing))
+}
+
 func TestPartitionState_CollectObjectsBetweenInProgress(t *testing.T) {
 	pState := NewPartitionState("", false, 0x3fff, false)
 

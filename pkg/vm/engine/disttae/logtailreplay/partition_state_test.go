@@ -15,15 +15,16 @@
 package logtailreplay
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"math/rand"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/tidwall/btree"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -41,6 +42,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func BenchmarkPartitionStateConcurrentWriteAndIter(b *testing.B) {
@@ -75,6 +79,96 @@ func BenchmarkPartitionStateConcurrentWriteAndIter(b *testing.B) {
 
 }
 
+func TestGetFlushTS(t *testing.T) {
+	state := NewPartitionState("", false, 1, false)
+	require.Equal(t, types.MaxTs(), state.GetFlushTS())
+
+	state.rows.Set(&RowEntry{Time: types.MaxTs()})
+	require.Equal(t, types.MaxTs().Prev(), state.GetFlushTS())
+
+	// The earliest version is a delete, between other rows in index order.
+	state.rows.Set(&RowEntry{RowID: types.Rowid{1}, Time: types.BuildTS(7, 4)})
+	state.rows.Set(&RowEntry{RowID: types.Rowid{1}, Time: types.BuildTS(7, 2), Deleted: true})
+	state.rows.Set(&RowEntry{RowID: types.Rowid{2}, Time: types.BuildTS(8, 0)})
+	require.Equal(t, types.BuildTS(7, 1), state.GetFlushTS())
+}
+
+func TestGCObjectLogByteLimit(t *testing.T) {
+	const limit = 512
+	var out bytes.Buffer
+	enc := zapcore.NewJSONEncoder(zapcore.EncoderConfig{})
+	files := gcObjectLog{
+		logger: zap.New(zapcore.NewCore(enc, zapcore.AddSync(&out), zap.InfoLevel)),
+		ids:    [2]uint64{^uint64(0), ^uint64(0)}, cutoff: types.MaxTs(), state: &PartitionState{},
+	}
+	files.init(limit)
+	want := make(map[string][]string)
+	for _, index := range []struct {
+		key  string
+		list *strings.Builder
+	}{
+		{"tombstones", &files.tombstones},
+		{"data", &files.data},
+		{"names", &files.names},
+	} {
+		for i := range 30 {
+			obj := objectio.BuildObjectName(objectio.NewSegmentid(), uint16(i))
+			name := obj.String()
+			if index.list != &files.tombstones {
+				name = obj.Short().ShortString()
+			}
+			want[index.key] = append(want[index.key], name)
+			files.add(index.list, name)
+		}
+	}
+	files.flush()
+
+	got := make(map[string][]string)
+	for _, line := range bytes.Split(bytes.TrimSpace(out.Bytes()), []byte{'\n'}) {
+		require.LessOrEqual(t, len(line), limit)
+		var fields map[string]string
+		require.NoError(t, json.Unmarshal(line, &fields))
+		require.Equal(t, files.dbTable, fields["db.tbl"])
+		require.Equal(t, files.ts, fields["ts"])
+		require.Equal(t, files.ps, fields["ps"])
+		for key := range want {
+			if fields[key] != "" {
+				got[key] = append(got[key], strings.Split(fields[key], ",")...)
+			}
+		}
+	}
+	require.Equal(t, want, got)
+}
+
+func TestGCObjectLogSingleIndex(t *testing.T) {
+	core, entries := observer.New(zap.InfoLevel)
+	files := gcObjectLog{logger: zap.New(core), ids: [2]uint64{92, 1234}, cutoff: types.BuildTS(7, 1), state: &PartitionState{}}
+	const limit = 96
+	files.init(limit)
+	obj := objectio.BuildObjectName(objectio.NewSegmentid(), 1)
+	enc := zapcore.NewJSONEncoder(zapcore.EncoderConfig{SkipLineEnding: true})
+	for _, tc := range []struct {
+		list        *strings.Builder
+		name, event string
+	}{
+		{&files.tombstones, obj.String(), "partition.state.gc.tombstone.index"},
+		{&files.data, obj.Short().ShortString(), "partition.state.gc.data.object"},
+		{&files.names, obj.Short().ShortString(), "partition.state.gc.name.index"},
+	} {
+		files.add(tc.list, tc.name)
+		files.flush()
+		logs := entries.TakeAll()
+		require.Len(t, logs, 1)
+		require.Equal(t, tc.event, logs[0].Message)
+		require.Equal(t, tc.name, logs[0].ContextMap()["files"])
+		buf, err := enc.EncodeEntry(logs[0].Entry, logs[0].Context)
+		require.NoError(t, err)
+		size := buf.Len()
+		buf.Free()
+		require.LessOrEqual(t, size, limit)
+	}
+}
+
 func TestTruncate(t *testing.T) {
 	partition := NewPartitionState("", true, 42, false)
 	partition.UpdateDuration(types.BuildTS(0, 0), types.MaxTs())
@@ -86,6 +180,11 @@ func TestTruncate(t *testing.T) {
 	assert.Equal(t, 5, partition.dataObjectTSIndex.Len())
 
 	partition.truncate([2]uint64{0, 0}, types.BuildTS(4, 0))
+	assert.Equal(t, 1, partition.dataObjectTSIndex.Len())
+
+	// The inclusive upper bound also applies when Next cannot advance.
+	addObject(partition, types.BuildTS(5, 0), types.MaxTs())
+	partition.truncate([2]uint64{0, 0}, types.MaxTs())
 	assert.Equal(t, 1, partition.dataObjectTSIndex.Len())
 }
 
@@ -1359,7 +1458,6 @@ func TestCollectTombstoneStats_CrossObjectAndInMemoryDuplicates(t *testing.T) {
 	fs := testutil.NewSharedFS()
 
 	state := NewPartitionState("", false, 42, false)
-	state.inMemTombstoneRowIdIndex = btree.NewBTreeG[*PrimaryIndexEntry]((*PrimaryIndexEntry).Less)
 
 	// Create data object
 	dataObjID := objectio.NewObjectid()
@@ -3485,6 +3583,22 @@ func TestCountRows_VisibleAppendableDataObjects(t *testing.T) {
 	})
 }
 
+func TestTruncateChecksNameIndexWithoutTimeIndexDeletes(t *testing.T) {
+	state := NewPartitionState("", true, 42, false)
+	state.UpdateDuration(types.BuildTS(1, 0), types.MaxTs())
+	addObject(state, types.BuildTS(2, 0), types.TS{})
+	id := objectio.NewObjectid()
+	cutoff := types.BuildTS(3, 0)
+	state.dataObjectsNameIndex.Set(objectio.ObjectEntry{
+		ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, false, false),
+		CreateTime:  types.BuildTS(2, 0), DeleteTime: cutoff,
+	})
+	state.truncate([2]uint64{1, 42}, cutoff)
+	require.Equal(t, 1, state.dataObjectTSIndex.Len())
+	require.Equal(t, 1, state.dataObjectsNameIndex.Len())
+	require.Equal(t, cutoff.Next(), state.GetStart())
+}
+
 func TestTruncatePreservesRetainedSnapshotCoverage(t *testing.T) {
 	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
 	ids := [2]uint64{1, 42}
@@ -3531,9 +3645,9 @@ func TestCheckpointDurableAppendableObjectReplay(t *testing.T) {
 			require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
 			require.NoError(t, objectio.SetObjectStatsRowCnt(stats, 1))
 			entry := objectio.ObjectEntry{ObjectStats: *stats, CreateTime: types.BuildTS(1, 0)}
-			index := state.dataObjectsNameIndex
+			index := &state.dataObjectsNameIndex
 			if tombstone {
-				index = state.tombstoneObjectsNameIndex
+				index = &state.tombstoneObjectsNameIndex
 			}
 			require.NoError(t, state.HandleObjectEntry(t.Context(), nil, entry, tombstone))
 			require.Equal(t, 0, index.Len(), "zero-sized creation has no durable rows")
@@ -3569,6 +3683,7 @@ func TestCheckpointDurableAppendableObjectReplay(t *testing.T) {
 			loaded, ok := index.Get(entry)
 			require.True(t, ok)
 			require.True(t, loaded.Visible(types.BuildTS(2, 0)))
+			before := state.Copy()
 			deleted := entry
 			deleted.DeleteTime = types.BuildTS(3, 0)
 			require.NoError(t, state.HandleObjectEntry(t.Context(), nil, deleted, tombstone))
@@ -3578,6 +3693,13 @@ func TestCheckpointDurableAppendableObjectReplay(t *testing.T) {
 			require.Equal(t, deleted.DeleteTime, loaded.DeleteTime, "lazy checkpoint cannot resurrect a deleted object")
 			require.True(t, loaded.Visible(types.BuildTS(2, 0)))
 			require.False(t, loaded.Visible(types.BuildTS(4, 0)))
+			if tombstone {
+				require.Equal(t, 1, state.tombstoneObjectDTSIndex.Len())
+				_, ok = state.tombstoneObjectDTSIndex.Get(deleted)
+				require.True(t, ok)
+				_, ok = before.tombstoneObjectDTSIndex.Get(entry)
+				require.True(t, ok, "the earlier snapshot must keep the live key")
+			}
 		})
 	}
 }

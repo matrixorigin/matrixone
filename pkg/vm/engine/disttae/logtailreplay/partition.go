@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.uber.org/zap/zapcore"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -58,6 +60,17 @@ type TruncateInfo struct {
 	NewStart  string
 }
 
+// MarshalLogArray writes one row in the column order recorded by the GC batch.
+func (t *TruncateInfo) MarshalLogArray(enc zapcore.ArrayEncoder) error {
+	enc.AppendUint64(t.ID)
+	enc.AppendString(t.Name)
+	enc.AppendString(t.PrevState)
+	enc.AppendString(t.NewState)
+	enc.AppendInt64(int64(t.Duration))
+	enc.AppendString(t.NewStart)
+	return nil
+}
+
 func (t *TruncateInfo) String() string {
 	return fmt.Sprintf("[id=%d,name=%s,prev-state=%s,new-state=%s,duration=%v,new-start=%s]",
 		t.ID, t.Name, t.PrevState, t.NewState, t.Duration, t.NewStart)
@@ -69,11 +82,15 @@ type TruncateCollector struct {
 	mu    sync.Mutex
 }
 
-// NewTruncateCollector creates a new TruncateCollector
 func NewTruncateCollector() *TruncateCollector {
-	return &TruncateCollector{
-		infos: make([]TruncateInfo, 0),
-	}
+	return new(TruncateCollector)
+}
+
+// Reset reuses the current GC pass's buffer after all readers have finished.
+func (c *TruncateCollector) Reset() {
+	c.mu.Lock()
+	c.infos = c.infos[:0]
+	c.mu.Unlock()
 }
 
 // Add adds a truncate info to the collector
@@ -83,7 +100,7 @@ func (c *TruncateCollector) Add(info TruncateInfo) {
 	c.infos = append(c.infos, info)
 }
 
-// GetAll returns all collected truncate infos
+// GetAll returns a view valid until Reset.
 func (c *TruncateCollector) GetAll() []TruncateInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -268,36 +285,31 @@ func (p *Partition) Truncate(
 		return nil
 	}
 
-	state := curState.Copy()
+	// Keep publishing a new revision even when nothing expires. Truncation
+	// copies only the indexes it changes. Other writers use a full Copy.
+	state := *curState
+	state.checkpoints = nil
 
-	inst := time.Now()
-	if updated := state.truncate(ids, ts); !updated {
-		return
+	var inst time.Time
+	if collector != nil {
+		inst = time.Now()
 	}
+	state.truncate(ids, ts)
 	state.RecordContentChange(ts)
 
-	if !p.state.CompareAndSwap(curState, state) {
+	if !p.state.CompareAndSwap(curState, &state) {
 		panic("concurrent mutation")
 	}
 
 	if collector != nil {
 		collector.Add(TruncateInfo{
-			ID:        p.TableInfo.ID,
+			ID:        ids[1],
 			Name:      p.TableInfo.Name,
 			PrevState: fmt.Sprintf("%p", curState),
-			NewState:  fmt.Sprintf("%p", state),
+			NewState:  fmt.Sprintf("%p", &state),
 			Duration:  time.Since(inst),
 			NewStart:  state.start.ToString(),
 		})
-		// logutil.Info(
-		// 	"partition.state.truncate",
-		// 	zap.String("name", info.Name),
-		// 	zap.Uint64("id", info.ID),
-		// 	zap.String("prev-state", info.PrevState),
-		// 	zap.String("new-state", info.NewState),
-		// 	zap.Duration("duration", info.Duration),
-		// 	zap.String("new-start", info.NewStart),
-		// )
 	}
 
 	return

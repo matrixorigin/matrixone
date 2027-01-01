@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 const (
@@ -2075,8 +2076,6 @@ type launchPad struct {
 	clock          Clock
 	leveledObjects [MAX_LV_COUNT][]*objectio.ObjectStats
 	tombstoneStats []*objectio.ObjectStats
-	smallTombstone []*objectio.ObjectStats
-	bigTombstone   []*objectio.ObjectStats
 
 	table         catalog.MergeTable
 	lastMergeTime time.Duration
@@ -2085,32 +2084,19 @@ type launchPad struct {
 }
 
 func newLaunchPad(clock Clock) *launchPad {
-	p := &launchPad{
-		clock:          clock,
-		leveledObjects: [MAX_LV_COUNT][]*objectio.ObjectStats{},
-		tombstoneStats: make([]*objectio.ObjectStats, 0),
-		smallTombstone: make([]*objectio.ObjectStats, 0),
-		bigTombstone:   make([]*objectio.ObjectStats, 0),
-		revisedResults: make([]mergeTask, 0),
-	}
-	for i := range p.leveledObjects {
-		p.leveledObjects[i] = make([]*objectio.ObjectStats, 0)
-	}
-	return p
+	return &launchPad{clock: clock}
 }
 
 func (p *launchPad) Reset() {
+	// Each gather only appends. Clearing the live prefix releases every
+	// reference without revisiting the largest table's capacity on each reset.
 	for i := range p.leveledObjects {
-		clear(p.leveledObjects[i][:cap(p.leveledObjects[i])])
+		clear(p.leveledObjects[i])
 		p.leveledObjects[i] = p.leveledObjects[i][:0]
 	}
-	clear(p.smallTombstone[:cap(p.smallTombstone)])
-	p.smallTombstone = p.smallTombstone[:0]
-	clear(p.bigTombstone[:cap(p.bigTombstone)])
-	p.bigTombstone = p.bigTombstone[:0]
-	clear(p.tombstoneStats[:cap(p.tombstoneStats)])
+	clear(p.tombstoneStats)
 	p.tombstoneStats = p.tombstoneStats[:0]
-	clear(p.revisedResults[:cap(p.revisedResults)])
+	clear(p.revisedResults)
 	p.revisedResults = p.revisedResults[:0]
 	p.table = nil
 }
@@ -2205,20 +2191,72 @@ func (p *launchPad) gatherLnTasks(ctx context.Context,
 	}
 }
 
-func (p *launchPad) gatherL0Tasks(ctx context.Context,
-	l0Opts *LayerZeroOpts,
-	rc rscthrottler.RSCThrottler,
-) {
-	l0Tasks := GatherLayerZeroMergeTasks(ctx, p.leveledObjects[0], p.lastMergeTime, l0Opts)
-	logutil.Info("MergeExecutorEvent-L0Gather",
-		zap.String("table", p.table.GetNameDesc()),
-		zap.Int("l0count", len(p.leveledObjects[0])),
-		zap.Duration("ago", p.lastMergeTime),
-		zap.Int("tolerance", l0Opts.CalcTolerance(p.lastMergeTime)),
-		zap.Int("tasks", len(l0Tasks)),
-	)
-	p.revisedResults = append(p.revisedResults,
-		controlTaskMemInPlace(l0Tasks, rc, 2)...)
+// One record covers the table scan and the L0 decision. Record candidates
+// before admission control, which may compact the task slice in place.
+type gatherStats struct {
+	table      string
+	age        time.Duration
+	tombstones int
+	levels     [MAX_LV_COUNT]int
+	checkL0    bool
+	l0Elapsed  time.Duration
+	tolerance  int
+	tasks      int
+}
+
+func (s *gatherStats) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	enc.AddString("table", s.table)
+	enc.AddInt("tombstone", s.tombstones)
+	if s.tasks > 0 {
+		// Keep the L0Gather fields used to track selected work.
+		enc.AddDuration("ago", s.age)
+		enc.AddInt("l0count", s.levels[0])
+		enc.AddInt("tasks", s.tasks)
+	} else {
+		enc.AddDuration("lastMerge", s.age)
+		if s.checkL0 || s.levels[0] > 0 {
+			enc.AddInt("lv0", s.levels[0])
+		}
+		if s.checkL0 {
+			enc.AddInt("l0-tasks", 0)
+		}
+	}
+	if s.checkL0 {
+		enc.AddInt("tolerance", s.tolerance)
+		enc.AddInt64("l0-ns", s.l0Elapsed.Nanoseconds())
+	}
+	for level := 1; level < len(s.levels); level++ {
+		if count := s.levels[level]; count > 0 {
+			enc.AddInt(fmt.Sprintf("lv%d", level), count)
+		}
+	}
+	return nil
+}
+
+func (p *launchPad) logGather(l0 *LayerZeroStats, tasks int, elapsed time.Duration) {
+	event := "MergeExecutorEvent-GatherStats"
+	if tasks > 0 {
+		event = "MergeExecutorEvent-L0Gather"
+	}
+	entry := logutil.GetGlobalLogger().Check(zap.InfoLevel, event)
+	if entry == nil {
+		return
+	}
+	stats := gatherStats{
+		table:      p.table.GetNameDesc(),
+		age:        p.lastMergeTime,
+		tombstones: len(p.tombstoneStats),
+		checkL0:    l0 != nil,
+		l0Elapsed:  elapsed,
+		tasks:      tasks,
+	}
+	for i := range p.leveledObjects {
+		stats.levels[i] = len(p.leveledObjects[i])
+	}
+	if l0 != nil {
+		stats.tolerance = l0.Tolerance
+	}
+	entry.Write(zap.Inline(&stats))
 }
 
 func (p *launchPad) gatherByTrigger(ctx context.Context,
@@ -2228,28 +2266,34 @@ func (p *launchPad) gatherByTrigger(ctx context.Context,
 ) []mergeTask {
 	p.Reset()
 	p.InitWithTrigger(trigger, lastMergeTime)
-	{
-		fields := []zap.Field{
-			zap.String("table", trigger.table.GetNameDesc()),
-			zap.Duration("lastMerge", p.lastMergeTime),
-			zap.Int("tombstone", len(p.tombstoneStats)),
-		}
-		for lv := range p.leveledObjects {
-			if len(p.leveledObjects[lv]) > 0 {
-				fields = append(fields,
-					zap.Int(fmt.Sprintf("lv%d", lv), len(p.leveledObjects[lv])),
-				)
-			}
-		}
-		logutil.Info("MergeExecutorEvent-GatherStats", fields...)
-	}
+	// Log the selected candidates before admission. A custom policy can
+	// select a single object even though admission requires at least two.
+	var l0 *LayerZeroStats
+	var l0Tasks []mergeTask
+	var elapsed time.Duration
+	info := logutil.GetGlobalLogger().Core().Enabled(zap.InfoLevel)
 	if trigger.l0 != nil {
-		p.gatherL0Tasks(ctx, trigger.l0, rc)
+		var start time.Time
+		if info {
+			start = time.Now()
+		}
+		objects := p.leveledObjects[0]
+		l0 = CalculateLayerZeroStats(ctx, objects, p.lastMergeTime, trigger.l0)
+		l0Tasks = l0.gatherTasks(objects, trigger.l0)
+		if info {
+			elapsed = time.Since(start)
+		}
+	}
+	if info {
+		p.logGather(l0, len(l0Tasks), elapsed)
+	}
+	if len(l0Tasks) > 0 {
+		p.revisedResults = append(p.revisedResults, controlTaskMemInPlace(l0Tasks, rc, 2)...)
 	}
 	if trigger.ln != nil {
 		p.gatherLnTasks(ctx, trigger.ln, trigger.startlv, trigger.endlv, rc)
 	}
-	if trigger.tomb != nil {
+	if trigger.tomb != nil && len(p.tombstoneStats) != 0 {
 		p.gatherTombstoneTasks(ctx, trigger.tomb, rc)
 	}
 	if len(trigger.assigns) > 0 {
