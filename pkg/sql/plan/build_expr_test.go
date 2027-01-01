@@ -673,6 +673,16 @@ func TestEnumAndSetNumericContractsUseStoredValues(t *testing.T) {
 		wantDisplay bool
 	}{
 		{
+			name: "enum bit count",
+			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "7,8"},
+			sql:  "select bit_count(n_name) from nation",
+		},
+		{
+			name: "set bit count",
+			typ:  plan.Type{Id: int32(types.T_uint64), Enumvalues: "7,8"},
+			sql:  "select bit_count(n_name) from nation",
+		},
+		{
 			name: "enum explicit numeric cast",
 			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
 			sql:  "select cast(n_name as signed) from nation",

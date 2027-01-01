@@ -1428,7 +1428,7 @@ func (b *baseBinder) bindSpecialScalarArgs(name string, astArgs []tree.Expr, arg
 		if name != "+" || !stringPlusConcatenates(args) {
 			if !resolved {
 				resolved = true
-				if t, ok := mysqlSpecialNumericFunctionTargets(b.GetContext(), name, args); ok {
+				if t, ok := mysqlSpecialDisplayCastTargets(b.GetContext(), name, args); ok {
 					targets = t
 				}
 			}
