@@ -63,4 +63,13 @@ null  ¦  3  𝄀
 select -k as x, count(*) as n from w group by k with rollup having x < -1 order by x;
 ➤ x[-5,64,0]  ¦  n[-5,64,0]  𝄀
 -5  ¦  1
+create view v as select *, -id as x from w order by x + 1 limit 1;
+select * from v;
+➤ id[-5,64,0]  ¦  k[-5,64,0]  ¦  x[-5,64,0]  𝄀
+3  ¦  null  ¦  -3
+alter table w add column x bigint default 0;
+update w set x = id;
+select * from v;
+➤ id[-5,64,0]  ¦  k[-5,64,0]  ¦  x[-5,64,0]  𝄀
+3  ¦  null  ¦  -3
 drop database select_item_name_bound_twice;

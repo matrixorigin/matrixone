@@ -29,4 +29,12 @@ deallocate prepare p;
 select +k, count(*) as n from w group by k with rollup having k > 1 or k is null order by k, n;
 select -k as x, count(*) as n from w group by k with rollup having x < -1 order by x;
 
+-- a stored view keeps sorting by its select item when the table gets a column
+-- with the name of that item
+create view v as select *, -id as x from w order by x + 1 limit 1;
+select * from v;
+alter table w add column x bigint default 0;
+update w set x = id;
+select * from v;
+
 drop database select_item_name_bound_twice;

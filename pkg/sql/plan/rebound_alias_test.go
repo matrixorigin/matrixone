@@ -53,20 +53,19 @@ func TestQueryBlockBoundTwiceKeepsSelectedNames(t *testing.T) {
 	}
 }
 
-func TestRestoreExpandedAliases(t *testing.T) {
-	name := tree.NewUnresolvedColName("id")
-	item := tree.NewUnaryExpr(tree.UNARY_PLUS, tree.NewUnresolvedColName("id"))
-	bc := NewBindContext(nil, nil)
-
-	stored := bc.wrapAliasExpansion(item, 3, name).(*tree.ParenExpr)
-	temporary := bc.wrapAliasExpansion(item, 4, nil).(*tree.ParenExpr)
-	_, pos, ok := bc.isAliasExpansion(stored)
-	require.True(t, ok)
-	require.EqualValues(t, 3, pos)
-
-	bc.restoreExpandedAliases()
-	require.Same(t, name, stored.Expr)
-	require.Same(t, item, temporary.Expr)
-	_, _, ok = bc.isAliasExpansion(stored)
-	require.False(t, ok)
+// A view that selects * stores its text after binding. The text must hold the
+// resolved sort expression: a column that is added later can have the same name
+// as the alias and would take its place.
+func TestViewTextKeepsResolvedOrderAlias(t *testing.T) {
+	optimizer := newTestOptimizer(t)
+	p := mustPlan(t, optimizer, "create view v as select *, -n_nationkey as x from nation order by x + 1 limit 1")
+	var text string
+	for _, def := range p.GetDdl().GetCreateView().GetTableDef().GetDefs() {
+		for _, property := range def.GetProperties().GetProperties() {
+			text += property.Value
+		}
+	}
+	text += p.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()
+	require.Contains(t, text, "order by (-")
+	require.NotContains(t, text, "(`x`)")
 }

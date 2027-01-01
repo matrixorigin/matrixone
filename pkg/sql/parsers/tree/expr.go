@@ -878,6 +878,10 @@ func (n *ExprList) Accept(v Visitor) (Expr, bool) {
 type ParenExpr struct {
 	exprImpl
 	Expr Expr
+
+	// AliasName is set when the planner has put a select item here in place of
+	// this name. Planning the statement again must resolve the name, not Expr.
+	AliasName *UnresolvedName
 }
 
 func (node *ParenExpr) Format(ctx *FmtCtx) {

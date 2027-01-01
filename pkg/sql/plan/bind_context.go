@@ -940,6 +940,9 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 
 	switch exprImpl := astExpr.(type) {
 	case *tree.ParenExpr:
+		if exprImpl.AliasName != nil {
+			return bc.qualifyColumnNames(exprImpl.AliasName, expandAlias)
+		}
 		astExpr, err = bc.qualifyColumnNames(exprImpl.Expr, expandAlias)
 
 	case *tree.OrExpr:
@@ -1188,18 +1191,16 @@ func (bc *BindContext) wrapAliasExpansion(expr tree.Expr, projectPos int32, name
 	return wrapper
 }
 
-// restoreExpandedAliases puts the written names back once the query block is
-// bound. Its HAVING condition can be bound again, by another grouping set or
-// another CTE reference. An expansion left in place would then be resolved like
-// written SQL: in SELECT +id ... HAVING id = 1, the id inside the selected +id
-// would be replaced with +id itself, an expression without an end.
-func (bc *BindContext) restoreExpandedAliases() {
+// finishAliasExpansions records the written name on each expansion once the
+// query block is bound. The block can be bound again, by another grouping set,
+// CTE reference or EXECUTE. Without the name, an expansion would then be
+// resolved like written SQL: in SELECT +id ... HAVING id = 1, the id inside the
+// selected +id would be replaced with +id itself, an expression without an end.
+// The expansion stays in place because a view definition is written from it.
+func (bc *BindContext) finishAliasExpansions() {
 	for wrapper, expansion := range bc.aliasExpandedExprs {
-		if expansion.name != nil {
-			wrapper.Expr = expansion.name
-		}
+		wrapper.AliasName = expansion.name
 	}
-	clear(bc.aliasExpandedExprs)
 }
 
 func (bc *BindContext) isAliasExpansion(expr tree.Expr) (*tree.ParenExpr, int32, bool) {
