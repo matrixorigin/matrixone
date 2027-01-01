@@ -1780,6 +1780,8 @@ func (c *checkpointCleaner) scanPendingCheckpointsLocked(
 		return
 	}
 
+	c.mutation.snapshotMeta.SnapshotScanCommitted()
+
 	// Cleanup soft-deleted sync protections when checkpoint watermark > validTS
 	// This ensures protections are only removed after the checkpoint has recorded the commit
 	scanWaterMarkEntry := c.GetScanWaterMark()
