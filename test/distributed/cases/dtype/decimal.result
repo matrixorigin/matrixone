@@ -456,7 +456,7 @@ select * from t1;
 insert into t1 values(999.995);
 invalid input: 999.995 beyond the range, can't be converted to Decimal64(5,2).
 insert into t1 values(-999.995);
-invalid input: 999.995 beyond the range, can't be converted to Decimal64(5,2).
+invalid input: -999.995 beyond the range, can't be converted to Decimal64(5,2).
 drop table t1;
 create table t1(a decimal(17,2));
 insert into t1 values(0), (2.1), (2.994), (2.995);
@@ -483,7 +483,7 @@ select * from t1;
 insert into t1 values(999999999999999.995);
 invalid input: 999999999999999.995 beyond the range, can't be converted to Decimal128(17,2).
 insert into t1 values(-999999999999999.995);
-invalid input: 999999999999999.995 beyond the range, can't be converted to Decimal128(17,2).
+invalid input: -999999999999999.995 beyond the range, can't be converted to Decimal128(17,2).
 drop table t1;
 create table t1(a decimal(5,5));
 insert into t1 values(0), (0.9), (0.99), (0.999), (0.9999), (0.99999), (0.999994);
@@ -515,7 +515,7 @@ select * from t1;
 insert into t1 values(0.999995);
 invalid input: 0.999995 beyond the range, can't be converted to Decimal64(5,5).
 insert into t1 values(-0.999995);
-invalid input: .999995 beyond the range, can't be converted to Decimal64(5,5).
+invalid input: -0.999995 beyond the range, can't be converted to Decimal64(5,5).
 drop table t1;
 create table t1(a decimal(17,17));
 insert into t1 values(0), (0.99999999999999999), (0.999999999999999994), (-0.99999999999999999), (-0.999999999999999994);
@@ -529,7 +529,7 @@ select * from t1;
 insert into t1 values(0.999999999999999995);
 invalid input: 0.999999999999999995 beyond the range, can't be converted to Decimal128(17,17).
 insert into t1 values(-0.999999999999999995);
-invalid input: .999999999999999995 beyond the range, can't be converted to Decimal128(17,17).
+invalid input: -0.999999999999999995 beyond the range, can't be converted to Decimal128(17,17).
 drop table if exists t1;
 create table t1 (a decimal(12,2), b decimal(12, 2));
 insert into t1 values (301934.27, 301934.27);
@@ -696,7 +696,7 @@ INSERT INTO decimal01 VALUES(NULL);
 INSERT INTO decimal01 VALUES(3271838219.12);
 invalid input: 3271838219.12 beyond the range, can't be converted to Decimal64(10,6).
 INSERT INTO decimal01 VALUEs(-278732.48392480932);
-invalid input: 278732.48392480932 beyond the range, can't be converted to Decimal64(10,6).
+invalid input: -278732.48392480932 beyond the range, can't be converted to Decimal64(10,6).
 DROP TABLE decimal01;
 DROP TABLE IF EXISTS decimal02;
 CREATE TABLE decimal02(a DECIMAL(10,11));
