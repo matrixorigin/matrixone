@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/catalog/mvdefinition"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -185,6 +186,9 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		name := tree.NewTableName(tree.Identifier(tblName), tree.ObjectNamePrefix{SchemaName: tree.Identifier(dbName), ExplicitSchema: true}, nil)
 		return buildShowCreatePropertyGraph(&tree.ShowCreatePropertyGraph{Name: name}, snapshot, ctx)
 	}
+	if tableDef.TableType == catalog.SystemMaterializedRel {
+		return buildShowCreateMaterializedView(tblName, tableDef, obj, snapshot, ctx, true)
+	}
 	if tableDef.TableType == catalog.SystemViewRel {
 		var newStmt *tree.ShowCreateView
 		if stmt.Name.NumParts == 1 {
@@ -261,6 +265,26 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	return result, nil
 }
 
+func buildShowCreateMaterializedView(tblName string, tableDef *TableDef, obj *ObjectRef, snapshot *Snapshot, ctx CompilerContext, asTable bool) (*Plan, error) {
+	definition, err := mvdefinition.FromTable(tableDef)
+	if err != nil {
+		return nil, err
+	}
+
+	var sql string
+	if asTable {
+		sql = fmt.Sprintf("SELECT %s AS `Table`, %s AS `Create Table`", formatStrLit(tblName), formatStrLit(definition.CreateSQL))
+	} else {
+		sql = showCreateViewSQL(tblName, definition.CreateSQL)
+	}
+	result, err := returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_CREATETABLE)
+	if err != nil {
+		return nil, err
+	}
+	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, nil, false, snapshot)
+	return result, nil
+}
+
 // buildShowCreateView
 func buildShowCreateView(stmt *tree.ShowCreateView, ctx CompilerContext) (*Plan, error) {
 	var err error
@@ -287,16 +311,19 @@ func buildShowCreateView(stmt *tree.ShowCreateView, ctx CompilerContext) (*Plan,
 	if err != nil {
 		return nil, err
 	}
-	if tableDef == nil || tableDef.TableType != catalog.SystemViewRel {
+	if tableDef == nil {
 		return nil, moerr.NewInvalidInputf(ctx.GetContext(), "show view '%s' is not a valid view", tblName)
 	}
 	if err = ValidateSnapshotScope(snapshot, dbName, tblName, tableDef.DbId, SnapshotTableID(tableDef)); err != nil {
 		return nil, err
 	}
-	var viewStr string
-	if tableDef.TableType == catalog.SystemViewRel {
-		viewStr = tableDef.ViewSql.View
+	if tableDef.TableType == catalog.SystemMaterializedRel {
+		return buildShowCreateMaterializedView(tblName, tableDef, obj, snapshot, ctx, false)
 	}
+	if tableDef.TableType != catalog.SystemViewRel {
+		return nil, moerr.NewInvalidInputf(ctx.GetContext(), "show view '%s' is not a valid view", tblName)
+	}
+	viewStr := tableDef.ViewSql.View
 
 	var viewData ViewData
 	err = json.Unmarshal([]byte(viewStr), &viewData)
