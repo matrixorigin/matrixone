@@ -58,20 +58,23 @@ DROP TABLE t1;
 #INSERT
 DROP TABLE if exists t1;
 #create table t1 (a int primary key, b int, c int, d timestamp default current_timestamp);
-create table t1 (a int primary key, b int, c int, d timestamp);
-insert into t1 select 1,1,1,utc_timestamp();
-insert into t1 select 2,0,0,null;
-select a,b,c,year(d) from t1;
+-- Capture the UTC year at insert time so a later read can cross New Year.
+create table t1 (a int primary key, b int, c int, d timestamp, expected_year int not null);
+insert into t1 select 1,1,1,utc_timestamp(),year(utc_date());
+insert into t1 select 2,0,0,null,year(utc_date());
+-- @metacmp(true)
+select a,b,c,year(d) - expected_year as year_delta from t1 order by a;
 DROP TABLE t1;
 
 
 #比较运算,数据类型
 
-CREATE TABLE t1 (a TIMESTAMP);
-INSERT INTO t1 select (utc_timestamp());
-INSERT INTO t1 select (utc_timestamp());
-INSERT INTO t1 select (utc_timestamp());
-SELECT year(a) FROM t1 WHERE a > '2008-01-01';
+CREATE TABLE t1 (a TIMESTAMP, expected_year INT NOT NULL);
+INSERT INTO t1 SELECT utc_timestamp(), year(utc_date());
+INSERT INTO t1 SELECT utc_timestamp(), year(utc_date());
+INSERT INTO t1 SELECT utc_timestamp(), year(utc_date());
+-- @metacmp(true)
+SELECT year(a) - expected_year AS year_delta FROM t1 WHERE a > '2008-01-01';
 DROP TABLE t1;
 
 
