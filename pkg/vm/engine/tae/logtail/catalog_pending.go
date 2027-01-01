@@ -48,53 +48,116 @@ var catalogRowColumns = [...]uint16{
 	catalog2.MO_TABLES_LOGICAL_ID_IDX,
 }
 
+// One transaction can write adjacent rows. Keep the original row offsets:
+// commit order need not be monotonic and aborted rows can split a run.
+type catalogRun struct {
+	at         types.TS
+	first, end uint32
+}
+
+const catalogRunSize = types.TxnTsSize + 2*4
+
+// ReadOneBlockAllColumns decodes into independent Go-owned buffers.
+// A cached projection is immutable, so rollback just restores the old map.
 type catalogProjection struct {
-	data   *batch.Batch
-	width  int
-	aborts *vector.Vector
+	cols            []*vector.Vector
+	commits, aborts *vector.Vector
+	runs            []catalogRun
 }
 
-func (p *catalogProjection) close() {
-	if p != nil && p.data != nil {
-		p.data.Clean(engine.DebugAllocator)
-	}
-}
-
-// Ordinary mo_tables rows only cancel a DROP at the same or an earlier
-// timestamp. Keep their IDs and visibility columns across checkpoint scans.
-// A block containing catalog or explicitly registered tables needs all fields.
-func (p *catalogProjection) trimTableRows(sm *SnapshotMeta) {
-	for row := 0; row < p.data.RowCount(); row++ {
-		if p.data.Vecs[4].UnsafeGetStringAt(row) == catalog2.MO_CATALOG ||
-			sm.isSpecialLocked(vector.GetFixedAtNoTypeCheck[uint64](p.data.Vecs[0], row)) {
-			return
+func (p *catalogProjection) spans(yield func(catalogRun) bool) {
+	if p.runs != nil {
+		for _, run := range p.runs {
+			if !yield(run) {
+				return
+			}
 		}
+		return
 	}
-	for _, col := range p.data.Vecs[1:p.width] {
-		col.Free(engine.DebugAllocator)
-	}
-	p.data.Vecs = slices.Delete(p.data.Vecs, 1, p.width)
-	p.width = 1
-}
-
-func (p *catalogProjection) visit(
-	start, end types.TS,
-	apply func([]*vector.Vector, int, types.TS) error,
-) (bool, error) {
-	commit := p.data.Vecs[p.width]
-	pending := false
-	for row := 0; row < p.data.RowCount(); row++ {
-		if p.aborts != nil && vector.GetFixedAtNoTypeCheck[bool](p.aborts, row) {
+	var run catalogRun
+	times := vector.MustFixedColWithTypeCheck[types.TS](p.commits)
+	for i := range p.commits.Length() {
+		if p.aborts != nil && vector.GetFixedAtNoTypeCheck[bool](p.aborts, i) {
 			continue
 		}
-		at := vector.GetFixedAtNoTypeCheck[types.TS](commit, row)
-		if at.GT(&end) {
-			pending = true
+		at := times[0]
+		if len(times) > 1 {
+			at = times[i]
+		}
+		if run.end != uint32(i) || run.at != at {
+			if run.end > 0 && !yield(run) {
+				return
+			}
+			run = catalogRun{first: uint32(i), at: at}
+		}
+		run.end = uint32(i + 1)
+	}
+	if run.end > 0 {
+		yield(run)
+	}
+}
+
+func (p *catalogProjection) visibilitySize() int {
+	if p.runs != nil {
+		return len(p.runs) * catalogRunSize
+	}
+	size := p.commits.Size()
+	if p.aborts != nil {
+		size += p.aborts.Size()
+	}
+	return size
+}
+
+// Retain row identity for ALTER detection. Only future special rows need
+// the other columns. Keep dense timestamps if runs would cost more.
+func (p *catalogProjection) compact(sm *SnapshotMeta, end types.TS, pending int) {
+	full := len(p.cols) != len(catalogRowColumns)
+	var runs []catalogRun
+	if pending*catalogRunSize < p.visibilitySize() {
+		runs = make([]catalogRun, 0, pending)
+	}
+	for run := range p.spans {
+		if full && runs == nil {
+			break
+		}
+		if !run.at.GT(&end) {
 			continue
 		}
-		if !at.LT(&start) {
-			if err := apply(p.data.Vecs[:p.width], row, at); err != nil {
-				return false, err
+		if runs != nil {
+			runs = append(runs, run)
+		}
+		if !full {
+			for row := int(run.first); row < int(run.end); row++ {
+				if p.cols[4].UnsafeGetStringAt(row) == catalog2.MO_CATALOG ||
+					sm.isSpecialLocked(vector.GetFixedAtNoTypeCheck[uint64](p.cols[0], row)) {
+					full = true
+					break
+				}
+			}
+		}
+	}
+	if runs != nil {
+		p.runs, p.commits, p.aborts = runs, nil, nil
+	}
+	if !full {
+		p.cols = p.cols[:1]
+	}
+	p.cols = slices.Clone(p.cols)
+}
+
+func (p *catalogProjection) visit(start, end types.TS, apply func([]*vector.Vector, int, types.TS) error) (int, error) {
+	pending := 0
+	for run := range p.spans {
+		if run.at.GT(&end) {
+			pending++
+			continue
+		}
+		if run.at.LT(&start) {
+			continue
+		}
+		for row := int(run.first); row < int(run.end); row++ {
+			if err := apply(p.cols, row, run.at); err != nil {
+				return 0, err
 			}
 		}
 	}
@@ -165,21 +228,11 @@ func readCatalogProjection(
 			bat.Clean(engine.DebugAllocator)
 			return nil, moerr.NewInternalError(ctx, "invalid mo_tables abort column")
 		}
-		if abortVec.IsConstNull() {
+		if abortVec.IsConstNull() || !slices.Contains(vector.MustFixedColWithTypeCheck[bool](abortVec), true) {
 			abortVec = nil
 		}
 	}
-	return &catalogProjection{data: bat, width: len(columns), aborts: abortVec}, nil
-}
-
-func closeUnusedCatalogProjections(
-	old, current map[objectio.ObjectStats]*catalogProjection,
-) {
-	for stats, projection := range old {
-		if current[stats] != projection {
-			projection.close()
-		}
-	}
+	return &catalogProjection{cols: bat.Vecs[:len(columns)], commits: commitVec, aborts: abortVec}, nil
 }
 
 func recordCatalogObject(index catalogObjectIndex, stats objectio.ObjectStats, create, drop types.TS) {

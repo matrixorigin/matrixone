@@ -689,7 +689,6 @@ func (sm *SnapshotMeta) RestoreFrom(snapshot *SnapshotMeta) {
 	state := snapshot.cloneStateLocked()
 	snapshot.RUnlock()
 	sm.Lock()
-	closeUnusedCatalogProjections(sm.catalogProjections, nil)
 	sm.restoreStateLocked(state)
 	sm.Unlock()
 }
@@ -786,7 +785,7 @@ func (sm *SnapshotMeta) updateTableInfo(
 		}
 	}
 
-	// Update owns rollback and releases the projections not reused by this scan.
+	// Only carry projections for objects that still have work after this scan.
 	previous := sm.catalogProjections
 	sm.catalogProjections = make(map[objectio.ObjectStats]*catalogProjection)
 	remaining := catalogProjectionBudget
@@ -797,7 +796,12 @@ func (sm *SnapshotMeta) updateTableInfo(
 		if kind == ckputil.ObjectType_Tombstone {
 			index, columns = sm.pendingCatalog.tombstones, objectio.TombstoneSeqnums_CN_Created
 		}
-		projection := previous[info.stats]
+		projection, known := previous[info.stats]
+		// A nil entry records that this block only needs table IDs. Even
+		// under cache pressure, avoid fetching its names, keys and metadata.
+		if known && projection == nil {
+			columns = columns[:1]
+		}
 		fresh := projection == nil
 		if fresh {
 			var err error
@@ -807,23 +811,27 @@ func (sm *SnapshotMeta) updateTableInfo(
 			}
 		}
 		pending, err := projection.visit(scanStart, endts, apply)
-		if err == nil && pending {
-			if fresh && kind == ckputil.ObjectType_Data {
-				projection.trimTableRows(sm)
-			}
-			if size := projection.data.Size(); size <= remaining {
-				sm.catalogProjections[info.stats] = projection
-				remaining -= size
-				return nil
-			}
+		if err != nil {
+			return err
+		}
+		if pending == 0 {
+			delete(index, *info.stats.ObjectName().ObjectId())
+			return nil
 		}
 		if fresh {
-			projection.close()
+			projection.compact(sm, endts, pending)
 		}
-		if err == nil && !pending {
-			delete(index, *info.stats.ObjectName().ObjectId())
+		size := projection.visibilitySize()
+		for _, col := range projection.cols {
+			size += col.Size()
 		}
-		return err
+		if size <= remaining {
+			sm.catalogProjections[info.stats] = projection
+			remaining -= size
+		} else if len(projection.cols) == 1 {
+			sm.catalogProjections[info.stats] = nil
+		}
+		return nil
 	}
 
 	deleteRows := make([]tombstone, 0)
@@ -1016,12 +1024,9 @@ func (sm *SnapshotMeta) Update(
 	previous := sm.cloneStateLocked()
 	defer func() {
 		if err != nil {
-			closeUnusedCatalogProjections(sm.catalogProjections, previousProjections)
 			sm.restoreStateLocked(previous)
 			sm.catalogProjections = previousProjections
-			return
 		}
-		closeUnusedCatalogProjections(previousProjections, sm.catalogProjections)
 	}()
 
 	start := time.Now()
@@ -1782,7 +1787,6 @@ func (sm *SnapshotMeta) SetTid(tid uint64) {
 	sm.Lock()
 	defer sm.Unlock()
 	// A newly registered table may need columns omitted from the cache.
-	closeUnusedCatalogProjections(sm.catalogProjections, nil)
 	sm.catalogProjections = nil
 	sm.snapshotTableIDs[tid] = struct{}{}
 }
@@ -2005,7 +2009,6 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 	for id := range next.snapshotTableIDs {
 		sm.snapshotTableIDs[id] = struct{}{}
 	}
-	closeUnusedCatalogProjections(sm.catalogProjections, nil)
 	// The 4.2.10 account index includes live tables. Validate ownership
 	// against that full index before leaving ordinary live rows to mo_tables.
 	for id, table := range sm.tableIDIndex {

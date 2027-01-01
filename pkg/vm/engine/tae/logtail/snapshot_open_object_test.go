@@ -42,6 +42,7 @@ type moTablesRow struct {
 	dbName, name string
 	ts           int64
 	row          types.Rowid
+	aborted      bool
 }
 
 // moTablesObject is an appendable object of mo_tables.
@@ -116,7 +117,7 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 			require.NoError(m.t, vector.AppendAny(bat.Vecs[i], value, value == nil, m.mp))
 		}
 		require.NoError(m.t, vector.AppendFixed(bat.Vecs[len(typs)], types.BuildTS(row.ts, 0), false, m.mp))
-		require.NoError(m.t, vector.AppendFixed(bat.Vecs[len(typs)+1], false, false, m.mp))
+		require.NoError(m.t, vector.AppendFixed(bat.Vecs[len(typs)+1], row.aborted, false, m.mp))
 	}
 	bat.SetRowCount(len(rows))
 	seqnums = append(seqnums, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT)
@@ -376,6 +377,33 @@ func TestPendingCatalogUsesLastAppliedCommit(t *testing.T) {
 	require.Equal(t, types.BuildTS(17, 0), m.dropAt(1002))
 	require.Equal(t, uint64(1003), m.sm.pitr.tid)
 	require.Equal(t, types.BuildTS(16, 0), m.sm.tableIDIndex[1003].createAt)
+}
+
+// A single transaction can drop several tables. Aborted rows split a
+// group, and a later physical row may belong to an earlier checkpoint.
+func TestPendingCatalogDeleteVisibility(t *testing.T) {
+	m := newMoTablesTest(t)
+	times := []int64{15, 15, 15, 15, 25, 15, 15}
+	rows := make([]moTablesRow, len(times))
+	for i := range rows {
+		rows[i] = moTablesRow{tid: 1001 + uint64(i), ts: 1}
+	}
+	data := m.object(ckputil.ObjectType_Data, 1, 0, rows...)
+	deletes := make([]moTablesRow, len(times))
+	for i, at := range times {
+		deletes[i] = data.deleteOf(uint32(i), at)
+	}
+	deletes[2].aborted = true
+	m.scan(1, 10, data, m.object(ckputil.ObjectType_Tombstone, 5, 0, deletes...))
+	m.scan(11, 15)
+	for _, id := range []uint64{1001, 1002, 1004, 1006, 1007} {
+		require.Equal(t, types.BuildTS(15, 0), m.dropAt(id))
+	}
+	require.Zero(t, m.dropAt(1003))
+	require.Zero(t, m.dropAt(1005))
+	m.scan(16, 25)
+	require.Equal(t, types.BuildTS(25, 0), m.dropAt(1005))
+	require.Zero(t, m.dropAt(1003))
 }
 
 func TestSnapshotMetaRestoreReloadsPendingCatalogProjection(t *testing.T) {
