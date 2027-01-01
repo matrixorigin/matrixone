@@ -31,6 +31,7 @@ import (
 
 func TestInspectVectorFixedWidthSketch(t *testing.T) {
 	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
 	typ := types.T_int64.ToType()
 	flat, nullable := vector.NewVec(typ), vector.NewVec(typ)
 	defer flat.Free(mp)

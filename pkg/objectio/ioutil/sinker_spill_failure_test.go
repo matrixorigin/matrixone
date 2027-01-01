@@ -432,7 +432,8 @@ func TestSpillSortedBlockBoundaries(t *testing.T) {
 		{"overlap", block / 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mp := testutil.NewProc(t).Mp()
+			mp := mpool.MustNewZeroNoFixed()
+			defer mpool.DeleteMPool(mp)
 			attrs, typs, _ := mockSchema(2, 1)
 			pool := &panicFetchBuffer{ownershipBuffer: &ownershipBuffer{
 				IBatchBuffer: containers.NewOneSchemaBatchBuffer(mpool.MB, attrs, typs, true),
