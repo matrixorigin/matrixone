@@ -35,6 +35,28 @@ grant select on table show_meta_db.allowed to show_meta_role;
 -- @session:id=2&user=show_meta_acc:show_meta_user:show_meta_role&password=111
 show columns from show_meta_db.allowed;
 execute meta_tables;
+-- @session
+-- @session:id=1&user=show_meta_acc:admin&password=111
+create role meta_parent, meta_leaf;
+grant meta_parent to show_meta_role;
+grant meta_leaf to meta_parent;
+create database other_meta_db;
+grant show tables on database other_meta_db to meta_leaf;
+-- @session
+-- @session:id=2&user=show_meta_acc:show_meta_user:show_meta_role&password=111
+execute meta_tables;
+-- @session
+-- @session:id=1&user=show_meta_acc:admin&password=111
+grant show tables on database show_meta_db to meta_leaf;
+-- @session
+-- @session:id=2&user=show_meta_acc:show_meta_user:show_meta_role&password=111
+execute meta_tables;
+-- @session
+-- @session:id=1&user=show_meta_acc:admin&password=111
+revoke meta_leaf from meta_parent;
+-- @session
+-- @session:id=2&user=show_meta_acc:show_meta_user:show_meta_role&password=111
+execute meta_tables;
 deallocate prepare meta_tables;
 -- @session
 drop account show_meta_acc;

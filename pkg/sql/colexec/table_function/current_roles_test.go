@@ -18,7 +18,10 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -27,45 +30,96 @@ func TestCurrentRoleGrantQueryBoundsDistinctResults(t *testing.T) {
 	require.Equal(t, "SELECT DISTINCT cast(granted_id AS bigint) FROM mo_catalog.mo_role_grant WHERE grantee_id IN (1,2) LIMIT 4097", buildCurrentRoleGrantQuery([]int64{1, 2}))
 }
 
-func TestCurrentRoleClosureMultipleRoots(t *testing.T) {
-	edges := map[int64][]int64{1: {3}, 2: {3, 4}, 3: {1, 4}, 4: {}}
-	calls := map[int64]int{}
-	expand := func(_ *process.Process, frontier []int64, visit func(int64) error) error {
-		for _, id := range frontier {
-			calls[id]++
-			for _, child := range edges[id] {
-				if err := visit(child); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+func roleRows(t *testing.T, proc *process.Process, cols ...[]int64) executor.Result {
+	t.Helper()
+	typs := make([]types.Type, len(cols))
+	for i := range typs {
+		typs[i] = types.T_int64.ToType()
 	}
-	roles, err := currentRoleClosure(nil, []int64{1, 2, 1}, expand)
+	result := executor.NewMemResult(typs, proc.Mp())
+	result.NewBatchWithRowCount(len(cols[0]))
+	for i, col := range cols {
+		require.NoError(t, executor.AppendFixedRows(result, i, col))
+	}
+	return result.GetResult()
+}
+
+func TestCurrentRoleClosureMultipleRoots(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	calls := 0
+	run := func(_ *process.Process, sql string) (executor.Result, error) {
+		calls++
+		switch calls {
+		case 1:
+			require.Contains(t, sql, "IN (1,2)")
+			return roleRows(t, proc, []int64{3, 4}), nil
+		case 2:
+			require.Contains(t, sql, "LIMIT 4097")
+			// Diamond, cycle and unrelated grant. Only reachable IDs may escape.
+			return roleRows(t, proc, []int64{3, 4, 5, 6, 9}, []int64{5, 5, 6, 1, 10}), nil
+		default:
+			t.Fatal("unexpected extra catalog read")
+			return executor.Result{}, nil
+		}
+	}
+	roles, err := currentRoleClosure(proc, []int64{1, 2, 1}, run)
 	require.NoError(t, err)
-	require.Equal(t, []int64{1, 2, 3, 4}, roles)
-	require.Equal(t, map[int64]int{1: 1, 2: 1, 3: 1, 4: 1}, calls)
+	require.Equal(t, []int64{1, 2, 3, 4, 5, 6}, roles)
+}
+
+func TestCurrentRoleClosureTruncatedGraph(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	calls := 0
+	roles, err := currentRoleClosure(proc, []int64{1}, func(_ *process.Process, sql string) (executor.Result, error) {
+		calls++
+		switch calls {
+		case 1:
+			return roleRows(t, proc, []int64{2}), nil
+		case 2:
+			// A partial result must not be used to decide membership.
+			ids := make([]int64, currentRoleClosureMaxRoles+1)
+			for i := range ids {
+				ids[i] = int64(i + 10)
+			}
+			return roleRows(t, proc, ids, ids), nil
+		case 3:
+			require.Contains(t, sql, "IN (2)")
+			return roleRows(t, proc, []int64{3}), nil
+		default:
+			require.Contains(t, sql, "IN (3)")
+			return executor.Result{}, nil
+		}
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2, 3}, roles)
+	require.Equal(t, 4, calls)
 }
 
 func TestCurrentRoleClosureLimitAndCancellation(t *testing.T) {
+	proc := testutil.NewProcess(t)
 	roots := make([]int64, currentRoleClosureMaxRoles+1)
 	for i := range roots {
 		roots[i] = int64(i)
 	}
-	expand := func(_ *process.Process, _ []int64, _ func(int64) error) error { return nil }
-	roles, err := currentRoleClosure(nil, roots[:currentRoleClosureMaxRoles], expand)
+	empty := func(_ *process.Process, _ string) (executor.Result, error) { return executor.Result{}, nil }
+	roles, err := currentRoleClosure(proc, roots[:currentRoleClosureMaxRoles], empty)
 	require.NoError(t, err)
 	require.Len(t, roles, currentRoleClosureMaxRoles)
-	_, err = currentRoleClosure(nil, roots, expand)
+	_, err = currentRoleClosure(proc, roots, empty)
 	require.Error(t, err)
-	_, err = currentRoleClosure(nil, roots[:currentRoleClosureMaxRoles], func(_ *process.Process, _ []int64, visit func(int64) error) error {
-		return visit(int64(currentRoleClosureMaxRoles))
+	_, err = currentRoleClosure(proc, roots[:currentRoleClosureMaxRoles], func(_ *process.Process, _ string) (executor.Result, error) {
+		return roleRows(t, proc, []int64{currentRoleClosureMaxRoles}), nil
 	})
 	require.Error(t, err)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err = currentRoleClosure(&process.Process{Ctx: ctx}, []int64{1}, expand)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	proc.Ctx = ctx
+	roles, err = currentRoleClosure(proc, []int64{1}, func(_ *process.Process, _ string) (executor.Result, error) {
+		cancel()
+		return executor.Result{}, nil
+	})
 	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, roles)
 }
 
 func TestValidateCurrentRoleContext(t *testing.T) {
