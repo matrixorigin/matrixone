@@ -15,7 +15,9 @@
 package versions
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -30,6 +32,24 @@ func AddUpgradeTenantTask(
 	fromAccountID int32,
 	toAccountID int32,
 	txn executor.TxnExecutor) error {
+	return AddUpgradeTenantTasks(upgradeID, version, [][2]int32{{fromAccountID, toAccountID}}, txn)
+}
+
+// AddUpgradeTenantTasks adds a task for each range of accounts, first and last
+// one included.
+func AddUpgradeTenantTasks(
+	upgradeID uint64,
+	version string,
+	ranges [][2]int32,
+	txn executor.TxnExecutor) error {
+	var values strings.Builder
+	for i, r := range ranges {
+		if i > 0 {
+			values.WriteString(", ")
+		}
+		fmt.Fprintf(&values, "(%d, '%s', %d, %d, %d, current_timestamp(), current_timestamp())",
+			upgradeID, version, r[0], r[1], No)
+	}
 	sql := fmt.Sprintf(`insert into %s (
 			upgrade_id,
 			target_version,
@@ -37,13 +57,9 @@ func AddUpgradeTenantTask(
 			to_account_id,
 			ready,
 			create_at,
-			update_at) values (%d, '%s', %d, %d, %d, current_timestamp(), current_timestamp())`,
+			update_at) values %s`,
 		catalog.MOUpgradeTenantTable,
-		upgradeID,
-		version,
-		fromAccountID,
-		toAccountID,
-		No)
+		values.String())
 	res, err := txn.Exec(sql, executor.StatementOption{})
 	if err != nil {
 		return err
@@ -204,7 +220,7 @@ func GetUpgradeTenantTasks(
 			from, to)
 		res, err = txn.Exec(sql, executor.StatementOption{}.WithWaitPolicy(lock.WaitPolicy_FastFail))
 		if err != nil {
-			if isConflictError(err) {
+			if IsConflictError(err) {
 				// Zero wraps a conflict at MaxInt32 back to the first range.
 				next, _ := nextUpgradeTenantTaskAfter(to)
 				return 0, nil, nil, hasDeletedTenantTasks, &TenantTaskConflict{NextAccountID: next, Err: err}
@@ -299,6 +315,106 @@ func UpgradeTenantVersion(
 	return nil
 }
 
-func isConflictError(err error) bool {
-	return moerr.IsMoErrCode(err, moerr.ErrLockConflict)
+func IsConflictError(err error) bool {
+	return hasErrorCode(err, moerr.ErrLockConflict)
+}
+
+func IsLockWaitTimeout(err error) bool {
+	return hasErrorCode(err, moerr.ErrLockWaitTimeout)
+}
+
+func hasErrorCode(err error, code uint16) bool {
+	// The error of the rollback can be joined to that of the lock.
+	var e *moerr.Error
+	return errors.As(err, &e) && moerr.IsMoErrCode(e, code)
+}
+
+// HasUnreadyTaskOfTenant returns true if the task of the account's range is not
+// complete. An account that is newer than the upgrade is in no range.
+func HasUnreadyTaskOfTenant(upgradeID uint64, tenantID int32, txn executor.TxnExecutor) (bool, error) {
+	ids, err := readTaskIDs(fmt.Sprintf(
+		"select id from %s where upgrade_id = %d and ready = %d and from_account_id <= %d and to_account_id >= %d limit 1",
+		catalog.MOUpgradeTenantTable, upgradeID, No, tenantID, tenantID), txn)
+	return len(ids) != 0, err
+}
+
+// GetUnreadyUpgradeTenantTasks returns the IDs of all tasks that are not complete.
+func GetUnreadyUpgradeTenantTasks(upgradeID uint64, txn executor.TxnExecutor) ([]uint64, error) {
+	return readTaskIDs(fmt.Sprintf("select id from %s where upgrade_id = %d and ready = %d",
+		catalog.MOUpgradeTenantTable, upgradeID, No), txn)
+}
+
+func readTaskIDs(sql string, txn executor.TxnExecutor) ([]uint64, error) {
+	res, err := txn.Exec(sql, executor.StatementOption{})
+	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
+	var ids []uint64
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		ids = append(ids, vector.MustFixedColWithTypeCheck[uint64](cols[0])[:rows]...)
+		return true
+	})
+	return ids, nil
+}
+
+// ClaimUpgradeTenantTask locks the row of a task until the end of the transaction
+// and returns the accounts of its range, without a lock of theirs. The result is
+// nil if the task is complete. If another worker has it, the claim waits up to the
+// lock wait timeout of the transaction, or without wait fails with a conflict.
+func ClaimUpgradeTenantTask(taskID uint64, wait bool, txn executor.TxnExecutor) ([]int32, error) {
+	options := executor.StatementOption{}
+	if !wait {
+		options = options.WithWaitPolicy(lock.WaitPolicy_FastFail)
+	}
+	res, err := txn.Exec(fmt.Sprintf("select from_account_id, to_account_id, ready from %s where id = %d for update",
+		catalog.MOUpgradeTenantTable, taskID), options)
+	if err != nil {
+		return nil, err
+	}
+	var from, to, ready int32
+	loaded, _ := readSingleRow(res, func(cols []*vector.Vector) {
+		from = vector.GetFixedAtWithTypeCheck[int32](cols[0], 0)
+		to = vector.GetFixedAtWithTypeCheck[int32](cols[1], 0)
+		ready = vector.GetFixedAtWithTypeCheck[int32](cols[2], 0)
+	})
+	res.Close()
+	if !loaded || ready == Yes {
+		return nil, nil
+	}
+	res, err = txn.Exec(fmt.Sprintf("select account_id from mo_account where account_id >= %d and account_id <= %d",
+		from, to), executor.StatementOption{})
+	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
+	tenants := []int32{}
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		tenants = append(tenants, vector.MustFixedColWithTypeCheck[int32](cols[0])[:rows]...)
+		return true
+	})
+	return tenants, nil
+}
+
+// UpdateReadyTenants adds the accounts of a completed task to the ready accounts
+// of the upgrade. The tasks decide when it is complete: accounts can be dropped
+// or restored while it runs.
+func UpdateReadyTenants(upgradeID uint64, count int32, txn executor.TxnExecutor) error {
+	upgrade, err := GetUpgradeVersionForUpdateByID(upgradeID, txn)
+	if err != nil || upgrade.State != StateUpgradingTenant {
+		return err
+	}
+	unready, err := HasUnreadyUpgradeTenantTasks(upgradeID, txn)
+	if err != nil {
+		return err
+	}
+	ready := upgrade.TotalTenant
+	if unready {
+		ready = max(min(upgrade.ReadyTenant+count, upgrade.TotalTenant-1), 0)
+	}
+	if ready == upgrade.ReadyTenant {
+		return nil
+	}
+	upgrade.ReadyTenant = ready
+	return UpdateVersionUpgradeTasks(upgrade, txn)
 }
