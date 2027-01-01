@@ -69,6 +69,8 @@ func firstError(err1 error, err2 error) error {
 type Service struct {
 	cfg         Config
 	runtime     runtime.Runtime
+	security    *morpc.Security
+	refusals    *logutil.RateLimitedLogger
 	store       *store
 	server      morpc.RPCServer
 	pool        *sync.Pool
@@ -114,6 +116,10 @@ func NewService(
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	security, err := morpc.NewLogSecurity(cfg.Security)
+	if err != nil {
+		return nil, err
+	}
 	configKVMap, _ := dumpLogConfig(cfg)
 	opts = append(opts, WithConfigData(configKVMap))
 
@@ -140,6 +146,8 @@ func NewService(
 	if service.runtime == nil {
 		service.runtime = runtime.DefaultRuntime()
 	}
+	service.security = security
+	service.refusals = logutil.NewRateLimitedLogger(service.runtime.Logger().RawLogger())
 
 	tnservice.InitCheckState(cfg.UUID)
 
@@ -204,6 +212,7 @@ func NewService(
 			}
 		})),
 		morpc.WithServerLogger(service.runtime.Logger().RawLogger()),
+		morpc.WithServerSecurity(security),
 	)
 	if err != nil {
 		return nil, err
@@ -317,7 +326,14 @@ func (s *Service) handleRPCRequest(
 		panic("unexpected message type")
 	}
 	defer rr.Release()
-	resp, records := s.handle(ctx, rr.Request, rr.GetPayloadField())
+	var resp pb.Response
+	var records pb.LogRecordResponse
+	if err := s.checkComputeGroup(rr.Request, cs); err != nil {
+		resp = getResponse(rr.Request)
+		resp.ErrorCode, resp.ErrorMessage = toErrorCode(err)
+	} else {
+		resp, records = s.handle(ctx, rr.Request, rr.GetPayloadField())
+	}
 	if resp.ErrorCode == 0 && s.shouldDropLogServiceReply(ctx, rr.Method) {
 		return nil
 	}
@@ -330,6 +346,22 @@ func (s *Service) handleRPCRequest(
 	response.Response = resp
 	response.payload = recs
 	return cs.Write(ctx, response)
+}
+
+// checkComputeGroup refuses the heartbeat of a CN whose certificate is not for the
+// compute group in it, so that the CN does not join the group.
+func (s *Service) checkComputeGroup(req pb.Request, cs morpc.ClientSession) error {
+	if req.Method != pb.CN_HEARTBEAT || req.CNHeartbeat == nil {
+		return nil
+	}
+	hb := req.CNHeartbeat
+	err := s.security.CheckPeerGroup(cs, morpc.CertGroup{Account: hb.ComputeGroupAccount, Name: hb.ComputeGroup})
+	if err != nil {
+		v2.CNHeartbeatRecvFailureCounter.Inc()
+		s.refusals.Error("refuse-cn", "CN heartbeat refused",
+			zap.String("cn", hb.UUID), zap.String("remote", cs.RemoteAddress()), zap.Error(err))
+	}
+	return err
 }
 
 func (s *Service) handle(ctx context.Context, req pb.Request,

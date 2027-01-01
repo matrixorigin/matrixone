@@ -170,7 +170,11 @@ func BuildSegmentFromDocs(id string, pkType int32, docs []Doc, tok tokenizer.Tok
 // segment) and runs an NL exact-phrase search — the convenience entry point that
 // mirrors MATCH(col) AGAINST('query') in natural-language mode.
 func (s *Segment) SearchText(query []byte, tok tokenizer.Tokenizer, algo ScoreAlgo, k int) ([]Result, error) {
-	return s.SearchPhrase(tokenizePhraseSlots(tok, query), algo, k), nil
+	slots, err := tokenizePhraseSlots(tok, query)
+	if err != nil {
+		return nil, err
+	}
+	return s.SearchPhrase(slots, algo, k), nil
 }
 
 // TokenizedDoc is a document already tokenized into an ordered term slice (the

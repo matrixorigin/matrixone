@@ -577,7 +577,10 @@ func classifyCDCTargetGeneration(
 		// revalidation. Denied, absent, unknown, incomplete, ambiguous or
 		// generated SHOW states fail closed before the first acknowledgement.
 		if !CDCSourceHasGeneratedColumn(visible) {
-			return classifyShowColumnsOrdinary(ctx, queryer, info, visible, contract)
+			if err := verifyShowColumns(ctx, queryer, info, visible, contract); err != nil {
+				return nil, err
+			}
+			return contract, nil
 		}
 		rows, err := queryer.QueryContext(ctx, fmt.Sprintf(
 			"CALL mo_cdc_target_generation_signature('%s', '%s')",
@@ -1006,6 +1009,7 @@ func verifyCDCTargetTableWithQuery(
 	if err != nil {
 		return retryableCDCTargetMetadataError(err)
 	}
+	var ambiguousTinyInt bool
 	columnCount := 0
 	for rows.Next() {
 		var name, typ string
@@ -1014,13 +1018,23 @@ func verifyCDCTargetTableWithQuery(
 		if err = rows.Scan(&name, &typ, &collation, &numericScale); err != nil {
 			break
 		}
-		if columnCount >= len(visible) || name != visible[columnCount].GetOriginCaseName() ||
-			!cdcTargetColumnTypeMatches(visible[columnCount].Typ, typ, sinkType, numericScale) {
+		if columnCount >= len(visible) || name != visible[columnCount].GetOriginCaseName() {
 			err = moerr.NewInternalErrorf(ctx, "CDC target %s.%s column %d differs from source generation %d",
 				info.SinkDbName, info.SinkTblName, columnCount+1, info.SourceTblId)
 			break
 		}
-		if expected := expectedCDCTargetCollation(visible[columnCount].Typ); expected != "" &&
+		source := visible[columnCount].Typ
+		// MO exposes both BOOL and signed TINYINT(1) as tinyint(1).
+		// Defer only this ambiguity to the physical type in SHOW.
+		if sinkType == CDCSinkType_MO && strings.EqualFold(strings.TrimSpace(typ), "tinyint(1)") &&
+			(types.T(source.Id) == types.T_bool || types.T(source.Id) == types.T_int8) {
+			ambiguousTinyInt = true
+		} else if !cdcTargetColumnTypeMatches(source, typ, sinkType, numericScale) {
+			err = moerr.NewInternalErrorf(ctx, "CDC target %s.%s column %d differs from source generation %d",
+				info.SinkDbName, info.SinkTblName, columnCount+1, info.SourceTblId)
+			break
+		}
+		if expected := expectedCDCTargetCollation(source); expected != "" &&
 			(!collation.Valid || !strings.EqualFold(collation.String, expected)) {
 			err = moerr.NewInternalErrorf(ctx, "CDC target %s.%s column %d collation differs from source generation %d",
 				info.SinkDbName, info.SinkTblName, columnCount+1, info.SourceTblId)
@@ -1041,6 +1055,14 @@ func verifyCDCTargetTableWithQuery(
 	if columnCount != len(visible) {
 		return moerr.NewInternalErrorf(ctx, "CDC target %s.%s has %d columns; expected %d",
 			info.SinkDbName, info.SinkTblName, columnCount, len(visible))
+	}
+	// Ordinary tables already read SHOW during generation classification.
+	// Generated tables use a signature instead, so resolve ambiguous types
+	// once under the same target lock before checking that signature.
+	if ambiguousTinyInt && CDCSourceHasGeneratedColumn(visible) {
+		if err := verifyShowColumns(ctx, queryer, info, visible, nil); err != nil {
+			return err
+		}
 	}
 	contract, err := classifyCDCTargetGeneration(ctx, queryer, info, sinkType, visible)
 	if err != nil {
@@ -1330,18 +1352,6 @@ func cdcTargetColumnTypeMatches(source plan.Type, target, sinkType string, numer
 		return source.Scale < 0 && !numericScale.Valid ||
 			source.Scale >= 0 && numericScale.Valid && numericScale.Int64 == int64(source.Scale)
 	}
-	// A current-generation MO target renders its physical-BOOL COLUMN_TYPE as
-	// the raw alias tinyint(1) (issue #31749), while a native MO integer
-	// target never renders a display width: types.FormatSQLColumnType ignores
-	// integer widths. The exact raw token therefore identifies a physical
-	// BOOL target alone, and it must be gated before the normalized want==got
-	// comparison, which strips the display width and would admit every
-	// tinyint source as a false positive. Only a native BOOL source may sink
-	// into the alias; legacy MO 'boolean'/'bool' spellings keep the normalized
-	// path below, and MySQL keeps its display-width-tolerant final arm.
-	if sinkType == CDCSinkType_MO && strings.EqualFold(strings.TrimSpace(target), "tinyint(1)") {
-		return types.T(source.Id) == types.T_bool
-	}
 	if want == got {
 		return true
 	}
@@ -1478,8 +1488,13 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 	s.executorMu.Lock()
 	defer s.executorMu.Unlock()
 
+	var err error
+	if cmd.commitDone != nil {
+		defer func() { cmd.commitDone <- normalizeMysqlSinkerError(err) }()
+	}
+
 	// Check error state - skip processing if error exists
-	if err := s.Error(); err != nil {
+	if err = s.Error(); err != nil {
 		logutil.Debug("cdc.mysql_sinker2.command_skipped_due_to_error",
 			zap.String("table", s.dbTblInfo.String()),
 			zap.String("command", cmd.String()),
@@ -1490,7 +1505,7 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 	}
 
 	// Validate command
-	if err := cmd.Validate(); err != nil {
+	if err = cmd.Validate(); err != nil {
 		logutil.Error("cdc.mysql_sinker2.invalid_command",
 			zap.String("table", s.dbTblInfo.String()),
 			zap.String("command", cmd.String()),
@@ -1501,7 +1516,6 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 	}
 
 	// Dispatch to appropriate handler
-	var err error
 	switch cmd.Type {
 	case CmdBegin:
 		logutil.Debug("cdc.mysql_sinker2.processing_begin",
@@ -1509,7 +1523,11 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 			zap.Int32("current-state", s.txnState.Load()))
 		err = s.handleBegin(ctx)
 	case CmdCommit:
-		err = s.handleCommit(ctx)
+		if cmd.commitDone != nil && (s.txnState.Load() != v2TxnStateActive || !s.executor.HasActiveTx()) {
+			err = moerr.NewInternalError(ctx, "CDC commit without an active transaction")
+		} else {
+			err = s.handleCommit(ctx)
+		}
 	case CmdRollback:
 		err = s.handleRollback(ctx)
 	case CmdInsertBatch:
@@ -2073,13 +2091,13 @@ func isWatermarkAheadOfOutput(
 }
 
 // sendCommand sends a command to the consumer goroutine
-func (s *mysqlSinker2) sendCommand(cmd *Command) {
+func (s *mysqlSinker2) sendCommand(cmd *Command) bool {
 	s.closeMutex.RLock()
 	if s.closed {
 		s.closeMutex.RUnlock()
 		// Clean up batch data in dropped commands
 		cmd.Close()
-		return
+		return false
 	}
 	cmdCh := s.cmdCh
 	closeCh := s.closeCh
@@ -2091,10 +2109,11 @@ func (s *mysqlSinker2) sendCommand(cmd *Command) {
 
 	select {
 	case cmdCh <- cmd:
+		return true
 	case <-closeCh:
 		// Clean up batch data in dropped commands
 		cmd.Close()
-		return
+		return false
 	case <-consumerDone:
 		// Run can stop on context/pause/cancel before Close is reached by the
 		// producer. Republish a terminal error here because rollback deliberately
@@ -2102,13 +2121,27 @@ func (s *mysqlSinker2) sendCommand(cmd *Command) {
 		// a command dropped after consumer exit could be mistaken for success.
 		s.setErrorIfNil(errMysqlSinkerConsumerStopped)
 		cmd.Close()
-		return
+		return false
 	}
 }
 
 // SendBegin queues a BEGIN transaction command
 func (s *mysqlSinker2) SendBegin() {
 	s.sendCommand(NewBeginCommand())
+}
+
+// commitAndWait obtains the result before Run can observe a later pause or
+// close signal. After admission the consumer owns completion of the command.
+func (s *mysqlSinker2) commitAndWait() error {
+	cmd := NewCommitCommand()
+	cmd.commitDone = make(chan error, 1)
+	if !s.sendCommand(cmd) {
+		if err := s.Error(); err != nil {
+			return err
+		}
+		return errMysqlSinkerConsumerStopped
+	}
+	return <-cmd.commitDone
 }
 
 // SendCommit queues a COMMIT transaction command

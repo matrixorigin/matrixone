@@ -27,10 +27,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/gossip"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -41,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/tnservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/util/status"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type operator struct {
@@ -171,7 +174,12 @@ func (op *operator) Close() error {
 		op.reset.fs = nil
 	}
 	if op.reset.rt != nil {
-		runtime.CompareAndDeleteServiceBasedRuntime(op.sid, op.reset.rt)
+		// The operator serializes restart. Only the owner that finished draining
+		// the CN may retire its service-ID keyed state, including on rollback.
+		if runtime.CompareAndDeleteServiceBasedRuntime(op.sid, op.reset.rt) && op.serviceType == metadata.ServiceType_CN {
+			frontend.ReleaseServerLevelVars(op.sid)
+			process.ReleaseCNExecutionResourceBudget(op.sid)
+		}
 		op.reset.rt = nil
 	}
 	op.reset.shutdownC = nil
@@ -237,6 +245,9 @@ func (op *operator) StartContext(parent context.Context) (err error) {
 	// configuration file is loaded. Revalidate the adjusted clock and
 	// authentication contract before creating any service-owned resources.
 	if err := op.cfg.validateClockConfiguration(); err != nil {
+		return err
+	}
+	if err := op.cfg.initHAKeeperSecurity(op.serviceType); err != nil {
 		return err
 	}
 	// Authentication validation applies frontend defaults. Preserve an explicit
@@ -514,7 +525,13 @@ func (op *operator) setupGossip() error {
 	if err != nil {
 		return err
 	}
+	// These clients only connect to other CNs.
+	security, err := morpc.NewCNSecurity(op.cfg.CN.Security, func(string) bool { return false })
+	if err != nil {
+		return err
+	}
 	for i := range op.cfg.FileServices {
+		security.Apply(&op.cfg.FileServices[i].Cache.RPC)
 		op.cfg.FileServices[i].Cache.KeyRouterFactory = gossipNode.DistKeyCacheGetter()
 		op.cfg.FileServices[i].Cache.QueryClient, err = client.NewQueryClient(
 			op.cfg.CN.UUID,
