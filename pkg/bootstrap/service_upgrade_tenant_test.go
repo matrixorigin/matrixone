@@ -746,6 +746,18 @@ func buildUpgradeVersionResult(
 	finalVersionOffset uint32,
 	upgradeOrder, upgradeCluster, upgradeTenant, totalTenant, readyTenant int32,
 ) executor.Result {
+	return buildUpgradeVersionResultIn(mpool.MustNewZero(), id, state, fromVersion, toVersion, finalVersionOffset,
+		upgradeOrder, upgradeCluster, upgradeTenant, totalTenant, readyTenant)
+}
+
+func buildUpgradeVersionResultIn(
+	mp *mpool.MPool,
+	id uint64,
+	state int32,
+	fromVersion, toVersion string,
+	finalVersionOffset uint32,
+	upgradeOrder, upgradeCluster, upgradeTenant, totalTenant, readyTenant int32,
+) executor.Result {
 	memRes := executor.NewMemResult(
 		[]types.Type{
 			types.New(types.T_uint64, 64, 0),
@@ -760,7 +772,7 @@ func buildUpgradeVersionResult(
 			types.New(types.T_int32, 32, 0),
 			types.New(types.T_int32, 32, 0),
 		},
-		mpool.MustNewZero(),
+		mp,
 	)
 	memRes.NewBatchWithRowCount(1)
 	executor.AppendFixedRows(memRes, 0, []uint64{id})
