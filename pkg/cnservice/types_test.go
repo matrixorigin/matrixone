@@ -21,10 +21,13 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap"
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
+	logservicepb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -66,6 +69,34 @@ memory-budget = "512KB"`, 0, true},
 			require.Equal(t, defaults.schemaCacheConfig(), cfg.CN.schemaCacheConfig())
 		})
 	}
+}
+
+func TestOpenTablesBudgetConfig(t *testing.T) {
+	const serviceID = "open-tables-budget-config"
+	rt := moruntime.DefaultRuntime()
+	moruntime.SetupServiceBasedRuntime(serviceID, rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(serviceID, rt) })
+	for config, want := range map[string]int{
+		"":                                    512 << 20,
+		"[cn.Engine]\nopen-tables-budget = 0": 0,
+		"[cn.Engine]\nopen-tables-budget = \"1GB\"": 1 << 30,
+	} {
+		var cfg struct{ CN Config }
+		meta, err := toml.Decode(config, &cfg)
+		require.NoError(t, err)
+		require.Empty(t, meta.Undecoded())
+		cfg.CN.UUID = serviceID
+		require.NoError(t, cfg.CN.Validate())
+		require.EqualValues(t, want, *cfg.CN.Engine.OpenTablesBudget)
+	}
+}
+
+func TestUnsubscribeIdleTimeConfig(t *testing.T) {
+	var cfg struct{ CN Config }
+	meta, err := toml.Decode("[cn.Engine]\nunsubscribe-idle-time = \"10m\"", &cfg)
+	require.NoError(t, err)
+	require.Empty(t, meta.Undecoded())
+	require.Equal(t, 10*time.Minute, cfg.CN.Engine.UnsubscribeIdleTime.Duration)
 }
 
 func TestCatalogUpgradeObjectLimitConfig(t *testing.T) {
@@ -344,4 +375,66 @@ address = "127.0.0.1:50051"
 `)
 	require.NoError(t, disabled.Validate(), "an endpoint does not enable the Python runtime")
 	require.False(t, disabled.PythonUdfClient.Enabled)
+}
+
+func TestComputeGroupConfig(t *testing.T) {
+	const serviceID = "compute-group-config"
+	rt := moruntime.DefaultRuntime()
+	moruntime.SetupServiceBasedRuntime(serviceID, rt)
+	t.Cleanup(func() {
+		rt.SetGlobalVariables(moruntime.ComputeGroup, clusterservice.ComputeGroup{})
+		moruntime.CompareAndDeleteServiceBasedRuntime(serviceID, rt)
+	})
+	load := func(config string) (Config, error) {
+		var cfg struct{ CN Config }
+		meta, err := toml.Decode("[cn]\n"+config, &cfg)
+		require.NoError(t, err)
+		require.Empty(t, meta.Undecoded())
+		cfg.CN.UUID = serviceID
+		return cfg.CN, cfg.CN.Validate()
+	}
+
+	_, err := load(`compute-group-account = "acc1"`)
+	require.ErrorContains(t, err, "requires compute-group")
+	_, err = load(`compute-group = "a b"`)
+	require.ErrorContains(t, err, "compute-group")
+
+	_, err = load("")
+	require.NoError(t, err)
+	require.True(t, clusterservice.LocalComputeGroup(serviceID).IsEmpty())
+
+	cfg, err := load("compute-group = \"Analytics\"\ncompute-group-account = \"acc1\"")
+	require.NoError(t, err)
+	require.Equal(t, clusterservice.ComputeGroup{Account: "acc1", Name: "analytics"},
+		clusterservice.LocalComputeGroup(serviceID))
+	hb := (&service{cfg: &cfg, config: util.NewConfigData(nil)}).newCNStoreHeartbeat()
+	require.Equal(t, "analytics", hb.ComputeGroup)
+	require.Equal(t, "acc1", hb.ComputeGroupAccount)
+}
+
+func TestComputeGroupDaemonTasks(t *testing.T) {
+	account := func(name string) map[string]metadata.LabelList {
+		return map[string]metadata.LabelList{"account": {Labels: []string{name}}}
+	}
+	stores := map[string]logservicepb.CNStoreInfo{
+		"plain":  {},
+		"own":    {ComputeGroup: "g", ComputeGroupAccount: "acc1"},
+		"shared": {ComputeGroup: "s", Labels: account("acc2")},
+	}
+	for _, tc := range []struct {
+		cn, account string
+		want        bool
+	}{
+		{"own", "acc1", true},
+		{"own", "acc2", false},
+		{"own", "sys", false},
+		{"shared", "acc1", false},
+		{"shared", "acc2", false},
+		{"shared", "sys", false},
+		{"plain", "acc1", false},
+		{"plain", "acc2", true},
+		{"plain", "sys", true},
+	} {
+		require.Equal(t, tc.want, cnCanClaimDaemonTask(stores, tc.cn, tc.account), "%+v", tc)
+	}
 }

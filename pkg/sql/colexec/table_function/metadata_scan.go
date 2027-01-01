@@ -176,6 +176,12 @@ func handleDataSource(source, col *vector.Vector) (string, string, string, strin
 	if source.Length() != 1 || col.Length() != 1 {
 		return "", "", "", "", false, moerr.NewInternalErrorNoCtx("wrong input len")
 	}
+	if source.IsNull(0) {
+		return "", "", "", "", false, moerr.NewInvalidInputNoCtx("metadata_scan source cannot be NULL")
+	}
+	if col.IsNull(0) {
+		return "", "", "", "", false, moerr.NewInvalidInputNoCtx("metadata_scan column name cannot be NULL")
+	}
 	sourceStr := source.GetStringAt(0)
 	parts := strings.Split(sourceStr, ".")
 	switch len(parts) {

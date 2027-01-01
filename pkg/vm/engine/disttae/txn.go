@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -144,6 +145,63 @@ func (txn *Transaction) appendWorkspaceEntryLocked(entry Entry) {
 	}
 }
 
+// renameWorkspaceWritesLocked keeps DML and object summaries bound to the
+// same physical table when that table's lookup name changes.
+func (txn *Transaction) renameWorkspaceWritesLocked(
+	accountID uint32, databaseID, tableID uint64, oldName, newName string,
+) {
+	for i := range txn.writes {
+		entry := &txn.writes[i]
+		if (entry.typ == INSERT || entry.typ == DELETE) &&
+			entry.accountId == accountID && entry.databaseId == databaseID &&
+			entry.tableId == tableID && entry.tableName == oldName {
+			entry.tableName = newName
+		}
+	}
+	objects := txn.cnObjsSummary[tableID]
+	for id, summary := range objects {
+		if summary.accountId == accountID && summary.databaseId == databaseID &&
+			summary.tableId == tableID && summary.tbName == oldName {
+			summary.tbName = newName
+			objects[id] = summary
+		}
+	}
+}
+
+// composeAlterColumnRenames maps pre-ALTER names to final names for existing
+// workspace rows. Follow each physical column's seqnum, not its names: an
+// intermediate name may be reused by another column in the same ALTER.
+func composeAlterColumnRenames(reqs []*api.AlterTableReq) map[string]string {
+	type rename struct{ oldName, newName string }
+	var bySeqnum map[uint32]rename
+	for _, req := range reqs {
+		re := req.GetRenameCol()
+		if re == nil {
+			continue
+		}
+		if bySeqnum == nil {
+			bySeqnum = make(map[uint32]rename)
+		}
+		names, exists := bySeqnum[re.SequenceNum]
+		if !exists {
+			names.oldName = re.OldName
+		}
+		names.newName = re.NewName
+		bySeqnum[re.SequenceNum] = names
+	}
+	var result map[string]string
+	for _, names := range bySeqnum {
+		if names.oldName == names.newName {
+			continue
+		}
+		if result == nil {
+			result = make(map[string]string, len(bySeqnum))
+		}
+		result[names.oldName] = names.newName
+	}
+	return result
+}
+
 // transferWorkspaceWritesForAlterLocked duplicates every live in-memory
 // write entry of the given table onto the table's post-ALTER identity (the
 // ALTER recreation drops the metadata rows of the in-txn creation, so the
@@ -179,10 +237,11 @@ func (txn *Transaction) transferWorkspaceWritesForAlterLocked(
 				return err
 			}
 			txn.takeWorkspaceCopy(transferred.bat)
-			if len(renameColMap) > 0 {
+			if len(renameColMap) > 0 && cur.typ == INSERT && cur.fileName == "" {
 				transferred.attrs = slices.Clone(cur.attrs)
-				for i, attr := range transferred.attrs {
-					if newName, ok := renameColMap[attr]; ok {
+				// The first attr is the workspace rowid, not a schema column.
+				for i := 1; i < len(cur.attrs); i++ {
+					if newName, ok := renameColMap[cur.attrs[i]]; ok {
 						transferred.attrs[i] = newName
 					}
 				}
@@ -2700,12 +2759,28 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 	if dumpAll {
 		if forceFlush || txn.approximateInMemDeleteCnt >= txn.engine.config.insertEntryMaxCount ||
 			(txn.approximateInMemDeleteCnt > 0 && txn.scanInMemWriteSize(0, DELETE) >= txn.commitWorkspaceThreshold) {
+			// The delete dump appends its new file entries at the tail and
+			// retires their raw sources. For a clone transaction remember
+			// already materialized deletes so that only newly appended
+			// tombstones participate in the terminal spill ordering.
+			var oldDeletes map[*batch.Batch]struct{}
+			if txn.isCloneTxn.Load() {
+				oldDeletes = make(map[*batch.Batch]struct{})
+				for _, e := range txn.writes {
+					if e.typ == DELETE && e.fileName != "" {
+						oldDeletes[e.bat] = struct{}{}
+					}
+				}
+			}
 			if err := txn.dumpDeleteBatchLocked(ctx, fs, offset); err != nil {
 				return err
 			}
-			//After flushing inserts/deletes in memory into S3, the entries in txn.writes will be unordered,
-			//should adjust the order to make sure deletes are in front of the inserts.
-			if err := txn.adjustUpdateOrderLocked(0); err != nil {
+			// Do not apply single-statement ordering to all of a clone's
+			// earlier catalog and schema changes just because one table
+			// spilled. Restore only the new tombstones' DML dependencies.
+			if oldDeletes != nil {
+				txn.orderCloneCommitSpilledDeletesLocked(oldDeletes)
+			} else if err := txn.adjustUpdateOrderLocked(0); err != nil {
 				return err
 			}
 		}
@@ -5618,11 +5693,9 @@ func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err 
 	txn.compactNilWorkspaceSlotsLocked()
 	if txn.isCloneTxn.Load() {
 		// Compaction can re-append unchanged imported objects after their
-		// inherited deletes. TN must attach them before applying deletes.
-		if err := txn.adjustUpdateOrderLocked(0); err != nil {
-			txn.Unlock()
-			return nil, err
-		}
+		// inherited deletes. Move only those attachments; sorting the complete
+		// transaction would reorder earlier DDL and DML statements.
+		txn.orderCloneCommitAttachmentsLocked()
 	}
 	txn.Unlock()
 

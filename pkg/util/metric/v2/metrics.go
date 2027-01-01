@@ -120,7 +120,7 @@ func initTaskMetrics() {
 	registry.MustRegister(transferPageWriteCounter)
 
 	registry.MustRegister(TaskStorageUsageCacheMemUsedGauge)
-	registry.MustRegister(TaskMergeOOMPauseCounter)
+	registry.MustRegister(TaskMergeDeniedCounter)
 	registry.MustRegister(TaskMergeAvailableMemoryGauge)
 
 	registry.MustRegister(moTableStatsDurHistogram)

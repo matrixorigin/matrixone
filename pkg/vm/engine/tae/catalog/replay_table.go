@@ -21,6 +21,8 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
@@ -43,13 +45,19 @@ type replayTables struct {
 type replayedTable struct {
 	db      *DBEntry
 	id      uint64
-	started bool // guarded by the mutex of replayTables
+	name    string // can be empty or out of date
+	started bool   // guarded by the mutex of replayTables
 	done    chan struct{}
 	entry   *TableEntry
 	err     error
 }
 
-const replayTableLoads = 32
+const (
+	replayTableLoads = 32
+	// A worker keeps the blocks that it read last. It needs less than 10 MB for
+	// the blocks of one table.
+	replayRecentBytes = 16 << 20
+)
 
 // StartReplayTables makes the replay of the log load tables that are not in the
 // catalog. From now on, the catalog does not have all tables.
@@ -75,28 +83,42 @@ func (catalog *Catalog) StopReplayTables() int {
 }
 
 // PrefetchReplayTables starts to load the tables that a transaction changed.
+// changed has the tables whose data changed. A table that was only altered or
+// dropped is not in it, but in a command.
 // It can be called while an earlier part of the log is applied.
-func (catalog *Catalog) PrefetchReplayTables(changed *model.Tree) {
-	if catalog.replayTables == nil || changed == nil {
+func (catalog *Catalog) PrefetchReplayTables(cmds []txnif.TxnCmd, changed *model.Tree) {
+	if catalog.replayTables == nil {
+		return
+	}
+	for _, cmd := range cmds {
+		if table, ok := cmd.(*EntryCommand[*TableMVCCNode, *TableNode]); ok {
+			catalog.prefetchReplayTable(table.ID.DbID, table.ID.TableID, table.mvccNode.BaseNode.Schema.Name)
+		}
+	}
+	if changed == nil {
 		return
 	}
 	for id, record := range changed.Tables {
-		// A database that is created later in the log has no table to load.
-		if db, err := catalog.GetDatabaseByID(record.DbID); err == nil {
-			if _, err = db.GetTableEntryByID(id); err != nil {
-				catalog.replayTables.prefetch(db, id)
-			}
+		catalog.prefetchReplayTable(record.DbID, id, "")
+	}
+}
+
+func (catalog *Catalog) prefetchReplayTable(dbID, id uint64, name string) {
+	// A database that is created later in the log has no table to load.
+	if db, err := catalog.GetDatabaseByID(dbID); err == nil {
+		if _, err = db.GetTableEntryByID(id); err != nil {
+			catalog.replayTables.prefetch(db, name, id)
 		}
 	}
 }
 
-func (r *replayTables) prefetch(db *DBEntry, id uint64) {
+func (r *replayTables) prefetch(db *DBEntry, name string, id uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.tables[id] != nil {
 		return
 	}
-	table := &replayedTable{db: db, id: id, done: make(chan struct{})}
+	table := &replayedTable{db: db, id: id, name: name, done: make(chan struct{})}
 	r.tables[id] = table
 	r.pending = append(r.pending, table)
 	if r.workers < replayTableLoads {
@@ -109,13 +131,16 @@ func (r *replayTables) prefetch(db *DBEntry, id uint64) {
 // are sorted by account and database, so tables of a range are in the same blocks,
 // and different workers read different blocks.
 func (r *replayTables) work() {
+	recent := fileservice.NewRecentCache(replayRecentBytes)
+	defer recent.Close(r.ctx)
+	ctx := fileservice.WithRecentCache(r.ctx, recent)
 	for {
 		tables := r.nextRange()
 		if tables == nil {
 			return
 		}
 		for _, table := range tables {
-			r.loadOnce(table, "")
+			r.loadOnce(ctx, table, table.name)
 		}
 	}
 }
@@ -143,7 +168,7 @@ func (r *replayTables) nextRange() []*replayedTable {
 }
 
 // loadOnce loads the table, or does nothing if someone else does.
-func (r *replayTables) loadOnce(table *replayedTable, name string) {
+func (r *replayTables) loadOnce(ctx context.Context, table *replayedTable, name string) {
 	r.mu.Lock()
 	started := table.started
 	table.started = true
@@ -152,7 +177,7 @@ func (r *replayTables) loadOnce(table *replayedTable, name string) {
 		return
 	}
 	defer close(table.done)
-	table.entry, table.err = r.load(r.ctx, table.db, name, table.id)
+	table.entry, table.err = r.load(ctx, table.db, name, table.id)
 }
 
 // get returns the loaded table. It does not wait for the tables before it.
@@ -164,7 +189,7 @@ func (r *replayTables) get(db *DBEntry, name string, id uint64) *replayedTable {
 		r.tables[id] = table
 	}
 	r.mu.Unlock()
-	r.loadOnce(table, name)
+	r.loadOnce(r.ctx, table, name)
 	<-table.done
 	return table
 }

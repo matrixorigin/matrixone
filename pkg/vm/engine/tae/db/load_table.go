@@ -18,13 +18,16 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"go.uber.org/zap"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
@@ -75,10 +78,12 @@ func (db *DB) newTableLoader(checkpoints []logtail.CheckpointLocation) *catalog.
 // mentions. end is the end of the last checkpoint, and the catalog has the object
 // lists of the system tables at that time.
 func (db *DB) replayTablesOnDemand(ctx context.Context, replayer *checkpoint.CkpReplayer, end types.TS) error {
+	start := time.Now()
 	readTxn := db.TxnMgr.OpenOfflineTxn(end)
 	if err := replayer.ReplayDatabases(ctx, readTxn, end); err != nil {
 		return err
 	}
+	databases := time.Since(start)
 	system, err := db.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	if err != nil {
 		return err
@@ -92,8 +97,15 @@ func (db *DB) replayTablesOnDemand(ctx context.Context, replayer *checkpoint.Ckp
 		return err
 	}
 	db.Catalog.OnReplayTableID(maxID)
+	logutil.Info("Replay-Databases",
+		zap.Duration("databases-cost", databases),
+		zap.Duration("cost", time.Since(start)),
+		zap.Uint64("max-table-id", maxID))
 	loader := db.newTableLoader(db.BGCheckpointRunner.FinishedCheckpoints())
 	db.Catalog.StartReplayTables(ctx, func(ctx context.Context, database *catalog.DBEntry, name string, id uint64) (*catalog.TableEntry, error) {
+		if id > maxID {
+			return nil, moerr.GetOkExpectedEOB() // The log creates it.
+		}
 		return loader.Load(ctx, db.TxnMgr.OpenOfflineTxn(end), database, database.GetTenantID(), name, id)
 	})
 	return nil

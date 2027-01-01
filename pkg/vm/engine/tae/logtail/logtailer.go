@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -34,7 +35,9 @@ type Logtailer interface {
 
 	RegisterCallback(cb func(from, to timestamp.Timestamp, closeCB func(), tails ...logtail.TableLogtail) error)
 
-	// TableLogtail returns logtail for the specified table.
+	// TableLogtail returns the subscription delta (from, to]. If CkpLocation
+	// is set, the result is self-contained: a complete checkpoint chain
+	// covering the start of the phase and the commands after that chain.
 	//
 	// NOTE: If table not exist, logtail.TableLogtail shouldn't be a simple zero value.
 	TableLogtail(
@@ -67,10 +70,30 @@ func NewLogtailer(
 	c *catalog.Catalog) *LogtailerImpl {
 	return &LogtailerImpl{
 		ctx:       ctx,
-		ckpClient: ckpClient,
+		ckpClient: subscriptionCheckpoints{ckpClient},
 		mgr:       mgr,
 		c:         c,
 	}
+}
+
+// A phase-two checkpoint can overlap phase one or replace its entire
+// history with a new global checkpoint. Let the store choose one consistent
+// chain before HandleSyncLogTailReq collects the remaining commands.
+type subscriptionCheckpoints struct{ CheckpointClient }
+
+func (c subscriptionCheckpoints) CollectCheckpointsInRange(
+	ctx context.Context, from, to types.TS,
+) (string, types.TS, error) {
+	loc, through, err := c.CheckpointClient.CollectCheckpointsInRange(ctx, from, to)
+	if err != nil || from.IsEmpty() || loc == "" {
+		return loc, through, err
+	}
+	loc, through, err = c.CheckpointClient.CollectCheckpointsInRange(ctx, types.TS{}, to)
+	// Do not discard the first phase if the new snapshot lost coverage.
+	if err == nil && (loc == "" || through.LT(&from)) {
+		return "", types.TS{}, moerr.NewInternalError(ctx, "subscription checkpoint no longer covers the phase boundary")
+	}
+	return loc, through, err
 }
 
 // Now is a time getter from TxnManager. Users of Logtailer should get a timestamp
@@ -91,6 +114,14 @@ func (l *LogtailerImpl) ReadBarrier(ctx context.Context) (timestamp.Timestamp, e
 func (l *LogtailerImpl) TableLogtail(
 	ctx context.Context, table api.TableID, from, to timestamp.Timestamp,
 ) (logtail.TableLogtail, func(), error) {
+	// The previous phase already includes its waterline. Both checkpoint
+	// and in-memory range readers take inclusive bounds.
+	if !from.IsEmpty() {
+		if from.Equal(to) {
+			return logtail.TableLogtail{Table: &table, Ts: &to}, nil, nil
+		}
+		from = from.Next()
+	}
 	req := api.SyncLogTailReq{
 		CnHave: &from,
 		CnWant: &to,

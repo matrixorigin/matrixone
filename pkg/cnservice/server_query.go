@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
@@ -483,11 +484,26 @@ func (s *service) handleSyncCommit(ctx context.Context, req *query.Request, resp
 }
 
 func (s *service) handleGetMinTimestamp(ctx context.Context, req *query.Request, resp *query.Response, _ *morpc.Buffer) error {
-	resp.MinTimestampResponse = &query.MinTimestampResponse{
-		MinTimestamp: s._txnClient.MinTimestamp(),
+	report := &query.MinTimestampResponse{
 		CNID:         s.cfg.UUID,
 		CNGeneration: s.viewMetadataAdmissionGeneration,
 	}
+	resp.MinTimestampResponse = report
+	if end := req.GetGCCheckpointEnd(); end != nil {
+		// New snapshots start at the applied logtail timestamp plus one.
+		// Without proof of progress through end, a CN could admit an old
+		// reader after this scan.
+		if s.timestampWaiter == nil || s.timestampWaiter.LatestTS().Less(*end) {
+			return moerr.NewInternalErrorf(ctx, "GC waiting for CN %s to apply checkpoint end %s", s.cfg.UUID, end.DebugString())
+		}
+		if sampler, ok := s._txnClient.(interface {
+			GCSnapshots(timestamp.Timestamp, int) (timestamp.Timestamp, []timestamp.Timestamp, bool)
+		}); ok {
+			report.MinTimestamp, report.Snapshots, report.SnapshotsComplete = sampler.GCSnapshots(*end, query.MaxGCSnapshots)
+			return nil
+		}
+	}
+	report.MinTimestamp = s._txnClient.MinTimestamp()
 	return nil
 }
 

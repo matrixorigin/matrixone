@@ -195,6 +195,13 @@ func (builder *QueryBuilder) buildFulltext2SearchScan(
 	pattern, guard *plan.Expr,
 	colDefs []*plan.ColDef,
 ) (int32, error) {
+	if opts.Mode == int64(tree.FULLTEXT_BOOLEAN) && pattern != nil {
+		if lit := pattern.GetLit(); lit != nil && !lit.Isnull {
+			if err := fulltext2engine.ValidateBooleanPattern(lit.GetSval()); err != nil {
+				return -1, err
+			}
+		}
+	}
 	opts.ThreadsSearch = builder.fulltext2ThreadsSearch()
 	// The high-df cutoff is a BM25 bag-of-words knob only: NL/BOOLEAN/json-probe modes never
 	// consume it (runTopK/stream apply it solely on the BagOfWords branch), so don't even

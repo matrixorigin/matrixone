@@ -49,7 +49,7 @@ const (
 	DefaultGCCheckpointInterval          = time.Minute
 	DefaultOverallFlushMemControl        = mpool.GB
 
-	DefaultScanGCInterval    = time.Minute * 30
+	DefaultScanGCInterval    = time.Minute * 5
 	DefaultOpenTablesBudget  = 1 << 30
 	DefaultGCTTL             = time.Hour
 	DefaultGCInMemoryTTL     = time.Hour
@@ -80,7 +80,8 @@ type Options struct {
 	IncrementalDedup          bool
 	IsStandalone              bool
 	GCTimeCheckerFactory      func(any) func(*types.TS) bool
-	MinActiveSnapshot         func(context.Context) (types.TS, error) `toml:"-"`
+	ActiveSnapshots           func(context.Context, types.TS) ([]types.TS, bool, error) `toml:"-"`
+	MinActiveSnapshot         func(context.Context) (types.TS, error)                   `toml:"-"`
 
 	Fs                      fileservice.FileService                          `toml:"-"`
 	LocalFs                 fileservice.FileService                          `toml:"-"`

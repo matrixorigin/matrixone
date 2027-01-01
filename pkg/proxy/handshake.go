@@ -219,6 +219,9 @@ func (c *clientConn) handleHandshakeRespBefore(ctx context.Context, deadline tim
 		}
 		li := &c.clientInfo.labelInfo
 		c.clientInfo.labelInfo = newLabelInfo(c.clientInfo.Tenant, li.Labels)
+		if err := li.setComputeGroup(c.mysqlProto.GetConnectAttrs()); err != nil {
+			return err
+		}
 
 		c.clientInfo.hash, err = c.clientInfo.getHash()
 		if err != nil {

@@ -14,5 +14,5 @@ select ceil(cast(null as decimal(38,20)),40) as ceil_null,
 -- The public DECIMAL128 entry must compare the INT64 scale without narrowing.
 select cast(ceil(cast('1.00000000000000000001' as decimal(38,20)),2147483648) as char) as ceil_pos_int64,
        cast(ceil(cast('-1.00000000000000000001' as decimal(38,20)),2147483648) as char) as ceil_neg_int64;
-select ceil(cast('1.00000000000000000001' as decimal(38,20)),-19);
+select ceil(cast('1.00000000000000000001' as decimal(38,20)),-19) as ceil_quantum;
 select ceil(cast('1.00000000000000000001' as decimal(38,20)),-2147483649);

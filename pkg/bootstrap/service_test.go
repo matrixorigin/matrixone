@@ -1024,7 +1024,7 @@ func TestDoUpgradeWaitsForTenantSnapshotProtocol(t *testing.T) {
 			wantPrefix: []string{
 				"SELECT mo_ctl('cn', 'GetProtocolVersion', '')",
 				"select to_account_id from mo_upgrade_tenant where upgrade_id = 0 order by to_account_id desc limit 1",
-				"select account_id from mo_account where account_id > -1 order by account_id limit 128",
+				"select account_id from mo_account where account_id > -1 order by account_id limit 1024",
 			},
 		},
 	} {
@@ -1169,7 +1169,7 @@ func TestDoUpgradeRequiresReadyTasksAsWellAsCounts(t *testing.T) {
 func TestDoUpgradeResumesTenantEnumerationFromCommittedRanges(t *testing.T) {
 	runtime.RunTest("", func(runtime.Runtime) {
 		var accounts []int32
-		for id := int32(0); id < 260; id += 2 {
+		for id := int32(0); id < 2*(tenantPageSize+2); id += 2 {
 			accounts = append(accounts, id)
 		}
 		var ranges [][2]int32
@@ -1207,12 +1207,14 @@ func TestDoUpgradeResumesTenantEnumerationFromCommittedRanges(t *testing.T) {
 			case strings.HasPrefix(sql, "insert into mo_upgrade_tenant"):
 				parts := strings.SplitN(sql, "values (", 2)
 				require.Len(t, parts, 2)
-				fields := strings.Split(parts[1], ",")
-				from, err := strconv.ParseInt(strings.TrimSpace(fields[2]), 10, 32)
-				require.NoError(t, err)
-				to, err := strconv.ParseInt(strings.TrimSpace(fields[3]), 10, 32)
-				require.NoError(t, err)
-				ranges = append(ranges, [2]int32{int32(from), int32(to)})
+				for _, row := range strings.Split(parts[1], "), (") {
+					fields := strings.Split(row, ",")
+					from, err := strconv.ParseInt(strings.TrimSpace(fields[2]), 10, 32)
+					require.NoError(t, err)
+					to, err := strconv.ParseInt(strings.TrimSpace(fields[3]), 10, 32)
+					require.NoError(t, err)
+					ranges = append(ranges, [2]int32{int32(from), int32(to)})
+				}
 				return executor.Result{}, nil
 			case strings.HasPrefix(sql, "update mo_upgrade set total_tenant"):
 				var ready int32
@@ -1237,9 +1239,9 @@ func TestDoUpgradeResumesTenantEnumerationFromCommittedRanges(t *testing.T) {
 		state, err := s.doUpgrade(t.Context(), u, txn, false)
 		require.NoError(t, err)
 		require.Equal(t, versions.StateCreated, state)
-		require.Equal(t, int32(128), total)
-		require.Len(t, ranges, 8)
-		require.Equal(t, [2]int32{224, 254}, ranges[7])
+		require.Equal(t, int32(1024), total)
+		require.Len(t, ranges, 64)
+		require.Equal(t, [2]int32{2016, 2046}, ranges[63])
 
 		// Simulate losing the first response after its transaction committed:
 		// the next invocation derives the prefix from persisted task ranges.
@@ -1247,14 +1249,14 @@ func TestDoUpgradeResumesTenantEnumerationFromCommittedRanges(t *testing.T) {
 		state, err = s.doUpgrade(t.Context(), u, txn, false)
 		require.NoError(t, err)
 		require.Equal(t, versions.StateCreated, state)
-		require.Equal(t, int32(130), total)
-		require.Len(t, ranges, 9)
-		require.Equal(t, [2]int32{256, 258}, ranges[8])
+		require.Equal(t, int32(1026), total)
+		require.Len(t, ranges, 65)
+		require.Equal(t, [2]int32{2048, 2050}, ranges[64])
 		u.TotalTenant = total
 		state, err = s.doUpgrade(t.Context(), u, txn, false)
 		require.NoError(t, err)
 		require.Equal(t, versions.StateUpgradingTenant, state)
-		require.Len(t, ranges, 9)
+		require.Len(t, ranges, 65)
 	})
 }
 

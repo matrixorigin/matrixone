@@ -22,6 +22,11 @@ Define InternalExecutor interface here to avoid cycle dependency
 The Impl of InternalExecutor is in frontend package
 */
 
+// BackgroundMaxDop is the MaxDop of background jobs that read whole catalog
+// tables. With no limit such a job takes all CPUs, and the statements of the users
+// wait until it ends.
+const BackgroundMaxDop = 2
+
 type SessionOverrideOptions struct {
 	Database      *string
 	Username      *string
@@ -29,6 +34,8 @@ type SessionOverrideOptions struct {
 	AccountId     *uint32
 	UserId        *uint32
 	DefaultRoleId *uint32
+	// MaxDop is the most CPUs that one statement uses. It sets max_dop.
+	MaxDop *int64
 }
 
 type OptsBuilder struct {
@@ -68,6 +75,11 @@ func (s *OptsBuilder) UserId(id uint32) *OptsBuilder {
 
 func (s *OptsBuilder) DefaultRoleId(id uint32) *OptsBuilder {
 	s.opts.DefaultRoleId = &id
+	return s
+}
+
+func (s *OptsBuilder) MaxDop(dop int64) *OptsBuilder {
+	s.opts.MaxDop = &dop
 	return s
 }
 

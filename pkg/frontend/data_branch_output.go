@@ -152,6 +152,7 @@ type applyBatchInfo struct {
 	writableNames          []string
 	stagedUpdateNames      []string
 	specialUpdateNames     []string
+	atomicMixedUpdate      bool
 	preserveOnUpdateNames  []string
 	updateValueIdxes       []int
 	disableInsertStage     bool
@@ -229,12 +230,10 @@ func newApplyBatchInfo(
 	}
 
 	deleteKeyNames := make([]string, len(deleteKeyColIdxes))
-	deleteStageNames := make([]string, len(deleteKeyColIdxes))
 	deleteKeyTypes := make([]types.Type, len(deleteKeyColIdxes))
 	insertRowsIndividually := false
 	for i, idx := range deleteKeyColIdxes {
 		deleteKeyNames[i] = tblStuff.def.baseColNames[idx]
-		deleteStageNames[i] = fmt.Sprintf("branch_apply_key_%d", i)
 		deleteKeyTypes[i] = tblStuff.def.colTypes[idx]
 		insertRowsIndividually = insertRowsIndividually || isDataBranchFloatType(deleteKeyTypes[i])
 	}
@@ -257,6 +256,7 @@ func newApplyBatchInfo(
 	if tblStuff.baseRel != nil {
 		baseDef = tblStuff.baseRel.GetTableDef(ctx)
 	}
+	deleteStageNames := dataBranchStageKeyNames(writableNames, len(deleteKeyColIdxes))
 	stagedUpdateNames, specialUpdateNames := dataBranchStagedUpdateColumnNames(tblStuff, baseDef, writableIdxes)
 	if len(tblStuff.pickOnUpdateNames) > 0 {
 		// Keep constraints and ON UPDATE evaluation on one complete row
@@ -264,6 +264,7 @@ func newApplyBatchInfo(
 		stagedUpdateNames = append(stagedUpdateNames, specialUpdateNames...)
 		specialUpdateNames = nil
 	}
+	atomicMixedUpdate := dataBranchNeedsAtomicMixedUpdate(baseDef, stagedUpdateNames, specialUpdateNames)
 	var preserveOnUpdateNames []string
 	for _, name := range tblStuff.pickOnUpdateNames {
 		if !slices.Contains(stagedUpdateNames, name) {
@@ -288,11 +289,35 @@ func newApplyBatchInfo(
 		writableNames:          writableNames,
 		stagedUpdateNames:      stagedUpdateNames,
 		specialUpdateNames:     specialUpdateNames,
+		atomicMixedUpdate:      atomicMixedUpdate,
 		preserveOnUpdateNames:  preserveOnUpdateNames,
 		updateValueIdxes:       updateValueIdxes,
 		disableInsertStage:     disableInsertStage,
 		insertRowsIndividually: insertRowsIndividually,
 	}
+}
+
+// Stage key aliases share the update stage's identifier namespace with the
+// writable payload. MatrixOne normalizes identifiers case-insensitively.
+func dataBranchStageKeyNames(writableNames []string, keyCount int) []string {
+	used := make(map[string]struct{}, len(writableNames)+keyCount)
+	for _, name := range writableNames {
+		used[strings.ToLower(name)] = struct{}{}
+	}
+	names := make([]string, keyCount)
+	for i := range names {
+		base := fmt.Sprintf("branch_apply_key_%d", i)
+		name := base
+		for suffix := 1; ; suffix++ {
+			if _, exists := used[strings.ToLower(name)]; !exists {
+				break
+			}
+			name = fmt.Sprintf("%s_%d", base, suffix)
+		}
+		used[strings.ToLower(name)] = struct{}{}
+		names[i] = name
+	}
+	return names
 }
 
 func (batchInfo *applyBatchInfo) validateDeleteKeyLayout() error {
@@ -2051,15 +2076,23 @@ func appendDataBranchApplyRowAsSQLValues(
 		return nil
 	}
 
-	// Track sequence-generated values of every row this merge actually
-	// applies: insert values, staged-update values, and direct applies.
-	// Deletes never advance a sequence.
+	if err := appender.appendRow(kind, tmpValsBuffer.Bytes()); err != nil {
+		return err
+	}
+	captureDataBranchApplyWatermark(tblStuff, kind, row, appender.batchInfo)
+	return nil
+}
+
+// Capture typed values for every successfully accepted MERGE apply row,
+// regardless of whether it was buffered for staging or executed natively.
+// An apply error aborts MERGE before reconciliation; deletes never contribute.
+func captureDataBranchApplyWatermark(tblStuff tableStuff, kind string, row []any, batchInfo *applyBatchInfo) {
 	if tracker := tblStuff.seqWatermarks; tracker != nil {
 		switch kind {
 		case diffDelete:
 		case diffUpdate:
-			if appender.batchInfo != nil {
-				tracker.capture(tblStuff, row, appender.batchInfo.updateValueIdxes)
+			if batchInfo != nil {
+				tracker.capture(tblStuff, row, batchInfo.updateValueIdxes)
 			}
 		default:
 			insertIdxes := tblStuff.def.writableIdxes
@@ -2069,8 +2102,6 @@ func appendDataBranchApplyRowAsSQLValues(
 			tracker.capture(tblStuff, row, insertIdxes)
 		}
 	}
-
-	return appender.appendRow(kind, tmpValsBuffer.Bytes())
 }
 
 func appendBatchRowsAsSQLValues(
@@ -2142,7 +2173,28 @@ func dataBranchStagesUpdate(
 	directUpdate, requiresNativeUpdate, restoreMissing bool,
 ) bool {
 	return directUpdate && !requiresNativeUpdate && !restoreMissing && appender.batchInfo != nil &&
-		!appender.batchInfo.disableInsertStage && !slices.ContainsFunc(appender.batchInfo.deleteKeyTypes, isDataBranchFloatType)
+		!appender.batchInfo.disableInsertStage && !appender.batchInfo.atomicMixedUpdate &&
+		!slices.ContainsFunc(appender.batchInfo.deleteKeyTypes, isDataBranchFloatType)
+}
+
+// A mixed staged UPDATE and special-column upsert would evaluate row-dependent
+// constraints and automatic expressions on an intermediate image. Use the
+// existing single-statement native UPDATE for those tables. Constraint-free
+// mixed tables keep their batched path.
+func dataBranchNeedsAtomicMixedUpdate(baseDef *plan2.TableDef, ordinary, special []string) bool {
+	if len(ordinary) == 0 || len(special) == 0 {
+		return false
+	}
+	if baseDef == nil || len(baseDef.Checks) != 0 || len(baseDef.Fkeys) != 0 ||
+		len(baseDef.RefChildTbls) != 0 {
+		return true
+	}
+	for _, col := range baseDef.Cols {
+		if col == nil || col.GeneratedCol != nil || col.OnUpdate != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // dataBranchStagedUpdateColumnNames partitions writable non-key columns by
@@ -2275,13 +2327,29 @@ func appendOrExecuteDataBranchApplyRow(
 		)
 	}
 
+	// The staged update path flushes earlier buffered operations before
+	// applying an update. Preserve that ordering when using the atomic
+	// native fallback, rather than jumping ahead of a pending delete/insert.
+	if appender.batchInfo != nil && appender.batchInfo.atomicMixedUpdate {
+		if err := appender.flushDeletesOrInserts(); err != nil {
+			return err
+		}
+	}
 	statements, err := dataBranchDirectUpdateSQL(
 		ctx, ses, tblStuff, row, tmpValsBuffer, restoreMissing,
 	)
 	if err != nil {
 		return err
 	}
-	return execSQLStatements(ctx, ses, appender.bh, appender.writeFile, statements)
+	if err = execSQLStatements(ctx, ses, appender.bh, appender.writeFile, statements); err != nil {
+		return err
+	}
+	kind = diffUpdate
+	if restoreMissing {
+		kind = diffInsert
+	}
+	captureDataBranchApplyWatermark(tblStuff, kind, row, appender.batchInfo)
+	return nil
 }
 
 // dataBranchDirectUpdateSQL applies a source-side non-key update without
@@ -3132,7 +3200,7 @@ func flushStagedUpdateValues(
 	if len(values) == 0 {
 		return nil
 	}
-	if batchInfo == nil || batchInfo.disableInsertStage {
+	if batchInfo == nil || batchInfo.disableInsertStage || batchInfo.atomicMixedUpdate {
 		return moerr.NewInternalErrorNoCtx("Data Branch update staging is unavailable")
 	}
 	if err := batchInfo.validateDeleteKeyLayout(); err != nil {

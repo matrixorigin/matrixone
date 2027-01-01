@@ -978,10 +978,9 @@ func calcWeekFromCalendar(ty, tm, td int, wb WeekBehaviour) (year int, week int)
 			week = 0
 			return
 		}
-		if !weekYear && year <= 1 {
-			// There is no representable preceding calendar year for the
-			// non-year-qualified week result. MySQL returns week zero at this
-			// lower boundary instead of allowing the arithmetic to underflow.
+		// Year 1 can use year 0 to compute the first week, but WEEK
+		// must stop at year 0 before stepping into a negative year.
+		if !weekYear && year < 1 {
 			week = 0
 			return
 		}

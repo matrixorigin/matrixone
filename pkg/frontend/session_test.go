@@ -788,7 +788,8 @@ func TestSession_Migrate(t *testing.T) {
 	if err != nil {
 		t.Error(err)
 	}
-	genSession := func(ctrl *gomock.Controller, dbname string, e error) *Session {
+	genSession := func(t *testing.T, ctrl *gomock.Controller, dbname string, e error) *Session {
+		t.Helper()
 		sv.SkipCheckPrivilege = true
 		sv.SessionTimeout = toml.Duration{Duration: 10 * time.Second}
 		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
@@ -839,9 +840,13 @@ func TestSession_Migrate(t *testing.T) {
 		setRtMgr(sid, rm)
 		ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 		ioses, err := NewIOSession(&testConn{}, getPu(sid), sid)
-		if err != nil {
-			panic(err)
-		}
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			assert.Zero(t, len(ioses.fixBuf.data), "IO session fixed buffer must be released")
+		})
+		// Session.Close only shuts down the socket; Conn.Close also frees its buffers.
+		t.Cleanup(func() { assert.NoError(t, ioses.Close()) })
+		require.Len(t, ioses.fixBuf.data, fixBufferSize)
 		proto := NewMysqlClientProtocol(sid, 0, ioses, 1024, sv)
 		session := NewSession(ctx, sid, proto, nil)
 		session.tenant = &TenantInfo{
@@ -866,7 +871,7 @@ func TestSession_Migrate(t *testing.T) {
 		runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
-		s := genSession(ctrl, "d1", nil)
+		s := genSession(t, ctrl, "d1", nil)
 		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{Principal: principal,
 			DB:                      "d1",
 			LastAffectedRows:        7,
@@ -942,7 +947,7 @@ func TestSession_Migrate(t *testing.T) {
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
-		s := genSession(ctrl, "d1", nil)
+		s := genSession(t, ctrl, "d1", nil)
 		s.SetLastInsertID(9)
 		s.GetProc().SetLastInsertID(9)
 
@@ -967,7 +972,7 @@ func TestSession_Migrate(t *testing.T) {
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
 
-		source := genSession(ctrl, "d1", nil)
+		source := genSession(t, ctrl, "d1", nil)
 		source.SetDatabaseName("d1")
 		source.SetLastAffectedRows(7)
 		require.NoError(t, source.SetUserDefinedVar("ts0", "2026-08-07 04:20:01.123456", "set @ts0 = (select updated_at from src limit 1)"))
@@ -996,7 +1001,7 @@ func TestSession_Migrate(t *testing.T) {
 		require.True(t, exported.SystemVariablesExported)
 		require.False(t, exported.SystemVariablesReplayable)
 
-		target := genSession(ctrl, "d1", nil)
+		target := genSession(t, ctrl, "d1", nil)
 		require.NoError(t, Migrate(context.Background(), target, &query.MigrateConnToRequest{Principal: principal,
 			ConnID:                  88,
 			DB:                      exported.DB,
@@ -1035,7 +1040,7 @@ func TestSession_Migrate(t *testing.T) {
 		require.Equal(t, "d1", target.GetDatabaseName())
 		require.Equal(t, int64(7), target.GetLastAffectedRows())
 
-		invalidTarget := genSession(ctrl, "d1", nil)
+		invalidTarget := genSession(t, ctrl, "d1", nil)
 		err = Migrate(context.Background(), invalidTarget, &query.MigrateConnToRequest{Principal: principal,
 			DB:                      "d1",
 			LastInsertIDExported:    true,
@@ -1060,7 +1065,7 @@ func TestSession_Migrate(t *testing.T) {
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
 
-		target := genSession(ctrl, "d1", nil)
+		target := genSession(t, ctrl, "d1", nil)
 		targetRuntime := runtime.ServiceRuntime(target.proc.GetService())
 		oldVersion, hadVersion := targetRuntime.GetGlobalVariables(runtime.MOProtocolVersion)
 		targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion20)
@@ -1108,7 +1113,7 @@ func TestSession_Migrate(t *testing.T) {
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
 
-		target := genSession(ctrl, "d1", nil)
+		target := genSession(t, ctrl, "d1", nil)
 		targetRuntime := runtime.ServiceRuntime(target.proc.GetService())
 		oldVersion, hadVersion := targetRuntime.GetGlobalVariables(runtime.MOProtocolVersion)
 		targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion36)
@@ -1144,7 +1149,7 @@ func TestSession_Migrate(t *testing.T) {
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
 
-		target := genSession(ctrl, "d1", nil)
+		target := genSession(t, ctrl, "d1", nil)
 		targetRuntime := runtime.ServiceRuntime(target.service)
 		target.GetPrivilegeCache().add(objectTypeTable, privilegeLevelStar, "d1", "t1", PrivilegeTypeSelect)
 		target.GetPrivilegeCache().add(objectTypeTable, privilegeLevelDatabaseStar, "d1", "", PrivilegeTypeSelect)
@@ -1222,7 +1227,7 @@ func TestSession_Migrate(t *testing.T) {
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
 
-		target := genSession(ctrl, "d1", nil)
+		target := genSession(t, ctrl, "d1", nil)
 		target.GetPrivilegeCache().add(objectTypeTable, privilegeLevelStar, "d1", "t1", PrivilegeTypeSelect)
 		require.True(t, target.GetPrivilegeCache().has(objectTypeTable, privilegeLevelStar, "d1", "t1", PrivilegeTypeSelect))
 
@@ -1256,7 +1261,7 @@ func TestSession_Migrate(t *testing.T) {
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
 
-		source := genSession(ctrl, "d1", nil)
+		source := genSession(t, ctrl, "d1", nil)
 		source.gSysVars = &SystemVariables{mp: map[string]interface{}{
 			"optimizer_hints": "global-hint",
 			"autocommit":      int64(1),
@@ -1279,7 +1284,7 @@ func TestSession_Migrate(t *testing.T) {
 		require.Nil(t, optimizerSnapshot.RuntimeValue)
 
 		runtime.ServiceRuntime(sid).SetGlobalVariables("optimizer_hints", "target-sentinel")
-		target := genSession(ctrl, "d1", nil)
+		target := genSession(t, ctrl, "d1", nil)
 		target.gSysVars = &SystemVariables{mp: map[string]interface{}{
 			"optimizer_hints": "target-global",
 			"autocommit":      int64(1),
@@ -1318,7 +1323,7 @@ func TestSession_Migrate(t *testing.T) {
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
-		s := genSession(ctrl, "d1", nil)
+		s := genSession(t, ctrl, "d1", nil)
 		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{Principal: principal,
 			ConnID:               88,
 			DB:                   "d1",
@@ -1340,7 +1345,7 @@ func TestSession_Migrate(t *testing.T) {
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
 
 		for _, db := range []string{"", "MYSQL"} {
-			s := genSession(gomock.NewController(t), "mysql", nil)
+			s := genSession(t, gomock.NewController(t), "mysql", nil)
 			t.Cleanup(s.Close)
 			s.SetDatabaseName("b")
 			err := Migrate(t.Context(), s, &query.MigrateConnToRequest{
@@ -1382,7 +1387,7 @@ func TestSession_Migrate(t *testing.T) {
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
-		s := genSession(ctrl, "a", moerr.NewBadDBNoCtx("a"))
+		s := genSession(t, ctrl, "a", moerr.NewBadDBNoCtx("a"))
 		defer s.Close()
 		s.SetDatabaseName("b")
 		err := Migrate(t.Context(), s, &query.MigrateConnToRequest{Principal: principal,
@@ -1400,7 +1405,7 @@ func TestSession_Migrate(t *testing.T) {
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
-		s := genSession(ctrl, "d3", nil)
+		s := genSession(t, ctrl, "d3", nil)
 		s.SetLastAffectedRows(9)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -2262,14 +2267,16 @@ func TestSessionCloseDropsTemporaryTablesAsOwningTenant(t *testing.T) {
 
 type resetTempTableExecutor struct {
 	sql      []string
+	options  []executor.Options
 	failures int
 	failAt   int
 }
 
 func (e *resetTempTableExecutor) Exec(
-	_ context.Context, sql string, _ executor.Options,
+	_ context.Context, sql string, opts executor.Options,
 ) (executor.Result, error) {
 	e.sql = append(e.sql, sql)
+	e.options = append(e.options, opts)
 	if e.failAt > 0 && len(e.sql) == e.failAt {
 		return executor.Result{}, assert.AnError
 	}
@@ -2316,6 +2323,12 @@ func TestSessionResetTempTablesIsSynchronousAndRetryable(t *testing.T) {
 		"DROP TABLE IF EXISTS " + sqlquote.QualifiedIdent("db", "physical"),
 		"DROP TABLE IF EXISTS " + sqlquote.QualifiedIdent("db", "physical"),
 	}, exec.sql)
+	for _, opts := range exec.options {
+		require.True(t, opts.HasTxnMode())
+		require.Equal(t, txn.TxnMode_Pessimistic, opts.TxnMode())
+		require.True(t, opts.HasTxnIsolation())
+		require.Equal(t, txn.TxnIsolation_RC, opts.TxnIsolation())
+	}
 	// A failed reset preserves reclamation ownership, not logical visibility.
 	exec.failures = 1
 	ses.PublishTemporaryTable("db", "alias", "retired-generation", nil)

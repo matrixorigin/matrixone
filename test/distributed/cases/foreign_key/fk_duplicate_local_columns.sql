@@ -1,0 +1,23 @@
+-- A repeated referencing column has no meaningful composite cascade mapping.
+drop database if exists fk_duplicate_local_columns;
+create database fk_duplicate_local_columns;
+use fk_duplicate_local_columns;
+create table p(x int,y int,primary key(x,y));
+create table invalid_t(id int primary key,a int,b int,constraint bad foreign key(a,a) references p(x,y) on update cascade);
+show tables;
+create table t(id int primary key,a int,b int,constraint good foreign key(a,b) references p(x,y) on update cascade on delete cascade);
+insert into p values(1,1);
+insert into t values(11,1,1);
+alter table t add constraint bad foreign key(a,A) references p(x,y) on update cascade;
+alter table t add z int first,add constraint bad foreign key(a,`a`) references p(x,y) on update cascade;
+set session foreign_key_checks=0;
+alter table t add constraint bad foreign key(b,b) references p(x,y);
+create table invalid_t(id int primary key,a int,b int,constraint bad foreign key(a,a) references missing(x,y));
+set session foreign_key_checks=1;
+select column_name from information_schema.columns where table_schema=database() and table_name='t' order by ordinal_position;
+select constraint_name from information_schema.referential_constraints where constraint_schema=database() and table_name='t' order by constraint_name;
+update p set x=2,y=3 where x=1 and y=1;
+select * from t;
+delete from p;
+select count(*) from t;
+drop database fk_duplicate_local_columns;

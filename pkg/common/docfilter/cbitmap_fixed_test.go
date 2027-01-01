@@ -15,8 +15,11 @@ package docfilter
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -27,10 +30,10 @@ import (
 func fixedTestVector[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](
 	t testing.TB, mp *mpool.MPool, typ types.T, rows int, nullEvery int, next func() T) *vector.Vector {
 	v := vector.NewVec(typ.ToType(), mp)
+	t.Cleanup(func() { v.Free(mp) })
 	for i := range rows {
 		require.NoError(t, vector.AppendFixed(v, next(), nullEvery > 0 && i%nullEvery == 0, mp))
 	}
-	t.Cleanup(func() { v.Free(mp) })
 	return v
 }
 
@@ -86,6 +89,88 @@ func TestCbitmapFixedVectors(t *testing.T) {
 	checkFixed[int64](t, types.T_int64, 1<<40, 100000)
 	checkFixed[uint64](t, types.T_uint64, 1<<63, 64)
 	checkFixed[int64](t, types.T_int64, 77, 1)
+}
+
+func TestCbitmapAddInt64Atomic(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	buf := make([]uint64, 5)
+	f, err := NewCbitmapFilterIn(types.EncodeSlice(buf), 17, 129)
+	require.NoError(t, err)
+	defer f.Free()
+	makeVec := func(values ...int64) *vector.Vector {
+		i := 0
+		return fixedTestVector(t, mp, types.T_int64, len(values), 0, func() int64 {
+			i++
+			return values[i-1]
+		})
+	}
+	require.True(t, f.AddInt64Atomic(makeVec()))
+	var writers [64]*vector.Vector
+	for i := range writers {
+		// All writers share the first word and duplicate the last key.
+		writers[i] = makeVec(17+int64(i), 145, 145)
+	}
+	done := make(chan bool, len(writers))
+	start := make(chan struct{})
+	// Join the writers on every exit, before the bitmap and vectors are freed.
+	var running sync.WaitGroup
+	defer running.Wait()
+	for _, v := range writers {
+		running.Go(func() {
+			select {
+			case <-start:
+				done <- f.AddInt64Atomic(v)
+			case <-time.After(30 * time.Second):
+				done <- false
+			}
+		})
+	}
+	close(start)
+	for range writers {
+		select {
+		case ok := <-done:
+			if !ok {
+				t.Error("concurrent fill failed")
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("concurrent fill did not finish")
+		}
+	}
+	require.Equal(t, []uint64{math.MaxUint64, 0, 1}, buf[2:])
+	for _, k := range []int64{math.MinInt64, -1, 16, 146, math.MaxInt64} {
+		require.False(t, f.AddInt64Atomic(makeVec(17, k)))
+	}
+	require.False(t, f.AddInt64Atomic(nil))
+	require.False(t, f.AddInt64Atomic(fixedTestVector(t, mp, types.T_int64, 2, 2, func() int64 { return 17 })))
+	require.False(t, f.AddInt64Atomic(fixedTestVector(t, mp, types.T_uint64, 1, 0, func() uint64 { return 17 })))
+	v, err := vector.NewConstFixed(types.T_int64.ToType(), int64(17), 8, mp)
+	require.NoError(t, err)
+	defer v.Free(mp)
+	require.False(t, f.AddInt64Atomic(v))
+}
+
+func BenchmarkCbitmapAddInt64Atomic(b *testing.B) {
+	const span = 600_000_000
+	size, ok := CbitmapBytes(span)
+	require.True(b, ok)
+	words := make([]uint64, size/8)
+	f, err := NewCbitmapFilterIn(types.EncodeSlice(words), 1, span)
+	require.NoError(b, err)
+	defer f.Free()
+	keys := make([]int64, 8192)
+	r := rand.New(rand.NewPCG(1, 2))
+	for i := range keys {
+		keys[i] = 1 + r.Int64N(span)
+	}
+	v := vector.NewVecWithData(types.T_int64.ToType(), len(keys), types.EncodeSlice(keys), nil, nil)
+	defer v.Free(nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		if !f.AddInt64Atomic(v) {
+			b.Fatal("valid batch refused")
+		}
+	}
 }
 
 func TestCbitmapFixedConstantAndOtherVectors(t *testing.T) {

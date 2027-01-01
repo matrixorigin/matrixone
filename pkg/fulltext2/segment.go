@@ -364,6 +364,7 @@ func (p *termPostings) materializePositions() [][]int32 {
 // dict is keyed by the actual indexed term STRING and kept sorted so one
 // structure serves both O(log n) lookup and prefix enumeration (`word*`).
 type Segment struct {
+	trace     *queryTrace // set only on a query-local view
 	Id        string
 	N         int64   // number of documents (= len(pks))
 	PkType    int32   // types.T of the source primary key (output decode + membership)
@@ -374,6 +375,9 @@ type Segment struct {
 	// live. Same semantics as bm25's WandModel.Recency (chunk_id for a tag=1
 	// tail delta, metadata.recency for a tag=0 base).
 	Recency int64
+	// Only a persisted base can lose a recency tie to a CDC update or
+	// delete. An equal-recency reinsertion in the tail stays live.
+	isStoredBase bool
 
 	// pks is the BUILD-side ord->pk slice (set while building an in-memory segment).
 	// On a LOADED segment it is nil: instead of materializing N boxed `any` pks (~24 B

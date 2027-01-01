@@ -24,7 +24,7 @@ import (
 
 // SnapshotAdmission belongs to one statement, not a transaction or a cache.
 // Its private owner/snapshot prevent callers from minting limiter exemptions.
-// End releases no transaction: ordinary New/abort/close own that lifecycle.
+// The owner must call End on every terminal path, including after a claim.
 type SnapshotAdmission struct {
 	owner    *txnClient
 	snapshot timestamp.Timestamp
@@ -33,6 +33,14 @@ type SnapshotAdmission struct {
 	mu       sync.RWMutex
 	claimed  bool
 	ended    bool
+	shard    uint8
+}
+
+// Equal timestamps can belong to independent statements. Keep each owner
+// until End, including intervals between its read-only transactions.
+type admissionShard struct {
+	sync.Mutex
+	live map[*SnapshotAdmission]struct{}
 }
 
 // AcquireSnapshotAdmission reports unsupported clients separately from a failed
@@ -42,16 +50,25 @@ func AcquireSnapshotAdmission(ctx context.Context, cli TxnClient, minimum timest
 	if !ok {
 		return nil, false, nil
 	}
-	snapshot, err := c.GetLatestSnapshot(ctx, minimum)
-	if err != nil {
+	a := &SnapshotAdmission{owner: c, ctx: ctx}
+	if _, err := c.getLatestSnapshot(ctx, minimum, a); err != nil {
 		return nil, true, err
 	}
-	if snapshot.IsEmpty() || !snapshot.Greater(minimum) {
-		return nil, true, moerr.NewInternalError(ctx, "snapshot admission has no current snapshot")
+	return a, true, nil
+}
+
+// Publish the immutable snapshot under the same lock as the GC scan. The
+// caller holds the client's lifecycle gate and has finished all waits.
+func (a *SnapshotAdmission) publish(candidate timestamp.Timestamp) {
+	a.shard = uint8(a.owner.admissionShardSequence.Add(1) % uint32(len(a.owner.admissions)))
+	s := &a.owner.admissions[a.shard]
+	s.Lock()
+	defer s.Unlock()
+	if s.live == nil {
+		s.live = make(map[*SnapshotAdmission]struct{})
 	}
-	// End is represented by ended under mu. A separate cancellation child is
-	// only needed if creation can wait; the direct path validates before return.
-	return &SnapshotAdmission{owner: c, snapshot: snapshot, ctx: ctx}, true, nil
+	a.snapshot = snapshotAtPublication(candidate, a.owner.timestampWaiter)
+	s.live[a] = struct{}{}
 }
 
 func (a *SnapshotAdmission) validate(ctx context.Context, cli TxnClient, minimum timestamp.Timestamp) error {
@@ -117,11 +134,20 @@ func (a *SnapshotAdmission) End() {
 		return
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ended {
+		return
+	}
 	a.ended = true
 	if a.cancel != nil {
 		a.cancel()
 	}
-	a.mu.Unlock()
+	if a.owner != nil {
+		s := &a.owner.admissions[a.shard]
+		s.Lock()
+		delete(s.live, a)
+		s.Unlock()
+	}
 }
 
 // WithSnapshotAdmission transfers one completed admission to a data New.

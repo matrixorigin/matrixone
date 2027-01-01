@@ -465,3 +465,62 @@ outer_n    nth    f64
 1    1    0.3730283610466326
 2    1    0.3730283610466326
 2    2    0.06600049679351791
+drop table if exists issue_37185;
+create table issue_37185(id int primary key, k int);
+insert into issue_37185 values (1, 2), (2, 1), (3, 5), (4, null);
+select o.id, (select sum(n) from (select sum(s.result) as n from generate_series(1, o.k) s) t) as s
+from issue_37185 o where o.id < 4 order by o.id;
+id    s
+1    3
+2    1
+3    15
+select o.id, (select sum(n) from (select sum(s.result) as n from generate_series(1, o.k) s) t) as s
+from issue_37185 o where o.id = 4;
+invalid input: the value of generate_series end can't be NULL
+select o.id, g.result from issue_37185 o cross apply generate_series(1, o.k) g where o.id = 4;
+invalid input: the value of generate_series end can't be NULL
+drop table issue_37185;
+select g.result from (select 3 as k) o cross apply generate_series(1, o.k) g order by g.result;
+result
+1
+2
+3
+select g.result from (select cast(null as int) as k) o cross apply generate_series(o.k) g;
+invalid input: the value of generate_series end can't be NULL
+select g.result from (select cast(null as int) as k) o cross apply generate_series(o.k, 3) g;
+invalid input: the value of generate_series start can't be NULL
+select g.result from (select cast(null as bigint) as k) o cross apply generate_series(1, o.k) g;
+invalid input: the value of generate_series end can't be NULL
+select g.result from (select cast(null as int) as k) o outer apply generate_series(1, o.k) g;
+invalid input: the value of generate_series end can't be NULL
+select g.result from (select cast(null as int) as k) o cross apply generate_series(1, 3, o.k) g;
+invalid input: the value of generate_series step can't be NULL
+select g.result from (select cast(null as datetime) as k) o
+cross apply generate_series(o.k, cast('2020-01-05' as datetime), '1 day') g;
+invalid input: generate_series datetime start can't be NULL
+select g.result from (select cast(null as datetime) as k) o
+cross apply generate_series(cast('2020-01-05' as datetime), o.k, '1 day') g;
+invalid input: generate_series datetime end can't be NULL
+select g.result from (select cast(null as varchar) as k) o
+cross apply generate_series(cast('2020-01-05' as datetime), cast('2020-01-05' as datetime), o.k) g;
+invalid input: generate_series datetime step can't be NULL
+select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(o.k, 42) g;
+invalid input: the value of gen_random total can't be NULL
+select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(3, o.k) g;
+n
+3
+select count(*) as n from (select cast(null as varchar) as k) o cross apply generate_random_int64(3, 42, o.k) g;
+n
+3
+select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(3, 42, 'int64n', o.k) g;
+invalid input: the value of gen_random iMax can't be NULL
+select i64 from generate_random_int64(3, 42, 'int64n', 0) g;
+invalid input: gen_random iMax must be positive
+select i64 from generate_random_int64(0, 42, 'int64n', 0) g;
+i64
+select count(*) as n from (select cast(null as int) as k) o cross apply generate_random_int64(3, o.k, 'int64n', -1) g;
+invalid input: gen_random iMax must be positive
+select g.chunk_id from (select cast(null as varchar) as k) o cross apply load_file_chunks(o.k, 10) g;
+chunk_id
+select g.chunk_id from (select cast(null as int) as k) o cross apply load_file_chunks('file:///unused', o.k) g;
+invalid input: load_file_chunks: chunk_size cannot be NULL

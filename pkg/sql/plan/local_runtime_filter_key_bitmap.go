@@ -15,11 +15,13 @@
 package plan
 
 import (
+	"math/bits"
 	"runtime"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 )
 
@@ -38,6 +40,60 @@ const (
 // (GOAMD64=v3), too close to rely on without a measurement. It is a variable
 // for tests.
 var localDomainBitmapFaster = runtime.GOARCH == "arm64"
+
+// OrderedDomainRange is a sizing hint for a validated join-build domain,
+// never proof of membership. Scan range shuffle records the extrema of
+// the leading sort column. A joined build can contain any subset of it.
+func OrderedDomainRange(q *planpb.Query, d *planpb.LocalRuntimeFilterDomain) (lo, hi int64, unique bool) {
+	if !localDomainBitmapFaster || d.KeyBitmap || d.KeyType != int32(types.T_int64) || len(d.Targets) != 1 {
+		return
+	}
+	join := q.Nodes[d.SourceScanNodeId]
+	if join.NodeType != planpb.Node_JOIN || join.JoinType != planpb.Node_INNER ||
+		q.Nodes[join.Children[1]].NodeType != planpb.Node_JOIN {
+		return
+	}
+	target := d.Targets[0]
+	scan := q.Nodes[target.ScanNodeId]
+	// A selective predicate can run first and send only its survivors
+	// to TestSelected. PreferSelected accepts at most a third of a block.
+	// Do not pay for a full bitmap on that estimate or an unknown one.
+	scanStats := scan.GetStats()
+	if len(scan.FilterList) != 0 && !(scanStats.GetOutcnt() > scanStats.GetCost()/3) {
+		return
+	}
+	if len(scan.RuntimeFilterProbeList) != 0 || util.GetSortOrderByName(scan.TableDef, target.ColumnName) != 0 ||
+		!readToEnd(q, d.SourceScanNodeId, planParents(q)) {
+		return
+	}
+	for _, msg := range scan.RecvMsgList {
+		if msg.MsgType == int32(message.MsgTopValue) {
+			return
+		}
+	}
+	id, col, ok := joinBuildKeyColumn(q, join)
+	if !ok {
+		return
+	}
+	build := q.Nodes[id]
+	stats := build.GetStats().GetHashmapStats()
+	if stats == nil || stats.ShuffleType != planpb.ShuffleType_Range ||
+		stats.ShuffleColIdx != d.KeyType || util.GetSortOrderByName(build.TableDef, col) != 0 {
+		return
+	}
+	lo, hi = stats.ShuffleColMin, stats.ShuffleColMax
+	if lo < 0 || hi <= lo || hi >= 1<<53 {
+		return 0, 0, false
+	}
+	// Extrema come from sampled objects. Round out to a grid of 16-32
+	// intervals across the sample, so a missing edge object need not
+	// invalidate the entire fill. Charge the rounded range. The writers
+	// still have to prove every key fits, even with fresh statistics.
+	shift := max(0, bits.Len64(uint64(hi-lo+1))-5)
+	mask := int64(1)<<shift - 1
+	pk := scan.TableDef.Pkey
+	return lo &^ mask, hi | mask, pk != nil && len(pk.Names) == 1 && pk.Names[0] == target.ColumnName
+}
 
 // localRuntimeFilterDomainsWithStats plans the domains of q with the table
 // statistics that stats returns, nil when a table has none.

@@ -17,7 +17,9 @@ package disttae
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -27,8 +29,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
+	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/stretchr/testify/require"
@@ -225,4 +230,48 @@ func TestResolveStatsTablesByChunk(t *testing.T) {
 		return nil, broken
 	}, func(int, *cache.TableItem) { t.Fatal("resolved a failed chunk") }), broken)
 	require.Equal(t, 1, reads)
+}
+
+func TestNextNewTables(t *testing.T) {
+	eng := newStatsLookupEngine(t)
+	eng.pClient.receivedLogTailTime.initLogTailTimestamp(nil)
+	rows := [][]any{
+		{uint32(1), nil, uint64(10), nil, uint64(101), []byte("r")},
+		{uint32(1), nil, uint64(10), nil, uint64(102), []byte("v")},
+		{uint32(1), nil, uint64(20), nil, uint64(201), []byte("r")},
+		{uint32(2), nil, uint64(10), nil, uint64(301), []byte("r")},
+	}
+	d := &dynamicCtx{de: eng}
+	d.executorPool.New = func() any {
+		return accountSizeExecutor{query: func(ctx context.Context, sql string) ie.InternalExecResult {
+			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			stmt.Free()
+			var last uint64
+			_, err = fmt.Sscanf(sql[strings.Index(sql, "A.rel_id > "):], "A.rel_id > %d", &last)
+			require.NoError(t, err)
+			require.Contains(t, sql, "A.rel_id\n")
+			var found [][]any
+			for _, row := range rows {
+				if row[4].(uint64) > last && len(found) < 2 {
+					found = append(found, row)
+				}
+			}
+			return accountSizeResult{rows: found}
+		}}
+	}
+
+	var got []int64
+	rounds := 0
+	for last, more := uint64(0), true; more; rounds++ {
+		var pairs []tablePair
+		var err error
+		pairs, last, more, err = d.nextNewTables(t.Context(), eng, last, 2)
+		require.NoError(t, err)
+		for _, p := range pairs {
+			got = append(got, p.tbl)
+		}
+	}
+	require.Equal(t, []int64{101, 201, 301}, got, "every table once, without the view")
+	require.Equal(t, 3, rounds)
 }

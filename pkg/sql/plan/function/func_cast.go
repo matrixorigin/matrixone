@@ -983,6 +983,9 @@ type castMode uint8
 // rather than applying the public CAST precision rules.
 const ExactDecimalCastOverload int32 = 11
 
+// TextTimeCastOverload keeps saved CAST(0) bindings on duration semantics.
+const TextTimeCastOverload int32 = 12
+
 const (
 	castModeNormal castMode = iota
 	castModeStrictStringWidth
@@ -991,6 +994,7 @@ const (
 	castModeAssignmentIgnore
 	castModeComparison
 	castModeSetOperation
+	castModeLegacyTime
 )
 
 func (m castMode) strictStringWidth() bool {
@@ -1294,8 +1298,14 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 		// DECIMAL256 reuses the packed temporal conversion for all modes.
 		// Only explicit temporal casts may clamp an out-of-range result.
 		wideTemporal := toType.Oid == types.T_decimal256 && isTemporalContextSource(fromType.Oid)
-		if wideTemporal || mode == castModeExplicit || (mode.isAssignment() && (fromType.IsNumeric() || fromType.Oid == types.T_bool)) {
+		numeric := fromType.IsNumeric() || fromType.Oid == types.T_bool
+		if wideTemporal || mode == castModeExplicit || (mode.isAssignment() && numeric) {
 			strict := mode == castModeStrictStringWidth || (wideTemporal && mode != castModeExplicit)
+			if mode == castModeExplicit && numeric {
+				// Check the CAST's own range before a wider assignment or
+				// subsequent arithmetic can hide an overflow.
+				strict = explicitCastMustErrorOnStrictDML(proc)
+			}
 			if handled, err := explicitNumericToDecimal(from, *toType, result, length, proc, strict, mode.isAssignment()); handled {
 				return err
 			}
@@ -8519,12 +8529,8 @@ func appendExplicitDecimalCastWarning(proc *process.Process, value string) {
 	}
 }
 
-// explicitCastMustErrorOnStrictDML reports whether an explicit CAST lexical
-// conversion failure must stay a hard error: while executing a data-modifying
-// statement under strict sql_mode, MySQL escalates the conversion warning to
-// an error unless the statement carries IGNORE (sql-mode docs / bug 78127).
-// Mirrors the diagnoseFloatText gate; SELECT leniency and IGNORE/loose
-// sessions are unaffected (issue #30417).
+// Explicit conversion errors abort strict writes. SELECT, IGNORE and
+// non-strict writes keep the adjusted result and warning.
 func explicitCastMustErrorOnStrictDML(proc *process.Process) bool {
 	return proc != nil && proc.IsDMLStatement() && isStrictSqlMode(proc) && !statementIgnore(proc)
 }
@@ -10025,6 +10031,14 @@ func strToTime(
 	to *vector.FunctionResult[types.Time], length int, mode castMode) error {
 	ctx := proc.Ctx
 	isBinary := to.ArgumentIsBin(0)
+	legacy := mode == castModeLegacyTime
+	if legacy {
+		mode = castModeNormal
+	}
+	parse := types.ParseTime
+	if !legacy && mode == castModeNormal && !isBinary && isTemporalTextSource(from.GetType().Oid) {
+		parse = ParseTimeExpressionText
+	}
 	var i uint64
 	var l = uint64(length)
 	var dft types.Time
@@ -10067,7 +10081,7 @@ func strToTime(
 				}
 				s = truncateTemporalFractionForParse(s, 6)
 			}
-			val, err := types.ParseTime(s, parseScale)
+			val, err := parse(s, parseScale)
 			if err != nil {
 				if mode.isAssignment() {
 					if isCompactTimeText(s) {
@@ -10125,6 +10139,12 @@ func strToTime(
 			}
 			if truncateFractional {
 				val = val.TruncateToScaleWithoutRounding(totype.Scale)
+			}
+			if legacy && isCompactDatetimeText(strings.TrimSpace(s)) {
+				if err = to.Append(val, false); err != nil {
+					return err
+				}
+				continue
 			}
 			val, err = mysqlTimeForCast(ctx, proc, val, mode, totype.Scale, i)
 			if err != nil {

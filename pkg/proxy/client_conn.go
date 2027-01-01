@@ -1034,6 +1034,17 @@ func (c *clientConn) connectToBackendContext(
 		return nil, moerr.NewInternalErrorNoCtx("no router available")
 	}
 
+	if resolver, ok := c.router.(computeGroupResolver); ok && prevAdd == "" {
+		if err := resolver.resolveComputeGroup(ctx, &c.clientInfo); err != nil {
+			v2.ProxyConnectRouteFailCounter.Inc()
+			if cause := operationContextCause(ctx); cause != nil {
+				return nil, cause
+			}
+			c.log.Error("route failed", zap.Error(err))
+			return nil, err
+		}
+	}
+
 	var sc ServerConn
 	var cachePopErr error
 	// If connCache is enabled, try to get connection from the cache.

@@ -15,6 +15,8 @@
 package tokenizer
 
 import (
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -204,6 +206,107 @@ func TestJiebaTokenizerLongLatinTruncated(t *testing.T) {
 		if int(tk.TokenBytes[0]) > MAX_TOKEN_SIZE {
 			t.Errorf("token[%d] length %d exceeds MAX_TOKEN_SIZE %d",
 				i, tk.TokenBytes[0], MAX_TOKEN_SIZE)
+		}
+	}
+}
+
+func TestJiebaInvalidBytePreservesNeighbors(t *testing.T) {
+	for _, hmm := range []bool{false, true} {
+		tok, err := SharedJiebaTokenizer(hmm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{"\xff", "\xe4\xb8", "\x80\xfe"} {
+			const left, right = "中文分词", "测试数据"
+			input := left + bad + right
+			// The separator has the same byte length as the invalid span.
+			want := collectJieba(tok, left+strings.Repeat(" ", len(bad))+right)
+			got := collectJieba(tok, input)
+			if len(want) < 2 || !slices.Equal(got, want) {
+				t.Fatalf("hmm=%v input=%q: got %v, want %v", hmm, input, got, want)
+			}
+		}
+		for _, s := range []string{"\xff中文分词\x80", "中文\ufffd分词", "中文分词测试数据"} {
+			if got := collectJieba(tok, s); len(got) == 0 || got[0].BytePos != int32(strings.Index(s, "中")) {
+				t.Fatalf("lost leading word in %q: %v", s, got)
+			}
+		}
+	}
+}
+
+func TestJiebaMixedAndValidReplacementBytePos(t *testing.T) {
+	type wantTok struct {
+		word string
+		pos  int32
+	}
+	assertTokenOffsets := func(t *testing.T, hmm bool, input string, wantPresent []wantTok) {
+		t.Helper()
+		tok, err := SharedJiebaTokenizer(hmm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collectJieba(tok, input)
+		if len(got) == 0 {
+			t.Fatalf("hmm=%v input=%q produced no tokens", hmm, input)
+		}
+		found := make(map[string]int32, len(got))
+		for i, tk := range got {
+			if tk.TokenPos != int32(i) {
+				t.Fatalf("hmm=%v input=%q token[%d] TokenPos=%d, want %d", hmm, input, i, tk.TokenPos, i)
+			}
+			s := tokenString(tk)
+			end := int(tk.BytePos) + len(s)
+			if tk.BytePos < 0 || end > len(input) {
+				t.Fatalf("hmm=%v input=%q token[%d] %q BytePos=%d out of range (len=%d)", hmm, input, i, s, tk.BytePos, len(input))
+			}
+			if !strings.EqualFold(input[tk.BytePos:end], s) {
+				t.Fatalf("hmm=%v input=%q token[%d] %q does not match slice %q at BytePos=%d", hmm, input, i, s, input[tk.BytePos:end], tk.BytePos)
+			}
+			found[s] = tk.BytePos
+		}
+		for _, want := range wantPresent {
+			pos, ok := found[want.word]
+			if !ok {
+				t.Fatalf("hmm=%v input=%q missing expected token %q in %v", hmm, input, want.word, got)
+			}
+			if pos != want.pos {
+				t.Fatalf("hmm=%v input=%q token %q BytePos=%d, want %d", hmm, input, want.word, pos, want.pos)
+			}
+		}
+	}
+
+	for _, hmm := range []bool{false, true} {
+		// Mixed ASCII, CJK, and invalid UTF-8 keep original byte offsets for query/phrase matching.
+		assertTokenOffsets(t, hmm, "ABC中文\xff测试XYZ", []wantTok{
+			{"abc", 0}, {"中文", 3}, {"测试", 10}, {"xyz", 16},
+		})
+		assertTokenOffsets(t, hmm, "\xffABC中文\x80测试123", []wantTok{
+			{"abc", 1}, {"中文", 4}, {"测试", 11}, {"123", 17},
+		})
+
+		// Contiguous vs ASCII space vs full-width Unicode space offset accounting.
+		assertTokenOffsets(t, hmm, "中文分词测试", []wantTok{
+			{"中文", 0}, {"分词", 6}, {"测试", 12},
+		})
+		assertTokenOffsets(t, hmm, "中文分词 测试", []wantTok{
+			{"中文", 0}, {"分词", 6}, {"测试", 13},
+		})
+		assertTokenOffsets(t, hmm, "中文分词\u3000测试", []wantTok{
+			{"中文", 0}, {"分词", 6}, {"测试", 15},
+		})
+
+		// Valid U+FFFD (3 UTF-8 bytes) does not drop neighboring tokens or shift trailing offsets.
+		assertTokenOffsets(t, hmm, "中文\ufffd分词", []wantTok{
+			{"中文", 0}, {"分词", 9},
+		})
+
+		// Pure invalid UTF-8 bytes emit no tokens.
+		tok, err := SharedJiebaTokenizer(hmm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := collectJieba(tok, "\xff\xfe\x80"); len(got) != 0 {
+			t.Fatalf("hmm=%v pure invalid UTF-8 produced %v, want empty", hmm, got)
 		}
 	}
 }

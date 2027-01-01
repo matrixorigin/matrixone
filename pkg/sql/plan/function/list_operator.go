@@ -2372,6 +2372,9 @@ var supportedOperators = []FuncNew{
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			// cast-operator should check param types strictly
 			if len(inputs) == 2 {
+				if isTemporalTextSource(inputs[0].Oid) && inputs[1].Oid == types.T_time {
+					return newCheckResultWithSuccess(int(TextTimeCastOverload))
+				}
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {
 					if isJSONDecimalCast(inputs[0].Oid, inputs[1].Oid) {
 						return newCheckResultWithSuccess(exactJSONDecimalCastOverload)
@@ -2388,7 +2391,7 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				eval: withHistoricalJSONDecimal(NewCast),
+				eval: withHistoricalJSONDecimal(legacyImplicitCast),
 			},
 			{
 				overloadId: 1,
@@ -2462,7 +2465,12 @@ var supportedOperators = []FuncNew{
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				eval:       exactDecimalAggregateCast,
 			},
-			// Leave CAST 12 and 13 to their 4.2-dev owners.
+			{
+				overloadId: int(TextTimeCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				eval:       NewCast,
+			},
+			// Leave CAST 13 to its 4.2-dev owner.
 			exactJSONDecimalCastOverload: {
 				overloadId: exactJSONDecimalCastOverload,
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },

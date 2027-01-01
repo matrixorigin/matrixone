@@ -529,3 +529,20 @@ func BenchmarkDecimal256DivisionScaleCap(b *testing.B) {
 		})
 	}
 }
+
+// Binders set these for every expression: a value in effect needs no new context.
+func TestStatementContextIsReused(t *testing.T) {
+	base := context.Background()
+	require.Equal(t, base, WithDivPrecisionIncrement(base, DefaultDivPrecisionIncrement))
+	require.Equal(t, base, WithMySQLConditionalBooleanContracts(base, true))
+
+	changed := WithMySQLConditionalBooleanContracts(WithDivPrecisionIncrement(base, 10), false)
+	require.Equal(t, int32(10), getDivPrecisionIncrement(changed))
+	require.False(t, MySQLConditionalBooleanContracts(changed))
+	require.Equal(t, changed, WithMySQLConditionalBooleanContracts(WithDivPrecisionIncrement(changed, 10), false))
+
+	// The default is stored when it replaces another value.
+	restored := WithMySQLConditionalBooleanContracts(WithDivPrecisionIncrement(changed, DefaultDivPrecisionIncrement), true)
+	require.Equal(t, int32(DefaultDivPrecisionIncrement), getDivPrecisionIncrement(restored))
+	require.True(t, MySQLConditionalBooleanContracts(restored))
+}

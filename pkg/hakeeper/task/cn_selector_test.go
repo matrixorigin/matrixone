@@ -22,6 +22,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var expiredTick = uint64(hakeeper.DefaultCNStoreTimeout / time.Second * hakeeper.DefaultTickPerSecond)
@@ -215,4 +216,31 @@ func TestSelectCNsPreservesFrequency(t *testing.T) {
 	assert.Equal(t, uint32(1), selected.getFreq("b"))
 	assert.False(t, selected.contains("c"))
 	assert.Equal(t, "b", selected.min().uuid)
+}
+
+func TestComputeGroupTasks(t *testing.T) {
+	labels := map[string]metadata.LabelList{"account": {Labels: []string{"acc1"}}}
+	pool := newCNPool()
+	pool.set(cnStore{"plain", pb.CNStoreInfo{}}, 0)
+	pool.set(cnStore{"labelled", pb.CNStoreInfo{Labels: labels}}, 0)
+	pool.set(cnStore{"own", pb.CNStoreInfo{ComputeGroup: "g", ComputeGroupAccount: "acc1"}}, 0)
+	pool.set(cnStore{"other", pb.CNStoreInfo{ComputeGroup: "g", ComputeGroupAccount: "acc2", Labels: labels}}, 0)
+	pool.set(cnStore{"shared", pb.CNStoreInfo{ComputeGroup: "s", Labels: labels}}, 0)
+
+	want := func(taskLabels map[string]string, ids ...string) {
+		rules := make([]rule, 0, 1+len(taskLabels))
+		rules = append(rules, allowsTask(taskLabels))
+		for k, v := range taskLabels {
+			rules = append(rules, containsLabel(k, v))
+		}
+		got := getUUIDs(pool.selectCNs(rules...))
+		require.Len(t, got, len(ids))
+		for _, id := range ids {
+			require.Contains(t, got, id)
+		}
+	}
+	want(nil, "plain", "labelled")
+	want(map[string]string{"account": "acc1"}, "labelled", "own")
+	want(map[string]string{"account": "acc2"}, "other")
+	want(map[string]string{"account": ""})
 }

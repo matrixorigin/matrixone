@@ -22,7 +22,6 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -50,7 +49,7 @@ const maxAutoIDPrefetch = 1_000_000
 
 type columnCache struct {
 	sync.RWMutex
-	logger         *log.MOLogger
+	sid            string
 	col            AutoColumn
 	cfg            Config
 	ranges         *ranges
@@ -97,14 +96,33 @@ func newColumnCache(
 	if err := checkAutoIDCacheProtocol(ctx, sid, col.CacheSize); err != nil {
 		return nil, err
 	}
+	// Match the existing demand-only allocator mode for narrow default
+	// columns: reserving a large range can make the durable high-water
+	// mark unrepresentable even when a single row has been generated.
+	// An explicitly configured per-table cache retains its documented
+	// allocation policy.
+	if col.demandOnly() {
+		cfg.CountPerAllocate = 1
+		cfg.LowCapacity = 0
+		cfg.demandOnly = true
+		cfg.defaultAllocation = false
+	}
 	item := &columnCache{
-		logger:    getLogger(sid).Named("incrservice"),
+		sid:       sid,
 		col:       col,
 		cfg:       cfg,
 		allocator: allocator,
 		overflow:  col.Offset == math.MaxUint64,
 		ranges:    &ranges{step: col.Step, values: make([]uint64, 0, 1)},
 		committed: committed,
+	}
+	if col.reserved != nil {
+		// The cache may not be published, and then the next one gets the ranges.
+		item.ranges, item.col.reserved = col.reserved.clone(), nil
+		// Another CN may have taken the last values meanwhile. That ends new
+		// ranges, not the use of these.
+		item.overflow, item.storeExhausted = false, item.overflow
+		return item, nil
 	}
 	item.preAllocate(ctx, tableID, cfg.CountPerAllocate, txnOp, false)
 	item.Lock()
@@ -574,7 +592,7 @@ func (col *columnCache) allocateLocked(
 			break
 		}
 
-		col.logger.Error("allocator increment value failed",
+		getLogger(col.sid).Named("incrservice").Error("allocator increment value failed",
 			zap.Error(err),
 			zap.Uint64("table", col.col.TableID),
 			zap.String("col", col.col.ColName))
@@ -740,6 +758,15 @@ func insertAutoValues[T constraints.Integer](
 
 	vs := vector.MustFixedColWithTypeCheck[T](vec)
 	lastInsertValue := uint64(0)
+
+	if col.col.defaultNarrowDemand() && autoCount > 0 {
+		// A small integer must not keep a speculative range. Plan the entire
+		// statement against the locked durable offset so interleaved manual
+		// IDs advance the series in row order without losing preceding IDs.
+		last, err := insertNarrowDemandValues(ctx, tableID, vs[:rows], vec.GetNulls(), uint64(max), col, outOfRangeError, txnOp, options)
+		applied = err == nil
+		return last, err
+	}
 
 	// A cold demand-only cache has no constructor reservation. Materialize the
 	// actual mixed-batch demand before displacing ranges for explicit IDs, so an

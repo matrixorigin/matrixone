@@ -35,8 +35,11 @@ func (*versionHandle) Metadata() versions.Version {
 		MinUpgradeVersion:       "4.0.9",
 		UpgradeCluster:          versions.No,
 		UpgradeTenant:           versions.Yes,
-		VersionOffset:           3,
+		VersionOffset:           5,
 		RequiredProtocolVersion: defines.MORPCVersion126,
+		// The new objects are mo_hive_catalogs and views of information_schema.
+		// Only statements of the account itself use them.
+		TenantUpgradeOnline: true,
 	}
 }
 
@@ -61,6 +64,8 @@ func (*versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, txn
 		hiveCatalogs,
 		versions.InformationSchemaViewUpgradeEntry("STATISTICS", sysview.InformationSchemaStatisticsIndexOrderDDL, defines.MORPCVersion126),
 		versions.InformationSchemaViewUpgradeEntry("PROCESSLIST", sysview.InformationSchemaProcesslistWithIDDDL, defines.MORPCVersion126),
+		versions.InformationSchemaViewUpgradeEntry("COLUMNS", sysview.InformationSchemaColumnsDDL, defines.MORPCVersion126),
+		versions.InformationSchemaViewUpgradeEntry("TABLES", sysview.InformationSchemaTablesCurrentDDL, defines.MORPCVersion126),
 	} {
 		if err := entry.Upgrade(txn, uint32(tenantID)); err != nil {
 			return err

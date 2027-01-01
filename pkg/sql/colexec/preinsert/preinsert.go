@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionprune"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -55,6 +56,16 @@ func (preInsert *PreInsert) Prepare(proc *process.Process) (err error) {
 		preInsert.OpAnalyzer.Reset()
 	}
 
+	if preInsert.ValidatePartition {
+		meta, err := proc.GetPartitionService().GetPartitionMetadata(proc.Ctx, preInsert.TableDef.TblId, proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		if len(meta.Partitions) == 0 {
+			return moerr.NewInternalErrorf(proc.Ctx, "missing partition metadata for %s", preInsert.TableDef.Name)
+		}
+		preInsert.ctr.partitions = &meta
+	}
 	if preInsert.ctr.canFreeVecIdx == nil {
 		preInsert.ctr.canFreeVecIdx = make(map[int]bool)
 	}
@@ -141,8 +152,27 @@ func (preInsert *PreInsert) constructColBuf(proc *proc, bat *batch.Batch, first 
 		preInsert.ctr.ownedVecSlots = make(map[int]bool)
 	}
 	if first {
-		for idx := range preInsert.Attrs {
-			if preInsert.TableDef.Cols[idx].Typ.AutoIncr {
+		var name2Col map[string]*plan.ColDef
+		for idx, attr := range preInsert.Attrs {
+			var col *plan.ColDef
+			if preInsert.TableDef != nil {
+				if idx < len(preInsert.TableDef.Cols) && preInsert.TableDef.Cols[idx] != nil &&
+					(preInsert.TableDef.Cols[idx].Name == attr || preInsert.TableDef.Cols[idx].GetOriginCaseName() == attr) {
+					col = preInsert.TableDef.Cols[idx]
+				} else {
+					if name2Col == nil {
+						name2Col = make(map[string]*plan.ColDef, len(preInsert.TableDef.Cols))
+						for _, c := range preInsert.TableDef.Cols {
+							if c != nil {
+								name2Col[c.Name] = c
+								name2Col[c.GetOriginCaseName()] = c
+							}
+						}
+					}
+					col = name2Col[attr]
+				}
+			}
+			if col != nil && col.Typ.AutoIncr {
 				preInsert.ctr.canFreeVecIdx[int(preInsert.ColOffset)+idx] = true
 			}
 		}
@@ -574,6 +604,11 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 		}
 	}
 
+	if preInsert.ctr.partitions != nil {
+		if err = partitionprune.Validate(proc, preInsert.ctr.buf, preInsert.ctr.partitions); err != nil {
+			return result, err
+		}
+	}
 	result.Batch = preInsert.ctr.buf
 	return result, nil
 }

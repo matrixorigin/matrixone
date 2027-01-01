@@ -294,7 +294,125 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 	return
 }
 
+// Internal migration statements must commit their own work. After migration
+// the idle handler may have neither autocommit bit set, so both BEGIN and
+// AND CHAIN must read the restored session setting.
+func statementAutocommit(ses FeSession, inMigration bool) (bool, error) {
+	if inMigration {
+		return true, nil
+	}
+	return autocommitValue(ses)
+}
+
+type txnChain struct {
+	hasPrevious bool
+	isolation   pbtxn.TxnIsolation
+	readOnly    bool
+}
+
+// Capture the effective characteristics before completion invalidates the
+// operator. A one-shot isolation level or START TRANSACTION access mode can
+// differ from the session defaults. An idle connection has nothing to inherit.
+func (th *TxnHandler) chainOptions() (FeTxnOption, bool) {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if th.shareTxn {
+		return FeTxnOption{}, false
+	}
+	opts := FeTxnOption{byBegin: true, chain: &txnChain{}}
+	if th.inActiveTxnUnsafe() {
+		opts.chain.hasPrevious = true
+		opts.chain.isolation = th.txnOp.Txn().Isolation
+		opts.chain.readOnly = th.txnReadOnly
+	}
+	return opts, true
+}
+
+// finishExplicitTxn owns COMMIT and ROLLBACK. Internal SQL must neither
+// inherit a client's completion policy nor retire the client's connection.
+func finishExplicitTxn(ses FeSession, execCtx *ExecCtx, opts tree.CompletionType) error {
+	client, _ := ses.(*Session)
+	userTxn := execCtx.clientSQLRequest && isTopLevelClientStatement(client, execCtx, execCtx.input) &&
+		!client.GetIsInternal() && !client.GetTxnHandler().IsShareTxn()
+	if userTxn {
+		mode, err := client.GetSessionSysVar("completion_type")
+		if err != nil {
+			return err
+		}
+		// Each NO clause suppresses only its own default. The other action
+		// may still apply, including when enabled explicitly.
+		if mode == "CHAIN" && opts&tree.COMPLETION_TYPE_NO_CHAIN == 0 {
+			opts |= tree.COMPLETION_TYPE_CHAIN
+		}
+		if mode == "RELEASE" && opts&tree.COMPLETION_TYPE_NO_RELEASE == 0 {
+			opts |= tree.COMPLETION_TYPE_RELEASE
+		}
+	}
+	var err error
+	if opts&tree.COMPLETION_TYPE_CHAIN != 0 {
+		err = finishAndChainTxn(ses, execCtx)
+	} else {
+		err = finishTxnFunc(ses, nil, execCtx)
+	}
+	if err == nil && userTxn && opts&tree.COMPLETION_TYPE_RELEASE != 0 {
+		execCtx.releaseConnection = true
+		execCtx.isLastStmt = true
+	}
+	return err
+}
+
+func finishAndChainTxn(ses FeSession, execCtx *ExecCtx) (err error) {
+	th := ses.GetTxnHandler()
+	opts, owned := th.chainOptions()
+	if err = finishTxnFunc(ses, nil, execCtx); err != nil || !owned {
+		return err
+	}
+	cleanupRetiredTempTablesAfterTxn(ses, execCtx)
+	if execCtx.reqCtx != nil && execCtx.reqCtx.Err() != nil {
+		return execCtx.reqCtx.Err()
+	}
+
+	// Use fresh BEGIN flags so the completion cannot also end the successor.
+	opts.autoCommit, err = statementAutocommit(ses, execCtx.inMigration)
+	if err != nil {
+		return err
+	}
+	opts.txnUnlockWait = execCtx.txnOpt.txnUnlockWait
+	next := &ExecCtx{
+		reqCtx: execCtx.reqCtx, ses: ses, tenant: execCtx.tenant, resper: execCtx.resper,
+		stmt: execCtx.stmt, txnOpt: opts,
+	}
+	client, _ := ses.(*Session)
+	if client != nil && authorizationEpochFor(next.reqCtx, client) != nil {
+		// The old statement's admitted snapshot can predate the commit.
+		// Give the successor its own admission at the new session minimum.
+		var epoch *authorizationEpoch
+		next.reqCtx, epoch = beginAuthorizationEpoch(next.reqCtx, client, next)
+		epoch.entered = true
+		defer epoch.end()
+	}
+	if err = th.Create(next); err != nil {
+		return err
+	}
+	admitted := false
+	defer func() {
+		if !admitted {
+			next.txnOpt.byRollback = true
+			err = errors.Join(err, th.Rollback(next))
+		}
+	}()
+	if client != nil {
+		if err = client.enterExecutionAccount(next, client.executionAccount.Load(), false); err != nil {
+			return err
+		}
+	}
+	err = next.reqCtx.Err()
+	admitted = err == nil
+	return err
+}
+
 type FeTxnOption struct {
+	chain *txnChain
 	//byBegin denotes the txn started by the BEGIN stmt
 	byBegin bool
 	//autoCommit the variable AUTOCOMMIT is enabled
@@ -339,6 +457,7 @@ func (opt *FeTxnOption) withTxnUnlockWait(wait time.Duration) *FeTxnOption {
 }
 
 func (opt *FeTxnOption) Close() {
+	opt.chain = nil
 	opt.byBegin = false
 	opt.autoCommit = true
 	opt.byCommit = false
@@ -603,6 +722,9 @@ func (th *TxnHandler) TxnReadOnly() bool {
 // statement of the transaction observes the same mode.
 func resolveTxnReadOnlyAccessMode(execCtx *ExecCtx) (bool, error) {
 	if execCtx != nil && execCtx.txnOpt.byBegin {
+		if chain := execCtx.txnOpt.chain; chain != nil && chain.hasPrevious {
+			return chain.readOnly, nil
+		}
 		if beginStmt, ok := execCtx.stmt.(*tree.BeginTransaction); ok {
 			switch beginStmt.Modes.RwMode {
 			case tree.READ_WRITE_MODE_READ_ONLY:
@@ -951,6 +1073,10 @@ func requiresPessimisticLifecycleModeTxn(
 	defaultDatabase string,
 ) bool {
 	switch st := stmt.(type) {
+	case *tree.CreateTable:
+		// Publishing a named default needs a real shared catalog lock, even
+		// in autocommit. Temporary schema creation owns a separate transaction.
+		return !st.Temporary && plan2.CreateTableMayReferenceSequence(st)
 	case *tree.AlterTable:
 		return st.Table == nil || !isSessionTemporaryTable(ses, st.Table, defaultDatabase)
 	case *tree.RenameTable,
@@ -1035,6 +1161,9 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		!execCtx.txnOpt.sessionReadOnlyProbe &&
 			statementConsumesNextTxnIsolation(execCtx.stmt, execCtx.txnOpt.autoCommit),
 	)
+	if chain := execCtx.txnOpt.chain; chain != nil && chain.hasPrevious {
+		selectedIsolation, hasSelectedIsolation, consumeNextTxnIsolation = chain.isolation, true, false
+	}
 	backSes, forceBackgroundPessimistic := execCtx.ses.(*backSession)
 	if execCtx.txnOpt.forcePessimisticObjectLifecycle ||
 		// The statement export writer requests RC for its explicit transaction.
@@ -1064,7 +1193,8 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	}
 	boundedUnlock := txnUnlockWait > 0
 	requestOwnsTimeout := backSes != nil && backSes.cancelTxnCreateWithRequest && !boundedUnlock
-	if (requestOwnsTimeout || boundedUnlock) && execCtx.reqCtx == nil {
+	useRequestContext := boundedUnlock || execCtx.txnOpt.chain != nil
+	if (requestOwnsTimeout || useRequestContext) && execCtx.reqCtx == nil {
 		return moerr.NewInternalErrorNoCtx("request context is required for cancellable transaction creation")
 	}
 	if boundedUnlock {
@@ -1092,10 +1222,9 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		tempCtx, tempCancel = context.WithCancel(execCtx.reqCtx)
 	} else {
 		parentCtx := th.txnCtx
-		if boundedUnlock {
-			// KILL QUERY cancels the request while transaction creation can be
-			// waiting for lock cleanup capacity. Keep the configured creation
-			// timeout too.
+		if useRequestContext {
+			// KILL QUERY must interrupt waits for lock cleanup capacity or
+			// successor admission. Only creation uses the request lifetime.
 			parentCtx = execCtx.reqCtx
 		}
 		tempCtx, tempCancel = context.WithTimeoutCause(

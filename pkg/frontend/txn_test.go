@@ -461,6 +461,279 @@ func newMockErrSession4(t *testing.T, ctx context.Context, ctrl *gomock.Controll
 	return ses
 }
 
+func executeTxnControl(t *testing.T, ctx context.Context, ses *Session, sql string) error {
+	t.Helper()
+	stmt, err := mysql.ParseOne(ctx, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	return executeStmtWithWorkspace(ses, nil, &ExecCtx{
+		reqCtx: ctx, ses: ses, stmt: stmt, proc: ses.GetProc(), input: &UserInput{sql: sql},
+	})
+}
+
+func newTxnChainSession(t *testing.T, ctx context.Context, tc client.TxnClient) *Session {
+	t.Helper()
+	return newMockErrSession4(t, ctx, gomock.NewController(t),
+		func(ctx context.Context, ts timestamp.Timestamp, opts ...TxnOption) (client.TxnOperator, error) {
+			op, err := tc.New(ctx, ts, opts...)
+			if err == nil {
+				op.AddWorkspace(newBoundedUnlockTestWorkspace())
+			}
+			return op, err
+		})
+}
+
+func TestTransactionCompletionDefaults(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	for _, tc := range []struct {
+		mode, sql      string
+		chain, release bool
+	}{
+		{"CHAIN", "commit", true, false},
+		{"CHAIN", "rollback work no release", true, false},
+		{"CHAIN", "commit and no chain", false, false},
+		{"CHAIN", "rollback release", true, true},
+		{"RELEASE", "rollback work", false, true},
+		{"RELEASE", "commit and no chain", false, true},
+		{"RELEASE", "rollback and chain no release", true, false},
+		{"RELEASE", "commit and chain", true, true},
+		{"RELEASE", "commit no release", false, false},
+	} {
+		t.Run(tc.mode+"/"+tc.sql, func(t *testing.T) {
+			ses := newMockErrSession4(t, ctx, gomock.NewController(t),
+				func(context.Context, timestamp.Timestamp, ...TxnOption) (client.TxnOperator, error) {
+					return newTestTxnOp(), nil
+				})
+			defer ses.Close()
+			require.NoError(t, ses.SetSessionSysVar(ctx, "completion_type", tc.mode))
+			stmt, err := mysql.ParseOne(ctx, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ec := &ExecCtx{reqCtx: ctx, ses: ses, stmt: stmt, input: &UserInput{sql: tc.sql}, clientSQLRequest: true}
+			defer ec.Close()
+			h := ses.GetTxnHandler()
+			old := newTestTxnOp()
+			h.txnOp = old
+			require.NoError(t, executeStmtWithWorkspace(ses, nil, ec))
+			require.Equal(t, 1, old.commitCalls+old.rollbackCalls)
+			require.Equal(t, tc.chain, h.InActiveTxn())
+			require.Equal(t, tc.release, ec.releaseConnection)
+			if tc.chain {
+				require.NoError(t, executeTxnControl(t, ctx, ses, "rollback"))
+				require.False(t, h.InActiveTxn(), "internal rollback must not chain")
+			}
+		})
+	}
+}
+
+func TestTransactionReleaseFailure(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	for _, sql := range []string{"commit release", "rollback release"} {
+		t.Run(sql, func(t *testing.T) {
+			ses := newMockErrSession3(t, ctx, gomock.NewController(t))
+			defer ses.Close()
+			old := newTestTxnOp()
+			old.commitErr = moerr.NewInternalErrorNoCtx("commit failed")
+			old.mod = modRollbackError
+			ses.GetTxnHandler().txnOp = old
+			stmt, err := mysql.ParseOne(ctx, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ec := &ExecCtx{reqCtx: ctx, ses: ses, stmt: stmt, input: &UserInput{sql: sql}, clientSQLRequest: true}
+			defer ec.Close()
+			err = executeStmtWithWorkspace(ses, nil, ec)
+			if sql == "commit release" {
+				require.ErrorIs(t, err, old.commitErr)
+				require.Equal(t, 1, old.commitCalls)
+			} else {
+				require.ErrorContains(t, err, "throw error")
+				require.Equal(t, 1, old.rollbackCalls)
+			}
+			require.Equal(t, 1, old.commitCalls+old.rollbackCalls)
+			require.False(t, ec.releaseConnection)
+		})
+	}
+}
+
+func TestTransactionReleaseResponse(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 37119)
+	ses.SetTenantInfo(GetBackgroundTenant())
+	ses.setRoutineManager(&RoutineManager{})
+	proto := ses.GetResponser().MysqlRrWr()
+	proto.SetU32(CAPABILITY, CLIENT_PROTOCOL_41|CLIENT_MULTI_STATEMENTS)
+	rt := NewRoutine(t.Context(), proto, getPu("").SV)
+	defer rt.releaseRoutineCtx()
+	rt.setSession(ses)
+	rt.increaseCount(nil)
+	// Read both requests at once. Neither the sibling statement nor the
+	// read-ahead PING may appear in the terminal RELEASE response.
+	wire.mod = testConnModReadBuffer
+	wire.rbuf = makePacket(append([]byte{byte(COM_QUERY)}, "commit work release; select 1"...), 0)
+	wire.rbuf = append(wire.rbuf, makePacket([]byte{byte(COM_PING)}, 0)...)
+	msg, err := proto.Read()
+	require.NoError(t, err)
+	err = rt.handleRequest(ToRequest(msg))
+	require.ErrorIs(t, err, moerr.GetMysqlClientQuit())
+	packets := splitProtocolPackets(t, wire.data)
+	require.Len(t, packets, 1)
+	require.Equal(t, byte(1), wire.data[3])
+	require.Zero(t, wireOKPacketStatus(t, packets[0])&SERVER_MORE_RESULTS_EXISTS)
+}
+
+func TestTransactionChainRestoredIdleAutocommit(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	for _, sql := range []string{"commit and chain", "rollback and chain"} {
+		t.Run(sql, func(t *testing.T) {
+			client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+				ses := newTxnChainSession(t, ctx, tc)
+				defer ses.Close()
+				h := ses.GetTxnHandler()
+				// Migration restores the idle session before any client transaction
+				// has installed its own autocommit option bits.
+				require.NoError(t, ses.SetSessionSysVar(ctx, "autocommit", int64(0)))
+				h.restoreIdleAutocommit(false)
+				require.False(t, h.OptionBitsIsSet(OPTION_BEGIN|OPTION_AUTOCOMMIT|OPTION_NOT_AUTOCOMMIT))
+				require.False(t, h.InActiveTxn())
+
+				require.NoError(t, executeTxnControl(t, ctx, ses, sql))
+				require.True(t, h.InActiveTxn())
+				require.True(t, h.OptionBitsIsSet(OPTION_BEGIN))
+				options := h.GetTxn().TxnOptions()
+				require.True(t, options.ByBegin)
+				require.False(t, options.Autocommit)
+				require.True(t, h.OptionBitsIsSet(OPTION_NOT_AUTOCOMMIT))
+				require.False(t, h.OptionBitsIsSet(OPTION_AUTOCOMMIT))
+				value, err := ses.GetSessionSysVar("autocommit")
+				require.NoError(t, err)
+				require.Equal(t, int8(0), value)
+				resp := ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), "", true)
+				require.NotZero(t, resp.GetStatus()&SERVER_STATUS_IN_TRANS)
+				require.Zero(t, resp.GetStatus()&SERVER_STATUS_AUTOCOMMIT)
+				require.NoError(t, executeTxnControl(t, ctx, ses, "rollback"))
+			})
+		})
+	}
+}
+
+func TestTransactionChainInheritsCharacteristics(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ses := newTxnChainSession(t, ctx, tc)
+		defer ses.Close()
+		h := ses.GetTxnHandler()
+		h.setSessionTxnIsolation(txn.TxnIsolation_SI)
+		require.NoError(t, h.setNextTxnIsolation(ctx, txn.TxnIsolation_RC, false))
+		var previous []byte
+		for _, sql := range []string{"start transaction read only", "commit and chain", "rollback and chain no release"} {
+			require.NoError(t, executeTxnControl(t, ctx, ses, sql))
+			require.True(t, h.InActiveTxn(), sql)
+			meta := h.GetTxn().Txn()
+			require.NotEmpty(t, meta.ID)
+			require.NotEqual(t, previous, meta.ID)
+			previous = append([]byte(nil), meta.ID...)
+			require.Equal(t, txn.TxnIsolation_RC, meta.Isolation)
+			require.True(t, h.TxnReadOnly())
+			require.True(t, h.OptionBitsIsSet(OPTION_BEGIN))
+			require.NotZero(t, h.GetServerStatus()&SERVER_STATUS_IN_TRANS)
+			require.NotZero(t, h.GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
+		}
+		require.NoError(t, executeTxnControl(t, ctx, ses, "rollback and no chain"))
+		require.False(t, h.InActiveTxn())
+		require.Zero(t, h.GetServerStatus()&SERVER_STATUS_IN_TRANS)
+		require.NoError(t, executeTxnControl(t, ctx, ses, "begin"))
+		require.False(t, h.TxnReadOnly())
+		require.Equal(t, txn.TxnIsolation_SI, h.GetTxn().Txn().Isolation)
+		require.NoError(t, executeTxnControl(t, ctx, ses, "rollback"))
+	})
+}
+
+func TestTransactionChainFailure(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	for _, sql := range []string{"commit and chain", "rollback and chain"} {
+		t.Run(sql, func(t *testing.T) {
+			var created int
+			ses := newMockErrSession4(t, ctx, gomock.NewController(t),
+				func(context.Context, timestamp.Timestamp, ...TxnOption) (client.TxnOperator, error) {
+					created++
+					return nil, moerr.NewInternalErrorNoCtx("successor failed")
+				})
+			defer ses.Close()
+			h := ses.GetTxnHandler()
+			old := newTestTxnOp()
+			old.commitErr = moerr.NewInternalErrorNoCtx("commit failed")
+			old.mod = modRollbackError
+			h.txnOp = old
+			require.Error(t, executeTxnControl(t, ctx, ses, sql))
+			require.Zero(t, created)
+			require.False(t, h.InActiveTxn())
+
+			old = newTestTxnOp()
+			h.txnOp = old
+			require.ErrorContains(t, executeTxnControl(t, ctx, ses, sql), "successor failed")
+			require.Equal(t, 1, created)
+			require.Equal(t, 1, old.commitCalls+old.rollbackCalls)
+			require.False(t, h.InActiveTxn())
+			require.False(t, h.OptionBitsIsSet(OPTION_BEGIN))
+			require.Zero(t, h.GetServerStatus()&SERVER_STATUS_IN_TRANS)
+
+			ses.sesSysVars.Set("autocommit", "invalid")
+			require.ErrorIs(t, executeTxnControl(t, ctx, ses, sql), errorConvertToBoolFailed)
+			require.Equal(t, 1, created)
+			require.False(t, h.InActiveTxn())
+		})
+	}
+}
+
+func TestTransactionChainCancelledDuringAdmission(t *testing.T) {
+	ctx, cancel := context.WithCancel(defines.AttachAccountId(context.Background(), sysAccountID))
+	defer cancel()
+	old, next := newTestTxnOp(), newTestTxnOp()
+	old.commitTS = timestamp.Timestamp{PhysicalTime: 100}
+	var creationCtx context.Context
+	var minimum timestamp.Timestamp
+	var interrupted error
+	ses := newMockErrSession4(t, ctx, gomock.NewController(t),
+		func(ctx context.Context, ts timestamp.Timestamp, _ ...TxnOption) (client.TxnOperator, error) {
+			creationCtx, minimum = ctx, ts
+			cancel()
+			interrupted = ctx.Err()
+			return next, nil // A new operator became available concurrently with cancellation.
+		})
+	defer ses.Close()
+	h := ses.GetTxnHandler()
+	h.txnOp = old
+	req, epoch := beginAuthorizationEpoch(ctx, ses, nil)
+	defer epoch.end()
+	require.ErrorIs(t, executeTxnControl(t, req, ses, "commit and chain"), context.Canceled)
+	require.Equal(t, old.commitTS, minimum)
+	require.ErrorIs(t, interrupted, context.Canceled)
+	child := authorizationEpochFor(creationCtx, ses)
+	require.NotNil(t, child)
+	require.NotSame(t, epoch, child)
+	require.True(t, child.ended)
+	require.False(t, epoch.ended)
+	require.Equal(t, 1, old.commitCalls)
+	require.Zero(t, old.rollbackCalls)
+	require.Equal(t, 1, next.rollbackCalls)
+	require.False(t, h.InActiveTxn())
+	require.Zero(t, h.GetServerStatus()&SERVER_STATUS_IN_TRANS)
+}
+
+func TestTransactionChainLeavesBorrowedTxnAlone(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newTestSession(t)
+	defer ses.Close()
+	h := ses.GetTxnHandler()
+	owner := newTestTxnOp()
+	h.SetShareTxn(owner)
+	defer h.SetShareTxn(nil)
+	for _, sql := range []string{"commit and chain", "rollback and chain"} {
+		require.NoError(t, executeTxnControl(t, ctx, ses, sql))
+		require.Same(t, owner, h.GetTxn())
+	}
+	require.Zero(t, owner.commitCalls+owner.rollbackCalls)
+}
+
 func TestSessionReadOnlyProbeTransaction(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	ses := newMockErrSession4(t, ctx, gomock.NewController(t),
@@ -2655,6 +2928,26 @@ func TestSetAutocommitStatusInResponse(t *testing.T) {
 			convey.So(serverStatus&SERVER_STATUS_AUTOCOMMIT, convey.ShouldEqual, SERVER_STATUS_AUTOCOMMIT)
 		})
 	})
+}
+
+func TestSequenceDefaultRequiresPessimisticMode(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"create table t(a int default 1)", false},
+		{"create table t(a varchar(50) default 'nextval(''s'')')", false},
+		{"create table t(a bigint default nextval('s'))", true},
+		{"create table t(a bigint default coalesce(currval('s'), 0))", true},
+		{"create table t like src", true},
+		{"create table t as select * from src", true},
+		{"create temporary table t(a bigint default nextval('s'))", false},
+	} {
+		stmt := parseSingleStatement(t, tc.sql)
+		require.Equal(t, tc.want, requiresPessimisticLifecycleModeTxn(nil, stmt, ""), tc.sql)
+		require.False(t, requiresPessimisticObjectLifecycleTxn(nil, stmt, ""), tc.sql)
+		stmt.Free()
+	}
 }
 
 func TestRequiresPessimisticObjectLifecycleTxn(t *testing.T) {
