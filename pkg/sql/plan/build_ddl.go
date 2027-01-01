@@ -7793,7 +7793,7 @@ func resolveForeignKeyBoundIndexDrops(
 
 // Follow the original UNIQUE key through chains and swaps. A spelling can
 // already belong to a different index by the time the statement completes.
-func renamedForeignKeyBindings(ctx CompilerContext, source, target *TableDef) ([]foreignKeyBoundIndexRebind, error) {
+func renamedForeignKeyBindings(ctx CompilerContext, source, target *TableDef, added map[*plan.ForeignKeyDef]string) ([]foreignKeyBoundIndexRebind, error) {
 	if len(target.RefChildTbls) == 0 {
 		return nil, nil
 	}
@@ -7809,11 +7809,19 @@ func renamedForeignKeyBindings(ctx CompilerContext, source, target *TableDef) ([
 			renamed[old.IndexName] = next
 		}
 	}
-	if len(renamed) == 0 {
+	if len(renamed) == 0 && len(added) == 0 {
 		return nil, nil
 	}
 	return collectForeignKeyIndexRebinds(ctx, target, nil, func(fk *plan.ForeignKeyDef) (string, error) {
 		next := renamed[fk.ReferencedIndexName]
+		if physical, ok := added[fk]; ok {
+			// This binding was selected in the namespace at ADD, not in
+			// the original table. A removed key is handled by DROP.
+			next = byTable[physical]
+			if next == fk.ReferencedIndexName {
+				return "", nil
+			}
+		}
 		if next != "" && !ForeignKeyReferencedIndexMatches(target, fk.ForeignCols, next) {
 			return "", moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), fk.ReferencedIndexName)
 		}
@@ -8333,6 +8341,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 	}
 	var droppedForeignKeyKeys []droppedForeignKeyKey
 	var hasIndexRename bool
+	var addedSelfRefs map[*plan.ForeignKeyDef]string
 	// Planning must consume ALTER actions in statement order without mutating
 	// tableDef: tableDef is also shipped to execution, where its original index
 	// list drives pre-DDL locking. currentTableDef is the planner-owned evolving
@@ -8500,6 +8509,15 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					if err != nil {
 						return nil, err
 					}
+					for _, idx := range currentTableDef.Indexes {
+						if idx.Unique && idx.IndexName == fkData.Def.ReferencedIndexName {
+							if addedSelfRefs == nil {
+								addedSelfRefs = make(map[*plan.ForeignKeyDef]string)
+							}
+							addedSelfRefs[fkData.Def] = idx.IndexTableName
+							break
+						}
+					}
 					if fkChecksEnabled {
 						sqls, err := genSqlsForCheckFKSelfRefer(
 							ctx.GetContext(),
@@ -8590,7 +8608,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			}
 
 		case *tree.AlterOptionRenameIndex:
-			rename, err := renameIndex(ctx.GetContext(), currentTableDef, opt, nil)
+			rename, err := renameIndex(ctx.GetContext(), currentTableDef.Name, currentTableDef.Indexes, opt, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -8934,7 +8952,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		keyRebinds = append(keyRebinds, rebinds...)
 	}
 	if hasIndexRename {
-		renamed, err := renamedForeignKeyBindings(ctx, tableDef, currentTableDef)
+		renamed, err := renamedForeignKeyBindings(ctx, tableDef, currentTableDef, addedSelfRefs)
 		if err != nil {
 			return nil, err
 		}

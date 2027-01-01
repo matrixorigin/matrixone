@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -43,25 +44,54 @@ func copyIndexDependsOnColumn(ctx context.Context, table *TableDef, index *Index
 	return false
 }
 
-// Restrict newly supported ordinary COPY DROP INDEX to a source index paired
-// with a column removal in this statement. Ordered column bindings let a later
-// renamed spelling refer to the same source identity.
-func copyIndexDropsPairedWithColumns(ctx context.Context, source *TableDef, options tree.AlterTableOptions, bindings alterColumnBindings) map[string]struct{} {
-	// Most COPY alterations have no explicit index removal. Avoid inspecting
-	// dependency expressions in unrelated indexes on that common path.
-	requested := make(map[string]struct{})
-	for _, spec := range options {
-		if drop, ok := spec.(*tree.AlterOptionDrop); ok && (drop.Typ == tree.AlterTableDropIndex || drop.Typ == tree.AlterTableDropKey) {
-			requested[indexNameKey(string(drop.Name))] = struct{}{}
+// Bind each DROP to the source index still alive at that clause. A later
+// ADD using the same name cannot inherit the removed index's dependencies.
+func sourceIndexDrops(source *TableDef, options tree.AlterTableOptions) map[int]*IndexDef {
+	if !slices.ContainsFunc(options, func(spec tree.AlterTableOption) bool {
+		d, ok := spec.(*tree.AlterOptionDrop)
+		return ok && (d.Typ == tree.AlterTableDropIndex || d.Typ == tree.AlterTableDropKey)
+	}) {
+		return nil
+	}
+	live := make(map[string]*IndexDef, len(source.Indexes))
+	for _, idx := range source.Indexes {
+		live[indexNameKey(idx.IndexName)] = idx
+	}
+	drops := make(map[int]*IndexDef)
+	for i, spec := range options {
+		switch op := spec.(type) {
+		case *tree.AlterOptionRenameIndex:
+			old := indexNameKey(op.OldName)
+			idx := live[old]
+			delete(live, old)
+			live[indexNameKey(op.NewName)] = idx
+		case *tree.AlterOptionDrop:
+			if op.Typ == tree.AlterTableDropIndex || op.Typ == tree.AlterTableDropKey {
+				name := indexNameKey(string(op.Name))
+				if idx := live[name]; idx != nil {
+					drops[i] = idx
+					delete(live, name)
+				}
+			}
 		}
 	}
+	return drops
+}
+
+// Ordinary COPY drops are supported when a column of the same source
+// index is removed. A reused name alone cannot establish that pairing.
+func copyIndexDropsPairedWithColumns(ctx context.Context, source *TableDef, options tree.AlterTableOptions, bindings alterColumnBindings) map[int]bool {
+	if len(bindings.clauses) == 0 {
+		return nil
+	}
+	requested := sourceIndexDrops(source, options)
 	if len(requested) == 0 {
 		return nil
 	}
-	paired := make(map[string]struct{})
+	paired := make(map[int]bool)
 	for ordinal, spec := range options {
 		drop, ok := spec.(*tree.AlterOptionDrop)
-		if !ok || drop.Typ != tree.AlterTableDropColumn || ordinal >= len(bindings.clauses) {
+		if !ok || drop.Typ != tree.AlterTableDropColumn {
 			continue
 		}
 		origin := bindings.clauses[ordinal].origin
@@ -76,9 +106,9 @@ func copyIndexDropsPairedWithColumns(ctx context.Context, source *TableDef, opti
 			if bound != origin {
 				continue
 			}
-			for _, index := range source.Indexes {
-				if _, ok := requested[indexNameKey(index.IndexName)]; ok && copyIndexDependsOnColumn(ctx, source, index, col.Name) {
-					paired[indexNameKey(index.IndexName)] = struct{}{}
+			for i, index := range requested {
+				if copyIndexDependsOnColumn(ctx, source, index, col.Name) {
+					paired[i] = true
 				}
 			}
 		}
@@ -122,7 +152,7 @@ func dropAlterCopyIndex(cctx CompilerContext, table *TableDef, alterCtx *AlterTa
 // Consume a later explicit DROP of a currently live index only when the
 // current DROP COLUMN would remove a key part or functional source. Unrelated
 // index clauses retain their order; a second explicit DROP is still invalid.
-func dropCopyIndexDependencies(cctx CompilerContext, table *TableDef, alterCtx *AlterTableContext, options tree.AlterTableOptions, ordinal int, colName string, paired map[string]struct{}, explicitDrops map[int]struct{}, consumed map[int]struct{}, rebuild map[string]struct{}) error {
+func dropCopyIndexDependencies(cctx CompilerContext, table *TableDef, alterCtx *AlterTableContext, options tree.AlterTableOptions, ordinal int, colName string, paired map[int]bool, explicitDrops map[int]struct{}, consumed map[int]struct{}, rebuild map[string]struct{}) error {
 	ctx := cctx.GetContext()
 	for i := ordinal + 1; i < len(options); i++ {
 		if _, explicit := explicitDrops[i]; !explicit {
@@ -140,7 +170,7 @@ func dropCopyIndexDependencies(cctx CompilerContext, table *TableDef, alterCtx *
 			if !IndexNamesEqual(index.IndexName, name) || !copyIndexDependsOnColumn(ctx, table, index, colName) {
 				continue
 			}
-			_, allowOrdinary := paired[indexNameKey(index.IndexName)]
+			allowOrdinary := paired[i]
 			if len(functionalIndexColumns(table, index)) == 0 && !(allowOrdinary && ordinaryCopyDropIndex(index)) {
 				break
 			}

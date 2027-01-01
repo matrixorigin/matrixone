@@ -106,6 +106,7 @@ func TestAlterCopyTextAssignmentBoundary(t *testing.T) {
 	narrower := text
 	narrower.Width = types.MaxTinyTextLen
 	copyCtx := context.WithValue(t.Context(), defines.AlterCopyOpt{}, &pbplan.AlterCopyOpt{TargetTableName: "dst"})
+	renameCtx := context.WithValue(t.Context(), defines.AlterCopyOpt{}, &pbplan.AlterCopyOpt{TargetTableName: "dst", RenameIndexesOnly: true})
 	for _, tc := range []struct {
 		name string
 		ctx  context.Context
@@ -113,8 +114,9 @@ func TestAlterCopyTextAssignmentBoundary(t *testing.T) {
 		dst  Type
 	}{
 		{"ordinary insert", t.Context(), col, text},
-		{"computed value", copyCtx, literal, text},
-		{"narrower target", copyCtx, col, narrower},
+		{"ordinary COPY", copyCtx, col, text},
+		{"computed value", renameCtx, literal, text},
+		{"narrower target", renameCtx, col, narrower},
 	} {
 		compiler := newTestCompiler(t, false)
 		compiler.SetContext(tc.ctx)

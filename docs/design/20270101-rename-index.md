@@ -21,14 +21,26 @@ table just to rename an index could recast legacy values and would scale with
 user data. Update the catalog and live constraint in the caller's transaction.
 The rename does no user-row I/O. Mixed ALTER statements which already require
 COPY use the replacement schema and its existing index maintenance path.
-For a direct column with the same TEXT domain, the internal copy carries the
-stored bytes forward even when a legacy value exceeds today's assignment limit.
-Type changes, computed values and ordinary DML retain assignment checks.
-A reused spelling must never select another key's storage or FK binding.
+Only an explicit COPY consisting of index renames and hints can preserve
+direct, unchanged TEXT values above today's assignment limit. Other ALTER
+statements retain their released assignment rules, including strict errors
+and non-strict truncation for legacy TINYTEXT.
+
+A name is valid at one clause boundary. Follow the source index through
+renames for algorithm selection and dependent column drops. A functional
+index owns its generated columns even when it is dropped by a new name.
+An ADD must backfill from the same source column that the final index
+identifies. If an earlier column rename affects a key part, included
+column or stored primary key, use COPY and reject explicit INPLACE.
+Pending keys receive their ordinary inferred names before a subsequent RENAME.
+Their key parts, functional expressions and included columns follow later
+column renames, even if a different column takes the previous spelling.
 Published relations, replicas and temporary tables follow their existing
 ALTER admission rules.
 
 A child FK follows the same physical UNIQUE key through name swaps.
+A new self-reference starts from the key selected at its ADD clause. Only
+subsequent changes can move that binding.
 REINDEX remains a standalone statement and resolves the current name.
 The existing table-row lookup for ALTER also reads the creator and creation
 time. The engine still supplies the owner for replacement operations.

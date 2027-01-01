@@ -400,13 +400,16 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 			// pending definition once so later renames never mutate the AST.
 			case *tree.UniqueIndex:
 				index := *optionAdd
+				index.KeyParts, index.IndexOption = copyIndexReferences(index.KeyParts, index.IndexOption)
 				index.Name = index.GetIndexName()
 				pendingAddIndexes = append(pendingAddIndexes, &index)
 			case *tree.FullTextIndex:
 				index := *optionAdd
+				index.KeyParts, index.IndexOption = copyIndexReferences(index.KeyParts, index.IndexOption)
 				pendingAddIndexes = append(pendingAddIndexes, &index)
 			case *tree.Index:
 				index := *optionAdd
+				index.KeyParts, index.IndexOption = copyIndexReferences(index.KeyParts, index.IndexOption)
 				pendingAddIndexes = append(pendingAddIndexes, &index)
 			default:
 				// column adding is handled in *tree.AlterAddCol
@@ -414,7 +417,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 					unsupportedErrorFmt, formatTreeNode(option))
 			}
 		case *tree.AlterOptionRenameIndex:
-			rename, renameErr := renameIndex(ctx, copyTableDef, option, pendingAddIndexes)
+			rename, renameErr := renameIndex(ctx, tableName, copyTableDef.Indexes, option, pendingAddIndexes)
 			if renameErr != nil {
 				return nil, renameErr
 			}
@@ -428,8 +431,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				// Already applied by prepareAlterCopyChecks.
 			case tree.AlterTableDropIndex, tree.AlterTableDropKey:
 				if _, consumed := consumedIndexDrops[ordinal]; !consumed {
-					_, allowOrdinary := pairedIndexDrops[indexNameKey(string(option.Name))]
-					err = dropAlterCopyIndex(cctx, copyTableDef, alterTableCtx, string(option.Name), allowOrdinary, rebuildIndexNames)
+					err = dropAlterCopyIndex(cctx, copyTableDef, alterTableCtx, string(option.Name), pairedIndexDrops[ordinal], rebuildIndexNames)
 				}
 			case tree.AlterTableDropColumn:
 				// Explicitly dropping a dependent index and its source column
@@ -478,6 +480,9 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				return nil, sourceErr
 			}
 			clausePkAffected, err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx)
+			if err == nil {
+				renamePendingIndexColumns(copyTableDef.Indexes, pendingAddIndexes, option.OldColumnName.ColName(), option.NewColumn.Name)
+			}
 			if err == nil && hasSource {
 				generatedDependencySeeds[sourceColumn] = struct{}{}
 			}
@@ -488,6 +493,9 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 			)
 		case *tree.AlterTableRenameColumnClause:
 			err = RenameColumn(cctx, alterTablePlan, option, alterTableCtx)
+			if err == nil {
+				renamePendingIndexColumns(copyTableDef.Indexes, pendingAddIndexes, option.OldColumnName.ColName(), option.NewColumnName)
+			}
 			affectedCols = append(affectedCols, option.OldColumnName.ColName())
 		case *tree.AlterTableAlterColumnClause:
 			clausePkAffected, err = AlterColumn(cctx, alterTablePlan, option, alterTableCtx)
@@ -685,7 +693,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		return nil, err
 	}
 	if len(rebuildIndexNames) > 0 {
-		rebinds, err := renamedForeignKeyBindings(cctx, tableDef, copyTableDef)
+		rebinds, err := renamedForeignKeyBindings(cctx, tableDef, copyTableDef, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -758,6 +766,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	alterTablePlan.AffectedCols = affectedCols
 
 	opt := &plan.AlterCopyOpt{
+		RenameIndexesOnly:  pureIndexRename(stmt.Options),
 		SkipPkDedup:        skipPkDedup(tableDef, copyTableDef, alterTableCtx.alterColMap),
 		TargetTableName:    copyTableDef.Name,
 		SkipUniqueIdxDedup: skipUniqueIdxDedup(tableDef, copyTableDef, alterTableCtx.alterColMap),
@@ -1725,6 +1734,22 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	return buildAlterTableInplace(stmt, ctx, tableDef)
 }
 
+// An explicit COPY may rebuild a table solely to rename its indexes. A
+// mixed ALTER remains an assignment, even for unchanged legacy TEXT columns.
+func pureIndexRename(options []tree.AlterTableOption) bool {
+	renamed := false
+	for _, option := range options {
+		switch option.(type) {
+		case *tree.AlterOptionRenameIndex:
+			renamed = true
+		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
+		default:
+			return false
+		}
+	}
+	return renamed
+}
+
 // Only the validated algorithm/lock hints may accompany a pure ADD certificate.
 // Call this before filtering or resolving the parser's option list.
 func pureAlterAddColumns(options []tree.AlterTableOption) bool {
@@ -1866,28 +1891,97 @@ func validateAlterTableIdentifierDestinations(ctx context.Context, options []tre
 	return nil
 }
 
-// renameIndex resolves one logical key at this point in the ALTER. COPY
-// defers binding ADD expressions until the final columns are known, but their
-// explicit names already participate in this namespace.
-func renameIndex(ctx context.Context, table *TableDef, opt *tree.AlterOptionRenameIndex, pending []tree.TableDef) (*plan.AlterTableName, error) {
+// Own only the slices whose entries may be replaced by later column
+// renames. Key parts and their expressions remain shared until rewritten.
+func copyIndexReferences(parts []*tree.KeyPart, opt *tree.IndexOption) ([]*tree.KeyPart, *tree.IndexOption) {
+	if opt != nil && len(opt.IncludeColumns) > 0 {
+		cloned := *opt
+		cloned.IncludeColumns = slices.Clone(opt.IncludeColumns)
+		opt = &cloned
+	}
+	return slices.Clone(parts), opt
+}
+
+// A deferred ADD may reference a column that will only be added later.
+// Once that column exists, follow it through subsequent RENAME and CHANGE
+// clauses, just like an already materialized index.
+func renamePendingIndexColumns(indexes []*IndexDef, pending []tree.TableDef, old string, next *tree.UnresolvedName) {
+	if len(pending) == 0 || old == next.ColName() {
+		return
+	}
+	namePendingIndexes(indexes, pending)
+	for _, def := range pending {
+		_, parts, opt := alterIndexParts(def)
+		for i, part := range parts {
+			if part.Expr != nil {
+				visitor := &renameCheckColumnVisitor{oldName: old, newName: next.ColNameOrigin()}
+				if expr := rewriteFunctionalIndexExpr(part.Expr, visitor); visitor.changed {
+					updated := *part
+					updated.Expr = expr
+					parts[i] = &updated
+				}
+			} else if part.ColName != nil && part.ColName.ColName() == old {
+				updated := *part
+				updated.ColName = next
+				parts[i] = &updated
+			}
+		}
+		if opt != nil {
+			for i, col := range opt.IncludeColumns {
+				if col.ColName() == old {
+					opt.IncludeColumns[i] = next
+				}
+			}
+		}
+	}
+}
+
+func alterIndexParts(def tree.TableDef) (*string, []*tree.KeyPart, *tree.IndexOption) {
+	switch index := def.(type) {
+	case *tree.Index:
+		return &index.Name, index.KeyParts, index.IndexOption
+	case *tree.UniqueIndex:
+		return &index.Name, index.KeyParts, index.IndexOption
+	case *tree.FullTextIndex:
+		return &index.Name, index.KeyParts, index.IndexOption
+	}
+	return nil, nil, nil
+}
+
+// Fix anonymous names before changing either namespace. Renaming the
+// first column of an index must not silently rename the index itself.
+func namePendingIndexes(indexes []*IndexDef, pending []tree.TableDef) {
+	if !slices.ContainsFunc(pending, func(def tree.TableDef) bool {
+		name, _, _ := alterIndexParts(def)
+		return *name == ""
+	}) {
+		return
+	}
+	names := make(map[string]bool, len(indexes)+len(pending))
+	for _, idx := range indexes {
+		names[indexNameKey(idx.IndexName)] = true
+	}
+	for _, def := range pending {
+		name, parts, _ := alterIndexParts(def)
+		if *name != "" {
+			names[indexNameKey(*name)] = true
+		} else if !hasFunctionalKey(parts) {
+			setEmptyIndexConstraintName(names, name, parts)
+		}
+	}
+}
+
+// Resolve a single logical key at its clause, including deferred COPY adds.
+func renameIndex(ctx context.Context, table string, indexes []*IndexDef, opt *tree.AlterOptionRenameIndex, pending []tree.TableDef) (*plan.AlterTableName, error) {
 	if IndexNamesEqual(opt.OldName, PrimaryKeyName) {
 		return nil, moerr.NewErrWrongNameForIndex(ctx, opt.OldName)
 	}
-	old, found := resolveIndexName(table.Indexes, opt.OldName)
+	old, found := resolveIndexName(indexes, opt.OldName)
 	next := opt.NewName
 	var added *string
+	namePendingIndexes(indexes, pending)
 	for _, def := range pending {
-		var name *string
-		switch index := def.(type) {
-		case *tree.Index:
-			name = &index.Name
-		case *tree.UniqueIndex:
-			name = &index.Name
-		case *tree.FullTextIndex:
-			name = &index.Name
-		default:
-			return nil, moerr.NewInternalError(ctx, "invalid pending index")
-		}
+		name, _, _ := alterIndexParts(def)
 		if *name == "" {
 			continue
 		}
@@ -1901,7 +1995,7 @@ func renameIndex(ctx context.Context, table *TableDef, opt *tree.AlterOptionRena
 		}
 	}
 	if !found {
-		return nil, moerr.NewErrKeyDoesNotExist(ctx, opt.OldName, table.Name)
+		return nil, moerr.NewErrKeyDoesNotExist(ctx, opt.OldName, table)
 	}
 	if err := validateIdentifier(ctx, next); err != nil {
 		return nil, err
@@ -1909,13 +2003,13 @@ func renameIndex(ctx context.Context, table *TableDef, opt *tree.AlterOptionRena
 	if IndexNamesEqual(next, PrimaryKeyName) || next == "" || strings.HasSuffix(next, " ") {
 		return nil, moerr.NewErrWrongNameForIndex(ctx, next)
 	}
-	if target, exists := resolveIndexName(table.Indexes, next); exists && target != old {
+	if target, exists := resolveIndexName(indexes, next); exists && target != old {
 		return nil, moerr.NewDuplicateKey(ctx, next)
 	}
 	if added != nil {
 		*added = next
 	} else {
-		ApplyIndexRename(table.Indexes, old, next)
+		ApplyIndexRename(indexes, old, next)
 	}
 	return &plan.AlterTableName{OldName: old, NewName: next}, nil
 }
@@ -1985,6 +2079,33 @@ func isIgnoredStorageTableOption(option tree.AlterTableOption) bool {
 	return false
 }
 
+// An INPLACE backfill reads the pre-ALTER relation. A name introduced by a
+// prior column rename can be absent there, or worse, identify a different
+// column. Build such indexes from the replacement schema instead.
+func addIndexNeedsRenamedColumn(def tree.TableDef, renamed map[string]bool, pk string) bool {
+	name, parts, opt := alterIndexParts(def)
+	if name == nil {
+		return false
+	}
+	// A single-column primary key is also a part of secondary storage.
+	if renamed[pk] {
+		return true
+	}
+	for _, part := range parts {
+		if part.ColName != nil && renamed[part.ColName.ColName()] {
+			return true
+		}
+	}
+	if opt != nil {
+		for _, col := range opt.IncludeColumns {
+			if renamed[col.ColName()] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func ResolveAlterTableAlgorithm(
 	ctx context.Context,
 	validAlterSpecs []tree.AlterTableOption,
@@ -2021,22 +2142,26 @@ func resolveAlterTableAlgorithm(
 				functionalCopy = true
 			}
 		}
-		if drop, ok := spec.(*tree.AlterOptionDrop); ok && (drop.Typ == tree.AlterTableDropIndex || drop.Typ == tree.AlterTableDropKey) {
-			for _, index := range tableDef.Indexes {
-				if IndexNamesEqual(index.IndexName, string(drop.Name)) && functionalIndexColumn(tableDef, index) != nil {
-					functionalCopy = true
-				}
-			}
+	}
+	for _, index := range sourceIndexDrops(tableDef, validAlterSpecs) {
+		if functionalIndexColumn(tableDef, index) != nil {
+			functionalCopy = true
+			break
 		}
 	}
 
 	// First pass: resolve algorithm based on operations, skipping ALGORITHM/LOCK hints.
+	var renamedColumns map[string]bool
 Loop:
 	for _, spec := range validAlterSpecs {
 		switch option := spec.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
 			continue
 		case *tree.AlterOptionAdd:
+			if len(renamedColumns) > 0 && addIndexNeedsRenamedColumn(option.Def, renamedColumns, getTablePriKeyName(tableDef.Pkey)) {
+				algorithm = plan.AlterTable_COPY
+				break Loop
+			}
 			switch option.Def.(type) {
 			case *tree.CheckIndex:
 				algorithm = plan.AlterTable_COPY
@@ -2107,7 +2232,14 @@ Loop:
 				algorithm = plan.AlterTable_INPLACE
 			}
 		case *tree.AlterTableRenameColumnClause:
-			requiresRebuild, err := renameColumnRequiresPluginIndexRebuild(tableDef, option.OldColumnName.ColName())
+			old, next := option.OldColumnName.ColName(), option.NewColumnName.ColName()
+			if old != next {
+				if renamedColumns == nil {
+					renamedColumns = make(map[string]bool)
+				}
+				renamedColumns[old], renamedColumns[next] = true, true
+			}
+			requiresRebuild, err := renameColumnRequiresPluginIndexRebuild(tableDef, old)
 			if err != nil {
 				return plan.AlterTable_DEFAULT, err
 			}

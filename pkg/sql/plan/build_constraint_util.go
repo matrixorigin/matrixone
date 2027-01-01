@@ -1496,12 +1496,18 @@ func requireMediumIntProtocolForAuthoring(ctx context.Context, proc *process.Pro
 // values at that assignment boundary, including recomputed generated columns;
 // ordinary DML and explicit CAST retain their released selection policy.
 func alterCopyBinaryAssignment(ctx context.Context, target Type) bool {
-	return (target.Id == int32(types.T_binary) || target.Id == int32(types.T_varbinary)) && inAlterCopy(ctx)
+	if target.Id != int32(types.T_binary) && target.Id != int32(types.T_varbinary) {
+		return false
+	}
+	return alterCopyOptions(ctx) != nil
 }
 
-func inAlterCopy(ctx context.Context) bool {
-	option, ok := ctx.Value(defines.AlterCopyOpt{}).(*plan.AlterCopyOpt)
-	return ok && option != nil && option.TargetTableName != ""
+func alterCopyOptions(ctx context.Context) *plan.AlterCopyOpt {
+	option, _ := ctx.Value(defines.AlterCopyOpt{}).(*plan.AlterCopyOpt)
+	if option == nil || option.TargetTableName == "" {
+		return nil
+	}
+	return option
 }
 
 func assignmentCastFunctionNameForSource(ctx context.Context, expr *Expr, targetType Type, isIgnore bool, proc *process.Process) string {
@@ -1640,15 +1646,13 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	if err != nil || rewritten {
 		return expr, err
 	}
-	switch types.T(targetType.Id) {
-	case types.T_binary, types.T_varbinary, types.T_text:
-		// Carry stored bytes across a same-domain COPY. Reapplying today's
-		// TEXT limit can silently truncate historical rows. Expressions and
-		// type changes still go through normal assignment.
-		if sourceExpr.GetCol() != nil && inAlterCopy(builder.GetContext()) &&
-			makeTypeByPlan2Expr(sourceExpr).Eq(makeTypeByPlan2Type(targetType)) {
-			return expr, nil
-		}
+	// Pure index renames must not truncate stored TEXT. A general COPY
+	// still enforces assignment bounds, including on recovered TINYTEXT.
+	if sourceExpr.GetCol() != nil &&
+		(alterCopyBinaryAssignment(builder.GetContext(), targetType) ||
+			targetType.Id == int32(types.T_text) && alterCopyOptions(builder.GetContext()).GetRenameIndexesOnly()) &&
+		makeTypeByPlan2Expr(sourceExpr).Eq(makeTypeByPlan2Type(targetType)) {
+		return expr, nil
 	}
 	if types.T(targetType.Id).IsDecimal() &&
 		!isAttributedDecimalPlanType(targetType) &&

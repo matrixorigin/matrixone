@@ -676,8 +676,8 @@ func rewriteFunctionalColumnDependency(ctx context.Context, col *ColDef, names [
 		return nil, err
 	}
 	visitor := &renameCheckColumnVisitor{oldName: oldName, newName: newName}
-	rewritten, ok := expr.Accept(visitor)
-	if !ok || !visitor.changed {
+	rewritten := rewriteFunctionalIndexExpr(expr, visitor)
+	if !visitor.changed {
 		return nil, moerr.NewInvalidInput(ctx, "functional index source cannot be renamed")
 	}
 	bound, err := NewGeneratedColBinder(ctx, names, types).BindExpr(rewritten, 0, true)
@@ -714,29 +714,44 @@ func sameFunctionalValueType(a, b Type) bool {
 // definitions) and canonicalizes the two LONGLONG-family CAST spellings whose
 // textual rendering would otherwise re-bind a narrower target.
 func renderFunctionalIndexOriginString(expr tree.Expr) string {
-	return tree.StringWithOpts(canonicalizeFunctionalIndexCastSpellings(expr), dialect.MYSQL, tree.WithViewDefinition())
+	return tree.StringWithOpts(rewriteFunctionalIndexExpr(expr, nil), dialect.MYSQL, tree.WithViewDefinition())
 }
 
-// canonicalizeFunctionalIndexCastSpellings rewrites, copy-on-write, the two
-// CAST targets that bind int64/uint64 but render a narrowed textual target:
-// `AS SIGNED INTEGER` persists as `AS SIGNED` and `AS UNSIGNED INTEGER` as
-// `AS UNSIGNED` — the same bound targets in a lossless rendering. Every other
-// CAST head renders verbatim. On a miss the input tree is returned unchanged;
-// the lowering round-trip assertion is the fail-closed backstop for any
-// future spelling this rule does not cover.
-func canonicalizeFunctionalIndexCastSpellings(expr tree.Expr) tree.Expr {
+// Rewrite only the expression forms supported by functional indexes. This
+// also runs on pending, unbound expressions: unsupported AST nodes may not
+// implement Accept, so leave their diagnostics to the binder. Without a
+// column rename, canonicalize CAST spellings for persisted SQL.
+func rewriteFunctionalIndexExpr(expr tree.Expr, rename *renameCheckColumnVisitor) tree.Expr {
 	switch e := expr.(type) {
+	case *tree.UnresolvedName:
+		if rename != nil {
+			updated, _ := rename.Enter(e)
+			return updated
+		}
+		return e
 	case *tree.FuncExpr:
-		args, changed := canonicalizeFunctionalIndexCastArgs(e.Exprs)
-		if !changed {
+		var args tree.Exprs
+		for i, arg := range e.Exprs {
+			next := rewriteFunctionalIndexExpr(arg, rename)
+			if next != arg {
+				if args == nil {
+					args = slices.Clone(e.Exprs)
+				}
+				args[i] = next
+			}
+		}
+		if args == nil {
 			return e
 		}
 		rewrite := *e
 		rewrite.Exprs = args
 		return &rewrite
 	case *tree.CastExpr:
-		inner := canonicalizeFunctionalIndexCastSpellings(e.Expr)
-		target, canonicalized := canonicalizeFunctionalIndexCastTarget(e.Type)
+		inner := rewriteFunctionalIndexExpr(e.Expr, rename)
+		target, canonicalized := e.Type, false
+		if rename == nil {
+			target, canonicalized = canonicalizeFunctionalIndexCastTarget(e.Type)
+		}
 		if inner == e.Expr && !canonicalized {
 			return e
 		}
@@ -745,8 +760,8 @@ func canonicalizeFunctionalIndexCastSpellings(expr tree.Expr) tree.Expr {
 		rewrite.Type = target
 		return &rewrite
 	case *tree.BinaryExpr:
-		left := canonicalizeFunctionalIndexCastSpellings(e.Left)
-		right := canonicalizeFunctionalIndexCastSpellings(e.Right)
+		left := rewriteFunctionalIndexExpr(e.Left, rename)
+		right := rewriteFunctionalIndexExpr(e.Right, rename)
 		if left == e.Left && right == e.Right {
 			return e
 		}
@@ -754,7 +769,7 @@ func canonicalizeFunctionalIndexCastSpellings(expr tree.Expr) tree.Expr {
 		rewrite.Left, rewrite.Right = left, right
 		return &rewrite
 	case *tree.UnaryExpr:
-		inner := canonicalizeFunctionalIndexCastSpellings(e.Expr)
+		inner := rewriteFunctionalIndexExpr(e.Expr, rename)
 		if inner == e.Expr {
 			return e
 		}
@@ -762,7 +777,7 @@ func canonicalizeFunctionalIndexCastSpellings(expr tree.Expr) tree.Expr {
 		rewrite.Expr = inner
 		return &rewrite
 	case *tree.ParenExpr:
-		inner := canonicalizeFunctionalIndexCastSpellings(e.Expr)
+		inner := rewriteFunctionalIndexExpr(e.Expr, rename)
 		if inner == e.Expr {
 			return e
 		}
@@ -772,18 +787,6 @@ func canonicalizeFunctionalIndexCastSpellings(expr tree.Expr) tree.Expr {
 	default:
 		return expr
 	}
-}
-
-func canonicalizeFunctionalIndexCastArgs(exprs tree.Exprs) (tree.Exprs, bool) {
-	rewritten := make(tree.Exprs, len(exprs))
-	changed := false
-	for i, arg := range exprs {
-		rewritten[i] = canonicalizeFunctionalIndexCastSpellings(arg)
-		if rewritten[i] != arg {
-			changed = true
-		}
-	}
-	return rewritten, changed
 }
 
 // canonicalizeFunctionalIndexCastTarget narrows the SIGNED/UNSIGNED family's

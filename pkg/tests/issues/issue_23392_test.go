@@ -158,6 +158,7 @@ func TestIssue23392RenameIndex(t *testing.T) {
 			// bytes. Build the secondary index normally after seeding the row.
 			payload := strings.Repeat("abcde", 14000)
 			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
 			row := batch.NewWithTypes([]types.Type{types.T_int32.ToType(), types.T_text.ToType()}, mp)
 			defer row.Clean(mp)
 			require.NoError(t, vector.AppendFixed(row.Vecs[0], int32(1), false, mp))
@@ -199,11 +200,30 @@ func TestIssue23392RenameIndex(t *testing.T) {
 			require.Equal(t, "1", scalar(t, "select id from cols force index(newer) where label='alpha'"))
 			require.Equal(t, "1", scalar(t, "select id from cols force index(another) where b=20"))
 		})
-		t.Run("add before rename", func(t *testing.T) {
-			exec(t, "create table add_first(id int primary key, k int)")
-			exec(t, "insert into add_first values(1,101)")
-			exec(t, "alter table add_first add index a(k), rename index a to b, rename column k to v")
-			require.Equal(t, "1", scalar(t, "select id from add_first force index(b) where v=101"))
+		t.Run("backfill in both clause orders", func(t *testing.T) {
+			for table, clauses := range map[string]string{
+				"add_first":     "add index a(k), rename index a to b, rename column k to v",
+				"rename_first":  "rename column k to v, add index a(v), rename index a to b",
+				"implicit_name": "add key(k), rename column k to v, rename key k to b, algorithm=copy",
+			} {
+				exec(t, "create table "+table+"(id int primary key, k int)")
+				exec(t, "insert into "+table+" values(1,101)")
+				exec(t, "alter table "+table+" "+clauses)
+				require.Equal(t, "1", scalar(t, "select id from "+table+" force index(b) where v=101"))
+			}
+		})
+		t.Run("reused column and key names", func(t *testing.T) {
+			exec(t, "create table reused(id int primary key, x int, y int, key ix(x))")
+			exec(t, "insert into reused values(1,11,21),(2,12,22)")
+			exec(t, "alter table reused rename index ix to j, add unique key original(x), rename column x to xx, rename column y to x, add unique key ix(x)")
+			require.Equal(t, "1", scalar(t, "select id from reused force index(ix) where x=21"))
+			_, err := db.ExecContext(ctx, "insert into reused values(3,13,21)")
+			issue289RequireMySQLError(t, err, 1062)
+			_, err = db.ExecContext(ctx, "insert into reused values(3,11,23)")
+			issue289RequireMySQLError(t, err, 1062)
+			exec(t, "insert into reused values(3,13,11)")
+			exec(t, "alter table reused rename key j to obsolete, drop key obsolete, drop column xx")
+			require.Equal(t, "3", scalar(t, "select id from reused force index(ix) where x=11"))
 		})
 		t.Run("functional name reuse", func(t *testing.T) {
 			exec(t, "create table expressions(id int primary key, a int, key ix((a+1)))")
@@ -212,6 +232,23 @@ func TestIssue23392RenameIndex(t *testing.T) {
 			exec(t, "alter table expressions add key ix((a+2))")
 			exec(t, "drop index renamed on expressions")
 			require.Equal(t, "1", scalar(t, "select id from expressions force index(ix) where a+2=12"))
+			exec(t, "alter table expressions rename key ix to retired, drop key retired")
+			exec(t, "insert into expressions values(2,20)")
+			exec(t, "update expressions set a=a+1 where id=1")
+			require.Equal(t, "31", scalar(t, "select sum(a) from expressions"))
+			exec(t, "alter table expressions add key calc((a+3)), rename key calc to ex, rename column a to x")
+			require.Equal(t, "1", scalar(t, "select id from expressions force index(ex) where x+3=14"))
+		})
+		t.Run("self references bind at declaration", func(t *testing.T) {
+			exec(t, "create table refs(id int primary key, a int, b int, ca int, cb int, unique key ua(a), unique key ub(b), constraint fk_a foreign key(ca) references refs(a))")
+			exec(t, "insert into refs values(1,11,21,null,null)")
+			exec(t, "alter table refs rename key ua to tmp, rename key ub to ua, add constraint fk_b foreign key(cb) references refs(b), rename key ua to active_b")
+			const binding = "select referenced_index_name from mo_catalog.mo_foreign_keys where db_name=database() and table_name='refs' and constraint_name="
+			require.Equal(t, "tmp", scalar(t, binding+"'fk_a'"))
+			require.Equal(t, "active_b", scalar(t, binding+"'fk_b'"))
+			exec(t, "insert into refs values(2,12,22,11,21)")
+			_, err := db.ExecContext(ctx, "insert into refs values(3,13,23,11,11)")
+			issue289RequireMySQLError(t, err, 1452)
 		})
 		t.Run("bound unique", func(t *testing.T) {
 			exec(t, "create table parent(id int primary key, k int, unique key pu(k))")
