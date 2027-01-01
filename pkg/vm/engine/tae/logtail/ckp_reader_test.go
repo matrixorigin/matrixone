@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
@@ -182,7 +183,6 @@ func TestConsumeCheckpointWithTableID(t *testing.T) {
 		dataRanges,
 		tombstoneRanges,
 		1,
-		proc.Mp(),
 		fs,
 	)
 	require.NoError(t, err)
@@ -282,7 +282,6 @@ func TestConsumeCheckpointWithTableIDPropagatesIteratorError(t *testing.T) {
 				test.dataRanges,
 				test.tombstoneRanges,
 				1,
-				proc.Mp(),
 				fs,
 			)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -606,6 +605,79 @@ func checkpointMetaRange(tableID uint64, objectType int8, ordinal int) ckputil.T
 	}
 }
 
+func TestReadMetaPreservesSharedStats(t *testing.T) {
+	// Two files cover the same set of tables. The object cache encodes the
+	// repeated statistics as a dictionary even for plain checkpoint files.
+	ranges := make([]ckputil.TableRange, 1024)
+	for i := range ranges {
+		ranges[i] = checkpointMetaRange(uint64(i/2+1), ckputil.ObjectType_Data, i%2)
+	}
+	fs, loc, mp := makeCheckpointMetaFixture(t, ranges)
+	ctx := t.Context()
+	want := []objectio.ObjectStats{ranges[0].ObjectStats, ranges[1].ObjectStats}
+	for range 2 {
+		got := func() []objectio.ObjectStats {
+			bat, release, err := readMetaBatch(ctx, loc, fs)
+			require.NoError(t, err)
+			defer release()
+			stats := bat.Vecs[ckputil.MetaAttr_ObjectStats_Idx]
+			require.True(t, stats.IsDict())
+			require.Equal(t, len(want), stats.DictLen())
+			require.Equal(t, len(ranges), bat.RowCount())
+			return ckputil.ScanObjectStats(bat)
+		}()
+		fs.FlushCache(ctx)
+		require.ElementsMatch(t, want, got)
+		require.Zero(t, mp.CurrNB())
+	}
+}
+
+// After CacheCheckpointMeta, a table needs no read of the file, also if other
+// values that were used several times filled the cache. The statistics
+// that many tables share are dictionary-coded in the cache.
+func TestCacheCheckpointMeta(t *testing.T) {
+	ranges := make([]ckputil.TableRange, 1024)
+	for i := range ranges {
+		ranges[i] = checkpointMetaRange(uint64(i/2+1), ckputil.ObjectType_Data, i%2)
+	}
+	fs, loc, mp := makeCheckpointMetaFixture(t, ranges)
+	ctx := t.Context()
+	mp2 := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp2)
+	for i := range 40 { // 40 indexes of about 1 MiB in a cache of 32 MiB
+		other := make([]ckputil.TableRange, 8192)
+		for j := range other {
+			other[j] = checkpointMetaRange(uint64(j+1), ckputil.ObjectType_Data, i*8192+j)
+		}
+		otherLoc := writeCheckpointMetaFixture(t, fs, mp2, other)
+		for range 3 {
+			_, release, err := readMetaBatch(ctx, otherLoc, fs)
+			require.NoError(t, err)
+			release()
+		}
+	}
+	cached, err := CacheCheckpointMeta(ctx, loc, fs)
+	require.NoError(t, err)
+	require.True(t, cached)
+	var counters perfcounter.CounterSet
+	ctx = perfcounter.WithCounterSet(ctx, &counters)
+	for _, tid := range []uint64{1, 300, 512} {
+		data, tombstone, err := readMetaWithTableID(ctx, loc, tid, mp, fs)
+		require.NoError(t, err)
+		require.Equal(t, ranges[2*tid-2:2*tid], data)
+		require.Empty(t, tombstone)
+	}
+	memory := &counters.FileService.Cache.Memory
+	require.Positive(t, memory.Read.Load())
+	require.Equal(t, memory.Read.Load(), memory.Hit.Load())
+
+	require.NoError(t, fs.Delete(ctx, loc.Name().String()))
+	fs.FlushCache(ctx)
+	cached, err = CacheCheckpointMeta(ctx, loc, fs)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+	require.False(t, cached)
+}
+
 func TestReadMetaWithTableIDSelectedRanges(t *testing.T) {
 	ranges := []ckputil.TableRange{
 		checkpointMetaRange(11, ckputil.ObjectType_Data, 0),
@@ -797,7 +869,7 @@ func BenchmarkReadMetaWithTableID(b *testing.B) {
 				b.Run(fmt.Sprintf("full-batch-%t", full), func(b *testing.B) {
 					read := func() {
 						if full {
-							bat, release, err := readMetaBatch(b.Context(), loc, mp, fs)
+							bat, release, err := readMetaBatch(b.Context(), loc, fs)
 							if err != nil {
 								b.Fatal(err)
 								return

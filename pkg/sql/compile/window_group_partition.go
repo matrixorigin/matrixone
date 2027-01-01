@@ -20,16 +20,27 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 )
 
+// partitionInput separates logical compatibility from delivered placement.
+// The producer (not the number of scopes we happen to receive) specifies
+// the original shuffle width, even through a projection.
+type partitionInput struct {
+	partition, producer *plan.Node
+}
+
 // windowGroupPartition proves ownership, not cardinality: a partition containing
 // the Group's shuffle key cannot span different aggregate buckets. Keep casts,
-// custom equality keys, partial groups and multi-CN placement on the old path.
-func (c *Compile) windowGroupPartition(node *plan.Node, nodes []*plan.Node) *plan.Node {
-	if c.isPrepare || c.IsTpQuery() || len(c.cnList) != 1 || len(node.Children) != 1 ||
-		len(node.WinSpecList) == 0 || node.SpillMem < 0 || !simplePartitionWindow(node) {
+// custom equality keys and partial groups on the old path.
+func (c *Compile) windowGroupPartition(node *plan.Node, nodes []*plan.Node) *partitionInput {
+	if c.isPrepare || c.IsTpQuery() || len(node.Children) != 1 || node.SpillMem < 0 ||
+		!simplePartitionWindow(node) {
+		return nil
+	}
+	if len(c.cnList) != 1 && !c.distributedWindowOwners() {
 		return nil
 	}
 	partition := nodes[node.Children[0]]
@@ -38,6 +49,9 @@ func (c *Compile) windowGroupPartition(node *plan.Node, nodes []*plan.Node) *pla
 		partition.PartitionAlgorithm != plan.Node_PARTITION_ALGORITHM_SORT || len(partition.FilterList) != 0 {
 		return nil
 	}
+	// Ordinary Window consumes one complete batch per partition. Only
+	// Partition.OrderBy is remapped to producer slots: Window.PartitionBy
+	// may still use binding tags. PartitionTopN remaps both and is excluded.
 	group := nodes[partition.Children[0]]
 	for _, n := range []*plan.Node{partition, node} {
 		if c.requiresCoordinator(n) {
@@ -47,7 +61,7 @@ func (c *Compile) windowGroupPartition(node *plan.Node, nodes []*plan.Node) *pla
 	if group.NodeType == plan.Node_PROJECT && len(group.Children) == 1 {
 		join := nodes[group.Children[0]]
 		if fullJoinOwnsWindowKey(group, join, partition) {
-			return partition
+			return &partitionInput{partition, join}
 		}
 		return nil
 	}
@@ -70,8 +84,10 @@ func (c *Compile) windowGroupPartition(node *plan.Node, nodes []*plan.Node) *pla
 			continue
 		}
 		producer := group.ProjectList[col.ColPos].GetCol()
-		if producer != nil && producer.RelPos == -1 && producer.ColPos == shuffleKey {
-			return partition
+		if producer != nil && producer.RelPos == -1 && producer.ColPos == shuffleKey &&
+			shuffleKey >= 0 && int(shuffleKey) < len(group.GroupBy) && group.GroupBy[shuffleKey] != nil &&
+			key.Expr.Typ.Id == group.ProjectList[col.ColPos].Typ.Id && key.Expr.Typ.Id == group.GroupBy[shuffleKey].Typ.Id {
+			return &partitionInput{partition, group}
 		}
 	}
 	return nil
@@ -169,7 +185,11 @@ func windowInputSlot(e *plan.Expr, list []*plan.Expr) *plan.Expr {
 	if col == nil || col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(list) {
 		return nil
 	}
-	return list[col.ColPos]
+	slot := list[col.ColPos]
+	if slot == nil || e.Typ.Id != slot.Typ.Id {
+		return nil
+	}
+	return slot
 }
 
 func sameWindowColumn(a, b *plan.Expr) bool {
@@ -190,33 +210,46 @@ func isWindowJoinOwner(s *Scope, index, count, dop int) bool {
 		(count == dop && s.NodeInfo.Mcpu == 1 && j.ShuffleIdx == int32(index))
 }
 
-func (c *Compile) compileGroupPartitionWindow(node, partition *plan.Node, ss []*Scope, joinDop int) []*Scope {
+// The bool distinguishes a rejected delivery from an automatic threshold
+// of zero. No scope is changed until every lane has passed the proof.
+func (c *Compile) partitionWindowPlacement(node *plan.Node, input *partitionInput, ss []*Scope) (int64, bool) {
+	dop := int(input.producer.Stats.Dop)
+	multi := len(c.cnList) > 1
+	if multi && !deliveredLanes(ss, c.cnList).matches(dop) {
+		return 0, false
+	}
 	owners := 0
 	for i, scope := range ss {
 		// The direct shuffled AGG must still be the physical producer:
 		// reject collects, dispatches, partial aggregates or a replaced root.
 		g, ok := scope.RootOp.(*group.Group)
 		owned := ok && g.NeedEval && !g.DynamicGrouping
-		if joinDop > 0 {
-			owned = isWindowJoinOwner(scope, i, len(ss), joinDop)
+		if input.producer.NodeType == plan.Node_JOIN {
+			owned = isWindowJoinOwner(scope, i, len(ss), dop*len(c.cnList))
 		}
-		if !owned || scope.HasPartialResults || scope.NodeInfo.Addr != c.addr {
-			owners = 0
-			break
+		if !owned || scope.HasPartialResults || (!multi && scope.NodeInfo.Addr != c.addr) {
+			return 0, false
 		}
 		owners += max(scope.NodeInfo.Mcpu, 1)
 	}
-	// Reuse is all-or-nothing: dropping a producer would lose partitions.
-	// Unlike a new fanout, these lanes already sort their input. Split
-	// the automatic target across the actual lanes, never per Scope.
-	var threshold int64
-	if owners > 1 {
-		threshold = node.SpillMem / int64(owners)
-		if node.SpillMem == 0 {
-			threshold = min(colexec.ResolveSpillThreshold(0), c.autoLocalSpillTarget()/int64(owners))
-		}
+	if owners <= 1 {
+		return 0, false
 	}
-	reuse := threshold > 0
+	// Automatic spill belongs to each remote owner. A fixed target (or
+	// the local automatic target) is divided across lanes, not scopes.
+	if node.SpillMem == 0 && multi {
+		return 0, true
+	}
+	threshold := node.SpillMem / int64(owners)
+	if node.SpillMem == 0 {
+		threshold = min(colexec.ResolveSpillThreshold(0), c.autoLocalSpillTarget()/int64(owners))
+	}
+	return threshold, threshold > 0
+}
+
+func (c *Compile) compileGroupPartitionWindow(node *plan.Node, input *partitionInput, ss []*Scope) []*Scope {
+	partition := input.partition
+	threshold, reuse := c.partitionWindowPlacement(node, input, ss)
 	c.setAnalyzeCurrent(ss, int(partition.NodeId))
 	if reuse {
 		first := c.anal.isFirst
@@ -247,4 +280,9 @@ func (c *Compile) compileGroupPartitionWindow(node, partition *plan.Node, ss []*
 		ss = c.compileWin(node, ss)
 	}
 	return c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+}
+
+func (c *Compile) distributedWindowOwners() bool {
+	return !c.isPrepare && len(c.cnList) > 1 && c.execType == plan2.ExecTypeAP_MULTICN &&
+		c.pn.GetQuery() != nil && c.pn.GetQuery().StmtType == plan.Query_SELECT
 }

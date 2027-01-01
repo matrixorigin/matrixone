@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -972,6 +973,21 @@ func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, a
 	})
 }
 
+// upgradeRestoreTarget upgrades the catalog of another account before a restore
+// into it. The snapshot can have catalog tables that the account only gets by its
+// upgrade, and no login to it may have done that yet. The transaction of the
+// restore must not have begun, because the upgrade is a transaction of its own.
+func upgradeRestoreTarget(ctx context.Context, ses *Session, bh BackgroundExec, stmt *tree.RestoreSnapShot) error {
+	if len(stmt.ToAccountName) == 0 || !ses.GetTenantInfo().IsSysTenant() {
+		return nil
+	}
+	id, found, err := findAccountId(ctx, bh, string(stmt.ToAccountName))
+	if err != nil || !found {
+		return err // The restore reports a missing account.
+	}
+	return ses.rm.baseService.CheckTenantUpgrade(ctx, int64(id))
+}
+
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
 	ctx, _ = compile.WithSchemaEvolutionDeferredBatch(ctx)
@@ -996,6 +1012,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	var restoreAccount uint32
 	var toAccountId uint32
 	var retiredMongoDBAccountIDs []uint32
+	if err = upgradeRestoreTarget(ctx, ses, bh, stmt); err != nil {
+		return stats, err
+	}
 	// restore as a txn
 	if err = bh.Exec(ctx, "begin;"); err != nil {
 		return stats, err
@@ -1162,6 +1181,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		partialPrivileges, err = capturePartialRestorePrivileges(ctx, bh, toAccountId, dbName, tblName)
 		if err != nil {
 			return stats, err
+		}
+		if stmt.Level == tree.RESTORELEVELTABLE {
+			ctx = partialPrivileges.markPublicationReplacement(ctx, source)
 		}
 	}
 
@@ -1508,6 +1530,20 @@ func checkRestorePriv(ctx context.Context, ses *Session, snapshot *snapshotRecor
 	if snapshot.accountName != string(stmt.AccountName) && snapshot.level != tree.RESTORELEVELCLUSTER.String() {
 		return moerr.NewInternalErrorf(ctx, "accountName(%v) does not match snapshot.accountName(%v)", string(stmt.AccountName), snapshot.accountName)
 	}
+	// An explicit destination must never be silently replaced with the source.
+	// Cross-account DATABASE/TABLE restoration is not supported. Keep an
+	// explicit same-account destination equivalent to ordinary restore.
+	if stmt.ToAccountName != "" && stmt.ToAccountName != stmt.AccountName {
+		if restoreLevel != tree.RESTORELEVELACCOUNT {
+			return moerr.NewNotSupported(ctx, "cross-account restore requires account level")
+		}
+		// A system-account snapshot uses the in-place system restore path.
+		// Restoring the system account into another account is not supported
+		// through that path; a cluster snapshot has a separate target resolver.
+		if stmt.AccountName == sysAccountName && snapshot.level != tree.RESTORELEVELCLUSTER.String() {
+			return moerr.NewNotSupported(ctx, "system account snapshot cannot be restored to another account")
+		}
+	}
 	return nil
 }
 
@@ -1519,6 +1555,11 @@ func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh Backgr
 		if srcAccount == sysAccountName {
 			fromAccountId = 0
 			toAccountId = 0
+			if toAccount != "" && toAccount != srcAccount {
+				// Cluster-snapshot restore resolves its destination separately for
+				// object restoration. Keep the outer target ID consistent too.
+				toAccountId, err = getAccountId(ctx, bh, toAccount)
+			}
 			return
 		} else {
 			if len(toAccount) > 0 {
@@ -3015,7 +3056,7 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 		quoteSQLStringLiteral("mo_columns"),
 	)
 	clusterTableClause := fmt.Sprintf(" or relkind = %s", quoteSQLStringLiteral(catalog.SystemClusterRel))
-	accountClause := fmt.Sprintf("account_id = %v or (account_id = 0 and (%s))", accountId, mustShowTable+clusterTableClause)
+	accountClause := util.AccountClause("", accountId, mustShowTable+clusterTableClause)
 	whereClause := fmt.Sprintf(
 		"reldatabase = %s and %s and (%s)",
 		quoteSQLStringLiteral(dbName),
@@ -3486,25 +3527,28 @@ func getAccountIdHelper(
 	sql string,
 	accountName string,
 ) (uint32, error) {
+	accountId, found, err := queryAccountId(ctx, bh, sql)
+	if err == nil && !found {
+		err = moerr.NewInternalErrorf(ctx, "no such account, account name: %v", accountName)
+	}
+	return accountId, err
+}
+
+func queryAccountId(ctx context.Context, bh BackgroundExec, sql string) (id uint32, found bool, err error) {
 	bh.ClearExecResultSet()
-	if err := bh.Exec(ctx, sql); err != nil {
-		return 0, err
+	if err = bh.Exec(ctx, sql); err != nil {
+		return 0, false, err
 	}
 
 	erArray, err := getResultSet(ctx, bh)
+	if err != nil || !execResultArrayHasData(erArray) {
+		return 0, false, err
+	}
+	accountId, err := erArray[0].GetInt64(ctx, 0, 0)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-
-	if execResultArrayHasData(erArray) {
-		var accountId int64
-		if accountId, err = erArray[0].GetInt64(ctx, 0, 0); err != nil {
-			return 0, err
-		}
-		return uint32(accountId), nil
-	}
-
-	return 0, moerr.NewInternalErrorf(ctx, "no such account, account name: %v", accountName)
+	return uint32(accountId), true, nil
 }
 
 func getAccountId(
@@ -3512,14 +3556,21 @@ func getAccountId(
 	bh BackgroundExec,
 	accountName string,
 ) (uint32, error) {
+	accountId, found, err := findAccountId(ctx, bh, accountName)
+	if err == nil && !found {
+		err = moerr.NewInternalErrorf(ctx, "no such account, account name: %v", accountName)
+	}
+	return accountId, err
+}
 
+// findAccountId is getAccountId, but a missing account is not an error.
+func findAccountId(ctx context.Context, bh BackgroundExec, accountName string) (id uint32, found bool, err error) {
 	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 	sql := getAccountIdNamesSql
 	if len(accountName) > 0 {
 		sql += fmt.Sprintf(" and account_name = '%s'", accountName)
 	}
-
-	return getAccountIdHelper(ctx, bh, sql, accountName)
+	return queryAccountId(ctx, bh, sql)
 }
 
 func getFkDeps(

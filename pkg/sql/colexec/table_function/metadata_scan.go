@@ -16,6 +16,7 @@ package table_function
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"go.uber.org/zap"
@@ -35,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -150,6 +152,9 @@ func (s *metadataScanState) start(tf *TableFunction, proc *process.Process, nthR
 
 	crs := analyzer.GetOpCounterSet()
 	newCtx := perfcounter.AttachS3RequestKey(proc.Ctx, crs)
+	if !visitTombstone && colname == disttae.AllColumns && slices.Contains(tf.Attrs, plan.MetadataScanInfo_NULL_CNT.String()) {
+		newCtx = disttae.WithMetadataScanNullCounts(newCtx, true)
+	}
 	metaInfos, err := process.MeasureFilesystemWait(analyzer, func() ([]*plan.MetadataScanInfo, error) {
 		return rel.GetColumMetadataScanInfo(newCtx, colname, visitTombstone)
 	})
@@ -170,6 +175,12 @@ func (s *metadataScanState) start(tf *TableFunction, proc *process.Process, nthR
 func handleDataSource(source, col *vector.Vector) (string, string, string, string, bool, error) {
 	if source.Length() != 1 || col.Length() != 1 {
 		return "", "", "", "", false, moerr.NewInternalErrorNoCtx("wrong input len")
+	}
+	if source.IsNull(0) {
+		return "", "", "", "", false, moerr.NewInvalidInputNoCtx("metadata_scan source cannot be NULL")
+	}
+	if col.IsNull(0) {
+		return "", "", "", "", false, moerr.NewInvalidInputNoCtx("metadata_scan column name cannot be NULL")
 	}
 	sourceStr := source.GetStringAt(0)
 	parts := strings.Split(sourceStr, ".")

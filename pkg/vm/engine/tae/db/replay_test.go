@@ -77,19 +77,19 @@ func TestWalReplayerPanicDrainsQueue(t *testing.T) {
 				replayer := newWalReplayer(&DB{Wal: backend}, types.BuildTS(1, 0), 0)
 				calledOnDone := false
 				ctl := newReplayCtl(replayer, driver.ReplayMode_ReplayForWrite, func() { calledOnDone = true })
-				cmdQueue := make(chan *txnbase.TxnCmd, 2)
+				cmdQueue := make(chan replayTask, 2)
 				active := txnbase.NewTxnCmd()
 				active.Lsn = 1
 				active.AddCmd(replayCloseCommand{closeTxn: func() {
 					close(closing)
 					<-release
 				}})
-				cmdQueue <- active
+				cmdQueue <- replayTask{cmd: active}
 				queued := txnbase.NewTxnCmd()
 				queued.Lsn = 2
 				queuedClosed := make(chan struct{})
 				queued.AddCmd(replayCloseCommand{closeTxn: func() { close(queuedClosed) }})
-				cmdQueue <- queued
+				cmdQueue <- replayTask{cmd: queued}
 
 				recovered := make(chan any, 1)
 				go func() {
@@ -151,7 +151,7 @@ type testReplayCommitter struct {
 	err error
 }
 
-func (c testReplayCommitter) Commit(context.Context) error {
+func (c testReplayCommitter) CommitReplay(context.Context) error {
 	return c.err
 }
 

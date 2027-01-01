@@ -18,11 +18,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 
@@ -44,6 +47,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
@@ -896,7 +900,11 @@ func TestShowDatabasesInRestoreTxn(t *testing.T) {
 	require.NotContains(t, rels, "db2")
 }
 
-func TestObjectStats1(t *testing.T) {
+func TestObjectStats1(t *testing.T) { testObjectStats(t, 0) }
+
+func TestObjectStats2(t *testing.T) { testObjectStats(t, -1) }
+
+func testObjectStats(t *testing.T, primaryKey int) {
 	catalog.SetupDefines("")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -909,8 +917,9 @@ func TestObjectStats1(t *testing.T) {
 		taeHandler.Close(true)
 		rpcAgent.Close()
 	}()
-	schema := catalog2.MockSchemaAll(10, 0)
+	schema := catalog2.MockSchemaAll(10, primaryKey)
 	bat := testutils.MockSchemaBatch(schema, 10)
+	defer bat.Close()
 
 	testutil2.CreateRelationAndAppend(t, catalog.System_Account, taeHandler.GetDB(), "db", schema, bat, true)
 
@@ -921,18 +930,19 @@ func TestObjectStats1(t *testing.T) {
 	appendableObjectID := testutil2.GetOneObject(rel).GetID()
 	id.SetObjectID(appendableObjectID)
 	err := rel.RangeDelete(id, 0, 0, handle.DT_Normal)
-	assert.NoError(t, err)
-	assert.NoError(t, txn.Commit(ctx))
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(ctx))
 
 	testutil2.CompactBlocks(t, 0, taeHandler.GetDB(), "db", schema, false)
 
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, "db", schema.Name, false)
-	require.Nil(t, err)
+	require.NoError(t, err)
 
 	ts := taeHandler.GetDB().TxnMgr.Now()
-	state := disttaeEngine.Engine.GetOrCreateLatestPart(nil, 0, id.DbID, id.TableID).Snapshot()
+	state, err := disttaeEngine.PartitionSnapshot(ctx, id.DbID, id.TableID, ts)
+	require.NoError(t, err)
 	iter, err := state.NewObjectsIter(ts, false, false)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	objCount := 0
 	for iter.Next() {
 		obj := iter.Entry()
@@ -943,14 +953,14 @@ func TestObjectStats1(t *testing.T) {
 			assert.False(t, obj.ObjectStats.GetCNCreated())
 		} else {
 			assert.False(t, obj.GetAppendable())
-			assert.True(t, obj.GetSorted())
+			assert.Equal(t, primaryKey >= 0, obj.GetSorted())
 			assert.False(t, obj.ObjectStats.GetCNCreated())
 		}
 	}
-	assert.Equal(t, objCount, 2)
+	assert.Equal(t, 2, objCount)
 	iter.Close()
 	iter, err = state.NewObjectsIter(ts, false, true)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	objCount = 0
 	appendableCount := 0
 	for iter.Next() {
@@ -962,116 +972,27 @@ func TestObjectStats1(t *testing.T) {
 		assert.True(t, obj.GetSorted())
 		assert.False(t, obj.ObjectStats.GetCNCreated())
 	}
-	assert.Equal(t, appendableCount, 1)
-	assert.Equal(t, objCount, 2)
+	assert.Equal(t, 1, appendableCount)
+	assert.Equal(t, 2, objCount)
 	iter.Close()
 
 	testutil2.MergeBlocks(t, 0, taeHandler.GetDB(), "db", schema, false)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
 
 	ts = taeHandler.GetDB().TxnMgr.Now()
-	state = disttaeEngine.Engine.GetOrCreateLatestPart(nil, 0, id.DbID, id.TableID).Snapshot()
+	state, err = disttaeEngine.PartitionSnapshot(ctx, id.DbID, id.TableID, ts)
+	require.NoError(t, err)
 	iter, err = state.NewObjectsIter(ts, true, false)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	objCount = 0
 	for iter.Next() {
 		obj := iter.Entry()
 		objCount++
 		assert.False(t, obj.GetAppendable())
-		assert.True(t, obj.GetSorted())
+		assert.Equal(t, primaryKey >= 0, obj.GetSorted())
 		assert.False(t, obj.ObjectStats.GetCNCreated())
 	}
-	assert.Equal(t, objCount, 1)
+	assert.Equal(t, 1, objCount)
 	iter.Close()
-}
-
-func TestObjectStats2(t *testing.T) {
-	catalog.SetupDefines("")
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = context.WithValue(ctx, defines.TenantIDKey{}, catalog.System_Account)
-
-	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
-	defer func() {
-		disttaeEngine.Close(ctx)
-		taeHandler.Close(true)
-		rpcAgent.Close()
-	}()
-	schema := catalog2.MockSchemaAll(10, -1)
-	bat := testutils.MockSchemaBatch(schema, 10)
-
-	testutil2.CreateRelationAndAppend(t, catalog.System_Account, taeHandler.GetDB(), "db", schema, bat, true)
-
-	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
-	defer cancel()
-	txn, rel := testutil2.GetRelation(t, catalog.System_Account, taeHandler.GetDB(), "db", schema.Name)
-	id := rel.GetMeta().(*catalog2.TableEntry).AsCommonID()
-	appendableObjectID := testutil2.GetOneObject(rel).GetID()
-	id.SetObjectID(appendableObjectID)
-	err := rel.RangeDelete(id, 0, 0, handle.DT_Normal)
-	assert.NoError(t, err)
-	assert.NoError(t, txn.Commit(ctx))
-
-	testutil2.CompactBlocks(t, 0, taeHandler.GetDB(), "db", schema, false)
-
-	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, "db", schema.Name, false)
-	require.Nil(t, err)
-
-	ts := taeHandler.GetDB().TxnMgr.Now()
-	state := disttaeEngine.Engine.GetOrCreateLatestPart(nil, 0, id.DbID, id.TableID).Snapshot()
-	iter, err := state.NewObjectsIter(ts, false, false)
-	assert.NoError(t, err)
-	objCount := 0
-	for iter.Next() {
-		obj := iter.Entry()
-		objCount++
-		if bytes.Equal(obj.ObjectStats.ObjectName().ObjectId()[:], appendableObjectID[:]) {
-			assert.True(t, obj.GetAppendable())
-			assert.False(t, obj.GetSorted())
-			assert.False(t, obj.ObjectStats.GetCNCreated())
-		} else {
-			assert.False(t, obj.GetAppendable())
-			assert.False(t, obj.GetSorted())
-			assert.False(t, obj.ObjectStats.GetCNCreated())
-		}
-	}
-	assert.Equal(t, objCount, 2)
-	iter.Close()
-	iter, err = state.NewObjectsIter(ts, false, true)
-	assert.NoError(t, err)
-	objCount = 0
-	appendableCount := 0
-	for iter.Next() {
-		obj := iter.Entry()
-		objCount++
-		if obj.GetAppendable() {
-			appendableCount++
-		}
-		assert.True(t, obj.GetSorted())
-		assert.False(t, obj.ObjectStats.GetCNCreated())
-	}
-	assert.Equal(t, appendableCount, 1)
-	assert.Equal(t, objCount, 2)
-	iter.Close()
-
-	testutil2.MergeBlocks(t, 0, taeHandler.GetDB(), "db", schema, false)
-	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-
-	ts = taeHandler.GetDB().TxnMgr.Now()
-	state = disttaeEngine.Engine.GetOrCreateLatestPart(nil, 0, id.DbID, id.TableID).Snapshot()
-	iter, err = state.NewObjectsIter(ts, true, false)
-	assert.NoError(t, err)
-	objCount = 0
-	for iter.Next() {
-		obj := iter.Entry()
-		objCount++
-		assert.False(t, obj.GetAppendable())
-		assert.False(t, obj.GetSorted())
-		assert.False(t, obj.ObjectStats.GetCNCreated())
-	}
-	iter.Close()
-	assert.Equal(t, objCount, 1)
 }
 
 func TestApplyDeletesForWorkspaceAndPart(t *testing.T) {
@@ -1573,6 +1494,90 @@ func TestInvalidTxnOp(t *testing.T) {
 
 	_, err = userDb.Relation(p.Ctx, "test", nil)
 	require.Error(t, err)
+}
+
+// An unsubscription must free the memory of the table. A table that was never
+// subscribed must not have any.
+func Test_UnsubscribeFreesTable(t *testing.T) {
+	catalog.SetupDefines("")
+	ctx := context.WithValue(context.Background(), defines.TenantIDKey{}, catalog.System_Account)
+	engines, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
+	defer func() {
+		engines.Close(ctx)
+		taeHandler.Close(true)
+		rpcAgent.Close()
+	}()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	const count = 10
+	schema := catalog2.MockSchemaAll(10, 0)
+	defs, err := testutil.EngineTableDefBySchema(schema)
+	require.NoError(t, err)
+	bat := testutils.MockSchemaBatch(schema, 10)
+	defer bat.Close()
+
+	txn, err := engines.NewTxnOperator(ctx, engines.Now())
+	require.NoError(t, err)
+	require.NoError(t, engines.Engine.Create(ctx, "db1", txn))
+	db, err := engines.Engine.Database(ctx, "db1", txn)
+	require.NoError(t, err)
+	var dbID uint64
+	tableIDs := make([]uint64, 0, count)
+	for i := range count {
+		name := fmt.Sprintf("t%d", i)
+		require.NoError(t, db.Create(ctx, name, defs))
+		rel, err := db.Relation(ctx, name, nil)
+		require.NoError(t, err)
+		require.NoError(t, rel.Write(ctx, bat.AsBatch(), schema.Attrs()))
+		_, err = rel.Rows(ctx)
+		require.NoError(t, err)
+		dbID = rel.GetDBID(ctx)
+		tableIDs = append(tableIDs, rel.GetTableID(ctx))
+	}
+	require.NoError(t, txn.Commit(ctx))
+	for _, id := range tableIDs {
+		require.False(t, engines.Engine.HasPartition(dbID, id))
+	}
+
+	states := make(map[uint64]weak.Pointer[logtailreplay.PartitionState], count)
+	push := engines.Engine.PushClient()
+	for i, id := range tableIDs {
+		name := fmt.Sprintf("t%d", i)
+		require.NoError(t, engines.Engine.TryToSubscribeTable(ctx, uint64(catalog.System_Account), dbID, id, "db1", name))
+		func() {
+			mp := mpool.MustNewZero()
+			defer func() {
+				assert.Zero(t, mp.CurrNB())
+				mpool.DeleteMPool(mp)
+			}()
+			readTxn, rel, reader, err := testutil.GetTableTxnReader(ctx, engines, "db1", name, nil, mp, t)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, readTxn.Rollback(ctx)) }()
+			defer func() { assert.NoError(t, reader.Close()) }()
+			result := testutil.EmptyBatchFromSchema(schema, mp, 0)
+			defer result.Clean(mp)
+			_, err = reader.Read(ctx, testutil.SchemaAttrs(schema, 0), nil, mp, result)
+			require.NoError(t, err)
+			_, err = rel.Rows(ctx)
+			require.NoError(t, err)
+			states[id] = weak.Make(engines.Engine.GetOrCreateLatestPart(ctx, uint64(catalog.System_Account), dbID, id).Snapshot())
+		}()
+		require.NoError(t, engines.Engine.UnsubscribeTable(ctx, uint64(catalog.System_Account), dbID, id))
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		goruntime.GC()
+		subscribed := push.GetState().SubTables
+		maps.DeleteFunc(states, func(id uint64, state weak.Pointer[logtailreplay.PartitionState]) bool {
+			_, ok := subscribed[id]
+			return !ok && !engines.Engine.HasPartition(dbID, id) && state.Value() == nil
+		})
+		if len(states) == 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.Empty(t, states)
 }
 
 func Test_SubUnsubTable(t *testing.T) {

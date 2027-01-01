@@ -34,6 +34,7 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -48,6 +49,7 @@ import (
 	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -190,6 +192,9 @@ const (
 
 type Session struct {
 	feSessionImpl
+	// The authenticated tenant remains the owner of the connection.
+	executionAccount       atomic.Pointer[executionAccount]
+	accountRollbackPending atomic.Bool
 
 	logger     *log.MOLogger
 	logLevel   zapcore.Level
@@ -640,6 +645,33 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 	replayable bool,
 	runtimeDomains ...types.RuntimeStringDomain,
 ) error {
+	key := strings.ToLower(name)
+	ses.mu.Lock()
+	variable, err := newUserDefinedVar(value, sql, isBin, typ, replayable, ses.userDefinedVars[key], runtimeDomains...)
+	if err == nil {
+		ses.userDefinedVars[key] = variable
+	}
+	ses.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	// User-variable references are typed at bind time. A later assignment can
+	// change that type, so cached plans containing @vars must be rebound.
+	ses.cleanCache()
+	return nil
+}
+
+// newUserDefinedVar computes the value and its complete assignment history
+// without changing the session. Single and multi-assignment SET share it.
+func newUserDefinedVar(
+	value interface{},
+	sql string,
+	isBin bool,
+	typ plan.Type,
+	replayable bool,
+	previous *UserDefinedVar,
+	runtimeDomains ...types.RuntimeStringDomain,
+) (*UserDefinedVar, error) {
 	if typ.Id == 0 {
 		typ = inferUserDefinedVarType(value)
 	}
@@ -653,12 +685,9 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 	if len(runtimeDomains) > 0 {
 		runtimeDomain = runtimeDomains[0]
 		if !runtimeDomain.Valid() {
-			return moerr.NewInvalidInputNoCtxf("invalid user-variable runtime string domain %d", runtimeDomain)
+			return nil, moerr.NewInvalidInputNoCtxf("invalid user-variable runtime string domain %d", runtimeDomain)
 		}
 	}
-	ses.mu.Lock()
-	key := strings.ToLower(name)
-	previous := ses.userDefinedVars[key]
 	if previous != nil && !previous.Replayable {
 		replayable = false
 	}
@@ -679,7 +708,7 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 			replayable = false
 		}
 	}
-	ses.userDefinedVars[key] = &UserDefinedVar{
+	return &UserDefinedVar{
 		Value:               value,
 		Sql:                 sql,
 		IsBin:               isBin,
@@ -687,12 +716,7 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 		RegexpStringResult:  regexpStringResult,
 		RuntimeStringDomain: runtimeDomain,
 		Replayable:          replayable,
-	}
-	ses.mu.Unlock()
-	// User-variable references are typed at bind time. A later assignment can
-	// change that type, so cached plans containing @vars must be rebound.
-	ses.cleanCache()
-	return nil
+	}, nil
 }
 
 func (ses *Session) markMigrationSystemVarReplayable(name string, replayable bool) {
@@ -2147,6 +2171,9 @@ func (ses *Session) takeTempTables() ([]sessionTempTable, *TenantInfo) {
 	ses.mu.Unlock()
 	if tenant != nil {
 		tenant = tenant.Copy()
+		if a := ses.executionAccount.Load(); a != nil {
+			tenant.TenantID, tenant.Tenant = a.id, a.name
+		}
 	}
 	return tempTables, tenant
 }
@@ -2170,6 +2197,10 @@ func tempTableSQLExecutor(ctx context.Context, service string) (executor.SQLExec
 func dropPhysicalTempTable(
 	ctx context.Context, exec executor.SQLExecutor, opts executor.Options, db, name string,
 ) error {
+	// Physical DROP takes the lineage lifecycle lock. Cleanup runs outside
+	// the user transaction and must release any sequence dependencies even
+	// when the CN defaults to optimistic transactions.
+	opts = opts.WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC)
 	// These are stored catalog names. Preserve their spelling during parsing.
 	lowerCaseTableNames := int64(0)
 	res, err := exec.Exec(ctx, "DROP TABLE IF EXISTS "+sqlquote.QualifiedIdent(db, name),
@@ -3183,6 +3214,9 @@ func (ses *Session) GetCmd() CommandType {
 //
 // With stmt = nil, should be only called in TxnHandler.NewTxn, TxnHandler.CommitTxn, TxnHandler.RollbackTxn
 func (ses *Session) GetTenantNameWithStmt(stmt tree.Statement) string {
+	if a := ses.executionAccount.Load(); a != nil {
+		return a.name
+	}
 	tenant := sysAccountName
 	if ses.GetTenantInfo() != nil && (stmt == nil || !IsPrepareStatement(stmt)) {
 		tenant = ses.GetTenantInfo().GetTenant()
@@ -3669,6 +3703,30 @@ func (ses *Session) selectLoginDatabase(ctx context.Context, db string, bh Backg
 	return nil
 }
 
+// checkComputeGroup checks that the account can use this CN, and that this CN
+// has the compute group that the client names. The proxy routes a connection
+// before the account is authenticated, so its connections need the check too.
+func (ses *Session) checkComputeGroup(ctx context.Context, account, userInput string) error {
+	group := clusterservice.LocalComputeGroup(ses.GetService())
+	if !group.Serves(account) {
+		return moerr.NewInternalErrorf(ctx, "this CN does not serve account '%s'", account)
+	}
+	labels, err := ParseLabel(getLabelPart(userInput))
+	if err != nil {
+		// Labels are for the proxy. A direct login has always ignored bad ones.
+		labels = nil
+	}
+	for _, name := range []string{
+		labels[clusterservice.ComputeGroupKey],
+		sessionConnectAttrs(ses)[clusterservice.ComputeGroupKey],
+	} {
+		if name != "" && !strings.EqualFold(name, group.Name) {
+			return moerr.NewInternalErrorf(ctx, "this CN is not in compute group '%s'", name)
+		}
+	}
+	return nil
+}
+
 // AuthenticateUser Verify the user's password, and if the login information contains the database name, verify if the database exists
 func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbName string, authResponse []byte, salt []byte, checkPassword func(pwd []byte, salt []byte, auth []byte) bool) ([]byte, error) {
 	var (
@@ -4072,6 +4130,10 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		}
 
 		return nil, markAuthenticationRejected(moerr.NewInternalError(tenantCtx, "check password failed"))
+	}
+
+	if err = ses.checkComputeGroup(tenantCtx, tenant.GetTenant(), userInput); err != nil {
+		return nil, markAuthenticationRejected(err)
 	}
 
 	if dbName != "" {
@@ -4486,6 +4548,9 @@ func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose fu
 	// update information in the new session.
 	ses.tenant = prev.tenant.Copy()
 	ses.accountId = prev.accountId
+	if prev.executionAccount.Load() != nil {
+		ses.accountId = sysAccountID
+	}
 	ses.label = make(map[string]string, len(prev.label))
 	for k, v := range prev.label {
 		ses.label[k] = v

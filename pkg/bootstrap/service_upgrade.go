@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	goruntime "runtime"
 	"time"
 
 	"go.uber.org/zap"
@@ -38,8 +39,20 @@ var (
 	defaultUpgradeTenantBatch         = 16
 	defaultCheckUpgradeDuration       = time.Second * 5
 	defaultCheckUpgradeTenantDuration = time.Second * 10
-	defaultUpgradeTenantTasks         = 4
 )
+
+const (
+	minUpgradeTenantTasks = 4
+	maxUpgradeTenantTasks = 16
+)
+
+// defaultUpgradeTenantTasks is the number of accounts that a CN upgrades at the
+// same time. It leaves most of the CPU to the SQL of an online upgrade: a worker
+// keeps between one and two cores busy, mostly to read and bind the views of an
+// account. All CNs share one TN, so a large CN does not start more than the maximum.
+func defaultUpgradeTenantTasks() int {
+	return min(max(goruntime.GOMAXPROCS(0)/4, minUpgradeTenantTasks), maxUpgradeTenantTasks)
+}
 
 // Each catalog transaction needs its own deadline. A complete upgrade may
 // contain many transactions and remains governed by its caller's context.
@@ -112,7 +125,7 @@ func crossingPendingInSteps(steps []versions.VersionUpgrade) bool {
 }
 
 func (s *service) UpgradeStatus() (bool, error) {
-	if s.upgrade.finalVersionCompleted.Load() {
+	if s.upgrade.finalVersionCompleted.Load() || s.upgrade.sqlReady.Load() {
 		return true, nil
 	}
 	if failure := s.upgrade.failure.Load(); failure != nil {
@@ -632,7 +645,7 @@ func (s *service) newUpgradePass(ctx context.Context) func() (bool, error) {
 // according to the created upgrade steps
 func (s *service) asyncUpgradeTask(ctx context.Context) {
 	fn := s.newUpgradePass(ctx)
-	timer := time.NewTimer(s.upgrade.checkUpgradeDuration)
+	timer := time.NewTimer(0) // SQL waits for the first pass
 	defer timer.Stop()
 
 	defer func() {
@@ -653,6 +666,9 @@ func (s *service) asyncUpgradeTask(ctx context.Context) {
 			if err == nil && completed {
 				s.upgrade.finalVersionCompleted.Store(true)
 				return
+			}
+			if err == nil {
+				err = s.openOnlineUpgrade(ctx)
 			}
 			var terminal *terminalUpgradeError
 			if errors.As(err, &terminal) {
@@ -896,11 +912,13 @@ func (s *service) doUpgrade(
 				upgrade.TotalTenant > maxInt32-int32(len(ids)) {
 				return 0, moerr.NewInvalidStateNoCtx("invalid or overflowing upgrade tenant counts")
 			}
+			ranges := make([][2]int32, 0, len(ids)/s.upgrade.upgradeTenantBatch+1)
 			for start := 0; start < len(ids); start += s.upgrade.upgradeTenantBatch {
 				end := min(start+s.upgrade.upgradeTenantBatch, len(ids))
-				if err := versions.AddUpgradeTenantTask(upgrade.ID, upgrade.ToVersion, ids[start], ids[end-1], txn); err != nil {
-					return 0, err
-				}
+				ranges = append(ranges, [2]int32{ids[start], ids[end-1]})
+			}
+			if err := versions.AddUpgradeTenantTasks(upgrade.ID, upgrade.ToVersion, ranges, txn); err != nil {
+				return 0, err
 			}
 			upgrade.TotalTenant += int32(len(ids))
 			if err := versions.UpdateVersionUpgradeTasks(upgrade, txn); err != nil {
@@ -927,6 +945,7 @@ func retryRun(
 	fn func(ctx context.Context) error) error {
 	wait := time.Second
 	maxWait := time.Second * 10
+	conflicted := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -941,6 +960,13 @@ func retryRun(
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Another CN that starts at the same time had the lock. That is no
+		// failure: all CNs must take it, one after the other.
+		if !conflicted && (moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) ||
+			moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged)) {
+			conflicted = true
+			continue
 		}
 		logger.Error("execute task failed, retry later",
 			zap.String("task", name),
@@ -970,7 +996,7 @@ func (s *service) adjustUpgrade() {
 		s.upgrade.checkUpgradeTenantDuration = defaultCheckUpgradeTenantDuration
 	}
 	if s.upgrade.upgradeTenantTasks == 0 {
-		s.upgrade.upgradeTenantTasks = defaultUpgradeTenantTasks
+		s.upgrade.upgradeTenantTasks = defaultUpgradeTenantTasks()
 	}
 	s.logger.Info("upgrade config",
 		zap.Duration("check-upgrade-duration", s.upgrade.checkUpgradeDuration),

@@ -11170,171 +11170,107 @@ func TestDataBranchDiffAndMergeAllowExplicitTransaction(t *testing.T) {
 }
 
 func TestMysqlCmdExecutor_HandleShowBackendServers(t *testing.T) {
-	sid := ""
-	runtime.RunTest(
-		sid,
-		func(rt runtime.Runtime) {
-			ctx := context.TODO()
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-
-			eng := mock_frontend.NewMockEngine(ctrl)
-			eng.EXPECT().New(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			eng.EXPECT().Database(ctx, gomock.Any(), nil).Return(nil, nil).AnyTimes()
-			txnClient := mock_frontend.NewMockTxnClient(ctrl)
-
-			sv, err := getSystemVariables("test/system_vars_config.toml")
-			if err != nil {
-				t.Error(err)
-			}
-			pu := config.NewParameterUnit(sv, eng, txnClient, nil)
-			pu.SV.SkipCheckUser = true
-			setPu("", pu)
-			ioses, err := NewIOSession(&testConn{}, pu, "")
-			if err != nil {
-				t.Error(err)
-			}
-			proto := NewMysqlClientProtocol(sid, 0, ioses, 1024, pu.SV)
-
-			ses := NewSession(ctx, sid, proto, nil)
-			proto.SetSession(ses)
-			//ses.proto = proto
-
-			convey.Convey("no labels", t, func() {
-				ses.mrs = &MysqlResultSet{}
-				cluster := clusterservice.NewMOCluster(
-					sid,
-					nil,
-					0,
-					clusterservice.WithDisableRefresh(),
-					clusterservice.WithServices(
-						[]metadata.CNService{
-							{
-								ServiceID:  "s1",
-								SQLAddress: "addr1",
-								WorkState:  metadata.WorkState_Working,
-							},
-							{
-								ServiceID:  "s2",
-								SQLAddress: "addr2",
-								WorkState:  metadata.WorkState_Working,
-							},
-						},
-						nil,
-					),
-				)
-				runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.ClusterService, cluster)
-				defer cluster.Close()
-				ses.SetTenantInfo(&TenantInfo{Tenant: "t1"})
-				proto.connectAttrs = map[string]string{}
-				ec := &ExecCtx{reqCtx: ctx}
-
-				err = handleShowBackendServers(ses, ec)
-				require.NoError(t, err)
-				rs := ses.GetMysqlResultSet()
-				require.Equal(t, uint64(4), rs.GetColumnCount())
-				require.Equal(t, uint64(2), rs.GetRowCount())
-			})
-
-			convey.Convey("filter label", t, func() {
-				ses.mrs = &MysqlResultSet{}
-				cluster := clusterservice.NewMOCluster(
-					sid,
-					nil,
-					0,
-					clusterservice.WithDisableRefresh(),
-					clusterservice.WithServices(
-						[]metadata.CNService{
-							{
-								ServiceID:  "s1",
-								SQLAddress: "addr1",
-								Labels: map[string]metadata.LabelList{
-									"account": {Labels: []string{"t1"}},
-								},
-								WorkState: metadata.WorkState_Working,
-							},
-							{
-								ServiceID:  "s2",
-								SQLAddress: "addr2",
-								Labels: map[string]metadata.LabelList{
-									"account": {Labels: []string{"t2"}},
-								},
-								WorkState: metadata.WorkState_Working,
-							},
-							{
-								ServiceID:  "s3",
-								SQLAddress: "addr3",
-								WorkState:  metadata.WorkState_Working,
-							},
-						},
-						nil,
-					),
-				)
-				runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.ClusterService, cluster)
-				ses.SetTenantInfo(&TenantInfo{Tenant: "t1"})
-				proto.connectAttrs = map[string]string{}
-				ec := &ExecCtx{reqCtx: ctx}
-
-				err = handleShowBackendServers(ses, ec)
-				require.NoError(t, err)
-				rs := ses.GetMysqlResultSet()
-				require.Equal(t, uint64(4), rs.GetColumnCount())
-				require.Equal(t, uint64(1), rs.GetRowCount())
-
-				row, err := rs.GetRow(ctx, 0)
-				require.NoError(t, err)
-				require.Equal(t, "s1", row[0])
-				require.Equal(t, "addr1", row[1])
-			})
-
-			convey.Convey("filter label sys account", t, func() {
-				ses.mrs = &MysqlResultSet{}
-				cluster := clusterservice.NewMOCluster(
-					sid,
-					nil,
-					0,
-					clusterservice.WithDisableRefresh(),
-					clusterservice.WithServices(
-						[]metadata.CNService{
-							{
-								ServiceID:  "s1",
-								SQLAddress: "addr1",
-								Labels: map[string]metadata.LabelList{
-									"account": {Labels: []string{"t1"}},
-								},
-								WorkState: metadata.WorkState_Working,
-							},
-							{
-								ServiceID:  "s2",
-								SQLAddress: "addr2",
-								Labels: map[string]metadata.LabelList{
-									"account": {Labels: []string{"t2"}},
-								},
-								WorkState: metadata.WorkState_Working,
-							},
-							{
-								ServiceID:  "s3",
-								SQLAddress: "addr3",
-								WorkState:  metadata.WorkState_Working,
-							},
-						},
-						nil,
-					),
-				)
-				runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.ClusterService, cluster)
-				ses.SetTenantInfo(&TenantInfo{Tenant: "sys", User: "dump"})
-				proto.connectAttrs = map[string]string{}
-				ec := &ExecCtx{reqCtx: ctx}
-
-				err = handleShowBackendServers(ses, ec)
-				require.NoError(t, err)
-				rs := ses.GetMysqlResultSet()
-				require.Equal(t, uint64(4), rs.GetColumnCount())
-				require.Equal(t, uint64(3), rs.GetRowCount())
-			})
+	labeled := []metadata.CNService{
+		{
+			ServiceID:  "s1",
+			SQLAddress: "addr1",
+			WorkState:  metadata.WorkState_Working,
+			Labels:     map[string]metadata.LabelList{"account": {Labels: []string{"t1"}}},
 		},
-	)
+		{
+			ServiceID:  "s2",
+			SQLAddress: "addr2",
+			WorkState:  metadata.WorkState_Working,
+			Labels:     map[string]metadata.LabelList{"account": {Labels: []string{"t2"}}},
+		},
+		{ServiceID: "s3", SQLAddress: "addr3", WorkState: metadata.WorkState_Working},
+	}
+	grouped := []metadata.CNService{
+		{ServiceID: "plain", WorkState: metadata.WorkState_Working},
+		{ServiceID: "own", WorkState: metadata.WorkState_Working, ComputeGroup: "g", ComputeGroupAccount: "t1"},
+		{ServiceID: "other", WorkState: metadata.WorkState_Working, ComputeGroup: "g", ComputeGroupAccount: "t2"},
+		{ServiceID: "shared", WorkState: metadata.WorkState_Working, ComputeGroup: "s"},
+	}
+	for _, tc := range []struct {
+		name   string
+		tenant *TenantInfo
+		cns    []metadata.CNService
+		want   [][]any
+	}{
+		{
+			name:   "no labels",
+			tenant: &TenantInfo{Tenant: "t1"},
+			cns: []metadata.CNService{
+				{ServiceID: "s1", SQLAddress: "addr1", WorkState: metadata.WorkState_Working},
+				{ServiceID: "s2", SQLAddress: "addr2", WorkState: metadata.WorkState_Working},
+			},
+			want: [][]any{
+				{"s1", "addr1", "Working", ""},
+				{"s2", "addr2", "Working", ""},
+			},
+		},
+		{
+			name:   "filter by account",
+			tenant: &TenantInfo{Tenant: "t1"},
+			cns:    labeled,
+			want:   [][]any{{"s1", "addr1", "Working", "account:t1;"}},
+		},
+		{
+			name:   "sys dump sees all servers",
+			tenant: &TenantInfo{Tenant: "sys", User: "dump"},
+			cns:    labeled,
+			want: [][]any{
+				{"s1", "addr1", "Working", "account:t1;"},
+				{"s2", "addr2", "Working", "account:t2;"},
+				{"s3", "addr3", "Working", ""},
+			},
+		},
+		{
+			name:   "tenant sees own and shared compute groups",
+			tenant: &TenantInfo{Tenant: "t1"},
+			cns:    grouped,
+			want: [][]any{
+				{"plain", "", "Working", ""},
+				{"own", "", "Working", "compute_group:t1/g;"},
+				{"shared", "", "Working", "compute_group:/s;"},
+			},
+		},
+		{
+			name:   "sys dump sees all compute groups",
+			tenant: &TenantInfo{Tenant: "sys", User: "dump"},
+			cns:    grouped,
+			want: [][]any{
+				{"plain", "", "Working", ""},
+				{"own", "", "Working", "compute_group:t1/g;"},
+				{"other", "", "Working", "compute_group:t2/g;"},
+				{"shared", "", "Working", "compute_group:/s;"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sid := t.Name()
+			rt := runtime.DefaultRuntime()
+			runtime.SetupServiceBasedRuntime(sid, rt)
+			defer runtime.CompareAndDeleteServiceBasedRuntime(sid, rt)
+			cluster := clusterservice.NewMOCluster(sid, nil, 0,
+				clusterservice.WithDisableRefresh(),
+				clusterservice.WithServices(tc.cns, nil),
+			)
+			defer cluster.Close()
+			rt.SetGlobalVariables(runtime.ClusterService, cluster)
 
+			ses := &Session{feSessionImpl: feSessionImpl{
+				service: sid,
+				tenant:  tc.tenant,
+				respr:   &NullResp{username: tc.tenant.User},
+				mrs:     &MysqlResultSet{},
+			}}
+			require.NoError(t, handleShowBackendServers(ses, &ExecCtx{reqCtx: t.Context()}))
+			rs := ses.GetMysqlResultSet()
+			require.Equal(t, uint64(4), rs.GetColumnCount())
+			require.ElementsMatch(t, tc.want, rs.Data)
+		})
+	}
 }
 
 func enableParseErrorTracer(t *testing.T) {
@@ -14341,6 +14277,51 @@ func TestShowWhereConditionIsPredicate(t *testing.T) {
 	}
 	require.Equal(t, uint64(1), rows("show variables where variable_name = 'interactive_timeout'"))
 	require.Equal(t, uint64(1), rows("show collation where collation = 'utf8mb4_bin'"))
+}
+
+func TestUseAccountKeepsLogin(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	ses := NewSession(ctx, "", &internalProtocol{}, nil)
+	defer ses.Close()
+	login := &TenantInfo{Tenant: sysAccountName, User: dumpName, UserID: dumpID, DefaultRole: moAdminRoleName}
+	ses.SetTenantInfo(login)
+	proc := &process.Process{Base: &process.BaseProcess{}}
+	ses.executionAccount.Store(&executionAccount{id: 42, name: "ua"})
+	refreshStatementScopedSessionInfo(ses, proc)
+	require.Equal(t, uint32(42), ses.executionAccountID(sysAccountID))
+	require.Equal(t, "ua", ses.GetTenantName())
+	require.Equal(t, "ua", proc.Base.SessionInfo.Account)
+	require.Same(t, login, ses.GetTenantInfo())
+	require.Equal(t, sysAccountName, ses.GetTenantInfo().GetTenant())
+	require.Equal(t, dumpName, proc.Base.SessionInfo.User)
+	ses.executionAccount.Store(nil)
+	refreshStatementScopedSessionInfo(ses, proc)
+	require.Equal(t, sysAccountName, proc.Base.SessionInfo.Account)
+	require.Zero(t, ses.GetAccountId())
+}
+
+func TestUseAccountClientOnly(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
+	setPu("", pu)
+	ses := NewSession(ctx, "", &internalProtocol{}, nil)
+	defer ses.Close()
+	ses.SetCmd(COM_QUERY)
+	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: rootName, UserID: rootID})
+	exec := &ExecCtx{reqCtx: ctx, clientSQLRequest: true, input: &UserInput{}}
+	require.Error(t, handleUseAccount(ses, exec, sysAccountName))
+	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: dumpName, UserID: dumpID})
+	require.NoError(t, handleUseAccount(ses, exec, sysAccountName))
+	exec.clientSQLRequest = false
+	require.Error(t, handleUseAccount(ses, exec, sysAccountName))
+	exec.clientSQLRequest = true
+	ses.SetCmd(COM_STMT_EXECUTE)
+	require.Error(t, handleUseAccount(ses, exec, sysAccountName))
+	ses.SetCmd(COM_QUERY)
+	pu.SV.SkipCheckUser = true
+	defer func() { pu.SV.SkipCheckUser = false }()
+	require.Error(t, handleUseAccount(ses, exec, sysAccountName))
 }
 
 func TestNativeTruncateCommitBoundary(t *testing.T) {

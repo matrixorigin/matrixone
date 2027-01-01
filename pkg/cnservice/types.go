@@ -117,6 +117,14 @@ type Config struct {
 	// Role cn node role, [AP|TP]
 	Role string `toml:"role"`
 
+	// ComputeGroup is the name of the group of CNs that this CN belongs to.
+	// Connections that name the group run their queries on its CNs only. The
+	// default is no group.
+	ComputeGroup string `toml:"compute-group"`
+	// ComputeGroupAccount dedicates the CN and its group to one account. A group
+	// without an account can be used by all accounts.
+	ComputeGroupAccount string `toml:"compute-group-account"`
+
 	// ListenAddress listening address for receiving external requests
 	ListenAddress string `toml:"listen-address"`
 	// ServiceAddress service address for communication, if this address is not set, use
@@ -156,6 +164,16 @@ type Config struct {
 			// nil means omitted; explicit zero disables decoded schema eviction.
 			MemoryBudget *toml.ByteSize `toml:"memory-budget"`
 		} `toml:"catalog-schema-cache"`
+
+		// OpenTablesBudget is the memory for the partition states and the
+		// statistics of the subscribed tables. Above it, the least recently used
+		// tables are unsubscribed. The default is 512 MB, and 0 is no limit.
+		OpenTablesBudget *toml.ByteSize `toml:"open-tables-budget"`
+
+		// UnsubscribeIdleTime is the time without use after which a table is
+		// unsubscribed, also below the budget. The next use subscribes to it
+		// again. The default is 1 hour, and the minimum is 30 seconds.
+		UnsubscribeIdleTime toml.Duration `toml:"unsubscribe-idle-time"`
 	}
 
 	// parameters for cn-server related buffer.
@@ -372,6 +390,11 @@ func (c *Config) Validate() error {
 	if err := validateCNServiceUUID(c.UUID); err != nil {
 		return err
 	}
+	group, err := clusterservice.NewComputeGroup(c.ComputeGroupAccount, c.ComputeGroup)
+	if err != nil {
+		return err
+	}
+	c.ComputeGroup = group.Name
 	if c.ISCP.SyncTaskInterval.Duration < 0 {
 		return moerr.NewBadConfigNoCtx("cn.iscp.sync-task-interval must be non-negative")
 	}
@@ -478,6 +501,7 @@ func (c *Config) Validate() error {
 		moruntime.EnableCheckInvalidRCErrors,
 		c.Txn.EnableCheckRCInvalidError,
 	)
+	moruntime.ServiceRuntime(c.UUID).SetGlobalVariables(moruntime.ComputeGroup, group)
 	moruntime.ServiceRuntime(c.UUID).SetGlobalVariables(
 		moruntime.EnablePipelineStreamReuse,
 		!c.Pipeline.DisableStreamReuse,
@@ -492,6 +516,9 @@ func (c *Config) schemaCacheConfig() cache.SchemaCacheConfig {
 func (c *Config) setServiceDefaults() string {
 	if c.Engine.SchemaCache.MemoryBudget == nil {
 		c.Engine.SchemaCache.MemoryBudget = new(toml.ByteSize(640 << 20))
+	}
+	if c.Engine.OpenTablesBudget == nil {
+		c.Engine.OpenTablesBudget = new(toml.ByteSize(512 << 20))
 	}
 	foundMachineHost := ""
 	if c.ListenAddress == "" {

@@ -661,7 +661,7 @@ func (s *S3FS) sourcesFor(ctx context.Context, vector *IOVector) readSources {
 	// index object joins the fills of the index-file cache whatever it skips. The reads of
 	// a download join no prefetch object, nor do the reads of a stream.
 	join := s.diskCache != nil && (!p.Any(SkipDiskCacheReads) || s.indexObject(p)) && !isDownload(ctx) &&
-		!vector.streams()
+		!vector.streams() && !vector.downloadTimedOut
 	columns := p.Any(ColumnPrefetch, ExactRead)
 	tier := s.tierOf(p)
 	return readSources{
@@ -1036,6 +1036,7 @@ const maxFallbackRangeWait = time.Second
 // openStreams. A read that fails, or ends without returning, closes the streams it gave
 // its entries and leaves their outputs empty.
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
+	vector.downloadTimedOut = false
 	defer vector.releaseSourceRead()
 	if restore := vector.restrictAtMostRead(); restore != nil {
 		defer restore()
@@ -1050,6 +1051,8 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	returned := false
 	defer func() {
 		vector.joined = nil
+		vector.downloadWait = nil
+		vector.downloadTimedOut = false
 		if err != nil || !returned {
 			closeStreams(vector)
 		}
@@ -1390,7 +1393,7 @@ read_disk_cache:
 	if coldLockRange {
 		forceMinimalRangeRead = true
 	}
-	if vector.fillStopped && !forcePerEntryRangeRead && !forceMinimalRangeRead {
+	if (vector.fillStopped || vector.downloadTimedOut) && !forcePerEntryRangeRead && !forceMinimalRangeRead {
 		if _, _, expensive := vector.expensiveMinimalRangeRead(); expensive {
 			forcePerEntryRangeRead = true
 		} else {
@@ -1586,7 +1589,9 @@ func (s *S3FS) recheckPublished(ctx context.Context, vector *IOVector) error {
 	if !s.readsDiskCache(vector.Policy) {
 		return nil
 	}
-	return readCache(ctx, s.diskCache, vector)
+	return readCacheWith(ctx, s.diskCache, vector, func(ctx context.Context, v *IOVector) error {
+		return s.diskCache.read(ctx, v, nil)
+	})
 }
 
 // storageGroup is entries of a read that one read of object storage serves.
@@ -1717,10 +1722,27 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 		}
 		return err
 	}
+	// Only uncached TN data merges opt in. Read the first range normally:
+	// it establishes the offset past which a 416 means a short object.
+	pair := apart && vector.Policy == SkipAllCache|SplitExpensiveRanges &&
+		len(groups) >= 3 && s.SupportsReadCancellation()
 	validated := int64(math.MaxInt64)
-	for gi, g := range groups {
+	for gi := 0; gi < len(groups); gi++ {
+		g := groups[gi]
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if pair && gi+1 < len(groups) {
+			i, j := g.entries[0], groups[gi+1].entries[0]
+			if vector.Entries[i].Offset > validated {
+				if ok, err := s.tryMergeReadPair(ctx, vector, i, j); ok {
+					if err != nil {
+						return err
+					}
+					gi++
+					continue
+				}
+			}
 		}
 		if streams(g) && !grant.taken {
 			if err := grant.acquire(ctx, int64(len(groups)-gi)); err != nil {
@@ -1728,7 +1750,9 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 			}
 		}
 		sub := &IOVector{FilePath: vector.FilePath, ExpireAt: vector.ExpireAt, Policy: vector.Policy,
-			indexTier: vector.indexTier, joined: vector.joined, Entries: make([]IOEntry, 0, len(g.entries))}
+			indexTier: vector.indexTier, joined: vector.joined,
+			downloadWait: vector.downloadWait, downloadTimedOut: vector.downloadTimedOut,
+			Entries: make([]IOEntry, 0, len(g.entries))}
 		for _, i := range g.entries {
 			sub.Entries = append(sub.Entries, vector.Entries[i])
 		}
@@ -1744,6 +1768,7 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 				err = s.readStorage(ctx, sub, true, true, short416)
 			}
 		}
+		vector.downloadWait, vector.downloadTimedOut = sub.downloadWait, sub.downloadTimedOut
 		for j, i := range g.entries {
 			vector.Entries[i] = sub.Entries[j]
 		}
@@ -1757,6 +1782,58 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 		}
 	}
 	return nil
+}
+
+// Limit speculation across all TN merges in this process, in addition to the
+// object server's normal request admission. Never wait for a lookahead slot.
+var mergeReadAhead = make(chan struct{}, 4)
+
+// tryMergeReadPair overlaps two already planned GETs. Only raw bytes for the
+// second range are fetched off-thread: decoders, destinations and errors must
+// still be processed in offset order. Neither range can lower validated.
+func (s *S3FS) tryMergeReadPair(ctx context.Context, v *IOVector, i, j int) (bool, error) {
+	a, b := &v.Entries[i], &v.Entries[j]
+	if a.streams() || b.streams() || a.Size <= 0 || b.Size <= 0 ||
+		b.Size > 1<<20 || b.Data != nil || b.readAtMost || b.Offset > math.MaxInt64-b.Size {
+		return false, nil
+	}
+	select {
+	case mergeReadAhead <- struct{}{}:
+	default:
+		return false, nil
+	}
+	defer func() { <-mergeReadAhead }()
+
+	next := IOVector{FilePath: v.FilePath, Policy: v.Policy,
+		Entries: []IOEntry{{Offset: b.Offset, Size: b.Size}}}
+	child, cancel := context.WithCancel(WithoutReadWaitTracking(ctx))
+	done := make(chan struct{})
+	var nextErr error
+	go func() {
+		defer close(done)
+		nextErr = s.read(child, &next, true, true)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	first := IOVector{FilePath: v.FilePath, Policy: v.Policy, Entries: v.Entries[i : i+1]}
+	if err := s.read(ctx, &first, true, true); err != nil {
+		return true, err
+	}
+	wait := ReadWaitTrackerFromContext(ctx)
+	start := wait.Start()
+	<-done
+	wait.Stop(start)
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	if nextErr != nil {
+		return true, nextErr
+	}
+	b.borrowData(next.Entries[0].Data)
+	return true, b.setCachedData(ctx, s)
 }
 
 // readStream reads the streamed entry of vector not done by streams of its bytes: one
@@ -1978,7 +2055,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 		if sources.window {
 			if unit, bounds, ok := s.diskCache.boundedPrefetchWindow(vector, *min, *max); ok {
 				fills.unit, fills.bounded, fills.bounds, fills.caches = unit, true, bounds, true
-				content, reads, ok, _, err := s.diskCache.readFills(ctx, fills, vector.Entries, *min, *max)
+				content, reads, ok, _, err := s.diskCache.readFills(ctx, fills, vector, *min, *max)
 				if err != nil {
 					return sparseErr(err)
 				}
@@ -1988,7 +2065,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				}
 			} else if unit, ok := s.diskCache.prefetchUnit(vector); ok {
 				fills.unit, fills.caches = unit, true
-				content, reads, ok, _, err := s.diskCache.readFills(ctx, fills, vector.Entries, *min, *max)
+				content, reads, ok, _, err := s.diskCache.readFills(ctx, fills, vector, *min, *max)
 				if err != nil {
 					return sparseErr(err)
 				}
@@ -1998,14 +2075,14 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				}
 			}
 		}
-		if prefetchContent == nil && sources.fetch {
+		if prefetchContent == nil && sources.fetch && !vector.downloadTimedOut {
 			// The read caches its entries unless the fills cache their bytes.
 			fills.unit, fills.bounded, fills.bounds = 0, false, PrefetchRange{}
 			if sources.tier != diskTier {
 				fills.policy |= SkipDiskCacheWrites
 			}
 			fills.caches = fills.policy.CacheIOEntry() && !fills.policy.Any(SkipDiskCacheWrites)
-			content, _, ok, cached, err := s.diskCache.readFills(ctx, fills, vector.Entries, *min, *max)
+			content, _, ok, cached, err := s.diskCache.readFills(ctx, fills, vector, *min, *max)
 			if err != nil {
 				return sparseErr(err)
 			}
@@ -2256,6 +2333,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 		stopOnClose = context.AfterFunc(closing, cancelFill)
 	}
 	type admittedDownload struct {
+		fill     *cacheFill
 		download *objectDownload
 		file     io.ReaderAt
 		// waited ends the read's wait for the download, which starts before it is sent.
@@ -2276,12 +2354,13 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 			// bytes stay readable whatever the download does next.
 			var admitted admittedDownload
 			var download *objectDownload
-			if fill := fillOf(ctx); fill != nil {
+			fill := fillOf(ctx)
+			if fill != nil {
 				download = fill.joinableDownload()
 			}
 			if download != nil {
 				if f, ok := download.acquire(); ok {
-					admitted = admittedDownload{download: download, file: f, waited: download.idle.wait()}
+					admitted = admittedDownload{fill: fill, download: download, file: f, waited: download.idle.wait()}
 				}
 			}
 			started <- admitted
@@ -2291,19 +2370,44 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	}()
 	var setErr error
 	setFinished := false
-	waitSet := func(ctx context.Context, wait *ReadWaitTracker) error {
-		if !setFinished {
-			start := wait.Start()
+	waitSet := func(ctx context.Context, wait *ReadWaitTracker, owned *objectDownload) error {
+		if setFinished {
+			return setErr
+		}
+		start := wait.Start()
+		defer wait.Stop(start)
+		// With no background slot, the initiating read must keep ownership
+		// of a progressing fill. Check progress only at expiry, so a stalled
+		// worker gets no extra budget and writes never have to reset a timer.
+		var timer *time.Timer
+		var expiry <-chan time.Time
+		var budget time.Duration
+		if owned != nil {
+			deadline := vector.downloadDeadline(owned, 0)
+			budget = deadline.Sub(vector.downloadWait.started)
+			timer = time.NewTimer(time.Until(deadline))
+			defer timer.Stop()
+			expiry = timer.C
+		}
+		for {
 			select {
-			case setErr = <-setDone:
-				setFinished = true
+			case err := <-setDone:
+				return err
 			case <-ctx.Done():
 				cancelFill()
-				setErr = ctx.Err()
+				return ctx.Err()
+			case <-expiry:
+				owned.mu.Lock()
+				left := budget - time.Since(owned.lastWrite)
+				owned.mu.Unlock()
+				if left > 0 {
+					timer.Reset(left)
+					continue
+				}
+				cancelFill()
+				return errSourceIdle
 			}
-			wait.Stop(start)
 		}
-		return setErr
 	}
 
 	var admitted admittedDownload
@@ -2325,7 +2429,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 		return sourceStopped(err) && ctx.Err() == nil
 	}
 	if admitted.download == nil {
-		if err := waitSet(ctx, wait); err != nil {
+		if err := waitSet(ctx, wait, nil); err != nil {
 			if stopped(err) {
 				return false, nil
 			}
@@ -2336,6 +2440,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 		return false, nil
 	}
 	download := admitted.download
+	read.fill = admitted.fill
 	defer admitted.waited()
 	defer func() {
 		defer download.release()
@@ -2347,32 +2452,44 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 		cancelFill()
 		return true, err
 	}
-	if captureErr != nil {
-		// The bytes are read elsewhere once the download ends.
-		_ = waitSet(ctx, wait)
-		if err := ctx.Err(); err != nil {
-			return true, err
-		}
-		return false, nil
+	if captureErr != nil && !errors.Is(captureErr, errCaptureUnreadable) {
+		err := readFailure(ctx, file, fromSource, captureErr)
+		return err != nil, err
 	}
-	if captured && s.server.takeFill(0) {
+	if (captured || vector.downloadTimedOut) && s.server.takeFill(0) {
 		stopCancelFill()
 		go func() {
-			_ = waitSet(context.Background(), nil)
+			_ = waitSet(context.Background(), nil, nil)
 			s.diskCache.endFill()
 		}()
-		return true, read.fillVector(ctx, s, file)
-	}
-	if err := waitSet(ctx, wait); err != nil && !captured {
-		if stopped(err) || ctx.Err() == nil && read.failedOutside(download) {
+		if vector.downloadTimedOut {
 			return false, nil
 		}
-		return true, err
+		return true, read.fillVector(ctx, s, file)
 	}
+	var owned *objectDownload
+	if (captured || vector.downloadTimedOut || captureErr != nil) && admitted.fill.boundsReadWait(ctx, download) {
+		owned = download
+	}
+	setResult := waitSet(ctx, wait, owned)
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
+	if captureErr != nil {
+		return false, nil
+	}
+	if !captured && setResult != nil {
+		if stopped(setResult) || read.failedOutside(download) {
+			return false, nil
+		}
+		return true, setResult
+	}
 	if !captured {
+		// A fill that finished while we owned it can serve the missing
+		// bytes directly from our held file, even before publication.
+		if vector.downloadTimedOut && download.isComplete() {
+			vector.downloadTimedOut = false
+		}
 		captured, captureErr = read.capture(ctx, download, admitted.file, file)
 		if err := ctx.Err(); err != nil {
 			return true, err
@@ -2387,6 +2504,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 }
 
 type fullObjectDiskCacheReader struct {
+	fill     *cacheFill
 	vector   *IOVector
 	captures []fullObjectEntryCapture
 	toServe  int64
@@ -2441,8 +2559,8 @@ func (r *fullObjectDiskCacheReader) failedOutside(download *objectDownload) bool
 var errCaptureUnreadable = moerr.NewInternalErrorNoCtx("fileservice: download file unreadable")
 
 // capture reads available ranges from the request's admitted file. An incomplete
-// object may leave a range partial. It returns ctx's error, or errCaptureUnreadable for a
-// file it cannot read.
+// object may leave a range partial. A canceled read or a source failure
+// fails the capture. An unreadable file returns errCaptureUnreadable.
 func (r *fullObjectDiskCacheReader) capture(
 	ctx context.Context, download *objectDownload, source io.ReaderAt, file string,
 ) (bool, error) {
@@ -2456,9 +2574,10 @@ func (r *fullObjectDiskCacheReader) capture(
 		if c.size >= 0 {
 			end = c.offset + c.size
 		}
-		// The read that started the download waits for its own bytes as long as its context
-		// allows.
-		written, ok := download.waitFor(ctx, c.offset, end)
+		written, ok, err := r.vector.waitForDownload(ctx, r.fill, download, c.offset, end)
+		if err != nil || r.vector.downloadTimedOut {
+			return false, err
+		}
 		if ok || download.isComplete() {
 			want := written - c.offset
 			if c.size >= 0 {

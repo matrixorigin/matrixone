@@ -48,16 +48,18 @@ const (
 	GCTask
 	IOTask
 	FlushTableTailTask
+	FlushSmallTableTailTask
 )
 
 var taskNames = map[TaskType]string{
-	NoopTask:           "Noop",
-	MockTask:           "Mock",
-	DataCompactionTask: "Compaction",
-	CheckpointTask:     "Checkpoint",
-	GCTask:             "GC",
-	IOTask:             "IO",
-	FlushTableTailTask: "FlushTableTail",
+	NoopTask:                "Noop",
+	MockTask:                "Mock",
+	DataCompactionTask:      "Compaction",
+	CheckpointTask:          "Checkpoint",
+	GCTask:                  "GC",
+	IOTask:                  "IO",
+	FlushTableTailTask:      "FlushTableTail",
+	FlushSmallTableTailTask: "FlushSmallTableTail",
 }
 
 func RegisterType(t TaskType, name string) {

@@ -84,7 +84,8 @@ func newCheckpointFixture(t *testing.T, location string) *checkpointFixture {
 			f.join(t)
 		}
 	})
-	f.arrived(t) // gate
+	f.arrived(t) // turn of the background jobs
+	f.arrived(t) // turn of the table
 	f.arrived(t) // checkpoint partition lock
 	return f
 }
@@ -219,6 +220,7 @@ func TestCheckpointSubscriptionTerminalPaths(t *testing.T) {
 				require.NoError(t, result.err)
 			}
 			require.Empty(t, f.client.checkpointReplay)
+			require.Empty(t, f.client.tableReplays)
 		})
 	}
 }
@@ -292,6 +294,55 @@ func TestCheckpointSubscriptionReplayCapacity(t *testing.T) {
 	require.True(t, f.client.subscribed.isSubscribed(10, 101))
 }
 
+// A query does not wait for the replays of other tables, only for one of its own.
+func TestCheckpointSubscriptionQueryPassesJobs(t *testing.T) {
+	f := newCheckpointFixture(t, "1") // a job that replays table 100
+	c := f.client
+	c.subscribed.rw.Lock()
+	for _, id := range []uint64{102, 103} {
+		c.subscribed.m[id] = &subEntry{dbID: 10, state: SubRspReceived}
+	}
+	c.subscribed.rw.Unlock()
+	replay := func(id uint64, isUse bool) (<-chan checkpointLoadResult, *checkpointArrivalContext) {
+		ctx := &checkpointArrivalContext{Context: f.ctx.Context, arrivals: make(chan struct{}, 8)}
+		_, expected := c.subscribed.pollEntry(id, nil)
+		result := make(chan checkpointLoadResult, 1)
+		go func() {
+			state, err := c.replayObservedCheckpoint(ctx, 0, id, "t", 10, "db", isUse, expected)
+			result <- checkpointLoadResult{state, err}
+		}()
+		return result, ctx
+	}
+	subscribed := func(result <-chan checkpointLoadResult) {
+		t.Helper()
+		select {
+		case r := <-result:
+			require.NoError(t, r.err)
+			require.Equal(t, Subscribed, r.state)
+		case <-f.ctx.Context.Done():
+			t.Fatal("the replay did not end")
+		}
+	}
+
+	job, jobCtx := replay(103, false)
+	<-jobCtx.arrivals
+	sameTable, sameCtx := replay(100, true)
+	<-sameCtx.arrivals
+	query, _ := replay(102, true)
+	subscribed(query)
+	require.Empty(t, job, "jobs take turns")
+	require.Empty(t, sameTable, "one replay of a table at a time")
+
+	f.release()
+	require.NoError(t, f.join(t).err)
+	subscribed(job)
+	subscribed(sameTable)
+	c.subscribed.rw.Lock()
+	defer c.subscribed.rw.Unlock()
+	require.Empty(t, c.tableReplays)
+	require.Empty(t, c.checkpointReplay)
+}
+
 func TestCanceledReplayBeforeAdmissionOnlyMarksObservedAttempt(t *testing.T) {
 	const dbID, tableID = uint64(10), uint64(100)
 	for _, tc := range []struct {
@@ -307,7 +358,7 @@ func TestCanceledReplayBeforeAdmissionOnlyMarksObservedAttempt(t *testing.T) {
 			var c PushClient
 			c.subscribed.m = make(map[uint64]*subEntry)
 			c.SetSubscribeState(dbID, tableID, SubRspReceived)
-			state, attempt, err := c.toSubIfUnsubscribedAttempt(t.Context(), dbID, tableID)
+			state, attempt, err := c.toSubIfUnsubscribedAttempt(t.Context(), 0, dbID, tableID)
 			require.NoError(t, err)
 			require.Equal(t, SubRspReceived, state)
 
@@ -319,7 +370,7 @@ func TestCanceledReplayBeforeAdmissionOnlyMarksObservedAttempt(t *testing.T) {
 			c.checkpointReplay <- struct{}{}
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			_, err = c.replayObservedCheckpoint(ctx, 0, tableID, "t", dbID, "db", attempt)
+			_, err = c.replayObservedCheckpoint(ctx, 0, tableID, "t", dbID, "db", false, attempt)
 			require.ErrorIs(t, err, context.Canceled)
 			require.Equal(t, !tc.replace, c.subscribed.m[tableID].retrySubscribe)
 		})

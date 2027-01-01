@@ -266,6 +266,9 @@ type ExecutionResourceBudget struct {
 
 	aggregateCap  uint64
 	aggregateUsed uint64
+	// optionalHeadroom counts margins promised to active optional allocations.
+	// Only another optional admission must leave these bytes available.
+	optionalHeadroom uint64
 	// recoveryCapacityUnused is admitted progress capacity which has not yet
 	// materialized as physical allocator memory. A live headroom sample must
 	// continue to reserve it; aggregateUsed alone cannot distinguish it from
@@ -382,29 +385,20 @@ func defaultSpillCap(memoryCap uint64) uint64 {
 
 func automaticSpillDiskCap(available uint64) uint64 {
 	const (
-		maxSpill        = uint64(1 << 40)
-		minimumHeadroom = uint64(16 << 30)
+		emergencyHeadroom = 512 << 20
+		minAutomaticSpill = 64 << 20
+		targetHeadroom    = 16 << 30
+		maxSpill          = 1 << 40
 	)
-	if available == 0 {
+	// LOCAL also serves storage, logs and temporary work. Scale the 16 GiB
+	// reserve down to half the available space on small volumes, keeping
+	// an emergency margin and declining sub-chunk automatic spill budgets.
+	// Large volumes still reserve at least a quarter.
+	headroom := max(emergencyHeadroom, min(targetHeadroom, available/2), available/4)
+	if available <= headroom || available-headroom < minAutomaticSpill {
 		return 0
 	}
-	// Spill shares the LOCAL filesystem with storage, logs, and temporary work.
-	// Preserve both an absolute emergency margin and one quarter of currently
-	// available storage. Reserving half of every filesystem strands hundreds of
-	// GiB on large volumes and rejects finite analytical queries even though
-	// ample recovery space remains.
-	headroom := available / 4
-	if headroom < minimumHeadroom {
-		headroom = minimumHeadroom
-	}
-	if available <= headroom {
-		return 1
-	}
-	cap := available - headroom
-	if cap > maxSpill {
-		cap = maxSpill
-	}
-	return cap
+	return min(available-headroom, maxSpill)
 }
 
 func configuredSpillFDCap(memoryCap uint64) uint64 {
@@ -1452,6 +1446,67 @@ func (g *ExecutionResourceGeneration) ReserveTransientMemory(
 	}, nil
 }
 
+// OptionalMemoryReservation protects a transient charge and an uncharged
+// margin for ordinary work. Only other optional requests see the margin.
+type OptionalMemoryReservation struct {
+	charge   ExecutionTransientMemoryReservation
+	headroom uint64
+}
+
+// ReserveOptionalMemory checks the query, CN and physical sample under the
+// same lock as the charge. Do not reclaim recovery slack or count another
+// optional request's headroom as free. A nil token without error means the
+// extra work would consume the margin and should be skipped. So does a
+// configured physical measurement which is currently unavailable: ordinary
+// work must proceed on the ledger alone, optional work need not.
+func (g *ExecutionResourceGeneration) ReserveOptionalMemory(size, headroom uint64) (*OptionalMemoryReservation, error) {
+	if g == nil || g.budget == nil || size == 0 || headroom > math.MaxUint64-size {
+		return nil, ErrExecutionResourceInvalid
+	}
+	b := g.budget
+	b.sampleMemoryHeadroom()
+	if _, _, _, err := b.refreshAggregateCap(false, 0); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if g.closed || b.closed {
+		return nil, ErrExecutionResourceClosed
+	}
+	g.syncRecoverySlackLocked()
+	// MPool can retire backing credit before taking b.mu to return the
+	// charge. Compare the entire requirement against one observation.
+	free, measured, _ := b.physicalGrowthHeadroomLocked()
+	if !measured && b.memoryHeadroomProvider != nil {
+		return nil, nil
+	}
+	return g.reserveOptionalMemoryLocked(size, headroom, free, measured), nil
+}
+
+func (g *ExecutionResourceGeneration) reserveOptionalMemoryLocked(size, headroom, free uint64, measured bool) *OptionalMemoryReservation {
+	b := g.budget
+	required := size + headroom
+	if g.used > g.cap || required > g.cap-g.used || b.optionalHeadroom > math.MaxUint64-required {
+		return nil
+	}
+	shared := required + b.optionalHeadroom
+	if b.aggregateUsed > b.aggregateCap || shared > b.aggregateCap-b.aggregateUsed || measured && shared > free {
+		return nil
+	}
+	g.chargeMemoryLocked(size, false)
+	b.optionalHeadroom += headroom
+	observeExecutionResourceBudget("memory", "reserve", "query", size)
+	observeExecutionResourceBudget("memory", "reserve", "cn", size)
+	return &OptionalMemoryReservation{
+		charge:   ExecutionTransientMemoryReservation{budget: b, generation: g, size: size},
+		headroom: headroom,
+	}
+}
+
+func (r *OptionalMemoryReservation) Release() bool {
+	return r != nil && r.charge.release(r.headroom)
+}
+
 // TransientMemoryAdmissionGuard serializes a transient-memory decision with
 // an owner's terminal state. ResolveAdmissionFailure runs with the guard held
 // and the budget unlocked; it must not acquire the guard, sample a provider,
@@ -1492,6 +1547,10 @@ func (g *ExecutionResourceGeneration) ReserveTransientMemoryGuarded(
 }
 
 func (r *ExecutionTransientMemoryReservation) Release() bool {
+	return r.release(0)
+}
+
+func (r *ExecutionTransientMemoryReservation) release(optionalHeadroom uint64) bool {
 	if r == nil || r.budget == nil || r.generation == nil || r.size == 0 ||
 		!r.state.CompareAndSwap(0, 1) {
 		return false
@@ -1499,12 +1558,13 @@ func (r *ExecutionTransientMemoryReservation) Release() bool {
 	b := r.budget
 	b.mu.Lock()
 	r.generation.syncRecoverySlackLocked()
-	if r.generation.committedLocked() < r.size || b.committedLocked() < r.size {
+	if r.generation.committedLocked() < r.size || b.committedLocked() < r.size || b.optionalHeadroom < optionalHeadroom {
 		b.mu.Unlock()
 		panic("execution transient memory reservation release underflow")
 	}
 	r.generation.used -= r.size
 	b.aggregateUsed -= r.size
+	b.optionalHeadroom -= optionalHeadroom
 	r.generation.releaseCount++
 	b.mu.Unlock()
 	observeExecutionResourceBudget("memory", "release", "query", r.size)
@@ -1716,14 +1776,20 @@ func (g *ExecutionResourceGeneration) acquireMemoryLocked(
 		}
 		return memoryAdmissionRefreshAggregate, newAdmissionError(size, b.aggregateUsed, b.aggregateCap)
 	}
-	b.aggregateUsed += size
 	if g.used > g.cap || size > g.cap-g.used {
-		// Roll back the complete CN charge before returning the rejection.
-		b.aggregateUsed -= size
 		g.rejectCount++
 		observeExecutionResourceBudget("memory", "reject", "query", size)
 		return memoryAdmissionComplete, newAdmissionError(size, g.used, g.cap)
 	}
+	g.chargeMemoryLocked(size, recoveryReserve)
+	return memoryAdmissionComplete, nil
+}
+
+// chargeMemoryLocked records an admitted charge without rechecking the
+// physical sample. The caller holds b.mu continuously from admission.
+func (g *ExecutionResourceGeneration) chargeMemoryLocked(size uint64, recoveryReserve bool) {
+	b := g.budget
+	b.aggregateUsed += size
 	g.used += size
 	if recoveryReserve {
 		g.recoveryCapacityUnused += size
@@ -1733,7 +1799,6 @@ func (g *ExecutionResourceGeneration) acquireMemoryLocked(
 	if used := g.committedLocked(); used > g.peakUsed {
 		g.peakUsed = used
 	}
-	return memoryAdmissionComplete, nil
 }
 
 // borrowRecoveryCapacity converts a pre-admitted, non-physical recovery floor
@@ -2179,7 +2244,7 @@ func ResolveExecutionMemoryCeiling(in ExecutionMemoryCeilingInputs) (ExecutionMe
 // process in this BaseProcess. Different top-level processes on the same CN
 // charge a shared aggregate budget.
 func (proc *Process) GetExecutionResourceBudget() (*ExecutionResourceGeneration, error) {
-	return proc.getExecutionResourceBudget(true)
+	return proc.getExecutionResourceBudget(proc.automaticSpillDiskAvailable)
 }
 
 // ExecutionAllocationBudget exposes the memory authority needed to open a
@@ -2195,7 +2260,7 @@ type ExecutionAllocationBudget interface {
 // inspecting the spill filesystem. Spill-capable operators can promote the
 // same generation through GetExecutionResourceBudget.
 func (proc *Process) GetExecutionAllocationBudget() (ExecutionAllocationBudget, error) {
-	generation, err := proc.getExecutionResourceBudget(false)
+	generation, err := proc.getExecutionResourceBudget(nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2219,14 +2284,43 @@ func (proc *Process) ExecutionResourceSnapshot() ExecutionResourceGenerationSnap
 // sample the spill filesystem. A later full-budget request promotes the same
 // generation before returning it to a spill-capable caller.
 func (proc *Process) GetExecutionTransientMemoryAdmission() (func(uint64) (*ExecutionTransientMemoryReservation, error), error) {
-	generation, err := proc.getExecutionResourceBudget(false)
+	generation, err := proc.getExecutionResourceBudget(nil)
 	if err != nil {
 		return nil, err
 	}
 	return generation.ReserveTransientMemory, nil
 }
 
-func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResourceGeneration, error) {
+// ExecutionQueryCapHint resolves the configured local query ceiling without
+// opening a generation or reserving resources. It is not a memory grant or a
+// guarantee of available memory on this or another CN.
+func (proc *Process) ExecutionQueryCapHint() (uint64, error) {
+	if proc == nil || proc.Base == nil {
+		return 0, &ExecutionResourceError{Kind: ExecutionResourceErrorInvalid, Message: "nil process for execution resource budget"}
+	}
+	ceiling, err := ResolveExecutionMemoryCeiling(proc.executionMemoryCeilingInputs())
+	return ceiling.QueryCap, err
+}
+
+func (proc *Process) executionMemoryCeilingInputs() ExecutionMemoryCeilingInputs {
+	inputs := executionResourceProcessMemoryInputs
+	inputs.GlobalMpoolCap, inputs.ProcessLimitationSize, inputs.FileCacheHint = 0, 0, 0
+	if cap := mpool.GlobalCap(); cap > 0 && cap < mpool.PB {
+		inputs.GlobalMpoolCap = uint64(cap)
+	}
+	if proc.Base.Lim.Size > 0 {
+		inputs.ProcessLimitationSize = uint64(proc.Base.Lim.Size)
+	}
+	if hint := fileservice.GlobalMemoryCacheSizeHint.Load(); hint > 0 {
+		inputs.FileCacheHint = uint64(hint)
+	}
+	return inputs
+}
+
+// A nil sampler requests memory authority only. A spill-capable caller samples
+// the winning CN ledger once, either at open or on the first promotion.
+func (proc *Process) getExecutionResourceBudget(sampleSpill func() uint64) (*ExecutionResourceGeneration, error) {
+	withSpill := sampleSpill != nil
 	if proc == nil || proc.Base == nil {
 		return nil, &ExecutionResourceError{Kind: ExecutionResourceErrorInvalid, Message: "nil process for execution resource budget"}
 	}
@@ -2234,29 +2328,14 @@ func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResou
 	defer proc.Base.executionResourceBudgetMu.Unlock()
 	if proc.Base.executionResourceBudget != nil {
 		if withSpill && !proc.Base.executionResourceBudget.spillDiskInitialized.Load() {
-			if err := proc.initializeGenerationSpillBudget(proc.Base.executionResourceBudget); err != nil {
+			if err := proc.initializeGenerationSpillBudget(proc.Base.executionResourceBudget, sampleSpill); err != nil {
 				return nil, err
 			}
 		}
 		return proc.Base.executionResourceBudget, nil
 	}
 
-	globalCap := uint64(0)
-	if cap := mpool.GlobalCap(); cap > 0 && cap < mpool.PB {
-		globalCap = uint64(cap)
-	}
-	queryLimit := uint64(0)
-	if proc.Base.Lim.Size > 0 {
-		queryLimit = uint64(proc.Base.Lim.Size)
-	}
-	fileCacheHint := uint64(0)
-	if hint := fileservice.GlobalMemoryCacheSizeHint.Load(); hint > 0 {
-		fileCacheHint = uint64(hint)
-	}
-	initialInputs := executionResourceProcessMemoryInputs
-	initialInputs.GlobalMpoolCap = globalCap
-	initialInputs.FileCacheHint = fileCacheHint
-	initialInputs.ProcessLimitationSize = queryLimit
+	initialInputs := proc.executionMemoryCeilingInputs()
 	ceiling, err := ResolveExecutionMemoryCeiling(initialInputs)
 	if err != nil {
 		return nil, err
@@ -2296,7 +2375,7 @@ func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResou
 	// Resolve the winning CN ledger before sampling. In particular, a losing
 	// LoadOrStore candidate must not publish a sample taken for its empty ledger.
 	if withSpill {
-		if err = aggregate.refreshAutomaticSpillDiskCap(proc.automaticSpillDiskAvailable); err != nil {
+		if err = aggregate.refreshAutomaticSpillDiskCap(sampleSpill); err != nil {
 			return nil, err
 		}
 	}
@@ -2336,12 +2415,12 @@ func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResou
 // initializeGenerationSpillBudget is called with the owning BaseProcess lock.
 // A memory-only generation is never shared across separately locked bases and
 // cannot issue spill reservations before this promotion.
-func (proc *Process) initializeGenerationSpillBudget(generation *ExecutionResourceGeneration) error {
+func (proc *Process) initializeGenerationSpillBudget(generation *ExecutionResourceGeneration, sampleSpill func() uint64) error {
 	if generation.Closed() {
 		return &ExecutionResourceError{Kind: ExecutionResourceErrorClosed, Message: ErrExecutionResourceClosed.Error()}
 	}
 	budget := generation.budget
-	if err := budget.refreshAutomaticSpillDiskCap(proc.automaticSpillDiskAvailable); err != nil {
+	if err := budget.refreshAutomaticSpillDiskCap(sampleSpill); err != nil {
 		return err
 	}
 	configured := uint64(0)
@@ -2421,7 +2500,7 @@ func (proc *Process) automaticSpillDiskAvailable() uint64 {
 // generation has no spill capacity: every spill reservation against it is
 // refused.
 func (proc *Process) OpenIndependentMemoryGeneration() (*ExecutionResourceGeneration, error) {
-	parent, err := proc.getExecutionResourceBudget(false)
+	parent, err := proc.getExecutionResourceBudget(nil)
 	if err != nil {
 		return nil, err
 	}

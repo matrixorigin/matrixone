@@ -409,6 +409,9 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	// guardedPaginationTags identifies row numbers used to guard computed
+	// scalar results until their correlation keys have matched.
+	guardedPaginationTags map[int32]bool
 	// quantifiedSubqueries counts the IN, ANY and ALL subqueries bound for
 	// this statement, each reference of a view or CTE again. NOT IN gets its
 	// NULL-correct join only when it is the only one (markNullAwareAnti).
@@ -416,6 +419,8 @@ type QueryBuilder struct {
 	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
 	// It is allocated by the first GRAPH_TABLE the statement binds.
 	graphBudget *graphPlanBudget
+	// A single unfiltered shortest-path search feeding a result aggregate.
+	graphArrival *graphArrival
 	// graphScans holds the table references a GRAPH_TABLE generated for its
 	// base tables. A graph is declared over persistent tables, so such a
 	// reference never binds to a session temporary table of the same name.
@@ -478,6 +483,7 @@ type QueryBuilder struct {
 	pendingExistentials     map[uint64]*pendingExistential
 	hadPendingExistentials  bool
 	existentialGateProjects map[int32]struct{}
+	scalarSampleProjects    map[int32]struct{} // keyed by projection binding tag
 	discardedExistenceAggs  map[[2]int32]bool
 	inSubquerySorts         []inSubquerySortCandidate
 	// DML projects that must export physical columns for downstream consumers,
@@ -683,6 +689,10 @@ type QueryBuilder struct {
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
+
+	// Number of physical partitions sharing each multi-key REPLACE
+	// validation scan's exact-key filter, including colocated indexes.
+	replaceProbePartitions map[*plan.Node]int32
 
 	// Only the snapshot PK/UNIQUE lookup joins generated for a single
 	// VALUES row. Each lookup can match at most one stored identity.
@@ -1129,6 +1139,10 @@ type BindContext struct {
 	physicalMySQLSpecialRefs map[*tree.UnresolvedName]struct{}
 	// Only the generated write projection can address policy-pruned columns.
 	dmlPhysicalRefs map[*tree.UnresolvedName]struct{}
+
+	// Owned by the synthetic SELECT of a joined UPDATE, never a subquery.
+	joinedUpdate *joinedUpdateProjection
+
 	// Tags whose rows can be NULL-extended by a join in this query block.
 	nullExtendedTags map[int32]bool
 	// The grouping/window rewrite owns this exact generated source. Neither

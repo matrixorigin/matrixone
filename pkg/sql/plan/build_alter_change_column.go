@@ -107,7 +107,7 @@ func ChangeColumn(
 		alterCtx.UpdateSqls = append(alterCtx.UpdateSqls, sqls...)
 	}
 
-	updateClusterByInTableDef(ctx, tableDef, newColName, oldColName)
+	updateClusterByInTableDef(tableDef, newColName, oldColName)
 
 	// CHANGE may rename the target column, but it must preserve the original
 	// copy source (or the absence of one for a column added by this ALTER).
@@ -284,7 +284,7 @@ func buildColumnAndConstraint(
 					generatedCol.Expr = DeepCopyExpr(old.Expr)
 				}
 				if err == nil {
-					err = preserveLegacyTemporalGeneratedAssignment(bindCtx, oldCol.GeneratedCol, generatedCol)
+					err = preserveLegacyTemporalGeneratedAssignment(bindCtx, oldCol.GeneratedCol, generatedCol, targetTableDef.Cols, targetTableDef.Cols)
 				}
 			}
 			if err != nil {
@@ -381,13 +381,16 @@ func buildColumnAndConstraint(
 		}
 
 		primaryKeyDef := targetTableDef.Pkey
-		for j, partCol := range primaryKeyDef.Names {
-			if partCol == oldCol.Name {
-				primaryKeyDef.Names[j] = newColName
-				if primaryKeyDef.PkeyColName == oldCol.Name {
-					primaryKeyDef.PkeyColName = newColName
+		// The COPY schema may temporarily have no materialized key after DROP.
+		if primaryKeyDef != nil {
+			for j, partCol := range primaryKeyDef.Names {
+				if partCol == oldCol.Name {
+					primaryKeyDef.Names[j] = newColName
+					if primaryKeyDef.PkeyColName == oldCol.Name {
+						primaryKeyDef.PkeyColName = newColName
+					}
+					break
 				}
-				break
 			}
 		}
 	}
@@ -462,37 +465,32 @@ func checkColumnNameValid(ctx context.Context, colName string) error {
 	return nil
 }
 
-// updateClusterByInTableDef Process the cluster by table. If the cluster by key name is modified, proceed with the process
-func updateClusterByInTableDef(
-	ctx context.Context,
-	tableDef *TableDef,
-	newColName string,
-	originalColName string,
-) {
-	clusterBy := tableDef.ClusterBy
-	if clusterBy != nil && clusterBy.Name != "" {
-		var clNames []string
-		if util.JudgeIsCompositeClusterByColumn(clusterBy.Name) {
-			clNames = util.SplitCompositeClusterByColumnName(clusterBy.Name)
-		} else {
-			clNames = []string{clusterBy.Name}
-		}
-		for j, part := range clNames {
-			if part == originalColName {
-				clNames[j] = newColName
-				break
-			}
-		}
+// updateClusterByInTableDef updates the logical key. COPY can have a
+// partially built definition (for example, after DROP of a key member), so
+// this does not require the old hidden column to exist.
+func updateClusterByInTableDef(tableDef *TableDef, newColName, oldColName string) {
+	oldKey := tableDef.ClusterBy.GetName()
+	if oldKey == "" || oldColName == newColName {
+		return
+	}
 
-		if len(clNames) == 1 {
-			tableDef.ClusterBy = &plan.ClusterByDef{
-				Name: clNames[0],
-			}
-		} else {
-			clusterByColName := util.BuildCompositeClusterByColumnName(clNames)
-			tableDef.ClusterBy = &plan.ClusterByDef{
-				Name: clusterByColName,
+	newKey := oldKey
+	if util.JudgeIsCompositeClusterByColumn(oldKey) {
+		members := util.SplitCompositeClusterByColumnName(oldKey)
+		changed := false
+		for i, name := range members {
+			if name == oldColName {
+				members[i] = newColName
+				changed = true
 			}
 		}
+		if changed {
+			newKey = util.BuildCompositeClusterByColumnName(members)
+		}
+	} else if oldKey == oldColName {
+		newKey = newColName
+	}
+	if newKey != oldKey {
+		tableDef.ClusterBy = &plan.ClusterByDef{Name: newKey}
 	}
 }

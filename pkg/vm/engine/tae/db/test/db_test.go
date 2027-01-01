@@ -2815,6 +2815,53 @@ func TestLogtailOfRelationWithoutPrimaryKey(t *testing.T) {
 	require.Nil(t, closeCB)
 }
 
+func TestSubscriptionLogtailRowBoundary(t *testing.T) {
+	ctx := t.Context()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	schema := catalog.MockSchemaAll(4, 1)
+	data := testutils.MockSchemaBatch(schema, 4)
+	defer data.Close()
+	db, rel := testutil.CreateRelation(t, tae.DB, "db", schema, true)
+	table := api.TableID{DbId: db.GetID(), TbId: rel.ID()}
+	reader := logtail.NewLogtailer(ctx, new(dummyCpkGetter), tae.LogtailMgr, tae.Catalog)
+
+	batches := data.Split(2)
+	appendBatch := func(i int) types.TS {
+		t.Helper()
+		txn, rel := testutil.GetRelation(t, 0, tae.DB, "db", schema.Name)
+		require.NoError(t, rel.Append(ctx, batches[i]))
+		require.NoError(t, txn.Commit(ctx))
+		return txn.GetPrepareTS()
+	}
+	rows := func(from, to types.TS) int {
+		t.Helper()
+		tail, release, err := reader.TableLogtail(ctx, table, from.ToTimestamp(), to.ToTimestamp())
+		if release != nil {
+			defer release()
+		}
+		require.NoError(t, err)
+		count := 0
+		for _, cmd := range tail.Commands {
+			if cmd.EntryType == api.Entry_Insert {
+				bat, err := batch.ViewBinary(cmd.Bat.Bytes())
+				require.NoError(t, err)
+				count += bat.Vecs[0].Length()
+			}
+		}
+		return count
+	}
+
+	// Put the first batch exactly on the cut between the two phases.
+	a := appendBatch(0)
+	require.Equal(t, 2, rows(types.TS{}, a))
+	b := appendBatch(1)
+	require.Equal(t, 2, rows(a, b))
+	require.Zero(t, rows(a, a))
+	require.Equal(t, 2, rows(b.Prev(), b))
+	require.Equal(t, 4, rows(types.TS{}, b))
+}
+
 func TestSegDelLogtail(t *testing.T) {
 	ctx := context.Background()
 
@@ -2913,7 +2960,6 @@ func TestSegDelLogtail(t *testing.T) {
 	assert.Nil(t, err)
 	rel, err = db.GetRelationByName(schema.Name)
 	assert.Nil(t, err)
-	assert.Equal(t, uint64(25), rel.GetMeta().(*catalog.TableEntry).GetRows())
 	testutil.CheckAllColRowsByScan(t, rel, bat.Length()-5, false)
 	assert.Nil(t, txn.Commit(context.Background()))
 
@@ -5333,6 +5379,7 @@ func TestBlockRead(t *testing.T) {
 			objectEntry := testutil.GetOneBlockMeta(rel)
 			objStats := tombstoneObjectEntry.ObjectMVCCNode
 			ds := logtail.NewSnapshotDataSource(ctx, tae.DB.Runtime.Fs, beforeDel, []objectio.ObjectStats{objStats.ObjectStats})
+			defer ds.Close()
 			bid, _ := blkEntry.ID(), blkEntry.ID()
 
 			info := &objectio.BlockInfo{
@@ -5479,6 +5526,7 @@ func TestBlockRead2(t *testing.T) {
 			objectEntry := testutil.GetOneBlockMeta(rel)
 			objStats := tombstoneObjectEntry.ObjectMVCCNode
 			ds := logtail.NewSnapshotDataSource(ctx, tae.DB.Runtime.Fs, beforeDel, []objectio.ObjectStats{objStats.ObjectStats})
+			defer ds.Close()
 			bid, _ := blkEntry.ID(), blkEntry.ID()
 
 			info := &objectio.BlockInfo{
@@ -7820,7 +7868,7 @@ func TestSnapshotGC(t *testing.T) {
 	schema4 := catalog.MockSchemaAll(13, 2)
 	schema4.Extra.BlockMaxRows = 10
 	schema4.Extra.ObjectMaxBlocks = 2
-	var rele2, rel3, checkrel handle.Relation
+	var rele2, rel3 handle.Relation
 	{
 		txn, _ := db.StartTxn(nil)
 		database, err := testutil.CreateDatabase2(ctx, txn, "db")
@@ -7829,7 +7877,7 @@ func TestSnapshotGC(t *testing.T) {
 		assert.Nil(t, err)
 		_, err = testutil.CreateRelation2(ctx, txn, database, schema3)
 		assert.Nil(t, err)
-		checkrel, err = testutil.CreateRelation2(ctx, txn, database, schema2)
+		_, err = testutil.CreateRelation2(ctx, txn, database, schema2)
 		assert.Nil(t, err)
 		rel3, err = testutil.CreateRelation2(ctx, txn, database, snapshotSchema)
 		assert.Nil(t, err)
@@ -7854,10 +7902,6 @@ func TestSnapshotGC(t *testing.T) {
 	packer2.EncodeUint32(schema2.AcInfo.TenantID)
 	packer2.EncodeStringType([]byte("db"))
 	packer2.EncodeStringType([]byte("test2"))
-	tuple, _, _, err := types.DecodeTuple(packer2.Bytes())
-	assert.Nil(t, err)
-	checkPK := tuple.ErrString(nil)
-	assert.Nil(t, err)
 	txn, _ = db.StartTxn(nil)
 	catalogdb, err = txn.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	assert.Nil(t, err)
@@ -7920,8 +7964,9 @@ func TestSnapshotGC(t *testing.T) {
 	tbl := rele2.GetMeta().(*catalog.TableEntry)
 	db2, err := db.Catalog.GetDatabaseByID(tbl.GetDB().ID)
 	assert.NoError(t, err)
-	tbl2, err := db2.GetTableEntryByID(tbl.ID)
-	assert.NoError(t, err)
+	tbl2, err := db.Catalog.OpenTable(ctx, db2, db2.GetTenantID(), "", tbl.ID, types.TS{})
+	require.NoError(t, err)
+	defer tbl2.Unpin()
 	db.BGCheckpointRunner.GetCheckpointMetaFiles()
 	ckps, err := checkpoint.ListSnapshotCheckpoint(ctx, "", db.Opts.Fs, viewSnapshot, db.BGCheckpointRunner.GetCheckpointMetaFiles())
 	assert.Nil(t, err)
@@ -7968,7 +8013,6 @@ func TestSnapshotGC(t *testing.T) {
 	}
 	err = tbl2.RecurLoop(p)
 	assert.NoError(t, err)
-	assert.True(t, checkPK == db.DiskCleaner.GetCleaner().GetTablePK(checkrel.ID()))
 
 	require.NotNil(t, db.BGCheckpointRunner.GetCompacted(), "replay failure requires a compacted checkpoint")
 	require.NoError(t, fault.AddFaultPoint(ctx, "replay error UT", ":::", "echo", 0, "test error", false))

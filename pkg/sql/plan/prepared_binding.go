@@ -396,14 +396,11 @@ func bindPreparedDecimalIntegerArguments(ctx context.Context, name string, args 
 			if !present || value == nil {
 				return args, false, nil
 			}
-			witness, exact, err := makePlan2ExactDecimalStringExprWithType(ctx, preparedNumericValueSpelling(value))
-			if err != nil {
-				return nil, false, err
-			}
+			domain, _, exact := decimalTextDomain(preparedNumericValueSpelling(value))
 			if !exact {
 				return args, false, nil
 			}
-			target, fits := mergeExactDecimalComparisonType(column.Typ, witness.Typ)
+			target, fits := mergeExactDecimalComparisonType(column.Typ, domain)
 			if !fits || !sameDecimalComparisonType(target, column.Typ) {
 				return args, false, nil
 			}

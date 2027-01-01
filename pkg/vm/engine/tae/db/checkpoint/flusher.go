@@ -551,6 +551,10 @@ func (flusher *flushImpl) scheduleFlush(
 	lastCkp = mode.objectScanLowerBound(lastCkp)
 	pressure := flusher.collectTableMemUsage(entry, lastCkp)
 	flusher.checkFlushConditionAndFire(entry, mode, pressure, lastCkp)
+	// The list is reused. It must not keep tables that the catalog unloads, also
+	// not behind its next, shorter length.
+	clear(flusher.objMemSizeList)
+	flusher.objMemSizeList = flusher.objMemSizeList[:0]
 }
 
 func (flusher *flushImpl) makeStalledCheckpointFlushEntry() *logtail.DirtyTreeEntry {
@@ -628,11 +632,15 @@ func (flusher *flushImpl) collectTableMemUsage(entry *logtail.DirtyTreeEntry, la
 	var totalSize int
 	_, end := entry.GetTimeRange()
 	sizevisitor.TableFn = func(did, tid uint64) error {
+		var table *catalog.TableEntry
 		db, err := flusher.catalogCache.GetDatabaseByID(did)
-		if err != nil {
-			panic(err)
+		if err == nil {
+			table, err = db.GetTableEntryByID(tid)
 		}
-		table, err := db.GetTableEntryByID(tid)
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			// It was flushed after the tree was made, and then unloaded.
+			return moerr.GetOkStopCurrRecur()
+		}
 		if err != nil {
 			panic(err)
 		}
@@ -722,6 +730,22 @@ func (flusher *flushImpl) fireFlushTabletail(
 
 // partialReady is checked only when an older-to-newer scan stops at an object
 // that cannot be compacted. Forced flushes pass nil and retry any remainder.
+// flushIsSmall reports whether the objects together have less than 1 MB.
+func flushIsSmall(groups ...[]*catalog.ObjectEntry) bool {
+	size := 0
+	for _, objects := range groups {
+		for _, object := range objects {
+			if object == nil {
+				continue
+			}
+			if size += object.GetObjectData().EstimateMemSize(); size >= mpool.MB {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (flusher *flushImpl) fireFlushTabletailWithPolicy(
 	table *catalog.TableEntry,
 	end, lastCkp types.TS,
@@ -820,6 +844,11 @@ func (flusher *flushImpl) fireFlushTabletailWithPolicy(
 		readyData = append(readyData, nil) // tombstone-only first chunk
 	}
 
+	taskType := tasks.FlushTableTailTask
+	if flushIsSmall(readyData, readyTombstones) {
+		taskType = tasks.FlushSmallTableTailTask
+	}
+
 	metaChunks := slices.Chunk(readyData, 400)
 	firstChunk := true
 	for chunk := range metaChunks {
@@ -850,7 +879,7 @@ func (flusher *flushImpl) fireFlushTabletailWithPolicy(
 		}
 
 		_, err := flusher.rt.Scheduler.ScheduleMultiScopedTxnTask(
-			nil, tasks.FlushTableTailTask, scopes, factory)
+			nil, taskType, scopes, factory)
 		if err != nil {
 			if err != tasks.ErrScheduleScopeConflict {
 				logutil.Error("flusher.table.tail.sched.failure",

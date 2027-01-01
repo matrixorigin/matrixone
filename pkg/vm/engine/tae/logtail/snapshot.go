@@ -17,8 +17,11 @@ package logtail
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,6 +64,7 @@ const (
 	ColDatabaseName
 	ColTableName
 	ColObjId
+	ColKind
 )
 
 const (
@@ -194,13 +198,21 @@ type tableInfo struct {
 }
 
 var (
+	accountCatalogKey    = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, "mo_account"}.ErrString(nil)
+	sysUniqueIndexPrefix = strings.TrimSuffix(types.Tuple{
+		uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.UniqueIndexTableNamePrefix,
+	}.ErrString(nil), ")")
 	pitrCatalogKey           = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_PITR}.ErrString(nil)
 	branchOriginCatalogKey   = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_ORIGIN}.ErrString(nil)
 	branchMetadataCatalogKey = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_METADATA}.ErrString(nil)
 )
 
 func (table *tableInfo) needsAllTenantSnapshots() bool {
-	return table.pk == pitrCatalogKey || table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey
+	// Restoring a tenant resolves its historical identity in sys.mo_account.
+	// Its account_name index has a generated name and GC has no owner mapping.
+	// Conservatively retain sys.mo_catalog unique indexes at the same timestamps.
+	return table.pk == pitrCatalogKey || table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey ||
+		table.pk == accountCatalogKey || strings.HasPrefix(table.pk, sysUniqueIndexPrefix)
 }
 
 func (table *tableInfo) isDatabaseRestoreCatalog() bool {
@@ -525,24 +537,22 @@ type SnapshotMeta struct {
 	pitr specialTableInfo
 	iscp specialTableInfo
 
-	// tables records all the table information of mo, the key is account id,
-	// and the map is the mapping of table id and table information.
-	//
-	// tables is used to facilitate the use of an account id to obtain
-	// all table information under the account.
+	// tables has the dropped tables that a snapshot or PITR may need, and the
+	// tables that hold the snapshots, PITRs and ISCP jobs, by account and ID.
+	// All other tables are only in mo_tables. See TableSnapshots.
 	tables map[uint32]map[uint64]*tableInfo
 
-	// tableIDIndex records all the index information of mo, the key is
-	// account id, and the value is the tableInfo
+	// tableIDIndex has the same tables by ID.
 	tableIDIndex map[uint64]*tableInfo
-
-	// tablePKIndex records all the index information of mo, the key is
-	// the mo_table pk, and the value is the tableInfo
-	tablePKIndex map[string][]*tableInfo
 
 	// the key of snapshotTableIDs is the table id of a snapshot table
 	// each account has one dedicated snapshot table
 	snapshotTableIDs map[uint64]struct{}
+
+	// Pruning changes memory before the next scan replaces the on-disk
+	// snapshot metadata. Keep these catalog tables in the GC window until
+	// then. A restart recovers the original references from the metadata.
+	pendingSnapshotTables map[uint64]bool
 }
 
 func NewSnapshotMeta() *SnapshotMeta {
@@ -553,7 +563,6 @@ func NewSnapshotMeta() *SnapshotMeta {
 		tables:           make(map[uint32]map[uint64]*tableInfo),
 		tableIDIndex:     make(map[uint64]*tableInfo),
 		snapshotTableIDs: make(map[uint64]struct{}),
-		tablePKIndex:     make(map[string][]*tableInfo),
 	}
 	meta.pitr.init()
 	meta.iscp.init()
@@ -561,15 +570,15 @@ func NewSnapshotMeta() *SnapshotMeta {
 }
 
 type snapshotMetaState struct {
-	objects          map[uint64]map[objectio.Segmentid]*objectInfo
-	tombstones       map[uint64]map[objectio.Segmentid]*objectInfo
-	aobjDelTsMap     map[types.TS]struct{}
-	pitr             specialTableInfo
-	iscp             specialTableInfo
-	tables           map[uint32]map[uint64]*tableInfo
-	tableIDIndex     map[uint64]*tableInfo
-	tablePKIndex     map[string][]*tableInfo
-	snapshotTableIDs map[uint64]struct{}
+	objects               map[uint64]map[objectio.Segmentid]*objectInfo
+	tombstones            map[uint64]map[objectio.Segmentid]*objectInfo
+	aobjDelTsMap          map[types.TS]struct{}
+	pitr                  specialTableInfo
+	iscp                  specialTableInfo
+	tables                map[uint32]map[uint64]*tableInfo
+	tableIDIndex          map[uint64]*tableInfo
+	snapshotTableIDs      map[uint64]struct{}
+	pendingSnapshotTables map[uint64]bool
 }
 
 func cloneObjectInfoMaps(
@@ -588,15 +597,15 @@ func cloneObjectInfoMaps(
 
 func (sm *SnapshotMeta) cloneStateLocked() snapshotMetaState {
 	state := snapshotMetaState{
-		objects:          cloneObjectInfoMaps(sm.objects),
-		tombstones:       cloneObjectInfoMaps(sm.tombstones),
-		aobjDelTsMap:     make(map[types.TS]struct{}, len(sm.aobjDelTsMap)),
-		pitr:             *sm.pitr.clone(),
-		iscp:             *sm.iscp.clone(),
-		tables:           make(map[uint32]map[uint64]*tableInfo, len(sm.tables)),
-		tableIDIndex:     make(map[uint64]*tableInfo, len(sm.tableIDIndex)),
-		tablePKIndex:     make(map[string][]*tableInfo, len(sm.tablePKIndex)),
-		snapshotTableIDs: make(map[uint64]struct{}, len(sm.snapshotTableIDs)),
+		objects:               cloneObjectInfoMaps(sm.objects),
+		tombstones:            cloneObjectInfoMaps(sm.tombstones),
+		aobjDelTsMap:          make(map[types.TS]struct{}, len(sm.aobjDelTsMap)),
+		pitr:                  *sm.pitr.clone(),
+		iscp:                  *sm.iscp.clone(),
+		tables:                make(map[uint32]map[uint64]*tableInfo, len(sm.tables)),
+		tableIDIndex:          make(map[uint64]*tableInfo, len(sm.tableIDIndex)),
+		snapshotTableIDs:      make(map[uint64]struct{}, len(sm.snapshotTableIDs)),
+		pendingSnapshotTables: maps.Clone(sm.pendingSnapshotTables),
 	}
 	for ts := range sm.aobjDelTsMap {
 		state.aobjDelTsMap[ts] = struct{}{}
@@ -626,12 +635,6 @@ func (sm *SnapshotMeta) cloneStateLocked() snapshotMetaState {
 	for tid, info := range sm.tableIDIndex {
 		state.tableIDIndex[tid] = cloneTable(info)
 	}
-	for pk, infos := range sm.tablePKIndex {
-		state.tablePKIndex[pk] = make([]*tableInfo, len(infos))
-		for i, info := range infos {
-			state.tablePKIndex[pk][i] = cloneTable(info)
-		}
-	}
 	return state
 }
 
@@ -643,8 +646,8 @@ func (sm *SnapshotMeta) restoreStateLocked(state snapshotMetaState) {
 	sm.iscp = state.iscp
 	sm.tables = state.tables
 	sm.tableIDIndex = state.tableIDIndex
-	sm.tablePKIndex = state.tablePKIndex
 	sm.snapshotTableIDs = state.snapshotTableIDs
+	sm.pendingSnapshotTables = state.pendingSnapshotTables
 }
 
 // Clone returns a consistent snapshot of all state mutated by Update. Callers
@@ -694,6 +697,21 @@ type tombstone struct {
 	rowid types.Rowid
 	pk    types.Tuple
 	ts    types.TS
+}
+
+// hasRow tells if a row of an appendable object belongs to the checkpoint from
+// start to end.
+//
+// A checkpoint has the object only if it was created or dropped in the interval of
+// the checkpoint. So an object that is open for a whole later interval is not in the
+// checkpoint of that interval, and its rows would be lost. They all belong to the
+// checkpoint in which the object was created, also the ones after its end. The file
+// is complete: the checkpoint waits until the object is flushed.
+func (o *objectInfo) hasRow(commitTS, start, end types.TS) bool {
+	if o.createAt.GE(&start) && o.createAt.LE(&end) {
+		return true
+	}
+	return commitTS.GE(&start) && commitTS.LE(&end)
 }
 
 func (sm *SnapshotMeta) updateTableInfo(
@@ -756,13 +774,75 @@ func (sm *SnapshotMeta) updateTableInfo(
 	})
 
 	for _, obj := range orderedInfos {
+		if !obj.deleteAt.IsEmpty() {
+			sm.aobjDelTsMap[obj.deleteAt] = struct{}{}
+		}
+	}
+
+	deleteRows := make([]tombstone, 0)
+	for _, obj := range tTombstones {
+		if obj.stats.BlkCnt() != 1 {
+			logutil.Warn("GC-PANIC-UPDATE-TABLE-P4",
+				zap.String("object", obj.stats.ObjectName().String()),
+				zap.Uint32("blk-cnt", obj.stats.BlkCnt()))
+		}
+		objectBat, _, err := ioutil.LoadOneBlock(
+			ctx,
+			fs,
+			obj.stats.ObjectLocation(),
+			objectio.SchemaData,
+		)
+		if err != nil {
+			return err
+		}
+
+		layout, err := loadSpecialColumnLayout(ctx, fs, obj.stats.ObjectLocation())
+		if err != nil {
+			return err
+		}
+		commitPos, ok := layout.Resolve(objectio.SEQNUM_COMMITTS)
+		if !ok {
+			return moerr.NewInternalError(ctx, "snapshot tombstone object has no commit timestamp")
+		}
+		commitTSs := vector.MustFixedColWithTypeCheck[types.TS](objectBat.Vecs[commitPos])
+		var aborts []bool
+		if abortPos, ok := layout.Resolve(objectio.SEQNUM_ABORT); ok {
+			abortVec := objectBat.Vecs[abortPos]
+			if !abortVec.IsConstNull() {
+				aborts = vector.MustFixedColWithTypeCheck[bool](abortVec)
+			}
+		}
+		rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](objectBat.Vecs[0])
+		for i := 0; i < len(commitTSs); i++ {
+			if aborts != nil && aborts[i] {
+				continue
+			}
+			pk, _, _, _ := types.DecodeTuple(objectBat.Vecs[1].GetRawBytesAt(i))
+			commitTs := commitTSs[i]
+			if !obj.hasRow(commitTs, startts, endts) {
+				continue
+			}
+			if _, ok := sm.aobjDelTsMap[commitTs]; ok {
+				logutil.Infof("yyyy skip table %v @ %v", pk.ErrString(nil), commitTs.ToString())
+				continue
+			}
+			deleteRows = append(deleteRows, tombstone{
+				rowid: rowIDs[i],
+				pk:    pk,
+				ts:    commitTs,
+			})
+		}
+	}
+	dropped, err := loadDroppedTables(ctx, fs, deleteRows, endts, startts.IsEmpty())
+	if err != nil {
+		return err
+	}
+
+	for _, obj := range orderedInfos {
 		if obj.stats.BlkCnt() != 1 {
 			logutil.Warn("GC-PANIC-UPDATE-TABLE-P1",
 				zap.String("object", obj.stats.ObjectName().String()),
 				zap.Uint32("blkCnt", obj.stats.BlkCnt()))
-		}
-		if !obj.deleteAt.IsEmpty() {
-			sm.aobjDelTsMap[obj.deleteAt] = struct{}{}
 		}
 		location := obj.stats.ObjectLocation()
 		objectMeta, err := objectio.FastLoadObjectMeta(ctx, &location, false, fs)
@@ -807,7 +887,7 @@ func (sm *SnapshotMeta) updateTableInfo(
 				continue
 			}
 			createAt := creates[i]
-			if createAt.LT(&startts) || createAt.GT(&endts) {
+			if !obj.hasRow(createAt, startts, endts) {
 				continue
 			}
 			name := string(nameVarlena[i].GetByteSlice(nameArea))
@@ -815,13 +895,14 @@ func (sm *SnapshotMeta) updateTableInfo(
 			tid := tids[i]
 			account := accounts[i]
 			db := dbs[i]
-			var tuple types.Tuple
-			tuple, _, _, err = types.DecodeTuple(
-				objectBat.Vecs[catalog2.MO_TABLES_CPKEY_IDX].GetRawBytesAt(i))
-			if err != nil {
-				return err
+			// A row that is not older than the last delete of the same table is
+			// from an ALTER.
+			if table := dropped[tid]; table != nil && createAt.GE(&table.deleteAt) {
+				delete(dropped, tid)
 			}
-			pk := tuple.ErrString(nil)
+			if table := sm.tableIDIndex[tid]; table != nil && !table.deleteAt.IsEmpty() && createAt.GE(&table.deleteAt) {
+				sm.removeTableLocked(table)
+			}
 			if dbName == catalog2.MO_CATALOG && name == catalog2.MO_SNAPSHOTS {
 				sm.snapshotTableIDs[tid] = struct{}{}
 				logutil.Info(
@@ -853,159 +934,64 @@ func (sm *SnapshotMeta) updateTableInfo(
 				}
 				sm.iscp.tid = tid
 			}
-			if sm.tables[account] == nil {
-				sm.tables[account] = make(map[uint64]*tableInfo)
+			if !sm.isSpecialLocked(tid) {
+				continue
 			}
-			tInfo := sm.tables[account][tid]
-			if tInfo != nil {
-				if tInfo.createAt.GT(&createAt) {
-					logutil.Warn("GC-PANIC-UPDATE-TABLE-P3",
-						zap.Uint64("tid", tid),
-						zap.String("name", tuple.ErrString(nil)),
-						zap.String("old-create-at", tInfo.createAt.ToString()),
-						zap.String("new-create-at", createAt.ToString()))
-					tInfo.createAt = createAt
-				}
-				if tInfo.pk == pk {
-					sm.tablePKIndex[pk] = append(sm.tablePKIndex[pk], tInfo)
-					continue
-				}
-				createAt = tInfo.createAt
+			if table := sm.tableIDIndex[tid]; table != nil && table.createAt.LT(&createAt) {
+				createAt = table.createAt
+			}
+			pk, _, _, err := types.DecodeTuple(objectBat.Vecs[catalog2.MO_TABLES_CPKEY_IDX].GetRawBytesAt(i))
+			if err != nil {
+				return err
 			}
 			parent, err := pitrParent(objectBat.Vecs[catalog2.MO_TABLES_EXTRA_INFO_IDX], i)
 			if err != nil {
 				return err
 			}
-			tInfo = &tableInfo{
+			sm.addTableLocked(&tableInfo{
 				owner:     pitrOwnership{parent, pitrLogicalID(objectBat.Vecs[catalog2.MO_TABLES_LOGICAL_ID_IDX], i)},
 				accountID: account,
 				dbID:      db,
 				tid:       tid,
 				createAt:  createAt,
-				pk:        pk,
-			}
-			sm.tables[account][tid] = tInfo
-			sm.tableIDIndex[tid] = tInfo
-			if sm.tablePKIndex[pk] == nil {
-				sm.tablePKIndex[pk] = make([]*tableInfo, 0)
-			}
-			sm.tablePKIndex[pk] = append(sm.tablePKIndex[pk], tInfo)
-		}
-	}
-
-	deleteRows := make([]tombstone, 0)
-	for _, obj := range tTombstones {
-		if obj.stats.BlkCnt() != 1 {
-			logutil.Warn("GC-PANIC-UPDATE-TABLE-P4",
-				zap.String("object", obj.stats.ObjectName().String()),
-				zap.Uint32("blk-cnt", obj.stats.BlkCnt()))
-		}
-		objectBat, _, err := ioutil.LoadOneBlock(
-			ctx,
-			fs,
-			obj.stats.ObjectLocation(),
-			objectio.SchemaData,
-		)
-		if err != nil {
-			return err
-		}
-
-		layout, err := loadSpecialColumnLayout(ctx, fs, obj.stats.ObjectLocation())
-		if err != nil {
-			return err
-		}
-		commitPos, ok := layout.Resolve(objectio.SEQNUM_COMMITTS)
-		if !ok {
-			return moerr.NewInternalError(ctx, "snapshot tombstone object has no commit timestamp")
-		}
-		commitTSs := vector.MustFixedColWithTypeCheck[types.TS](objectBat.Vecs[commitPos])
-		var aborts []bool
-		if abortPos, ok := layout.Resolve(objectio.SEQNUM_ABORT); ok {
-			abortVec := objectBat.Vecs[abortPos]
-			if !abortVec.IsConstNull() {
-				aborts = vector.MustFixedColWithTypeCheck[bool](abortVec)
-			}
-		}
-		rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](objectBat.Vecs[0])
-		for i := 0; i < len(commitTSs); i++ {
-			if aborts != nil && aborts[i] {
-				continue
-			}
-			pk, _, _, _ := types.DecodeTuple(objectBat.Vecs[1].GetRawBytesAt(i))
-			commitTs := commitTSs[i]
-			if commitTs.LT(&startts) || commitTs.GT(&endts) {
-				continue
-			}
-			if _, ok := sm.aobjDelTsMap[commitTs]; ok {
-				logutil.Infof("yyyy skip table %v @ %v", pk.ErrString(nil), commitTs.ToString())
-				continue
-			}
-			deleteRows = append(deleteRows, tombstone{
-				rowid: rowIDs[i],
-				pk:    pk,
-				ts:    commitTs,
+				pk:        pk.ErrString(nil),
 			})
 		}
 	}
-	slices.SortFunc(deleteRows, func(a, b tombstone) int {
-		return a.ts.Compare(&b.ts)
-	})
 
-	for _, delRow := range deleteRows {
-		pk := delRow.pk.ErrString(nil)
-		if sm.tablePKIndex[pk] == nil {
-			continue
+	for _, table := range dropped {
+		if old := sm.tableIDIndex[table.tid]; old != nil && old.createAt.LT(&table.createAt) {
+			table.createAt = old.createAt
 		}
-		if len(sm.tablePKIndex[pk]) == 0 {
-			logutil.Warn("GC-PANIC-UPDATE-TABLE-P5",
-				zap.String("pk", delRow.pk.ErrString(nil)),
-				zap.String("rowid", delRow.rowid.String()),
-				zap.String("commit", delRow.ts.ToString()),
-				zap.String("start", startts.ToString()),
-				zap.String("end", endts.ToString()))
-			continue
-		}
-		table := sm.tablePKIndex[pk][0]
-		if !table.deleteAt.IsEmpty() && table.deleteAt.GT(&delRow.ts) {
-			logutil.Warn("GC-PANIC-UPDATE-TABLE-P6",
-				zap.Uint64("tid", table.tid),
-				zap.String("old-delete-at", table.deleteAt.ToString()),
-				zap.String("new-delete-at", delRow.ts.ToString()))
-		}
-		table.deleteAt = delRow.ts
-		sm.tablePKIndex[pk] = sm.tablePKIndex[pk][1:]
-		if len(sm.tablePKIndex[pk]) != 0 {
-			continue
-		}
-
-		if sm.tableIDIndex[table.tid] == nil {
-			//In the upgraded cluster, because the inc checkpoint is consumed halfway,
-			// there may be no record of the create table entry, only the delete entry
-			continue
-		}
-		if len(sm.tablePKIndex[pk]) == 0 {
-			if sm.tableIDIndex[table.tid] != nil && table.pk != sm.tableIDIndex[table.tid].pk {
-				continue
-			}
-		}
-		sm.tableIDIndex[table.tid] = table
-		sm.tables[table.accountID][table.tid] = table
-	}
-
-	for pkIndex, tInfos := range sm.tablePKIndex {
-		if len(tInfos) > 1 {
-			logutil.Warn(
-				"GC-PANIC-UPDATE-TABLE-P7",
-				zap.String("table", pkIndex),
-				zap.Int("len", len(tInfos)),
-			)
-		}
-		if len(tInfos) == 0 {
-			continue
-		}
-		tInfos[0].deleteAt = types.TS{}
+		sm.addTableLocked(table)
 	}
 	return nil
+}
+
+// addTableLocked replaces a table that has the same ID.
+func (sm *SnapshotMeta) addTableLocked(table *tableInfo) {
+	if old := sm.tableIDIndex[table.tid]; old != nil {
+		sm.removeTableLocked(old)
+	}
+	if sm.tables[table.accountID] == nil {
+		sm.tables[table.accountID] = make(map[uint64]*tableInfo)
+	}
+	sm.tables[table.accountID][table.tid] = table
+	sm.tableIDIndex[table.tid] = table
+}
+
+func (sm *SnapshotMeta) removeTableLocked(table *tableInfo) {
+	delete(sm.tableIDIndex, table.tid)
+	delete(sm.tables[table.accountID], table.tid)
+	if len(sm.tables[table.accountID]) == 0 {
+		delete(sm.tables, table.accountID)
+	}
+}
+
+// isSpecialLocked tells if the table holds snapshots, PITRs or ISCP jobs.
+func (sm *SnapshotMeta) isSpecialLocked(tid uint64) bool {
+	_, ok := sm.snapshotTableIDs[tid]
+	return ok || tid == sm.pitr.tid || tid == sm.iscp.tid
 }
 
 func collectObjects(
@@ -1061,7 +1047,7 @@ func (sm *SnapshotMeta) Update(
 	start := time.Now()
 	defer func() {
 		logger := logutil.Info
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrNotFlushed) {
 			logger = logutil.Error
 		}
 		logger(
@@ -1211,6 +1197,112 @@ func NewSnapshotDataSource(
 	}
 }
 
+// DROP ACCOUNT retires the tenant's snapshot, user and role catalogs in
+// one transaction. Require that exact generation in the checkpoint. A
+// missing table, a catalog replacement or a name reused by another account
+// is not evidence that a snapshot can be retired.
+type droppedSnapshotCatalog struct {
+	owner          uint32
+	since, dropped types.TS
+}
+
+func (sm *SnapshotMeta) droppedSnapshotCatalogLocked(tid uint64, table *tableInfo) (droppedSnapshotCatalog, bool) {
+	var source droppedSnapshotCatalog
+	key := func(name string) string {
+		return (types.Tuple{table.accountID, catalog2.MO_CATALOG, name}).ErrString(nil)
+	}
+	if _, ok := sm.snapshotTableIDs[tid]; !ok || table.accountID == catalog2.System_Account ||
+		table.deleteAt.IsEmpty() || table.deleteAt == types.MaxTs() || table.tid != tid ||
+		sm.tables[table.accountID][tid] != table || table.pk != key(catalog2.MO_SNAPSHOTS) {
+		return source, false
+	}
+	seen := map[string]bool{table.pk: false, key(catalog2.MO_USER): false, key("mo_role"): false}
+	for id, t := range sm.tables[table.accountID] {
+		duplicate, relevant := seen[t.pk]
+		if !relevant {
+			continue
+		}
+		if duplicate || t.accountID != table.accountID || t.dbID != catalog2.MO_CATALOG_ID ||
+			t.tid != id || sm.tableIDIndex[id] != t || t.createAt.IsEmpty() || t.deleteAt != table.deleteAt {
+			return source, false
+		}
+		seen[t.pk] = true
+		if t.createAt.GT(&source.since) {
+			source.since = t.createAt
+		}
+	}
+	for _, found := range seen {
+		if !found {
+			return source, false
+		}
+	}
+	source.owner, source.dropped = table.accountID, table.deleteAt
+	return source, true
+}
+
+// Classify the entire source, never subtract a timestamp from the merged
+// account list. Mixed catalogs must remain readable by subsequent GC passes.
+func (src droppedSnapshotCatalog) selfOwnedOnly(
+	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool,
+	objects map[objectio.Segmentid]*objectInfo,
+) (bool, error) {
+	cols := []uint16{ColTS, ColLevel, ColObjId, ColSName, ColKind}
+	for _, object := range objects {
+		loc := object.stats.ObjectLocation()
+		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+		if err != nil {
+			return false, err
+		}
+		data := meta.MustDataMeta()
+		blocks := data.BlockCount()
+		if blocks == 0 || blocks != object.stats.BlkCnt() {
+			return false, nil
+		}
+		name := loc.Name().String()
+		for i := uint32(0); i < blocks; i++ {
+			// Legacy blocks may have a hidden commit timestamp instead of kind.
+			b := data.GetBlockMeta(i)
+			if b.GetMaxSeqnum() < ColKind || b.GetMetaColumnCount() <= ColKind ||
+				types.T(b.ColumnMeta(ColKind).DataType()) != types.T_varchar ||
+				types.T(b.ColumnMeta(ColSName).DataType()) != types.T_varchar {
+				return false, nil
+			}
+			// Check every physical row. Aborted rows can only veto retirement.
+			bat, err := objectio.ReadOneBlockAllColumns(ctx, &data, name, i, cols, fileservice.SkipAllCache, fs)
+			if err != nil {
+				return false, err
+			}
+			ok := bat.RowCount() > 0 && bat.RowCount() == int(b.GetRows()) && src.onlyUserAccountSnapshots(bat)
+			bat.Clean(mp)
+			if !ok {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+func (src droppedSnapshotCatalog) onlyUserAccountSnapshots(bat *batch.Batch) bool {
+	for i := 0; i < bat.RowCount(); i++ {
+		for _, v := range bat.Vecs {
+			if v.IsNull(uint64(i)) {
+				return false
+			}
+		}
+		ts := types.BuildTS(vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[0], i), 0)
+		name := bat.Vecs[3].UnsafeGetStringAt(i)
+		// CCPR snapshots also have kind=user.
+		if ts.LT(&src.since) || !ts.LT(&src.dropped) ||
+			vector.GetFixedAtWithTypeCheck[types.Enum](bat.Vecs[1], i) != SnapshotTypeAccount ||
+			vector.GetFixedAtWithTypeCheck[uint64](bat.Vecs[2], i) != uint64(src.owner) ||
+			bat.Vecs[4].UnsafeGetStringAt(i) != "user" || name == "" ||
+			strings.HasPrefix(strings.ToLower(name), "ccpr_") {
+			return false
+		}
+	}
+	return true
+}
+
 func (sm *SnapshotMeta) GetSnapshot(
 	ctx context.Context,
 	sid string,
@@ -1237,53 +1329,60 @@ func (sm *SnapshotMeta) GetSnapshot(
 	objects := copyObjectsLocked(sm.objects)
 	tombstones := copyObjectsLocked(sm.tombstones)
 	snapshotOwners := make(map[uint64]uint32, len(objects))
+	dropped := make(map[uint64]droppedSnapshotCatalog)
 	for tid := range objects {
 		if table := sm.tableIDIndex[tid]; table != nil {
 			snapshotOwners[tid] = table.accountID
+			// Leave physical backups and catalogs with pending deletes
+			// entirely on the existing visibility path.
+			if !table.deleteAt.IsEmpty() && len(extraClusterTS) == 0 && len(tombstones[tid]) == 0 {
+				if source, ok := sm.droppedSnapshotCatalogLocked(tid, table); ok {
+					dropped[tid] = source
+				}
+			}
 		}
 	}
 	sm.RUnlock()
 	snapshotInfo := NewSnapshotInfo()
 	idxes := []uint16{ColTS, ColLevel, ColObjId}
-	colTypes := []types.Type{
-		snapshotSchemaTypes[ColTS],
-		snapshotSchemaTypes[ColLevel],
-		snapshotSchemaTypes[ColObjId],
-	}
 	for tid, objMap := range objects {
 		select {
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
 		default:
 		}
-		tombstonesStats := make([]objectio.ObjectStats, 0)
-		for tombstoneTid, tombstoneMap := range tombstones {
-			if tombstoneTid != tid {
+		if source, ok := dropped[tid]; ok && len(objMap) > 0 {
+			release, inspectErr := source.selfOwnedOnly(ctx, fs, mp, objMap)
+			if inspectErr != nil {
+				if err = context.Cause(ctx); err != nil {
+					return nil, err
+				}
+				// Without proof of ownership, keep this source on the normal
+				// visibility scan. A failure there still aborts the entire pass.
+				logutil.Warn("GC-Snapshot-Catalog-Inspection-Failed",
+					zap.Uint32("owner", source.owner), zap.Uint64("tid", tid),
+					zap.Error(inspectErr))
+			} else if release {
+				logutil.Info("GC-Retired-Snapshot-Catalog",
+					zap.Uint32("owner", source.owner), zap.Uint64("tid", tid),
+					zap.String("dropped", source.dropped.ToString()))
 				continue
 			}
-			for _, object := range tombstoneMap {
-				tombstonesStats = append(tombstonesStats, object.stats)
-			}
-			break
+		}
+		tombstonesStats := make([]objectio.ObjectStats, 0, len(tombstones[tid]))
+		for _, object := range tombstones[tid] {
+			tombstonesStats = append(tombstonesStats, object.stats)
 		}
 		ckpTS := types.BuildTS(time.Now().UTC().UnixNano(), 0)
 		ds := NewSnapshotDataSource(ctx, fs, ckpTS, tombstonesStats)
 		for _, object := range objMap {
 			for i := uint32(0); i < object.stats.BlkCnt(); i++ {
 				blk := object.stats.ConstructBlockInfo(uint16(i))
-				buildBatch := func() *batch.Batch {
-					result := batch.NewWithSize(len(colTypes))
-					for i, typ := range colTypes {
-						result.Vecs[i] = vector.NewVec(typ, mp)
-					}
-					return result
-				}
-
-				bat := buildBatch()
-				defer bat.Clean(mp)
+				var bat *batch.Batch
 				if bat, _, err = blockio.BlockDataReadBackup(
 					ctx, &blk, ds, idxes, types.TS{}, fs, mp,
 				); err != nil {
+					ds.Close()
 					return nil, err
 				}
 				tsList := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])
@@ -1358,8 +1457,10 @@ func (sm *SnapshotMeta) GetSnapshot(
 						continue
 					}
 				}
+				bat.Clean(mp)
 			}
 		}
+		ds.Close()
 	}
 
 	// Add extra cluster-level snapshot timestamps (e.g., for backup protection)
@@ -1457,21 +1558,34 @@ func pitrParent(extra *vector.Vector, row int) (uint64, error) {
 	return 0, nil
 }
 
-// ReplayPitrParents rebuilds the in-memory ownership edges omitted by the
+// ReplayTableOwners rebuilds the in-memory ownership edges omitted by the
 // GC table cache. Read mo_tables identities and extra_info, including versions
-// superseded within the retention window. A physical child never changes
+// superseded within the retention window. Only tables that SnapshotMeta has need
+// one. A physical child never changes
 // owners. Reuse the authoritative catalog instead of extending the GC format.
-func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, start types.TS, readers []*CKPReader) error {
-	history := specialTableInfo{objects: make(map[objectio.Segmentid]*objectInfo)}
+func (sm *SnapshotMeta) ReplayTableOwners(
+	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool,
+	start types.TS, snapshots *SnapshotInfo, readers []*CKPReader,
+) error {
+	sm.RLock()
+	known := make(map[uint64]struct{}, len(sm.tableIDIndex))
+	for id := range sm.tableIDIndex {
+		known[id] = struct{}{}
+	}
+	sm.RUnlock()
+	if len(known) == 0 {
+		return nil
+	}
+	history := make(map[objectio.ObjectId]*objectInfo)
 	for _, reader := range readers {
 		if err := reader.ReadMeta(ctx); err != nil {
 			return err
 		}
 		err := reader.ConsumeCheckpointWithTableID(ctx, func(_ context.Context, _ fileservice.FileService, obj objectio.ObjectEntry, tombstone bool) error {
-			if !tombstone {
-				id := obj.ObjectName().SegmentId()
-				if prev := history.objects[id]; prev == nil || !obj.DeleteTime.IsEmpty() {
-					history.objects[id] = &objectInfo{stats: obj.ObjectStats, deleteAt: obj.DeleteTime}
+			if !tombstone && obj.Extent().End() != 0 {
+				id := *obj.ObjectName().ObjectId()
+				if history[id] == nil || !obj.DeleteTime.IsEmpty() {
+					history[id] = &objectInfo{stats: obj.ObjectStats, createAt: obj.CreateTime, deleteAt: obj.DeleteTime}
 				}
 			}
 			return nil
@@ -1480,21 +1594,38 @@ func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.Fi
 			return err
 		}
 	}
-	history.trimPitrHistory(start)
+	trimOwnerHistory(history, start, snapshots)
 	parents := make(map[uint64]pitrOwnership)
 	ds := NewSnapshotDataSource(ctx, fs, types.BuildTS(time.Now().UnixNano(), 0), nil)
-	err := history.processObjects(ctx, fs, []uint16{catalog2.MO_TABLES_REL_ID_IDX, catalog2.MO_TABLES_EXTRA_INFO_IDX, catalog2.MO_TABLES_LOGICAL_ID_IDX}, ds, mp, func(b *batch.Batch, r int) error {
+	defer ds.Close()
+	cols := []uint16{catalog2.MO_TABLES_REL_ID_IDX, catalog2.MO_TABLES_EXTRA_INFO_IDX, catalog2.MO_TABLES_LOGICAL_ID_IDX}
+	err := processHistoryObjects(ctx, history, fs, cols, ds, mp, func(b *batch.Batch, r int) error {
+		id, logical := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0])[r], pitrLogicalID(b.Vecs[2], r)
+		if _, ok := known[id]; !ok {
+			return nil
+		}
 		parent, err := pitrParent(b.Vecs[1], r)
 		if err != nil {
 			return err
 		}
-		id, logical := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0])[r], pitrLogicalID(b.Vecs[2], r)
-		if parent != 0 || logical != id {
-			parents[id] = pitrOwnership{parent, logical}
+		// Earlier catalog versions can lack one of the two links.
+		// Reading such a row last must not erase a known owner.
+		if parent != 0 || (logical != 0 && logical != id) {
+			prev := parents[id]
+			if parent != 0 {
+				prev.parentID = parent
+			}
+			if logical != 0 && logical != id {
+				prev.logicalID = logical
+			}
+			parents[id] = prev
 		}
 		return nil
 	})
 	if err != nil {
+		return err
+	}
+	if err := context.Cause(ctx); err != nil {
 		return err
 	}
 	sm.Lock()
@@ -1505,6 +1636,22 @@ func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.Fi
 		}
 	}
 	return nil
+}
+
+// The GC table cache stores physical IDs only. In addition to the PITR
+// window, replay just the catalog versions visible at table snapshots.
+// Files between two snapshots may already have been collected.
+func trimOwnerHistory(history map[objectio.ObjectId]*objectInfo, start types.TS, snapshots *SnapshotInfo) {
+	var points []types.TS
+	for _, times := range snapshots.tables {
+		points = append(points, times...)
+	}
+	points = sortAndDedupTS(points)
+	for id, obj := range history {
+		if !obj.deleteAt.IsEmpty() && !ObjectIsSnapshotRefers(&obj.stats, &start, &obj.createAt, &obj.deleteAt, points) {
+			delete(history, id)
+		}
+	}
 }
 
 type pitrBinding struct {
@@ -1564,6 +1711,7 @@ func (sm *SnapshotMeta) GetPITR(
 	}
 	bindings := make(map[types.Uuid]pitrBinding)
 	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, pitrClone.getTombstonesStats())
+	defer ds.Close()
 	pitrInfo := &PitrInfo{
 		cluster:  make([]types.TS, 1),
 		account:  make(map[uint32][]types.TS),
@@ -1701,6 +1849,7 @@ func (sm *SnapshotMeta) GetISCP(
 
 	checkpointTS := types.BuildTS(time.Now().UTC().UnixNano(), 0)
 	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, iscpClone.getTombstonesStats())
+	defer ds.Close()
 	tables := make(map[uint64]types.TS)
 
 	processor := func(bat *batch.Batch, r int) error {
@@ -1751,8 +1900,18 @@ func attrVector(bat *batch.BatchWithDeletes, attrs []string, attr string) *vecto
 	return bat.Vecs[slices.Index(attrs, attr)]
 }
 
+// SnapshotScanCommitted releases the previous metadata's references only
+// after the replacement snapshot, account file and GC window are published.
+func (sm *SnapshotMeta) SnapshotScanCommitted() {
+	sm.Lock()
+	defer sm.Unlock()
+	sm.pendingSnapshotTables = nil
+}
+
 func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint32, error) {
-	if len(sm.objects) == 0 && len(sm.pitr.objects) == 0 && len(sm.iscp.objects) == 0 {
+	// Replay selects the newest snapshot file independently of the window.
+	// Persist an empty block when removing the very last reference.
+	if len(sm.objects) == 0 && len(sm.pitr.objects) == 0 && len(sm.iscp.objects) == 0 && len(sm.pendingSnapshotTables) == 0 {
 		return 0, nil
 	}
 	bat := batch.NewBatchWithDeletes(0)
@@ -1823,9 +1982,6 @@ func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint3
 }
 
 func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (uint32, error) {
-	if len(sm.tables) == 0 {
-		return 0, nil
-	}
 	bat := batch.NewBatchWithDeletes(0)
 	snapTableBat := batch.NewBatchWithDeletes(0)
 	pitrTableBat := batch.NewBatchWithDeletes(0)
@@ -1959,30 +2115,14 @@ func (sm *SnapshotMeta) RebuildTableInfo(ins *batch.BatchWithDeletes) {
 		createTS := insCreateTSs[i]
 		deleteTS := insDeleteTSs[i]
 		pk := string(attrVector(ins, tableInfoSchemaAttr, MoTablesPK).GetRawBytesAt(i))
-		if sm.tables[accid] == nil {
-			sm.tables[accid] = make(map[uint64]*tableInfo)
-		}
-		table := &tableInfo{
+		sm.addTableLocked(&tableInfo{
 			tid:       tid,
 			dbID:      dbid,
 			accountID: accid,
 			createAt:  createTS,
 			deleteAt:  deleteTS,
 			pk:        pk,
-		}
-		sm.tables[accid][tid] = table
-		sm.tableIDIndex[tid] = table
-		if !table.deleteAt.IsEmpty() {
-			continue
-		}
-		if len(sm.tablePKIndex[pk]) > 0 {
-			logutil.Warn(
-				"GC-PANIC-REBUILD-TABLE",
-				zap.String("pk", pk),
-				zap.Uint64("table", tid))
-		}
-		sm.tablePKIndex[pk] = make([]*tableInfo, 1)
-		sm.tablePKIndex[pk][0] = table
+		})
 	}
 }
 
@@ -2237,18 +2377,19 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 			panic("unknown table info type")
 		}
 	}
-	return nil
-}
-
-func (sm *SnapshotMeta) InitTableInfo(
-	ctx context.Context,
-	fs fileservice.FileService,
-	data *CKPReader,
-	startts, endts types.TS,
-) {
+	// Older versions wrote all tables.
 	sm.Lock()
 	defer sm.Unlock()
-	sm.updateTableInfo(ctx, fs, data, startts, endts)
+	var live []*tableInfo
+	for _, table := range sm.tableIDIndex {
+		if table.deleteAt.IsEmpty() && !sm.isSpecialLocked(table.tid) {
+			live = append(live, table)
+		}
+	}
+	for _, table := range live {
+		sm.removeTableLocked(table)
+	}
+	return nil
 }
 
 func (sm *SnapshotMeta) TableInfoString() string {
@@ -2265,266 +2406,16 @@ func (sm *SnapshotMeta) TableInfoString() string {
 	return buf.String()
 }
 
-func (sm *SnapshotMeta) GetSnapshotListLocked(snapshots *SnapshotInfo, tid uint64) []types.TS {
-	if sm.tableIDIndex[tid] == nil {
-		return nil
-	}
-	accID := sm.tableIDIndex[tid].accountID
-	return snapshots.account[accID]
-}
-
-// TableSnapshots tells which snapshots and which PITR bound protect a table.
-type TableSnapshots struct {
-	sm        *SnapshotMeta
-	snapshots *SnapshotInfo
-	pitr      *PitrInfo
-	// all snapshots, and the lowest bound of all PITRs, protect system tables.
-	all     []types.TS
-	minPitr types.TS
-	// byDatabase has the snapshots of single tables. They protect all tables in
-	// the same database.
-	byDatabase map[uint64][]types.TS
-	found      map[uint64]tableProtection // tables that were looked up
-}
-
-type tableProtection struct {
-	snapshots []types.TS
-	pitr      *types.TS
-}
-
-// TableSnapshots returns a lookup. It is not safe for concurrent use.
-func (sm *SnapshotMeta) TableSnapshots(snapshots *SnapshotInfo, pitr *PitrInfo) *TableSnapshots {
-	t := &TableSnapshots{
-		sm: sm, snapshots: snapshots, pitr: pitr,
-		all: sortAndDedupTS(snapshots.ToTsList()), minPitr: pitr.MinTS(),
-		byDatabase: make(map[uint64][]types.TS), found: make(map[uint64]tableProtection),
-	}
-	sm.RLock()
-	defer sm.RUnlock()
-	for tableID, tsList := range snapshots.tables {
-		if info := sm.tableIDIndex[tableID]; info != nil && len(tsList) > 0 {
-			t.byDatabase[info.dbID] = append(t.byDatabase[info.dbID], tsList...)
-		}
-	}
-	for dbID, tsList := range t.byDatabase {
-		t.byDatabase[dbID] = sortAndDedupTS(tsList)
-	}
-	return t
-}
-
-// Get returns nothing for a table that is not known.
-func (t *TableSnapshots) Get(tid uint64) ([]types.TS, *types.TS) {
-	p, ok := t.found[tid]
-	if !ok {
-		p.snapshots, p.pitr = t.get(tid)
-		t.found[tid] = p
-	}
-	return p.snapshots, p.pitr
-}
-
-func (t *TableSnapshots) get(tid uint64) ([]types.TS, *types.TS) {
-	switch tid {
-	case catalog2.MO_DATABASE_ID, catalog2.MO_TABLES_ID, catalog2.MO_COLUMNS_ID:
-		return t.all, &t.minPitr
-	}
-	t.sm.RLock()
-	defer t.sm.RUnlock()
-	info := t.sm.tableIDIndex[tid]
-	if info == nil {
-		return nil, nil
-	}
-	// Restores and historical branch creation read these system-owned
-	// catalogs at tenant snapshot timestamps, just like mo_tables.
-	if info.needsAllTenantSnapshots() {
-		return t.all, &t.minPitr
-	}
-	if catalog2.IsSystemTable(tid) {
-		return nil, nil
-	}
-
-	accountID := info.accountID
-	applicable := slices.Concat(
-		t.byDatabase[info.dbID],
-		t.snapshots.database[info.dbID],
-		t.snapshots.account[accountID],
-		t.snapshots.cluster,
-	)
-	if len(t.snapshots.databaseCatalog[accountID])+len(t.snapshots.unscopedDatabaseCatalog) > 0 && info.isDatabaseRestoreCatalog() {
-		applicable = append(applicable, t.snapshots.databaseCatalog[accountID]...)
-		applicable = append(applicable, t.snapshots.unscopedDatabaseCatalog...)
-	}
-	if len(applicable) > 0 {
-		applicable = sortAndDedupTS(applicable)
-	}
-
-	// Every active PITR can require historical mo_catalog metadata during
-	// restore. Protect all catalog tables with the global PITR lower bound,
-	// even when a legacy sys_mo_catalog_pitr row is narrower than another
-	// active PITR. Non-catalog tables keep their scoped PITR lookup.
-	if info.dbID == catalog2.MO_CATALOG_ID {
-		return applicable, &t.minPitr
-	}
-	return applicable, t.sm.GetPitrByTable(t.pitr, info.dbID, tid)
-}
-
-func (sm *SnapshotMeta) GetPitrByTable(
-	pitr *PitrInfo, dbID, tableID uint64,
-) *types.TS {
-	var accountID uint32
-	if tableInfo := sm.tableIDIndex[tableID]; tableInfo != nil {
-		accountID = tableInfo.accountID
-	}
-	ts := pitr.GetTS(accountID, dbID, tableID)
-	// Legacy table policies used the stable logical ID. A physical index
-	// can also inherit its partition's or the partitioned table's policy.
-	table := sm.tableIDIndex[tableID]
-	for depth := 0; depth <= 2 && table != nil && table.dbID == dbID && table.accountID == accountID; depth++ {
-		for _, id := range []uint64{table.tid, table.owner.logicalID} {
-			if bounds := pitr.tables[id]; id != 0 && len(bounds) > 0 && (ts.IsEmpty() || bounds[0].LT(&ts)) {
-				ts = bounds[0]
-			}
-		}
-		if table.owner.parentID == 0 {
-			break
-		}
-		table = sm.tableIDIndex[table.owner.parentID]
-	}
-	return &ts
-}
-
-func (sm *SnapshotMeta) MergeTableInfo(
-	snapshots *SnapshotInfo,
-	pitr *PitrInfo,
-) error {
-	catalogPITR := pitr.MinTS()
-	sm.Lock()
-	defer sm.Unlock()
-	sm.pitr.trimPitrHistory(pitr.pitrHistoryStart)
-	if len(sm.tables) == 0 {
-		return nil
-	}
-
-	// First, collect all table snapshots that should be applied to all tables in the same database
-	dbTableSnapshots := make(map[uint64][]types.TS) // dbID -> []types.TS
-	for tableID, tableTSList := range snapshots.tables {
-		if len(tableTSList) > 0 {
-			if info := sm.tableIDIndex[tableID]; info != nil {
-				dbID := info.dbID
-				if dbTableSnapshots[dbID] == nil {
-					dbTableSnapshots[dbID] = make([]types.TS, 0)
-				}
-				dbTableSnapshots[dbID] = append(dbTableSnapshots[dbID], tableTSList...)
-			}
-		}
-	}
-
-	// Sort and deduplicate database-level table snapshots
-	for dbID, tsList := range dbTableSnapshots {
-		dbTableSnapshots[dbID] = sortAndDedupTS(tsList)
-	}
-
-	var tenantSnapshots []types.TS
-	tenantSnapshotsLoaded := false
-	for accID, tables := range sm.tables {
-		for _, table := range tables {
-			if table.deleteAt.IsEmpty() {
-				continue
-			}
-			// Get a list of snapshots available for the table
-			// (including snapshots from other tables in the same database)
-			var applicableSnapshots []types.TS
-
-			// 1. Add table-specific snapshots
-			//if tableSnapshots := snapshots.tables[table.tid]; len(tableSnapshots) > 0 {
-			//	applicableSnapshots = append(applicableSnapshots, tableSnapshots...)
-			//}
-
-			// 2. Add snapshots from other tables in the same database (if any table in this DB has snapshots)
-			if dbTableTSList := dbTableSnapshots[table.dbID]; len(dbTableTSList) > 0 {
-				applicableSnapshots = append(applicableSnapshots, dbTableTSList...)
-			}
-
-			// 3. Add database-specific snapshots
-			if dbSnapshots := snapshots.database[table.dbID]; len(dbSnapshots) > 0 {
-				applicableSnapshots = append(applicableSnapshots, dbSnapshots...)
-			}
-
-			// 4. Add account-specific snapshots
-			if accountSnapshots := snapshots.account[accID]; len(accountSnapshots) > 0 {
-				applicableSnapshots = append(applicableSnapshots, accountSnapshots...)
-			}
-
-			// 5. Add cluster snapshots
-			if clusterSnapshots := snapshots.cluster; len(clusterSnapshots) > 0 {
-				applicableSnapshots = append(applicableSnapshots, clusterSnapshots...)
-			}
-			hasDatabaseHistory := !catalogPITR.IsEmpty() ||
-				len(snapshots.databaseCatalog[accID])+len(snapshots.unscopedDatabaseCatalog) > 0
-			routineCatalog := hasDatabaseHistory && table.isDatabaseRestoreCatalog()
-			if routineCatalog {
-				applicableSnapshots = append(applicableSnapshots, snapshots.databaseCatalog[accID]...)
-				applicableSnapshots = append(applicableSnapshots, snapshots.unscopedDatabaseCatalog...)
-			}
-			// Sort and deduplicate the combined snapshots
-			if len(applicableSnapshots) > 0 {
-				applicableSnapshots = sortAndDedupTS(applicableSnapshots)
-			}
-
-			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
-			if table.needsAllTenantSnapshots() {
-				// A replaced catalog generation can still be read by a
-				// tenant snapshot. Retain its index until that reference ends.
-				if !tenantSnapshotsLoaded {
-					tenantSnapshots = sortAndDedupTS(snapshots.ToTsList())
-					tenantSnapshotsLoaded = true
-				}
-				applicableSnapshots, ts = tenantSnapshots, &catalogPITR
-			} else if routineCatalog {
-				// Match the object-retention bound when retaining an old
-				// generation of a catalog read by database PITR.
-				ts = &catalogPITR
-			}
-			if !isSnapshotRefers(table, applicableSnapshots, ts) {
-				delete(sm.tables[accID], table.tid)
-				delete(sm.tableIDIndex, table.tid)
-				if sm.objects[table.tid] != nil {
-					delete(sm.objects, table.tid)
-				}
-			}
-		}
-	}
-	hoursAgo := types.BuildTS(time.Now().UnixNano()-int64(3*time.Hour), 0)
-	for key := range sm.aobjDelTsMap {
-		if key.LT(&hoursAgo) {
-			delete(sm.aobjDelTsMap, key)
-		}
-	}
-	return nil
-}
-
+// GetTableDropAt returns when a table was dropped, and false if it is not one of
+// the dropped tables that are kept.
 func (sm *SnapshotMeta) GetTableDropAt(tid uint64) (types.TS, bool) {
 	sm.RLock()
 	defer sm.RUnlock()
-	if sm.tableIDIndex[tid] == nil {
+	table := sm.tableIDIndex[tid]
+	if table == nil || table.deleteAt.IsEmpty() {
 		return types.TS{}, false
 	}
-	return sm.tableIDIndex[tid].deleteAt, true
-}
-
-func (sm *SnapshotMeta) GetAccountId(tid uint64) (uint32, bool) {
-	sm.RLock()
-	defer sm.RUnlock()
-	if sm.tableIDIndex[tid] == nil {
-		return 0, false
-	}
-	return sm.tableIDIndex[tid].accountID, true
-}
-
-// for test
-func (sm *SnapshotMeta) GetTablePK(tid uint64) string {
-	sm.RLock()
-	defer sm.RUnlock()
-	return sm.tableIDIndex[tid].pk
+	return table.deleteAt, true
 }
 
 func (sm *SnapshotMeta) String() string {

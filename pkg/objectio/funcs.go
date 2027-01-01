@@ -207,6 +207,7 @@ func readOneBlockWithMeta(
 	ioVec = fileservice.IOVector{
 		FilePath: name,
 		Policy:   policy,
+		Caches:   fileservice.CachesFromContext(ctx),
 	}
 	ioVec.UsePooledEntries(len(seqnums))
 	var generatedIOVec fileservice.IOVector

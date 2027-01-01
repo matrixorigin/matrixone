@@ -128,7 +128,7 @@ func (store *replayTxnStore) registerPreparedDMLTables(txn txnif.AsyncTxn) {
 			}
 			panic(err)
 		}
-		table, err := db.GetTableEntryByID(record.ID)
+		table, err := store.catalog.GetReplayTable(db, "", record.ID)
 		if err != nil {
 			// Keep replay idempotent for tables removed by the checkpoint.
 			if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
@@ -179,9 +179,10 @@ func (store *replayTxnStore) prepareCmd(txncmd txnif.TxnCmd, txn txnif.TxnReader
 }
 
 func (store *replayTxnStore) replayAppendData(cmd *AppendCmd, txn txnif.TxnReader, observer wal.ReplayObserver) {
+	active := make([]*catalog.ObjectEntry, len(cmd.Infos)) // nil: nothing to append
 	hasActive := false
 	_, sarg, _ := fault.TriggerFault("replay debug log")
-	for _, info := range cmd.Infos {
+	for i, info := range cmd.Infos {
 		id := info.GetDest()
 		blk, _, err := store.ensureReplayAObject(id, cmd.IsTombstone, cmd.Ts, observer)
 		if sarg != "" {
@@ -199,6 +200,7 @@ func (store *replayTxnStore) replayAppendData(cmd *AppendCmd, txn txnif.TxnReade
 		if blk.ObjectPersisted() {
 			continue
 		}
+		active[i] = blk
 		hasActive = true
 	}
 
@@ -211,24 +213,13 @@ func (store *replayTxnStore) replayAppendData(cmd *AppendCmd, txn txnif.TxnReade
 		defer data.Close()
 	}
 
-	for _, info := range cmd.Infos {
+	for i, info := range cmd.Infos {
 		id := info.GetDest()
-		blk, _, err := store.ensureReplayAObject(id, cmd.IsTombstone, cmd.Ts, observer)
-		if sarg != "" {
-			err = ErrDebugReplay
-		}
-		if err != nil {
-			logutil.Infof("cmd %v\ncatalog: %v", cmd.String(), store.catalog.SimplePPString(3))
-			if err != ErrDebugReplay {
-				panic(err)
-			}
-		}
-		if !blk.IsActive() {
+		blk := active[i]
+		if blk == nil {
 			continue
 		}
-		if blk.ObjectPersisted() {
-			continue
-		}
+		var err error
 		table := blk.GetTable()
 		source, previous, fromCheckpoint := table.GetReplayAppendSchemas(txn, cmd.IsTombstone)
 		if source == nil {
@@ -252,9 +243,14 @@ func (store *replayTxnStore) replayAppendData(cmd *AppendCmd, txn txnif.TxnReade
 			fromCheckpoint = false
 		}
 		start := info.GetSrcOff()
-		bat := data.CloneWindow(int(start), int(info.GetSrcLen()), engine.DefaultAllocator)
-		bat.Compact()
-		defer bat.Close()
+		bat := data
+		// Mostly all rows are for one object. They need no copy, because nobody
+		// uses data after this.
+		if len(cmd.Infos) > 1 || data.HasDelete() || start != 0 || int(info.GetSrcLen()) != data.Length() {
+			bat = data.CloneWindow(int(start), int(info.GetSrcLen()), engine.DefaultAllocator)
+			bat.Compact()
+			defer bat.Close()
+		}
 		attrs := cmd.Attrs
 		startTS := txn.GetStartTS()
 		if fromCheckpoint && !pkgcatalog.IsSystemTable(table.ID) && startTS.LT(&store.checkpointEnd) &&
@@ -291,7 +287,7 @@ func recoverCheckpointAppendNames(bat *batch.BatchWithDeletes, attrs []string, s
 	seen := make(map[string]struct{}, n)
 	for i, col := range schema.ColDefs {
 		if _, duplicate := seen[attrs[i]]; duplicate || attrs[i] == "" || bat.Vecs[i] == nil ||
-			!objectio.HistoricalColumnTypeCompatible(*bat.Vecs[i].GetType(), col.Type) || (!col.PhyAddr && int(col.SeqNum) != i) {
+			!objectio.AppendColumnTypeCompatible(*bat.Vecs[i].GetType(), col.Type) || (!col.PhyAddr && int(col.SeqNum) != i) {
 			return nil, moerr.NewInternalErrorNoCtxf("invalid WAL column layout at position %d", i)
 		}
 		seen[attrs[i]] = struct{}{}
@@ -374,15 +370,15 @@ func (store *replayTxnStore) ensureReplayAObject(
 	if err != nil {
 		return
 	}
+	table, err := store.catalog.GetReplayTable(database, "", id.TableID)
+	if err != nil {
+		return
+	}
 	obj, err = database.GetObjectEntryByID(id, isTombstone)
 	if err == nil {
 		return
 	}
 	if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
-		return
-	}
-	table, err := database.GetTableEntryByID(id.TableID)
-	if err != nil {
 		return
 	}
 	stats := objectio.NewObjectStatsWithObjectID(id.ObjectID(), true, isTombstone, false)

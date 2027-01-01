@@ -403,6 +403,15 @@ func (i *IOVector) shouldSplitSparseRead(min, max *int64) bool {
 		return false
 	}
 
+	// By default, cap sparse reads at four requests. A block-at-a-time
+	// merge revisits the same gaps for every block of a column-major object.
+	// Allow more requests there only at the same minimum span per request
+	// as a four-entry split. The amplification check below still applies.
+	const defaultMaxRequests = 4
+	maxRequests := int64(defaultMaxRequests)
+	if i.Policy.Any(SplitExpensiveRanges) {
+		maxRequests = (*max - *min) / (minExpensiveRangeReadSpan / defaultMaxRequests)
+	}
 	var previousOffset int64
 	misses := 0
 	for pos := range i.Entries {
@@ -410,7 +419,7 @@ func (i *IOVector) shouldSplitSparseRead(min, max *int64) bool {
 		if entry.done {
 			continue
 		}
-		if misses == 4 || (misses > 0 && entry.Offset < previousOffset) {
+		if int64(misses) == maxRequests || (misses > 0 && entry.Offset < previousOffset) {
 			return false
 		}
 		previousOffset = entry.Offset

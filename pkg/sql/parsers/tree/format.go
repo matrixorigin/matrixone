@@ -29,6 +29,7 @@ type FmtCtx struct {
 	quoteString       bool
 	singleQuoteString bool
 	quoteIdentifier   bool
+	quoteIdentifierIf func(string) bool
 	// noBackslashEscape mirrors the NO_BACKSLASH_ESCAPES sql_mode: when set, string
 	// literals are emitted without backslash escaping (backslash is a literal char),
 	// so a value deparsed here re-parses to the same string under that mode. Nodes that
@@ -49,12 +50,31 @@ type FmtCtx struct {
 	stringLiteralPositions        *[]StringLiteralPosition
 	parameterCount                *int
 	caseExpressions               *[]*CaseExpr
+	visitQueryAlias               func(SelectStatement, *AliasClause)
+	visitFunction                 func(*FuncExpr)
 	// compactArgLists joins expression-list items with "," instead of ", ".
 	// It is for single-expression diagnostic text where the reader (a human or
 	// an oracle with a substring expectation) matches the authored spelling;
 	// persistence rendering must NOT use it, because its output is re-parsed
 	// and compared canonically.
 	compactArgLists bool
+}
+
+// VisitQueryAliases visits the output boundaries of derived tables and CTEs,
+// including those inside expressions. The callback receives the source query
+// and the alias that supplies its optional column list.
+func VisitQueryAliases(node NodeFormatter, visit func(SelectStatement, *AliasClause)) {
+	ctx := NewFmtCtx(dialect.MYSQL)
+	ctx.visitQueryAlias = visit
+	node.Format(ctx)
+}
+
+// VisitFunctionCalls walks calls in the original syntax, including nested
+// SELECTs and expressions that optimization may later remove.
+func VisitFunctionCalls(node NodeFormatter, visit func(*FuncExpr)) {
+	ctx := NewFmtCtx(dialect.MYSQL)
+	ctx.visitFunction = visit
+	node.Format(ctx)
 }
 
 // CaseExpressions enumerates syntax producers before binding can duplicate or
@@ -124,6 +144,14 @@ func WithCompactArgLists() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {
 		ctx.compactArgLists = true
 	})
+}
+
+// WithQuoteIdentifierIf quotes individual name components for SQL replay.
+// WithQuoteIdentifier still forces quoting regardless of the predicate.
+func WithQuoteIdentifierIf(needsQuote func(string) bool) FmtCtxOption {
+	return func(ctx *FmtCtx) {
+		ctx.quoteIdentifierIf = needsQuote
+	}
 }
 
 func WithQuoteIdentifier() FmtCtxOption {

@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -192,20 +193,26 @@ func GetService(
 	return v.(PartitionService)
 }
 
+// PruneResult owns the split batches. Iter borrows them until Close so
+// multiple writer phases can read the same split.
 type PruneResult struct {
+	mp         *mpool.MPool
 	batches    []*batch.Batch
 	partitions []partition.Partition
 }
 
-func NewPruneResult(bats []*batch.Batch, partitions []partition.Partition) PruneResult {
-	var pr PruneResult
-	for i := range bats {
-		if bats[i].RowCount() != 0 {
-			pr.batches = append(pr.batches, bats[i])
-			pr.partitions = append(pr.partitions, partitions[i])
-		}
+func NewPruneResult(mp *mpool.MPool) PruneResult {
+	return PruneResult{mp: mp}
+}
+
+// Append takes ownership even when the partition has no matching rows.
+func (res *PruneResult) Append(p partition.Partition, bat *batch.Batch) {
+	if bat.RowCount() == 0 {
+		bat.Clean(res.mp)
+		return
 	}
-	return pr
+	res.batches = append(res.batches, bat)
+	res.partitions = append(res.partitions, p)
 }
 
 func (res PruneResult) Iter(fn func(partition partition.Partition, bat *batch.Batch) bool) {
@@ -216,8 +223,11 @@ func (res PruneResult) Iter(fn func(partition partition.Partition, bat *batch.Ba
 	}
 }
 
-func (res PruneResult) Close() {
-
+func (res *PruneResult) Close() {
+	for _, bat := range res.batches {
+		bat.Clean(res.mp)
+	}
+	*res = PruneResult{}
 }
 
 func (res PruneResult) Empty() bool {

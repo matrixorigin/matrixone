@@ -16,6 +16,7 @@ package function
 
 import (
 	"bytes"
+	"encoding/binary"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -35,14 +36,21 @@ type TGenericOfIn interface {
 }
 
 type opOperatorFixedIn[T TGenericOfIn] struct {
-	ready   bool
-	hasNull bool
-	mp      map[T]bool
+	ready        bool
+	hasNull      bool
+	shortDecimal bool
+	mp           map[T]bool
 }
 
 type opOperatorStrIn struct {
-	ready       bool
-	hasNull     bool
+	ready    bool
+	hasNull  bool
+	padSpace bool
+	// short marks a list that may fit a shortStringSet. The first large batch
+	// builds the set from the owned keys of mp, or clears the mark.
+	short       bool
+	mp          map[string]bool
+	set         *shortStringSet
 	containsKey func([]byte) bool
 }
 
@@ -90,11 +98,15 @@ func (op *opOperatorFixedIn[T]) init(tuple *vector.Vector) {
 		}
 		op.mp[v] = true
 	}
+	// Check the original size, not just the number of distinct keys. A
+	// duplicate-heavy input can leave a large, sparsely populated map.
+	op.shortDecimal = tuple.GetType().Oid.IsDecimal() && !op.hasNull && tuple.Length() <= maxLinearDecimalIn
 }
 
 func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 	op.ready = true
 	op.hasNull = false
+	op.short, op.set, op.mp = false, nil, nil
 	typ := *tuple.GetType()
 	// The left operand is the resolved comparison domain for an IN
 	// expression. A prepared/literal list can arrive with the transport
@@ -105,6 +117,7 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 		!types.IsUnicodeCollation(typ.Charset)) {
 		typ = *left.GetType()
 	}
+	op.padSpace = typ.Oid == types.T_char || tuple.GetType().Oid == types.T_char
 	if tuple.IsConstNull() {
 		op.hasNull = true
 		op.containsKey = func([]byte) bool { return false }
@@ -114,8 +127,9 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 	if tuple.IsConst() {
 		n = 1
 	}
-	insert, contains := bindInKeys(typ, tuple.GetType().Oid, n)
+	insert, contains, keys := bindInKeys(typ, op.padSpace, n)
 	op.containsKey = contains
+	op.mp = keys
 	p := vector.GenerateFunctionStrParameter(tuple)
 	for i := uint64(0); i < uint64(n); i++ {
 		v, null := p.GetStrValue(i)
@@ -125,21 +139,28 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 		}
 		insert(v)
 	}
+	// Check the original size, not just the number of distinct keys, as for
+	// decimals: a duplicate-heavy list can leave a large, sparse map.
+	// The set compares bytes, which is not how vector elements compare.
+	op.short = !op.hasNull && !tuple.IsConst() && tuple.Length() <= maxShortStringIn &&
+		!types.IsUnicodeCollation(typ.Charset) && !typ.Oid.IsArray()
 }
 
-func bindInKeys(typ types.Type, listType types.T, n int) (insert func([]byte), contains func([]byte) bool) {
+func bindInKeys(typ types.Type, padSpace bool, n int) (insert func([]byte), contains func([]byte) bool, keys map[string]bool) {
 	// A pair of alternatives is common after OR-to-IN. Compare short lists
 	// directly, avoiding a canonical copy and a map lookup for every row.
 	if n <= 2 {
 		// typeswitch:partial Other vector types use the bound codec below.
 		switch typ.Oid {
 		case types.T_array_float32:
-			return bindShortVectorIn[float32](4)
+			insert, contains = bindShortVectorIn[float32](4)
+			return insert, contains, nil
 		case types.T_array_float64:
-			return bindShortVectorIn[float64](8)
+			insert, contains = bindShortVectorIn[float64](8)
+			return insert, contains, nil
 		}
 	}
-	keys := make(map[string]bool)
+	keys = make(map[string]bool)
 	if typ.Oid.IsArray() {
 		appendKey := keycodec.BindCanonicalValue(typ).Append
 		var scratch []byte
@@ -155,11 +176,12 @@ func bindInKeys(typ types.Type, listType types.T, n int) (insert func([]byte), c
 				keys[string(keyBytes(v))] = true
 			}
 		}
-		return insert, func(v []byte) bool { return keys[string(keyBytes(v))] }
+		return insert, func(v []byte) bool { return keys[string(keyBytes(v))] }, keys
 	}
-	keyBytes := bindStringInKey(typ.Charset, typ.Oid == types.T_char || listType == types.T_char)
+	keyBytes := bindStringInKey(typ.Charset, padSpace)
 	return func(v []byte) { keys[string(keyBytes(v))] = true },
-		func(v []byte) bool { return keys[string(keyBytes(v))] }
+		func(v []byte) bool { return keys[string(keyBytes(v))] },
+		keys
 }
 
 func bindShortVectorIn[T constraints.Float](size int) (insert func([]byte), contains func([]byte) bool) {
@@ -233,6 +255,10 @@ func (op *opOperatorFixedIn[T]) operatorIn(parameters []*vector.Vector, result v
 		op.init(parameters[1])
 	}
 
+	if op.shortDecimal && length > 1 && !parameters[0].IsConst() && !parameters[0].IsDict() {
+		return op.probeShortDecimals(parameters[0], result.GetResultVector(), length, false)
+	}
+
 	p := vector.GenerateFunctionFixedTypeParameter[T](parameters[0])
 	rs := vector.MustFunctionResult[bool](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -262,6 +288,10 @@ func (op *opOperatorFixedIn[T]) operatorNotIn(parameters []*vector.Vector, resul
 		op.init(parameters[1])
 	}
 
+	if op.shortDecimal && length > 1 && !parameters[0].IsConst() && !parameters[0].IsDict() {
+		return op.probeShortDecimals(parameters[0], result.GetResultVector(), length, true)
+	}
+
 	p := vector.GenerateFunctionFixedTypeParameter[T](parameters[0])
 	rs := vector.MustFunctionResult[bool](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -286,9 +316,41 @@ func (op *opOperatorFixedIn[T]) operatorNotIn(parameters []*vector.Vector, resul
 	return nil
 }
 
+// For short decimal lists, comparing a few full-width keys costs less
+// than hashing every probe. Longer lists retain the ordinary map lookup.
+const maxLinearDecimalIn = 4
+
+func (op *opOperatorFixedIn[T]) probeShortDecimals(probe, result *vector.Vector, length int, negate bool) error {
+	// The list has no NULLs, so only a NULL probe can yield NULL. A shortened
+	// batch may still have NULL bits beyond its logical length.
+	if probe.HasNull() {
+		if err := nulls.TryExpand(result.GetNulls(), length); err != nil {
+			return err
+		}
+		result.GetNulls().GetBitmap().OrBounded(probe.GetNulls().GetBitmap(), int64(length))
+	}
+	// Read the owned keys once per batch. The list vector may already have
+	// been reused, and we need no second persistent copy of its values.
+	var keys [maxLinearDecimalIn]T
+	members := keys[:0]
+	for key := range op.mp {
+		members = append(members, key)
+	}
+	// The parameter wrapper also handles decimal widening.
+	values := vector.GenerateFunctionFixedTypeParameter[T](probe).UnSafeGetAllValue()[:length]
+	output := vector.MustFixedColWithTypeCheck[bool](result)[:length]
+	for i, v := range values {
+		output[i] = slices.Contains(members, v) != negate
+	}
+	return nil
+}
+
 func (op *opOperatorStrIn) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if !op.ready {
 		op.init(parameters[0], parameters[1])
+	}
+	if op.short && length >= minShortStringRows && op.useShortSet(parameters[0]) {
+		return op.probeShortSet(parameters[0], result.GetResultVector(), length, false)
 	}
 
 	result.UseOptFunctionParamFrame(1)
@@ -320,6 +382,9 @@ func (op *opOperatorStrIn) operatorNotIn(parameters []*vector.Vector, result vec
 	if !op.ready {
 		op.init(parameters[0], parameters[1])
 	}
+	if op.short && length >= minShortStringRows && op.useShortSet(parameters[0]) {
+		return op.probeShortSet(parameters[0], result.GetResultVector(), length, true)
+	}
 
 	result.UseOptFunctionParamFrame(1)
 	p := vector.OptGetBytesParamFromWrapper(result, 0, parameters[0])
@@ -344,6 +409,163 @@ func (op *opOperatorStrIn) operatorNotIn(parameters []*vector.Vector, result vec
 		}
 	}
 	return nil
+}
+
+const (
+	// maxShortStringIn is the longest list, maxShortStringLen the longest
+	// member in bytes that a shortStringSet holds.
+	maxShortStringIn  = 8
+	maxShortStringLen = 7
+	// minShortStringRows is the smallest batch that builds or probes the set.
+	minShortStringRows = 64
+	shortStringSlots   = 32
+	// A key is zero or has the member's length as its lowest non-zero byte, so
+	// no key has all bits set.
+	emptyShortString = ^uint64(0)
+)
+
+// shortStringSet holds a few short strings, each as one word and in a slot of
+// its own: a lookup is one multiplication, one load and one comparison,
+// whatever the list or the probe holds.
+type shortStringSet struct {
+	multiplier uint64
+	slots      [shortStringSlots]uint64
+}
+
+// shortStringKey packs a string of n <= maxShortStringLen bytes. The low byte
+// of word is n and the string follows; the shift drops the bytes behind it.
+func shortStringKey(word uint64, n uint8) uint64 {
+	return word << ((8 * (maxShortStringLen - n)) & 63)
+}
+
+// packShortString builds the key of a string that is not in a descriptor.
+func packShortString[T string | []byte](value T) uint64 {
+	var word [8]byte
+	word[0] = byte(len(value))
+	copy(word[1:], value)
+	return shortStringKey(binary.LittleEndian.Uint64(word[:]), word[0])
+}
+
+// newShortStringSet looks for a multiplier that gives every member a slot of
+// its own. It returns nil if a member is too long or no multiplier fits.
+func newShortStringSet(members map[string]bool) *shortStringSet {
+	var buf [maxShortStringIn]uint64
+	keys := buf[:0]
+	for member := range members {
+		if len(member) > maxShortStringLen {
+			return nil
+		}
+		keys = append(keys, packShortString(member))
+	}
+	set := &shortStringSet{multiplier: 0x9e3779b97f4a7c15}
+next:
+	for range 128 {
+		// The next pseudo-random odd multiplier. Evenly spaced ones would all
+		// fail for the same evenly spaced keys.
+		set.multiplier *= 0x5851f42d4c957f2d
+		set.multiplier ^= set.multiplier >> 31 &^ 1
+		for i := range set.slots {
+			set.slots[i] = emptyShortString
+		}
+		for _, key := range keys {
+			slot := set.slot(key)
+			if *slot != emptyShortString {
+				continue next
+			}
+			*slot = key
+		}
+		return set
+	}
+	return nil
+}
+
+func (s *shortStringSet) slot(key uint64) *uint64 {
+	return &s.slots[key*s.multiplier>>59]
+}
+
+// useShortSet reports whether the set of a short list serves this probe. It
+// builds the set for the first flat probe.
+func (op *opOperatorStrIn) useShortSet(probe *vector.Vector) bool {
+	if probe.IsConst() || probe.IsDict() {
+		return false
+	}
+	if op.set == nil {
+		op.set = newShortStringSet(op.mp)
+		op.short = op.set != nil
+	}
+	return op.short
+}
+
+// probeShortSet evaluates a flat batch. The list has no NULLs, so only a NULL
+// probe yields NULL.
+func (op *opOperatorStrIn) probeShortSet(probe, result *vector.Vector, length int, negate bool) error {
+	probeNulls := probe.GetNulls()
+	if probe.HasNull() {
+		if err := nulls.TryExpand(result.GetNulls(), length); err != nil {
+			return err
+		}
+		// A shortened batch may have NULL bits beyond its logical length.
+		result.GetNulls().GetBitmap().OrBounded(probeNulls.GetBitmap(), int64(length))
+	}
+	values, area := vector.MustVarlenaRawData(probe)
+	output := vector.MustFixedColWithTypeCheck[bool](result)[:length]
+	if op.padSpace {
+		op.set.probePadded(values[:length], area, probeNulls, output, negate)
+	} else {
+		op.set.probeExact(values[:length], output, negate)
+	}
+	return nil
+}
+
+// probeExact compares every byte. A value in the area is longer than any
+// member, so its length alone decides and the area is not read.
+func (s *shortStringSet) probeExact(values []types.Varlena, output []bool, negate bool) {
+	output = output[:len(values)]
+	for i := range values {
+		// The first word is the length byte and up to seven bytes of the value.
+		// Reading it is safe for a NULL row too: it does not touch the area.
+		word := binary.LittleEndian.Uint64(values[i][:8])
+		n := uint8(word)
+		if n > maxShortStringLen {
+			output[i] = negate
+			continue
+		}
+		key := shortStringKey(word, n)
+		output[i] = (*s.slot(key) == key) != negate
+	}
+}
+
+// probePadded ignores trailing spaces, which can make a value of any stored
+// length as short as a member.
+func (s *shortStringSet) probePadded(values []types.Varlena, area []byte, probeNulls *nulls.Nulls, output []bool, negate bool) {
+	output = output[:len(values)]
+	for i := range values {
+		value := &values[i]
+		word := binary.LittleEndian.Uint64(value[:8])
+		n := uint8(word)
+		if n <= types.VarlenaInlineSize {
+			for n > 0 && value[n] == ' ' {
+				n--
+			}
+			if n > maxShortStringLen {
+				output[i] = negate
+				continue
+			}
+			key := shortStringKey(word&^0xff|uint64(n), n)
+			output[i] = (*s.slot(key) == key) != negate
+			continue
+		}
+		// The descriptor of a NULL row may point anywhere.
+		found := false
+		if !probeNulls.Contains(uint64(i)) {
+			trimmed := bytes.TrimRight(value.GetByteSlice(area), " ")
+			if len(trimmed) <= maxShortStringLen {
+				key := packShortString(trimmed)
+				found = *s.slot(key) == key
+			}
+		}
+		output[i] = found != negate
+	}
 }
 
 // An integer list is a bounded exact bitmap when it is sorted and dense, a

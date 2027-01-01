@@ -137,6 +137,10 @@ type LogtailServer struct {
 	// subReqChan is the channel that contains the subscription request.
 	subReqChan chan subscription
 
+	// subReqRoom gets a signal when a request was taken from subReqChan, so that
+	// a waiting connection can send its request at once.
+	subReqRoom chan struct{}
+
 	// subTailChan is the channel that contains the pull logtail of first phase.
 	// There is another goroutine, that receives these kinds of logtails and begin
 	// the second phase of collecting logtails.
@@ -216,6 +220,7 @@ func NewLogtailServer(
 		waterline:              NewWaterliner(),
 		errChan:                make(chan struct{}, 1),
 		subReqChan:             make(chan subscription, 100),
+		subReqRoom:             make(chan struct{}, 1),
 		subTailChan:            make(chan *LogtailPhase, 300),
 		pullWorkerPool:         make(chan struct{}, cfg.PullWorkerPoolSize),
 		readBarrierSlots:       make(chan struct{}, defaultMaxConcurrentReadBarriers),
@@ -403,6 +408,9 @@ func (s *LogtailServer) onSubscription(
 		session:    session,
 	}
 
+	// All requests of a CN arrive on one connection, and the next one is read
+	// only after this returns. So it must not wait longer than the queue is full.
+	// If the signal wakes a connection that gives up, the ticker helps the others.
 	retry := time.NewTicker(time.Second)
 	defer retry.Stop()
 	for {
@@ -440,6 +448,7 @@ func (s *LogtailServer) onSubscription(
 		case <-sendCtx.Done():
 			logger.Error("request context done", zap.Error(sendCtx.Err()))
 			return sendCtx.Err()
+		case <-s.subReqRoom:
 		case <-retry.C:
 			logger.Error("cannot send subscription request, retry",
 				zap.Int("chan cap", cap(s.subReqChan)),
@@ -447,6 +456,16 @@ func (s *LogtailServer) onSubscription(
 			)
 		}
 	}
+}
+
+// SubscribedTables returns the IDs of all tables that a CN subscribes to, also of
+// those whose subscription is not finished.
+func (s *LogtailServer) SubscribedTables() map[uint64]struct{} {
+	ids := make(map[uint64]struct{})
+	for _, session := range s.ssmgr.ListSession() {
+		session.addTableIDs(ids)
+	}
+	return ids
 }
 
 // onUnsubscription sends response for unsubscription.
@@ -565,6 +584,10 @@ func (s *LogtailServer) logtailPullWorker(ctx context.Context) {
 			if !ok {
 				s.logger.Info("subscription channel closed")
 				return
+			}
+			select {
+			case s.subReqRoom <- struct{}{}:
+			default:
 			}
 			// Acquire worker pool token before spawning goroutine to bound goroutine count.
 			// This ensures goroutines are limited to PullWorkerPoolSize, not subscription count.
@@ -813,7 +836,7 @@ func (s *LogtailServer) sendSubscription(ctx context.Context, p1, p2 *LogtailPha
 	sub := p1.sub
 	sendCtx, cancel := context.WithTimeoutCause(ctx, sub.timeout, moerr.CauseSendSubscription)
 	defer cancel()
-	tail, cb := newLogtailMerger(p1, p2).Merge()
+	tail, cb := mergeLogtailPhases(p1, p2)
 	completed, err := sub.session.CompleteSubscription(
 		sendCtx, sub.tableID, sub.generation, tail, cb,
 	)

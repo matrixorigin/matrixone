@@ -149,7 +149,16 @@ func (executor *checkpointExecutor) onGCKPEntries(items ...any) {
 	// [force==false and ickpCount < count policy]
 	if !mergedCtx.force {
 		ickpCount := executor.runner.store.GetIncrementalCountAfterGlobal()
-		if !executor.globalPolicy.Check(ickpCount) {
+		since := fromCheckpointed
+		if fromEntry == nil {
+			if first := executor.runner.store.MinIncrementalCheckpoint(); first != nil {
+				since = first.GetEnd()
+			} else {
+				since = mergedCtx.end
+			}
+		}
+		sinceLast := time.Duration(mergedCtx.end.Physical() - since.Physical())
+		if !executor.globalPolicy.Check(ickpCount, sinceLast) {
 			logutil.Debug(
 				"GCKP-Execute-Skip",
 				zap.Int("pending-ickp", ickpCount),

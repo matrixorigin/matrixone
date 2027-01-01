@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"go.uber.org/zap"
 )
 
@@ -265,9 +264,27 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 	return iterations, minFromTS
 }
 
-// markIterationPending records ownership only after a worker accepts the
-// iteration. Validate the complete shared iteration before changing any job so
-// the in-memory transition is all-or-nothing.
+// A filtered iteration shares its original reservation. The LSN alone cannot
+// identify an owner: a retry can reserve the same LSN after a failed claim.
+type iterationReservation struct {
+	table *TableEntry
+}
+
+func (t *TableEntry) submitIteration(worker Worker, iter *IterationContext) error {
+	// A worker can finish before Submit returns. Publish the reservation first,
+	// without holding the table lock across a potentially blocking send.
+	if err := t.markIterationPending(iter); err != nil {
+		return err
+	}
+	if err := worker.Submit(iter); err != nil {
+		iter.rollbackPending()
+		return err
+	}
+	return nil
+}
+
+// Validate the entire group before reserving any member. Admission can
+// roll back to the same LSN, so only replay may clear idleWatermarkStale.
 func (t *TableEntry) markIterationPending(iter *IterationContext) error {
 	if iter == nil ||
 		len(iter.jobNames) != len(iter.jobIDs) ||
@@ -296,11 +313,34 @@ func (t *TableEntry) markIterationPending(iter *IterationContext) error {
 		}
 		jobs[i] = job
 	}
+	iter.reservation = &iterationReservation{table: t}
 	for i, job := range jobs {
+		job.reservation = iter.reservation
 		job.currentLSN = iter.lsn[i]
 		job.state = ISCPJobState_Pending
 	}
 	return nil
+}
+
+// rollbackPending undoes only the optimistic admission. No consumer has run
+// and the claim transaction never committed, so progress is unchanged.
+func (iterCtx *IterationContext) rollbackPending() {
+	if iterCtx.reservation == nil {
+		return
+	}
+	t := iterCtx.reservation.table
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, name := range iterCtx.jobNames {
+		job := t.jobs[JobKey{JobName: name, JobID: iterCtx.jobIDs[i]}]
+		if job == nil || job.reservation != iterCtx.reservation ||
+			job.state != ISCPJobState_Pending || job.currentLSN != iterCtx.lsn[i] {
+			continue
+		}
+		job.reservation = nil
+		job.currentLSN--
+		job.state = ISCPJobState_Completed
+	}
 }
 
 func (t *TableEntry) UpdateWatermark(iter *IterationContext) error {
@@ -343,52 +383,36 @@ func (t *TableEntry) UpdateWatermark(iter *IterationContext) error {
 	return nil
 }
 
-type watermarkFlushReservation struct {
-	jobKey            JobKey
-	currentLSN        uint64
-	previousPersisted types.TS
-	flushedWatermark  types.TS
+type idleWatermarkFlush struct {
+	job       *JobEntry
+	lsn       uint64
+	watermark types.TS
 }
 
-func (t *TableEntry) tryFlushWatermark(
-	ctx context.Context,
-	txn client.TxnOperator,
-	threshold time.Duration,
-) (reservations []watermarkFlushReservation, err error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for jobKey, jobEntry := range t.jobs {
-		previousPersisted := jobEntry.persistedWatermark
-		needFlush, flushErr := jobEntry.tryFlushWatermark(ctx, txn, threshold)
-		if flushErr != nil {
-			return reservations, flushErr
-		}
-		if needFlush {
-			reservations = append(reservations, watermarkFlushReservation{
-				jobKey:            jobKey,
-				currentLSN:        jobEntry.currentLSN,
-				previousPersisted: previousPersisted,
-				flushedWatermark:  jobEntry.watermark,
-			})
-		}
-	}
-	return reservations, nil
-}
-
-func (t *TableEntry) rollbackWatermarkFlushes(reservations []watermarkFlushReservation) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, reservation := range reservations {
-		jobEntry := t.jobs[reservation.jobKey]
-		if jobEntry == nil ||
-			jobEntry.currentLSN != reservation.currentLSN ||
-			jobEntry.state != ISCPJobState_Pending ||
-			!jobEntry.persistedWatermark.EQ(&reservation.flushedWatermark) {
+func (t *TableEntry) idleWatermarkFlushes(threshold time.Duration) []idleWatermarkFlush {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var updates []idleWatermarkFlush
+	for _, job := range t.jobs {
+		if job.dropAt != 0 || job.state != ISCPJobState_Completed || job.idleWatermarkStale ||
+			job.watermark.Physical()-job.persistedWatermark.Physical() < job.flushThreshold(threshold).Nanoseconds() {
 			continue
 		}
-		jobEntry.state = ISCPJobState_Completed
-		jobEntry.persistedWatermark = reservation.previousPersisted
+		updates = append(updates, idleWatermarkFlush{job: job, lsn: job.currentLSN, watermark: job.watermark})
 	}
+	return updates
+}
+
+// A sibling's transaction or this job's own commit can race with retirement,
+// replay or replacement. The caller holds the table lock, never across SQL.
+func (u idleWatermarkFlush) currentLocked() bool {
+	job := u.job
+	table := job.tableInfo
+	current, _ := table.exec.getTable(table.accountID, table.tableID)
+	return current == table && table.jobs[JobKey{JobName: job.jobName, JobID: job.jobID}] == job &&
+		job.dropAt == 0 && job.state == ISCPJobState_Completed && job.currentLSN == u.lsn &&
+		!job.idleWatermarkStale &&
+		!table.exec.IsJobFenced(NewJobRuntimeKey(table.accountID, table.tableID, job.jobName, job.jobID))
 }
 
 func (t *TableEntry) String() string {

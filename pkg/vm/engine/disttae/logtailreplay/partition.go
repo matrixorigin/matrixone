@@ -24,9 +24,11 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
+	"go.uber.org/zap"
 )
 
 // a partition corresponds to a dn
@@ -118,7 +120,14 @@ func NewPartition(
 		}
 	}
 
-	ret.state.Store(NewPartitionState(service, false, tblId, prefetch))
+	state := NewPartitionState(service, false, tblId, prefetch)
+	logutil.Info(
+		"partition.state.created",
+		zap.Uint64("table-id", tblId),
+		zap.String("service", service),
+		zap.String("addr", fmt.Sprintf("%p", state)),
+	)
+	ret.state.Store(state)
 	return ret
 }
 
@@ -269,6 +278,11 @@ func (p *Partition) Truncate(
 	}
 	defer p.Unlock()
 	curState := p.state.Load()
+	// Lazy replay applies older creations after the live logtail. Keep the
+	// newer drops until replay succeeds, or a creation can revive an object.
+	if len(curState.checkpoints) != 0 {
+		return nil
+	}
 
 	state := curState.Copy()
 

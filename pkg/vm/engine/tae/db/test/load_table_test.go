@@ -38,7 +38,13 @@ import (
 // describeTable has everything that a table entry gets from storage.
 func describeTable(t *testing.T, table *catalog.TableEntry) (schema string, objects []string) {
 	for _, tombstone := range []bool{false, true} {
-		text, err := json.Marshal(table.GetLastestSchema(tombstone))
+		// A loaded table does not have what the TN does not use.
+		used := table.GetLastestSchema(tombstone).Clone()
+		used.Createsql, used.View, used.Partition, used.Constraint = "", "", "", nil
+		for _, col := range used.ColDefs {
+			col.Comment, col.EnumValues, col.Default, col.OnUpdate, col.GeneratedCol = "", "", nil, nil, nil
+		}
+		text, err := json.Marshal(used)
 		require.NoError(t, err)
 		schema += string(text) + "\n"
 	}
@@ -92,6 +98,8 @@ func TestLoadTable(t *testing.T) {
 		require.NoError(t, testutil.DropRelation2(ctx, txn, db, schema.Name))
 		require.NoError(t, txn.Commit(ctx))
 	}
+	// The tables in memory, which are not all open after a restart.
+	var before *catalog.DBEntry
 	compare := func(restarted bool) (loaded, objects int) {
 		database, err := tae.Catalog.GetDatabaseByID(func() uint64 {
 			txn, db := tae.GetTestDB()
@@ -99,7 +107,10 @@ func TestLoadTable(t *testing.T) {
 			return db.GetID()
 		}())
 		require.NoError(t, err)
-		it := database.MakeTableIt(true)
+		if !restarted {
+			before = database
+		}
+		it := before.MakeTableIt(true)
 		for ; it.Valid(); it.Next() {
 			want := it.Get().GetPayload()
 			schema := want.GetLastestSchema(false)
@@ -113,11 +124,9 @@ func TestLoadTable(t *testing.T) {
 			require.Same(t, database, got.GetDB())
 			wantSchema, wantObjects := describeTable(t, want)
 			gotSchema, gotObjects := describeTable(t, got)
-			if !restarted {
-				// These differ between a new table and one that was read from storage.
-				normalize := strings.NewReplacer("null", `""`, `"SortIdx":-1`, `"SortIdx":0`)
-				wantSchema, gotSchema = normalize.Replace(wantSchema), normalize.Replace(gotSchema)
-			}
+			// These differ between a new table and one that was read from storage.
+			normalize := strings.NewReplacer("null", `""`, `"SortIdx":-1`, `"SortIdx":0`)
+			wantSchema, gotSchema = normalize.Replace(wantSchema), normalize.Replace(gotSchema)
 			require.Equal(t, wantSchema, gotSchema)
 			require.Equal(t, strings.Join(wantObjects, "\n"), strings.Join(gotObjects, "\n"), "%s", schema.Name)
 			loaded++

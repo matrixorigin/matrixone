@@ -1763,7 +1763,16 @@ func (node *JoinTableExpr) Format(ctx *FmtCtx) {
 	}
 	if node.Right != nil {
 		ctx.WriteByte(' ')
+		// JOIN parses left-associatively. Keep the right subtree grouped so
+		// reparsing a stored view preserves both the join order and conditions.
+		_, rightIsJoin := node.Right.(*JoinTableExpr)
+		if rightIsJoin {
+			ctx.WriteByte('(')
+		}
 		node.Right.Format(ctx)
+		if rightIsJoin {
+			ctx.WriteByte(')')
+		}
 	}
 	if node.Cond != nil {
 		ctx.WriteByte(' ')
@@ -1901,6 +1910,18 @@ type AliasedTableExpr struct {
 }
 
 func (node *AliasedTableExpr) Format(ctx *FmtCtx) {
+	if ctx.visitQueryAlias != nil {
+		inner := node.Expr
+		if derived, ok := inner.(*ParenTableExpr); ok {
+			inner = derived.Expr
+		}
+		switch query := inner.(type) {
+		case *Select:
+			ctx.visitQueryAlias(query, &node.As)
+		case *Subquery:
+			ctx.visitQueryAlias(query.Select, &node.As)
+		}
+	}
 	node.Expr.Format(ctx)
 	if node.As.Alias != "" {
 		ctx.WriteString(" as ")
@@ -1944,7 +1965,7 @@ func (node *UnpivotTableExpr) Format(ctx *FmtCtx) {
 	switch node.Source.(type) {
 	case *JoinTableExpr, *ApplyTableExpr:
 		ctx.WriteByte('(')
-		parenthesizeRightJoins(node.Source).Format(ctx)
+		node.Source.Format(ctx)
 		ctx.WriteByte(')')
 	default:
 		node.Source.Format(ctx)

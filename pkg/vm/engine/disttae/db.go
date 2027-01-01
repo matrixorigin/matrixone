@@ -512,6 +512,7 @@ var RequestSnapshotRead = func(ctx context.Context, tbl *txnTable, snapshot *typ
 const (
 	snapshotReadRetryInterval = time.Second
 	snapshotReadRetryTimeout  = 30 * time.Second
+	snapshotReadFileRetries   = 3
 )
 
 func snapshotCheckpointsCanServe(
@@ -797,7 +798,22 @@ func requestSnapshotCheckpointEntries(
 }
 
 // getOrCreateSnapPartBy is used to get or create a snapshot partition state by the given timestamp.
+//
+// Disk GC on the TN replaces checkpoints, also while they are read here. The TN then
+// already knows the new ones.
 func (e *Engine) getOrCreateSnapPartBy(
+	ctx context.Context,
+	tbl *txnTable,
+	ts types.TS) (ps *logtailreplay.PartitionState, err error) {
+	for range snapshotReadFileRetries {
+		if ps, err = e.tryGetOrCreateSnapPartBy(ctx, tbl, ts); !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+			return ps, err
+		}
+	}
+	return nil, err
+}
+
+func (e *Engine) tryGetOrCreateSnapPartBy(
 	ctx context.Context,
 	tbl *txnTable,
 	ts types.TS) (*logtailreplay.PartitionState, error) {
@@ -925,6 +941,25 @@ func (e *Engine) GetOrCreateLatestPart(
 		e.partitions[key] = partition
 	}
 	return partition
+}
+
+// HasPartition is only for tests.
+func (e *Engine) HasPartition(databaseID, tableID uint64) bool {
+	e.RLock()
+	defer e.RUnlock()
+	return e.partitions[[2]uint64{databaseID, tableID}] != nil
+}
+
+// unsubscribedState returns the state of a table that this CN does not need to
+// subscribe to. It does not add a partition: only an unsubscription removes them.
+func (e *Engine) unsubscribedState(databaseID, tableID uint64) *logtailreplay.PartitionState {
+	e.RLock()
+	partition := e.partitions[[2]uint64{databaseID, tableID}]
+	e.RUnlock()
+	if partition != nil {
+		return partition.Snapshot()
+	}
+	return logtailreplay.NewPartitionState(e.service, false, tableID, false)
 }
 
 func (e *Engine) LazyLoadLatestCkp(

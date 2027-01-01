@@ -937,6 +937,18 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		inLimit := GetInFilterCardLimit(sid)
 		if sortOrder == 0 && !componentFilter {
 			inLimit = GetInFilterCardLimitOnPK(sid, leftChild.Stats.TableCnt)
+			// Multi-key REPLACE already looked up the stored victims.
+			// Bound repeated validation probes by both the per-partition
+			// allowance and the scan's selectivity budget. Even a default
+			// estimate is useful for costing, never for excluding rows.
+			// HashBuild publishes PASS if the actual key count overflows.
+			if parts := builder.replaceProbePartitions[leftChild]; parts > 0 && inLimit > 0 {
+				budget := leftChild.Stats.TableCnt * InFilterSelectivityLimit
+				inLimit = max(1, inLimit/parts)
+				if budget > 0 && budget < float64(inLimit) {
+					inLimit = max(1, int32(budget))
+				}
+			}
 		}
 		if pointLimit > 0 {
 			if inLimit < 1 {

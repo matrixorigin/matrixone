@@ -42,25 +42,38 @@ func ScopeConflictCheck(oldScope, newScope *model.ID) (err error) {
 type asyncJobDispatcher struct {
 	sync.RWMutex
 	*tasks.BaseDispatcher
-	actives map[model.ID]struct{}
+	// actives has the scopes of the running tasks by table. Only scopes of the
+	// same table can be in conflict, and there can be thousands of tasks.
+	actives map[uint64]map[model.ID]struct{}
 }
 
 func newAsyncJobDispatcher() *asyncJobDispatcher {
 	return &asyncJobDispatcher{
-		actives:        make(map[model.ID]struct{}),
+		actives:        make(map[uint64]map[model.ID]struct{}),
 		BaseDispatcher: tasks.NewBaseDispatcher(),
 	}
 }
 
 func (dispatcher *asyncJobDispatcher) checkConflictLocked(scopes []model.ID) (err error) {
-	for active := range dispatcher.actives {
-		for _, scope := range scopes {
+	for _, scope := range scopes {
+		for active := range dispatcher.actives[scope.TableID] {
 			if err = ScopeConflictCheck(&active, &scope); err != nil {
 				return
 			}
 		}
 	}
 	return
+}
+
+func (dispatcher *asyncJobDispatcher) addScopesLocked(scopes []model.ID) {
+	for _, scope := range scopes {
+		active := dispatcher.actives[scope.TableID]
+		if active == nil {
+			active = make(map[model.ID]struct{})
+			dispatcher.actives[scope.TableID] = active
+		}
+		active[scope] = struct{}{}
+	}
 }
 
 func (dispatcher *asyncJobDispatcher) TryDispatch(task tasks.Task) (err error) {
@@ -75,9 +88,7 @@ func (dispatcher *asyncJobDispatcher) TryDispatch(task tasks.Task) (err error) {
 		dispatcher.Unlock()
 		return
 	}
-	for _, scope := range scopes {
-		dispatcher.actives[scope] = struct{}{}
-	}
+	dispatcher.addScopesLocked(scopes)
 	task.AddObserver(dispatcher)
 	dispatcher.Unlock()
 	dispatcher.Dispatch(task)
@@ -89,7 +100,11 @@ func (dispatcher *asyncJobDispatcher) OnExecDone(v any) {
 	scopes := task.Scopes()
 	dispatcher.Lock()
 	for _, scope := range scopes {
-		delete(dispatcher.actives, scope)
+		active := dispatcher.actives[scope.TableID]
+		delete(active, scope)
+		if len(active) == 0 {
+			delete(dispatcher.actives, scope.TableID)
+		}
 	}
 	dispatcher.Unlock()
 }

@@ -58,6 +58,7 @@ type dmlTableInfo struct {
 	typ            string
 	objRef         []*ObjectRef
 	tableDefs      []*TableDef
+	rawCols        [][]*ColDef // unfiltered catalog columns before insert hidden-column stripping
 	isClusterTable []bool
 	isMulti        bool
 	needAggFilter  bool
@@ -389,6 +390,7 @@ func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo
 		return err
 	}
 
+	rawCols := tableDef.Cols
 	var newCols []*ColDef
 	for _, col := range tableDef.Cols {
 		if col.Hidden && tblInfo.typ == "insert" {
@@ -436,6 +438,7 @@ func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo
 		ObjName:    objName,
 	})
 	tblInfo.tableDefs = append(tblInfo.tableDefs, tableDef)
+	tblInfo.rawCols = append(tblInfo.rawCols, rawCols)
 	if alias == "" {
 		alias = tblName
 	}

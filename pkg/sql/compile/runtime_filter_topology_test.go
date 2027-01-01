@@ -118,6 +118,10 @@ func TestPruneUnreachableOptionalScanRuntimeFilters(t *testing.T) {
 	require.NotNil(t, build3.RuntimeFilterSpec)
 }
 
+func validateLocalRuntimeFilterTopology(qry *plan.Query, compiled []int32, roots []*Scope) error {
+	return (&Compile{compiledLocalRuntimeFilterNodes: compiled}).validateLocalRuntimeFilterTopology(qry, roots)
+}
+
 func TestValidateLocalRuntimeFilterTopology(t *testing.T) {
 	const tag int32 = 7
 	cn1 := engine.Node{Id: "cn1", Addr: "cn1:6001"}
@@ -377,6 +381,59 @@ func TestValidateLocalRuntimeFilterTopology(t *testing.T) {
 		require.Nil(t, build1.RuntimeFilterSpec)
 		require.Nil(t, build2.RuntimeFilterSpec)
 	})
+}
+
+func TestScalarPublisherPlacement(t *testing.T) {
+	const tag int32 = 7
+	nodes := engine.Nodes{{Id: "a", Addr: "local:6001", Mcpu: 1}, {Id: "b", Addr: "remote:6001", Mcpu: 1}}
+	for _, tc := range []struct {
+		name string
+		scan int
+		keep bool
+	}{
+		{"local scan", 0, true},
+		{"remote scan", 1, true},
+		{"incomplete build", 0, false},
+		{"different board", 0, false},
+		{"lazy producer", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := makeRightSingleTopologyPlan(tag)
+			q.Nodes[1].IsRightJoin = false
+			spec := q.Nodes[1].RuntimeFilterBuildList[0]
+			spec.ScalarPredicate = true
+			c := &Compile{addr: nodes[0].Addr, cnList: nodes, execType: plan2.ExecTypeAP_MULTICN, proc: testutil.NewPlanProcess(t), compiledLocalRuntimeFilterNodes: []int32{1}}
+			c.proc.SetMessageBoard(message.NewMessageBoard())
+			scan := makeRuntimeFilterConsumerScope(tag, nodes[tc.scan])
+			scan.Magic, scan.Proc = Remote, c.proc.NewNoContextChildProc(0)
+			roots := make([]*Scope, 1+len(nodes))
+			roots[0] = scan
+			builds := make([]*hashbuild.HashBuild, len(nodes))
+			for i, node := range nodes {
+				s, b := makeRuntimeFilterProducerScope(tag, node)
+				t.Cleanup(b.Release)
+				b.RuntimeFilterSpec = spec
+				s.Magic, s.Proc = Remote, c.proc.NewNoContextChildProc(0)
+				c.noteCompleteBroadcastBuild(b)
+				roots[i+1], builds[i] = s, b
+			}
+			switch tc.name {
+			case "incomplete build":
+				delete(c.completeBroadcastBuilds, builds[0])
+			case "different board":
+				scan.Proc = testutil.NewPlanProcess(t)
+				scan.Proc.SetMessageBoard(message.NewMessageBoard())
+			case "lazy producer":
+				roots[1].LazyPreScopes = true
+			}
+			require.NoError(t, c.validateLocalRuntimeFilterTopology(q, roots))
+			require.Equal(t, tc.keep, len(scan.DataSource.RuntimeFilterSpecs) == 1)
+			require.Equal(t, tc.keep, len(scan.DataSource.node.RuntimeFilterProbeList) == 1)
+			require.Equal(t, tc.keep, builds[tc.scan].RuntimeFilterSpec != nil)
+			require.Nil(t, builds[1-tc.scan].RuntimeFilterSpec)
+			require.Equal(t, tag, spec.Tag)
+		})
+	}
 }
 
 func TestOptionalRuntimeFilterFallbackSurvivesDataSourceInitialization(t *testing.T) {

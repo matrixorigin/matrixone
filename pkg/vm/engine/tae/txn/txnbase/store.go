@@ -189,4 +189,5 @@ func (store *NoopTxnStore) FillInWorkspaceDeletes(id *model.ID, deletes **nulls.
 func (store *NoopTxnStore) DoneEvent(typ int)                        {}
 func (store *NoopTxnStore) AddEvent(typ int)                         {}
 func (store *NoopTxnStore) WaitEvent(typ int)                        {}
+func (store *NoopTxnStore) ReleaseTables()                           {}
 func (store *NoopTxnStore) WaitWalAndTail(ctx context.Context) error { return nil }

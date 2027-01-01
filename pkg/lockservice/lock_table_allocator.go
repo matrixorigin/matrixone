@@ -82,6 +82,11 @@ type lockTableAllocator struct {
 		sync.RWMutex
 		services   map[string]*serviceBinds
 		lockTables map[uint32]map[uint64]pb.LockTable
+		// See releaseLockTables.
+		nextVersion        uint64
+		forgottenDefChange timestamp.Timestamp
+		recentRoutes       recentRoutes
+		deferredReleases   map[routeKey]pb.LockTable
 	}
 	// retiredServices is a fail-closed tombstone for service identities whose
 	// bind object was removed. A missing bind alone is not evidence that a CN
@@ -401,7 +406,7 @@ func (l *lockTableAllocator) Valid(
 			panic("BUG")
 		}
 
-		current, ok := l.getLockTablesLocked(b.Group)[b.Table]
+		current, ok := l.mu.lockTables[b.Group][b.Table]
 		if !ok ||
 			current.Changed(b) {
 			l.logger.Info("table and service bind changed",
@@ -472,11 +477,7 @@ func (l *lockTableAllocator) GetLatest(groupID uint32, tableID uint64) pb.LockTa
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	m := l.getLockTablesLocked(groupID)
-	if old, ok := m[tableID]; ok {
-		return old
-	}
-	return pb.LockTable{}
+	return l.mu.lockTables[groupID][tableID]
 }
 
 func (l *lockTableAllocator) GetVersion() uint64 {
@@ -711,10 +712,10 @@ func (l *lockTableAllocator) disableTableBindsLocked(
 	// need to keep the binding version.
 	for g, tables := range b.groupTables {
 		for table := range tables {
-			if old, ok := l.getLockTablesLocked(g)[table]; ok &&
+			if old, ok := l.mu.lockTables[g][table]; ok &&
 				old.ServiceID == b.serviceID {
 				old.Valid = false
-				l.getLockTablesLocked(g)[table] = old
+				l.mu.lockTables[g][table] = old
 			}
 		}
 	}
@@ -769,10 +770,10 @@ func (l *lockTableAllocator) disableTableBindsWithoutDelete(b *serviceBinds) {
 	// need to keep the binding version.
 	for g, tables := range b.groupTables {
 		for table := range tables {
-			if old, ok := l.getLockTablesLocked(g)[table]; ok &&
+			if old, ok := l.mu.lockTables[g][table]; ok &&
 				old.ServiceID == b.serviceID {
 				old.Valid = false
-				l.getLockTablesLocked(g)[table] = old
+				l.mu.lockTables[g][table] = old
 			}
 		}
 	}
@@ -784,11 +785,11 @@ func (l *lockTableAllocator) disableGroupTables(groupTables []pb.LockTable, b *s
 	b.Lock()
 	defer b.Unlock()
 	for _, t := range groupTables {
-		if old, ok := l.getLockTablesLocked(t.Group)[t.Table]; ok &&
+		if old, ok := l.mu.lockTables[t.Group][t.Table]; ok &&
 			old.ServiceID == b.serviceID {
 			old.Valid = false
-			l.getLockTablesLocked(t.Group)[t.Table] = old
-			delete(b.groupTables[t.Group], t.Table)
+			l.mu.lockTables[t.Group][t.Table] = old
+			deleteFromGroup(b.groupTables, t)
 		}
 	}
 	if len(groupTables) > 0 {
@@ -901,8 +902,17 @@ func (l *lockTableAllocator) registerBind(binds *serviceBinds, req pb.GetBindReq
 		!binds.isStatus(pb.Status_ServiceLockEnable) {
 		return pb.LockTable{}, nil
 	}
-	if old, ok := l.getLockTablesLocked(req.Group)[req.Table]; ok {
-		return l.tryRebindLocked(binds, req.Group, old, req.Table)
+	if old, ok := l.mu.lockTables[req.Group][req.Table]; ok {
+		bind, pending := l.tryRebindLocked(binds, req.Group, old, req.Table)
+		if pending == nil && bind.Valid {
+			if bind.ServiceID == binds.serviceID {
+				// The owner uses the table again.
+				delete(l.mu.deferredReleases, routeKey{bind.Group, bind.Table})
+			} else {
+				l.mu.recentRoutes.add(bind, time.Now())
+			}
+		}
+		return bind, pending
 	}
 	return l.createBindLocked(binds, req.Group, req.Table, req.OriginTable, req.Sharding), nil
 }
@@ -986,7 +996,7 @@ func (l *lockTableAllocator) createBindLocked(
 		Table:       tableID,
 		OriginTable: originTableID,
 		ServiceID:   binds.serviceID,
-		Version:     l.version,
+		Version:     max(l.version, l.mu.nextVersion),
 		Valid:       true,
 		Sharding:    sharding,
 		Group:       group,
@@ -1008,6 +1018,7 @@ func (l *lockTableAllocator) checkInvalidBinds(ctx context.Context) {
 			l.logger.Debug("check lock service invalid task stopped")
 			return
 		case <-timer.C:
+			l.releaseDeferred(time.Now())
 			timeoutBinds := l.getTimeoutBinds(time.Now())
 			if len(timeoutBinds) > 0 {
 				l.logger.Info("get timeout services",
@@ -1550,9 +1561,19 @@ func (b *serviceBinds) getTablesLocked(group uint32) map[uint64]struct{} {
 	if ok {
 		return m
 	}
-	m = make(map[uint64]struct{}, 1024)
+	m = make(map[uint64]struct{})
 	b.groupTables[group] = m
 	return m
+}
+
+// deleteFromGroup removes the map of a group with its last table. A group is an
+// account, so there can be many.
+func deleteFromGroup[V any](groups map[uint32]map[uint64]V, table pb.LockTable) {
+	tables := groups[table.Group]
+	delete(tables, table.Table)
+	if len(tables) == 0 {
+		delete(groups, table.Group)
+	}
 }
 
 func (l *lockTableAllocator) initServer(cfg morpc.Config) {
@@ -1696,6 +1717,7 @@ func (l *lockTableAllocator) writeBindResponse(cancel context.CancelFunc, resp *
 		return
 	}
 	resp.GetBind.LockTable = bind
+	resp.GetBind.TableDefChangedAt = l.getForgottenDefChange()
 	writeResponse(l.logger, cancel, resp, nil, cs)
 }
 
@@ -1723,6 +1745,7 @@ func (l *lockTableAllocator) handleKeepLockTableBind(
 	cs morpc.ClientSession) {
 	resp.KeepLockTableBind.AllocatorID = l.allocatorID
 	resp.KeepLockTableBind.AllocatorVersion = l.version
+	resp.KeepLockTableBind.CanRelease = true
 	b, active := l.keepLockTableBind(req.KeepLockTableBind.ServiceID)
 	resp.KeepLockTableBind.OK = active
 	if !resp.KeepLockTableBind.OK {
@@ -1742,6 +1765,13 @@ func (l *lockTableAllocator) handleKeepLockTableBind(
 		l.allocatorID, l.version) {
 		// The CN has not yet echoed this allocator's identity and epoch.
 		resp.KeepLockTableBind.OK = false
+		writeResponse(l.logger, cancel, resp, nil, cs)
+		return
+	}
+	if req.KeepLockTableBind.Status == pb.Status_ServiceLockEnable &&
+		len(req.KeepLockTableBind.LockTables) > 0 {
+		resp.KeepLockTableBind.Status = b.getStatus()
+		l.releaseLockTables(b, req.KeepLockTableBind.LockTables, req.KeepLockTableBind.TableDefChangedAt)
 		writeResponse(l.logger, cancel, resp, nil, cs)
 		return
 	}
@@ -1835,7 +1865,7 @@ func (l *lockTableAllocator) getLockTablesLocked(group uint32) map[uint64]pb.Loc
 	if ok {
 		return m
 	}
-	m = make(map[uint64]pb.LockTable, 128)
+	m = make(map[uint64]pb.LockTable)
 	l.mu.lockTables[group] = m
 	return m
 }

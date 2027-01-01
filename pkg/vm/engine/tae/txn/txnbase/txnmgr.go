@@ -407,7 +407,9 @@ func (mgr *TxnManager) loadAndDeleteTxn(
 ) (txnif.AsyncTxn, bool) {
 	if res, ok := mgr.txns.store.LoadAndDelete(id); ok {
 		mgr.txns.waiter.Done()
-		return res.(txnif.AsyncTxn), true
+		txn := res.(txnif.AsyncTxn)
+		txn.GetStore().ReleaseTables()
+		return txn, true
 	}
 	return nil, false
 }
@@ -561,6 +563,23 @@ func (mgr *TxnManager) onPrePrepare(op *OpTxn) {
 	logutil.DoIfDebugEnabled(func() {
 		logutil.Debug("[PrePrepare]", TxnField(op.Txn), zap.Duration("duration", time.Since(now)))
 	})
+}
+
+// runReplayTxn commits a transaction of the log like the queues do. The replay
+// waits for each transaction before the next, so the queues would only add the
+// time to wake up their goroutines.
+func (mgr *TxnManager) runReplayTxn(op *OpTxn) error {
+	if !op.Txn.IsReplay() {
+		panic("only for transactions of the log")
+	}
+	if !mgr.preWal(op) {
+		return nil
+	}
+	if mgr.onWal(op) {
+		mgr.CommitListener.OnEndPrepareWAL(op.Txn)
+	}
+	mgr.apply(op)
+	return nil
 }
 
 func (mgr *TxnManager) onPreparCommit(txn txnif.AsyncTxn) {
@@ -778,21 +797,7 @@ func (mgr *TxnManager) onApply(items ...any) {
 			if !op.applyEnqueuedAt.IsZero() {
 				v2.TxnTNApplyQueueWaitDurationHistogram.Observe(time.Since(op.applyEnqueuedAt).Seconds())
 			}
-			started := time.Now()
-			//Notice that WaitWalAndTail do nothing when op is OpRollback
-			if err := op.Txn.WaitWalAndTail(op.ctx); err != nil {
-				// v0.6 TODO: Error handling
-				panic(err)
-			}
-			if op.Op == OpCommit {
-				v2.TxnTNWaitWalAndTailDurationHistogram.Observe(time.Since(started).Seconds())
-			}
-			if _, injected := objectio.CommitWaitInjected(op.Txn.GetTenantID(), op.Txn.GetID()); injected {
-				duration := time.Millisecond * time.Duration(rand.Intn(10))
-				time.Sleep(duration)
-			}
-
-			mgr.on1PCApply(op)
+			mgr.apply(op)
 		})
 	}
 	logutil.DoIfDebugEnabled(func() {
@@ -903,6 +908,24 @@ func (mgr *TxnManager) Stop() {
 		zap.Bool("is-replay-mode", isReplayMode),
 		zap.Bool("is-write-mode", isWriteMode),
 	)
+}
+
+func (mgr *TxnManager) apply(op *OpTxn) {
+	started := time.Now()
+	//Notice that WaitWalAndTail do nothing when op is OpRollback
+	if err := op.Txn.WaitWalAndTail(op.ctx); err != nil {
+		// v0.6 TODO: Error handling
+		panic(err)
+	}
+	if op.Op == OpCommit {
+		v2.TxnTNWaitWalAndTailDurationHistogram.Observe(time.Since(started).Seconds())
+	}
+	if _, injected := objectio.CommitWaitInjected(op.Txn.GetTenantID(), op.Txn.GetID()); injected {
+		duration := time.Millisecond * time.Duration(rand.Intn(10))
+		time.Sleep(duration)
+	}
+
+	mgr.on1PCApply(op)
 }
 
 func (mgr *TxnManager) onPreWalStage(items ...any) {

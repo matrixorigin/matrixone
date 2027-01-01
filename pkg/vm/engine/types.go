@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,6 +101,7 @@ const (
 	QueryPoolResolutionSharedUnlabeled  QueryPoolResolution = "shared-unlabeled"
 	QueryPoolResolutionPrivilegedAny    QueryPoolResolution = "privileged-any"
 	QueryPoolResolutionNoMatch          QueryPoolResolution = "no-match"
+	QueryPoolResolutionComputeGroup     QueryPoolResolution = "compute-group"
 )
 
 type ResolvedQueryPool struct {
@@ -130,8 +132,16 @@ func PlanDefToCstrDef(tableDef *plan.TableDef) *ConstraintDef {
 	for _, def := range planDefs {
 		switch defVal := def.GetDef().(type) {
 		case *plan.TableDef_DefType_Properties:
+			raw := defVal.Properties.GetProperties()
+			configs := make([]*plan.Property, 0, len(raw))
+			for _, p := range raw {
+				if p != nil && strings.EqualFold(p.GetKey(), "schema_extra") {
+					continue
+				}
+				configs = append(configs, p)
+			}
 			c.Cts = append(c.Cts, &StreamConfigsDef{
-				Configs: defVal.Properties.GetProperties(),
+				Configs: configs,
 			})
 		}
 	}
@@ -170,15 +180,26 @@ var PlanDefsToExeDefs = func(tableDef *plan.TableDef) ([]TableDef, *api.SchemaEx
 	planDefs := tableDef.GetDefs()
 	var exeDefs []TableDef
 	var propDef *PropertiesDef
+	var nextColSeqnum uint32
 	for _, def := range planDefs {
 		switch defVal := def.GetDef().(type) {
 		case *plan.TableDef_DefType_Properties:
-			properties := make([]Property, len(defVal.Properties.GetProperties()))
-			for i, p := range defVal.Properties.GetProperties() {
-				properties[i] = Property{
+			properties := make([]Property, 0, len(defVal.Properties.GetProperties()))
+			for _, p := range defVal.Properties.GetProperties() {
+				if p.GetKey() == "schema_extra" {
+					var carried api.SchemaExtra
+					if err := carried.Unmarshal([]byte(p.GetValue())); err != nil {
+						return nil, nil, err
+					}
+					if carried.NextColSeqnum > nextColSeqnum {
+						nextColSeqnum = carried.NextColSeqnum
+					}
+					continue
+				}
+				properties = append(properties, Property{
 					Key:   p.GetKey(),
 					Value: p.GetValue(),
-				}
+				})
 			}
 			propDef = &PropertiesDef{Properties: properties}
 			exeDefs = append(exeDefs, propDef)
@@ -189,7 +210,6 @@ var PlanDefsToExeDefs = func(tableDef *plan.TableDef) ([]TableDef, *api.SchemaEx
 		propDef = &PropertiesDef{Properties: make([]Property, 0)}
 		exeDefs = append(exeDefs, propDef)
 	}
-	var nextColSeqnum uint32
 	if features.IsSchemaEvolved(tableDef.FeatureFlag) {
 		var nonRowIDCols uint32
 		for _, col := range tableDef.Cols {
@@ -1490,12 +1510,20 @@ type ReaderMembershipFilter struct {
 	// Nil retains early-column behavior for callers without staged metadata;
 	// empty means the scan has no predicate besides the membership.
 	PredicateColumns []int
+	// SelectBoth may evaluate the whole predicate chain and membership on
+	// pinned, unfiltered early columns. On success rows is a borrowed sorted
+	// list of physical survivors and tested counts keys reaching membership.
+	// On decline the reader runs Select followed by the ordinary predicates.
+	SelectBoth func(*batch.Batch, []int) (rows []int64, tested int, ok bool)
 	// PredicatesTotal permits early rejection only for a proven total chain.
 	// Custom callbacks and unknown/fallible predicates preserve their order.
 	PredicatesTotal       bool
 	Select                ReaderSelection
 	InputRows, OutputRows int64
 	scratch               *ReaderMembershipScratch
+	// SortedBlock, when requested, applies only during Select on the
+	// current persisted block. The scan proves it tests the leading key.
+	SortedBlock *bool
 }
 
 // ReaderMembershipScratch belongs to the sequential prepared scan, never to a

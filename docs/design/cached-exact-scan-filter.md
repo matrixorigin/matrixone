@@ -98,6 +98,33 @@ Q5 was slower in 10 of 12 pairs. The 95% interval across layouts was
 −3.1 to +12.1 ms. Switching implementations in one binary gave 542.6 ms
 and 539.8 ms, respectively. The discrepancy remains unexplained.
 
+### Selection words for small dictionaries
+
+[PR #36908](https://github.com/matrixorigin/matrixone/pull/36908) reduces
+the work of testing a constant against a dictionary column. The scan
+evaluates the comparisons once per dictionary entry. A byte at each
+entry's index records whether that value passed every comparison.
+
+On ARM64 with Go 1.27 or later and `GOEXPERIMENT=simd`, up to 16 answers
+fit in a single lookup table. For a complete 64-row word with more than
+16 rows selected, `andExactDict16` looks up four groups of 16 row codes.
+Each answer is zero or one. Shifting each answer into its own bit
+position before summing produces a mask in row order without carries.
+Unused entries are zero. Codes outside the table, including the NULL
+code `0xff`, also return zero. Intersecting the mask with the incoming
+selection keeps previously rejected rows out of the result.
+
+Sparse words visit only the set bits. The scalar loop handles a partial
+final word, dictionaries with more than 16 entries and builds without
+the ARM64 kernel. `TestExactScanDictionaryPrefix` checks where the scalar
+loop resumes. `TestExactScanDictionaryMask` checks the row positions.
+
+In the single-CN ARM64 SF100 comparison, Q6 used the lookup for the
+11 discount values. The 50 quantity values stayed on the scalar path.
+Across four paired starts, mean Q6 time fell from 164.09 to 145.01 ms.
+Q21 rose from 406.42 to 411.68 ms with identical plans and zero calls
+to the dictionary loop. The comparison in #36908 lists all seven queries.
+
 ## Ownership, bounds, and observability
 
 IOVector scope owns every cache lease. ObjectIO's bound vector views terminate

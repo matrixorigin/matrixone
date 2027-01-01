@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 
 	"sync"
 
@@ -174,7 +175,21 @@ func (ctl *replayCtl) Duration() time.Duration {
 	return ctl.doneTime.Sub(ctl.startTime)
 }
 
+// The log is read this far ahead of the transaction that is applied. The further,
+// the more tables are loaded at the same time.
+const (
+	replayWindowTxns  = 1 << 14
+	replayWindowBytes = 64 << 20
+)
+
+// replayTask is a transaction in the log that is not applied yet.
+type replayTask struct {
+	cmd  *txnbase.TxnCmd
+	size int64 // counts for replayWindowBytes
+}
+
 type WalReplayer struct {
+	window        *semaphore.Weighted
 	db            *DB
 	maxTs         types.TS
 	once          sync.Once
@@ -202,6 +217,7 @@ func newWalReplayer(
 	lsn uint64,
 ) *WalReplayer {
 	replayer := &WalReplayer{
+		window:               semaphore.NewWeighted(replayWindowBytes),
 		db:                   db,
 		fromTS:               fromTS,
 		lsn:                  lsn,
@@ -295,7 +311,6 @@ func (replayer *WalReplayer) Schedule(
 		replayer,
 		mode,
 		func() {
-			replayer.db.usageMemo.EstablishFromCKPs()
 			replayer.db.Catalog.ReplayTableRows()
 			if onDone != nil {
 				onDone()
@@ -303,11 +318,11 @@ func (replayer *WalReplayer) Schedule(
 		},
 	)
 	ctx, ctl.causeCancel = context.WithCancelCause(ctx)
-	go replayer.runReplay(ctx, ctl, make(chan *txnbase.TxnCmd, 100))
+	go replayer.runReplay(ctx, ctl, make(chan replayTask, replayWindowTxns))
 	return
 }
 
-func (replayer *WalReplayer) runReplay(ctx context.Context, ctl *replayCtl, cmdQueue chan *txnbase.TxnCmd) {
+func (replayer *WalReplayer) runReplay(ctx context.Context, ctl *replayCtl, cmdQueue chan replayTask) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go replayer.applyReplayTxnLoop(cmdQueue, &wg)
@@ -317,7 +332,7 @@ func (replayer *WalReplayer) runReplay(ctx context.Context, ctl *replayCtl, cmdQ
 		if queueClosed {
 			return
 		}
-		cmdQueue <- txnbase.NewEndCmd()
+		cmdQueue <- replayTask{cmd: txnbase.NewEndCmd()}
 		close(cmdQueue)
 		queueClosed = true
 		wg.Wait()
@@ -351,6 +366,8 @@ func (replayer *WalReplayer) runReplay(ctx context.Context, ctl *replayCtl, cmdQ
 
 	err = replayer.db.Wal.Replay(ctx, replayer.MakeReplayHandle(cmdQueue), ctl.GetMode, nil)
 	closeQueueAndWait()
+	opened := replayer.db.Catalog.StopReplayTables()
+	logutil.Info("Wal-Replay-Open-Tables", zap.Int("count", opened))
 	if err == nil {
 		err = replayer.postReplayWal()
 	}
@@ -362,7 +379,7 @@ func (replayer *WalReplayer) MaxLSN() uint64 {
 }
 
 func (replayer *WalReplayer) MakeReplayHandle(
-	sender chan<- *txnbase.TxnCmd,
+	sender chan<- replayTask,
 ) wal.ApplyHandle {
 	return func(
 		group uint32, lsn uint64, payload []byte, typ uint16, info any,
@@ -385,18 +402,31 @@ func (replayer *WalReplayer) MakeReplayHandle(
 		}
 		txnCmd := entry.(*txnbase.TxnCmd)
 		txnCmd.Lsn = lsn
-		sender <- txnCmd
+		if txnCmd.PrepareTS.GE(&replayer.fromTS) {
+			var changed *model.Tree
+			if txnCmd.Memo != nil {
+				changed = txnCmd.Memo.GetDirty()
+			}
+			replayer.db.Catalog.PrefetchReplayTables(txnCmd.Cmds, changed)
+		}
+		// A transaction that is larger than the window waits until it is alone.
+		task := replayTask{cmd: txnCmd, size: min(int64(len(payload)), replayWindowBytes)}
+		if err := replayer.window.Acquire(context.Background(), task.size); err != nil {
+			panic(err)
+		}
+		sender <- task
 		return driver.RE_Nomal
 	}
 }
 
 func (replayer *WalReplayer) applyReplayTxnLoop(
-	receiver <-chan *txnbase.TxnCmd,
+	receiver <-chan replayTask,
 	wg *sync.WaitGroup,
 ) {
 	defer wg.Done()
 	for {
-		txnCmd := <-receiver
+		task := <-receiver
+		txnCmd := task.cmd
 		if txnCmd.IsEnd() {
 			break
 		}
@@ -406,6 +436,7 @@ func (replayer *WalReplayer) applyReplayTxnLoop(
 			replayer.maxLSN.Store(txnCmd.Lsn)
 		}
 		txnCmd.Close()
+		replayer.window.Release(task.size)
 		replayer.applyDuration += time.Since(t0)
 	}
 }
@@ -459,11 +490,11 @@ func (replayer *WalReplayer) OnReplayTxn(cmd txnif.TxnCmd, lsn uint64) {
 }
 
 type replayCommitter interface {
-	Commit(context.Context) error
+	CommitReplay(context.Context) error
 }
 
 func commitReplayTxn(ctx context.Context, txn replayCommitter) {
-	if err := txn.Commit(ctx); err != nil {
+	if err := txn.CommitReplay(ctx); err != nil {
 		panic(err)
 	}
 }

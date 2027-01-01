@@ -16,6 +16,7 @@ package tables
 
 import (
 	"context"
+	"math"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -133,6 +134,32 @@ func (node *memoryNode) getDuplicatedRowsLocked(
 		rowInWindow,
 		skipFn,
 		mp)
+}
+
+// rowsWithKey returns a range that has all rows that the transaction can see and
+// that have the key, as a prefix, in the column. It returns false if the index
+// is not on the column.
+func (node *memoryNode) rowsWithKey(txn txnif.TxnReader, col *catalog.ColDef, key []byte) (from, to int, ok bool) {
+	schema := node.writeSchema
+	if !schema.HasPK() || schema.IsSecondaryIndexTable() || !col.IsRealPrimary() ||
+		schema.GetSingleSortKey().SeqNum != col.SeqNum {
+		return 0, 0, false
+	}
+	node.object.RLock()
+	defer node.object.RUnlock()
+	// Appends fill the index before they prepare. The wait keeps this right if
+	// they do it later, and the scan of the rows needs it anyway.
+	node.object.appendMVCC.WaitCommittingLocked(txn)
+	first, end := uint32(math.MaxUint32), uint32(0)
+	node.pkIndex.SearchPrefix(key, func(rows []uint32) {
+		for _, row := range rows {
+			first, end = min(first, row), max(end, row+1)
+		}
+	})
+	if end == 0 {
+		return 0, 0, true
+	}
+	return int(first), int(end), true
 }
 
 func (node *memoryNode) Rows() (uint32, error) {
@@ -381,12 +408,12 @@ func (node *memoryNode) validateAppendLayout(bat *batch.BatchWithDeletes, source
 		if vec.Length() != rows {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q", col.Name)
 		}
-		if !objectio.HistoricalColumnTypeCompatible(*vec.GetType(), col.Type) {
+		if !objectio.AppendColumnTypeCompatible(*vec.GetType(), col.Type) {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q: expected type %#v, got %#v", col.Name, col.Type, *vec.GetType())
 		}
 		if source != schema {
 			if dst, present := schema.SeqnumMap[col.SeqNum]; present {
-				if !objectio.HistoricalColumnTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
+				if !objectio.AppendColumnTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
 					return nil, nil, moerr.NewInternalErrorNoCtxf("append column %q changed type at sequence %d", col.Name, col.SeqNum)
 				}
 			} else if !col.PhyAddr && uint32(col.SeqNum) >= schema.Extra.NextColSeqnum {
@@ -520,6 +547,9 @@ func (node *memoryNode) ApplyAppendAtLocked(bat *batch.BatchWithDeletes, offset 
 			continue
 		}
 		src := sourceVector(col)
+		if err := reserveAppend(data.Vecs[idx], src, end); err != nil {
+			return err
+		}
 		if canInstallAppendInPlace(data.Vecs[idx], src, end) {
 			continue
 		}
@@ -566,6 +596,43 @@ func extendAppendVector(dest *vector.Vector, end int) error {
 	return nil
 }
 
+// reserveAppend makes room in dst to install src with canInstallAppendInPlace.
+// It changes no value and not the length, so the rows stay valid if it fails.
+func reserveAppend(dst, src *vector.Vector, end int) error {
+	if dst.IsConst() || dst.IsDict() {
+		return nil
+	}
+	if words := dst.GetNulls().GetBitmap().CapWords(); words < (end+63)/64 {
+		// It must not grow by one word at a time, because that copies it each time.
+		if err := dst.GetNulls().GetBitmap().Reserve(max(end, 2*64*words)); err != nil {
+			return err
+		}
+	}
+	return dst.PreExtendWithArea(max(end-dst.Length(), 0), appendAreaSize(src), dst.MPool())
+}
+
+// appendAreaSize returns how many bytes the values of src need in an area.
+func appendAreaSize(src *vector.Vector) int {
+	if src == nil || src.IsConstNull() || len(src.GetArea()) == 0 {
+		return 0
+	}
+	if src.IsConst() {
+		if size := len(src.GetBytesAt(0)); size > types.VarlenaInlineSize {
+			return size * src.Length()
+		}
+		return 0
+	}
+	total := 0
+	for row := range src.Length() {
+		if !src.IsNull(uint64(row)) {
+			if size := len(src.GetBytesAt(row)); size > types.VarlenaInlineSize {
+				total += size
+			}
+		}
+	}
+	return total
+}
+
 // A patch can use the live vector if its row slots, NULL bitmap and varlena
 // area already have enough capacity. The payload owns separate source backing.
 func canInstallAppendInPlace(dst, src *vector.Vector, end int) bool {
@@ -579,25 +646,7 @@ func canInstallAppendInPlace(dst, src *vector.Vector, end int) bool {
 	if !hasBitmapRoom && (src.IsConstNull() || src.GetNulls().Any()) {
 		return false
 	}
-	if len(src.GetArea()) == 0 {
-		return true
-	}
-	area := dst.GetArea()
-	remaining := cap(area) - len(area)
-	if src.IsConst() {
-		return len(src.GetBytesAt(0)) <= remaining/src.Length()
-	}
-	for row := range src.Length() {
-		if !src.IsNull(uint64(row)) {
-			if size := len(src.GetBytesAt(row)); size > types.VarlenaInlineSize {
-				remaining -= size
-				if remaining < 0 {
-					return false
-				}
-			}
-		}
-	}
-	return true
+	return appendAreaSize(src) <= cap(dst.GetArea())-len(dst.GetArea())
 }
 
 func copyAppendRows(dst, src *vector.Vector, offset int) error {

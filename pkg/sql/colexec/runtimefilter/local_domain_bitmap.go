@@ -245,7 +245,8 @@ type LocalDomainProbe struct {
 	// bloomForGood: the trial is over for this worker, or there is none.
 	bloomForGood bool
 	decided      bool
-	_            [8]byte
+	sortedBlock  bool
+	ordered      *docfilter.CbitmapFilter
 }
 
 // LocalDomainBitmapStats are one worker's counters. Decided is 1 for the worker
@@ -287,6 +288,11 @@ func localDomainTested(ok bool) LocalDomainTestResult {
 func (d *LocalDomain) NewProbe(bloom *bloomfilter.BlockedFilter) *LocalDomainProbe {
 	b := &d.bitmap
 	p := &LocalDomainProbe{domain: d, bloom: bloom, bloomForGood: !b.planned}
+	// Wait observed the last Complete. Both representations are immutable
+	// until all probes have stopped.
+	if o := d.ordered; o != nil && o.ready && bloom != nil {
+		p.ordered = o.filter
+	}
 	if b.planned {
 		// A probe added after a fill collected the flags sees its
 		// announcement: the lock orders the two.
@@ -314,12 +320,41 @@ func (p *LocalDomainProbe) Stats() LocalDomainBitmapStats {
 // WantsRowsRead reports whether Test uses its argument read.
 func (p *LocalDomainProbe) WantsRowsRead() bool { return !p.bloomForGood }
 
+// PreferSelected reports whether gathering count keys costs less than a
+// full probe. Call it only after the probe has settled on the Bloom filter.
+// Keep the quarter limit for small filters. With larger filters the worst
+// measured case without runs saved 18% at a third but under 10% at two
+// fifths, including mask conversion and gathering.
+func (p *LocalDomainProbe) PreferSelected(keys *vector.Vector, count int) bool {
+	n := keys.Length()
+	if count <= n/4 {
+		return true
+	}
+	if count > n/3 || p.bloom.Bytes() <= localDomainSmallFilterBytes {
+		return false
+	}
+	// Sample only where the limit could change. The full probe keeps
+	// compacting runs when at most half the first chunk starts a run.
+	sampled, runs := docfilter.DistinctNeighbors(keys, localDomainRunSample)
+	return runs*2 > sampled
+}
+
+// TestSelected tests rows by rank only once the bloom filter can no longer
+// be overwritten. During a bitmap trial, fill or use, fall back to Test so
+// that its coordination, cancellation and usage counts are unchanged.
+func (p *LocalDomainProbe) TestSelected(vec *vector.Vector, rows []int64, mask []uint8) bool {
+	return p.bloomForGood && p.bloom.TestSelectedInto(vec, rows, mask)
+}
+
 // Test writes to mask, for each row of vec, 1 if its key may be a build key
 // and 0 if it is not. read is the number of rows this worker's scan has read so
 // far, whether or not they reached a test. ctx ends the wait for a fill, and a
 // fill that has not begun to write. idle, if not nil, is told of the wait.
 func (p *LocalDomainProbe) Test(ctx context.Context, vec *vector.Vector, mask []uint8, read int64, idle LocalDomainIdle) LocalDomainTestResult {
 	if p.bloomForGood {
+		if p.ordered != nil && (p.sortedBlock || vec.GetSorted()) && p.testOrdered(vec, mask) {
+			return LocalDomainTested
+		}
 		return localDomainTested(p.bloom.TestFixedVectorInto(vec, mask))
 	}
 	b := &p.domain.bitmap
