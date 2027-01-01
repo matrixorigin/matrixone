@@ -28,8 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
-	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,7 +46,7 @@ const (
 //   - the low-NDV join selects broadcast rather than shuffle;
 //   - an admitted control returns the correct joined-row count;
 //   - a larger build is rejected before it can exceed the hard query budget;
-//   - the rejected broadcast build never enters spill and leaves the CN usable.
+//   - the CN remains usable after the rejection.
 //
 // The grouped child preserves the incident's build-side Aggregate. The low-NDV
 // key keeps the physical topology independent of SQL predicate ordering and
@@ -182,8 +180,8 @@ func TestIssue25782BroadcastHashBuildFailsClosedUnderHardBudget(t *testing.T) {
 	execJoinSpillSQL(t, ctx, conn, `set session optimizer_hints = "forceOneCN=1,joinOrdering=1,determineShuffle=1"`)
 	checkBroadcastPlan()
 
-	spillBefore := promtestutil.ToFloat64(
-		metricv2.HashBuildSpillDepthCounter.WithLabelValues("spill", "1"))
+	// Other queries on this CN can spill concurrently. The operator-local
+	// no-spill assertion lives in TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget.
 	// SELECT metadata is staged before pipeline execution. Depending on packet
 	// buffering, the driver can therefore surface the terminal build error from
 	// QueryContext or from Rows.Next/Err. The blocking root makes the no-row
@@ -205,9 +203,6 @@ func TestIssue25782BroadcastHashBuildFailsClosedUnderHardBudget(t *testing.T) {
 	require.Equal(t, uint16(moerr.ER_ENGINE_OUT_OF_MEMORY), mysqlErr.Number)
 	require.Equal(t, [5]byte{'H', 'Y', '0', '0', '0'}, mysqlErr.SQLState)
 	require.ErrorContains(t, err, "resource exhausted: hash build memory budget exceeded")
-	require.Equal(t, spillBefore, promtestutil.ToFloat64(
-		metricv2.HashBuildSpillDepthCounter.WithLabelValues("spill", "1")),
-		"broadcast budget rejection must not create a spill payload")
 
 	var healthy int
 	require.NoError(t, conn.QueryRowContext(ctx, "select 1").Scan(&healthy))

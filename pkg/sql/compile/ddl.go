@@ -38,6 +38,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/catalog/mvdefinition"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
@@ -909,12 +910,14 @@ func indexBaseColumnType(tableDef *plan.TableDef, indexDef *plan.IndexDef) types
 
 func validateAlterForeignKeyNameActions(
 	ctx context.Context,
-	existing map[string]bool,
+	existing []*plan.ForeignKeyDef,
 	actions []*plan.AlterTable_Action,
 ) error {
 	current := make(map[string]bool, len(existing))
-	for name := range existing {
-		current[name] = true
+	for _, fk := range existing {
+		if fk.Name != "" {
+			current[fk.Name] = true
+		}
 	}
 
 	for _, action := range actions {
@@ -1031,6 +1034,57 @@ func initSQLRenameOf(reqs []*api.AlterTableReq, dbName, tblName string) (compile
 	return r, renamed
 }
 
+func (c *Compile) renameIndex(table *plan.TableDef, old, next string) error {
+	var member *plan.IndexDef
+	for _, idx := range table.Indexes {
+		if idx.IndexName == old {
+			member = idx
+			break
+		}
+	}
+	if member == nil {
+		return moerr.NewErrKeyDoesNotExist(c.proc.Ctx, old, table.Name)
+	}
+	async, err := checkValidIndexCdcByIndexdef(member)
+	if err != nil {
+		return err
+	}
+	if async {
+		if err := iscp.RenameIndexJob(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(),
+			table.TblId, old, next, c.drainIndexJob); err != nil {
+			return err
+		}
+	}
+	cron, err := checkValidIndexUpdateByIndexdef(member)
+	if err != nil {
+		return err
+	}
+	opts := executor.StatementOption{}.WithDisableLog()
+	if cron {
+		account, err := defines.GetAccountId(c.proc.Ctx)
+		if err != nil {
+			return err
+		}
+		sql := fmt.Sprintf("update mo_catalog.mo_index_update set index_name = %s where account_id = %d and table_id = %d and index_name = %s",
+			sqlquote.String(next), account, table.TblId, sqlquote.String(old))
+		if err := c.runSqlWithAccountIdAndOptions(sql, int32(catalog.System_Account), opts); err != nil {
+			return err
+		}
+	}
+	sql := fmt.Sprintf("update mo_catalog.mo_indexes set name = %s where table_id = %d and name = %s",
+		sqlquote.String(next), table.TblId, sqlquote.String(old))
+	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, opts)
+	if err != nil {
+		return err
+	}
+	defer result.Close()
+	if result.AffectedRows == 0 {
+		return moerr.NewInternalErrorf(c.proc.Ctx, "missing catalog rows for index %q on table %d", old, table.TblId)
+	}
+	plan2.ApplyIndexRename(table.Indexes, old, next)
+	return nil
+}
+
 func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCleanup) error {
 	qry := s.Plan.GetDdl().GetAlterTable()
 	dbName := qry.Database
@@ -1101,32 +1155,25 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		Cts: []engine.Constraint{},
 	}
 
-	if qry.GetCopyTableDef() != nil {
-		oldCt = engine.PlanDefToCstrDef(qry.GetCopyTableDef())
+	// A replacement already contains the final constraints. Validate ADD and
+	// DROP against the original schema, before applying either action.
+	var originalFKs []*plan.ForeignKeyDef
+	if qry.CopyTableDef != nil {
+		oldCt = engine.PlanDefToCstrDef(qry.CopyTableDef)
+		originalFKs = oTableDef.Fkeys
 	} else {
 		oldCt, err = GetConstraintDef(c.proc.Ctx, rel)
 		if err != nil {
 			return err
 		}
-	}
-
-	/*
-		collect old fk names.
-		ForeignKeyDef.Name may be empty in previous design.
-		So, we only use ForeignKeyDef.Name that is no empty.
-	*/
-	oldFkNames := make(map[string]bool)
-	for _, ct := range oldCt.Cts {
-		switch t := ct.(type) {
-		case *engine.ForeignKeyDef:
-			for _, fkey := range t.Fkeys {
-				if len(fkey.Name) != 0 {
-					oldFkNames[fkey.Name] = true
-				}
+		for _, ct := range oldCt.Cts {
+			if fk, ok := ct.(*engine.ForeignKeyDef); ok {
+				originalFKs = fk.Fkeys
+				break
 			}
 		}
 	}
-	if err := validateAlterForeignKeyNameActions(c.proc.Ctx, oldFkNames, qry.Actions); err != nil {
+	if err := validateAlterForeignKeyNameActions(c.proc.Ctx, originalFKs, qry.Actions); err != nil {
 		return err
 	}
 	pessimistic := c.proc.GetTxnOperator().Txn().IsPessimistic()
@@ -1415,8 +1462,8 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		case *plan.AlterTable_Action_AddIndex:
 			hasUpdateConstraints = true
 
-			indexInfo := act.AddIndex.IndexInfo // IndexInfo is named same as planner's IndexInfo
-			indexTableDef := act.AddIndex.IndexInfo.TableDef
+			indexInfo := plan2.DeepCopyCreateTable(act.AddIndex.IndexInfo)
+			indexTableDef := indexInfo.TableDef
 
 			if isTemp {
 				session := c.proc.GetSession()
@@ -1540,6 +1587,14 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				for _, def := range indexInfo.IndexTables {
 					addTemporaryIndexAlias(c.proc.GetSession(), dbName, def.Name, def.Name)
 				}
+			}
+		case *plan.AlterTable_Action_RenameIndex:
+			rename := act.RenameIndex
+			if rename.OldName != rename.NewName {
+				if err := c.renameIndex(oTableDef, rename.OldName, rename.NewName); err != nil {
+					return err
+				}
+				hasUpdateConstraints = true
 			}
 		case *plan.AlterTable_Action_AlterIndex:
 			hasUpdateConstraints = true
@@ -1867,6 +1922,28 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		}
 	}
 
+	// A column replacement and an index action publish the same constraint
+	// set. Take the final key parts from the planner, keeping execution-time
+	// visibility, physical names and plugin parameters. Both lists apply ADD
+	// and DROP in statement order.
+	if hasDefReplace && hasUpdateConstraints {
+		planned := qry.CopyTableDef.Indexes
+		if len(planned) != len(oTableDef.Indexes) {
+			return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+		}
+		for i, idx := range oTableDef.Indexes {
+			final := planned[i]
+			if idx.IndexName != final.IndexName || idx.IndexAlgoTableType != final.IndexAlgoTableType {
+				return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+			}
+			idx.Parts = final.Parts
+			idx.IncludedColumns = final.IncludedColumns
+			if catalog.IsRegularIndexAlgo(idx.IndexAlgo) {
+				idx.IndexAlgoParams = final.IndexAlgoParams
+			}
+		}
+	}
+
 	// reset origin table's constraint
 	for _, fkey := range oTableDef.Fkeys {
 		// For compatibility, regenerate constraint names written by older
@@ -1909,8 +1986,12 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 	// add requests that require exactly-once execution semantics
 	if hasDefReplace {
 		// replace def take the very first place
+		replacement := *qry.GetCopyTableDef()
+		if hasUpdateConstraints {
+			replacement.Indexes = oTableDef.Indexes
+		}
 		reqs = append([]*api.AlterTableReq{
-			api.NewReplaceDefReq(did, tid, qry.GetCopyTableDef()),
+			api.NewReplaceDefReq(did, tid, &replacement),
 		}, reqs...)
 	}
 
@@ -1942,6 +2023,15 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		if req.Kind == api.AlterKind_RenameTable {
 			op, ok := req.Operation.(*api.AlterTableReq_RenameTable)
 			if ok {
+				if err = iscp.MarkJobsErrorBySourceTable(
+					c.proc.Ctx,
+					c.proc.GetService(),
+					c.proc.GetTxnOperator(),
+					req.TableId,
+					"source table was renamed",
+				); err != nil {
+					return err
+				}
 				// iscp
 				err = iscp.RenameSrcTable(c.proc.Ctx,
 					c.proc.GetService(),
@@ -3292,7 +3382,6 @@ func (s *Scope) CreateView(c *Compile) error {
 	defer s.ScopeAnalyzer.Stop()
 
 	qry := s.Plan.GetDdl().GetCreateView()
-
 	// convert the plan's cols to the execution's cols
 	planCols := qry.GetTableDef().GetCols()
 	exeCols := engine.PlanColsToExeCols(planCols)
@@ -3412,8 +3501,29 @@ func (s *Scope) CreateView(c *Compile) error {
 		)
 		return err
 	}
+	isMaterializedView := plan2.IsMaterializedViewTableDef(qry.GetTableDef())
+	if isMaterializedView {
+		// CreateView has a physical-table path for materialized views, but it
+		// does not go through CreateTable's auto-increment setup. The storage
+		// engine adds the hidden fake primary key, so initialize its sequence
+		// before the ISCP consumer can issue the first refresh insert.
+		if err = maybeCreateAutoIncrement(
+			c.proc.Ctx,
+			c.proc.GetService(),
+			dbSource,
+			qry.GetTableDef(),
+			c.proc.GetTxnOperator(),
+			nil,
+		); err != nil {
+			return err
+		}
+		if err = c.createMaterializedViewDefinition(dbSource, qry.GetTableDef()); err != nil {
+			return err
+		}
+
+	}
 	// A property graph is created through this path and has no view metadata.
-	if qry.GetTableDef().GetViewSql() == nil {
+	if qry.GetTableDef().GetViewSql() == nil && !isMaterializedView {
 		return nil
 	}
 	if err = c.persistViewDependencies(dbSource, dbName, qry.GetTableDef()); err != nil {
@@ -3428,6 +3538,53 @@ func (s *Scope) CreateView(c *Compile) error {
 		}
 	}
 	return checkCreateViewSchemaEvolution(c, dbSource, dbName, viewName)
+}
+
+func (s *Scope) RefreshMaterializedView(c *Compile) error {
+	if s.ScopeAnalyzer == nil {
+		s.ScopeAnalyzer = NewScopeAnalyzer()
+	}
+	s.ScopeAnalyzer.Start()
+	defer s.ScopeAnalyzer.Stop()
+
+	qry := s.Plan.GetDdl().GetRefreshMaterializedView()
+	if qry == nil {
+		return moerr.NewInternalError(c.proc.Ctx, "missing materialized view refresh plan")
+	}
+	dbName, viewName := qry.GetDatabase(), qry.GetName()
+	if err := lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
+		return err
+	}
+	if err := lockMoTable(c, dbName, viewName, lock.LockMode_Exclusive); err != nil {
+		return err
+	}
+	dbSource, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
+	if err != nil {
+		return convertDBEOB(c.proc.Ctx, err, dbName)
+	}
+	relation, err := dbSource.Relation(c.proc.Ctx, viewName, nil)
+	if err != nil {
+		return err
+	}
+	tableDef := relation.GetTableDef(c.proc.Ctx)
+	if !plan2.IsMaterializedViewTableDef(tableDef) {
+		return moerr.NewNotSupportedf(c.proc.Ctx, "%s.%s is not a materialized view", dbName, viewName)
+	}
+	d, err := mvdefinition.FromTable(tableDef)
+	if err != nil {
+		return err
+	}
+	if d.Timing != "demand" || d.Method != "complete" {
+		return moerr.NewNotSupported(c.proc.Ctx, "manual REFRESH requires COMPLETE ON DEMAND")
+	}
+	info, err := iscp.MaterializedViewInfo(d)
+	if err != nil {
+		return err
+	}
+	refreshContext, cancel := context.WithTimeout(c.proc.Ctx, time.Hour)
+	defer cancel()
+	return iscp.RefreshMaterializedView(refreshContext, c.e, c.proc.GetService(), c.proc.GetTxnOperator(), info, nil)
+
 }
 
 var checkIndexInitializable = func(dbName string, tblName string) bool {
@@ -4446,6 +4603,26 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		}
 	}
 
+	if truncate.IsDelete {
+		preserve, err := c.hasMaterializedViewDependent(accountID, oldID)
+		if err != nil {
+			return err
+		}
+		if preserve {
+			// DELETE is a data change. Replacing a referenced physical relation
+			// would invalidate both ON CHANGE and ON DEMAND definitions. This
+			// check follows the source catalog lock, which also serializes CREATE
+			// MV; WHERE TRUE keeps the nested delete on its row-based path.
+			result, err := c.runSqlWithResult(fmt.Sprintf("DELETE FROM %s WHERE TRUE", sqlquote.QualifiedIdent(db, table)), int32(accountID))
+			if err != nil {
+				return err
+			}
+			defer result.Close()
+			c.addAffectedRows(result.AffectedRows)
+			return nil
+		}
+	}
+
 	replacementAdmission := dropLifecycleAdmission{}
 	if scalarAdmission != nil {
 		replacementAdmission = *scalarAdmission
@@ -4788,6 +4965,10 @@ func (c *Compile) deleteRolePrivilegesForDroppedRelation(objectID uint64) error 
 		fmt.Sprintf(deleteMoRolePrivsWithObjectIdFormat, objectID),
 		executor.StatementOption{}.WithDisableLog(),
 	)
+}
+
+func (c *Compile) deleteTableIndexMetadata(tableID uint64) error {
+	return c.runSqlWithOptions(fmt.Sprintf(deleteMoIndexesWithTableIdFormat, tableID), executor.StatementOption{}.WithDisableLog())
 }
 
 func (c *Compile) dropIndexChildRelation(
@@ -5206,6 +5387,17 @@ func (s *Scope) dropTableSingleResolved(
 			return err
 		}
 	}
+	if !isTemp && !isView {
+		if err = iscp.MarkJobsErrorBySourceTable(
+			c.proc.Ctx,
+			c.proc.GetService(),
+			c.proc.GetTxnOperator(),
+			droppedRelationID,
+			"source table was dropped",
+		); err != nil {
+			return err
+		}
+	}
 
 	// Check if the table is a CCPR shared table
 	if !isTemp && !isView && !isSource {
@@ -5314,6 +5506,42 @@ func (s *Scope) dropTableSingleResolved(
 		}
 	}
 
+	// Unregister the source-table ISCP job before deleting its materialized result.
+	if plan2.IsMaterializedViewTableDef(qry.GetTableDef()) {
+		if err = DeleteMaterializedViewTask(c, qry.Database, qry.Table, qry.GetTableDef().GetTblId()); err != nil {
+			return err
+		}
+		stateTable, stateErr := materializedViewStateTableFromDef(qry.GetTableDef())
+		if stateErr != nil {
+			return stateErr
+		}
+		if stateTable != "" {
+			var stateRel engine.Relation
+			if stateRel, stateErr = dbSource.Relation(c.proc.Ctx, stateTable, nil); stateErr != nil {
+				if !moerr.IsMoErrCode(stateErr, moerr.ErrNoSuchTable) {
+					return stateErr
+				}
+			} else {
+				owner, ownerErr := mvdefinition.StateOwner(stateRel.GetTableDef(c.proc.Ctx))
+				d, defErr := mvdefinition.FromTable(qry.GetTableDef())
+				if ownerErr != nil || defErr != nil || d.State == nil || owner.TargetID != d.Target.ID || owner.AccountID != d.AccountID || owner.Generation != d.Generation || owner.StateID != d.State.ID {
+					return moerr.NewInternalErrorf(c.proc.Ctx, "materialized view state relation %s has invalid identity", stateTable)
+				}
+				if stateErr = lockMoTable(c, dbName, stateTable, lock.LockMode_Exclusive); stateErr != nil {
+					return stateErr
+				}
+				if !databaseOwnsIndexCatalogCleanup {
+					if stateErr = c.deleteTableIndexMetadata(d.State.ID); stateErr != nil {
+						return stateErr
+					}
+				}
+				if stateErr = dbSource.Delete(c.proc.Ctx, stateTable); stateErr != nil {
+					return stateErr
+				}
+			}
+		}
+	}
+
 	// delete cdc task of the vector and fulltext index here
 	err = DropAllIndexCdcTasks(c, rel.GetTableDef(c.proc.Ctx), qry.Database, qry.Table)
 	if err != nil {
@@ -5333,15 +5561,12 @@ func (s *Scope) dropTableSingleResolved(
 	// memory) until the 5-min VectorIndexCacheTTL sweep.
 	dispatchPluginDropIndexes(s, c, dbSource, dbName, tblName, rel.GetTableDef(c.proc.Ctx), "")
 
-	// delete all index objects record of the table in mo_catalog.mo_indexes
-	if !databaseOwnsIndexCatalogCleanup && !qry.IsView && qry.Database != catalog.MO_CATALOG && qry.Table != catalog.MO_INDEXES {
-		if qry.GetTableDef().Pkey != nil || len(qry.GetTableDef().Indexes) > 0 {
-			deleteSql := fmt.Sprintf(deleteMoIndexesWithTableIdFormat, qry.GetTableDef().TblId)
-			if err = c.runSqlWithOptions(
-				deleteSql, executor.StatementOption{}.WithDisableLog(),
-			); err != nil {
-				return err
-			}
+	// A materialized view owns secondary indexes just like a table. Only
+	// ordinary tables publish their primary key in the index catalog.
+	hasIndexMetadata := (!isView && qry.GetTableDef().GetPkey() != nil) || len(qry.GetTableDef().GetIndexes()) > 0
+	if !databaseOwnsIndexCatalogCleanup && hasIndexMetadata && dbName != catalog.MO_CATALOG && tblName != catalog.MO_INDEXES {
+		if err = c.deleteTableIndexMetadata(droppedRelationID); err != nil {
+			return err
 		}
 	}
 
@@ -5484,6 +5709,23 @@ func (s *Scope) dropTableSingleResolved(
 		tblID,
 		c.proc.GetTxnOperator(),
 	)
+}
+
+func materializedViewStateTableFromDef(def *plan.TableDef) (string, error) {
+	d, err := mvdefinition.FromTable(def)
+	if err != nil {
+		// Unreleased legacy MVs can be removed, but guessed state names cannot
+		// authorize deleting another relation.
+		if mvdefinition.PropertyValue(def, mvdefinition.Property) == "" {
+			return "", nil
+		}
+		return "", err
+	}
+	if d.State == nil {
+		return "", nil
+	}
+	return d.State.Name, nil
+
 }
 
 func (s *Scope) CreateSequence(c *Compile) error {

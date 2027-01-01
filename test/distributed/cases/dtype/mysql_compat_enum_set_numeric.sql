@@ -8,6 +8,10 @@ create table mysql_compat_enum_set_numeric (
 );
 insert into mysql_compat_enum_set_numeric values ('a', 'x', 1), ('b', 'x,y', 2);
 
+select hex(e), hex(s), hex(e + 0), hex(s + 0) from mysql_compat_enum_set_numeric order by i;
+
+select cast(hex(e) as signed) as ec, hex(s) + 0 as sc, hex(e + 0) as en, hex(s + 0) as sn from mysql_compat_enum_set_numeric where i = 1;
+
 select cast(e as signed), abs(e), e = i, e between 1 and 2, e in (i), e = +1,
        length(e), e = 'a'
 from mysql_compat_enum_set_numeric order by i;

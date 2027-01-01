@@ -90,6 +90,7 @@ func (s *store) newLogServiceClientWithContext(parent context.Context, shard met
 		ServiceAddresses: s.cfg.HAKeeper.ClientConfig.ServiceAddresses,
 		DiscoveryAddress: s.cfg.HAKeeper.ClientConfig.DiscoveryAddress,
 		MaxMessageSize:   int(s.cfg.RPC.MaxMessageSize),
+		BackendOptions:   s.cfg.HAKeeper.ClientConfig.BackendOptions,
 	})
 	if err != nil {
 		return nil, moerr.AttachCause(ctx, err)

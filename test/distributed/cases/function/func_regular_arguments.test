@@ -1,0 +1,15 @@
+SELECT REGEXP_INSTR('abc abc', 'abc', 0);
+SELECT REGEXP_INSTR('abc', 'b', 1, 1, 256);
+SELECT REGEXP_INSTR('abc', 'b', 1, 1, 1, 'z');
+SELECT REGEXP_SUBSTR('abc', 'b', 1, 1, '4');
+SELECT REGEXP_REPLACE('abc', 'b', 'X', 1, 1, '4');
+SELECT REGEXP_LIKE('abc', 'b', 4);
+SELECT REGEXP_REPLACE('abc abc', 'abc', 'X', 0);
+SELECT REGEXP_SUBSTR('abc abc', 'abc', 1, 0) AS first_match;
+CREATE TABLE regexp_options (s VARCHAR(10), opt INT);
+INSERT INTO regexp_options VALUES ('abc', -1), ('abc', 0), ('abc', 1), ('abc', 256), ('abc', NULL);
+SELECT REGEXP_INSTR(s, 'b', 1, 1, 256) FROM regexp_options LIMIT 0;
+SELECT REGEXP_INSTR(s, 'b', 1, 1, '2', 'i') FROM regexp_options WHERE 1 = 0;
+SELECT REGEXP_INSTR(s, 'b', 1, 1, 1) AS match_pos FROM regexp_options LIMIT 0;
+SELECT opt, REGEXP_INSTR(s, 'b', 1, 1, opt) AS match_pos FROM regexp_options ORDER BY opt;
+DROP TABLE regexp_options;

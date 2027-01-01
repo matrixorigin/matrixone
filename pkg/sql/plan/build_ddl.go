@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"iter"
 	"path"
@@ -33,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/catalog/mvdefinition"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/objectkey"
@@ -415,8 +417,8 @@ func inferViewColumns(
 		}
 	}
 	return &viewColumnInference{
-		columns:             cols,
 		headings:            query.Headings,
+		columns:             cols,
 		provenance:          outputColumnProvenance,
 		dependencies:        dependencyCapture.dependencies(),
 		requiredProtocol:    viewRequiredProtocol,
@@ -1219,9 +1221,9 @@ func viewSelectExprsWithExpandedStableHeadings(
 		if i >= len(originalExprs) {
 			continue
 		}
-		// Capture records every resolved heading, but a stable expression such
-		// as a bare column or integer does not need a synthetic alias. Retain
-		// explicit aliases and only publish captured names that formatting needs.
+		// A resolved simple expression can carry a synthetic heading alias from
+		// binding. Keep the original SQL shape when that alias is not needed;
+		// retain aliases only when they stabilize a changed expression heading.
 		if (originalExprs[i].As == nil || originalExprs[i].As.Empty()) &&
 			stableExprs[i].As != nil && !viewExprNeedsHeadingAlias(stableExprs[i].Expr, stableExprs[i].As.Origin()) {
 			stableExprs[i].As = nil
@@ -1568,7 +1570,10 @@ func viewTableExprWithExpandedStars(
 ) (tree.TableExpr, bool) {
 	switch tableExpr := table.(type) {
 	case *tree.Select:
-		return viewSelectWithExpandedStars(tableExpr, expandedSelectLists)
+		if stable, rewritten := viewSelectWithExpandedStars(tableExpr, expandedSelectLists); rewritten {
+			return stable, true
+		}
+		return tableExpr, false
 	case *tree.Subquery:
 		stableSubquery := *tableExpr
 		stableStatement, rewritten := viewSelectStatementWithExpandedStars(tableExpr.Select, expandedSelectLists)
@@ -2332,9 +2337,18 @@ func ctasExprCanBeNull(expr *Expr) bool {
 }
 
 func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) {
+	if stmt.Materialized {
+		if err := validateMaterializedViewQuery(ctx.GetContext(), stmt.AsSource); err != nil {
+			return nil, err
+		}
+	}
 	viewName := stmt.Name.ObjectName
 	if err := validateIdentifier(ctx.GetContext(), string(viewName)); err != nil {
 		return nil, err
+	}
+	if stmt.Materialized && mvdefinition.IsStateName(string(viewName)) {
+		return nil, moerr.NewNotSupportedf(ctx.GetContext(),
+			"table name %s is reserved for materialized view state", viewName)
 	}
 
 	createView := &plan.CreateView{
@@ -2375,8 +2389,18 @@ func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) 
 	if err != nil {
 		return nil, err
 	}
+	if stmt.Materialized && creationContext.GetLowerCaseTableNames() == 0 {
+		return nil, moerr.NewNotSupported(creationContext.GetContext(), "materialized views do not support lower_case_table_names=0")
+	}
+	// Column inference binds and rewrites the SELECT tree in place. Materialized
+	// view admission and refresh SQL must inspect the original AST, so keep the
+	// source used for definition building isolated from view-column inference.
+	viewSource := stmt.AsSource
+	if stmt.Materialized {
+		viewSource = DeepCopySelect(stmt.AsSource)
+	}
 	tableDef, err := genViewTableDef(
-		creationContext, stmt.AsSource, stmt.ColNames, createView.Database, string(viewName), stmt.CheckOption, true)
+		creationContext, viewSource, stmt.ColNames, createView.Database, string(viewName), stmt.CheckOption, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2391,6 +2415,11 @@ func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) 
 	createView.TableDef.Cols = tableDef.Cols
 	createView.TableDef.ViewSql = tableDef.ViewSql
 	createView.TableDef.Defs = tableDef.Defs
+	if stmt.Materialized {
+		if err := buildMaterializedViewDefinition(creationContext, stmt, createView); err != nil {
+			return nil, err
+		}
+	}
 
 	return &Plan{
 		Plan: &plan.Plan_Ddl{
@@ -2402,6 +2431,320 @@ func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) 
 			},
 		},
 	}, nil
+}
+
+func buildRefreshMaterializedView(stmt *tree.RefreshMaterializedView, ctx CompilerContext) (*Plan, error) {
+	dbName := string(stmt.Name.SchemaName)
+	if dbName == "" {
+		dbName = ctx.DefaultDatabase()
+	}
+	viewName := string(stmt.Name.ObjectName)
+	if dbName == "" {
+		return nil, moerr.NewNoDB(ctx.GetContext())
+	}
+	_, def, err := ctx.Resolve(dbName, viewName, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if def == nil {
+		return nil, moerr.NewNoSuchTablef(ctx.GetContext(), "%s.%s", dbName, viewName)
+	}
+	if !IsMaterializedViewTableDef(def) {
+		return nil, moerr.NewNotSupportedf(ctx.GetContext(), "%s.%s is not a materialized view", dbName, viewName)
+	}
+	if err = ValidateMaterializedViewSources(ctx, def); err != nil {
+		return nil, err
+	}
+	definition, err := mvdefinition.FromTable(def)
+	if err != nil {
+		return nil, err
+	}
+	if definition.Timing != "demand" {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "manual REFRESH is only supported for materialized views created ON DEMAND")
+	}
+	return &Plan{Plan: &plan.Plan_Ddl{Ddl: &plan.DataDefinition{
+		DdlType: plan.DataDefinition_REFRESH_MATERIALIZED_VIEW,
+		Definition: &plan.DataDefinition_RefreshMaterializedView{RefreshMaterializedView: &plan.RefreshMaterializedView{
+			Database: dbName,
+			Name:     viewName,
+		}},
+	}}}, nil
+}
+
+func materializedViewRefreshMethodName(method tree.MaterializedViewRefreshMethod) string {
+	switch method {
+	case tree.MaterializedViewRefreshFast:
+		return "fast"
+	case tree.MaterializedViewRefreshComplete:
+		return "complete"
+	default:
+		return "force"
+	}
+}
+
+func materializedViewRefreshTimingName(timing tree.MaterializedViewRefreshTiming) string {
+	if timing == tree.MaterializedViewRefreshOnDemand {
+		return "demand"
+	}
+	return "change"
+}
+
+// validateMaterializedViewSourceTable keeps MV registration limited to
+// ordinary persistent tables. Views, external tables, temporary tables and
+// catalog/special relations do not provide the ordinary-table CDC contract
+// required to keep an asynchronously maintained result correct.
+func validateMaterializedViewSourceTable(ctx CompilerContext, dbName, tableName string) error {
+	_, def, err := ctx.Resolve(dbName, tableName, nil, nil)
+	if err != nil {
+		return err
+	}
+	if def == nil {
+		return moerr.NewNoSuchTablef(ctx.GetContext(), "materialized view source table %q does not exist", tableName)
+	}
+	if IsMaterializedViewTableDef(def) {
+		return moerr.NewNotSupportedf(ctx.GetContext(), "materialized view cannot use materialized view %s.%s as source", dbName, tableName)
+	}
+	if IsMaterializedViewStateTableDef(def) {
+		return moerr.NewNotSupportedf(ctx.GetContext(), "materialized view cannot use internal materialized view state %s.%s as source", dbName, tableName)
+	}
+	if def.IsTemporary || def.TableType == catalog.SystemTemporaryTable {
+		return moerr.NewNotSupportedf(ctx.GetContext(), "materialized view cannot use temporary table %s.%s as source", dbName, tableName)
+	}
+	if def.TableType != catalog.SystemOrdinaryRel {
+		return moerr.NewNotSupportedf(ctx.GetContext(), "materialized view cannot use relation type %q for source %s.%s", def.TableType, dbName, tableName)
+	}
+	return nil
+}
+
+// IsMaterializedViewTableDef identifies the catalog relation kind, the
+// authenticated definition envelope, or an exact persisted MATERIALIZED VIEW
+// definition. Arbitrary user properties, comments, and CREATE SQL substrings
+// have no ownership meaning.
+func IsMaterializedViewTableDef(def *plan.TableDef) bool {
+	if def == nil {
+		return false
+	}
+	if def.TableType == catalog.SystemMaterializedRel || mvdefinition.PropertyValue(def, mvdefinition.Property) != "" {
+		return true
+	}
+	// Ordinary tables carry CREATE SQL too. Only raw View relations are
+	// legacy candidates for SQL classification; ordinary prepared reads must
+	// not reparse their DDL on every execution.
+	if def.TableType != catalog.SystemViewRel && def.TableType != "" {
+		return false
+	}
+	return isExactMaterializedViewCreateSQL(def.Createsql) ||
+		isExactMaterializedViewCreateSQL(mvdefinition.PropertyValue(def, catalog.SystemRelAttr_CreateSQL))
+}
+
+func isExactMaterializedViewCreateSQL(sql string) bool {
+	if strings.TrimSpace(sql) == "" {
+		return false
+	}
+	stmt, err := mysql.ParseOne(context.Background(), sql, 1)
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	view, ok := stmt.(*tree.CreateView)
+	return ok && view.Materialized
+}
+
+func IsMaterializedViewStateTableDef(def *plan.TableDef) bool {
+	// The reserved name is only a CREATE/RENAME admission rule. Once a
+	// relation has been resolved from the catalog, the presence of the owner
+	// marker identifies a protected relation. Callers must still use
+	// CanWrite/StateOwner to validate the marker; malformed or future owner
+	// formats must fail closed rather than becoming ordinary tables.
+	return def != nil && mvdefinition.PropertyValue(def, mvdefinition.OwnerProperty) != ""
+}
+
+func CanWriteMaterializedViewHiddenColumns(ctx context.Context, def *plan.TableDef) bool {
+	return IsMaterializedViewTableDef(def) && mvdefinition.CanWrite(ctx, def)
+}
+
+func ValidateMaterializedViewSources(ctx CompilerContext, def *plan.TableDef) error {
+	if IsMaterializedViewStateTableDef(def) {
+		if !mvdefinition.CanWrite(ctx.GetContext(), def) {
+			return mvdefinition.Invalid("internal state is accessible only to its owning refresh")
+		}
+		return nil
+	}
+	if !IsMaterializedViewTableDef(def) || mvdefinition.CanWrite(ctx.GetContext(), def) {
+		return nil
+	}
+	d, err := mvdefinition.FromTable(def)
+	if err != nil {
+		return err
+	}
+	accountID, err := ctx.GetAccountId()
+	if err != nil {
+		return err
+	}
+	if accountID != d.AccountID {
+		return mvdefinition.Invalid("account identity changed")
+	}
+	return d.ValidateSources(func(source mvdefinition.Source) (*plan.TableDef, error) {
+		_, resolved, err := ctx.Resolve(source.Database, source.Name, ctx.GetSnapshot(), nil)
+		return resolved, err
+	})
+}
+
+func rejectMaterializedViewAlter(def *plan.TableDef) error {
+	if IsMaterializedViewTableDef(def) || IsMaterializedViewStateTableDef(def) {
+		return mvdefinition.Invalid("ALTER, RENAME and TRUNCATE require dropping and recreating the materialized view")
+	}
+	return nil
+}
+
+const materializedViewMarkerComment = "matrixone materialized view"
+
+func materializedViewStateTableName(dbName, viewName string) string {
+	digest := sha256.Sum256([]byte(strings.ToLower(dbName) + "\x00" + strings.ToLower(viewName)))
+	return fmt.Sprintf("__mo_mv_state_%x", digest[:8])
+}
+
+type materializedViewIncrementalAggregate = mvdefinition.Aggregate
+type materializedViewIncrementalGroup = mvdefinition.Group
+type materializedViewIncrementalDescription = mvdefinition.Incremental
+type materializedViewIncrementalBranch = mvdefinition.Branch
+
+func materializedViewRefreshSQL(stmt *tree.Select) string {
+	return tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithPreserveBinaryHexLiterals())
+}
+
+func isMaterializedViewStar(expr tree.Expr) bool {
+	name, ok := expr.(*tree.UnresolvedName)
+	if ok {
+		return name.Star
+	}
+	num, ok := expr.(*tree.NumVal)
+	return ok && num.ValType == tree.P_star
+}
+
+func materializedViewSourceTable(expr tree.TableExpr) *tree.TableName {
+	switch table := expr.(type) {
+	case *tree.TableName:
+		return table
+	case *tree.AliasedTableExpr:
+		return materializedViewSourceTable(table.Expr)
+	case *tree.ParenTableExpr:
+		return materializedViewSourceTable(table.Expr)
+	case *tree.JoinTableExpr:
+		if table.Right == nil && table.Cond == nil {
+			return materializedViewSourceTable(table.Left)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+// materializedViewSourceAlias follows the parser's degenerate JoinTableExpr
+// wrapper for a single FROM item. The alias belongs to the AliasedTableExpr
+// inside that wrapper, not necessarily to the top-level FROM node.
+func materializedViewSourceAlias(expr tree.TableExpr) string {
+	switch table := expr.(type) {
+	case *tree.TableName:
+		return string(table.ObjectName)
+	case *tree.AliasedTableExpr:
+		if table.As.Alias != "" {
+			return string(table.As.Alias)
+		}
+		return materializedViewSourceAlias(table.Expr)
+	case *tree.ParenTableExpr:
+		return materializedViewSourceAlias(table.Expr)
+	case *tree.JoinTableExpr:
+		if table.Right == nil && table.Cond == nil {
+			return materializedViewSourceAlias(table.Left)
+		}
+	}
+	return ""
+}
+
+func materializedViewSourceTables(expr tree.TableExpr) ([]*tree.TableName, bool) {
+	switch table := expr.(type) {
+	case *tree.TableName:
+		if table.AtTsExpr != nil {
+			return nil, false
+		}
+		return []*tree.TableName{table}, true
+	case *tree.AliasedTableExpr:
+		return materializedViewSourceTables(table.Expr)
+	case *tree.ParenTableExpr:
+		return materializedViewSourceTables(table.Expr)
+	case *tree.JoinTableExpr:
+		if table.Right == nil && table.Cond == nil {
+			return materializedViewSourceTables(table.Left)
+		}
+		left, ok := materializedViewSourceTables(table.Left)
+		if !ok {
+			return nil, false
+		}
+		right, ok := materializedViewSourceTables(table.Right)
+		if !ok {
+			return nil, false
+		}
+		return append(left, right...), true
+	default:
+		return nil, false
+	}
+}
+
+const materializedViewMaxDirectInputs = mvdefinition.MaxSources
+
+// Qualify every occurrence in the defining query, but schedule each source once.
+func bindMaterializedViewSources(stmt *tree.Select, defaultDB string) ([]*tree.TableName, bool) {
+	references, ok := materializedViewDefinitionSourceReferences(stmt)
+	if !ok {
+		return nil, false
+	}
+	sources := make([]*tree.TableName, 0, len(references))
+	seen := make(map[string]struct{}, len(references))
+	for _, source := range references {
+		if source.SchemaName == "" {
+			source.SchemaName = tree.Identifier(defaultDB)
+		}
+		source.ExplicitSchema = true
+		key := materializedViewSourceKey(string(source.SchemaName), string(source.ObjectName))
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		sources = append(sources, source)
+	}
+	return sources, len(sources) > 0
+}
+
+// Keep every AST reference so callers can persist the defining database on
+// aliases and self joins independently of the deduplicated source identities.
+func materializedViewDefinitionSourceReferences(stmt *tree.Select) ([]*tree.TableName, bool) {
+	if stmt == nil {
+		return nil, false
+	}
+	clauses, unionAll := materializedViewUnionAllClauses(stmt.Select)
+	if !unionAll || len(clauses) > materializedViewMaxDirectInputs {
+		return nil, false
+	}
+	// A non-UNION SelectClause retains the existing direct FROM/JOIN support.
+	isUnion := len(clauses) > 1
+	sources := make([]*tree.TableName, 0, len(clauses))
+	for _, clause := range clauses {
+		if clause == nil || clause.From == nil || len(clause.From.Tables) == 0 {
+			return nil, false
+		}
+		if isUnion && len(clause.From.Tables) != 1 {
+			return nil, false
+		}
+		for _, expr := range clause.From.Tables {
+			found, supported := materializedViewSourceTables(expr)
+			if !supported || isUnion && len(found) != 1 {
+				return nil, false
+			}
+			sources = append(sources, found...)
+		}
+	}
+	return sources, len(sources) > 0
 }
 
 func buildSequenceTableDef(stmt *tree.CreateSequence, ctx CompilerContext, cs *plan.CreateSequence) error {
@@ -3050,6 +3393,13 @@ func buildCreateTable(
 	isPrepareStmt bool,
 ) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
+	stateDatabase := string(stmt.Table.SchemaName)
+	if stateDatabase == "" {
+		stateDatabase = ctx.DefaultDatabase()
+	}
+	if _, internalState := mvdefinition.GetStateCreation(ctx.GetContext(), stateDatabase, tableName); mvdefinition.IsStateName(tableName) && !internalState {
+		return nil, moerr.NewNotSupportedf(ctx.GetContext(), "table name %s is reserved for materialized view state", tableName)
+	}
 	if err := validateCreateTableIdentifier(ctx, tableName); err != nil {
 		return nil, err
 	}
@@ -3301,6 +3651,9 @@ func buildCreateTable(
 		case *tree.TableOptionProperties:
 			properties := make([]*plan.Property, len(opt.Preperties))
 			for idx, property := range opt.Preperties {
+				if mvdefinition.IsReservedProperty(property.Key) {
+					return nil, moerr.NewInvalidInput(ctx.GetContext(), "materialized view properties are reserved")
+				}
 				properties[idx] = &plan.Property{
 					Key:   property.Key,
 					Value: property.Value,
@@ -3675,6 +4028,22 @@ func buildCreateTable(
 		if err := validateAutoIncrementKeys(ctx.GetContext(), createTable.TableDef, allowedAutoIncrementTails); err != nil {
 			return nil, err
 		}
+	}
+
+	if state, ok := mvdefinition.GetStateCreation(ctx.GetContext(), createTable.Database, createTable.TableDef.Name); ok {
+		target := createTable.TableDef
+		target.TableType = catalog.SystemViewRel
+		target.ViewSql = &plan.ViewDef{View: state.ViewSQL}
+		for _, item := range target.Defs {
+			if props := item.GetProperties(); props != nil {
+				for _, p := range props.Properties {
+					if p.Key == catalog.SystemRelAttr_Kind {
+						p.Value = catalog.SystemViewRel
+					}
+				}
+			}
+		}
+		target.Defs = append(target.Defs, &plan.TableDef_DefType{Def: &plan.TableDef_DefType_Properties{Properties: &plan.PropertiesDef{Properties: []*plan.Property{{Key: mvdefinition.OwnerProperty, Value: mvdefinition.EncodeOwner(state.Owner)}}}}})
 	}
 
 	return &Plan{
@@ -5748,6 +6117,7 @@ func buildFullTextIndexTable(createTable *plan.CreateTable, indexInfos []*tree.F
 	if err := checkFulltextEngineConflict(indexInfos, existedIndexes, ctx); err != nil {
 		return err
 	}
+	seenIndexes := append([]*plan.IndexDef(nil), existedIndexes...)
 	for _, indexInfo := range indexInfos {
 		// CREATE FULLTEXT2 INDEX (IsV2) routes to the distinct fulltext2 plugin;
 		// classic CREATE FULLTEXT INDEX to the fulltext plugin.
@@ -5760,7 +6130,7 @@ func buildFullTextIndexTable(createTable *plan.CreateTable, indexInfos []*tree.F
 			return moerr.NewInternalErrorNoCtx(algo + " plugin not registered")
 		}
 		idxDefs, tblDefs, err := p.Plan().BuildFullTextIndexDefs(
-			ctx, indexInfo, colMap, existedIndexes, pkeyName,
+			ctx, indexInfo, colMap, seenIndexes, pkeyName,
 		)
 		if err != nil {
 			return err
@@ -5802,6 +6172,7 @@ func buildFullTextIndexTable(createTable *plan.CreateTable, indexInfos []*tree.F
 			}
 		}
 		setIndexDefsVisibility(idxDefs, indexInfo.IndexOption)
+		seenIndexes = append(seenIndexes, idxDefs...)
 		createTable.IndexTables = append(createTable.IndexTables, tblDefs...)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, idxDefs...)
 	}
@@ -6568,19 +6939,24 @@ func CreateIndexDef(ctx planplugin.CompilerContext, indexInfo *tree.Index,
 		}
 		indexDef.IndexAlgoParams = params
 	} else {
+		// default indexInfo.IndexOption values
 		indexDef.Comment = ""
 		indexDef.IndexAlgoParams = ""
 		if _, ok := indexplugin.Get(indexInfo.KeyType.ToString()); ok {
-			// An index without options takes the plugin's ParamsFromTree of an
-			// empty option list, as CREATE INDEX does.
-			noOptions := *indexInfo
-			noOptions.IndexOption = &tree.IndexOption{}
-			params, err := buildIndexAlgoParams(&noOptions)
+			// Plugin ParamsFromTree owns the algorithm defaults. Inline index
+			// definitions may not carry an IndexOption, while plugin hooks
+			// expect one, so provide an empty option without mutating the AST.
+			pluginIndex := *indexInfo
+			if pluginIndex.IndexOption == nil {
+				pluginIndex.IndexOption = &tree.IndexOption{}
+			}
+			params, err := buildIndexAlgoParams(&pluginIndex)
 			if err != nil {
 				return nil, err
 			}
 			indexDef.IndexAlgoParams = params
 		}
+
 	}
 
 	// Capture the plugin's build-time session vars (BuildSessionVars) into the
@@ -6722,6 +7098,9 @@ func buildTruncateTable(stmt *tree.TruncateTable, ctx CompilerContext) (*Plan, e
 			}
 		}
 
+		if err := rejectMaterializedViewAlter(tableDef); err != nil {
+			return nil, err
+		}
 		if tableDef.ViewSql != nil {
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
 		}
@@ -6875,6 +7254,9 @@ func buildDropTableSingle(ifExists bool, temporary bool, name *tree.TableName, c
 		}
 		return dropTable, nil
 	}
+	if IsMaterializedViewStateTableDef(tableDef) && !defines.IsInternalExecutor(ctx.GetContext()) {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "materialized view internal state must be dropped with its materialized view")
+	}
 	if err := validateTableIndexDefinitions(tableDef); err != nil {
 		return nil, err
 	}
@@ -6971,20 +7353,22 @@ func buildDropTableSingle(ifExists bool, temporary bool, name *tree.TableName, c
 		}
 	}
 
-	dropTable.IndexTableNames = make([]string, 0)
-	if tableDef.Indexes != nil {
-		for _, indexdef := range tableDef.Indexes {
-			if indexdef.TableExist {
-				dropTable.IndexTableNames = append(dropTable.IndexTableNames, indexdef.IndexTableName)
-			}
-		}
-	}
-
+	dropTable.IndexTableNames = dropIndexTableNames(tableDef)
 	dropTable.TableDef = tableDef
 	if !tableDef.IsTemporary {
 		dropTable.UpdateFkSqls = []string{getSqlForDeleteTable(dropTable.Database, dropTable.Table)}
 	}
 	return dropTable, nil
+}
+
+func dropIndexTableNames(def *TableDef) []string {
+	var names []string
+	for _, index := range def.Indexes {
+		if index.TableExist {
+			names = append(names, index.IndexTableName)
+		}
+	}
+	return names
 }
 
 func buildDropView(stmt *tree.DropView, ctx CompilerContext) (*Plan, error) {
@@ -7017,7 +7401,16 @@ func buildDropView(stmt *tree.DropView, ctx CompilerContext) (*Plan, error) {
 			return nil, moerr.NewBadView(ctx.GetContext(), dropTable.Database, dropTable.Table)
 		}
 	} else {
-		if tableDef.ViewSql == nil {
+		if stmt.Materialized {
+			if !IsMaterializedViewTableDef(tableDef) {
+				return nil, moerr.NewBadView(ctx.GetContext(), dropTable.Database, dropTable.Table)
+			}
+			if err := validateTableIndexDefinitions(tableDef); err != nil {
+				return nil, err
+			}
+			dropTable.TableId = tableDef.TblId
+			dropTable.IndexTableNames = dropIndexTableNames(tableDef)
+		} else if tableDef.ViewSql == nil {
 			if !dropTable.IfExists {
 				return nil, moerr.NewBadView(ctx.GetContext(), dropTable.Database, dropTable.Table)
 			}
@@ -7030,6 +7423,7 @@ func buildDropView(stmt *tree.DropView, ctx CompilerContext) (*Plan, error) {
 		}
 	}
 	dropTable.IsView = true
+	dropTable.TableDef = tableDef
 
 	return &Plan{
 		Plan: &plan.Plan_Ddl{
@@ -7756,6 +8150,83 @@ func resolveForeignKeyBoundIndexDrops(
 	if len(droppedColumns) == 0 || len(parentTableDef.RefChildTbls) == 0 {
 		return nil, nil
 	}
+	return collectForeignKeyIndexRebinds(ctx, parentTableDef, ignoredSelfForeignKeys, func(fk *plan.ForeignKeyDef) (string, error) {
+		referredColumns := make([]string, len(fk.ForeignCols))
+		for i, columnID := range fk.ForeignCols {
+			column := FindColumnByColId(parentTableDef.Cols, columnID)
+			if column == nil {
+				return "", moerr.NewInternalErrorf(ctx.GetContext(),
+					"foreign key %s references missing column id %d", fk.Name, columnID)
+			}
+			referredColumns[i] = column.Name
+		}
+
+		if fk.ReferencedIndexName == "" {
+			// Legacy metadata: protect every compatible eligible key rather
+			// than guessing which one was historically selected. Ordinary
+			// secondary indexes can never back a foreign key, so dropping
+			// them keeps the baseline behavior of an unrestricted drop.
+			if droppedEligible && foreignKeyReferencedColumnsMatch(droppedColumns, referredColumns) {
+				return "", moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), droppedIndexName)
+			}
+			return "", nil
+		}
+		if fk.ReferencedIndexName != droppedIndexName &&
+			foreignKeyRecordedIndexCovered(parentTableDef, fk.ReferencedIndexName, referredColumns) {
+			return "", nil
+		}
+		// Also repair a stale recorded binding if an earlier rebind is not yet
+		// visible in this child. Never leave it without a covering key.
+		selected, matched := selectForeignKeyReferencedIndex(survivingDef, referredColumns)
+		if !matched {
+			return "", moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), droppedIndexName)
+		}
+		return selected, nil
+	})
+}
+
+// Follow the original UNIQUE key through chains and swaps. A spelling can
+// already belong to a different index by the time the statement completes.
+func renamedForeignKeyBindings(ctx CompilerContext, source, target *TableDef, added map[*plan.ForeignKeyDef]string) ([]foreignKeyBoundIndexRebind, error) {
+	if len(target.RefChildTbls) == 0 {
+		return nil, nil
+	}
+	byTable := make(map[string]string)
+	for _, idx := range target.Indexes {
+		if idx.Unique && idx.IndexTableName != "" {
+			byTable[idx.IndexTableName] = idx.IndexName
+		}
+	}
+	renamed := make(map[string]string)
+	for _, old := range source.Indexes {
+		if next, ok := byTable[old.IndexTableName]; ok && old.IndexName != next {
+			renamed[old.IndexName] = next
+		}
+	}
+	if len(renamed) == 0 && len(added) == 0 {
+		return nil, nil
+	}
+	return collectForeignKeyIndexRebinds(ctx, target, nil, func(fk *plan.ForeignKeyDef) (string, error) {
+		next := renamed[fk.ReferencedIndexName]
+		if physical, ok := added[fk]; ok {
+			// This binding was selected in the namespace at ADD, not in
+			// the original table. A removed key is handled by DROP.
+			next = byTable[physical]
+			if next == fk.ReferencedIndexName {
+				return "", nil
+			}
+		}
+		if next != "" && !ForeignKeyReferencedIndexMatches(target, fk.ForeignCols, next) {
+			return "", moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), fk.ReferencedIndexName)
+		}
+		return next, nil
+	})
+}
+
+func collectForeignKeyIndexRebinds(
+	ctx CompilerContext, parentTableDef *TableDef, ignoredSelfForeignKeys map[string]struct{},
+	resolve func(*plan.ForeignKeyDef) (string, error),
+) ([]foreignKeyBoundIndexRebind, error) {
 	rebinds := make([]foreignKeyBoundIndexRebind, 0)
 	for _, childTableID := range parentTableDef.RefChildTbls {
 		selfReference := childTableID == 0 || childTableID == parentTableDef.TblId
@@ -7786,57 +8257,16 @@ func resolveForeignKeyBoundIndexDrops(
 				}
 			}
 
-			referredColumns := make([]string, len(fk.ForeignCols))
-			for i, columnID := range fk.ForeignCols {
-				column := FindColumnByColId(parentTableDef.Cols, columnID)
-				if column == nil {
-					return nil, moerr.NewInternalErrorf(ctx.GetContext(),
-						"foreign key %s references missing column id %d", fk.Name, columnID)
-				}
-				referredColumns[i] = column.Name
+			name, err := resolve(fk)
+			if err != nil {
+				return nil, err
 			}
-
-			if fk.ReferencedIndexName == "" {
-				// Legacy metadata: protect every compatible eligible key rather
-				// than guessing which one was historically selected. Ordinary
-				// secondary indexes can never back a foreign key, so dropping
-				// them keeps the baseline behavior of an unrestricted drop.
-				if droppedEligible && foreignKeyReferencedColumnsMatch(droppedColumns, referredColumns) {
-					return nil, moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), droppedIndexName)
-				}
-				continue
+			if name != "" {
+				rebinds = append(rebinds, foreignKeyBoundIndexRebind{
+					childDatabase: childDatabase, childTable: childTable,
+					constraintName: fk.Name, newIndexName: name,
+				})
 			}
-			if fk.ReferencedIndexName != droppedIndexName {
-				if !foreignKeyRecordedIndexCovered(parentTableDef, fk.ReferencedIndexName, referredColumns) {
-					// The recorded binding names a key this parent no longer
-					// has: catalog binding updates applied by an earlier
-					// rebind may not be visible in this resolved child yet.
-					// Restore the bound-key invariant instead of silently
-					// skipping, or the last covering key could be dropped.
-					selected, matched := selectForeignKeyReferencedIndex(survivingDef, referredColumns)
-					if !matched {
-						return nil, moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), droppedIndexName)
-					}
-					rebinds = append(rebinds, foreignKeyBoundIndexRebind{
-						childDatabase:  childDatabase,
-						childTable:     childTable,
-						constraintName: fk.Name,
-						newIndexName:   selected,
-					})
-				}
-				continue
-			}
-
-			selected, matched := selectForeignKeyReferencedIndex(survivingDef, referredColumns)
-			if !matched {
-				return nil, moerr.NewErrDropIndexNeededInForeignKey(ctx.GetContext(), droppedIndexName)
-			}
-			rebinds = append(rebinds, foreignKeyBoundIndexRebind{
-				childDatabase:  childDatabase,
-				childTable:     childTable,
-				constraintName: fk.Name,
-				newIndexName:   selected,
-			})
 		}
 	}
 	return rebinds, nil
@@ -8042,6 +8472,9 @@ func buildAlterView(stmt *tree.AlterView, ctx CompilerContext) (*Plan, error) {
 				viewName)
 		}
 	} else {
+		if err := rejectMaterializedViewAlter(oldViewDef); err != nil {
+			return nil, err
+		}
 		if obj.PubInfo != nil {
 			return nil, moerr.NewInternalError(ctx.GetContext(), "cannot alter view in subscription database")
 		}
@@ -8058,7 +8491,7 @@ func buildAlterView(stmt *tree.AlterView, ctx CompilerContext) (*Plan, error) {
 	defer func() {
 		ctx.SetBuildingAlterView(false, "", "")
 	}()
-	tableDef, err := genViewTableDef(ctx, stmt.AsSource, stmt.ColNames, alterView.Database, viewName, "NONE", true)
+	tableDef, err := genViewTableDef(ctx, stmt.AsSource, stmt.ColNames, alterView.Database, viewName, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -8149,6 +8582,9 @@ func buildRenameTable(stmt *tree.RenameTable, ctx CompilerContext) (*Plan, error
 			return nil, moerr.NewNYI(ctx.GetContext(), "alter table for temporary table")
 		}
 
+		if err := rejectMaterializedViewAlter(tableDef); err != nil {
+			return nil, err
+		}
 		if tableDef.ViewSql != nil {
 			return nil, moerr.NewInternalError(ctx.GetContext(), "you should use alter view statemnt for View")
 		}
@@ -8181,6 +8617,9 @@ func buildRenameTable(stmt *tree.RenameTable, ctx CompilerContext) (*Plan, error
 			case *tree.AlterOptionTableName:
 				oldName := tableName
 				newName := string(opt.Name.ToTableName().ObjectName)
+				if mvdefinition.IsStateName(newName) {
+					return nil, moerr.NewInvalidInput(ctx.GetContext(), "materialized view state namespace is reserved")
+				}
 				if err := validateIdentifier(ctx.GetContext(), newName); err != nil {
 					return nil, err
 				}
@@ -8278,28 +8717,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		)
 	}
 
-	colMap := make(map[string]*ColDef)
-	for _, col := range tableDef.Cols {
-		colMap[col.Name] = col
-	}
-	// Check whether the composite primary key column is included
-	if tableDef.Pkey != nil && tableDef.Pkey.CompPkeyCol != nil {
-		colMap[tableDef.Pkey.CompPkeyCol.Name] = tableDef.Pkey.CompPkeyCol
-	}
 	unsupportedErrFmt := "unsupported alter option in inplace mode: %s"
 
-	// FK data checks run after all ALTER actions. Keep the original name for
-	// binding and execution, but use the final relation name for those checks.
 	finalTableName := tableDef.Name
-	for _, option := range stmt.Options {
-		if rename, ok := option.(*tree.AlterOptionTableName); ok {
-			if name := string(rename.Name.ToTableName().ObjectName); name != tableDef.Name {
-				finalTableName = name
-			}
-		}
-	}
-
-	var detectSqls []string
 	var updateSqls []string
 	var renameFkSqls []string
 	// Keys dropped by this statement that a child foreign key may still record
@@ -8312,8 +8732,8 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		eligible  bool
 	}
 	var droppedForeignKeyKeys []droppedForeignKeyKey
-	uniqueIndexInfos := make([]*tree.UniqueIndex, 0)
-	secondaryIndexInfos := make([]*tree.Index, 0)
+	var hasIndexRename bool
+	var addedSelfRefs map[*plan.ForeignKeyDef]string
 	// Planning must consume ALTER actions in statement order without mutating
 	// tableDef: tableDef is also shipped to execution, where its original index
 	// list drives pre-DDL locking. currentTableDef is the planner-owned evolving
@@ -8436,6 +8856,8 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		case *tree.AlterOptionAdd:
 			switch def := opt.Def.(type) {
 			case *tree.ForeignKey:
+				owned := *def
+				def = &owned
 				err = adjustConstraintName(ctx.GetContext(), def)
 				if err != nil {
 					return nil, err
@@ -8457,6 +8879,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 				if err = checkFkGeneratedColumns(ctx.GetContext(), currentTableDef.Cols, fkData.Def, fkData.Cols.Cols, true); err != nil {
 					return nil, err
 				}
+				if fkData.ForwardRefer {
+					return nil, moerr.NewNoSuchTable(ctx.GetContext(), fkData.ParentDbName, fkData.ParentTableName)
+				}
 				currentTableDef.Fkeys = append(currentTableDef.Fkeys, fkData.Def)
 				alterTable.Actions[i] = &plan.AlterTable_Action{
 					Action: &plan.AlterTable_Action_AddFk{
@@ -8468,31 +8893,19 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 						},
 					},
 				}
-				// Declarations with checks disabled install metadata without
-				// validating historical rows, just as COPY ALTER does.
-				fkChecksEnabled, err := IsForeignKeyChecksEnabled(ctx)
-				if err != nil {
-					return nil, err
-				}
 				if fkData.IsSelfRefer {
-					// fk self refer.
-					// check columns of fk self refer are valid
 					err = checkFkColsAreValid(ctx, fkData, currentTableDef)
 					if err != nil {
 						return nil, err
 					}
-					if fkChecksEnabled {
-						sqls, err := genSqlsForCheckFKSelfRefer(
-							ctx.GetContext(),
-							databaseName,
-							finalTableName,
-							currentTableDef.Cols,
-							[]*plan.ForeignKeyDef{fkData.Def},
-						)
-						if err != nil {
-							return nil, err
+					for _, idx := range currentTableDef.Indexes {
+						if idx.Unique && idx.IndexName == fkData.Def.ReferencedIndexName {
+							if addedSelfRefs == nil {
+								addedSelfRefs = make(map[*plan.ForeignKeyDef]string)
+							}
+							addedSelfRefs[fkData.Def] = idx.IndexTableName
+							break
 						}
-						detectSqls = append(detectSqls, sqls...)
 					}
 					if !slices.ContainsFunc(currentTableDef.RefChildTbls, func(tableID uint64) bool {
 						return tableID == 0 || tableID == currentTableDef.TblId
@@ -8502,210 +8915,30 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 						// but later actions in this statement must already observe it.
 						currentTableDef.RefChildTbls = append(currentTableDef.RefChildTbls, 0)
 					}
-					// Self-references cannot bind the parent key until the final
-					// table definition is assembled, but the catalog row must still
-					// be written for INPLACE ALTER just as it is for CREATE/COPY.
 					fkData.UpdateSql = getSqlForAddFkWithCatalogLayout(
 						databaseName,
 						currentTableDef.Name,
 						fkData,
 						fkData.catalogLayout,
 					)
-				} else {
-					// get table def of parent table
-					_, parentTableDef, err := ctx.Resolve(
-						fkData.ParentDbName,
-						fkData.ParentTableName,
-						nil,
-						nil,
-					)
-					if err != nil {
-						return nil, err
-					}
-					if parentTableDef == nil {
-						return nil, moerr.NewNoSuchTable(
-							ctx.GetContext(),
-							fkData.ParentDbName,
-							fkData.ParentTableName,
-						)
-					}
-					if fkChecksEnabled {
-						sql, err := genSqlForCheckFKConstraints(
-							ctx.GetContext(),
-							fkData.Def,
-							databaseName, finalTableName, tableDef.Cols,
-							fkData.ParentDbName,
-							fkData.ParentTableName,
-							parentTableDef.Cols,
-						)
-						if err != nil {
-							return nil, err
-						}
-						detectSqls = append(detectSqls, sql)
-					}
 				}
 				updateSqls = append(updateSqls, fkData.UpdateSql)
-			case *tree.UniqueIndex:
-				if err := checkCreateIndexTableType(ctx.GetContext(), tableDef); err != nil {
+			case *tree.UniqueIndex, *tree.FullTextIndex, *tree.Index:
+				add, _, err := buildAlterAddIndex(ctx, currentTableDef, currentIndexNames, databaseName, tableName, def)
+				if err != nil {
 					return nil, err
 				}
-				if err := checkIndexKeypartSupportability(
-					ctx.GetContext(),
-					def.KeyParts,
-				); err != nil {
+				members := add.IndexInfo.TableDef.Indexes
+				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, members); err != nil {
 					return nil, err
 				}
-
-				indexName := def.GetIndexName()
-				if err := checkDuplicateConstraint(
-					currentIndexNames,
-					indexName,
-					false,
-					ctx.GetContext(),
-				); err != nil {
-					return nil, err
+				// Later clauses may rename the index or one of its parts. The
+				// ADD action must still build against the schema at this point.
+				for _, member := range members {
+					currentTableDef.Indexes = append(currentTableDef.Indexes, DeepCopyIndexDef(member))
 				}
-				if len(indexName) == 0 {
-					// set empty constraint names(index and unique index)
-					setEmptyUniqueIndexName(currentIndexNames, def)
-				}
-
-				oriPriKeyName := getTablePriKeyName(tableDef.Pkey)
-				indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
-				if err := buildUniqueIndexTable(
-					indexInfo,
-					[]*tree.UniqueIndex{def},
-					colMap,
-					oriPriKeyName,
-					ctx,
-				); err != nil {
-					return nil, err
-				}
-				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, indexInfo.TableDef.Indexes); err != nil {
-					return nil, err
-				}
-				currentTableDef.Indexes = append(currentTableDef.Indexes, indexInfo.TableDef.Indexes...)
-
 				alterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AddIndex{
-						AddIndex: &plan.AlterTableAddIndex{
-							DbName:                databaseName,
-							TableName:             tableName,
-							OriginTablePrimaryKey: oriPriKeyName,
-							IndexInfo:             indexInfo,
-							IndexTableExist:       true,
-						},
-					},
-				}
-			case *tree.FullTextIndex:
-				if err := checkCreateIndexTableType(ctx.GetContext(), tableDef); err != nil {
-					return nil, err
-				}
-				if err := checkIndexKeypartSupportability(
-					ctx.GetContext(),
-					def.KeyParts,
-				); err != nil {
-					return nil, err
-				}
-
-				indexName := def.Name
-				if err := checkDuplicateConstraint(
-					currentIndexNames,
-					indexName,
-					false,
-					ctx.GetContext(),
-				); err != nil {
-					return nil, err
-				}
-
-				if len(indexName) == 0 {
-					// set empty constraint names(index and unique index)
-					setEmptyFullTextIndexName(currentIndexNames, def)
-				}
-
-				oriPriKeyName := getTablePriKeyName(tableDef.Pkey)
-				indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
-				if err := buildFullTextIndexTable(
-					indexInfo,
-					[]*tree.FullTextIndex{def},
-					colMap,
-					currentTableDef.Indexes,
-					oriPriKeyName,
-					ctx,
-				); err != nil {
-					return nil, err
-				}
-				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, indexInfo.TableDef.Indexes); err != nil {
-					return nil, err
-				}
-				currentTableDef.Indexes = append(currentTableDef.Indexes, indexInfo.TableDef.Indexes...)
-
-				alterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AddIndex{
-						AddIndex: &plan.AlterTableAddIndex{
-							DbName:                databaseName,
-							TableName:             tableName,
-							OriginTablePrimaryKey: oriPriKeyName,
-							IndexInfo:             indexInfo,
-							IndexTableExist:       true,
-						},
-					},
-				}
-			case *tree.Index:
-				if err := checkCreateIndexTableType(ctx.GetContext(), tableDef); err != nil {
-					return nil, err
-				}
-				if err := checkIndexKeypartSupportability(
-					ctx.GetContext(),
-					def.KeyParts,
-				); err != nil {
-					return nil, err
-				}
-
-				indexName := def.Name
-
-				if err := checkDuplicateConstraint(
-					currentIndexNames,
-					indexName,
-					false,
-					ctx.GetContext(),
-				); err != nil {
-					return nil, err
-				}
-
-				if len(indexName) == 0 {
-					// set empty constraint names(index and unique index)
-					setEmptyIndexName(currentIndexNames, def)
-				}
-
-				oriPriKeyName := getTablePriKeyName(tableDef.Pkey)
-
-				indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
-				if err := buildSecondaryIndexDef(
-					indexInfo,
-					[]*tree.Index{def},
-					colMap,
-					currentTableDef.Indexes,
-					oriPriKeyName,
-					ctx,
-				); err != nil {
-					return nil, err
-				}
-				if err := CheckSchemaEvolvedAddIndexAllowed(ctx.GetContext(), tableDef, indexInfo.TableDef.Indexes); err != nil {
-					return nil, err
-				}
-				currentTableDef.Indexes = append(currentTableDef.Indexes, indexInfo.TableDef.Indexes...)
-
-				alterTable.Actions[i] = &plan.AlterTable_Action{
-					Action: &plan.AlterTable_Action_AddIndex{
-						AddIndex: &plan.AlterTableAddIndex{
-							DbName:                databaseName,
-							TableName:             tableName,
-							OriginTablePrimaryKey: oriPriKeyName,
-							IndexInfo:             indexInfo,
-							IndexTableExist:       true,
-						},
-					},
+					Action: &plan.AlterTable_Action_AddIndex{AddIndex: add},
 				}
 			default:
 				return nil, moerr.NewInternalErrorf(
@@ -8713,6 +8946,18 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					unsupportedErrFmt,
 					formatTreeNode(def),
 				)
+			}
+
+		case *tree.AlterOptionRenameIndex:
+			rename, err := renameIndex(ctx.GetContext(), currentTableDef.Name, currentTableDef.Indexes, opt, nil)
+			if err != nil {
+				return nil, err
+			}
+			hasIndexRename = true
+			delete(currentIndexNames, indexNameKey(rename.OldName))
+			currentIndexNames[indexNameKey(rename.NewName)] = true
+			alterTable.Actions[i] = &plan.AlterTable_Action{
+				Action: &plan.AlterTable_Action_RenameIndex{RenameIndex: rename},
 			}
 
 		case *tree.AlterOptionAlterIndex:
@@ -8825,6 +9070,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		case *tree.AlterOptionTableName:
 			oldName := tableDef.Name
 			newName := string(opt.Name.ToTableName().ObjectName)
+			if mvdefinition.IsStateName(newName) {
+				return nil, moerr.NewInvalidInput(ctx.GetContext(), "materialized view state namespace is reserved")
+			}
 			if oldName == newName {
 				continue
 			}
@@ -8843,6 +9091,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 				return nil, moerr.NewTableAlreadyExists(ctx.GetContext(), newName)
 			}
 
+			finalTableName = newName
 			alterTable.Actions[i] = &plan.AlterTable_Action{
 				Action: &plan.AlterTable_Action_AlterName{
 					AlterName: &plan.AlterTableName{
@@ -9038,50 +9287,59 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		}
 	}
 
+	var keyRebinds []foreignKeyBoundIndexRebind
 	for _, dropped := range droppedForeignKeyKeys {
 		rebinds, dropErr := resolveForeignKeyBoundIndexDrops(
 			ctx, currentTableDef, dropped.indexName, dropped.columns, dropped.eligible, currentTableDef, nil)
 		if dropErr != nil {
 			return nil, dropErr
 		}
-		for _, rebind := range rebinds {
-			sql := GetSqlForUpdateFkReferencedIndex(
-				rebind.childDatabase, rebind.childTable,
-				rebind.constraintName, rebind.newIndexName)
-			if !slices.Contains(updateSqls, sql) {
-				updateSqls = append(updateSqls, sql)
-			}
-			// A self-referencing child persists its durable ForeignKeyDef
-			// through this statement's COPY: rewrite the copy's binding too,
-			// so the catalog update and the stored def commit together with
-			// the same surviving key (review 5691776262).
-			if alterTable.CopyTableDef != nil &&
-				rebind.childDatabase == alterTable.TableDef.DbName &&
-				rebind.childTable == alterTable.TableDef.Name {
-				for _, fk := range alterTable.CopyTableDef.Fkeys {
-					if fk.Name == rebind.constraintName {
-						fk.ReferencedIndexName = rebind.newIndexName
-					}
+		keyRebinds = append(keyRebinds, rebinds...)
+	}
+	if hasIndexRename {
+		renamed, err := renamedForeignKeyBindings(ctx, tableDef, currentTableDef, addedSelfRefs)
+		if err != nil {
+			return nil, err
+		}
+		keyRebinds = append(keyRebinds, renamed...)
+	}
+	for _, rebind := range keyRebinds {
+		sql := GetSqlForUpdateFkReferencedIndex(
+			rebind.childDatabase, rebind.childTable,
+			rebind.constraintName, rebind.newIndexName)
+		if !slices.Contains(updateSqls, sql) {
+			updateSqls = append(updateSqls, sql)
+		}
+		// A self-referencing child persists its durable ForeignKeyDef
+		// through this statement's COPY: rewrite the copy's binding too,
+		// so the catalog update and the stored def commit together with
+		// the same surviving key (review 5691776262).
+		if alterTable.CopyTableDef != nil &&
+			rebind.childDatabase == alterTable.TableDef.DbName &&
+			rebind.childTable == alterTable.TableDef.Name {
+			for _, fk := range alterTable.CopyTableDef.Fkeys {
+				if fk.Name == rebind.constraintName {
+					fk.ReferencedIndexName = rebind.newIndexName
 				}
 			}
-			// The AddFk action of this same statement is the durable payload
-			// the executor materializes into the stored constraints: with no
-			// CopyTableDef (INPLACE) it would otherwise keep the removed key
-			// while the catalog rebinds, and on COPY it feeds the
-			// replacement's added-FK collection alike. Propagate the final
-			// binding into every matching same-statement action so the
-			// persisted def and the catalog commit with the same survivor
-			// (review 5699738215).
-			for _, action := range alterTable.Actions {
-				addFk := action.GetAddFk()
-				if addFk == nil || addFk.Fkey == nil {
-					continue
-				}
-				if addFk.DbName == rebind.childDatabase &&
-					addFk.TableName == rebind.childTable &&
-					addFk.Fkey.Name == rebind.constraintName {
-					addFk.Fkey.ReferencedIndexName = rebind.newIndexName
-				}
+		}
+		// The AddFk action of this same statement is the durable payload
+		// the executor materializes into the stored constraints: with no
+		// CopyTableDef (INPLACE) it would otherwise keep the removed key
+		// while the catalog rebinds, and on COPY it feeds the
+		// replacement's added-FK collection alike. Propagate the final
+		// binding into every matching same-statement action so the
+		// persisted def and the catalog commit with the same survivor
+		// (review 5699738215).
+		for _, action := range alterTable.Actions {
+			addFk := action.GetAddFk()
+			if addFk == nil || addFk.Fkey == nil {
+				continue
+			}
+			if addFk.DbName == rebind.childDatabase &&
+				addFk.TableName == rebind.childTable &&
+				addFk.Fkey.Name == rebind.constraintName {
+				addFk.Fkey.ReferencedIndexName = rebind.newIndexName
 			}
 		}
 	}
@@ -9123,22 +9381,18 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		}
 	}
 
-	// check Constraint Name (include index/ unique)
-	if err := checkConstraintNames(
-		uniqueIndexInfos,
-		secondaryIndexInfos,
-		ctx.GetContext(),
-	); err != nil {
-		return nil, err
-	}
-
 	if err := validateVirtualTimestampExpansion(ctx.GetContext(), currentTableDef); err != nil {
 		return nil, err
 	}
 	if err := validateAutoIncrementKeys(ctx.GetContext(), currentTableDef, allowedAutoIncrementTails); err != nil {
 		return nil, err
 	}
-	alterTable.DetectSqls = detectSqls
+	// Hints and deferred column actions leave holes. Repeated protobuf fields
+	// cannot encode nil elements, including when a prepared plan is copied.
+	alterTable.Actions = slices.DeleteFunc(alterTable.Actions, func(action *plan.AlterTable_Action) bool { return action == nil })
+	if err := buildAlterForeignKeyChecks(ctx, alterTable, finalTableName, currentTableDef.Cols); err != nil {
+		return nil, err
+	}
 	// Ordered ADD/DROP catalog mutations use the original identity. Rename
 	// their surviving rows and incoming references only after all mutations.
 	alterTable.UpdateFkSqls = append(updateSqls, renameFkSqls...)
@@ -9261,10 +9515,23 @@ type FkData struct {
 	preserveHistoricalPrefix bool
 }
 
-// getForeignKeyData prepares the foreign key data.
-// for fk refer except the self refer, it is same as the previous one.
-// but for fk self refer, it is different in not checking fk self refer instantly.
-// because it is not ready. It should be checked after the pk,uk has been ready.
+func foreignKeyParent(ctx CompilerContext, ref *tree.AttributeReference) (string, string) {
+	db := string(ref.TableName.SchemaName)
+	if db == "" {
+		db = ctx.DefaultDatabase()
+	}
+	return db, string(ref.TableName.ObjectName)
+}
+
+func foreignKeyReferencedColumns(ref *tree.AttributeReference) []string {
+	cols := make([]string, len(ref.KeyParts))
+	for i, part := range ref.KeyParts {
+		cols[i] = part.ColName.ColName()
+	}
+	return cols
+}
+
+// getForeignKeyData defers self-reference validation until the parent keys are ready.
 func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, def *tree.ForeignKey) (*FkData, error) {
 	// Foreign keys are not yet supported in conjunction with partitioning.
 	// Partitioning is a dual identity: the authored CREATE records the
@@ -9345,12 +9612,7 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 		}
 	}
 
-	fkData.ColsReferred = &plan.FkColName{
-		Cols: make([]string, len(refer.KeyParts)),
-	}
-	for i, part := range refer.KeyParts {
-		fkData.ColsReferred.Cols[i] = part.ColName.ColName()
-	}
+	fkData.ColsReferred = &plan.FkColName{Cols: foreignKeyReferencedColumns(refer)}
 
 	// Restore the specific binding only for a retained, planner-owned
 	// schema. Expression replay alone (including ordinary CREATE LIKE) does
@@ -9363,12 +9625,7 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	}
 
 	// get foreign table & their columns
-	parentTableName := string(refer.TableName.ObjectName)
-	parentDbName := string(refer.TableName.SchemaName)
-	if parentDbName == "" {
-		parentDbName = ctx.DefaultDatabase()
-	}
-
+	parentDbName, parentTableName := foreignKeyParent(ctx, refer)
 	if IsFkBannedDatabase(parentDbName) {
 		return nil, moerr.NewInternalErrorf(ctx.GetContext(), "can not refer foreign keys in %s", parentDbName)
 	}
@@ -9484,11 +9741,6 @@ func foreignKeyActionOrigin(option tree.ReferenceOptionType) plan.ForeignKeyDef_
 	return plan.ForeignKeyDef_ACTION_ORIGIN_EXPLICIT
 }
 
-type foreignKeyReferencedKey struct {
-	name    string
-	columns []string
-}
-
 // selectForeignKeyReferencedIndex applies the one binding contract shared by
 // FK creation and by DDL lifecycle checks. A reference may use an ordered
 // leading prefix of a PRIMARY/UNIQUE key. PRIMARY wins ties; otherwise the
@@ -9501,9 +9753,12 @@ func selectForeignKeyReferencedIndex(parentTableDef *TableDef, referredColumns [
 // only the first N characters/bytes of a referenced column. Only the parts
 // used by the FK must be full-length; unrelated trailing parts do not
 // disqualify an otherwise eligible leading key.
-func foreignKeyFullReferencedParts(index *IndexDef, referredColumns []string) bool {
+func foreignKeyIndexCovers(index *IndexDef, referredColumns []string, historical bool) bool {
 	if !foreignKeyReferencedColumnsMatch(index.Parts, referredColumns) {
 		return false
+	}
+	if historical {
+		return true
 	}
 	prefixes, err := catalog.IndexPrefixLengthsFromParamsWithError(index.IndexAlgoParams)
 	if err != nil {
@@ -9518,31 +9773,30 @@ func foreignKeyFullReferencedParts(index *IndexDef, referredColumns []string) bo
 }
 
 func selectForeignKeyReferencedIndexWithPolicy(parentTableDef *TableDef, referredColumns []string, preserveHistoricalPrefix bool, preferred ...string) (string, bool) {
-	keys := make([]foreignKeyReferencedKey, 0, len(parentTableDef.Indexes)+1)
-	if parentTableDef.Pkey != nil {
-		keys = append(keys, foreignKeyReferencedKey{name: "PRIMARY", columns: parentTableDef.Pkey.Names})
+	if pk := parentTableDef.Pkey; pk != nil && (len(preferred) == 0 || preferred[0] == "PRIMARY") &&
+		foreignKeyReferencedColumnsMatch(pk.Names, referredColumns) {
+		return "PRIMARY", true
 	}
-	for _, index := range parentTableDef.Indexes {
-		if index.Unique && (preserveHistoricalPrefix || foreignKeyFullReferencedParts(index, referredColumns)) {
-			keys = append(keys, foreignKeyReferencedKey{name: index.IndexName, columns: index.Parts})
-		}
-	}
-	sort.SliceStable(keys, func(i, j int) bool {
-		if keys[i].name == "PRIMARY" || keys[j].name == "PRIMARY" {
-			return keys[i].name == "PRIMARY"
-		}
-		return keys[i].name < keys[j].name
-	})
-
-	for _, key := range keys {
-		if len(preferred) > 0 && key.name != preferred[0] {
-			continue
-		}
-		if foreignKeyReferencedColumnsMatch(key.columns, referredColumns) {
-			return key.name, true
-		}
+	if idx := selectForeignKeyUniqueIndex(parentTableDef.Indexes, referredColumns, preserveHistoricalPrefix, preferred...); idx != nil {
+		return idx.IndexName, true
 	}
 	return "", false
+}
+
+// Keep the winning index itself so an ordered ALTER can follow its identity.
+// A single pass also avoids building and sorting a list of candidate keys.
+func selectForeignKeyUniqueIndex(indexes []*IndexDef, columns []string, historical bool, preferred ...string) *IndexDef {
+	var best *IndexDef
+	for _, idx := range indexes {
+		if !idx.Unique || (len(preferred) != 0 && idx.IndexName != preferred[0]) ||
+			(best != nil && idx.IndexName >= best.IndexName) {
+			continue
+		}
+		if foreignKeyIndexCovers(idx, columns, historical) {
+			best = idx
+		}
+	}
+	return best
 }
 
 // ForeignKeyReferencedIndexMatches validates an explicitly retained key without
@@ -9905,14 +10159,12 @@ func checkForeignKeyColumns(ctx context.Context, fkData *FkData, parentTableDef 
 
 	var indexName string
 	var matched bool
-	// An existing recorded key can be retained while physically rebuilding a
-	// table, but an alternative selected after it disappears must be eligible.
-	if fkData.preserveHistoricalPrefix {
-		if name := fkData.Def.ReferencedIndexName; name != "" {
-			indexName, matched = selectForeignKeyReferencedIndexWithPolicy(parentTableDef, fkData.ColsReferred.Cols, true, name)
-		} else {
-			indexName, matched = selectForeignKeyReferencedIndexWithPolicy(parentTableDef, fkData.ColsReferred.Cols, true)
-		}
+	// Revalidate the key chosen at ADD against the final schema. Only trusted
+	// physical reconstruction may retain a historical prefix index.
+	if name := fkData.Def.ReferencedIndexName; name != "" && (fkData.IsSelfRefer || fkData.preserveHistoricalPrefix) {
+		indexName, matched = selectForeignKeyReferencedIndexWithPolicy(parentTableDef, fkData.ColsReferred.Cols, fkData.preserveHistoricalPrefix, name)
+	} else if fkData.preserveHistoricalPrefix {
+		indexName, matched = selectForeignKeyReferencedIndexWithPolicy(parentTableDef, fkData.ColsReferred.Cols, true)
 	}
 	if !matched {
 		indexName, matched = selectForeignKeyReferencedIndex(parentTableDef, fkData.ColsReferred.Cols)

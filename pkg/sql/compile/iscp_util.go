@@ -43,6 +43,7 @@ import (
 var (
 	iscpRegisterJobFunc     = iscp.RegisterJob
 	iscpUnregisterJobFunc   = iscp.UnregisterJob
+	iscpUnregisterMV        = iscp.UnregisterMaterializedView
 	iscpLookupJobLogFunc    = iscp.LookupJobLog
 	iscpGetExecutorFunc     = iscp.GetExecutorRuntime
 	iscpGetTaskRunnerFunc   = iscp.GetTaskRunner
@@ -74,6 +75,11 @@ func CreateCdcTask(c *Compile, spec *iscp.JobSpec, job *iscp.JobID, startFromNow
 func DeleteCdcTask(c *Compile, job *iscp.JobID) (bool, error) {
 	logutil.Infof("Delete Index Task %v", job)
 	return UnregisterJob(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), job)
+}
+
+func DeleteMaterializedViewTask(c *Compile, dbName, tableName string, targetID uint64) error {
+	logutil.Infof("Delete materialized view task %s.%s", dbName, tableName)
+	return iscpUnregisterMV(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), dbName, tableName, targetID)
 }
 
 func checkValidIndexCdcByIndexdef(idx *plan.IndexDef) (bool, error) {
@@ -246,7 +252,12 @@ func drainIndexCdcTaskConsumer(
 	if tableID == 0 {
 		tableID = tableDef.TblId
 	}
-	key := iscp.NewJobRuntimeKey(accountID, tableID, jobName, jobID)
+	return c.drainIndexJob(iscp.NewJobRuntimeKey(accountID, tableID, jobName, jobID))
+}
+
+func (c *Compile) drainIndexJob(key iscp.JobRuntimeKey) error {
+	accountID, tableID, jobName, jobID := key.AccountID, key.TableID, key.JobName, key.JobID
+	var err error
 	logutil.Infof("drain index cdc task consumer: accountID=%d tableID=%d jobName=%s jobID=%d", accountID, tableID, jobName, jobID)
 	readyCtx, cancel := context.WithTimeout(c.proc.Ctx, iscpDrainReadyTimeout)
 	defer cancel()

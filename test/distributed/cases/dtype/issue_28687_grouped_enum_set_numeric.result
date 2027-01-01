@@ -35,6 +35,20 @@ a  ¦  1  ¦  1  𝄀
 a,b  ¦  3  ¦  1  𝄀
 c  ¦  4  ¦  1  𝄀
 a,b,c  ¦  7  ¦  1
+select e, cast(e as unsigned) as idx, cast(e as decimal(5,0)) as dec_idx, count(*) as n
+from grouped_values group by e order by idx desc;
+➤ e[1,5,0]  ¦  idx[-5,64,0]  ¦  dec_idx[3,5,0]  ¦  n[-5,64,0]  𝄀
+blue  ¦  3  ¦  3  ¦  1  𝄀
+green  ¦  2  ¦  2  ¦  1  𝄀
+red  ¦  1  ¦  1  ¦  2  𝄀
+  ¦  0  ¦  0  ¦  1  𝄀
+null  ¦  null  ¦  null  ¦  1
+select s, cast(s as signed) as bits, cast(s as double) as dbl_bits
+from grouped_values group by s having cast(s as unsigned) >= 3 order by bits;
+➤ s[1,5,0]  ¦  bits[-5,64,0]  ¦  dbl_bits[8,53,31]  𝄀
+a,b  ¦  3  ¦  3.0  𝄀
+c  ¦  4  ¦  4.0  𝄀
+a,b,c  ¦  7  ¦  7.0
 select e, e in (1, 2), e not in (1, 2)
 from grouped_values group by e order by e + 0;
 ➤ e[12,65535,0]  ¦  e in (1, 2)[-7,1,0]  ¦  e not in (1, 2)[-7,1,0]  𝄀

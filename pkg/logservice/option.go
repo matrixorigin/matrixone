@@ -16,6 +16,8 @@ package logservice
 
 import (
 	"context"
+	"slices"
+
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/util"
 
@@ -97,6 +99,14 @@ func GetClientOptions(ctx context.Context) []morpc.ClientOption {
 
 func SetBackendOptions(ctx context.Context, opts ...morpc.BackendOption) context.Context {
 	return context.WithValue(ctx, BackendOption, opts)
+}
+
+// addBackendOptions puts the options before those of the context.
+func addBackendOptions(ctx context.Context, opts []morpc.BackendOption) context.Context {
+	if len(opts) == 0 {
+		return ctx
+	}
+	return SetBackendOptions(ctx, append(slices.Clone(opts), GetBackendOptions(ctx)...)...)
 }
 
 func SetClientOptions(ctx context.Context, opts ...morpc.ClientOption) context.Context {

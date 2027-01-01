@@ -93,7 +93,7 @@ const (
 	actionUpdate
 	// actionAffectedRows is an internal WriteS3 -> FlushS3Info control record.
 	// It carries no storage batch; rowCount is the statement-semantic affected
-	// count accumulated by one or more ODKU writers.
+	// count accumulated by the S3 writer.
 	actionAffectedRows
 )
 

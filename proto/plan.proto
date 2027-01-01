@@ -2314,6 +2314,7 @@ message DataDefinition {
     CREATE_TABLE_WITH_CLONE = 38;
     CREATE_CDC = 39;
     DROP_CDC = 40;
+    REFRESH_MATERIALIZED_VIEW = 41;
   }
 
   // DataDefinition type
@@ -2350,6 +2351,7 @@ message DataDefinition {
     CreateCDC create_cdc = 102;
     DropCDC drop_cdc = 103;
     CloneTable clone_table = 104;
+    RefreshMaterializedView refresh_materialized_view = 105;
   }
 }
 
@@ -2556,6 +2558,7 @@ message AlterCopyOpt {
   string target_table_name = 3;
   map<string, bool> skip_indexes_copy = 4;
   map<string, bool> new_plugin_indexes = 5;
+  bool rename_indexes_only = 6;
 }
 
 message AlterTable {
@@ -2584,6 +2587,7 @@ message AlterTable {
       AlterRenameColumn alter_rename_column = 12;
       AlterTableAlterAutoUpdate alter_auto_update = 13;
       AlterTableAutoIncrement alter_auto_increment = 14;
+      AlterTableName rename_index = 16;
     }
   }
   string database = 1;
@@ -2630,6 +2634,11 @@ message CreateView {
   string database = 2;
   bool replace = 3;
   TableDef table_def = 4;
+}
+
+message RefreshMaterializedView {
+  string database = 1;
+  string name = 2;
 }
 
 message AlterView {

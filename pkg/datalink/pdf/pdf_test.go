@@ -253,4 +253,28 @@ func TestGetPlainTextLimitedCancelPartialRow(t *testing.T) {
 	}
 	_, err = GetPlainTextLimited(t.Context(), []byte("%PDF-1.4"), 4)
 	require.ErrorContains(t, err, "Data too long for blob")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrDataTruncated), "%v", err)
+}
+
+func TestGetPlainTextLimitedPdfToTextExitCodeClassification(t *testing.T) {
+	defer reset(PDFTOTEXT_EXISTS)
+	PDFTOTEXT_EXISTS = true
+	origCmd := pdftotext_command
+	t.Cleanup(func() { pdftotext_command = origCmd })
+
+	// Non-zero Poppler exit code (e.g. exit 1 / 99) -> deterministic ErrInvalidInput.
+	pdftotext_command = func(ctx context.Context) *exec.Cmd {
+		return exec.CommandContext(ctx, "sh", "-c", "exit 1")
+	}
+	_, err := GetPlainTextLimited(t.Context(), []byte("%PDF-1.4"), 64)
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "expected ErrInvalidInput for exit 1, got %v", err)
+
+	// Loader/missing binary exit code (127) -> retryable ErrInternal.
+	pdftotext_command = func(ctx context.Context) *exec.Cmd {
+		return exec.CommandContext(ctx, "sh", "-c", "exit 127")
+	}
+	_, err = GetPlainTextLimited(t.Context(), []byte("%PDF-1.4"), 64)
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal), "expected ErrInternal for exit 127, got %v", err)
 }

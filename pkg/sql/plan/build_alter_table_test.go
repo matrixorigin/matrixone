@@ -922,6 +922,48 @@ func TestAlterTableInplaceRejectsDuplicateIndexBeforeDrop(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestRenameIndexPlan(t *testing.T) {
+	mock := newTestOptimizer(t)
+	source := mock.ctxt.tables["t1"]
+	source.Indexes = []*plan.IndexDef{
+		{IndexName: "IX", Parts: []string{"a"}, IndexTableName: "hidden_a", TableExist: true},
+		{IndexName: "iy", Parts: []string{"b"}, IndexTableName: "hidden_b", TableExist: true},
+	}
+	const prefix = "alter table t1 "
+	for _, tc := range []struct {
+		clause string
+		code   uint16
+	}{
+		{"rename key missing to dst", moerr.ErrKeyDoesNotExist},
+		{"rename key `PRIMARY` to dst", moerr.ErrWrongNameForIndex},
+		{"rename index ix to `Primary`", moerr.ErrWrongNameForIndex},
+		{"rename key ix to " + strings.Repeat("x", 65), moerr.ErrTooLongIdent},
+		{"rename key ix to IY", moerr.ErrDuplicateKey},
+		{"rename key ix to z, add key Z(a)", moerr.ErrDuplicateKey},
+		{"rename key ix to z, rename key ix to other", moerr.ErrKeyDoesNotExist},
+		{"drop key ix, rename key ix to other", moerr.ErrKeyDoesNotExist},
+	} {
+		_, err := buildSingleStmt(mock, t, prefix+tc.clause)
+		require.True(t, moerr.IsMoErrCode(err, tc.code), "%s: %v", tc.clause, err)
+	}
+	p := mustBuildAndCopy(t, mock, prefix+"rename key ix to tmp, rename index iy to ix, rename key tmp to iy, algorithm=inplace")
+	a := p.GetDdl().GetAlterTable()
+	require.Equal(t, plan.AlterTable_INPLACE, a.AlgorithmType)
+	require.Nil(t, a.CopyTableDef)
+	require.Empty(t, a.UpdateFkSqls)
+	require.Equal(t, "IX", source.Indexes[0].IndexName)
+	require.Equal(t, "IX", a.Actions[0].GetRenameIndex().OldName)
+
+	clone := DeepCopyPlan(p).GetDdl().GetAlterTable()
+	data, err := clone.Marshal()
+	require.NoError(t, err)
+	var wire plan.AlterTable
+	require.NoError(t, wire.Unmarshal(data))
+	require.Equal(t, a.Actions, wire.Actions)
+	clone.Actions[0].GetRenameIndex().NewName = "other"
+	require.Equal(t, "tmp", a.Actions[0].GetRenameIndex().NewName)
+}
+
 func TestIndexNameLookupIsCaseInsensitiveAndPreservesCatalogCase(t *testing.T) {
 	newMock := func() *MockOptimizer {
 		mock := newTestOptimizer(t)
@@ -2891,4 +2933,34 @@ func TestAstFindDefaultFuncLikeEscape(t *testing.T) {
 	exprList := &tree.ExprList{Exprs: tree.Exprs{defA}}
 	require.True(t, astFindDefaultFunc(exprList, "a"))
 	require.False(t, astFindDefaultFunc(exprList, "b"))
+}
+
+func TestAlterTinyIntDisplayWidthWithForeignKey(t *testing.T) {
+	for _, change := range [][2]string{{"tinyint", "tinyint(1)"}, {"tinyint(1)", "tinyint"}} {
+		for _, col := range []string{"id", "pid"} {
+			mock := newTestOptimizer(t)
+			table, err := buildTestCreateTableStmt(mock, "create table tiny_fk(id "+change[0]+" primary key, pid "+change[0]+")")
+			require.NoError(t, err)
+			table.Cols[0].ColId, table.Cols[1].ColId = 1, 2
+			table.Fkeys = []*plan.ForeignKeyDef{{Name: "fk", Cols: []uint64{2}, ForeignCols: []uint64{1}}}
+			table.RefChildTbls = []uint64{0}
+			mock.ctxt.tables["tiny_fk"] = table
+			mock.ctxt.objects["tiny_fk"] = &ObjectRef{SchemaName: "tpch", ObjName: "tiny_fk"}
+			sql := "alter table tiny_fk modify " + col + " " + change[1]
+			if col == "id" {
+				sql += " not null"
+			}
+			for _, algorithm := range []string{"inplace", "copy"} {
+				stmt := sql + ", algorithm=" + algorithm
+				p, err := buildSingleStmt(mock, t, stmt)
+				require.NoError(t, err, stmt)
+				if algorithm == "copy" {
+					target := FindColumn(p.GetDdl().GetAlterTable().CopyTableDef.Cols, col)
+					require.NotEqual(t, FindColumn(table.Cols, col).Typ.Width, target.Typ.Width, stmt)
+				}
+			}
+			_, err = buildSingleStmt(mock, t, "alter table tiny_fk modify pid tinyint unsigned, algorithm=copy")
+			require.ErrorContains(t, err, "foreign key")
+		}
+	}
 }

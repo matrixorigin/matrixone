@@ -31,10 +31,12 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	frontendmock "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -513,6 +515,56 @@ func TestCDCTargetSetupRetryAdmission(t *testing.T) {
 			require.Error(t, exec.handleNewTables(tables))
 			require.Equal(t, attempts, opens, "permanent gate must precede target setup")
 			require.Equal(t, StateFailed, exec.stateMachine.State())
+		})
+	}
+}
+
+// A pause request becomes durable before the daemon invokes Pause. A checkpoint
+// buffered in the previous Running phase must survive that transition, while
+// the same owner is already forbidden from starting another target transaction.
+func TestPauseFlushesCommittedCDCProgress(t *testing.T) {
+	ctx := context.Background()
+	claim := task.DaemonTask{ID: 12, TaskRunner: "cn", LastRun: time.UnixMicro(42), TaskStatus: task.TaskStatus_Running}
+	for _, tc := range []struct {
+		name    string
+		status  task.TaskStatus
+		lastRun time.Time
+		flush   bool
+	}{
+		{"orderly pause", task.TaskStatus_PauseRequested, claim.LastRun, true},
+		{"resume request before pause", task.TaskStatus_ResumeRequested, claim.LastRun, true},
+		{"replacement resuming", task.TaskStatus_ResumeRequested, claim.LastRun.Add(time.Microsecond), false},
+		{"replacement pausing", task.TaskStatus_PauseRequested, claim.LastRun.Add(time.Microsecond), false},
+		{"restart", task.TaskStatus_RestartRequested, claim.LastRun, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := taskservice.NewMemTaskStorage()
+			service := taskservice.NewTaskService(runtime.DefaultRuntime(), store)
+			defer service.Close()
+			current := claim
+			current.TaskStatus, current.LastRun = tc.status, tc.lastRun
+			_, err := store.AddDaemonTask(ctx, current)
+			require.NoError(t, err)
+
+			capture := &cdcCatalogStateExecutor{}
+			updater := cdc.NewCDCWatermarkUpdater(t.Name(), capture, cdc.WithCronJobInterval(time.Hour))
+			require.NoError(t, updater.Start(ctx))
+			defer updater.Stop()
+			exec := &CDCTaskExecutor{taskService: service}
+			exec.UpdateDaemonTaskClaim(claim)
+			fence := exec.currentDaemonClaimFence()
+			key := &cdc.WatermarkKey{AccountId: 1, TaskId: "task", DBName: "src", TableName: "ev"}
+			ts := types.BuildTS(200, 1)
+			require.NoError(t, updater.UpdateWatermarkOnly(cdc.WithWatermarkOwnerFence(ctx, fence, 7), key, &ts))
+			require.True(t, cdc.IsOwnerFenceLostError(fence.Check(ctx)))
+			require.NoError(t, updater.ForceFlush(ctx))
+			sql := strings.Join(capture.capturedExecSQLs(), " ")
+			if tc.flush {
+				require.Contains(t, sql, ts.ToString())
+				require.Contains(t, sql, "v.owner_generation = w.owner_generation")
+			} else {
+				require.Empty(t, sql)
+			}
 		})
 	}
 }
