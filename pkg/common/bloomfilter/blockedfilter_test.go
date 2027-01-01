@@ -376,6 +376,7 @@ func TestHugeBlockedFilterFallsBack(t *testing.T) {
 	mappings := liveMappings()
 	f, ok := NewHugeBlockedFilter(1_000_000)
 	require.True(t, ok)
+	t.Cleanup(f.Free) // Free is idempotent
 	page := mpool.HugePageSize()
 	require.Equal(t, page > 0 && 2<<20%page == 0, asked)
 	require.False(t, f.mapped)

@@ -82,7 +82,10 @@ type LocalDomain struct {
 	sources     []*LocalDomainSource
 	generation  *process.ExecutionResourceGeneration
 	board       *message.MessageBoard
-	reservation *process.ExecutionTransientMemoryReservation
+	reservation *localDomainReservation
+	// borrowed is the reservation of the domain that this one replaces, held
+	// while this domain's memory is charged to it.
+	borrowed *localDomainReservation
 	// admission, when set, admits this domain together with the query's others.
 	admission *LocalDomainAdmission
 	// refused records that the domain was denied its memory.
@@ -107,6 +110,32 @@ type LocalDomain struct {
 	fallbackReplaced bool
 	// ordered retains both representations for sorted and unordered blocks.
 	ordered *orderedBitmap
+}
+
+// localDomainReservation is a domain's memory reservation. The domains that
+// replace its owner run on it too, and domains close in any order, so each
+// holds it until its own memory is freed; the last holder returns it.
+type localDomainReservation struct {
+	memory  *process.ExecutionTransientMemoryReservation
+	holders atomic.Int32
+}
+
+func newLocalDomainReservation(memory *process.ExecutionTransientMemoryReservation) *localDomainReservation {
+	r := &localDomainReservation{memory: memory}
+	r.holders.Store(1)
+	return r
+}
+
+// hold adds a holder; the caller must be one already.
+func (r *localDomainReservation) hold() *localDomainReservation {
+	r.holders.Add(1)
+	return r
+}
+
+func (r *localDomainReservation) release() {
+	if r != nil && r.holders.Add(-1) == 0 {
+		r.memory.Release()
+	}
 }
 
 // LocalDomainBinding is immutable compile-owned routing metadata. It contains no
@@ -221,9 +250,10 @@ func (d *LocalDomain) reserve(proc *process.Process, g *process.ExecutionResourc
 		return moerr.NewInvalidStateNoCtx("ordered bitmap generation mismatch")
 	}
 	d.generation, d.board = g, proc.GetMessageBoard()
-	var err error
-	d.reservation, err = g.ReserveTransientMemory(size)
-	if err != nil {
+	memory, err := g.ReserveTransientMemory(size)
+	if err == nil {
+		d.reservation = newLocalDomainReservation(memory)
+	} else {
 		if ClassifyOptionalFallback(err) != OptionalFallbackBudgetAdmission {
 			d.err = err
 			d.disableLocked(LocalDomainPartial)
@@ -263,16 +293,42 @@ func (d *LocalDomain) AdmissionRefused() bool {
 	return d.refused
 }
 
-// reserved reports whether the domain holds its memory and is still to run.
-func (d *LocalDomain) reserved() bool {
+// lend returns the domain's reservation, held for the caller to release, or
+// nil unless the domain has its memory and is still to run.
+func (d *LocalDomain) lend() *localDomainReservation {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.reservation != nil && !d.pass && !d.closed
+	if d.reservation == nil || d.pass || d.closed {
+		return nil
+	}
+	return d.reservation.hold()
+}
+
+// borrow makes the domain a holder of the lent reservation until it returns
+// its own memory.
+func (d *LocalDomain) borrow(lent *localDomainReservation) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.closed && d.borrowed == nil {
+		d.borrowed = lent.hold()
+	}
+}
+
+// freeLocked frees the filter and then returns the memory reserved for it, in
+// this order: the filter may be a mapping that only the reservation covers.
+func (d *LocalDomain) freeLocked() {
+	if d.bloom != nil {
+		d.bloom.Free()
+		d.bloom = nil
+	}
+	d.reservation.release()
+	d.borrowed.release()
+	d.reservation, d.borrowed = nil, nil
 }
 
 // replace retires a reserved domain whose every target another domain
-// filters. It keeps its reservation until Close: the replacing domains run
-// on it (localDomainReplacement).
+// filters. The replacing domains run on its reservation
+// (localDomainReplacement).
 func (d *LocalDomain) replace() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -290,14 +346,7 @@ func (d *LocalDomain) refuse() {
 	}
 	d.refused = true
 	d.disableLocked(LocalDomainBudgetRefused)
-	if d.bloom != nil {
-		d.bloom.Free()
-		d.bloom = nil
-	}
-	if d.reservation != nil {
-		d.reservation.Release()
-		d.reservation = nil
-	}
+	d.freeLocked()
 }
 
 // LocalDomainAdmission admits the domains of one query in one step when a
@@ -323,10 +372,11 @@ type LocalDomainAdmission struct {
 
 // localDomainReplacement is a baseline domain and the preferred domains that
 // cover every target of it. Only one side runs, so the preferred domains are
-// charged to the reservation shared already holds and reserve only what they
-// need beyond it: reserving them in full first and releasing shared afterwards
-// would hold both sides for a moment, and releasing shared first could lose
-// its memory to another operator if a preferred domain then failed.
+// charged to the reservation shared already has, which they then hold as well,
+// and reserve only what they need beyond it: reserving them in full first and
+// releasing shared afterwards would hold both sides for a moment, and
+// releasing shared first could lose its memory to another operator if a
+// preferred domain then failed.
 type localDomainReplacement struct {
 	shared *LocalDomain
 	by     []*LocalDomain
@@ -335,16 +385,21 @@ type localDomainReplacement struct {
 // admit replaces shared if every preferred domain gets its memory and its
 // filter; otherwise it withdraws them all and shared runs.
 func (r *localDomainReplacement) admit(proc *process.Process, g *process.ExecutionResourceGeneration) {
-	if !r.shared.reserved() {
+	lent := r.shared.lend()
+	if lent == nil {
 		// Nothing to take over: the preferred domains reserve on their own.
 		return
 	}
+	defer lent.release()
 	credit := r.shared.peak
 	covered := true
 	for _, d := range r.by {
 		use := min(credit, d.peak)
 		credit -= use
 		if d.reserve(proc, g, d.peak-use) == nil {
+			if use > 0 {
+				d.borrow(lent)
+			}
 			d.allocate(proc)
 		}
 		covered = covered && d.Enabled()
@@ -703,12 +758,5 @@ func (d *LocalDomain) Close() {
 		d.bitmap.filter.Free()
 		d.bitmap.filter = nil
 	}
-	if d.bloom != nil {
-		d.bloom.Free()
-		d.bloom = nil
-	}
-	if d.reservation != nil {
-		d.reservation.Release()
-		d.reservation = nil
-	}
+	d.freeLocked()
 }

@@ -16,8 +16,10 @@ package runtimefilter
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -74,8 +76,8 @@ func TestLocalDomainHugePagesReleasedOnEveryExit(t *testing.T) {
 				d.PlanExactKeySet()
 			}
 			require.NotNil(t, d)
-			t.Cleanup(d.Close)
 			proc, g := localDomainTestProcess(t, peak)
+			t.Cleanup(d.Close) // before the process and its budget go
 			setHugePages(proc, exit != "off")
 			base, charged := mappedBytes(), proc.Mp().CurrNB()
 			global := mpool.GlobalStats().NumCurrBytes.Load()
@@ -156,10 +158,17 @@ func TestLocalDomainHugePagesConcurrentUse(t *testing.T) {
 	const sources, batches = 8, 20
 	d, peak := NewLocalDomain(types.T_int64, hugeDomainKeys, sources, sources, 1e9)
 	require.NotNil(t, d)
-	t.Cleanup(d.Close)
 	proc, _ := localDomainTestProcess(t, peak)
+	t.Cleanup(d.Close)
 	setHugePages(proc, true)
 	base := mappedBytes()
+	// A source that fails ends the wait of its peers, and no wait is endless.
+	ctx, cancel := context.WithTimeout(proc.Ctx, time.Minute)
+	defer cancel()
+	fail := func(format string, args ...any) {
+		t.Errorf(format, args...)
+		cancel()
+	}
 	var wg sync.WaitGroup
 	for id := range sources {
 		wg.Go(func() {
@@ -167,34 +176,38 @@ func TestLocalDomainHugePagesConcurrentUse(t *testing.T) {
 			mask := make([]uint8, len(values))
 			source, err := d.Begin(proc, id, sources)
 			if err != nil {
-				t.Error(err)
+				fail("source %d: %v", id, err)
 				return
 			}
+			defer source.Complete(true) // no-op after the one below
 			for i := range batches * len(values) {
 				values[i%len(values)] = int64(i*sources+id) * 7919
 				if (i+1)%len(values) != 0 {
 					continue
 				}
 				vec := testutil.MakeInt64Vector(values, nil, proc.Mp())
-				if err := source.AddVector(proc.Ctx, vec, len(values)); err != nil {
-					t.Error(err)
-				}
+				err := source.AddVector(ctx, vec, len(values))
 				vec.Free(proc.Mp())
+				if err != nil {
+					fail("source %d: %v", id, err)
+					return
+				}
 			}
 			source.Complete(false)
-			bloom, _, err := d.Wait(proc.Ctx)
+			bloom, _, err := d.Wait(ctx)
 			if err != nil || bloom == nil {
-				t.Errorf("no filter: %v", err)
+				fail("source %d has no filter: %v", id, err)
 				return
 			}
 			vec := testutil.MakeInt64Vector(values, nil, proc.Mp())
 			defer vec.Free(proc.Mp())
 			if !bloom.TestFixedVectorInto(vec, mask) {
-				t.Error("filter not applicable")
+				fail("filter not applicable")
+				return
 			}
 			for row, member := range mask {
 				if member == 0 {
-					t.Errorf("source %d lost key %d", id, values[row])
+					fail("source %d lost key %d", id, values[row])
 					return
 				}
 			}
@@ -206,36 +219,91 @@ func TestLocalDomainHugePagesConcurrentUse(t *testing.T) {
 	require.Equal(t, base, mappedBytes())
 }
 
+// liveFilterBytes is the memory of the filters the domains still hold.
+func liveFilterBytes(domains ...*LocalDomain) uint64 {
+	var bytes uint64
+	for _, d := range domains {
+		d.mu.Lock()
+		if d.bloom != nil {
+			bytes += uint64(len(d.bloom.Storage()))
+		}
+		d.mu.Unlock()
+	}
+	return bytes
+}
+
 // Withdrawn preferred domains return their mappings at once, and the domain
-// they would have replaced keeps its filter.
+// they would have replaced keeps its filter. Domains that run on a replaced
+// domain's reservation keep it alive: in whatever order the domains close, no
+// filter outlives the memory that was reserved for it.
 func TestLocalDomainHugePagesAdmission(t *testing.T) {
-	for _, replaced := range []bool{true, false} {
-		shared, _ := NewLocalDomain(types.T_int64, hugeDomainKeys, 1, 1, 1e9)
-		first, _ := NewLocalDomain(types.T_int64, hugeDomainKeys, 1, 1, 1e9)
-		second, _ := NewLocalDomain(types.T_int64, hugeDomainKeys, 1, 1, 1e9)
-		domains := []*LocalDomain{shared, first, second}
-		capacity := shared.peak
-		if replaced {
-			capacity += second.peak
+	for _, tc := range []struct {
+		name string
+		// The filters are of 2 MiB times these, for shared and the domains
+		// that are preferred to it.
+		shared    int64
+		preferred []int64
+		replaced  bool
+	}{
+		{"replaced", 1, []int64{1, 1}, true},
+		{"replaced by a smaller domain", 2, []int64{1}, true},
+		{"replaced by smaller domains", 4, []int64{1, 1}, true},
+		{"replaced by a larger domain", 1, []int64{2}, true},
+		{"withdrawn", 1, []int64{1, 1}, false},
+	} {
+		for _, order := range [][]int{{0, 1, 2}, {2, 1, 0}, {1, 0, 2}, {2, 0, 1}} {
+			t.Run(fmt.Sprintf("%s/close %v", tc.name, order), func(t *testing.T) {
+				domains := make([]*LocalDomain, 0, 1+len(tc.preferred))
+				var capacity uint64
+				for _, size := range append([]int64{tc.shared}, tc.preferred...) {
+					d, peak := NewLocalDomain(types.T_int64, size*hugeDomainKeys, 1, 1, 1e9)
+					require.NotNil(t, d)
+					domains = append(domains, d)
+					capacity += peak
+				}
+				shared, preferred := domains[0], domains[1:]
+				capacity = max(shared.peak, capacity-shared.peak)
+				if !tc.replaced {
+					capacity = shared.peak
+				}
+				proc, g := localDomainTestProcess(t, capacity)
+				for _, d := range domains {
+					t.Cleanup(d.Close)
+				}
+				setHugePages(proc, true)
+				base := mappedBytes()
+				NewLocalDomainAdmission(domains[:1], preferred).Replace(shared, preferred...)
+				require.NoError(t, preferred[len(preferred)-1].PrepareProbe(proc))
+				check := func(after string) {
+					live := liveFilterBytes(domains...)
+					require.Equal(t, base+wantMapped(int64(live)), mappedBytes(), after)
+					require.LessOrEqual(t, live, g.Snapshot().Used, after)
+				}
+				require.Equal(t, !tc.replaced, shared.Enabled())
+				want := tc.shared
+				if tc.replaced {
+					want = 0
+					for _, size := range tc.preferred {
+						want += size
+					}
+				}
+				for _, d := range preferred {
+					require.Equal(t, tc.replaced, d.Enabled())
+				}
+				require.EqualValues(t, want*2<<20, liveFilterBytes(domains...))
+				require.Equal(t, capacity, g.Snapshot().Used)
+				check("admission")
+				for _, i := range order {
+					if i < len(domains) {
+						domains[i].Close()
+						check(fmt.Sprintf("closing domain %d", i))
+						domains[i].Close()
+						check(fmt.Sprintf("closing domain %d again", i))
+					}
+				}
+				require.Equal(t, base, mappedBytes())
+				require.Zero(t, g.Snapshot().Used)
+			})
 		}
-		proc, g := localDomainTestProcess(t, capacity)
-		setHugePages(proc, true)
-		base := mappedBytes()
-		NewLocalDomainAdmission(domains[:1], domains[1:]).Replace(shared, first, second)
-		require.NoError(t, second.PrepareProbe(proc))
-		require.Equal(t, replaced, first.Enabled())
-		require.Equal(t, replaced, second.Enabled())
-		require.Equal(t, !replaced, shared.Enabled())
-		live := int64(1)
-		if replaced {
-			live = 2
-		}
-		require.Equal(t, base+live*wantMapped(2<<20), mappedBytes())
-		require.Equal(t, capacity, g.Snapshot().Used)
-		for _, d := range domains {
-			d.Close()
-		}
-		require.Equal(t, base, mappedBytes())
-		require.Zero(t, g.Snapshot().Used)
 	}
 }

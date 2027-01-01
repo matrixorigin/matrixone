@@ -36,14 +36,20 @@ func TestPrefetchOwnership(t *testing.T) {
 		} else {
 			mp, other = MustNew("prefetch"), MustNew("prefetch-other")
 		}
+		deletePool := cleanupOnce(t, func() { DeleteMPool(mp) })
+		deleteOther := cleanupOnce(t, func() { DeleteMPool(other) })
 		alloc, err := mp.Alloc(1000, true)
 		require.NoError(t, err)
+		freeAlloc := cleanupOnce(t, func() { mp.Free(alloc) })
 		mapped, err := mp.Mmap(5000)
 		require.NoError(t, err)
+		unmap := cleanupOnce(t, func() { mp.Munmap(mapped) })
 		elsewhere, err := other.Alloc(64, true)
 		require.NoError(t, err)
+		freeElsewhere := cleanupOnce(t, func() { other.Free(elsewhere) })
 		reserved, err := MmapReserved[byte](5000)
 		require.NoError(t, err)
+		unmapReserved := cleanupOnce(t, func() { MunmapReserved(reserved) })
 
 		mp.Prefetch([]uintptr{addrOf(alloc, 0), addrOf(alloc, 999), addrOf(mapped, 0), addrOf(mapped, 4999)})
 		mp.Prefetch(nil)
@@ -58,8 +64,8 @@ func TestPrefetchOwnership(t *testing.T) {
 			require.Panics(t, func() { mp.Prefetch([]uintptr{addrOf(alloc, 0), addr}) }, name)
 		}
 		freed, unmapped := addrOf(alloc, 10), addrOf(mapped, 10)
-		mp.Free(alloc)
-		mp.Munmap(mapped)
+		freeAlloc()
+		unmap()
 		require.Panics(t, func() { mp.Prefetch([]uintptr{freed}) })
 		require.Panics(t, func() { mp.Prefetch([]uintptr{unmapped}) })
 
@@ -68,9 +74,9 @@ func TestPrefetchOwnership(t *testing.T) {
 		mp.Prefetch([]uintptr{addrOf(heap, 0)})
 		CheckPrefetch(true)
 
-		MunmapReserved(reserved)
-		other.Free(elsewhere)
-		DeleteMPool(other)
-		DeleteMPool(mp)
+		unmapReserved()
+		freeElsewhere()
+		deleteOther()
+		deletePool()
 	}
 }

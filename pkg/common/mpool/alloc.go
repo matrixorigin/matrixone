@@ -141,12 +141,16 @@ func (mp *MPool) Munmap(bs []byte) {
 // it is released: by MmapReserved or for a pool.
 func takeMappedRegion(ptr unsafe.Pointer, reserved bool) mappedRegion {
 	mappedRegions.Lock()
-	defer mappedRegions.Unlock()
 	region, ok := mappedRegions.m[ptr]
-	if !ok || (region.pool == nil) != reserved {
+	ok = ok && (region.pool == nil) == reserved
+	if ok {
+		delete(mappedRegions.m, ptr)
+	}
+	mappedRegions.Unlock()
+	// Creating the error reports it, and a reporter may read the registry.
+	if !ok {
 		panic(moerr.NewInternalErrorNoCtx("munmap of memory that is not a live mapping"))
 	}
-	delete(mappedRegions.m, ptr)
 	return region
 }
 
@@ -155,7 +159,8 @@ func takeMappedRegion(ptr unsafe.Pointer, reserved bool) mappedRegion {
 // execution's transient memory reservation. The mapping takes no capacity
 // from a pool or the global cap, which would count the memory twice and
 // could fail an unrelated allocation. Release it with MunmapReserved, and the
-// reservation after that.
+// reservation after that. When the OS refuses the mapping, the error is the
+// OS's own and is not reported: the caller can go on without huge pages.
 func MmapReserved[T any](n int) ([]T, error) {
 	size, err := sliceBytes[T](n)
 	if err != nil || size == 0 {
@@ -163,7 +168,7 @@ func MmapReserved[T any](n int) ([]T, error) {
 	}
 	bs, err := mapRegion(int64(size))
 	if err != nil {
-		return nil, moerr.NewMPoolCapacityNoCtxf("mmap of %d bytes failed: %v", size, err)
+		return nil, err
 	}
 	ptr := unsafe.Pointer(&bs[0])
 	mappedRegions.Lock()
