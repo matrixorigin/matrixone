@@ -53,7 +53,8 @@ func (b *ObjectColumnMetasBuilder) AddPKData(data containers.Vector) {
 }
 
 func (b *ObjectColumnMetasBuilder) InspectVector(idx int, vec containers.Vector, isPK bool) {
-	if vec.HasNull() {
+	hasNull := vec.HasNull()
+	if hasNull {
 		cnt := b.metas[idx].NullCnt()
 		cnt += uint32(vec.NullCount())
 		b.metas[idx].SetNullCnt(cnt)
@@ -68,15 +69,27 @@ func (b *ObjectColumnMetasBuilder) InspectVector(idx int, vec containers.Vector,
 	if b.sks[idx] == nil {
 		b.sks[idx] = hll.NewNoSparse()
 	}
-	if vec.GetDownstreamVector().IsConstNull() {
+	v := vec.GetDownstreamVector()
+	if v.IsConstNull() || v.Length() == 0 {
 		return
 	}
-	containers.ForeachWindowBytes(vec.GetDownstreamVector(), 0, vec.Length(), func(v []byte, isNull bool, row int) (err error) {
-		if isNull {
-			return
+	sketch := b.sks[idx]
+	// Hash the same physical bytes without a callback and bitmap lookup per
+	// value. Repeated copies of a constant have no effect on the sketch.
+	if !hasNull && !v.GetType().IsVarlen() {
+		width := v.GetType().TypeSize()
+		data := v.UnsafeGetRawData()
+		for len(data) > 0 {
+			sketch.InsertHash(xxhash.Sum64(data[:width]))
+			data = data[width:]
 		}
-		b.sks[idx].InsertHash(xxhash.Sum64(v))
 		return
+	}
+	containers.ForeachWindowBytes(v, 0, v.Length(), func(value []byte, isNull bool, _ int) error {
+		if !isNull {
+			sketch.InsertHash(xxhash.Sum64(value))
+		}
+		return nil
 	}, nil)
 }
 
