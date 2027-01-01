@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice/cnclient"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -91,7 +90,7 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 		engine := mock_frontend.NewMockEngine(ctrl)
 		center := &message.MessageCenter{StmtIDToBoard: make(map[uuid.UUID]*message.MessageBoard), RwMutex: &sync.Mutex{}}
 		engine.EXPECT().GetMessageCenter().Return(center).AnyTimes()
-		resultMP := mpool.MustNewZero()
+		resultMP := executortest.NewResultPool(t)
 		sqlExec := executortest.NewMockSQLExecutor(ctrl)
 		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, sqlExec)
 		var queries atomic.Int32
@@ -134,18 +133,11 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 			case strings.Contains(sql, "FROM mo_catalog.mo_role_grant LIMIT"):
 				require.Equal(t, uint32(7), opts.AccountID())
 				// The third role requires the graph read. Ignore the disconnected edge.
-				result := executor.NewMemResult([]types.Type{types.T_int64.ToType(), types.T_int64.ToType()}, resultMP)
-				result.NewBatchWithRowCount(4)
-				require.NoError(t, executor.AppendFixedRows(result, 0, []int64{9, 10, 11, 12}))
-				require.NoError(t, executor.AppendFixedRows(result, 1, []int64{10, 11, 9, 13}))
-				return result.GetResult(), nil
+				return executortest.Int64Result(resultMP, []int64{9, 10, 11, 12}, []int64{10, 11, 9, 13})
 			default:
 				t.Errorf("unexpected SQL: %s", sql)
 			}
-			result := executor.NewMemResult([]types.Type{types.T_int64.ToType()}, resultMP)
-			result.NewBatchWithRowCount(len(rows))
-			require.NoError(t, executor.AppendFixedRows(result, 0, rows))
-			return result.GetResult(), nil
+			return executortest.Int64Result(resultMP, rows)
 		}).AnyTimes()
 		lock := mock_lock.NewMockLockService(ctrl)
 		lock.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: t.Name()}).AnyTimes()
@@ -301,7 +293,7 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 					t.Fatal(ctx.Err())
 				}
 				require.Empty(t, center.StmtIDToBoard)
-				require.Zero(t, resultMP.CurrNB())
+				require.Zero(t, resultMP.AllocatedBytes())
 				require.NoError(t, original.Rollback(context.Background()))
 				break
 			}
@@ -338,7 +330,7 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 					require.False(t, ok)
 					require.Equal(t, pipeline.StreamTeardownMode_FinishAck, response.AcceptedTeardownMode)
 					require.Equal(t, int32(5), queries.Swap(0), "three identity checks, one frontier and one graph read per execution")
-					require.Zero(t, resultMP.CurrNB())
+					require.Zero(t, resultMP.AllocatedBytes())
 				} else {
 					require.True(t, ok)
 					require.ErrorContains(t, remoteErr, wantError)
