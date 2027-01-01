@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -416,6 +418,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		if err == nil {
 			c.mutation.replayDone = true
 		} else {
+			c.updateScanWaterMark(nil)
 			c.mutation.metaFiles = make(map[string]ioutil.TSRangeFile)
 			c.mutation.snapshotMeta = logtail.NewSnapshotMeta()
 			c.mutation.scanned = nil
@@ -428,131 +431,49 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		)
 	}()
 
-	var (
-		tsFiles []ioutil.TSRangeFile
-	)
-	if tsFiles, err = ioutil.ListTSRangeFilesInGCDir(
-		ctx, c.fs,
-	); err != nil || len(tsFiles) == 0 {
-		return
+	tsFiles, err := ioutil.ListTSRangeFilesInGCDir(ctx, c.fs)
+	if err != nil || len(tsFiles) == 0 {
+		return err
 	}
-
-	var (
-		maxConsumedStart types.TS
-		maxConsumedEnd   types.TS
-	)
-
-	type catalogRange struct {
-		start, end types.TS
-	}
-	snapshotMetas := make(map[catalogRange]ioutil.TSRangeFile)
-	accounts := make(map[catalogRange]ioutil.TSRangeFile)
-	// Get the newest mutually consistent snapshot and account metadata pair.
-	var snapFile, acctFile string
+	var maxConsumedStart, maxConsumedEnd types.TS
 	for _, meta := range tsFiles {
-		if meta.IsSnapshotExt() || meta.IsAcctExt() {
-			if meta.GetStart() == nil || meta.GetEnd() == nil {
-				return moerr.NewInternalErrorNoCtxf("GC catalog metadata has no range: %s", meta.GetName())
-			}
-			rangeKey := catalogRange{start: *meta.GetStart(), end: *meta.GetEnd()}
-			if meta.IsSnapshotExt() {
-				snapshotMetas[rangeKey] = meta
-			} else {
-				accounts[rangeKey] = meta
-			}
-		}
 		c.mutation.metaFiles[meta.GetName()] = meta
-	}
-	var snapshotMetaFile ioutil.TSRangeFile
-	var catalogEnd types.TS
-	var catalogStart types.TS
-	hasCatalogPair := false
-	for rangeKey, snapshot := range snapshotMetas {
-		account, ok := accounts[rangeKey]
-		if !ok {
+		if !meta.IsCKPFile() && !meta.IsFullGCExt() {
 			continue
 		}
-		if hasCatalogPair {
-			endOrder := rangeKey.end.Compare(&catalogEnd)
-			startOrder := rangeKey.start.Compare(&catalogStart)
-			if endOrder < 0 || endOrder == 0 && startOrder <= 0 {
-				continue
-			}
-		}
-		snapFile, acctFile = snapshot.GetName(), account.GetName()
-		snapshotMetaFile = snapshot
-		catalogEnd = rangeKey.end
-		catalogStart = rangeKey.start
-		hasCatalogPair = true
-	}
-	if (len(snapshotMetas) > 0 || len(accounts) > 0) && !hasCatalogPair {
-		return moerr.NewInternalErrorNoCtx("no consistent GC catalog metadata pair")
-	}
-
-	gcFiles := make([]string, 0)
-	for _, meta := range tsFiles {
-		if meta.IsSnapshotExt() || meta.IsAcctExt() {
-			continue
-		}
-		if maxConsumedStart.IsEmpty() || maxConsumedStart.LT(meta.GetEnd()) {
-			maxConsumedStart = *meta.GetStart()
-			maxConsumedEnd = *meta.GetEnd()
-			gcFiles = append(gcFiles, meta.GetName())
-		}
-	}
-	// Load account rows before snapshot ownership links, since the latter refer to
-	// table IDs from the account metadata.
-	if acctFile != "" {
-		if err = c.mutation.snapshotMeta.ReadTableInfo(
-			c.ctx,
-			ioutil.MakeGCFullName(acctFile),
-			c.fs,
-		); err != nil {
-			return
-		}
-	}
-	logger := logutil.Info
-	for _, name := range gcFiles {
 		start := time.Now()
 		window := NewGCWindow(c.mp, c.fs)
-		if err = window.ReadTable(
-			ctx,
-			ioutil.MakeGCFullName(name),
-			c.fs,
-		); err != nil {
-			logger = logutil.Error
+		if err := window.ReadTable(ctx, meta.GetGCFullName(), c.fs); err != nil {
+			return err
 		}
-		logger(
-			"GC-REPLAY-READ-TABLE",
-			zap.String("name", name),
-			zap.Duration("duration", time.Since(start)),
-			zap.Error(err),
-		)
-		if err != nil {
-			return
-		}
+		logutil.Info("GC-REPLAY-READ-TABLE",
+			zap.String("name", meta.GetName()), zap.Duration("duration", time.Since(start)))
 		c.mutAddScannedLocked(window)
-	}
-	if snapFile != "" {
-		if err = c.mutation.snapshotMeta.ReadMeta(
-			ctx,
-			ioutil.MakeGCFullName(snapFile),
-			c.fs,
-		); err != nil {
-			return
+		if meta.GetEnd().GT(&maxConsumedEnd) {
+			maxConsumedStart, maxConsumedEnd = *meta.GetStart(), *meta.GetEnd()
 		}
-		c.mutation.snapshotMeta.SetCatalogEnd(*snapshotMetaFile.GetEnd())
 	}
-	if len(gcFiles) > 0 {
-		ckp := checkpoint.NewCheckpointEntry(
-			c.sid, maxConsumedStart, maxConsumedEnd, checkpoint.ET_Incremental,
-		)
-		c.updateScanWaterMark(ckp)
+	snapshot, account, err := LatestCatalogPair(ctx, tsFiles, maxConsumedEnd)
+	if err != nil {
+		return err
 	}
 	compacted := c.checkpointCli.GetCompacted()
+	if snapshot.GetName() != "" {
+		sm := c.mutation.snapshotMeta
+		if err := sm.ReadTableInfo(ctx, account.GetGCFullName(), c.fs); err != nil {
+			return err
+		}
+		if err := sm.ReadMeta(ctx, snapshot.GetGCFullName(), c.fs); err != nil {
+			return err
+		}
+		sm.SetCatalogEnd(*snapshot.GetEnd())
+	}
+	if err := c.replayCatalogThrough(ctx, compacted, *snapshot.GetEnd(), maxConsumedEnd); err != nil {
+		return err
+	}
 	var snapshots *logtail.SnapshotInfo
 	var pitrs *logtail.PitrInfo
-	if acctFile != "" || compacted != nil {
+	if snapshot.GetName() != "" || c.mutation.scanned != nil || compacted != nil {
 		pitrs, err = c.GetPITRsLocked(ctx)
 		if err != nil {
 			return err
@@ -568,9 +489,10 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	// A crash can leave the paired account and snapshot metadata durable before
 	// the GC window file. Restore their ownership state even when no window is
 	// available to replay; only the scan watermark depends on GC window files.
-	if len(gcFiles) == 0 {
+	if c.mutation.scanned == nil {
 		return nil
 	}
+	c.updateScanWaterMark(checkpoint.NewCheckpointEntry(c.sid, maxConsumedStart, maxConsumedEnd, checkpoint.ET_Incremental))
 	if compacted != nil {
 		start := time.Now()
 		end := compacted.GetEnd()
@@ -590,6 +512,36 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		)
 	}
 	return
+}
+
+// Backup can advance the physical GC window to a full checkpoint. Only
+// publish that watermark after the catalog has consumed the missing history.
+func (c *checkpointCleaner) replayCatalogThrough(ctx context.Context, compacted *checkpoint.CheckpointEntry, covered, through types.TS) error {
+	if !covered.LT(&through) {
+		return nil
+	}
+	for _, entry := range c.checkpointCli.GetAllCheckpointsForBackup(compacted) {
+		start, end := entry.GetStart(), entry.GetEnd()
+		if !end.GT(&covered) || end.GT(&through) {
+			continue
+		}
+		next := covered.Next()
+		if start.GT(&next) || (covered.IsEmpty() && !start.IsEmpty()) {
+			break
+		}
+		reader, err := c.getCkpReader(ctx, entry)
+		if err != nil {
+			return err
+		}
+		if err := c.mutation.snapshotMeta.Update(ctx, c.fs, reader, start, end, c.TaskNameLocked()); err != nil {
+			return err
+		}
+		covered = end
+		if covered.EQ(&through) {
+			return nil
+		}
+	}
+	return moerr.NewInternalErrorf(ctx, "incomplete GC catalog history: covered through %s, need %s", covered.ToString(), through.ToString())
 }
 
 func (c *checkpointCleaner) GetCheckpointMetaFiles() map[string]struct{} {
@@ -649,35 +601,64 @@ func (c *checkpointCleaner) CloneMetaFilesLocked() map[string]ioutil.TSRangeFile
 	return metaFiles
 }
 
-func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
-	// Replay selects the newest file of each kind independently. Choose both
-	// before deleting anything, irrespective of map iteration order.
-	var snapEnd, acctEnd types.TS
-	for _, file := range c.mutation.metaFiles {
-		switch {
-		case file.IsSnapshotExt() && snapEnd.LT(file.GetEnd()):
-			snapEnd = *file.GetEnd()
-		case file.IsAcctExt() && acctEnd.LT(file.GetEnd()):
-			acctEnd = *file.GetEnd()
-		}
-	}
-	for name, file := range c.mutation.metaFiles {
-		expired := file.IsSnapshotExt() && file.GetEnd().LT(&snapEnd) ||
-			file.IsAcctExt() && file.GetEnd().LT(&acctEnd)
-		if !expired {
+// LatestCatalogPair selects one cumulative catalog for backup, recovery and
+// cleanup. The two files identify the same scan batch. A merged GC window
+// starts earlier, and an inherited window can end later than that batch.
+func LatestCatalogPair(ctx context.Context, files []ioutil.TSRangeFile, through types.TS) (snapshot, account ioutil.TSRangeFile, err error) {
+	type interval struct{ start, end types.TS }
+	accounts := make(map[interval]ioutil.TSRangeFile)
+	var hasCatalog bool
+	for _, file := range files {
+		if !through.IsEmpty() && file.GetEnd().GT(&through) {
 			continue
 		}
-		if err := c.fs.Delete(c.ctx, file.GetGCFullName()); err != nil {
-			logutil.Error("GC-DELETE-SNAPSHOT-FILE-ERROR",
-				zap.String("task", c.TaskNameLocked()), zap.String("file", name), zap.Error(err))
+		if file.IsAcctExt() {
+			accounts[interval{*file.GetStart(), *file.GetEnd()}] = file
+			hasCatalog = true
+		} else if file.IsSnapshotExt() {
+			hasCatalog = true
+		}
+	}
+	for _, file := range files {
+		if !file.IsSnapshotExt() {
+			continue
+		}
+		acct, ok := accounts[interval{*file.GetStart(), *file.GetEnd()}]
+		if !ok {
+			continue
+		}
+		if snapshot.GetName() == "" || file.GetEnd().GT(snapshot.GetEnd()) ||
+			file.GetEnd().EQ(snapshot.GetEnd()) && file.GetStart().GT(snapshot.GetStart()) {
+			snapshot, account = file, acct
+		}
+	}
+	if hasCatalog && snapshot.GetName() == "" {
+		err = moerr.NewInternalError(ctx, "no consistent GC catalog metadata pair")
+	}
+	return
+}
+
+func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
+	files := c.mutation.metaFiles
+	var through types.TS
+	if mark := c.GetScanWaterMark(); mark != nil {
+		through = mark.GetEnd()
+	}
+	snapshot, account, err := LatestCatalogPair(c.ctx, slices.Collect(maps.Values(files)), through)
+	if err != nil {
+		return err
+	}
+	for name, file := range files {
+		if (!file.IsSnapshotExt() && !file.IsAcctExt()) || name == snapshot.GetName() || name == account.GetName() {
+			continue
+		}
+		if err := c.fs.Delete(c.ctx, file.GetGCFullName()); err != nil && !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
 			v2.GCErrorIOErrorCounter.Inc()
 			return err
 		}
-		delete(c.mutation.metaFiles, name)
+		delete(files, name)
 		v2.GCSnapshotFileDeletionCounter.Inc()
-		logutil.Info("GC-TRACE-DELETE-SNAPSHOT-FILE",
-			zap.String("task", c.TaskNameLocked()), zap.String("file", name),
-			zap.String("snapshot-end", snapEnd.ToString()), zap.String("account-end", acctEnd.ToString()))
+
 	}
 	return nil
 }

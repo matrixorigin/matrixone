@@ -76,6 +76,10 @@ func (r *scanCheckpointRunner) ICKPSeekLT(ts types.TS, limit int) []*checkpoint.
 	return entries
 }
 
+func (r *scanCheckpointRunner) GetAllCheckpointsForBackup(*checkpoint.CheckpointEntry) []*checkpoint.CheckpointEntry {
+	return r.entries
+}
+
 func (*scanCheckpointRunner) GetCompacted() *checkpoint.CheckpointEntry {
 	return nil
 }
@@ -336,6 +340,17 @@ func TestCheckpointReplayRestoresCatalogMetadataWithoutGCWindow(t *testing.T) {
 	t.Cleanup(cleaner.Stop)
 	require.NoError(t, cleaner.Replay(ctx))
 	require.Contains(t, cleaner.mutation.snapshotMeta.TableInfoString(), "tableID: 1001")
+
+	// Cleanup must retain the same pair that survived replay. Selecting the
+	// latest file of each kind separately would keep two unrelated halves.
+	require.NoError(t, cleaner.deleteStaleSnapshotFilesLocked())
+	files, err := ioutil.ListTSRangeFilesInGCDir(ctx, fs)
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+	for _, name := range []string{acctName, snapName} {
+		_, err := fs.StatFile(ctx, name)
+		require.NoError(t, err)
+	}
 }
 
 // scanObject is an object in a checkpoint.
@@ -457,7 +472,40 @@ func TestScanFindsDropBetweenCheckpoints(t *testing.T) {
 	prune(10)
 	require.Equal(t, types.TS{}, dropAt())
 
-	scan(writeScanCheckpointOf(t, fs, mp, 11, 20))
+	middle := writeScanCheckpointOf(t, fs, mp, 11, 20)
+	t.Run("inherited window", func(t *testing.T) {
+		// Backup can rename the physical GC window to end at 20 while
+		// its catalog still has a pending DROP between 10 and 20.
+		start, end := types.BuildTS(10, 0), types.BuildTS(20, 0)
+		_, err := meta.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(types.TS{}, start)), fs)
+		require.NoError(t, err)
+		_, err = meta.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(types.TS{}, start)), fs)
+		require.NoError(t, err)
+		window := NewGCWindow(mp, fs)
+		defer window.Close()
+		window.tsRange.start, window.tsRange.end = start, end
+		_, err = window.writeMetaForRemainings(ctx, nil)
+		require.NoError(t, err)
+
+		// A gap, even at the logical part of the timestamp, must not
+		// advance the watermark. A retry with the full interval can.
+		runner := &scanCheckpointRunner{entries: []*checkpoint.CheckpointEntry{middle}}
+		cleaner := NewCheckpointCleaner(ctx, "gc-span", fs, nil, runner).(*checkpointCleaner)
+		defer cleaner.Stop()
+		require.ErrorContains(t, cleaner.Replay(ctx), "incomplete GC catalog history")
+		require.Nil(t, cleaner.GetScanWaterMark())
+		entry := checkpoint.NewCheckpointEntry("gc-span", start.Next(), end, checkpoint.ET_Incremental,
+			checkpoint.WithStateEntryOption(checkpoint.ST_Finished))
+		entry.SetLocation(middle.GetLocation(), middle.GetLocation())
+		runner.entries[0] = entry
+		require.NoError(t, cleaner.Replay(ctx))
+		require.Equal(t, end, cleaner.GetScanWaterMark().GetEnd())
+		at, found := cleaner.mutation.snapshotMeta.GetTableDropAt(tid)
+		require.True(t, found)
+		require.Equal(t, types.BuildTS(15, 0), at)
+	})
+
+	scan(middle)
 	require.Equal(t, types.BuildTS(15, 0), dropAt())
 	prune(20)
 	require.Equal(t, types.TS{}, dropAt())

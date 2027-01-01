@@ -34,10 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 )
 
-type checkpointRange struct {
-	start, end types.TS
-}
-
 type backupCatalog struct {
 	start, end types.TS
 }

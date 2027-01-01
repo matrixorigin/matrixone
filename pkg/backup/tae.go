@@ -916,33 +916,13 @@ func (c backupFileCopier) copyGCDir(
 		return nil, backupCatalog{}, err
 	}
 	taeFiles := make([]*taeFile, 0, len(files))
-	copyFiles := make([]ioutil.TSRangeFile, 0)
-	type catalogMetaPair struct {
-		snapshot, account *ioutil.TSRangeFile
-	}
-	catalogMetas := make(map[checkpointRange]*catalogMetaPair)
+	var copyFiles []ioutil.TSRangeFile
+	var hasWindow bool
 	for _, metaFile := range metaFiles {
-		if metaFile.IsAcctExt() || metaFile.IsSnapshotExt() {
-			if metaFile.GetStart() == nil || metaFile.GetEnd() == nil {
-				return nil, backupCatalog{}, moerr.NewInternalErrorf(ctx, "GC catalog metadata has no range: %s", metaFile.GetName())
-			}
-			rangeKey := checkpointRange{start: *metaFile.GetStart(), end: *metaFile.GetEnd()}
-			pair := catalogMetas[rangeKey]
-			if pair == nil {
-				pair = &catalogMetaPair{}
-				catalogMetas[rangeKey] = pair
-			}
-			metaCopy := metaFile
-			if metaFile.IsSnapshotExt() {
-				pair.snapshot = &metaCopy
-			} else {
-				pair.account = &metaCopy
-			}
-			continue
-		}
 		if !metaFile.IsCKPFile() && !metaFile.IsFullGCExt() {
 			continue
 		}
+		hasWindow = true
 		filesList, needCopy, err := c.copyGCWindowObjects(ctx, srcFs, dstFs, metaFile, backup)
 		if err != nil {
 			return nil, backupCatalog{}, err
@@ -953,7 +933,6 @@ func (c backupFileCopier) copyGCDir(
 		}
 	}
 
-	var copiedWindows []ioutil.TSRangeFile
 	for i, metaFile := range copyFiles {
 		name := metaFile.GetName()
 		if i == len(copyFiles)-1 {
@@ -969,7 +948,6 @@ func (c backupFileCopier) copyGCDir(
 		if err != nil {
 			return nil, backupCatalog{}, err
 		}
-		copiedWindows = append(copiedWindows, metaFile)
 		taeFiles = append(taeFiles, &taeFile{
 			path:     dir + string(os.PathSeparator) + name,
 			size:     files[metaFile.GetIdx()].Size,
@@ -978,31 +956,27 @@ func (c backupFileCopier) copyGCDir(
 			ts:       backup,
 		})
 	}
-	hasCatalog := false
-	for _, window := range copiedWindows {
-		rangeKey := checkpointRange{start: *window.GetStart(), end: *window.GetEnd()}
-		pair := catalogMetas[rangeKey]
-		if pair == nil || pair.snapshot == nil || pair.account == nil {
-			continue
+	// A complete catalog can be durable before the first window. If there
+	// are windows, only trust the original range of those actually copied.
+	var through types.TS
+	if hasWindow {
+		if len(copyFiles) == 0 {
+			return taeFiles, catalog, nil
 		}
-		if hasCatalog {
-			endOrder := rangeKey.end.Compare(&catalog.end)
-			startOrder := rangeKey.start.Compare(&catalog.start)
-			if endOrder < 0 || endOrder == 0 && startOrder <= 0 {
-				continue
-			}
-		}
-		catalog = backupCatalog(rangeKey)
-		hasCatalog = true
+		through = *copyFiles[len(copyFiles)-1].GetEnd()
 	}
-	if hasCatalog {
-		pair := catalogMetas[checkpointRange(catalog)]
-		for _, metaFile := range []*ioutil.TSRangeFile{pair.snapshot, pair.account} {
-			file, err := c.copyMetaFile(ctx, srcFs, dstFs, dir, backup, files[metaFile.GetIdx()])
+	snapshot, account, err := gc.LatestCatalogPair(ctx, metaFiles, through)
+	if err != nil {
+		return nil, backupCatalog{}, err
+	}
+	if snapshot.GetName() != "" {
+		catalog = backupCatalog{start: *snapshot.GetStart(), end: *snapshot.GetEnd()}
+		for _, file := range []ioutil.TSRangeFile{snapshot, account} {
+			copied, err := c.copyMetaFile(ctx, srcFs, dstFs, dir, backup, files[file.GetIdx()])
 			if err != nil {
 				return nil, backupCatalog{}, err
 			}
-			taeFiles = append(taeFiles, file)
+			taeFiles = append(taeFiles, copied)
 		}
 	}
 	return taeFiles, catalog, nil

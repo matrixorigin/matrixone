@@ -286,8 +286,6 @@ func TestCopyGCDirPairs4210CatalogMetadata(t *testing.T) {
 	ctx := t.Context()
 	src := newBackupMemoryFS(t, "gc-catalog-src")
 	defer src.Close(ctx)
-	dst := newBackupMemoryFS(t, "gc-catalog-dst")
-	defer dst.Close(ctx)
 	start, end := types.BuildTS(1, 0), types.BuildTS(10, 0)
 	snapshot := ioutil.EncodeSnapshotMetadataName(start, end)
 	account := ioutil.EncodeAcctMetadataName(start, end)
@@ -296,17 +294,25 @@ func TestCopyGCDirPairs4210CatalogMetadata(t *testing.T) {
 	require.NoError(t, objectio.SetObjectStatsBlkCnt(object, 1))
 	write4210PendingSnapshot(t, src, "gc/"+snapshot, *object)
 	require.NoError(t, writeFile(ctx, src, "gc/"+account, []byte("account")))
-	writeGCMetadata(t, ctx, src, start, end)
+	for _, mode := range []string{"before-window", "merged-window"} {
+		t.Run(mode, func(t *testing.T) {
+			dst := newBackupMemoryFS(t, "gc-catalog-dst")
+			defer dst.Close(ctx)
+			if mode == "merged-window" {
+				writeGCMetadata(t, ctx, src, types.TS{}, end)
+			}
 
-	gcFiles, catalog, err := (backupFileCopier{}).copyGCDir(ctx, src, dst, "gc", types.TS{}, types.TS{})
-	require.NoError(t, err)
-	require.Equal(t, end, catalog.end)
-	locations, through, err := catalog.pending(ctx, dst, gcFiles)
-	require.NoError(t, err)
-	require.Equal(t, end, through)
-	require.Equal(t, []objectio.Location{object.ObjectLocation()}, locations)
-	_, _, err = catalog.pending(ctx, dst, []*taeFile{{path: "gc/" + snapshot}})
-	require.ErrorContains(t, err, "missing GC account metadata")
+			gcFiles, catalog, err := (backupFileCopier{}).copyGCDir(ctx, src, dst, "gc", types.TS{}, types.TS{})
+			require.NoError(t, err)
+			require.Equal(t, end, catalog.end)
+			locations, through, err := catalog.pending(ctx, dst, gcFiles)
+			require.NoError(t, err)
+			require.Equal(t, end, through)
+			require.Equal(t, []objectio.Location{object.ObjectLocation()}, locations)
+			_, _, err = catalog.pending(ctx, dst, []*taeFile{{path: "gc/" + snapshot}})
+			require.ErrorContains(t, err, "missing GC account metadata")
+		})
+	}
 }
 
 func TestCopyGCDirOmitsCatalogPairWhenWindowObjectIsMissing(t *testing.T) {
