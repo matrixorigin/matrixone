@@ -36,7 +36,7 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		groupByCanonicalAst: make(map[string]int32),
 		groupByParamAst:     make(map[string]int32),
 		aggregateByAst:      make(map[string]int32),
-		aliasExpandedExprs:  make(map[*tree.ParenExpr]aliasExpansion),
+		aliasExpandedExprs:  make(map[*tree.ParenExpr]int32),
 		groupConcatByExpr:   make(map[*tree.FuncExpr]int32),
 		sampleByAst:         make(map[string]int32),
 		projectByExpr:       make(map[string]int32),
@@ -940,8 +940,16 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 
 	switch exprImpl := astExpr.(type) {
 	case *tree.ParenExpr:
-		if exprImpl.AliasName != nil {
-			return bc.qualifyColumnNames(exprImpl.AliasName, expandAlias)
+		if exprImpl.SelectItem && expandAlias != NoAlias && bc.trackAliasExpansion() {
+			// An earlier bind of this block, for another grouping set, CTE
+			// reference or EXECUTE, has expanded an alias here. Keep the item and
+			// do not look for aliases inside it: in SELECT +id ... HAVING id = 1,
+			// the id of +id would become +id again, an expression without an end.
+			item, itemErr := bc.qualifyColumnNames(exprImpl.Expr, NoAlias)
+			if itemErr != nil {
+				return nil, itemErr
+			}
+			return bc.wrapAliasExpansion(item, bc.projectedExprPosition(item)), nil
 		}
 		astExpr, err = bc.qualifyColumnNames(exprImpl.Expr, expandAlias)
 
@@ -1055,7 +1063,7 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 				if selectItem, ok := bc.aliasMap[col]; ok {
 					if selectItem.astExpr != nil {
 						if bc.trackAliasExpansion() {
-							return bc.wrapAliasExpansion(selectItem.astExpr, selectItem.idx, exprImpl), nil
+							return bc.wrapAliasExpansion(selectItem.astExpr, selectItem.idx), nil
 						}
 						return selectItem.astExpr, nil
 					}
@@ -1100,7 +1108,7 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 					}
 					if found {
 						if bc.trackAliasExpansion() {
-							return bc.wrapAliasExpansion(projected, bc.projectedExprPosition(projected), exprImpl), nil
+							return bc.wrapAliasExpansion(projected, bc.projectedExprPosition(projected)), nil
 						}
 						return projected, nil
 					}
@@ -1108,7 +1116,7 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 				if selectItem, ok := bc.aliasMap[col]; ok {
 					if selectItem.astExpr != nil {
 						if bc.trackAliasExpansion() {
-							return bc.wrapAliasExpansion(selectItem.astExpr, selectItem.idx, exprImpl), nil
+							return bc.wrapAliasExpansion(selectItem.astExpr, selectItem.idx), nil
 						}
 						return selectItem.astExpr, nil
 					}
@@ -1182,25 +1190,13 @@ func (bc *BindContext) trackAliasExpansion() bool {
 	}
 }
 
-func (bc *BindContext) wrapAliasExpansion(expr tree.Expr, projectPos int32, name *tree.UnresolvedName) tree.Expr {
-	wrapper := &tree.ParenExpr{Expr: expr}
+func (bc *BindContext) wrapAliasExpansion(expr tree.Expr, projectPos int32) tree.Expr {
+	wrapper := &tree.ParenExpr{Expr: expr, SelectItem: true}
 	if bc.aliasExpandedExprs == nil {
-		bc.aliasExpandedExprs = make(map[*tree.ParenExpr]aliasExpansion)
+		bc.aliasExpandedExprs = make(map[*tree.ParenExpr]int32)
 	}
-	bc.aliasExpandedExprs[wrapper] = aliasExpansion{projectPos: projectPos, name: name}
+	bc.aliasExpandedExprs[wrapper] = projectPos
 	return wrapper
-}
-
-// finishAliasExpansions records the written name on each expansion once the
-// query block is bound. The block can be bound again, by another grouping set,
-// CTE reference or EXECUTE. Without the name, an expansion would then be
-// resolved like written SQL: in SELECT +id ... HAVING id = 1, the id inside the
-// selected +id would be replaced with +id itself, an expression without an end.
-// The expansion stays in place because a view definition is written from it.
-func (bc *BindContext) finishAliasExpansions() {
-	for wrapper, expansion := range bc.aliasExpandedExprs {
-		wrapper.AliasName = expansion.name
-	}
 }
 
 func (bc *BindContext) isAliasExpansion(expr tree.Expr) (*tree.ParenExpr, int32, bool) {
@@ -1208,8 +1204,8 @@ func (bc *BindContext) isAliasExpansion(expr tree.Expr) (*tree.ParenExpr, int32,
 	if !ok || bc == nil {
 		return nil, -1, false
 	}
-	expansion, ok := bc.aliasExpandedExprs[wrapper]
-	return wrapper, expansion.projectPos, ok
+	projectPos, ok := bc.aliasExpandedExprs[wrapper]
+	return wrapper, projectPos, ok
 }
 
 // DeepCopyExpr does not detach the query/program graph behind a scalar call.

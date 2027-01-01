@@ -37,4 +37,14 @@ alter table w add column x bigint default 0;
 update w set x = id;
 select * from v;
 
+-- a prepared statement still runs after a column with the name of its select
+-- item has come and gone
+prepare p from 'select id, -id as y from w order by y + 1 limit 1';
+execute p;
+alter table w add column y bigint default 0;
+alter table w drop column y;
+execute p;
+execute p;
+deallocate prepare p;
+
 drop database select_item_name_bound_twice;

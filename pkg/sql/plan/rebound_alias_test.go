@@ -25,9 +25,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-// A name in HAVING or ORDER BY that stands for a select item must still be that
-// name when the same parsed query block is bound again.
-func TestQueryBlockBoundTwiceKeepsSelectedNames(t *testing.T) {
+// A name in HAVING or ORDER BY that stands for a select item must stand for the
+// same item when the parsed query block is bound again.
+func TestQueryBlockBoundTwiceKeepsSelectItems(t *testing.T) {
 	const grouped = "select +n_nationkey group by n_nationkey"
 	for _, tc := range []struct{ name, sql string }{
 		{"rollup", "select (select count(*) from (" + grouped + " with rollup having n_nationkey = 1) q) from nation n"},

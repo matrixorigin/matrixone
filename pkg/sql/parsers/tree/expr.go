@@ -879,9 +879,9 @@ type ParenExpr struct {
 	exprImpl
 	Expr Expr
 
-	// AliasName is set when the planner has put a select item here in place of
-	// this name. Planning the statement again must resolve the name, not Expr.
-	AliasName *UnresolvedName
+	// SelectItem is set when the planner has put a select item here in place
+	// of its name. The names inside it are those of the select list.
+	SelectItem bool
 }
 
 func (node *ParenExpr) Format(ctx *FmtCtx) {

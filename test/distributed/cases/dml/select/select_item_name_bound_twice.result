@@ -72,4 +72,17 @@ update w set x = id;
 select * from v;
 ➤ id[-5,64,0]  ¦  k[-5,64,0]  ¦  x[-5,64,0]  𝄀
 3  ¦  null  ¦  -3
+prepare p from 'select id, -id as y from w order by y + 1 limit 1';
+execute p;
+➤ id[-5,64,0]  ¦  y[-5,64,0]  𝄀
+3  ¦  -3
+alter table w add column y bigint default 0;
+alter table w drop column y;
+execute p;
+➤ id[-5,64,0]  ¦  y[-5,64,0]  𝄀
+3  ¦  -3
+execute p;
+➤ id[-5,64,0]  ¦  y[-5,64,0]  𝄀
+3  ¦  -3
+deallocate prepare p;
 drop database select_item_name_bound_twice;

@@ -167,7 +167,7 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 			// flag is scoped to this recursive bind so an anonymous expression
 			// written directly in HAVING still follows normal visibility rules.
 			if projectPos := b.ctx.projectedExprPosition(projected); projectPos >= 0 {
-				projected = b.ctx.wrapAliasExpansion(projected, projectPos, nil)
+				projected = b.ctx.wrapAliasExpansion(projected, projectPos)
 			}
 			previous := b.bindingProjectedAlias
 			b.bindingProjectedAlias = true
