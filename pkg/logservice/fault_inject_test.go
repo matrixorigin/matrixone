@@ -85,7 +85,7 @@ func TestStandbyRetryHonorsCancellationDuringBackoff(t *testing.T) {
 func TestInjectFaultHonorsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := InjectFault(ctx, "", "127.0.0.1:1", fault.StatusFault, "")
+	_, err := InjectFault(ctx, "", nil, "127.0.0.1:1", fault.StatusFault, "")
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -156,19 +156,19 @@ func TestLogServiceFaultRPC(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	address := cfg.ServiceAddresses[0]
-	status, err := InjectFault(ctx, service.ID(), address, fault.StatusFault, "")
+	status, err := InjectFault(ctx, service.ID(), nil, address, fault.StatusFault, "")
 	if !logFaultControlCompiled {
 		require.ErrorContains(t, err, "unavailable in this build")
 		return
 	}
 	require.NoError(t, err)
 	require.Contains(t, status, "disabled")
-	_, err = InjectFault(ctx, service.ID(), address, fault.EnableFault, "")
+	_, err = InjectFault(ctx, service.ID(), nil, address, fault.EnableFault, "")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = InjectFault(context.Background(), service.ID(), address, fault.DisableFault, "")
+		_, _ = InjectFault(context.Background(), service.ID(), nil, address, fault.DisableFault, "")
 	})
-	status, err = InjectFault(ctx, service.ID(), address, fault.StatusFault, "")
+	status, err = InjectFault(ctx, service.ID(), nil, address, fault.StatusFault, "")
 	require.NoError(t, err)
 	require.Contains(t, status, "enabled")
 
@@ -176,11 +176,11 @@ func TestLogServiceFaultRPC(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, writer.Close()) })
 	point := "logservice_append_wal_reply_lost"
-	_, err = InjectFault(ctx, service.ID(), address, fault.AddFault,
+	_, err = InjectFault(ctx, service.ID(), nil, address, fault.AddFault,
 		point+"#1:1::#return#0##false")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = InjectFault(context.Background(), service.ID(), address, fault.RemoveFault, point)
+		_, _ = InjectFault(context.Background(), service.ID(), nil, address, fault.RemoveFault, point)
 	})
 	record := writer.GetLogRecord(len("lost-reply"))
 	copy(record.Payload(), "lost-reply")
@@ -189,7 +189,7 @@ func TestLogServiceFaultRPC(t *testing.T) {
 	stop()
 	require.Error(t, err, "server dropped the response after committing")
 
-	list, err := InjectFault(ctx, service.ID(), address, fault.ListFault, "")
+	list, err := InjectFault(ctx, service.ID(), nil, address, fault.ListFault, "")
 	require.NoError(t, err)
 	var points []fault.Point
 	require.NoError(t, json.Unmarshal([]byte(list), &points))

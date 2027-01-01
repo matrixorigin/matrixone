@@ -17,6 +17,7 @@ package morpc
 import (
 	"context"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -95,6 +96,13 @@ func WithServerDisableAutoCancelContext() ServerOption {
 	}
 }
 
+// WithServerSecurity sets which connections must use mutual TLS.
+func WithServerSecurity(security *Security) ServerOption {
+	return func(s *server) {
+		s.options.security = security
+	}
+}
+
 // WithServerHandler sets the server handler. It is used in tests for now.
 func WithServerHandler(
 	h func(
@@ -137,6 +145,7 @@ type server struct {
 		releaseMessageFunc       func(Message)
 		disableAutoCancelContext bool
 		messageCacheScanHook     func()
+		security                 *Security
 	}
 	pool struct {
 		futures *sync.Pool
@@ -168,12 +177,21 @@ func NewRPCServer(
 	// Don't pass session logger to goetty to avoid noisy error logs from goetty library
 	// (e.g., "close connection failed" which is expected during normal connection lifecycle)
 
-	app, err := goetty.NewApplication(
-		s.address,
-		s.onMessage,
+	appOptions := []goetty.AppOption{
 		goetty.WithAppLogger(s.logger),
 		goetty.WithAppSessionOptions(s.options.goettyOptions...),
-	)
+	}
+	var app goetty.NetApplication
+	var err error
+	if s.options.security == nil || isUnixAddress(s.address) {
+		app, err = goetty.NewApplication(s.address, s.onMessage, appOptions...)
+	} else {
+		var listener net.Listener
+		listener, err = newSecureListener(s.name, s.address, s.options.security)
+		if err == nil {
+			app, err = goetty.NewApplicationWithListeners([]net.Listener{listener}, s.onMessage, appOptions...)
+		}
+	}
 	if err != nil {
 		s.logger.Error("create rpc server failed",
 			zap.Error(err))

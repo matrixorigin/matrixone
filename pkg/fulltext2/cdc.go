@@ -158,6 +158,11 @@ func DecodeCdc(buf []byte) (*Cdc, error) {
 	if n < 0 {
 		return nil, moerr.NewInternalErrorNoCtx("fulltext2 cdc: bad count")
 	}
+	// Each event consumes at least 1 byte op + 4 bytes pk len + 4 bytes text len + nIncl null flags.
+	minEventBytes := int64(1+4+4) + int64(nIncl)
+	if n > int64(r.Len())/minEventBytes {
+		return nil, moerr.NewInternalErrorNoCtx("fulltext2 cdc: event count exceeds payload size")
+	}
 	// n is read straight off a (possibly corrupt) blob; a bogus huge count would make()
 	// gigabytes up front. Cap the pre-alloc hint — append grows it for a genuinely large
 	// frame, and a truncated stream errors out per-event in the loop below.

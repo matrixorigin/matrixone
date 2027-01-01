@@ -482,7 +482,9 @@ func TestCdcTokenizer(t *testing.T) {
 	def, err := CdcTokenizer(ParserDefault)
 	require.NoError(t, err)
 	require.NotNil(t, def)
-	require.NotEmpty(t, def("hello world")) // tokenizes into words
+	gotWords, err := def("hello world")
+	require.NoError(t, err)
+	require.NotEmpty(t, gotWords) // tokenizes into words
 
 	_, err = CdcTokenizer("no-such-parser")
 	require.Error(t, err)

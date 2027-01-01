@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
@@ -273,6 +274,10 @@ func startService(
 		return nil
 	}
 
+	if err := cfg.initHAKeeperSecurity(st); err != nil {
+		return err
+	}
+
 	setupServiceRuntime(cfg, stopper)
 
 	malloc.SetDefaultConfig(cfg.Malloc)
@@ -298,7 +303,13 @@ func startService(
 		if err != nil {
 			return err
 		}
+		// These clients only connect to other CNs.
+		security, err := morpc.NewCNSecurity(cfg.CN.Security, func(string) bool { return false })
+		if err != nil {
+			return err
+		}
 		for i := range cfg.FileServices {
+			security.Apply(&cfg.FileServices[i].Cache.RPC)
 			cfg.FileServices[i].Cache.KeyRouterFactory = gossipNode.DistKeyCacheGetter()
 			cfg.FileServices[i].Cache.QueryClient, err = qclient.NewQueryClient(
 				cfg.CN.UUID, cfg.FileServices[i].Cache.RPC,

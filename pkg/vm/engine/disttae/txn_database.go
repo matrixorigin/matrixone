@@ -185,18 +185,13 @@ func (db *txnDatabase) RelationExists(ctx context.Context, name string, proc any
 func (db *txnDatabase) Delete(ctx context.Context, name string) error {
 	db.getTxn().beginCatalogMutation()
 	defer db.getTxn().endCatalogMutation()
-	return db.deleteTable(ctx, name, false, false)
+	return db.deleteTable(ctx, name, nil, false)
 }
 
-// deleteTable deletes a table.
-//
-// 1. forAlter being true means that the table is deleted due to alter table, as part of udpate.
-// Drop table or Truncate table will set forAlter as false
-//
-// 2. useAlterNote means that the batch sent to TN will be just used
-// to insert into or delete from mo_tables and mo_columns,
-// rather than trigger an actual create or delete operation for table.
-func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bool, useAlterNote bool) error {
+// An ALTER replaces the catalog row, retaining the logical ID and creation
+// metadata. useAlterNote tells TN to apply only the catalog changes.
+func (db *txnDatabase) deleteTable(ctx context.Context, name string, original *tableCatalogOwnership, useAlterNote bool) error {
+	forAlter := original != nil
 	var id uint64
 	var colPKs [][]byte
 	var packer *types.Packer
@@ -246,7 +241,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		}
 	}
 	if !found {
-		rows, err = db.readTableDropRows(ctx, accountId, name, id, traceRanges)
+		rows, err = db.readTableDropRows(ctx, accountId, name, id, traceRanges, original)
 		if err != nil {
 			return err
 		}
@@ -343,9 +338,13 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	return nil
 }
 
-func (db *txnDatabase) readTableDropRows(ctx context.Context, accountId uint32, name string, id uint64, traceRanges bool) (dropTableRows, error) {
+func (db *txnDatabase) readTableDropRows(ctx context.Context, accountId uint32, name string, id uint64, traceRanges bool, original *tableCatalogOwnership) (dropTableRows, error) {
 	// 1.1 table rowid
-	sql := fmt.Sprintf(catalog.MoTablesRowidQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name))
+	columns := catalog.Row_ID
+	if original != nil {
+		columns += ", " + catalog.SystemRelAttr_Creator + ", " + catalog.SystemRelAttr_CreateAt
+	}
+	sql := fmt.Sprintf(catalog.MoTablesRowByNameQueryFormat, columns, accountId, sqlquote.String(db.databaseName), sqlquote.String(name))
 
 	rmFault := func() {}
 
@@ -378,7 +377,12 @@ func (db *txnDatabase) readTableDropRows(ctx context.Context, accountId uint32, 
 			zap.String("workspace", db.getTxn().PPString()))
 		panic("delete table failed: query failed")
 	}
-	rowid := vector.GetFixedAtNoTypeCheck[types.Rowid](res.Batches[0].Vecs[0], 0)
+	vecs := res.Batches[0].Vecs
+	rowid := vector.GetFixedAtNoTypeCheck[types.Rowid](vecs[0], 0)
+	if original != nil {
+		original.creator = vector.GetFixedAtNoTypeCheck[uint32](vecs[1], 0)
+		original.createdTime = vector.GetFixedAtNoTypeCheck[types.Timestamp](vecs[2], 0)
+	}
 
 	// 1.2 table column rowids
 	res, err = execReadSql(ctx, db.op, fmt.Sprintf(catalog.MoColumnsRowidsQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name), id), true)

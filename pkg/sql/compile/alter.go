@@ -1643,7 +1643,8 @@ func (c *Compile) retireAlterCopyReplica(
 	return c.withDropLifecycle(admission, func() error {
 		return c.runSqlWithOptions("drop table "+sqlquote.QualifiedIdent(database, name),
 			executor.StatementOption{}.WithDisableLock().WithIgnoreForeignKey().
-				WithIgnorePublish().WithSkipDataBranchReclaim())
+				WithIgnorePublish().WithSkipDataBranchReclaim().
+				WithReplacementTable(replica.GetTableIdentity()))
 	})
 }
 
@@ -1723,6 +1724,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	sourceLogicalID := plan2.SnapshotTableID(originDef)
 	sourceDefVersion := originDef.GetVersion()
 	lineagePlan := alterDataBranchLineagePlan{}
+	lineageParticipates := false
 	onlyAlterHistory := false
 	initialSnapshotAdvanced := false
 	lineageCloneTS := int64(0)
@@ -1754,6 +1756,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			return inspectErr
 		}
 		lineagePlan = inspection.plan
+		lineageParticipates = inspection.participates
 		onlyAlterHistory = inspection.onlyAlterHistory
 		if lineagePlan, err = c.completeAlterDataBranchLineagePlan(
 			lineagePlan, oldId, sourceLogicalID, databaseID,
@@ -1822,8 +1825,15 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	var preparationLockBaseline map[uint64]struct{}
 	scalarCandidate := false
 	lineageCandidate := false
+	scopedHistory := false
 	if !isTemp && c.isLifecycleRC() {
-		if lineageCandidate, err = c.lineageAlterCopyEligible(qry, originRel, sourceTableDef, dbName, onlyAlterHistory); err != nil {
+		// Derive the autocommit routing bit once against sourceTableDef (pinned
+		// by sourceDefVersion). Fresh add-columns-only statements remain owned
+		// by scalarCandidate; fresh non-add-columns-only COPY ALTERs (such as
+		// ADD/DROP PRIMARY KEY, DROP/MODIFY COLUMN) and plain-ALTER histories
+		// share the scoped lineage admission path.
+		scopedHistory = scopedAlterCopyHistoryEligible(qry, sourceTableDef, lineageParticipates, onlyAlterHistory)
+		if lineageCandidate, err = c.lineageAlterCopyEligible(qry, originRel, sourceTableDef, dbName, scopedHistory); err != nil {
 			return err
 		}
 		if !lineageCandidate {
@@ -2182,7 +2192,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			}
 		}
 		if scopedCopy && lineageCandidate {
-			eligible, checkErr := c.lineageAlterCopyEligible(qry, originRel, originRel.GetTableDef(c.proc.Ctx), dbName, onlyAlterHistory)
+			eligible, checkErr := c.lineageAlterCopyEligible(qry, originRel, originRel.GetTableDef(c.proc.Ctx), dbName, scopedHistory)
 			if checkErr != nil {
 				return c.alterCopyPostPublicationRetryConflict(checkErr)
 			}

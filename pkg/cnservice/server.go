@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -94,6 +95,17 @@ func NewService(
 	if publish == nil {
 		return nil, moerr.NewInvalidStateNoCtx("CN service requires an owner")
 	}
+	security, err := morpc.NewCNSecurity(cfg.Security, func(address string) bool {
+		return isTNAddress(cfg.UUID, address)
+	})
+	if err != nil {
+		return nil, err
+	}
+	group := morpc.CertGroup{Account: cfg.ComputeGroupAccount, Name: cfg.ComputeGroup}
+	if err := security.CheckOwnGroup(group); err != nil {
+		return nil, err
+	}
+	security.Apply(&cfg.RPC)
 
 	//set frontend parameters
 	cfg.Frontend.SetDefaultValues()
@@ -129,6 +141,7 @@ func NewService(
 			Role: metadata.MustParseCNRole(cfg.Role),
 		},
 		cfg:         cfg,
+		security:    security,
 		logger:      logutil.GetGlobalLogger().Named("cn-service"),
 		metadataFS:  metadataFS,
 		etlFS:       etlFS,
@@ -275,7 +288,8 @@ func NewService(
 				}
 			}),
 		),
-		morpc.WithServerDisableAutoCancelContext())
+		morpc.WithServerDisableAutoCancelContext(),
+		morpc.WithServerSecurity(security.ForQueries(group)))
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +300,7 @@ func NewService(
 	c, err := cnclient.NewPipelineClient(
 		cfg.UUID,
 		srv.pipelineServiceServiceAddr(),
-		&cnclient.PipelineConfig{RPC: cfg.RPC},
+		&cnclient.PipelineConfig{RPC: cfg.RPC, Security: security.ForQueries(group)},
 	)
 	if err != nil {
 		return nil, err
@@ -1068,10 +1082,29 @@ func (s *service) initClusterService() {
 	runtime.ServiceRuntime(s.cfg.UUID).SetGlobalVariables(runtime.ClusterService, s.moCluster)
 }
 
+// isTNAddress tells whether an internal address belongs to a TN. Clients take the
+// addresses from the cluster service, so it has the TN when they connect to it.
+func isTNAddress(service, address string) bool {
+	v, ok := runtime.ServiceRuntime(service).GetGlobalVariables(runtime.ClusterService)
+	if !ok {
+		return false
+	}
+	for _, tn := range v.(clusterservice.MOCluster).GetAllTNServices() {
+		switch address {
+		case tn.TxnServiceAddress, tn.LogTailServiceAddress, tn.LockServiceAddress,
+			tn.QueryAddress, tn.ShardServiceAddress:
+			return true
+		}
+	}
+	return false
+}
+
 func (s *service) getTxnSender() (sender rpc.TxnSender, err error) {
 	s.initTxnSenderOnce.Do(func() {
+		cfg := s.cfg.RPC
+		cfg.BackendOptions = append(slices.Clone(cfg.BackendOptions), morpc.WithBackendSecurity(s.security.ForTN()))
 		sender, err = rpc.NewSender(
-			s.cfg.RPC,
+			cfg,
 			runtime.ServiceRuntime(s.cfg.UUID),
 		)
 		if err != nil {

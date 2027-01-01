@@ -57,6 +57,8 @@ type PipelineConfig struct {
 	WriteBufferSize int
 	// RPC rpc config
 	RPC rpc.Config
+	// Security sets which connections use mutual TLS.
+	Security *morpc.Security
 }
 
 // PipelineClient pipeline client
