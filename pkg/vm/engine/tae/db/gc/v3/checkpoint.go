@@ -700,12 +700,13 @@ func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
 			continue
 		}
 		if err := c.fs.Delete(c.ctx, file.GetGCFullName()); err != nil && !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+			logutil.Error("GC-DELETE-SNAPSHOT-FILE-ERROR",
+				zap.String("task", c.TaskNameLocked()), zap.String("file", name), zap.Error(err))
 			v2.GCErrorIOErrorCounter.Inc()
 			return err
 		}
 		delete(files, name)
 		v2.GCSnapshotFileDeletionCounter.Inc()
-
 	}
 	return nil
 }
@@ -2675,11 +2676,7 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 			logutil.Error("GC-SAVE-SNAPSHOT-META-ERROR", zap.String("task", c.TaskNameLocked()), zap.Error(err2))
 			return
 		}
-		// SaveMeta skips unchanged empty catalogs. Only an actual file can
-		// supersede the last durable snapshot in the WAL and stale-file GC.
-		if snapSize > 0 {
-			newFiles = append(newFiles, snapshotFile.GetGCFullName())
-		}
+		newFiles = append(newFiles, snapshotFile.GetGCFullName())
 		accountFile = ioutil.NewTSRangeFile(ioutil.EncodeAcctMetadataName(start, end), ioutil.AcctExt, start, end)
 		if tableSize, err2 = c.mutation.snapshotMeta.SaveTableInfo(accountFile.GetGCFullName(), c.fs); err2 != nil {
 			logutil.Error("GC-SAVE-TABLE-META-ERROR", zap.String("task", c.TaskNameLocked()), zap.Error(err2))
@@ -2720,9 +2717,7 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 		return
 	}
 	newFiles = append(newFiles, ioutil.MakeFullName(gcWindow.dir, gcMetaFile))
-	if snapSize > 0 {
-		c.mutAddMetaFileLocked(snapshotFile.GetName(), snapshotFile)
-	}
+	c.mutAddMetaFileLocked(snapshotFile.GetName(), snapshotFile)
 	c.mutAddMetaFileLocked(accountFile.GetName(), accountFile)
 	c.mutAddMetaFileLocked(
 		gcMetaFile,

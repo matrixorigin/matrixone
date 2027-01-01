@@ -288,11 +288,14 @@ func TestCheckpointScanFailureReplay(t *testing.T) {
 			require.NoError(t, err)
 			require.Same(t, entries[len(entries)-1], c.GetScanWaterMark())
 			require.NotNil(t, c.mutation.scanned)
-			// These catalog rows contain no snapshot objects. The retry must
-			// publish the account and window files without inventing a .snap.
+			// Even when no snapshot objects remain, publish a real pair.
 			start, end := entries[0].GetStart(), entries[len(entries)-1].GetEnd()
-			require.Len(t, c.mutation.metaFiles, 2)
-			for _, name := range []string{ioutil.EncodeAcctMetadataName(start, end), ioutil.EncodeGCMetadataName(start, end)} {
+			require.Len(t, c.mutation.metaFiles, 3)
+			for _, name := range []string{
+				ioutil.EncodeSnapshotMetadataName(start, end),
+				ioutil.EncodeAcctMetadataName(start, end),
+				ioutil.EncodeGCMetadataName(start, end),
+			} {
 				require.Contains(t, c.mutation.metaFiles, name)
 				_, err = fs.StatFile(ctx, ioutil.MakeGCFullName(name))
 				require.NoError(t, err)
@@ -625,16 +628,9 @@ type snapshotReplayRunner struct {
 }
 
 func (r *snapshotReplayRunner) MaxGlobalCheckpoint() *checkpoint.CheckpointEntry { return r.global }
-func (r *snapshotReplayRunner) MinIncrementalCheckpoint() *checkpoint.CheckpointEntry {
-	return r.entries[0]
-}
-func (r *snapshotReplayRunner) GetCatalog() *taecatalog.Catalog           { return nil }
-func (r *snapshotReplayRunner) GetCompacted() *checkpoint.CheckpointEntry { return nil }
+func (r *snapshotReplayRunner) GetCatalog() *taecatalog.Catalog                  { return nil }
 func (r *snapshotReplayRunner) ICKPRange(*types.TS, *types.TS, int) []*checkpoint.CheckpointEntry {
 	return nil
-}
-func (r *snapshotReplayRunner) GetAllCheckpointsForBackup(*checkpoint.CheckpointEntry) []*checkpoint.CheckpointEntry {
-	return r.entries
 }
 func (r *snapshotReplayRunner) CheckpointsUpTo(end types.TS) []logtail.CheckpointLocation {
 	var locations []logtail.CheckpointLocation
@@ -782,11 +778,7 @@ func TestDroppedSnapshotCatalogReplay(t *testing.T) {
 			third := writeScanCheckpointOf(t, fs, mp, 61, 80)
 			runner.entries = append(runner.entries, third)
 			run(110, retained, third)
-			latest := next
-			if tc.sys {
-				latest = third
-			}
-			name := ioutil.EncodeSnapshotMetadataName(latest.GetStart(), latest.GetEnd())
+			name := ioutil.EncodeSnapshotMetadataName(third.GetStart(), third.GetEnd())
 			require.Contains(t, c.mutation.metaFiles, name)
 			_, err = fs.StatFile(ctx, ioutil.MakeGCFullName(name))
 			require.NoError(t, err)
@@ -802,8 +794,8 @@ func TestSnapshotMetadataCleanup(t *testing.T) {
 	c := NewCheckpointCleaner(ctx, "gc-cleanup", fs, nil, nil).(*checkpointCleaner)
 	defer c.Stop()
 
-	// Several scans can finish between GC passes. A scan without a new
-	// snapshot advances the account file alone.
+	// Only the pair at 30 is complete. A newer account file alone
+	// cannot replace either member of that pair.
 	add := func(ext string, end int64) string {
 		startTS, endTS := types.BuildTS(end-10, 0), types.BuildTS(end, 0)
 		name := ioutil.EncodeSnapshotMetadataName(startTS, endTS)
@@ -818,8 +810,8 @@ func TestSnapshotMetadataCleanup(t *testing.T) {
 	stale := add(ioutil.SnapshotExt, 10)
 	add(ioutil.SnapshotExt, 20)
 	snapshot := add(ioutil.SnapshotExt, 30)
-	add(ioutil.AcctExt, 30)
-	account := add(ioutil.AcctExt, 40)
+	account := add(ioutil.AcctExt, 30)
+	add(ioutil.AcctExt, 40)
 
 	failure := errors.New("cannot delete stale snapshot")
 	fs.setDeleteHook(func(ctx context.Context, paths []string, delegate fileservice.FileService) error {
