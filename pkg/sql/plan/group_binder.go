@@ -340,9 +340,16 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			if _, ok := b.ctx.groupByAst[astStr]; ok {
 				return nil, nil
 			}
+			canonicalKey := canonicalGroupByAstKey(b.ctx, astExpr)
+			// A grouping-set arm activates one slot per source column. Keep
+			// alternate spellings on the canonical lookup path.
+			if _, direct := astExpr.(*tree.UnresolvedName); direct && expr.GetCol() != nil {
+				if _, exists := b.ctx.groupByCanonicalAst[canonicalKey]; exists {
+					return nil, nil
+				}
+			}
 			pos := int32(len(b.ctx.groups))
 			b.ctx.groupByAst[astStr] = pos
-			canonicalKey := canonicalGroupByAstKey(b.ctx, astExpr)
 			if _, ok := b.ctx.groupByCanonicalAst[canonicalKey]; !ok {
 				b.ctx.groupByCanonicalAst[canonicalKey] = pos
 			}

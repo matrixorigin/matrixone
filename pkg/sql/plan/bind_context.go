@@ -1430,7 +1430,7 @@ func resolveColumnIdentity(ctx *BindContext, ref *tree.UnresolvedName) (*Binding
 		binding = ctx.bindingByCol[ref.ColName()]
 	} else {
 		var ambiguous bool
-		binding, ambiguous = ctx.resolveTableBinding(ref.DbName(), ref.TblName())
+		binding, ambiguous = ctx.builder.resolveTableBinding(ctx, ref.DbName(), ref.TblName())
 		if ambiguous {
 			return nil, AmbiguousName, false
 		}

@@ -130,15 +130,34 @@ func isGroupConcatAggregateExpr(astExpr tree.Expr) bool {
 	return strings.EqualFold(name, NameGroupConcat) || strings.EqualFold(name, "listagg")
 }
 
-func semanticNodeKey(node tree.NodeFormatter) string {
-	display := tree.String(node, dialect.MYSQL)
-	if _, ok := node.(*tree.UnresolvedName); ok {
-		return display // a name has no literals or parameters
+// Preserve token boundaries without parsing SQL for contextual keywords.
+// Generated function names such as count must match their parsed spelling.
+// A column named after a literal needs quoting even without punctuation.
+func quoteSemanticIdentifier(name string) bool {
+	switch name {
+	case "", "null", "true", "false", "default", "MAXVALUE":
+		return true
 	}
-	// Display formatting omits string quotes: 0.5 and '0.5' look equal
-	// but bind to different domains. Preserve literal boundaries as well as
-	// parameter offsets in every consumer of the shared semantic key.
-	identity := tree.StringWithOpts(node, dialect.MYSQL, tree.WithParamExprOffset(), tree.WithSingleQuoteString())
+	if name[0] == '$' || name[0] >= '0' && name[0] <= '9' {
+		return true
+	}
+	for i := 0; i < len(name); i++ {
+		if !isIdentChar(name[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func semanticNodeKey(node tree.NodeFormatter) string {
+	identity := tree.StringWithOpts(node, dialect.MYSQL, tree.WithParamExprOffset(),
+		tree.WithSingleQuoteString(), tree.WithQuoteIdentifierIf(quoteSemanticIdentifier))
+	// A direct name has neither literals nor parameters. Unless a component
+	// needed quoting, its display spelling is already the identity.
+	if _, ok := node.(*tree.UnresolvedName); ok && strings.IndexByte(identity, '`') < 0 {
+		return identity
+	}
+	display := tree.String(node, dialect.MYSQL)
 	if identity == display {
 		return display
 	}
