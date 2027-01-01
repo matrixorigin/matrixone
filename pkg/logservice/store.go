@@ -755,22 +755,10 @@ func (l *store) addReplica(shardID uint64, replicaID uint64,
 	// longer time to finish this operation.
 	ctx, cancel := context.WithTimeoutCause(context.Background(), time.Second*5, moerr.CauseAddReplica)
 	defer cancel()
-	count := 0
-	for {
-		count++
-		if err := l.nh.SyncRequestAddReplica(ctx, shardID, replicaID, target, cci); err != nil {
-			err = moerr.AttachCause(ctx, err)
-			if errors.Is(err, dragonboat.ErrShardNotReady) {
-				l.retryWait()
-				continue
-			}
-			if errors.Is(err, dragonboat.ErrTimeoutTooSmall) && count > 1 {
-				return dragonboat.ErrTimeout
-			}
-			return err
-		}
-		return nil
-	}
+	err := l.retryShardRequest(ctx, false, func() error {
+		return l.nh.SyncRequestAddReplica(ctx, shardID, replicaID, target, cci)
+	})
+	return moerr.AttachCause(ctx, err)
 }
 
 func (l *store) addNonVotingReplica(
@@ -781,48 +769,26 @@ func (l *store) addNonVotingReplica(
 ) error {
 	ctx, cancel := context.WithTimeoutCause(context.Background(), time.Second*5, moerr.CauseAddNonVotingReplica)
 	defer cancel()
-	count := 0
-	for {
-		count++
-		if err := l.nh.SyncRequestAddNonVoting(ctx, shardID, replicaID, target, cci); err != nil {
-			err = moerr.AttachCause(ctx, err)
-			if errors.Is(err, dragonboat.ErrShardNotReady) {
-				l.retryWait()
-				continue
-			}
-			if errors.Is(err, dragonboat.ErrTimeoutTooSmall) && count > 1 {
-				return dragonboat.ErrTimeout
-			}
-			return err
-		}
-		return nil
-	}
+	err := l.retryShardRequest(ctx, false, func() error {
+		return l.nh.SyncRequestAddNonVoting(ctx, shardID, replicaID, target, cci)
+	})
+	return moerr.AttachCause(ctx, err)
 }
 
 func (l *store) removeReplica(shardID uint64, replicaID uint64, cci uint64) error {
 	ctx, cancel := context.WithTimeoutCause(context.Background(), time.Second, moerr.CauseRemoveReplica)
 	defer cancel()
-	count := 0
-	for {
-		count++
-		if err := l.nh.SyncRequestDeleteReplica(ctx, shardID, replicaID, cci); err != nil {
-			err = moerr.AttachCause(ctx, err)
-			if errors.Is(err, dragonboat.ErrShardNotReady) {
-				l.retryWait()
-				continue
-			}
-			// FIXME: internally handle dragonboat.ErrTimeoutTooSmall
-			if errors.Is(err, dragonboat.ErrTimeoutTooSmall) && count > 1 {
-				return dragonboat.ErrTimeout
-			}
-			return err
-		}
-		l.removeMetadata(shardID, replicaID)
-		if l.onReplicaChanged != nil {
-			l.onReplicaChanged(shardID, replicaID, DelReplica)
-		}
-		return nil
+	err := l.retryShardRequest(ctx, false, func() error {
+		return l.nh.SyncRequestDeleteReplica(ctx, shardID, replicaID, cci)
+	})
+	if err != nil {
+		return moerr.AttachCause(ctx, err)
 	}
+	l.removeMetadata(shardID, replicaID)
+	if l.onReplicaChanged != nil {
+		l.onReplicaChanged(shardID, replicaID, DelReplica)
+	}
+	return nil
 }
 
 func (l *store) addLogShard(ctx context.Context, addLogShard pb.AddLogShard) error {
@@ -874,52 +840,74 @@ func (l *store) checkHealth(shardID uint64) error {
 	}
 }
 
-func (l *store) retryWait() {
-	if l.nh.NodeHostConfig().RTTMillisecond == 1 {
-		time.Sleep(time.Millisecond)
+// Match Dragonboat's in-flight error classification between attempts.
+func shardContextError(ctx context.Context) error {
+	switch ctx.Err() {
+	case context.Canceled:
+		return dragonboat.ErrCanceled
+	case context.DeadlineExceeded:
+		return dragonboat.ErrTimeout
 	}
-	time.Sleep(time.Duration(l.nh.NodeHostConfig().RTTMillisecond/2) * time.Millisecond)
+	return nil
+}
+
+// Only proposals retry ErrSystemBusy. A completed operation wins over a
+// concurrent cancellation, which must never turn success into a retry.
+func (l *store) retryShardRequest(ctx context.Context, retryBusy bool, request func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := request()
+		if err == nil {
+			return nil
+		}
+		if attempt > 1 && errors.Is(err, dragonboat.ErrTimeoutTooSmall) {
+			return dragonboat.ErrTimeout
+		}
+		retry := errors.Is(err, dragonboat.ErrShardNotReady) ||
+			(retryBusy && errors.Is(err, dragonboat.ErrSystemBusy))
+		if !retry {
+			return err
+		}
+
+		delay := time.Duration(max(1, l.cfg.RTTMillisecond/2)) * time.Millisecond
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		// The timer and cancellation can become ready together.
+		if err := shardContextError(ctx); err != nil {
+			return err
+		}
+	}
 }
 
 func (l *store) propose(ctx context.Context,
 	session *cli.Session, cmd []byte) (sm.Result, error) {
-	count := 0
-	for {
-		count++
-		result, err := l.nh.SyncPropose(ctx, session, cmd)
-		if err != nil {
-			if errors.Is(err, dragonboat.ErrShardNotReady) ||
-				errors.Is(err, dragonboat.ErrSystemBusy) {
-				l.retryWait()
-				continue
-			}
-			if errors.Is(err, dragonboat.ErrTimeoutTooSmall) && count > 1 {
-				return sm.Result{}, dragonboat.ErrTimeout
-			}
-			return sm.Result{}, err
-		}
-		return result, nil
+	var result sm.Result
+	err := l.retryShardRequest(ctx, true, func() error {
+		var err error
+		result, err = l.nh.SyncPropose(ctx, session, cmd)
+		return err
+	})
+	if err != nil {
+		return sm.Result{}, err
 	}
+	return result, nil
 }
 
 func (l *store) read(ctx context.Context,
 	shardID uint64, query interface{}) (interface{}, error) {
-	count := 0
-	for {
-		count++
-		result, err := l.nh.SyncRead(ctx, shardID, query)
-		if err != nil {
-			if errors.Is(err, dragonboat.ErrShardNotReady) {
-				l.retryWait()
-				continue
-			}
-			if errors.Is(err, dragonboat.ErrTimeoutTooSmall) && count > 1 {
-				return nil, dragonboat.ErrTimeout
-			}
-			return nil, err
-		}
-		return result, nil
+	var result any
+	err := l.retryShardRequest(ctx, false, func() error {
+		var err error
+		result, err = l.nh.SyncRead(ctx, shardID, query)
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
+	return result, nil
 }
 
 func (l *store) getOrExtendTNLease(ctx context.Context,
@@ -1100,12 +1088,26 @@ func (l *store) addScheduleCommands(ctx context.Context,
 	return nil
 }
 
+// CN mutations share one caller budget for the quorum read and proposal.
+func (l *store) cnStoreExists(ctx context.Context, id string) (bool, error) {
+	state, err := l.getCheckerStateWithContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	// A successful read can race cancellation. Do not start a write in that case.
+	if err := shardContextError(ctx); err != nil {
+		return false, err
+	}
+	_, ok := state.CNState.Stores[id]
+	return ok, nil
+}
+
 func (l *store) updateCNLabel(ctx context.Context, label pb.CNStoreLabel) error {
-	state, err := l.getCheckerState()
+	exists, err := l.cnStoreExists(ctx, label.UUID)
 	if err != nil {
 		return err
 	}
-	if _, ok := state.CNState.Stores[label.UUID]; !ok {
+	if !exists {
 		return moerr.NewInternalErrorf(ctx, "CN [%s] does not exist", label.UUID)
 	}
 	cmd := hakeeper.GetUpdateCNLabelCmd(label)
@@ -1123,18 +1125,18 @@ func (l *store) updateCNLabel(ctx context.Context, label pb.CNStoreLabel) error 
 }
 
 func (l *store) updateCNWorkState(ctx context.Context, workState pb.CNWorkState) error {
-	state, err := l.getCheckerState()
+	exists, err := l.cnStoreExists(ctx, workState.UUID)
 	if err != nil {
 		return err
 	}
-	if _, ok := state.CNState.Stores[workState.UUID]; !ok {
+	if !exists {
 		return moerr.NewInternalErrorf(ctx, "CN [%s] does not exist", workState.UUID)
 	}
 	cmd := hakeeper.GetUpdateCNWorkStateCmd(workState)
 	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
 	if result, err := l.propose(ctx, session, cmd); err != nil {
 		l.runtime.Logger().Error("failed to propose CN work state",
-			zap.String("state", state.String()),
+			zap.String("cn", workState.UUID),
 			zap.Error(err))
 		return handleNotHAKeeperError(ctx, err)
 	} else {
@@ -1145,18 +1147,18 @@ func (l *store) updateCNWorkState(ctx context.Context, workState pb.CNWorkState)
 }
 
 func (l *store) patchCNStore(ctx context.Context, stateLabel pb.CNStateLabel) error {
-	state, err := l.getCheckerState()
+	exists, err := l.cnStoreExists(ctx, stateLabel.UUID)
 	if err != nil {
 		return err
 	}
-	if _, ok := state.CNState.Stores[stateLabel.UUID]; !ok {
+	if !exists {
 		return moerr.NewInternalErrorf(ctx, "CN [%s] does not exist", stateLabel.UUID)
 	}
 	cmd := hakeeper.GetPatchCNStoreCmd(stateLabel)
 	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
 	if result, err := l.propose(ctx, session, cmd); err != nil {
 		l.runtime.Logger().Error("failed to propose CN patch store",
-			zap.String("state", state.String()),
+			zap.String("cn", stateLabel.UUID),
 			zap.Error(err))
 		return handleNotHAKeeperError(ctx, err)
 	} else {
@@ -1167,18 +1169,18 @@ func (l *store) patchCNStore(ctx context.Context, stateLabel pb.CNStateLabel) er
 }
 
 func (l *store) deleteCNStore(ctx context.Context, cnStore pb.DeleteCNStore) error {
-	state, err := l.getCheckerState()
+	exists, err := l.cnStoreExists(ctx, cnStore.StoreID)
 	if err != nil {
 		return err
 	}
-	if _, ok := state.CNState.Stores[cnStore.StoreID]; !ok {
+	if !exists {
 		return nil
 	}
 	cmd := hakeeper.GetDeleteCNStoreCmd(cnStore)
 	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
 	if result, err := l.propose(ctx, session, cmd); err != nil {
 		l.runtime.Logger().Error("failed to propose delete CN store",
-			zap.String("state", state.String()),
+			zap.String("cn", cnStore.StoreID),
 			zap.Error(err))
 		return handleNotHAKeeperError(ctx, err)
 	} else {

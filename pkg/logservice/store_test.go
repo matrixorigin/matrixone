@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
@@ -892,6 +893,72 @@ func mustHaveNonVotingReplica(t *testing.T,
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("failed to locate the replica")
+}
+
+func TestShardRequestRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &store{cfg: Config{RTTMillisecond: 200}}
+		// Virtual time advances only while the request is blocked in backoff.
+		const interrupt = 50 * time.Millisecond // half the retry delay
+		checkInterrupted := func(ctx context.Context, want error) {
+			t.Helper()
+			start := time.Now()
+			calls := 0
+			err := s.retryShardRequest(ctx, false, func() error {
+				calls++
+				if calls > 1 {
+					return nil
+				}
+				return dragonboat.ErrShardNotReady
+			})
+			require.ErrorIs(t, err, want)
+			require.Equal(t, 1, calls)
+			require.Equal(t, interrupt, time.Since(start))
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		time.AfterFunc(interrupt, cancel)
+		checkInterrupted(ctx, dragonboat.ErrCanceled)
+		timeout, stop := context.WithTimeout(t.Context(), interrupt)
+		defer stop()
+		checkInterrupted(timeout, dragonboat.ErrTimeout)
+
+		for _, tc := range []struct {
+			name                string
+			busy                bool
+			first, second, want error
+			calls               int
+		}{
+			{"ready after retry", false, dragonboat.ErrShardNotReady, nil, nil, 2},
+			{"busy read", false, dragonboat.ErrSystemBusy, nil, dragonboat.ErrSystemBusy, 1},
+			{"busy proposal", true, dragonboat.ErrSystemBusy, nil, nil, 2},
+			{"short initial budget", false, dragonboat.ErrTimeoutTooSmall, nil, dragonboat.ErrTimeoutTooSmall, 1},
+			{"short remaining budget", false, dragonboat.ErrShardNotReady, dragonboat.ErrTimeoutTooSmall, dragonboat.ErrTimeout, 2},
+		} {
+			calls := 0
+			err := s.retryShardRequest(t.Context(), tc.busy, func() error {
+				calls++
+				if calls == 1 {
+					return tc.first
+				}
+				return tc.second
+			})
+			require.ErrorIs(t, err, tc.want, tc.name)
+			require.Equal(t, tc.calls, calls, tc.name)
+		}
+	})
+}
+
+func TestCNLabelCancellationWithoutQuorum(t *testing.T) {
+	runStoreTest(t, func(t *testing.T, s *store) {
+		// A quorum read cannot complete with the second voter offline.
+		peers := map[uint64]dragonboat.Target{1: s.id(), 2: uuid.NewString()}
+		require.NoError(t, s.startHAKeeperReplica(1, peers, false))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cancel()
+		err := s.updateCNLabel(ctx, pb.CNStoreLabel{UUID: "missing"})
+		require.ErrorIs(t, err, dragonboat.ErrCanceled)
+	})
 }
 
 func TestUpdateCNLabel(t *testing.T) {

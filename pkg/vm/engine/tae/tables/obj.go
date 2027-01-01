@@ -30,7 +30,7 @@ import (
 )
 
 type object struct {
-	*baseObject
+	baseObject
 }
 
 func newObject(
@@ -38,13 +38,14 @@ func newObject(
 	rt *dbutils.Runtime,
 ) *object {
 	obj := &object{}
-	obj.baseObject = newBaseObject(obj, meta, rt)
-	pnode := newPersistedNode(obj.baseObject)
-	node := NewNode(pnode)
-	node.Ref()
-	obj.node.Store(node)
+	obj.rt = rt
+	obj.meta.Store(meta)
+	obj.initNode(newPersistedNode(&obj.baseObject))
 	return obj
 }
+
+// Objects created from immutable files have no appends to retry.
+func (obj *object) CheckFlushTaskRetry(types.TS) bool { return false }
 
 func (obj *object) Init() (err error) {
 	return

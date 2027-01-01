@@ -26,9 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
-	"github.com/stretchr/testify/assert"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,54 +84,74 @@ func TestValidatePersistedCommitTSVectors(t *testing.T) {
 
 func TestGetActiveRow(t *testing.T) {
 	defer testutils.AfterTest(t)()
-	ts1 := types.BuildTS(1, 0)
-	schema := catalog.MockSchema(1, 0)
-	c := catalog.MockCatalog(nil)
-	defer c.Close()
-
-	db, _ := c.CreateDBEntry("db", "", "", nil)
-	table, _ := db.CreateTableEntry(schema, nil, nil)
-	noid := objectio.NewObjectid()
-	stats := objectio.NewObjectStatsWithObjectID(&noid, true, false, false)
-	obj, _ := table.CreateObject(nil, &objectio.CreateObjOpt{Stats: stats}, nil)
-	mvcc := updates.NewAppendMVCCHandle(obj)
-	// blk := &dataBlock{
-	// 	mvcc: mvcc,
-	// }
-	b := &baseObject{
-		RWMutex:    mvcc.RWMutex,
-		appendMVCC: mvcc,
-	}
-	b.meta.Store(obj)
-	mnode := &memoryNode{
-		object: b,
-	}
-	blk := &aobject{baseObject: b}
-
-	mnode.Ref()
-	n := NewNode(mnode)
-	blk.node.Store(n)
-
-	// appendnode1 [0,1)
-	an1, _ := mvcc.AddAppendNodeLocked(nil, 0, 1)
-	an1.Start = ts1
-	an1.Prepare = ts1
-	an1.End = ts1
-
-	// appendnode1 [1,2)
-	an2, _ := mvcc.AddAppendNodeLocked(nil, 1, 2)
-	an2.Start = ts1
-	an2.Prepare = ts1
-	an2.End = ts1
-
-	// index uint8(1)-0,1
 	vec := containers.MakeVector(types.T_int8.ToType(), common.DefaultAllocator)
+	defer vec.Close()
 	vec.Append(int8(1), false)
 	vec.Append(int8(1), false)
 	idx := indexwrapper.NewMutIndex(types.T_int8.ToType())
-	err := idx.BatchUpsert(vec.GetDownstreamVector(), 0)
-	assert.NoError(t, err)
-	blk.node.Load().MustMNode().pkIndex = idx
+	defer idx.Close()
+	require.NoError(t, idx.BatchUpsert(vec.GetDownstreamVector(), 0))
+	rows, err := idx.GetActiveRow(int8(1))
+	require.NoError(t, err)
+	require.Equal(t, []uint32{0, 1}, rows)
+}
+
+func TestObjectAppendLifecycle(t *testing.T) {
+	c := catalog.MockCatalog(nil)
+	defer c.Close()
+	db, err := c.CreateDBEntry("db", "", "", nil)
+	require.NoError(t, err)
+	table, err := db.CreateTableEntry(catalog.MockSchema(1, 0), nil, nil)
+	require.NoError(t, err)
+	factory := NewDataFactory(nil, "").MakeObjectFactory()
+	start, prepare := types.BuildTS(1, 0), types.BuildTS(2, 0)
+	newTxn := func() *txnbase.Txn {
+		txn := txnbase.MockTxnReaderWithStartTS(start)
+		txn.PrepareTS, txn.CommitTS = prepare, types.BuildTS(3, 0)
+		return txn
+	}
+	for _, tombstone := range []bool{false, true} {
+		id := objectio.NewObjectid()
+		stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+		require.NoError(t, objectio.SetObjectStatsRowCnt(stats, 7))
+		txn := newTxn()
+		entry, err := table.CreateObject(txn, &objectio.CreateObjOpt{Stats: stats, IsTombstone: tombstone}, factory)
+		require.NoError(t, err)
+		require.NoError(t, entry.PrepareCommit())
+		require.NoError(t, entry.ApplyCommit(txn.ID))
+		persisted := entry.GetObjectData()
+		current, err := table.GetObjectByID(&id, tombstone)
+		require.NoError(t, err)
+		require.Same(t, current, persisted.GetMeta())
+		require.Nil(t, current.CreateNode.Txn)
+		require.False(t, persisted.CheckFlushTaskRetry(start))
+		require.Equal(t, uint64(7), persisted.GetRowsOnReplay())
+		require.NotContains(t, persisted.PPString(common.PPL1, 0, "", 0), "Appends:")
+
+		id = objectio.NewObjectid()
+		stats = objectio.NewObjectStatsWithObjectID(&id, true, false, false)
+		entry, err = table.CreateCommittedObject(start, &objectio.CreateObjOpt{Stats: stats, IsTombstone: tombstone}, factory)
+		require.NoError(t, err)
+		obj := entry.GetObjectData().(*aobject)
+		require.Same(t, obj.GetMutex(), obj.appendMVCC.RWMutex)
+		txn = newTxn()
+		an, _ := obj.appendMVCC.AddAppendNodeLocked(txn, 0, 2)
+		require.True(t, obj.CheckFlushTaskRetry(start))
+		require.False(t, obj.CheckFlushTaskRetry(prepare))
+		require.NoError(t, an.ApplyCommit(txn.ID))
+		if tombstone {
+			require.Zero(t, table.GetRows())
+		} else {
+			require.Equal(t, uint64(2), table.GetRows())
+		}
+
+		// An outstanding reader keeps append history alive across the upgrade.
+		pinned := obj.PinNode()
+		require.NoError(t, obj.TryUpgrade())
+		require.True(t, obj.CheckFlushTaskRetry(start))
+		pinned.Unref()
+		require.False(t, obj.CheckFlushTaskRetry(start))
+	}
 }
 
 func TestApplyAppendLockedPadsMissingColumnsForUpgradedSchema(t *testing.T) {
@@ -149,24 +168,16 @@ func TestApplyAppendLockedPadsMissingColumnsForUpgradedSchema(t *testing.T) {
 
 	db, err := c.CreateDBEntry("db", "", "", nil)
 	require.NoError(t, err)
-	table, err := db.CreateTableEntry(oldSchema, nil, nil)
+	table, err := db.CreateTableEntry(newSchema, nil, nil)
 	require.NoError(t, err)
 	noid := objectio.NewObjectid()
 	stats := objectio.NewObjectStatsWithObjectID(&noid, true, false, false)
-	obj, err := table.CreateObject(nil, &objectio.CreateObjOpt{Stats: stats}, nil)
+	entry, err := table.CreateCommittedObject(types.BuildTS(1, 0),
+		&objectio.CreateObjOpt{Stats: stats}, NewDataFactory(nil, "").MakeObjectFactory())
 	require.NoError(t, err)
-
-	mvcc := updates.NewAppendMVCCHandle(obj)
-	b := &baseObject{
-		RWMutex:    mvcc.RWMutex,
-		appendMVCC: mvcc,
-	}
-	b.meta.Store(obj)
-
-	mnode := &memoryNode{
-		object:      b,
-		writeSchema: newSchema,
-	}
+	node := entry.GetObjectData().(*aobject).node.Load()
+	defer node.Unref()
+	mnode := node.MustMNode()
 
 	bat := containers.BuildBatch(
 		oldSchema.AllNames(),
@@ -190,6 +201,7 @@ func TestApplyAppendLockedPadsMissingColumnsForUpgradedSchema(t *testing.T) {
 	require.True(t, addedVec.IsNull(0))
 
 	pool := containers.NewVectorPool("upgrade-compat", 4, containers.WithMPool(common.DefaultAllocator))
+	defer pool.Close()
 	require.NotPanics(t, func() {
 		win := mnode.data.CloneWindowWithPool(0, bat.Length(), pool)
 		win.Close()
@@ -227,7 +239,7 @@ func TestMemoryNodeReadsAcrossSchemaVersions(t *testing.T) {
 			data.AddVector(def.Name, vec)
 			vec.Append(val, false)
 		}
-		node := memoryNode{object: &baseObject{rt: rt}, writeSchema: schema, data: data}
+		node := memoryNode{object: &aobject{baseObject: baseObject{rt: rt}}, writeSchema: schema, data: data}
 		require.NoError(t, node.getDataWindowLocked(&out, current, []int{0, 1, 2}, 0, 1, mp))
 	}
 	read(old, 10, 11)
