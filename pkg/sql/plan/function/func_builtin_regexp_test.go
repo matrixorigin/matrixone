@@ -17,6 +17,7 @@ package function
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -911,7 +912,7 @@ func Test_BuiltIn_RegexpInstrMatchType(t *testing.T) {
 		{name: "null_match_type_skips_bad_pattern", subject: "", pattern: "[", pos: 1, occ: 1, retOpt: 0, nullSubj: true, nullMT: true},
 		{name: "invalid_pattern", subject: "abc", pattern: "[", pos: 1, occ: 1, retOpt: 0, mt: "i", wantErr: true},
 		{name: "bad_pos_zero", subject: "abc", pattern: "a", pos: 0, occ: 1, retOpt: 0, mt: "i", wantErr: true},
-		{name: "bad_occurrence", subject: "abc", pattern: "a", pos: 1, occ: 0, retOpt: 0, mt: "i", wantErr: true},
+		{name: "zero_occurrence_selects_first", subject: "abc", pattern: "a", pos: 1, occ: 0, retOpt: 0, mt: "i", want: 1},
 		{name: "nonzero_row_ret_option", subject: "abc", pattern: "a", pos: 1, occ: 1, retOpt: 2, mt: "i", want: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1081,7 +1082,7 @@ func Test_BuiltIn_RegexpReplaceMatchTypeAndCaptures(t *testing.T) {
 		{name: "empty_subject_returns_empty", subject: "", pattern: "^$", repl: "X", pos: 1, occ: 0, mt: "", want: ""},
 		{name: "empty_subject_bad_pos", subject: "", pattern: "a", repl: "X", pos: 2, occ: 0, mt: "", wantErr: true},
 		{name: "empty_subject_bad_pattern", subject: "", pattern: "[", repl: "X", pos: 1, occ: 0, mt: "", wantErr: true},
-		{name: "empty_subject_bad_occ", subject: "", pattern: "a", repl: "X", pos: 1, occ: -1, mt: "", wantErr: true},
+		{name: "empty_subject_negative_occurrence", subject: "", pattern: "a", repl: "X", pos: 1, occ: -1, mt: "", want: ""},
 		{name: "lazy_bad_template_no_match", subject: "a", pattern: "z", repl: "$9", pos: 1, occ: 0, mt: "", want: "a"},
 		{name: "lazy_bad_template_occ_out_of_range", subject: "a", pattern: "(a)", repl: "$9", pos: 1, occ: 2, mt: "", want: "a"},
 		{name: "invalid_match_type_null_subject", subject: "", pattern: "a", repl: "X", pos: 1, occ: 0, mt: "z", nullSubj: true, wantErr: true},
@@ -2529,4 +2530,26 @@ func TestRegexpArgumentWireDiagnostics(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, "abc", value)
+}
+
+func TestRegexpOccurrenceSemantics(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, pattern := range []string{"a", "(?=a)a"} {
+		for _, n := range []int64{math.MinInt64, -1, 0, 1} {
+			at, err := rs.regularInstr(pattern, "baa", 1, n, 0)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, at)
+			found, got, err := rs.regularSubstr(pattern, "baa", 1, n)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, "a", got)
+			replaced, err := rs.regularReplace(pattern, "baa", "X", 1, n)
+			require.NoError(t, err)
+			if n == 0 {
+				require.Equal(t, "bXX", replaced)
+			} else {
+				require.Equal(t, "bXa", replaced)
+			}
+		}
+	}
 }
