@@ -16,8 +16,10 @@ package loopjoin
 
 import (
 	"context"
+	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -37,30 +39,43 @@ func markTerm(t *testing.T, pos int32, qualified bool) *plan.Expr {
 	return markComparisonTerm(t, "=", pos, qualified)
 }
 
+func markCall(t *testing.T, name string, args ...*plan.Expr) *plan.Expr {
+	t.Helper()
+	inputs := make([]types.Type, len(args))
+	for i, a := range args {
+		inputs[i] = types.T(a.Typ.Id).ToType()
+	}
+	fn, err := function.GetFunctionByName(context.Background(), name, inputs)
+	require.NoError(t, err)
+	return &plan.Expr{
+		Typ: plan.Type{Id: int32(fn.GetReturnType().Oid), NotNullable: name == "istrue"},
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()},
+			Args: args,
+		}},
+	}
+}
+
 func markComparisonTerm(t *testing.T, op string, pos int32, qualified bool) *plan.Expr {
 	t.Helper()
 	col := func(side int32) *plan.Expr {
 		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: side, ColPos: pos}}}
 	}
-	call := func(name string, args ...*plan.Expr) *plan.Expr {
-		inputs := make([]types.Type, 0, len(args))
-		for _, a := range args {
-			inputs = append(inputs, types.T(a.Typ.Id).ToType())
-		}
-		fn, err := function.GetFunctionByName(context.Background(), name, inputs)
-		require.NoError(t, err)
-		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()}, Args: args}}}
-	}
-	term := call(op, col(pos%2), col(1-pos%2))
+	term := markCall(t, op, col(pos%2), col(1-pos%2))
 	if qualified {
-		return call("istrue", term)
+		return markCall(t, "istrue", term)
 	}
 	return term
 }
 
 func markProbeFixture(t *testing.T, values []int32, qualified bool) (*LoopJoin, *process.Process, *mpool.AllocationAccount) {
 	t.Helper()
-	join, proc, account := newLoopJoinCancellationFixture(t, plan.Node_MARK, [][]int32{{7, 7, 0}, {-1, 9}})
+	return markProbeWithBuild(t, values, qualified, [][]int32{{7, 7, 0}, {-1, 9}})
+}
+
+func markProbeWithBuild(t *testing.T, values []int32, qualified bool, build [][]int32) (*LoopJoin, *process.Process, *mpool.AllocationAccount) {
+	t.Helper()
+	join, proc, account := newLoopJoinCancellationFixture(t, plan.Node_MARK, build)
 	join.NonEqCond = markTerm(t, 0, qualified)
 	probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
 	probe.Vecs[0].Free(proc.Mp())
@@ -431,4 +446,222 @@ func TestRangeMarkConstantBuild(t *testing.T) {
 		require.Equal(t, row == 0, match)
 		require.Equal(t, row == 2, unknown)
 	}
+}
+
+func TestMarkProbeFallibleResiduals(t *testing.T) {
+	keys := make([]int32, 33)
+	for i := range keys {
+		keys[i] = int32(i + 1)
+	}
+	col := func(pos int32) *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: pos}},
+		}
+	}
+	zero := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}},
+	}
+	for _, op := range []struct {
+		name        string
+		left, right int64
+	}{
+		{"+", math.MaxInt64, 1},
+		{"-", math.MinInt64, 1},
+		{"*", math.MaxInt64, 2},
+		{"time", math.MaxInt64, 0},
+	} {
+		for _, tc := range []struct {
+			name     string
+			window   int
+			buildKey int32
+			valid    bool
+		}{
+			{"indexed/excluded", 33, 99, false},
+			{"split/excluded", 32, 99, false},
+			{"indexed/matched", 33, 33, false},
+			{"split/matched", 32, 33, false},
+			{"indexed/valid", 33, 33, true},
+			{"split/valid", 32, 33, true},
+		} {
+			t.Run(op.name+"/"+tc.name, func(t *testing.T) {
+				join, proc, _ := markProbeWithBuild(t, keys, true, [][]int32{{1, tc.buildKey}})
+				build := join.ctr.mp.GetBatches()[0]
+				left, right := op.left, op.right
+				if tc.valid {
+					left, right = 3, 2
+				}
+				build.Vecs = append(build.Vecs,
+					testutil.MakeInt64Vector([]int64{3, left}, nil, proc.Mp()),
+					testutil.MakeInt64Vector([]int64{2, right}, nil, proc.Mp()))
+				join.RightTypes = append(join.RightTypes, types.T_int64.ToType(), types.T_int64.ToType())
+				var lhs, rhs *plan.Expr
+				if op.name == "time" {
+					lhs, rhs = markCall(t, "time", col(1)), markCall(t, "time", col(2))
+				} else {
+					lhs, rhs = markCall(t, op.name, col(1), col(2)), zero
+				}
+				residual := markCall(t, "istrue", markCall(t, ">", lhs, rhs))
+				want := make([]bool, len(keys))
+				want[0], want[32] = true, tc.valid
+				join.NonEqCond = colexec.RewriteFilterExprList([]*plan.Expr{join.NonEqCond, residual})
+				// One INT key and one boolean marker per output row.
+				join.ctr.resultBatchByteLimit = tc.window * 5
+				require.NoError(t, join.Prepare(proc))
+				counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
+				join.ctr.expr = counter
+				for start := 0; start < len(keys); start += tc.window {
+					end := min(start+tc.window, len(keys))
+					res, err := vm.Exec(join, proc)
+					require.Equal(t, tc.window == 33, counter.evals == 0, "unexpected probe path")
+					if !tc.valid && tc.buildKey == 33 && end == len(keys) {
+						require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "got %v", err)
+						return
+					}
+					require.NoError(t, err)
+					require.NotNil(t, res.Batch)
+					require.Equal(t, end-start, res.Batch.RowCount())
+					require.False(t, res.Batch.Vecs[1].HasNull())
+					require.Equal(t, want[start:end], vector.MustFixedColNoTypeCheck[bool](res.Batch.Vecs[1]))
+				}
+			})
+		}
+	}
+}
+
+func TestMarkProbeIndexedResidualCast(t *testing.T) {
+	makeResidual := func(t *testing.T, explicit bool) *plan.Expr {
+		t.Helper()
+		castExpr := &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func:               &plan.ObjectRef{ObjName: "cast", Obj: function.EncodeOverloadID(function.CAST, 1)},
+				SyntaxExplicitCast: explicit,
+				Args: []*plan.Expr{
+					{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 1}}},
+					{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+				},
+			}},
+		}
+		zero := &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}},
+		}
+		return markCall(t, "istrue", markCall(t, ">", castExpr, zero))
+	}
+
+	buildIndexedFixture := func(
+		t *testing.T, residual *plan.Expr, probeVals []int32, probeNulls []uint64,
+		buildKeys []int32, buildStrs []string, buildNulls []uint64,
+	) (*LoopJoin, *process.Process, *mpool.AllocationAccount) {
+		t.Helper()
+		join, proc, account := markProbeWithBuild(t, probeVals, true, [][]int32{buildKeys})
+		probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+		for _, r := range probeNulls {
+			probe.Vecs[0].GetNulls().Add(r)
+		}
+		build := join.ctr.mp.GetBatches()[0]
+		for _, r := range buildNulls {
+			build.Vecs[0].GetNulls().Add(r)
+		}
+		build.Vecs = append(build.Vecs, testutil.MakeVarcharVector(buildStrs, nil, proc.Mp()))
+		join.RightTypes = append(join.RightTypes, types.T_varchar.ToType())
+		join.NonEqCond = colexec.RewriteFilterExprList([]*plan.Expr{join.NonEqCond, residual})
+		return join, proc, account
+	}
+
+	for _, tc := range []struct {
+		name     string
+		explicit bool
+	}{
+		{"explicit cast on unique keys", true},
+		{"non-diagnostic cast on repeated keys", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const n = 64
+			probeVals := make([]int32, n)
+			want := make([]bool, n)
+			for i := range probeVals {
+				probeVals[i] = int32(i + 2)
+				if !tc.explicit {
+					probeVals[i] = int32(i%4 + 2)
+				}
+				want[i] = probeVals[i] == 2
+			}
+			// Unmatched key 1 and NULL key have "bad" strings and must never be cast.
+			join, proc, account := buildIndexedFixture(t, makeResidual(t, tc.explicit), probeVals, []uint64{3, 7},
+				[]int32{1, 2, 3, 0}, []string{"bad", "5", "-1", "bad"}, []uint64{3})
+			require.NoError(t, join.Prepare(proc))
+			counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
+			join.ctr.expr = counter
+
+			res, err := vm.Exec(join, proc)
+			require.NoError(t, err)
+			require.NotNil(t, res.Batch)
+			require.Equal(t, n, res.Batch.RowCount())
+			require.Equal(t, want, vector.MustFixedColNoTypeCheck[bool](res.Batch.Vecs[1]))
+			require.False(t, res.Batch.Vecs[1].HasNull())
+			require.Zero(t, counter.evals, "indexed mark probe with build-only residual must avoid nested-loop fallback")
+
+			res, err = vm.Exec(join, proc)
+			require.NoError(t, err)
+			require.Nil(t, res.Batch)
+			join.Reset(proc, false, nil)
+			join.Free(proc, false, nil)
+			require.Zero(t, account.Snapshot().Used)
+		})
+	}
+
+	t.Run("matching warnings are independent of probe window size", func(t *testing.T) {
+		countWarnings := func(n int) uint64 {
+			t.Helper()
+			keys := make([]int32, n)
+			for i := range keys {
+				keys[i] = 2
+			}
+			join, proc, _ := buildIndexedFixture(t, makeResidual(t, true), keys, nil,
+				[]int32{1, 2}, []string{"9tail", "5tail"}, nil)
+			warnings := process.NewWarningDiagnosticBatch(4, true, process.NewWarningDiagnosticBudget(4096))
+			defer warnings.Discard()
+			proc.SetWarningDiagnosticBatch(warnings)
+			defer proc.SetWarningDiagnosticBatch(nil)
+			require.NoError(t, join.Prepare(proc))
+			res, err := vm.Exec(join, proc)
+			require.NoError(t, err)
+			require.NotNil(t, res.Batch)
+			require.Equal(t, n, res.Batch.RowCount())
+			require.False(t, res.Batch.Vecs[1].HasNull())
+			for _, found := range vector.MustFixedColNoTypeCheck[bool](res.Batch.Vecs[1]) {
+				require.True(t, found)
+			}
+			total, records, budget, charge, _ := warnings.Take()
+			budget.Release(charge)
+			for _, record := range records {
+				require.Contains(t, record.Message, "5tail")
+			}
+			return uint64(total)
+		}
+
+		// 33 rows cross the indexing threshold. Two short windows do not.
+		whole := countWarnings(33)
+		require.EqualValues(t, 33, whole)
+		require.Equal(t, whole, countWarnings(32)+countWarnings(1))
+	})
+
+	t.Run("raises invalid arg when matched build row has bad string", func(t *testing.T) {
+		probeVals := make([]int32, 40)
+		for i := range probeVals {
+			probeVals[i] = int32(i + 2)
+		}
+		join, proc, account := buildIndexedFixture(t, makeResidual(t, true), probeVals, nil,
+			[]int32{1, 2}, []string{"10", "bad"}, nil)
+		require.NoError(t, join.Prepare(proc))
+		_, err := vm.Exec(join, proc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "cast to int")
+		join.Reset(proc, false, nil)
+		join.Free(proc, false, nil)
+		require.Zero(t, account.Snapshot().Used)
+	})
 }

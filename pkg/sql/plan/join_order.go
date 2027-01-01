@@ -96,10 +96,10 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 		return nodeID
 	}
 
-	// Only TRUE matches in a SEMI join. Expose exact nullable keys for
+	// Only TRUE matches in a SEMI or ANTI join. Expose exact nullable keys for
 	// hashing after join simplification: an outer join's equality does
 	// not hold for its null-extended rows and cannot imply these keys.
-	if node.JoinType == plan.Node_SEMI {
+	if node.JoinType == plan.Node_SEMI || node.JoinType == plan.Node_ANTI {
 		var left, right map[int32]bool
 		for i, pred := range node.OnList {
 			fn := pred.GetF()
@@ -107,14 +107,13 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 				continue
 			}
 			eq := fn.Args[0]
-			if ok, _, _ := checkStrictJoinPred(eq); !ok {
-				continue
-			}
 			if left == nil {
 				left = builder.collectBindingTags(builder.qry.Nodes[node.Children[0]])
 				right = builder.collectBindingTags(builder.qry.Nodes[node.Children[1]])
 			}
-			if safeCorrelatedIntegerHashEquality(eq, left, right) {
+			if isEquiCond(eq, left, right) &&
+				exactHashJoinEquality(eq.GetF().Args[0], eq.GetF().Args[1]) &&
+				scalarPredicateSafe(eq, false) {
 				node.OnList[i] = eq
 			}
 		}
