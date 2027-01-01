@@ -375,6 +375,22 @@ func testUpstreamSQLHelper(txn client.TxnOperator, eng engine.Engine, id uint32,
 	return NewUpstreamSQLHelper(txn, eng, id, exec, tc)
 }
 
+func withCCPRGCTxn(t *testing.T, ctx context.Context, eng *testutil.TestDisttaeEngine, fn func(client.TxnOperator)) {
+	t.Helper()
+	txn, err := eng.NewTxnOperator(ctx, eng.Now())
+	require.NoError(t, err)
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackWorkspaceTestTxn(t, context.WithoutCancel(ctx), txn.Rollback)
+		}
+	}()
+
+	fn(txn)
+	require.NoError(t, txn.Commit(ctx))
+	committed = true
+}
+
 func TestCCPRGC(t *testing.T) {
 	catalog.SetupDefines("")
 
@@ -423,6 +439,9 @@ func TestCCPRGC(t *testing.T) {
 	err = exec_sql(disttaeEngine, systemCtx, frontend.MoCatalogMoCcprDbsDDL)
 	require.NoError(t, err)
 
+	err = exec_sql(disttaeEngine, systemCtx, frontend.MoCatalogMoSnapshotsDDL)
+	require.NoError(t, err)
+
 	// Create upstream SQL helper factory
 	upstreamSQLHelperFactory := func(
 		txnOp client.TxnOperator,
@@ -434,171 +453,33 @@ func TestCCPRGC(t *testing.T) {
 		return NewUpstreamSQLHelper(txnOp, engine, accountID, exec, txnClient)
 	}
 
-	// Define test cases
+	// Use the SQL clock for TIMESTAMP values regardless of the host time zone.
 	testCases := []struct {
-		name                 string
-		iterationLSN         uint64
-		dropAtHoursAgo       float64 // Hours ago for drop_at (negative means future)
-		state                int8    // subscription state
-		gcThresholdHours     float64
-		expectedRecordExists bool // Whether mo_ccpr_log record should exist after GC
+		name   string
+		state  int8
+		dropAt string
+		want   int64
 	}{
-		{
-			name:                 "DroppedTaskOlderThanThreshold",
-			iterationLSN:         10,
-			dropAtHoursAgo:       48, // 2 days ago
-			state:                publication.SubscriptionStateDropped,
-			gcThresholdHours:     24, // 1 day threshold
-			expectedRecordExists: false,
-		},
-		// Running task cases
-		{
-			name:                 "RunningTask",
-			iterationLSN:         10,
-			dropAtHoursAgo:       -1, // No drop_at
-			state:                publication.SubscriptionStateRunning,
-			gcThresholdHours:     24,
-			expectedRecordExists: true,
-		},
-		// Error/Pause task cases
-		{
-			name:                 "ErrorTask",
-			iterationLSN:         10,
-			dropAtHoursAgo:       -1, // No drop_at
-			state:                publication.SubscriptionStateError,
-			gcThresholdHours:     24,
-			expectedRecordExists: true,
-		},
-		{
-			name:                 "PauseTask",
-			iterationLSN:         10,
-			dropAtHoursAgo:       -1, // No drop_at
-			state:                publication.SubscriptionStatePause,
-			gcThresholdHours:     24,
-			expectedRecordExists: true,
-		},
-		// Dropped task cases
-		{
-			name:                 "DroppedTask",
-			iterationLSN:         10,
-			dropAtHoursAgo:       48, // 2 days ago
-			state:                publication.SubscriptionStateDropped,
-			gcThresholdHours:     24,
-			expectedRecordExists: false,
-		},
+		{"DroppedTaskOlderThanThreshold", publication.SubscriptionStateDropped, "date_sub(now(), interval 48 hour)", 0},
+		{"RecentlyDroppedTask", publication.SubscriptionStateDropped, "date_sub(now(), interval 1 hour)", 1},
+		{"DroppedTaskWithoutTimestamp", publication.SubscriptionStateDropped, "NULL", 1},
+		{"RunningTask", publication.SubscriptionStateRunning, "NULL", 1},
+		{"RunningTaskWithOldTimestamp", publication.SubscriptionStateRunning, "date_sub(now(), interval 48 hour)", 1},
+		{"ErrorTask", publication.SubscriptionStateError, "NULL", 1},
+		{"PauseTask", publication.SubscriptionStatePause, "NULL", 1},
 	}
 
-	// Run test cases
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Clean up mo_ccpr_log before each test case
-			cleanupSQL := `DELETE FROM mo_catalog.mo_ccpr_log`
-			err := exec_sql(disttaeEngine, systemCtx, cleanupSQL)
-			require.NoError(t, err)
-
-			subscriptionName := "test_subscription_gc"
-
-			// Calculate drop_at timestamp
-			var dropAtStr string
-			if tc.dropAtHoursAgo >= 0 {
-				dropAtTime := time.Now().Add(-time.Duration(tc.dropAtHoursAgo) * time.Hour)
-				dropAtStr = dropAtTime.Format("2006-01-02 15:04:05")
-			} else {
-				// For non-dropped tasks, drop_at should be NULL
-				dropAtStr = "NULL"
-			}
-
-			// Insert test data into mo_ccpr_log
-			taskID := uuid.New().String()
-			var insertCcprLogSQL string
-			if tc.dropAtHoursAgo >= 0 {
-				insertCcprLogSQL = fmt.Sprintf(
-					`INSERT INTO mo_catalog.mo_ccpr_log (
-						task_id, 
-						subscription_name,
-						subscription_account_name,
-						sync_level, 
-						account_id,
-						db_name, 
-						table_name, 
-						upstream_conn, 
-						sync_config, 
-						state, 
-						iteration_state, 
-						iteration_lsn, 
-						cn_uuid,
-						drop_at
-					) VALUES (
-						'%s', 
-						'%s',
-						'test_account',
-						'table', 
-						%d,
-						'test_db', 
-						'test_table', 
-						'%s:%d', 
-						'{}', 
-						%d, 
-						%d, 
-						%d, 
-						'%s',
-						'%s'
-					)`,
-					taskID,
-					subscriptionName,
-					accountID,
-					publication.InternalSQLExecutorType,
-					accountID,
-					tc.state,
-					publication.IterationStateCompleted,
-					tc.iterationLSN,
-					cnUUID,
-					dropAtStr,
-				)
-			} else {
-				insertCcprLogSQL = fmt.Sprintf(
-					`INSERT INTO mo_catalog.mo_ccpr_log (
-						task_id, 
-						subscription_name,
-						subscription_account_name,
-						sync_level, 
-						account_id,
-						db_name, 
-						table_name, 
-						upstream_conn, 
-						sync_config, 
-						state, 
-						iteration_state, 
-						iteration_lsn, 
-						cn_uuid
-					) VALUES (
-						'%s', 
-						'%s',
-						'test_account',
-						'table', 
-						%d,
-						'test_db', 
-						'test_table', 
-						'%s:%d', 
-						'{}', 
-						%d, 
-						%d, 
-						%d, 
-						'%s'
-					)`,
-					taskID,
-					subscriptionName,
-					accountID,
-					publication.InternalSQLExecutorType,
-					accountID,
-					tc.state,
-					publication.IterationStateCompleted,
-					tc.iterationLSN,
-					cnUUID,
-				)
-			}
-
-			err = exec_sql(disttaeEngine, systemCtx, insertCcprLogSQL)
+			require.NoError(t, exec_sql(disttaeEngine, systemCtx, "DELETE FROM mo_catalog.mo_ccpr_log"))
+			taskID := uuid.NewString()
+			insertCcprLogSQL := fmt.Sprintf(`INSERT INTO mo_catalog.mo_ccpr_log
+				(task_id, subscription_name, subscription_account_name, sync_level, account_id,
+				 db_name, table_name, upstream_conn, sync_config, state, iteration_state, iteration_lsn, cn_uuid, drop_at)
+				VALUES ('%s', 'test_subscription_gc', 'test_account', 'table', %d,
+				 'test_db', 'test_table', '%s:%d', '{}', %d, %d, 10, '', %s)`,
+				taskID, accountID, publication.InternalSQLExecutorType, accountID, tc.state, publication.IterationStateCompleted, tc.dropAt)
+			err := exec_sql(disttaeEngine, systemCtx, insertCcprLogSQL)
 			require.NoError(t, err)
 
 			// Get exec for later use
@@ -607,7 +488,7 @@ func TestCCPRGC(t *testing.T) {
 			exec := v.(executor.SQLExecutor)
 
 			// Call GC
-			gcThreshold := time.Duration(tc.gcThresholdHours) * time.Hour
+			const gcThreshold = 24 * time.Hour
 			err = publication.GC(
 				ctxWithTimeout,
 				disttaeEngine.Engine,
@@ -624,30 +505,19 @@ func TestCCPRGC(t *testing.T) {
 				taskID,
 			)
 
-			txn, err := disttaeEngine.NewTxnOperator(ctxWithTimeout, disttaeEngine.Now())
-			require.NoError(t, err)
+			withCCPRGCTxn(t, ctxWithTimeout, disttaeEngine, func(txn client.TxnOperator) {
+				res, err := exec.Exec(ctxWithTimeout, checkRecordSQL, executor.Options{}.WithTxn(txn))
+				require.NoError(t, err)
+				defer res.Close()
 
-			res, err := exec.Exec(ctxWithTimeout, checkRecordSQL, executor.Options{}.WithTxn(txn))
-			require.NoError(t, err)
-			defer res.Close()
-
-			var recordCount int64
-			res.ReadRows(func(rows int, cols []*vector.Vector) bool {
-				require.Equal(t, 1, rows)
-				recordCount = vector.GetFixedAtWithTypeCheck[int64](cols[0], 0)
-				return true
+				recordCount := int64(-1)
+				res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+					require.Equal(t, 1, rows)
+					recordCount = vector.GetFixedAtWithTypeCheck[int64](cols[0], 0)
+					return true
+				})
+				require.Equal(t, tc.want, recordCount, "remaining mo_ccpr_log rows after GC")
 			})
-
-			if tc.expectedRecordExists {
-				require.Equal(t, int64(1), recordCount,
-					"mo_ccpr_log record should exist after GC")
-			} else {
-				require.Equal(t, int64(0), recordCount,
-					"mo_ccpr_log record should be deleted after GC")
-			}
-
-			err = txn.Commit(ctxWithTimeout)
-			require.NoError(t, err)
 		})
 	}
 }
@@ -796,32 +666,21 @@ func TestCCPRExecutorWithGC(t *testing.T) {
 	schema.Name = srcTableName
 
 	// Create database and table in source account
-	txn, err := disttaeEngine.NewTxnOperator(srcCtxWithTimeout, disttaeEngine.Now())
-	require.NoError(t, err)
-
-	err = disttaeEngine.Engine.Create(srcCtxWithTimeout, srcDBName, txn)
-	require.NoError(t, err)
-
-	db, err := disttaeEngine.Engine.Database(srcCtxWithTimeout, srcDBName, txn)
-	require.NoError(t, err)
-
-	defs, err := testutil.EngineTableDefBySchema(schema)
-	require.NoError(t, err)
-
-	err = db.Create(srcCtxWithTimeout, srcTableName, defs)
-	require.NoError(t, err)
-
-	rel, err := db.Relation(srcCtxWithTimeout, srcTableName, nil)
-	require.NoError(t, err)
-
-	// Insert data into source table
 	bat := catalog2.MockBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat))
-	require.NoError(t, err)
+	withCCPRGCTxn(t, srcCtxWithTimeout, disttaeEngine, func(txn client.TxnOperator) {
+		require.NoError(t, disttaeEngine.Engine.Create(srcCtxWithTimeout, srcDBName, txn))
+		db, err := disttaeEngine.Engine.Database(srcCtxWithTimeout, srcDBName, txn)
+		require.NoError(t, err)
 
-	err = txn.Commit(srcCtxWithTimeout)
-	require.NoError(t, err)
+		defs, err := testutil.EngineTableDefBySchema(schema)
+		require.NoError(t, err)
+		require.NoError(t, db.Create(srcCtxWithTimeout, srcTableName, defs))
+
+		rel, err := db.Relation(srcCtxWithTimeout, srcTableName, nil)
+		require.NoError(t, err)
+		require.NoError(t, rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat)))
+	})
 
 	// Force checkpoint after inserting data
 	err = taeHandler.GetDB().ForceCheckpoint(srcCtxWithTimeout, types.TimestampToTS(disttaeEngine.Now()))
@@ -921,34 +780,29 @@ func TestCCPRExecutorWithGC(t *testing.T) {
 	startTime := time.Now()
 	var completed bool
 
+	querySQL := fmt.Sprintf(
+		`SELECT iteration_state, iteration_lsn FROM mo_catalog.mo_ccpr_log WHERE task_id = '%s'`,
+		taskID,
+	)
+	querySystemCtx := context.WithValue(destCtxWithTimeout, defines.TenantIDKey{}, catalog.System_Account)
 	for time.Since(startTime) < maxWaitTime {
-		querySQL := fmt.Sprintf(
-			`SELECT iteration_state, iteration_lsn FROM mo_catalog.mo_ccpr_log WHERE task_id = '%s'`,
-			taskID,
-		)
+		withCCPRGCTxn(t, querySystemCtx, disttaeEngine, func(txn client.TxnOperator) {
+			res, err := sqlExec.Exec(querySystemCtx, querySQL, executor.Options{}.WithTxn(txn))
+			require.NoError(t, err)
+			defer res.Close()
 
-		querySystemCtx := context.WithValue(destCtxWithTimeout, defines.TenantIDKey{}, catalog.System_Account)
-		txn, err := disttaeEngine.NewTxnOperator(querySystemCtx, disttaeEngine.Now())
-		require.NoError(t, err)
+			res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+				if rows > 0 {
+					state := vector.GetFixedAtWithTypeCheck[int8](cols[0], 0)
+					lsn := vector.GetFixedAtWithTypeCheck[int64](cols[1], 0)
 
-		res, err := sqlExec.Exec(querySystemCtx, querySQL, executor.Options{}.WithTxn(txn))
-		require.NoError(t, err)
-
-		res.ReadRows(func(rows int, cols []*vector.Vector) bool {
-			if rows > 0 {
-				state := vector.GetFixedAtWithTypeCheck[int8](cols[0], 0)
-				lsn := vector.GetFixedAtWithTypeCheck[int64](cols[1], 0)
-
-				if state == publication.IterationStateCompleted && lsn == int64(iterationLSN+1) {
-					completed = true
+					if state == publication.IterationStateCompleted && lsn == int64(iterationLSN+1) {
+						completed = true
+					}
 				}
-			}
-			return true
+				return true
+			})
 		})
-		res.Close()
-
-		err = txn.Commit(querySystemCtx)
-		require.NoError(t, err)
 
 		if completed {
 			break
