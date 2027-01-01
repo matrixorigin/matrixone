@@ -101,6 +101,27 @@ func TestStatsRefreshTargets(t *testing.T) {
 	require.Equal(t, []int{0, 0, 1, 2, 3}, expanded)
 }
 
+func TestGetChangedTableListHandlerError(t *testing.T) {
+	client.RunTxnTests(func(cli client.TxnClient, _ rpc.TxnSender) {
+		eng := &Engine{cli: cli}
+		want := errors.New("failed to read checkpoint")
+		to, oldest := types.MaxTs(), types.MaxTs()
+		var pairs []tablePair
+		releases := 0
+		err := getChangedTableList(t.Context(), "", eng, nil, nil, nil,
+			[]timestamp.Timestamp{{PhysicalTime: 1}, {PhysicalTime: 2}},
+			&pairs, &to, &oldest, cmd_util.CollectChanged,
+			func(_ context.Context, _ txn.TxnMeta, _ *cmd_util.GetChangedTableListReq, resp *cmd_util.GetChangedTableListResp) (func(), error) {
+				resp.Oldest = &timestamp.Timestamp{PhysicalTime: 1}
+				return func() { releases++ }, want
+			})
+		require.ErrorIs(t, err, want)
+		require.Equal(t, 1, releases)
+		require.Equal(t, types.MaxTs(), to)
+		require.Equal(t, types.MaxTs(), oldest)
+	})
+}
+
 func TestGetChangedTableListMixedTimestamps(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -124,6 +145,7 @@ func TestGetChangedTableListMixedTimestamps(t *testing.T) {
 		eng.cli = cli
 		var to, oldest types.TS
 		var got []int64
+		releases := 0
 		err := GetChangedTableList(t.Context(), "", eng,
 			[]uint64{1, 2, 1, 1, 2, 2}, []uint64{10, 20, 10, 10, 20, 20}, []uint64{101, 202, 999, 101, 202, 202},
 			[]timestamp.Timestamp{{PhysicalTime: 1}, {}, {}, {}, {}, {PhysicalTime: 3}}, &to, &oldest, cmd_util.CheckChanged,
@@ -137,9 +159,13 @@ func TestGetChangedTableListMixedTimestamps(t *testing.T) {
 				require.Equal(t, []uint64{10, 20}, req.DatabaseIds)
 				require.Equal(t, []*timestamp.Timestamp{{PhysicalTime: 1}, {PhysicalTime: 3}}, req.TS)
 				resp.AccIds, resp.DatabaseIds, resp.TableIds = req.AccIds, req.DatabaseIds, req.TableIds
-				return nil, nil
+				return func() {
+					releases++
+					resp.Reset()
+				}, nil
 			})
 		require.NoError(t, err)
+		require.Equal(t, 1, releases)
 		require.Equal(t, []int64{202, 101, 202, 101, 202}, got)
 	})
 }

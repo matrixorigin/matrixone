@@ -3291,17 +3291,6 @@ func getChangedTableList(
 ) (err error) {
 
 	req, local := changedTableRequest(typ, accs, dbs, tbls, ts)
-	whichTN := func(string) ([]uint64, error) { return nil, nil }
-	payload := func(uint64, string, *process.Process) ([]byte, error) { return req.Marshal() }
-
-	responseUnmarshaler := func(payload []byte) (any, error) {
-		list := &cmd_util.GetChangedTableListResp{}
-		if err = list.Unmarshal(payload); err != nil {
-			return nil, err
-		}
-		return list, nil
-	}
-
 	var (
 		newCtx = ctx
 		cancel context.CancelFunc
@@ -3326,21 +3315,35 @@ func getChangedTableList(
 		}
 	}()
 
-	proc := process.NewTopProcess(
-		newCtx,
-		de.mp, de.cli, txnOperator,
-		de.fs, de.ls,
-		de.qc, de.hakeeper,
-		de.us, nil, nil,
-	)
-
 	var resp *cmd_util.GetChangedTableListResp
-
 	if handleFn != nil {
 		resp = &cmd_util.GetChangedTableListResp{}
-		payload(0, "", proc)
-		handleFn(ctx, txn.TxnMeta{}, req, resp)
+		release, err := handleFn(newCtx, txn.TxnMeta{}, req, resp)
+		if release != nil {
+			defer release()
+		}
+		if err != nil {
+			return err
+		}
 	} else {
+		proc := process.NewTopProcess(
+			newCtx,
+			de.mp, de.cli, txnOperator,
+			de.fs, de.ls,
+			de.qc, de.hakeeper,
+			de.us, nil, nil,
+		)
+
+		whichTN := func(string) ([]uint64, error) { return nil, nil }
+		payload := func(uint64, string, *process.Process) ([]byte, error) { return req.Marshal() }
+
+		responseUnmarshaler := func(payload []byte) (any, error) {
+			list := &cmd_util.GetChangedTableListResp{}
+			if err := list.Unmarshal(payload); err != nil {
+				return nil, err
+			}
+			return list, nil
+		}
 
 		handler := ctl.GetTNHandlerFunc(api.OpCode_OpGetChangedTableList, whichTN, payload, responseUnmarshaler)
 		ret, err := handler(proc, "DN", "", ctl.MoCtlTNCmdSender)
