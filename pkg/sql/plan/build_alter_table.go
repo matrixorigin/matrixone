@@ -2187,7 +2187,7 @@ func resolveAlterTableAlgorithm(
 			}
 		}
 	}
-	for _, index := range sourceIndexDrops(tableDef, validAlterSpecs) {
+	for _, index := range indexDropOrigins(tableDef, validAlterSpecs) {
 		if functionalIndexColumn(tableDef, index) != nil {
 			functionalCopy = true
 			break

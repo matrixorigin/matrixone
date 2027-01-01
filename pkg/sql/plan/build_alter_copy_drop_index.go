@@ -44,33 +44,34 @@ func copyIndexDependsOnColumn(ctx context.Context, table *TableDef, index *Index
 	return false
 }
 
-// Bind each DROP to the source index still alive at that clause. A later
-// ADD using the same name cannot inherit the removed index's dependencies.
-func sourceIndexDrops(source *TableDef, options tree.AlterTableOptions) map[int]*IndexDef {
+// COPY admission uses the origin of each index name. DROP vacates the name
+// for an inline replacement in the same paired operation. RENAME moves the
+// origin, so a different source key taking that name keeps its own eligibility.
+// Actual removal always resolves the live definition at the clause.
+func indexDropOrigins(source *TableDef, options tree.AlterTableOptions) map[int]*IndexDef {
 	if !slices.ContainsFunc(options, func(spec tree.AlterTableOption) bool {
 		d, ok := spec.(*tree.AlterOptionDrop)
 		return ok && (d.Typ == tree.AlterTableDropIndex || d.Typ == tree.AlterTableDropKey)
 	}) {
 		return nil
 	}
-	live := make(map[string]*IndexDef, len(source.Indexes))
+	origins := make(map[string]*IndexDef, len(source.Indexes))
 	for _, idx := range source.Indexes {
-		live[indexNameKey(idx.IndexName)] = idx
+		origins[indexNameKey(idx.IndexName)] = idx
 	}
 	drops := make(map[int]*IndexDef)
 	for i, spec := range options {
 		switch op := spec.(type) {
 		case *tree.AlterOptionRenameIndex:
 			old := indexNameKey(op.OldName)
-			idx := live[old]
-			delete(live, old)
-			live[indexNameKey(op.NewName)] = idx
+			idx := origins[old]
+			delete(origins, old)
+			origins[indexNameKey(op.NewName)] = idx
 		case *tree.AlterOptionDrop:
 			if op.Typ == tree.AlterTableDropIndex || op.Typ == tree.AlterTableDropKey {
 				name := indexNameKey(string(op.Name))
-				if idx := live[name]; idx != nil {
+				if idx := origins[name]; idx != nil {
 					drops[i] = idx
-					delete(live, name)
 				}
 			}
 		}
@@ -78,13 +79,12 @@ func sourceIndexDrops(source *TableDef, options tree.AlterTableOptions) map[int]
 	return drops
 }
 
-// Ordinary COPY drops are supported when a column of the same source
-// index is removed. A reused name alone cannot establish that pairing.
+// Ordinary COPY drops require a paired column removal from the source key.
 func copyIndexDropsPairedWithColumns(ctx context.Context, source *TableDef, options tree.AlterTableOptions, bindings alterColumnBindings) map[int]bool {
 	if len(bindings.clauses) == 0 {
 		return nil
 	}
-	requested := sourceIndexDrops(source, options)
+	requested := indexDropOrigins(source, options)
 	if len(requested) == 0 {
 		return nil
 	}
