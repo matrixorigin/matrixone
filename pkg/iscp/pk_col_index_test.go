@@ -462,10 +462,10 @@ func TestISCPExecuteIteration_EvolvedCompositePKTail(t *testing.T) {
 	eng.EXPECT().New(gomock.Any(), txn).Return(nil).AnyTimes()
 	txn.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
 	txn.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
-	eng.EXPECT().Database(gomock.Any(), dbName, txn).Return(db, nil)
-	db.EXPECT().Relation(gomock.Any(), tableDef.Name, nil).Return(rel, nil)
+	eng.EXPECT().Database(gomock.Any(), dbName, txn).Return(db, nil).Times(2)
+	db.EXPECT().Relation(gomock.Any(), tableDef.Name, nil).Return(rel, nil).Times(2)
 	rel.EXPECT().CopyTableDef(gomock.Any()).Return(tableDef).Times(2)
-	rel.EXPECT().GetTableID(gomock.Any()).Return(tableDef.TblId)
+	rel.EXPECT().GetTableID(gomock.Any()).Return(tableDef.TblId).Times(3)
 	rel.EXPECT().CollectChanges(gomock.Any(), from, to, false, mp).Return(changes, nil)
 	eng.EXPECT().Database(gomock.Any(), TargetDbName, txn).Return(targetDB, nil)
 	targetDB.EXPECT().RelationExists(gomock.Any(), targetTable, nil).Return(true, nil)
@@ -584,9 +584,10 @@ func TestISCPRunConsumers_InvalidBatchIndicesFailClosedWithoutLeak(t *testing.T)
 		context.Background(),
 		nil,
 		iterCtx,
-		changes,
+		[]iterationSourceChanges{{tableID: iterCtx.tableID, changes: changes}},
 		[]Consumer{consumer},
 		statuses,
+		nil,
 		ISCPDataType_Tail,
 		packer,
 		mp,
@@ -594,6 +595,8 @@ func TestISCPRunConsumers_InvalidBatchIndicesFailClosedWithoutLeak(t *testing.T)
 		99, // invalid PK index
 		1,
 		0,
+		false,
+		nil,
 	)
 	packer.Close()
 	require.Error(t, consumer.err)

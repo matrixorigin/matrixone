@@ -531,6 +531,9 @@ func (s *triggerJobCheckpointScheduler) GetAllCheckpoints() []*CheckpointEntry {
 func (s *triggerJobCheckpointScheduler) CheckpointsUpTo(types.TS) []logtail.CheckpointLocation {
 	return nil
 }
+func (s *triggerJobCheckpointScheduler) CheckpointsForReplay(types.TS, types.TS) []*CheckpointEntry {
+	return nil
+}
 func (s *triggerJobCheckpointScheduler) GetAllCheckpointsForBackup(*CheckpointEntry) []*CheckpointEntry {
 	return nil
 }

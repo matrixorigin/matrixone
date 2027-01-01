@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -7693,6 +7694,13 @@ func bindFuncExprAndConstFoldWithNumericInOperand(
 	}
 
 	switch retExpr.GetF().GetFunc().GetObjName() {
+	case "regexp_instr":
+		if args := retExpr.GetF().Args; len(args) >= 5 {
+			if err := validateRegexpInstrReturnOption(ctx, proc, args[4]); err != nil {
+				return nil, err
+			}
+		}
+
 	case "ntile":
 		// The bucket count is execution configuration. Keep prepared parameters
 		// intact, but reject expressions whose value can vary with the input row.
@@ -7846,6 +7854,35 @@ between_fallback:
 		return nil, err
 	}
 	return foldBoundConstant(ctx, expanded, proc)
+}
+
+// MySQL checks a constant return option even when no rows reach the matcher.
+// Probe the bound integer conversion without folding away runtime diagnostics.
+func validateRegexpInstrReturnOption(ctx context.Context, proc *process.Process, option *Expr) error {
+	if lit := option.GetLit(); lit != nil {
+		if !lit.Isnull && !function.ValidRegexpInstrReturnOption(lit.GetI64Val()) {
+			return moerr.NewRegexpReturnOptionError(ctx)
+		}
+		return nil
+	}
+	if proc == nil || !function.IsConstantArgument(option) {
+		return nil
+	}
+
+	proc = processForBoundExpr(ctx, option, proc)
+	vec, free, _, err := rule.EvaluateConstantExpression(proc, option, batch.EmptyForConstFoldBatch)
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrOutOfRange) && integerArgumentConversionOverflow(proc, option) {
+			return moerr.NewRegexpReturnOptionError(ctx)
+		}
+		return err
+	}
+	defer free()
+	if vec != nil && vec.Length() == 1 && !vec.IsNull(0) &&
+		!function.ValidRegexpInstrReturnOption(vector.GetFixedAtWithTypeCheck[int64](vec, 0)) {
+		return moerr.NewRegexpReturnOptionError(ctx)
+	}
+	return nil
 }
 
 // validateNthValueArgs enforces MySQL's bind-time contract for NTH_VALUE:

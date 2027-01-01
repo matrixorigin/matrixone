@@ -49,6 +49,16 @@ type persistThenErrorBackupFileService struct {
 	failOn    int
 }
 
+func TestVisitGCBackupFilesRejectsUnsupportedCheckpointVersion(t *testing.T) {
+	visited := 0
+	err := VisitGCBackupFiles(
+		context.Background(), nil, objectio.Location{}, CheckpointVersion12,
+		GCCheckpointOnly, func(objectio.Location) { visited++ },
+	)
+	require.ErrorContains(t, err, "unsupported GC backup checkpoint version")
+	require.Zero(t, visited)
+}
+
 func (fs *persistThenErrorBackupFileService) Write(
 	ctx context.Context,
 	vector fileservice.IOVector,
@@ -1061,7 +1071,12 @@ func TestSnapshotTombstonesReleaseOwnedBatches(t *testing.T) {
 			before := engine.DebugAllocator.CurrNB()
 			ds := NewSnapshotDataSource(ctx, fs, ts, tc.files)
 			defer ds.Close()
-			for range 2 {
+			for i, want := range [][]int64{{0}, {0}, {0, 2}} {
+				if i == 2 {
+					ds.SetTS(types.BuildTS(20, 0))
+					require.Equal(t, before, engine.DebugAllocator.CurrNB())
+					require.Empty(t, ds.ds)
+				}
 				rows, err := ds.GetTombstones(ctx, &types.Blockid{})
 				if tc.fail {
 					require.Error(t, err)
@@ -1070,11 +1085,10 @@ func TestSnapshotTombstonesReleaseOwnedBatches(t *testing.T) {
 				require.NoError(t, err)
 				got := rows.ToI64Array(nil)
 				rows.Release()
-				require.Equal(t, []int64{0}, got)
+				require.Equal(t, want, got)
 			}
 			ds.Close()
 			require.Equal(t, before, engine.DebugAllocator.CurrNB())
-			require.Empty(t, ds.ds)
 		})
 	}
 

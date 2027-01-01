@@ -132,7 +132,7 @@ func TestLocalDisttaeDataSourceUsesTombstoneObjectIndex(t *testing.T) {
 	err := ls.applyPStateTombstoneObjects(&block, rows, nil)
 	require.NoError(t, err)
 	require.Equal(t, offsets, maskRows(rows))
-	require.True(t, ls.pStateTombstoneObjects.initialized)
+	require.NotNil(t, ls.pStateTombstoneObjects.index)
 	require.Len(t, ls.pStateTombstoneObjects.index.objects, 1)
 	require.Empty(t, ls.pStateTombstoneObjects.candidates)
 

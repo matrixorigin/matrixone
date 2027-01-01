@@ -31,6 +31,41 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGetVisibleDataObjectHistoricalLookup(t *testing.T) {
+	state := NewPartitionState("", false, 0, false)
+	state.start = types.BuildTS(5, 0)
+	var stats objectio.ObjectStats
+	require.NoError(t, objectio.SetObjectStatsObjectName(&stats, objectio.ObjectName("historical")))
+	entry := objectio.ObjectEntry{
+		ObjectStats: stats,
+		CreateTime:  types.BuildTS(10, 0),
+		DeleteTime:  types.BuildTS(20, 0),
+	}
+	state.dataObjectsNameIndex.Set(entry)
+	name := *entry.ObjectShortName()
+	for _, tc := range []struct {
+		at      int64
+		visible bool
+	}{
+		{9, false},
+		{10, true},
+		{19, true},
+		{20, false},
+	} {
+		got, visible, err := state.GetVisibleDataObject(name, types.BuildTS(tc.at, 0))
+		require.NoError(t, err)
+		require.Equal(t, tc.visible, visible)
+		if visible {
+			require.Equal(t, entry, got)
+		}
+	}
+	_, visible, err := state.GetVisibleDataObject(objectio.ObjectNameShort{}, types.BuildTS(15, 0))
+	require.NoError(t, err)
+	require.False(t, visible)
+	_, _, err = state.GetVisibleDataObject(name, types.BuildTS(4, 0))
+	require.Error(t, err, "a lookup before retained history must fail")
+}
+
 func TestVisitChangedDataObjectsProjection(t *testing.T) {
 	state := NewPartitionState("", false, 0, false)
 	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
