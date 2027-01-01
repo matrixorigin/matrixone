@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/debug"
 	"testing"
 	"time"
 
@@ -40,6 +41,10 @@ import (
 func TestClusterWithMutualTLS(t *testing.T) {
 	require.NoError(t, embed.CloseBaseClusterTests())
 	require.NoError(t, embed.CloseSingleCNBaseClusterTests())
+	// This test runs last in a long process. The clusters before it leave memory
+	// that the Go runtime still holds, and a CN does not start on a small runner
+	// if less than 1 GiB is free.
+	debug.FreeOSMemory()
 	ca := testcert.NewCA(t)
 	security := func(name string) morpc.SecurityConfig {
 		cert, key := ca.Issue(t, name)
