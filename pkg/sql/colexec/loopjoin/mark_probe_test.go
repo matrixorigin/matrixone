@@ -16,8 +16,10 @@ package loopjoin
 
 import (
 	"context"
+	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -37,7 +39,7 @@ func markTerm(t *testing.T, pos int32, qualified bool) *plan.Expr {
 	return markComparisonTerm(t, "=", pos, qualified)
 }
 
-func markBoolCall(t *testing.T, name string, args ...*plan.Expr) *plan.Expr {
+func markCall(t *testing.T, name string, args ...*plan.Expr) *plan.Expr {
 	t.Helper()
 	inputs := make([]types.Type, len(args))
 	for i, a := range args {
@@ -46,7 +48,7 @@ func markBoolCall(t *testing.T, name string, args ...*plan.Expr) *plan.Expr {
 	fn, err := function.GetFunctionByName(context.Background(), name, inputs)
 	require.NoError(t, err)
 	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool), NotNullable: name == "istrue"},
+		Typ: plan.Type{Id: int32(fn.GetReturnType().Oid), NotNullable: name == "istrue"},
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()},
 			Args: args,
@@ -59,16 +61,21 @@ func markComparisonTerm(t *testing.T, op string, pos int32, qualified bool) *pla
 	col := func(side int32) *plan.Expr {
 		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: side, ColPos: pos}}}
 	}
-	term := markBoolCall(t, op, col(pos%2), col(1-pos%2))
+	term := markCall(t, op, col(pos%2), col(1-pos%2))
 	if qualified {
-		return markBoolCall(t, "istrue", term)
+		return markCall(t, "istrue", term)
 	}
 	return term
 }
 
 func markProbeFixture(t *testing.T, values []int32, qualified bool) (*LoopJoin, *process.Process, *mpool.AllocationAccount) {
 	t.Helper()
-	join, proc, account := newLoopJoinCancellationFixture(t, plan.Node_MARK, [][]int32{{7, 7, 0}, {-1, 9}})
+	return markProbeWithBuild(t, values, qualified, [][]int32{{7, 7, 0}, {-1, 9}})
+}
+
+func markProbeWithBuild(t *testing.T, values []int32, qualified bool, build [][]int32) (*LoopJoin, *process.Process, *mpool.AllocationAccount) {
+	t.Helper()
+	join, proc, account := newLoopJoinCancellationFixture(t, plan.Node_MARK, build)
 	join.NonEqCond = markTerm(t, 0, qualified)
 	probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
 	probe.Vecs[0].Free(proc.Mp())
@@ -441,6 +448,75 @@ func TestRangeMarkConstantBuild(t *testing.T) {
 	}
 }
 
+func TestMarkProbeCheckedArithmetic(t *testing.T) {
+	keys := make([]int32, 33)
+	for i := range keys {
+		keys[i] = int32(i + 1)
+	}
+	want := make([]bool, len(keys))
+	want[0] = true
+	col := func(pos int32) *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: pos}},
+		}
+	}
+	zero := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}},
+	}
+	for _, op := range []struct {
+		name        string
+		left, right int64
+	}{
+		{"+", math.MaxInt64, 1},
+		{"-", math.MinInt64, 1},
+		{"*", math.MaxInt64, 2},
+	} {
+		for _, tc := range []struct {
+			name     string
+			window   int
+			buildKey int32
+		}{
+			{"indexed/excluded", 33, 99},
+			{"split/excluded", 32, 99},
+			{"indexed/matched", 33, 33},
+			{"split/matched", 32, 33},
+		} {
+			t.Run(op.name+"/"+tc.name, func(t *testing.T) {
+				join, proc, _ := markProbeWithBuild(t, keys, true, [][]int32{{1, tc.buildKey}})
+				build := join.ctr.mp.GetBatches()[0]
+				build.Vecs = append(build.Vecs,
+					testutil.MakeInt64Vector([]int64{3, op.left}, nil, proc.Mp()),
+					testutil.MakeInt64Vector([]int64{2, op.right}, nil, proc.Mp()))
+				join.RightTypes = append(join.RightTypes, types.T_int64.ToType(), types.T_int64.ToType())
+				value := markCall(t, op.name, col(1), col(2))
+				residual := markCall(t, "istrue", markCall(t, ">", value, zero))
+				join.NonEqCond = colexec.RewriteFilterExprList([]*plan.Expr{join.NonEqCond, residual})
+				// One INT key and one boolean marker per output row.
+				join.ctr.resultBatchByteLimit = tc.window * 5
+				require.NoError(t, join.Prepare(proc))
+				counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
+				join.ctr.expr = counter
+				for start := 0; start < len(keys); start += tc.window {
+					end := min(start+tc.window, len(keys))
+					res, err := vm.Exec(join, proc)
+					require.Equal(t, tc.window == 33, counter.evals == 0, "unexpected probe path")
+					if tc.buildKey == 33 && end == len(keys) {
+						require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "got %v", err)
+						return
+					}
+					require.NoError(t, err)
+					require.NotNil(t, res.Batch)
+					require.Equal(t, end-start, res.Batch.RowCount())
+					require.False(t, res.Batch.Vecs[1].HasNull())
+					require.Equal(t, want[start:end], vector.MustFixedColNoTypeCheck[bool](res.Batch.Vecs[1]))
+				}
+			})
+		}
+	}
+}
+
 func TestMarkProbeIndexedResidualCast(t *testing.T) {
 	makeResidual := func(t *testing.T, explicit bool) *plan.Expr {
 		t.Helper()
@@ -459,7 +535,7 @@ func TestMarkProbeIndexedResidualCast(t *testing.T) {
 			Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
 			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 0}}},
 		}
-		return markBoolCall(t, "istrue", markBoolCall(t, ">", castExpr, zero))
+		return markCall(t, "istrue", markCall(t, ">", castExpr, zero))
 	}
 
 	buildIndexedFixture := func(
@@ -467,23 +543,17 @@ func TestMarkProbeIndexedResidualCast(t *testing.T) {
 		buildKeys []int32, buildStrs []string, buildNulls []uint64,
 	) (*LoopJoin, *process.Process, *mpool.AllocationAccount) {
 		t.Helper()
-		join, proc, account := markProbeFixture(t, probeVals, true)
+		join, proc, account := markProbeWithBuild(t, probeVals, true, [][]int32{buildKeys})
 		probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
 		for _, r := range probeNulls {
 			probe.Vecs[0].GetNulls().Add(r)
 		}
-		// Replace build batches with (int32 key, varchar value).
-		for _, b := range join.ctr.mp.GetBatches() {
-			b.Clean(proc.Mp())
+		build := join.ctr.mp.GetBatches()[0]
+		for _, r := range buildNulls {
+			build.Vecs[0].GetNulls().Add(r)
 		}
-		join.ctr.mp.Free()
-		b := batch.NewWithSize(2)
-		b.Vecs[0] = testutil.MakeInt32Vector(buildKeys, buildNulls, proc.Mp())
-		b.Vecs[1] = testutil.MakeVarcharVector(buildStrs, nil, proc.Mp())
-		b.SetRowCount(len(buildKeys))
-		join.ctr.mp = message.NewJoinMap(message.GroupSels{}, nil, nil, nil, []*batch.Batch{b}, proc.Mp())
-		join.ctr.mp.IncRef(1)
-		join.RightTypes = []types.Type{types.T_int32.ToType(), types.T_varchar.ToType()}
+		build.Vecs = append(build.Vecs, testutil.MakeVarcharVector(buildStrs, nil, proc.Mp()))
+		join.RightTypes = append(join.RightTypes, types.T_varchar.ToType())
 		join.NonEqCond = colexec.RewriteFilterExprList([]*plan.Expr{join.NonEqCond, residual})
 		return join, proc, account
 	}

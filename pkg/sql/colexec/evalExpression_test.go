@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -2502,8 +2503,13 @@ func TestIntegerAssignment15345SelectedRows(t *testing.T) {
 }
 
 func TestLogicalShortCircuitFallibleOperands(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	t.Cleanup(func() {
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+	})
 
 	bindCall := func(t *testing.T, name string, args ...*plan.Expr) *plan.Expr {
 		t.Helper()

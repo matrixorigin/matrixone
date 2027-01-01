@@ -47,16 +47,14 @@ type functionInformationForEval struct {
 	fid        int32
 	overloadID int64
 
-	// whether the function is volatile, time-dependent, or emits per-row diagnostics.
-	// they were used to determine whether the function can be folded and whether
-	// logical AND/OR must run per-row masked short-circuit evaluation.
-	volatile, timeDependent     bool
-	rowScopedDiagnostics        bool
-	subtreeRowScopedDiagnostics bool
-	subtreeShortCircuit         bool
-	shortCircuitLogical         bool
-	diagnosticIntegerCast       bool
-	buildCast                   buildCastState
+	// Folding depends on the function itself. Logical masks depend on
+	// the effects of the whole operand, including nested stateful calls.
+	volatile, timeDependent bool
+	rowScopedDiagnostics    bool
+	effects                 logicalEffects
+	shortCircuitLogical     bool
+	diagnosticIntegerCast   bool
+	buildCast               buildCastState
 
 	// the function's evalFn and freeFn.
 	evalFn func(
@@ -219,7 +217,7 @@ func (expr *FunctionExpressionExecutor) tryFoldFlowControl(
 		return true, nil
 
 	case function.AND, function.OR:
-		if len(expr.parameterExecutor) == 0 {
+		if len(expr.parameterExecutor) == 0 || expr.effects&executionSideEffect != 0 {
 			return false, nil
 		}
 		shortCircuitValue := expr.fid == function.OR

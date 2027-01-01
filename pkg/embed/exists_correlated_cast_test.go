@@ -139,6 +139,19 @@ func TestCorrelatedExistsGuardedCast(t *testing.T) {
 			require.Contains(t, err.Error(), "cast to int")
 		})
 
+		t.Run("CheckedArithmetic", func(t *testing.T) {
+			exec(t, "CREATE TABLE o_add (k INT NOT NULL)")
+			exec(t, "CREATE TABLE i_add (k INT NOT NULL, v BIGINT NOT NULL, w BIGINT NOT NULL)")
+			exec(t, "INSERT INTO o_add VALUES (1), (2)")
+			exec(t, "INSERT INTO i_add VALUES (1, 1, 1), (99, 9223372036854775807, 1)")
+
+			// Put the sum first to exercise predicate ordering before execution.
+			const query = "SELECT EXISTS (SELECT 1 FROM i_add WHERE i_add.v + i_add.w > 0 AND i_add.k = o_add.k) FROM o_add ORDER BY o_add.k"
+			require.Equal(t, []bool{true, false}, queryExistsColumn[bool](t, ctx, conn, query))
+			exec(t, "INSERT INTO o_add VALUES (99)")
+			require.ErrorContains(t, queryErr(query), "out of range")
+		})
+
 		// Indexed LoopJoin MARK residual path (>32 outer rows) + empty tables.
 		t.Run("IndexedMarkAndEmptyTables", func(t *testing.T) {
 			exec(t, "CREATE TABLE o_big (id INT PRIMARY KEY, k INT)")

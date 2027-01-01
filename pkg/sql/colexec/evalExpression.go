@@ -205,12 +205,7 @@ func NewExpressionExecutorWithAllocation(
 				return nil, paramErr
 			}
 			executor.SetParameter(i, subExecutor)
-			if executorHasRowScopedDiagnostics(subExecutor) {
-				executor.subtreeRowScopedDiagnostics = true
-			}
-			if executorNeedsLogicalShortCircuit(subExecutor) {
-				executor.subtreeShortCircuit = true
-			}
+			executor.effects |= executorEffects(subExecutor)
 		}
 		return executor, nil
 
@@ -232,11 +227,15 @@ func NewExpressionExecutorWithAllocation(
 			executor.volatile, executor.timeDependent = overload.CannotFold(), overload.IsRealTimeRelated()
 			executor.rowScopedDiagnostics = overload.HasRowScopedDiagnostics()
 			executor.diagnosticIntegerCast = overload.IsDiagnosticIntegerCast()
-			executor.subtreeRowScopedDiagnostics = executor.rowScopedDiagnostics
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
-			executor.subtreeShortCircuit = executor.rowScopedDiagnostics ||
-				executor.diagnosticIntegerCast ||
-				functionMayFailOnRow(executor.fid, t.F)
+			switch {
+			case executor.rowScopedDiagnostics:
+				executor.effects = rowDiagnostics
+			case function.HasExecutionSideEffects(executor.fid):
+				executor.effects = executionSideEffect
+			case executor.diagnosticIntegerCast || functionMayFailOnRow(executor.fid, t.F):
+				executor.effects = fallibleOperation
+			}
 			executor.evalFn, executor.resetFn, executor.freeFn, executor.retainedBytesFn = overload.GetExecuteMethod()
 		}
 		typ := expressionRuntimeType(planExpr.Typ)
@@ -253,14 +252,10 @@ func NewExpressionExecutorWithAllocation(
 				return nil, paramErr
 			}
 			executor.SetParameter(i, subExecutor)
-			if executorHasRowScopedDiagnostics(subExecutor) {
-				executor.subtreeRowScopedDiagnostics = true
-			}
-			if executorNeedsLogicalShortCircuit(subExecutor) {
-				executor.subtreeShortCircuit = true
-				if i > 0 && (executor.fid == function.AND || executor.fid == function.OR) {
-					executor.shortCircuitLogical = true
-				}
+			effects := executorEffects(subExecutor)
+			executor.effects |= effects
+			if i > 0 && (executor.fid == function.AND || executor.fid == function.OR) && effects.needsMask() {
+				executor.shortCircuitLogical = true
 			}
 		}
 		return executor, nil
@@ -269,25 +264,29 @@ func NewExpressionExecutorWithAllocation(
 	return nil, moerr.NewNYI(proc.Ctx, fmt.Sprintf("unsupported expression executor for %v now", planExpr))
 }
 
-func executorHasRowScopedDiagnostics(executor ExpressionExecutor) bool {
-	switch expr := executor.(type) {
-	case *FunctionExpressionExecutor:
-		return expr.subtreeRowScopedDiagnostics
-	case *ListExpressionExecutor:
-		return expr.subtreeRowScopedDiagnostics
-	default:
-		return false
-	}
+// Logical operands inherit the effects of their arguments. A conversion
+// around a stateful call (e.g. CAST(NEXTVAL(...) AS SIGNED)) must not
+// make that call conditional. Keep the existing row-diagnostic contract.
+type logicalEffects uint8
+
+const (
+	rowDiagnostics logicalEffects = 1 << iota
+	executionSideEffect
+	fallibleOperation
+)
+
+func (e logicalEffects) needsMask() bool {
+	return e&rowDiagnostics != 0 || e == fallibleOperation
 }
 
-func executorNeedsLogicalShortCircuit(executor ExpressionExecutor) bool {
+func executorEffects(executor ExpressionExecutor) logicalEffects {
 	switch expr := executor.(type) {
 	case *FunctionExpressionExecutor:
-		return expr.subtreeShortCircuit
+		return expr.effects
 	case *ListExpressionExecutor:
-		return expr.subtreeShortCircuit
+		return expr.effects
 	default:
-		return false
+		return 0
 	}
 }
 
@@ -295,7 +294,8 @@ func executorNeedsLogicalShortCircuit(executor ExpressionExecutor) bool {
 // require logical short-circuiting even without row-scoped diagnostics.
 func functionMayFailOnRow(fid int32, fn *plan.Function) bool {
 	switch fid {
-	case function.DIV, function.INTEGER_DIV, function.MOD:
+	case function.PLUS, function.MINUS, function.MULTI, function.DIV, function.INTEGER_DIV, function.MOD:
+		// Binary arithmetic can overflow even when both inputs are non-NULL.
 		return true
 	case function.ABS:
 		// Negating the minimum signed integer overflows.
@@ -730,11 +730,10 @@ type ListExpressionExecutor struct {
 	mp         *mpool.MPool
 	allocation *vector.AllocationAccountSelection
 
-	typ                         types.Type
-	resultVector                *vector.Vector
-	parameterExecutor           []ExpressionExecutor
-	subtreeRowScopedDiagnostics bool
-	subtreeShortCircuit         bool
+	typ               types.Type
+	resultVector      *vector.Vector
+	parameterExecutor []ExpressionExecutor
+	effects           logicalEffects
 }
 
 func (expr *ListExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
@@ -1102,15 +1101,16 @@ func (expr *FunctionExpressionExecutor) evalLogical(
 	allSelected := selectedCount == rowCount
 
 	for i := range expr.parameterExecutor {
-		if selectedCount == 0 {
+		child := expr.parameterExecutor[i]
+		effects := executorEffects(child)
+		if selectedCount == 0 && effects&executionSideEffect == 0 {
 			expr.parameterResults[i], err = expr.iffNullResult(0, rowCount)
 			if err != nil {
 				return err
 			}
 			continue
 		}
-		child := expr.parameterExecutor[i]
-		if executorNeedsLogicalShortCircuit(child) {
+		if effects.needsMask() {
 			var childDiagMask []bool
 			if !allSelected {
 				childDiagMask = remaining
@@ -1434,7 +1434,7 @@ func (expr *FunctionExpressionExecutor) evalWithMasks(
 	} else if diagSelectList != nil && (expr.fid == function.AND || expr.fid == function.OR) {
 		for i := range expr.parameterExecutor {
 			child := expr.parameterExecutor[i]
-			if executorNeedsLogicalShortCircuit(child) {
+			if executorEffects(child).needsMask() {
 				expr.parameterResults[i], err = evalChildWithDiagMask(child, proc, batches, selectList, diagSelectList)
 			} else {
 				expr.parameterResults[i], err = child.Eval(proc, batches, selectList)
