@@ -347,7 +347,7 @@ def _pandas_column(series):
     if series.dtype != object:
         return pa.Array.from_pandas(series)
 
-    from pandas.api.types import infer_dtype
+    from pandas.api.types import infer_dtype, is_float
 
     kind = infer_dtype(series, skipna=True)
     if kind in ("datetime", "datetime64", "timedelta", "timedelta64"):
@@ -356,10 +356,20 @@ def _pandas_column(series):
     try:
         array = pa.Array.from_pandas(series)
     except (OverflowError, pa.ArrowInvalid, pa.ArrowTypeError) as exc:
-        if kind in ("integer", "mixed-integer", "mixed-integer-float"):
+        # Without an integer, pandas labels Decimal and float together as
+        # "mixed". Keep unrelated object columns out of the numeric retry.
+        if kind in ("integer", "mixed-integer", "mixed-integer-float") or (
+            kind == "mixed"
+            and all(isinstance(v, Decimal) or (is_float(v) and math.isfinite(v)) for v in series.dropna())
+        ):
             # Inference can assume signed int64 or consider only the Decimal
             # entries' precision. Retry in one exact domain, never via float.
-            return pa.array([_pandas_number(v) for v in series], from_pandas=True)
+            try:
+                return pa.array([_pandas_number(v) for v in series], from_pandas=True)
+            except (OverflowError, pa.ArrowInvalid, pa.ArrowTypeError) as retry:
+                if kind != "mixed":
+                    raise
+                exc = retry
         raise ValueError("Cannot infer input column %s without loss" % series.name) from exc
 
     # Ambiguous objects can remain, e.g. Arrow infers date32 for a date

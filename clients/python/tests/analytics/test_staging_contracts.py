@@ -178,9 +178,29 @@ def test_checked_staging_projects_pandas_before_casting(tmp_path):
             os.unlink(path)
 
 
+@pytest.mark.parametrize('values', [[Decimal('1.25'), 0.5], [0.5, Decimal('1.25')]])
+def test_checked_staging_preserves_mixed_decimal_and_float(tmp_path, values):
+    pd = pytest.importorskip('pandas')
+    frame = pd.DataFrame({'amount': values + [pd.NA]}, dtype=object)
+    schema = pa.schema([('amount', pa.decimal128(8, 2))])
+    staged, paths = stage(frame, tmp_path, schema=schema)
+    try:
+        with pa.ipc.open_file(staged.path) as reader:
+            assert reader.read_all()['amount'].to_pylist() == [Decimal(v) for v in values] + [None]
+    finally:
+        for path in paths:
+            os.unlink(path)
+
+
 @pytest.mark.parametrize(
     'values,target',
-    [([1, None, 1000000], pa.decimal128(8, 2)), (['0.125', '9007199254740993'], pa.float64())],
+    [
+        ([1, None, 1000000], pa.decimal128(8, 2)),
+        (['0.125', '9007199254740993'], pa.float64()),
+        ([Decimal('1.25'), 0.1], pa.decimal128(8, 2)),
+        ([Decimal('1.25'), 1e100], pa.decimal128(8, 2)),
+        ([Decimal('1.25'), '0.5'], pa.decimal128(8, 2)),
+    ],
 )
 def test_checked_staging_rejects_lossy_pandas_numbers(tmp_path, values, target):
     pd = pytest.importorskip('pandas')
