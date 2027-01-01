@@ -2367,6 +2367,9 @@ func TestCCPRGC(t *testing.T) {
 	err = exec_sql(disttaeEngine, systemCtx, frontend.MoCatalogMoCcprDbsDDL)
 	require.NoError(t, err)
 
+	err = exec_sql(disttaeEngine, systemCtx, frontend.MoCatalogMoSnapshotsDDL)
+	require.NoError(t, err)
+
 	// Create upstream SQL helper factory
 	upstreamSQLHelperFactory := func(
 		txnOp client.TxnOperator,
@@ -2378,171 +2381,32 @@ func TestCCPRGC(t *testing.T) {
 		return NewUpstreamSQLHelper(txnOp, engine, accountID, exec, txnClient)
 	}
 
-	// Define test cases
+	// Use the SQL clock for TIMESTAMP values regardless of the host time zone.
 	testCases := []struct {
-		name                 string
-		iterationLSN         uint64
-		dropAtHoursAgo       float64 // Hours ago for drop_at (negative means future)
-		state                int8    // subscription state
-		gcThresholdHours     float64
-		expectedRecordExists bool // Whether mo_ccpr_log record should exist after GC
+		name   string
+		state  int8
+		dropAt string
+		want   int64
 	}{
-		{
-			name:                 "DroppedTaskOlderThanThreshold",
-			iterationLSN:         10,
-			dropAtHoursAgo:       48, // 2 days ago
-			state:                publication.SubscriptionStateDropped,
-			gcThresholdHours:     24, // 1 day threshold
-			expectedRecordExists: false,
-		},
-		// Running task cases
-		{
-			name:                 "RunningTask",
-			iterationLSN:         10,
-			dropAtHoursAgo:       -1, // No drop_at
-			state:                publication.SubscriptionStateRunning,
-			gcThresholdHours:     24,
-			expectedRecordExists: true,
-		},
-		// Error/Pause task cases
-		{
-			name:                 "ErrorTask",
-			iterationLSN:         10,
-			dropAtHoursAgo:       -1, // No drop_at
-			state:                publication.SubscriptionStateError,
-			gcThresholdHours:     24,
-			expectedRecordExists: true,
-		},
-		{
-			name:                 "PauseTask",
-			iterationLSN:         10,
-			dropAtHoursAgo:       -1, // No drop_at
-			state:                publication.SubscriptionStatePause,
-			gcThresholdHours:     24,
-			expectedRecordExists: true,
-		},
-		// Dropped task cases
-		{
-			name:                 "DroppedTask",
-			iterationLSN:         10,
-			dropAtHoursAgo:       48, // 2 days ago
-			state:                publication.SubscriptionStateDropped,
-			gcThresholdHours:     24,
-			expectedRecordExists: false,
-		},
+		{"DroppedTaskOlderThanThreshold", publication.SubscriptionStateDropped, "date_sub(now(), interval 48 hour)", 0},
+		{"RecentlyDroppedTask", publication.SubscriptionStateDropped, "date_sub(now(), interval 1 hour)", 1},
+		{"DroppedTaskWithoutTimestamp", publication.SubscriptionStateDropped, "NULL", 1},
+		{"RunningTask", publication.SubscriptionStateRunning, "NULL", 1},
+		{"ErrorTask", publication.SubscriptionStateError, "NULL", 1},
+		{"PauseTask", publication.SubscriptionStatePause, "NULL", 1},
 	}
 
-	// Run test cases
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Clean up mo_ccpr_log before each test case
-			cleanupSQL := `DELETE FROM mo_catalog.mo_ccpr_log`
-			err := exec_sql(disttaeEngine, systemCtx, cleanupSQL)
-			require.NoError(t, err)
-
-			subscriptionName := "test_subscription_gc"
-
-			// Calculate drop_at timestamp
-			var dropAtStr string
-			if tc.dropAtHoursAgo >= 0 {
-				dropAtTime := time.Now().Add(-time.Duration(tc.dropAtHoursAgo) * time.Hour)
-				dropAtStr = dropAtTime.Format("2006-01-02 15:04:05")
-			} else {
-				// For non-dropped tasks, drop_at should be NULL
-				dropAtStr = "NULL"
-			}
-
-			// Insert test data into mo_ccpr_log
-			taskID := uuid.New().String()
-			var insertCcprLogSQL string
-			if tc.dropAtHoursAgo >= 0 {
-				insertCcprLogSQL = fmt.Sprintf(
-					`INSERT INTO mo_catalog.mo_ccpr_log (
-						task_id, 
-						subscription_name,
-						subscription_account_name,
-						sync_level, 
-						account_id,
-						db_name, 
-						table_name, 
-						upstream_conn, 
-						sync_config, 
-						state, 
-						iteration_state, 
-						iteration_lsn, 
-						cn_uuid,
-						drop_at
-					) VALUES (
-						'%s', 
-						'%s',
-						'test_account',
-						'table', 
-						%d,
-						'test_db', 
-						'test_table', 
-						'%s:%d', 
-						'{}', 
-						%d, 
-						%d, 
-						%d, 
-						'%s',
-						'%s'
-					)`,
-					taskID,
-					subscriptionName,
-					accountID,
-					publication.InternalSQLExecutorType,
-					accountID,
-					tc.state,
-					publication.IterationStateCompleted,
-					tc.iterationLSN,
-					cnUUID,
-					dropAtStr,
-				)
-			} else {
-				insertCcprLogSQL = fmt.Sprintf(
-					`INSERT INTO mo_catalog.mo_ccpr_log (
-						task_id, 
-						subscription_name,
-						subscription_account_name,
-						sync_level, 
-						account_id,
-						db_name, 
-						table_name, 
-						upstream_conn, 
-						sync_config, 
-						state, 
-						iteration_state, 
-						iteration_lsn, 
-						cn_uuid
-					) VALUES (
-						'%s', 
-						'%s',
-						'test_account',
-						'table', 
-						%d,
-						'test_db', 
-						'test_table', 
-						'%s:%d', 
-						'{}', 
-						%d, 
-						%d, 
-						%d, 
-						'%s'
-					)`,
-					taskID,
-					subscriptionName,
-					accountID,
-					publication.InternalSQLExecutorType,
-					accountID,
-					tc.state,
-					publication.IterationStateCompleted,
-					tc.iterationLSN,
-					cnUUID,
-				)
-			}
-
-			err = exec_sql(disttaeEngine, systemCtx, insertCcprLogSQL)
+			require.NoError(t, exec_sql(disttaeEngine, systemCtx, "DELETE FROM mo_catalog.mo_ccpr_log"))
+			taskID := uuid.NewString()
+			insertCcprLogSQL := fmt.Sprintf(`INSERT INTO mo_catalog.mo_ccpr_log
+				(task_id, subscription_name, subscription_account_name, sync_level, account_id,
+				 db_name, table_name, upstream_conn, sync_config, state, iteration_state, iteration_lsn, cn_uuid, drop_at)
+				VALUES ('%s', 'test_subscription_gc', 'test_account', 'table', %d,
+				 'test_db', 'test_table', '%s:%d', '{}', %d, %d, 10, '', %s)`,
+				taskID, accountID, publication.InternalSQLExecutorType, accountID, tc.state, publication.IterationStateCompleted, tc.dropAt)
+			err := exec_sql(disttaeEngine, systemCtx, insertCcprLogSQL)
 			require.NoError(t, err)
 
 			// Get exec for later use
@@ -2551,7 +2415,7 @@ func TestCCPRGC(t *testing.T) {
 			exec := v.(executor.SQLExecutor)
 
 			// Call GC
-			gcThreshold := time.Duration(tc.gcThresholdHours) * time.Hour
+			const gcThreshold = 24 * time.Hour
 			err = publication.GC(
 				ctxWithTimeout,
 				disttaeEngine.Engine,
@@ -2575,20 +2439,14 @@ func TestCCPRGC(t *testing.T) {
 			require.NoError(t, err)
 			defer res.Close()
 
-			var recordCount int64
+			recordCount := int64(-1)
 			res.ReadRows(func(rows int, cols []*vector.Vector) bool {
 				require.Equal(t, 1, rows)
 				recordCount = vector.GetFixedAtWithTypeCheck[int64](cols[0], 0)
 				return true
 			})
 
-			if tc.expectedRecordExists {
-				require.Equal(t, int64(1), recordCount,
-					"mo_ccpr_log record should exist after GC")
-			} else {
-				require.Equal(t, int64(0), recordCount,
-					"mo_ccpr_log record should be deleted after GC")
-			}
+			require.Equal(t, tc.want, recordCount, "remaining mo_ccpr_log rows after GC")
 
 			err = txn.Commit(ctxWithTimeout)
 			require.NoError(t, err)

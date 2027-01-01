@@ -1053,7 +1053,7 @@ func GC(
 
 	// Process each record
 	for _, record := range records {
-		gcRecord(ctx, txnEngine, cnTxnClient, cnUUID, upstreamSQLHelperFactory, record, gcTime, snapshotThresholdTime)
+		gcRecord(ctx, txnEngine, cnTxnClient, cnUUID, upstreamSQLHelperFactory, record, gcTime)
 	}
 
 	// GC old ccpr snapshots (older than 3 days)
@@ -1082,8 +1082,11 @@ func gcRecord(
 	upstreamSQLHelperFactory UpstreamSQLHelperFactory,
 	record ccprLogRecord,
 	gcTime time.Time,
-	snapshotThresholdTime time.Time,
 ) {
+	if record.state != SubscriptionStateDropped || record.dropAt == nil || !record.dropAt.Before(gcTime) {
+		return
+	}
+
 	// Create upstream executor for this record
 	upstreamExecutor, err := createUpstreamExecutorForGC(ctx, cnUUID, cnTxnClient, txnEngine, upstreamSQLHelperFactory, record.upstreamConn)
 	if err != nil {
@@ -1095,10 +1098,7 @@ func gcRecord(
 	}
 	defer upstreamExecutor.Close()
 
-	// For dropped records, check if we should delete the record itself
-	if record.dropAt != nil && record.state == SubscriptionStateDropped {
-		deleteCcprLogRecordInSeparateTxn(ctx, txnEngine, cnTxnClient, cnUUID, record.taskID)
-	}
+	deleteCcprLogRecordInSeparateTxn(ctx, txnEngine, cnTxnClient, cnUUID, record.taskID)
 }
 
 // createUpstreamExecutor creates an upstream SQL executor from a connection string.
