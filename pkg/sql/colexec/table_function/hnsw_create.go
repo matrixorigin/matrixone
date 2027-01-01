@@ -209,7 +209,7 @@ func (u *hnswCreateState) start(tf *TableFunction, proc *process.Process, nthRow
 		if cfgVec.GetType().Oid != types.T_varchar || !cfgVec.IsConst() {
 			return moerr.NewInvalidInput(proc.Ctx, "IndexTableConfig must be a string constant")
 		}
-		cfgstr := cfgVec.UnsafeGetStringAt(0)
+		cfgstr := constStringArg(cfgVec)
 		cfg, policy, err := admitVectorIndexMaintenance(proc, tf, "hnsw_create", cfgstr, u.admittedConfig, u.inited, hnswrt.MaintenanceOperands)
 		if err != nil {
 			return err

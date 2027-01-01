@@ -266,6 +266,9 @@ type ExecutionResourceBudget struct {
 
 	aggregateCap  uint64
 	aggregateUsed uint64
+	// optionalHeadroom counts margins promised to active optional allocations.
+	// Only another optional admission must leave these bytes available.
+	optionalHeadroom uint64
 	// recoveryCapacityUnused is admitted progress capacity which has not yet
 	// materialized as physical allocator memory. A live headroom sample must
 	// continue to reserve it; aggregateUsed alone cannot distinguish it from
@@ -1443,6 +1446,67 @@ func (g *ExecutionResourceGeneration) ReserveTransientMemory(
 	}, nil
 }
 
+// OptionalMemoryReservation protects a transient charge and an uncharged
+// margin for ordinary work. Only other optional requests see the margin.
+type OptionalMemoryReservation struct {
+	charge   ExecutionTransientMemoryReservation
+	headroom uint64
+}
+
+// ReserveOptionalMemory checks the query, CN and physical sample under the
+// same lock as the charge. Do not reclaim recovery slack or count another
+// optional request's headroom as free. A nil token without error means the
+// extra work would consume the margin and should be skipped. So does a
+// configured physical measurement which is currently unavailable: ordinary
+// work must proceed on the ledger alone, optional work need not.
+func (g *ExecutionResourceGeneration) ReserveOptionalMemory(size, headroom uint64) (*OptionalMemoryReservation, error) {
+	if g == nil || g.budget == nil || size == 0 || headroom > math.MaxUint64-size {
+		return nil, ErrExecutionResourceInvalid
+	}
+	b := g.budget
+	b.sampleMemoryHeadroom()
+	if _, _, _, err := b.refreshAggregateCap(false, 0); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if g.closed || b.closed {
+		return nil, ErrExecutionResourceClosed
+	}
+	g.syncRecoverySlackLocked()
+	// MPool can retire backing credit before taking b.mu to return the
+	// charge. Compare the entire requirement against one observation.
+	free, measured, _ := b.physicalGrowthHeadroomLocked()
+	if !measured && b.memoryHeadroomProvider != nil {
+		return nil, nil
+	}
+	return g.reserveOptionalMemoryLocked(size, headroom, free, measured), nil
+}
+
+func (g *ExecutionResourceGeneration) reserveOptionalMemoryLocked(size, headroom, free uint64, measured bool) *OptionalMemoryReservation {
+	b := g.budget
+	required := size + headroom
+	if g.used > g.cap || required > g.cap-g.used || b.optionalHeadroom > math.MaxUint64-required {
+		return nil
+	}
+	shared := required + b.optionalHeadroom
+	if b.aggregateUsed > b.aggregateCap || shared > b.aggregateCap-b.aggregateUsed || measured && shared > free {
+		return nil
+	}
+	g.chargeMemoryLocked(size, false)
+	b.optionalHeadroom += headroom
+	observeExecutionResourceBudget("memory", "reserve", "query", size)
+	observeExecutionResourceBudget("memory", "reserve", "cn", size)
+	return &OptionalMemoryReservation{
+		charge:   ExecutionTransientMemoryReservation{budget: b, generation: g, size: size},
+		headroom: headroom,
+	}
+}
+
+func (r *OptionalMemoryReservation) Release() bool {
+	return r != nil && r.charge.release(r.headroom)
+}
+
 // TransientMemoryAdmissionGuard serializes a transient-memory decision with
 // an owner's terminal state. ResolveAdmissionFailure runs with the guard held
 // and the budget unlocked; it must not acquire the guard, sample a provider,
@@ -1483,6 +1547,10 @@ func (g *ExecutionResourceGeneration) ReserveTransientMemoryGuarded(
 }
 
 func (r *ExecutionTransientMemoryReservation) Release() bool {
+	return r.release(0)
+}
+
+func (r *ExecutionTransientMemoryReservation) release(optionalHeadroom uint64) bool {
 	if r == nil || r.budget == nil || r.generation == nil || r.size == 0 ||
 		!r.state.CompareAndSwap(0, 1) {
 		return false
@@ -1490,12 +1558,13 @@ func (r *ExecutionTransientMemoryReservation) Release() bool {
 	b := r.budget
 	b.mu.Lock()
 	r.generation.syncRecoverySlackLocked()
-	if r.generation.committedLocked() < r.size || b.committedLocked() < r.size {
+	if r.generation.committedLocked() < r.size || b.committedLocked() < r.size || b.optionalHeadroom < optionalHeadroom {
 		b.mu.Unlock()
 		panic("execution transient memory reservation release underflow")
 	}
 	r.generation.used -= r.size
 	b.aggregateUsed -= r.size
+	b.optionalHeadroom -= optionalHeadroom
 	r.generation.releaseCount++
 	b.mu.Unlock()
 	observeExecutionResourceBudget("memory", "release", "query", r.size)
@@ -1707,14 +1776,20 @@ func (g *ExecutionResourceGeneration) acquireMemoryLocked(
 		}
 		return memoryAdmissionRefreshAggregate, newAdmissionError(size, b.aggregateUsed, b.aggregateCap)
 	}
-	b.aggregateUsed += size
 	if g.used > g.cap || size > g.cap-g.used {
-		// Roll back the complete CN charge before returning the rejection.
-		b.aggregateUsed -= size
 		g.rejectCount++
 		observeExecutionResourceBudget("memory", "reject", "query", size)
 		return memoryAdmissionComplete, newAdmissionError(size, g.used, g.cap)
 	}
+	g.chargeMemoryLocked(size, recoveryReserve)
+	return memoryAdmissionComplete, nil
+}
+
+// chargeMemoryLocked records an admitted charge without rechecking the
+// physical sample. The caller holds b.mu continuously from admission.
+func (g *ExecutionResourceGeneration) chargeMemoryLocked(size uint64, recoveryReserve bool) {
+	b := g.budget
+	b.aggregateUsed += size
 	g.used += size
 	if recoveryReserve {
 		g.recoveryCapacityUnused += size
@@ -1724,7 +1799,6 @@ func (g *ExecutionResourceGeneration) acquireMemoryLocked(
 	if used := g.committedLocked(); used > g.peakUsed {
 		g.peakUsed = used
 	}
-	return memoryAdmissionComplete, nil
 }
 
 // borrowRecoveryCapacity converts a pre-admitted, non-physical recovery floor
