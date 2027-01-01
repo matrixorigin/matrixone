@@ -894,6 +894,20 @@ func mustHaveNonVotingReplica(t *testing.T,
 	t.Fatalf("failed to locate the replica")
 }
 
+func TestCNLabelCancellationWithoutQuorum(t *testing.T) {
+	runStoreTest(t, func(t *testing.T, s *store) {
+		// A quorum read cannot complete with the second voter offline.
+		peers := map[uint64]dragonboat.Target{1: s.id(), 2: uuid.NewString()}
+		require.NoError(t, s.startHAKeeperReplica(1, peers, false))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		timer := time.AfterFunc(100*time.Millisecond, cancel)
+		defer timer.Stop()
+		err := s.updateCNLabel(ctx, pb.CNStoreLabel{UUID: "missing"})
+		require.ErrorIs(t, err, dragonboat.ErrCanceled)
+	})
+}
+
 func TestUpdateCNLabel(t *testing.T) {
 	fn := func(t *testing.T, store *store) {
 		peers := make(map[uint64]dragonboat.Target)

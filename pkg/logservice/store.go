@@ -1100,12 +1100,26 @@ func (l *store) addScheduleCommands(ctx context.Context,
 	return nil
 }
 
+// CN mutations share one caller budget for the quorum read and proposal.
+func (l *store) cnStoreExists(ctx context.Context, id string) (bool, error) {
+	state, err := l.getCheckerStateWithContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	// A successful read can race cancellation. Do not start a write in that case.
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	_, ok := state.CNState.Stores[id]
+	return ok, nil
+}
+
 func (l *store) updateCNLabel(ctx context.Context, label pb.CNStoreLabel) error {
-	state, err := l.getCheckerState()
+	exists, err := l.cnStoreExists(ctx, label.UUID)
 	if err != nil {
 		return err
 	}
-	if _, ok := state.CNState.Stores[label.UUID]; !ok {
+	if !exists {
 		return moerr.NewInternalErrorf(ctx, "CN [%s] does not exist", label.UUID)
 	}
 	cmd := hakeeper.GetUpdateCNLabelCmd(label)
@@ -1123,18 +1137,18 @@ func (l *store) updateCNLabel(ctx context.Context, label pb.CNStoreLabel) error 
 }
 
 func (l *store) updateCNWorkState(ctx context.Context, workState pb.CNWorkState) error {
-	state, err := l.getCheckerState()
+	exists, err := l.cnStoreExists(ctx, workState.UUID)
 	if err != nil {
 		return err
 	}
-	if _, ok := state.CNState.Stores[workState.UUID]; !ok {
+	if !exists {
 		return moerr.NewInternalErrorf(ctx, "CN [%s] does not exist", workState.UUID)
 	}
 	cmd := hakeeper.GetUpdateCNWorkStateCmd(workState)
 	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
 	if result, err := l.propose(ctx, session, cmd); err != nil {
 		l.runtime.Logger().Error("failed to propose CN work state",
-			zap.String("state", state.String()),
+			zap.String("cn", workState.UUID),
 			zap.Error(err))
 		return handleNotHAKeeperError(ctx, err)
 	} else {
@@ -1145,18 +1159,18 @@ func (l *store) updateCNWorkState(ctx context.Context, workState pb.CNWorkState)
 }
 
 func (l *store) patchCNStore(ctx context.Context, stateLabel pb.CNStateLabel) error {
-	state, err := l.getCheckerState()
+	exists, err := l.cnStoreExists(ctx, stateLabel.UUID)
 	if err != nil {
 		return err
 	}
-	if _, ok := state.CNState.Stores[stateLabel.UUID]; !ok {
+	if !exists {
 		return moerr.NewInternalErrorf(ctx, "CN [%s] does not exist", stateLabel.UUID)
 	}
 	cmd := hakeeper.GetPatchCNStoreCmd(stateLabel)
 	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
 	if result, err := l.propose(ctx, session, cmd); err != nil {
 		l.runtime.Logger().Error("failed to propose CN patch store",
-			zap.String("state", state.String()),
+			zap.String("cn", stateLabel.UUID),
 			zap.Error(err))
 		return handleNotHAKeeperError(ctx, err)
 	} else {
@@ -1167,18 +1181,18 @@ func (l *store) patchCNStore(ctx context.Context, stateLabel pb.CNStateLabel) er
 }
 
 func (l *store) deleteCNStore(ctx context.Context, cnStore pb.DeleteCNStore) error {
-	state, err := l.getCheckerState()
+	exists, err := l.cnStoreExists(ctx, cnStore.StoreID)
 	if err != nil {
 		return err
 	}
-	if _, ok := state.CNState.Stores[cnStore.StoreID]; !ok {
+	if !exists {
 		return nil
 	}
 	cmd := hakeeper.GetDeleteCNStoreCmd(cnStore)
 	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
 	if result, err := l.propose(ctx, session, cmd); err != nil {
 		l.runtime.Logger().Error("failed to propose delete CN store",
-			zap.String("state", state.String()),
+			zap.String("cn", cnStore.StoreID),
 			zap.Error(err))
 		return handleNotHAKeeperError(ctx, err)
 	} else {
