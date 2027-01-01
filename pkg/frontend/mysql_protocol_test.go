@@ -88,11 +88,7 @@ func TestMysqlProtocolReceiveExtraInfoLogLevel(t *testing.T) {
 		defer serverConn.Close()
 
 		ses, logs := newObservedProtocolSession()
-		proto := &MysqlProtocolImpl{
-			ctx: context.Background(),
-			ses: ses,
-		}
-		proto.receiveExtraInfo(&Conn{conn: serverConn})
+		require.Nil(t, readProxyExtraInfo(serverConn, ses.logger.RawLogger()))
 
 		entries := logs.FilterMessage("cannot get salt, maybe not use proxy").All()
 		require.Len(t, entries, 1)
@@ -122,11 +118,7 @@ func TestMysqlProtocolReceiveExtraInfoLogLevel(t *testing.T) {
 		}()
 
 		ses, logs := newObservedProtocolSession()
-		proto := &MysqlProtocolImpl{
-			ctx: context.Background(),
-			ses: ses,
-		}
-		proto.receiveExtraInfo(&Conn{conn: serverConn})
+		require.Nil(t, readProxyExtraInfo(serverConn, ses.logger.RawLogger()))
 		require.NoError(t, <-writeErr)
 
 		entries := logs.FilterMessage("failed to get extra info").All()

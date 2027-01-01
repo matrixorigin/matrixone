@@ -15,8 +15,10 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -32,7 +34,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/logservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/proxy"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
@@ -45,8 +49,11 @@ var nextRoutineManagerTestServiceID atomic.Uint64
 
 func newRoutineManagerTestService(t *testing.T) string {
 	t.Helper()
-	return t.Name() + "/routine-manager-" +
+	service := t.Name() + "/routine-manager-" +
 		strconv.FormatUint(nextRoutineManagerTestServiceID.Add(1), 10)
+	// Register first so connections and the manager finish before their service is removed.
+	t.Cleanup(func() { serverVarsMap.Delete(service) })
+	return service
 }
 
 func newTestRoutineManager(t *testing.T, ctx context.Context) *RoutineManager {
@@ -469,6 +476,132 @@ func TestRoutineManagerCreatedRejectsConnectionIDCollision(t *testing.T) {
 	require.ErrorContains(t, err, "already belongs to another routine")
 	require.Nil(t, rm.getRoutine(incoming))
 	require.Same(t, existing, rm.getRoutineByConnID(nextID))
+}
+
+// Model the CN's last cached ID, an unavailable refill and recovery at
+// the allocator boundary. Proxy reservations have already happened upstream.
+type routineIDAllocator struct {
+	logservice.CNHAKeeperClient
+	calls       atomic.Uint32
+	unavailable atomic.Bool
+}
+
+func (a *routineIDAllocator) AllocateIDByKey(_ context.Context, key string) (uint64, error) {
+	if key != ConnIDAllocKey {
+		return 0, errors.New("unexpected allocation key")
+	}
+	n := a.calls.Add(1)
+	if a.unavailable.Load() {
+		return 0, context.DeadlineExceeded
+	}
+	return uint64(1000 + n), nil
+}
+
+func TestRoutineManagerProxyConnectionID(t *testing.T) {
+	alloc := &routineIDAllocator{}
+	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
+	pu.SV.SetDefaultValues()
+	pu.SV.KillRountinesInterval = 0
+	pu.SV.ProxyEnabled = true
+	pu.HAKeeperClient = alloc
+	rm := newTestRoutineManager(t, context.WithValue(t.Context(), config.ParameterUnitKey, pu))
+	rm.setSessionMgr(queryservice.NewSessionManager())
+
+	newConn := func(raw net.Conn) *Conn {
+		c := &Conn{conn: raw, remoteAddr: "peer", service: rm.service}
+		t.Cleanup(func() { rm.Closed(c) })
+		return c
+	}
+	proxied := func(id uint32, salt string) *Conn {
+		t.Helper()
+		info := proxy.ExtraInfo{
+			ConnectionID: id, Salt: []byte(salt), InternalConn: true,
+			Label: map[string]string{"zone": "east"}, ClientAddr: "client",
+		}
+		data, err := info.Encode()
+		require.NoError(t, err)
+		return newConn(&testConn{data: data})
+	}
+	// A direct client sends nothing until the CN greets it.
+	client, server := net.Pipe()
+	t.Cleanup(func() { _ = client.Close() })
+	t.Cleanup(func() { _ = server.Close() })
+	direct := newConn(server)
+	require.NoError(t, rm.Created(direct))
+	require.Equal(t, uint32(1001), rm.getRoutine(direct).getConnectionID())
+	require.False(t, rm.getRoutine(direct).getSession().fromProxy)
+	alloc.unavailable.Store(true)
+
+	const salt = "01234567890123456789"
+	const firstID = uint32(71)
+	var conns [8]*Conn
+	var errs [len(conns)]error
+	var wg sync.WaitGroup
+	for i := range conns {
+		conns[i] = proxied(firstID+uint32(i), salt)
+		wg.Go(func() { errs[i] = rm.Created(conns[i]) })
+	}
+	wg.Wait()
+	for i, c := range conns {
+		require.NoError(t, errs[i])
+		id := firstID + uint32(i)
+		rt := rm.getRoutine(c)
+		require.NotNil(t, rt)
+		require.Same(t, rt, rm.getRoutineByConnID(id))
+		ses := rt.getSession()
+		require.Equal(t, id, ses.GetConnectionID())
+		require.True(t, ses.fromProxy)
+		require.Equal(t, ConnTypeInternal, ses.connType)
+		require.Equal(t, "client", ses.clientAddr)
+		require.Equal(t, "peer", ses.proxyAddr)
+		require.Equal(t, "east", ses.requestLabel["zone"])
+		pro := rt.getProtocol().(*MysqlProtocolImpl)
+		require.Equal(t, []byte(salt), pro.GetSalt())
+		// HandshakeV10 starts with a version byte and a NUL-terminated server version.
+		payload := pro.MakeHandshakePayload()[HeaderOffset+1:]
+		_, rest, ok := bytes.Cut(payload, []byte{0})
+		require.True(t, ok)
+		require.GreaterOrEqual(t, len(rest), 4)
+		require.Equal(t, id, binary.LittleEndian.Uint32(rest))
+	}
+	require.Equal(t, uint32(1), alloc.calls.Load())
+
+	owner := rm.getRoutine(conns[0])
+	duplicate := proxied(firstID, salt)
+	require.ErrorContains(t, rm.Created(duplicate), "already belongs to another routine")
+	require.Nil(t, rm.getRoutine(duplicate))
+	require.Same(t, owner, rm.getRoutineByConnID(firstID))
+	query, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	owner.setCancelRequestFunc(cancel)
+	require.NoError(t, rm.kill(t.Context(), false, 1001, uint64(firstID), ""))
+	require.ErrorIs(t, query.Err(), context.Canceled)
+	rm.Closed(conns[0])
+	require.Nil(t, rm.getRoutineByConnID(firstID))
+	reconnected := proxied(firstID, salt)
+	require.NoError(t, rm.Created(reconnected))
+	require.Same(t, rm.getRoutine(reconnected), rm.getRoutineByConnID(firstID))
+
+	for _, bad := range []*Conn{proxied(0, salt), proxied(99, "short")} {
+		require.Error(t, rm.Created(bad))
+		require.Nil(t, rm.getRoutine(bad))
+	}
+	require.Equal(t, uint32(1), alloc.calls.Load())
+
+	// A required reservation must still fail before registration.
+	failed := newConn(&testConn{mod: testConnModSetReadDeadlineReturnErr})
+	require.ErrorIs(t, rm.Created(failed), context.DeadlineExceeded)
+	require.Nil(t, rm.getRoutine(failed))
+	alloc.unavailable.Store(false)
+	recovered := newConn(&testConn{mod: testConnModSetReadDeadlineReturnErr})
+	require.NoError(t, rm.Created(recovered))
+	require.Equal(t, uint32(1003), rm.getRoutine(recovered).getConnectionID())
+	require.Equal(t, uint32(3), alloc.calls.Load())
+
+	rm.cancelCtx()
+	cancelled := proxied(100, salt)
+	require.ErrorIs(t, rm.Created(cancelled), context.Canceled)
+	require.Nil(t, rm.getRoutine(cancelled))
 }
 
 func TestRoutineManagerUpdateConnectionIDRekeys(t *testing.T) {
