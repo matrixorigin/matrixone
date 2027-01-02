@@ -62,6 +62,22 @@ ALTER TABLE tiup.employee MODIFY COLUMN id BIGINT AUTO_INCREMENT;
 
 **验证**。用升级副本重跑排查 SQL，核对旧主键和行数。在副本上通过不同 CN 交替写入并回读，验证新 ID 超过业务历史上限、没有重复、重启后仍可发号。若业务依赖 COPY ALTER，再验证相应 DDL。见 [#35875](https://github.com/matrixorigin/matrixone/issues/35875)。
 
+## 范围表达式生成列
+
+4.2.9 的 `prefix_between` 和 `prefix_in_range` 可能把批次首行的上下界或开闭标志用于整批。例如两行的值均为 `a1`，上界均为 `b`，下界依次为 `z` 和 `a`。旧版可能将两个结果都存为假，4.2.10 按行求值，第二行为真。升级不会改写已经存储的生成值和索引键。
+
+停写并备份后，逐租户排查候选表，再用 `SHOW CREATE TABLE` 核实表达式及其依赖。下列查询也列出使用 `in_range` 的列，便于核对空区间、NULL 和无效标志。上下界固定且标志恒为 0 至 3 的前缀比较无需因逐行求值而重建。
+
+```sql
+SELECT table_schema, table_name, column_name, extra, generation_expression
+FROM information_schema.columns
+WHERE LOWER(generation_expression) LIKE '%prefix_between%'
+   OR LOWER(generation_expression) LIKE '%in_range%'
+ORDER BY table_schema, table_name, column_name;
+```
+
+在隔离副本上等目录升级完成后，用新版本按原始 DDL 建影子表，只复制普通列，让生成列和依赖索引从源值重新计算。按主键核对行数、生成值和索引查询结果，覆盖 NULL 和同批次内不同的边界。仅重建旧存储值上的索引无法纠正生成值。对受影响的表，在维护窗口内完成重建和依赖切换后再放流。遇到唯一键冲突或约束失败时保留原表，核对冲突行并处理后重新构建。切换前可丢弃未完成的影子表重试，回退到升级前备份会丢失备份后的写入。
+
 ## 唯一键和排序规则
 
 ### PAD SPACE

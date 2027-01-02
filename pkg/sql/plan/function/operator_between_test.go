@@ -20,13 +20,11 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func TestBetweenDatetimeTimestampPreservesInstantSemantics(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	zone, err := time.LoadLocation("America/New_York")
 	require.NoError(t, err)
 	proc.GetSessionInfo().TimeZone = zone
@@ -53,8 +51,7 @@ func TestBetweenDatetimeTimestampPreservesInstantSemantics(t *testing.T) {
 }
 
 func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 
 	value, err := types.ParseDatetime("2026-08-10 12:00:00.123456", 6)
@@ -77,8 +74,7 @@ func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
 }
 
 func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 
 	valueDatetime, err := types.ParseDatetime("2026-08-10 12:00:00", 6)
@@ -164,8 +160,7 @@ func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
 }
 
 func TestOpBetweenBool(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	values := inputColumn(types.T_bool, []bool{true, false})
 	lo, hi := constValue(types.T_bool, false), constValue(types.T_bool, true)
 	for _, tc := range []functionCase{
@@ -183,8 +178,7 @@ func TestOpBetweenBool(t *testing.T) {
 }
 
 func TestBetweenStringRows(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	typ := types.T_varbinary.ToType()
 	tc := NewFunctionTestCase(proc, []FunctionTestInput{
 		NewFunctionTestConstInput(typ, []string{"b"}, nil),
@@ -198,16 +192,14 @@ func TestBetweenStringRows(t *testing.T) {
 }
 
 func TestOpBetweenFixedNullBound(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	newFunctionCase("NULL lower bound", wantColumn(types.T_bool, []bool{false, false, false}, 0, 1, 2),
 		inputColumn(types.T_int64, []int64{1, 2, 3}),
 		constColumn(types.T_int64, []int64{0}, 0), constValue(types.T_int64, int64(5))).check(t, proc, betweenImpl)
 }
 
 func TestInRangeBool(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	values := inputColumn(types.T_bool, []bool{true, false})
 	lo, hi := constValue(types.T_bool, false), constValue(types.T_bool, true)
 	for _, tc := range []struct {
@@ -229,16 +221,14 @@ func TestInRangeBool(t *testing.T) {
 }
 
 func TestInRangeFixedNullBound(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	newFunctionCase("NULL lower bound", wantColumn(types.T_bool, []bool{false, false, false}, 0, 1, 2),
 		inputColumn(types.T_int64, []int64{1, 2, 3}), constColumn(types.T_int64, []int64{0}, 0),
 		constValue(types.T_int64, int64(5)), constValue(types.T_uint8, uint8(0))).check(t, proc, inRangeImpl)
 }
 
 func TestInRangeNullableAndConstant(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	lo, hi := constValue(types.T_int64, int64(5)), constValue(types.T_int64, int64(7))
 	values := inputColumn(types.T_int64, []int64{5, 6, 7}, 1)
 	newFunctionCase("invalid flag preserves NULL", wantColumn(types.T_bool, []bool{false, false, false}, 1),
@@ -250,8 +240,7 @@ func TestInRangeNullableAndConstant(t *testing.T) {
 }
 
 func TestRangeFlagsAcrossLayouts(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	// The two lower-bound matches and the upper-bound match must agree
 	// across the scan, binary search and prefix comparison paths.
 	for _, tc := range []struct {
