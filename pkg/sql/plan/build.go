@@ -175,10 +175,8 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 
 	// Enforce foreign key constraints for the modern insert path. The child→parent
 	// parent-existence check is row-scoped and in-plan for every conflict action:
-	// plain INSERT / ON DUPLICATE KEY UPDATE assert over the materialized image (see
-	// modernInsertFkCheckEnabled / appendForeignConstrantPlan), and INSERT IGNORE
-	// drops the offending rows (see buildInsertIgnoreFkFilter). Only self-referencing
-	// FKs still need a post-execution DetectSql, generated here for all of them.
+	// strict writes reject missing parents, while INSERT IGNORE warns and
+	// skips the offending rows. Only self-references need DetectSql after execution.
 	tblInfo, err := getDmlTableInfo(ctx, tree.TableExprs{stmt.Table}, stmt.With, nil, "insert")
 	if err != nil {
 		return nil, err

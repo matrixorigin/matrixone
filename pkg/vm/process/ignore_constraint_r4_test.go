@@ -30,6 +30,7 @@ func TestIgnoreConstraintR4OrderedMerge(t *testing.T) {
 			parent := NewWarningDiagnosticBatch(limit, true, budget)
 			defer parent.Discard()
 			stages := []string{
+				`[{"level":"Warning","code":1452,"message":"missing parent","constraint":true,"ordinal":6}]`,
 				`[{"level":"Warning","code":1062,"message":"Duplicate entry '1' for key 'id'","constraint":true,"ordinal":3}]`,
 				`[{"level":"Warning","code":1062,"message":"Duplicate entry '7' for key 'id'","constraint":true,"ordinal":2},{"level":"Warning","code":1062,"message":"Duplicate entry '8' for key 'id'","constraint":true,"ordinal":4}]`,
 				`[{"level":"Warning","code":3819,"message":"Check constraint 'ck_n' is violated","constraint":true,"ordinal":5}]`,
@@ -48,6 +49,7 @@ func TestIgnoreConstraintR4OrderedMerge(t *testing.T) {
 				{Level: "Warning", Code: 1062, Message: "Duplicate entry '1' for key 'id'"},
 				{Level: "Warning", Code: 1062, Message: "Duplicate entry '8' for key 'id'"},
 				{Level: "Warning", Code: 3819, Message: "Check constraint 'ck_n' is violated"},
+				{Level: "Warning", Code: 1452, Message: "missing parent"},
 			}
 			require.EqualValues(t, len(want), total)
 			require.Equal(t, want[:min(limit, len(want))], records)

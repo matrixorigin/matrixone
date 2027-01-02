@@ -4100,11 +4100,7 @@ func TestInsertOnDupChildParentFKUsesInPlanCheck(t *testing.T) {
 func TestInsertIgnoreChildParentFKDropsRows(t *testing.T) {
 	mock := NewMockOptimizer(true)
 
-	// INSERT IGNORE on emp (deptno references dept) must drop the rows whose parent
-	// does not exist (MySQL row-skip), not assert. On the modern path that is a MARK
-	// join against the parent (the existence check) plus a FILTER that keeps only the
-	// matching rows, feeding the MULTI_UPDATE. emp has no self-referencing FK, so
-	// DetectSqls must be empty.
+	// A bare existence filter silently skips orphans without reporting 1452.
 	logicPlan, err := runOneStmt(mock, t, "INSERT IGNORE INTO emp (empno, deptno) VALUES (1, 10)")
 	if err != nil {
 		t.Fatalf("%+v", err)
@@ -4124,15 +4120,17 @@ func TestInsertIgnoreChildParentFKDropsRows(t *testing.T) {
 				node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_RIGHT) {
 			hasParentJoin = true
 		}
-		if node.NodeType == plan.Node_FILTER && len(node.FilterList) > 0 {
-			hasFilter = true
+		for _, filter := range node.FilterList {
+			if filter.GetF().GetFunc().GetObjName() == "_fk_ignore_check" {
+				hasFilter = true
+			}
 		}
 		if node.NodeType == plan.Node_MULTI_UPDATE {
 			hasMultiUpdate = true
 		}
 	}
 	assert.True(t, hasParentJoin, "INSERT IGNORE FK row-skip should outer-join the parent table")
-	assert.True(t, hasFilter, "INSERT IGNORE FK row-skip should contain the parent-existence FILTER node")
+	assert.True(t, hasFilter, "INSERT IGNORE FK row-skip should warn once for each rejected row")
 	assert.True(t, hasMultiUpdate, "INSERT IGNORE FK should stay on the modern MULTI_UPDATE path")
 }
 

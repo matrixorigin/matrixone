@@ -10328,6 +10328,21 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: FK_IGNORE_CHECK,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{
+			{overloadId: 0, args: []types.T{types.T_bool}, volatile: true,
+				retType: func([]types.Type) types.Type { return types.T_bool.ToType() },
+				newOp:   func() executeLogicOfOverload { return fkIgnoreCheck }},
+			{overloadId: 1, args: []types.T{types.T_bool, types.T_int64}, volatile: true,
+				retType: func([]types.Type) types.Type { return types.T_bool.ToType() },
+				newOp:   func() executeLogicOfOverload { return fkIgnoreCheck }},
+		},
+	},
+
 	// function `_check_constraint_assert`
 	{
 		functionId: CHECK_CONSTRAINT_ASSERT,
@@ -10702,6 +10717,33 @@ func quoteTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 		match.idx += firstCurrent
 	}
 	return match
+}
+
+// The planner supplies one verdict per input row and, when other constraints
+// compete for the retained warning prefix, the original input ordinal.
+func fkIgnoreCheck(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+	flags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
+	res := vector.MustFunctionResult[bool](result)
+	warnings := proc.GetWarningDiagnosticBatch()
+	var ordinals vector.FunctionParameterWrapper[int64]
+	if len(parameters) == 2 {
+		ordinals = vector.GenerateFunctionFixedTypeParameter[int64](parameters[1])
+	}
+	message := func() (string, bool) { return "Cannot add or update a child row: a foreign key constraint fails", true }
+	for i := uint64(0); i < uint64(length); i++ {
+		ok, null := flags.GetValue(i)
+		pass := ok && !null
+		if !pass && warnings != nil {
+			if ordinals != nil {
+				row, _ := ordinals.GetValue(i)
+				warnings.AddConstraintWarning(moerr.ER_NO_REFERENCED_ROW_2, message, uint64(row))
+			} else {
+				warnings.AddConstraintWarning(moerr.ER_NO_REFERENCED_ROW_2, message)
+			}
+		}
+		res.AppendMustValue(pass)
+	}
+	return nil
 }
 
 func checkConstraintAssert(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {

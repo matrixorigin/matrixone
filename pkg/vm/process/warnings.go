@@ -527,6 +527,10 @@ func (b *WarningDiagnosticBatch) AppendBatch(total uint64, records []WarningDiag
 	b.AppendRemoteBatch(total, records, nil)
 }
 
+func validConstraintCode(code uint16) bool {
+	return code == moerr.ER_DUP_ENTRY || code == moerr.ER_CHECK_CONSTRAINT_VIOLATED || code == moerr.ER_NO_REFERENCED_ROW_2
+}
+
 // AppendRemoteBatch merges a fragment's conditions. Expression occurrences
 // are sent independently of retained details so max_error_count can be zero.
 // The caller receives false for inconsistent fragment metadata.
@@ -573,7 +577,7 @@ func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []Wa
 			if cutoff.Constraint {
 				if cutoff.Ordinal == 0 || cutoff.ExpressionID != 0 ||
 					cutoff.Level != "Warning" || len(cutoff.Message) > WarningDiagnosticMaxMessageBytes ||
-					cutoff.Code != moerr.ER_DUP_ENTRY && cutoff.Code != moerr.ER_CHECK_CONSTRAINT_VIOLATED {
+					!validConstraintCode(cutoff.Code) {
 					return false
 				}
 				key := *cutoff
@@ -589,7 +593,7 @@ func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []Wa
 			return false
 		}
 		if record.Constraint {
-			if record.Ordinal == 0 || record.ExpressionID != 0 || record.Code != moerr.ER_DUP_ENTRY && record.Code != moerr.ER_CHECK_CONSTRAINT_VIOLATED {
+			if record.Ordinal == 0 || record.ExpressionID != 0 || !validConstraintCode(record.Code) {
 				return false
 			}
 			retainedConstraints++

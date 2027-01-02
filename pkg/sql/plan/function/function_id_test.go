@@ -751,6 +751,7 @@ var predefinedFunids = map[int]int{
 	UNCOMPRESS_V2:               640,
 	IVF_F32_L2_SCORE:            641,
 	INDEX_PREFIX_FREQUENCIES:    642,
+	FK_IGNORE_CHECK:             649,
 	ENUM_GENERAL_CI_KEY:         653,
 	ENUM_GENERAL_CI_COMPARE:     654,
 	PREFIX_IN_ROW:               655,

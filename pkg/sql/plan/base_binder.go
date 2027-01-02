@@ -4061,6 +4061,9 @@ func (b *baseBinder) allowInternalIndexBinaryPrefix() bool {
 func (b *baseBinder) bindFuncWithArgs(
 	name string, astArgs []tree.Expr, depth int32, repeatedLeft, repeatedRight bool, args []*Expr,
 ) (boundExpr *plan.Expr, bindErr error) {
+	if strings.EqualFold(name, "_fk_ignore_check") {
+		return nil, moerr.NewNotSupported(b.GetContext(), name)
+	}
 	if strings.EqualFold(name, "_check_constraint_assert") && len(astArgs) >= 3 {
 		return nil, moerr.NewNotSupported(b.GetContext(), "_check_constraint_assert with IGNORE arguments")
 	}

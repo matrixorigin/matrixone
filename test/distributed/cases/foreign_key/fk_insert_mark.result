@@ -27,6 +27,9 @@ select count(*) as n,max(id) as last_id from cu;
 n    last_id
 8192    8192
 insert ignore into cu select id+8192,if(id=8192,1,if(id=1,null,id)) from u;
+show warnings;
+Level    Code    Message
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
 select count(*) as n,count(ref) as matched,max(id) as last_id from cu;
 n    matched    last_id
 16383    16381    16383
@@ -45,4 +48,13 @@ Cannot add or update a child row: a foreign key constraint fails
 select count(*) as n,count(a) as na,count(b) as nb from cc;
 n    na    nb
 4    2    2
+create table cm(id int primary key,a int,b int,foreign key(a) references e(id),foreign key(b) references u(k));
+insert ignore into cm values(1,1,1),(2,null,2),(3,null,1);
+show warnings;
+Level    Code    Message
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+Warning    1452    Cannot add or update a child row: a foreign key constraint fails
+select id from cm order by id;
+id
+2
 drop database fk_insert_mark;

@@ -25,6 +25,7 @@ select count(*) as n,max(id) as last_id from cu;
 
 -- IGNORE drops only the orphan, including when lookup returns UNKNOWN.
 insert ignore into cu select id+8192,if(id=8192,1,if(id=1,null,id)) from u;
+show warnings;
 select count(*) as n,count(ref) as matched,max(id) as last_id from cu;
 
 -- Empty and multi-key relations keep their own NULL semantics.
@@ -37,5 +38,11 @@ create table cc(id int primary key,a int,b int,foreign key(a,b) references p(k,s
 insert into cc values(1,null,3),(2,99999,null),(3,1,2),(4,null,null);
 insert into cc values(5,1,1),(6,2,3),(7,99999,null);
 select count(*) as n,count(a) as na,count(b) as nb from cc;
+
+-- Two missing parents on one row produce one warning. NULL exempts only its own FK.
+create table cm(id int primary key,a int,b int,foreign key(a) references e(id),foreign key(b) references u(k));
+insert ignore into cm values(1,1,1),(2,null,2),(3,null,1);
+show warnings;
+select id from cm order by id;
 
 drop database fk_insert_mark;

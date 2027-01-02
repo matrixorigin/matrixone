@@ -105,6 +105,25 @@ func TestIgnoreConstraintWarningsWire(t *testing.T) {
 		exec(t, "CREATE DATABASE issue_28254_wire", -1)
 		defer exec(t, "DROP DATABASE issue_28254_wire", -1)
 		exec(t, "USE issue_28254_wire", -1)
+		t.Run("foreign_key_insert", func(t *testing.T) {
+			exec(t, "CREATE TABLE parent_fk(id INT PRIMARY KEY)", -1)
+			exec(t, "INSERT INTO parent_fk VALUES (1)", 1)
+			exec(t, "CREATE TABLE child_fk(id INT PRIMARY KEY, pid INT, FOREIGN KEY(pid) REFERENCES parent_fk(id), CONSTRAINT ck_id CHECK (id>0))", -1)
+			// The single-row path has no input ordinal.
+			exec(t, "INSERT IGNORE INTO child_fk VALUES (2,2)", 0)
+			diagnostics(t, 1452, 1, 1)
+			exec(t, "INSERT IGNORE INTO child_fk VALUES (5,1)", 1)
+			diagnostics(t, 1452, 0, 0)
+			exec(t, "INSERT IGNORE INTO child_fk VALUES (1,1),(2,2),(3,NULL)", 2)
+			diagnostics(t, 1452, 1, 1, "foreign key constraint fails")
+			exec(t, "SET max_error_count=1", -1)
+			defer exec(t, "SET max_error_count=DEFAULT", -1)
+			// Retain the first rejected input even though the FK filter precedes dedup.
+			exec(t, "INSERT IGNORE INTO child_fk VALUES (1,1),(4,2),(-1,1)", 0)
+			diagnostics(t, 1062, 3, 1)
+			exec(t, "INSERT IGNORE INTO child_fk VALUES (4,2),(1,1),(-1,1)", 0)
+			diagnostics(t, 1452, 3, 1)
+		})
 		t.Run("named_check_insert", func(t *testing.T) {
 			exec(t, "CREATE TABLE booking(id INT PRIMARY KEY, starts INT NOT NULL, ends INT, CONSTRAINT ck_window CHECK (ends > starts))", -1)
 			exec(t, "INSERT IGNORE INTO booking VALUES(1,1,9),(2,3,2),(3,5,NULL),(4,6,8)", 3)
@@ -131,6 +150,7 @@ func TestIgnoreConstraintWarningsWire(t *testing.T) {
 			for _, stmt := range []string{
 				"INSERT IGNORE INTO assert_dst SELECT _check_constraint_assert(x > 0,'synthetic',TRUE) FROM assert_src",
 				"SELECT _check_constraint_assert(FALSE,'synthetic',TRUE)",
+				"SELECT _fk_ignore_check(FALSE, 1)",
 				"PREPARE ps_bad FROM 'SELECT _check_constraint_assert(FALSE,''synthetic'',TRUE)'",
 			} {
 				_, err := conn.ExecContext(ctx, stmt)
