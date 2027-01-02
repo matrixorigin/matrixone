@@ -178,6 +178,10 @@ func TestBuildSecondaryIndexDefs_OK(t *testing.T) {
 	require.Len(t, tblDefs, 3)
 	require.Equal(t, catalog.Ivfpq_TblType_Metadata, tblDefs[0].TableType)
 	require.Equal(t, catalog.Ivfpq_TblType_Storage, tblDefs[1].TableType)
+	storage := tblDefs[1]
+	require.Equal(t, []string{"index_id", "chunk_id", "tag"}, storage.Pkey.Names)
+	require.Equal(t, catalog.CPrimaryKeyColName, storage.Pkey.PkeyColName)
+	require.Same(t, storage.Cols[4], storage.Pkey.CompPkeyCol)
 	ignored := tblDefs[2]
 	require.Equal(t, catalog.IndexIgnored_TblType, ignored.TableType)
 	require.Equal(t, catalog.IndexIgnored_TblType, idxDefs[2].IndexAlgoTableType)
