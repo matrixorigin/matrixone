@@ -1846,6 +1846,127 @@ func Test_determineRevokeRole(t *testing.T) {
 	checkAccountPrivileges(t, &tree.RevokeRole{}, PrivilegeTypeManageGrants)
 }
 
+// TestSelectGrantScopes keeps the requested scope separate from the catalog
+// record. A view may use its own legacy table row, but must not inherit
+// table-wide permissions from that compatibility lookup.
+func TestSelectGrantScopes(t *testing.T) {
+	type scope struct {
+		object objectType
+		id     int64
+		level  privilegeLevelType
+	}
+	type target struct {
+		kind             tree.ObjectType
+		level            tree.PrivilegeLevelType
+		db, name         string
+		dbID, relationID int
+	}
+	tableGlobal := target{kind: tree.OBJECT_TYPE_TABLE, level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR}
+	viewGlobal := target{kind: tree.OBJECT_TYPE_VIEW, level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR}
+	dbTables := func(db string) target {
+		return target{tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR, db, "", 10001, 0}
+	}
+	table := func(db string) target {
+		return target{tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, db, "t1", 10002, 10001}
+	}
+	missing := target{tree.OBJECT_TYPE_TABLE, tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, "db", "missing_t", 10002, 0}
+	view := func(name string) target {
+		return target{tree.OBJECT_TYPE_VIEW, tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, "db", name, 10001, 10002}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		request target
+		grant   scope
+		allowed bool
+	}{
+		{"all tables cover database", dbTables("db"), scope{objectTypeTable, objectIDAll, privilegeLevelStarStar}, true},
+		{"database covers table", table("db"), scope{objectTypeTable, 10002, privilegeLevelDatabaseStar}, true},
+		{"database cannot grant globally", tableGlobal, scope{objectTypeTable, 10002, privilegeLevelDatabaseStar}, false},
+		{"table cannot grant globally", tableGlobal, scope{objectTypeTable, 10001, privilegeLevelDatabaseTable}, false},
+		{"other database cannot grant database", dbTables("db1"), scope{objectTypeTable, 10002, privilegeLevelDatabaseStar}, false},
+		{"other database cannot grant table", table("db1"), scope{objectTypeTable, 10003, privilegeLevelDatabaseStar}, false},
+		{"database covers view", view("v1"), scope{objectTypeView, 10001, privilegeLevelDatabaseStar}, true},
+		{"legacy table record covers its view", view("v2"), scope{objectTypeTable, 10002, privilegeLevelDatabaseTable}, true},
+		{"legacy database grant excludes view", view("v3"), scope{objectTypeTable, 10001, privilegeLevelDatabaseStar}, false},
+		{"global table grant excludes views", viewGlobal, scope{objectTypeTable, objectIDAll, privilegeLevelStarStar}, false},
+		{"view ownership covers view", view("v1"), scope{objectTypeView, 10002, privilegeLevelDatabaseTable}, true},
+		{"other view cannot grant view", view("v1"), scope{objectTypeView, 10003, privilegeLevelDatabaseTable}, false},
+		{"global covers missing table", missing, scope{objectTypeTable, objectIDAll, privilegeLevelStarStar}, true},
+		{"unrelated table excludes missing table", missing, scope{objectTypeTable, 10003, privilegeLevelDatabaseTable}, false},
+		{"global views cover view", view("v1"), scope{objectTypeView, objectIDAll, privilegeLevelStarStar}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh, stub := stubBackgroundExec()
+			defer stub.Reset()
+			req := tc.request
+			stmt := &tree.GrantPrivilege{
+				Privileges: []*tree.Privilege{{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT}},
+				ObjType:    req.kind,
+				Level:      &tree.PrivilegeLevel{Level: req.level, DbName: req.db, TabName: req.name},
+			}
+			ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(stmt))
+			ses.tenant = nonAdminTenant()
+			ctx := ses.GetTxnHandler().GetTxnCtx()
+			bh.init()
+			bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
+			if req.db != "" {
+				sql, err := getSqlForCheckDatabase(ctx, req.db)
+				require.NoError(t, err)
+				bh.sql2result[sql] = newMrsForCheckDatabase([][]interface{}{{req.dbID}})
+			}
+			if req.name != "" {
+				lookup := getSqlForCheckDatabaseTable
+				if req.kind == tree.OBJECT_TYPE_VIEW {
+					lookup = getSqlForCheckDatabaseView
+				}
+				sql, err := lookup(ctx, req.db, req.name)
+				require.NoError(t, err)
+				var rows [][]interface{}
+				if req.relationID != 0 {
+					rows = [][]interface{}{{req.relationID}}
+				}
+				bh.sql2result[sql] = newMrsForCheckDatabaseTable(rows)
+			}
+			priv, err := convertAstPrivilegeTypeToPrivilegeType(ctx, stmt.Privileges[0].Type, stmt.ObjType)
+			require.NoError(t, err)
+			require.Equal(t, PrivilegeTypeSelect, priv)
+			grantee := [][]interface{}{{ses.GetTenantInfo().GetDefaultRoleID()}}
+			record := func(key scope, rows [][]interface{}) {
+				sql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
+					int64(priv), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership), key.object, key.id, key.level)
+				bh.sql2result[sql] = newMrsForPrivilegeWGO(rows)
+			}
+			objects := []objectType{objectTypeTable}
+			if req.kind == tree.OBJECT_TYPE_VIEW {
+				objects = append(objects, objectTypeView)
+			}
+			for _, obj := range objects {
+				record(scope{obj, objectIDAll, privilegeLevelStarStar}, nil)
+				if req.dbID != 0 {
+					record(scope{obj, int64(req.dbID), privilegeLevelDatabaseStar}, nil)
+				}
+				if req.relationID != 0 {
+					record(scope{obj, int64(req.relationID), privilegeLevelDatabaseTable}, nil)
+				}
+			}
+			record(tc.grant, grantee)
+			// An unrestricted lookup would match an unrelated grant.
+			broad := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjType(
+				int64(priv), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership), objectTypeTable)
+			unscoped := getSqlForCheckRoleHasPrivilegeWGODependsOnPrivType(priv)
+			bh.sql2result[broad] = newMrsForPrivilegeWGO(grantee)
+			bh.sql2result[unscoped] = newMrsForPrivilegeWGO(grantee)
+
+			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
+			require.NoError(t, err)
+			require.Equal(t, tc.allowed, ok)
+			require.NotContains(t, strings.Join(bh.executedSQLs, "\n"), broad)
+			require.NotContains(t, bh.executedSQLs, unscoped)
+		})
+	}
+}
+
 func Test_determineGrantPrivilege(t *testing.T) {
 	convey.Convey("convert ast privilege", t, func() {
 		type arg struct {
@@ -2237,828 +2358,6 @@ func Test_determineGrantPrivilege(t *testing.T) {
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(ok, convey.ShouldBeFalse)
 		}
-	})
-
-	convey.Convey("grant privilege [ObjectType: Table] global star star covers database star", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR,
-				DbName: "db",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkSql, err := getSqlForCheckDatabase(ses.GetTxnHandler().GetTxnCtx(), "db")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkSql] = newMrsForCheckDatabase([][]interface{}{{10001}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-		objScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[objScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		globalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[globalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("grant privilege [ObjectType: Table] database star covers same database table", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "t1",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkTableSql, err := getSqlForCheckDatabaseTable(ctx, "db", "t1")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkTableSql] = newMrsForCheckDatabaseTable([][]interface{}{{10001}})
-		checkDbSql, err := getSqlForCheckDatabase(ctx, "db")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkDbSql] = newMrsForCheckDatabase([][]interface{}{{10002}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-		objScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10001, privilegeLevelDatabaseTable)
-		bh.sql2result[objScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		globalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[globalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		dbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseStar)
-		bh.sql2result[dbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("grant privilege [ObjectType: Table] database star does not cover global star star", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-		globalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[globalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		objTypeScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjType(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership), objectTypeTable)
-		bh.sql2result[objTypeScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-		unscopedSql := getSqlForCheckRoleHasPrivilegeWGODependsOnPrivType(privType)
-		bh.sql2result[unscopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
-
-	convey.Convey("grant privilege [ObjectType: Table] table grant option does not cover global star star", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-		globalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[globalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		objTypeScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjType(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership), objectTypeTable)
-		bh.sql2result[objTypeScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-		unscopedSql := getSqlForCheckRoleHasPrivilegeWGODependsOnPrivType(privType)
-		bh.sql2result[unscopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
-
-	convey.Convey("grant privilege [ObjectType: Table] other database star does not cover database star", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR,
-				DbName: "db1",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkSql, err := getSqlForCheckDatabase(ses.GetTxnHandler().GetTxnCtx(), "db1")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkSql] = newMrsForCheckDatabase([][]interface{}{{10001}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-		objScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[objScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		globalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[globalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		otherDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseStar)
-		bh.sql2result[otherDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
-
-	convey.Convey("grant privilege [ObjectType: Table] other database star does not cover database table", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db1",
-				TabName: "t1",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkTableSql, err := getSqlForCheckDatabaseTable(ctx, "db1", "t1")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkTableSql] = newMrsForCheckDatabaseTable([][]interface{}{{10001}})
-		checkDbSql, err := getSqlForCheckDatabase(ctx, "db1")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkDbSql] = newMrsForCheckDatabase([][]interface{}{{10002}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-		objScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10001, privilegeLevelDatabaseTable)
-		bh.sql2result[objScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		globalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[globalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		dbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseStar)
-		bh.sql2result[dbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		otherDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10003, privilegeLevelDatabaseStar)
-		bh.sql2result[otherDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
-
-	convey.Convey("grant privilege [ObjectType: View] database star covers same database view", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v1",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkViewSql, err := getSqlForCheckDatabaseView(ctx, "db", "v1")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkViewSql] = newMrsForCheckDatabaseTable([][]interface{}{{10002}})
-		checkDbSql, err := getSqlForCheckDatabase(ctx, "db")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkDbSql] = newMrsForCheckDatabase([][]interface{}{{10001}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-		viewObjScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[viewObjScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		viewGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[viewGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		viewDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[viewDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-		legacyObjScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[legacyObjScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[legacyGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[legacyDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("grant privilege [ObjectType: View] database scoped view grant succeeds on legacy table record only", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v2",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkViewSql, err := getSqlForCheckDatabaseView(ctx, "db", "v2")
-		require.NoError(t, err)
-		bh.sql2result[checkViewSql] = newMrsForCheckDatabaseTable([][]interface{}{{10002}})
-		checkDbSql, err := getSqlForCheckDatabase(ctx, "db")
-		require.NoError(t, err)
-		bh.sql2result[checkDbSql] = newMrsForCheckDatabase([][]interface{}{{10001}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		require.NoError(t, err)
-		viewObjScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[viewObjScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		viewGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[viewGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		viewDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[viewDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyObjScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[legacyObjScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-		legacyGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[legacyGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[legacyDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		require.NoError(t, err)
-		require.True(t, ok)
-	})
-
-	convey.Convey("grant privilege [ObjectType: View] legacy table database star does not cover view grant", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v3",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkViewSql, err := getSqlForCheckDatabaseView(ctx, "db", "v3")
-		require.NoError(t, err)
-		bh.sql2result[checkViewSql] = newMrsForCheckDatabaseTable([][]interface{}{{10002}})
-		checkDbSql, err := getSqlForCheckDatabase(ctx, "db")
-		require.NoError(t, err)
-		bh.sql2result[checkDbSql] = newMrsForCheckDatabase([][]interface{}{{10001}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		require.NoError(t, err)
-		viewObjScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[viewObjScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		viewGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[viewGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		viewDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[viewDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyObjScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[legacyObjScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[legacyGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[legacyDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		require.NoError(t, err)
-		require.False(t, ok)
-	})
-
-	convey.Convey("grant privilege [ObjectType: View] legacy table global star star does not cover view grant", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		require.NoError(t, err)
-		viewGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[viewGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[legacyGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		require.NoError(t, err)
-		require.False(t, ok)
-	})
-
-	convey.Convey("grant privilege [ObjectType: View] same database view ownership covers view grant", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v1",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkViewSql, err := getSqlForCheckDatabaseView(ctx, "db", "v1")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkViewSql] = newMrsForCheckDatabaseTable([][]interface{}{{10002}})
-		checkDbSql, err := getSqlForCheckDatabase(ctx, "db")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkDbSql] = newMrsForCheckDatabase([][]interface{}{{10001}})
-
-		ownershipObjSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(PrivilegeTypeSelect), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[ownershipObjSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-		ownershipGlobalSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(PrivilegeTypeSelect), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[ownershipGlobalSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		ownershipDbSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(PrivilegeTypeSelect), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[ownershipDbSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyObjSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(PrivilegeTypeSelect), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[legacyObjSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyGlobalSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(PrivilegeTypeSelect), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[legacyGlobalSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyDbSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(PrivilegeTypeSelect), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[legacyDbSql] = newMrsForPrivilegeWGO([][]interface{}{})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("grant privilege [ObjectType: View] other view grant option does not cover view grant", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v1",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkViewSql, err := getSqlForCheckDatabaseView(ctx, "db", "v1")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkViewSql] = newMrsForCheckDatabaseTable([][]interface{}{{10002}})
-		checkDbSql, err := getSqlForCheckDatabase(ctx, "db")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkDbSql] = newMrsForCheckDatabase([][]interface{}{{10001}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-		viewObjScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[viewObjScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		viewGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[viewGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		viewDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[viewDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		otherViewScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10003, privilegeLevelDatabaseTable)
-		bh.sql2result[otherViewScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-		legacyObjScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[legacyObjScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[legacyGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[legacyDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyOtherViewScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10003, privilegeLevelDatabaseTable)
-		bh.sql2result[legacyOtherViewScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-	})
-
-	convey.Convey("grant privilege [ObjectType: Table] missing table is allowed by global grant option", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "missing_t",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkTableSql, err := getSqlForCheckDatabaseTable(ctx, "db", "missing_t")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkTableSql] = newMrsForCheckDatabaseTable([][]interface{}{})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-
-		// Holding the global *.* grant option still authorizes the grant on a
-		// missing object; the obj_id-independent scope does not depend on the table.
-		globalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[globalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-		checkDbSql, err := getSqlForCheckDatabase(ctx, "db")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkDbSql] = newMrsForCheckDatabase([][]interface{}{{10002}})
-		dbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseStar)
-		bh.sql2result[dbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
-	})
-
-	convey.Convey("grant privilege [ObjectType: Table] missing table is not authorized by an unrelated same-type grant", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_TABLE,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "missing_t",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkTableSql, err := getSqlForCheckDatabaseTable(ctx, "db", "missing_t")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkTableSql] = newMrsForCheckDatabaseTable([][]interface{}{})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-
-		// Neither the global nor the db-wide scope grants this role grant option.
-		globalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[globalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		checkDbSql, err := getSqlForCheckDatabase(ctx, "db")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkDbSql] = newMrsForCheckDatabase([][]interface{}{{10002}})
-		dbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseStar)
-		bh.sql2result[dbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-
-		// The role only holds grant option on an unrelated same-type object. The
-		// obj_type-only query would return it, but it must not be consulted nor
-		// satisfy authorization for a missing object.
-		objTypeScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjType(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership), objectTypeTable)
-		bh.sql2result[objTypeScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeFalse)
-		convey.So(strings.Join(bh.executedSQLs, "\n"), convey.ShouldNotContainSubstring, objTypeScopedSql)
-	})
-
-	convey.Convey("grant privilege [ObjectType: View] global view star star covers database view", t, func() {
-		bh, bhStub := stubBackgroundExec()
-		defer bhStub.Reset()
-
-		stmt := &tree.GrantPrivilege{
-			Privileges: []*tree.Privilege{
-				{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT},
-			},
-			ObjType: tree.OBJECT_TYPE_VIEW,
-			Level: &tree.PrivilegeLevel{
-				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
-				DbName:  "db",
-				TabName: "v1",
-			},
-		}
-
-		priv := determinePrivilegeSetOfStatement(stmt)
-		ses := newPrivilegeSession(t, priv)
-		ses.tenant = nonAdminTenant()
-		ctx := ses.GetTxnHandler().GetTxnCtx()
-		bh.init()
-		bh.sql2result[getSqlForCheckUserGrantForAuthorization(1001, 1001)] = newMrsForCheckUserGrant([][]interface{}{{int64(1001), int64(1001), false}})
-
-		checkSql, err := getSqlForCheckDatabaseView(ctx, "db", "v1")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkSql] = newMrsForCheckDatabaseTable([][]interface{}{{10002}})
-		checkDbSql, err := getSqlForCheckDatabase(ctx, "db")
-		convey.So(err, convey.ShouldBeNil)
-		bh.sql2result[checkDbSql] = newMrsForCheckDatabase([][]interface{}{{10001}})
-
-		privType, err := convertAstPrivilegeTypeToPrivilegeType(context.TODO(), stmt.Privileges[0].Type, stmt.ObjType)
-		convey.So(err, convey.ShouldBeNil)
-		viewObjScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[viewObjScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		viewGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[viewGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{
-			{ses.GetTenantInfo().GetDefaultRoleID()},
-		})
-		viewDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeView, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[viewDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyObjScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10002, privilegeLevelDatabaseTable)
-		bh.sql2result[legacyObjScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyGlobalScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, objectIDAll, privilegeLevelStarStar)
-		bh.sql2result[legacyGlobalScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-		legacyDbScopedSql := getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(
-			int64(privType), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership),
-			objectTypeTable, 10001, privilegeLevelDatabaseStar)
-		bh.sql2result[legacyDbScopedSql] = newMrsForPrivilegeWGO([][]interface{}{})
-
-		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(ctx, ses, stmt)
-		convey.So(err, convey.ShouldBeNil)
-		convey.So(ok, convey.ShouldBeTrue)
 	})
 
 	convey.Convey("grant privilege [ObjectType: Database] same database grant option covers create table", t, func() {
