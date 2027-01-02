@@ -81,12 +81,18 @@ func (e *Engine) BoundEqualityRows(
 	bound := memoryRows
 	snapshotRows := bound
 	objects, blocks := 0, 0
-	value, useDomain := equalityDomainValue(table, column, filter, dataObjects, state.ApproxTombstoneObjectsNum())
+	tombstones := state.ApproxTombstoneObjectsNum()
+	memDeletes := uint64(state.ApproxInMemTombstones())
+	value, integer := int32EqualityValue(column, filter)
+	// Without deletes, block nonmatches can be charged directly. With
+	// historical versions they must first survive the live-key discounts.
+	direct := integer && tombstones == 0 && memDeletes == 0
+	useDomain := integer && canBoundLiveKeys(table, dataObjects, tombstones)
 	domain := equalityDomain{value: value}
 	var cold objectio.ObjectStats
 	var excluded uint64
 	match := matcher
-	if useDomain {
+	if direct || useDomain {
 		// Only look inside candidate blocks. Whole-block exclusions are
 		// already counted by MatchingBlockRows.
 		match = func(i int, block objectio.BlockObject) (bool, bool, error) {
@@ -105,6 +111,9 @@ func (e *Engine) BoundEqualityRows(
 		)
 		if !ok {
 			return uint64(stats.Rows()), 0, false
+		}
+		if direct {
+			return candidate - excluded, 0, true
 		}
 		return candidate, uint64(stats.Rows()) - candidate + excluded, true
 	}
@@ -139,7 +148,6 @@ func (e *Engine) BoundEqualityRows(
 		}
 	}
 	if useDomain && bound > 0 {
-		memDeletes := uint64(state.ApproxInMemTombstones())
 		if domain.prepareDiscounts(bound, memoryRows, memDeletes) &&
 			state.VisitVisibleTombstoneObjects(ctx, ts, domain.discount) == nil {
 			matches, width := domain.estimate(memoryRows, memDeletes)
@@ -210,14 +218,8 @@ type domainNonMatches struct {
 	rows int64 // proven nonmatches minus possible deletes, including on cold objects
 }
 
-func equalityDomainValue(table *plan.TableDef, column *plan.ColDef, filter *plan.Expr, data, tombstones int) (int64, bool) {
-	if data < 1 || data > equalityDomainObjects || tombstones < 1 || tombstones > equalityDomainObjects ||
-		table.Pkey == nil || table.ClusterBy != nil || len(table.Pkey.Names) != 1 ||
-		types.T(column.Typ.Id) != types.T_int32 {
-		return 0, false
-	}
-	pos, ok := table.Name2ColIndex[table.Pkey.PkeyColName]
-	if !ok || pos < 0 || int(pos) >= len(table.Cols) || table.Cols[pos] == nil || types.T(table.Cols[pos].Typ.Id) != types.T_int32 {
+func int32EqualityValue(column *plan.ColDef, filter *plan.Expr) (int64, bool) {
+	if types.T(column.Typ.Id) != types.T_int32 {
 		return 0, false
 	}
 	for _, a := range filter.GetF().GetArgs() {
@@ -228,6 +230,15 @@ func equalityDomainValue(table *plan.TableDef, column *plan.ColDef, filter *plan
 		}
 	}
 	return 0, false
+}
+
+func canBoundLiveKeys(table *plan.TableDef, data, tombstones int) bool {
+	if data < 1 || data > equalityDomainObjects || tombstones < 1 || tombstones > equalityDomainObjects ||
+		table.Pkey == nil || table.ClusterBy != nil || len(table.Pkey.Names) != 1 {
+		return false
+	}
+	pos, ok := table.Name2ColIndex[table.Pkey.PkeyColName]
+	return ok && pos >= 0 && int(pos) < len(table.Cols) && table.Cols[pos] != nil && types.T(table.Cols[pos].Typ.Id) == types.T_int32
 }
 
 // Each match above the minimum consumes at least (value-min) of the
