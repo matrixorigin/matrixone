@@ -14,6 +14,8 @@
 
 package rscthrottler
 
+import "math"
+
 // WithMemorySampleForTesting gives a caller an isolated coordinator and a fixed
 // physical sample. Cross-package admission tests can exercise the real policy
 // without borrowing the test host's RAM or another test's reservations.
@@ -23,5 +25,7 @@ func WithMemorySampleForTesting(total, rss int64) MemThrottlerOption {
 		c.readSample = func() memorySample { return memorySample{total: total, rss: rss} }
 		c.reclaim = func(*memThrottler) {}
 		m.coordinator = c
+		// Do not replace the fixed RSS with the test process's RSS in Available.
+		m.mergeAvailDebounce.Store(math.MaxInt64)
 	}
 }

@@ -55,6 +55,7 @@ var ErrMergeSchedulerStopped = moerr.NewInternalErrorNoCtx("merge scheduler stop
 type mergeTask struct {
 	objs                []*objectio.ObjectStats
 	resolveNamedObjects bool
+	autoL0              bool
 	kind                taskHostKind
 	isTombstone         bool
 	level               int8
@@ -2035,12 +2036,40 @@ func (a *MergeScheduler) doSchedTrigger(
 	return admitted || (skippedVacuum && !selectedOneShot)
 }
 
+// Gathering sizes a batch against two thirds of raw Available(), whereas
+// Acquire deducts outstanding reservations from the aggregate two-thirds
+// budget. Under sustained load a fresh gather can keep picking the same
+// inadmissible batch. Only ordinary L0 work can leave a suffix for a later
+// scan. Treat the denial's remaining budget as a hint, never as a grant.
+func acquireMergeTask(rc rscthrottler.RSCThrottler, task mergeTask) (mergeTask, bool) {
+	left, granted := rc.Acquire(int64(task.eSize))
+	if granted || !task.autoL0 || left <= 0 || left >= int64(task.eSize) {
+		return task, granted
+	}
+	for n := len(task.objs); n > 2; {
+		n = max(2, n/2)
+		objs := task.objs[:n]
+		estimate := mergesort.EstimateMergeSize(IterStats(objs))
+		if int64(estimate) > left {
+			continue
+		}
+		if _, ok := rc.Acquire(int64(estimate)); !ok {
+			break
+		}
+		task.note += fmt.Sprintf("(admission reduce %d)", len(task.objs)-n)
+		task.objs, task.eSize, task.oSize = objs, estimate, sumOsize(objs)
+		return task, true
+	}
+	return task, false
+}
+
 // Admit tasks using the shared reservation lifecycle. The caller decides
 // whether a denied task needs an exact manual retry or only a fresh scan.
 func (a *MergeScheduler) admitTasks(supp *todoSupporter, tasks []mergeTask, now time.Time, onDenied func(mergeTask)) (admitted, denied bool) {
 	rc := a.rc
 	for _, task := range tasks {
-		if _, granted := rc.Acquire(int64(task.eSize)); !granted {
+		task, granted := acquireMergeTask(rc, task)
+		if !granted {
 			denied = true
 			if onDenied != nil {
 				onDenied(task)
@@ -2288,6 +2317,9 @@ func (p *launchPad) gatherByTrigger(ctx context.Context,
 		p.logGather(l0, len(l0Tasks), elapsed)
 	}
 	if len(l0Tasks) > 0 {
+		for i := range l0Tasks {
+			l0Tasks[i].autoL0 = !trigger.byUser && len(trigger.assigns) == 0
+		}
 		p.revisedResults = append(p.revisedResults, controlTaskMemInPlace(l0Tasks, rc, 2)...)
 	}
 	if trigger.ln != nil {
