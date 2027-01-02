@@ -66,6 +66,12 @@ select _wstart, _wend, max(col2), min(col2) from time_window03 where ts > '2020-
 ➤ _wstart[93,64,0]  ¦  _wend[93,64,0]  ¦  max(col2)[4,32,0]  ¦  min(col2)[4,32,0]  𝄀
 2019-12-08 00:00:00  ¦  2020-03-17 00:00:00  ¦  24  ¦  20  𝄀
 2021-01-11 00:00:00  ¦  2021-04-21 00:00:00  ¦  12  ¦  12
+select _wstart, _wend, max(col2) from time_window03 interval(ts, 106751992, day);
+invalid argument interval, bad value 106751992
+select * from (select _wstart, _wend, max(col2) as peak from time_window03 interval(ts, 106751991, day) sliding(500000, day) limit 3) w order by _wstart;
+➤ _wstart[93,64,0]  ¦  _wend[93,64,0]  ¦  peak[4,32,0]  𝄀
+0001-01-01 00:00:00  ¦  null  ¦  34  𝄀
+1369-12-15 00:00:00  ¦  null  ¦  34
 drop table time_window03;
 drop table if exists time_window04;
 create table time_window04 (ts timestamp primary key, col2 char, col3 varchar(10), col4 text);
