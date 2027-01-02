@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"math/bits"
 	"slices"
 	"sort"
 	"strconv"
@@ -2357,89 +2356,59 @@ func TimestampAddString(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	return nil
 }
 
-// Conv: CONV(N, from_base, to_base) - Converts numbers between different number bases
-// N can be a string or numeric type
-// from_base and to_base must be integers between 2 and 36
-// Returns a string representation of N in to_base
-func Conv(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	// Get base parameters (must be constants)
+// Conv converts a number or a string between constant bases.
+func Conv(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	if !ivecs[1].IsConst() || !ivecs[2].IsConst() {
 		return moerr.NewInvalidArg(proc.Ctx, "conv bases", "not constant")
 	}
-
-	fromBaseVec := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1])
-	toBaseVec := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2])
-
-	fromBase, null1 := fromBaseVec.GetValue(0)
-	toBase, null2 := toBaseVec.GetValue(0)
-
-	if null1 || null2 {
-		// If bases are NULL, return NULL for all rows
-		for i := uint64(0); i < uint64(length); i++ {
-			if err = rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-		}
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if length == 0 || selectList.IgnoreAllRow() || ivecs[0].IsConstNull() || ivecs[1].IsConstNull() || ivecs[2].IsConstNull() {
+		rs.SetNullResult(uint64(length))
+		return nil
+	}
+	fromBase, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1]).GetValue(0)
+	toBase, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2]).GetValue(0)
+	from, to := absInt64(fromBase), absInt64(toBase)
+	if from < 2 || from > 36 || to < 2 || to > 36 {
+		rs.SetNullResult(uint64(length))
 		return nil
 	}
 
-	absFromBase := absInt64(fromBase)
-	absToBase := absInt64(toBase)
-
-	// Invalid bases return NULL.
-	if absFromBase < 2 || absFromBase > 36 || absToBase < 2 || absToBase > 36 {
-		for i := uint64(0); i < uint64(length); i++ {
-			if err = rs.AppendBytes(nil, true); err != nil {
+	read, err := newConvReader(ivecs[0], fromBase, proc)
+	if err != nil {
+		return err
+	}
+	// A signed base-2 result needs at most a sign and 64 digits.
+	var buf [65]byte
+	for i := uint64(0); i < uint64(length); i++ {
+		null := selectList.Contains(i)
+		var value uint64
+		if !null {
+			value, null, err = read(i)
+			if err != nil {
 				return err
 			}
 		}
-		return nil
+		out := buf[:0]
+		if !null {
+			if toBase < 0 {
+				out = strconv.AppendInt(out, int64(value), int(to))
+			} else {
+				out = strconv.AppendUint(out, value, int(to))
+			}
+			if to > 10 {
+				for j, ch := range out {
+					if ch >= 'a' {
+						out[j] = ch - ('a' - 'A')
+					}
+				}
+			}
+		}
+		if err := rs.AppendBytes(out, null); err != nil {
+			return err
+		}
 	}
-
-	// Handle different input types for N
-	// MySQL behavior:
-	// - For numeric types: always treat as base 10, regardless of from_base
-	// - For string types: parse according to from_base
-	inputType := ivecs[0].GetType()
-	switch inputType.Oid {
-	case types.T_char, types.T_varchar, types.T_text:
-		return convString(ivecs[0], fromBase, toBase, rs, length, selectList)
-	case types.T_int8, types.T_int16, types.T_int32, types.T_int64:
-		// Numeric types are always treated as base 10
-		switch inputType.Oid {
-		case types.T_int8:
-			return convInt8Direct(ivecs[0], toBase, rs, length, selectList)
-		case types.T_int16:
-			return convInt16Direct(ivecs[0], toBase, rs, length, selectList)
-		case types.T_int32:
-			return convInt32Direct(ivecs[0], toBase, rs, length, selectList)
-		default:
-			return convInt64Direct(ivecs[0], toBase, rs, length, selectList)
-		}
-	case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
-		// Numeric types are always treated as base 10
-		switch inputType.Oid {
-		case types.T_uint8:
-			return convUint8Direct(ivecs[0], toBase, rs, length, selectList)
-		case types.T_uint16:
-			return convUint16Direct(ivecs[0], toBase, rs, length, selectList)
-		case types.T_uint32:
-			return convUint32Direct(ivecs[0], toBase, rs, length, selectList)
-		default:
-			return convUint64Direct(ivecs[0], toBase, rs, length, selectList)
-		}
-	case types.T_float32, types.T_float64:
-		// Numeric types are always treated as base 10
-		if inputType.Oid == types.T_float32 {
-			return convFloat32Direct(ivecs[0], toBase, rs, length, selectList)
-		}
-		return convFloat64Direct(ivecs[0], toBase, rs, length, selectList)
-	default:
-		// For other types, try to convert to string first
-		return convString(ivecs[0], fromBase, toBase, rs, length, selectList)
-	}
+	return nil
 }
 
 func absInt64(v int64) int64 {
@@ -2449,405 +2418,163 @@ func absInt64(v int64) int64 {
 	return v
 }
 
-func formatUnsignedToBase(val uint64, toBase int64) string {
-	base := absInt64(toBase)
-	if toBase < 0 {
-		signedVal := int64(bits.ReverseBytes64(bits.ReverseBytes64(val)))
-		return strings.ToUpper(strconv.FormatInt(signedVal, int(base)))
-	}
-	return strings.ToUpper(strconv.FormatUint(val, int(base)))
-}
+type convReader func(row uint64) (value uint64, null bool, err error)
 
-func convString(nVec *vector.Vector, fromBase, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionStrParameter(nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		nStr, null := nParam.GetStrValue(i)
+func convFixed[T types.FixedSizeTExceptStrType](input *vector.Vector, convert func(T) uint64) convReader {
+	param := vector.GenerateFunctionFixedTypeParameter[T](input)
+	return func(row uint64) (uint64, bool, error) {
+		v, null := param.GetValue(row)
 		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+			return 0, true, nil
 		}
-		if len(strings.TrimSpace(string(nStr))) == 0 {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		signedVal, unsignedVal, signed, err := parseConvStrictString(string(nStr), fromBase)
-		if err != nil {
-			return err
-		}
-		if signed {
-			if err := rs.AppendBytes([]byte(formatSignedToBase(signedVal, toBase)), false); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := rs.AppendBytes([]byte(formatUnsignedToBase(unsignedVal, toBase)), false); err != nil {
-			return err
-		}
+		return convert(v), false, nil
 	}
-	return nil
 }
 
-func formatSignedToBase(val int64, toBase int64) string {
-	base := absInt64(toBase)
-	if toBase < 0 {
-		return strings.ToUpper(strconv.FormatInt(val, int(base)))
-	}
-	if val < 0 {
-		return strings.ToUpper(strconv.FormatUint(uint64(val), int(base)))
-	}
-	return strings.ToUpper(strconv.FormatInt(val, int(base)))
+// Integer and floating-point inputs on 4.2-dev supply their value directly.
+// Truncate floats through int64 before interpreting the bits as unsigned.
+func convNumber[T types.BuiltinNumber](input *vector.Vector) convReader {
+	return convFixed(input, func(v T) uint64 { return uint64(int64(v)) })
 }
 
-func parseConvStrictString(n string, fromBase int64) (int64, uint64, bool, error) {
-	s := strings.TrimSpace(n)
-	if len(s) == 0 {
-		return 0, 0, false, nil
+func convDecimal[T types.DecimalWithFormat](input *vector.Vector, fromBase int64) convReader {
+	scale := input.GetType().Scale
+	return convFixed(input, func(v T) uint64 {
+		value, _ := parseConvDigits(v.Format(scale), fromBase)
+		return value
+	})
+}
+
+func newConvReader(input *vector.Vector, fromBase int64, proc *process.Process) (convReader, error) {
+	oid := input.GetType().Oid
+	if oid.IsMySQLString() {
+		param := vector.GenerateFunctionStrParameter(input)
+		return func(row uint64) (uint64, bool, error) {
+			data, null := param.GetStrValue(row)
+			if null {
+				return 0, true, nil
+			}
+			raw := functionUtil.QuickBytesToStr(data)
+			s := strings.TrimSpace(raw)
+			if s == "" {
+				return 0, true, nil
+			}
+			value, valid := parseConvDigits(s, fromBase)
+			if !valid {
+				return 0, false, moerr.NewInvalidInputNoCtxf("invalid conv input %q for base %d", raw, absInt64(fromBase))
+			}
+			return value, false, nil
+		}, nil
 	}
 
-	base := int(absInt64(fromBase))
-	signOffset := 0
-	if strings.HasPrefix(s, "-") || strings.HasPrefix(s, "+") {
-		signOffset = 1
+	temporal := func(n int64) uint64 {
+		if fromBase == 10 || fromBase == -10 {
+			return uint64(n)
+		}
+		value, _ := parseConvDigits(strconv.FormatInt(n, 10), fromBase)
+		return value
 	}
-	if signOffset == len(s) {
-		return 0, 0, false, moerr.NewInvalidInputNoCtxf("invalid conv input %q for base %d", n, base)
+	switch oid {
+	case types.T_int8:
+		return convNumber[int8](input), nil
+	case types.T_int16:
+		return convNumber[int16](input), nil
+	case types.T_int32:
+		return convNumber[int32](input), nil
+	case types.T_int64:
+		return convNumber[int64](input), nil
+	case types.T_uint8:
+		return convNumber[uint8](input), nil
+	case types.T_uint16:
+		return convNumber[uint16](input), nil
+	case types.T_uint32:
+		return convNumber[uint32](input), nil
+	case types.T_uint64, types.T_bit:
+		return convNumber[uint64](input), nil
+	case types.T_float32:
+		return convNumber[float32](input), nil
+	case types.T_float64:
+		return convNumber[float64](input), nil
+	case types.T_bool:
+		return convFixed(input, func(v bool) uint64 {
+			if v {
+				return 1
+			}
+			return 0
+		}), nil
+	case types.T_decimal64:
+		return convDecimal[types.Decimal64](input, fromBase), nil
+	case types.T_decimal128:
+		return convDecimal[types.Decimal128](input, fromBase), nil
+	case types.T_decimal256:
+		return convDecimal[types.Decimal256](input, fromBase), nil
+	case types.T_date:
+		return convFixed(input, func(v types.Date) uint64 { return temporal(int64(v.Year())) }), nil
+	case types.T_datetime:
+		return convFixed(input, func(v types.Datetime) uint64 { return temporal(int64(v.Year())) }), nil
+	case types.T_timestamp:
+		zone := time.Local
+		if session := proc.GetSessionInfo(); session != nil && session.TimeZone != nil {
+			zone = session.TimeZone
+		}
+		return convFixed(input, func(v types.Timestamp) uint64 { return temporal(int64(v.ToDatetime(zone).Year())) }), nil
+	case types.T_time:
+		return convFixed(input, func(v types.Time) uint64 { return temporal(v.Hour()) }), nil
+	case types.T_year:
+		return convFixed(input, func(v types.MoYear) uint64 { return temporal(v.ToInt64()) }), nil
+	default:
+		return nil, moerr.NewInvalidArg(proc.Ctx, "function conv", oid)
 	}
-	for _, ch := range s[signOffset:] {
-		var digit int
+}
+
+// parseConvDigits returns the integer prefix and whether it consumed the entire
+// input. Text requires a complete parse. DECIMAL stops at the decimal point.
+func parseConvDigits(s string, fromBase int64) (uint64, bool) {
+	negative := strings.HasPrefix(s, "-")
+	if negative || strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
+	base := uint64(absInt64(fromBase))
+	limit := uint64(math.MaxUint64)
+	if fromBase < 0 {
+		limit = math.MaxInt64
+		if negative {
+			limit++
+		}
+	}
+
+	// Negative unsigned input wraps modulo 2^64. Other inputs saturate,
+	// but remaining digits still need validation after overflow.
+	wrap := negative && fromBase > 0
+	cutoff, last := limit/base, limit%base
+	var value uint64
+	i := 0
+	for ; i < len(s); i++ {
+		ch := s[i]
+		var digit uint64
 		switch {
 		case ch >= '0' && ch <= '9':
-			digit = int(ch - '0')
+			digit = uint64(ch - '0')
 		case ch >= 'A' && ch <= 'Z':
-			digit = int(ch-'A') + 10
+			digit = uint64(ch-'A') + 10
 		case ch >= 'a' && ch <= 'z':
-			digit = int(ch-'a') + 10
+			digit = uint64(ch-'a') + 10
 		default:
-			return 0, 0, false, moerr.NewInvalidInputNoCtxf("invalid conv input %q for base %d", n, base)
+			digit = base
 		}
 		if digit >= base {
-			return 0, 0, false, moerr.NewInvalidInputNoCtxf("invalid conv input %q for base %d", n, base)
+			break
+		}
+		if !wrap && (value > cutoff || value == cutoff && digit > last) {
+			value = limit
+		} else {
+			value = value*base + digit
 		}
 	}
-
-	if fromBase < 0 {
-		val, err := strconv.ParseInt(s, base, 64)
-		if err != nil {
-			if numErr, ok := err.(*strconv.NumError); ok && numErr.Err == strconv.ErrRange {
-				if strings.HasPrefix(s, "-") {
-					return math.MinInt64, 0, true, nil
-				}
-				return math.MaxInt64, 0, true, nil
-			}
-			return 0, 0, false, moerr.NewInvalidInputNoCtxf("invalid conv input %q for base %d", n, base)
-		}
-		return val, 0, true, nil
+	if negative {
+		value = -value
 	}
-
-	if strings.HasPrefix(s, "-") {
-		magnitudeStr := s[1:]
-		magnitude, ok := new(big.Int).SetString(magnitudeStr, base)
-		if !ok {
-			return 0, 0, false, moerr.NewInvalidInputNoCtxf("invalid conv input %q for base %d", n, base)
-		}
-		reduced := new(big.Int).Mod(magnitude, new(big.Int).Lsh(big.NewInt(1), 64))
-		return 0, uint64(0) - reduced.Uint64(), false, nil
-	}
-
-	s = strings.TrimPrefix(s, "+")
-
-	uval, err := strconv.ParseUint(s, base, 64)
-	if err != nil {
-		if numErr, ok := err.(*strconv.NumError); ok && numErr.Err == strconv.ErrRange {
-			return 0, math.MaxUint64, false, nil
-		}
-		return 0, 0, false, moerr.NewInvalidInputNoCtxf("invalid conv input %q for base %d", n, base)
-	}
-	return 0, uval, false, nil
-}
-
-func convInt8Direct(nVec *vector.Vector, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionFixedTypeParameter[int8](nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		n, null := nParam.GetValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		result := formatSignedToBase(int64(n), toBase)
-		if err := rs.AppendBytes([]byte(result), false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func convInt16Direct(nVec *vector.Vector, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionFixedTypeParameter[int16](nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		n, null := nParam.GetValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		result := formatSignedToBase(int64(n), toBase)
-		if err := rs.AppendBytes([]byte(result), false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func convInt32Direct(nVec *vector.Vector, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionFixedTypeParameter[int32](nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		n, null := nParam.GetValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		result := formatSignedToBase(int64(n), toBase)
-		if err := rs.AppendBytes([]byte(result), false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func convInt64Direct(nVec *vector.Vector, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionFixedTypeParameter[int64](nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		n, null := nParam.GetValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		result := formatSignedToBase(n, toBase)
-		if err := rs.AppendBytes([]byte(result), false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func convUint8Direct(nVec *vector.Vector, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionFixedTypeParameter[uint8](nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		n, null := nParam.GetValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		result := formatUnsignedToBase(uint64(n), toBase)
-		if err := rs.AppendBytes([]byte(result), false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func convUint16Direct(nVec *vector.Vector, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionFixedTypeParameter[uint16](nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		n, null := nParam.GetValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		result := formatUnsignedToBase(uint64(n), toBase)
-		if err := rs.AppendBytes([]byte(result), false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func convUint32Direct(nVec *vector.Vector, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionFixedTypeParameter[uint32](nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		n, null := nParam.GetValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		result := formatUnsignedToBase(uint64(n), toBase)
-		if err := rs.AppendBytes([]byte(result), false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func convUint64Direct(nVec *vector.Vector, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionFixedTypeParameter[uint64](nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		n, null := nParam.GetValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Convert uint64 to string in to_base
-		result := formatUnsignedToBase(n, toBase)
-		if err := rs.AppendBytes([]byte(result), false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func convFloat32Direct(nVec *vector.Vector, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionFixedTypeParameter[float32](nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		n, null := nParam.GetValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		result := formatSignedToBase(int64(n), toBase)
-		if err := rs.AppendBytes([]byte(result), false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func convFloat64Direct(nVec *vector.Vector, toBase int64, rs *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
-	nParam := vector.GenerateFunctionFixedTypeParameter[float64](nVec)
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		n, null := nParam.GetValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Convert float64 to int64 first (truncate), then to string in to_base
-		result := formatSignedToBase(int64(n), toBase)
-		if err := rs.AppendBytes([]byte(result), false); err != nil {
-			return err
-		}
-	}
-	return nil
+	return value, i > 0 && i == len(s)
 }
 
 // AddTime: ADDTIME(expr1, expr2) - Adds expr2 (time) to expr1 (time or datetime)

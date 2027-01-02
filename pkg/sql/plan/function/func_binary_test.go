@@ -511,202 +511,108 @@ func TestConvertTzOffsetBounds(t *testing.T) {
 	}
 }
 
+func newConvTestProcess(t *testing.T) *process.Process {
+	t.Helper()
+	proc := testutil.NewProcess(t)
+	mp := proc.Mp()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, mp.OnHeapCurrNB())
+	})
+	return proc
+}
+
 func TestConvSemantics(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-
-	cases := []struct {
-		name   string
-		inputs []FunctionTestInput
-		expect FunctionTestResult
+	proc := newConvTestProcess(t)
+	base := func(n int64) FunctionTestInput { return constValue(types.T_int64, n) }
+	for _, tc := range []struct {
+		name     string
+		input    FunctionTestInput
+		from, to int64
+		want     []string
 	}{
-		{
-			name: "uppercase output",
-			inputs: []FunctionTestInput{
-				varcharCol("255"),
-				constColumn(types.T_int64, []int64{10}),
-				constColumn(types.T_int64, []int64{16}),
-			},
-			expect: wantColumn(types.T_varchar, []string{"FF"}),
-		},
-		{
-			name: "null base returns null",
-			inputs: []FunctionTestInput{
-				varcharCol("10"),
-				constColumn(types.T_int64, []int64{0}, 0),
-				constColumn(types.T_int64, []int64{16}),
-			},
-			expect: wantColumn(types.T_varchar, []string{""}, 0),
-		},
-		{
-			name: "invalid base returns null",
-			inputs: []FunctionTestInput{
-				varcharCol("10"),
-				constColumn(types.T_int64, []int64{1}),
-				constColumn(types.T_int64, []int64{16}),
-			},
-			expect: wantColumn(types.T_varchar, []string{""}, 0),
-		},
-		{
-			name: "negative from_base signed parse",
-			inputs: []FunctionTestInput{
-				varcharCol("-17"),
-				constColumn(types.T_int64, []int64{-10}),
-				constColumn(types.T_int64, []int64{16}),
-			},
-			expect: wantColumn(types.T_varchar, []string{"FFFFFFFFFFFFFFEF"}),
-		},
-		{
-			name: "negative to_base signed output",
-			inputs: []FunctionTestInput{
-				int64Col(-17),
-				constColumn(types.T_int64, []int64{10}),
-				constColumn(types.T_int64, []int64{-18}),
-			},
-			expect: wantColumn(types.T_varchar, []string{"-H"}),
-		},
-		{
-			name: "unsigned parse with negative to_base",
-			inputs: []FunctionTestInput{
-				varcharCol("ffffffffffffffff"),
-				constColumn(types.T_int64, []int64{16}),
-				constColumn(types.T_int64, []int64{-10}),
-			},
-			expect: wantColumn(types.T_varchar, []string{"-1"}),
-		},
-		{
-			name: "decimal overflow saturates to uint64 max",
-			inputs: []FunctionTestInput{
-				varcharCol("18446744073709551616"),
-				constColumn(types.T_int64, []int64{10}),
-				constColumn(types.T_int64, []int64{16}),
-			},
-			expect: wantColumn(types.T_varchar, []string{"FFFFFFFFFFFFFFFF"}),
-		},
-		{
-			name: "negative decimal overflow wraps modulo uint64",
-			inputs: []FunctionTestInput{
-				varcharCol("-18446744073709551616"),
-				constColumn(types.T_int64, []int64{10}),
-				constColumn(types.T_int64, []int64{16}),
-			},
-			expect: wantColumn(types.T_varchar, []string{"0"}),
-		},
-		{
-			name: "hex overflow saturates to uint64 max",
-			inputs: []FunctionTestInput{
-				varcharCol("10000000000000000"),
-				constColumn(types.T_int64, []int64{16}),
-				constColumn(types.T_int64, []int64{10}),
-			},
-			expect: wantColumn(types.T_varchar, []string{"18446744073709551615"}),
-		},
-		{
-			name: "plus prefixed unsigned above max int64",
-			inputs: []FunctionTestInput{
-				varcharCol("+9223372036854775808"),
-				constColumn(types.T_int64, []int64{10}),
-				constColumn(types.T_int64, []int64{16}),
-			},
-			expect: wantColumn(types.T_varchar, []string{"8000000000000000"}),
-		},
-		{
-			name: "plus prefixed unsigned near uint64 max",
-			inputs: []FunctionTestInput{
-				varcharCol("+18446744073709551614"),
-				constColumn(types.T_int64, []int64{10}),
-				constColumn(types.T_int64, []int64{16}),
-			},
-			expect: wantColumn(types.T_varchar, []string{"FFFFFFFFFFFFFFFE"}),
-		},
-		{
-			name: "plus prefixed unsigned hex max",
-			inputs: []FunctionTestInput{
-				varcharCol("+FFFFFFFFFFFFFFFF"),
-				constColumn(types.T_int64, []int64{16}),
-				constColumn(types.T_int64, []int64{10}),
-			},
-			expect: wantColumn(types.T_varchar, []string{"18446744073709551615"}),
-		},
-	}
-
-	for _, tc := range cases {
+		{"uppercase", varcharCol("255", "  +255  "), 10, 16, []string{"FF", "FF"}},
+		{"signed input", varcharCol("-17", "9223372036854775808", "-9223372036854775809"), -10, 16,
+			[]string{"FFFFFFFFFFFFFFEF", "7FFFFFFFFFFFFFFF", "8000000000000000"}},
+		{"signed output", int64Col(-17), 10, -18, []string{"-H"}},
+		{"unsigned to signed", varcharCol("ffffffffffffffff"), 16, -10, []string{"-1"}},
+		{"decimal overflow", varcharCol("18446744073709551616", "-18446744073709551616", "-18446744073709551617"), 10, 16,
+			[]string{"FFFFFFFFFFFFFFFF", "0", "FFFFFFFFFFFFFFFF"}},
+		{"hex overflow", varcharCol("10000000000000000", "+FFFFFFFFFFFFFFFF"), 16, 10,
+			[]string{"18446744073709551615", "18446744073709551615"}},
+		{"unsigned plus", varcharCol("+9223372036854775808", "+18446744073709551614"), 10, 16,
+			[]string{"8000000000000000", "FFFFFFFFFFFFFFFE"}},
+		{"long negative", varcharCol("-" + strings.Repeat("1", 4096)), 2, 10, []string{"1"}},
+		{"numeric", int64Col(12, math.MinInt64), 16, 10, []string{"12", "9223372036854775808"}},
+		{"text", varcharCol("12"), 16, 10, []string{"18"}},
+		{"unsigned", inputColumn(types.T_uint64, []uint64{math.MaxUint64}), 10, -10, []string{"-1"}},
+		{"float", inputColumn(types.T_float64, []float64{-17.9, 15.5}), 10, -16, []string{"-11", "F"}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			requireFunction(t, proc, Conv, tc.expect, tc.inputs...)
+			requireFunction(t, proc, Conv, wantColumn(types.T_varchar, tc.want), tc.input, base(tc.from), base(tc.to))
+		})
+	}
+	for _, from := range []FunctionTestInput{base(1), base(math.MinInt64), constColumn(types.T_int64, []int64{0}, 0)} {
+		requireFunction(t, proc, Conv, wantColumn(types.T_varchar, []string{"", ""}, 0, 1), varcharCol("10", "bad"), from, base(16))
+	}
+	for _, s := range []string{"+", "g", "10xyz", "184467440737095516160000x"} {
+		require.ErrorContains(t, requireFunctionError(t, proc, Conv, types.T_varchar, varcharCol(s), base(10), base(16)), "invalid conv input")
+	}
+	requireFunctionError(t, proc, Conv, types.T_varchar, varcharCol("2"), base(2), base(10))
+}
+
+func TestConvFixedInputs(t *testing.T) {
+	proc := newConvTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.FixedZone("+08:00", 8*60*60)
+	ts, err := types.ParseTimestamp(time.UTC, "2023-12-31 20:00:00", 0)
+	require.NoError(t, err)
+	d, err := types.ParseDecimal128("9007199254740993.99", 20, 2)
+	require.NoError(t, err)
+	wide, err := types.ParseDecimal256("-15.99", 40, 2)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		in   FunctionTestInput
+		from int64
+		want string
+	}{
+		{inputColumn(types.T_bool, []bool{true}), 10, "1"},
+		{inputColumn(types.T_bit, []uint64{15}), 2, "15"},
+		{NewFunctionTestInput(types.New(types.T_decimal64, 4, 1), []types.Decimal64{155}, nil), 16, "21"},
+		{NewFunctionTestInput(types.New(types.T_decimal128, 20, 2), []types.Decimal128{d}, nil), 10, "9007199254740993"},
+		{NewFunctionTestInput(types.New(types.T_decimal256, 40, 2), []types.Decimal256{wide}, nil), 10, "-15"},
+		{inputColumn(types.T_timestamp, []types.Timestamp{ts}), 10, "2024"},
+		{inputColumn(types.T_year, []types.MoYear{2024}), 16, "8228"},
+	} {
+		t.Run(tc.in.typ.String(), func(t *testing.T) {
+			requireFunction(t, proc, Conv, wantColumn(types.T_varchar, []string{tc.want}), tc.in,
+				constValue(types.T_int64, tc.from), constValue(types.T_int64, int64(-10)))
 		})
 	}
 }
 
-func TestConvInvalidInputReturnsError(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-
-	cases := []struct {
-		name  string
-		value string
-		base  int64
-	}{
-		{name: "invalid character", value: "g", base: 16},
-		{name: "prefix truncation", value: "10xyz", base: 10},
-		{name: "invalid digit for base", value: "2", base: 2},
+func TestConvSelection(t *testing.T) {
+	proc := newConvTestProcess(t)
+	inputs := []FunctionTestInput{
+		inputColumn(types.T_varchar, []string{"", "bad", "  ", "1", "255"}, 3),
+		constValue(types.T_int64, int64(10)), constValue(types.T_int64, int64(16)),
 	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			requireFunction(t, proc, Conv,
-				NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, nil),
-				varcharCol(tc.value),
-				constColumn(types.T_int64, []int64{tc.base}),
-				constColumn(types.T_int64, []int64{16}))
-		})
-	}
+	want := wantColumn(types.T_varchar, []string{"", "", "", "", "FF"}, 0, 1, 2, 3)
+	mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true, true, true}}
+	c := NewFunctionTestCase(proc, inputs, want, Conv).WithSelectList(mask)
+	ok, info := c.RunAndFree()
+	require.True(t, ok, info)
 }
 
-func TestConvTypeCheckAcceptsNullBase(t *testing.T) {
-	_, err := GetFunctionByName(context.Background(), "conv", []types.Type{
-		types.T_varchar.ToType(),
-		types.T_any.ToType(),
-		types.T_int64.ToType(),
-	})
-	require.NoError(t, err)
-
-	_, err = GetFunctionByName(context.Background(), "conv", []types.Type{
-		types.T_varchar.ToType(),
-		types.T_int64.ToType(),
-		types.T_any.ToType(),
-	})
-	require.NoError(t, err)
-}
-
-func TestParseConvStrictStringEdgeCases(t *testing.T) {
-	t.Run("empty string returns zero values without error", func(t *testing.T) {
-		signedVal, unsignedVal, signed, err := parseConvStrictString("", 10)
+func TestConvTypeCheck(t *testing.T) {
+	v, n, null := types.T_varchar.ToType(), types.T_int64.ToType(), types.T_any.ToType()
+	for _, args := range [][]types.Type{{v, null, n}, {v, n, null}, {null, n, n}} {
+		_, err := GetFunctionByName(context.Background(), "conv", args)
 		require.NoError(t, err)
-		require.Equal(t, int64(0), signedVal)
-		require.Equal(t, uint64(0), unsignedVal)
-		require.False(t, signed)
-	})
-
-	t.Run("sign only is invalid", func(t *testing.T) {
-		_, _, _, err := parseConvStrictString("+", 10)
-		require.Error(t, err)
-	})
-
-	t.Run("negative base positive overflow saturates to max int64", func(t *testing.T) {
-		signedVal, unsignedVal, signed, err := parseConvStrictString("9223372036854775808", -10)
-		require.NoError(t, err)
-		require.True(t, signed)
-		require.Equal(t, int64(math.MaxInt64), signedVal)
-		require.Equal(t, uint64(0), unsignedVal)
-	})
-
-	t.Run("negative base negative overflow saturates to min int64", func(t *testing.T) {
-		signedVal, unsignedVal, signed, err := parseConvStrictString("-9223372036854775809", -10)
-		require.NoError(t, err)
-		require.True(t, signed)
-		require.Equal(t, int64(math.MinInt64), signedVal)
-		require.Equal(t, uint64(0), unsignedVal)
-	})
+	}
+	_, err := GetFunctionByName(context.Background(), "conv", []types.Type{types.T_uuid.ToType(), n, n})
+	require.Error(t, err)
 }
 
 func initFormatTestCase() []functionCase {
