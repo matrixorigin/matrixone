@@ -21,252 +21,50 @@ import (
 )
 
 var supportedWindowInNewFramework = []FuncNew{
-	{
-		functionId: RANK,
-		class:      plan.Function_WIN_ORDER,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 0 {
-				return newCheckResultWithSuccess(0)
+	orderWindow(RANK, "rank", 0, aggexec.SingleWindowReturnType),
+	orderWindow(ROW_NUMBER, "row_number", 0, aggexec.SingleWindowReturnType),
+	orderWindow(DENSE_RANK, "dense_rank", 0, aggexec.SingleWindowReturnType),
+	orderWindow(PERCENT_RANK, "percent_rank", 0, fixedResult(types.T_float64)),
+	orderWindow(NTILE, "ntile", 1, aggexec.SingleWindowReturnType),
+	orderWindow(CUME_DIST, "cume_dist", 0, aggexec.CumeDistReturnType),
+	valueWindow(LAG, "lag", 1, 3),
+	valueWindow(LEAD, "lead", 1, 3),
+	valueWindow(FIRST_VALUE, "first_value", 1, 1),
+	valueWindow(LAST_VALUE, "last_value", 1, 1),
+	valueWindow(NTH_VALUE, "nth_value", 2, 2),
+}
+
+func orderWindow(id int, name string, arity int, result func([]types.Type) types.Type) FuncNew {
+	return FuncNew{
+		functionId: id, class: plan.Function_WIN_ORDER, layout: STANDARD_FUNCTION,
+		checkFn: func(_ []overload, inputs []types.Type) checkResult {
+			if len(inputs) != arity {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
 			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
+			return newCheckResultWithSuccess(0)
 		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType:    aggexec.SingleWindowReturnType,
-				aggName:    "rank",
-			},
-		},
-	},
-	{
-		functionId: ROW_NUMBER,
-		class:      plan.Function_WIN_ORDER,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 0 {
-				return newCheckResultWithSuccess(0)
+		Overloads: []overload{{isWin: true, aggName: name, retType: result}},
+	}
+}
+
+func valueWindow(id int, name string, minArgs, maxArgs int) FuncNew {
+	return FuncNew{
+		functionId: id, class: plan.Function_WIN_VALUE, layout: STANDARD_FUNCTION,
+		checkFn: func(_ []overload, inputs []types.Type) checkResult {
+			if len(inputs) < minArgs || len(inputs) > maxArgs {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
 			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
+			return checkValueWindowDomain(inputs)
 		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType:    aggexec.SingleWindowReturnType,
-				aggName:    "row_number",
-			},
-		},
-	},
-	{
-		functionId: DENSE_RANK,
-		class:      plan.Function_WIN_ORDER,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 0 {
-				return newCheckResultWithSuccess(0)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType:    aggexec.SingleWindowReturnType,
-				aggName:    "dense_rank",
-			},
-		},
-	},
-	{
-		functionId: PERCENT_RANK,
-		class:      plan.Function_WIN_ORDER,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 0 {
-				return newCheckResultWithSuccess(0)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType: func(_ []types.Type) types.Type {
-					return types.T_float64.ToType()
-				},
-				aggName: "percent_rank",
-			},
-		},
-	},
-	{
-		functionId: NTILE,
-		class:      plan.Function_WIN_ORDER,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 1 {
-				return newCheckResultWithSuccess(0)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType:    aggexec.SingleWindowReturnType,
-				aggName:    "ntile",
-			},
-		},
-	},
-	{
-		functionId: CUME_DIST,
-		class:      plan.Function_WIN_ORDER,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 0 {
-				return newCheckResultWithSuccess(0)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType:    aggexec.CumeDistReturnType,
-				aggName:    "cume_dist",
-			},
-		},
-	},
-	// LAG window function
-	{
-		functionId: LAG,
-		class:      plan.Function_WIN_VALUE,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			// LAG(expr) or LAG(expr, offset) or LAG(expr, offset, default)
-			if len(inputs) >= 1 && len(inputs) <= 3 {
-				return checkValueWindowDomain(inputs)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType: func(parameters []types.Type) types.Type {
-					// Return type is the same as the first parameter
-					if len(parameters) > 0 {
-						return parameters[0]
-					}
-					return types.T_any.ToType()
-				},
-				aggName: "lag",
-			},
-		},
-	},
-	// LEAD window function
-	{
-		functionId: LEAD,
-		class:      plan.Function_WIN_VALUE,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			// LEAD(expr) or LEAD(expr, offset) or LEAD(expr, offset, default)
-			if len(inputs) >= 1 && len(inputs) <= 3 {
-				return checkValueWindowDomain(inputs)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType: func(parameters []types.Type) types.Type {
-					// Return type is the same as the first parameter
-					if len(parameters) > 0 {
-						return parameters[0]
-					}
-					return types.T_any.ToType()
-				},
-				aggName: "lead",
-			},
-		},
-	},
-	// FIRST_VALUE window function
-	{
-		functionId: FIRST_VALUE,
-		class:      plan.Function_WIN_VALUE,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 1 {
-				return checkValueWindowDomain(inputs)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType: func(parameters []types.Type) types.Type {
-					if len(parameters) > 0 {
-						return parameters[0]
-					}
-					return types.T_any.ToType()
-				},
-				aggName: "first_value",
-			},
-		},
-	},
-	// LAST_VALUE window function
-	{
-		functionId: LAST_VALUE,
-		class:      plan.Function_WIN_VALUE,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 1 {
-				return checkValueWindowDomain(inputs)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType: func(parameters []types.Type) types.Type {
-					if len(parameters) > 0 {
-						return parameters[0]
-					}
-					return types.T_any.ToType()
-				},
-				aggName: "last_value",
-			},
-		},
-	},
-	// NTH_VALUE window function
-	{
-		functionId: NTH_VALUE,
-		class:      plan.Function_WIN_VALUE,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			// NTH_VALUE(expr, n)
-			if len(inputs) == 2 {
-				return checkValueWindowDomain(inputs)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isWin:      true,
-				retType: func(parameters []types.Type) types.Type {
-					if len(parameters) > 0 {
-						return parameters[0]
-					}
-					return types.T_any.ToType()
-				},
-				aggName: "nth_value",
-			},
-		},
-	},
+		Overloads: []overload{{isWin: true, aggName: name, retType: valueWindowResult}},
+	}
+}
+
+func valueWindowResult(parameters []types.Type) types.Type {
+	if len(parameters) == 0 {
+		return types.T_any.ToType()
+	}
+	return parameters[0]
 }
 
 // checkValueWindowDomain gives domainless NULL the same concrete transport

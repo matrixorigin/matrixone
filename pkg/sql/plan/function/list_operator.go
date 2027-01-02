@@ -82,11 +82,7 @@ func isDatetimeTimestampComparison(left, right types.Type) bool {
 const TemporalComparisonOverload = 2
 
 func temporalComparisonOverload(run executeLogicOfOverload) overload {
-	return overload{
-		overloadId: TemporalComparisonOverload,
-		retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
-		newOp:      func() executeLogicOfOverload { return run },
-	}
+	return fixedOverload(TemporalComparisonOverload, nil, types.T_bool, run)
 }
 
 func isTemporalComparisonFunction(id int32) bool {
@@ -215,6 +211,134 @@ func makeLikeOperator() FuncNew {
 		layout:     BINARY_LOGICAL_OPERATOR,
 		Overloads:  makeOverloads(func() executeLogicOfOverload { return newOpBuiltInRegexp().legacyLikeFn }),
 	}, makeOverloads(func() executeLogicOfOverload { return newOpBuiltInRegexp().likeFn }))
+}
+
+func bitwiseResult(parameters []types.Type) types.Type {
+	return bitwiseBinaryScalarResultType(parameters[0])
+}
+
+// Plans encode positions, so append new entries only. Keep the legacy
+// IDs (including both uses of 24) and the different enum slots.
+// Bind concrete method values in the factories to avoid capturing a
+// generic dictionary in every query's executor.
+func membershipOperator(id int) FuncNew {
+	class := plan.Function_STRICT
+	overloads := make([]overload, 0, 29)
+	add := func(legacyID int, oid types.T, in, notIn func() executeLogicOfOverload) {
+		factory := in
+		if id == NOT_IN {
+			factory = notIn
+		}
+		overloads = append(overloads, overload{
+			overloadId: legacyID, args: []types.T{oid, oid},
+			retType: fixedResult(types.T_bool), newOp: factory,
+		})
+	}
+	addString := func(legacyID int, oid types.T) {
+		add(legacyID, oid,
+			func() executeLogicOfOverload { return newOpOperatorStrIn().operatorIn },
+			func() executeLogicOfOverload { return newOpOperatorStrIn().operatorNotIn },
+		)
+	}
+	add(0, types.T_uint8,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[uint8]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[uint8]().operatorNotIn },
+	)
+	add(1, types.T_uint16,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[uint16]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[uint16]().operatorNotIn },
+	)
+	add(2, types.T_uint32,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[uint32]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[uint32]().operatorNotIn },
+	)
+	add(3, types.T_uint64,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[uint64]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[uint64]().operatorNotIn },
+	)
+	add(4, types.T_int8,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[int8]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[int8]().operatorNotIn },
+	)
+	add(5, types.T_int16,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[int16]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[int16]().operatorNotIn },
+	)
+	add(6, types.T_int32,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[int32]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[int32]().operatorNotIn },
+	)
+	add(7, types.T_int64,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[int64]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[int64]().operatorNotIn },
+	)
+	add(8, types.T_float32,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[float32]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[float32]().operatorNotIn },
+	)
+	add(9, types.T_float64,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[float64]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[float64]().operatorNotIn },
+	)
+	add(10, types.T_decimal64,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Decimal64]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Decimal64]().operatorNotIn },
+	)
+	add(11, types.T_decimal128,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Decimal128]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Decimal128]().operatorNotIn },
+	)
+	add(100, types.T_decimal256,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Decimal256]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Decimal256]().operatorNotIn },
+	)
+	addString(12, types.T_varchar)
+	addString(13, types.T_char)
+	add(14, types.T_date,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Date]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Date]().operatorNotIn },
+	)
+	add(15, types.T_datetime,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Datetime]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Datetime]().operatorNotIn },
+	)
+	add(16, types.T_bool,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[bool]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[bool]().operatorNotIn },
+	)
+	add(17, types.T_timestamp,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Timestamp]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Timestamp]().operatorNotIn },
+	)
+	addString(18, types.T_blob)
+	add(19, types.T_uuid,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Uuid]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Uuid]().operatorNotIn },
+	)
+	addString(20, types.T_text)
+	add(21, types.T_time,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Time]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Time]().operatorNotIn },
+	)
+	addString(22, types.T_binary)
+	addString(23, types.T_varbinary)
+	add(24, types.T_year,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.MoYear]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.MoYear]().operatorNotIn },
+	)
+	if id == IN {
+		class |= plan.Function_ZONEMAPPABLE
+		addString(24, types.T_array_float32)
+		addString(25, types.T_array_float64)
+	}
+	add(101, types.T_enum,
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Enum]().operatorIn },
+		func() executeLogicOfOverload { return newOpOperatorFixedIn[types.Enum]().operatorNotIn },
+	)
+	return FuncNew{
+		functionId: id, class: class, layout: IN_PREDICATE,
+		checkFn: fixedDirectlyTypeMatch, Overloads: overloads,
+	}
 }
 
 var supportedOperators = []FuncNew{
@@ -545,16 +669,7 @@ var supportedOperators = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_bool, types.T_bool},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return xorFn
-				},
-			},
+			fixedOverload(0, []types.T{types.T_bool, types.T_bool}, types.T_bool, xorFn),
 		},
 	},
 
@@ -562,1130 +677,10 @@ var supportedOperators = []FuncNew{
 	makeLikeOperator(),
 
 	// operator `in`
-	{
-		functionId: IN,
-		class:      plan.Function_STRICT | plan.Function_ZONEMAPPABLE,
-		layout:     IN_PREDICATE,
-		checkFn:    fixedDirectlyTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_uint8, types.T_uint8},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[uint8]().operatorIn
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_uint16, types.T_uint16},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[uint16]().operatorIn
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_uint32, types.T_uint32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[uint32]().operatorIn
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_uint64, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[uint64]().operatorIn
-				},
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_int8, types.T_int8},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[int8]().operatorIn
-				},
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_int16, types.T_int16},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[int16]().operatorIn
-				},
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_int32, types.T_int32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[int32]().operatorIn
-				},
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[int64]().operatorIn
-				},
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_float32, types.T_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[float32]().operatorIn
-				},
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_float64, types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[float64]().operatorIn
-				},
-			},
-			{
-				overloadId: 10,
-				args:       []types.T{types.T_decimal64, types.T_decimal64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Decimal64]().operatorIn
-				},
-			},
-			{
-				overloadId: 11,
-				args:       []types.T{types.T_decimal128, types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Decimal128]().operatorIn
-				},
-			},
-			{
-				overloadId: 100,
-				args:       []types.T{types.T_decimal256, types.T_decimal256},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Decimal256]().operatorIn
-				},
-			},
-			{
-				overloadId: 12,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorIn
-				},
-			},
-			{
-				overloadId: 13,
-				args:       []types.T{types.T_char, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorIn
-				},
-			},
-			{
-				overloadId: 14,
-				args:       []types.T{types.T_date, types.T_date},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Date]().operatorIn
-				},
-			},
-			{
-				overloadId: 15,
-				args:       []types.T{types.T_datetime, types.T_datetime},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Datetime]().operatorIn
-				},
-			},
-			{
-				overloadId: 16,
-				args:       []types.T{types.T_bool, types.T_bool},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[bool]().operatorIn
-				},
-			},
-			{
-				overloadId: 17,
-				args:       []types.T{types.T_timestamp, types.T_timestamp},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Timestamp]().operatorIn
-				},
-			},
-			{
-				overloadId: 18,
-				args:       []types.T{types.T_blob, types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorIn
-				},
-			},
-			{
-				overloadId: 19,
-				args:       []types.T{types.T_uuid, types.T_uuid},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Uuid]().operatorIn
-				},
-			},
-			{
-				overloadId: 20,
-				args:       []types.T{types.T_text, types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorIn
-				},
-			},
-			{
-				overloadId: 21,
-				args:       []types.T{types.T_time, types.T_time},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Time]().operatorIn
-				},
-			},
-			{
-				overloadId: 22,
-				args:       []types.T{types.T_binary, types.T_binary},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorIn
-				},
-			},
-			{
-				overloadId: 23,
-				args:       []types.T{types.T_varbinary, types.T_varbinary},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorIn
-				},
-			},
-			{
-				overloadId: 24,
-				args:       []types.T{types.T_year, types.T_year},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.MoYear]().operatorIn
-				},
-			},
-			// {
-			// 	overloadId: 24,
-			// 	args:       []types.T{types.T_uint8, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[uint8]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 25,
-			// 	args:       []types.T{types.T_uint16, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[uint16]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 26,
-			// 	args:       []types.T{types.T_uint32, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[uint32]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 27,
-			// 	args:       []types.T{types.T_uint64, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[uint64]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 28,
-			// 	args:       []types.T{types.T_int8, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[int8]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 29,
-			// 	args:       []types.T{types.T_int16, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[int16]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 30,
-			// 	args:       []types.T{types.T_int32, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[int32]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 31,
-			// 	args:       []types.T{types.T_int64, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[int64]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 32,
-			// 	args:       []types.T{types.T_float32, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[float32]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 33,
-			// 	args:       []types.T{types.T_float64, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[float64]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 34,
-			// 	args:       []types.T{types.T_decimal64, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Decimal64]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 35,
-			// 	args:       []types.T{types.T_decimal128, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Decimal128]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 36,
-			// 	args:       []types.T{types.T_varchar, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 37,
-			// 	args:       []types.T{types.T_char, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 38,
-			// 	args:       []types.T{types.T_date, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Date]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 39,
-			// 	args:       []types.T{types.T_datetime, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Datetime]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 40,
-			// 	args:       []types.T{types.T_bool, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[bool]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 41,
-			// 	args:       []types.T{types.T_timestamp, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Timestamp]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 42,
-			// 	args:       []types.T{types.T_blob, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 43,
-			// 	args:       []types.T{types.T_uuid, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Uuid]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 44,
-			// 	args:       []types.T{types.T_text, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 45,
-			// 	args:       []types.T{types.T_time, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Time]().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 46,
-			// 	args:       []types.T{types.T_binary, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 47,
-			// 	args:       []types.T{types.T_varbinary, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorIn
-			// 	},
-			// },
-			{
-				overloadId: 24,
-				args:       []types.T{types.T_array_float32, types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorIn
-				},
-			},
-			// {
-			// 	overloadId: 49,
-			// 	args:       []types.T{types.T_array_float32, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorIn
-			// 	},
-			// },
-			{
-				overloadId: 25,
-				args:       []types.T{types.T_array_float64, types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorIn
-				},
-			},
-			// {
-			// 	overloadId: 51,
-			// 	args:       []types.T{types.T_array_float64, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorIn
-			// 	},
-			// },
-			// Keep new overloads append-only. The encoded function ID stores
-			// this slice index, not overload.overloadId, so insertion before an
-			// existing entry changes the plan wire contract.
-			{
-				overloadId: 101,
-				args:       []types.T{types.T_enum, types.T_enum},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Enum]().operatorIn
-				},
-			},
-		},
-	},
+	membershipOperator(IN),
 
 	// operator `not in`
-	{
-		functionId: NOT_IN,
-		class:      plan.Function_STRICT,
-		layout:     IN_PREDICATE,
-		checkFn:    fixedDirectlyTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_uint8, types.T_uint8},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[uint8]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_uint16, types.T_uint16},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[uint16]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_uint32, types.T_uint32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[uint32]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_uint64, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[uint64]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_int8, types.T_int8},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[int8]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_int16, types.T_int16},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[int16]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_int32, types.T_int32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[int32]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[int64]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_float32, types.T_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[float32]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_float64, types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[float64]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 10,
-				args:       []types.T{types.T_decimal64, types.T_decimal64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Decimal64]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 11,
-				args:       []types.T{types.T_decimal128, types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Decimal128]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 100,
-				args:       []types.T{types.T_decimal256, types.T_decimal256},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Decimal256]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 12,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorNotIn
-				},
-			},
-			{
-				overloadId: 13,
-				args:       []types.T{types.T_char, types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorNotIn
-				},
-			},
-			{
-				overloadId: 14,
-				args:       []types.T{types.T_date, types.T_date},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Date]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 15,
-				args:       []types.T{types.T_datetime, types.T_datetime},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Datetime]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 16,
-				args:       []types.T{types.T_bool, types.T_bool},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[bool]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 17,
-				args:       []types.T{types.T_timestamp, types.T_timestamp},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Timestamp]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 18,
-				args:       []types.T{types.T_blob, types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorNotIn
-				},
-			},
-			{
-				overloadId: 19,
-				args:       []types.T{types.T_uuid, types.T_uuid},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Uuid]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 20,
-				args:       []types.T{types.T_text, types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorNotIn
-				},
-			},
-			{
-				overloadId: 21,
-				args:       []types.T{types.T_time, types.T_time},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Time]().operatorNotIn
-				},
-			},
-			{
-				overloadId: 22,
-				args:       []types.T{types.T_binary, types.T_binary},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorNotIn
-				},
-			},
-			{
-				overloadId: 23,
-				args:       []types.T{types.T_varbinary, types.T_varbinary},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorStrIn().operatorNotIn
-				},
-			},
-			{
-				overloadId: 24,
-				args:       []types.T{types.T_year, types.T_year},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.MoYear]().operatorNotIn
-				},
-			},
-
-			// {
-			// 	overloadId: 24,
-			// 	args:       []types.T{types.T_uint8, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[uint8]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 25,
-			// 	args:       []types.T{types.T_uint16, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[uint16]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 26,
-			// 	args:       []types.T{types.T_uint32, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[uint32]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 27,
-			// 	args:       []types.T{types.T_uint64, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[uint64]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 28,
-			// 	args:       []types.T{types.T_int8, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[int8]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 29,
-			// 	args:       []types.T{types.T_int16, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[int16]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 30,
-			// 	args:       []types.T{types.T_int32, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[int32]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 31,
-			// 	args:       []types.T{types.T_int64, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[int64]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 32,
-			// 	args:       []types.T{types.T_float32, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[float32]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 33,
-			// 	args:       []types.T{types.T_float64, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[float64]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 34,
-			// 	args:       []types.T{types.T_decimal64, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Decimal64]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 35,
-			// 	args:       []types.T{types.T_decimal128, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Decimal128]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 36,
-			// 	args:       []types.T{types.T_varchar, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 37,
-			// 	args:       []types.T{types.T_char, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 38,
-			// 	args:       []types.T{types.T_date, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Date]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 39,
-			// 	args:       []types.T{types.T_datetime, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Datetime]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 40,
-			// 	args:       []types.T{types.T_bool, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[bool]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 41,
-			// 	args:       []types.T{types.T_timestamp, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Timestamp]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 42,
-			// 	args:       []types.T{types.T_blob, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 43,
-			// 	args:       []types.T{types.T_uuid, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Uuid]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 44,
-			// 	args:       []types.T{types.T_text, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 45,
-			// 	args:       []types.T{types.T_time, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorFixedIn[types.Time]().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 46,
-			// 	args:       []types.T{types.T_binary, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 47,
-			// 	args:       []types.T{types.T_varbinary, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 48,
-			// 	args:       []types.T{types.T_array_float32, types.T_array_float32},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 49,
-			// 	args:       []types.T{types.T_array_float32, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 50,
-			// 	args:       []types.T{types.T_array_float64, types.T_array_float64},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorNotIn
-			// 	},
-			// },
-			// {
-			// 	overloadId: 51,
-			// 	args:       []types.T{types.T_array_float64, types.T_tuple},
-			// 	retType: func(parameters []types.Type) types.Type {
-			// 		return types.T_bool.ToType()
-			// 	},
-			// 	newOp: func() executeLogicOfOverload {
-			// 		return newOpOperatorStrIn().operatorNotIn
-			// 	},
-			// },
-			{
-				overloadId: 101,
-				args:       []types.T{types.T_enum, types.T_enum},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpOperatorFixedIn[types.Enum]().operatorNotIn
-				},
-			},
-		},
-	},
+	membershipOperator(NOT_IN),
 
 	// operator `+`
 	// return a + b, return null if any of a and b is null.
@@ -1723,9 +718,7 @@ var supportedOperators = []FuncNew{
 					}
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return plusFn
-				},
+				newOp: func() executeLogicOfOverload { return plusFn },
 			},
 			{
 				overloadId: 1,
@@ -1746,9 +739,7 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_uint64, 64, -1)
 				},
-				newOp: func() executeLogicOfOverload {
-					return mixedUnsignedPlusFn
-				},
+				newOp: func() executeLogicOfOverload { return mixedUnsignedPlusFn },
 			},
 		},
 	},
@@ -1792,9 +783,7 @@ var supportedOperators = []FuncNew{
 					}
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return minusFn
-				},
+				newOp: func() executeLogicOfOverload { return minusFn },
 			},
 			{
 				overloadId: 1,
@@ -1812,18 +801,14 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_uint64, 64, -1)
 				},
-				newOp: func() executeLogicOfOverload {
-					return mixedUnsignedMinusFn
-				},
+				newOp: func() executeLogicOfOverload { return mixedUnsignedMinusFn },
 			},
 			{
 				overloadId: 3,
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_int64, 64, -1)
 				},
-				newOp: func() executeLogicOfOverload {
-					return signedUnsignedMinusFn
-				},
+				newOp: func() executeLogicOfOverload { return signedUnsignedMinusFn },
 			},
 		},
 	},
@@ -1885,9 +870,7 @@ var supportedOperators = []FuncNew{
 					}
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return multiFn
-				},
+				newOp: func() executeLogicOfOverload { return multiFn },
 			},
 			{
 				overloadId: 1,
@@ -1908,9 +891,7 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.New(types.T_uint64, 64, -1)
 				},
-				newOp: func() executeLogicOfOverload {
-					return mixedUnsignedMultiFn
-				},
+				newOp: func() executeLogicOfOverload { return mixedUnsignedMultiFn },
 			},
 		},
 	},
@@ -1970,9 +951,7 @@ var supportedOperators = []FuncNew{
 					}
 					return parameters[0]
 				},
-				newOp: func() executeLogicOfOverload {
-					return divFn
-				},
+				newOp: func() executeLogicOfOverload { return divFn },
 			},
 			{
 				overloadId: 1,
@@ -1985,16 +964,8 @@ var supportedOperators = []FuncNew{
 
 				},
 			},
-			{
-				overloadId: QueryPublicationDivideOverload,
-				retType:    func(args []types.Type) types.Type { return args[0] },
-				newOp:      func() executeLogicOfOverload { return queryPublicationDivide },
-			},
-			{
-				overloadId: WorkingDivideOverload,
-				retType:    func(args []types.Type) types.Type { return args[0] },
-				newOp:      func() executeLogicOfOverload { return workingDivide },
-			},
+			typedOverload(QueryPublicationDivideOverload, nil, ReturnFirstArgType, queryPublicationDivide),
+			typedOverload(WorkingDivideOverload, nil, ReturnFirstArgType, workingDivide),
 		},
 	},
 
@@ -2029,16 +1000,8 @@ var supportedOperators = []FuncNew{
 
 		Overloads: []overload{
 			fixedOverload(0, nil, types.T_int64, integerDivFn),
-			{
-				overloadId: DecimalIntegerDivUnsignedOverload,
-				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:      func() executeLogicOfOverload { return decimalIntegerDivUnsignedFn },
-			},
-			{
-				overloadId: QueryPublicationIntegerDivideOverload,
-				retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
-				newOp:      func() executeLogicOfOverload { return queryPublicationIntegerDivide },
-			},
+			fixedOverload(DecimalIntegerDivUnsignedOverload, nil, types.T_uint64, decimalIntegerDivUnsignedFn),
+			fixedOverload(QueryPublicationIntegerDivideOverload, nil, types.T_int64, queryPublicationIntegerDivide),
 		},
 	},
 
@@ -2075,9 +1038,7 @@ var supportedOperators = []FuncNew{
 					}
 					return typ
 				},
-				newOp: func() executeLogicOfOverload {
-					return modFn
-				},
+				newOp: func() executeLogicOfOverload { return modFn },
 			},
 		},
 	},
@@ -2087,11 +1048,7 @@ var supportedOperators = []FuncNew{
 	{
 		functionId: NULLIF,
 		layout:     STANDARD_FUNCTION,
-		Overloads: []overload{{
-			overloadId: 0,
-			retType:    func(args []types.Type) types.Type { return args[0] },
-			newOp:      func() executeLogicOfOverload { return queryPublicationNullIfZero },
-		}},
+		Overloads:  []overload{typedOverload(0, nil, ReturnFirstArgType, queryPublicationNullIfZero)},
 	},
 
 	// operator `unary_plus`
@@ -2103,136 +1060,19 @@ var supportedOperators = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_uint8},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[uint8]
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_uint16},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[uint16]
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_uint32},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[uint32]
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[uint64]
-				},
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_int8},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[int8]
-				},
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_int16},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[int16]
-				},
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_int32},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[int32]
-				},
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[int64]
-				},
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[float32]
-				},
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[float64]
-				},
-			},
-			{
-				overloadId: 10,
-				args:       []types.T{types.T_decimal64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[types.Decimal64]
-				},
-			},
-			{
-				overloadId: 10,
-				args:       []types.T{types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[types.Decimal128]
-				},
-			},
-			{
-				overloadId: 100,
-				args:       []types.T{types.T_decimal256},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryPlus[types.Decimal256]
-				},
-			},
+			typedOverload(0, []types.T{types.T_uint8}, ReturnFirstArgType, operatorUnaryPlus[uint8]),
+			typedOverload(1, []types.T{types.T_uint16}, ReturnFirstArgType, operatorUnaryPlus[uint16]),
+			typedOverload(2, []types.T{types.T_uint32}, ReturnFirstArgType, operatorUnaryPlus[uint32]),
+			typedOverload(3, []types.T{types.T_uint64}, ReturnFirstArgType, operatorUnaryPlus[uint64]),
+			typedOverload(4, []types.T{types.T_int8}, ReturnFirstArgType, operatorUnaryPlus[int8]),
+			typedOverload(5, []types.T{types.T_int16}, ReturnFirstArgType, operatorUnaryPlus[int16]),
+			typedOverload(6, []types.T{types.T_int32}, ReturnFirstArgType, operatorUnaryPlus[int32]),
+			typedOverload(7, []types.T{types.T_int64}, ReturnFirstArgType, operatorUnaryPlus[int64]),
+			typedOverload(8, []types.T{types.T_float32}, ReturnFirstArgType, operatorUnaryPlus[float32]),
+			typedOverload(9, []types.T{types.T_float64}, ReturnFirstArgType, operatorUnaryPlus[float64]),
+			typedOverload(10, []types.T{types.T_decimal64}, ReturnFirstArgType, operatorUnaryPlus[types.Decimal64]),
+			typedOverload(10, []types.T{types.T_decimal128}, ReturnFirstArgType, operatorUnaryPlus[types.Decimal128]),
+			typedOverload(100, []types.T{types.T_decimal256}, ReturnFirstArgType, operatorUnaryPlus[types.Decimal256]),
 		},
 	},
 
@@ -2245,96 +1085,15 @@ var supportedOperators = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_int8},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryMinus[int8]
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_int16},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryMinus[int16]
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_int32},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryMinus[int32]
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryMinus[int64]
-				},
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryMinus[float32]
-				},
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryMinus[float64]
-				},
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_decimal64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryMinusDecimal64
-				},
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryMinusDecimal128
-				},
-			},
-			{
-				overloadId: 100,
-				args:       []types.T{types.T_decimal256},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorUnaryMinusDecimal256
-				},
-			},
+			typedOverload(0, []types.T{types.T_int8}, ReturnFirstArgType, operatorUnaryMinus[int8]),
+			typedOverload(1, []types.T{types.T_int16}, ReturnFirstArgType, operatorUnaryMinus[int16]),
+			typedOverload(2, []types.T{types.T_int32}, ReturnFirstArgType, operatorUnaryMinus[int32]),
+			typedOverload(3, []types.T{types.T_int64}, ReturnFirstArgType, operatorUnaryMinus[int64]),
+			typedOverload(4, []types.T{types.T_float32}, ReturnFirstArgType, operatorUnaryMinus[float32]),
+			typedOverload(5, []types.T{types.T_float64}, ReturnFirstArgType, operatorUnaryMinus[float64]),
+			typedOverload(6, []types.T{types.T_decimal64}, ReturnFirstArgType, operatorUnaryMinusDecimal64),
+			typedOverload(7, []types.T{types.T_decimal128}, ReturnFirstArgType, operatorUnaryMinusDecimal128),
+			typedOverload(100, []types.T{types.T_decimal256}, ReturnFirstArgType, operatorUnaryMinusDecimal256),
 		},
 	},
 
@@ -2354,36 +1113,9 @@ var supportedOperators = []FuncNew{
 			fixedOverload(5, []types.T{types.T_uint16}, types.T_uint64, operatorUnaryTilde[uint16]),
 			fixedOverload(6, []types.T{types.T_uint32}, types.T_uint64, operatorUnaryTilde[uint32]),
 			fixedOverload(7, []types.T{types.T_uint64}, types.T_uint64, operatorUnaryTilde[uint64]),
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_binary},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitwiseBinaryNotFn
-				},
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_varbinary},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitwiseBinaryNotFn
-				},
-			},
-			{
-				overloadId: 10,
-				args:       []types.T{types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitwiseBinaryNotFn
-				},
-			},
+			typedOverload(8, []types.T{types.T_binary}, bitwiseResult, operatorOpBitwiseBinaryNotFn),
+			typedOverload(9, []types.T{types.T_varbinary}, bitwiseResult, operatorOpBitwiseBinaryNotFn),
+			typedOverload(10, []types.T{types.T_blob}, bitwiseResult, operatorOpBitwiseBinaryNotFn),
 		},
 	},
 
@@ -2400,18 +1132,14 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return caseFn
-				},
+				newOp: func() executeLogicOfOverload { return caseFn },
 			},
 			{
 				overloadId: 1,
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return sqlUDFGuard
-				},
+				newOp: func() executeLogicOfOverload { return sqlUDFGuard },
 			},
 		},
 	},
@@ -2444,9 +1172,7 @@ var supportedOperators = []FuncNew{
 					setMaxScaleFromSource(&ret, parameters)
 					return ret
 				},
-				newOp: func() executeLogicOfOverload {
-					return CoalesceGeneral[types.Datetime]
-				},
+				newOp: func() executeLogicOfOverload { return CoalesceGeneral[types.Datetime] },
 			},
 			{
 				overloadId: 14,
@@ -2456,40 +1182,11 @@ var supportedOperators = []FuncNew{
 					setMaxScaleFromSource(&ret, parameters)
 					return ret
 				},
-				newOp: func() executeLogicOfOverload {
-					return CoalesceGeneral[types.Timestamp]
-				},
+				newOp: func() executeLogicOfOverload { return CoalesceGeneral[types.Timestamp] },
 			},
-			{
-				overloadId: 15,
-				args:       []types.T{types.T_decimal64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return CoalesceGeneral[types.Decimal64]
-				},
-			},
-			{
-				overloadId: 16,
-				args:       []types.T{types.T_decimal128},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return CoalesceGeneral[types.Decimal128]
-				},
-			},
-			{
-				overloadId: 100,
-				args:       []types.T{types.T_decimal256},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return CoalesceGeneral[types.Decimal256]
-				},
-			},
+			typedOverload(15, []types.T{types.T_decimal64}, ReturnFirstArgType, CoalesceGeneral[types.Decimal64]),
+			typedOverload(16, []types.T{types.T_decimal128}, ReturnFirstArgType, CoalesceGeneral[types.Decimal128]),
+			typedOverload(100, []types.T{types.T_decimal256}, ReturnFirstArgType, CoalesceGeneral[types.Decimal256]),
 			fixedOverload(17, []types.T{types.T_date}, types.T_date, CoalesceGeneral[types.Date]),
 			fixedOverload(18, []types.T{types.T_uuid}, types.T_uuid, CoalesceGeneral[types.Uuid]),
 			{
@@ -2500,9 +1197,7 @@ var supportedOperators = []FuncNew{
 					setMaxScaleFromSource(&ret, parameters)
 					return ret
 				},
-				newOp: func() executeLogicOfOverload {
-					return CoalesceGeneral[types.Time]
-				},
+				newOp: func() executeLogicOfOverload { return CoalesceGeneral[types.Time] },
 			},
 			fixedOverload(20, []types.T{types.T_json}, types.T_json, CoalesceStr),
 			fixedOverload(21, []types.T{types.T_blob}, types.T_blob, CoalesceStr),
@@ -2538,18 +1233,14 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return NewCast
-				},
+				newOp: func() executeLogicOfOverload { return NewCast },
 			},
 			{
 				overloadId: 1,
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return NewExplicitCast
-				},
+				newOp: func() executeLogicOfOverload { return NewExplicitCast },
 			},
 			// IDs 2 and 3 are comparison and set-operation casts on main.
 			// Leave them unregistered on 4.2 so CAST4 keeps its main identity.
@@ -2607,9 +1298,7 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return NewStrictCast
-				},
+				newOp: func() executeLogicOfOverload { return NewStrictCast },
 			},
 		},
 	},
@@ -2637,9 +1326,7 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return NewAssignCast
-				},
+				newOp: func() executeLogicOfOverload { return NewAssignCast },
 			},
 		},
 	},
@@ -2666,9 +1353,7 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return NewAssignIgnoreCast
-				},
+				newOp: func() executeLogicOfOverload { return NewAssignIgnoreCast },
 			},
 		},
 	},
@@ -2696,9 +1381,7 @@ var supportedOperators = []FuncNew{
 				retType: func(paramTypes []types.Type) types.Type {
 					return paramTypes[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return BitCast
-				},
+				newOp: func() executeLogicOfOverload { return BitCast },
 			},
 		},
 	},
@@ -2872,66 +1555,12 @@ var supportedOperators = []FuncNew{
 			fixedOverload(1, []types.T{types.T_uint64, types.T_uint64}, types.T_uint64, operatorOpBitShiftLeftUint64Fn),
 			fixedOverload(2, []types.T{types.T_uint64, types.T_int64}, types.T_uint64, operatorOpBitShiftLeftUint64Int64Fn),
 			fixedOverload(3, []types.T{types.T_int64, types.T_uint64}, types.T_uint64, operatorOpBitShiftLeftInt64Uint64Fn),
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_binary, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftLeftBinaryInt64Fn
-				},
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_binary, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftLeftBinaryUint64Fn
-				},
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_varbinary, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftLeftBinaryInt64Fn
-				},
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_varbinary, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftLeftBinaryUint64Fn
-				},
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_blob, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftLeftBinaryInt64Fn
-				},
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_blob, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftLeftBinaryUint64Fn
-				},
-			},
+			typedOverload(4, []types.T{types.T_binary, types.T_int64}, bitwiseResult, operatorOpBitShiftLeftBinaryInt64Fn),
+			typedOverload(5, []types.T{types.T_binary, types.T_uint64}, bitwiseResult, operatorOpBitShiftLeftBinaryUint64Fn),
+			typedOverload(6, []types.T{types.T_varbinary, types.T_int64}, bitwiseResult, operatorOpBitShiftLeftBinaryInt64Fn),
+			typedOverload(7, []types.T{types.T_varbinary, types.T_uint64}, bitwiseResult, operatorOpBitShiftLeftBinaryUint64Fn),
+			typedOverload(8, []types.T{types.T_blob, types.T_int64}, bitwiseResult, operatorOpBitShiftLeftBinaryInt64Fn),
+			typedOverload(9, []types.T{types.T_blob, types.T_uint64}, bitwiseResult, operatorOpBitShiftLeftBinaryUint64Fn),
 		},
 	},
 
@@ -2947,66 +1576,12 @@ var supportedOperators = []FuncNew{
 			fixedOverload(1, []types.T{types.T_uint64, types.T_uint64}, types.T_uint64, operatorOpBitShiftRightUint64Fn),
 			fixedOverload(2, []types.T{types.T_uint64, types.T_int64}, types.T_uint64, operatorOpBitShiftRightUint64Int64Fn),
 			fixedOverload(3, []types.T{types.T_int64, types.T_uint64}, types.T_uint64, operatorOpBitShiftRightInt64Uint64Fn),
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_binary, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftRightBinaryInt64Fn
-				},
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_binary, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftRightBinaryUint64Fn
-				},
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_varbinary, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftRightBinaryInt64Fn
-				},
-			},
-			{
-				overloadId: 7,
-				args:       []types.T{types.T_varbinary, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftRightBinaryUint64Fn
-				},
-			},
-			{
-				overloadId: 8,
-				args:       []types.T{types.T_blob, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftRightBinaryInt64Fn
-				},
-			},
-			{
-				overloadId: 9,
-				args:       []types.T{types.T_blob, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return bitwiseBinaryScalarResultType(parameters[0])
-				},
-				newOp: func() executeLogicOfOverload {
-					return operatorOpBitShiftRightBinaryUint64Fn
-				},
-			},
+			typedOverload(4, []types.T{types.T_binary, types.T_int64}, bitwiseResult, operatorOpBitShiftRightBinaryInt64Fn),
+			typedOverload(5, []types.T{types.T_binary, types.T_uint64}, bitwiseResult, operatorOpBitShiftRightBinaryUint64Fn),
+			typedOverload(6, []types.T{types.T_varbinary, types.T_int64}, bitwiseResult, operatorOpBitShiftRightBinaryInt64Fn),
+			typedOverload(7, []types.T{types.T_varbinary, types.T_uint64}, bitwiseResult, operatorOpBitShiftRightBinaryUint64Fn),
+			typedOverload(8, []types.T{types.T_blob, types.T_int64}, bitwiseResult, operatorOpBitShiftRightBinaryInt64Fn),
+			typedOverload(9, []types.T{types.T_blob, types.T_uint64}, bitwiseResult, operatorOpBitShiftRightBinaryUint64Fn),
 		},
 	},
 }

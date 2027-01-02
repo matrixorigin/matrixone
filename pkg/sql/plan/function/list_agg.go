@@ -20,6 +20,16 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 )
 
+func unaryAggregate(id int, name string, supported []types.T, result func([]types.Type) types.Type) FuncNew {
+	return FuncNew{
+		functionId: id, class: plan.Function_AGG, layout: STANDARD_FUNCTION,
+		checkFn: func(_ []overload, inputs []types.Type) checkResult {
+			return fixedUnaryAggTypeCheck(inputs, supported)
+		},
+		Overloads: []overload{{isAgg: true, aggName: name, retType: result}},
+	}
+}
+
 var supportedAggInNewFramework = []FuncNew{
 	{
 		functionId: COUNT,
@@ -86,42 +96,8 @@ var supportedAggInNewFramework = []FuncNew{
 			},
 		},
 	},
-
-	{
-		functionId: MIN,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, MinMaxSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    ReturnFirstArgType,
-				aggName:    "min",
-			},
-		},
-	},
-
-	{
-		functionId: MAX,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, MinMaxSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    ReturnFirstArgType,
-				aggName:    "max",
-			},
-		},
-	},
+	unaryAggregate(MIN, "min", MinMaxSupportedTypes, ReturnFirstArgType),
+	unaryAggregate(MAX, "max", MinMaxSupportedTypes, ReturnFirstArgType),
 
 	{
 		functionId: SUM,
@@ -145,60 +121,9 @@ var supportedAggInNewFramework = []FuncNew{
 			},
 		},
 	},
-
-	{
-		functionId: AVG,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, SumSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    aggexec.AvgReturnType,
-				aggName:    "avg",
-			},
-		},
-	},
-
-	{
-		functionId: AVG_TW_CACHE,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, aggexec.AvgTwCacheSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    aggexec.AvgTwCacheReturnType,
-				aggName:    "avg_tw_cache",
-			},
-		},
-	},
-
-	{
-		functionId: AVG_TW_RESULT,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, aggexec.AvgTwResultSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    aggexec.AvgTwResultReturnType,
-				aggName:    "avg_tw_result",
-			},
-		},
-	},
+	unaryAggregate(AVG, "avg", SumSupportedTypes, aggexec.AvgReturnType),
+	unaryAggregate(AVG_TW_CACHE, "avg_tw_cache", aggexec.AvgTwCacheSupportedTypes, aggexec.AvgTwCacheReturnType),
+	unaryAggregate(AVG_TW_RESULT, "avg_tw_result", aggexec.AvgTwResultSupportedTypes, aggexec.AvgTwResultReturnType),
 
 	{
 		functionId: GROUP_CONCAT,
@@ -369,168 +294,15 @@ var supportedAggInNewFramework = []FuncNew{
 			},
 		},
 	},
-
-	{
-		functionId: ANY_VALUE,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, AnyValueSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    ReturnFirstArgType,
-				aggName:    "any_value",
-			},
-		},
-	},
-
-	{
-		functionId: BIT_AND,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, BitOpsSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    BitOpsReturnType,
-				aggName:    "bit_and",
-			},
-		},
-	},
-
-	{
-		functionId: BIT_OR,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, BitOpsSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    BitOpsReturnType,
-				aggName:    "bit_or",
-			},
-		},
-	},
-
-	{
-		functionId: BIT_XOR,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, BitOpsSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    BitOpsReturnType,
-				aggName:    "bit_xor",
-			},
-		},
-	},
-
-	{
-		functionId: VAR_POP,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, SumSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    aggexec.VarStdDevReturnType,
-				aggName:    "var_pop",
-			},
-		},
-	},
-
-	{
-		functionId: STDDEV_POP,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, SumSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    aggexec.VarStdDevReturnType,
-				aggName:    "stddev_pop",
-			},
-		},
-	},
-
-	{
-		functionId: VAR_SAMPLE,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, SumSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    aggexec.VarStdDevReturnType,
-				aggName:    "var_sample",
-			},
-		},
-	},
-
-	{
-		functionId: STDDEV_SAMPLE,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, SumSupportedTypes)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    aggexec.VarStdDevReturnType,
-				aggName:    "stddev_sample",
-			},
-		},
-	},
-
-	{
-		functionId: MEDIAN,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, aggexec.MedianSupportedType)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				isAgg:      true,
-				retType:    aggexec.MedianReturnType,
-				aggName:    "median",
-			},
-		},
-	},
+	unaryAggregate(ANY_VALUE, "any_value", AnyValueSupportedTypes, ReturnFirstArgType),
+	unaryAggregate(BIT_AND, "bit_and", BitOpsSupportedTypes, BitOpsReturnType),
+	unaryAggregate(BIT_OR, "bit_or", BitOpsSupportedTypes, BitOpsReturnType),
+	unaryAggregate(BIT_XOR, "bit_xor", BitOpsSupportedTypes, BitOpsReturnType),
+	unaryAggregate(VAR_POP, "var_pop", SumSupportedTypes, aggexec.VarStdDevReturnType),
+	unaryAggregate(STDDEV_POP, "stddev_pop", SumSupportedTypes, aggexec.VarStdDevReturnType),
+	unaryAggregate(VAR_SAMPLE, "var_sample", SumSupportedTypes, aggexec.VarStdDevReturnType),
+	unaryAggregate(STDDEV_SAMPLE, "stddev_sample", SumSupportedTypes, aggexec.VarStdDevReturnType),
+	unaryAggregate(MEDIAN, "median", aggexec.MedianSupportedType, aggexec.MedianReturnType),
 	{
 		functionId: APPROX_PERCENTILE,
 		class:      plan.Function_AGG,
@@ -685,20 +457,7 @@ var supportedAggInNewFramework = []FuncNew{
 			},
 		},
 	},
-	{
-		functionId: FIRST_ROW,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, AnyValueSupportedTypes)
-		},
-		Overloads: []overload{{
-			overloadId: 0,
-			isAgg:      true,
-			retType:    ReturnFirstArgType,
-			aggName:    "_first_row",
-		}},
-	},
+	unaryAggregate(FIRST_ROW, "_first_row", AnyValueSupportedTypes, ReturnFirstArgType),
 	{
 		functionId: MAX_BY,
 		class:      plan.Function_AGG,

@@ -1229,3 +1229,52 @@ func convertStringToTimeUtcNano(str string) int64 {
 	ts, _ := time.Parse("2006-01-02 15:04:05.999999999", str)
 	return ts.UTC().UnixNano()
 }
+
+func TestFulltextPlanSlots(t *testing.T) {
+	for _, fn := range []struct {
+		name string
+		id   int32
+	}{
+		{"fulltext_match", FULLTEXT_MATCH},
+		{"fulltext_match_score", FULLTEXT_MATCH_SCORE},
+	} {
+		for _, tc := range []struct {
+			slot int32
+			keys []types.T
+		}{
+			{0, []types.T{types.T_varchar}},
+			{4, []types.T{types.T_datalink}},
+			{5, []types.T{types.T_varchar, types.T_varchar}},
+			{18, []types.T{types.T_text, types.T_json}},
+			{30, []types.T{types.T_varchar, types.T_varchar, types.T_varchar}},
+			{154, []types.T{types.T_datalink, types.T_datalink, types.T_datalink}},
+		} {
+			inputs := []types.Type{types.T_varchar.ToType(), types.T_int64.ToType()}
+			for _, key := range tc.keys {
+				inputs = append(inputs, key.ToType())
+			}
+			got, err := GetFunctionByName(context.Background(), fn.name, inputs)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(fn.id, tc.slot), got.GetEncodedOverloadID())
+			require.Equal(t, types.T_float32.ToType(), got.GetReturnType())
+		}
+	}
+}
+
+func TestFixedSignatureSelection(t *testing.T) {
+	signatures := []overload{
+		{args: []types.T{types.T_int64}},
+		{args: []types.T{types.T_varchar, types.T_int64}},
+		{args: []types.T{types.T_varchar, types.T_int32}},
+	}
+	text := types.New(types.T_varchar, 23, 0)
+	unknown := types.T_any.ToType()
+	exact := []types.Type{text, types.T_int32.ToType()}
+	// An exact match wins over an earlier widening cast. Equally good
+	// matches keep registration order and preserve the original text width.
+	require.Equal(t, newCheckResultWithSuccess(2), fixedTypeMatch(signatures, exact))
+	require.Equal(t, newCheckResultWithCast(1, []types.Type{text, types.T_int64.ToType()}), fixedTypeMatch(signatures, []types.Type{text, unknown}))
+	require.Equal(t, newCheckResultWithSuccess(1), fixedDirectlyTypeMatch(signatures, []types.Type{unknown, unknown}))
+	require.Equal(t, newCheckResultWithSuccess(2), fixedDirectlyTypeMatch(signatures, []types.Type{unknown, exact[1]}))
+	require.Equal(t, newCheckResultWithFailure(failedFunctionParametersWrong), fixedDirectlyTypeMatch(signatures, []types.Type{unknown, types.T_bool.ToType()}))
+}
