@@ -15,8 +15,6 @@
 package dashboard
 
 import (
-	"context"
-
 	"github.com/K-Phoen/grabana/axis"
 	"github.com/K-Phoen/grabana/dashboard"
 	"github.com/K-Phoen/grabana/timeseries"
@@ -58,30 +56,17 @@ func (c *DashboardCreator) withThresholds(mode string, steps []thresholdStep) ti
 	}
 }
 
-func (c *DashboardCreator) initCDCDashboard() error {
-	folder, err := c.createFolder(c.folderName)
-	if err != nil {
-		return err
+func (c *DashboardCreator) initCDCDashboard() (string, []dashboard.Option) {
+	return "CDC Metrics", []dashboard.Option{
+		c.initCDCOverviewRow(),
+		c.initCDCTaskRow(),
+		c.initCDCWatermarkRow(),
+		c.initCDCProcessingRow(),
+		c.initCDCDurationRow(),
+		c.initCDCTableStreamRow(),
+		c.initCDCSinkerRow(),
+		c.initCDCHealthRow(),
 	}
-
-	build, err := dashboard.New(
-		"CDC Metrics",
-		c.withRowOptions(
-			c.initCDCOverviewRow(),
-			c.initCDCTaskRow(),
-			c.initCDCWatermarkRow(),
-			c.initCDCProcessingRow(),
-			c.initCDCDurationRow(),
-			c.initCDCTableStreamRow(),
-			c.initCDCSinkerRow(),
-			c.initCDCHealthRow(),
-		)...,
-	)
-	if err != nil {
-		return err
-	}
-	_, err = c.cli.UpsertDashboard(context.Background(), folder, build)
-	return err
 }
 
 // initCDCOverviewRow creates a high-level overview with the most important CDC metrics
@@ -90,38 +75,17 @@ func (c *DashboardCreator) initCDCDashboard() error {
 func (c *DashboardCreator) initCDCOverviewRow() dashboard.Option {
 	return dashboard.Row(
 		"CDC Overview",
-		c.withTimeSeries(
-			"Tasks by State",
-			4,
-			[]string{
-				`sum(` + c.getMetricWithFilter("mo_cdc_task_total", "") + `) by (state)`,
-			},
-			[]string{
-				"{{ state }}",
-			},
+		c.withTimeSeries("Tasks by State", 4,
+			[]series{{`sum(` + c.getMetricWithFilter("mo_cdc_task_total", "") + `) by (state)`, "{{ state }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 			SpanNulls(true),
 		),
-		c.withTimeSeries(
-			"Throughput (rows/s)",
-			4,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_rows_processed_total", `operation="insert"`) + `[$interval]))`,
-			},
-			[]string{
-				"insert",
-			},
+		c.withTimeSeries("Throughput (rows/s)", 4,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_rows_processed_total", `operation="insert"`) + `[$interval]))`, "insert"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.withTimeSeries(
-			"Max Watermark Lag (s)",
-			4,
-			[]string{
-				`max(` + c.getMetricWithFilter("mo_cdc_watermark_lag_seconds", "") + `)`,
-			},
-			[]string{
-				"max lag",
-			},
+		c.withTimeSeries("Max Watermark Lag (s)", 4,
+			[]series{{`max(` + c.getMetricWithFilter("mo_cdc_watermark_lag_seconds", "") + `)`, "max lag"}},
 			timeseries.Axis(tsaxis.Unit("s")),
 			SpanNulls(true),
 			c.withThresholds("absolute", []thresholdStep{
@@ -130,16 +94,10 @@ func (c *DashboardCreator) initCDCOverviewRow() dashboard.Option {
 				{Value: floatPtr(15.0), Color: "red"},   // > 15s: critical
 			}),
 		),
-		c.withTimeSeries(
-			"Error Rate /s",
-			4,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_task_error_total", "") + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_sinker_retry_total", `outcome="failed"`) + `[$interval]))`,
-			},
-			[]string{
-				"task errors",
-				"sinker failures",
+		c.withTimeSeries("Error Rate /s", 4,
+			[]series{
+				{`sum(rate(` + c.getMetricWithFilter("mo_cdc_task_error_total", "") + `[$interval]))`, "task errors"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_cdc_sinker_retry_total", `outcome="failed"`) + `[$interval]))`, "sinker failures"},
 			},
 			timeseries.Axis(tsaxis.Unit("short")),
 			c.withThresholds("absolute", []thresholdStep{
@@ -155,26 +113,12 @@ func (c *DashboardCreator) initCDCTaskRow() dashboard.Option {
 	return dashboard.Row(
 		"CDC Task Details",
 		// Note: "Tasks by State" moved to CDC Overview row to avoid duplication
-		c.withTimeSeries(
-			"State Changes /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_task_state_change_total", "") + `[$interval])) by (from_state, to_state)`,
-			},
-			[]string{
-				"{{ from_state }} -> {{ to_state }}",
-			},
+		c.withTimeSeries("State Changes /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_task_state_change_total", "") + `[$interval])) by (from_state, to_state)`, "{{ from_state }} -> {{ to_state }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.withTimeSeries(
-			"Task Errors /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_task_error_total", "") + `[$interval])) by (error_type)`,
-			},
-			[]string{
-				"{{ error_type }}",
-			},
+		c.withTimeSeries("Task Errors /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_task_error_total", "") + `[$interval])) by (error_type)`, "{{ error_type }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 			c.withThresholds("absolute", []thresholdStep{
 				{Value: nil, Color: "green"},             // < 0.01/s: normal
@@ -182,16 +126,10 @@ func (c *DashboardCreator) initCDCTaskRow() dashboard.Option {
 				{Value: floatPtr(0.1), Color: "red"},     // > 0.1/s: critical
 			}),
 		),
-		c.withTimeSeries(
-			"MySQL Connection Errors /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_frontend_cdc_error_count", `type="mysql-conn"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_frontend_cdc_error_count", `type="mysql-sink"`) + `[$interval]))`,
-			},
-			[]string{
-				"mysql-conn",
-				"mysql-sink",
+		c.withTimeSeries("MySQL Connection Errors /s", 6,
+			[]series{
+				{`sum(rate(` + c.getMetricWithFilter("mo_frontend_cdc_error_count", `type="mysql-conn"`) + `[$interval]))`, "mysql-conn"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_frontend_cdc_error_count", `type="mysql-sink"`) + `[$interval]))`, "mysql-sink"},
 			},
 			timeseries.Axis(tsaxis.Unit("short")),
 			c.withThresholds("absolute", []thresholdStep{
@@ -206,27 +144,13 @@ func (c *DashboardCreator) initCDCTaskRow() dashboard.Option {
 func (c *DashboardCreator) initCDCWatermarkRow() dashboard.Option {
 	return dashboard.Row(
 		"Watermark Health",
-		c.withTimeSeries(
-			"Top Watermark Lag (s)",
-			6,
-			[]string{
-				`topk(10, ` + c.getMetricWithFilter("mo_cdc_watermark_lag_seconds", "") + `)`,
-			},
-			[]string{
-				"{{ table }}",
-			},
+		c.withTimeSeries("Top Watermark Lag (s)", 6,
+			[]series{{`topk(10, ` + c.getMetricWithFilter("mo_cdc_watermark_lag_seconds", "") + `)`, "{{ table }}"}},
 			timeseries.Axis(tsaxis.Unit("s")),
 			SpanNulls(true),
 		),
-		c.withTimeSeries(
-			"Top Watermark Lag Ratio",
-			6,
-			[]string{
-				`topk(10, ` + c.getMetricWithFilter("mo_cdc_watermark_lag_ratio", "") + `)`,
-			},
-			[]string{
-				"{{ table }}",
-			},
+		c.withTimeSeries("Top Watermark Lag Ratio", 6,
+			[]series{{`topk(10, ` + c.getMetricWithFilter("mo_cdc_watermark_lag_ratio", "") + `)`, "{{ table }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 			SpanNulls(true),
 			c.withThresholds("absolute", []thresholdStep{
@@ -235,46 +159,24 @@ func (c *DashboardCreator) initCDCWatermarkRow() dashboard.Option {
 				{Value: floatPtr(5.0), Color: "red"},    // > 5: critical (lag > 15s)
 			}),
 		),
-		c.withTimeSeries(
-			"Watermark Cache Size",
-			6,
-			[]string{
-				`sum(` + c.getMetricWithFilter("mo_cdc_watermark_cache_size", `tier="uncommitted"`) + `)`,
-				`sum(` + c.getMetricWithFilter("mo_cdc_watermark_cache_size", `tier="committing"`) + `)`,
-				`sum(` + c.getMetricWithFilter("mo_cdc_watermark_cache_size", `tier="committed"`) + `)`,
-			},
-			[]string{
-				"uncommitted (buffered in memory, not yet persisted to DB)",
-				"committing (being persisted to database, transitional state)",
-				"committed (persisted to database, synced with mo_cdc_watermark table)",
+		c.withTimeSeries("Watermark Cache Size", 6,
+			[]series{
+				{`sum(` + c.getMetricWithFilter("mo_cdc_watermark_cache_size", `tier="uncommitted"`) + `)`, "uncommitted (buffered in memory, not yet persisted to DB)"},
+				{`sum(` + c.getMetricWithFilter("mo_cdc_watermark_cache_size", `tier="committing"`) + `)`, "committing (being persisted to database, transitional state)"},
+				{`sum(` + c.getMetricWithFilter("mo_cdc_watermark_cache_size", `tier="committed"`) + `)`, "committed (persisted to database, synced with mo_cdc_watermark table)"},
 			},
 			timeseries.Axis(tsaxis.Unit("short")),
 			SpanNulls(true),
 		),
-		c.withTimeSeries(
-			"Watermark Memory Updates /s",
-			3,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_watermark_update_total", "") + `[$interval])) by (update_type)`,
-			},
-			[]string{
-				"{{ update_type }} (memory cache)",
-			},
+		c.withTimeSeries("Watermark Memory Updates /s", 3,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_watermark_update_total", "") + `[$interval])) by (update_type)`, "{{ update_type }} (memory cache)"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.withTimeSeries(
-			"Watermark DB Commits /s",
-			3,
-			[]string{
-				`rate(` + c.getMetricWithFilter("mo_cdc_watermark_commit_batch_total", "") + `[$interval])`,
-			},
-			[]string{
-				"batch commits to database",
-			},
+		c.withTimeSeries("Watermark DB Commits /s", 3,
+			[]series{{`rate(` + c.getMetricWithFilter("mo_cdc_watermark_commit_batch_total", "") + `[$interval])`, "batch commits to database"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.getPercentHist(
-			"Watermark DB Commit Duration (UPDATE SQL)",
+		c.getPercentHist("Watermark DB Commit Duration (UPDATE SQL)",
 			c.getMetricWithFilter("mo_cdc_watermark_commit_duration_seconds_bucket", ""),
 			[]float64{0.50, 0.90, 0.99},
 			timeseries.Axis(tsaxis.Unit("s")),
@@ -285,84 +187,44 @@ func (c *DashboardCreator) initCDCWatermarkRow() dashboard.Option {
 func (c *DashboardCreator) initCDCProcessingRow() dashboard.Option {
 	return dashboard.Row(
 		"Data Processing",
-		c.withTimeSeries(
-			"Memory Usage (bytes)",
-			6,
-			[]string{
-				`sum(` + c.getMetricWithFilter("mo_frontend_cdc_memory", `type="mpool-inuse"`) + `)`,
-				`sum(` + c.getMetricWithFilter("mo_frontend_cdc_memory", `type="hold-changes"`) + `)`,
-			},
-			[]string{
-				"mpool-inuse",
-				"hold-changes",
+		c.withTimeSeries("Memory Usage (bytes)", 6,
+			[]series{
+				{`sum(` + c.getMetricWithFilter("mo_frontend_cdc_memory", `type="mpool-inuse"`) + `)`, "mpool-inuse"},
+				{`sum(` + c.getMetricWithFilter("mo_frontend_cdc_memory", `type="hold-changes"`) + `)`, "hold-changes"},
 			},
 			timeseries.Axis(tsaxis.Unit("bytes")),
 			SpanNulls(true),
 		),
-		c.withTimeSeries(
-			"Processing Record Count",
-			6,
-			[]string{
-				`sum(` + c.getMetricWithFilter("mo_frontend_cdc_processing_record_count", `type="total"`) + `)`,
-			},
-			[]string{
-				"total (read but not sunk)",
-			},
+		c.withTimeSeries("Processing Record Count", 6,
+			[]series{{`sum(` + c.getMetricWithFilter("mo_frontend_cdc_processing_record_count", `type="total"`) + `)`, "total (read but not sunk)"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 			SpanNulls(true),
 		),
-		c.withTimeSeries(
-			"Rows Processed /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_rows_processed_total", "") + `[$interval])) by (operation)`,
-			},
-			[]string{
-				"{{ operation }}",
-			},
+		c.withTimeSeries("Rows Processed /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_rows_processed_total", "") + `[$interval])) by (operation)`, "{{ operation }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.withTimeSeries(
-			"Bytes Processed /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_bytes_processed_total", "") + `[$interval])) by (operation)`,
-			},
-			[]string{
-				"{{ operation }}",
-			},
+		c.withTimeSeries("Bytes Processed /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_bytes_processed_total", "") + `[$interval])) by (operation)`, "{{ operation }}"}},
 			timeseries.Axis(tsaxis.Unit("bytes")),
 		),
-		c.getHistogramWithExtraBy(
-			"Batch Size (rows)",
+		c.getHistogramWithExtraBy("Batch Size (rows)",
 			c.getMetricWithFilter("mo_cdc_batch_size_rows_bucket", ""),
 			[]float64{0.50, 0.90, 0.99},
 			6,
 			"type",
-			axis.Unit("short"),
-			axis.Min(0),
+			axis.Unit("short"), axis.Min(0),
 		),
-		c.withTimeSeries(
-			"Throughput (rows/s)",
-			6,
-			[]string{
-				// Use Counter-based calculation for more accurate and continuous throughput
-				// This shows the actual processing rate, not just the last round's throughput
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_rows_processed_total", `operation="insert"`) + `[$interval])) by (table)`,
-			},
-			[]string{
-				"{{ table }}",
-			},
+		c.withTimeSeries("Throughput (rows/s)", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_rows_processed_total", `operation="insert"`) + `[$interval])) by (table)`, "{{ table }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.getHistogramWithExtraBy(
-			"End-to-end Latency (s)",
+		c.getHistogramWithExtraBy("End-to-end Latency (s)",
 			c.getMetricWithFilter("mo_cdc_latency_seconds_bucket", ""),
 			[]float64{0.50, 0.90, 0.99},
 			6,
 			"table",
-			axis.Unit("s"),
-			axis.Min(0),
+			axis.Unit("s"), axis.Min(0),
 		),
 	)
 }
@@ -371,79 +233,40 @@ func (c *DashboardCreator) initCDCDurationRow() dashboard.Option {
 	return dashboard.Row(
 		"CDC Phase Duration",
 		c.getMultiHistogram(
-			[]string{
-				c.getMetricWithFilter(`mo_frontend_cdc_duration_bucket`, `type="read"`),
-				c.getMetricWithFilter(`mo_frontend_cdc_duration_bucket`, `type="append"`),
-				c.getMetricWithFilter(`mo_frontend_cdc_duration_bucket`, `type="sink"`),
-				c.getMetricWithFilter(`mo_frontend_cdc_duration_bucket`, `type="send-sql"`),
+			[]series{
+				{c.getMetricWithFilter(`mo_frontend_cdc_duration_bucket`, `type="read"`), "read"},
+				{c.getMetricWithFilter(`mo_frontend_cdc_duration_bucket`, `type="append"`), "append"},
+				{c.getMetricWithFilter(`mo_frontend_cdc_duration_bucket`, `type="sink"`), "sink"},
+				{c.getMetricWithFilter(`mo_frontend_cdc_duration_bucket`, `type="send-sql"`), "send-sql"},
 			},
-			[]string{
-				"read",
-				"append",
-				"sink",
-				"send-sql",
-			},
-			[]float64{0.50, 0.8, 0.90, 0.99},
-			[]float32{3, 3, 3, 3},
-			axis.Unit("s"),
-			axis.Min(0))...,
+			standardPercentiles(), 3, axis.Unit("s"), axis.Min(0))...,
 	)
 }
 
 func (c *DashboardCreator) initCDCTableStreamRow() dashboard.Option {
 	return dashboard.Row(
 		"Table Stream Execution",
-		c.withTimeSeries(
-			"Streams by State",
-			6,
-			[]string{
-				`sum(` + c.getMetricWithFilter("mo_cdc_table_stream_total", "") + `) by (state)`,
-			},
-			[]string{
-				"{{ state }}",
-			},
+		c.withTimeSeries("Streams by State", 6,
+			[]series{{`sum(` + c.getMetricWithFilter("mo_cdc_table_stream_total", "") + `) by (state)`, "{{ state }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.withTimeSeries(
-			"Round Success /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_round_total", `status="success"`) + `[$interval])) by (table)`,
-			},
-			[]string{
-				"{{ table }}",
-			},
+		c.withTimeSeries("Round Success /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_round_total", `status="success"`) + `[$interval])) by (table)`, "{{ table }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.withTimeSeries(
-			"Round Failures /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_round_total", `status!="success"`) + `[$interval])) by (table, status)`,
-			},
-			[]string{
-				"{{ table }} ({{ status }})",
-			},
+		c.withTimeSeries("Round Failures /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_round_total", `status!="success"`) + `[$interval])) by (table, status)`, "{{ table }} ({{ status }})"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.getHistogramWithExtraBy(
-			"Round Duration (s)",
+		c.getHistogramWithExtraBy("Round Duration (s)",
 			c.getMetricWithFilter("mo_cdc_table_stream_round_duration_seconds_bucket", ""),
 			[]float64{0.50, 0.90, 0.99},
 			6,
 			"table",
-			axis.Unit("s"),
-			axis.Min(0),
+			axis.Unit("s"), axis.Min(0),
 		),
-		c.withTimeSeries(
-			"Retry Attempts /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_retry_total", `outcome="attempted"`) + `[$interval])) by (table, error_type)`,
-			},
-			[]string{
-				"{{ table }} ({{ error_type }})",
-			},
+		c.withTimeSeries("Retry Attempts /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_retry_total", `outcome="attempted"`) + `[$interval])) by (table, error_type)`, "{{ table }} ({{ error_type }})"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 			c.withThresholds("absolute", []thresholdStep{
 				{Value: nil, Color: "green"},            // < 1/s: normal
@@ -451,46 +274,23 @@ func (c *DashboardCreator) initCDCTableStreamRow() dashboard.Option {
 				{Value: floatPtr(5.0), Color: "red"},    // > 5/s: critical
 			}),
 		),
-		c.withTimeSeries(
-			"Retry Outcomes /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_retry_total", `outcome!="attempted"`) + `[$interval])) by (table, error_type, outcome)`,
-			},
-			[]string{
-				"{{ table }} ({{ error_type }}, {{ outcome }})",
-			},
+		c.withTimeSeries("Retry Outcomes /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_retry_total", `outcome!="attempted"`) + `[$interval])) by (table, error_type, outcome)`, "{{ table }} ({{ error_type }}, {{ outcome }})"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.getHistogramWithExtraBy(
-			"Retry Backoff Delay (s)",
+		c.getHistogramWithExtraBy("Retry Backoff Delay (s)",
 			c.getMetricWithFilter("mo_cdc_table_stream_retry_delay_seconds_bucket", ""),
 			[]float64{0.50, 0.90, 0.99},
 			6,
 			"error_type",
-			axis.Unit("s"),
-			axis.Min(0),
+			axis.Unit("s"), axis.Min(0),
 		),
-		c.withTimeSeries(
-			"Auxiliary Errors /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_auxiliary_error_total", "") + `[$interval])) by (table, auxiliary_error_type)`,
-			},
-			[]string{
-				"{{ table }} ({{ auxiliary_error_type }})",
-			},
+		c.withTimeSeries("Auxiliary Errors /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_auxiliary_error_total", "") + `[$interval])) by (table, auxiliary_error_type)`, "{{ table }} ({{ auxiliary_error_type }})"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.withTimeSeries(
-			"Original Error Preserved /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_original_error_preserved_total", "") + `[$interval])) by (table, original_error_type)`,
-			},
-			[]string{
-				"{{ table }} ({{ original_error_type }})",
-			},
+		c.withTimeSeries("Original Error Preserved /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_table_stream_original_error_preserved_total", "") + `[$interval])) by (table, original_error_type)`, "{{ table }} ({{ original_error_type }})"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
 	)
@@ -499,46 +299,23 @@ func (c *DashboardCreator) initCDCTableStreamRow() dashboard.Option {
 func (c *DashboardCreator) initCDCSinkerRow() dashboard.Option {
 	return dashboard.Row(
 		"Sinker Performance",
-		c.withTimeSeries(
-			"Transaction Rate /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_sinker_transaction_total", "") + `[$interval])) by (operation, status)`,
-			},
-			[]string{
-				"{{ operation }} ({{ status }})",
-			},
+		c.withTimeSeries("Transaction Rate /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_sinker_transaction_total", "") + `[$interval])) by (operation, status)`, "{{ operation }} ({{ status }})"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.withTimeSeries(
-			"SQL Executions /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_sinker_sql_total", "") + `[$interval])) by (sql_type, status)`,
-			},
-			[]string{
-				"{{ sql_type }} ({{ status }})",
-			},
+		c.withTimeSeries("SQL Executions /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_sinker_sql_total", "") + `[$interval])) by (sql_type, status)`, "{{ sql_type }} ({{ status }})"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.getHistogramWithExtraBy(
-			"SQL Duration (s)",
+		c.getHistogramWithExtraBy("SQL Duration (s)",
 			c.getMetricWithFilter("mo_cdc_sinker_sql_duration_seconds_bucket", ""),
 			[]float64{0.50, 0.90, 0.99},
 			6,
 			"sql_type",
-			axis.Unit("s"),
-			axis.Min(0),
+			axis.Unit("s"), axis.Min(0),
 		),
-		c.withTimeSeries(
-			"Retry Rate /s",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_sinker_retry_total", "") + `[$interval])) by (reason, result)`,
-			},
-			[]string{
-				"{{ reason }} ({{ result }})",
-			},
+		c.withTimeSeries("Retry Rate /s", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_sinker_retry_total", "") + `[$interval])) by (reason, result)`, "{{ reason }} ({{ result }})"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
 	)
@@ -547,48 +324,20 @@ func (c *DashboardCreator) initCDCSinkerRow() dashboard.Option {
 func (c *DashboardCreator) initCDCHealthRow() dashboard.Option {
 	return dashboard.Row(
 		"Heartbeat & Table Health",
-		c.withTimeSeries(
-			"Heartbeat Rate /s",
-			4,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_cdc_heartbeat_total", "") + `[$interval])) by (table)`,
-			},
-			[]string{
-				"{{ table }}",
-			},
+		c.withTimeSeries("Heartbeat Rate /s", 4,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_cdc_heartbeat_total", "") + `[$interval])) by (table)`, "{{ table }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.withTimeSeries(
-			"Stuck Tables",
-			4,
-			[]string{
-				`max(` + c.getMetricWithFilter("mo_cdc_table_stuck", "") + `) by (table)`,
-			},
-			[]string{
-				"{{ table }}",
-			},
+		c.withTimeSeries("Stuck Tables", 4,
+			[]series{{`max(` + c.getMetricWithFilter("mo_cdc_table_stuck", "") + `) by (table)`, "{{ table }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
-		c.withTimeSeries(
-			"Last Activity (seconds ago)",
-			4,
-			[]string{
-				`(time() - max(` + c.getMetricWithFilter("mo_cdc_table_last_activity_timestamp", "") + `) by (table))`,
-			},
-			[]string{
-				"{{ table }}",
-			},
+		c.withTimeSeries("Last Activity (seconds ago)", 4,
+			[]series{{`(time() - max(` + c.getMetricWithFilter("mo_cdc_table_last_activity_timestamp", "") + `) by (table))`, "{{ table }}"}},
 			timeseries.Axis(tsaxis.Unit("s")),
 		),
-		c.withTimeSeries(
-			"Non-Retryable Errors",
-			4,
-			[]string{
-				`sum(` + c.getMetricWithFilter("mo_cdc_table_non_retryable_error", "") + `) by (table, error_type)`,
-			},
-			[]string{
-				"{{ table }} ({{ error_type }})",
-			},
+		c.withTimeSeries("Non-Retryable Errors", 4,
+			[]series{{`sum(` + c.getMetricWithFilter("mo_cdc_table_non_retryable_error", "") + `) by (table, error_type)`, "{{ table }} ({{ error_type }})"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 			c.withThresholds("absolute", []thresholdStep{
 				{Value: nil, Color: "green"},            // 0: no error
@@ -596,15 +345,8 @@ func (c *DashboardCreator) initCDCHealthRow() dashboard.Option {
 				{Value: floatPtr(1.0), Color: "red"},    // 1: has error
 			}),
 		),
-		c.withTimeSeries(
-			"Total Non-Retryable Errors",
-			4,
-			[]string{
-				c.getMetricWithFilter("mo_cdc_table_non_retryable_error_total", ""),
-			},
-			[]string{
-				"total",
-			},
+		c.withTimeSeries("Total Non-Retryable Errors", 4,
+			[]series{{c.getMetricWithFilter("mo_cdc_table_non_retryable_error_total", ""), "total"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 			c.withThresholds("absolute", []thresholdStep{
 				{Value: nil, Color: "green"},            // 0: no errors
@@ -612,15 +354,8 @@ func (c *DashboardCreator) initCDCHealthRow() dashboard.Option {
 				{Value: floatPtr(5.0), Color: "red"},    // > 5: critical
 			}),
 		),
-		c.withTimeSeries(
-			"Non-Retryable Errors by Type",
-			4,
-			[]string{
-				`sum(` + c.getMetricWithFilter("mo_cdc_table_non_retryable_error", "") + `) by (error_type)`,
-			},
-			[]string{
-				"{{ error_type }}",
-			},
+		c.withTimeSeries("Non-Retryable Errors by Type", 4,
+			[]series{{`sum(` + c.getMetricWithFilter("mo_cdc_table_non_retryable_error", "") + `) by (error_type)`, "{{ error_type }}"}},
 			timeseries.Axis(tsaxis.Unit("short")),
 		),
 	)

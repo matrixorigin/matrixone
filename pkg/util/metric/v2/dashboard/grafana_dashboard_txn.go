@@ -15,7 +15,6 @@
 package dashboard
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/K-Phoen/grabana/axis"
@@ -24,110 +23,77 @@ import (
 	"github.com/K-Phoen/grabana/timeseries"
 )
 
-func (c *DashboardCreator) initTxnDashboard() error {
-	folder, err := c.createFolder(c.folderName)
-	if err != nil {
-		return err
+func (c *DashboardCreator) initTxnDashboard() (string, []dashboard.Option) {
+	return "Transaction Metrics", []dashboard.Option{
+		// Overview and high-level metrics
+		c.initTxnOverviewRow(),
+		// Transaction lifecycle: Creation -> Execution -> Commit
+		c.initTxnDurationRow(),
+		c.initTxnStatementDurationRow(),
+		c.initTxnStatementsCountRow(),
+		c.initTxnCommitDurationRow(),
+		c.initTxnTNSideRow(),
+		// Lock operations
+		c.initTxnLockDurationRow(),
+		// Data access: Range scan, Read selectivity, Reader, Read Size
+		c.initTxnTableRangesRow(),
+		c.initTxnReadSelectivityRow(),
+		c.initTxnReaderDurationRow(),
+		c.initTxnReadSizeRow(),
+		// Primary key operations
+		c.initTxnPKMayBeChangedRow(),
+		// Tombstone operations
+		c.initTxnTombstoneRow(),
+		// StarCount (SELECT COUNT(*) optimization)
+		c.initTxnStarcountRow(),
+		// Resource management
+		c.initTxnMpoolRow(),
+		c.initTxnExtraWorkspaceQuota(),
+		// Special operations
+		c.initTxnShowAccountsRow(),
+		c.initCNCommittedObjectQuantityRow(),
 	}
-
-	build, err := dashboard.New(
-		"Transaction Metrics",
-		c.withRowOptions(
-			// Overview and high-level metrics
-			c.initTxnOverviewRow(),
-			// Transaction lifecycle: Creation -> Execution -> Commit
-			c.initTxnDurationRow(),
-			c.initTxnStatementDurationRow(),
-			c.initTxnStatementsCountRow(),
-			c.initTxnCommitDurationRow(),
-			c.initTxnTNSideRow(),
-			// Lock operations
-			c.initTxnLockDurationRow(),
-			// Data access: Range scan, Read selectivity, Reader, Read Size
-			c.initTxnTableRangesRow(),
-			c.initTxnReadSelectivityRow(),
-			c.initTxnReaderDurationRow(),
-			c.initTxnReadSizeRow(),
-			// Primary key operations
-			c.initTxnPKMayBeChangedRow(),
-			// Tombstone operations
-			c.initTxnTombstoneRow(),
-			// StarCount (SELECT COUNT(*) optimization)
-			c.initTxnStarcountRow(),
-			// Resource management
-			c.initTxnMpoolRow(),
-			c.initTxnExtraWorkspaceQuota(),
-			// Special operations
-			c.initTxnShowAccountsRow(),
-			c.initCNCommittedObjectQuantityRow(),
-		)...)
-	if err != nil {
-		return err
-	}
-	_, err = c.cli.UpsertDashboard(context.Background(), folder, build)
-	return err
 }
 
 func (c *DashboardCreator) initCNCommittedObjectQuantityRow() dashboard.Option {
 	return dashboard.Row(
 		"Committed Object Locations (CN to TN)",
-		c.withGraph(
-			"Meta Location",
-			6,
+		c.withGraph("Meta Location", 6,
 			`sum(`+c.getMetricWithFilter("mo_txn_cn_committed_location_quantity_size", `type="meta_location"`)+`)`,
 			""),
 
-		c.withGraph(
-			"Delta Location",
-			6,
+		c.withGraph("Delta Location", 6,
 			`sum(`+c.getMetricWithFilter("mo_txn_cn_committed_location_quantity_size", `type="delta_location"`)+`)`,
 			""),
 	)
 }
 
 func (c *DashboardCreator) initTxnTableRangesRow() dashboard.Option {
-	durationHistogram := c.getHistogram(
-		"Table Range Scan Duration",
+	durationHistogram := c.getHistogram("Table Range Scan Duration",
 		c.getMetricWithFilter(`mo_txn_ranges_duration_seconds_bucket`, ``),
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		4,
-		axis.Unit("s"),
-		axis.Min(0))
+		standardPercentiles(), 4, axis.Unit("s"), axis.Min(0))
 
 	selectivityHistograms := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter(`mo_txn_ranges_selectivity_percentage_bucket`, `type="slow_path_block_selectivity"`),
-			c.getMetricWithFilter(`mo_txn_ranges_selectivity_percentage_bucket`, `type="fast_path_block_selectivity"`),
-			c.getMetricWithFilter(`mo_txn_ranges_selectivity_percentage_bucket`, `type="fast_path_obj_sort_key_zm_selectivity"`),
-			c.getMetricWithFilter(`mo_txn_ranges_selectivity_percentage_bucket`, `type="fast_path_obj_column_zm_selectivity"`),
-			c.getMetricWithFilter(`mo_txn_ranges_selectivity_percentage_bucket`, `type="fast_path_blk_column_zm_selectivity"`),
+		[]series{
+			{c.getMetricWithFilter(`mo_txn_ranges_selectivity_percentage_bucket`, `type="slow_path_block_selectivity"`), "Slow Path (Block)"},
+			{c.getMetricWithFilter(`mo_txn_ranges_selectivity_percentage_bucket`, `type="fast_path_block_selectivity"`), "Fast Path (Block)"},
+			{c.getMetricWithFilter(`mo_txn_ranges_selectivity_percentage_bucket`, `type="fast_path_obj_sort_key_zm_selectivity"`), "Fast Path (Object Sort Key Zone Map)"},
+			{c.getMetricWithFilter(`mo_txn_ranges_selectivity_percentage_bucket`, `type="fast_path_obj_column_zm_selectivity"`), "Fast Path (Object Column Zone Map)"},
+			{c.getMetricWithFilter(`mo_txn_ranges_selectivity_percentage_bucket`, `type="fast_path_blk_column_zm_selectivity"`), "Fast Path (Block Column Zone Map)"},
 		},
-		[]string{
-			"Slow Path (Block)",
-			"Fast Path (Block)",
-			"Fast Path (Object Sort Key Zone Map)",
-			"Fast Path (Object Column Zone Map)",
-			"Fast Path (Block Column Zone Map)",
-		},
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		[]float32{3, 3, 3, 3},
+		standardPercentiles(),
+		3,
 		axis.Min(0))
 
 	countHistograms := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter(`mo_txn_ranges_selected_block_cnt_total_bucket`, `type="slow_path_selected_block_cnt"`),
-			c.getMetricWithFilter(`mo_txn_ranges_selected_block_cnt_total_bucket`, `type="fast_path_selected_block_cnt"`),
-			c.getMetricWithFilter(`mo_txn_ranges_selected_block_cnt_total_bucket`, `type="fast_path_load_obj_cnt"`),
-			c.getMetricWithFilter(`mo_txn_ranges_selected_block_cnt_total_bucket`, `type="slow_path_load_obj_cnt"`),
+		[]series{
+			{c.getMetricWithFilter(`mo_txn_ranges_selected_block_cnt_total_bucket`, `type="slow_path_selected_block_cnt"`), "Slow Path Selected Blocks"},
+			{c.getMetricWithFilter(`mo_txn_ranges_selected_block_cnt_total_bucket`, `type="fast_path_selected_block_cnt"`), "Fast Path Selected Blocks"},
+			{c.getMetricWithFilter(`mo_txn_ranges_selected_block_cnt_total_bucket`, `type="fast_path_load_obj_cnt"`), "Fast Path Loaded Objects"},
+			{c.getMetricWithFilter(`mo_txn_ranges_selected_block_cnt_total_bucket`, `type="slow_path_load_obj_cnt"`), "Slow Path Loaded Objects"},
 		},
-		[]string{
-			"Slow Path Selected Blocks",
-			"Fast Path Selected Blocks",
-			"Fast Path Loaded Objects",
-			"Slow Path Loaded Objects",
-		},
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		[]float32{3, 3, 3, 3},
+		standardPercentiles(),
+		3,
 		axis.Min(0))
 
 	options := []row.Option{durationHistogram}
@@ -142,77 +108,48 @@ func (c *DashboardCreator) initTxnTableRangesRow() dashboard.Option {
 
 func (c *DashboardCreator) initTxnTombstoneRow() dashboard.Option {
 	statisticsHistograms := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter(`mo_txn_reader_scanned_total_tombstone_bucket`, ``),
-			c.getMetricWithFilter(`mo_txn_reader_each_blk_loaded_bucket`, ``),
-			c.getMetricWithFilter(`mo_txn_reader_tombstone_selectivity_bucket`, `type="zm_selectivity"`),
-			c.getMetricWithFilter(`mo_txn_reader_tombstone_selectivity_bucket`, `type="bl_selectivity"`),
+		[]series{
+			{c.getMetricWithFilter(`mo_txn_reader_scanned_total_tombstone_bucket`, ``), "Total Scanned per Read"},
+			{c.getMetricWithFilter(`mo_txn_reader_each_blk_loaded_bucket`, ``), "Total Loaded per Read"},
+			{c.getMetricWithFilter(`mo_txn_reader_tombstone_selectivity_bucket`, `type="zm_selectivity"`), "Zone Map Selectivity (Object)"},
+			{c.getMetricWithFilter(`mo_txn_reader_tombstone_selectivity_bucket`, `type="bl_selectivity"`), "Block List Selectivity (Block)"},
 		},
-		[]string{
-			"Total Scanned per Read",
-			"Total Loaded per Read",
-			"Zone Map Selectivity (Object)",
-			"Block List Selectivity (Block)",
-		},
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		[]float32{3, 3, 3, 3},
+		standardPercentiles(),
+		3,
 		axis.Min(0))
 
-	transferTimeSeries := c.getTimeSeries(
-		"Transferred Tombstones Count",
-		[]string{fmt.Sprintf(
-			"sum (increase(%s[$interval]))",
-			c.getMetricWithFilter(`mo_txn_transfer_tombstones_count_sum`, ""),
-		)},
-		[]string{"Count"},
+	transferTimeSeries := c.getTimeSeries("Transferred Tombstones Count",
+		[]series{{fmt.Sprintf("sum (increase(%s[$interval]))", c.getMetricWithFilter(`mo_txn_transfer_tombstones_count_sum`, "")), "Count"}},
 		timeseries.Span(3))
 
 	transferHistograms := []row.Option{
-		c.getPercentHist(
-			"Tombstone Transfer Duration",
+		c.getPercentHist("Tombstone Transfer Duration",
 			c.getMetricWithFilter(`mo_txn_transfer_duration_bucket`, `type="tombstones"`),
-			[]float64{0.50, 0.8, 0.90, 0.99},
+			standardPercentiles(),
 			SpanNulls(true),
 			timeseries.Span(3)),
-		c.getPercentHist(
-			"Batch Tombstone Transfer Duration",
+		c.getPercentHist("Batch Tombstone Transfer Duration",
 			c.getMetricWithFilter(`mo_txn_transfer_duration_bucket`, `type="batch"`),
-			[]float64{0.50, 0.8, 0.90, 0.99},
+			standardPercentiles(),
 			SpanNulls(true),
 			timeseries.Span(3)),
 	}
 
-	s3CounterGraph := c.withMultiGraph(
-		"S3 Tombstone Operations",
-		3,
-		[]string{
-			`sum(rate(` + c.getMetricWithFilter("mo_txn_S3_tombstone", `type="softdelete objects"`) + `[$interval]))`,
-			`sum(rate(` + c.getMetricWithFilter("mo_txn_S3_tombstone", `type="transfer data objects"`) + `[$interval]))`,
-			`sum(rate(` + c.getMetricWithFilter("mo_txn_S3_tombstone", `type="transfer tombstones"`) + `[$interval]))`,
-		},
-		[]string{
-			"Soft Delete Objects",
-			"Transfer Data Objects",
-			"Transfer Tombstones",
+	s3CounterGraph := c.withMultiGraph("S3 Tombstone Operations", 3,
+		[]series{
+			{`sum(rate(` + c.getMetricWithFilter("mo_txn_S3_tombstone", `type="softdelete objects"`) + `[$interval]))`, "Soft Delete Objects"},
+			{`sum(rate(` + c.getMetricWithFilter("mo_txn_S3_tombstone", `type="transfer data objects"`) + `[$interval]))`, "Transfer Data Objects"},
+			{`sum(rate(` + c.getMetricWithFilter("mo_txn_S3_tombstone", `type="transfer tombstones"`) + `[$interval]))`, "Transfer Tombstones"},
 		})
 
 	s3DurationHistograms := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter(`mo_txn_S3_tombstone_duration_bucket`, `step="1-GetSoftdeleteObjects"`),
-			c.getMetricWithFilter(`mo_txn_S3_tombstone_duration_bucket`, `step="2-FindTombstonesOfObject"`),
-			c.getMetricWithFilter(`mo_txn_S3_tombstone_duration_bucket`, `step="3-ReadTombstone"`),
-			c.getMetricWithFilter(`mo_txn_S3_tombstone_duration_bucket`, `step="4-TransferDeleteRows"`),
+		[]series{
+			{c.getMetricWithFilter(`mo_txn_S3_tombstone_duration_bucket`, `step="1-GetSoftdeleteObjects"`), "Get Soft Delete Objects"},
+			{c.getMetricWithFilter(`mo_txn_S3_tombstone_duration_bucket`, `step="2-FindTombstonesOfObject"`), "Find Tombstones of Object"},
+			{c.getMetricWithFilter(`mo_txn_S3_tombstone_duration_bucket`, `step="3-ReadTombstone"`), "Read Tombstone"},
+			{c.getMetricWithFilter(`mo_txn_S3_tombstone_duration_bucket`, `step="4-TransferDeleteRows"`), "Transfer Delete Rows"},
 		},
-		[]string{
-			"Get Soft Delete Objects",
-			"Find Tombstones of Object",
-			"Read Tombstone",
-			"Transfer Delete Rows",
-		},
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		[]float32{3, 3, 3, 3},
-		axis.Unit("s"),
-		axis.Min(0))
+		standardPercentiles(), 3, axis.Unit("s"), axis.Min(0))
 
 	options := append([]row.Option{}, statisticsHistograms...)
 	options = append(options, transferTimeSeries)
@@ -227,61 +164,43 @@ func (c *DashboardCreator) initTxnTombstoneRow() dashboard.Option {
 }
 
 func (c *DashboardCreator) initTxnStarcountRow() dashboard.Option {
-	pathRate := c.getTimeSeries(
-		"StarCount Path Rate",
-		[]string{
-			fmt.Sprintf(`sum(rate(%s[$interval])) by (path)`, c.getMetricWithFilter("mo_txn_starcount_path_total", "")),
-		},
-		[]string{"path"},
+	pathRate := c.getTimeSeries("StarCount Path Rate",
+		[]series{{fmt.Sprintf(`sum(rate(%s[$interval])) by (path)`, c.getMetricWithFilter("mo_txn_starcount_path_total", "")), "path"}},
 		timeseries.Span(4))
 
-	durationHistogram := c.getHistogram(
-		"StarCount Duration (总耗时)",
+	durationHistogram := c.getHistogram("StarCount Duration (总耗时)",
 		c.getMetricWithFilter(`mo_txn_starcount_duration_seconds_bucket`, ``),
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		6,
-		axis.Unit("s"),
-		axis.Min(0))
+		standardPercentiles(), 6, axis.Unit("s"), axis.Min(0))
 
-	resultRowsHistogram := c.getHistogram(
-		"StarCount Result Rows (总行数)",
+	resultRowsHistogram := c.getHistogram("StarCount Result Rows (总行数)",
 		c.getMetricWithFilter(`mo_txn_starcount_result_rows_bucket`, ``),
-		[]float64{0.50, 0.8, 0.90, 0.99},
+		standardPercentiles(),
 		6,
 		axis.Min(0))
 
 	estimateHistograms := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter(`mo_txn_starcount_estimate_tombstone_rows_bucket`, ``),
-			c.getMetricWithFilter(`mo_txn_starcount_estimate_tombstone_objects_bucket`, ``),
+		[]series{
+			{c.getMetricWithFilter(`mo_txn_starcount_estimate_tombstone_rows_bucket`, ``), "Estimated Tombstone Rows (Tombstone总行数, upper bound)"},
+			{c.getMetricWithFilter(`mo_txn_starcount_estimate_tombstone_objects_bucket`, ``), "Estimated Tombstone Objects (Tombstone objects 数量)"},
 		},
-		[]string{
-			"Estimated Tombstone Rows (Tombstone总行数, upper bound)",
-			"Estimated Tombstone Objects (Tombstone objects 数量)",
-		},
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		[]float32{3, 3, 3, 3},
+		standardPercentiles(),
+		3,
 		axis.Min(0))
 
 	// High ratio = estimate much larger than actual (e.g. 100x) = bad signal
-	ratioHistogram := c.getHistogram(
-		"Estimate / Actual Ratio (estimate 远大于 actual 时比值大)",
+	ratioHistogram := c.getHistogram("Estimate / Actual Ratio (estimate 远大于 actual 时比值大)",
 		c.getMetricWithFilter(`mo_txn_starcount_estimate_over_actual_ratio_bucket`, ``),
-		[]float64{0.50, 0.8, 0.90, 0.99},
+		standardPercentiles(),
 		6,
 		axis.Min(1))
 
 	// Appendable data object scan (S3 I/O when counting rows by commit_ts)
-	appendableScanDurationHistogram := c.getHistogram(
-		"StarCount Appendable Scan Duration (appendable 块扫描 S3 耗时)",
+	appendableScanDurationHistogram := c.getHistogram("StarCount Appendable Scan Duration (appendable 块扫描 S3 耗时)",
 		c.getMetricWithFilter(`mo_txn_starcount_appendable_scan_duration_seconds_bucket`, ``),
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		6,
-		axis.Unit("s"), axis.Min(0))
-	appendableObjectsScannedHistogram := c.getHistogram(
-		"StarCount Appendable Objects Scanned (每次调用扫描的 appendable 对象数)",
+		standardPercentiles(), 6, axis.Unit("s"), axis.Min(0))
+	appendableObjectsScannedHistogram := c.getHistogram("StarCount Appendable Objects Scanned (每次调用扫描的 appendable 对象数)",
 		c.getMetricWithFilter(`mo_txn_starcount_appendable_objects_scanned_bucket`, ``),
-		[]float64{0.50, 0.8, 0.90, 0.99},
+		standardPercentiles(),
 		6,
 		axis.Min(0))
 
@@ -297,35 +216,21 @@ func (c *DashboardCreator) initTxnStarcountRow() dashboard.Option {
 func (c *DashboardCreator) initTxnReadSelectivityRow() dashboard.Option {
 	// Block filter operations rate: number of blocks with filter operations per second
 	// This metric records each block read that performs a filter operation, not high-level filter requests
-	readFilterRequestRate := c.getTimeSeries(
-		"Block filter operations rate",
-		[]string{
-			fmt.Sprintf(
-				"sum(rate(%s[$interval])) by (%s)",
-				c.getMetricWithFilter(`mo_txn_selectivity_count`, `type="readfilter_total"`), c.by),
-		},
-		[]string{fmt.Sprintf("blocks/sec-{{ %s }}", c.by)},
+	readFilterRequestRate := c.getTimeSeries("Block filter operations rate",
+		[]series{{fmt.Sprintf("sum(rate(%s[$interval])) by (%s)", c.getMetricWithFilter(`mo_txn_selectivity_count`, `type="readfilter_total"`), c.by), fmt.Sprintf("blocks/sec-{{ %s }}", c.by)}},
 		timeseries.Span(4),
 	)
 
 	// Read filter completely filtered rate: rate of operations where all rows were filtered (len(sels) == 0)
 	// Filtered_count / Total_count gives the ratio of completely filtered operations
-	readFilterCompletelyFilteredRate := c.getTimeSeries(
-		"Read filter completely filtered rate",
-		[]string{
-			fmt.Sprintf(
-				`sum(rate(%s[$interval])) by (%s) / on(%s) sum(rate(%s[$interval])) by (%s)`,
-				c.getMetricWithFilter(`mo_txn_selectivity_count`, `type="readfilter_filtered"`), c.by, c.by,
-				c.getMetricWithFilter(`mo_txn_selectivity_count`, `type="readfilter_total"`), c.by),
-		},
-		[]string{fmt.Sprintf("completely-filtered-rate-{{ %s }}", c.by)},
+	readFilterCompletelyFilteredRate := c.getTimeSeries("Read filter completely filtered rate",
+		[]series{{fmt.Sprintf(`sum(rate(%s[$interval])) by (%s) / on(%s) sum(rate(%s[$interval])) by (%s)`, c.getMetricWithFilter(`mo_txn_selectivity_count`, `type="readfilter_filtered"`), c.by, c.by, c.getMetricWithFilter(`mo_txn_selectivity_count`, `type="readfilter_total"`), c.by), fmt.Sprintf("completely-filtered-rate-{{ %s }}", c.by)}},
 		timeseries.Span(4),
 	)
 
 	// Column read histogram: show per-read column count percentiles
 	// P50, P90, P99 of column read count per read operation
-	columnReadCountHistogram := c.getHistogram(
-		"Column read count per operation",
+	columnReadCountHistogram := c.getHistogram("Column read count per operation",
 		c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="read"`),
 		[]float64{0.50, 0.90, 0.99},
 		6,
@@ -333,8 +238,7 @@ func (c *DashboardCreator) initTxnReadSelectivityRow() dashboard.Option {
 
 	// Column total histogram: show per-read total column count percentiles
 	// P50, P90, P99 of total column count per read operation
-	columnTotalCountHistogram := c.getHistogram(
-		"Column total count per operation",
+	columnTotalCountHistogram := c.getHistogram("Column total count per operation",
 		c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="total"`),
 		[]float64{0.50, 0.90, 0.99},
 		6,
@@ -342,23 +246,12 @@ func (c *DashboardCreator) initTxnReadSelectivityRow() dashboard.Option {
 
 	// Column read ratio histogram: show ratio (read/total) percentiles
 	// P50, P90, P99 of column read ratio per operation
-	columnReadRatioHistogram := c.getTimeSeries(
-		"Column read ratio per operation",
-		[]string{
-			fmt.Sprintf(
-				"histogram_quantile(0.50, sum(rate(%s[$interval])) by (le)) / histogram_quantile(0.50, sum(rate(%s[$interval])) by (le))",
-				c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="read"`),
-				c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="total"`)),
-			fmt.Sprintf(
-				"histogram_quantile(0.90, sum(rate(%s[$interval])) by (le)) / histogram_quantile(0.90, sum(rate(%s[$interval])) by (le))",
-				c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="read"`),
-				c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="total"`)),
-			fmt.Sprintf(
-				"histogram_quantile(0.99, sum(rate(%s[$interval])) by (le)) / histogram_quantile(0.99, sum(rate(%s[$interval])) by (le))",
-				c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="read"`),
-				c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="total"`)),
+	columnReadRatioHistogram := c.getTimeSeries("Column read ratio per operation",
+		[]series{
+			{fmt.Sprintf("histogram_quantile(0.50, sum(rate(%s[$interval])) by (le)) / histogram_quantile(0.50, sum(rate(%s[$interval])) by (le))", c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="read"`), c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="total"`)), "P50"},
+			{fmt.Sprintf("histogram_quantile(0.90, sum(rate(%s[$interval])) by (le)) / histogram_quantile(0.90, sum(rate(%s[$interval])) by (le))", c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="read"`), c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="total"`)), "P90"},
+			{fmt.Sprintf("histogram_quantile(0.99, sum(rate(%s[$interval])) by (le)) / histogram_quantile(0.99, sum(rate(%s[$interval])) by (le))", c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="read"`), c.getMetricWithFilter(`mo_txn_column_read_count_bucket`, `type="total"`)), "P99"},
 		},
-		[]string{"P50", "P90", "P99"},
 		timeseries.Span(6),
 	)
 
@@ -374,64 +267,34 @@ func (c *DashboardCreator) initTxnReadSelectivityRow() dashboard.Option {
 
 func (c *DashboardCreator) initTxnPKMayBeChangedRow() dashboard.Option {
 	histograms := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter(`mo_txn_lazy_load_ckp_duration_seconds_bucket`, ``),
-			c.getMetricWithFilter(`mo_txn_pk_exist_in_mem_duration_seconds_bucket`, ``),
+		[]series{
+			{c.getMetricWithFilter(`mo_txn_lazy_load_ckp_duration_seconds_bucket`, ``), "Lazy Load Checkpoint"},
+			{c.getMetricWithFilter(`mo_txn_pk_exist_in_mem_duration_seconds_bucket`, ``), "Primary Key Exist in Memory"},
 		},
-		[]string{
-			"Lazy Load Checkpoint",
-			"Primary Key Exist in Memory",
-		},
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		[]float32{3, 3, 3, 3},
-		axis.Unit("s"),
-		axis.Min(0))
+		standardPercentiles(), 3, axis.Unit("s"), axis.Min(0))
 
 	options := []row.Option{
-		c.getHistogram(
-			"Primary Key Duplicate Check Duration",
+		c.getHistogram("Primary Key Duplicate Check Duration",
 			c.getMetricWithFilter(`mo_txn_check_pk_dup_duration_seconds_bucket`, ``),
-			[]float64{0.50, 0.8, 0.90, 0.99},
-			6,
-			axis.Unit("s"),
-			axis.Min(0)),
-		c.getHistogram(
-			"Primary Key Change Detection Duration",
+			standardPercentiles(), 6, axis.Unit("s"), axis.Min(0)),
+		c.getHistogram("Primary Key Change Detection Duration",
 			c.getMetricWithFilter(`mo_txn_pk_may_be_changed_duration_seconds_bucket`, ``),
-			[]float64{0.50, 0.8, 0.90, 0.99},
-			6,
-			axis.Unit("s"),
-			axis.Min(0)),
+			standardPercentiles(), 6, axis.Unit("s"), axis.Min(0)),
 	}
 	options = append(options, histograms...)
 	options = append(options,
-		c.withMultiGraph(
-			"Primary Key Change Detection Paths",
-			4,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_may_be_changed_total", `type="total"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_may_be_changed_total", `type="mem_hit"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_may_be_changed_total", `type="mem_not_flushed"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_may_be_changed_total", `type="persisted"`) + `[$interval]))`,
-			},
-			[]string{
-				"Total Checks",
-				"Memory Hit",
-				"Memory Not Flushed",
-				"Persisted Storage",
+		c.withMultiGraph("Primary Key Change Detection Paths", 4,
+			[]series{
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_may_be_changed_total", `type="total"`) + `[$interval]))`, "Total Checks"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_may_be_changed_total", `type="mem_hit"`) + `[$interval]))`, "Memory Hit"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_may_be_changed_total", `type="mem_not_flushed"`) + `[$interval]))`, "Memory Not Flushed"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_may_be_changed_total", `type="persisted"`) + `[$interval]))`, "Persisted Storage"},
 			}),
-		c.withMultiGraph(
-			"Persisted Primary Key Change Check",
-			3,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_change_check_total", `type="total"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_change_check_total", `type="changed"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_change_check_total", `type="io"`) + `[$interval]))`,
-			},
-			[]string{
-				"Total Checks",
-				"Changed Keys",
-				"I/O Operations",
+		c.withMultiGraph("Persisted Primary Key Change Check", 3,
+			[]series{
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_change_check_total", `type="total"`) + `[$interval]))`, "Total Checks"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_change_check_total", `type="changed"`) + `[$interval]))`, "Changed Keys"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_pk_change_check_total", `type="io"`) + `[$interval]))`, "I/O Operations"},
 			}))
 
 	return dashboard.Row(
@@ -443,78 +306,41 @@ func (c *DashboardCreator) initTxnPKMayBeChangedRow() dashboard.Option {
 func (c *DashboardCreator) initTxnOverviewRow() dashboard.Option {
 	return dashboard.Row(
 		"Transaction Overview",
-		c.withMultiGraph(
-			"Transaction Requests",
-			3,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="user"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="internal"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="leak"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="long-running"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="stuck-in-commit"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="stuck-in-rollback"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_statement_total", `type="total"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_statement_total", `type="retry"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_lock_total", `type="total"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_lock_total", `type="local"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_lock_total", `type="remote"`) + `[$interval]))`,
-			},
-			[]string{
-				"User Transaction",
-				"Internal Transaction",
-				"Leaked Transaction",
-				"Long Running Transaction",
-				"Stuck in Commit",
-				"Stuck in Rollback",
-				"Statement",
-				"Statement Retry",
-				"Lock Operations",
-				"Local Lock",
-				"Remote Lock",
+		c.withMultiGraph("Transaction Requests", 3,
+			[]series{
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="user"`) + `[$interval]))`, "User Transaction"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="internal"`) + `[$interval]))`, "Internal Transaction"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="leak"`) + `[$interval]))`, "Leaked Transaction"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="long-running"`) + `[$interval]))`, "Long Running Transaction"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="stuck-in-commit"`) + `[$interval]))`, "Stuck in Commit"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_total", `type="stuck-in-rollback"`) + `[$interval]))`, "Stuck in Rollback"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_statement_total", `type="total"`) + `[$interval]))`, "Statement"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_statement_total", `type="retry"`) + `[$interval]))`, "Statement Retry"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_lock_total", `type="total"`) + `[$interval]))`, "Lock Operations"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_lock_total", `type="local"`) + `[$interval]))`, "Local Lock"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_lock_total", `type="remote"`) + `[$interval]))`, "Remote Lock"},
 			}),
 
-		c.withMultiGraph(
-			"Commit Operations",
-			3,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_commit_total", `type="cn"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_commit_total", `type="tn-receive"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_commit_total", `type="tn-handle"`) + `[$interval]))`,
-			},
-			[]string{
-				"CN Side",
-				"TN Receive",
-				"TN Handle",
+		c.withMultiGraph("Commit Operations", 3,
+			[]series{
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_commit_total", `type="cn"`) + `[$interval]))`, "CN Side"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_commit_total", `type="tn-receive"`) + `[$interval]))`, "TN Receive"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_commit_total", `type="tn-handle"`) + `[$interval]))`, "TN Handle"},
 			}),
 
-		c.withMultiGraph(
-			"Rollback Operations",
-			3,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_rollback_total", "") + `[$interval])) by (` + c.by + `)`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_rollback_last_statement_total", "") + `[$interval])) by (` + c.by + `)`,
-				`sum(rate(` + c.getMetricWithFilter("mo_txn_user_rollback_total", "") + `[$interval])) by (` + c.by + `)`,
-			},
-			[]string{
-				"Total Rollback",
-				"Rollback Last Statement",
-				"User Rollback",
+		c.withMultiGraph("Rollback Operations", 3,
+			[]series{
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_rollback_total", "") + `[$interval])) by (` + c.by + `)`, "Total Rollback"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_rollback_last_statement_total", "") + `[$interval])) by (` + c.by + `)`, "Rollback Last Statement"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_txn_user_rollback_total", "") + `[$interval])) by (` + c.by + `)`, "User Rollback"},
 			}),
 
-		c.withMultiGraph(
-			"Transaction Queue Status",
-			3,
-			[]string{
-				`sum(` + c.getMetricWithFilter("mo_txn_queue_size", `type="active"`) + `)`,
-				`sum(` + c.getMetricWithFilter("mo_txn_queue_size", `type="wait-active"`) + `)`,
-				`sum(` + c.getMetricWithFilter("mo_txn_queue_size", `type="commit"`) + `)`,
-				`sum(` + c.getMetricWithFilter("mo_txn_queue_size", `type="lock-rpc"`) + `)`,
-			},
-			[]string{
-				"Active Queue",
-				"Wait Active Queue",
-				"Commit Queue",
-				"Lock RPC Queue",
+		c.withMultiGraph("Transaction Queue Status", 3,
+			[]series{
+				{`sum(` + c.getMetricWithFilter("mo_txn_queue_size", `type="active"`) + `)`, "Active Queue"},
+				{`sum(` + c.getMetricWithFilter("mo_txn_queue_size", `type="wait-active"`) + `)`, "Wait Active Queue"},
+				{`sum(` + c.getMetricWithFilter("mo_txn_queue_size", `type="commit"`) + `)`, "Commit Queue"},
+				{`sum(` + c.getMetricWithFilter("mo_txn_queue_size", `type="lock-rpc"`) + `)`, "Lock RPC Queue"},
 			}),
 	)
 }
@@ -523,22 +349,13 @@ func (c *DashboardCreator) initTxnDurationRow() dashboard.Option {
 	return dashboard.Row(
 		"Transaction Creation",
 		c.getMultiHistogram(
-			[]string{
-				c.getMetricWithFilter(`mo_txn_life_duration_seconds_bucket`, ``),
-				c.getMetricWithFilter(`mo_txn_create_duration_seconds_bucket`, `type="total"`),
-				c.getMetricWithFilter(`mo_txn_create_duration_seconds_bucket`, `type="wait-active"`),
-				c.getMetricWithFilter(`mo_txn_create_duration_seconds_bucket`, `type="determine-snapshot"`),
+			[]series{
+				{c.getMetricWithFilter(`mo_txn_life_duration_seconds_bucket`, ``), "Transaction Lifecycle"},
+				{c.getMetricWithFilter(`mo_txn_create_duration_seconds_bucket`, `type="total"`), "Total Creation Time"},
+				{c.getMetricWithFilter(`mo_txn_create_duration_seconds_bucket`, `type="wait-active"`), "Wait for Active Transaction"},
+				{c.getMetricWithFilter(`mo_txn_create_duration_seconds_bucket`, `type="determine-snapshot"`), "Determine Snapshot"},
 			},
-			[]string{
-				"Transaction Lifecycle",
-				"Total Creation Time",
-				"Wait for Active Transaction",
-				"Determine Snapshot",
-			},
-			[]float64{0.50, 0.8, 0.90, 0.99},
-			[]float32{3, 3, 3, 3},
-			axis.Unit("s"),
-			axis.Min(0))...,
+			standardPercentiles(), 3, axis.Unit("s"), axis.Min(0))...,
 	)
 }
 
@@ -546,81 +363,45 @@ func (c *DashboardCreator) initTxnCommitDurationRow() dashboard.Option {
 	return dashboard.Row(
 		"Transaction Commit (CN Side)",
 		c.getMultiHistogram(
-			[]string{
-				c.getMetricWithFilter("mo_txn_commit_duration_seconds_bucket", `type="cn"`),
-				c.getMetricWithFilter(`mo_txn_commit_duration_seconds_bucket`, `type="cn-send"`),
-				c.getMetricWithFilter(`mo_txn_commit_duration_seconds_bucket`, `type="cn-resp"`),
-				c.getMetricWithFilter(`mo_txn_commit_duration_seconds_bucket`, `type="cn-wait-logtail"`),
-				c.getMetricWithFilter(`mo_txn_commit_duration_seconds_bucket`, `type="tn"`),
+			[]series{
+				{c.getMetricWithFilter("mo_txn_commit_duration_seconds_bucket", `type="cn"`), "Total Commit Time"},
+				{c.getMetricWithFilter(`mo_txn_commit_duration_seconds_bucket`, `type="cn-send"`), "Send Commit Request"},
+				{c.getMetricWithFilter(`mo_txn_commit_duration_seconds_bucket`, `type="cn-resp"`), "Receive Commit Response"},
+				{c.getMetricWithFilter(`mo_txn_commit_duration_seconds_bucket`, `type="cn-wait-logtail"`), "Wait for Logtail Applied"},
+				{c.getMetricWithFilter(`mo_txn_commit_duration_seconds_bucket`, `type="tn"`), "TN Side Processing"},
 			},
-			[]string{
-				"Total Commit Time",
-				"Send Commit Request",
-				"Receive Commit Response",
-				"Wait for Logtail Applied",
-				"TN Side Processing",
-			},
-			[]float64{0.50, 0.8, 0.90, 0.99},
-			[]float32{3, 3, 3, 3},
-			axis.Unit("s"),
-			axis.Min(0))...,
+			standardPercentiles(), 3, axis.Unit("s"), axis.Min(0))...,
 	)
 }
 
 func (c *DashboardCreator) initTxnTNSideRow() dashboard.Option {
 	prepareWALHistograms := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="1-PreparingWait"`),
-			c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="2-Preparing"`),
-			c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="3-PrepareWalWait"`),
-			c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="4-PrepareWal"`),
-			c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="5-PreparedWait"`),
-			c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="6-Prepared"`),
+		[]series{
+			{c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="1-PreparingWait"`), "Preparing Wait"},
+			{c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="2-Preparing"`), "Preparing"},
+			{c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="3-PrepareWalWait"`), "Prepare WAL Wait"},
+			{c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="4-PrepareWal"`), "Prepare WAL"},
+			{c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="5-PreparedWait"`), "Prepared Wait"},
+			{c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="6-Prepared"`), "Prepared"},
 		},
-		[]string{
-			"Preparing Wait",
-			"Preparing",
-			"Prepare WAL Wait",
-			"Prepare WAL",
-			"Prepared Wait",
-			"Prepared",
-		},
-		[]float64{0.80, 0.90, 0.95, 0.99},
-		[]float32{3, 3, 3, 3},
-		axis.Unit("s"),
-		axis.Min(0))
+		[]float64{0.80, 0.90, 0.95, 0.99}, 3, axis.Unit("s"), axis.Min(0))
 
 	deduplicateHistograms := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter("mo_txn_tn_deduplicate_duration_seconds_bucket", `type="append_deduplicate"`),
-			c.getMetricWithFilter("mo_txn_tn_deduplicate_duration_seconds_bucket", `type="prePrepare_deduplicate"`),
+		[]series{
+			{c.getMetricWithFilter("mo_txn_tn_deduplicate_duration_seconds_bucket", `type="append_deduplicate"`), "Append Deduplicate"},
+			{c.getMetricWithFilter("mo_txn_tn_deduplicate_duration_seconds_bucket", `type="prePrepare_deduplicate"`), "Pre-Prepare Deduplicate"},
 		},
-		[]string{
-			"Append Deduplicate",
-			"Pre-Prepare Deduplicate",
-		},
-		[]float64{0.80, 0.90, 0.95, 0.99},
-		[]float32{3, 3, 3, 3},
-		axis.Unit("s"),
-		axis.Min(0))
+		[]float64{0.80, 0.90, 0.95, 0.99}, 3, axis.Unit("s"), axis.Min(0))
 
 	options := append([]row.Option{}, prepareWALHistograms...)
 	options = append(options, deduplicateHistograms...)
 	options = append(options,
-		c.getHistogram(
-			"LogService Append Duration",
+		c.getHistogram("LogService Append Duration",
 			c.getMetricWithFilter("mo_txn_tn_logservice_append_duration_seconds_bucket", ``),
-			[]float64{0.50, 0.90, 0.99},
-			4,
-			axis.Unit("s"),
-			axis.Min(0)),
-		c.getHistogram(
-			"Handle Commit Before Transaction Commit",
+			[]float64{0.50, 0.90, 0.99}, 4, axis.Unit("s"), axis.Min(0)),
+		c.getHistogram("Handle Commit Before Transaction Commit",
 			c.getMetricWithFilter("mo_txn_tn_side_duration_seconds_bucket", `step="before_txn_commit"`),
-			[]float64{0.50, 0.8, 0.90, 0.99},
-			4,
-			axis.Unit("s"),
-			axis.Min(0)))
+			standardPercentiles(), 4, axis.Unit("s"), axis.Min(0)))
 
 	return dashboard.Row(
 		"Transaction Processing (TN Side)",
@@ -632,64 +413,34 @@ func (c *DashboardCreator) initTxnStatementDurationRow() dashboard.Option {
 	return dashboard.Row(
 		"Statement Execution",
 		c.getMultiHistogram(
-			[]string{
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="execute"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="execute-latency"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="build-plan"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="compile"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="scan"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="external-scan"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="insert-s3"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="stats"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="resolve"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="resolve-udf"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="update-stats"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="update-info-from-zonemap"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="update-stats-info-map"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="nodes"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="compileScope"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="compileQuery"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="compilePlanScope"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildPlan"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildSelect"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildInsert"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildExplain"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildReplace"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildUpdate"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildDelete"`),
-				c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildLoad"`),
+			[]series{
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="execute"`), "Execute"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="execute-latency"`), "Execute Latency"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="build-plan"`), "Build Plan"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="compile"`), "Compile"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="scan"`), "Scan"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="external-scan"`), "External Scan"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="insert-s3"`), "Insert to S3"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="stats"`), "Statistics"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="resolve"`), "Resolve"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="resolve-udf"`), "Resolve UDF"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="update-stats"`), "Update Statistics"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="update-info-from-zonemap"`), "Update Info from Zone Map"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="update-stats-info-map"`), "Update Stats Info Map"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="nodes"`), "Nodes"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="compileScope"`), "Compile Scope"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="compileQuery"`), "Compile Query"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="compilePlanScope"`), "Compile Plan Scope"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildPlan"`), "Build Plan"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildSelect"`), "Build Select"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildInsert"`), "Build Insert"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildExplain"`), "Build Explain"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildReplace"`), "Build Replace"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildUpdate"`), "Build Update"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildDelete"`), "Build Delete"},
+				{c.getMetricWithFilter(`mo_txn_statement_duration_seconds_bucket`, `type="BuildLoad"`), "Build Load"},
 			},
-			[]string{
-				"Execute",
-				"Execute Latency",
-				"Build Plan",
-				"Compile",
-				"Scan",
-				"External Scan",
-				"Insert to S3",
-				"Statistics",
-				"Resolve",
-				"Resolve UDF",
-				"Update Statistics",
-				"Update Info from Zone Map",
-				"Update Stats Info Map",
-				"Nodes",
-				"Compile Scope",
-				"Compile Query",
-				"Compile Plan Scope",
-				"Build Plan",
-				"Build Select",
-				"Build Insert",
-				"Build Explain",
-				"Build Replace",
-				"Build Update",
-				"Build Delete",
-				"Build Load",
-			},
-			[]float64{0.50, 0.8, 0.90, 0.99},
-			[]float32{3, 3, 3, 3},
-			axis.Unit("s"),
-			axis.Min(0))...,
+			standardPercentiles(), 3, axis.Unit("s"), axis.Min(0))...,
 	)
 }
 
@@ -697,64 +448,40 @@ func (c *DashboardCreator) initTxnStatementsCountRow() dashboard.Option {
 	return dashboard.Row(
 		"Statements per Transaction",
 		c.getMultiHistogram(
-			[]string{
-				c.getMetricWithFilter(`mo_txn_life_statements_total_bucket`, ``),
-			},
-			[]string{
-				"Statements per Transaction",
-			},
-			[]float64{0.50, 0.8, 0.90, 0.99},
-			[]float32{3, 3, 3, 3})...,
+			[]series{{c.getMetricWithFilter(`mo_txn_life_statements_total_bucket`, ``), "Statements per Transaction"}},
+			standardPercentiles(),
+			3)...,
 	)
 }
 
 func (c *DashboardCreator) initTxnShowAccountsRow() dashboard.Option {
 	return dashboard.Row(
 		"Show Accounts",
-		c.getHistogram(
-			"Show Accounts Duration",
+		c.getHistogram("Show Accounts Duration",
 			c.getMetricWithFilter(`mo_txn_show_accounts_duration_seconds_bucket`, ``),
-			[]float64{0.50, 0.8, 0.90, 0.99},
-			12,
-			axis.Unit("s"),
-			axis.Min(0)),
+			standardPercentiles(), 12, axis.Unit("s"), axis.Min(0)),
 	)
 }
 
 func (c *DashboardCreator) initTxnLockDurationRow() dashboard.Option {
 	lockDurationHistograms := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter(`mo_txn_lock_duration_seconds_bucket`, `type="acquire"`),
-			c.getMetricWithFilter(`mo_txn_lock_duration_seconds_bucket`, `type="acquire-wait"`),
-			c.getMetricWithFilter(`mo_txn_unlock_duration_seconds_bucket`, `type="total"`),
-			c.getMetricWithFilter(`mo_txn_unlock_duration_seconds_bucket`, `type="btree-get-lock"`),
-			c.getMetricWithFilter(`mo_txn_unlock_duration_seconds_bucket`, `type="btree-total"`),
-			c.getMetricWithFilter(`mo_txn_unlock_duration_seconds_bucket`, `type="worker-handle"`),
+		[]series{
+			{c.getMetricWithFilter(`mo_txn_lock_duration_seconds_bucket`, `type="acquire"`), "Acquire Lock"},
+			{c.getMetricWithFilter(`mo_txn_lock_duration_seconds_bucket`, `type="acquire-wait"`), "Acquire Lock Wait"},
+			{c.getMetricWithFilter(`mo_txn_unlock_duration_seconds_bucket`, `type="total"`), "Unlock Total"},
+			{c.getMetricWithFilter(`mo_txn_unlock_duration_seconds_bucket`, `type="btree-get-lock"`), "Unlock BTree Get Lock"},
+			{c.getMetricWithFilter(`mo_txn_unlock_duration_seconds_bucket`, `type="btree-total"`), "Unlock BTree Total"},
+			{c.getMetricWithFilter(`mo_txn_unlock_duration_seconds_bucket`, `type="worker-handle"`), "Worker Handle"},
 		},
-		[]string{
-			"Acquire Lock",
-			"Acquire Lock Wait",
-			"Unlock Total",
-			"Unlock BTree Get Lock",
-			"Unlock BTree Total",
-			"Worker Handle",
-		},
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		[]float32{3, 3, 3, 3},
-		axis.Unit("s"),
-		axis.Min(0))
+		standardPercentiles(), 3, axis.Unit("s"), axis.Min(0))
 
 	lockStatsHistograms := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter(`mo_txn_lock_waiters_total_bucket`, ``),
-			c.getMetricWithFilter(`mo_txn_unlock_table_total_bucket`, ``),
+		[]series{
+			{c.getMetricWithFilter(`mo_txn_lock_waiters_total_bucket`, ``), "Number of Waiters per Lock"},
+			{c.getMetricWithFilter(`mo_txn_unlock_table_total_bucket`, ``), "Number of Tables per Unlock"},
 		},
-		[]string{
-			"Number of Waiters per Lock",
-			"Number of Tables per Unlock",
-		},
-		[]float64{0.50, 0.8, 0.90, 0.99},
-		[]float32{3, 3, 3, 3})
+		standardPercentiles(),
+		3)
 
 	options := append([]row.Option{}, lockDurationHistograms...)
 	options = append(options, lockStatsHistograms...)
@@ -769,18 +496,11 @@ func (c *DashboardCreator) initTxnMpoolRow() dashboard.Option {
 	return dashboard.Row(
 		"Memory Pool Operations",
 		c.getMultiHistogram(
-			[]string{
-				c.getMetricWithFilter(`mo_txn_mpool_duration_seconds_bucket`, `type="new"`),
-				c.getMetricWithFilter(`mo_txn_mpool_duration_seconds_bucket`, `type="delete"`),
+			[]series{
+				{c.getMetricWithFilter(`mo_txn_mpool_duration_seconds_bucket`, `type="new"`), "Allocate"},
+				{c.getMetricWithFilter(`mo_txn_mpool_duration_seconds_bucket`, `type="delete"`), "Deallocate"},
 			},
-			[]string{
-				"Allocate",
-				"Deallocate",
-			},
-			[]float64{0.50, 0.8, 0.90, 0.99},
-			[]float32{3, 3, 3, 3},
-			axis.Unit("s"),
-			axis.Min(0))...,
+			standardPercentiles(), 3, axis.Unit("s"), axis.Min(0))...,
 	)
 }
 
@@ -788,20 +508,12 @@ func (c *DashboardCreator) initTxnReaderDurationRow() dashboard.Option {
 	return dashboard.Row(
 		"Data Reader",
 		c.getMultiHistogram(
-			[]string{
-				c.getMetricWithFilter(`mo_txn_reader_duration_seconds_bucket`, `type="block-reader"`),
-				c.getMetricWithFilter(`mo_txn_reader_duration_seconds_bucket`, `type="merge-reader"`),
-				c.getMetricWithFilter(`mo_txn_reader_duration_seconds_bucket`, `type="block-merge-reader"`),
+			[]series{
+				{c.getMetricWithFilter(`mo_txn_reader_duration_seconds_bucket`, `type="block-reader"`), "Block Reader"},
+				{c.getMetricWithFilter(`mo_txn_reader_duration_seconds_bucket`, `type="merge-reader"`), "Merge Reader"},
+				{c.getMetricWithFilter(`mo_txn_reader_duration_seconds_bucket`, `type="block-merge-reader"`), "Block Merge Reader"},
 			},
-			[]string{
-				"Block Reader",
-				"Merge Reader",
-				"Block Merge Reader",
-			},
-			[]float64{0.80, 0.90, 0.95, 0.99},
-			[]float32{3, 3, 3, 3},
-			axis.Unit("s"),
-			axis.Min(0))...,
+			[]float64{0.80, 0.90, 0.95, 0.99}, 3, axis.Unit("s"), axis.Min(0))...,
 	)
 }
 
@@ -809,29 +521,19 @@ func (c *DashboardCreator) initTxnReadSizeRow() dashboard.Option {
 	return dashboard.Row(
 		"Read Size",
 		c.getMultiHistogram(
-			[]string{
-				c.getMetricWithFilter(`mo_txn_read_size_bytes_bucket`, `type="total"`),
-				c.getMetricWithFilter(`mo_txn_read_size_bytes_bucket`, `type="s3"`),
-				c.getMetricWithFilter(`mo_txn_read_size_bytes_bucket`, `type="disk"`),
+			[]series{
+				{c.getMetricWithFilter(`mo_txn_read_size_bytes_bucket`, `type="total"`), "Total Read Size"},
+				{c.getMetricWithFilter(`mo_txn_read_size_bytes_bucket`, `type="s3"`), "S3 Read Size"},
+				{c.getMetricWithFilter(`mo_txn_read_size_bytes_bucket`, `type="disk"`), "Disk Read Size"},
 			},
-			[]string{
-				"Total Read Size",
-				"S3 Read Size",
-				"Disk Read Size",
-			},
-			[]float64{0.50, 0.80, 0.90, 0.99},
-			[]float32{4, 4, 4, 4},
-			axis.Unit("decbytes"),
-			axis.Min(0))...,
+			standardPercentiles(), 4, axis.Unit("decbytes"), axis.Min(0))...,
 	)
 }
 
 func (c *DashboardCreator) initTxnExtraWorkspaceQuota() dashboard.Option {
 	return dashboard.Row(
 		"Extra Workspace Quota",
-		c.withGraph(
-			"Extra Workspace Quota",
-			12,
+		c.withGraph("Extra Workspace Quota", 12,
 			`sum(`+c.getMetricWithFilter("mo_txn_extra_workspace_quota", ``)+`)`,
 			"{{ "+c.by+" }}", axis.Unit("decbytes")),
 	)

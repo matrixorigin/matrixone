@@ -15,7 +15,6 @@
 package dashboard
 
 import (
-	"context"
 	"runtime/metrics"
 	"strings"
 
@@ -24,28 +23,15 @@ import (
 	"github.com/K-Phoen/grabana/row"
 )
 
-func (c *DashboardCreator) initRuntimeDashboard() error {
-	folder, err := c.createFolder(c.folderName)
-	if err != nil {
-		return err
+func (c *DashboardCreator) initRuntimeDashboard() (string, []dashboard.Option) {
+	return "Go Runtime Metrics", []dashboard.Option{
+		dashboard.Row("Memory", c.getRowOptions("/memory/")...),
+		dashboard.Row("GC", c.getRowOptions("/gc/")...),
+		dashboard.Row("CPU", c.getRowOptions("/cpu/")...),
+		dashboard.Row("Schedule", c.getRowOptions("/sched/")...),
+		dashboard.Row("Sync", c.getRowOptions("/sync/")...),
+		dashboard.Row("CGO", c.getRowOptions("/cgo/")...),
 	}
-
-	build, err := dashboard.New(
-		"Go Runtime Metrics",
-		c.withRowOptions(
-			dashboard.Row("Memory", c.getRowOptions("/memory/")...),
-			dashboard.Row("GC", c.getRowOptions("/gc/")...),
-			dashboard.Row("CPU", c.getRowOptions("/cpu/")...),
-			dashboard.Row("Schedule", c.getRowOptions("/sched/")...),
-			dashboard.Row("Sync", c.getRowOptions("/sync/")...),
-			dashboard.Row("CGO", c.getRowOptions("/cgo/")...),
-		)...)
-	if err != nil {
-		return err
-	}
-
-	_, err = c.cli.UpsertDashboard(context.Background(), folder, build)
-	return err
 }
 
 func (c *DashboardCreator) getRowOptions(prefixes ...string) []row.Option {

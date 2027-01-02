@@ -15,36 +15,19 @@
 package dashboard
 
 import (
-	"context"
-
 	"github.com/K-Phoen/grabana/dashboard"
 )
 
-func (c *DashboardCreator) initPipelineDashBoard() error {
-	folder, err := c.createFolder(c.folderName)
-	if err != nil {
-		return err
+func (c *DashboardCreator) initPipelineDashBoard() (string, []dashboard.Option) {
+	return "Pipeline Metrics", []dashboard.Option{
+		c.initRemoteRunPipelineCountRow(),
 	}
-
-	build, err := dashboard.New(
-		"Pipeline Metrics",
-		c.withRowOptions(
-			c.initRemoteRunPipelineCountRow(),
-		)...)
-	if err != nil {
-		return err
-	}
-
-	_, err = c.cli.UpsertDashboard(context.Background(), folder, build)
-	return err
 }
 
 func (c *DashboardCreator) initRemoteRunPipelineCountRow() dashboard.Option {
 	return dashboard.Row(
 		"remote run",
-		c.withGraph(
-			"message sender",
-			6,
+		c.withGraph("message sender", 6,
 			`sum(`+c.getMetricWithFilter("mo_pipeline_stream_connection", `type="living"`)+`)`,
 			"living message sender",
 		),

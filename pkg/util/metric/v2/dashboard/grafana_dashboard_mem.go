@@ -18,7 +18,6 @@
 package dashboard
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
@@ -34,12 +33,7 @@ import (
 //   - Off-heap memory usage: current off-heap memory consumption by component
 //
 // The dashboard is organized into rows, each containing multiple graphs for different memory metrics.
-func (c *DashboardCreator) initMemDashboard() error {
-	folder, err := c.createFolder(c.folderName)
-	if err != nil {
-		return err
-	}
-
+func (c *DashboardCreator) initMemDashboard() (string, []dashboard.Option) {
 	rows := []dashboard.Option{
 		c.initMpoolAllocatorRow(),
 		c.initMallocRow(),
@@ -47,14 +41,7 @@ func (c *DashboardCreator) initMemDashboard() error {
 	if c.by == "pod" {
 		rows = append([]dashboard.Option{c.initPodWorkingSetRow()}, rows...)
 	}
-	build, err := dashboard.New(
-		"Memory Metrics",
-		c.withRowOptions(rows...)...)
-	if err != nil {
-		return err
-	}
-	_, err = c.cli.UpsertDashboard(context.Background(), folder, build)
-	return err
+	return "Memory Metrics", rows
 }
 
 // initMpoolAllocatorRow creates a dashboard row displaying mpool (memory pool) allocator metrics.
@@ -115,31 +102,17 @@ func (c *DashboardCreator) initMpoolAllocatorRow() dashboard.Option {
 		options = append(options, c.withMultiGraph(
 			strings.ToTitle(strings.Replace(names[idx], "_", " ", 10)),
 			3, // Graph width: 3 columns out of 12
-			[]string{
-				// Metric: mo_mem_mpool_allocated_size
-				// Description: Current allocated memory size in bytes for this allocator
-				// Type: Gauge (can go up or down)
-				// Note: Only tracks off-heap allocations (offHeap=true)
-				// Usage: Monitor real-time memory consumption per allocator
-				`sum(` + c.getMetricWithFilter("mo_mem_mpool_allocated_size", fmt.Sprintf(`type="%s"`, names[idx])) + `)`,
-				// Metric: mo_mem_mpool_high_water_mark_size
-				// Description: Maximum memory size ever allocated by this allocator since startup
-				// Type: Gauge (monotonically increasing until restart)
-				// Usage: Understand peak memory requirements and plan capacity
-				`sum(` + c.getMetricWithFilter("mo_mem_mpool_high_water_mark_size", fmt.Sprintf(`type="%s_high_water_mark"`, names[idx])) + `)`,
-			},
-			[]string{
-				names[idx],
-				names[idx] + "_high_water_mark",
+			[]series{
+				{`sum(` + c.getMetricWithFilter("mo_mem_mpool_allocated_size", fmt.Sprintf(`type="%s"`, names[idx])) + `)`, names[idx]},
+				{`sum(` + c.getMetricWithFilter("mo_mem_mpool_high_water_mark_size", fmt.Sprintf(`type="%s_high_water_mark"`, names[idx])) + `)`, names[idx] + "_high_water_mark"},
 			}))
 	}
 
 	// Add cross-pool free counter graph
 	// This metric tracks memory that was allocated from one pool but freed in a different pool.
 	// High values may indicate memory management issues or cross-pool memory leaks.
-	options = append(options, c.withGraph(
-		"Cross Pool Free Counter",
-		6, // Graph width: 6 columns out of 12
+	options = append(options, c.withGraph("Cross Pool Free Counter", 6,
+		// Graph width: 6 columns out of 12
 		// Metric: mo_mem_cross_pool_free_total
 		// Description: Total count of cross-pool memory free operations
 		// Type: Counter (monotonically increasing)
@@ -157,20 +130,14 @@ func (c *DashboardCreator) initMpoolAllocatorRow() dashboard.Option {
 func (c *DashboardCreator) initPodWorkingSetRow() dashboard.Option {
 	return dashboard.Row(
 		"CN/DN Pod Resource",
-		c.withGraph(
-			"CN/DN Working Set",
-			6,
+		c.withGraph("CN/DN Working Set", 6,
 			`sum(`+c.getMetricWithFilter("container_memory_working_set_bytes", `container!="",pod=~".*(cn|dn).*"`)+`) by (`+c.by+`)`,
 			"{{ "+c.by+" }}",
-			axis.Unit("decbytes"),
-			axis.Min(0)),
-		c.withGraph(
-			"CN/DN CPU Usage",
-			6,
+			axis.Unit("decbytes"), axis.Min(0)),
+		c.withGraph("CN/DN CPU Usage", 6,
 			`sum(rate(`+c.getMetricWithFilter("container_cpu_usage_seconds_total", `container!="",pod=~".*(cn|dn).*"`)+`[$interval])) by (`+c.by+`)`,
 			"{{ "+c.by+" }}",
-			axis.Unit("cores"),
-			axis.Min(0)),
+			axis.Unit("cores"), axis.Min(0)),
 	)
 }
 
@@ -206,33 +173,11 @@ func (c *DashboardCreator) initMallocRow() dashboard.Option {
 		return c.withMultiGraph(
 			name,
 			4, // Graph width: 4 columns out of 12
-			[]string{
-				// Metric: mo_mem_malloc_counter{type="<prefix>allocate"}
-				// Description: Total bytes allocated via malloc/calloc/realloc for this component
-				// Type: Counter (monotonically increasing)
-				// Usage: Track cumulative memory allocation over time
-				`sum(` + c.getMetricWithFilter("mo_mem_malloc_counter", `type="`+prefix+`allocate"`) + `)`,
-				// Metric: mo_mem_malloc_gauge{type="<prefix>inuse"}
-				// Description: Current bytes in use (allocated but not yet freed) for this component
-				// Type: Gauge (can go up or down)
-				// Usage: Monitor real-time memory consumption
-				`sum(` + c.getMetricWithFilter("mo_mem_malloc_gauge", `type="`+prefix+`inuse"`) + `)`,
-				// Metric: mo_mem_malloc_counter{type="<prefix>allocate-objects"}
-				// Description: Total number of memory objects allocated for this component
-				// Type: Counter (monotonically increasing)
-				// Usage: Track allocation frequency and object count trends
-				`sum(` + c.getMetricWithFilter("mo_mem_malloc_counter", `type="`+prefix+`allocate-objects"`) + `)`,
-				// Metric: mo_mem_malloc_gauge{type="<prefix>inuse-objects"}
-				// Description: Current number of memory objects in use for this component
-				// Type: Gauge (can go up or down)
-				// Usage: Monitor active object count
-				`sum(` + c.getMetricWithFilter("mo_mem_malloc_gauge", `type="`+prefix+`inuse-objects"`) + `)`,
-			},
-			[]string{
-				prefix + "allocate bytes",
-				prefix + "inuse bytes",
-				prefix + "allocate objects",
-				prefix + "inuse objects",
+			[]series{
+				{`sum(` + c.getMetricWithFilter("mo_mem_malloc_counter", `type="`+prefix+`allocate"`) + `)`, prefix + "allocate bytes"},
+				{`sum(` + c.getMetricWithFilter("mo_mem_malloc_gauge", `type="`+prefix+`inuse"`) + `)`, prefix + "inuse bytes"},
+				{`sum(` + c.getMetricWithFilter("mo_mem_malloc_counter", `type="`+prefix+`allocate-objects"`) + `)`, prefix + "allocate objects"},
+				{`sum(` + c.getMetricWithFilter("mo_mem_malloc_gauge", `type="`+prefix+`inuse-objects"`) + `)`, prefix + "inuse objects"},
 			},
 		)
 	}
@@ -254,48 +199,15 @@ func (c *DashboardCreator) initMallocRow() dashboard.Option {
 		// This graph shows the absolute current off-heap memory consumption for each component
 		// and the total across all components. Off-heap memory is allocated via C malloc/calloc/realloc
 		// and is not managed by Go's garbage collector.
-		c.withMultiGraph(
-			"offheap inuse (absolute, by component)",
-			6, // Graph width: 6 columns out of 12
-			[]string{
-				// Metric: mo_mem_offheap_inuse_bytes{type="mpool"}
-				// Description: Current off-heap bytes in use by mpool component
-				// Type: Gauge
-				// Usage: Monitor mpool off-heap memory consumption
-				`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", `type="mpool"`) + `)`,
-				// Metric: mo_mem_offheap_inuse_bytes{type="memory-cache"}
-				// Description: Current off-heap bytes in use by memory-cache component
-				// Type: Gauge
-				// Usage: Monitor memory cache off-heap consumption
-				`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", `type="memory-cache"`) + `)`,
-				// Metric: mo_mem_offheap_inuse_bytes{type="io"}
-				// Description: Current off-heap bytes in use by I/O component
-				// Type: Gauge
-				// Usage: Monitor I/O operations off-heap memory usage
-				`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", `type="io"`) + `)`,
-				// Metric: mo_mem_offheap_inuse_bytes{type="session"}
-				// Description: Current off-heap bytes in use by session component
-				// Type: Gauge
-				// Usage: Monitor session-related off-heap memory consumption
-				`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", `type="session"`) + `)`,
-				// Metric: mo_mem_offheap_inuse_bytes{type="hashmap"}
-				// Description: Current off-heap bytes in use by hashmap component
-				// Type: Gauge
-				// Usage: Monitor hash map data structures off-heap memory usage
-				`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", `type="hashmap"`) + `)`,
-				// Metric: mo_mem_offheap_inuse_bytes (no type label)
-				// Description: Total current off-heap bytes in use across all components
-				// Type: Gauge
-				// Usage: Monitor total off-heap memory consumption system-wide
-				`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", ``) + `)`,
-			},
-			[]string{
-				"mpool",
-				"memory-cache",
-				"io",
-				"session",
-				"hashmap",
-				"total",
+		c.withMultiGraph("offheap inuse (absolute, by component)", 6,
+			// Graph width: 6 columns out of 12
+			[]series{
+				{`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", `type="mpool"`) + `)`, "mpool"},
+				{`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", `type="memory-cache"`) + `)`, "memory-cache"},
+				{`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", `type="io"`) + `)`, "io"},
+				{`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", `type="session"`) + `)`, "session"},
+				{`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", `type="hashmap"`) + `)`, "hashmap"},
+				{`sum(` + c.getMetricWithFilter("mo_mem_offheap_inuse_bytes", ``) + `)`, "total"},
 			}),
 	)
 }

@@ -15,6 +15,11 @@
 package dashboard
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	grabanaDashboard "github.com/K-Phoen/grabana/dashboard"
@@ -85,4 +90,56 @@ func TestProxyConnectionDashboardSupportsRollingUpgrade(t *testing.T) {
 	data, err := build.MarshalJSON()
 	require.NoError(t, err)
 	require.Contains(t, string(data), `type=~\"current|closed\"`)
+}
+
+func TestCreateDashboards(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		failPath string
+		writes   int
+	}{
+		{"success", "", 14}, {"folder unavailable", "/api/folders", 0}, {"first write failed", "/api/dashboards/db", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var folders, writes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/folders":
+					folders.Add(1)
+				case "/api/dashboards/db":
+					writes.Add(1)
+				}
+				if r.URL.Path == tt.failPath {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/folders":
+					fmt.Fprint(w, `[{"id":42,"title":"local"}]`)
+				case "/api/dashboards/db":
+					var payload struct {
+						FolderID  int `json:"folderId"`
+						Dashboard struct{ Title string }
+					}
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.FolderID != 42 || payload.Dashboard.Title == "" {
+						t.Errorf("invalid dashboard request %v: %v", payload, err)
+					}
+					fmt.Fprint(w, `{"uid":"test"}`)
+				default:
+					fmt.Fprint(w, "{}")
+				}
+			}))
+			defer server.Close()
+			c := NewLocalDashboardCreator(server.URL, "", "", "local")
+			err := c.Create()
+			if tt.failPath == "" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			require.EqualValues(t, 1, folders.Load())
+			require.EqualValues(t, tt.writes, writes.Load())
+		})
+	}
 }
