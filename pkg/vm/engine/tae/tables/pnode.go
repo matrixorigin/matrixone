@@ -19,6 +19,7 @@ import (
 	"slices"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -132,156 +133,109 @@ func (node *persistedNode) Scan(
 		ctx, readSchema, node.object.rt, id, colIdxes, location, mp, tsForAppendable,
 		!isScanNoCopy(ctx),
 	)
-	replaceCommitts := func(vecs []*vector.Vector, i int) {
-		createTS := node.object.meta.Load().GetCreatedAt()
-		length := vecs[0].Length()
-		vector.ReleaseVector(vecs[i])
-		vecs[i] = node.object.rt.VectorPool.Transient.GetVector(&objectio.TSType)
-		vector.AppendMultiFixed(vecs[i], createTS, false, length, vecs[i].MPool())
-	}
 	if err != nil {
 		return err
 	}
-	// TODO: check visibility
+	// The first block transfers ownership to the batch. Later blocks and
+	// failed reads retain ownership until all borrowed columns are consumed.
+	defer func() {
+		if vecs != nil {
+			releaseVectors(vecs)
+			deletes.Free()
+			if release != nil {
+				release()
+			}
+		}
+	}()
+
+	// Resolve missing storage columns before appending or transferring any
+	// vectors. A projection need not include rel_id or follow schema order.
+	for i, idx := range colIdxes {
+		if !vecs[i].IsConstNull() {
+			continue
+		}
+		var replacement *vector.Vector
+		switch {
+		case idx == objectio.SEQNUM_COMMITTS:
+			replacement = node.object.rt.VectorPool.Transient.GetVector(&objectio.TSType)
+			if err = vector.AppendMultiFixed(replacement, node.object.meta.Load().GetCreatedAt(), false, vecs[i].Length(), replacement.MPool()); err != nil {
+				vector.ReleaseVector(replacement)
+				return err
+			}
+		case id.TableID == pkgcatalog.MO_TABLES_ID && idx == readSchema.GetColIdx(pkgcatalog.SystemRelAttr_LogicalID):
+			relID := readSchema.GetColIdx(pkgcatalog.SystemRelAttr_ID)
+			if relID < 0 {
+				return moerr.NewInternalError(ctx, "mo_tables schema is missing rel_id")
+			}
+			if pos := slices.Index(colIdxes, relID); pos >= 0 {
+				replacement, err = vecs[pos].Dup(mp)
+				if err != nil {
+					return err
+				}
+			} else {
+				// Only old catalog blocks lacking the logical ID need this extra read.
+				// The copied column owns its storage and needs no visibility scan.
+				ids, _, _, err := LoadPersistedColumnData(ctx, readSchema, node.object.rt, id, []int{relID}, location, mp, nil, true)
+				if err != nil {
+					return err
+				}
+				replacement = ids[0]
+			}
+		default:
+			continue
+		}
+		vector.ReleaseVector(vecs[i])
+		vecs[i] = replacement
+	}
 	if *bat == nil {
 		*bat = batch.NewBatchWithDeletes(0)
 		(*bat).Deletes = deletes
 		(*bat).SetRelease(release)
-		for i, idx := range colIdxes {
-			var attr string
-			if idx == objectio.SEQNUM_COMMITTS {
-				if vecs[i].IsConstNull() {
-					replaceCommitts(vecs, i)
-				}
-				/// TODO: Read old version of nonappendable block?
-			} else if idx != objectio.SEQNUM_ABORT {
-				attr = readSchema.ColDefs[idx].Name
-			}
-
-			// RelLogicalID COMPAT
-			if attr == pkgcatalog.SystemRelAttr_LogicalID && vecs[i].IsConstNull() {
-				// rel_id precedes it in the schema and in colIdxes
-				relID := slices.Index(colIdxes, readSchema.GetColIdx(pkgcatalog.SystemRelAttr_ID))
-				dup, err := (*bat).Vecs[relID].Dup(mp)
-				if err != nil {
-					// vecs[:i] are in *bat, which the caller closes.
-					for _, v := range vecs[i:] {
-						vector.ReleaseVector(v)
-					}
-					return err
-				}
-				vector.ReleaseVector(vecs[i])
-				vecs[i] = dup
-			}
-			(*bat).AddVector(vecs[i])
+		for _, v := range vecs {
+			(*bat).AddVector(v)
 		}
-	} else {
-		len := (*bat).Length()
-		if !deletes.IsEmpty() {
-			// Reserve every row the merge can set, so the Adds below cannot
-			// fail. Nothing loaded is in the batch yet: on failure close it.
-			need := len + int(deletes.Len())
-			if (*bat).Deletes == nil {
-				(*bat).Deletes, err = nulls.NewWithSize(need, mp)
-			} else {
-				err = (*bat).Deletes.GetBitmap().TryExpandWithSize(need)
+		deletes = nil
+		release = nil
+		vecs = nil
+		return nil
+	}
+
+	dst := *bat
+	offset := dst.Length()
+	if !deletes.IsEmpty() {
+		need := offset + int(deletes.Len())
+		if dst.Deletes == nil {
+			dst.Deletes, err = nulls.NewWithSize(need, mp)
+		} else {
+			err = dst.Deletes.GetBitmap().TryExpandWithSize(need)
+		}
+		if err != nil {
+			return err
+		}
+		deletes.Foreach(func(i uint64) bool {
+			dst.Deletes.Add(i + uint64(offset))
+			return true
+		})
+	}
+	for i, src := range vecs {
+		// A missing column can be constant NULL and borrowed columns are read-only.
+		// Materialize that prefix once before extending the destination.
+		if prev := dst.Vecs[i]; prev.IsConst() || prev.IsReadOnly() {
+			flat := vector.NewVec(*prev.GetType(), mp)
+			if err = flat.UnionBatch(prev, 0, prev.Length(), nil, mp); err != nil {
+				flat.Free(mp)
+				return err
 			}
-			if err != nil {
-				deletes.Free()
-				for _, v := range vecs {
-					vector.ReleaseVector(v)
-				}
-				if release != nil {
-					release()
-				}
+			vector.ReleaseVector(prev)
+			dst.Vecs[i] = flat
+		}
+		if src.Length() > 0 {
+			if err = dst.Vecs[i].UnionBatch(src, 0, src.Length(), nil, dst.Vecs[i].MPool()); err != nil {
 				return err
 			}
 		}
-		deletes.Foreach(func(i uint64) bool {
-			(*bat).Deletes.Add(i + uint64(len))
-			return true
-		})
-		// The rows are merged into the batch's own bitmap.
-		deletes.Free()
-
-		// RelLogicalID COMPAT
-		var tidvec *vector.Vector
-		for i, idx := range colIdxes {
-			var attr string
-			if idx == objectio.SEQNUM_COMMITTS {
-				if vecs[i].IsConstNull() {
-					replaceCommitts(vecs, i)
-				}
-			} else if idx != objectio.SEQNUM_ABORT {
-				attr = readSchema.ColDefs[idx].Name
-			}
-			// RelLogicalID COMPAT
-			if attr == pkgcatalog.SystemRelAttr_LogicalID && vecs[i].IsConstNull() {
-				vector.ReleaseVector(vecs[i])
-				vecs[i] = tidvec
-			}
-
-			// System table COMPAT: columns added in newer versions produce
-			// const null vectors when reading old data blocks. The batch
-			// vector from the first block may be const; convert it to a
-			// regular vector so Extend (which panics on const dest) works.
-			if destVec := (*bat).Vecs[i]; destVec.IsConst() {
-				constInner := destVec
-				length := constInner.Length()
-				newInner := vector.NewVec(*constInner.GetType(), mp)
-				if err = newInner.UnionBatch(constInner, 0, length, nil, mp); err != nil {
-					newInner.Free(mp)
-					// Close is idempotent, so closing every input vector
-					// (tidvec included) is safe whatever was closed already.
-					for _, v := range vecs {
-						vector.ReleaseVector(v)
-					}
-					if tidvec != nil {
-						vector.ReleaseVector(tidvec)
-					}
-					if release != nil {
-						release()
-					}
-					return
-				}
-				vector.ReleaseVector(destVec)
-				(*bat).Vecs[i] = newInner
-			}
-			if destVec := (*bat).Vecs[i]; vecs[i].Length() > 0 {
-				if err = destVec.UnionBatch(vecs[i], 0, vecs[i].Length(), nil, destVec.MPool()); err != nil {
-					// Same cleanup as above: release every input vector.
-					for _, v := range vecs {
-						vector.ReleaseVector(v)
-					}
-					if tidvec != nil {
-						vector.ReleaseVector(tidvec)
-					}
-					if release != nil {
-						release()
-					}
-					return
-				}
-			}
-
-			// RelLogicalID COMPAT
-			if attr == pkgcatalog.SystemRelAttr_ID {
-				tidvec = vecs[i]
-				continue
-			}
-			vector.ReleaseVector(vecs[i])
-		}
-		// RelLogicalID COMPAT
-		if tidvec != nil {
-			vector.ReleaseVector(tidvec)
-		}
-		// In zero-copy mode (needCopy=false), release frees the IOVector backing.
-		// Data has been Extend()ed (copied) into the existing batch, so the
-		// IOVector is no longer needed.  In copy mode release is nil.
-		if release != nil {
-			release()
-		}
 	}
-	return
+	return nil
 }
 
 func (node *persistedNode) CollectObjectTombstoneInRange(
