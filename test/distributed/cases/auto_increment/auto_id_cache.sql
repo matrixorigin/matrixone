@@ -29,6 +29,9 @@ insert into ai_one(v) values(50);
 select id from ai_one where v=50;
 alter table ai_one add column extra int, algorithm=copy;
 show create table ai_one;
+-- COPY ALTER must keep the next generated key under CACHE=1.
+insert into ai_one(v) values(51);
+select id,v,extra from ai_one where v=51;
 create table ai_like like ai_one;
 show create table ai_like;
 insert into ai_like(v) values(1);
@@ -41,6 +44,9 @@ truncate table ai_one;
 show create table ai_one;
 insert into ai_one(v) values(1);
 select id,v from ai_one;
+-- Verify generated-key uniqueness and nullable payload without assuming no gaps.
+insert into ai_one(v) values(2);
+select count(*), count(distinct id), count(extra) from ai_one where v in (1,2);
 
 -- 表级策略不是会话步长；两种参数分别作用于保留和区间内选值。
 set auto_increment_increment=3;
