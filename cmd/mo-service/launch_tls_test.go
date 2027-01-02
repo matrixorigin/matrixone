@@ -97,11 +97,78 @@ func TestLaunchTLSCertificates(t *testing.T) {
 	require.NoError(t, err, out)
 	require.NotEqual(t, ca, read("ca.crt"))
 	read("tn.crt")
+}
 
-	// A directory with other files is never deleted.
-	require.NoError(t, os.Remove(filepath.Join(dir, "tn.crt")))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "notes"), nil, 0600))
-	out, err = generate()
-	require.Error(t, err, out)
-	read("notes")
+// TestLaunchTLSCertificatesKeepOtherData checks that gen-certs.sh fails and changes
+// nothing if the target is not a directory with only its own files.
+func TestLaunchTLSCertificatesKeepOtherData(t *testing.T) {
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Skip("openssl is not installed")
+	}
+	script := filepath.Join("..", "..", "etc", "launch-tls", "gen-certs.sh")
+	write := func(t *testing.T, elem ...string) {
+		file := filepath.Join(elem...)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0700))
+		require.NoError(t, os.WriteFile(file, []byte("keep"), 0600))
+	}
+	for _, c := range []struct {
+		name string
+		// setup creates the target and returns the file that must stay.
+		setup  func(t *testing.T, target string) string
+		suffix string
+		reason string
+	}{
+		{"file", func(t *testing.T, target string) string {
+			write(t, target)
+			return target
+		}, "", "it is not a directory"},
+		{"link to a directory", func(t *testing.T, target string) string {
+			write(t, target+"-real", "ca.crt")
+			require.NoError(t, os.Symlink(target+"-real", target))
+			return filepath.Join(target, "ca.crt")
+		}, "", "it is not a directory"},
+		{"link with a slash", func(t *testing.T, target string) string {
+			write(t, target+"-real", "ca.crt")
+			require.NoError(t, os.Symlink(target+"-real", target))
+			return filepath.Join(target, "ca.crt")
+		}, "/", "it is not a directory"},
+		{"other file", func(t *testing.T, target string) string {
+			write(t, target, "ca.crt")
+			write(t, target, "my notes")
+			return filepath.Join(target, "my notes")
+		}, "", "it has another file, my notes"},
+		{"hidden file", func(t *testing.T, target string) string {
+			write(t, target, ".notes")
+			return filepath.Join(target, ".notes")
+		}, "", "it has another file, .notes"},
+		{"directory with the name of a certificate", func(t *testing.T, target string) string {
+			write(t, target, "ca.crt", "notes")
+			return filepath.Join(target, "ca.crt", "notes")
+		}, "", "ca.crt is not a regular file"},
+		{"unreadable directory", func(t *testing.T, target string) string {
+			if os.Geteuid() == 0 {
+				t.Skip("root can read every directory")
+			}
+			write(t, target, "notes")
+			require.NoError(t, os.Chmod(target, 0300))
+			t.Cleanup(func() { require.NoError(t, os.Chmod(target, 0700)) })
+			return filepath.Join(target, "notes")
+		}, "", "it cannot be read"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			parent := t.TempDir()
+			target := filepath.Join(parent, "certs")
+			kept := c.setup(t, target)
+			out, err := exec.CommandContext(t.Context(), "bash", script, target+c.suffix).CombinedOutput()
+			require.Error(t, err)
+			require.Contains(t, string(out), c.reason)
+			data, err := os.ReadFile(kept)
+			require.NoError(t, err)
+			require.Equal(t, "keep", string(data))
+			// No temporary directory with keys stays behind.
+			left, err := filepath.Glob(filepath.Join(parent, "certs.*"))
+			require.NoError(t, err)
+			require.Empty(t, left)
+		})
+	}
 }

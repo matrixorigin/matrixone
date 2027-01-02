@@ -10,6 +10,7 @@
 set -euo pipefail
 
 dir="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/certs}"
+dir="${dir%/}" # with a slash at the end, a link looks like its target
 roles="log tn cn"
 days=365
 min_seconds=$((30 * 24 * 3600))
@@ -28,14 +29,25 @@ if good >/dev/null 2>&1; then
   exit 0
 fi
 
-# Never delete a directory that has something else in it.
-if [ -d "$dir" ]; then
-  for file in $(ls -A "$dir"); do
-    case "$file" in
-      ca.crt | log.crt | log.key | tn.crt | tn.key | cn.crt | cn.key) ;;
-      *) echo "$dir has other files, such as $file: not replaced" >&2; exit 1 ;;
+refuse() {
+  echo "$dir is not replaced: $1" >&2
+  exit 1
+}
+
+# Replace only a real directory that has nothing but the files of this script.
+files="ca.crt"
+for role in $roles; do files="$files $role.crt $role.key"; done
+if [ -e "$dir" ] || [ -L "$dir" ]; then
+  [ -d "$dir" ] && [ ! -L "$dir" ] || refuse "it is not a directory"
+  entries="$(ls -A "$dir")" || refuse "it cannot be read"
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case " $files " in
+      *" $entry "*) ;;
+      *) refuse "it has another file, $entry" ;;
     esac
-  done
+    [ -f "$dir/$entry" ] && [ ! -L "$dir/$entry" ] || refuse "$entry is not a regular file"
+  done <<<"$entries"
 fi
 
 umask 077
@@ -69,6 +81,10 @@ EOF
 done
 
 rm -f "$work"/ca.key "$work"/*.csr "$work"/*.ext "$work"/*.srl
-rm -rf "$dir"
+if [ -d "$dir" ]; then
+  # Not rm -r: rmdir fails if something else is in the directory by now.
+  for file in $files; do rm -f "$dir/$file"; done
+  rmdir "$dir"
+fi
 mv "$work" "$dir"
 echo "created certificates in $dir"
