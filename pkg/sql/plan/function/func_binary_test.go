@@ -860,6 +860,7 @@ func TestDateSub(t *testing.T) {
 
 func TestTemporalArithmeticBounds(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	lo := types.DatetimeEpoch
@@ -897,8 +898,28 @@ func TestTemporalArithmeticBounds(t *testing.T) {
 	}
 }
 
+func TestTimeIntervalCombinedBounds(t *testing.T) {
+	const hour = types.SecsPerHour * types.MicroSecsPerSec
+	const limit = (types.MaxHourInTime + 1) * hour
+	for _, sign := range []int64{1, -1} {
+		// The scaled interval alone exceeds int64, but the start can offset it.
+		delta := sign * (types.MaxHourInTime + 2)
+		got, err := timeInterval(types.Time(-2*sign*hour), delta, types.Hour)
+		require.NoError(t, err)
+		require.Equal(t, types.Time(sign*types.MaxHourInTime*hour), got)
+
+		got, err = timeInterval(types.Time(-sign*(hour+1)), delta, types.Hour)
+		require.NoError(t, err)
+		require.Equal(t, types.Time(sign*(limit-1)), got)
+
+		_, err = timeInterval(types.Time(-sign*hour), delta, types.Hour)
+		require.ErrorIs(t, err, errTemporalRange)
+	}
+}
+
 func TestIntervalOverflowBeforeNarrowing(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	leap := mustDate(t, "2024-02-29")
@@ -934,6 +955,14 @@ func TestIntervalOverflowBeforeNarrowing(t *testing.T) {
 				constValue(types.T_time, types.Time(100)), int64Col(c.delta, 0), constValue(types.T_int64, int64(c.unit)))
 		}
 	}
+	const hour = types.SecsPerHour * types.MicroSecsPerSec
+	const minutes = (types.MaxHourInTime + 2) * types.SecsPerHour / types.SecsPerMinute
+	start := inputColumn(types.T_time, []types.Time{-2 * hour, -hour, 2 * hour, hour})
+	want := wantColumn(types.T_time, []types.Time{types.MaxHourInTime * hour, 0, -types.MaxHourInTime * hour, 0}, 1, 3)
+	unit := constValue(types.T_int64, int64(types.Minute))
+	requireFunction(t, proc, TimeAdd, want, start, int64Col(minutes, minutes, -minutes, -minutes), unit)
+	requireFunction(t, proc, TimeSub, want, start, int64Col(-minutes, -minutes, minutes, minutes), unit)
+
 	for _, delta := range []int64{math.MaxInt64, types.IntervalNumMAX + 1, -1, math.MinInt64} {
 		year := constValue(types.T_int64, int64(types.Year))
 		requireFunction(t, proc, DatetimeSub, wantColumn(types.T_datetime, []types.Datetime{0}, 0),
@@ -949,6 +978,7 @@ func TestIntervalOverflowBeforeNarrowing(t *testing.T) {
 
 func TestIntervalSelectionAndReuse(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	day := int64Col(int64(types.Day))
@@ -5705,6 +5735,7 @@ func TestTimestampDiffDateTimestamp(t *testing.T) {
 
 func TestDateStringIntervalFormat(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	for _, oid := range []types.T{types.T_varchar, types.T_char, types.T_text} {
 		t.Run(oid.String(), func(t *testing.T) {

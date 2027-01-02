@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -544,6 +545,7 @@ func TestUnixTimestampNoArgReturnsStatementSecond(t *testing.T) {
 
 func TestZeroTemporalIntervalOperatorsReturnNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	for _, tc := range []struct {

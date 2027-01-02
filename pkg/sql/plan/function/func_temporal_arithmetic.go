@@ -543,8 +543,17 @@ func timeInterval(v types.Time, delta int64, unit types.IntervalType) (types.Tim
 		return 0, err
 	}
 	factor := clockMicros(unit)
-	if delta > math.MaxInt64/factor || delta < math.MinInt64/factor {
-		return 0, errTemporalRange
+	// Hours have the largest scale. Smaller deltas always fit before addition.
+	if factor != 1 && (delta < -types.MaxHourInTime || delta > types.MaxHourInTime) {
+		// Combine whole units before scaling. Keep the signed remainder:
+		// even one microsecond can bring a boundary result back into range.
+		whole := int64(v) / factor
+		maxWhole := math.MaxInt64 / factor
+		if delta < -maxWhole-whole || delta > maxWhole-whole {
+			return 0, errTemporalRange
+		}
+		delta += whole
+		v %= types.Time(factor)
 	}
 	return shiftTime(v, delta*factor)
 }
