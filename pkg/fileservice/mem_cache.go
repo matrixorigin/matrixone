@@ -364,12 +364,8 @@ func (m *MemCache) BackingSize(size int) int {
 }
 
 func (m *MemCache) allocateCacheData(ctx context.Context, size int, hints malloc.Hints) fscache.Data {
-	backingSize := m.allocator.BackingSize(size)
-	if data := m.reuseReservedCacheData(size, backingSize, hints); data != nil {
+	if data := m.tryAllocateCacheData(ctx, size, hints); data != nil {
 		return data
-	}
-	if reservation := m.reserveCacheData(ctx, backingSize); reservation != nil {
-		return reservation.allocate(size, hints)
 	}
 
 	// A cache cannot wait for capacity here: a read may need this data to
@@ -379,6 +375,18 @@ func (m *MemCache) allocateCacheData(ctx context.Context, size int, hints malloc
 	ret := m.uncachedAllocator.allocateCacheBytes(size, hints)
 	ret.cacheAdmissionOwner = m.allocator.owner
 	return ret
+}
+
+// tryAllocateCacheData returns only buffers backed by a cache reservation.
+func (m *MemCache) tryAllocateCacheData(ctx context.Context, size int, hints malloc.Hints) *Bytes {
+	backingSize := m.allocator.BackingSize(size)
+	if data := m.reuseReservedCacheData(size, backingSize, hints); data != nil {
+		return data
+	}
+	if reservation := m.reserveCacheData(ctx, backingSize); reservation != nil {
+		return reservation.allocate(size, hints)
+	}
+	return nil
 }
 
 func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCacheReservation {
@@ -650,8 +658,8 @@ func (m *MemCache) update(ctx context.Context, vector *IOVector, source *cacheRe
 		}
 
 		data := m.admitCacheData(ctx, entry.CachedData)
-		if !m.cacheAdmissionAllowed(data) {
-			if data != entry.CachedData {
+		if data == nil || !m.cacheAdmissionAllowed(data) {
+			if data != nil && data != entry.CachedData {
 				data.Release()
 			}
 			metric.FSCachePressureMemorySkipCounter.Inc()
@@ -687,8 +695,6 @@ func (m *MemCache) cacheAdmissionAllowed(data fscache.Data) bool {
 // path. Data from a vector cache, disk cache, or a legacy caller can originate
 // elsewhere; it is copied once here before MemCache retains it.
 func (m *MemCache) admitCacheData(ctx context.Context, data fscache.Data) fscache.Data {
-	// CopyToCacheData reserves capacity before allocation. The reservation remains
-	// attached until postSet transfers it to FIFO accounting or the data releases.
 	if owned, ok := data.(fscache.DataOwnership); ok {
 		if owned.CacheDataOwner() == m.allocator.owner {
 			return data
@@ -701,7 +707,15 @@ func (m *MemCache) admitCacheData(ctx context.Context, data fscache.Data) fscach
 			})
 		}
 	}
-	return m.CopyToCacheData(ctx, data.Bytes())
+	// The caller already has the data. Unlike a read, a rejected fill has
+	// no use for a transient copy.
+	src := data.Bytes()
+	dst := m.tryAllocateCacheData(ctx, len(src), malloc.NoClear)
+	if dst == nil {
+		return nil
+	}
+	copy(dst.bytes, src)
+	return dst
 }
 
 func (m *MemCache) Flush(ctx context.Context) {

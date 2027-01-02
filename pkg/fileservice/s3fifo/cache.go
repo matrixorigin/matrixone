@@ -447,7 +447,8 @@ func (c *Cache[K, V]) Reserve(n, limit int64) bool {
 		if n > limit-used {
 			return false
 		}
-		if c.used.CompareAndSwap(used, used+n) {
+		// A fully reserved value only needs the limit check above.
+		if n == 0 || c.used.CompareAndSwap(used, used+n) {
 			return true
 		}
 	}
@@ -734,20 +735,19 @@ func (c *Cache[K, V]) evictOne(capacity, target int64) (removal[K, V], bool) {
 	smallLimit := max(capacity/10-max(capacity-target, 0), 0)
 	for {
 		small := c.smallBytes.Load() > smallLimit || c.mainBytes.Load() == 0
-		if ps, _ := c.oldest(small); ps == nil {
+		ps, head := c.oldest(small)
+		if ps == nil {
 			small = !small
+			ps, head = c.oldest(small)
 		}
-		for {
-			ps, head := c.oldest(small)
-			if ps == nil {
-				if c.smallBytes.Load() == 0 && c.mainBytes.Load() == 0 {
-					return removal[K, V]{}, false
-				}
-				break
-			}
+		for ps != nil {
 			if r, evicted := c.step(ps, small, head); evicted {
 				return r, true
 			}
+			ps, head = c.oldest(small)
+		}
+		if c.smallBytes.Load() == 0 && c.mainBytes.Load() == 0 {
+			return removal[K, V]{}, false
 		}
 	}
 }

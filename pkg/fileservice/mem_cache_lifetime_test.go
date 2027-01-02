@@ -148,6 +148,29 @@ func TestMemCacheReservationAccountsInUsedAndClaimsOnSet(t *testing.T) {
 	require.Zero(t, cache.reservedBytes.Load())
 }
 
+func TestMemCacheUpdateRejectedForeignBytes(t *testing.T) {
+	ctx := t.Context()
+	c := NewMemCache(fscache.ConstCapacity(1), nil, nil, "")
+	defer c.Close(ctx)
+	transient := &limitedReadAllocator{successes: 1}
+	c.uncachedAllocator.allocator = transient
+
+	source := NewBytes([]byte("oversized"))
+	defer source.Release()
+	v := &IOVector{FilePath: "foreign", Entries: []IOEntry{{Size: source.Size(), CachedData: source}}}
+	require.NoError(t, c.Update(ctx, v, false))
+	require.Zero(t, transient.calls)
+	require.Zero(t, c.cache.Used())
+	require.Equal(t, "oversized", string(source.Bytes()))
+
+	// Reads still need a buffer even when the cache cannot admit it.
+	data := c.CopyToCacheData(ctx, source.Bytes())
+	require.Equal(t, source.Bytes(), data.Bytes())
+	require.False(t, c.cacheAdmissionAllowed(data))
+	data.Release()
+	require.Equal(t, 1, transient.releases)
+}
+
 // The caller retains its own mutable buffer. Only the cache-owned copy is
 // charged to this cache, including while a reader pins it after deletion.
 func TestMemCacheUpdateForeignBytesLifetime(t *testing.T) {
