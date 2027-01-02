@@ -16,38 +16,27 @@ package v2
 
 import "github.com/prometheus/client_golang/prometheus"
 
+const lockserviceMetrics subsystem = "lockservice"
+
 var (
-	lockServiceStaleBindPurgedCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "stale_bind_purged_total",
-			Help:      "Total number of stale lock table binds purged by lockservice allocator epoch fencing.",
-		}, []string{"source"})
+	lockServiceStaleBindPurgedCounter = lockserviceMetrics.counterVec(
+		"stale_bind_purged_total", "Total number of stale lock table binds purged by lockservice allocator epoch fencing.",
+		"source",
+	)
 
-	lockServiceAllocatorEpochChangedCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "allocator_epoch_changed_total",
-			Help:      "Total number of allocator epoch changes observed by lockservice.",
-		}, []string{"source"})
+	lockServiceAllocatorEpochChangedCounter = lockserviceMetrics.counterVec(
+		"allocator_epoch_changed_total", "Total number of allocator epoch changes observed by lockservice.",
+		"source",
+	)
 
-	lockServiceAllocatorEpochRegressionCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "allocator_epoch_regression_total",
-			Help:      "Total number of allocator epoch regressions observed by lockservice.",
-		}, []string{"source"})
+	lockServiceAllocatorEpochRegressionCounter = lockserviceMetrics.counterVec(
+		"allocator_epoch_regression_total", "Total number of allocator epoch regressions observed by lockservice.",
+		"source",
+	)
 
-	LockServiceAllocatorEpochObservedGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "allocator_epoch_observed",
-			Help:      "Latest allocator epoch observed by lockservice.",
-		})
+	LockServiceAllocatorEpochObservedGauge = lockserviceMetrics.gauge(
+		"allocator_epoch_observed", "Latest allocator epoch observed by lockservice.",
+	)
 )
 
 func GetLockServiceStaleBindPurgedCounter(source string) prometheus.Counter {

@@ -18,270 +18,125 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+const rpcMetrics subsystem = "rpc"
+
 var (
-	RPCClientCreateCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "client_create_total",
-			Help:      "Total number of morpc client created.",
-		}, []string{"name"})
+	RPCClientCreateCounter = rpcMetrics.counterVec("client_create_total", "Total number of morpc client created.", "name")
 
-	rpcMessageCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "message_total",
-			Help:      "Total number of morpc message transfer.",
-		}, []string{"name", "type"})
+	rpcMessageCounter = rpcMetrics.counterVec("message_total", "Total number of morpc message transfer.", "name", "type")
 
-	rpcBackendCreateCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_create_total",
-			Help:      "Total number of morpc backend created.",
-		}, []string{"name"})
+	rpcBackendCreateCounter = rpcMetrics.counterVec("backend_create_total", "Total number of morpc backend created.", "name")
 
-	rpcBackendClosedCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_close_total",
-			Help:      "Total number of morpc backend created.",
-		}, []string{"name"})
+	rpcBackendClosedCounter = rpcMetrics.counterVec("backend_close_total", "Total number of morpc backend created.", "name")
 
-	rpcBackendConnectCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_connect_total",
-			Help:      "Total number of morpc backend connect.",
-		}, []string{"name", "type"})
+	rpcBackendConnectCounter = rpcMetrics.counterVec("backend_connect_total", "Total number of morpc backend connect.", "name", "type")
 
-	rpcNetworkBytesCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "network_bytes_total",
-			Help:      "Total bytes of rpc network transfer.",
-		}, []string{"type"})
+	rpcNetworkBytesCounter = rpcMetrics.counterVec("network_bytes_total", "Total bytes of rpc network transfer.", "type")
 
-	rpcGCChannelDropCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "gc_channel_drop_total",
-			Help:      "Total number of GC task requests dropped due to channel full.",
-		}, []string{"type"})
+	rpcGCChannelDropCounter = rpcMetrics.counterVec(
+		"gc_channel_drop_total", "Total number of GC task requests dropped due to channel full.",
+		"type",
+	)
 
-	rpcGCIdleBackendsCleanedCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "gc_idle_backends_cleaned_total",
-			Help:      "Total number of idle backends cleaned by GC idle loop.",
-		})
+	rpcGCIdleBackendsCleanedCounter = rpcMetrics.counter(
+		"gc_idle_backends_cleaned_total", "Total number of idle backends cleaned by GC idle loop.",
+	)
 
-	rpcGCInactiveProcessedCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "gc_inactive_processed_total",
-			Help:      "Total number of inactive backend cleanup requests processed.",
-		})
+	rpcGCInactiveProcessedCounter = rpcMetrics.counter(
+		"gc_inactive_processed_total", "Total number of inactive backend cleanup requests processed.",
+	)
 
-	rpcGCCreateProcessedCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "gc_create_processed_total",
-			Help:      "Total number of backend creation requests processed.",
-		})
+	rpcGCCreateProcessedCounter = rpcMetrics.counter("gc_create_processed_total", "Total number of backend creation requests processed.")
 
-	rpcBackendAutoCreateTimeoutCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_auto_create_timeout_total",
-			Help:      "Total number of auto-create backend wait timeouts.",
-		}, []string{"name"})
+	rpcBackendAutoCreateTimeoutCounter = rpcMetrics.counterVec(
+		"backend_auto_create_timeout_total", "Total number of auto-create backend wait timeouts.",
+		"name",
+	)
 
-	rpcBackendAutoCreateTimeoutEventCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_auto_create_timeout_event_total",
-			Help:      "Total number of distinct backend-create states that caused one or more auto-create wait timeouts.",
-		}, []string{"name"})
+	rpcBackendAutoCreateTimeoutEventCounter = rpcMetrics.counterVec(
+		"backend_auto_create_timeout_event_total", "Total number of distinct backend-create states that caused one or more auto-create wait timeouts.",
+		"name",
+	)
 
-	rpcBackendUnavailableCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_unavailable_total",
-			Help:      "Total number of backend unavailable errors (pool has backends but all down).",
-		}, []string{"name"})
+	rpcBackendUnavailableCounter = rpcMetrics.counterVec(
+		"backend_unavailable_total", "Total number of backend unavailable errors (pool has backends but all down).",
+		"name",
+	)
 
-	rpcCircuitBreakerStateGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "circuit_breaker_state",
-			Help:      "Circuit breaker state (0=closed, 1=half-open, 2=open).",
-		}, []string{"name", "backend"})
+	rpcCircuitBreakerStateGauge = rpcMetrics.gaugeVec(
+		"circuit_breaker_state", "Circuit breaker state (0=closed, 1=half-open, 2=open).",
+		"name", "backend",
+	)
 
-	rpcCircuitBreakerTripsCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "circuit_breaker_trips_total",
-			Help:      "Total number of circuit breaker trips (closed -> open).",
-		}, []string{"name", "backend"})
+	rpcCircuitBreakerTripsCounter = rpcMetrics.counterVec(
+		"circuit_breaker_trips_total", "Total number of circuit breaker trips (closed -> open).",
+		"name", "backend",
+	)
 
-	rpcBackendErrorCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_error_total",
-			Help:      "Total number of classified morpc backend errors.",
-		}, []string{"name", "backend", "phase", "error_type"})
+	rpcBackendErrorCounter = rpcMetrics.counterVec(
+		"backend_error_total", "Total number of classified morpc backend errors.",
+		"name", "backend", "phase", "error_type",
+	)
 
-	lockserviceRemoteRPCErrorCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "lockservice",
-			Name:      "remote_rpc_error_total",
-			Help:      "Total number of classified lockservice remote RPC errors.",
-		}, []string{"method", "error_type"})
+	lockserviceRemoteRPCErrorCounter = lockserviceMetrics.counterVec(
+		"remote_rpc_error_total", "Total number of classified lockservice remote RPC errors.",
+		"method", "error_type",
+	)
 )
 
 var (
-	rpcBackendPoolSizeGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_pool_size",
-			Help:      "Size of backend connection pool size.",
-		}, []string{"name"})
+	rpcBackendPoolSizeGauge = rpcMetrics.gaugeVec("backend_pool_size", "Size of backend connection pool size.", "name")
 
-	rpcSendingQueueSizeGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "sending_queue_size",
-			Help:      "Size of sending queue size.",
-		}, []string{"name", "side"})
+	rpcSendingQueueSizeGauge = rpcMetrics.gaugeVec("sending_queue_size", "Size of sending queue size.", "name", "side")
 
-	rpcSendingBatchSizeGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "sending_batch_size",
-			Help:      "Size of sending batch size.",
-		}, []string{"name", "side"})
+	rpcSendingBatchSizeGauge = rpcMetrics.gaugeVec("sending_batch_size", "Size of sending batch size.", "name", "side")
 
-	rpcServerSessionSizeGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "server_session_size",
-			Help:      "Size of server sessions size.",
-		}, []string{"name"})
+	rpcServerSessionSizeGauge = rpcMetrics.gaugeVec("server_session_size", "Size of server sessions size.", "name")
 
-	rpcServerStreamStateGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "server_stream_state_size",
-			Help:      "Current server-side stream sequence and fragment-cache entries.",
-		}, []string{"name", "type"})
+	rpcServerStreamStateGauge = rpcMetrics.gaugeVec(
+		"server_stream_state_size", "Current server-side stream sequence and fragment-cache entries.",
+		"name", "type",
+	)
 
-	rpcGCRegisteredClientsGauge = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "gc_registered_clients_total",
-			Help:      "Number of clients registered with the global GC manager.",
-		})
+	rpcGCRegisteredClientsGauge = rpcMetrics.gauge("gc_registered_clients_total", "Number of clients registered with the global GC manager.")
 
-	rpcGCChannelQueueLengthGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "gc_channel_queue_length",
-			Help:      "Current queue length of GC task channels.",
-		}, []string{"type"})
+	rpcGCChannelQueueLengthGauge = rpcMetrics.gaugeVec("gc_channel_queue_length", "Current queue length of GC task channels.", "type")
 
-	rpcBackendActiveRequestsGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_active_requests",
-			Help:      "Current number of active requests (futures) per backend.",
-		}, []string{"name"})
+	rpcBackendActiveRequestsGauge = rpcMetrics.gaugeVec(
+		"backend_active_requests", "Current number of active requests (futures) per backend.",
+		"name",
+	)
 
-	rpcBackendWriteQueueLengthGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_write_queue_length",
-			Help:      "Current length of write queue (writeC channel) per backend.",
-		}, []string{"name"})
+	rpcBackendWriteQueueLengthGauge = rpcMetrics.gaugeVec(
+		"backend_write_queue_length", "Current length of write queue (writeC channel) per backend.",
+		"name",
+	)
 
-	rpcBackendBusyGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_busy",
-			Help:      "Whether backend is busy (1) or not (0).",
-		}, []string{"name"})
+	rpcBackendBusyGauge = rpcMetrics.gaugeVec("backend_busy", "Whether backend is busy (1) or not (0).", "name")
 
-	rpcClientActiveGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "client_active",
-			Help:      "Current number of active RPC clients.",
-		}, []string{"name"})
+	rpcClientActiveGauge = rpcMetrics.gaugeVec("client_active", "Current number of active RPC clients.", "name")
 )
 
 var (
-	rpcBackendConnectDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_connect_duration_seconds",
-			Help:      "Bucketed histogram of write data into socket duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"name"})
+	rpcBackendConnectDurationHistogram = rpcMetrics.histogramVec(
+		"backend_connect_duration_seconds", "Bucketed histogram of write data into socket duration.",
+		getDurationBuckets(), "name",
+	)
 
-	rpcWriteDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "write_duration_seconds",
-			Help:      "Bucketed histogram of write data into socket duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"name", "side"})
+	rpcWriteDurationHistogram = rpcMetrics.histogramVec(
+		"write_duration_seconds", "Bucketed histogram of write data into socket duration.",
+		getDurationBuckets(), "name", "side",
+	)
 
-	rpcWriteLatencyDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "write_latency_duration_seconds",
-			Help:      "Bucketed histogram of write latency duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"name", "side"})
+	rpcWriteLatencyDurationHistogram = rpcMetrics.histogramVec(
+		"write_latency_duration_seconds", "Bucketed histogram of write latency duration.",
+		getDurationBuckets(), "name", "side",
+	)
 
-	rpcBackendDoneDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "rpc",
-			Name:      "backend_done_duration_seconds",
-			Help:      "Bucketed histogram of request done duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"name"})
+	rpcBackendDoneDurationHistogram = rpcMetrics.histogramVec(
+		"backend_done_duration_seconds", "Bucketed histogram of request done duration.",
+		getDurationBuckets(), "name",
+	)
 )
 
 func NewRPCMessageSendCounterByName(name string) prometheus.Counter {

@@ -14,37 +14,22 @@
 
 package v2
 
-import "github.com/prometheus/client_golang/prometheus"
+const hashbuildMetrics subsystem = "hashbuild"
 
 // HashBuild budget metrics intentionally have only fixed-cardinality labels.
 // Statement, SQL, key, generation, and tenant identities must never be labels.
 var (
-	HashBuildBudgetEventCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "hashbuild",
-			Name:      "budget_events_total",
-			Help:      "HashBuild memory and spill budget lifecycle transitions.",
-		},
-		[]string{"component", "event", "scope"},
+	HashBuildBudgetEventCounter = hashbuildMetrics.counterVec(
+		"budget_events_total", "HashBuild memory and spill budget lifecycle transitions.",
+		"component", "event", "scope",
 	)
-	HashBuildBudgetBytesCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "hashbuild",
-			Name:      "budget_bytes_total",
-			Help:      "Bytes requested, reconciled, released, rejected, or spilled by HashBuild.",
-		},
-		[]string{"component", "event", "scope"},
+	HashBuildBudgetBytesCounter = hashbuildMetrics.counterVec(
+		"budget_bytes_total", "Bytes requested, reconciled, released, rejected, or spilled by HashBuild.",
+		"component", "event", "scope",
 	)
-	HashBuildSpillDepthCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "hashbuild",
-			Name:      "spill_depth_total",
-			Help:      "Count of admitted HashBuild spill and re-spill transitions by bounded depth.",
-		},
-		[]string{"action", "depth"},
+	HashBuildSpillDepthCounter = hashbuildMetrics.counterVec(
+		"spill_depth_total", "Count of admitted HashBuild spill and re-spill transitions by bounded depth.",
+		"action", "depth",
 	)
 )
 

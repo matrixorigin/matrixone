@@ -38,22 +38,17 @@ func initTraceMetrics() {
 	registry.MustRegister(traceCollectorContentQueueLength)
 }
 
-var (
-	SlowLockDiagnosticsSuppressedCounter = prometheus.NewCounter(prometheus.CounterOpts{
-		Namespace: "mo",
-		Subsystem: "trace",
-		Name:      "slow_lock_diagnostics_suppressed_total",
-		Help:      "Terminal slow locking read diagnostics suppressed by the CN rate budget.",
-	})
+const traceMetrics subsystem = "trace"
 
-	traceCollectorDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "collector_duration_seconds",
-			Help:      "Bucketed histogram of trace collector duration.",
-			Buckets:   []float64{0.001, 0.05, 0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 40, 60, 80},
-		}, []string{"type"})
+var (
+	SlowLockDiagnosticsSuppressedCounter = traceMetrics.counter(
+		"slow_lock_diagnostics_suppressed_total", "Terminal slow locking read diagnostics suppressed by the CN rate budget.",
+	)
+
+	traceCollectorDurationHistogram = traceMetrics.histogramVec(
+		"collector_duration_seconds", "Bucketed histogram of trace collector duration.",
+		[]float64{0.001, 0.05, 0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 40, 60, 80}, "type",
+	)
 	TraceCollectorCollectDurationHistogram              = traceCollectorDurationHistogram.WithLabelValues("collect")
 	TraceCollectorConsumeDurationHistogram              = traceCollectorDurationHistogram.WithLabelValues("consume")
 	TraceCollectorConsumeDelayDurationHistogram         = traceCollectorDurationHistogram.WithLabelValues("consume_delay")
@@ -64,86 +59,44 @@ var (
 	TraceCollectorGenerateDiscardDurationHistogram      = traceCollectorDurationHistogram.WithLabelValues("generate_discard")
 	TraceCollectorExportDurationHistogram               = traceCollectorDurationHistogram.WithLabelValues("export")
 
-	traceCollectorSignalTotal = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "collector_signal_total",
-			Help:      "Count of collector act signal",
-		}, []string{"type", "reason"})
+	traceCollectorSignalTotal = traceMetrics.counterVec("collector_signal_total", "Count of collector act signal", "type", "reason")
 
-	traceCollectorDiscardCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "collector_discard_total",
-			Help:      "Count of trace collector discard wait-generate total.",
-		}, []string{"type"})
+	traceCollectorDiscardCounter = traceMetrics.counterVec(
+		"collector_discard_total", "Count of trace collector discard wait-generate total.",
+		"type",
+	)
 
-	traceCollectorCollectHungCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "collector_collect_hung_total",
-			Help:      "Count of trace collector hung collect total",
-		}, []string{"type", "reason"})
+	traceCollectorCollectHungCounter = traceMetrics.counterVec(
+		"collector_collect_hung_total", "Count of trace collector hung collect total",
+		"type", "reason",
+	)
 
-	traceCollectorDiscardItemCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "collector_discard_item_total",
-			Help:      "Count of trace collector discard item total.",
-		}, []string{"type"})
+	traceCollectorDiscardItemCounter = traceMetrics.counterVec(
+		"collector_discard_item_total", "Count of trace collector discard item total.",
+		"type",
+	)
 
-	traceCollectorStatusCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "collector_status_total",
-			Help:      "Count of trace collector discard total.",
-		}, []string{"type"})
+	traceCollectorStatusCounter   = traceMetrics.counterVec("collector_status_total", "Count of trace collector discard total.", "type")
 	TraceCollectorDisposedCounter = traceCollectorStatusCounter.WithLabelValues("disposed")
 	TraceCollectorTimeoutCounter  = traceCollectorStatusCounter.WithLabelValues("timeout")
 	TraceCollectorEmptyCounter    = traceCollectorStatusCounter.WithLabelValues("empty")
 
-	traceCollectorQueueLength = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "collector_queue_length",
-			Help:      "The itmes that mologger collector queue hold.",
-		}, []string{"type"})
+	traceCollectorQueueLength         = traceMetrics.gaugeVec("collector_queue_length", "The itmes that mologger collector queue hold.", "type")
 	TraceCollectorMoLoggerQueueLength = traceCollectorQueueLength.WithLabelValues("mologger")
 	TraceCollectorMetricQueueLength   = traceCollectorQueueLength.WithLabelValues("metric")
 	TraceCollectorContentQueueLength  = traceCollectorQueueLength.WithLabelValues("content")
 	TraceCollectorExportQueueLength   = traceCollectorQueueLength.WithLabelValues("export")
 	TraceCollectorWritingQueueLength  = traceCollectorQueueLength.WithLabelValues("writing")
 
-	traceCollectorContentQueueLength = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "collector_content_queue_length",
-			Help:      "Count of mologger collector consume 'content' instance",
-		}, []string{"type"})
+	traceCollectorContentQueueLength = traceMetrics.counterVec(
+		"collector_content_queue_length", "Count of mologger collector consume 'content' instance",
+		"type",
+	)
 	TraceCollectorContentQueueLengthMetric = traceCollectorContentQueueLength.WithLabelValues("metric")
 
-	traceNegativeCUCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "negative_cu_total",
-			Help:      "Count of negative cu to backend",
-		}, []string{"type"})
+	traceNegativeCUCounter = traceMetrics.counterVec("negative_cu_total", "Count of negative cu to backend", "type")
 
-	traceETLMergeCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "etl_merge_total",
-			Help:      "Count of background task ETLMerge",
-		}, []string{"type"})
+	traceETLMergeCounter        = traceMetrics.counterVec("etl_merge_total", "Count of background task ETLMerge", "type")
 	TraceETLMergeJobCounter     = traceETLMergeCounter.WithLabelValues("job")
 	TraceETLMergeSuccessCounter = traceETLMergeCounter.WithLabelValues("success")
 	// TraceETLMergeExistCounter record already exist, against delete failed.
@@ -154,44 +107,25 @@ var (
 	TraceETLMergeWriteFailedCounter  = traceETLMergeCounter.WithLabelValues("write_failed")
 	TraceETLMergeDeleteFailedCounter = traceETLMergeCounter.WithLabelValues("delete_failed")
 
-	traceMOLoggerExportDataHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "mologger_export_data_bytes",
-			Help:      "Bucketed histogram of mo_logger exec sql bytes, or write bytes.",
-			Buckets:   prometheus.ExponentialBuckets(1<<20, 1.35, 20),
-		}, []string{"type"})
+	traceMOLoggerExportDataHistogram = traceMetrics.histogramVec(
+		"mologger_export_data_bytes", "Bucketed histogram of mo_logger exec sql bytes, or write bytes.",
+		prometheus.ExponentialBuckets(1<<20, 1.35, 20), "type",
+	)
 	TraceMOLoggerExportSqlHistogram = traceMOLoggerExportDataHistogram.WithLabelValues("sql")
 	TraceMOLoggerExportCsvHistogram = traceMOLoggerExportDataHistogram.WithLabelValues("csv")
 
-	traceCheckStorageUsageCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "check_storage_usage_total",
-			Help:      "Count of cron_task MetricStorageUsage.",
-		}, []string{"type"})
+	traceCheckStorageUsageCounter = traceMetrics.counterVec("check_storage_usage_total", "Count of cron_task MetricStorageUsage.", "type")
 
-	traceMOLoggerErrorCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "mologger_error_total",
-			Help:      "Count of mologger error",
-		}, []string{"type"})
+	traceMOLoggerErrorCounter          = traceMetrics.counterVec("mologger_error_total", "Count of mologger error", "type")
 	TraceMOLoggerErrorWriteItemCounter = traceMOLoggerErrorCounter.WithLabelValues("write_item")
 	TraceMOLoggerErrorFlushCounter     = traceMOLoggerErrorCounter.WithLabelValues("flush")
 	TraceMOLoggerErrorConnDBCounter    = traceMOLoggerErrorCounter.WithLabelValues("conn_db")
 	TraceMOLoggerErrorPingDBCounter    = traceMOLoggerErrorCounter.WithLabelValues("ping_db")
 
-	traceMOLoggerBufferActionCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "mologger_buffer_action_total",
-			Help:      "Count of mologger metric used buffer count",
-		}, []string{"type"})
+	traceMOLoggerBufferActionCounter = traceMetrics.counterVec(
+		"mologger_buffer_action_total", "Count of mologger metric used buffer count",
+		"type",
+	)
 	TraceMOLoggerBufferMetricAlloc      = traceMOLoggerBufferActionCounter.WithLabelValues("metric_alloc")
 	TraceMOLoggerBufferContentAlloc     = traceMOLoggerBufferActionCounter.WithLabelValues("content_alloc")
 	TraceMOLoggerBufferMetricFree       = traceMOLoggerBufferActionCounter.WithLabelValues("metric_free")
@@ -209,22 +143,10 @@ var (
 	TraceMOLoggerBufferReactWrite       = traceMOLoggerBufferActionCounter.WithLabelValues("react_write")
 	TraceMOLoggerBufferReactWriteFailed = traceMOLoggerBufferActionCounter.WithLabelValues("react_write_failed")
 
-	traceMOLoggerAggrCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "mologger_aggr_total",
-			Help:      "Count of mologger aggr records.",
-		}, []string{"type"})
+	traceMOLoggerAggrCounter = traceMetrics.counterVec("mologger_aggr_total", "Count of mologger aggr records.", "type")
 
 	// need alert
-	traceMOLoggerLogToLongCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "trace",
-			Name:      "mologger_log_too_long_total",
-			Help:      "Count of mologger catch log too long",
-		}, []string{"type"})
+	traceMOLoggerLogToLongCounter  = traceMetrics.counterVec("mologger_log_too_long_total", "Count of mologger catch log too long", "type")
 	TraceMOLoggerLogMessageTooLong = traceMOLoggerLogToLongCounter.WithLabelValues("message")
 	TraceMOLoggerLogExtraTooLong   = traceMOLoggerLogToLongCounter.WithLabelValues("extra")
 )

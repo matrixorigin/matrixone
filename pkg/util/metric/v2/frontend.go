@@ -16,15 +16,13 @@ package v2
 
 import "github.com/prometheus/client_golang/prometheus"
 
+const frontendMetrics subsystem = "frontend"
+
 var (
-	acceptConnDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "accept_connection_duration",
-			Help:      "Bucketed histogram of accept connection duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"label"})
+	acceptConnDurationHistogram = frontendMetrics.histogramVec(
+		"accept_connection_duration", "Bucketed histogram of accept connection duration.",
+		getDurationBuckets(), "label",
+	)
 	CreatedDurationHistogram          = acceptConnDurationHistogram.WithLabelValues("created")
 	EstablishDurationHistogram        = acceptConnDurationHistogram.WithLabelValues("establish")
 	UpgradeTLSDurationHistogram       = acceptConnDurationHistogram.WithLabelValues("upgradeTLS")
@@ -37,34 +35,18 @@ var (
 	CheckDbNameDurationHistogram      = acceptConnDurationHistogram.WithLabelValues("check-dbname")
 	InitGlobalSysVarDurationHistogram = acceptConnDurationHistogram.WithLabelValues("init-global-sys-var")
 
-	routineCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "routine_count",
-			Help:      "routine counter.",
-		}, []string{"label"})
+	routineCounter        = frontendMetrics.counterVec("routine_count", "routine counter.", "label")
 	CreatedRoutineCounter = routineCounter.WithLabelValues("created")
 	CloseRoutineCounter   = routineCounter.WithLabelValues("close")
 
-	requestCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "request_count",
-			Help:      "request counter.",
-		}, []string{"label"})
+	requestCounter            = frontendMetrics.counterVec("request_count", "request counter.", "label")
 	StartHandleRequestCounter = requestCounter.WithLabelValues("start-handle")
 	EndHandleRequestCounter   = requestCounter.WithLabelValues("end-handle")
 
-	resolveDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "resolve_duration",
-			Help:      "Bucketed histogram of txnCompilerContext.Resolve duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"label"})
+	resolveDurationHistogram = frontendMetrics.histogramVec(
+		"resolve_duration", "Bucketed histogram of txnCompilerContext.Resolve duration.",
+		getDurationBuckets(), "label",
+	)
 
 	TotalResolveDurationHistogram   = resolveDurationHistogram.WithLabelValues("total-resolve")
 	EnsureDatabaseDurationHistogram = resolveDurationHistogram.WithLabelValues("ensure-database")
@@ -75,14 +57,10 @@ var (
 	OpenTableDurationHistogram      = resolveDurationHistogram.WithLabelValues("open-table")
 	GetTmpTableDurationHistogram    = resolveDurationHistogram.WithLabelValues("get-tmp-table")
 
-	createAccountDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "create_account_duration",
-			Help:      "Bucketed histogram of Create Account duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"label"})
+	createAccountDurationHistogram = frontendMetrics.histogramVec(
+		"create_account_duration", "Bucketed histogram of Create Account duration.",
+		getDurationBuckets(), "label",
+	)
 
 	TotalCreateDurationHistogram              = createAccountDurationHistogram.WithLabelValues("total-create")
 	Step1DurationHistogram                    = createAccountDurationHistogram.WithLabelValues("step1")
@@ -93,80 +71,47 @@ var (
 	CreateTablesInSystemDurationHistogram     = createAccountDurationHistogram.WithLabelValues("create-tables-in-system")
 	CreateTablesInInfoSchemaDurationHistogram = createAccountDurationHistogram.WithLabelValues("create-tables-in-info-schema")
 
-	pubSubDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "pub_sub_duration",
-			Help:      "Bucketed histogram of pub sub duration.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"label"})
+	pubSubDurationHistogram = frontendMetrics.histogramVec(
+		"pub_sub_duration", "Bucketed histogram of pub sub duration.",
+		getDurationBuckets(), "label",
+	)
 	CreatePubHistogram = pubSubDurationHistogram.WithLabelValues("create-pub")
 	AlterPubHistogram  = pubSubDurationHistogram.WithLabelValues("alter-pub")
 	DropPubHistogram   = pubSubDurationHistogram.WithLabelValues("drop-pub")
 	ShowPubHistogram   = pubSubDurationHistogram.WithLabelValues("show-pub")
 	ShowSubHistogram   = pubSubDurationHistogram.WithLabelValues("show-sub")
 
-	sqlLengthHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "input_sql_length",
-			Help:      "Bucketed histogram of Input SQL Length",
-			Buckets:   prometheus.ExponentialBuckets(64, 2, 20), //from 64, to 64 * 2 ^20
-		}, []string{"label"})
+	sqlLengthHistogram = frontendMetrics.histogramVec(
+		"input_sql_length", "Bucketed histogram of Input SQL Length",
+		prometheus.ExponentialBuckets(64, 2, 20), "label",
+	) //from 64, to 64 * 2 ^20
 
 	TotalSQLLengthHistogram          = sqlLengthHistogram.WithLabelValues("total-sql-length")
 	LoadDataInlineSQLLengthHistogram = sqlLengthHistogram.WithLabelValues("load-data-inline-sql-length")
 	OtherSQLLengthHistogram          = sqlLengthHistogram.WithLabelValues("other-sql-length")
 
-	cdcRecordCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "cdc_record_count",
-			Help:      "Count of records cdc read and sink",
-		}, []string{"type"})
+	cdcRecordCounter     = frontendMetrics.counterVec("cdc_record_count", "Count of records cdc read and sink", "type")
 	CdcReadRecordCounter = cdcRecordCounter.WithLabelValues("read")
 	CdcSinkRecordCounter = cdcRecordCounter.WithLabelValues("sink")
 
-	cdcErrorCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "cdc_error_count",
-			Help:      "Count of error",
-		}, []string{"type"})
+	cdcErrorCounter          = frontendMetrics.counterVec("cdc_error_count", "Count of error", "type")
 	CdcMysqlConnErrorCounter = cdcErrorCounter.WithLabelValues("mysql-conn")
 	CdcMysqlSinkErrorCounter = cdcErrorCounter.WithLabelValues("mysql-sink")
 
-	cdcProcessingRecordCountGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "cdc_processing_record_count",
-			Help:      "Count of records cdc has read but not sunk",
-		}, []string{"type"})
+	cdcProcessingRecordCountGauge = frontendMetrics.gaugeVec(
+		"cdc_processing_record_count", "Count of records cdc has read but not sunk",
+		"type",
+	)
 	CdcTotalProcessingRecordCountGauge = cdcProcessingRecordCountGauge.WithLabelValues("total")
 
-	cdcMemoryGauge = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "cdc_memory",
-			Help:      "Memory used by cdc",
-		}, []string{"type"})
+	cdcMemoryGauge           = frontendMetrics.gaugeVec("cdc_memory", "Memory used by cdc", "type")
 	CdcHoldChangesBytesGauge = cdcMemoryGauge.WithLabelValues("hold-changes")
 	CdcMpoolInUseBytesGauge  = cdcMemoryGauge.WithLabelValues("mpool-inuse")
 
-	cdcDurationHistogram = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "mo",
-			Subsystem: "frontend",
-			Name:      "cdc_duration",
-			Help:      "Bucketed histogram of each phase duration of cdc task.",
-			Buckets:   getDurationBuckets(),
-		}, []string{"type"})
+	cdcDurationHistogram = frontendMetrics.histogramVec(
+		"cdc_duration", "Bucketed histogram of each phase duration of cdc task.",
+		getDurationBuckets(), "type",
+	)
 	CdcReadDurationHistogram    = cdcDurationHistogram.WithLabelValues("read")
 	CdcAppendDurationHistogram  = cdcDurationHistogram.WithLabelValues("append")
 	CdcSinkDurationHistogram    = cdcDurationHistogram.WithLabelValues("sink")
