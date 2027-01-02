@@ -205,24 +205,17 @@ func (p *Pattern) EvalLeaf(s *SearchAccum, docvec []uint8, docLen int64, aggcnt 
 		result = []float32{}
 	}
 
+	idf := math.Log10(float64(s.Nrow) / float64(aggcnt[index]))
+	idfSq := float32(idf * idf)
+	tf := float32(cnt)
 	var score float32
-	switch s.ScoreAlgo {
-	case ALGO_TFIDF:
-		nmatch := float64(aggcnt[index])
-		idf := math.Log10(float64(s.Nrow) / nmatch)
-		idfSq := float32(idf * idf)
-		tf := float32(docvec[index])
-		score = weight * tf * idfSq
-
-	case ALGO_BM25:
-		//@see https://zhuanlan.zhihu.com/p/670322092
-		nmatch := float64(aggcnt[index])
-		idf := math.Log10(float64(s.Nrow) / nmatch) //use old tfidf algo
-		idfSq := float32(idf * idf)
-
-		tf := float32(docvec[index])
+	switch {
+	case s.ScoreAlgo == ALGO_BM25 && s.AvgDocLen > 0:
 		tfSq := tf * (BM25_K1 + 1) / (tf + BM25_K1*float32(1.0-BM25_B+BM25_B*(float64(docLen)/s.AvgDocLen)))
 		score = weight * idfSq * tfSq
+	case s.ScoreAlgo == ALGO_TFIDF || s.ScoreAlgo == ALGO_BM25:
+		// Follow the index scan's TF-IDF fallback when length statistics are missing.
+		score = weight * tf * idfSq
 	}
 
 	if len(result) > 0 {
