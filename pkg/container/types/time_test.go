@@ -789,3 +789,15 @@ func TestTime_ToDecimal_ScaleGreaterThan6(t *testing.T) {
 		})
 	}
 }
+
+func TestParseTimeDayAndHourBounds(t *testing.T) {
+	for _, input := range []string{"106751991 03:59:59.999999", "106751990 27:59:59.999999", "2562047787:59:59.999999"} {
+		got, err := ParseTime(input, 6)
+		require.NoError(t, err, input)
+		require.Equal(t, TimeFromClock(false, MaxHourInTime, 59, 59, 999999), got, input)
+	}
+	for _, input := range []string{"106751991 04:00:00", "106751992 00:00:00", "106751991 2562047787:00:00", "106751991 03:59:59.9999999"} {
+		_, err := ParseTime(input, 6)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%s: %v", input, err)
+	}
+}

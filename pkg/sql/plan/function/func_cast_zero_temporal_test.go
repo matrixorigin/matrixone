@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -542,128 +543,29 @@ func TestUnixTimestampNoArgReturnsStatementSecond(t *testing.T) {
 	require.Equal(t, []int64{1709251199, 1709251199}, vector.MustFixedColNoTypeCheck[int64](result))
 }
 
-func TestZeroTemporalIntervalAndDayNumberFunctionsReturnNull(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	proc.GetSessionInfo().TimeZone = time.UTC
-
-	for _, tc := range []struct {
-		name    string
-		fn      func() error
-		isError func(error) bool
-	}{
-		{
-			name: "date add",
-			fn: func() error {
-				_, err := doDateAdd(types.ZeroDate, 1, types.Day)
-				return err
-			},
-			isError: isDateOverflowMaxError,
-		},
-		{
-			name: "datetime add",
-			fn: func() error {
-				_, err := doDatetimeAdd(types.ZeroDatetime, 1, types.Day)
-				return err
-			},
-			isError: isDatetimeOverflowMaxError,
-		},
-		{
-			name: "timestamp add",
-			fn: func() error {
-				_, err := doTimestampAdd(time.UTC, types.ZeroTimestamp, 1, types.Day)
-				return err
-			},
-			isError: isDatetimeOverflowMaxError,
-		},
-		{
-			name: "date sub",
-			fn: func() error {
-				_, err := doDateSub(types.ZeroDate, 1, types.Day)
-				return err
-			},
-			isError: isDatetimeOverflowMaxError,
-		},
-		{
-			name: "datetime sub",
-			fn: func() error {
-				_, err := doDatetimeSub(types.ZeroDatetime, 1, types.Day)
-				return err
-			},
-			isError: isDatetimeOverflowMaxError,
-		},
-		{
-			name: "timestamp sub",
-			fn: func() error {
-				_, err := doTimestampSub(time.UTC, types.ZeroTimestamp, 1, types.Day)
-				return err
-			},
-			isError: isDatetimeOverflowMaxError,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.True(t, tc.isError(tc.fn()))
-		})
-	}
-
-	for _, tc := range []struct {
-		name string
-		fn   fEvalFn
-	}{
-		{name: "to days", fn: builtInToDays},
-		{name: "to seconds", fn: builtInToSeconds},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{types.ZeroDatetime}, nil),
-				},
-				NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-				tc.fn,
-			)
-			succeed, info := fcTC.Run()
-			require.True(t, succeed, info)
-		})
-	}
-}
-
 func TestZeroTemporalIntervalOperatorsReturnNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
-	intervalType := int64(types.Day)
-
 	for _, tc := range []struct {
-		name   string
-		inputs []FunctionTestInput
-		expect FunctionTestResult
-		fn     fEvalFn
+		name     string
+		add, sub fEvalFn
+		input    FunctionTestInput
+		want     FunctionTestResult
 	}{
-		{
-			name: "date sub",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(), []types.Date{types.ZeroDate}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{intervalType}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{0}, []bool{true}),
-			fn:     DateSub,
-		},
-		{
-			name: "timestamp add",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{types.ZeroTimestamp}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{intervalType}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_timestamp.ToType(), false, []types.Timestamp{0}, []bool{true}),
-			fn:     TimestampAdd,
-		},
+		{"date", DateAdd, DateSub, inputColumn(types.T_date, []types.Date{types.ZeroDate}), wantColumn(types.T_date, []types.Date{0}, 0)},
+		{"datetime", DatetimeAdd, DatetimeSub, inputColumn(types.T_datetime, []types.Datetime{types.ZeroDatetime}), wantColumn(types.T_datetime, []types.Datetime{0}, 0)},
+		{"timestamp", TimestampAdd, TimestampSub, inputColumn(types.T_timestamp, []types.Timestamp{types.ZeroTimestamp}), wantColumn(types.T_timestamp, []types.Timestamp{0}, 0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, tc.fn)
-			succeed, info := fcTC.Run()
-			require.True(t, succeed, info)
+			for _, fn := range []fEvalFn{tc.add, tc.sub} {
+				requireFunction(t, proc, fn, tc.want, tc.input, int64Col(1), int64Col(int64(types.Day)))
+			}
 		})
+	}
+	for _, fn := range []fEvalFn{builtInToDays, builtInToSeconds} {
+		requireFunction(t, proc, fn, wantColumn(types.T_int64, []int64{0}, 0), inputColumn(types.T_datetime, []types.Datetime{types.ZeroDatetime}))
 	}
 }
 
