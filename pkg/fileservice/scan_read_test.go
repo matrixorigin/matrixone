@@ -57,7 +57,7 @@ func TestScanReadEvictionRetry(t *testing.T) {
 	}
 	require.Equal(t, int64(capacity), cache.cache.Used())
 
-	r := cache.reserveCacheData(ctx, capacity)
+	r := cache.reserveCacheData(ctx, capacity, malloc.NoHints)
 	require.NotNil(t, r)
 	defer r.release()
 	require.True(t, stoleRoom)
