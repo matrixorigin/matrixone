@@ -41,11 +41,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-var kAlwaysFalseExpr = plan.NewLiteralExpr(
-	plan.Type{Id: int32(types.T_bool), Width: 1, Scale: 0, NotNullable: true},
-	&plan.Literal{Value: &plan.Literal_Bval{Bval: false}},
-)
-
 // Find the innermost local before qualification can turn a bare name into
 // a table reference. Explicitly qualified names always designate columns.
 func procedureLocal(ctx context.Context, ref *tree.UnresolvedName) (string, int, bool) {
@@ -5264,20 +5259,27 @@ func foldBoundFunction(ctx context.Context, proc *process.Process, retExpr *Expr
 			return nil, moerr.NewInvalidInput(ctx, "3rd argument of in_range must be constant")
 		}
 
-		fnName := "<="
-		if flag != 0 {
-			fnName = "<"
+		// Even an empty interval yields NULL for a NULL operand. Only
+		// eliminate the call when the result is known to be non-NULL.
+		if retExpr.Typ.NotNullable && flag <= 3 {
+			op := "<="
+			if flag != 0 {
+				op = "<"
+			}
+			check, err := BindFuncExprImplByPlanExpr(ctx, op, []*plan.Expr{arg1, arg2})
+			if err != nil {
+				return nil, err
+			}
+			check, err = ConstantFold(batch.EmptyForConstFoldBatch, check, proc, false, true)
+			if err != nil {
+				return nil, err
+			}
+			if lit := check.GetLit(); lit != nil && !lit.Isnull && !lit.GetBval() {
+				return makePlan2BoolConstExprWithType(false), nil
+			}
 		}
-		rangeCheckFn, _ := BindFuncExprImplByPlanExpr(ctx, fnName, []*plan.Expr{arg1, arg2})
-		rangeCheckRes, _ := ConstantFold(batch.EmptyForConstFoldBatch, rangeCheckFn, proc, false, true)
-		rangeCheckVal := rangeCheckRes.GetLit()
-		if rangeCheckVal == nil {
-			return nil, moerr.NewInvalidInput(ctx, "2nd and 3rd arguments not comparable")
-		}
-		if !rangeCheckVal.GetBval() {
-			retExpr = DeepCopyExpr(kAlwaysFalseExpr)
-		} else if !validationOnly {
-			retExpr, _ = ConstantFold(batch.EmptyForConstFoldBatch, retExpr, proc, false, true)
+		if !validationOnly {
+			return ConstantFold(batch.EmptyForConstFoldBatch, retExpr, proc, false, true)
 		}
 	}
 

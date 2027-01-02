@@ -20,31 +20,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
-// Collation and pattern tests need only a context and a pool.
-func newCollationTestProcess(t testing.TB) *process.Process {
-	t.Helper()
-	mp := mpool.MustNewZeroNoFixed()
-	t.Cleanup(func() {
-		defer mpool.DeleteMPool(mp)
-		require.Zero(t, mp.CurrNB())
-		require.Zero(t, mp.OnHeapCurrNB())
-	})
-
-	// Cleanup runs in reverse order, so the balance check follows Free.
-	proc := process.NewTopProcess(context.Background(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	t.Cleanup(proc.Free)
-	return proc
-}
-
 func TestLikePatternPreparation(t *testing.T) {
-	proc := newCollationTestProcess(t)
+	proc := newScalarTestProcess(t)
 	op := newOpBuiltInRegexp() // Reuse across patterns, batches and escape modes.
 	for _, tc := range []struct {
 		name, pattern, yes, no string
@@ -96,7 +79,7 @@ func TestLikePatternPreparation(t *testing.T) {
 }
 
 func TestLikeRowVaryingPatterns(t *testing.T) {
-	proc := newCollationTestProcess(t)
+	proc := newScalarTestProcess(t)
 	tcc := NewFunctionTestCase(proc, []FunctionTestInput{
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"abYc", "abYc", "abYc", "abYc", "abYc"}, nil),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a_%c", "a_%d", "x_%c", "a_%c", "a_%c"}, []bool{false, false, false, false, true}),
@@ -107,7 +90,7 @@ func TestLikeRowVaryingPatterns(t *testing.T) {
 }
 
 func TestLikePatternSelection(t *testing.T) {
-	proc := newCollationTestProcess(t)
+	proc := newScalarTestProcess(t)
 	for _, pattern := range []string{"a%b%c", "%a_b%c", "a%"} {
 		for _, allNull := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/allNull=%v", pattern, allNull), func(t *testing.T) {
@@ -163,7 +146,7 @@ func TestLikeRegexpBatchHonorsCancellation(t *testing.T) {
 	} {
 		for _, constant := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/constant=%v", tc.name, constant), func(t *testing.T) {
-				proc := newCollationTestProcess(t)
+				proc := newScalarTestProcess(t)
 				const rows = 3
 				values := vector.NewVec(types.T_varchar.ToType())
 				defer values.Free(proc.Mp())
@@ -229,7 +212,7 @@ func TestLikeFastPathBatchHonorsCancellation(t *testing.T) {
 	} {
 		for _, insensitive := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/insensitive=%v", tc.name, insensitive), func(t *testing.T) {
-				proc := newCollationTestProcess(t)
+				proc := newScalarTestProcess(t)
 				// The smallest batch crossing the 256-row cancellation interval.
 				const rows = 257
 				values := vector.NewVec(types.T_varchar.ToType())
@@ -266,7 +249,7 @@ func TestLikeCancellationPreservesUnevaluatedRows(t *testing.T) {
 		for _, explicit := range []bool{false, true} {
 			for _, mode := range []string{"NULL values", "NULL pattern", "all skipped", "partial selection"} {
 				t.Run(fmt.Sprintf("%s/insensitive=%v/escape=%v", mode, insensitive, explicit), func(t *testing.T) {
-					proc := newCollationTestProcess(t)
+					proc := newScalarTestProcess(t)
 					pattern := NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_%b"}, nil)
 					if mode == "NULL pattern" {
 						pattern = NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true})
@@ -316,7 +299,7 @@ func TestLikeCancellationPreservesUnevaluatedRows(t *testing.T) {
 // Compare the new anchored segment cases with the unchanged regexp conversion.
 // This catches greedy overlap/anchoring errors across empty and repeated '%'.
 func TestLikeAnchoredSegmentsAgainstRegexp(t *testing.T) {
-	proc := newCollationTestProcess(t)
+	proc := newScalarTestProcess(t)
 	op := newOpBuiltInRegexp()
 	values := []string{"", "a", "b", "ab", "ba", "aba", "aabb", "ababa", "a\nb", "a中b", "a\xffb"}
 	var visit func(string, int)

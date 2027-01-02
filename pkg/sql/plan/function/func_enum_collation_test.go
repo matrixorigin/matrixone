@@ -77,7 +77,7 @@ func TestSetParameterNumberBounds(t *testing.T) {
 }
 
 func TestEnumParameterComparison(t *testing.T) {
-	proc := newCollationTestProcess(t)
+	proc := newScalarTestProcess(t)
 	text := types.T_varchar.ToType()
 	for _, tc := range []struct {
 		name     string
@@ -119,7 +119,7 @@ func TestEnumParameterComparison(t *testing.T) {
 }
 
 func TestEnumCollationOperators(t *testing.T) {
-	proc := newCollationTestProcess(t)
+	proc := newScalarTestProcess(t)
 	text := types.T_varchar.ToType()
 
 	compare := NewFunctionTestCase(proc, []FunctionTestInput{
@@ -148,7 +148,7 @@ func TestEnumCollationOperators(t *testing.T) {
 }
 
 func TestEnumLikeBinaryPattern(t *testing.T) {
-	proc := newCollationTestProcess(t)
+	proc := newScalarTestProcess(t)
 	ci := types.T_varchar.ToType()
 	ci.Charset = uint8(types.EnumCollationGeneralCI)
 	text := types.T_varchar.ToType()
@@ -175,7 +175,7 @@ func TestEnumLikeBinaryPattern(t *testing.T) {
 }
 
 func TestEnumLikeCollationConstantPatterns(t *testing.T) {
-	proc := newCollationTestProcess(t)
+	proc := newScalarTestProcess(t)
 	ci := types.T_varchar.ToType()
 	ci.Charset = uint8(types.EnumCollationGeneralCI)
 	text := types.T_varchar.ToType()
@@ -203,7 +203,7 @@ func TestEnumLikeCollationConstantPatterns(t *testing.T) {
 }
 
 func TestSetParameterComparison(t *testing.T) {
-	proc := newCollationTestProcess(t)
+	proc := newScalarTestProcess(t)
 	for _, tc := range []struct {
 		name  string
 		value string

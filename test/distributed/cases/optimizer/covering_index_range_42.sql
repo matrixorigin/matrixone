@@ -81,4 +81,24 @@ execute p using @a,@b;
 set @b=9;
 execute p using @a,@b;
 deallocate prepare p;
+
+-- The primary-key reader may return a sorted vector after the flush.
+-- Flag 4 has no valid interval, even though its low bits are both clear.
+select count(*) from control where in_range(id,5,6,4);
+select mo_ctl('dn','flush','covering_index_range_42.control');
+select count(*) from control where in_range(id,5,6,4);
+select count(*) from control where in_range(id,5,6,0);
+select id, in_range(id,5,6,cast(null as tinyint unsigned)) as null_flag,
+    in_range(id,6,5,cast(null as tinyint unsigned)) as reversed_null_flag,
+    prefix_in_range(cast(id as varchar),'5','6',cast(null as tinyint unsigned)) as prefix_null_flag
+from control order by id limit 1;
+-- Empty ranges preserve NULL for nullable values and bounds.
+select id, in_range(b,6,5,0) as reversed_range,
+    in_range(b,5,5,1) as open_range,
+    in_range(b,cast(null as signed),5,0) as null_lower
+from control where id in (3,4) order by id;
+select id, prefix_between('a1',if(id=1,'z','a'),'b') as varying_between,
+    prefix_in_range('a1',if(id=1,'z','a'),'b',cast(0 as tinyint unsigned)) as varying_bound,
+    prefix_in_range('a1','a','b',cast(nullif(id-1,2) as tinyint unsigned)) as varying_flag
+from control order by id limit 5;
 drop database covering_index_range_42;

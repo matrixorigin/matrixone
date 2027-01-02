@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 func TestPrefixEq(t *testing.T) {
@@ -49,8 +48,7 @@ func TestPrefixEq(t *testing.T) {
 			varcharCol("aa")),
 	}
 
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	for _, tc := range tcs {
 		tc.check(t, proc, PrefixEq)
 	}
@@ -79,8 +77,7 @@ func TestPrefixIn(t *testing.T) {
 			varcharCol("a")),
 	}
 
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	for _, tc := range tcs {
 		tc.check(t, proc, newImplPrefixIn().doPrefixIn)
 	}
@@ -115,8 +112,7 @@ func TestPrefixBetween(t *testing.T) {
 			varcharCol("zz")),
 	}
 
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	for _, tc := range tcs {
 		tc.check(t, proc, PrefixBetween)
 	}
@@ -168,8 +164,7 @@ func TestPrefixInRange(t *testing.T) {
 			inputColumn(types.T_uint8, []uint8{0})),
 	}
 
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	for _, tc := range tcs {
 		tc.check(t, proc, PrefixInRange)
 	}
@@ -183,8 +178,7 @@ func TestPrefixEqEmptyInput(t *testing.T) {
 			varcharCol("aa")),
 	}
 
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	for _, tc := range tcs {
 		tc.check(t, proc, PrefixEq)
 	}
@@ -207,8 +201,7 @@ func TestPrefixInAdvanced(t *testing.T) {
 				[]string{}, []bool{})),
 	}
 
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	for _, tc := range tcs {
 		tc.check(t, proc, newImplPrefixIn().doPrefixIn)
 	}
@@ -223,8 +216,7 @@ func TestPrefixBetweenReversed(t *testing.T) {
 			varcharCol("aa")),
 	}
 
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	for _, tc := range tcs {
 		tc.check(t, proc, PrefixBetween)
 	}
@@ -252,9 +244,28 @@ func TestPrefixInRangeAdvanced(t *testing.T) {
 			inputColumn(types.T_uint8, []uint8{0})),
 	}
 
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	for _, tc := range tcs {
 		tc.check(t, proc, PrefixInRange)
 	}
+}
+
+func TestPrefixInRangeRowFlags(t *testing.T) {
+	proc := newScalarTestProcess(t)
+	newFunctionCase("NULL and invalid flags do not affect adjacent rows",
+		wantColumn(types.T_bool, []bool{false, true, false, false, true}, 0),
+		varcharCol("a1", "a2", "a3", "b1", "b2"),
+		varcharCol("a"), varcharCol("b"),
+		inputColumn(types.T_uint8, []uint8{0, 0, 1, 4, 1}, 0)).check(t, proc, PrefixInRange)
+}
+
+func TestPrefixRangeRowBounds(t *testing.T) {
+	proc := newScalarTestProcess(t)
+	want := wantColumn(types.T_bool, []bool{false, true, false, false, false}, 2, 4)
+	values := constValue(types.T_varchar, "a1")
+	lower := inputColumn(types.T_varchar, []string{"z", "a", "a", "a", "a"}, 2)
+	upper := inputColumn(types.T_varchar, []string{"b", "b", "b", "0", "b"}, 4)
+	newFunctionCase("prefix_between with varying bounds", want, values, lower, upper).check(t, proc, PrefixBetween)
+	newFunctionCase("prefix_in_range with varying bounds", want, values, lower, upper,
+		inputColumn(types.T_uint8, []uint8{0})).check(t, proc, PrefixInRange)
 }

@@ -19,13 +19,12 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
 )
 
 func TestBetweenDatetimeTimestampPreservesInstantSemantics(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	zone, err := time.LoadLocation("America/New_York")
 	require.NoError(t, err)
 	proc.GetSessionInfo().TimeZone = zone
@@ -47,13 +46,12 @@ func TestBetweenDatetimeTimestampPreservesInstantSemantics(t *testing.T) {
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{want, false}, []bool{false, true}),
 		betweenImpl,
 	)
-	ok, info := testCase.Run()
+	ok, info := testCase.RunAndFree()
 	require.True(t, ok, info)
 }
 
 func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 
 	value, err := types.ParseDatetime("2026-08-10 12:00:00.123456", 6)
@@ -71,13 +69,12 @@ func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
 		betweenImpl,
 	)
-	ok, info := testCase.Run()
+	ok, info := testCase.RunAndFree()
 	require.True(t, ok, info)
 }
 
 func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 
 	valueDatetime, err := types.ParseDatetime("2026-08-10 12:00:00", 6)
@@ -156,76 +153,32 @@ func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
 				),
 				betweenImpl,
 			)
-			ok, info := testCase.Run()
+			ok, info := testCase.RunAndFree()
 			require.True(t, ok, info)
 		})
 	}
 }
 
 func TestOpBetweenBool(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	boolType := types.T_bool.ToType()
-
-	cases := []struct {
-		name    string
-		input   FunctionTestInput
-		lb, ub  FunctionTestInput
-		want    []bool
-		wantNul []bool
-	}{
-		{
-			name:  "BETWEEN FALSE AND TRUE is always true",
-			input: NewFunctionTestInput(boolType, []bool{true, false}, nil),
-			lb:    NewFunctionTestConstInput(boolType, []bool{false}, nil),
-			ub:    NewFunctionTestConstInput(boolType, []bool{true}, nil),
-			want:  []bool{true, true}, wantNul: nil,
-		},
-		{
-			name:  "BETWEEN TRUE AND FALSE is always false",
-			input: NewFunctionTestInput(boolType, []bool{true, false}, nil),
-			lb:    NewFunctionTestConstInput(boolType, []bool{true}, nil),
-			ub:    NewFunctionTestConstInput(boolType, []bool{false}, nil),
-			want:  []bool{false, false}, wantNul: nil,
-		},
-		{
-			name:  "BETWEEN TRUE AND TRUE matches only true",
-			input: NewFunctionTestInput(boolType, []bool{true, false}, nil),
-			lb:    NewFunctionTestConstInput(boolType, []bool{true}, nil),
-			ub:    NewFunctionTestConstInput(boolType, []bool{true}, nil),
-			want:  []bool{true, false}, wantNul: nil,
-		},
-		{
-			name:  "null input with BETWEEN FALSE AND TRUE",
-			input: NewFunctionTestInput(boolType, []bool{true, false}, []bool{false, true}),
-			lb:    NewFunctionTestConstInput(boolType, []bool{false}, nil),
-			ub:    NewFunctionTestConstInput(boolType, []bool{true}, nil),
-			want:  []bool{true, false}, wantNul: []bool{false, true},
-		},
-		{
-			name:  "null lower bound produces all nulls",
-			input: NewFunctionTestInput(boolType, []bool{true, false}, nil),
-			lb:    NewFunctionTestConstInput(boolType, []bool{false}, []bool{true}),
-			ub:    NewFunctionTestConstInput(boolType, []bool{true}, nil),
-			want:  []bool{false, false}, wantNul: []bool{true, true},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fn := NewFunctionTestCase(proc,
-				[]FunctionTestInput{tc.input, tc.lb, tc.ub},
-				NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, tc.wantNul),
-				betweenImpl,
-			)
-			ok, info := fn.Run()
-			require.True(t, ok, info)
-		})
+	proc := newScalarTestProcess(t)
+	values := inputColumn(types.T_bool, []bool{true, false})
+	lo, hi := constValue(types.T_bool, false), constValue(types.T_bool, true)
+	for _, tc := range []functionCase{
+		newFunctionCase("[false,true]", wantColumn(types.T_bool, []bool{true, true}), values, lo, hi),
+		newFunctionCase("[true,false]", wantColumn(types.T_bool, []bool{false, false}), values, hi, lo),
+		newFunctionCase("[true,true]", wantColumn(types.T_bool, []bool{true, false}), values, hi, hi),
+		newFunctionCase("[false,false]", wantColumn(types.T_bool, []bool{false, true}), values, lo, lo),
+		newFunctionCase("NULL input", wantColumn(types.T_bool, []bool{true, false}, 1),
+			inputColumn(types.T_bool, []bool{true, false}, 1), lo, hi),
+		newFunctionCase("NULL lower bound", wantColumn(types.T_bool, []bool{false, false}, 0, 1),
+			values, constColumn(types.T_bool, []bool{false}, 0), hi),
+	} {
+		tc.check(t, proc, betweenImpl)
 	}
 }
 
 func TestBetweenStringRows(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newScalarTestProcess(t)
 	typ := types.T_varbinary.ToType()
 	tc := NewFunctionTestCase(proc, []FunctionTestInput{
 		NewFunctionTestConstInput(typ, []string{"b"}, nil),
@@ -239,90 +192,101 @@ func TestBetweenStringRows(t *testing.T) {
 }
 
 func TestOpBetweenFixedNullBound(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	int64Type := types.T_int64.ToType()
-
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(int64Type, []int64{1, 2, 3}, nil),
-			NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}),
-			NewFunctionTestConstInput(int64Type, []int64{5}, nil),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{false, false, false}, []bool{true, true, true}),
-		betweenImpl,
-	)
-	ok, info := tc.Run()
-	require.True(t, ok, info)
+	proc := newScalarTestProcess(t)
+	newFunctionCase("NULL lower bound", wantColumn(types.T_bool, []bool{false, false, false}, 0, 1, 2),
+		inputColumn(types.T_int64, []int64{1, 2, 3}),
+		constColumn(types.T_int64, []int64{0}, 0), constValue(types.T_int64, int64(5))).check(t, proc, betweenImpl)
 }
 
 func TestInRangeBool(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	boolType := types.T_bool.ToType()
-	uint8Type := types.T_uint8.ToType()
-
-	cases := []struct {
+	proc := newScalarTestProcess(t)
+	values := inputColumn(types.T_bool, []bool{true, false})
+	lo, hi := constValue(types.T_bool, false), constValue(types.T_bool, true)
+	for _, tc := range []struct {
 		name string
 		flag uint8
 		want []bool
 	}{
-		{"[F,T] all match", 0, []bool{true, true}},
-		{"(F,T] only true", 1, []bool{true, false}},
-		{"[F,T) only false", 2, []bool{false, true}},
-		{"(F,T) nothing", 3, []bool{false, false}},
+		{"[false,true]", 0, []bool{true, true}},
+		{"(false,true]", 1, []bool{true, false}},
+		{"[false,true)", 2, []bool{false, true}},
+		{"(false,true)", 3, []bool{false, false}},
+		{"invalid", 4, []bool{false, false}},
+	} {
+		newFunctionCase(tc.name, wantColumn(types.T_bool, tc.want),
+			values, lo, hi, constValue(types.T_uint8, tc.flag)).check(t, proc, inRangeImpl)
 	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fn := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(boolType, []bool{true, false}, nil),
-					NewFunctionTestConstInput(boolType, []bool{false}, nil),
-					NewFunctionTestConstInput(boolType, []bool{true}, nil),
-					NewFunctionTestConstInput(uint8Type, []uint8{tc.flag}, nil),
-				},
-				NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, nil),
-				inRangeImpl,
-			)
-			ok, info := fn.Run()
-			require.True(t, ok, info)
-		})
-	}
-
-	// null bound produces all nulls
-	t.Run("null bound", func(t *testing.T) {
-		fn := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(boolType, []bool{true, false}, nil),
-				NewFunctionTestConstInput(boolType, []bool{false}, nil),
-				NewFunctionTestConstInput(boolType, []bool{true}, []bool{true}),
-				NewFunctionTestConstInput(uint8Type, []uint8{0}, nil),
-			},
-			NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false}, []bool{true, true}),
-			inRangeImpl,
-		)
-		ok, info := fn.Run()
-		require.True(t, ok, info)
-	})
+	newFunctionCase("NULL upper bound", wantColumn(types.T_bool, []bool{false, false}, 0, 1),
+		values, lo, constColumn(types.T_bool, []bool{true}, 0), constValue(types.T_uint8, uint8(0))).check(t, proc, inRangeImpl)
 }
 
 func TestInRangeFixedNullBound(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	int64Type := types.T_int64.ToType()
-	uint8Type := types.T_uint8.ToType()
+	proc := newScalarTestProcess(t)
+	newFunctionCase("NULL lower bound", wantColumn(types.T_bool, []bool{false, false, false}, 0, 1, 2),
+		inputColumn(types.T_int64, []int64{1, 2, 3}), constColumn(types.T_int64, []int64{0}, 0),
+		constValue(types.T_int64, int64(5)), constValue(types.T_uint8, uint8(0))).check(t, proc, inRangeImpl)
+}
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(int64Type, []int64{1, 2, 3}, nil),
-			NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}),
-			NewFunctionTestConstInput(int64Type, []int64{5}, nil),
-			NewFunctionTestConstInput(uint8Type, []uint8{0}, nil),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{false, false, false}, []bool{true, true, true}),
-		inRangeImpl,
-	)
-	ok, info := tc.Run()
-	require.True(t, ok, info)
+func TestInRangeNullableAndConstant(t *testing.T) {
+	proc := newScalarTestProcess(t)
+	lo, hi := constValue(types.T_int64, int64(5)), constValue(types.T_int64, int64(7))
+	values := inputColumn(types.T_int64, []int64{5, 6, 7}, 1)
+	newFunctionCase("invalid flag preserves NULL", wantColumn(types.T_bool, []bool{false, false, false}, 1),
+		values, lo, hi, constValue(types.T_uint8, uint8(4))).check(t, proc, inRangeImpl)
+	newFunctionCase("open upper bound", wantColumn(types.T_bool, []bool{true, false, false}, 1),
+		values, lo, hi, constValue(types.T_uint8, uint8(2))).check(t, proc, inRangeImpl)
+	newFunctionCase("constant broadcast", wantColumn(types.T_bool, []bool{true, true, true}),
+		constColumn(types.T_int64, []int64{6, 6, 6}), lo, hi, constValue(types.T_uint8, uint8(3))).check(t, proc, inRangeImpl)
+}
+
+func TestRangeFlagsAcrossLayouts(t *testing.T) {
+	proc := newScalarTestProcess(t)
+	// The two lower-bound matches and the upper-bound match must agree
+	// across the scan, binary search and prefix comparison paths.
+	for _, tc := range []struct {
+		name           string
+		values, lo, hi FunctionTestInput
+		fn             fEvalFn
+	}{
+		{"integer", inputColumn(types.T_int64, []int64{4, 5, 5, 6, 7, 8}),
+			constValue(types.T_int64, int64(5)), constValue(types.T_int64, int64(7)), inRangeImpl},
+		{"decimal", inputColumn(types.T_decimal64, []types.Decimal64{4, 5, 5, 6, 7, 8}),
+			constValue(types.T_decimal64, types.Decimal64(5)), constValue(types.T_decimal64, types.Decimal64(7)), inRangeImpl},
+		{"string", varcharCol("d", "e", "e", "f", "g", "h"),
+			constValue(types.T_varchar, "e"), constValue(types.T_varchar, "g"), inRangeImpl},
+		{"prefix", varcharCol("d", "e1", "e2", "f", "g1", "h"),
+			constValue(types.T_varchar, "e"), constValue(types.T_varchar, "g"), PrefixInRange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewFunctionTestCase(proc, []FunctionTestInput{tc.values, tc.lo, tc.hi, constValue(types.T_uint8, uint8(0))},
+				NewFunctionTestResult(types.T_bool.ToType(), false, nil, nil), tc.fn)
+			defer c.Free()
+			flag := vector.MustFixedColWithTypeCheck[uint8](c.parameters[3])
+			for _, sorted := range []bool{false, true} {
+				c.parameters[0].SetSorted(sorted)
+				for _, test := range []struct {
+					flag uint8
+					want []bool
+				}{
+					{0, []bool{false, true, true, true, true, false}},
+					{4, []bool{false, false, false, false, false, false}},
+					{1, []bool{false, false, false, true, true, false}},
+					{2, []bool{false, true, true, true, false, false}},
+					{3, []bool{false, false, false, true, false, false}},
+					{255, []bool{false, false, false, false, false, false}},
+				} {
+					flag[0] = test.flag
+					require.NoError(t, c.result.PreExtendAndReset(c.fnLength))
+					require.NoError(t, tc.fn(c.parameters, c.result, proc, c.fnLength, nil))
+					require.Equal(t, test.want, vector.MustFixedColWithTypeCheck[bool](c.result.GetResultVector()), "sorted=%v flag=%d", sorted, test.flag)
+				}
+			}
+			// SQL NULL constants have no physical value at index zero.
+			c.parameters[3].Free(proc.Mp())
+			c.parameters[3] = vector.NewConstNull(types.T_uint8.ToType(), c.fnLength, proc.Mp())
+			require.NoError(t, c.result.PreExtendAndReset(c.fnLength))
+			require.NoError(t, tc.fn(c.parameters, c.result, proc, c.fnLength, nil))
+			require.Equal(t, c.fnLength, c.result.GetResultVector().GetNulls().Count())
+		})
+	}
 }
