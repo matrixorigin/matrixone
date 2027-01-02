@@ -159,166 +159,65 @@ func TestAllocateIDByKeyWithRequestID(t *testing.T) {
 }
 
 func TestHAKeeperClientMethodsRejectContextWithoutDeadline(t *testing.T) {
-	fn := func(t *testing.T, s *Service) {
-		cfg := HAKeeperClientConfig{
-			ServiceAddresses: []string{s.cfg.LogServiceServiceAddr()},
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-
-		cnClient, err := NewCNHAKeeperClient(ctx, "", cfg)
-		require.NoError(t, err)
-		defer func() {
-			assert.NoError(t, cnClient.Close())
-		}()
-		tnClient, err := NewTNHAKeeperClient(ctx, "", cfg)
-		require.NoError(t, err)
-		defer func() {
-			assert.NoError(t, tnClient.Close())
-		}()
-		logClient, err := NewLogHAKeeperClient(ctx, "", cfg)
-		require.NoError(t, err)
-		defer func() {
-			assert.NoError(t, logClient.Close())
-		}()
-		proxyClient, err := NewProxyHAKeeperClient(ctx, "", cfg)
-		require.NoError(t, err)
-		defer func() {
-			assert.NoError(t, proxyClient.Close())
-		}()
-
-		tests := []struct {
-			name string
-			fn   func(context.Context) error
-		}{
-			{
-				name: "CheckLogServiceHealth",
-				fn:   cnClient.CheckLogServiceHealth,
-			},
-			{
-				name: "GetClusterDetails",
-				fn: func(ctx context.Context) error {
-					_, err := cnClient.GetClusterDetails(ctx)
-					return err
-				},
-			},
-			{
-				name: "GetClusterState",
-				fn: func(ctx context.Context) error {
-					_, err := cnClient.GetClusterState(ctx)
-					return err
-				},
-			},
-			{
-				name: "AllocateID",
-				fn: func(ctx context.Context) error {
-					_, err := cnClient.AllocateID(ctx)
-					return err
-				},
-			},
-			{
-				name: "AllocateIDByKey",
-				fn: func(ctx context.Context) error {
-					_, err := cnClient.AllocateIDByKey(ctx, "test-key")
-					return err
-				},
-			},
-			{
-				name: "AllocateIDByKeyWithBatch",
-				fn: func(ctx context.Context) error {
-					_, err := cnClient.AllocateIDByKeyWithBatch(ctx, "test-key-batch", 2)
-					return err
-				},
-			},
-			{
-				name: "SendCNHeartbeat",
-				fn: func(ctx context.Context) error {
-					_, err := cnClient.SendCNHeartbeat(ctx, pb.CNStoreHeartbeat{})
-					return err
-				},
-			},
-			{
-				name: "UpdateNonVotingReplicaNum",
-				fn: func(ctx context.Context) error {
-					return cnClient.UpdateNonVotingReplicaNum(ctx, 1)
-				},
-			},
-			{
-				name: "UpdateNonVotingLocality",
-				fn: func(ctx context.Context) error {
-					return cnClient.UpdateNonVotingLocality(ctx, pb.Locality{})
-				},
-			},
-			{
-				name: "GetBackupData",
-				fn: func(ctx context.Context) error {
-					_, err := cnClient.GetBackupData(ctx)
-					return err
-				},
-			},
-			{
-				name: "SendTNHeartbeat",
-				fn: func(ctx context.Context) error {
-					_, err := tnClient.SendTNHeartbeat(ctx, pb.TNStoreHeartbeat{})
-					return err
-				},
-			},
-			{
-				name: "SendLogHeartbeat",
-				fn: func(ctx context.Context) error {
-					_, err := logClient.SendLogHeartbeat(ctx, pb.LogStoreHeartbeat{})
-					return err
-				},
-			},
-			{
-				name: "GetCNState",
-				fn: func(ctx context.Context) error {
-					_, err := proxyClient.GetCNState(ctx)
-					return err
-				},
-			},
-			{
-				name: "UpdateCNLabel",
-				fn: func(ctx context.Context) error {
-					return proxyClient.UpdateCNLabel(ctx, pb.CNStoreLabel{})
-				},
-			},
-			{
-				name: "UpdateCNWorkState",
-				fn: func(ctx context.Context) error {
-					return proxyClient.UpdateCNWorkState(ctx, pb.CNWorkState{})
-				},
-			},
-			{
-				name: "PatchCNStore",
-				fn: func(ctx context.Context) error {
-					return proxyClient.PatchCNStore(ctx, pb.CNStateLabel{})
-				},
-			},
-			{
-				name: "DeleteCNStore",
-				fn: func(ctx context.Context) error {
-					return proxyClient.DeleteCNStore(ctx, pb.DeleteCNStore{})
-				},
-			},
-			{
-				name: "SendProxyHeartbeat",
-				fn: func(ctx context.Context) error {
-					_, err := proxyClient.SendProxyHeartbeat(ctx, pb.ProxyHeartbeat{})
-					return err
-				},
-			},
-		}
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				require.NotPanics(t, func() {
-					err := tt.fn(context.Background())
-					require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
-				})
-			})
-		}
+	// Admission must fail before any transport or cached ID can be used.
+	c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
+	c.alloc.shared = allocID{nextID: 1, lastID: 2}
+	c.alloc.byKey = map[string]*allocID{"test-key": {nextID: 1, lastID: 2}}
+	for _, tc := range []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{"CheckLogServiceHealth", func(ctx context.Context) error { return c.CheckLogServiceHealth(ctx) }},
+		{"GetClusterDetails", func(ctx context.Context) error { _, err := c.GetClusterDetails(ctx); return err }},
+		{"GetClusterState", func(ctx context.Context) error { _, err := c.GetClusterState(ctx); return err }},
+		{"AllocateID", func(ctx context.Context) error { _, err := c.AllocateID(ctx); return err }},
+		{"AllocateIDByKey", func(ctx context.Context) error { _, err := c.AllocateIDByKey(ctx, "test-key"); return err }},
+		{"AllocateIDByKeyWithBatch", func(ctx context.Context) error {
+			_, err := c.AllocateIDByKeyWithBatch(ctx, "test-key-batch", 2)
+			return err
+		}},
+		{"SendCNHeartbeat", func(ctx context.Context) error { _, err := c.SendCNHeartbeat(ctx, pb.CNStoreHeartbeat{}); return err }},
+		{"UpdateNonVotingReplicaNum", func(ctx context.Context) error { return c.UpdateNonVotingReplicaNum(ctx, 1) }},
+		{"UpdateNonVotingLocality", func(ctx context.Context) error { return c.UpdateNonVotingLocality(ctx, pb.Locality{}) }},
+		{"GetBackupData", func(ctx context.Context) error { _, err := c.GetBackupData(ctx); return err }},
+		{"SendTNHeartbeat", func(ctx context.Context) error { _, err := c.SendTNHeartbeat(ctx, pb.TNStoreHeartbeat{}); return err }},
+		{"SendLogHeartbeat", func(ctx context.Context) error { _, err := c.SendLogHeartbeat(ctx, pb.LogStoreHeartbeat{}); return err }},
+		{"GetCNState", func(ctx context.Context) error { _, err := c.GetCNState(ctx); return err }},
+		{"UpdateCNLabel", func(ctx context.Context) error { return c.UpdateCNLabel(ctx, pb.CNStoreLabel{}) }},
+		{"UpdateCNWorkState", func(ctx context.Context) error { return c.UpdateCNWorkState(ctx, pb.CNWorkState{}) }},
+		{"PatchCNStore", func(ctx context.Context) error { return c.PatchCNStore(ctx, pb.CNStateLabel{}) }},
+		{"DeleteCNStore", func(ctx context.Context) error { return c.DeleteCNStore(ctx, pb.DeleteCNStore{}) }},
+		{"SendProxyHeartbeat", func(ctx context.Context) error { _, err := c.SendProxyHeartbeat(ctx, pb.ProxyHeartbeat{}); return err }},
+		{"AllocateIDByKeyWithRequestID", func(ctx context.Context) error {
+			_, err := c.AllocateIDByKeyWithRequestID(ctx, "key", 1, "request")
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, ctx := range []context.Context{nil, context.Background()} {
+				err := tc.call(ctx)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+			}
+		})
 	}
-	runServiceTest(t, true, true, fn)
+	require.Nil(t, c.mu.client)
+	require.Equal(t, uint64(1), c.alloc.shared.nextID)
+	require.Equal(t, uint64(1), c.alloc.byKey["test-key"].nextID)
+}
+
+func TestHAKeeperRequestCancellationKeepsClient(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c := &managedHAKeeperClient{}
+	c.mu.client = &hakeeperClient{}
+	calls := 0
+	err := c.do(ctx, func(*hakeeperClient) error {
+		calls++
+		return context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, calls)
+	require.NotNil(t, c.mu.client)
 }
 
 func TestHAKeeperClientsCanBeCreatedWithRetry(t *testing.T) {

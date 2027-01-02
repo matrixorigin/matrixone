@@ -430,66 +430,50 @@ func (c *managedHAKeeperClient) CheckLogServiceHealth(ctx context.Context) error
 	}
 }
 
-func (c *managedHAKeeperClient) GetClusterDetails(ctx context.Context) (pb.ClusterDetails, error) {
+// do retries preparation and RPC failures under the caller's deadline.
+// Only a failed RPC can invalidate the client that served it. A late failure
+// must not close a newer connection installed by a concurrent caller.
+func (c *managedHAKeeperClient) do(ctx context.Context, call func(*hakeeperClient) error) error {
 	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return pb.ClusterDetails{}, err
+		return err
 	}
 	for {
 		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return pb.ClusterDetails{}, err
+		if err == nil {
+			err = call(client)
+			if err == nil {
+				return nil
+			}
+			if shouldResetHAKeeperClient(err) {
+				if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
+					// Keep the original request error if cleanup also fails.
+					return err
 				}
-				continue
-			}
-			return pb.ClusterDetails{}, err
-		}
-		cd, err := client.getClusterDetails(ctx)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return pb.ClusterDetails{}, err
 			}
 		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return pb.ClusterDetails{}, err
-			}
-			continue
+		if !c.isRetryableError(err) {
+			return err
 		}
-		return cd, err
+		if err := c.waitRetry(ctx, err); err != nil {
+			return err
+		}
 	}
 }
 
-func (c *managedHAKeeperClient) GetClusterState(ctx context.Context) (pb.CheckerState, error) {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return pb.CheckerState{}, err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return pb.CheckerState{}, err
-				}
-				continue
-			}
-			return pb.CheckerState{}, err
-		}
-		s, err := client.getClusterState(ctx)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return pb.CheckerState{}, err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return pb.CheckerState{}, err
-			}
-			continue
-		}
-		return s, err
-	}
+func (c *managedHAKeeperClient) GetClusterDetails(ctx context.Context) (result pb.ClusterDetails, err error) {
+	err = c.do(ctx, func(client *hakeeperClient) error {
+		result, err = client.getClusterDetails(ctx)
+		return err
+	})
+	return result, err
+}
+
+func (c *managedHAKeeperClient) GetClusterState(ctx context.Context) (result pb.CheckerState, err error) {
+	err = c.do(ctx, func(client *hakeeperClient) error {
+		result, err = client.getClusterState(ctx)
+		return err
+	})
+	return result, err
 }
 
 func (c *managedHAKeeperClient) AllocateID(ctx context.Context) (uint64, error) {
@@ -646,401 +630,101 @@ func (c *managedHAKeeperClient) reserveIDs(ctx context.Context, key string, batc
 }
 
 func (c *managedHAKeeperClient) SendCNHeartbeat(ctx context.Context,
-	hb pb.CNStoreHeartbeat) (pb.CommandBatch, error) {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return pb.CommandBatch{}, err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return pb.CommandBatch{}, err
-				}
-				continue
-			}
-			return pb.CommandBatch{}, err
-		}
-		result, err := client.sendCNHeartbeat(ctx, hb)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return pb.CommandBatch{}, err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return pb.CommandBatch{}, err
-			}
-			continue
-		}
-		return result, err
-	}
+	hb pb.CNStoreHeartbeat) (result pb.CommandBatch, err error) {
+	err = c.do(ctx, func(client *hakeeperClient) error {
+		result, err = client.sendCNHeartbeat(ctx, hb)
+		return err
+	})
+	return result, err
 }
 
 func (c *managedHAKeeperClient) SendTNHeartbeat(ctx context.Context,
-	hb pb.TNStoreHeartbeat) (pb.CommandBatch, error) {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return pb.CommandBatch{}, err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return pb.CommandBatch{}, err
-				}
-				continue
-			}
-			return pb.CommandBatch{}, err
-		}
-		cb, err := client.sendTNHeartbeat(ctx, hb)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return pb.CommandBatch{}, err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return pb.CommandBatch{}, err
-			}
-			continue
-		}
-		return cb, err
-	}
+	hb pb.TNStoreHeartbeat) (result pb.CommandBatch, err error) {
+	err = c.do(ctx, func(client *hakeeperClient) error {
+		result, err = client.sendTNHeartbeat(ctx, hb)
+		return err
+	})
+	return result, err
 }
 
 func (c *managedHAKeeperClient) SendLogHeartbeat(ctx context.Context,
-	hb pb.LogStoreHeartbeat) (pb.CommandBatch, error) {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return pb.CommandBatch{}, err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return pb.CommandBatch{}, err
-				}
-				continue
-			}
-			return pb.CommandBatch{}, err
-		}
-		cb, err := client.sendLogHeartbeat(ctx, hb)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return pb.CommandBatch{}, err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return pb.CommandBatch{}, err
-			}
-			continue
-		}
-		return cb, err
-	}
+	hb pb.LogStoreHeartbeat) (result pb.CommandBatch, err error) {
+	err = c.do(ctx, func(client *hakeeperClient) error {
+		result, err = client.sendLogHeartbeat(ctx, hb)
+		return err
+	})
+	return result, err
 }
 
 // GetCNState implements the ProxyHAKeeperClient interface.
-func (c *managedHAKeeperClient) GetCNState(ctx context.Context) (pb.CNState, error) {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return pb.CNState{}, err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return pb.CNState{}, err
-				}
-				continue
-			}
-			return pb.CNState{}, err
-		}
-		s, err := client.getCNState(ctx)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return pb.CNState{}, err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return pb.CNState{}, err
-			}
-			continue
-		}
-		return s, err
-	}
+func (c *managedHAKeeperClient) GetCNState(ctx context.Context) (result pb.CNState, err error) {
+	err = c.do(ctx, func(client *hakeeperClient) error {
+		result, err = client.getCNState(ctx)
+		return err
+	})
+	return result, err
 }
 
 // UpdateCNLabel implements the ProxyHAKeeperClient interface.
 func (c *managedHAKeeperClient) UpdateCNLabel(
 	ctx context.Context, label pb.CNStoreLabel,
 ) error {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return err
-				}
-				continue
-			}
-			return err
-		}
-		err = client.updateCNLabel(ctx, label)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return err
-			}
-			continue
-		}
-		return err
-	}
+	return c.do(ctx, func(client *hakeeperClient) error { return client.updateCNLabel(ctx, label) })
 }
 
 // UpdateCNWorkState implements the ProxyHAKeeperClient interface.
 func (c *managedHAKeeperClient) UpdateCNWorkState(
 	ctx context.Context, state pb.CNWorkState,
 ) error {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return err
-				}
-				continue
-			}
-			return err
-		}
-		err = client.updateCNWorkState(ctx, state)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return err
-			}
-			continue
-		}
-		return err
-	}
+	return c.do(ctx, func(client *hakeeperClient) error { return client.updateCNWorkState(ctx, state) })
 }
 
 // PatchCNStore implements the ProxyHAKeeperClient interface.
 func (c *managedHAKeeperClient) PatchCNStore(
 	ctx context.Context, stateLabel pb.CNStateLabel,
 ) error {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return err
-				}
-				continue
-			}
-			return err
-		}
-		err = client.patchCNStore(ctx, stateLabel)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return err
-			}
-			continue
-		}
-		return err
-	}
+	return c.do(ctx, func(client *hakeeperClient) error { return client.patchCNStore(ctx, stateLabel) })
 }
 
 // DeleteCNStore implements the ProxyHAKeeperClient interface.
 func (c *managedHAKeeperClient) DeleteCNStore(
 	ctx context.Context, cnStore pb.DeleteCNStore,
 ) error {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return err
-				}
-				continue
-			}
-			return err
-		}
-		err = client.deleteCNStore(ctx, cnStore)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return err
-			}
-			continue
-		}
-		return err
-	}
+	return c.do(ctx, func(client *hakeeperClient) error { return client.deleteCNStore(ctx, cnStore) })
 }
 
 // SendProxyHeartbeat implements the ProxyHAKeeperClient interface.
 func (c *managedHAKeeperClient) SendProxyHeartbeat(
 	ctx context.Context, hb pb.ProxyHeartbeat,
-) (pb.CommandBatch, error) {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return pb.CommandBatch{}, err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return pb.CommandBatch{}, err
-				}
-				continue
-			}
-			return pb.CommandBatch{}, err
-		}
-		cb, err := client.sendProxyHeartbeat(ctx, hb)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return pb.CommandBatch{}, err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return pb.CommandBatch{}, err
-			}
-			continue
-		}
-		return cb, err
-	}
+) (result pb.CommandBatch, err error) {
+	err = c.do(ctx, func(client *hakeeperClient) error {
+		result, err = client.sendProxyHeartbeat(ctx, hb)
+		return err
+	})
+	return result, err
 }
 
 // GetBackupData implements the BRHAKeeperClient interface.
-func (c *managedHAKeeperClient) GetBackupData(ctx context.Context) ([]byte, error) {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return nil, err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			return nil, err
-		}
-		s, err := client.getBackupData(ctx)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return nil, err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		return s, err
-	}
+func (c *managedHAKeeperClient) GetBackupData(ctx context.Context) (result []byte, err error) {
+	err = c.do(ctx, func(client *hakeeperClient) error {
+		result, err = client.getBackupData(ctx)
+		return err
+	})
+	return result, err
 }
 
 // UpdateNonVotingReplicaNum implements the CNHAKeeperClient interface.
 func (c *managedHAKeeperClient) UpdateNonVotingReplicaNum(
 	ctx context.Context, num uint64,
 ) error {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return err
-				}
-				continue
-			}
-			return err
-		}
-		err = client.updateNonVotingReplicaNum(ctx, num)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return err
-			}
-			continue
-		}
-		return err
-	}
+	return c.do(ctx, func(client *hakeeperClient) error { return client.updateNonVotingReplicaNum(ctx, num) })
 }
 
 // UpdateNonVotingLocality implements the CNHAKeeperClient interface.
 func (c *managedHAKeeperClient) UpdateNonVotingLocality(
 	ctx context.Context, locality pb.Locality,
 ) error {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return err
-	}
-	for {
-		client, err := c.getPreparedClient(ctx)
-		if err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetry(ctx, err); err != nil {
-					return err
-				}
-				continue
-			}
-			return err
-		}
-		err = client.updateNonVotingLocality(ctx, locality)
-		if shouldResetHAKeeperClient(err) {
-			if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
-				return err
-			}
-		}
-		if c.isRetryableError(err) {
-			if err := c.waitRetry(ctx, err); err != nil {
-				return err
-			}
-			continue
-		}
-		return err
-	}
+	return c.do(ctx, func(client *hakeeperClient) error { return client.updateNonVotingLocality(ctx, locality) })
 }
 
 func (c *managedHAKeeperClient) isRetryableError(err error) bool {
@@ -1496,10 +1180,7 @@ func (c *hakeeperClient) updateCNLabel(ctx context.Context, label pb.CNStoreLabe
 		CNStoreLabel: &label,
 	}
 	_, err := c.request(ctx, req)
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 func (c *hakeeperClient) updateCNWorkState(ctx context.Context, state pb.CNWorkState) error {
@@ -1508,10 +1189,7 @@ func (c *hakeeperClient) updateCNWorkState(ctx context.Context, state pb.CNWorkS
 		CNWorkState: &state,
 	}
 	_, err := c.request(ctx, req)
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 func (c *hakeeperClient) patchCNStore(ctx context.Context, stateLabel pb.CNStateLabel) error {
@@ -1520,10 +1198,7 @@ func (c *hakeeperClient) patchCNStore(ctx context.Context, stateLabel pb.CNState
 		CNStateLabel: &stateLabel,
 	}
 	_, err := c.request(ctx, req)
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 func (c *hakeeperClient) deleteCNStore(ctx context.Context, cnStore pb.DeleteCNStore) error {
@@ -1532,10 +1207,7 @@ func (c *hakeeperClient) deleteCNStore(ctx context.Context, cnStore pb.DeleteCNS
 		DeleteCNStore: &cnStore,
 	}
 	_, err := c.request(ctx, req)
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 func (c *hakeeperClient) sendProxyHeartbeat(
@@ -1558,10 +1230,7 @@ func (c *hakeeperClient) updateNonVotingReplicaNum(ctx context.Context, num uint
 		NonVotingReplicaNum: num,
 	}
 	_, err := c.request(ctx, req)
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 func (c *hakeeperClient) updateNonVotingLocality(
@@ -1572,10 +1241,7 @@ func (c *hakeeperClient) updateNonVotingLocality(
 		NonVotingLocality: &locality,
 	}
 	_, err := c.request(ctx, req)
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 func (c *hakeeperClient) checkIsHAKeeper(ctx context.Context) (bool, error) {
