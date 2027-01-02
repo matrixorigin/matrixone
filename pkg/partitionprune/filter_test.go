@@ -1200,6 +1200,34 @@ func boundListPartitions(t *testing.T, key string) partition.PartitionMetadata {
 	return meta
 }
 
+func TestListFilterNullableFoldedIN(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	proc := process.NewTopProcess(t.Context(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	defer proc.Free()
+	// Partition 0 holds 1 and 2. Partition 1 holds 3.
+	meta := boundListPartitions(t, "a")
+	for _, tc := range []struct {
+		values []int32
+		want   []int
+	}{
+		{[]int32{3, 0, 2}, []int{0, 1}},
+		{[]int32{3, 0, 3}, []int{1}},
+		{[]int32{2, 0, 2}, []int{0}},
+	} {
+		v := vector.NewVec(types.T_int32.ToType())
+		require.NoError(t, vector.AppendFixedList(v, tc.values, []bool{false, true, false}, mp))
+		data, err := v.MarshalBinary()
+		v.Free(mp)
+		require.NoError(t, err)
+		expr := newTestValuesInExpr("a")
+		expr.GetF().Args[1] = &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{Data: data}}}
+		got, err := Filter(proc, []*plan.Expr{expr}, meta)
+		require.NoError(t, err)
+		require.ElementsMatch(t, tc.want, got, "IN (%d, NULL, %d)", tc.values[0], tc.values[2])
+	}
+}
+
 func TestListFilterBoundValues(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
 	proc := process.NewTopProcess(t.Context(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)

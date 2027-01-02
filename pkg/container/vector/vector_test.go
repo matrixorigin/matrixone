@@ -2551,19 +2551,59 @@ func TestInplaceVarlenByteOrdering(t *testing.T) {
 	}
 }
 
+func TestSortAndCompactPreservesRowMetadata(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	typ := types.T_int64.ToType()
+	for _, grouping := range []bool{false, true} {
+		v := NewVec(typ)
+		require.NoError(t, AppendFixedList(v, []int64{3, 0, 2, 2}, nil, mp))
+		if grouping {
+			v.GetGrouping().Set(1)
+		} else {
+			v.GetNulls().Set(1)
+		}
+		before, err := v.MarshalBinary()
+		require.NoError(t, err)
+		v.InplaceSortAndCompact()
+		after, err := v.MarshalBinary()
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+		require.False(t, v.GetSorted())
+		require.Equal(t, grouping, v.GetGrouping().Contains(1))
+		require.Equal(t, !grouping, v.IsNull(1))
+		v.Free(mp)
+	}
+	constant, err := NewConstFixed(typ, int64(7), 8, mp)
+	require.NoError(t, err)
+	constant.InplaceSortAndCompact()
+	require.Equal(t, 8, constant.Length())
+	require.True(t, constant.GetSorted())
+	constant.Free(mp)
+	null := NewConstNull(typ, 8, mp)
+	null.InplaceSortAndCompact()
+	require.True(t, null.IsConstNull())
+	require.Equal(t, 8, null.Length())
+	null.Free(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
 func TestSortAndCompact(t *testing.T) {
 	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
 	v := NewVec(types.New(types.T_array_float32, 4, 0))
 	err := AppendArrayList(v, [][]float32{{1, 2, 3, 0}, {1, 2, 3, 0}}, nil, mp)
 	require.NoError(t, err)
 	v.InplaceSortAndCompact()
-	require.Equal(t, v.length, 1)
+	require.Equal(t, 1, v.Length())
+	v.Free(mp)
 
 	v = NewVec(types.New(types.T_array_float64, 4, 0))
 	err = AppendArrayList(v, [][]float64{{1.1, 2, 3, 0}, {1.1, 2, 3, 0}}, nil, mp)
 	require.NoError(t, err)
 	v.InplaceSortAndCompact()
-	require.Equal(t, v.length, 1)
+	require.Equal(t, 1, v.Length())
+	v.Free(mp)
 
 	v = NewVec(types.T_geometry.ToType())
 	err = AppendBytesList(v, [][]byte{[]byte("POINT(2 2)"), []byte("POINT(1 1)"), []byte("POINT(1 1)")}, nil, mp)
