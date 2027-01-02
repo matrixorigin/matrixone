@@ -2964,3 +2964,21 @@ func TestAlterTinyIntDisplayWidthWithForeignKey(t *testing.T) {
 		}
 	}
 }
+
+func TestReindexRequiresStoredAlgorithm(t *testing.T) {
+	for _, algo := range []string{"hnsw", "ivfflat", "ivfpq", "cagra", "fulltext2"} {
+		t.Run(algo, func(t *testing.T) {
+			mock := newTestOptimizer(t)
+			mock.ctxt.tables["t1"].Indexes = []*plan.IndexDef{{IndexName: "MixedIdx", IndexAlgo: algo, Parts: []string{"a"}, TableExist: true}}
+			const stmt = "ALTER TABLE t1 ALTER REINDEX mixedidx "
+			wrong := "ivfflat"
+			if algo == wrong {
+				wrong = "hnsw"
+			}
+			_, err := buildSingleStmt(mock, t, stmt+wrong)
+			require.ErrorContains(t, err, "REINDEX 'MixedIdx' specifies")
+			p := mustBuildAndCopy(t, mock, stmt+algo)
+			require.Equal(t, "MixedIdx", p.GetDdl().GetAlterTable().Actions[0].GetAlterReindex().IndexName)
+		})
+	}
+}

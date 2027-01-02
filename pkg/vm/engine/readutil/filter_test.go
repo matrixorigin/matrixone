@@ -22,7 +22,6 @@ import (
 	"math/rand"
 	"slices"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -377,25 +376,19 @@ func foldExpressionForTest(t *testing.T, proc *process.Process, expr *plan.Expr)
 	t.Helper()
 	var executors []colexec.ExpressionExecutor
 	_, err := plan2.ReplaceFoldExpr(proc, expr, &executors)
+	for _, executor := range executors {
+		if executor != nil {
+			t.Cleanup(executor.Free)
+		}
+	}
 	require.NoError(t, err)
 	require.NoError(t, plan2.EvalFoldExpr(proc, expr, &executors))
-	for _, executor := range executors {
-		t.Cleanup(executor.Free)
-	}
 }
 
 func Test_ConstructBasePKFilter(t *testing.T) {
 	m := mpool.MustNew(t.Name())
 	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
-	var needFreeVecs []*vector.Vector
-	var exes []colexec.ExpressionExecutor
 	t.Cleanup(func() {
-		for _, exe := range exes {
-			exe.Free()
-		}
-		for _, vec := range needFreeVecs {
-			vec.Free(m)
-		}
 		proc.GetFileService().Close(proc.Ctx)
 		proc.Free()
 		require.Zero(t, m.CurrNB())
@@ -457,723 +450,119 @@ func Test_ConstructBasePKFilter(t *testing.T) {
 			})
 		}
 	})
-	exprStrings := []string{
-		"a=10",
-		"a=20 and a=10",
-		"30=a and 20=a", // 3
-		"a in (1,2)",
-		"b=40 and a=50", // 5
-		"a=60 or b=70",
-		"b=80 and c=90", // 7
-		"a=60 or a=70",
-		"a=60 or (a in (70,80))", // 9
-		"(a=10 or b=20) or a=30",
-		"(a=10 or b=20) and a=30", // 11
-		"(b=10 and a=20) or a=30",
-
-		"a>=1 and a<=3", // 13
-		"a>1 and a<=3",
-		"a>=1 and a<3", // 15
-		"a>1 and a<3",
-
-		"a>=1 or a<=3", // 17
-		"a>1 or a<=3",
-		"a>=1 or a<3", // 19
-		"a>1 or a<3",
-
-		"a>1 and a>3", // 21
-		"a>=1 and a>3",
-		"a>=1 and a>=3", // 23
-		"a>1 and a>=3",
-
-		"a>1 or a>3", // 25
-		"a>=1 or a>3",
-		"a>=1 or a>=3", //27
-		"a>1 or a>=3",
-
-		"a<1 and a<3", // 29
-		"a<=1 and a<3",
-		"a<=1 and a<=3", // 31
-		"a<1 and a<=3",
-
-		"a<1 or a<3", // 33
-		"a<=1 or a<3",
-		"a<=1 or a<=3", // 35
-		"a<1 or a<=3",
-
-		"a<10 and a=5", // 37
-		"a<10 and a=15",
-		"a>10 and a=5", // 39
-		"a>10 and a=15",
-		"a>=10 and a=10", // 41
-		"a<=10 and a=10",
-
-		"a<10 or a=5", // 43
-		"a<10 or a=15",
-		"a>10 or a=5", // 45
-		"a>10 or a=15",
-		"a>=10 or a=10", // 47
-		"a<=10 or a=10",
-
-		"a<99", // 49
-		"a<=99",
-		"a>99", // 51
-		"a>=99",
+	table := &plan.TableDef{
+		Name: "test", Pkey: &plan.PrimaryKeyDef{Names: []string{"a"}, PkeyColName: "a"},
 	}
-
-	encodeVal := func(val int64) []byte {
-		return types.EncodeInt64(&val)
+	for _, name := range []string{"a", "b", "c"} {
+		table.Cols = append(table.Cols, &plan.ColDef{Name: name, Typ: plan.Type{Id: int32(types.T_int64)}})
 	}
-	encodeVec := func(vals []int64) *vector.Vector {
-		vec := vector.NewVec(types.T_int64.ToType(), m)
-		for i := range vals {
-			vector.AppendFixed(vec, vals[i], false, m)
-		}
-
-		needFreeVecs = append(needFreeVecs, vec)
-		//bb, err := vec.MarshalBinary()
-		//require.Nil(t, err)
-		//vec.Free(m)
-
-		return vec
+	column := func(pos int32) *plan.Expr { return MakeColExprForTest(pos, types.T_int64) }
+	compare := func(pos int32, op string, n int64) *plan.Expr {
+		return MakeFunctionExprForTest(op, []*plan.Expr{column(pos), plan2.MakePlan2Int64ConstExprWithType(n)})
 	}
-
-	filters := []BasePKFilter{
-		// "a=10",
-		{Op: function.EQUAL, Valid: true, LB: encodeVal(10)},
-		{Valid: true, Op: function.EQUAL, LB: encodeVal(20)},
-		{Valid: true, Op: function.EQUAL, LB: encodeVal(30)}, // 3
-		{Op: function.IN, Valid: true, Vec: encodeVec([]int64{1, 2})},
-		// "b=40 and a=50",
-		{Valid: true, Op: function.EQUAL, LB: encodeVal(50)}, // 5
-		{Valid: false},
-		{Valid: false}, // 7
-		{Valid: false},
-		{Valid: false}, // 9
-		{Valid: false},
-		{Valid: true, Op: function.EQUAL, LB: encodeVal(30)}, // 11
-		{Valid: false},
-
-		// "a>=1 and a<=3",
-		{Valid: true, Op: function.BETWEEN, LB: encodeVal(1), UB: encodeVal(3)}, //13
-		{Valid: true, Op: RangeLeftOpen, LB: encodeVal(1), UB: encodeVal(3)},
-		{Valid: true, Op: RangeRightOpen, LB: encodeVal(1), UB: encodeVal(3)}, //15
-		{Valid: true, Op: RangeBothOpen, LB: encodeVal(1), UB: encodeVal(3)},
-
-		{Valid: false}, // 17
-		{Valid: false},
-		{Valid: false}, // 19
-		{Valid: false},
-
-		{Valid: true, Op: function.GREAT_THAN, LB: encodeVal(3)}, // 21
-		{Valid: true, Op: function.GREAT_THAN, LB: encodeVal(3)},
-		{Valid: true, Op: function.GREAT_EQUAL, LB: encodeVal(3)}, // 23
-		{Valid: true, Op: function.GREAT_EQUAL, LB: encodeVal(3)},
-
-		{Valid: true, Op: function.GREAT_THAN, LB: encodeVal(1)}, // 25
-		{Valid: true, Op: function.GREAT_EQUAL, LB: encodeVal(1)},
-		{Valid: true, Op: function.GREAT_EQUAL, LB: encodeVal(1)}, // 27
-		{Valid: true, Op: function.GREAT_THAN, LB: encodeVal(1)},
-
-		{Valid: true, Op: function.LESS_THAN, LB: encodeVal(1)}, // 29
-		{Valid: true, Op: function.LESS_EQUAL, LB: encodeVal(1)},
-		{Valid: true, Op: function.LESS_EQUAL, LB: encodeVal(1)}, // 31
-		{Valid: true, Op: function.LESS_THAN, LB: encodeVal(1)},
-
-		{Valid: true, Op: function.LESS_THAN, LB: encodeVal(3)}, // 33
-		{Valid: true, Op: function.LESS_THAN, LB: encodeVal(3)},
-		{Valid: true, Op: function.LESS_EQUAL, LB: encodeVal(3)}, // 35
-		{Valid: true, Op: function.LESS_EQUAL, LB: encodeVal(3)},
-
-		{Valid: true, Op: function.EQUAL, LB: encodeVal(5)}, // 37
-		{Valid: true, Op: function.LESS_THAN, LB: encodeVal(10)},
-		{Valid: true, Op: function.GREAT_THAN, LB: encodeVal(10)}, // 39
-		{Valid: true, Op: function.EQUAL, LB: encodeVal(15)},
-		{Valid: true, Op: function.EQUAL, LB: encodeVal(10)}, // 41
-		{Valid: true, Op: function.EQUAL, LB: encodeVal(10)},
-
-		{Valid: true, Op: function.LESS_THAN, LB: encodeVal(10)}, // 43
-		{Valid: false},
-		{Valid: false}, // 45
-		{Valid: true, Op: function.GREAT_THAN, LB: encodeVal(10)},
-		{Valid: true, Op: function.GREAT_EQUAL, LB: encodeVal(10)}, // 47
-		{Valid: true, Op: function.LESS_EQUAL, LB: encodeVal(10)},
-
-		{Valid: true, Op: function.LESS_THAN, LB: encodeVal(99)}, // 49
-		{Valid: true, Op: function.LESS_EQUAL, LB: encodeVal(99)},
-		{Valid: true, Op: function.GREAT_THAN, LB: encodeVal(99)}, // 51
-		{Valid: true, Op: function.GREAT_EQUAL, LB: encodeVal(99)},
+	pk := func(op string, n int64) *plan.Expr { return compare(0, op, n) }
+	reversed := func(n int64) *plan.Expr {
+		return MakeFunctionExprForTest("=", []*plan.Expr{plan2.MakePlan2Int64ConstExprWithType(n), column(0)})
 	}
-
-	exprs := []*plan.Expr{
-		// a=10
-		MakeFunctionExprForTest("=", []*plan.Expr{
-			MakeColExprForTest(0, types.T_int64),
-			plan2.MakePlan2Int64ConstExprWithType(10),
-		}),
-		// a=20 and a=10
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(20),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-		}),
-		// 30=a and 20=a
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				plan2.MakePlan2Int64ConstExprWithType(30),
-				MakeColExprForTest(0, types.T_int64),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				plan2.MakePlan2Int64ConstExprWithType(20),
-				MakeColExprForTest(0, types.T_int64),
-			}),
-		}),
-		// a in (1,2)
-		MakeInExprForTest[int64](
-			MakeColExprForTest(0, types.T_int64),
-			[]int64{1, 2},
-			types.T_int64,
-			m,
-		),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(1, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(40),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(50),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(60),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(1, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(70),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(1, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(80),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(2, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(90),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(60),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(70),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(60),
-			}),
-			MakeInExprForTest[int64](
-				MakeColExprForTest(0, types.T_int64),
-				[]int64{70, 80},
-				types.T_int64,
-				m,
-			),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("or", []*plan.Expr{
-				MakeFunctionExprForTest("=", []*plan.Expr{
-					MakeColExprForTest(0, types.T_int64),
-					plan2.MakePlan2Int64ConstExprWithType(10),
-				}),
-				MakeFunctionExprForTest("=", []*plan.Expr{
-					MakeColExprForTest(1, types.T_int64),
-					plan2.MakePlan2Int64ConstExprWithType(20),
-				}),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(30),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("or", []*plan.Expr{
-				MakeFunctionExprForTest("=", []*plan.Expr{
-					MakeColExprForTest(0, types.T_int64),
-					plan2.MakePlan2Int64ConstExprWithType(10),
-				}),
-				MakeFunctionExprForTest("=", []*plan.Expr{
-					MakeColExprForTest(1, types.T_int64),
-					plan2.MakePlan2Int64ConstExprWithType(20),
-				}),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(30),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("and", []*plan.Expr{
-				MakeFunctionExprForTest("=", []*plan.Expr{
-					MakeColExprForTest(1, types.T_int64),
-					plan2.MakePlan2Int64ConstExprWithType(10),
-				}),
-				MakeFunctionExprForTest("=", []*plan.Expr{
-					MakeColExprForTest(0, types.T_int64),
-					plan2.MakePlan2Int64ConstExprWithType(20),
-				}),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(30),
-			}),
-		}),
-
-		// a>=1 and a<=3
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-
-		// a>=1 or a<=3
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-
-		// a>1 and a>3
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-
-		// a>1 or a>3
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-
-		// a<1 and a<3
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-
-		// a<1 or a<3
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(1),
-			}),
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(3),
-			}),
-		}),
-
-		// a<10 and a=5
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(5),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(15),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(5),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(15),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-		}),
-		MakeFunctionExprForTest("and", []*plan.Expr{
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-		}),
-
-		// a<10 or a=5
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(5),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("<", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(15),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(5),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(15),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest(">=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-		}),
-		MakeFunctionExprForTest("or", []*plan.Expr{
-			MakeFunctionExprForTest("<=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-			MakeFunctionExprForTest("=", []*plan.Expr{
-				MakeColExprForTest(0, types.T_int64),
-				plan2.MakePlan2Int64ConstExprWithType(10),
-			}),
-		}),
+	and := func(x, y *plan.Expr) *plan.Expr { return MakeFunctionExprForTest("and", []*plan.Expr{x, y}) }
+	or := func(x, y *plan.Expr) *plan.Expr { return MakeFunctionExprForTest("or", []*plan.Expr{x, y}) }
+	in := func(ns ...int64) *plan.Expr { return MakeInExprForTest[int64](column(0), ns, types.T_int64, m) }
+	type atom struct {
+		op     int
+		lb, ub []byte
+		values []int64
 	}
-
-	tableDef := &plan.TableDef{
-		Name: "test",
-		Pkey: &plan.PrimaryKeyDef{
-			Names: []string{"a"},
-		},
+	one := func(op int, n int64) atom { return atom{op: op, lb: types.EncodeInt64(&n)} }
+	span := func(op int, lo, hi int64) atom {
+		return atom{op: op, lb: types.EncodeInt64(&lo), ub: types.EncodeInt64(&hi)}
 	}
+	list := func(ns ...int64) atom { return atom{op: function.IN, values: ns} }
 
-	tableDef.Cols = append(tableDef.Cols, &plan.ColDef{
-		Name: "a",
-		Typ: plan.Type{
-			Id: int32(types.T_int64),
-		},
-	})
-
-	tableDef.Cols = append(tableDef.Cols, &plan.ColDef{
-		Name: "b",
-		Typ: plan.Type{
-			Id: int32(types.T_int64),
-		},
-	})
-
-	tableDef.Cols = append(tableDef.Cols, &plan.ColDef{
-		Name: "c",
-		Typ: plan.Type{
-			Id: int32(types.T_int64),
-		},
-	})
-
-	tableDef.Pkey.PkeyColName = "a"
-	for _, expr := range exprs {
-		_, err := plan2.ReplaceFoldExpr(proc, expr, &exes)
-		require.NoError(t, err)
-	}
-	for i, expr := range exprs {
-		require.NoError(t, plan2.EvalFoldExpr(proc, expr, &exes))
-
-		BasePKFilter, err := ConstructBasePKFilter(expr, tableDef, proc.Mp())
-		t.Cleanup(BasePKFilter.Cleanup)
-		require.NoError(t, err)
-		if strings.Contains(exprStrings[i], " or ") {
-			continue
-		}
-		require.Equal(t, filters[i].Valid, BasePKFilter.Valid, exprStrings[i])
-		if filters[i].Valid {
-			require.Equal(t, filters[i].Op, BasePKFilter.Op, exprStrings[i])
-			require.Equal(t, filters[i].LB, BasePKFilter.LB, exprStrings[i])
-			require.Equal(t, filters[i].UB, BasePKFilter.UB, exprStrings[i])
-			if filters[i].Vec != nil {
-				require.NotNil(t, BasePKFilter.Vec, exprStrings[i])
-				require.Equal(t, *filters[i].Vec.GetType(), *BasePKFilter.Vec.GetType(), exprStrings[i])
-				require.Equal(t, vector.MustFixedColWithTypeCheck[int64](filters[i].Vec),
-					vector.MustFixedColWithTypeCheck[int64](BasePKFilter.Vec), exprStrings[i])
+	// No expected atoms means the filter must fail open. Multiple atoms
+	// represent a disjunction that cannot be merged into a single bound.
+	check := func(name string, expr *plan.Expr, want ...atom) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			foldExpressionForTest(t, proc, expr)
+			got, err := ConstructBasePKFilter(expr, table, m)
+			defer got.Cleanup()
+			require.NoError(t, err)
+			require.NotEmpty(t, got.String())
+			require.Equal(t, len(want) > 0, got.Valid)
+			parts := got.Disjuncts
+			if len(want) == 1 {
+				require.Empty(t, parts)
+				parts = []BasePKFilter{got}
 			}
-		}
+			require.Len(t, parts, len(want))
+			for i, w := range want {
+				part := parts[i]
+				require.True(t, part.Valid)
+				require.Equal(t, w.op, part.Op)
+				require.Equal(t, w.lb, part.LB)
+				require.Equal(t, w.ub, part.UB)
+				if w.values == nil {
+					require.Nil(t, part.Vec)
+					continue
+				}
+				require.NotNil(t, part.Vec)
+				require.Equal(t, types.T_int64.ToType(), *part.Vec.GetType())
+				require.Equal(t, w.values, vector.MustFixedColWithTypeCheck[int64](part.Vec))
+			}
+		})
 	}
-
+	check("a=10", pk("=", 10), one(function.EQUAL, 10))
+	check("a=20 and a=10", and(pk("=", 20), pk("=", 10)), one(function.EQUAL, 20))
+	check("30=a and 20=a", and(reversed(30), reversed(20)), one(function.EQUAL, 30))
+	check("a in (1,2)", in(1, 2), list(1, 2))
+	check("b=40 and a=50", and(compare(1, "=", 40), pk("=", 50)), one(function.EQUAL, 50))
+	check("a=60 or b=70", or(pk("=", 60), compare(1, "=", 70)))
+	check("b=80 and c=90", and(compare(1, "=", 80), compare(2, "=", 90)))
+	check("a=60 or a=70", or(pk("=", 60), pk("=", 70)), one(function.EQUAL, 60), one(function.EQUAL, 70))
+	check("a=60 or (a in (70,80))", or(pk("=", 60), in(70, 80)), one(function.EQUAL, 60), list(70, 80))
+	check("(a=10 or b=20) or a=30", or(or(pk("=", 10), compare(1, "=", 20)), pk("=", 30)))
+	check("(a=10 or b=20) and a=30", and(or(pk("=", 10), compare(1, "=", 20)), pk("=", 30)), one(function.EQUAL, 30))
+	check("(b=10 and a=20) or a=30", or(and(compare(1, "=", 10), pk("=", 20)), pk("=", 30)), one(function.EQUAL, 20), one(function.EQUAL, 30))
+	check("a>=1 and a<=3", and(pk(">=", 1), pk("<=", 3)), span(function.BETWEEN, 1, 3))
+	check("a>1 and a<=3", and(pk(">", 1), pk("<=", 3)), span(RangeLeftOpen, 1, 3))
+	check("a>=1 and a<3", and(pk(">=", 1), pk("<", 3)), span(RangeRightOpen, 1, 3))
+	check("a>1 and a<3", and(pk(">", 1), pk("<", 3)), span(RangeBothOpen, 1, 3))
+	check("a>=1 or a<=3", or(pk(">=", 1), pk("<=", 3)), one(function.GREAT_EQUAL, 1), one(function.LESS_EQUAL, 3))
+	check("a>1 or a<=3", or(pk(">", 1), pk("<=", 3)), one(function.GREAT_THAN, 1), one(function.LESS_EQUAL, 3))
+	check("a>=1 or a<3", or(pk(">=", 1), pk("<", 3)), one(function.GREAT_EQUAL, 1), one(function.LESS_THAN, 3))
+	check("a>1 or a<3", or(pk(">", 1), pk("<", 3)), one(function.GREAT_THAN, 1), one(function.LESS_THAN, 3))
+	check("a>1 and a>3", and(pk(">", 1), pk(">", 3)), one(function.GREAT_THAN, 3))
+	check("a>=1 and a>3", and(pk(">=", 1), pk(">", 3)), one(function.GREAT_THAN, 3))
+	check("a>=1 and a>=3", and(pk(">=", 1), pk(">=", 3)), one(function.GREAT_EQUAL, 3))
+	check("a>1 and a>=3", and(pk(">", 1), pk(">=", 3)), one(function.GREAT_EQUAL, 3))
+	check("a>1 or a>3", or(pk(">", 1), pk(">", 3)), one(function.GREAT_THAN, 1))
+	check("a>=1 or a>3", or(pk(">=", 1), pk(">", 3)), one(function.GREAT_EQUAL, 1))
+	check("a>=1 or a>=3", or(pk(">=", 1), pk(">=", 3)), one(function.GREAT_EQUAL, 1))
+	check("a>1 or a>=3", or(pk(">", 1), pk(">=", 3)), one(function.GREAT_THAN, 1))
+	check("a<1 and a<3", and(pk("<", 1), pk("<", 3)), one(function.LESS_THAN, 1))
+	check("a<=1 and a<3", and(pk("<=", 1), pk("<", 3)), one(function.LESS_EQUAL, 1))
+	check("a<=1 and a<=3", and(pk("<=", 1), pk("<=", 3)), one(function.LESS_EQUAL, 1))
+	check("a<1 and a<=3", and(pk("<", 1), pk("<=", 3)), one(function.LESS_THAN, 1))
+	check("a<1 or a<3", or(pk("<", 1), pk("<", 3)), one(function.LESS_THAN, 3))
+	check("a<=1 or a<3", or(pk("<=", 1), pk("<", 3)), one(function.LESS_THAN, 3))
+	check("a<=1 or a<=3", or(pk("<=", 1), pk("<=", 3)), one(function.LESS_EQUAL, 3))
+	check("a<1 or a<=3", or(pk("<", 1), pk("<=", 3)), one(function.LESS_EQUAL, 3))
+	check("a<10 and a=5", and(pk("<", 10), pk("=", 5)), one(function.EQUAL, 5))
+	check("a<10 and a=15", and(pk("<", 10), pk("=", 15)), one(function.LESS_THAN, 10))
+	check("a>10 and a=5", and(pk(">", 10), pk("=", 5)), one(function.GREAT_THAN, 10))
+	check("a>10 and a=15", and(pk(">", 10), pk("=", 15)), one(function.EQUAL, 15))
+	check("a>=10 and a=10", and(pk(">=", 10), pk("=", 10)), one(function.EQUAL, 10))
+	check("a<=10 and a=10", and(pk("<=", 10), pk("=", 10)), one(function.EQUAL, 10))
+	check("a<10 or a=5", or(pk("<", 10), pk("=", 5)), one(function.LESS_THAN, 10))
+	check("a<10 or a=15", or(pk("<", 10), pk("=", 15)), one(function.LESS_THAN, 10), one(function.EQUAL, 15))
+	check("a>10 or a=5", or(pk(">", 10), pk("=", 5)), one(function.GREAT_THAN, 10), one(function.EQUAL, 5))
+	check("a>10 or a=15", or(pk(">", 10), pk("=", 15)), one(function.GREAT_THAN, 10))
+	check("a>=10 or a=10", or(pk(">=", 10), pk("=", 10)), one(function.GREAT_EQUAL, 10))
+	check("a<=10 or a=10", or(pk("<=", 10), pk("=", 10)), one(function.LESS_EQUAL, 10))
+	check("a<99", pk("<", 99), one(function.LESS_THAN, 99))
+	check("a<=99", pk("<=", 99), one(function.LESS_EQUAL, 99))
+	check("a>99", pk(">", 99), one(function.GREAT_THAN, 99))
+	check("a>=99", pk(">=", 99), one(function.GREAT_EQUAL, 99))
 }
 
 func encodeIntToUUID(x int32) types.Uuid {
@@ -1495,6 +884,10 @@ func TestBasePKFilterString(t *testing.T) {
 		want   string
 	}{
 		{
+			name: "one endpoint", filter: BasePKFilter{Valid: true, Op: function.EQUAL, Oid: types.T_int64, LB: types.EncodeInt64(&lower)}, want: "valid = true, op = equal, lb = 2, ub = <nil>, vec = nil, oid = BIGINT",
+		}, {
+			name: "truncated", filter: BasePKFilter{Valid: true, Op: function.EQUAL, Oid: types.T_int64, LB: []byte{1}}, want: "valid = true, op = equal, lb = <invalid length 1>, ub = <nil>, vec = nil, oid = BIGINT",
+		}, {
 			name: "fixed bounds and vector",
 			filter: BasePKFilter{Valid: true, Op: function.BETWEEN, Oid: types.T_int64,
 				LB: types.EncodeInt64(&lower), UB: types.EncodeInt64(&upper), Vec: vec},

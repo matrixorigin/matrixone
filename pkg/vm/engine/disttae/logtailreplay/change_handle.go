@@ -228,30 +228,9 @@ func (r *BatchHandle) QuickNext(data **batch.Batch, mp *mpool.MPool) (err error)
 
 func (r *BatchHandle) next(bat **batch.Batch, mp *mpool.MPool, start, end int) (err error) {
 	t0 := time.Now()
-	if r.baseHandle.changesHandle.readSpec != nil {
-		if err = appendProjectedChangeWindow(bat, r.batches, start, end, mp); err != nil {
-			return err
-		}
-	} else if *bat == nil {
-		*bat = batch.NewWithSize(0)
-		for _, vec := range r.batches.Vecs {
-			newVec, err := vec.CloneWindow(start, end, mp)
-			if err != nil {
-				return err
-			}
-			(*bat).Vecs = append((*bat).Vecs, newVec)
-		}
-	} else {
-		if !batchesShareAppendSchema(*bat, r.batches) {
-			return moerr.GetOkExpectedEOB()
-		}
-		for offset := start; offset < end; offset++ {
-			for i, vec := range (*bat).Vecs {
-				appendFromEntry(r.batches.Vecs[i], vec, offset, mp)
-			}
-		}
+	if err := r.baseHandle.appendChangeWindow(bat, r.batches, start, end, mp); err != nil {
+		return err
 	}
-	(*bat).SetRowCount((*bat).Vecs[0].Length())
 	r.baseHandle.changesHandle.copyDuration += time.Since(t0)
 	return
 }
@@ -2374,31 +2353,9 @@ func (h *AObjectHandle) next(ctx context.Context, bat **batch.Batch, mp *mpool.M
 		return moerr.GetOkExpectedEOF()
 	}
 	t0 := time.Now()
-	if !h.isTombstone && h.p.changesHandle.readSpec != nil {
-		if err = appendProjectedChangeWindow(bat, h.currentBatch, start, end, mp); err != nil {
-			return err
-		}
-	} else if *bat == nil {
-		*bat = batch.NewWithSize(len(h.currentBatch.Vecs))
-		for i, vec := range h.currentBatch.Vecs {
-			newVec, err := vec.CloneWindow(start, end, mp)
-			if err != nil {
-				h.p.changesHandle.copyDuration += time.Since(t0)
-				return err
-			}
-			(*bat).Vecs[i] = newVec
-		}
-	} else {
-		if !batchesShareAppendSchema(*bat, h.currentBatch) {
-			return moerr.GetOkExpectedEOB()
-		}
-		for i, vec := range (*bat).Vecs {
-			for rowOffset := start; rowOffset < end; rowOffset++ {
-				appendFromEntry(h.currentBatch.Vecs[i], vec, rowOffset, mp)
-			}
-		}
+	if err := h.p.appendChangeWindow(bat, h.currentBatch, start, end, mp); err != nil {
+		return err
 	}
-	(*bat).SetRowCount((*bat).Vecs[0].Length())
 	h.p.changesHandle.copyDuration += time.Since(t0)
 	h.rowOffsetCursor = end
 	if h.rowOffsetCursor >= h.batchLength {
@@ -2445,6 +2402,7 @@ func (h *AObjectHandle) Close() {
 }
 
 type baseHandle struct {
+	appendMarks    []vector.AppendCheckpoint
 	aobjHandle     *AObjectHandle
 	cnObjectHandle *CNObjectHandle
 	inMemoryHandle replayRowHandle
@@ -2776,8 +2734,11 @@ func (p *baseHandle) newBatchHandleWithRowIterator(
 				}
 				changes := p.changesHandle
 				if changes.readSpec == nil {
-					fillInInsertBatch(&bat, entry, changes.retainRowID, changes.logicalSeqnums, mp)
-				} else if err = changes.appendProjectedInsert(&bat, entry, mp); err != nil {
+					err = fillInInsertBatch(&bat, entry, changes.retainRowID, changes.logicalSeqnums, mp)
+				} else {
+					err = changes.appendProjectedInsert(&bat, entry, mp)
+				}
+				if err != nil {
 					return nil, err
 				}
 				bat.SetRowCount(bat.Vecs[0].Length())
@@ -2790,7 +2751,9 @@ func (p *baseHandle) newBatchHandleWithRowIterator(
 						continue
 					}
 				}
-				fillInDeleteBatch(&bat, entry, p.changesHandle.retainRowID, mp)
+				if err = fillInDeleteBatch(&bat, entry, p.changesHandle.retainRowID, mp); err != nil {
+					return nil, err
+				}
 				bat.SetRowCount(bat.Vecs[0].Length())
 				emitted++
 			}
@@ -4470,31 +4433,42 @@ func newDataBatchWithBatch(src *batch.Batch, retainRowID bool, logicalSeqnums []
 	return
 }
 
-func appendFromEntry(src, vec *vector.Vector, offset int, mp *mpool.MPool) {
-	if src.IsNull(uint64(offset)) {
-		vector.AppendAny(vec, nil, true, mp)
-		return
-	}
-	// AppendAny copies the value, so a view of it is enough
-	vector.AppendAny(vec, vector.GetAny(src, offset, false), false, mp)
-}
-
-// The output may receive rows from several storage representations. Keep
-// the destination mutable even when an entire source window is virtual NULL.
-func appendProjectedChangeWindow(dst **batch.Batch, src *batch.Batch, start, end int, mp *mpool.MPool) error {
+// Change readers can concatenate different storage representations, including
+// constant NULLs. Always build mutable output and commit a whole window at once.
+func (p *baseHandle) appendChangeWindow(dst **batch.Batch, src *batch.Batch, start, end int, mp *mpool.MPool) error {
 	if *dst == nil {
-		*dst = batch.NewWithSize(len(src.Vecs))
-		for i, vec := range src.Vecs {
-			(*dst).Vecs[i] = vector.NewVec(*vec.GetType(), mp)
+		out := batch.NewWithSize(len(src.Vecs))
+		for i, v := range src.Vecs {
+			out.Vecs[i] = vector.NewVec(*v.GetType(), mp)
 		}
-	} else if !batchesShareAppendSchema(*dst, src) {
+		var err error
+		if end-start == 1 {
+			err = out.UnionOne(src, int64(start), mp)
+		} else {
+			err = out.UnionWindow(src, start, end-start, mp)
+		}
+		if err != nil {
+			out.Clean(mp)
+			return err
+		}
+		*dst = out
+		return nil
+	}
+	if !batchesShareAppendSchema(*dst, src) {
 		return moerr.GetOkExpectedEOB()
 	}
-	for i, vec := range (*dst).Vecs {
-		if err := vec.UnionBatch(src.Vecs[i], int64(start), end-start, nil, mp); err != nil {
+	// A failed variable-width append can already have grown the failing column.
+	p.appendMarks = slices.Grow(p.appendMarks[:0], len(src.Vecs))
+	for i, v := range (*dst).Vecs {
+		p.appendMarks = append(p.appendMarks, v.MakeAppendCheckpoint())
+		if err := v.UnionBatch(src.Vecs[i], int64(start), end-start, nil, mp); err != nil {
+			for j, mark := range p.appendMarks {
+				err = vector.JoinAppendRollbackError(err, (*dst).Vecs[j].RollbackAppend(mark, end-start))
+			}
 			return err
 		}
 	}
+	(*dst).SetRowCount((*dst).RowCount() + end - start)
 	return nil
 }
 
@@ -4542,14 +4516,21 @@ func (p *ChangeHandler) appendProjectedInsert(bat **batch.Batch, entry *RowEntry
 	return vector.AppendFixed((*bat).Vecs[len((*bat).Vecs)-1], entry.Time, false, mp)
 }
 
-func fillInInsertBatch(bat **batch.Batch, entry *RowEntry, retainRowID bool, logicalSeqnums []uint16, mp *mpool.MPool) {
+func appendFromEntry(src, dst *vector.Vector, offset int, mp *mpool.MPool) error {
+	if src.IsNull(uint64(offset)) {
+		return vector.AppendAny(dst, nil, true, mp)
+	}
+	return vector.AppendAny(dst, vector.GetAny(src, offset, false), false, mp)
+}
+
+func fillInInsertBatch(bat **batch.Batch, entry *RowEntry, retainRowID bool, logicalSeqnums []uint16, mp *mpool.MPool) error {
 	if *bat == nil {
 		(*bat) = newDataBatchWithBatch(entry.Batch.Batch, retainRowID, logicalSeqnums, mp)
 	}
 	dstOffset := 0
 	if retainRowID {
 		if err := vector.AppendFixed((*bat).Vecs[0], entry.RowID, false, mp); err != nil {
-			panic(err)
+			return err
 		}
 		dstOffset = 1
 	}
@@ -4560,7 +4541,9 @@ func fillInInsertBatch(bat **batch.Batch, entry *RowEntry, retainRowID bool, log
 			if idx >= len(entry.Batch.Vecs) || entry.Batch.Vecs[idx] == nil {
 				continue
 			}
-			appendFromEntry(entry.Batch.Vecs[idx], (*bat).Vecs[dstCol], int(entry.Offset), mp)
+			if err := appendFromEntry(entry.Batch.Vecs[idx], (*bat).Vecs[dstCol], int(entry.Offset), mp); err != nil {
+				return err
+			}
 			dstCol++
 		}
 	} else {
@@ -4568,54 +4551,49 @@ func fillInInsertBatch(bat **batch.Batch, entry *RowEntry, retainRowID bool, log
 			if vec.GetType().Oid == types.T_Rowid || vec.GetType().Oid == types.T_TS {
 				continue
 			}
-			appendFromEntry(vec, (*bat).Vecs[i-2+dstOffset], int(entry.Offset), mp)
+			if err := appendFromEntry(vec, (*bat).Vecs[i-2+dstOffset], int(entry.Offset), mp); err != nil {
+				return err
+			}
 		}
 	}
-	if err := vector.AppendFixed((*bat).Vecs[len((*bat).Vecs)-1], entry.Time, false, mp); err != nil {
-		panic(err)
-	}
-
+	return vector.AppendFixed((*bat).Vecs[len((*bat).Vecs)-1], entry.Time, false, mp)
 }
-func fillInDeleteBatch(bat **batch.Batch, entry *RowEntry, retainRowID bool, mp *mpool.MPool) {
-	// Replayed delete entries retain only the PK vector. Older in-memory
-	// entries and test fixtures may still carry the original logtail layout.
+
+func fillInDeleteBatch(bat **batch.Batch, entry *RowEntry, retainRowID bool, mp *mpool.MPool) error {
+	// Replayed deletes retain only the PK. The original layout is [row ID, TS, PK].
 	compact := len(entry.Batch.Vecs) == 1
-	var pkVec *vector.Vector
-	if compact {
-		pkVec = entry.Batch.Vecs[0]
-	} else {
-		pkVec = entry.Batch.Vecs[2]
-	}
-	if *bat == nil {
-		vecCnt := 2
-		if retainRowID {
-			vecCnt = 3
-		}
-		(*bat) = batch.NewWithSize(vecCnt)
-		if retainRowID {
-			(*bat).Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
-			(*bat).Vecs[1] = vector.NewVec(*pkVec.GetType(), mp)
-			(*bat).Vecs[2] = vector.NewVec(types.T_TS.ToType(), mp)
-		} else {
-			(*bat).Vecs[0] = vector.NewVec(*pkVec.GetType(), mp)
-			(*bat).Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
-		}
+	pk := entry.Batch.Vecs[0]
+	if !compact {
+		pk = entry.Batch.Vecs[2]
 	}
 	pkIdx := 0
-	tsIdx := 1
 	if retainRowID {
-		if compact {
-			if err := vector.AppendFixed((*bat).Vecs[0], entry.RowID, false, mp); err != nil {
-				panic(err)
-			}
-		} else {
-			appendFromEntry(entry.Batch.Vecs[0], (*bat).Vecs[0], int(entry.Offset), mp)
-		}
 		pkIdx = 1
-		tsIdx = 2
 	}
-	appendFromEntry(pkVec, (*bat).Vecs[pkIdx], int(entry.Offset), mp)
-	vector.AppendFixed((*bat).Vecs[tsIdx], entry.Time, false, mp)
+	if *bat == nil {
+		*bat = batch.NewWithSize(pkIdx + 2)
+		if retainRowID {
+			(*bat).Vecs[0] = vector.NewVec(objectio.RowidType, mp)
+		}
+		(*bat).Vecs[pkIdx] = vector.NewVec(*pk.GetType(), mp)
+		(*bat).Vecs[pkIdx+1] = vector.NewVec(objectio.TSType, mp)
+	}
+	cols := (*bat).Vecs
+	if retainRowID {
+		var err error
+		if compact {
+			err = vector.AppendFixed(cols[0], entry.RowID, false, mp)
+		} else {
+			err = appendFromEntry(entry.Batch.Vecs[0], cols[0], int(entry.Offset), mp)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := appendFromEntry(pk, cols[pkIdx], int(entry.Offset), mp); err != nil {
+		return err
+	}
+	return vector.AppendFixed(cols[pkIdx+1], entry.Time, false, mp)
 }
 
 // PXU TODO
