@@ -632,6 +632,12 @@ func (ctr *container) windowStart(value, interval types.Datetime, proc *process.
 }
 
 func (ctr *container) advanceWindowBoundary(value, delta types.Datetime, proc *process.Process) types.Datetime {
+	// Keep an out-of-domain end above every input. Wrapping it would
+	// send the sliding cursor backwards and could reopen the same window.
+	maxBoundary := types.Datetime(types.TimestampMaxValue)
+	if delta > 0 && value > maxBoundary-delta {
+		return maxBoundary + 1
+	}
 	if ctr.tsOid == types.T_timestamp {
 		return types.Datetime(function.AdvanceTimestampWindowBoundary(
 			types.Timestamp(value), int64(delta), proc.GetSessionInfo().TimeZone))
@@ -1401,6 +1407,15 @@ func (ctr *container) calRes(ap *TimeWin, proc *process.Process) (err error) {
 				return err
 			}
 
+			// Match the NULL produced by interval arithmetic for a DATETIME
+			// end beyond year 9999. TIMESTAMP uses appendTimestampBoundaryVector.
+			for row, end := range ctr.wEnd {
+				if end > types.Datetime(types.TimestampMaxValue) {
+					if err = ctr.endVec.TrySetNull(uint64(row)); err != nil {
+						return err
+					}
+				}
+			}
 			bat.SetVector(0, ctr.endVec)
 			batch.SetLength(bat, ctr.endVec.Length())
 			ctr.bat.Vecs[int32(i)], err = ctr.endExe.Eval(proc, []*batch.Batch{bat}, nil)

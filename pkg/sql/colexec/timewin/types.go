@@ -15,8 +15,6 @@
 package timewin
 
 import (
-	"math"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
@@ -26,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -270,9 +269,6 @@ func (timeWin *TimeWin) MakeIntervalAndSliding(interval, sliding *plan.Expr) err
 		return err
 	}
 	val1 := interval.Expr.(*plan.Expr_List).List.List[0].Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_I64Val).I64Val
-	if val1 <= 0 {
-		return moerr.NewInvalidInputNoCtx("time window interval must be greater than zero")
-	}
 	timeWin.Interval, err = calcDatetime(val1, typ)
 	if err != nil {
 		return err
@@ -298,33 +294,8 @@ func (timeWin *TimeWin) MakeIntervalAndSliding(interval, sliding *plan.Expr) err
 }
 
 func calcDatetime(diff int64, iTyp types.IntervalType) (types.Datetime, error) {
-	var num int64
-	err := types.JudgeIntervalNumOverflow(diff, iTyp)
-	if err != nil {
-		return 0, err
-	}
-	factor := int64(1)
-	switch iTyp {
-	case types.MicroSecond:
-	case types.Second:
-		factor = types.MicroSecsPerSec
-	case types.Minute:
-		factor = types.SecsPerMinute * types.MicroSecsPerSec
-	case types.Hour:
-		factor = types.SecsPerHour * types.MicroSecsPerSec
-	case types.Day:
-		factor = types.SecsPerDay * types.MicroSecsPerSec
-	default:
-		return 0, moerr.NewNotSupportedNoCtx("Time Window aggregate only support MICROSECOND, SECOND, MINUTE, HOUR, DAY as the time unit")
-	}
-	// JudgeIntervalNumOverflow bounds diff on its own, which keeps SECOND
-	// inside int64 but still lets MINUTE, HOUR and DAY wrap once diff is
-	// scaled to microseconds.
-	if diff > math.MaxInt64/factor || diff < math.MinInt64/factor {
-		return 0, moerr.NewInvalidArgNoCtx("interval", diff)
-	}
-	num = diff * factor
-	return types.Datetime(num), nil
+	micros, err := function.TimeWindowIntervalMicros(diff, iTyp)
+	return types.Datetime(micros), err
 }
 
 func (timeWin *TimeWin) Free(proc *process.Process, pipelineFailed bool, err error) {

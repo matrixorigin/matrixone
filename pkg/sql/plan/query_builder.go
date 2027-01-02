@@ -16436,28 +16436,30 @@ const (
 	timeWindowSlidingMustBePositive   = "time window sliding value must be greater than zero"
 )
 
-func validateTimeWindowIntervalUnits(ctx context.Context, astTimeWindow *tree.TimeWindow) error {
-	if astTimeWindow == nil {
+func validateTimeWindowIntervalUnits(ctx context.Context, window *tree.TimeWindow) error {
+	if window == nil {
 		return nil
 	}
-	if err := validateTimeWindowIntervalUnit(ctx, astTimeWindow.Interval.Unit); err != nil {
+	interval := window.Interval
+	if err := validateTimeWindowInterval(ctx, interval.Unit, interval.Val, timeWindowIntervalMustBePositive); err != nil {
 		return err
 	}
-	if err := validateTimeWindowIntervalValue(ctx, astTimeWindow.Interval.Val, timeWindowIntervalMustBePositive); err != nil {
-		return err
-	}
-	if astTimeWindow.Sliding != nil {
-		if err := validateTimeWindowIntervalUnit(ctx, astTimeWindow.Sliding.Unit); err != nil {
-			return err
-		}
-		if err := validateTimeWindowIntervalValue(ctx, astTimeWindow.Sliding.Val, timeWindowSlidingMustBePositive); err != nil {
-			return err
-		}
+	if sliding := window.Sliding; sliding != nil {
+		return validateTimeWindowInterval(ctx, sliding.Unit, sliding.Val, timeWindowSlidingMustBePositive)
 	}
 	return nil
 }
 
-func validateTimeWindowIntervalValue(ctx context.Context, expr tree.Expr, message string) error {
+func validateTimeWindowInterval(ctx context.Context, unit string, expr tree.Expr, message string) error {
+	typ, err := types.IntervalTypeOf(unit)
+	if err != nil {
+		return err
+	}
+	switch typ {
+	case types.MicroSecond, types.Second, types.Minute, types.Hour, types.Day:
+	default:
+		return moerr.NewNotSupported(ctx, unsupportedTimeWindowIntervalUnit)
+	}
 	val, ok := expr.(*tree.NumVal)
 	if !ok {
 		return nil
@@ -16469,20 +16471,9 @@ func validateTimeWindowIntervalValue(ctx context.Context, expr tree.Expr, messag
 	if n <= 0 {
 		return moerr.NewInvalidInput(ctx, message)
 	}
-	return nil
-}
-
-func validateTimeWindowIntervalUnit(ctx context.Context, unit string) error {
-	typ, err := types.IntervalTypeOf(unit)
-	if err != nil {
-		return err
-	}
-	switch typ {
-	case types.MicroSecond, types.Second, types.Minute, types.Hour, types.Day:
-		return nil
-	default:
-		return moerr.NewNotSupported(ctx, unsupportedTimeWindowIntervalUnit)
-	}
+	// Reject an unrepresentable literal before constructing the window operator.
+	_, err = function.TimeWindowIntervalMicros(n, typ)
+	return err
 }
 
 func appendSelectList(

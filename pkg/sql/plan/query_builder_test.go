@@ -3547,13 +3547,24 @@ func TestQueryBuilder_bindTimeWindowRejectsUnsupportedUnitsBeforeCompile(t *test
 	}
 }
 
-func TestQueryBuilder_bindTimeWindowRejectsNonPositiveValuesBeforeCompile(t *testing.T) {
+func TestQueryBuilder_bindTimeWindowRejectsInvalidValuesBeforeCompile(t *testing.T) {
 	tests := []struct {
 		name          string
 		intervalValue int64
 		slidingValue  *int64
 		errorContains string
 	}{
+		{
+			name:          "interval overflows microseconds",
+			intervalValue: 153722867281,
+			errorContains: "invalid argument interval, bad value 153722867281",
+		},
+		{
+			name:          "sliding overflows microseconds",
+			intervalValue: 5,
+			slidingValue:  ptrTo[int64](153722867281),
+			errorContains: "invalid argument interval, bad value 153722867281",
+		},
 		{
 			name:          "zero interval",
 			intervalValue: 0,
@@ -3908,7 +3919,7 @@ func TestInferGapFillBoundsAcceptsReversedHalfOpenEdges(t *testing.T) {
 }
 
 func TestValidateTimeWindowIntervalUnitRejectsInvalidUnit(t *testing.T) {
-	err := validateTimeWindowIntervalUnit(context.Background(), "century")
+	err := validateTimeWindowInterval(context.Background(), "century", nil, timeWindowIntervalMustBePositive)
 	require.ErrorContains(t, err, "invalid interval type 'century'")
 }
 

@@ -2101,7 +2101,7 @@ func calendarArithmeticTimestamp(dt types.Datetime, loc *time.Location) (types.T
 func Truncate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	diff, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1]).GetValue(0)
 	unit, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2]).GetValue(0)
-	num, err := getIntervalNum(diff, unit, proc)
+	num, err := TimeWindowIntervalMicros(diff, types.IntervalType(unit))
 	if err != nil {
 		return err
 	}
@@ -2138,7 +2138,7 @@ func Truncate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc 
 func TruncateTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	diff, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1]).GetValue(0)
 	unit, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2]).GetValue(0)
-	num, err := getIntervalNum(diff, unit, proc)
+	num, err := TimeWindowIntervalMicros(diff, types.IntervalType(unit))
 	if err != nil {
 		return err
 	}
@@ -2637,19 +2637,19 @@ func safeTimestampWindowSum(left, right int64) (int64, bool) {
 	return left + right, true
 }
 
-func getIntervalNum(diff, unit int64, proc *process.Process) (int64, error) {
-	var num int64
-	if diff <= 0 {
-		return num, moerr.NewInvalidInput(proc.Ctx, "time window interval must be greater than zero")
+// TimeWindowIntervalMicros converts a positive window width or sliding step
+// before either the grouping function or the window operator uses it.
+func TimeWindowIntervalMicros(count int64, unit types.IntervalType) (int64, error) {
+	if count <= 0 {
+		return 0, moerr.NewInvalidInputNoCtx("time window interval must be greater than zero")
 	}
-	iTyp := types.IntervalType(unit)
-	err := types.JudgeIntervalNumOverflow(diff, iTyp)
-	if err != nil {
-		return num, err
+	if err := types.JudgeIntervalNumOverflow(count, unit); err != nil {
+		return 0, err
 	}
-	factor := int64(1)
-	switch iTyp {
+	var factor int64
+	switch unit {
 	case types.MicroSecond:
+		return count, nil
 	case types.Second:
 		factor = types.MicroSecsPerSec
 	case types.Minute:
@@ -2659,25 +2659,19 @@ func getIntervalNum(diff, unit int64, proc *process.Process) (int64, error) {
 	case types.Day:
 		factor = types.SecsPerDay * types.MicroSecsPerSec
 	default:
-		return num, moerr.NewNotSupported(proc.Ctx, "now support MICROSECOND, SECOND, MINUTE, HOUR, DAY as the time unit")
+		return 0, moerr.NewNotSupportedNoCtx("Time Window aggregate only support MICROSECOND, SECOND, MINUTE, HOUR, DAY as the time unit")
 	}
-	// JudgeIntervalNumOverflow bounds diff on its own, which keeps SECOND
-	// inside int64 but still lets MINUTE, HOUR and DAY wrap once diff is
-	// scaled to microseconds.
-	if diff > math.MaxInt64/factor {
-		return num, moerr.NewInvalidArg(proc.Ctx, "interval", diff)
+	// JudgeIntervalNumOverflow bounds the count, not its product with the unit.
+	if count > math.MaxInt64/factor {
+		return 0, moerr.NewInvalidArgNoCtx("interval", count)
 	}
-	num = diff * factor
-	return num, nil
+	return count * factor, nil
 }
 
 func Divisor(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	diff1, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[0]).GetValue(0)
-	if diff1 <= 0 {
-		return moerr.NewInvalidInput(proc.Ctx, "time window interval must be greater than zero")
-	}
 	unit1, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1]).GetValue(0)
-	num1, err := getIntervalNum(diff1, unit1, proc)
+	num1, err := TimeWindowIntervalMicros(diff1, types.IntervalType(unit1))
 	if err != nil {
 		return err
 	}
@@ -2686,7 +2680,7 @@ func Divisor(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 		return moerr.NewInvalidInput(proc.Ctx, "time window sliding value must be greater than zero")
 	}
 	unit2, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[3]).GetValue(0)
-	num2, err := getIntervalNum(diff2, unit2, proc)
+	num2, err := TimeWindowIntervalMicros(diff2, types.IntervalType(unit2))
 	if err != nil {
 		return err
 	}

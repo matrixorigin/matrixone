@@ -13625,6 +13625,42 @@ func TestMoWinTruncateTimestampPropagatesNull(t *testing.T) {
 	}, vector.MustFixedColNoTypeCheck[types.Timestamp](got))
 }
 
+func TestMoWinTruncateScaledIntervalBounds(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	values, err := vector.NewConstFixed(types.T_datetime.ToType(), types.DatetimeEpoch, 1, proc.Mp())
+	require.NoError(t, err)
+	defer values.Free(proc.Mp())
+
+	for _, tc := range []struct {
+		unit   types.IntervalType
+		factor int64
+	}{
+		{types.Minute, types.SecsPerMinute * types.MicroSecsPerSec},
+		{types.Hour, types.SecsPerHour * types.MicroSecsPerSec},
+		{types.Day, types.SecsPerDay * types.MicroSecsPerSec},
+	} {
+		t.Run(tc.unit.String(), func(t *testing.T) {
+			limit := math.MaxInt64 / tc.factor
+			got, err := TimeWindowIntervalMicros(limit, tc.unit)
+			require.NoError(t, err)
+			require.Equal(t, limit*tc.factor, got)
+
+			require.NoError(t, types.JudgeIntervalNumOverflow(limit+1, tc.unit))
+			diff, err := vector.NewConstFixed(types.T_int64.ToType(), limit+1, 1, proc.Mp())
+			require.NoError(t, err)
+			defer diff.Free(proc.Mp())
+			unit, err := vector.NewConstFixed(types.T_int64.ToType(), int64(tc.unit), 1, proc.Mp())
+			require.NoError(t, err)
+			defer unit.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(types.T_datetime.ToType(), proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(1))
+			err = Truncate([]*vector.Vector{values, diff, unit}, result, proc, 1)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), "%v", err)
+		})
+	}
+}
+
 func TestMoWinTruncateRejectsNonPositiveInterval(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	values := vector.NewVec(types.T_datetime.ToType(), proc.Mp())
@@ -15476,54 +15512,6 @@ func BenchmarkTimestampAddDate(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-		})
-	}
-}
-
-func TestMoWinTruncateRejectsOverflowingScaledInterval(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	for _, tc := range []struct {
-		name string
-		unit types.IntervalType
-		diff int64
-	}{
-		{
-			name: "minute",
-			unit: types.Minute,
-			diff: math.MaxInt64/(types.SecsPerMinute*types.MicroSecsPerSec) + 1,
-		},
-		{
-			name: "hour",
-			unit: types.Hour,
-			diff: math.MaxInt64/(types.SecsPerHour*types.MicroSecsPerSec) + 1,
-		},
-		{
-			name: "day",
-			unit: types.Day,
-			diff: math.MaxInt64/(types.SecsPerDay*types.MicroSecsPerSec) + 1,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// The existing bound admits these counts, so nothing before the
-			// multiplication rejects them.
-			require.NoError(t, types.JudgeIntervalNumOverflow(tc.diff, tc.unit))
-
-			values := vector.NewVec(types.T_datetime.ToType())
-			require.NoError(t, vector.AppendFixed(values, types.DatetimeEpoch, false, proc.Mp()))
-			defer values.Free(proc.Mp())
-
-			diff, err := vector.NewConstFixed(types.T_int64.ToType(), tc.diff, 1, proc.Mp())
-			require.NoError(t, err)
-			defer diff.Free(proc.Mp())
-			unit, err := vector.NewConstFixed(types.T_int64.ToType(), int64(tc.unit), 1, proc.Mp())
-			require.NoError(t, err)
-			defer unit.Free(proc.Mp())
-
-			result := vector.NewFunctionResultWrapper(types.T_datetime.ToType(), proc.Mp())
-			defer result.Free()
-			require.NoError(t, result.PreExtendAndReset(1))
-			require.ErrorContains(t, Truncate([]*vector.Vector{values, diff, unit}, result, proc, 1, nil), "interval")
 		})
 	}
 }
