@@ -41,21 +41,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-var kAlwaysFalseExpr = &plan.Expr{
-	Typ: plan.Type{
-		Id:          int32(types.T_bool),
-		Width:       1,
-		Scale:       0,
-		NotNullable: true,
-	},
-	Expr: &plan.Expr_Lit{
-		Lit: &plan.Literal{
-			Value: &plan.Literal_Bval{
-				Bval: false,
-			},
-		},
-	},
-}
+var kAlwaysFalseExpr = plan.NewLiteralExpr(
+	plan.Type{Id: int32(types.T_bool), Width: 1, Scale: 0, NotNullable: true},
+	&plan.Literal{Value: &plan.Literal_Bval{Bval: false}},
+)
 
 // Find the innermost local before qualification can turn a bare name into
 // a table reference. Explicitly qualified names always designate columns.
@@ -379,20 +368,10 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 
 	case *tree.DefaultVal:
-		return &Expr{
-			Typ: plan.Type{
-				Id:          int32(types.T_bool),
-				NotNullable: true,
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{
-					Isnull: false,
-					Value: &plan.Literal_Defaultval{
-						Defaultval: true,
-					},
-				},
-			},
-		}, nil
+		return plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_bool), NotNullable: true},
+			&Const{Isnull: false, Value: &plan.Literal_Defaultval{Defaultval: true}},
+		), nil
 	case *tree.UpdateVal:
 		return &Expr{
 			Expr: &plan.Expr_Lit{
@@ -653,16 +632,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		if b.ctx.timeBoundaryType != nil {
 			typ = timeWindowColumnType(*b.ctx.timeBoundaryType, col)
 		}
-		expr = &plan.Expr{
-			Typ: typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.timeTag,
-					ColPos: colPos,
-					Name:   col,
-				},
-			},
-		}
+		expr = plan.NewColExpr(typ, b.ctx.timeTag, colPos, col)
 		b.ctx.timeByAst[name] = colPos
 		b.ctx.times = append(b.ctx.times, expr)
 		return
@@ -7714,17 +7684,15 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 				if err != nil {
 					return nil, err
 				}
-				return &Expr{
-					Expr: &plan.Expr_Lit{
-						Lit: &Const{
-							Isnull: false,
-							Value: &plan.Literal_Decimal64Val{
-								Decimal64Val: &plan.Decimal64{A: int64(d64)},
-							},
+				return plan.NewLiteralExpr(
+					typ,
+					&Const{
+						Isnull: false,
+						Value: &plan.Literal_Decimal64Val{
+							Decimal64Val: &plan.Decimal64{A: int64(d64)},
 						},
 					},
-					Typ: typ,
-				}, nil
+				), nil
 			}
 			if typ.Id == int32(types.T_decimal128) {
 				d128, err := types.ParseDecimal128(astExpr.String(), typ.Width, typ.Scale)
@@ -7733,17 +7701,15 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 				}
 				a := int64(d128.B0_63)
 				b := int64(d128.B64_127)
-				return &Expr{
-					Expr: &plan.Expr_Lit{
-						Lit: &Const{
-							Isnull: false,
-							Value: &plan.Literal_Decimal128Val{
-								Decimal128Val: &plan.Decimal128{A: a, B: b},
-							},
+				return plan.NewLiteralExpr(
+					typ,
+					&Const{
+						Isnull: false,
+						Value: &plan.Literal_Decimal128Val{
+							Decimal128Val: &plan.Decimal128{A: a, B: b},
 						},
 					},
-					Typ: typ,
-				}, nil
+				), nil
 			}
 			return appendCastBeforeExpr(b.GetContext(), makePlan2StringConstExprWithType(astExpr.String()), typ)
 		}
@@ -7782,22 +7748,15 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 		// Use decimal128 for higher precision
 		a := int64(d128.B0_63)
 		b := int64(d128.B64_127)
-		return &Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{
-					Isnull: false,
-					Value: &plan.Literal_Decimal128Val{
-						Decimal128Val: &plan.Decimal128{A: a, B: b},
-					},
+		return plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: scale, NotNullable: true},
+			&Const{
+				Isnull: false,
+				Value: &plan.Literal_Decimal128Val{
+					Decimal128Val: &plan.Decimal128{A: a, B: b},
 				},
 			},
-			Typ: plan.Type{
-				Id:          int32(types.T_decimal128),
-				Width:       38,
-				Scale:       scale,
-				NotNullable: true,
-			},
-		}, nil
+		), nil
 	case tree.P_float64:
 		originString := astExpr.String()
 		if !typ.IsEmpty() && types.T(typ.Id).IsDecimal() {
@@ -8647,16 +8606,7 @@ func resetDateFunction(ctx context.Context, dateExpr *Expr, intervalExpr *Expr) 
 	strType := &plan.Type{
 		Id: int32(types.T_char),
 	}
-	strExpr := &Expr{
-		Expr: &plan.Expr_Lit{
-			Lit: &Const{
-				Value: &plan.Literal_Sval{
-					Sval: "day",
-				},
-			},
-		},
-		Typ: *strType,
-	}
+	strExpr := plan.NewLiteralExpr(*strType, &Const{Value: &plan.Literal_Sval{Sval: "day"}})
 	list.List[1] = strExpr
 	expr := &plan.Expr_List{
 		List: list,

@@ -983,14 +983,7 @@ func filterFoldsToFalseOrNull(filter *plan.Expr, proc *process.Process) bool {
 func replaceColRefWithNull(expr *plan.Expr) *plan.Expr {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Col:
-		expr = &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: true,
-				},
-			},
-		}
+		expr = plan.NewLiteralExpr(expr.Typ, &plan.Literal{Isnull: true})
 
 	case *plan.Expr_F:
 		for i, arg := range exprImpl.F.Args {
@@ -3228,17 +3221,10 @@ func IsFalseExpr(e *Expr) bool {
 	return false
 }
 func MakeFalseExpr() *Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_bool),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value:  &plan.Literal_Bval{Bval: false},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_bool)},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_Bval{Bval: false}},
+	)
 }
 
 func MakeCPKEYRuntimeFilter(tag int32, upperlimit int32, expr *Expr, tableDef *plan.TableDef, notOnPk bool) *plan.RuntimeFilterSpec {
@@ -3295,30 +3281,16 @@ func MakeIntervalExpr(num int64, str string) *Expr {
 }
 
 func GetColExpr(typ Type, relpos int32, colpos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: relpos,
-				ColPos: colpos,
-			},
-		},
-	}
+	return plan.NewColExpr(typ, relpos, colpos, "")
 }
 
 func MakeSerialExtractExpr(ctx context.Context, fromExpr *Expr, origType Type, serialIdx int64) (*Expr, error) {
 	return BindFuncExprImplByPlanExpr(ctx, "serial_extract", []*plan.Expr{
 		fromExpr,
-		{
-			Typ: plan.Type{
-				Id: int32(types.T_int64),
-			},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: serialIdx},
-				},
-			},
-		},
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_int64)},
+			&plan.Literal{Value: &plan.Literal_I64Val{I64Val: serialIdx}},
+		),
 		{
 			Typ: origType,
 			Expr: &plan.Expr_T{
@@ -3354,24 +3326,12 @@ func MakeInExpr(ctx context.Context, left *Expr, length int32, data []byte, matc
 	if err == nil {
 		funcID = fGet.GetEncodedOverloadID()
 	}
-	inExpr := &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_bool),
-			NotNullable: left.Typ.NotNullable,
-		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     funcID,
-					ObjName: funcName,
-				},
-				Args: []*plan.Expr{
-					left,
-					rightArg,
-				},
-			},
-		},
-	}
+	inExpr := plan.NewFuncExpr(
+		plan.Type{Id: int32(types.T_bool), NotNullable: left.Typ.NotNullable},
+		&plan.ObjectRef{Obj: funcID, ObjName: funcName},
+		left,
+		rightArg,
+	)
 	return inExpr
 }
 

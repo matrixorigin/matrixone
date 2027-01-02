@@ -46,13 +46,7 @@ func TestGenerateSeriesDatetimeLiteralScale(t *testing.T) {
 
 func TestGenerateSeriesDatetimeScale(t *testing.T) {
 	columnExpr := func(typ types.Type) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: makePlan2Type(&typ),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: 0,
-				ColPos: 0,
-			}},
-		}
+		return GetColExpr(makePlan2Type(&typ), 0, 0)
 	}
 	str := MakePlan2StringConstExprWithType
 
@@ -96,13 +90,7 @@ func TestGenerateSeriesDatetimeScale(t *testing.T) {
 
 func TestBindGenerateSeriesArgs(t *testing.T) {
 	columnExpr := func(typ types.Type, colPos int32) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: makePlan2Type(&typ),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: 0,
-				ColPos: colPos,
-			}},
-		}
+		return GetColExpr(makePlan2Type(&typ), 0, colPos)
 	}
 
 	t.Run("numeric behavior is unchanged", func(t *testing.T) {

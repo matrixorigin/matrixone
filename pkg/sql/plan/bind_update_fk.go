@@ -173,15 +173,7 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 		validatedTag := builder.genNewBindTag()
 		projectList := make([]*plan.Expr, projLen)
 		for j := range projectList {
-			projectList[j] = &plan.Expr{
-				Typ: projectTypes[j],
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: selectNodeTag,
-						ColPos: int32(j),
-					},
-				},
-			}
+			projectList[j] = GetColExpr(projectTypes[j], selectNodeTag, int32(j))
 		}
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType:    plan.Node_PROJECT,
@@ -602,12 +594,7 @@ func (builder *QueryBuilder) appendUpdateParentKeyLocks(
 						pos = newPos
 					}
 				}
-				keyParts[i] = &plan.Expr{
-					Typ: rowProject[pos].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: selectNodeTag, ColPos: pos,
-					}},
-				}
+				keyParts[i] = GetColExpr(rowProject[pos].Typ, selectNodeTag, pos)
 			}
 
 			lockExpr := keyParts[0]
@@ -1019,20 +1006,8 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 			newParentPos = pos
 		}
 		childPos := childColIDToPos[childColID]
-		oldParentExpr := &plan.Expr{
-			Typ: parentNode.ProjectList[oldParentPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: sourceTag,
-				ColPos: oldParentPos,
-			}},
-		}
-		childExpr := &plan.Expr{
-			Typ: childTableDef.Cols[childPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: childTag,
-				ColPos: childPos,
-			}},
-		}
+		oldParentExpr := GetColExpr(parentNode.ProjectList[oldParentPos].Typ, sourceTag, oldParentPos)
+		childExpr := GetColExpr(childTableDef.Cols[childPos].Typ, childTag, childPos)
 		joinPreds[i], err = BindFuncExprImplByPlanExpr(
 			builder.GetContext(),
 			"=",
@@ -1044,22 +1019,13 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 
 		switch affectedFK.fk.OnUpdate {
 		case plan.ForeignKeyDef_CASCADE:
-			newChildExprs[childPos] = &plan.Expr{
-				Typ: childTableDef.Cols[childPos].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: sourceTag,
-					ColPos: newParentPos,
-				}},
-			}
+			newChildExprs[childPos] = GetColExpr(childTableDef.Cols[childPos].Typ, sourceTag, newParentPos)
 		case plan.ForeignKeyDef_SET_NULL:
 			col := childTableDef.Cols[childPos]
 			if col.Default != nil && !col.Default.NullAbility {
 				return moerr.NewBadNullError(builder.GetContext(), col.Name)
 			}
-			newChildExprs[childPos] = &plan.Expr{
-				Typ:  col.Typ,
-				Expr: &plan.Expr_Lit{Lit: &Const{Isnull: true}},
-			}
+			newChildExprs[childPos] = plan.NewLiteralExpr(col.Typ, &Const{Isnull: true})
 		}
 	}
 
@@ -1073,26 +1039,14 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 		mappingTag := builder.genNewBindTag()
 		mappingProjection := make([]*plan.Expr, 0, len(childTableDef.Cols)+len(newChildExprs))
 		for i, col := range childTableDef.Cols {
-			mappingProjection = append(mappingProjection, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: childTag,
-					ColPos: int32(i),
-				}},
-			})
+			mappingProjection = append(mappingProjection, GetColExpr(col.Typ, childTag, int32(i)))
 		}
 		mappingNewChildExprs := make(map[int32]*plan.Expr, len(newChildExprs))
 		for _, childColID := range affectedFK.fk.Cols {
 			childPos := childColIDToPos[childColID]
 			newPos := int32(len(mappingProjection))
 			mappingProjection = append(mappingProjection, newChildExprs[childPos])
-			mappingNewChildExprs[childPos] = &plan.Expr{
-				Typ: childTableDef.Cols[childPos].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: mappingTag,
-					ColPos: newPos,
-				}},
-			}
+			mappingNewChildExprs[childPos] = GetColExpr(childTableDef.Cols[childPos].Typ, mappingTag, newPos)
 		}
 		joinNodeID = builder.appendNode(&plan.Node{
 			NodeType:    plan.Node_PROJECT,
@@ -1104,13 +1058,7 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 		newChildExprs = mappingNewChildExprs
 
 		childRowIDPos := childTableDef.Name2ColIndex[catalog.Row_ID]
-		childRowIDExpr := &plan.Expr{
-			Typ: childTableDef.Cols[childRowIDPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: childTag,
-				ColPos: childRowIDPos,
-			}},
-		}
+		childRowIDExpr := GetColExpr(childTableDef.Cols[childRowIDPos].Typ, childTag, childRowIDPos)
 		mappingIdentity := []*plan.Expr{childRowIDExpr}
 		if affectedFK.fk.OnUpdate == plan.ForeignKeyDef_CASCADE {
 			for _, childColID := range affectedFK.fk.Cols {
@@ -1188,13 +1136,7 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 		}
 		lookupName := indexLookupColumnName(idxDef)
 		lookupPos := idxTableDef.Name2ColIndex[lookupName]
-		storedKeyExpr := &plan.Expr{
-			Typ: idxTableDef.Cols[lookupPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: idxTag,
-				ColPos: lookupPos,
-			}},
-		}
+		storedKeyExpr := GetColExpr(idxTableDef.Cols[lookupPos].Typ, idxTag, lookupPos)
 		indexMatch, buildErr := BindFuncExprImplByPlanExpr(
 			builder.GetContext(),
 			"=",
@@ -1228,13 +1170,7 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 			actionProjection[i] = newExpr
 			continue
 		}
-		actionProjection[i] = &plan.Expr{
-			Typ: col.Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: childTag,
-				ColPos: int32(i),
-			}},
-		}
+		actionProjection[i] = GetColExpr(col.Typ, childTag, int32(i))
 	}
 	type mutationIndexPositions struct {
 		oldRowID int32
@@ -1246,21 +1182,9 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 		oldRowIDPos := idx.tableDef.Name2ColIndex[catalog.Row_ID]
 		oldKeyPos := idx.tableDef.Name2ColIndex[indexLookupColumnName(idx.def)]
 		indexPositions[i].oldRowID = int32(len(actionProjection))
-		actionProjection = append(actionProjection, &plan.Expr{
-			Typ: idx.tableDef.Cols[oldRowIDPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: idx.tag,
-				ColPos: oldRowIDPos,
-			}},
-		})
+		actionProjection = append(actionProjection, GetColExpr(idx.tableDef.Cols[oldRowIDPos].Typ, idx.tag, oldRowIDPos))
 		indexPositions[i].oldKey = int32(len(actionProjection))
-		actionProjection = append(actionProjection, &plan.Expr{
-			Typ: idx.tableDef.Cols[oldKeyPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: idx.tag,
-				ColPos: oldKeyPos,
-			}},
-		})
+		actionProjection = append(actionProjection, GetColExpr(idx.tableDef.Cols[oldKeyPos].Typ, idx.tag, oldKeyPos))
 		newKeyExpr, buildErr := builder.buildUpdateMutationIndexKey(
 			childTableDef,
 			idx.def,
@@ -1425,14 +1349,7 @@ func (builder *QueryBuilder) appendRowNumberMappingGuardNode(
 		BindingTags: []int32{windowTag},
 	}, bindCtx)
 
-	rowNumberCol := &plan.Expr{
-		Typ: rowNumberFunc.Typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: windowTag,
-			ColPos: 0,
-			Name:   "__mo_fk_mapping_row_number",
-		}},
-	}
+	rowNumberCol := plan.NewColExpr(rowNumberFunc.Typ, windowTag, 0, "__mo_fk_mapping_row_number")
 	keepFirstRowExpr, err := BindFuncExprImplByPlanExpr(
 		builder.GetContext(), "=", []*plan.Expr{rowNumberCol, makePlan2Int64ConstExprWithType(1)})
 	if err != nil {
@@ -1471,13 +1388,7 @@ func (builder *QueryBuilder) buildUpdateMutationIndexKey(
 		if replacement, ok := replacements[pkPos]; ok {
 			return DeepCopyExpr(replacement), nil
 		}
-		return &plan.Expr{
-			Typ: tableDef.Cols[pkPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: tableTag,
-				ColPos: pkPos,
-			}},
-		}, nil
+		return GetColExpr(tableDef.Cols[pkPos].Typ, tableTag, pkPos), nil
 	}
 
 	prefixLengths, err := indexPartTransforms(idxDef)
@@ -1492,13 +1403,7 @@ func (builder *QueryBuilder) buildUpdateMutationIndexKey(
 		if ok {
 			inputExpr = DeepCopyExpr(inputExpr)
 		} else {
-			inputExpr = &plan.Expr{
-				Typ: tableDef.Cols[colPos].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: tableTag,
-					ColPos: colPos,
-				}},
-			}
+			inputExpr = GetColExpr(tableDef.Cols[colPos].Typ, tableTag, colPos)
 		}
 		args[i], err = builder.makeIndexPartExprFromInputExpr(
 			inputExpr,
@@ -1559,20 +1464,8 @@ func (builder *QueryBuilder) appendUpdateParentRestrictCheck(
 		parentColName := parentColIDToName[affectedFK.fk.ForeignCols[i]]
 		parentPos := oldColName2Idx[parentAlias+"."+parentColName]
 		childPos := childColIDToPos[childColID]
-		parentExpr := &plan.Expr{
-			Typ: sourceNode.ProjectList[parentPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: selectNodeTag,
-				ColPos: parentPos,
-			}},
-		}
-		childExpr := &plan.Expr{
-			Typ: affectedFK.childTableDef.Cols[childPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: childTag,
-				ColPos: childPos,
-			}},
-		}
+		parentExpr := GetColExpr(sourceNode.ProjectList[parentPos].Typ, selectNodeTag, parentPos)
+		childExpr := GetColExpr(affectedFK.childTableDef.Cols[childPos].Typ, childTag, childPos)
 		var err error
 		joinPreds[i], err = BindFuncExprImplByPlanExpr(
 			builder.GetContext(),
@@ -1632,13 +1525,7 @@ func (builder *QueryBuilder) appendUpdateParentRestrictCheck(
 		for _, parentColID := range affectedFK.fk.ForeignCols {
 			parentColName := parentColIDToName[parentColID]
 			parentPos := newColName2Idx[parentAlias+"."+parentColName]
-			newKeyExpr := &plan.Expr{
-				Typ: sourceNode.ProjectList[parentPos].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: selectNodeTag,
-					ColPos: parentPos,
-				}},
-			}
+			newKeyExpr := GetColExpr(sourceNode.ProjectList[parentPos].Typ, selectNodeTag, parentPos)
 			isNull, buildErr := BindFuncExprImplByPlanExpr(
 				builder.GetContext(),
 				"isnull",
@@ -1694,13 +1581,7 @@ func (builder *QueryBuilder) appendUpdateParentRestrictCheck(
 	validatedTag := builder.genNewBindTag()
 	projectList := make([]*plan.Expr, len(sourceTypes))
 	for i, typ := range sourceTypes {
-		projectList[i] = &plan.Expr{
-			Typ: typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: selectNodeTag,
-				ColPos: int32(i),
-			}},
-		}
+		projectList[i] = GetColExpr(typ, selectNodeTag, int32(i))
 	}
 	lastNodeID = builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
@@ -1733,20 +1614,8 @@ func (builder *QueryBuilder) buildUpdateReferencedKeyUnchangedExpr(
 			continue
 		}
 		oldPos := oldColName2Idx[qualifiedName]
-		oldExpr := &plan.Expr{
-			Typ: selectNode.ProjectList[oldPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: selectNodeTag,
-				ColPos: oldPos,
-			}},
-		}
-		newExpr := &plan.Expr{
-			Typ: selectNode.ProjectList[newPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: selectNodeTag,
-				ColPos: newPos,
-			}},
-		}
+		oldExpr := GetColExpr(selectNode.ProjectList[oldPos].Typ, selectNodeTag, oldPos)
+		newExpr := GetColExpr(selectNode.ProjectList[newPos].Typ, selectNodeTag, newPos)
 		equal, err := BindFuncExprImplByPlanExpr(
 			builder.GetContext(),
 			"<=>",
@@ -1793,24 +1662,8 @@ func (builder *QueryBuilder) buildUpdateFkUnchangedExpr(
 			continue
 		}
 		oldPos := oldColName2Idx[qualifiedName]
-		oldExpr := &plan.Expr{
-			Typ: selectNode.ProjectList[oldPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: selectNodeTag,
-					ColPos: oldPos,
-				},
-			},
-		}
-		newExpr := &plan.Expr{
-			Typ: selectNode.ProjectList[newPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: selectNodeTag,
-					ColPos: newPos,
-				},
-			},
-		}
+		oldExpr := GetColExpr(selectNode.ProjectList[oldPos].Typ, selectNodeTag, oldPos)
+		newExpr := GetColExpr(selectNode.ProjectList[newPos].Typ, selectNodeTag, newPos)
 		equal, err := BindFuncExprImplByPlanExpr(
 			builder.GetContext(),
 			"<=>",

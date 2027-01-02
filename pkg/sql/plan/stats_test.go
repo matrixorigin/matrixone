@@ -200,13 +200,7 @@ func TestSafeStatsRatiosAvoidNonFiniteSelectivity(t *testing.T) {
 		node := &planpb.Node{
 			NodeType: planpb.Node_VALUE_SCAN,
 			Stats:    &planpb.Stats{},
-			Limit: &planpb.Expr{
-				Expr: &planpb.Expr_Lit{
-					Lit: &planpb.Literal{
-						Value: &planpb.Literal_U64Val{U64Val: 10},
-					},
-				},
-			},
+			Limit:    planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 10}}),
 		}
 		builder.qry.Nodes = []*planpb.Node{node}
 
@@ -245,16 +239,9 @@ func TestSafeStatsRatiosAvoidNonFiniteSelectivity(t *testing.T) {
 
 	t.Run("prefix equality over zero table count", func(t *testing.T) {
 		builder := NewQueryBuilder(planpb.Query_SELECT, &MockCompilerContext{ctx: context.Background()}, false, false)
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "prefix_eq"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "prefix_eq"},
+			&planpb.Expr{Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}},
+		)
 		stats := &pb.StatsInfo{TableCnt: 0}
 
 		selectivity := estimateExprSelectivity(expr, builder, stats)
@@ -283,42 +270,17 @@ func TestSafeStatsRatiosAvoidNonFiniteSelectivity(t *testing.T) {
 func TestStatsSelectivityClampAvoidsNonFiniteJoin(t *testing.T) {
 	t.Run("not over year equality stays in range", func(t *testing.T) {
 		builder := newStatsTestBuilderWithNDV("d", 1)
-		col := &planpb.Expr{
-			Expr: &planpb.Expr_Col{
-				Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "d"},
-			},
-		}
-		yearExpr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "year"},
-					Args: []*planpb.Expr{col},
+		col := planpb.NewColExpr(planpb.Type{}, 0, 0, "d")
+		yearExpr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "year"}, col)
+		eqExpr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "="},
+			yearExpr,
+			&planpb.Expr{
+				Expr: &planpb.Expr_P{
+					P: &planpb.ParamRef{Pos: 0},
 				},
 			},
-		}
-		eqExpr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "="},
-					Args: []*planpb.Expr{
-						yearExpr,
-						{
-							Expr: &planpb.Expr_P{
-								P: &planpb.ParamRef{Pos: 0},
-							},
-						},
-					},
-				},
-			},
-		}
-		notExpr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "not"},
-					Args: []*planpb.Expr{eqExpr},
-				},
-			},
-		}
+		)
+		notExpr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "not"}, eqExpr)
 
 		selectivity := estimateExprSelectivity(notExpr, builder, nil)
 
@@ -470,13 +432,7 @@ func makeQueryWithScanStats(tableType string, rowsize float64, tableCnt float64,
 }
 
 func makeLimitExprForStatsTest() *planpb.Expr {
-	return &planpb.Expr{
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{
-				Value: &planpb.Literal_U64Val{U64Val: 10},
-			},
-		},
-	}
+	return planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 10}})
 }
 
 func makeFunctionScanForStatsTest(funcName string, limit *planpb.Expr) *planpb.Node {
@@ -497,17 +453,9 @@ func makeFunctionScanForStatsTest(funcName string, limit *planpb.Expr) *planpb.N
 }
 
 func makeShuffleJoinForStatsTest(exprBased bool) *planpb.Node {
-	right := &planpb.Expr{
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{ColPos: 1},
-		},
-	}
+	right := GetColExpr(planpb.Type{}, 0, 1)
 	if exprBased {
-		right = &planpb.Expr{
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}},
-			},
-		}
+		right = planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}})
 	}
 	return &planpb.Node{
 		NodeType: planpb.Node_JOIN,
@@ -522,11 +470,7 @@ func makeShuffleJoinForStatsTest(exprBased bool) *planpb.Node {
 				Expr: &planpb.Expr_F{
 					F: &planpb.Function{
 						Args: []*planpb.Expr{
-							{
-								Expr: &planpb.Expr_Col{
-									Col: &planpb.ColRef{ColPos: 0},
-								},
-							},
+							GetColExpr(planpb.Type{}, 0, 0),
 							right,
 						},
 					},
@@ -814,16 +758,8 @@ func TestGetExecType_IvfSearchEntries_MultiCNCappedForExprBasedShuffle(t *testin
 					Expr: &planpb.Expr_F{
 						F: &planpb.Function{
 							Args: []*planpb.Expr{
-								{
-									Expr: &planpb.Expr_Col{
-										Col: &planpb.ColRef{ColPos: 0},
-									},
-								},
-								{
-									Expr: &planpb.Expr_Lit{
-										Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}},
-									},
-								},
+								GetColExpr(planpb.Type{}, 0, 0),
+								planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 1}}),
 							},
 						},
 					},
@@ -1389,12 +1325,7 @@ func TestCalcNodeDOP_DistinctAggregation(t *testing.T) {
 											ObjName: "count",
 										},
 										Args: []*planpb.Expr{
-											{
-												Typ: planpb.Type{Id: int32(types.T_int64)},
-												Expr: &planpb.Expr_Col{
-													Col: &planpb.ColRef{ColPos: 0},
-												},
-											},
+											GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0),
 										},
 									},
 								},
@@ -1454,12 +1385,7 @@ func TestCalcNodeDOP_NonDistinctAggregation(t *testing.T) {
 											ObjName: "count",
 										},
 										Args: []*planpb.Expr{
-											{
-												Typ: planpb.Type{Id: int32(types.T_int64)},
-												Expr: &planpb.Expr_Col{
-													Col: &planpb.ColRef{ColPos: 0},
-												},
-											},
+											GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0),
 										},
 									},
 								},
@@ -1521,12 +1447,7 @@ func TestCalcNodeDOP_DistinctAggregationWithNilStats(t *testing.T) {
 											ObjName: "count",
 										},
 										Args: []*planpb.Expr{
-											{
-												Typ: planpb.Type{Id: int32(types.T_int64)},
-												Expr: &planpb.Expr_Col{
-													Col: &planpb.ColRef{ColPos: 0},
-												},
-											},
+											GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0),
 										},
 									},
 								},
@@ -1583,239 +1504,135 @@ func TestGetExprNdv(t *testing.T) {
 	}
 
 	t.Run("year function", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "year"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "year"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+		)
 		ndv := getExprNdv(expr, builder)
 		// year divides by 365, so result can be negative if col ndv is -1
 		require.NotEqual(t, 0.0, ndv)
 	})
 
 	t.Run("substring function", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "substring"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "substring"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+		)
 		ndv := getExprNdv(expr, builder)
 		require.LessOrEqual(t, ndv, 25.0)
 	})
 
 	t.Run("mod with i64 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 10}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+			&planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 10}}}},
+		)
 		ndv := getExprNdv(expr, builder)
 		// Unknown NDV should remain unknown
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with i32 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "mod"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: 5}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "mod"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+			&planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: 5}}}},
+		)
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with i16 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I16Val{I16Val: 3}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+			&planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I16Val{I16Val: 3}}}},
+		)
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with i8 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I8Val{I8Val: 2}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+			&planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I8Val{I8Val: 2}}}},
+		)
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with u64 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 100}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+			&planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 100}}}},
+		)
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with u32 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U32Val{U32Val: 50}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+			&planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U32Val{U32Val: 50}}}},
+		)
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with u16 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U16Val{U16Val: 20}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+			&planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U16Val{U16Val: 20}}}},
+		)
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with u8 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U8Val{U8Val: 7}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+			&planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U8Val{U8Val: 7}}}},
+		)
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with negative literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: -5}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+			&planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: -5}}}},
+		)
 		ndv := getExprNdv(expr, builder)
 		// Negative modValue falls back to column NDV
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with non-literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+		)
 		ndv := getExprNdv(expr, builder)
 		// Non-literal falls back to column NDV
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with single arg", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+		)
 		ndv := getExprNdv(expr, builder)
 		// Single arg falls back to column NDV
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("default function", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "abs"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "abs"},
+			&planpb.Expr{Expr: &planpb.Expr_Col{Col: colRef}},
+		)
 		ndv := getExprNdv(expr, builder)
 		// Default function returns column NDV
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("zero-argument function", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "rand"},
-				},
-			},
-		}
+		expr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "rand"})
 		require.Equal(t, -1.0, getExprNdv(expr, builder))
 	})
 
@@ -1828,11 +1645,7 @@ func TestGetExprNdv(t *testing.T) {
 	})
 
 	t.Run("unsupported expr type", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 42}},
-			},
-		}
+		expr := planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 42}})
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
@@ -1958,13 +1771,7 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 		return bound
 	}
 	and := func(left, right *planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "and"},
-				Args: []*planpb.Expr{left, right},
-			}},
-		}
+		return planpb.NewFuncExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "and"}, left, right)
 	}
 
 	// The four predicates represent one interval, [36, 45]. Their estimate
@@ -2035,11 +1842,12 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 			if tc.upperOp == "<" {
 				open |= 2
 			}
-			rangeExpr := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "in_range"},
-				Args: []*planpb.Expr{lowerBound.GetF().Args[0], lowerBound.GetF().Args[1],
-					upperBound.GetF().Args[1], MakePlan2Uint8ConstExprWithType(open)},
-			}}}
+			rangeExpr := planpb.NewFuncExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "in_range"},
+				lowerBound.GetF().Args[0],
+				lowerBound.GetF().Args[1],
+				upperBound.GetF().Args[1],
+				MakePlan2Uint8ConstExprWithType(open),
+			)
 			require.Equal(t, tc.want, calcSelectivityByMinMaxForDecimal("in_range",
 				stats.MinValMap["price"], stats.MaxValMap["price"], rangeExpr))
 			require.Equal(t, tc.want, rangeScanBoundSelectivity(rangeExpr.GetF(), stats, "price", tc.want))

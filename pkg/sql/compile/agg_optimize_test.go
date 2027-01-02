@@ -68,18 +68,14 @@ func TestCheckAggOptimizeBoolMax(t *testing.T) {
 					if !lit.Isnull {
 						lit.Value = &plan.Literal_I64Val{I64Val: 1}
 					}
-					node.AggList = append(node.AggList, &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "count"},
-						Args: []*plan.Expr{{Expr: &plan.Expr_Lit{Lit: lit}}},
-					}}})
+					node.AggList = append(node.AggList,
+						plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "count"}, &plan.Expr{Expr: &plan.Expr_Lit{Lit: lit}}),
+					)
 					continue
 				}
-				node.AggList = append(node.AggList, &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: name},
-					Args: []*plan.Expr{{Typ: plan.Type{Id: int32(tc.typ)}, Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{ColPos: 0},
-					}}},
-				}}})
+				node.AggList = append(node.AggList, plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: name},
+					plan.NewColExpr(plan.Type{Id: int32(tc.typ)}, 0, 0, ""),
+				))
 			}
 			results, resultTypes, columns := checkAggOptimize(node)
 			if tc.eligible {
@@ -119,20 +115,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					},
 				},
 				AggList: []*plan.Expr{
-					{
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
-								Args: []*plan.Expr{
-									{
-										Expr: &plan.Expr_Col{
-											Col: &plan.ColRef{ColPos: 0},
-										},
-									},
-								},
-							},
-						},
-					},
+					plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "count"}, plan.NewColExpr(plan.Type{}, 0, 0, "")),
 				},
 			},
 			wantObjName:       "starcount",
@@ -144,16 +127,9 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 			node: &plan.Node{
 				TableDef: &plan.TableDef{Cols: []*plan.ColDef{}},
 				AggList: []*plan.Expr{
-					{
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
-								Args: []*plan.Expr{
-									{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}},
-								},
-							},
-						},
-					},
+					plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "count"},
+						&plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}},
+					),
 				},
 			},
 			wantObjName:       "starcount",
@@ -170,20 +146,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					},
 				},
 				AggList: []*plan.Expr{
-					{
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
-								Args: []*plan.Expr{
-									{
-										Expr: &plan.Expr_Col{
-											Col: &plan.ColRef{ColPos: 1},
-										},
-									},
-								},
-							},
-						},
-					},
+					plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "count"}, plan.NewColExpr(plan.Type{}, 0, 1, "")),
 				},
 			},
 			wantObjName:       "count",
@@ -199,23 +162,9 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					},
 				},
 				AggList: []*plan.Expr{
-					{
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									ObjName: "count",
-									Obj:     0,
-								},
-								Args: []*plan.Expr{
-									{
-										Expr: &plan.Expr_Col{
-											Col: &plan.ColRef{ColPos: 0},
-										},
-									},
-								},
-							},
-						},
-					},
+					plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "count", Obj: 0},
+						plan.NewColExpr(plan.Type{}, 0, 0, ""),
+					),
 				},
 			},
 			wantObjName:       "",

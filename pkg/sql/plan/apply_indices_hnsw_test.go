@@ -332,18 +332,8 @@ func TestPrepareHnswIndexContext_ArgsNotFound(t *testing.T) {
 				ObjName: "l2_distance",
 			},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode: scanNode,
@@ -409,20 +399,8 @@ func TestPrepareHnswIndexContext_ResolveVariableError(t *testing.T) {
 				ObjName: "l2_distance",
 			},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							ColPos: 0,
-						},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode: scanNode,
@@ -490,20 +468,8 @@ func TestPrepareHnswIndexContext_Success(t *testing.T) {
 				ObjName: "l2_distance",
 			},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							ColPos: 0,
-						},
-					},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Lit{
-						Lit: &plan.Literal{},
-					},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0),
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 			},
 		},
 		scanNode: scanNode,
@@ -575,30 +541,14 @@ func TestApplyIndicesForSortUsingHnswKeepsFiltersOnScan(t *testing.T) {
 	scanNodeID := builder.appendNode(scanNode, ctx)
 
 	scanNode.FilterList = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: ">="},
-					Args: []*plan.Expr{
-						{Typ: tableDef.Cols[2].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "category"}}},
-						MakePlan2Int32ConstExprWithType(20),
-					},
-				},
-			},
-		},
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "="},
-					Args: []*plan.Expr{
-						{Typ: tableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "note"}}},
-						makePlan2StringConstExprWithType("cold"),
-					},
-				},
-			},
-		},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: ">="},
+			&plan.Expr{Typ: tableDef.Cols[2].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "category"}}},
+			MakePlan2Int32ConstExprWithType(20),
+		),
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+			&plan.Expr{Typ: tableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "note"}}},
+			makePlan2StringConstExprWithType("cold"),
+		),
 	}
 
 	vecTyp := plan.Type{Id: int32(types.T_array_float32), Width: 3}
@@ -764,20 +714,8 @@ func TestPrepareHnswIndexContext_DifferentDistanceFunctions(t *testing.T) {
 						ObjName: tc.funcName,
 					},
 					Args: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_array_float32)},
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{
-									ColPos: 0,
-								},
-							},
-						},
-						{
-							Typ: plan.Type{Id: int32(types.T_array_float32)},
-							Expr: &plan.Expr_Lit{
-								Lit: &plan.Literal{},
-							},
-						},
+						GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0),
+						plan.NewLiteralExpr(plan.Type{Id: int32(types.T_array_float32)}, &plan.Literal{}),
 					},
 				},
 				scanNode: scanNode,

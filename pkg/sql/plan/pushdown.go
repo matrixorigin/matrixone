@@ -1109,13 +1109,11 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 		// An internal entries query can rank in SQL when the reader cannot
 		// apply all predicates before Top-K. Rank on the full dot product.
 		// WHERE still uses the SQL domain, as does the outer final projection.
-		projNode.ProjectList[orderCol.ColPos] = &plan.Expr{
-			Typ: orderFunc.Typ,
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 2), ObjName: "_ivf_f64_rank_inner_product"},
-				Args: f.Args,
-			}},
-		}
+		projNode.ProjectList[orderCol.ColPos] = plan.NewFuncExpr(
+			orderFunc.Typ,
+			&plan.ObjectRef{Obj: function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 2), ObjName: "_ivf_f64_rank_inner_product"},
+			f.Args...,
+		)
 	}
 	if !validLimit || builder.optimizerHints != nil && builder.optimizerHints.pushDownLimitToScan != 0 {
 		return
@@ -1172,15 +1170,7 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 
 	orderFuncTag := builder.genNewBindTag()
 	scanNode.BindingTags = append(scanNode.BindingTags, orderFuncTag)
-	projNode.ProjectList[orderCol.ColPos] = &plan.Expr{
-		Typ: orderFunc.Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: orderFuncTag,
-				ColPos: 0,
-			},
-		},
-	}
+	projNode.ProjectList[orderCol.ColPos] = GetColExpr(orderFunc.Typ, orderFuncTag, 0)
 
 	builder.nameByColRef[[2]int32{orderFuncTag, 0}] = "__dist_func__"
 }

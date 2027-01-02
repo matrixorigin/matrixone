@@ -326,12 +326,7 @@ func TestRequiredEnumImplicitDefaultUsesFirstOrdinal(t *testing.T) {
 
 func TestFuncCastForEnumTypeKeepsMatchingErrorMember(t *testing.T) {
 	target := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"}
-	expr := &plan.Expr{
-		Typ: target,
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_EnumVal{EnumVal: 0},
-		}},
-	}
+	expr := plan.NewLiteralExpr(target, &plan.Literal{Value: &plan.Literal_EnumVal{EnumVal: 0}})
 
 	got, err := funcCastForEnumType(context.Background(), expr, target)
 	require.NoError(t, err)
@@ -345,13 +340,7 @@ func TestNormalizeDeleteOldSetValueReusesStoredBitmap(t *testing.T) {
 		{Id: int32(types.T_uint64), Enumvalues: "", EnumCollation: types.EnumCollationUTF8Bin},
 		{Id: int32(types.T_uint64), Enumvalues: ",a", EnumCollation: types.EnumCollationGeneralCI},
 	} {
-		stored := &plan.Expr{
-			Typ: typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: 2,
-				ColPos: 3,
-			}},
-		}
+		stored := GetColExpr(typ, 2, 3)
 		display, err := makeEnumOrSetDisplayValue(context.Background(), stored)
 		require.NoError(t, err)
 
@@ -554,18 +543,8 @@ func TestGeometrySubtypeCompatible(t *testing.T) {
 func TestFuncCastForGeometryTypeNull(t *testing.T) {
 	target := *geometryPlanType(types.T_geometry, "GEOMETRY", 0, false)
 	for _, expr := range []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_any)},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Isnull: true},
-			},
-		},
-		{
-			Typ: plan.Type{Id: int32(types.T_text)},
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{Isnull: true},
-			},
-		},
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true}),
+		plan.NewLiteralExpr(plan.Type{Id: int32(types.T_text)}, &plan.Literal{Isnull: true}),
 	} {
 		casted, err := funcCastForGeometryType(context.Background(), expr, target)
 		require.NoError(t, err)

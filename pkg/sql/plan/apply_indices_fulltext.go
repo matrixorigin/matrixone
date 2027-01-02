@@ -664,16 +664,7 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 		secondProjectTag := builder.genNewBindTag()
 		secondPkExpr := builder.buildPkExprFromNode(secondScanNodeID, pkType, scanNode.TableDef.Pkey.PkeyColName)
 		if secondPkExpr == nil {
-			secondPkExpr = &plan.Expr{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: baseSecondScan.BindingTags[0],
-						ColPos: pkPos,
-						Name:   scanNode.TableDef.Cols[pkPos].Name,
-					},
-				},
-			}
+			secondPkExpr = plan.NewColExpr(pkType, baseSecondScan.BindingTags[0], pkPos, scanNode.TableDef.Cols[pkPos].Name)
 		}
 		secondProjectNodeID := builder.appendNode(&plan.Node{
 			NodeType:    plan.Node_PROJECT,
@@ -684,24 +675,8 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 
 		// Inner join: (ft_func_chain JOIN secondScanProject)
 		innerJoinOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: last_ftnode_pkcol.GetCol().RelPos,
-						ColPos: 0,
-					},
-				},
-			},
-			{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: secondProjectTag,
-						ColPos: 0,
-					},
-				},
-			},
+			GetColExpr(pkType, last_ftnode_pkcol.GetCol().RelPos, 0),
+			GetColExpr(pkType, secondProjectTag, 0),
 		})
 
 		innerJoinNodeID := builder.appendNode(&plan.Node{
@@ -735,28 +710,12 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 			tag := builder.genNewMsgTag()
 			ftNode := builder.qry.Nodes[ftNodeID]
 
-			bExpr := &plan.Expr{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: secondProjectTag,
-						ColPos: 0,
-					},
-				},
-			}
+			bExpr := GetColExpr(pkType, secondProjectTag, 0)
 			bSpec := MakeRuntimeFilter(tag, false, 0, bExpr, false)
 			bSpec.UseMembershipFilter = true
 			innerJoinNode.RuntimeFilterBuildList = append(innerJoinNode.RuntimeFilterBuildList, bSpec)
 
-			pExpr := &plan.Expr{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: ftNode.BindingTags[0],
-						ColPos: 0,
-					},
-				},
-			}
+			pExpr := GetColExpr(pkType, ftNode.BindingTags[0], 0)
 			pSpec := MakeRuntimeFilter(tag, false, 0, pExpr, false)
 			pSpec.UseMembershipFilter = true
 			ftNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{pSpec}
@@ -774,24 +733,8 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 		// runtime filter was approximate. A row fetch must not resample it.
 		scanNode.FilterList = slices.DeleteFunc(scanNode.FilterList, scalarResultMayChangeWhenRepeated)
 		outerOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: scanNode.BindingTags[0],
-						ColPos: pkPos,
-					},
-				},
-			},
-			{
-				Typ: pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: last_ftnode_pkcol.GetCol().RelPos,
-						ColPos: 0,
-					},
-				},
-			},
+			GetColExpr(pkType, scanNode.BindingTags[0], pkPos),
+			GetColExpr(pkType, last_ftnode_pkcol.GetCol().RelPos, 0),
 		})
 
 		outerJoinNodeID := builder.appendNode(&plan.Node{
@@ -804,24 +747,8 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 		// IN-list runtime filter: innerJoin(build) -> scanNode(probe)
 		rfTag2 := builder.genNewMsgTag()
 
-		probeExpr2 := &plan.Expr{
-			Typ: pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: scanNode.BindingTags[0],
-					ColPos: pkPos,
-				},
-			},
-		}
-		buildExpr2 := &plan.Expr{
-			Typ: pkType,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: -1,
-					ColPos: 0,
-				},
-			},
-		}
+		probeExpr2 := GetColExpr(pkType, scanNode.BindingTags[0], pkPos)
+		buildExpr2 := GetColExpr(pkType, -1, 0)
 		const unlimitedInFilterCard = int32(1<<31 - 1)
 		outerJoinNode := builder.qry.Nodes[outerJoinNodeID]
 		probeSpec2, buildSpec2, hasRuntimeFilter := builder.makeExactRuntimeFilterPair(
@@ -1218,10 +1145,7 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 	//     those TVF outputs. Verified live: ORDER BY <include col> — even unprojected, even with
 	//     base/TVF ordinals differing — returns correct rows on this 0-JOIN plan.
 	scoreOrderBy := []*OrderBySpec{{
-		Expr: &Expr{
-			Typ:  ftnode.TableDef.Cols[1].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: ftTag, ColPos: 1}},
-		},
+		Expr: GetColExpr(ftnode.TableDef.Cols[1].Typ, ftTag, 1),
 		Flag: plan.OrderBySpec_DESC,
 	}}
 	if sortNode != nil {
@@ -1254,10 +1178,7 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 	wrappedRewriter := builder.fullText2ScoreRewriter([]fulltextServedMatch{{fn: fn, nodeID: ftnodeID, fulltext2: true}})
 	for i := range projNode.ProjectList {
 		if isProjIndexPosition(projids, int32(i)) {
-			projNode.ProjectList[i] = &Expr{
-				Typ:  scoreType,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: ftTag, ColPos: 1}},
-			}
+			projNode.ProjectList[i] = GetColExpr(scoreType, ftTag, 1)
 			continue
 		}
 		projNode.ProjectList[i] = replaceScoreFnInExprBy(projNode.ProjectList[i], wrappedRewriter)
@@ -1833,9 +1754,7 @@ func (builder *QueryBuilder) fullText2ScoreColRef(nodeID int32) *plan.Expr {
 	if node == nil || node.TableDef == nil || len(node.TableDef.Cols) < 2 || len(node.BindingTags) == 0 {
 		return nil
 	}
-	return &plan.Expr{Typ: node.TableDef.Cols[1].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-		RelPos: node.BindingTags[0], ColPos: 1,
-	}}}
+	return GetColExpr(node.TableDef.Cols[1].Typ, node.BindingTags[0], 1)
 }
 
 func (builder *QueryBuilder) fullText2ScoreRewriter(served []fulltextServedMatch) func(*plan.Function) *plan.Expr {

@@ -35,15 +35,7 @@ func makeIvfFlatIndexTblScan(builder *QueryBuilder, bindCtx *BindContext,
 	indexTableDefs []*TableDef, idxRefs []*ObjectRef, idxTableId int32) (int32, []*Expr) {
 	scanNodeProjections := make([]*Expr, len(indexTableDefs[idxTableId].Cols))
 	for colIdx, column := range indexTableDefs[idxTableId].Cols {
-		scanNodeProjections[colIdx] = &plan.Expr{
-			Typ: column.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					ColPos: int32(colIdx),
-					Name:   column.Name,
-				},
-			},
-		}
+		scanNodeProjections[colIdx] = plan.NewColExpr(column.Typ, 0, int32(colIdx), column.Name)
 	}
 	centroidsScanId := builder.appendNode(&Node{
 		NodeType:    plan.Node_TABLE_SCAN,
@@ -146,16 +138,7 @@ func makeTblCrossJoinL2Centroids(builder *QueryBuilder, bindCtx *BindContext, ta
 		},
 	}
 	for _, includeCol := range includeSourceCols {
-		projectList = append(projectList, &plan.Expr{
-			Typ: *DeepCopyType(&includeCol.typ),
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 0,
-					ColPos: int32(includeCol.pos),
-					Name:   includeCol.name,
-				},
-			},
-		})
+		projectList = append(projectList, plan.NewColExpr(*DeepCopyType(&includeCol.typ), 0, int32(includeCol.pos), includeCol.name))
 	}
 
 	joinTblAndCentroidsUsingCrossL2Join := builder.appendNode(&plan.Node{

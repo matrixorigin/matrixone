@@ -3081,16 +3081,7 @@ func setMockGeneratedColumn(t *testing.T, mock *MockOptimizer, tableName, genera
 	}
 
 	generatedCol.GeneratedCol = &plan.GeneratedCol{
-		Expr: &plan.Expr{
-			Typ: sourceCol.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 0,
-					ColPos: sourcePos,
-					Name:   sourceName,
-				},
-			},
-		},
+		Expr:     plan.NewColExpr(sourceCol.Typ, 0, sourcePos, sourceName),
 		IsStored: true,
 	}
 }
@@ -3132,14 +3123,7 @@ func requireMockColumn(t *testing.T, mock *MockOptimizer, tableName, colName str
 }
 
 func makeStringConstExpr(typ plan.Type, value string) *plan.Expr {
-	return &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{Sval: value},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(typ, &plan.Literal{Value: &plan.Literal_Sval{Sval: value}})
 }
 
 func requireFallbackSourceProjectNode(t *testing.T, query *Query, projectLen int, marker string) *Node {
@@ -3525,16 +3509,7 @@ func TestReplaceRewritesLegacyGeneratedColumnCast(t *testing.T) {
 	}
 	require.NotNil(t, source)
 	require.NotNil(t, generated)
-	sourceExpr := &plan.Expr{
-		Typ: source.Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: sourcePos,
-				Name:   source.Name,
-			},
-		},
-	}
+	sourceExpr := plan.NewColExpr(source.Typ, 0, sourcePos, source.Name)
 	legacyExpr, err := forceCastExprWithName(t.Context(), sourceExpr, generated.Typ, "cast_strict")
 	require.NoError(t, err)
 	generated.GeneratedCol = &plan.GeneratedCol{Expr: legacyExpr, IsStored: true}
@@ -3733,12 +3708,7 @@ func TestInsertAddsCheckConstraintFilter(t *testing.T) {
 		tableDef := mock.ctxt.tables["fake_pk_t"]
 		tableDef.Indexes = nil
 		colPos := tableDef.Name2ColIndex["a"]
-		colExpr := &plan.Expr{
-			Typ: tableDef.Cols[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 0, ColPos: colPos},
-			},
-		}
+		colExpr := GetColExpr(tableDef.Cols[colPos].Typ, 0, colPos)
 		checkExpr, err := BindFuncExprImplByPlanExpr(
 			t.Context(),
 			">",
@@ -4171,12 +4141,7 @@ func TestCheckConstraintWithChildForeignKey(t *testing.T) {
 		mock := NewMockOptimizer(true)
 		tableDef := mock.ctxt.tables["emp"]
 		colPos := tableDef.Name2ColIndex["empno"]
-		colExpr := &plan.Expr{
-			Typ: tableDef.Cols[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 0, ColPos: colPos},
-			},
-		}
+		colExpr := GetColExpr(tableDef.Cols[colPos].Typ, 0, colPos)
 		checkExpr, err := BindFuncExprImplByPlanExpr(
 			t.Context(),
 			">",
@@ -5380,9 +5345,7 @@ func TestReplaceRecursiveCascadeLocksReferencedUniqueIndexKey(t *testing.T) {
 	sourceTag := builder.genNewBindTag()
 	sourceProject := make([]*plan.Expr, len(cascadeChild.Cols))
 	for i, col := range cascadeChild.Cols {
-		sourceProject[i] = &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: sourceTag, ColPos: int32(i), Name: col.Name,
-		}}}
+		sourceProject[i] = plan.NewColExpr(col.Typ, sourceTag, int32(i), col.Name)
 	}
 	sourceNodeID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_TABLE_SCAN, ObjRef: mock.ctxt.objects[cascadeChild.Name],

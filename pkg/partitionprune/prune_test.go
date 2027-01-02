@@ -20,8 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/partitionservice"
-
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -31,301 +29,77 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPrunePartitionByExpr(t *testing.T) {
+func newPruneInput(t *testing.T) (*process.Process, *batch.Batch) {
+	t.Helper()
 	mp := mpool.MustNewZeroNoFixed()
-	proc := process.NewTopProcess(
-		context.Background(),
-		mp,
-		nil, // no txn client
-		nil, // no txn operator
-		nil, // no file service
-		nil, // no lock service
-		nil, // no query client
-		nil, // no hakeeper
-		nil, // no udf service
-		nil, // no auto increase
-		nil,
-	)
-	defer proc.Free()
-
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	proc := process.NewTopProcess(context.Background(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	bat := batch.NewWithSize(2)
+	t.Cleanup(func() {
+		bat.Clean(mp)
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, mp.OnHeapCurrNB())
+	})
 	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
 	bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType())
-
-	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, proc.Mp()))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(2), false, proc.Mp()))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(3), false, proc.Mp()))
-
-	require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte("a"), false, proc.Mp()))
-	require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte("b"), false, proc.Mp()))
-	require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte("c"), false, proc.Mp()))
-
+	for i, v := range []string{"a", "b", "c"} {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(i+1), false, mp))
+		require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte(v), false, mp))
+	}
 	bat.SetRowCount(3)
+	return proc, bat
+}
 
-	t.Run("normal filter", func(t *testing.T) {
-		// hash 2
-		// 1%2=1, 2%2=0, 3%2=1
-		expr := &plan.Expr{
-			Typ: plan.Type{Id: 10},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{
-						Obj:     0,
-						ObjName: "=",
-					},
-					Args: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: 28},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: &plan.ObjectRef{
-										Obj:     64424509440,
-										ObjName: "%",
-									},
-									Args: []*plan.Expr{
-										{
-											Typ: plan.Type{Id: 28},
-											Expr: &plan.Expr_F{
-												F: &plan.Function{
-													Func: &plan.ObjectRef{
-														Obj:     90194313216,
-														ObjName: "cast",
-													},
-													Args: []*plan.Expr{
-														{
-															Typ: plan.Type{Id: 22},
-															Expr: &plan.Expr_Col{
-																Col: &plan.ColRef{
-																	RelPos: 0,
-																	ColPos: 0,
-																},
-															},
-														},
-														{
-															Typ:  plan.Type{Id: 28},
-															Expr: &plan.Expr_T{T: &plan.TargetType{}},
-														},
-													},
-												},
-											},
-										},
-										{
-											Typ: plan.Type{Id: 28},
-											Expr: &plan.Expr_Lit{
-												Lit: &plan.Literal{
-													Value: &plan.Literal_U64Val{U64Val: 2},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-						{
-							Typ: plan.Type{Id: 28},
-							Expr: &plan.Expr_Lit{
-								Lit: &plan.Literal{
-									Value: &plan.Literal_U64Val{U64Val: 0},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
+func parityPartition(typ types.T, id uint64) partition.Partition {
+	col := plan.NewColExpr(plan.Type{Id: int32(typ)}, 0, 0, "")
+	return partition.Partition{Position: uint32(id), Expr: hashPartitionExpr(col, 2, id)}
+}
 
-		partition := partition.Partition{
-			Expr: expr,
-		}
+func requirePrunedRows(t *testing.T, bat *batch.Batch, ids []int64, names ...string) {
+	t.Helper()
+	require.Equal(t, len(ids), bat.RowCount())
+	require.Equal(t, ids, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
+	for i, name := range names {
+		require.Equal(t, name, bat.Vecs[1].GetStringAt(i))
+	}
+}
 
-		result, err := PrunePartitionByExpr(proc, bat, partition, -1)
-		require.NoError(t, err)
-		require.Equal(t, 1, result.RowCount())
-	})
+func TestPrunePartitionByExpr(t *testing.T) {
+	proc, bat := newPruneInput(t)
+	// Exercise both the narrower declared key and the input vector's own type.
+	for _, typ := range []types.T{types.T_int32, types.T_int64} {
+		t.Run(typ.String(), func(t *testing.T) {
+			result, err := PrunePartitionByExpr(proc, bat, parityPartition(typ, 0), -1)
+			require.NoError(t, err)
+			defer result.Clean(proc.Mp())
+			requirePrunedRows(t, result, []int64{2}, "b")
+			requirePrunedRows(t, bat, []int64{1, 2, 3}, "a", "b", "c")
+		})
+	}
 }
 
 func TestPrune(t *testing.T) {
-	mp := mpool.MustNewZeroNoFixed()
-	proc := process.NewTopProcess(
-		context.Background(),
-		mp,
-		nil, // no txn client
-		nil, // no txn operator
-		nil, // no file service
-		nil, // no lock service
-		nil, // no query client
-		nil, // no hakeeper
-		nil, // no udf service
-		nil, // no auto increase
-		nil,
-	)
-	defer proc.Free()
-
-	bat := batch.NewWithSize(2)
-	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
-	bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType())
-
-	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, proc.Mp()))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(2), false, proc.Mp()))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(3), false, proc.Mp()))
-
-	require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte("a"), false, proc.Mp()))
-	require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte("b"), false, proc.Mp()))
-	require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte("c"), false, proc.Mp()))
-
-	bat.SetRowCount(3)
-
+	proc, bat := newPruneInput(t)
 	t.Run("multiple partitions", func(t *testing.T) {
-		metadata := partition.PartitionMetadata{
-			Partitions: []partition.Partition{
-				{
-					Expr: &plan.Expr{
-						Typ: plan.Type{Id: 10},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									Obj:     0,
-									ObjName: "=",
-								},
-								Args: []*plan.Expr{
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{
-													Obj:     64424509440,
-													ObjName: "%",
-												},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{Id: 28},
-														Expr: &plan.Expr_F{
-															F: &plan.Function{
-																Func: &plan.ObjectRef{
-																	Obj:     90194313216,
-																	ObjName: "cast",
-																},
-																Args: []*plan.Expr{
-																	{
-																		Typ: plan.Type{Id: 22},
-																		Expr: &plan.Expr_Col{
-																			Col: &plan.ColRef{
-																				RelPos: 1,
-																				ColPos: 0,
-																				Name:   "name",
-																			},
-																		},
-																	},
-																	{
-																		Typ:  plan.Type{Id: 28},
-																		Expr: &plan.Expr_T{T: &plan.TargetType{}},
-																	},
-																},
-															},
-														},
-													},
-													{
-														Typ: plan.Type{Id: 28},
-														Expr: &plan.Expr_Lit{
-															Lit: &plan.Literal{
-																Value: &plan.Literal_U64Val{U64Val: 2},
-															},
-														},
-													},
-												},
-											},
-										},
-									},
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_Lit{
-											Lit: &plan.Literal{
-												Value: &plan.Literal_U64Val{U64Val: 0},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-				{
-					Expr: &plan.Expr{
-						Typ: plan.Type{Id: 10},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									Obj:     0,
-									ObjName: "=",
-								},
-								Args: []*plan.Expr{
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{
-													Obj:     64424509440,
-													ObjName: "%",
-												},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{Id: 28},
-														Expr: &plan.Expr_F{
-															F: &plan.Function{
-																Func: &plan.ObjectRef{
-																	Obj:     90194313216,
-																	ObjName: "cast",
-																},
-																Args: []*plan.Expr{
-																	{
-																		Typ: plan.Type{Id: 22},
-																		Expr: &plan.Expr_Col{
-																			Col: &plan.ColRef{
-																				RelPos: 1,
-																				ColPos: 0,
-																				Name:   "name",
-																			},
-																		},
-																	},
-																	{
-																		Typ:  plan.Type{Id: 28},
-																		Expr: &plan.Expr_T{T: &plan.TargetType{}},
-																	},
-																},
-															},
-														},
-													},
-													{
-														Typ: plan.Type{Id: 28},
-														Expr: &plan.Expr_Lit{
-															Lit: &plan.Literal{
-																Value: &plan.Literal_U64Val{U64Val: 2},
-															},
-														},
-													},
-												},
-											},
-										},
-									},
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_Lit{
-											Lit: &plan.Literal{
-												Value: &plan.Literal_U64Val{U64Val: 1},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
-
+		metadata := partition.PartitionMetadata{Partitions: []partition.Partition{
+			parityPartition(types.T_int32, 0), parityPartition(types.T_int32, 1),
+		}}
 		result, err := Prune(proc, bat, metadata, -1)
 		require.NoError(t, err)
-		require.Equal(t, 2, batchCount(result))
+		defer result.Close()
+		var positions []uint32
+		result.Iter(func(part partition.Partition, rows *batch.Batch) bool {
+			positions = append(positions, part.Position)
+			if part.Position == 0 {
+				requirePrunedRows(t, rows, []int64{2}, "b")
+			} else {
+				requirePrunedRows(t, rows, []int64{1, 3}, "a", "c")
+			}
+			return true
+		})
+		require.Equal(t, []uint32{0, 1}, positions)
+		requirePrunedRows(t, bat, []int64{1, 2, 3}, "a", "b", "c")
 	})
 
 	t.Run("empty partitions", func(t *testing.T) {
@@ -341,12 +115,7 @@ func TestPrune(t *testing.T) {
 		metadata := partition.PartitionMetadata{
 			Partitions: []partition.Partition{
 				{
-					Expr: &plan.Expr{
-						Typ: plan.Type{Id: int32(types.T_bool)},
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: false}},
-						},
-					},
+					Expr: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: false}}),
 				},
 			},
 		}
@@ -360,13 +129,4 @@ func TestPrune(t *testing.T) {
 		require.Equal(t, moerr.ER_NO_PARTITION_FOR_GIVEN_VALUE, diagnostic.MySQLCode())
 		require.Equal(t, "HY000", diagnostic.SqlState())
 	})
-}
-
-func batchCount(result partitionservice.PruneResult) int {
-	count := 0
-	result.Iter(func(partition partition.Partition, bat *batch.Batch) bool {
-		count++
-		return true
-	})
-	return count
 }

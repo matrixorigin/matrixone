@@ -348,24 +348,18 @@ func TestCheckNoNeedCastWithTrailingZeros(t *testing.T) {
 			require.NoError(t, err)
 
 			// Create constant expression
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.constScale,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Decimal128Val{
-							Decimal128Val: &plan.Decimal128{
-								A: int64(dec.B0_63),
-								B: int64(dec.B64_127),
-							},
+			constExpr := plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.constScale},
+				&plan.Literal{
+					Isnull: false,
+					Value: &plan.Literal_Decimal128Val{
+						Decimal128Val: &plan.Decimal128{
+							A: int64(dec.B0_63),
+							B: int64(dec.B64_127),
 						},
 					},
 				},
-			}
+			)
 
 			constType := types.Type{
 				Oid:   types.T_decimal128,
@@ -399,10 +393,7 @@ func TestCheckNoNeedCastWithTrailingZeros(t *testing.T) {
 // failing at execution time.
 func TestCheckNoNeedCastIntIntoDecimalDomain(t *testing.T) {
 	intLiteral := func(v int64) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}}},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}})
 	}
 	uintLiteral := func(v uint64) *plan.Expr {
 		return &plan.Expr{
@@ -470,43 +461,25 @@ func TestBindFuncExprWithTrailingZeros(t *testing.T) {
 			t.Logf("Test: %s", tt.description)
 
 			// Create column expression
-			colExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.colScale,
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					},
-				},
-			}
+			colExpr := GetColExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.colScale}, 0, 0)
 
 			// Parse the constant value
 			dec, _, err := types.Parse128(tt.constValue)
 			require.NoError(t, err)
 
 			// Create constant expression
-			constExpr := &plan.Expr{
-				Typ: plan.Type{
-					Id:    int32(types.T_decimal128),
-					Width: 38,
-					Scale: tt.constScale,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Isnull: false,
-						Value: &plan.Literal_Decimal128Val{
-							Decimal128Val: &plan.Decimal128{
-								A: int64(dec.B0_63),
-								B: int64(dec.B64_127),
-							},
+			constExpr := plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: tt.constScale},
+				&plan.Literal{
+					Isnull: false,
+					Value: &plan.Literal_Decimal128Val{
+						Decimal128Val: &plan.Decimal128{
+							A: int64(dec.B0_63),
+							B: int64(dec.B64_127),
 						},
 					},
 				},
-			}
+			)
 
 			// Call BindFuncExprImplByPlanExpr
 			result, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{colExpr, constExpr})

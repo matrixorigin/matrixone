@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -138,13 +139,10 @@ func TestRangeFoldNormalizationDoesNotMutateFilter(t *testing.T) {
 	t.Cleanup(func() { proc.Free(); require.Zero(t, mp.CurrNB()) })
 	filter := makeNamedEqualExpr(0, "a", 1)
 	one := int64(1)
-	filter.GetF().Args[1] = &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: "+"},
-		Args: []*plan.Expr{
-			{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{IsConst: true, Data: types.EncodeInt64(&one)}}},
-			{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{IsConst: true}}},
-		},
-	}}}
+	filter.GetF().Args[1] = plan.NewFuncExpr(plan.Type{Id: int32(types.T_int64)}, &plan.ObjectRef{ObjName: "+"},
+		&plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{IsConst: true, Data: types.EncodeInt64(&one)}}},
+		&plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{IsConst: true}}},
+	)
 	before := plan2.DeepCopyExpr(filter)
 	got, err := Filter(proc, []*plan.Expr{filter}, namedRangePartitionMetadata("a"))
 	require.NoError(t, err)
@@ -596,39 +594,13 @@ func BenchmarkListFilterCompositeKeyDelete(b *testing.B) {
 
 // Helper functions to create test expressions
 func makeEqualExpr(colPos int32, value int64) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "=",
-				},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: int32(types.T_int64)},
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{
-								Isnull: false,
-								Value: &plan.Literal_I64Val{
-									I64Val: value,
-								},
-							},
-						},
-						Typ: plan.Type{
-							Id: int32(types.T_int64),
-						},
-					},
-				},
-			},
-		},
-	}
+	return plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, colPos, ""),
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_int64)},
+			&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: value}},
+		),
+	)
 }
 
 func makeNamedEqualExpr(colPos int32, name string, value int64) *plan.Expr {
@@ -649,485 +621,108 @@ func namedRangePartitionMetadata(name string) partition.PartitionMetadata {
 }
 
 func makeEqualExprInt32(colPos int32, value int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "=",
-				},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: int32(types.T_int32)},
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{
-								Isnull: false,
-								Value: &plan.Literal_I32Val{
-									I32Val: value,
-								},
-							},
-						},
-						Typ: plan.Type{
-							Id: int32(types.T_int32),
-						},
-					},
-				},
-			},
-		},
-	}
+	return plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, colPos, ""),
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_int32)},
+			&plan.Literal{Isnull: false, Value: &plan.Literal_I32Val{I32Val: value}},
+		),
+	)
 }
 
 func makeInExpr(colPos int32, values []int32) *plan.Expr {
 	list := make([]*plan.Expr, len(values))
 	for i, v := range values {
-		list[i] = &plan.Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Isnull: false,
-					Value: &plan.Literal_I32Val{
-						I32Val: v,
-					},
-				},
-			},
-			Typ: plan.Type{
-				Id: int32(types.T_int32),
-			},
-		}
+		list[i] = plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_int32)},
+			&plan.Literal{Isnull: false, Value: &plan.Literal_I32Val{I32Val: v}},
+		)
 	}
-	return &plan.Expr{
-		Typ: plan.Type{Id: 10},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "in",
-				},
-				Args: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Expr: &plan.Expr_List{
-							List: &plan.ExprList{
-								List: list,
-							},
-						},
-					},
+	return plan.NewFuncExpr(plan.Type{Id: 10}, &plan.ObjectRef{ObjName: "in"},
+		plan.NewColExpr(plan.Type{}, 0, colPos, ""),
+		&plan.Expr{
+			Expr: &plan.Expr_List{
+				List: &plan.ExprList{
+					List: list,
 				},
 			},
 		},
-	}
+	)
 }
 
 func newTestHashExpr(col string, id uint64) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: 10},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     0,
-					ObjName: "=",
-				},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: 28},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									Obj:     64424509440,
-									ObjName: "%",
-								},
-								Args: []*plan.Expr{
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{
-													Obj:     90194313216,
-													ObjName: "cast",
-												},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{Id: 22},
-														Expr: &plan.Expr_Col{
-															Col: &plan.ColRef{
-																RelPos: 1,
-																ColPos: 0,
-																Name:   col,
-															},
-														},
-													},
-													{
-														Typ:  plan.Type{Id: 28},
-														Expr: &plan.Expr_T{T: &plan.TargetType{}},
-													},
-												},
-											},
-										},
-									},
-									{
-										Typ: plan.Type{Id: 28},
-										Expr: &plan.Expr_Lit{
-											Lit: &plan.Literal{
-												Value: &plan.Literal_U64Val{U64Val: 3},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-					{
-						Typ: plan.Type{Id: 28},
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{
-								Value: &plan.Literal_U64Val{U64Val: id},
-							},
-						},
-					},
-				},
-			},
-		},
+	return hashPartitionExpr(plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 1, 0, col), 3, id)
+}
+
+func hashPartitionExpr(col *plan.Expr, count, id uint64) *plan.Expr {
+	unsigned := plan.Type{Id: int32(types.T_uint64)}
+	value := func(v uint64) *plan.Expr {
+		return plan.NewLiteralExpr(unsigned, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: v}})
 	}
+	key := partitionCast(col, unsigned)
+	mod := plan.NewFuncExpr(unsigned, &plan.ObjectRef{Obj: function.EncodeOverloadID(function.MOD, 0), ObjName: "%"}, key, value(count))
+	return plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)},
+		&plan.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="}, mod, value(id))
+}
+
+func partitionCast(expr *plan.Expr, target plan.Type) *plan.Expr {
+	return plan.NewFuncExpr(target, &plan.ObjectRef{Obj: function.EncodeOverloadID(function.CAST, 0), ObjName: "cast"},
+		expr, &plan.Expr{Typ: target, Expr: &plan.Expr_T{T: &plan.TargetType{}}})
+}
+
+func partitionBound(value int64) *plan.Expr {
+	lit := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: value}})
+	return partitionCast(lit, plan.Type{Id: int32(types.T_int32)})
 }
 
 func newTestRangeExpr(col string, partitionNum int64) *plan.Expr {
-	if partitionNum == 0 {
-		// a < 1
-		return &plan.Expr{
-			Typ: plan.Type{Id: 10},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{
-						ObjName: "<",
-						Obj:     17179869184,
-					},
-					Args: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: 22},
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{RelPos: 1, ColPos: 0, Name: col},
-							},
-						},
-						{
-							Typ: plan.Type{Id: 22},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: &plan.ObjectRef{
-										Obj:     90194313216,
-										ObjName: "cast",
-									},
-									Args: []*plan.Expr{
-										{
-											Typ: plan.Type{Id: 23},
-											Expr: &plan.Expr_Lit{
-												Lit: &plan.Literal{
-													Value: &plan.Literal_I64Val{I64Val: 1},
-												},
-											},
-										},
-										{
-											Typ:  plan.Type{Id: 22},
-											Expr: &plan.Expr_T{T: &plan.TargetType{}},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
-	} else {
-		// partitionNum <= a < partitionNum + 1
-		return &plan.Expr{
-			Typ: plan.Type{Id: 10},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{
-						ObjName: "and",
-						Obj:     73014444032,
-					},
-					Args: []*plan.Expr{
-						// partitionNum <= a
-						{
-							Typ: plan.Type{Id: 10},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: &plan.ObjectRef{
-										ObjName: ">=",
-										Obj:     12884901888,
-									},
-									Args: []*plan.Expr{
-										{
-											Typ: plan.Type{Id: 22},
-											Expr: &plan.Expr_Col{
-												Col: &plan.ColRef{RelPos: 1, ColPos: 0, Name: col},
-											},
-										},
-										{
-											Typ: plan.Type{Id: 22},
-											Expr: &plan.Expr_F{
-												F: &plan.Function{
-													Func: &plan.ObjectRef{
-														Obj:     90194313216,
-														ObjName: "cast",
-													},
-													Args: []*plan.Expr{
-														{
-															Typ: plan.Type{Id: 23},
-															Expr: &plan.Expr_Lit{
-																Lit: &plan.Literal{
-																	Value: &plan.Literal_I64Val{I64Val: partitionNum},
-																},
-															},
-														},
-														{
-															Typ:  plan.Type{Id: 22},
-															Expr: &plan.Expr_T{T: &plan.TargetType{}},
-														},
-													},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-						// a < partitionNum + 1
-						{
-							Typ: plan.Type{Id: 10},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: &plan.ObjectRef{
-										ObjName: "<",
-										Obj:     17179869184,
-									},
-									Args: []*plan.Expr{
-										{
-											Typ: plan.Type{Id: 22},
-											Expr: &plan.Expr_Col{
-												Col: &plan.ColRef{RelPos: 1, ColPos: 0, Name: col},
-											},
-										},
-										{
-											Typ: plan.Type{Id: 22},
-											Expr: &plan.Expr_F{
-												F: &plan.Function{
-													Func: &plan.ObjectRef{
-														Obj:     90194313216,
-														ObjName: "cast",
-													},
-													Args: []*plan.Expr{
-														{
-															Typ: plan.Type{Id: 23},
-															Expr: &plan.Expr_Lit{
-																Lit: &plan.Literal{
-																	Value: &plan.Literal_I64Val{I64Val: partitionNum + 1},
-																},
-															},
-														},
-														{
-															Typ:  plan.Type{Id: 22},
-															Expr: &plan.Expr_T{T: &plan.TargetType{}},
-														},
-													},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
+	column := func() *plan.Expr {
+		return plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 1, 0, col)
 	}
+	boolean := plan.Type{Id: int32(types.T_bool)}
+	upper := plan.NewFuncExpr(boolean, &plan.ObjectRef{ObjName: "<", Obj: function.EncodeOverloadID(function.LESS_THAN, 0)},
+		column(), partitionBound(partitionNum+1))
+	if partitionNum == 0 {
+		return upper
+	}
+	lower := plan.NewFuncExpr(boolean, &plan.ObjectRef{ObjName: ">=", Obj: function.EncodeOverloadID(function.GREAT_EQUAL, 0)},
+		column(), partitionBound(partitionNum))
+	return plan.NewFuncExpr(boolean, &plan.ObjectRef{ObjName: "and", Obj: function.EncodeOverloadID(function.AND, 0)}, lower, upper)
 }
 
 func newTestValuesInExpr(col string) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: 10},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "in",
-					Obj:     506806140934,
-				},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: 22},
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{RelPos: 1, ColPos: 0, Name: col},
-						},
-					},
-					{
-						Typ: plan.Type{Id: 202},
-						Expr: &plan.Expr_List{
-							List: &plan.ExprList{
-								List: []*plan.Expr{
-									{
-										Typ: plan.Type{Id: 22},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{
-													Obj:     90194313216,
-													ObjName: "cast",
-												},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{Id: 23},
-														Expr: &plan.Expr_Lit{
-															Lit: &plan.Literal{
-																Value: &plan.Literal_I64Val{I64Val: 1},
-															},
-														},
-													},
-													{
-														Typ:  plan.Type{Id: 22},
-														Expr: &plan.Expr_T{T: &plan.TargetType{}},
-													},
-												},
-											},
-										},
-									},
-									{
-										Typ: plan.Type{Id: 22},
-										Expr: &plan.Expr_F{
-											F: &plan.Function{
-												Func: &plan.ObjectRef{ObjName: "cast", Obj: 90194313216},
-												Args: []*plan.Expr{
-													{
-														Typ: plan.Type{Id: 23},
-														Expr: &plan.Expr_Lit{
-															Lit: &plan.Literal{
-																Value: &plan.Literal_I64Val{I64Val: 2},
-															},
-														},
-													},
-													{
-														Typ:  plan.Type{Id: 22},
-														Expr: &plan.Expr_T{T: &plan.TargetType{}},
-													},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	list := &plan.ExprList{List: []*plan.Expr{partitionBound(1), partitionBound(2)}}
+	return plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "in", Obj: function.EncodeOverloadID(function.IN, 6)},
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 1, 0, col),
+		&plan.Expr{Typ: plan.Type{Id: 202}, Expr: &plan.Expr_List{List: list}})
 }
 
 func makeOrExpr(left, right *plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "or",
-				},
-				Args: []*plan.Expr{left, right},
-			},
-		},
-	}
+	return plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "or"}, left, right)
 }
 
 func makeAndExpr(left, right *plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "and",
-				},
-				Args: []*plan.Expr{left, right},
-			},
-		},
-	}
+	return plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "and"}, left, right)
 }
 
 func makeGreaterEqualExpr(colPos int32, value int64) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: ">=",
-				},
-				Args: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{
-								Isnull: false,
-								Value: &plan.Literal_I64Val{
-									I64Val: value,
-								},
-							},
-						},
-						Typ: plan.Type{
-							Id: int32(types.T_int64),
-						},
-					},
-				},
-			},
-		},
-	}
+	return plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: ">="},
+		plan.NewColExpr(plan.Type{}, 0, colPos, ""),
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_int64)},
+			&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: value}},
+		),
+	)
 }
 
 func makeLessEqualExpr(colPos int32, value int64) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					ObjName: "<=",
-				},
-				Args: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								ColPos: colPos,
-							},
-						},
-					},
-					{
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{
-								Isnull: false,
-								Value: &plan.Literal_I64Val{
-									I64Val: value,
-								},
-							},
-						},
-						Typ: plan.Type{
-							Id: int32(types.T_int64),
-						},
-					},
-				},
-			},
-		},
-	}
+	return plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{ObjName: "<="},
+		plan.NewColExpr(plan.Type{}, 0, colPos, ""),
+		plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_int64)},
+			&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: value}},
+		),
+	)
 }
 
 func TestConvertFoldExprToNormal(t *testing.T) {
@@ -1244,28 +839,10 @@ func TestConvertFoldExprToNormal(t *testing.T) {
 		},
 		{
 			name: "function expression",
-			expr: &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_bool)},
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "="},
-						Args: []*plan.Expr{
-							{
-								Expr: &plan.Expr_Col{
-									Col: &plan.ColRef{ColPos: 0},
-								},
-							},
-							{
-								Expr: &plan.Expr_Lit{
-									Lit: &plan.Literal{
-										Value: &plan.Literal_I64Val{I64Val: 42},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
+			expr: plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+				plan.NewColExpr(plan.Type{}, 0, 0, ""),
+				plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 42}}),
+			),
 			wantErr: false,
 		},
 		{

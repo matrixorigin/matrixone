@@ -113,27 +113,11 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32, single func(int32
 		node.Children[0] = aggNodeID
 		node.GroupBy = make([]*plan.Expr, oldGroupLen)
 		for i := range node.GroupBy {
-			node.GroupBy[i] = &plan.Expr{
-				Typ: oldGroupBy[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: newGroupTag,
-						ColPos: int32(i),
-					},
-				},
-			}
+			node.GroupBy[i] = GetColExpr(oldGroupBy[i].Typ, newGroupTag, int32(i))
 		}
 
 		aggFunc.Func.Obj &= function.DistinctMask
-		aggFunc.Args[0] = &plan.Expr{
-			Typ: toCount.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: newGroupTag,
-					ColPos: int32(oldGroupLen),
-				},
-			},
-		}
+		aggFunc.Args[0] = GetColExpr(toCount.Typ, newGroupTag, int32(oldGroupLen))
 	}
 }
 

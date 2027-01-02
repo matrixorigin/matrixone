@@ -471,14 +471,8 @@ func TestDetermineShuffleForJoinNDVGuard(t *testing.T) {
 		BindingTags: []int32{2},
 		Stats:       &plan.Stats{Outcnt: 10_000_000, HashmapStats: &plan.HashMapStats{}},
 	}
-	leftKey := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
-	}
-	rightKey := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 2, ColPos: 0}},
-	}
+	leftKey := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)
+	rightKey := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 2, 0)
 	cond, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*plan.Expr{leftKey, rightKey})
 	require.NoError(t, err)
 	builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{left, right}}}
@@ -686,10 +680,7 @@ func TestDetermineShuffleForJoinPreservesReusableFirstCondition(t *testing.T) {
 	left := makeShuffleJoinTestChild(10, 10_000_000)
 	left.NodeType = plan.Node_AGG
 	left.GroupBy = []*plan.Expr{
-		{
-			Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 100, ColPos: 0}},
-		},
+		GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 100, 0),
 		{},
 	}
 	left.Stats.HashmapStats = &plan.HashMapStats{
@@ -751,14 +742,8 @@ func TestDetermineShuffleForJoinReuseMatchesChildPartition(t *testing.T) {
 			left := makeShuffleJoinTestChild(10, 10_000_000)
 			left.NodeType = plan.Node_AGG
 			left.GroupBy = []*plan.Expr{
-				{
-					Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 100, ColPos: 0}},
-				},
-				{
-					Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 100, ColPos: 1}},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 100, 0),
+				GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 100, 1),
 			}
 			left.Stats.HashmapStats = &plan.HashMapStats{
 				Shuffle:               true,
@@ -925,14 +910,8 @@ func TestDetermineShuffleForJoinSkipsCandidateRejectedByFinalRecheck(t *testing.
 			left := makeShuffleJoinTestChild(10, 10_000_000)
 			left.NodeType = plan.Node_AGG
 			left.GroupBy = []*plan.Expr{
-				{
-					Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 100, ColPos: 0}},
-				},
-				{
-					Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 100, ColPos: 1}},
-				},
+				GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 100, 0),
+				GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 100, 1),
 			}
 			left.Stats.HashmapStats = &plan.HashMapStats{
 				Shuffle:       true,
@@ -982,10 +961,7 @@ func TestSelectShuffleJoinConditionAdversarialPermutations(t *testing.T) {
 		{},
 		{},
 		{},
-		{
-			Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: true},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 100, ColPos: 3}},
-		},
+		GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 100, 3),
 	}
 	left.Stats.HashmapStats = &plan.HashMapStats{
 		Shuffle:       true,
@@ -1053,20 +1029,8 @@ func makeShuffleJoinEquality(
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{Obj: equal.GetEncodedOverloadID(), ObjName: "="},
 			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(keyType), NotNullable: true},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: leftRel,
-						ColPos: colPos,
-					}},
-				},
-				{
-					Typ: plan.Type{Id: int32(keyType), NotNullable: true},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: rightRel,
-						ColPos: colPos,
-					}},
-				},
+				GetColExpr(plan.Type{Id: int32(keyType), NotNullable: true}, leftRel, colPos),
+				GetColExpr(plan.Type{Id: int32(keyType), NotNullable: true}, rightRel, colPos),
 			},
 		}},
 	}
@@ -1081,13 +1045,7 @@ func makeShuffleJoinSerialEquality(
 
 	condition := makeShuffleJoinEquality(t, types.T_varchar, ndv, leftRel, rightRel, colPos)
 	for i, arg := range condition.GetF().Args {
-		condition.GetF().Args[i] = &plan.Expr{
-			Typ: arg.Typ,
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "serial"},
-				Args: []*plan.Expr{arg},
-			}},
-		}
+		condition.GetF().Args[i] = plan.NewFuncExpr(arg.Typ, &plan.ObjectRef{ObjName: "serial"}, arg)
 	}
 	return condition
 }
@@ -2404,13 +2362,7 @@ func makeMarkShuffleEquality(t *testing.T, notNullable bool, leftRel, rightRel i
 
 	args := make([]*plan.Expr, 2)
 	for i, relPos := range []int32{leftRel, rightRel} {
-		args[i] = &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64), NotNullable: notNullable},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: relPos,
-				ColPos: 0,
-			}},
-		}
+		args[i] = GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: notNullable}, relPos, 0)
 	}
 	return &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_bool), NotNullable: notNullable},
@@ -2423,13 +2375,7 @@ func makeMarkShuffleEquality(t *testing.T, notNullable bool, leftRel, rightRel i
 }
 
 func makeMarkShuffleColumn(notNullable bool, relPos, colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64), NotNullable: notNullable},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: relPos,
-			ColPos: colPos,
-		}},
-	}
+	return GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: notNullable}, relPos, colPos)
 }
 
 func TestGetRangeShuffleIndexForZM(t *testing.T) {
@@ -2546,10 +2492,7 @@ func TestDetermineShuffleForGroupByAccountsForCountDistinctState(t *testing.T) {
 	sumID := function.EncodeOverloadID(function.SUM, 0)
 	newAggregate := func(distinctNDV float64) *plan.Node {
 		stats.NdvMap["user_id"] = distinctNDV
-		arg := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 1}},
-		}
+		arg := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 1)
 		return &plan.Node{
 			NodeType: plan.Node_AGG,
 			Children: []int32{0},
@@ -2558,18 +2501,8 @@ func TestDetermineShuffleForGroupByAccountsForCountDistinctState(t *testing.T) {
 			// aggregate shape that cannot use optimizeDistinctAgg's single-aggregate
 			// rewrite.
 			AggList: []*plan.Expr{
-				{
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &plan.ObjectRef{Obj: countID},
-						Args: []*plan.Expr{DeepCopyExpr(arg)},
-					}},
-				},
-				{
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &plan.ObjectRef{Obj: int64(uint64(countID) | function.Distinct)},
-						Args: []*plan.Expr{arg},
-					}},
-				},
+				plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{Obj: countID}, DeepCopyExpr(arg)),
+				plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(uint64(countID) | function.Distinct)}, arg),
 			},
 			Stats: &plan.Stats{
 				Outcnt:      100,
@@ -2725,12 +2658,9 @@ func TestDetermineShuffleForGroupByAccountsForCountDistinctState(t *testing.T) {
 	singleStage.Stats.HashmapStats.HashmapSize = 3_000_000
 	singleStage.Stats.HashmapStats.Shuffle = true
 	arg := DeepCopyExpr(singleStage.AggList[1].GetF().Args[0])
-	singleStage.AggList = append(singleStage.AggList, &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(uint64(sumID) | function.Distinct)},
-			Args: []*plan.Expr{arg},
-		}},
-	})
+	singleStage.AggList = append(singleStage.AggList,
+		plan.NewFuncExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(uint64(sumID) | function.Distinct)}, arg),
+	)
 	determineShuffleForGroupBy(singleStage, builder)
 	require.False(t, singleStage.Stats.HashmapStats.Shuffle,
 		"an aggregate forced to one CN must clear even stale shuffle state")
