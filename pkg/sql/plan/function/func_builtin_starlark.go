@@ -26,31 +26,12 @@ import (
 	"go.uber.org/zap"
 )
 
-//
-// starlark function, see https://github.com/starlark-lang/starlark-go
-//
-// starlark(code, args) runs the starlark code with the given args.
-// the starlark code should have a main function, that takes a string as argument.
-// the main function should return a string.  For other types (and multiple args),
-// user must econde the args into string -- usually using json.
-//
-// we expose a few more functions to the starlark runtime --
-// 	1. mo_sql that runs a sql statement, returns result or resultset as string (json)
-// 	2. mo_jq that runs a jq query, returns result string.
-// Note that with mo_sql, we have an effective stored procedure system.   Just run
-// `select starlark('storedproc_code', 'arg')`
-// If necessary, we can have syntax `create procedure ... language starlark ...`
-// but that seems to be cosmetic.
-//
-// try_starlark is the same as startlark, but it will error if there is error
-// when running starlark.  Instead, it will just return NULL.
-//
-
+// STARLARK calls main with a string argument and returns the Starlark
+// representation of its result. TRY_STARLARK maps call errors to SQL NULL.
+// Invalid programs and result storage failures fail the entire evaluation.
 type opBuiltInStarlark struct {
-	th          *starlark.Thread
-	predeclared starlark.StringDict
-	globals     starlark.StringDict
-	fn          starlark.Value
+	th *starlark.Thread
+	fn starlark.Value
 }
 
 func newOpBuiltInStarlark() *opBuiltInStarlark {
@@ -58,10 +39,7 @@ func newOpBuiltInStarlark() *opBuiltInStarlark {
 }
 
 func (op *opBuiltInStarlark) buildFn(proc *process.Process, program string) error {
-	var err error
-
 	if op.fn != nil {
-		// already built
 		return nil
 	}
 
@@ -87,12 +65,11 @@ func (op *opBuiltInStarlark) buildFn(proc *process.Process, program string) erro
 		return starlark.String(string(bs)), nil
 	}
 
-	op.predeclared = starlark.StringDict{
-		// "sql": starlark.NewBuiltin("sql",moSql),
+	predeclared := starlark.StringDict{
 		"jq": starlark.NewBuiltin("jq", moJq),
 	}
 
-	op.globals, err = starlark.ExecFileOptions(
+	globals, err := starlark.ExecFileOptions(
 		&syntax.FileOptions{
 			While:           true,
 			TopLevelControl: true,
@@ -102,17 +79,17 @@ func (op *opBuiltInStarlark) buildFn(proc *process.Process, program string) erro
 		op.th,
 		"",
 		program,
-		op.predeclared,
+		predeclared,
 	)
 	if err != nil {
 		return err
 	}
 
-	if op.globals == nil || op.globals["main"] == nil {
+	if globals["main"] == nil {
 		return moerr.NewInvalidInput(proc.Ctx, "failed to parse starlark program")
 	}
 
-	op.fn = op.globals["main"]
+	op.fn = globals["main"]
 	return nil
 }
 
@@ -144,24 +121,20 @@ func (op *opBuiltInStarlark) tryStarlarkImpl(params []*vector.Vector, result vec
 	parg := vector.GenerateFunctionStrParameter(params[1])
 
 	for i := uint64(0); i < uint64(length); i++ {
-		arg, isnull := parg.GetStrValue(i)
-		if isnull {
-			rs.AppendBytes(nil, true)
-			continue
-		}
-		res, err := starlark.Call(op.th, op.fn, starlark.Tuple{starlark.String(string(arg))}, nil)
-		if err != nil {
-			if isTry {
-				rs.AppendBytes(nil, true)
-			} else {
+		arg, isNull := parg.GetStrValue(i)
+		var value []byte
+		if !isNull {
+			res, err := starlark.Call(op.th, op.fn, starlark.Tuple{starlark.String(string(arg))}, nil)
+			if err != nil && !isTry {
 				return err
 			}
+			isNull = err != nil || res == nil
+			if !isNull {
+				value = []byte(res.String())
+			}
 		}
-
-		if res == nil {
-			rs.AppendBytes(nil, true)
-		} else {
-			rs.AppendBytes([]byte(res.String()), false)
+		if err := rs.AppendBytes(value, isNull); err != nil {
+			return err
 		}
 	}
 	return nil
