@@ -62,10 +62,11 @@ func TestCollectBatchInfoCopiesKeys(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProc(t)
-			defer proc.Free()
 			mp := proc.Mp()
-			before := mp.CurrNB()
-			defer func() { require.Equal(t, before, mp.CurrNB()) }()
+			defer mpool.DeleteMPool(mp)
+			defer proc.Free()
+			before := mp.AllocatedBytes()
+			defer func() { require.Equal(t, before, mp.AllocatedBytes()) }()
 
 			blk1 := types.BuildTestBlockid(1, 1)
 			blk2 := types.BuildTestBlockid(1, 2)
