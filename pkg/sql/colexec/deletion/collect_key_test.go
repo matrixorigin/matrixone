@@ -67,6 +67,7 @@ func TestCollectBatchInfoCopiesKeys(t *testing.T) {
 			defer proc.Free()
 			mp := proc.Mp()
 			before := mp.CurrNB()
+			defer func() { require.Equal(t, before, mp.CurrNB()) }()
 
 			blk1 := types.BuildTestBlockid(1, 1)
 			blk2 := types.BuildTestBlockid(1, 2)
@@ -77,20 +78,18 @@ func TestCollectBatchInfoCopiesKeys(t *testing.T) {
 				types.NewRowid(&blk1, 5),
 				types.NewRowid(&blk1, 0),
 			}
-			src := batch.NewWithSize(2)
-			src.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
-			src.Vecs[1] = vector.NewVec(tc.typ, mp)
+			src := makeDelBatch(tc.typ, mp)
+			defer src.Clean(mp)
 			for i, rid := range rowIDs {
 				require.NoError(t, vector.AppendFixed(src.Vecs[0], rid, false, mp))
 				require.NoError(t, tc.append(src.Vecs[1], i, mp))
 			}
 			src.SetRowCount(len(rowIDs))
 
-			del := &Deletion{Nbucket: 1}
-			del.ctr.blockId_type = make(map[types.Blockid]int8)
-			del.ctr.blockId_bitmap = make(map[types.Blockid]*nulls.Nulls)
-			del.ctr.pool = &BatchPool{}
-			del.ctr.partitionId_blockId_rowIdBatch = make(map[int]map[types.Blockid]*batch.Batch)
+			del := &Deletion{Nbucket: 1, RemoteDelete: true}
+			require.NoError(t, del.Prepare(proc))
+			defer del.Free(proc, false, nil)
+			defer del.Reset(proc, false, nil)
 
 			// The first batch contributes only block 2. Replay all rows, including
 			// the duplicate, to exercise accounting across input batches.
@@ -119,13 +118,6 @@ func TestCollectBatchInfoCopiesKeys(t *testing.T) {
 				}
 			}
 			require.Equal(t, uint32(3), del.ctr.deleted_length)
-
-			for _, bat := range blocks {
-				bat.Clean(mp)
-			}
-			del.ctr.freeBlockBitmaps()
-			src.Clean(mp)
-			require.Equal(t, before, mp.CurrNB())
 		})
 	}
 }
