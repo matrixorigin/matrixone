@@ -5,6 +5,9 @@ select st_geohash(st_geomfromtext('POINT(-5.603 42.605)'), 5) as gh_point;
 select st_geohash(-5.603, 42.605, 5) as gh_lonlat;
 select st_geohash(0, 0, 11) as gh_origin;
 
+-- A NULL precision must keep its position between two valid hashes.
+select st_geohash(st_geomfromtext('POINT(-5.603 42.605)'), nullif(result, 4)) as gh_nullable from generate_series(3, 5) g order by result;
+
 -- Decode back to latitude / longitude (center of the cell).
 select st_latfromgeohash('ezs42') as lat;
 select st_longfromgeohash('ezs42') as lon;

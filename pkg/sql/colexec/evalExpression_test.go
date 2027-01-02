@@ -807,6 +807,51 @@ func TestRandomBytesExpressionIsEvaluatedPerRow(t *testing.T) {
 	}
 }
 
+func TestGeoHashKeepsNullableRowsAligned(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	point, prec := types.T_geometry.ToType(), types.T_int64.ToType()
+	fn, err := function.GetFunctionByName(proc.Ctx, "st_geohash", []types.Type{point, prec})
+	require.NoError(t, err)
+	col := func(pos int32, typ types.Type) *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(typ.Oid)},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}},
+		}
+	}
+	exec, err := NewExpressionExecutor(proc, &plan.Expr{
+		Typ: plan.Type{Id: int32(fn.GetReturnType().Oid)},
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{ObjName: "st_geohash", Obj: fn.GetEncodedOverloadID()},
+			Args: []*plan.Expr{col(0, point), col(1, prec)},
+		}},
+	})
+	require.NoError(t, err)
+	defer exec.Free()
+
+	const wkt = "POINT(-5.603 42.605)"
+	bat := testutil.NewBatchWithVectors([]*vector.Vector{
+		testutil.NewVector(4, point, proc.Mp(), false, []string{wkt, wkt, wkt, wkt}),
+		testutil.NewVectorWithNulls(4, prec, proc.Mp(), false, []bool{false, true, false, false}, []int64{3, 4, 5, 2}),
+	}, nil)
+	defer bat.Clean(proc.Mp())
+	// A selected NULL must occupy a slot in both the dense result and
+	// the compact batch that gets scattered back into the original rows.
+	for _, selected := range [][]bool{nil, {true, true, true, false}} {
+		got, err := exec.Eval(proc, []*batch.Batch{bat}, selected)
+		require.NoError(t, err)
+		require.Equal(t, 4, got.Length())
+		require.Equal(t, "ezs", got.GetStringAt(0))
+		require.True(t, got.IsNull(1))
+		require.False(t, got.IsNull(2))
+		require.Equal(t, "ezs42", got.GetStringAt(2))
+		require.Equal(t, selected != nil, got.IsNull(3))
+		if selected == nil {
+			require.Equal(t, "ez", got.GetStringAt(3))
+		}
+	}
+}
+
 func TestFunctionExpressionExecutorShrinkingSelectList(t *testing.T) {
 	for _, tc := range []struct {
 		op   string
