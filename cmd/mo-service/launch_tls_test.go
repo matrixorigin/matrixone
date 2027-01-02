@@ -111,6 +111,31 @@ func TestLaunchTLSCertificatesKeepOtherData(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0700))
 		require.NoError(t, os.WriteFile(file, []byte("keep"), 0600))
 	}
+	// snapshot returns the mode and the data of everything in a directory.
+	snapshot := func(t *testing.T, root string) map[string]string {
+		entries := make(map[string]string)
+		require.NoError(t, filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if os.IsPermission(err) {
+				return nil // the unreadable directory, its mode is already in entries
+			}
+			if err != nil {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			var data []byte
+			if info.Mode().IsRegular() {
+				if data, err = os.ReadFile(path); err != nil {
+					return err
+				}
+			}
+			entries[path] = info.Mode().String() + " " + string(data)
+			return nil
+		}))
+		return entries
+	}
 	for _, c := range []struct {
 		name string
 		// setup creates the target and returns the file that must stay.
@@ -141,6 +166,26 @@ func TestLaunchTLSCertificatesKeepOtherData(t *testing.T) {
 			write(t, target, ".notes")
 			return filepath.Join(target, ".notes")
 		}, "", "it has another file, .notes"},
+		{"two names in one", func(t *testing.T, target string) string {
+			write(t, target, "ca.crt")
+			write(t, target, "log.crt log.key")
+			return filepath.Join(target, "log.crt log.key")
+		}, "", "it has another file, log.crt log.key"},
+		{"two names in two lines", func(t *testing.T, target string) string {
+			write(t, target, "log.crt")
+			write(t, target, "log.key")
+			write(t, target, "log.crt\nlog.key")
+			return filepath.Join(target, "log.crt\nlog.key")
+		}, "", "it has another file, log.crt\nlog.key"},
+		{"newline", func(t *testing.T, target string) string {
+			write(t, target, "\n")
+			return filepath.Join(target, "\n")
+		}, "", "it has another file, \n"},
+		{"pattern", func(t *testing.T, target string) string {
+			write(t, target, "ca.crt")
+			write(t, target, "*")
+			return filepath.Join(target, "*")
+		}, "", "it has another file, *"},
 		{"directory with the name of a certificate", func(t *testing.T, target string) string {
 			write(t, target, "ca.crt", "notes")
 			return filepath.Join(target, "ca.crt", "notes")
@@ -159,16 +204,15 @@ func TestLaunchTLSCertificatesKeepOtherData(t *testing.T) {
 			parent := t.TempDir()
 			target := filepath.Join(parent, "certs")
 			kept := c.setup(t, target)
+			before := snapshot(t, parent)
 			out, err := exec.CommandContext(t.Context(), "bash", script, target+c.suffix).CombinedOutput()
 			require.Error(t, err)
 			require.Contains(t, string(out), c.reason)
 			data, err := os.ReadFile(kept)
 			require.NoError(t, err)
 			require.Equal(t, "keep", string(data))
-			// No temporary directory with keys stays behind.
-			left, err := filepath.Glob(filepath.Join(parent, "certs.*"))
-			require.NoError(t, err)
-			require.Empty(t, left)
+			// Nothing changed, and no temporary directory with keys stays behind.
+			require.Equal(t, before, snapshot(t, parent))
 		})
 	}
 }

@@ -34,21 +34,33 @@ refuse() {
   exit 1
 }
 
+files=(ca.crt)
+for role in $roles; do files+=("$role.crt" "$role.key"); done
+
+own_file() {
+  local file
+  for file in "${files[@]}"; do
+    [ "$1" != "$file" ] || return 0
+  done
+  return 1
+}
+
 # Replace only a real directory that has nothing but the files of this script.
-files="ca.crt"
-for role in $roles; do files="$files $role.crt $role.key"; done
-if [ -e "$dir" ] || [ -L "$dir" ]; then
+check_target() {
+  [ -e "$dir" ] || [ -L "$dir" ] || return 0
   [ -d "$dir" ] && [ ! -L "$dir" ] || refuse "it is not a directory"
-  entries="$(ls -A "$dir")" || refuse "it cannot be read"
-  while IFS= read -r entry; do
-    [ -n "$entry" ] || continue
-    case " $files " in
-      *" $entry "*) ;;
-      *) refuse "it has another file, $entry" ;;
-    esac
-    [ -f "$dir/$entry" ] && [ ! -L "$dir/$entry" ] || refuse "$entry is not a regular file"
-  done <<<"$entries"
-fi
+  # A glob does not report errors. It does keep names with spaces or newlines whole.
+  ls -A "$dir" >/dev/null || refuse "it cannot be read"
+  local path entry
+  shopt -s nullglob dotglob
+  for path in "$dir"/*; do
+    entry="${path##*/}"
+    own_file "$entry" || refuse "it has another file, $entry"
+    [ -f "$path" ] && [ ! -L "$path" ] || refuse "$entry is not a regular file"
+  done
+  shopt -u nullglob dotglob
+}
+check_target
 
 umask 077
 mkdir -p "$(dirname "$dir")"
@@ -81,9 +93,10 @@ EOF
 done
 
 rm -f "$work"/ca.key "$work"/*.csr "$work"/*.ext "$work"/*.srl
+check_target # again, it can have changed
 if [ -d "$dir" ]; then
   # Not rm -r: rmdir fails if something else is in the directory by now.
-  for file in $files; do rm -f "$dir/$file"; done
+  for file in "${files[@]}"; do rm -f "$dir/$file"; done
   rmdir "$dir"
 fi
 mv "$work" "$dir"
