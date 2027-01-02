@@ -31,13 +31,13 @@ ENGINE = "pkg/vm/engine/test"
 # Only packages with independent roots or a cleanup-only TestMain (embed).
 BATCHES = {ENGINE: 4, "pkg/embed": 6, "pkg/tests/issues": 6,
            "pkg/tests/issues/isolated": 4, "pkg/tests/dml": 2}
-# Each of these owns a second topology or restarts its own cluster. Do not
-# keep the shared three-CN fixture alive for the duration of these tests.
-PRIVATE = {
-    "TestDataBranchDatabaseMutableTail",
-    "TestCloneKeepsCallerSISnapshotAcrossCNs",
-    "TestShowMetaWire",
-}
+# Keep self-contained clusters away from the shared three-CN fixture.
+# The last pair closes each cluster before the next test starts.
+PRIVATE_BATCHES = (
+    ("TestDataBranchDatabaseMutableTail",),
+    ("TestCloneKeepsCallerSISnapshotAcrossCNs",),
+    ("TestShowMetaWire", "TestClusterCanStartNewCNServices"),
+)
 
 
 def log(message):
@@ -60,7 +60,8 @@ def read_costs(path):
 
 def partition(package, names, costs):
     """Longest first, retaining discovery order within each process."""
-    private = PRIVATE if package == "pkg/embed" else set()
+    batches = PRIVATE_BATCHES if package == "pkg/embed" else ()
+    private = {name for batch in batches for name in batch}
     weights = {name: costs.get((package, name), 1 if package == ENGINE else 4)
                for name in names}
     bins = [[] for _ in range(BATCHES[package])]
@@ -73,7 +74,10 @@ def partition(package, names, costs):
         totals[index] += weights[name]
     order = {name: i for i, name in enumerate(names)}
     groups = [(weight, sorted(group, key=order.get)) for weight, group in zip(totals, bins) if group]
-    groups.extend((weights[name], [name]) for name in names if name in private)
+    for batch in batches:
+        group = [name for name in names if name in batch]
+        if group:
+            groups.append((sum(weights[name] for name in group), group))
     return groups
 
 
