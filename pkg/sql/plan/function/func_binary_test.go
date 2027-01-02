@@ -2583,8 +2583,88 @@ func TestMBRPredicates(t *testing.T) {
 	run(MBROverlaps, outer, right, false) // edge touch is not overlap
 }
 
+func TestGeoHashBatchPositions(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	const point = "POINT(-5.603 42.605)"
+	requireFunction(t, proc, StGeoHashFromPoint,
+		wantColumn(types.T_varchar, []string{"ezs", "", "ezs42"}, 1),
+		constValue(types.T_geometry, point), inputColumn(types.T_int64, []int64{3, 4, 5}, 1))
+	requireFunction(t, proc, StGeoHashFromPoint,
+		wantColumn(types.T_varchar, []string{"ezs42", "", "ezs42"}, 1),
+		inputColumn(types.T_geometry, []string{point, "", point}, 1), constValue(types.T_int64, int64(5)))
+	requireFunction(t, proc, StGeoHashFromPoint,
+		wantColumn(types.T_varchar, []string{"", "", ""}, 0, 1, 2),
+		geometryCol(point, point, point), constColumn(types.T_int64, []int64{0}, 0))
+
+	// Reuse the same result after a failed call, then shrink the batch.
+	fc := NewFunctionTestCase(proc, []FunctionTestInput{
+		geometryCol(point, "bad", point), constValue(types.T_int64, int64(5)),
+	}, wantColumn(types.T_varchar, []string{"ezs42", "", "ezs42"}, 1), StGeoHashFromPoint)
+	defer fc.Free()
+	require.NoError(t, fc.result.PreExtendAndReset(3))
+	require.Error(t, fc.fn(fc.parameters, fc.result, proc, 3, nil))
+	mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true}}
+	masked := fc.WithSelectList(mask)
+	ok, info := masked.Run()
+	require.True(t, ok, info)
+
+	// A previous, larger batch can leave bits past the logical end.
+	fc.parameters[0].SetNull(1)
+	fc.parameters[0].SetNull(128)
+	require.NoError(t, fc.result.PreExtendAndReset(2))
+	require.NoError(t, fc.fn(fc.parameters, fc.result, proc, 2, nil))
+	got := fc.GetResultVectorDirectly()
+	require.Equal(t, 2, got.Length())
+	require.Equal(t, "ezs42", got.GetStringAt(0))
+	require.Equal(t, []uint64{1}, got.GetNulls().ToArray())
+
+	mask.SelectList[0] = false
+	for _, n := range []int{2, 0} {
+		require.NoError(t, fc.result.PreExtendAndReset(n))
+		require.NoError(t, fc.fn(fc.parameters, fc.result, proc, n, mask))
+		got := fc.GetResultVectorDirectly()
+		require.Equal(t, n, got.Length())
+		require.Equal(t, n, got.GetNulls().Count())
+	}
+}
+
+func TestScalarTemplateSelection(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
+	defer proc.Free()
+	mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true, false}}
+	for _, tc := range []struct {
+		name      string
+		fn        fEvalFn
+		inputs    []FunctionTestInput
+		want      FunctionTestResult
+		selection *FunctionSelectList
+	}{
+		{"constant pair", StGeoHashFromPoint, []FunctionTestInput{constValue(types.T_geometry, "POINT(-5.603 42.605)"), constValue(types.T_int64, int64(5))},
+			wantColumn(types.T_varchar, []string{"ezs42", "", "ezs42"}, 1), mask},
+		{"all skipped", StCollect, []FunctionTestInput{geometryCol("bad", "bad", "bad"), constValue(types.T_geometry, "bad")},
+			wantColumn(types.T_geometry, []string{"", "", ""}, 0, 1, 2), &FunctionSelectList{AllNull: true}},
+		{"invalid data becomes null", Uncompress, []FunctionTestInput{varcharCol("bad", "bad", "")},
+			wantColumn(types.T_varchar, []string{"", "", ""}, 0, 1), mask},
+		{"xor", xorFn, []FunctionTestInput{constValue(types.T_bool, true), inputColumn(types.T_bool, []bool{false, true, false}, 2)},
+			wantColumn(types.T_bool, []bool{true, false, false}, 1, 2), mask},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := NewFunctionTestCase(proc, tc.inputs, tc.want, tc.fn).WithSelectList(tc.selection)
+			defer fc.Free()
+			fc.fnLength = 3
+			ok, info := fc.Run()
+			require.True(t, ok, info)
+			require.False(t, fc.GetResultVectorDirectly().GetNulls().Contains(3))
+		})
+	}
+}
+
 func TestGeoHashFunctions(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 
 	// ST_GeoHash(point, len) and ST_GeoHash(lon, lat, len) -> "ezs42".

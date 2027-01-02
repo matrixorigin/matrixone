@@ -15,6 +15,7 @@
 package function
 
 import (
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -27,339 +28,69 @@ import (
 	"golang.org/x/exp/constraints"
 )
 
-type templateTp1 interface {
-	bool
+// Only rows in the current batch belong to the selection. A reused
+// executor can retain bits from an earlier, larger batch.
+func (selectList *FunctionSelectList) skipsBatch(length int) bool {
+	if selectList.IgnoreAllRow() {
+		return true
+	}
+	return !selectList.ShouldEvalAllRow() && len(selectList.SelectList) >= length && !slices.Contains(selectList.SelectList[:length], true)
 }
 
-type templateTr1 interface {
-	bool
+// A strict function produces NULL if any input is NULL or the row is
+// masked. Prepare the union once. For an entirely skipped batch, setting
+// just the NULL bits would leave variable-length results at length zero.
+func prepareStrictResult[T types.FixedSizeT](rs *vector.FunctionResult[T], length int, selection *FunctionSelectList, inputs ...*vector.Vector) bool {
+	if length == 0 {
+		return false
+	}
+	if selection.skipsBatch(length) {
+		rs.SetNullResult(uint64(length))
+		return false
+	}
+	dst := rs.GetResultVector().GetNulls()
+	for _, input := range inputs {
+		if input.IsConstNull() {
+			rs.SetNullResult(uint64(length))
+			return false
+		}
+		if !input.IsConst() {
+			mergeBatchNulls(dst, input.GetNulls(), length)
+		}
+	}
+	markUnselected(dst, length, selection)
+	return true
 }
 
-// For sca.
-var _ = opBinaryFixedStrToFixedWithErrorCheck[bool, bool]
-var _ = opNoneParamToBytesWithErrorCheck
-var _ = opBinaryStrFixedToStrWithErrorCheck[bool]
-
-// I hope it can generate all functions according to some easy parameters.
-// not yet ok. and may change soon. plz use it carefully if you really need it.
-func generalFunctionTemplateFactor[T1 templateTp1, T2 templateTr1](
-	fValueNull func(v1 T1) (T2, bool), alwaysNull1 bool,
-	fNullValue func(v2 T1) (T2, bool), alwaysNull2 bool,
-	fValueValue func(v1, v2 T1) (T2, bool), neverNull bool,
-	fNullNull func() (T1, bool), alwaysNull3 bool, canFold bool) func(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	if !canFold {
-		panic("cannot support template for function cannot fold now")
+func mergeBatchNulls(dst, src *nulls.Nulls, length int) {
+	if src.EmptyByFlag() {
+		return
 	}
+	if src.GetBitmap().Len() <= int64(length) {
+		dst.Or(src)
+		return
+	}
+	// Reused input bitmaps may be larger than the current result.
+	nulls.TryExpand(dst, length)
+	src.Foreach(func(row uint64) bool {
+		if row >= uint64(length) {
+			return false
+		}
+		dst.GetBitmap().Add(row)
+		return true
+	})
+}
 
-	// very basic template.
-	// if any one of params was null, result is null.
-	// and never occurs null if all params were not null.
-	if alwaysNull1 && alwaysNull2 && alwaysNull3 && neverNull {
-		return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-			result.UseOptFunctionParamFrame(2)
-			rs := vector.MustFunctionResult[T2](result)
-			p1 := vector.OptGetParamFromWrapper[T1](rs, 0, parameters[0])
-			p2 := vector.OptGetParamFromWrapper[T1](rs, 1, parameters[1])
-			rsVec := rs.GetResultVector()
-			rss := vector.MustFixedColNoTypeCheck[T2](rsVec)
-
-			c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
-			if c1 && c2 {
-				v1, null1 := p1.GetValue(0)
-				v2, null2 := p2.GetValue(0)
-				ifNull := null1 || null2
-				if ifNull {
-					nulls.AddRange(rsVec.GetNulls(), 0, uint64(length))
-				} else {
-					r, _ := fValueValue(v1, v2)
-					rowCount := uint64(length)
-					for i := uint64(0); i < rowCount; i++ {
-						rss[i] = r
-					}
-				}
-				return nil
-			}
-
-			if c1 {
-				v1, null1 := p1.GetValue(0)
-				if null1 {
-					nulls.AddRange(rsVec.GetNulls(), 0, uint64(length))
-				} else {
-					if p2.WithAnyNullValue() {
-						nulls.Or(rsVec.GetNulls(), parameters[1].GetNulls(), rsVec.GetNulls())
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v2, null2 := p2.GetValue(i)
-							if null2 {
-								continue
-							}
-							r, _ := fValueValue(v1, v2)
-							rss[i] = r
-						}
-					} else {
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v2, _ := p2.GetValue(i)
-							rss[i], _ = fValueValue(v1, v2)
-						}
-					}
-				}
-				return nil
-			}
-
-			if c2 {
-				v2, null2 := p2.GetValue(0)
-				if null2 {
-					nulls.AddRange(rsVec.GetNulls(), 0, uint64(length))
-				} else {
-					if p1.WithAnyNullValue() {
-						nulls.Or(rsVec.GetNulls(), parameters[0].GetNulls(), rsVec.GetNulls())
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v1, null1 := p1.GetValue(i)
-							if null1 {
-								continue
-							}
-							r, _ := fValueValue(v1, v2)
-							rss[i] = r
-						}
-					} else {
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v1, _ := p1.GetValue(i)
-							rss[i], _ = fValueValue(v1, v2)
-						}
-					}
-				}
-				return nil
-			}
-
-			// basic case.
-			if p1.WithAnyNullValue() || p2.WithAnyNullValue() {
-				nulls.Or(parameters[0].GetNulls(), parameters[1].GetNulls(), rsVec.GetNulls())
-			}
-
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				v1, _ := p1.GetValue(i)
-				v2, _ := p2.GetValue(i)
-				rss[i], _ = fValueValue(v1, v2)
-			}
-			return nil
+func markUnselected(dst *nulls.Nulls, length int, selection *FunctionSelectList) {
+	if selection.ShouldEvalAllRow() {
+		return
+	}
+	nulls.TryExpand(dst, length)
+	for row, selected := range selection.SelectList[:min(length, len(selection.SelectList))] {
+		if !selected {
+			dst.GetBitmap().Add(uint64(row))
 		}
 	}
-
-	// return null if all params were null. but not certain if only one param was null.
-	// result will be not null if all params were not null.
-	if alwaysNull3 && neverNull && (!alwaysNull1 && !alwaysNull2) {
-		return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-			result.UseOptFunctionParamFrame(2)
-			rs := vector.MustFunctionResult[T2](result)
-			p1 := vector.OptGetParamFromWrapper[T1](rs, 0, parameters[0])
-			p2 := vector.OptGetParamFromWrapper[T1](rs, 1, parameters[1])
-			rsVec := rs.GetResultVector()
-			rss := vector.MustFixedColNoTypeCheck[T2](rsVec)
-
-			c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
-
-			if c1 && c2 {
-				v1, null1 := p1.GetValue(0)
-				v2, null2 := p2.GetValue(0)
-				if null1 && null2 {
-					nulls.AddRange(rsVec.GetNulls(), 0, uint64(length))
-				} else if null1 {
-					v, rnull := fNullValue(v2)
-					if rnull {
-						nulls.AddRange(rsVec.GetNulls(), 0, uint64(length))
-					} else {
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							rss[i] = v
-						}
-					}
-				} else if null2 {
-					v, rnull := fValueNull(v1)
-					if rnull {
-						nulls.AddRange(rsVec.GetNulls(), 0, uint64(length))
-					} else {
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							rss[i] = v
-						}
-					}
-				} else {
-					v, _ := fValueValue(v1, v2)
-					rowCount := uint64(length)
-					for i := uint64(0); i < rowCount; i++ {
-						rss[i] = v
-					}
-				}
-
-				return nil
-			}
-
-			if c1 {
-				v1, null1 := p1.GetValue(0)
-				if !null1 {
-					if p2.WithAnyNullValue() {
-						nulls.Or(rsVec.GetNulls(), parameters[1].GetNulls(), rsVec.GetNulls())
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v2, null2 := p2.GetValue(i)
-							if null2 {
-								r, ifnull := fValueNull(v1)
-								if !ifnull {
-									rsVec.GetNulls().Del(i)
-									rss[i] = r
-								}
-							} else {
-								rss[i], _ = fValueValue(v1, v2)
-							}
-						}
-					} else {
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v2, _ := p2.GetValue(i)
-							rss[i], _ = fValueValue(v1, v2)
-						}
-					}
-				} else {
-					if p2.WithAnyNullValue() {
-						nulls.Or(rsVec.GetNulls(), parameters[1].GetNulls(), rsVec.GetNulls())
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v2, null2 := p2.GetValue(i)
-							if null2 {
-								continue
-							} else {
-								r, ifnull := fNullValue(v2)
-								if ifnull {
-									rsVec.GetNulls().Add(i)
-								} else {
-									rss[i] = r
-								}
-							}
-						}
-					} else {
-						if rsVec.GetNulls() == nil {
-							rsVec.SetNulls(nulls.NewWithSize(0))
-						}
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v2, _ := p2.GetValue(i)
-							r, ifnull := fNullValue(v2)
-							if ifnull {
-								rsVec.GetNulls().Add(i)
-							} else {
-								rss[i] = r
-							}
-						}
-					}
-				}
-				return nil
-			}
-
-			if c2 {
-				v2, null2 := p2.GetValue(0)
-				if !null2 {
-					if p1.WithAnyNullValue() {
-						nulls.Or(rsVec.GetNulls(), parameters[0].GetNulls(), rsVec.GetNulls())
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v1, null1 := p1.GetValue(i)
-							if null1 {
-								r, ifnull := fNullValue(v2)
-								if !ifnull {
-									rsVec.GetNulls().Del(i)
-									rss[i] = r
-								}
-							} else {
-								rss[i], _ = fValueValue(v1, v2)
-							}
-						}
-					} else {
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v1, _ := p1.GetValue(i)
-							rss[i], _ = fValueValue(v1, v2)
-						}
-					}
-					return nil
-
-				} else {
-					if p1.WithAnyNullValue() {
-						nulls.Or(rsVec.GetNulls(), parameters[0].GetNulls(), rsVec.GetNulls())
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v1, null1 := p1.GetValue(i)
-							if null1 {
-								continue
-							} else {
-								r, ifnull := fValueNull(v1)
-								if ifnull {
-									rsVec.GetNulls().Add(i)
-								} else {
-									rss[i] = r
-								}
-							}
-						}
-					} else {
-						if rsVec.GetNulls() == nil {
-							rsVec.SetNulls(nulls.NewWithSize(0))
-						}
-						rowCount := uint64(length)
-						for i := uint64(0); i < rowCount; i++ {
-							v1, _ := p1.GetValue(i)
-							r, ifnull := fValueNull(v1)
-							if ifnull {
-								rsVec.GetNulls().Add(i)
-							} else {
-								rss[i] = r
-							}
-						}
-					}
-				}
-				return nil
-			}
-
-			// normal vector op normal vector
-			if p1.WithAnyNullValue() || p2.WithAnyNullValue() {
-				nulls.Or(parameters[0].GetNulls(), parameters[1].GetNulls(), rsVec.GetNulls())
-
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v1, null1 := p1.GetValue(i)
-					v2, null2 := p2.GetValue(i)
-					if null1 && !null2 {
-						r, rnull := fNullValue(v2)
-						if !rnull {
-							rsVec.GetNulls().Del(i)
-							rss[i] = r
-						}
-					} else if null2 && !null1 {
-						r, rnull := fValueNull(v1)
-						if !rnull {
-							rsVec.GetNulls().Del(i)
-							rss[i] = r
-						}
-					} else if !null1 && !null2 {
-						rss[i], _ = fValueValue(v1, v2)
-					}
-				}
-				return nil
-			}
-
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				v1, _ := p1.GetValue(i)
-				v2, _ := p2.GetValue(i)
-				rss[i], _ = fValueValue(v1, v2)
-			}
-			return nil
-		}
-	}
-
-	panic("unsupported function template.")
 }
 
 type templateDec interface {
@@ -465,8 +196,11 @@ func opBinaryFixedFixedToFixed[
 	T2 types.FixedSizeTExceptStrType,
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v1 T1, v2 T2) Tr, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0], parameters[1]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(2)
 	p1 := vector.OptGetParamFromWrapper[T1](rs, 0, parameters[0])
 	p2 := vector.OptGetParamFromWrapper[T2](rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
@@ -474,109 +208,61 @@ func opBinaryFixedFixedToFixed[
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := 0; i < length; i++ {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 && c2 {
-		v1, null1 := p1.GetValue(0)
-		v2, null2 := p2.GetValue(0)
-		ifNull := null1 || null2
-		if ifNull {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r := resultFn(v1, v2)
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetValue(0)
+		v2, _ := p2.GetValue(0)
+		r := resultFn(v1, v2)
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
 	if c1 {
-		v1, null1 := p1.GetValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v2, null2 := p2.GetValue(i)
-					if null2 {
-						continue
-					}
-					rss[i] = resultFn(v1, v2)
-				}
-			} else {
-				values := p2.UnSafeGetAllValue()
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
+		v1, _ := p1.GetValue(0)
+		values := p2.UnSafeGetAllValue()
+		if !rsNull.EmptyByFlag() {
+			for i := range uint64(length) {
+				if !rsNull.GetBitmap().Contains(i) {
 					rss[i] = resultFn(v1, values[i])
 				}
 			}
+			return nil
+		}
+		for i := range uint64(length) {
+			rss[i] = resultFn(v1, values[i])
 		}
 		return nil
 	}
 
 	if c2 {
-		v2, null2 := p2.GetValue(0)
-		if null2 {
-			nulls.AddRange(rsVec.GetNulls(), 0, uint64(length))
-		} else {
-			if p1.WithAnyNullValue() {
-				nulls.Or(rsVec.GetNulls(), parameters[0].GetNulls(), rsVec.GetNulls())
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v1, _ := p1.GetValue(i)
-					rss[i] = resultFn(v1, v2)
-				}
-			} else {
-				values := p1.UnSafeGetAllValue()
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
+		v2, _ := p2.GetValue(0)
+		values := p1.UnSafeGetAllValue()
+		if !rsNull.EmptyByFlag() {
+			for i := range uint64(length) {
+				if !rsNull.GetBitmap().Contains(i) {
 					rss[i] = resultFn(values[i], v2)
 				}
 			}
+			return nil
 		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				continue
-			}
-			v1, _ := p1.GetValue(i)
-			v2, _ := p2.GetValue(i)
-			rss[i] = resultFn(v1, v2)
+		for i := range uint64(length) {
+			rss[i] = resultFn(values[i], v2)
 		}
 		return nil
 	}
 
 	values1, values2 := p1.UnSafeGetAllValue(), p2.UnSafeGetAllValue()
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
+			if !rsNull.GetBitmap().Contains(i) {
+				rss[i] = resultFn(values1[i], values2[i])
+			}
+		}
+		return nil
+	}
+	for i := range uint64(length) {
 		rss[i] = resultFn(values1[i], values2[i])
 	}
 	return nil
@@ -587,8 +273,11 @@ func opBinaryFixedFixedToFixedWithErrorCheck[
 	T2 types.FixedSizeTExceptStrType,
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v1 T1, v2 T2) (Tr, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0], parameters[1]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(2)
 	p1 := vector.OptGetParamFromWrapper[T1](rs, 0, parameters[0])
 	p2 := vector.OptGetParamFromWrapper[T2](rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
@@ -596,115 +285,22 @@ func opBinaryFixedFixedToFixedWithErrorCheck[
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := 0; i < length; i++ {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 && c2 {
-		v1, null1 := p1.GetValue(0)
-		v2, null2 := p2.GetValue(0)
-		ifNull := null1 || null2
-		if ifNull {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := resultFn(v1, v2)
-			if err != nil {
-				return err
-			}
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetValue(0)
+		v2, _ := p2.GetValue(0)
+		r, err := resultFn(v1, v2)
+		if err != nil {
+			return err
+		}
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	if c1 {
-		v1, null1 := p1.GetValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v2, _ := p2.GetValue(i)
-					r, err := resultFn(v1, v2)
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			} else {
-				values := p2.UnSafeGetAllValue()
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					r, err := resultFn(v1, values[i])
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			}
-		}
-		return nil
-	}
-
-	if c2 {
-		v2, null2 := p2.GetValue(0)
-		if null2 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p1.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v1, _ := p1.GetValue(i)
-					r, err := resultFn(v1, v2)
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			} else {
-				values := p1.UnSafeGetAllValue()
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					r, err := resultFn(values[i], v2)
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -719,9 +315,34 @@ func opBinaryFixedFixedToFixedWithErrorCheck[
 		return nil
 	}
 
+	if c1 {
+		v1, _ := p1.GetValue(0)
+		values := p2.UnSafeGetAllValue()
+		for i := range uint64(length) {
+			r, err := resultFn(v1, values[i])
+			if err != nil {
+				return err
+			}
+			rss[i] = r
+		}
+		return nil
+	}
+
+	if c2 {
+		v2, _ := p2.GetValue(0)
+		values := p1.UnSafeGetAllValue()
+		for i := range uint64(length) {
+			r, err := resultFn(values[i], v2)
+			if err != nil {
+				return err
+			}
+			rss[i] = r
+		}
+		return nil
+	}
+
 	values1, values2 := p1.UnSafeGetAllValue(), p2.UnSafeGetAllValue()
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	for i := range uint64(length) {
 		r, err := resultFn(values1[i], values2[i])
 		if err != nil {
 			return err
@@ -736,8 +357,11 @@ func opBinaryFixedFixedToFixedWithNullOnError[
 	T2 types.FixedSizeTExceptStrType,
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v1 T1, v2 T2) (Tr, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0], parameters[1]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(2)
 	p1 := vector.OptGetParamFromWrapper[T1](rs, 0, parameters[0])
 	p2 := vector.OptGetParamFromWrapper[T2](rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
@@ -745,120 +369,23 @@ func opBinaryFixedFixedToFixedWithNullOnError[
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 && c2 {
-		v1, null1 := p1.GetValue(0)
-		v2, null2 := p2.GetValue(0)
-		ifNull := null1 || null2
-		if ifNull {
+		v1, _ := p1.GetValue(0)
+		v2, _ := p2.GetValue(0)
+		r, err := resultFn(v1, v2)
+		if err != nil {
 			nulls.AddRange(rsNull, 0, uint64(length))
 		} else {
-			r, err := resultFn(v1, v2)
-			if err != nil {
-				nulls.AddRange(rsNull, 0, uint64(length))
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					rss[i] = r
-				}
+			for i := range uint64(length) {
+				rss[i] = r
 			}
 		}
 		return nil
 	}
 
-	if c1 {
-		v1, null1 := p1.GetValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v2, _ := p2.GetValue(i)
-					r, err := resultFn(v1, v2)
-					if err != nil {
-						rsNull.Add(i)
-						continue
-					}
-					rss[i] = r
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetValue(i)
-					r, err := resultFn(v1, v2)
-					if err != nil {
-						rsNull.Add(i)
-						continue
-					}
-					rss[i] = r
-				}
-			}
-		}
-		return nil
-	}
-
-	if c2 {
-		v2, null2 := p2.GetValue(0)
-		if null2 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p1.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v1, _ := p1.GetValue(i)
-					r, err := resultFn(v1, v2)
-					if err != nil {
-						rsNull.Add(i)
-						continue
-					}
-					rss[i] = r
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetValue(i)
-					r, err := resultFn(v1, v2)
-					if err != nil {
-						rsNull.Add(i)
-						continue
-					}
-					rss[i] = r
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -874,8 +401,34 @@ func opBinaryFixedFixedToFixedWithNullOnError[
 		return nil
 	}
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	if c1 {
+		v1, _ := p1.GetValue(0)
+		for i := range uint64(length) {
+			v2, _ := p2.GetValue(i)
+			r, err := resultFn(v1, v2)
+			if err != nil {
+				rsNull.Add(i)
+				continue
+			}
+			rss[i] = r
+		}
+		return nil
+	}
+
+	if c2 {
+		v2, _ := p2.GetValue(0)
+		for i := range uint64(length) {
+			v1, _ := p1.GetValue(i)
+			r, err := resultFn(v1, v2)
+			if err != nil {
+				rsNull.Add(i)
+				continue
+			}
+			rss[i] = r
+		}
+		return nil
+	}
+	for i := range uint64(length) {
 		v1, _ := p1.GetValue(i)
 		v2, _ := p2.GetValue(i)
 		r, err := resultFn(v1, v2)
@@ -892,8 +445,11 @@ func opBinaryStrFixedToFixedWithErrorCheck[
 	T2 types.FixedSizeTExceptStrType,
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v1 string, v2 T2) (Tr, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0], parameters[1]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(2)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	p2 := vector.OptGetParamFromWrapper[T2](rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
@@ -901,117 +457,22 @@ func opBinaryStrFixedToFixedWithErrorCheck[
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 && c2 {
-		v1, null1 := p1.GetStrValue(0)
-		v2, null2 := p2.GetValue(0)
-		ifNull := null1 || null2
-		if ifNull {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
-			if err != nil {
-				return err
-			}
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetStrValue(0)
+		v2, _ := p2.GetValue(0)
+		r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
+		if err != nil {
+			return err
+		}
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				rv1 := functionUtil.QuickBytesToStr(v1)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v2, _ := p2.GetValue(i)
-					r, err := resultFn(rv1, v2)
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			} else {
-				rv1 := functionUtil.QuickBytesToStr(v1)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetValue(i)
-					r, err := resultFn(rv1, v2)
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			}
-		}
-		return nil
-	}
-
-	if c2 {
-		v2, null2 := p2.GetValue(0)
-		if null2 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p1.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v1, _ := p1.GetStrValue(i)
-					r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetStrValue(i)
-					r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -1026,8 +487,33 @@ func opBinaryStrFixedToFixedWithErrorCheck[
 		return nil
 	}
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	if c1 {
+		v1, _ := p1.GetStrValue(0)
+		rv1 := functionUtil.QuickBytesToStr(v1)
+		for i := range uint64(length) {
+			v2, _ := p2.GetValue(i)
+			r, err := resultFn(rv1, v2)
+			if err != nil {
+				return err
+			}
+			rss[i] = r
+		}
+		return nil
+	}
+
+	if c2 {
+		v2, _ := p2.GetValue(0)
+		for i := range uint64(length) {
+			v1, _ := p1.GetStrValue(i)
+			r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
+			if err != nil {
+				return err
+			}
+			rss[i] = r
+		}
+		return nil
+	}
+	for i := range uint64(length) {
 		v1, _ := p1.GetStrValue(i)
 		v2, _ := p2.GetValue(i)
 		r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
@@ -1039,163 +525,82 @@ func opBinaryStrFixedToFixedWithErrorCheck[
 	return nil
 }
 
-func opBinaryStrFixedToStrWithErrorCheck[
-	T2 types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	resultFn func(v1 string, v2 T2) (string, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
+func opBinaryStrFixedToStrWithErrorCheck[T types.FixedSizeTExceptStrType](
+	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
+	fn func(string, T) (string, error), selection *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
-	p2 := vector.OptGetParamFromWrapper[T2](rs, 1, parameters[1])
-	rsVec := rs.GetResultVector()
-
-	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
-	if c1 && c2 {
-		v1, null1 := p1.GetStrValue(0)
-		v2, null2 := p2.GetValue(0)
-		ifNull := null1 || null2
-		if ifNull {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
-			if err != nil {
-				return err
-			}
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-					return err
-				}
-			}
-		}
+	if !prepareStrictResult(rs, length, selection, parameters[0], parameters[1]) {
 		return nil
 	}
-
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				rv1 := functionUtil.QuickBytesToStr(v1)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v2, _ := p2.GetValue(i)
-					r, err := resultFn(rv1, v2)
-					if err != nil {
-						return err
-					}
-					if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-						return err
-					}
-				}
-			} else {
-				rv1 := functionUtil.QuickBytesToStr(v1)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetValue(i)
-					r, err := resultFn(rv1, v2)
-					if err != nil {
-						return err
-					}
-					if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	}
-
-	if c2 {
-		v2, null2 := p2.GetValue(0)
-		if null2 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p1.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v1, _ := p1.GetStrValue(i)
-					r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
-					if err != nil {
-						return err
-					}
-					if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-						return err
-					}
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetStrValue(i)
-					r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
-					if err != nil {
-						return err
-					}
-					if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				continue
-			}
-			v1, _ := p1.GetStrValue(i)
-			v2, _ := p2.GetValue(i)
-			r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
-			if err != nil {
-				return err
-			}
-			if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetStrValue(i)
-		v2, _ := p2.GetValue(i)
-		r, err := resultFn(functionUtil.QuickBytesToStr(v1), v2)
+	rs.UseOptFunctionParamFrame(2)
+	left := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
+	right := vector.OptGetParamFromWrapper[T](rs, 1, parameters[1])
+	if parameters[0].IsConst() && parameters[1].IsConst() {
+		x, _ := left.GetStrValue(0)
+		y, _ := right.GetValue(0)
+		out, err := fn(functionUtil.QuickBytesToStr(x), y)
 		if err != nil {
 			return err
 		}
-		if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
+		return appendRepeatedBytesResultWithSelection(rs, functionUtil.QuickStrToBytes(out), length, selection)
+	}
+	ns := rs.GetResultVector().GetNulls()
+	if !ns.EmptyByFlag() {
+		for i := range uint64(length) {
+			if ns.Contains(i) {
+				if err := rs.AppendMustNullForBytesResult(); err != nil {
+					return err
+				}
+				continue
+			}
+			x, _ := left.GetStrValue(i)
+			y, _ := right.GetValue(i)
+			out, err := fn(functionUtil.QuickBytesToStr(x), y)
+			if err != nil {
+				return err
+			}
+			if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(out)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if parameters[0].IsConst() {
+		x, _ := left.GetStrValue(0)
+		for i := range uint64(length) {
+			y, _ := right.GetValue(i)
+			out, err := fn(functionUtil.QuickBytesToStr(x), y)
+			if err != nil {
+				return err
+			}
+			if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(out)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if parameters[1].IsConst() {
+		y, _ := right.GetValue(0)
+		for i := range uint64(length) {
+			x, _ := left.GetStrValue(i)
+			out, err := fn(functionUtil.QuickBytesToStr(x), y)
+			if err != nil {
+				return err
+			}
+			if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(out)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i := range uint64(length) {
+		x, _ := left.GetStrValue(i)
+		y, _ := right.GetValue(i)
+		out, err := fn(functionUtil.QuickBytesToStr(x), y)
+		if err != nil {
+			return err
+		}
+		if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(out)); err != nil {
 			return err
 		}
 	}
@@ -1206,8 +611,11 @@ func opBinaryFixedStrToFixedWithErrorCheck[
 	T1 types.FixedSizeTExceptStrType,
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v1 T1, v2 string) (Tr, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0], parameters[1]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(2)
 	p1 := vector.OptGetParamFromWrapper[T1](rs, 0, parameters[0])
 	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
@@ -1215,116 +623,22 @@ func opBinaryFixedStrToFixedWithErrorCheck[
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 && c2 {
-		v1, null1 := p1.GetValue(0)
-		v2, null2 := p2.GetStrValue(0)
-		ifNull := null1 || null2
-		if ifNull {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := resultFn(v1, functionUtil.QuickBytesToStr(v2))
-			if err != nil {
-				return err
-			}
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetValue(0)
+		v2, _ := p2.GetStrValue(0)
+		r, err := resultFn(v1, functionUtil.QuickBytesToStr(v2))
+		if err != nil {
+			return err
+		}
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	if c1 {
-		v1, null1 := p1.GetValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v2, _ := p2.GetStrValue(i)
-					r, err := resultFn(v1, functionUtil.QuickBytesToStr(v2))
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetStrValue(i)
-					r, err := resultFn(v1, functionUtil.QuickBytesToStr(v2))
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			}
-		}
-		return nil
-	}
-
-	if c2 {
-		v2, null2 := p2.GetStrValue(0)
-		if null2 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			rv2 := functionUtil.QuickBytesToStr(v2)
-			if p1.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v1, _ := p1.GetValue(i)
-					r, err := resultFn(v1, rv2)
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetValue(i)
-					r, err := resultFn(v1, rv2)
-					if err != nil {
-						return err
-					}
-					rss[i] = r
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -1339,8 +653,33 @@ func opBinaryFixedStrToFixedWithErrorCheck[
 		return nil
 	}
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	if c1 {
+		v1, _ := p1.GetValue(0)
+		for i := range uint64(length) {
+			v2, _ := p2.GetStrValue(i)
+			r, err := resultFn(v1, functionUtil.QuickBytesToStr(v2))
+			if err != nil {
+				return err
+			}
+			rss[i] = r
+		}
+		return nil
+	}
+
+	if c2 {
+		v2, _ := p2.GetStrValue(0)
+		rv2 := functionUtil.QuickBytesToStr(v2)
+		for i := range uint64(length) {
+			v1, _ := p1.GetValue(i)
+			r, err := resultFn(v1, rv2)
+			if err != nil {
+				return err
+			}
+			rss[i] = r
+		}
+		return nil
+	}
+	for i := range uint64(length) {
 		v1, _ := p1.GetValue(i)
 		v2, _ := p2.GetStrValue(i)
 		r, err := resultFn(v1, functionUtil.QuickBytesToStr(v2))
@@ -1532,8 +871,6 @@ func specialTemplateForModFunction[
 // - In SELECT: always return NULL (never raise error)
 // - In INSERT/UPDATE: raise error if strict mode + ERROR_FOR_DIVISION_BY_ZERO are enabled
 // - In INSERT IGNORE: always return NULL (never raise error, even in strict mode)
-// checkDivisionByZeroBehavior checks if division by zero should raise an error.
-// Returns true if should raise error, false if should return NULL.
 func checkDivisionByZeroBehavior(proc *process.Process, selectList *FunctionSelectList) (shouldError bool) {
 	if proc == nil {
 		return false
@@ -1829,8 +1166,11 @@ func specialTemplateForDivFunction[
 func opBinaryBytesBytesToFixed[Tr types.FixedSizeTExceptStrType](
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	arithFn func(v1, v2 []byte) Tr, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0], parameters[1]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(2)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
@@ -1838,96 +1178,19 @@ func opBinaryBytesBytesToFixed[Tr types.FixedSizeTExceptStrType](
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 && c2 {
-		v1, null1 := p1.GetStrValue(0)
-		v2, null2 := p2.GetStrValue(0)
-		ifNull := null1 || null2
-		if ifNull {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r := arithFn(v1, v2)
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetStrValue(0)
+		v2, _ := p2.GetStrValue(0)
+		r := arithFn(v1, v2)
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p2.WithAnyNullValue() {
-				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v2, _ := p2.GetStrValue(i)
-					rss[i] = arithFn(v1, v2)
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetStrValue(i)
-					rss[i] = arithFn(v1, v2)
-				}
-			}
-		}
-		return nil
-	}
-
-	if c2 {
-		v2, null2 := p2.GetStrValue(0)
-		if null2 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p1.WithAnyNullValue() {
-				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v1, _ := p1.GetStrValue(i)
-					rss[i] = arithFn(v1, v2)
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetStrValue(i)
-					rss[i] = arithFn(v1, v2)
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -1938,8 +1201,24 @@ func opBinaryBytesBytesToFixed[Tr types.FixedSizeTExceptStrType](
 		return nil
 	}
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	if c1 {
+		v1, _ := p1.GetStrValue(0)
+		for i := range uint64(length) {
+			v2, _ := p2.GetStrValue(i)
+			rss[i] = arithFn(v1, v2)
+		}
+		return nil
+	}
+
+	if c2 {
+		v2, _ := p2.GetStrValue(0)
+		for i := range uint64(length) {
+			v1, _ := p1.GetStrValue(i)
+			rss[i] = arithFn(v1, v2)
+		}
+		return nil
+	}
+	for i := range uint64(length) {
 		v1, _ := p1.GetStrValue(i)
 		v2, _ := p2.GetStrValue(i)
 		rss[i] = arithFn(v1, v2)
@@ -1950,8 +1229,11 @@ func opBinaryBytesBytesToFixed[Tr types.FixedSizeTExceptStrType](
 func opBinaryBytesBytesToFixedWithErrorCheck[Tr types.FixedSizeTExceptStrType](
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	fn func(v1, v2 []byte) (Tr, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0], parameters[1]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(2)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
@@ -1959,112 +1241,24 @@ func opBinaryBytesBytesToFixedWithErrorCheck[Tr types.FixedSizeTExceptStrType](
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 && c2 {
-		v1, null1 := p1.GetStrValue(0)
-		v2, null2 := p2.GetStrValue(0)
-		ifNull := null1 || null2
-		if ifNull {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := fn(v1, v2)
-			if err != nil {
-				return err
-			}
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetStrValue(0)
+		v2, _ := p2.GetStrValue(0)
+		r, err := fn(v1, v2)
+		if err != nil {
+			return err
+		}
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
 	var err error
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v2, _ := p2.GetStrValue(i)
-					rss[i], err = fn(v1, v2)
-					if err != nil {
-						return err
-					}
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetStrValue(i)
-					rss[i], err = fn(v1, v2)
-					if err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	}
 
-	if c2 {
-		v2, null2 := p2.GetStrValue(0)
-		if null2 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p1.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v1, _ := p1.GetStrValue(i)
-					rss[i], err = fn(v1, v2)
-					if err != nil {
-						return err
-					}
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetStrValue(i)
-					rss[i], err = fn(v1, v2)
-					if err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -2078,8 +1272,30 @@ func opBinaryBytesBytesToFixedWithErrorCheck[Tr types.FixedSizeTExceptStrType](
 		return nil
 	}
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	if c1 {
+		v1, _ := p1.GetStrValue(0)
+		for i := range uint64(length) {
+			v2, _ := p2.GetStrValue(i)
+			rss[i], err = fn(v1, v2)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if c2 {
+		v2, _ := p2.GetStrValue(0)
+		for i := range uint64(length) {
+			v1, _ := p1.GetStrValue(i)
+			rss[i], err = fn(v1, v2)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i := range uint64(length) {
 		v1, _ := p1.GetStrValue(i)
 		v2, _ := p2.GetStrValue(i)
 		rss[i], err = fn(v1, v2)
@@ -2092,178 +1308,81 @@ func opBinaryBytesBytesToFixedWithErrorCheck[Tr types.FixedSizeTExceptStrType](
 
 func opBinaryBytesBytesToBytesWithErrorCheck(
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	fn func(v1, v2 []byte) ([]byte, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
+	fn func([]byte, []byte) ([]byte, error), selection *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
-	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, parameters[1])
-
-	rsVec := rs.GetResultVector()
-
-	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
+	if !prepareStrictResult(rs, length, selection, parameters[0], parameters[1]) {
+		return nil
 	}
-	if c1 && c2 {
-		v1, null1 := p1.GetStrValue(0)
-		v2, null2 := p2.GetStrValue(0)
-		ifNull := null1 || null2
-		if ifNull {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := fn(v1, v2)
+	rs.UseOptFunctionParamFrame(2)
+	left := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
+	right := vector.OptGetBytesParamFromWrapper(rs, 1, parameters[1])
+	ns := rs.GetResultVector().GetNulls()
+	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
+	if !c1 && !c2 && ns.EmptyByFlag() {
+		for i := range uint64(length) {
+			x, _ := left.GetStrValue(i)
+			y, _ := right.GetStrValue(i)
+			out, err := fn(x, y)
 			if err != nil {
 				return err
 			}
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				if err = rs.AppendMustBytesValue(r); err != nil {
-					return err
-				}
+			if err := rs.AppendMustBytesValue(out); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
-
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p2.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						err := rs.AppendMustNullForBytesResult()
-						if err != nil {
-							return err
-						}
-						continue
-					}
-					v2, _ := p2.GetStrValue(i)
-					r, err := fn(v1, v2)
-					if err != nil {
-						return err
-					}
-
-					if err = rs.AppendMustBytesValue(r); err != nil {
-						return err
-					}
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetStrValue(i)
-					r, err := fn(v1, v2)
-					if err != nil {
-						return err
-					}
-
-					if err = rs.AppendMustBytesValue(r); err != nil {
-						return err
-					}
-				}
-			}
+	if c1 && c2 {
+		x, _ := left.GetStrValue(0)
+		y, _ := right.GetStrValue(0)
+		out, err := fn(x, y)
+		if err != nil {
+			return err
 		}
-		return nil
+		return appendRepeatedBytesResultWithSelection(rs, out, length, selection)
 	}
-
-	if c2 {
-		v2, null2 := p2.GetStrValue(0)
-		if null2 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			if p1.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						err := rs.AppendMustNullForBytesResult()
-						if err != nil {
-							return err
-						}
-						continue
-					}
-					v1, _ := p1.GetStrValue(i)
-					r, err := fn(v1, v2)
-					if err != nil {
-						return err
-					}
-
-					if err = rs.AppendMustBytesValue(r); err != nil {
-						return err
-					}
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetStrValue(i)
-					r, err := fn(v1, v2)
-					if err != nil {
-						return err
-					}
-
-					if err = rs.AppendMustBytesValue(r); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				err := rs.AppendMustNullForBytesResult()
-				if err != nil {
+	if !ns.EmptyByFlag() {
+		for i := range uint64(length) {
+			if ns.Contains(i) {
+				if err := rs.AppendMustNullForBytesResult(); err != nil {
 					return err
 				}
 				continue
 			}
-			v1, _ := p1.GetStrValue(i)
-			v2, _ := p2.GetStrValue(i)
-			r, err := fn(v1, v2)
+			x, _ := left.GetStrValue(i)
+			y, _ := right.GetStrValue(i)
+			out, err := fn(x, y)
 			if err != nil {
 				return err
 			}
-
-			if err = rs.AppendMustBytesValue(r); err != nil {
+			if err := rs.AppendMustBytesValue(out); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetStrValue(i)
-		v2, _ := p2.GetStrValue(i)
-		r, err := fn(v1, v2)
+	if c1 {
+		x, _ := left.GetStrValue(0)
+		for i := range uint64(length) {
+			y, _ := right.GetStrValue(i)
+			out, err := fn(x, y)
+			if err != nil {
+				return err
+			}
+			if err := rs.AppendMustBytesValue(out); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	y, _ := right.GetStrValue(0)
+	for i := range uint64(length) {
+		x, _ := left.GetStrValue(i)
+		out, err := fn(x, y)
 		if err != nil {
 			return err
 		}
-
-		if err = rs.AppendMustBytesValue(r); err != nil {
+		if err := rs.AppendMustBytesValue(out); err != nil {
 			return err
 		}
 	}
@@ -2313,8 +1432,11 @@ func compareVarlenaEqual(parameters []*vector.Vector, result vector.FunctionResu
 func opBinaryStrStrToFixed[Tr types.FixedSizeTExceptStrType](
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	arithFn func(v1, v2 string) Tr, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0], parameters[1]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(2)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
@@ -2322,98 +1444,19 @@ func opBinaryStrStrToFixed[Tr types.FixedSizeTExceptStrType](
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 && c2 {
-		v1, null1 := p1.GetStrValue(0)
-		v2, null2 := p2.GetStrValue(0)
-		ifNull := null1 || null2
-		if ifNull {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r := arithFn(functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2))
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetStrValue(0)
+		v2, _ := p2.GetStrValue(0)
+		r := arithFn(functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2))
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			x := functionUtil.QuickBytesToStr(v1)
-			if p2.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v2, _ := p2.GetStrValue(i)
-					rss[i] = arithFn(x, functionUtil.QuickBytesToStr(v2))
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetStrValue(i)
-					rss[i] = arithFn(x, functionUtil.QuickBytesToStr(v2))
-				}
-			}
-		}
-		return nil
-	}
-
-	if c2 {
-		v2, null2 := p2.GetStrValue(0)
-		if null2 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			y := functionUtil.QuickBytesToStr(v2)
-			if p1.WithAnyNullValue() || rsAnyNull {
-				nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rsNull.Contains(i) {
-						continue
-					}
-					v1, _ := p1.GetStrValue(i)
-					rss[i] = arithFn(functionUtil.QuickBytesToStr(v1), y)
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetStrValue(i)
-					rss[i] = arithFn(functionUtil.QuickBytesToStr(v1), y)
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -2424,8 +1467,26 @@ func opBinaryStrStrToFixed[Tr types.FixedSizeTExceptStrType](
 		return nil
 	}
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	if c1 {
+		v1, _ := p1.GetStrValue(0)
+		x := functionUtil.QuickBytesToStr(v1)
+		for i := range uint64(length) {
+			v2, _ := p2.GetStrValue(i)
+			rss[i] = arithFn(x, functionUtil.QuickBytesToStr(v2))
+		}
+		return nil
+	}
+
+	if c2 {
+		v2, _ := p2.GetStrValue(0)
+		y := functionUtil.QuickBytesToStr(v2)
+		for i := range uint64(length) {
+			v1, _ := p1.GetStrValue(i)
+			rss[i] = arithFn(functionUtil.QuickBytesToStr(v1), y)
+		}
+		return nil
+	}
+	for i := range uint64(length) {
 		v1, _ := p1.GetStrValue(i)
 		v2, _ := p2.GetStrValue(i)
 		rss[i] = arithFn(functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2))
@@ -2436,123 +1497,36 @@ func opBinaryStrStrToFixed[Tr types.FixedSizeTExceptStrType](
 func opBinaryStrStrToFixedWithErrorCheck[Tr types.FixedSizeTExceptStrType](
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	fn func(v1, v2 string) (Tr, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0], parameters[1]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(2)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, parameters[1])
 	rss := vector.MustFixedColNoTypeCheck[Tr](rs.GetResultVector())
 
 	c1, c2 := parameters[0].IsConst(), parameters[1].IsConst()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			rs.AddNullRange(0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rs.AddNullAt(uint64(i))
-				}
-			}
-		}
-	}
+	rsNull := rs.GetResultVector().GetNulls()
 
 	if c1 && c2 {
-		v1, null1 := p1.GetStrValue(0)
-		v2, null2 := p2.GetStrValue(0)
-		ifNull := null1 || null2
-		if ifNull {
-			rs.AddNullRange(0, uint64(length))
-		} else {
-			r, err := fn(functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2))
-			if err != nil {
-				return err
-			}
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetStrValue(0)
+		v2, _ := p2.GetStrValue(0)
+		r, err := fn(functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2))
+		if err != nil {
+			return err
+		}
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
 	var err error
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			rs.AddNullRange(0, uint64(length))
-		} else {
-			x := functionUtil.QuickBytesToStr(v1)
-			if p2.WithAnyNullValue() || rsAnyNull {
-				rs.AddNulls(parameters[1].GetNulls())
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rs.GetNullAt(i) {
-						continue
-					}
-					v2, _ := p2.GetStrValue(i)
-					rss[i], err = fn(x, functionUtil.QuickBytesToStr(v2))
-					if err != nil {
-						return err
-					}
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v2, _ := p2.GetStrValue(i)
-					rss[i], err = fn(x, functionUtil.QuickBytesToStr(v2))
-					if err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	}
 
-	if c2 {
-		v2, null2 := p2.GetStrValue(0)
-		if null2 {
-			rs.AddNullRange(0, uint64(length))
-		} else {
-			y := functionUtil.QuickBytesToStr(v2)
-			if p1.WithAnyNullValue() || rsAnyNull {
-				rs.AddNulls(parameters[0].GetNulls())
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if rs.GetNullAt(i) {
-						continue
-					}
-					v1, _ := p1.GetStrValue(i)
-					rss[i], err = fn(functionUtil.QuickBytesToStr(v1), y)
-					if err != nil {
-						return err
-					}
-				}
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					v1, _ := p1.GetStrValue(i)
-					rss[i], err = fn(functionUtil.QuickBytesToStr(v1), y)
-					if err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || rsAnyNull {
-		rs.AddNulls(parameters[0].GetNulls())
-		rs.AddNulls(parameters[1].GetNulls())
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rs.GetNullAt(i) {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
+			if rsNull.Contains(i) {
 				continue
 			}
 			v1, _ := p1.GetStrValue(i)
@@ -2565,8 +1539,32 @@ func opBinaryStrStrToFixedWithErrorCheck[Tr types.FixedSizeTExceptStrType](
 		return nil
 	}
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	if c1 {
+		v1, _ := p1.GetStrValue(0)
+		x := functionUtil.QuickBytesToStr(v1)
+		for i := range uint64(length) {
+			v2, _ := p2.GetStrValue(i)
+			rss[i], err = fn(x, functionUtil.QuickBytesToStr(v2))
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if c2 {
+		v2, _ := p2.GetStrValue(0)
+		y := functionUtil.QuickBytesToStr(v2)
+		for i := range uint64(length) {
+			v1, _ := p1.GetStrValue(i)
+			rss[i], err = fn(functionUtil.QuickBytesToStr(v1), y)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i := range uint64(length) {
 		v1, _ := p1.GetStrValue(i)
 		v2, _ := p2.GetStrValue(i)
 		rss[i], err = fn(functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2))
@@ -2583,49 +1581,29 @@ func opUnaryFixedToFixed[
 	T types.FixedSizeTExceptStrType,
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v T) Tr, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(1)
 	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColNoTypeCheck[Tr](rsVec)
 
 	c1 := parameters[0].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 {
-		v1, null1 := p1.GetValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r := resultFn(v1)
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetValue(0)
+		r := resultFn(v1)
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -2634,9 +1612,7 @@ func opUnaryFixedToFixed[
 		}
 		return nil
 	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	for i := range uint64(length) {
 		v1, _ := p1.GetValue(i)
 		rss[i] = resultFn(v1)
 	}
@@ -2646,49 +1622,29 @@ func opUnaryFixedToFixed[
 func opUnaryBytesToFixed[
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v []byte) Tr, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(1)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColNoTypeCheck[Tr](rsVec)
 
 	c1 := parameters[0].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r := resultFn(v1)
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetStrValue(0)
+		r := resultFn(v1)
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -2697,9 +1653,7 @@ func opUnaryBytesToFixed[
 		}
 		return nil
 	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	for i := range uint64(length) {
 		v1, _ := p1.GetStrValue(i)
 		rss[i] = resultFn(v1)
 	}
@@ -2709,49 +1663,29 @@ func opUnaryBytesToFixed[
 func opUnaryStrToFixed[
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v string) Tr, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(1)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColNoTypeCheck[Tr](rsVec)
 
 	c1 := parameters[0].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r := resultFn(functionUtil.QuickBytesToStr(v1))
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetStrValue(0)
+		r := resultFn(functionUtil.QuickBytesToStr(v1))
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -2760,9 +1694,7 @@ func opUnaryStrToFixed[
 		}
 		return nil
 	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	for i := range uint64(length) {
 		v1, _ := p1.GetStrValue(i)
 		rss[i] = resultFn(functionUtil.QuickBytesToStr(v1))
 	}
@@ -2771,72 +1703,29 @@ func opUnaryStrToFixed[
 
 func opUnaryBytesToBytes(
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	resultFn func(v []byte) []byte, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
+	fn func([]byte) []byte, selection *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
-	rsVec := rs.GetResultVector()
-
-	c1 := parameters[0].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r := resultFn(v1)
-
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				if err := rs.AppendMustBytesValue(r); err != nil {
-					return err
-				}
-			}
-		}
+	if !prepareStrictResult(rs, length, selection, parameters[0]) {
 		return nil
 	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				if err := rs.AppendMustNullForBytesResult(); err != nil {
-					return err
-				}
-				continue
-			}
-			v1, _ := p1.GetStrValue(i)
-			r := resultFn(v1)
-			if err := rs.AppendMustBytesValue(r); err != nil {
+	rs.UseOptFunctionParamFrame(1)
+	param := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
+	if parameters[0].IsConst() {
+		v, _ := param.GetStrValue(0)
+		out := fn(v)
+		return appendRepeatedBytesResultWithSelection(rs, out, length, selection)
+	}
+	ns := rs.GetResultVector().GetNulls()
+	for row := range uint64(length) {
+		if ns.Contains(row) {
+			if err := rs.AppendMustNullForBytesResult(); err != nil {
 				return err
 			}
+			continue
 		}
-		return nil
-	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetStrValue(i)
-		r := resultFn(v1)
-		if err := rs.AppendMustBytesValue(r); err != nil {
+		v, _ := param.GetStrValue(row)
+		out := fn(v)
+		if err := rs.AppendMustBytesValue(out); err != nil {
 			return err
 		}
 	}
@@ -2845,72 +1734,29 @@ func opUnaryBytesToBytes(
 
 func opUnaryBytesToStr(
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	resultFn func(v []byte) string, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
+	fn func([]byte) string, selection *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
-	rsVec := rs.GetResultVector()
-
-	c1 := parameters[0].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r := resultFn(v1)
-
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-					return err
-				}
-			}
-		}
+	if !prepareStrictResult(rs, length, selection, parameters[0]) {
 		return nil
 	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				if err := rs.AppendMustNullForBytesResult(); err != nil {
-					return err
-				}
-				continue
-			}
-			v1, _ := p1.GetStrValue(i)
-			r := resultFn(v1)
-			if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
+	rs.UseOptFunctionParamFrame(1)
+	param := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
+	if parameters[0].IsConst() {
+		v, _ := param.GetStrValue(0)
+		out := fn(v)
+		return appendRepeatedBytesResultWithSelection(rs, functionUtil.QuickStrToBytes(out), length, selection)
+	}
+	ns := rs.GetResultVector().GetNulls()
+	for row := range uint64(length) {
+		if ns.Contains(row) {
+			if err := rs.AppendMustNullForBytesResult(); err != nil {
 				return err
 			}
+			continue
 		}
-		return nil
-	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetStrValue(i)
-		r := resultFn(v1)
-		if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
+		v, _ := param.GetStrValue(row)
+		out := fn(v)
+		if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(out)); err != nil {
 			return err
 		}
 	}
@@ -2919,298 +1765,29 @@ func opUnaryBytesToStr(
 
 func opUnaryStrToStr(
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	resultFn func(v string) string, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
+	fn func(string) string, selection *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
-	rsVec := rs.GetResultVector()
-
-	c1 := parameters[0].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r := resultFn(functionUtil.QuickBytesToStr(v1))
-
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-					return err
-				}
-			}
-		}
+	if !prepareStrictResult(rs, length, selection, parameters[0]) {
 		return nil
 	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				if err := rs.AppendMustNullForBytesResult(); err != nil {
-					return err
-				}
-				continue
-			}
-			v1, _ := p1.GetStrValue(i)
-			r := resultFn(functionUtil.QuickBytesToStr(v1))
-			if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetStrValue(i)
-		r := resultFn(functionUtil.QuickBytesToStr(v1))
-		if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func opUnaryFixedToStr[
-	T types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	resultFn func(v T) string, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
-	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
-	rsVec := rs.GetResultVector()
-
-	c1 := parameters[0].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
-	if c1 {
-		v1, null1 := p1.GetValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			rb := resultFn(v1)
-			r := functionUtil.QuickStrToBytes(rb)
-
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				if err := rs.AppendMustBytesValue(r); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				if err := rs.AppendMustNullForBytesResult(); err != nil {
-					return err
-				}
-				continue
-			}
-			v1, _ := p1.GetValue(i)
-			rb := resultFn(v1)
-			r := functionUtil.QuickStrToBytes(rb)
-			if err := rs.AppendMustBytesValue(r); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetValue(i)
-		rb := resultFn(v1)
-		r := functionUtil.QuickStrToBytes(rb)
-		if err := rs.AppendMustBytesValue(r); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func opUnaryFixedToStrWithNullOnError[
-	T types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	resultFn func(v T) (string, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
-	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
-
-	var constValue []byte
-	constNull := false
+	rs.UseOptFunctionParamFrame(1)
+	param := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	if parameters[0].IsConst() {
-		v, null := p1.GetValue(0)
-		if null {
-			constNull = true
-		} else {
-			r, err := resultFn(v)
-			if err != nil {
-				constNull = true
-			} else {
-				constValue = functionUtil.QuickStrToBytes(r)
-			}
-		}
+		v, _ := param.GetStrValue(0)
+		out := fn(functionUtil.QuickBytesToStr(v))
+		return appendRepeatedBytesResultWithSelection(rs, functionUtil.QuickStrToBytes(out), length, selection)
 	}
-
-	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && (selectList.IgnoreAllRow() || selectList.Contains(i)) {
+	ns := rs.GetResultVector().GetNulls()
+	for row := range uint64(length) {
+		if ns.Contains(row) {
 			if err := rs.AppendMustNullForBytesResult(); err != nil {
 				return err
 			}
 			continue
 		}
-
-		if parameters[0].IsConst() {
-			if constNull {
-				if err := rs.AppendMustNullForBytesResult(); err != nil {
-					return err
-				}
-			} else if err := rs.AppendMustBytesValue(constValue); err != nil {
-				return err
-			}
-			continue
-		}
-
-		v, null := p1.GetValue(i)
-		if null {
-			if err := rs.AppendMustNullForBytesResult(); err != nil {
-				return err
-			}
-			continue
-		}
-		r, err := resultFn(v)
-		if err != nil {
-			if err = rs.AppendMustNullForBytesResult(); err != nil {
-				return err
-			}
-			continue
-		}
-		if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(r)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func opUnaryFixedToStrWithErrorCheck[
-	T types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	resultFn func(v T) (string, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
-	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
-	rsVec := rs.GetResultVector()
-
-	c1 := parameters[0].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
-	if c1 {
-		v1, null1 := p1.GetValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			rb, err := resultFn(v1)
-			if err != nil {
-				return err
-			}
-			r := functionUtil.QuickStrToBytes(rb)
-
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				if err = rs.AppendMustBytesValue(r); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				if err := rs.AppendMustNullForBytesResult(); err != nil {
-					return err
-				}
-				continue
-			}
-			v1, _ := p1.GetValue(i)
-			rb, err := resultFn(v1)
-			if err != nil {
-				return err
-			}
-			r := functionUtil.QuickStrToBytes(rb)
-			if err = rs.AppendMustBytesValue(r); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetValue(i)
-		rb, err := resultFn(v1)
-		if err != nil {
-			return err
-		}
-		r := functionUtil.QuickStrToBytes(rb)
-		if err = rs.AppendMustBytesValue(r); err != nil {
+		v, _ := param.GetStrValue(row)
+		out := fn(functionUtil.QuickBytesToStr(v))
+		if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(out)); err != nil {
 			return err
 		}
 	}
@@ -3219,81 +1796,72 @@ func opUnaryFixedToStrWithErrorCheck[
 
 func opUnaryStrToBytesWithErrorCheck(
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	resultFn func(v string) ([]byte, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
+	fn func(string) ([]byte, error), selection *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
-	rsVec := rs.GetResultVector()
-
-	c1 := parameters[0].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := resultFn(functionUtil.QuickBytesToStr(v1))
-			if err != nil {
-				return err
-			}
-
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				if err = rs.AppendMustBytesValue(r); err != nil {
-					return err
-				}
-			}
-		}
+	if !prepareStrictResult(rs, length, selection, parameters[0]) {
 		return nil
 	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				if err := rs.AppendMustNullForBytesResult(); err != nil {
-					return err
-				}
-				continue
-			}
-			v1, _ := p1.GetStrValue(i)
-			r, err := resultFn(functionUtil.QuickBytesToStr(v1))
-			if err != nil {
-				return err
-			}
-			if err = rs.AppendMustBytesValue(r); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetStrValue(i)
-		r, err := resultFn(functionUtil.QuickBytesToStr(v1))
+	rs.UseOptFunctionParamFrame(1)
+	param := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
+	if parameters[0].IsConst() {
+		v, _ := param.GetStrValue(0)
+		out, err := fn(functionUtil.QuickBytesToStr(v))
 		if err != nil {
 			return err
 		}
-		if err = rs.AppendMustBytesValue(r); err != nil {
+		return appendRepeatedBytesResultWithSelection(rs, out, length, selection)
+	}
+	ns := rs.GetResultVector().GetNulls()
+	for row := range uint64(length) {
+		if ns.Contains(row) {
+			if err := rs.AppendMustNullForBytesResult(); err != nil {
+				return err
+			}
+			continue
+		}
+		v, _ := param.GetStrValue(row)
+		out, err := fn(functionUtil.QuickBytesToStr(v))
+		if err != nil {
+			return err
+		}
+		if err := rs.AppendMustBytesValue(out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func opUnaryBytesToStrWithErrorCheck(
+	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
+	fn func([]byte) (string, error), selection *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if !prepareStrictResult(rs, length, selection, parameters[0]) {
+		return nil
+	}
+	rs.UseOptFunctionParamFrame(1)
+	param := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
+	if parameters[0].IsConst() {
+		v, _ := param.GetStrValue(0)
+		out, err := fn(v)
+		if err != nil {
+			return err
+		}
+		return appendRepeatedBytesResultWithSelection(rs, functionUtil.QuickStrToBytes(out), length, selection)
+	}
+	ns := rs.GetResultVector().GetNulls()
+	for row := range uint64(length) {
+		if ns.Contains(row) {
+			if err := rs.AppendMustNullForBytesResult(); err != nil {
+				return err
+			}
+			continue
+		}
+		v, _ := param.GetStrValue(row)
+		out, err := fn(v)
+		if err != nil {
+			return err
+		}
+		if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(out)); err != nil {
 			return err
 		}
 	}
@@ -3302,81 +1870,48 @@ func opUnaryStrToBytesWithErrorCheck(
 
 func opUnaryBytesToBytesWithErrorCheck(
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	resultFn func(v []byte) ([]byte, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
+	fn func([]byte) ([]byte, error), selection *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
-	rsVec := rs.GetResultVector()
-
-	c1 := parameters[0].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := resultFn(v1)
-			if err != nil {
-				return err
-			}
-
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				if err = rs.AppendMustBytesValue(r); err != nil {
-					return err
-				}
-			}
-		}
+	if !prepareStrictResult(rs, length, selection, parameters[0]) {
 		return nil
 	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
+	rs.UseOptFunctionParamFrame(1)
+	param := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
+	if parameters[0].IsConst() {
+		v, _ := param.GetStrValue(0)
+		out, err := fn(v)
+		if err != nil {
+			return err
+		}
+		return appendRepeatedBytesResultWithSelection(rs, out, length, selection)
+	}
+	ns := rs.GetResultVector().GetNulls()
+	if !ns.EmptyByFlag() {
+		for row := range uint64(length) {
+			if ns.GetBitmap().Contains(row) {
 				if err := rs.AppendMustNullForBytesResult(); err != nil {
 					return err
 				}
 				continue
 			}
-			v1, _ := p1.GetStrValue(i)
-			r, err := resultFn(v1)
+			v, _ := param.GetStrValue(row)
+			out, err := fn(v)
 			if err != nil {
 				return err
 			}
-			if err = rs.AppendMustBytesValue(r); err != nil {
+			if err = rs.AppendMustBytesValue(out); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetStrValue(i)
-		r, err := resultFn(v1)
+	for row := range uint64(length) {
+		v, _ := param.GetStrValue(row)
+		out, err := fn(v)
 		if err != nil {
 			return err
 		}
-		if err = rs.AppendMustBytesValue(r); err != nil {
+		if err = rs.AppendMustBytesValue(out); err != nil {
 			return err
 		}
 	}
@@ -3385,49 +1920,133 @@ func opUnaryBytesToBytesWithErrorCheck(
 
 func opUnaryBytesToBytesWithNullOnError(
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, length int,
-	resultFn func(v []byte) ([]byte, error), selectList *FunctionSelectList) error {
-	if length == 0 {
-		return nil
-	}
+	fn func([]byte) ([]byte, error), selection *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	if selectList.IgnoreAllRow() {
-		rs.SetNullResult(uint64(length))
+	if !prepareStrictResult(rs, length, selection, parameters[0]) {
 		return nil
 	}
-	if selectList.ShouldEvalAllRow() {
-		selectList = nil
-	}
-
 	rs.UseOptFunctionParamFrame(1)
-	input := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
+	param := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	if parameters[0].IsConst() {
-		value, isNull := input.GetStrValue(0)
-		if !isNull {
-			out, err := resultFn(value)
-			if err == nil {
-				return appendRepeatedBytesResultWithSelection(rs, out, length, selectList)
+		v, _ := param.GetStrValue(0)
+		out, err := fn(v)
+		if err != nil {
+			rs.SetNullResult(uint64(length))
+			return nil
+		}
+		return appendRepeatedBytesResultWithSelection(rs, out, length, selection)
+	}
+	ns := rs.GetResultVector().GetNulls()
+	for row := range uint64(length) {
+		if !ns.Contains(row) {
+			v, _ := param.GetStrValue(row)
+			if out, err := fn(v); err == nil {
+				if err := rs.AppendMustBytesValue(out); err != nil {
+					return err
+				}
+				continue
 			}
 		}
-		rs.SetNullResult(uint64(length))
+		if err := rs.AppendMustNullForBytesResult(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func opUnaryFixedToStr[T types.FixedSizeTExceptStrType](
+	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
+	fn func(T) string, selection *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if !prepareStrictResult(rs, length, selection, parameters[0]) {
 		return nil
 	}
+	rs.UseOptFunctionParamFrame(1)
+	param := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
+	if parameters[0].IsConst() {
+		v, _ := param.GetValue(0)
+		out := fn(v)
+		return appendRepeatedBytesResultWithSelection(rs, functionUtil.QuickStrToBytes(out), length, selection)
+	}
+	ns := rs.GetResultVector().GetNulls()
+	for row := range uint64(length) {
+		if ns.Contains(row) {
+			if err := rs.AppendMustNullForBytesResult(); err != nil {
+				return err
+			}
+			continue
+		}
+		v, _ := param.GetValue(row)
+		out := fn(v)
+		if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(out)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	for row := uint64(0); row < uint64(length); row++ {
-		var value []byte
-		isNull := selectList.Contains(row)
-		if !isNull {
-			value, isNull = input.GetStrValue(row)
-			if !isNull {
-				var err error
-				value, err = resultFn(value)
-				isNull = err != nil
+func opUnaryFixedToStrWithNullOnError[T types.FixedSizeTExceptStrType](
+	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
+	fn func(T) (string, error), selection *FunctionSelectList) error {
+	return unaryStringResult(parameters[0], result, length, fn, selection, true)
+}
+
+func opUnaryFixedToStrWithErrorCheck[T types.FixedSizeTExceptStrType](
+	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
+	fn func(T) (string, error), selection *FunctionSelectList) error {
+	return unaryStringResult(parameters[0], result, length, fn, selection, false)
+}
+
+func unaryStringResult[T types.FixedSizeTExceptStrType](input *vector.Vector, result vector.FunctionResultWrapper, length int,
+	fn func(T) (string, error), selection *FunctionSelectList, nullOnError bool) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if !prepareStrictResult(rs, length, selection, input) {
+		return nil
+	}
+	rs.UseOptFunctionParamFrame(1)
+	param := vector.OptGetParamFromWrapper[T](rs, 0, input)
+	if input.IsConst() {
+		v, _ := param.GetValue(0)
+		out, err := fn(v)
+		if err != nil {
+			if !nullOnError {
+				return err
+			}
+			rs.SetNullResult(uint64(length))
+			return nil
+		}
+		return appendRepeatedBytesResultWithSelection(rs, functionUtil.QuickStrToBytes(out), length, selection)
+	}
+	ns := rs.GetResultVector().GetNulls()
+	if ns.EmptyByFlag() && !nullOnError {
+		for row := range uint64(length) {
+			v, _ := param.GetValue(row)
+			out, err := fn(v)
+			if err != nil {
+				return err
+			}
+			if err := rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(out)); err != nil {
+				return err
 			}
 		}
-		var err error
-		if isNull {
+		return nil
+	}
+	for row := range uint64(length) {
+		if ns.Contains(row) {
+			if err := rs.AppendMustNullForBytesResult(); err != nil {
+				return err
+			}
+			continue
+		}
+		v, _ := param.GetValue(row)
+		out, err := fn(v)
+		if err != nil {
+			if !nullOnError {
+				return err
+			}
 			err = rs.AppendMustNullForBytesResult()
 		} else {
-			err = rs.AppendMustBytesValue(value)
+			err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(out))
 		}
 		if err != nil {
 			return err
@@ -3437,93 +2056,11 @@ func opUnaryBytesToBytesWithNullOnError(
 }
 
 func appendRepeatedBytesResultWithSelection(rs *vector.FunctionResult[types.Varlena], value []byte, length int, selection *FunctionSelectList) error {
-	for row := uint64(0); row < uint64(length); row++ {
+	if selection.ShouldEvalAllRow() {
+		selection = nil
+	}
+	for row := range uint64(length) {
 		if err := rs.AppendBytes(value, selection.Contains(row)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func opUnaryBytesToStrWithErrorCheck(
-	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
-	resultFn func(v []byte) (string, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
-	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
-	rsVec := rs.GetResultVector()
-
-	c1 := parameters[0].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			rb, err := resultFn(v1)
-			if err != nil {
-				return err
-			}
-			r := functionUtil.QuickStrToBytes(rb)
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				if err = rs.AppendMustBytesValue(r); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				if err := rs.AppendMustNullForBytesResult(); err != nil {
-					return err
-				}
-				continue
-			}
-			v1, _ := p1.GetStrValue(i)
-			rb, err := resultFn(v1)
-			if err != nil {
-				return err
-			}
-			r := functionUtil.QuickStrToBytes(rb)
-			if err = rs.AppendMustBytesValue(r); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetStrValue(i)
-		rb, err := resultFn(v1)
-		if err != nil {
-			return err
-		}
-		r := functionUtil.QuickStrToBytes(rb)
-		if err = rs.AppendMustBytesValue(r); err != nil {
 			return err
 		}
 	}
@@ -3534,53 +2071,33 @@ func opUnaryFixedToFixedWithErrorCheck[
 	T types.FixedSizeTExceptStrType,
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v T) (Tr, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(1)
 	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColNoTypeCheck[Tr](rsVec)
 
 	c1 := parameters[0].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 {
-		v1, null1 := p1.GetValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := resultFn(v1)
-			if err != nil {
-				return err
-			}
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetValue(0)
+		r, err := resultFn(v1)
+		if err != nil {
+			return err
+		}
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	// basic case.
 	var err error
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -3592,9 +2109,7 @@ func opUnaryFixedToFixedWithErrorCheck[
 		}
 		return nil
 	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	for i := range uint64(length) {
 		v1, _ := p1.GetValue(i)
 		rss[i], err = resultFn(v1)
 		if err != nil {
@@ -3608,52 +2123,33 @@ func opUnaryFixedToFixedWithNullOnError[
 	T types.FixedSizeTExceptStrType,
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v T) (Tr, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(1)
 	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColNoTypeCheck[Tr](rsVec)
 
 	c1 := parameters[0].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 {
-		v1, null1 := p1.GetValue(0)
-		if null1 {
+		v1, _ := p1.GetValue(0)
+		r, err := resultFn(v1)
+		if err != nil {
 			nulls.AddRange(rsNull, 0, uint64(length))
 		} else {
-			r, err := resultFn(v1)
-			if err != nil {
-				nulls.AddRange(rsNull, 0, uint64(length))
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					rss[i] = r
-				}
+			for i := range uint64(length) {
+				rss[i] = r
 			}
 		}
 		return nil
 	}
 
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -3667,9 +2163,7 @@ func opUnaryFixedToFixedWithNullOnError[
 		}
 		return nil
 	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	for i := range uint64(length) {
 		v1, _ := p1.GetValue(i)
 		r, err := resultFn(v1)
 		if err != nil {
@@ -3684,53 +2178,33 @@ func opUnaryFixedToFixedWithNullOnError[
 func opUnaryBytesToFixedWithErrorCheck[
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v []byte) (Tr, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(1)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColNoTypeCheck[Tr](rsVec)
 
 	c1 := parameters[0].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := resultFn(v1)
-			if err != nil {
-				return err
-			}
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetStrValue(0)
+		r, err := resultFn(v1)
+		if err != nil {
+			return err
+		}
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	// basic case.
 	var err error
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -3742,9 +2216,7 @@ func opUnaryBytesToFixedWithErrorCheck[
 		}
 		return nil
 	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	for i := range uint64(length) {
 		v1, _ := p1.GetStrValue(i)
 		rss[i], err = resultFn(v1)
 		if err != nil {
@@ -3757,53 +2229,33 @@ func opUnaryBytesToFixedWithErrorCheck[
 func opUnaryStrToFixedWithErrorCheck[
 	Tr types.FixedSizeTExceptStrType](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
 	resultFn func(v string) (Tr, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
 	rs := vector.MustFunctionResult[Tr](result)
+	if !prepareStrictResult(rs, length, selectList, parameters[0]) {
+		return nil
+	}
+	result.UseOptFunctionParamFrame(1)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColNoTypeCheck[Tr](rsVec)
 
 	c1 := parameters[0].IsConst()
 	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
 
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
-		} else {
-			r, err := resultFn(functionUtil.QuickBytesToStr(v1))
-			if err != nil {
-				return err
-			}
-			rowCount := uint64(length)
-			for i := uint64(0); i < rowCount; i++ {
-				rss[i] = r
-			}
+		v1, _ := p1.GetStrValue(0)
+		r, err := resultFn(functionUtil.QuickBytesToStr(v1))
+		if err != nil {
+			return err
+		}
+		for i := range uint64(length) {
+			rss[i] = r
 		}
 		return nil
 	}
 
-	// basic case.
 	var err error
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
+	if !rsNull.EmptyByFlag() {
+		for i := range uint64(length) {
 			if rsNull.Contains(i) {
 				continue
 			}
@@ -3815,9 +2267,7 @@ func opUnaryStrToFixedWithErrorCheck[
 		}
 		return nil
 	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
+	for i := range uint64(length) {
 		v1, _ := p1.GetStrValue(i)
 		rss[i], err = resultFn(functionUtil.QuickBytesToStr(v1))
 		if err != nil {
@@ -3845,22 +2295,6 @@ func opNoneParamToBytes(
 
 	for i := 0; i < length; i++ {
 		if err := rs.AppendMustBytesValue(resultFn()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func opNoneParamToBytesWithErrorCheck(
-	result vector.FunctionResultWrapper, proc *process.Process, length int, resultFn func() ([]byte, error)) error {
-	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	for i := 0; i < length; i++ {
-		r, err := resultFn()
-		if err != nil {
-			return err
-		}
-		if err = rs.AppendMustBytesValue(r); err != nil {
 			return err
 		}
 	}
