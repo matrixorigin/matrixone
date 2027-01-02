@@ -39,6 +39,20 @@ func fixedOverload(id int, args []types.T, result types.T, fn executeLogicOfOver
 	}
 }
 
+func normalizeL2Overload[T types.ArrayElement](id int, input types.T) overload {
+	return overload{
+		overloadId: id,
+		args:       []types.T{input},
+		retType: func(args []types.Type) types.Type {
+			if input == types.T_array_int8 || input == types.T_array_uint8 {
+				return types.New(types.T_array_float32, args[0].Width, args[0].Scale)
+			}
+			return args[0]
+		},
+		newOp: func() executeLogicOfOverload { return NormalizeL2Array[T] },
+	}
+}
+
 func formatOverload(id, arity int, fn executeLogicOfOverload) overload {
 	return overload{
 		overloadId: id,
@@ -4631,56 +4645,12 @@ var supportedArrayOperations = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_array_float32},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return NormalizeL2Array[float32]
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_array_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
-				},
-				newOp: func() executeLogicOfOverload {
-					return NormalizeL2Array[float64]
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_array_bf16},
-				retType:    func(parameters []types.Type) types.Type { return parameters[0] },
-				newOp:      func() executeLogicOfOverload { return NormalizeL2Array[types.BF16] },
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_array_float16},
-				retType:    func(parameters []types.Type) types.Type { return parameters[0] },
-				newOp:      func() executeLogicOfOverload { return NormalizeL2Array[types.Float16] },
-			},
-			{
-				// int8/uint8 normalize to a unit vector, which cannot be represented
-				// in an integer type — the result widens to vecf32 (same dimension).
-				overloadId: 5,
-				args:       []types.T{types.T_array_int8},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_array_float32, parameters[0].Width, parameters[0].Scale)
-				},
-				newOp: func() executeLogicOfOverload { return NormalizeL2Array[int8] },
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_array_uint8},
-				retType: func(parameters []types.Type) types.Type {
-					return types.New(types.T_array_float32, parameters[0].Width, parameters[0].Scale)
-				},
-				newOp: func() executeLogicOfOverload { return NormalizeL2Array[uint8] },
-			},
+			normalizeL2Overload[float32](1, types.T_array_float32),
+			normalizeL2Overload[float64](2, types.T_array_float64),
+			normalizeL2Overload[types.BF16](3, types.T_array_bf16),
+			normalizeL2Overload[types.Float16](4, types.T_array_float16),
+			normalizeL2Overload[int8](5, types.T_array_int8),
+			normalizeL2Overload[uint8](6, types.T_array_uint8),
 		},
 	},
 	// function `subvector`
