@@ -19,7 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -125,31 +124,11 @@ func formatIntegerPrecision(ivecs []*vector.Vector, result vector.FunctionResult
 			}
 			continue
 		}
-		localeValue := "en_US"
-		if locale != nil {
-			value, isNull := locale.GetStrValue(i)
-			switch {
-			case isNull:
-				// #30217: MySQL warns (1649) on a NULL locale, then falls
-				// back to en_US.
-				appendLocaleUnknownWarning(proc, "NULL")
-			case functionUtil.QuickBytesToStr(value) == "en_US":
-				// The explicit default locale needs no repeated validation.
-			case isValidLocale(functionUtil.QuickBytesToStr(value)):
-				localeValue = string(value)
-			default:
-				appendLocaleUnknownWarning(proc, functionUtil.QuickBytesToStr(value))
-			}
-		}
+		format := formatLocaleAt(proc, locale, i)
 		// The formatter's string API is a rendering boundary, not source coercion:
 		// conversion and overflow checking have already happened in the binder.
 		scale := strconv.FormatInt(max(int64(0), min(digits, int64(30))), 10)
-		var formatted string
-		if exact {
-			formatted, err = getNumberFormatExact(number, scale, localeValue)
-		} else {
-			formatted, err = getNumberFormat(number, scale, localeValue)
-		}
+		formatted, err := format(number, scale, formatRounding(exact))
 		if err != nil {
 			return err
 		}
