@@ -10379,7 +10379,11 @@ func TestSchedulingTraceForExplainUsesSessionOptIn(t *testing.T) {
 
 func TestBuildMoExplainPhyPlanAppendsActualSchedulingTrace(t *testing.T) {
 
-	ses := newTestSession(t)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	ses := new(Session)
+	ses.SetMemPool(mp)
 	recorder := new(schedule.TraceRecorder)
 	attempt := recorder.StartAttempt()
 	recorder.RecordFailure(attempt, "runtime-ineligible-selected-worker", schedule.Worker{ID: "cn"})
@@ -14345,7 +14349,11 @@ func TestNativeTruncateCommitBoundary(t *testing.T) {
 }
 
 func TestExplainPhysicalRows(t *testing.T) {
-	ses := newTestSession(t)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	ses := new(Session)
+	ses.SetMemPool(mp)
 	ctx := &ExecCtx{reqCtx: t.Context()}
 	for _, input := range []string{"first\n\nsecond", "first\n\nsecond\n"} {
 		var rows []string
