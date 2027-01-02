@@ -283,26 +283,29 @@ func LoadObjectMetaByExtent(
 	policy fileservice.Policy,
 	fs fileservice.FileService,
 ) (meta ObjectMeta, err error) {
+	v, err := loadObjectMetaBytes(ctx, name, extent, policy, fs)
+	if err != nil {
+		return nil, err
+	}
+	return MustObjectMeta(v), nil
+}
+
+func loadObjectMetaBytes(ctx context.Context, name *ObjectName, extent *Extent, policy fileservice.Policy, fs fileservice.FileService) ([]byte, error) {
 	metric.FSReadReadMetaCounter.Add(1)
 	key := encodeCacheKey(*name.Short(), cacheKeyTypeMeta)
 	v, ok := getMeta(key)
 	if ok {
 		metric.FSReadHitMetaCounter.Add(1)
-		return MustObjectMeta(v), nil
+		return v, nil
 	}
 	if extent.Length() == 0 {
 		logutil.Warn("[LoadObjectMetaByExtent]",
 			zap.String("name", name.String()),
 			zap.String("extent", extent.String()))
 	}
-	v, err = dedupLoad(ctx, key, func() ([]byte, error) {
+	return dedupLoad(ctx, key, func() ([]byte, error) {
 		return ReadExtent(ctx, name.UnsafeString(), extent, policy, fs, constructorFactory)
 	})
-	if err != nil {
-		return
-	}
-	meta = MustObjectMeta(v)
-	return
 }
 
 // TryLoadObjectMeta returns cached metadata without reading storage or waiting
