@@ -15,7 +15,6 @@
 package logservice
 
 import (
-	"fmt"
 	"testing"
 	"time"
 
@@ -384,6 +383,41 @@ func TestCheckerRejectsFinalReplicaRemovalAfterStoreIncarnationChange(t *testing
 }
 
 func TestCheck(t *testing.T) {
+	// Construct fresh membership maps for each authoritative shard and
+	// store report. A stale report may intentionally disagree with the shard.
+	threeVoters := func() pb.LogShardInfo {
+		return pb.LogShardInfo{
+			ShardID: 1, Epoch: 1, LeaderID: 1, Term: 1,
+			Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
+		}
+	}
+	twoVoters := func() pb.LogShardInfo {
+		return pb.LogShardInfo{
+			ShardID: 1, Epoch: 1, LeaderID: 1, Term: 1,
+			Replicas: map[uint64]string{1: "a", 2: "b"},
+		}
+	}
+	shardZero := func() pb.LogShardInfo {
+		return pb.LogShardInfo{
+			Epoch: 1, LeaderID: 1, Term: 1,
+			Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
+		}
+	}
+	withTwoNonVoters := func() pb.LogShardInfo {
+		return pb.LogShardInfo{
+			ShardID: 1, Epoch: 1, LeaderID: 1, Term: 1,
+			Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
+			NonVotingReplicas: map[uint64]string{4: "d", 5: "e"},
+		}
+	}
+	withThreeNonVoters := func() pb.LogShardInfo {
+		return pb.LogShardInfo{
+			ShardID: 1, Epoch: 1, LeaderID: 1, Term: 1,
+			Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
+			NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
+		}
+	}
+
 	cases := []struct {
 		desc                string
 		cluster             pb.ClusterInfo
@@ -407,44 +441,11 @@ func TestCheck(t *testing.T) {
 				}},
 			},
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:  1,
-					Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-					Epoch:    1,
-					LeaderID: 1,
-					Term:     1,
-				}},
+				Shards: map[uint64]pb.LogShardInfo{1: threeVoters()},
 				Stores: map[string]pb.LogStoreInfo{
-					"a": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							}, ReplicaID: 1}}},
-					"b": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							}, ReplicaID: 2}}},
-					"c": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							}, ReplicaID: 3}}},
+					"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 1}}},
+					"b": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 2}}},
+					"c": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 3}}},
 				},
 			},
 			removing:    nil,
@@ -461,47 +462,12 @@ func TestCheck(t *testing.T) {
 				}},
 			},
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:  1,
-					Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-					Epoch:    1,
-					LeaderID: 1,
-					Term:     1,
-				}},
+				Shards: map[uint64]pb.LogShardInfo{1: threeVoters()},
 				Stores: map[string]pb.LogStoreInfo{
-					"a": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							}, ReplicaID: 1}}},
-					"b": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							}, ReplicaID: 2}}},
-					"c": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							}, ReplicaID: 3}}},
-					"d": {
-						Tick: expiredTick + 1,
-					},
+					"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 1}}},
+					"b": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 2}}},
+					"c": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 3}}},
+					"d": {Tick: expiredTick + 1},
 				},
 			},
 			removing:    nil,
@@ -528,34 +494,11 @@ func TestCheck(t *testing.T) {
 				}},
 			},
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:  1,
-					Replicas: map[uint64]string{1: "a", 2: "b"},
-					Epoch:    1,
-					LeaderID: 1,
-					Term:     1,
-				}},
-				Stores: map[string]pb.LogStoreInfo{"a": {
-					Tick: 0,
-					Replicas: []pb.LogReplicaInfo{{
-						LogShardInfo: pb.LogShardInfo{
-							ShardID:  1,
-							Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-							Epoch:    1,
-							LeaderID: 1,
-							Term:     1,
-						}, ReplicaID: 1}}},
-					"b": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							}, ReplicaID: 2}}},
-					"c": {Tick: 0, Replicas: []pb.LogReplicaInfo{}},
+				Shards: map[uint64]pb.LogShardInfo{1: twoVoters()},
+				Stores: map[string]pb.LogStoreInfo{
+					"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 1}}},
+					"b": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 2}}},
+					"c": {Replicas: []pb.LogReplicaInfo{}},
 				},
 			},
 			idStartFrom: 3,
@@ -582,36 +525,11 @@ func TestCheck(t *testing.T) {
 				}},
 			},
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:  1,
-					Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-					Epoch:    1,
-					LeaderID: 1,
-					Term:     1,
-				}},
-				Stores: map[string]pb.LogStoreInfo{"a": {
-					Tick: 0,
-					Replicas: []pb.LogReplicaInfo{{
-						LogShardInfo: pb.LogShardInfo{
-							ShardID:  1,
-							Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-							Epoch:    1,
-							LeaderID: 1,
-							Term:     1,
-						}, ReplicaID: 1}}},
-					"b": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							}, ReplicaID: 2}}},
-					"c": {
-						Tick:     0,
-						Replicas: []pb.LogReplicaInfo{}},
+				Shards: map[uint64]pb.LogShardInfo{1: threeVoters()},
+				Stores: map[string]pb.LogStoreInfo{
+					"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 1}}},
+					"b": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 2}}},
+					"c": {Replicas: []pb.LogReplicaInfo{}},
 				},
 			},
 			removing:    nil,
@@ -634,43 +552,11 @@ func TestCheck(t *testing.T) {
 				}},
 			},
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:  1,
-					Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-					Epoch:    1,
-					LeaderID: 1,
-					Term:     1,
-				}},
-				Stores: map[string]pb.LogStoreInfo{"a": {
-					Tick: 0,
-					Replicas: []pb.LogReplicaInfo{{
-						LogShardInfo: pb.LogShardInfo{
-							ShardID:  1,
-							Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-							Epoch:    1,
-							LeaderID: 1,
-							Term:     1,
-						}, ReplicaID: 1}}},
-					"b": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							}, ReplicaID: 2}}},
-					"c": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							}, ReplicaID: 3}}},
+				Shards: map[uint64]pb.LogShardInfo{1: threeVoters()},
+				Stores: map[string]pb.LogStoreInfo{
+					"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 1}}},
+					"b": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 2}}},
+					"c": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 3}}},
 				},
 			},
 			removing:    map[uint64][]uint64{1: {1}},
@@ -691,60 +577,11 @@ func TestCheck(t *testing.T) {
 				}},
 			},
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID: 1,
-					Replicas: map[uint64]string{
-						1: "a",
-						2: "b",
-						3: "c",
-					},
-					Epoch:    1,
-					LeaderID: 1,
-					Term:     1,
-				}},
+				Shards: map[uint64]pb.LogShardInfo{1: threeVoters()},
 				Stores: map[string]pb.LogStoreInfo{
-					"a": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							},
-							ReplicaID: 1,
-						}},
-						TaskServiceCreated: true,
-					},
-					"b": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							},
-							ReplicaID: 2,
-						}},
-						TaskServiceCreated: true,
-					},
-					"c": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{{
-							LogShardInfo: pb.LogShardInfo{
-								ShardID:  1,
-								Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-								Epoch:    1,
-								LeaderID: 1,
-								Term:     1,
-							},
-							ReplicaID: 3,
-						}},
-						TaskServiceCreated: false,
-					},
+					"a": {TaskServiceCreated: true, Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 1}}},
+					"b": {Tick: expiredTick + 1, TaskServiceCreated: true, Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 2}}},
+					"c": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 3}}},
 				},
 			},
 			users:       pb.TaskTableUser{Username: "abc"},
@@ -770,26 +607,11 @@ func TestCheck(t *testing.T) {
 				}},
 			},
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:  1,
-					Replicas: map[uint64]string{},
-				}},
+				Shards: map[uint64]pb.LogShardInfo{1: {ShardID: 1, Replicas: map[uint64]string{}}},
 				Stores: map[string]pb.LogStoreInfo{
-					"a": {
-						Tick:               expiredTick + 1,
-						Replicas:           []pb.LogReplicaInfo{},
-						TaskServiceCreated: true,
-					},
-					"b": {
-						Tick:               expiredTick + 1,
-						Replicas:           []pb.LogReplicaInfo{},
-						TaskServiceCreated: true,
-					},
-					"c": {
-						Tick:               expiredTick + 1,
-						Replicas:           []pb.LogReplicaInfo{},
-						TaskServiceCreated: true,
-					},
+					"a": {Tick: expiredTick + 1, TaskServiceCreated: true, Replicas: []pb.LogReplicaInfo{}},
+					"b": {Tick: expiredTick + 1, TaskServiceCreated: true, Replicas: []pb.LogReplicaInfo{}},
+					"c": {Tick: expiredTick + 1, TaskServiceCreated: true, Replicas: []pb.LogReplicaInfo{}},
 				},
 			},
 			removing:    nil,
@@ -857,109 +679,20 @@ func TestCheck(t *testing.T) {
 				},
 			},
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{
-					0: {
-						ShardID: 0,
-						Replicas: map[uint64]string{
-							1: "a",
-							2: "b",
-							3: "c",
-						},
-						Epoch:    1,
-						LeaderID: 1,
-						Term:     1,
-					},
-					1: {
-						ShardID: 1,
-						Replicas: map[uint64]string{
-							1: "a",
-							2: "b",
-							3: "c",
-						},
-						Epoch:    1,
-						LeaderID: 1,
-						Term:     1,
-					},
-				},
+				Shards: map[uint64]pb.LogShardInfo{0: shardZero(), 1: threeVoters()},
 				Stores: map[string]pb.LogStoreInfo{
-					"a": {
-						Tick: expiredTick + 2,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:  0,
-									Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-									Epoch:    1,
-									LeaderID: 1,
-									Term:     1,
-								},
-								ReplicaID: 1,
-							},
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:  1,
-									Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-									Epoch:    1,
-									LeaderID: 1,
-									Term:     1,
-								},
-								ReplicaID: 1,
-							},
-						},
-						TaskServiceCreated: true,
-					},
-					"b": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:  0,
-									Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-									Epoch:    1,
-									LeaderID: 1,
-									Term:     1,
-								},
-								ReplicaID: 2,
-							},
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:  1,
-									Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-									Epoch:    1,
-									LeaderID: 1,
-									Term:     1,
-								},
-								ReplicaID: 2,
-							},
-						},
-						TaskServiceCreated: true,
-					},
-					"c": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:  0,
-									Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-									Epoch:    1,
-									LeaderID: 1,
-									Term:     1,
-								},
-								ReplicaID: 3,
-							},
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:  1,
-									Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-									Epoch:    1,
-									LeaderID: 1,
-									Term:     1,
-								},
-								ReplicaID: 3,
-							},
-						},
-						TaskServiceCreated: true,
-					},
+					"a": {Tick: expiredTick + 2, TaskServiceCreated: true, Replicas: []pb.LogReplicaInfo{
+						{LogShardInfo: shardZero(), ReplicaID: 1},
+						{LogShardInfo: threeVoters(), ReplicaID: 1},
+					}},
+					"b": {Tick: expiredTick + 1, TaskServiceCreated: true, Replicas: []pb.LogReplicaInfo{
+						{LogShardInfo: shardZero(), ReplicaID: 2},
+						{LogShardInfo: threeVoters(), ReplicaID: 2},
+					}},
+					"c": {Tick: expiredTick + 1, TaskServiceCreated: true, Replicas: []pb.LogReplicaInfo{
+						{LogShardInfo: shardZero(), ReplicaID: 3},
+						{LogShardInfo: threeVoters(), ReplicaID: 3},
+					}},
 				},
 			},
 			removing:    nil,
@@ -985,63 +718,12 @@ func TestCheck(t *testing.T) {
 			},
 			nonVotingReplicaNum: 1,
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:  1,
-					Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-					Epoch:    1,
-					LeaderID: 1,
-					Term:     1,
-				}},
+				Shards: map[uint64]pb.LogShardInfo{1: threeVoters()},
 				Stores: map[string]pb.LogStoreInfo{
-					"a": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:  1,
-									Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-									Epoch:    1,
-									LeaderID: 1,
-									Term:     1,
-								},
-								ReplicaID: 1,
-							},
-						},
-					},
-					"b": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:  1,
-									Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-									Epoch:    1,
-									LeaderID: 1,
-									Term:     1,
-								},
-								ReplicaID: 2,
-							},
-						},
-					},
-					"c": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:  1,
-									Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"},
-									Epoch:    1,
-									LeaderID: 1,
-									Term:     1,
-								},
-								ReplicaID: 3,
-							},
-						},
-					},
-					"d": {
-						Tick:     0,
-						Replicas: []pb.LogReplicaInfo{},
-					},
+					"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 1}}},
+					"b": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 2}}},
+					"c": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: threeVoters(), ReplicaID: 3}}},
+					"d": {Replicas: []pb.LogReplicaInfo{}},
 				},
 			},
 			idStartFrom: 3,
@@ -1070,99 +752,14 @@ func TestCheck(t *testing.T) {
 			},
 			nonVotingReplicaNum: 3,
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:           1,
-					Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-					Epoch:             1,
-					LeaderID:          1,
-					Term:              1,
-					NonVotingReplicas: map[uint64]string{4: "d", 5: "e"},
-				}},
+				Shards: map[uint64]pb.LogShardInfo{1: withTwoNonVoters()},
 				Stores: map[string]pb.LogStoreInfo{
-					"a": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 1,
-							},
-						},
-					},
-					"b": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 2,
-							},
-						},
-					},
-					"c": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 3,
-							},
-						},
-					},
-					"d": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 4, IsNonVoting: true,
-							},
-						},
-					},
-					"e": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 5, IsNonVoting: true,
-							},
-						},
-					},
-					"f": {
-						Tick:     0,
-						Replicas: []pb.LogReplicaInfo{},
-					},
+					"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withTwoNonVoters(), ReplicaID: 1}}},
+					"b": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withTwoNonVoters(), ReplicaID: 2}}},
+					"c": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withTwoNonVoters(), ReplicaID: 3}}},
+					"d": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withTwoNonVoters(), ReplicaID: 4, IsNonVoting: true}}},
+					"e": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withTwoNonVoters(), ReplicaID: 5, IsNonVoting: true}}},
+					"f": {Replicas: []pb.LogReplicaInfo{}},
 				},
 			},
 			idStartFrom: 5,
@@ -1191,111 +788,14 @@ func TestCheck(t *testing.T) {
 			},
 			nonVotingReplicaNum: 3,
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:           1,
-					Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-					Epoch:             1,
-					LeaderID:          1,
-					Term:              1,
-					NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-				}},
+				Shards: map[uint64]pb.LogShardInfo{1: withThreeNonVoters()},
 				Stores: map[string]pb.LogStoreInfo{
-					"a": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 1,
-							},
-						},
-					},
-					"b": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 2,
-							},
-						},
-					},
-					"c": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 3,
-							},
-						},
-					},
-					"d": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 4, IsNonVoting: true,
-							},
-						},
-					},
-					"e": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 5, IsNonVoting: true,
-							},
-						},
-					},
-					"f": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 6, IsNonVoting: true,
-							},
-						},
-					},
+					"a": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 1}}},
+					"b": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 2}}},
+					"c": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 3}}},
+					"d": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 4, IsNonVoting: true}}},
+					"e": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 5, IsNonVoting: true}}},
+					"f": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 6, IsNonVoting: true}}},
 				},
 			},
 			removing:    nil,
@@ -1324,99 +824,14 @@ func TestCheck(t *testing.T) {
 			},
 			nonVotingReplicaNum: 3,
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:           1,
-					Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-					Epoch:             1,
-					LeaderID:          1,
-					Term:              1,
-					NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-				}},
+				Shards: map[uint64]pb.LogShardInfo{1: withThreeNonVoters()},
 				Stores: map[string]pb.LogStoreInfo{
-					"a": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 1,
-							},
-						},
-					},
-					"b": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 2,
-							},
-						},
-					},
-					"c": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 3,
-							},
-						},
-					},
-					"d": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 4, IsNonVoting: true,
-							},
-						},
-					},
-					"e": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 5, IsNonVoting: true,
-							},
-						},
-					},
-					"f": {
-						Tick:     0,
-						Replicas: []pb.LogReplicaInfo{},
-					},
+					"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 1}}},
+					"b": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 2}}},
+					"c": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 3}}},
+					"d": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 4, IsNonVoting: true}}},
+					"e": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 5, IsNonVoting: true}}},
+					"f": {Replicas: []pb.LogReplicaInfo{}},
 				},
 			},
 			removing:    nil,
@@ -1441,111 +856,14 @@ func TestCheck(t *testing.T) {
 			},
 			nonVotingReplicaNum: 3,
 			logState: pb.LogState{
-				Shards: map[uint64]pb.LogShardInfo{1: {
-					ShardID:           1,
-					Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-					Epoch:             1,
-					LeaderID:          1,
-					Term:              1,
-					NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-				}},
+				Shards: map[uint64]pb.LogShardInfo{1: withThreeNonVoters()},
 				Stores: map[string]pb.LogStoreInfo{
-					"a": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 1,
-							},
-						},
-					},
-					"b": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 2,
-							},
-						},
-					},
-					"c": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 3,
-							},
-						},
-					},
-					"d": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 4, IsNonVoting: true,
-							},
-						},
-					},
-					"e": {
-						Tick: expiredTick + 1,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 5, IsNonVoting: true,
-							},
-						},
-					},
-					"f": {
-						Tick: 0,
-						Replicas: []pb.LogReplicaInfo{
-							{
-								LogShardInfo: pb.LogShardInfo{
-									ShardID:           1,
-									Replicas:          map[uint64]string{1: "a", 2: "b", 3: "c"},
-									NonVotingReplicas: map[uint64]string{4: "d", 5: "e", 6: "f"},
-									Epoch:             1,
-									LeaderID:          1,
-									Term:              1,
-								},
-								ReplicaID: 6, IsNonVoting: true,
-							},
-						},
-					},
+					"a": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 1}}},
+					"b": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 2}}},
+					"c": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 3}}},
+					"d": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 4, IsNonVoting: true}}},
+					"e": {Tick: expiredTick + 1, Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 5, IsNonVoting: true}}},
+					"f": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: withThreeNonVoters(), ReplicaID: 6, IsNonVoting: true}}},
 				},
 			},
 			removing:    map[uint64][]uint64{1: {6}},
@@ -1555,41 +873,39 @@ func TestCheck(t *testing.T) {
 		},
 	}
 
-	for i, c := range cases {
-		fmt.Printf("case %v: %s\n", i, c.desc)
-		alloc := util.NewTestIDAllocator(c.idStartFrom)
-		cfg := hakeeper.Config{}
-		cfg.Fill()
-		executing := operator.ExecutingReplicas{
-			Adding:   c.adding,
-			Removing: c.removing,
-		}
-		lc := NewLogServiceChecker(
-			hakeeper.NewCheckerCommonFields(
-				"",
-				cfg,
-				alloc,
-				c.cluster,
-				c.users,
-				c.currentTick,
-			),
-			c.logState,
-			pb.TNState{},
-			executing,
-			executing,
-			c.nonVotingReplicaNum,
-			pb.Locality{},
-			c.standbyEnabled,
-		)
-		operators := lc.Check()
-
-		assert.Equal(t, len(c.expected), len(operators))
-		for j, op := range operators {
-			assert.Equal(t, len(c.expected[j].OpSteps()), len(op.OpSteps()))
-			for k, step := range op.OpSteps() {
-				assert.Equal(t, c.expected[j].OpSteps()[k], step)
+	for _, c := range cases {
+		t.Run(c.desc, func(t *testing.T) {
+			alloc := util.NewTestIDAllocator(c.idStartFrom)
+			cfg := hakeeper.Config{}
+			cfg.Fill()
+			executing := operator.ExecutingReplicas{
+				Adding:   c.adding,
+				Removing: c.removing,
 			}
-		}
+			lc := NewLogServiceChecker(
+				hakeeper.NewCheckerCommonFields(
+					"",
+					cfg,
+					alloc,
+					c.cluster,
+					c.users,
+					c.currentTick,
+				),
+				c.logState,
+				pb.TNState{},
+				executing,
+				executing,
+				c.nonVotingReplicaNum,
+				pb.Locality{},
+				c.standbyEnabled,
+			)
+			operators := lc.Check()
+
+			require.Len(t, operators, len(c.expected))
+			for j, op := range operators {
+				require.Equal(t, c.expected[j].OpSteps(), op.OpSteps())
+			}
+		})
 	}
 }
 
