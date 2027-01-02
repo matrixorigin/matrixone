@@ -17,34 +17,30 @@ package table_function
 import (
 	"fmt"
 	"slices"
-
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
-	"go.uber.org/zap"
-
 	"strings"
 
-	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/perfcounter"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// XXX: TODO:
-// to all my understanding, we are getting metadata info of a table
-// as a simple one batch TVF.   This won't work at all for large tables.
-// This need to be a REAL scanner.
+// The engine returns the complete metadata projection in one batch.
 type metadataScanState struct {
 	simpleOneBatchState
 }
@@ -80,17 +76,8 @@ func getIndexTableNameByIndexName(proc *process.Process, dbname, tablename, inde
 	if err != nil {
 		return "", err
 	}
+	defer result.Close()
 	for _, batch := range result.Batches {
-		logutil.Info("Batch debug",
-			zap.Int("vec_count", len(batch.Vecs)),
-			zap.Strings("vector_types", func() []string {
-				types := make([]string, len(batch.Vecs))
-				for i, v := range batch.Vecs {
-					types[i] = v.GetType().String()
-				}
-				return types
-			}()),
-		)
 		if len(batch.Vecs) == 0 {
 			continue
 		}
@@ -135,7 +122,6 @@ func (s *metadataScanState) start(tf *TableFunction, proc *process.Process, nthR
 		tablename = indexTableName
 	}
 
-	// Oh my
 	e := proc.Ctx.Value(defines.EngineKey{}).(engine.Engine)
 	db, err := e.Database(proc.Ctx, dbname, proc.GetTxnOperator())
 	if err != nil {
@@ -162,14 +148,7 @@ func (s *metadataScanState) start(tf *TableFunction, proc *process.Process, nthR
 		return err
 	}
 
-	for i := range metaInfos {
-		err = fillMetadataInfoBat(s.batch, proc, tf, metaInfos[i])
-		if err != nil {
-			return err
-		}
-	}
-	s.batch.AddRowCount(len(metaInfos))
-	return nil
+	return fillMetadataBatch(s.batch, proc, tf.Attrs, metaInfos)
 }
 
 func handleDataSource(source, col *vector.Vector) (string, string, string, string, bool, error) {
@@ -218,72 +197,86 @@ func handleDataSource(source, col *vector.Vector) (string, string, string, strin
 	}
 }
 
-func fillMetadataInfoBat(opBat *batch.Batch, proc *process.Process, tableFunction *TableFunction, info *plan.MetadataScanInfo) error {
-	mp := proc.GetMPool()
-	zm := index.ZM(info.ZoneMap)
-	zmNull := !zm.IsInited()
-
-	for i, colname := range tableFunction.Attrs {
-		idx, ok := plan.MetadataScanInfo_MetadataScanInfoType_value[colname]
-		if !ok {
-			opBat.Clean(proc.GetMPool())
-			return moerr.NewInternalErrorf(proc.Ctx, "bad input select columns name %v", colname)
+// Resolve each projected column once. The batch belongs to simpleOneBatchState
+// and must remain reusable even if a later column fails.
+func fillMetadataBatch(bat *batch.Batch, proc *process.Process, attrs []string, infos []*plan.MetadataScanInfo) (err error) {
+	if len(infos) == 0 {
+		return nil
+	}
+	defer func() {
+		if err != nil {
+			bat.CleanOnlyData()
 		}
-
-		switch plan.MetadataScanInfo_MetadataScanInfoType(idx) {
-		case plan.MetadataScanInfo_COL_NAME:
-			vector.AppendBytes(opBat.Vecs[i], []byte(info.ColName), false, mp)
-
-		case plan.MetadataScanInfo_OBJECT_NAME:
-			vector.AppendBytes(opBat.Vecs[i], []byte(info.ObjectName), false, mp)
-
-		case plan.MetadataScanInfo_IS_HIDDEN:
-			vector.AppendFixed(opBat.Vecs[i], info.IsHidden, false, mp)
-
-		case plan.MetadataScanInfo_OBJ_LOC:
-			vector.AppendBytes(opBat.Vecs[i], []byte(objectio.Location(info.ObjLoc).String()), false, mp)
-
-		case plan.MetadataScanInfo_CREATE_TS:
-			var ts types.TS
-			if err := ts.Unmarshal(info.CreateTs); err != nil {
+	}()
+	mp := proc.Mp()
+	for i, name := range attrs {
+		idx, ok := plan.MetadataScanInfo_MetadataScanInfoType_value[name]
+		if !ok {
+			return moerr.NewInternalErrorf(proc.Ctx, "bad input select columns name %v", name)
+		}
+		vec := bat.Vecs[i]
+		if err := vec.PreExtend(len(infos), mp); err != nil {
+			return err
+		}
+		for _, info := range infos {
+			if err := appendMetadataValue(vec, plan.MetadataScanInfo_MetadataScanInfoType(idx), info, mp); err != nil {
 				return err
 			}
-			vector.AppendFixed(opBat.Vecs[i], ts, false, mp)
-
-		case plan.MetadataScanInfo_DELETE_TS:
-			var ts types.TS
-			if err := ts.Unmarshal(info.DeleteTs); err != nil {
-				return err
-			}
-			vector.AppendFixed(opBat.Vecs[i], ts, false, mp)
-
-		case plan.MetadataScanInfo_ROWS_CNT:
-			vector.AppendFixed(opBat.Vecs[i], info.RowCnt, false, mp)
-
-		case plan.MetadataScanInfo_NULL_CNT:
-			vector.AppendFixed(opBat.Vecs[i], info.NullCnt, false, mp)
-
-		case plan.MetadataScanInfo_COMPRESS_SIZE:
-			vector.AppendFixed(opBat.Vecs[i], info.CompressSize, false, mp)
-
-		case plan.MetadataScanInfo_ORIGIN_SIZE:
-			vector.AppendFixed(opBat.Vecs[i], info.OriginSize, false, mp)
-
-		case plan.MetadataScanInfo_MIN: // TODO: find a way to show this info
-			vector.AppendBytes(opBat.Vecs[i], zm.GetMinBuf(), zmNull, mp)
-
-		case plan.MetadataScanInfo_MAX: // TODO: find a way to show this info
-			vector.AppendBytes(opBat.Vecs[i], zm.GetMaxBuf(), zmNull, mp)
-
-		case plan.MetadataScanInfo_SUM: // TODO: find a way to show this info
-			vector.AppendBytes(opBat.Vecs[i], zm.GetSumBuf(), zmNull, mp)
-
-		case plan.MetadataScanInfo_LEVEL:
-			vector.AppendFixed(opBat.Vecs[i], info.Level, false, mp)
-
-		default:
 		}
 	}
-
+	bat.SetRowCount(len(infos))
 	return nil
+}
+
+func appendMetadataValue(vec *vector.Vector, col plan.MetadataScanInfo_MetadataScanInfoType, info *plan.MetadataScanInfo, mp *mpool.MPool) error {
+	switch col {
+	case plan.MetadataScanInfo_COL_NAME:
+		return vector.AppendBytes(vec, []byte(info.ColName), false, mp)
+	case plan.MetadataScanInfo_OBJECT_NAME:
+		return vector.AppendBytes(vec, []byte(info.ObjectName), false, mp)
+	case plan.MetadataScanInfo_IS_HIDDEN:
+		return vector.AppendFixed(vec, info.IsHidden, false, mp)
+	case plan.MetadataScanInfo_OBJ_LOC:
+		return vector.AppendBytes(vec, []byte(objectio.Location(info.ObjLoc).String()), false, mp)
+	case plan.MetadataScanInfo_CREATE_TS, plan.MetadataScanInfo_DELETE_TS:
+		data := info.CreateTs
+		if col == plan.MetadataScanInfo_DELETE_TS {
+			data = info.DeleteTs
+		}
+		var ts types.TS
+		if len(data) < len(ts) {
+			return moerr.NewInternalErrorNoCtxf("metadata_scan: short %s timestamp", col)
+		}
+		if err := ts.Unmarshal(data); err != nil {
+			return err
+		}
+		return vector.AppendFixed(vec, ts, false, mp)
+	case plan.MetadataScanInfo_ROWS_CNT:
+		return vector.AppendFixed(vec, info.RowCnt, false, mp)
+	case plan.MetadataScanInfo_NULL_CNT:
+		return vector.AppendFixed(vec, info.NullCnt, false, mp)
+	case plan.MetadataScanInfo_COMPRESS_SIZE:
+		return vector.AppendFixed(vec, info.CompressSize, false, mp)
+	case plan.MetadataScanInfo_ORIGIN_SIZE:
+		return vector.AppendFixed(vec, info.OriginSize, false, mp)
+	case plan.MetadataScanInfo_MIN, plan.MetadataScanInfo_MAX, plan.MetadataScanInfo_SUM:
+		zm := index.ZM(info.ZoneMap)
+		if !zm.IsInited() {
+			return vector.AppendBytes(vec, nil, true, mp)
+		}
+		var data []byte
+		switch col {
+		case plan.MetadataScanInfo_MIN:
+			data = zm.GetMinBuf()
+		case plan.MetadataScanInfo_MAX:
+			data = zm.GetMaxBuf()
+		case plan.MetadataScanInfo_SUM:
+			data = zm.GetSumBuf()
+		}
+		return vector.AppendBytes(vec, data, false, mp)
+	case plan.MetadataScanInfo_LEVEL:
+		return vector.AppendFixed(vec, info.Level, false, mp)
+	default:
+		return moerr.NewInternalErrorNoCtxf("metadata_scan: unsupported column %d", col)
+	}
 }
