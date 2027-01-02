@@ -18,6 +18,8 @@ THIRDPARTY_DIR := ../../thirdparties/install
 # xcall_include/ holds the SDK's headers, shipped beside the library for
 # LANGUAGE LIB authors and the JIT (xcall_jit.c).
 CFLAGS = -std=c11 -g $(OPT_LV) -Wall -Werror -fPIC -fvisibility=hidden -Ixcall_include -I$(THIRDPARTY_DIR)/include
+# Strict IEEE arithmetic, for the objects that need it.
+IEEE_CFLAGS := -fno-fast-math -ffp-contract=off
 OBJS := xcall_sdk.o l2distance.o xcall_test_kernels.o usearch_search.o pbitmap.o xcall_jit.o
 LDFLAGS := -lm -ldl -lpthread -L$(THIRDPARTY_DIR)/lib -lusearch_c -lpbitmap
 TARGET_LIB := xcall_sdk.so
@@ -39,6 +41,8 @@ ifeq ($(MO_CL_CUDA),1)
 	include ../gpu-toolchain.mk
 	XC_CC = $(MO_GPU_NVCC) -ccbin $(MO_GPU_CXX)
 	CFLAGS = -m64 -Xcompiler -fPIC -Xcompiler -fvisibility=hidden -DMO_CL_CUDA $(MO_GPU_CFLAGS) -O3 -Ixcall_include -I$(THIRDPARTY_DIR)/include
+	# nvcc rejects the host compiler's options unless they follow -Xcompiler.
+	IEEE_CFLAGS := $(addprefix -Xcompiler ,$(IEEE_CFLAGS))
 	OBJS += l2distance_cuda.o
 	CUDA_OBJS := ../cuda/cuda.o
 	LDFLAGS += $(MO_GPU_LDFLAGS) -ldl
@@ -63,7 +67,7 @@ $(TARGET_LIB): $(OBJS) $(CUDA_OBJS)
 # Track the installed header for pbitmap.c and for usearch_search.c via membership.h.
 pbitmap.o usearch_search.o: $(wildcard $(THIRDPARTY_DIR)/include/pbitmap.h)
 # Preserve subnormals and IEEE comparisons in the exact membership heap.
-usearch_search.o: override CFLAGS += -fno-fast-math -ffp-contract=off
+usearch_search.o: override CFLAGS += $(IEEE_CFLAGS)
 
 %.o: %.c xcall_include/xcall_sdk.h xcall_include/xcall_types.h l2distance.h xcall_cuda.h xcall_usearch.h ../membership.h
 	$(XC_CC) $(CFLAGS) -c $< -o $@
