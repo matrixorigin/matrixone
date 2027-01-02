@@ -32,6 +32,7 @@ import (
 func newPruneInput(t *testing.T) (*process.Process, *batch.Batch) {
 	t.Helper()
 	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	proc := process.NewTopProcess(context.Background(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	bat := batch.NewWithSize(2)
 	t.Cleanup(func() {

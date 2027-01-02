@@ -42,6 +42,7 @@ func TestFilter(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
+			t.Cleanup(func() { mpool.DeleteMPool(mp) })
 			proc := testutil.NewProcessWithMPool(t, "", mp)
 			arg := &Filter{}
 			defer func() {
@@ -347,6 +348,7 @@ func generateFoldCase2() *plan.Expr {
 
 func TestConstantTranspose(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
 
 	proc := testutil.NewProcessWithMPool(t, "", mp)
