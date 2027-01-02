@@ -68,6 +68,11 @@ func check(t *testing.T) {
 func TestA(t *testing.T){ check(t);t.Run("nested",func(t *testing.T){}) }
 func TestAB(t *testing.T){ check(t) }
 func TestUnprofiled(t *testing.T){ check(t);t.Skip() }
+// Fill the six shared batches so the dedicated catalog would otherwise share a process.
+func TestD(t *testing.T){ check(t) }
+func TestE(t *testing.T){ check(t) }
+func TestF(t *testing.T){ check(t) }
+func TestShowMetaWire(t *testing.T){ check(t) }
 `,
 		"pkg/tests/issues/check_test.go": `//go:build race && matrixone_test
 package issues
@@ -141,6 +146,7 @@ PKGS
 		}
 		want := map[string]int{
 			"TestExclusive": 1, "TestEngine": 1, "TestA": 1, "TestA/nested": 1, "TestAB": 1,
+			"TestD": 1, "TestE": 1, "TestF": 1, "TestShowMetaWire": 1,
 			"TestUnprofiled": 1, "TestWhole": 1, "TestOther": 1, "TestPlan": 1,
 		}
 		if !reflect.DeepEqual(got, want) {
