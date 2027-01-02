@@ -24,6 +24,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -34,10 +38,12 @@ import (
 
 // stubCtx records every SQL the hooks emit and every CDC/idxcron registration.
 type stubCtx struct {
+	mp           *mpool.MPool
 	isFrontend   bool
 	experimental bool
 	expErr       error
 	runErr       error
+	hasBase      bool
 
 	sqls        []string
 	dropped     int
@@ -49,8 +55,14 @@ type stubCtx struct {
 	varErr      error
 }
 
-func newStubCtx() *stubCtx {
-	return &stubCtx{experimental: true, qryDatabase: "db", origTable: srcTableDef()}
+func newStubCtx(t *testing.T) *stubCtx {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+	return &stubCtx{mp: mp, experimental: true, qryDatabase: "db", origTable: srcTableDef()}
 }
 
 func (s *stubCtx) Ctx() compileplugin.Context       { return nil }
@@ -90,8 +102,19 @@ func (s *stubCtx) DropIndexCdcTask(_ *plan.TableDef, _, _, _ string) error {
 	s.dropped++
 	return nil
 }
-func (s *stubCtx) RunSqlWithResult(_ string) (executor.Result, error) {
-	return executor.Result{}, nil
+func (s *stubCtx) RunSqlWithResult(sql string) (executor.Result, error) {
+	s.sqls = append(s.sqls, sql)
+	if strings.HasPrefix(sql, "SELECT 1 FROM") && !s.hasBase {
+		return executor.Result{}, nil
+	}
+	b := batch.NewWithSize(1)
+	v, err := vector.NewConstFixed(types.T_int64.ToType(), int64(43), 1, s.mp)
+	if err != nil {
+		return executor.Result{}, err
+	}
+	b.Vecs[0] = v
+	b.SetRowCount(1)
+	return executor.Result{Mp: s.mp, Batches: []*batch.Batch{b}}, nil
 }
 func (s *stubCtx) RegisterIdxcronUpdate(_ uint64, _, _, _, _ string, _ []byte) error {
 	s.registered++
@@ -136,7 +159,7 @@ func indexDefs(algoParams string) map[string]*plan.IndexDef {
 // replacement index has no base and MATCH returns empty (#28837). It differs from RestoreInitSQL,
 // whose "SELECT 1" is valid only because Restore's block clone copies the base.
 func TestAlterCopyInitSQL(t *testing.T) {
-	ctx := newStubCtx()
+	ctx := newStubCtx(t)
 
 	startFromNow, initSQL, err := (Hooks{}).AlterCopyInitSQL(ctx, indexDefs(""))
 	require.NoError(t, err)
@@ -156,7 +179,7 @@ func TestAlterCopyInitSQL(t *testing.T) {
 
 	// Embedded backticks in db/table/index names are escaped (doubled) via the shared
 	// identifier helper, so the post-commit REINDEX is valid SQL rather than malformed (P2).
-	btctx := newStubCtx()
+	btctx := newStubCtx(t)
 	btctx.qryDatabase = "d`b"
 	btctx.origTable = &plan.TableDef{Name: "s`rc", Pkey: &plan.PrimaryKeyDef{PkeyColName: "id"}}
 	btdefs := map[string]*plan.IndexDef{
@@ -327,7 +350,7 @@ func TestGenFulltext2BuildFromSourceSQL_IncludeNotOnSource(t *testing.T) {
 func TestBuildFromSource_NoIndexedColumn(t *testing.T) {
 	defs := indexDefs("")
 	defs[catalog.FullText2Index_TblType_Storage].Parts = nil
-	err := buildFromSource(newStubCtx(), defs[catalog.FullText2Index_TblType_Storage],
+	err := buildFromSource(newStubCtx(t), defs[catalog.FullText2Index_TblType_Storage],
 		defs[catalog.FullText2Index_TblType_Metadata], srcTableDef(), "db", nil)
 	require.Error(t, err)
 }
@@ -335,7 +358,7 @@ func TestBuildFromSource_NoIndexedColumn(t *testing.T) {
 // A malformed capacity errors out of buildFromSource.
 func TestBuildFromSource_BadCapacity(t *testing.T) {
 	defs := indexDefs(`{"` + catalog.IndexAlgoParamMaxIndexCapacity + `":"abc"}`)
-	err := buildFromSource(newStubCtx(), defs[catalog.FullText2Index_TblType_Storage],
+	err := buildFromSource(newStubCtx(t), defs[catalog.FullText2Index_TblType_Storage],
 		defs[catalog.FullText2Index_TblType_Metadata], srcTableDef(), "db", nil)
 	require.Error(t, err)
 }
@@ -345,7 +368,7 @@ func TestBuildFromSource_BadCapacity(t *testing.T) {
 // A frontend CREATE builds the base, re-registers the CDC task and registers the
 // scheduled compaction.
 func TestHandleCreateIndex_OK(t *testing.T) {
-	ctx := newStubCtx()
+	ctx := newStubCtx(t)
 	ctx.isFrontend = true
 	require.NoError(t, Hooks{}.HandleCreateIndex(ctx, indexDefs("")))
 	require.Len(t, ctx.sqls, 1, "one build statement")
@@ -357,12 +380,12 @@ func TestHandleCreateIndex_OK(t *testing.T) {
 
 // The experimental gate is frontend-only; a background re-entry skips it.
 func TestHandleCreateIndex_ExperimentalGate(t *testing.T) {
-	off := newStubCtx()
+	off := newStubCtx(t)
 	off.isFrontend = true
 	off.experimental = false
 	require.Error(t, Hooks{}.HandleCreateIndex(off, indexDefs("")))
 
-	bg := newStubCtx()
+	bg := newStubCtx(t)
 	bg.isFrontend = false
 	bg.experimental = false
 	require.NoError(t, Hooks{}.HandleCreateIndex(bg, indexDefs("")))
@@ -375,7 +398,7 @@ func TestHandleCreateIndex_MissingDefs(t *testing.T) {
 	} {
 		defs := indexDefs("")
 		delete(defs, missing)
-		require.Error(t, Hooks{}.HandleCreateIndex(newStubCtx(), defs))
+		require.Error(t, Hooks{}.HandleCreateIndex(newStubCtx(t), defs))
 	}
 }
 
@@ -383,16 +406,30 @@ func TestHandleCreateIndex_MissingDefs(t *testing.T) {
 
 // REBUILD (merge=false) clears the tail and the prior bases, then rebuilds.
 func TestHandleReindex_Rebuild(t *testing.T) {
-	ctx := newStubCtx()
-	require.NoError(t, Hooks{}.HandleReindex(ctx, indexDefs(""), false, false))
-	require.Greater(t, len(ctx.sqls), 1, "clear statements precede the build")
-	require.Contains(t, ctx.sqls[len(ctx.sqls)-1], "fulltext2_create(")
-	require.Equal(t, 1, ctx.created)
+	for _, hasBase := range []bool{false, true} {
+		ctx := newStubCtx(t)
+		ctx.hasBase = hasBase
+		require.NoError(t, Hooks{}.HandleReindex(ctx, indexDefs(""), false, false))
+		require.GreaterOrEqual(t, len(ctx.sqls), 8)
+		require.Contains(t, ctx.sqls[0], "GREATEST")
+		require.Contains(t, ctx.sqls[1], "DELETE FROM")
+		require.Contains(t, ctx.sqls[5], "fulltext2_create(")
+		require.Contains(t, ctx.sqls[6], "SELECT 1 FROM `db`.`__mo_meta`")
+		if !hasBase {
+			require.Len(t, ctx.sqls, 9)
+			require.Contains(t, ctx.sqls[7], "'cdc_tail', 43")
+			require.Contains(t, ctx.sqls[8], "'cdc_tail:43'")
+		} else {
+			require.Len(t, ctx.sqls, 8, "the new bases carry recency without a tail")
+			require.Contains(t, ctx.sqls[7], "UPDATE `db`.`__mo_meta` SET recency = 43")
+		}
+		require.Equal(t, 1, ctx.created)
+	}
 }
 
 // MERGE folds the tail into the base via fulltext2_compact and leaves the CDC task.
 func TestHandleReindex_Merge(t *testing.T) {
-	ctx := newStubCtx()
+	ctx := newStubCtx(t)
 	require.NoError(t, Hooks{}.HandleReindex(ctx, indexDefs(""), false, true))
 	require.Len(t, ctx.sqls, 1)
 	require.Contains(t, ctx.sqls[0], "fulltext2_compact(")
@@ -402,7 +439,7 @@ func TestHandleReindex_Merge(t *testing.T) {
 // A merge over an index whose persisted capacity is unreadable errors.
 func TestHandleReindex_MergeBadCapacity(t *testing.T) {
 	defs := indexDefs(`{"` + catalog.IndexAlgoParamMaxIndexCapacity + `":"abc"}`)
-	require.Error(t, Hooks{}.HandleReindex(newStubCtx(), defs, false, true))
+	require.Error(t, Hooks{}.HandleReindex(newStubCtx(t), defs, false, true))
 }
 
 func TestHandleReindex_MissingDefs(t *testing.T) {
@@ -412,21 +449,21 @@ func TestHandleReindex_MissingDefs(t *testing.T) {
 	} {
 		defs := indexDefs("")
 		delete(defs, missing)
-		require.Error(t, Hooks{}.HandleReindex(newStubCtx(), defs, false, true))
+		require.Error(t, Hooks{}.HandleReindex(newStubCtx(t), defs, false, true))
 	}
 }
 
 // --- the small hooks -------------------------------------------------------
 
 func TestRestoreInitSQL(t *testing.T) {
-	ok, sql, err := Hooks{}.RestoreInitSQL(newStubCtx(), nil)
+	ok, sql, err := Hooks{}.RestoreInitSQL(newStubCtx(t), nil)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, "SELECT 1", sql)
 }
 
 func TestHandleDropIndex(t *testing.T) {
-	require.NoError(t, Hooks{}.HandleDropIndex(newStubCtx(), nil))
+	require.NoError(t, Hooks{}.HandleDropIndex(newStubCtx(t), nil))
 }
 
 // Every hidden-table type drops at priority 0.
@@ -437,13 +474,13 @@ func TestHiddenTableDropPriority(t *testing.T) {
 
 // A background re-entry returns a nil blob; a frontend capture returns a non-nil one.
 func TestIdxcronMetadata(t *testing.T) {
-	bg := newStubCtx()
+	bg := newStubCtx(t)
 	bg.isFrontend = false
 	blob, err := Hooks{}.IdxcronMetadata(bg)
 	require.NoError(t, err)
 	require.Nil(t, blob)
 
-	fe := newStubCtx()
+	fe := newStubCtx(t)
 	fe.isFrontend = true
 	blob, err = Hooks{}.IdxcronMetadata(fe)
 	require.NoError(t, err)
@@ -464,7 +501,7 @@ func TestResolveFulltext2ThreadsBuild(t *testing.T) {
 		{name: "unresolvable", err: errors.New("no session"), want: 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			ctx := newStubCtx()
+			ctx := newStubCtx(t)
 			ctx.vars = map[string]any{"fulltext2_threads_build": c.val}
 			ctx.varErr = c.err
 			require.Equal(t, c.want, resolveFulltext2ThreadsBuild(ctx))
@@ -474,7 +511,7 @@ func TestResolveFulltext2ThreadsBuild(t *testing.T) {
 
 func TestBuildFromSourceCarriesThreadsBuild(t *testing.T) {
 	defs := indexDefs("")
-	ctx := newStubCtx()
+	ctx := newStubCtx(t)
 	ctx.vars = map[string]any{"fulltext2_threads_build": int64(6)}
 	require.NoError(t, buildFromSource(ctx, defs[catalog.FullText2Index_TblType_Storage],
 		defs[catalog.FullText2Index_TblType_Metadata], srcTableDef(), "db", nil))

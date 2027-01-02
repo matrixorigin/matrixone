@@ -20,10 +20,10 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -40,7 +40,7 @@ func ignoredDef(maxBadRecords string) *plan.IndexDef {
 func TestFulltext2BuildRecordsIgnoredRows(t *testing.T) {
 	defs := indexDefs(`{"parser":"json"}`)
 	defs[catalog.IndexIgnored_TblType] = ignoredDef("4")
-	ctx := newStubCtx()
+	ctx := newStubCtx(t)
 	require.NoError(t, Hooks{}.HandleReindex(ctx, defs, false, false))
 	joined := strings.Join(ctx.sqls, ";")
 	require.Contains(t, joined, "DELETE FROM `db`.`__mo_ign` WHERE TRUE")
@@ -63,8 +63,10 @@ type noRescanCtx struct {
 }
 
 func (ctx *noRescanCtx) RunSqlWithResult(sql string) (executor.Result, error) {
-	ctx.t.Fatalf("unexpected RunSqlWithResult during fulltext2 build: %s", sql)
-	return executor.Result{}, nil
+	cfg := fulltext2.TableConfig{DbName: "db", IndexTable: "__mo_store", MetadataTable: "__mo_meta"}
+	probe, _ := fulltext2.RebuildRecencySqls(cfg, 43)
+	require.Contains(ctx.t, []string{fulltext2.NextTailChunkIdSql(cfg), probe}, sql)
+	return ctx.stubCtx.RunSqlWithResult(sql)
 }
 
 // CREATE and REBUILD validate ignored-row bounds inside the single-instance fulltext2_create
@@ -81,7 +83,7 @@ func TestFulltext2CreateAndRebuildDoNotRescanSource(t *testing.T) {
 		{"rebuild positive limit", "5", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := &noRescanCtx{stubCtx: newStubCtx(), t: t}
+			ctx := &noRescanCtx{stubCtx: newStubCtx(t), t: t}
 			defs := indexDefs(`{"parser":"ngram"}`)
 			defs[catalog.IndexIgnored_TblType] = ignoredDef(tc.limit)
 			var err error
@@ -111,7 +113,7 @@ type mergeIgnoredCtx struct {
 
 func (ctx *mergeIgnoredCtx) RunSqlWithResult(sql string) (executor.Result, error) {
 	ctx.sqls = append(ctx.sqls, sql)
-	mp := mpool.MustNewZero()
+	mp := ctx.mp
 	var bat *batch.Batch
 	if sql == countIgnoredSQL {
 		bat = batch.NewWithSize(1)
@@ -150,7 +152,7 @@ func TestFulltext2MergeChecksIgnoredRowLimit(t *testing.T) {
 		{"legacy index without ignored table", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := &mergeIgnoredCtx{stubCtx: newStubCtx(), t: t}
+			ctx := &mergeIgnoredCtx{stubCtx: newStubCtx(t), t: t}
 			defs := indexDefs(`{"parser":"json_value"}`)
 			if tc.limit != "" {
 				defs[catalog.IndexIgnored_TblType] = ignoredDef(tc.limit)
@@ -173,7 +175,7 @@ func TestFulltext2MergeChecksIgnoredRowLimit(t *testing.T) {
 	}
 
 	t.Run("over the limit with composite primary key", func(t *testing.T) {
-		stub := newStubCtx()
+		stub := newStubCtx(t)
 		stub.origTable = &plan.TableDef{
 			Name: "tc",
 			Pkey: &plan.PrimaryKeyDef{

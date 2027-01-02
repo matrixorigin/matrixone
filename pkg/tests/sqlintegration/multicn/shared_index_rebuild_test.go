@@ -322,7 +322,14 @@ func testIssue29566IndexRebuildCoordinator(t *testing.T, cluster embed.Cluster) 
 					exec(t, "delete from "+tc.table+" where id>=0")
 					rebuild()
 					require.Empty(t, query(t, tc.match))
-					require.Equal(t, []string{"NULL"}, query(t, "select max(build_ts) from "+meta))
+					if tc.name == "fulltext2" {
+						// An empty rebuild keeps only the CDC generation marker.
+						rows := query(t, "select index_id, nrow, build_ts from "+meta)
+						require.Len(t, rows, 1)
+						require.Regexp(t, `^cdc_tail:[1-9][0-9]*\t0\t0$`, rows[0])
+					} else {
+						require.Equal(t, []string{"NULL"}, query(t, "select max(build_ts) from "+meta))
+					}
 					exec(t, "rollback")
 					require.Equal(t, want, strings.Join(query(t, tc.match), "\n"))
 					require.Equal(t, after, query(t, "select max(build_ts) from "+meta), "rollback must preserve the prior committed generation")

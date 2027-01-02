@@ -137,8 +137,14 @@ func (Hooks) HandleCreateIndex(ctx compileplugin.CompileContext, indexDefs map[s
 // not replay history over the fresh base. On REBUILD (clearTail) the prior tag=1
 // tail is discarded first — the fresh base already reflects every committed row.
 func buildAndRegisterCDC(ctx compileplugin.CompileContext, storeDef, metaDef, ignoredDef *plan.IndexDef, origTable *plan.TableDef, db string, clearTail bool) error {
+	cfg := fulltext2.TableConfig{DbName: db, IndexTable: storeDef.IndexTableName, MetadataTable: metaDef.IndexTableName}
+	var recency int64
 	if clearTail {
-		cfg := fulltext2.TableConfig{DbName: db, IndexTable: storeDef.IndexTableName, MetadataTable: metaDef.IndexTableName}
+		var err error
+		recency, err = fulltext2.ReadNextTailChunkId(cfg, ctx.RunSqlWithResult)
+		if err != nil {
+			return err
+		}
 		// REBUILD: clear the tail AND the prior tag=0 base(s) here. The create TVF also
 		// clears the bases, but it SKIPS that when the rebuild sees zero source rows
 		// (empty/all-deleted table) — so without this a REBUILD over an emptied table
@@ -163,6 +169,32 @@ func buildAndRegisterCDC(ctx compileplugin.CompileContext, storeDef, metaDef, ig
 	// fulltext2_create TVF without rescanning the source table.
 	if err := buildFromSource(ctx, storeDef, metaDef, origTable, db, ignoredDef); err != nil {
 		return err
+	}
+	if clearTail {
+		// Carry the old high watermark through nonempty rebuilds too. Otherwise
+		// a later empty MERGE could reuse a remote CN's pre-rebuild generation.
+		probe, update := fulltext2.RebuildRecencySqls(cfg, recency)
+		res, err := ctx.RunSqlWithResult(probe)
+		if err != nil {
+			return err
+		}
+		hasBase := false
+		for _, bat := range res.Batches {
+			if bat != nil && bat.RowCount() > 0 {
+				hasBase = true
+				break
+			}
+		}
+		res.Close()
+		sqls := []string{update}
+		if !hasBase {
+			sqls = fulltext2.EmptyTailSqls(nil, cfg, recency, 0)
+		}
+		for _, sql := range sqls {
+			if err := ctx.RunSql(sql); err != nil {
+				return err
+			}
+		}
 	}
 	sinkerType := ctx.SinkerTypeFromAlgo(catalog.MoIndexFullText2Algo.ToString())
 	if err := ctx.DropIndexCdcTask(origTable, db, origTable.Name, storeDef.IndexName); err != nil {

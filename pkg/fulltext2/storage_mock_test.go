@@ -619,6 +619,50 @@ func TestLoadAllBasesFreesOnPartialFailure(t *testing.T) {
 
 // TestCompactSegmentsNoDelta covers the early-out: empty bases + empty tail ⇒ nothing to
 // compact.
+func TestCompactSegmentsEmptyGeneration(t *testing.T) {
+	sp, mp := mockSqlProc(t)
+	cfg := testStorageCfg()
+	frame, err := FrameDeletes(int32(types.T_int64), []DeleteRecord{{Pk: int64(101)}})
+	require.NoError(t, err)
+	var writes []string
+	var failMeta bool
+	swapRunSql(t, func(_ *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+		var b *batch.Batch
+		switch {
+		case strings.Contains(sql, "GREATEST"):
+			b = docsAndBytesBatch(mp, 43, 0)
+		case strings.Contains(sql, "SUM("):
+			b = docsAndBytesBatch(mp, int64(len(frame)), 1)
+		case strings.Contains(sql, "COUNT("):
+			b = docsAndBytesBatch(mp, 1, 0)
+		case strings.Contains(sql, "ORDER BY"):
+			b = frameRowsBatch(t, mp, []frameRow{{start: 42, frame: frame}})
+		case strings.Contains(sql, " IN ("):
+			b = tailChunkBatch(mp, []TailChunk{{ChunkId: 42, Data: frame}})
+		case strings.HasPrefix(sql, "SELECT"):
+			return executor.Result{}, nil
+		default:
+			writes = append(writes, sql)
+			if failMeta && strings.HasPrefix(sql, "INSERT INTO `db`.`__meta`") {
+				return executor.Result{}, moerr.NewInternalErrorNoCtx("marker metadata failed")
+			}
+			return executor.Result{}, nil
+		}
+		return executor.Result{Mp: mp, Batches: []*batch.Batch{b}}, nil
+	})
+
+	n, err := CompactSegments(sp, cfg, 0, 0)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.Len(t, writes, 6)
+	require.Contains(t, writes[4], "'cdc_tail', 43")
+	require.Contains(t, writes[5], "'cdc_tail:43'")
+
+	failMeta = true
+	_, err = CompactSegments(sp, cfg, 0, 0)
+	require.ErrorContains(t, err, "marker metadata failed")
+}
+
 func TestCompactSegmentsNoDelta(t *testing.T) {
 	sp, mp := mockSqlProc(t)
 	cfg := testStorageCfg()
