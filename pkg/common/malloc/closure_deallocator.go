@@ -23,7 +23,7 @@ type ClosureDeallocator[T any, P interface {
 	TraitHolder
 }] struct {
 	argument T
-	fn       func(Hints, *T)
+	owner    *ClosureDeallocatorPool[T, P]
 }
 
 func (a *ClosureDeallocator[T, P]) SetArgument(arg T) {
@@ -31,7 +31,8 @@ func (a *ClosureDeallocator[T, P]) SetArgument(arg T) {
 }
 
 func (a *ClosureDeallocator[T, P]) Deallocate() {
-	a.fn(NoHints, &a.argument)
+	a.owner.deallocate(NoHints, &a.argument)
+	a.owner.pool.Put(a)
 }
 
 func (a *ClosureDeallocator[T, P]) As(target Trait) bool {
@@ -42,7 +43,8 @@ type ClosureDeallocatorPool[T any, P interface {
 	*T
 	TraitHolder
 }] struct {
-	pool sync.Pool
+	pool       sync.Pool
+	deallocate func(Hints, *T)
 }
 
 func NewClosureDeallocatorPool[T any, P interface {
@@ -51,17 +53,10 @@ func NewClosureDeallocatorPool[T any, P interface {
 }](
 	deallocateFunc func(Hints, *T),
 ) *ClosureDeallocatorPool[T, P] {
-	ret := new(ClosureDeallocatorPool[T, P])
-
+	ret := &ClosureDeallocatorPool[T, P]{deallocate: deallocateFunc}
 	ret.pool.New = func() any {
-		closure := new(ClosureDeallocator[T, P])
-		closure.fn = func(hints Hints, args *T) {
-			deallocateFunc(hints, args)
-			ret.pool.Put(closure)
-		}
-		return closure
+		return &ClosureDeallocator[T, P]{owner: ret}
 	}
-
 	return ret
 }
 
