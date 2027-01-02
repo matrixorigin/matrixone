@@ -1860,6 +1860,105 @@ func splitProtocolPackets(t *testing.T, data []byte) [][]byte {
 	return packets
 }
 
+func TestBitResultRowEncoding(t *testing.T) {
+	conn := &prepareResponseCaptureConn{}
+	proto := newProtocolWithSessionForTest(t, conn)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	rs := &MysqlResultSet{}
+	fields := []struct {
+		width uint32
+		value uint64
+		bytes []byte
+	}{
+		{1, 1, []byte{1}},
+		{7, 0x35, []byte{0x35}},
+		{8, 0xff, []byte{0xff}},
+		{9, 1, []byte{0, 1}},
+		{31, 0x12345678, []byte{0x12, 0x34, 0x56, 0x78}},
+		{32, 0x1234, []byte{0, 0, 0x12, 0x34}},
+		{63, 0x123456789abcdef, []byte{1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}},
+		{64, 0xfedcba9876543210, []byte{0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10}},
+	}
+	bat := batch.NewWithSize(len(fields))
+	defer bat.Clean(mp)
+	rows := [][]any{make([]any, len(fields)), make([]any, len(fields))}
+	for i, f := range fields {
+		col := protocolColumn("bit", defines.MYSQL_TYPE_BIT)
+		col.SetLength(f.width)
+		rs.AddColumn(col)
+		// NULL fields at indices 5 and 6 straddle a bitmap byte boundary.
+		null := i == 5 || i == 6
+		if !null {
+			rows[0][i] = f.value
+		}
+		rows[1][i] = f.value
+		v := vector.NewVec(types.New(types.T_bit, int32(f.width), 0))
+		bat.Vecs[i] = v
+		require.NoError(t, vector.AppendFixedList(v, []uint64{f.value, f.value}, []bool{null, false}, mp))
+	}
+	bat.SetRowCount(len(rows))
+	cols := &ColumnSlices{ctx: t.Context(), colIdx2SliceIdx: make([]int, len(fields)), dataSet: bat}
+	defer cols.Close()
+	require.NoError(t, convertBatchToSlices(t.Context(), proto.ses, bat, cols))
+	for r, row := range rows {
+		rs.AddRow(row)
+		wantBinary := []byte{0, 0, 0}
+		if r == 0 {
+			wantBinary[1], wantBinary[2] = 0x80, 1
+		}
+		var wantText []byte
+		for i, f := range fields {
+			if row[i] == nil {
+				wantText = append(wantText, 0xfb)
+				continue
+			}
+			encoded := append([]byte{byte(len(f.bytes))}, f.bytes...)
+			wantBinary = append(wantBinary, encoded...)
+			wantText = append(wantText, encoded...)
+		}
+		check := func(err error, want []byte) {
+			t.Helper()
+			require.NoError(t, err)
+			require.NoError(t, proto.flush())
+			require.Equal(t, [][]byte{want}, splitProtocolPackets(t, conn.writes))
+			conn.writes = conn.writes[:0]
+		}
+		check(proto.appendResultSetTextRow(rs, uint64(r)), wantText)
+		check(proto.appendResultSetTextRow2(rs, cols, uint64(r)), wantText)
+		check(proto.appendResultSetBinaryRow2(rs, cols, uint64(r)), wantBinary)
+		check(proto.appendResultSetBinaryRow(rs, uint64(r)), wantBinary)
+	}
+}
+
+func TestResultRowRejectsInvalidFields(t *testing.T) {
+	bit := protocolColumn("b", defines.MYSQL_TYPE_BIT)
+	bit.SetLength(65)
+	for _, tc := range []struct {
+		name    string
+		col     *MysqlColumn
+		row     []any
+		message string
+	}{
+		{"width", bit, []any{uint64(1)}, "invalid BIT width"},
+		{"float", protocolColumn("f", defines.MYSQL_TYPE_FLOAT), []any{"invalid"}, "unsupported type"},
+		{"date", protocolColumn("d", defines.MYSQL_TYPE_DATE), []any{int64(1)}, "unsupported type"},
+		{"short row", bit, []any{}, "fewer values"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rs := testResultSet(nil, tc.col)
+			rs.AddRow(tc.row)
+			for _, write := range []func(*MysqlProtocolImpl, *MysqlResultSet, uint64) error{
+				(*MysqlProtocolImpl).appendResultSetTextRow,
+				(*MysqlProtocolImpl).appendResultSetBinaryRow,
+			} {
+				proto := newProtocolWithSessionForTest(t, &testConn{})
+				require.ErrorContains(t, write(proto, rs, 0), tc.message)
+			}
+		})
+	}
+}
+
 func TestStatementClosePreservesExecutionWarnings(t *testing.T) {
 	ses := &Session{errInfo: &errInfo{total: 1}}
 	ses.SetCmd(COM_STMT_CLOSE)
