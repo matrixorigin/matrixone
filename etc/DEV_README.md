@@ -117,6 +117,22 @@ make build
 mysql -h 127.0.0.1 -P 6001 -u root -p111
 ```
 
+#### With Mutual TLS Between the Nodes
+
+`etc/launch-tls` is the same setup, but the log service, TN and CN only accept RPC
+connections with a certificate. The script creates a CA and the certificates in
+`etc/launch-tls/certs/`, which git ignores. Run it before each start: it does nothing
+while the files are good.
+
+```bash
+./etc/launch-tls/gen-certs.sh
+./mo-service -launch ./etc/launch-tls/launch.toml
+```
+
+These files are for local tests only. For a real cluster, see
+[How to get a certificate](../docs/design/tn_connection_security.md#how-to-get-a-certificate).
+MySQL connections have their own TLS settings and do not change.
+
 #### With Grafana Monitoring
 
 ```bash
