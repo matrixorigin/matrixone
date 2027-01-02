@@ -43,6 +43,7 @@ package cache
 // The just-loaded entry is never the one evicted: its caller is about to search it.
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -191,6 +192,11 @@ func (e sizingErrs) of(a arena) error {
 // The two still need each other, and only in two places: the governor reads the cache's map to
 // see what is resident, and calls back into it to evict. Everything else here is its own.
 type VectorIndexGovernor struct {
+	// Set only by tests, before the first load: retiringWait replaces the constant, and
+	// onRetiringWait runs after a load found that it has to wait.
+	retiringWait   time.Duration
+	onRetiringWait func()
+
 	// cache is the residency this governor bounds. Set by VectorIndexCache.gov().
 	cache *VectorIndexCache
 
@@ -466,10 +472,7 @@ func (g *VectorIndexGovernor) admit(
 
 // retiringWait limits how long a load waits for the last searches on evicted entries. It
 // must end: such a search can belong to the same query as the load and wait for it.
-var retiringWait = 5 * time.Second
-
-// onRetiringWait runs, when set, after a load found that it has to wait. Nil in production.
-var onRetiringWait func()
+const retiringWait = 5 * time.Second
 
 // awaitRetiring waits until over reports that the arrival fits, counting the evicted entries
 // that searches still use. No new search starts on such an entry, so its memory comes back
@@ -482,14 +485,14 @@ func (g *VectorIndexGovernor) awaitRetiring(
 	if err == nil {
 		return nil
 	}
-	if onRetiringWait != nil {
-		onRetiringWait()
+	if g.onRetiringWait != nil {
+		g.onRetiringWait()
 	}
 	var ctxDone <-chan struct{}
 	if ctx != nil {
 		ctxDone = ctx.Done()
 	}
-	timeout := time.NewTimer(retiringWait)
+	timeout := time.NewTimer(cmp.Or(g.retiringWait, retiringWait))
 	defer timeout.Stop()
 	poll := time.NewTicker(time.Millisecond)
 	defer poll.Stop()

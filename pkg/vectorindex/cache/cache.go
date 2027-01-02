@@ -2222,8 +2222,10 @@ func (c *VectorIndexCache) loadBeside(
 	fresh := newVectorIndexSearch(newalgo)
 	fresh.commitFloor = old.commitFloor
 	fresh.setLoaderSnapshot(sqlproc)
-	published := false
+	published, release := false, func() {}
 	defer func() {
+		// The reservation counts the memory of fresh until it is resident or destroyed.
+		defer release()
 		if !published {
 			fresh.Destroy()
 		}
@@ -2231,11 +2233,11 @@ func (c *VectorIndexCache) loadBeside(
 	if err := fresh.preload(sqlproc, done); err != nil {
 		return nil, err
 	}
-	release, err := c.gov().makeRoomBeside(sqlproc, key, old, fresh)
+	reserved, err := c.gov().makeRoomBeside(sqlproc, key, old, fresh)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	release = reserved
 	var empty bool
 	if err := fresh.load(sqlproc, done, &empty); err != nil {
 		return nil, err

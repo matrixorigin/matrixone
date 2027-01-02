@@ -43,6 +43,8 @@ type appendStore struct {
 	size int64
 	// onLoad runs in each load, and its error is the result of the load.
 	onLoad func() error
+	// onDestroy runs before a loaded generation is destroyed.
+	onDestroy func(got int64)
 }
 
 type appendSearch struct {
@@ -86,6 +88,9 @@ func (s *appendSearch) SearchInto(_ *sqlexec.SqlProcess, _ any, _ vectorindex.Ru
 func (s *appendSearch) Destroy() {
 	s.store.destroys.Add(1)
 	if s.live {
+		if s.store.onDestroy != nil {
+			s.store.onDestroy(s.got)
+		}
 		s.live = false
 		s.store.live.Add(-1)
 	}
@@ -460,11 +465,11 @@ func TestAppendRefreshMeasuresTheNewGeneration(t *testing.T) {
 
 // The old generation serves until the new one is loaded, and stays if the load fails.
 func TestOldGenerationServesDuringTheRefresh(t *testing.T) {
-	setup := func(t *testing.T) (f *appendFixture, loading chan struct{}, result chan error) {
+	setup := func(t *testing.T) (f *appendFixture, finish func() int64, loading chan struct{}, result chan error) {
 		f = newAppendFixture(t)
 		f.store.commits.Store(1)
 		require.EqualValues(t, 1, f.search(1))
-		f.startHeld(1) // the cleanup ends it
+		finish = f.startHeld(1)
 		require.False(t, f.commit(2))
 		f.served()
 		loading, result = make(chan struct{}), make(chan error)
@@ -479,7 +484,7 @@ func TestOldGenerationServesDuringTheRefresh(t *testing.T) {
 				return ctx.Err()
 			}
 		}
-		return f, loading, result
+		return f, finish, loading, result
 	}
 	refresh := func(f *appendFixture) chan int64 {
 		got := make(chan int64, 1)
@@ -499,7 +504,7 @@ func TestOldGenerationServesDuringTheRefresh(t *testing.T) {
 		within(t, func() (struct{}, error) { return <-loading, nil })
 	}
 	t.Run("success", func(t *testing.T) {
-		f, loading, result := setup(t)
+		f, _, loading, result := setup(t)
 		got := refresh(f)
 		wait(t, loading)
 		require.EqualValues(t, 1, f.search(2), "another search does not wait for the load")
@@ -509,7 +514,7 @@ func TestOldGenerationServesDuringTheRefresh(t *testing.T) {
 		require.EqualValues(t, 2, f.store.loads.Load())
 	})
 	t.Run("load error", func(t *testing.T) {
-		f, loading, result := setup(t)
+		f, _, loading, result := setup(t)
 		got := refresh(f)
 		wait(t, loading)
 		result <- errors.New("load failed")
@@ -521,17 +526,34 @@ func TestOldGenerationServesDuringTheRefresh(t *testing.T) {
 		require.EqualValues(t, 2, f.search(2))
 	})
 	t.Run("evicted meanwhile", func(t *testing.T) {
-		f, loading, result := setup(t)
+		f, finish, loading, result := setup(t)
+		f.store.size = 60
+		var reserved atomic.Int64
+		f.store.onDestroy = func(got int64) {
+			if got == 2 {
+				reserved.Store(int64(f.reservations()))
+			}
+		}
 		got := refresh(f)
 		wait(t, loading)
 		old := entryOf(t, f.c, appendKey)
-		go f.c.evictEntry(appendKey, old, "ddl")
+		evicted := make(chan struct{})
+		go func() {
+			defer close(evicted)
+			f.c.evictEntry(appendKey, old, "ddl")
+		}()
+		t.Cleanup(func() {
+			finish()
+			within(t, func() (struct{}, error) { return <-evicted, nil })
+		})
 		within(t, func() (struct{}, error) { return <-old.evictingCh, nil })
 		f.store.onLoad = nil
 		result <- nil
 		require.EqualValues(t, 2, receive(t, got), "the search loads the index again")
 		require.EqualValues(t, 3, f.store.loads.Load())
 		require.EqualValues(t, 2, f.store.live.Load(), "the one in use and the newest")
+		require.EqualValues(t, 1, reserved.Load(), "the unused generation counts until it is destroyed")
+		require.Zero(t, f.reservations())
 	})
 }
 
@@ -576,15 +598,20 @@ func TestLoadWaitsForTheMemoryOfAnEvictedEntry(t *testing.T) {
 	}
 	// load returns after the load found that it has to wait.
 	load := func(t *testing.T, f *appendFixture, ctx context.Context) chan error {
+		ctx, cancel := context.WithCancel(ctx)
 		waiting := make(chan struct{}, 1)
-		onRetiringWait = func() { waiting <- struct{}{} }
-		done := make(chan error, 1)
+		f.c.gov().onRetiringWait = func() { waiting <- struct{}{} }
+		done, ended := make(chan error, 1), make(chan struct{})
+		t.Cleanup(func() {
+			cancel()
+			within(t, func() (struct{}, error) { return <-ended, nil })
+		})
 		go func() {
+			defer close(ended)
 			_, err := f.trySearch(ctx, 2)
 			done <- err
 		}()
 		within(t, func() (struct{}, error) { return <-waiting, nil })
-		onRetiringWait = nil
 		return done
 	}
 	t.Run("waits", func(t *testing.T) {
@@ -609,10 +636,8 @@ func TestLoadWaitsForTheMemoryOfAnEvictedEntry(t *testing.T) {
 		require.EqualValues(t, 1, f.store.loads.Load())
 	})
 	t.Run("timeout", func(t *testing.T) {
-		wait := retiringWait
-		retiringWait = 20 * time.Millisecond
-		t.Cleanup(func() { retiringWait = wait })
 		f, _ := setup(t, 100)
+		f.c.gov().retiringWait = 20 * time.Millisecond
 		done := load(t, f, t.Context())
 		err := within(t, func() (error, error) { return <-done, nil })
 		require.ErrorContains(t, err, "index cache is full")
