@@ -200,6 +200,7 @@ func submitObjectsAsInsert(ctx context.Context, taskID string, txn client.TxnOpe
 			true, // isCNCreated = true
 			dataStats...,
 		); err != nil {
+			bat.Clean(mp)
 			return moerr.NewInternalErrorf(ctx, "failed to expand object stats to batch: %v", err)
 		}
 

@@ -60,6 +60,32 @@ func TestSubmitObjectsAsInsert_NilEngine_Data(t *testing.T) {
 	assert.Contains(t, err.Error(), "engine is nil")
 }
 
+func TestSubmitObjectsAsInsert_CleansBatchWhenExpansionFails(t *testing.T) {
+	const limit = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), limit, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+
+	ctrl := gomock.NewController(t)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	rel.EXPECT().GetTableDef(gomock.Any()).Return(nil)
+	db := mock_frontend.NewMockDatabase(ctrl)
+	db.EXPECT().Relation(gomock.Any(), "t1", nil).Return(rel, nil)
+	cnEngine := mock_frontend.NewMockEngine(ctrl)
+	cnEngine.EXPECT().Database(gomock.Any(), "db1", nil).Return(db, nil)
+
+	oid := objectio.NewObjectid()
+	obj := objectio.NewObjectStatsWithObjectID(&oid, false, false, false)
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(obj, 10_000))
+	require.NoError(t, objectio.SetObjectStatsRowCnt(obj, 1))
+	stats := []*ObjectWithTableInfo{{DBName: "db1", TableName: "t1", Stats: *obj}}
+
+	err = submitObjectsAsInsert(context.Background(), "task-1", nil, cnEngine, nil, stats, mp)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "failed to expand object stats")
+}
+
 // ---- submitObjectsAsDelete tests ----
 
 func TestSubmitObjectsAsDelete_EmptyInput(t *testing.T) {

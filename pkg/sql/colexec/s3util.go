@@ -557,49 +557,53 @@ func (w *CNS3Writer) Reset() {
 func ExpandObjectStatsToBatch(
 	mp *mpool.MPool,
 	isTombstone bool,
-	outBath *batch.Batch,
+	out *batch.Batch,
 	isCNCreated bool,
 	statsList ...objectio.ObjectStats,
 ) (err error) {
-
+	// Block and object columns have independent cardinalities. Publish the
+	// new row count only after both have succeeded.
+	stats := out.Vecs[0]
+	var blocks *vector.Vector
+	var start vector.AppendCheckpoint
 	if !isTombstone {
-		objectio.ForeachBlkInObjStatsList(
-			true, nil,
-			func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
-				if err = vector.AppendBytes(
-					outBath.Vecs[0],
-					objectio.EncodeBlockInfo(&blk), false, mp); err != nil {
-					return false
-				}
-
-				return true
-
-			}, statsList...)
-
-		for i := range statsList {
-			if isCNCreated {
-				objectio.WithCNCreated()(&statsList[i])
-			}
-
-			if err = vector.AppendBytes(outBath.Vecs[1],
-				statsList[i].Marshal(), false, mp); err != nil {
-				return err
-			}
+		blocks, stats = out.Vecs[0], out.Vecs[1]
+		start = blocks.MakeAppendCheckpoint()
+		objectio.ForeachBlkInObjStatsList(false, nil, func(blk objectio.BlockInfo, _ objectio.BlockObject) bool {
+			err = vector.AppendBytes(blocks, objectio.EncodeBlockInfo(&blk), false, mp)
+			return err == nil
+		}, statsList...)
+	}
+	if err == nil {
+		err = appendObjectStats(mp, stats, isCNCreated, statsList)
+	}
+	if err != nil {
+		if blocks != nil {
+			return vector.JoinAppendRollbackError(err, blocks.RollbackAppend(start, 0))
 		}
-	} else {
-		for i := range statsList {
-			if isCNCreated {
-				objectio.WithCNCreated()(&statsList[i])
-			}
+		return err
+	}
+	out.SetRowCount(out.Vecs[0].Length())
+	return nil
+}
 
-			if err = vector.AppendBytes(outBath.Vecs[0],
-				statsList[i].Marshal(), false, mp); err != nil {
-				return err
-			}
+func appendObjectStats(mp *mpool.MPool, dst *vector.Vector, cnCreated bool, stats []objectio.ObjectStats) error {
+	if len(stats) == 0 {
+		return nil
+	}
+	// Reserve the entire fixed-width payload before marking caller-owned stats.
+	if err := dst.PreExtendWithArea(len(stats), len(stats)*objectio.ObjectStatsLen, mp); err != nil {
+		return err
+	}
+	start := dst.MakeAppendCheckpoint()
+	for i := range stats {
+		if cnCreated {
+			objectio.WithCNCreated()(&stats[i])
+		}
+		if err := vector.AppendBytes(dst, stats[i].Marshal(), false, mp); err != nil {
+			return vector.JoinAppendRollbackError(err, dst.RollbackAppend(start, 0))
 		}
 	}
-
-	outBath.SetRowCount(outBath.Vecs[0].Length())
 	return nil
 }
 
