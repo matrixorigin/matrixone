@@ -2723,13 +2723,7 @@ func builtInHashPartition(parameters []*vector.Vector, result vector.FunctionRes
 	return nil
 }
 
-// BuiltInSerial have a similar function named SerialWithCompacted in the index_util
-// Serial func is used by users, the function make true when input vec have ten
-// rows, the output vec is ten rows, when the vectors have null value, the output
-// vec will set the row null
-// for example:
-// input vec is [[1, 1, 1], [2, 2, null], [3, 3, 3]]
-// result vec is [serial(1, 2, 3), serial(1, 2, 3), null]
+// BuiltInSerial returns a NULL row if any component is NULL.
 func (op *opSerial) BuiltInSerial(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	var err error
@@ -2943,453 +2937,110 @@ func getPackFun(v *vector.Vector) (func(v *vector.Vector, idx int, ps *types.Pac
 	return nil, moerr.NewInternalErrorNoCtxf("not supported type %s", v.GetType().String())
 }
 
-// SerialHelper is unified function used in builtInSerial and BuiltInSerialFull
-// To use it inside builtInSerial, pass the bitMap pointer and set isFull false
-// To use it inside BuiltInSerialFull, pass the bitMap as nil and set isFull to true
-func SerialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isFull bool) {
-
-	if !isFull && bitMap == nil {
-		// if you are using it inside the builtInSerial then, you should pass bitMap
-		panic("for builtInSerial(), bitmap should not be nil")
+// SerialHelper appends one tuple component to each logical row. Full tuples
+// encode NULL. Compact tuples record rows to omit in the caller's bitmap.
+func SerialHelper(v *vector.Vector, removed *nulls.Nulls, ps []*types.Packer, isFull bool) {
+	if !isFull && removed == nil {
+		panic("compact tuples require a removal bitmap")
 	}
-	hasNull := v.HasNull()
+	ps = ps[:v.Length()]
+	if len(ps) == 0 {
+		return
+	}
+	if v.IsConstNull() {
+		if isFull {
+			for _, p := range ps {
+				p.EncodeNull()
+			}
+		} else {
+			removed.AddRange(0, uint64(len(ps)))
+		}
+		return
+	}
+	if isFull {
+		removed = nil
+	}
 	switch v.GetType().Oid {
 	case types.T_bool:
-		s := vector.ExpandFixedCol[bool](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeBool(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeBool(b)
-			}
-		}
-	case types.T_bit:
-		s := vector.ExpandFixedCol[uint64](v)
-		for i, b := range s {
-			if v.IsNull(uint64(i)) {
-				if isFull {
-					ps[i].EncodeNull()
-				} else {
-					nulls.Add(bitMap, uint64(i))
-				}
-			} else {
-				ps[i].EncodeUint64(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeBool)
 	case types.T_int8:
-		s := vector.ExpandFixedCol[int8](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeInt8(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeInt8(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeInt8)
 	case types.T_int16:
-		s := vector.ExpandFixedCol[int16](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeInt16(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeInt16(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeInt16)
 	case types.T_int32:
-		s := vector.ExpandFixedCol[int32](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeInt32(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeInt32(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeInt32)
 	case types.T_int64:
-		s := vector.ExpandFixedCol[int64](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeInt64(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeInt64(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeInt64)
 	case types.T_uint8:
-		s := vector.ExpandFixedCol[uint8](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeUint8(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeUint8(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeUint8)
 	case types.T_uint16:
-		s := vector.ExpandFixedCol[uint16](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeUint16(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeUint16(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeUint16)
 	case types.T_uint32:
-		s := vector.ExpandFixedCol[uint32](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeUint32(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeUint32(b)
-			}
-		}
-	case types.T_uint64:
-		s := vector.ExpandFixedCol[uint64](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeUint64(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeUint64(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeUint32)
+	case types.T_bit, types.T_uint64:
+		packColumn(v, ps, removed, (*types.Packer).EncodeUint64)
 	case types.T_float32:
-		s := vector.ExpandFixedCol[float32](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeFloat32(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeFloat32(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeFloat32)
 	case types.T_float64:
-		s := vector.ExpandFixedCol[float64](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeFloat64(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeFloat64(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeFloat64)
 	case types.T_date:
-		s := vector.ExpandFixedCol[types.Date](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeDate(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeDate(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeDate)
 	case types.T_time:
-		s := vector.ExpandFixedCol[types.Time](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeTime(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeTime(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeTime)
 	case types.T_datetime:
-		s := vector.ExpandFixedCol[types.Datetime](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeDatetime(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeDatetime(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeDatetime)
 	case types.T_timestamp:
-		s := vector.ExpandFixedCol[types.Timestamp](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeTimestamp(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeTimestamp(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeTimestamp)
 	case types.T_enum:
-		s := vector.MustFixedColWithTypeCheck[types.Enum](v)
-		if hasNull {
-			for i, b := range s {
-				if nulls.Contains(v.GetNulls(), uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeEnum(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeEnum(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeEnum)
 	case types.T_year:
-		s := vector.MustFixedColWithTypeCheck[types.MoYear](v)
-		if hasNull {
-			for i, b := range s {
-				if nulls.Contains(v.GetNulls(), uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeMoYear(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeMoYear(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeMoYear)
 	case types.T_decimal64:
-		s := vector.ExpandFixedCol[types.Decimal64](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeDecimal64(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeDecimal64(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeDecimal64)
 	case types.T_decimal128:
-		s := vector.ExpandFixedCol[types.Decimal128](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeDecimal128(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeDecimal128(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeDecimal128)
 	case types.T_decimal256:
-		s := vector.ExpandFixedCol[types.Decimal256](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeDecimal256(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeDecimal256(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeDecimal256)
 	case types.T_uuid:
-		s := vector.ExpandFixedCol[types.Uuid](v)
-		if hasNull {
-			for i, b := range s {
-				if v.IsNull(uint64(i)) {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, uint64(i))
-					}
-				} else {
-					ps[i].EncodeUuid(b)
-				}
-			}
-		} else {
-			for i, b := range s {
-				ps[i].EncodeUuid(b)
-			}
-		}
+		packColumn(v, ps, removed, (*types.Packer).EncodeUuid)
 	case types.T_json, types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text,
 		types.T_geometry,
 		types.T_array_float32, types.T_array_float64,
 		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8,
 		types.T_datalink:
-		if hasNull {
-			fv := vector.GenerateFunctionStrParameter(v)
-			for i, j := uint64(0), uint64(v.Length()); i < j; i++ {
-				value, null := fv.GetStrValue(i)
-				if null {
-					if isFull {
-						ps[i].EncodeNull()
-					} else {
-						nulls.Add(bitMap, i)
-					}
-					continue
-				}
-				ps[i].EncodeStringType(value)
-			}
+		area := v.GetArea()
+		packColumn(v, ps, removed, func(p *types.Packer, value types.Varlena) {
+			p.EncodeStringType(value.GetByteSlice(area))
+		})
+	}
+}
+
+func packColumn[T any](v *vector.Vector, ps []*types.Packer, removed *nulls.Nulls, encode func(*types.Packer, T)) {
+	values := vector.MustFixedColNoTypeCheck[T](v)
+	if v.IsConst() {
+		value := values[0]
+		for _, p := range ps {
+			encode(p, value)
+		}
+		return
+	}
+	ns := v.GetNulls()
+	if ns.IsEmpty() {
+		for i, value := range values {
+			encode(ps[i], value)
+		}
+		return
+	}
+	if removed != nil {
+		nulls.TryExpand(removed, len(ps))
+	}
+	for i, value := range values {
+		if !ns.Contains(uint64(i)) {
+			encode(ps[i], value)
+		} else if removed == nil {
+			ps[i].EncodeNull()
 		} else {
-			vs := vector.ExpandBytesCol(v)
-			for i := range vs {
-				ps[i].EncodeStringType(vs[i])
-			}
+			removed.Add(uint64(i))
 		}
 	}
 }

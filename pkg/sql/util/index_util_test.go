@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -111,7 +112,82 @@ func TestBuildIndexBatch(t *testing.T) {
 	}
 }
 
-func TestSerialWithCompactedDecimal256(t *testing.T) {
+func TestCompoundIndexTupleAlignment(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	mp := proc.Mp()
+	const n = 4
+	in := batch.NewWithSize(5)
+	defer in.Clean(mp)
+	var err error
+	in.Vecs[0], err = vector.NewConstFixed(types.T_int64.ToType(), int64(42), n, mp)
+	require.NoError(t, err)
+	in.Vecs[1] = vector.NewVec(types.T_uuid.ToType())
+	in.Vecs[2], err = vector.NewConstBytes(types.T_varchar.ToType(), []byte("x\x00y"), n, mp)
+	require.NoError(t, err)
+	in.Vecs[3] = vector.NewVec(types.T_int64.ToType())
+	in.Vecs[4] = vector.NewVec(types.T_Rowid.ToType())
+	for i := range n {
+		require.NoError(t, vector.AppendFixed(in.Vecs[1], types.Uuid{byte(i + 1)}, i == 1, mp))
+		require.NoError(t, vector.AppendFixed(in.Vecs[3], int64(100+i), false, mp))
+		require.NoError(t, vector.AppendFixed(in.Vecs[4], types.Rowid{byte(20 + i)}, false, mp))
+	}
+	in.SetRowCount(n)
+	out := batch.NewWithSize(3)
+	defer out.Clean(mp)
+	out.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+	out.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+	out.Vecs[2] = vector.NewVec(types.T_Rowid.ToType())
+	var packers PackerList
+	defer packers.Free()
+	check := func(unique bool, keep ...int) {
+		t.Helper()
+		out.CleanOnlyData()
+		require.NoError(t, BuildIndexBatch(in, out, []int32{0, 1, 2}, 3, &packers, unique, proc))
+		require.Equal(t, len(keep), out.RowCount())
+		id := function.SerialFullFunctionEncodeID
+		if unique {
+			id = function.SerialFunctionEncodeID
+		}
+		want, err := function.RunFunctionDirectly(proc, id, in.Vecs[:3], n)
+		require.NoError(t, err)
+		defer want.Free(mp)
+		for i, row := range keep {
+			require.Equal(t, want.GetBytesAt(row), out.Vecs[0].GetBytesAt(i))
+			require.Equal(t, in.Vecs[3].GetRawBytesAt(row), out.Vecs[1].GetRawBytesAt(i))
+			require.Equal(t, in.Vecs[4].GetRawBytesAt(row), out.Vecs[2].GetRawBytesAt(i))
+		}
+	}
+	check(true, 0, 2, 3)
+	check(false, 0, 1, 2, 3)
+	in.Vecs[1].GetNulls().Clear()
+	check(true, 0, 1, 2, 3)
+	require.NoError(t, vector.SetConstNull(in.Vecs[0], n, mp))
+	check(true)
+	check(false, 0, 1, 2, 3)
+}
+
+func TestTuplePackersRecoverAfterInvalidComponent(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	mp := proc.Mp()
+	v := testutil.NewVector(2, types.T_int64.ToType(), mp, false, []int64{7, 8})
+	defer v.Free(mp)
+	invalid := vector.NewVec(types.T_Rowid.ToType())
+	defer invalid.Free(mp)
+	var packers PackerList
+	defer packers.Free()
+	for i := range 2 {
+		require.NoError(t, vector.AppendFixed(invalid, types.Rowid{byte(i)}, false, mp))
+		_, _, err := XXHashVectors([]*vector.Vector{v, invalid}, proc, &packers, nil)
+		require.Error(t, err)
+		for _, p := range packers.ps {
+			require.Empty(t, p.GetBuf())
+		}
+	}
+}
+
+func TestUniqueIndexDecimal256(t *testing.T) {
 	values := []types.Decimal256{
 		(types.Decimal256{B0_63: 1}).Minus(),
 		{B128_191: 1}, {}, {B192_255: 1}, {B64_127: 1},
@@ -140,7 +216,8 @@ func TestSerialWithCompactedDecimal256(t *testing.T) {
 			defer out.Free(proc.Mp())
 			var packers PackerList
 			defer packers.Free()
-			removed, err := serialWithCompacted([]*vector.Vector{decimal, other}, out, proc, &packers, DefaultPackerSize)
+			removed := new(nulls.Nulls)
+			err := serializeIndex([]*vector.Vector{decimal, other}, out, proc, &packers, removed)
 			require.NoError(t, err)
 			require.Equal(t, len(kept), out.Length())
 			for i := range values {

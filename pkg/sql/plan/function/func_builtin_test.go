@@ -1604,6 +1604,75 @@ func TestBuiltInUUIDSwapFlagStringStrictCoercion(t *testing.T) {
 	}
 }
 
+func TestSerialHelperMatchesValueEncoder(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	mp := proc.Mp()
+	const n = 3
+	packers := types.NewPackerArray(n)
+	defer func() {
+		for _, p := range packers {
+			p.Close()
+		}
+	}()
+	want := types.NewPacker()
+	defer want.Close()
+	for oid := range 256 {
+		typ := types.T(oid)
+		if !SerialTypeSupported(typ) {
+			continue
+		}
+		t.Run(typ.String(), func(t *testing.T) {
+			v := vector.NewVec(typ.ToType())
+			defer v.Free(mp)
+			if v.GetType().IsVarlen() {
+				for _, s := range []string{"a\x00b", "", strings.Repeat("ab", 20)} {
+					require.NoError(t, vector.AppendBytes(v, []byte(s), false, mp))
+				}
+			} else {
+				require.NoError(t, v.PreExtend(n, mp))
+				v.SetLength(n)
+				for i := range n {
+					raw := v.GetRawBytesAt(i)
+					clear(raw)
+					raw[0] = byte(i % 2)
+					if len(raw) > 1 {
+						raw[len(raw)-1] = byte(i << 6)
+					}
+				}
+			}
+			encode, err := NewSerialValueEncoder(v)
+			require.NoError(t, err)
+			check := func() {
+				t.Helper()
+				for _, full := range []bool{false, true} {
+					for _, p := range packers {
+						p.Reset()
+					}
+					removed := new(nulls.Nulls)
+					SerialHelper(v, removed, packers, full)
+					for i, p := range packers {
+						want.Reset()
+						if !v.IsNull(uint64(i)) {
+							encode(v, i, want)
+						} else if full {
+							want.EncodeNull()
+						}
+						require.Equal(t, !full && v.IsNull(uint64(i)), removed.Contains(uint64(i)))
+						require.Equal(t, want.GetBuf(), p.GetBuf())
+					}
+				}
+			}
+			check()
+			v.SetNull(1)
+			check()
+			v.GetNulls().Clear()
+			v.ToConst()
+			check()
+		})
+	}
+}
+
 func TestSerialDecimal256(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
