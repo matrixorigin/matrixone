@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/require"
@@ -73,82 +74,76 @@ func TestNewBatch(t *testing.T) {
 
 func TestVector(t *testing.T) {
 	m := mpool.MustNewZero()
-	t.Cleanup(func() { mpool.DeleteMPool(m) })
-	{
-		vec := NewVector(Rows, types.New(types.T_bool, 0, 0), m, true, nil)
-		vec.Free(m)
+	defer mpool.DeleteMPool(m)
+	mask := make([]bool, Rows)
+	mask[1], mask[Rows-1] = true, true
+	for _, oid := range []types.T{
+		types.T_bool, types.T_bit, types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64, types.T_float32, types.T_float64,
+		types.T_decimal64, types.T_decimal128, types.T_date, types.T_time, types.T_datetime, types.T_timestamp,
+		types.T_char, types.T_varchar, types.T_json, types.T_array_float32, types.T_array_float64,
+		types.T_enum, types.T_uuid, types.T_TS, types.T_Rowid, types.T_Blockid,
+	} {
+		t.Run(oid.String(), func(t *testing.T) {
+			typ := types.New(oid, 0, 0)
+			v := NewVector(Rows, typ, m, true, nil)
+			require.NotNil(t, v)
+			defer v.Free(m)
+			require.Equal(t, Rows, v.Length())
+			require.False(t, v.HasNull())
+			masked := NewVectorWithNulls(Rows, typ, m, false, mask, nil)
+			require.NotNil(t, masked)
+			defer masked.Free(m)
+			require.Equal(t, Rows, masked.Length())
+			for i, expected := range mask {
+				require.Equal(t, expected, masked.IsNull(uint64(i)), "row %d", i)
+			}
+		})
+		require.Zero(t, m.CurrNB())
 	}
-	{
-		vec := NewVector(Rows, types.New(types.T_int8, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_int16, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_int32, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_int64, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_uint8, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_uint16, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_uint32, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_uint64, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_date, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_time, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_datetime, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_timestamp, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_float32, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_float64, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_decimal64, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_decimal128, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_char, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	{
-		vec := NewVector(Rows, types.New(types.T_json, 0, 0), m, true, nil)
-		vec.Free(m)
-	}
-	require.Equal(t, int64(0), m.CurrNB())
+}
+
+func TestExplicitVectorValues(t *testing.T) {
+	m := mpool.MustNewZero()
+	defer mpool.DeleteMPool(m)
+	defer func() { require.Zero(t, m.CurrNB()) }()
+	mask := []bool{false, true, false}
+	jsonType := types.T_json.ToType()
+	docs := NewVectorWithNulls(3, jsonType, m, false, mask, []string{`{"a":2}`, "invalid", `[3]`})
+	require.NotNil(t, docs)
+	defer docs.Free(m)
+	require.Equal(t, 3, docs.Length())
+	require.JSONEq(t, `{"a":2}`, types.DecodeJson(docs.GetBytesAt(0)).String())
+	require.True(t, docs.IsNull(1))
+	require.JSONEq(t, `[3]`, types.DecodeJson(docs.GetBytesAt(2)).String())
+	require.Nil(t, NewVector(2, jsonType, m, false, []string{"true", "invalid"}))
+
+	// Non-nil values determine the row count, even when n differs.
+	ints := NewVectorWithNulls(5, types.T_int64.ToType(), m, true, mask, []int64{-7, 0, 19})
+	require.NotNil(t, ints)
+	defer ints.Free(m)
+	require.Equal(t, []int64{-7, 0, 19}, vector.MustFixedColWithTypeCheck[int64](ints))
+	require.True(t, ints.IsNull(1))
+	empty := NewVector(5, types.T_float32.ToType(), m, false, []float32{})
+	require.NotNil(t, empty)
+	defer empty.Free(m)
+	require.Zero(t, empty.Length())
+
+	date := types.T_date.ToType()
+	require.Nil(t, NewVector(2, date, m, false, []string{"2026-01-01", "invalid"}))
+	dates := NewVectorWithNulls(3, date, m, false, mask, []string{"2026-01-01", "invalid", "2026-01-03"})
+	require.NotNil(t, dates)
+	defer dates.Free(m)
+	require.True(t, dates.IsNull(1))
+	require.Equal(t, "2026-01-03", vector.GetFixedAtNoTypeCheck[types.Date](dates, 2).String())
+}
+
+func TestPartialBatchReleasesColumns(t *testing.T) {
+	mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	require.Panics(t, func() {
+		NewBatch([]types.Type{types.T_int8.ToType(), types.T_int64.ToType()}, false, 1<<17, mp)
+	})
+	require.Zero(t, mp.CurrNB())
 }

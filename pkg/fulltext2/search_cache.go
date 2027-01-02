@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2/tokenfilter"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cachegen"
@@ -148,17 +149,17 @@ func NewFulltext2Search(cfg TableConfig) *Fulltext2Search {
 	return &Fulltext2Search{cfg: cfg}
 }
 
-// EvictIdleCache drops the live cached index for indexTable IF no search is in
-// flight, so the next query reloads the just-appended cdc_tail generation. A busy
-// entry is left warm (RemoveIdle returns false) and refreshes at a later idle
-// moment or via the IsStale sweep. Called after a CDC tail flush commits, this
-// bounds the stale window an incremental INSERT/UPDATE/DELETE would otherwise show
-// until the ~10-minute housekeeping sweep (#30401), without the reader thrash a
-// forced evict on every flush would cause. It evicts only the local CN's entry, so
-// it gives read-your-writes on the CN that hosts the CDC consumer (the single-CN
-// standalone case); a different querying CN still converges via the IsStale sweep.
-func EvictIdleCache(indexTable string) bool {
-	return veccache.Cache.RemoveIdle(indexTable, "cdc")
+// RefreshesAfterAppend tells the cache that CDC flushes call EvictIdleCache.
+func (*Fulltext2Search) RefreshesAfterAppend() {}
+
+// EvictIdleCache refreshes the live cached index for indexTable after a CDC tail flush that
+// committed at commitTS. An idle entry is dropped and the result is true. A busy one serves
+// the searches that run on it, and a later search replaces it (see veccache RemoveIdle).
+// Otherwise an INSERT/UPDATE/DELETE would stay invisible until the ~10-minute housekeeping
+// sweep (#30401, #37329). It covers only the local CN, which hosts the CDC consumer. Other
+// CNs still converge with the IsStale sweep.
+func EvictIdleCache(indexTable string, commitTS timestamp.Timestamp) bool {
+	return veccache.Cache.RemoveIdle(indexTable, commitTS, "cdc")
 }
 
 // Load reads the index from the chunk store: the tag=0 base sub-indexes plus the
