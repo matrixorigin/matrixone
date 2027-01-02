@@ -115,6 +115,10 @@ func newViewPathTxnTable(t *testing.T) (*txnTable, *process.Process) {
 		tableId: 42, relKind: "V", fake: true, eng: eng,
 		db: &txnDatabase{op: op, databaseId: 10},
 	}
+	// Catalog-only relations read the registered partition without subscribing
+	// and get a fresh empty state when none exists. Register one so the
+	// fixture's object entries stay visible across partition-state lookups.
+	eng.GetOrCreateLatestPart(context.Background(), 0, 10, 42)
 	return tbl, proc
 }
 

@@ -21,6 +21,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -227,11 +228,9 @@ func (d *BackupDeltaLocDataSource) String() string {
 func (d *BackupDeltaLocDataSource) SetTS(
 	ts types.TS,
 ) {
+	// Owned batches contain only the deletes visible at the old timestamp.
+	d.Close()
 	d.ts = ts
-	if len(d.tombstones) > 0 {
-		// Those that were loaded have only the deletes that the old timestamp sees.
-		clear(d.ds)
-	}
 }
 
 func (d *BackupDeltaLocDataSource) Next(
@@ -481,6 +480,94 @@ func GetCheckpointReader(
 		return nil, err
 	}
 	return reader, nil
+}
+
+type BackupFiles map[string]*objectio.BackupObject
+
+func (files BackupFiles) Require(loc objectio.Location) {
+	name := loc.Name().String()
+	if file := files[name]; file != nil {
+		file.NeedCopy = true
+		return
+	}
+	files[name] = &objectio.BackupObject{Location: loc, NeedCopy: true}
+}
+
+type GCReplayMode uint8
+
+const (
+	GCCheckpointOnly GCReplayMode = iota
+	GCIncrementalCatalog
+	GCCompactedCatalog
+)
+
+// VisitGCBackupFiles reports checkpoint and catalog objects that GC replay can
+// read after restore. Compact roots need immutable catalog data; later
+// incrementals need only appendable catalog objects and checkpoint metadata.
+func VisitGCBackupFiles(
+	ctx context.Context, fs fileservice.FileService, loc objectio.Location,
+	version uint32, mode GCReplayMode, visit func(objectio.Location),
+) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if version != CheckpointCurrentVersion {
+		return moerr.NewInternalErrorf(
+			ctx, "unsupported GC backup checkpoint version %d, want %d", version, CheckpointCurrentVersion,
+		)
+	}
+	visit(loc)
+	masked := make(map[objectio.ObjectId]struct {
+		location objectio.Location
+		deleted  types.TS
+	})
+	visitCatalogObject := func(stats objectio.ObjectStats, tombstone bool, dropped types.TS) {
+		if stats.GetAppendable() {
+			visit(stats.ObjectLocation())
+			return
+		}
+		if mode != GCCompactedCatalog {
+			return
+		}
+		if !tombstone {
+			visit(stats.ObjectLocation())
+			return
+		}
+		id := *stats.ObjectName().ObjectId()
+		entry := masked[id]
+		entry.location = stats.ObjectLocation()
+		if !dropped.IsEmpty() {
+			entry.deleted = dropped
+		}
+		masked[id] = entry
+	}
+	meta, release, err := readMetaBatch(ctx, loc, fs)
+	if err != nil {
+		return err
+	}
+	defer release()
+	for _, stats := range ckputil.ScanObjectStats(meta) {
+		if stats.BlkCnt() > 0 {
+			visit(stats.ObjectLocation())
+		}
+	}
+	if mode != GCCheckpointOnly {
+		data := ckputil.ExportToTableRangesByFilter(meta, catalog.MO_TABLES_ID, ckputil.ObjectType_Data)
+		tombstones := ckputil.ExportToTableRangesByFilter(meta, catalog.MO_TABLES_ID, ckputil.ObjectType_Tombstone)
+		collect := func(_ context.Context, _ fileservice.FileService, obj objectio.ObjectEntry, tombstone bool) error {
+			visitCatalogObject(obj.ObjectStats, tombstone, obj.DeleteTime)
+			return nil
+		}
+		if err := consumeCheckpointWithTableID(ctx, collect, data, tombstones, catalog.MO_TABLES_ID, fs); err != nil {
+			return err
+		}
+	}
+	for _, entry := range masked {
+		if entry.deleted.IsEmpty() {
+			visit(entry.location)
+		}
+	}
+	return nil
 }
 
 func addObjectToObjectData(

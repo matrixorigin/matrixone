@@ -22,7 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-func TestDropDatabaseUsesCreateDatabaseCatalogName(t *testing.T) {
+func TestDatabaseStatementsUseSameCatalogName(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		mode int64
@@ -37,6 +37,15 @@ func TestDropDatabaseUsesCreateDatabaseCatalogName(t *testing.T) {
 			require.NoError(t, err)
 			defer create.Free()
 			require.Equal(t, tc.want, string(create.(*tree.CreateDatabase).Name))
+
+			for _, sql := range []string{"USE QaMode2Base", "USE `QaMode2Base`"} {
+				t.Run(sql, func(t *testing.T) {
+					use, err := ParseOne(t.Context(), sql, tc.mode)
+					require.NoError(t, err)
+					defer use.Free()
+					require.Equal(t, tc.want, use.(*tree.Use).Name.Compare())
+				})
+			}
 
 			for _, stmt := range []struct {
 				sql      string

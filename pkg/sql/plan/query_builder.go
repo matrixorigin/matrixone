@@ -181,7 +181,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 			mysqlCompatible = !onlyFullGroupBy
 			mysqlFullGroupByCompat = onlyFullGroupBy && !mysql.HasMatrixOneNativeSQLMode(modeStr)
 			boolSumAvgCompat = mysql.HasEnableBoolSumAvgSQLMode(modeStr)
-			noUnsignedSubtraction = mysql.HasSQLMode(modeStr, mysql.SQLModeNoUnsignedSubtraction)
+			noUnsignedSubtraction = mysql.HasSQLMode(modeStr, "NO_UNSIGNED_SUBTRACTION")
 		}
 	}
 	var aggSpillMem int64
@@ -829,10 +829,8 @@ func setOperationDecimalAttributes(
 
 // setOperationPureCharCommonType keeps a set operation made exclusively from
 // CHAR expressions in the fixed-width CHAR domain. The conditional-expression
-// resolver intentionally promotes CHAR with VARCHAR/TEXT to a variable string,
-// but that rule is not valid for set-operation row materialization: changing
-// CHAR to VARCHAR loses the common PAD SPACE representation and lets equal
-// values with different declared widths survive DISTINCT operations.
+// resolver may promote CHAR with VARCHAR/TEXT to a variable string, but that
+// rule is not valid for set-operation row materialization.
 func setOperationPureCharCommonType(source []types.Type) (types.Type, bool) {
 	if len(source) == 0 {
 		return types.Type{}, false
@@ -8493,7 +8491,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			} else if un, ok := sc.Exprs[i].Expr.(*tree.UnresolvedName); ok {
 				heading = un.CStrParts[0]
 			} else {
-				heading = tree.NewCStr(tree.String(sc.Exprs[i].Expr, dialect.MYSQL), 1)
+				heading = tree.NewCStr(tree.StringWithOpts(sc.Exprs[i].Expr, dialect.MYSQL, tree.WithResultHeading()), 1)
 			}
 			if heading == nil || heading.Empty() {
 				return nil, nil, nil, nil, false
@@ -11984,7 +11982,7 @@ func (state *rollupWindowRewriteState) addGroupingSourceNames(groupingSets []tre
 		}
 	}
 	for _, groupExpr := range fullGroupingSet {
-		walkGroupingSetOrderByExpr(groupExpr, func(expr tree.Expr) bool {
+		walkASTExpressions(groupExpr, func(expr tree.Expr) bool {
 			if _, subquery := expr.(*tree.Subquery); subquery {
 				return false
 			}
@@ -12003,7 +12001,7 @@ func rollupWindowGroupingAliases(selectExprs tree.SelectExprs, groupingSets []tr
 	names := make(map[string]struct{})
 	for _, list := range groupingSets {
 		for _, group := range list {
-			walkGroupingSetOrderByExpr(group, func(expr tree.Expr) bool {
+			walkASTExpressions(group, func(expr tree.Expr) bool {
 				if _, subquery := expr.(*tree.Subquery); subquery {
 					return false
 				}
@@ -12700,7 +12698,7 @@ func rewriteRollupWindowExpr(expr tree.Expr, state *rollupWindowRewriteState) (t
 
 func (state *rollupWindowRewriteState) orderExprNeedsOuterAlias(expr tree.Expr) bool {
 	needsOuter := false
-	walkGroupingSetOrderByExpr(expr, func(candidate tree.Expr) bool {
+	walkASTExpressions(expr, func(candidate tree.Expr) bool {
 		if _, subquery := candidate.(*tree.Subquery); subquery {
 			return false
 		}
@@ -12765,7 +12763,7 @@ func queryBlockHasPendingAggregate(isAggregate func(string) bool, selectList tre
 // isAggregate of a function name, outside a subquery.
 func exprHasPendingAggregate(isAggregate func(string) bool, astExpr tree.Expr) bool {
 	found := false
-	walkGroupingSetOrderByExpr(astExpr, func(expr tree.Expr) bool {
+	walkASTExpressions(astExpr, func(expr tree.Expr) bool {
 		switch e := expr.(type) {
 		case *tree.Subquery:
 			return false
@@ -12919,7 +12917,7 @@ func resolveRollupWindowOrderSourceProbes(
 	}
 
 	for _, order := range orderBy {
-		walkGroupingSetOrderByExpr(order.Expr, func(expr tree.Expr) bool {
+		walkASTExpressions(order.Expr, func(expr tree.Expr) bool {
 			name, ok := expr.(*tree.UnresolvedName)
 			if !ok || name.Star || name.NumParts != 1 {
 				return true
@@ -13181,7 +13179,7 @@ func (builder *QueryBuilder) bindSelectClause(
 			}
 			selectList[i].Expr = qualified
 
-			builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = tree.String(selectList[i].Expr, dialect.MYSQL)
+			builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = tree.StringWithOpts(selectList[i].Expr, dialect.MYSQL, tree.WithResultHeading())
 
 			if selectList[i].As != nil && !selectList[i].As.Empty() {
 				ctx.aliasMap[selectList[i].As.Compare()] = &aliasItem{
@@ -14736,7 +14734,7 @@ func groupingSetOrderCanBindAboveUnion(builder *QueryBuilder, selectList tree.Se
 	}
 
 	canBind := true
-	walkGroupingSetOrderByExpr(astExpr, func(expr tree.Expr) bool {
+	walkASTExpressions(astExpr, func(expr tree.Expr) bool {
 		if _, subquery := expr.(*tree.Subquery); subquery {
 			canBind = false
 			return false
@@ -14761,7 +14759,7 @@ func groupingSetOrderCanBindAboveUnion(builder *QueryBuilder, selectList tree.Se
 func groupingSetOrderExprEqual(left, right tree.Expr) bool {
 	normalizeIdentifiers := func(expr tree.Expr) tree.Expr {
 		normalized := cloneTreeExpr(expr)
-		walkGroupingSetOrderByExpr(normalized, func(node tree.Expr) bool {
+		walkASTExpressions(normalized, func(node tree.Expr) bool {
 			name, ok := node.(*tree.UnresolvedName)
 			if !ok {
 				return true
@@ -15095,7 +15093,7 @@ func cloneTreeValueInto(dst, src reflect.Value, visited map[treeClonePointer]ref
 
 func containsGroupingFunction(astExpr tree.Expr) bool {
 	found := false
-	walkGroupingSetOrderByExpr(unwrapParenExpr(astExpr), func(expr tree.Expr) bool {
+	walkASTExpressions(unwrapParenExpr(astExpr), func(expr tree.Expr) bool {
 		switch typedExpr := expr.(type) {
 		case *tree.FuncExpr:
 			if typedExpr.FuncName != nil && typedExpr.FuncName.Compare() == "grouping" {
@@ -15112,7 +15110,9 @@ func containsGroupingFunction(astExpr tree.Expr) bool {
 
 var groupingOrderFuncExprType = reflect.TypeOf(tree.FuncExpr{})
 
-func walkGroupingSetOrderByExpr(astExpr tree.Expr, visit func(tree.Expr) bool) {
+// walkASTExpressions visits expression-bearing AST fields, including clauses
+// outside a projection. Func naming metadata is not an executable expression.
+func walkASTExpressions(root tree.NodeFormatter, visit func(tree.Expr) bool) {
 	visited := make(map[uintptr]struct{})
 	var walk func(reflect.Value)
 	walk = func(value reflect.Value) {
@@ -15136,8 +15136,22 @@ func walkGroupingSetOrderByExpr(astExpr tree.Expr, visit func(tree.Expr) bool) {
 			}
 			visited[pointer] = struct{}{}
 			if value.CanInterface() {
-				if expr, ok := value.Interface().(tree.Expr); ok && !visit(expr) {
-					return
+				if expr, ok := value.Interface().(tree.Expr); ok {
+					if !visit(expr) {
+						return
+					}
+					// SampleExpr keeps its operand list private so the generic
+					// reflection walk cannot see it. Those operands may contain
+					// subqueries or session-dependent expressions and must be
+					// subject to the same MV admission checks as every other AST
+					// expression.
+					if sample, ok := expr.(*tree.SampleExpr); ok {
+						columns, _ := sample.GetColumns()
+						for _, column := range columns {
+							walk(reflect.ValueOf(column))
+						}
+						return
+					}
 				}
 			}
 			walk(value.Elem())
@@ -15164,7 +15178,7 @@ func walkGroupingSetOrderByExpr(astExpr tree.Expr, visit func(tree.Expr) bool) {
 			}
 		}
 	}
-	walk(reflect.ValueOf(astExpr))
+	walk(reflect.ValueOf(root))
 }
 
 func (builder *QueryBuilder) bindOrderBy(
@@ -16752,7 +16766,7 @@ func qualifyGroupingSetHiddenOrderExpr(
 
 	qualified := cloneTreeExpr(astExpr)
 	var bindErr error
-	walkGroupingSetOrderByExpr(qualified, func(expr tree.Expr) bool {
+	walkASTExpressions(qualified, func(expr tree.Expr) bool {
 		function, ok := expr.(*tree.FuncExpr)
 		if !ok || function.FuncName == nil || function.FuncName.Compare() != "grouping" {
 			return true
@@ -16770,7 +16784,7 @@ func qualifyGroupingSetHiddenOrderExpr(
 	}
 
 	fallbackNames := make(map[string]struct{})
-	walkGroupingSetOrderByExpr(qualified, func(expr tree.Expr) bool {
+	walkASTExpressions(qualified, func(expr tree.Expr) bool {
 		if _, subquery := expr.(*tree.Subquery); subquery {
 			return false
 		}
@@ -16914,47 +16928,17 @@ func legalUTF8GeneratedHeading(s string) string {
 	return strings.ToValidUTF8(s, "�")
 }
 
-// DATE_FORMAT and TIME_FORMAT patterns are case-sensitive SQL string literals.
-// Preserve their spelling in the default result heading; otherwise a pattern
-// such as %M would be displayed as the semantically different %m after CTAS
-// identifier normalization. The first formatter pass is the cheap common path
-// and detects the relevant function while rendering. Only expressions that
-// actually contain one are rendered again with literal positions enabled.
 func formatSelectExpressionHeading(expr tree.Expr) (string, headingProvenance) {
-	for {
-		paren, ok := expr.(*tree.ParenExpr)
-		if !ok {
-			break
-		}
-		expr = paren.Expr
-	}
-
-	detectCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithDateTimeFormatDetection())
-	expr.Format(detectCtx)
-	heading := detectCtx.String()
-	if !detectCtx.HasDateTimeFormatFunction() {
-		return heading, headingProvenance{}
-	}
-
-	var positions []tree.StringLiteralPosition
-	formattedCtx := tree.NewFmtCtx(
-		dialect.MYSQL,
-		tree.WithSingleQuoteString(),
-		tree.WithStringLiteralPositions(&positions),
-	)
-	expr.Format(formattedCtx)
+	expr = unwrapParenExpr(expr)
+	heading, positions := tree.FormatExprHeading(expr)
 	if len(positions) == 0 {
-		// A dynamic format expression has no SQL string literal to preserve.
-		// Returning the first-pass heading keeps the established identifier
-		// normalization for the complete rendered heading.
 		return heading, headingProvenance{}
 	}
-	formatted := formattedCtx.String()
-	provenance := headingProvenanceFromLiteralPositions(formatted, positions)
+	provenance := headingProvenanceFromLiteralPositions(heading, positions)
 	if len(provenance.parts) == 0 {
-		return heading, headingProvenance{}
+		return tree.StringWithOpts(expr, dialect.MYSQL, tree.WithResultHeading()), headingProvenance{}
 	}
-	return formatted, provenance
+	return heading, provenance
 }
 
 func headingProvenanceFromLiteralPositions(
@@ -18306,6 +18290,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			err = ValidateSnapshotScope(snapshot, catalogDatabase, table, tableDef.DbId, SnapshotTableID(tableDef))
 		}
 		if err != nil {
+			return 0, "", err
+		}
+		if err = ValidateMaterializedViewSources(builder.compCtx, tableDef); err != nil {
 			return 0, "", err
 		}
 		// Admit the complete catalog schema before pruning unused columns or

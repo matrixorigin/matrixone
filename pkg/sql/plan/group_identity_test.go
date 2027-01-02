@@ -141,7 +141,48 @@ func TestCorrelatedRollupColumnIdentity(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestCorrelatedRollupProjectionAlias(t *testing.T) {
+	const groupTag, projectTag int32 = 23, 24
+	builder, outer := genBuilderAndCtx(t)
+	outer.bindingByCol["a"].types[0].NotNullable = true
+	outer.binder = NewWhereBinder(builder, outer)
+	for _, tc := range []struct {
+		projection string
+		aliasIdx   int32
+		refIdx     int
+		wantTag    int32
+	}{
+		{"a as a", 0, 0, groupTag},      // Self reference.
+		{"a, 7 as a", 1, 0, groupTag},   // A later alias is not visible yet.
+		{"7 as a, a", 0, 1, projectTag}, // A completed alias still hides the outer column.
+	} {
+		t.Run(tc.projection, func(t *testing.T) {
+			ctx := NewBindContext(builder, outer)
+			ctx.groupTag, ctx.projectTag = groupTag, projectTag
+			stmt := mustParseStmt(t, t.Context(), "select "+tc.projection+" group by bind_select.a with rollup")
+			defer stmt.Free()
+			clause := stmt.(*tree.Select).Select.(*tree.SelectClause)
+			ctx.aliasMap["a"] = &aliasItem{idx: tc.aliasIdx, astExpr: clause.Exprs[tc.aliasIdx].Expr}
+			ctx.aliasFrequency["a"] = 1
+			// Bind the grand total, which supplies NULL for the inactive key.
+			clause.GroupBy.Apart, clause.GroupBy.Rollup = true, false
+			_, err := builder.bindGroupBy(ctx, clause.GroupBy, clause.Exprs, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, []bool{false}, ctx.groupingFlag)
+			require.NoError(t, bindProjectionList(ctx, NewProjectionBinder(builder, ctx, nil), clause.Exprs))
+			ref := ctx.projects[tc.refIdx]
+			require.NotNil(t, ref.GetCol())
+			require.Equal(t, tc.wantTag, ref.GetCol().RelPos)
+			require.Zero(t, ref.GetCol().ColPos)
+			if tc.wantTag == ctx.groupTag {
+				require.False(t, ref.Typ.NotNullable)
+			}
+		})
+	}
+}
+
 func TestNestedCorrelatedGroupKey(t *testing.T) {
+	mustPlanSQL(t, "select (select n_regionkey), count(*) from nation a group by (select a.n_regionkey)")
 	mustPlanSQL(t, "select (select (select n_regionkey) group by a.n_regionkey) from nation a")
 	mustPlanSQL(t, "select (select count(*) from (select (select a.n_regionkey) as k "+
 		"group by a.n_regionkey with rollup) x) from nation a")

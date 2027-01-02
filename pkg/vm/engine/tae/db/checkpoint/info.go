@@ -50,6 +50,7 @@ type RunnerReader interface {
 
 	FinishedCheckpoints() []logtail.CheckpointLocation
 	CheckpointsUpTo(end types.TS) []logtail.CheckpointLocation
+	CheckpointsForReplay(covered, through types.TS) []*CheckpointEntry
 
 	// for test, delete in next phase
 	GetAllCheckpoints() []*CheckpointEntry

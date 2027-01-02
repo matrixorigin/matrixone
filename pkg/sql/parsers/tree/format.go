@@ -45,6 +45,7 @@ type FmtCtx struct {
 	preserveIndexType             bool
 	viewDefinition                bool
 	paramExprOffset               bool
+	resultHeading                 bool
 	detectDateTimeFormat          bool
 	sawDateTimeFormat             bool
 	stringLiteralPositions        *[]StringLiteralPosition
@@ -232,6 +233,14 @@ func WithParamExprOffset() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {
 		ctx.paramExprOffset = true
 	})
+}
+
+// WithResultHeading keeps implicit column names stable independently of
+// how string literals are quoted in the heading.
+func WithResultHeading() FmtCtxOption {
+	return func(ctx *FmtCtx) {
+		ctx.resultHeading = true
+	}
 }
 
 // WithDateTimeFormatDetection asks the formatter to report whether the

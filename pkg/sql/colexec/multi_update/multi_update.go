@@ -121,10 +121,11 @@ func (update *MultiUpdate) Prepare(proc *process.Process) error {
 	update.getS3WriterFunc = update.getS3Writer
 	update.addAffectedRowsFunc = update.doAddAffectedRows
 	update.takeS3AffectedRowsFunc = nil
-	if update.Action == UpdateWriteS3 && hasODKUAffectedRows(update.MultiUpdateCtx) {
+	if update.Action == UpdateWriteS3 && (hasODKUAffectedRows(update.MultiUpdateCtx) ||
+		hasSingleTargetChangedRows(update.MultiUpdateCtx)) {
 		// Writer operators can live below a merge PreScope, where Scope.affectedRows
-		// cannot see their counters. Transfer ODKU's logical count in-band and let
-		// the final FlushS3Info operator own the client-visible count.
+		// cannot see their counters. Relay logical counts to the final FlushS3Info
+		// operator, which does not count physical inserts for these updates.
 		update.addAffectedRowsFunc = update.doAddS3AffectedRows
 		update.takeS3AffectedRowsFunc = update.takeS3AffectedRows
 	}
@@ -180,6 +181,27 @@ func (update *MultiUpdate) Prepare(proc *process.Process) error {
 	}
 
 	return nil
+}
+
+// hasSingleTargetChangedRows matches the ordinary UPDATE marker counted by the
+// S3 writer. Index maintenance legs do not add SQL targets; partition and
+// multi-target UPDATE have their own accounting.
+func hasSingleTargetChangedRows(updateCtxs []*MultiUpdateCtx) bool {
+	var main *MultiUpdateCtx
+	for _, ctx := range updateCtxs {
+		if features.IsIndexTable(ctx.TableDef.FeatureFlag) {
+			continue
+		}
+		if main != nil {
+			return false
+		}
+		main = ctx
+	}
+	return main != nil && !features.IsPartitioned(main.TableDef.FeatureFlag) &&
+		!features.IsPartition(main.TableDef.FeatureFlag) &&
+		len(main.InsertCols) > 0 && len(main.DeleteCols) > 0 &&
+		main.ChangedRowsCol != nil && !main.DedupByTargetRowID &&
+		len(main.AffectedRowsCols) == 0 && !main.SuppressPhysicalAffectedRows
 }
 
 func (update *MultiUpdate) Call(proc *process.Process) (vm.CallResult, error) {

@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/indexbuild"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -431,6 +432,7 @@ func pruneUnreachableOptionalScanRuntimeFilters(qry *plan.Query, roots []*Scope)
 		}
 	}
 	topology := collectRuntimeFilterTopology(roots, tags)
+	unreachableTags := make(map[int32]struct{})
 	for _, tag := range tags {
 		for _, consumer := range topology.consumers[tag] {
 			reachable := false
@@ -442,8 +444,51 @@ func pruneUnreachableOptionalScanRuntimeFilters(qry *plan.Query, roots []*Scope)
 			}
 			if !reachable {
 				removeRuntimeFilterScanConsumer(consumer, tag)
+				unreachableTags[tag] = struct{}{}
 			}
 		}
+	}
+	if len(unreachableTags) == 0 {
+		return
+	}
+	// CanSkipProbe is valid only when the membership filter has already
+	// removed every non-matching probe row. A remote scan without a colocated
+	// producer cannot apply that filter, even though the local hash build still
+	// publishes the tag. Keep the SEMI join's exact hash probe in that case.
+	visited := make(map[*Scope]struct{})
+	var disableSkipProbe func(*Scope)
+	disableSkipProbe = func(scope *Scope) {
+		if scope == nil {
+			return
+		}
+		if _, seen := visited[scope]; seen {
+			return
+		}
+		visited[scope] = struct{}{}
+		if scope.RootOp != nil {
+			_ = vm.HandleAllOp(scope.RootOp, func(_ vm.Operator, op vm.Operator) error {
+				join, ok := op.(*hashjoin.HashJoin)
+				if !ok || !join.CanSkipProbe {
+					return nil
+				}
+				for _, spec := range join.RuntimeFilterSpecs {
+					if spec == nil {
+						continue
+					}
+					if _, unreachable := unreachableTags[spec.Tag]; unreachable {
+						join.CanSkipProbe = false
+						break
+					}
+				}
+				return nil
+			})
+		}
+		for _, child := range scope.PreScopes {
+			disableSkipProbe(child)
+		}
+	}
+	for _, scope := range roots {
+		disableSkipProbe(scope)
 	}
 }
 

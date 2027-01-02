@@ -87,6 +87,8 @@ type Command struct {
 
 	// Metadata for the command
 	Meta CommandMetadata
+
+	commitDone chan error // Set when the reader needs the result of this specific COMMIT.
 }
 
 // CommandMetadata contains metadata for a command

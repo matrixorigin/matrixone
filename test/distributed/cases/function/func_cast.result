@@ -616,12 +616,17 @@ SELECT CAST(X'' AS SIGNED);
 SELECT CAST(X'11111111111111111111111111' AS SIGNED);
 Data truncation: data out of range: data type int, 
 select CAST(0x8fffffffffffffff as signed);
-Data truncation: data out of range: data type int, 
+➤ cast(0x8fffffffffffffff as signed)[-5,64,0]  𝄀
+-8070450532247928833
+select CAST(-0x8000000000000000 as signed);
+➤ cast(-0x8000000000000000 as signed)[-5,64,0]  𝄀
+-9223372036854775808
 select CAST(0xffffffffffffffff as unsigned);
 ➤ cast(0xffffffffffffffff as unsigned)[-5,64,0]  𝄀
 18446744073709551615
 select CAST(0xfffffffffffffffe as signed);
-Data truncation: data out of range: data type int, 
+➤ cast(0xfffffffffffffffe as signed)[-5,64,0]  𝄀
+-2
 select cast('-10a' as signed integer);
 ➤ cast(-10a as integer)[-5,64,0]  𝄀
 -10

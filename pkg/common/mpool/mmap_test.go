@@ -15,18 +15,30 @@
 package mpool
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/stretchr/testify/require"
 )
 
 func liveMappings() int {
 	n, _ := MappedRegions()
 	return n
+}
+
+// cleanupOnce returns release as a function that runs it once, at the latest
+// when the test ends, so that a failed assertion leaks nothing.
+func cleanupOnce(t *testing.T, release func()) func() {
+	release = sync.OnceFunc(release)
+	t.Cleanup(release)
+	return release
 }
 
 func TestMmapMunmap(t *testing.T) {
@@ -151,4 +163,72 @@ func TestMmapNoLockTeardownUnmaps(t *testing.T) {
 	DeleteMPool(mp)
 	require.Equal(t, mappings, liveMappings())
 	require.Panics(t, func() { mp.Munmap(bs) })
+}
+
+// A reserved mapping takes nothing from a pool or the global cap, and the two
+// kinds of mapping cannot be released as each other.
+func TestMmapReserved(t *testing.T) {
+	mp := MustNewNoLock("mmap-reserved")
+	deletePool := cleanupOnce(t, func() { DeleteMPool(mp) })
+	mappings, used := liveMappings(), globalOffHeapUsed.Load()
+	const n = 1 << 18 // 2 MiB
+	words, err := MmapReserved[uint64](n)
+	require.NoError(t, err)
+	unmap := cleanupOnce(t, func() { MunmapReserved(words[:1]) })
+	require.Len(t, words, n)
+	require.Equal(t, n, cap(words))
+	if huge := HugePageSize(); huge > 0 && huge <= 8*n {
+		require.Zero(t, reflect.ValueOf(words).Pointer()%uintptr(huge))
+	}
+	for _, w := range words {
+		require.Zero(t, w)
+	}
+	words[n-1] = 1
+	require.Equal(t, mappings+1, liveMappings())
+	require.Equal(t, used, globalOffHeapUsed.Load())
+	require.Panics(t, func() { MunmapSlice(mp, words) })
+	require.Panics(t, func() { MunmapReserved(words[1:]) })
+	require.Equal(t, mappings+1, liveMappings(), "a refused release changes nothing")
+
+	pooled, err := MmapSlice[uint64](n, mp)
+	require.NoError(t, err)
+	require.Panics(t, func() { MunmapReserved(pooled) })
+	// The teardown of a pool unmaps its own regions only.
+	deletePool()
+	require.Equal(t, mappings+1, liveMappings())
+	require.EqualValues(t, 1, words[n-1])
+
+	unmap()
+	require.Equal(t, mappings, liveMappings())
+	require.Panics(t, func() { MunmapReserved(words) })
+	MunmapReserved[uint64](nil)
+	none, err := MmapReserved[uint64](0)
+	require.NoError(t, err)
+	require.Nil(t, none)
+	_, err = MmapReserved[uint64](-1)
+	require.Error(t, err)
+}
+
+// A wrong release is reported outside the registry's lock, which the reporter
+// may need.
+func TestMunmapReportsUnlocked(t *testing.T) {
+	reports := 0
+	previous := errutil.GetReportErrorFunc()
+	t.Cleanup(func() { errutil.SetErrorReporter(previous) })
+	errutil.SetErrorReporter(func(context.Context, error, int) {
+		reports++
+		MappedRegions()
+	})
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		MunmapReserved(make([]byte, 1))
+	}()
+	select {
+	case r := <-done:
+		require.NotNil(t, r)
+		require.Equal(t, 1, reports)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the report waits for the registry's lock")
+	}
 }
