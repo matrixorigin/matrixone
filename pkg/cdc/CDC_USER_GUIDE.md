@@ -3518,12 +3518,26 @@ Check with the [lag monitoring query](#check-synchronization-lag).
 A: No, drop is permanent. You must create a new task. Consider pause instead for temporary stops.
 
 **Q: How do I handle schema changes?**  
-A: 
-1. Pause CDC task
-2. Apply DDL to both source and target
-3. Resume CDC task
+A: Use the pause, DDL, and resume workflow only when CDC supports the
+planned schema change for your specific source and target combination.
+Afterward, verify that the schemas and data match and that subsequent
+changes reach the target.
 
-Or drop and create new task.
+If the task enters `failed` and reports `CDC source generation changed` and
+`explicit target rebuild is required`, replication has failed. The original
+target may still contain stale rows. Do not assume that resuming the task
+restores consistency.
+
+In the [MatrixOne-to-MatrixOne retest](https://github.com/matrixorigin/matrixone/issues/30512#issuecomment-7684946196),
+tasks failed explicitly after `ADD COLUMN`, `TRUNCATE`, and same-name table
+recreation during active replication. Only `ADD COLUMN` had a separate
+recovery check. A new table-level task replicated to a new database on the
+same target server. Recovery after the other two changes, PITR, coordinated
+DDL on both sides, and in-place resume were not tested.
+
+If you use a new target, keep the original for comparison. Before switching,
+verify the new schema and snapshot against the source and confirm that
+subsequent inserts, updates, and deletes replicate.
 
 ### Metrics Questions
 

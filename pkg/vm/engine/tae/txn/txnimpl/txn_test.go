@@ -2062,3 +2062,36 @@ func TestPrePrepareDedupRangeCoverage(t *testing.T) {
 		})
 	}
 }
+
+func TestIncrementalDedupRejectsPartialRowIDs(t *testing.T) {
+	const limit = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), limit, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	pool := vector.NewVectorPool(t.Name(), 4, vector.WithMPool(mp))
+	defer pool.Destory()
+	schema := catalog.MockSchemaAll(3, 2)
+	entry := catalog.MockStaloneTableEntry(1, schema)
+	table := newBaseTable(schema, false, &txnTable{entry: entry, store: &txnStore{rt: dbutils.NewRuntime(dbutils.WithRuntimeSmallPool(pool))}})
+	keys := vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator)
+	defer vector.ReleaseVector(keys)
+	keys.MustAppendValue(int64(42), false)
+	held, err := mp.Alloc(limit-int(mp.CurrNB()), true)
+	require.NoError(t, err)
+	from := types.BuildTS(2, 0)
+	ids, err := table.incrementalGetRowsByPK(t.Context(), keys, from, from.Next(), dedupMetricPrePrepare)
+	mp.Free(held)
+	if ids != nil {
+		defer vector.ReleaseVector(ids)
+		t.Fatalf("keys=%d IDs=%d err=%v", keys.Length(), ids.Length(), err)
+	}
+	require.Error(t, err)
+	used, _ := pool.Used(false)
+	require.Zero(t, used)
+	ids, err = table.incrementalGetRowsByPK(t.Context(), keys, from, from.Next(), dedupMetricPrePrepare)
+	require.NoError(t, err)
+	defer vector.ReleaseVector(ids)
+	require.Equal(t, keys.Length(), ids.Length())
+	require.True(t, ids.IsNull(0))
+}

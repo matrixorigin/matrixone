@@ -693,13 +693,9 @@ func (tbl *baseTable) incrementalGetRowsByPK(ctx context.Context, pks *vector.Ve
 			rowIDs = nil
 		}
 	}()
-	vector.AppendMultiFixed[types.Rowid](
-		rowIDs,
-		types.EmptyRowid,
-		true,
-		pks.Length(),
-		rowIDs.MPool(),
-	)
+	if err = vector.AppendMultiFixed(rowIDs, types.EmptyRowid, true, pks.Length(), rowIDs.MPool()); err != nil {
+		return
+	}
 	err = foreachIncrementalObjectInPhase(snapshot, tbl.isTombstone, from, to, metricPhase, func(obj *catalog.ObjectEntry) error {
 		if isEmptyDroppedAppendableObject(obj) {
 			return nil

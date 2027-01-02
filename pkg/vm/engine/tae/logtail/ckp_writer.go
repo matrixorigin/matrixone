@@ -822,22 +822,7 @@ func syncTableIDBatch(
 	historyKnown bool,
 	err error,
 ) {
-	dataFactory := ioutil.NewFSinkerImplFactory(
-		TableIDSeqnums,
-		-1,
-		false,
-		false,
-		0,
-	)
-	sinker := ioutil.NewSinker(
-		-1,
-		TableIDAttrs,
-		TableIDTypes,
-		dataFactory,
-		mp,
-		fs,
-		ioutil.WithMemorySizeThreshold(sinkerThreshold),
-	)
+	sinker := newTableIDSinker(sinkerThreshold, mp, fs)
 	defer sinker.Close()
 	transferred := false
 	defer func() {
@@ -878,25 +863,13 @@ func syncTableIDBatch(
 						tableBatchEnd = ends[i]
 					}
 				}
+				continue
 			}
 			if ends[i].LT(&minTS) {
 				continue
 			}
-			if tableIDs[i] == CKPTableIDBatch_SpecialTableID {
-				continue
-			}
-			vector.AppendFixed(bat.Vecs[0], accountIDs[i], false, mp)
-			vector.AppendFixed(bat.Vecs[1], dbIDs[i], false, mp)
-			vector.AppendFixed(bat.Vecs[2], tableIDs[i], false, mp)
-			vector.AppendFixed(bat.Vecs[3], starts[i], false, mp)
-			vector.AppendFixed(bat.Vecs[4], ends[i], false, mp)
-			bat.SetRowCount(bat.Vecs[0].Length())
-
-			if bat.RowCount() >= BatchRowCountThreshold {
-				if err := sinker.Write(ctx, bat); err != nil {
-					return err
-				}
-				bat.CleanOnlyData()
+			if err := appendTableIDRow(ctx, sinker, bat, mp, accountIDs[i], dbIDs[i], tableIDs[i], starts[i], ends[i]); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -1027,17 +1000,8 @@ func syncTableIDBatch(
 			if tid == CKPTableIDBatch_SpecialTableID {
 				panic("logic error")
 			}
-			vector.AppendFixed(bat.Vecs[0], info.account, false, mp)
-			vector.AppendFixed(bat.Vecs[1], info.dbid, false, mp)
-			vector.AppendFixed(bat.Vecs[2], tid, false, mp)
-			vector.AppendFixed(bat.Vecs[3], info.start, false, mp)
-			vector.AppendFixed(bat.Vecs[4], info.end, false, mp)
-			bat.SetRowCount(bat.Vecs[0].Length())
-			if bat.RowCount() >= BatchRowCountThreshold {
-				if err = sinker.Write(ctx, bat); err != nil {
-					return
-				}
-				bat.CleanOnlyData()
+			if err = appendTableIDRow(ctx, sinker, bat, mp, info.account, info.dbid, tid, info.start, info.end); err != nil {
+				return
 			}
 		}
 
@@ -1069,15 +1033,74 @@ func syncTableIDBatch(
 	}
 
 	if hasPreviousHistory {
-		vector.AppendFixed(bat.Vecs[0], uint32(0), false, mp)
-		vector.AppendFixed(bat.Vecs[1], uint64(0), false, mp)
-		vector.AppendFixed(bat.Vecs[2], uint64(0), false, mp)
-		vector.AppendFixed(bat.Vecs[3], tableBatchStart, false, mp)
-		vector.AppendFixed(bat.Vecs[4], tableBatchEnd, false, mp)
+		if err = appendTableIDRow(ctx, sinker, bat, mp, 0, 0, CKPTableIDBatch_SpecialTableID, tableBatchStart, tableBatchEnd); err != nil {
+			return
+		}
+	}
+
+	locations, err = finishTableIDBatch(ctx, sinker, bat)
+	if err != nil {
+		return
+	}
+	historyStart = tableBatchStart
+	historyEnd = tableBatchEnd
+	historyKnown = hasPreviousHistory
+	transferred = true
+	return
+}
+
+func newTableIDSinker(sinkerThreshold int, mp *mpool.MPool, fs fileservice.FileService) *ioutil.Sinker {
+	dataFactory := ioutil.NewFSinkerImplFactory(
+		TableIDSeqnums,
+		-1,
+		false,
+		false,
+		0,
+	)
+	return ioutil.NewSinker(
+		-1,
+		TableIDAttrs,
+		TableIDTypes,
+		dataFactory,
+		mp,
+		fs,
+		ioutil.WithMemorySizeThreshold(sinkerThreshold),
+	)
+}
+
+// The batch is private to this build. Any failed column aborts the build and
+// its caller discards the batch, so only complete rows can reach the sinker.
+func appendTableIDRow(
+	ctx context.Context, sinker *ioutil.Sinker, bat *batch.Batch, mp *mpool.MPool,
+	account uint32, dbID, tableID uint64, start, end types.TS,
+) error {
+	if err := vector.AppendFixed(bat.Vecs[0], account, false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(bat.Vecs[1], dbID, false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(bat.Vecs[2], tableID, false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(bat.Vecs[3], start, false, mp); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(bat.Vecs[4], end, false, mp); err != nil {
+		return err
 	}
 
 	bat.SetRowCount(bat.Vecs[0].Length())
+	if bat.RowCount() >= BatchRowCountThreshold {
+		if err := sinker.Write(ctx, bat); err != nil {
+			return err
+		}
+		bat.CleanOnlyData()
+	}
+	return nil
+}
 
+func finishTableIDBatch(ctx context.Context, sinker *ioutil.Sinker, bat *batch.Batch) (locations objectio.LocationSlice, err error) {
 	if bat.RowCount() > 0 {
 		if err = sinker.Write(ctx, bat); err != nil {
 			return
@@ -1098,10 +1121,6 @@ func syncTableIDBatch(
 		location.SetID(uint16(file.BlkCnt()))
 		locations.Append(location)
 	}
-	historyStart = tableBatchStart
-	historyEnd = tableBatchEnd
-	historyKnown = hasPreviousHistory
-	transferred = true
 	return
 }
 
@@ -1113,66 +1132,17 @@ func MockTableIDBatch(
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) (locations objectio.LocationSlice, err error) {
-	dataFactory := ioutil.NewFSinkerImplFactory(
-		TableIDSeqnums,
-		-1,
-		false,
-		false,
-		0,
-	)
-	sinker := ioutil.NewSinker(
-		-1,
-		TableIDAttrs,
-		TableIDTypes,
-		dataFactory,
-		mp,
-		fs,
-		ioutil.WithMemorySizeThreshold(sinkerThreshold),
-	)
+	sinker := newTableIDSinker(sinkerThreshold, mp, fs)
 	defer sinker.Close()
 	bat := batch.NewWithTypes(TableIDTypes, mp)
 	defer bat.Clean(mp)
-
 	for i := 0; i < rowCount; i++ {
-		vector.AppendFixed(bat.Vecs[0], uint32(0), false, mp)
-		vector.AppendFixed(bat.Vecs[1], uint64(3000), false, mp)
-		vector.AppendFixed(bat.Vecs[2], uint64(1000+i), false, mp)
-		vector.AppendFixed(bat.Vecs[3], start, false, mp)
-		vector.AppendFixed(bat.Vecs[4], end, false, mp)
-		bat.SetRowCount(bat.Vecs[0].Length())
-		if bat.RowCount() >= BatchRowCountThreshold {
-			if err = sinker.Write(ctx, bat); err != nil {
-				return
-			}
-			bat.CleanOnlyData()
+		if err = appendTableIDRow(ctx, sinker, bat, mp, 0, 3000, uint64(1000+i), start, end); err != nil {
+			return
 		}
 	}
-
-	vector.AppendFixed(bat.Vecs[0], uint32(0), false, mp)
-	vector.AppendFixed(bat.Vecs[1], uint64(0), false, mp)
-	vector.AppendFixed(bat.Vecs[2], uint64(0), false, mp)
-	vector.AppendFixed(bat.Vecs[3], start, false, mp)
-	vector.AppendFixed(bat.Vecs[4], end, false, mp)
-	bat.SetRowCount(bat.Vecs[0].Length())
-
-	if err = sinker.Write(ctx, bat); err != nil {
+	if err = appendTableIDRow(ctx, sinker, bat, mp, 0, 0, CKPTableIDBatch_SpecialTableID, start, end); err != nil {
 		return
 	}
-
-	if err = sinker.Sync(ctx); err != nil {
-		return
-	}
-
-	files, inMems := sinker.GetResult()
-
-	if len(inMems) > 0 {
-		panic("logic error")
-	}
-
-	for _, file := range files {
-		location := file.ObjectLocation()
-		location.SetID(uint16(file.BlkCnt()))
-		locations.Append(location)
-	}
-	return
+	return finishTableIDBatch(ctx, sinker, bat)
 }
