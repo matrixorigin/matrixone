@@ -59,6 +59,10 @@ ai_one  ¦  CREATE TABLE `ai_one` (
   `extra` int DEFAULT NULL,
   PRIMARY KEY (`id`)
 ) AUTO_ID_CACHE=1
+insert into ai_one(v) values(51);
+select id,v,extra from ai_one where v=51;
+➤ id[-5,64,0]  ¦  v[4,32,0]  ¦  extra[4,32,0]  𝄀
+201  ¦  51  ¦  null
 create table ai_like like ai_one;
 show create table ai_like;
 ➤ Table[12,7,0]  ¦  Create Table[12,154,0]  𝄀
@@ -84,7 +88,7 @@ ai_clone  ¦  CREATE TABLE `ai_clone` (
 insert into ai_clone(v) values(60);
 select id,v from ai_clone where v=60;
 ➤ id[-5,64,0]  ¦  v[4,32,0]  𝄀
-201  ¦  60
+202  ¦  60
 truncate table ai_one;
 show create table ai_one;
 ➤ Table[12,6,0]  ¦  Create Table[12,153,0]  𝄀
@@ -98,6 +102,10 @@ insert into ai_one(v) values(1);
 select id,v from ai_one;
 ➤ id[-5,64,0]  ¦  v[4,32,0]  𝄀
 1  ¦  1
+insert into ai_one(v) values(2);
+select count(*), count(distinct id), count(extra) from ai_one where v in (1,2);
+➤ count(*)[-5,64,0]  ¦  count(distinct id)[-5,64,0]  ¦  count(extra)[-5,64,0]  𝄀
+2  ¦  2  ¦  0
 set auto_increment_increment=3;
 set auto_increment_offset=2;
 create table ai_series(id bigint auto_increment primary key) auto_increment=10 auto_id_cache=1;
