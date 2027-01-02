@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -31,6 +32,7 @@ import (
 
 func TestFloatArrayComparisonSignedZero(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	neg := math.Copysign(0, -1)
 	for _, inputs := range [][]FunctionTestInput{
@@ -59,6 +61,7 @@ func TestFloatArrayComparisonSignedZero(t *testing.T) {
 func testInlineFloatEquality[T float32 | float64](t *testing.T, oid types.T, maxDim int) {
 	t.Helper()
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	neg := T(math.Copysign(0, -1))
 	for dim := 1; dim <= maxDim; dim++ {
@@ -96,6 +99,7 @@ func TestInlineFloatArrayEquality(t *testing.T) {
 
 func TestBitNotEqual(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	requireFunction(t, proc, notEqualFn, wantColumn(types.T_bool, []bool{false, true, false}, 2),
 		inputColumn(types.T_bit, []uint64{0, math.MaxUint64, 1}, 2),
