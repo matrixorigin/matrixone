@@ -15,76 +15,42 @@
 package dashboard
 
 import (
-	"context"
-
 	"github.com/K-Phoen/grabana/axis"
 	"github.com/K-Phoen/grabana/dashboard"
 )
 
-func (c *DashboardCreator) initTraceDashboard() error {
-	folder, err := c.createFolder(c.folderName)
-	if err != nil {
-		return err
+func (c *DashboardCreator) initTraceDashboard() (string, []dashboard.Option) {
+	return "Trace Metrics", []dashboard.Option{
+		//c.initTraceDurationRow(),
+		c.initTraceCollectorOverviewRow(),
+		c.initTraceMoLoggerExportDataRow(),
+		c.initCronTaskRow(),
+		c.initCUStatusRow(),
+		c.initLogMessageRow(),
 	}
-
-	build, err := dashboard.New(
-		"Trace Metrics",
-		c.withRowOptions(
-			//c.initTraceDurationRow(),
-			c.initTraceCollectorOverviewRow(),
-			c.initTraceMoLoggerExportDataRow(),
-			c.initCronTaskRow(),
-			c.initCUStatusRow(),
-			c.initLogMessageRow(),
-		)...)
-	if err != nil {
-		return err
-	}
-	_, err = c.cli.UpsertDashboard(context.Background(), folder, build)
-	return err
 }
 
 func (c *DashboardCreator) initTraceMoLoggerExportDataRow() dashboard.Option {
 
 	// export data bytes
 	panels := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter(`mo_trace_mologger_export_data_bytes_bucket`, `type="csv"`),
-			c.getMetricWithFilter(`mo_trace_mologger_export_data_bytes_bucket`, `type="sql"`),
+		[]series{
+			{c.getMetricWithFilter(`mo_trace_mologger_export_data_bytes_bucket`, `type="csv"`), "csv"},
+			{c.getMetricWithFilter(`mo_trace_mologger_export_data_bytes_bucket`, `type="sql"`), "sql"},
 		},
-		[]string{
-			"csv",
-			"sql",
-		},
-		[]float64{0.50, 0.99},
-		[]float32{3, 3},
-		axis.Unit("bytes"),
-		axis.Min(0),
+		[]float64{0.50, 0.99}, 3, axis.Unit("bytes"), axis.Min(0),
 	)
 
 	// export files count
-	panels = append(panels, c.withMultiGraph(
-		"files (per minute)",
-		3,
-		[]string{
-			`60 * sum(rate(` + c.getMetricWithFilter("mo_trace_mologger_export_data_bytes_count", "") + `[$__rate_interval])) by (type)`,
-		},
-		[]string{
-			"{{type}}",
-		}),
+	panels = append(panels, c.withMultiGraph("files (per minute)", 3,
+		[]series{{`60 * sum(rate(` + c.getMetricWithFilter("mo_trace_mologger_export_data_bytes_count", "") + `[$__rate_interval])) by (type)`, "{{type}}"}}),
 	)
 
 	// ETLMerge files count
-	panels = append(panels, c.withMultiGraph(
-		"ETLMerge files (per 15s)",
-		3,
-		[]string{
-			`sum(delta(` + c.getMetricWithFilter("mo_trace_etl_merge_total", "") + `[$interval:15s]))`,
-			`sum(delta(` + c.getMetricWithFilter("mo_trace_etl_merge_total", `type=~".+"`) + `[$interval:15s])) by (type)`,
-		},
-		[]string{
-			"total",
-			"{{ type }}",
+	panels = append(panels, c.withMultiGraph("ETLMerge files (per 15s)", 3,
+		[]series{
+			{`sum(delta(` + c.getMetricWithFilter("mo_trace_etl_merge_total", "") + `[$interval:15s]))`, "total"},
+			{`sum(delta(` + c.getMetricWithFilter("mo_trace_etl_merge_total", `type=~".+"`) + `[$interval:15s])) by (type)`, "{{ type }}"},
 		}),
 	)
 
@@ -97,180 +63,83 @@ func (c *DashboardCreator) initTraceMoLoggerExportDataRow() dashboard.Option {
 func (c *DashboardCreator) initTraceCollectorOverviewRow() dashboard.Option {
 
 	panelP00Cost := c.getMultiHistogram(
-		[]string{
-			c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="collect"`),
-			c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="consume"`),
-			c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="consume_delay"`),
-			c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="generate_awake"`),
-			c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="generate_awake_discard"`),
-			c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="generate_delay"`),
-			c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="generate"`),
-			c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="generate_discard"`),
-			c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="export"`),
+		[]series{
+			{c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="collect"`), "collect"},
+			{c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="consume"`), "consume"},
+			{c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="consume_delay"`), "consume_delay"},
+			{c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="generate_awake"`), "generate_awake"},
+			{c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="generate_awake_discard"`), "generate_awake_discard"},
+			{c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="generate_delay"`), "generate_delay"},
+			{c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="generate"`), "generate"},
+			{c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="generate_discard"`), "generate_discard"},
+			{c.getMetricWithFilter(`mo_trace_collector_duration_seconds_bucket`, `type="export"`), "export"},
 		},
-		[]string{
-			"collect",
-			"consume",
-			"consume_delay",
-			"generate_awake",
-			"generate_awake_discard",
-			"generate_delay",
-			"generate",
-			"generate_discard",
-			"export",
-		},
-		[]float64{0.50, 0.99},
-		[]float32{3, 3},
-		axis.Unit("s"),
-		axis.Min(0))
+		[]float64{0.50, 0.99}, 3, axis.Unit("s"), axis.Min(0))
 
 	return dashboard.Row(
 		"Collector Overview",
 
 		// ------------- next row ------------
-		c.withMultiGraph(
-			"rate (sum)",
-			3,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="collect"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="consume"`) + `[$interval]))`,
-			},
-			[]string{
-				"collect",
-				"consume",
+		c.withMultiGraph("rate (sum)", 3,
+			[]series{
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="collect"`) + `[$interval]))`, "collect"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="consume"`) + `[$interval]))`, "consume"},
 			}),
 
-		c.withMultiGraph(
-			"rate (sum) - no collect",
-			3,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="generate_awake"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="generate_awake_discard"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="generate_delay"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="generate"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="generate_discard"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="export"`) + `[$interval]))`,
-			},
-			[]string{
-				"generate_awake",
-				"generate_awake_discard",
-				"generate_delay",
-				"generate",
-				"generate_discard",
-				"export",
+		c.withMultiGraph("rate (sum) - no collect", 3,
+			[]series{
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="generate_awake"`) + `[$interval]))`, "generate_awake"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="generate_awake_discard"`) + `[$interval]))`, "generate_awake_discard"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="generate_delay"`) + `[$interval]))`, "generate_delay"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="generate"`) + `[$interval]))`, "generate"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="generate_discard"`) + `[$interval]))`, "generate_discard"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="export"`) + `[$interval]))`, "export"},
 			}),
 
 		panelP00Cost[0], // P50
 		panelP00Cost[1], // P99
 
 		// ------------- next row ------------
-		c.withMultiGraph(
-			"MoLogger Consume - Rate",
-			3,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="consume"`) + `[$interval:1m]))`,
-			},
-			[]string{
-				"comsume",
-			}),
-		c.withMultiGraph(
-			"MoLogger Consume - Check Cost (avg)",
-			3,
-			[]string{
-				`sum(delta(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_sum", `type="consume_delay"`) + `[$interval:1m]))` +
-					`/` +
-					`sum(delta(` + c.getMetricWithFilter("mo_trace_collector_status_total", "") + `[$interval:1m]))`,
-			},
-			[]string{
-				"{{ type }}",
-			},
+		c.withMultiGraph("MoLogger Consume - Rate", 3,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_count", `type="consume"`) + `[$interval:1m]))`, "comsume"}}),
+		c.withMultiGraph("MoLogger Consume - Check Cost (avg)", 3,
+			[]series{{`sum(delta(` + c.getMetricWithFilter("mo_trace_collector_duration_seconds_sum", `type="consume_delay"`) + `[$interval:1m]))` + `/` + `sum(delta(` + c.getMetricWithFilter("mo_trace_collector_status_total", "") + `[$interval:1m]))`, "{{ type }}"}},
 			axis.Unit("s"),
 		),
-		c.withMultiGraph(
-			"MoLogger Consume - Check result",
-			3,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_status_total", "") + `[$interval:1m])) by(type)`,
-			},
-			[]string{
-				"{{ type }}",
-			}),
-		c.withMultiGraph(
-			"MOLogger error count",
-			3,
-			[]string{
-				`sum(delta(` + c.getMetricWithFilter("mo_trace_mologger_error_total", "") + `[$interval:1m])) by (type)`,
-			},
-			[]string{"{{ type }}"}),
+		c.withMultiGraph("MoLogger Consume - Check result", 3,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_status_total", "") + `[$interval:1m])) by(type)`, "{{ type }}"}}),
+		c.withMultiGraph("MOLogger error count", 3,
+			[]series{{`sum(delta(` + c.getMetricWithFilter("mo_trace_mologger_error_total", "") + `[$interval:1m])) by (type)`, "{{ type }}"}}),
 
 		// ------------- next row ------------
-		c.withMultiGraph(
-			"Collect hung (1ms/op)",
-			3,
+		c.withMultiGraph("Collect hung (1ms/op)", 3,
 			// try interval: 1ms
-			[]string{
-				`sum(delta(` + c.getMetricWithFilter("mo_trace_collector_collect_hung_total", "") + `[$interval:1m])) by (type, reason)`,
-			},
-			[]string{"{{ type }} / {{reason}}"},
+			[]series{{`sum(delta(` + c.getMetricWithFilter("mo_trace_collector_collect_hung_total", "") + `[$interval:1m])) by (type, reason)`, "{{ type }} / {{reason}}"}},
 			axis.Unit("ms"),
 		),
-		c.withMultiGraph(
-			"Discard Count",
-			3,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_discard_total", `type="statement_info"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_discard_total", `type="rawlog"`) + `[$interval]))`,
-				`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_discard_total", `type="metric"`) + `[$interval]))`,
-			},
-			[]string{
-				"statement_info",
-				"rawlog",
-				"metric",
+		c.withMultiGraph("Discard Count", 3,
+			[]series{
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_discard_total", `type="statement_info"`) + `[$interval]))`, "statement_info"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_discard_total", `type="rawlog"`) + `[$interval]))`, "rawlog"},
+				{`sum(rate(` + c.getMetricWithFilter("mo_trace_collector_discard_total", `type="metric"`) + `[$interval]))`, "metric"},
 			}),
-		c.withMultiGraph(
-			"Discard item Total",
-			3,
-			[]string{
-				`sum(delta(` + c.getMetricWithFilter("mo_trace_collector_discard_item_total", "") + `[$interval:1m])) by (type)`,
-			},
-			[]string{"{{ type }}"}),
-		c.withMultiGraph(
-			"Generate Aggregated Records (count)",
-			3,
-			[]string{
-				`sum(delta(` + c.getMetricWithFilter("mo_trace_mologger_aggr_total", ``) + `[$interval])) by (type)`,
-			},
-			[]string{
-				"{{ type }}",
-			},
+		c.withMultiGraph("Discard item Total", 3,
+			[]series{{`sum(delta(` + c.getMetricWithFilter("mo_trace_collector_discard_item_total", "") + `[$interval:1m])) by (type)`, "{{ type }}"}}),
+		c.withMultiGraph("Generate Aggregated Records (count)", 3,
+			[]series{{`sum(delta(` + c.getMetricWithFilter("mo_trace_mologger_aggr_total", ``) + `[$interval])) by (type)`, "{{ type }}"}},
 		),
 
 		// ------------- next row ------------
-		c.withMultiGraph(
-			"Collector Buffer Action (per minute)",
-			9,
-			[]string{
-				`60 * sum(rate(` + c.getMetricWithFilter("mo_trace_mologger_buffer_action_total", ``) + `[$interval])) by (type)`,
-				`60 * sum(rate(` + c.getMetricWithFilter("mo_trace_collector_content_queue_length", ``) + `[$interval])) by (type)`,
-				`60 * sum(rate(` + c.getMetricWithFilter("mo_trace_collector_queue_length", `type="content"`) + `[$interval])) by (type)`,
-				`60 * sum(rate(` + c.getMetricWithFilter("mo_trace_collector_signal_total", ``) + `[$interval])) by (type, reason)`,
-			},
-			[]string{
-				"{{ type }}",
-				"release / {{ type }}",
-				"alloc / {{ type }}",
-				"signal / {{ type }} / {{reason}}",
+		c.withMultiGraph("Collector Buffer Action (per minute)", 9,
+			[]series{
+				{`60 * sum(rate(` + c.getMetricWithFilter("mo_trace_mologger_buffer_action_total", ``) + `[$interval])) by (type)`, "{{ type }}"},
+				{`60 * sum(rate(` + c.getMetricWithFilter("mo_trace_collector_content_queue_length", ``) + `[$interval])) by (type)`, "release / {{ type }}"},
+				{`60 * sum(rate(` + c.getMetricWithFilter("mo_trace_collector_queue_length", `type="content"`) + `[$interval])) by (type)`, "alloc / {{ type }}"},
+				{`60 * sum(rate(` + c.getMetricWithFilter("mo_trace_collector_signal_total", ``) + `[$interval])) by (type, reason)`, "signal / {{ type }} / {{reason}}"},
 			},
 		),
-		c.withMultiGraph(
-			"Collector Queue Length",
-			3,
-			[]string{
-				`sum(` + c.getMetricWithFilter("mo_trace_collector_queue_length", ``) + `) by (type)`,
-			},
-			[]string{
-				"{{ type }}",
-			},
+		c.withMultiGraph("Collector Queue Length", 3,
+			[]series{{`sum(` + c.getMetricWithFilter("mo_trace_collector_queue_length", ``) + `) by (type)`, "{{ type }}"}},
 		),
 
 		// ------------- next row ------------
@@ -280,63 +149,30 @@ func (c *DashboardCreator) initTraceCollectorOverviewRow() dashboard.Option {
 func (c *DashboardCreator) initCUStatusRow() dashboard.Option {
 	return dashboard.Row(
 		"CU Status",
-		c.withMultiGraph(
-			"Negative CU status",
-			6,
-			[]string{
-				`sum(delta(` + c.getMetricWithFilter("mo_trace_negative_cu_total", "") + `[$interval:1m])) by (type)`,
-			},
-			[]string{"{{ type }}"}),
+		c.withMultiGraph("Negative CU status", 6,
+			[]series{{`sum(delta(` + c.getMetricWithFilter("mo_trace_negative_cu_total", "") + `[$interval:1m])) by (type)`, "{{ type }}"}}),
 	)
 }
 
 func (c *DashboardCreator) initCronTaskRow() dashboard.Option {
 	return dashboard.Row(
 		"CronTask StorageUsage",
-		c.withMultiGraph(
-			"Check Count",
-			3,
-			[]string{
-				`sum(delta(` + c.getMetricWithFilter("mo_trace_check_storage_usage_total", `type="all"`) + `[$interval:1m])) by (type)`,
-				`sum(delta(` + c.getMetricWithFilter("mo_trace_check_storage_usage_total", `type="new"`) + `[$interval:1m])) by (type)`,
-			},
-			[]string{
-				"check_all",
-				"check_new",
+		c.withMultiGraph("Check Count", 3,
+			[]series{
+				{`sum(delta(` + c.getMetricWithFilter("mo_trace_check_storage_usage_total", `type="all"`) + `[$interval:1m])) by (type)`, "check_all"},
+				{`sum(delta(` + c.getMetricWithFilter("mo_trace_check_storage_usage_total", `type="new"`) + `[$interval:1m])) by (type)`, "check_new"},
 			}),
-		c.withMultiGraph(
-			"New Account Count",
-			3,
-			[]string{
-				`sum(delta(` + c.getMetricWithFilter("mo_trace_check_storage_usage_total", `type="inc"`) + `[$interval:1m])) by (type)`,
-			},
-			[]string{
-				"new_inc",
-			}),
+		c.withMultiGraph("New Account Count", 3,
+			[]series{{`sum(delta(` + c.getMetricWithFilter("mo_trace_check_storage_usage_total", `type="inc"`) + `[$interval:1m])) by (type)`, "new_inc"}}),
 	)
 }
 
 func (c *DashboardCreator) initLogMessageRow() dashboard.Option {
 	return dashboard.Row(
 		"Log Status",
-		c.withMultiGraph(
-			"Row Count (rate)",
-			6,
-			[]string{
-				`sum(rate(` + c.getMetricWithFilter("mo_log_message_count", ``) + `[$interval])) by (pod, type)`,
-			},
-			[]string{
-				"{{ pod }} / {{type}}",
-				"check_new",
-			}),
-		c.withMultiGraph(
-			"Too Long (count)",
-			6,
-			[]string{
-				`sum(delta(` + c.getMetricWithFilter("mo_trace_mologger_log_too_long_total", ``) + `[$interval])) by (type)`,
-			},
-			[]string{
-				"{{ type }}",
-			}),
+		c.withMultiGraph("Row Count (rate)", 6,
+			[]series{{`sum(rate(` + c.getMetricWithFilter("mo_log_message_count", ``) + `[$interval])) by (pod, type)`, "{{ pod }} / {{type}}"}}),
+		c.withMultiGraph("Too Long (count)", 6,
+			[]series{{`sum(delta(` + c.getMetricWithFilter("mo_trace_mologger_log_too_long_total", ``) + `[$interval])) by (type)`, "{{ type }}"}}),
 	)
 }

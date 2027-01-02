@@ -15,55 +15,31 @@
 package dashboard
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/K-Phoen/grabana/dashboard"
 	"github.com/K-Phoen/grabana/timeseries"
 )
 
-func (c *DashboardCreator) initGCDashboard() error {
-	folder, err := c.createFolder(c.folderName)
-	if err != nil {
-		return err
+func (c *DashboardCreator) initGCDashboard() (string, []dashboard.Option) {
+	return "GC Metrics", []dashboard.Option{
+		c.initGCExecutionRow(),
+		c.initGCFileDeletionRow(),
+		c.initGCDurationMainRow(),
+		c.initGCDurationMergeRow(),
+		c.initGCCheckpointStatsRow(),
 	}
-
-	build, err := dashboard.New(
-		"GC Metrics",
-		c.withRowOptions(
-			c.initGCExecutionRow(),
-			c.initGCFileDeletionRow(),
-			c.initGCDurationMainRow(),
-			c.initGCDurationMergeRow(),
-			c.initGCCheckpointStatsRow(),
-		)...)
-
-	if err != nil {
-		return err
-	}
-	_, err = c.cli.UpsertDashboard(context.Background(), folder, build)
-	return err
 }
 
 func (c *DashboardCreator) initGCExecutionRow() dashboard.Option {
 	return dashboard.Row(
 		"GC Execution Metrics",
-		c.getTimeSeries(
-			"GC Execution Success",
-			[]string{fmt.Sprintf(
-				"sum(increase(%s[$interval])) by (type)",
-				c.getMetricWithFilter(`mo_gc_execution_total`, `status="success"`),
-			)},
-			[]string{"{{ type }}"},
+		c.getTimeSeries("GC Execution Success",
+			[]series{{fmt.Sprintf("sum(increase(%s[$interval])) by (type)", c.getMetricWithFilter(`mo_gc_execution_total`, `status="success"`)), "{{ type }}"}},
 			timeseries.Span(6),
 		),
-		c.getTimeSeries(
-			"GC Execution Errors",
-			[]string{fmt.Sprintf(
-				"sum(increase(%s[$interval])) by (type)",
-				c.getMetricWithFilter(`mo_gc_execution_total`, `status="error"`),
-			)},
-			[]string{"{{ type }}"},
+		c.getTimeSeries("GC Execution Errors",
+			[]series{{fmt.Sprintf("sum(increase(%s[$interval])) by (type)", c.getMetricWithFilter(`mo_gc_execution_total`, `status="error"`)), "{{ type }}"}},
 			timeseries.Span(6),
 		),
 	)
@@ -72,13 +48,8 @@ func (c *DashboardCreator) initGCExecutionRow() dashboard.Option {
 func (c *DashboardCreator) initGCFileDeletionRow() dashboard.Option {
 	return dashboard.Row(
 		"GC File Deletion Metrics",
-		c.getTimeSeries(
-			"Files Deleted",
-			[]string{fmt.Sprintf(
-				"sum(increase(%s[$interval])) by (type)",
-				c.getMetricWithFilter(`mo_gc_file_deletion_total`, ``),
-			)},
-			[]string{"{{ type }}"},
+		c.getTimeSeries("Files Deleted",
+			[]series{{fmt.Sprintf("sum(increase(%s[$interval])) by (type)", c.getMetricWithFilter(`mo_gc_file_deletion_total`, ``)), "{{ type }}"}},
 			timeseries.Span(12),
 		),
 	)
@@ -87,24 +58,21 @@ func (c *DashboardCreator) initGCFileDeletionRow() dashboard.Option {
 func (c *DashboardCreator) initGCDurationMainRow() dashboard.Option {
 	return dashboard.Row(
 		"GC Duration Metrics - Main Operations",
-		c.getPercentHist(
-			"GC Checkpoint Total Duration",
+		c.getPercentHist("GC Checkpoint Total Duration",
 			c.getMetricWithFilter(`mo_gc_duration_seconds_bucket`, `type="checkpoint",phase="total"`),
-			[]float64{0.50, 0.8, 0.90, 0.99},
+			standardPercentiles(),
 			SpanNulls(true),
 			timeseries.Span(4),
 		),
-		c.getPercentHist(
-			"GC Soft GC Duration (Filter)",
+		c.getPercentHist("GC Soft GC Duration (Filter)",
 			c.getMetricWithFilter(`mo_gc_duration_seconds_bucket`, `type="checkpoint",phase="filter"`),
-			[]float64{0.50, 0.8, 0.90, 0.99},
+			standardPercentiles(),
 			SpanNulls(true),
 			timeseries.Span(4),
 		),
-		c.getPercentHist(
-			"GC Snapshot Total Duration",
+		c.getPercentHist("GC Snapshot Total Duration",
 			c.getMetricWithFilter(`mo_gc_duration_seconds_bucket`, `type="snapshot",phase="total"`),
-			[]float64{0.50, 0.8, 0.90, 0.99},
+			standardPercentiles(),
 			SpanNulls(true),
 			timeseries.Span(4),
 		),
@@ -114,17 +82,15 @@ func (c *DashboardCreator) initGCDurationMainRow() dashboard.Option {
 func (c *DashboardCreator) initGCDurationMergeRow() dashboard.Option {
 	return dashboard.Row(
 		"GC Duration Metrics - Merge Operations",
-		c.getPercentHist(
-			"GC Merge Checkpoint Duration",
+		c.getPercentHist("GC Merge Checkpoint Duration",
 			c.getMetricWithFilter(`mo_gc_duration_seconds_bucket`, `type="merge",phase="total"`),
-			[]float64{0.50, 0.8, 0.90, 0.99},
+			standardPercentiles(),
 			SpanNulls(true),
 			timeseries.Span(6),
 		),
-		c.getPercentHist(
-			"GC Merge Table Duration",
+		c.getPercentHist("GC Merge Table Duration",
 			c.getMetricWithFilter(`mo_gc_duration_seconds_bucket`, `type="merge",phase="table"`),
-			[]float64{0.50, 0.8, 0.90, 0.99},
+			standardPercentiles(),
 			SpanNulls(true),
 			timeseries.Span(6),
 		),
@@ -134,40 +100,20 @@ func (c *DashboardCreator) initGCDurationMergeRow() dashboard.Option {
 func (c *DashboardCreator) initGCCheckpointStatsRow() dashboard.Option {
 	return dashboard.Row(
 		"GC Checkpoint Statistics",
-		c.getTimeSeries(
-			"Checkpoints Merged",
-			[]string{fmt.Sprintf(
-				"sum(increase(%s[$interval]))",
-				c.getMetricWithFilter(`mo_gc_checkpoint_total`, `action="merged"`),
-			)},
-			[]string{"merged"},
+		c.getTimeSeries("Checkpoints Merged",
+			[]series{{fmt.Sprintf("sum(increase(%s[$interval]))", c.getMetricWithFilter(`mo_gc_checkpoint_total`, `action="merged"`)), "merged"}},
 			timeseries.Span(4),
 		),
-		c.getTimeSeries(
-			"Checkpoints Deleted",
-			[]string{fmt.Sprintf(
-				"sum(increase(%s[$interval]))",
-				c.getMetricWithFilter(`mo_gc_checkpoint_total`, `action="deleted"`),
-			)},
-			[]string{"deleted"},
+		c.getTimeSeries("Checkpoints Deleted",
+			[]series{{fmt.Sprintf("sum(increase(%s[$interval]))", c.getMetricWithFilter(`mo_gc_checkpoint_total`, `action="deleted"`)), "deleted"}},
 			timeseries.Span(4),
 		),
-		c.getTimeSeries(
-			"Checkpoint Rows Merged",
-			[]string{fmt.Sprintf(
-				"sum(increase(%s[$interval]))",
-				c.getMetricWithFilter(`mo_gc_checkpoint_rows_total`, `type="merged"`),
-			)},
-			[]string{"rows-merged"},
+		c.getTimeSeries("Checkpoint Rows Merged",
+			[]series{{fmt.Sprintf("sum(increase(%s[$interval]))", c.getMetricWithFilter(`mo_gc_checkpoint_rows_total`, `type="merged"`)), "rows-merged"}},
 			timeseries.Span(4),
 		),
-		c.getTimeSeries(
-			"Checkpoint Rows Scanned",
-			[]string{fmt.Sprintf(
-				"sum(increase(%s[$interval]))",
-				c.getMetricWithFilter(`mo_gc_checkpoint_rows_total`, `type="scanned"`),
-			)},
-			[]string{"rows-scanned"},
+		c.getTimeSeries("Checkpoint Rows Scanned",
+			[]series{{fmt.Sprintf("sum(increase(%s[$interval]))", c.getMetricWithFilter(`mo_gc_checkpoint_rows_total`, `type="scanned"`)), "rows-scanned"}},
 			timeseries.Span(4),
 		),
 	)

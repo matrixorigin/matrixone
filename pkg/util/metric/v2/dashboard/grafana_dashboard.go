@@ -140,68 +140,42 @@ func NewCloudCtrlPlaneDashboardCreator(
 }
 
 func (c *DashboardCreator) Create() error {
-	if err := c.initTxnDashboard(); err != nil {
+	ctx := context.Background()
+	folder, err := c.cli.FindOrCreateFolder(ctx, c.folderName)
+	if err != nil {
 		return err
 	}
-
-	if err := c.initLogTailDashboard(); err != nil {
-		return err
+	for _, spec := range []func() (string, []dashboard.Option){
+		c.initTxnDashboard,
+		c.initLogTailDashboard,
+		c.initTaskDashboard,
+		c.initGCDashboard,
+		c.initFileServiceDashboard,
+		c.initRPCDashboard,
+		c.initMemDashboard,
+		c.initRuntimeDashboard,
+		c.initTraceDashboard,
+		c.initProxyDashboard,
+		c.initFrontendDashboard,
+		c.initCDCDashboard,
+		c.initShardingDashboard,
+		c.initPipelineDashBoard,
+	} {
+		title, rows := spec()
+		build, err := dashboard.New(title, c.withRowOptions(rows...)...)
+		if err != nil {
+			return err
+		}
+		if _, err = c.cli.UpsertDashboard(ctx, folder, build); err != nil {
+			return err
+		}
 	}
-
-	if err := c.initTaskDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initGCDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initFileServiceDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initRPCDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initMemDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initRuntimeDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initTraceDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initProxyDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initFrontendDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initCDCDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initShardingDashboard(); err != nil {
-		return err
-	}
-
-	if err := c.initPipelineDashBoard(); err != nil {
-		return err
-	}
-
 	return nil
 }
 
-func (c *DashboardCreator) createFolder(name string) (*grabana.Folder, error) {
-	return c.cli.FindOrCreateFolder(context.Background(), name)
-}
+type series struct{ query, legend string }
+
+func standardPercentiles() []float64 { return []float64{0.50, 0.80, 0.90, 0.99} }
 
 func (c *DashboardCreator) withGraph(
 	title string,
@@ -212,8 +186,7 @@ func (c *DashboardCreator) withGraph(
 	return c.withMultiGraph(
 		title,
 		span,
-		[]string{pql},
-		[]string{legend},
+		[]series{{pql, legend}},
 		opts...,
 	)
 }
@@ -221,19 +194,18 @@ func (c *DashboardCreator) withGraph(
 func (c *DashboardCreator) withMultiGraph(
 	title string,
 	span float32,
-	queries []string,
-	legends []string,
+	targets []series,
 	axisOpts ...axis.Option) row.Option {
 	opts := []graph.Option{
 		graph.Span(span),
 		graph.DataSource(c.dataSource),
 		graph.LeftYAxis(axisOpts...)}
 
-	for i, query := range queries {
+	for _, target := range targets {
 		opts = append(opts,
 			graph.WithPrometheusTarget(
-				query,
-				prometheus.Legend(legends[i]),
+				target.query,
+				prometheus.Legend(target.legend),
 			))
 	}
 
@@ -248,8 +220,7 @@ func (c *DashboardCreator) withMultiGraph(
 func (c *DashboardCreator) withTimeSeries(
 	title string,
 	span float32,
-	queries []string,
-	legends []string,
+	targets []series,
 	tsOpts ...timeseries.Option,
 ) row.Option {
 
@@ -260,11 +231,11 @@ func (c *DashboardCreator) withTimeSeries(
 	}
 	opts = append(opts, tsOpts...)
 
-	for i, query := range queries {
+	for _, target := range targets {
 		opts = append(opts,
 			timeseries.WithPrometheusTarget(
-				query,
-				prometheus.Legend(legends[i]),
+				target.query,
+				prometheus.Legend(target.legend),
 			))
 	}
 
@@ -314,8 +285,7 @@ func (c *DashboardCreator) getPercentHist(
 		timeseries.Axis(tsaxis.Unit("s")),
 	}
 	options = append(options, opts...)
-	for i := 0; i < len(percents); i++ {
-		percent := percents[i]
+	for _, percent := range percents {
 		query := fmt.Sprintf("histogram_quantile(%f, sum(rate(%s[$interval])) by (le))", percent, metric)
 		legend := fmt.Sprintf("P%.0f", percent*100)
 		options = append(options, timeseries.WithPrometheusTarget(
@@ -327,7 +297,7 @@ func (c *DashboardCreator) getPercentHist(
 }
 
 func (c *DashboardCreator) getTimeSeries(
-	title string, pql []string, legend []string,
+	title string, targets []series,
 	opts ...timeseries.Option) row.Option {
 	options := []timeseries.Option{
 		timeseries.DataSource(c.dataSource),
@@ -335,10 +305,10 @@ func (c *DashboardCreator) getTimeSeries(
 		timeseries.Height("300px"),
 	}
 	options = append(options, opts...)
-	for i := range pql {
+	for _, target := range targets {
 		options = append(options, timeseries.WithPrometheusTarget(
-			pql[i],
-			prometheus.Legend(legend[i]),
+			target.query,
+			prometheus.Legend(target.legend),
 		))
 	}
 	return row.WithTimeSeries(title, options...)
@@ -352,10 +322,8 @@ func (c *DashboardCreator) getHistogramWithExtraBy(
 	extraBy string,
 	axisOptions ...axis.Option) row.Option {
 
-	var queries []string
-	var legends []string
-	for i := 0; i < len(percents); i++ {
-		percent := percents[i]
+	targets := make([]series, 0, len(percents))
+	for _, percent := range percents {
 
 		query := fmt.Sprintf("histogram_quantile(%f, sum(rate(%s[$interval])) by (le))", percent, metric)
 		legend := fmt.Sprintf("P%.2f%%", percent*100)
@@ -363,49 +331,34 @@ func (c *DashboardCreator) getHistogramWithExtraBy(
 			query = fmt.Sprintf("histogram_quantile(%f, sum(rate(%s[$interval])) by (le, %s))", percent, metric, extraBy)
 			legend = fmt.Sprintf("{{ "+extraBy+" }}(P%.2f%%)", percent*100)
 		}
-		queries = append(queries, query)
-		legends = append(legends, legend)
+		targets = append(targets, series{query, legend})
 	}
 	return c.withMultiGraph(
 		title,
 		column,
-		queries,
-		legends,
+		targets,
 		axisOptions...,
 	)
 }
 
 func (c *DashboardCreator) getMultiHistogram(
-	metrics []string,
-	legends []string,
+	metrics []series,
 	percents []float64,
-	columns []float32,
+	span float32,
 	axisOptions ...axis.Option) []row.Option {
-	var options []row.Option
-	for i := 0; i < len(percents); i++ {
-		percent := percents[i]
-
-		var queries []string
+	unit := "time"
+	if axis.New(axisOptions...).Builder.Format == "bytes" {
+		unit = "size"
+	}
+	options := make([]row.Option, 0, len(percents))
+	for _, percent := range percents {
+		targets := make([]series, 0, len(metrics))
 		for _, metric := range metrics {
-			queries = append(queries,
-				fmt.Sprintf("histogram_quantile(%f, sum(rate(%s[$interval]))  by (le))", percent, metric))
+			query := fmt.Sprintf("histogram_quantile(%f, sum(rate(%s[$interval]))  by (le))", percent, metric.query)
+			targets = append(targets, series{query, metric.legend})
 		}
-
-		// format title
-		// default: P50.000000 time
-		// bytes:   P50.000000 size
-		title := fmt.Sprintf("P%f time", percent*100)
-		if axis.New(axisOptions...).Builder.Format == "bytes" {
-			title = fmt.Sprintf("P%f size", percent*100)
-		}
-
-		options = append(options,
-			c.withMultiGraph(
-				title,
-				columns[i],
-				queries,
-				legends,
-				axisOptions...))
+		title := fmt.Sprintf("P%f %s", percent*100, unit)
+		options = append(options, c.withMultiGraph(title, span, targets, axisOptions...))
 	}
 	return options
 }
@@ -439,7 +392,7 @@ func (c *DashboardCreator) getMetricWithFilter(name string, filter string) strin
 		}
 	}
 	if len(extraFilters) > 0 {
-		metric.WriteString(c.extraFilterFunc())
+		metric.WriteString(extraFilters)
 	}
 	metric.WriteString("}")
 	return metric.String()
