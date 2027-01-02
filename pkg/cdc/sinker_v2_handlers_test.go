@@ -26,80 +26,71 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func newTxnHandlerFixture(t testing.TB) (*mysqlSinker2, sqlmock.Sqlmock) {
+	t.Helper()
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+
+	executor := &Executor{conn: db}
+	t.Cleanup(func() {
+		// Verify the handler before cleanup can consume any expectations.
+		assert.NoError(t, mock.ExpectationsWereMet())
+		if executor.tx != nil {
+			mock.ExpectRollback()
+		}
+		mock.ExpectClose()
+		assert.NoError(t, executor.Close())
+		assert.NoError(t, mock.ExpectationsWereMet())
+		assert.Zero(t, db.Stats().InUse)
+	})
+	tableDef := &plan.TableDef{
+		Name: "test",
+		Cols: []*plan.ColDef{
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
+		},
+		Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
+		Name2ColIndex: map[string]int32{"id": 0},
+	}
+	builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
+	require.NoError(t, err)
+
+	sinker := NewMysqlSinker2(
+		executor,
+		1,
+		"task-1",
+		&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
+		nil,
+		builder,
+		NewCdcActiveRoutine(),
+	)
+	return sinker, mock
+}
+
 // TestHandleBegin_Comprehensive tests handleBegin with all possible scenarios
 func TestHandleBegin_Comprehensive(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("Success_FromIdle", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Verify initial state
 		require.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
 
 		// Begin transaction
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 
 		// Verify success
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateActive, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("Idempotent_AlreadyActive", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// First BEGIN
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 		require.Equal(t, v2TxnStateActive, sinker.GetTxnState())
 
@@ -111,39 +102,14 @@ func TestHandleBegin_Comprehensive(t *testing.T) {
 		// Should succeed (idempotent behavior)
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateActive, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("ResetFromCommitted_ThenBegin", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin and commit first transaction
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 
 		mock.ExpectCommit()
@@ -157,39 +123,14 @@ func TestHandleBegin_Comprehensive(t *testing.T) {
 
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateActive, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("ResetFromRolledBack_ThenBegin", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin and rollback first transaction
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 
 		mock.ExpectRollback()
@@ -203,45 +144,19 @@ func TestHandleBegin_Comprehensive(t *testing.T) {
 
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateActive, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("BeginTxFailure", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// BeginTx fails
 		beginErr := moerr.NewInternalErrorNoCtx("connection lost")
 		mock.ExpectBegin().WillReturnError(beginErr)
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 
 		// Should return error, state remains IDLE
 		assert.Error(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 }
 
@@ -250,35 +165,11 @@ func TestHandleCommit_Comprehensive(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("Success_FromActive", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin transaction first
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 		require.Equal(t, v2TxnStateActive, sinker.GetTxnState())
 
@@ -289,76 +180,26 @@ func TestHandleCommit_Comprehensive(t *testing.T) {
 		// Verify success and state transition: ACTIVE -> COMMITTED -> IDLE
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("Idempotent_FromIdle", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, _ := newTxnHandlerFixture(t)
 
 		// Commit from IDLE state (idempotent)
-		err = sinker.handleCommit(ctx)
+		err := sinker.handleCommit(ctx)
 
 		// Should succeed (idempotent), state remains IDLE
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
 		// No database calls expected (idempotent)
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("Idempotent_FromCommitted", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin and commit first transaction
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 
 		mock.ExpectCommit()
@@ -372,39 +213,14 @@ func TestHandleCommit_Comprehensive(t *testing.T) {
 		// Should succeed (idempotent), state remains IDLE
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("Idempotent_FromRolledBack", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin and rollback first transaction
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 
 		mock.ExpectRollback()
@@ -418,39 +234,14 @@ func TestHandleCommit_Comprehensive(t *testing.T) {
 		// Should succeed (idempotent), state remains IDLE
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("CommitTxFailure", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin transaction first
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 		require.Equal(t, v2TxnStateActive, sinker.GetTxnState())
 
@@ -464,39 +255,14 @@ func TestHandleCommit_Comprehensive(t *testing.T) {
 		// This is different from successful commit which goes ACTIVE -> COMMITTED -> IDLE
 		assert.Error(t, err)
 		assert.Equal(t, v2TxnStateRolledBack, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("StateTransition_ActiveToCommittedToIdle", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, v2TxnStateActive, sinker.GetTxnState())
 
@@ -507,7 +273,6 @@ func TestHandleCommit_Comprehensive(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
 
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 }
 
@@ -516,35 +281,11 @@ func TestHandleRollback_Comprehensive(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("Success_FromActive", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin transaction first
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 		require.Equal(t, v2TxnStateActive, sinker.GetTxnState())
 
@@ -555,76 +296,26 @@ func TestHandleRollback_Comprehensive(t *testing.T) {
 		// Verify success and state transition: ACTIVE -> ROLLED_BACK -> IDLE
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("Idempotent_FromIdle", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, _ := newTxnHandlerFixture(t)
 
 		// Rollback from IDLE state (idempotent)
-		err = sinker.handleRollback(ctx)
+		err := sinker.handleRollback(ctx)
 
 		// Should succeed (idempotent), state remains IDLE
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
 		// No database calls expected (idempotent)
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("Idempotent_FromCommitted", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin and commit first transaction
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 
 		mock.ExpectCommit()
@@ -638,39 +329,14 @@ func TestHandleRollback_Comprehensive(t *testing.T) {
 		// Should succeed (idempotent), state remains IDLE
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("Idempotent_FromRolledBack", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin and rollback first transaction
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 
 		mock.ExpectRollback()
@@ -684,39 +350,14 @@ func TestHandleRollback_Comprehensive(t *testing.T) {
 		// Should succeed (idempotent), state remains IDLE
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("RollbackTxFailure", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin transaction first
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 		require.Equal(t, v2TxnStateActive, sinker.GetTxnState())
 
@@ -728,39 +369,14 @@ func TestHandleRollback_Comprehensive(t *testing.T) {
 		// Should return error, state transitions: ACTIVE -> ROLLED_BACK -> IDLE
 		assert.Error(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("StateTransition_ActiveToRolledBackToIdle", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Begin
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, v2TxnStateActive, sinker.GetTxnState())
 
@@ -771,7 +387,6 @@ func TestHandleRollback_Comprehensive(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
 
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 }
 
@@ -780,35 +395,11 @@ func TestTransactionLifecycle_RealWorldScenarios(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("NormalTransactionFlow", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Normal flow: BEGIN -> COMMIT
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, v2TxnStateActive, sinker.GetTxnState())
 
@@ -817,39 +408,14 @@ func TestTransactionLifecycle_RealWorldScenarios(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
 
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("ErrorRecoveryFlow", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Error recovery flow: BEGIN -> COMMIT fails -> ROLLBACK -> BEGIN (retry)
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, v2TxnStateActive, sinker.GetTxnState())
 
@@ -872,39 +438,14 @@ func TestTransactionLifecycle_RealWorldScenarios(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, v2TxnStateActive, sinker.GetTxnState())
 
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("MultipleTransactions", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// First transaction
 		mock.ExpectBegin()
-		err = sinker.handleBegin(ctx)
+		err := sinker.handleBegin(ctx)
 		require.NoError(t, err)
 		mock.ExpectCommit()
 		err = sinker.handleCommit(ctx)
@@ -927,38 +468,13 @@ func TestTransactionLifecycle_RealWorldScenarios(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("IdempotentOperations", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-
-		executor := &Executor{conn: db}
-		tableDef := &plan.TableDef{
-			Name: "test",
-			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-			},
-			Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-			Name2ColIndex: map[string]int32{"id": 0},
-		}
-		builder, err := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-		require.NoError(t, err)
-
-		sinker := NewMysqlSinker2(
-			executor,
-			1,
-			"task-1",
-			&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-			nil,
-			builder,
-			NewCdcActiveRoutine(),
-		)
+		sinker, mock := newTxnHandlerFixture(t)
 
 		// Multiple idempotent commits (no active transaction)
-		err = sinker.handleCommit(ctx)
+		err := sinker.handleCommit(ctx)
 		assert.NoError(t, err)
 		err = sinker.handleCommit(ctx)
 		assert.NoError(t, err)
@@ -994,111 +510,36 @@ func TestTransactionLifecycle_RealWorldScenarios(t *testing.T) {
 		assert.NoError(t, err)
 
 		assert.Equal(t, v2TxnStateIdle, sinker.GetTxnState())
-		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 }
 
-// BenchmarkHandleBegin benchmarks handleBegin performance
-func BenchmarkHandleBegin(b *testing.B) {
-	ctx := context.Background()
-	db, mock, _ := sqlmock.New()
-	defer db.Close()
-
-	executor := &Executor{conn: db}
-	tableDef := &plan.TableDef{
-		Name: "test",
-		Cols: []*plan.ColDef{
-			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-		},
-		Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-		Name2ColIndex: map[string]int32{"id": 0},
-	}
-	builder, _ := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-	sinker := NewMysqlSinker2(
-		executor,
-		1,
-		"task-1",
-		&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-		nil,
-		builder,
-		NewCdcActiveRoutine(),
-	)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		mock.ExpectBegin()
-		mock.ExpectCommit()
-		_ = sinker.handleBegin(ctx)
-		_ = sinker.handleCommit(ctx)
-	}
-}
-
-// BenchmarkHandleCommit benchmarks handleCommit performance
-func BenchmarkHandleCommit(b *testing.B) {
-	ctx := context.Background()
-	db, mock, _ := sqlmock.New()
-	defer db.Close()
-
-	executor := &Executor{conn: db}
-	tableDef := &plan.TableDef{
-		Name: "test",
-		Cols: []*plan.ColDef{
-			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-		},
-		Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-		Name2ColIndex: map[string]int32{"id": 0},
-	}
-	builder, _ := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-	sinker := NewMysqlSinker2(
-		executor,
-		1,
-		"task-1",
-		&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-		nil,
-		builder,
-		NewCdcActiveRoutine(),
-	)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		mock.ExpectBegin()
-		mock.ExpectCommit()
-		_ = sinker.handleBegin(ctx)
-		_ = sinker.handleCommit(ctx)
-	}
-}
-
-// BenchmarkHandleRollback benchmarks handleRollback performance
-func BenchmarkHandleRollback(b *testing.B) {
-	ctx := context.Background()
-	db, mock, _ := sqlmock.New()
-	defer db.Close()
-
-	executor := &Executor{conn: db}
-	tableDef := &plan.TableDef{
-		Name: "test",
-		Cols: []*plan.ColDef{
-			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
-		},
-		Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
-		Name2ColIndex: map[string]int32{"id": 0},
-	}
-	builder, _ := NewCDCStatementBuilder("test_db", "test", tableDef, 1024*1024, false, omitGeneratedContractFor(tableDef))
-	sinker := NewMysqlSinker2(
-		executor,
-		1,
-		"task-1",
-		&DbTableInfo{SourceDbName: "src", SourceTblName: "test"},
-		nil,
-		builder,
-		NewCdcActiveRoutine(),
-	)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		mock.ExpectBegin()
-		mock.ExpectRollback()
-		_ = sinker.handleBegin(ctx)
-		_ = sinker.handleRollback(ctx)
+// Each iteration measures a complete transaction and returns the sinker to idle.
+func BenchmarkHandleTransaction(b *testing.B) {
+	for _, commit := range []bool{true, false} {
+		name := "rollback"
+		if commit {
+			name = "commit"
+		}
+		b.Run(name, func(b *testing.B) {
+			ctx := context.Background()
+			sinker, mock := newTxnHandlerFixture(b)
+			for b.Loop() {
+				mock.ExpectBegin()
+				if err := sinker.handleBegin(ctx); err != nil {
+					b.Fatal(err)
+				}
+				var err error
+				if commit {
+					mock.ExpectCommit()
+					err = sinker.handleCommit(ctx)
+				} else {
+					mock.ExpectRollback()
+					err = sinker.handleRollback(ctx)
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
