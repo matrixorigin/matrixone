@@ -36,6 +36,7 @@ func TestCoveringIndexRangeBounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(true)
+			cleanupMockProcess(t, mock.ctxt.GetProcess())
 			addIndexHintChoiceTableForTest(mock)
 			p, err := runOneStmt(mock, t, tc.sql)
 			require.NoError(t, err)
@@ -57,6 +58,7 @@ func TestCoveringIndexRangeBounds(t *testing.T) {
 
 func TestCoveringEnumPrefixWithPrimaryRange(t *testing.T) {
 	mock := NewMockOptimizer(true)
+	cleanupMockProcess(t, mock.ctxt.GetProcess())
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
 	table.Cols[1].Typ = planpb.Type{Id: int32(types.T_enum), Enumvalues: "yes,no", EnumCollation: types.EnumCollationUTF8Bin}
