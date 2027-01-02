@@ -2551,12 +2551,26 @@ func TestInplaceVarlenByteOrdering(t *testing.T) {
 	}
 }
 
-func TestSortAndCompactPreservesRowMetadata(t *testing.T) {
+func newSortAndCompactPool(t *testing.T) *mpool.MPool {
+	t.Helper()
 	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		onHeapBytes, onHeapObjects := mp.OnHeapOutstanding()
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, onHeapBytes)
+		require.Zero(t, onHeapObjects)
+		require.Zero(t, mp.AllocatedBytes())
+	})
+	return mp
+}
+
+func TestSortAndCompactPreservesRowMetadata(t *testing.T) {
+	mp := newSortAndCompactPool(t)
 	typ := types.T_int64.ToType()
 	for _, grouping := range []bool{false, true} {
 		v := NewVec(typ)
+		defer v.Free(mp)
 		require.NoError(t, AppendFixedList(v, []int64{3, 0, 2, 2}, nil, mp))
 		if grouping {
 			v.GetGrouping().Set(1)
@@ -2572,46 +2586,43 @@ func TestSortAndCompactPreservesRowMetadata(t *testing.T) {
 		require.False(t, v.GetSorted())
 		require.Equal(t, grouping, v.GetGrouping().Contains(1))
 		require.Equal(t, !grouping, v.IsNull(1))
-		v.Free(mp)
 	}
 	constant, err := NewConstFixed(typ, int64(7), 8, mp)
+	defer constant.Free(mp)
 	require.NoError(t, err)
 	constant.InplaceSortAndCompact()
 	require.Equal(t, 8, constant.Length())
 	require.True(t, constant.GetSorted())
-	constant.Free(mp)
 	null := NewConstNull(typ, 8, mp)
+	defer null.Free(mp)
 	null.InplaceSortAndCompact()
 	require.True(t, null.IsConstNull())
 	require.Equal(t, 8, null.Length())
-	null.Free(mp)
-	require.Zero(t, mp.CurrNB())
 }
 
 func TestSortAndCompact(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
+	mp := newSortAndCompactPool(t)
 	v := NewVec(types.New(types.T_array_float32, 4, 0))
+	defer v.Free(mp)
 	err := AppendArrayList(v, [][]float32{{1, 2, 3, 0}, {1, 2, 3, 0}}, nil, mp)
 	require.NoError(t, err)
 	v.InplaceSortAndCompact()
 	require.Equal(t, 1, v.Length())
-	v.Free(mp)
 
 	v = NewVec(types.New(types.T_array_float64, 4, 0))
+	defer v.Free(mp)
 	err = AppendArrayList(v, [][]float64{{1.1, 2, 3, 0}, {1.1, 2, 3, 0}}, nil, mp)
 	require.NoError(t, err)
 	v.InplaceSortAndCompact()
 	require.Equal(t, 1, v.Length())
-	v.Free(mp)
 
 	v = NewVec(types.T_geometry.ToType())
+	defer v.Free(mp)
 	err = AppendBytesList(v, [][]byte{[]byte("POINT(2 2)"), []byte("POINT(1 1)"), []byte("POINT(1 1)")}, nil, mp)
 	require.NoError(t, err)
 	v.InplaceSortAndCompact()
 	require.Equal(t, 2, v.length)
 	require.Equal(t, [][]byte{[]byte("POINT(1 1)"), []byte("POINT(2 2)")}, InefficientMustBytesCol(v))
-	v.Free(mp)
 }
 
 func TestGeometryVarlenPlumbing(t *testing.T) {
