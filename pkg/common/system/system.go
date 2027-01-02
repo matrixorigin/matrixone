@@ -244,21 +244,20 @@ func MemoryAvailable() uint64 {
 		}
 		return total - uint64(used)
 	}
-	s := gosigar.ConcreteSigar{}
-	mem, err := s.GetMem()
+	mem, err := readHostMemory()
 	if err != nil {
 		logutil.Errorf("failed to get memory stats: %v", err)
 	}
 	return mem.Free
 }
 
-// MemoryUsedForPressure excludes reclaimable Linux host cache when deciding
-// whether to shed work. Preserve cgroup accounting and other OS metrics.
+// MemoryUsedForPressure discounts reclaimable host memory (Linux cache or
+// Darwin inactive pages) when deciding whether to shed work.
 func MemoryUsedForPressure() uint64 {
-	if InContainer() || runtime.GOOS != "linux" {
+	if InContainer() || (runtime.GOOS != "linux" && runtime.GOOS != "darwin") {
 		return MemoryUsed()
 	}
-	mem, err := (&gosigar.ConcreteSigar{}).GetMem()
+	mem, err := readHostMemory()
 	if err != nil {
 		logutil.Errorf("failed to get memory stats: %v", err)
 		return 0
@@ -282,8 +281,7 @@ func MemoryUsed() uint64 {
 		}
 		return uint64(used)
 	}
-	s := gosigar.ConcreteSigar{}
-	mem, err := s.GetMem()
+	mem, err := readHostMemory()
 	if err != nil {
 		logutil.Errorf("failed to get memory stats: %v", err)
 	}
@@ -464,10 +462,7 @@ func nodeQuotaSources() quotaSources {
 		inContainer: InContainer(),
 		cpuStats:    cgroup.GetCPUStats,
 		memLimit:    cgroup.GetMemLimit,
-		hostMemory: func() (gosigar.Mem, error) {
-			s := gosigar.ConcreteSigar{}
-			return s.GetMem()
-		},
+		hostMemory:  readHostMemory,
 	}
 }
 
