@@ -831,20 +831,20 @@ func leastGreatestFnFixed[T types.FixedSizeTExceptStrType](
 
 		// Flat inputs already have one value per row. The result bitmap
 		// includes this argument's NULLs, so a second lookup is unnecessary.
-		var values []T
 		if !pv.IsConst() && !pv.IsDict() {
-			values = p.UnSafeGetAllValue()
+			values := p.UnSafeGetAllValue()
+			for i, v := range values[:length] {
+				if !rsNull.Contains(uint64(i)) && (np == 0 || compareFn(v, rss[i])) {
+					rss[i] = v
+				}
+			}
+			continue
 		}
 		for i := 0; i < length; i++ {
 			if rsNull.Contains(uint64(i)) {
 				continue
 			}
-			var v T
-			if values != nil {
-				v = values[i]
-			} else {
-				v, _ = p.GetValue(uint64(i))
-			}
+			v, _ := p.GetValue(uint64(i))
 			if np == 0 || compareFn(v, rss[i]) {
 				rss[i] = v
 			}
@@ -1368,6 +1368,7 @@ func chooseOrder[T any](least bool, less, greater func(T, T) bool) func(T, T) bo
 
 func leastGreatestFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, length int, least bool) error {
 	leastGreatestRestoreTemporalResultType(parameters, result)
+	// typeswitch:partial Only the scalar and array overloads accepted by leastGreatestExecutorSupportsOid reach this evaluator.
 	switch leastGreatestParamType(parameters).Oid {
 	case types.T_bool:
 		return leastGreatestFnFixed(parameters, result, length, chooseOrder(least,
