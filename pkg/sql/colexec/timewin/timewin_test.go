@@ -1095,6 +1095,45 @@ func TestTimestampIntervalBoundaryVectorRejectsOutOfDomainBoundaries(t *testing.
 	require.Equal(t, int64(0), proc.Mp().CurrNB())
 }
 
+func TestTimestampWindowEndUsesTargetOffset(t *testing.T) {
+	// Both zones start at UTC-4. Only Santiago switches to UTC-3 before
+	// the end, putting the resolved instant one hour inside year 9999.
+	const width = 3979 * types.SecsPerHour * types.MicroSecsPerSec
+	start := types.FromClockUTC(9999, 7, 19, 5, 0, 0, 0)
+	want := types.FromClockUTC(9999, 12, 31, 23, 0, 0, 0)
+	proc := testutil.NewProcess(t)
+	ctr := container{tsOid: types.T_timestamp}
+	typ := plan.Type{Id: int32(types.T_timestamp), Scale: 6}
+	starts := vector.NewVec(types.T_timestamp.ToTypeWithScale(6), proc.Mp())
+	defer starts.Free(proc.Mp())
+	require.NoError(t, vector.AppendFixed(starts, start, false, proc.Mp()))
+
+	for _, tc := range []struct {
+		zone string
+		null bool
+	}{
+		{"America/Santiago", false},
+		{"America/Puerto_Rico", true},
+	} {
+		t.Run(tc.zone, func(t *testing.T) {
+			loc, err := time.LoadLocation(tc.zone)
+			require.NoError(t, err)
+			proc.GetSessionInfo().TimeZone = loc
+			sliding := ctr.advanceWindowBoundary(types.Datetime(start), width, proc)
+			ends, err := appendTimestampIntervalBoundaryVector(starts, width, true, typ, proc)
+			require.NoError(t, err)
+			defer ends.Free(proc.Mp())
+			require.Equal(t, tc.null, ends.IsNull(0))
+			if tc.null {
+				require.Greater(t, sliding, types.Datetime(types.TimestampMaxValue))
+				return
+			}
+			require.Equal(t, want, types.Timestamp(sliding))
+			require.Equal(t, want, vector.GetFixedAtNoTypeCheck[types.Timestamp](ends, 0))
+		})
+	}
+}
+
 func TestSlidingWindowEndStaysAboveInput(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC

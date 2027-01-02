@@ -219,6 +219,28 @@ func TestTimestampWindowBoundarySequenceSteps(t *testing.T) {
 	})
 }
 
+func TestTimestampWindowBoundaryRange(t *testing.T) {
+	const hour = types.SecsPerHour * types.MicroSecsPerSec
+	// The local label is in year 10000, but the instant is still valid.
+	east := time.FixedZone("east", 12*types.SecsPerHour)
+	start := types.TimestampMaxValue - 13*hour
+	require.Equal(t, types.TimestampMaxValue, AdvanceTimestampWindowBoundary(start, 13*hour, east))
+
+	// The converse is also possible. Distinct local hours past the UTC
+	// limit must remain ordered even when both project to SQL NULL.
+	west := time.FixedZone("west", -4*types.SecsPerHour)
+	after := types.TimestampMaxValue + hour
+	require.Equal(t, after+hour, AdvanceTimestampWindowBoundary(after, hour, west))
+
+	// The civil sum fits exactly. Converting it back to UTC must not wrap.
+	width := math.MaxInt64 - int64(start.ToDatetime(west))
+	for _, delta := range []int64{width, width + 1} {
+		end := AdvanceTimestampWindowBoundary(start, delta, west)
+		require.Equal(t, types.Timestamp(math.MaxInt64), end)
+		require.Equal(t, end, AdvanceTimestampWindowBoundary(end, hour, east))
+	}
+}
+
 func TestTimestampWindowBoundaryGuardsAndArithmetic(t *testing.T) {
 	zone, err := time.LoadLocation("America/New_York")
 	require.NoError(t, err)

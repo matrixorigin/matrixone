@@ -2214,8 +2214,8 @@ func NormalizeTimestampWindowStart(value types.Timestamp, interval int64, loc *t
 // boundary that falls inside a spring-forward gap is canonicalized to the
 // first valid instant after the gap.
 func AdvanceTimestampWindowBoundary(value types.Timestamp, interval int64, loc *time.Location) types.Timestamp {
-	if value == types.ZeroTimestamp {
-		return types.ZeroTimestamp
+	if value == types.ZeroTimestamp || value == math.MaxInt64 {
+		return value
 	}
 	civilValue := value.ToDatetime(loc)
 	baseCivil := civilValue
@@ -2230,22 +2230,21 @@ func AdvanceTimestampWindowBoundary(value types.Timestamp, interval int64, loc *
 			gapAdjusted = true
 		}
 	}
-	civil := baseCivil + types.Datetime(interval)
-	resolve := func(candidateCivil types.Datetime) types.Timestamp {
-		boundary := candidateCivil.ToTimestamp(loc)
-		roundTrip := boundary.ToDatetime(loc)
-		if roundTrip < candidateCivil {
-			boundary += types.Timestamp(candidateCivil - roundTrip)
-		}
-		return boundary
+	// Add on the civil grid, since the UTC offset can change. Preserve
+	// out-of-domain instants for cursor ordering until result projection.
+	// Only an arithmetic overflow saturates the forward cursor.
+	target, ok := safeTimestampWindowSum(int64(baseCivil), interval)
+	if !ok {
+		return math.MaxInt64
 	}
-	boundary := resolve(civil)
+	civil := types.Datetime(target)
+	boundary := resolveTimestampWindowBoundary(civil, loc)
 	if gapAdjusted && boundary <= value {
 		// A one-hour interval can map both the nonexistent and the first
 		// valid civil labels to the same instant. Skip the duplicate label.
 		if nextCivil, ok := safeTimestampWindowSum(int64(civil), interval); ok {
 			civil = types.Datetime(nextCivil)
-			boundary = resolve(civil)
+			boundary = resolveTimestampWindowBoundary(civil, loc)
 		}
 	}
 	// A repeated civil hour contains two distinct aligned instants.  Resolving
@@ -2255,12 +2254,10 @@ func AdvanceTimestampWindowBoundary(value types.Timestamp, interval int64, loc *
 	// the fold occurrence in the same grid sequence while retaining civil-day
 	// behavior across ordinary DST transitions.
 	if interval != 0 {
-		candidateRaw := int64(value)
-		if (interval > 0 && candidateRaw <= math.MaxInt64-interval) ||
-			(interval < 0 && candidateRaw >= math.MinInt64-interval) {
-			candidate := types.Timestamp(candidateRaw + interval)
+		if raw, ok := safeTimestampWindowSum(int64(value), interval); ok {
+			candidate := types.Timestamp(raw)
 			candidateCivil := candidate.ToDatetime(loc)
-			sourceCivil := value.ToDatetime(loc)
+			sourceCivil := civilValue
 			grid := interval
 			if grid < 0 {
 				grid = -grid
@@ -2609,7 +2606,17 @@ func TimestampWindowBoundarySteps(start, end types.Timestamp, interval int64, lo
 }
 
 func resolveTimestampWindowBoundary(value types.Datetime, loc *time.Location) types.Timestamp {
-	boundary := value.ToTimestamp(loc)
+	if value == types.ZeroDatetime {
+		return types.ZeroTimestamp
+	}
+	// A negative UTC offset can overflow the year-1 epoch even if the
+	// civil sum fits. Resolve in Unix microseconds before rebasing.
+	instant := value.ConvertToGoTime(loc)
+	raw, ok := safeTimestampWindowSum(instant.UnixMicro(), int64(types.UnixToTimestamp(0)))
+	if !ok {
+		return math.MaxInt64
+	}
+	boundary := types.Timestamp(raw)
 	roundTrip := boundary.ToDatetime(loc)
 	if roundTrip < value {
 		boundary += types.Timestamp(value - roundTrip)
