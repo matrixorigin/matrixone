@@ -268,11 +268,12 @@ func Test_ReaderCanReadCommittedInMemInsertAndDeletes(t *testing.T) {
 		rowsCnt := 4000
 		bat := catalog2.MockBatch(schema, rowsCnt)
 		defer bat.Close()
-		pkVec := bat.Vecs[primaryKeyIdx].GetDownstreamVector()
+		pk := bat.Vecs[primaryKeyIdx]
+		pkVec, allocator := pk.GetDownstreamVector(), pk.GetAllocator()
 		pkVec.CleanOnlyData()
 		for i := 0; i < rowsCnt; i++ {
 			buf := fmt.Sprintf("%s:%d", strings.Repeat("a", 200), i)
-			require.NoError(t, vector.AppendBytes(pkVec, []byte(buf), false, mp))
+			require.NoError(t, vector.AppendBytes(pkVec, []byte(buf), false, allocator))
 		}
 		require.NoError(
 			t,
@@ -606,6 +607,7 @@ func Test_ShardingTableDelegate(t *testing.T) {
 
 	bat := batch.NewWithSize(1)
 	bat.SetVector(0, vector.NewVec(types.T_int64.ToType()))
+	defer bat.Clean(p.Mp)
 	_, err = delegate.PrimaryKeysMayBeUpserted(ctx, types.TS{}, types.MaxTs(), bat, 0)
 	require.NoError(t, err)
 
@@ -917,6 +919,7 @@ func TestHandleShardingReadPrimaryKeysMayBeModified(t *testing.T) {
 
 	// Create a test vector and serialize it
 	keyVector := vector.NewVec(schema.ColDefs[primaryKeyIdx].Type)
+	defer keyVector.Free(mp)
 	err = vector.AppendFixed[int64](keyVector, 1, false, mp)
 	require.NoError(t, err)
 	keyVectorBytes, err := keyVector.MarshalBinary()
