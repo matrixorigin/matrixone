@@ -704,10 +704,21 @@ func TestIssue29400CopyAlterRetainedGatePromotionFastFails(t *testing.T) {
 		// would form a wait cycle if A's next lifecycle statement queued behind
 		// B while B was waiting for A's T.
 		for _, scenario := range []struct {
-			name, otherSQL, nextSQL string
+			name, tableDDL, otherSQL, nextSQL string
 		}{
-			{"shared_gate", "drop database %s", "alter table %s.t modify column v bigint"},
-			{"exclusive_gate", "alter table %s.t modify column v bigint", "drop table %s.u"},
+			{
+				name:     "shared_gate",
+				tableDDL: "create table %s.t (id int primary key, v int)",
+				otherSQL: "drop database %s",
+				nextSQL:  "alter table %s.t modify column v bigint",
+			},
+			{
+				// Use an excluded CHECK owner so autocommit COPY ALTER retains G X.
+				name:     "exclusive_gate",
+				tableDDL: "create table %s.t (id int primary key, v int, check(id > 0))",
+				otherSQL: "alter table %s.t modify column v bigint",
+				nextSQL:  "drop table %s.u",
+			},
 		} {
 			t.Run(scenario.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
@@ -716,7 +727,7 @@ func TestIssue29400CopyAlterRetainedGatePromotionFastFails(t *testing.T) {
 				unrelated := database + "_other"
 				for _, query := range []string{
 					"create database " + database,
-					"create table " + database + ".t (id int primary key, v int)",
+					fmt.Sprintf(scenario.tableDDL, database),
 					"create table " + database + ".u (i int)",
 					"insert into " + database + ".t values (1, 1)",
 				} {

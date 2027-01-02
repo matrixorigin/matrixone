@@ -3,6 +3,16 @@ create database issue_28301;
 use issue_28301;
 create table t(id int primary key, v int);
 insert into t values (1, 10), (2, 20);
+explain format=TREE select 1;
+-- @regex("(?s)Project.*Values Scan", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Values Scan "*VALUES*"
+explain select 1;
+-- @regex("(?s)Project.*Values Scan", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Values Scan "*VALUES*"
 explain format=json select * from t where id = 1;
 EXPLAIN
 explain (format 'json') select * from t;

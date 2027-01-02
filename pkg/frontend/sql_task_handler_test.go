@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -916,13 +917,22 @@ func mustGetTestSQLTasksForFrontend(t *testing.T, store taskservice.TaskStorage,
 // Inject a committed scheduler firing between the handler's read and update.
 type triggerBeforeAlterStore struct {
 	taskservice.TaskStorage
-	triggered bool
+	delay bool
+	calls int
 }
 
 func (s *triggerBeforeAlterStore) AlterSQLTask(ctx context.Context, observed, updated taskservice.SQLTask, action taskservice.SQLTaskAlterAction) (int, error) {
-	if !s.triggered {
-		s.triggered = true
+	s.calls++
+	if s.calls == 1 && s.delay {
+		time.Sleep(2 * time.Second)
+	} else if s.calls == 1 {
 		trigger := observed
+		trigger.UpdatedAt = time.UnixMilli(observed.NextFireTime)
+		next, err := taskservice.NextSQLTaskFireTime(newSQLTaskCronParser(), trigger.CronExpr, trigger.Timezone, trigger.UpdatedAt)
+		if err != nil {
+			return 0, err
+		}
+		trigger.NextFireTime = next
 		trigger.TriggerCount++
 		async := taskpb.AsyncTask{Metadata: taskpb.TaskMetadata{ID: "alter-trigger"}}
 		n, err := s.TaskStorage.TriggerSQLTask(ctx, trigger, async)
@@ -953,9 +963,112 @@ func TestHandleSQLTaskSuspendAfterTrigger(t *testing.T) {
 	wrapper := &triggerBeforeAlterStore{TaskStorage: store}
 	getPu(ses.GetService()).TaskService = &alterTestTaskService{TaskService: service, store: wrapper}
 	require.NoError(t, handleAlterSQLTask(ctx, ses, &tree.AlterSQLTask{Name: tree.Identifier("suspend_after_trigger"), Action: tree.AlterTaskSuspend}))
-	require.True(t, wrapper.triggered)
+	require.Equal(t, 1, wrapper.calls)
 	got, err := getSQLTaskByName(ctx, store, "suspend_after_trigger", ses.GetAccountId())
 	require.NoError(t, err)
 	require.False(t, got.Enabled)
 	require.Equal(t, got.ScheduleGeneration, got.TriggerCount)
+}
+
+func TestSQLTaskFiresDuringAlter(t *testing.T) {
+	resume := tree.AlterSQLTask{Action: tree.AlterTaskResume}
+	schedule := tree.AlterSQLTask{Action: tree.AlterTaskSetSchedule, CronExpr: "0 0 */1 * * *", Timezone: "UTC"}
+	earlier := tree.AlterSQLTask{Action: tree.AlterTaskSetSchedule, CronExpr: "0 30 * * * *", Timezone: "UTC"}
+	for _, tc := range []struct {
+		name     string
+		stmt     tree.AlterSQLTask
+		cnBehind bool
+		conflict bool
+		next     time.Duration
+	}{
+		{"resume", resume, false, false, time.Hour},
+		{"schedule", schedule, false, false, time.Hour},
+		{"resume_cn_behind", resume, true, false, time.Hour},
+		{"schedule_cn_behind", schedule, true, true, time.Hour},
+		{"earlier_schedule_cn_behind", earlier, true, false, 30 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := newTestSession(t)
+			defer ses.Close()
+			conn := ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).GetTcpConnection()
+			allocator, ok := conn.allocator.allocator.(*LeakCheckAllocator)
+			t.Cleanup(func() {
+				require.True(t, ok, "expected a leak-check allocator")
+				require.True(t, allocator.CheckBalance())
+			})
+			t.Cleanup(func() { require.NoError(t, conn.Close()) })
+			require.NoError(t, ses.SetSessionSysVar(t.Context(), "save_query_result", int8(0)))
+			ses.SetDatabaseName("testdb")
+
+			store := &triggerBeforeAlterStore{TaskStorage: taskservice.NewMemTaskStorage(), delay: !tc.cnBehind}
+			service := taskservice.NewTaskService(runtime.DefaultRuntime(), store)
+			t.Cleanup(func() { require.NoError(t, service.Close()) })
+			pu := getPu(ses.GetService())
+			defer pu.SetTaskService(pu.GetTaskService())
+			pu.SetTaskService(service)
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				const name = "firing"
+				require.NoError(t, handleCreateSQLTask(ctx, ses, &tree.CreateSQLTask{
+					Name: name, CronExpr: "0 0 * * * *", Timezone: "UTC", SQLBody: "select 1;",
+				}))
+				row, err := getSQLTaskByName(ctx, store, name, ses.GetAccountId())
+				require.NoError(t, err)
+				due := time.UnixMilli(row.NextFireTime)
+				if !tc.cnBehind {
+					service.StartScheduleSQLTask()
+					defer service.StopScheduleSQLTask()
+				}
+
+				time.Sleep(time.Until(due.Add(-240 * time.Millisecond)))
+				tc.stmt.Name = name
+				err = handleAlterSQLTask(ctx, ses, &tc.stmt)
+				if tc.conflict {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
+					require.Equal(t, 1, store.calls)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, 2, store.calls)
+				}
+				if tc.cnBehind {
+					// An immediate client retry already sees the committed firing
+					// on its first read, while the CN is still behind.
+					if tc.conflict {
+						err = handleAlterSQLTask(ctx, ses, &tc.stmt)
+						require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
+						require.Equal(t, 1, store.calls)
+					} else if tc.stmt.Action == tree.AlterTaskResume {
+						require.NoError(t, handleAlterSQLTask(ctx, ses, &tc.stmt))
+						require.Equal(t, 3, store.calls)
+					}
+					// The store committed T synchronously. Start discovery past T
+					// so only catch-up can enqueue it again.
+					require.True(t, time.Now().Before(due))
+					time.Sleep(time.Until(due.Add(time.Second)))
+					service.StartScheduleSQLTask()
+					defer service.StopScheduleSQLTask()
+				}
+				time.Sleep(time.Until(due.Add(20 * time.Second)))
+				synctest.Wait()
+				runs, err := store.QueryAsyncTask(ctx)
+				require.NoError(t, err)
+				require.Len(t, runs, 1)
+				row, err = getSQLTaskByName(ctx, store, name, ses.GetAccountId())
+				require.NoError(t, err)
+				require.Equal(t, due.Add(tc.next).UnixMilli(), row.NextFireTime)
+				if tc.conflict {
+					require.Equal(t, "0 0 * * * *", row.CronExpr)
+				} else if tc.stmt.Action == tree.AlterTaskSetSchedule {
+					require.Equal(t, tc.stmt.CronExpr, row.CronExpr)
+				}
+
+				time.Sleep(tc.next)
+				synctest.Wait()
+				runs, err = store.QueryAsyncTask(ctx)
+				require.NoError(t, err)
+				require.Len(t, runs, 2)
+			})
+		})
+	}
 }

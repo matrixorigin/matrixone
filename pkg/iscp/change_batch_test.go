@@ -82,8 +82,10 @@ func TestChangeBatchRejectsShortKeyBeforeConsumption(t *testing.T) {
 	consumer := &recordingISCPConsumer{}
 	packer := types.NewPacker()
 	defer packer.Close()
-	runISCPTaskIterationConsumers(context.Background(), nil, testIterationContext("short_pk"), changes,
-		[]Consumer{consumer}, []*JobStatus{{}}, ISCPDataType_Tail, packer, mp, 4, 2, 1, 0)
+	iterCtx := testIterationContext("short_pk")
+	runISCPTaskIterationConsumers(context.Background(), nil, iterCtx,
+		[]iterationSourceChanges{{tableID: iterCtx.tableID, changes: changes}},
+		[]Consumer{consumer}, []*JobStatus{{}}, nil, ISCPDataType_Tail, packer, mp, 4, 2, 1, 0, false, nil)
 	require.ErrorContains(t, consumer.err, "primary key")
 	require.Empty(t, consumer.rows)
 }

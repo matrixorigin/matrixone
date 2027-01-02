@@ -49,6 +49,34 @@ func TestDependentSetInputPreservesCaptureType(t *testing.T) {
 	require.Equal(t, integer.Width, program.OutputTypes[0].Width)
 }
 
+func TestDependentDistinctRollupNullability(t *testing.T) {
+	q := mustPlanSQL(t, `select a.n_nationkey, (select count(*) from (
+		select distinct a.n_nationkey as c group by a.n_nationkey with rollup
+	) y) from nation a`).GetQuery()
+	require.NotNil(t, q.Correlation)
+	var detail, total, distinct bool
+	for _, n := range q.Nodes {
+		if n.NodeType != plan.Node_AGG || len(n.GroupBy) != 1 {
+			continue
+		}
+		key := n.GroupBy[0]
+		if key.GetSlot() != nil {
+			require.True(t, key.Typ.NotNullable)
+			require.Len(t, n.GroupingFlag, 1)
+			active := n.GroupingFlag[0]
+			require.Equal(t, active, n.ProjectList[0].Typ.NotNullable)
+			detail = detail || active
+			total = total || !active
+		}
+		if q.Nodes[n.Children[0]].NodeType == plan.Node_UNION_ALL {
+			// Global DISTINCT must distinguish the detail key from the total NULL.
+			require.False(t, key.Typ.NotNullable)
+			distinct = true
+		}
+	}
+	require.True(t, detail && total && distinct)
+}
+
 func TestDependentPreparedTypeEdges(t *testing.T) {
 	for _, sql := range []string{
 		`SELECT (SELECT (SELECT ? + n1.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY=n1.N_NATIONKEY) FROM NATION n1`,

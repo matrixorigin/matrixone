@@ -132,7 +132,11 @@ func newProxyHandler(
 			return nil, err
 		}
 	}
-	queryClient, err = client.NewQueryClient(cfg.UUID, morpc.Config{})
+	security, err := morpc.NewProxySecurity(cfg.Security)
+	if err != nil {
+		return nil, err
+	}
+	queryClient, err = client.NewQueryClient(cfg.UUID, morpc.Config{BackendOptions: security.BackendOptions()})
 	if err != nil {
 		return nil, err
 	}

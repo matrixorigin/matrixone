@@ -118,20 +118,47 @@ type GCWindow struct {
 	// exercise a real spill without constructing a production-sized batch.
 	sinkerMemorySizeThreshold int
 
-	retainUnpublished     func(context.Context, []string) error
-	prepareUnpublished    func(context.Context, ioutil.UnpublishedObject) (string, error)
-	finishUnpublished     func(context.Context, string, string) error
-	abandonUnpublished    func(string)
-	rollbackScan          func()
-	prepared              map[string]string
-	cleanupID             string
+	retainUnpublished  func(context.Context, []string) error
+	prepareUnpublished func(context.Context, ioutil.UnpublishedObject) (string, error)
+	finishUnpublished  func(context.Context, string, string) error
+	abandonUnpublished func(string)
+	rollbackScan       func()
+	prepared           map[string]string
+	cleanupID          string
+
+	files                 []objectio.ObjectStats
+	tsRange               WindowRange
 	metadataCleanupFailed bool
+}
 
-	files []objectio.ObjectStats
+// WindowRange tracks the scanned interval. A 4.2 window can also identify
+// the last batch's catalog pair, whose start may differ after a merge.
+type WindowRange struct {
+	start, end      types.TS
+	catalogStart    types.TS
+	hasCatalogStart bool // Zero is a valid first batch start.
+}
 
-	tsRange struct {
-		start types.TS
-		end   types.TS
+func (w *GCWindow) Range() WindowRange {
+	if w == nil {
+		return WindowRange{}
+	}
+	return w.tsRange
+}
+
+// Merge keeps the catalog identity at the latest scanned end. For equal
+// ends prefer an explicit proof, then the latest committed batch start.
+func (r *WindowRange) Merge(other WindowRange) {
+	if other.end.IsEmpty() {
+		return
+	}
+	if r.end.IsEmpty() || other.start.LT(&r.start) {
+		r.start = other.start
+	}
+	if other.end.GT(&r.end) || (other.end == r.end && other.hasCatalogStart &&
+		(!r.hasCatalogStart || other.catalogStart.GT(&r.catalogStart))) {
+		r.end = other.end
+		r.catalogStart, r.hasCatalogStart = other.catalogStart, other.hasCatalogStart
 	}
 }
 
@@ -297,10 +324,11 @@ func (w *GCWindow) ScanCheckpoints(
 	}
 	w.cleanupID = uuid.New().String()
 	start := checkpointEntries[0].GetStart()
-	end := checkpointEntries[len(checkpointEntries)-1].GetEnd()
+	// GC files have no checkpoint kind. Persist the last included timestamp
+	// in both the window and its catalog pair so a restart has the same cut.
+	end := checkpointEntries[len(checkpointEntries)-1].GetInclusiveEnd()
 	previousTSRange := w.tsRange
-	w.tsRange.start = start
-	w.tsRange.end = end
+	w.tsRange = WindowRange{start: start, end: end}
 	getOneBatch := func(cxt context.Context, bat *batch.Batch, mp *mpool.MPool) (bool, error) {
 		select {
 		case <-cxt.Done():
@@ -398,8 +426,6 @@ func (w *GCWindow) ScanCheckpoints(
 		return
 	}
 
-	w.tsRange.start = start
-	w.tsRange.end = end
 	newFiles, _ := sinker.GetResult()
 	if metaFile, err = w.writeMetaForRemainings(
 		ctx, newFiles,
@@ -559,22 +585,11 @@ func objectStatsNames(stats []objectio.ObjectStats) []string {
 }
 
 func (w *GCWindow) Merge(o *GCWindow) {
-	if o == nil || (o.tsRange.start.IsEmpty() && o.tsRange.end.IsEmpty()) {
+	if o == nil || o.tsRange.end.IsEmpty() {
 		return
 	}
 	w.files = append(w.files, o.files...)
-	if w.tsRange.start.IsEmpty() && w.tsRange.end.IsEmpty() {
-		w.tsRange.start = o.tsRange.start
-		w.tsRange.end = o.tsRange.end
-		return
-	}
-
-	if w.tsRange.start.GT(&o.tsRange.start) {
-		w.tsRange.start = o.tsRange.start
-	}
-	if w.tsRange.end.LT(&o.tsRange.end) {
-		w.tsRange.end = o.tsRange.end
-	}
+	w.tsRange.Merge(o.tsRange)
 }
 
 func collectObjectsFromCheckpointData(ctx context.Context, ckpReader *logtail.CKPReader, objects map[string]map[uint64]*ObjectEntry) error {
@@ -710,49 +725,79 @@ func (w *GCWindow) rebuildTable(bat *batch.Batch) {
 	}
 }
 
-func (w *GCWindow) replayData(
-	ctx context.Context,
-	bs []objectio.BlockObject,
-	reader *ioutil.BlockReader) (*batch.Batch, func(), error) {
-	idxes := []uint16{0}
-	bat, release, err := reader.LoadColumns(ctx, idxes, nil, bs[0].GetID(), w.mp)
-	if err != nil {
-		return nil, nil, err
-	}
-	return bat, release, nil
-}
-
-// ReadTable reads an s3 file and replays a GCWindow in memory
+// ReadTable loads a persisted window. Native windows use the inclusive
+// filename range. A 4.2 backup can widen the name without changing the
+// embedded scan range, so the latter takes precedence when present.
 func (w *GCWindow) ReadTable(ctx context.Context, name string, fs fileservice.FileService) error {
-	select {
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	default:
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
-
-	var release1 func()
-	var buffer *batch.Batch
-	defer func() {
-		if release1 != nil {
-			release1()
-		}
-	}()
-	meta := ioutil.DecodeGCMetadataName(name)
-	w.tsRange.start = *meta.GetStart()
-	w.tsRange.end = *meta.GetEnd()
 	reader, err := ioutil.NewFileReaderNoCache(fs, name)
 	if err != nil {
 		return err
 	}
-	bs, err := reader.LoadAllBlocks(ctx, w.mp)
+	blocks, err := reader.LoadAllBlocks(ctx, w.mp)
 	if err != nil {
 		return err
 	}
-	buffer, release1, err = w.replayData(ctx, bs, reader)
+	if len(blocks) != 1 && len(blocks) != 2 {
+		return moerr.NewInternalErrorf(ctx, "invalid GC window block count %d", len(blocks))
+	}
+	stats, release, err := reader.LoadColumns(ctx, []uint16{0}, nil, blocks[0].GetID(), w.mp)
 	if err != nil {
 		return err
 	}
-	w.rebuildTable(buffer)
+	defer release()
+	meta := ioutil.DecodeGCMetadataName(name)
+	if len(blocks) == 1 {
+		w.tsRange = WindowRange{start: *meta.GetStart(), end: *meta.GetEnd()}
+	} else if err := w.readScanRange(ctx, reader, blocks[1], *meta.GetEnd()); err != nil {
+		return err
+	}
+	w.rebuildTable(stats)
+	return nil
+}
+
+func (w *GCWindow) readScanRange(
+	ctx context.Context, reader *ioutil.BlockReader, block objectio.BlockObject, limit types.TS,
+) error {
+	const magic = "GCS1"
+	n := block.GetColumnCount()
+	if n != 1 && n != 2 {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof column count")
+	}
+	proof, release, err := reader.LoadColumns(ctx, []uint16{0, 1}[:n], nil, block.GetID(), w.mp)
+	if err != nil {
+		return err
+	}
+	defer release()
+	v := proof.Vecs[0]
+	if v.Length() != 1 || v.GetType().Oid != types.T_varchar || v.IsNull(0) {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof")
+	}
+	raw := v.GetBytesAt(0)
+	var start, end types.TS
+	if len(raw) != len(magic)+len(start)+len(end) || string(raw[:len(magic)]) != magic {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof encoding")
+	}
+	copy(start[:], raw[len(magic):])
+	copy(end[:], raw[len(magic)+len(start):])
+	if end.IsEmpty() || start.GT(&end) || end.GT(&limit) {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof range")
+	}
+	scanned := WindowRange{start: start, end: end}
+	if n == 2 {
+		catalog := proof.Vecs[1]
+		if catalog.Length() != 1 || catalog.GetType().Oid != types.T_TS || catalog.IsNull(0) {
+			return moerr.NewInternalError(ctx, "invalid GC catalog start")
+		}
+		first := vector.GetFixedAtNoTypeCheck[types.TS](catalog, 0)
+		if first.GT(&end) {
+			return moerr.NewInternalError(ctx, "invalid GC catalog range")
+		}
+		scanned.catalogStart, scanned.hasCatalogStart = first, true
+	}
+	w.tsRange = scanned
 	return nil
 }
 

@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -223,6 +224,14 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if err != nil {
 			return
 		}
+		if types.T(typ.Id) == types.T_int64 && tree.IsSignedCastTarget(exprImpl.Type) &&
+			!function.LegacyPersistedRadixBinding(b.GetContext()) {
+			if value, ok := signedRadixLiteral(exprImpl.Expr); ok {
+				typ.NotNullable = true
+				expr = &Expr{Typ: typ, Expr: makePlan2Int64ConstExpr(value)}
+				return
+			}
+		}
 		if types.T(typ.Id).IsDecimal() && !function.LegacyPersistedRadixBinding(b.GetContext()) {
 			// A syntax-owned HEX/BIT operand denotes an unsigned magnitude in
 			// a new explicit DECIMAL cast. Historical stored definitions choose
@@ -369,7 +378,15 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// numeric cast is, however, a numeric operand contract in MySQL and
 		// must start from the stored ordinal/bitmap instead of that string.
 		if makeTypeByPlan2Type(typ).IsNumeric() {
-			expr, _ = storedMySQLSpecialTypeExpr(expr)
+			// Ordinary GROUP BY binds a display column with a hidden storage
+			// key. Keep the display input for WITH ROLLUP (as in MySQL) and
+			// for BIT and SET targets, which IsNumeric also includes.
+			if raw := b.ctx.mysqlSpecialGroupStorageSlotFor(expr); raw != nil &&
+				!b.ctx.groupingFuncAllowed && types.T(typ.Id) != types.T_bit && !isSetPlanType(&typ) {
+				expr = raw
+			} else {
+				expr, _ = storedMySQLSpecialTypeExpr(expr)
+			}
 		} else if types.T(typ.Id) == types.T_bool {
 			// The explicit CAST ... AS BOOL shares the boolean-truth storage
 			// contract: a projected display label (GROUP BY / DISTINCT /
@@ -537,6 +554,64 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	}
 
 	return
+}
+
+// CAST/CONVERT AS SIGNED [INT|INTEGER] interprets a full-width 64-bit hex or
+// bit literal as a two's complement signed integer. Handle the high bit before
+// binding the raw bytes or applying unary +/-.
+func signedRadixLiteral(src tree.Expr) (int64, bool) {
+	negative := false
+	for {
+		src = unwrapParenExpr(src)
+		unary, ok := src.(*tree.UnaryExpr)
+		if !ok {
+			break
+		}
+		switch unary.Op {
+		case tree.UNARY_PLUS:
+			src = unary.Expr
+		case tree.UNARY_MINUS:
+			if negative {
+				// Double negation over 2^63 overflows signed 64-bit just like -(-2^63).
+				return 0, false
+			}
+			negative = true
+			src = unary.Expr
+		default:
+			return 0, false
+		}
+	}
+	lit, ok := src.(*tree.NumVal)
+	if !ok {
+		return 0, false
+	}
+	raw := lit.String()
+	var (
+		u   uint64
+		err error
+	)
+	switch lit.ValType {
+	case tree.P_hexnum:
+		if len(raw) != len("0x0000000000000000") {
+			return 0, false
+		}
+		u, err = util.HexToInt(raw)
+	case tree.P_bit:
+		if len(raw) != len("0b")+64 {
+			return 0, false
+		}
+		u, err = util.BinaryToInt(raw)
+	default:
+		return 0, false
+	}
+	if err != nil || u <= math.MaxInt64 {
+		return 0, false
+	}
+	// Only -2^63 fits when the unsigned magnitude exceeds MaxInt64.
+	if negative && u != 1<<63 {
+		return 0, false
+	}
+	return int64(u), true
 }
 
 func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {
@@ -5203,12 +5278,17 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 				if function.IntegerArgumentUsesBitSources(name, idx) {
 					expr, err = b.bindIntegerSourceAst(arg, depth, types.T_int64, name, idx)
 				} else {
-					// A numeric-only role retains ordinary string/array selectors.
+					// The argument selects its own overload. A numeric parent
+					// consumes the result, not the underlying ENUM/SET value.
+					labels := function.IntegerArgumentUsesDisplayLabels(name, idx)
+					raw := b.bindRawMySQLSpecialType
+					b.bindRawMySQLSpecialType = raw && !labels
 					previous := b.integerArgumentSourceContext
 					b.integerArgumentSourceContext = true
 					expr, err = b.impl.BindExpr(arg, depth, false)
 					b.integerArgumentSourceContext = previous
-					if err == nil {
+					b.bindRawMySQLSpecialType = raw
+					if err == nil && !labels {
 						expr, err = b.integerArgumentStorageSource(expr)
 					}
 				}
@@ -7699,6 +7779,13 @@ func bindFuncExprAndConstFoldWithNumericInOperand(
 	}
 
 	switch retExpr.GetF().GetFunc().GetObjName() {
+	case "regexp_instr":
+		if args := retExpr.GetF().Args; len(args) >= 5 {
+			if err := validateRegexpInstrReturnOption(ctx, proc, args[4]); err != nil {
+				return nil, err
+			}
+		}
+
 	case "ntile":
 		// The bucket count is execution configuration. Keep prepared parameters
 		// intact, but reject expressions whose value can vary with the input row.
@@ -7852,6 +7939,35 @@ between_fallback:
 		return nil, err
 	}
 	return foldBoundConstant(ctx, expanded, proc)
+}
+
+// MySQL checks a constant return option even when no rows reach the matcher.
+// Probe the bound integer conversion without folding away runtime diagnostics.
+func validateRegexpInstrReturnOption(ctx context.Context, proc *process.Process, option *Expr) error {
+	if lit := option.GetLit(); lit != nil {
+		if !lit.Isnull && !function.ValidRegexpInstrReturnOption(lit.GetI64Val()) {
+			return moerr.NewRegexpReturnOptionError(ctx)
+		}
+		return nil
+	}
+	if proc == nil || !function.IsConstantArgument(option) {
+		return nil
+	}
+
+	proc = processForBoundExpr(ctx, option, proc)
+	vec, free, _, err := rule.EvaluateConstantExpression(proc, option, batch.EmptyForConstFoldBatch)
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrOutOfRange) && integerArgumentConversionOverflow(proc, option) {
+			return moerr.NewRegexpReturnOptionError(ctx)
+		}
+		return err
+	}
+	defer free()
+	if vec != nil && vec.Length() == 1 && !vec.IsNull(0) &&
+		!function.ValidRegexpInstrReturnOption(vector.GetFixedAtWithTypeCheck[int64](vec, 0)) {
+		return moerr.NewRegexpReturnOptionError(ctx)
+	}
+	return nil
 }
 
 // validateNthValueArgs enforces MySQL's bind-time contract for NTH_VALUE:

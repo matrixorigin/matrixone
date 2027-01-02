@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/stretchr/testify/require"
 )
@@ -465,6 +466,27 @@ func TestScanSnapshotWithCurrentRanges_EarlyValidation(t *testing.T) {
 	})
 }
 
+func deleteSnapshotRow(t *testing.T, mp *mpool.MPool, pState *logtailreplay.PartitionState, rowID types.Rowid, ts types.TS) {
+	t.Helper()
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), mp)
+	tsVec := vector.NewVec(types.T_TS.ToType(), mp)
+	pkVec := vector.NewVec(types.T_int64.ToType(), mp)
+	tombstoneRowIDVec := vector.NewVec(types.T_Rowid.ToType(), mp)
+	defer rowIDVec.Free(mp)
+	defer tsVec.Free(mp)
+	defer pkVec.Free(mp)
+	defer tombstoneRowIDVec.Free(mp)
+	require.NoError(t, vector.AppendFixed(rowIDVec, rowID, false, mp))
+	require.NoError(t, vector.AppendFixed(tsVec, ts, false, mp))
+	require.NoError(t, vector.AppendFixed(pkVec, int64(7), false, mp))
+	require.NoError(t, vector.AppendFixed(tombstoneRowIDVec, types.RandomRowid(), false, mp))
+
+	packer := types.NewPacker()
+	defer packer.Close()
+	pState.HandleRowsDelete(context.Background(),
+		mustMarshalVectors(rowIDVec, tsVec, pkVec, tombstoneRowIDVec), packer, mp)
+}
+
 func TestScanSnapshotWithCurrentRangesUsesRangePartitionState(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -473,6 +495,8 @@ func TestScanSnapshotWithCurrentRangesUsesRangePartitionState(t *testing.T) {
 	pState := newTestMaterializedSnapshotPartitionState(t, mp, []testMaterializedSnapshotRow{
 		{rowID: rowID, ts: types.BuildTS(10, 0), id: 7, payload: 70},
 	})
+	// A later in-memory delete must not hide the row in this older snapshot.
+	deleteSnapshotRow(t, mp, pState, rowID, types.BuildTS(25, 0))
 	relData := readutil.NewBlockListRelationData(
 		0,
 		readutil.WithPartitionState(pState),
@@ -628,22 +652,7 @@ func TestCollectSnapshotScanTombstonesUsesProvidedState(t *testing.T) {
 		{rowID: rowID, ts: types.BuildTS(10, 0), id: 7, payload: 70},
 	})
 
-	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), mp)
-	tsVec := vector.NewVec(types.T_TS.ToType(), mp)
-	pkVec := vector.NewVec(types.T_int64.ToType(), mp)
-	tombstoneRowIDVec := vector.NewVec(types.T_Rowid.ToType(), mp)
-	defer rowIDVec.Free(mp)
-	defer tsVec.Free(mp)
-	defer pkVec.Free(mp)
-	defer tombstoneRowIDVec.Free(mp)
-	require.NoError(t, vector.AppendFixed(rowIDVec, rowID, false, mp))
-	require.NoError(t, vector.AppendFixed(tsVec, types.BuildTS(15, 0), false, mp))
-	require.NoError(t, vector.AppendFixed(pkVec, int64(7), false, mp))
-	require.NoError(t, vector.AppendFixed(tombstoneRowIDVec, types.RandomRowid(), false, mp))
-
-	packer := types.NewPacker()
-	defer packer.Close()
-	pState.HandleRowsDelete(context.Background(), mustMarshalVectors(rowIDVec, tsVec, pkVec, tombstoneRowIDVec), packer, mp)
+	deleteSnapshotRow(t, mp, pState, rowID, types.BuildTS(15, 0))
 
 	tombstones, err := collectSnapshotScanTombstones(pState, types.BuildTS(20, 0))
 	require.NoError(t, err)

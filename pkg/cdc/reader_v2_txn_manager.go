@@ -244,13 +244,16 @@ func (tm *TransactionManager) commitLocked(ctx context.Context, updateWatermark 
 		zap.String("to-ts", toTs.ToString()),
 	)
 
-	// Step 1: Send COMMIT to sinker
-	tm.sinker.SendCommit()
-	// Send dummy to ensure COMMIT is sent
-	tm.sinker.SendDummy()
-
-	// Check for errors
-	if err := tm.sinker.Error(); err != nil {
+	var commitErr error
+	sink, confirmsCommit := tm.sinker.(interface{ commitAndWait() error })
+	if confirmsCommit {
+		commitErr = sink.commitAndWait()
+	} else {
+		tm.sinker.SendCommit()
+		tm.sinker.SendDummy()
+		commitErr = tm.sinker.Error()
+	}
+	if err := commitErr; err != nil {
 		logutil.Error(
 			"cdc.txn_manager.send_commit_failed",
 			zap.String("task-id", tm.taskId),
@@ -271,11 +274,11 @@ func (tm *TransactionManager) commitLocked(ctx context.Context, updateWatermark 
 		// Step 2: Update watermark (persistent proof of success). This MUST
 		// happen before marking the tracker as committed. Intermediate snapshot
 		// groups deliberately skip this step.
-		if err := tm.watermarkUpdater.UpdateWatermarkOnly(
-			WithWatermarkOwnerFence(ctx, tm.ownerFence, tm.watermarkGeneration),
-			tm.watermarkKey,
-			&toTs,
-		); err != nil {
+		update := tm.watermarkUpdater.UpdateWatermarkOnly
+		if updater, ok := tm.watermarkUpdater.(*CDCWatermarkUpdater); ok && confirmsCommit {
+			update = updater.updateConfirmedWatermark
+		}
+		if err := update(WithWatermarkOwnerFence(ctx, tm.ownerFence, tm.watermarkGeneration), tm.watermarkKey, &toTs); err != nil {
 			logutil.Error(
 				"cdc.txn_manager.update_watermark_failed",
 				zap.String("task-id", tm.taskId),

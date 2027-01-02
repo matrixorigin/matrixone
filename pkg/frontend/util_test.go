@@ -2256,6 +2256,19 @@ func Test_setMysqlColumnTypeMetadataDecimalLength(t *testing.T) {
 	}
 }
 
+func TestTinyIntResultMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		width  int32
+		length uint32
+	}{{0, 8}, {1, 1}, {8, 8}} {
+		col := new(MysqlColumn)
+		require.NoError(t, setMysqlColumnTypeInfo(t.Context(), types.New(types.T_int8, tc.width, -1), col))
+		require.Equal(t, defines.MYSQL_TYPE_TINY, col.ColumnType())
+		require.True(t, col.IsSigned())
+		require.Equal(t, tc.length, col.Length())
+	}
+}
+
 func Test_setMysqlColumnTypeMetadataMediumIntLength(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
