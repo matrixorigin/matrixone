@@ -1647,6 +1647,7 @@ type GroupBinder struct {
 type HavingBinder struct {
 	baseBinder
 	insideAgg             bool
+	insideWindow          bool
 	bindingProjectedAlias bool
 	rollupHaving          bool
 	bindingHaving         bool

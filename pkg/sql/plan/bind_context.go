@@ -941,6 +941,25 @@ func (bc *BindContext) isRoutineVariable(name string) bool {
 		storedProcedureVariableScope(bc.binder.GetContext(), strings.ToLower(name)) >= 0)
 }
 
+// A direct outer GROUP BY key takes precedence over a HAVING output
+// alias or an unrelated local input. Competing grouped names are ambiguous.
+func (bc *BindContext) correlatedHavingGroupKey(name *tree.UnresolvedName) (tree.Expr, error) {
+	col := name.ColName()
+	key, grouped := bc.correlatedGroupByName[col]
+	if !grouped || len(bc.outerUsingCols[col]) >= 2 || bc.isRoutineVariable(col) {
+		return nil, nil
+	}
+	if key == nil {
+		return nil, ambiguousHavingColumn(bc.binder.GetContext(), col)
+	}
+	if source, local := bc.bindingOfColumn(col); local {
+		if _, alsoGrouped := lookupGroupByAst(bc, name, semanticAstKey(name)); source == nil || alsoGrouped {
+			return nil, ambiguousHavingColumn(bc.binder.GetContext(), col)
+		}
+	}
+	return cloneTreeExpr(key), nil
+}
+
 func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandAliasMode) (tree.Expr, error) {
 	var err error
 
@@ -1048,18 +1067,8 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 			col := exprImpl.ColName()
 			if having, ok := bc.binder.(*HavingBinder); ok &&
 				expandAlias == AliasAfterColumn && having.resolvesAggregateAliases() {
-				// An outer GROUP BY key is visible to HAVING by its bare name,
-				// before output aliases and unrelated local input columns.
-				if key, grouped := bc.correlatedGroupByName[col]; grouped && len(bc.outerUsingCols[col]) < 2 && !bc.isRoutineVariable(col) {
-					if key == nil {
-						return nil, ambiguousHavingColumn(having.GetContext(), col)
-					}
-					if source, local := bc.bindingOfColumn(col); local {
-						if _, alsoGrouped := lookupGroupByAst(bc, exprImpl, semanticAstKey(exprImpl)); source == nil || alsoGrouped {
-							return nil, ambiguousHavingColumn(having.GetContext(), col)
-						}
-					}
-					return cloneTreeExpr(key), nil
+				if key, err := bc.correlatedHavingGroupKey(exprImpl); err != nil || key != nil {
+					return key, err
 				}
 				if _, candidate := bc.aliasMap[col]; candidate {
 					// HavingBinder checks GROUP BY identity before the output name.

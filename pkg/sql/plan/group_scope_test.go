@@ -77,25 +77,55 @@ func TestCorrelatedHavingGroupScope(t *testing.T) {
 	builder := newSelectBuilder(t)
 	outer, _, err := bindGroupScope(t, builder, nil, "select a from select_test.bind_select o")
 	require.NoError(t, err)
-	for _, tc := range []struct {
-		sql string
-		pos int32
-	}{
-		{"select o.a as b, o.b as bb group by o.a, o.b having b is null", 1},
-		{"select o.a from select_test.bind_select l group by o.a having a is null", 0},
+	for _, predicate := range []string{
+		"is null", "is unknown", "is not unknown", "is true", "is not true", "is false", "is not false",
 	} {
-		ctx, predicates, err := bindGroupScope(t, builder, outer, tc.sql)
-		require.NoError(t, err, tc.sql)
-		require.Len(t, predicates, 1)
-		col := predicates[0].GetF().Args[0].GetCol()
-		require.NotNil(t, col)
-		require.Equal(t, ctx.groupTag, col.RelPos, tc.sql)
-		require.Equal(t, tc.pos, col.ColPos, tc.sql)
+		t.Run(predicate, func(t *testing.T) {
+			ctx, predicates, err := bindGroupScope(t, builder, outer,
+				"select o.a as b, o.b as bb group by o.a, o.b having b "+predicate)
+			require.NoError(t, err)
+			require.Len(t, predicates, 1)
+			// Truth predicates can cast the numeric group key to BOOL.
+			col := unwrapColOrCastCol(predicates[0].GetF().Args[0])
+			require.NotNil(t, col)
+			require.Equal(t, ctx.groupTag, col.RelPos)
+			require.Equal(t, int32(1), col.ColPos)
+		})
 	}
+	ctx, predicates, err := bindGroupScope(t, builder, outer,
+		"select o.a from select_test.bind_select l group by o.a having a is null")
+	require.NoError(t, err)
+	require.Len(t, predicates, 1)
+	col := predicates[0].GetF().Args[0].GetCol()
+	require.NotNil(t, col)
+	require.Equal(t, ctx.groupTag, col.RelPos)
+	require.Zero(t, col.ColPos)
 	_, _, err = bindGroupScope(t, builder, outer, "select o.a from select_test.bind_select l group by o.a, l.a having a is null")
+	require.ErrorContains(t, err, "ambiguous")
+	_, _, err = bindGroupScope(t, builder, outer, "select o.a from select_test.bind_select l group by o.a, l.a having a is unknown")
 	require.ErrorContains(t, err, "ambiguous")
 	_, _, err = bindGroupScope(t, builder, outer, "select o.a from select_test.bind_select l group by o.a having l.a is null")
 	require.ErrorContains(t, err, "must appear in the GROUP BY clause")
+
+	// A truth test inside an aggregate still reads the local input.
+	ctx, _, err = bindGroupScope(t, builder, outer,
+		"select count(a is true) from select_test.bind_select l group by o.a having count(a is true) > 0")
+	require.NoError(t, err)
+	require.Len(t, ctx.aggregates, 1)
+	input := unwrapColOrCastCol(ctx.aggregates[0].GetF().Args[0].GetF().Args[0])
+	require.NotNil(t, input)
+	require.Equal(t, ctx.bindingByTable["l"].tag, input.RelPos)
+
+	// Window inputs retain source scope even when both columns are grouped.
+	ctx, _, err = bindGroupScope(t, builder, outer,
+		"select o.a from select_test.bind_select l group by o.a, l.a having row_number() over (order by a is true) > 0")
+	require.NoError(t, err)
+	require.Len(t, ctx.windows, 1)
+	order := ctx.windows[0].GetW().OrderBy[0].Expr
+	col = unwrapColOrCastCol(order.GetF().Args[0])
+	require.NotNil(t, col)
+	require.Equal(t, ctx.groupTag, col.RelPos)
+	require.Equal(t, int32(1), col.ColPos)
 }
 
 func TestCorrelatedHavingProjectedColumn(t *testing.T) {
@@ -104,6 +134,7 @@ func TestCorrelatedHavingProjectedColumn(t *testing.T) {
 	require.NoError(t, err)
 	for _, sql := range []string{
 		"select o.a group by o.b having a is null",
+		"select o.a from select_test.bind_select l group by o.b having a is not unknown",
 		"select o.a as x group by o.b having x is null",
 	} {
 		ctx, predicates, err := bindGroupScope(t, builder, outer, sql)
@@ -116,6 +147,7 @@ func TestCorrelatedHavingProjectedColumn(t *testing.T) {
 	}
 	for _, sql := range []string{
 		"select o.a group by o.b having sum(o.a) > 0",
+		"select o.a group by o.b having sum(o.a) is unknown",
 		"select sum(o.a) as x group by o.b having x > 0",
 	} {
 		_, _, err := bindGroupScope(t, builder, outer, sql)
