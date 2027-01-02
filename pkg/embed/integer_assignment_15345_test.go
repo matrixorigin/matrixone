@@ -1237,13 +1237,9 @@ func TestIntegerAssignment15345GeneratedWidthCastWire(t *testing.T) {
 }
 
 func TestIntegerAssignment15345GeneratedArchiveWire(t *testing.T) {
-	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
-		exec := func(t *testing.T, query string) {
-			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
-		}
-		exec(t, "SET sql_mode='STRICT_ALL_TABLES'")
+	withCastWarningConn(t, func(setup context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		_, err := conn.ExecContext(setup, "SET sql_mode='STRICT_ALL_TABLES'")
+		require.NoError(t, err)
 		for _, storage := range []string{"STORED", "VIRTUAL"} {
 			for _, tc := range []struct {
 				name, source, target, castType, input, clamp string
@@ -1260,7 +1256,7 @@ func TestIntegerAssignment15345GeneratedArchiveWire(t *testing.T) {
 			} {
 				for _, expression := range []string{"CAST(x AS " + tc.castType + ")", "CONVERT(x, " + tc.castType + ")"} {
 					t.Run(storage+"/"+tc.name+"/"+expression, func(t *testing.T) {
-						checkGeneratedArchiveWire(t, ctx, conn, wire, storage, tc.source, tc.target, expression, tc.input, tc.clamp)
+						checkGeneratedArchiveWire(t, conn, wire, storage, tc.source, tc.target, expression, tc.input, tc.clamp)
 					})
 				}
 			}
@@ -1278,15 +1274,18 @@ func TestIntegerAssignment15345GeneratedArchiveWire(t *testing.T) {
 				{"nested-width-control", "INT UNSIGNED", "CAST(CAST(x AS UNSIGNED INT) AS INT UNSIGNED)", "4294967296", ""},
 			} {
 				t.Run(storage+"/"+tc.name, func(t *testing.T) {
-					checkGeneratedArchiveWire(t, ctx, conn, wire, storage, "BIGINT", tc.target, tc.expression, tc.input, tc.clamp)
+					checkGeneratedArchiveWire(t, conn, wire, storage, "BIGINT", tc.target, tc.expression, tc.input, tc.clamp)
 				})
 			}
 		}
 	})
 }
 
-func checkGeneratedArchiveWire(t *testing.T, ctx context.Context, conn *sql.Conn, wire *castWarningWireConn, storage, source, target, expression, input, clamp string) {
+func checkGeneratedArchiveWire(t *testing.T, conn *sql.Conn, wire *castWarningWireConn, storage, source, target, expression, input, clamp string) {
 	t.Helper()
+	// Share the wire session, but bound each independent expression separately.
+	ctx, cancel := context.WithTimeout(t.Context(), castWarningTimeout)
+	defer cancel()
 	exec := func(t *testing.T, query string) {
 		t.Helper()
 		_, err := conn.ExecContext(ctx, query)
@@ -1358,13 +1357,9 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal(data, &fixtures))
 	require.Len(t, fixtures, 106)
-	withCastWarningConn(t, func(ctx context.Context, cn ServiceOperator, dbName string, conn *sql.Conn, wire *castWarningWireConn) {
-		exec := func(t *testing.T, sql string) {
-			t.Helper()
-			_, err := conn.ExecContext(ctx, sql)
-			require.NoError(t, err, sql)
-		}
-		exec(t, "SET sql_mode='STRICT_ALL_TABLES'")
+	withCastWarningConn(t, func(setup context.Context, cn ServiceOperator, dbName string, conn *sql.Conn, wire *castWarningWireConn) {
+		_, err := conn.ExecContext(setup, "SET sql_mode='STRICT_ALL_TABLES'")
+		require.NoError(t, err)
 		for _, storage := range []string{"STORED", "VIRTUAL"} {
 			for _, tc := range []struct {
 				name, source, target, expression, archive, input, value, clamp, seed string
@@ -1418,6 +1413,13 @@ func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
 				{"c8_pair_alias", "`'a` BIGINT", "BIGINT UNSIGNED", "CAST(`'a` + `'a` AS UNSIGNED INT)", "cast('a + 'a as int unsigned)", "-1", "-1", "", "2"},
 			} {
 				t.Run(storage+"/"+tc.name, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(t.Context(), castWarningTimeout)
+					defer cancel()
+					exec := func(t *testing.T, sql string) {
+						t.Helper()
+						_, err := conn.ExecContext(ctx, sql)
+						require.NoError(t, err, sql)
+					}
 					column := tc.source[:strings.LastIndexByte(tc.source, ' ')]
 					var ordinary *mysql.MySQLError
 					var ordinaryValue string

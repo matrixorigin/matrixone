@@ -115,17 +115,19 @@ func TestEqualityDomainLiveKeys(t *testing.T) {
 	require.Zero(t, total)
 }
 
-func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
+func TestBoundEqualityRows(t *testing.T) {
 	// MemoryFS shares allocator channels across test cases.
 	_ = fileservice.DefaultCacheDataAllocator()
 	for _, tc := range []struct {
 		name                      string
 		keys                      []int32
+		updated                   bool
 		partial, rare, hot, total uint64
 		wantProbes                int
 	}{
-		{"dense", []int32{-4, -3, -2, -1, 0, 1, 2, 3}, 7, 2, 7, 8, 1},
-		{"sparse", []int32{-4, -3, -2, -1, 0, 1, 2, 100}, 10, 10, 10, 10, 0},
+		{"append only", []int32{-4, -3, -2, -1, 0, 1, 2, 100}, false, 0, 1, 7, 8, 0},
+		{"dense", []int32{-4, -3, -2, -1, 0, 1, 2, 3}, true, 7, 2, 7, 8, 1},
+		{"sparse", []int32{-4, -3, -2, -1, 0, 1, 2, 100}, true, 10, 10, 10, 10, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -174,14 +176,17 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 				}, tombstone))
 				return stats
 			}
-			// Replace the first two keys. Both physical blocks contain both values.
 			old := write(1, ints(tc.keys), []int32{0, 0, 0, 0, 0, 0, 0, 1})
-			replacement := write(2, ints(tc.keys[:2]), []int32{1, 0})
-			rows := make([]types.Rowid, 2)
-			for i := range rows {
-				rows[i] = types.NewRowIDWithObjectIDBlkNumAndRowID(*old.ObjectName().ObjectId(), 0, uint32(i))
+			var replacement objectio.ObjectStats
+			if tc.updated {
+				// Replace the first two keys. Both blocks contain both values.
+				replacement = write(2, ints(tc.keys[:2]), []int32{1, 0})
+				rows := make([]types.Rowid, 2)
+				for i := range rows {
+					rows[i] = types.NewRowIDWithObjectIDBlkNumAndRowID(*old.ObjectName().ObjectId(), 0, uint32(i))
+				}
+				write(2, testutil.NewRowidVector(len(rows), types.T_Rowid.ToType(), mp, false, nil, rows), tc.keys[:2])
 			}
-			write(2, testutil.NewRowidVector(len(rows), types.T_Rowid.ToType(), mp, false, nil, rows), tc.keys[:2])
 			publish()
 
 			// Keep both the blocked probe and the successful in-memory read on
@@ -218,7 +223,8 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 					return ctx.Err()
 				}}
 				probeLimit = 3
-				check(1, 10, 10) // A fully cold cache supplies no evidence.
+				physical := uint64(old.Rows()) + uint64(replacement.Rows())
+				check(1, physical, physical) // A fully cold cache supplies no evidence.
 				require.Zero(t, reads)
 				probeLimit = 0
 				load := func(loc objectio.Location) {
@@ -226,31 +232,39 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 					_, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
 					require.NoError(t, err)
 				}
-				load(replacement.ObjectLocation())
-				// The uncached original still contributes its full key span.
-				check(1, tc.partial, tc.total)
-				probeLimit = 1
-				check(1, tc.partial, tc.total) // even a perfect block cannot offset the deletes
-				require.Zero(t, reads)
-				probeLimit = 3
-				check(1, tc.partial, tc.total) // deadline preserves partial evidence
-				require.Equal(t, tc.wantProbes, reads)
-				require.NoError(t, ctx.Err())
-				e.fs = fs
-				check(1, tc.rare, tc.total)
-				probeLimit = 0
+				if tc.updated {
+					load(replacement.ObjectLocation())
+					// The uncached original still contributes its full key span.
+					check(1, tc.partial, tc.total)
+					probeLimit = 1
+					check(1, tc.partial, tc.total) // even a perfect block cannot offset the deletes
+					require.Zero(t, reads)
+					probeLimit = 3
+					check(1, tc.partial, tc.total) // deadline preserves partial evidence
+					require.Equal(t, tc.wantProbes, reads)
+					require.NoError(t, ctx.Err())
+					e.fs = fs
+					check(1, tc.rare, tc.total)
+					probeLimit = 0
+				}
 				load(old.ObjectLocation())
-				// Seven original nonmatches lose two to the tombstone. The replacement adds one.
+				// After an update two original nonmatches are deleted and one is added.
 				check(1, tc.rare, tc.total)
 				check(0, tc.hot, tc.total)
+				// Direct block evidence does not depend on primary key layout.
+				want := tc.rare
+				if tc.updated {
+					want = physical
+				}
 				table.ClusterBy = &plan.ClusterByDef{Name: "g"}
-				check(1, 10, 10)
+				check(1, want, physical)
 				table.ClusterBy = nil
 				table.Cols[0].Typ.Id = int32(types.T_int64)
-				check(1, 10, 10)
+				check(1, want, physical)
 				table.Cols[0].Typ = typ
 				txn.readOnly.Store(false)
 				check(1, 0, 0)
+
 			})
 		})
 	}

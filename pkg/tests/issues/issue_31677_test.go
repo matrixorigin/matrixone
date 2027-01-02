@@ -100,7 +100,9 @@ func runConcurrentRoleGrantCycle(t *testing.T, firstCN, secondCN embed.ServiceOp
 	_, err = root.ExecContext(ctx, "create account "+account+" admin_name 'root' identified by '111'")
 	require.NoError(t, err)
 	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		// DROP ACCOUNT runs a sequence of catalog DDLs. Give it its own
+		// DDL budget even when the grant scenario has timed out.
+		cleanupCtx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
 		if _, err := root.ExecContext(cleanupCtx, "drop account if exists "+account); err != nil {
 			t.Errorf("drop test account: %v", err)
