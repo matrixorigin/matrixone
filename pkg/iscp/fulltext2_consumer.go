@@ -119,8 +119,10 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 						client.WithTxnIsolation(txn.TxnIsolation_RC),
 					}
 				}
+				var flushTxn client.TxnOperator
 				err = c.runFulltext2Txn(ctx, r, w, len(segs) > 0,
 					func(sqlproc *sqlexec.SqlProcess) (err error) {
+						flushTxn = sqlproc.SqlCtx.Txn()
 						startChunk, err := fulltext2.NextTailChunkId(sqlproc, w.cfg)
 						if err != nil {
 							return err
@@ -161,17 +163,16 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 					reportIndexConsumerErr(errch, err)
 					return
 				}
-				// The tail this flush committed is now durable, but the querying CN may
-				// still serve a warm cache loaded before it (an index created empty has
-				// no tag=0 base, so that warm copy is doc-less). Drop it IF idle so the
-				// next query reloads the tail; a busy entry stays warm (RemoveIdle is a
-				// no-op on it) and refreshes later via the IsStale sweep, so this never
-				// thrashes concurrent readers. No-op when nothing was written. Without
-				// this, an incremental INSERT/UPDATE/DELETE stays invisible until the
-				// ~10-minute housekeeping sweep (#30401); the reloaded object is still
-				// read-only, so the read-only-cache contract is unchanged.
+				// The tail this flush committed is now durable, but this CN may still
+				// serve a cached index loaded before it. Refresh it, without an
+				// interruption of the searches that use it. Without this, the change
+				// stays invisible until the ~10-minute housekeeping sweep (#30401).
 				if len(segs) > 0 {
-					fulltext2.EvictIdleCache(w.cfg.IndexTable)
+					var commitTS timestamp.Timestamp
+					if flushTxn != nil {
+						commitTS = flushTxn.Txn().CommitTS
+					}
+					fulltext2.EvictIdleCache(w.cfg.IndexTable, commitTS)
 				}
 				return
 			}

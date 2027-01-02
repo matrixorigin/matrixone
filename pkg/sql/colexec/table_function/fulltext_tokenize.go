@@ -74,29 +74,28 @@ func (u *tokenizeState) reset(tf *TableFunction, proc *process.Process) {
 }
 
 func (u *tokenizeState) call(tf *TableFunction, proc *process.Process) (vm.CallResult, error) {
-
 	u.batch.CleanOnlyData()
-
-	// write the batch
-	n := 0
-	for i := u.offset; i < len(u.doc.Words) && n < 8192; i++ {
-		// type of id follow primary key column
-		vector.AppendAny(u.batch.Vecs[0], u.doc.Words[i].DocId, false, proc.Mp())
-		// pos
-		vector.AppendFixed[int32](u.batch.Vecs[1], u.doc.Words[i].Pos, false, proc.Mp())
-		// word
-		vector.AppendBytes(u.batch.Vecs[2], []byte(u.doc.Words[i].Word), false, proc.Mp())
-
-		n++
-	}
-
-	u.offset += n
-	u.batch.SetRowCount(n)
-
-	if u.batch.RowCount() == 0 {
+	words := u.doc.Words[u.offset:]
+	if len(words) == 0 {
 		return vm.CancelResult, nil
 	}
-
+	words = words[:min(len(words), 8192)]
+	mp := proc.Mp()
+	ids, positions, tokens := u.batch.Vecs[0], u.batch.Vecs[1], u.batch.Vecs[2]
+	for i := range words {
+		entry := &words[i]
+		if err := vector.AppendAny(ids, entry.DocId, false, mp); err != nil {
+			return vm.CancelResult, err
+		}
+		if err := vector.AppendFixed(positions, entry.Pos, false, mp); err != nil {
+			return vm.CancelResult, err
+		}
+		if err := vector.AppendBytes(tokens, []byte(entry.Word), false, mp); err != nil {
+			return vm.CancelResult, err
+		}
+	}
+	u.offset += len(words)
+	u.batch.SetRowCount(len(words))
 	return vm.CallResult{Status: vm.ExecNext, Batch: u.batch}, nil
 }
 
