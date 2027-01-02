@@ -2080,21 +2080,31 @@ func regexp2PrepareExpression(
 			reserved = 0
 		}
 	}
-	tree, err := regexp2syntax.Parse(expression, regexp2syntax.RE2)
+	tree, code, err := parseRegexp2Expression(expression, regexp2syntax.RE2)
 	if err != nil {
-		release()
-		return nil, nil, nil, err
-	}
-	code, err := regexp2syntax.Write(tree)
-	if err != nil {
-		release()
-		return nil, nil, nil, err
-	}
-	if err := validateRegexp2CodeBudget(code); err != nil {
 		release()
 		return nil, nil, nil, err
 	}
 	return tree, code, release, nil
+}
+
+// Callers reserve their own compile budget before parsing. ICU keeps its
+// subject allowance through compilation, JSON Schema uses a separate pool.
+func parseRegexp2Expression(
+	expression string, options regexp2syntax.RegexOptions,
+) (*regexp2syntax.RegexTree, *regexp2syntax.Code, error) {
+	tree, err := regexp2syntax.Parse(expression, options)
+	if err != nil {
+		return nil, nil, err
+	}
+	code, err := regexp2syntax.Write(tree)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := validateRegexp2CodeBudget(code); err != nil {
+		return nil, nil, err
+	}
+	return tree, code, nil
 }
 
 func validateRegexp2CodeBudget(code *regexp2syntax.Code) error {
@@ -2164,20 +2174,18 @@ type regexp2Repeat struct {
 	infinite       bool
 	nullable       bool
 	assertionScope int
+	captureCount   int64
 }
 
 func regexp2NullableRepeatStateBudget(code *regexp2syntax.Code) (int64, error) {
-	return regexp2RepeatStateBudget(code, 0)
-}
-
-func regexp2RepeatStateBudget(code *regexp2syntax.Code, subjectRunes int64) (int64, error) {
-	if subjectRunes < 0 {
-		return 0, regexp2InvalidInputf("invalid regular expression subject size")
-	}
 	repeats, err := regexp2CollectRepeats(code)
 	if err != nil {
 		return 0, err
 	}
+	return regexp2RepeatStateBudget(repeats, 0)
+}
+
+func regexp2RepeatStateBudget(repeats []regexp2Repeat, subjectRunes int64) (int64, error) {
 	stateBudget := int64(0)
 	for i := range repeats {
 		if regexp2RepeatHasParent(repeats, i) {
@@ -2342,20 +2350,13 @@ func regexp2RepeatCost(repeats []regexp2Repeat, parent int, subjectRunes int64) 
 	return cost, true
 }
 
-func regexp2CaptureHistoryBudget(code *regexp2syntax.Code, subjectRunes int64) (int64, error) {
-	if subjectRunes < 0 {
-		return 0, regexp2InvalidInputf("invalid regular expression subject size")
-	}
-	repeats, err := regexp2CollectRepeats(code)
-	if err != nil {
-		return 0, err
-	}
+func regexp2CaptureHistoryBudget(repeats []regexp2Repeat, subjectRunes int64) (int64, error) {
 	totalEntries := int64(0)
 	for i := range repeats {
 		if regexp2RepeatHasParent(repeats, i) {
 			continue
 		}
-		entries, ok := regexp2RepeatCaptureHistoryCost(repeats, code, i, subjectRunes)
+		entries, ok := regexp2RepeatCaptureHistoryCost(repeats, i, subjectRunes)
 		if !ok || entries > regexp2MaxEvaluationMemoryBytes/regexp2CaptureHistoryBytes-totalEntries {
 			return 0, regexp2InvalidInputf("regular expression evaluation exceeds the maximum supported memory of %d bytes", regexp2MaxEvaluationMemoryBytes)
 		}
@@ -2366,7 +2367,6 @@ func regexp2CaptureHistoryBudget(code *regexp2syntax.Code, subjectRunes int64) (
 
 func regexp2RepeatCaptureHistoryCost(
 	repeats []regexp2Repeat,
-	code *regexp2syntax.Code,
 	parent int,
 	subjectRunes int64,
 ) (int64, bool) {
@@ -2374,7 +2374,7 @@ func regexp2RepeatCaptureHistoryCost(
 	if maximum <= 0 {
 		return 0, false
 	}
-	captureCount := regexp2RepeatCaptureCount(code, repeats, parent)
+	captureCount := repeats[parent].captureCount
 	entryLimit := int64(regexp2MaxEvaluationMemoryBytes / regexp2CaptureHistoryBytes)
 	if captureCount > entryLimit/maximum {
 		return 0, false
@@ -2384,7 +2384,7 @@ func regexp2RepeatCaptureHistoryCost(
 		if i == parent || !regexp2RepeatDirectChild(repeats, parent, i) {
 			continue
 		}
-		childCost, ok := regexp2RepeatCaptureHistoryCost(repeats, code, i, subjectRunes)
+		childCost, ok := regexp2RepeatCaptureHistoryCost(repeats, i, subjectRunes)
 		if !ok {
 			return 0, false
 		}
@@ -2644,6 +2644,24 @@ func regexp2ZeroWidthAssertionEnd(code *regexp2syntax.Code, start, end int) (int
 	return 0, false
 }
 
+// Only the repeat and capture counts depend on the instruction stream.
+// Keep the budget inputs independent of the executable program and its tables.
+type regexp2EvaluationPlan struct {
+	trackCount, capsize int
+	repeats             []regexp2Repeat
+}
+
+func newRegexp2EvaluationPlan(code *regexp2syntax.Code) (regexp2EvaluationPlan, error) {
+	repeats, err := regexp2CollectRepeats(code)
+	if err != nil {
+		return regexp2EvaluationPlan{}, err
+	}
+	for i := range repeats {
+		repeats[i].captureCount = regexp2RepeatCaptureCount(code, repeats, i)
+	}
+	return regexp2EvaluationPlan{trackCount: code.TrackCount, capsize: code.Capsize, repeats: repeats}, nil
+}
+
 func regexp2EvaluationMemoryBudget(
 	code *regexp2syntax.Code,
 	subjectRunes int,
@@ -2652,7 +2670,15 @@ func regexp2EvaluationMemoryBudget(
 	if code == nil || subjectRunes < 0 || compiledBytes < 0 {
 		return 0, regexp2InvalidInputf("invalid regular expression evaluation budget")
 	}
-	trackCount := code.TrackCount
+	plan, err := newRegexp2EvaluationPlan(code)
+	if err != nil {
+		return 0, err
+	}
+	return plan.memoryBudget(subjectRunes, compiledBytes)
+}
+
+func (plan regexp2EvaluationPlan) memoryBudget(subjectRunes, compiledBytes int) (int64, error) {
+	trackCount := plan.trackCount
 	if trackCount < 1 {
 		trackCount = 1
 	}
@@ -2663,11 +2689,11 @@ func regexp2EvaluationMemoryBudget(
 	if states > regexp2MaxEvaluationStates {
 		return 0, regexp2InvalidInputf("regular expression evaluation exceeds the maximum supported backtracking state")
 	}
-	nullableStates, err := regexp2RepeatStateBudget(code, int64(subjectRunes))
+	nullableStates, err := regexp2RepeatStateBudget(plan.repeats, int64(subjectRunes))
 	if err != nil {
 		return 0, err
 	}
-	captureHistoryBytes, err := regexp2CaptureHistoryBudget(code, int64(subjectRunes))
+	captureHistoryBytes, err := regexp2CaptureHistoryBudget(plan.repeats, int64(subjectRunes))
 	if err != nil {
 		return 0, err
 	}
@@ -2677,7 +2703,7 @@ func regexp2EvaluationMemoryBudget(
 	}
 	runnerBytes := states * regexp2RunnerBytesPerState
 	nullableRunnerBytes := nullableStates * regexp2NullableBytesPerState
-	captureBytes := int64(code.Capsize+1) * 32
+	captureBytes := int64(plan.capsize+1) * 32
 	total := compiled + runnerBytes + nullableRunnerBytes + captureHistoryBytes + captureBytes
 	if total > regexp2MaxEvaluationMemoryBytes {
 		return 0, regexp2InvalidInputf("regular expression evaluation exceeds the maximum supported memory of %d bytes", regexp2MaxEvaluationMemoryBytes)
@@ -2702,13 +2728,27 @@ func compileRegexp2Expression(
 	lineMode regexp2.LineMode,
 	lineMask bool,
 ) (*regexp2.Regexp, error) {
-	expression = remapRegexp2Backreferences(expression, userGroupToEngine)
-	re, err := regexp2.Compile(expression, regexp2.RE2)
+	return compileRegexp2ExpressionWithOptions(expression, regexp2.RE2, userGroupToEngine, lineMode, lineMask)
+}
+
+func compileRegexp2ExpressionWithOptions(
+	expression string,
+	options regexp2.RegexOptions,
+	userGroupToEngine []int,
+	lineMode regexp2.LineMode,
+	lineMask bool,
+) (*regexp2.Regexp, error) {
+	if len(userGroupToEngine) > 0 {
+		expression = remapRegexp2Backreferences(expression, userGroupToEngine)
+	}
+	re, err := regexp2.Compile(expression, options)
 	if err != nil {
 		return nil, err
 	}
 	re.MatchTimeout = regexp2MatchTimeout
-	re.SetLinePolicy(lineMode, lineMask)
+	if lineMode != 0 || lineMask {
+		re.SetLinePolicy(lineMode, lineMask)
+	}
 	return re, nil
 }
 
@@ -2807,6 +2847,21 @@ type regexp2Input struct {
 	budget      int64
 }
 
+func acquireRegexp2BudgetFrom(counter *atomic.Int64, limit int64, budget int64) (int64, error) {
+	if budget < 0 || budget > limit {
+		return 0, regexp2InvalidInputf("regular expression subject exceeds the maximum active memory budget")
+	}
+	for {
+		active := counter.Load()
+		if active+budget > limit {
+			return 0, regexp2InvalidInputf("regular expression evaluation exceeds the maximum active memory budget")
+		}
+		if counter.CompareAndSwap(active, active+budget) {
+			return budget, nil
+		}
+	}
+}
+
 func acquireRegexp2SubjectBudget(valueBytes int, evaluationBytes int64) (int64, error) {
 	// The runner needs a rune slice and the offset table needs one machine word
 	// per rune. Reserve a conservative fixed multiplier before constructing
@@ -2817,18 +2872,7 @@ func acquireRegexp2SubjectBudget(valueBytes int, evaluationBytes int64) (int64, 
 		return 0, regexp2InvalidInputf("invalid regular expression evaluation budget")
 	}
 	budget := int64(valueBytes)*16 + 64<<10 + evaluationBytes
-	if budget > regexp2MaxActiveSubjectBytes {
-		return 0, regexp2InvalidInputf("regular expression subject exceeds the maximum active memory budget")
-	}
-	for {
-		active := regexp2ActiveSubjectBytes.Load()
-		if active+budget > regexp2MaxActiveSubjectBytes {
-			return 0, regexp2InvalidInputf("regular expression evaluation exceeds the maximum active memory budget")
-		}
-		if regexp2ActiveSubjectBytes.CompareAndSwap(active, active+budget) {
-			return budget, nil
-		}
-	}
+	return acquireRegexp2BudgetFrom(&regexp2ActiveSubjectBytes, regexp2MaxActiveSubjectBytes, budget)
 }
 
 func newRegexp2Input(value string, binary bool, evaluationBytes int64) (*regexp2Input, error) {

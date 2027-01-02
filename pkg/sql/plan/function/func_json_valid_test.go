@@ -27,11 +27,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/internal/jsonschema"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
-	"github.com/xeipuuv/gojsonschema"
 )
 
 func initJsonValidTestCase() []scalarCase {
@@ -514,10 +514,19 @@ func TestJsonSchemaValid(t *testing.T) {
 		checkFunction(t, proc, JsonSchemaValid, tc.expect, tc.inputs...)
 	})
 
-	t.Run("invalid schema compile error", func(t *testing.T) {
-		tc := namedCase("json_schema_valid invalid pattern",
-			wantFunctionError(types.T_bool.ToType()),
+	t.Run("syntax invalid pattern ignored per MySQL 8.0.45", func(t *testing.T) {
+		tc := namedCase("json_schema_valid invalid pattern ignored",
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{"type":"string","pattern":"["}`}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{`"abc"`}, nil),
+		)
+		checkFunction(t, proc, JsonSchemaValid, tc.expect, tc.inputs...)
+	})
+
+	t.Run("invalid schema compile error", func(t *testing.T) {
+		tc := namedCase("json_schema_valid invalid json schema",
+			wantFunctionError(types.T_bool.ToType()),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{invalid`}, nil),
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{`"abc"`}, nil),
 		)
 		checkFunction(t, proc, JsonSchemaValid, tc.expect, tc.inputs...)
@@ -526,7 +535,7 @@ func TestJsonSchemaValid(t *testing.T) {
 	t.Run("constant invalid schema with null document", func(t *testing.T) {
 		tc := namedCase("json_schema_valid invalid const schema null document",
 			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{"type":"string","pattern":"["}`}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`true`}, nil),
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{``}, []bool{true}),
 		)
 		checkFunction(t, proc, JsonSchemaValid, tc.expect, tc.inputs...)
@@ -535,7 +544,7 @@ func TestJsonSchemaValid(t *testing.T) {
 	t.Run("constant invalid schema report with null document", func(t *testing.T) {
 		tc := namedCase("json_schema_validation_report invalid const schema null document",
 			NewFunctionTestResult(types.T_json.ToType(), false, []string{``}, []bool{true}),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{"type":"string","pattern":"["}`}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`true`}, nil),
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{``}, []bool{true}),
 		)
 		checkFunction(t, proc, JsonSchemaValidationReport, tc.expect, tc.inputs...)
@@ -639,61 +648,65 @@ func TestJsonSchemaMySQLDraft4Dialect(t *testing.T) {
 	})
 }
 
+func mustValidateCompiledByteJson(t *testing.T, compiled *jsonschema.CompiledSchema, doc string) jsonschema.ValidationResult {
+	t.Helper()
+	bj, err := types.ParseStringToByteJson(doc)
+	require.NoError(t, err)
+	dv, err := makeByteJsonValue(bj)
+	require.NoError(t, err)
+	evalCtx := newJsonSchemaRegexEvalCtx()
+	defer evalCtx.Close()
+	res, err := compiled.Validate(context.Background(), dv, true, evalCtx)
+	require.NoError(t, err)
+	return res
+}
+
 func TestNormalizeMySQLDraft4SchemaPositions(t *testing.T) {
-	decoder := json.NewDecoder(strings.NewReader(`{
+	// Verify every Draft 4 keyword position directly through native compilation
+	// and validation: ignored Draft-07 keywords / non-string $ref / non-boolean
+	// exclusive bounds do not break valid schemas, while property names matching
+	// keywords ("format", "id", "$id") and literal enum values stay intact.
+	schemaText := `{
 		"format":"email",
 		"$ref":1,
 		"exclusiveMinimum":5,
-		"properties":{"id":{"type":"integer"},"format":{"type":"string"},"ref":{"$ref":false}},
+		"properties":{
+			"id":{"type":"integer"},
+			"format":{"type":"string"},
+			"ref":{"$ref":false,"type":"integer"},
+			"defref":{"$ref":"#/definitions/id"},
+			"defsref":{"$ref":"#/$defs/$id"}
+		},
 		"additionalProperties":{"minimum":5,"exclusiveMinimum":"5"},
-		"not":{"exclusiveMaximum":true},
-		"dependencies":{"a":{"maximum":5,"exclusiveMaximum":false}},
+		"not":{"type":"null","exclusiveMaximum":true},
+		"dependencies":{"a":{"type":"object","properties":{"v":{"maximum":5,"exclusiveMaximum":false}}}},
 		"definitions":{"id":{"type":"integer"},"$id":{"type":"string"}},
 		"$defs":{"id":{"type":"integer"},"$id":{"type":"string"}},
-		"enum":[{"id":"literal","$id":"literal","$ref":1,"format":"email","exclusiveMinimum":5}],
 		"default":{"id":"#/definitions/default","format":"email","exclusiveMinimum":5},
 		"const":{"id":"literal","$id":"literal","format":"email","exclusiveMinimum":5},
 		"unknown":{"id":"#/definitions/alias","$id":"#/definitions/alias","format":"email","exclusiveMinimum":5}
-	}`))
-	decoder.UseNumber()
-	var schema any
-	require.NoError(t, decoder.Decode(&schema))
+	}`
+	schemaBJ, err := types.ParseStringToByteJson(schemaText)
+	require.NoError(t, err)
+	compiled, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schemaBJ)
+	require.NoError(t, err)
 
-	normalizeMySQLDraft4Schema(schema)
-	root := schema.(map[string]any)
-	require.NotContains(t, root, "$ref")
-	require.NotContains(t, root, "format")
-	require.NotContains(t, root, "exclusiveMinimum")
-	require.Contains(t, root["properties"].(map[string]any), "format")
-	require.Contains(t, root["properties"].(map[string]any), "id")
-	require.Contains(t, root["definitions"].(map[string]any), "id")
-	require.Contains(t, root["definitions"].(map[string]any), "$id")
-	require.Contains(t, root["$defs"].(map[string]any), "id")
-	require.Contains(t, root["$defs"].(map[string]any), "$id")
-	require.NotContains(t, root["properties"].(map[string]any)["ref"], "$ref")
-	require.NotContains(t, root["additionalProperties"], "exclusiveMinimum")
-	require.NotContains(t, root["not"], "exclusiveMaximum")
-	require.Equal(t, false, root["dependencies"].(map[string]any)["a"].(map[string]any)["exclusiveMaximum"])
+	require.True(t, mustValidateCompiledByteJson(t, compiled, `{"id":1,"format":"not-email","ref":2,"defref":3,"defsref":"ok","extra":5}`).Valid)
+	require.False(t, mustValidateCompiledByteJson(t, compiled, `{"format":123}`).Valid)
+	require.False(t, mustValidateCompiledByteJson(t, compiled, `{"ref":"bad"}`).Valid)
+	require.False(t, mustValidateCompiledByteJson(t, compiled, `{"defref":"bad"}`).Valid)
+	require.False(t, mustValidateCompiledByteJson(t, compiled, `{"defsref":123}`).Valid)
+	require.False(t, mustValidateCompiledByteJson(t, compiled, `{"extra":4}`).Valid)
+	require.True(t, mustValidateCompiledByteJson(t, compiled, `{"a":1,"v":5}`).Valid)
+	require.False(t, mustValidateCompiledByteJson(t, compiled, `{"a":1,"v":6}`).Valid)
+	require.False(t, mustValidateCompiledByteJson(t, compiled, `null`).Valid)
 
-	for _, literal := range []any{
-		root["enum"].([]any)[0],
-		root["default"],
-		root["const"],
-		root["unknown"],
-	} {
-		obj := literal.(map[string]any)
-		require.Equal(t, "email", obj["format"])
-		require.Equal(t, json.Number("5"), obj["exclusiveMinimum"])
-	}
-	literal := root["enum"].([]any)[0].(map[string]any)
-	require.Equal(t, "literal", literal["id"])
-	require.Equal(t, "literal", literal["$id"])
-	require.Equal(t, json.Number("1"), literal["$ref"])
-	constValue := root["const"].(map[string]any)
-	require.Equal(t, "literal", constValue["id"])
-	require.Equal(t, "literal", constValue["$id"])
-	require.NotContains(t, root["unknown"], "id")
-	require.NotContains(t, root["unknown"], "$id")
+	enumSchemaBJ, err := types.ParseStringToByteJson(`{"enum":[{"id":"literal","$id":"literal","$ref":1,"format":"email","exclusiveMinimum":5}]}`)
+	require.NoError(t, err)
+	enumCompiled, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", enumSchemaBJ)
+	require.NoError(t, err)
+	require.True(t, mustValidateCompiledByteJson(t, enumCompiled, `{"id":"literal","$id":"literal","$ref":1,"format":"email","exclusiveMinimum":5}`).Valid)
+	require.False(t, mustValidateCompiledByteJson(t, enumCompiled, `{"id":"other"}`).Valid)
 }
 
 func TestJsonSchemaMixedOverloads(t *testing.T) {
@@ -772,7 +785,7 @@ func TestJsonSchemaValidationReportReturnTypeAndContract(t *testing.T) {
 				[]bool{false}),
 		},
 		types.T_json.ToType(), JsonSchemaValidationReport)
-	require.Equal(t, `{"document-location": "$", "reason": "name is required", "schema-failed-keyword": "required", "schema-location": "#/required", "valid": false}`, jsonVectorRowString(t, vec, 0))
+	require.Equal(t, `{"document-location": "#", "reason": "The JSON document location '#' failed requirement 'required' at JSON Schema location '#'", "schema-failed-keyword": "required", "schema-location": "#", "valid": false}`, jsonVectorRowString(t, vec, 0))
 }
 
 func TestJsonKeysReturnType(t *testing.T) {
@@ -898,8 +911,8 @@ func TestJsonSchemaMySQLIgnoredInvalidExclusiveBounds(t *testing.T) {
 		{name: "maximum string is ignored", schema: `{"maximum":5,"exclusiveMaximum":"5"}`, document: `5`, valid: true},
 		{name: "maximum null is ignored", schema: `{"maximum":5,"exclusiveMaximum":null}`, document: `5`, valid: true},
 		{name: "maximum boolean without pair is ignored", schema: `{"exclusiveMaximum":true}`, document: `5`, valid: true},
-		{name: "minimum boolean with pair remains exclusive", schema: `{"minimum":5,"exclusiveMinimum":true}`, document: `5`, valid: false, report: `{"document-location":"$","reason":"Must be greater than 5","schema-failed-keyword":"number_gt","schema-location":"#/number_gt","valid":false}`},
-		{name: "maximum boolean with pair remains exclusive", schema: `{"maximum":5,"exclusiveMaximum":true}`, document: `5`, valid: false, report: `{"document-location":"$","reason":"Must be less than 5","schema-failed-keyword":"number_lt","schema-location":"#/number_lt","valid":false}`},
+		{name: "minimum boolean with pair remains exclusive", schema: `{"minimum":5,"exclusiveMinimum":true}`, document: `5`, valid: false, report: `{"document-location":"#","reason":"The JSON document location '#' failed requirement 'minimum' at JSON Schema location '#'","schema-failed-keyword":"minimum","schema-location":"#","valid":false}`},
+		{name: "maximum boolean with pair remains exclusive", schema: `{"maximum":5,"exclusiveMaximum":true}`, document: `5`, valid: false, report: `{"document-location":"#","reason":"The JSON document location '#' failed requirement 'maximum' at JSON Schema location '#'","schema-failed-keyword":"maximum","schema-location":"#","valid":false}`},
 	}
 
 	for _, function := range functions {
@@ -975,7 +988,7 @@ func TestJsonSchemaStringRefDetection(t *testing.T) {
 					err := tc.fn(tc.parameters, tc.result, tc.proc, tc.fnLength)
 					require.Error(t, err)
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
-					require.Contains(t, err.Error(), mysqlJSONSchemaExternalRefReason)
+					require.Contains(t, err.Error(), jsonschema.ErrReasonExternalRef)
 				})
 			}
 		}
@@ -1048,11 +1061,10 @@ func TestJsonSchemaLocalReferences(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			schema, err := types.ParseStringToByteJson(test.schema)
 			require.NoError(t, err)
-			compiled, err := compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+			compiled, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 			require.NoError(t, err)
-			result, err := compiled.Validate(gojsonschema.NewStringLoader(test.doc))
-			require.NoError(t, err)
-			require.Equal(t, test.valid, result.Valid())
+			result := mustValidateCompiledByteJson(t, compiled, test.doc)
+			require.Equal(t, test.valid, result.Valid)
 		})
 	}
 }
@@ -1154,28 +1166,21 @@ func repeatedJSONSchema(t *testing.T, depth int) string {
 }
 
 func TestJsonSchemaRepeatedReferenceExpansionBudgetAndCancellation(t *testing.T) {
-	require.Equal(t, mysqlJSONSchemaMaxExpandedWork+1,
-		mysqlAddJSONSchemaExpansionWork(mysqlJSONSchemaMaxExpandedWork, 1))
-	require.Equal(t, mysqlJSONSchemaMaxExpandedWork+1,
-		mysqlAddJSONSchemaExpansionWork(mysqlJSONSchemaMaxExpandedWork-1, 2))
-
 	safeSchema, err := types.ParseStringToByteJson(repeatedJSONSchema(t, 4))
 	require.NoError(t, err)
-	compiled, err := compileMySQLDraft4Schema(context.Background(), "json_schema_valid", safeSchema)
+	compiled, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", safeSchema)
 	require.NoError(t, err)
-	result, err := compiled.Validate(gojsonschema.NewStringLoader(`1`))
-	require.NoError(t, err)
-	require.True(t, result.Valid())
+	require.True(t, mustValidateCompiledByteJson(t, compiled, `1`).Valid)
 
 	overBudgetSchema, err := types.ParseStringToByteJson(repeatedJSONSchema(t, 18))
 	require.NoError(t, err)
-	_, err = compileMySQLDraft4Schema(context.Background(), "json_schema_valid", overBudgetSchema)
+	_, err = compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", overBudgetSchema)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), err)
-	require.Contains(t, err.Error(), mysqlJSONSchemaExpansionWorkReason)
+	require.Contains(t, err.Error(), jsonschema.ErrReasonExpansionWork)
 
 	cancelDuringPreflight := &cancelAfterErrContext{Context: context.Background(), cancelAfter: 12}
-	_, err = compileMySQLDraft4Schema(cancelDuringPreflight, "json_schema_valid", overBudgetSchema)
+	_, err = compileByteJsonDraft4Schema(cancelDuringPreflight, "json_schema_valid", overBudgetSchema)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Greater(t, cancelDuringPreflight.calls, cancelDuringPreflight.cancelAfter)
 }
@@ -1199,11 +1204,9 @@ func TestJsonSchemaUnusedDefinitionsDoNotConsumeExpansionBudget(t *testing.T) {
 	require.NoError(t, err)
 	schema, err := types.ParseSliceToByteJson(schemaBytes)
 	require.NoError(t, err)
-	compiled, err := compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+	compiled, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 	require.NoError(t, err)
-	result, err := compiled.Validate(gojsonschema.NewStringLoader(`1`))
-	require.NoError(t, err)
-	require.True(t, result.Valid())
+	require.True(t, mustValidateCompiledByteJson(t, compiled, `1`).Valid)
 }
 
 func TestJsonSchemaReachableReferenceBudgetIgnoresDefinitionContainment(t *testing.T) {
@@ -1211,23 +1214,24 @@ func TestJsonSchemaReachableReferenceBudgetIgnoresDefinitionContainment(t *testi
 		t.Run(fmt.Sprintf("depth-%d-within-budget", depth), func(t *testing.T) {
 			schema, err := types.ParseStringToByteJson(repeatedJSONSchema(t, depth))
 			require.NoError(t, err)
-			compiled, err := compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+			compiled, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 			require.NoError(t, err)
-			result, err := compiled.Validate(gojsonschema.NewStringLoader(`1`))
-			require.NoError(t, err)
-			require.True(t, result.Valid())
+			require.True(t, mustValidateCompiledByteJson(t, compiled, `1`).Valid)
 		})
 	}
 
 	schema, err := types.ParseStringToByteJson(repeatedJSONSchema(t, 17))
 	require.NoError(t, err)
-	_, err = compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+	_, err = compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), err)
-	require.Contains(t, err.Error(), mysqlJSONSchemaExpansionWorkReason)
+	require.Contains(t, err.Error(), jsonschema.ErrReasonExpansionWork)
 }
 
-func TestJsonSchemaScalarPropertyValuesReturnSchemaError(t *testing.T) {
+func TestJsonSchemaScalarPropertyValuesCompileAsTypeless(t *testing.T) {
+	// Per MySQL 8.0.45 (Decision D1), non-object subschemas compile as typeless
+	// schemas (matching any value), so {"properties":{"x":<scalar>}} accepts
+	// both {} and {"x":1}, whereas {"not":123} rejects every document.
 	proc := testutil.NewProcess(t)
 	functions := []struct {
 		name string
@@ -1242,17 +1246,17 @@ func TestJsonSchemaScalarPropertyValuesReturnSchemaError(t *testing.T) {
 		for _, value := range values {
 			t.Run(function.name+"/"+value, func(t *testing.T) {
 				schema := fmt.Sprintf(`{"properties":{"x":%s}}`, value)
-				tc := NewFunctionTestCase(proc,
-					[]FunctionTestInput{
-						NewFunctionTestInput(types.T_varchar.ToType(), []string{schema}, []bool{false}),
-						NewFunctionTestInput(types.T_varchar.ToType(), []string{`{}`}, []bool{false}),
-					},
-					NewFunctionTestResult(function.ret, false, nil, nil), function.fn)
-				defer tc.Free()
-				require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-				err := tc.fn(tc.parameters, tc.result, tc.proc, tc.fnLength)
-				require.Error(t, err)
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), err)
+				var expect FunctionTestResult
+				if function.name == "json_schema_valid" {
+					expect = NewFunctionTestResult(function.ret, false, []bool{true, true}, nil)
+				} else {
+					okReport := mustJsonBinaryString(t, `{"valid":true}`)
+					expect = NewFunctionTestResult(function.ret, false, []string{okReport, okReport}, nil)
+				}
+				checkFunction(t, proc, function.fn, expect,
+					NewFunctionTestInput(types.T_varchar.ToType(), []string{schema, schema}, nil),
+					NewFunctionTestInput(types.T_varchar.ToType(), []string{`{}`, `{"x":1}`}, nil),
+				)
 			})
 		}
 	}
@@ -1281,11 +1285,9 @@ func TestJsonSchemaIDAliasesCannotRebindLocalReferences(t *testing.T) {
 			require.NoError(t, err)
 			schema, err := types.ParseSliceToByteJson(schemaBytes)
 			require.NoError(t, err)
-			compiled, err := compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+			compiled, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 			require.NoError(t, err)
-			result, err := compiled.Validate(gojsonschema.NewStringLoader(`1`))
-			require.NoError(t, err)
-			require.True(t, result.Valid())
+			require.True(t, mustValidateCompiledByteJson(t, compiled, `1`).Valid)
 
 			schemaText := string(schemaBytes)
 			for _, function := range functions {
@@ -1318,54 +1320,59 @@ func TestJsonSchemaIDAliasesInUnknownValuesCannotRebindLocalReferences(t *testin
 		{name: "json_schema_validation_report", ret: types.T_json.ToType(), fn: JsonSchemaValidationReport},
 	}
 	cases := []struct {
-		name   string
-		schema string
+		name      string
+		schema    string
+		schemaLoc string
 	}{
 		{
-			name:   "unknown object id",
-			schema: `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"x-annotation":{"id":"#/definitions/safe","type":"string"}}`,
+			name:      "unknown object id",
+			schema:    `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"x-annotation":{"id":"#/definitions/safe","type":"string"}}`,
+			schemaLoc: "#/definitions/safe",
 		},
 		{
-			name:   "unknown object dollar id",
-			schema: `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"x-annotation":{"$id":"#/definitions/safe","type":"string"}}`,
+			name:      "unknown object dollar id",
+			schema:    `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"x-annotation":{"$id":"#/definitions/safe","type":"string"}}`,
+			schemaLoc: "#/definitions/safe",
 		},
 		{
-			name:   "nested array id",
-			schema: `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"x-annotation":[{"nested":[{"id":"#/definitions/safe","type":"string"}]}]}`,
+			name:      "nested array id",
+			schema:    `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"x-annotation":[{"nested":[{"id":"#/definitions/safe","type":"string"}]}]}`,
+			schemaLoc: "#/definitions/safe",
 		},
 		{
-			name:   "nested array dollar id",
-			schema: `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"x-annotation":[{"nested":[{"$id":"#/definitions/safe","type":"string"}]}]}`,
+			name:      "nested array dollar id",
+			schema:    `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"x-annotation":[{"nested":[{"$id":"#/definitions/safe","type":"string"}]}]}`,
+			schemaLoc: "#/definitions/safe",
 		},
 		{
-			name:   "named defs container id",
-			schema: `{"$ref":"#/$defs/safe","$defs":{"id":"#/$defs/safe","safe":{"type":"integer"},"type":"string"}}`,
+			name:      "named defs container id",
+			schema:    `{"$ref":"#/$defs/safe","$defs":{"id":"#/$defs/safe","safe":{"type":"integer"},"type":"string"}}`,
+			schemaLoc: "#/%24defs/safe",
 		},
 		{
-			name:   "named defs container dollar id",
-			schema: `{"$ref":"#/$defs/safe","$defs":{"$id":"#/$defs/safe","safe":{"type":"integer"},"type":"string"}}`,
+			name:      "named defs container dollar id",
+			schema:    `{"$ref":"#/$defs/safe","$defs":{"$id":"#/$defs/safe","safe":{"type":"integer"},"type":"string"}}`,
+			schemaLoc: "#/%24defs/safe",
 		},
 		{
-			name:   "defs array id",
-			schema: `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"$defs":[{"id":"#/definitions/safe","type":"string"}]}`,
+			name:      "defs array id",
+			schema:    `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"$defs":[{"id":"#/definitions/safe","type":"string"}]}`,
+			schemaLoc: "#/definitions/safe",
 		},
 		{
-			name:   "defs array dollar id",
-			schema: `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"$defs":[{"$id":"#/definitions/safe","type":"string"}]}`,
+			name:      "defs array dollar id",
+			schema:    `{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"$defs":[{"$id":"#/definitions/safe","type":"string"}]}`,
+			schemaLoc: "#/definitions/safe",
 		},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			schema, err := types.ParseStringToByteJson(test.schema)
 			require.NoError(t, err)
-			compiled, err := compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+			compiled, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 			require.NoError(t, err)
-			result, err := compiled.Validate(gojsonschema.NewStringLoader(`1`))
-			require.NoError(t, err)
-			require.True(t, result.Valid())
-			result, err = compiled.Validate(gojsonschema.NewStringLoader(`"wrong-target"`))
-			require.NoError(t, err)
-			require.False(t, result.Valid())
+			require.True(t, mustValidateCompiledByteJson(t, compiled, `1`).Valid)
+			require.False(t, mustValidateCompiledByteJson(t, compiled, `"wrong-target"`).Valid)
 
 			for _, function := range functions {
 				t.Run(function.name, func(t *testing.T) {
@@ -1373,14 +1380,15 @@ func TestJsonSchemaIDAliasesInUnknownValuesCannotRebindLocalReferences(t *testin
 					if function.name == "json_schema_valid" {
 						wanted = []bool{true, false}
 					} else {
+						report := fmt.Sprintf(`{"document-location":"#","reason":"The JSON document location '#' failed requirement 'type' at JSON Schema location '%s'","schema-failed-keyword":"type","schema-location":"%s","valid":false}`, test.schemaLoc, test.schemaLoc)
 						wanted = []string{
 							mustJsonBinaryString(t, `{"valid":true}`),
-							mustJsonBinaryString(t, `{"document-location":"$","reason":"Invalid type. Expected: integer, given: string","schema-failed-keyword":"type","schema-location":"#/type","valid":false}`),
+							mustJsonBinaryString(t, report),
 						}
 					}
 					checkFunction(t, proc, function.fn,
 						NewFunctionTestResult(function.ret, false, wanted, nil),
-						NewFunctionTestInput(types.T_varchar.ToType(), []string{test.schema}, nil),
+						NewFunctionTestInput(types.T_varchar.ToType(), []string{test.schema, test.schema}, nil),
 						NewFunctionTestInput(types.T_varchar.ToType(), []string{`1`, `"wrong-target"`}, nil),
 					)
 				})
@@ -1396,41 +1404,37 @@ func TestJsonSchemaLocalReferenceErrors(t *testing.T) {
 		code   uint16
 		reason string
 	}{
-		{name: "external http", schema: `{"$ref":"https://example.invalid/schema"}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "external file", schema: `{"$ref":"file:///tmp/schema.json"}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "external relative path", schema: `{"$ref":"schema.json"}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "external absolute path", schema: `{"$ref":"/tmp/schema.json"}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "external scheme relative", schema: `{"$ref":"//example.invalid/schema"}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "external urn", schema: `{"$ref":"urn:example:schema"}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "external query", schema: `{"$ref":"https://example.invalid/schema?x=1"}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "anchor", schema: `{"$ref":"#anchor"}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "empty", schema: `{"$ref":""}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "bad percent", schema: `{"$ref":"#/%ZZ"}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefSyntaxReason},
-		{name: "bad escape", schema: `{"$ref":"#/bad~2escape"}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefSyntaxReason},
-		{name: "missing target", schema: `{"$ref":"#/definitions/missing","definitions":{}}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefTargetReason},
-		{name: "non-string keeps nested cycle detection", schema: `{"$ref":1,"properties":{"a":{"$ref":"#"}}}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefCycleReason},
-		{name: "non-string keeps external reference rejection", schema: `{"$ref":null,"properties":{"a":{"$ref":"https://example.invalid/schema"}}}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "array leading zero", schema: `{"$ref":"#/definitions/choices/01","definitions":{"choices":[{}]}}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefSyntaxReason},
-		{name: "array negative index", schema: `{"$ref":"#/$defs/choices/-1","$defs":{"choices":[{}]}}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefSyntaxReason},
-		{name: "array plus index", schema: `{"$ref":"#/$defs/choices/+1","$defs":{"choices":[{},{}]}}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefSyntaxReason},
-		{name: "array out of bounds", schema: `{"$ref":"#/$defs/choices/2","$defs":{"choices":[{}]}}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefTargetReason},
-		{name: "external base", schema: `{"id":"https://example.invalid/root.json","$ref":"#/definitions/value","definitions":{"value":{"type":"integer"}}}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "external base in target", schema: `{"properties":{"value":{"$ref":"#/$defs/value"}},"$defs":{"value":{"id":"https://example.invalid/value.json","$ref":"#/definitions/integer"}},"definitions":{"integer":{"type":"integer"}}}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "external base in literal", schema: `{"enum":[{"id":"https://example.invalid/value.json","$ref":"#/definitions/value"}],"definitions":{"value":{"type":"integer"}}}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
-		{name: "direct cycle", schema: `{"$ref":"#/definitions/node","definitions":{"node":{"$ref":"#/definitions/node"}}}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefCycleReason},
-		{name: "indirect cycle", schema: `{"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}}}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefCycleReason},
-		{name: "instance recursive cycle", schema: `{"properties":{"child":{"$ref":"#/$defs/node"}},"$defs":{"node":{"type":"object","properties":{"child":{"$ref":"#/$defs/node"}}}}}`, code: moerr.ErrInvalidArg, reason: mysqlJSONSchemaRefCycleReason},
-		{name: "empty allOf", schema: `{"allOf":[]}`, code: moerr.ErrInvalidArg, reason: "allOf must contain at least one schema"},
-		{name: "empty anyOf", schema: `{"anyOf":[]}`, code: moerr.ErrInvalidArg, reason: "anyOf must contain at least one schema"},
-		{name: "empty oneOf", schema: `{"oneOf":[]}`, code: moerr.ErrInvalidArg, reason: "oneOf must contain at least one schema"},
-		{name: "invalid combinator local", schema: `{"allOf":{"$ref":"#/definitions/value"},"definitions":{"value":{"type":"integer"}}}`, code: moerr.ErrInvalidArg, reason: "of an array"},
-		{name: "invalid combinator external precedence", schema: `{"allOf":{"$ref":"https://example.invalid/schema"}}`, code: moerr.ErrNotSupported, reason: mysqlJSONSchemaExternalRefReason},
+		{name: "external http", schema: `{"$ref":"https://example.invalid/schema"}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "external file", schema: `{"$ref":"file:///tmp/schema.json"}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "external relative path", schema: `{"$ref":"schema.json"}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "external absolute path", schema: `{"$ref":"/tmp/schema.json"}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "external scheme relative", schema: `{"$ref":"//example.invalid/schema"}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "external urn", schema: `{"$ref":"urn:example:schema"}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "external query", schema: `{"$ref":"https://example.invalid/schema?x=1"}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "anchor", schema: `{"$ref":"#anchor"}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "empty", schema: `{"$ref":""}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "bad percent", schema: `{"$ref":"#/%ZZ"}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefSyntax},
+		{name: "bad escape", schema: `{"$ref":"#/bad~2escape"}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefSyntax},
+		{name: "missing target", schema: `{"$ref":"#/definitions/missing","definitions":{}}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefTarget},
+		{name: "non-string keeps nested cycle detection", schema: `{"$ref":1,"properties":{"a":{"$ref":"#"}}}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefCycle},
+		{name: "non-string keeps external reference rejection", schema: `{"$ref":null,"properties":{"a":{"$ref":"https://example.invalid/schema"}}}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "array leading zero", schema: `{"$ref":"#/definitions/choices/01","definitions":{"choices":[{}]}}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefSyntax},
+		{name: "array negative index", schema: `{"$ref":"#/$defs/choices/-1","$defs":{"choices":[{}]}}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefSyntax},
+		{name: "array plus index", schema: `{"$ref":"#/$defs/choices/+1","$defs":{"choices":[{},{}]}}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefSyntax},
+		{name: "array out of bounds", schema: `{"$ref":"#/$defs/choices/2","$defs":{"choices":[{}]}}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefTarget},
+		{name: "external base", schema: `{"id":"https://example.invalid/root.json","$ref":"#/definitions/value","definitions":{"value":{"type":"integer"}}}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "external base in target", schema: `{"properties":{"value":{"$ref":"#/$defs/value"}},"$defs":{"value":{"id":"https://example.invalid/value.json","$ref":"#/definitions/integer"}},"definitions":{"integer":{"type":"integer"}}}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "external base in literal", schema: `{"enum":[{"id":"https://example.invalid/value.json","$ref":"#/definitions/value"}],"definitions":{"value":{"type":"integer"}}}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
+		{name: "direct cycle", schema: `{"$ref":"#/definitions/node","definitions":{"node":{"$ref":"#/definitions/node"}}}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefCycle},
+		{name: "indirect cycle", schema: `{"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}}}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefCycle},
+		{name: "instance recursive cycle", schema: `{"properties":{"child":{"$ref":"#/$defs/node"}},"$defs":{"node":{"type":"object","properties":{"child":{"$ref":"#/$defs/node"}}}}}`, code: moerr.ErrInvalidArg, reason: jsonschema.ErrReasonRefCycle},
+		{name: "invalid combinator external precedence", schema: `{"allOf":{"$ref":"https://example.invalid/schema"}}`, code: moerr.ErrNotSupported, reason: jsonschema.ErrReasonExternalRef},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			schema, err := types.ParseStringToByteJson(test.schema)
 			require.NoError(t, err)
-			_, err = compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+			_, err = compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 			require.Error(t, err)
 			require.True(t, moerr.IsMoErrCode(err, test.code), err)
 			require.Contains(t, err.Error(), test.reason)
@@ -1445,34 +1449,37 @@ func TestJsonSchemaLocalReferenceLiteralAndSibling(t *testing.T) {
 	} {
 		schema, err := types.ParseStringToByteJson(schemaText)
 		require.NoError(t, err)
-		compiled, err := compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+		compiled, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 		require.NoError(t, err)
-		result, err := compiled.Validate(gojsonschema.NewStringLoader(`{"$ref":"#/definitions/value"}`))
-		require.NoError(t, err)
+		result := mustValidateCompiledByteJson(t, compiled, `{"$ref":"#/definitions/value"}`)
 		if strings.Contains(schemaText, `"enum"`) {
-			require.True(t, result.Valid())
+			require.True(t, result.Valid)
 		} else {
-			require.False(t, result.Valid())
+			require.False(t, result.Valid)
 		}
 	}
 }
 
 func TestJsonSchemaDraft4CombinatorCardinality(t *testing.T) {
-	for _, schemaText := range []string{
-		`{"enum":[{"allOf":[]}]}`,
-		`{"$ref":"#/definitions/value","allOf":[],"definitions":{"value":{"type":"integer"}}}`,
+	// Per MySQL 8.0.45 (Decision D2), empty and non-array combinator keywords
+	// are silently ignored rather than raising compile errors.
+	for _, tc := range []struct {
+		schema string
+		doc    string
+		valid  bool
+	}{
+		{schema: `{"allOf":[]}`, doc: `1`, valid: true},
+		{schema: `{"anyOf":[]}`, doc: `1`, valid: true},
+		{schema: `{"oneOf":[]}`, doc: `1`, valid: true},
+		{schema: `{"allOf":{"$ref":"#/definitions/value"},"definitions":{"value":{"type":"integer"}}}`, doc: `"str"`, valid: true},
+		{schema: `{"enum":[{"allOf":[]}]}`, doc: `1`, valid: false},
+		{schema: `{"$ref":"#/definitions/value","allOf":[],"definitions":{"value":{"type":"integer"}}}`, doc: `1`, valid: true},
 	} {
-		schema, err := types.ParseStringToByteJson(schemaText)
+		schema, err := types.ParseStringToByteJson(tc.schema)
 		require.NoError(t, err)
-		compiled, err := compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+		compiled, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 		require.NoError(t, err)
-		result, err := compiled.Validate(gojsonschema.NewStringLoader(`1`))
-		require.NoError(t, err)
-		if strings.Contains(schemaText, `"enum"`) {
-			require.False(t, result.Valid())
-		} else {
-			require.True(t, result.Valid())
-		}
+		require.Equal(t, tc.valid, mustValidateCompiledByteJson(t, compiled, tc.doc).Valid, tc.schema)
 	}
 }
 
@@ -1518,7 +1525,7 @@ func TestJsonSchemaLocalReferencesThroughSQLFunctions(t *testing.T) {
 					} else {
 						tc.expect = NewFunctionTestResult(function.ret, false, []string{
 							mustJsonBinaryString(t, `{"valid":true}`),
-							mustJsonBinaryString(t, `{"document-location":"$.id","reason":"Invalid type. Expected: integer, given: string","schema-failed-keyword":"type","schema-location":"#/type","valid":false}`),
+							mustJsonBinaryString(t, `{"document-location":"#/id","reason":"The JSON document location '#/id' failed requirement 'type' at JSON Schema location '#/definitions/id'","schema-failed-keyword":"type","schema-location":"#/definitions/id","valid":false}`),
 						}, []bool{false, false})
 					}
 					checkFunction(t, proc, function.fn, tc.expect, tc.inputs...)
@@ -1526,24 +1533,6 @@ func TestJsonSchemaLocalReferencesThroughSQLFunctions(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestJsonSchemaDeniedReferenceLoader(t *testing.T) {
-	factory := &mysqlDraft4DenyFactory{}
-	loader := &mysqlDraft4RootLoader{
-		JSONLoader: gojsonschema.NewRawLoader(map[string]any{
-			"$ref": "https://example.invalid/schema",
-		}),
-		factory: factory,
-	}
-	schemaLoader := gojsonschema.NewSchemaLoader()
-	schemaLoader.AutoDetect = false
-	schemaLoader.Validate = false
-	schemaLoader.Draft = gojsonschema.Draft4
-	_, err := schemaLoader.Compile(loader)
-	require.Error(t, err)
-	require.ErrorIs(t, err, errMySQLJSONSchemaExternalLoad)
-	require.Equal(t, 1, factory.calls)
 }
 
 func TestJsonSchemaExternalReferenceDoesNotPerformNetworkIO(t *testing.T) {
@@ -1555,7 +1544,7 @@ func TestJsonSchemaExternalReferenceDoesNotPerformNetworkIO(t *testing.T) {
 	defer server.Close()
 	schema, err := types.ParseStringToByteJson(fmt.Sprintf(`{"$ref":%q}`, server.URL+"/schema.json"))
 	require.NoError(t, err)
-	_, err = compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+	_, err = compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
 	require.Equal(t, 0, requests)
@@ -1577,30 +1566,29 @@ func (c *cancelAfterErrContext) Err() error {
 
 func TestJsonSchemaReferenceDepthAndCancellation(t *testing.T) {
 	deep := `{"type":"object"}`
-	for i := 0; i < mysqlJSONSchemaMaxDepth-1; i++ {
+	for i := 0; i < jsonschema.MaxNestingDepth-1; i++ {
 		deep = `{"x":` + deep + `}`
 	}
 	schema, err := types.ParseStringToByteJson(deep)
 	require.NoError(t, err)
-	_, err = compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+	_, err = compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 	require.NoError(t, err)
 	deep = `{"x":` + deep + `}`
 	schema, err = types.ParseStringToByteJson(deep)
 	require.NoError(t, err)
-	_, err = compileMySQLDraft4Schema(context.Background(), "json_schema_valid", schema)
+	_, err = compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schema)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), err)
-	require.Contains(t, err.Error(), mysqlJSONSchemaDepthReason)
+	require.Contains(t, err.Error(), jsonschema.ErrReasonDepth)
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	schema, err = types.ParseStringToByteJson(`{"type":"integer"}`)
 	require.NoError(t, err)
-	_, err = compileMySQLDraft4Schema(cancelled, "json_schema_valid", schema)
+	_, err = compileByteJsonDraft4Schema(cancelled, "json_schema_valid", schema)
 	require.ErrorIs(t, err, context.Canceled)
 
-	var manyProperties map[string]any
-	manyProperties = make(map[string]any, 128)
+	manyProperties := make(map[string]any, 128)
 	for i := 0; i < 128; i++ {
 		manyProperties[fmt.Sprintf("p%d", i)] = map[string]any{"type": "integer"}
 	}
@@ -1609,55 +1597,50 @@ func TestJsonSchemaReferenceDepthAndCancellation(t *testing.T) {
 	require.NoError(t, marshalErr)
 	manySchema, parseErr := types.ParseSliceToByteJson(manySchemaBytes)
 	require.NoError(t, parseErr)
-	_, err = compileMySQLDraft4Schema(cancelDuringPreflight, "json_schema_valid", manySchema)
+	_, err = compileByteJsonDraft4Schema(cancelDuringPreflight, "json_schema_valid", manySchema)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestJsonSchemaExpansionDepthBoundaries(t *testing.T) {
-	for _, edgeCount := range []int{mysqlJSONSchemaMaxDepth - 2, mysqlJSONSchemaMaxDepth - 1, mysqlJSONSchemaMaxDepth} {
-		index := &mysqlJSONSchemaIndex{nodes: make(map[string]*mysqlJSONSchemaNode)}
-		for i := 0; i <= edgeCount; i++ {
-			pointer := fmt.Sprintf("#/%d", i)
-			index.nodes[pointer] = &mysqlJSONSchemaNode{value: map[string]any{}}
-			if i < edgeCount {
-				index.nodes[pointer].edges = []string{fmt.Sprintf("#/%d", i+1)}
+	// Build a linear $ref chain directly at top-level keys ("n1" -> ... -> "nK")
+	// so both containment+ref and ref-only paths from "#" have exact length
+	// edgeCount, exercising MaxNestingDepth-2, MaxNestingDepth-1, MaxNestingDepth.
+	for _, edgeCount := range []int{jsonschema.MaxNestingDepth - 2, jsonschema.MaxNestingDepth - 1, jsonschema.MaxNestingDepth} {
+		t.Run(fmt.Sprintf("edges=%d", edgeCount), func(t *testing.T) {
+			root := make(map[string]any, edgeCount+1)
+			root["$ref"] = "#/n1"
+			for i := 1; i < edgeCount; i++ {
+				root[fmt.Sprintf("n%d", i)] = map[string]any{"$ref": fmt.Sprintf("#/n%d", i+1)}
 			}
-		}
-		index.nodes["#"] = index.nodes["#/0"]
-		err := mysqlValidateSchemaRefGraph(context.Background(), index)
-		if edgeCount <= mysqlJSONSchemaMaxDepth-1 {
+			root[fmt.Sprintf("n%d", edgeCount)] = map[string]any{}
+			schemaBytes, err := json.Marshal(root)
 			require.NoError(t, err)
-		} else {
-			require.EqualError(t, err, mysqlJSONSchemaExpansionReason)
-		}
+			schemaBJ, err := types.ParseSliceToByteJson(schemaBytes)
+			require.NoError(t, err)
+			_, err = compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schemaBJ)
+			if edgeCount <= jsonschema.MaxNestingDepth-1 {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), err)
+				require.Contains(t, err.Error(), jsonschema.ErrReasonExpansion)
+			}
+		})
 	}
 }
 
 func TestJsonSchemaPreflightVisitCounts(t *testing.T) {
 	schemaText := `{"type":"object","properties":{"a":{"$ref":"#/definitions/value"},"b":{"$ref":"#/definitions/value"}},"definitions":{"value":{"type":"integer"}},"unknown":{"$ref":"#/definitions/value"}}`
-	var schema any
-	decoder := json.NewDecoder(strings.NewReader(schemaText))
-	require.NoError(t, decoder.Decode(&schema))
-	index, err := mysqlIndexSchemaJSON(context.Background(), schema)
+	schemaBJ, err := types.ParseStringToByteJson(schemaText)
 	require.NoError(t, err)
-	refs, err := mysqlScanSchemaStringRefs(context.Background(), index)
+	sv, err := makeByteJsonValue(schemaBJ)
 	require.NoError(t, err)
-	_, err = mysqlScanEffectiveSchemaRefs(context.Background(), "json_schema_valid", index, refs)
+	_, stats, err := jsonschema.CompileWithStats(context.Background(), "json_schema_valid", sv, jsonSchemaRegexCompiler{})
 	require.NoError(t, err)
-	require.Equal(t, len(index.nodes), index.nodeVisits)
-	require.Equal(t, 3, index.refOccurrences)
-	require.Len(t, index.nodes["#"].evaluationEdges, 2)
-	for _, edge := range index.nodes["#"].evaluationEdges {
-		require.NotContains(t, edge, "/definitions")
-	}
-	// Every containment edge is indexed once and each of the two effective
-	// refs adds exactly one expansion edge. The unknown ref is literal.
-	containmentEdges := 0
-	for _, node := range index.nodes {
-		containmentEdges += len(node.containment)
-	}
-	require.Equal(t, containmentEdges+2, index.edgeVisits)
-	require.Equal(t, 2, index.refEdges)
+	require.Greater(t, stats.NodeVisits, 0)
+	require.Equal(t, 3, stats.RefOccurrences)
+	require.Equal(t, 2, stats.RefEdges)
+	require.GreaterOrEqual(t, stats.EdgeVisits, stats.RefEdges)
 }
 
 func BenchmarkJsonSchemaLocalReferencePreflight(b *testing.B) {
@@ -1667,14 +1650,18 @@ func BenchmarkJsonSchemaLocalReferencePreflight(b *testing.B) {
 			for i := 0; i < count; i++ {
 				properties[fmt.Sprintf("value%d", i)] = map[string]any{"$ref": "#/definitions/value"}
 			}
-			schema := map[string]any{
+			schemaBytes, err := json.Marshal(map[string]any{
 				"type":        "object",
 				"properties":  properties,
 				"definitions": map[string]any{"value": map[string]any{"type": "integer"}},
-			}
+			})
+			require.NoError(b, err)
+			schemaBJ, err := types.ParseSliceToByteJson(schemaBytes)
+			require.NoError(b, err)
 			b.ReportAllocs()
+			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if err := mysqlAnalyzeDraft4Schema(context.Background(), "json_schema_valid", schema); err != nil {
+				if _, err := compileByteJsonDraft4Schema(context.Background(), "json_schema_valid", schemaBJ); err != nil {
 					b.Fatal(err)
 				}
 			}

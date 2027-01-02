@@ -1,0 +1,2848 @@
+{
+  "meta": {
+    "ok": "{\"os\": \"Linux\", \"comment\": \"MySQL Community Server - GPL\", \"machine\": \"x86_64\", \"version\": \"8.0.45\", \"sql_mode\": \"ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION\"}"
+  },
+  "setup": {
+    "ok": ""
+  },
+  "jcol_inspect": {
+    "ok": "dup_key_maxprop\t{\"a\": 2}\tOBJECT\t1\t{\"valid\": true}\ndup_key_type\t{\"a\": 1}\tOBJECT\t1\t{\"valid\": true}\nkey_order\t{\"b\": \"bad\", \"aa\": \"bad\"}\tOBJECT\t0\t{\"valid\": false, \"reason\": \"The JSON document location '#/b' failed requirement 'type' at JSON Schema location '#/properties/b'\", \"schema-location\": \"#/properties/b\", \"document-location\": \"#/b\", \"schema-failed-keyword\": \"type\"}\nneg_zero_dbl\t-0.0\tDOUBLE\t0\t{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}\nneg_zero_int\t0\tINTEGER\t1\t{\"valid\": true}\np55_dbl\t3.602879701896397e16\tDOUBLE\t1\t{\"valid\": true}\np55_unique\t[36028797018963968, 3.602879701896397e16]\tARRAY\t0\t{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'uniqueItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"uniqueItems\"}\npos_zero_dbl\t0.0\tDOUBLE\t0\t{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}\nunique_neg_zero\t[0, -0.0]\tARRAY\t1\t{\"valid\": true}\nunique_zero_dbl\t[0.0, -0.0]\tARRAY\t1\t{\"valid\": true}"
+  },
+  "jcol_null_dyn": {
+    "ok": "NULL"
+  },
+  "cases": [
+    {
+      "name": "int_2p53_enum_diff",
+      "schema_expr": "'{\"enum\":[9007199254740993]}'",
+      "doc_expr": "'9007199254740992'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}"
+      }
+    },
+    {
+      "name": "int_2p53_enum_same",
+      "schema_expr": "'{\"enum\":[9007199254740993]}'",
+      "doc_expr": "'9007199254740993'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "int_2p53_enum_both",
+      "schema_expr": "'{\"enum\":[9007199254740992,9007199254740993]}'",
+      "doc_expr": "'9007199254740993'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "int_2p53_unique_diff",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[9007199254740992,9007199254740993]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "int_2p53_not_enum",
+      "schema_expr": "'{\"not\":{\"enum\":[9007199254740993]}}'",
+      "doc_expr": "'9007199254740992'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "int_neg_2p53_diff",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[-9007199254740992,-9007199254740993]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "int_min64_diff",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[-9223372036854775808,-9223372036854775807]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "int_maxu64_diff",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[18446744073709551615,18446744073709551614]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "int_over_u64_diff",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[18446744073709551616,18446744073709551617]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'uniqueItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"uniqueItems\"}"
+      }
+    },
+    {
+      "name": "int_over_u64_vs_maxu64",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[18446744073709551615,18446744073709551616]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "dbl_1_vs_int_1",
+      "schema_expr": "'{\"enum\":[1]}'",
+      "doc_expr": "'1.0'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "int_1_vs_dbl_1",
+      "schema_expr": "'{\"enum\":[1.0]}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "dbl_2p53_vs_int_2p53",
+      "schema_expr": "'{\"enum\":[9007199254740992]}'",
+      "doc_expr": "'9007199254740992.0'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "dbl_2p53_vs_int_2p53p1",
+      "schema_expr": "'{\"enum\":[9007199254740993]}'",
+      "doc_expr": "'9007199254740992.0'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}"
+      }
+    },
+    {
+      "name": "int_2p53p1_vs_dbl_2p53",
+      "schema_expr": "'{\"enum\":[9007199254740992.0]}'",
+      "doc_expr": "'9007199254740993'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}"
+      }
+    },
+    {
+      "name": "dbl_2p55_vs_int_2p55_enum",
+      "schema_expr": "'{\"enum\":[36028797018963968]}'",
+      "doc_expr": "'36028797018963968.0'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "dbl_2p55_vs_int_2p55_unique",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[36028797018963968,36028797018963968.0]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'uniqueItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"uniqueItems\"}"
+      }
+    },
+    {
+      "name": "dbl_2p60_vs_int_2p60_unique",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[1152921504606846976,1152921504606846976.0]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'uniqueItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"uniqueItems\"}"
+      }
+    },
+    {
+      "name": "int_2p60_vs_approx_int",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[1152921504606846976,1152921504606847000]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "neg_zero_text_vs_0",
+      "schema_expr": "'{\"enum\":[0]}'",
+      "doc_expr": "'-0'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "neg_zero_dbl_text_vs_0",
+      "schema_expr": "'{\"enum\":[0]}'",
+      "doc_expr": "'-0.0'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}"
+      }
+    },
+    {
+      "name": "zero_dbl_text_vs_0",
+      "schema_expr": "'{\"enum\":[0]}'",
+      "doc_expr": "'0.0'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "zero_exp_text_vs_0",
+      "schema_expr": "'{\"enum\":[0]}'",
+      "doc_expr": "'0e0'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "neg_zero_exp_text_vs_0",
+      "schema_expr": "'{\"enum\":[0]}'",
+      "doc_expr": "'-0e0'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}"
+      }
+    },
+    {
+      "name": "zero_vs_neg_zero_dbl_enum",
+      "schema_expr": "'{\"enum\":[-0.0]}'",
+      "doc_expr": "'0'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}"
+      }
+    },
+    {
+      "name": "zero_dbl_vs_neg_zero_dbl_enum",
+      "schema_expr": "'{\"enum\":[-0.0]}'",
+      "doc_expr": "'0.0'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}"
+      }
+    },
+    {
+      "name": "unique_0_neg0",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[0,-0]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'uniqueItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"uniqueItems\"}"
+      }
+    },
+    {
+      "name": "unique_0_neg0dbl",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[0,-0.0]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "unique_0dbl_neg0dbl",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[0.0,-0.0]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "unique_0_0dbl",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[0,0.0]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'uniqueItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"uniqueItems\"}"
+      }
+    },
+    {
+      "name": "unique_nested_obj_order",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[{\"a\":1,\"b\":2},{\"b\":2,\"a\":1}]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'uniqueItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"uniqueItems\"}"
+      }
+    },
+    {
+      "name": "unique_nested_obj_1_1dbl",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[{\"a\":1},{\"a\":1.0}]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'uniqueItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"uniqueItems\"}"
+      }
+    },
+    {
+      "name": "enum_dup_1_1dbl",
+      "schema_expr": "'{\"enum\":[1,1.0]}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "type_int_1dbl",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "'1.0'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_int_0dbl",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "'0.0'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_int_neg0dbl",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "'-0.0'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_int_1e20",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "'1e20'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_int_1e0",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "'1e0'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_int_maxu64",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "'18446744073709551615'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "type_int_over_u64",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "'18446744073709551616'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_int_min64",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "'-9223372036854775808'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "sql_decimal_direct",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "CAST(1.0 AS DECIMAL(5,1))",
+      "note": "",
+      "valid": {
+        "error": "ERROR 3146 (22032) at line 1: Invalid data type for JSON data in argument 2 to function json_schema_valid; a JSON string or JSON type is required."
+      },
+      "report": {
+        "error": "ERROR 3146 (22032) at line 1: Invalid data type for JSON data in argument 2 to function json_schema_validation_report; a JSON string or JSON type is required."
+      }
+    },
+    {
+      "name": "json_cast_decimal_1_0",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "CAST(CAST(1.0 AS DECIMAL(5,1)) AS JSON)",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "json_cast_decimal_1_0_num",
+      "schema_expr": "'{\"type\":\"number\"}'",
+      "doc_expr": "CAST(CAST(1.0 AS DECIMAL(5,1)) AS JSON)",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "json_cast_decimal_1",
+      "schema_expr": "'{\"type\":\"integer\"}'",
+      "doc_expr": "CAST(CAST(1 AS DECIMAL(5,0)) AS JSON)",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "json_array_decimal_1_0",
+      "schema_expr": "'{\"items\":{\"type\":\"integer\"}}'",
+      "doc_expr": "JSON_ARRAY(CAST(1.0 AS DECIMAL(5,1)))",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/0' failed requirement 'type' at JSON Schema location '#/items'\", \"schema-location\": \"#/items\", \"document-location\": \"#/0\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "json_array_decimal_1",
+      "schema_expr": "'{\"items\":{\"type\":\"integer\"}}'",
+      "doc_expr": "JSON_ARRAY(CAST(1 AS DECIMAL(5,0)))",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "json_cast_large_decimal_enum",
+      "schema_expr": "'{\"enum\":[9007199254740992]}'",
+      "doc_expr": "CAST(CAST(9007199254740993 AS DECIMAL(20,0)) AS JSON)",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}"
+      }
+    },
+    {
+      "name": "json_cast_large_decimal_enum_match",
+      "schema_expr": "'{\"enum\":[9007199254740993]}'",
+      "doc_expr": "CAST(CAST(9007199254740993 AS DECIMAL(20,0)) AS JSON)",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "bound_max_dbl_vs_int_p1",
+      "schema_expr": "'{\"maximum\":9007199254740992.0}'",
+      "doc_expr": "'9007199254740993'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "bound_min_int_p1_vs_dbl",
+      "schema_expr": "'{\"minimum\":9007199254740993}'",
+      "doc_expr": "'9007199254740992.0'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "bound_max_int_vs_int_p1",
+      "schema_expr": "'{\"maximum\":9007199254740992}'",
+      "doc_expr": "'9007199254740993'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'maximum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"maximum\"}"
+      }
+    },
+    {
+      "name": "bound_excl_max_report",
+      "schema_expr": "'{\"maximum\":10,\"exclusiveMaximum\":true}'",
+      "doc_expr": "'10'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'maximum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"maximum\"}"
+      }
+    },
+    {
+      "name": "bound_excl_min_report",
+      "schema_expr": "'{\"minimum\":10,\"exclusiveMinimum\":true}'",
+      "doc_expr": "'10'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'minimum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"minimum\"}"
+      }
+    },
+    {
+      "name": "bound_min_neg1_vs_maxu64",
+      "schema_expr": "'{\"minimum\":-1}'",
+      "doc_expr": "'18446744073709551615'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "bound_max_maxu64_vs_neg1",
+      "schema_expr": "'{\"maximum\":18446744073709551615}'",
+      "doc_expr": "'-1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "bound_min_maxu64_vs_neg1",
+      "schema_expr": "'{\"minimum\":18446744073709551615}'",
+      "doc_expr": "'-1'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'minimum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"minimum\"}"
+      }
+    },
+    {
+      "name": "mult_0_1_on_0_2",
+      "schema_expr": "'{\"multipleOf\":0.1}'",
+      "doc_expr": "'0.2'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_0_1_on_0_3",
+      "schema_expr": "'{\"multipleOf\":0.1}'",
+      "doc_expr": "'0.3'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_0_1_on_0_4",
+      "schema_expr": "'{\"multipleOf\":0.1}'",
+      "doc_expr": "'0.4'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_0_1_on_1_1",
+      "schema_expr": "'{\"multipleOf\":0.1}'",
+      "doc_expr": "'1.1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_0_1_on_0_15",
+      "schema_expr": "'{\"multipleOf\":0.1}'",
+      "doc_expr": "'0.15'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'multipleOf' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"multipleOf\"}"
+      }
+    },
+    {
+      "name": "mult_0_1_on_neg0_3",
+      "schema_expr": "'{\"multipleOf\":0.1}'",
+      "doc_expr": "'-0.3'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_2dbl_on_2p53p1",
+      "schema_expr": "'{\"multipleOf\":2.0}'",
+      "doc_expr": "'9007199254740993'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_2int_on_2p53p1",
+      "schema_expr": "'{\"multipleOf\":2}'",
+      "doc_expr": "'9007199254740993'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'multipleOf' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"multipleOf\"}"
+      }
+    },
+    {
+      "name": "mult_2int_on_min64",
+      "schema_expr": "'{\"multipleOf\":2}'",
+      "doc_expr": "'-9223372036854775808'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_2int_on_maxu64",
+      "schema_expr": "'{\"multipleOf\":2}'",
+      "doc_expr": "'18446744073709551615'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'multipleOf' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"multipleOf\"}"
+      }
+    },
+    {
+      "name": "mult_1int_on_1_5",
+      "schema_expr": "'{\"multipleOf\":1}'",
+      "doc_expr": "'1.5'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'multipleOf' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"multipleOf\"}"
+      }
+    },
+    {
+      "name": "mult_1dbl_on_2p53p1",
+      "schema_expr": "'{\"multipleOf\":1.0}'",
+      "doc_expr": "'9007199254740993'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_0_invalid",
+      "schema_expr": "'{\"multipleOf\":0}'",
+      "doc_expr": "'5'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_neg_invalid",
+      "schema_expr": "'{\"multipleOf\":-2}'",
+      "doc_expr": "'5'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_str_invalid",
+      "schema_expr": "'{\"multipleOf\":\"2\"}'",
+      "doc_expr": "'5'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "mult_overflow_q",
+      "schema_expr": "'{\"multipleOf\":1e-308}'",
+      "doc_expr": "'1e308'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'multipleOf' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"multipleOf\"}"
+      }
+    },
+    {
+      "name": "mult_underflow_q",
+      "schema_expr": "'{\"multipleOf\":1e308}'",
+      "doc_expr": "'1e-308'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "ref_nonstring_int_root",
+      "schema_expr": "'{\"$ref\":1,\"type\":\"string\"}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "ref_nonstring_null_root",
+      "schema_expr": "'{\"$ref\":null,\"type\":\"string\"}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "ref_nonstring_bool_root",
+      "schema_expr": "'{\"$ref\":false,\"type\":\"string\"}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "ref_nonstring_nested",
+      "schema_expr": "'{\"properties\":{\"a\":{\"$ref\":1,\"type\":\"string\"}}}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "ref_missing_target",
+      "schema_expr": "'{\"$ref\":\"#/nope\",\"type\":\"string\"}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "ref_empty_str",
+      "schema_expr": "'{\"$ref\":\"\",\"type\":\"string\"}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "ref_self_cycle",
+      "schema_expr": "'{\"$ref\":\"#\"}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "ref_def_cycle",
+      "schema_expr": "'{\"$ref\":\"#/definitions/node\",\"definitions\":{\"node\":{\"$ref\":\"#/definitions/node\"}}}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "ref_external",
+      "schema_expr": "'{\"$ref\":\"https://example.invalid/schema\"}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "error": "ERROR 1235 (42000) at line 1: This version of MySQL doesn't yet support 'references in JSON Schema'"
+      },
+      "report": {
+        "error": "ERROR 1235 (42000) at line 1: This version of MySQL doesn't yet support 'references in JSON Schema'"
+      }
+    },
+    {
+      "name": "ref_shared_dag_a",
+      "schema_expr": "'{\"properties\":{\"a\":{\"$ref\":\"#/definitions/id\"},\"b\":{\"$ref\":\"#/definitions/id\"}},\"definitions\":{\"id\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"a\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a' failed requirement 'type' at JSON Schema location '#/definitions/id'\", \"schema-location\": \"#/definitions/id\", \"document-location\": \"#/a\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "ref_shared_dag_b",
+      "schema_expr": "'{\"properties\":{\"a\":{\"$ref\":\"#/definitions/id\"},\"b\":{\"$ref\":\"#/definitions/id\"}},\"definitions\":{\"id\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"b\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/b' failed requirement 'type' at JSON Schema location '#/definitions/id'\", \"schema-location\": \"#/definitions/id\", \"document-location\": \"#/b\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "ref_chained",
+      "schema_expr": "'{\"$ref\":\"#/definitions/a\",\"definitions\":{\"a\":{\"$ref\":\"#/definitions/b\"},\"b\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'\"bad\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#/definitions/b'\", \"schema-location\": \"#/definitions/b\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "ref_array_target",
+      "schema_expr": "'{\"$ref\":\"#/definitions/0\",\"definitions\":[{\"type\":\"integer\"}]}'",
+      "doc_expr": "'\"bad\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#/definitions/0'\", \"schema-location\": \"#/definitions/0\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "ref_scalar_target",
+      "schema_expr": "'{\"$ref\":\"#/definitions/s\",\"definitions\":{\"s\":123}}'",
+      "doc_expr": "'\"bad\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "req_with_addprop_false_ok",
+      "schema_expr": "'{\"required\":[\"a\"],\"additionalProperties\":false}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "req_with_addprop_false_extra",
+      "schema_expr": "'{\"required\":[\"a\"],\"additionalProperties\":false}'",
+      "doc_expr": "'{\"a\":1,\"b\":2}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/b' failed requirement 'additionalProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/b\", \"schema-failed-keyword\": \"additionalProperties\"}"
+      }
+    },
+    {
+      "name": "dep_prop_with_addprop_false",
+      "schema_expr": "'{\"dependencies\":{\"a\":[\"b\"]},\"additionalProperties\":false}'",
+      "doc_expr": "'{\"a\":1,\"b\":2}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "dep_prop_target_only_addprop_false",
+      "schema_expr": "'{\"dependencies\":{\"a\":[\"b\"]},\"additionalProperties\":false}'",
+      "doc_expr": "'{\"b\":2}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "dep_schema_with_addprop_false",
+      "schema_expr": "'{\"dependencies\":{\"a\":{\"properties\":{\"b\":{\"type\":\"integer\"}}}},\"additionalProperties\":false}'",
+      "doc_expr": "'{\"a\":1,\"b\":2}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/b' failed requirement 'additionalProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/b\", \"schema-failed-keyword\": \"additionalProperties\"}"
+      }
+    },
+    {
+      "name": "patprop_addprop_schema_match_int",
+      "schema_expr": "'{\"patternProperties\":{\"^a\":{\"type\":\"integer\"}},\"additionalProperties\":{\"type\":\"string\"}}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "patprop_addprop_schema_match_str",
+      "schema_expr": "'{\"patternProperties\":{\"^a\":{\"type\":\"integer\"}},\"additionalProperties\":{\"type\":\"string\"}}'",
+      "doc_expr": "'{\"a\":\"x\"}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "patprop_addprop_schema_match_bool",
+      "schema_expr": "'{\"patternProperties\":{\"^a\":{\"type\":\"integer\"}},\"additionalProperties\":{\"type\":\"string\"}}'",
+      "doc_expr": "'{\"a\":true}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a' failed requirement 'patternProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/a\", \"schema-failed-keyword\": \"patternProperties\"}"
+      }
+    },
+    {
+      "name": "patprop_addprop_schema_other_int",
+      "schema_expr": "'{\"patternProperties\":{\"^a\":{\"type\":\"integer\"}},\"additionalProperties\":{\"type\":\"string\"}}'",
+      "doc_expr": "'{\"b\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/b' failed requirement 'type' at JSON Schema location '#/additionalProperties'\", \"schema-location\": \"#/additionalProperties\", \"document-location\": \"#/b\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "patprop_overlap_prop_fail",
+      "schema_expr": "'{\"patternProperties\":{\"^a\":{\"type\":\"integer\"}},\"properties\":{\"a\":{\"type\":\"number\"}},\"additionalProperties\":false}'",
+      "doc_expr": "'{\"a\":\"x\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a' failed requirement 'patternProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/a\", \"schema-failed-keyword\": \"patternProperties\"}"
+      }
+    },
+    {
+      "name": "patprop_two_patterns_fail_2nd",
+      "schema_expr": "'{\"patternProperties\":{\"^a\":{\"type\":\"integer\"},\"a$\":{\"minimum\":5}}}'",
+      "doc_expr": "'{\"a\":3}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a' failed requirement 'patternProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/a\", \"schema-failed-keyword\": \"patternProperties\"}"
+      }
+    },
+    {
+      "name": "req_default_nonempty_str",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"string\",\"default\":\"x\"}},\"required\":[\"a\"]}'",
+      "doc_expr": "'{}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "req_default_empty_str",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"string\",\"default\":\"\"}},\"required\":[\"a\"]}'",
+      "doc_expr": "'{}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'required' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"required\"}"
+      }
+    },
+    {
+      "name": "req_default_int_0",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"integer\",\"default\":0}},\"required\":[\"a\"]}'",
+      "doc_expr": "'{}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'required' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"required\"}"
+      }
+    },
+    {
+      "name": "req_default_bool_false",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"a\"]}'",
+      "doc_expr": "'{}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'required' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"required\"}"
+      }
+    },
+    {
+      "name": "req_default_null",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"null\",\"default\":null}},\"required\":[\"a\"]}'",
+      "doc_expr": "'{}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'required' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"required\"}"
+      }
+    },
+    {
+      "name": "req_default_obj",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"object\",\"default\":{}}},\"required\":[\"a\"]}'",
+      "doc_expr": "'{}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'required' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"required\"}"
+      }
+    },
+    {
+      "name": "req_default_via_ref",
+      "schema_expr": "'{\"properties\":{\"a\":{\"$ref\":\"#/definitions/d\"}},\"required\":[\"a\"],\"definitions\":{\"d\":{\"type\":\"string\",\"default\":\"x\"}}}'",
+      "doc_expr": "'{}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "dep_default_nonempty_str",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"string\",\"default\":\"x\"}},\"dependencies\":{\"k\":[\"a\"]}}'",
+      "doc_expr": "'{\"k\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'dependencies' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"dependencies\"}"
+      }
+    },
+    {
+      "name": "items_empty_tuple_additems_false",
+      "schema_expr": "'{\"items\":[],\"additionalItems\":false}'",
+      "doc_expr": "'[1]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "items_empty_tuple_additems_schema",
+      "schema_expr": "'{\"items\":[],\"additionalItems\":{\"type\":\"string\"}}'",
+      "doc_expr": "'[1]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "items_tuple_additems_false",
+      "schema_expr": "'{\"items\":[{\"type\":\"integer\"}],\"additionalItems\":false}'",
+      "doc_expr": "'[1,2]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'additionalItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"additionalItems\"}"
+      }
+    },
+    {
+      "name": "items_tuple_additems_schema",
+      "schema_expr": "'{\"items\":[{\"type\":\"integer\"}],\"additionalItems\":{\"type\":\"string\"}}'",
+      "doc_expr": "'[1,2]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'type' at JSON Schema location '#/additionalItems'\", \"schema-location\": \"#/additionalItems\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "items_list_additems_false",
+      "schema_expr": "'{\"items\":{\"type\":\"integer\"},\"additionalItems\":false}'",
+      "doc_expr": "'[1,2]'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "minlen_2p32",
+      "schema_expr": "'{\"minLength\":4294967296}'",
+      "doc_expr": "'\"abc\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'minLength' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"minLength\"}"
+      }
+    },
+    {
+      "name": "minitems_2p32",
+      "schema_expr": "'{\"minItems\":4294967296}'",
+      "doc_expr": "'[1]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'minItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"minItems\"}"
+      }
+    },
+    {
+      "name": "minprops_2p32",
+      "schema_expr": "'{\"minProperties\":4294967296}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'minProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"minProperties\"}"
+      }
+    },
+    {
+      "name": "minlen_2p63",
+      "schema_expr": "'{\"minLength\":9223372036854775808}'",
+      "doc_expr": "'\"abc\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'minLength' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"minLength\"}"
+      }
+    },
+    {
+      "name": "minlen_maxu64",
+      "schema_expr": "'{\"minLength\":18446744073709551615}'",
+      "doc_expr": "'\"abc\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'minLength' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"minLength\"}"
+      }
+    },
+    {
+      "name": "minlen_neg1",
+      "schema_expr": "'{\"minLength\":-1}'",
+      "doc_expr": "'\"abc\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "minlen_2dbl",
+      "schema_expr": "'{\"minLength\":2.0}'",
+      "doc_expr": "'\"a\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "maxlen_str",
+      "schema_expr": "'{\"maxLength\":\"x\"}'",
+      "doc_expr": "'\"abc\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "type_bogus",
+      "schema_expr": "'{\"type\":\"bogus\"}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_arr_mixed_int_ok",
+      "schema_expr": "'{\"type\":[\"integer\",\"bogus\"]}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "type_arr_mixed_str_fail",
+      "schema_expr": "'{\"type\":[\"integer\",\"bogus\"]}'",
+      "doc_expr": "'\"x\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_arr_empty",
+      "schema_expr": "'{\"type\":[]}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_int_val",
+      "schema_expr": "'{\"type\":123}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_null_val",
+      "schema_expr": "'{\"type\":null}'",
+      "doc_expr": "'null'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_arr_nonstring",
+      "schema_expr": "'{\"type\":[123]}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "type_uppercase",
+      "schema_expr": "'{\"type\":\"INTEGER\"}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "enum_empty",
+      "schema_expr": "'{\"enum\":[]}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "enum_nonarray",
+      "schema_expr": "'{\"enum\":123}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "not_scalar",
+      "schema_expr": "'{\"not\":123}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'not' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"not\"}"
+      }
+    },
+    {
+      "name": "prop_scalar_subschema",
+      "schema_expr": "'{\"properties\":{\"x\":1}}'",
+      "doc_expr": "'{\"x\":\"a\"}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "props_array",
+      "schema_expr": "'{\"properties\":[]}'",
+      "doc_expr": "'{}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "allof_empty",
+      "schema_expr": "'{\"allOf\":[]}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "anyof_empty",
+      "schema_expr": "'{\"anyOf\":[]}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "oneof_empty",
+      "schema_expr": "'{\"oneOf\":[]}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "allof_scalar_elem",
+      "schema_expr": "'{\"allOf\":[123]}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "req_nonarray",
+      "schema_expr": "'{\"required\":\"a\"}'",
+      "doc_expr": "'{}'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "req_mixed_nonstring",
+      "schema_expr": "'{\"required\":[123,\"a\"]}'",
+      "doc_expr": "'{}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'required' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"required\"}"
+      }
+    },
+    {
+      "name": "swagger_2_0_not",
+      "schema_expr": "'{\"swagger\":\"2.0\",\"not\":{\"type\":\"string\"}}'",
+      "doc_expr": "'\"a\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "openapi_3_0_nullable",
+      "schema_expr": "'{\"openapi\":\"3.0.0\",\"type\":\"string\",\"nullable\":true}'",
+      "doc_expr": "'null'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "draft4_plus_openapi_nullable",
+      "schema_expr": "'{\"$schema\":\"http://json-schema.org/draft-04/schema#\",\"openapi\":\"3.0.0\",\"type\":\"string\",\"nullable\":true}'",
+      "doc_expr": "'null'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "report_unique_nested",
+      "schema_expr": "'{\"properties\":{\"tags\":{\"type\":\"array\",\"uniqueItems\":true}}}'",
+      "doc_expr": "'{\"tags\":[1,2,1]}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/tags/2' failed requirement 'uniqueItems' at JSON Schema location '#/properties/tags'\", \"schema-location\": \"#/properties/tags\", \"document-location\": \"#/tags/2\", \"schema-failed-keyword\": \"uniqueItems\"}"
+      }
+    },
+    {
+      "name": "report_unique_root",
+      "schema_expr": "'{\"uniqueItems\":true}'",
+      "doc_expr": "'[1,2,1]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/2' failed requirement 'uniqueItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/2\", \"schema-failed-keyword\": \"uniqueItems\"}"
+      }
+    },
+    {
+      "name": "report_allof_inner",
+      "schema_expr": "'{\"allOf\":[{\"type\":\"integer\"},{\"minimum\":5}]}'",
+      "doc_expr": "'3'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'allOf' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"allOf\"}"
+      }
+    },
+    {
+      "name": "report_anyof",
+      "schema_expr": "'{\"anyOf\":[{\"type\":\"string\"},{\"minimum\":5}]}'",
+      "doc_expr": "'3'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'anyOf' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"anyOf\"}"
+      }
+    },
+    {
+      "name": "report_oneof_0",
+      "schema_expr": "'{\"oneOf\":[{\"type\":\"string\"},{\"minimum\":5}]}'",
+      "doc_expr": "'3'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'oneOf' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"oneOf\"}"
+      }
+    },
+    {
+      "name": "report_oneof_2",
+      "schema_expr": "'{\"oneOf\":[{\"type\":\"integer\"},{\"minimum\":1}]}'",
+      "doc_expr": "'3'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'oneOf' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"oneOf\"}"
+      }
+    },
+    {
+      "name": "report_not",
+      "schema_expr": "'{\"not\":{\"type\":\"integer\"}}'",
+      "doc_expr": "'3'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'not' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"not\"}"
+      }
+    },
+    {
+      "name": "report_dep_prop",
+      "schema_expr": "'{\"dependencies\":{\"a\":[\"b\"]}}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'dependencies' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"dependencies\"}"
+      }
+    },
+    {
+      "name": "report_dep_schema",
+      "schema_expr": "'{\"dependencies\":{\"a\":{\"properties\":{\"b\":{\"type\":\"integer\"}},\"required\":[\"b\"]}}}'",
+      "doc_expr": "'{\"a\":1,\"b\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'dependencies' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"dependencies\"}"
+      }
+    },
+    {
+      "name": "report_dep_schema_req",
+      "schema_expr": "'{\"dependencies\":{\"a\":{\"required\":[\"b\"]}}}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'dependencies' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"dependencies\"}"
+      }
+    },
+    {
+      "name": "report_addprop_false",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":false}'",
+      "doc_expr": "'{\"a\":1,\"extra\":2}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/extra' failed requirement 'additionalProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/extra\", \"schema-failed-keyword\": \"additionalProperties\"}"
+      }
+    },
+    {
+      "name": "report_addprop_schema",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":{\"type\":\"string\"}}'",
+      "doc_expr": "'{\"a\":1,\"extra\":2}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/extra' failed requirement 'type' at JSON Schema location '#/additionalProperties'\", \"schema-location\": \"#/additionalProperties\", \"document-location\": \"#/extra\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "report_items_list",
+      "schema_expr": "'{\"items\":{\"type\":\"integer\"}}'",
+      "doc_expr": "'[1,\"bad\"]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'type' at JSON Schema location '#/items'\", \"schema-location\": \"#/items\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "report_items_tuple",
+      "schema_expr": "'{\"items\":[{\"type\":\"integer\"},{\"type\":\"string\"}]}'",
+      "doc_expr": "'[1,2]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'type' at JSON Schema location '#/items/1'\", \"schema-location\": \"#/items/1\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "order_prop_vs_req",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"b\"]}'",
+      "doc_expr": "'{\"a\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a' failed requirement 'type' at JSON Schema location '#/properties/a'\", \"schema-location\": \"#/properties/a\", \"document-location\": \"#/a\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "order_items_vs_maxitems",
+      "schema_expr": "'{\"items\":{\"type\":\"integer\"},\"maxItems\":1}'",
+      "doc_expr": "'[\"bad\",2]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/0' failed requirement 'type' at JSON Schema location '#/items'\", \"schema-location\": \"#/items\", \"document-location\": \"#/0\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "order_items_vs_unique_interleaved",
+      "schema_expr": "'{\"items\":{\"type\":\"integer\"},\"uniqueItems\":true}'",
+      "doc_expr": "'[1,1,\"x\"]'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/1' failed requirement 'uniqueItems' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/1\", \"schema-failed-keyword\": \"uniqueItems\"}"
+      }
+    },
+    {
+      "name": "order_keys_text_b_aa",
+      "schema_expr": "'{\"properties\":{\"aa\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"b\":\"bad\",\"aa\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/b' failed requirement 'type' at JSON Schema location '#/properties/b'\", \"schema-location\": \"#/properties/b\", \"document-location\": \"#/b\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "order_obj_end_multi",
+      "schema_expr": "'{\"required\":[\"r\"],\"minProperties\":3,\"dependencies\":{\"a\":[\"d\"]},\"enum\":[1],\"allOf\":[{\"type\":\"string\"}]}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'required' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"required\"}"
+      }
+    },
+    {
+      "name": "order_maxprop_vs_req",
+      "schema_expr": "'{\"required\":[\"r\"],\"maxProperties\":0}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'required' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"required\"}"
+      }
+    },
+    {
+      "name": "order_minprop_vs_maxprop",
+      "schema_expr": "'{\"minProperties\":3,\"maxProperties\":0}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'minProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"minProperties\"}"
+      }
+    },
+    {
+      "name": "order_minprop_vs_dep",
+      "schema_expr": "'{\"minProperties\":3,\"dependencies\":{\"a\":[\"d\"]}}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'minProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"minProperties\"}"
+      }
+    },
+    {
+      "name": "order_dep_vs_enum",
+      "schema_expr": "'{\"dependencies\":{\"a\":[\"d\"]},\"enum\":[1]}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'dependencies' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"dependencies\"}"
+      }
+    },
+    {
+      "name": "order_enum_vs_allof",
+      "schema_expr": "'{\"enum\":[1],\"allOf\":[{\"type\":\"string\"}]}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"enum\"}"
+      }
+    },
+    {
+      "name": "dup_key_doc_type_text",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"a\":\"bad\",\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a' failed requirement 'type' at JSON Schema location '#/properties/a'\", \"schema-location\": \"#/properties/a\", \"document-location\": \"#/a\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "dup_key_doc_type_text_rev",
+      "schema_expr": "'{\"properties\":{\"a\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"a\":1,\"a\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a' failed requirement 'type' at JSON Schema location '#/properties/a'\", \"schema-location\": \"#/properties/a\", \"document-location\": \"#/a\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "dup_key_doc_maxprop_text",
+      "schema_expr": "'{\"maxProperties\":1}'",
+      "doc_expr": "'{\"a\":1,\"a\":2}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'maxProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"maxProperties\"}"
+      }
+    },
+    {
+      "name": "dup_key_schema_type",
+      "schema_expr": "'{\"type\":\"string\",\"type\":\"integer\"}'",
+      "doc_expr": "'1'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'type' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "dup_key_schema_type_str",
+      "schema_expr": "'{\"type\":\"string\",\"type\":\"integer\"}'",
+      "doc_expr": "'\"x\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "uri_special_keys",
+      "schema_expr": "'{\"properties\":{\"\":{\"type\":\"integer\"},\"a~b\":{\"type\":\"integer\"},\"a/b\":{\"type\":\"integer\"},\"a%b\":{\"type\":\"integer\"},\"a b\":{\"type\":\"integer\"},\"中文\":{\"type\":\"integer\"},\"%252F\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/' failed requirement 'type' at JSON Schema location '#/properties/'\", \"schema-location\": \"#/properties/\", \"document-location\": \"#/\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "uri_tilde",
+      "schema_expr": "'{\"properties\":{\"a~b\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"a~b\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a~0b' failed requirement 'type' at JSON Schema location '#/properties/a~0b'\", \"schema-location\": \"#/properties/a~0b\", \"document-location\": \"#/a~0b\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "uri_slash",
+      "schema_expr": "'{\"properties\":{\"a/b\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"a/b\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a~1b' failed requirement 'type' at JSON Schema location '#/properties/a~1b'\", \"schema-location\": \"#/properties/a~1b\", \"document-location\": \"#/a~1b\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "uri_pct",
+      "schema_expr": "'{\"properties\":{\"a%b\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"a%b\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a%25b' failed requirement 'type' at JSON Schema location '#/properties/a%25b'\", \"schema-location\": \"#/properties/a%25b\", \"document-location\": \"#/a%25b\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "uri_space",
+      "schema_expr": "'{\"properties\":{\"a b\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"a b\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a%20b' failed requirement 'type' at JSON Schema location '#/properties/a%20b'\", \"schema-location\": \"#/properties/a%20b\", \"document-location\": \"#/a%20b\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "uri_cjk",
+      "schema_expr": "'{\"properties\":{\"中文\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"中文\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/%E4%B8%AD%E6%96%87' failed requirement 'type' at JSON Schema location '#/properties/%E4%B8%AD%E6%96%87'\", \"schema-location\": \"#/properties/%E4%B8%AD%E6%96%87\", \"document-location\": \"#/%E4%B8%AD%E6%96%87\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "uri_pct252f",
+      "schema_expr": "'{\"properties\":{\"%252F\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"%252F\":\"bad\"}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/%25252F' failed requirement 'type' at JSON Schema location '#/properties/%25252F'\", \"schema-location\": \"#/properties/%25252F\", \"document-location\": \"#/%25252F\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "null_doc_bad_const_schema_json",
+      "schema_expr": "'{invalid'",
+      "doc_expr": "NULL",
+      "note": "",
+      "valid": {
+        "error": "ERROR 3141 (22032) at line 1: Invalid JSON text in argument 1 to function json_schema_valid: \"Missing a name for object member.\" at position 1."
+      },
+      "report": {
+        "error": "ERROR 3141 (22032) at line 1: Invalid JSON text in argument 1 to function json_schema_validation_report: \"Missing a name for object member.\" at position 1."
+      }
+    },
+    {
+      "name": "null_doc_nonobj_const_schema",
+      "schema_expr": "'true'",
+      "doc_expr": "NULL",
+      "note": "",
+      "valid": {
+        "error": "ERROR 3853 (22032) at line 1: Invalid JSON type in argument 1 to function json_schema_valid; an object is required."
+      },
+      "report": {
+        "error": "ERROR 3853 (22032) at line 1: Invalid JSON type in argument 1 to function json_schema_validation_report; an object is required."
+      }
+    },
+    {
+      "name": "null_schema_bad_doc",
+      "schema_expr": "NULL",
+      "doc_expr": "'{invalid'",
+      "note": "",
+      "valid": {
+        "ok": "NULL"
+      },
+      "report": {
+        "ok": "NULL"
+      }
+    },
+    {
+      "name": "fail_before_bad_json_tail",
+      "schema_expr": "'{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}'",
+      "doc_expr": "'{\"a\":\"bad\", broken}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a' failed requirement 'type' at JSON Schema location '#/properties/a'\", \"schema-location\": \"#/properties/a\", \"document-location\": \"#/a\", \"schema-failed-keyword\": \"type\"}"
+      }
+    },
+    {
+      "name": "re_pos_lookahead_match",
+      "schema_expr": "'{\"pattern\":\"(?=a)a\"}'",
+      "doc_expr": "'\"ab\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_pos_lookahead_nomatch",
+      "schema_expr": "'{\"pattern\":\"(?=a)a\"}'",
+      "doc_expr": "'\"bb\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_neg_lookahead_match",
+      "schema_expr": "'{\"pattern\":\"(?!a)z\"}'",
+      "doc_expr": "'\"zz\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_neg_lookahead_nomatch",
+      "schema_expr": "'{\"pattern\":\"(?!a)z\"}'",
+      "doc_expr": "'\"az\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_neg_lookahead_fail_z",
+      "schema_expr": "'{\"pattern\":\"(?!z)z\"}'",
+      "doc_expr": "'\"z\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_neg_lookahead_anchored_ok",
+      "schema_expr": "'{\"pattern\":\"^(?!a)z$\"}'",
+      "doc_expr": "'\"z\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_neg_lookahead_anchored_fail",
+      "schema_expr": "'{\"pattern\":\"^(?!a)z$\"}'",
+      "doc_expr": "'\"az\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_pos_lookbehind",
+      "schema_expr": "'{\"pattern\":\"(?<=a)b\"}'",
+      "doc_expr": "'\"xb\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_neg_lookbehind",
+      "schema_expr": "'{\"pattern\":\"(?<!a)b\"}'",
+      "doc_expr": "'\"ab\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_named_group",
+      "schema_expr": "'{\"pattern\":\"(?<n>a)\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_inline_flag_i",
+      "schema_expr": "'{\"pattern\":\"(?i)a\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_possessive",
+      "schema_expr": "'{\"pattern\":\"(?>a)\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_re2_named_P",
+      "schema_expr": "'{\"pattern\":\"(?P<n>a)\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_posix_alpha_match",
+      "schema_expr": "'{\"pattern\":\"[[:alpha:]]\"}'",
+      "doc_expr": "'\"a\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_posix_alpha_nomatch",
+      "schema_expr": "'{\"pattern\":\"[[:alpha:]]\"}'",
+      "doc_expr": "'\"1\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_dotnet_class_sub_a",
+      "schema_expr": "'{\"pattern\":\"[a-z-[aeiou]]\"}'",
+      "doc_expr": "'\"a\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_dotnet_class_sub_b",
+      "schema_expr": "'{\"pattern\":\"[a-z-[aeiou]]\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_dotnet_class_sub_1",
+      "schema_expr": "'{\"pattern\":\"[a-z-[aeiou]]\"}'",
+      "doc_expr": "'\"1\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_unicode_esc_match",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\u0041\"}'",
+      "doc_expr": "'\"A\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_unicode_esc_nomatch",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\u0041\"}'",
+      "doc_expr": "'\"B\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_ctrl_esc_ctrl1",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\cA\"}'",
+      "doc_expr": "JSON_QUOTE(CHAR(1 USING utf8mb4))",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_ctrl_esc_lit_cA",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\cA\"}'",
+      "doc_expr": "'\"cA\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_ctrl_esc_nomatch",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\cA\"}'",
+      "doc_expr": "'\"a\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_neg_empty_class",
+      "schema_expr": "'{\"pattern\":\"[^]\"}'",
+      "doc_expr": "'\"\\\\n\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_empty_class",
+      "schema_expr": "'{\"pattern\":\"[]\"}'",
+      "doc_expr": "'\"a\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_bs_in_class_match",
+      "schema_expr": "'{\"pattern\":\"[\\\\\\\\b]\"}'",
+      "doc_expr": "'\"\\\\b\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_bs_in_class_nomatch",
+      "schema_expr": "'{\"pattern\":\"[\\\\\\\\b]\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_ws_vt",
+      "schema_expr": "'{\"pattern\":\"^\\\\\\\\s$\"}'",
+      "doc_expr": "'\"\\\\u000b\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_ws_nbsp",
+      "schema_expr": "'{\"pattern\":\"^\\\\\\\\s$\"}'",
+      "doc_expr": "'\"\\\\u00a0\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_dot_cr",
+      "schema_expr": "'{\"pattern\":\"^.$\"}'",
+      "doc_expr": "'\"\\\\r\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_dot_lf",
+      "schema_expr": "'{\"pattern\":\"^.$\"}'",
+      "doc_expr": "'\"\\\\n\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_dot_u2028",
+      "schema_expr": "'{\"pattern\":\"^.$\"}'",
+      "doc_expr": "'\"\\\\u2028\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_dot_e_acute",
+      "schema_expr": "'{\"pattern\":\"^.$\"}'",
+      "doc_expr": "'\"é\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_brace_foo_match",
+      "schema_expr": "'{\"pattern\":\"{foo}\"}'",
+      "doc_expr": "'\"{foo}\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_brace_foo_nomatch",
+      "schema_expr": "'{\"pattern\":\"{foo}\"}'",
+      "doc_expr": "'\"bar\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_brace_comma2",
+      "schema_expr": "'{\"pattern\":\"a{,2}\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_esc_a_bel",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\a\"}'",
+      "doc_expr": "'\"\\\\u0007\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_esc_a_lit",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\a\"}'",
+      "doc_expr": "'\"a\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_esc_a_b",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\a\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_esc_e_esc",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\e\"}'",
+      "doc_expr": "'\"\\\\u001b\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_esc_e_lit",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\e\"}'",
+      "doc_expr": "'\"e\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_esc_e_b",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\e\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_esc_A_lit",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\A\"}'",
+      "doc_expr": "'\"A\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_esc_A_b",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\A\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_esc_Z_lit",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\Z\"}'",
+      "doc_expr": "'\"Z\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_esc_Z_b",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\Z\"}'",
+      "doc_expr": "'\"b\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_unicode_prop",
+      "schema_expr": "'{\"pattern\":\"\\\\\\\\p{L}\"}'",
+      "doc_expr": "'\"1\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_backref_match",
+      "schema_expr": "'{\"pattern\":\"(a)\\\\\\\\1\"}'",
+      "doc_expr": "'\"aa\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_backref_nomatch",
+      "schema_expr": "'{\"pattern\":\"(a)\\\\\\\\1\"}'",
+      "doc_expr": "'\"ab\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_quant_1001_match",
+      "schema_expr": "'{\"pattern\":\"a{1001}\"}'",
+      "doc_expr": "JSON_QUOTE(REPEAT('a', 1001))",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_quant_1001_nomatch",
+      "schema_expr": "'{\"pattern\":\"a{1001}\"}'",
+      "doc_expr": "'\"a\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"pattern\"}"
+      }
+    },
+    {
+      "name": "re_invalid_bracket",
+      "schema_expr": "'{\"pattern\":\"[\"}'",
+      "doc_expr": "'\"a\"'",
+      "note": "",
+      "valid": {
+        "ok": "1"
+      },
+      "report": {
+        "ok": "{\"valid\": true}"
+      }
+    },
+    {
+      "name": "re_invalid_patprop_addprop_false",
+      "schema_expr": "'{\"patternProperties\":{\"[\":{\"type\":\"integer\"}},\"additionalProperties\":false}'",
+      "doc_expr": "'{\"a\":1}'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#/a' failed requirement 'additionalProperties' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#/a\", \"schema-failed-keyword\": \"additionalProperties\"}"
+      }
+    },
+    {
+      "name": "re_invalid_pat_plus_minlen",
+      "schema_expr": "'{\"pattern\":\"[\",\"minLength\":5}'",
+      "doc_expr": "'\"a\"'",
+      "note": "",
+      "valid": {
+        "ok": "0"
+      },
+      "report": {
+        "ok": "{\"valid\": false, \"reason\": \"The JSON document location '#' failed requirement 'minLength' at JSON Schema location '#'\", \"schema-location\": \"#\", \"document-location\": \"#\", \"schema-failed-keyword\": \"minLength\"}"
+      }
+    }
+  ]
+}

@@ -1311,10 +1311,10 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsBool, JsonSchemaValid),
-			scalarOverload(1, []types.T{types.T_json, types.T_json}, returnsBool, JsonSchemaValid),
-			scalarOverload(2, []types.T{types.T_varchar, types.T_json}, returnsBool, JsonSchemaValid),
-			scalarOverload(3, []types.T{types.T_json, types.T_varchar}, returnsBool, JsonSchemaValid),
+			{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar}, retType: returnsBool, newOp: newOpBuiltInJsonSchemaValid},
+			{overloadId: 1, args: []types.T{types.T_json, types.T_json}, retType: returnsBool, newOp: newOpBuiltInJsonSchemaValid},
+			{overloadId: 2, args: []types.T{types.T_varchar, types.T_json}, retType: returnsBool, newOp: newOpBuiltInJsonSchemaValid},
+			{overloadId: 3, args: []types.T{types.T_json, types.T_varchar}, retType: returnsBool, newOp: newOpBuiltInJsonSchemaValid},
 		},
 	},
 
@@ -1326,10 +1326,10 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_varchar, types.T_varchar}, returnsJSON, JsonSchemaValidationReport),
-			scalarOverload(1, []types.T{types.T_json, types.T_json}, returnsJSON, JsonSchemaValidationReport),
-			scalarOverload(2, []types.T{types.T_varchar, types.T_json}, returnsJSON, JsonSchemaValidationReport),
-			scalarOverload(3, []types.T{types.T_json, types.T_varchar}, returnsJSON, JsonSchemaValidationReport),
+			{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar}, retType: returnsJSON, newOp: newOpBuiltInJsonSchemaReport},
+			{overloadId: 1, args: []types.T{types.T_json, types.T_json}, retType: returnsJSON, newOp: newOpBuiltInJsonSchemaReport},
+			{overloadId: 2, args: []types.T{types.T_varchar, types.T_json}, retType: returnsJSON, newOp: newOpBuiltInJsonSchemaReport},
+			{overloadId: 3, args: []types.T{types.T_json, types.T_varchar}, retType: returnsJSON, newOp: newOpBuiltInJsonSchemaReport},
 		},
 	},
 
