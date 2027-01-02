@@ -22,12 +22,25 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
-func TestJSONResultWriteFailure(t *testing.T) {
+func newJQTestProcess(t *testing.T) *process.Process {
+	t.Helper()
 	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	mp := proc.Mp()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, mp.OnHeapCurrNB())
+	})
+	return proc
+}
+
+func TestJSONResultWriteFailure(t *testing.T) {
+	proc := newJQTestProcess(t)
 
 	// Only the middle result exceeds the output pool. Ignoring its failure
 	// would move the last row into its position.
@@ -73,7 +86,9 @@ func TestTryJQRows(t *testing.T) {
 	v := types.T_varchar
 	docs := varcharCol("1", "2", "3")
 	nulls := wantColumn(v, []string{"", "", ""}, 0, 1, 2)
-	runFunctionCases(t, newOpBuiltInJq().tryJq, []functionCase{
+	proc := newJQTestProcess(t)
+	fn := newOpBuiltInJq().tryJq
+	for _, tc := range []functionCase{
 		newFunctionCase("invalid constant filter", nulls, docs, constValue(v, "[")),
 		newFunctionCase("NULL document", nulls, constColumn(v, []string{""}, 0), docs),
 		newFunctionCase("NULL filter", nulls, docs, constColumn(v, []string{""}, 0)),
@@ -81,12 +96,15 @@ func TestTryJQRows(t *testing.T) {
 			docs, varcharCol(".", `., error("stop")`, ".")),
 		newFunctionCase("varying filters", wantColumn(v, []string{"1", "", "2"}, 1),
 			constValue(v, "1"), varcharCol(".", "[", ".+1")),
-	})
+	} {
+		t.Run(tc.info, func(t *testing.T) {
+			tc.check(t, proc, fn)
+		})
+	}
 }
 
 func TestJQConstantRows(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newJQTestProcess(t)
 	fn := newOpBuiltInJq().jq
 	c := NewFunctionTestCase(proc, []FunctionTestInput{
 		constValue(types.T_varchar, "1"), constValue(types.T_varchar, "."),
