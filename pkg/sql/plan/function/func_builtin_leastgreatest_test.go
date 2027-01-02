@@ -18,9 +18,11 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -1722,4 +1724,32 @@ func TestLeastGreatestVarlenMaterializesNullRows(t *testing.T) {
 			require.True(t, resultVec.IsNull(uint64(i)))
 		}
 	})
+}
+
+func TestLeastGreatestVarlenFailure(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	typ := types.T_text.ToType()
+	in := vector.NewVec(typ, proc.Mp())
+	defer in.Free(proc.Mp())
+	require.NoError(t, vector.AppendStringList(in, []string{"first", strings.Repeat("z", 1<<20), "last"}, nil, proc.Mp()))
+	args := []*vector.Vector{in, in}
+	for _, tc := range []struct {
+		name string
+		eval func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error
+	}{{"least", leastFn}, {"greatest", greatestFn}, {"collated least", leastCollatedFn}, {"collated greatest", greatestCollatedFn}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+			require.NoError(t, err)
+			defer mpool.DeleteMPool(mp)
+			out := vector.NewFunctionResultWrapper(typ, mp)
+			defer out.Free()
+			require.NoError(t, out.PreExtendAndReset(3))
+			err = tc.eval(args, out, proc, 3)
+			require.Errorf(t, err, "returned %d rows", out.GetResultVector().Length())
+			require.Equal(t, 1, out.GetResultVector().Length())
+			require.NoError(t, out.PreExtendAndReset(1))
+			require.NoError(t, tc.eval(args, out, proc, 1))
+			require.Equal(t, "first", out.GetResultVector().GetStringAt(0))
+		})
+	}
 }

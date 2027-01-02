@@ -32,51 +32,26 @@ const (
 	formatRoundHalfUp
 )
 
-// getNumberFormat formats a string-domain value. The caller may pass a numeric
-// prefix, but the value has already crossed the SQL string boundary and must
-// therefore use the approximate (ties-to-even) rounding contract.
-func getNumberFormat(number, scale, locale string) (string, error) {
-	return getFormatFunctionWithLocaleMode(locale)(number, scale, formatRoundHalfEven)
-}
-
-// getNumberFormatExact formats an exact DECIMAL/INTEGER value represented as
-// decimal text. It intentionally shares parsing and locale grouping with
-// getNumberFormat while retaining exact half-up rounding.
-func getNumberFormatExact(number, scale, locale string) (string, error) {
-	return getFormatFunctionWithLocaleMode(locale)(number, scale, formatRoundHalfUp)
-}
-
 type formatModeFunc func(string, string, formatRoundingMode) (string, error)
 
-func getFormatFunctionWithLocaleMode(locale string) formatModeFunc {
-	formatFunc, exist := localeToFormatFunction[locale]
-	if exist {
-		return formatFunc
+// FORMAT locale names are five ASCII bytes, conventionally written ll_RR.
+// Normalize only that fixed-size key, never the diagnostic input.
+func lookupFormatLocale(locale string) formatModeFunc {
+	if len(locale) != 5 || locale[2] != '_' {
+		return nil
 	}
-	if formatFunc, exist = localeToFormatFunctionInsensitive[strings.ToLower(locale)]; exist {
-		return formatFunc
+	key := [5]byte{locale[0], locale[1], '_', locale[3], locale[4]}
+	for i := 0; i < 2; i++ {
+		if 'A' <= key[i] && key[i] <= 'Z' {
+			key[i] += 'a' - 'A'
+		}
+		if 'a' <= key[i+3] && key[i+3] <= 'z' {
+			key[i+3] -= 'a' - 'A'
+		}
 	}
-	return formatENUSWithMode
+	return localeToFormatFunction[string(key[:])]
 }
 
-// isValidLocale reports whether locale names a supported FORMAT locale.
-// Anything else falls back to en_US and, in MySQL terms, warrants an
-// ER_UNKNOWN_LOCALE warning from the caller.
-func isValidLocale(locale string) bool {
-	// The supported registry uses five-byte language_region names. Reject
-	// other lengths before lowercasing so unknown input cannot allocate a
-	// full-size copy merely to decide whether to emit a diagnostic.
-	if len(locale) != len("en_US") {
-		return false
-	}
-	if _, exist := localeToFormatFunction[locale]; exist {
-		return true
-	}
-	_, exist := localeToFormatFunctionInsensitive[strings.ToLower(locale)]
-	return exist
-}
-
-// localeToFormatFunction is the string represent of locale format function.
 var localeToFormatFunction = map[string]formatModeFunc{
 	//formatENUSWithMode
 	"ar_AE": formatENUSWithMode,
@@ -202,17 +177,6 @@ var localeToFormatFunction = map[string]formatModeFunc{
 	"it_CH": formatITCHWithMode,
 	"rm_CH": formatITCHWithMode,
 }
-
-// Keep the canonical map readable while making locale lookup case-insensitive.
-// The second map is built once, so a row-wise FORMAT(..., locale) call does not
-// scan all locale names or mutate shared state.
-var localeToFormatFunctionInsensitive = func() map[string]formatModeFunc {
-	result := make(map[string]formatModeFunc, len(localeToFormatFunction))
-	for locale, formatFunc := range localeToFormatFunction {
-		result[strings.ToLower(locale)] = formatFunc
-	}
-	return result
-}()
 
 // format number like 20,000,000.0000
 func formatENUSWithMode(number, scale string, mode formatRoundingMode) (string, error) {

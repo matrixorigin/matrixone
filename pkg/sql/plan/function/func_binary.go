@@ -6838,6 +6838,35 @@ func appendLocaleUnknownWarning(proc *process.Process, locale string) {
 	}
 }
 
+// Resolve the formatter only after the number and precision are known to
+// be non-NULL. An explicit NULL locale warns just like an unknown name.
+func formatLocaleAt(proc *process.Process, locale vector.FunctionParameterWrapper[types.Varlena], row uint64) formatModeFunc {
+	if locale == nil {
+		return formatENUSWithMode
+	}
+	value, isNull := locale.GetStrValue(row)
+	if isNull {
+		appendLocaleUnknownWarning(proc, "NULL")
+		return formatENUSWithMode
+	}
+	name := functionUtil.QuickBytesToStr(value)
+	if name == "en_US" {
+		return formatENUSWithMode
+	}
+	if fn := lookupFormatLocale(name); fn != nil {
+		return fn
+	}
+	appendLocaleUnknownWarning(proc, name)
+	return formatENUSWithMode
+}
+
+func formatRounding(exact bool) formatRoundingMode {
+	if exact {
+		return formatRoundHalfUp
+	}
+	return formatRoundHalfEven
+}
+
 func FormatWith2Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) (err error) {
 	if ivecs[0].GetType().IsNumeric() {
 		return formatWithNumericFirst(ivecs, result, nil, length, false)
@@ -6857,7 +6886,7 @@ func FormatWith2Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 				return err
 			}
 		} else {
-			val, err := getNumberFormat(string(v1), string(v2), "en_US")
+			val, err := formatENUSWithMode(string(v1), string(v2), formatRoundHalfEven)
 			if err != nil {
 				return err
 			}
@@ -6980,24 +7009,14 @@ func FormatWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := vs1.GetStrValue(i)
 		v2, null2 := vs2.GetStrValue(i)
-		v3, null3 := vs3.GetStrValue(i)
 
 		if null1 || null2 {
 			if err = rs.AppendBytes(nil, true); err != nil {
 				return err
 			}
 		} else {
-			if null3 {
-				appendLocaleUnknownWarning(proc, "NULL")
-				val, err = getNumberFormat(string(v1), string(v2), "en_US")
-			} else {
-				locale := functionUtil.QuickBytesToStr(v3)
-				if !isValidLocale(locale) {
-					appendLocaleUnknownWarning(proc, locale)
-					locale = "en_US"
-				}
-				val, err = getNumberFormat(string(v1), string(v2), locale)
-			}
+			format := formatLocaleAt(proc, vs3, i)
+			val, err = format(string(v1), string(v2), formatRoundHalfEven)
 			if err != nil {
 				return err
 			}
@@ -7036,25 +7055,8 @@ func formatWithNumericFirst(
 			continue
 		}
 
-		localeValue := "en_US"
-		if withLocale {
-			localeBytes, nullLocale := locale.GetStrValue(i)
-			switch {
-			case nullLocale:
-				appendLocaleUnknownWarning(proc, "NULL")
-			case isValidLocale(string(localeBytes)):
-				localeValue = string(localeBytes)
-			default:
-				appendLocaleUnknownWarning(proc, functionUtil.QuickBytesToStr(localeBytes))
-			}
-		}
-
-		var formatted string
-		if exact {
-			formatted, err = getNumberFormatExact(number, string(scaleValue), localeValue)
-		} else {
-			formatted, err = getNumberFormat(number, string(scaleValue), localeValue)
-		}
+		format := formatLocaleAt(proc, locale, i)
+		formatted, err := format(number, string(scaleValue), formatRounding(exact))
 		if err != nil {
 			return err
 		}
