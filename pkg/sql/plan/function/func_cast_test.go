@@ -1734,6 +1734,7 @@ func TestDecimalToFloatRangeCheckUsesFullPrecision(t *testing.T) {
 
 func TestDecimalCastIntegerBoundaries(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	mp := proc.Mp()
 	for _, in := range []struct {
@@ -1807,6 +1808,7 @@ func TestDecimalCastIntegerBoundaries(t *testing.T) {
 
 func TestDecimal256CastTargets(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer mpool.DeleteMPool(proc.Mp())
 	defer proc.Free()
 	mp := proc.Mp()
 	src := vector.NewVec(types.New(types.T_decimal256, 65, 0))
