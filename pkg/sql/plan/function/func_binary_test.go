@@ -858,71 +858,160 @@ func TestDateSub(t *testing.T) {
 		int64Col(int64(types.Day)))
 }
 
-func TestDateSubRespectsSelectList(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-
-	inputs := []FunctionTestInput{
-		inputColumn(types.T_date, []types.Date{
-			types.Date(0),
-			types.DateFromCalendar(2024, 1, 2),
-		}),
-		int64Col(1, 1),
-		int64Col(int64(types.Day)),
-	}
-	tc := NewFunctionTestCase(
-		proc,
-		inputs,
-		NewFunctionTestResult(types.T_date.ToType(), false, nil, nil),
-		DateSub,
-	)
-	defer tc.Free()
-	require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-	selectList := &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}}
-	require.NoError(t, DateSub(tc.parameters, tc.result, proc, tc.fnLength, selectList))
-
-	result := tc.result.GetResultVector()
-	require.True(t, result.IsNull(0))
-	value, isNull := vector.GenerateFunctionFixedTypeParameter[types.Date](result).GetValue(1)
-	require.False(t, isNull)
-	require.Equal(t, types.DateFromCalendar(2024, 1, 1), value)
-
-	require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-	require.NoError(t, DateSub(tc.parameters, tc.result, proc, tc.fnLength, &FunctionSelectList{AllNull: true}))
-	require.Equal(t, tc.fnLength, tc.result.GetResultVector().GetNulls().Count())
-}
-
-func TestTimestampAddRespectsSelectList(t *testing.T) {
+func TestTemporalArithmeticBounds(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
-	timestamp := types.FromClockUTC(2024, 1, 2, 3, 4, 5, 0)
-
-	inputs := []FunctionTestInput{
-		inputColumn(types.T_timestamp, []types.Timestamp{timestamp, timestamp}),
-		int64Col(1, 2),
-		int64Col(int64(types.Day)),
+	lo := types.DatetimeEpoch
+	hi := mustDatetime(t, "9999-12-31 23:59:59.999999")
+	dt := NewFunctionTestInput(types.New(types.T_datetime, 0, 6), []types.Datetime{lo, hi, lo, hi}, nil)
+	ts := NewFunctionTestInput(types.New(types.T_timestamp, 0, 6), []types.Timestamp{lo.ToTimestamp(time.UTC), hi.ToTimestamp(time.UTC), lo.ToTimestamp(time.UTC), hi.ToTimestamp(time.UTC)}, nil)
+	text := varcharCol("0001-01-01 00:00:00.000000", "9999-12-31 23:59:59.999999", "0001-01-01 00:00:00.000000", "9999-12-31 23:59:59.999999")
+	unit := constValue(types.T_int64, int64(types.MicroSecond))
+	wantDT := wantColumn(types.T_datetime, []types.Datetime{0, 0, lo + 1, hi - 1}, 0, 1)
+	wantTS := wantColumn(types.T_timestamp, []types.Timestamp{0, 0, (lo + 1).ToTimestamp(time.UTC), (hi - 1).ToTimestamp(time.UTC)}, 0, 1)
+	wantText := wantColumn(types.T_varchar, []string{"", "", "0001-01-01 00:00:00.000001", "9999-12-31 23:59:59.999998"}, 0, 1)
+	for _, tc := range []struct {
+		name            string
+		add, sub, tsAdd fEvalFn
+		start           FunctionTestInput
+		want            FunctionTestResult
+	}{
+		{"datetime", DatetimeAdd, DatetimeSub, TimestampAddDatetime, dt, wantDT},
+		{"timestamp", TimestampAdd, TimestampSub, TimestampAddTimestamp, ts, wantTS},
+		{"string", DateStringAdd, DateStringSub, TimestampAddString, text, wantText},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			add := int64Col(-1, 1, 1, -1)
+			requireFunction(t, proc, tc.add, tc.want, tc.start, add, unit)
+			requireFunction(t, proc, tc.sub, tc.want, tc.start, int64Col(1, -1, -1, 1), unit)
+			requireFunction(t, proc, tc.tsAdd, tc.want, timestampAddUnit("MICROSECOND"), add, tc.start)
+			want := wantDT
+			if tc.start.typ.Oid == types.T_timestamp {
+				want = wantTS
+			}
+			const us = "00:00:00.000001"
+			requireFunction(t, proc, AddTime, want, tc.start, varcharCol("-"+us, us, us, "-"+us))
+			requireFunction(t, proc, SubTime, want, tc.start, varcharCol(us, "-"+us, "-"+us, us))
+		})
 	}
-	tc := NewFunctionTestCase(
-		proc,
-		inputs,
-		NewFunctionTestResult(types.T_timestamp.ToType(), false, nil, nil),
-		TimestampAdd,
-	)
-	defer tc.Free()
-	require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-	selectList := &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}}
-	require.NoError(t, TimestampAdd(tc.parameters, tc.result, proc, tc.fnLength, selectList))
+}
 
-	result := tc.result.GetResultVector()
-	require.True(t, result.IsNull(0))
-	value, isNull := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](result).GetValue(1)
-	require.False(t, isNull)
-	require.Equal(t, types.FromClockUTC(2024, 1, 4, 3, 4, 5, 0), value)
+func TestIntervalOverflowBeforeNarrowing(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	leap := mustDate(t, "2024-02-29")
+	for _, tc := range []struct {
+		unit types.IntervalType
+		n    int64
+	}{
+		{types.Year, 1 << 32}, {types.Quarter, 4 << 32}, {types.Month, 12 << 32}, {types.Year_Month, 12 << 32},
+		{types.Day, 1000000000}, {types.Week, 1000000000}, {types.MicroSecond, math.MinInt64},
+	} {
+		t.Run(tc.unit.String(), func(t *testing.T) {
+			units := constValue(types.T_int64, int64(tc.unit))
+			for _, fn := range []fEvalFn{DateAdd, DateSub} {
+				requireFunction(t, proc, fn, wantColumn(types.T_date, []types.Date{0, leap}, 0),
+					constValue(types.T_date, leap), int64Col(tc.n, 0), units)
+			}
+			if types.UnitIsDayOrLarger(tc.unit) {
+				for _, fn := range []fEvalFn{DateIntAdd, DateIntSub} {
+					requireFunction(t, proc, fn, wantColumn(types.T_int32, []int32{0, 20240229}, 0),
+						constValue(types.T_int32, int32(20240229)), int64Col(tc.n, 0), units)
+				}
+			}
+		})
+	}
+	for _, c := range []struct {
+		unit  types.IntervalType
+		delta int64
+	}{
+		{types.Hour, 5124095577}, {types.Minute, math.MaxInt64/(60*types.MicroSecsPerSec) + 1}, {types.MicroSecond, math.MaxInt64 - 1},
+	} {
+		for _, fn := range []fEvalFn{TimeAdd, TimeSub} {
+			requireFunction(t, proc, fn, wantColumn(types.T_time, []types.Time{0, 100}, 0),
+				constValue(types.T_time, types.Time(100)), int64Col(c.delta, 0), constValue(types.T_int64, int64(c.unit)))
+		}
+	}
+	for _, delta := range []int64{math.MaxInt64, types.IntervalNumMAX + 1, -1, math.MinInt64} {
+		year := constValue(types.T_int64, int64(types.Year))
+		requireFunction(t, proc, DatetimeSub, wantColumn(types.T_datetime, []types.Datetime{0}, 0),
+			constValue(types.T_datetime, mustDatetime(t, "9999-12-31 23:59:59")), int64Col(delta), year)
+		requireFunction(t, proc, TimestampSub, wantColumn(types.T_timestamp, []types.Timestamp{0}, 0),
+			constValue(types.T_timestamp, types.TimestampMaxValue), int64Col(delta), year)
+		requireFunction(t, proc, DateStringSub, wantColumn(types.T_varchar, []string{""}, 0),
+			varcharCol("9999-12-31 23:59:59"), int64Col(delta), year)
+	}
+	requireFunction(t, proc, TimestampAdd, wantColumn(types.T_timestamp, []types.Timestamp{0}, 0),
+		constValue(types.T_timestamp, leap.ToDatetime().ToTimestamp(time.UTC)), int64Col(1000000000), int64Col(int64(types.Day)))
+}
 
-	require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-	require.NoError(t, TimestampAdd(tc.parameters, tc.result, proc, tc.fnLength, &FunctionSelectList{AllNull: true}))
-	require.Equal(t, tc.fnLength, tc.result.GetResultVector().GetNulls().Count())
+func TestIntervalSelectionAndReuse(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	day := int64Col(int64(types.Day))
+	d := mustDate(t, "2024-01-02")
+	ts := types.FromClockUTC(2024, 1, 2, 3, 4, 5, 0)
+	bad := varcharCol("not-a-date", "2024-01-02", "2024-01-03")
+	amount := inputColumn(types.T_int64, []int64{types.IntervalNumMAX + 1, 1, 1}, 2)
+	textAmount := inputColumn(types.T_int64, []int64{1, 1, 1}, 2)
+	for _, c := range []struct {
+		name   string
+		fn     fEvalFn
+		inputs []FunctionTestInput
+		want   FunctionTestResult
+	}{
+		{"date add", DateAdd,
+			[]FunctionTestInput{constValue(types.T_date, d), amount, day},
+			wantColumn(types.T_date, []types.Date{0, d + 1, 0}, 0, 2)},
+		{"date sub", DateSub,
+			[]FunctionTestInput{inputColumn(types.T_date, []types.Date{0, d, d}), amount, day},
+			wantColumn(types.T_date, []types.Date{0, d - 1, 0}, 0, 2)},
+		{"datetime", DatetimeAdd,
+			[]FunctionTestInput{constValue(types.T_datetime, d.ToDatetime()), textAmount, day},
+			wantColumn(types.T_datetime, []types.Datetime{0, (d + 1).ToDatetime(), 0}, 0, 2)},
+		{"timestamp", TimestampAdd,
+			[]FunctionTestInput{constValue(types.T_timestamp, ts), inputColumn(types.T_int64, []int64{1, 2, 3}, 2), day},
+			wantColumn(types.T_timestamp, []types.Timestamp{0, types.FromClockUTC(2024, 1, 4, 3, 4, 5, 0), 0}, 0, 2)},
+		{"string add", DateStringAdd,
+			[]FunctionTestInput{bad, textAmount, day},
+			wantColumn(types.T_varchar, []string{"", "2024-01-03", ""}, 0, 2)},
+		{"string sub", DateStringSub,
+			[]FunctionTestInput{bad, textAmount, day},
+			wantColumn(types.T_varchar, []string{"", "2024-01-01", ""}, 0, 2)},
+		{"timestampadd string", TimestampAddString,
+			[]FunctionTestInput{timestampAddUnit("DAY"), textAmount, bad},
+			wantColumn(types.T_varchar, []string{"", "2024-01-03", ""}, 0, 2)},
+		{"timestampadd date", TimestampAddDate,
+			[]FunctionTestInput{varcharCol("bad-unit", "DAY", "DAY"), textAmount, constValue(types.T_date, d)},
+			wantColumn(types.T_date, []types.Date{0, d + 1, 0}, 0, 2)},
+		{"constant time", AddTime,
+			[]FunctionTestInput{inputColumn(types.T_time, []types.Time{1, 2, 3}, 2), constValue(types.T_varchar, "00:00:01")},
+			wantColumn(types.T_time, []types.Time{0, 1000002, 0}, 0, 2)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fc := NewFunctionTestCase(proc, c.inputs, c.want, c.fn)
+			defer fc.Free()
+			sel := &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true, true}}
+			want := newVectorByType(proc.Mp(), c.want.typ, c.want.wanted, testNulls(c.want.nullList))
+			defer want.Free(proc.Mp())
+			for _, mask := range []*FunctionSelectList{sel, {AllNull: true}, sel} {
+				require.NoError(t, fc.result.PreExtendAndReset(3))
+				require.NoError(t, c.fn(fc.parameters, fc.result, proc, 3, mask))
+				v := fc.GetResultVectorDirectly()
+				require.Equal(t, 3, v.Length())
+				if mask.AllNull {
+					require.Equal(t, 3, v.GetNulls().Count())
+					continue
+				}
+				ok, info := compareFunctionResult(want, v)
+				require.True(t, ok, info)
+			}
+		})
+	}
+	require.ErrorContains(t, requireFunctionError(t, proc, DateStringAdd, types.T_varchar, bad, int64Col(1, 1, 1), day), "invalid datetime")
 }
 
 func TestField(t *testing.T) {
@@ -5614,113 +5703,56 @@ func TestTimestampDiffDateTimestamp(t *testing.T) {
 	})
 }
 
-func TestDateStringAddMicrosecondPrecision(t *testing.T) {
-	checkDateInterval(t, DateStringAdd, constValue(types.T_varchar, "2022-07-01 10:20:30.123456"), 1, types.MicroSecond,
-		wantColumn(types.T_varchar, []string{"2022-07-01 10:20:30.123457"}))
-}
-
-func TestDateStringSubMicrosecondPrecision(t *testing.T) {
-	checkDateInterval(t, DateStringSub, constValue(types.T_varchar, "2022-07-01 10:20:30.123456"), 1, types.MicroSecond,
-		wantColumn(types.T_varchar, []string{"2022-07-01 10:20:30.123455"}))
-}
-
-func TestDateStringAddReturnTypeCompatibility(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		inputType    types.T
-		expectedType types.T
-	}{
-		{"VARCHAR input returns VARCHAR", types.T_varchar, types.T_varchar},
-		{"CHAR input returns CHAR", types.T_char, types.T_char},
-		{"TEXT input returns TEXT", types.T_text, types.T_text},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			checkDateInterval(t, DateStringAdd, constValue(tc.inputType, "2022-07-01 10:20:30.123456"), 1, types.MicroSecond,
-				wantColumn(tc.expectedType, []string{"2022-07-01 10:20:30.123457"}))
+func TestDateStringIntervalFormat(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for _, oid := range []types.T{types.T_varchar, types.T_char, types.T_text} {
+		t.Run(oid.String(), func(t *testing.T) {
+			source := constValue(oid, "2022-07-01 10:20:30.123456")
+			unit := constValue(types.T_int64, int64(types.MicroSecond))
+			requireFunction(t, proc, DateStringAdd, wantColumn(oid, []string{"2022-07-01 10:20:30.123457"}), source, int64Col(1), unit)
+			requireFunction(t, proc, DateStringSub, wantColumn(oid, []string{"2022-07-01 10:20:30.123455"}), source, int64Col(1), unit)
 		})
 	}
-}
-
-func TestDateStringAddNonMicrosecondInterval(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		interval     int64
-		intervalType types.IntervalType
-		expected     string
+		unit              types.IntervalType
+		added, subtracted string
 	}{
-		{"SECOND interval", 1, types.Second, "2022-07-01 10:20:31.123456"},
-		{"MINUTE interval", 1, types.Minute, "2022-07-01 10:21:30.123456"},
-		{"HOUR interval", 1, types.Hour, "2022-07-01 11:20:30.123456"},
-		{"DAY interval", 1, types.Day, "2022-07-02 10:20:30.123456"},
+		{types.Day, "2022-01-02", "2021-12-31"},
+		{types.Month, "2022-02-01", "2021-12-01"},
+		{types.Year, "2023-01-01", "2021-01-01"},
+		{types.Week, "2022-01-08", "2021-12-25"},
+		{types.Quarter, "2022-04-01", "2021-10-01"},
+		{types.Second, "2022-01-01 00:00:01", "2021-12-31 23:59:59"},
+		{types.Minute, "2022-01-01 00:01:00", "2021-12-31 23:59:00"},
+		{types.Hour, "2022-01-01 01:00:00", "2021-12-31 23:00:00"},
+		{types.MicroSecond, "2022-01-01 00:00:00.000001", "2021-12-31 23:59:59.999999"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			checkDateInterval(t, DateStringAdd, constValue(types.T_varchar, "2022-07-01 10:20:30.123456"), tc.interval, tc.intervalType,
-				wantColumn(types.T_varchar, []string{tc.expected}))
+		t.Run(tc.unit.String(), func(t *testing.T) {
+			start := constValue(types.T_varchar, "2022-01-01")
+			unit := constValue(types.T_int64, int64(tc.unit))
+			requireFunction(t, proc, DateStringAdd, wantColumn(types.T_varchar, []string{tc.added}), start, int64Col(1), unit)
+			requireFunction(t, proc, DateStringSub, wantColumn(types.T_varchar, []string{tc.subtracted}), start, int64Col(1), unit)
 		})
 	}
-}
-
-func TestDateStringAddPadsFractionalSeconds(t *testing.T) {
 	for _, tc := range []struct {
-		name, input string
-		interval    int64
-		unit        types.IntervalType
-		want        string
+		input string
+		delta int64
+		unit  types.IntervalType
+		want  string
 	}{
-		{"4-digit fractional seconds padded to 6", "2022-02-28 23:59:59.9999", 7, types.Day, "2022-03-07 23:59:59.999900"},
-		{"3-digit fractional seconds padded to 6", "2022-02-28 23:59:59.123", 1, types.Hour, "2022-03-01 00:59:59.123000"},
-		{"1-digit fractional seconds padded to 6", "2022-02-28 23:59:59.5", 1, types.Minute, "2022-03-01 00:00:59.500000"},
-		{"6-digit fractional seconds (no padding needed)", "2022-02-28 23:59:59.123456", 1, types.Hour, "2022-03-01 00:59:59.123456"},
+		{"2022-07-01 10:20:30.123456", 1, types.Second, "2022-07-01 10:20:31.123456"},
+		{"2022-07-01 10:20:30.123456", 1, types.Minute, "2022-07-01 10:21:30.123456"},
+		{"2022-07-01 10:20:30.123456", 1, types.Hour, "2022-07-01 11:20:30.123456"},
+		{"2022-07-01 10:20:30.123456", 1, types.Day, "2022-07-02 10:20:30.123456"},
+		{"2022-02-28 23:59:59.9999", 7, types.Day, "2022-03-07 23:59:59.999900"},
+		{"2022-02-28 23:59:59.123", 1, types.Hour, "2022-03-01 00:59:59.123000"},
+		{"2022-02-28 23:59:59.5", 1, types.Minute, "2022-03-01 00:00:59.500000"},
+		{"2022-02-28 23:59:59.123456", 1, types.Hour, "2022-03-01 00:59:59.123456"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			checkDateInterval(t, DateStringAdd, constValue(types.T_varchar, tc.input), tc.interval, tc.unit,
-				wantColumn(types.T_varchar, []string{tc.want}))
-		})
-	}
-}
-
-func TestDateStringAddDateFormatOutput(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		interval     int64
-		intervalType types.IntervalType
-		expected     string
-	}{
-		{"DAY interval", 1, types.Day, "2022-01-02"},
-		{"MONTH interval", 1, types.Month, "2022-02-01"},
-		{"YEAR interval", 1, types.Year, "2023-01-01"},
-		{"WEEK interval", 1, types.Week, "2022-01-08"},
-		{"QUARTER interval", 1, types.Quarter, "2022-04-01"},
-		{"SECOND interval", 1, types.Second, "2022-01-01 00:00:01"},
-		{"MINUTE interval", 1, types.Minute, "2022-01-01 00:01:00"},
-		{"HOUR interval", 1, types.Hour, "2022-01-01 01:00:00"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			checkDateInterval(t, DateStringAdd, constValue(types.T_varchar, "2022-01-01"), tc.interval, tc.intervalType,
-				wantColumn(types.T_varchar, []string{tc.expected}))
-		})
-	}
-}
-
-func TestDateStringSubDateFormatOutput(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		interval     int64
-		intervalType types.IntervalType
-		expected     string
-	}{
-		{"DAY interval", 1, types.Day, "2021-12-31"},
-		{"MONTH interval", 1, types.Month, "2021-12-01"},
-		{"YEAR interval", 1, types.Year, "2021-01-01"},
-		{"WEEK interval", 1, types.Week, "2021-12-25"},
-		{"QUARTER interval", 1, types.Quarter, "2021-10-01"},
-		{"SECOND interval", 1, types.Second, "2021-12-31 23:59:59"},
-		{"MINUTE interval", 1, types.Minute, "2021-12-31 23:59:00"},
-		{"HOUR interval", 1, types.Hour, "2021-12-31 23:00:00"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			checkDateInterval(t, DateStringSub, constValue(types.T_varchar, "2022-01-01"), tc.interval, tc.intervalType,
-				wantColumn(types.T_varchar, []string{tc.expected}))
+		t.Run(tc.input+"/"+tc.unit.String(), func(t *testing.T) {
+			requireFunction(t, proc, DateStringAdd, wantColumn(types.T_varchar, []string{tc.want}),
+				constValue(types.T_varchar, tc.input), int64Col(tc.delta), constValue(types.T_int64, int64(tc.unit)))
 		})
 	}
 }
@@ -5797,7 +5829,7 @@ func TestDateSubWithDecimalInterval(t *testing.T) {
 	}
 }
 
-func TestDoDatetimeAddComprehensive(t *testing.T) {
+func TestCalendarInterval(t *testing.T) {
 	for _, tc := range []struct {
 		name, start string
 		diff        int64
@@ -5815,7 +5847,7 @@ func TestDoDatetimeAddComprehensive(t *testing.T) {
 		{"Year_Month type: add 13 months (1 year 1 month)", "2000-01-01 00:00:00", 13, types.Year_Month, "2001-02-01 00:00:00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := doDatetimeAdd(mustDatetime(t, tc.start), tc.diff, tc.unit)
+			got, err := calendarInterval(mustDatetime(t, tc.start), tc.diff, tc.unit)
 			require.NoError(t, err)
 			require.Equal(t, mustDatetime(t, tc.want), got)
 		})
@@ -5840,14 +5872,14 @@ func TestDoDatetimeAddComprehensive(t *testing.T) {
 		{"Year_Month type: large negative causing year out of range", "2000-01-01 00:00:00", -24000, types.Year_Month},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := doDatetimeAdd(mustDatetime(t, tc.start), tc.diff, tc.unit)
-			require.True(t, isDatetimeOverflowMaxError(err), "expected datetime overflow, got %v", err)
+			_, err := calendarInterval(mustDatetime(t, tc.start), tc.diff, tc.unit)
+			require.ErrorIs(t, err, errTemporalRange)
 		})
 	}
 
 }
 
-func TestDoDateStringAddComprehensive(t *testing.T) {
+func TestStringInterval(t *testing.T) {
 	for _, tc := range []struct {
 		name, start string
 		diff        int64
@@ -5865,7 +5897,7 @@ func TestDoDateStringAddComprehensive(t *testing.T) {
 		{"Year_Month type: add 13 months (1 year 1 month)", "2000-01-01 00:00:00", 13, types.Year_Month, "2001-02-01 00:00:00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := doDateStringAdd(tc.start, tc.diff, tc.unit)
+			got, err := stringInterval(tc.start, tc.diff, tc.unit)
 			require.NoError(t, err)
 			require.Equal(t, mustDatetime(t, tc.want), got)
 		})
@@ -5890,14 +5922,14 @@ func TestDoDateStringAddComprehensive(t *testing.T) {
 		{"Year_Month type: large negative causing year out of range", "2000-01-01 00:00:00", -24000, types.Year_Month},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := doDateStringAdd(tc.start, tc.diff, tc.unit)
-			require.True(t, isDatetimeOverflowMaxError(err), "expected datetime overflow, got %v", err)
+			_, err := stringInterval(tc.start, tc.diff, tc.unit)
+			require.ErrorIs(t, err, errTemporalRange)
 		})
 	}
 	t.Run("Invalid string format", func(t *testing.T) {
-		_, err := doDateStringAdd("invalid-date", 1, types.Day)
+		_, err := stringInterval("invalid-date", 1, types.Day)
 		require.Error(t, err)
-		require.False(t, isDatetimeOverflowMaxError(err))
+		require.NotErrorIs(t, err, errTemporalRange)
 	})
 
 }
@@ -6046,58 +6078,6 @@ func TestDateAddYearZeroBoundary(t *testing.T) {
 			checkDateInterval(t, DateAdd, constValue(types.T_date, mustDate(t, tc.start)), tc.interval, tc.unit,
 				wantColumn(types.T_date, []types.Date{0}, 0))
 		})
-	}
-}
-
-// TestIsDateOverflowMaxError tests the isDateOverflowMaxError function
-func TestIsDateOverflowMaxError(t *testing.T) {
-	// Test with nil error
-	require.False(t, isDateOverflowMaxError(nil))
-
-	// Test with dateOverflowMaxError
-	require.True(t, isDateOverflowMaxError(dateOverflowMaxError))
-
-	// Test with different error
-	require.False(t, isDateOverflowMaxError(moerr.NewInvalidArgNoCtx("test", "different error")))
-}
-
-// TestIsDatetimeOverflowMaxError tests the isDatetimeOverflowMaxError function
-func TestIsDatetimeOverflowMaxError(t *testing.T) {
-	// Test with nil error
-	require.False(t, isDatetimeOverflowMaxError(nil))
-
-	// Test with datetimeOverflowMaxError
-	require.True(t, isDatetimeOverflowMaxError(datetimeOverflowMaxError))
-
-	// Test with different error
-	require.False(t, isDatetimeOverflowMaxError(moerr.NewInvalidArgNoCtx("test", "different error")))
-}
-
-// TestDoTimestampAddWithAddIntervalFailure tests doTimestampAdd when AddInterval fails (else branch)
-func TestDoTimestampAddWithAddIntervalFailure(t *testing.T) {
-	loc := time.UTC
-
-	// Test case: AddInterval fails (returns success=false) but not due to overflow
-	// This should trigger the else branch that returns moerr.NewOutOfRangeNoCtx("timestamp", "")
-	// We need to find a case where AddInterval returns false but it's not due to overflow
-	// Looking at the code, when AddInterval fails, it goes to else branch which returns error
-	// Let's test with a case that causes AddInterval to fail
-
-	// Use a timestamp that when adding a large interval will cause AddInterval to fail
-	// but the year calculation might still be in valid range
-	start, _ := types.ParseTimestamp(loc, "2024-01-01 00:00:00", 6)
-
-	// Try with a very large interval that might cause AddInterval to fail
-	// but the code path should still go through the else branch
-	_, err := doTimestampAdd(loc, start, 1000000000, types.Day)
-	// This might return overflow error or other error depending on implementation
-	// The important thing is to test the else branch
-	if err != nil {
-		// If it's overflow error, that's fine - we're testing the error path
-		if !isDatetimeOverflowMaxError(err) {
-			// This is the else branch we want to test
-			require.Contains(t, err.Error(), "timestamp")
-		}
 	}
 }
 
@@ -6279,51 +6259,6 @@ func TestDateTruncInvalidUnitErrorsAreInvalidInput(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 }
 
-// TestDoDatetimeAddWithDefaultCaseInSwitch tests doDatetimeAdd with default case (nums == 0)
-func TestDoDatetimeAddWithDefaultCaseInSwitch(t *testing.T) {
-	// Test case: interval type that doesn't match any case in the switch statement
-	// This would cause nums to remain 0, triggering the else block where resultYear = startYear
-	// However, looking at the code, all valid interval types are handled, so this might be hard to trigger
-	// Let's test with a normal case to ensure the function works
-	start, _ := types.ParseDatetime("2024-01-01 00:00:00", 6)
-	result, err := doDatetimeAdd(start, 1, types.Day)
-	require.NoError(t, err)
-	require.NotEqual(t, types.Datetime(0), result)
-}
-
-// TestDoDatetimeAddWithNumsZero tests doDatetimeAdd when nums == 0 in default case
-func TestDoDatetimeAddWithNumsZero(t *testing.T) {
-	// This tests the else block in default case where nums == 0
-	// The code sets resultYear = startYear when nums == 0
-	// We need to find a case where this happens
-	// Looking at the code, this happens when iTyp doesn't match any case in the switch
-	// But all valid interval types are handled, so this might be impossible to trigger
-	// Let's test with normal cases
-	start, _ := types.ParseDatetime("2024-01-01 00:00:00", 6)
-
-	// Test with different interval types
-	testCases := []struct {
-		name string
-		diff int64
-		iTyp types.IntervalType
-	}{
-		{"Day", 1, types.Day},
-		{"Week", 1, types.Week},
-		{"Hour", 1, types.Hour},
-		{"Minute", 1, types.Minute},
-		{"Second", 1, types.Second},
-		{"MicroSecond", 1, types.MicroSecond},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			result, err := doDatetimeAdd(start, tc.diff, tc.iTyp)
-			require.NoError(t, err)
-			require.NotEqual(t, types.Datetime(0), result)
-		})
-	}
-}
-
 func TestTimestampDiffStringWithTCharErrorHandling(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
@@ -6338,48 +6273,6 @@ func TestTimestampDiffStringWithTCharErrorHandling(t *testing.T) {
 				constValue(types.T_char, tc.unit), constValue(types.T_varchar, tc.start), constValue(types.T_varchar, tc.end))
 		})
 	}
-}
-
-func Test_doTimestampSub_Edge(t *testing.T) {
-	// diff == math.MaxInt64
-	_, err := doTimestampSub(nil, types.Timestamp(0), math.MaxInt64, types.Year)
-	require.Error(t, err)
-
-	// diff == IntervalNumMAX+1
-	_, err = doTimestampSub(nil, types.Timestamp(0), int64(types.IntervalNumMAX)+1, types.Year)
-	require.Error(t, err)
-
-	// !success
-	// This can occur if you start from a large timestamp near the upper boundary (e.g. 9999-12-31 23:59:59) and "add" (i.e. -diff > 0) a positive interval.
-	// For example:
-	maxTS, _ := types.ParseTimestamp(time.UTC, "9999-12-31 23:59:59", 0)
-	_, err = doTimestampSub(time.UTC, maxTS, -1, types.Day) // -diff > 0, so actually doing maxTS + 1 day (overflow)
-	require.Error(t, err)
-}
-
-func Test_doDatetimeSub_Edge(t *testing.T) {
-	// diff == math.MaxInt64
-	_, err := doDatetimeSub(types.Datetime(0), math.MaxInt64, types.Year)
-	require.Error(t, err)
-
-	// diff == IntervalNumMAX+1
-	_, err = doDatetimeSub(types.Datetime(0), int64(types.IntervalNumMAX)+1, types.Year)
-	require.Error(t, err)
-
-	// !success
-	maxDT, _ := types.ParseDatetime("9999-12-31 23:59:59", 6)
-	_, err = doDatetimeSub(maxDT, -1, types.Day) // -diff > 0, so actually doing maxDT + 1 day (overflow)
-	require.Error(t, err)
-}
-
-func Test_doDateStringSub_Edge(t *testing.T) {
-	// diff == math.MaxInt64
-	_, err := doDateStringSub("2024-01-01 00:00:00", math.MaxInt64, types.Year)
-	require.Error(t, err)
-
-	// diff == IntervalNumMAX+1
-	_, err = doDateStringSub("2024-01-01 00:00:00", int64(types.IntervalNumMAX)+1, types.Year)
-	require.Error(t, err)
 }
 
 func initGetFormatTestCase() []functionCase {

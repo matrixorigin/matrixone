@@ -132,38 +132,26 @@ func ParseTime(s string, scale int32) (Time, error) {
 		timeString = s[:dotIdx]
 		msecPart = s[dotIdx+1:]
 	}
+	if timeString == "" {
+		return 0, nil
+	}
+	// A space separates either a calendar date or a day count from the clock.
+	// Parse the prefix once and leave plain clock values allocation-free.
+	var day uint64
 	isNegative := false
-	day := uint64(0)
-
-	// handle date&time part
-	// If the input string have date, make sure it is valid.
-	if isDateType(timeString) {
-		// The date type format must be "yyyy-mm-dd hh:mm:ss" and
-		// it can be handled like Datetime
-		dt, err := ParseDatetime(s, scale)
+	if prefix, clock, ok := strings.Cut(timeString, " "); ok {
+		days, err := strconv.ParseUint(prefix, 10, 64)
 		if err != nil {
-			return -1, moerr.NewInvalidInputNoCtxf("invalid time value %s", s)
-		}
-		return dt.ToTime(scale), nil
-	} else {
-		// empty string "" equals to 00:00:00
-		if len(timeString) == 0 {
-			return Time(0), nil
-		}
-
-		if timeString[0] == '-' {
-			isNegative = true
-			timeString = timeString[1:]
-		}
-
-		if spIdx := strings.IndexByte(timeString, ' '); spIdx >= 0 {
-			var err error
-			day, err = strconv.ParseUint(timeString[:spIdx], 10, 64)
-			if err != nil || day > MaxHourInTime/maxHourInDay {
+			dt, err := ParseDatetime(s, scale)
+			if err != nil {
 				return -1, moerr.NewInvalidInputNoCtxf("invalid time value %s", s)
 			}
-			timeString = timeString[spIdx+1:]
+			return dt.ToTime(scale), nil
 		}
+		day, timeString = days, clock
+	} else if timeString[0] == '-' {
+		isNegative = true
+		timeString = timeString[1:]
 	}
 
 	// handle time part — find colon positions without allocating a []string
@@ -243,11 +231,18 @@ func ParseTime(s string, scale int32) (Time, error) {
 		}
 	}
 
-	if day > MaxHourInTime/maxHourInDay-hour {
+	// ValidTime bounded hour. Include a rounding carry before checking
+	// the combined hours, then multiply only a representable day count.
+	const hoursPerDay = SecsPerDay / SecsPerHour
+	if day > (MaxHourInTime-hour)/hoursPerDay {
 		return -1, moerr.NewInvalidInputNoCtxf("invalid time value %s", s)
 	}
-
-	return TimeFromClock(isNegative, hour+day*24, uint8(minute), uint8(sec+uint64(carry)), msec), nil
+	hour += day * hoursPerDay
+	sec += uint64(carry)
+	if hour == MaxHourInTime && minute == 59 && sec == 60 {
+		return -1, moerr.NewInvalidInputNoCtxf("invalid time value %s", s)
+	}
+	return TimeFromClock(isNegative, hour, uint8(minute), uint8(sec), msec), nil
 }
 
 // Numeric 112233/112233.4444 should be treate like string and then
@@ -476,15 +471,4 @@ func ValidTime(h, m, s uint64) bool {
 		return false
 	}
 	return true
-}
-
-func isDateType(s string) bool {
-	strArr := strings.Split(s, " ")
-	if len(strArr) > 1 {
-		if _, err := strconv.ParseUint(strArr[0], 10, 64); err != nil {
-			return true
-		}
-	}
-
-	return false
 }
