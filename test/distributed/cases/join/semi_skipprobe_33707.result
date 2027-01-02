@@ -1,0 +1,40 @@
+drop database if exists semi_skipprobe_33707;
+create database semi_skipprobe_33707;
+use semi_skipprobe_33707;
+create table sp_probe(k bigint primary key, payload varchar(256) not null);
+create table sp_build(k bigint primary key);
+insert into sp_probe select result, repeat('x', 256) from generate_series(1, 128) g;
+insert into sp_build select result from generate_series(1, 8) g;
+analyze table sp_probe;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+semi_skipprobe_33707.sp_probe  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  128  ¦  1  ¦  128  ¦  1  ¦  43008  ¦  OK  ¦  q=1/1
+analyze table sp_build;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+semi_skipprobe_33707.sp_build  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  8  ¦  1  ¦  8  ¦  1  ¦  256  ¦  OK  ¦  q=1/1
+set max_dop = 1;
+SELECT COUNT(*),SUM(q.k),SUM(LENGTH(q.payload)) FROM (
+SELECT p.k,p.payload FROM sp_probe p
+WHERE p.k IN (SELECT b.k FROM sp_build b)
+) q;
+➤ COUNT(*)[-5,64,0]  ¦  SUM(q.k)[3,38,0]  ¦  SUM(LENGTH(q.payload))[3,38,0]  𝄀
+8  ¦  36  ¦  2048
+SELECT COUNT(*),SUM(q.k),SUM(LENGTH(q.payload)) FROM (
+SELECT p.k,p.payload FROM sp_probe p WHERE p.k<=8
+) q;
+➤ COUNT(*)[-5,64,0]  ¦  SUM(q.k)[3,38,0]  ¦  SUM(LENGTH(q.payload))[3,38,0]  𝄀
+8  ¦  36  ¦  2048
+select q.k, length(q.payload), q.k from (
+select p.k, p.payload from sp_probe p
+where p.k in (select b.k from sp_build b)
+) q order by q.k;
+➤ k[-5,64,0]  ¦  length(q.payload)[-5,64,0]  ¦  k[-5,64,0]  𝄀
+1  ¦  256  ¦  1  𝄀
+2  ¦  256  ¦  2  𝄀
+3  ¦  256  ¦  3  𝄀
+4  ¦  256  ¦  4  𝄀
+5  ¦  256  ¦  5  𝄀
+6  ¦  256  ¦  6  𝄀
+7  ¦  256  ¦  7  𝄀
+8  ¦  256  ¦  8
+drop database semi_skipprobe_33707;
+set max_dop = default;

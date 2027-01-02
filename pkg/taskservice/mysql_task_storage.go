@@ -822,6 +822,10 @@ func (m *mysqlTaskStorage) AlterSQLTask(ctx context.Context, observed, updated S
 	default:
 		return 0, moerr.NewInvalidInputNoCtx("unknown sql task alter action")
 	}
+	if action == SQLTaskResume || action == SQLTaskSetSchedule {
+		query += " and trigger_count=?"
+		args = append(args, observed.TriggerCount)
+	}
 	result, err := m.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err

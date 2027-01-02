@@ -603,13 +603,25 @@ func TestAlterSQLTaskAfterConcurrentTrigger(t *testing.T) {
 				trigger := observed
 				for i := 0; i < 2; i++ {
 					trigger.TriggerCount++
+					trigger.NextFireTime += 100
 					n, err := store.TriggerSQLTask(ctx, trigger, newTestAsyncTask(fmt.Sprintf("firing-%d", i)))
 					require.NoError(t, err)
 					require.Equal(t, 2, n)
 				}
 				updated := observed
 				updated.CronExpr, updated.Timezone, updated.NextFireTime = "0 * * * * *", "UTC", 123
-				n, err := store.AlterSQLTask(ctx, observed, updated, action)
+				before := observed
+				if action == SQLTaskSetSchedule {
+					for _, stale := range []SQLTaskAlterAction{SQLTaskResume, SQLTaskSetSchedule} {
+						n, err := store.AlterSQLTask(ctx, observed, updated, stale)
+						require.NoError(t, err)
+						require.Zero(t, n)
+						require.Equal(t, trigger, mustGetTestSQLTask(t, store, 1)[0])
+					}
+					before = mustGetTestSQLTask(t, store, 1)[0]
+					updated.NextFireTime = before.NextFireTime + 100
+				}
+				n, err := store.AlterSQLTask(ctx, before, updated, action)
 				require.NoError(t, err)
 				require.Equal(t, 1, n)
 				got := mustGetTestSQLTask(t, store, 1)[0]
