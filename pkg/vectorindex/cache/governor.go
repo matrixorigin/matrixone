@@ -45,6 +45,7 @@ package cache
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -359,9 +360,13 @@ func (g *VectorIndexGovernor) makeRoom(sqlproc *sqlexec.SqlProcess, key string, 
 	return g.admit(sqlproc, key, entry, nil, done)
 }
 
+// errNoRoomBeside reports that a new generation does not fit beside the old one.
+var errNoRoomBeside = moerr.NewInternalErrorNoCtx("no room beside the old generation")
+
 // makeRoomBeside is makeRoom for a new generation that is loaded while old, the resident
 // entry of key, still serves. It does not wait, and it evicts nothing if the entries in use
-// leave too little room.
+// leave too little room. Every refusal for lack of room is an errNoRoomBeside. Other errors,
+// such as an unknown memory size, say nothing about the room.
 func (g *VectorIndexGovernor) makeRoomBeside(sqlproc *sqlexec.SqlProcess, key string, old, entry *VectorIndexSearch) (func(), error) {
 	return g.admit(sqlproc, key, entry, old, nil)
 }
@@ -428,8 +433,14 @@ func (g *VectorIndexGovernor) admit(
 		_, ahead := g.pendingAhead(self)
 		aware.SetReservedAhead(ahead.host)
 	}
+	noRoom := func(err error) error {
+		if old != nil {
+			return errors.Join(errNoRoomBeside, err)
+		}
+		return err
+	}
 	if old != nil && !g.fitsInUse(account, tenant, sys, incoming, old, self) {
-		return nil, moerr.NewInternalErrorNoCtxf("no room to load %q beside its old generation", key)
+		return nil, errNoRoomBeside
 	}
 	g.enforce(account, tenant.less(incoming), sys.less(incoming), key)
 
@@ -442,12 +453,12 @@ func (g *VectorIndexGovernor) admit(
 	// The check is deliberately AFTER the reclaim: a cache merely full of cold entries admits
 	// the newcomer normally. Only genuine overload -- nothing idle left to give -- refuses.
 	if over := g.overBudget(account, tenant, sys, key, incoming, self, false); over != nil {
-		return nil, over
+		return nil, noRoom(over)
 	}
 	// And the same question per GPU. The arena check above is an aggregate across every card,
 	// which a SINGLE_GPU index pinned to devices[0] can satisfy while that one card is full.
 	if over := g.enforceDevicePlacement(entry.deviceResidency(), key, self); over != nil {
-		return nil, over
+		return nil, noRoom(over)
 	}
 	// The arrival fits beside the resident entries. Evicted ones that searches still use
 	// have memory too.
@@ -459,7 +470,9 @@ func (g *VectorIndexGovernor) admit(
 	}
 	var err error
 	if old != nil {
-		err = over()
+		if err = over(); err != nil {
+			err = noRoom(err)
+		}
 	} else {
 		err = g.awaitRetiring(searchCtx(sqlproc), done, entry, over)
 	}

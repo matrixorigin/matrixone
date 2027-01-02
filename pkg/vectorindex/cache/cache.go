@@ -129,6 +129,10 @@ func (e retryableLoadError) Unwrap() error {
 // lets every backend error propagate on the first attempt.
 var errIndexDestroyed = moerr.NewInvalidStateNoCtx("Index destroyed")
 
+// errEmptyGeneration reports that a refresh loaded a generation without data, which the cache
+// does not keep (see retireEmptyGeneration).
+var errEmptyGeneration = moerr.NewInternalErrorNoCtx("the new generation is empty")
+
 // NewRetryableLoadError marks a cache-internal load outcome that can be retried
 // after the exact failed entry is destroyed. Ordinary algorithm load errors,
 // including moerr.ErrInvalidState, must not use this marker.
@@ -2179,9 +2183,10 @@ func (c *VectorIndexCache) markOutdatedLoader(key string, entry *VectorIndexSear
 // A search with an older snapshot leaves the entry alone, since it would load the same old
 // generation again. refreshLoadRatio limits the cost of frequent appends.
 //
-// If the new generation does not fit into the memory limit beside the old one, the entry is
-// only evicted at a moment without searches. A stale result is better than a search that
-// fails because the cache is full.
+// If the refresh fails, the old entry stays and a later search tries again. There are two
+// exceptions, in which a load beside the old entry cannot help: the new generation does not
+// fit into the memory limit beside it, or is empty. Then the old entry is evicted, but only
+// at a moment without searches, and the next search loads the index as if it was not cached.
 func (c *VectorIndexCache) refreshOutdated(
 	sqlproc *sqlexec.SqlProcess, key string, old *VectorIndexSearch, newalgo VectorIndexSearchIf, done <-chan struct{},
 ) (fresh *VectorIndexSearch) {
@@ -2209,7 +2214,9 @@ func (c *VectorIndexCache) refreshOutdated(
 	fresh, err := c.loadBeside(sqlproc, key, old, newalgo, done)
 	if err != nil {
 		logutil.Debugf("[veccache] index %s keeps its old generation: %v", key, err)
-		c.evictIdleEntry(key, old, ReasonGenerationChanged)
+		if errors.Is(err, errNoRoomBeside) || errors.Is(err, errEmptyGeneration) {
+			c.evictIdleEntry(key, old, ReasonGenerationChanged)
+		}
 	}
 	return fresh
 }
@@ -2243,7 +2250,7 @@ func (c *VectorIndexCache) loadBeside(
 		return nil, err
 	}
 	if empty {
-		return nil, moerr.NewInternalErrorNoCtx("the new generation is empty")
+		return nil, errEmptyGeneration
 	}
 	if !c.replace(key, old, fresh) {
 		return nil, moerr.NewInternalErrorNoCtx("the old generation was evicted")
