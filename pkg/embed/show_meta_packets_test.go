@@ -39,9 +39,9 @@ type showMetaPacketField struct {
 
 // Use the same CN and catalog as TestShowMetaWire. The Go driver intentionally
 // omits display lengths from ColumnTypes, so inspect the actual server replies.
-func testShowMetaPackets(t *testing.T, ctx context.Context, port int64) {
+func testShowMetaPackets(t *testing.T, port int64) {
 	t.Helper()
-	t.Run("packets", func(t *testing.T) {
+	runShowMetaCase(t, "packets", func(t *testing.T, ctx context.Context) {
 		var wire bytes.Buffer
 		network := strings.ReplaceAll(t.Name(), "/", "_")
 		mysql.RegisterDialContext(network, func(ctx context.Context, addr string) (net.Conn, error) {
