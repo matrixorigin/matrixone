@@ -804,9 +804,21 @@ func TestLeastGreatestVarlenMaterializesNullRows(t *testing.T) {
 	})
 }
 
-func TestLeastGreatestVarlenCapacity(t *testing.T) {
+func newLeastGreatestTestProcess(t *testing.T) *process.Process {
+	t.Helper()
 	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	mp := proc.Mp()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, mp.OnHeapCurrNB())
+	})
+	return proc
+}
+
+func TestLeastGreatestVarlenCapacity(t *testing.T) {
+	proc := newLeastGreatestTestProcess(t)
 	typ := types.T_text.ToType()
 	input := vector.NewVec(typ)
 	defer input.Free(proc.Mp())
@@ -847,8 +859,7 @@ func TestLeastGreatestVarlenCapacity(t *testing.T) {
 }
 
 func TestLeastGreatestStrictComparison(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newLeastGreatestTestProcess(t)
 	negativeZero := math.Copysign(0, -1)
 	c := NewFunctionTestCase(proc, []FunctionTestInput{
 		inputColumn(types.T_float64, []float64{negativeZero, math.NaN(), 1}),
@@ -866,8 +877,7 @@ func TestLeastGreatestStrictComparison(t *testing.T) {
 }
 
 func TestLeastGreatestFixedSelection(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	proc := newLeastGreatestTestProcess(t)
 	c := NewFunctionTestCase(proc, []FunctionTestInput{
 		constValue(types.T_int64, int64(4)),
 		inputColumn(types.T_int64, []int64{5, 6, 7, 8}, 2),
