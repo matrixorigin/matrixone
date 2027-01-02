@@ -212,8 +212,9 @@ func (deletion *Deletion) GetAffectedRows() uint64 {
 
 func (deletion *Deletion) SplitBatch(proc *process.Process, srcBat *batch.Batch, analyzer process.Analyzer) error {
 	delCtx := deletion.DeleteCtx
-	collectBatchInfo(proc, deletion, srcBat, deletion.DeleteCtx.RowIdIdx, 0, delCtx.PrimaryKeyIdx)
-	// we will flush all
+	if err := collectBatchInfo(proc, deletion, srcBat, delCtx.RowIdIdx, 0, delCtx.PrimaryKeyIdx); err != nil {
+		return err
+	}
 	if deletion.ctr.batch_size >= uint32(flushThreshold) {
 		size, err := deletion.ctr.flush(proc, analyzer)
 		if err != nil {
@@ -303,77 +304,79 @@ func (ctr *container) flush(proc *process.Process, analyzer process.Analyzer) (u
 	return resSize, nil
 }
 
-// Collect relevant information about intermediate batche
-func collectBatchInfo(proc *process.Process, deletion *Deletion, destBatch *batch.Batch, rowIdIdx int, pIdx int, pkIdx int) {
-	vs := vector.MustFixedColWithTypeCheck[types.Rowid](destBatch.GetVector(int32(rowIdIdx)))
-	var bitmap *nulls.Nulls
-	tableId := uint64(0)
-	txnID := []byte(nil)
+// collectBatchInfo groups unique row IDs and their keys for remote deletion.
+func collectBatchInfo(proc *process.Process, deletion *Deletion, src *batch.Batch, rowIdIdx, pIdx, pkIdx int) error {
+	ctr := &deletion.ctr
+	mp := proc.Mp()
+	ids := src.Vecs[rowIdIdx]
+	keys := src.Vecs[pkIdx]
+	blocks := ctr.partitionId_blockId_rowIdBatch[pIdx]
+	var tableID uint64
+	var txnID []byte
 	if deletion.DeleteCtx != nil && deletion.DeleteCtx.Ref != nil {
-		tableId = uint64(deletion.DeleteCtx.Ref.Obj)
+		tableID = uint64(deletion.DeleteCtx.Ref.Obj)
 	}
 	if txnOp := proc.GetTxnOperator(); txnOp != nil {
 		txnID = txnOp.Txn().ID
 	}
-	for i, rowId := range vs {
-		blkid := rowId.CloneBlockID()
-		segid := rowId.CloneSegmentID()
-		blkOffset := rowId.GetBlockOffset()
-		rowOffset := rowId.GetRowOffset()
-		if blkOffset%uint16(deletion.Nbucket) != uint16(deletion.IBucket) {
+	for i, id := range vector.MustFixedColWithTypeCheck[types.Rowid](ids) {
+		if ids.IsNull(uint64(i)) || uint32(id.GetBlockOffset())%deletion.Nbucket != deletion.IBucket {
 			continue
 		}
-		if deletion.ctr.blockId_bitmap[blkid] == nil {
-			deletion.ctr.blockId_bitmap[blkid] = nulls.NewWithSize(int(options.DefaultBlockMaxRows))
+		block := id.CloneBlockID()
+		offset := uint64(id.GetRowOffset())
+		seen := ctr.blockId_bitmap[block]
+		if seen == nil {
+			seen = nulls.NewWithSize(int(options.DefaultBlockMaxRows))
+			ctr.blockId_bitmap[block] = seen
 		}
-		bitmap = deletion.ctr.blockId_bitmap[blkid]
-		if bitmap.Contains(uint64(rowOffset)) {
+		if seen.Contains(offset) {
 			continue
-		} else {
-			bitmap.Add(uint64(rowOffset))
 		}
-
-		deletion.ctr.deleted_length += 1
-
-		if colexec.IsDeletionOnTxnUnCommit(deletion.SegmentMap, &segid, tableId, txnID) {
-			deletion.ctr.blockId_type[blkid] = DeletionOnTxnUnCommit
-		} else {
-			deletion.ctr.blockId_type[blkid] = DeletionOnCommitted
-		}
-
-		if _, ok := deletion.ctr.partitionId_blockId_rowIdBatch[pIdx]; !ok {
-			blockIdRowIdBatchMap := make(map[types.Blockid]*batch.Batch)
-			var tmpBat *batch.Batch
-			tmpBat = deletion.ctr.pool.get()
-			if tmpBat == nil {
-				tmpBat = makeDelBatch(*destBatch.GetVector(int32(pkIdx)).GetType())
+		dst := blocks[block]
+		if dst == nil {
+			if blocks == nil {
+				blocks = make(map[types.Blockid]*batch.Batch)
+				ctr.partitionId_blockId_rowIdBatch[pIdx] = blocks
 			}
-			blockIdRowIdBatchMap[blkid] = tmpBat
-			deletion.ctr.partitionId_blockId_rowIdBatch[pIdx] = blockIdRowIdBatchMap
-		} else {
-			blockIdRowIdBatchMap := deletion.ctr.partitionId_blockId_rowIdBatch[pIdx]
-			if _, ok := blockIdRowIdBatchMap[blkid]; !ok {
-				var bat *batch.Batch
-				bat = deletion.ctr.pool.get()
-				if bat == nil {
-					bat = makeDelBatch(*destBatch.GetVector(int32(pkIdx)).GetType())
-				}
-				blockIdRowIdBatchMap[blkid] = bat
+			dst = ctr.pool.get()
+			if dst == nil {
+				dst = makeDelBatch(*keys.GetType())
 			}
+			blocks[block] = dst
+			segment := id.CloneSegmentID()
+			kind := int8(DeletionOnCommitted)
+			if colexec.IsDeletionOnTxnUnCommit(deletion.SegmentMap, &segment, tableID, txnID) {
+				kind = DeletionOnTxnUnCommit
+			}
+			ctr.blockId_type[block] = kind
 		}
-		rbat := deletion.ctr.partitionId_blockId_rowIdBatch[pIdx][blkid]
-		pk := getNonNullValue(destBatch.GetVector(int32(pkIdx)), uint32(i))
-		vector.AppendFixed(rbat.GetVector(0), rowId, false, proc.GetMPool())
-		vector.AppendAny(rbat.GetVector(1), pk, false, proc.GetMPool())
-
+		// Publish only complete row/key pairs. The size delta matches the bytes
+		// subtracted by flush without rescanning previously buffered blocks.
+		before := dst.Size()
+		if err := appendDeleteRow(dst, id, keys, int64(i), mp); err != nil {
+			return err
+		}
+		seen.Add(offset)
+		ctr.deleted_length++
+		ctr.batch_size += uint32(dst.Size() - before)
 	}
-	var batchSize int
-	for _, bat := range deletion.ctr.partitionId_blockId_rowIdBatch[pIdx] {
-		batchSize += bat.Size()
-		bat.SetRowCount(bat.Vecs[0].Length())
-	}
+	return nil
+}
 
-	deletion.ctr.batch_size = uint32(batchSize)
+func appendDeleteRow(dst *batch.Batch, id types.Rowid, keys *vector.Vector, row int64, mp *mpool.MPool) error {
+	ids, pk := dst.Vecs[0], dst.Vecs[1]
+	prevID := ids.MakeAppendCheckpoint()
+	if err := vector.AppendFixed(ids, id, false, mp); err != nil {
+		return vector.JoinAppendRollbackError(err, ids.RollbackAppend(prevID, 1))
+	}
+	prevKey := pk.MakeAppendCheckpoint()
+	if err := pk.UnionOne(keys, row, mp); err != nil {
+		err = vector.JoinAppendRollbackError(err, ids.RollbackAppend(prevID, 1))
+		return vector.JoinAppendRollbackError(err, pk.RollbackAppend(prevKey, 1))
+	}
+	dst.SetRowCount(ids.Length())
+	return nil
 }
 
 func makeDelBatch(pkType types.Type) *batch.Batch {
@@ -398,61 +401,4 @@ func makeDelRemoteBatch() *batch.Batch {
 	bat.SetVector(3, vector.NewVec(types.T_int32.ToType()))
 	//bat.Vecs[4] is constant
 	return bat
-}
-
-func getNonNullValue(col *vector.Vector, row uint32) any {
-	switch col.GetType().Oid {
-	case types.T_bool:
-		return vector.GetFixedAtNoTypeCheck[bool](col, int(row))
-	case types.T_bit:
-		return vector.GetFixedAtNoTypeCheck[uint64](col, int(row))
-	case types.T_int8:
-		return vector.GetFixedAtNoTypeCheck[int8](col, int(row))
-	case types.T_int16:
-		return vector.GetFixedAtNoTypeCheck[int16](col, int(row))
-	case types.T_int32:
-		return vector.GetFixedAtNoTypeCheck[int32](col, int(row))
-	case types.T_int64:
-		return vector.GetFixedAtNoTypeCheck[int64](col, int(row))
-	case types.T_uint8:
-		return vector.GetFixedAtNoTypeCheck[uint8](col, int(row))
-	case types.T_uint16:
-		return vector.GetFixedAtNoTypeCheck[uint16](col, int(row))
-	case types.T_uint32:
-		return vector.GetFixedAtNoTypeCheck[uint32](col, int(row))
-	case types.T_uint64:
-		return vector.GetFixedAtNoTypeCheck[uint64](col, int(row))
-	case types.T_decimal64:
-		return vector.GetFixedAtNoTypeCheck[types.Decimal64](col, int(row))
-	case types.T_decimal128:
-		return vector.GetFixedAtNoTypeCheck[types.Decimal128](col, int(row))
-	case types.T_uuid:
-		return vector.GetFixedAtNoTypeCheck[types.Uuid](col, int(row))
-	case types.T_float32:
-		return vector.GetFixedAtNoTypeCheck[float32](col, int(row))
-	case types.T_float64:
-		return vector.GetFixedAtNoTypeCheck[float64](col, int(row))
-	case types.T_date:
-		return vector.GetFixedAtNoTypeCheck[types.Date](col, int(row))
-	case types.T_time:
-		return vector.GetFixedAtNoTypeCheck[types.Time](col, int(row))
-	case types.T_datetime:
-		return vector.GetFixedAtNoTypeCheck[types.Datetime](col, int(row))
-	case types.T_timestamp:
-		return vector.GetFixedAtNoTypeCheck[types.Timestamp](col, int(row))
-	case types.T_enum:
-		return vector.GetFixedAtNoTypeCheck[types.Enum](col, int(row))
-	case types.T_TS:
-		return vector.GetFixedAtNoTypeCheck[types.TS](col, int(row))
-	case types.T_Rowid:
-		return vector.GetFixedAtNoTypeCheck[types.Rowid](col, int(row))
-	case types.T_Blockid:
-		return vector.GetFixedAtNoTypeCheck[types.Blockid](col, int(row))
-	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_json, types.T_blob, types.T_text,
-		types.T_array_float32, types.T_array_float64, types.T_datalink:
-		return col.GetBytesAt(int(row))
-	default:
-		// return vector.ErrVecTypeNotSupport
-		panic(any("No Support"))
-	}
 }
