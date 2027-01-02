@@ -619,3 +619,72 @@ func TestRelayedDeleteAttrs(t *testing.T) {
 	defer stats.Clean(mp)
 	require.Equal(t, CNS3TombstoneResultAttrs, RelayedDeleteAttrs(stats))
 }
+
+func TestExpandObjectStatsColumnFailure(t *testing.T) {
+	const limit = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), limit, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	oid := objectio.NewObjectid()
+	obj := objectio.NewObjectStatsWithObjectID(&oid, false, false, false)
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(obj, 1))
+	require.NoError(t, objectio.SetObjectStatsRowCnt(obj, 1))
+	// Reuse just one column so the other fails. A successful stats append
+	// used to overwrite a block error. A failed one left a stray block.
+	for _, warm := range []int{0, 1} {
+		out := AllocCNS3ResultBat(false, mp)
+		defer out.Clean(mp)
+		require.NoError(t, vector.AppendBytes(out.Vecs[warm], obj.Marshal(), false, mp))
+		out.CleanOnlyData()
+		held, err := mp.Alloc(limit-int(mp.CurrNB()), true)
+		require.NoError(t, err)
+		err = ExpandObjectStatsToBatch(mp, false, out, true, *obj)
+		mp.Free(held)
+		require.Errorf(t, err, "warm column %d", warm)
+		require.Zero(t, out.Vecs[0].Length())
+		require.Zero(t, out.Vecs[1].Length())
+		require.Zero(t, out.RowCount())
+		require.NoError(t, ExpandObjectStatsToBatch(mp, false, out, true, *obj))
+		require.Equal(t, 1, out.RowCount())
+		require.Equal(t, 1, out.Vecs[1].Length())
+	}
+}
+
+func TestExpandObjectStatsRollback(t *testing.T) {
+	const limit = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), limit, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	oid := objectio.NewObjectid()
+	obj := objectio.NewObjectStatsWithObjectID(&oid, false, false, false)
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(obj, 2))
+	require.NoError(t, objectio.SetObjectStatsRowCnt(obj, objectio.BlockMaxRows+1))
+	for _, tombstone := range []bool{false, true} {
+		out := AllocCNS3ResultBat(tombstone, mp)
+		defer out.Clean(mp)
+		require.NoError(t, ExpandObjectStatsToBatch(mp, tombstone, out, false, *obj))
+		prefix := out.RowCount()
+		stats := out.Vecs[len(out.Vecs)-1]
+		input := make([]objectio.ObjectStats, 128)
+		for i := range input {
+			input[i] = *obj
+		}
+		held, err := mp.Alloc(limit-int(mp.CurrNB()), true)
+		require.NoError(t, err)
+		err = ExpandObjectStatsToBatch(mp, tombstone, out, true, input...)
+		mp.Free(held)
+		require.Error(t, err)
+		require.Equal(t, prefix, out.RowCount())
+		require.Equal(t, prefix, out.Vecs[0].Length())
+		require.Equal(t, 1, stats.Length())
+		require.Equal(t, obj.Marshal(), stats.GetBytesAt(0))
+		require.False(t, input[0].GetCNCreated())
+		require.NoError(t, ExpandObjectStatsToBatch(mp, tombstone, out, true, input...))
+		require.Equal(t, prefix*(1+len(input)), out.RowCount())
+		require.Equal(t, 1+len(input), stats.Length())
+		require.True(t, input[0].GetCNCreated())
+		require.Equal(t, input[0].Marshal(), stats.GetBytesAt(1))
+	}
+}
