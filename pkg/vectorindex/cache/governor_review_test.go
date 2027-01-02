@@ -17,6 +17,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"sync"
@@ -787,18 +788,18 @@ func TestRemoveIdleEvictsIdleButKeepsBusyAndSnapshots(t *testing.T) {
 	table := "__mo_index_secondary_idle"
 
 	// A missing key has nothing to evict.
-	require.False(t, c.RemoveIdle(table, "cdc"))
+	require.False(t, c.RemoveIdle(table, timestamp.Timestamp{}, "cdc"))
 
 	// A search in flight (holds the entry's lock) cannot be claimed: left warm.
 	loadInto(t, c, sp, table, 100, 0)
 	held := entryOf(t, c, table)
 	held.Mutex.RLock()
-	require.False(t, c.RemoveIdle(table, "cdc"), "a busy entry is left warm")
+	require.False(t, c.RemoveIdle(table, timestamp.Timestamp{}, "cdc"), "a busy entry is left warm")
 	require.True(t, isResident(c, table), "the concurrent reader keeps its cache")
 	held.Mutex.RUnlock()
 
 	// Now idle: RemoveIdle claims and destroys it so the next Search reloads.
-	require.True(t, c.RemoveIdle(table, "cdc"), "an idle entry is evicted")
+	require.True(t, c.RemoveIdle(table, timestamp.Timestamp{}, "cdc"), "an idle entry is evicted")
 	require.False(t, isResident(c, table), "the next Search reloads the appended tail")
 
 	// An append refreshes only the live generation; a snapshot it cannot have
@@ -806,7 +807,7 @@ func TestRemoveIdleEvictsIdleButKeepsBusyAndSnapshots(t *testing.T) {
 	loadInto(t, c, sp, table, 100, 0)
 	snap := SnapshotKey(table, snapshotTS(100))
 	loadInto(t, c, sp, snap, 100, 0)
-	require.True(t, c.RemoveIdle(table, "cdc"))
+	require.True(t, c.RemoveIdle(table, timestamp.Timestamp{}, "cdc"))
 	require.False(t, isResident(c, table))
 	require.True(t, isResident(c, snap), "a snapshot the append cannot have changed stays")
 }

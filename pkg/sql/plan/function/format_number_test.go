@@ -75,7 +75,7 @@ func TestFormatNormalizesNumericPrefixesAndRoundsSafely(t *testing.T) {
 		{number: "-0.545", want: "-0.55"},
 		{number: "-1.015", want: "-1.01"},
 	} {
-		got, err := getNumberFormat(tc.number, "2", "en_US")
+		got, err := formatENUSWithMode(tc.number, "2", formatRoundHalfEven)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, got)
 	}
@@ -94,12 +94,12 @@ func TestFormatCapsScaleAndHandlesScientificOverflow(t *testing.T) {
 
 func TestFormatLocaleLookupIsCaseInsensitiveAndUsesIndianGrouping(t *testing.T) {
 	for _, locale := range []string{"de_de", "DE_DE", "De_dE"} {
-		got, err := getNumberFormat("1234.56", "2", locale)
+		got, err := lookupFormatLocale(locale)("1234.56", "2", formatRoundHalfEven)
 		require.NoError(t, err)
 		require.Equal(t, "1.234,56", got)
 	}
 	for _, locale := range []string{"en_IN", "EN_in", "Ta_In", "te_IN"} {
-		got, err := getNumberFormat("123456789.12", "2", locale)
+		got, err := lookupFormatLocale(locale)("123456789.12", "2", formatRoundHalfEven)
 		require.NoError(t, err)
 		require.Equal(t, "12,34,56,789.12", got)
 	}
@@ -110,7 +110,7 @@ func TestFormatLocaleLookupIsCaseInsensitiveAndUsesIndianGrouping(t *testing.T) 
 		{locale: "fr_FR", want: "1234,56"},
 		{locale: "IT_ch", want: "1'234,56"},
 	} {
-		got, err := getNumberFormat("1234.56", "2", tc.locale)
+		got, err := lookupFormatLocale(tc.locale)("1234.56", "2", formatRoundHalfEven)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, got)
 	}
@@ -126,15 +126,15 @@ func TestExactFormatHandlesScientificAndRoundingBoundaries(t *testing.T) {
 		{number: "1.25e1", scale: "1", want: "12.5"},
 		{number: "1e-400", scale: "2", want: "0.00"},
 	} {
-		got, err := getNumberFormatExact(tc.number, tc.scale, "en_US")
+		got, err := formatENUSWithMode(tc.number, tc.scale, formatRoundHalfUp)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, got)
 	}
 
-	positiveOverflow, err := getNumberFormatExact("1e309", "0", "en_US")
+	positiveOverflow, err := formatENUSWithMode("1e309", "0", formatRoundHalfUp)
 	require.NoError(t, err)
 	require.Contains(t, positiveOverflow, "179,769,313")
-	negativeOverflow, err := getNumberFormatExact("-1e309", "0", "en_US")
+	negativeOverflow, err := formatENUSWithMode("-1e309", "0", formatRoundHalfUp)
 	require.NoError(t, err)
 	require.Contains(t, negativeOverflow, "-179,769,313")
 
@@ -170,290 +170,64 @@ func TestApproximateFormatConvertsThroughFloat64(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := getNumberFormat(tc.number, tc.scale, "en_US")
+			got, err := formatENUSWithMode(tc.number, tc.scale, formatRoundHalfEven)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
 	}
-	plain, err := getNumberFormat(strings.Repeat("9", 400), "2", "en_US")
+	plain, err := formatENUSWithMode(strings.Repeat("9", 400), "2", formatRoundHalfEven)
 	require.NoError(t, err)
-	scientific, err := getNumberFormat("1e309", "2", "en_US")
+	scientific, err := formatENUSWithMode("1e309", "2", formatRoundHalfEven)
 	require.NoError(t, err)
 	require.Equal(t, scientific, plain)
 }
 
-func TestFormatENUS(t *testing.T) {
+func TestFormatLocaleRendering(t *testing.T) {
 	cases := []struct {
-		name   string
-		number string
-		scale  string
-		want   string
+		name, number, scale string
+		want                [5]string
 	}{
-		{
-			name:   "TEST01",
-			number: "12332.2",
-			scale:  "2",
-			want:   "12,332.20",
-		},
-		{
-			name:   "TEST02",
-			number: "12332.123456",
-			scale:  "4",
-			want:   "12,332.1235",
-		},
-		{
-			name:   "TEST03",
-			number: "12332.1",
-			scale:  "4",
-			want:   "12,332.1000",
-		},
-		{
-			name:   "TEST04",
-			number: "12332.2",
-			scale:  "0",
-			want:   "12,332",
-		},
-		{
-			name:   "TEST05",
-			number: "-.12334.2",
-			scale:  "2",
-			want:   "-0.12",
-		},
-		{
-			name:   "TEST06",
-			number: "19999999.999999999",
-			scale:  "4",
-			want:   "20,000,000.0000",
-		},
+		{"TEST01", "12332.2", "2", [5]string{"12,332.20", "12332.20", "12.332,20", "12 332,20", "12'332.20"}},
+		{"TEST02", "12332.123456", "4", [5]string{"12,332.1235", "12332.1235", "12.332,1235", "12 332,1235", "12'332.1235"}},
+		{"TEST03", "12332.1", "4", [5]string{"12,332.1000", "12332.1000", "12.332,1000", "12 332,1000", "12'332.1000"}},
+		{"TEST04", "12332.2", "0", [5]string{"12,332", "12332", "12.332", "12 332", "12'332"}},
+		{"TEST05", "-.12334.2", "2", [5]string{"-0.12", "-0.12", "-0,12", "-0,12", "-0.12"}},
+		{"TEST06", "19999999.999999999", "4", [5]string{"20,000,000.0000", "20000000.0000", "20.000.000,0000", "20 000 000,0000", "20'000'000.0000"}},
 	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got, _ := formatENUSWithMode(c.number, c.scale, formatRoundHalfEven)
-			require.Equal(t, c.want, got)
-		})
-	}
-}
-
-func TestFormatARSA(t *testing.T) {
-	cases := []struct {
-		name   string
-		number string
-		scale  string
-		want   string
-	}{
-		{
-			name:   "TEST01",
-			number: "12332.2",
-			scale:  "2",
-			want:   "12332.20",
-		},
-		{
-			name:   "TEST02",
-			number: "12332.123456",
-			scale:  "4",
-			want:   "12332.1235",
-		},
-		{
-			name:   "TEST03",
-			number: "12332.1",
-			scale:  "4",
-			want:   "12332.1000",
-		},
-		{
-			name:   "TEST04",
-			number: "12332.2",
-			scale:  "0",
-			want:   "12332",
-		},
-		{
-			name:   "TEST05",
-			number: "-.12334.2",
-			scale:  "2",
-			want:   "-0.12",
-		},
-		{
-			name:   "TEST06",
-			number: "19999999.999999999",
-			scale:  "4",
-			want:   "20000000.0000",
-		},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got, _ := formatARSAWithMode(c.number, c.scale, formatRoundHalfEven)
-			require.Equal(t, c.want, got)
-		})
-	}
-}
-
-func TestFormatBEBY(t *testing.T) {
-	cases := []struct {
-		name   string
-		number string
-		scale  string
-		want   string
-	}{
-		{
-			name:   "TEST01",
-			number: "12332.2",
-			scale:  "2",
-			want:   "12.332,20",
-		},
-		{
-			name:   "TEST02",
-			number: "12332.123456",
-			scale:  "4",
-			want:   "12.332,1235",
-		},
-		{
-			name:   "TEST03",
-			number: "12332.1",
-			scale:  "4",
-			want:   "12.332,1000",
-		},
-		{
-			name:   "TEST04",
-			number: "12332.2",
-			scale:  "0",
-			want:   "12.332",
-		},
-		{
-			name:   "TEST05",
-			number: "-.12334.2",
-			scale:  "2",
-			want:   "-0,12",
-		},
-		{
-			name:   "TEST06",
-			number: "19999999.999999999",
-			scale:  "4",
-			want:   "20.000.000,0000",
-		},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got, _ := formatBEBYWithMode(c.number, c.scale, formatRoundHalfEven)
-			require.Equal(t, c.want, got)
-		})
-	}
-}
-
-func TestFormatBGBG(t *testing.T) {
-	cases := []struct {
-		name   string
-		number string
-		scale  string
-		want   string
-	}{
-		{
-			name:   "TEST01",
-			number: "12332.2",
-			scale:  "2",
-			want:   "12 332,20",
-		},
-		{
-			name:   "TEST02",
-			number: "12332.123456",
-			scale:  "4",
-			want:   "12 332,1235",
-		},
-		{
-			name:   "TEST03",
-			number: "12332.1",
-			scale:  "4",
-			want:   "12 332,1000",
-		},
-		{
-			name:   "TEST04",
-			number: "12332.2",
-			scale:  "0",
-			want:   "12 332",
-		},
-		{
-			name:   "TEST05",
-			number: "-.12334.2",
-			scale:  "2",
-			want:   "-0,12",
-		},
-		{
-			name:   "TEST06",
-			number: "19999999.999999999",
-			scale:  "4",
-			want:   "20 000 000,0000",
-		},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got, _ := formatBGBGWithMode(c.number, c.scale, formatRoundHalfEven)
-			require.Equal(t, c.want, got)
-		})
-	}
-}
-
-func TestFormatDECH(t *testing.T) {
-	cases := []struct {
-		name   string
-		number string
-		scale  string
-		want   string
-	}{
-		{
-			name:   "TEST01",
-			number: "12332.2",
-			scale:  "2",
-			want:   "12'332.20",
-		},
-		{
-			name:   "TEST02",
-			number: "12332.123456",
-			scale:  "4",
-			want:   "12'332.1235",
-		},
-		{
-			name:   "TEST03",
-			number: "12332.1",
-			scale:  "4",
-			want:   "12'332.1000",
-		},
-		{
-			name:   "TEST04",
-			number: "12332.2",
-			scale:  "0",
-			want:   "12'332",
-		},
-		{
-			name:   "TEST05",
-			number: "-.12334.2",
-			scale:  "2",
-			want:   "-0.12",
-		},
-		{
-			name:   "TEST06",
-			number: "19999999.999999999",
-			scale:  "4",
-			want:   "20'000'000.0000",
-		},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got, _ := formatDECHWithMode(c.number, c.scale, formatRoundHalfEven)
-			require.Equal(t, c.want, got)
+	for i, locale := range []string{"en_US", "ar_SA", "be_BY", "bg_BG", "de_CH"} {
+		t.Run(locale, func(t *testing.T) {
+			format := lookupFormatLocale(locale)
+			require.NotNil(t, format)
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					got, err := format(tc.number, tc.scale, formatRoundHalfEven)
+					require.NoError(t, err)
+					require.Equal(t, tc.want[i], got)
+				})
+			}
 		})
 	}
 }
 
 func TestSupportedLocaleValidation(t *testing.T) {
-	for locale := range localeToFormatFunction {
-		require.True(t, isValidLocale(locale), locale)
-		require.True(t, isValidLocale(strings.ToUpper(locale)), locale)
-		require.True(t, isValidLocale(strings.ToLower(locale)), locale)
+	for locale, format := range localeToFormatFunction {
+		want, err := format("12345678.9", "2", formatRoundHalfEven)
+		require.NoError(t, err)
+		for bits := range 16 {
+			key := []byte(locale)
+			for bit, pos := range []int{0, 1, 3, 4} {
+				if bits&(1<<bit) != 0 {
+					key[pos] ^= 'a' - 'A'
+				}
+			}
+			fn := lookupFormatLocale(string(key))
+			require.NotNil(t, fn, string(key))
+			got, err := fn("12345678.9", "2", formatRoundHalfEven)
+			require.NoError(t, err)
+			require.Equal(t, want, got, string(key))
+		}
 	}
 	for _, locale := range []string{"", "NULL", "zz_ZZ", "en_US_extra", strings.Repeat("X", 129)} {
-		require.False(t, isValidLocale(locale), locale)
+		require.Nil(t, lookupFormatLocale(locale), locale)
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -241,4 +242,78 @@ func TestDeleteOutputRetainsAllObjectStats(t *testing.T) {
 		got = append(got, stats.ObjectName().String())
 	}
 	require.ElementsMatch(t, names, got)
+}
+
+func TestBlockInfoFailurePreservesRows(t *testing.T) {
+	const limit = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), limit, mpool.NoFixed)
+	require.NoError(t, err)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	input := colexec.AllocCNS3ResultBat(false, mp)
+	defer input.Clean(mp)
+	oid := objectio.NewObjectid()
+	obj := objectio.NewObjectStatsWithObjectID(&oid, false, false, false)
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(obj, 2))
+	require.NoError(t, objectio.SetObjectStatsRowCnt(obj, objectio.BlockMaxRows+1))
+	require.NoError(t, colexec.ExpandObjectStatsToBatch(mp, false, input, true, *obj))
+	dst := colexec.AllocCNS3ResultBat(false, mp)
+	defer dst.Clean(mp)
+	writer := &s3WriterDelegate{insertBlockInfo: []*batch.Batch{dst}, insertBlockRowCount: []uint64{0}}
+	// Reuse space for two blocks, leaving only the object column unallocated.
+	for i := range input.RowCount() {
+		require.NoError(t, vector.AppendBytes(dst.Vecs[0], input.Vecs[0].GetBytesAt(i), false, mp))
+	}
+	dst.CleanOnlyData()
+	held, err := mp.Alloc(limit-int(mp.CurrNB()), true)
+	require.NoError(t, err)
+	err = writer.fillInsertBlockInfo(proc, 0, input, int(obj.Rows()))
+	mp.Free(held)
+	require.Error(t, err)
+	require.Zerof(t, writer.insertBlockRowCount[0], "rows=%d blocks=%d stats=%d", writer.insertBlockRowCount[0], dst.Vecs[0].Length(), dst.Vecs[1].Length())
+	require.Zero(t, dst.Vecs[0].Length())
+	require.NoError(t, writer.fillInsertBlockInfo(proc, 0, input, int(obj.Rows())))
+	require.Equal(t, uint64(obj.Rows()), writer.insertBlockRowCount[0])
+	require.Equal(t, 2, dst.RowCount())
+	require.Equal(t, 1, dst.Vecs[1].Length())
+}
+
+func TestDeleteBlockInfoFailurePreservesOwner(t *testing.T) {
+	const limit = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), limit, mpool.NoFixed)
+	require.NoError(t, err)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	in := colexec.AllocCNS3ResultBat(true, mp)
+	defer in.Clean(mp)
+	writer := &s3WriterDelegate{deleteBlockInfo: make([]*deleteBlockInfo, 1)}
+	defer writer.free(proc)
+	require.NoError(t, writer.fillDeleteBlockInfo(proc, 0, in, 0))
+	oid := objectio.NewObjectid()
+	first := objectio.NewObjectStatsWithObjectID(&oid, false, true, true)
+	require.NoError(t, colexec.ExpandObjectStatsToBatch(mp, true, in, true, *first))
+	require.NoError(t, writer.fillDeleteBlockInfo(proc, 0, in, 3))
+	info := writer.deleteBlockInfo[0]
+	name := info.name
+	in.CleanOnlyData()
+	oid = objectio.NewObjectid()
+	second := objectio.NewObjectStatsWithObjectID(&oid, false, true, true)
+	for range 128 {
+		require.NoError(t, vector.AppendBytes(in.Vecs[0], second.Marshal(), false, mp))
+	}
+	in.SetRowCount(128)
+	held, err := mp.Alloc(limit-int(mp.CurrNB()), true)
+	require.NoError(t, err)
+	err = writer.fillDeleteBlockInfo(proc, 0, in, 128)
+	mp.Free(held)
+	require.Error(t, err)
+	require.Equal(t, name, info.name)
+	require.Equal(t, uint64(3), info.rawRowCount)
+	require.Equal(t, 1, info.bat.Vecs[0].Length())
+	require.NoError(t, writer.fillDeleteBlockInfo(proc, 0, in, 128))
+	in.CleanOnlyData()
+	require.Equal(t, 129, info.bat.RowCount())
+	require.Equal(t, uint64(131), info.rawRowCount)
+	require.Equal(t, first.Marshal(), info.bat.Vecs[0].GetBytesAt(0))
+	require.Equal(t, second.Marshal(), info.bat.Vecs[0].GetBytesAt(128))
 }

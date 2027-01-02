@@ -1324,8 +1324,8 @@ func TestAppendFromEntryDecimal256(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(src, val, false, mp))
 	require.NoError(t, vector.AppendFixed(src, types.Decimal256{}, true, mp))
 
-	appendFromEntry(src, dst, 0, mp)
-	appendFromEntry(src, dst, 1, mp)
+	require.NoError(t, appendFromEntry(src, dst, 0, mp))
+	require.NoError(t, appendFromEntry(src, dst, 1, mp))
 
 	require.Equal(t, 2, dst.Length())
 	require.Equal(t, val, vector.GetFixedAtNoTypeCheck[types.Decimal256](dst, 0))
@@ -1347,8 +1347,8 @@ func TestAppendFromEntryYear(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(src, val, false, mp))
 	require.NoError(t, vector.AppendFixed(src, types.MoYear(0), true, mp))
 
-	appendFromEntry(src, dst, 0, mp)
-	appendFromEntry(src, dst, 1, mp)
+	require.NoError(t, appendFromEntry(src, dst, 0, mp))
+	require.NoError(t, appendFromEntry(src, dst, 1, mp))
 
 	require.Equal(t, 2, dst.Length())
 	require.Equal(t, val, vector.GetFixedAtNoTypeCheck[types.MoYear](dst, 0))
@@ -1366,8 +1366,8 @@ func TestAppendFromEntryGeometry(t *testing.T) {
 		require.NoError(t, vector.AppendBytes(src, []byte{1, 2, 3}, false, mp))
 		require.NoError(t, vector.AppendBytes(src, nil, true, mp))
 
-		appendFromEntry(src, dst, 0, mp)
-		appendFromEntry(src, dst, 1, mp)
+		require.NoError(t, appendFromEntry(src, dst, 0, mp))
+		require.NoError(t, appendFromEntry(src, dst, 1, mp))
 
 		require.Equal(t, []byte{1, 2, 3}, dst.GetBytesAt(0))
 		require.True(t, dst.GetNulls().Contains(1))
@@ -3568,37 +3568,36 @@ func TestCDCSchema_NoRowIDWhenRetainRowIDFalse(t *testing.T) {
 		bat.Clean(mp)
 	})
 
+	cleanOutput := func(out **batch.Batch) {
+		if *out != nil {
+			(*out).Clean(mp)
+		}
+	}
+
 	t.Run("fillInDeleteBatch produces 2-col layout", func(t *testing.T) {
 		// RowEntry.Batch layout expected by fillInDeleteBatch: [Rowid, TS, pk]
-		src := batch.NewWithSize(3)
-		ridVec := vector.NewVec(types.T_Rowid.ToType(), mp)
+		src := batch.NewWithTypes([]types.Type{types.T_Rowid.ToType(), types.T_TS.ToType(), types.T_int64.ToType()}, mp)
+		defer src.Clean(mp)
 		blk := types.Blockid{}
-		require.NoError(t, vector.AppendFixed(ridVec, types.NewRowid(&blk, 0), false, mp))
-		tsSrc := vector.NewVec(types.T_TS.ToType(), mp)
-		require.NoError(t, vector.AppendFixed(tsSrc, types.BuildTS(100, 0), false, mp))
-		pkVec := vector.NewVec(types.T_int64.ToType(), mp)
-		require.NoError(t, vector.AppendFixed(pkVec, int64(42), false, mp))
-		src.Vecs[0] = ridVec
-		src.Vecs[1] = tsSrc
-		src.Vecs[2] = pkVec
+		require.NoError(t, vector.AppendFixed(src.Vecs[0], types.NewRowid(&blk, 0), false, mp))
+		require.NoError(t, vector.AppendFixed(src.Vecs[1], types.BuildTS(100, 0), false, mp))
+		require.NoError(t, vector.AppendFixed(src.Vecs[2], int64(42), false, mp))
 		src.SetRowCount(1)
 
 		entry := &RowEntry{Batch: &ReplayBatch{Batch: src}, Offset: 0, Time: types.BuildTS(100, 0)}
 		var out *batch.Batch
-		fillInDeleteBatch(&out, entry, false, mp)
+		defer cleanOutput(&out)
+		require.NoError(t, fillInDeleteBatch(&out, entry, false, mp))
 		require.NotNil(t, out)
 		require.Equal(t, 2, len(out.Vecs))
 		assertNoRowID(t, out)
-		out.Clean(mp)
-		src.Clean(mp)
 	})
 
 	t.Run("fillInDeleteBatch reads compact retained delete", func(t *testing.T) {
-		src := batch.NewWithSize(1)
-		pkVec := vector.NewVec(types.T_int64.ToType(), mp)
-		require.NoError(t, vector.AppendFixed(pkVec, int64(7), false, mp))
-		require.NoError(t, vector.AppendFixed(pkVec, int64(42), false, mp))
-		src.Vecs[0] = pkVec
+		src := batch.NewWithTypes([]types.Type{types.T_int64.ToType()}, mp)
+		defer src.Clean(mp)
+		require.NoError(t, vector.AppendFixed(src.Vecs[0], int64(7), false, mp))
+		require.NoError(t, vector.AppendFixed(src.Vecs[0], int64(42), false, mp))
 		src.SetRowCount(2)
 
 		blk := types.Blockid{}
@@ -3607,7 +3606,8 @@ func TestCDCSchema_NoRowIDWhenRetainRowIDFalse(t *testing.T) {
 		entry := &RowEntry{Batch: &ReplayBatch{Batch: src}, Offset: 1, RowID: rowID, Time: commitTS, Deleted: true}
 		for _, retainRowID := range []bool{false, true} {
 			var out *batch.Batch
-			fillInDeleteBatch(&out, entry, retainRowID, mp)
+			defer cleanOutput(&out)
+			require.NoError(t, fillInDeleteBatch(&out, entry, retainRowID, mp))
 			pkCol := 0
 			if retainRowID {
 				require.Equal(t, rowID, vector.GetFixedAtNoTypeCheck[types.Rowid](out.Vecs[0], 0))
@@ -3615,46 +3615,34 @@ func TestCDCSchema_NoRowIDWhenRetainRowIDFalse(t *testing.T) {
 			}
 			require.Equal(t, int64(42), vector.GetFixedAtNoTypeCheck[int64](out.Vecs[pkCol], 0))
 			require.Equal(t, commitTS, vector.GetFixedAtNoTypeCheck[types.TS](out.Vecs[pkCol+1], 0))
-			out.Clean(mp)
 		}
-		src.Clean(mp)
 	})
 
 	t.Run("fillInInsertBatch omits rowid column", func(t *testing.T) {
 		// RowEntry.Batch layout: [Rowid, TS, pk, val]; src.Attrs[2:] = [pk, val]
-		src := batch.NewWithSize(4)
-		ridVec := vector.NewVec(types.T_Rowid.ToType(), mp)
+		src := batch.NewWithTypes([]types.Type{types.T_Rowid.ToType(), types.T_TS.ToType(), types.T_int64.ToType(), types.T_int64.ToType()}, mp)
+		defer src.Clean(mp)
 		blk := types.Blockid{}
-		require.NoError(t, vector.AppendFixed(ridVec, types.NewRowid(&blk, 0), false, mp))
-		tsSrc := vector.NewVec(types.T_TS.ToType(), mp)
-		require.NoError(t, vector.AppendFixed(tsSrc, types.BuildTS(100, 0), false, mp))
-		pkVec := vector.NewVec(types.T_int64.ToType(), mp)
-		require.NoError(t, vector.AppendFixed(pkVec, int64(7), false, mp))
-		valVec := vector.NewVec(types.T_int64.ToType(), mp)
-		require.NoError(t, vector.AppendFixed(valVec, int64(70), false, mp))
-		src.Vecs[0] = ridVec
-		src.Vecs[1] = tsSrc
-		src.Vecs[2] = pkVec
-		src.Vecs[3] = valVec
+		require.NoError(t, vector.AppendFixed(src.Vecs[0], types.NewRowid(&blk, 0), false, mp))
+		require.NoError(t, vector.AppendFixed(src.Vecs[1], types.BuildTS(100, 0), false, mp))
+		require.NoError(t, vector.AppendFixed(src.Vecs[2], int64(7), false, mp))
+		require.NoError(t, vector.AppendFixed(src.Vecs[3], int64(70), false, mp))
 		src.SetRowCount(1)
 
 		entry := &RowEntry{Batch: &ReplayBatch{Batch: src}, Offset: 0, Time: types.BuildTS(100, 0)}
 		var out *batch.Batch
-		fillInInsertBatch(&out, entry, false, nil, mp)
+		defer cleanOutput(&out)
+		require.NoError(t, fillInInsertBatch(&out, entry, false, nil, mp))
 		require.NotNil(t, out)
 		require.Equal(t, 3, len(out.Vecs))
 		assertNoRowID(t, out)
 		// Trailing column must be commit_ts.
 		require.Equal(t, types.T_TS, out.Vecs[len(out.Vecs)-1].GetType().Oid)
-		out.Clean(mp)
-		src.Clean(mp)
 	})
 
 	t.Run("fillInInsertBatch reads rowid and time from compact retained insert", func(t *testing.T) {
-		src := batch.NewWithSize(3)
-		src.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
-		src.Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
-		src.Vecs[2] = vector.NewVec(types.T_int64.ToType(), mp)
+		src := batch.NewWithTypes([]types.Type{types.T_Rowid.ToType(), types.T_TS.ToType(), types.T_int64.ToType()}, mp)
+		defer src.Clean(mp)
 		require.NoError(t, vector.AppendFixed(src.Vecs[2], int64(42), false, mp))
 		src.SetRowCount(1)
 		blk := types.Blockid{}
@@ -3662,19 +3650,16 @@ func TestCDCSchema_NoRowIDWhenRetainRowIDFalse(t *testing.T) {
 		commitTS := types.BuildTS(123, 0)
 		entry := &RowEntry{Batch: &ReplayBatch{Batch: src}, RowID: rowID, Time: commitTS}
 		var out *batch.Batch
-		fillInInsertBatch(&out, entry, true, nil, mp)
+		defer cleanOutput(&out)
+		require.NoError(t, fillInInsertBatch(&out, entry, true, nil, mp))
 		require.Equal(t, rowID, vector.GetFixedAtNoTypeCheck[types.Rowid](out.Vecs[0], 0))
 		require.Equal(t, int64(42), vector.GetFixedAtNoTypeCheck[int64](out.Vecs[1], 0))
 		require.Equal(t, commitTS, vector.GetFixedAtNoTypeCheck[types.TS](out.Vecs[2], 0))
-		out.Clean(mp)
-		src.Clean(mp)
 	})
 
 	t.Run("fillInInsertBatch normalizes physical seqnums to logical order", func(t *testing.T) {
-		src := batch.NewWithSize(5)
-		for i, typ := range []types.T{types.T_Rowid, types.T_TS, types.T_int32, types.T_int32, types.T_int32} {
-			src.Vecs[i] = vector.NewVec(typ.ToType(), mp)
-		}
+		src := batch.NewWithTypes([]types.Type{types.T_Rowid.ToType(), types.T_TS.ToType(), types.T_int32.ToType(), types.T_int32.ToType(), types.T_int32.ToType()}, mp)
+		defer src.Clean(mp)
 		blk := types.Blockid{}
 		require.NoError(t, vector.AppendFixed(src.Vecs[0], types.NewRowid(&blk, 0), false, mp))
 		require.NoError(t, vector.AppendFixed(src.Vecs[1], types.BuildTS(100, 0), false, mp))
@@ -3684,12 +3669,11 @@ func TestCDCSchema_NoRowIDWhenRetainRowIDFalse(t *testing.T) {
 		src.SetRowCount(1)
 		entry := &RowEntry{Batch: &ReplayBatch{Batch: src}, Offset: 0, Time: types.BuildTS(100, 0)}
 		var out *batch.Batch
-		fillInInsertBatch(&out, entry, false, []uint16{2, 0, 1}, mp)
+		defer cleanOutput(&out)
+		require.NoError(t, fillInInsertBatch(&out, entry, false, []uint16{2, 0, 1}, mp))
 		require.Equal(t, int32(7), vector.GetFixedAtNoTypeCheck[int32](out.Vecs[0], 0))
 		require.Equal(t, int32(1), vector.GetFixedAtNoTypeCheck[int32](out.Vecs[1], 0))
 		require.Equal(t, int32(99), vector.GetFixedAtNoTypeCheck[int32](out.Vecs[2], 0))
-		out.Clean(mp)
-		src.Clean(mp)
 	})
 }
 
@@ -4190,5 +4174,87 @@ func TestRangeNetEffectSpillReleasesPartialOutputs(t *testing.T) {
 			require.Zero(t, mp.CurrNB())
 			tracker.requireReleased(t, true)
 		})
+	}
+}
+
+func TestChangeWindowCopyFailure(t *testing.T) {
+	mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	src := batch.NewWithTypes([]types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}, mp)
+	defer func() {
+		if src != nil {
+			src.Clean(mp)
+		}
+	}()
+	require.NoError(t, vector.AppendFixed(src.Vecs[0], int64(42), false, mp))
+	value := strings.Repeat("x", 4096)
+	require.NoError(t, vector.AppendBytes(src.Vecs[1], []byte(value), false, mp))
+	src.SetRowCount(1)
+	h := NewRowHandle(src, mp, &baseHandle{changesHandle: &ChangeHandler{}}, t.Context(), false)
+	src = nil // The handle owns the batch.
+	defer h.Close()
+	dst := batch.NewWithTypes([]types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}, mp)
+	defer dst.Clean(mp)
+	require.NoError(t, vector.AppendFixed(dst.Vecs[0], int64(7), false, mp))
+	require.NoError(t, vector.AppendBytes(dst.Vecs[1], []byte("kept"), false, mp))
+	dst.SetRowCount(1)
+	require.NoError(t, dst.PreExtend(mp, 2))
+	held, err := mp.Alloc(1<<20-int(mp.CurrNB()), true)
+	require.NoError(t, err)
+	err = h.QuickNext(&dst, mp)
+	mp.Free(held)
+	require.Errorf(t, err, "cursor %d, rows %d, lengths %d/%d", h.rowOffsetCursor, dst.RowCount(), dst.Vecs[0].Length(), dst.Vecs[1].Length())
+	require.Zero(t, h.rowOffsetCursor)
+	require.Equal(t, 1, dst.RowCount())
+	for _, v := range dst.Vecs {
+		require.Equal(t, 1, v.Length())
+	}
+	require.NoError(t, h.Next(&dst, mp))
+	require.Equal(t, 2, dst.RowCount())
+	require.Equal(t, []int64{7, 42}, vector.MustFixedColWithTypeCheck[int64](dst.Vecs[0]))
+	require.Equal(t, "kept", dst.Vecs[1].GetStringAt(0))
+	require.Equal(t, value, dst.Vecs[1].GetStringAt(1))
+}
+
+type singleChangeIter struct {
+	entry *RowEntry
+	read  bool
+}
+
+func (it *singleChangeIter) Next() bool {
+	if it.read {
+		return false
+	}
+	it.read = true
+	return true
+}
+func (it *singleChangeIter) Entry() *RowEntry { return it.entry }
+func (*singleChangeIter) Close() error        { return nil }
+
+func TestChangeIteratorAllocationFailure(t *testing.T) {
+	mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	src := batch.NewWithTypes([]types.Type{objectio.RowidType, objectio.TSType, types.T_int64.ToType()}, mp)
+	defer src.Clean(mp)
+	ts := types.BuildTS(10, 0)
+	require.NoError(t, vector.AppendFixed(src.Vecs[0], types.Rowid{}, false, mp))
+	require.NoError(t, vector.AppendFixed(src.Vecs[1], ts, false, mp))
+	require.NoError(t, vector.AppendFixed(src.Vecs[2], int64(42), false, mp))
+	src.SetRowCount(1)
+	held, err := mp.Alloc(1<<20-int(mp.CurrNB()), true)
+	require.NoError(t, err)
+	defer mp.Free(held)
+	for _, deleted := range []bool{false, true} {
+		for _, retain := range []bool{false, true} {
+			iter := &singleChangeIter{entry: &RowEntry{Time: ts, Deleted: deleted, Batch: &ReplayBatch{Batch: src}}}
+			p := baseHandle{changesHandle: &ChangeHandler{retainRowID: retain}}
+			h, err := p.newBatchHandleWithRowIterator(t.Context(), iter, "", false, ts, ts, deleted, mp)
+			require.Error(t, err)
+			require.Nil(t, h)
+			require.EqualValues(t, 1<<20, mp.CurrNB())
+		}
 	}
 }
