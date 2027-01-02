@@ -17,11 +17,7 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[DropSnapShot](
-		func() *DropSnapShot { return &DropSnapShot{} },
-		func(d *DropSnapShot) { d.reset() },
-		reuse.DefaultOptions[DropSnapShot](), //.
-	) //WithEnableChecker()
+	registerLeaf[DropSnapShot]()
 }
 
 type SnapshotLevel int
@@ -111,8 +107,6 @@ type DropSnapShot struct {
 }
 
 func (node *DropSnapShot) Free() { reuse.Free[DropSnapShot](node, nil) }
-
-func (node *DropSnapShot) reset() { *node = DropSnapShot{} }
 
 func (node DropSnapShot) TypeName() string { return "tree.DropSnapShot" }
 

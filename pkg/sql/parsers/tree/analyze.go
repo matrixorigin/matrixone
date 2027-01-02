@@ -17,11 +17,7 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[AnalyzeStmt](
-		func() *AnalyzeStmt { return &AnalyzeStmt{} },
-		func(a *AnalyzeStmt) { a.reset() },
-		reuse.DefaultOptions[AnalyzeStmt](), //.
-	) //WithEnableChecker()
+	registerLeaf[AnalyzeStmt]()
 }
 
 // AnalyzeTableEntry represents a single table entry in ANALYZE TABLE statement.
@@ -61,10 +57,6 @@ func (node *AnalyzeStmt) Free() {
 }
 
 func (node AnalyzeStmt) TypeName() string { return "tree.AnalyzeStmt" }
-
-func (node *AnalyzeStmt) reset() {
-	*node = AnalyzeStmt{}
-}
 
 func NewAnalyzeStmt(entries []*AnalyzeTableEntry) *AnalyzeStmt {
 	analyzestmt := reuse.Alloc[AnalyzeStmt](nil)

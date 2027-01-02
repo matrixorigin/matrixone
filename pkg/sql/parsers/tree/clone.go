@@ -22,23 +22,8 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[CloneTable](
-		func() *CloneTable {
-			return &CloneTable{
-				CreateTable: CreateTable{},
-			}
-		},
-		func(c *CloneTable) { c.reset() },
-		reuse.DefaultOptions[CloneTable](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CloneDatabase](
-		func() *CloneDatabase {
-			return &CloneDatabase{}
-		},
-		func(c *CloneDatabase) { c.reset() },
-		reuse.DefaultOptions[CloneDatabase](), //.
-	) //WithEnableChecker()
+	registerNode((*CloneTable).reset)
+	registerLeaf[CloneDatabase]()
 }
 
 type CloneLevelCtxKey struct{}
@@ -167,10 +152,6 @@ type CloneDatabase struct {
 
 func (node *CloneDatabase) Free() {
 	reuse.Free[CloneDatabase](node, nil)
-}
-
-func (node *CloneDatabase) reset() {
-	*node = CloneDatabase{}
 }
 
 func (node *CloneDatabase) TypeName() string { return "tree.CloneDatabase" }

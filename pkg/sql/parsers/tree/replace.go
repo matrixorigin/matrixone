@@ -17,11 +17,7 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[Replace](
-		func() *Replace { return &Replace{} },
-		func(r *Replace) { r.reset() },
-		reuse.DefaultOptions[Replace](), //.
-	) //WithEnableChecker()
+	registerLeaf[Replace]()
 }
 
 // the REPLACE statement.
@@ -80,13 +76,6 @@ func NewReplace(t TableExpr, c IdentifierList, r *Select, p IdentifierList) *Rep
 
 func (node *Replace) Free() {
 	reuse.Free[Replace](node, nil)
-}
-
-func (node *Replace) reset() {
-	// if node.Rows != nil {
-	// node.Rows.Free()
-	// }
-	*node = Replace{}
 }
 
 func (node Replace) TypeName() string { return "tree.Replace" }

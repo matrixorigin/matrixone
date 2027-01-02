@@ -12161,7 +12161,7 @@ column_attribute_elem:
     }
 |   AUTO_RANDOM field_length_opt
     {
-        $$ = tree.NewAttributeAutoRandom(int($2))
+        yylex.Error("AUTO_RANDOM is not supported"); return 1
    }
 |   references_def
     {

@@ -17,11 +17,7 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[CreateView](
-		func() *CreateView { return &CreateView{} },
-		func(c *CreateView) { c.reset() },
-		reuse.DefaultOptions[CreateView](), //.
-	) //WithEnableChecker()
+	registerLeaf[CreateView]()
 }
 
 type CreateView struct {
@@ -68,16 +64,6 @@ func (node *CreateView) Format(ctx *FmtCtx) {
 	}
 	ctx.WriteString(" as ")
 	node.AsSource.Format(ctx)
-}
-
-func (node *CreateView) reset() {
-	// if node.Name != nil {
-	// node.Name.Free()
-	// }
-	// if node.AsSource != nil {
-	// node.AsSource.Free()
-	// }
-	*node = CreateView{}
 }
 
 func (node CreateView) TypeName() string { return "tree.CreateView" }

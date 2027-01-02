@@ -29,719 +29,126 @@ import (
 )
 
 func init() {
-	reuse.CreatePool[CreateOptionCharset](
-		func() *CreateOptionCharset { return &CreateOptionCharset{} },
-		func(c *CreateOptionCharset) { c.reset() },
-		reuse.DefaultOptions[CreateOptionCharset](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ClusterByOption](
-		func() *ClusterByOption { return &ClusterByOption{} },
-		func(c *ClusterByOption) { c.reset() },
-		reuse.DefaultOptions[ClusterByOption](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateOptionCollate](
-		func() *CreateOptionCollate { return &CreateOptionCollate{} },
-		func(c *CreateOptionCollate) { c.reset() },
-		reuse.DefaultOptions[CreateOptionCollate](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateOptionEncryption](
-		func() *CreateOptionEncryption { return &CreateOptionEncryption{} },
-		func(c *CreateOptionEncryption) { c.reset() },
-		reuse.DefaultOptions[CreateOptionEncryption](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[SubscriptionOption](
-		func() *SubscriptionOption { return &SubscriptionOption{} },
-		func(s *SubscriptionOption) { s.reset() },
-		reuse.DefaultOptions[SubscriptionOption](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateDatabase](
-		func() *CreateDatabase { return &CreateDatabase{} },
-		func(c *CreateDatabase) { c.reset() },
-		reuse.DefaultOptions[CreateDatabase](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateTable](
-		func() *CreateTable { return &CreateTable{} },
-		func(c *CreateTable) { c.reset() },
-		reuse.DefaultOptions[CreateTable](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ColumnTableDef](
-		func() *ColumnTableDef { return &ColumnTableDef{} },
-		func(c *ColumnTableDef) { c.reset() },
-		reuse.DefaultOptions[ColumnTableDef](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeNull](
-		func() *AttributeNull { return &AttributeNull{} },
-		func(a *AttributeNull) { a.reset() },
-		reuse.DefaultOptions[AttributeNull](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeDefault](
-		func() *AttributeDefault { return &AttributeDefault{} },
-		func(a *AttributeDefault) { a.reset() },
-		reuse.DefaultOptions[AttributeDefault](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeAutoIncrement](
-		func() *AttributeAutoIncrement { return &AttributeAutoIncrement{} },
-		func(a *AttributeAutoIncrement) { a.reset() },
-		reuse.DefaultOptions[AttributeAutoIncrement](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeUniqueKey](
-		func() *AttributeUniqueKey { return &AttributeUniqueKey{} },
-		func(a *AttributeUniqueKey) { a.reset() },
-		reuse.DefaultOptions[AttributeUniqueKey](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeUnique](
-		func() *AttributeUnique { return &AttributeUnique{} },
-		func(a *AttributeUnique) { a.reset() },
-		reuse.DefaultOptions[AttributeUnique](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeKey](
-		func() *AttributeKey { return &AttributeKey{} },
-		func(a *AttributeKey) { a.reset() },
-		reuse.DefaultOptions[AttributeKey](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributePrimaryKey](
-		func() *AttributePrimaryKey { return &AttributePrimaryKey{} },
-		func(a *AttributePrimaryKey) { a.reset() },
-		reuse.DefaultOptions[AttributePrimaryKey](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeComment](
-		func() *AttributeComment { return &AttributeComment{} },
-		func(a *AttributeComment) { a.reset() },
-		reuse.DefaultOptions[AttributeComment](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeCharset](
-		func() *AttributeCharset { return &AttributeCharset{} },
-		func(a *AttributeCharset) { *a = AttributeCharset{} },
-		reuse.DefaultOptions[AttributeCharset](),
-	)
-
-	reuse.CreatePool[AttributeCollate](
-		func() *AttributeCollate { return &AttributeCollate{} },
-		func(a *AttributeCollate) { a.reset() },
-		reuse.DefaultOptions[AttributeCollate](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeColumnFormat](
-		func() *AttributeColumnFormat { return &AttributeColumnFormat{} },
-		func(a *AttributeColumnFormat) { a.reset() },
-		reuse.DefaultOptions[AttributeColumnFormat](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeStorage](
-		func() *AttributeStorage { return &AttributeStorage{} },
-		func(a *AttributeStorage) { a.reset() },
-		reuse.DefaultOptions[AttributeStorage](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeCheckConstraint](
-		func() *AttributeCheckConstraint { return &AttributeCheckConstraint{} },
-		func(a *AttributeCheckConstraint) { a.reset() },
-		reuse.DefaultOptions[AttributeCheckConstraint](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeGeneratedAlways](
-		func() *AttributeGeneratedAlways { return &AttributeGeneratedAlways{} },
-		func(a *AttributeGeneratedAlways) { a.reset() },
-		reuse.DefaultOptions[AttributeGeneratedAlways](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeLowCardinality](
-		func() *AttributeLowCardinality { return &AttributeLowCardinality{} },
-		func(a *AttributeLowCardinality) { a.reset() },
-		reuse.DefaultOptions[AttributeLowCardinality](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[KeyPart](
-		func() *KeyPart { return &KeyPart{} },
-		func(k *KeyPart) { k.reset() },
-		reuse.DefaultOptions[KeyPart](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeReference](
-		func() *AttributeReference { return &AttributeReference{} },
-		func(a *AttributeReference) { a.reset() },
-		reuse.DefaultOptions[AttributeReference](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeOnUpdate](
-		func() *AttributeOnUpdate { return &AttributeOnUpdate{} },
-		func(a *AttributeOnUpdate) { a.reset() },
-		reuse.DefaultOptions[AttributeOnUpdate](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeSRID](
-		func() *AttributeSRID { return &AttributeSRID{} },
-		func(a *AttributeSRID) { a.reset() },
-		reuse.DefaultOptions[AttributeSRID](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[IndexOption](
-		func() *IndexOption { return &IndexOption{} },
-		func(i *IndexOption) { i.reset() },
-		reuse.DefaultOptions[IndexOption](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[PrimaryKeyIndex](
-		func() *PrimaryKeyIndex { return &PrimaryKeyIndex{} },
-		func(p *PrimaryKeyIndex) { p.reset() },
-		reuse.DefaultOptions[PrimaryKeyIndex](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[Index](
-		func() *Index { return &Index{} },
-		func(i *Index) { i.reset() },
-		reuse.DefaultOptions[Index](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UniqueIndex](
-		func() *UniqueIndex { return &UniqueIndex{} },
-		func(u *UniqueIndex) { u.reset() },
-		reuse.DefaultOptions[UniqueIndex](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ForeignKey](
-		func() *ForeignKey { return &ForeignKey{} },
-		func(f *ForeignKey) { f.reset() },
-		reuse.DefaultOptions[ForeignKey](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[FullTextIndex](
-		func() *FullTextIndex { return &FullTextIndex{} },
-		func(f *FullTextIndex) { f.reset() },
-		reuse.DefaultOptions[FullTextIndex](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CheckIndex](
-		func() *CheckIndex { return &CheckIndex{} },
-		func(c *CheckIndex) { c.reset() },
-		reuse.DefaultOptions[CheckIndex](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionProperties](
-		func() *TableOptionProperties { return &TableOptionProperties{} },
-		func(t *TableOptionProperties) { t.reset() },
-		reuse.DefaultOptions[TableOptionProperties](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[Property](
-		func() *Property { return &Property{} },
-		func(p *Property) { p.reset() },
-		reuse.DefaultOptions[Property](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionEngine](
-		func() *TableOptionEngine { return &TableOptionEngine{} },
-		func(t *TableOptionEngine) { t.reset() },
-		reuse.DefaultOptions[TableOptionEngine](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionEngineAttr](
-		func() *TableOptionEngineAttr { return &TableOptionEngineAttr{} },
-		func(t *TableOptionEngineAttr) { t.reset() },
-		reuse.DefaultOptions[TableOptionEngineAttr](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionInsertMethod](
-		func() *TableOptionInsertMethod { return &TableOptionInsertMethod{} },
-		func(t *TableOptionInsertMethod) { t.reset() },
-		reuse.DefaultOptions[TableOptionInsertMethod](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionSecondaryEngine](
-		func() *TableOptionSecondaryEngine { return &TableOptionSecondaryEngine{} },
-		func(t *TableOptionSecondaryEngine) { t.reset() },
-		reuse.DefaultOptions[TableOptionSecondaryEngine](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionCharset](
-		func() *TableOptionCharset { return &TableOptionCharset{} },
-		func(t *TableOptionCharset) { t.reset() },
-		reuse.DefaultOptions[TableOptionCharset](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionCollate](
-		func() *TableOptionCollate { return &TableOptionCollate{} },
-		func(t *TableOptionCollate) { t.reset() },
-		reuse.DefaultOptions[TableOptionCollate](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionAUTOEXTEND_SIZE](
-		func() *TableOptionAUTOEXTEND_SIZE { return &TableOptionAUTOEXTEND_SIZE{} },
-		func(t *TableOptionAUTOEXTEND_SIZE) { t.reset() },
-		reuse.DefaultOptions[TableOptionAUTOEXTEND_SIZE](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionAutoIncrement](
-		func() *TableOptionAutoIncrement { return &TableOptionAutoIncrement{} },
-		func(t *TableOptionAutoIncrement) { t.reset() },
-		reuse.DefaultOptions[TableOptionAutoIncrement](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionComment](
-		func() *TableOptionComment { return &TableOptionComment{} },
-		func(t *TableOptionComment) { t.reset() },
-		reuse.DefaultOptions[TableOptionComment](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionAvgRowLength](
-		func() *TableOptionAvgRowLength { return &TableOptionAvgRowLength{} },
-		func(t *TableOptionAvgRowLength) { t.reset() },
-		reuse.DefaultOptions[TableOptionAvgRowLength](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionChecksum](
-		func() *TableOptionChecksum { return &TableOptionChecksum{} },
-		func(t *TableOptionChecksum) { t.reset() },
-		reuse.DefaultOptions[TableOptionChecksum](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionCompression](
-		func() *TableOptionCompression { return &TableOptionCompression{} },
-		func(t *TableOptionCompression) { t.reset() },
-		reuse.DefaultOptions[TableOptionCompression](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionConnection](
-		func() *TableOptionConnection { return &TableOptionConnection{} },
-		func(t *TableOptionConnection) { t.reset() },
-		reuse.DefaultOptions[TableOptionConnection](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionPassword](
-		func() *TableOptionPassword { return &TableOptionPassword{} },
-		func(t *TableOptionPassword) { t.reset() },
-		reuse.DefaultOptions[TableOptionPassword](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionKeyBlockSize](
-		func() *TableOptionKeyBlockSize { return &TableOptionKeyBlockSize{} },
-		func(t *TableOptionKeyBlockSize) { t.reset() },
-		reuse.DefaultOptions[TableOptionKeyBlockSize](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionMaxRows](
-		func() *TableOptionMaxRows { return &TableOptionMaxRows{} },
-		func(t *TableOptionMaxRows) { t.reset() },
-		reuse.DefaultOptions[TableOptionMaxRows](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionMinRows](
-		func() *TableOptionMinRows { return &TableOptionMinRows{} },
-		func(t *TableOptionMinRows) { t.reset() },
-		reuse.DefaultOptions[TableOptionMinRows](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionDelayKeyWrite](
-		func() *TableOptionDelayKeyWrite { return &TableOptionDelayKeyWrite{} },
-		func(t *TableOptionDelayKeyWrite) { t.reset() },
-		reuse.DefaultOptions[TableOptionDelayKeyWrite](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionRowFormat](
-		func() *TableOptionRowFormat { return &TableOptionRowFormat{} },
-		func(t *TableOptionRowFormat) { t.reset() },
-		reuse.DefaultOptions[TableOptionRowFormat](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionStartTrans](
-		func() *TableOptionStartTrans { return &TableOptionStartTrans{} },
-		func(t *TableOptionStartTrans) { t.reset() },
-		reuse.DefaultOptions[TableOptionStartTrans](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionSecondaryEngineAttr](
-		func() *TableOptionSecondaryEngineAttr { return &TableOptionSecondaryEngineAttr{} },
-		func(t *TableOptionSecondaryEngineAttr) { t.reset() },
-		reuse.DefaultOptions[TableOptionSecondaryEngineAttr](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionStatsPersistent](
-		func() *TableOptionStatsPersistent { return &TableOptionStatsPersistent{} },
-		func(t *TableOptionStatsPersistent) { t.reset() },
-		reuse.DefaultOptions[TableOptionStatsPersistent](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionStatsAutoRecalc](
-		func() *TableOptionStatsAutoRecalc { return &TableOptionStatsAutoRecalc{} },
-		func(t *TableOptionStatsAutoRecalc) { t.reset() },
-		reuse.DefaultOptions[TableOptionStatsAutoRecalc](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionPackKeys](
-		func() *TableOptionPackKeys { return &TableOptionPackKeys{} },
-		func(t *TableOptionPackKeys) { t.reset() },
-		reuse.DefaultOptions[TableOptionPackKeys](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionTablespace](
-		func() *TableOptionTablespace { return &TableOptionTablespace{} },
-		func(t *TableOptionTablespace) { t.reset() },
-		reuse.DefaultOptions[TableOptionTablespace](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionDataDirectory](
-		func() *TableOptionDataDirectory { return &TableOptionDataDirectory{} },
-		func(t *TableOptionDataDirectory) { t.reset() },
-		reuse.DefaultOptions[TableOptionDataDirectory](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionIndexDirectory](
-		func() *TableOptionIndexDirectory { return &TableOptionIndexDirectory{} },
-		func(t *TableOptionIndexDirectory) { t.reset() },
-		reuse.DefaultOptions[TableOptionIndexDirectory](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionStorageMedia](
-		func() *TableOptionStorageMedia { return &TableOptionStorageMedia{} },
-		func(t *TableOptionStorageMedia) { t.reset() },
-		reuse.DefaultOptions[TableOptionStorageMedia](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionStatsSamplePages](
-		func() *TableOptionStatsSamplePages { return &TableOptionStatsSamplePages{} },
-		func(t *TableOptionStatsSamplePages) { t.reset() },
-		reuse.DefaultOptions[TableOptionStatsSamplePages](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionUnion](
-		func() *TableOptionUnion { return &TableOptionUnion{} },
-		func(t *TableOptionUnion) { t.reset() },
-		reuse.DefaultOptions[TableOptionUnion](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TableOptionEncryption](
-		func() *TableOptionEncryption { return &TableOptionEncryption{} },
-		func(t *TableOptionEncryption) { t.reset() },
-		reuse.DefaultOptions[TableOptionEncryption](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[HashType](
-		func() *HashType { return &HashType{} },
-		func(h *HashType) { h.reset() },
-		reuse.DefaultOptions[HashType](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[KeyType](
-		func() *KeyType { return &KeyType{} },
-		func(k *KeyType) { k.reset() },
-		reuse.DefaultOptions[KeyType](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[RangeType](
-		func() *RangeType { return &RangeType{} },
-		func(r *RangeType) { r.reset() },
-		reuse.DefaultOptions[RangeType](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ListType](
-		func() *ListType { return &ListType{} },
-		func(l *ListType) { l.reset() },
-		reuse.DefaultOptions[ListType](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[PartitionBy](
-		func() *PartitionBy { return &PartitionBy{} },
-		func(p *PartitionBy) { p.reset() },
-		reuse.DefaultOptions[PartitionBy](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ValuesLessThan](
-		func() *ValuesLessThan { return &ValuesLessThan{} },
-		func(v *ValuesLessThan) { v.reset() },
-		reuse.DefaultOptions[ValuesLessThan](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ValuesIn](
-		func() *ValuesIn { return &ValuesIn{} },
-		func(v *ValuesIn) { v.reset() },
-		reuse.DefaultOptions[ValuesIn](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[Partition](
-		func() *Partition { return &Partition{} },
-		func(p *Partition) { p.reset() },
-		reuse.DefaultOptions[Partition](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[SubPartition](
-		func() *SubPartition { return &SubPartition{} },
-		func(s *SubPartition) { s.reset() },
-		reuse.DefaultOptions[SubPartition](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[PartitionOption](
-		func() *PartitionOption { return &PartitionOption{} },
-		func(p *PartitionOption) { p.reset() },
-		reuse.DefaultOptions[PartitionOption](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateIndex](
-		func() *CreateIndex { return &CreateIndex{} },
-		func(c *CreateIndex) { c.reset() },
-		reuse.DefaultOptions[CreateIndex](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateRole](
-		func() *CreateRole { return &CreateRole{} },
-		func(c *CreateRole) { c.reset() },
-		reuse.DefaultOptions[CreateRole](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[Role](
-		func() *Role { return &Role{} },
-		func(r *Role) { r.reset() },
-		reuse.DefaultOptions[Role](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[User](
-		func() *User { return &User{} },
-		func(u *User) { u.reset() },
-		reuse.DefaultOptions[User](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TlsOptionNone](
-		func() *TlsOptionNone { return &TlsOptionNone{} },
-		func(t *TlsOptionNone) { t.reset() },
-		reuse.DefaultOptions[TlsOptionNone](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TlsOptionSSL](
-		func() *TlsOptionSSL { return &TlsOptionSSL{} },
-		func(t *TlsOptionSSL) { t.reset() },
-		reuse.DefaultOptions[TlsOptionSSL](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TlsOptionX509](
-		func() *TlsOptionX509 { return &TlsOptionX509{} },
-		func(t *TlsOptionX509) { t.reset() },
-		reuse.DefaultOptions[TlsOptionX509](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TlsOptionCipher](
-		func() *TlsOptionCipher { return &TlsOptionCipher{} },
-		func(t *TlsOptionCipher) { t.reset() },
-		reuse.DefaultOptions[TlsOptionCipher](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TlsOptionIssuer](
-		func() *TlsOptionIssuer { return &TlsOptionIssuer{} },
-		func(t *TlsOptionIssuer) { t.reset() },
-		reuse.DefaultOptions[TlsOptionIssuer](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TlsOptionSubject](
-		func() *TlsOptionSubject { return &TlsOptionSubject{} },
-		func(t *TlsOptionSubject) { t.reset() },
-		reuse.DefaultOptions[TlsOptionSubject](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[TlsOptionSan](
-		func() *TlsOptionSan { return &TlsOptionSan{} },
-		func(t *TlsOptionSan) { t.reset() },
-		reuse.DefaultOptions[TlsOptionSan](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ResourceOptionMaxQueriesPerHour](
-		func() *ResourceOptionMaxQueriesPerHour { return &ResourceOptionMaxQueriesPerHour{} },
-		func(r *ResourceOptionMaxQueriesPerHour) { r.reset() },
-		reuse.DefaultOptions[ResourceOptionMaxQueriesPerHour](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ResourceOptionMaxUpdatesPerHour](
-		func() *ResourceOptionMaxUpdatesPerHour { return &ResourceOptionMaxUpdatesPerHour{} },
-		func(r *ResourceOptionMaxUpdatesPerHour) { r.reset() },
-		reuse.DefaultOptions[ResourceOptionMaxUpdatesPerHour](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ResourceOptionMaxConnectionPerHour](
-		func() *ResourceOptionMaxConnectionPerHour { return &ResourceOptionMaxConnectionPerHour{} },
-		func(r *ResourceOptionMaxConnectionPerHour) { r.reset() },
-		reuse.DefaultOptions[ResourceOptionMaxConnectionPerHour](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[ResourceOptionMaxUserConnections](
-		func() *ResourceOptionMaxUserConnections { return &ResourceOptionMaxUserConnections{} },
-		func(r *ResourceOptionMaxUserConnections) { r.reset() },
-		reuse.DefaultOptions[ResourceOptionMaxUserConnections](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordExpireNone](
-		func() *UserMiscOptionPasswordExpireNone { return &UserMiscOptionPasswordExpireNone{} },
-		func(u *UserMiscOptionPasswordExpireNone) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordExpireNone](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordExpireDefault](
-		func() *UserMiscOptionPasswordExpireDefault { return &UserMiscOptionPasswordExpireDefault{} },
-		func(u *UserMiscOptionPasswordExpireDefault) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordExpireDefault](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordExpireNever](
-		func() *UserMiscOptionPasswordExpireNever { return &UserMiscOptionPasswordExpireNever{} },
-		func(u *UserMiscOptionPasswordExpireNever) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordExpireNever](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordExpireInterval](
-		func() *UserMiscOptionPasswordExpireInterval { return &UserMiscOptionPasswordExpireInterval{} },
-		func(u *UserMiscOptionPasswordExpireInterval) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordExpireInterval](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordHistoryDefault](
-		func() *UserMiscOptionPasswordHistoryDefault { return &UserMiscOptionPasswordHistoryDefault{} },
-		func(u *UserMiscOptionPasswordHistoryDefault) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordHistoryDefault](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordHistoryCount](
-		func() *UserMiscOptionPasswordHistoryCount { return &UserMiscOptionPasswordHistoryCount{} },
-		func(u *UserMiscOptionPasswordHistoryCount) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordHistoryCount](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordReuseIntervalDefault](
-		func() *UserMiscOptionPasswordReuseIntervalDefault {
-			return &UserMiscOptionPasswordReuseIntervalDefault{}
-		},
-		func(u *UserMiscOptionPasswordReuseIntervalDefault) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordReuseIntervalDefault](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordReuseIntervalCount](
-		func() *UserMiscOptionPasswordReuseIntervalCount { return &UserMiscOptionPasswordReuseIntervalCount{} },
-		func(u *UserMiscOptionPasswordReuseIntervalCount) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordReuseIntervalCount](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordRequireCurrentNone](
-		func() *UserMiscOptionPasswordRequireCurrentNone { return &UserMiscOptionPasswordRequireCurrentNone{} },
-		func(u *UserMiscOptionPasswordRequireCurrentNone) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordRequireCurrentNone](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordRequireCurrentDefault](
-		func() *UserMiscOptionPasswordRequireCurrentDefault {
-			return &UserMiscOptionPasswordRequireCurrentDefault{}
-		},
-		func(u *UserMiscOptionPasswordRequireCurrentDefault) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordRequireCurrentDefault](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordRequireCurrentOptional](
-		func() *UserMiscOptionPasswordRequireCurrentOptional {
-			return &UserMiscOptionPasswordRequireCurrentOptional{}
-		},
-		func(u *UserMiscOptionPasswordRequireCurrentOptional) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordRequireCurrentOptional](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionFailedLoginAttempts](
-		func() *UserMiscOptionFailedLoginAttempts { return &UserMiscOptionFailedLoginAttempts{} },
-		func(u *UserMiscOptionFailedLoginAttempts) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionFailedLoginAttempts](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordLockTimeCount](
-		func() *UserMiscOptionPasswordLockTimeCount { return &UserMiscOptionPasswordLockTimeCount{} },
-		func(u *UserMiscOptionPasswordLockTimeCount) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordLockTimeCount](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionPasswordLockTimeUnbounded](
-		func() *UserMiscOptionPasswordLockTimeUnbounded { return &UserMiscOptionPasswordLockTimeUnbounded{} },
-		func(u *UserMiscOptionPasswordLockTimeUnbounded) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionPasswordLockTimeUnbounded](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionAccountLock](
-		func() *UserMiscOptionAccountLock { return &UserMiscOptionAccountLock{} },
-		func(u *UserMiscOptionAccountLock) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionAccountLock](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[UserMiscOptionAccountUnlock](
-		func() *UserMiscOptionAccountUnlock { return &UserMiscOptionAccountUnlock{} },
-		func(u *UserMiscOptionAccountUnlock) { u.reset() },
-		reuse.DefaultOptions[UserMiscOptionAccountUnlock](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateUser](
-		func() *CreateUser { return &CreateUser{} },
-		func(c *CreateUser) { c.reset() },
-		reuse.DefaultOptions[CreateUser](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateAccount](
-		func() *CreateAccount { return &CreateAccount{} },
-		func(c *CreateAccount) { c.reset() },
-		reuse.DefaultOptions[CreateAccount](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AccountAuthOption](
-		func() *AccountAuthOption { return &AccountAuthOption{} },
-		func(a *AccountAuthOption) { a.reset() },
-		reuse.DefaultOptions[AccountAuthOption](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AccountIdentified](
-		func() *AccountIdentified { return &AccountIdentified{} },
-		func(a *AccountIdentified) { a.reset() },
-		reuse.DefaultOptions[AccountIdentified](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AccountStatus](
-		func() *AccountStatus { return &AccountStatus{} },
-		func(a *AccountStatus) { a.reset() },
-		reuse.DefaultOptions[AccountStatus](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AccountComment](
-		func() *AccountComment { return &AccountComment{} },
-		func(a *AccountComment) { a.reset() },
-		reuse.DefaultOptions[AccountComment](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AccountCommentOrAttribute](
-		func() *AccountCommentOrAttribute { return &AccountCommentOrAttribute{} },
-		func(a *AccountCommentOrAttribute) { a.reset() },
-		reuse.DefaultOptions[AccountCommentOrAttribute](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreatePublication](
-		func() *CreatePublication { return &CreatePublication{} },
-		func(c *CreatePublication) { c.reset() },
-		reuse.DefaultOptions[CreatePublication](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[CreateSubscription](
-		func() *CreateSubscription { return &CreateSubscription{} },
-		func(c *CreateSubscription) { c.reset() },
-		reuse.DefaultOptions[CreateSubscription](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[AttributeVisable](
-		func() *AttributeVisable { return &AttributeVisable{} },
-		func(a *AttributeVisable) { a.reset() },
-		reuse.DefaultOptions[AttributeVisable](), //.
-	) //WithEnableChecker()
+	registerLeaf[AttributeAutoRandom]()
+	registerLeaf[TableOptionSecondaryEngineNull]()
+	registerLeaf[CreateOptionCharset]()
+	registerLeaf[ClusterByOption]()
+	registerLeaf[CreateOptionCollate]()
+	registerLeaf[CreateOptionEncryption]()
+	registerLeaf[SubscriptionOption]()
+	registerNode((*CreateDatabase).reset)
+	registerNode((*CreateTable).reset)
+	registerNode((*ColumnTableDef).reset)
+	registerLeaf[AttributeNull]()
+	registerLeaf[AttributeDefault]()
+	registerLeaf[AttributeAutoIncrement]()
+	registerLeaf[AttributeUniqueKey]()
+	registerLeaf[AttributeUnique]()
+	registerLeaf[AttributeKey]()
+	registerLeaf[AttributePrimaryKey]()
+	registerLeaf[AttributeComment]()
+	registerLeaf[AttributeCharset]()
+	registerLeaf[AttributeCollate]()
+	registerLeaf[AttributeColumnFormat]()
+	registerLeaf[AttributeStorage]()
+	registerLeaf[AttributeCheckConstraint]()
+	registerLeaf[AttributeGeneratedAlways]()
+	registerLeaf[AttributeLowCardinality]()
+	registerLeaf[KeyPart]()
+	registerNode((*AttributeReference).reset)
+	registerLeaf[AttributeOnUpdate]()
+	registerLeaf[AttributeSRID]()
+	registerLeaf[IndexOption]()
+	registerNode((*PrimaryKeyIndex).reset)
+	registerNode((*Index).reset)
+	registerNode((*UniqueIndex).reset)
+	registerNode((*ForeignKey).reset)
+	registerNode((*FullTextIndex).reset)
+	registerLeaf[CheckIndex]()
+	registerNode((*TableOptionProperties).reset)
+	registerLeaf[Property]()
+	registerLeaf[TableOptionEngine]()
+	registerLeaf[TableOptionEngineAttr]()
+	registerLeaf[TableOptionInsertMethod]()
+	registerLeaf[TableOptionSecondaryEngine]()
+	registerLeaf[TableOptionCharset]()
+	registerLeaf[TableOptionCollate]()
+	registerLeaf[TableOptionAUTOEXTEND_SIZE]()
+	registerLeaf[TableOptionAutoIncrement]()
+	registerLeaf[TableOptionComment]()
+	registerLeaf[TableOptionAvgRowLength]()
+	registerLeaf[TableOptionChecksum]()
+	registerLeaf[TableOptionCompression]()
+	registerLeaf[TableOptionConnection]()
+	registerLeaf[TableOptionPassword]()
+	registerLeaf[TableOptionKeyBlockSize]()
+	registerLeaf[TableOptionMaxRows]()
+	registerLeaf[TableOptionMinRows]()
+	registerLeaf[TableOptionDelayKeyWrite]()
+	registerLeaf[TableOptionRowFormat]()
+	registerLeaf[TableOptionStartTrans]()
+	registerLeaf[TableOptionSecondaryEngineAttr]()
+	registerLeaf[TableOptionStatsPersistent]()
+	registerLeaf[TableOptionStatsAutoRecalc]()
+	registerLeaf[TableOptionPackKeys]()
+	registerLeaf[TableOptionTablespace]()
+	registerLeaf[TableOptionDataDirectory]()
+	registerLeaf[TableOptionIndexDirectory]()
+	registerLeaf[TableOptionStorageMedia]()
+	registerLeaf[TableOptionStatsSamplePages]()
+	registerLeaf[TableOptionUnion]()
+	registerLeaf[TableOptionEncryption]()
+	registerLeaf[HashType]()
+	registerLeaf[KeyType]()
+	registerLeaf[RangeType]()
+	registerLeaf[ListType]()
+	registerNode((*PartitionBy).reset)
+	registerLeaf[ValuesLessThan]()
+	registerLeaf[ValuesIn]()
+	registerNode((*Partition).reset)
+	registerNode((*SubPartition).reset)
+	registerNode((*PartitionOption).reset)
+	registerNode((*CreateIndex).reset)
+	registerNode((*CreateRole).reset)
+	registerLeaf[Role]()
+	registerNode((*User).reset)
+	registerLeaf[TlsOptionNone]()
+	registerLeaf[TlsOptionSSL]()
+	registerLeaf[TlsOptionX509]()
+	registerLeaf[TlsOptionCipher]()
+	registerLeaf[TlsOptionIssuer]()
+	registerLeaf[TlsOptionSubject]()
+	registerLeaf[TlsOptionSan]()
+	registerLeaf[ResourceOptionMaxQueriesPerHour]()
+	registerLeaf[ResourceOptionMaxUpdatesPerHour]()
+	registerLeaf[ResourceOptionMaxConnectionPerHour]()
+	registerLeaf[ResourceOptionMaxUserConnections]()
+	registerLeaf[UserMiscOptionPasswordExpireNone]()
+	registerLeaf[UserMiscOptionPasswordExpireDefault]()
+	registerLeaf[UserMiscOptionPasswordExpireNever]()
+	registerLeaf[UserMiscOptionPasswordExpireInterval]()
+	registerLeaf[UserMiscOptionPasswordHistoryDefault]()
+	registerLeaf[UserMiscOptionPasswordHistoryCount]()
+	registerLeaf[UserMiscOptionPasswordReuseIntervalDefault]()
+	registerLeaf[UserMiscOptionPasswordReuseIntervalCount]()
+	registerLeaf[UserMiscOptionPasswordRequireCurrentNone]()
+	registerLeaf[UserMiscOptionPasswordRequireCurrentDefault]()
+	registerLeaf[UserMiscOptionPasswordRequireCurrentOptional]()
+	registerLeaf[UserMiscOptionFailedLoginAttempts]()
+	registerLeaf[UserMiscOptionPasswordLockTimeCount]()
+	registerLeaf[UserMiscOptionPasswordLockTimeUnbounded]()
+	registerLeaf[UserMiscOptionAccountLock]()
+	registerLeaf[UserMiscOptionAccountUnlock]()
+	registerNode((*CreateUser).reset)
+	registerLeaf[CreateAccount]()
+	registerLeaf[AccountAuthOption]()
+	registerLeaf[AccountIdentified]()
+	registerLeaf[AccountStatus]()
+	registerLeaf[AccountComment]()
+	registerLeaf[AccountCommentOrAttribute]()
+	registerNode((*CreatePublication).reset)
+	registerNode((*CreateSubscription).reset)
+	registerLeaf[AttributeVisable]()
 }
 
 type CreateOption interface {
@@ -772,10 +179,6 @@ func (node *CreateOptionCharset) Format(ctx *FmtCtx) {
 
 func (node CreateOptionCharset) TypeName() string { return "tree.CreateOptionCharset" }
 
-func (node *CreateOptionCharset) reset() {
-	*node = CreateOptionCharset{}
-}
-
 func (node *CreateOptionCharset) Free() {
 	reuse.Free[CreateOptionCharset](node, nil)
 }
@@ -803,10 +206,6 @@ func (node *CreateOptionCollate) Format(ctx *FmtCtx) {
 
 func (node CreateOptionCollate) TypeName() string { return "tree.CreateOptionCollate" }
 
-func (node *CreateOptionCollate) reset() {
-	*node = CreateOptionCollate{}
-}
-
 func (node *CreateOptionCollate) Free() {
 	reuse.Free[CreateOptionCollate](node, nil)
 }
@@ -829,10 +228,6 @@ func (node *CreateOptionEncryption) Format(ctx *FmtCtx) {
 }
 
 func (node CreateOptionEncryption) TypeName() string { return "tree.CreateOptionEncryption" }
-
-func (node *CreateOptionEncryption) reset() {
-	*node = CreateOptionEncryption{}
-}
 
 func (node *CreateOptionEncryption) Free() {
 	reuse.Free[CreateOptionEncryption](node, nil)
@@ -865,10 +260,6 @@ func (node *SubscriptionOption) Format(ctx *FmtCtx) {
 }
 
 func (node SubscriptionOption) TypeName() string { return "tree.SubscriptionOption" }
-
-func (node *SubscriptionOption) reset() {
-	*node = SubscriptionOption{}
-}
 
 func (node *SubscriptionOption) Free() {
 	reuse.Free[SubscriptionOption](node, nil)
@@ -1284,107 +675,14 @@ func (node *CreateTable) GetQueryType() string { return QueryTypeDDL }
 func (node CreateTable) TypeName() string { return "tree.CreateTable" }
 
 func (node *CreateTable) reset() {
-
 	if node.Defs != nil {
 		for _, def := range node.Defs {
-			switch d := def.(type) {
-			case *ColumnTableDef:
-				d.Free()
-			case *PrimaryKeyIndex:
-				d.Free()
-			case *Index:
-				d.Free()
-			case *UniqueIndex:
-				d.Free()
-			case *ForeignKey:
-				d.Free()
-			case *FullTextIndex:
-				d.Free()
-			case *CheckIndex:
-				d.Free()
-			default:
-				if d != nil {
-					panic(fmt.Sprintf("miss Free for %v", def))
-				}
-			}
+			freeTableDef(def)
 		}
 	}
 
-	if node.Options != nil {
-		for _, item := range node.Options {
-			switch opt := item.(type) {
-			case *TableOptionProperties:
-				opt.Free()
-			case *TableOptionEngine:
-				opt.Free()
-			case *TableOptionEngineAttr:
-				opt.Free()
-			case *TableOptionInsertMethod:
-				opt.Free()
-			case *TableOptionSecondaryEngine:
-				opt.Free()
-			case *TableOptionSecondaryEngineNull:
-				panic("currently not used")
-			case *TableOptionCharset:
-				opt.Free()
-			case *TableOptionCollate:
-				opt.Free()
-			case *TableOptionAUTOEXTEND_SIZE:
-				opt.Free()
-			case *TableOptionAutoIncrement:
-				opt.Free()
-			case *TableOptionComment:
-				opt.Free()
-			case *TableOptionAvgRowLength:
-				opt.Free()
-			case *TableOptionChecksum:
-				opt.Free()
-			case *TableOptionCompression:
-				opt.Free()
-			case *TableOptionConnection:
-				opt.Free()
-			case *TableOptionPassword:
-				opt.Free()
-			case *TableOptionKeyBlockSize:
-				opt.Free()
-			case *TableOptionMaxRows:
-				opt.Free()
-			case *TableOptionMinRows:
-				opt.Free()
-			case *TableOptionDelayKeyWrite:
-				opt.Free()
-			case *TableOptionRowFormat:
-				opt.Free()
-			case *TableOptionStartTrans:
-				opt.Free()
-			case *TableOptionSecondaryEngineAttr:
-				opt.Free()
-			case *TableOptionStatsPersistent:
-				opt.Free()
-			case *TableOptionStatsAutoRecalc:
-				opt.Free()
-			case *TableOptionPackKeys:
-				opt.Free()
-			case *TableOptionTablespace:
-				opt.Free()
-			case *TableOptionDataDirectory:
-				opt.Free()
-			case *TableOptionIndexDirectory:
-				opt.Free()
-			case *TableOptionStorageMedia:
-				opt.Free()
-			case *TableOptionStatsSamplePages:
-				opt.Free()
-			case *TableOptionUnion:
-				opt.Free()
-			case *TableOptionEncryption:
-				opt.Free()
-			default:
-				if opt != nil {
-					panic(fmt.Sprintf("miss Free for %v", item))
-				}
-			}
-		}
+	for _, item := range node.Options {
+		freeTableOption(item)
 	}
 
 	if node.PartitionOption != nil {
@@ -1395,15 +693,34 @@ func (node *CreateTable) reset() {
 		node.ClusterByOption.Free()
 	}
 
-	// if node.AsSource != nil {
-	// 	reuse.Free[Select](node.AsSource, nil)
-	// }
-
 	*node = CreateTable{}
 }
 
 func (node *CreateTable) Free() {
 	reuse.Free[CreateTable](node, nil)
+}
+
+func freeTableDef(def TableDef) {
+	switch d := def.(type) {
+	case *ColumnTableDef:
+		d.Free()
+	case *PrimaryKeyIndex:
+		d.Free()
+	case *Index:
+		d.Free()
+	case *UniqueIndex:
+		d.Free()
+	case *ForeignKey:
+		d.Free()
+	case *FullTextIndex:
+		d.Free()
+	case *CheckIndex:
+		d.Free()
+	default:
+		if d != nil {
+			panic(fmt.Sprintf("miss Free for %v", def))
+		}
+	}
 }
 
 type TableDef interface {
@@ -1444,9 +761,6 @@ func (node *ColumnTableDef) Format(ctx *FmtCtx) {
 func (node ColumnTableDef) TypeName() string { return "tree.ColumnTableDef" }
 
 func (node *ColumnTableDef) reset() {
-	// if node.Name != nil {
-	// 	reuse.Free[UnresolvedName](node.Name, nil)
-	// }
 	if node.Attributes != nil {
 		for _, item := range node.Attributes {
 			switch opt := item.(type) {
@@ -1483,7 +797,7 @@ func (node *ColumnTableDef) reset() {
 			case *AttributeReference:
 				opt.Free()
 			case *AttributeAutoRandom:
-				panic("currently not used")
+				opt.Free()
 			case *AttributeOnUpdate:
 				opt.Free()
 			case *AttributeSRID:
@@ -1542,10 +856,6 @@ func (node *AttributeNull) Format(ctx *FmtCtx) {
 
 func (node AttributeNull) TypeName() string { return "tree.AttributeNull" }
 
-func (node *AttributeNull) reset() {
-	*node = AttributeNull{}
-}
-
 func (node *AttributeNull) Free() {
 	reuse.Free[AttributeNull](node, nil)
 }
@@ -1570,10 +880,6 @@ func (node *AttributeDefault) Format(ctx *FmtCtx) {
 
 func (node AttributeDefault) TypeName() string { return "tree.AttributeDefault" }
 
-func (node *AttributeDefault) reset() {
-	*node = AttributeDefault{}
-}
-
 func (node *AttributeDefault) Free() {
 	reuse.Free[AttributeDefault](node, nil)
 }
@@ -1595,10 +901,6 @@ func (node *AttributeAutoIncrement) Format(ctx *FmtCtx) {
 
 func (node AttributeAutoIncrement) TypeName() string { return "tree.AttributeAutoIncrement" }
 
-func (node *AttributeAutoIncrement) reset() {
-	*node = AttributeAutoIncrement{}
-}
-
 func (node *AttributeAutoIncrement) Free() {
 	reuse.Free[AttributeAutoIncrement](node, nil)
 }
@@ -1616,10 +918,6 @@ func (node *AttributeUniqueKey) Format(ctx *FmtCtx) {
 }
 
 func (node AttributeUniqueKey) TypeName() string { return "tree.AttributeUniqueKey" }
-
-func (node *AttributeUniqueKey) reset() {
-	*node = AttributeUniqueKey{}
-}
 
 func (node *AttributeUniqueKey) Free() {
 	reuse.Free[AttributeUniqueKey](node, nil)
@@ -1639,10 +937,6 @@ func (node *AttributeUnique) Format(ctx *FmtCtx) {
 
 func (node AttributeUnique) TypeName() string { return "tree.AttributeUnique" }
 
-func (node *AttributeUnique) reset() {
-	*node = AttributeUnique{}
-}
-
 func (node *AttributeUnique) Free() {
 	reuse.Free[AttributeUnique](node, nil)
 }
@@ -1661,10 +955,6 @@ func (node *AttributeKey) Format(ctx *FmtCtx) {
 
 func (node AttributeKey) TypeName() string { return "tree.AttributeKey" }
 
-func (node *AttributeKey) reset() {
-	*node = AttributeKey{}
-}
-
 func (node *AttributeKey) Free() {
 	reuse.Free[AttributeKey](node, nil)
 }
@@ -1682,10 +972,6 @@ func (node *AttributePrimaryKey) Format(ctx *FmtCtx) {
 }
 
 func (node AttributePrimaryKey) TypeName() string { return "tree.AttributePrimaryKey" }
-
-func (node *AttributePrimaryKey) reset() {
-	*node = AttributePrimaryKey{}
-}
 
 func (node *AttributePrimaryKey) Free() {
 	reuse.Free[AttributePrimaryKey](node, nil)
@@ -1706,10 +992,6 @@ func (node *AttributeComment) Format(ctx *FmtCtx) {
 }
 
 func (node AttributeComment) TypeName() string { return "tree.AttributeComment" }
-
-func (node *AttributeComment) reset() {
-	*node = AttributeComment{}
-}
 
 func (node *AttributeComment) Free() {
 	reuse.Free[AttributeComment](node, nil)
@@ -1755,10 +1037,6 @@ func (node *AttributeCollate) Format(ctx *FmtCtx) {
 
 func (node AttributeCollate) TypeName() string { return "tree.AttributeCollate" }
 
-func (node *AttributeCollate) reset() {
-	*node = AttributeCollate{}
-}
-
 func (node *AttributeCollate) Free() {
 	reuse.Free[AttributeCollate](node, nil)
 }
@@ -1781,10 +1059,6 @@ func (node *AttributeColumnFormat) Format(ctx *FmtCtx) {
 
 func (node AttributeColumnFormat) TypeName() string { return "tree.AttributeColumnFormat" }
 
-func (node *AttributeColumnFormat) reset() {
-	*node = AttributeColumnFormat{}
-}
-
 func (node *AttributeColumnFormat) Free() {
 	reuse.Free[AttributeColumnFormat](node, nil)
 }
@@ -1806,10 +1080,6 @@ func (node *AttributeStorage) Format(ctx *FmtCtx) {
 }
 
 func (node AttributeStorage) TypeName() string { return "tree.AttributeStorage" }
-
-func (node *AttributeStorage) reset() {
-	*node = AttributeStorage{}
-}
 
 func (node *AttributeStorage) Free() {
 	reuse.Free[AttributeStorage](node, nil)
@@ -1849,10 +1119,6 @@ func (node *AttributeCheckConstraint) Format(ctx *FmtCtx) {
 
 func (node AttributeCheckConstraint) TypeName() string { return "tree.AttributeCheckConstraint" }
 
-func (node *AttributeCheckConstraint) reset() {
-	*node = AttributeCheckConstraint{}
-}
-
 func (node *AttributeCheckConstraint) Free() {
 	reuse.Free[AttributeCheckConstraint](node, nil)
 }
@@ -1884,10 +1150,6 @@ func (node *AttributeGeneratedAlways) Format(ctx *FmtCtx) {
 
 func (node AttributeGeneratedAlways) TypeName() string { return "tree.AttributeGeneratedAlways" }
 
-func (node *AttributeGeneratedAlways) reset() {
-	*node = AttributeGeneratedAlways{}
-}
-
 func (node *AttributeGeneratedAlways) Free() {
 	reuse.Free[AttributeGeneratedAlways](node, nil)
 }
@@ -1908,10 +1170,6 @@ func (node *AttributeLowCardinality) Format(ctx *FmtCtx) {
 }
 
 func (node AttributeLowCardinality) TypeName() string { return "tree.AttributeLowCardinality" }
-
-func (node *AttributeLowCardinality) reset() {
-	*node = AttributeLowCardinality{}
-}
 
 func (node *AttributeLowCardinality) Free() {
 	reuse.Free[AttributeLowCardinality](node, nil)
@@ -1959,13 +1217,6 @@ func (node *KeyPart) Format(ctx *FmtCtx) {
 }
 
 func (node KeyPart) TypeName() string { return "tree.KeyPart" }
-
-func (node *KeyPart) reset() {
-	// if node.ColName != nil {
-	// 	reuse.Free[UnresolvedName](node.ColName, nil)
-	// }
-	*node = KeyPart{}
-}
 
 func (node *KeyPart) Free() {
 	reuse.Free[KeyPart](node, nil)
@@ -2071,9 +1322,6 @@ func (node *AttributeReference) Format(ctx *FmtCtx) {
 func (node AttributeReference) TypeName() string { return "tree.AttributeReference" }
 
 func (node *AttributeReference) reset() {
-	// if node.TableName != nil {
-	// 	reuse.Free[TableName](node.TableName, nil)
-	// }
 	if node.KeyParts != nil {
 		for _, item := range node.KeyParts {
 			reuse.Free[KeyPart](item, nil)
@@ -2108,6 +1356,8 @@ type AttributeAutoRandom struct {
 	BitLength int
 }
 
+func (node *AttributeAutoRandom) Free() { reuse.Free(node, nil) }
+
 func NewAttributeAutoRandom(b int) *AttributeAutoRandom {
 	aa := reuse.Alloc[AttributeAutoRandom](nil)
 	aa.BitLength = b
@@ -2127,10 +1377,6 @@ func (node *AttributeOnUpdate) Format(ctx *FmtCtx) {
 }
 
 func (node AttributeOnUpdate) TypeName() string { return "tree.AttributeOnUpdate" }
-
-func (node *AttributeOnUpdate) reset() {
-	*node = AttributeOnUpdate{}
-}
 
 func (node *AttributeOnUpdate) Free() {
 	reuse.Free[AttributeOnUpdate](node, nil)
@@ -2153,10 +1399,6 @@ func (node *AttributeSRID) Format(ctx *FmtCtx) {
 }
 
 func (node AttributeSRID) TypeName() string { return "tree.AttributeSRID" }
-
-func (node *AttributeSRID) reset() {
-	*node = AttributeSRID{}
-}
 
 func (node *AttributeSRID) Free() {
 	reuse.Free[AttributeSRID](node, nil)
@@ -2442,10 +1684,6 @@ func (node *IndexOption) Format(ctx *FmtCtx) {
 }
 
 func (node IndexOption) TypeName() string { return "tree.IndexOption" }
-
-func (node *IndexOption) reset() {
-	*node = IndexOption{}
-}
 
 func (node *IndexOption) Free() {
 	reuse.Free[IndexOption](node, nil)
@@ -2831,10 +2069,6 @@ func (ctx *FmtCtx) writeCheckConstraintName(name, bareName string) {
 
 func (node CheckIndex) TypeName() string { return "tree.CheckIndex" }
 
-func (node *CheckIndex) reset() {
-	*node = CheckIndex{}
-}
-
 func (node *CheckIndex) Free() {
 	reuse.Free[CheckIndex](node, nil)
 }
@@ -2844,6 +2078,81 @@ func NewCheckIndex(e Expr, en bool) *CheckIndex {
 	ci.Expr = e
 	ci.Enforced = en
 	return ci
+}
+
+func freeTableOption(item TableOption) {
+	switch opt := item.(type) {
+	case *TableOptionProperties:
+		opt.Free()
+	case *TableOptionEngine:
+		opt.Free()
+	case *TableOptionEngineAttr:
+		opt.Free()
+	case *TableOptionInsertMethod:
+		opt.Free()
+	case *TableOptionSecondaryEngine:
+		opt.Free()
+	case *TableOptionSecondaryEngineNull:
+		opt.Free()
+	case *TableOptionCharset:
+		opt.Free()
+	case *TableOptionCollate:
+		opt.Free()
+	case *TableOptionAUTOEXTEND_SIZE:
+		opt.Free()
+	case *TableOptionAutoIncrement:
+		opt.Free()
+	case *TableOptionComment:
+		opt.Free()
+	case *TableOptionAvgRowLength:
+		opt.Free()
+	case *TableOptionChecksum:
+		opt.Free()
+	case *TableOptionCompression:
+		opt.Free()
+	case *TableOptionConnection:
+		opt.Free()
+	case *TableOptionPassword:
+		opt.Free()
+	case *TableOptionKeyBlockSize:
+		opt.Free()
+	case *TableOptionMaxRows:
+		opt.Free()
+	case *TableOptionMinRows:
+		opt.Free()
+	case *TableOptionDelayKeyWrite:
+		opt.Free()
+	case *TableOptionRowFormat:
+		opt.Free()
+	case *TableOptionStartTrans:
+		opt.Free()
+	case *TableOptionSecondaryEngineAttr:
+		opt.Free()
+	case *TableOptionStatsPersistent:
+		opt.Free()
+	case *TableOptionStatsAutoRecalc:
+		opt.Free()
+	case *TableOptionPackKeys:
+		opt.Free()
+	case *TableOptionTablespace:
+		opt.Free()
+	case *TableOptionDataDirectory:
+		opt.Free()
+	case *TableOptionIndexDirectory:
+		opt.Free()
+	case *TableOptionStorageMedia:
+		opt.Free()
+	case *TableOptionStatsSamplePages:
+		opt.Free()
+	case *TableOptionUnion:
+		opt.Free()
+	case *TableOptionEncryption:
+		opt.Free()
+	default:
+		if opt != nil {
+			panic(fmt.Sprintf("miss Free for %v", item))
+		}
+	}
 }
 
 type TableOption interface {
@@ -2913,10 +2222,6 @@ func (node *Property) Format(ctx *FmtCtx) {
 
 func (node Property) TypeName() string { return "tree.Property" }
 
-func (node *Property) reset() {
-	*node = Property{}
-}
-
 func (node *Property) Free() {
 	reuse.Free[Property](node, nil)
 }
@@ -2932,10 +2237,6 @@ func (node *TableOptionEngine) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionEngine) TypeName() string { return "tree.TableOptionEngine" }
-
-func (node *TableOptionEngine) reset() {
-	*node = TableOptionEngine{}
-}
 
 func (node *TableOptionEngine) Free() {
 	reuse.Free[TableOptionEngine](node, nil)
@@ -2959,10 +2260,6 @@ func (node *TableOptionEngineAttr) Format(ctx *FmtCtx) {
 
 func (node TableOptionEngineAttr) TypeName() string { return "tree.TableOptionEngineAttr" }
 
-func (node *TableOptionEngineAttr) reset() {
-	*node = TableOptionEngineAttr{}
-}
-
 func (node *TableOptionEngineAttr) Free() {
 	reuse.Free[TableOptionEngineAttr](node, nil)
 }
@@ -2984,10 +2281,6 @@ func (node *TableOptionInsertMethod) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionInsertMethod) TypeName() string { return "tree.TableOptionInsertMethod" }
-
-func (node *TableOptionInsertMethod) reset() {
-	*node = TableOptionInsertMethod{}
-}
 
 func (node *TableOptionInsertMethod) Free() {
 	reuse.Free[TableOptionInsertMethod](node, nil)
@@ -3011,10 +2304,6 @@ func (node *TableOptionSecondaryEngine) Format(ctx *FmtCtx) {
 
 func (node TableOptionSecondaryEngine) TypeName() string { return "tree.TableOptionSecondaryEngine" }
 
-func (node *TableOptionSecondaryEngine) reset() {
-	*node = TableOptionSecondaryEngine{}
-}
-
 func (node *TableOptionSecondaryEngine) Free() {
 	reuse.Free[TableOptionSecondaryEngine](node, nil)
 }
@@ -3033,6 +2322,8 @@ func (node TableOptionSecondaryEngineNull) TypeName() string {
 	return "tree.TableOptionSecondaryEngineNull"
 }
 
+func (node *TableOptionSecondaryEngineNull) Free() { reuse.Free(node, nil) }
+
 func NewTableOptionSecondaryEngineNull() *TableOptionSecondaryEngineNull {
 	return reuse.Alloc[TableOptionSecondaryEngineNull](nil)
 }
@@ -3048,10 +2339,6 @@ func (node *TableOptionCharset) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionCharset) TypeName() string { return "tree.TableOptionCharset" }
-
-func (node *TableOptionCharset) reset() {
-	*node = TableOptionCharset{}
-}
 
 func (node *TableOptionCharset) Free() {
 	reuse.Free[TableOptionCharset](node, nil)
@@ -3075,10 +2362,6 @@ func (node *TableOptionCollate) Format(ctx *FmtCtx) {
 
 func (node TableOptionCollate) TypeName() string { return "tree.TableOptionCollate" }
 
-func (node *TableOptionCollate) reset() {
-	*node = TableOptionCollate{}
-}
-
 func (node *TableOptionCollate) Free() {
 	reuse.Free[TableOptionCollate](node, nil)
 }
@@ -3100,10 +2383,6 @@ func (node *TableOptionAUTOEXTEND_SIZE) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionAUTOEXTEND_SIZE) TypeName() string { return "tree.TableOptionAUTOEXTEND_SIZE" }
-
-func (node *TableOptionAUTOEXTEND_SIZE) reset() {
-	*node = TableOptionAUTOEXTEND_SIZE{}
-}
 
 func (node *TableOptionAUTOEXTEND_SIZE) Free() {
 	reuse.Free[TableOptionAUTOEXTEND_SIZE](node, nil)
@@ -3127,10 +2406,6 @@ func (node *TableOptionAutoIncrement) Format(ctx *FmtCtx) {
 
 func (node TableOptionAutoIncrement) TypeName() string { return "tree.TableOptionAutoIncrement" }
 
-func (node *TableOptionAutoIncrement) reset() {
-	*node = TableOptionAutoIncrement{}
-}
-
 func (node *TableOptionAutoIncrement) Free() {
 	reuse.Free[TableOptionAutoIncrement](node, nil)
 }
@@ -3151,10 +2426,6 @@ func (node *TableOptionComment) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionComment) TypeName() string { return "tree.TableOptionComment" }
-
-func (node *TableOptionComment) reset() {
-	*node = TableOptionComment{}
-}
 
 func (node *TableOptionComment) Free() {
 	reuse.Free[TableOptionComment](node, nil)
@@ -3178,10 +2449,6 @@ func (node *TableOptionAvgRowLength) Format(ctx *FmtCtx) {
 
 func (node TableOptionAvgRowLength) TypeName() string { return "tree.TableOptionAvgRowLength" }
 
-func (node *TableOptionAvgRowLength) reset() {
-	*node = TableOptionAvgRowLength{}
-}
-
 func (node *TableOptionAvgRowLength) Free() {
 	reuse.Free[TableOptionAvgRowLength](node, nil)
 }
@@ -3203,10 +2470,6 @@ func (node *TableOptionChecksum) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionChecksum) TypeName() string { return "tree.TableOptionChecksum" }
-
-func (node *TableOptionChecksum) reset() {
-	*node = TableOptionChecksum{}
-}
 
 func (node *TableOptionChecksum) Free() {
 	reuse.Free[TableOptionChecksum](node, nil)
@@ -3230,10 +2493,6 @@ func (node *TableOptionCompression) Format(ctx *FmtCtx) {
 
 func (node TableOptionCompression) TypeName() string { return "tree.TableOptionCompression" }
 
-func (node *TableOptionCompression) reset() {
-	*node = TableOptionCompression{}
-}
-
 func (node *TableOptionCompression) Free() {
 	reuse.Free[TableOptionCompression](node, nil)
 }
@@ -3255,10 +2514,6 @@ func (node *TableOptionConnection) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionConnection) TypeName() string { return "tree.TableOptionConnection" }
-
-func (node *TableOptionConnection) reset() {
-	*node = TableOptionConnection{}
-}
 
 func (node *TableOptionConnection) Free() {
 	reuse.Free[TableOptionConnection](node, nil)
@@ -3282,10 +2537,6 @@ func (node *TableOptionPassword) Format(ctx *FmtCtx) {
 
 func (node TableOptionPassword) TypeName() string { return "tree.TableOptionPassword" }
 
-func (node *TableOptionPassword) reset() {
-	*node = TableOptionPassword{}
-}
-
 func (node *TableOptionPassword) Free() {
 	reuse.Free[TableOptionPassword](node, nil)
 }
@@ -3307,10 +2558,6 @@ func (node *TableOptionKeyBlockSize) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionKeyBlockSize) TypeName() string { return "tree.TableOptionKeyBlockSize" }
-
-func (node *TableOptionKeyBlockSize) reset() {
-	*node = TableOptionKeyBlockSize{}
-}
 
 func (node *TableOptionKeyBlockSize) Free() {
 	reuse.Free[TableOptionKeyBlockSize](node, nil)
@@ -3334,10 +2581,6 @@ func (node *TableOptionMaxRows) Format(ctx *FmtCtx) {
 
 func (node TableOptionMaxRows) TypeName() string { return "tree.TableOptionMaxRows" }
 
-func (node *TableOptionMaxRows) reset() {
-	*node = TableOptionMaxRows{}
-}
-
 func (node *TableOptionMaxRows) Free() {
 	reuse.Free[TableOptionMaxRows](node, nil)
 }
@@ -3360,10 +2603,6 @@ func (node *TableOptionMinRows) Format(ctx *FmtCtx) {
 
 func (node TableOptionMinRows) TypeName() string { return "tree.TableOptionMinRows" }
 
-func (node *TableOptionMinRows) reset() {
-	*node = TableOptionMinRows{}
-}
-
 func (node *TableOptionMinRows) Free() {
 	reuse.Free[TableOptionMinRows](node, nil)
 }
@@ -3385,10 +2624,6 @@ func (node *TableOptionDelayKeyWrite) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionDelayKeyWrite) TypeName() string { return "tree.TableOptionDelayKeyWrite" }
-
-func (node *TableOptionDelayKeyWrite) reset() {
-	*node = TableOptionDelayKeyWrite{}
-}
 
 func (node *TableOptionDelayKeyWrite) Free() {
 	reuse.Free[TableOptionDelayKeyWrite](node, nil)
@@ -3442,10 +2677,6 @@ func (node *TableOptionRowFormat) Format(ctx *FmtCtx) {
 
 func (node TableOptionRowFormat) TypeName() string { return "tree.TableOptionRowFormat" }
 
-func (node *TableOptionRowFormat) reset() {
-	*node = TableOptionRowFormat{}
-}
-
 func (node *TableOptionRowFormat) Free() {
 	reuse.Free[TableOptionRowFormat](node, nil)
 }
@@ -3466,10 +2697,6 @@ func (node *TableOptionStartTrans) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionStartTrans) TypeName() string { return "tree.TableOptionStartTrans" }
-
-func (node *TableOptionStartTrans) reset() {
-	*node = TableOptionStartTrans{}
-}
 
 func (node *TableOptionStartTrans) Free() {
 	reuse.Free[TableOptionStartTrans](node, nil)
@@ -3493,10 +2720,6 @@ func (node *TableOptionSecondaryEngineAttr) Format(ctx *FmtCtx) {
 
 func (node TableOptionSecondaryEngineAttr) TypeName() string {
 	return "tree.TableOptionSecondaryEngineAttr"
-}
-
-func (node *TableOptionSecondaryEngineAttr) reset() {
-	*node = TableOptionSecondaryEngineAttr{}
 }
 
 func (node *TableOptionSecondaryEngineAttr) Free() {
@@ -3526,10 +2749,6 @@ func (node *TableOptionStatsPersistent) Format(ctx *FmtCtx) {
 
 func (node TableOptionStatsPersistent) TypeName() string { return "tree.TableOptionStatsPersistent" }
 
-func (node *TableOptionStatsPersistent) reset() {
-	*node = TableOptionStatsPersistent{}
-}
-
 func (node *TableOptionStatsPersistent) Free() {
 	reuse.Free[TableOptionStatsPersistent](node, nil)
 }
@@ -3554,10 +2773,6 @@ func (node *TableOptionStatsAutoRecalc) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionStatsAutoRecalc) TypeName() string { return "tree.TableOptionStatsAutoRecalc" }
-
-func (node *TableOptionStatsAutoRecalc) reset() {
-	*node = TableOptionStatsAutoRecalc{}
-}
 
 func (node *TableOptionStatsAutoRecalc) Free() {
 	reuse.Free[TableOptionStatsAutoRecalc](node, nil)
@@ -3584,10 +2799,6 @@ func (node *TableOptionPackKeys) Format(ctx *FmtCtx) {
 
 func (node TableOptionPackKeys) TypeName() string { return "tree.TableOptionPackKeys" }
 
-func (node *TableOptionPackKeys) reset() {
-	*node = TableOptionPackKeys{}
-}
-
 func (node *TableOptionPackKeys) Free() {
 	reuse.Free[TableOptionPackKeys](node, nil)
 }
@@ -3609,10 +2820,6 @@ func (node *TableOptionTablespace) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionTablespace) TypeName() string { return "tree.TableOptionTablespace" }
-
-func (node *TableOptionTablespace) reset() {
-	*node = TableOptionTablespace{}
-}
 
 func (node *TableOptionTablespace) Free() {
 	reuse.Free[TableOptionTablespace](node, nil)
@@ -3637,10 +2844,6 @@ func (node *TableOptionDataDirectory) Format(ctx *FmtCtx) {
 
 func (node TableOptionDataDirectory) TypeName() string { return "tree.TableOptionDataDirectory" }
 
-func (node *TableOptionDataDirectory) reset() {
-	*node = TableOptionDataDirectory{}
-}
-
 func (node *TableOptionDataDirectory) Free() {
 	reuse.Free[TableOptionDataDirectory](node, nil)
 }
@@ -3663,10 +2866,6 @@ func (node *TableOptionIndexDirectory) Format(ctx *FmtCtx) {
 
 func (node TableOptionIndexDirectory) TypeName() string { return "tree.TableOptionIndexDirectory" }
 
-func (node *TableOptionIndexDirectory) reset() {
-	*node = TableOptionIndexDirectory{}
-}
-
 func (node *TableOptionIndexDirectory) Free() {
 	reuse.Free[TableOptionIndexDirectory](node, nil)
 }
@@ -3688,10 +2887,6 @@ func (node *TableOptionStorageMedia) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionStorageMedia) TypeName() string { return "tree.TableOptionStorageMedia" }
-
-func (node *TableOptionStorageMedia) reset() {
-	*node = TableOptionStorageMedia{}
-}
 
 func (node *TableOptionStorageMedia) Free() {
 	reuse.Free[TableOptionStorageMedia](node, nil)
@@ -3720,10 +2915,6 @@ func (node *TableOptionStatsSamplePages) Format(ctx *FmtCtx) {
 
 func (node TableOptionStatsSamplePages) TypeName() string { return "tree.TableOptionStatsSamplePages" }
 
-func (node *TableOptionStatsSamplePages) reset() {
-	*node = TableOptionStatsSamplePages{}
-}
-
 func (node *TableOptionStatsSamplePages) Free() {
 	reuse.Free[TableOptionStatsSamplePages](node, nil)
 }
@@ -3744,10 +2935,6 @@ func (node *TableOptionUnion) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionUnion) TypeName() string { return "tree.TableOptionUnion" }
-
-func (node *TableOptionUnion) reset() {
-	*node = TableOptionUnion{}
-}
 
 func (node *TableOptionUnion) Free() {
 	reuse.Free[TableOptionUnion](node, nil)
@@ -3770,10 +2957,6 @@ func (node *TableOptionEncryption) Format(ctx *FmtCtx) {
 }
 
 func (node TableOptionEncryption) TypeName() string { return "tree.TableOptionEncryption" }
-
-func (node *TableOptionEncryption) reset() {
-	*node = TableOptionEncryption{}
-}
 
 func (node *TableOptionEncryption) Free() {
 	reuse.Free[TableOptionEncryption](node, nil)
@@ -3812,10 +2995,6 @@ func (node *HashType) Format(ctx *FmtCtx) {
 }
 
 func (node HashType) TypeName() string { return "tree.HashType" }
-
-func (node *HashType) reset() {
-	*node = HashType{}
-}
 
 func (node *HashType) Free() {
 	reuse.Free[HashType](node, nil)
@@ -3857,15 +3036,6 @@ func (node *KeyType) Format(ctx *FmtCtx) {
 
 func (node KeyType) TypeName() string { return "tree.KeyType" }
 
-func (node *KeyType) reset() {
-	// if node.ColumnList != nil {
-	// 	for _, item := range node.ColumnList {
-	// 		reuse.Free[UnresolvedName](item, nil)
-	// 	}
-	// }
-	*node = KeyType{}
-}
-
 func (node *KeyType) Free() {
 	reuse.Free[KeyType](node, nil)
 }
@@ -3900,15 +3070,6 @@ func (node *RangeType) Format(ctx *FmtCtx) {
 
 func (node RangeType) TypeName() string { return "tree.RangeType" }
 
-func (node *RangeType) reset() {
-	// if node.ColumnList != nil {
-	// 	for _, item := range node.ColumnList {
-	// 		reuse.Free[UnresolvedName](item, nil)
-	// 	}
-	// }
-	*node = RangeType{}
-}
-
 func (node *RangeType) Free() {
 	reuse.Free[RangeType](node, nil)
 }
@@ -3942,15 +3103,6 @@ func (node *ListType) Format(ctx *FmtCtx) {
 }
 
 func (node ListType) TypeName() string { return "tree.ListType" }
-
-func (node *ListType) reset() {
-	// if node.ColumnList != nil {
-	// 	for _, item := range node.ColumnList {
-	// 		reuse.Free[UnresolvedName](item, nil)
-	// 	}
-	// }
-	*node = ListType{}
-}
 
 func (node *ListType) Free() {
 	reuse.Free[ListType](node, nil)
@@ -4038,10 +3190,6 @@ func (node *ValuesLessThan) Format(ctx *FmtCtx) {
 
 func (node ValuesLessThan) TypeName() string { return "tree.ValuesLessThan" }
 
-func (node *ValuesLessThan) reset() {
-	*node = ValuesLessThan{}
-}
-
 func (node *ValuesLessThan) Free() {
 	reuse.Free[ValuesLessThan](node, nil)
 }
@@ -4064,10 +3212,6 @@ func (node *ValuesIn) Format(ctx *FmtCtx) {
 }
 
 func (node ValuesIn) TypeName() string { return "tree.ValuesIn" }
-
-func (node *ValuesIn) reset() {
-	*node = ValuesIn{}
-}
 
 func (node *ValuesIn) Free() {
 	reuse.Free[ValuesIn](node, nil)
@@ -4115,81 +3259,8 @@ func (node *Partition) Format(ctx *FmtCtx) {
 func (node Partition) TypeName() string { return "tree.Partition" }
 
 func (node *Partition) reset() {
-	if node.Options != nil {
-		for _, item := range node.Options {
-			switch opt := item.(type) {
-			case *TableOptionProperties:
-				opt.Free()
-			case *TableOptionEngine:
-				opt.Free()
-			case *TableOptionEngineAttr:
-				opt.Free()
-			case *TableOptionInsertMethod:
-				opt.Free()
-			case *TableOptionSecondaryEngine:
-				opt.Free()
-			case *TableOptionSecondaryEngineNull:
-				panic("currently not used")
-			case *TableOptionCharset:
-				opt.Free()
-			case *TableOptionCollate:
-				opt.Free()
-			case *TableOptionAUTOEXTEND_SIZE:
-				opt.Free()
-			case *TableOptionAutoIncrement:
-				opt.Free()
-			case *TableOptionComment:
-				opt.Free()
-			case *TableOptionAvgRowLength:
-				opt.Free()
-			case *TableOptionChecksum:
-				opt.Free()
-			case *TableOptionCompression:
-				opt.Free()
-			case *TableOptionConnection:
-				opt.Free()
-			case *TableOptionPassword:
-				opt.Free()
-			case *TableOptionKeyBlockSize:
-				opt.Free()
-			case *TableOptionMaxRows:
-				opt.Free()
-			case *TableOptionMinRows:
-				opt.Free()
-			case *TableOptionDelayKeyWrite:
-				opt.Free()
-			case *TableOptionRowFormat:
-				opt.Free()
-			case *TableOptionStartTrans:
-				opt.Free()
-			case *TableOptionSecondaryEngineAttr:
-				opt.Free()
-			case *TableOptionStatsPersistent:
-				opt.Free()
-			case *TableOptionStatsAutoRecalc:
-				opt.Free()
-			case *TableOptionPackKeys:
-				opt.Free()
-			case *TableOptionTablespace:
-				opt.Free()
-			case *TableOptionDataDirectory:
-				opt.Free()
-			case *TableOptionIndexDirectory:
-				opt.Free()
-			case *TableOptionStorageMedia:
-				opt.Free()
-			case *TableOptionStatsSamplePages:
-				opt.Free()
-			case *TableOptionUnion:
-				opt.Free()
-			case *TableOptionEncryption:
-				opt.Free()
-			default:
-				if opt != nil {
-					panic(fmt.Sprintf("miss Free for %v", item))
-				}
-			}
-		}
+	for _, item := range node.Options {
+		freeTableOption(item)
 	}
 
 	if node.Values != nil {
@@ -4248,81 +3319,8 @@ func (node *SubPartition) Format(ctx *FmtCtx) {
 func (node SubPartition) TypeName() string { return "tree.SubPartition" }
 
 func (node *SubPartition) reset() {
-	if node.Options != nil {
-		for _, item := range node.Options {
-			switch opt := item.(type) {
-			case *TableOptionProperties:
-				opt.Free()
-			case *TableOptionEngine:
-				opt.Free()
-			case *TableOptionEngineAttr:
-				opt.Free()
-			case *TableOptionInsertMethod:
-				opt.Free()
-			case *TableOptionSecondaryEngine:
-				opt.Free()
-			case *TableOptionSecondaryEngineNull:
-				panic("currently not used")
-			case *TableOptionCharset:
-				opt.Free()
-			case *TableOptionCollate:
-				opt.Free()
-			case *TableOptionAUTOEXTEND_SIZE:
-				opt.Free()
-			case *TableOptionAutoIncrement:
-				opt.Free()
-			case *TableOptionComment:
-				opt.Free()
-			case *TableOptionAvgRowLength:
-				opt.Free()
-			case *TableOptionChecksum:
-				opt.Free()
-			case *TableOptionCompression:
-				opt.Free()
-			case *TableOptionConnection:
-				opt.Free()
-			case *TableOptionPassword:
-				opt.Free()
-			case *TableOptionKeyBlockSize:
-				opt.Free()
-			case *TableOptionMaxRows:
-				opt.Free()
-			case *TableOptionMinRows:
-				opt.Free()
-			case *TableOptionDelayKeyWrite:
-				opt.Free()
-			case *TableOptionRowFormat:
-				opt.Free()
-			case *TableOptionStartTrans:
-				opt.Free()
-			case *TableOptionSecondaryEngineAttr:
-				opt.Free()
-			case *TableOptionStatsPersistent:
-				opt.Free()
-			case *TableOptionStatsAutoRecalc:
-				opt.Free()
-			case *TableOptionPackKeys:
-				opt.Free()
-			case *TableOptionTablespace:
-				opt.Free()
-			case *TableOptionDataDirectory:
-				opt.Free()
-			case *TableOptionIndexDirectory:
-				opt.Free()
-			case *TableOptionStorageMedia:
-				opt.Free()
-			case *TableOptionStatsSamplePages:
-				opt.Free()
-			case *TableOptionUnion:
-				opt.Free()
-			case *TableOptionEncryption:
-				opt.Free()
-			default:
-				if opt != nil {
-					panic(fmt.Sprintf("miss Free for %v", item))
-				}
-			}
-		}
+	for _, item := range node.Options {
+		freeTableOption(item)
 	}
 	*node = SubPartition{}
 }
@@ -4360,14 +3358,6 @@ func NewClusterByOption(c []*UnresolvedName) *ClusterByOption {
 }
 
 func (node ClusterByOption) TypeName() string { return "tree.ClusterByOption" }
-
-func (node *ClusterByOption) reset() {
-	// if node.ColumnList != nil {
-	// 	for _, item := range node.ColumnList {
-	// 		reuse.Free[UnresolvedName](item, nil)
-	// 	}
-	// }
-}
 
 func (node *ClusterByOption) Free() {
 	reuse.Free[ClusterByOption](node, nil)
@@ -4647,10 +3637,6 @@ func (node *Role) Format(ctx *FmtCtx) {
 
 func (node Role) TypeName() string { return "tree.Role" }
 
-func (node *Role) reset() {
-	*node = Role{}
-}
-
 func (node *Role) Free() {
 	// reuse.Free[Role](node, nil)
 }
@@ -4735,10 +3721,6 @@ func (node *TlsOptionNone) Format(ctx *FmtCtx) {
 
 func (node TlsOptionNone) TypeName() string { return "tree.TlsOptionNone" }
 
-func (node *TlsOptionNone) reset() {
-	*node = TlsOptionNone{}
-}
-
 func (node *TlsOptionNone) Free() {
 	reuse.Free[TlsOptionNone](node, nil)
 }
@@ -4753,10 +3735,6 @@ func (node *TlsOptionSSL) Format(ctx *FmtCtx) {
 
 func (node TlsOptionSSL) TypeName() string { return "tree.TlsOptionSSL" }
 
-func (node *TlsOptionSSL) reset() {
-	*node = TlsOptionSSL{}
-}
-
 func (node *TlsOptionSSL) Free() {
 	reuse.Free[TlsOptionSSL](node, nil)
 }
@@ -4770,10 +3748,6 @@ func (node *TlsOptionX509) Format(ctx *FmtCtx) {
 }
 
 func (node TlsOptionX509) TypeName() string { return "tree.TlsOptionX509" }
-
-func (node *TlsOptionX509) reset() {
-	*node = TlsOptionX509{}
-}
 
 func (node *TlsOptionX509) Free() {
 	reuse.Free[TlsOptionX509](node, nil)
@@ -4791,10 +3765,6 @@ func (node *TlsOptionCipher) Format(ctx *FmtCtx) {
 
 func (node TlsOptionCipher) TypeName() string { return "tree.TlsOptionCipher" }
 
-func (node *TlsOptionCipher) reset() {
-	*node = TlsOptionCipher{}
-}
-
 func (node *TlsOptionCipher) Free() {
 	reuse.Free[TlsOptionCipher](node, nil)
 }
@@ -4810,10 +3780,6 @@ func (node *TlsOptionIssuer) Format(ctx *FmtCtx) {
 }
 
 func (node TlsOptionIssuer) TypeName() string { return "tree.TlsOptionIssuer" }
-
-func (node *TlsOptionIssuer) reset() {
-	*node = TlsOptionIssuer{}
-}
 
 func (node *TlsOptionIssuer) Free() {
 	reuse.Free[TlsOptionIssuer](node, nil)
@@ -4831,10 +3797,6 @@ func (node *TlsOptionSubject) Format(ctx *FmtCtx) {
 
 func (node TlsOptionSubject) TypeName() string { return "tree.TlsOptionSubject" }
 
-func (node *TlsOptionSubject) reset() {
-	*node = TlsOptionSubject{}
-}
-
 func (node *TlsOptionSubject) Free() {
 	reuse.Free[TlsOptionSubject](node, nil)
 }
@@ -4850,10 +3812,6 @@ func (node *TlsOptionSan) Format(ctx *FmtCtx) {
 }
 
 func (node TlsOptionSan) TypeName() string { return "tree.TlsOptionSan" }
-
-func (node *TlsOptionSan) reset() {
-	*node = TlsOptionSan{}
-}
 
 func (node *TlsOptionSan) Free() {
 	reuse.Free[TlsOptionSan](node, nil)
@@ -4881,10 +3839,6 @@ func (node ResourceOptionMaxQueriesPerHour) TypeName() string {
 	return "tree.ResourceOptionMaxQueriesPerHour"
 }
 
-func (node *ResourceOptionMaxQueriesPerHour) reset() {
-	*node = ResourceOptionMaxQueriesPerHour{}
-}
-
 func (node *ResourceOptionMaxQueriesPerHour) Free() {
 	reuse.Free[ResourceOptionMaxQueriesPerHour](node, nil)
 }
@@ -4901,10 +3855,6 @@ func (node *ResourceOptionMaxUpdatesPerHour) Format(ctx *FmtCtx) {
 
 func (node ResourceOptionMaxUpdatesPerHour) TypeName() string {
 	return "tree.ResourceOptionMaxUpdatesPerHour"
-}
-
-func (node *ResourceOptionMaxUpdatesPerHour) reset() {
-	*node = ResourceOptionMaxUpdatesPerHour{}
 }
 
 func (node *ResourceOptionMaxUpdatesPerHour) Free() {
@@ -4925,10 +3875,6 @@ func (node ResourceOptionMaxConnectionPerHour) TypeName() string {
 	return "tree.ResourceOptionMaxConnectionPerHour"
 }
 
-func (node *ResourceOptionMaxConnectionPerHour) reset() {
-	*node = ResourceOptionMaxConnectionPerHour{}
-}
-
 func (node *ResourceOptionMaxConnectionPerHour) Free() {
 	reuse.Free[ResourceOptionMaxConnectionPerHour](node, nil)
 }
@@ -4947,12 +3893,49 @@ func (node ResourceOptionMaxUserConnections) TypeName() string {
 	return "tree.ResourceOptionMaxUserConnections"
 }
 
-func (node *ResourceOptionMaxUserConnections) reset() {
-	*node = ResourceOptionMaxUserConnections{}
-}
-
 func (node *ResourceOptionMaxUserConnections) Free() {
 	reuse.Free[ResourceOptionMaxUserConnections](node, nil)
+}
+
+func freeUserMiscOption(option UserMiscOption) {
+	switch mt := option.(type) {
+	case *UserMiscOptionPasswordExpireNone:
+		mt.Free()
+	case *UserMiscOptionPasswordExpireDefault:
+		mt.Free()
+	case *UserMiscOptionPasswordExpireNever:
+		mt.Free()
+	case *UserMiscOptionPasswordExpireInterval:
+		mt.Free()
+	case *UserMiscOptionPasswordHistoryDefault:
+		mt.Free()
+	case *UserMiscOptionPasswordHistoryCount:
+		mt.Free()
+	case *UserMiscOptionPasswordReuseIntervalDefault:
+		mt.Free()
+	case *UserMiscOptionPasswordReuseIntervalCount:
+		mt.Free()
+	case *UserMiscOptionPasswordRequireCurrentNone:
+		mt.Free()
+	case *UserMiscOptionPasswordRequireCurrentDefault:
+		mt.Free()
+	case *UserMiscOptionPasswordRequireCurrentOptional:
+		mt.Free()
+	case *UserMiscOptionFailedLoginAttempts:
+		mt.Free()
+	case *UserMiscOptionPasswordLockTimeCount:
+		mt.Free()
+	case *UserMiscOptionPasswordLockTimeUnbounded:
+		mt.Free()
+	case *UserMiscOptionAccountLock:
+		mt.Free()
+	case *UserMiscOptionAccountUnlock:
+		mt.Free()
+	default:
+		if mt != nil {
+			panic(fmt.Sprintf("miss Free for %v", option))
+		}
+	}
 }
 
 type UserMiscOption interface {
@@ -4979,10 +3962,6 @@ func (node UserMiscOptionPasswordExpireNone) TypeName() string {
 	return "tree.UserMiscOptionPasswordExpireNone"
 }
 
-func (node *UserMiscOptionPasswordExpireNone) reset() {
-	*node = UserMiscOptionPasswordExpireNone{}
-}
-
 func (node *UserMiscOptionPasswordExpireNone) Free() {
 	reuse.Free[UserMiscOptionPasswordExpireNone](node, nil)
 }
@@ -5003,10 +3982,6 @@ func (node UserMiscOptionPasswordExpireDefault) TypeName() string {
 	return "tree.UserMiscOptionPasswordExpireDefault"
 }
 
-func (node *UserMiscOptionPasswordExpireDefault) reset() {
-	*node = UserMiscOptionPasswordExpireDefault{}
-}
-
 func (node *UserMiscOptionPasswordExpireDefault) Free() {
 	reuse.Free[UserMiscOptionPasswordExpireDefault](node, nil)
 }
@@ -5025,10 +4000,6 @@ func (node *UserMiscOptionPasswordExpireNever) Format(ctx *FmtCtx) {
 
 func (node UserMiscOptionPasswordExpireNever) TypeName() string {
 	return "tree.UserMiscOptionPasswordExpireNever"
-}
-
-func (node *UserMiscOptionPasswordExpireNever) reset() {
-	*node = UserMiscOptionPasswordExpireNever{}
 }
 
 func (node *UserMiscOptionPasswordExpireNever) Free() {
@@ -5056,10 +4027,6 @@ func (node UserMiscOptionPasswordExpireInterval) TypeName() string {
 	return "tree.UserMiscOptionPasswordExpireInterval"
 }
 
-func (node *UserMiscOptionPasswordExpireInterval) reset() {
-	*node = UserMiscOptionPasswordExpireInterval{}
-}
-
 func (node *UserMiscOptionPasswordExpireInterval) Free() {
 	reuse.Free[UserMiscOptionPasswordExpireInterval](node, nil)
 }
@@ -5078,10 +4045,6 @@ func (node *UserMiscOptionPasswordHistoryDefault) Format(ctx *FmtCtx) {
 
 func (node UserMiscOptionPasswordHistoryDefault) TypeName() string {
 	return "tree.UserMiscOptionPasswordHistoryDefault"
-}
-
-func (node *UserMiscOptionPasswordHistoryDefault) reset() {
-	*node = UserMiscOptionPasswordHistoryDefault{}
 }
 
 func (node *UserMiscOptionPasswordHistoryDefault) Free() {
@@ -5107,10 +4070,6 @@ func (node UserMiscOptionPasswordHistoryCount) TypeName() string {
 	return "tree.UserMiscOptionPasswordHistoryCount"
 }
 
-func (node *UserMiscOptionPasswordHistoryCount) reset() {
-	*node = UserMiscOptionPasswordHistoryCount{}
-}
-
 func (node *UserMiscOptionPasswordHistoryCount) Free() {
 	reuse.Free[UserMiscOptionPasswordHistoryCount](node, nil)
 }
@@ -5129,10 +4088,6 @@ func (node *UserMiscOptionPasswordReuseIntervalDefault) Format(ctx *FmtCtx) {
 
 func (node UserMiscOptionPasswordReuseIntervalDefault) TypeName() string {
 	return "tree.UserMiscOptionPasswordReuseIntervalDefault"
-}
-
-func (node *UserMiscOptionPasswordReuseIntervalDefault) reset() {
-	*node = UserMiscOptionPasswordReuseIntervalDefault{}
 }
 
 func (node *UserMiscOptionPasswordReuseIntervalDefault) Free() {
@@ -5158,10 +4113,6 @@ func (node UserMiscOptionPasswordReuseIntervalCount) TypeName() string {
 	return "tree.UserMiscOptionPasswordReuseIntervalCount"
 }
 
-func (node *UserMiscOptionPasswordReuseIntervalCount) reset() {
-	*node = UserMiscOptionPasswordReuseIntervalCount{}
-}
-
 func (node *UserMiscOptionPasswordReuseIntervalCount) Free() {
 	reuse.Free[UserMiscOptionPasswordReuseIntervalCount](node, nil)
 }
@@ -5180,10 +4131,6 @@ func (node *UserMiscOptionPasswordRequireCurrentNone) Format(ctx *FmtCtx) {
 
 func (node UserMiscOptionPasswordRequireCurrentNone) TypeName() string {
 	return "tree.UserMiscOptionPasswordRequireCurrentNone"
-}
-
-func (node *UserMiscOptionPasswordRequireCurrentNone) reset() {
-	*node = UserMiscOptionPasswordRequireCurrentNone{}
 }
 
 func (node *UserMiscOptionPasswordRequireCurrentNone) Free() {
@@ -5206,10 +4153,6 @@ func (node UserMiscOptionPasswordRequireCurrentDefault) TypeName() string {
 	return "tree.UserMiscOptionPasswordRequireCurrentDefault"
 }
 
-func (node *UserMiscOptionPasswordRequireCurrentDefault) reset() {
-	*node = UserMiscOptionPasswordRequireCurrentDefault{}
-}
-
 func (node *UserMiscOptionPasswordRequireCurrentDefault) Free() {
 	reuse.Free[UserMiscOptionPasswordRequireCurrentDefault](node, nil)
 }
@@ -5228,10 +4171,6 @@ func (node *UserMiscOptionPasswordRequireCurrentOptional) Format(ctx *FmtCtx) {
 
 func (node UserMiscOptionPasswordRequireCurrentOptional) TypeName() string {
 	return "tree.UserMiscOptionPasswordRequireCurrentOptional"
-}
-
-func (node *UserMiscOptionPasswordRequireCurrentOptional) reset() {
-	*node = UserMiscOptionPasswordRequireCurrentOptional{}
 }
 
 func (node *UserMiscOptionPasswordRequireCurrentOptional) Free() {
@@ -5257,10 +4196,6 @@ func (node UserMiscOptionFailedLoginAttempts) TypeName() string {
 	return "tree.UserMiscOptionFailedLoginAttempts"
 }
 
-func (node *UserMiscOptionFailedLoginAttempts) reset() {
-	*node = UserMiscOptionFailedLoginAttempts{}
-}
-
 func (node *UserMiscOptionFailedLoginAttempts) Free() {
 	reuse.Free[UserMiscOptionFailedLoginAttempts](node, nil)
 }
@@ -5284,10 +4219,6 @@ func (node UserMiscOptionPasswordLockTimeCount) TypeName() string {
 	return "tree.UserMiscOptionPasswordLockTimeCount"
 }
 
-func (node *UserMiscOptionPasswordLockTimeCount) reset() {
-	*node = UserMiscOptionPasswordLockTimeCount{}
-}
-
 func (node *UserMiscOptionPasswordLockTimeCount) Free() {
 	reuse.Free[UserMiscOptionPasswordLockTimeCount](node, nil)
 }
@@ -5306,10 +4237,6 @@ func (node *UserMiscOptionPasswordLockTimeUnbounded) Format(ctx *FmtCtx) {
 
 func (node UserMiscOptionPasswordLockTimeUnbounded) TypeName() string {
 	return "tree.UserMiscOptionPasswordLockTimeUnbounded"
-}
-
-func (node *UserMiscOptionPasswordLockTimeUnbounded) reset() {
-	*node = UserMiscOptionPasswordLockTimeUnbounded{}
 }
 
 func (node *UserMiscOptionPasswordLockTimeUnbounded) Free() {
@@ -5335,10 +4262,6 @@ func (node *UserMiscOptionAccountLock) Format(ctx *FmtCtx) {
 
 func (node UserMiscOptionAccountLock) TypeName() string { return "tree.UserMiscOptionAccountLock" }
 
-func (node *UserMiscOptionAccountLock) reset() {
-	*node = UserMiscOptionAccountLock{}
-}
-
 func (node *UserMiscOptionAccountLock) Free() {
 	reuse.Free[UserMiscOptionAccountLock](node, nil)
 }
@@ -5361,10 +4284,6 @@ func NewUserMiscOptionAccountUnlock() *UserMiscOptionAccountUnlock {
 }
 
 func (node UserMiscOptionAccountUnlock) TypeName() string { return "tree.UserMiscOptionAccountUnlock" }
-
-func (node *UserMiscOptionAccountUnlock) reset() {
-	*node = UserMiscOptionAccountUnlock{}
-}
 
 func (node *UserMiscOptionAccountUnlock) Free() {
 	reuse.Free[UserMiscOptionAccountUnlock](node, nil)
@@ -5424,46 +4343,7 @@ func (node *CreateUser) reset() {
 		node.Role.Free()
 	}
 
-	if node.MiscOpt != nil {
-		switch mt := node.MiscOpt.(type) {
-		case *UserMiscOptionPasswordExpireNone:
-			mt.Free()
-		case *UserMiscOptionPasswordExpireDefault:
-			mt.Free()
-		case *UserMiscOptionPasswordExpireNever:
-			mt.Free()
-		case *UserMiscOptionPasswordExpireInterval:
-			mt.Free()
-		case *UserMiscOptionPasswordHistoryDefault:
-			mt.Free()
-		case *UserMiscOptionPasswordHistoryCount:
-			mt.Free()
-		case *UserMiscOptionPasswordReuseIntervalDefault:
-			mt.Free()
-		case *UserMiscOptionPasswordReuseIntervalCount:
-			mt.Free()
-		case *UserMiscOptionPasswordRequireCurrentNone:
-			mt.Free()
-		case *UserMiscOptionPasswordRequireCurrentDefault:
-			mt.Free()
-		case *UserMiscOptionPasswordRequireCurrentOptional:
-			mt.Free()
-		case *UserMiscOptionFailedLoginAttempts:
-			mt.Free()
-		case *UserMiscOptionPasswordLockTimeCount:
-			mt.Free()
-		case *UserMiscOptionPasswordLockTimeUnbounded:
-			mt.Free()
-		case *UserMiscOptionAccountLock:
-			mt.Free()
-		case *UserMiscOptionAccountUnlock:
-			mt.Free()
-		default:
-			if mt != nil {
-				panic(fmt.Sprintf("miss Free for %v", node.MiscOpt))
-			}
-		}
-	}
+	freeUserMiscOption(node.MiscOpt)
 
 	node.CommentOrAttribute.Free()
 	*node = CreateUser{}
@@ -5520,10 +4400,6 @@ func (node *CreateAccount) GetQueryType() string     { return QueryTypeDCL }
 
 func (node CreateAccount) TypeName() string { return "tree.CreateAccount" }
 
-func (node *CreateAccount) reset() {
-	*node = CreateAccount{}
-}
-
 func (node *CreateAccount) Free() {
 	reuse.Free[CreateAccount](node, nil)
 }
@@ -5557,10 +4433,6 @@ func (node *AccountAuthOption) Format(ctx *FmtCtx) {
 }
 
 func (node AccountAuthOption) TypeName() string { return "tree.AccountAuthOption" }
-
-func (node *AccountAuthOption) reset() {
-	*node = AccountAuthOption{}
-}
 
 func (node *AccountAuthOption) Free() {
 	reuse.Free[AccountAuthOption](node, nil)
@@ -5618,10 +4490,6 @@ func (node *AccountIdentified) Format(ctx *FmtCtx) {
 
 func (node AccountIdentified) TypeName() string { return "tree.AccountIdentified" }
 
-func (node *AccountIdentified) reset() {
-	*node = AccountIdentified{}
-}
-
 func (node *AccountIdentified) Free() {
 	// reuse.Free[AccountIdentified](node, nil)
 }
@@ -5672,10 +4540,6 @@ func (node *AccountStatus) Format(ctx *FmtCtx) {
 
 func (node AccountStatus) TypeName() string { return "tree.AccountStatus" }
 
-func (node *AccountStatus) reset() {
-	*node = AccountStatus{}
-}
-
 func (node *AccountStatus) Free() {
 	reuse.Free[AccountStatus](node, nil)
 }
@@ -5698,10 +4562,6 @@ func (node *AccountComment) Format(ctx *FmtCtx) {
 }
 
 func (node AccountComment) TypeName() string { return "tree.AccountComment" }
-
-func (node *AccountComment) reset() {
-	*node = AccountComment{}
-}
 
 func (node *AccountComment) Free() {
 	reuse.Free[AccountComment](node, nil)
@@ -5734,10 +4594,6 @@ func (node *AccountCommentOrAttribute) Format(ctx *FmtCtx) {
 }
 
 func (node AccountCommentOrAttribute) TypeName() string { return "tree.AccountCommentOrAttribute" }
-
-func (node *AccountCommentOrAttribute) reset() {
-	*node = AccountCommentOrAttribute{}
-}
 
 func (node *AccountCommentOrAttribute) Free() {
 	// reuse.Free[AccountCommentOrAttribute](node, nil)
@@ -5919,10 +4775,6 @@ func (node *AttributeVisable) Format(ctx *FmtCtx) {
 }
 
 func (node AttributeVisable) TypeName() string { return "tree.AttributeVisable" }
-
-func (node *AttributeVisable) reset() {
-	*node = AttributeVisable{}
-}
 
 func (node *AttributeVisable) Free() {
 	reuse.Free[AttributeVisable](node, nil)

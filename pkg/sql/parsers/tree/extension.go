@@ -17,17 +17,8 @@ package tree
 import "github.com/matrixorigin/matrixone/pkg/common/reuse"
 
 func init() {
-	reuse.CreatePool[CreateExtension](
-		func() *CreateExtension { return &CreateExtension{} },
-		func(c *CreateExtension) { c.reset() },
-		reuse.DefaultOptions[CreateExtension](), //.
-	) //WithEnableChecker()
-
-	reuse.CreatePool[LoadExtension](
-		func() *LoadExtension { return &LoadExtension{} },
-		func(l *LoadExtension) { l.reset() },
-		reuse.DefaultOptions[LoadExtension](), //.
-	) //WithEnableChecker()
+	registerLeaf[CreateExtension]()
+	registerLeaf[LoadExtension]()
 }
 
 type CreateExtension struct {
@@ -58,10 +49,6 @@ func (node *CreateExtension) Free() {
 	reuse.Free[CreateExtension](node, nil)
 }
 
-func (node *CreateExtension) reset() {
-	*node = CreateExtension{}
-}
-
 func (node CreateExtension) TypeName() string { return "tree.CreateExtension" }
 
 type LoadExtension struct {
@@ -82,10 +69,6 @@ func (node *LoadExtension) Format(ctx *FmtCtx) {
 
 func (node *LoadExtension) Free() {
 	reuse.Free[LoadExtension](node, nil)
-}
-
-func (node *LoadExtension) reset() {
-	*node = LoadExtension{}
 }
 
 func (node LoadExtension) TypeName() string { return "tree.LoadExtension" }

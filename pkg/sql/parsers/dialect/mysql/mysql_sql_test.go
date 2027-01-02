@@ -4408,3 +4408,15 @@ func TestComputedLikeCollateRoundTrip(t *testing.T) {
 		stmt.Free()
 	}
 }
+
+func TestRejectUnsupportedAutoRandom(t *testing.T) {
+	for _, sql := range []string{"create table t (v bigint auto_random)", "alter table t add column v bigint auto_random(5)"} {
+		_, err := ParseOne(context.Background(), sql, 1)
+		require.ErrorContains(t, err, "AUTO_RANDOM")
+	}
+	for _, sql := range []string{"select 1 as auto_random", "create table t (auto_random int)"} {
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err)
+		stmt.Free()
+	}
+}
