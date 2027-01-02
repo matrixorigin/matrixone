@@ -71,10 +71,11 @@ func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 			return n
 		}
 		defer func() {
-			cleanup, stop := context.WithTimeout(context.Background(), time.Minute)
-			defer stop()
+			// Each catalog DDL gets the same independent budget as setup.
 			for _, q := range []string{"drop publication if exists race32900p", "drop account if exists race32900a", "drop account if exists race32900b", "drop account if exists race32900keep", "drop database if exists race32900src"} {
+				cleanup, stop := context.WithTimeout(t.Context(), timeout)
 				_, err := left.ExecContext(cleanup, q)
+				stop()
 				if err != nil {
 					t.Errorf("cleanup %s: %v", q, err)
 				}
