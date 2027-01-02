@@ -2860,46 +2860,77 @@ func TestStDistanceWithMultiGeometries(t *testing.T) {
 		))
 }
 
+type predicateRow struct {
+	left, right string
+	want        bool
+}
+
+func predicateCase(name string, rows []predicateRow) functionCase {
+	left, right := make([]string, len(rows)), make([]string, len(rows))
+	want := make([]bool, len(rows))
+	for i, row := range rows {
+		left[i], right[i], want[i] = row.left, row.right, row.want
+	}
+	return newFunctionCase(name, wantColumn(types.T_bool, want), geometryCol(left...), geometryCol(right...))
+}
+
+type collectionCheck struct {
+	name, left, right string
+	want              bool
+}
+
+func checkCollections(t *testing.T, fn func([]byte, []byte) (bool, error), cases []collectionCheck) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			left := encodeGeometryPayload(tc.left, 0, false)
+			right := encodeGeometryPayload(tc.right, 0, false)
+			got, err := fn(left, right)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestInverseContainmentPredicates(t *testing.T) {
+	inputs := []string{"POINT(0 0)", "POINT(1 1)", "LINESTRING(0 0,1 1)", squareWithHoleWKT, disjointSegmentsWKT, disjointSquaresWKT, pointAndLineWKT}
+	for _, a := range inputs {
+		for _, b := range inputs {
+			x, y := encodeGeometryPayload(a, 0, false), encodeGeometryPayload(b, 0, false)
+			contains, err := geometryContains(x, y)
+			require.NoError(t, err)
+			within, err := geometryWithin(y, x)
+			require.NoError(t, err)
+			require.Equal(t, contains, within, "%s within %s", b, a)
+			covers, err := geometryCovers(x, y)
+			require.NoError(t, err)
+			coveredBy, err := geometryCoveredBy(y, x)
+			require.NoError(t, err)
+			require.Equal(t, covers, coveredBy, "%s covered by %s", b, a)
+		}
+	}
+}
+
 func TestStContains(t *testing.T) {
 	runFunctionCases(t, StContains, []functionCase{
-		newFunctionCase("test st_contains basic",
-			wantColumn(types.T_bool, []bool{true, false, false, false, true, false, true, false, false, true, false, true, false, true, true, true}),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
-			),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(1 1)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(1 0)",
-				"POINT(0 0)",
-				"LINESTRING(0.5 0,1.5 0)",
-				"LINESTRING(0 0,3 0)",
-				"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-				"POINT(1 1)",
-				"POINT(0 1)",
-				"LINESTRING(0.5 0.5,1.5 1.5)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POINT(1 1)",
-			)),
+		predicateCase("test st_contains basic", []predicateRow{
+			{"POINT(0 0)", "POINT(0 0)", true},
+			{"POINT(0 0)", "POINT(1 1)", false},
+			{"POINT(0 0)", "LINESTRING(0 0,2 0)", false},
+			{"POINT(0 0)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"LINESTRING(0 0,2 0)", "POINT(1 0)", true},
+			{"LINESTRING(0 0,2 0)", "POINT(0 0)", false},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(0.5 0,1.5 0)", true},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(0 0,3 0)", false},
+			{"LINESTRING(0 0,2 0)", "POLYGON((0 0,1 0,1 1,0 1,0 0))", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POINT(1 1)", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POINT(0 1)", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "LINESTRING(0.5 0.5,1.5 1.5)", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "LINESTRING(0 0,2 0)", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((0 0,1 0,1 1,0 1,0 0))", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))", "SRID=4326;POINT(1 1)", true},
+		}),
 		newFunctionCase("test st_contains null", wantColumn(types.T_bool, []bool{false}, 0),
 			inputColumn(types.T_geometry, []string{"POLYGON((0 0,10 0,10 10,0 10,0 0))"}, 0),
 			geometryCol("POINT(5 5)")),
@@ -2913,156 +2944,85 @@ func TestStContainsRejectInvalidInput(t *testing.T) {
 		geometryCol("GEOMETRYCOLLECTION("),
 		geometryCol("LINESTRING(0 0,2 0)"))
 	require.ErrorContains(t, err, "invalid geometry payload")
-	requireFunction(t, proc, StContains, wantColumn(types.T_bool, []bool{true, false}),
-		geometryCol(
-			squareWithHoleWKT,
-			squareWithHoleWKT,
-		),
-		geometryCol("POINT(3 3)", "POINT(1.5 1.5)"))
+	predicateCase(t.Name(), []predicateRow{
+		{squareWithHoleWKT, "POINT(3 3)", true},
+		{squareWithHoleWKT, "POINT(1.5 1.5)", false},
+	}).check(t, proc, StContains)
 }
 
 func TestStContainsWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	requireFunction(t, proc, StContains,
-		wantColumn(types.T_bool, []bool{true, true, true, true, true, true, true}),
-		geometryCol(
-			disjointSegmentsWKT,
-			"MULTILINESTRING((0 0,1 0),(1 0,2 0))",
-			disjointSquaresWKT,
-			disjointSquaresWKT,
-			"MULTIPOINT((0 0),(1 1))",
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-		),
-		geometryCol(
-			"POINT(5 0)",
-			"LINESTRING(0 0,2 0)",
-			"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))",
-			"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))",
-			"POINT(1 1)",
-			"MULTIPOINT((0.5 0),(5 0))",
-			"MULTIPOINT((0.5 0.5),(4.5 1))",
-		))
-	requireFunction(t, proc, StContains,
-		wantColumn(types.T_bool, []bool{false, false, false, false, false, false}),
-		geometryCol(
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-			disjointSquaresWKT,
-			"MULTIPOINT((0 0),(1 1))",
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-		),
-		geometryCol(
-			"POINT(0 0)",
-			"LINESTRING(0 0,2 0)",
-			"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-			"POINT(2 2)",
-			"MULTIPOINT((0 0),(5 0))",
-			"MULTIPOINT((0 0),(4.5 1))",
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{disjointSegmentsWKT, "POINT(5 0)", true},
+		{"MULTILINESTRING((0 0,1 0),(1 0,2 0))", "LINESTRING(0 0,2 0)", true},
+		{disjointSquaresWKT, "MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))", true},
+		{disjointSquaresWKT, "MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))", true},
+		{"MULTIPOINT((0 0),(1 1))", "POINT(1 1)", true},
+		{disjointSegmentsWKT, "MULTIPOINT((0.5 0),(5 0))", true},
+		{disjointSquaresWKT, "MULTIPOINT((0.5 0.5),(4.5 1))", true},
+	}).check(t, proc, StContains)
+	predicateCase(t.Name(), []predicateRow{
+		{disjointSegmentsWKT, "POINT(0 0)", false},
+		{disjointSquaresWKT, "LINESTRING(0 0,2 0)", false},
+		{disjointSquaresWKT, "POLYGON((1 0,5 0,5 2,1 2,1 0))", false},
+		{"MULTIPOINT((0 0),(1 1))", "POINT(2 2)", false},
+		{disjointSegmentsWKT, "MULTIPOINT((0 0),(5 0))", false},
+		{disjointSquaresWKT, "MULTIPOINT((0 0),(4.5 1))", false},
+	}).check(t, proc, StContains)
 }
 
 func TestStContainsWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := squareWithHoleWKT
-	requireFunction(t, proc, StContains,
-		wantColumn(types.T_bool, []bool{true, false, false, false}),
-		geometryCol(polygon, polygon, polygon, polygon),
-		geometryCol(
-			"LINESTRING(2.5 2.5,3.5 3.5)",
-			"LINESTRING(-1 1.5,5 1.5)",
-			"LINESTRING(1 1,2 1)",
-			"LINESTRING(1 1.5,2 1.5)",
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{polygon, "LINESTRING(2.5 2.5,3.5 3.5)", true},
+		{polygon, "LINESTRING(-1 1.5,5 1.5)", false},
+		{polygon, "LINESTRING(1 1,2 1)", false},
+		{polygon, "LINESTRING(1 1.5,2 1.5)", false},
+	}).check(t, proc, StContains)
 }
 
 func TestStContainsWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	requireFunction(t, proc, StContains, wantColumn(types.T_bool, []bool{true, false, true}),
-		geometryCol(polygon, polygon, polygon),
-		geometryCol("POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", "POLYGON((1 1,5 1,5 5,1 5,1 1))", polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{polygon, "POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", true},
+		{polygon, "POLYGON((1 1,5 1,5 5,1 5,1 1))", false},
+		{polygon, polygon, true},
+	}).check(t, proc, StContains)
 }
 
 func TestStContainsWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection contains point on member line interior",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))",
-			right: "POINT(3 0)",
-			want:  true,
-		},
-		{
-			name:  "collection contains collection when all members match",
-			left:  pointAndLineWKT,
-			right: "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))",
-			want:  true,
-		},
-		{
-			name:  "collection does not contain uncovered member",
-			left:  pointAndLineWKT,
-			right: "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryContains(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryContains, []collectionCheck{
+		{"collection contains point on member line interior", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))", "POINT(3 0)", true},
+		{"collection contains collection when all members match", pointAndLineWKT, "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))", true},
+		{"collection does not contain uncovered member", pointAndLineWKT, "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))", false},
+	})
 }
 
 func TestStWithin(t *testing.T) {
 	runFunctionCases(t, StWithin, []functionCase{
-		newFunctionCase("test st_within basic",
-			wantColumn(types.T_bool, []bool{true, false, true, false, true, false, false, true, false, true, false, false, false, true, true, true}),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(1 1)",
-				"POINT(1 0)",
-				"POINT(0 0)",
-				"POINT(1 1)",
-				"POINT(0 1)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0.5 0,1.5 0)",
-				"LINESTRING(0 0,3 0)",
-				"LINESTRING(0.5 0.5,1.5 1.5)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-				"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-				"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POINT(1 1)",
-			),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
-			)),
+		predicateCase("test st_within basic", []predicateRow{
+			{"POINT(0 0)", "POINT(0 0)", true},
+			{"POINT(1 1)", "POINT(0 0)", false},
+			{"POINT(1 0)", "LINESTRING(0 0,2 0)", true},
+			{"POINT(0 0)", "LINESTRING(0 0,2 0)", false},
+			{"POINT(1 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"POINT(0 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"LINESTRING(0 0,2 0)", "POINT(0 0)", false},
+			{"LINESTRING(0.5 0,1.5 0)", "LINESTRING(0 0,2 0)", true},
+			{"LINESTRING(0 0,3 0)", "LINESTRING(0 0,2 0)", false},
+			{"LINESTRING(0.5 0.5,1.5 1.5)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"LINESTRING(0 0,2 0)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"POLYGON((0 0,1 0,1 1,0 1,0 0))", "POINT(0 0)", false},
+			{"POLYGON((0 0,1 0,1 1,0 1,0 0))", "LINESTRING(0 0,2 0)", false},
+			{"POLYGON((0 0,1 0,1 1,0 1,0 0))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"SRID=4326;POINT(1 1)", "SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+		}),
 		newFunctionCase("test st_within null", wantColumn(types.T_bool, []bool{false}, 0),
 			inputColumn(types.T_geometry, []string{"POINT(5 5)"}, 0),
 			geometryCol("POLYGON((0 0,10 0,10 10,0 10,0 0))")),
@@ -3075,156 +3035,85 @@ func TestStWithinRejectInvalidInput(t *testing.T) {
 	err := requireFunctionError(t, proc, StWithin, types.T_bool, geometryCol("GEOMETRYCOLLECTION("),
 		geometryCol("POINT(5 5)"))
 	require.ErrorContains(t, err, "invalid geometry payload")
-	requireFunction(t, proc, StWithin, wantColumn(types.T_bool, []bool{true, false}),
-		geometryCol("POINT(3 3)", "POINT(1.5 1.5)"),
-		geometryCol(
-			squareWithHoleWKT,
-			squareWithHoleWKT,
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{"POINT(3 3)", squareWithHoleWKT, true},
+		{"POINT(1.5 1.5)", squareWithHoleWKT, false},
+	}).check(t, proc, StWithin)
 }
 
 func TestStWithinWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	requireFunction(t, proc, StWithin,
-		wantColumn(types.T_bool, []bool{true, true, true, true, true, true, true}),
-		geometryCol(
-			"POINT(5 0)",
-			"LINESTRING(0 0,2 0)",
-			"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))",
-			"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))",
-			"POINT(1 1)",
-			"MULTIPOINT((0.5 0),(5 0))",
-			"MULTIPOINT((0.5 0.5),(4.5 1))",
-		),
-		geometryCol(
-			disjointSegmentsWKT,
-			"MULTILINESTRING((0 0,1 0),(1 0,2 0))",
-			disjointSquaresWKT,
-			disjointSquaresWKT,
-			"MULTIPOINT((0 0),(1 1))",
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-		))
-	requireFunction(t, proc, StWithin,
-		wantColumn(types.T_bool, []bool{false, false, false, false, false, false}),
-		geometryCol(
-			"POINT(0 0)",
-			"LINESTRING(0 0,2 0)",
-			"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-			"POINT(2 2)",
-			"MULTIPOINT((0 0),(5 0))",
-			"MULTIPOINT((0 0),(4.5 1))",
-		),
-		geometryCol(
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-			disjointSquaresWKT,
-			"MULTIPOINT((0 0),(1 1))",
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{"POINT(5 0)", disjointSegmentsWKT, true},
+		{"LINESTRING(0 0,2 0)", "MULTILINESTRING((0 0,1 0),(1 0,2 0))", true},
+		{"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))", disjointSquaresWKT, true},
+		{"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))", disjointSquaresWKT, true},
+		{"POINT(1 1)", "MULTIPOINT((0 0),(1 1))", true},
+		{"MULTIPOINT((0.5 0),(5 0))", disjointSegmentsWKT, true},
+		{"MULTIPOINT((0.5 0.5),(4.5 1))", disjointSquaresWKT, true},
+	}).check(t, proc, StWithin)
+	predicateCase(t.Name(), []predicateRow{
+		{"POINT(0 0)", disjointSegmentsWKT, false},
+		{"LINESTRING(0 0,2 0)", disjointSquaresWKT, false},
+		{"POLYGON((1 0,5 0,5 2,1 2,1 0))", disjointSquaresWKT, false},
+		{"POINT(2 2)", "MULTIPOINT((0 0),(1 1))", false},
+		{"MULTIPOINT((0 0),(5 0))", disjointSegmentsWKT, false},
+		{"MULTIPOINT((0 0),(4.5 1))", disjointSquaresWKT, false},
+	}).check(t, proc, StWithin)
 }
 
 func TestStWithinWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := squareWithHoleWKT
-	requireFunction(t, proc, StWithin,
-		wantColumn(types.T_bool, []bool{true, false, false, false}),
-		geometryCol(
-			"LINESTRING(2.5 2.5,3.5 3.5)",
-			"LINESTRING(-1 1.5,5 1.5)",
-			"LINESTRING(1 1,2 1)",
-			"LINESTRING(1 1.5,2 1.5)",
-		),
-		geometryCol(polygon, polygon, polygon, polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{"LINESTRING(2.5 2.5,3.5 3.5)", polygon, true},
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, false},
+		{"LINESTRING(1 1,2 1)", polygon, false},
+		{"LINESTRING(1 1.5,2 1.5)", polygon, false},
+	}).check(t, proc, StWithin)
 }
 
 func TestStWithinWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	requireFunction(t, proc, StWithin, wantColumn(types.T_bool, []bool{true, false, true}),
-		geometryCol("POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", "POLYGON((1 1,5 1,5 5,1 5,1 1))", polygon),
-		geometryCol(polygon, polygon, polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", polygon, true},
+		{"POLYGON((1 1,5 1,5 5,1 5,1 1))", polygon, false},
+		{polygon, polygon, true},
+	}).check(t, proc, StWithin)
 }
 
 func TestStWithinWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "point within collection member line",
-			left:  "POINT(3 0)",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))",
-			want:  true,
-		},
-		{
-			name:  "collection within collection when all members match",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))",
-			right: pointAndLineWKT,
-			want:  true,
-		},
-		{
-			name:  "collection not within when one member is outside",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))",
-			right: pointAndLineWKT,
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryWithin(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryWithin, []collectionCheck{
+		{"point within collection member line", "POINT(3 0)", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))", true},
+		{"collection within collection when all members match", "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))", pointAndLineWKT, true},
+		{"collection not within when one member is outside", "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))", pointAndLineWKT, false},
+	})
 }
 
 func TestStIntersects(t *testing.T) {
 	runFunctionCases(t, StIntersects, []functionCase{
-		newFunctionCase("test st_intersects basic",
-			wantColumn(types.T_bool, []bool{true, false, true, true, true, true, true, false, true, true, false, true, true, true, true, false}),
-			geometryCol(
-				"POINT(1 1)",
-				"POINT(1 1)",
-				"POINT(1 1)",
-				"LINESTRING(0 0,2 2)",
-				"POINT(0 1)",
-				"LINESTRING(-1 1,3 1)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;LINESTRING(0 0,2 2)",
-				"MULTIPOINT((0 0),(1 1))",
-				"POINT(2 2)",
-				"MULTIPOINT((0 1),(3 3))",
-				"MULTILINESTRING((0 0,2 0),(3 1,5 1))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((3 0,5 0,5 2,3 2,3 0)))",
-				"LINESTRING(4 1,6 1)",
-				disjointSquaresWKT,
-			),
-			geometryCol(
-				"POINT(1 1)",
-				"POINT(2 2)",
-				"LINESTRING(0 0,2 2)",
-				"LINESTRING(0 2,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((2 1,4 1,4 3,2 3,2 1))",
-				"POLYGON((3 3,5 3,5 5,3 5,3 3))",
-				"SRID=4326;POINT(1 1)",
-				"POINT(1 1)",
-				"MULTIPOINT((0 0),(1 1))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(1 -1,1 1)",
-				"POINT(4 1)",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((3 0,5 0,5 2,3 2,3 0)))",
-				"MULTILINESTRING((2.5 3,3.5 3),(2.5 -1,3.5 -1))",
-			)),
+		predicateCase("test st_intersects basic", []predicateRow{
+			{"POINT(1 1)", "POINT(1 1)", true},
+			{"POINT(1 1)", "POINT(2 2)", false},
+			{"POINT(1 1)", "LINESTRING(0 0,2 2)", true},
+			{"LINESTRING(0 0,2 2)", "LINESTRING(0 2,2 0)", true},
+			{"POINT(0 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"LINESTRING(-1 1,3 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((2 1,4 1,4 3,2 3,2 1))", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((3 3,5 3,5 5,3 5,3 3))", false},
+			{"SRID=4326;LINESTRING(0 0,2 2)", "SRID=4326;POINT(1 1)", true},
+			{"MULTIPOINT((0 0),(1 1))", "POINT(1 1)", true},
+			{"POINT(2 2)", "MULTIPOINT((0 0),(1 1))", false},
+			{"MULTIPOINT((0 1),(3 3))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"MULTILINESTRING((0 0,2 0),(3 1,5 1))", "LINESTRING(1 -1,1 1)", true},
+			{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((3 0,5 0,5 2,3 2,3 0)))", "POINT(4 1)", true},
+			{"LINESTRING(4 1,6 1)", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((3 0,5 0,5 2,3 2,3 0)))", true},
+			{disjointSquaresWKT, "MULTILINESTRING((2.5 3,3.5 3),(2.5 -1,3.5 -1))", false},
+		}),
 		newFunctionCase("test st_intersects null", wantColumn(types.T_bool, []bool{false}, 0),
 			inputColumn(types.T_geometry, []string{"POINT(1 1)"}, 0),
 			geometryCol("POINT(1 1)")),
@@ -3238,76 +3127,41 @@ func TestStIntersectsRejectInvalidInput(t *testing.T) {
 		geometryCol("GEOMETRYCOLLECTION("),
 		geometryCol("POINT(1 1)"))
 	require.ErrorContains(t, err, "invalid geometry payload")
-	requireFunction(t, proc, StIntersects, wantColumn(types.T_bool, []bool{true, false}),
-		geometryCol("POINT(3 3)", "POINT(1.5 1.5)"),
-		geometryCol(
-			squareWithHoleWKT,
-			squareWithHoleWKT,
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{"POINT(3 3)", squareWithHoleWKT, true},
+		{"POINT(1.5 1.5)", squareWithHoleWKT, false},
+	}).check(t, proc, StIntersects)
 }
 
 func TestStIntersectsWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := squareWithHoleWKT
-	requireFunction(t, proc, StIntersects,
-		wantColumn(types.T_bool, []bool{true, true, true, false}),
-		geometryCol(
-			"LINESTRING(2.5 2.5,3.5 3.5)",
-			"LINESTRING(-1 1.5,5 1.5)",
-			"LINESTRING(1 1,2 1)",
-			"LINESTRING(1.25 1.5,1.75 1.5)",
-		),
-		geometryCol(polygon, polygon, polygon, polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{"LINESTRING(2.5 2.5,3.5 3.5)", polygon, true},
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, true},
+		{"LINESTRING(1 1,2 1)", polygon, true},
+		{"LINESTRING(1.25 1.5,1.75 1.5)", polygon, false},
+	}).check(t, proc, StIntersects)
 }
 
 func TestStIntersectsWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	requireFunction(t, proc, StIntersects,
-		wantColumn(types.T_bool, []bool{true, true, false}),
-		geometryCol(polygon, polygon, polygon),
-		geometryCol(
-			"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))",
-			"POLYGON((1 1,5 1,5 5,1 5,1 1))",
-			"POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))",
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{polygon, "POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", true},
+		{polygon, "POLYGON((1 1,5 1,5 5,1 5,1 1))", true},
+		{polygon, "POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))", false},
+	}).check(t, proc, StIntersects)
 }
 
 func TestStIntersectsWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection intersects point on member line",
-			left:  pointAndLineWKT,
-			right: "POINT(3 0)",
-			want:  true,
-		},
-		{
-			name:  "point intersects collection",
-			left:  "POINT(3 0)",
-			right: pointAndLineWKT,
-			want:  true,
-		},
-		{
-			name:  "nested collection intersects point",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))",
-			right: "POINT(0 0)",
-			want:  true,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryIntersects(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryIntersects, []collectionCheck{
+		{"collection intersects point on member line", pointAndLineWKT, "POINT(3 0)", true},
+		{"point intersects collection", "POINT(3 0)", pointAndLineWKT, true},
+		{"nested collection intersects point", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))", "POINT(0 0)", true},
+	})
 }
 
 func TestStIntersectsRejectExcessiveGeometryCollectionDepth(t *testing.T) {
@@ -3325,38 +3179,21 @@ func TestStIntersectsRejectExcessiveGeometryCollectionDepth(t *testing.T) {
 
 func TestStDisjoint(t *testing.T) {
 	runFunctionCases(t, StDisjoint, []functionCase{
-		newFunctionCase("test st_disjoint basic",
-			wantColumn(types.T_bool, []bool{true, false, false, false, true, false, false, true, false, false, false, false, true}),
-			geometryCol(
-				"POINT(1 1)",
-				"POINT(1 1)",
-				"POINT(0 1)",
-				"LINESTRING(0 0,2 2)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;LINESTRING(0 0,2 2)",
-				"MULTIPOINT((0 0),(1 1))",
-				"POINT(2 2)",
-				"MULTIPOINT((0 1),(3 3))",
-				"MULTILINESTRING((0 0,2 0),(3 1,5 1))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((3 0,5 0,5 2,3 2,3 0)))",
-				"LINESTRING(4 1,6 1)",
-				disjointSquaresWKT,
-			),
-			geometryCol(
-				"POINT(2 2)",
-				"POINT(1 1)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(0 2,2 0)",
-				"POLYGON((3 3,5 3,5 5,3 5,3 3))",
-				"SRID=4326;POINT(1 1)",
-				"POINT(1 1)",
-				"MULTIPOINT((0 0),(1 1))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(1 -1,1 1)",
-				"POINT(4 1)",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((3 0,5 0,5 2,3 2,3 0)))",
-				"MULTILINESTRING((2.5 3,3.5 3),(2.5 -1,3.5 -1))",
-			)),
+		predicateCase("test st_disjoint basic", []predicateRow{
+			{"POINT(1 1)", "POINT(2 2)", true},
+			{"POINT(1 1)", "POINT(1 1)", false},
+			{"POINT(0 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"LINESTRING(0 0,2 2)", "LINESTRING(0 2,2 0)", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((3 3,5 3,5 5,3 5,3 3))", true},
+			{"SRID=4326;LINESTRING(0 0,2 2)", "SRID=4326;POINT(1 1)", false},
+			{"MULTIPOINT((0 0),(1 1))", "POINT(1 1)", false},
+			{"POINT(2 2)", "MULTIPOINT((0 0),(1 1))", true},
+			{"MULTIPOINT((0 1),(3 3))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"MULTILINESTRING((0 0,2 0),(3 1,5 1))", "LINESTRING(1 -1,1 1)", false},
+			{"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((3 0,5 0,5 2,3 2,3 0)))", "POINT(4 1)", false},
+			{"LINESTRING(4 1,6 1)", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((3 0,5 0,5 2,3 2,3 0)))", false},
+			{disjointSquaresWKT, "MULTILINESTRING((2.5 3,3.5 3),(2.5 -1,3.5 -1))", true},
+		}),
 		newFunctionCase("test st_disjoint null", wantColumn(types.T_bool, []bool{false}, 0),
 			inputColumn(types.T_geometry, []string{"POINT(1 1)"}, 0),
 			geometryCol("POINT(2 2)")),
@@ -3370,117 +3207,63 @@ func TestStDisjointRejectInvalidInput(t *testing.T) {
 		geometryCol("GEOMETRYCOLLECTION("),
 		geometryCol("POINT(1 1)"))
 	require.ErrorContains(t, err, "invalid geometry payload")
-	requireFunction(t, proc, StDisjoint, wantColumn(types.T_bool, []bool{false, true}),
-		geometryCol("POINT(3 3)", "POINT(1.5 1.5)"),
-		geometryCol(
-			squareWithHoleWKT,
-			squareWithHoleWKT,
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{"POINT(3 3)", squareWithHoleWKT, false},
+		{"POINT(1.5 1.5)", squareWithHoleWKT, true},
+	}).check(t, proc, StDisjoint)
 }
 
 func TestStDisjointWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := squareWithHoleWKT
-	requireFunction(t, proc, StDisjoint,
-		wantColumn(types.T_bool, []bool{false, false, false, true}),
-		geometryCol(
-			"LINESTRING(2.5 2.5,3.5 3.5)",
-			"LINESTRING(-1 1.5,5 1.5)",
-			"LINESTRING(1 1,2 1)",
-			"LINESTRING(1.25 1.5,1.75 1.5)",
-		),
-		geometryCol(polygon, polygon, polygon, polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{"LINESTRING(2.5 2.5,3.5 3.5)", polygon, false},
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, false},
+		{"LINESTRING(1 1,2 1)", polygon, false},
+		{"LINESTRING(1.25 1.5,1.75 1.5)", polygon, true},
+	}).check(t, proc, StDisjoint)
 }
 
 func TestStDisjointWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	requireFunction(t, proc, StDisjoint, wantColumn(types.T_bool, []bool{false, false, true}),
-		geometryCol(polygon, polygon, polygon),
-		geometryCol(
-			"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))",
-			"POLYGON((1 1,5 1,5 5,1 5,1 1))",
-			"POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))",
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{polygon, "POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", false},
+		{polygon, "POLYGON((1 1,5 1,5 5,1 5,1 1))", false},
+		{polygon, "POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))", true},
+	}).check(t, proc, StDisjoint)
 }
 
 func TestStDisjointWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection disjoint from outside point",
-			left:  pointAndLineWKT,
-			right: "POINT(1 1)",
-			want:  true,
-		},
-		{
-			name:  "point not disjoint from collection",
-			left:  "POINT(3 0)",
-			right: pointAndLineWKT,
-			want:  false,
-		},
-		{
-			name:  "nested collection not disjoint from point",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))",
-			right: "POINT(0 0)",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryDisjoint(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryDisjoint, []collectionCheck{
+		{"collection disjoint from outside point", pointAndLineWKT, "POINT(1 1)", true},
+		{"point not disjoint from collection", "POINT(3 0)", pointAndLineWKT, false},
+		{"nested collection not disjoint from point", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))", "POINT(0 0)", false},
+	})
 }
 
 func TestStTouches(t *testing.T) {
 	runFunctionCases(t, StTouches, []functionCase{
-		newFunctionCase("test st_touches basic",
-			wantColumn(types.T_bool, []bool{false, false, true, false, true, false, true, false, true, true, false, true, true, false, true, false}),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"POINT(1 0)",
-				"POINT(0 1)",
-				"POINT(1 1)",
-				"LINESTRING(0 0,2 0)",
-				"POINT(0 0)",
-				"SRID=4326;POINT(0 1)",
-				"LINESTRING(-1 0,3 0)",
-				"LINESTRING(-1 1,3 1)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 2)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-			),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(1 1)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(2 0)",
-				"LINESTRING(0 0,1 1,0 0)",
-				"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(2 2,3 2)",
-				"LINESTRING(2 0,2 2)",
-				"LINESTRING(0 2,2 0)",
-				"POLYGON((2 0,4 0,4 2,2 2,2 0))",
-				"POLYGON((1 0,3 0,3 2,1 2,1 0))",
-			)),
+		predicateCase("test st_touches basic", []predicateRow{
+			{"POINT(0 0)", "POINT(0 0)", false},
+			{"POINT(0 0)", "POINT(1 1)", false},
+			{"POINT(0 0)", "LINESTRING(0 0,2 0)", true},
+			{"POINT(1 0)", "LINESTRING(0 0,2 0)", false},
+			{"POINT(0 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"POINT(1 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"LINESTRING(0 0,2 0)", "POINT(2 0)", true},
+			{"POINT(0 0)", "LINESTRING(0 0,1 1,0 0)", false},
+			{"SRID=4326;POINT(0 1)", "SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"LINESTRING(-1 0,3 0)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"LINESTRING(-1 1,3 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "LINESTRING(2 2,3 2)", true},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(2 0,2 2)", true},
+			{"LINESTRING(0 0,2 2)", "LINESTRING(0 2,2 0)", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((2 0,4 0,4 2,2 2,2 0))", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((1 0,3 0,3 2,1 2,1 0))", false},
+		}),
 		newFunctionCase("test st_touches null", wantColumn(types.T_bool, []bool{false}, 0),
 			inputColumn(types.T_geometry, []string{"POINT(0 0)"}, 0),
 			geometryCol("LINESTRING(0 0,2 0)")),
@@ -3498,167 +3281,91 @@ func TestStTouchesRejectInvalidInput(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 
-	requireFunction(t, proc, StTouches, wantColumn(types.T_bool, []bool{true, true, false}),
-		geometryCol("POINT(0 1)", "POINT(1 1.5)", "POINT(3 3)"),
-		geometryCol(
-			squareWithHoleWKT,
-			squareWithHoleWKT,
-			squareWithHoleWKT,
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{"POINT(0 1)", squareWithHoleWKT, true},
+		{"POINT(1 1.5)", squareWithHoleWKT, true},
+		{"POINT(3 3)", squareWithHoleWKT, false},
+	}).check(t, proc, StTouches)
 }
 
 func TestStTouchesWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	requireFunction(t, proc, StTouches,
-		wantColumn(types.T_bool, []bool{true, true, true, true, true, true, true}),
-		geometryCol(
-			disjointSegmentsWKT,
-			"LINESTRING(1 0,3 0)",
-			disjointSquaresWKT,
-			disjointSquaresWKT,
-			"MULTIPOINT((0 0),(3 3))",
-			"LINESTRING(0 0,2 0)",
-			"MULTIPOINT((2 1),(7 7))",
-		),
-		geometryCol(
-			"LINESTRING(2 0,2 2)",
-			"MULTILINESTRING((0 0,1 0),(3 0,4 0))",
-			"POINT(2 1)",
-			"LINESTRING(2 2,3 2)",
-			"LINESTRING(0 0,2 0)",
-			"MULTIPOINT((0 0),(3 3))",
-			disjointSquaresWKT,
-		))
-	requireFunction(t, proc, StTouches,
-		wantColumn(types.T_bool, []bool{false, false, false, false}),
-		geometryCol(
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-			"MULTIPOINT((1 0),(3 3))",
-			"MULTIPOINT((1 1),(7 7))",
-		),
-		geometryCol(
-			"LINESTRING(1 -1,1 1)",
-			"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-			"LINESTRING(0 0,2 0)",
-			disjointSquaresWKT,
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{disjointSegmentsWKT, "LINESTRING(2 0,2 2)", true},
+		{"LINESTRING(1 0,3 0)", "MULTILINESTRING((0 0,1 0),(3 0,4 0))", true},
+		{disjointSquaresWKT, "POINT(2 1)", true},
+		{disjointSquaresWKT, "LINESTRING(2 2,3 2)", true},
+		{"MULTIPOINT((0 0),(3 3))", "LINESTRING(0 0,2 0)", true},
+		{"LINESTRING(0 0,2 0)", "MULTIPOINT((0 0),(3 3))", true},
+		{"MULTIPOINT((2 1),(7 7))", disjointSquaresWKT, true},
+	}).check(t, proc, StTouches)
+	predicateCase(t.Name(), []predicateRow{
+		{disjointSegmentsWKT, "LINESTRING(1 -1,1 1)", false},
+		{disjointSquaresWKT, "POLYGON((1 0,5 0,5 2,1 2,1 0))", false},
+		{"MULTIPOINT((1 0),(3 3))", "LINESTRING(0 0,2 0)", false},
+		{"MULTIPOINT((1 1),(7 7))", disjointSquaresWKT, false},
+	}).check(t, proc, StTouches)
 }
 
 func TestStTouchesWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection touches point at member line endpoint",
-			left:  pointAndLineWKT,
-			right: "POINT(2 0)",
-			want:  true,
-		},
-		{
-			name:  "point touches collection",
-			left:  "POINT(4 0)",
-			right: pointAndLineWKT,
-			want:  true,
-		},
-		{
-			name:  "nested collection touches point",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))",
-			right: "POINT(2 0)",
-			want:  true,
-		},
-		{
-			name:  "collection does not touch point on member interior",
-			left:  pointAndLineWKT,
-			right: "POINT(3 0)",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryTouches(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryTouches, []collectionCheck{
+		{"collection touches point at member line endpoint", pointAndLineWKT, "POINT(2 0)", true},
+		{"point touches collection", "POINT(4 0)", pointAndLineWKT, true},
+		{"nested collection touches point", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))", "POINT(2 0)", true},
+		{"collection does not touch point on member interior", pointAndLineWKT, "POINT(3 0)", false},
+	})
 }
 
 func TestStTouchesWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := squareWithHoleWKT
-	requireFunction(t, proc, StTouches, wantColumn(types.T_bool, []bool{true, true, false}),
-		geometryCol("LINESTRING(1 1,2 1)", "LINESTRING(1 1.5,2 1.5)", "LINESTRING(-1 1.5,5 1.5)"),
-		geometryCol(polygon, polygon, polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{"LINESTRING(1 1,2 1)", polygon, true},
+		{"LINESTRING(1 1.5,2 1.5)", polygon, true},
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, false},
+	}).check(t, proc, StTouches)
 }
 
 func TestStTouchesWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	requireFunction(t, proc, StTouches, wantColumn(types.T_bool, []bool{true, false, false}),
-		geometryCol(polygon, polygon, polygon),
-		geometryCol("POLYGON((2 2.5,3 2.5,3 3.5,2 3.5,2 2.5))", "POLYGON((1 1,5 1,5 5,1 5,1 1))", polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{polygon, "POLYGON((2 2.5,3 2.5,3 3.5,2 3.5,2 2.5))", true},
+		{polygon, "POLYGON((1 1,5 1,5 5,1 5,1 1))", false},
+		{polygon, polygon, false},
+	}).check(t, proc, StTouches)
 }
 
 func TestStCrosses(t *testing.T) {
 	runFunctionCases(t, StCrosses, []functionCase{
-		newFunctionCase("test st_crosses basic",
-			wantColumn(types.T_bool, []bool{false, false, false, false, false, true, false, true, false, false, true, false, false, true, true, true, true, true, false, true, true, true, true}),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(1 1)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POINT(1 1)",
-				"POINT(1 0)",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 2)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(-1 1,3 1)",
-				"LINESTRING(0.5 1,1.5 1)",
-				"LINESTRING(-1 0,3 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;LINESTRING(-1 1,3 1)",
-				"MULTIPOINT((1 0),(3 0))",
-				"LINESTRING(0 0,2 0)",
-				"MULTILINESTRING((0 0,2 2),(3 0,4 0))",
-				"MULTILINESTRING((0 0,2 0),(3 0,4 0))",
-				"LINESTRING(-1 1,3 1)",
-				"MULTILINESTRING((-1 1,3 1),(5 3,6 3))",
-				disjointSquaresWKT,
-				"SRID=4326;MULTILINESTRING((0 0,2 2),(3 0,4 0))",
-			),
-			geometryCol(
-				"POINT(0 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(1 1)",
-				"POLYGON((1 0,3 0,3 2,1 2,1 0))",
-				"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 2,2 0)",
-				"LINESTRING(2 0,2 2)",
-				"LINESTRING(1 0,3 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(-1 1,3 1)",
-				"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(0 0,2 0)",
-				"MULTIPOINT((1 0),(3 0))",
-				"MULTILINESTRING((0 2,2 0),(5 0,6 0))",
-				"LINESTRING(1 0,3 0)",
-				disjointSquaresWKT,
-				disjointSquaresWKT,
-				"LINESTRING(-1 1,3 1)",
-				"SRID=4326;MULTILINESTRING((0 2,2 0),(5 0,6 0))",
-			)),
+		predicateCase("test st_crosses basic", []predicateRow{
+			{"POINT(0 0)", "POINT(0 0)", false},
+			{"POINT(1 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POINT(1 1)", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((1 0,3 0,3 2,1 2,1 0))", false},
+			{"SRID=4326;POINT(1 1)", "SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"POINT(1 0)", "LINESTRING(0 0,2 0)", true},
+			{"POINT(0 0)", "LINESTRING(0 0,2 0)", false},
+			{"LINESTRING(0 0,2 2)", "LINESTRING(0 2,2 0)", true},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(2 0,2 2)", false},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(1 0,3 0)", false},
+			{"LINESTRING(-1 1,3 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"LINESTRING(0.5 1,1.5 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"LINESTRING(-1 0,3 0)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "LINESTRING(-1 1,3 1)", true},
+			{"SRID=4326;LINESTRING(-1 1,3 1)", "SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"MULTIPOINT((1 0),(3 0))", "LINESTRING(0 0,2 0)", true},
+			{"LINESTRING(0 0,2 0)", "MULTIPOINT((1 0),(3 0))", true},
+			{"MULTILINESTRING((0 0,2 2),(3 0,4 0))", "MULTILINESTRING((0 2,2 0),(5 0,6 0))", true},
+			{"MULTILINESTRING((0 0,2 0),(3 0,4 0))", "LINESTRING(1 0,3 0)", false},
+			{"LINESTRING(-1 1,3 1)", disjointSquaresWKT, true},
+			{"MULTILINESTRING((-1 1,3 1),(5 3,6 3))", disjointSquaresWKT, true},
+			{disjointSquaresWKT, "LINESTRING(-1 1,3 1)", true},
+			{"SRID=4326;MULTILINESTRING((0 0,2 2),(3 0,4 0))", "SRID=4326;MULTILINESTRING((0 2,2 0),(5 0,6 0))", true},
+		}),
 		newFunctionCase("test st_crosses null", wantColumn(types.T_bool, []bool{false}, 0),
 			inputColumn(types.T_geometry, []string{"POINT(0 0)"}, 0),
 			geometryCol("LINESTRING(0 0,2 0)")),
@@ -3675,111 +3382,51 @@ func TestStCrossesRejectInvalidInput(t *testing.T) {
 }
 
 func TestStCrossesWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection crosses line via member point",
-			left:  "GEOMETRYCOLLECTION(POINT(1 0),POINT(8 8))",
-			right: "LINESTRING(0 0,2 0)",
-			want:  true,
-		},
-		{
-			name:  "line crosses collection polygon member",
-			left:  "LINESTRING(-1 1,3 1)",
-			right: "GEOMETRYCOLLECTION(POINT(9 9),POLYGON((0 0,2 0,2 2,0 2,0 0)))",
-			want:  true,
-		},
-		{
-			name:  "nested collection crosses multipoint via nested line",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(LINESTRING(0 0,2 0)),POINT(8 8))",
-			right: "MULTIPOINT((1 0),(3 0))",
-			want:  true,
-		},
-		{
-			name:  "collection does not cross line at endpoint touch",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),POINT(8 8))",
-			right: "LINESTRING(0 0,2 0)",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryCrosses(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryCrosses, []collectionCheck{
+		{"collection crosses line via member point", "GEOMETRYCOLLECTION(POINT(1 0),POINT(8 8))", "LINESTRING(0 0,2 0)", true},
+		{"line crosses collection polygon member", "LINESTRING(-1 1,3 1)", "GEOMETRYCOLLECTION(POINT(9 9),POLYGON((0 0,2 0,2 2,0 2,0 0)))", true},
+		{"nested collection crosses multipoint via nested line", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(LINESTRING(0 0,2 0)),POINT(8 8))", "MULTIPOINT((1 0),(3 0))", true},
+		{"collection does not cross line at endpoint touch", "GEOMETRYCOLLECTION(POINT(0 0),POINT(8 8))", "LINESTRING(0 0,2 0)", false},
+	})
 }
 
 func TestStCrossesWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := squareWithHoleWKT
-	requireFunction(t, proc, StCrosses,
-		wantColumn(types.T_bool, []bool{true, false, false, false}),
-		geometryCol(
-			"LINESTRING(-1 1.5,5 1.5)",
-			"LINESTRING(2.5 2.5,3.5 3.5)",
-			"LINESTRING(1 1,2 1)",
-			"LINESTRING(1 1.5,2 1.5)",
-		),
-		geometryCol(polygon, polygon, polygon, polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, true},
+		{"LINESTRING(2.5 2.5,3.5 3.5)", polygon, false},
+		{"LINESTRING(1 1,2 1)", polygon, false},
+		{"LINESTRING(1 1.5,2 1.5)", polygon, false},
+	}).check(t, proc, StCrosses)
 }
 
 func TestStOverlaps(t *testing.T) {
 	runFunctionCases(t, StOverlaps, []functionCase{
-		newFunctionCase("test st_overlaps basic",
-			wantColumn(types.T_bool, []bool{false, false, false, false, false, false, false, true, false, false, false, false, true, true, true, true, false, false, false, true, false}),
-			geometryCol(
-				"POINT(1 1)",
-				"POINT(1 1)",
-				"POINT(1 1)",
-				"LINESTRING(0 0,3 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(-1 1,3 1)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(0 0,3 0)",
-				"LINESTRING(0 0,3 0)",
-				"LINESTRING(0 0,4 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 2)",
-				"LINESTRING(0 0,2 0,3 1)",
-				"LINESTRING(3 0,0 0)",
-				"SRID=4326;LINESTRING(0 0,3 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,4 0,4 4,0 4,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POINT(1 1)",
-			),
-			geometryCol(
-				"POINT(1 1)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(1 1)",
-				"POINT(1 1)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"LINESTRING(-1 1,3 1)",
-				"LINESTRING(1 0,4 0)",
-				"LINESTRING(0 0,3 0)",
-				"LINESTRING(1 0,3 0)",
-				"LINESTRING(2 0,4 0)",
-				"LINESTRING(0 2,2 0)",
-				"LINESTRING(1 0,3 0,4 -1)",
-				"LINESTRING(1 0,4 0)",
-				"SRID=4326;LINESTRING(1 0,4 0)",
-				"POLYGON((1 0,3 0,3 2,1 2,1 0))",
-				"POLYGON((2 0,4 0,4 2,2 2,2 0))",
-				"POLYGON((1 1,3 1,3 3,1 3,1 1))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POLYGON((1 0,3 0,3 2,1 2,1 0))",
-				"SRID=4326;POINT(1 1)",
-			)),
+		predicateCase("test st_overlaps basic", []predicateRow{
+			{"POINT(1 1)", "POINT(1 1)", false},
+			{"POINT(1 1)", "LINESTRING(0 0,2 0)", false},
+			{"POINT(1 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"LINESTRING(0 0,3 0)", "POINT(1 1)", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POINT(1 1)", false},
+			{"LINESTRING(-1 1,3 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "LINESTRING(-1 1,3 1)", false},
+			{"LINESTRING(0 0,3 0)", "LINESTRING(1 0,4 0)", true},
+			{"LINESTRING(0 0,3 0)", "LINESTRING(0 0,3 0)", false},
+			{"LINESTRING(0 0,4 0)", "LINESTRING(1 0,3 0)", false},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(2 0,4 0)", false},
+			{"LINESTRING(0 0,2 2)", "LINESTRING(0 2,2 0)", false},
+			{"LINESTRING(0 0,2 0,3 1)", "LINESTRING(1 0,3 0,4 -1)", true},
+			{"LINESTRING(3 0,0 0)", "LINESTRING(1 0,4 0)", true},
+			{"SRID=4326;LINESTRING(0 0,3 0)", "SRID=4326;LINESTRING(1 0,4 0)", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((1 0,3 0,3 2,1 2,1 0))", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((2 0,4 0,4 2,2 2,2 0))", false},
+			{"POLYGON((0 0,4 0,4 4,0 4,0 0))", "POLYGON((1 1,3 1,3 3,1 3,1 1))", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))", "SRID=4326;POLYGON((1 0,3 0,3 2,1 2,1 0))", true},
+			{"SRID=4326;POINT(1 1)", "SRID=4326;POINT(1 1)", false},
+		}),
 		newFunctionCase("test st_overlaps null", wantColumn(types.T_bool, []bool{false}, 0),
 			inputColumn(types.T_geometry, []string{"LINESTRING(0 0,3 0)"}, 0),
 			geometryCol("LINESTRING(1 0,4 0)")),
@@ -3798,152 +3445,71 @@ func TestStOverlapsRejectInvalidInput(t *testing.T) {
 func TestStOverlapsWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	requireFunction(t, proc, StOverlaps,
-		wantColumn(types.T_bool, []bool{true, true, true, true, true}),
-		geometryCol(
-			"MULTILINESTRING((0 0,3 0),(4 0,5 0))",
-			"LINESTRING(0 0,5 0)",
-			disjointSquaresWKT,
-			"MULTIPOINT((0 0),(1 1))",
-			"MULTIPOINT((0 0),(2 2),(4 4))",
-		),
-		geometryCol(
-			"LINESTRING(1 0,4 0)",
-			"MULTILINESTRING((1 0,3 0),(6 0,7 0))",
-			"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-			"MULTIPOINT((1 1),(2 2))",
-			"MULTIPOINT((2 2),(3 3),(4 4))",
-		))
-	requireFunction(t, proc, StOverlaps,
-		wantColumn(types.T_bool, []bool{false, false, false, false, false, false}),
-		geometryCol(
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-			"POINT(1 1)",
-			"MULTIPOINT((0 0),(1 1))",
-			"MULTIPOINT((0 0),(1 1),(2 2))",
-			"MULTIPOINT((0 0),(1 1))",
-		),
-		geometryCol(
-			"MULTILINESTRING((2 0,4 0),(6 0,8 0))",
-			"POLYGON((-1 -1,7 -1,7 3,-1 3,-1 -1))",
-			"MULTIPOINT((1 1),(2 2))",
-			"POINT(1 1)",
-			"MULTIPOINT((1 1),(2 2))",
-			"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{"MULTILINESTRING((0 0,3 0),(4 0,5 0))", "LINESTRING(1 0,4 0)", true},
+		{"LINESTRING(0 0,5 0)", "MULTILINESTRING((1 0,3 0),(6 0,7 0))", true},
+		{disjointSquaresWKT, "POLYGON((1 0,5 0,5 2,1 2,1 0))", true},
+		{"MULTIPOINT((0 0),(1 1))", "MULTIPOINT((1 1),(2 2))", true},
+		{"MULTIPOINT((0 0),(2 2),(4 4))", "MULTIPOINT((2 2),(3 3),(4 4))", true},
+	}).check(t, proc, StOverlaps)
+	predicateCase(t.Name(), []predicateRow{
+		{disjointSegmentsWKT, "MULTILINESTRING((2 0,4 0),(6 0,8 0))", false},
+		{disjointSquaresWKT, "POLYGON((-1 -1,7 -1,7 3,-1 3,-1 -1))", false},
+		{"POINT(1 1)", "MULTIPOINT((1 1),(2 2))", false},
+		{"MULTIPOINT((0 0),(1 1))", "POINT(1 1)", false},
+		{"MULTIPOINT((0 0),(1 1),(2 2))", "MULTIPOINT((1 1),(2 2))", false},
+		{"MULTIPOINT((0 0),(1 1))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+	}).check(t, proc, StOverlaps)
 }
 
 func TestStOverlapsWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection overlaps line through member line",
-			left:  "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))",
-			right: "LINESTRING(1 0,4 0)",
-			want:  true,
-		},
-		{
-			name:  "collection overlaps collection through member lines",
-			left:  "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))",
-			right: "GEOMETRYCOLLECTION(LINESTRING(1 0,4 0),POINT(9 9))",
-			want:  true,
-		},
-		{
-			name:  "nested collection overlaps multipoint through member multipoint",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(MULTIPOINT((0 0),(1 1))),POINT(8 8))",
-			right: "MULTIPOINT((1 1),(2 2))",
-			want:  true,
-		},
-		{
-			name:  "collection does not overlap equal member line",
-			left:  "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))",
-			right: "LINESTRING(0 0,3 0)",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryOverlaps(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryOverlaps, []collectionCheck{
+		{"collection overlaps line through member line", "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))", "LINESTRING(1 0,4 0)", true},
+		{"collection overlaps collection through member lines", "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))", "GEOMETRYCOLLECTION(LINESTRING(1 0,4 0),POINT(9 9))", true},
+		{"nested collection overlaps multipoint through member multipoint", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(MULTIPOINT((0 0),(1 1))),POINT(8 8))", "MULTIPOINT((1 1),(2 2))", true},
+		{"collection does not overlap equal member line", "GEOMETRYCOLLECTION(LINESTRING(0 0,3 0),POINT(8 8))", "LINESTRING(0 0,3 0)", false},
+	})
 }
 
 func TestStOverlapsWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	requireFunction(t, proc, StOverlaps, wantColumn(types.T_bool, []bool{true, false, false}),
-		geometryCol(polygon, polygon, polygon),
-		geometryCol(
-			"POLYGON((3 1,5 1,5 5,3 5,3 1))",
-			"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))",
-			"POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))",
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{polygon, "POLYGON((3 1,5 1,5 5,3 5,3 1))", true},
+		{polygon, "POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", false},
+		{polygon, "POLYGON((2.25 2.25,3.75 2.25,3.75 3.75,2.25 3.75,2.25 2.25))", false},
+	}).check(t, proc, StOverlaps)
 }
 
 func TestStEquals(t *testing.T) {
 	runFunctionCases(t, StEquals, []functionCase{
-		newFunctionCase("test st_equals basic",
-			wantColumn(types.T_bool, []bool{true, false, false, false, false, true, true, true, false, false, false, true, false, true, true, false, false, true, false, false, true, false, false, true}),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"MULTIPOINT((0 0),(1 1))",
-				"MULTIPOINT((0 0),(1 1))",
-				"POINT(0 0)",
-				"MULTILINESTRING((0 0,2 0))",
-				"MULTILINESTRING((0 0,2 0),(3 0,4 0))",
-				"LINESTRING(0 0,2 0)",
-				disjointSquaresWKT,
-				disjointSquaresWKT,
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;MULTIPOINT((0 0),(1 1))",
-			),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(1 1)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(2 0,0 0)",
-				"LINESTRING(0 0,1 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((2 0,2 2,0 2,0 0,2 0))",
-				"POLYGON((1 0,3 0,3 2,1 2,1 0))",
-				"SRID=4326;POLYGON((2 0,2 2,0 2,0 0,2 0))",
-				"MULTIPOINT((1 1),(0 0))",
-				"MULTIPOINT((0 0),(2 2))",
-				"MULTIPOINT((0 0))",
-				"MULTILINESTRING((0 0,1 0),(1 0,2 0))",
-				"MULTILINESTRING((0 0,2 0),(3 1,4 1))",
-				"MULTILINESTRING((0 0,2 0))",
-				"MULTIPOLYGON(((4 0,6 0,6 2,4 2,4 0)),((0 0,2 0,2 2,0 2,0 0)))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 1,6 1,6 3,4 3,4 1)))",
-				"MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)))",
-				"SRID=4326;MULTIPOINT((1 1),(0 0))",
-			)),
+		predicateCase("test st_equals basic", []predicateRow{
+			{"POINT(0 0)", "POINT(0 0)", true},
+			{"POINT(0 0)", "POINT(1 1)", false},
+			{"POINT(0 0)", "LINESTRING(0 0,2 0)", false},
+			{"POINT(0 0)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"LINESTRING(0 0,2 0)", "POINT(0 0)", false},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(0 0,2 0)", true},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(2 0,0 0)", true},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(0 0,1 0,2 0)", true},
+			{"LINESTRING(0 0,2 0)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POINT(0 0)", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "LINESTRING(0 0,2 0)", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((2 0,2 2,0 2,0 0,2 0))", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((1 0,3 0,3 2,1 2,1 0))", false},
+			{"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))", "SRID=4326;POLYGON((2 0,2 2,0 2,0 0,2 0))", true},
+			{"MULTIPOINT((0 0),(1 1))", "MULTIPOINT((1 1),(0 0))", true},
+			{"MULTIPOINT((0 0),(1 1))", "MULTIPOINT((0 0),(2 2))", false},
+			{"POINT(0 0)", "MULTIPOINT((0 0))", false},
+			{"MULTILINESTRING((0 0,2 0))", "MULTILINESTRING((0 0,1 0),(1 0,2 0))", true},
+			{"MULTILINESTRING((0 0,2 0),(3 0,4 0))", "MULTILINESTRING((0 0,2 0),(3 1,4 1))", false},
+			{"LINESTRING(0 0,2 0)", "MULTILINESTRING((0 0,2 0))", false},
+			{disjointSquaresWKT, "MULTIPOLYGON(((4 0,6 0,6 2,4 2,4 0)),((0 0,2 0,2 2,0 2,0 0)))", true},
+			{disjointSquaresWKT, "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 1,6 1,6 3,4 3,4 1)))", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)))", false},
+			{"SRID=4326;MULTIPOINT((0 0),(1 1))", "SRID=4326;MULTIPOINT((1 1),(0 0))", true},
+		}),
 		newFunctionCase("test st_equals null", wantColumn(types.T_bool, []bool{false}, 0),
 			inputColumn(types.T_geometry, []string{"POINT(0 0)"}, 0),
 			geometryCol("POINT(0 0)")),
@@ -3960,99 +3526,45 @@ func TestStEqualsRejectInvalidInput(t *testing.T) {
 }
 
 func TestStEqualsWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection equals reordered collection",
-			left:  pointAndLineWKT,
-			right: "GEOMETRYCOLLECTION(LINESTRING(2 0,4 0),POINT(0 0))",
-			want:  true,
-		},
-		{
-			name:  "collection not equal when member differs",
-			left:  pointAndLineWKT,
-			right: "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))",
-			want:  false,
-		},
-		{
-			name:  "collection not equal to simple geometry",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0))",
-			right: "POINT(0 0)",
-			want:  false,
-		},
-		{
-			name:  "nested collections equal when matching items reorder",
-			left:  "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))",
-			right: "GEOMETRYCOLLECTION(LINESTRING(2 0,4 0),GEOMETRYCOLLECTION(POINT(0 0)))",
-			want:  true,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryEquals(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryEquals, []collectionCheck{
+		{"collection equals reordered collection", pointAndLineWKT, "GEOMETRYCOLLECTION(LINESTRING(2 0,4 0),POINT(0 0))", true},
+		{"collection not equal when member differs", pointAndLineWKT, "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))", false},
+		{"collection not equal to simple geometry", "GEOMETRYCOLLECTION(POINT(0 0))", "POINT(0 0)", false},
+		{"nested collections equal when matching items reorder", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0)),LINESTRING(2 0,4 0))", "GEOMETRYCOLLECTION(LINESTRING(2 0,4 0),GEOMETRYCOLLECTION(POINT(0 0)))", true},
+	})
 }
 
 func TestStEqualsWithPolygonHoles(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	requireFunction(t, proc, StEquals, wantColumn(types.T_bool, []bool{true, false, false}),
-		geometryCol(polygon, polygon, polygon),
-		geometryCol(
-			polygon,
-			"POLYGON((0 0,6 0,6 6,0 6,0 0))",
-			"POLYGON((0 0,6 0,6 6,0 6,0 0),(1 1,2 1,2 2,1 2,1 1))",
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{polygon, polygon, true},
+		{polygon, "POLYGON((0 0,6 0,6 6,0 6,0 0))", false},
+		{polygon, "POLYGON((0 0,6 0,6 6,0 6,0 0),(1 1,2 1,2 2,1 2,1 1))", false},
+	}).check(t, proc, StEquals)
 }
 
 func TestStCovers(t *testing.T) {
 	runFunctionCases(t, StCovers, []functionCase{
-		newFunctionCase("test st_covers basic",
-			wantColumn(types.T_bool, []bool{true, false, false, false, true, true, false, false, true, true, true, true, false, true, true, true}),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
-			),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(1 1)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(2 0)",
-				"LINESTRING(0.5 0,1.5 0)",
-				"LINESTRING(0 0,3 0)",
-				"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-				"POINT(1 1)",
-				"POINT(0 1)",
-				"LINESTRING(0.5 0.5,1.5 1.5)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(-1 1,1 1)",
-				"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;LINESTRING(0 0,2 0)",
-			)),
+		predicateCase("test st_covers basic", []predicateRow{
+			{"POINT(0 0)", "POINT(0 0)", true},
+			{"POINT(0 0)", "POINT(1 1)", false},
+			{"POINT(0 0)", "LINESTRING(0 0,2 0)", false},
+			{"POINT(0 0)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"LINESTRING(0 0,2 0)", "POINT(2 0)", true},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(0.5 0,1.5 0)", true},
+			{"LINESTRING(0 0,2 0)", "LINESTRING(0 0,3 0)", false},
+			{"LINESTRING(0 0,2 0)", "POLYGON((0 0,1 0,1 1,0 1,0 0))", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POINT(1 1)", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POINT(0 1)", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "LINESTRING(0.5 0.5,1.5 1.5)", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "LINESTRING(0 0,2 0)", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "LINESTRING(-1 1,1 1)", false},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((0 0,1 0,1 1,0 1,0 0))", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))", "SRID=4326;LINESTRING(0 0,2 0)", true},
+		}),
 		newFunctionCase("test st_covers null", wantColumn(types.T_bool, []bool{false}, 0),
 			inputColumn(types.T_geometry, []string{"POINT(0 0)"}, 0),
 			geometryCol("POINT(0 0)")),
@@ -4065,151 +3577,83 @@ func TestStCoversRejectInvalidInput(t *testing.T) {
 	err := requireFunctionError(t, proc, StCovers, types.T_bool, geometryCol("GEOMETRYCOLLECTION("),
 		geometryCol("LINESTRING(0 0,2 0)"))
 	require.ErrorContains(t, err, "invalid geometry payload")
-	requireFunction(t, proc, StCovers, wantColumn(types.T_bool, []bool{true, false, true}),
-		geometryCol(
-			squareWithHoleWKT,
-			squareWithHoleWKT,
-			squareWithHoleWKT,
-		),
-		geometryCol("POINT(3 3)", "POINT(1.5 1.5)", "POINT(1 1.5)"))
+	predicateCase(t.Name(), []predicateRow{
+		{squareWithHoleWKT, "POINT(3 3)", true},
+		{squareWithHoleWKT, "POINT(1.5 1.5)", false},
+		{squareWithHoleWKT, "POINT(1 1.5)", true},
+	}).check(t, proc, StCovers)
 }
 
 func TestStCoversWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	requireFunction(t, proc, StCovers,
-		wantColumn(types.T_bool, []bool{true, true, true, true, true, true, true}),
-		geometryCol(
-			"MULTILINESTRING((0 0,1 0),(1 0,2 0))",
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-			disjointSquaresWKT,
-			"MULTIPOINT((0 0),(1 1))",
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-		),
-		geometryCol(
-			"LINESTRING(0 0,2 0)",
-			"POINT(5 0)",
-			"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))",
-			"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))",
-			"POINT(1 1)",
-			"MULTIPOINT((0 0),(5 0))",
-			"MULTIPOINT((0 0),(4.5 1))",
-		))
-	requireFunction(t, proc, StCovers,
-		wantColumn(types.T_bool, []bool{false, false, false, false, false}),
-		geometryCol(
-			"MULTILINESTRING((0 0,1 0),(2 0,3 0))",
-			disjointSquaresWKT,
-			"MULTIPOINT((0 0),(1 1))",
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-		),
-		geometryCol(
-			"LINESTRING(0 0,3 0)",
-			"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-			"POINT(2 2)",
-			"MULTIPOINT((0 0),(3 0))",
-			"MULTIPOINT((0 0),(3 0))",
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{"MULTILINESTRING((0 0,1 0),(1 0,2 0))", "LINESTRING(0 0,2 0)", true},
+		{disjointSegmentsWKT, "POINT(5 0)", true},
+		{disjointSquaresWKT, "MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))", true},
+		{disjointSquaresWKT, "MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))", true},
+		{"MULTIPOINT((0 0),(1 1))", "POINT(1 1)", true},
+		{disjointSegmentsWKT, "MULTIPOINT((0 0),(5 0))", true},
+		{disjointSquaresWKT, "MULTIPOINT((0 0),(4.5 1))", true},
+	}).check(t, proc, StCovers)
+	predicateCase(t.Name(), []predicateRow{
+		{"MULTILINESTRING((0 0,1 0),(2 0,3 0))", "LINESTRING(0 0,3 0)", false},
+		{disjointSquaresWKT, "POLYGON((1 0,5 0,5 2,1 2,1 0))", false},
+		{"MULTIPOINT((0 0),(1 1))", "POINT(2 2)", false},
+		{disjointSegmentsWKT, "MULTIPOINT((0 0),(3 0))", false},
+		{disjointSquaresWKT, "MULTIPOINT((0 0),(3 0))", false},
+	}).check(t, proc, StCovers)
 }
 
 func TestStCoversWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := squareWithHoleWKT
-	requireFunction(t, proc, StCovers,
-		wantColumn(types.T_bool, []bool{true, false, true, false}),
-		geometryCol(polygon, polygon, polygon, polygon),
-		geometryCol(
-			"LINESTRING(2.5 2.5,3.5 3.5)",
-			"LINESTRING(-1 1.5,5 1.5)",
-			"LINESTRING(1 1,2 1)",
-			"LINESTRING(1 1.5,2 1.5)",
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{polygon, "LINESTRING(2.5 2.5,3.5 3.5)", true},
+		{polygon, "LINESTRING(-1 1.5,5 1.5)", false},
+		{polygon, "LINESTRING(1 1,2 1)", true},
+		{polygon, "LINESTRING(1 1.5,2 1.5)", false},
+	}).check(t, proc, StCovers)
 }
 
 func TestStCoversWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	requireFunction(t, proc, StCovers, wantColumn(types.T_bool, []bool{true, false, true}),
-		geometryCol(polygon, polygon, polygon),
-		geometryCol("POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", "POLYGON((1 1,5 1,5 5,1 5,1 1))", polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{polygon, "POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", true},
+		{polygon, "POLYGON((1 1,5 1,5 5,1 5,1 1))", false},
+		{polygon, polygon, true},
+	}).check(t, proc, StCovers)
 }
 
 func TestStCoversWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "collection covers point on member line",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))",
-			right: "POINT(3 0)",
-			want:  true,
-		},
-		{
-			name:  "collection covers collection when all members match",
-			left:  pointAndLineWKT,
-			right: "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))",
-			want:  true,
-		},
-		{
-			name:  "collection does not cover uncovered member",
-			left:  pointAndLineWKT,
-			right: "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))",
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryCovers(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryCovers, []collectionCheck{
+		{"collection covers point on member line", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))", "POINT(3 0)", true},
+		{"collection covers collection when all members match", pointAndLineWKT, "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))", true},
+		{"collection does not cover uncovered member", pointAndLineWKT, "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))", false},
+	})
 }
 
 func TestStCoveredBy(t *testing.T) {
 	runFunctionCases(t, StCoveredBy, []functionCase{
-		newFunctionCase("test st_coveredby basic",
-			wantColumn(types.T_bool, []bool{true, false, true, true, false, false, true, true, false, false, false, true, true, true}),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(1 1)",
-				"POINT(2 0)",
-				"POINT(0 1)",
-				"POINT(3 3)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(0.5 0,1.5 0)",
-				"LINESTRING(0 0,2 0)",
-				"LINESTRING(-1 1,1 1)",
-				"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-				"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-				"POLYGON((0 0,1 0,1 1,0 1,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POINT(0 1)",
-			),
-			geometryCol(
-				"POINT(0 0)",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POINT(0 0)",
-				"LINESTRING(0 0,2 0)",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"POLYGON((0 0,2 0,2 2,0 2,0 0))",
-				"SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))",
-			)),
+		predicateCase("test st_coveredby basic", []predicateRow{
+			{"POINT(0 0)", "POINT(0 0)", true},
+			{"POINT(1 1)", "POINT(0 0)", false},
+			{"POINT(2 0)", "LINESTRING(0 0,2 0)", true},
+			{"POINT(0 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"POINT(3 3)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"LINESTRING(0 0,2 0)", "POINT(0 0)", false},
+			{"LINESTRING(0.5 0,1.5 0)", "LINESTRING(0 0,2 0)", true},
+			{"LINESTRING(0 0,2 0)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"LINESTRING(-1 1,1 1)", "POLYGON((0 0,2 0,2 2,0 2,0 0))", false},
+			{"POLYGON((0 0,1 0,1 1,0 1,0 0))", "POINT(0 0)", false},
+			{"POLYGON((0 0,1 0,1 1,0 1,0 0))", "LINESTRING(0 0,2 0)", false},
+			{"POLYGON((0 0,1 0,1 1,0 1,0 0))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"POLYGON((0 0,2 0,2 2,0 2,0 0))", "POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+			{"SRID=4326;POINT(0 1)", "SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))", true},
+		}),
 		newFunctionCase("test st_coveredby null", wantColumn(types.T_bool, []bool{false}, 0),
 			inputColumn(types.T_geometry, []string{"POINT(0 0)"}, 0),
 			geometryCol("POINT(0 0)")),
@@ -4223,113 +3667,63 @@ func TestStCoveredByRejectInvalidInput(t *testing.T) {
 		geometryCol("GEOMETRYCOLLECTION("),
 		geometryCol("POINT(0 0)"))
 	require.ErrorContains(t, err, "invalid geometry payload")
-	requireFunction(t, proc, StCoveredBy, wantColumn(types.T_bool, []bool{true, false, true}),
-		geometryCol("POINT(3 3)", "POINT(1.5 1.5)", "POINT(1 1.5)"),
-		geometryCol(
-			squareWithHoleWKT,
-			squareWithHoleWKT,
-			squareWithHoleWKT,
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{"POINT(3 3)", squareWithHoleWKT, true},
+		{"POINT(1.5 1.5)", squareWithHoleWKT, false},
+		{"POINT(1 1.5)", squareWithHoleWKT, true},
+	}).check(t, proc, StCoveredBy)
 }
 
 func TestStCoveredByWithMultiGeometries(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	requireFunction(t, proc, StCoveredBy,
-		wantColumn(types.T_bool, []bool{true, true, true, true, true, true, true}),
-		geometryCol(
-			"LINESTRING(0 0,2 0)",
-			"POINT(5 0)",
-			"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))",
-			"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))",
-			"POINT(1 1)",
-			"MULTIPOINT((0 0),(5 0))",
-			"MULTIPOINT((0 0),(4.5 1))",
-		),
-		geometryCol(
-			"MULTILINESTRING((0 0,1 0),(1 0,2 0))",
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-			disjointSquaresWKT,
-			"MULTIPOINT((0 0),(1 1))",
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-		))
-	requireFunction(t, proc, StCoveredBy,
-		wantColumn(types.T_bool, []bool{false, false, false, false, false}),
-		geometryCol(
-			"LINESTRING(0 0,3 0)",
-			"POLYGON((1 0,5 0,5 2,1 2,1 0))",
-			"POINT(2 2)",
-			"MULTIPOINT((0 0),(3 0))",
-			"MULTIPOINT((0 0),(3 0))",
-		),
-		geometryCol(
-			"MULTILINESTRING((0 0,1 0),(2 0,3 0))",
-			disjointSquaresWKT,
-			"MULTIPOINT((0 0),(1 1))",
-			disjointSegmentsWKT,
-			disjointSquaresWKT,
-		))
+	predicateCase(t.Name(), []predicateRow{
+		{"LINESTRING(0 0,2 0)", "MULTILINESTRING((0 0,1 0),(1 0,2 0))", true},
+		{"POINT(5 0)", disjointSegmentsWKT, true},
+		{"MULTILINESTRING((0.5 0.5,1.5 0.5),(4.5 1,5.5 1))", disjointSquaresWKT, true},
+		{"MULTIPOLYGON(((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5)),((4.5 0.5,5.5 0.5,5.5 1.5,4.5 1.5,4.5 0.5)))", disjointSquaresWKT, true},
+		{"POINT(1 1)", "MULTIPOINT((0 0),(1 1))", true},
+		{"MULTIPOINT((0 0),(5 0))", disjointSegmentsWKT, true},
+		{"MULTIPOINT((0 0),(4.5 1))", disjointSquaresWKT, true},
+	}).check(t, proc, StCoveredBy)
+	predicateCase(t.Name(), []predicateRow{
+		{"LINESTRING(0 0,3 0)", "MULTILINESTRING((0 0,1 0),(2 0,3 0))", false},
+		{"POLYGON((1 0,5 0,5 2,1 2,1 0))", disjointSquaresWKT, false},
+		{"POINT(2 2)", "MULTIPOINT((0 0),(1 1))", false},
+		{"MULTIPOINT((0 0),(3 0))", disjointSegmentsWKT, false},
+		{"MULTIPOINT((0 0),(3 0))", disjointSquaresWKT, false},
+	}).check(t, proc, StCoveredBy)
 }
 
 func TestStCoveredByWithPolygonHoleLines(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := squareWithHoleWKT
-	requireFunction(t, proc, StCoveredBy,
-		wantColumn(types.T_bool, []bool{true, false, true, false}),
-		geometryCol(
-			"LINESTRING(2.5 2.5,3.5 3.5)",
-			"LINESTRING(-1 1.5,5 1.5)",
-			"LINESTRING(1 1,2 1)",
-			"LINESTRING(1 1.5,2 1.5)",
-		),
-		geometryCol(polygon, polygon, polygon, polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{"LINESTRING(2.5 2.5,3.5 3.5)", polygon, true},
+		{"LINESTRING(-1 1.5,5 1.5)", polygon, false},
+		{"LINESTRING(1 1,2 1)", polygon, true},
+		{"LINESTRING(1 1.5,2 1.5)", polygon, false},
+	}).check(t, proc, StCoveredBy)
 }
 
 func TestStCoveredByWithPolygonHolePolygons(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	polygon := "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"
-	requireFunction(t, proc, StCoveredBy, wantColumn(types.T_bool, []bool{true, false, true}),
-		geometryCol("POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", "POLYGON((1 1,5 1,5 5,1 5,1 1))", polygon),
-		geometryCol(polygon, polygon, polygon))
+	predicateCase(t.Name(), []predicateRow{
+		{"POLYGON((4.5 4.5,5.5 4.5,5.5 5.5,4.5 5.5,4.5 4.5))", polygon, true},
+		{"POLYGON((1 1,5 1,5 5,1 5,1 1))", polygon, false},
+		{polygon, polygon, true},
+	}).check(t, proc, StCoveredBy)
 }
 
 func TestStCoveredByWithGeometryCollections(t *testing.T) {
-	testCases := []struct {
-		name  string
-		left  string
-		right string
-		want  bool
-	}{
-		{
-			name:  "point covered by collection member line",
-			left:  "POINT(3 0)",
-			right: "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))",
-			want:  true,
-		},
-		{
-			name:  "collection covered by collection when all members match",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))",
-			right: pointAndLineWKT,
-			want:  true,
-		},
-		{
-			name:  "collection not covered by when one member is outside",
-			left:  "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))",
-			right: pointAndLineWKT,
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		left := encodeGeometryPayload(tc.left, 0, false)
-		right := encodeGeometryPayload(tc.right, 0, false)
-		got, err := geometryCoveredBy(left, right)
-		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.want, got, tc.name)
-	}
+	checkCollections(t, geometryCoveredBy, []collectionCheck{
+		{"point covered by collection member line", "POINT(3 0)", "GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(2 0,4 0),POLYGON((10 0,12 0,12 2,10 2,10 0)))", true},
+		{"collection covered by collection when all members match", "GEOMETRYCOLLECTION(POINT(0 0),POINT(3 0))", pointAndLineWKT, true},
+		{"collection not covered by when one member is outside", "GEOMETRYCOLLECTION(POINT(0 0),POINT(5 0))", pointAndLineWKT, false},
+	})
 }
 
 // geomInputEWKT builds a geometry test input from an "SRID=n;WKT" string,
