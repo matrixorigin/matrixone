@@ -1325,6 +1325,8 @@ type BindContext struct {
 
 	groupByAst          map[string]int32
 	groupByCanonicalAst map[string]int32
+	// Direct outer keys exposed by GROUP BY to HAVING. A nil entry is ambiguous.
+	correlatedGroupByName map[string]*tree.UnresolvedName
 	// callValues holds the values of each N-value call whose f(x).k was
 	// bound in this block, by the call's AST key: a whole f(x) later in the
 	// block is then the row of its values without binding f(x) to learn them.
@@ -1645,6 +1647,7 @@ type GroupBinder struct {
 type HavingBinder struct {
 	baseBinder
 	insideAgg             bool
+	insideWindow          bool
 	bindingProjectedAlias bool
 	rollupHaving          bool
 	bindingHaving         bool

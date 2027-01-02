@@ -158,4 +158,39 @@ a    0    1
 a    0    2
 a,b    0    1
 a,b    0    1
+select a.v, (select group_concat(coalesce(c,'N') order by c is null separator '~')
+from (select e as c group by a.e,e with rollup) y) as vals
+from t a order by a.v;
+v    vals
+1    red~red~N
+2    red~red~N
+3    blue~blue~N
+select a.v, (select group_concat(coalesce(c,'N') order by c is null separator '~')
+from (select s as c group by a.s,s with rollup) y) as vals
+from t a order by a.v;
+v    vals
+1    a~a~N
+2    a~a~N
+3    a,b~a,b~N
+select a.id,
+(select count(y.id) from (select id as id group by a.id with rollup) y) as same_name,
+(select count(y.c) from (select id as c group by a.id with rollup) y) as renamed,
+(select count(y.id) from (select a.id as id group by a.id with rollup) y) as qualified,
+(select (select count(y.id) from (select id as id group by a.id with rollup) y) as id) as nested_name,
+(select count(*) from (select id as id group by a.id with rollup) y) as total_rows
+from (select 1 as id union all select null) a order by a.id is null;
+id    same_name    renamed    qualified    nested_name    total_rows
+1    1    1    1    1    2
+null    0    0    0    0    2
+select (select (select id from (select 7 as id) z) as id
+group by (select a.id from (select 7 as id) z)) as local_id,
+(select (select id from (select 7 as id) z) as v
+group by (select a.id from (select 7 as id) z)) as renamed_id
+from (select 1 as id) a;
+local_id    renamed_id
+7    7
+select (select id) as k, count(*) as n
+from (select 1 as id union all select 1) a group by (select a.id);
+k    n
+1    2
 drop database mysql_compat_null_rollup_grouping;

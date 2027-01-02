@@ -53,6 +53,19 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 		defer func() { b.bindingProjectedAlias = previous }()
 		return b.BindExpr(aliasExpr.Expr, depth, isRoot)
 	}
+	// IS [NOT] TRUE/FALSE/UNKNOWN can pass an unqualified operand straight
+	// to the binder. Resolve only matching group names before alias lookup.
+	if name, ok := astExpr.(*tree.UnresolvedName); ok && !name.Star && name.NumParts == 1 &&
+		b.bindingHaving && depth == 0 && !b.insideAgg && !b.insideWindow && !b.bindingProjectedAlias &&
+		len(b.ctx.correlatedGroupByName) > 0 && b.resolvesAggregateAliases() {
+		key, err := b.ctx.correlatedHavingGroupKey(name)
+		if err != nil {
+			return nil, err
+		}
+		if key != nil {
+			astExpr = key
+		}
+	}
 	astStr := windowExprAstKey(astExpr)
 
 	if !b.insideAgg {
@@ -213,6 +226,13 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 			// capture into a new correlated aggregate argument.
 			if (b.builder.mysqlFullGroupByCompat || b.bindingProjectedAlias && !b.insideAgg) &&
 				b.corrColRefTargetsCurrentQueryInput(corrRef) {
+				return expr, nil
+			}
+			// A projected outer column used directly in HAVING is not an
+			// aggregate argument. Validate it in its owning query block.
+			if b.bindingHaving && b.bindingProjectedAlias && !b.insideAgg && depth == 0 &&
+				b.builder.mysqlFullGroupByCompat &&
+				(b.corrColRefTargetsGroup(corrRef) || b.corrColRefAllowedByTargetQuery(corrRef)) {
 				return expr, nil
 			}
 			if b.bindingHaving && depth > 0 && b.builder.mysqlFullGroupByCompat &&
@@ -919,6 +939,10 @@ func (b *HavingBinder) BindWinFunc(funcName string, astExpr *tree.FuncExpr, dept
 	if b.insideAgg {
 		return nil, moerr.NewSyntaxError(b.GetContext(), "aggregate function calls cannot contain window function calls")
 	}
+	// Window inputs use source names and may themselves contain aggregates.
+	previous := b.insideWindow
+	b.insideWindow = true
+	defer func() { b.insideWindow = previous }()
 	return bindWindowFuncExpr(b, b.ctx, funcName, astExpr, depth, isRoot)
 }
 

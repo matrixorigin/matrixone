@@ -115,6 +115,26 @@ order by g.k;
 k
 1
 2
+select a.k,
+(select count(*) from (select a.k as v, a.v as vv group by a.k, a.v having v is null) y) as n_null,
+(select count(*) from (select a.k as v, a.v as vv group by a.k, a.v having v is unknown) y) as n_unknown,
+(select count(*) from (select a.k as v, a.v as vv group by a.k, a.v having v is true) y) as n_true,
+(select count(*) from (select a.k as v, a.v as vv group by a.k, a.v having v is false) y) as n_false
+from scalar_rows a order by a.k;
+k    n_null    n_unknown    n_true    n_false
+1    0    0    1    0
+2    0    0    1    0
+3    0    0    0    1
+4    1    1    0    0
+select a.k,
+(select count(*) from (select a.k as v, a.v as vv group by a.k, a.v with rollup having v is null) y) as n_null,
+(select count(*) from (select a.k as v, a.v as vv group by a.k, a.v with rollup having v is unknown) y) as n_unknown
+from scalar_rows a order by a.k;
+k    n_null    n_unknown
+1    2    2
+2    2    2
+3    2    2
+4    3    3
 insert into scalar_rows values (1,0,0,0);
 select g.k from grouped_rows g group by g.k
 having (select s.v from scalar_rows s where s.k = g.k);

@@ -77,6 +77,18 @@ select g.k from grouped_rows g group by g.k
 having (select s.dec64 from native_scalar_rows s where s.k = g.k) <> cast(0 as decimal(9,4))
 order by g.k;
 
+-- HAVING reads the grouped outer v even when k is projected as v.
+select a.k,
+       (select count(*) from (select a.k as v, a.v as vv group by a.k, a.v having v is null) y) as n_null,
+       (select count(*) from (select a.k as v, a.v as vv group by a.k, a.v having v is unknown) y) as n_unknown,
+       (select count(*) from (select a.k as v, a.v as vv group by a.k, a.v having v is true) y) as n_true,
+       (select count(*) from (select a.k as v, a.v as vv group by a.k, a.v having v is false) y) as n_false
+from scalar_rows a order by a.k;
+select a.k,
+       (select count(*) from (select a.k as v, a.v as vv group by a.k, a.v with rollup having v is null) y) as n_null,
+       (select count(*) from (select a.k as v, a.v as vv group by a.k, a.v with rollup having v is unknown) y) as n_unknown
+from scalar_rows a order by a.k;
+
 -- A zero-valued duplicate must still count toward the scalar cardinality error.
 insert into scalar_rows values (1,0,0,0);
 select g.k from grouped_rows g group by g.k
