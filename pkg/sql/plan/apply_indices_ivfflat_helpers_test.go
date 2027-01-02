@@ -31,28 +31,11 @@ import (
 
 func makeIvfHelperColExpr(relPos, colPos int32, tableDef *TableDef) *Expr {
 	colDef := tableDef.Cols[colPos]
-	return &Expr{
-		Typ: colDef.Typ,
-		Expr: &planpb.Expr_Col{
-			Col: &ColRef{
-				RelPos: relPos,
-				ColPos: colPos,
-				Name:   colDef.Name,
-			},
-		},
-	}
+	return planpb.NewColExpr(colDef.Typ, relPos, colPos, colDef.Name)
 }
 
 func makeIvfHelperFnExpr(name string, typ Type, args ...*Expr) *Expr {
-	return &Expr{
-		Typ: typ,
-		Expr: &planpb.Expr_F{
-			F: &planpb.Function{
-				Func: &ObjectRef{ObjName: name},
-				Args: args,
-			},
-		},
-	}
+	return planpb.NewFuncExpr(typ, &ObjectRef{ObjName: name}, args...)
 }
 
 func TestIvfInputPaginationBoundary(t *testing.T) {
@@ -107,12 +90,10 @@ func TestIvfIncludeHelperColumnCollection(t *testing.T) {
 				"l2_distance",
 				Type{Id: int32(types.T_float64)},
 				makeIvfHelperColExpr(scanTag, 1, scanNode.TableDef),
-				&Expr{
-					Typ: Type{Id: int32(types.T_array_float32)},
-					Expr: &planpb.Expr_Lit{
-						Lit: &planpb.Literal{Value: &planpb.Literal_VecVal{VecVal: "[1,1,1]"}},
-					},
-				},
+				planpb.NewLiteralExpr(
+					Type{Id: int32(types.T_array_float32)},
+					&planpb.Literal{Value: &planpb.Literal_VecVal{VecVal: "[1,1,1]"}},
+				),
 			),
 			MakePlan2Float64ConstExprWithType(0.5),
 		),
@@ -210,12 +191,10 @@ func TestIvfIncludeHelperFilterCoverageAndSerialization(t *testing.T) {
 			"l2_distance",
 			Type{Id: int32(types.T_float64)},
 			makeIvfHelperColExpr(scanTag, 1, scanNode.TableDef),
-			&Expr{
-				Typ: Type{Id: int32(types.T_array_float32)},
-				Expr: &planpb.Expr_Lit{
-					Lit: &planpb.Literal{Value: &planpb.Literal_VecVal{VecVal: "[1,1,1]"}},
-				},
-			},
+			planpb.NewLiteralExpr(
+				Type{Id: int32(types.T_array_float32)},
+				&planpb.Literal{Value: &planpb.Literal_VecVal{VecVal: "[1,1,1]"}},
+			),
 		),
 		MakePlan2Float64ConstExprWithType(0.5),
 	)
@@ -233,12 +212,7 @@ func TestIvfIncludeHelperFilterCoverageAndSerialization(t *testing.T) {
 		scanTag, 1, scanNode.TableDef, covered,
 	))
 	assert.False(t, vectorIndexExprRefsOnlyCoveredColumns(
-		&Expr{
-			Typ: scanNode.TableDef.Cols[0].Typ,
-			Expr: &planpb.Expr_Col{
-				Col: &ColRef{RelPos: scanTag, ColPos: 99, Name: "unknown"},
-			},
-		},
+		planpb.NewColExpr(scanNode.TableDef.Cols[0].Typ, scanTag, 99, "unknown"),
 		scanTag, 1, scanNode.TableDef, covered,
 	))
 
@@ -280,12 +254,10 @@ func TestIvfIncludeHelperFilterCoverageAndSerialization(t *testing.T) {
 			Type{Id: int32(types.T_int32)},
 			makeIvfHelperColExpr(scanTag, 3, scanNode.TableDef),
 		),
-		&Expr{
-			Typ: Type{Id: int32(types.T_int64)},
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: -5}},
-			},
-		},
+		planpb.NewLiteralExpr(
+			Type{Id: int32(types.T_int64)},
+			&planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: -5}},
+		),
 	)
 	caseFilter := makeIvfHelperFnExpr(
 		"=",
@@ -802,12 +774,10 @@ func TestIvfTimestampFilterSerializationUsesSessionTimeZone(t *testing.T) {
 	colPos := int32(len(scanNode.TableDef.Cols))
 	scanNode.TableDef.Cols = append(scanNode.TableDef.Cols, &ColDef{Name: "created_at", Typ: timestampType})
 	scanNode.TableDef.Name2ColIndex["created_at"] = colPos
-	literal := &Expr{
-		Typ: timestampType,
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Timestampval{Timestampval: int64(timestamp)},
-		}},
-	}
+	literal := planpb.NewLiteralExpr(
+		timestampType,
+		&planpb.Literal{Value: &planpb.Literal_Timestampval{Timestampval: int64(timestamp)}},
+	)
 	filter := makeIvfHelperFnExpr(
 		"=",
 		Type{Id: int32(types.T_bool)},

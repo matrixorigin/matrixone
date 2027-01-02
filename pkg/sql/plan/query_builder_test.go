@@ -48,13 +48,7 @@ func TestChooseRowCarrier(t *testing.T) {
 		return &plan.Expr{Typ: plan.Type{Id: int32(typ), Width: width}}
 	}
 	makeAgg := func(name string, typ types.T, width int32, args ...*plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(typ), Width: width},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: name},
-				Args: args,
-			}},
-		}
+		return plan.NewFuncExpr(plan.Type{Id: int32(typ), Width: width}, &plan.ObjectRef{ObjName: name}, args...)
 	}
 
 	t.Run("fixed width before varlen", func(t *testing.T) {
@@ -244,10 +238,7 @@ func TestMongoDBExternalScanRejectsInvalidCatalogState(t *testing.T) {
 
 func TestCanPruneSampleExprs(t *testing.T) {
 	makeCol := func(tag, pos int32, notNullable bool) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: notNullable},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: pos}},
-		}
+		return GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: notNullable}, tag, pos)
 	}
 	makeScan := func(tag int32, notNullable ...bool) *plan.Node {
 		cols := make([]*plan.ColDef, len(notNullable))
@@ -272,10 +263,10 @@ func TestCanPruneSampleExprs(t *testing.T) {
 	})
 
 	t.Run("function inference is not runtime proof", func(t *testing.T) {
-		functionExpr := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_json), NotNullable: true},
-			Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: "json_extract"}}},
-		}
+		functionExpr := plan.NewFuncExpr(
+			plan.Type{Id: int32(types.T_json), NotNullable: true},
+			&plan.ObjectRef{ObjName: "json_extract"},
+		)
 		node := &plan.Node{AggList: []*plan.Expr{functionExpr, makeCol(7, 1, true)}}
 		require.False(t, canPruneSampleExprs(node, makeScan(7, true, true)))
 	})
@@ -2010,17 +2001,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 			require.NoError(t, err)
 
 			// Create a time window group expression (mock)
-			timeWindowGroup := &plan.Expr{
-				Typ: plan.Type{
-					Id: int32(types.T_datetime),
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: 0,
-					},
-				},
-			}
+			timeWindowGroup := GetColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 0)
 
 			// Create projection binder
 			havingBinder := NewHavingBinder(builder, bindCtx)
@@ -2104,12 +2085,7 @@ func TestQueryBuilder_bindTimeWindow_WithSliding(t *testing.T) {
 	helpFunc, err := makeHelpFuncForTimeWindow(astTimeWindow)
 	require.NoError(t, err)
 
-	timeWindowGroup := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 1, ColPos: 0},
-		},
-	}
+	timeWindowGroup := GetColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 0)
 
 	havingBinder := NewHavingBinder(builder, bindCtx)
 	projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
@@ -2134,12 +2110,7 @@ func TestQueryBuilder_bindTimeWindow_WithFill(t *testing.T) {
 
 	// Set up context with times for fill
 	bindCtx.times = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 1, ColPos: 0},
-			},
-		},
+		GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0),
 	}
 
 	fillTests := []struct {
@@ -2198,12 +2169,7 @@ func TestQueryBuilder_bindTimeWindow_WithFill(t *testing.T) {
 			helpFunc, err := makeHelpFuncForTimeWindow(astTimeWindow)
 			require.NoError(t, err)
 
-			timeWindowGroup := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_datetime)},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{RelPos: 1, ColPos: 0},
-				},
-			}
+			timeWindowGroup := GetColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 0)
 
 			havingBinder := NewHavingBinder(builder, bindCtx)
 			projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
@@ -3360,14 +3326,10 @@ func TestAppendOrderByProjectExprLargeExprDedup(t *testing.T) {
 	bindCtx := NewBindContext(builder, nil)
 
 	stringType := types.T_varchar.ToType()
-	expr := &plan.Expr{
-		Typ: makePlan2Type(&stringType),
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{Sval: strings.Repeat("x", 300)},
-			},
-		},
-	}
+	expr := plan.NewLiteralExpr(
+		makePlan2Type(&stringType),
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: strings.Repeat("x", 300)}},
+	)
 
 	firstPos, err := appendOrderByProjectExpr(bindCtx, expr)
 	require.NoError(t, err)
@@ -3890,34 +3852,10 @@ func TestQueryBuilder_buildRemapErrorMessage(t *testing.T) {
 					NodeId:   10,
 					NodeType: plan.Node_FILTER,
 					FilterList: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_bool)},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: &plan.ObjectRef{ObjName: "="},
-									Args: []*plan.Expr{
-										{
-											Typ: plan.Type{Id: int32(types.T_int64)},
-											Expr: &plan.Expr_Col{
-												Col: &plan.ColRef{
-													RelPos: 1,
-													ColPos: 2,
-													Name:   "missing_col",
-												},
-											},
-										},
-										{
-											Typ: plan.Type{Id: int32(types.T_int64)},
-											Expr: &plan.Expr_Lit{
-												Lit: &plan.Literal{
-													Value: &plan.Literal_I64Val{I64Val: 1},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
+						plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+							plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 2, "missing_col"),
+							plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
+						),
 					},
 				},
 				tip:        "FilterList",
@@ -3945,16 +3883,7 @@ func TestQueryBuilder_buildRemapErrorMessage(t *testing.T) {
 					NodeId:   20,
 					NodeType: plan.Node_PROJECT,
 					ProjectList: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_int64)},
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{
-									RelPos: 1,
-									ColPos: 2,
-									Name:   "missing_col",
-								},
-							},
-						},
+						plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 2, "missing_col"),
 					},
 				},
 				tip:        "ProjectList",
@@ -3980,26 +3909,9 @@ func TestQueryBuilder_buildRemapErrorMessage(t *testing.T) {
 					NodeId:   30,
 					NodeType: plan.Node_AGG,
 					AggList: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_int64)},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: &plan.ObjectRef{ObjName: "sum"},
-									Args: []*plan.Expr{
-										{
-											Typ: plan.Type{Id: int32(types.T_int64)},
-											Expr: &plan.Expr_Col{
-												Col: &plan.ColRef{
-													RelPos: 1,
-													ColPos: 2,
-													Name:   "missing_col",
-												},
-											},
-										},
-									},
-								},
-							},
-						},
+						plan.NewFuncExpr(plan.Type{Id: int32(types.T_int64)}, &plan.ObjectRef{ObjName: "sum"},
+							plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 2, "missing_col"),
+						),
 					},
 				},
 				srcExprIdx: 0,

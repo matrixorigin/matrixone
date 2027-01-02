@@ -379,12 +379,7 @@ func makeInsertIgnoreMySQLSpecialTypeConstExpr(
 			// The executor must observe invalid input to emit its warning.
 			return nil, false, nil
 		}
-		return &plan.Expr{
-			Typ: targetType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_EnumVal{EnumVal: uint32(index)},
-			}},
-		}, true, nil
+		return plan.NewLiteralExpr(targetType, &plan.Literal{Value: &plan.Literal_EnumVal{EnumVal: uint32(index)}}), true, nil
 	}
 
 	if isSetPlanType(&targetType) {
@@ -393,12 +388,7 @@ func makeInsertIgnoreMySQLSpecialTypeConstExpr(
 			return nil, true, err
 		}
 		bits := mysqlSetIgnoreLiteralBits(domain, value)
-		return &plan.Expr{
-			Typ: targetType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_U64Val{U64Val: bits},
-			}},
-		}, true, nil
+		return plan.NewLiteralExpr(targetType, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: bits}}), true, nil
 	}
 
 	return nil, false, nil
@@ -860,10 +850,7 @@ func (bc *BindContext) mysqlSpecialNumericTypeForExpr(expr *plan.Expr) *plan.Typ
 			return nil
 		}
 	}
-	return owner.mysqlSpecialOrderTypeForExpr(&plan.Expr{
-		Typ:  expr.Typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: corr.RelPos, ColPos: corr.ColPos}},
-	})
+	return owner.mysqlSpecialOrderTypeForExpr(GetColExpr(expr.Typ, corr.RelPos, corr.ColPos))
 }
 
 func (bc *BindContext) mysqlSpecialNumericTypeForProject(colPos int32) *plan.Type {

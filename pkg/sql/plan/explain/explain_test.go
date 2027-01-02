@@ -750,32 +750,23 @@ func TestPositionFunctionExplain(t *testing.T) {
 	options := NewExplainDefaultOptions()
 
 	literal := func(s string) *plan2.Expr {
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_varchar)},
-			Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{
-				Value: &plan2.Literal_Sval{Sval: s},
-			}},
-		}
+		return plan2.NewLiteralExpr(
+			plan2.Type{Id: int32(types.T_varchar)},
+			&plan2.Literal{Value: &plan2.Literal_Sval{Sval: s}},
+		)
 	}
 	badExpr := func() *plan2.Expr {
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_varchar)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{Obj: -1, ObjName: "bad"},
-			}},
-		}
+		return plan2.NewFuncExpr(plan2.Type{Id: int32(types.T_varchar)}, &plan2.ObjectRef{Obj: -1, ObjName: "bad"})
 	}
 	positionExpr := func(args ...*plan2.Expr) *plan2.Expr {
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_int64)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{
-					Obj:     function.EncodeOverloadID(function.POSITION, 0),
-					ObjName: "position",
-				},
-				Args: args,
-			}},
-		}
+		return plan2.NewFuncExpr(
+			plan2.Type{Id: int32(types.T_int64)},
+			&plan2.ObjectRef{
+				Obj:     function.EncodeOverloadID(function.POSITION, 0),
+				ObjName: "position",
+			},
+			args...,
+		)
 	}
 
 	tests := []struct {
@@ -825,12 +816,10 @@ func TestLikeWithEscapeExplain(t *testing.T) {
 	ctx := context.Background()
 	options := NewExplainDefaultOptions()
 	literal := func(s string) *plan2.Expr {
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_varchar)},
-			Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{
-				Value: &plan2.Literal_Sval{Sval: s},
-			}},
-		}
+		return plan2.NewLiteralExpr(
+			plan2.Type{Id: int32(types.T_varchar)},
+			&plan2.Literal{Value: &plan2.Literal_Sval{Sval: s}},
+		)
 	}
 	operator := func(name string) *plan2.Expr {
 		registered, err := function.GetFunctionByName(ctx, name, []types.Type{
@@ -841,26 +830,24 @@ func TestLikeWithEscapeExplain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolve %s: %v", name, err)
 		}
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_bool)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: name},
-				Args: []*plan2.Expr{literal("a_b"), literal("a!_b"), literal("!")},
-			}},
-		}
+		return plan2.NewFuncExpr(
+			plan2.Type{Id: int32(types.T_bool)},
+			&plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: name},
+			literal("a_b"),
+			literal("a!_b"),
+			literal("!"),
+		)
 	}
 	not := func(arg *plan2.Expr) *plan2.Expr {
 		registered, err := function.GetFunctionByName(ctx, "not", []types.Type{types.T_bool.ToType()})
 		if err != nil {
 			t.Fatalf("resolve not: %v", err)
 		}
-		return &plan2.Expr{
-			Typ: plan2.Type{Id: int32(types.T_bool)},
-			Expr: &plan2.Expr_F{F: &plan2.Function{
-				Func: &plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "not"},
-				Args: []*plan2.Expr{arg},
-			}},
-		}
+		return plan2.NewFuncExpr(
+			plan2.Type{Id: int32(types.T_bool)},
+			&plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "not"},
+			arg,
+		)
 	}
 
 	tests := []struct {
@@ -922,14 +909,8 @@ func TestExplainOrderedGroupConcat(t *testing.T) {
 					Obj:     test.id,
 				},
 				Args: []*plan2.Expr{
-					{
-						Typ:  plan2.Type{Id: int32(types.T_varchar)},
-						Expr: &plan2.Expr_Col{Col: &plan2.ColRef{Name: "tw.v"}},
-					},
-					{
-						Typ:  plan2.Type{Id: int32(types.T_int64)},
-						Expr: &plan2.Expr_Col{Col: &plan2.ColRef{Name: "tw.k"}},
-					},
+					plan2.NewColExpr(plan2.Type{Id: int32(types.T_varchar)}, 0, 0, "tw.v"),
+					plan2.NewColExpr(plan2.Type{Id: int32(types.T_int64)}, 0, 0, "tw.k"),
 				},
 				AggConfigType: plan2.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
 				AggConfig: []byte{

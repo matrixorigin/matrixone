@@ -42,12 +42,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 	}
 	makeExpr := func(t *testing.T, timestamp types.Timestamp, scale int32) *plan.Expr {
 		t.Helper()
-		column := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "request_at"},
-			},
-		}
+		column := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "request_at")
 		constant := plan2.MakePlan2TimestampConstExprWithType(int64(timestamp))
 		constant.Typ.Scale = scale
 		expr, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), ">", []*plan.Expr{column, constant})
@@ -134,12 +129,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		defer proc.Free()
 		zone := time.FixedZone("UTC+08", 8*3600)
 		proc.GetSessionInfo().TimeZone = zone
-		column := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "request_at"},
-			},
-		}
+		column := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "request_at")
 		lower := plan2.MakePlan2TimestampConstExprWithType(int64(parseDatetime(t, "2026-08-10 12:00:00").ToTimestamp(zone)))
 		upper := plan2.MakePlan2TimestampConstExprWithType(int64(parseDatetime(t, "2026-08-10 13:00:00").ToTimestamp(zone)))
 		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "between", []*plan.Expr{column, lower, upper})
@@ -160,12 +150,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		defer proc.Free()
 		proc.GetSessionInfo().TimeZone = time.UTC
 		value := parseDatetime(t, "2026-08-10 12:00:00.123456")
-		column := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "request_at"},
-			},
-		}
+		column := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "request_at")
 		lower := plan2.MakePlan2TimestampConstExprWithType(int64(value.ToTimestamp(time.UTC).TruncateToScale(3)))
 		lower.Typ.Scale = 3
 		upperValue, err := types.ParseTimestamp(time.UTC, "2026-08-10 12:00:00.123100", 6)
@@ -622,22 +607,15 @@ func makeNativeVarcharInExpr(t *testing.T, ctx context.Context, args []*plan.Exp
 	fGet, err := function.GetFunctionByName(ctx, "in", []types.Type{varcharType, varcharType})
 	require.NoError(t, err)
 	returnType := fGet.GetReturnType()
-	return &plan.Expr{
-		Typ: plan.Type{
+	return plan.NewFuncExpr(
+		plan.Type{
 			Id:    int32(returnType.Oid),
 			Width: returnType.Width,
 			Scale: returnType.Scale,
 		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     fGet.GetEncodedOverloadID(),
-					ObjName: "in",
-				},
-				Args: args,
-			},
-		},
-	}
+		&plan.ObjectRef{Obj: fGet.GetEncodedOverloadID(), ObjName: "in"},
+		args...,
+	)
 }
 
 func makeVarcharNotInExpr(t *testing.T, ctx context.Context, value string, withNull bool) *plan.Expr {
@@ -706,30 +684,15 @@ func makeVarcharColExpr() *plan.Expr {
 }
 
 func makeVarcharColExprAt(pos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar), Width: 16},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: "k"},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_varchar), Width: 16}, 0, pos, "k")
 }
 
 func makeBoolColExpr() *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "flag"},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_bool)}, 0, 0, "flag")
 }
 
 func makeBareNullExpr() *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_any)},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{Isnull: true},
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true})
 }
 
 func makeVarcharBlockMeta(values ...string) objectio.BlockObject {
@@ -794,10 +757,7 @@ func TestDatetimeFractionalTextZoneMap(t *testing.T) {
 	dt, err := types.ParseDatetime(whole, 0)
 	require.NoError(t, err)
 	meta := makeDatetimeBlockMeta(dt)
-	column := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_datetime)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "d"}},
-	}
+	column := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime)}, 0, 0, "d")
 	text := func(value string) *plan.Expr {
 		return &plan.Expr{
 			Typ:  plan.Type{Id: int32(types.T_varchar)},
@@ -887,14 +847,8 @@ func TestEvaluateFilterByZoneMapIsolatesStrToDateDiagnostics(t *testing.T) {
 		parseDate(t, "2024-01-01"),
 		parseDate(t, "2024-01-31"),
 	)
-	dtCol := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_datetime)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "d"}},
-	}
-	dateCol := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_date)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "d"}},
-	}
+	dtCol := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime)}, 0, 0, "d")
+	dateCol := plan.NewColExpr(plan.Type{Id: int32(types.T_date)}, 0, 0, "d")
 
 	t.Run("zero_column_invalid_str_to_date_is_null", func(t *testing.T) {
 		proc, takeWarnings := newWarningProc(t)
@@ -970,13 +924,12 @@ func TestEvaluateFilterByZoneMapIsolatesStrToDateDiagnostics(t *testing.T) {
 				Typ:  dateCol.Typ,
 				Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{std}}},
 			}
-			expr := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_bool)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{Obj: inFn.GetEncodedOverloadID(), ObjName: "in"},
-					Args: []*plan.Expr{plan2.DeepCopyExpr(dateCol), listExpr},
-				}},
-			}
+			expr := plan.NewFuncExpr(
+				plan.Type{Id: int32(types.T_bool)},
+				&plan.ObjectRef{Obj: inFn.GetEncodedOverloadID(), ObjName: "in"},
+				plan2.DeepCopyExpr(dateCol),
+				listExpr,
+			)
 			require.Equal(t, "in", expr.GetF().GetFunc().GetObjName())
 			require.NotNil(t, expr.GetF().Args[1].GetList())
 			zms, vecs := makeZoneMapEvalScratch(expr)

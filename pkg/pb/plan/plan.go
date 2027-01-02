@@ -165,3 +165,31 @@ func GetLiteralFloat64(expr *Expr) (float64, bool) {
 		return 0, false
 	}
 }
+
+// NewColExpr creates a reference to a bound column, including its optional name.
+func NewColExpr(typ Type, relPos, colPos int32, name string) *Expr {
+	return &Expr{
+		Typ: typ,
+		Expr: &Expr_Col{Col: &ColRef{
+			RelPos: relPos,
+			ColPos: colPos,
+			Name:   name,
+		}},
+	}
+}
+
+// NewFuncExpr wraps an already bound function, retaining fn and the argument slice.
+func NewFuncExpr(typ Type, fn *ObjectRef, args ...*Expr) *Expr {
+	return &Expr{
+		Typ:  typ,
+		Expr: &Expr_F{F: &Function{Func: fn, Args: args}},
+	}
+}
+
+// NewLiteralExpr wraps lit without copying it or inferring its type.
+func NewLiteralExpr(typ Type, lit *Literal) *Expr {
+	return &Expr{
+		Typ:  typ,
+		Expr: &Expr_Lit{Lit: lit},
+	}
+}

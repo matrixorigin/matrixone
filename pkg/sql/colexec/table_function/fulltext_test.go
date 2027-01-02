@@ -149,18 +149,10 @@ func newFTTestCase(t *testing.T, m *mpool.MPool, attrs []string, algo fulltext.F
 					IsLast:  false,
 				},
 			},
-			Limit: &plan.Expr{
-				Typ: plan.Type{
-					Id: int32(types.T_uint64),
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &plan.Literal{
-						Value: &plan.Literal_U64Val{
-							U64Val: limit,
-						},
-					},
-				},
-			},
+			Limit: plan.NewLiteralExpr(
+				plan.Type{Id: int32(types.T_uint64)},
+				&plan.Literal{Value: &plan.Literal_U64Val{U64Val: limit}},
+			),
 		},
 	}
 	return ret
@@ -1204,54 +1196,19 @@ func makeConstInputExprsFT() []*plan.Expr {
 func makeConstInputExprsFTWithPattern(pattern string, mode int64) []*plan.Expr {
 
 	//ret := make([]*plan.Expr, 4)
-	ret := []*plan.Expr{{
-		Typ: plan.Type{
-			Id:    int32(types.T_varchar),
-			Width: 256,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{
-					Sval: "src_table",
-				},
-			},
-		},
-	}, {
-		Typ: plan.Type{
-			Id:    int32(types.T_varchar),
-			Width: 256,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{
-					Sval: "index_table",
-				},
-			},
-		},
-	}, {
-		Typ: plan.Type{
-			Id:    int32(types.T_varchar),
-			Width: 256,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{
-					Sval: pattern,
-				},
-			},
-		},
-	}, {
-		Typ: plan.Type{
-			Id: int32(types.T_int64),
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{
-					I64Val: mode,
-				},
-			},
-		},
-	}}
+	ret := []*plan.Expr{plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_varchar), Width: 256},
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: "src_table"}},
+	), plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_varchar), Width: 256},
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: "index_table"}},
+	), plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_varchar), Width: 256},
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: pattern}},
+	), plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_int64)},
+		&plan.Literal{Value: &plan.Literal_I64Val{I64Val: mode}},
+	)}
 
 	return ret
 }

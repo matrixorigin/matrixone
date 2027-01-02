@@ -768,14 +768,9 @@ func Test_DMLOperatorSerializationRoundtrip(t *testing.T) {
 			BuildIdx:           1,
 			IfInsertFromUnique: true,
 			RuntimeFilterSpec: &planpb.RuntimeFilterSpec{
-				Tag:        40,
-				UpperLimit: 128,
-				BuildExpr: &planpb.Expr{
-					Typ: *probeType,
-					Expr: &planpb.Expr_Col{
-						Col: &planpb.ColRef{ColPos: 0},
-					},
-				},
+				Tag:         40,
+				UpperLimit:  128,
+				BuildExpr:   planpb.NewColExpr(*probeType, 0, 0, ""),
 				KeyEncoding: planpb.RuntimeFilterKeyEncoding_RUNTIME_FILTER_KEY_RAW_V1,
 				ProbeType:   probeType,
 			},
@@ -818,21 +813,14 @@ func Test_DMLOperatorSerializationRoundtrip(t *testing.T) {
 			Width: 18,
 			Scale: 2,
 		}
-		buildExpr := &planpb.Expr{
-			Typ: *probeType,
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{
-					ObjName: planfunction.SerialFullFunctionName,
-					Obj:     planfunction.SerialFullFunctionEncodeID,
-				},
-				Args: []*planpb.Expr{{
-					Typ: componentType,
-					Expr: &planpb.Expr_Col{
-						Col: &planpb.ColRef{ColPos: 0},
-					},
-				}},
-			}},
-		}
+		buildExpr := planpb.NewFuncExpr(
+			*probeType,
+			&planpb.ObjectRef{
+				ObjName: planfunction.SerialFullFunctionName,
+				Obj:     planfunction.SerialFullFunctionEncodeID,
+			},
+			planpb.NewColExpr(componentType, 0, 0, ""),
+		)
 		op := hashbuild.NewArgument()
 		defer op.Release()
 		op.RuntimeFilterSpec = &planpb.RuntimeFilterSpec{
@@ -3313,19 +3301,12 @@ func TestPrepareRemoteRunSendingDataPreservesBlockFilters(t *testing.T) {
 	greaterEqual, err := planfunction.GetFunctionByName(
 		context.Background(), ">=", []types.Type{int64Type, int64Type})
 	require.NoError(t, err)
-	originalFilter := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: greaterEqual.GetEncodedOverloadID(), ObjName: ">="},
-			Args: []*planpb.Expr{
-				{
-					Typ:  planpb.Type{Id: int32(types.T_int64), NotNullable: true},
-					Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "a", ColPos: 0}},
-				},
-				plan.MakePlan2Int64ConstExprWithType(42),
-			},
-		}},
-	}
+	originalFilter := planpb.NewFuncExpr(
+		planpb.Type{Id: int32(types.T_bool), NotNullable: true},
+		&planpb.ObjectRef{Obj: greaterEqual.GetEncodedOverloadID(), ObjName: ">="},
+		planpb.NewColExpr(planpb.Type{Id: int32(types.T_int64), NotNullable: true}, 0, 0, "a"),
+		plan.MakePlan2Int64ConstExprWithType(42),
+	)
 	compiledFilter := plan.DeepCopyExpr(originalFilter)
 	var executors []colexec.ExpressionExecutor
 	t.Cleanup(func() {
@@ -3451,19 +3432,12 @@ func TestPrepareRemoteRunSendingDataPreservesEmptyScalarBlockFilter(t *testing.T
 	equal, err := planfunction.GetFunctionByName(
 		context.Background(), "=", []types.Type{varcharType, varcharType})
 	require.NoError(t, err)
-	originalFilter := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: equal.GetEncodedOverloadID(), ObjName: "="},
-			Args: []*planpb.Expr{
-				{
-					Typ:  planpb.Type{Id: int32(types.T_varchar), NotNullable: true},
-					Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "a", ColPos: 0}},
-				},
-				plan.MakePlan2StringConstExprWithType(""),
-			},
-		}},
-	}
+	originalFilter := planpb.NewFuncExpr(
+		planpb.Type{Id: int32(types.T_bool), NotNullable: true},
+		&planpb.ObjectRef{Obj: equal.GetEncodedOverloadID(), ObjName: "="},
+		planpb.NewColExpr(planpb.Type{Id: int32(types.T_varchar), NotNullable: true}, 0, 0, "a"),
+		plan.MakePlan2StringConstExprWithType(""),
+	)
 	filter := plan.DeepCopyExpr(originalFilter)
 	var executors []colexec.ExpressionExecutor
 	t.Cleanup(func() {
@@ -3525,19 +3499,12 @@ func TestPrepareRemoteRunSendingDataFoldsBlockFilterVariables(t *testing.T) {
 	equal, err := planfunction.GetFunctionByName(
 		context.Background(), "=", []types.Type{textType, textType})
 	require.NoError(t, err)
-	originalFilter := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: equal.GetEncodedOverloadID(), ObjName: "="},
-			Args: []*planpb.Expr{
-				{
-					Typ:  planpb.Type{Id: int32(types.T_text), NotNullable: true},
-					Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "a", ColPos: 0}},
-				},
-				makeTestVarExpr("sql_mode"),
-			},
-		}},
-	}
+	originalFilter := planpb.NewFuncExpr(
+		planpb.Type{Id: int32(types.T_bool), NotNullable: true},
+		&planpb.ObjectRef{Obj: equal.GetEncodedOverloadID(), ObjName: "="},
+		planpb.NewColExpr(planpb.Type{Id: int32(types.T_text), NotNullable: true}, 0, 0, "a"),
+		makeTestVarExpr("sql_mode"),
+	)
 	compiledFilter := plan.DeepCopyExpr(originalFilter)
 	var executors []colexec.ExpressionExecutor
 	t.Cleanup(func() {

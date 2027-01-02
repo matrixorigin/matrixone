@@ -295,13 +295,7 @@ func (builder *QueryBuilder) appendSharedCTEScan(cteRef *CTERef, occurrence cteO
 	projectList := make([]*planpb.Expr, len(occurrence.types))
 	cols := make([]*planpb.ColDef, len(occurrence.types))
 	for i := range occurrence.types {
-		projectList[i] = &planpb.Expr{
-			Typ: occurrence.types[i],
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: occurrence.rootTag,
-				ColPos: int32(i),
-			}},
-		}
+		projectList[i] = GetColExpr(occurrence.types[i], occurrence.rootTag, int32(i))
 		// Internal scale slots travel in the row but have no SQL name.
 		cols[i] = &planpb.ColDef{Typ: occurrence.types[i]}
 		if i < len(occurrence.headings) {

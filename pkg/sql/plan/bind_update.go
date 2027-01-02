@@ -75,16 +75,7 @@ func (builder *QueryBuilder) makeUpdatedClusterByExpr(
 			colPos = updatedPos
 			clusterByUpdated = true
 		}
-		args[i] = &plan.Expr{
-			Typ: selectNode.ProjectList[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: selectNodeTag,
-					ColPos: colPos,
-					Name:   colName,
-				},
-			},
-		}
+		args[i] = plan.NewColExpr(selectNode.ProjectList[colPos].Typ, selectNodeTag, colPos, colName)
 	}
 	if !clusterByUpdated {
 		return nil, nil
@@ -791,15 +782,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		newProjTag := builder.genNewBindTag()
 		newProjList := make([]*plan.Expr, len(selectNode.ProjectList))
 		for i := range selectNode.ProjectList {
-			newProjList[i] = &plan.Expr{
-				Typ: selectNode.ProjectList[i].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: selectNodeTag,
-						ColPos: int32(i),
-					},
-				},
-			}
+			newProjList[i] = GetColExpr(selectNode.ProjectList[i].Typ, selectNodeTag, int32(i))
 		}
 
 		newProjNode := &plan.Node{
@@ -814,16 +797,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 
 		makeUpdateIndexPartExpr := func(colPos int32, partName string, prefixLengths map[string]int) (*plan.Expr, error) {
 			partName = catalog.ResolveAlias(partName)
-			inputExpr := &plan.Expr{
-				Typ: selectNode.ProjectList[colPos].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: selectNodeTag,
-						ColPos: colPos,
-						Name:   partName,
-					},
-				},
-			}
+			inputExpr := plan.NewColExpr(selectNode.ProjectList[colPos].Typ, selectNodeTag, colPos, partName)
 			return builder.makeIndexPartExprFromInputExpr(inputExpr, partName, prefixLengths)
 		}
 
@@ -845,15 +819,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 							colPos = int32(updateIdx)
 						}
 
-						args[j] = &plan.Expr{
-							Typ: selectNode.ProjectList[colPos].Typ,
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{
-									RelPos: selectNodeTag,
-									ColPos: colPos,
-								},
-							},
-						}
+						args[j] = GetColExpr(selectNode.ProjectList[colPos].Typ, selectNodeTag, colPos)
 					}
 
 					newPkExpr, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", args)
@@ -977,25 +943,9 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				rightPkPos := idxTableDef.Name2ColIndex[catalog.IndexTableIndexColName]
 				pkTyp := idxTableDef.Cols[rightPkPos].Typ
 
-				leftExpr := &plan.Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: idxTag,
-							ColPos: rightPkPos,
-						},
-					},
-				}
+				leftExpr := GetColExpr(pkTyp, idxTag, rightPkPos)
 
-				rightExpr := &plan.Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: newProjTag,
-							ColPos: newColName2Idx[idxTableDef.Name+"."+catalog.IndexTableIndexColName],
-						},
-					},
-				}
+				rightExpr := GetColExpr(pkTyp, newProjTag, newColName2Idx[idxTableDef.Name+"."+catalog.IndexTableIndexColName])
 
 				if len(idxDef.Parts) > 1 {
 					leftExpr = constraintKey(tableDef, idxDef.Parts, leftExpr)
@@ -1086,29 +1036,13 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			rightPkPos := idxTableDef.Name2ColIndex[lookupColName]
 			pkTyp := idxTableDef.Cols[rightPkPos].Typ
 
-			rightExpr := &plan.Expr{
-				Typ: pkTyp,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: idxTag,
-						ColPos: rightPkPos,
-					},
-				},
-			}
+			rightExpr := GetColExpr(pkTyp, idxTag, rightPkPos)
 
 			var leftExpr *plan.Expr
 			var prefixLengths map[string]int
 			if isSpatialIndexDef(idxDef) {
 				colPos := oldColName2Idx[alias+"."+tableDef.Pkey.PkeyColName]
-				leftExpr = &plan.Expr{
-					Typ: selectNode.ProjectList[colPos].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: selectNodeTag,
-							ColPos: colPos,
-						},
-					},
-				}
+				leftExpr = GetColExpr(selectNode.ProjectList[colPos].Typ, selectNodeTag, colPos)
 			} else {
 				args := make([]*plan.Expr, len(idxDef.Parts))
 
@@ -1125,16 +1059,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 						errMsg := fmt.Sprintf("bind update err, can not find colName = %s", colName)
 						return 0, moerr.NewInternalError(builder.GetContext(), errMsg)
 					}
-					inputExpr := &plan.Expr{
-						Typ: selectNode.ProjectList[colPos].Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: selectNodeTag,
-								ColPos: colPos,
-								Name:   colName,
-							},
-						},
-					}
+					inputExpr := plan.NewColExpr(selectNode.ProjectList[colPos].Typ, selectNodeTag, colPos, colName)
 					args[k], err = builder.makeIndexPartExprFromInputExpr(inputExpr, colName, prefixLengths)
 					if err != nil {
 						return 0, err
@@ -1234,15 +1159,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				if updateIdx, ok := newColName2Idx[alias+"."+col.Name]; ok {
 					colIdx = updateIdx
 				}
-				finalExpr = &plan.Expr{
-					Typ: selectNode.ProjectList[colIdx].Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: selectNodeTag,
-							ColPos: colIdx,
-						},
-					},
-				}
+				finalExpr = GetColExpr(selectNode.ProjectList[colIdx].Typ, selectNodeTag, colIdx)
 			}
 
 			finalColName2Idx[alias+"."+col.Name] = int32(finalColIdx)
@@ -1253,15 +1170,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		newPkPos := oldPkPos
 		if updateIdx, ok := newColName2Idx[alias+"."+tableDef.Pkey.PkeyColName]; ok {
 			oldPkPos = int32(len(finalProjList))
-			finalProjList = append(finalProjList, &plan.Expr{
-				Typ: selectNode.ProjectList[updateIdx].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: selectNodeTag,
-						ColPos: oldColName2Idx[alias+"."+tableDef.Pkey.PkeyColName],
-					},
-				},
-			})
+			finalProjList = append(finalProjList, GetColExpr(
+				selectNode.ProjectList[updateIdx].Typ,
+				selectNodeTag,
+				oldColName2Idx[alias+"."+tableDef.Pkey.PkeyColName],
+			))
 		}
 
 		// InsertCols describes the new image. Retain the old routing inputs
@@ -1342,30 +1255,14 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 
 			oldIdx := len(finalProjList)
 			rowIDIdx := idxNode.TableDef.Name2ColIndex[catalog.Row_ID]
-			finalProjList = append(finalProjList, &plan.Expr{
-				Typ: idxNode.TableDef.Cols[rowIDIdx].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: idxNodeTag,
-						ColPos: rowIDIdx,
-					},
-				},
-			})
+			finalProjList = append(finalProjList, GetColExpr(idxNode.TableDef.Cols[rowIDIdx].Typ, idxNodeTag, rowIDIdx))
 			deleteCols[0].RelPos = finalProjTag
 			deleteCols[0].ColPos = int32(oldIdx)
 
 			oldIdx = len(finalProjList)
 			lookupColName := indexLookupColumnName(tableDef.Indexes[j])
 			idxColIdx := idxNode.TableDef.Name2ColIndex[lookupColName]
-			finalProjList = append(finalProjList, &plan.Expr{
-				Typ: idxNode.TableDef.Cols[idxColIdx].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: idxNodeTag,
-						ColPos: idxColIdx,
-					},
-				},
-			})
+			finalProjList = append(finalProjList, GetColExpr(idxNode.TableDef.Cols[idxColIdx].Typ, idxNodeTag, idxColIdx))
 			deleteCols[1].RelPos = finalProjTag
 			deleteCols[1].ColPos = int32(oldIdx)
 
@@ -1379,15 +1276,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			if idxDef.Unique {
 				if idxNeedUpdate[i][j] {
 					newPos := newColName2Idx[idxNode.TableDef.Name+"."+catalog.IndexTableIndexColName]
-					newIdxExpr := &plan.Expr{
-						Typ: selectNode.ProjectList[newPos].Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: selectNodeTag,
-								ColPos: newPos,
-							},
-						},
-					}
+					newIdxExpr := GetColExpr(selectNode.ProjectList[newPos].Typ, selectNodeTag, newPos)
 
 					newIdx = len(finalProjList)
 					finalProjList = append(finalProjList, newIdxExpr)
@@ -1400,16 +1289,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					if updateIdx, ok := newColName2Idx[alias+"."+realColName]; ok {
 						colPos = int32(updateIdx)
 					}
-					inputExpr := &plan.Expr{
-						Typ: selectNode.ProjectList[colPos].Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: selectNodeTag,
-								ColPos: colPos,
-								Name:   realColName,
-							},
-						},
-					}
+					inputExpr := plan.NewColExpr(selectNode.ProjectList[colPos].Typ, selectNodeTag, colPos, realColName)
 					newIdxExpr, err = builder.makeIndexPartExprFromInputExpr(inputExpr, realColName, prefixLengths)
 					if err != nil {
 						return 0, err
@@ -1423,16 +1303,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 						if updateIdx, ok := newColName2Idx[alias+"."+realColName]; ok {
 							colPos = int32(updateIdx)
 						}
-						args[k] = &plan.Expr{
-							Typ: selectNode.ProjectList[colPos].Typ,
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{
-									RelPos: selectNodeTag,
-									ColPos: colPos,
-									Name:   realColName,
-								},
-							},
-						}
+						args[k] = plan.NewColExpr(selectNode.ProjectList[colPos].Typ, selectNodeTag, colPos, realColName)
 						args[k], err = builder.makeIndexPartExprFromInputExpr(args[k], realColName, prefixLengths)
 						if err != nil {
 							return 0, err
@@ -1798,16 +1669,7 @@ func (builder *QueryBuilder) appendRowNumberGuardNode(
 		if col, ok := e.Expr.(*plan.Expr_Col); ok {
 			name = col.Col.Name
 		}
-		return &plan.Expr{
-			Typ: e.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: selectNodeTag,
-					ColPos: pos,
-					Name:   name,
-				},
-			},
-		}
+		return plan.NewColExpr(e.Typ, selectNodeTag, pos, name)
 	}
 	for _, pos := range partitionColPositions {
 		partitionByExprs = append(partitionByExprs, childColExpr(pos))
@@ -1871,16 +1733,9 @@ func (builder *QueryBuilder) appendRowNumberGuardNode(
 	for pos := range selectNode.ProjectList {
 		windowProjectList = append(windowProjectList, childColExpr(int32(pos)))
 	}
-	windowProjectList = append(windowProjectList, &plan.Expr{
-		Typ: rowNumberFunc.Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: windowTag,
-				ColPos: rowNumberIdx,
-				Name:   "__mo_update_from_dedup_row_number",
-			},
-		},
-	})
+	windowProjectList = append(windowProjectList,
+		plan.NewColExpr(rowNumberFunc.Typ, windowTag, rowNumberIdx, "__mo_update_from_dedup_row_number"),
+	)
 	lastNodeID = builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
 		Children:    []int32{lastNodeID},
@@ -1888,16 +1743,12 @@ func (builder *QueryBuilder) appendRowNumberGuardNode(
 		BindingTags: []int32{windowProjectTag},
 	}, bindCtx)
 
-	rowNumberCol := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: windowProjectTag,
-				ColPos: rowNumberProjectPos,
-				Name:   "__mo_update_from_dedup_row_number",
-			},
-		},
-	}
+	rowNumberCol := plan.NewColExpr(
+		plan.Type{Id: int32(types.T_int64), NotNullable: true},
+		windowProjectTag,
+		rowNumberProjectPos,
+		"__mo_update_from_dedup_row_number",
+	)
 	keepFirstRowExpr, err := BindFuncExprImplByPlanExpr(
 		builder.GetContext(), "=", []*plan.Expr{rowNumberCol, makePlan2Int64ConstExprWithType(1)})
 	if err != nil {
@@ -1930,16 +1781,7 @@ func (builder *QueryBuilder) appendRowNumberGuardNode(
 		if col, ok := e.Expr.(*plan.Expr_Col); ok {
 			name = col.Col.Name
 		}
-		projectList[pos] = &plan.Expr{
-			Typ: e.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: windowProjectTag,
-					ColPos: int32(pos),
-					Name:   name,
-				},
-			},
-		}
+		projectList[pos] = plan.NewColExpr(e.Typ, windowProjectTag, int32(pos), name)
 	}
 
 	projectNode := &plan.Node{

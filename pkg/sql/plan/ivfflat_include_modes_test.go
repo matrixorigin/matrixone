@@ -128,12 +128,7 @@ func newIvfIncludeModeVectorSortContext(scanNode *plan.Node, scanNodeID int32, m
 	projectList := make([]*plan.Expr, 0, len(projectColPoses))
 	for _, colPos := range projectColPoses {
 		colDef := scanNode.TableDef.Cols[colPos]
-		projectList = append(projectList, &plan.Expr{
-			Typ: colDef.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: scanTag, ColPos: colPos, Name: colDef.Name},
-			},
-		})
+		projectList = append(projectList, plan.NewColExpr(colDef.Typ, scanTag, colPos, colDef.Name))
 	}
 
 	float32Typ := plan.Type{Id: int32(types.T_array_float32)}
@@ -170,20 +165,9 @@ func setIvfIncludeModeTestPagination(vecCtx *vectorSortContext, limit, offset ui
 
 func makeIvfIncludeModeIsNotNullFilter(scanNode *plan.Node, colPos int32) *plan.Expr {
 	colDef := scanNode.TableDef.Cols[colPos]
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "is_not_null"},
-			Args: []*plan.Expr{{
-				Typ: colDef.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: scanNode.BindingTags[0],
-					ColPos: colPos,
-					Name:   colDef.Name,
-				}},
-			}},
-		}},
-	}
+	return plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "is_not_null"},
+		plan.NewColExpr(colDef.Typ, scanNode.BindingTags[0], colPos, colDef.Name),
+	)
 }
 
 func findIvfTableFunctionNode(builder *QueryBuilder, nodeID int32) *plan.Node {
@@ -246,10 +230,7 @@ func TestIvfOrdinarySortBindsBothDistanceOperands(t *testing.T) {
 	nullProbe := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
 	param := &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
 	variable := &plan.Expr{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "needle"}}}
-	runtimeLiteral := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-		Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"},
-		Src:   variable,
-	}}}
+	runtimeLiteral := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"}, Src: variable})
 	stableCast, err := makePlan2CastExpr(t.Context(), makePlan2StringConstExprWithType("[1,1,1]"),
 		plan.Type{Id: int32(types.T_array_float32), Width: 3})
 	require.NoError(t, err)
@@ -321,30 +302,14 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeDoesNotAutoUseIncludeOptimizati
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: ">="},
-					Args: []*plan.Expr{
-						{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
-						MakePlan2Int32ConstExprWithType(20),
-					},
-				},
-			},
-		},
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "="},
-					Args: []*plan.Expr{
-						{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
-						makePlan2StringConstExprWithType("n2"),
-					},
-				},
-			},
-		},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: ">="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
+			MakePlan2Int32ConstExprWithType(20),
+		),
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
+			makePlan2StringConstExprWithType("n2"),
+		),
 	}
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "post", 0, 2, 4)
@@ -560,30 +525,14 @@ func TestApplyIndicesForSortUsingIvfflat_IncludeModePartialPushdownKeepsResidual
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: ">="},
-					Args: []*plan.Expr{
-						{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
-						MakePlan2Int32ConstExprWithType(20),
-					},
-				},
-			},
-		},
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "="},
-					Args: []*plan.Expr{
-						{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
-						makePlan2StringConstExprWithType("n2"),
-					},
-				},
-			},
-		},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: ">="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
+			MakePlan2Int32ConstExprWithType(20),
+		),
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
+			makePlan2StringConstExprWithType("n2"),
+		),
 	}
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "include", 0, 2, 4)
@@ -619,18 +568,10 @@ func TestApplyIndicesForSortUsingIvfflat_IncludeModeResidualOnlyUsesSingleRoundP
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "="},
-					Args: []*plan.Expr{
-						{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
-						makePlan2StringConstExprWithType("n2"),
-					},
-				},
-			},
-		},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
+			makePlan2StringConstExprWithType("n2"),
+		),
 	}
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "include", 0, 2, 4)
@@ -654,16 +595,10 @@ func TestApplyIndicesForSortUsingIvfflat_OldProtocolKeepsRelationalPlan(t *testi
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "="},
-				Args: []*plan.Expr{
-					{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
-					makePlan2StringConstExprWithType("n2"),
-				},
-			}},
-		},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
+			makePlan2StringConstExprWithType("n2"),
+		),
 	}
 
 	sid := builder.compCtx.GetProcess().GetService()
@@ -696,18 +631,10 @@ func TestApplyIndicesForSortUsingIvfflat_PreModeDoesNotAutoUseIncludePushdown(t 
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: ">="},
-					Args: []*plan.Expr{
-						{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
-						MakePlan2Int32ConstExprWithType(20),
-					},
-				},
-			},
-		},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: ">="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
+			MakePlan2Int32ConstExprWithType(20),
+		),
 	}
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "pre", 0, 2, 3)
@@ -772,18 +699,10 @@ func TestApplyIndicesForSortUsingIvfflat_PreModeWithFiltersUsesCandidateWindow(t
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "="},
-					Args: []*plan.Expr{
-						{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
-						MakePlan2Int32ConstExprWithType(20),
-					},
-				},
-			},
-		},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
+			MakePlan2Int32ConstExprWithType(20),
+		),
 	}
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "pre", 0, 2, 3)
@@ -840,18 +759,10 @@ func TestApplyIndicesForSortUsingIvfflat_IncludeModeIndexOnlyPushdownOverfetches
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: ">="},
-					Args: []*plan.Expr{
-						{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
-						MakePlan2Int32ConstExprWithType(20),
-					},
-				},
-			},
-		},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: ">="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
+			MakePlan2Int32ConstExprWithType(20),
+		),
 	}
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "include", 0, 2, 3)
@@ -876,18 +787,10 @@ func TestApplyIndicesForSortUsingIvfflat_IncludeModePushdownRoundLimitUsesOffset
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: ">="},
-					Args: []*plan.Expr{
-						{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
-						MakePlan2Int32ConstExprWithType(20),
-					},
-				},
-			},
-		},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: ">="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
+			MakePlan2Int32ConstExprWithType(20),
+		),
 	}
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "include", 0, 2, 3)
@@ -935,40 +838,16 @@ func TestSerializeFiltersToSQL_DoesNotPushMixedOR(t *testing.T) {
 	_, _, scanNode, _, _ := newIvfIncludeModeTestBuilder(t)
 	scanTag := scanNode.BindingTags[0]
 
-	orExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "or"},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: int32(types.T_bool)},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "="},
-								Args: []*plan.Expr{
-									{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
-									MakePlan2Int32ConstExprWithType(20),
-								},
-							},
-						},
-					},
-					{
-						Typ: plan.Type{Id: int32(types.T_bool)},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "="},
-								Args: []*plan.Expr{
-									{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
-									makePlan2StringConstExprWithType("n2"),
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	orExpr := plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "or"},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
+			MakePlan2Int32ConstExprWithType(20),
+		),
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
+			makePlan2StringConstExprWithType("n2"),
+		),
+	)
 
 	sql, pushdown, remaining, err := serializeFiltersToSQL([]*plan.Expr{orExpr}, scanNode, []string{"title", "category"}, 1, time.UTC)
 	require.NoError(t, err)
@@ -981,76 +860,28 @@ func TestSerializeFiltersToSQL_FormatsFunctionsCastAndArithmetic(t *testing.T) {
 	_, _, scanNode, _, _ := newIvfIncludeModeTestBuilder(t)
 	scanTag := scanNode.BindingTags[0]
 
-	lowerTitleFilter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "="},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: int32(types.T_varchar)},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "lower"},
-								Args: []*plan.Expr{
-									{Typ: scanNode.TableDef.Cols[2].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "title"}}},
-								},
-							},
-						},
-					},
-					makePlan2StringConstExprWithType("beta"),
-				},
-			},
-		},
-	}
+	lowerTitleFilter := plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.ObjectRef{ObjName: "lower"},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[2].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "title"}}},
+		),
+		makePlan2StringConstExprWithType("beta"),
+	)
 
-	castCategoryFilter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: ">="},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: int32(types.T_int64)},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "cast"},
-								Args: []*plan.Expr{
-									{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
-									{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
-								},
-							},
-						},
-					},
-					makePlan2Int64ConstExprWithType(20),
-				},
-			},
-		},
-	}
+	castCategoryFilter := plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: ">="},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_int64)}, &plan.ObjectRef{ObjName: "cast"},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
+			&plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+		),
+		makePlan2Int64ConstExprWithType(20),
+	)
 
-	arithmeticFilter := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: ">="},
-				Args: []*plan.Expr{
-					{
-						Typ: plan.Type{Id: int32(types.T_int32)},
-						Expr: &plan.Expr_F{
-							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "+"},
-								Args: []*plan.Expr{
-									{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
-									MakePlan2Int32ConstExprWithType(1),
-								},
-							},
-						},
-					},
-					MakePlan2Int32ConstExprWithType(21),
-				},
-			},
-		},
-	}
+	arithmeticFilter := plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: ">="},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_int32)}, &plan.ObjectRef{ObjName: "+"},
+			&plan.Expr{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
+			MakePlan2Int32ConstExprWithType(1),
+		),
+		MakePlan2Int32ConstExprWithType(21),
+	)
 
 	sql, pushdown, remaining, err := serializeFiltersToSQL(
 		[]*plan.Expr{lowerTitleFilter, castCategoryFilter, arithmeticFilter},

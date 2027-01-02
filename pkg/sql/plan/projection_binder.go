@@ -75,15 +75,7 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 
 	if colPos, ok := b.ctx.sampleByAst[astStr]; ok {
 		appendJSONMergeWarningsInExpr(b.GetContext(), astExpr)
-		return &plan.Expr{
-			Typ: b.ctx.sampleFunc.columns[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.sampleTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.sampleFunc.columns[colPos].Typ, b.ctx.sampleTag, colPos), nil
 	}
 
 	// A numeric assignment target only shapes an expression that is bound fresh

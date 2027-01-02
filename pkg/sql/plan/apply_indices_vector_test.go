@@ -173,21 +173,10 @@ func TestReplaceDistFnInExpr_Substitutes(t *testing.T) {
 		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,2,3]"}}},
 	}
 	// Build l2_distance(col[scanTag, partPos], vecLit).
-	distFn := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_float64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "l2_distance"},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: scanTag, ColPos: partPos, Name: "vec",
-					}},
-				},
-				vecLit,
-			},
-		}},
-	}
+	distFn := plan.NewFuncExpr(plan.Type{Id: int32(types.T_float64)}, &ObjectRef{ObjName: "l2_distance"},
+		plan.NewColExpr(plan.Type{Id: int32(types.T_array_float32)}, scanTag, partPos, "vec"),
+		vecLit,
+	)
 
 	scoreType := plan.Type{Id: int32(types.T_float64)}
 	out := replaceDistFnInExpr(distFn, scanTag, partPos, "l2_distance", vecLit, tfTag, scoreType)
@@ -211,13 +200,7 @@ func TestReplaceDistFnInExpr_NoMatch(t *testing.T) {
 	require.Nil(t, out)
 
 	// Wrong fn name → tree should walk into args but leave them unchanged here.
-	other := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "="},
-			Args: []*plan.Expr{i64Lit(1), i64Lit(2)},
-		}},
-	}
+	other := plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &ObjectRef{ObjName: "="}, i64Lit(1), i64Lit(2))
 	out = replaceDistFnInExpr(other, scanTag, 0, "l2_distance", vecLit, tfTag, plan.Type{})
 	require.NotNil(t, out)
 	// Outer is still the same "=" function.
@@ -226,42 +209,23 @@ func TestReplaceDistFnInExpr_NoMatch(t *testing.T) {
 
 // makeDistFnFilter builds a comparison filter `cmpOp(distFn(col[scanTag,partPos], vecLit), bound)`.
 func makeDistFnFilter(cmpOp, distFn string, scanTag, partPos int32, vecVal string, bound *plan.Expr) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: cmpOp},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_float64)},
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &ObjectRef{ObjName: distFn},
-						Args: []*plan.Expr{
-							{
-								Typ: plan.Type{Id: int32(types.T_array_float32)},
-								Expr: &plan.Expr_Col{Col: &plan.ColRef{
-									RelPos: scanTag, ColPos: partPos, Name: "vec",
-								}},
-							},
-							{
-								Typ:  plan.Type{Id: int32(types.T_array_float32)},
-								Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: vecVal}}},
-							},
-						},
-					}},
-				},
-				bound,
+	return plan.NewFuncExpr(plan.Type{Id: int32(types.T_bool)}, &ObjectRef{ObjName: cmpOp},
+		plan.NewFuncExpr(plan.Type{Id: int32(types.T_float64)}, &ObjectRef{ObjName: distFn},
+			plan.NewColExpr(plan.Type{Id: int32(types.T_array_float32)}, scanTag, partPos, "vec"),
+			&plan.Expr{
+				Typ:  plan.Type{Id: int32(types.T_array_float32)},
+				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: vecVal}}},
 			},
-		}},
-	}
+		),
+		bound,
+	)
 }
 
 func TestGetDistRangeFromFilters_AllOps(t *testing.T) {
 	const scanTag int32 = 11
 	const partPos int32 = 1
 	vecVal := "[1,2,3]"
-	vecLitArg := &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: vecVal}}},
-	}
+	vecLitArg := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: vecVal}})
 
 	cases := []struct {
 		op        string
@@ -302,9 +266,7 @@ func TestGetDistRangeFromFilters_AllOps(t *testing.T) {
 func TestGetDistRangeFromFilters_NonMatching(t *testing.T) {
 	const scanTag int32 = 11
 	const partPos int32 = 1
-	vecLitArg := &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,2,3]"}}},
-	}
+	vecLitArg := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,2,3]"}})
 	var b *QueryBuilder
 
 	// Wrong distfn name → kept as residual.
@@ -345,9 +307,7 @@ func TestGetDistRangeFromFiltersKeepsTightestBound(t *testing.T) {
 	const scanTag int32 = 11
 	const partPos int32 = 1
 	const vecVal = "[1,2,3]"
-	vecLitArg := &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: vecVal}}},
-	}
+	vecLitArg := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: vecVal}})
 	var builder *QueryBuilder
 
 	// Two lower bounds: `> 1 AND >= 10` is `>= 10`; keep the tighter (larger).
@@ -417,9 +377,7 @@ func TestPeelAndRewriteDistFnFilters_AllOps(t *testing.T) {
 	const partPos int32 = 1
 	const tfTag int32 = 22
 	vecVal := "[1,2,3]"
-	vecLitArg := &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: vecVal}}},
-	}
+	vecLitArg := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: vecVal}})
 	scoreType := plan.Type{Id: int32(types.T_float64)}
 	var b *QueryBuilder
 
@@ -448,9 +406,7 @@ func TestPeelAndRewriteDistFnFilters_KeepsNonMatching(t *testing.T) {
 	const scanTag int32 = 11
 	const partPos int32 = 1
 	const tfTag int32 = 22
-	vecLitArg := &plan.Expr{
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,2,3]"}}},
-	}
+	vecLitArg := plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,2,3]"}})
 	scoreType := plan.Type{Id: int32(types.T_float64)}
 	var b *QueryBuilder
 
@@ -480,21 +436,10 @@ func TestReplaceDistFnExprsWithScoreCol(t *testing.T) {
 		Typ:  plan.Type{Id: int32(types.T_array_float32)},
 		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{VecVal: "[1,2,3]"}}},
 	}
-	distFn := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_float64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &ObjectRef{ObjName: "l2_distance"},
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_array_float32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: scanTag, ColPos: partPos, Name: "vec",
-					}},
-				},
-				vecLit,
-			},
-		}},
-	}
+	distFn := plan.NewFuncExpr(plan.Type{Id: int32(types.T_float64)}, &ObjectRef{ObjName: "l2_distance"},
+		plan.NewColExpr(plan.Type{Id: int32(types.T_array_float32)}, scanTag, partPos, "vec"),
+		vecLit,
+	)
 	exprs := []*plan.Expr{distFn}
 	scoreType := plan.Type{Id: int32(types.T_float64)}
 	replaceDistFnExprsWithScoreCol(exprs, scanTag, partPos, "l2_distance", vecLit, tfTag, scoreType)

@@ -62,16 +62,7 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist", col.ColNameOrigin())
 			}
 
-			return b.bindColumnValue(&plan.Expr{
-				Typ: b.tableDef.Cols[idx].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.selectTag,
-						ColPos: int32(idx),
-						Name:   colName,
-					},
-				},
-			})
+			return b.bindColumnValue(plan.NewColExpr(b.tableDef.Cols[idx].Typ, b.selectTag, int32(idx), colName))
 		}
 	}
 
@@ -200,16 +191,7 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist", astExpr.ColNameOrigin())
 	}
 
-	return b.bindColumnValue(&plan.Expr{
-		Typ: b.tableDef.Cols[idx].Typ,
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: tag,
-				ColPos: int32(idx),
-				Name:   colName,
-			},
-		},
-	})
+	return b.bindColumnValue(plan.NewColExpr(b.tableDef.Cols[idx].Typ, tag, int32(idx), colName))
 }
 
 func (b *OndupUpdateBinder) bindColumnValue(expr *plan.Expr) (*plan.Expr, error) {

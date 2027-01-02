@@ -405,9 +405,7 @@ func (builder *QueryBuilder) addCompositePointCandidates(nodeID int32, deferredP
 			return
 		}
 		pos := node.TableDef.Name2ColIndex[node.TableDef.Pkey.PkeyColName]
-		key := &plan.Expr{Typ: node.TableDef.Cols[pos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: node.BindingTags[0], ColPos: pos, Name: node.TableDef.Pkey.PkeyColName,
-		}}}
+		key := plan.NewColExpr(node.TableDef.Cols[pos].Typ, node.BindingTags[0], pos, node.TableDef.Pkey.PkeyColName)
 		values := make([]*plan.Expr, len(points))
 		for i, point := range points {
 			// The scan compiler folds the whole IN list. Folding every tuple here

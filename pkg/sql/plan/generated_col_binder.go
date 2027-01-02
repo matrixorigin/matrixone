@@ -89,15 +89,7 @@ func (b *GeneratedColBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _
 	col := astExpr.ColName()
 	for i, c := range b.colNames {
 		if c == col {
-			ref := &plan.Expr{
-				Typ: b.colTypes[i],
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-					},
-				},
-			}
+			ref := GetColExpr(b.colTypes[i], 0, int32(i))
 			if isEnumOrSetPlanType(&b.colTypes[i]) {
 				if !b.bindRawMySQLSpecialType {
 					return makeEnumOrSetDisplayValue(b.GetContext(), ref)
