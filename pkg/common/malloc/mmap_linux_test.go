@@ -22,20 +22,55 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func newCacheMmapTestAllocator(t *testing.T, size uint64) *fixedSizeMmapAllocator {
+	f := NewFixedSizeMmapAllocator(size)
+	// Checked-out blocks return first, then drain both private pools.
+	t.Cleanup(func() {
+		for range len(f.buffer1) + len(f.buffer2) {
+			if len(f.buffer1) == 0 {
+				// Take one remaining cold block and return it as a full slice.
+				_, d, err := f.Allocate(NoHints, size)
+				require.NoError(t, err)
+				d.Deallocate()
+				require.Len(t, f.buffer1, 1)
+			}
+			data := <-f.buffer1
+			unmapMemory(data[:cap(data)])
+		}
+	})
+	return f
+}
+
 func TestCacheMmapIndependentBlocks(t *testing.T) {
 	page := os.Getpagesize()
 	if page > 32<<10 {
 		t.Skip("two pages exceed the cache mapping batch")
 	}
-	f := NewFixedSizeMmapAllocator(uint64(page))
-	unmap := func(d Deallocator) {
+	f := newCacheMmapTestAllocator(t, uint64(page))
+	allocate := func(hints Hints) ([]byte, func()) {
 		t.Helper()
-		d.Deallocate()
-		require.Len(t, f.buffer1, 1)
-		require.NoError(t, rawMunmap(<-f.buffer1))
+		data, d, err := f.Allocate(hints, uint64(page))
+		require.NoError(t, err)
+		var mapping []byte
+		t.Cleanup(func() {
+			if d != nil {
+				d.Deallocate()
+			}
+			if mapping != nil {
+				unmapMemory(mapping)
+			}
+		})
+		return data, func() {
+			t.Helper()
+			d.Deallocate()
+			d = nil
+			require.Len(t, f.buffer1, 1)
+			mapping = <-f.buffer1
+			require.NoError(t, rawMunmap(mapping))
+			mapping = nil
+		}
 	}
-	first, releaseFirst, err := f.Allocate(compactCacheBacking, uint64(page))
-	require.NoError(t, err)
+	first, unmapFirst := allocate(compactCacheBacking)
 	n := len(f.buffer2)
 	require.Positive(t, n)
 	require.LessOrEqual(t, (n+1)*page, 64<<10)
@@ -44,20 +79,18 @@ func TestCacheMmapIndependentBlocks(t *testing.T) {
 
 	// An ordinary allocation can take a spare. The first block must be
 	// releasable without invalidating its neighbor, and vice versa.
-	next, release, err := f.Allocate(NoHints, uint64(page))
-	require.NoError(t, err)
+	next, unmapNext := allocate(NoHints)
 	require.Len(t, f.buffer2, n-1)
 	require.Zero(t, next[0])
 	next[0] = 2
 	require.Equal(t, byte(1), first[0])
 	require.ErrorIs(t, rawMunmap(first[:page-1:page-1]), unix.EINVAL)
-	unmap(releaseFirst)
+	unmapFirst()
 	require.Equal(t, byte(2), next[0])
-	unmap(release)
+	unmapNext()
 	for range n - 1 {
-		_, release, err := f.Allocate(NoHints, uint64(page))
-		require.NoError(t, err)
-		unmap(release)
+		_, unmap := allocate(NoHints)
+		unmap()
 	}
 	require.Empty(t, f.buffer2)
 }
@@ -73,10 +106,16 @@ func TestCacheMmapSingleBlock(t *testing.T) {
 		{page / 2, compactCacheBacking},
 		{64 << 10, compactCacheBacking},
 	} {
-		f := NewFixedSizeMmapAllocator(tc.size)
+		f := newCacheMmapTestAllocator(t, tc.size)
 		data, err := f.newMapping(tc.hints)
 		require.NoError(t, err)
+		t.Cleanup(func() {
+			if data != nil {
+				unmapMemory(data)
+			}
+		})
 		require.Empty(t, f.buffer2)
 		require.NoError(t, rawMunmap(data))
+		data = nil
 	}
 }
