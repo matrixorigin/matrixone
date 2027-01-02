@@ -17,10 +17,13 @@ package disttae
 import (
 	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -113,6 +116,8 @@ func TestEqualityDomainLiveKeys(t *testing.T) {
 }
 
 func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
+	// MemoryFS shares allocator channels across test cases.
+	_ = fileservice.DefaultCacheDataAllocator()
 	for _, tc := range []struct {
 		name                      string
 		keys                      []int32
@@ -125,6 +130,12 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			proc := testutil.NewProcess(t)
+			mp := proc.Mp()
+			t.Cleanup(func() {
+				defer mpool.DeleteMPool(mp)
+				require.Zero(t, mp.CurrNB())
+				require.Zero(t, mp.OnHeapCurrNB())
+			})
 			defer proc.Free()
 			fs := testutil.NewSharedFS()
 			defer fs.Close(ctx)
@@ -141,12 +152,12 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 			state.UpdateAppliedTo(types.BuildTS(10, 0))
 
 			ints := func(values []int32) *vector.Vector {
-				return testutil.NewInt32Vector(len(values), types.T_int32.ToType(), proc.Mp(), false, nil, values)
+				return testutil.NewInt32Vector(len(values), types.T_int32.ToType(), mp, false, nil, values)
 			}
 			write := func(at int64, key *vector.Vector, values []int32) objectio.ObjectStats {
 				t.Helper()
 				bat := batch.NewWithSize(2)
-				defer bat.Clean(proc.Mp())
+				defer bat.Clean(mp)
 				bat.Vecs[0], bat.Vecs[1] = key, ints(values)
 				bat.SetRowCount(len(values))
 				tombstone := key.GetType().Oid == types.T_Rowid
@@ -170,70 +181,77 @@ func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
 			for i := range rows {
 				rows[i] = types.NewRowIDWithObjectIDBlkNumAndRowID(*old.ObjectName().ObjectId(), 0, uint32(i))
 			}
-			write(2, testutil.NewRowidVector(len(rows), types.T_Rowid.ToType(), proc.Mp(), false, nil, rows), tc.keys[:2])
+			write(2, testutil.NewRowidVector(len(rows), types.T_Rowid.ToType(), mp, false, nil, rows), tc.keys[:2])
 			publish()
 
-			txn := &Transaction{engine: e}
-			txn.readOnly.Store(true)
-			op := testfront.NewMockTxnOperator(gomock.NewController(t))
-			op.EXPECT().IsSnapOp().Return(false).AnyTimes()
-			op.EXPECT().GetWorkspace().Return(txn).AnyTimes()
-			op.EXPECT().SnapshotTS().Return(types.BuildTS(10, 0).ToTimestamp()).AnyTimes()
-			var probeLimit uint64
-			check := func(v int32, want, total uint64) {
-				t.Helper()
-				col := plan2.GetColExpr(typ, 1, 1)
-				col.GetCol().Name = "g"
-				lit := &plan.Expr{Typ: typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: v}}}}
-				eq, err := plan2.BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{col, lit})
-				require.NoError(t, err)
-				rows, n := e.BoundEqualityRows(ctx, op, proc, table, table.Cols[1], eq, probeLimit)
-				require.Equal(t, want, rows)
-				require.Equal(t, total, n)
-			}
+			// Keep both the blocked probe and the successful in-memory read on
+			// the same virtual clock. Only waiting for cancellation advances it.
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				txn := &Transaction{engine: e}
+				txn.readOnly.Store(true)
+				op := testfront.NewMockTxnOperator(gomock.NewController(t))
+				op.EXPECT().IsSnapOp().Return(false).AnyTimes()
+				op.EXPECT().GetWorkspace().Return(txn).AnyTimes()
+				op.EXPECT().SnapshotTS().Return(types.BuildTS(10, 0).ToTimestamp()).AnyTimes()
+				var probeLimit uint64
+				check := func(v int32, want, total uint64) {
+					t.Helper()
+					col := plan2.GetColExpr(typ, 1, 1)
+					col.GetCol().Name = "g"
+					lit := &plan.Expr{Typ: typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: v}}}}
+					eq, err := plan2.BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{col, lit})
+					require.NoError(t, err)
+					rows, n := e.BoundEqualityRows(ctx, op, proc, table, table.Cols[1], eq, probeLimit)
+					require.Equal(t, want, rows)
+					require.Equal(t, total, n)
+				}
 
-			reads := 0
-			e.fs = countSealedReadFS{FileService: fs, read: func(ctx context.Context, v *fileservice.IOVector) error {
-				reads++
-				_, ok := ctx.Deadline()
-				require.True(t, ok)
-				<-ctx.Done()
-				return ctx.Err()
-			}}
-			probeLimit = 3
-			check(1, 10, 10) // A fully cold cache supplies no evidence.
-			require.Zero(t, reads)
-			probeLimit = 0
-			load := func(loc objectio.Location) {
-				t.Helper()
-				_, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
-				require.NoError(t, err)
-			}
-			load(replacement.ObjectLocation())
-			// The uncached original still contributes its full key span.
-			check(1, tc.partial, tc.total)
-			probeLimit = 1
-			check(1, tc.partial, tc.total) // even a perfect block cannot offset the deletes
-			require.Zero(t, reads)
-			probeLimit = 3
-			check(1, tc.partial, tc.total) // deadline preserves partial evidence
-			require.Equal(t, tc.wantProbes, reads)
-			require.NoError(t, ctx.Err())
-			e.fs = fs
-			check(1, tc.rare, tc.total)
-			probeLimit = 0
-			load(old.ObjectLocation())
-			// Seven original nonmatches lose two to the tombstone. The replacement adds one.
-			check(1, tc.rare, tc.total)
-			check(0, tc.hot, tc.total)
-			table.ClusterBy = &plan.ClusterByDef{Name: "g"}
-			check(1, 10, 10)
-			table.ClusterBy = nil
-			table.Cols[0].Typ.Id = int32(types.T_int64)
-			check(1, 10, 10)
-			table.Cols[0].Typ = typ
-			txn.readOnly.Store(false)
-			check(1, 0, 0)
+				reads := 0
+				e.fs = countSealedReadFS{FileService: fs, read: func(ctx context.Context, v *fileservice.IOVector) error {
+					reads++
+					deadline, ok := ctx.Deadline()
+					require.True(t, ok)
+					require.Equal(t, 5*time.Millisecond, time.Until(deadline))
+					<-ctx.Done()
+					require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+					return ctx.Err()
+				}}
+				probeLimit = 3
+				check(1, 10, 10) // A fully cold cache supplies no evidence.
+				require.Zero(t, reads)
+				probeLimit = 0
+				load := func(loc objectio.Location) {
+					t.Helper()
+					_, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+					require.NoError(t, err)
+				}
+				load(replacement.ObjectLocation())
+				// The uncached original still contributes its full key span.
+				check(1, tc.partial, tc.total)
+				probeLimit = 1
+				check(1, tc.partial, tc.total) // even a perfect block cannot offset the deletes
+				require.Zero(t, reads)
+				probeLimit = 3
+				check(1, tc.partial, tc.total) // deadline preserves partial evidence
+				require.Equal(t, tc.wantProbes, reads)
+				require.NoError(t, ctx.Err())
+				e.fs = fs
+				check(1, tc.rare, tc.total)
+				probeLimit = 0
+				load(old.ObjectLocation())
+				// Seven original nonmatches lose two to the tombstone. The replacement adds one.
+				check(1, tc.rare, tc.total)
+				check(0, tc.hot, tc.total)
+				table.ClusterBy = &plan.ClusterByDef{Name: "g"}
+				check(1, 10, 10)
+				table.ClusterBy = nil
+				table.Cols[0].Typ.Id = int32(types.T_int64)
+				check(1, 10, 10)
+				table.Cols[0].Typ = typ
+				txn.readOnly.Store(false)
+				check(1, 0, 0)
+			})
 		})
 	}
 }
