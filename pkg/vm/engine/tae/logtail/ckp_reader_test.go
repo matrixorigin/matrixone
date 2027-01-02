@@ -1149,3 +1149,62 @@ func makeV12DataObjectBatch(t *testing.T, mp *mpool.MPool, block int) *batch.Bat
 	require.NoError(t, vector.AppendFixed(bat.Vecs[9], types.TS{}, false, mp))
 	return bat
 }
+
+func TestSyncTableIDBatchReturnsAppendFailure(t *testing.T) {
+	proc := testutil.NewProc(t)
+	fs, err := fileservice.Get[fileservice.FileService](proc.GetFileService(), defines.SharedFileServiceName)
+	require.NoError(t, err)
+	start := types.BuildTS(time.Now().UnixNano(), 0)
+	end := start.Next()
+	prev, err := MockTableIDBatch(t.Context(), start, end, 64, 1, proc.Mp(), fs)
+	require.NoError(t, err)
+	mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	hold, err := mp.Alloc(1<<20, true)
+	require.NoError(t, err)
+	syncIDs := func() (objectio.LocationSlice, types.TS, types.TS, bool, error) {
+		return SyncTableIDBatchWithHistory(t.Context(), types.TS{}, end.Next(), time.Hour,
+			64, objectio.Location{}, 0, prev, end, mp, fs)
+	}
+	loc, lo, hi, known, err := syncIDs()
+	mp.Free(hold)
+	require.Errorf(t, err, "locations=%d, history=%v %v..%v", loc.Len(), known, lo, hi)
+	require.Empty(t, loc)
+	require.False(t, known)
+
+	loc, lo, hi, known, err = syncIDs()
+	require.NoError(t, err)
+	require.NotEmpty(t, loc)
+	require.True(t, known)
+	require.Equal(t, start, lo)
+	require.Equal(t, end, hi)
+}
+
+func TestAppendTableIDRowDoesNotPublishAfterLaterColumnFailure(t *testing.T) {
+	const limit = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), limit, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+
+	bat := batch.NewWithTypes(TableIDTypes, mp)
+	defer bat.Clean(mp)
+	for i := 0; i < len(bat.Vecs)-1; i++ {
+		require.NoError(t, bat.Vecs[i].PreExtend(1, mp))
+	}
+	remaining := limit - int(mp.CurrNB())
+	require.Positive(t, remaining)
+	hold, err := mp.Alloc(remaining, true)
+	require.NoError(t, err)
+
+	err = appendTableIDRow(t.Context(), nil, bat, mp, 0, 1, 2, types.TS{}, types.BuildTS(1, 0))
+	mp.Free(hold)
+	require.Error(t, err)
+	require.Zero(t, bat.RowCount())
+	for i := 0; i < len(bat.Vecs)-1; i++ {
+		require.Equal(t, 1, bat.Vecs[i].Length(), "column %d was already appended", i)
+	}
+	require.Zero(t, bat.Vecs[len(bat.Vecs)-1].Length())
+}
