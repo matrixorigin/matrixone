@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
@@ -447,7 +448,7 @@ func TestAcquireReadLockNoABBADeadlockWithEvictIdleEntry(t *testing.T) {
 
 	evictDone := make(chan bool, 1)
 	go func() {
-		evictDone <- c.RemoveIdle("k", ReasonGenerationChanged)
+		evictDone <- c.RemoveIdle("k", timestamp.Timestamp{}, ReasonGenerationChanged)
 	}()
 	<-claimEntered
 
@@ -537,7 +538,7 @@ func TestAcquireReadLockNoABBADeadlockWithEvictIdleEntry(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				c.RemoveIdle("stress", ReasonGenerationChanged)
+				c.RemoveIdle("stress", timestamp.Timestamp{}, ReasonGenerationChanged)
 			}
 		}
 	}()
@@ -837,7 +838,7 @@ func TestCachePanicRecoveryPublishesTerminalStateAndRecovers(t *testing.T) {
 		entry := raw.(*VectorIndexSearch)
 
 		require.PanicsWithValue(t, "synthetic destroy panic", func() {
-			c.RemoveIdle("k", ReasonGenerationChanged)
+			c.RemoveIdle("k", timestamp.Timestamp{}, ReasonGenerationChanged)
 		})
 		require.Equal(t, int32(STATUS_DESTROYED), entry.Status.Load())
 		require.NoError(t, entry.awaitDestroyed(context.Background()))
@@ -860,7 +861,7 @@ func TestCachePanicRecoveryPublishesTerminalStateAndRecovers(t *testing.T) {
 
 			require.PanicsWithValue(t, "synthetic invalidation panic", func() {
 				if idle {
-					c.RemoveIdle("k_inv", ReasonGenerationChanged)
+					c.RemoveIdle("k_inv", timestamp.Timestamp{}, ReasonGenerationChanged)
 				} else {
 					c.RemoveWithReason("k_inv", ReasonGenerationChanged)
 				}

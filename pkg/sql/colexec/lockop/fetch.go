@@ -126,8 +126,23 @@ func GetFetchRowsFunc(t types.Type) FetchLockRowsFunc {
 		filter RowsFilter,
 		filterCols []int32,
 	) (bool, [][]byte, lock.Granularity) {
-		if !lockTable && vec.IsConstNull() {
-			return false, nil, lock.Granularity_Row
+		if !lockTable && vec.IsConst() {
+			// Partition filters address logical rows. Only one physical
+			// key needs encoding if any of those rows qualify.
+			n := vec.Length()
+			if n == 0 || vec.IsConstNull() {
+				return false, nil, lock.Granularity_Row
+			}
+			if filter != nil {
+				i := 0
+				for i < n && !filter(i, filterCols) {
+					i++
+				}
+				if i == n {
+					return false, nil, lock.Granularity_Row
+				}
+				filter = nil
+			}
 		}
 		return fetcher(vec, packer, tp, max, lockTable, filter, filterCols)
 	}
@@ -768,7 +783,7 @@ func fetchVarlenaRows(
 
 	n := vec.Length()
 	data, area := vector.MustVarlenaRawData(vec)
-	if n == 1 {
+	if len(data) == 1 {
 		if vec.GetNulls().Contains(0) || filter != nil &&
 			!filter(0, filterCols) {
 			return false, nil, lock.Granularity_Row
@@ -846,7 +861,7 @@ func fetchRuneRows(
 	}
 
 	n := vec.Length()
-	if n == 1 {
+	if n == 1 || vec.IsConst() {
 		if vec.GetNulls().Contains(0) || filter != nil && !filter(0, filterCols) {
 			return false, nil, lock.Granularity_Row
 		}
@@ -922,7 +937,7 @@ func fetchFixedRowsWithCompare[T any](
 	filterCols []int32) (bool, [][]byte, lock.Granularity) {
 	n := vec.Length()
 	values := vector.MustFixedColWithTypeCheck[T](vec)
-	if n == 1 {
+	if len(values) == 1 {
 		if vec.GetNulls().Contains(0) || filter != nil && !filter(0, filterCols) {
 			return false, nil, lock.Granularity_Row
 		}
@@ -931,27 +946,26 @@ func fetchFixedRowsWithCompare[T any](
 	if n > max {
 		var min, max T
 		initialized := false
-		applied := 0
+		nulls := vec.GetNulls()
 		for row, v := range values {
-			if vec.GetNulls().Contains(uint64(row)) || filter != nil &&
+			if nulls.Contains(uint64(row)) || filter != nil &&
 				!filter(row, filterCols) {
 				continue
 			}
-			applied++
+
 			if !initialized {
 				min, max = v, v
 				initialized = true
 				continue
 			}
-			if compare(v, min) < 0 {
-				min = v
-			}
 			if compare(v, max) > 0 {
 				max = v
+			} else if compare(v, min) < 0 {
+				min = v
 			}
 		}
 
-		if applied == 0 {
+		if !initialized {
 			return false, nil, lock.Granularity_Row
 		}
 		rows := [][]byte{fn(min), fn(max)}
